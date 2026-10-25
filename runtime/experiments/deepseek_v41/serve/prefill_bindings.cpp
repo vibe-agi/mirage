@@ -114,6 +114,16 @@ bool span_windows_from_environment() {
   return value != "0";
 }
 
+// J2: MIRAGE_V41_JOINT_ATTENTION_BANKS (unset or 1: a joint verify span's
+// attention is one call over every bank; 0: one call per bank, J1); anything
+// else fails closed.
+bool joint_attention_banks_from_environment() {
+  const char* text = std::getenv("MIRAGE_V41_JOINT_ATTENTION_BANKS");
+  const std::string_view value = text ? text : "";
+  check(value.empty() || value == "0" || value == "1", "MIRAGE_V41_JOINT_ATTENTION_BANKS must be 0 or 1");
+  return value != "0";
+}
+
 int ratio_of(std::uint32_t layer) { return layer < 2 ? 0 : layer < 20 ? 2 : 1; }
 bool kv_source(std::uint32_t layer) { return layer == 2 || layer == 8 || layer == 14 || layer == 20; }
 bool index_source(std::uint32_t layer) {
@@ -522,6 +532,10 @@ class V41Model final : public JointModelPort {
     joint_verify_banks_ = joint_verify_configuration(session_.conversation_state_count());
     check(joint_verify_banks_ == 0 || span_windows_ != nullptr,
           "MIRAGE_V41_JOINT_VERIFY needs the span Windows (TP4 colsplit4, MIRAGE_V41_SPAN_WINDOWS != 0)");
+    // J2: the joint span's attention as one call over every bank (world 4;
+    // MIRAGE_V41_JOINT_ATTENTION_BANKS=0: J1's call per bank). It changes the
+    // span's collective sequence: every rank must use the same value.
+    joint_attention_banks_ = joint_verify_banks_ >= 2 && world_ == 4 && joint_attention_banks_from_environment();
     if(config_.boundary_role!=BoundaryRole::consumer) {
     embed_table_ = views.resident("resident.embed.weight.rank" + std::to_string(rank_), local_vocab() * hidden * 2);
     token_map_.resize(vocab);
@@ -730,6 +744,52 @@ class V41Model final : public JointModelPort {
     args.journal_bytes = journal_bytes_[layer];
     joint_verify_args_.at(index)[layer] = args;
     launch_attention(args);
+  }
+  [[nodiscard]] bool joint_attention_banks() const noexcept { return joint_attention_banks_; }
+  bool joint_span_attention_banks(std::uint32_t layer, CollectivePort& collective) override {
+    if (!joint_attention_banks_) return false;
+    check(joint_journaling_ && joint_span_count_ >= 2 && joint_span_count_ <= kMirageV41AttentionMaxBanks &&
+              layer < layer_count,
+          "joint verify attention differs");
+    std::array<MirageV41PrefillAttentionBank, kMirageV41AttentionMaxBanks> banks{};
+    std::size_t total = 0;
+    for (std::size_t index = 0; index < joint_span_count_; ++index) {
+      const auto& bank = joint_span_banks_[index];
+      check(bank.offset == total, "joint verify bank rows differ");
+      const auto& state = joint_bindings_[bank.slot].layers[layer];
+      // The bank's single-bank arguments (joint_span_attention's), kept for its rollback.
+      auto args = attention_[layer];
+      args.window = state.window; args.kv_cache = state.kv_cache; args.index_cache = state.index_cache;
+      args.kv_tail = state.kv_tail; args.score_tail = state.score_tail; args.capacity = state.capacity;
+      args.position = static_cast<int>(bank.position);
+      args.rows = static_cast<int>(bank.rows);
+      args.project_rows = 0;
+      args.window_end = 0;
+      args = prepare_attention_rows(args, bank.offset, collective);
+      args.journal = reinterpret_cast<void*>(joint_journal(index) + journal_at_[layer]);
+      args.journal_bytes = journal_bytes_[layer];
+      joint_verify_args_.at(index)[layer] = args;
+      banks[index] = MirageV41PrefillAttentionBank{args.position, args.rows, args.window, args.kv_cache,
+                                                   args.index_cache, args.capacity, args.kv_tail, args.score_tail,
+                                                   args.journal, args.journal_bytes};
+      total += bank.rows;
+    }
+    // Shared: the weights and the compact rows [0, total) of every bank.
+    auto shared = attention_[layer];
+    shared.position = 0;
+    shared.rows = static_cast<int>(total);
+    shared.project_rows = 0;
+    shared.window_end = 0;
+    shared = prepare_attention_rows(shared, 0, collective);
+    shared.window = shared.kv_cache = shared.index_cache = nullptr;
+    shared.kv_tail = shared.score_tail = nullptr;
+    shared.capacity = 0;
+    shared.journal = nullptr;
+    shared.journal_bytes = 0;
+    rt(mirage_v41_prefill_attention_banks(attention_module_, &shared, banks.data(), static_cast<int>(joint_span_count_),
+                                          stream_),
+       "J2 joint verify attention failed");
+    return true;
   }
   void joint_span_rollback(std::span<const std::size_t> accepted) override {
     check(joint_journaling_ && accepted.size() == joint_span_count_, "joint verify rollback without its span");
@@ -1409,6 +1469,15 @@ class V41Model final : public JointModelPort {
         check(mirage_v41_prefill_attention_workspace(static_cast<int>(layer), static_cast<int>(rows)) <=
                   layout_.phase_bytes,
               "V5 verify-span workspace exceeds the phase region at layer " + std::to_string(layer));
+      // J2: a banks call of up to joint_verify_banks_ banks and max_span_rows
+      // rows (the bound covers every split and grows with both).
+      if (joint_attention_banks_)
+        for (std::size_t banks = 2; banks <= joint_verify_banks_; ++banks) {
+          const auto bytes = mirage_v41_prefill_attention_banks_workspace(
+              static_cast<int>(layer), static_cast<int>(max_span_rows), static_cast<int>(banks));
+          check(bytes != 0 && bytes <= layout_.phase_bytes,
+                "J2 joint attention workspace exceeds the phase region at layer " + std::to_string(layer));
+        }
     }
     const auto ffn_bytes =
         config_.colsplit
@@ -1523,6 +1592,7 @@ class V41Model final : public JointModelPort {
   // J1: the joint verify span's banks, their attention args per layer (the
   // rollback's) and the journal sets of banks 1.. (bank 0: journal_).
   std::size_t joint_verify_banks_{};
+  bool joint_attention_banks_{};  // J2 (MIRAGE_V41_JOINT_ATTENTION_BANKS, default on)
   std::vector<CUdeviceptr> joint_journals_;
   std::vector<std::array<MirageV41PrefillAttentionV1, layer_count>> joint_verify_args_;
   std::array<JointSpanBank, max_span_rows> joint_span_banks_{};
@@ -2248,6 +2318,9 @@ void set_joint_positions(bool& busy, v4st::SessionStates& states, model::ModelSe
 
 std::size_t PrefillSession::joint_verify_banks() const noexcept {
   return impl_->joint_verify ? impl_->joint_verify->max_banks() : 0;
+}
+bool PrefillSession::joint_attention_banks() const noexcept {
+  return impl_->joint_verify.has_value() && impl_->port.joint_attention_banks();
 }
 
 PrefillSession::JointSpanResult PrefillSession::joint_span(std::span<const JointSpanBank> banks,

@@ -68,7 +68,10 @@ SpanHead JointVerifyDriver::run(std::span<const JointSpanBank> banks, std::span<
       // M6: every row is a full row; its hc is this layer's attention input here.
       for (std::size_t third = 0; third < 3; ++third)
         if (layer == main_hidden_layers[third]) model_.export_main_hidden(layer, compact, 0, third);
-      for (std::size_t b = 0; b < banks.size(); ++b) model_.joint_span_attention(layer, b, collective_);
+      if (model_.joint_span_attention_banks(layer, collective_))
+        ++stats_.banked_layers;
+      else
+        for (std::size_t b = 0; b < banks.size(); ++b) model_.joint_span_attention(layer, b, collective_);
       model_.route_device(layer, compact);
       model_.window(layer, compact);
       model_.finish_window(layer, compact);

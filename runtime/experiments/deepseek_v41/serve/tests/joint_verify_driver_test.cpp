@@ -53,8 +53,9 @@ struct SpanModel final : sv::JointModelPort {
   std::array<sv::JointSpanBank, 8> banks{};
   std::size_t count{}, width{}, attentions{}, windows{}, exports{}, engrams{}, rollbacks{};
   std::array<std::size_t, 8> kept{};
-  bool windows_bound{true}, bad_head{};
+  bool windows_bound{true}, bad_head{}, banked{};
   int fail_layer{-1};
+  std::size_t banked_calls{};
 
   void joint_span_prepare(std::span<const sv::JointSpanBank> b, std::span<const std::int64_t> tokens) override {
     count = b.size();
@@ -69,6 +70,18 @@ struct SpanModel final : sv::JointModelPort {
     for (std::size_t j = 0; j < bank.rows; ++j) value[bank.offset + j] += history[bank.slot] + bank.position + j;
     ++attentions;
     events.push_back("attention" + std::to_string(index));
+  }
+  // J2: one call over every bank, each bank's rows from its own state.
+  bool joint_span_attention_banks(std::uint32_t layer, sv::CollectivePort&) override {
+    if (!banked) return false;
+    if (static_cast<int>(layer) == fail_layer) throw std::runtime_error("injected attention failure");
+    for (std::size_t index = 0; index < count; ++index) {
+      const auto& bank = banks.at(index);
+      for (std::size_t j = 0; j < bank.rows; ++j) value[bank.offset + j] += history[bank.slot] + bank.position + j;
+    }
+    ++banked_calls;
+    events.push_back("attention_banks");
+    return true;
   }
   void joint_span_rollback(std::span<const std::size_t> accepted) override {
     std::copy(accepted.begin(), accepted.end(), kept.begin());
@@ -191,6 +204,36 @@ void rows_follow_their_own_bank() {
   std::puts("joint verify driver: rows follow their own bank");
 }
 
+// J2: a port offering the banks call gets one attention call per layer, with
+// the same rows as the per-bank calls; a failure inside it fails closed.
+void banked_attention() {
+  sv::PrefillConfig config;
+  config.world = 4;
+  const std::array<sv::JointSpanBank, 3> banks{{{2, 9, 500, 4, 0}, {0, 3, 17, 1, 4}, {1, 5, 4000, 3, 5}}};
+  const std::array<std::int64_t, 8> tokens{11, 12, 13, 14, 21, 31, 32, 33};
+  SpanModel per_bank, banked;
+  banked.banked = true;
+  Collective p, q;
+  sv::JointVerifyDriver a(config, per_bank, p, 3), b(config, banked, q, 3);
+  a.run(banks, tokens);
+  b.run(banks, tokens);
+  check(banked.banked_calls == 40 && banked.attentions == 0 && b.stats().banked_layers == 40 &&
+            a.stats().banked_layers == 0 && per_bank.attentions == 120,
+        "one banks call per layer instead of one call per bank");
+  check(per_bank.value == banked.value, "the banks call's rows equal the per-bank calls'");
+  const std::vector<std::string> prefix{"prepare", "embed", "attention_banks", "ffn",
+                                        "engram",  "attention_banks", "ffn"};
+  check(std::equal(prefix.begin(), prefix.end(), banked.events.begin()), "per-layer order with the banks call");
+  b.rollback(std::array<std::size_t, 3>{1, 1, 1});
+  SpanModel failing;
+  failing.banked = true;
+  failing.fail_layer = 3;
+  Collective r;
+  sv::JointVerifyDriver c(config, failing, r, 3);
+  check(throws([&] { c.run(banks, tokens); }) && r.aborts == 1 && !c.healthy(), "a banks call failure fails closed");
+  std::puts("joint verify driver: banked attention");
+}
+
 void banks_validated_before_work() {
   sv::PrefillConfig config;
   config.world = 4;
@@ -274,6 +317,7 @@ void configuration() {
 
 int main() {
   rows_follow_their_own_bank();
+  banked_attention();
   banks_validated_before_work();
   failures_fail_closed();
   configuration();

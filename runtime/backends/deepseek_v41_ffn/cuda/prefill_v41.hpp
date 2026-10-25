@@ -230,6 +230,43 @@ cudaError_t mirage_v41_prefill_attention(const MirageV41Prefill* prefill,
                                          const MirageV41PrefillAttentionV1* args,
                                          cudaStream_t stream);
 
+// J2: one layer of a joint verify span over several banks (sessions) in one
+// call (world 4). `shared` carries what every bank shares: layer, rank/world,
+// the weights, hooks, Indexer ops, profile, workspace, and the per-row buffers
+// of the banks' rows concatenated (row r of bank b at shared row begin_b + r,
+// begin_b = rows of the banks before b); shared.rows = the total, project_rows
+// = window_end = 0 (every row full), position / state pointers / journal are
+// unused. Each bank brings its own position, session state and journal (both
+// as the single-bank call's). Contract: every bank's rows, state bytes and
+// journal are bit-identical to mirage_v41_prefill_attention on that bank's
+// arguments alone (same rows, same state; rolled back with
+// mirage_v41_prefill_journal_restore on those single-bank arguments). The
+// weight-reading steps (mHC, wkv, q_a, q_b, wo_a, wo_b, the compressor's
+// projections) run once over all rows (each output row's chain depends on its
+// own row only); positions, RoPE, window rings, compressor state, the Indexer
+// and the sparse attention stay per bank. Collectives per call: per bank its
+// Indexer lists all_gather (index sources with selecting rows, bank order),
+// then ONE WO-B all_reduce (or, total > 8, the P1 gather) over the total rows.
+typedef struct MirageV41PrefillAttentionBank {
+  int position;  // p0 of the bank's rows
+  int rows;      // >= 1, <= kMirageV41JournalMaxRows
+  void* window;
+  void* kv_cache;
+  void* index_cache;
+  int capacity;
+  float* kv_tail;
+  float* score_tail;
+  void* journal;  // optional (nullptr: none), as the single-bank call's
+  unsigned long long journal_bytes;
+} MirageV41PrefillAttentionBank;
+// Workspace bytes of a banks call of `banks` banks and `total_rows` rows at
+// `layer`, for every split of the rows into the banks.
+unsigned long long mirage_v41_prefill_attention_banks_workspace(int layer, int total_rows, int banks);
+cudaError_t mirage_v41_prefill_attention_banks(const MirageV41Prefill* prefill,
+                                               const MirageV41PrefillAttentionV1* shared,
+                                               const MirageV41PrefillAttentionBank* banks, int count,
+                                               cudaStream_t stream);
+
 // Final rows of a small span (speculative verify, V3 executor Y): per row
 // exactly the decode's final_norm node, i.e. out = rmsnorm(hc_pre(hc, pre_mix),
 // norm_weight) with the admitted glue deepseek_v41_hc_pre and
@@ -262,3 +299,5 @@ inline constexpr unsigned long long kMirageV41CandidateScratchBytes = 64ULL << 2
 inline constexpr unsigned long long kMirageV41TopkScratchBytes = 64ULL << 20;
 // Rows of a journaled span (distinct window-ring slots).
 inline constexpr int kMirageV41JournalMaxRows = 128;
+// Banks of one mirage_v41_prefill_attention_banks call.
+inline constexpr int kMirageV41AttentionMaxBanks = 8;

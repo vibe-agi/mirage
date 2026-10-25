@@ -2929,6 +2929,9 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
             "MIRAGE_V41_JOINT_VERIFY excludes MIRAGE_V41_JOINT_ROWS and MIRAGE_V41_MAIN_HIDDEN_TRACE");
     require(prefill.joint_verify_banks() == joint_verify_banks,
             "MIRAGE_V41_JOINT_VERIFY: the prefill session has no joint verify driver (span Windows)");
+    // J2: the span's collective sequence depends on it; every rank prints it.
+    std::cerr << "V4.1 J2 joint attention: rank=" << rank.rank
+              << " banks_call=" << (prefill.joint_attention_banks() ? 1 : 0) << std::endl;
   }
   auto hooks = replica_hooks(rank.rank, session, prefill, sampler, targets, fail,
                              rank.route_log.get(), metrics.get(), sink.get(), bridge.get(), joint_verify_banks);

@@ -3251,6 +3251,416 @@ void bench_span(const MirageV41Prefill* k, int rank, const std::vector<int>& pos
     }
 }
 
+// J2 gate (--multibank): mirage_v41_prefill_attention_banks against one
+// single-bank call per bank, world 4 on one GPU (no hooks: rank 0 scores every
+// owner's rows; the WO-B partial is the output). Every bank has its own
+// session state (seeded apart) and rows [begin_b, begin_b + rows_b) of the
+// shared row buffers; the reference runs mirage_v41_prefill_attention per
+// bank on a copy of the same state and rows. Per chain layer in order, then
+// zero tolerance on: every row buffer (hc, pre, ffn_input / post / comb,
+// lists, candidates), every bank's state (rings, KV, index keys, tails), every
+// (bank, layer) journal, and the state after journal_restore(accepted_b) of
+// every layer. Optional --multibank-bench: the same banks call vs the single
+// calls, stream time per layer kind.
+struct BankSpec {
+  int p0, rows;
+};
+void multibank_case(Gates& g, const MirageV41Prefill* k, const std::vector<int>& chain,
+                    const std::vector<BankSpec>& specs, std::uint64_t seed, bool bench) {
+  constexpr int world = 4;
+  const int count = static_cast<int>(specs.size());
+  const int ratio = kind_of(chain.front()).ratio;
+  int total = 0, max_position = 0;
+  std::vector<int> begin;
+  for (const auto& b : specs) {
+    begin.push_back(total);
+    total += b.rows;
+    max_position = std::max(max_position, b.p0 + b.rows);
+  }
+  std::string label = "multibank chain [";
+  for (std::size_t i = 0; i < chain.size(); ++i) label += (i ? "," : "") + std::to_string(chain[i]);
+  label += "] banks";
+  for (const auto& b : specs) label += " " + std::to_string(b.p0) + "+" + std::to_string(b.rows);
+  std::printf("-- %s\n", label.c_str());
+  static const MirageV41IndexerWorldOps world_ops{mirage_v41_indexer_scores_world,
+                                                  mirage_v41_indexer_scores_candidates_world};
+  std::vector<LayerWeights> weights;
+  for (int l : chain) weights.push_back(make_weights(l, seed + static_cast<std::uint64_t>(l)));
+  Buffer rope = make_rope_table(max_position + 16);
+  const int capacity = ratio == 0 ? 0 : max_position / ratio + 8;
+  // Each bank's state, then the reference's copy.
+  std::vector<ChainState> test(static_cast<std::size_t>(count)), ref(static_cast<std::size_t>(count));
+  for (int b = 0; b < count; ++b) {
+    test[static_cast<std::size_t>(b)].init(chain, capacity, seed * 31 + static_cast<std::uint64_t>(b) * 7 + 1);
+    ref[static_cast<std::size_t>(b)].copy_from(test[static_cast<std::size_t>(b)]);
+  }
+  auto make_rows = [&](int rows) {
+    RankRows r;
+    r.hc = Buffer(static_cast<std::size_t>(rows) * 40960);
+    r.pre = Buffer(static_cast<std::size_t>(rows) * 16);
+    r.ffn_input = Buffer(static_cast<std::size_t>(rows) * 10240);
+    r.ffn_post = Buffer(static_cast<std::size_t>(rows) * 16);
+    r.ffn_comb = Buffer(static_cast<std::size_t>(rows) * 64);
+    r.lists = Buffer(static_cast<std::size_t>(rows) * 2048);
+    r.cand = Buffer(static_cast<std::size_t>(rows) * 8192);
+    return r;
+  };
+  RankRows t = make_rows(total), r = make_rows(total);
+  rand_bf16(t.hc.p, t.hc.bytes / 2, seed + 5, -1.0F, 1.0F);
+  rand_f32(t.pre.p, t.pre.bytes / 4, seed + 6, 0.1F, 0.9F);
+  for (RankRows* x : {&t, &r}) {
+    CK(cudaMemset(x->ffn_input.p, 0, x->ffn_input.bytes));
+    CK(cudaMemset(x->ffn_post.p, 0, x->ffn_post.bytes));
+    CK(cudaMemset(x->ffn_comb.p, 0, x->ffn_comb.bytes));
+    CK(cudaMemset(x->lists.p, 0xff, x->lists.bytes));
+    CK(cudaMemset(x->cand.p, 0xff, x->cand.bytes));
+  }
+  CK(cudaMemcpy(r.hc.p, t.hc.p, t.hc.bytes, cudaMemcpyDeviceToDevice));
+  CK(cudaMemcpy(r.pre.p, t.pre.p, t.pre.bytes, cudaMemcpyDeviceToDevice));
+  std::size_t single_bytes = 0, banks_bytes = 0;
+  for (int l : chain) {
+    for (const auto& b : specs)
+      single_bytes = std::max<std::size_t>(single_bytes, mirage_v41_prefill_attention_workspace(l, b.rows));
+    banks_bytes = std::max<std::size_t>(banks_bytes, mirage_v41_prefill_attention_banks_workspace(l, total, count));
+  }
+  if (banks_bytes == 0) throw std::runtime_error("multibank workspace 0");
+  Buffer single_ws(single_bytes), banks_ws(banks_bytes);
+  // Journals per (bank, layer), test and reference, zeroed alike.
+  std::vector<Buffer> tj, rj;
+  for (int b = 0; b < count; ++b)
+    for (int l : chain) {
+      const auto bytes = mirage_v41_prefill_journal_bytes(l, specs[static_cast<std::size_t>(b)].rows);
+      tj.emplace_back(bytes);
+      rj.emplace_back(bytes);
+      CK(cudaMemset(tj.back().p, 0, bytes));
+      CK(cudaMemset(rj.back().p, 0, bytes));
+    }
+  CK(cudaDeviceSynchronize());
+  cudaStream_t s;
+  CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+  auto bank_args = [&](RankRows& rows, ChainState& st, std::size_t li, int b, void* ws, std::size_t ws_bytes,
+                       Buffer& journal) {
+    MirageV41PrefillAttentionV1 a = attention_args(weights[li], 0, st, rope.as<float>(), rows,
+                                                   begin[static_cast<std::size_t>(b)],
+                                                   specs[static_cast<std::size_t>(b)].p0,
+                                                   specs[static_cast<std::size_t>(b)].rows, ws, ws_bytes);
+    a.world = world;
+    a.indexer = &test_ops();
+    a.indexer_world = &world_ops;
+    a.journal = journal.p;
+    a.journal_bytes = journal.bytes;
+    return a;
+  };
+  auto shared_args = [&](std::size_t li) {
+    MirageV41PrefillAttentionV1 a = attention_args(weights[li], 0, test[0], rope.as<float>(), t, 0, 0, total,
+                                                   banks_ws.p, banks_bytes);
+    a.world = world;
+    a.indexer = &test_ops();
+    a.indexer_world = &world_ops;
+    return a;
+  };
+  auto banks_of = [&](std::size_t li) {
+    std::vector<MirageV41PrefillAttentionBank> banks;
+    for (int b = 0; b < count; ++b) {
+      ChainState& st = test[static_cast<std::size_t>(b)];
+      Buffer& j = tj[static_cast<std::size_t>(b) * chain.size() + li];
+      banks.push_back(MirageV41PrefillAttentionBank{specs[static_cast<std::size_t>(b)].p0,
+                                                    specs[static_cast<std::size_t>(b)].rows,
+                                                    st.rings.at(chain[li]).p, st.kv.p, st.index.p, st.capacity,
+                                                    st.kv_tail.as<float>(), st.score_tail.as<float>(), j.p, j.bytes});
+    }
+    return banks;
+  };
+  for (std::size_t li = 0; li < chain.size(); ++li) {
+    for (int b = 0; b < count; ++b) {
+      auto a = bank_args(r, ref[static_cast<std::size_t>(b)], li, b, single_ws.p, single_bytes,
+                         rj[static_cast<std::size_t>(b) * chain.size() + li]);
+      CK(mirage_v41_prefill_attention(k, &a, s));
+    }
+    const auto shared = shared_args(li);
+    const auto banks = banks_of(li);
+    const cudaError_t status = mirage_v41_prefill_attention_banks(k, &shared, banks.data(), count, s);
+    g.record(label + " layer " + std::to_string(chain[li]) + " status", status == cudaSuccess ? 0 : 1, 1);
+    if (status != cudaSuccess) {
+      CK(cudaStreamDestroy(s));
+      return;
+    }
+    CK(cudaStreamSynchronize(s));
+  }
+  const auto n = static_cast<std::size_t>(total);
+  g.compare(label + " hc", t.hc.p, r.hc.p, n * 40960);
+  g.compare(label + " pre", t.pre.p, r.pre.p, n * 16, 4);
+  g.compare(label + " ffn_input", t.ffn_input.p, r.ffn_input.p, n * 10240);
+  g.compare(label + " ffn_post", t.ffn_post.p, r.ffn_post.p, n * 16, 4);
+  g.compare(label + " ffn_comb", t.ffn_comb.p, r.ffn_comb.p, n * 64, 4);
+  g.compare(label + " lists", t.lists.p, r.lists.p, n * 2048, 4);
+  g.compare(label + " candidates", t.cand.p, r.cand.p, n * 8192, 4);
+  auto compare_state = [&](const std::string& what) {
+    for (int b = 0; b < count; ++b) {
+      const ChainState& x = test[static_cast<std::size_t>(b)];
+      const ChainState& y = ref[static_cast<std::size_t>(b)];
+      const std::string name = label + " bank " + std::to_string(b) + " " + what;
+      for (int l : chain) g.compare(name + " ring " + std::to_string(l), x.rings.at(l).p, y.rings.at(l).p, 128 * 1024);
+      if (x.capacity > 0) {
+        g.compare(name + " kv", x.kv.p, y.kv.p, x.kv.bytes);
+        g.compare(name + " index keys", x.index.p, y.index.p, x.index.bytes);
+        g.compare(name + " kv_tail", x.kv_tail.p, y.kv_tail.p, x.kv_tail.bytes, 4);
+        g.compare(name + " score_tail", x.score_tail.p, y.score_tail.p, x.score_tail.bytes, 4);
+      }
+    }
+  };
+  compare_state("state");
+  for (std::size_t i = 0; i < tj.size(); ++i)
+    g.compare(label + " journal " + std::to_string(i), tj[i].p, rj[i].p, tj[i].bytes, 1);
+  // Roll every bank back to accepted_b rows (the binding's per-bank restore
+  // with the single-bank arguments), layer by layer.
+  for (int b = 0; b < count; ++b) {
+    const int accepted = (specs[static_cast<std::size_t>(b)].rows + 1) / 2;
+    for (std::size_t li = 0; li < chain.size(); ++li) {
+      auto at = bank_args(t, test[static_cast<std::size_t>(b)], li, b, banks_ws.p, banks_bytes,
+                          tj[static_cast<std::size_t>(b) * chain.size() + li]);
+      auto ar = bank_args(r, ref[static_cast<std::size_t>(b)], li, b, single_ws.p, single_bytes,
+                          rj[static_cast<std::size_t>(b) * chain.size() + li]);
+      CK(mirage_v41_prefill_journal_restore(&at, accepted, s));
+      CK(mirage_v41_prefill_journal_restore(&ar, accepted, s));
+    }
+  }
+  CK(cudaStreamSynchronize(s));
+  compare_state("restored");
+  if (bench) {
+    // Timing only (state rewritten in place): the banks call vs the single calls, per layer.
+    cudaEvent_t e0, e1;
+    CK(cudaEventCreate(&e0));
+    CK(cudaEventCreate(&e1));
+    for (std::size_t li = 0; li < chain.size(); ++li) {
+      auto time = [&](auto&& launch) {
+        for (int warm = 0; warm < 2; ++warm) launch();
+        std::vector<double> us;
+        for (int rep = 0; rep < 20; ++rep) {
+          CK(cudaStreamSynchronize(s));
+          CK(cudaEventRecord(e0, s));
+          launch();
+          CK(cudaEventRecord(e1, s));
+          CK(cudaEventSynchronize(e1));
+          float ms = 0;
+          CK(cudaEventElapsedTime(&ms, e0, e1));
+          us.push_back(ms * 1000.0);
+        }
+        std::sort(us.begin(), us.end());
+        return us[us.size() / 2];
+      };
+      const double singles = time([&] {
+        for (int b = 0; b < count; ++b) {
+          auto a = bank_args(r, ref[static_cast<std::size_t>(b)], li, b, single_ws.p, single_bytes,
+                             rj[static_cast<std::size_t>(b) * chain.size() + li]);
+          CK(mirage_v41_prefill_attention(k, &a, s));
+        }
+      });
+      const auto shared = shared_args(li);
+      const auto banks = banks_of(li);
+      const double banked = time([&] { CK(mirage_v41_prefill_attention_banks(k, &shared, banks.data(), count, s)); });
+      std::printf("multibank-bench %s layer %2d: single calls %.1f us, banks call %.1f us\n", label.c_str(), chain[li],
+                  singles, banked);
+    }
+    CK(cudaEventDestroy(e0));
+    CK(cudaEventDestroy(e1));
+  }
+  CK(cudaStreamDestroy(s));
+}
+
+// The same gate with four TP4 ranks (host threads, Loop4 hooks: the Indexer
+// owner split with the per-bank lists all-gathers, ONE FP32 R4 all-reduce of
+// the banks call's WO-B partials, or the P1 BF16 gather above 8 rows) against
+// the single-bank calls with the same hooks: every rank's rows / state /
+// journals equal its reference's, and every rank's output rows equal rank 0's.
+void multibank_tp4_case(Gates& g, const MirageV41Prefill* k, const std::vector<int>& chain,
+                        const std::vector<BankSpec>& specs, std::uint64_t seed) {
+  constexpr int world = 4;
+  const int count = static_cast<int>(specs.size());
+  const int ratio = kind_of(chain.front()).ratio;
+  int total = 0, max_position = 0;
+  std::vector<int> begin;
+  for (const auto& b : specs) {
+    begin.push_back(total);
+    total += b.rows;
+    max_position = std::max(max_position, b.p0 + b.rows);
+  }
+  std::string label = "multibank TP4 chain [";
+  for (std::size_t i = 0; i < chain.size(); ++i) label += (i ? "," : "") + std::to_string(chain[i]);
+  label += "] banks";
+  for (const auto& b : specs) label += " " + std::to_string(b.p0) + "+" + std::to_string(b.rows);
+  std::printf("-- %s\n", label.c_str());
+  static const MirageV41IndexerWorldOps world_ops{mirage_v41_indexer_scores_world,
+                                                  mirage_v41_indexer_scores_candidates_world};
+  std::vector<LayerWeights> weights;
+  for (int l : chain) weights.push_back(make_weights(l, seed + static_cast<std::uint64_t>(l)));
+  Buffer rope = make_rope_table(max_position + 16);
+  const int capacity = ratio == 0 ? 0 : max_position / ratio + 8;
+  std::size_t single_bytes = 0, banks_bytes = 0;
+  for (int l : chain) {
+    for (const auto& b : specs)
+      single_bytes = std::max<std::size_t>(single_bytes, mirage_v41_prefill_attention_workspace(l, b.rows));
+    banks_bytes = std::max<std::size_t>(banks_bytes, mirage_v41_prefill_attention_banks_workspace(l, total, count));
+  }
+  struct Rank {
+    std::vector<ChainState> test, ref;
+    RankRows t, r;
+    Buffer single_ws, banks_ws;
+    std::vector<Buffer> tj, rj;
+    cudaError_t status{cudaSuccess};
+  };
+  auto make_rows = [&](RankRows& x) {
+    const auto n = static_cast<std::size_t>(total);
+    x.hc = Buffer(n * 40960);
+    x.pre = Buffer(n * 16);
+    x.ffn_input = Buffer(n * 10240);
+    x.ffn_post = Buffer(n * 16);
+    x.ffn_comb = Buffer(n * 64);
+    x.lists = Buffer(n * 2048);
+    x.cand = Buffer(n * 8192);
+    CK(cudaMemset(x.ffn_input.p, 0, x.ffn_input.bytes));
+    CK(cudaMemset(x.ffn_post.p, 0, x.ffn_post.bytes));
+    CK(cudaMemset(x.ffn_comb.p, 0, x.ffn_comb.bytes));
+    CK(cudaMemset(x.lists.p, 0xff, x.lists.bytes));
+    CK(cudaMemset(x.cand.p, 0xff, x.cand.bytes));
+    rand_bf16(x.hc.p, x.hc.bytes / 2, seed + 5, -1.0F, 1.0F);
+    rand_f32(x.pre.p, x.pre.bytes / 4, seed + 6, 0.1F, 0.9F);
+  };
+  std::vector<std::unique_ptr<Rank>> ranks;
+  for (int q = 0; q < world; ++q) {
+    auto rank = std::make_unique<Rank>();
+    rank->test.resize(static_cast<std::size_t>(count));
+    rank->ref.resize(static_cast<std::size_t>(count));
+    for (int b = 0; b < count; ++b) {
+      rank->test[static_cast<std::size_t>(b)].init(chain, capacity, seed * 31 + static_cast<std::uint64_t>(b) * 7 + 1);
+      rank->ref[static_cast<std::size_t>(b)].copy_from(rank->test[static_cast<std::size_t>(b)]);
+    }
+    make_rows(rank->t);
+    make_rows(rank->r);
+    rank->single_ws = Buffer(single_bytes);
+    rank->banks_ws = Buffer(banks_bytes);
+    for (int b = 0; b < count; ++b)
+      for (int l : chain) {
+        const auto bytes = mirage_v41_prefill_journal_bytes(l, specs[static_cast<std::size_t>(b)].rows);
+        rank->tj.emplace_back(bytes);
+        rank->rj.emplace_back(bytes);
+        CK(cudaMemset(rank->tj.back().p, 0, bytes));
+        CK(cudaMemset(rank->rj.back().p, 0, bytes));
+      }
+    ranks.push_back(std::move(rank));
+  }
+  CK(cudaDeviceSynchronize());
+  Loop4 loop;
+  std::array<Loop4Rank, 4> hooks{{{&loop, 0}, {&loop, 1}, {&loop, 2}, {&loop, 3}}};
+  auto bank_args = [&](int q, RankRows& rows, ChainState& st, std::size_t li, int b, void* ws, std::size_t ws_bytes,
+                       Buffer& journal) {
+    MirageV41PrefillAttentionV1 a = attention_args(weights[li], 0, st, rope.as<float>(), rows,
+                                                   begin[static_cast<std::size_t>(b)],
+                                                   specs[static_cast<std::size_t>(b)].p0,
+                                                   specs[static_cast<std::size_t>(b)].rows, ws, ws_bytes);
+    a.world = world;
+    a.rank = q;
+    a.indexer = &test_ops();
+    a.indexer_world = &world_ops;
+    a.all_reduce = loop4_reduce;
+    a.all_gather = loop4_gather;
+    a.collective = &hooks[static_cast<std::size_t>(q)];
+    a.journal = journal.p;
+    a.journal_bytes = journal.bytes;
+    return a;
+  };
+  auto run = [&](int q) {
+    CK(cudaSetDevice(0));
+    Rank& x = *ranks[static_cast<std::size_t>(q)];
+    cudaStream_t s{};
+    CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+    for (std::size_t li = 0; li < chain.size() && x.status == cudaSuccess; ++li) {
+      for (int b = 0; b < count && x.status == cudaSuccess; ++b) {
+        auto a = bank_args(q, x.r, x.ref[static_cast<std::size_t>(b)], li, b, x.single_ws.p, single_bytes,
+                           x.rj[static_cast<std::size_t>(b) * chain.size() + li]);
+        x.status = mirage_v41_prefill_attention(k, &a, s);
+      }
+      auto shared = attention_args(weights[li], 0, x.test[0], rope.as<float>(), x.t, 0, 0, total, x.banks_ws.p, banks_bytes);
+      shared.world = world;
+      shared.rank = q;
+      shared.indexer = &test_ops();
+      shared.indexer_world = &world_ops;
+      shared.all_reduce = loop4_reduce;
+      shared.all_gather = loop4_gather;
+      shared.collective = &hooks[static_cast<std::size_t>(q)];
+      std::vector<MirageV41PrefillAttentionBank> banks;
+      for (int b = 0; b < count; ++b) {
+        ChainState& st = x.test[static_cast<std::size_t>(b)];
+        Buffer& j = x.tj[static_cast<std::size_t>(b) * chain.size() + li];
+        banks.push_back(MirageV41PrefillAttentionBank{specs[static_cast<std::size_t>(b)].p0,
+                                                      specs[static_cast<std::size_t>(b)].rows,
+                                                      st.rings.at(chain[li]).p, st.kv.p, st.index.p, st.capacity,
+                                                      st.kv_tail.as<float>(), st.score_tail.as<float>(), j.p, j.bytes});
+      }
+      if (x.status == cudaSuccess) x.status = mirage_v41_prefill_attention_banks(k, &shared, banks.data(), count, s);
+      CK(cudaStreamSynchronize(s));
+    }
+    CK(cudaStreamDestroy(s));
+  };
+  std::vector<std::thread> threads;
+  for (int q = 1; q < world; ++q) threads.emplace_back(run, q);
+  run(0);
+  for (auto& t : threads) t.join();
+  const auto n = static_cast<std::size_t>(total);
+  for (int q = 0; q < world; ++q) {
+    Rank& x = *ranks[static_cast<std::size_t>(q)];
+    const std::string name = label + " rank " + std::to_string(q);
+    g.record(name + " status", x.status == cudaSuccess ? 0 : 1, 1);
+    if (x.status != cudaSuccess) return;
+    g.compare(name + " hc", x.t.hc.p, x.r.hc.p, n * 40960);
+    g.compare(name + " pre", x.t.pre.p, x.r.pre.p, n * 16, 4);
+    g.compare(name + " ffn_input", x.t.ffn_input.p, x.r.ffn_input.p, n * 10240);
+    g.compare(name + " ffn_post", x.t.ffn_post.p, x.r.ffn_post.p, n * 16, 4);
+    g.compare(name + " ffn_comb", x.t.ffn_comb.p, x.r.ffn_comb.p, n * 64, 4);
+    g.compare(name + " lists", x.t.lists.p, x.r.lists.p, n * 2048, 4);
+    g.compare(name + " candidates", x.t.cand.p, x.r.cand.p, n * 8192, 4);
+    if (q != 0) g.compare(name + " hc == rank 0", x.t.hc.p, ranks[0]->t.hc.p, n * 40960);
+    for (int b = 0; b < count; ++b) {
+      const ChainState& u = x.test[static_cast<std::size_t>(b)];
+      const ChainState& v = x.ref[static_cast<std::size_t>(b)];
+      const std::string bank = name + " bank " + std::to_string(b);
+      for (int l : chain) g.compare(bank + " ring " + std::to_string(l), u.rings.at(l).p, v.rings.at(l).p, 128 * 1024);
+      if (u.capacity > 0) {
+        g.compare(bank + " kv", u.kv.p, v.kv.p, u.kv.bytes);
+        g.compare(bank + " index keys", u.index.p, v.index.p, u.index.bytes);
+        g.compare(bank + " tails", u.kv_tail.p, v.kv_tail.p, u.kv_tail.bytes, 4);
+        g.compare(bank + " score tails", u.score_tail.p, v.score_tail.p, u.score_tail.bytes, 4);
+      }
+    }
+    for (std::size_t i = 0; i < x.tj.size(); ++i)
+      g.compare(name + " journal " + std::to_string(i), x.tj[i].p, x.rj[i].p, x.tj[i].bytes, 1);
+  }
+}
+
+void multibank_gates(Gates& g, const MirageV41Prefill* k, bool quick, bool bench) {
+  const std::vector<std::vector<int>> chains = {{0}, {1}, {2, 3}, {14}, {20, 21, 24}};
+  // Ring wrap, ratio-2 odd starts and group edges, the S5 owner boundary
+  // (1024 at world 4), Indexer prefix vs selecting banks side by side, p0 = 0,
+  // two banks at the same position, three banks, totals of 8 (the serve's
+  // cap) and above 8 (12, 16: the few-row kernels' fallbacks).
+  std::vector<std::vector<BankSpec>> cases = {
+      {{127, 2}, {128, 2}},          {{1001, 3}, {300, 1}},        {{2045, 4}, {1022, 4}},
+      {{5, 1}, {20095, 3}, {1023, 2}}, {{500, 4}, {500, 4}},       {{0, 1}, {1, 1}},
+      {{4094, 1}, {2047, 7}},        {{3000, 6}, {4094, 6}},       {{16, 8}, {130, 8}}};
+  if (quick) cases = {{{127, 2}, {128, 2}}, {{2045, 4}, {1022, 4}}, {{5, 1}, {20095, 3}, {1023, 2}}, {{3000, 6}, {4094, 6}}};
+  std::uint64_t seed = 9000;
+  for (const auto& chain : chains)
+    for (const auto& c : cases) multibank_case(g, k, chain, c, ++seed, bench);
+  if (bench) return;
+  // Four ranks with the collectives: the owner split (1024-row blocks), mixed
+  // Indexer regimes, three banks, and a 12-row call (the P1 gather path).
+  const std::vector<std::vector<BankSpec>> tp4 = {
+      {{2045, 4}, {1022, 4}}, {{5, 1}, {20095, 3}, {1023, 2}}, {{3000, 6}, {4094, 6}}, {{127, 2}, {128, 2}}};
+  for (const auto& chain : chains)
+    for (std::size_t i = 0; i < tp4.size(); ++i)
+      if (!quick || i < 3) multibank_tp4_case(g, k, chain, tp4[i], ++seed);
+}
+
 // Layer-major prefill attention at TP world 4 (P1): one rank, no-op
 // collectives (the rank scores only the rows it owns, as in serving), one span
 // of `rows` full rows per layer at each p0. Per (rank, layer, p0): the call's
@@ -3443,7 +3853,7 @@ int main(int argc, char** argv) {
   bool quick = false, components = true, layers = true, anchor = true, run_bench = false, null_scorer = false,
        verify = false, small_bench = false, span_bench = false, prefill_bench = false;
   int prefill_rows = 4096;
-  bool wo_gather = false, owner = false;
+  bool wo_gather = false, owner = false, multibank = false, multibank_bench = false;
   std::vector<int> wo_a_bench_rows;
   std::vector<int> prefill_ranks{0, 1, 2, 3};
   int span_rank = 0;
@@ -3464,6 +3874,8 @@ int main(int argc, char** argv) {
     else if (a == "--bench-prefill") prefill_bench = true, components = layers = anchor = false;
     else if (a == "--wo-gather") wo_gather = true, components = layers = anchor = false;
     else if (a == "--owner-dump") owner = true, components = layers = anchor = false;
+    else if (a == "--multibank") multibank = true, components = layers = anchor = false;
+    else if (a == "--multibank-bench") multibank = multibank_bench = true, components = layers = anchor = false;
     else if (a == "--bench-wo-a") wo_a_bench_rows = {512, 4096, 32768}, components = layers = anchor = false;
     else if (a.rfind("--bench-wo-a=", 0) == 0)
       wo_a_bench_rows = parse_list(a.substr(13)), components = layers = anchor = false;
@@ -3510,6 +3922,8 @@ int main(int argc, char** argv) {
     if (components && !joint_components) wo_a_tile_gates(&g, {});
     if (!wo_a_bench_rows.empty()) wo_a_tile_gates(nullptr, wo_a_bench_rows);
     if (owner) owner_dump(k);
+    // J2: with --components too (the multi-bank component gate), quick set under --quick.
+    if (multibank || (components && !joint_components)) multibank_gates(g, k, quick && !multibank, multibank_bench);
     if(joint_components) {
       // Joint attention is intentionally one row per history with one reused
       // workspace. Exercise distinct synthetic banks at both parity/owner

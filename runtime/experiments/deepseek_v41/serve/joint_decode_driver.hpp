@@ -84,6 +84,11 @@ class JointModelPort : public ModelPort {
   virtual void joint_span_attention(std::uint32_t, std::size_t, CollectivePort&) {
     throw std::runtime_error("joint verify spans are not supported by this port");
   }
+  // J2: every bank's attention of `layer` in one call (the weight-reading
+  // steps once over all rows, each bank's rows bit-identical to its own
+  // joint_span_attention). false: not offered (MIRAGE_V41_JOINT_ATTENTION_BANKS=0
+  // or another port); the driver then calls joint_span_attention per bank.
+  virtual bool joint_span_attention_banks(std::uint32_t, CollectivePort&) { return false; }
   // After the span: bank b keeps rows < accepted[b] (journal restore of the
   // rest and of its token-cache entries).
   virtual void joint_span_rollback(std::span<const std::size_t>) {
@@ -128,6 +133,7 @@ class JointDecodeDriver final {
 // aborts the collective and poisons the driver.
 struct JointVerifyStats final {
   std::uint64_t calls{}, banks{}, rows{}, failures{};
+  std::uint64_t banked_layers{};  // J2: layers whose attention ran as one call over every bank
 };
 class JointVerifyDriver final {
  public:

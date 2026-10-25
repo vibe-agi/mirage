@@ -189,6 +189,9 @@ class PrefillSession final {
   void joint_span_commit(std::span<const std::size_t> kept);
   // 0: joint verify spans are off.
   [[nodiscard]] std::size_t joint_verify_banks() const noexcept;
+  // J2: joint verify spans run each layer's attention as one call over every
+  // bank (MIRAGE_V41_JOINT_ATTENTION_BANKS, default on with joint verify).
+  [[nodiscard]] bool joint_attention_banks() const noexcept;
   void poison_joint() noexcept;
   [[nodiscard]] bool joint_failed() const noexcept;
   [[nodiscard]] const JointDecodeStats& joint_stats() const noexcept;

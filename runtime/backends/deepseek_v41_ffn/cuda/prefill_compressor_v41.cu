@@ -140,4 +140,85 @@ cudaError_t compressor(const MirageV41Prefill& k, const CompressorArgs& a, cudaS
   return act_quant(k.fp4_compressed, rows, rows, a.scales, 32, count, stream);
 }
 
+// J2: compressor() with the projections over every bank's rows at once. Per
+// bank the steps after compressor()'s projections, in its order, on its rows.
+cudaError_t compressor_banks(const MirageV41Prefill& k, const CompressorArgs* banks, const int* begin, int count,
+                             const void* x_all, int total, void* projected, cudaStream_t stream) {
+  if (count <= 0 || total <= 0 || banks == nullptr || begin == nullptr || projected == nullptr || x_all == nullptr)
+    return cudaErrorInvalidValue;
+  const int ratio = banks[0].ratio;
+  for (int b = 0; b < count; ++b)
+    if (banks[b].ratio != ratio || (ratio != 1 && ratio != 2) || banks[b].wkv != banks[0].wkv ||
+        banks[b].wgate != banks[0].wgate || banks[b].rows <= 0 || begin[b] < 0 || begin[b] + banks[b].rows > total ||
+        banks[b].x != static_cast<const __nv_bfloat16*>(x_all) + static_cast<std::size_t>(begin[b]) * 5120)
+      return cudaErrorInvalidValue;
+  auto* kv_all = static_cast<float*>(projected);
+  auto* score_all = kv_all + static_cast<std::size_t>(total) * 512;
+  auto* rows_all = static_cast<__nv_bfloat16*>(projected);
+  cudaError_t status = cudaSuccess;
+  // The projections of every row: compressor()'s calls at `total` rows (the
+  // gemvx chains and tree are per output row: gemvx_rows == gemvx bit for bit).
+  if (ratio == 2) {
+    status = gemvx_rows(x_all, 5120, banks[0].wkv, banks[0].wgate, true, kv_all, score_all, 512, false, total, 512, 5120,
+                        32, stream);
+    if (status == cudaErrorInvalidValue &&
+        ((status = gemvx(x_all, 5120, banks[0].wkv, true, kv_all, 512, false, total, 512, 5120, 32, stream)) ==
+         cudaSuccess))
+      status = gemvx(x_all, 5120, banks[0].wgate, true, score_all, 512, false, total, 512, 5120, 32, stream);
+  } else {
+    status = gemvx_rows(x_all, 5120, banks[0].wkv, nullptr, false, rows_all, nullptr, 512, true, total, 512, 5120, 16,
+                        stream);
+    if (status == cudaErrorInvalidValue)
+      status = gemvx(x_all, 5120, banks[0].wkv, false, rows_all, 512, true, total, 512, 5120, 16, stream);
+  }
+  if (status != cudaSuccess) return status;
+  for (int b = 0; b < count; ++b) {
+    const CompressorArgs& a = banks[b];
+    const auto at = static_cast<std::size_t>(begin[b]) * 512;
+    auto* kv_cache = static_cast<__nv_bfloat16*>(a.kv_cache);
+    auto* index_cache = static_cast<__nv_bfloat16*>(a.index_cache);
+    int first = 0, rows_new = 0;
+    if (ratio == 2) {
+      const float* kv_rows = kv_all + at;
+      const float* score_rows = score_all + at;
+      // The journal's [2][rows][512]: the bank's kv rows, then its score rows.
+      const std::size_t bytes = static_cast<std::size_t>(a.rows) * 512 * 4;
+      if (a.journal_projections != nullptr &&
+          ((status = cudaMemcpyAsync(a.journal_projections, kv_rows, bytes, cudaMemcpyDeviceToDevice, stream)) !=
+               cudaSuccess ||
+           (status = cudaMemcpyAsync(a.journal_projections + static_cast<std::size_t>(a.rows) * 512, score_rows, bytes,
+                                     cudaMemcpyDeviceToDevice, stream)) != cudaSuccess))
+        return status;
+      first = a.p0 / 2;
+      rows_new = (a.p0 + a.rows) / 2 - first;
+      if (rows_new > 0)
+        pool_norm_rows<<<static_cast<unsigned>(rows_new), 256, 0, stream>>>(
+            kv_rows, score_rows, a.kv_tail, a.score_tail, static_cast<const __nv_bfloat16*>(a.norm), kv_cache, a.p0,
+            first);
+      store_tails<<<4, 256, 0, stream>>>(kv_rows, score_rows, a.kv_tail, a.score_tail, a.p0, a.rows);
+      if ((status = cudaGetLastError()) != cudaSuccess) return status;
+    } else {
+      // The bank's projected rows -> its compressed rows (the glue rmsnorm is
+      // one CTA per row; out of place here, in place in compressor(): the same bits).
+      first = a.p0;
+      rows_new = a.rows;
+      if ((status = rmsnorm(k, rows_all + at, a.norm, kv_cache + static_cast<std::size_t>(first) * 512, 512, a.rows,
+                            stream)) != cudaSuccess)
+        return status;
+    }
+    if (rows_new <= 0) continue;
+    __nv_bfloat16* rows = kv_cache + static_cast<std::size_t>(first) * 512;
+    __nv_bfloat16* keys = index_cache + static_cast<std::size_t>(first) * 128;
+    if ((status = gemvx_v16(rows, 512, a.wk, keys, 128, rows_new, 128, 512, stream)) != cudaSuccess ||
+        (status = rmsnorm(k, keys, a.k_norm, keys, 128, rows_new, stream)) != cudaSuccess ||
+        (status = index_rope_rows(keys, 1, a.rope, first * a.ratio, a.ratio, rows_new, stream)) != cudaSuccess ||
+        (status = act_quant(k.fp4_index, keys, keys, a.scales, 4, rows_new, stream)) != cudaSuccess ||
+        (status = rope_rows(rows, 512, 0, rows, 512, 0, 1, a.rope, first * a.ratio, a.ratio, rows_new, false,
+                            stream)) != cudaSuccess ||
+        (status = act_quant(k.fp4_compressed, rows, rows, a.scales, 32, rows_new, stream)) != cudaSuccess)
+      return status;
+  }
+  return cudaSuccess;
+}
+
 }  // namespace mirage_v41_prefill

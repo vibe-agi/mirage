@@ -442,6 +442,172 @@ __global__ void commit_ring(const uint4* __restrict__ combined, uint4* __restric
       combined[static_cast<std::size_t>(128 + position - p0) * 64 + vector];
 }
 
+// ---- J2: joint verify spans of several banks (mirage_v41_prefill_attention_banks)
+constexpr int kMaxBanks = kMirageV41AttentionMaxBanks;
+// Kernel parameter: bank b owns rows [begin[b], begin[b + 1]) at positions
+// p0[b] + (row - begin[b]). Every array index below is a compile-time
+// constant (unrolled selection), so nothing spills to local memory.
+struct BankRows {
+  int count;
+  int begin[kMaxBanks + 1];
+  int p0[kMaxBanks];
+};
+__device__ __forceinline__ int bank_of(const BankRows& banks, int row) {
+  int bank = 0;
+#pragma unroll
+  for (int j = 1; j < kMaxBanks; ++j)
+    if (j < banks.count && row >= banks.begin[j]) bank = j;
+  return bank;
+}
+template <class T>
+__device__ __forceinline__ T select_bank(const T (&values)[kMaxBanks], int bank) {
+  T value = values[0];
+#pragma unroll
+  for (int j = 1; j < kMaxBanks; ++j)
+    if (j == bank) value = values[j];
+  return value;
+}
+__device__ __forceinline__ int select_int(const int (&values)[kMaxBanks + 1], int bank) {
+  int value = values[0];
+#pragma unroll
+  for (int j = 1; j <= kMaxBanks; ++j)
+    if (j == bank) value = values[j];
+  return value;
+}
+
+// rope_kernel's in-place mode (dims 448..511 of each head) with each row at its
+// bank's position: the same rotate_pair per element.
+template <bool Table>
+__global__ void rope_banks_kernel(__nv_bfloat16* values, long long ld, long long chunk, int heads, const float* table,
+                                  BankRows banks, int inverse) {
+  const int index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+  if (index >= heads * 8) return;
+  const int row = static_cast<int>(blockIdx.y);
+  const int head = index / 8;
+  const int vector = 56 + index % 8;
+  const std::size_t offset = static_cast<std::size_t>(head / 16) * chunk + static_cast<std::size_t>(row) * ld +
+                             (head % 16) * 512 + vector * 8;
+  uint4 v = *reinterpret_cast<const uint4*>(values + offset);
+  const int bank = bank_of(banks, row);
+  const int position = select_bank(banks.p0, bank) + (row - select_int(banks.begin, bank));
+  unsigned words[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int pair = (vector - 56) * 4 + i;
+    unsigned short re, im;
+    rotate_pair<Table>(bf_lo(words[i]), bf_hi(words[i]), pair, position, table, inverse != 0, re, im);
+    words[i] = static_cast<unsigned>(re) | (static_cast<unsigned>(im) << 16);
+  }
+  *reinterpret_cast<uint4*>(values + offset) = make_uint4(words[0], words[1], words[2], words[3]);
+}
+cudaError_t rope_banks(void* values, long long ld, long long chunk, int heads, const float* table,
+                       const BankRows& banks, int rows, bool inverse, cudaStream_t stream) {
+  if (rows <= 0) return cudaSuccess;
+  const dim3 grid(static_cast<unsigned>((heads * 8 + 255) / 256), static_cast<unsigned>(rows));
+  if (table != nullptr)
+    rope_banks_kernel<true><<<grid, 256, 0, stream>>>(static_cast<__nv_bfloat16*>(values), ld, chunk, heads, table,
+                                                      banks, inverse ? 1 : 0);
+  else
+    rope_banks_kernel<false><<<grid, 256, 0, stream>>>(static_cast<__nv_bfloat16*>(values), ld, chunk, heads, table,
+                                                       banks, inverse ? 1 : 0);
+  return cudaGetLastError();
+}
+
+// The banks' combined windows, back to back: bank b's [128 + rows_b][512] at
+// row 128 b + begin[b] (its ring copy, then its span rows from `staged`, the
+// window KV of every row). One CTA (64 x 16 B) per combined row.
+struct BankRings {
+  const uint4* ring[kMaxBanks];
+};
+__global__ void assemble_windows(BankRings rings, BankRows banks, const uint4* __restrict__ staged,
+                                 uint4* __restrict__ combined) {
+  const int g = static_cast<int>(blockIdx.x), v = static_cast<int>(threadIdx.x);
+  // Bank of combined row g: the last b with 128 b + begin[b] <= g.
+  int bank = 0;
+#pragma unroll
+  for (int j = 1; j < kMaxBanks; ++j)
+    if (j < banks.count && g >= 128 * j + banks.begin[j]) bank = j;
+  const int local = g - 128 * bank - select_int(banks.begin, bank);
+  const uint4* source = local < 128 ? select_bank(rings.ring, bank) + static_cast<std::size_t>(local) * 64
+                                    : staged + static_cast<std::size_t>(select_int(banks.begin, bank) + local - 128) * 64;
+  combined[static_cast<std::size_t>(g) * 64 + v] = source[v];
+}
+// commit_ring of every bank (blockIdx.y = bank): slot s <- the bank's newest
+// span row r with (p0 + r) % 128 == s.
+struct BankRingsOut {
+  uint4* ring[kMaxBanks];
+};
+__global__ void commit_rings(const uint4* __restrict__ combined, BankRingsOut rings, BankRows banks) {
+  const int bank = static_cast<int>(blockIdx.y);
+  const int vector = static_cast<int>(threadIdx.x);
+  const int slot = static_cast<int>(blockIdx.x);
+  const int begin = select_int(banks.begin, bank), rows = select_int(banks.begin, bank + 1) - begin;
+  const int p0 = select_bank(banks.p0, bank);
+  const int last = p0 + rows - 1;
+  const int position = last - ((last - slot) % 128 + 128) % 128;
+  if (position < p0) return;
+  const std::size_t base = static_cast<std::size_t>(128 * bank + begin) * 64;
+  select_bank(rings.ring, bank)[static_cast<std::size_t>(slot) * 64 + vector] =
+      combined[base + static_cast<std::size_t>(128 + position - p0) * 64 + vector];
+}
+
+// Workspace of a banks call: the single-span layout at the total rows, then
+// the combined windows, the staged window KV rows, and the sparse scratch of
+// the largest bank (sparse_scratch_bytes(rows) drops the few-row twin's
+// scratch above 8 rows, so the total's region is not enough for a bank).
+struct BanksLayout {
+  Layout l;
+  std::size_t windows, staged, sparse, total;
+};
+BanksLayout banks_layout(int layer, int total, int banks) {
+  BanksLayout b{};
+  b.l = layout(layer, total);
+  b.windows = align256(b.l.total);
+  b.staged = align256(b.windows + (static_cast<std::size_t>(banks) * 128 + total) * 1024);
+  b.sparse = align256(b.staged + static_cast<std::size_t>(total) * 1024);
+  std::size_t sparse = 0;
+  for (int r = 1; r <= total; ++r) sparse = std::max(sparse, sparse_scratch_bytes(r));
+  b.total = align256(b.sparse + sparse);
+  return b;
+}
+
+// The call's argument checks (everything but the workspace size).
+bool valid_args(const MirageV41PrefillAttentionV1& r) {
+  const MirageV41PrefillAttentionV1* a = &r;
+  if (!mirage::backends::deepseek_v41_ffn::valid_attention_profile(a->attention_profile) ||
+      a->layer < 0 || a->layer >= 40 || a->rows <= 0 || a->position < 0 ||
+      a->project_rows < 0 || a->window_end < a->project_rows || a->window_end > a->rows ||
+      (a->project_rows != 0 && a->layer != 20) || a->hc == nullptr || a->pre == nullptr ||
+      a->workspace == nullptr)
+    return false;
+  // TP: both hooks and rank < world; one GPU: neither hook, rank 0. World 2 or 4
+  // shapes the shards either way (H = 64 / world heads, G = 8 / world o-groups).
+  if ((a->world != 2 && a->world != 4) || (a->all_reduce == nullptr) != (a->all_gather == nullptr) ||
+      a->rank < 0 || a->rank >= (a->all_gather != nullptr ? a->world : 1))
+    return false;
+  const LayerKind kind = layer_kind(a->layer);
+  const int M = a->rows, W = a->window_end, F = M - W;
+  const int p0 = a->position;
+  if (kind.ratio != 0 && (a->kv_cache == nullptr || (p0 + M) / kind.ratio > a->capacity)) return false;
+  if (kind.index_source && F > 0 && a->lists == nullptr) return false;
+  if (kind.ratio != 0 && !kind.index_source && F > 0 && a->lists == nullptr) return false;
+  if ((kind.candidate_source || kind.uses_candidates) && F > 0 && a->candidates == nullptr) return false;
+  if (F > 0 && (a->ffn_input == nullptr || a->ffn_post == nullptr || a->ffn_comb == nullptr)) return false;
+  if (kind.index_source && F > 0 && a->world == 4 &&
+      (a->indexer_world == nullptr || a->indexer_world->scores == nullptr ||
+       a->indexer_world->scores_candidates == nullptr))
+    return false;
+  if (kind.index_source && F > 0 &&
+      (a->indexer == nullptr || a->indexer->scores == nullptr || a->indexer->index_topk == nullptr ||
+       a->indexer->index_topk_scratch_bytes == nullptr || a->index_wq_b == nullptr ||
+       a->index_wq_b_scale == nullptr || a->weights_proj == nullptr ||
+       (kind.uses_candidates && a->indexer->scores_candidates == nullptr) ||
+       (kind.candidate_source &&
+        (a->indexer->candidate_blocks == nullptr || a->indexer->candidate_scratch_bytes == nullptr))))
+    return false;
+  return true;
+}
+
 }  // namespace
 }  // namespace mirage_v41_prefill
 
@@ -531,18 +697,7 @@ unsigned long long mirage_v41_prefill_attention_workspace(int layer, int max_row
 
 cudaError_t mirage_v41_prefill_attention(const MirageV41Prefill* prefill, const MirageV41PrefillAttentionV1* a,
                                          cudaStream_t stream) {
-  if (prefill == nullptr || a == nullptr ||
-      !mirage::backends::deepseek_v41_ffn::valid_attention_profile(a->attention_profile) ||
-      a->layer < 0 || a->layer >= 40 || a->rows <= 0 || a->position < 0 ||
-      a->project_rows < 0 || a->window_end < a->project_rows || a->window_end > a->rows ||
-      (a->project_rows != 0 && a->layer != 20) || a->hc == nullptr || a->pre == nullptr ||
-      a->workspace == nullptr)
-    return cudaErrorInvalidValue;
-  // TP: both hooks and rank < world; one GPU: neither hook, rank 0. World 2 or 4
-  // shapes the shards either way (H = 64 / world heads, G = 8 / world o-groups).
-  if ((a->world != 2 && a->world != 4) || (a->all_reduce == nullptr) != (a->all_gather == nullptr) ||
-      a->rank < 0 || a->rank >= (a->all_gather != nullptr ? a->world : 1))
-    return cudaErrorInvalidValue;
+  if (prefill == nullptr || a == nullptr || !valid_args(*a)) return cudaErrorInvalidValue;
   const int heads = 64 / a->world, chunks = heads / 16, groups = 8 / a->world;
   const MirageV41Prefill& k = *prefill;
   const LayerKind kind = layer_kind(a->layer);
@@ -550,25 +705,6 @@ cudaError_t mirage_v41_prefill_attention(const MirageV41Prefill* prefill, const 
   if (a->workspace_bytes < l.total) return cudaErrorInvalidValue;
   const int M = a->rows, P = a->project_rows, W = a->window_end, F = M - W;
   const int p0 = a->position, pf = p0 + W;  // first full row's position
-  if (kind.ratio != 0 && (a->kv_cache == nullptr || (p0 + M) / kind.ratio > a->capacity)) return cudaErrorInvalidValue;
-  if (kind.index_source && F > 0 && a->lists == nullptr) return cudaErrorInvalidValue;
-  if (kind.ratio != 0 && !kind.index_source && F > 0 && a->lists == nullptr) return cudaErrorInvalidValue;
-  if ((kind.candidate_source || kind.uses_candidates) && F > 0 && a->candidates == nullptr)
-    return cudaErrorInvalidValue;
-  if (F > 0 && (a->ffn_input == nullptr || a->ffn_post == nullptr || a->ffn_comb == nullptr))
-    return cudaErrorInvalidValue;
-  if (kind.index_source && F > 0 && a->world == 4 &&
-      (a->indexer_world == nullptr || a->indexer_world->scores == nullptr ||
-       a->indexer_world->scores_candidates == nullptr))
-    return cudaErrorInvalidValue;
-  if (kind.index_source && F > 0 &&
-      (a->indexer == nullptr || a->indexer->scores == nullptr || a->indexer->index_topk == nullptr ||
-       a->indexer->index_topk_scratch_bytes == nullptr || a->index_wq_b == nullptr ||
-       a->index_wq_b_scale == nullptr || a->weights_proj == nullptr ||
-       (kind.uses_candidates && a->indexer->scores_candidates == nullptr) ||
-       (kind.candidate_source &&
-        (a->indexer->candidate_blocks == nullptr || a->indexer->candidate_scratch_bytes == nullptr))))
-    return cudaErrorInvalidValue;
   auto* base = static_cast<unsigned char*>(a->workspace);
   auto* x = reinterpret_cast<__nv_bfloat16*>(base + l.x);
   auto* x_fp8 = base + l.x_fp8;
@@ -822,6 +958,307 @@ cudaError_t mirage_v41_prefill_attention(const MirageV41Prefill* prefill, const 
   V5_TRY(cudaGetLastError());
   mark_stage("ring_commit", stream);
 #undef V5_TRY
+  return cudaSuccess;
+}
+
+unsigned long long mirage_v41_prefill_attention_banks_workspace(int layer, int total_rows, int banks) {
+  if (layer < 0 || layer >= 40 || banks < 1 || banks > kMaxBanks || total_rows < banks ||
+      total_rows > banks * kMirageV41JournalMaxRows)
+    return 0;
+  return banks_layout(layer, total_rows, banks).total;
+}
+
+// J2 (prefill_v41.hpp): the single-span sequence above at M = total rows, all
+// full (P = W = 0), with the per-bank steps per bank. Each step names what it
+// shares with the single-bank call of that bank.
+cudaError_t mirage_v41_prefill_attention_banks(const MirageV41Prefill* prefill, const MirageV41PrefillAttentionV1* shared,
+                                               const MirageV41PrefillAttentionBank* banks, int count,
+                                               cudaStream_t stream) {
+  if (prefill == nullptr || shared == nullptr || banks == nullptr || count < 1 || count > kMaxBanks ||
+      shared->world != 4 || shared->project_rows != 0 || shared->window_end != 0 || shared->rows <= 0)
+    return cudaErrorInvalidValue;
+  const LayerKind kind = layer_kind(shared->layer < 0 || shared->layer >= 40 ? 0 : shared->layer);
+  // Every bank's arguments as its single-bank call's: the shared ones, its own
+  // position / rows / state / journal, the row buffers at its first row.
+  std::array<MirageV41PrefillAttentionV1, kMaxBanks> a{};
+  BankRows rows{};
+  rows.count = count;
+  int total = 0;
+  for (int b = 0; b < count; ++b) {
+    const MirageV41PrefillAttentionBank& bank = banks[b];
+    if (bank.rows <= 0 || bank.rows > kMirageV41JournalMaxRows || bank.window == nullptr) return cudaErrorInvalidValue;
+    for (int j = 0; j < b; ++j)
+      if (banks[j].window == bank.window || (kind.ratio != 0 && banks[j].kv_cache == bank.kv_cache))
+        return cudaErrorInvalidValue;  // banks never share session state
+    rows.begin[b] = total;
+    rows.p0[b] = bank.position;
+    MirageV41PrefillAttentionV1& x = a[static_cast<std::size_t>(b)];
+    x = *shared;
+    x.position = bank.position;
+    x.rows = bank.rows;
+    x.window = bank.window;
+    x.kv_cache = bank.kv_cache;
+    x.index_cache = bank.index_cache;
+    x.capacity = bank.capacity;
+    x.kv_tail = bank.kv_tail;
+    x.score_tail = bank.score_tail;
+    x.journal = bank.journal;
+    x.journal_bytes = bank.journal_bytes;
+    const auto r = static_cast<std::size_t>(total);
+    x.hc = static_cast<__nv_bfloat16*>(shared->hc) + r * 20480;
+    x.pre = shared->pre + r * 4;
+    if (shared->ffn_input != nullptr) x.ffn_input = static_cast<__nv_bfloat16*>(shared->ffn_input) + r * 5120;
+    if (shared->ffn_fp8 != nullptr) x.ffn_fp8 = static_cast<unsigned char*>(shared->ffn_fp8) + r * 5120;
+    if (shared->ffn_scale != nullptr) x.ffn_scale = static_cast<unsigned char*>(shared->ffn_scale) + r * 160;
+    if (shared->ffn_post != nullptr) x.ffn_post = shared->ffn_post + r * 4;
+    if (shared->ffn_comb != nullptr) x.ffn_comb = shared->ffn_comb + r * 16;
+    if (shared->lists != nullptr) x.lists = shared->lists + r * 512;
+    if (shared->candidates != nullptr) x.candidates = shared->candidates + r * 2048;
+    if (!valid_args(x) || (x.journal != nullptr && !journal_valid(x, kind))) return cudaErrorInvalidValue;
+    total += bank.rows;
+  }
+  rows.begin[count] = total;
+  if (total != shared->rows) return cudaErrorInvalidValue;
+  const BanksLayout bl = banks_layout(shared->layer, total, count);
+  if (shared->workspace_bytes < bl.total) return cudaErrorInvalidValue;
+  const int heads = 16, groups = 2;  // world 4: one 16-head chunk, 2 o-groups
+  const MirageV41Prefill& k = *prefill;
+  const Layout& l = bl.l;
+  const int M = total;
+  auto* base = static_cast<unsigned char*>(shared->workspace);
+  auto* x = reinterpret_cast<__nv_bfloat16*>(base + l.x);
+  auto* x_fp8 = base + l.x_fp8;
+  auto* x_scale = base + l.x_scale;
+  auto* mhc = reinterpret_cast<float*>(base + l.mhc);
+  auto* attn_pre = reinterpret_cast<float*>(base + l.attn_pre);
+  auto* attn_post = reinterpret_cast<float*>(base + l.attn_post);
+  auto* attn_comb = reinterpret_cast<float*>(base + l.attn_comb);
+  auto* kv_scale = base + l.kv_scale;
+  auto* combined = reinterpret_cast<__nv_bfloat16*>(base + bl.windows);  // bank b at row 128 b + begin[b]
+  auto* staged = reinterpret_cast<__nv_bfloat16*>(base + bl.staged);     // [M][512]
+  auto* q_a = reinterpret_cast<__nv_bfloat16*>(base + l.q_a);
+  auto* q_fp8 = base + l.q_fp8;
+  auto* q_scale = base + l.q_scale;
+  auto* qc = reinterpret_cast<__nv_bfloat16*>(base + l.qc);
+  auto* o = reinterpret_cast<__nv_bfloat16*>(base + l.q);
+  auto* partial32 = reinterpret_cast<float*>(base + l.qc);
+  void* gemm_scratch = base + l.gemm;
+  auto* attention_out = x;
+  auto* hc = static_cast<__nv_bfloat16*>(shared->hc);
+  const auto* rope = kind.ratio == 0 ? nullptr : shared->rope;
+  auto combined_of = [&](int b) {
+    return combined + static_cast<std::size_t>(128 * b + rows.begin[b]) * 512;
+  };
+  cudaError_t status = cudaSuccess;
+#define J2_TRY(expr)                                                                                  \
+  do {                                                                                                \
+    if ((status = (expr)) != cudaSuccess) {                                                           \
+      std::fprintf(stderr, "mirage_v41_prefill_attention_banks(layer %d): %s: %s\n", shared->layer,  \
+                   #expr, cudaGetErrorString(status));                                                \
+      return status;                                                                                  \
+    }                                                                                                 \
+  } while (0)
+
+  // (0) Per bank: its journal saves the state bytes its rows overwrite.
+  for (int b = 0; b < count; ++b)
+    if (a[static_cast<std::size_t>(b)].journal != nullptr)
+      J2_TRY(launch_journal(journal_args(a[static_cast<std::size_t>(b)], kind), false, stream));
+  mark_stage("journal", stream);
+  // (1) + (2) Every row: attention mHC and x = attn_norm(hc_pre(hc, pre)) (row-local; fn read once).
+  if (const int chunk = mhc_chunk_rows(M); chunk != 0) {
+    for (int c0 = 0; c0 < M; c0 += chunk) {
+      const int c1 = std::min(M, c0 + chunk);
+      J2_TRY(mhc_mix_part(hc, shared->hc_attn_fn, mhc, M, c0, c1 - c0, stream));
+      J2_TRY(hc_pre_norm(hc + static_cast<std::size_t>(c0) * 20480, shared->pre + static_cast<std::size_t>(c0) * 4,
+                         shared->attn_norm, x + static_cast<std::size_t>(c0) * 5120, c1 - c0, stream));
+    }
+    J2_TRY(mhc_mix_finish(k, shared->hc_attn_scale, shared->hc_attn_base, mhc, attn_pre, attn_post, attn_comb, M,
+                          stream));
+  } else {
+    J2_TRY(mhc_mixes(k, hc, shared->hc_attn_fn, shared->hc_attn_scale, shared->hc_attn_base, mhc, attn_pre, attn_post,
+                     attn_comb, M, stream));
+    J2_TRY(hc_pre_norm(k, hc, shared->pre, shared->attn_norm, x, M, stream));
+  }
+  mark_stage("mhc_attn", stream);
+  // (3) act_quant of every row.
+  J2_TRY(act_quant(k.act_hidden, x, x_fp8, x_scale, 160, M, stream));
+  // (4) Window KV of every row (wkv read once) into the staging rows, kv_norm,
+  //     RoPE at each bank's positions, quant_kv_inplace; then each bank's
+  //     combined window = its ring, then its rows.
+  J2_TRY(fp8_gemm_rows(x_fp8, x_scale, shared->wkv, shared->wkv_scale, staged, 512, 512, 0, M, 512, 5120, gemm_scratch,
+                       stream));
+  J2_TRY(rmsnorm(k, staged, shared->kv_norm, staged, 512, M, stream));
+  J2_TRY(rope_banks(staged, 512, 0, 1, rope, rows, M, false, stream));
+  J2_TRY(act_quant(k.act_kv_inplace, staged, staged, kv_scale, 16, M, stream));
+  {
+    BankRings rings{};
+    for (int b = 0; b < count; ++b) rings.ring[b] = static_cast<const uint4*>(banks[b].window);
+    assemble_windows<<<static_cast<unsigned>(128 * count + M), 64, 0, stream>>>(
+        rings, rows, reinterpret_cast<const uint4*>(staged), reinterpret_cast<uint4*>(combined));
+    J2_TRY(cudaGetLastError());
+  }
+  mark_stage("window_kv", stream);
+  // (5) Compressor (KV sources): the projections once (staging is free now),
+  //     each bank's pool / tails / compressed rows / index keys on its state.
+  if (kind.kv_source) {
+    std::array<CompressorArgs, kMaxBanks> c{};
+    std::array<int, kMaxBanks> begin{};
+    for (int b = 0; b < count; ++b) {
+      const MirageV41PrefillAttentionV1& ab = a[static_cast<std::size_t>(b)];
+      CompressorArgs& cb = c[static_cast<std::size_t>(b)];
+      begin[static_cast<std::size_t>(b)] = rows.begin[b];
+      cb.ratio = kind.ratio;
+      cb.p0 = ab.position;
+      cb.rows = ab.rows;
+      cb.x = x + static_cast<std::size_t>(rows.begin[b]) * 5120;
+      cb.wkv = shared->compressor_wkv;
+      cb.wgate = shared->compressor_wgate;
+      cb.norm = shared->compressor_norm;
+      cb.wk = shared->index_wk;
+      cb.k_norm = shared->index_k_norm;
+      cb.rope = shared->rope;
+      cb.kv_cache = ab.kv_cache;
+      cb.index_cache = ab.index_cache;
+      cb.kv_tail = ab.kv_tail;
+      cb.score_tail = ab.score_tail;
+      cb.scales = base + l.compressor_scale;
+      if (ab.journal != nullptr && kind.ratio == 2)
+        cb.journal_projections = reinterpret_cast<float*>(static_cast<unsigned char*>(ab.journal) +
+                                                          journal_layout(2, true, ab.rows).projections);
+    }
+    // ratio 2: fp32 [2][M][512] in the compressor region; ratio 1: bf16 [M][512] staging.
+    void* projected = kind.ratio == 2 ? static_cast<void*>(base + l.compressor) : static_cast<void*>(staged);
+    J2_TRY(compressor_banks(k, c.data(), begin.data(), count, x, M, projected, stream));
+    mark_stage("compressor", stream);
+  }
+  // (6) Queries of every row: q_a, q_norm, quant_q_lora, q_b (weights read
+  //     once), RoPE at each bank's positions.
+  J2_TRY(fp8_gemm_rows(x_fp8, x_scale, shared->wq_a, shared->wq_a_scale, q_a, 1280, 1280, 0, M, 1280, 5120, gemm_scratch,
+                       stream));
+  J2_TRY(rmsnorm(k, q_a, shared->q_norm, q_a, 1280, M, stream));
+  J2_TRY(act_quant(k.act_q_lora, q_a, q_fp8, q_scale, 40, M, stream));
+  J2_TRY(fp8_gemm_rows(q_fp8, q_scale, shared->wq_b, shared->wq_b_scale, qc, 8192, 8192, static_cast<long long>(M) * 8192,
+                       M, heads * 512, 1280, gemm_scratch, stream));
+  J2_TRY(rope_banks(qc, 8192, static_cast<long long>(M) * 8192, heads, rope, rows, M, false, stream));
+  mark_stage("q", stream);
+  for (int b = 0; b < count; ++b) {
+    const MirageV41PrefillAttentionV1& ab = a[static_cast<std::size_t>(b)];
+    const auto r0 = static_cast<std::size_t>(rows.begin[b]);
+    // (7) Per bank: its Indexer (its keys, its owner runs, its prefix rule, its lists gather).
+    if (kind.index_source) {
+      IndexerArgs ia{};
+      ia.ops = shared->indexer;
+      ia.ratio = kind.ratio;
+      ia.candidate_source = kind.candidate_source;
+      ia.uses_candidates = kind.uses_candidates;
+      ia.p0 = ab.position;
+      ia.rows = ab.rows;
+      ia.world = shared->world;
+      ia.rank = shared->rank;
+      ia.world_ops = shared->indexer_world;
+      ia.x = x + r0 * 5120;
+      ia.q_fp8 = q_fp8 + r0 * 1280;
+      ia.q_scale = q_scale + r0 * 40;
+      ia.index_wq_b = shared->index_wq_b;
+      ia.index_wq_b_scale = shared->index_wq_b_scale;
+      ia.weights_proj = shared->weights_proj;
+      ia.rope = shared->rope;
+      ia.keys = ab.index_cache;
+      ia.lists = ab.lists;
+      ia.candidates = ab.candidates;
+      ia.owned = indexer_owned_rows(ab.rows, 2);  // the bank's single-span stride
+      ia.index_q = base + l.index_q;
+      ia.index_scale = base + l.index_scale;
+      ia.weights = base + l.weights;
+      ia.scores = base + l.scores;
+      ia.counts = reinterpret_cast<int*>(base + l.counts);
+      ia.block_counts = reinterpret_cast<int*>(base + l.block_counts);
+      ia.candidate_scratch = kind.candidate_source ? base + l.candidate_scratch : nullptr;
+      ia.topk_scratch = base + l.topk_scratch;
+      ia.gemm_scratch = gemm_scratch;
+      ia.all_gather = shared->all_gather;
+      ia.collective = shared->collective;
+      J2_TRY(indexer(k, ia, stream));
+    }
+    // (8) Per bank: sparse attention over its window + compressed lists.
+    SparseArgs s{};
+    s.p0 = ab.position;
+    s.rows = ab.rows;
+    s.window_position0 = ab.position;
+    s.ratio = kind.ratio;
+    s.window = combined_of(b);
+    s.kv_cache = ab.kv_cache;
+    s.capacity = ab.capacity;
+    s.lists = kind.ratio != 0 ? ab.lists : nullptr;
+    s.chunks = 1;
+    s.q = qc + r0 * 8192;
+    s.sink = shared->attn_sink;
+    s.out = o + r0 * 8192;
+    s.indices = reinterpret_cast<int*>(base + bl.sparse);
+    J2_TRY(sparse_attention(k, s, stream));
+  }
+  mark_stage("sparse", stream);
+  // (9) Inverse RoPE at each bank's positions, then WO-A, WO-B (weights read
+  //     once) and ONE all-reduce over every row.
+  J2_TRY(rope_banks(o, 8192, static_cast<long long>(M) * 8192, heads, rope, rows, M, true, stream));
+  WoArgs w{};
+  w.rows = M;
+  w.groups = groups;
+  w.o = o;
+  w.wo_a = shared->wo_a;
+  w.wo_a_scale = shared->wo_a_scale;
+  w.wo_b = shared->wo_b;
+  w.wo_b_scale = shared->wo_b_scale;
+  w.o_lora = base + l.o_lora;
+  w.o_fp8 = base + l.o_fp8;
+  w.o_scale = base + l.o_scale;
+  w.partial = base + l.partial;
+  w.partial32 = partial32;
+  w.gemm_scratch = gemm_scratch;
+  w.out = attention_out;
+  w.all_reduce = shared->all_reduce;
+  w.collective = shared->collective;
+  w.attention_profile = shared->attention_profile;
+  w.all_gather = shared->all_gather;
+  w.rank = shared->rank;
+  w.gather_staging = base + l.q;
+  w.gather_staging_bytes = l.index_q - l.q;
+  w.gather_chunk_rows = shared->wo_gather_rows;
+  J2_TRY(wo(k, w, stream));
+  // (10) Every row: hc_post, the FFN-side mHC, ffn_input (row-local).
+  auto* ffn_input = static_cast<__nv_bfloat16*>(shared->ffn_input);
+  float* next_pre = shared->pre;
+  if (const int chunk = mhc_chunk_rows(M); chunk != 0) {
+    for (int c0 = 0; c0 < M; c0 += chunk) {
+      const int n = std::min(chunk, M - c0);
+      J2_TRY(hc_post_inplace(attention_out + static_cast<std::size_t>(c0) * 5120,
+                             hc + static_cast<std::size_t>(c0) * 20480, attn_post + c0 * 4, attn_comb + c0 * 16, n,
+                             stream));
+      J2_TRY(mhc_mix_part(hc, shared->hc_ffn_fn, mhc, M, c0, n, stream));
+      J2_TRY(hc_pre_norm(hc + static_cast<std::size_t>(c0) * 20480, attn_pre + c0 * 4, shared->ffn_norm,
+                         ffn_input + static_cast<std::size_t>(c0) * 5120, n, stream));
+    }
+    J2_TRY(mhc_mix_finish(k, shared->hc_ffn_scale, shared->hc_ffn_base, mhc, next_pre, shared->ffn_post,
+                          shared->ffn_comb, M, stream));
+  } else {
+    J2_TRY(hc_post_inplace(attention_out, hc, attn_post, attn_comb, M, stream));
+    J2_TRY(mhc_mixes(k, hc, shared->hc_ffn_fn, shared->hc_ffn_scale, shared->hc_ffn_base, mhc, next_pre,
+                     shared->ffn_post, shared->ffn_comb, M, stream));
+    J2_TRY(hc_pre_norm(k, hc, attn_pre, shared->ffn_norm, ffn_input, M, stream));
+  }
+  if (shared->ffn_fp8 != nullptr && shared->ffn_scale != nullptr)
+    J2_TRY(act_quant(k.act_hidden, ffn_input, shared->ffn_fp8, shared->ffn_scale, 160, M, stream));
+  mark_stage("ffn_input", stream);
+  // (11) Per bank: its ring commit (one launch, y = bank).
+  {
+    BankRingsOut rings{};
+    for (int b = 0; b < count; ++b) rings.ring[b] = static_cast<uint4*>(banks[b].window);
+    commit_rings<<<dim3(128, static_cast<unsigned>(count)), 64, 0, stream>>>(reinterpret_cast<const uint4*>(combined),
+                                                                             rings, rows);
+    J2_TRY(cudaGetLastError());
+  }
+  mark_stage("ring_commit", stream);
+#undef J2_TRY
   return cudaSuccess;
 }
 

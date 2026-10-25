@@ -145,6 +145,14 @@ struct CompressorArgs {
   float* journal_projections;  // ratio 2, optional: out fp32 [2][rows][512] (kv rows, score rows)
 };
 cudaError_t compressor(const MirageV41Prefill& k, const CompressorArgs& a, cudaStream_t stream);
+// J2: the compressor of several banks' rows. The projections (ratio 2: wkv and
+// wgate, fp32; ratio 1: wkv, bf16) run once over x_all (bf16 [total][5120],
+// bank b's rows at begin[b]; the gemvx chains are per row) into `projections`
+// (ratio 2: fp32 [2][total][512], kv rows then score rows; ratio 1: bf16
+// [total][512]); then per bank exactly compressor()'s state work on its rows
+// (banks[b] as compressor()'s arguments; banks[b].scratch is not used).
+cudaError_t compressor_banks(const MirageV41Prefill& k, const CompressorArgs* banks, const int* begin, int count,
+                             const void* x_all, int total, void* projections, cudaStream_t stream);
 
 // ---- Indexer (prefill_indexer_v41.cu) -------------------------------------------
 struct IndexerArgs {
