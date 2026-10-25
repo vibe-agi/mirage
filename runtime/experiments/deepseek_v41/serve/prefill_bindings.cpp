@@ -35,6 +35,7 @@ static_assert(mirage::experiments::deepseek_v41::serve::max_span_rows == MIRAGE_
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -52,6 +53,8 @@ static_assert(mirage::experiments::deepseek_v41::serve::max_span_rows == MIRAGE_
 #include <thread>
 #include <utility>
 #include <vector>
+
+#include <unistd.h>
 
 extern "C" cudaError_t mirage_v41_bindings_embed_rows(const long long* tokens, int rows, const void* table,
                                                       long long vocab_begin, long long vocab_rows, void* out,
@@ -246,6 +249,123 @@ class CollectiveTrace final {
   std::vector<CUevent> events_;
   std::vector<Record> records_;
   std::size_t dropped_{};
+};
+
+// ---- V3 span timing (profiling; /dev/shm/mirage-span-trace) ------------------
+// While the file exists (checked every 64 spans) every verify / small span
+// records CUDA events at its phase boundaries on the span stream, plus the host
+// time of each record: no host wait inside the span (unlike
+// MIRAGE_V41_PREFILL_TRACE), so the span keeps its overlap; the elapsed times
+// are read after the span's own synchronize. Each mark closes one phase: its
+// GPU time is the interval from the previous mark's event (device time incl.
+// waiting for the slowest peer in a collective), its host time the interval
+// from the previous mark's record (issue time incl. host blocking: Engram fill,
+// look-back download). starved = sum of max(0, host(i) - gpu(i-1)): an upper
+// bound of the GPU time spent waiting for the host to issue. The first event is
+// recorded on an idle stream (PrefillSession::span synchronizes first), so GPU
+// and host times share the origin. inter = host time from the previous span's
+// end to this span's start (draft step, commit, protocol). One line per row
+// count every 64 spans of that count (cumulative means since the switch flipped).
+class SpanTiming final {
+ public:
+  enum Phase : std::uint8_t {
+    prefetch, embed_local, embed_reduce, embed_expand, engram_fill, engram_reduce, engram_wkv, engram_gather,
+    engram_gate, attention, route, expert, finish, head, phases
+  };
+  SpanTiming() = default;
+  ~SpanTiming() {
+    for (auto event : events_)
+      if (event != nullptr) static_cast<void>(cuEventDestroy(event));
+  }
+  SpanTiming(const SpanTiming&) = delete;
+  SpanTiming& operator=(const SpanTiming&) = delete;
+
+  void begin(CUstream stream) {
+    active_ = false;
+    if (checks_++ % 64 == 0) {
+      const bool now = ::access("/dev/shm/mirage-span-trace", F_OK) == 0;
+      if (now != on_) {
+        rows_ = {};
+        last_end_ = {};
+      }
+      on_ = now;
+    }
+    if (!on_) return;
+    if (events_[0] == nullptr)
+      for (auto& event : events_) cu(cuEventCreate(&event, CU_EVENT_DEFAULT), "span timing event failed");
+    stream_ = stream;
+    marks_ = 0;
+    origin_ = Clock::now();
+    cu(cuEventRecord(events_[0], stream_), "span timing record failed");
+    host_[0] = 0;
+    active_ = true;
+  }
+  void mark(Phase phase) {
+    if (!active_ || marks_ + 1 >= capacity) return;
+    ++marks_;
+    cu(cuEventRecord(events_[marks_], stream_), "span timing record failed");
+    host_[marks_] = ms_since(origin_);
+    phase_[marks_] = phase;
+  }
+  // After the span's synchronize. `rows` 1..8.
+  void end(std::uint32_t rank, std::size_t rows) {
+    if (!active_) return;
+    active_ = false;
+    const auto now = Clock::now();
+    if (rows == 0 || rows >= rows_.size()) return;
+    auto& r = rows_[rows];
+    const double host_wall = std::chrono::duration<double, std::milli>(now - origin_).count();
+    double previous_gpu = 0;
+    for (std::size_t i = 1; i <= marks_; ++i) {
+      float gpu = 0;
+      cu(cuEventElapsedTime(&gpu, events_[0], events_[i]), "span timing elapsed failed");
+      const auto p = phase_[i];
+      r.gpu[p] += gpu - previous_gpu;
+      r.host[p] += host_[i] - host_[i - 1];
+      r.starved[p] += std::max(0.0, host_[i] - previous_gpu);
+      previous_gpu = gpu;
+    }
+    r.gpu_wall += previous_gpu;
+    r.host_wall += host_wall;
+    if (last_end_ != Clock::time_point{}) {
+      r.inter += std::chrono::duration<double, std::milli>(origin_ - last_end_).count();
+      ++r.inter_n;
+    }
+    last_end_ = now;
+    if (++r.n % 64 != 0) return;
+    static constexpr const char* names[phases] = {"prefetch", "embed_local", "embed_reduce", "embed_expand",
+                                                  "engram_fill", "engram_reduce", "engram_wkv", "engram_gather",
+                                                  "engram_gate", "attention", "route", "expert", "finish", "head"};
+    const auto n = static_cast<double>(r.n);
+    std::fprintf(stderr, "[v41-span-timing] rank=%u rows=%zu n=%llu gpu_wall_ms=%.3f host_wall_ms=%.3f inter_ms=%.3f",
+                 rank, rows, static_cast<unsigned long long>(r.n), r.gpu_wall / n, r.host_wall / n,
+                 r.inter_n ? r.inter / static_cast<double>(r.inter_n) : 0.0);
+    for (std::size_t p = 0; p < phases; ++p)
+      if (r.gpu[p] != 0 || r.host[p] != 0)
+        std::fprintf(stderr, " %s=%.3f/%.3f/%.3f", names[p], r.gpu[p] / n, r.host[p] / n, r.starved[p] / n);
+    std::fprintf(stderr, " (phase=gpu/host/starved ms per span, cumulative mean)\n");
+  }
+
+ private:
+  using Clock = std::chrono::steady_clock;
+  static double ms_since(Clock::time_point origin) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - origin).count();
+  }
+  static constexpr std::size_t capacity = 256;  // 4 marks x 40 layers + the span's own
+  struct Sums {
+    std::uint64_t n{}, inter_n{};
+    double gpu_wall{}, host_wall{}, inter{};
+    std::array<double, phases> gpu{}, host{}, starved{};
+  };
+  std::array<CUevent, capacity> events_{};
+  std::array<double, capacity> host_{};
+  std::array<std::uint8_t, capacity> phase_{};
+  std::array<Sums, 9> rows_{};
+  std::size_t marks_{};
+  std::uint64_t checks_{};
+  bool on_{}, active_{};
+  CUstream stream_{};
+  Clock::time_point origin_{}, last_end_{};
 };
 
 // ---- TP-N collective over the harness's C hooks -----------------------------
@@ -810,6 +930,9 @@ class V41Model final : public JointModelPort {
     joint_journaling_ = false;
     joint_span_count_ = 0;
   }
+  // V3 span timing (/dev/shm/mirage-span-trace): PrefillSession::span brackets run_span.
+  void span_timing_begin() { span_timing_.begin(stream_); }
+  void span_timing_end(std::size_t rows) { span_timing_.end(rank_, rows); }
   [[nodiscard]] CUdeviceptr joint_journal(std::size_t index) const {
     check(index < joint_verify_banks_ && (index == 0 || index - 1 < joint_journals_.size()),
           "joint verify journal differs");
@@ -861,7 +984,10 @@ class V41Model final : public JointModelPort {
       cu(cuMemcpyHtoDAsync(reinterpret_cast<CUdeviceptr>(token_cache_ + position), pinned_cache_,
                            tokens.size() * sizeof(std::int64_t), stream_),
          "token-cache upload failed");
-    if (service_ == nullptr) return;  // ranks other than 0 add +0 to the rows
+    if (service_ == nullptr) {  // ranks other than 0 add +0 to the rows
+      span_timing_.mark(SpanTiming::prefetch);
+      return;
+    }
     std::string reason;
     const std::span<const std::int32_t> ids(tokens32_.data(), tokens.size());
     const bool ok = token_cache_ != nullptr
@@ -869,6 +995,7 @@ class V41Model final : public JointModelPort {
                                                       ids, &reason)
                         : service_->submit(position, {}, ids, &reason);
     check(ok, "Engram submit failed: " + reason);
+    span_timing_.mark(SpanTiming::prefetch);
   }
 
   void begin_chunk(RowInterval rows) override {
@@ -894,10 +1021,13 @@ class V41Model final : public JointModelPort {
                                       embed_table_, static_cast<long long>(rank_ * local_vocab()),
                                       static_cast<long long>(local_vocab()), scratch, stream_),
        "embedding launch failed");
+    span_timing_.mark(SpanTiming::embed_local);
     collective.all_reduce_bf16(scratch, count * hidden);
+    span_timing_.mark(SpanTiming::embed_reduce);
     rt(mirage_v41_bindings_expand_rows(scratch, static_cast<int>(count), array(layout_.hc, 0),
                                        static_cast<float*>(array(layout_.pre, 0)), stream_),
        "embedding expand failed");
+    span_timing_.mark(SpanTiming::embed_expand);
   }
 
   void engram(std::uint32_t layer, RowInterval rows, CollectivePort& collective) override {
@@ -931,6 +1061,7 @@ class V41Model final : public JointModelPort {
       cu(cuMemsetD8Async(reinterpret_cast<CUdeviceptr>(table_rows), 0, count * engram_elements * 2, stream_),
          "Engram +0 rows failed");
     }
+    span_timing_.mark(SpanTiming::engram_fill);
     // P1 (world > 2, prefill spans of > 8 rows; verify spans unchanged): only
     // rank 0 has rows (the others +0), so the R4 sum is
     // rank 0's rows with -0 -> +0 and NaN -> 0x7fff: a broadcast (a third of
@@ -943,6 +1074,7 @@ class V41Model final : public JointModelPort {
          "Engram rows canonicalization failed");
     else
       collective.all_reduce_bf16(table_rows, count * engram_elements);
+    span_timing_.mark(SpanTiming::engram_reduce);
     auto args = engram_[static_cast<std::size_t>(table)];
     args.rows = static_cast<int>(count);
     args.table_rows = table_rows;
@@ -950,6 +1082,7 @@ class V41Model final : public JointModelPort {
     args.workspace = phase + engram_workspace_at_;
     args.workspace_bytes = engram_workspace_bytes_;
     rt(mirage_v41_prefill_engram_gate(engram_module_, &args, stream_), "Engram gate failed");
+    span_timing_.mark(SpanTiming::engram_wkv);
   }
 
   void attention(std::uint32_t layer, const AttentionSpan& span, CollectivePort& collective) override {
@@ -971,6 +1104,7 @@ class V41Model final : public JointModelPort {
       verify_args_[layer] = args;
     }
     launch_attention(args);
+    span_timing_.mark(SpanTiming::attention);
   }
 
   MirageV41PrefillAttentionV1 prepare_attention_rows(MirageV41PrefillAttentionV1 args,
@@ -1095,6 +1229,7 @@ class V41Model final : public JointModelPort {
                                       static_cast<int>(rows.size()), span_ptr<float>(span_logits_at_),
                                       span_ptr<std::int32_t>(span_ids_at_), span_ptr<float>(span_weights_at_), stream_),
        "span Router failed");
+    span_timing_.mark(SpanTiming::route);
   }
   void window(std::uint32_t layer, RowInterval rows) override {
     check(window_layer(layer) && rows.begin == chunk_.begin && rows.end == chunk_.end &&
@@ -1116,6 +1251,7 @@ class V41Model final : public JointModelPort {
     launch.stream = stream_;
     launch.device_position = nullptr;
     span_windows_->launch(layer, launch, span_ptr<void>(span_status_at_));
+    span_timing_.mark(SpanTiming::expert);
   }
   void finish_window(std::uint32_t layer, RowInterval rows) override {
     check(window_layer(layer) && rows.begin == chunk_.begin && rows.end == chunk_.end &&
@@ -1126,6 +1262,7 @@ class V41Model final : public JointModelPort {
     rt(mirage_v41_prefill_ffn_finish_rows(span_ptr<const float>(span_partial_at_), span_ptr<const void>(span_shared_at_),
                                           static_cast<int>(rows.size()), &hc, stream_),
        "span Window finish failed");
+    span_timing_.mark(SpanTiming::finish);
   }
   void end_span() override {
     if (!span_status_armed_) return;  // no Window layer ran in this span
@@ -1147,6 +1284,7 @@ class V41Model final : public JointModelPort {
     const auto result = span_head_->run(array(layout_.hc, row), static_cast<const float*>(array(layout_.pre, row)),
                                         static_cast<std::size_t>(rows.end - rows.begin), valid_rows, collective,
                                         joint_head_);
+    span_timing_.mark(SpanTiming::head);
     return {result.logits, result.usable_rows, SpanHeadStage::vocab * sizeof(float)};
   }
 
@@ -1575,6 +1713,7 @@ class V41Model final : public JointModelPort {
   std::size_t local_experts_{};                     // counts arrays: experts / world (EP) or 384
   MirageV41PrefillEngram* engram_module_{};
   std::shared_ptr<native::EngramRowService> service_;
+  SpanTiming span_timing_;
   std::uint64_t engram_rows_at_{}, engram_staging_at_{}, engram_workspace_at_{}, engram_workspace_bytes_{};
   // Small-span mode.
   std::array<CUevent, layer_count> fences_{};
@@ -2267,7 +2406,9 @@ SpanResult PrefillSession::span(std::span<const std::int64_t> tokens, bool verif
   try {
     // The decode steps before this span are on the ModelRuntime's stream.
     cu(cuCtxSynchronize(), "decode work before the span failed");
+    impl_->port.span_timing_begin();
     const auto result = impl_->driver.run_span(SpanRequest{impl_->port.position(), tokens.size(), verify}, tokens);
+    impl_->port.span_timing_end(tokens.size());
     if (impl_->trace) impl_->trace->print(std::cerr, impl_->rank, tokens.size(), result.milliseconds);
     impl_->external_busy = false;
     return result;
