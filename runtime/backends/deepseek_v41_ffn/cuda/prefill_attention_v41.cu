@@ -1184,6 +1184,11 @@ cudaError_t mirage_v41_prefill_attention_banks(const MirageV41Prefill* prefill, 
       ia.gemm_scratch = gemm_scratch;
       ia.all_gather = shared->all_gather;
       ia.collective = shared->collective;
+      // The bank's single-bank call has M = its rows: the same L1 owner rule
+      // (prefill_indexer_v41.cu indexer_block), so each bank's rows are owned
+      // and scored exactly as in its own call (equal for every layer of the
+      // call: layer 24 reads the layer-20 candidates its rank wrote).
+      ia.span_rows = ab.rows;
       J2_TRY(indexer(k, ia, stream));
     }
     // (8) Per bank: sparse attention over its window + compressed lists.
