@@ -59,7 +59,7 @@ release() {
   # The target's stage documents: since the M5 re-bind (2026-10-22) the live stages are
   # /home/null/tp4-deploy/rank$r-m5 and bc70 holds their document views under
   # TARGET_STAGES (m5_rebind_bc70.sh target); the pre-M5 views are tp4-release/stages.
-  local TS=${TARGET_STAGES:-/home/null/tp4-pkg/m5/target-stages}
+  local TS=${TARGET_STAGES:-/home/null/tp4-pkg/overlay/target-stages}
   ssh -o BatchMode=yes $BC "set -e; R=/home/null/tp4-release; mv \$R/target.json \$R/target.prev.\$(date +%s).json 2>/dev/null || true; cd $SRC; PYTHONPATH=src:. python3 runtime/experiments/deepseek_v41/tp4/tp4_target.py --stage $TS/rank0 --stage $TS/rank1 --stage $TS/rank2 --stage $TS/rank3 --serve $REL/serve.new --output \$R/target.json >&2; cat \$R/target.json" > /tmp/ar-target.json; python3 -c "import json,sys; json.load(open('/tmp/ar-target.json'))" || { echo "bad target" >&2; exit 1; }
   # 3. stop, swap serve + target on every host, env file, recreate, start
   act bash "$TP4/tp4.sh" "$CONF" stop >/dev/null
