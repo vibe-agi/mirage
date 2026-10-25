@@ -1261,6 +1261,15 @@ class V41Model final : public JointModelPort {
       rt(mirage_v41_prefill_ffn_create_colsplit(static_cast<int>(config_.super_chunk_rows), wave_pairs, 0, &split,
                                                 array_base(layout_.phase), layout_.phase_bytes, &ffn_),
          "V6 create failed");
+      // P1 (world 4): the shared Expert's column split and the BF16 branch
+      // gather (same bits; MIRAGE_V41_PREFILL_BRANCH_GATHER=0: the replicated
+      // shared Expert and the FP32 y gather).
+      if (world_ == 4) {
+        const char* text = std::getenv("MIRAGE_V41_PREFILL_BRANCH_GATHER");
+        const std::string_view value = text ? text : "";
+        check(value.empty() || value == "0" || value == "1", "MIRAGE_V41_PREFILL_BRANCH_GATHER must be 0 or 1");
+        rt(mirage_v41_prefill_ffn_branch_gather(ffn_, value != "0" ? 1 : 0), "V6 branch gather failed");
+      }
     } else {
       rt(mirage_v41_prefill_ffn_create_for(
              config_.expert_backend, static_cast<int>(config_.super_chunk_rows), wave_pairs, 0,
