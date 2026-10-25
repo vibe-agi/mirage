@@ -13,15 +13,16 @@ namespace {
 
 using namespace mirage_v41_lc;
 
-int select_ctas(int queries, int max_rows) {
-  if (queries != 1) return 1;
+// Scratch is sized for the multi-CTA schedule (>= the one-CTA layout).
+int select_ctas(int queries, int max_rows, int few = kFewQueries) {
+  if (queries > few) return 1;
   const int ctas = (max_rows + 8191) / 8192;
   return ctas < 1 ? 1 : (ctas > kMaxSelectCtas ? kMaxSelectCtas : ctas);
 }
 
-SelectLayout candidate_layout(int queries, int max_rows) {
+SelectLayout candidate_layout(int queries, int max_rows, int few = kFewQueries) {
   const long long max_blocks = (static_cast<long long>(max_rows) + kBlockSize - 1) / kBlockSize;
-  return select_layout(kTopBlocks, select_ctas(queries, max_rows), max_blocks, true);
+  return select_layout(kTopBlocks, select_ctas(queries, max_rows, few), max_blocks, true);
 }
 
 }  // namespace
@@ -42,6 +43,8 @@ extern "C" cudaError_t mirage_v41_candidate_blocks(const void* scores, int score
   if (queries < 0 || rows < 0 || (ratio != 1 && ratio != 2) || position < 0 || queries > 65535)
     return cudaErrorInvalidValue;
   if (queries == 0) return cudaSuccess;
+  const int few = few_query_limit();
+  if (few < 0) return cudaErrorInvalidValue;
   if (!blocks || !counts || !scratch || block_stride < kTopBlocks ||
       (rows > 0 && !scores) || (queries > 1 && score_stride < rows) ||
       scratch_bytes < mirage_v41_candidate_scratch_bytes(queries, rows) ||
@@ -55,11 +58,11 @@ extern "C" cudaError_t mirage_v41_candidate_blocks(const void* scores, int score
   a.cursor = static_cast<const std::uint64_t*>(cursor);
   a.position = position;
   a.scratch = static_cast<unsigned char*>(scratch);
-  a.layout = candidate_layout(queries, rows);
+  a.layout = candidate_layout(queries, rows, few);
   a.query_scratch = a.layout.total;
   a.kmax = kTopBlocks;
   const long long max_blocks = (static_cast<long long>(rows) + kBlockSize - 1) / kBlockSize;
-  return launch_select<SelectMode::kBlocks>(a, queries, max_blocks, select_ctas(queries, rows),
+  return launch_select<SelectMode::kBlocks>(a, queries, max_blocks, select_ctas(queries, rows, few),
                                             static_cast<int*>(blocks), block_stride,
                                             static_cast<int*>(counts), stream);
 }

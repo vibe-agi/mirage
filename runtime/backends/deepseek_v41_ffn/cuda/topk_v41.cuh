@@ -32,8 +32,26 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 
 namespace mirage_v41_lc {
+
+// L1: calls of up to kFewQueries queries (verify spans) run the multi-CTA passes
+// per query like one query does; more queries (prefill tiles) keep one CTA per
+// query. The selected set never depends on the CTA count (chunk order is
+// element order). MIRAGE_V41_SPAN_SELECT_CTAS=0: one CTA per query whenever
+// queries > 1 (the pre-L1 schedule); unset or 1: on; anything else fails the
+// selection entries (cudaErrorInvalidValue).
+constexpr int kFewQueries = 8;
+inline int few_query_limit() {
+  static const int limit = [] {
+    const char* value = std::getenv("MIRAGE_V41_SPAN_SELECT_CTAS");
+    if (value == nullptr || (value[0] == '1' && value[1] == '\0')) return kFewQueries;
+    if (value[0] == '0' && value[1] == '\0') return 1;
+    return -1;
+  }();
+  return limit;
+}
 
 enum class SelectMode { kDense, kCompact, kBlocks };
 
