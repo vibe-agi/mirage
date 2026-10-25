@@ -37,7 +37,8 @@
 // Usage: v41_prefill_attention_test [--quick] [--components] [--anchor] [--layers]
 //        [--chain=20,21,24] [--p0=0,1000] [--rows=1,17] [--bench]
 //        [--bench-null-scorer] [--workspace]
-//        [--bench-span [--span-rank=0] [--span-p0=300,16384] [--span-w=1,4,6]]  (TP4 verify spans)
+//        [--bench-span [--span-rank=0] [--span-p0=300,16384] [--span-w=1,4,6] [--span-chains=2,20]]
+//        [--tp4-span-ab [--span-p0=..] [--span-w=..]]  (TP4 verify spans: L1 schedules vs pre-L1, one GPU)
 #include "mirage/backends/deepseek_v41_ffn/decode_gemvx_v41.h"
 #include "mirage/backends/deepseek_v41_ffn/decode_twins_v41.h"
 #include "mirage/backends/deepseek_v41_ffn/plugin.hpp"
@@ -3141,6 +3142,127 @@ struct StageEvents {
   }
 };
 
+// L1 gate: TP4 verify spans with the L1 schedules (one-launch index q of the
+// four shares, multi-CTA selection of few queries) against the same calls with
+// both switched off (MIRAGE_V41_SPAN_INDEX_Q_FUSED=0, MIRAGE_V41_SPAN_SELECT_CTAS
+// =0, the pre-L1 schedules), one GPU (world 4, rank r, no all-gather: the
+// Indexer scores every owner's rows locally, no WO-B all-reduce), the same
+// initial state: every output row, list, layer-20 candidate row and state byte
+// must be equal. Chains [2, 3] and [20, 21, 24] (layer-major), w = 1..8, p0
+// across owner blocks (1022: a span split over two owners), short and long
+// contexts.
+void tp4_span_ab(Gates& g, const MirageV41Prefill* k, const std::vector<int>& positions_in,
+                 const std::vector<int>& widths_in) {
+  constexpr int world = 4;
+  const std::vector<int> positions =
+      positions_in.empty() ? std::vector<int>{600, 1022, 2045, 16384, 50000, 102700} : positions_in;
+  const std::vector<int> widths = widths_in.empty() ? std::vector<int>{1, 2, 3, 4, 5, 6, 8} : widths_in;
+  const MirageV41IndexerOps& ops = test_ops();
+  static const MirageV41IndexerWorldOps world_ops{mirage_v41_indexer_scores_world,
+                                                  mirage_v41_indexer_scores_candidates_world};
+  const std::vector<std::vector<int>> chains = {{2, 3}, {20, 21, 24}};
+  for (const auto& chain : chains) {
+    const int ratio = kind_of(chain.front()).ratio;
+    std::vector<LayerWeights> weights;
+    for (int l : chain) weights.push_back(make_weights(l, 77 + l));
+    const int max_position = *std::max_element(positions.begin(), positions.end()) + 16;
+    Buffer rope = make_rope_table(max_position + 2);
+    ChainState initial;
+    initial.init(chain, max_position / ratio + 8, 41);
+    std::size_t workspace_bytes = 0, journal_bytes = 0;
+    for (int l : chain) {
+      workspace_bytes = std::max<std::size_t>(workspace_bytes, mirage_v41_prefill_attention_workspace(l, 8));
+      journal_bytes = std::max<std::size_t>(journal_bytes, mirage_v41_prefill_journal_bytes(l, 8));
+    }
+    const std::size_t layers = chain.size();
+    Buffer hc_in(8ULL * 40960 * layers), pre_in(8ULL * 16 * layers);
+    rand_bf16(hc_in.p, hc_in.bytes / 2, 51, -1.0F, 1.0F);
+    rand_f32(pre_in.p, pre_in.bytes / 4, 52, 0.1F, 0.9F);
+    cudaStream_t s;
+    CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+    for (int p0 : positions)
+      for (int w : widths)
+        for (int rank : {0}) {  // one GPU: rank 0 (all_reduce / all_gather both null)
+          struct Result {
+            std::map<std::string, std::vector<unsigned char>> state;
+            std::vector<unsigned char> hc, pre, ffn_input, ffn_post, ffn_comb, lists, cand;
+          };
+          auto run = [&](bool l1) {
+            if (l1) {
+              unsetenv("MIRAGE_V41_SPAN_INDEX_Q_FUSED");
+              unsetenv("MIRAGE_V41_SPAN_SELECT_CTAS");
+            } else {
+              setenv("MIRAGE_V41_SPAN_INDEX_Q_FUSED", "0", 1);
+              setenv("MIRAGE_V41_SPAN_SELECT_CTAS", "0", 1);
+            }
+            ChainState st;
+            st.copy_from(initial);
+            RankRows rows;
+            rows.hc = Buffer(hc_in.bytes);
+            rows.pre = Buffer(pre_in.bytes);
+            CK(cudaMemcpy(rows.hc.p, hc_in.p, hc_in.bytes, cudaMemcpyDeviceToDevice));
+            CK(cudaMemcpy(rows.pre.p, pre_in.p, pre_in.bytes, cudaMemcpyDeviceToDevice));
+            rows.ffn_input = Buffer(8ULL * 10240);
+            rows.ffn_post = Buffer(8ULL * 16);
+            rows.ffn_comb = Buffer(8ULL * 64);
+            rows.lists = Buffer(8ULL * 2048);
+            rows.cand = Buffer(8ULL * 8192);
+            rows.workspace = Buffer(workspace_bytes);
+            for (Buffer* b : {&rows.ffn_input, &rows.ffn_post, &rows.ffn_comb, &rows.lists, &rows.cand})
+              CK(cudaMemset(b->p, 0xff, b->bytes));
+            Buffer journal(journal_bytes);
+            for (std::size_t li = 0; li < layers; ++li) {
+              MirageV41PrefillAttentionV1 a = attention_args(weights[li], rank, st, rope.as<float>(), rows, 0, p0,
+                                                             w, rows.workspace.p, workspace_bytes);
+              a.world = world;
+              a.hc = rows.hc.as<unsigned char>() + li * 8ULL * 40960;
+              a.pre = rows.pre.as<float>() + li * 8ULL * 4;
+              a.indexer = &ops;
+              a.indexer_world = &world_ops;
+              a.all_reduce = nullptr;  // one GPU: the Indexer scores every owner's rows
+              a.all_gather = nullptr;
+              a.journal = journal.p;
+              a.journal_bytes = journal_bytes;
+              CK(mirage_v41_prefill_attention(k, &a, s));
+            }
+            CK(cudaStreamSynchronize(s));
+            Result r;
+            r.state = snapshot(st);
+            r.hc = download(rows.hc.p, rows.hc.bytes);
+            r.pre = download(rows.pre.p, rows.pre.bytes);
+            r.ffn_input = download(rows.ffn_input.p, static_cast<std::size_t>(w) * 10240);
+            r.ffn_post = download(rows.ffn_post.p, static_cast<std::size_t>(w) * 16);
+            r.ffn_comb = download(rows.ffn_comb.p, static_cast<std::size_t>(w) * 64);
+            r.lists = download(rows.lists.p, static_cast<std::size_t>(w) * 2048);
+            r.cand = download(rows.cand.p, static_cast<std::size_t>(w) * 8192);
+            return r;
+          };
+          const Result off = run(false), on = run(true);
+          unsetenv("MIRAGE_V41_SPAN_INDEX_Q_FUSED");
+          unsetenv("MIRAGE_V41_SPAN_SELECT_CTAS");
+          std::string label = "tp4 span L1 vs pre-L1 chain [";
+          for (int l : chain) label += " " + std::to_string(l);
+          label += " ] p0=" + std::to_string(p0) + " w=" + std::to_string(w) + " rank " + std::to_string(rank);
+          auto cmp = [&](const std::string& name, const std::vector<unsigned char>& a,
+                         const std::vector<unsigned char>& b) {
+            std::size_t first = 0;
+            const std::size_t bad =
+                a.size() != b.size() ? a.size() + b.size() : diff_bytes(a, b.data(), b.size(), &first);
+            g.record(label + " " + name, bad, a.size(), bad ? "(first byte " + std::to_string(first) + ")" : "");
+          };
+          cmp("hc rows", off.hc, on.hc);
+          cmp("pre rows", off.pre, on.pre);
+          cmp("ffn input", off.ffn_input, on.ffn_input);
+          cmp("ffn post", off.ffn_post, on.ffn_post);
+          cmp("ffn comb", off.ffn_comb, on.ffn_comb);
+          cmp("lists", off.lists, on.lists);
+          cmp("L20 candidates", off.cand, on.cand);
+          for (const auto& [name, bytes] : off.state) cmp("state " + name, bytes, on.state.at(name));
+        }
+    CK(cudaStreamDestroy(s));
+  }
+}
+
 void bench_span(const MirageV41Prefill* k, int rank, const std::vector<int>& positions_in,
                 const std::vector<int>& widths_in, const std::vector<int>& chain_filter) {
   constexpr int world = 4;
@@ -3489,7 +3611,7 @@ std::vector<int> parse_list(const std::string& s) {
 
 int main(int argc, char** argv) {
   bool quick = false, components = true, layers = true, anchor = true, run_bench = false, null_scorer = false,
-       verify = false, small_bench = false, span_bench = false, prefill_bench = false;
+       verify = false, small_bench = false, span_bench = false, prefill_bench = false, span_ab = false;
   int prefill_rows = 4096;
   bool wo_gather = false, owner = false;
   std::vector<int> wo_a_bench_rows;
@@ -3509,6 +3631,7 @@ int main(int argc, char** argv) {
     else if (a == "--verify") verify = true, components = layers = anchor = false;
     else if (a == "--bench-small") small_bench = true, components = layers = anchor = false;
     else if (a == "--bench-span") span_bench = true, components = layers = anchor = false;
+    else if (a == "--tp4-span-ab") span_ab = true, components = layers = anchor = false;
     else if (a == "--bench-prefill") prefill_bench = true, components = layers = anchor = false;
     else if (a == "--wo-gather") wo_gather = true, components = layers = anchor = false;
     else if (a == "--owner-dump") owner = true, components = layers = anchor = false;
@@ -3611,6 +3734,7 @@ int main(int argc, char** argv) {
     if (run_bench) bench(k, null_scorer);
     if (small_bench) bench_small(k);
     if (span_bench) bench_span(k, span_rank, span_p0s, span_widths, span_chains);
+    if (span_ab) tp4_span_ab(g, k, span_p0s, span_widths);
     if (prefill_bench)
       bench_prefill(k, prefill_ranks, span_p0s, prefill_rows,
                     chains == std::vector<std::vector<int>>{{0}, {1}, {2, 3}, {14}, {20, 21, 24}}

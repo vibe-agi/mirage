@@ -526,11 +526,10 @@ cudaError_t score_owner(const MirageV41Prefill& k, const IndexerArgs& a, int own
   // one RoPE / FP4 launch over the shares' rows, and weights_proj on the
   // few-row gemvx (all 32 heads; the per-share gemvx tile ran 8 of its 32
   // outputs on one CTA). Every element's arithmetic is the per-share call's.
-  // MIRAGE_V41_SPAN_INDEX_Q_FUSED=0: the per-share calls.
-  static const bool fused_enabled = [] {
-    const char* value = std::getenv("MIRAGE_V41_SPAN_INDEX_Q_FUSED");
-    return value == nullptr || value[0] != '0';
-  }();
+  // MIRAGE_V41_SPAN_INDEX_Q_FUSED=0: the per-share calls (read per call, so a
+  // gate can compare both in one process).
+  const char* fused_env = std::getenv("MIRAGE_V41_SPAN_INDEX_Q_FUSED");
+  const bool fused_enabled = fused_env == nullptr || fused_env[0] != '0';
   const int owned_here = owned_count(a.p0, a.rows, owner, a.world);
   int runs = 0;
   for_each_run(a.p0, a.rows, owner, a.world, [&](int, int) { ++runs; });
