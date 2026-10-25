@@ -188,12 +188,13 @@ __global__ void rope_kernel(const __nv_bfloat16* in, long long ld_in, long long 
 }
 
 // glue deepseek_v41_index_rope: dims 64..127 of heads of 128.
-__global__ void index_rope_kernel(__nv_bfloat16* values, int heads, const float* table, int p0, int step) {
+__global__ void index_rope_kernel(__nv_bfloat16* values, int heads, const float* table, int p0, int step,
+                                  int period) {
   const int index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (index >= heads * 32) return;
   const int row = static_cast<int>(blockIdx.y);
   const int head = index / 32, pair = index % 32;
-  const int position = p0 + row * step;
+  const int position = p0 + row % period * step;
   const std::size_t offset = static_cast<std::size_t>(row) * heads * 128 + head * 128 + 64 + pair * 2;
   const float real = __bfloat162float(values[offset]);
   const float imag = __bfloat162float(values[offset + 1]);
@@ -229,10 +230,11 @@ cudaError_t rope_rows(const void* in, long long ld_in, long long chunk_in, void*
 }
 
 cudaError_t index_rope_rows(void* values, int heads, const float* table, int p0, int step, int rows,
-                            cudaStream_t stream) {
+                            cudaStream_t stream, int period) {
   if (rows <= 0) return cudaSuccess;
+  if (period <= 0) period = rows;
   const dim3 grid(static_cast<unsigned>((heads * 32 + 255) / 256), static_cast<unsigned>(rows));
-  index_rope_kernel<<<grid, 256, 0, stream>>>(static_cast<__nv_bfloat16*>(values), heads, table, p0, step);
+  index_rope_kernel<<<grid, 256, 0, stream>>>(static_cast<__nv_bfloat16*>(values), heads, table, p0, step, period);
   return cudaGetLastError();
 }
 

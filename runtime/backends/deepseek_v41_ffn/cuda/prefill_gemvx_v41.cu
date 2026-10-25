@@ -736,14 +736,17 @@ cudaError_t gemvx_v16(const void* x, int ldx, const void* w, void* y, int ldy, i
 // halving tree s[t] += s[t + w], w = Tx / 2 .. 1, y = fma(1, s, 0) + 0 — the
 // gemvx order (KC and STAGES only partition the ascending loop). Two matrices
 // that share x (the ratio-2 wkv / wgate) run in one launch (blockIdx.y).
+// L1: (Tx 32, bf16 W, bf16 y) for the verify span's Indexer weights_proj (all
+// four TP4 index shares in one launch; `split` places output o at
+// (o / split) * split_stride + t * ldy + o % split, the per-share arrays).
 namespace {
 namespace gx = mirage_v41_gemvx;
 
 template <int TX, bool WFp32>
 struct RowsW {
   static constexpr int kLanes = 8, CPT = TX / kLanes, kElem = WFp32 ? 4 : 2;
-  static_assert((WFp32 && TX == 32) || (!WFp32 && TX == 16), "the compressor's two gemvx shapes");
-  static constexpr int kLaneBytes = CPT * kElem;  // 16 (fp32) or 4 (bf16) bytes per lane per period
+  static_assert(TX == 32 || (!WFp32 && TX == 16), "the compressor's two gemvx shapes and the Indexer weights");
+  static constexpr int kLaneBytes = CPT * kElem;  // 16 (fp32 Tx 32), 8 (bf16 Tx 32) or 4 (bf16 Tx 16) bytes
 };
 
 template <int TX, bool WFp32, bool YBf16, int KC, int STAGES, int R, int T>
@@ -768,7 +771,7 @@ template <int TX, bool WFp32, bool YBf16, int KC, int STAGES, int R, int T>
 __global__ void __launch_bounds__(R * 8) gemvx_rows_kernel(const __nv_bfloat16* __restrict__ x, int ldx,
                                                            const void* __restrict__ w0, const void* __restrict__ w1,
                                                            void* __restrict__ y0, void* __restrict__ y1, int ldy,
-                                                           int k) {
+                                                           int k, int split, long long split_stride) {
   using G = RowsGeometry<TX, WFp32, YBf16, KC, STAGES, R, T>;
   using W = typename G::W;
   extern __shared__ __align__(16) unsigned char rows_smem[];
@@ -821,13 +824,16 @@ __global__ void __launch_bounds__(R * 8) gemvx_rows_kernel(const __nv_bfloat16* 
       if constexpr (WFp32) {
         const float4 v = *reinterpret_cast<const float4*>(wrow + e * 4);
         wv[0] = v.x; wv[1] = v.y; wv[2] = v.z; wv[3] = v.w;
+      } else if constexpr (W::CPT == 4) {
+        const uint2 v = *reinterpret_cast<const uint2*>(wrow + e * 2);
+        wv[0] = gx::bf_lo(v.x); wv[1] = gx::bf_hi(v.x); wv[2] = gx::bf_lo(v.y); wv[3] = gx::bf_hi(v.y);
       } else {
         const unsigned v = *reinterpret_cast<const unsigned*>(wrow + e * 2);
         wv[0] = gx::bf_lo(v); wv[1] = gx::bf_hi(v);
       }
 #pragma unroll
       for (int t = 0; t < T; ++t) {
-        if constexpr (WFp32) {
+        if constexpr (W::CPT == 4) {
           const uint2 xx = *reinterpret_cast<const uint2*>(xs + t * KC + e);
           acc[t][0] = gx::fma_rn(wv[0], gx::bf_lo(xx.x), acc[t][0]);
           acc[t][1] = gx::fma_rn(wv[1], gx::bf_hi(xx.x), acc[t][1]);
@@ -848,7 +854,9 @@ __global__ void __launch_bounds__(R * 8) gemvx_rows_kernel(const __nv_bfloat16* 
     gx::halving_tree<TX / 2, W::CPT, W::kLanes>(acc[t], l);
     if (l == 0) {
       const float result = gx::add_rn(gx::fma_rn(1.0F, acc[t][0], 0.0F), 0.0F);
-      const std::size_t at = static_cast<std::size_t>(t) * static_cast<std::size_t>(ldy) + out0 + r;
+      const int o = out0 + r;
+      const std::size_t at = static_cast<std::size_t>(o / split) * static_cast<std::size_t>(split_stride) +
+                             static_cast<std::size_t>(t) * static_cast<std::size_t>(ldy) + o % split;
       if constexpr (YBf16) static_cast<__nv_bfloat16*>(second ? y1 : y0)[at] = __float2bfloat16_rn(result);
       else static_cast<float*>(second ? y1 : y0)[at] = result;
     }
@@ -857,22 +865,25 @@ __global__ void __launch_bounds__(R * 8) gemvx_rows_kernel(const __nv_bfloat16* 
 
 template <int TX, bool WFp32, bool YBf16, int KC, int STAGES, int R, int T>
 cudaError_t launch_rows(const void* x, int ldx, const void* w0, const void* w1, void* y0, void* y1, int ldy,
-                        int outputs, int k, cudaStream_t stream) {
+                        int outputs, int k, int split, long long split_stride, cudaStream_t stream) {
   using G = RowsGeometry<TX, WFp32, YBf16, KC, STAGES, R, T>;
   const auto kernel = gemvx_rows_kernel<TX, WFp32, YBf16, KC, STAGES, R, T>;
   static_assert(G::kSmem <= 48 * 1024, "no dynamic shared memory opt-in needed");
   if (outputs % R != 0 || k % KC != 0) return cudaErrorInvalidValue;
   const dim3 grid(static_cast<unsigned>(outputs / R), w1 != nullptr ? 2U : 1U);
-  kernel<<<grid, G::kThreads, G::kSmem, stream>>>(static_cast<const __nv_bfloat16*>(x), ldx, w0, w1, y0, y1, ldy, k);
+  kernel<<<grid, G::kThreads, G::kSmem, stream>>>(static_cast<const __nv_bfloat16*>(x), ldx, w0, w1, y0, y1, ldy, k,
+                                                  split, split_stride);
   return cudaGetLastError();
 }
 
 template <int TX, bool WFp32, bool YBf16, int KC, int STAGES, int R>
 cudaError_t dispatch_rows(const void* x, int ldx, const void* w0, const void* w1, void* y0, void* y1, int ldy,
-                          int rows, int outputs, int k, cudaStream_t stream) {
+                          int rows, int outputs, int k, int split, long long split_stride, cudaStream_t stream) {
   switch (rows) {
 #define MIRAGE_V41_GEMVX_ROWS(T) \
-  case T: return launch_rows<TX, WFp32, YBf16, KC, STAGES, R, T>(x, ldx, w0, w1, y0, y1, ldy, outputs, k, stream);
+  case T:                                                                                                        \
+    return launch_rows<TX, WFp32, YBf16, KC, STAGES, R, T>(x, ldx, w0, w1, y0, y1, ldy, outputs, k, split,        \
+                                                           split_stride, stream);
     MIRAGE_V41_GEMVX_ROWS(1)
     MIRAGE_V41_GEMVX_ROWS(2)
     MIRAGE_V41_GEMVX_ROWS(3)
@@ -890,20 +901,31 @@ cudaError_t dispatch_rows(const void* x, int ldx, const void* w0, const void* w1
 }  // namespace
 
 cudaError_t gemvx_rows(const void* x, int ldx, const void* w0, const void* w1, bool w_fp32, void* y0, void* y1,
-                       int ldy, bool y_bf16, int rows, int outputs, int k, int tx, cudaStream_t stream) {
+                       int ldy, bool y_bf16, int rows, int outputs, int k, int tx, cudaStream_t stream, int split,
+                       long long split_stride) {
   static const bool enabled = [] {
     const char* value = std::getenv("MIRAGE_V41_PREFILL_GEMVX_ROWS");
     return value == nullptr || value[0] != '0';
   }();
   const auto misaligned = [](const void* pointer) { return reinterpret_cast<std::uintptr_t>(pointer) % 16 != 0; };
-  if (!enabled || rows < 1 || rows > 8 || outputs <= 0 || k <= 0 || ldx % 8 != 0 || ldy < outputs || x == nullptr ||
+  if (split == 0) {  // one [rows][ldy] array
+    split = outputs;
+    split_stride = 0;
+  }
+  if (!enabled || rows < 1 || rows > 8 || outputs <= 0 || k <= 0 || ldx % 8 != 0 || split < 1 || split_stride < 0 ||
+      (split == outputs ? ldy < outputs : (ldy < split || outputs % split != 0)) || x == nullptr ||
       w0 == nullptr || y0 == nullptr || (w1 == nullptr) != (y1 == nullptr) || misaligned(x) || misaligned(w0) ||
       (w1 != nullptr && misaligned(w1)))
     return cudaErrorInvalidValue;
   if (tx == 32 && w_fp32 && !y_bf16)  // ratio-2 compressor: fp32 W, fp32 y
-    return dispatch_rows<32, true, false, 128, 4, 8>(x, ldx, w0, w1, y0, y1, ldy, rows, outputs, k, stream);
+    return dispatch_rows<32, true, false, 128, 4, 8>(x, ldx, w0, w1, y0, y1, ldy, rows, outputs, k, split,
+                                                     split_stride, stream);
   if (tx == 16 && !w_fp32 && y_bf16)  // ratio-1 wkv: bf16 W, bf16 y
-    return dispatch_rows<16, false, true, 256, 4, 4>(x, ldx, w0, w1, y0, y1, ldy, rows, outputs, k, stream);
+    return dispatch_rows<16, false, true, 256, 4, 4>(x, ldx, w0, w1, y0, y1, ldy, rows, outputs, k, split,
+                                                     split_stride, stream);
+  if (tx == 32 && !w_fp32 && y_bf16)  // L1: Indexer weights_proj (raw bf16 W, bf16 y)
+    return dispatch_rows<32, false, true, 256, 4, 4>(x, ldx, w0, w1, y0, y1, ldy, rows, outputs, k, split,
+                                                     split_stride, stream);
   return cudaErrorInvalidValue;
 }
 

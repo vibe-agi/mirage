@@ -1312,6 +1312,51 @@ void component_gates(Gates& g, const MirageV41Prefill* k, Decode& d, bool quick)
                   sh.y16 ? 2 : 4);
       }
     }
+    // L1: the verify span's Indexer weights_proj on the few-row gemvx (Tx 32,
+    // bf16 W): one share (8 outputs, the decode's cuBLAS m = 8 call per row) and
+    // all four TP4 shares in one launch (32 outputs, output split into the
+    // per-share [rows][8] arrays at a share stride) vs the per-share cuBLAS rows.
+    if (sh.outputs == 8 && sh.tx == 32 && !sh.w32 && max_rows >= 8) {
+      constexpr int kShares = 4, kStride = 8 * 8 + 24;  // share stride (elements) > rows * 8: gaps stay poisoned
+      Buffer w4(static_cast<std::size_t>(kShares) * 8 * sh.k * 2);
+      rand_bf16(w4.p, static_cast<std::size_t>(kShares) * 8 * sh.k, 15, -0.05F, 0.05F);
+      Buffer ref4(static_cast<std::size_t>(kShares) * kStride * 2), got4(static_cast<std::size_t>(kShares) * kStride * 2);
+      CK(cudaMemsetAsync(ref4.p, 0xab, ref4.bytes, s));
+      for (int share = 0; share < kShares; ++share)
+        for (int r = 0; r < 8; ++r) {
+          const float alpha = 1.0F, beta = 0.0F;
+          CB(cublasGemmEx(d.blas, CUBLAS_OP_T, CUBLAS_OP_N, 8, 1, sh.k, &alpha,
+                          w4.as<__nv_bfloat16>() + static_cast<std::size_t>(share) * 8 * sh.k, CUDA_R_16BF, sh.k,
+                          x.as<__nv_bfloat16>() + static_cast<std::size_t>(r) * sh.k, CUDA_R_16BF, sh.k, &beta,
+                          ref4.as<__nv_bfloat16>() + static_cast<std::size_t>(share) * kStride + r * 8, CUDA_R_16BF, 8,
+                          CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT));
+        }
+      for (int rows = 1; rows <= 8; ++rows) {
+        CK(cudaMemsetAsync(y.p, 0xff, ybytes, s));
+        CK(pf::gemvx_rows(x.p, sh.k, w.p, nullptr, false, y.p, nullptr, 8, true, rows, 8, sh.k, 32, s));
+        CK(cudaStreamSynchronize(s));
+        g.compare(std::string(sh.name) + " gemvx_rows rows=" + std::to_string(rows), y.p, y_ref.p,
+                  static_cast<std::size_t>(rows) * 16, 2);
+        CK(cudaMemsetAsync(got4.p, 0xab, got4.bytes, s));
+        CK(pf::gemvx_rows(x.p, sh.k, w4.p, nullptr, false, got4.p, nullptr, 8, true, rows, kShares * 8, sh.k, 32, s,
+                          8, kStride));
+        CK(cudaStreamSynchronize(s));
+        for (int share = 0; share < kShares; ++share)
+          g.compare(std::string(sh.name) + " gemvx_rows 4 shares split rows=" + std::to_string(rows) + " share " +
+                        std::to_string(share),
+                    got4.as<unsigned char>() + static_cast<std::size_t>(share) * kStride * 2,
+                    ref4.as<unsigned char>() + static_cast<std::size_t>(share) * kStride * 2,
+                    static_cast<std::size_t>(rows) * 16, 2);
+        // The elements after the written rows of each share stay untouched.
+        std::vector<unsigned short> host(static_cast<std::size_t>(kShares) * kStride);
+        CK(cudaMemcpy(host.data(), got4.p, got4.bytes, cudaMemcpyDeviceToHost));
+        bool untouched = true;
+        for (int share = 0; share < kShares; ++share)
+          for (int i = rows * 8; i < kStride; ++i) untouched = untouched && host[share * kStride + i] == 0xabab;
+        g.record(std::string(sh.name) + " gemvx_rows 4 shares split rows=" + std::to_string(rows) + " no stray writes",
+                 untouched ? 0 : 1, host.size() * 2);
+      }
+    }
   }
   // wo_a: the decode's exact call (plugin launch_bf16_grouped_gemv, tokens == 1:
   // strided-batched n = 1 over the 4 local groups, COMPUTE_32F) per token vs
@@ -3097,9 +3142,12 @@ struct StageEvents {
 };
 
 void bench_span(const MirageV41Prefill* k, int rank, const std::vector<int>& positions_in,
-                const std::vector<int>& widths_in) {
+                const std::vector<int>& widths_in, const std::vector<int>& chain_filter) {
   constexpr int world = 4;
-  const std::vector<std::vector<int>> chains = {{0}, {2, 3}, {20, 21, 24}};
+  std::vector<std::vector<int>> chains;
+  for (const std::vector<int>& chain : {std::vector<int>{0}, std::vector<int>{2, 3}, std::vector<int>{20, 21, 24}})
+    if (chain_filter.empty() || std::find(chain_filter.begin(), chain_filter.end(), chain.front()) != chain_filter.end())
+      chains.push_back(chain);
   const std::vector<int> positions = positions_in.empty() ? std::vector<int>{300, 16384, 18432} : positions_in;
   const std::vector<int> widths = widths_in.empty() ? std::vector<int>{1, 2, 4, 6} : widths_in;
   const MirageV41IndexerOps& ops = test_ops();
@@ -3447,7 +3495,7 @@ int main(int argc, char** argv) {
   std::vector<int> wo_a_bench_rows;
   std::vector<int> prefill_ranks{0, 1, 2, 3};
   int span_rank = 0;
-  std::vector<int> span_p0s, span_widths;
+  std::vector<int> span_p0s, span_widths, span_chains;
   std::vector<std::vector<int>> chains = {{0}, {1}, {2, 3}, {14}, {20, 21, 24}};
   std::vector<int> p0s = {0, 1000, 1001, 20000};
   std::vector<int> rows = {1, 17, 256, 4096};
@@ -3472,6 +3520,7 @@ int main(int argc, char** argv) {
     else if (a.rfind("--span-rank=", 0) == 0) span_rank = std::stoi(a.substr(12));
     else if (a.rfind("--span-p0=", 0) == 0) span_p0s = parse_list(a.substr(10));
     else if (a.rfind("--span-w=", 0) == 0) span_widths = parse_list(a.substr(9));
+    else if (a.rfind("--span-chains=", 0) == 0) span_chains = parse_list(a.substr(14));
     else if (a == "--bench") run_bench = true, components = layers = anchor = false;
     else if (a == "--bench-null-scorer") run_bench = null_scorer = true, components = layers = anchor = false;
     else if (a.rfind("--chain=", 0) == 0) chains = {parse_list(a.substr(8))};
@@ -3561,7 +3610,7 @@ int main(int argc, char** argv) {
     }
     if (run_bench) bench(k, null_scorer);
     if (small_bench) bench_small(k);
-    if (span_bench) bench_span(k, span_rank, span_p0s, span_widths);
+    if (span_bench) bench_span(k, span_rank, span_p0s, span_widths, span_chains);
     if (prefill_bench)
       bench_prefill(k, prefill_ranks, span_p0s, prefill_rows,
                     chains == std::vector<std::vector<int>>{{0}, {1}, {2, 3}, {14}, {20, 21, 24}}

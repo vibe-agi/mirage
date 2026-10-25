@@ -105,8 +105,12 @@ cudaError_t gemvx_fp8(const void* x, int ldx, const void* w, const void* scale, 
 // schedule of 4 / 8 outputs per CTA with the rows' x staged per chunk.
 // w1 / y1 null: one matrix. cudaErrorInvalidValue (nothing launched) for
 // another shape / alignment or with MIRAGE_V41_PREFILL_GEMVX_ROWS=0.
+// L1: also (Tx 32, bf16 W, bf16 y), the Indexer weights_proj; split > 0 writes
+// output o of row t at y0 + (o / split) * split_stride + t * ldy + o % split
+// (split 0: y0 + t * ldy + o).
 cudaError_t gemvx_rows(const void* x, int ldx, const void* w0, const void* w1, bool w_fp32, void* y0, void* y1,
-                       int ldy, bool y_bf16, int rows, int outputs, int k, int tx, cudaStream_t stream);
+                       int ldy, bool y_bf16, int rows, int outputs, int k, int tx, cudaStream_t stream,
+                       int split = 0, long long split_stride = 0);
 // The index wk kernel (Tx 32 chains of V = 16 contiguous elements, K = 512), bf16 out.
 cudaError_t gemvx_v16(const void* x, int ldx, const void* w, void* y, int ldy, int rows, int outputs, int k,
                       cudaStream_t stream);
@@ -121,9 +125,10 @@ cudaError_t rope_rows(const void* in, long long ld_in, long long chunk_in, void*
                       long long chunk_out, int heads, const float* table, int p0, int step, int rows, bool inverse,
                       cudaStream_t stream);
 // glue deepseek_v41_index_rope on dims 64..127 of `heads` heads of 128, row r at
-// position positions[r] (or p0 + r * step when positions is null).
+// position p0 + (r % period) * step (period 0: rows; L1 passes the span's rows
+// to rotate the four TP4 index shares [share][rows][heads][128] in one launch).
 cudaError_t index_rope_rows(void* values, int heads, const float* table, int p0, int step, int rows,
-                            cudaStream_t stream);
+                            cudaStream_t stream, int period = 0);
 
 // ---- compressor (prefill_compressor_v41.cu) -----------------------------------
 struct CompressorArgs {

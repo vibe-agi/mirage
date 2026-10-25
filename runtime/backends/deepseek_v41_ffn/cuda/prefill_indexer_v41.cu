@@ -466,6 +466,7 @@ cudaError_t score_run(const IndexerArgs& a, int b, int e, int k0, cudaStream_t s
                    : a.world_ops->scores(a.world, qs, ws, tile, a.keys, keys, a.ratio, nullptr, first, 0, keys,
                                          a.scores, stride, stream);
     if (status != cudaSuccess) return status;
+    mark_stage("indexer_scores", stream);
     // The tile's selection, in batches that fit the scratch caps.
     auto batch_fits = [&](int n) {
       return (!a.candidate_source || ops.candidate_scratch_bytes(n, keys) <= kMirageV41CandidateScratchBytes) &&
@@ -493,6 +494,7 @@ cudaError_t score_run(const IndexerArgs& a, int b, int e, int k0, cudaStream_t s
         return status;
       u0 += batch;
     }
+    mark_stage("indexer_topk", stream);
     t0 += tile;
   }
   return status;
@@ -518,6 +520,47 @@ cudaError_t score_owner(const MirageV41Prefill& k, const IndexerArgs& a, int own
   cudaError_t status = cudaSuccess;
   int packed = 0;
   const int n_q = heads * 128;  // index_q GEMM columns of one share
+  // L1: a verify span (<= 8 rows, one run, so the shares' rows are contiguous:
+  // [share][rows][heads][128]) computes every share in one launch per step:
+  // the index_q GEMM over all 128 * 32 columns with the per-share output split,
+  // one RoPE / FP4 launch over the shares' rows, and weights_proj on the
+  // few-row gemvx (all 32 heads; the per-share gemvx tile ran 8 of its 32
+  // outputs on one CTA). Every element's arithmetic is the per-share call's.
+  // MIRAGE_V41_SPAN_INDEX_Q_FUSED=0: the per-share calls.
+  static const bool fused_enabled = [] {
+    const char* value = std::getenv("MIRAGE_V41_SPAN_INDEX_Q_FUSED");
+    return value == nullptr || value[0] != '0';
+  }();
+  const int owned_here = owned_count(a.p0, a.rows, owner, a.world);
+  int runs = 0;
+  for_each_run(a.p0, a.rows, owner, a.world, [&](int, int) { ++runs; });
+  if (fused_enabled && runs == 1 && owned_here == a.owned && owned_here <= 8) {
+    int b = 0;
+    for_each_run(a.p0, a.rows, owner, a.world, [&](int begin, int) { b = begin; });
+    const int n = owned_here, shares = a.world;
+    if ((status = fp8_gemm_rows(q_fp8 + static_cast<std::size_t>(b) * 1280, q_scale + static_cast<std::size_t>(b) * 40,
+                                wq_b, wq_b_scale, q, n_q, n_q, static_cast<long long>(q_share), n, shares * n_q, 1280,
+                                a.gemm_scratch, stream)) != cudaSuccess)
+      return status;
+    mark_stage("indexer_q.gemm", stream);
+    if ((status = index_rope_rows(q, heads, a.rope, a.p0 + b, 1, shares * n, stream, n)) != cudaSuccess) return status;
+    mark_stage("indexer_q.rope", stream);
+    if ((status = act_quant(k.fp4_index, q, q, q_scale_out, 4, shares * n * heads, stream)) != cudaSuccess)
+      return status;
+    mark_stage("indexer_q.quant", stream);
+    if ((status = gemvx_rows(x + static_cast<std::size_t>(b) * 5120, 5120, proj, nullptr, false, w, nullptr, heads,
+                             true, n, shares * heads, 5120, 32, stream, heads, static_cast<long long>(w_share))) !=
+        cudaSuccess)
+      return status;
+    mark_stage("indexer_q.weights", stream);
+    if (a.uses_candidates &&
+        (status = count_blocks(a.candidates + static_cast<std::size_t>(b) * kBlocks, n, a.block_counts, stream)) !=
+            cudaSuccess)
+      return status;
+    mark_stage("indexer_q", stream);
+    if ((status = score_run(a, b, b + n, 0, stream)) == cudaSuccess) mark_stage("indexer_scores_topk", stream);
+    return status;
+  }
   for_each_run(a.p0, a.rows, owner, a.world, [&](int b, int e) {
     const int n = e - b;
     for (int h = 0; h < a.world && status == cudaSuccess; ++h) {
@@ -528,11 +571,15 @@ cudaError_t score_owner(const MirageV41Prefill& k, const IndexerArgs& a, int own
                                   wq_b + static_cast<std::size_t>(h) * n_q * 1280,
                                   wq_b_scale + static_cast<std::size_t>(h) * heads * 4 * 40, qh, n_q, n_q, 0, n, n_q,
                                   1280, a.gemm_scratch, stream)) == cudaSuccess &&
+          (mark_stage("indexer_q.gemm", stream), true) &&
           (status = index_rope_rows(qh, heads, a.rope, a.p0 + b, 1, n, stream)) == cudaSuccess &&
-          (status = act_quant(k.fp4_index, qh, qh, sh, 4, n * heads, stream)) == cudaSuccess)
+          (mark_stage("indexer_q.rope", stream), true) &&
+          (status = act_quant(k.fp4_index, qh, qh, sh, 4, n * heads, stream)) == cudaSuccess &&
+          (mark_stage("indexer_q.quant", stream), true))
         status = gemvx(x + static_cast<std::size_t>(b) * 5120, 5120,
                        proj + static_cast<std::size_t>(h) * heads * 5120, false, wh, heads, true, n, heads, 5120,
                        32, stream);
+      if (status == cudaSuccess) mark_stage("indexer_q.weights", stream);
     }
     if (status == cudaSuccess && a.uses_candidates)
       status = count_blocks(a.candidates + static_cast<std::size_t>(b) * kBlocks, n, a.block_counts + packed, stream);
