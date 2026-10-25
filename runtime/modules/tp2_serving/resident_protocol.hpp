@@ -16,7 +16,7 @@ struct ReplicaStateSnapshot final {
 namespace resident_protocol {
 inline constexpr std::int64_t version = 1;
 inline constexpr std::uint64_t prefill = 1, chunk = 2, sampling = 4, joint = 8,
-                               speculate = 16, dspark = 32, draft_ahead = 64;
+                               speculate = 16, dspark = 32, draft_ahead = 64, dspark_coupled = 128;
 // dspark (32): every rank holds the DSpark drafter (docs/plans/deepseek-v41-
 // dspark-drafter.md §5.5) and runs a draft step when a RUN / PREFILL / COMMIT
 // frame carries session_draft; a VERIFY frame with session_draft carries the
@@ -30,6 +30,11 @@ inline constexpr std::uint64_t prefill = 1, chunk = 2, sampling = 4, joint = 8,
 // carries session_redraft (tp2_link.hpp). Requires dspark. The hello must
 // agree on every rank (a mixed session would unbalance the drafter's
 // collectives).
+// dspark_coupled (128, V2, MIRAGE_V41_DSPARK_COUPLED=1): a sampled request's
+// draft steps draw coupled drafts (the target's sampling rule over the
+// drafter's logits; the words are those of the frame that drew the anchor
+// token, so the wire is unchanged). Requires dspark and sampling. The hello
+// must agree on every rank: a coupled Markov step runs other collectives.
 inline void require(bool ok) {
   if (!ok) throw std::runtime_error("TP2 resident protocol differs");
 }
@@ -63,11 +68,12 @@ inline std::size_t bound(std::size_t max_run_tokens) {
 // speculate (16): wire advertisement + VERIFY/COMMIT transitions (provisional
 // rows). SessionReplica still fail-closes hooks until transmit path lands.
 inline void validate_version(const Bank& bank) {
-  require((bank.version == 1 && bank.max_joint_rows == 0 && (bank.features & ~119ULL) == 0) ||
-          (bank.version == 2 && (bank.features & joint) && (bank.features & ~127ULL) == 0 &&
+  require((bank.version == 1 && bank.max_joint_rows == 0 && (bank.features & ~247ULL) == 0) ||
+          (bank.version == 2 && (bank.features & joint) && (bank.features & ~255ULL) == 0 &&
            bank.max_joint_rows >= 2 && bank.max_joint_rows <= 8));
   require(!(bank.features & dspark) || (bank.features & speculate));
   require(!(bank.features & draft_ahead) || (bank.features & dspark));
+  require(!(bank.features & dspark_coupled) || ((bank.features & dspark) && (bank.features & sampling)));
 }
 inline std::size_t bound(const Bank& bank) {
   validate_version(bank);

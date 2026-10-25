@@ -947,6 +947,11 @@ struct MockDrafter {
   bool corrupt{};
   std::uint64_t draft_calls{}, window_calls{}, truncates{}, forks{}, clears{}, saves{}, restores{};
   std::uint64_t last_anchor{};
+  // V2 coupled drafts: draft steps that received sampling words (the drafts are
+  // then the oracle's own draws with them, CopyModel::draw at each position)
+  // and the words of the last one.
+  std::uint64_t coupled_calls{};
+  std::optional<tp2::SamplingWords> last_words;
   // M14: the entries a draft step over [first, first + rows) may overwrite or
   // evict (positions [first - window, first + rows)), until draft_restore.
   struct Saved {
@@ -971,13 +976,19 @@ struct MockDrafter {
     for (auto item = ring.begin(); item != ring.end();)
       item = item->first + window <= request.anchor ? ring.erase(item) : std::next(item);
     tp2::ReplicaDraft reply;
+    if (request.sampling && !request.want) throw std::runtime_error("mock drafter: sampling words without a token");
     if (!request.want) { ++window_calls; return reply; }
+    if (request.sampling) {
+      ++coupled_calls;
+      last_words = request.sampling;
+    }
     CopyModel oracle;
     oracle.tokens.assign(model.tokens.begin(), model.tokens.begin() + static_cast<std::ptrdiff_t>(request.anchor + 1));
     oracle.tokens.push_back(request.token);
     reply.count = 5;
     for (std::size_t i = 0; i < 5; ++i) {
-      reply.drafts[i] = oracle.next();
+      // Coupled: the target's own rule at the draft's position (anchor + 2 + i).
+      reply.drafts[i] = request.sampling ? oracle.draw(*request.sampling) : oracle.next();
       reply.confidence[i] = 4.0F;
       oracle.tokens.push_back(reply.drafts[i]);
     }
@@ -1032,8 +1043,9 @@ struct MockDrafter {
 // prefill instead of chunks; `drafter` (optional, needs `states`): the DSpark
 // drafter hooks.
 // `ahead` (M14): the early draft steps (ReplicaHooks::draft_ahead).
+// `coupled` (V2): ReplicaHooks::draft_coupled.
 tp2::ReplicaHooks copy_hooks(CopyModel& model, bool speculative, CopyStates* states = nullptr,
-                             MockDrafter* drafter = nullptr, bool ahead = false) {
+                             MockDrafter* drafter = nullptr, bool ahead = false, bool coupled = false) {
   tp2::ReplicaHooks value;
   value.label = "copy";
   value.position = [&model] { return model.position(); };
@@ -1072,6 +1084,7 @@ tp2::ReplicaHooks copy_hooks(CopyModel& model, bool speculative, CopyStates* sta
     };
     value.draft_restore = [drafter](std::size_t slot) { drafter->restore(slot); };
     value.draft_ahead = ahead;
+    value.draft_coupled = coupled;
   }
   value.draw = [&model](const tp2::SamplingWords& words, std::uint64_t) { return model.draw(words); };
   value.encode = [](const service::SamplingParams& params) -> std::optional<tp2::SamplingWords> {
@@ -1288,6 +1301,7 @@ struct Stream {
   std::uint64_t dspark_verifies{}, dspark_kept{}, draft_calls{}, window_calls{};
   std::uint64_t drafter_truncates{}, drafter_forks{}, drafter_clears{};
   std::uint64_t early_drafts{}, redrafts{}, saves{}, restores{};
+  std::uint64_t coupled_calls{}, replica_coupled{};  // V2: the leader drafter's / replica's counts
   std::array<std::uint64_t, 6> k_hist{};
   std::array<std::map<std::uint64_t, std::int64_t>, 2> rings;  // the leader drafter's final windows
   std::string error, dspark_report;
@@ -1312,6 +1326,8 @@ struct CopyMode {
   // One follower's verify keeps all its rows while the others truncate
   // (`truncating`): its acceptance bound differs from rank 0's.
   bool diverge_follower{};
+  // V2: coupled drafts on every rank (MIRAGE_V41_DSPARK_COUPLED=1).
+  bool coupled{};
 };
 
 // One following rank of copy_session / interleaved_session.
@@ -1338,7 +1354,7 @@ Stream copy_session(bool speculative, bool sampled, bool truncating, CopyMode mo
   tp2::SessionReplica<CopyStates> leader(
       leader_states, &link.end(0),
       copy_hooks(leader_model, speculative, resident ? &leader_states : nullptr, mode.dspark ? &leader_drafter : nullptr,
-                 mode.ahead));
+                 mode.ahead, mode.coupled));
   std::vector<std::unique_ptr<CopyFollower>> followers;
   for (std::size_t index = 0; index < mode.followers; ++index) {
     auto& rank = *followers.emplace_back(std::make_unique<CopyFollower>());
@@ -1346,7 +1362,7 @@ Stream copy_session(bool speculative, bool sampled, bool truncating, CopyMode mo
     rank.drafter.corrupt = mode.corrupt_follower && index + 1 == mode.followers;
     rank.replica.emplace(rank.states, nullptr,
                          copy_hooks(rank.model, speculative, resident ? &rank.states : nullptr,
-                                    mode.dspark ? &rank.drafter : nullptr, mode.ahead));
+                                    mode.dspark ? &rank.drafter : nullptr, mode.ahead, mode.coupled));
   }
   // The followers' threads; their errors are merged after the join.
   std::vector<std::thread> threads;
@@ -1476,6 +1492,15 @@ Stream copy_session(bool speculative, bool sampled, bool truncating, CopyMode mo
   result.saves = leader_drafter.saves;
   result.restores = leader_drafter.restores;
   result.rings = leader_drafter.rings;
+  result.coupled_calls = leader_drafter.coupled_calls;
+  result.replica_coupled = leader.coupled_drafts();
+  for (const auto& rank : followers) {
+    if (result.error.empty() && mode.dspark &&
+        (rank->drafter.coupled_calls != leader_drafter.coupled_calls ||
+         rank->drafter.last_words != leader_drafter.last_words ||
+         rank->replica->coupled_drafts() != leader.coupled_drafts()))
+      result.error = "the ranks' coupled draft steps or their sampling words differ";
+  }
   for (const auto& rank : followers) {
     if (result.error.empty() && (leader_model.tokens != rank->model.tokens || result.steps != rank->steps))
       result.error = "the ranks' histories or step counts differ";
@@ -2659,6 +2684,104 @@ void dspark_follower_ahead() {
     }
 }
 
+// V2 coupled drafts (bank feature dspark_coupled): a sampled request's draft
+// steps get the request's words on every rank (the same ones: the followers'
+// drafts are checked against rank 0's and their counts compared), the mock then
+// drafts the target's own draws, so more rows are accepted; the token streams
+// never change; greedy requests with the feature on behave exactly as with it off.
+void dspark_coupled() {
+  for (const bool ahead : {false, true})
+    for (const bool truncating : {false, true}) {
+      const std::string mode = std::string(ahead ? "ahead" : "commit") + (truncating ? " truncating" : "");
+      CopyMode base{true, true, false};
+      base.followers = 3;
+      base.ahead = ahead;
+      auto coupled_mode = base;
+      coupled_mode.coupled = true;
+      const auto plain = copy_session(false, true, truncating);
+      const auto greedy_drafts = copy_session(true, true, truncating, base);
+      const auto coupled = copy_session(true, true, truncating, coupled_mode);
+      const std::string what = "dspark coupled " + mode + ": ";
+      check(plain.error.empty() && greedy_drafts.error.empty() && coupled.error.empty(),
+            what + greedy_drafts.error + " | " + coupled.error);
+      check(coupled.tokens == plain.tokens && coupled.history == plain.history &&
+                greedy_drafts.tokens == plain.tokens,
+            what + "sampled token streams equal the plain run's");
+      check(greedy_drafts.coupled_calls == 0 && coupled.coupled_calls > 0 &&
+                coupled.coupled_calls == coupled.replica_coupled,
+            what + "sampling words reach the drafter only with the feature");
+      const auto per_verify = [](const Stream& s) {
+        return s.dspark_verifies ? static_cast<double>(s.dspark_kept) / static_cast<double>(s.dspark_verifies) : 0.0;
+      };
+      check(per_verify(coupled) > per_verify(greedy_drafts),
+            what + "coupled drafts keep more rows per verify (" + std::to_string(per_verify(coupled)) + " vs " +
+                std::to_string(per_verify(greedy_drafts)) + ")");
+      const auto greedy_off = copy_session(true, false, truncating, base);
+      const auto greedy_on = copy_session(true, false, truncating, coupled_mode);
+      check(greedy_off.error.empty() && greedy_on.error.empty() && greedy_on.tokens == greedy_off.tokens &&
+                greedy_on.history == greedy_off.history && greedy_on.k_hist == greedy_off.k_hist &&
+                greedy_on.dspark_kept == greedy_off.dspark_kept && greedy_on.draft_calls == greedy_off.draft_calls &&
+                greedy_on.rings == greedy_off.rings && greedy_on.coupled_calls == 0,
+            what + "greedy requests are unchanged by the feature: " + greedy_on.error);
+      std::printf("dspark coupled %s: tokens/verify greedy drafts %.3f -> coupled %.3f (%llu coupled draft steps)\n",
+                  mode.c_str(), per_verify(greedy_drafts), per_verify(coupled),
+                  static_cast<unsigned long long>(coupled.coupled_calls));
+    }
+  // The hello: a follower without the feature makes it differ on both sides.
+  for (const bool follower_coupled : {true, false}) {
+    tp2::LoopbackLink link;
+    CopyModel lm, fm;
+    CopyStates ls{lm}, fs{fm};
+    MockDrafter ld{lm}, fd{fm};
+    tp2::SessionReplica<CopyStates> leader(ls, &link.end(0), copy_hooks(lm, true, &ls, &ld, false, true));
+    tp2::SessionReplica<CopyStates> follower(fs, nullptr, copy_hooks(fm, true, &fs, &fd, false, follower_coupled));
+    std::string follower_error, leader_error;
+    std::thread thread([&] {
+      try { follower.follow(link.end(1)); }
+      catch (const std::exception& error) { follower_error = error.what(); link.abort(); }
+    });
+    try {
+      leader.negotiate();
+      check(leader.draft_coupled(), "dspark_coupled negotiated by both ranks");
+      leader.close();
+    } catch (const std::exception& error) {
+      leader_error = error.what();
+      link.abort();
+    }
+    thread.join();
+    if (follower_coupled) check(leader_error.empty() && follower_error.empty(), "dspark coupled hello: " + leader_error + follower_error);
+    else check(!leader_error.empty() && !follower_error.empty(), "a rank without coupled drafts fails the hello on both sides");
+  }
+  // Coupled drafts need the sampler.
+  {
+    CopyModel m; CopyStates st{m}; MockDrafter d{m};
+    bool rejected = false;
+    try {
+      auto hooks = copy_hooks(m, true, &st, &d, false, true);
+      hooks.draw = {};
+      tp2::SessionReplica<CopyStates> r(st, nullptr, std::move(hooks));
+    } catch (const std::runtime_error&) { rejected = true; }
+    check(rejected, "draft_coupled without draw is refused");
+  }
+  // The bank feature needs dspark and sampling.
+  {
+    tp2::resident_protocol::Bank bank;
+    bank.features = tp2::resident_protocol::dspark_coupled | tp2::resident_protocol::sampling;
+    bool rejected = false;
+    try { tp2::resident_protocol::validate_version(bank); } catch (const std::runtime_error&) { rejected = true; }
+    check(rejected, "dspark_coupled without dspark is refused");
+    bank.features |= tp2::resident_protocol::dspark | tp2::resident_protocol::speculate;
+    rejected = false;
+    try { tp2::resident_protocol::validate_version(bank); } catch (const std::runtime_error&) { rejected = true; }
+    check(!rejected, "dspark_coupled with dspark + sampling is admitted");
+    bank.features &= ~tp2::resident_protocol::sampling;
+    rejected = false;
+    try { tp2::resident_protocol::validate_version(bank); } catch (const std::runtime_error&) { rejected = true; }
+    check(rejected, "dspark_coupled without sampling is refused");
+  }
+  std::cout << "dspark coupled\n";
+}
+
 // What rank 0 may do right after a verify that a follower cannot predict.
 enum class AfterVerify { close, sampling, truncate, switch_carry, switch_drop, reset, fork };
 struct AheadScript {
@@ -2987,6 +3110,7 @@ int main(int argc, char** argv) {
   dspark_follower_ahead();
   dspark_ahead_undo();
   dspark_ahead_interleaved();
+  dspark_coupled();
   if (failures != 0) return 1;
   std::printf("tp2 session replica test passed\n");
   return 0;
