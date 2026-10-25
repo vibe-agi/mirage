@@ -7,7 +7,9 @@
 //   (caller) TP2 BF16 all-reduce of [rows][6144]: value + (+0), official
 //            ParallelEngramEmbedding semantics (-0 -> +0); rank 1 writes +0
 //   gate:  engram act_quant (1x32, UE8M0) -> engram wkv FP8 GEMM (admitted
-//          cubin, grid 200 x ceil(rows / 32)) -> glue deepseek_v41_engram_gate
+//          cubin, grid 200 x ceil(rows / 32); up to 8 rows its few-row twin,
+//          the same per-element chain: MIRAGE_V41_SPAN_ENGRAM_GEMV=0 keeps the
+//          cubin) -> glue deepseek_v41_engram_gate
 //          at the C1 geometry (128 threads per (row, copy)), hc updated in place.
 // Gated by tests/prefill_engram_gate.cu against the C1 sequence (M=1 FP8 twin
 // and admitted cubin) at M in {1, 17, 256, 4096} on real rows of both tables.

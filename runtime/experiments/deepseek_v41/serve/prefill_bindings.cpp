@@ -399,7 +399,8 @@ class V41Model final : public JointModelPort {
         attention_module_, views.resident("resident.norm.weight", hidden * 2),
         views.resident("resident.head.weight.rank" + std::to_string(rank_),
                        local_vocab() * hidden * (world_ == 4 ? 4 : 2)), rank_,
-        world_, stream_);
+        world_, stream_, world_ == 4 ? inputs.span_head_bf16 : nullptr,
+        world_ == 4 ? inputs.span_head_bf16_owner : nullptr);
   }
 
   void publish_state(const PrefillStateBinding& record) noexcept {
