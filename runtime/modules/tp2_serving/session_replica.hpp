@@ -70,7 +70,13 @@ inline constexpr std::int64_t checkpoint_turn = 1, checkpoint_shared_prefix = 2;
 // drew it, so every rank passes the same ones); the drafter then draws drafts[i]
 // with the target's sampling rule at position anchor + 2 + i. nullopt: greedy
 // drafts (a greedy request, want == false, or the feature not negotiated).
-inline constexpr std::size_t max_draft_rows = 8;
+// D2: 16 (the verify span's rows): a draft step may return up to 15 drafts,
+// the verify's token row plus the drafts fill one span, and one VERIFY frame
+// carries them (resident_protocol::max_verify_rows); the k rule never asks for
+// more (DsparkSchedule::max_k).
+inline constexpr std::size_t max_draft_rows = 16;
+static_assert(DsparkSchedule::max_k + 1 <= max_draft_rows);
+static_assert(DsparkSchedule::max_k + 1 <= resident_protocol::max_verify_rows);
 struct ReplicaDraftRequest final {
   std::size_t slot{};
   std::uint64_t anchor{};
@@ -248,6 +254,12 @@ class SessionReplica final {
                              static_cast<int>(static_cast<bool>(hooks_.draft_clear));
     require(draft_hooks == 0 || (draft_hooks == 4 && can_speculate() && hooks_.state_snapshot),
             "DSpark drafter hooks require all four, the verify path and a resident bank");
+    // D2: a verify span's rows must fit one VERIFY frame (the wire bound) and
+    // the resident frame's committed-rows bound (max_run_tokens).
+    require(hooks_.max_verify_rows <= resident_protocol::max_verify_rows,
+            "the verify span exceeds the wire's row bound (resident_protocol::max_verify_rows)");
+    require(!hooks_.state_snapshot || !can_speculate() || hooks_.max_verify_rows <= hooks_.max_run_tokens,
+            "the verify span exceeds the resident frame's committed-rows bound (max_run_tokens)");
     require(static_cast<bool>(hooks_.draft_save) == static_cast<bool>(hooks_.draft_restore) &&
                 (!hooks_.draft_save || draft_hooks == 4) &&
                 (!hooks_.draft_ahead || static_cast<bool>(hooks_.draft_save)),

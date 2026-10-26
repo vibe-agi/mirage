@@ -200,7 +200,9 @@ class DrafterBridge final {
     const auto result = drafter_.draft_step(step, timing_.on ? &split : nullptr);
     if (timing_.on) timing_.add(begin, fenced, split, rows);
     if (!request.want) return reply;  // the window update was the point
-    reply.count = std::min<std::size_t>(result.count, tp2_serving::max_draft_rows);
+    // D2: the drafter's reply holds its block (5 rows, arrays of max_block_rows); the
+    // replica's reply (max_draft_rows = 16) is larger, so bound by both.
+    reply.count = std::min({result.count, tp2_serving::max_draft_rows, result.drafts.size()});
     std::copy_n(result.drafts.begin(), reply.count, reply.drafts.begin());
     std::copy_n(result.confidence.begin(), reply.count, reply.confidence.begin());
     return reply;

@@ -7,6 +7,7 @@ Uses ar_probe's endpoint and key (the key is never printed).
 usage: record.py requests.jsonl out.jsonl [pause_s] [only_ids,...]
 """
 import http.client
+import os
 import json
 import subprocess
 import sys
@@ -15,7 +16,7 @@ import time
 sys.path.insert(0, "/home/null/v2-identity")
 import ar_probe  # noqa: E402
 
-CONTAINER = "mirage-tp4-20261022-v1-r0"
+CONTAINER = os.environ.get("D1_RANK0_CONTAINER", "mirage-tp4-20261022-v1-r0")  # rank 0 container for the counter lines
 
 
 def spec_line():
