@@ -1119,9 +1119,10 @@ class SessionReplica final {
       Command command;
       bool decoded = false;
       if (!held_.empty()) {  // G1: frames that arrived while waiting for the word
-        command = std::move(held_.front());
+        command = std::move(held_.front().command);
+        decoded = held_.front().decoded;  // raw frames decode here, in order, after their predecessors ran
         held_.pop_front();
-        decoded = true;
+        if (decoded) validate_checkpoint(command);
       } else if (await_) {
         await_word(link, guard);  // answers HEALTH, holds the rest, runs a go word's verify
         continue;
@@ -1834,8 +1835,13 @@ class SessionReplica final {
     return go_->commit_checked ? go_->verify_position : go_->commit_position;
   }
   // The wait: the word and the link, polled together (tight for the first
-  // 8 ms, rank 0's turnaround, then 1 ms steps); HEALTH answered at once, every
-  // other frame decoded in order (the envelope's sequence) and held.
+  // 20 ms, then 1 ms steps). Only frames whose transition and checks need no
+  // earlier handler are decoded here: HEALTH (answered at once) and the armed
+  // verify's own plain COMMIT (its kept tokens fix the bank's last drawn
+  // token). The first other frame is the decider (rank 0 issued the word
+  // before it): from it on every frame is held RAW and decoded in order at
+  // replay, after the handlers before it ran (a TRUNCATE's checkpoint, a RUN's
+  // greedy check and a JOINT_VERIFY's per-bank checks read handler state).
   void await_word(ControlLink& link, const MemoryGuard* guard) {
     const auto begin = Clock::now();
     for (;;) {
@@ -1848,31 +1854,39 @@ class SessionReplica final {
         if (fast) std::this_thread::yield();
         continue;
       }
-      auto command = receive_long(link, resident_protocol::bound(*bank_));
-      command = resident_protocol::decode(*bank_, command);
-      validate_checkpoint(command);
-      require(command.opcode != session_joint_run, "G1: a joint run while the go word is pending");
-      remember_command(command.opcode, bank_->sequence);
-      bank_ = resident_protocol::transition(*bank_, command).post;
-      if (command.opcode == session_health) {
-        answer_health(link, guard, command);
-        continue;
+      auto raw = receive_long(link, resident_protocol::bound(*bank_));
+      const bool raw_mode = !held_.empty() && !held_.back().decoded;
+      if (!raw_mode) {
+        auto command = resident_protocol::decode(*bank_, raw);  // pure: the bank is untouched
+        const bool ahead = command.opcode == session_health ||
+                           (command.opcode == session_commit && held_.empty() &&
+                            (command.flags & session_redraft) == 0);
+        if (ahead) {
+          validate_checkpoint(command);
+          remember_command(command.opcode, bank_->sequence);
+          bank_ = resident_protocol::transition(*bank_, command).post;
+          if (command.opcode == session_health) {
+            answer_health(link, guard, command);
+            continue;
+          }
+          hold_commit(std::move(command));
+          continue;
+        }
       }
-      if (command.opcode == session_commit) {
-        // What complete_bank() sets after that COMMIT's handler, needed by the
-        // next frame's greedy check (its transition) before the handler ran.
-        require(!command.values.empty() &&
-                    static_cast<std::size_t>(command.values[0]) + 1 == command.values.size(),
-                "session commit differs");
-        bank_->states[bank_->active].last_drawn_token = command.values.back();
-      }
-      // Rank 0 issued the word before the deciding frame, so it arrives; how
-      // many frames land first is timing (a no-go switch sends SELECT,
-      // CHECKPOINT and PREFILL at once), so the bound only catches a bug.
       require(held_.size() < 256, "G1: too many frames before the go word");
-      held_.push_back(std::move(command));
+      held_.push_back(Held{std::move(raw), false});
       ++held_frames_;
     }
+  }
+  // The armed verify's plain COMMIT, decoded and transitioned at arrival: the
+  // bank's last drawn token is what complete_bank() would set after its handler
+  // (the next frame's greedy check reads it).
+  void hold_commit(Command command) {
+    require(!command.values.empty() && static_cast<std::size_t>(command.values[0]) + 1 == command.values.size(),
+            "session commit differs");
+    bank_->states[bank_->active].last_drawn_token = command.values.back();
+    held_.push_back(Held{std::move(command), true});
+    ++held_frames_;
   }
   void answer_health(ControlLink& link, const MemoryGuard* guard, const Command& command) {
     require(command.values.empty() && command.flags == 0, "session health request differs");
@@ -2381,7 +2395,11 @@ class SessionReplica final {
   bool in_early_{false}, word_failed_{false};
   std::uint64_t go_words_{}, nogo_words_{};
   std::optional<Await> await_;
-  std::deque<Command> held_;
+  struct Held final {
+    Command command;
+    bool decoded{};  // decoded and transitioned at arrival (HEALTH / the armed COMMIT); else raw
+  };
+  std::deque<Held> held_;
   std::optional<GoRun> go_;
   std::uint64_t word_runs_{}, held_frames_{};
   std::vector<std::optional<Drafts>> drafts_;
