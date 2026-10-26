@@ -205,7 +205,8 @@ times. `layer_nocoll`: the same without collectives.
 | 1 M | 381.8 | 1282.4 | 255.8 | 239.1 | |
 
 Reading: NCCL inside a replayed graph costs +670..900 us per layer here (two
-collectives), which is exp9's -45 % reproduced and explained; the ring inside
+collectives), which reproduces exp9's -45 % (the cause inside NCCL's graph
+launch path remains an inference); the ring inside
 the same graph costs nothing extra and the graph recovers 17-18 us of launch
 idle per layer (the 12 launches' gaps: 73.7 -> 55.3 without collectives). The
 eager ring saves 20-34 us per layer against eager NCCL at decode sizes (two
@@ -244,6 +245,13 @@ graph figure is a lower bound.
   ...; relays rank a to rank b` and `rdma_pinned=41943040` in the Rule H line.
 - Rollback: unset the switch on every rank (the same binary runs NCCL alone;
   the hello word is 0). No stage, target or model change.
+- Degraded cabling: the default DEVICES=2 needs both PCIe functions of every
+  cable up (`plan_ring` refuses a cable with one pair: fail closed at start,
+  "a cable has fewer device pairs than requested"); with a P2 function down,
+  set `MIRAGE_V41_RDMA_GATHER_DEVICES=1` on every rank (it is in the
+  agreement word; `_CPU` and `_TIMEOUT_S` are not and may differ per rank).
+- The built serve in `c1/out` is from ee08ae1; the two later commits
+  (1b25198 driver/table, a50f16e docs) change no binary.
 - Code default stays off; flipping it (one line in
   `rdma_gather_config_from_env`) is a follow-up once the live identity run
   passes.
