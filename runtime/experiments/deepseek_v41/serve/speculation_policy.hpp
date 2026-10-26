@@ -77,6 +77,8 @@ inline tp2_serving::SpeculationConfig speculation_from_environment() {
   if (config.enabled && config.follower_ahead && !dspark_loaded)
     throw std::runtime_error("MIRAGE_V41_FOLLOWER_AHEAD=1 needs the DSpark drafter (MIRAGE_V41_DSPARK=1)");
   config.dspark_coupled = dspark_coupled_from_environment();
+  // V4b: rank 0 runs the early draft step after the yield's write (opt-out 0).
+  config.defer_draft = speculation_number("MIRAGE_V41_DRAFT_DEFER", 1, 0, 1) == 1;
   if (config.enabled && config.dspark_coupled &&
       !(dspark_loaded && config.drafter == tp2_serving::DrafterKind::dspark))
     throw std::runtime_error("MIRAGE_V41_DSPARK_COUPLED=1 needs DSpark drafts (MIRAGE_V41_DSPARK=1, drafter dspark)");

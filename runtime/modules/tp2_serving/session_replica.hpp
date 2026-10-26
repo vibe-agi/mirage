@@ -201,6 +201,13 @@ struct ReplicaHooks final {
   // hello), since a coupled Markov step runs other collectives than a greedy one.
   bool draft_coupled{false};
   std::function<void(std::size_t slot, std::uint64_t first, std::size_t rows)> draft_save;
+  // V4b (rank 0 only, optional, wire-free): the slot's next verify inputs as
+  // far as they are known once a draft step produced drafts: `tokens` =
+  // [the token fed at `position`, d_1 .. d_k] (k = every draft, capped at
+  // max_verify_rows - 1). The serve warms the Engram row cache with them
+  // (MIRAGE_V41_ENGRAM_WARM); whatever the next step feeds, it submits its own
+  // rows as before, so this never changes a result.
+  std::function<void(std::uint64_t position, std::span<const std::int64_t> tokens)> warm;
   std::function<void(std::size_t slot)> draft_restore;
   // J1 (MIRAGE_V41_JOINT_VERIFY=2|3; optional, both or none, needs the DSpark
   // drafter hooks and a resident bank; advertised as the bank feature
@@ -306,6 +313,26 @@ class SessionReplica final {
   // Early draft steps run, and those a shorter COMMIT undid (restore + redraft).
   [[nodiscard]] std::uint64_t early_drafts() const noexcept { return early_drafts_; }
   [[nodiscard]] std::uint64_t redrafts() const noexcept { return redrafts_; }
+  // V4b (rank 0, MIRAGE_V41_DRAFT_DEFER): a DSpark verify on a draft_ahead
+  // bank returns t_0 before its early draft step; the step runs at the next
+  // replica call (every public entry flushes first) or flush_deferred(), which
+  // the cursor service calls right after writing a command's events. The
+  // frontend's turnaround of t_0 then overlaps the draft step. The followers
+  // run their early step at once (M14) and wait in its collectives; the wire
+  // and every result are unchanged. Needs a caller that flushes after each
+  // write (serve_leader's cursor modes), else a follower would wait until the
+  // next command.
+  void set_defer_draft(bool on) noexcept { defer_draft_ = on; }
+  [[nodiscard]] bool defer_draft() const noexcept { return defer_draft_; }
+  [[nodiscard]] bool draft_deferred() const noexcept { return deferred_; }
+  [[nodiscard]] std::uint64_t deferred_drafts() const noexcept { return deferred_drafts_; }
+  void flush_deferred() {
+    if (!deferred_) return;
+    deferred_ = false;  // before the step: a failure must not re-run it
+    draft_early();
+    if (pending_ && pending_->early) warm_next(pending_->early->drafts);
+  }
+  [[nodiscard]] std::uint64_t warmed() const noexcept { return warmed_; }
   // V2: draft steps that received sampling words (coupled drafts).
   [[nodiscard]] std::uint64_t coupled_drafts() const noexcept { return coupled_drafts_; }
   // Rank 0, after negotiate(): from now on every RUN / PREFILL / COMMIT carries
@@ -343,6 +370,10 @@ class SessionReplica final {
     out << "] carries=" << carries_ << " carried_rows=" << carried_rows_ << " settles=" << settles_
         << " early_drafts=" << early_drafts_ << " redrafts=" << redrafts_
         << " concurrent_caps=" << concurrent_caps_ << " coupled_drafts=" << coupled_drafts_;
+    if (deferred_drafts_ != 0 || warmed_ != 0)
+      out << " deferred_drafts=" << deferred_drafts_ << " engram_warms=" << warmed_;
+    if (chain_tested_ != 0)
+      out << " chain=" << chain_shape_ << '/' << chain_tested_ << " chain_k=" << chain_k_;
     if (joint_verifies_ != 0 || joint_banks_ != 0)
       out << " joint_verifies=" << joint_verifies_ << " joint_banks=" << joint_bank_count_
           << " joint_rows=" << joint_rows_ << " joint_passenger_kept=" << joint_passenger_kept_
@@ -662,9 +693,12 @@ class SessionReplica final {
     if (check) payload_.push_back(last_token_);
     if (sample) payload_.insert(payload_.end(), sampling->begin(), sampling->end());
     // Resident banks must envelope VERIFY; legacy peers still get the raw opcode.
+    chain_rows_ = rows;
     transmit(session_verify,
              (check ? session_check_greedy : 0U) | (sample ? session_sample : 0U) | (dspark ? session_draft : 0U),
              at, payload_);
+    const bool arm_chain = dspark && draft_ahead() && schedule_;
+    if (arm_chain) chain_.emplace(Chain{slot, frames_, 0, 0, std::nullopt, *schedule_});
     last_token_ = -1;
     drafts_.at(slot).reset();  // the slot's state moves: provisional rows
     auto drawn = hooks_.verify(used, sampling);
@@ -674,11 +708,20 @@ class SessionReplica final {
     pending_->sampling = sampling;
     observe_verify();
     pending_->reach = reach_rows(*pending_, reach);
+    if (arm_chain) chain_->bound = pending_->bound;
     note_activity(slot);
     ++steps_;
     complete_bank();
     pending_->ms = ms_since(begin);  // T(k)'s step part: the draft step is timed on its own
-    if (dspark && draft_ahead()) draft_early();
+    if (dspark && draft_ahead()) {
+      if (defer_draft_) {
+        deferred_ = true;  // V4b: flush_deferred() runs it
+        ++deferred_drafts_;
+      } else {
+        draft_early();
+        warm_next(pending_->early->drafts);
+      }
+    }
     if (on_token_step) on_token_step();
     return pending_->drawn[0];
   }
@@ -715,6 +758,15 @@ class SessionReplica final {
     const auto k = k_cap == 0 ? 0
                               : schedule_->choose({drafts->drafts.data(), drafts->count},
                                                   {drafts->confidence.data(), drafts->count}, k_cap);
+    // V4b measurement: k by the T(k) table of the last verify's transmit under
+    // the caps a follower knows (rows, capacity; no boundary or concurrency cap).
+    if (chain_ && chain_->slot == slot && chain_->frames + 1 == frames_) {
+      const auto known = std::min({hooks_.max_verify_rows, static_cast<std::size_t>(states_.capacity(slot) - at),
+                                   drafts->count + 1});
+      chain_->k_snap = known < 2 ? 0
+                                 : chain_->table.choose({drafts->drafts.data(), drafts->count},
+                                                        {drafts->confidence.data(), drafts->count}, known - 1);
+    }
     ++dspark_k_hist_.at(k);
     if (k == 0) {
       plain_choice_ = std::pair{slot, at};  // T(0) times this plain step (step())
@@ -856,6 +908,7 @@ class SessionReplica final {
   // Carried rows of the slot (committed when another slot's work resolved the
   // verify) are served the same way, in order.
   [[nodiscard]] std::optional<std::int64_t> take_pending(std::size_t slot, std::int64_t token) {
+    flush_deferred();
     if (auto& ahead = ahead_.at(slot)) {
       if (token != ahead->inputs[ahead->next]) return std::nullopt;
       const auto result = ahead->drawn[ahead->next++];
@@ -900,6 +953,7 @@ class SessionReplica final {
   // rows (M9c: committing only the served rows dropped ~all of them when the
   // engine interleaved requests token by token).
   void resolve_for(std::size_t slot) {
+    flush_deferred();
     if (pending_ && carry_ && pending_->slot != slot && max_joint_rows() == 0 &&
         pending_->reach > pending_->served) {
       const auto owner = pending_->slot;
@@ -920,7 +974,7 @@ class SessionReplica final {
     resolve();
   }
   void resolve() {
-    CompletionScope completion_scope(*this);
+    CompletionScope completion_scope(*this);  // flushes a deferred draft step
     require_negotiated();
     if (!pending_) return;
     const auto begin = Clock::now();
@@ -949,6 +1003,7 @@ class SessionReplica final {
     }
     if (early) finish_early(*early, last, kept, sampling);
     else if (draft) run_draft(last, kept, true, sampling);
+    if (draft && (!early || kept != early->rows)) warm_next(drafts_.at(states_.active()));
     complete_bank();
   }
 
@@ -956,6 +1011,7 @@ class SessionReplica final {
   // forgets its last drawn token exactly as rank 1 does on receipt, so the
   // next step's greedy check stays consistent on both ranks.
   void send_model(std::uint32_t flags, std::span<const std::int64_t> values) {
+    flush_deferred();
     require(!hooks_.state_snapshot, "resident model extension requires run_model");
     resolve();
     transmit(session_model, flags, position(), values);
@@ -1338,7 +1394,8 @@ class SessionReplica final {
   struct CompletionScope {
     SessionReplica& owner;
     int exceptions{std::uncaught_exceptions()};
-    explicit CompletionScope(SessionReplica& replica) : owner(replica) {}
+    // V4b: a deferred early draft step runs before any other replica work.
+    explicit CompletionScope(SessionReplica& replica) : owner(replica) { owner.flush_deferred(); }
     ~CompletionScope() { if (std::uncaught_exceptions() > exceptions) owner.fail_command(); }
   };
   // Health and negotiation own their replies; passive bank checks never read.
@@ -1594,6 +1651,46 @@ class SessionReplica final {
     ++redrafts_;
     run_draft(last, kept, true, sampling);
   }
+  // V4b measurement (rank 0, no behaviour change): could a follower have
+  // started the next verify of a DSpark verify V_n (draft_ahead) without its
+  // frames? True when rank 0's next two frames are COMMIT(kept = V_n's bound)
+  // and a DSpark VERIFY of the same slot (no SELECT, CHECKPOINT or other frame
+  // in between, no boundary cap); k additionally agrees when the T(k) table
+  // of V_n's transmit picks the same k under the caps a follower knows.
+  struct Chain final {
+    std::size_t slot{};
+    std::uint64_t frames{};  // frames_ after V_n's VERIFY
+    std::size_t bound{}, kept{};
+    std::optional<std::size_t> k_snap;
+    DsparkSchedule table;
+  };
+  void observe_chain(std::uint32_t opcode, std::uint32_t flags, std::span<const std::int64_t> values) {
+    if (chain_ && frames_ == chain_->frames && opcode == session_commit && !values.empty())
+      chain_->kept = static_cast<std::size_t>(values[0]);
+    else if (chain_ && frames_ == chain_->frames + 1) {
+      ++chain_tested_;
+      if (opcode == session_verify && (flags & session_draft) != 0 && chain_->kept == chain_->bound &&
+          states_.active() == chain_->slot) {
+        ++chain_shape_;
+        if (chain_->k_snap && *chain_->k_snap + 1 == chain_rows_) ++chain_k_;
+      }
+      chain_.reset();
+    } else if (chain_) {
+      ++chain_tested_;  // another frame first: not predictable
+      chain_.reset();
+    }
+    ++frames_;
+  }
+  // V4b, rank 0: hooks_.warm with the next verify's candidate inputs.
+  void warm_next(const std::optional<Drafts>& drafts) {
+    if (!hooks_.warm || !drafts || drafts->count == 0 || hooks_.max_verify_rows < 2) return;
+    std::array<std::int64_t, max_draft_rows + 1> tokens{};
+    tokens[0] = drafts->token;
+    const auto k = std::min(drafts->count, hooks_.max_verify_rows - 1);
+    std::copy_n(drafts->drafts.begin(), k, tokens.begin() + 1);
+    hooks_.warm(drafts->anchor + 1, std::span<const std::int64_t>(tokens.data(), k + 1));
+    ++warmed_;
+  }
   // The drafts for `slot` at position `at` with inputs [t, d_1 .. d_k]?
   [[nodiscard]] bool drafts_match(std::size_t slot, std::uint64_t at, std::span<const std::int64_t> inputs) const {
     const auto& drafts = drafts_.at(slot);
@@ -1740,7 +1837,9 @@ class SessionReplica final {
 
   void transmit(std::uint32_t opcode, std::uint32_t flags, std::uint64_t at,
                 std::span<const std::int64_t> values) {
+    require(!deferred_, "a frame while a deferred draft step is outstanding");
     require_negotiated();
+    if (opcode != session_health) observe_chain(opcode, flags, values);
     if (bank_) {
       complete_bank();
       const Command inner{opcode, flags, at, {values.begin(), values.end()}};
@@ -1876,6 +1975,7 @@ class SessionReplica final {
       // T(0) of the k rule: the plain decode step (the draft step is timed on its own).
       if (time_plain) schedule_->observe_step(0, ms_since(trace_begin));
       run_draft(want_token ? result : token, 1, want_token, sample ? sampling : std::nullopt);
+      if (want_token) warm_next(drafts_.at(states_.active()));
     }
     complete_bank();
     if (want_token && on_token_step) on_token_step();
@@ -1964,6 +2064,15 @@ class SessionReplica final {
 
   std::uint64_t verifies_{}, verify_rows_{}, kept_rows_{}, usable_rows_{}, draft_hits_{};
   std::uint64_t early_drafts_{}, redrafts_{}, coupled_drafts_{};
+  // V4b (rank 0): deferred early draft step outstanding / count; warm calls.
+  bool defer_draft_{false}, deferred_{false};
+  std::uint64_t deferred_drafts_{}, warmed_{};
+  // V4b chain measurement (rank 0): frames sent (HEALTH excluded), the armed
+  // verify, the rows of the VERIFY being sent; tested / shape / shape + k.
+  std::uint64_t frames_{};
+  std::optional<Chain> chain_;
+  std::size_t chain_rows_{};
+  std::uint64_t chain_tested_{}, chain_shape_{}, chain_k_{};
   std::vector<std::optional<Drafts>> drafts_;
   // Rank 0 (M9c carry): rows of a slot's last verify committed when another
   // slot's work resolved it, not yet consumed by the engine: row j fed
@@ -2028,6 +2137,9 @@ struct SpeculationConfig final {
   bool follower_ahead{false};
   // V2 (MIRAGE_V41_DSPARK_COUPLED): ReplicaHooks::draft_coupled.
   bool dspark_coupled{false};
+  // V4b (MIRAGE_V41_DRAFT_DEFER, rank 0, cursor stdio, with draft_ahead):
+  // SessionReplica::set_defer_draft; the cursor service flushes after writes.
+  bool defer_draft{true};
 };
 
 // One executor shared by every bank of a replica. Admission precedes all
@@ -2316,6 +2428,10 @@ std::uint64_t serve_leader(SessionReplica<States>& replica, const std::string& m
     positions.push_back(replica.states().capacity(slot));
   }
   replica.set_carry(speculation.carry);
+  // V4b: the early draft step after the yield's write (cursor stdio only: the
+  // cursor service calls after_write after every write; serial stdio does not).
+  const bool cursor = mode != SessionStdioMode::serial_v2;
+  replica.set_defer_draft(cursor && speculation.defer_draft && replica.draft_ahead());
   model_service::SessionEngine engine(slots, vocab);
   if (ready_line) ready_line(log, positions);
   model_service::SessionBackendInfo info{model_id, vocab, positions,
@@ -2325,6 +2441,7 @@ std::uint64_t serve_leader(SessionReplica<States>& replica, const std::string& m
   if (guard) info.watch_request = [guard](std::atomic_bool* cancel) { guard->watch(cancel); };
   info.fatal_model_errors = bool(replica.hooks().state_snapshot);
   info.run_ahead_decode = replica.hooks().run_ahead_decode;
+  if (cursor) info.after_write = [&replica] { replica.flush_deferred(); };
   info.request_begin = std::move(request_begin);
   info.request_stats = std::move(request_stats);
   // The loop's flags die with it (also on an exception): the guard lets go first.

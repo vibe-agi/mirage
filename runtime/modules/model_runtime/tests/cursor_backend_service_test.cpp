@@ -519,6 +519,42 @@ void joint_schema4_readiness() {
         ready["capabilities"]["joint_max_rows"] == 2 &&
         ready["capabilities"]["joint_event_count"] == 65, "joint readiness differs");
 }
+// V4b: SessionBackendInfo::after_write runs once per command, right after
+// that command's events are on the wire (the output holds all of them) and
+// before the run-ahead step, so deferred backend work overlaps the peer's
+// turnaround.
+void after_write_follows_every_write() {
+  for (const bool ahead : {false, true}) {
+    Slot a, b;
+    s::SessionEngine engine{{&a, &b}, 1024};
+    s::SessionBackendInfo info{"cursor-cpu-fixture", 1024, {1048576, 1048576}, true, 256};
+    info.run_ahead_decode = ahead;
+    std::ostringstream output;
+    std::vector<std::size_t> written;
+    info.after_write = [&] { written.push_back(output.str().size()); };
+    std::vector<J> cmds{begin("a", 0, 4)};
+    for (int i = 0; i < 6; ++i) cmds.push_back(op("a"));
+    std::istringstream input(script(cmds));
+    s::serve_cursor_stdio(engine, info, input, output);
+    check(written.size() == cmds.size(), "after_write once per command");
+    std::istringstream lines(output.str());
+    std::string line;
+    std::vector<std::size_t> ends;  // output bytes after each command's last event
+    std::size_t size = 0;
+    std::uint64_t last = 0;
+    while (std::getline(lines, line)) {
+      const auto e = J::parse(line);
+      size += line.size() + 1;
+      if (!e.contains("sequence") || e["sequence"].get<std::uint64_t>() < 2) continue;
+      const auto sequence = e["sequence"].get<std::uint64_t>();
+      if (sequence != last) ends.push_back(size);
+      else ends.back() = size;
+      last = sequence;
+    }
+    check(ends == written, "after_write sees exactly the command's events written");
+  }
+}
+
 void nvfp4_provenance_emission() {
   Slot slot;
   s::SessionEngine engine({&slot}, 1024);
@@ -532,6 +568,8 @@ void nvfp4_provenance_emission() {
 int main() {
   try {
     nvfp4_provenance_emission();
+    after_write_follows_every_write();
+    std::cout << "after_write_follows_every_write PASS\n";
     joint_schema4_readiness();
     std::cout << "joint_schema4_readiness PASS\n";
     all_resident_counts_negotiate_and_fail_closed();

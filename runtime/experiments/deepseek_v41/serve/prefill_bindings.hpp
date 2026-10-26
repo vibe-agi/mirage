@@ -174,6 +174,10 @@ class PrefillSession final {
   // commit(accepted) (1 <= accepted <= usable_rows) before anything else.
   SpanResult span(std::span<const std::int64_t> tokens, bool verify);
   void commit(std::size_t accepted);
+  // V4b (rank 0, MIRAGE_V41_ENGRAM_WARM): start the Engram row reads of a span
+  // expected at `position` with (a superset of) `tokens`; a cache warm-up only
+  // (the span submits its own rows), a no-op without the Engram service.
+  void engram_warm(std::uint64_t position, std::span<const std::int64_t> tokens);
   SpanHead joint(std::span<const JointModelRow> rows);
   // J1 (MIRAGE_V41_JOINT_VERIFY=2|3, TP4 span Windows): ONE verify span over
   // the rows of 2.. banks (bank b: rows [offset, offset + rows) of `tokens` at
