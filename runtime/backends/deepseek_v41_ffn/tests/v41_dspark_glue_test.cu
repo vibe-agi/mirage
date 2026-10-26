@@ -961,10 +961,12 @@ void plugin_test() {
     int advertised = 0;
     for (const char* id : {MIRAGE_V41_DSPARK_EMBEDDING_KERNEL_ID, MIRAGE_V41_DSPARK_MAIN_PROJ_KERNEL_ID,
                            MIRAGE_V41_DSPARK_ROUTER_KERNEL_ID, MIRAGE_V41_DSPARK_MARKOV_KERNEL_ID,
-                           MIRAGE_V41_DSPARK_CONFIDENCE_KERNEL_ID, MIRAGE_V41_DSPARK_LM_HEAD_KERNEL_ID})
+                           MIRAGE_V41_DSPARK_CONFIDENCE_KERNEL_ID, MIRAGE_V41_DSPARK_LM_HEAD_KERNEL_ID,
+                           MIRAGE_V41_DSPARK_LM_HEAD_FP8_KERNEL_ID})
       for (std::size_t i = 0; i < plugin.kernel_count; ++i)
         advertised += std::strcmp(plugin.kernel_ids[i], id) == 0;
-    expect(advertised == 6, "resident plugin advertises the six glue kernel ids (M12: + the BF16 head)",
+    expect(advertised == 7,
+           "resident plugin advertises the six glue kernel ids (M12: + the BF16 head, D4: + the FP8 head)",
            advertised);
   }
   // validate: every contract node accepted; mutations rejected.
@@ -1371,6 +1373,134 @@ __global__ void widen_bf16_kernel(const std::uint16_t* in, float* out, std::size
 // every row == five one-row mirage_v41_lm_head_bf16 calls byte for byte (the decode's chain),
 // the other quarters unwritten, and against the pre-M12 FP32 cuBLAS head over the widened
 // rows (the same math; only the summation order differs): max relative error reported.
+// D4 (H8): the drafter's FP8 head (deepseek_v41.dspark_lm_head.tp4_local_fp8.v1, rank 2) THROUGH
+// the plugin: advertised, validate (exact contract, mutations rejected), create, launch; this rank's
+// quarter of every row == one direct mirage_v41_lm_head_fp8_rows call (5 rows) byte for byte, the
+// other quarters unwritten.
+void head_fp8_test() {
+  std::printf("-- drafter FP8 head (D4 H8; 5 rows, rank 2)\n");
+  constexpr int rank = 2;
+  const auto& plugin = v41::resident_plugin();
+  bool advertised = false;
+  for (std::size_t i = 0; i < plugin.kernel_count; ++i)
+    advertised |= std::strcmp(plugin.kernel_ids[i], MIRAGE_V41_DSPARK_LM_HEAD_FP8_KERNEL_ID) == 0;
+  expect(advertised, "resident plugin advertises the FP8 head kernel id");
+  auto make = [](NodeHolder& n, ScalarType weight, ScalarType scale, std::int64_t scale_rows, std::size_t workspace,
+                 const char* operation, bool two) {
+    n.operation = operation;
+    n.kernel = MIRAGE_V41_DSPARK_LM_HEAD_FP8_KERNEL_ID;
+    n.inputs = {tensor("activation.head.input", ScalarType::bf16, {kBlock, kHidden})};
+    n.outputs = {tensor("activation.logits", ScalarType::fp32, {kBlock, kVocab})};
+    n.operands = {operand("resident.head.weight.rank2", weight, {kPart, kHidden})};
+    if (two) n.operands.push_back(operand("resident.head.scale.rank2", scale, {scale_rows, kHidden / 32}));
+    n.finish(workspace);
+  };
+  NodeHolder n;
+  make(n, ScalarType::fp8_e4m3, ScalarType::uint8, kPart / 32, MIRAGE_V41_DSPARK_LM_HEAD_FP8_WORKSPACE_BYTES, "lm_head",
+       true);
+  const char* reason = nullptr;
+  expect(plugin.validate(&n.descriptor, &reason), reason != nullptr ? reason : "validate admits the FP8 head node");
+  {
+    NodeHolder bf16, scales, rows, workspace, renamed, one;
+    make(bf16, ScalarType::bf16, ScalarType::uint8, kPart / 32, 0, "lm_head", true);
+    make(scales, ScalarType::fp8_e4m3, ScalarType::fp32, kPart / 32, 0, "lm_head", true);
+    make(rows, ScalarType::fp8_e4m3, ScalarType::uint8, kPart / 32 + 1, 0, "lm_head", true);
+    make(workspace, ScalarType::fp8_e4m3, ScalarType::uint8, kPart / 32, 256, "lm_head", true);
+    make(renamed, ScalarType::fp8_e4m3, ScalarType::uint8, kPart / 32, 0, "head", true);
+    make(one, ScalarType::fp8_e4m3, ScalarType::uint8, kPart / 32, 0, "lm_head", false);
+    expect(!plugin.validate(&bf16.descriptor, &reason), "FP8 head rejects a BF16 quarter");
+    expect(!plugin.validate(&scales.descriptor, &reason), "FP8 head rejects FP32 scales");
+    expect(!plugin.validate(&rows.descriptor, &reason), "FP8 head rejects a scale shape");
+    expect(!plugin.validate(&workspace.descriptor, &reason), "FP8 head rejects a workspace");
+    expect(!plugin.validate(&renamed.descriptor, &reason), "FP8 head rejects another operation id");
+    expect(!plugin.validate(&one.descriptor, &reason), "FP8 head rejects a missing scale view");
+  }
+  CUcontext context{};
+  check(cuCtxGetCurrent(&context), "cuCtxGetCurrent");
+  v41::ActivationInput input{};
+  input.expected_context = context;
+  input.context_owner = std::shared_ptr<const void>(new int(0), [](const void* p) { delete static_cast<const int*>(p); });
+  input.tensor_parallel_opaque = &input;
+  input.all_reduce_bf16 = &no_gather;
+  input.all_reduce_fp32 = &no_gather;
+  input.all_gather_fp32 = &no_gather;
+  input.tensor_parallel_rank = rank;
+  input.tensor_parallel_world = kWorld;
+  std::vector<std::uint8_t> weight(static_cast<std::size_t>(kPart) * kHidden), scale(static_cast<std::size_t>(kPart / 32) * (kHidden / 32));
+  std::uint32_t seed = 20261027U;
+  auto next = [&seed] { seed = seed * 1664525U + 1013904223U; return seed >> 8; };
+  for (auto& w : weight) {
+    auto code = static_cast<std::uint8_t>(next());
+    if ((code & 0x7F) == 0x7F) code ^= 0x01;  // no NaN codes
+    w = code;
+  }
+  for (auto& b : scale) b = static_cast<std::uint8_t>(110 + next() % 21);
+  Device<std::uint8_t> d_weight(weight.size()), d_scale(scale.size());
+  d_weight.upload(weight);
+  d_scale.upload(scale);
+  Device<std::uint16_t> d_input(static_cast<std::size_t>(kBlock) * kHidden);
+  fill_bf16(d_input, 1909, 124, 6);
+  Device<float> d_logits(static_cast<std::size_t>(kBlock) * kVocab), d_rows(static_cast<std::size_t>(kBlock) * kPart);
+  check(cudaMemset(d_logits.ptr, 0x7f, d_logits.count * 4), "sentinel");
+  check(cudaDeviceSynchronize(), "fills");
+  cudaStream_t stream{};
+  check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
+  const ResidentNodeDescriptorV1* descriptors[] = {&n.descriptor};
+  void* instance = plugin.create(&input, descriptors, 1, &reason);
+  expect(instance != nullptr, reason != nullptr ? reason : "FP8 head create");
+  if (instance == nullptr) return;
+  ResidentLaunchV1 launch{};
+  launch.descriptor = &n.descriptor;
+  const void* inputs[] = {d_input.ptr};
+  void* outputs[] = {d_logits.ptr};
+  const void* operands[] = {d_weight.ptr, d_scale.ptr};
+  launch.inputs = inputs;
+  launch.outputs = outputs;
+  launch.resident_operands = operands;
+  launch.workspace = nullptr;
+  launch.tokens = 3;  // E; the head runs its 5 block rows
+  launch.stream = stream;
+  const auto status = plugin.launch(instance, &launch);
+  check(cudaStreamSynchronize(stream), "FP8 head sync");
+  expect(status == 0, "FP8 head launch", status);
+  if (bench) {
+    cudaEvent_t a{}, b{};
+    check(cudaEventCreate(&a), "event");
+    check(cudaEventCreate(&b), "event");
+    for (int i = 0; i < 3; ++i) static_cast<void>(plugin.launch(instance, &launch));
+    check(cudaEventRecord(a, stream), "record");
+    for (int i = 0; i < 20; ++i) static_cast<void>(plugin.launch(instance, &launch));
+    check(cudaEventRecord(b, stream), "record");
+    check(cudaEventSynchronize(b), "sync");
+    float ms = 0.0F;
+    check(cudaEventElapsedTime(&ms, a, b), "elapsed");
+    std::printf("time drafter FP8 head: %.1f us per launch\n", ms * 1000.0 / 20.0);
+    cudaEventDestroy(a);
+    cudaEventDestroy(b);
+  }
+  plugin.destroy(instance);
+  check(mirage_v41_lm_head_fp8_rows(d_input.ptr, kHidden, d_weight.ptr, d_scale.ptr, d_rows.ptr, kPart, kPart, kBlock,
+                                    kHidden, stream),
+        "direct FP8 head");
+  check(cudaStreamSynchronize(stream), "direct FP8 head sync");
+  const auto logits = d_logits.download(), rows = d_rows.download();
+  std::size_t own_differ = 0, other_written = 0;
+  const std::uint32_t sentinel = 0x7f7f7f7fU;
+  for (int r = 0; r < kBlock; ++r)
+    for (int v = 0; v < kVocab; ++v) {
+      const std::size_t i = static_cast<std::size_t>(r) * kVocab + static_cast<std::size_t>(v);
+      if (v / kPart != rank) {
+        other_written += std::memcmp(&logits[i], &sentinel, 4) != 0;
+        continue;
+      }
+      const std::size_t local = static_cast<std::size_t>(r) * kPart + static_cast<std::size_t>(v - rank * kPart);
+      own_differ += std::memcmp(&logits[i], &rows[local], 4) != 0;
+    }
+  expect(own_differ == 0, "FP8 head node rows == the direct FP8 rows kernel (bytes)", static_cast<double>(own_differ));
+  expect(other_written == 0, "FP8 head leaves the other quarters unwritten", static_cast<double>(other_written));
+  check(cudaStreamDestroy(stream), "stream destroy");
+}
+
 void head_bf16_test() {
   std::printf("-- drafter BF16 head (M12; 5 rows, rank 2)\n");
   constexpr int rank = 2;
@@ -1949,6 +2079,7 @@ int main(int argc, char** argv) {
   plugin_test();
   head_test();
   head_bf16_test();
+  head_fp8_test();
   coupled_markov_test();
   coupled_plugin_test();
   if (failures != 0) {
