@@ -408,6 +408,8 @@ class HookCollective final : public CollectivePort {
               world_ >= 2 && rank_ < world_,
           "collective hooks are missing");
   }
+  // G1: the harness provided the broadcast (P1), so the go word can ride on it.
+  [[nodiscard]] bool can_broadcast() const noexcept { return hooks_.broadcast != nullptr; }
   [[nodiscard]] std::uint32_t rank() const override { return rank_; }
   [[nodiscard]] std::uint32_t world() const override { return world_; }
   void all_reduce_fp32(void* data, std::size_t count) override {
@@ -2471,6 +2473,32 @@ struct PrefillSession::Impl final {
   v4st::SessionStates& states;
   std::vector<PrefillStateBinding> bindings;
   bool external_failed{}, external_busy{};
+  // G1: the go word's slots (one 8-byte device word, its pinned mirror and an
+  // event per slot; a ring so rank 0 never rewrites a mirror an unexecuted
+  // copy still reads), allocated once here (Rule H: nothing per call).
+  struct WordRing final {
+    static constexpr std::size_t slots = 4;
+    CUdeviceptr device{};
+    std::int64_t* pinned{};
+    std::array<CUevent, slots> events{};
+    std::size_t next{};          // the slot the next word_begin uses
+    std::optional<std::size_t> pending;  // followers: the slot whose word is awaited
+    WordRing() {
+      cu(cuMemAlloc(&device, slots * sizeof(std::int64_t)), "go word device allocation failed");
+      void* host{};
+      cu(cuMemHostAlloc(&host, slots * sizeof(std::int64_t), 0), "go word pinned allocation failed");
+      pinned = static_cast<std::int64_t*>(host);
+      for (auto& event : events) cu(cuEventCreate(&event, CU_EVENT_DISABLE_TIMING), "go word event failed");
+    }
+    ~WordRing() {
+      for (auto event : events)
+        if (event != nullptr) static_cast<void>(cuEventDestroy(event));
+      if (pinned != nullptr) static_cast<void>(cuMemFreeHost(pinned));
+      if (device != 0) static_cast<void>(cuMemFree(device));
+    }
+    WordRing(const WordRing&) = delete;
+    WordRing& operator=(const WordRing&) = delete;
+  } word;
 };
 
 PrefillSession::PrefillSession(const PrefillGateInputs& inputs, model::ModelSession& session,
@@ -2653,6 +2681,44 @@ bool PrefillSession::joint_failed() const noexcept { return impl_->external_fail
 const JointDecodeStats& PrefillSession::joint_stats() const noexcept { return impl_->joint_driver.stats(); }
 
 void PrefillSession::commit(std::size_t accepted) { impl_->driver.rollback_span(accepted); }
+
+// G1: the go word (docs/plans/deepseek-v41-g1-go-word.md) on the span stream:
+// rank 0 copies its word to the slot and broadcasts it; a follower broadcasts
+// (receives) into the slot, copies it back to the pinned mirror and records the
+// slot's event; word_ready() polls that event. The stream orders the word
+// before the span that follows it on every rank (the collective order).
+bool PrefillSession::word_available() const noexcept { return impl_->collective.can_broadcast(); }
+void PrefillSession::word_begin(std::int64_t word, bool root) {
+  check(word_available(), "go word without the collective's broadcast");
+  auto& ring = impl_->word;
+  check(!ring.pending.has_value(), "go word: the previous word was never read");
+  const auto slot = ring.next;
+  ring.next = (slot + 1) % PrefillSession::Impl::WordRing::slots;
+  const auto stream = impl_->stream.get();
+  // The slot's last use must have executed before its mirror is rewritten.
+  cu(cuEventSynchronize(ring.events[slot]), "go word slot event failed");
+  const auto device = ring.device + slot * sizeof(std::int64_t);
+  auto* mirror = ring.pinned + slot;
+  if (root) {
+    *mirror = word;
+    cu(cuMemcpyHtoDAsync(device, mirror, sizeof(std::int64_t), stream), "go word upload failed");
+  }
+  check(impl_->collective.broadcast_on(reinterpret_cast<void*>(device), sizeof(std::int64_t), 0, stream),
+        "go word broadcast failed");
+  if (!root) cu(cuMemcpyDtoHAsync(mirror, device, sizeof(std::int64_t), stream), "go word download failed");
+  cu(cuEventRecord(ring.events[slot], stream), "go word event record failed");
+  if (!root) ring.pending = slot;
+}
+std::optional<std::int64_t> PrefillSession::word_ready() {
+  auto& ring = impl_->word;
+  check(ring.pending.has_value(), "go word: nothing awaited");
+  const auto status = cuEventQuery(ring.events[*ring.pending]);
+  if (status == CUDA_ERROR_NOT_READY) return std::nullopt;
+  cu(status, "go word event failed");
+  const auto word = ring.pinned[*ring.pending];
+  ring.pending.reset();
+  return word;
+}
 
 void PrefillSession::engram_warm(std::uint64_t position, std::span<const std::int64_t> tokens) {
   if (impl_->config.boundary_role != BoundaryRole::full_model || !binding_ready() || impl_->external_busy) return;

@@ -83,9 +83,13 @@ runs, with the same inputs, in the same collective order.
   RESET, FORK, MODEL, JOINT_VERIFY, a lookup VERIFY, a VERIFY of another slot.
   `word_begin(word)` runs before the frame is sent; exactly one word per armed cycle,
   disarmed after.
-* Word payload: `(bank sequence after the armed VERIFY's transition) << 8 | k`, k = 0
-  no-go. Every rank knows that sequence; a follower requires it equals its armed cycle's,
-  so a word can never be consumed for another cycle.
+* Word payload: k (bits 0-7; 0 = no-go), slot (8-15), bound (16-23), the bank sequence
+  after the armed VERIFY's transition (24-63). Every rank knows all four; a follower
+  requires them to equal its armed cycle's, so a word is never consumed for another
+  cycle, slot or acceptance (a go(k) after a concurrent switch is refused, not applied).
+* A request end (the engine's `end_request`, rank 0) settles the armed word as no-go at
+  once (after the deferred draft step): the predicted verify cannot follow, and waiting
+  for the next request's frames would leave the followers' enqueued broadcast spinning.
 * Collective order on rank 0: span_n, (deferred) early draft step, [HEALTH frames: no
   collective], word, then span_{n+1} or the redraft's drafter collectives. The followers
   issue the same sequence (below). Invariant, checked on every rank in `draft_rows()`:
@@ -100,15 +104,18 @@ runs, with the same inputs, in the same collective order.
 After handling a DSpark VERIFY on a go_word bank and its early draft step, the follower
 enters `await_word()` instead of `receive()`:
 
-1. Loop: `link.pending(poll)` -> a frame; `word_ready()` -> the word. Frames are
-   decoded and transitioned in order as they arrive (the envelope's sequence demands
-   it); HEALTH is answered at once; COMMIT_n, a CHECKPOINT and the deciding frame (at
-   most three) are held with their model work deferred. `word_begin(0)` is enqueued
-   when the first held frame arrives: COMMIT_n always precedes the word on the wire, and
-   a follower's enqueued broadcast spins a kernel on its span stream until rank 0 issues
-   the word, so enqueuing at COMMIT_n bounds that spin to one cycle (not the minutes
-   between requests). Poll cadence: tight for the first ~8 ms after COMMIT_n (rank 0's
-   turnaround), then 1 ms sleeps.
+1. `word_begin(0)` is enqueued at arming (right after the early draft step): rank 0
+   sends COMMIT_n only microseconds before it issues the word, so a follower that waited
+   for the frame would complete the broadcast a TCP hop late and the gain would vanish.
+   The enqueued broadcast spins a kernel on the follower's span stream until rank 0's
+   word: between COMMIT_n and the decision that is rank 0's turnaround (ms); a request
+   end settles no-go at `end_request`; a client that holds a yield (the 30 s pause probe)
+   keeps three GPUs spinning for that long (bounded by the client, noted for the A/B).
+   Loop: `word_ready()` -> the word; `link.pending(poll)` -> a frame, decoded and
+   transitioned in order as it arrives (the envelope's sequence demands it); HEALTH is
+   answered at once; COMMIT_n, a CHECKPOINT and the deciding frame (at most three) are
+   held with their model work deferred. Poll cadence: tight for the first ~8 ms, then
+   1 ms steps.
    Bank bookkeeping while frames are held: `bank_ = transition(...)` per frame as today;
    after COMMIT_n's transition set `bank_->states[active].last_drawn_token` to the
    frame's last kept token (what `complete_bank()` would set after the handler), so
@@ -116,7 +123,9 @@ enters `await_word()` instead of `receive()`:
    run until VERIFY_{n+1}'s frame is processed, where the physical and the bank
    positions agree again and it is required to pass. The two frames' positions are
    checked against the values recorded at go time (`start + rows_n`, `start + bound`),
-   not the physical position.
+   not the physical position. While frames are held the bank is ahead of the state by
+   exactly those frames, so the inventory check also stands down until the last held
+   frame's handler ran (the no-go path).
 2. `no-go`: replay the held frames through the normal handler; nothing else.
 3. `go(k)`: if V_n is still pending, commit it as the COMMIT frame would with
    kept = bound (`hooks_.commit(bound)`, counters, `last_token_`, drafts = the early
@@ -171,8 +180,21 @@ word with k > drafts. Live: identity (harness, 44-replay compare, concurrency 2/
 context), cancel_continue, the 30 s SSE pause, 0 restarts; counters `go_words=a/b`,
 `word_wait_ms` (followers), `held_frames`; span timing per rank.
 
-## Rollout
+## State (2026-10-26)
 
-1. Replica + link + tests (CPU, this branch). 2. Serve hooks (word buffer/event on the
-span stream, the collective's broadcast). 3. bc70 build + CPU gates. 4. A/B on one
-binary: `MIRAGE_V41_GO_WORD=0/1`, 3 runs each, span trace on all ranks.
+Implemented on this branch: `ControlLink::pending` (socket poll / loopback wait), the
+feature bit (masks 1015 / 1023), `MIRAGE_V41_GO_WORD` (needs DSPARK and FOLLOWER_AHEAD;
+refused without the serve's word hooks), rank 0's arming, decision and word, the
+collective-order invariant, the followers' await / go run / check-only frames,
+`PrefillSession::word_begin / word_ready` (a 4-slot ring of device word, pinned mirror
+and event on the span stream over the P1 broadcast; refused at start when the harness
+has no broadcast hook), counters `go_words=a/b` (rank 0), `word_runs`, `held_frames`
+(followers) in the `[v41-speculation]` line. CPU tests (mirage_tp2_serving_test,
+dspark_go_word): outputs, histories, step counts and drafter windows equal the M14 run's
+(greedy / sampled / truncating, 4 ranks), identical hook orders on every rank, go words ==
+follower runs, every op after a verify no-go'd (close, sampling change, truncate, switch
+with and without carry, reset, fork; HEALTH answered while waiting), interleaved +
+run-ahead cancel-continue + J1, fail closed on a missing hook (hello), a tampered k, a
+stale cycle, hooks without the early steps. Next: bc70 build, CPU gates, then the A/B on
+one binary: `MIRAGE_V41_GO_WORD=0/1`, 3 runs each, span trace on all ranks; also the
+30 s pause probe with the word on (GPU spin while the client holds the yield).
