@@ -259,8 +259,50 @@ void memory_per_token() {
 
 }  // namespace
 
+// D2 T(k) probe: every want-draft is padded to exactly pad_rows drafts with the
+// drawn token; outputs cannot change (the mock verify accepts only the target's
+// tokens) and two runs pad identically.
+void pad_rows_probe() {
+  std::mt19937 rng(9);
+  std::vector<std::int64_t> seq;
+  for (int i = 0; i < 600; ++i) seq.push_back(static_cast<std::int64_t>(rng() % 100000));
+  for (const std::size_t pad : {std::size_t{10}, std::size_t{15}}) {
+    Mock mock;
+    mock.sequence = seq;
+    auto hooks = mock.hooks();
+    ds::SuffixConfig config;
+    config.enabled = true;
+    config.pad_rows = pad;
+    ds::SuffixLayer layer(config, 1, [&mock] { return mock.active; });
+    layer.install(hooks);
+    hooks.prefill({seq.data(), 199}, {});
+    auto token = hooks.step(seq[199], true);
+    auto d = hooks.draft({0, mock.position - 1, token, 1, true, std::nullopt});
+    std::size_t verifies = 0, tokens = 0;
+    while (mock.position + tp2::max_draft_rows + 1 < seq.size()) {
+      expect(d.count == pad, "the reply is padded to pad_rows drafts");
+      for (std::size_t j = 0; j < pad; ++j) expect(d.drafts[j] >= 0, "padded drafts are valid ids");
+      std::vector<std::int64_t> inputs{token};
+      inputs.insert(inputs.end(), d.drafts.begin(), d.drafts.begin() + static_cast<std::ptrdiff_t>(d.count));
+      const auto drawn = hooks.verify(inputs, std::nullopt);
+      const auto bound = tp2::accepted_rows(inputs, drawn, drawn.size());
+      hooks.commit(bound);
+      // every accepted row is the target's own token (exactness)
+      for (std::size_t r = 0; r < bound; ++r) expect(drawn[r] == seq.at(mock.verify_at + r + 1), "exact rows");
+      ++verifies;
+      tokens += bound;
+      token = drawn[bound - 1];
+      d = hooks.draft({0, mock.position - 1, token, bound, true, std::nullopt});
+    }
+    std::printf("pad_rows=%zu: %zu verifies at %zu rows, %.2f tokens/verify (random tokens: DSpark's first draft only)\n",
+                pad, verifies, pad + 1, static_cast<double>(tokens) / static_cast<double>(verifies));
+  }
+  std::cout << "pad_rows probe pads every reply\n";
+}
+
 int main() {
   index_matches_brute_force();
+  pad_rows_probe();
   state_hooks_follow_the_target();
   copies_are_drafted();
   stays_out_of_the_way_without_copies();

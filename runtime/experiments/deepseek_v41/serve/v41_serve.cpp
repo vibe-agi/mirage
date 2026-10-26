@@ -2973,7 +2973,10 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
                                                      [&states] { return states.active(); });
       suffix->install(hooks);
     }
-    std::cerr << "V4.1 rank " << rank.rank << " DSpark suffix drafts: " << (suffix ? 1 : 0) << std::endl;
+    std::cerr << "V4.1 rank " << rank.rank << " DSpark suffix drafts: " << (suffix ? 1 : 0)
+              << " mode=" << static_cast<int>(suffix_config.mode) << " k_max=" << suffix_config.k_max
+              << " pad_rows=" << suffix_config.pad_rows << (suffix_config.pad_rows ? " (T(k) PROBE, not production)" : "")
+              << std::endl;
   }
   prefill::configure_speculation(hooks, speculation, spec_fault,
                                  [&prefill](bool all) { prefill.set_spec_fault_all(all); });

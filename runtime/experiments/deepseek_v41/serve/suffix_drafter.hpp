@@ -167,6 +167,12 @@ struct SuffixConfig final {
   std::array<double, tp2_serving::max_draft_rows> step_ms{38.7, 46.1, 52.6,  56.8,  62.4,  64.8,  69.3,  73.8,
                                                            78.3, 82.8, 87.3, 91.8, 96.3, 100.8, 105.3, 109.8};
   double min_survival{0.1};
+  // D2 T(k) PROBE, never a production setting (MIRAGE_V41_DSPARK_PAD_ROWS, 0 = off):
+  // every reply is padded to exactly pad_rows drafts with the drawn token (a
+  // valid id, token-only, so every rank pads alike); the padded rows are rejected
+  // by the exact verify, outputs stay identical, and with MIRAGE_V41_DSPARK_FIXED_K
+  // = pad_rows the serve's T_ms[k] measures the step time at pad_rows + 1 rows.
+  std::size_t pad_rows{0};
 };
 
 // Acceptance counts per (match-length bucket, agrees-with-DSpark's-first-draft,
@@ -224,6 +230,17 @@ class SuffixLayer final {
       throw std::runtime_error("MIRAGE_V41_DSPARK_SUFFIX must be 0 (off), 1 (extend) or 2 (replace)");
     config.enabled = value != "0";
     config.mode = value == "0" ? SuffixMode::off : value == "1" ? SuffixMode::extend : SuffixMode::replace;
+    if (const char* pad = std::getenv("MIRAGE_V41_DSPARK_PAD_ROWS"); pad != nullptr && *pad != '\0') {
+      std::size_t rows{};
+      const std::string_view view(pad);
+      const auto [end, error] = std::from_chars(view.data(), view.data() + view.size(), rows);
+      if (error != std::errc{} || end != view.data() + view.size() || rows > tp2_serving::max_draft_rows - 1)
+        throw std::runtime_error("MIRAGE_V41_DSPARK_PAD_ROWS must be an integer in [0, " +
+                                 std::to_string(tp2_serving::max_draft_rows - 1) + "]");
+      if (rows != 0 && !config.enabled)
+        throw std::runtime_error("MIRAGE_V41_DSPARK_PAD_ROWS needs MIRAGE_V41_DSPARK_SUFFIX=1 or 2 (the layer pads)");
+      config.pad_rows = rows;
+    }
     return config;
   }
 
@@ -261,8 +278,21 @@ class SuffixLayer final {
 
   // ---- the draft (every rank) ------------------------------------------------
   // `dspark`: the DSpark drafter's reply for `request`. Returns the drafts the
-  // replica will see.
+  // replica will see (merge_inner's, padded to pad_rows under the D2 T(k) probe).
   tp2_serving::ReplicaDraft merge(const tp2_serving::ReplicaDraftRequest& request, tp2_serving::ReplicaDraft dspark) {
+    auto reply = merge_inner(request, dspark);
+    if (config_.pad_rows == 0 || !request.want) return reply;
+    for (std::size_t j = 0; j < config_.pad_rows; ++j) {
+      if (j < reply.count && reply.drafts[j] >= 0) continue;
+      reply.drafts[j] = request.token;        // a valid id; rejected by the exact verify
+      reply.confidence[j] = 60.0F;            // keep the rule's survival at 1 (FIXED_K pins k anyway)
+    }
+    reply.count = config_.pad_rows;
+    ++padded_;
+    return reply;
+  }
+  tp2_serving::ReplicaDraft merge_inner(const tp2_serving::ReplicaDraftRequest& request,
+                                        tp2_serving::ReplicaDraft dspark) {
     if (!request.want) return dspark;
     auto& history = histories_.at(request.slot);
     const auto anchor_length = static_cast<std::size_t>(request.anchor) + 1;  // positions 0 .. anchor
@@ -535,7 +565,7 @@ class SuffixLayer final {
   SuffixStats stats_;
   std::optional<std::pair<std::size_t, std::uint64_t>> verify_;
   std::vector<std::pair<std::size_t, std::uint64_t>> joint_;
-  std::uint64_t drafts_{}, suffix_chosen_{}, short_histories_{}, gaps_{}, learned_{};
+  std::uint64_t drafts_{}, suffix_chosen_{}, short_histories_{}, gaps_{}, learned_{}, padded_{};
 };
 
 }  // namespace mirage::experiments::deepseek_v41::serve::dspark
