@@ -1,5 +1,5 @@
-// Few-row (rows <= 8) twin of the admitted V4.1 fp8_gemm_kernel__kernel cubins
-// for the verify spans: the decode's M = 1 twin (cuda/fp8_gemv_m1.cu, the
+// Few-row (rows <= 8; A1b: 16 where it fits) twin of the admitted V4.1 fp8_gemm_kernel__kernel
+// cubins for the verify spans: the decode's M = 1 twin (cuda/fp8_gemv_m1.cu, the
 // kernel the one-token attention runs at world 4) with the span's rows in the
 // MMA's row slots. Per output element (row r, column n) the arithmetic is the
 // cubin's (and fp8_gemv_m1's):
@@ -29,6 +29,7 @@ namespace {
 constexpr int kWarps = 4;
 constexpr int kThreads = kWarps * 32;
 constexpr int kMaxRows = 8;
+constexpr int kMaxSmem = 101376;  // GB10 / SM121 opt-in dynamic shared memory per block
 
 __device__ __forceinline__ float ue8m0_to_float(unsigned bits) {
   return __uint_as_float(bits == 0U ? 0x00400000U : bits == 0xffU ? 0x7fff0000U : bits << 23);
@@ -65,6 +66,15 @@ __device__ __forceinline__ void mma_rows(float& d0, float& d1, unsigned a0, unsi
       "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
       : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
       : "r"(a0), "r"(0U), "r"(a2), "r"(0U), "r"(b0), "r"(b1), "f"(0.0F));
+}
+// The same MMA with A rows 8-15 live (a1 / a3): d2 / d3 of lane (g, q) are row
+// g + 8, columns 2q and 2q + 1.
+__device__ __forceinline__ void mma_rows16(float& d0, float& d1, float& d2, float& d3, unsigned a0, unsigned a1,
+                                           unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
+  asm("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+      : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "f"(0.0F));
 }
 
 // Dynamic shared memory: A [Rows][K] bytes (Rows = the span rows rounded up to
@@ -158,7 +168,13 @@ __global__ void __launch_bounds__(kThreads) fp8_gemv_rows(const std::uint8_t* __
   const bool live = group < rows;
   const std::uint8_t* a_row = a_shared + (live ? group : 0) * K;
   const float* sa_row = sa_shared + (live ? group : 0) * blocks;
-  float accum0 = 0.0F, accum1 = 0.0F;
+  // A1b (Rows == 16): span rows 8..15 ride the MMA's upper row slots (a1 / a3
+  // in, d2 / d3 out), row group + 8 of lane group `group`.
+  constexpr bool kHigh = Rows > 8;
+  const bool live_high = kHigh && group + 8 < rows;
+  const std::uint8_t* a_row_high = a_shared + (live_high ? group + 8 : 0) * K;
+  const float* sa_row_high = sa_shared + (live_high ? group + 8 : 0) * blocks;
+  float accum0 = 0.0F, accum1 = 0.0F, accum2 = 0.0F, accum3 = 0.0F;
   for (int step = 0; step < steps; ++step) {
     __syncwarp();
     if (step + Stages - 1 < steps) issue(step + Stages - 1);
@@ -172,16 +188,36 @@ __global__ void __launch_bounds__(kThreads) fp8_gemv_rows(const std::uint8_t* __
       const auto* a_words = reinterpret_cast<const unsigned*>(a_row + kb * 32);
       const unsigned a0 = live ? a_words[quad] : 0U;
       const unsigned a2 = live ? a_words[4 + quad] : 0U;
-      float d0, d1;
-      mma_rows(d0, d1, a0, a2, row[i * 8 + quad], row[i * 8 + 4 + quad]);
+      float d0, d1, d2 = 0.0F, d3 = 0.0F;
+      if constexpr (kHigh) {
+        const auto* high_words = reinterpret_cast<const unsigned*>(a_row_high + kb * 32);
+        const unsigned a1 = live_high ? high_words[quad] : 0U;
+        const unsigned a3 = live_high ? high_words[4 + quad] : 0U;
+        mma_rows16(d0, d1, d2, d3, a0, a1, a2, a3, row[i * 8 + quad], row[i * 8 + 4 + quad]);
+      } else {
+        mma_rows(d0, d1, a0, a2, row[i * 8 + quad], row[i * 8 + 4 + quad]);
+      }
       const float sa = sa_row[kb];
       if constexpr (Split == 1) {
         const float sb = sb_shared[kb];
         accum0 = fma_rn(sb, mul_rn(sa, d0), accum0);
         accum1 = fma_rn(sb, mul_rn(sa, d1), accum1);
-      } else if (live) {
-        *reinterpret_cast<float2*>(&t_shared[(static_cast<std::size_t>(group) * blocks + kb) * (tiles * 8) +
-                                             tile * 8 + 2 * quad]) = make_float2(mul_rn(sa, d0), mul_rn(sa, d1));
+        if constexpr (kHigh) {
+          const float sa_high = sa_row_high[kb];
+          accum2 = fma_rn(sb, mul_rn(sa_high, d2), accum2);
+          accum3 = fma_rn(sb, mul_rn(sa_high, d3), accum3);
+        }
+      } else {
+        if (live)
+          *reinterpret_cast<float2*>(&t_shared[(static_cast<std::size_t>(group) * blocks + kb) * (tiles * 8) +
+                                               tile * 8 + 2 * quad]) = make_float2(mul_rn(sa, d0), mul_rn(sa, d1));
+        if constexpr (kHigh) {
+          const float sa_high = sa_row_high[kb];
+          if (live_high)
+            *reinterpret_cast<float2*>(&t_shared[(static_cast<std::size_t>(group + 8) * blocks + kb) * (tiles * 8) +
+                                                 tile * 8 + 2 * quad]) =
+                make_float2(mul_rn(sa_high, d2), mul_rn(sa_high, d3));
+        }
       }
     }
   }
@@ -189,10 +225,12 @@ __global__ void __launch_bounds__(kThreads) fp8_gemv_rows(const std::uint8_t* __
     return static_cast<std::size_t>(column / split) * split_stride + static_cast<std::size_t>(r) * ldc + column % split;
   };
   if constexpr (Split == 1) {
-    if (live) {
-      const int column = column0 + 2 * quad;
+    const int column = column0 + 2 * quad;
+    if (live)
       *reinterpret_cast<unsigned*>(c + out_index(group, column)) = bf16_bits_rn(accum0) | bf16_bits_rn(accum1) << 16;
-    }
+    if (live_high)
+      *reinterpret_cast<unsigned*>(c + out_index(group + 8, column)) =
+          bf16_bits_rn(accum2) | bf16_bits_rn(accum3) << 16;
   } else {
     __syncthreads();  // every slice's promoted terms
     for (int e = thread; e < rows * tiles * 8; e += kThreads) {
@@ -205,6 +243,150 @@ __global__ void __launch_bounds__(kThreads) fp8_gemv_rows(const std::uint8_t* __
           static_cast<unsigned short>(bf16_bits_rn(accum));
     }
   }
+}
+
+// A1b: 9..16 rows of the K = 5120 shapes (q_a, kv), where 16 rows of A (80 KB)
+// do not fit next to the ring: each warp's ring slot carries the stage's A
+// chunk of all 16 rows next to its 8 weight rows (A is re-read per warp from
+// L2; the weights, which bound the time, are still read once). Split 1 only;
+// per element the MMA, FMUL and FFMA chain of fp8_gemv_rows<..., 16> above.
+template <int K, int Stages, int Chunk>
+struct SmemStream {
+  static constexpr int blocks = K / 32;
+  static constexpr int row_bytes = Chunk + 16;
+  static constexpr int b_bytes = 8 * row_bytes;
+  static constexpr int slot_bytes = b_bytes + 16 * row_bytes;
+  static constexpr int ring = 0;
+  static constexpr int sa_raw = ring + kWarps * Stages * slot_bytes;
+  static constexpr int sb_raw = sa_raw + 16 * blocks;
+  static constexpr int sa = (sb_raw + blocks + 15) / 16 * 16;
+  static constexpr int sb = sa + 16 * blocks * 4;
+  static constexpr int bytes = sb + blocks * 4;
+};
+
+template <int K, int Stages, int Chunk, int Prefetch>
+__global__ void __launch_bounds__(kThreads) fp8_gemv_rows16_stream(const std::uint8_t* __restrict__ a,
+                                                                   const std::uint8_t* __restrict__ b,
+                                                                   __nv_bfloat16* __restrict__ c, long long ldc,
+                                                                   int split, long long split_stride,
+                                                                   const std::uint8_t* __restrict__ scales_a,
+                                                                   const std::uint8_t* __restrict__ scales_b,
+                                                                   int rows) {
+  MIRAGE_V41_PDL_ENTRY();
+  using L = SmemStream<K, Stages, Chunk>;
+  constexpr int blocks = L::blocks;
+  constexpr int stage_blocks = Chunk / 32;
+  constexpr int steps = blocks / stage_blocks;
+  constexpr int row_chunks = Chunk / 16;
+  static_assert(K % 128 == 0 && Chunk % 32 == 0 && blocks % stage_blocks == 0);
+  static_assert((8 * row_chunks) % 32 == 0 && Stages >= 2 && steps >= Stages - 1);
+  static_assert(blocks % 4 == 0 && blocks / 4 <= kThreads);
+  extern __shared__ __align__(16) std::uint8_t smem[];
+  std::uint8_t* const ring = smem + L::ring;
+  std::uint8_t* const sa_bytes = smem + L::sa_raw;
+  std::uint8_t* const sb_bytes = smem + L::sb_raw;
+  float* const sa_shared = reinterpret_cast<float*>(smem + L::sa);
+  float* const sb_shared = reinterpret_cast<float*>(smem + L::sb);
+
+  const int thread = static_cast<int>(threadIdx.x);
+  const int warp = thread >> 5, lane = thread & 31;
+  const int group = lane >> 2, quad = lane & 3;
+  const int cta_column0 = static_cast<int>(blockIdx.x) * kWarps * 8;
+  const int column0 = cta_column0 + warp * 8;
+  const std::uint8_t* b_rows = b + static_cast<std::size_t>(column0) * K;
+  std::uint8_t* slots = ring + warp * Stages * L::slot_bytes;
+  auto issue = [&](int step) {
+    std::uint8_t* slot = slots + (step % Stages) * L::slot_bytes;
+#pragma unroll
+    for (int i = 0; i < 8 * row_chunks / 32; ++i) {
+      const int chunk = lane + 32 * i;
+      const int row = chunk / row_chunks, part = chunk % row_chunks;
+      copy16<Prefetch>(slot + row * L::row_bytes + part * 16,
+                       b_rows + static_cast<std::size_t>(row) * K + step * Chunk + part * 16);
+    }
+    // The A rows of the span (rows past `rows` stay unread: their lanes are masked).
+#pragma unroll
+    for (int i = 0; i < 16 * row_chunks / 32; ++i) {
+      const int chunk = lane + 32 * i;
+      const int row = chunk / row_chunks, part = chunk % row_chunks;
+      if (row < rows)
+        copy16<0>(slot + L::b_bytes + row * L::row_bytes + part * 16,
+                  a + static_cast<std::size_t>(row) * K + step * Chunk + part * 16);
+    }
+  };
+  issue(0);
+  for (int word = thread; word < rows * (blocks / 4); word += kThreads)
+    copy4(sa_bytes + word * 4, scales_a + static_cast<std::size_t>(word) * 4);
+  if (thread < blocks / 4)
+    copy4(sb_bytes + thread * 4, scales_b + static_cast<std::size_t>(cta_column0 / 32) * blocks + thread * 4);
+  commit_group();
+#pragma unroll
+  for (int step = 1; step < Stages - 1; ++step) {
+    issue(step);
+    commit_group();
+  }
+  wait_pending<Stages - 2>();
+  __syncthreads();
+  for (int i = thread; i < rows * blocks; i += kThreads) sa_shared[i] = ue8m0_to_float(sa_bytes[i]);
+  for (int i = thread; i < blocks; i += kThreads) sb_shared[i] = ue8m0_to_float(sb_bytes[i]);
+  __syncthreads();
+
+  const bool live = group < rows, live_high = group + 8 < rows;
+  const float* sa_row = sa_shared + (live ? group : 0) * blocks;
+  const float* sa_row_high = sa_shared + (live_high ? group + 8 : 0) * blocks;
+  float accum0 = 0.0F, accum1 = 0.0F, accum2 = 0.0F, accum3 = 0.0F;
+  for (int step = 0; step < steps; ++step) {
+    __syncwarp();
+    if (step + Stages - 1 < steps) issue(step + Stages - 1);
+    commit_group();
+    wait_pending<Stages - 1>();
+    __syncwarp();
+    const std::uint8_t* slot = slots + (step % Stages) * L::slot_bytes;
+    const auto* row = reinterpret_cast<const unsigned*>(slot + group * L::row_bytes);
+    const auto* a_low = reinterpret_cast<const unsigned*>(slot + L::b_bytes + group * L::row_bytes);
+    const auto* a_high = reinterpret_cast<const unsigned*>(slot + L::b_bytes + (group + 8) * L::row_bytes);
+#pragma unroll
+    for (int i = 0; i < stage_blocks; ++i) {
+      const int kb = step * stage_blocks + i;
+      const unsigned a0 = live ? a_low[i * 8 + quad] : 0U;
+      const unsigned a2 = live ? a_low[i * 8 + 4 + quad] : 0U;
+      const unsigned a1 = live_high ? a_high[i * 8 + quad] : 0U;
+      const unsigned a3 = live_high ? a_high[i * 8 + 4 + quad] : 0U;
+      float d0, d1, d2, d3;
+      mma_rows16(d0, d1, d2, d3, a0, a1, a2, a3, row[i * 8 + quad], row[i * 8 + 4 + quad]);
+      const float sb = sb_shared[kb];
+      accum0 = fma_rn(sb, mul_rn(sa_row[kb], d0), accum0);
+      accum1 = fma_rn(sb, mul_rn(sa_row[kb], d1), accum1);
+      accum2 = fma_rn(sb, mul_rn(sa_row_high[kb], d2), accum2);
+      accum3 = fma_rn(sb, mul_rn(sa_row_high[kb], d3), accum3);
+    }
+  }
+  auto out_index = [&](int r, int column) {
+    return static_cast<std::size_t>(column / split) * split_stride + static_cast<std::size_t>(r) * ldc + column % split;
+  };
+  const int column = column0 + 2 * quad;
+  if (live)
+    *reinterpret_cast<unsigned*>(c + out_index(group, column)) = bf16_bits_rn(accum0) | bf16_bits_rn(accum1) << 16;
+  if (live_high)
+    *reinterpret_cast<unsigned*>(c + out_index(group + 8, column)) = bf16_bits_rn(accum2) | bf16_bits_rn(accum3) << 16;
+}
+
+template <int K, int Stages, int Chunk, int Prefetch>
+cudaError_t launch_rows16_stream(const void* a, const void* a_scale, const void* b, const void* b_scale, void* c,
+                                 long long ldc, int split, long long split_stride, int rows, int n,
+                                 cudaStream_t stream) {
+  constexpr int columns_per_cta = 8 * kWarps;
+  constexpr int smem = SmemStream<K, Stages, Chunk>::bytes;
+  static_assert(smem <= kMaxSmem, "shared memory");
+  if (n % columns_per_cta != 0 || rows <= kMaxRows || rows > kSpanTwinMaxRows) return cudaErrorInvalidValue;
+  static const cudaError_t configured = cudaFuncSetAttribute(
+      fp8_gemv_rows16_stream<K, Stages, Chunk, Prefetch>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+  if (configured != cudaSuccess) return configured;
+  pdl_launch(fp8_gemv_rows16_stream<K, Stages, Chunk, Prefetch>, dim3(static_cast<unsigned>(n / columns_per_cta)),
+             dim3(kThreads), smem, stream, static_cast<const std::uint8_t*>(a), static_cast<const std::uint8_t*>(b),
+             static_cast<__nv_bfloat16*>(c), ldc, split, split_stride, static_cast<const std::uint8_t*>(a_scale),
+             static_cast<const std::uint8_t*>(b_scale), rows);
+  return cudaGetLastError();
 }
 
 template <int K, int Split, int Stages, int Chunk, int Prefetch, int Rows>
@@ -232,8 +414,16 @@ cudaError_t launch(const void* a, const void* a_scale, const void* b, const void
   if (rows <= 4)
     return launch_rows<K, Split, Stages, Chunk, Prefetch, 4>(a, a_scale, b, b_scale, c, ldc, split, split_stride, rows,
                                                              n, stream);
-  return launch_rows<K, Split, Stages, Chunk, Prefetch, 8>(a, a_scale, b, b_scale, c, ldc, split, split_stride, rows, n,
-                                                           stream);
+  if (rows <= kMaxRows)
+    return launch_rows<K, Split, Stages, Chunk, Prefetch, 8>(a, a_scale, b, b_scale, c, ldc, split, split_stride, rows,
+                                                             n, stream);
+  // A1b: 9..16 rows where 16 rows of A (and the promoted terms) fit next to the
+  // ring (q_b, index_q, TP4 wo_b); the other shapes take the caller's fallback.
+  if constexpr (Smem<K, Split, Stages, Chunk, 16>::bytes <= kMaxSmem)
+    if (rows <= kSpanTwinMaxRows)
+      return launch_rows<K, Split, Stages, Chunk, Prefetch, 16>(a, a_scale, b, b_scale, c, ldc, split, split_stride,
+                                                                rows, n, stream);
+  return cudaErrorInvalidValue;
 }
 
 bool misaligned(const void* pointer, std::uintptr_t alignment) {
@@ -251,11 +441,14 @@ cudaError_t fp8_gemv_rows(const void* a, const void* a_scale, const void* b, con
   }();
   // The output pairs (Split 1) need column pairs inside one chunk and 4-byte
   // stores; A rows, B rows and both scale rows are 16 / 4-byte copies.
-  if (!enabled || rows < 1 || rows > kMaxRows || split <= 0 || split % 8 != 0 || ldc % 2 != 0 ||
+  if (!enabled || rows < 1 || rows > span_twin_rows() || split <= 0 || split % 8 != 0 || ldc % 2 != 0 ||
       split_stride % 2 != 0 || misaligned(a, 16) || misaligned(b, 16) || misaligned(c, 4) ||
       misaligned(a_scale, 4) || misaligned(b_scale, 4))
     return cudaErrorInvalidValue;
   // fp8_gemv_m1's schedule per (n, k) (the shapes the attention side runs).
+  if (k == 5120 && (n == 1280 || n == 512) && rows > kMaxRows)  // q_a, kv at 9..16 rows (A1b)
+    return launch_rows16_stream<5120, 3, 256, 256>(a, a_scale, b, b_scale, c, ldc, split, split_stride, rows, n,
+                                                   stream);
   if (k == 5120 && (n == 1280 || n == 512))  // q_a, kv
     return launch<5120, 1, 3, 256, 256>(a, a_scale, b, b_scale, c, ldc, split, split_stride, rows, n, stream);
   if (k == 1280 && (n == 16384 || n == 8192))  // q_b (world 2 / 4)
@@ -280,6 +473,7 @@ cudaError_t fp8_gemv_rows(const void* a, const void* a_scale, const void* b, con
     if (rows <= 4)
       return launch_rows<6144, 4, 3, 256, 256, 4>(a, a_scale, b, b_scale, c, ldc, split, split_stride, rows, n,
                                                   stream);
+    if (rows > kMaxRows) return cudaErrorInvalidValue;  // 16 rows of A do not fit next to the ring
     return launch_rows<6144, 1, 3, 256, 256, 8>(a, a_scale, b, b_scale, c, ldc, split, split_stride, rows, n, stream);
   }
   return cudaErrorInvalidValue;

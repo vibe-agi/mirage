@@ -562,7 +562,7 @@ __global__ void commit_rings(const uint4* __restrict__ combined, BankRingsOut ri
 // Workspace of a banks call: the single-span layout at the total rows, then
 // the combined windows, the staged window KV rows, and the sparse scratch of
 // the largest bank (sparse_scratch_bytes(rows) drops the few-row twin's
-// scratch above 8 rows, so the total's region is not enough for a bank).
+// scratch above kSpanTwinMaxRows rows, so the total's region is not enough for a bank).
 struct BanksLayout {
   Layout l;
   std::size_t windows, staged, sparse, total;

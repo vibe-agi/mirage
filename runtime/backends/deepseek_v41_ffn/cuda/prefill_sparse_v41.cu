@@ -327,13 +327,14 @@ __global__ void __launch_bounds__(256) build_lists(int* lists, int width, int* l
   }
 }
 
-// Verify spans (rows <= kSplitRows) run the decode's multi-CTA twin of the same
+// Verify spans (rows <= span_twin_rows()) run the decode's multi-CTA twin of the same
 // cubin (sparse_attention_v41.h, mirage_v41_sparse_attention_split_heads: the
 // kernel the one-token attention runs) with queries = rows: one list width for
 // all rows, the span's longest (its last row's), the shorter rows padded with
 // -1 entries (key -inf, p = 0: scale expf(0) = 1, l and O unchanged, as in the
 // cubin's own padded last block). Its fp32 score scratch follows the lists.
-constexpr int kSplitRows = 8;
+// A1b: scratch for up to kSpanTwinMaxRows rows; span_twin_rows() of them take the twin.
+constexpr int kSplitRows = kSpanTwinMaxRows;
 std::size_t lists_bytes(int rows) {
   return static_cast<std::size_t>(rows) * kWidth * sizeof(int) + ((static_cast<std::size_t>(rows) * 4 + 255) & ~std::size_t{255});
 }
@@ -366,7 +367,7 @@ cudaError_t sparse_attention(const MirageV41Prefill&, const SparseArgs& a, cudaS
     return cudaErrorInvalidValue;
   int* lengths = reinterpret_cast<int*>(reinterpret_cast<unsigned char*>(a.indices) +
                                         static_cast<std::size_t>(a.rows) * kWidth * sizeof(int));
-  if (a.rows <= kSplitRows && split_enabled()) {
+  if (a.rows <= span_twin_rows() && split_enabled()) {
     const int last = a.p0 + a.rows - 1;
     const int topk = (last == 0 ? 1 : 128) + compressed_count(last, a.ratio);
     pdl_launch(build_lists, dim3(static_cast<unsigned>(a.rows)), dim3(256), 0, stream, a.indices, topk, lengths, a.p0,

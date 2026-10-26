@@ -398,7 +398,7 @@ int owner_block(int world) {
   }();
   return block;
 }
-// L1: a call of at most kSpanRows rows (a verify span; span_rows is the call's
+// L1: a call of at most span_twin_rows() rows (a verify span; span_rows is the call's
 // row count M, equal for every layer of the span, so layers 20 and 24 agree)
 // at world 4 uses B = 1 (M <= 4) or 2 (M = 5..8): owner(p) = (p / B) % 4, so
 // the four ranks score the span's rows in parallel (w = 4: one row each)
@@ -407,14 +407,16 @@ int owner_block(int world) {
 // position within the call; it only chooses which rank computes a row.
 // MIRAGE_V41_SPAN_INDEXER_ROWS=0: the block rule for every call (read per call,
 // equal on every rank); anything but unset / 0 / 1 fails closed.
-constexpr int kSpanRows = 8;
+// A1b: calls of 9..16 rows (MIRAGE_V41_PREFILL_ROWS16) use B = 4, so each rank
+// owns <= 4 rows and keeps the fused few-row index-q path.
 int indexer_block(const IndexerArgs& a) {
   const int block = owner_block(a.world);
-  if (block == 0 || a.world != 4 || a.span_rows <= 0 || a.span_rows > kSpanRows) return block;
+  if (block == 0 || a.world != 4 || a.span_rows <= 0 || a.span_rows > span_twin_rows()) return block;
   const char* value = std::getenv("MIRAGE_V41_SPAN_INDEXER_ROWS");
   // Calls of 5..8 rows use B = 2: every rank's rows stay one consecutive run
   // (one key pass per run; single rows would stream the keys once per row).
-  if (value == nullptr || (value[0] == '1' && value[1] == '\0')) return a.span_rows <= 4 ? 1 : 2;
+  if (value == nullptr || (value[0] == '1' && value[1] == '\0'))
+    return a.span_rows <= 4 ? 1 : a.span_rows <= 8 ? 2 : 4;
   if (value[0] == '0' && value[1] == '\0') return block;
   return 0;
 }

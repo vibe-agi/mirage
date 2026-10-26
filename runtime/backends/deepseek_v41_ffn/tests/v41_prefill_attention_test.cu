@@ -3158,6 +3158,8 @@ void tp4_span_ab(Gates& g, const MirageV41Prefill* k, const std::vector<int>& po
   const std::vector<int> positions =
       positions_in.empty() ? std::vector<int>{600, 1022, 2045, 16384, 50000, 102700} : positions_in;
   const std::vector<int> widths = widths_in.empty() ? std::vector<int>{1, 2, 3, 4, 5, 6, 8} : widths_in;
+  const std::size_t cap =
+      std::max<std::size_t>(8, static_cast<std::size_t>(*std::max_element(widths.begin(), widths.end())));
   const MirageV41IndexerOps& ops = test_ops();
   static const MirageV41IndexerWorldOps world_ops{mirage_v41_indexer_scores_world,
                                                   mirage_v41_indexer_scores_candidates_world};
@@ -3172,11 +3174,13 @@ void tp4_span_ab(Gates& g, const MirageV41Prefill* k, const std::vector<int>& po
     initial.init(chain, max_position / ratio + 8, 41);
     std::size_t workspace_bytes = 0, journal_bytes = 0;
     for (int l : chain) {
-      workspace_bytes = std::max<std::size_t>(workspace_bytes, mirage_v41_prefill_attention_workspace(l, 8));
-      journal_bytes = std::max<std::size_t>(journal_bytes, mirage_v41_prefill_journal_bytes(l, 8));
+      workspace_bytes =
+          std::max<std::size_t>(workspace_bytes, mirage_v41_prefill_attention_workspace(l, static_cast<int>(cap)));
+      journal_bytes =
+          std::max<std::size_t>(journal_bytes, mirage_v41_prefill_journal_bytes(l, static_cast<int>(cap)));
     }
     const std::size_t layers = chain.size();
-    Buffer hc_in(8ULL * 40960 * layers), pre_in(8ULL * 16 * layers);
+    Buffer hc_in(cap * 40960 * layers), pre_in(cap * 16 * layers);
     rand_bf16(hc_in.p, hc_in.bytes / 2, 51, -1.0F, 1.0F);
     rand_f32(pre_in.p, pre_in.bytes / 4, 52, 0.1F, 0.9F);
     cudaStream_t s;
@@ -3203,11 +3207,11 @@ void tp4_span_ab(Gates& g, const MirageV41Prefill* k, const std::vector<int>& po
             rows.pre = Buffer(pre_in.bytes);
             CK(cudaMemcpy(rows.hc.p, hc_in.p, hc_in.bytes, cudaMemcpyDeviceToDevice));
             CK(cudaMemcpy(rows.pre.p, pre_in.p, pre_in.bytes, cudaMemcpyDeviceToDevice));
-            rows.ffn_input = Buffer(8ULL * 10240);
-            rows.ffn_post = Buffer(8ULL * 16);
-            rows.ffn_comb = Buffer(8ULL * 64);
-            rows.lists = Buffer(8ULL * 2048);
-            rows.cand = Buffer(8ULL * 8192);
+            rows.ffn_input = Buffer(cap * 10240);
+            rows.ffn_post = Buffer(cap * 16);
+            rows.ffn_comb = Buffer(cap * 64);
+            rows.lists = Buffer(cap * 2048);
+            rows.cand = Buffer(cap * 8192);
             rows.workspace = Buffer(workspace_bytes);
             for (Buffer* b : {&rows.ffn_input, &rows.ffn_post, &rows.ffn_comb, &rows.lists, &rows.cand})
               CK(cudaMemset(b->p, 0xff, b->bytes));
@@ -3216,8 +3220,8 @@ void tp4_span_ab(Gates& g, const MirageV41Prefill* k, const std::vector<int>& po
               MirageV41PrefillAttentionV1 a = attention_args(weights[li], rank, st, rope.as<float>(), rows, 0, p0,
                                                              w, rows.workspace.p, workspace_bytes);
               a.world = world;
-              a.hc = rows.hc.as<unsigned char>() + li * 8ULL * 40960;
-              a.pre = rows.pre.as<float>() + li * 8ULL * 4;
+              a.hc = rows.hc.as<unsigned char>() + li * cap * 40960;
+              a.pre = rows.pre.as<float>() + li * cap * 4;
               a.indexer = &ops;
               a.indexer_world = &world_ops;
               a.all_reduce = nullptr;  // one GPU: the Indexer scores every owner's rows
@@ -3340,18 +3344,18 @@ void tp4_indexer_split_gate(Gates& g, const MirageV41Prefill* k, const std::vect
   const MirageV41IndexerOps& ops = test_ops();
   const int max_position = *std::max_element(positions.begin(), positions.end()) + 16;
   Buffer rope = make_rope_table(max_position + 2);
-  constexpr int kMaxRows = 8;
-  Buffer x(kMaxRows * 5120ULL * 2), q_fp8(kMaxRows * 1280ULL), q_scale(kMaxRows * 40ULL);
-  rand_bf16(x.p, kMaxRows * 5120ULL, 61, -2.0F, 2.0F);
-  rand_u8(q_fp8.p, kMaxRows * 1280ULL, 62, 0, 126);  // E4M3 without NaN (0x7f / 0xff), both signs below
+  const int rows_cap = std::max(8, *std::max_element(widths.begin(), widths.end()));
+  Buffer x(rows_cap * 5120ULL * 2), q_fp8(rows_cap * 1280ULL), q_scale(rows_cap * 40ULL);
+  rand_bf16(x.p, rows_cap * 5120ULL, 61, -2.0F, 2.0F);
+  rand_u8(q_fp8.p, rows_cap * 1280ULL, 62, 0, 126);  // E4M3 without NaN (0x7f / 0xff), both signs below
   {
-    std::vector<unsigned char> host(kMaxRows * 1280ULL);
+    std::vector<unsigned char> host(rows_cap * 1280ULL);
     CK(cudaMemcpy(host.data(), q_fp8.p, host.size(), cudaMemcpyDeviceToHost));
     for (std::size_t i = 0; i < host.size(); ++i)
       if (i % 3 == 0) host[i] |= 0x80;
     CK(cudaMemcpy(q_fp8.p, host.data(), host.size(), cudaMemcpyHostToDevice));
   }
-  rand_u8(q_scale.p, kMaxRows * 40ULL, 63, 118, 126);
+  rand_u8(q_scale.p, rows_cap * 40ULL, 63, 118, 126);
   struct Scratch {
     Buffer index_q, index_scale, weights, scores, counts, block_counts, cand_scratch, topk_scratch, gemm, lists, cand;
     explicit Scratch(int rows) {
@@ -3474,7 +3478,7 @@ void tp4_indexer_split_gate(Gates& g, const MirageV41Prefill* k, const std::vect
             if (ratio == 1) {
               const auto cand = download(sc[r]->cand.p, sc[r]->cand.bytes);
               std::size_t cbad = 0, bytes = 0;
-              const long long block = row_split ? (w <= 4 ? 1 : 2) : 1024;
+              const long long block = row_split ? (w <= 4 ? 1 : w <= 8 ? 2 : 4) : 1024;
               for (int i = 0; i < w; ++i) {
                 if ((static_cast<long long>(p0) + i) / block % world != r) continue;
                 for (int b = 0; b < 8192; ++b)
