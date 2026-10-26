@@ -182,5 +182,157 @@ cudaError_t launch_wo_a_rows_staged(int& configured, int rows, int tokens, int g
   return cudaLaunchKernelEx(&config, kernel, x, tokens, w, w_stride, scale, y, rows, k);
 }
 
+// A1c: the same chains with R output rows per CTA (R / 4 warps of 4 rows x 8 lanes) instead of
+// 32, so the 2 x 1,024 rows of a TP4 rank fill the 48 SMs in one wave (R = 44: 24 CTAs per
+// group, the last one 12 rows) where 32-row CTAs at one CTA per SM ran 1.33 waves. Per (token,
+// output): lane l keeps chains [4 l, 4 l + 4) of Tx = 32, element j of the row goes to chain
+// j % 32 in ascending j (KC and STAGES only partition that loop), the halving tree and
+// bf16(fma(1, s, 0) + 0): wo_a_rows_staged's arithmetic. Rows of the CTA past the group's
+// 1,024 read nothing and store nothing (their warps still take part in the barriers).
+template <int KC, int STAGES, int T, int R>
+struct WoABalanced {
+  static constexpr int kThreads = R * 8, kLanes = 8, CPT = 4;
+  static constexpr int kStride = KC + 32;
+  static constexpr int kWStage = R * kStride;
+  static constexpr int kXStage = T * KC * 2;
+  static constexpr int kWVec = R * (KC / 16), kXVec = kXStage / 16;
+  static constexpr int kPeriods = KC / 32;
+  static constexpr std::size_t kSmem = static_cast<std::size_t>(STAGES) * (kWStage + kXStage);
+  static_assert(R % 4 == 0 && KC % 32 == 0 && kWStage % 16 == 0, "whole warps, whole periods");
+  static_assert(STAGES == 3 || STAGES == 4, "the cp.async accounting below covers 3 or 4 stages");
+};
+
+template <int KC, int STAGES, int T, int R>
+__global__ void __launch_bounds__(R * 8) wo_a_rows_balanced(const __nv_bfloat16* __restrict__ x, int tokens,
+                                                            const void* __restrict__ w_raw, long long w_stride,
+                                                            const std::uint8_t* __restrict__ scale,
+                                                            __nv_bfloat16* __restrict__ y, int rows, int k) {
+  using L = WoABalanced<KC, STAGES, T, R>;
+  extern __shared__ __align__(16) unsigned char smem[];
+  unsigned char* wstages = smem;
+  unsigned char* xstages = smem + STAGES * L::kWStage;
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+  const int tid = static_cast<int>(threadIdx.x);
+  const int group = static_cast<int>(blockIdx.y);
+  const int row0 = static_cast<int>(blockIdx.x) * R;
+  const int valid = min(R, rows - row0);  // rows of this CTA inside the group
+  const auto* wbase = static_cast<const unsigned char*>(w_raw) +
+                      (static_cast<std::size_t>(group) * static_cast<std::size_t>(w_stride) +
+                       static_cast<std::size_t>(row0) * static_cast<std::size_t>(k));
+  const std::size_t row_bytes = static_cast<std::size_t>(k);
+  const int chunks = k / KC;
+  const auto* xg = reinterpret_cast<const unsigned char*>(x + static_cast<std::size_t>(group / 2) * tokens * 8192 +
+                                                          static_cast<std::size_t>(group % 2) * 4096);
+  const auto issue_w = [&](int chunk) {
+    if (chunk < chunks) {
+      unsigned char* dst = wstages + (chunk % STAGES) * L::kWStage;
+      for (int v = tid; v < valid * (KC / 16); v += L::kThreads) {
+        const int r = v / (KC / 16), c = v % (KC / 16);
+        cp_async16(dst + r * L::kStride + c * 16,
+                   wbase + static_cast<std::size_t>(r) * row_bytes + static_cast<std::size_t>(chunk) * KC + c * 16);
+      }
+    }
+  };
+  const auto issue_x = [&](int chunk) {
+    if (chunk < chunks) {
+      unsigned char* dst = xstages + (chunk % STAGES) * L::kXStage;
+      constexpr int per_token = KC * 2 / 16;
+      for (int v = tid; v < L::kXVec; v += L::kThreads) {
+        const int t = v / per_token, c = v % per_token;
+        cp_async16(dst + t * KC * 2 + c * 16,
+                   xg + static_cast<std::size_t>(t) * 8192 * 2 + static_cast<std::size_t>(chunk) * KC * 2 + c * 16);
+      }
+    }
+  };
+  // Groups as wo_a_rows_staged: W0 .. W(S-2) before the wait, X(0..S-2) as one group, then
+  // one (W + X) group per later chunk.
+#pragma unroll
+  for (int s = 0; s < STAGES - 1; ++s) {
+    issue_w(s);
+    cp_async_commit();
+  }
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+#pragma unroll
+  for (int s = 0; s < STAGES - 1; ++s) issue_x(s);
+  cp_async_commit();
+  const int l = tid % L::kLanes, r = tid / L::kLanes;
+  const bool live = r < valid;
+  const std::uint8_t* srow =
+      scale + static_cast<std::size_t>((group * rows + row0 + (live ? r : 0)) / 32) * static_cast<std::size_t>(k / 32);
+  float acc[T][L::CPT];
+#pragma unroll
+  for (int t = 0; t < T; ++t)
+#pragma unroll
+    for (int c = 0; c < L::CPT; ++c) acc[t][c] = 0.0F;
+  for (int chunk = 0; chunk < chunks; ++chunk) {
+    issue_w(chunk + STAGES - 1);
+    issue_x(chunk + STAGES - 1);
+    cp_async_commit();
+    if (chunk == 0) cp_async_wait<1>();
+    else if (STAGES == 4 && chunk == 1) cp_async_wait<2>();
+    else cp_async_wait<STAGES - 1>();
+    __syncthreads();
+    if (live) {
+      const unsigned char* row = wstages + (chunk % STAGES) * L::kWStage + r * L::kStride;
+      const auto* xs = reinterpret_cast<const __nv_bfloat16*>(xstages + (chunk % STAGES) * L::kXStage);
+#pragma unroll
+      for (int p = 0; p < L::kPeriods; ++p) {
+        const int e = p * 32 + l * L::CPT;
+        const int j = chunk * KC + e;
+        const unsigned q = *reinterpret_cast<const unsigned*>(row + e);
+        const float s = e8m0_to_float(__ldg(srow + j / 32));
+        float wv[4];
+        fp8x2_dequant(q, s, wv[0], wv[1]);
+        fp8x2_dequant(q >> 16, s, wv[2], wv[3]);
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+          const uint2 xx = *reinterpret_cast<const uint2*>(xs + t * KC + e);
+          acc[t][0] = fma_rn(wv[0], bf_lo(xx.x), acc[t][0]);
+          acc[t][1] = fma_rn(wv[1], bf_hi(xx.x), acc[t][1]);
+          acc[t][2] = fma_rn(wv[2], bf_lo(xx.y), acc[t][2]);
+          acc[t][3] = fma_rn(wv[3], bf_hi(xx.y), acc[t][3]);
+        }
+      }
+    }
+    __syncthreads();
+  }
+  cp_async_wait<0>();
+#pragma unroll
+  for (int t = 0; t < T; ++t) {
+    halving_tree<16, L::CPT, L::kLanes>(acc[t], l);
+    if (l == 0 && live)
+      y[(static_cast<std::size_t>(t) * gridDim.y + static_cast<std::size_t>(group)) * rows + row0 + r] =
+          __float2bfloat16_rn(add_rn(fma_rn(1.0F, acc[t][0], 0.0F), 0.0F));
+  }
+}
+
+template <int KC, int STAGES, int T, int R>
+cudaError_t launch_wo_a_rows_balanced(int& configured, int rows, int tokens, int groups, cudaStream_t stream,
+                                      bool pdl, const __nv_bfloat16* x, const void* w, long long w_stride,
+                                      const std::uint8_t* scale, __nv_bfloat16* y, int k) {
+  using L = WoABalanced<KC, STAGES, T, R>;
+  const auto kernel = wo_a_rows_balanced<KC, STAGES, T, R>;
+  if (L::kSmem > 99 * 1024 || rows % 32 != 0 || k % KC != 0 || k > 8192 || tokens != T || groups < 1 ||
+      groups > 4)
+    return cudaErrorInvalidValue;
+  if (configured == 0) {
+    const cudaError_t status =
+        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(L::kSmem));
+    if (status != cudaSuccess) return status;
+    configured = 1;
+  }
+  cudaLaunchAttribute attribute{};
+  attribute.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attribute.val.programmaticStreamSerializationAllowed = 1;
+  cudaLaunchConfig_t config{};
+  config.gridDim = dim3(static_cast<unsigned>((rows + R - 1) / R), static_cast<unsigned>(groups), 1);
+  config.blockDim = dim3(L::kThreads, 1, 1);
+  config.dynamicSmemBytes = L::kSmem;
+  config.stream = stream;
+  config.attrs = &attribute;
+  config.numAttrs = pdl ? 1U : 0U;
+  return cudaLaunchKernelEx(&config, kernel, x, tokens, w, w_stride, scale, y, rows, k);
+}
+
 }  // namespace
 }  // namespace mirage_v41_gemvx

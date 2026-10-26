@@ -96,6 +96,52 @@ bool wo_b_gather_enabled() {
 // Per-instantiation launch state of wo_a_rows_staged (rows 2..16); one rank's
 // prefill launches are serialized on its stream thread.
 int wo_a_staged_configured[kSpanTwinMaxRows + 1] = {};
+int wo_a_balanced_configured[kSpanTwinMaxRows + 1] = {};
+
+// A1c: MIRAGE_V41_PREFILL_WO_A_BALANCED (unset or 1 = on; 0 = the 32-row CTAs).
+bool wo_a_balanced_enabled() {
+  static const bool enabled = [] {
+    const char* value = std::getenv("MIRAGE_V41_PREFILL_WO_A_BALANCED");
+    return value == nullptr || value[0] != '0';
+  }();
+  return enabled;
+}
+
+// wo_a_rows_balanced at 1..16 rows: 44-row CTAs (24 per group of 1,024 rows: one wave on the 48
+// SMs at TP4), KC 512 x 3 stages up to 8 rows, KC 256 x 4 stages above (<= 96 KB of stages).
+cudaError_t wo_a_rows_balanced(const __nv_bfloat16* x, const void* w_fp8, const std::uint8_t* scale,
+                               __nv_bfloat16* y, int rows, int groups, cudaStream_t stream) {
+  constexpr int outputs = 1024, k = 4096, r = 44;
+  auto& configured = wo_a_balanced_configured[rows];
+  const bool pdl = mirage_v41_pdl_enabled();
+  const long long w_stride = static_cast<long long>(outputs) * k;
+  namespace g = mirage_v41_gemvx;
+  switch (rows) {
+#define MIRAGE_V41_WO_A_BALANCED(T, KC, S)                                                                         \
+  case T:                                                                                                         \
+    return g::launch_wo_a_rows_balanced<KC, S, T, r>(configured, outputs, rows, groups, stream, pdl, x, w_fp8,    \
+                                                     w_stride, scale, y, k);
+    MIRAGE_V41_WO_A_BALANCED(1, 512, 3)
+    MIRAGE_V41_WO_A_BALANCED(2, 512, 3)
+    MIRAGE_V41_WO_A_BALANCED(3, 512, 3)
+    MIRAGE_V41_WO_A_BALANCED(4, 512, 3)
+    MIRAGE_V41_WO_A_BALANCED(5, 512, 3)
+    MIRAGE_V41_WO_A_BALANCED(6, 512, 3)
+    MIRAGE_V41_WO_A_BALANCED(7, 512, 3)
+    MIRAGE_V41_WO_A_BALANCED(8, 512, 3)
+    MIRAGE_V41_WO_A_BALANCED(9, 256, 4)
+    MIRAGE_V41_WO_A_BALANCED(10, 256, 4)
+    MIRAGE_V41_WO_A_BALANCED(11, 256, 4)
+    MIRAGE_V41_WO_A_BALANCED(12, 256, 4)
+    MIRAGE_V41_WO_A_BALANCED(13, 256, 4)
+    MIRAGE_V41_WO_A_BALANCED(14, 256, 4)
+    MIRAGE_V41_WO_A_BALANCED(15, 256, 4)
+    MIRAGE_V41_WO_A_BALANCED(16, 256, 4)
+#undef MIRAGE_V41_WO_A_BALANCED
+    default:
+      return cudaErrorInvalidValue;
+  }
+}
 
 }  // namespace
 
@@ -106,13 +152,16 @@ cudaError_t wo_a_rows_staged(const void* x_bf16, const void* w_fp8, const void* 
     return value == nullptr || value[0] != '0';
   }();
   constexpr int outputs = 1024, k = 4096, kc = 512, stages = 3;
-  if (!enabled || x_bf16 == nullptr || w_fp8 == nullptr || scale_e8m0 == nullptr || y_bf16 == nullptr || rows < 2 ||
-      rows > span_twin_rows() || (groups != 4 && groups != 2) ||
+  // Rows 1..16 with the balanced CTAs (A1c), else 2..16 with the 32-row CTAs.
+  const bool balanced = wo_a_balanced_enabled();
+  if (!enabled || x_bf16 == nullptr || w_fp8 == nullptr || scale_e8m0 == nullptr || y_bf16 == nullptr ||
+      rows < (balanced ? 1 : 2) || rows > span_twin_rows() || (groups != 4 && groups != 2) ||
       reinterpret_cast<std::uintptr_t>(x_bf16) % 16 != 0 || reinterpret_cast<std::uintptr_t>(w_fp8) % 16 != 0)
     return cudaErrorInvalidValue;
   const auto* x = static_cast<const __nv_bfloat16*>(x_bf16);
   const auto* scale = static_cast<const std::uint8_t*>(scale_e8m0);
   auto* y = static_cast<__nv_bfloat16*>(y_bf16);
+  if (balanced) return wo_a_rows_balanced(x, w_fp8, scale, y, rows, groups, stream);
   auto& configured = wo_a_staged_configured[rows];
   const bool pdl = mirage_v41_pdl_enabled();
   const long long w_stride = static_cast<long long>(outputs) * k;
@@ -183,8 +232,10 @@ cudaError_t wo(const MirageV41Prefill& k, const WoArgs& a, cudaStream_t stream) 
     const char* disable = std::getenv("MIRAGE_V41_PREFILL_WO_A_FP8");
     if (disable == nullptr || disable[0] != '0') {
       // Rows 2..8: the x-staged copy (M10-3), else the decode's rows kernel (same bits).
-      status = a.rows == 1 ? mirage_v41_wo_a_fp8_groups(o, wo_a, wo_a_scale, o_lora, a.groups, stream)
-                           : wo_a_rows_staged(o, wo_a, wo_a_scale, o_lora, a.rows, a.groups, stream);
+      // A1c: one row too on the balanced staged CTAs (same bits as the single-token twin).
+      status = wo_a_rows_staged(o, wo_a, wo_a_scale, o_lora, a.rows, a.groups, stream);
+      if (status == cudaErrorInvalidValue && a.rows == 1)
+        status = mirage_v41_wo_a_fp8_groups(o, wo_a, wo_a_scale, o_lora, a.groups, stream);
       if (status == cudaErrorInvalidValue && a.rows > 1)
         status = mirage_v41_wo_a_fp8_rows_groups(o, wo_a, wo_a_scale, o_lora, a.rows, a.groups, stream);
       if (status == cudaSuccess)
