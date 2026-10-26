@@ -1360,7 +1360,7 @@ struct Stream {
   std::uint64_t drafter_truncates{}, drafter_forks{}, drafter_clears{};
   std::uint64_t early_drafts{}, redrafts{}, saves{}, restores{};
   std::uint64_t coupled_calls{}, replica_coupled{};  // V2: the leader drafter's / replica's counts
-  std::array<std::uint64_t, 6> k_hist{};
+  std::array<std::uint64_t, tp2::DsparkSchedule::max_k + 1> k_hist{};
   std::array<std::map<std::uint64_t, std::int64_t>, 3> rings;  // the leader drafter's final windows
   std::string error, dspark_report;
 };
@@ -2453,7 +2453,7 @@ struct Interleaved {
   std::uint64_t verifies{}, kept{}, dspark_verifies{}, dspark_kept{}, forwards{}, carries{}, settles{};
   std::uint64_t early_drafts{}, redrafts{};
   std::uint64_t joint_verifies{}, passenger_rows{};
-  std::array<std::uint64_t, 6> k_hist{};
+  std::array<std::uint64_t, tp2::DsparkSchedule::max_k + 1> k_hist{};
   std::array<std::map<std::uint64_t, std::int64_t>, 3> rings;  // the leader drafter's final windows
   bool windows{true};
   std::string error, report;
