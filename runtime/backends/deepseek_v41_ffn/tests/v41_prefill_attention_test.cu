@@ -3490,6 +3490,17 @@ void tp4_indexer_split_gate(Gates& g, const MirageV41Prefill* k, const std::vect
   }
 }
 
+// Busy the GPU for `ns` (globaltimer) so the host queues a whole call behind
+// it: the time between events around the call is then the GPU's own execution
+// of queued launches, as in service (where the host runs ahead of the span).
+__global__ void spin_ns(long long ns) {
+  long long start = 0, now = 0;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(start));
+  do {
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+  } while (now - start < ns);
+}
+
 void bench_span(const MirageV41Prefill* k, int rank, const std::vector<int>& positions_in,
                 const std::vector<int>& widths_in, const std::vector<int>& chain_filter) {
   constexpr int world = 4;
@@ -3503,6 +3514,7 @@ void bench_span(const MirageV41Prefill* k, int rank, const std::vector<int>& pos
   static const MirageV41IndexerWorldOps world_ops{mirage_v41_indexer_scores_world,
                                                   mirage_v41_indexer_scores_candidates_world};
   std::map<std::tuple<int, int, int>, std::pair<double, double>> result;  // (p0, w, layer) -> (eager, graph) us
+  std::map<std::tuple<int, int, int>, std::pair<double, double>> queued_host;  // -> (queued GPU, host issue) us
   StageEvents events;
   for (const auto& chain : chains) {
     const int ratio = kind_of(chain.front()).ratio;
@@ -3570,6 +3582,23 @@ void bench_span(const MirageV41Prefill* k, int rank, const std::vector<int>& pos
             CK(cudaEventElapsedTime(&ms, a, b));
             plain.push_back(ms * 1000.0);
           }
+          // Queued: the call issued behind a 3 ms spin (GPU execution only);
+          // host: wall time of the issuing call itself.
+          std::vector<double> queued, host;
+          for (int rep = 0; rep < 20; ++rep) {
+            CK(cudaStreamSynchronize(s));
+            spin_ns<<<1, 1, 0, s>>>(3000000LL);
+            CK(cudaGetLastError());
+            CK(cudaEventRecord(a, s));
+            const auto start = std::chrono::steady_clock::now();
+            CK(mirage_v41_prefill_attention(k, &args, s));
+            host.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count());
+            CK(cudaEventRecord(b, s));
+            CK(cudaEventSynchronize(b));
+            float ms = 0;
+            CK(cudaEventElapsedTime(&ms, a, b));
+            queued.push_back(ms * 1000.0);
+          }
           std::map<std::string, std::vector<double>> stage_us;
           std::vector<std::string> stage_order;
           for (int rep = 0; rep < 20; ++rep) {
@@ -3622,9 +3651,11 @@ void bench_span(const MirageV41Prefill* k, int rank, const std::vector<int>& pos
           CK(cudaGraphDestroy(graph));
           const auto key = std::make_tuple(p0, w, chain[li]);
           result[key] = {median(plain), median(graphed)};
-          std::printf("bench-span rank %d layer %2d p0=%6d w=%d: eager %7.1f us (marked %7.1f), graph %7.1f us, %zu "
-                      "graph nodes |",
-                      rank, chain[li], p0, w, result[key].first, median(eager), result[key].second, nodes);
+          queued_host[key] = {median(queued), median(host)};
+          std::printf("bench-span rank %d layer %2d p0=%6d w=%d: eager %7.1f us (marked %7.1f), queued %7.1f us, "
+                      "host %7.1f us, graph %7.1f us, %zu graph nodes |",
+                      rank, chain[li], p0, w, result[key].first, median(eager), queued_host[key].first,
+                      queued_host[key].second, result[key].second, nodes);
           for (const auto& name : stage_order) std::printf(" %s %.1f", name.c_str(), median(stage_us[name]));
           std::printf("\n");
           std::fflush(stdout);
@@ -3637,14 +3668,16 @@ void bench_span(const MirageV41Prefill* k, int rank, const std::vector<int>& pos
   const std::array<std::pair<int, int>, 6> mix{{{0, 2}, {2, 3}, {3, 15}, {20, 1}, {24, 4}, {21, 15}}};
   for (int p0 : positions)
     for (int w : widths) {
-      double eager = 0, graphed = 0;
+      double eager = 0, graphed = 0, queued = 0, host = 0;
       for (auto [layer, count] : mix) {
         eager += result[std::make_tuple(p0, w, layer)].first * count;
         graphed += result[std::make_tuple(p0, w, layer)].second * count;
+        queued += queued_host[std::make_tuple(p0, w, layer)].first * count;
+        host += queued_host[std::make_tuple(p0, w, layer)].second * count;
       }
-      std::printf("bench-span 40 layers (rank %d of TP4, collectives excluded) p0=%6d w=%d: eager %.2f ms, graph "
-                  "%.2f ms\n",
-                  rank, p0, w, eager / 1000.0, graphed / 1000.0);
+      std::printf("bench-span 40 layers (rank %d of TP4, collectives excluded) p0=%6d w=%d: eager %.2f ms, queued "
+                  "%.2f ms, host %.2f ms, graph %.2f ms\n",
+                  rank, p0, w, eager / 1000.0, queued / 1000.0, host / 1000.0, graphed / 1000.0);
     }
 }
 
