@@ -129,6 +129,9 @@ struct ReplicaHooks final {
   // The cursor service runs a yielded decode cursor one step ahead while the
   // frontend turns around (SessionBackendInfo::run_ahead_decode).
   bool run_ahead_decode{false};
+  // D3 (cursor stdio): tokens per advance the cursor service offers the frontend
+  // (SessionBackendInfo::max_output_tokens; 0 = one per advance, the default).
+  std::size_t cursor_max_output_tokens{0};
   std::function<MemoryGuard::Snapshot()> memory_snapshot;
   std::function<model_service::JointDecodeResult(std::span<const ReplicaJointRow>)> joint_step;
   std::function<void()> joint_abort;
@@ -979,6 +982,12 @@ class SessionReplica final {
   // and accepted (the caller fed exactly t_{served-1}); nullopt otherwise.
   // Carried rows of the slot (committed when another slot's work resolved the
   // verify) are served the same way, in order.
+  // D3: take_pending(slot, token) would serve a row now (no state change, no flush).
+  [[nodiscard]] bool pending_ready(std::size_t slot, std::int64_t token) const {
+    if (const auto& ahead = ahead_.at(slot)) return token == ahead->inputs[ahead->next];
+    return pending_ && pending_->slot == slot && pending_->served < pending_->bound &&
+           token == pending_->inputs[pending_->served];
+  }
   [[nodiscard]] std::optional<std::int64_t> take_pending(std::size_t slot, std::int64_t token) {
     flush_deferred();
     if (auto& ahead = ahead_.at(slot)) {
@@ -2706,6 +2715,8 @@ class ReplicaSlotModel final : public model_service::SlotModel {
   }
   // The engine retired the slot's request (done, cancelled, failed).
   void end_request() noexcept override { replica_.end_request(slot_); }
+  // D3: the next one-token run would be served from the verify's accepted rows.
+  bool output_ready(std::int64_t feed) const override { return replica_.pending_ready(slot_, feed); }
 
  private:
   std::int64_t run_tokens(std::span<const std::int64_t> tokens, bool want_token) {
@@ -2889,6 +2900,7 @@ std::uint64_t serve_leader(SessionReplica<States>& replica, const std::string& m
   if (guard) info.watch_request = [guard](std::atomic_bool* cancel) { guard->watch(cancel); };
   info.fatal_model_errors = bool(replica.hooks().state_snapshot);
   info.run_ahead_decode = replica.hooks().run_ahead_decode;
+  if (mode == SessionStdioMode::cursor_v3) info.max_output_tokens = replica.hooks().cursor_max_output_tokens;
   if (cursor) info.after_write = [&replica] { replica.flush_deferred(); };
   info.request_begin = std::move(request_begin);
   info.request_stats = std::move(request_stats);

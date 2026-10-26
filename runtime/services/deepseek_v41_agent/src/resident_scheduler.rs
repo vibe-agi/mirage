@@ -1082,11 +1082,17 @@ impl Actor {
             if paced && prefill_work {
                 self.rotate_prefill_turn(&id);
             }
+            // D3: a decode advance may consume one input per token it emits.
+            let decode_budget = self
+                .backend
+                .cursor_backend()
+                .map(|c| c.capabilities().max_output_tokens)
+                .unwrap_or(1);
             let budget = if let Some(budgeter) = &self.prefill_budgeter {
                 if prefill_work {
                     budgeter.budget(self.contended())
                 } else {
-                    1
+                    decode_budget
                 }
             } else if cached_first_step {
                 1
@@ -1152,9 +1158,15 @@ impl Actor {
         budget: Option<usize>,
     ) -> Result<bool, String> {
         let a = self.active.get(id).ok_or("response has no live request")?;
+        // D3: a multi-token backend's batches carry up to max_output_tokens tokens.
+        let event_count = self
+            .backend
+            .cursor_backend()
+            .map(|c| c.capabilities().event_count)
+            .unwrap_or(crate::cursor_protocol::EVENT_COUNT);
         if batch.request_id != id
             || batch.slot != a.slot
-            || batch.observations.len() >= crate::cursor_protocol::EVENT_COUNT
+            || batch.observations.len() >= event_count
         {
             return Err("response owner/extent differs".into());
         }
@@ -1167,7 +1179,7 @@ impl Actor {
         .min(a.prompt_len + a.emitted);
         let mut prefilled = a.prefilled;
         let mut prepared = a.prepared;
-        let mut token = None;
+        let mut tokens: Vec<u32> = Vec::new();
         let mut progress = false;
         let mut prefilled_here = false;
         for o in &batch.observations {
@@ -1176,7 +1188,7 @@ impl Actor {
             }
             match *o {
                 CursorObservation::Progress { position } => {
-                    if progress || prefilled_here || token.is_some() || position > permitted {
+                    if progress || prefilled_here || !tokens.is_empty() || position > permitted {
                         return Err("progress exceeds permitted prefix/order".into());
                     }
                     progress = true;
@@ -1184,7 +1196,7 @@ impl Actor {
                 }
                 CursorObservation::Prefilled { reused, position } => {
                     if prefilled
-                        || token.is_some()
+                        || !tokens.is_empty()
                         || position != a.prompt_len
                         || position > permitted
                         || reused > a.keep
@@ -1197,17 +1209,32 @@ impl Actor {
                 }
                 CursorObservation::Token(t) => {
                     if !prefilled
-                        || token.is_some()
-                        || a.emitted >= a.submission.job.max_new_tokens as usize
+                        || a.emitted + tokens.len() >= a.submission.job.max_new_tokens as usize
                         || t >= self.backend.info().vocab_size
                     {
                         return Err("output prefix differs".into());
                     }
-                    token = Some(t);
+                    tokens.push(t);
                 }
             }
         }
-        let emitted = a.emitted + usize::from(token.is_some());
+        let emitted = a.emitted + tokens.len();
+        // D3: the committed prefix an advance may reach counts every token it emitted
+        // (each fed one input); the prompt-side bound is the same as before.
+        let permitted_out = (if a.prepared {
+            a.authoritative.0
+        } else {
+            a.keep
+        })
+        .saturating_add(budget.unwrap_or(0))
+        .min(a.prompt_len + emitted);
+        // The history digests the batch's tokens extend (prefix lengths
+        // a.digests.len() .. a.digests.len() + tokens.len() - 1).
+        let mut extended = Vec::with_capacity(tokens.len());
+        for &t in &tokens {
+            let last = extended.last().copied().unwrap_or(*a.digests.last().unwrap());
+            extended.push(digest_push(last, t));
+        }
         let snapshot = |position: usize, digest: u64, old_allowed: bool| -> Result<bool, String> {
             if position > self.slots[a.slot].capacity {
                 return Err("authoritative position exceeds capacity".into());
@@ -1219,16 +1246,16 @@ impl Actor {
                 return Ok(false);
             }
             let expected = a.digests.get(position).copied().or_else(|| {
-                (position == a.digests.len())
-                    .then(|| token.map(|t| digest_push(*a.digests.last().unwrap(), t)))
-                    .flatten()
+                position
+                    .checked_sub(a.digests.len())
+                    .and_then(|i| extended.get(i).copied())
             });
             if expected != Some(digest) {
                 return Err("authoritative prefix position/digest differs".into());
             }
             Ok(true)
         };
-        if token.is_some() {
+        if !tokens.is_empty() {
             let position = match &batch.boundary {
                 CursorBoundary::Yield { position, .. } => *position,
                 CursorBoundary::Done(d) => d.position,
@@ -1249,7 +1276,7 @@ impl Actor {
                 digest,
                 joint_authority,
             } => {
-                if budget.is_none() || *position > permitted {
+                if budget.is_none() || *position > permitted_out {
                     return Err("advance exceeds permitted input budget".into());
                 }
                 snapshot(*position, *digest, false)?;
@@ -1287,7 +1314,7 @@ impl Actor {
                         && done.stop == StopReason::Cancelled
                         && batch.observations.is_empty(),
                 )?;
-                if prepared && !cancelling && done.position > permitted {
+                if prepared && !cancelling && done.position > permitted_out {
                     return Err("advance exceeds permitted input budget".into());
                 }
                 if done.sampling != a.sampling

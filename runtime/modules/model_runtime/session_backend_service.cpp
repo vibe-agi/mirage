@@ -431,6 +431,21 @@ std::optional<GenerateResult> SessionEngine::advance(RequestCursorId id, Advance
       if (cancelled()) return finish(SessionStopReason::cancelled);
     }
     if (auto result = emit_output(id, observer, cancel_flag)) return result;
+    // D3: the tokens the model already holds (accepted verify rows), each fed and
+    // emitted exactly as the pending_feed branch above would in its own advance.
+    // Every served token feeds one input: the advance's input budget bounds them too.
+    const auto outputs = std::min(budget.max_output_tokens, budget.max_input_tokens);
+    for (std::size_t emitted = 1; emitted < outputs; ++emitted) {
+      if (!cursor.pending_feed || cursor.fed_ahead || cancelled()) break;
+      const auto feed = *cursor.pending_feed;
+      if (!model.output_ready(feed)) break;
+      model.set_stop_rule(command.eos_ids, command.max_new_tokens - cursor.result.completion_tokens);
+      cursor.sampled = model.run(std::span<const std::int64_t>(&feed, 1), true);
+      commit_inputs(cursor, std::span<const std::int64_t>(&feed, 1));
+      cursor.pending_feed.reset();
+      if (cancelled()) return finish(SessionStopReason::cancelled);
+      if (auto result = emit_output(id, observer, cancel_flag)) return result;
+    }
     return yield();
   } catch (...) {
     // Only the setter's non-mutating admission refusal is retryable without

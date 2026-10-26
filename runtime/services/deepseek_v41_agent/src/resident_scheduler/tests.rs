@@ -1,6 +1,7 @@
 mod active_limit;
 mod adaptive_prefill;
 mod joint_decode;
+mod multi_token;
 
 use super::*;
 use crate::cursor_backend::CursorBackend;
@@ -241,14 +242,29 @@ fn fixture_capacity(
     capacity: usize,
     config: ResidentConfig,
 ) -> (Arc<Engine>, Harness) {
-    let capabilities = parse_ready(&serde_json::to_vec(&serde_json::json!({
+    fixture_outputs(slots, queue, capacity, config, 1)
+}
+/// `outputs` > 1 negotiates D3 multi-token advances.
+fn fixture_outputs(
+    slots: usize,
+    queue: usize,
+    capacity: usize,
+    config: ResidentConfig,
+    outputs: usize,
+) -> (Arc<Engine>, Harness) {
+    let mut ready = serde_json::json!({
         "schema_version":3,"event":"backend_ready","capabilities":{
             "model":"controlled","vocab_size":10000,"slots":vec![serde_json::json!({"max_positions":capacity});slots],
             "rollback":"exact","prefill_chunk":1,"sampling":true,"rollback_points":true,"fork":true,
             "cursor_protocol":1,"max_active":slots,"max_advance_tokens":32768,
             "command_bytes":16777216,"event_bytes":65536,"event_count":8
         }
-    })).unwrap()).unwrap();
+    });
+    if outputs > 1 {
+        ready["capabilities"]["max_output_tokens"] = outputs.into();
+        ready["capabilities"]["event_count"] = (7 + outputs).into();
+    }
+    let capabilities = parse_ready(&serde_json::to_vec(&ready).unwrap()).unwrap();
     let (tx, rx) = mpsc::channel(1);
     let (joint_tx, joint_rx) = mpsc::channel(1);
     let backend = Arc::new(Controlled {

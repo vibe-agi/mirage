@@ -210,6 +210,11 @@ bool exact_echo(const Json& actual, const Json& expected) {
 static void serve(SessionEngine& engine, JointExecutor* executor, const SessionBackendInfo& info,
                   std::istream& input, std::ostream& output) {
   const unsigned schema = executor ? 4 : 3;
+  // D3 multi-token advances (schema 3): N tokens per advance, the event bound grows
+  // by N - 1 (one token event each); off keeps every capability as before.
+  const std::size_t multi = executor ? 0 : info.max_output_tokens;
+  protocol(multi == 0 || (multi >= 2 && multi <= 32), "cursor max_output_tokens differs");
+  const std::size_t batch_events = event_count + (multi ? multi - 1 : 0);
   if (executor) protocol(executor->max_rows() >= 2 && executor->max_rows() <= engine.slot_count(),
                          "joint capacity differs");
   protocol(!info.model_id.empty() && info.model_id.size() <= 256 && info.vocab_size > 0 &&
@@ -236,7 +241,8 @@ static void serve(SessionEngine& engine, JointExecutor* executor, const SessionB
                           {"max_advance_tokens", max_advance_tokens},
                           {"command_bytes", command_bytes},
                           {"event_bytes", event_bytes},
-                          {"event_count", event_count}};
+                          {"event_count", batch_events}};
+  if (multi) capabilities["max_output_tokens"] = multi;
   if (info.provenance) capabilities["provenance"] = provenance_json(*info.provenance);
   if (executor) {
     capabilities["joint_max_rows"] = executor->max_rows();
@@ -433,6 +439,8 @@ static void serve(SessionEngine& engine, JointExecutor* executor, const SessionB
       protocol(operation == "advance" || operation == "cancel", "unknown cursor operation");
       if (operation == "advance" && executor)
         fields(document, {"schema_version", "op", "sequence", "request_id", "max_input_tokens", "yield_before_draw"});
+      else if (operation == "advance" && multi)
+        fields(document, {"schema_version", "op", "sequence", "request_id", "max_input_tokens", "max_output_tokens"});
       else if (operation == "advance")
         fields(document, {"schema_version", "op", "sequence", "request_id", "max_input_tokens"});
       else
@@ -442,6 +450,11 @@ static void serve(SessionEngine& engine, JointExecutor* executor, const SessionB
       auto& state = found->second;
       const auto budget = operation == "advance" ? size_field(document, "max_input_tokens") : 1;
       protocol(budget > 0 && budget <= max_advance_tokens, "cursor advance budget differs");
+      std::size_t outputs = 1;
+      if (multi && operation == "advance") {
+        outputs = size_field(document, "max_output_tokens");
+        protocol(outputs >= 1 && outputs <= multi, "cursor max_output_tokens differs");
+      }
       bool prepare = false;
       if (executor && operation == "advance") {
         protocol(document.at("yield_before_draw").is_boolean(), "yield_before_draw must be boolean");
@@ -457,13 +470,14 @@ static void serve(SessionEngine& engine, JointExecutor* executor, const SessionB
       };
       // One complete bounded batch is buffered before exposing observations.
       // A safe rejection therefore never follows an observation on the wire.
-      std::array<Json, event_count> batch;
+      std::vector<Json> batch(batch_events);
       std::size_t used = 0;
       const auto append = [&](Json observation) {
-        protocol(used < event_count, "cursor batch exceeds event bound");
+        protocol(used < batch_events, "cursor batch exceeds event bound");
         batch[used++] = std::move(observation);
       };
       bool progress_seen = false, prefilled_seen = false, token_seen = false;
+      std::size_t tokens_seen = 0;
       GenerateObserver observer;
       observer.progress = [&](std::size_t position) {
         protocol(!progress_seen && !prefilled_seen && !token_seen, "cursor progress order differs");
@@ -482,10 +496,11 @@ static void serve(SessionEngine& engine, JointExecutor* executor, const SessionB
         append(std::move(e));
       };
       observer.token = [&](std::int64_t token) {
-        protocol(state.prefilled && !token_seen && token >= 0 &&
+        protocol(state.prefilled && tokens_seen < outputs && token >= 0 &&
                      static_cast<std::uint64_t>(token) < info.vocab_size,
                  "cursor token order/value differs");
         token_seen = true;
+        ++tokens_seen;
         auto e = event("token");
         e["token"] = token;
         append(std::move(e));
@@ -501,7 +516,7 @@ static void serve(SessionEngine& engine, JointExecutor* executor, const SessionB
         Watch watch(info);
         watch.begin();
         try {
-          const auto result = engine.advance(state.cursor, {budget, prepare}, observer, watch.cancel);
+          const auto result = engine.advance(state.cursor, {budget, prepare, outputs}, observer, watch.cancel);
           if (result) {
             auto e = event("done");
             e["stop"] = stop_name(result->stop);

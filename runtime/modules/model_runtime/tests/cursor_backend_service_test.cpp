@@ -1,6 +1,7 @@
 #include "cursor_backend_service.hpp"
 #include "provenance_emission_cases.hpp"
 
+#include <deque>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -555,6 +556,225 @@ void after_write_follows_every_write() {
   }
 }
 
+// ---- D3 multi-token advances ----------------------------------------------------
+// A speculative mock: its tokens are the plain Slot's function of the history, but
+// every forward also computes the next `ahead` (feed, token) pairs, which later runs
+// with exactly those feeds serve without a forward (output_ready), as a verify's
+// accepted rows. The token stream is therefore the plain model's by construction;
+// only the number of forwards differs.
+struct SpecSlot final : s::SlotModel {
+  std::vector<std::int64_t> state;
+  std::deque<std::pair<std::int64_t, std::int64_t>> ahead;
+  std::size_t forwards{}, served{};
+  std::uint64_t max_positions() const override { return 1048576; }
+  std::size_t max_run_tokens() const override { return 256; }
+  bool supports_sampling() const override { return true; }
+  void reset() override {
+    state.clear();
+    ahead.clear();
+  }
+  std::uint64_t truncate(std::uint64_t n) override {
+    state.resize(n);
+    ahead.clear();
+    return n;
+  }
+  static std::int64_t next(const std::vector<std::int64_t>& history) {
+    auto digest = s::history_digest_seed;
+    for (auto t : history) digest = s::history_digest_push(digest, t);
+    return 2 + static_cast<std::int64_t>((digest ^ history.size()) % 1022);
+  }
+  bool output_ready(std::int64_t feed) const override { return !ahead.empty() && ahead.front().first == feed; }
+  std::int64_t run(std::span<const std::int64_t> ts, bool want) override {
+    if (want && ts.size() == 1 && output_ready(ts[0])) {
+      state.push_back(ts[0]);
+      const auto result = ahead.front().second;
+      ahead.pop_front();
+      ++served;
+      return result;
+    }
+    ahead.clear();
+    ++forwards;
+    state.insert(state.end(), ts.begin(), ts.end());
+    const auto result = next(state);
+    if (want) {
+      // 0..5 accepted rows, a function of the position (deterministic).
+      auto history = state;
+      auto feed = result;
+      for (std::size_t j = 0; j < state.size() % 6; ++j) {
+        history.push_back(feed);
+        const auto token = next(history);
+        ahead.emplace_back(feed, token);
+        feed = token;
+      }
+    }
+    return result;
+  }
+};
+std::vector<std::int64_t> plain_tokens(std::size_t max_new, std::vector<std::int64_t> eos) {
+  Slot model;
+  s::SessionEngine isolated({&model}, 1024);
+  s::GenerateCommand c;
+  c.slot = 0;
+  c.keep_digest = s::history_digest_seed;
+  c.append = {10, 11, 12, 13, 14};
+  c.eos_ids = std::move(eos);
+  c.max_new_tokens = max_new;
+  std::vector<std::int64_t> out;
+  s::GenerateObserver observer;
+  observer.token = [&](auto t) {
+    out.push_back(t);
+    return true;
+  };
+  std::atomic_bool cancel{false};
+  static_cast<void>(isolated.generate(c, observer, cancel));
+  return out;
+}
+J done_of(const std::vector<J>& events) {
+  for (const auto& e : events)
+    if (e.value("event", "") == "done") return e;
+  return J{};
+}
+struct MultiRun {
+  std::vector<J> events;
+  SpecSlot model;
+  bool failed{};
+};
+MultiRun run_multi(std::size_t multi, std::size_t max_new, std::vector<std::int64_t> eos, int advances,
+                   std::size_t cancel_after = 0, std::size_t outputs = 0) {
+  MultiRun r;
+  s::SessionEngine engine({&r.model}, 1024);
+  s::SessionBackendInfo info{"cursor-cpu-fixture", 1024, {1048576}, true, 256};
+  info.max_output_tokens = multi;
+  auto c = caps();
+  c["slots"] = J::array({J{{"max_positions", 1048576}}});
+  c["max_active"] = 1;
+  c["fork"] = false;  // one slot
+  if (multi) {
+    c["event_count"] = 8 + multi - 1;
+    c["max_output_tokens"] = multi;
+  }
+  auto b = begin("m", 0, max_new);
+  b["eos_ids"] = eos;
+  std::vector<J> cmds{b};
+  for (int i = 0; i < advances; ++i) {
+    if (cancel_after && static_cast<std::size_t>(i) == cancel_after) {
+      cmds.push_back(op("m", "cancel"));
+      break;
+    }
+    J a = op("m");
+    a["max_input_tokens"] = 8;
+    if (multi) a["max_output_tokens"] = outputs ? outputs : multi;
+    cmds.push_back(a);
+  }
+  std::string text = J{{"schema_version", 3}, {"op", "hello"}, {"sequence", 1}, {"capabilities", c}}.dump() + "\n";
+  std::uint64_t seq = 1;
+  for (auto& x : cmds) {
+    x["sequence"] = ++seq;
+    text += x.dump() + "\n";
+  }
+  std::istringstream input(text);
+  std::ostringstream output;
+  std::string error;
+  try {
+    s::serve_cursor_stdio(engine, info, input, output);
+  } catch (const std::exception& e) {
+    error = e.what();
+    r.failed = true;
+  }
+  std::istringstream lines(output.str());
+  std::string line;
+  while (std::getline(lines, line)) r.events.push_back(J::parse(line));
+  // The scripted input over-provisions advances (how many a request needs is
+  // what multi-token advances change): the first advance after `done` names
+  // an ID that is no longer live, which ends the script, not the test.
+  if (r.failed && !done_of(r.events).empty() &&
+      error.find("unknown live cursor ID") != std::string::npos)
+    r.failed = false;
+  return r;
+}
+std::size_t max_tokens_per_batch(const std::vector<J>& events) {
+  std::size_t best = 0, count = 0;
+  std::uint64_t seq = 0;
+  for (const auto& e : events) {
+    if (!e.contains("sequence")) continue;
+    if (e["sequence"] != seq) {
+      seq = e["sequence"];
+      count = 0;
+    }
+    if (e.value("event", "") == "token") best = std::max(best, ++count);
+  }
+  return best;
+}
+void multi_token_advances() {
+  // Off: the capability object is the classic one, one token per advance.
+  {
+    auto r = run_multi(0, 20, {1}, 30);
+    check(!r.failed && r.events[0]["capabilities"].count("max_output_tokens") == 0 &&
+              r.events[0]["capabilities"]["event_count"] == 8,
+          "multi off: capabilities differ");
+    check(tokens(r.events, "m") == plain_tokens(20, {1}) && max_tokens_per_batch(r.events) == 1,
+          "multi off: one token per advance, the plain stream");
+  }
+  // On: the identical token stream, several tokens per advance, fewer advances.
+  for (const std::size_t multi : {2U, 4U, 16U}) {
+    auto r = run_multi(multi, 40, {1}, 60);
+    const auto plain = plain_tokens(40, {1});
+    check(!r.failed && tokens(r.events, "m") == plain, "multi: token stream differs from plain");
+    check(max_tokens_per_batch(r.events) >= 2 && max_tokens_per_batch(r.events) <= multi,
+          "multi: batches carry 2..N tokens");
+    const auto done = done_of(r.events);
+    check(done.value("stop", "") == "max_new_tokens" && done["completion_tokens"] == 40 &&
+              done["position"] == 5 + 40 - 1,
+          "multi: max_new_tokens completion differs");
+    check(r.model.served != 0, "multi: no token was served without a forward");
+  }
+  // A per-advance request below the negotiated maximum is honoured.
+  {
+    auto r = run_multi(8, 30, {1}, 60, 0, 2);
+    check(!r.failed && tokens(r.events, "m") == plain_tokens(30, {1}) && max_tokens_per_batch(r.events) <= 2,
+          "multi: per-advance max_output_tokens differs");
+  }
+  // max_new_tokens and EOS cut mid-batch at exactly the plain token.
+  for (const std::size_t max_new : {1U, 3U, 7U, 11U}) {
+    auto r = run_multi(16, max_new, {1}, 40);
+    check(!r.failed && tokens(r.events, "m") == plain_tokens(max_new, {1}) &&
+              done_of(r.events)["completion_tokens"] == max_new,
+          "multi: max_new_tokens cut differs");
+  }
+  {
+    const auto plain = plain_tokens(40, {1});
+    for (const std::size_t at : {1U, 4U, 9U}) {
+      const std::vector<std::int64_t> eos{plain.at(at)};
+      auto r = run_multi(16, 40, eos, 60);
+      const auto expect = plain_tokens(40, eos);
+      check(!r.failed && tokens(r.events, "m") == expect && done_of(r.events).value("stop", "") == "eos" &&
+                done_of(r.events)["position"] == 5 + expect.size(),
+            "multi: EOS cut differs");
+    }
+  }
+  // Cancel after any number of multi-token advances: the committed snapshot is the
+  // last yield's, as with one token per advance.
+  for (const std::size_t after : {1U, 2U, 3U, 5U}) {
+    auto r = run_multi(16, 40, {1}, 40, after);
+    std::size_t yielded = 0;
+    std::string digest;
+    for (const auto& e : r.events)
+      if (e.value("event", "") == "yield") {
+        yielded = e["position"];
+        digest = e["digest"];
+      }
+    const auto done = done_of(r.events);
+    check(!r.failed && done.value("stop", "") == "cancelled" && done["position"] == yielded &&
+              done["digest"] == digest,
+          "multi: cancel snapshot differs from the last yield");
+  }
+  // On: max_output_tokens is required on every advance and bounded.
+  {
+    auto r = run_multi(4, 10, {1}, 3, 0, 5);
+    check(r.failed, "multi: an advance above the negotiated maximum must fail closed");
+  }
+}
+
 void nvfp4_provenance_emission() {
   Slot slot;
   s::SessionEngine engine({&slot}, 1024);
@@ -568,6 +788,8 @@ void nvfp4_provenance_emission() {
 int main() {
   try {
     nvfp4_provenance_emission();
+    multi_token_advances();
+    std::cout << "multi_token_advances PASS\n";
     after_write_follows_every_write();
     std::cout << "after_write_follows_every_write PASS\n";
     joint_schema4_readiness();

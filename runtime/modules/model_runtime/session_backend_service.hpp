@@ -96,6 +96,14 @@ class SlotModel {
   // work (state-only prefill) and the return value is unused.
   virtual std::int64_t run(std::span<const std::int64_t> tokens,
                            bool want_greedy) = 0;
+  // D3: true when run({feed}, true) right now would return a token the target
+  // already computed (a speculative verify's accepted row) without a forward;
+  // the engine then serves it within the same advance (AdvanceBudget::
+  // max_output_tokens). Must not change any state. The default: never.
+  [[nodiscard]] virtual bool output_ready(std::int64_t feed) const {
+    static_cast<void>(feed);
+    return false;
+  }
   // Whether run() can draw with non-greedy SamplingParams (advertised as
   // backend_ready "sampling"; requests that sample are rejected otherwise).
   [[nodiscard]] virtual bool supports_sampling() const { return false; }
@@ -198,6 +206,12 @@ using RequestCursorId = std::uint64_t;
 struct AdvanceBudget final {
   std::size_t max_input_tokens{256};
   bool yield_before_draw{false};
+  // D3 multi-token advances: after the step's token, up to max_output_tokens - 1
+  // more tokens the model serves without a forward (SlotModel::output_ready) are
+  // emitted in the same advance, each through the very run()/commit/emit of a
+  // separate advance (identical token stream, stops and cancel points); 1 = one
+  // token per advance (the protocol default).
+  std::size_t max_output_tokens{1};
 };
 
 struct JointCursorResult final {
@@ -324,6 +338,11 @@ struct SessionBackendInfo final {
   // The cursor service runs a yielded decode cursor one step ahead
   // (SessionEngine::run_ahead) before reading the next command.
   bool run_ahead_decode{};
+  // D3 (cursor stdio, schema 3 only): advertise "max_output_tokens": N (2..32) and
+  // accept it on every advance; the engine then emits up to N tokens per advance
+  // when the model already holds them (AdvanceBudget::max_output_tokens). 0: off
+  // (the capability object is byte-identical to before).
+  std::size_t max_output_tokens{};
   // Optional (cursor stdio): called right after a command's events are
   // written, before run-ahead and before the next command is read. A backend
   // runs work it deferred past the write here (e.g. the V4.1 replica's early

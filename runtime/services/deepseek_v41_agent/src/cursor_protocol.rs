@@ -7,6 +7,8 @@ pub const COMMAND_BYTES: usize = 16 << 20;
 pub const EVENT_BYTES: usize = 64 << 10;
 pub const EVENT_COUNT: usize = 8;
 pub const MAX_ADVANCE_TOKENS: usize = 32768;
+/// D3 multi-token advances: the largest `max_output_tokens` a backend may offer.
+pub const MAX_OUTPUT_TOKENS: usize = 32;
 
 #[derive(Debug)]
 pub enum CursorCommand {
@@ -51,6 +53,8 @@ pub struct CursorCapabilities {
     pub command_bytes: usize,
     pub event_bytes: usize,
     pub event_count: usize,
+    /// D3: tokens one advance may return (1 = the classic one token per advance).
+    pub max_output_tokens: usize,
     wire: serde_json::Value,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -77,6 +81,10 @@ struct WireCapabilities {
     event_count: usize,
     #[serde(default)]
     provenance: Option<TargetProvenance>,
+    /// D3 (schema 3 only): the backend serves up to this many tokens per advance;
+    /// its event bound is then EVENT_COUNT + max_output_tokens - 1.
+    #[serde(default)]
+    max_output_tokens: Option<usize>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -140,7 +148,14 @@ pub fn parse_ready(bytes: &[u8]) -> Result<CursorCapabilities, String> {
         || c.max_advance_tokens != MAX_ADVANCE_TOKENS
         || c.command_bytes != COMMAND_BYTES
         || c.event_bytes != EVENT_BYTES
-        || c.event_count != EVENT_COUNT
+        || match c.max_output_tokens {
+            None => c.event_count != EVENT_COUNT,
+            Some(n) => {
+                !(2..=MAX_OUTPUT_TOKENS).contains(&n)
+                    || joint_max_rows.is_some()
+                    || c.event_count != EVENT_COUNT + n - 1
+            }
+        }
     {
         return Err("cursor capabilities differ".into());
     }
@@ -170,6 +185,7 @@ pub fn parse_ready(bytes: &[u8]) -> Result<CursorCapabilities, String> {
         command_bytes: c.command_bytes,
         event_bytes: c.event_bytes,
         event_count: c.event_count,
+        max_output_tokens: c.max_output_tokens.unwrap_or(1),
         wire: original,
     })
 }
@@ -277,6 +293,8 @@ pub(crate) fn serialize_command(
             max_input_tokens: usize,
             #[serde(skip_serializing_if = "Option::is_none")]
             yield_before_draw: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            max_output_tokens: Option<usize>,
         },
         Cancel {
             schema_version: u32,
@@ -328,6 +346,9 @@ pub(crate) fn serialize_command(
                 max_input_tokens: *max_input_tokens,
                 yield_before_draw: (c.schema_version == 4)
                     .then_some(matches!(command, CursorCommand::Prepare { .. })),
+                // D3: every advance asks for the negotiated maximum; the backend
+                // emits more than one token only when it already holds them.
+                max_output_tokens: (c.max_output_tokens > 1).then_some(c.max_output_tokens),
             }
         }
         CursorCommand::Cancel { request_id } => Wire::Cancel {
@@ -603,6 +624,7 @@ pub(crate) struct BatchParser<'a> {
     prefilled: bool,
     progress: bool,
     token: bool,
+    tokens: usize,
     count: usize,
     observations: Vec<CursorObservation>,
     boundary: Option<CursorBoundary>,
@@ -625,6 +647,7 @@ impl<'a> BatchParser<'a> {
             prefilled,
             progress: false,
             token: false,
+            tokens: 0,
             count: 0,
             observations: Vec::with_capacity(EVENT_COUNT - 1),
             boundary: None,
@@ -747,12 +770,13 @@ impl<'a> BatchParser<'a> {
             Event::Token { token, .. } => {
                 if self.operation != Operation::Advance
                     || !self.prefilled
-                    || self.token
+                    || self.tokens >= self.caps.max_output_tokens
                     || token >= self.caps.info.vocab_size
                 {
                     return Err("cursor token order/value differs".into());
                 }
                 self.token = true;
+                self.tokens += 1;
                 self.observations.push(CursorObservation::Token(token));
             }
             Event::Yield {
@@ -1069,6 +1093,76 @@ mod tests {
             assert_eq!(serde_json::to_value(parsed.info.provenance.unwrap()).unwrap(), value);
         }
         for p in invalid() { let wire = wrap(&p); assert!(parse_ready(wire.as_bytes()).is_err(), "{wire}"); }
+    }
+    #[test]
+    fn multi_token_negotiation_and_batches() {
+        // Off: no field, the classic event bound, advances carry no field.
+        let caps = parse_ready(READY.as_bytes()).unwrap();
+        assert_eq!(caps.max_output_tokens, 1);
+        let advance = CursorCommand::Advance {
+            request_id: "r".into(),
+            max_input_tokens: 4,
+        };
+        let wire: serde_json::Value =
+            serde_json::from_slice(&serialize_command(&advance, 2, &caps).unwrap()).unwrap();
+        assert!(wire.get("max_output_tokens").is_none());
+        let mut ready: serde_json::Value = serde_json::from_str(READY).unwrap();
+        for n in [2usize, 4, 16, 32] {
+            ready["capabilities"]["max_output_tokens"] = n.into();
+            ready["capabilities"]["event_count"] = (EVENT_COUNT + n - 1).into();
+            let caps = parse_ready(&serde_json::to_vec(&ready).unwrap()).unwrap();
+            assert_eq!(caps.max_output_tokens, n);
+            assert_eq!(caps.event_count, EVENT_COUNT + n - 1);
+            // Exact capability echo includes the field.
+            let hello: serde_json::Value =
+                serde_json::from_slice(&serialize_hello(&caps).unwrap()).unwrap();
+            assert_eq!(hello["capabilities"], ready["capabilities"]);
+            let wire: serde_json::Value =
+                serde_json::from_slice(&serialize_command(&advance, 2, &caps).unwrap()).unwrap();
+            assert_eq!(wire["max_output_tokens"], serde_json::json!(n));
+            // A batch of n tokens parses; an n+1-th token fails closed.
+            let mut parser = BatchParser::new("r", 0, 2, Operation::Advance, true, &caps);
+            for t in 0..n {
+                assert!(!parser.push(event("token", &format!(",\"token\":{t}")).as_bytes()).unwrap());
+            }
+            assert!(parser.push(event("token", ",\"token\":7").as_bytes()).is_err());
+            let mut parser = BatchParser::new("r", 0, 2, Operation::Advance, true, &caps);
+            for t in 0..n {
+                parser.push(event("token", &format!(",\"token\":{t}")).as_bytes()).unwrap();
+            }
+            assert!(
+                parser
+                    .push(event("yield", ",\"position\":9,\"digest\":\"cbf29ce484222325\"").as_bytes())
+                    .unwrap()
+            );
+            let batch = parser.finish().unwrap();
+            assert_eq!(
+                batch.observations,
+                (0..n as u32).map(CursorObservation::Token).collect::<Vec<_>>()
+            );
+            // Begin still carries no tokens.
+            let mut parser = BatchParser::new("r", 0, 2, Operation::Begin, false, &caps);
+            assert!(parser.push(event("token", ",\"token\":7").as_bytes()).is_err());
+        }
+        // Out-of-range offers and a mismatched event bound fail closed.
+        for (n, count) in [(0usize, 8usize), (1, 8), (33, 40), (4, 8), (4, 12), (4, 10)] {
+            ready["capabilities"]["max_output_tokens"] = n.into();
+            ready["capabilities"]["event_count"] = count.into();
+            assert!(parse_ready(&serde_json::to_vec(&ready).unwrap()).is_err(), "{n} {count}");
+        }
+        ready["capabilities"]["max_output_tokens"] = serde_json::Value::Null;
+        ready["capabilities"]["event_count"] = 9.into();
+        assert!(parse_ready(&serde_json::to_vec(&ready).unwrap()).is_err());
+        // Not with the schema-4 joint cursor.
+        let mut joint = ready.clone();
+        joint["schema_version"] = 4.into();
+        joint["capabilities"]["cursor_protocol"] = 2.into();
+        joint["capabilities"]["joint_max_rows"] = 2.into();
+        joint["capabilities"]["joint_inputs_per_row"] = 1.into();
+        joint["capabilities"]["joint_event_count"] = 65.into();
+        joint["capabilities"]["max_output_tokens"] = 4.into();
+        joint["capabilities"]["event_count"] = 11.into();
+        assert!(parse_ready(&serde_json::to_vec(&joint).unwrap()).is_err());
     }
 
 }

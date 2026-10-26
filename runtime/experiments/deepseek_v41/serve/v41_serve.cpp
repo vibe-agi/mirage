@@ -2390,6 +2390,19 @@ tp2::ReplicaHooks replica_hooks(std::uint32_t rank, model::ModelSession& session
     const char* value = std::getenv("MIRAGE_V41_RUN_AHEAD");
     return value == nullptr || std::string_view(value) != "0";
   }();
+  // D3: MIRAGE_V41_CURSOR_MULTI_TOKENS=N (2..32; unset or 0 = off): the cursor service
+  // offers the frontend up to N tokens per advance (the accepted verify rows the
+  // replica already holds), saving one frontend turnaround per extra served token.
+  hooks.cursor_max_output_tokens = [] {
+    const char* value = std::getenv("MIRAGE_V41_CURSOR_MULTI_TOKENS");
+    const std::string_view text = value ? value : "";
+    if (text.empty() || text == "0") return std::size_t{0};
+    std::size_t n{};
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), n);
+    require(error == std::errc{} && end == text.data() + text.size() && n >= 2 && n <= 32,
+            "MIRAGE_V41_CURSOR_MULTI_TOKENS must be 0 or an integer in [2, 32]");
+    return n;
+  }();
   hooks.position = [&session] { return session.snapshot().position; };
   hooks.poisoned = [&session, &prefill] { return session.snapshot().poisoned || prefill.joint_failed(); };
   const std::uint64_t fail_at = rank != 0 ? test_fail_step() : 0;
