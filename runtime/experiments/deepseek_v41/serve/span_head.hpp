@@ -53,6 +53,12 @@ class SpanHeadStage final {
                 std::uint32_t world, CUstream stream, const void* head_bf16 = nullptr,
                 std::shared_ptr<const void> head_bf16_owner = {});
   [[nodiscard]] bool bf16_storage() const noexcept { return head_bf16_ != nullptr; }
+  // D2 exact sampled heads: true for the next run()s (a sampled verify): every row
+  // through the decode node's own call (one M = 1 FP32 cuBLAS GEMM per row), so the
+  // logits, and the sampled draws, are bit-identical to sequential decoding. The
+  // batched / BF16 heads are argmax-exact only (W1, V1): fine for greedy rows.
+  void set_exact(bool exact) noexcept { exact_ = exact; }
+  [[nodiscard]] bool exact() const noexcept { return exact_; }
   [[nodiscard]] const SpanHeadLayout& layout() const noexcept { return layout_; }
   ~SpanHeadStage();
   SpanHeadStage(const SpanHeadStage&) = delete;
@@ -82,6 +88,7 @@ class SpanHeadStage final {
   SpanHeadLayout layout_;
   CUstream stream_;
   CUdeviceptr final_fp32_{}, blas_workspace_{}, compare_{};
+  bool exact_{false};
   cublasHandle_t blas_{};
   CUdeviceptr final_{}, staging_{}, logits_{};
   std::uint32_t* pinned_{};

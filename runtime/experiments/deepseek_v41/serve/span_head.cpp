@@ -208,7 +208,7 @@ SpanHeadStage::Result SpanHeadStage::run(const void* hc, const float* pre, std::
   const CUdeviceptr own = staging_ + layout_.chunk_offset(rank_, rows) * sizeof(float);
   // D2: the gemvx twin takes 2..8 rows (decode_gemvx_v41.cu); spans of 9..16 rows
   // take the batched FP32 GEMM below (argmax-equal, W1) until a chunked twin exists.
-  if (layout_.world() == 4 && head_bf16_ != nullptr && batched_head() && rows > 1 && rows <= 8) {
+  if (layout_.world() == 4 && head_bf16_ != nullptr && batched_head() && !exact_ && rows > 1 && rows <= 8) {
     // V1: one read of the BF16 quarter for the w rows (BF16 final rows in, the
     // gemvx Tx 16 chain, FP32 accumulation of the same products as the FP32
     // GEMM): another summation order than the batched GEMM, same inputs.
@@ -249,7 +249,7 @@ SpanHeadStage::Result SpanHeadStage::run(const void* hc, const float* pre, std::
                           static_cast<int>(local_vocab), CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT),
              "LM head row failed");
     };
-    if (batched_head() && rows > 1) {
+    if (batched_head() && !exact_ && rows > 1) {
       // One FP32 GEMM over the w rows: the 662 MB quarter is read once (~2.8 ms)
       // instead of once per row. Same FP32 math; cuBLAS's M = w accumulation
       // order differs from the M = 1 call's, so verify-row logits can differ in

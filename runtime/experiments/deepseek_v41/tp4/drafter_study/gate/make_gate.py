@@ -51,7 +51,7 @@ def main():
         elif a.startswith("--restart"):
             continue
         elif a == "--serve-session":
-            a = "--resident-gate"
+            a = "--prefill-gate" if tag.startswith("bench") else "--resident-gate"
         elif a == old_deploy:
             a, seen_deploy = new_deploy, True
         a = a.replace(LIVE, REL)

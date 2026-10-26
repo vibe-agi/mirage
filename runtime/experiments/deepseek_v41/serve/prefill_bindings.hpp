@@ -174,6 +174,10 @@ class PrefillSession final {
   // computed exactly (min over the world ranks' valid rows). A verify span (rows >= 1 speculative) must be followed by
   // commit(accepted) (1 <= accepted <= usable_rows) before anything else.
   SpanResult span(std::span<const std::int64_t> tokens, bool verify);
+  // D2: the following span / joint_span heads are for sampled rows (true: the
+  // decode-order head unless MIRAGE_V41_SPAN_HEAD_EXACT_SAMPLED=0) or greedy only.
+  // Every rank passes the same value (the frames' sampling words).
+  void set_sampled_head(bool sampled);
   void commit(std::size_t accepted);
   // V4b (rank 0, MIRAGE_V41_ENGRAM_WARM): start the Engram row reads of a span
   // expected at `position` with (a superset of) `tokens`; a cache warm-up only

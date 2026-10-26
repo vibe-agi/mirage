@@ -1036,6 +1036,10 @@ class V41Model final : public JointModelPort {
   }
   // V3 span timing (/dev/shm/mirage-span-trace): PrefillSession::span brackets run_span.
   void span_timing_begin() { span_timing_.begin(stream_); }
+  // D2: the next span heads in the decode order (sampled verifies); no-op without a head.
+  void set_exact_head(bool exact) noexcept {
+    if (span_head_) span_head_->set_exact(exact);
+  }
   void span_timing_end(std::size_t rows) { span_timing_.end(rank_, rows); }
   [[nodiscard]] CUdeviceptr joint_journal(std::size_t index) const {
     check(index < joint_verify_banks_ && (index == 0 || index - 1 < joint_journals_.size()),
@@ -2611,6 +2615,23 @@ std::string PrefillSession::spec_fault() const {
 
 void PrefillSession::set_spec_fault_all(bool all) noexcept {
   impl_->driver.set_spec_fault(all ? SpecFault::all : SpecFault::row0, impl_->driver.spec_fault_cap());
+}
+
+// D2: MIRAGE_V41_SPAN_HEAD_EXACT_SAMPLED (unset or 1: sampled verifies use the
+// decode-order head, so sampled outputs are bit-identical to sequential decoding;
+// 0: the fast batched / BF16 head for every verify, argmax-exact only).
+bool exact_sampled_heads() {
+  static const bool on = [] {
+    const char* value = std::getenv("MIRAGE_V41_SPAN_HEAD_EXACT_SAMPLED");
+    const std::string_view text = value ? value : "";
+    check(text.empty() || text == "0" || text == "1", "MIRAGE_V41_SPAN_HEAD_EXACT_SAMPLED must be 0 or 1");
+    return text != "0";
+  }();
+  return on;
+}
+
+void PrefillSession::set_sampled_head(bool sampled) {
+  impl_->port.set_exact_head(sampled && exact_sampled_heads());
 }
 
 SpanResult PrefillSession::span(std::span<const std::int64_t> tokens, bool verify) {

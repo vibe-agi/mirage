@@ -2461,7 +2461,9 @@ tp2::ReplicaHooks replica_hooks(std::uint32_t rank, model::ModelSession& session
                                                                     const std::optional<tp2::SamplingWords>& words) {
     try {
       const auto p0 = session.snapshot().position;
+      prefill.set_sampled_head(words.has_value());  // D2: exact head for sampled rows
       const auto result = prefill.span(inputs, true);
+      prefill.set_sampled_head(false);
       const auto settings = words ? v4s::decode_sampling(words->data()) : v4s::SamplingSettings{};
       std::vector<std::int64_t> drawn;
       drawn.reserve(result.usable_rows);
@@ -2536,7 +2538,12 @@ tp2::ReplicaHooks replica_hooks(std::uint32_t rank, model::ModelSession& session
           std::copy(bank.inputs.begin(), bank.inputs.end(), tokens.begin() + static_cast<std::ptrdiff_t>(total));
           total += bank.inputs.size();
         }
+        // D2: any sampled bank -> the decode-order head for the joint span's rows.
+        bool sampled = false;
+        for (const auto& bank : banks) sampled = sampled || bank.sampling.has_value();
+        prefill.set_sampled_head(sampled);
         const auto result = prefill.joint_span({spans.data(), banks.size()}, {tokens.data(), total});
+        prefill.set_sampled_head(false);
         const auto& head = result.head;
         require(head.usable_rows == total && head.logits.count == total * vocab &&
                     head.row_stride_bytes == vocab * sizeof(float),
