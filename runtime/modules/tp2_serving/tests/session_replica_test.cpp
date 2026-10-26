@@ -1409,7 +1409,7 @@ struct CopyMode {
 // D2: the hooks and drafter of one rank at 16-row spans (the resident frame's
 // committed bound, max_run_tokens, must cover the span).
 void widen(tp2::ReplicaHooks& hooks, MockDrafter& drafter, CopyStates& states, std::size_t verify_rows) {
-  hooks.max_verify_rows = verify_rows;
+  if (hooks.verify) hooks.max_verify_rows = verify_rows;  // a plain (non-speculative) run keeps its cap off
   hooks.max_run_tokens = std::max<std::size_t>(hooks.max_run_tokens, tp2::resident_protocol::max_verify_rows);
   drafter.count = tp2::resident_protocol::max_verify_rows - 1;
   states.period = 39;
