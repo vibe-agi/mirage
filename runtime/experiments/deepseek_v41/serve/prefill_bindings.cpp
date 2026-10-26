@@ -876,6 +876,7 @@ class V41Model final : public JointModelPort {
            "joint verify token-cache upload failed");
       }
       if (service_ == nullptr) continue;  // ranks other than 0 add +0 to the rows
+      warm_.valid = false;
       // Rank 0: the bank's Engram rows of both tables into the joint staging
       // ([table][total weights | total scales]); the service holds one
       // mutable sequence, so both tables are copied and released before the
@@ -1044,13 +1045,31 @@ class V41Model final : public JointModelPort {
       span_timing_.mark(SpanTiming::prefetch);
       return;
     }
-    std::string reason;
-    const std::span<const std::int32_t> ids(tokens32_.data(), tokens.size());
-    const bool ok = token_cache_ != nullptr
-                        ? service_->submit_compressed(position, std::span<const std::int64_t>(context).first(look_back),
-                                                      ids, &reason)
-                        : service_->submit(position, {}, ids, &reason);
-    check(ok, "Engram submit failed: " + reason);
+    // V4b: a warm-up (engram_warm) that planned this very span (the same
+    // position, look-back and token prefix: the same hashes, the same rows)
+    // stays in place, so the rows are read or in flight and the fill needs no
+    // restart of the service's sequence (a submit at a position below the
+    // sequence's end restarts it: unpin, re-plan, and the fill waits for the
+    // planner). Anything else submits as before.
+    const bool warmed = warm_.valid && warm_.position == position && warm_.look_back == look_back &&
+                        std::equal(context.begin(), context.begin() + static_cast<std::ptrdiff_t>(look_back),
+                                   warm_.context.begin()) &&
+                        tokens.size() <= warm_.tokens.size() &&
+                        std::equal(tokens.begin(), tokens.end(), warm_.tokens.begin());
+    warm_.valid = false;
+    if (warmed) {
+      ++warm_.hits;
+    } else {
+      std::string reason;
+      const std::span<const std::int32_t> ids(tokens32_.data(), tokens.size());
+      const bool ok = token_cache_ != nullptr
+                          ? service_->submit_compressed(position, std::span<const std::int64_t>(context).first(look_back),
+                                                        ids, &reason)
+                          : service_->submit(position, {}, ids, &reason);
+      check(ok, "Engram submit failed: " + reason);
+      ++warm_.submits;
+    }
+    warm_.report();
     span_timing_.mark(SpanTiming::prefetch);
   }
 
@@ -1060,6 +1079,7 @@ class V41Model final : public JointModelPort {
   // own engram_prefetch then restarts the sequence at its position and finds
   // the rows ready or in flight (cache hits); its results never depend on this.
   void engram_warm(std::uint64_t position, std::span<const std::int64_t> tokens) {
+    warm_.valid = false;
     if (service_ == nullptr || tokens.empty() || tokens.size() > tokens32_.size() ||
         position + tokens.size() > config_.max_positions)
       return;
@@ -1086,6 +1106,12 @@ class V41Model final : public JointModelPort {
                                                       ids, &reason)
                         : service_->submit(position, {}, ids, &reason);
     check(ok, "Engram warm submit failed: " + reason);
+    warm_.valid = true;
+    warm_.position = position;
+    warm_.look_back = look_back;
+    warm_.context = context;
+    warm_.tokens.assign(tokens.begin(), tokens.end());
+    ++warm_.warms;
   }
 
   void begin_chunk(RowInterval rows) override {
@@ -1805,6 +1831,22 @@ class V41Model final : public JointModelPort {
   std::shared_ptr<native::EngramRowService> service_;
   SpanTiming span_timing_;
   std::uint64_t engram_rows_at_{}, engram_staging_at_{}, engram_workspace_at_{}, engram_workspace_bytes_{};
+  // V4b: the last Engram warm-up (engram_warm) and whether a span may ride on
+  // it (engram_prefetch); counters printed every 256 spans / prefills.
+  struct Warm final {
+    bool valid{};
+    std::uint64_t position{};
+    std::size_t look_back{};
+    std::array<std::int64_t, 3> context{};
+    std::vector<std::int64_t> tokens;
+    std::uint64_t warms{}, hits{}, submits{};
+    void report() const {
+      if (warms == 0 || (hits + submits) % 256 != 0) return;
+      std::fprintf(stderr, "[v41-engram-warm] warms=%llu span_hits=%llu span_submits=%llu\n",
+                   static_cast<unsigned long long>(warms), static_cast<unsigned long long>(hits),
+                   static_cast<unsigned long long>(submits));
+    }
+  } warm_;
   // Small-span mode.
   std::array<CUevent, layer_count> fences_{};
   CUevent engram_staged_{};
