@@ -111,7 +111,9 @@ class DraftModules:
             count += 1
             require(tuple(value.shape) == tuple(param.shape), f"{name} shape differs")
             if param.dtype == torch.float4_e2m1fn_x2:
-                value = value.view(torch.float4_e2m1fn_x2)
+                # Raw bytes: torch 2.9 (NGC 25.09) has no copy kernel for float4_e2m1fn_x2.
+                param.data.view(torch.uint8).copy_(value.view(torch.uint8).to(param.device))
+                continue
             param.data.copy_(value.to(param.device).to(param.dtype))
         return count
 
