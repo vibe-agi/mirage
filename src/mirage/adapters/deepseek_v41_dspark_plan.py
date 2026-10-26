@@ -414,12 +414,14 @@ def kernel_contracts(geo: dspark.DsparkGeometry, rank: int, head_numerics: str =
         contracts[LM_HEAD_FP8_KERNEL] = {
             "inputs": [("activation.head.input", "bf16", [B, d])],
             "outputs": [("activation.logits", "fp32", [B, geo.vocab])],
-            "resident_operands": [(f"resident.head.weight{r}", "fp8_e4m3", [vocab_part, d]),
+            "resident_operands": [(f"resident.head.weight{r}", "bf16", [vocab_part, d]),
+                                  (f"resident.head.fp8{r}", "fp8_e4m3", [vocab_part, d]),
                                   (f"resident.head.scale{r}", "uint8",
                                    [vocab_part // _FP8_BLOCK, d // _FP8_BLOCK])],
             "collectives": [],
             "semantics": (
-                "D4 (H8): logits[i, 32,320 r + v] = sum_j float(x_i[j]) * float(E4M3 W[v][j]) * "
+                "D4 (H8): operand 0 is the BF16 quarter the target's decode/span heads read (held, not "
+                "read here). logits[i, 32,320 r + v] = sum_j float(x_i[j]) * float(E4M3 W[v][j]) * "
                 "2^(S[v / 32][j / 32] - 127) in FP32 for the B block rows and this rank's vocab rows "
                 "v < 32,320, the weights being the checkpoint's BF16 rows quantized per 32 x 32 block "
                 "(deepseek_v41_dspark_head_fp8: power-of-two scales, E4M3 round-to-nearest-even); one "
@@ -637,8 +639,12 @@ def compile_deepseek_v41_dspark_rank_plan(
     node("draft_norm", HEAD_NORM_KERNEL, [hidden, pre_mix], [head_input],
          operands_=[stage_ref(geo.stages - 1, "norm.weight")])
     logits = buffer("activation.logits", "fp32", (B, geo.vocab))
-    if head_numerics == "fp8":  # D4 (H8): the FP8 values and their UE8M0 scales
-        head_views = [f"resident.head.weight.rank{rank}", f"resident.head.scale.rank{rank}"]
+    if head_numerics == "fp8":
+        # D4 (H8): the BF16 quarter first (the target's shared head reads it; the drafter runtime
+        # holds it as this node's operand, the kernel does not read it), then the FP8 values and
+        # their UE8M0 scales the drafter's head reads.
+        head_views = [f"resident.head.weight.rank{rank}", f"resident.head.fp8.rank{rank}",
+                      f"resident.head.scale.rank{rank}"]
         _require(all(any(o.get("view_id") == v for o in operands) for v in head_views),
                  "FP8 head views are missing")
     else:

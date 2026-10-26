@@ -232,9 +232,10 @@ def shared_specs(geo: DsparkGeometry) -> tuple[DsparkTensor, ...]:
     )
 
 
-# D4 (H8): how the drafter stores its own head quarter. "bf16": the checkpoint's BF16 rows (M12);
-# "fp8": the same rows as E4M3 values + one UE8M0 scale per 32 x 32 block
-# (deepseek_v41_dspark_head_fp8; two views per rank). Drafts are not bit-gated.
+# D4 (H8): how the drafter's own head reads its vocab quarter. "bf16": the checkpoint's BF16 rows
+# (M12); "fp8": the same rows as E4M3 values + one UE8M0 scale per 32 x 32 block
+# (deepseek_v41_dspark_head_fp8; two more views per rank). The BF16 quarter stays in both: the
+# target's decode and span heads read it (D2 shared head). Drafts are not bit-gated.
 HEAD_NUMERICS = ("bf16", "fp8")
 
 
@@ -472,8 +473,9 @@ def rank_bytes(inv: DsparkInventory, world: int = 4) -> list[dict]:
         shards = {shard.name: shard for shard in rank_layout(inv, world, rank)}
         for tensor in inv.owned:
             size = shards[tensor.name].bytes
-            if tensor.component == "target_head":  # the drafter's own head quarter (M12 / D4)
-                size = head_quarter_bytes(inv.geometry, world, inv.head_numerics)
+            if tensor.component == "target_head" and inv.head_numerics == "fp8":
+                # D4 (H8): the BF16 quarter (the target's shared head reads it) + the drafter's FP8 copy
+                size += head_quarter_bytes(inv.geometry, world, "fp8")
             by[tensor.component] = by.get(tensor.component, 0) + size
         out.append({"rank": rank, "bytes": sum(by.values()), "by_component": by})
     return out

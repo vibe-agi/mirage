@@ -600,7 +600,7 @@ std::int32_t launch_dspark_lm_head_fp8(ResidentInstance& instance, const Residen
   auto* logits = static_cast<float*>(request.outputs[0]) +
                  static_cast<std::size_t>(instance.rank) * static_cast<std::size_t>(dspark_vocab_part);
   return mirage_v41_lm_head_fp8_rows(request.inputs[0], static_cast<long long>(hidden),
-                                     request.resident_operands[0], request.resident_operands[1], logits,
+                                     request.resident_operands[1], request.resident_operands[2], logits,
                                      static_cast<long long>(dspark_vocab), static_cast<int>(dspark_vocab_part),
                                      static_cast<int>(dspark_block), static_cast<int>(hidden),
                                      reinterpret_cast<cudaStream_t>(stream)) == cudaSuccess

@@ -1,11 +1,12 @@
 """D4 (H8): a drafter inventory with head_numerics "fp8" (the FP8 head quarter).
 
-The package's last two views are the head quarter's E4M3 values and UE8M0 32 x 32 scales (cut
-from the same BF16 rows by deepseek_v41_dspark_head_fp8), the rank bytes and the draft-step
-cost follow, the Plan's lm_head node runs deepseek_v41.dspark_lm_head.tp4_local_fp8.v1 on those
-two views (its kernel contract names them exactly), and the drafter reserve shrinks by the
-head's saving, so the FP8 drafter fits the M12 reserve pinned in the TP4 profile. The BF16
-default is unchanged (test_deepseek_v41_dspark_plan.py).
+The package keeps every M12 view, the BF16 head quarter included (the target's decode and span
+heads read it: D2 shared head), and appends the head quarter's E4M3 values and UE8M0 32 x 32
+scales (cut from the same BF16 rows by deepseek_v41_dspark_head_fp8). The rank bytes grow by
+that copy, the drafter's draft-step reads shrink, the Plan's lm_head node runs
+deepseek_v41.dspark_lm_head.tp4_local_fp8.v1 on the two FP8 views (its kernel contract names
+them exactly) and the drafter reserve grows by the copy. The BF16 default is unchanged
+(test_deepseek_v41_dspark_plan.py).
 """
 from __future__ import annotations
 
@@ -54,17 +55,18 @@ def _compile(inv, rank):
 def test_views_bytes_and_cost(inventories, rank):
     bf16, fp8 = inventories
     a, b = dp.resident_views(bf16, rank), dp.resident_views(fp8, rank)
-    assert a[:-1] == b[:-2]                                   # the pack up to the head is unchanged
+    assert a == b[:-2]                       # every M12 view, the BF16 head quarter included
     values, scales = b[-2:]
     assert (values.view_id, values.dtype, values.shape, values.transform) == (
-        f"resident.head.weight.rank{rank}", "fp8_e4m3", (PART, HIDDEN), f"tp4-rank{rank}-rows-fp8-e4m3-32x32")
+        f"resident.head.fp8.rank{rank}", "fp8_e4m3", (PART, HIDDEN), f"tp4-rank{rank}-rows-fp8-e4m3-32x32")
     assert (scales.view_id, scales.dtype, scales.shape, scales.transform) == (
         f"resident.head.scale.rank{rank}", "uint8", (PART // 32, HIDDEN // 32), f"tp4-rank{rank}-rows-ue8m0-32x32")
     assert values.name == scales.name == "head.weight"
     assert values.bytes + scales.bytes == FP8_HEAD == d.head_quarter_bytes(fp8.geometry, 4, "fp8")
     rb, rf = d.rank_bytes(bf16)[rank], d.rank_bytes(fp8)[rank]
-    assert rb["by_component"]["target_head"] == PART * HIDDEN * 2 and rf["by_component"]["target_head"] == FP8_HEAD
-    assert rb["bytes"] - rf["bytes"] == PART * HIDDEN * 2 - FP8_HEAD
+    assert rb["by_component"]["target_head"] == PART * HIDDEN * 2
+    assert rf["by_component"]["target_head"] == PART * HIDDEN * 2 + FP8_HEAD
+    assert rf["bytes"] - rb["bytes"] == FP8_HEAD
     cb, cf = d.draft_step_cost(bf16, 4, rank), d.draft_step_cost(fp8, 4, rank)
     assert cb["bytes_read"]["target_head"] - cf["bytes_read"]["target_head"] == PART * HIDDEN * 2 - FP8_HEAD
 
@@ -77,7 +79,11 @@ def test_plan_runs_the_fp8_head_on_its_two_views(inventories, rank):
     assert validation.node_count == validate_model_plan(base).node_count
     head = {n["node_id"]: n for n in plan["nodes"]}["lm_head"]
     assert head["kernel_id"] == pl.LM_HEAD_FP8_KERNEL == "deepseek_v41.dspark_lm_head.tp4_local_fp8.v1"
-    assert head["resident_views"] == [f"resident.head.weight.rank{rank}", f"resident.head.scale.rank{rank}"]
+    # The BF16 quarter the target's shared head exports rides first (held, not read by the kernel).
+    assert head["resident_views"] == [f"resident.head.weight.rank{rank}", f"resident.head.fp8.rank{rank}",
+                                      f"resident.head.scale.rank{rank}"]
+    base_head = {n["node_id"]: n for n in base["nodes"]}["lm_head"]
+    assert base_head["resident_views"][0] == head["resident_views"][0]   # the same BF16 view id
     assert head["workspace_bytes"] == 0
     stub = dp.plan_stub(fp8, rank, identity=IDENTITY, tokenizer_sha256=TOKENIZER)
     assert plan["resident_operands"][:len(stub["resident_operands"])] == stub["resident_operands"]
@@ -96,14 +102,14 @@ def test_plan_runs_the_fp8_head_on_its_two_views(inventories, rank):
 
 
 @pytest.mark.parametrize("rank", range(4))
-def test_reserve_fits_the_m12_pin(inventories, rank):
+def test_reserve_grows_by_the_fp8_copy(inventories, rank):
     from mirage.adapters.deepseek_v41_tp_profile import RESIDENT_STATES, TP4_DSPARK_RESERVE_BYTES
     bf16, fp8 = inventories
     a = pl.deepseek_v41_dspark_reserve_bytes(_compile(bf16, rank), bf16, rank, resident_states=RESIDENT_STATES)
     b = pl.deepseek_v41_dspark_reserve_bytes(_compile(fp8, rank), fp8, rank, resident_states=RESIDENT_STATES)
-    saved = a["resident_device_image"] - b["resident_device_image"]
-    assert abs(saved - (PART * HIDDEN * 2 - FP8_HEAD)) < 2 * 1024**2
-    assert b["total"] < a["total"] == TP4_DSPARK_RESERVE_BYTES   # the FP8 drafter fits the M12 reserve
+    grown = b["resident_device_image"] - a["resident_device_image"]
+    assert abs(grown - FP8_HEAD) < 2 * 1024**2
+    assert b["total"] - a["total"] == grown and a["total"] == TP4_DSPARK_RESERVE_BYTES
     with pytest.raises(MirageError):                             # a BF16 Plan against the FP8 package
         pl.deepseek_v41_dspark_reserve_bytes(_compile(bf16, rank), fp8, rank, resident_states=RESIDENT_STATES)
 

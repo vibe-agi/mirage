@@ -64,16 +64,22 @@ plan = json.loads((stage / "dspark" / "model" / "plan.json").read_bytes())
 head = sys.argv[5]
 inv = dataclasses.replace(d.load_inventory(source), head_numerics=head)
 terms = deepseek_v41_dspark_reserve_bytes(plan, inv, rank, resident_states=states)
-# BF16 (M12): the Plan derives the pinned reserve exactly. FP8 (D4 H8): a smaller drafter inside
-# the same pinned reserve (no target re-bind); the ceiling stays the pin.
-assert (terms["total"] == TP4_DSPARK_RESERVE_BYTES if head == "bf16" else
-        terms["total"] < TP4_DSPARK_RESERVE_BYTES), (head, terms["total"], TP4_DSPARK_RESERVE_BYTES)
+# BF16 (M12): the Plan derives the pinned reserve exactly. FP8 (D4 H8): the FP8 copy next to the
+# BF16 quarter (the target's shared head reads that) makes the drafter larger by at most the copy;
+# its ceiling is its own derived reserve (the TP4 profile's pinned term understates it by the copy;
+# the serve's Rule H floor after activation is enforced).
+if head == "bf16":
+    assert terms["total"] == TP4_DSPARK_RESERVE_BYTES, (head, terms["total"], TP4_DSPARK_RESERVE_BYTES)
+else:
+    copy = 32320 * 5120 + 1010 * 160
+    assert 0 < terms["total"] - TP4_DSPARK_RESERVE_BYTES <= copy + 2 * 1024**2, (head, terms["total"])
+ceiling = TP4_DSPARK_RESERVE_BYTES if head == "bf16" else terms["total"]
 # The drafter ModelRuntime's bank ceiling (ConversationStateConfig::max_reserved_bytes =
 # MIRAGE_V41_DSPARK_BANK_BYTES): the runtime_state_bank term; the Activation's
 # cuda_uma_ceiling_bytes (--ceiling): the whole M5 reserve, the loader's known-allocation
 # bound (image + pool + bank + store scratch must fit it: fail closed if the drafter outgrows M5).
 print(json.dumps({"tp_rank": rank, "resident_states": states, "head_numerics": head, "terms": terms,
-                  "bank_bytes": terms["runtime_state_bank"], "ceiling_bytes": TP4_DSPARK_RESERVE_BYTES,
+                  "bank_bytes": terms["runtime_state_bank"], "ceiling_bytes": ceiling,
                   "plan_sha256": hashlib.sha256((stage / "dspark" / "model" / "plan.json").read_bytes()).hexdigest()},
                  indent=2, sort_keys=True))
 PY

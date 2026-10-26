@@ -63,12 +63,13 @@ bool dspark_glue(DsparkKind kind) noexcept {
 // The number of this rank's split views per node kind (create_resident's rank_views):
 // attention 7 (the target's TP4 shards), embedding 1 (the vocab quarter), main_proj 2
 // (output rows + their scales), markov 1 (the head's vocab quarter), lm_head 1 (M12: the
-// drafter's BF16 vocab quarter), lm_head_fp8 2 (D4: its FP8 values + UE8M0 scales); the rest
-// replicated.
+// drafter's BF16 vocab quarter), lm_head_fp8 3 (D4: that BF16 quarter, held for the target's
+// shared head, + the FP8 values and UE8M0 scales the drafter's head reads); the rest replicated.
 std::size_t dspark_split_views(DsparkKind kind) noexcept {
   switch (kind) {
     case DsparkKind::attention: return 7;
-    case DsparkKind::main_proj: case DsparkKind::lm_head_fp8: return 2;
+    case DsparkKind::main_proj: return 2;
+    case DsparkKind::lm_head_fp8: return 3;
     case DsparkKind::embedding: case DsparkKind::markov: case DsparkKind::lm_head: return 1;
     default: return 0;
   }
@@ -218,13 +219,16 @@ bool validate_dspark_glue(const ResidentNodeDescriptorV1* node, DsparkKind kind,
         return reject(reason, "DeepSeek dspark lm_head contract differs");
       break;
     case DsparkKind::lm_head_fp8:
-      // D4 (H8): the same rows and logits, the drafter's FP8 vocab quarter: E4M3 [32320, 5120]
-      // and UE8M0 32 x 32 block scales [1010, 160].
-      if (!same(node->operation_id, "lm_head") || !counts(1, 1, 2, dspark_lm_head_fp8_workspace) ||
+      // D4 (H8): the same rows and logits from the drafter's FP8 vocab quarter: op[1] E4M3
+      // [32320, 5120], op[2] UE8M0 32 x 32 block scales [1010, 160]. op[0] is the BF16 quarter
+      // [32320, 5120] the target's decode/span heads read (D2 shared head): the drafter runtime
+      // holds it as this node's operand and exports it; this kernel never reads it.
+      if (!same(node->operation_id, "lm_head") || !counts(1, 1, 3, dspark_lm_head_fp8_workspace) ||
           !matrix(in[0], ScalarType::bf16, sz(rows * h * 2), rows, h) ||
           !matrix(out[0], ScalarType::fp32, sz(rows * dspark_vocab * 4), rows, dspark_vocab) ||
-          !matrix(op[0], ScalarType::fp8_e4m3, sz(dspark_vocab_part * h), dspark_vocab_part, h) ||
-          !matrix(op[1], ScalarType::uint8, sz(dspark_vocab_part / 32 * (h / 32)), dspark_vocab_part / 32, h / 32))
+          !matrix(op[0], ScalarType::bf16, sz(dspark_vocab_part * h * 2), dspark_vocab_part, h) ||
+          !matrix(op[1], ScalarType::fp8_e4m3, sz(dspark_vocab_part * h), dspark_vocab_part, h) ||
+          !matrix(op[2], ScalarType::uint8, sz(dspark_vocab_part / 32 * (h / 32)), dspark_vocab_part / 32, h / 32))
         return reject(reason, "DeepSeek dspark lm_head_fp8 contract differs");
       break;
     case DsparkKind::confidence: {

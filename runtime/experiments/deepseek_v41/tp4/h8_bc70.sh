@@ -5,15 +5,18 @@
 #
 #   h8_bc70.sh dspark RANK...   per rank: build_package.py --phase tp4-dspark --dspark-head-numerics fp8
 #                               into $PKG/rank$r/model/dspark, checked against the live M12 package
-#                               (every view before the head is the M12 view byte for byte, the Expert
-#                               index is the same file, the BF16 head view became the FP8 values +
-#                               UE8M0 scales views), then HEAD_NUMERICS=fp8 m9a_dspark_adopt_bc70.sh
-#                               (compiles the H8 Plan; its derived reserve must fit the M12 pin) and
+#                               (every M12 view byte for byte, the BF16 head quarter included: the
+#                               target's shared head reads it; the Expert index is the same file; the
+#                               FP8 values + UE8M0 scales views appended), then HEAD_NUMERICS=fp8
+#                               m9a_dspark_adopt_bc70.sh (compiles the H8 Plan; ceiling = its derived
+#                               reserve, M12 + the FP8 copy) and
 #                               the per-rank ship tar $SHIP/rank$r-dspark-h8.tar (+ .sha256, manifest).
 #   h8_bc70.sh src              $SHIP/h8-src.tgz: the Python + scripts the hosts run (bind).
 #
-# The target stages are NOT re-bound: the H8 drafter is ~164 MB smaller and binds with the same
-# ceiling (TP4_DSPARK_RESERVE_BYTES) and bank bytes (44,686,450) as M12. Never touches
+# The target stages are NOT re-bound: the H8 drafter is ~166 MB LARGER than M12 (the FP8 copy next
+# to the BF16 quarter) and binds with its own derived ceiling; the TP4 profile's pinned drafter
+# reserve term (M12) understates it by that much, and the Rule H floor (16 GiB MemAvailable after
+# activation, enforced) is the guard. Bank bytes are unchanged (44,686,450). Never touches
 # /home/null/tp4-dspark*, /home/null/tp4-deploy, /home/null/mirage-tp4 or the service.
 set -euo pipefail
 
@@ -70,17 +73,17 @@ import json, sys
 old, new, r = json.load(open(sys.argv[1])), json.load(open(sys.argv[2])), int(sys.argv[3])
 keys = ("view_id", "offset", "length", "dtype", "shape", "sha256")
 o, n = [{k: v[k] for k in keys} for v in old["views"]], [{k: v[k] for k in keys} for v in new["views"]]
-assert n[:-2] == o[:-1], "views before the head moved"
+assert n[:-2] == o, "the M12 views moved (the BF16 head quarter included: the target head reads it)"
 assert (o[-1]["view_id"], o[-1]["dtype"]) == (f"resident.head.weight.rank{r}", "bf16"), o[-1]
 values, scales = new["views"][-2:]
 assert (values["view_id"], values["dtype"], values["shape"], values["length"]) == (
-    f"resident.head.weight.rank{r}", "fp8_e4m3", [32320, 5120], 165_478_400), values
+    f"resident.head.fp8.rank{r}", "fp8_e4m3", [32320, 5120], 165_478_400), values
 assert (scales["view_id"], scales["dtype"], scales["shape"], scales["length"]) == (
     f"resident.head.scale.rank{r}", "uint8", [1010, 160], 161_600), scales
-assert values["offset"] == old["views"][-1]["offset"]
+assert values["offset"] == old["pack_bytes"], "the FP8 views follow the M12 pack"
 src = old["views"][-1]["sources"][0]
 assert all(v["sources"][0]["sha256"] == src["sha256"] for v in (values, scales)), "head source differs from M12's"
-print(f"rank {r}: head {o[-1]['length']} B BF16 -> {values['length'] + scales['length']} B FP8; "
+print(f"rank {r}: BF16 head {o[-1]['length']} B kept + FP8 {values['length'] + scales['length']} B; "
       f"pack {old['pack_bytes']} -> {new['pack_bytes']}; values {values['sha256'][:16]}… scales {scales['sha256'][:16]}…",
       file=sys.stderr)
 PY

@@ -218,22 +218,6 @@ def resident_views(inv: dspark.DsparkInventory, rank: int, world: int = WORLD,
                  f"resident placement differs: {tensor.name} {shard.placement}")
         dtype = _SOURCE_DTYPES.get(tensor.dtype)
         _require(dtype is not None, f"resident dtype differs: {tensor.name} {tensor.dtype}")
-        if tensor.component == "target_head" and inv.head_numerics == "fp8":
-            # D4 (H8): the head quarter's rows as E4M3 values and UE8M0 32 x 32 block scales
-            # (deepseek_v41_dspark_head_fp8), two views cut from the same BF16 rows.
-            _require(shard.placement == "rows" and tensor.dtype == "BF16", "FP8 head source differs")
-            rows, cols = shard.shape
-            base = f"resident.{tensor.name}.rank{rank}"
-            views.append(ResidentView(base, tensor.name, tensor.stage, tensor.component,
-                                      f"tp{world}-rank{rank}-rows-{HEAD_FP8_VALUES}", "fp8_e4m3", 1,
-                                      (rows, cols), tensor.shape))
-            views.append(ResidentView(f"resident.head.scale.rank{rank}", tensor.name, tensor.stage,
-                                      tensor.component, f"tp{world}-rank{rank}-rows-{HEAD_FP8_SCALES}",
-                                      "uint8", 1, (rows // dspark.FP8_BLOCK, cols // dspark.FP8_BLOCK),
-                                      tensor.shape))
-            _require(views[-1].bytes + views[-2].bytes ==
-                     dspark.head_quarter_bytes(inv.geometry, world, "fp8"), "FP8 head view bytes differ")
-            continue
         if shard.placement == "replicated":
             view_id, transform = "resident." + tensor.name, "identity"
         else:
@@ -243,6 +227,22 @@ def resident_views(inv: dspark.DsparkInventory, rank: int, world: int = WORLD,
                                   dtype, dspark.ELEMENT_BYTES[tensor.dtype], shard.shape,
                                   tensor.shape))
         _require(views[-1].bytes == shard.bytes, f"view bytes differ: {tensor.name}")
+        if tensor.component == "target_head" and inv.head_numerics == "fp8":
+            # D4 (H8): the BF16 quarter above stays (the target's decode and span heads read it:
+            # D2 shared head, V1), and the drafter's own head gets the same rows as E4M3 values
+            # and UE8M0 32 x 32 block scales (deepseek_v41_dspark_head_fp8), appended after it so
+            # the pack up to them is the M12 pack byte for byte.
+            _require(shard.placement == "rows" and tensor.dtype == "BF16", "FP8 head source differs")
+            rows, cols = shard.shape
+            views.append(ResidentView(f"resident.head.fp8.rank{rank}", tensor.name, tensor.stage,
+                                      tensor.component, f"tp{world}-rank{rank}-rows-{HEAD_FP8_VALUES}",
+                                      "fp8_e4m3", 1, (rows, cols), tensor.shape))
+            views.append(ResidentView(f"resident.head.scale.rank{rank}", tensor.name, tensor.stage,
+                                      tensor.component, f"tp{world}-rank{rank}-rows-{HEAD_FP8_SCALES}",
+                                      "uint8", 1, (rows // dspark.FP8_BLOCK, cols // dspark.FP8_BLOCK),
+                                      tensor.shape))
+            _require(views[-1].bytes + views[-2].bytes ==
+                     dspark.head_quarter_bytes(inv.geometry, world, "fp8"), "FP8 head view bytes differ")
     return tuple(views)
 
 

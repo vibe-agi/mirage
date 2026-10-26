@@ -1391,7 +1391,8 @@ void head_fp8_test() {
     n.kernel = MIRAGE_V41_DSPARK_LM_HEAD_FP8_KERNEL_ID;
     n.inputs = {tensor("activation.head.input", ScalarType::bf16, {kBlock, kHidden})};
     n.outputs = {tensor("activation.logits", ScalarType::fp32, {kBlock, kVocab})};
-    n.operands = {operand("resident.head.weight.rank2", weight, {kPart, kHidden})};
+    n.operands = {operand("resident.head.weight.rank2", ScalarType::bf16, {kPart, kHidden}),
+                  operand("resident.head.fp8.rank2", weight, {kPart, kHidden})};
     if (two) n.operands.push_back(operand("resident.head.scale.rank2", scale, {scale_rows, kHidden / 32}));
     n.finish(workspace);
   };
@@ -1408,7 +1409,7 @@ void head_fp8_test() {
     make(workspace, ScalarType::fp8_e4m3, ScalarType::uint8, kPart / 32, 256, "lm_head", true);
     make(renamed, ScalarType::fp8_e4m3, ScalarType::uint8, kPart / 32, 0, "head", true);
     make(one, ScalarType::fp8_e4m3, ScalarType::uint8, kPart / 32, 0, "lm_head", false);
-    expect(!plugin.validate(&bf16.descriptor, &reason), "FP8 head rejects a BF16 quarter");
+    expect(!plugin.validate(&bf16.descriptor, &reason), "FP8 head rejects a BF16 quarter as its values");
     expect(!plugin.validate(&scales.descriptor, &reason), "FP8 head rejects FP32 scales");
     expect(!plugin.validate(&rows.descriptor, &reason), "FP8 head rejects a scale shape");
     expect(!plugin.validate(&workspace.descriptor, &reason), "FP8 head rejects a workspace");
@@ -1436,6 +1437,8 @@ void head_fp8_test() {
   }
   for (auto& b : scale) b = static_cast<std::uint8_t>(110 + next() % 21);
   Device<std::uint8_t> d_weight(weight.size()), d_scale(scale.size());
+  Device<std::uint16_t> d_held(static_cast<std::size_t>(kPart) * kHidden);  // the target's BF16 quarter
+  check(cudaMemset(d_held.ptr, 0xff, d_held.count * 2), "held quarter (NaN bits: must not be read)");
   d_weight.upload(weight);
   d_scale.upload(scale);
   Device<std::uint16_t> d_input(static_cast<std::size_t>(kBlock) * kHidden);
@@ -1453,7 +1456,7 @@ void head_fp8_test() {
   launch.descriptor = &n.descriptor;
   const void* inputs[] = {d_input.ptr};
   void* outputs[] = {d_logits.ptr};
-  const void* operands[] = {d_weight.ptr, d_scale.ptr};
+  const void* operands[] = {d_held.ptr, d_weight.ptr, d_scale.ptr};
   launch.inputs = inputs;
   launch.outputs = outputs;
   launch.resident_operands = operands;
