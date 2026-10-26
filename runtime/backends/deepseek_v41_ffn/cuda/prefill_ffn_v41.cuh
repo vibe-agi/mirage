@@ -61,7 +61,7 @@ using mirage::backends::deepseek_v41_ffn::V41ExpertBackend;
 #define MIRAGE_V41_PREFILL_TOP_K 6
 #define MIRAGE_V41_PREFILL_MAX_ROWS 32768
 #define MIRAGE_V41_PREFILL_MAX_INTERVALS 64
-#define MIRAGE_V41_PREFILL_SPAN_ROWS 8  // route_poll() returns route ids up to this many rows
+#define MIRAGE_V41_PREFILL_SPAN_ROWS 16  // route_poll() returns route ids up to this many rows (D2: was 8; = serve max_span_rows)
 #define MIRAGE_V41_EXPERT_BLOCK_BYTES 18800640
 
 #ifdef __cplusplus

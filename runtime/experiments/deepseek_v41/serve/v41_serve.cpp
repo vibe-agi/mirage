@@ -2350,6 +2350,13 @@ struct MainHiddenSink final {
 // `bridge` (M9b, optional): the DSpark drafter; it is told about every
 // main_hidden export (step, prefill tail, verify span) at the sink's attach
 // points and installs the replica's draft hooks (dspark_bridge.hpp).
+// D2: the verify span, the wire's VERIFY row bound, the drafter reply and the k
+// rule must agree (one atomic change across the serve, tp2_serving and the FFN
+// kernels; docs/plans/deepseek-v41-d2-span16.md).
+static_assert(prefill::max_span_rows <= tp2::resident_protocol::max_verify_rows,
+              "verify spans exceed the protocol's VERIFY row bound");
+static_assert(tp2::max_draft_rows + 1 >= prefill::max_span_rows, "the drafter reply cannot fill a verify span");
+static_assert(tp2::DsparkSchedule::max_k + 1 >= prefill::max_span_rows, "the k rule cannot fill a verify span");
 tp2::ReplicaHooks replica_hooks(std::uint32_t rank, model::ModelSession& session,
                                 prefill::PrefillSession& prefill, v4s::TokenSampler& sampler,
                                 std::vector<prefill::CheckpointTarget>& targets, const Fail& fail,

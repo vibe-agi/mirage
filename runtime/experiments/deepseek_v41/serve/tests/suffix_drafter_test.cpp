@@ -134,7 +134,7 @@ Run drive(ds::SuffixMode mode, const std::vector<std::int64_t>& sequence, std::s
   auto token = hooks.step(sequence[prompt - 1], true);  // drawn at prompt - 1
   auto anchor = mock.position - 1;
   auto d = hooks.draft({0, anchor, token, 1, true, std::nullopt});
-  while (mock.position + 9 < sequence.size()) {
+  while (mock.position + tp2::max_draft_rows + 1 < sequence.size()) {
     std::vector<std::int64_t> inputs{token};
     inputs.insert(inputs.end(), d.drafts.begin(), d.drafts.begin() + static_cast<std::ptrdiff_t>(d.count));
     run.drafts.emplace_back(inputs.begin() + 1, inputs.end());
@@ -173,7 +173,9 @@ void copies_are_drafted() {
   expect(on.drafts == on_again.drafts, "identical calls give identical drafts (rank invariance)");
   std::printf("copy case, replace: tokens/forward DSpark-only %.2f, with suffix %.2f (%zu suffix drafts)\n",
               tpf(off), tpf(on), on.suffix_drafts);
-  expect(on.suffix_drafts > 20 && tpf(on) > tpf(off) * 1.8, "the copied file is drafted from the prompt");
+  // 300 copied tokens at <= k_max + 1 per suffix verify: at least half of them suffix steps.
+  expect(on.suffix_drafts >= 300 / (2 * (ds::SuffixConfig{}.k_max + 1)) && tpf(on) > tpf(off) * 1.8,
+         "the copied file is drafted from the prompt");
   // extend (1): a weak DSpark is left alone; an agreeing DSpark is extended to 7 drafts
   const auto weak = drive(ds::SuffixMode::extend, seq, prompt);
   expect(weak.suffix_drafts == 0 && weak.drafts == off.drafts, "extend never overrides a disagreeing DSpark");
@@ -185,7 +187,8 @@ void copies_are_drafted() {
   for (const auto& d : strong.drafts) longest = std::max(longest, d.size());
   std::printf("copy case, extend: tokens/forward DSpark-only %.2f, extended %.2f (longest draft %zu)\n",
               tpf(strong_off), tpf(strong), longest);
-  expect(longest == 7 && tpf(strong) > tpf(strong_off) * 1.05, "an agreeing copy is extended to 7 drafts");
+  expect(longest == ds::SuffixConfig{}.k_max && tpf(strong) > tpf(strong_off) * 1.05,
+         "an agreeing copy is extended to k_max drafts");
 }
 
 void stays_out_of_the_way_without_copies() {

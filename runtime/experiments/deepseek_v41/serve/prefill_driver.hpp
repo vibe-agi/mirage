@@ -502,7 +502,11 @@ struct SpanResult final {
     return {static_cast<const unsigned char*>(logits.data) + j * row_stride_bytes, logits.count / rows};
   }
 };
-inline constexpr std::size_t max_span_rows = 8;
+// D2: 16 rows (was 8) so suffix-extended drafts (suffix_drafter.hpp) reach 15
+// tokens. Must equal MIRAGE_V41_PREFILL_SPAN_ROWS (prefill_ffn_v41.cuh) and
+// kernels::max_rows (mxfp4_colsplit_v41.cuh); v41_serve.cpp static_asserts the
+// protocol / drafter bounds (docs/plans/deepseek-v41-d2-span16.md).
+inline constexpr std::size_t max_span_rows = 16;
 
 // Verify spans' Expert misses (MIRAGE_V41_SPEC_FAULT in the bindings). row0: only
 // row 0's Experts are required, the other rows' are resident-only (a miss makes

@@ -206,7 +206,9 @@ SpanHeadStage::Result SpanHeadStage::run(const void* hc, const float* pre, std::
      "final rows failed");
   // This rank's vocab slice per row into its own chunk of the staging.
   const CUdeviceptr own = staging_ + layout_.chunk_offset(rank_, rows) * sizeof(float);
-  if (layout_.world() == 4 && head_bf16_ != nullptr && batched_head() && rows > 1) {
+  // D2: the gemvx twin takes 2..8 rows (decode_gemvx_v41.cu); spans of 9..16 rows
+  // take the batched FP32 GEMM below (argmax-equal, W1) until a chunked twin exists.
+  if (layout_.world() == 4 && head_bf16_ != nullptr && batched_head() && rows > 1 && rows <= 8) {
     // V1: one read of the BF16 quarter for the w rows (BF16 final rows in, the
     // gemvx Tx 16 chain, FP32 accumulation of the same products as the FP32
     // GEMM): another summation order than the batched GEMM, same inputs.

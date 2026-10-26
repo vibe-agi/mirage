@@ -677,7 +677,10 @@ struct RowPlan {
   RowInfo row[max_rows];
   RowEntry entry[kMaxEntries];
 };
-static_assert(sizeof(RowEntry) == 24 && sizeof(RowInfo) == 16 && sizeof(RowPlan) == 16 + 8 * 16 + 48 * 24);
+// RowEntry: block pointer + mask + slot[max_rows], padded to 8 (24 B at 8 rows, 32 B
+// at 16); the plan is laid out from these sizes (rows_layout: plan at offset 0).
+static_assert(sizeof(RowEntry) == (12 + max_rows + 7) / 8 * 8 && sizeof(RowInfo) == 16 &&
+              sizeof(RowPlan) == 16 + max_rows * 16 + kMaxEntries * sizeof(RowEntry) && max_rows <= 32);
 
 // Byte offsets of a w-row step's regions (all 256-aligned; later phases reuse
 // dead regions):

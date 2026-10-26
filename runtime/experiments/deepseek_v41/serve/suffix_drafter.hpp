@@ -5,7 +5,7 @@
 // tokens (Edit old_string from a Read, paths, commands, code that is rewritten
 // with small changes); a longest-suffix match over the slot's own token history
 // (prompt + everything generated in the session) predicts those runs better
-// than a 5-token drafter and up to the verify span's 8 rows.
+// than a 5-token drafter and up to the verify span's rows (16 since D2).
 //
 // SuffixLayer wraps the replica hooks on EVERY rank (after DrafterBridge::install):
 //  * the forward hooks (step / chunk / prefill / verify / commit / joint_verify /
@@ -15,8 +15,8 @@
 //    needed), then, when a token was drawn, looks up the longest earlier
 //    occurrence of the history's suffix (+ the drawn token). Mode extend (1,
 //    default): when that occurrence's continuation equals all of DSpark's
-//    drafts, its next tokens are appended (up to 7 drafts = the span's 8
-//    rows). Mode replace (2, A/B): the continuation replaces DSpark's drafts
+//    drafts, its next tokens are appended (up to max_draft_rows - 1 = 15 drafts
+//    = the span's 16 rows). Mode replace (2, A/B): the continuation replaces DSpark's drafts
 //    when its estimated rate is higher. Suffix positions carry confidence
 //    logits from the layer's acceptance table, so the replica's k rule
 //    (DsparkSchedule) picks the length with the measured T(k).
@@ -159,11 +159,13 @@ enum class SuffixMode { off, extend, replace };
 struct SuffixConfig final {
   bool enabled{false};
   SuffixMode mode{SuffixMode::extend};
-  std::size_t k_max{7};  // max_span_rows - 1
+  std::size_t k_max{tp2_serving::max_draft_rows - 1};  // = max_span_rows - 1 (15)
   // T(k) in ms used for the rank-invariant choice between the two candidates
-  // (never measured: wall time differs per rank). k = 0..7: the V3 production
-  // curve (k <= 5) and +4.5 ms per row beyond (the measured slope of rows 3..6).
-  std::array<double, 8> step_ms{38.7, 46.1, 52.6, 56.8, 62.4, 64.8, 69.3, 73.8};
+  // (never measured: wall time differs per rank). k = 0..15: the V3 production
+  // curve (k <= 5) and +4.5 ms per row beyond (the measured slope of rows 3..6;
+  // rows 9..16 ASSUMED until the D2 probe measures them).
+  std::array<double, tp2_serving::max_draft_rows> step_ms{38.7, 46.1, 52.6,  56.8,  62.4,  64.8,  69.3,  73.8,
+                                                           78.3, 82.8, 87.3, 91.8, 96.3, 100.8, 105.3, 109.8};
   double min_survival{0.1};
 };
 
@@ -171,7 +173,7 @@ struct SuffixConfig final {
 // draft position j) and DSpark's per position: learned from committed tokens.
 class SuffixStats final {
  public:
-  static constexpr std::size_t kBuckets = 8, kPositions = 8;
+  static constexpr std::size_t kBuckets = 8, kPositions = tp2_serving::max_draft_rows;
   static std::size_t bucket(std::size_t m) noexcept {
     if (m <= 2) return m;
     std::size_t b = 3, edge = 4;  // 3-4, 5-8, 9-16, 17-32, 33+

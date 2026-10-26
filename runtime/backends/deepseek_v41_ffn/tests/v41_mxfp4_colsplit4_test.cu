@@ -1104,7 +1104,7 @@ void test_rows(const Fixture& f, Reference& ref) {
       for (int r = 0; r < kWorld; ++r) expect(ok[r], "rows path launched, rank " + std::to_string(r));
       return status;
     };
-    for (const unsigned rows : {1U, 2U, 3U, 4U, 5U, 6U, 8U}) {
+    for (const unsigned rows : {1U, 2U, 3U, 4U, 5U, 6U, 8U, 9U, 11U, 12U, 15U, 16U}) {  // D2: w <= 16
       const int cases = quick ? 2 : 5;
       for (int c = 0; c < cases; ++c) {
         const auto ids = rows_ids(pool, rows, k, static_cast<unsigned>(c));

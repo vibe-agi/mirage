@@ -126,6 +126,23 @@ The V3 split twin is admitted only at `rows <= max_span_rows` and <= 8 inside th
 (`prefill_bindings.cpp:781-800`); above it the replicated gate runs (same branch on every rank:
 same collectives), ~+1 ms per span. Raising the kernel's cap is V4's; not needed for correctness.
 
+## Shared constants (exact names; the atomic A + B + C merge uses these)
+
+| name | value | file | class |
+|---|---|---|---|
+| `mirage::experiments::deepseek_v41::serve::max_span_rows` | 16 | `serve/prefill_driver.hpp` | A |
+| `MIRAGE_V41_PREFILL_SPAN_ROWS` | 16 | `backends/deepseek_v41_ffn/cuda/prefill_ffn_v41.cuh` | C |
+| `kernels::max_rows` | 16 | `backends/deepseek_v41_ffn/cuda/mxfp4_colsplit_v41.cuh` | C |
+| `mirage::tp2_serving::max_draft_rows` | 16 | `modules/tp2_serving/session_replica.hpp` | B |
+| `mirage::tp2_serving::resident_protocol::max_verify_rows` | 16 (new) | `modules/tp2_serving/resident_protocol.hpp` (replaces the literal 8 of the VERIFY frame and the joint bank rows) | B |
+| `mirage::tp2_serving::DsparkSchedule::max_k` | 15 | `modules/tp2_serving/adaptive_spec.hpp`; `DsparkScheduleConfig::k_max`, `concurrent_k` 15; `step_seed_ms` 16 entries {30, 60, 66, 72, 79, 85, 91, 97, 103, 109, 115, 121, 127, 133, 139, 145} | B |
+| `SuffixConfig::k_max` | `max_draft_rows - 1` | `serve/suffix_drafter.hpp`; `SuffixStats::kPositions = max_draft_rows`; `step_ms` 16 entries (rows 9..16 assumed +4.5 ms/row until measured) | A |
+
+`v41_serve.cpp` static_asserts: `max_span_rows <= resident_protocol::max_verify_rows`,
+`max_draft_rows + 1 >= max_span_rows`, `DsparkSchedule::max_k + 1 >= max_span_rows`;
+`session_replica.hpp` (B): `DsparkSchedule::max_k + 1 <= max_draft_rows`. Env ranges
+`MIRAGE_V41_DSPARK_K` / `_CONCURRENT_K` / `_FIXED_K` bound by `DsparkSchedule::max_k`.
+
 ## Memory per rank (device, GB10 unified: counts against MemAvailable / Rule H)
 
 | item | formula | 8 -> 16 rows |

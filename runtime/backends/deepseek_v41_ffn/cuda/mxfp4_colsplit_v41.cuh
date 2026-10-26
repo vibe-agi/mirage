@@ -152,7 +152,9 @@ constexpr MIRAGE_V41_COLSPLIT_HD unsigned shared_lines(unsigned low) noexcept {
 }
 static_assert(shared_up_begin(576, 3) == 1728 && shared_up_begin(0, 3) == 1152 && shared_up_begin(256, 2) == 512 &&
               shared_lines(576) == 1 && shared_lines(544) == 1 && shared_lines(512) == 2);
-inline constexpr unsigned max_rows = 8;
+// D2: 16 (was 8) = the serve's verify span rows; rows_layout_sound() bounds every
+// w <= max_rows at compile time.
+inline constexpr unsigned max_rows = 16;
 struct RowsRoute {
   const std::int32_t* ids;    // device [rows][k] (top-k order)
   const void* const* blocks;  // device [expert_count]: this rank's block of every expert
