@@ -1328,8 +1328,8 @@ void test_window(const Fixture& f, Reference& ref) {
     expect(!plugin.validate_node(instances[0], &target_node.node, &mixed, &reason), "384 experts at layer 40 refused");
     expect(!plugin.validate_node(instances[0], &drafter_node.node, &mixed2, &reason), "128 experts at layer 0 refused");
     expect(plugin.validate_node(instances[0], &five.node, &target, &reason), "capacity 5 admitted");
-    // The TP4 expert pools declare workspace max_tokens 1: Windows up to 8
-    // rows are still admitted (they run from the node's workspace), 16 is not.
+    // The TP4 expert pools declare workspace max_tokens 1: Windows up to
+    // kernels::max_rows rows are still admitted (they run from the node's workspace).
     const auto package1 = nv::mxfp4_colsplit4_package_descriptor(0, 1);
     void* small = plugin.create(&activations[0], &package1, &reason);
     expect(small != nullptr, "max_tokens 1 package instance");
@@ -1337,7 +1337,11 @@ void test_window(const Fixture& f, Reference& ref) {
       const DecodeNode eight(8);
       expect(plugin.validate_node(small, &drafter_node.node, &good, &reason), "drafter node admitted on a max_tokens 1 pool");
       expect(plugin.validate_node(small, &eight.node, &target, &reason), "capacity 8 admitted on a max_tokens 1 pool");
-      expect(!plugin.validate_node(small, &target_node.node, &target, &reason), "capacity 16 refused on a max_tokens 1 pool");
+      // D2: kernels::max_rows is 16, so the capacity-16 span node is admitted on the
+      // small pool too (it runs from its own workspace); 17 exceeds kMaxTokens.
+      expect(plugin.validate_node(small, &target_node.node, &target, &reason), "capacity 16 admitted on a max_tokens 1 pool");
+      const DecodeNode seventeen(17);
+      expect(!plugin.validate_node(small, &seventeen.node, &target, &reason), "capacity 17 refused on a max_tokens 1 pool");
       plugin.destroy(small);
     }
   }

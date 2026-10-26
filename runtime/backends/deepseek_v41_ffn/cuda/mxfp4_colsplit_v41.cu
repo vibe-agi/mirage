@@ -654,6 +654,13 @@ cudaError_t down_routed(unsigned rank, const SharedWeights* shared, void* token_
 namespace {
 
 constexpr unsigned kMaxK = 6, kMaxEntries = max_rows * kMaxK;
+// The rows GEMVs' mma.sync.m16n8k32 carries kMmaRows = 16 rows per warp: lane
+// group g (lane >> 2) holds row g in a0 / a2 -> d0 / d1 and row g + kRowSet in
+// a1 / a3 -> d2 / d3. Kernels run the second row set only when rows > kRowSet
+// (kHi instantiations); a span may never rely on a row the MMA cannot carry
+// (D2: rows 8..15 were silently never computed before the second set was fed).
+constexpr unsigned kRowSet = 8, kMmaRows = 2 * kRowSet;
+static_assert(max_rows <= kMmaRows, "the rows GEMVs carry at most kMmaRows rows per warp");
 // The twin's staged activation image of one row (stage_activation's layout:
 // E4M3 words in fragment order, then the FP32 scales), here in global memory.
 constexpr std::size_t kImage5120 = act_smem_bytes<5120>, kImage2304 = act_smem_bytes<2304>;
@@ -873,13 +880,28 @@ __global__ void rows_images(const std::uint8_t* a, const std::uint8_t* sa, std::
   if (thread < K / 32) reinterpret_cast<float*>(out + 4 * act_quad_stride<K>)[thread] = e8m0(__ldg(scales + thread));
 }
 
+// mma_row0 with the second row set fed: a1 / a3 = row (g + kRowSet)'s fragments,
+// d2 / d3 its products. Rows are independent in the MMA, so d0 / d1 equal
+// mma_row0's for the same a0 / a2 and B.
+__device__ __forceinline__ void mma_rows16(float& d0, float& d1, float& d2, float& d3, unsigned a0, unsigned a1,
+                                           unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
+  asm("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+      : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "f"(0.0F));
+}
+
 // warp_columns_ring with lane group g's A fragments read from ITS row's image
 // (global, L1-resident: every CTA of the launch reads the same w images)
 // instead of the CTA-staged token in group 0: per (row, column) the same
 // loads, conversions and kb-ordered FMA chain. Inactive groups feed zeros.
-template <int K, int Ahead>
+// kHi (D2, rows > kRowSet): row g + kRowSet rides the same MMA from image_hi
+// (a1 / a3 -> acc2 / acc3 with its own activation scales); kHi = false is
+// the original code (image_hi / active_hi / acc2 / acc3 unused).
+template <int K, int Ahead, bool kHi>
 __device__ __forceinline__ void warp_columns_rows(const WarpTask& task, const std::uint8_t* image, bool active,
-                                                  std::uint8_t* smem, int lane, float& acc0, float& acc1) {
+                                                  const std::uint8_t* image_hi, bool active_hi, std::uint8_t* smem,
+                                                  int lane, float& acc0, float& acc1, float& acc2, float& acc3) {
   constexpr int steps = K / (32 * kKbPerStep);
   constexpr int row_bytes = K / 2, scale_row = K / 32;
   static_assert(K % (32 * kKbPerStep) == 0 && steps >= Ahead && Ahead >= 2 && steps % Ahead == 0);
@@ -907,11 +929,17 @@ __device__ __forceinline__ void warp_columns_rows(const WarpTask& task, const st
   const unsigned halves = (quad & 1) ? 0x7632U : 0x5410U;
   const auto* act_words = reinterpret_cast<const uint4*>(image + quad * act_quad_stride<K>);
   const auto* act_scales = reinterpret_cast<const float4*>(image + 4 * act_quad_stride<K>);
+  [[maybe_unused]] const auto* act_words_hi = reinterpret_cast<const uint4*>(image_hi + quad * act_quad_stride<K>);
+  [[maybe_unused]] const auto* act_scales_hi = reinterpret_cast<const float4*>(image_hi + 4 * act_quad_stride<K>);
   Step ring[Ahead];
 #pragma unroll
   for (int i = 0; i < Ahead; ++i) ring[i] = load(i);
   acc0 = 0.0F;
   acc1 = 0.0F;
+  if constexpr (kHi) {
+    acc2 = 0.0F;
+    acc3 = 0.0F;
+  }
   for (int base = 0; base < steps; base += Ahead) {
 #pragma unroll
     for (int i = 0; i < Ahead; ++i) {
@@ -938,16 +966,46 @@ __device__ __forceinline__ void warp_columns_rows(const WarpTask& task, const st
       const float scale_b1[8]{sb[0].y, sb[0].w, sb[1].y, sb[1].w, sb[2].y, sb[2].w, sb[3].y, sb[3].w};
       const unsigned frag_a0[8]{frag[0].x, frag[0].z, frag[1].x, frag[1].z, frag[2].x, frag[2].z, frag[3].x, frag[3].z};
       const unsigned frag_a2[8]{frag[0].y, frag[0].w, frag[1].y, frag[1].w, frag[2].y, frag[2].w, frag[3].y, frag[3].w};
+      if constexpr (kHi) {
+        // D2: row g + kRowSet's fragments and scales (zeros when inactive, as row g's).
+        float4 sa_hi[2];
+        uint4 frag_hi[4];
 #pragma unroll
-      for (int kb = 0; kb < kKbPerStep; ++kb) {
-        const unsigned first = *reinterpret_cast<const unsigned*>(slot + b_read + kb * 16);
-        const unsigned second = *reinterpret_cast<const unsigned*>(slot + b_read + kb * 16 + 8);
-        unsigned b0, b1;
-        fp4x8_to_e4m3(__byte_perm(first, second, halves), b0, b1);
-        float d0, d1;
-        mma_row0(d0, d1, frag_a0[kb], frag_a2[kb], b0, b1);
-        acc0 = __fmaf_rn(__fmul_rn(d0, scale_a[kb]), scale_b0[kb], acc0);
-        acc1 = __fmaf_rn(__fmul_rn(d1, scale_a[kb]), scale_b1[kb], acc1);
+        for (int j = 0; j < 4; ++j)
+          frag_hi[j] = active_hi ? __ldg(act_words_hi + step * 4 + j) : make_uint4(0U, 0U, 0U, 0U);
+        sa_hi[0] = active_hi ? __ldg(act_scales_hi + step * 2) : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+        sa_hi[1] = active_hi ? __ldg(act_scales_hi + step * 2 + 1) : make_float4(0.0F, 0.0F, 0.0F, 0.0F);
+        const float scale_a_hi[8]{sa_hi[0].x, sa_hi[0].y, sa_hi[0].z, sa_hi[0].w,
+                                  sa_hi[1].x, sa_hi[1].y, sa_hi[1].z, sa_hi[1].w};
+        const unsigned frag_a1[8]{frag_hi[0].x, frag_hi[0].z, frag_hi[1].x, frag_hi[1].z,
+                                  frag_hi[2].x, frag_hi[2].z, frag_hi[3].x, frag_hi[3].z};
+        const unsigned frag_a3[8]{frag_hi[0].y, frag_hi[0].w, frag_hi[1].y, frag_hi[1].w,
+                                  frag_hi[2].y, frag_hi[2].w, frag_hi[3].y, frag_hi[3].w};
+#pragma unroll
+        for (int kb = 0; kb < kKbPerStep; ++kb) {
+          const unsigned first = *reinterpret_cast<const unsigned*>(slot + b_read + kb * 16);
+          const unsigned second = *reinterpret_cast<const unsigned*>(slot + b_read + kb * 16 + 8);
+          unsigned b0, b1;
+          fp4x8_to_e4m3(__byte_perm(first, second, halves), b0, b1);
+          float d0, d1, d2, d3;
+          mma_rows16(d0, d1, d2, d3, frag_a0[kb], frag_a1[kb], frag_a2[kb], frag_a3[kb], b0, b1);
+          acc0 = __fmaf_rn(__fmul_rn(d0, scale_a[kb]), scale_b0[kb], acc0);
+          acc1 = __fmaf_rn(__fmul_rn(d1, scale_a[kb]), scale_b1[kb], acc1);
+          acc2 = __fmaf_rn(__fmul_rn(d2, scale_a_hi[kb]), scale_b0[kb], acc2);
+          acc3 = __fmaf_rn(__fmul_rn(d3, scale_a_hi[kb]), scale_b1[kb], acc3);
+        }
+      } else {
+#pragma unroll
+        for (int kb = 0; kb < kKbPerStep; ++kb) {
+          const unsigned first = *reinterpret_cast<const unsigned*>(slot + b_read + kb * 16);
+          const unsigned second = *reinterpret_cast<const unsigned*>(slot + b_read + kb * 16 + 8);
+          unsigned b0, b1;
+          fp4x8_to_e4m3(__byte_perm(first, second, halves), b0, b1);
+          float d0, d1;
+          mma_row0(d0, d1, frag_a0[kb], frag_a2[kb], b0, b1);
+          acc0 = __fmaf_rn(__fmul_rn(d0, scale_a[kb]), scale_b0[kb], acc0);
+          acc1 = __fmaf_rn(__fmul_rn(d1, scale_a[kb]), scale_b1[kb], acc1);
+        }
       }
     }
   }
@@ -965,7 +1023,8 @@ struct RowsGemvArgs {
   std::uint16_t* up;    // up: up [rows][k][kStride]
   std::size_t w1, w1_scale, w3, w3_scale;  // view offsets of this rank (down: w1 = W2, w1_scale = its scales)
 };
-template <int Ahead>
+// kHi (D2): rows > kRowSet; lane group g also computes row g + kRowSet.
+template <int Ahead, bool kHi>
 __global__ void __launch_bounds__(MIRAGE_V41_FP4_GEMV_THREADS) rows_up_gemv(RowsGemvArgs p, int n) {
   constexpr int K = 5120;
   __shared__ __align__(16) std::uint8_t smem[kGemvWarps][kWarpSmem];
@@ -980,20 +1039,31 @@ __global__ void __launch_bounds__(MIRAGE_V41_FP4_GEMV_THREADS) rows_up_gemv(Rows
   const int column0 = ((static_cast<int>(blockIdx.x) * kGemvWarps + warp) % groups) * 8;
   const int g = lane >> 2, quad = lane & 3;
   const bool active = ((entry->mask >> g) & 1U) != 0U;
+  const int g_hi = g + static_cast<int>(kRowSet);
+  const bool active_hi = kHi && ((entry->mask >> g_hi) & 1U) != 0U;
   const std::uint8_t* block = entry->block;
   const WarpTask task{block + (half ? p.w3 : p.w1) + static_cast<std::size_t>(column0) * (K / 2),
                       block + (half ? p.w3_scale : p.w1_scale) + static_cast<std::size_t>(column0) * (K / 32)};
-  float acc0, acc1;  // inactive groups point at image 0 (valid) and load nothing
-  warp_columns_rows<K, Ahead>(task, p.images + static_cast<std::size_t>(active ? g : 0) * kImage5120, active,
-                              smem[warp], lane, acc0, acc1);
+  float acc0, acc1, acc2 = 0.0F, acc3 = 0.0F;  // inactive groups point at image 0 (valid) and load nothing
+  warp_columns_rows<K, Ahead, kHi>(task, p.images + static_cast<std::size_t>(active ? g : 0) * kImage5120, active,
+                                   p.images + static_cast<std::size_t>(active_hi ? g_hi : 0) * kImage5120, active_hi,
+                                   smem[warp], lane, acc0, acc1, acc2, acc3);
   if (active) {
     const unsigned slot = entry->slot[g];
     reinterpret_cast<__nv_bfloat162*>((half ? p.up : p.gate) +
                                       (static_cast<std::size_t>(g) * p.k + slot) * kStride + column0)[quad] =
         __halves2bfloat162(__float2bfloat16_rn(acc0), __float2bfloat16_rn(acc1));
   }
+  if constexpr (kHi) {
+    if (active_hi) {
+      const unsigned slot = entry->slot[g_hi];
+      reinterpret_cast<__nv_bfloat162*>((half ? p.up : p.gate) +
+                                        (static_cast<std::size_t>(g_hi) * p.k + slot) * kStride + column0)[quad] =
+          __halves2bfloat162(__float2bfloat16_rn(acc2), __float2bfloat16_rn(acc3));
+    }
+  }
 }
-template <int Ahead>
+template <int Ahead, bool kHi>
 __global__ void __launch_bounds__(MIRAGE_V41_FP4_GEMV_THREADS) rows_down_gemv(RowsGemvArgs p) {
   constexpr int K = 2304, groups = static_cast<int>(down_rows / 8);
   __shared__ __align__(16) std::uint8_t smem[kGemvWarps][kWarpSmem];
@@ -1006,15 +1076,26 @@ __global__ void __launch_bounds__(MIRAGE_V41_FP4_GEMV_THREADS) rows_down_gemv(Ro
   const int g = lane >> 2, quad = lane & 3;
   const bool active = ((entry->mask >> g) & 1U) != 0U;
   const unsigned slot = active ? entry->slot[g] : 0U;
+  const int g_hi = g + static_cast<int>(kRowSet);
+  const bool active_hi = kHi && ((entry->mask >> g_hi) & 1U) != 0U;
+  const unsigned slot_hi = active_hi ? entry->slot[g_hi] : 0U;
   const std::uint8_t* block = entry->block;
   const WarpTask task{block + p.w1 + static_cast<std::size_t>(column0) * (K / 2),
                       block + p.w1_scale + static_cast<std::size_t>(column0) * (K / 32)};
   const std::size_t image = active ? p.rows + static_cast<std::size_t>(g) * p.k + slot : 0;
-  float acc0, acc1;
-  warp_columns_rows<K, Ahead>(task, p.images + image * kImage2304, active, smem[warp], lane, acc0, acc1);
+  const std::size_t image_hi = active_hi ? p.rows + static_cast<std::size_t>(g_hi) * p.k + slot_hi : 0;
+  float acc0, acc1, acc2 = 0.0F, acc3 = 0.0F;
+  warp_columns_rows<K, Ahead, kHi>(task, p.images + image * kImage2304, active, p.images + image_hi * kImage2304,
+                                   active_hi, smem[warp], lane, acc0, acc1, acc2, acc3);
   if (active)
     reinterpret_cast<__nv_bfloat162*>(p.gate + (static_cast<std::size_t>(g) * p.k + slot) * down_rows + column0)[quad] =
         __halves2bfloat162(__float2bfloat16_rn(acc0), __float2bfloat16_rn(acc1));
+  if constexpr (kHi) {
+    if (active_hi)
+      reinterpret_cast<__nv_bfloat162*>(p.gate + (static_cast<std::size_t>(g_hi) * p.k + slot_hi) * down_rows +
+                                        column0)[quad] =
+          __halves2bfloat162(__float2bfloat16_rn(acc2), __float2bfloat16_rn(acc3));
+  }
 }
 
 // Per (row, slot) the weighted SwiGLU of this rank's columns into the row's
@@ -1151,6 +1232,15 @@ __device__ __forceinline__ void mma_rows(float& d0, float& d1, unsigned a0, unsi
       : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
       : "r"(a0), "r"(0U), "r"(a2), "r"(0U), "r"(b0), "r"(b1), "f"(0.0F));
 }
+// mma_rows with the second row set fed (a1 / a3 = row g + kRowSet, d2 / d3 its
+// products); d0 / d1 equal mma_rows' for the same a0 / a2 and B (independent rows).
+__device__ __forceinline__ void mma_rows16(float& d0, float& d1, float& d2, float& d3, unsigned a0, unsigned a1,
+                                           unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
+  asm("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+      : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "f"(0.0F));
+}
 constexpr int kWarps = 4, kThreads = kWarps * 32, kStages = 3, kChunk = 256;
 }  // namespace fp8
 // Up to two matrices per launch (blockIdx.y selects b / scales_b / c of
@@ -1160,7 +1250,8 @@ struct Fp8RowsMatrices {
   const std::uint8_t* scales_b[2];
   std::uint16_t* c[2];
 };
-template <int K>
+// kHi (D2): rows > kRowSet; lane group g also computes row g + kRowSet from its own image.
+template <int K, bool kHi>
 __global__ void __launch_bounds__(fp8::kThreads) fp8_rows_gemv(const std::uint8_t* __restrict__ images, unsigned rows,
                                                              Fp8RowsMatrices m, unsigned c_stride) {
   using namespace fp8;
@@ -1209,7 +1300,12 @@ __global__ void __launch_bounds__(fp8::kThreads) fp8_rows_gemv(const std::uint8_
   const std::uint8_t* image = images + static_cast<std::size_t>(group) * act_smem_bytes<K>;
   const auto* a_words = reinterpret_cast<const uint2*>(image + quad * act_quad_stride<K>);  // [kb] = {a0, a2}
   const auto* a_scales = reinterpret_cast<const float*>(image + 4 * act_quad_stride<K>);
-  float accum0 = 0.0F, accum1 = 0.0F;
+  const int group_hi = group + static_cast<int>(kRowSet);
+  const bool active_hi = kHi && group_hi < static_cast<int>(rows);
+  const std::uint8_t* image_hi = images + static_cast<std::size_t>(active_hi ? group_hi : 0) * act_smem_bytes<K>;
+  [[maybe_unused]] const auto* a_words_hi = reinterpret_cast<const uint2*>(image_hi + quad * act_quad_stride<K>);
+  [[maybe_unused]] const auto* a_scales_hi = reinterpret_cast<const float*>(image_hi + 4 * act_quad_stride<K>);
+  float accum0 = 0.0F, accum1 = 0.0F, accum2 = 0.0F, accum3 = 0.0F;
   for (int step = 0; step < steps; ++step) {
     __syncwarp();
     if (step + kStages - 1 < steps) issue(step + kStages - 1);
@@ -1221,17 +1317,52 @@ __global__ void __launch_bounds__(fp8::kThreads) fp8_rows_gemv(const std::uint8_
     for (int i = 0; i < stage_blocks; ++i) {
       const int kb = step * stage_blocks + i;
       const uint2 a = active ? __ldg(a_words + kb) : make_uint2(0U, 0U);
-      float d0, d1;
-      mma_rows(d0, d1, a.x, a.y, row[i * 8 + quad], row[i * 8 + 4 + quad]);
       const float sa = active ? __ldg(a_scales + kb) : 0.0F;
       const float sb = sb_shared[kb];
-      accum0 = fma_rn(sb, mul_rn(sa, d0), accum0);
-      accum1 = fma_rn(sb, mul_rn(sa, d1), accum1);
+      if constexpr (kHi) {
+        const uint2 a_hi = active_hi ? __ldg(a_words_hi + kb) : make_uint2(0U, 0U);
+        const float sa_hi = active_hi ? __ldg(a_scales_hi + kb) : 0.0F;
+        float d0, d1, d2, d3;
+        fp8::mma_rows16(d0, d1, d2, d3, a.x, a_hi.x, a.y, a_hi.y, row[i * 8 + quad], row[i * 8 + 4 + quad]);
+        accum0 = fma_rn(sb, mul_rn(sa, d0), accum0);
+        accum1 = fma_rn(sb, mul_rn(sa, d1), accum1);
+        accum2 = fma_rn(sb, mul_rn(sa_hi, d2), accum2);
+        accum3 = fma_rn(sb, mul_rn(sa_hi, d3), accum3);
+      } else {
+        float d0, d1;
+        mma_rows(d0, d1, a.x, a.y, row[i * 8 + quad], row[i * 8 + 4 + quad]);
+        accum0 = fma_rn(sb, mul_rn(sa, d0), accum0);
+        accum1 = fma_rn(sb, mul_rn(sa, d1), accum1);
+      }
     }
   }
   if (active)
     reinterpret_cast<unsigned*>(c + static_cast<std::size_t>(group) * c_stride + column0)[quad] =
         bf16_rn(accum0) | bf16_rn(accum1) << 16;
+  if constexpr (kHi) {
+    if (active_hi)
+      reinterpret_cast<unsigned*>(c + static_cast<std::size_t>(group_hi) * c_stride + column0)[quad] =
+          bf16_rn(accum2) | bf16_rn(accum3) << 16;
+  }
+}
+
+// D2: the second row set only when rows > kRowSet; rows <= kRowSet run the kHi =
+// false instantiations, textually the pre-D2 kernels.
+template <int Ahead>
+void launch_rows_up(bool hi, unsigned grid, const RowsGemvArgs& args, int width, cudaStream_t stream) {
+  if (hi) rows_up_gemv<Ahead, true><<<grid, MIRAGE_V41_FP4_GEMV_THREADS, 0, stream>>>(args, width);
+  else rows_up_gemv<Ahead, false><<<grid, MIRAGE_V41_FP4_GEMV_THREADS, 0, stream>>>(args, width);
+}
+template <int Ahead>
+void launch_rows_down(bool hi, unsigned grid, const RowsGemvArgs& args, cudaStream_t stream) {
+  if (hi) rows_down_gemv<Ahead, true><<<grid, MIRAGE_V41_FP4_GEMV_THREADS, 0, stream>>>(args);
+  else rows_down_gemv<Ahead, false><<<grid, MIRAGE_V41_FP4_GEMV_THREADS, 0, stream>>>(args);
+}
+template <int K>
+void launch_fp8_rows(bool hi, dim3 grid, const std::uint8_t* images, unsigned rows, const Fp8RowsMatrices& m,
+                     unsigned c_stride, cudaStream_t stream) {
+  if (hi) fp8_rows_gemv<K, true><<<grid, fp8::kThreads, 0, stream>>>(images, rows, m, c_stride);
+  else fp8_rows_gemv<K, false><<<grid, fp8::kThreads, 0, stream>>>(images, rows, m, c_stride);
 }
 
 bool valid_rows(const RowsRoute& route, unsigned rank, unsigned rows, const SharedWeights& quarter,
@@ -1291,7 +1422,7 @@ cudaError_t rows_up(const __nv_bfloat16* hidden, const float* route_weights, uns
         {static_cast<const std::uint8_t*>(quarter.w1), static_cast<const std::uint8_t*>(quarter.w3)},
         {static_cast<const std::uint8_t*>(quarter.w1_scale), static_cast<const std::uint8_t*>(quarter.w3_scale)},
         {reinterpret_cast<std::uint16_t*>(base + l.shared_gate), reinterpret_cast<std::uint16_t*>(base + l.shared_up)}};
-    fp8_rows_gemv<5120><<<dim3(count / 32, 2), fp8::kThreads, 0, stream>>>(base + l.x_images, rows, shared, count);
+    launch_fp8_rows<5120>(rows > kRowSet, dim3(count / 32, 2), base + l.x_images, rows, shared, count, stream);
     if ((status = cudaGetLastError()) != cudaSuccess) return status;
   }
   if (!phase(1)) return cudaErrorUnknown;
@@ -1299,11 +1430,12 @@ cudaError_t rows_up(const __nv_bfloat16* hidden, const float* route_weights, uns
                           reinterpret_cast<std::uint16_t*>(base + l.up), view_offset(0, rank), view_offset(1, rank),
                           view_offset(4, rank), view_offset(5, rank)};
   const auto grid = static_cast<unsigned>(2 * rows * k * (width / 32));
+  const bool hi = rows > kRowSet;
   switch (routed_prefetch().up) {
-    case 2: rows_up_gemv<2><<<grid, MIRAGE_V41_FP4_GEMV_THREADS, 0, stream>>>(args, width); break;
-    case 5: rows_up_gemv<5><<<grid, MIRAGE_V41_FP4_GEMV_THREADS, 0, stream>>>(args, width); break;
-    case 10: rows_up_gemv<10><<<grid, MIRAGE_V41_FP4_GEMV_THREADS, 0, stream>>>(args, width); break;
-    default: rows_up_gemv<4><<<grid, MIRAGE_V41_FP4_GEMV_THREADS, 0, stream>>>(args, width); break;
+    case 2: launch_rows_up<2>(hi, grid, args, width, stream); break;
+    case 5: launch_rows_up<5>(hi, grid, args, width, stream); break;
+    case 10: launch_rows_up<10>(hi, grid, args, width, stream); break;
+    default: launch_rows_up<4>(hi, grid, args, width, stream); break;
   }
   if ((status = cudaGetLastError()) != cudaSuccess) return status;
   if (!phase(2)) return cudaErrorUnknown;
@@ -1339,9 +1471,10 @@ cudaError_t rows_down(unsigned rank, unsigned rows, const SharedWeights& quarter
   const RowsGemvArgs args{plan, base + l.h_images, rows, k, reinterpret_cast<std::uint16_t*>(base + l.down_out),
                           nullptr, view_offset(2, rank), view_offset(3, rank), 0, 0};
   const auto grid = static_cast<unsigned>(rows * k * (down_rows / 32));
+  const bool hi = rows > kRowSet;
   switch (routed_prefetch().down) {
-    case 9: rows_down_gemv<9><<<grid, MIRAGE_V41_FP4_GEMV_THREADS, 0, stream>>>(args); break;
-    default: rows_down_gemv<3><<<grid, MIRAGE_V41_FP4_GEMV_THREADS, 0, stream>>>(args); break;
+    case 9: launch_rows_down<9>(hi, grid, args, stream); break;
+    default: launch_rows_down<3>(hi, grid, args, stream); break;
   }
   if ((status = cudaGetLastError()) != cudaSuccess) return status;
   if (!phase(1)) return cudaErrorUnknown;
@@ -1353,8 +1486,8 @@ cudaError_t rows_down(unsigned rank, unsigned rows, const SharedWeights& quarter
   const Fp8RowsMatrices down{{static_cast<const std::uint8_t*>(quarter.w2), nullptr},
                              {static_cast<const std::uint8_t*>(quarter.w2_scale), nullptr},
                              {reinterpret_cast<std::uint16_t*>(part + 1280), nullptr}};
-  fp8_rows_gemv<2304><<<dim3(static_cast<unsigned>(kSharedDown / 32), 1), fp8::kThreads, 0, stream>>>(
-      base + l.h_images, rows, down, static_cast<unsigned>(1920 * 2));
+  launch_fp8_rows<2304>(rows > kRowSet, dim3(static_cast<unsigned>(kSharedDown / 32), 1), base + l.h_images, rows,
+                        down, static_cast<unsigned>(1920 * 2), stream);
   if ((status = cudaGetLastError()) != cudaSuccess) return status;
   if (!phase(3)) return cudaErrorUnknown;
   return cudaSuccess;
