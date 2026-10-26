@@ -45,7 +45,8 @@ std::size_t fp8_gemm_scratch_bytes(int rows, int k);
 cudaError_t fp8_gemm_rows(const void* a, const void* a_scale, const void* b, const void* b_scale, void* c,
                           long long ldc, int split, long long split_stride, int rows, int n, int k, void* scratch,
                           cudaStream_t stream);
-// Verify-span rows (1 <= rows <= 8) of the attention shapes and the Engram wkv (prefill_gemv_rows_v41.cu):
+// Verify-span rows (1 <= rows <= 8; A1b: up to 16 for q_b / index_q / TP4 wo_b,
+// MIRAGE_V41_PREFILL_ROWS16) of the attention shapes and the Engram wkv (prefill_gemv_rows_v41.cu):
 // the decode's M = 1 twin (fp8_gemv_m1) with the rows in the MMA row slots, same
 // layout contract as fp8_gemm_rows. cudaErrorInvalidValue (nothing launched) for
 // another shape / alignment or with MIRAGE_V41_PREFILL_GEMV_ROWS=0.
@@ -322,6 +323,21 @@ inline cudaError_t pdl_launch_driver(CUfunction function, unsigned grid_x, unsig
   return cuLaunchKernelEx(&config, function, parameters, nullptr) == CUDA_SUCCESS ? cudaSuccess
                                                                                   : cudaErrorLaunchFailure;
 }
+
+// ---- A1b: few-row twins up to 16 span rows ------------------------------------
+// Spans of 9..16 rows (longer / tree drafts) take the same few-row decode twins
+// as spans of <= 8 rows (each row's bits are the one-token decode's either way).
+// MIRAGE_V41_PREFILL_ROWS16=0: 9..16 rows take the prefill (tile) kernels again.
+inline constexpr int kSpanTwinMaxRows = 16;
+inline bool prefill_rows16_enabled() noexcept {
+  static const bool enabled = [] {
+    const char* value = std::getenv("MIRAGE_V41_PREFILL_ROWS16");
+    return !(value != nullptr && value[0] == '0');
+  }();
+  return enabled;
+}
+// The widest span the few-row twins take (8, or 16 with ROWS16 on).
+inline int span_twin_rows() noexcept { return prefill_rows16_enabled() ? kSpanTwinMaxRows : 8; }
 
 // ---- misc per-row copies --------------------------------------------------------
 cudaError_t bf16_to_fp32(const void* in, float* out, long long count, cudaStream_t stream);
