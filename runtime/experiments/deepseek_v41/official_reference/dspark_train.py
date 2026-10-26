@@ -27,7 +27,9 @@ the plan allows (docs/plans/deepseek-v41-d4-drafter-numerics-and-finetune.md §2
   prompt digests, sessions, and a digest of every ``--ngram``-token (64) window of their generated
   tokens. ``train`` / ``refit`` refuse (fail closed) any training sequence that is one of them,
   has one's prompt or session, or contains any of those windows anywhere in its known tokens
-  (a later turn of a held-out conversation carries the held-out answer in its prompt).
+  (a later turn of a held-out conversation carries the held-out answer in its prompt). The
+  converter's meta carries no session id today, so the session check only acts on traces that
+  add ``meta["session"]``; the n-gram windows are the active guard against conversation leaks.
 
 The batched forward (``DraftTrainer.forward``) is the reference's per-anchor draft step for many
 anchors at once: per-anchor RoPE positions, each anchor's window in ring-slot order, the same op
@@ -494,7 +496,10 @@ def check_holdout(sequences: list[tuple[Path, Sequence]], manifest: dict) -> dic
 
 def target_distribution(entry, device) -> tuple[torch.Tensor, torch.Tensor, float]:
     """(ids [K], p [K]) of the target's draw distribution from a top-32 record: the request's
-    temperature, then top-k, then top-p (the sampler's order), renormalized over the kept ids."""
+    temperature, then top-k, then the nucleus over the top-k mass (the first n tokens whose mass
+    reaches top_p of it), renormalized: the serve sampler's definition
+    (backends/deepseek_v4_ffn/.../sampler.hpp steps 2-6, minus its 2^40 integer quantization).
+    Mass beyond the top 32 is dropped (exact when top_k <= 32 or the nucleus ends inside it)."""
     ids, logits, _lse, temperature, top_p, top_k = entry
     z = logits.float().to(device) / max(temperature, 1e-5)
     if top_k > 0:
@@ -527,7 +532,11 @@ def batch_labels(sequence: Sequence, anchors: list[int], rows: int, device):
 
 def lk_loss(logits_row: torch.Tensor, entries: list, device) -> tuple[torch.Tensor, float]:
     """The LK hybrid over a row position's sampled rows: mean of lambda KL + (1 - lambda) TV with
-    lambda = exp(-eta * mean alpha) (alpha detached). Returns (loss, mean alpha)."""
+    lambda = exp(-eta * mean alpha) (alpha detached). Returns (loss, mean alpha).
+
+    q is the drafter's tempered distribution, not truncated: the serve's drafter draws with the
+    request's top-k / top-p too (coupled, shared Philox draw), but a truncated q would make
+    KL(p||q) infinite wherever the nucleus differs; the untruncated q is the smooth surrogate."""
     kls, tvs, alphas = [], [], []
     for row, entry in zip(logits_row, entries):
         ids, p, temperature = target_distribution(entry, device)
