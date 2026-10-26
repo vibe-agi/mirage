@@ -77,6 +77,16 @@ __device__ __forceinline__ void mma_rows16(float& d0, float& d1, float& d2, floa
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "f"(0.0F));
 }
 
+// A1c: MIRAGE_V41_PREFILL_GEMV_EARLY (unset or 1 = on, 0 = off): the weight
+// slots are issued before the PDL wait. Every caller's B is a constant weight.
+bool gemv_early() {
+  static const bool enabled = [] {
+    const char* value = std::getenv("MIRAGE_V41_PREFILL_GEMV_EARLY");
+    return value == nullptr || value[0] != '0';
+  }();
+  return enabled;
+}
+
 // Dynamic shared memory: A [Rows][K] bytes (Rows = the span rows rounded up to
 // 2, 4 or 8), then the B ring, the raw and decoded scales and (Split > 1) the
 // promoted terms.
@@ -102,8 +112,14 @@ __global__ void __launch_bounds__(kThreads) fp8_gemv_rows(const std::uint8_t* __
                                                           __nv_bfloat16* __restrict__ c, long long ldc, int split,
                                                           long long split_stride,
                                                           const std::uint8_t* __restrict__ scales_a,
-                                                          const std::uint8_t* __restrict__ scales_b, int rows) {
-  MIRAGE_V41_PDL_ENTRY();
+                                                          const std::uint8_t* __restrict__ scales_b, int rows,
+                                                          int early) {
+  // A1c (early != 0): the weight stream's first Stages - 1 slots and the
+  // weight scales are issued before griddepcontrol.wait (B / scales_b are the
+  // constant Resident weights, never written by a predecessor), A and its
+  // scales after it; early == 0: everything after the wait (the PDL entry).
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+  if (!early) asm volatile("griddepcontrol.wait;" ::: "memory");
   using L = Smem<K, Split, Stages, Chunk, Rows>;
   constexpr int blocks = L::blocks;
   constexpr int slice_blocks = blocks / Split;
@@ -144,22 +160,44 @@ __global__ void __launch_bounds__(kThreads) fp8_gemv_rows(const std::uint8_t* __
       copy16<Prefetch>(slot + row * L::row_bytes + part * 16, source + static_cast<std::size_t>(row) * K + part * 16);
     }
   };
-  // Group 0: this warp's first slot, the activation rows, their UE8M0 scale
-  // bytes and this CTA's scales_b row (decoded once the group lands).
-  issue(0);
-  for (int chunk = thread; chunk < rows * (K / 16); chunk += kThreads)
-    copy16<0>(a_shared + chunk * 16, a + static_cast<std::size_t>(chunk) * 16);
-  for (int word = thread; word < rows * (blocks / 4); word += kThreads)
-    copy4(sa_bytes + word * 4, scales_a + static_cast<std::size_t>(word) * 4);
-  if (thread < blocks / 4)
-    copy4(sb_bytes + thread * 4, scales_b + static_cast<std::size_t>(cta_column0 / 32) * blocks + thread * 4);
-  commit_group();
-#pragma unroll
-  for (int step = 1; step < Stages - 1; ++step) {
-    issue(step);
+  if (early) {
+    // Groups 0 .. Stages - 2: the weight slots (scales_b with slot 0), then the
+    // wait, then one group with A and its scales; all of them land before the
+    // loop (whose waits then count as in the late order).
+    issue(0);
+    if (thread < blocks / 4)
+      copy4(sb_bytes + thread * 4, scales_b + static_cast<std::size_t>(cta_column0 / 32) * blocks + thread * 4);
     commit_group();
+#pragma unroll
+    for (int step = 1; step < Stages - 1; ++step) {
+      issue(step);
+      commit_group();
+    }
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+    for (int chunk = thread; chunk < rows * (K / 16); chunk += kThreads)
+      copy16<0>(a_shared + chunk * 16, a + static_cast<std::size_t>(chunk) * 16);
+    for (int word = thread; word < rows * (blocks / 4); word += kThreads)
+      copy4(sa_bytes + word * 4, scales_a + static_cast<std::size_t>(word) * 4);
+    commit_group();
+    wait_pending<0>();
+  } else {
+    // Group 0: this warp's first slot, the activation rows, their UE8M0 scale
+    // bytes and this CTA's scales_b row (decoded once the group lands).
+    issue(0);
+    for (int chunk = thread; chunk < rows * (K / 16); chunk += kThreads)
+      copy16<0>(a_shared + chunk * 16, a + static_cast<std::size_t>(chunk) * 16);
+    for (int word = thread; word < rows * (blocks / 4); word += kThreads)
+      copy4(sa_bytes + word * 4, scales_a + static_cast<std::size_t>(word) * 4);
+    if (thread < blocks / 4)
+      copy4(sb_bytes + thread * 4, scales_b + static_cast<std::size_t>(cta_column0 / 32) * blocks + thread * 4);
+    commit_group();
+#pragma unroll
+    for (int step = 1; step < Stages - 1; ++step) {
+      issue(step);
+      commit_group();
+    }
+    wait_pending<Stages - 2>();
   }
-  wait_pending<Stages - 2>();
   __syncthreads();
   for (int i = thread; i < rows * blocks; i += kThreads) sa_shared[i] = ue8m0_to_float(sa_bytes[i]);
   for (int i = thread; i < blocks; i += kThreads) sb_shared[i] = ue8m0_to_float(sb_bytes[i]);
@@ -402,7 +440,7 @@ cudaError_t launch_rows(const void* a, const void* a_scale, const void* b, const
   pdl_launch(fp8_gemv_rows<K, Split, Stages, Chunk, Prefetch, Rows>, dim3(static_cast<unsigned>(n / columns_per_cta)),
              dim3(kThreads), smem, stream, static_cast<const std::uint8_t*>(a), static_cast<const std::uint8_t*>(b),
              static_cast<__nv_bfloat16*>(c), ldc, split, split_stride, static_cast<const std::uint8_t*>(a_scale),
-             static_cast<const std::uint8_t*>(b_scale), rows);
+             static_cast<const std::uint8_t*>(b_scale), rows, gemv_early() ? 1 : 0);
   return cudaGetLastError();
 }
 template <int K, int Split, int Stages, int Chunk, int Prefetch>
