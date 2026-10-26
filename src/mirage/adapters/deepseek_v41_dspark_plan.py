@@ -101,8 +101,24 @@ CONFIDENCE_KERNEL = "deepseek_v41.dspark_confidence.v1"
 # read, each rank keeps its quarter of every row). Before M12: the target's
 # deepseek_v41.lm_head.tp4_local.v2 at capacity 5 on the target's FP32 quarter.
 LM_HEAD_KERNEL = "deepseek_v41.dspark_lm_head.tp4_local_bf16.v1"
+# D4 (H8): the same head on the drafter's FP8 vocab quarter (E4M3 + UE8M0 32 x 32 blocks; an
+# inventory with head_numerics "fp8"). Drafts are not bit-gated; the acceptance was measured
+# (docs/plans/deepseek-v41-d4-drafter-numerics-and-finetune.md).
+LM_HEAD_FP8_KERNEL = "deepseek_v41.dspark_lm_head.tp4_local_fp8.v1"
 NEW_KERNELS = (EMBEDDING_KERNEL, MAIN_PROJ_KERNEL, WINDOW_APPEND_KERNEL, ATTENTION_KERNEL,
                ROUTER_KERNEL, LM_HEAD_KERNEL, MARKOV_KERNEL, CONFIDENCE_KERNEL)
+
+
+def lm_head_kernel(head_numerics: str = "bf16") -> str:
+    """The head kernel of a drafter whose head quarter is stored in ``head_numerics``."""
+    _require(head_numerics in dspark.HEAD_NUMERICS, f"head numerics differ: {head_numerics}")
+    return LM_HEAD_KERNEL if head_numerics == "bf16" else LM_HEAD_FP8_KERNEL
+
+
+def new_kernels(head_numerics: str = "bf16") -> tuple[str, ...]:
+    """NEW_KERNELS with the head kernel of ``head_numerics``."""
+    head = lm_head_kernel(head_numerics)
+    return tuple(head if kernel == LM_HEAD_KERNEL else kernel for kernel in NEW_KERNELS)
 
 # The plugin's workspace formulas (runtime/backends/deepseek_v41_ffn/src/plugin.cpp):
 # small_blas_workspace, mxfp4_colsplit4_workspace_bytes_per_token. The glue kernels
@@ -125,7 +141,8 @@ def _fp8_row_bytes(width: int) -> int:
     return width + width // _FP8_BLOCK * 4
 
 
-def deepseek_v41_dspark_workspace_bytes(geo: dspark.DsparkGeometry) -> dict[str, int]:
+def deepseek_v41_dspark_workspace_bytes(geo: dspark.DsparkGeometry,
+                                        head_numerics: str = "bf16") -> dict[str, int]:
     """Explicit per-node workspace of every drafter kernel (Memory Rule H1/H3).
 
     Reused kernels follow the plugin's own formulas at the drafter's row counts. The
@@ -153,8 +170,9 @@ def deepseek_v41_dspark_workspace_bytes(geo: dspark.DsparkGeometry) -> dict[str,
         EXPERT_KERNEL: rows * _EXPERT_PER_ROW,
         FFN_FINISH_KERNEL: 0,
         HEAD_NORM_KERNEL: 0,
-        # M12: the BF16 gemvx rows twin reads the BF16 input rows directly, no collective.
-        LM_HEAD_KERNEL: 0,
+        # M12: the BF16 gemvx rows twin reads the BF16 input rows directly, no collective
+        # (D4: the FP8 rows twin likewise).
+        lm_head_kernel(head_numerics): 0,
         # M3b-glue: 505 x 8 B (max, index) block partials padded to 4,096 + the
         # WORLD x 8 B gather slots padded to 256 (4,352 B).
         MARKOV_KERNEL: 4_096 + 256,
@@ -169,7 +187,8 @@ def deepseek_v41_dspark_graph_variant(rank: int) -> str:
     return dp.GRAPH_VARIANT.format(rank=rank)
 
 
-def deepseek_v41_dspark_provider_contract(rank: int, geo: dspark.DsparkGeometry) -> dict:
+def deepseek_v41_dspark_provider_contract(rank: int, geo: dspark.DsparkGeometry,
+                                          head_numerics: str = "bf16") -> dict:
     """The drafter's provider contract hashed into graph_sha256: the target's TP4
     contract (heads, o-groups, vocab shard, colsplit4 rows, R4) plus the drafter's own
     placements (docs/plans/deepseek-v41-dspark-drafter.md §3) and the position contract."""
@@ -194,7 +213,9 @@ def deepseek_v41_dspark_provider_contract(rank: int, geo: dspark.DsparkGeometry)
         "main_proj": {"placement": "output-rows", "rows": [geo.hidden // WORLD * rank,
                                                             geo.hidden // WORLD]},
         "markov_head": {"embed": "replicated", "head_rows": [vocab_part * rank, vocab_part]},
-        "lm_head": {"storage": "drafter-bf16-checkpoint-rows", "rows": [vocab_part * rank, vocab_part],
+        "lm_head": {"storage": {"bf16": "drafter-bf16-checkpoint-rows",
+                                "fp8": "drafter-fp8-e4m3-ue8m0-32x32-rows"}[head_numerics],
+                    "rows": [vocab_part * rank, vocab_part],
                     "logits": "rank-local-quarter-of-every-row"},
         "reduction": target["reduction"],
         "collectives": {
@@ -217,7 +238,7 @@ def deepseek_v41_dspark_provider_contract(rank: int, geo: dspark.DsparkGeometry)
 
 # ---- kernel contracts (M3b's specification) -----------------------------------------------
 
-def kernel_contracts(geo: dspark.DsparkGeometry, rank: int) -> dict[str, dict]:
+def kernel_contracts(geo: dspark.DsparkGeometry, rank: int, head_numerics: str = "bf16") -> dict[str, dict]:
     """Inputs/outputs/operands (dtype, shape) and semantics of every NEW drafter kernel.
 
     Shapes are per node; ``launch.tokens`` / ``launch.position`` are E and P as described
@@ -230,7 +251,8 @@ def kernel_contracts(geo: dspark.DsparkGeometry, rank: int) -> dict[str, dict]:
     vocab_part = geo.vocab // WORLD
     r = f".rank{rank}"
     last = dp.layer_id(geo, geo.stages - 1)
-    return {
+    _require(head_numerics in dspark.HEAD_NUMERICS, f"head numerics differ: {head_numerics}")
+    contracts = {
         EMBEDDING_KERNEL: {
             "inputs": [("input.anchor_token", "int64", [1])],
             "outputs": [("activation.embedding", "bf16", [B, hc, d]),
@@ -387,6 +409,24 @@ def kernel_contracts(geo: dspark.DsparkGeometry, rank: int) -> dict[str, dict]:
                 f"{B * 8}-byte pack that saves a launch."),
         },
     }
+    if head_numerics == "fp8":
+        contracts.pop(LM_HEAD_KERNEL)
+        contracts[LM_HEAD_FP8_KERNEL] = {
+            "inputs": [("activation.head.input", "bf16", [B, d])],
+            "outputs": [("activation.logits", "fp32", [B, geo.vocab])],
+            "resident_operands": [(f"resident.head.weight{r}", "fp8_e4m3", [vocab_part, d]),
+                                  (f"resident.head.scale{r}", "uint8",
+                                   [vocab_part // _FP8_BLOCK, d // _FP8_BLOCK])],
+            "collectives": [],
+            "semantics": (
+                "D4 (H8): logits[i, 32,320 r + v] = sum_j float(x_i[j]) * float(E4M3 W[v][j]) * "
+                "2^(S[v / 32][j / 32] - 127) in FP32 for the B block rows and this rank's vocab rows "
+                "v < 32,320, the weights being the checkpoint's BF16 rows quantized per 32 x 32 block "
+                "(deepseek_v41_dspark_head_fp8: power-of-two scales, E4M3 round-to-nearest-even); one "
+                "weight read for the B rows (the FP8 gemvx rows twin, mirage_v41_lm_head_fp8_rows); the "
+                "other ranks' quarters of each row are left unwritten. Drafts are not bit-gated."),
+        }
+    return contracts
 
 
 # What the reused target kernels must admit beyond today's contract (plugin.cpp facts).
@@ -449,8 +489,10 @@ def compile_deepseek_v41_dspark_rank_plan(
              "identity is incomplete")
     _require(geo.heads % WORLD == 0 and geo.o_groups % WORLD == 0 and geo.vocab % WORLD == 0 and
              geo.hidden % WORLD == 0, f"heads, o_groups, vocab and hidden must split {WORLD} ways")
+    head_numerics = inventory.head_numerics
+    _require(head_numerics in dspark.HEAD_NUMERICS, f"head numerics differ: {head_numerics}")
     if workspace_bytes is None:
-        workspace_bytes = deepseek_v41_dspark_workspace_bytes(geo)
+        workspace_bytes = deepseek_v41_dspark_workspace_bytes(geo, head_numerics)
     _require(type(workspace_bytes) is dict and all(
         type(k) is str and k and type(v) is int and 0 <= v < 1 << 63 for k, v in workspace_bytes.items()),
         "workspace map is malformed")
@@ -595,7 +637,13 @@ def compile_deepseek_v41_dspark_rank_plan(
     node("draft_norm", HEAD_NORM_KERNEL, [hidden, pre_mix], [head_input],
          operands_=[stage_ref(geo.stages - 1, "norm.weight")])
     logits = buffer("activation.logits", "fp32", (B, geo.vocab))
-    node("lm_head", LM_HEAD_KERNEL, [head_input], [logits], operands_=[ref("head.weight")])
+    if head_numerics == "fp8":  # D4 (H8): the FP8 values and their UE8M0 scales
+        head_views = [f"resident.head.weight.rank{rank}", f"resident.head.scale.rank{rank}"]
+        _require(all(any(o.get("view_id") == v for o in operands) for v in head_views),
+                 "FP8 head views are missing")
+    else:
+        head_views = [ref("head.weight")]
+    node("lm_head", lm_head_kernel(head_numerics), [head_input], [logits], operands_=head_views)
 
     # -- (d) Markov: B sequential steps, tok_0 = the anchor token ---------------------------
     tokens = [anchor]
@@ -638,7 +686,7 @@ def compile_deepseek_v41_dspark_rank_plan(
     # graph_sha256 exactly as the target computes it, over the drafter's provider contract.
     plan["identity"]["graph_sha256"] = deepseek_v41_graph_sha256(
         plan, config_canonical_sha256=identity["config_sha256"],
-        provider_contract=deepseek_v41_dspark_provider_contract(rank, geo))
+        provider_contract=deepseek_v41_dspark_provider_contract(rank, geo, head_numerics))
     validate_model_plan(plan)
     return plan
 

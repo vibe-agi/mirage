@@ -67,6 +67,9 @@ ALIGNMENT = 4096
 LAYOUT = tx.LAYOUT
 EXPERT_ROLES = {role for role, *_ in tx.ROLES}   # w1.weight, w1.scale, w2.weight, ...
 WORLD = 4
+# D4 (H8): transform suffixes of the FP8 head quarter's two views (after tp4-rank{r}-rows-).
+HEAD_FP8_VALUES = "fp8-e4m3-32x32"
+HEAD_FP8_SCALES = "ue8m0-32x32"
 
 
 def _require(condition: bool, message: str) -> None:
@@ -215,6 +218,22 @@ def resident_views(inv: dspark.DsparkInventory, rank: int, world: int = WORLD,
                  f"resident placement differs: {tensor.name} {shard.placement}")
         dtype = _SOURCE_DTYPES.get(tensor.dtype)
         _require(dtype is not None, f"resident dtype differs: {tensor.name} {tensor.dtype}")
+        if tensor.component == "target_head" and inv.head_numerics == "fp8":
+            # D4 (H8): the head quarter's rows as E4M3 values and UE8M0 32 x 32 block scales
+            # (deepseek_v41_dspark_head_fp8), two views cut from the same BF16 rows.
+            _require(shard.placement == "rows" and tensor.dtype == "BF16", "FP8 head source differs")
+            rows, cols = shard.shape
+            base = f"resident.{tensor.name}.rank{rank}"
+            views.append(ResidentView(base, tensor.name, tensor.stage, tensor.component,
+                                      f"tp{world}-rank{rank}-rows-{HEAD_FP8_VALUES}", "fp8_e4m3", 1,
+                                      (rows, cols), tensor.shape))
+            views.append(ResidentView(f"resident.head.scale.rank{rank}", tensor.name, tensor.stage,
+                                      tensor.component, f"tp{world}-rank{rank}-rows-{HEAD_FP8_SCALES}",
+                                      "uint8", 1, (rows // dspark.FP8_BLOCK, cols // dspark.FP8_BLOCK),
+                                      tensor.shape))
+            _require(views[-1].bytes + views[-2].bytes ==
+                     dspark.head_quarter_bytes(inv.geometry, world, "fp8"), "FP8 head view bytes differ")
+            continue
         if shard.placement == "replicated":
             view_id, transform = "resident." + tensor.name, "identity"
         else:
@@ -229,7 +248,9 @@ def resident_views(inv: dspark.DsparkInventory, rank: int, world: int = WORLD,
 
 def cut_resident_view(view: ResidentView, payload: bytes, rank: int, world: int = WORLD) -> bytes:
     """The view's bytes out of its whole official tensor (the target's transforms)."""
-    source_bytes = view.element_bytes
+    fp8_head = view.transform in (f"tp{world}-rank{rank}-rows-{HEAD_FP8_VALUES}",
+                                  f"tp{world}-rank{rank}-rows-{HEAD_FP8_SCALES}")
+    source_bytes = 2 if fp8_head else view.element_bytes  # D4: the FP8 head views come from BF16 rows
     for dim in view.source_shape:
         source_bytes *= dim
     _require(len(payload) == source_bytes, f"source payload differs: {view.name}")
@@ -239,6 +260,13 @@ def cut_resident_view(view: ResidentView, payload: bytes, rank: int, world: int 
         out = _rank_rows(payload, rank, world)
     elif view.transform == f"tp{world}-rank{rank}-columns":
         out = _rank_columns(payload, view.source_shape, rank, world)
+    elif view.transform in (f"tp{world}-rank{rank}-rows-{HEAD_FP8_VALUES}",
+                            f"tp{world}-rank{rank}-rows-{HEAD_FP8_SCALES}"):
+        from . import deepseek_v41_dspark_head_fp8 as head_fp8
+        rows = view.source_shape[0] // world
+        values, scales = head_fp8.quantize_head_rows(_rank_rows(payload, rank, world), rows,
+                                                     view.source_shape[1])
+        out = values if view.transform.endswith(HEAD_FP8_VALUES) else scales
     else:
         raise MirageError(f"DeepSeek-V4.1 dspark package: transform differs: {view.transform}")
     _require(len(out) == view.bytes, f"cut bytes differ: {view.view_id}")

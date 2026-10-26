@@ -45,6 +45,9 @@ extern "C" {
 /* M12: the head over the 5 block rows on the drafter's own BF16 vocab quarter (the
  * decode's BF16 gemvx chain, mirage_v41_lm_head_bf16_rows; no workspace, no collective). */
 #define MIRAGE_V41_DSPARK_LM_HEAD_KERNEL_ID "deepseek_v41.dspark_lm_head.tp4_local_bf16.v1"
+/* D4 (H8): the same head on the drafter's FP8 vocab quarter (E4M3 + UE8M0 32 x 32 blocks,
+ * mirage_v41_lm_head_fp8_rows; no workspace, no collective). */
+#define MIRAGE_V41_DSPARK_LM_HEAD_FP8_KERNEL_ID "deepseek_v41.dspark_lm_head.tp4_local_fp8.v1"
 /* Pinned workspace bytes (the Plan's deepseek_v41_dspark_workspace_bytes must equal
  * them). main_proj: act_quant of the 128 input rows (FP8 [128][15360] + UE8M0 bytes
  * [128][480]) + the gathered BF16 [4][128][1280] staging = 3,338,240. Markov: 505 x 8 B
@@ -56,6 +59,7 @@ extern "C" {
 #define MIRAGE_V41_DSPARK_MARKOV_PAIRS_OFFSET 4096
 #define MIRAGE_V41_DSPARK_CONFIDENCE_WORKSPACE_BYTES 0
 #define MIRAGE_V41_DSPARK_LM_HEAD_WORKSPACE_BYTES 0
+#define MIRAGE_V41_DSPARK_LM_HEAD_FP8_WORKSPACE_BYTES 0
 
 /* Embedding (forward_embed): rows 0..rows-1 of hidden BF16 [rows][4][5120] get
  * the 4 hc copies of embed[ids[j]] with ids = [anchor[0], noise, noise, ...],

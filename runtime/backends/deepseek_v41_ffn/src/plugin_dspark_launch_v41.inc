@@ -591,6 +591,23 @@ std::int32_t launch_dspark_lm_head(ResidentInstance& instance, const ResidentLau
              : dspark_failure;
 }
 
+// deepseek_v41.dspark_lm_head.tp4_local_fp8.v1 (D4, H8): the same logits layout as the M12
+// head, from the drafter's FP8 vocab quarter (E4M3 values, UE8M0 32 x 32 scales) through the FP8
+// gemvx rows twin (one weight read for the 5 block rows, FP32 accumulation). Drafts are not
+// bit-gated; its acceptance was measured (docs/plans/deepseek-v41-d4-drafter-numerics-and-finetune.md).
+std::int32_t launch_dspark_lm_head_fp8(ResidentInstance& instance, const ResidentLaunchV1& request,
+                                       CUstream stream) noexcept {
+  auto* logits = static_cast<float*>(request.outputs[0]) +
+                 static_cast<std::size_t>(instance.rank) * static_cast<std::size_t>(dspark_vocab_part);
+  return mirage_v41_lm_head_fp8_rows(request.inputs[0], static_cast<long long>(hidden),
+                                     request.resident_operands[0], request.resident_operands[1], logits,
+                                     static_cast<long long>(dspark_vocab), static_cast<int>(dspark_vocab_part),
+                                     static_cast<int>(dspark_block), static_cast<int>(hidden),
+                                     reinterpret_cast<cudaStream_t>(stream)) == cudaSuccess
+             ? dspark_success
+             : dspark_failure;
+}
+
 std::int32_t launch_dspark(ResidentInstance& instance, const ResidentLaunchV1& request,
                            DsparkKind kind, CUstream stream) noexcept {
   if (!instance.local || instance.world != 4) return dspark_invalid;
@@ -604,6 +621,7 @@ std::int32_t launch_dspark(ResidentInstance& instance, const ResidentLaunchV1& r
     case DsparkKind::markov: return launch_dspark_markov(instance, request, stream);
     case DsparkKind::confidence: return launch_dspark_confidence(request, stream);
     case DsparkKind::lm_head: return launch_dspark_lm_head(instance, request, stream);
+    case DsparkKind::lm_head_fp8: return launch_dspark_lm_head_fp8(instance, request, stream);
     case DsparkKind::none: break;
   }
   return dspark_invalid;

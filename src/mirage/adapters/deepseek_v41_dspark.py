@@ -232,6 +232,22 @@ def shared_specs(geo: DsparkGeometry) -> tuple[DsparkTensor, ...]:
     )
 
 
+# D4 (H8): how the drafter stores its own head quarter. "bf16": the checkpoint's BF16 rows (M12);
+# "fp8": the same rows as E4M3 values + one UE8M0 scale per 32 x 32 block
+# (deepseek_v41_dspark_head_fp8; two views per rank). Drafts are not bit-gated.
+HEAD_NUMERICS = ("bf16", "fp8")
+
+
+def head_quarter_bytes(geo: "DsparkGeometry", world: int, numerics: str) -> int:
+    """Bytes of one rank's head quarter in ``numerics`` (values + scales for fp8)."""
+    _require(numerics in HEAD_NUMERICS, f"head numerics differ: {numerics}")
+    rows = geo.vocab // world
+    if numerics == "bf16":
+        return rows * geo.hidden * 2
+    _require(rows % FP8_BLOCK == 0 and geo.hidden % FP8_BLOCK == 0, "FP8 head blocks do not tile")
+    return rows * geo.hidden + rows // FP8_BLOCK * (geo.hidden // FP8_BLOCK)
+
+
 @dataclass(frozen=True)
 class DsparkInventory:
     geometry: DsparkGeometry
@@ -239,6 +255,7 @@ class DsparkInventory:
     shared: tuple[DsparkTensor, ...]
     shards: Mapping[str, str]          # name -> safetensors file (from the index)
     headers_checked: bool
+    head_numerics: str = "bf16"        # D4: HEAD_NUMERICS (dataclasses.replace to select fp8)
 
     @property
     def total_bytes(self) -> int:
@@ -454,7 +471,10 @@ def rank_bytes(inv: DsparkInventory, world: int = 4) -> list[dict]:
         by: dict[str, int] = {}
         shards = {shard.name: shard for shard in rank_layout(inv, world, rank)}
         for tensor in inv.owned:
-            by[tensor.component] = by.get(tensor.component, 0) + shards[tensor.name].bytes
+            size = shards[tensor.name].bytes
+            if tensor.component == "target_head":  # the drafter's own head quarter (M12 / D4)
+                size = head_quarter_bytes(inv.geometry, world, inv.head_numerics)
+            by[tensor.component] = by.get(tensor.component, 0) + size
         out.append({"rank": rank, "bytes": sum(by.values()), "by_component": by})
     return out
 
@@ -503,8 +523,7 @@ def draft_step_cost(inv: DsparkInventory, world: int = 4, rank: int = 0, *,
         else:
             add(tensor.component, shard.bytes)
     add("routed_expert", geo.stages * union * expert_rank_bytes(inv, world, rank))
-    head = shards["head.weight"]
-    add("target_head", head.bytes)
+    add("target_head", head_quarter_bytes(geo, world, inv.head_numerics))
     add("target_embed", geo.hidden * 2)  # the row of t (noise rows are a constant)
     width = geo.hidden
     collectives = [] if world == 1 else [
