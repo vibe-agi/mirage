@@ -30,13 +30,16 @@ namespace mirage::tp2_serving {
 // an invalid token). Rank 0 only: T(k) is wall time, so followers never
 // recompute k; they check the drafted tokens rank 0 sends.
 struct DsparkScheduleConfig final {
-  std::size_t k_max{5};
+  // D1: up to 7 drafts (the verify span's 8 rows): DSpark proposes at most 5,
+  // the suffix drafts (serve/suffix_drafter.hpp) up to 7.
+  std::size_t k_max{7};
   double min_survival{0.1};
   double confidence_clamp{60.0};
   double temperature{1.0};
-  // T(k) seeds in ms (k = 0..5): the W0/W1 phase split of 2026-10-22 (decode
-  // step ~30 ms, verify span 60-85 ms at 2..6 rows) plus the draft step seed.
-  std::array<double, 6> step_seed_ms{30.0, 60.0, 66.0, 72.0, 79.0, 85.0};
+  // T(k) seeds in ms (k = 0..7): the W0/W1 phase split of 2026-10-22 (decode
+  // step ~30 ms, verify span 60-85 ms at 2..6 rows) plus the draft step seed;
+  // k = 6, 7 continue the +6 ms per row of the seeds (D1).
+  std::array<double, 8> step_seed_ms{30.0, 60.0, 66.0, 72.0, 79.0, 85.0, 91.0, 97.0};
   double draft_seed_ms{5.0};
   double ema_alpha{0.1};
   // false: T(k) stays at the seeds (observations are dropped; deterministic tests).
@@ -47,7 +50,7 @@ struct DsparkScheduleConfig final {
   // 1 / (sum of every request's time per token), so the per-request optimum
   // (this rule) is also the interleaved optimum once switches keep accepted
   // rows (carry): the default does not cap.
-  std::size_t concurrent_k{5};
+  std::size_t concurrent_k{7};
   std::size_t concurrent_window{8};
   // Tuning A/B (2026-10-22): > 0 drafts exactly min(fixed_k, cap) tokens every
   // step (no throughput rule, no survival bound); 0 = the rule.
@@ -56,7 +59,7 @@ struct DsparkScheduleConfig final {
 
 class DsparkSchedule final {
  public:
-  static constexpr std::size_t max_k = 5;
+  static constexpr std::size_t max_k = 7;
 
   explicit DsparkSchedule(DsparkScheduleConfig config = {}) : config_(config) {
     if (config_.k_max > max_k) config_.k_max = max_k;

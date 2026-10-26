@@ -120,14 +120,14 @@ struct Environment {
 void drafter_environment_cases() {
   Environment environment;
   auto config = serve::speculation_from_environment();
-  expect(config.drafter == tp2::DrafterKind::lookup && config.dspark.k_max == 5,
+  expect(config.drafter == tp2::DrafterKind::lookup && config.dspark.k_max == 7,
          "without the DSpark drafter the lookup drafter is the default");
-  expect(config.dspark.concurrent_k == 5 && config.carry, "M9c defaults: no concurrent cap, carry on");
+  expect(config.dspark.concurrent_k == 7 && config.carry, "M9c defaults: no concurrent cap, carry on");
   setenv("MIRAGE_V41_DSPARK_CONCURRENT_K", "0", 1);
   setenv("MIRAGE_V41_SPEC_CARRY", "0", 1);
   config = serve::speculation_from_environment();
   expect(config.dspark.concurrent_k == 0 && !config.carry, "DSPARK_CONCURRENT_K=0 and SPEC_CARRY=0");
-  for (const char* bad : {"6", "x", "-1"}) {
+  for (const char* bad : {"8", "x", "-1"}) {
     setenv("MIRAGE_V41_DSPARK_CONCURRENT_K", bad, 1);
     bool refused = false;
     try { static_cast<void>(serve::speculation_from_environment()); } catch (const std::runtime_error&) { refused = true; }

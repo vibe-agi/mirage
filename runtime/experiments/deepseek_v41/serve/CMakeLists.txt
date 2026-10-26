@@ -12,6 +12,12 @@ target_compile_options(mirage_deepseek_v41_pipeline_stage_test PRIVATE -Wall -We
 add_test(NAME mirage_deepseek_v41_pipeline_stage_test COMMAND mirage_deepseek_v41_pipeline_stage_test)
 set_tests_properties(mirage_deepseek_v41_pipeline_stage_test PROPERTIES TIMEOUT 30)
 
+# D1: suffix drafts beside DSpark (suffix_drafter.hpp), host only.
+add_executable(mirage_deepseek_v41_suffix_drafter_test tests/suffix_drafter_test.cpp)
+target_link_libraries(mirage_deepseek_v41_suffix_drafter_test PRIVATE mirage_tp2_serving)
+target_compile_options(mirage_deepseek_v41_suffix_drafter_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME mirage_deepseek_v41_suffix_drafter_test COMMAND mirage_deepseek_v41_suffix_drafter_test)
+set_tests_properties(mirage_deepseek_v41_suffix_drafter_test PROPERTIES TIMEOUT 120)
 add_executable(mirage_deepseek_v41_speculation_policy_test tests/speculation_policy_test.cpp)
 target_link_libraries(mirage_deepseek_v41_speculation_policy_test PRIVATE mirage_tp2_serving)
 target_compile_options(mirage_deepseek_v41_speculation_policy_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
