@@ -4,7 +4,7 @@
 target.json), --serve-session -> --resident-gate, the deployment hash -> the d1 target's sha,
 plus extra envs. Prints the container name. Never touches the live release or its containers.
 
-usage: make_gate.py RANK TAG [ENV=VALUE ...]
+usage: make_gate.py RANK TAG [ENV=VALUE | --mount=SPEC ...]
 """
 import hashlib
 import json
@@ -19,7 +19,10 @@ REL = "/home/null/tp4-agents/d1/rel"
 
 def main():
     rank, tag = int(sys.argv[1]), sys.argv[2]
-    extra = sys.argv[3:]
+    # ENV=VALUE overrides (replacing the live value) and --mount=... docker arguments (D4 H8 tree).
+    args = [a.replace("{rank}", str(rank)) for a in sys.argv[3:]]  # the launcher's per-rank template
+    mounts = [a for a in args if a.startswith("--mount=")]
+    extra = [a for a in args if not a.startswith("--mount=")]
     for f in ("peer.key", "operator-nonce", "seccomp.json", "tp4-ring.env"):
         src, dst = os.path.join(LIVE, f), os.path.join(REL, f)
         if os.path.exists(src):
@@ -62,7 +65,7 @@ def main():
     if any("tp4-20261022-v1" in a for a in out):
         raise SystemExit("a live release path survived the rewrite")
     i = out.index("--entrypoint=" + REL + "/serve")
-    env = []
+    env = list(mounts)
     for e in extra:
         env += ["--env", e]
     out = out[:i] + env + out[i:]
