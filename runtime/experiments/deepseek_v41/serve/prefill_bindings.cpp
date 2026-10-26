@@ -2801,7 +2801,15 @@ std::optional<std::int64_t> PrefillSession::word_ready() {
 }
 
 void PrefillSession::engram_warm(std::uint64_t position, std::span<const std::int64_t> tokens) {
-  if (impl_->config.boundary_role != BoundaryRole::full_model || !binding_ready() || impl_->external_busy) return;
+  // Not binding_ready(): the warm runs right after the early draft step, while
+  // the verify span is still provisional (span_verify_ until the COMMIT), which
+  // binding_ready() refuses; that skipped ~97 % of the warms live. The warm
+  // reads token-cache positions below the next span (the provisional span's
+  // accepted rows or older) and only submits to the row service, so it needs
+  // no span running, nothing failed and a healthy session.
+  if (impl_->config.boundary_role != BoundaryRole::full_model || impl_->external_busy || impl_->external_failed ||
+      impl_->session.snapshot().poisoned)
+    return;
   impl_->port.engram_warm(position, tokens);
 }
 
