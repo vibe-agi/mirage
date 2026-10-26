@@ -78,10 +78,8 @@ cudaError_t hc_pre(const MirageV41Prefill& k, const void* hc, const float* pre, 
   CUdeviceptr in = reinterpret_cast<CUdeviceptr>(hc), p = reinterpret_cast<CUdeviceptr>(pre),
               o = reinterpret_cast<CUdeviceptr>(out);
   std::array<void*, 3> arguments{&in, &p, &o};
-  return cuLaunchKernel(k.hc_pre, 20, static_cast<unsigned>(rows), 1, 256, 1, 1, 0,
-                        reinterpret_cast<CUstream>(stream), arguments.data(), nullptr) == CUDA_SUCCESS
-             ? cudaSuccess
-             : cudaErrorLaunchFailure;
+  // glue.cu kernels start with MIRAGE_V41_PDL_ENTRY (A1: programmatic launch).
+  return pdl_launch_driver(k.hc_pre, 20, static_cast<unsigned>(rows), 256, 0, stream, arguments.data());
 }
 
 // x = rmsnorm(hc_pre(hc, pre)) (5120 elements): P2's one-pass twin, or the glue
@@ -128,10 +126,7 @@ cudaError_t rmsnorm(const MirageV41Prefill& k, const void* in, const void* weigh
   int n = elements;
   std::array<void*, 4> arguments{&pi, &pw, &po, &n};
   // The decode's tokens == 1 geometry: one CTA of 512 x 1 threads per row.
-  return cuLaunchKernel(k.rmsnorm, static_cast<unsigned>(rows), 1, 1, 512, 1, 1, 0,
-                        reinterpret_cast<CUstream>(stream), arguments.data(), nullptr) == CUDA_SUCCESS
-             ? cudaSuccess
-             : cudaErrorLaunchFailure;
+  return pdl_launch_driver(k.rmsnorm, static_cast<unsigned>(rows), 1, 512, 0, stream, arguments.data());
 }
 
 // ------------------------------------------------------------------- RoPE twins
@@ -161,6 +156,7 @@ template <bool Table>
 __global__ void rope_kernel(const __nv_bfloat16* in, long long ld_in, long long chunk_in, __nv_bfloat16* out,
                             long long ld_out, long long chunk_out, int heads, const float* table, int p0, int step,
                             int inverse, int copy_all) {
+  MIRAGE_V41_PDL_ENTRY();
   const int per_head = copy_all ? 64 : 8;
   const int index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (index >= heads * per_head) return;
@@ -190,6 +186,7 @@ __global__ void rope_kernel(const __nv_bfloat16* in, long long ld_in, long long 
 // glue deepseek_v41_index_rope: dims 64..127 of heads of 128.
 __global__ void index_rope_kernel(__nv_bfloat16* values, int heads, const float* table, int p0, int step,
                                   int period, long long period_stride) {
+  MIRAGE_V41_PDL_ENTRY();
   const int index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (index >= heads * 32) return;
   const int row = static_cast<int>(blockIdx.y);
@@ -206,6 +203,7 @@ __global__ void index_rope_kernel(__nv_bfloat16* values, int heads, const float*
 }
 
 __global__ void copy_rows(const uint4* __restrict__ in, uint4* __restrict__ out, long long count) {
+  MIRAGE_V41_PDL_ENTRY();
   const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i < count) out[i] = in[i];
 }
@@ -220,13 +218,13 @@ cudaError_t rope_rows(const void* in, long long ld_in, long long chunk_in, void*
   const int threads = heads * (copy_all ? 64 : 8);
   const dim3 grid(static_cast<unsigned>((threads + 255) / 256), static_cast<unsigned>(rows));
   if (table != nullptr)
-    rope_kernel<true><<<grid, 256, 0, stream>>>(static_cast<const __nv_bfloat16*>(in), ld_in, chunk_in,
-                                                 static_cast<__nv_bfloat16*>(out), ld_out, chunk_out, heads, table, p0,
-                                                 step, inverse ? 1 : 0, copy_all ? 1 : 0);
+    pdl_launch(rope_kernel<true>, dim3(grid), dim3(256), 0, stream, static_cast<const __nv_bfloat16*>(in), ld_in,
+               chunk_in, static_cast<__nv_bfloat16*>(out), ld_out, chunk_out, heads, table, p0, step, inverse ? 1 : 0,
+               copy_all ? 1 : 0);
   else
-    rope_kernel<false><<<grid, 256, 0, stream>>>(static_cast<const __nv_bfloat16*>(in), ld_in, chunk_in,
-                                                  static_cast<__nv_bfloat16*>(out), ld_out, chunk_out, heads, table,
-                                                  p0, step, inverse ? 1 : 0, copy_all ? 1 : 0);
+    pdl_launch(rope_kernel<false>, dim3(grid), dim3(256), 0, stream, static_cast<const __nv_bfloat16*>(in), ld_in,
+               chunk_in, static_cast<__nv_bfloat16*>(out), ld_out, chunk_out, heads, table, p0, step, inverse ? 1 : 0,
+               copy_all ? 1 : 0);
   return cudaGetLastError();
 }
 
@@ -236,8 +234,8 @@ cudaError_t index_rope_rows(void* values, int heads, const float* table, int p0,
   if (period <= 0) period = rows;
   if (period_stride <= 0) period_stride = static_cast<long long>(period) * heads * 128;
   const dim3 grid(static_cast<unsigned>((heads * 32 + 255) / 256), static_cast<unsigned>(rows));
-  index_rope_kernel<<<grid, 256, 0, stream>>>(static_cast<__nv_bfloat16*>(values), heads, table, p0, step, period,
-                                              period_stride);
+  pdl_launch(index_rope_kernel, dim3(grid), dim3(256), 0, stream, static_cast<__nv_bfloat16*>(values), heads, table,
+             p0, step, period, period_stride);
   return cudaGetLastError();
 }
 
@@ -355,6 +353,7 @@ __host__ __device__ inline void journal_compressed(const JournalArgs& a, int* fi
 // state -> journal, restore journal -> state for what rows >= accepted wrote.
 template <bool kRestore>
 __global__ void __launch_bounds__(256) journal_kernel(JournalArgs a) {
+  MIRAGE_V41_PDL_ENTRY();
   const JournalLayout l = journal_layout(a.ratio, a.kv_source, a.rows);
   const int b = static_cast<int>(blockIdx.x), t = static_cast<int>(threadIdx.x);
   auto copy = [&](uint4* state, uint4* saved, int vectors) {
@@ -430,13 +429,14 @@ bool journal_valid(const MirageV41PrefillAttentionV1& a, const LayerKind& kind) 
 }
 cudaError_t launch_journal(const JournalArgs& j, bool restore, cudaStream_t stream) {
   const unsigned blocks = static_cast<unsigned>(j.rows + journal_layout(j.ratio, j.kv_source, j.rows).compressed + 1);
-  if (restore) journal_kernel<true><<<blocks, 256, 0, stream>>>(j);
-  else journal_kernel<false><<<blocks, 256, 0, stream>>>(j);
+  if (restore) pdl_launch(journal_kernel<true>, dim3(blocks), dim3(256), 0, stream, j);
+  else pdl_launch(journal_kernel<false>, dim3(blocks), dim3(256), 0, stream, j);
   return cudaGetLastError();
 }
 
 __global__ void commit_ring(const uint4* __restrict__ combined, uint4* __restrict__ ring, int p0, int first_row,
                             int rows) {
+  MIRAGE_V41_PDL_ENTRY();
   // Slot s <- the newest span row r in [first_row, rows) with (p0 + r) % 128 == s.
   const int vector = static_cast<int>(threadIdx.x);  // 64 x 16 B per row
   const int slot = static_cast<int>(blockIdx.x);
@@ -485,6 +485,7 @@ __device__ __forceinline__ int select_int(const int (&values)[kMaxBanks + 1], in
 template <bool Table>
 __global__ void rope_banks_kernel(__nv_bfloat16* values, long long ld, long long chunk, int heads, const float* table,
                                   BankRows banks, int inverse) {
+  MIRAGE_V41_PDL_ENTRY();
   const int index = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   if (index >= heads * 8) return;
   const int row = static_cast<int>(blockIdx.y);
@@ -510,11 +511,11 @@ cudaError_t rope_banks(void* values, long long ld, long long chunk, int heads, c
   if (rows <= 0) return cudaSuccess;
   const dim3 grid(static_cast<unsigned>((heads * 8 + 255) / 256), static_cast<unsigned>(rows));
   if (table != nullptr)
-    rope_banks_kernel<true><<<grid, 256, 0, stream>>>(static_cast<__nv_bfloat16*>(values), ld, chunk, heads, table,
-                                                      banks, inverse ? 1 : 0);
+    pdl_launch(rope_banks_kernel<true>, dim3(grid), dim3(256), 0, stream, static_cast<__nv_bfloat16*>(values), ld,
+               chunk, heads, table, banks, inverse ? 1 : 0);
   else
-    rope_banks_kernel<false><<<grid, 256, 0, stream>>>(static_cast<__nv_bfloat16*>(values), ld, chunk, heads, table,
-                                                       banks, inverse ? 1 : 0);
+    pdl_launch(rope_banks_kernel<false>, dim3(grid), dim3(256), 0, stream, static_cast<__nv_bfloat16*>(values), ld,
+               chunk, heads, table, banks, inverse ? 1 : 0);
   return cudaGetLastError();
 }
 
@@ -526,6 +527,7 @@ struct BankRings {
 };
 __global__ void assemble_windows(BankRings rings, BankRows banks, const uint4* __restrict__ staged,
                                  uint4* __restrict__ combined) {
+  MIRAGE_V41_PDL_ENTRY();
   const int g = static_cast<int>(blockIdx.x), v = static_cast<int>(threadIdx.x);
   // Bank of combined row g: the last b with 128 b + begin[b] <= g.
   int bank = 0;
@@ -543,6 +545,7 @@ struct BankRingsOut {
   uint4* ring[kMaxBanks];
 };
 __global__ void commit_rings(const uint4* __restrict__ combined, BankRingsOut rings, BankRows banks) {
+  MIRAGE_V41_PDL_ENTRY();
   const int bank = static_cast<int>(blockIdx.y);
   const int vector = static_cast<int>(threadIdx.x);
   const int slot = static_cast<int>(blockIdx.x);
@@ -778,8 +781,8 @@ cudaError_t mirage_v41_prefill_attention(const MirageV41Prefill* prefill, const 
   mark_stage("act_quant_x", stream);
   // (4) Window KV of rows [P, M): kv GEMM (twin of the kv cubin), kv_norm, RoPE, quant_kv_inplace;
   //     the ring's previous rows first (the queries' window reaches back).
-  copy_rows<<<static_cast<unsigned>((128 * 64 + 255) / 256), 256, 0, stream>>>(
-      static_cast<const uint4*>(a->window), reinterpret_cast<uint4*>(combined), 128 * 64);
+  pdl_launch(copy_rows, dim3(static_cast<unsigned>((128 * 64 + 255) / 256)), dim3(256), 0, stream,
+             static_cast<const uint4*>(a->window), reinterpret_cast<uint4*>(combined), 128 * 64);
   V5_TRY(cudaGetLastError());
   mark_stage("window_kv.ring_copy", stream);
   __nv_bfloat16* window_rows = combined + static_cast<std::size_t>(128 + P) * 512;
@@ -959,8 +962,8 @@ cudaError_t mirage_v41_prefill_attention(const MirageV41Prefill* prefill, const 
     mark_stage("ffn_input", stream);
   }
   // (11) Ring commit: each slot takes the newest span row with window KV.
-  commit_ring<<<128, 64, 0, stream>>>(reinterpret_cast<const uint4*>(combined), static_cast<uint4*>(a->window), p0, P,
-                                      M);
+  pdl_launch(commit_ring, dim3(128), dim3(64), 0, stream, reinterpret_cast<const uint4*>(combined),
+             static_cast<uint4*>(a->window), p0, P, M);
   V5_TRY(cudaGetLastError());
   mark_stage("ring_commit", stream);
 #undef V5_TRY
@@ -1099,8 +1102,8 @@ cudaError_t mirage_v41_prefill_attention_banks(const MirageV41Prefill* prefill, 
   {
     BankRings rings{};
     for (int b = 0; b < count; ++b) rings.ring[b] = static_cast<const uint4*>(banks[b].window);
-    assemble_windows<<<static_cast<unsigned>(128 * count + M), 64, 0, stream>>>(
-        rings, rows, reinterpret_cast<const uint4*>(staged), reinterpret_cast<uint4*>(combined));
+    pdl_launch(assemble_windows, dim3(static_cast<unsigned>(128 * count + M)), dim3(64), 0, stream, rings, rows,
+               reinterpret_cast<const uint4*>(staged), reinterpret_cast<uint4*>(combined));
     J2_TRY(cudaGetLastError());
   }
   mark_stage("window_kv", stream);
@@ -1264,8 +1267,8 @@ cudaError_t mirage_v41_prefill_attention_banks(const MirageV41Prefill* prefill, 
   {
     BankRingsOut rings{};
     for (int b = 0; b < count; ++b) rings.ring[b] = static_cast<uint4*>(banks[b].window);
-    commit_rings<<<dim3(128, static_cast<unsigned>(count)), 64, 0, stream>>>(reinterpret_cast<const uint4*>(combined),
-                                                                             rings, rows);
+    pdl_launch(commit_rings, dim3(dim3(128, static_cast<unsigned>(count))), dim3(64), 0, stream,
+               reinterpret_cast<const uint4*>(combined), rings, rows);
     J2_TRY(cudaGetLastError());
   }
   mark_stage("ring_commit", stream);

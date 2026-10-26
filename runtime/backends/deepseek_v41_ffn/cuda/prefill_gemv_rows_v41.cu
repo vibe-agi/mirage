@@ -93,6 +93,7 @@ __global__ void __launch_bounds__(kThreads) fp8_gemv_rows(const std::uint8_t* __
                                                           long long split_stride,
                                                           const std::uint8_t* __restrict__ scales_a,
                                                           const std::uint8_t* __restrict__ scales_b, int rows) {
+  MIRAGE_V41_PDL_ENTRY();
   using L = Smem<K, Split, Stages, Chunk, Rows>;
   constexpr int blocks = L::blocks;
   constexpr int slice_blocks = blocks / Split;
@@ -216,10 +217,10 @@ cudaError_t launch_rows(const void* a, const void* a_scale, const void* b, const
   static const cudaError_t configured = cudaFuncSetAttribute(
       fp8_gemv_rows<K, Split, Stages, Chunk, Prefetch, Rows>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
   if (configured != cudaSuccess) return configured;
-  fp8_gemv_rows<K, Split, Stages, Chunk, Prefetch, Rows><<<static_cast<unsigned>(n / columns_per_cta), kThreads, smem,
-                                                            stream>>>(
-      static_cast<const std::uint8_t*>(a), static_cast<const std::uint8_t*>(b), static_cast<__nv_bfloat16*>(c), ldc,
-      split, split_stride, static_cast<const std::uint8_t*>(a_scale), static_cast<const std::uint8_t*>(b_scale), rows);
+  pdl_launch(fp8_gemv_rows<K, Split, Stages, Chunk, Prefetch, Rows>, dim3(static_cast<unsigned>(n / columns_per_cta)),
+             dim3(kThreads), smem, stream, static_cast<const std::uint8_t*>(a), static_cast<const std::uint8_t*>(b),
+             static_cast<__nv_bfloat16*>(c), ldc, split, split_stride, static_cast<const std::uint8_t*>(a_scale),
+             static_cast<const std::uint8_t*>(b_scale), rows);
   return cudaGetLastError();
 }
 template <int K, int Split, int Stages, int Chunk, int Prefetch>
@@ -288,6 +289,7 @@ namespace {
 // 16-byte copies: (part, row) per block; bf16 [world][rows][part] -> [rows][world * part].
 __global__ void kv_parts_to_rows(const uint4* __restrict__ staging, int rows, int part_vectors,
                                  uint4* __restrict__ kv) {
+  MIRAGE_V41_PDL_ENTRY();
   const int index = static_cast<int>(blockIdx.x);
   const int p = index / rows, r = index % rows;
   const int world = static_cast<int>(gridDim.x) / rows;
@@ -303,8 +305,8 @@ cudaError_t engram_kv_parts(const void* staging, int rows, int world, void* kv, 
       columns % (32 * world) != 0 || misaligned(staging, 16) || misaligned(kv, 16))
     return cudaErrorInvalidValue;
   const int part_vectors = columns / world * 2 / 16;
-  kv_parts_to_rows<<<static_cast<unsigned>(world * rows), 256, 0, stream>>>(static_cast<const uint4*>(staging), rows,
-                                                                            part_vectors, static_cast<uint4*>(kv));
+  pdl_launch(kv_parts_to_rows, dim3(static_cast<unsigned>(world * rows)), dim3(256), 0, stream,
+             static_cast<const uint4*>(staging), rows, part_vectors, static_cast<uint4*>(kv));
   return cudaGetLastError();
 }
 

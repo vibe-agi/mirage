@@ -3,6 +3,7 @@
 // launcher reproduces, row by row, the named C1 decode kernel or cuBLAS call.
 #pragma once
 
+#include "pdl_launch_v41.hpp"
 #include "prefill_v41.hpp"
 
 #include <cuda.h>
@@ -10,6 +11,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <utility>
 
 struct MirageV41Prefill {
   CUcontext context{};
@@ -268,6 +271,57 @@ cudaError_t wo(const MirageV41Prefill& k, const WoArgs& a, cudaStream_t stream);
 // shape / alignment or with MIRAGE_V41_PREFILL_WO_A_STAGED=0.
 cudaError_t wo_a_rows_staged(const void* x_bf16, const void* w_fp8, const void* scale_e8m0, void* y_bf16, int rows,
                              int groups, cudaStream_t stream);
+
+// ---- A1: programmatic dependent launches of the prefill / span kernels --------
+// The source-built kernels of the attention side (and the glue cubin's hc_pre /
+// rmsnorm) start with MIRAGE_V41_PDL_ENTRY (cuda/pdl_v41.cuh): each waits for its
+// predecessor to complete before it reads or writes anything, so the bytes are
+// those of an ordinary launch and only the ~2 us kernel boundary overlaps (as in
+// the one-token decode). Kernels without the entry (TileLang / fp8_gemm / CSA2
+// cubins, NCCL) keep ordinary launches. MIRAGE_V41_PREFILL_PDL=0 (or
+// MIRAGE_V41_PDL=0) makes these ordinary launches too.
+inline bool prefill_pdl_enabled() noexcept {
+  static const bool enabled = [] {
+    const char* value = std::getenv("MIRAGE_V41_PREFILL_PDL");
+    return mirage_v41_pdl_enabled() && !(value != nullptr && value[0] == '0');
+  }();
+  return enabled;
+}
+template <class... Params, class... Args>
+cudaError_t pdl_launch(void (*kernel)(Params...), dim3 grid, dim3 block, std::size_t shared_bytes,
+                       cudaStream_t stream, Args&&... args) {
+  cudaLaunchAttribute attribute{};
+  attribute.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attribute.val.programmaticStreamSerializationAllowed = 1;
+  cudaLaunchConfig_t config{};
+  config.gridDim = grid;
+  config.blockDim = block;
+  config.dynamicSmemBytes = shared_bytes;
+  config.stream = stream;
+  config.attrs = &attribute;
+  config.numAttrs = prefill_pdl_enabled() ? 1U : 0U;
+  return cudaLaunchKernelEx(&config, kernel, std::forward<Args>(args)...);
+}
+// Driver API, for cubin functions that start with the entry (the glue cubin's).
+inline cudaError_t pdl_launch_driver(CUfunction function, unsigned grid_x, unsigned grid_y, unsigned block_x,
+                                     unsigned shared_bytes, cudaStream_t stream, void** parameters) {
+  CUlaunchAttribute attribute{};
+  attribute.id = CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION;
+  attribute.value.programmaticStreamSerializationAllowed = 1;
+  CUlaunchConfig config{};
+  config.gridDimX = grid_x;
+  config.gridDimY = grid_y;
+  config.gridDimZ = 1;
+  config.blockDimX = block_x;
+  config.blockDimY = 1;
+  config.blockDimZ = 1;
+  config.sharedMemBytes = shared_bytes;
+  config.hStream = reinterpret_cast<CUstream>(stream);
+  config.attrs = &attribute;
+  config.numAttrs = prefill_pdl_enabled() ? 1U : 0U;
+  return cuLaunchKernelEx(&config, function, parameters, nullptr) == CUDA_SUCCESS ? cudaSuccess
+                                                                                  : cudaErrorLaunchFailure;
+}
 
 // ---- misc per-row copies --------------------------------------------------------
 cudaError_t bf16_to_fp32(const void* in, float* out, long long count, cudaStream_t stream);
