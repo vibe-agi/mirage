@@ -226,8 +226,9 @@ int main(int argc, char** argv) try {
   fs::path fixture;
   std::string shard0, shard1, summary_path;
   // 16: the D2 verify span (the replicated gate, above the split twin's 8 rows).
+  // One start per case, ascending (the service consumes positions in order).
   std::vector<int> row_counts{1, 16, 17, 256, 4096};
-  std::vector<std::uint64_t> starts{0, 1000, 5000, 8000};
+  std::vector<std::uint64_t> starts{0, 500, 1000, 5000, 8000};
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
     const auto value = [&](const char* key) -> const char* {
