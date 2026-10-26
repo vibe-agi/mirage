@@ -377,3 +377,56 @@ def test_write_pt_feeds_the_recorder(tmp_path):
     assert stub.calls[-1] == ("draft", 209, generated(9))
     # list runs without touching torch and names both sequences.
     assert mt.main(["list", str(path)]) == 0
+
+
+# ---- D4: the top-32 sidecar of sampled rows --------------------------------------------------------
+
+def topk_header(rank: int = 0) -> bytes:
+    return mt.TOPK_HEADER.pack(mt.TOPK_MAGIC, 1, mt.TOPK, mt.TOPK_RECORD.size, rank, *([0] * 10))
+
+
+def topk_record(slot: int, position: int, index: int, first_id: int = 100) -> bytes:
+    ids = list(range(first_id, first_id + mt.TOPK))
+    logits = [10.0 - 0.25 * j for j in range(mt.TOPK)]
+    return mt.TOPK_RECORD.pack(slot, position, index, 12.5, 0.7, 0.9, 20, 0, *ids, *logits)
+
+
+def test_topk_sidecar_attaches_to_its_rows(tmp_path):
+    recs, tokens = request(0, prompt=10, steps=4)
+    path = write_trace(tmp_path, [(recs, tokens)])
+    rows = {r.position: r for r in mt.read_trace(path).records}
+    # Sampled rows at positions 10 and 12 (record indices from the trace's file order).
+    mt.topk_sidecar(path).write_bytes(topk_header() + topk_record(0, 10, rows[10].index) +
+                                      topk_record(0, 12, rows[12].index, 300))
+    trace = mt.read_trace(path)
+    assert set(trace.topk) == {rows[10].index, rows[12].index}
+    converted = mt.convert(trace, mt.select_sequence(mt.split_sequences(trace.records), 0, None))
+    assert [r.position for r in converted.topk] == [10, 12] and converted.meta["topk_rows"] == 2
+    assert converted.topk[1].ids[0] == 300 and converted.topk[0].temperature == pytest.approx(0.7)
+    # A record naming another row's index, a bad header and a truncated body fail closed.
+    mt.topk_sidecar(path).write_bytes(topk_header() + topk_record(0, 11, rows[10].index))
+    with pytest.raises(mt.TraceError, match="names no matching row"):
+        mt.read_trace(path)
+    mt.topk_sidecar(path).write_bytes(topk_header(rank=1) + topk_record(0, 10, rows[10].index))
+    with pytest.raises(mt.TraceError, match="header differs"):
+        mt.read_trace(path)
+    mt.topk_sidecar(path).write_bytes(topk_header() + topk_record(0, 10, rows[10].index)[:-4])
+    with pytest.raises(mt.TraceError, match="truncated"):
+        mt.read_trace(path)
+
+
+def test_topk_reaches_the_pt(tmp_path):
+    torch = pytest.importorskip("torch")
+    recs, tokens = request(0, prompt=10, steps=4)
+    path = write_trace(tmp_path, [(recs, tokens)])
+    rows = {r.position: r for r in mt.read_trace(path).records}
+    mt.topk_sidecar(path).write_bytes(topk_header() + topk_record(0, 11, rows[11].index))
+    trace = mt.read_trace(path)
+    converted = mt.convert(trace, mt.select_sequence(mt.split_sequences(trace.records), 0, None))
+    out = tmp_path / "trace.pt"
+    mt.write_pt(converted, out)
+    value = torch.load(out)
+    assert value["topk"]["positions"].tolist() == [11]
+    assert tuple(value["topk"]["ids"].shape) == (1, 32) and value["topk"]["logits"][0, 0].item() == 10.0
+    assert value["topk"]["logsumexp"].dtype == torch.float64
+    assert value["topk"]["sampling"][0].tolist() == pytest.approx([0.7, 0.9, 20.0])

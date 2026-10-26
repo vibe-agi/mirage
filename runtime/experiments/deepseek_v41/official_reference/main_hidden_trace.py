@@ -61,6 +61,14 @@ WINDOW = 128  # the official window_size (config.json); append_main keeps min(n,
 
 assert HEADER.size == HEADER_BYTES and PREFIX_BYTES == 48 and RECORD_BYTES == 30768
 
+# D4 fine-tune: the top-32 sidecar of sampled rows (MIRAGE_V41_MAIN_HIDDEN_TRACE_TOPK=1;
+# main_hidden_trace.hpp MainHiddenTraceTopk): 64-byte header, then 304-byte records.
+TOPK_MAGIC = b"MIRMHK01"
+TOPK = 32
+TOPK_HEADER = struct.Struct("<8s14I")      # magic, schema, k, record_bytes, rank, reserved x 10
+TOPK_RECORD = struct.Struct("<qqqdffII32i32f")  # slot, position, record, logsumexp, temperature, top_p, top_k, reserved, ids, logits
+assert TOPK_HEADER.size == 64 and TOPK_RECORD.size == 304
+
 
 class TraceError(ValueError):
     pass
@@ -110,6 +118,9 @@ class Trace:
     # The token run of each prefill run, keyed by the file index of the run's first tail record
     # (empty without the sidecar).
     run_tokens: dict[int, TokenRun]
+    # D4: the sampled rows' top-k records, keyed by the file index of their row's record
+    # (empty without the top-k sidecar).
+    topk: dict[int, "TopkRecord"] = field(default_factory=dict)
 
     def row(self, record: Record) -> bytes:
         return self.data[record.offset:record.offset + PAYLOAD_BYTES]
@@ -197,6 +208,50 @@ def read_token_runs(path: Path) -> list[TokenRun]:
     return runs
 
 
+@dataclass(frozen=True)
+class TopkRecord:
+    slot: int
+    position: int
+    record: int
+    logsumexp: float
+    temperature: float
+    top_p: float
+    top_k: int
+    ids: tuple[int, ...]
+    logits: tuple[float, ...]
+
+
+def topk_sidecar(path: Path) -> Path:
+    require(path.suffix == ".bin", f"{path}: expected a .bin trace")
+    return path.with_name(path.name[:-len(".bin")] + ".topk.bin")
+
+
+def read_topk(path: Path, records: list[Record], rank: int) -> dict[int, TopkRecord]:
+    """The top-k sidecar keyed by row record index; each record must name a row of the same slot
+    and position (the writer stamps the row it follows)."""
+    if not path.exists():
+        return {}
+    data = path.read_bytes()
+    require(len(data) >= TOPK_HEADER.size, f"{path}: no header")
+    magic, schema, k, record_bytes, header_rank, *reserved = TOPK_HEADER.unpack_from(data, 0)
+    require(magic == TOPK_MAGIC and schema == 1 and k == TOPK and record_bytes == TOPK_RECORD.size and
+            header_rank == rank and not any(reserved), f"{path}: top-k header differs")
+    body = len(data) - TOPK_HEADER.size
+    require(body % TOPK_RECORD.size == 0, f"{path}: truncated top-k records")
+    out: dict[int, TopkRecord] = {}
+    for index in range(body // TOPK_RECORD.size):
+        fields = TOPK_RECORD.unpack_from(data, TOPK_HEADER.size + index * TOPK_RECORD.size)
+        slot, position, record, lse, temperature, top_p, top_k, reserved_word = fields[:8]
+        ids, logits = tuple(fields[8:8 + TOPK]), tuple(fields[8 + TOPK:])
+        require(0 <= record < len(records) and records[record].slot == slot and records[record].position == position,
+                f"{path}: top-k record {index} names no matching row")
+        require(reserved_word == 0 and temperature > 0 and 0 < top_p <= 1 and record not in out and
+                all(a >= b for a, b in zip(logits, logits[1:])) and len(set(ids)) == TOPK,
+                f"{path}: top-k record {index} differs")
+        out[record] = TopkRecord(slot, position, record, lse, temperature, top_p, top_k, ids, logits)
+    return out
+
+
 def tokens_sidecar(path: Path) -> Path:
     require(path.suffix == ".bin", f"{path}: expected a .bin trace")
     return path.with_name(path.name[:-len(".bin")] + ".tokens.bin")
@@ -207,7 +262,8 @@ def read_trace(path: Path) -> Trace:
     rank = read_header(data, path)
     records = read_records(data, path)
     token_runs = read_token_runs(tokens_sidecar(path))
-    return Trace(path, rank, data, records, token_runs, pair_token_runs(records, token_runs, path))
+    return Trace(path, rank, data, records, token_runs, pair_token_runs(records, token_runs, path),
+                 read_topk(topk_sidecar(path), records, rank))
 
 
 # ---- sequences --------------------------------------------------------------------------------
@@ -307,6 +363,8 @@ class Converted:
     first_hidden_row: int        # rows below are zeros
     tokens_known_from: int       # tokens below are 0 (unknown)
     meta: dict
+    # D4: the sampled decode rows' top-k (row positions q: the distribution of tokens[q + 1]).
+    topk: list[TopkRecord] = field(default_factory=list)
 
 
 def prompt_tokens(trace: Trace, sequence: Sequence) -> dict[int, int]:
@@ -416,7 +474,10 @@ def convert(trace: Trace, sequence: Sequence, positions: int | None = None, last
         "stitched_rows": [stitched[0], stitched[-1] + 1] if stitched else None,
         "stitched_from": {"slot": stitched_from[0], "sequence": stitched_from[1]} if stitched_from else None,
     }
-    return Converted(tokens, rows, prefill, first, tokens_known_from, meta)
+    topk = [trace.topk[by_position[q].index] for q in range(prefill - 1, n - 1)
+            if by_position[q].index in trace.topk]
+    meta["topk_rows"] = len(topk)
+    return Converted(tokens, rows, prefill, first, tokens_known_from, meta, topk)
 
 
 def write_pt(converted: Converted, output: Path) -> None:
@@ -429,8 +490,19 @@ def write_pt(converted: Converted, output: Path) -> None:
             buffer[q * PAYLOAD_BYTES:(q + 1) * PAYLOAD_BYTES] = row
     main_hidden = torch.frombuffer(buffer, dtype=torch.bfloat16).view(n, HIDDEN).clone()
     tokens = torch.tensor(converted.tokens, dtype=torch.int64)
-    torch.save({"tokens": tokens, "main_hidden": main_hidden, "prefill": int(converted.prefill),
-                "meta": json.loads(json.dumps(converted.meta))}, output)
+    value = {"tokens": tokens, "main_hidden": main_hidden, "prefill": int(converted.prefill),
+             "meta": json.loads(json.dumps(converted.meta))}
+    if converted.topk:
+        # D4: the sampled rows' targets for the LK loss (row positions; logits are raw FP32).
+        value["topk"] = {
+            "positions": torch.tensor([r.position for r in converted.topk], dtype=torch.int64),
+            "ids": torch.tensor([r.ids for r in converted.topk], dtype=torch.int64),
+            "logits": torch.tensor([r.logits for r in converted.topk], dtype=torch.float32),
+            "logsumexp": torch.tensor([r.logsumexp for r in converted.topk], dtype=torch.float64),
+            "sampling": torch.tensor([[r.temperature, r.top_p, float(r.top_k)] for r in converted.topk],
+                                     dtype=torch.float32),
+        }
+    torch.save(value, output)
 
 
 # ---- CLI ----------------------------------------------------------------------------------------
