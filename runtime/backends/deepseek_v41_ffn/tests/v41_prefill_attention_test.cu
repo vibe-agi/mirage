@@ -37,6 +37,7 @@
 // Usage: v41_prefill_attention_test [--quick] [--components] [--anchor] [--layers]
 //        [--chain=20,21,24] [--p0=0,1000] [--rows=1,17] [--bench]
 //        [--bench-null-scorer] [--workspace]
+//        [--bench-weights[=1,2,4,8]]  (A1c: span weight-read kernels vs the 238 GB/s ceiling)
 //        [--bench-span [--span-rank=0] [--span-p0=300,16384] [--span-w=1,4,6] [--span-chains=2,20]]
 //        [--tp4-span-ab [--span-p0=..] [--span-w=..]]  (TP4 verify spans: L1 schedules vs pre-L1, one GPU)
 //        [--tp4-indexer-split [--span-p0=..] [--span-w=..]]  (TP4 span Indexer, 4 emulated ranks vs one GPU)
@@ -3691,6 +3692,124 @@ void bench_span(const MirageV41Prefill* k, int rank, const std::vector<int>& pos
     }
 }
 
+// A1c (--bench-weights[=1,2,4,8]): the span's weight-read kernels of one TP4
+// rank in isolation, against the DRAM read ceiling (238 GB/s measured on bc70
+// by C1). Each shape rotates over enough weight copies (>= 96 MB) that every
+// call reads DRAM, not L2. "stream": 200 calls back to back (the kernels'
+// launch mode, PDL as configured), time per call; "single": one call queued
+// behind a spin (ramp-up and tail included, as between glue kernels in a layer).
+void bench_weights(const std::vector<int>& widths_in) {
+  constexpr double kCeiling = 238.0;  // GB/s
+  const std::vector<int> widths = widths_in.empty() ? std::vector<int>{1, 2, 4, 8} : widths_in;
+  const int max_rows = *std::max_element(widths.begin(), widths.end());
+  cudaStream_t s;
+  CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+  cudaEvent_t a, b;
+  CK(cudaEventCreate(&a));
+  CK(cudaEventCreate(&b));
+  struct Shape {
+    const char* name;
+    std::size_t weight_bytes;  // per call (weights + weight scales)
+    std::size_t copy_bytes;    // the allocation one copy needs
+    int kind;                  // 0 fp8_gemm_rows, 1 wo_a, 2 compressor ratio 2, 3 compressor ratio 1
+    int n, k;
+  };
+  auto fp8 = [](const char* name, int n, int k) {
+    const std::size_t w = static_cast<std::size_t>(n) * k, sc = static_cast<std::size_t>(n / 32) * (k / 32);
+    return Shape{name, w + sc, w + sc + 256, 0, n, k};
+  };
+  const std::size_t wo_a_w = 2ULL * 1024 * 4096, wo_a_s = 2ULL * 32 * 128;
+  const std::size_t comp2 = 2ULL * 512 * 5120 * 4, comp1 = 512ULL * 5120 * 2;
+  const std::vector<Shape> shapes = {fp8("q_a", 1280, 5120),
+                                     fp8("kv", 512, 5120),
+                                     fp8("q_b tp4", 8192, 1280),
+                                     fp8("index_q tp4", 4096, 1280),
+                                     fp8("wo_b tp4", 5120, 2048),
+                                     {"wo_a tp4", wo_a_w + wo_a_s, wo_a_w + wo_a_s + 256, 1, 2048, 4096},
+                                     {"compressor r2", comp2, comp2 + 256, 2, 512, 5120},
+                                     {"compressor r1", comp1, comp1 + 256, 3, 512, 5120}};
+  // Activations (largest shapes), rows [max_rows]: fp8 A + scales, bf16 x, outputs.
+  Buffer a8(static_cast<std::size_t>(max_rows) * 5120), as8(static_cast<std::size_t>(max_rows) * 160),
+      xbf(static_cast<std::size_t>(max_rows) * 8192 * 2), y(static_cast<std::size_t>(max_rows) * 8192 * 4),
+      y1(static_cast<std::size_t>(max_rows) * 512 * 4),
+      scratch(pf::fp8_gemm_scratch_bytes(std::max(max_rows, 32), 5120));
+  rand_fp8(a8.p, a8.bytes, 301, 448.0F);
+  rand_u8(as8.p, as8.bytes, 302, 110, 130);
+  rand_bf16(xbf.p, xbf.bytes / 2, 303, -1.0F, 1.0F);
+  for (const Shape& sh : shapes) {
+    const int copies = static_cast<int>(std::max<std::size_t>(2, (96ULL << 20) / sh.weight_bytes + 1));
+    std::vector<Buffer> w;
+    for (int c = 0; c < copies; ++c) {
+      w.emplace_back(sh.copy_bytes);
+      if (sh.kind >= 2) rand_bf16(w.back().p, w.back().bytes / 2, 310 + c, -0.05F, 0.05F);
+      else {
+        rand_fp8(w.back().p, w.back().bytes, 310 + c, 448.0F);
+        const std::size_t weights = sh.kind == 1 ? wo_a_w : static_cast<std::size_t>(sh.n) * sh.k;
+        rand_u8(w.back().as<unsigned char>() + weights, sh.copy_bytes - weights, 320 + c, 110, 125);
+      }
+    }
+    for (int rows : widths) {
+      auto call = [&](int c) {
+        auto* base = w[static_cast<std::size_t>(c % copies)].as<unsigned char>();
+        switch (sh.kind) {
+          case 0: {
+            const std::size_t weights = static_cast<std::size_t>(sh.n) * sh.k;
+            CK(pf::fp8_gemm_rows(a8.p, as8.p, base, base + weights, y.p, sh.n, sh.n, 0, rows, sh.n, sh.k, scratch.p,
+                                 s));
+            break;
+          }
+          case 1: {  // the span's choice (prefill_wo_v41.cu wo()): staged rows, else the decode twin at 1 row
+            cudaError_t status = pf::wo_a_rows_staged(xbf.p, base, base + wo_a_w, y.p, rows, 2, s);
+            if (status == cudaErrorInvalidValue && rows == 1)
+              status = mirage_v41_wo_a_fp8_groups(xbf.p, base, base + wo_a_w, y.p, 2, s);
+            CK(status);
+            break;
+          }
+          case 2:
+            CK(pf::gemvx_rows(xbf.p, 5120, base, base + comp2 / 2, true, y.p, y1.p, 512, false, rows, 512, 5120, 32,
+                              s));
+            break;
+          default:
+            CK(pf::gemvx_rows(xbf.p, 5120, base, nullptr, false, y.p, nullptr, 512, true, rows, 512, 5120, 16, s));
+        }
+      };
+      for (int c = 0; c < copies; ++c) call(c);  // warm-up (and first-launch attribute calls)
+      CK(cudaStreamSynchronize(s));
+      constexpr int calls = 200;
+      CK(cudaEventRecord(a, s));
+      for (int c = 0; c < calls; ++c) call(c);
+      CK(cudaEventRecord(b, s));
+      CK(cudaEventSynchronize(b));
+      float ms = 0;
+      CK(cudaEventElapsedTime(&ms, a, b));
+      const double stream_us = ms * 1000.0 / calls;
+      std::vector<double> single;
+      for (int rep = 0; rep < 30; ++rep) {
+        CK(cudaStreamSynchronize(s));
+        spin_ns<<<1, 1, 0, s>>>(200000LL);
+        CK(cudaEventRecord(a, s));
+        call(rep);
+        CK(cudaEventRecord(b, s));
+        CK(cudaEventSynchronize(b));
+        CK(cudaEventElapsedTime(&ms, a, b));
+        single.push_back(ms * 1000.0);
+      }
+      std::sort(single.begin(), single.end());
+      const double single_us = single[single.size() / 2];
+      const double floor_us = static_cast<double>(sh.weight_bytes) / (kCeiling * 1e3);
+      std::printf("bench-weights %-14s rows=%2d: weights %6.2f MB floor %6.1f us | stream %6.1f us %5.1f GB/s %3.0f %% "
+                  "| single %6.1f us %5.1f GB/s %3.0f %%\n",
+                  sh.name, rows, sh.weight_bytes / 1e6, floor_us, stream_us, sh.weight_bytes / (stream_us * 1e3),
+                  100.0 * floor_us / stream_us, single_us, sh.weight_bytes / (single_us * 1e3),
+                  100.0 * floor_us / single_us);
+      std::fflush(stdout);
+    }
+  }
+  CK(cudaEventDestroy(a));
+  CK(cudaEventDestroy(b));
+  CK(cudaStreamDestroy(s));
+}
+
 // J2 gate (--multibank): mirage_v41_prefill_attention_banks against one
 // single-bank call per bank, world 4 on one GPU (no hooks: rank 0 scores every
 // owner's rows; the WO-B partial is the output). Every bank has its own
@@ -4295,6 +4414,8 @@ int main(int argc, char** argv) {
   int prefill_rows = 4096;
   bool wo_gather = false, owner = false, multibank = false, multibank_bench = false;
   std::vector<int> wo_a_bench_rows;
+  bool weights_bench = false;
+  std::vector<int> weights_widths;
   std::vector<int> prefill_ranks{0, 1, 2, 3};
   int span_rank = 0;
   std::vector<int> span_p0s, span_widths, span_chains;
@@ -4311,6 +4432,9 @@ int main(int argc, char** argv) {
     else if (a == "--verify") verify = true, components = layers = anchor = false;
     else if (a == "--bench-small") small_bench = true, components = layers = anchor = false;
     else if (a == "--bench-span") span_bench = true, components = layers = anchor = false;
+    else if (a == "--bench-weights") weights_bench = true, components = layers = anchor = false;
+    else if (a.rfind("--bench-weights=", 0) == 0)
+      weights_bench = true, weights_widths = parse_list(a.substr(16)), components = layers = anchor = false;
     else if (a == "--tp4-span-ab") span_ab = true, components = layers = anchor = false;
     else if (a == "--tp4-indexer-split") split_gate = true, components = layers = anchor = false;
     else if (a == "--bench-prefill") prefill_bench = true, components = layers = anchor = false;
@@ -4419,6 +4543,7 @@ int main(int argc, char** argv) {
     if (run_bench) bench(k, null_scorer);
     if (small_bench) bench_small(k);
     if (span_bench) bench_span(k, span_rank, span_p0s, span_widths, span_chains);
+    if (weights_bench) bench_weights(weights_widths);
     if (span_ab) tp4_span_ab(g, k, span_p0s, span_widths);
     if (split_gate) tp4_indexer_split_gate(g, k, span_p0s, span_widths);
     if (prefill_bench)
