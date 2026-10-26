@@ -1936,13 +1936,18 @@ class SessionReplica final {
   }
   void answer_health(ControlLink& link, const MemoryGuard* guard, const Command& command) {
     require(command.values.empty() && command.flags == 0, "session health request differs");
-    require(position() == command.position, "TP2 ranks disagree on the session position");
+    // While a COMMIT decoded ahead still waits for its handler, rank 0 has
+    // committed and this rank is still at the provisional end: the position
+    // that must agree is the bank's (rank 0's state, which the HEALTH frame's
+    // transition already matched), not this rank's state.
+    require(bank_->states[bank_->active].snapshot.position == command.position,
+            "TP2 ranks disagree on the session position (health while awaiting the go word)");
     require(guard != nullptr || hooks_.memory_snapshot, "session health requires a Worker memory guard");
     const auto memory = hooks_.memory_snapshot ? hooks_.memory_snapshot() : guard->sample();
     require(memory.available <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()),
             "session health available bytes exceed the wire range");
     const std::array<std::int64_t, 3> reply{static_cast<std::int64_t>(memory.available), memory.refuse, memory.cancel};
-    link.reply(session_health_reply, 0, position(), reply);
+    link.reply(session_health_reply, 0, command.position, reply);
   }
   void apply_word(std::int64_t value) {
     const auto word = decode_word(value);
