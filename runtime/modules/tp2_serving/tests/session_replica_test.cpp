@@ -2667,6 +2667,10 @@ struct InterleavedMode {
   bool wide{false};  // D2: 16-row verify spans, 15 drafts per step
   bool word{false};  // G1: the go word on every rank
   bool word_late{false};  // G1: the word lands 3 ms after rank 0 issued it
+  // The serve's Memory Rule H4 probe: a guard on every slot model and a HEALTH
+  // round trip every `health_every` single-token runs (production: 16), also
+  // between a switch's COMMIT and the next request's first frame.
+  std::size_t health_every{0};
 };
 Interleaved interleaved_session(InterleavedMode mode) {
   Interleaved result;
@@ -2684,6 +2688,12 @@ Interleaved interleaved_session(InterleavedMode mode) {
   }
   auto leader_hooks = copy_hooks(leader_model, mode.speculative, &leader_states, &leader_drafter, mode.ahead, false,
                                  mode.joint, channel ? &*channel : nullptr, 0);
+  std::ostringstream guard_log;
+  std::optional<tp2::MemoryGuard> guard;
+  if (mode.health_every != 0) {
+    leader_hooks.health_observe_every = static_cast<std::uint32_t>(mode.health_every);
+    guard.emplace(tp2::MemoryGuard::Limits{}, "head", guard_log, [] { return 64ULL << 30; });
+  }
   if (mode.wide) widen(leader_hooks, leader_drafter, leader_states, tp2::resident_protocol::max_verify_rows);
   tp2::SessionReplica<CopyStates> leader(leader_states, &link.end(0), std::move(leader_hooks));
   std::vector<std::unique_ptr<CopyFollower>> followers;
@@ -2694,6 +2704,8 @@ Interleaved interleaved_session(InterleavedMode mode) {
     rank.drafter.states = &rank.states;
     auto rank_hooks = copy_hooks(rank.model, mode.speculative, &rank.states, &rank.drafter, mode.ahead, false, mode.joint,
                                  channel ? &*channel : nullptr, index + 1);
+    if (mode.health_every != 0)
+      rank_hooks.memory_snapshot = [] { return tp2::MemoryGuard::Snapshot{64ULL << 30, false, false}; };
     if (mode.wide) widen(rank_hooks, rank.drafter, rank.states, tp2::resident_protocol::max_verify_rows);
     rank.replica.emplace(rank.states, nullptr, std::move(rank_hooks));
   }
@@ -2729,7 +2741,8 @@ Interleaved interleaved_session(InterleavedMode mode) {
     std::vector<std::unique_ptr<tp2::ReplicaSlotModel<CopyStates>>> slot_models;
     std::vector<service::SlotModel*> slot_pointers;
     for (std::size_t slot = 0; slot < mode.slots; ++slot) {
-      slot_models.push_back(std::make_unique<tp2::ReplicaSlotModel<CopyStates>>(leader, slot, nullptr, config));
+      slot_models.push_back(
+          std::make_unique<tp2::ReplicaSlotModel<CopyStates>>(leader, slot, guard ? &*guard : nullptr, config));
       slot_pointers.push_back(slot_models.back().get());
     }
     service::SessionEngine engine(slot_pointers, 50001);
@@ -3484,6 +3497,14 @@ void dspark_go_word() {
       auto late = modes[i].second;
       late.word_late = true;
       modes.emplace_back(modes[i].first + " late", late);
+    }
+    // The live 3-concurrent shape again with the serve's HEALTH probe (every
+    // 3rd token here, so it lands between a switch's COMMIT and the next
+    // frame: carried rows are served without a frame).
+    for (std::size_t i = 0, n = modes.size(); i < n; ++i) {
+      auto health = modes[i].second;
+      health.health_every = 3;
+      modes.emplace_back(modes[i].first + " health", health);
     }
     for (const auto& [name, mode] : modes) {
       auto word_mode = mode;
