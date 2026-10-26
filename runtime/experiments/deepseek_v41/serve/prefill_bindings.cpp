@@ -1071,9 +1071,10 @@ class V41Model final : public JointModelPort {
     const auto look_back = static_cast<std::size_t>(std::min<std::uint64_t>(position, 3));
     if (token_cache_ != nullptr && look_back != 0) {
       // Positions below `position` hold the committed inputs (the last span's
-      // rows below its kept count, a decode step's hash node, or older ones):
-      // every stream's writes must have landed.
-      cu(cuCtxSynchronize(), "work before the Engram warm-up failed");
+      // rows below its kept count, a decode step's hash node, or older ones).
+      // No synchronize: the replica warms only right after a draft step, whose
+      // bridge fence (cuCtxSynchronize) followed every target write; and a
+      // stale look-back would only warm other rows (results never read them).
       cu(cuMemcpyDtoH(context.data(), reinterpret_cast<CUdeviceptr>(token_cache_ + (position - look_back)),
                       look_back * sizeof(std::int64_t)),
          "token-cache look-back download failed");
