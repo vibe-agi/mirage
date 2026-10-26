@@ -253,9 +253,50 @@ class CollectiveTrace final {
     out << '\n';
     out.flush();
   }
+  // A1b: spans (verify / small) fold their records into per-row-count sums
+  // instead of one line per run; every 64 spans of a count, one
+  // "[v41-span-collectives]" line with the cumulative means per span (ms and
+  // calls per kind; a reduce's ms includes waiting for the slowest peer, so the
+  // spread across ranks is the skew). Called after the span's synchronize.
+  void fold_span(std::uint32_t rank, std::size_t rows) {
+    const std::lock_guard lock(mutex_);
+    if (rows != 0 && rows < spans_.size()) {
+      auto& sums = spans_[rows];
+      for (const auto& record : records_) {
+        float elapsed = 0;
+        cu(cuEventElapsedTime(&elapsed, record.begin, record.end), "collective trace time failed");
+        sums.ms[record.kind] += elapsed;
+        ++sums.calls[record.kind];
+      }
+      sums.dropped += dropped_;
+      if (++sums.spans % 64 == 0) {
+        static constexpr const char* names[kinds] = {"reduce_fp32", "reduce_bf16", "gather_attention", "gather_ffn",
+                                                     "broadcast"};
+        const auto n = static_cast<double>(sums.spans);
+        double total = 0;
+        for (const double ms : sums.ms) total += ms;
+        std::fprintf(stderr, "[v41-span-collectives] rank=%u rows=%zu n=%llu collective_ms=%.3f dropped=%llu", rank,
+                     rows, static_cast<unsigned long long>(sums.spans), total / n,
+                     static_cast<unsigned long long>(sums.dropped));
+        for (std::size_t kind = 0; kind < kinds; ++kind)
+          if (sums.calls[kind] != 0)
+            std::fprintf(stderr, " %s=%.3f/%.1f", names[kind], sums.ms[kind] / n,
+                         static_cast<double>(sums.calls[kind]) / n);
+        std::fprintf(stderr, " (kind=ms/calls per span, cumulative mean)\n");
+      }
+    }
+    records_.clear();
+    dropped_ = 0;
+  }
 
  private:
   static constexpr std::size_t capacity = 16384;
+  struct SpanSums {
+    std::uint64_t spans{}, dropped{};
+    std::array<double, kinds> ms{};
+    std::array<std::uint64_t, kinds> calls{};
+  };
+  std::array<SpanSums, 17> spans_{};
   struct Record {
     Kind kind;
     std::size_t bytes;
@@ -2447,9 +2488,12 @@ SpanResult PrefillSession::span(std::span<const std::int64_t> tokens, bool verif
   try {
     // The decode steps before this span are on the ModelRuntime's stream.
     cu(cuCtxSynchronize(), "decode work before the span failed");
+    auto* collectives = CollectiveTrace::instance();
+    if (collectives) collectives->reset();
     impl_->port.span_timing_begin();
     const auto result = impl_->driver.run_span(SpanRequest{impl_->port.position(), tokens.size(), verify}, tokens);
     impl_->port.span_timing_end(tokens.size());
+    if (collectives) collectives->fold_span(impl_->rank, tokens.size());
     if (impl_->trace) impl_->trace->print(std::cerr, impl_->rank, tokens.size(), result.milliseconds);
     impl_->external_busy = false;
     return result;
