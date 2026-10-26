@@ -381,11 +381,11 @@ async fn adaptive_samples_committed_rows_and_withholds_invalid_batch() {
         max_input_tokens: 4096,
     };
     let context = actor.dispatch_context(&command);
-    assert!(
-        actor
-            .apply_exchange("prefill", bad, context, Duration::ZERO)
-            .is_err()
-    );
+    // The invalid batch desynchronizes this request only (contained, not an actor error).
+    actor
+        .apply_exchange("prefill", bad, context, Duration::ZERO)
+        .unwrap();
+    assert!(actor.active["prefill"].untrusted && !actor.slots[slot].valid);
     assert_eq!(
         actor.prefill_budgeter.as_ref().unwrap().budget(true),
         old_cost
@@ -500,11 +500,14 @@ async fn adaptive_estimator_excludes_bulk_probe_scalar_first_cancel_and_terminal
             _ => unreachable!(),
         }
         let result = actor.apply_exchange("prefill", batch, context, Duration::from_millis(1));
-        if excluded == "invalid-budget" || excluded == "invalid-digest" {
-            assert!(result.is_err());
-        } else {
-            result.unwrap();
-        }
+        result.unwrap();
+        // Invalid batches desynchronize the request (contained); the rest are valid.
+        let invalid = excluded == "invalid-budget" || excluded == "invalid-digest";
+        assert_eq!(
+            actor.active.get("prefill").is_some_and(|a| a.untrusted),
+            invalid,
+            "{excluded}"
+        );
         assert_eq!(
             actor.prefill_budgeter.as_ref().unwrap().budget(true),
             old_cost,

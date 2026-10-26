@@ -757,13 +757,18 @@ async fn authoritative_prefix_validation() {
     }
     op.reply.send(Ok(batch)).unwrap();
     let events = drain(response).await;
-    assert!(
-        events
-            .iter()
-            .all(|e| !matches!(e, JobEvent::Finished { .. }))
-    );
-    assert!(!engine.backend_healthy());
+    // A wrong digest on this request's terminal batch fails the request and drops the
+    // slot's cache; the backend keeps serving.
+    assert!(matches!(events.last(), Some(JobEvent::Failed(m)) if m.contains("desynchronized")));
+    assert!(engine.backend_healthy());
     assert!(!engine.slots()[0].valid);
+    // The next request on the slot keeps nothing of it.
+    let next = engine.submit(job("next", None, None, 3, 1)).unwrap();
+    let op = h.next().await;
+    assert!(matches!(&op.command, CursorCommand::Begin(r) if r.keep == 0));
+    h.respond(op);
+    h.step().await;
+    assert!(matches!(drain(next).await.last(), Some(JobEvent::Finished { .. })));
 }
 
 #[tokio::test]
@@ -1923,18 +1928,28 @@ async fn duty_cached_probe_validates_actual_budget() {
         }))
         .unwrap();
     settle_duty_actor().await;
-    assert!(
-        !engine.backend_healthy(),
-        "snapshot beyond the scalar input budget rejected"
-    );
+    // The snapshot beyond the scalar input budget desynchronizes that request only:
+    // it is cancelled and fails, its slot cache is dropped, the other request completes.
+    assert!(engine.backend_healthy());
+    // "long" still prefills its 100 tokens at quantum 2 under the duty gate.
+    for _ in 0..300 {
+        if !engine.busy() {
+            break;
+        }
+        h.step().await;
+        settle_duty_actor().await;
+    }
+    assert!(!engine.busy());
     assert!(matches!(
         drain(cached).await.last(),
-        Some(JobEvent::Failed(_))
+        Some(JobEvent::Failed(m)) if m.contains("desynchronized")
     ));
     assert!(matches!(
         drain(long).await.last(),
-        Some(JobEvent::Failed(_))
+        Some(JobEvent::Finished { .. })
     ));
+    assert!(engine.backend_healthy());
+    assert!(!engine.slots()[slot].valid);
 
     // For an unprepared keep+1 request, prompt length itself also caps the
     // first response. Exercise the explicit issued-budget input independently

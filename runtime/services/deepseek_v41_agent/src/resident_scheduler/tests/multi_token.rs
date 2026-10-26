@@ -117,16 +117,130 @@ async fn single_token_backend_keeps_unit_decode_budget() {
     h.respond(op);
 }
 
+/// A terminal batch: `tokens` after `out`, then `stop` with the engine's committed position
+/// (`fed_last`: the batch's last token was fed before the stop, as an EOS draw always is).
+fn terminal(out: &[u32], tokens: &[u32], stop: StopReason, fed_last: bool) -> CursorBatch {
+    let mut history = vec![3u32; PROMPT];
+    history.extend_from_slice(out);
+    history.extend_from_slice(if fed_last { tokens } else { &tokens[..tokens.len() - 1] });
+    let position = history.len();
+    CursorBatch {
+        request_id: "m".into(),
+        slot: 0,
+        observations: tokens.iter().copied().map(CursorObservation::Token).collect(),
+        boundary: CursorBoundary::Done(CursorCompletion {
+            stop,
+            position,
+            reused: 0,
+            digest: digest(&history),
+            sampling: greedy(),
+            forward_steps: position,
+            completion_tokens: out.len() + tokens.len(),
+        }),
+    }
+}
+
+fn tokens_of(events: &[JobEvent]) -> Vec<u32> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            JobEvent::Token(t) => Some(*t),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn multi_token_batch_ends_at_eos_or_cancel_after_its_tokens() {
+    // EOS mid-batch: the engine fed the last token, then drew EOS (the D3 live failure:
+    // "token boundary committed position differs"); a cancel may come before or after.
+    for (stop, fed_last) in [
+        (StopReason::Eos, true),
+        (StopReason::Cancelled, true),
+        (StopReason::Cancelled, false),
+    ] {
+        let (engine, mut h) = fixture_outputs(1, 1, 64, adaptive(), N);
+        let response = started(&mut h, &engine, 16).await;
+        let op = decode_op(&mut h).await;
+        op.reply
+            .send(Ok(terminal(&[2], &[5, 6, 7], stop, fed_last)))
+            .unwrap();
+        let events = drain(response).await;
+        assert_eq!(tokens_of(&events), vec![2, 5, 6, 7], "{stop:?} {fed_last}");
+        if stop == StopReason::Eos {
+            assert!(matches!(
+                events.last(),
+                Some(JobEvent::Finished {
+                    stop: StopReason::Eos,
+                    completion_tokens: 4,
+                    ..
+                })
+            ));
+        }
+        assert!(engine.backend_healthy());
+        // The slot holds exactly the committed prefix (a follow-up keeps it).
+        let slot = &engine.slots()[0];
+        assert!(slot.valid);
+        assert_eq!(slot.tokens, PROMPT + 3 + usize::from(fed_last), "{stop:?} {fed_last}");
+    }
+    // An EOS whose position leaves the last token unfed is refused (contained).
+    rejected(|out| terminal(out, &[5, 6, 7], StopReason::Eos, false), 16).await;
+    // max_new_tokens never feeds the last token.
+    rejected(|out| terminal(out, &[5, 6, 7], StopReason::MaxNewTokens, true), 4).await;
+}
+
 async fn rejected(batch: impl FnOnce(&[u32]) -> CursorBatch, max_new: u32) {
     let (engine, mut h) = fixture_outputs(1, 1, 64, adaptive(), N);
     let response = started(&mut h, &engine, max_new).await;
     let op = decode_op(&mut h).await;
-    op.reply.send(Ok(batch(&[2]))).unwrap();
+    let reply = batch(&[2]);
+    let live = matches!(reply.boundary, CursorBoundary::Yield { .. });
+    op.reply.send(Ok(reply)).unwrap();
+    if live {
+        // The request's cursor is still live on the backend: it is cancelled.
+        let cancel = h.next().await;
+        assert!(matches!(cancel.command, CursorCommand::Cancel { .. }));
+        h.respond(cancel);
+    }
+    // Contained: the request fails, its slot cache is dropped, the backend serves on.
     assert!(matches!(
         drain(response).await.last(),
-        Some(JobEvent::Failed(_))
+        Some(JobEvent::Failed(m)) if m.contains("desynchronized")
     ));
-    assert!(!engine.backend_healthy());
+    assert!(engine.backend_healthy());
+    assert!(!engine.slots()[0].valid);
+    let next = engine.submit(job("next", None, None, PROMPT, 1)).unwrap();
+    let begin = h.next().await;
+    assert!(matches!(&begin.command, CursorCommand::Begin(r) if r.keep == 0));
+    h.respond(begin);
+    h.step().await;
+    assert!(matches!(drain(next).await.last(), Some(JobEvent::Finished { .. })));
+}
+
+#[tokio::test]
+async fn repeated_desyncs_fail_closed() {
+    let (engine, mut h) = fixture_outputs(1, 1, 64, adaptive(), N);
+    for round in 0..REQUEST_DESYNC_LIMIT {
+        let id = format!("d{round}");
+        let response = engine.submit(job(&id, None, None, PROMPT, 16)).unwrap();
+        h.step().await; // begin
+        h.step().await; // prefill + first token
+        let op = decode_op(&mut h).await;
+        let mut bad = reply(&[2], &[5, 6], false);
+        bad.request_id = id.clone();
+        if let CursorBoundary::Yield { digest, .. } = &mut bad.boundary {
+            *digest ^= 1;
+        }
+        op.reply.send(Ok(bad)).unwrap();
+        if round + 1 < REQUEST_DESYNC_LIMIT {
+            h.step().await; // the cancel
+            assert!(matches!(drain(response).await.last(), Some(JobEvent::Failed(_))));
+            assert!(engine.backend_healthy(), "round {round}");
+        } else {
+            assert!(matches!(drain(response).await.last(), Some(JobEvent::Failed(_))));
+            assert!(!engine.backend_healthy());
+        }
+    }
 }
 
 #[tokio::test]

@@ -412,6 +412,10 @@ impl Mirror {
         }
     }
 }
+// A well-addressed batch that fails validation desynchronizes only its request (its slot
+// cache is dropped); the backend fails closed at this many desynchronized requests.
+const REQUEST_DESYNC_LIMIT: u64 = 3;
+
 struct Active {
     submission: Submission,
     owner: Owner,
@@ -432,6 +436,9 @@ struct Active {
     joint_authority: Option<JointCursorAuthority>,
     revision: u64,
     ready_since: Option<Instant>,
+    // A batch addressed to this request failed validation: its slot cache is dropped,
+    // the request is cancelled and its terminal batch commits nothing.
+    untrusted: bool,
 }
 impl Active {
     // Logical reuse permits only one bounded probe: native preparation can
@@ -968,6 +975,7 @@ impl Actor {
                     joint_authority: None,
                     revision: 1,
                     ready_since: None,
+                    untrusted: false,
                     authoritative: (
                         self.slots[slot].tokens.len(),
                         *self.slots[slot].digests.last().unwrap(),
@@ -1158,6 +1166,21 @@ impl Actor {
         budget: Option<usize>,
     ) -> Result<bool, String> {
         let a = self.active.get(id).ok_or("response has no live request")?;
+        if a.untrusted {
+            // A desynchronized request (desync_request) only ends: its cancel's terminal
+            // batch, nothing committed into the slot (prepared = false).
+            if batch.request_id != id
+                || batch.slot != a.slot
+                || !batch.observations.is_empty()
+                || !matches!(
+                    batch.boundary,
+                    CursorBoundary::Done(_) | CursorBoundary::Rejected { .. }
+                )
+            {
+                return Err("desynchronized request: response differs from its cancel".into());
+            }
+            return Ok(false);
+        }
         // D3: a multi-token backend's batches carry up to max_output_tokens tokens.
         let event_count = self
             .backend
@@ -1256,12 +1279,22 @@ impl Actor {
             Ok(true)
         };
         if !tokens.is_empty() {
-            let position = match &batch.boundary {
-                CursorBoundary::Yield { position, .. } => *position,
-                CursorBoundary::Done(d) => d.position,
+            // The batch's last token is not fed (its successor is not drawn yet), except
+            // when the engine fed it and then stopped: an EOS draw (the EOS is no token)
+            // always follows a fed token, a cancel may come before or after the feed. A
+            // single-token advance never pairs a token with those stops; a multi-token one
+            // (D3) does. The digest snapshot below pins the exact prefix either way.
+            let unfed = a.prompt_len + emitted - 1;
+            let position_ok = match &batch.boundary {
+                CursorBoundary::Yield { position, .. } => *position == unfed,
+                CursorBoundary::Done(d) => match d.stop {
+                    StopReason::MaxNewTokens => d.position == unfed,
+                    StopReason::Eos => d.position == unfed + 1,
+                    StopReason::Cancelled => d.position == unfed || d.position == unfed + 1,
+                },
                 _ => return Err("token has no authoritative boundary".into()),
             };
-            if position != a.prompt_len + emitted - 1 {
+            if !position_ok {
                 return Err("token boundary committed position differs".into());
             }
         }
@@ -1358,6 +1391,8 @@ impl Actor {
         }
         Ok(prepared)
     }
+    // Validate + apply without request-scoped containment (tests drive batches directly).
+    #[cfg(test)]
     fn apply(
         &mut self,
         id: &str,
@@ -1473,6 +1508,39 @@ impl Actor {
                 self.stats.failed += 1;
             }
         }
+        Ok(())
+    }
+    // One request's batch failed validation: the backend's slot history is unknown to the
+    // frontend. Drop that slot's cache (the next begin keeps 0 and resets it), fail the
+    // request, and end its live cursor with a cancel whose result commits nothing. Other
+    // requests and admission continue.
+    fn desync_request(&mut self, id: &str, batch: &CursorBatch, error: String) -> Result<(), String> {
+        let message = format!("request desynchronized from the backend: {error}");
+        let slot = self.active[id].slot;
+        let s = &mut self.slots[slot];
+        s.tokens.clear();
+        s.digests = vec![DIGEST_SEED];
+        s.owner = None;
+        s.valid = false;
+        self.stats.desyncs += 1;
+        if self.stats.desyncs >= REQUEST_DESYNC_LIMIT {
+            // A backend that keeps disagreeing is not trusted with the other slots either.
+            return Err(format!("{message} ({REQUEST_DESYNC_LIMIT} desynchronized requests)"));
+        }
+        match batch.boundary {
+            CursorBoundary::Done(_) | CursorBoundary::Rejected { .. } => {
+                let a = self.release(id);
+                self.stats.failed += 1;
+                a.submission.output.finish(JobEvent::Failed(message));
+            }
+            CursorBoundary::Accepted | CursorBoundary::Yield { .. } => {
+                let a = self.active.get_mut(id).unwrap();
+                a.untrusted = true;
+                a.joint_authority = None;
+                a.cancel(&message);
+            }
+        }
+        self.publish();
         Ok(())
     }
     fn commit_prefix(&mut self, a: &mut Active, position: usize) -> Result<(), String> {
@@ -1594,7 +1662,22 @@ impl Actor {
         } else {
             None
         };
-        self.apply(id, batch, context.cancelling, context.input_budget)?;
+        // A batch that is well addressed (this request, its slot) but whose content fails
+        // validation desynchronizes that request only; anything else fails closed.
+        let prepared =
+            match self.validate_batch(id, &batch, context.cancelling, context.input_budget) {
+                Ok(prepared) => prepared,
+                Err(error)
+                    if self
+                        .active
+                        .get(id)
+                        .is_some_and(|a| batch.request_id == id && batch.slot == a.slot) =>
+                {
+                    return self.desync_request(id, &batch, error);
+                }
+                Err(error) => return Err(error),
+            };
+        self.apply_validated(id, batch, prepared)?;
         if let Some(rows) = rows {
             self.prefill_budgeter
                 .as_mut()
