@@ -1134,7 +1134,12 @@ class SessionReplica final {
                                            : std::numeric_limits<std::size_t>::max());
       }
       if (bank_ && !decoded) {
-        command = resident_protocol::decode(*bank_, command);
+        try {
+          command = resident_protocol::decode(*bank_, command);
+        } catch (const std::exception& error) {
+          if (!go_word()) throw;
+          throw std::runtime_error(describe_decode_failure("replay", command, error));
+        }
         // Local checkpoint lookup must also agree before entering a state hook.
         validate_checkpoint(command);
         if (command.opcode == session_joint_run) {
@@ -1873,7 +1878,12 @@ class SessionReplica final {
       }
       const bool raw_mode = !held_.empty() && !held_.back().decoded;
       if (!raw_mode) {
-        auto command = resident_protocol::decode(*bank_, raw);  // pure: the bank is untouched
+        Command command;
+        try {
+          command = resident_protocol::decode(*bank_, raw);  // pure: the bank is untouched
+        } catch (const std::exception& error) {
+          throw std::runtime_error(describe_decode_failure("G1 wait", raw, error));
+        }
         const bool ahead = command.opcode == session_health ||
                            (command.opcode == session_commit && held_.empty() &&
                             (command.flags & session_redraft) == 0);
@@ -1897,6 +1907,18 @@ class SessionReplica final {
   // The armed verify's plain COMMIT, decoded and transitioned at arrival: the
   // bank's last drawn token is what complete_bank() would set after its handler
   // (the next frame's greedy check reads it).
+  // G1 diagnostics: a frame the bank refused while the word machinery is on.
+  [[nodiscard]] std::string describe_decode_failure(const char* where, const Command& raw,
+                                                    const std::exception& error) const {
+    std::ostringstream text;
+    text << hooks_.label << ' ' << error.what() << " (" << where << ": inner opcode "
+         << (raw.values.size() > 3 ? raw.values[2] : -1) << " flags " << (raw.values.size() > 3 ? raw.values[3] : -1)
+         << " at " << raw.position << "; bank sequence " << bank_->sequence << " active " << bank_->active
+         << " provisional " << bank_->provisional_rows << " last drawn " << bank_->states[bank_->active].last_drawn_token
+         << "; held " << held_.size() << " inbox " << inbox_.size() << (await_ ? " awaiting" : "") << (go_ ? " go" : "")
+         << "; position " << position() << ")";
+    return text.str();
+  }
   void hold_commit(Command command) {
     require(!command.values.empty() && static_cast<std::size_t>(command.values[0]) + 1 == command.values.size(),
             "session commit differs");
