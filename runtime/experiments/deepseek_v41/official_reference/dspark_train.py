@@ -25,9 +25,11 @@ the plan allows (docs/plans/deepseek-v41-d4-drafter-numerics-and-finetune.md §2
   target's token, given rows < i did".
 * **Hold-out:** ``holdout`` writes a manifest of the evaluation traces (the 44 replays): paths,
   prompt digests, sessions, and a digest of every ``--ngram``-token (64) window of their generated
-  tokens. ``train`` / ``refit`` refuse (fail closed) any training sequence that is one of them,
-  has one's prompt or session, or contains any of those windows anywhere in its known tokens
-  (a later turn of a held-out conversation carries the held-out answer in its prompt). The
+  tokens. ``train`` / ``refit`` refuse (fail closed) a training input that is one of them, and
+  drop and report (in the overrides' .json, ``holdout.dropped``) any training sequence that has
+  one's prompt or session or contains any of those windows anywhere in its known tokens (a later
+  turn of a held-out conversation carries the held-out answer in its prompt); more than
+  ``--max-drop`` (0.5) of the sequences dropped fails the run. The
   converter's meta carries no session id today, so the session check only acts on traces that
   add ``meta["session"]``; the n-gram windows are the active guard against conversation leaks.
 
@@ -472,9 +474,14 @@ def holdout_manifest(paths: list[Path], ngram: int = HOLDOUT_NGRAM) -> dict:
             "generated_ngrams": sorted(grams)}
 
 
-def check_holdout(sequences: list[tuple[Path, Sequence]], manifest: dict) -> dict:
-    """Refuse (ValueError) any training sequence that is a hold-out trace, shares a hold-out prompt
-    or session, or contains a hold-out generated n-gram anywhere in its known tokens."""
+def check_holdout(sequences: list[tuple[Path, Sequence]], manifest: dict, drop: bool = False,
+                  max_drop: float = 0.5) -> dict:
+    """Guard training against the hold-out set. A training input that IS a hold-out trace (same
+    path) always raises. A sequence that shares a hold-out prompt or session, or contains a
+    hold-out generated n-gram anywhere in its known tokens, is a leak: it raises (ValueError) by
+    default, or with ``drop`` is removed and reported (``dropped``: path, reason), and the check
+    raises only when more than ``max_drop`` of the sequences would go. ``kept`` lists the
+    sequences that pass."""
     require(manifest.get("kind") == "mirage.d4.dspark-holdout" and manifest.get("schema") == 1 and
             bool(manifest.get("traces")) and bool(manifest.get("generated_ngrams")),
             "the hold-out manifest is missing or empty")
@@ -483,15 +490,29 @@ def check_holdout(sequences: list[tuple[Path, Sequence]], manifest: dict) -> dic
     sessions = {e["session"] for e in manifest["traces"] if e.get("session")}
     paths = {str(Path(e["path"]).resolve()) for e in manifest["traces"]}
     grams = set(manifest["generated_ngrams"])
+    kept, dropped = [], []
     for path, sequence in sequences:
         require(str(path.resolve()) not in paths, f"{path} is a hold-out trace")
-        require(prompt_digest(sequence.tokens, sequence.prefill) not in prompts,
-                f"{path} has a hold-out prompt")
+        reason = None
         session = sequence.meta.get("session")
-        require(not session or session not in sessions, f"{path} belongs to a hold-out session")
-        overlap = len(ngram_digests(known_tokens(sequence), ngram) & grams)
-        require(overlap == 0, f"{path} contains {overlap} {ngram}-token windows of the hold-out generations")
-    return {"holdout_traces": len(manifest["traces"]), "checked": len(sequences), "ngram": ngram}
+        if prompt_digest(sequence.tokens, sequence.prefill) in prompts:
+            reason = "has a hold-out prompt"
+        elif session and session in sessions:
+            reason = "belongs to a hold-out session"
+        else:
+            overlap = len(ngram_digests(known_tokens(sequence), ngram) & grams)
+            if overlap:
+                reason = f"contains {overlap} {ngram}-token windows of the hold-out generations"
+        if reason is None:
+            kept.append((path, sequence))
+            continue
+        require(drop, f"{path} {reason}")
+        dropped.append({"path": str(path), "reason": reason})
+    require(len(dropped) <= max_drop * max(len(sequences), 1),
+            f"{len(dropped)} of {len(sequences)} training sequences leak into the hold-out set "
+            f"(more than {max_drop:.0%}): {dropped[:3]}")
+    return {"holdout_traces": len(manifest["traces"]), "checked": len(sequences), "ngram": ngram,
+            "kept": kept, "dropped": dropped}
 
 
 def target_distribution(entry, device) -> tuple[torch.Tensor, torch.Tensor, float]:
@@ -630,9 +651,11 @@ def _load_modules(ns):
 def _training_set(ns) -> tuple[list[tuple[Path, Sequence]], dict]:
     sequences = [(Path(p), load_sequence(Path(p))) for p in ns.traces]
     manifest = json.loads(Path(ns.holdout).read_text())
-    report = check_holdout(sequences, manifest)
+    report = check_holdout(sequences, manifest, drop=True, max_drop=ns.max_drop)
+    kept = report.pop("kept")
     report["holdout_sha256"] = hashlib.sha256(Path(ns.holdout).read_bytes()).hexdigest()
-    return [(p, s) for p, s in sequences if s.anchors], report
+    report["dropped_count"] = len(report["dropped"])
+    return [(p, s) for p, s in kept if s.anchors], report
 
 
 class MasterAdamW:
@@ -791,6 +814,8 @@ def main(argv: list[str] | None = None) -> int:
         cmd.add_argument("--lr", type=float, default=2e-5)
         cmd.add_argument("--seed", type=int, default=20261027)
         cmd.add_argument("--log-every", type=int, default=10)
+        cmd.add_argument("--max-drop", type=float, default=0.5,
+                         help="fail when more than this share of the training sequences leak into the hold-out")
         if name == "train":
             cmd.add_argument("--self-feed", type=float, default=0.25)
     chk = sub.add_parser("check", help="the training forward against the reference recorder")

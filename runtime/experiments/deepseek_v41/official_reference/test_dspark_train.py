@@ -299,6 +299,17 @@ def test_holdout_guard(tmp_path, world):
         dt.check_holdout([(session, load(session))], manifest2)
     with pytest.raises(ValueError, match="missing or empty"):
         dt.check_holdout([(tmp_path / "ok.pt", load(tmp_path / "ok.pt"))], {"kind": "x"})
+    # Drop-and-report: leaks go, clean sequences stay, a hold-out input still raises.
+    mixed = [(p, load(p)) for p in (tmp_path / "ok.pt", copy, later)]
+    report = dt.check_holdout(mixed, manifest, drop=True, max_drop=0.7)
+    assert [p for p, _ in report["kept"]] == [tmp_path / "ok.pt"]
+    assert [d["path"] for d in report["dropped"]] == [str(copy), str(later)]
+    assert "hold-out prompt" in report["dropped"][0]["reason"] and "windows" in report["dropped"][1]["reason"]
+    with pytest.raises(ValueError, match="leak into the hold-out set"):
+        dt.check_holdout(mixed, manifest, drop=True, max_drop=0.5)
+    with pytest.raises(ValueError, match="is a hold-out trace"):
+        dt.check_holdout(mixed + [(tmp_path / "held.pt", load(tmp_path / "held.pt"))], manifest, drop=True,
+                         max_drop=1.0)
 
 
 def test_cli_holdout_train_refit_check_record_eval(tmp_path, world):
@@ -326,11 +337,14 @@ def test_cli_holdout_train_refit_check_record_eval(tmp_path, world):
         dt.main(["train", *model, "--traces", str(train), str(held), "--holdout", str(holdout),
                  "--output", str(tmp_path / "x.pt"), "--steps", "1"])
     assert not (tmp_path / "x.pt").exists()
+    leak = tmp_path / "leak.pt"  # a later turn quoting the held-out generation: dropped, reported
+    _write_trace(leak, other[:20] + tokens[14:34] + other[:1], 9, hidden)
     trained = tmp_path / "trained.pt"
-    assert dt.main(["train", *model, "--traces", str(train), "--holdout", str(holdout), "--output", str(trained),
-                    "--steps", "3", "--batch", "4", "--lr", "1e-3", "--log-every", "1"]) == 0
+    assert dt.main(["train", *model, "--traces", str(train), str(leak), "--holdout", str(holdout),
+                    "--output", str(trained), "--steps", "3", "--batch", "4", "--lr", "1e-3", "--log-every", "1"]) == 0
     meta = json.loads(Path(str(trained) + ".json").read_text())
     assert meta["phase"] == "train" and meta["holdout"]["holdout_traces"] == 1 and meta["traces"] == [str(train)]
+    assert meta["holdout"]["dropped_count"] == 1 and meta["holdout"]["dropped"][0]["path"] == str(leak)
     refit = tmp_path / "refit.pt"
     assert dt.main(["refit", *model, "--traces", str(train), "--holdout", str(holdout), "--weights", str(trained),
                     "--output", str(refit), "--steps", "2", "--batch", "4"]) == 0
