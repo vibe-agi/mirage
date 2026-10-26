@@ -206,16 +206,26 @@ kernels::SharedWeights shared_quarter(const void* const* operands, bool quarters
 // of the target (mxfp4_colsplit_v41.cuh, shared_up_count): ranks 0 / 1 read
 // 25 % more routed up bytes than ranks 2 / 3 (the packed 640 / 512 columns),
 // so they take fewer of the replicated shared Expert's W1 / W3 rows. Unset:
-// the table below (rows 2..8, colsplit4 bench on GB10); "0": the even quarter
-// (576, the pre-M13 split) for every row count; else seven comma-separated
-// values for rows 2..8, each a multiple of 32 in [0, 576]. Anything else is
+// the table below (rows 2..8, colsplit4 bench on GB10; rows beyond 8 repeat
+// the last entry); "0": the even quarter (576, the pre-M13 split) for every
+// row count; else 7 .. max_rows - 1 comma-separated values for rows 2..,
+// each a multiple of 32 in [0, 576]; rows past the last value repeat it (D2:
+// a 16-row Window keeps the production 7-value table valid). Anything else is
 // refused once (stderr) and runs the even quarter. Every rank must run the
 // same table: a rank whose staging tag differs fails the step closed (status
 // bit 1). Read once. Quarter operands (the drafter) always use 576.
 struct SharedSplit {
   std::array<unsigned, kernels::max_rows + 1> low{};
 };
-constexpr SharedSplit kSharedSplitDefault{{576, 576, 256, 128, 0, 0, 0, 0, 0}};
+constexpr unsigned kSharedSplitMinValues = 7;  // rows 2..8, the measured table
+static_assert(kernels::max_rows >= kSharedSplitMinValues + 1, "the shared split table covers rows 2..8");
+constexpr SharedSplit shared_split_default() noexcept {
+  SharedSplit split{};
+  constexpr unsigned measured[] = {576, 576, 256, 128, 0, 0, 0, 0, 0};  // rows 0..8
+  for (unsigned rows = 0; rows <= kernels::max_rows; ++rows) split.low[rows] = measured[rows < 8 ? rows : 8];
+  return split;
+}
+constexpr SharedSplit kSharedSplitDefault = shared_split_default();
 SharedSplit even_split() noexcept {
   SharedSplit split{};
   for (auto& value : split.low) value = kernels::shared_up_quarter;
@@ -227,32 +237,37 @@ SharedSplit parse_shared_split(const char* text) noexcept {
   SharedSplit parsed = even_split();
   const char* at = text;
   bool ok = true;
-  for (unsigned rows = 2; rows <= kernels::max_rows && ok; ++rows) {
+  unsigned rows = 2;
+  for (; rows <= kernels::max_rows && ok; ++rows) {
     char* end = nullptr;
     const unsigned long value = std::strtoul(at, &end, 10);
     ok = end != at && value <= kernels::shared_up_quarter &&
          kernels::shared_split_valid(static_cast<unsigned>(value)) &&
-         (rows == kernels::max_rows ? *end == '\0' : *end == ',');
-    if (ok) {
-      parsed.low[rows] = static_cast<unsigned>(value);
-      at = end + 1;
-    }
+         (*end == '\0' || (*end == ',' && rows < kernels::max_rows));
+    if (!ok) break;
+    parsed.low[rows] = static_cast<unsigned>(value);
+    if (*end == '\0') break;
+    at = end + 1;
   }
+  // `rows` = the last row given; fewer than 7 values is refused, the rows past it repeat it.
+  ok = ok && rows >= kSharedSplitMinValues + 1;
   if (!ok) {
     std::fprintf(stderr,
-                 "V4.1 colsplit4: MIRAGE_V41_COLSPLIT4_SHARED_SPLIT=%s refused (want 0 or seven multiples of 32 in [0, 576] "
-                 "for rows 2..8); the even quarter runs\n",
-                 text);
+                 "V4.1 colsplit4: MIRAGE_V41_COLSPLIT4_SHARED_SPLIT=%s refused (want 0 or %u..%u multiples of 32 in "
+                 "[0, 576] for rows 2..); the even quarter runs\n",
+                 text, kSharedSplitMinValues, kernels::max_rows - 1);
     return even_split();
   }
+  for (unsigned r = rows + 1; r <= kernels::max_rows; ++r) parsed.low[r] = parsed.low[rows];
   return parsed;
 }
 const SharedSplit& shared_split() noexcept {
   static const SharedSplit split = [] {
     const SharedSplit value = parse_shared_split(std::getenv("MIRAGE_V41_COLSPLIT4_SHARED_SPLIT"));
-    const auto& l = value.low;
-    std::fprintf(stderr, "V4.1 colsplit4 shared up split (rows 2..8, ranks 0/1 rows): %u,%u,%u,%u,%u,%u,%u\n", l[2],
-                 l[3], l[4], l[5], l[6], l[7], l[8]);
+    std::fprintf(stderr, "V4.1 colsplit4 shared up split (rows 2..%u, ranks 0/1 rows):", kernels::max_rows);
+    for (unsigned rows = 2; rows <= kernels::max_rows; ++rows)
+      std::fprintf(stderr, "%c%u", rows == 2 ? ' ' : ',', value.low[rows]);
+    std::fputc('\n', stderr);
     return value;
   }();
   return split;
