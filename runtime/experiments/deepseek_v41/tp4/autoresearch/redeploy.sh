@@ -36,7 +36,8 @@ build() {
 }
 
 release() {
-  local serve; serve=$(ssh -o BatchMode=yes $BC "find /home/null/tp4-agents/main/out/native -type f -name mirage_deepseek_v41_serve | head -1")
+  # SERVE_PATH (bc70): deploy another tree's built serve (A/B of an agent candidate); default the main tree's.
+  local serve=${SERVE_PATH:-}; [ -n "$serve" ] || serve=$(ssh -o BatchMode=yes $BC "find /home/null/tp4-agents/main/out/native -type f -name mirage_deepseek_v41_serve | head -1")
   [ -n "$serve" ] || { echo "serve binary not found in the bc70 build tree" >&2; exit 1; }
   local sha; sha=$(ssh -o BatchMode=yes $BC "sha256sum $serve | cut -d' ' -f1")
   echo "serve $sha" >&2
@@ -131,7 +132,7 @@ EOF
 snapshot() {
   local name=$1
   for spec in "spark-2a59 0" "spark-33bb 1" "spark-bc70 2" "spark-c4e4 3"; do set -- $spec
-    ssh -o BatchMode=yes null@$1 "set -e; D=/home/null/mirage-tp4/snapshots/$name; [ ! -e \$D ] || { echo \"$1: \$D exists\" >&2; exit 1; }; mkdir -p \$D; cp -p /home/null/tp4-deploy/rank$2/activation.json /home/null/tp4-deploy/rank$2/tp4-profile.json $REL/serve $REL/target.json \$D/ && ls \$D | tr '\n' ' ' && echo"
+    ssh -o BatchMode=yes null@$1 "set -e; D=/home/null/mirage-tp4/snapshots/$name; [ ! -e \$D ] || { echo \"$1: \$D exists\" >&2; exit 1; }; mkdir -p \$D; cp -p /home/null/tp4-overlay-1017-20261022/rank$2/activation.json /home/null/tp4-overlay-1017-20261022/rank$2/tp4-profile.json $REL/serve $REL/target.json \$D/ && ls \$D | tr '\n' ' ' && echo"
   done
 }
 
