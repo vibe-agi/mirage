@@ -22,21 +22,41 @@
 // serve's hook fails the rank; trace mode is off by default and not for
 // production).
 //
+// D4 fine-tune (opt-in, MIRAGE_V41_MAIN_HIDDEN_TRACE_TOPK=1): every SAMPLED row the
+// target drew from (a sampled decode step, or a committed row of a sampled verify
+// span) also writes a 304-byte record to
+//   main_hidden-rank<r>.topk.bin    64-byte header (magic MIRMHK01, schema, k,
+//                                   record_bytes), then {slot, position, record (the
+//                                   index of the row's record in main_hidden-rank<r>.bin:
+//                                   positions repeat across requests), logsumexp (f64,
+//                                   over the full vocabulary), temperature, top_p,
+//                                   top_k, reserved, ids i32[32], logits f32[32]}: the
+//                                   row's exact top-32 FP32 logits (descending, ties by
+//                                   the lower id) and the request's sampling parameters;
+//                                   `position` is the row's (the distribution of the
+//                                   token at position + 1).
+// Greedy rows need none: their label is the drawn token.
+//
 // Host-only: no CUDA; the serve copies the rows device->host and hands the
 // bytes here.
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cmath>
 #include <filesystem>
+#include <limits>
+#include <numeric>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <vector>
 
 namespace mirage::experiments::deepseek_v41::serve {
 
@@ -78,6 +98,50 @@ struct MainHiddenTraceToken final {
 static_assert(std::is_trivially_copyable_v<MainHiddenTraceToken>);
 static_assert(sizeof(MainHiddenTraceToken) == 32, "the token record is 32 bytes on the wire");
 
+// D4: one sampled row's exact top-k logits and full-vocabulary log-sum-exp (main_hidden-rank<r>.topk.bin).
+inline constexpr std::size_t main_hidden_trace_topk = 32;
+inline constexpr std::array<char, 8> main_hidden_trace_topk_magic{'M', 'I', 'R', 'M', 'H', 'K', '0', '1'};
+struct MainHiddenTraceTopk final {
+  std::int64_t slot{};
+  std::int64_t position{};        // the row's position: the distribution of the token at position + 1
+  std::int64_t record{};          // the index of the row's record in main_hidden-rank<r>.bin (set by the writer)
+  double logsumexp{};             // log(sum_v exp(logits[v])) over the full vocabulary (FP64)
+  float temperature{};            // the request's sampling parameters (the draw's distribution)
+  float top_p{};
+  std::uint32_t top_k{};
+  std::uint32_t reserved{};       // 0
+  std::array<std::int32_t, main_hidden_trace_topk> ids{};
+  std::array<float, main_hidden_trace_topk> logits{};
+};
+static_assert(std::is_trivially_copyable_v<MainHiddenTraceTopk>);
+static_assert(sizeof(MainHiddenTraceTopk) == 304, "the top-k record is 304 bytes on the wire");
+
+// The exact top-k of `logits` (descending value, ties by the lower id) and the FP64
+// log-sum-exp of every value. Non-finite logits fail closed.
+inline void main_hidden_topk(std::span<const float> logits, MainHiddenTraceTopk& out) {
+  if (logits.size() < main_hidden_trace_topk || logits.size() > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()))
+    throw std::runtime_error("V4.1 main_hidden trace: top-k logits extent differs");
+  double peak = -INFINITY;
+  for (const float value : logits) {
+    if (!std::isfinite(value)) throw std::runtime_error("V4.1 main_hidden trace: non-finite logit");
+    peak = std::max(peak, static_cast<double>(value));
+  }
+  double sum = 0.0;
+  for (const float value : logits) sum += std::exp(static_cast<double>(value) - peak);
+  out.logsumexp = peak + std::log(sum);
+  std::vector<std::int32_t> index(logits.size());
+  std::iota(index.begin(), index.end(), 0);
+  const auto better = [&](std::int32_t a, std::int32_t b) {
+    return logits[static_cast<std::size_t>(a)] > logits[static_cast<std::size_t>(b)] ||
+           (logits[static_cast<std::size_t>(a)] == logits[static_cast<std::size_t>(b)] && a < b);
+  };
+  std::partial_sort(index.begin(), index.begin() + main_hidden_trace_topk, index.end(), better);
+  for (std::size_t j = 0; j < main_hidden_trace_topk; ++j) {
+    out.ids[j] = index[j];
+    out.logits[j] = logits[static_cast<std::size_t>(index[j])];
+  }
+}
+
 // The .bin header (64 bytes): magic, then little-endian u32 fields, zero padded.
 struct MainHiddenTraceHeader final {
   std::array<char, 8> magic{main_hidden_trace_magic};
@@ -112,8 +176,9 @@ inline std::string main_hidden_trace_schema_json(std::uint32_t rank) {
 class MainHiddenTraceWriter final {
  public:
   // Creates `dir` (and parents) when missing, rotates earlier files, writes
-  // the header and the schema sidecar. Throws on any failure.
-  MainHiddenTraceWriter(const std::filesystem::path& dir, std::uint32_t rank) : rank_(rank) {
+  // the header and the schema sidecar. Throws on any failure. `topk` (D4): also the
+  // top-k sidecar of sampled rows.
+  MainHiddenTraceWriter(const std::filesystem::path& dir, std::uint32_t rank, bool topk = false) : rank_(rank) {
     std::error_code error;
     std::filesystem::create_directories(dir, error);
     require(!error && std::filesystem::is_directory(dir), "trace directory unavailable: " + dir.string());
@@ -126,6 +191,20 @@ class MainHiddenTraceWriter final {
     rotate(tokens_path_);
     records_ = open(records_path_);
     tokens_ = open(tokens_path_);
+    if (topk) {
+      topk_path_ = stem;
+      topk_path_ += ".topk.bin";
+      rotate(topk_path_);
+      topk_ = open(topk_path_);
+      std::array<std::uint32_t, 14> header{};
+      header[0] = 1;  // schema
+      header[1] = static_cast<std::uint32_t>(main_hidden_trace_topk);
+      header[2] = static_cast<std::uint32_t>(sizeof(MainHiddenTraceTopk));
+      header[3] = rank;
+      write(topk_, main_hidden_trace_topk_magic.data(), main_hidden_trace_topk_magic.size(), topk_path_);
+      write(topk_, header.data(), sizeof(header), topk_path_);
+      require(std::fflush(topk_) == 0, "cannot flush " + topk_path_.string());
+    }
     MainHiddenTraceHeader header;
     header.rank = rank;
     write(records_, &header, sizeof(header), records_path_);
@@ -140,6 +219,7 @@ class MainHiddenTraceWriter final {
   ~MainHiddenTraceWriter() {
     if (records_) static_cast<void>(std::fclose(records_));
     if (tokens_) static_cast<void>(std::fclose(tokens_));
+    if (topk_) static_cast<void>(std::fclose(topk_));
   }
   MainHiddenTraceWriter(const MainHiddenTraceWriter&) = delete;
   MainHiddenTraceWriter& operator=(const MainHiddenTraceWriter&) = delete;
@@ -149,6 +229,24 @@ class MainHiddenTraceWriter final {
   [[nodiscard]] const std::filesystem::path& tokens_path() const noexcept { return tokens_path_; }
   [[nodiscard]] std::uint64_t records() const noexcept { return count_; }
   [[nodiscard]] std::uint64_t tokens() const noexcept { return token_count_; }
+  [[nodiscard]] bool topk() const noexcept { return topk_ != nullptr; }
+  [[nodiscard]] const std::filesystem::path& topk_path() const noexcept { return topk_path_; }
+  [[nodiscard]] std::uint64_t topk_records() const noexcept { return topk_count_; }
+
+  // D4: one sampled row's top-k record, for the row the LAST append() wrote (same slot and
+  // position); its `record` field is set to that record's index. Flushed.
+  void append_topk(MainHiddenTraceTopk record) {
+    require(topk_ != nullptr, "the top-k sidecar is not enabled");
+    require(record.slot >= 0 && record.position >= 0 && record.reserved == 0 && std::isfinite(record.logsumexp) &&
+                record.temperature > 0.0F && record.top_p > 0.0F && record.top_p <= 1.0F,
+            "top-k record differs");
+    require(count_ != 0 && record.slot == last_slot_ && record.position == last_position_,
+            "top-k record is not the last written row's");
+    record.record = static_cast<std::int64_t>(count_ - 1);
+    write(topk_, &record, sizeof(record), topk_path_);
+    require(std::fflush(topk_) == 0, "cannot flush " + topk_path_.string());
+    ++topk_count_;
+  }
 
   // One record: the prefix and exactly one BF16 row (30720 bytes). Flushed.
   void append(const MainHiddenTraceRecord& prefix, std::span<const std::byte> row) {
@@ -161,6 +259,8 @@ class MainHiddenTraceWriter final {
     write(records_, row.data(), row.size(), records_path_);
     require(std::fflush(records_) == 0, "cannot flush " + records_path_.string());
     ++count_;
+    last_slot_ = prefix.slot;
+    last_position_ = prefix.position;
   }
 
   // The tokens a prefill run fed at positions run_begin .. run_begin + n - 1.
@@ -201,10 +301,12 @@ class MainHiddenTraceWriter final {
   }
 
   std::uint32_t rank_;
-  std::filesystem::path records_path_, tokens_path_;
+  std::filesystem::path records_path_, tokens_path_, topk_path_;
   std::FILE* records_{};
   std::FILE* tokens_{};
-  std::uint64_t count_{}, token_count_{};
+  std::FILE* topk_{};
+  std::uint64_t count_{}, token_count_{}, topk_count_{};
+  std::int64_t last_slot_{-1}, last_position_{-1};
 };
 
 // MIRAGE_V41_MAIN_HIDDEN_TRACE_RANKS (default "0"): the comma-separated ranks

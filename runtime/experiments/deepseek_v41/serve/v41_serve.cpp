@@ -2281,11 +2281,39 @@ struct MainHiddenSink final {
     std::uint64_t position{};
     std::vector<std::int64_t> inputs, drawn;
     std::vector<std::byte> rows;  // drawn.size() x payload
+    std::vector<prefill::MainHiddenTraceTopk> topk;  // D4: sampled spans, one per drawn row
   };
   std::optional<PendingSpan> pending;
+  std::vector<float> logits_host;  // D4: one downloaded logits row
 
-  MainHiddenSink(const fs::path& dir, std::uint32_t rank, std::function<std::size_t()> slot)
-      : writer(dir, rank), active_slot(std::move(slot)) {}
+  MainHiddenSink(const fs::path& dir, std::uint32_t rank, std::function<std::size_t()> slot, bool topk = false)
+      : writer(dir, rank, topk), active_slot(std::move(slot)) {}
+
+  // D4 (MIRAGE_V41_MAIN_HIDDEN_TRACE_TOPK=1): the exact top-k of one full-vocabulary FP32 logits
+  // row on the device (the sampler's full layout) with the draw's sampling parameters.
+  prefill::MainHiddenTraceTopk topk_of(std::uint64_t position, const void* device, std::size_t count,
+                                       const v4s::SamplingSettings& settings) {
+    require(device != nullptr && count == vocab, "main_hidden trace: the top-k logits row differs");
+    cuda(cuCtxSynchronize(), "main_hidden trace synchronization failed");
+    logits_host.resize(count);
+    cuda(cuMemcpyDtoH(logits_host.data(), reinterpret_cast<CUdeviceptr>(device), count * sizeof(float)),
+         "main_hidden trace logits download failed");
+    prefill::MainHiddenTraceTopk record{};
+    record.slot = slot();
+    record.position = i64(position);
+    record.temperature = settings.temperature;
+    record.top_p = settings.top_p;
+    record.top_k = settings.top_k;
+    prefill::main_hidden_topk(logits_host, record);
+    return record;
+  }
+  // A sampled decode draw: `position` is the drawn token's (the row's position + 1).
+  void sampled_step(std::uint64_t position, model::BufferView logits, const v4s::SamplingSettings& settings) {
+    if (!writer.topk()) return;
+    require(position >= 1 && logits.dtype == mirage::ScalarType::fp32 && logits.rank == 2,
+            "main_hidden trace: the sampled step's logits port differs");
+    writer.append_topk(topk_of(position - 1, logits.device, static_cast<std::size_t>(logits.shape[1]), settings));
+  }
 
   static std::int64_t i64(std::uint64_t value) {
     require(value <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()),
@@ -2335,23 +2363,28 @@ struct MainHiddenSink final {
     }
   }
   // A verify span at `position`: row j fed inputs[j], drew drawn[j] (j < usable).
+  // `topk` (D4, sampled spans): row j's top-k record, written with the row at commit.
   void verify(std::uint64_t position, std::span<const std::int64_t> inputs, std::span<const std::int64_t> drawn,
-              const prefill::MainHiddenView& view) {
+              const prefill::MainHiddenView& view, std::vector<prefill::MainHiddenTraceTopk> topk = {}) {
     require(!pending, "main_hidden trace: a verify span is still pending");
     require(view.data != nullptr && view.first_position == position && !drawn.empty() &&
                 drawn.size() <= view.rows && drawn.size() <= inputs.size(),
             "main_hidden trace: the span exported no rows");
-    PendingSpan span{slot(), position, {inputs.begin(), inputs.end()}, {drawn.begin(), drawn.end()}, {}};
+    require(topk.empty() || topk.size() == drawn.size(), "main_hidden trace: span top-k rows differ");
+    PendingSpan span{slot(), position, {inputs.begin(), inputs.end()}, {drawn.begin(), drawn.end()}, {},
+                     std::move(topk)};
     download(view.data, drawn.size(), view.row_stride_bytes, span.rows);
     pending = std::move(span);
   }
   void commit(std::size_t accepted) {
     require(pending && accepted >= 1 && accepted <= pending->drawn.size(),
             "main_hidden trace: commit without a matching verify");
-    for (std::size_t j = 0; j < accepted; ++j)
+    for (std::size_t j = 0; j < accepted; ++j) {
       writer.append({pending->slot, i64(pending->position + j), pending->inputs[j], pending->drawn[j],
                      i64(pending->position), static_cast<std::uint32_t>(Kind::span), 0},
                     row(pending->rows, j));
+      if (!pending->topk.empty()) writer.append_topk(pending->topk[j]);
+    }
     pending.reset();
   }
 };
@@ -2465,8 +2498,11 @@ tp2::ReplicaHooks replica_hooks(std::uint32_t rank, model::ModelSession& session
     }
   };
   hooks.max_run_tokens = static_cast<std::size_t>(prefill.max_tokens());
-  hooks.draw = [&session, &sampler](const tp2::SamplingWords& words, std::uint64_t position) {
-    return sampler.draw(session.output(1), v4s::decode_sampling(words.data()), position);
+  hooks.draw = [&session, &sampler, sink](const tp2::SamplingWords& words, std::uint64_t position) {
+    const auto settings = v4s::decode_sampling(words.data());
+    // D4: the sampled row's top-k before the draw reads the same logits (trace mode only).
+    if (sink) sink->sampled_step(position, session.output(1), settings);
+    return sampler.draw(session.output(1), settings, position);
   };
   hooks.encode = [](const service::SamplingParams& sampling) -> std::optional<tp2::SamplingWords> {
     const v4s::SamplingSettings settings{sampling.temperature, sampling.top_p, sampling.top_k,
@@ -2496,8 +2532,11 @@ tp2::ReplicaHooks replica_hooks(std::uint32_t rank, model::ModelSession& session
       const auto settings = words ? v4s::decode_sampling(words->data()) : v4s::SamplingSettings{};
       std::vector<std::int64_t> drawn;
       drawn.reserve(result.usable_rows);
+      std::vector<prefill::MainHiddenTraceTopk> topk;  // D4: sampled spans in trace mode
       for (std::size_t row = 0; row < result.usable_rows; ++row) {
         const auto logits = result.row(row, inputs.size());
+        if (sink && words && sink->writer.topk())
+          topk.push_back(sink->topk_of(p0 + row, logits.data, logits.count, settings));
         model::BufferView view{};
         view.device = const_cast<void*>(logits.data);
         view.bytes = logits.count * sizeof(float);
@@ -2510,7 +2549,7 @@ tp2::ReplicaHooks replica_hooks(std::uint32_t rank, model::ModelSession& session
         drawn.push_back(sampler.draw(view, settings, p0 + row + 1));
       }
       // M1: the span's rows stay on the host until commit() names the kept ones.
-      if (sink) sink->verify(p0, inputs, drawn, result.main_hidden);
+      if (sink) sink->verify(p0, inputs, drawn, result.main_hidden, std::move(topk));
       // M9b: the drafter reads rows 0 .. kept-1 of this export after the commit.
       if (bridge) bridge->note_rows(result.main_hidden);
       return drawn;
@@ -2968,9 +3007,15 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
     require(session.output_count() == 4,
             "MIRAGE_V41_MAIN_HIDDEN_TRACE needs the TP4 Plan's main_hidden output (M6)");
     require(joint_limit == 0, "MIRAGE_V41_MAIN_HIDDEN_TRACE does not cover joint decode (set MIRAGE_V41_JOINT_ROWS=0)");
-    sink = std::make_unique<MainHiddenSink>(fs::path(trace_dir), rank.rank, [&states] { return states.active(); });
+    // D4: MIRAGE_V41_MAIN_HIDDEN_TRACE_TOPK=1 adds the sampled rows' top-k sidecar (fine-tune data).
+    const char* topk_env = std::getenv("MIRAGE_V41_MAIN_HIDDEN_TRACE_TOPK");
+    const std::string_view topk_text = topk_env ? topk_env : "";
+    require(topk_text.empty() || topk_text == "0" || topk_text == "1", "MIRAGE_V41_MAIN_HIDDEN_TRACE_TOPK must be 0 or 1");
+    sink = std::make_unique<MainHiddenSink>(fs::path(trace_dir), rank.rank, [&states] { return states.active(); },
+                                            topk_text == "1");
     std::cerr << "V4.1 main_hidden trace: rank " << rank.rank << " records -> " << sink->writer.records_path()
-              << " tokens -> " << sink->writer.tokens_path() << std::endl;
+              << " tokens -> " << sink->writer.tokens_path()
+              << (sink->writer.topk() ? " topk -> " + sink->writer.topk_path().string() : std::string()) << std::endl;
   }
   // ---- M9b: the DSpark drafter behind the replica's draft hooks (dspark_bridge.hpp).
   // Present whenever MIRAGE_V41_DSPARK=1 loaded it (M3c); drafting itself is

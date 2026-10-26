@@ -7,12 +7,17 @@
 #include "main_hidden_trace.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
+#include <numeric>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -172,6 +177,65 @@ int main() {
   expect(throws([] { sv::main_hidden_trace_rank_selected(0, ""); }), "empty list rejected");
   expect(throws([] { sv::main_hidden_trace_rank_selected(0, "0,,1"); }), "empty item rejected");
   expect(throws([] { sv::main_hidden_trace_rank_selected(0, "a"); }), "non-digit rejected");
+
+  // D4: the top-k of a logits row (exact, descending, ties by the lower id) and its FP64 log-sum-exp.
+  {
+    std::vector<float> logits(1000);
+    for (std::size_t v = 0; v < logits.size(); ++v) logits[v] = static_cast<float>(std::sin(0.37 * v)) * 4.0F;
+    logits[17] = logits[901] = 9.5F;  // a tie at the top: 17 before 901
+    logits[640] = 12.0F;
+    sv::MainHiddenTraceTopk record{};
+    sv::main_hidden_topk(logits, record);
+    expect(record.ids[0] == 640 && record.ids[1] == 17 && record.ids[2] == 901, "top-k order, ties by lower id");
+    std::vector<std::int32_t> order(logits.size());
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return logits[a] > logits[b]; });
+    bool exact = true;
+    for (std::size_t j = 0; j < sv::main_hidden_trace_topk; ++j)
+      exact &= record.ids[j] == order[j] && record.logits[j] == logits[static_cast<std::size_t>(order[j])];
+    expect(exact, "top-k equals a full stable sort");
+    double sum = 0.0;
+    for (float value : logits) sum += std::exp(static_cast<double>(value));
+    expect(std::fabs(record.logsumexp - std::log(sum)) < 1e-12, "log-sum-exp in FP64");
+    auto bad = logits;
+    bad[3] = std::numeric_limits<float>::infinity();
+    expect(throws([&] { sv::main_hidden_topk(bad, record); }), "non-finite logits rejected");
+    expect(throws([&] { sv::main_hidden_topk(std::span<const float>(logits.data(), 31), record); }),
+           "fewer logits than k rejected");
+    // The sidecar: header (magic, schema 1, k 32, record 296 bytes, rank) and one record per append.
+    sv::MainHiddenTraceWriter writer(dir, 0, true);
+    expect(writer.topk() && writer.topk_path().filename() == "main_hidden-rank0.topk.bin", "top-k sidecar opened");
+    record.slot = 1;
+    record.position = 77;
+    record.temperature = 0.7F;
+    record.top_p = 0.9F;
+    record.top_k = 20;
+    expect(throws([&] { writer.append_topk(record); }), "a top-k record before its row rejected");
+    std::vector<std::byte> hidden(sv::main_hidden_trace_payload_bytes);
+    writer.append({1, 76, 5, 6, 70, 0, 0}, hidden);
+    writer.append({1, 77, 6, 7, 70, 0, 0}, hidden);
+    auto other = record;
+    other.position = 76;
+    expect(throws([&] { writer.append_topk(other); }), "a top-k record of another row rejected");
+    writer.append_topk(record);
+    record.record = 1;  // the writer's stamp: the second record
+    auto invalid = record;
+    invalid.temperature = 0.0F;
+    expect(throws([&] { writer.append_topk(invalid); }), "a non-sampled top-k record rejected");
+    expect(writer.topk_records() == 1 && fs::file_size(writer.topk_path()) == 64 + 304, "one top-k record");
+    std::ifstream in(writer.topk_path(), std::ios::binary);
+    std::array<char, 8> magic{};
+    std::array<std::uint32_t, 14> header{};
+    sv::MainHiddenTraceTopk back{};
+    in.read(magic.data(), 8);
+    in.read(reinterpret_cast<char*>(header.data()), sizeof(header));
+    in.read(reinterpret_cast<char*>(&back), sizeof(back));
+    expect(magic == sv::main_hidden_trace_topk_magic && header[0] == 1 && header[1] == 32 && header[2] == 304 &&
+               header[3] == 0 && std::memcmp(&back, &record, sizeof(back)) == 0,
+           "top-k header and record bytes");
+    sv::MainHiddenTraceWriter plain(dir / "plain", 0);
+    expect(!plain.topk() && throws([&] { plain.append_topk(record); }), "top-k off by default");
+  }
 
   fs::remove_all(dir);
   if (failures != 0) {
