@@ -21,11 +21,13 @@
 #include "mxfp4_colsplit_v41.cuh"
 #include "mirage/backends/deepseek_v41_ffn/decode_twins_v41.h"
 #include "mirage/backends/deepseek_v41_ffn/mxfp4_colsplit.hpp"
+#include "pdl_launch_v41.hpp"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
+#include <utility>
 
 extern "C" cudaError_t mirage_deepseek_v41_fp8_gemv_m1(const void* a, const void* b, void* c,
                                                        const void* scales_a, const void* scales_b,
@@ -33,6 +35,34 @@ extern "C" cudaError_t mirage_deepseek_v41_fp8_gemv_m1(const void* a, const void
 
 namespace mirage::backends::deepseek_v41_ffn::mxfp4_colsplit4 {
 namespace {
+
+// A1e: the multi-row Window's kernels (rows_* and fp8_rows_gemv) start with
+// MIRAGE_V41_PDL_ENTRY and are programmatic dependent launches: each waits for
+// its predecessor before touching memory, so the bytes are those of ordinary
+// launches; only the kernel boundaries overlap. MIRAGE_V41_WINDOW_PDL=0 (or
+// MIRAGE_V41_PDL=0): ordinary launches.
+bool window_pdl_enabled() noexcept {
+  static const bool enabled = [] {
+    const char* value = std::getenv("MIRAGE_V41_WINDOW_PDL");
+    return mirage_v41_pdl_enabled() && !(value != nullptr && value[0] == '0');
+  }();
+  return enabled;
+}
+template <class... Params, class... Args>
+cudaError_t pdl_launch(void (*kernel)(Params...), dim3 grid, dim3 block, std::size_t shared_bytes,
+                       cudaStream_t stream, Args&&... args) {
+  cudaLaunchAttribute attribute{};
+  attribute.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attribute.val.programmaticStreamSerializationAllowed = 1;
+  cudaLaunchConfig_t config{};
+  config.gridDim = grid;
+  config.blockDim = block;
+  config.dynamicSmemBytes = shared_bytes;
+  config.stream = stream;
+  config.attrs = &attribute;
+  config.numAttrs = window_pdl_enabled() ? 1U : 0U;
+  return cudaLaunchKernelEx(&config, kernel, std::forward<Args>(args)...);
+}
 
 namespace n = colsplit_n;
 constexpr std::size_t kStride = 640;  // staging row stride (the widest rank's W1/W3 rows)
@@ -774,6 +804,7 @@ constexpr unsigned kPrepareThreads = (kMaxEntries + 31) / 32 * 32;
 static_assert(kPrepareThreads >= kMaxEntries && kPrepareThreads >= max_rows && kPrepareThreads <= 1024);
 __global__ void rows_prepare(const std::int32_t* ids, const void* const* table, unsigned* status, unsigned rows,
                              unsigned k, unsigned expert_count, RowPlan* plan) {
+  MIRAGE_V41_PDL_ENTRY();
   __shared__ int sorted[kMaxEntries];
   __shared__ unsigned char first[kMaxEntries];
   __shared__ unsigned masks[kMaxEntries];
@@ -864,6 +895,7 @@ __global__ void rows_prepare(const std::int32_t* ids, const void* const* table, 
 template <int K>
 __global__ void rows_images(const std::uint8_t* a, const std::uint8_t* sa, std::uint8_t* images, unsigned rows,
                             unsigned k, bool h_order) {
+  MIRAGE_V41_PDL_ENTRY();
   const unsigned image = blockIdx.y;
   unsigned source = image;
   if (h_order)
@@ -1026,6 +1058,7 @@ struct RowsGemvArgs {
 // kHi (D2): rows > kRowSet; lane group g also computes row g + kRowSet.
 template <int Ahead, bool kHi>
 __global__ void __launch_bounds__(MIRAGE_V41_FP4_GEMV_THREADS) rows_up_gemv(RowsGemvArgs p, int n) {
+  MIRAGE_V41_PDL_ENTRY();
   constexpr int K = 5120;
   __shared__ __align__(16) std::uint8_t smem[kGemvWarps][kWarpSmem];
   const int warp = static_cast<int>(threadIdx.x) >> 5;
@@ -1065,6 +1098,7 @@ __global__ void __launch_bounds__(MIRAGE_V41_FP4_GEMV_THREADS) rows_up_gemv(Rows
 }
 template <int Ahead, bool kHi>
 __global__ void __launch_bounds__(MIRAGE_V41_FP4_GEMV_THREADS) rows_down_gemv(RowsGemvArgs p) {
+  MIRAGE_V41_PDL_ENTRY();
   constexpr int K = 2304, groups = static_cast<int>(down_rows / 8);
   __shared__ __align__(16) std::uint8_t smem[kGemvWarps][kWarpSmem];
   const int warp = static_cast<int>(threadIdx.x) >> 5;
@@ -1105,6 +1139,7 @@ __global__ void __launch_bounds__(MIRAGE_V41_FP4_GEMV_THREADS) rows_down_gemv(Ro
 __global__ void rows_swiglu(const RowPlan* plan, unsigned rank, unsigned rows, unsigned k, unsigned low,
                             const float* route_weights, const __nv_bfloat16* gate, const __nv_bfloat16* up,
                             const __nv_bfloat16* shared_gate, const __nv_bfloat16* shared_up, __nv_bfloat16* staging) {
+  MIRAGE_V41_PDL_ENTRY();
   const unsigned line = blockIdx.y, row = line / (k + 1), slot = line % (k + 1);
   const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   const unsigned lines = shared_lines(low);
@@ -1133,6 +1168,7 @@ __global__ void rows_swiglu(const RowPlan* plan, unsigned rank, unsigned rows, u
 // rank that staged under another split sets status bit 1.
 __global__ void rows_rebuild(const __nv_bfloat16* staging, unsigned rows, unsigned k, unsigned low, unsigned* status,
                              __nv_bfloat16* out) {
+  MIRAGE_V41_PDL_ENTRY();
   const unsigned line = blockIdx.y, row = line / (k + 1), slot = line % (k + 1);
   const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   const unsigned lines = shared_lines(low);
@@ -1159,6 +1195,7 @@ __global__ void rows_rebuild(const __nv_bfloat16* staging, unsigned rows, unsign
 // (expert, ordinal) order and their R4 fold (down_fold's epilogue per row).
 __global__ void rows_fold(const RowPlan* plan, const __nv_bfloat16* down_out, unsigned rows, unsigned k,
                           unsigned* status, float* out) {
+  MIRAGE_V41_PDL_ENTRY();
   if (plan->count == 0) return;
   const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= rows * down_rows) return;
@@ -1180,6 +1217,7 @@ __global__ void rows_fold(const RowPlan* plan, const __nv_bfloat16* down_out, un
   out[static_cast<std::size_t>(row) * 1920 + column] = y;
 }
 __global__ void rows_unpack_kernel(const float* pack, unsigned rows, float* partial, __nv_bfloat16* shared) {
+  MIRAGE_V41_PDL_ENTRY();
   const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= rows * 5120) return;
   const unsigned row = i / 5120, c = i % 5120, r = c / 1280, cc = c % 1280;
@@ -1254,6 +1292,7 @@ struct Fp8RowsMatrices {
 template <int K, bool kHi>
 __global__ void __launch_bounds__(fp8::kThreads) fp8_rows_gemv(const std::uint8_t* __restrict__ images, unsigned rows,
                                                              Fp8RowsMatrices m, unsigned c_stride) {
+  MIRAGE_V41_PDL_ENTRY();
   using namespace fp8;
   const std::uint8_t* __restrict__ b = m.b[blockIdx.y];
   const std::uint8_t* __restrict__ scales_b = m.scales_b[blockIdx.y];
@@ -1350,19 +1389,19 @@ __global__ void __launch_bounds__(fp8::kThreads) fp8_rows_gemv(const std::uint8_
 // false instantiations, textually the pre-D2 kernels.
 template <int Ahead>
 void launch_rows_up(bool hi, unsigned grid, const RowsGemvArgs& args, int width, cudaStream_t stream) {
-  if (hi) rows_up_gemv<Ahead, true><<<grid, MIRAGE_V41_FP4_GEMV_THREADS, 0, stream>>>(args, width);
-  else rows_up_gemv<Ahead, false><<<grid, MIRAGE_V41_FP4_GEMV_THREADS, 0, stream>>>(args, width);
+  if (hi) pdl_launch(rows_up_gemv<Ahead, true>, dim3(grid), dim3(MIRAGE_V41_FP4_GEMV_THREADS), 0, stream, args, width);
+  else pdl_launch(rows_up_gemv<Ahead, false>, dim3(grid), dim3(MIRAGE_V41_FP4_GEMV_THREADS), 0, stream, args, width);
 }
 template <int Ahead>
 void launch_rows_down(bool hi, unsigned grid, const RowsGemvArgs& args, cudaStream_t stream) {
-  if (hi) rows_down_gemv<Ahead, true><<<grid, MIRAGE_V41_FP4_GEMV_THREADS, 0, stream>>>(args);
-  else rows_down_gemv<Ahead, false><<<grid, MIRAGE_V41_FP4_GEMV_THREADS, 0, stream>>>(args);
+  if (hi) pdl_launch(rows_down_gemv<Ahead, true>, dim3(grid), dim3(MIRAGE_V41_FP4_GEMV_THREADS), 0, stream, args);
+  else pdl_launch(rows_down_gemv<Ahead, false>, dim3(grid), dim3(MIRAGE_V41_FP4_GEMV_THREADS), 0, stream, args);
 }
 template <int K>
 void launch_fp8_rows(bool hi, dim3 grid, const std::uint8_t* images, unsigned rows, const Fp8RowsMatrices& m,
                      unsigned c_stride, cudaStream_t stream) {
-  if (hi) fp8_rows_gemv<K, true><<<grid, fp8::kThreads, 0, stream>>>(images, rows, m, c_stride);
-  else fp8_rows_gemv<K, false><<<grid, fp8::kThreads, 0, stream>>>(images, rows, m, c_stride);
+  if (hi) pdl_launch(fp8_rows_gemv<K, true>, dim3(grid), dim3(fp8::kThreads), 0, stream, images, rows, m, c_stride);
+  else pdl_launch(fp8_rows_gemv<K, false>, dim3(grid), dim3(fp8::kThreads), 0, stream, images, rows, m, c_stride);
 }
 
 bool valid_rows(const RowsRoute& route, unsigned rank, unsigned rows, const SharedWeights& quarter,
@@ -1409,10 +1448,11 @@ cudaError_t rows_up(const __nv_bfloat16* hidden, const float* route_weights, uns
   const auto width = static_cast<int>(n::up_rows(4, rank));
   cudaError_t status = mirage_v41_act_quant(hidden, base + l.x, base + l.xs, static_cast<int>(rows), 5120, stream);
   if (status != cudaSuccess) return status;
-  rows_prepare<<<1, kPrepareThreads, 0, stream>>>(route.ids, route.blocks, route.status, rows, k, route.expert_count,
-                                                   plan);
+  pdl_launch(rows_prepare, dim3(1), dim3(kPrepareThreads), 0, stream, route.ids, route.blocks, route.status, rows, k,
+             route.expert_count, plan);
   if ((status = cudaGetLastError()) != cudaSuccess) return status;
-  rows_images<5120><<<dim3(5, rows), 256, 0, stream>>>(base + l.x, base + l.xs, base + l.x_images, rows, k, false);
+  pdl_launch(rows_images<5120>, dim3(dim3(5, rows)), dim3(256), 0, stream, base + l.x, base + l.xs, base + l.x_images,
+             rows, k, false);
   if ((status = cudaGetLastError()) != cudaSuccess) return status;
   if (!phase(0)) return cudaErrorUnknown;
   // This rank's shared W1 / W3 rows (gate / up [rows][count]) in one grid.
@@ -1442,10 +1482,12 @@ cudaError_t rows_up(const __nv_bfloat16* hidden, const float* route_weights, uns
   // Columns up to the tag (the last column of the shared lines).
   const int span = std::max<int>(width, static_cast<int>(shared_lines(low) * kStride));
   const unsigned columns = static_cast<unsigned>((span + 255) / 256);
-  rows_swiglu<<<dim3(columns, l.n), 256, 0, stream>>>(
-      plan, rank, rows, k, low, route_weights, reinterpret_cast<const __nv_bfloat16*>(base + l.gate),
-      reinterpret_cast<const __nv_bfloat16*>(base + l.up), reinterpret_cast<const __nv_bfloat16*>(base + l.shared_gate),
-      reinterpret_cast<const __nv_bfloat16*>(base + l.shared_up), reinterpret_cast<__nv_bfloat16*>(base + l.staging));
+  pdl_launch(rows_swiglu, dim3(dim3(columns, l.n)), dim3(256), 0, stream, plan, rank, rows, k, low, route_weights,
+             reinterpret_cast<const __nv_bfloat16*>(base + l.gate),
+             reinterpret_cast<const __nv_bfloat16*>(base + l.up),
+             reinterpret_cast<const __nv_bfloat16*>(base + l.shared_gate),
+             reinterpret_cast<const __nv_bfloat16*>(base + l.shared_up),
+             reinterpret_cast<__nv_bfloat16*>(base + l.staging));
   if ((status = cudaGetLastError()) != cudaSuccess) return status;
   if (!phase(3)) return cudaErrorUnknown;
   return cudaSuccess;
@@ -1459,13 +1501,15 @@ cudaError_t rows_down(unsigned rank, unsigned rows, const SharedWeights& quarter
   const unsigned k = route.k;
   auto* base = static_cast<std::uint8_t*>(workspace);
   auto* plan = reinterpret_cast<RowPlan*>(base + l.plan);
-  rows_rebuild<<<dim3(9, l.n), 256, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(base + l.staging), rows, k,
-                                                 low, route.status, reinterpret_cast<__nv_bfloat16*>(base + l.rows));
+  pdl_launch(rows_rebuild, dim3(dim3(9, l.n)), dim3(256), 0, stream,
+             reinterpret_cast<const __nv_bfloat16*>(base + l.staging), rows, k, low, route.status,
+             reinterpret_cast<__nv_bfloat16*>(base + l.rows));
   cudaError_t status = cudaGetLastError();
   if (status == cudaSuccess)
     status = mirage_v41_act_quant(base + l.rows, base + l.h, base + l.hs, static_cast<int>(l.n), 2304, stream);
   if (status != cudaSuccess) return status;
-  rows_images<2304><<<dim3(3, l.n), 256, 0, stream>>>(base + l.h, base + l.hs, base + l.h_images, rows, k, true);
+  pdl_launch(rows_images<2304>, dim3(dim3(3, l.n)), dim3(256), 0, stream, base + l.h, base + l.hs, base + l.h_images,
+             rows, k, true);
   if ((status = cudaGetLastError()) != cudaSuccess) return status;
   if (!phase(0)) return cudaErrorUnknown;
   const RowsGemvArgs args{plan, base + l.h_images, rows, k, reinterpret_cast<std::uint16_t*>(base + l.down_out),
@@ -1479,8 +1523,8 @@ cudaError_t rows_down(unsigned rank, unsigned rows, const SharedWeights& quarter
   if ((status = cudaGetLastError()) != cudaSuccess) return status;
   if (!phase(1)) return cudaErrorUnknown;
   float* part = rows_pack(workspace, rows, k) + static_cast<std::size_t>(rank) * rows_output_words(rows);
-  rows_fold<<<static_cast<unsigned>((rows * down_rows + 255) / 256), 256, 0, stream>>>(
-      plan, reinterpret_cast<const __nv_bfloat16*>(base + l.down_out), rows, k, route.status, part);
+  pdl_launch(rows_fold, dim3(static_cast<unsigned>((rows * down_rows + 255) / 256)), dim3(256), 0, stream, plan,
+             reinterpret_cast<const __nv_bfloat16*>(base + l.down_out), rows, k, route.status, part);
   if ((status = cudaGetLastError()) != cudaSuccess) return status;
   if (!phase(2)) return cudaErrorUnknown;
   const Fp8RowsMatrices down{{static_cast<const std::uint8_t*>(quarter.w2), nullptr},
@@ -1497,8 +1541,8 @@ cudaError_t rows_unpack(const float* packed, unsigned rows, float* partial, __nv
                         cudaStream_t stream) noexcept {
   if (packed == nullptr || partial == nullptr || shared_output == nullptr || rows < 1 || rows > max_rows)
     return cudaErrorInvalidValue;
-  rows_unpack_kernel<<<static_cast<unsigned>((rows * 5120 + 255) / 256), 256, 0, stream>>>(packed, rows, partial,
-                                                                                    shared_output);
+  pdl_launch(rows_unpack_kernel, dim3(static_cast<unsigned>((rows * 5120 + 255) / 256)), dim3(256), 0, stream, packed,
+             rows, partial, shared_output);
   return cudaGetLastError();
 }
 
