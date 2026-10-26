@@ -371,6 +371,7 @@ static void serve(SessionEngine& engine, JointExecutor* executor, const SessionB
         stage(Json{{"schema_version", schema}, {"event", "joint_complete"},
                    {"sequence", sequence}, {"request_ids", ids}});
         for (const auto& payload : encoded) write_encoded(output, payload);
+        if (info.after_write) info.after_write();
         for (std::size_t i = 0; i < ids.size(); ++i)
           if (result.rows[i].terminal) live.erase(ids[i]);
         continue;
@@ -426,6 +427,7 @@ static void serve(SessionEngine& engine, JointExecutor* executor, const SessionB
           boundary["message"] = message(failure);
         }
         write(output, boundary);
+        if (info.after_write) info.after_write();
         continue;
       }
       protocol(operation == "advance" || operation == "cancel", "unknown cursor operation");
@@ -539,6 +541,9 @@ static void serve(SessionEngine& engine, JointExecutor* executor, const SessionB
       for (std::size_t i = 0; i < used; ++i) encoded.push_back(encode(batch[i]));
       for (const auto& payload : encoded) write_encoded(output, payload);
       if (traced) cursor_trace().record(trace_line_read, trace_advance_begin, trace_advance_end, CursorTrace::Clock::now());
+      // The events are on the wire: deferred backend work runs now, overlapping
+      // the peer's turnaround (SessionBackendInfo::after_write).
+      if (info.after_write) info.after_write();
       if (terminal) live.erase(found);
       // The yield is on the wire: run the emitted token's step now so the
       // peer's turnaround overlaps the model (the next advance then only

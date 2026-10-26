@@ -1362,6 +1362,9 @@ struct Stream {
   std::uint64_t coupled_calls{}, replica_coupled{};  // V2: the leader drafter's / replica's counts
   std::array<std::uint64_t, 6> k_hist{};
   std::array<std::map<std::uint64_t, std::int64_t>, 3> rings;  // the leader drafter's final windows
+  // V4b: rank 0's Engram warm calls, the DSpark verifies whose inputs were a
+  // prefix of the last warm at their position, and those that were not.
+  std::uint64_t warms{}, warm_hits{}, warm_misses{};
   std::string error, dspark_report;
 };
 
@@ -1386,6 +1389,9 @@ struct CopyMode {
   bool diverge_follower{};
   // V2: coupled drafts on every rank (MIRAGE_V41_DSPARK_COUPLED=1).
   bool coupled{};
+  // V4b: rank 0's warm hook (records the candidate inputs) / deferred early steps.
+  bool warm{};
+  bool defer{};
 };
 
 // One following rank of copy_session / interleaved_session.
@@ -1409,10 +1415,30 @@ Stream copy_session(bool speculative, bool sampled, bool truncating, CopyMode mo
   CopyStates leader_states{leader_model};
   MockDrafter leader_drafter{leader_model};
   const bool resident = mode.resident || mode.dspark;
-  tp2::SessionReplica<CopyStates> leader(
-      leader_states, &link.end(0),
-      copy_hooks(leader_model, speculative, resident ? &leader_states : nullptr, mode.dspark ? &leader_drafter : nullptr,
-                 mode.ahead, mode.coupled));
+  auto leader_hooks = copy_hooks(leader_model, speculative, resident ? &leader_states : nullptr,
+                                 mode.dspark ? &leader_drafter : nullptr, mode.ahead, mode.coupled);
+  std::map<std::uint64_t, std::vector<std::int64_t>> warmed;  // V4b: the last warm per position
+  if (mode.warm) {
+    leader_hooks.warm = [&](std::uint64_t position, std::span<const std::int64_t> tokens) {
+      // After a verify the model sits at its provisional end (>= position).
+      check(position <= leader_model.position() && tokens.size() >= 2 && tokens.size() <= leader_hooks.max_verify_rows,
+            "warm: a bounded candidate list at or below the model position");
+      warmed[position].assign(tokens.begin(), tokens.end());
+      ++result.warms;
+    };
+    auto verify = leader_hooks.verify;
+    leader_hooks.verify = [&, verify](std::span<const std::int64_t> inputs, const std::optional<tp2::SamplingWords>& words) {
+      if (const auto found = warmed.find(leader_model.position()); found != warmed.end()) {
+        const auto& candidate = found->second;
+        if (inputs.size() <= candidate.size() && std::equal(inputs.begin(), inputs.end(), candidate.begin()))
+          ++result.warm_hits;
+        else
+          ++result.warm_misses;
+      }
+      return verify(inputs, words);
+    };
+  }
+  tp2::SessionReplica<CopyStates> leader(leader_states, &link.end(0), leader_hooks);
   std::vector<std::unique_ptr<CopyFollower>> followers;
   for (std::size_t index = 0; index < mode.followers; ++index) {
     auto& rank = *followers.emplace_back(std::make_unique<CopyFollower>());
@@ -1446,6 +1472,7 @@ Stream copy_session(bool speculative, bool sampled, bool truncating, CopyMode mo
       if (speculative && !mode.lookup_drafter) leader.enable_dspark(config.dspark);
       else config.drafter = tp2::DrafterKind::lookup;
     }
+    leader.set_defer_draft(mode.defer);
     tp2::ReplicaSlotModel<CopyStates> main_slot(leader, 0, nullptr, config), side_slot(leader, 1, nullptr, config);
     service::SamplingParams params;
     if (sampled) {
@@ -2452,6 +2479,7 @@ struct Interleaved {
   std::array<std::vector<std::int64_t>, 3> tokens, history, model_history;
   std::uint64_t verifies{}, kept{}, dspark_verifies{}, dspark_kept{}, forwards{}, carries{}, settles{};
   std::uint64_t early_drafts{}, redrafts{};
+  std::uint64_t deferred{}, deferred_seen{};  // V4b: deferred early steps; outstanding after an advance
   std::uint64_t joint_verifies{}, passenger_rows{};
   std::array<std::uint64_t, 6> k_hist{};
   std::array<std::map<std::uint64_t, std::int64_t>, 3> rings;  // the leader drafter's final windows
@@ -2474,6 +2502,9 @@ struct InterleavedMode {
   std::size_t followers{1};
   std::size_t slots{2};        // J1: three concurrent requests on three banks
   std::size_t joint_banks{2};  // J1: enable_joint_verify(joint_banks)
+  // V4b: rank 0 defers the early draft step past the advance (the cursor
+  // service's after_write flush, then run-ahead, as serve_cursor_stdio does).
+  bool defer{false};
 };
 Interleaved interleaved_session(InterleavedMode mode) {
   Interleaved result;
@@ -2523,6 +2554,7 @@ Interleaved interleaved_session(InterleavedMode mode) {
       if (mode.joint) leader.enable_joint_verify(mode.joint_banks);
     }
     leader.set_carry(mode.carry);
+    leader.set_defer_draft(mode.defer);
     std::vector<std::unique_ptr<tp2::ReplicaSlotModel<CopyStates>>> slot_models;
     std::vector<service::SlotModel*> slot_pointers;
     for (std::size_t slot = 0; slot < mode.slots; ++slot) {
@@ -2563,6 +2595,10 @@ Interleaved interleaved_session(InterleavedMode mode) {
         };
         if (cursor.cancel_after != 0 && cursor.emitted >= cursor.cancel_after) engine.cancel(cursor.id);
         const auto done = engine.advance(cursor.id, {9, false}, observer, never);
+        if (mode.defer) {
+          if (leader.draft_deferred()) ++result.deferred_seen;
+          leader.flush_deferred();  // SessionBackendInfo::after_write
+        }
         if (done) cursor.done = true;
         else if (mode.run_ahead) static_cast<void>(engine.run_ahead(cursor.id));
       };
@@ -2623,6 +2659,7 @@ Interleaved interleaved_session(InterleavedMode mode) {
   result.passenger_rows = leader.joint_passenger_rows();
   result.early_drafts = leader.early_drafts();
   result.redrafts = leader.redrafts();
+  result.deferred = leader.deferred_drafts();
   result.rings = leader_drafter.rings;
   result.verifies = leader.verifies();
   result.kept = leader.kept_rows();
@@ -2780,6 +2817,54 @@ void dspark_follower_ahead() {
     }
 }
 
+// V4b: rank 0's deferred early draft steps and Engram warm-up. The streams,
+// histories, step counts, k choices and every rank's drafter windows equal
+// the M14 run's; each DSpark verify's inputs are a prefix of the candidates
+// rank 0 warmed at that position (the warm is a superset of every k).
+void dspark_step_glue() {
+  for (const bool sampled : {false, true})
+    for (const bool truncating : {false, true}) {
+      const std::string mode = std::string(sampled ? "sampled" : "greedy") + (truncating ? " truncating" : "");
+      CopyMode base{true, true, false};
+      base.followers = 3;
+      base.ahead = true;
+      for (const bool defer : {false, true}) {
+        auto glue = base;
+        glue.warm = true;
+        glue.defer = defer;
+        const auto off = copy_session(true, sampled, truncating, base);
+        const auto on = copy_session(true, sampled, truncating, glue);
+        const std::string what = "dspark step glue " + mode + (defer ? " defer" : "") + ": ";
+        check(off.error.empty() && on.error.empty(), what + off.error + " | " + on.error);
+        check(on.tokens == off.tokens && on.history == off.history && on.steps == off.steps &&
+                  on.follower_steps == off.follower_steps && on.rings == off.rings,
+              what + "streams, histories, step counts and drafter windows equal the M14 run");
+        check(on.verifies == off.verifies && on.dspark_kept == off.dspark_kept && on.k_hist == off.k_hist &&
+                  on.forwards == off.forwards && on.redrafts == off.redrafts && on.early_drafts == off.early_drafts,
+              what + "the same verifies, kept rows, k choices and early steps");
+        check(off.warms == 0 && on.warms > 0 && on.warm_misses == 0 && on.warm_hits == on.dspark_verifies,
+              what + "every DSpark verify's inputs were warmed (" + std::to_string(on.warm_hits) + "/" +
+                  std::to_string(on.dspark_verifies) + ", misses " + std::to_string(on.warm_misses) + ")");
+        check(on.dspark_report.find(" engram_warms=") != std::string::npos &&
+                  (on.dspark_report.find(" deferred_drafts=0 ") == std::string::npos) == defer,
+              what + "the report counts warms and deferred steps: " + on.dspark_report);
+      }
+    }
+  // Without draft_ahead nothing is deferred (the COMMIT runs the draft step).
+  CopyMode plain_mode{true, true, false};
+  plain_mode.followers = 3;
+  auto commit = plain_mode;
+  commit.defer = true;
+  commit.warm = true;
+  const auto plain = copy_session(true, false, true, plain_mode);
+  const auto glue = copy_session(true, false, true, commit);
+  check(plain.error.empty() && glue.error.empty() && glue.tokens == plain.tokens && glue.rings == plain.rings &&
+            glue.warm_misses == 0 && glue.warm_hits == glue.dspark_verifies &&
+            glue.dspark_report.find(" deferred_drafts=0 ") != std::string::npos,
+        "dspark step glue without draft_ahead: unchanged, warmed, nothing deferred: " + glue.error);
+  std::cout << "dspark step glue\n";
+}
+
 // V2 coupled drafts (bank feature dspark_coupled): a sampled request's draft
 // steps get the request's words on every rank (the same ones: the followers'
 // drafts are checked against rank 0's and their counts compared), the mock then
@@ -2890,7 +2975,9 @@ struct AheadScript {
 // Leader + three followers: a request decodes until its 4th verify (rows > 1
 // accepted, only the first served), then `op` happens at once, then the
 // session goes on (except close). `ahead`: the early draft steps.
-AheadScript ahead_script(bool ahead, AfterVerify op) {
+// `defer` (V4b): rank 0 defers the early step; the op itself must run it
+// first (no HEALTH probe in between).
+AheadScript ahead_script(bool ahead, AfterVerify op, bool defer = false) {
   AheadScript result;
   tp2::LoopbackLink link(4);
   std::vector<std::unique_ptr<CopyFollower>> ranks;
@@ -2944,10 +3031,15 @@ AheadScript ahead_script(bool ahead, AfterVerify op) {
       }
       return false;
     };
+    leader.set_defer_draft(defer);
     check(generate(slot0, sequence(30, 5), 200, 4), "the script reached its 4th verify");
-    const auto health = leader.peer_memory();  // the Memory Rule H4 probe of every 16th token
-    check(health && health->available == (64ULL << 30) - 3 && !health->refuse && !health->cancel,
-          "HEALTH while the verify's early draft step is pending");
+    if (defer) {
+      check(leader.draft_deferred(), "the 4th verify deferred its early draft step");
+    } else {
+      const auto health = leader.peer_memory();  // the Memory Rule H4 probe of every 16th token
+      check(health && health->available == (64ULL << 30) - 3 && !health->refuse && !health->cancel,
+            "HEALTH while the verify's early draft step is pending");
+    }
     switch (op) {
       case AfterVerify::close: break;
       case AfterVerify::sampling:
@@ -3019,6 +3111,13 @@ void dspark_ahead_undo() {
     // except a carrying switch, which commits every accepted row.
     check(op == AfterVerify::switch_carry || op == AfterVerify::close || on.redrafts_at_op > 0,
           what + "the op undid the early step");
+    // V4b: the op runs the deferred early step first, then undoes it as before.
+    const auto deferred = ahead_script(true, op, true);
+    check(deferred.error.empty(), what + "deferred: " + deferred.error);
+    check(deferred.tokens == on.tokens && deferred.history == on.history && deferred.steps == on.steps &&
+              deferred.rings == on.rings && deferred.redrafts == on.redrafts &&
+              deferred.redrafts_at_op == on.redrafts_at_op,
+          what + "a deferred early step: every rank's state equals the undeferred run's");
   }
   std::cout << "dspark ahead undo\n";
 }
@@ -3059,6 +3158,21 @@ void dspark_ahead_interleaved() {
           what + "the same verifies, kept rows, k choices, carries and settles");
     check(on.early_drafts == on.dspark_verifies && on.redrafts > 0 && off.early_drafts == 0,
           what + "every DSpark verify drafted early; request ends redrafted");
+    // V4b: rank 0 runs each early step after the advance (or at its next
+    // replica call); every rank's state and the streams are unchanged.
+    auto defer_mode = on_mode;
+    defer_mode.defer = true;
+    const auto deferred = interleaved_session(defer_mode);
+    check(deferred.error.empty(), what + "deferred: " + deferred.error);
+    check(deferred.tokens == on.tokens && deferred.history == on.history && deferred.model_history == on.model_history &&
+              deferred.windows && deferred.rings == on.rings && deferred.dspark_verifies == on.dspark_verifies &&
+              deferred.dspark_kept == on.dspark_kept && deferred.k_hist == on.k_hist && deferred.forwards == on.forwards &&
+              deferred.carries == on.carries && deferred.settles == on.settles && deferred.redrafts == on.redrafts &&
+              deferred.early_drafts == on.early_drafts,
+          what + "deferred early steps change nothing but their time");
+    check(deferred.deferred == deferred.dspark_verifies - deferred.joint_verifies && deferred.deferred > 0 &&
+              deferred.deferred_seen > 0 && on.deferred == 0,
+          what + "every scalar DSpark verify deferred its early step past the advance");
     std::printf("dspark ahead %s: verifies %llu redrafts %llu carries %llu settles %llu\n", name.c_str(),
                 static_cast<unsigned long long>(on.dspark_verifies), static_cast<unsigned long long>(on.redrafts),
                 static_cast<unsigned long long>(on.carries), static_cast<unsigned long long>(on.settles));
@@ -3452,6 +3566,7 @@ int main(int argc, char** argv) {
   dspark_ahead_protocol();
   dspark_ahead_fail_closed();
   dspark_follower_ahead();
+  dspark_step_glue();
   dspark_ahead_undo();
   dspark_ahead_interleaved();
   dspark_coupled();

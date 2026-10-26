@@ -324,6 +324,11 @@ struct SessionBackendInfo final {
   // The cursor service runs a yielded decode cursor one step ahead
   // (SessionEngine::run_ahead) before reading the next command.
   bool run_ahead_decode{};
+  // Optional (cursor stdio): called right after a command's events are
+  // written, before run-ahead and before the next command is read. A backend
+  // runs work it deferred past the write here (e.g. the V4.1 replica's early
+  // draft step, SessionReplica::flush_deferred); it may throw (fatal).
+  std::function<void()> after_write{};
   // Optional: called with the running request's cancel flag right before the
   // engine starts it and with nullptr once it finished, so a backend guard can
   // cancel it (e.g. Memory Rule H4); the request then ends as "cancelled".

@@ -98,6 +98,18 @@ void rt(cudaError_t status, const char* what) {
     throw std::runtime_error(std::string("V4.1 prefill binding: ") + what + ": " + cudaGetErrorString(status));
 }
 
+// V4b: MIRAGE_V41_FOLLOWER_LOOKBACK (unset or 0: ranks without the Engram
+// service skip the span's look-back download; 1: every rank downloads it).
+bool follower_look_back() {
+  static const bool on = [] {
+    const char* text = std::getenv("MIRAGE_V41_FOLLOWER_LOOKBACK");
+    const std::string_view value = text ? text : "";
+    check(value.empty() || value == "0" || value == "1", "MIRAGE_V41_FOLLOWER_LOOKBACK must be 0 or 1");
+    return value == "1";
+  }();
+  return on;
+}
+
 // P1: MIRAGE_V41_PREFILL_ENGRAM_BROADCAST (unset or 1: prefill Engram rows
 // reach the ranks by broadcast at world > 2; 0: the R4 all-reduce).
 bool engram_broadcast() {
@@ -1015,7 +1027,10 @@ class V41Model final : public JointModelPort {
     }
     std::array<std::int64_t, 3> context{};
     const auto look_back = static_cast<std::size_t>(std::min<std::uint64_t>(position, 3));
-    if (token_cache_ != nullptr && look_back != 0) {
+    // V4b: only rank 0 submits (the look-back feeds its Engram service); the
+    // other ranks skip the stream synchronize and the 3-word download.
+    // MIRAGE_V41_FOLLOWER_LOOKBACK=1 restores them (opt-out).
+    if (token_cache_ != nullptr && look_back != 0 && (service_ != nullptr || follower_look_back())) {
       cu(cuStreamSynchronize(stream_), "prefill stream failed");
       cu(cuMemcpyDtoH(context.data(), reinterpret_cast<CUdeviceptr>(token_cache_ + (position - look_back)),
                       look_back * sizeof(std::int64_t)),
@@ -1037,6 +1052,39 @@ class V41Model final : public JointModelPort {
                         : service_->submit(position, {}, ids, &reason);
     check(ok, "Engram submit failed: " + reason);
     span_timing_.mark(SpanTiming::prefetch);
+  }
+
+  // V4b (rank 0): warm the Engram row cache for a span expected at `position`
+  // with (a superset of) `tokens` (PrefillSession::engram_warm). Only a
+  // service submit: no staging, token cache or span state changes. The span's
+  // own engram_prefetch then restarts the sequence at its position and finds
+  // the rows ready or in flight (cache hits); its results never depend on this.
+  void engram_warm(std::uint64_t position, std::span<const std::int64_t> tokens) {
+    if (service_ == nullptr || tokens.empty() || tokens.size() > tokens32_.size() ||
+        position + tokens.size() > config_.max_positions)
+      return;
+    for (std::size_t index = 0; index < tokens.size(); ++index) {
+      check(tokens[index] >= 0 && static_cast<std::size_t>(tokens[index]) < vocab, "token outside the vocabulary");
+      tokens32_[index] = static_cast<std::int32_t>(tokens[index]);
+    }
+    std::array<std::int64_t, 3> context{};
+    const auto look_back = static_cast<std::size_t>(std::min<std::uint64_t>(position, 3));
+    if (token_cache_ != nullptr && look_back != 0) {
+      // Positions below `position` hold the committed inputs (the last span's
+      // rows below its kept count, a decode step's hash node, or older ones):
+      // every stream's writes must have landed.
+      cu(cuCtxSynchronize(), "work before the Engram warm-up failed");
+      cu(cuMemcpyDtoH(context.data(), reinterpret_cast<CUdeviceptr>(token_cache_ + (position - look_back)),
+                      look_back * sizeof(std::int64_t)),
+         "token-cache look-back download failed");
+    }
+    std::string reason;
+    const std::span<const std::int32_t> ids(tokens32_.data(), tokens.size());
+    const bool ok = token_cache_ != nullptr
+                        ? service_->submit_compressed(position, std::span<const std::int64_t>(context).first(look_back),
+                                                      ids, &reason)
+                        : service_->submit(position, {}, ids, &reason);
+    check(ok, "Engram warm submit failed: " + reason);
   }
 
   void begin_chunk(RowInterval rows) override {
@@ -2562,6 +2610,11 @@ bool PrefillSession::joint_failed() const noexcept { return impl_->external_fail
 const JointDecodeStats& PrefillSession::joint_stats() const noexcept { return impl_->joint_driver.stats(); }
 
 void PrefillSession::commit(std::size_t accepted) { impl_->driver.rollback_span(accepted); }
+
+void PrefillSession::engram_warm(std::uint64_t position, std::span<const std::int64_t> tokens) {
+  if (impl_->config.boundary_role != BoundaryRole::full_model || !binding_ready() || impl_->external_busy) return;
+  impl_->port.engram_warm(position, tokens);
+}
 
 bool PrefillSession::binding_ready() const noexcept {
   return !impl_->external_failed && !impl_->external_busy && impl_->driver.binding_ready() &&

@@ -2476,6 +2476,22 @@ tp2::ReplicaHooks replica_hooks(std::uint32_t rank, model::ModelSession& session
       throw;
     }
   };
+  // V4b: rank 0 warms the Engram rows of the next verify once its drafts
+  // exist (MIRAGE_V41_ENGRAM_WARM=0 disables; results never depend on it).
+  if (rank == 0 && [] {
+        const char* value = std::getenv("MIRAGE_V41_ENGRAM_WARM");
+        require(value == nullptr || std::string_view(value) == "0" || std::string_view(value) == "1",
+                "MIRAGE_V41_ENGRAM_WARM must be 0 or 1");
+        return value == nullptr || std::string_view(value) != "0";
+      }())
+    hooks.warm = [&prefill, &fail](std::uint64_t position, std::span<const std::int64_t> tokens) {
+      try {
+        prefill.engram_warm(position, tokens);
+      } catch (const std::exception& error) {
+        fail(std::string("Engram warm-up failed: ") + error.what());
+        throw;
+      }
+    };
   hooks.commit = [&prefill, &fail, sink](std::size_t accepted) {
     try {
       prefill.commit(accepted);
