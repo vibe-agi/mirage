@@ -892,6 +892,15 @@ cudaError_t dispatch_rows(const void* x, int ldx, const void* w0, const void* w1
     MIRAGE_V41_GEMVX_ROWS(6)
     MIRAGE_V41_GEMVX_ROWS(7)
     MIRAGE_V41_GEMVX_ROWS(8)
+    // A1b: 9..16 span rows (MIRAGE_V41_PREFILL_ROWS16); <= 42 KB of stages at 16.
+    MIRAGE_V41_GEMVX_ROWS(9)
+    MIRAGE_V41_GEMVX_ROWS(10)
+    MIRAGE_V41_GEMVX_ROWS(11)
+    MIRAGE_V41_GEMVX_ROWS(12)
+    MIRAGE_V41_GEMVX_ROWS(13)
+    MIRAGE_V41_GEMVX_ROWS(14)
+    MIRAGE_V41_GEMVX_ROWS(15)
+    MIRAGE_V41_GEMVX_ROWS(16)
 #undef MIRAGE_V41_GEMVX_ROWS
     default:
       return cudaErrorInvalidValue;
@@ -912,7 +921,8 @@ cudaError_t gemvx_rows(const void* x, int ldx, const void* w0, const void* w1, b
     split = outputs;
     split_stride = 0;
   }
-  if (!enabled || rows < 1 || rows > 8 || outputs <= 0 || k <= 0 || ldx % 8 != 0 || split < 1 || split_stride < 0 ||
+  if (!enabled || rows < 1 || rows > span_twin_rows() || outputs <= 0 || k <= 0 || ldx % 8 != 0 || split < 1 ||
+      split_stride < 0 ||
       (split == outputs ? ldy < outputs : (ldy < split || outputs % split != 0)) || x == nullptr ||
       w0 == nullptr || y0 == nullptr || (w1 == nullptr) != (y1 == nullptr) || misaligned(x) || misaligned(w0) ||
       (w1 != nullptr && misaligned(w1)))

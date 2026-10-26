@@ -106,7 +106,7 @@ cudaError_t gemvx(const void* x, int ldx, const void* w, bool w_fp32, void* y, i
 // result equals gemvx on the folded BF16 W bit for bit (W is read once, as E4M3).
 cudaError_t gemvx_fp8(const void* x, int ldx, const void* w, const void* scale, int scale_ld, void* y, int ldy,
                       int rows, int outputs, int k, cudaStream_t stream);
-// M10-3: gemvx of 1..8 rows (the verify span's compressor) on one or two W
+// M10-3: gemvx of 1..8 rows (A1b: 16) (the verify span's compressor) on one or two W
 // [outputs][k] that share x: (Tx 32, fp32 W, fp32 y) or (Tx 16, bf16 W, bf16
 // y); the same chains and tree as gemvx (bits equal), a weight-streaming
 // schedule of 4 / 8 outputs per CTA with the rows' x staged per chunk.
