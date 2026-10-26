@@ -265,7 +265,13 @@ cudaError_t wo(const MirageV41Prefill& k, const WoArgs& a, cudaStream_t stream) 
   // <= kWoGatherChunkRows rows: wo_b straight into this rank's slot of the
   // rank-major staging, the in-place all-gather, the fold into out (one chunk
   // = the whole span unless the caller's collective bounds the gather).
-  if (status == cudaSuccess && a.groups == 2 && a.rows >= kWoGatherMinRows && a.all_gather != nullptr &&
+  // A1e: verify spans of <= 8 rows too (MIRAGE_V41_SPAN_WO_B_GATHER, unset or 1
+  // = on, read per call): on the RDMA byte gather one gather of the BF16
+  // partials costs about half an FP32 all-reduce, and the fold is that
+  // all-reduce's R4 order (same bits).
+  const char* span_gather = std::getenv("MIRAGE_V41_SPAN_WO_B_GATHER");
+  const int min_rows = span_gather == nullptr || span_gather[0] != '0' ? 1 : kWoGatherMinRows;
+  if (status == cudaSuccess && a.groups == 2 && a.rows >= min_rows && a.all_gather != nullptr &&
       a.all_reduce != nullptr && a.gather_staging != nullptr && a.out != a.partial && wo_b_gather_enabled()) {
     const int chunk = a.gather_chunk_rows > 0 ? std::min(a.rows, a.gather_chunk_rows) : a.rows;
     if (static_cast<std::size_t>(chunk) * 4 * 5120 * sizeof(__nv_bfloat16) > a.gather_staging_bytes ||

@@ -278,8 +278,8 @@ struct WoArgs {
   std::size_t gather_staging_bytes{};
   int gather_chunk_rows{};  // rows per gather (0: all rows)
 };
-// The smallest span that gathers (verify spans of <= 8 rows keep the FP32
-// all-reduce).
+// The smallest span that gathers with MIRAGE_V41_SPAN_WO_B_GATHER=0 (verify
+// spans of <= 8 rows then keep the FP32 all-reduce; A1e default: every span).
 inline constexpr int kWoGatherMinRows = 9;
 cudaError_t wo(const MirageV41Prefill& k, const WoArgs& a, cudaStream_t stream);
 // M10-3: wo_a at 2..8 rows with the x chunks staged in shared memory
