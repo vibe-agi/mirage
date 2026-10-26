@@ -128,6 +128,7 @@ __global__ void __launch_bounds__(256, 1)
                 const __nv_bfloat16* __restrict__ compressed_kv, int n, __nv_bfloat16* __restrict__ o,
                 const __nv_bfloat16* __restrict__ q, const int* __restrict__ lists, int list_stride,
                 const int* __restrict__ lengths, int m) {
+  MIRAGE_V41_PDL_ENTRY();
   extern __shared__ __align__(1024) unsigned char buf_dyn_shmem[];
   __nv_bfloat16* o_shared = reinterpret_cast<__nv_bfloat16*>(buf_dyn_shmem + 0);
   __nv_bfloat16* q_shared = reinterpret_cast<__nv_bfloat16*>(buf_dyn_shmem + 0);
@@ -306,6 +307,7 @@ __global__ void __launch_bounds__(256, 1)
 __global__ void __launch_bounds__(256) build_lists(int* lists, int width, int* lengths, int p0, int ratio,
                                                    int window_position0, int window_rows,
                                                    const int* compressed_lists) {
+  MIRAGE_V41_PDL_ENTRY();
   const int query = static_cast<int>(blockIdx.x);
   const int p = p0 + query;
   int* out = lists + static_cast<std::size_t>(query) * width;
@@ -367,8 +369,8 @@ cudaError_t sparse_attention(const MirageV41Prefill&, const SparseArgs& a, cudaS
   if (a.rows <= kSplitRows && split_enabled()) {
     const int last = a.p0 + a.rows - 1;
     const int topk = (last == 0 ? 1 : 128) + compressed_count(last, a.ratio);
-    build_lists<<<static_cast<unsigned>(a.rows), 256, 0, stream>>>(a.indices, topk, lengths, a.p0, a.ratio,
-                                                                     a.window_position0, window_rows, a.lists);
+    pdl_launch(build_lists, dim3(static_cast<unsigned>(a.rows)), dim3(256), 0, stream, a.indices, topk, lengths, a.p0,
+               a.ratio, a.window_position0, window_rows, a.lists);
     if (const cudaError_t status = cudaGetLastError(); status != cudaSuccess) return status;
     void* scratch = reinterpret_cast<unsigned char*>(a.indices) + lists_bytes(a.rows);
     const unsigned long long scratch_bytes = mirage_v41_sparse_attention_scratch_bytes(a.rows, MIRAGE_V41_SPARSE_MAX_TOPK);
@@ -383,12 +385,12 @@ cudaError_t sparse_attention(const MirageV41Prefill&, const SparseArgs& a, cudaS
         return status;
     return cudaSuccess;
   }
-  build_lists<<<static_cast<unsigned>(a.rows), 256, 0, stream>>>(a.indices, kWidth, lengths, a.p0, a.ratio,
-                                                                   a.window_position0, window_rows, a.lists);
-  sparse_rows<<<dim3(static_cast<unsigned>(a.rows), static_cast<unsigned>(a.chunks)), 256, kSmem, stream>>>(
-      a.sink, static_cast<const __nv_bfloat16*>(a.window), window_rows,
-      static_cast<const __nv_bfloat16*>(a.kv_cache), static_cast<int>(n), static_cast<__nv_bfloat16*>(a.out),
-      static_cast<const __nv_bfloat16*>(a.q), a.indices, kWidth, lengths, a.rows);
+  pdl_launch(build_lists, dim3(static_cast<unsigned>(a.rows)), dim3(256), 0, stream, a.indices, kWidth, lengths, a.p0,
+             a.ratio, a.window_position0, window_rows, a.lists);
+  pdl_launch(sparse_rows, dim3(dim3(static_cast<unsigned>(a.rows), static_cast<unsigned>(a.chunks))), dim3(256), kSmem,
+             stream, a.sink, static_cast<const __nv_bfloat16*>(a.window), window_rows,
+             static_cast<const __nv_bfloat16*>(a.kv_cache), static_cast<int>(n), static_cast<__nv_bfloat16*>(a.out),
+             static_cast<const __nv_bfloat16*>(a.q), a.indices, kWidth, lengths, a.rows);
   return cudaGetLastError();
 }
 

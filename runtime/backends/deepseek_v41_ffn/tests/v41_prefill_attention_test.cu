@@ -3490,6 +3490,17 @@ void tp4_indexer_split_gate(Gates& g, const MirageV41Prefill* k, const std::vect
   }
 }
 
+// Busy the GPU for `ns` (globaltimer) so the host queues a whole call behind
+// it: the time between events around the call is then the GPU's own execution
+// of queued launches, as in service (where the host runs ahead of the span).
+__global__ void spin_ns(long long ns) {
+  long long start = 0, now = 0;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(start));
+  do {
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+  } while (now - start < ns);
+}
+
 void bench_span(const MirageV41Prefill* k, int rank, const std::vector<int>& positions_in,
                 const std::vector<int>& widths_in, const std::vector<int>& chain_filter) {
   constexpr int world = 4;
@@ -3499,10 +3510,14 @@ void bench_span(const MirageV41Prefill* k, int rank, const std::vector<int>& pos
       chains.push_back(chain);
   const std::vector<int> positions = positions_in.empty() ? std::vector<int>{300, 16384, 18432} : positions_in;
   const std::vector<int> widths = widths_in.empty() ? std::vector<int>{1, 2, 4, 6} : widths_in;
+  // Row buffers, workspace and journal for the widest span (at least 8 rows).
+  const std::size_t cap =
+      std::max<std::size_t>(8, static_cast<std::size_t>(*std::max_element(widths.begin(), widths.end())));
   const MirageV41IndexerOps& ops = test_ops();
   static const MirageV41IndexerWorldOps world_ops{mirage_v41_indexer_scores_world,
                                                   mirage_v41_indexer_scores_candidates_world};
   std::map<std::tuple<int, int, int>, std::pair<double, double>> result;  // (p0, w, layer) -> (eager, graph) us
+  std::map<std::tuple<int, int, int>, std::pair<double, double>> queued_host;  // -> (queued GPU, host issue) us
   StageEvents events;
   for (const auto& chain : chains) {
     const int ratio = kind_of(chain.front()).ratio;
@@ -3514,19 +3529,22 @@ void bench_span(const MirageV41Prefill* k, int rank, const std::vector<int>& pos
     st.init(chain, ratio == 0 ? 0 : max_position / ratio + 8, 3);
     std::size_t workspace_bytes = 0;
     for (int l : chain)
-      workspace_bytes = std::max<std::size_t>(workspace_bytes, mirage_v41_prefill_attention_workspace(l, 8));
+      workspace_bytes =
+          std::max<std::size_t>(workspace_bytes, mirage_v41_prefill_attention_workspace(l, static_cast<int>(cap)));
     RankRows rows;
-    rows.hc = Buffer(8ULL * 40960 * chain.size());
-    rows.pre = Buffer(8ULL * 16 * chain.size());
-    rows.ffn_input = Buffer(8ULL * 10240);
-    rows.ffn_post = Buffer(8ULL * 16);
-    rows.ffn_comb = Buffer(8ULL * 64);
-    rows.lists = Buffer(8ULL * 2048);
-    rows.cand = Buffer(8ULL * 8192);
+    rows.hc = Buffer(cap * 40960 * chain.size());
+    rows.pre = Buffer(cap * 16 * chain.size());
+    rows.ffn_input = Buffer(cap * 10240);
+    rows.ffn_post = Buffer(cap * 16);
+    rows.ffn_comb = Buffer(cap * 64);
+    rows.lists = Buffer(cap * 2048);
+    rows.cand = Buffer(cap * 8192);
     rows.workspace = Buffer(workspace_bytes);
     // Verify spans journal every layer (step 0 of the call), as in service.
     std::size_t journal_bytes = 0;
-    for (int l : chain) journal_bytes = std::max<std::size_t>(journal_bytes, mirage_v41_prefill_journal_bytes(l, 8));
+    for (int l : chain)
+      journal_bytes =
+          std::max<std::size_t>(journal_bytes, mirage_v41_prefill_journal_bytes(l, static_cast<int>(cap)));
     Buffer journal(journal_bytes);
     rand_bf16(rows.hc.p, rows.hc.bytes / 2, 5, -1.0F, 1.0F);
     rand_f32(rows.pre.p, rows.pre.bytes / 4, 6, 0.1F, 0.9F);
@@ -3550,8 +3568,8 @@ void bench_span(const MirageV41Prefill* k, int rank, const std::vector<int>& pos
           // (wo_a rows 0..2,047, wo_b read as [5120][2048]), every index share.
           args.world = world;
           args.rank = rank;
-          args.hc = rows.hc.as<unsigned char>() + li * 8ULL * 40960;
-          args.pre = rows.pre.as<float>() + li * 8ULL * 4;
+          args.hc = rows.hc.as<unsigned char>() + li * cap * 40960;
+          args.pre = rows.pre.as<float>() + li * cap * 4;
           args.indexer = &ops;
           args.indexer_world = &world_ops;
           args.all_reduce = no_all_reduce;
@@ -3569,6 +3587,23 @@ void bench_span(const MirageV41Prefill* k, int rank, const std::vector<int>& pos
             float ms = 0;
             CK(cudaEventElapsedTime(&ms, a, b));
             plain.push_back(ms * 1000.0);
+          }
+          // Queued: the call issued behind a 3 ms spin (GPU execution only);
+          // host: wall time of the issuing call itself.
+          std::vector<double> queued, host;
+          for (int rep = 0; rep < 20; ++rep) {
+            CK(cudaStreamSynchronize(s));
+            spin_ns<<<1, 1, 0, s>>>(3000000LL);
+            CK(cudaGetLastError());
+            CK(cudaEventRecord(a, s));
+            const auto start = std::chrono::steady_clock::now();
+            CK(mirage_v41_prefill_attention(k, &args, s));
+            host.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count());
+            CK(cudaEventRecord(b, s));
+            CK(cudaEventSynchronize(b));
+            float ms = 0;
+            CK(cudaEventElapsedTime(&ms, a, b));
+            queued.push_back(ms * 1000.0);
           }
           std::map<std::string, std::vector<double>> stage_us;
           std::vector<std::string> stage_order;
@@ -3622,9 +3657,11 @@ void bench_span(const MirageV41Prefill* k, int rank, const std::vector<int>& pos
           CK(cudaGraphDestroy(graph));
           const auto key = std::make_tuple(p0, w, chain[li]);
           result[key] = {median(plain), median(graphed)};
-          std::printf("bench-span rank %d layer %2d p0=%6d w=%d: eager %7.1f us (marked %7.1f), graph %7.1f us, %zu "
-                      "graph nodes |",
-                      rank, chain[li], p0, w, result[key].first, median(eager), result[key].second, nodes);
+          queued_host[key] = {median(queued), median(host)};
+          std::printf("bench-span rank %d layer %2d p0=%6d w=%d: eager %7.1f us (marked %7.1f), queued %7.1f us, "
+                      "host %7.1f us, graph %7.1f us, %zu graph nodes |",
+                      rank, chain[li], p0, w, result[key].first, median(eager), queued_host[key].first,
+                      queued_host[key].second, result[key].second, nodes);
           for (const auto& name : stage_order) std::printf(" %s %.1f", name.c_str(), median(stage_us[name]));
           std::printf("\n");
           std::fflush(stdout);
@@ -3637,14 +3674,16 @@ void bench_span(const MirageV41Prefill* k, int rank, const std::vector<int>& pos
   const std::array<std::pair<int, int>, 6> mix{{{0, 2}, {2, 3}, {3, 15}, {20, 1}, {24, 4}, {21, 15}}};
   for (int p0 : positions)
     for (int w : widths) {
-      double eager = 0, graphed = 0;
+      double eager = 0, graphed = 0, queued = 0, host = 0;
       for (auto [layer, count] : mix) {
         eager += result[std::make_tuple(p0, w, layer)].first * count;
         graphed += result[std::make_tuple(p0, w, layer)].second * count;
+        queued += queued_host[std::make_tuple(p0, w, layer)].first * count;
+        host += queued_host[std::make_tuple(p0, w, layer)].second * count;
       }
-      std::printf("bench-span 40 layers (rank %d of TP4, collectives excluded) p0=%6d w=%d: eager %.2f ms, graph "
-                  "%.2f ms\n",
-                  rank, p0, w, eager / 1000.0, graphed / 1000.0);
+      std::printf("bench-span 40 layers (rank %d of TP4, collectives excluded) p0=%6d w=%d: eager %.2f ms, queued "
+                  "%.2f ms, host %.2f ms, graph %.2f ms\n",
+                  rank, p0, w, eager / 1000.0, queued / 1000.0, host / 1000.0, graphed / 1000.0);
     }
 }
 

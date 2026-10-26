@@ -52,6 +52,7 @@ constexpr int kHcRowsPerCta = 32;
 __global__ void __launch_bounds__(128) mhc_dot_rows(const __nv_bfloat16* __restrict__ hc,
                                                     const float* __restrict__ fn,
                                                     float* __restrict__ partial, int rows) {
+  MIRAGE_V41_PDL_ENTRY();
   __shared__ float red[kHcOutputs][128];
   const int b = static_cast<int>(blockIdx.x);
   const int j0 = static_cast<int>(blockIdx.y) * kHcOutputs;
@@ -111,6 +112,7 @@ __global__ void __launch_bounds__(128) mhc_dot_rows(const __nv_bfloat16* __restr
 
 __global__ void mhc_reduce_rows(const float* __restrict__ partial, float* __restrict__ mixes,
                                 long long outputs) {
+  MIRAGE_V41_PDL_ENTRY();
   const long long o = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (o >= outputs) return;
   const float* p = partial + o * kHcBlocks;
@@ -131,6 +133,7 @@ __global__ void mhc_reduce_rows(const float* __restrict__ partial, float* __rest
 // glue deepseek_v41_scale_mhc at tokens == 1 (block 512 x 1) on the bf16 row.
 __global__ void __launch_bounds__(512) mhc_scale_rows(const __nv_bfloat16* __restrict__ hc,
                                                       float* __restrict__ mixes) {
+  MIRAGE_V41_PDL_ENTRY();
   const int row = static_cast<int>(blockIdx.x);
   const auto* vectors = reinterpret_cast<const uint2*>(hc + static_cast<std::size_t>(row) * kHcK);
   float* m = mixes + static_cast<std::size_t>(row) * 24;
@@ -215,6 +218,7 @@ __device__ __forceinline__ void mix_square_row(const __nv_bfloat16* __restrict__
 __global__ void __launch_bounds__(128) mhc_mix_rows(const __nv_bfloat16* __restrict__ hc,
                                                     const float* __restrict__ fn, float* __restrict__ partial,
                                                     float* __restrict__ mixes, int rows) {
+  MIRAGE_V41_PDL_ENTRY();
   __shared__ float red[kMixBatch][kMixOutputs][128];
   const int b = static_cast<int>(blockIdx.x);
   const int row0 = static_cast<int>(blockIdx.z) * kHcRowsPerCta;
@@ -288,6 +292,7 @@ __global__ void __launch_bounds__(128) mhc_mix_rows(const __nv_bfloat16* __restr
 // mhc_reduce_rows then scale_mhc's multiply, one warp per row (lane j: output j).
 __global__ void __launch_bounds__(256) mhc_reduce_scale_rows(const float* __restrict__ partial, float* mixes,
                                                              int rows) {
+  MIRAGE_V41_PDL_ENTRY();
   const int row = static_cast<int>((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
   const int j = static_cast<int>(threadIdx.x & 31);
   if (row >= rows) return;  // warp-uniform
@@ -322,6 +327,7 @@ __global__ void __launch_bounds__(512) hc_pre_norm_rows(const __nv_bfloat16* __r
                                                         const float* __restrict__ pre,
                                                         const __nv_bfloat16* __restrict__ weight,
                                                         __nv_bfloat16* __restrict__ out) {
+  MIRAGE_V41_PDL_ENTRY();
   constexpr int kElements = 5120, kVectors = kElements / 4;
   __shared__ __align__(16) __nv_bfloat16 row_x[kElements];
   __shared__ float partial[512];
@@ -389,6 +395,7 @@ __global__ void __launch_bounds__(512) hc_pre_norm_rows(const __nv_bfloat16* __r
 __global__ void __launch_bounds__(256) hc_post_rows(const __nv_bfloat16* __restrict__ branch_in,
                                                     __nv_bfloat16* hc, const float* __restrict__ post,
                                                     const float* __restrict__ comb) {
+  MIRAGE_V41_PDL_ENTRY();
   const int column = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
   const int row = static_cast<int>(blockIdx.y);
   if (column >= 5120) return;
@@ -429,8 +436,8 @@ cudaError_t mhc_mix_part(const void* hc, const float* fn, float* scratch, int ro
   float* partial = scratch + static_cast<std::size_t>(row0) * 24 * kHcBlocks;
   float* mixes = scratch + static_cast<std::size_t>(rows) * 24 * kHcBlocks + static_cast<std::size_t>(row0) * 24;
   const unsigned groups = static_cast<unsigned>((count + kHcRowsPerCta - 1) / kHcRowsPerCta);
-  mhc_mix_rows<<<dim3(kHcBlocks + kMixSquareCtas, 24 / kMixOutputs, groups), 128, 0, stream>>>(
-      static_cast<const __nv_bfloat16*>(hc) + static_cast<std::size_t>(row0) * kHcK, fn, partial, mixes, count);
+  pdl_launch(mhc_mix_rows, dim3(dim3(kHcBlocks + kMixSquareCtas, 24 / kMixOutputs, groups)), dim3(128), 0, stream,
+             static_cast<const __nv_bfloat16*>(hc) + static_cast<std::size_t>(row0) * kHcK, fn, partial, mixes, count);
   return cudaGetLastError();
 }
 
@@ -439,7 +446,8 @@ cudaError_t mhc_mix_finish(const MirageV41Prefill& k, const float* scale, const 
   if (rows <= 0) return cudaSuccess;
   float* partial = scratch;
   float* mixes = scratch + static_cast<std::size_t>(rows) * 24 * kHcBlocks;
-  mhc_reduce_scale_rows<<<static_cast<unsigned>((rows + 7) / 8), 256, 0, stream>>>(partial, mixes, rows);
+  pdl_launch(mhc_reduce_scale_rows, dim3(static_cast<unsigned>((rows + 7) / 8)), dim3(256), 0, stream, partial, mixes,
+             rows);
   mark_stage("mhc.reduce", stream);
   if (const cudaError_t status = cudaGetLastError(); status != cudaSuccess) return status;
   return mhc_split(k, scale, base, mixes, pre, post, comb, rows, stream);
@@ -457,13 +465,15 @@ cudaError_t mhc_mixes(const MirageV41Prefill& k, const void* hc, const float* fn
   float* partial = scratch;
   float* mixes = scratch + static_cast<std::size_t>(rows) * 24 * kHcBlocks;
   const unsigned groups = static_cast<unsigned>((rows + kHcRowsPerCta - 1) / kHcRowsPerCta);
-  mhc_dot_rows<<<dim3(kHcBlocks, 24 / kHcOutputs, groups), 128, 0, stream>>>(
-      static_cast<const __nv_bfloat16*>(hc), fn, partial, rows);
+  pdl_launch(mhc_dot_rows, dim3(dim3(kHcBlocks, 24 / kHcOutputs, groups)), dim3(128), 0, stream,
+             static_cast<const __nv_bfloat16*>(hc), fn, partial, rows);
   mark_stage("mhc.dot", stream);
   const long long outputs = static_cast<long long>(rows) * 24;
-  mhc_reduce_rows<<<static_cast<unsigned>((outputs + 255) / 256), 256, 0, stream>>>(partial, mixes, outputs);
+  pdl_launch(mhc_reduce_rows, dim3(static_cast<unsigned>((outputs + 255) / 256)), dim3(256), 0, stream, partial, mixes,
+             outputs);
   mark_stage("mhc.reduce", stream);
-  mhc_scale_rows<<<static_cast<unsigned>(rows), 512, 0, stream>>>(static_cast<const __nv_bfloat16*>(hc), mixes);
+  pdl_launch(mhc_scale_rows, dim3(static_cast<unsigned>(rows)), dim3(512), 0, stream,
+             static_cast<const __nv_bfloat16*>(hc), mixes);
   mark_stage("mhc.scale", stream);
   if (const cudaError_t status = cudaGetLastError(); status != cudaSuccess) return status;
   return mhc_split(k, scale, base, mixes, pre, post, comb, rows, stream);
@@ -489,17 +499,17 @@ cudaError_t hc_pre_norm(const void* hc, const float* pre, const void* weight, vo
   if (reinterpret_cast<std::uintptr_t>(hc) % 8 != 0 || reinterpret_cast<std::uintptr_t>(weight) % 8 != 0 ||
       reinterpret_cast<std::uintptr_t>(out) % 8 != 0)
     return cudaErrorInvalidValue;
-  hc_pre_norm_rows<<<static_cast<unsigned>(rows), 512, 0, stream>>>(
-      static_cast<const __nv_bfloat16*>(hc), pre, static_cast<const __nv_bfloat16*>(weight),
-      static_cast<__nv_bfloat16*>(out));
+  pdl_launch(hc_pre_norm_rows, dim3(static_cast<unsigned>(rows)), dim3(512), 0, stream,
+             static_cast<const __nv_bfloat16*>(hc), pre, static_cast<const __nv_bfloat16*>(weight),
+             static_cast<__nv_bfloat16*>(out));
   return cudaGetLastError();
 }
 
 cudaError_t hc_post_inplace(const void* branch, void* hc, const float* post, const float* comb, int rows,
                             cudaStream_t stream) {
   if (rows <= 0) return cudaSuccess;
-  hc_post_rows<<<dim3(20, static_cast<unsigned>(rows)), 256, 0, stream>>>(
-      static_cast<const __nv_bfloat16*>(branch), static_cast<__nv_bfloat16*>(hc), post, comb);
+  pdl_launch(hc_post_rows, dim3(dim3(20, static_cast<unsigned>(rows))), dim3(256), 0, stream,
+             static_cast<const __nv_bfloat16*>(branch), static_cast<__nv_bfloat16*>(hc), post, comb);
   return cudaGetLastError();
 }
 

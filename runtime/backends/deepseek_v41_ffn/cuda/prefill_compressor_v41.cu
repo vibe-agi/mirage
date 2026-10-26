@@ -42,6 +42,7 @@ __global__ void __launch_bounds__(256) pool_norm_rows(const float* __restrict__ 
                                                       const __nv_bfloat16* __restrict__ weight,
                                                       __nv_bfloat16* __restrict__ kv_cache, int p0,
                                                       int first_group) {
+  MIRAGE_V41_PDL_ENTRY();
   __shared__ __nv_bfloat16 pooled[512];
   const int j = first_group + static_cast<int>(blockIdx.x);
   const int even = 2 * j, odd = 2 * j + 1;
@@ -75,6 +76,7 @@ __global__ void __launch_bounds__(256) pool_norm_rows(const float* __restrict__ 
 // Tail slot s <- the latest span row with position % 2 == s.
 __global__ void store_tails(const float* __restrict__ kv_rows, const float* __restrict__ score_rows,
                             float* kv_tail, float* score_tail, int p0, int rows) {
+  MIRAGE_V41_PDL_ENTRY();
   const int index = static_cast<int>(threadIdx.x) + 256 * static_cast<int>(blockIdx.x);  // [0, 1024)
   const int slot = index / 512, column = index % 512;
   const int last = p0 + rows - 1;
@@ -111,10 +113,9 @@ cudaError_t compressor(const MirageV41Prefill& k, const CompressorArgs& a, cudaS
     first = a.p0 / 2;
     count = (a.p0 + a.rows) / 2 - first;
     if (count > 0)
-      pool_norm_rows<<<static_cast<unsigned>(count), 256, 0, stream>>>(
-          kv_rows, score_rows, a.kv_tail, a.score_tail, static_cast<const __nv_bfloat16*>(a.norm), kv_cache, a.p0,
-          first);
-    store_tails<<<4, 256, 0, stream>>>(kv_rows, score_rows, a.kv_tail, a.score_tail, a.p0, a.rows);
+      pdl_launch(pool_norm_rows, dim3(static_cast<unsigned>(count)), dim3(256), 0, stream, kv_rows, score_rows,
+                 a.kv_tail, a.score_tail, static_cast<const __nv_bfloat16*>(a.norm), kv_cache, a.p0, first);
+    pdl_launch(store_tails, dim3(4), dim3(256), 0, stream, kv_rows, score_rows, a.kv_tail, a.score_tail, a.p0, a.rows);
     if ((status = cudaGetLastError()) != cudaSuccess) return status;
   } else {
     first = a.p0;
@@ -192,10 +193,10 @@ cudaError_t compressor_banks(const MirageV41Prefill& k, const CompressorArgs* ba
       first = a.p0 / 2;
       rows_new = (a.p0 + a.rows) / 2 - first;
       if (rows_new > 0)
-        pool_norm_rows<<<static_cast<unsigned>(rows_new), 256, 0, stream>>>(
-            kv_rows, score_rows, a.kv_tail, a.score_tail, static_cast<const __nv_bfloat16*>(a.norm), kv_cache, a.p0,
-            first);
-      store_tails<<<4, 256, 0, stream>>>(kv_rows, score_rows, a.kv_tail, a.score_tail, a.p0, a.rows);
+        pdl_launch(pool_norm_rows, dim3(static_cast<unsigned>(rows_new)), dim3(256), 0, stream, kv_rows, score_rows,
+                   a.kv_tail, a.score_tail, static_cast<const __nv_bfloat16*>(a.norm), kv_cache, a.p0, first);
+      pdl_launch(store_tails, dim3(4), dim3(256), 0, stream, kv_rows, score_rows, a.kv_tail, a.score_tail, a.p0,
+                 a.rows);
       if ((status = cudaGetLastError()) != cudaSuccess) return status;
     } else {
       // The bank's projected rows -> its compressed rows (the glue rmsnorm is

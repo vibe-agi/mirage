@@ -48,10 +48,12 @@ namespace mirage_v41_prefill {
 namespace {
 
 __global__ void widen(const __nv_bfloat16* __restrict__ in, float* __restrict__ out, long long count) {
+  MIRAGE_V41_PDL_ENTRY();
   const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i < count) out[i] = __bfloat162float(in[i]);
 }
 __global__ void narrow(const float* __restrict__ in, __nv_bfloat16* __restrict__ out, long long count) {
+  MIRAGE_V41_PDL_ENTRY();
   const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i < count) out[i] = __float2bfloat16_rn(in[i]);
 }
@@ -61,6 +63,7 @@ __global__ void narrow(const float* __restrict__ in, __nv_bfloat16* __restrict__
 // 1..3 (r4_fold.hpp r4_element_fp32) -> __float2bfloat16_rn (narrow above).
 // parts: rank-major [4][count]; 8 elements per thread.
 __global__ void fold_bf16_partials(const uint4* __restrict__ parts, uint4* __restrict__ out, long long vectors) {
+  MIRAGE_V41_PDL_ENTRY();
   const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= vectors) return;
   uint4 v[4];
@@ -134,14 +137,14 @@ cudaError_t wo_a_rows_staged(const void* x_bf16, const void* w_fp8, const void* 
 
 cudaError_t bf16_to_fp32(const void* in, float* out, long long count, cudaStream_t stream) {
   if (count <= 0) return cudaSuccess;
-  widen<<<static_cast<unsigned>((count + 255) / 256), 256, 0, stream>>>(static_cast<const __nv_bfloat16*>(in), out,
-                                                                        count);
+  pdl_launch(widen, dim3(static_cast<unsigned>((count + 255) / 256)), dim3(256), 0, stream,
+             static_cast<const __nv_bfloat16*>(in), out, count);
   return cudaGetLastError();
 }
 cudaError_t fp32_to_bf16(const float* in, void* out, long long count, cudaStream_t stream) {
   if (count <= 0) return cudaSuccess;
-  narrow<<<static_cast<unsigned>((count + 255) / 256), 256, 0, stream>>>(in, static_cast<__nv_bfloat16*>(out),
-                                                                         count);
+  pdl_launch(narrow, dim3(static_cast<unsigned>((count + 255) / 256)), dim3(256), 0, stream, in,
+             static_cast<__nv_bfloat16*>(out), count);
   return cudaGetLastError();
 }
 
@@ -220,9 +223,10 @@ cudaError_t wo(const MirageV41Prefill& k, const WoArgs& a, cudaStream_t stream) 
         return status;
       if (!a.all_gather(a.collective, staging, count * sizeof(__nv_bfloat16), stream)) return cudaErrorLaunchFailure;
       const long long vectors = static_cast<long long>(count / 8);
-      fold_bf16_partials<<<static_cast<unsigned>((vectors + 255) / 256), 256, 0, stream>>>(
-          reinterpret_cast<const uint4*>(staging),
-          reinterpret_cast<uint4*>(static_cast<__nv_bfloat16*>(a.out) + static_cast<std::size_t>(c) * 5120), vectors);
+      pdl_launch(fold_bf16_partials, dim3(static_cast<unsigned>((vectors + 255) / 256)), dim3(256), 0, stream,
+                 reinterpret_cast<const uint4*>(staging),
+                 reinterpret_cast<uint4*>(static_cast<__nv_bfloat16*>(a.out) + static_cast<std::size_t>(c) * 5120),
+                 vectors);
       if ((status = cudaGetLastError()) != cudaSuccess) return status;
     }
     mark_stage("wo_b", stream);

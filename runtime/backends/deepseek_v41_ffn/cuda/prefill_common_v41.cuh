@@ -5,6 +5,8 @@
 // same flags (no fast math).
 #pragma once
 
+#include "pdl_v41.cuh"
+
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
