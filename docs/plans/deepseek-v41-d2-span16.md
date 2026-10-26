@@ -77,12 +77,21 @@ candidate measures nothing. The flip is ONE atomic merge across A, B and C.
   too many rows` check at 1556). `joint_bank_limit = 8` is the bank COUNT, unchanged.
 - `adaptive_spec.hpp`: `DsparkSchedule::max_k` 7 -> 15, `step_seed_ms` 16 entries, `k_max`,
   `concurrent_k` defaults; the k-hist/agree arrays in session_replica size from `max_k`.
-- `resident_protocol.hpp`: literal `rows <= 8` at 338 (VERIFY frame), 144 (joint bank rows) -> a
-  named `max_verify_rows_wire` (= 16; v41_serve static_asserts `prefill::max_span_rows <=
-  tp2_serving::max_verify_rows_wire` and `max_draft_rows + 1 >= max_span_rows`). Line 85
+- `resident_protocol.hpp`: THREE literals -> `resident_protocol::max_verify_rows` (= 16): line 338
+  (VERIFY frame rows), 144 (one joint bank's rows) and 157 (`total <= 8`, the joint verify's rows
+  summed over its banks; missed by a `rows <=` grep; without it the serve accepts two 8-row banks
+  and every follower refuses the frame). v41_serve static_asserts `prefill::max_span_rows <=
+  resident_protocol::max_verify_rows` and `max_draft_rows + 1 >= max_span_rows`. Line 85
   `max_joint_rows <= 8` is joint DECODE (another feature): unchanged. Every rank runs one binary;
   a mixed pair fails closed at the first > 8-row VERIFY (the follower's require), which is the
   intended behaviour.
+- Joint verifies change shape: `joint_bank()` caps each bank at `max_verify_rows / banks` = 8 rows
+  at JOINT_VERIFY=2 (was 4), so the suffix extension now fires on concurrent requests too and the
+  J2 banks attention call sees up to 16 rows. D1's statement that extension never fires under
+  JOINT_VERIFY=2 is false at D2. For the first single-stream measurement pin the joint shape to
+  D1's with `MIRAGE_V41_DSPARK_CONCURRENT_K=3` (k <= 3 while requests interleave), and add the
+  concurrency identity probes (`/home/null/v2-identity/joint_identity_probe.py`,
+  `concurrent_probe.py`, `joint_context_probe.py`) to the atomic build's gate list.
 - `session_replica_test.cpp`: k histograms already size from `max_k` (D1 test fix).
 
 ### C. FFN CUDA, colsplit4 rows Window (mine, GPU gate needed)
@@ -133,6 +142,7 @@ same collectives), ~+1 ms per span. Raising the kernel's cap is V4's; not needed
 | `mirage::experiments::deepseek_v41::serve::max_span_rows` | 16 | `serve/prefill_driver.hpp` | A |
 | `MIRAGE_V41_PREFILL_SPAN_ROWS` | 16 | `backends/deepseek_v41_ffn/cuda/prefill_ffn_v41.cuh` | C |
 | `kernels::max_rows` | 16 | `backends/deepseek_v41_ffn/cuda/mxfp4_colsplit_v41.cuh` | C |
+| `SpanHeadLayout::max_rows` | 16 | `serve/span_head_layout.hpp` (the head's gather staging and logits; `run()` refuses more rows: a 4th copy, static_assert-tied in `prefill_bindings.cpp`) | A |
 | `mirage::tp2_serving::max_draft_rows` | 16 | `modules/tp2_serving/session_replica.hpp` | B |
 | `mirage::tp2_serving::resident_protocol::max_verify_rows` | 16 (new) | `modules/tp2_serving/resident_protocol.hpp` (replaces the literal 8 of the VERIFY frame and the joint bank rows) | B |
 | `mirage::tp2_serving::DsparkSchedule::max_k` | 15 | `modules/tp2_serving/adaptive_spec.hpp`; `DsparkScheduleConfig::k_max`, `concurrent_k` 15; `step_seed_ms` 16 entries {30, 60, 66, 72, 79, 85, 91, 97, 103, 109, 115, 121, 127, 133, 139, 145} | B |
@@ -149,12 +159,12 @@ same collectives), ~+1 ms per span. Raising the kernel's cap is V4's; not needed
 |---|---|---|
 | verify journals, per set | per layer `journal_layout`: kv r x 1 KB + compressed (r/2+1) x 1.25 KB + tails 8 KB + projections r x 4 KB (kv_source ratio-2 layers worst) | ~55 -> ~102 KB per layer, 40 layers: +1.9 MB per set; 2 sets at JOINT_VERIFY=2: **+3.7 MB** |
 | span Window scratch | r x (384 x 4 + 6 x 4 + 6 x 4 + 5120 x 4 + 5120 x 2 + 91,392) = r x 123,696 B | **+1.0 MB** |
-| span head logits | r x 129,280 x 4 (+ BF16 hc rows r x 40 KB) | **+4.5 MB** |
+| span head (`SpanHeadLayout::max_rows`, a 4th copy of the constant, 8 -> 16) | logits r x 129,280 x 4 + gather staging world x r x stride x 4 (+ BF16 final rows r x 10 KB) | **+8.3 MB** |
 | token-cache save, exports, joint arrays | r x 8 B, 128-row main_hidden already | ~0 |
 | attention / banks few-row workspace | inside the fixed phase region (sized for 4096-row chunks); checked at start | 0 (or fail at start) |
 | host: ReplicaDraft / Drafts / k tables | 16-entry arrays | ~0 |
 
-Total about **+9 MB per rank**, against the followers' 2.3-2.8 GiB headroom above the Rule H
+Total about **+13 MB per rank**, against the followers' 2.3-2.8 GiB headroom above the Rule H
 floor: no memory plan needed. No Plan, stage, package or Expert-arena change. The span Window's
 rows workspace (16 x 91,392 = 1.46 MB) is its own allocation (`span_scratch_`, line 1631), not an
 Expert-arena slot (5,050,368 B), so demand_slots stay at 44.

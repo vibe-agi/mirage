@@ -24,6 +24,9 @@
 
 static_assert(mirage::experiments::deepseek_v41::serve::max_span_rows == MIRAGE_V41_PREFILL_SPAN_ROWS,
               "the driver's span rows differ from V6's route-poll rows");
+static_assert(mirage::experiments::deepseek_v41::serve::SpanHeadLayout::max_rows ==
+                  mirage::experiments::deepseek_v41::serve::max_span_rows,
+              "the span head's rows differ from the driver's span rows (D2)");
 
 #include <cuda.h>
 #include <cuda_runtime.h>

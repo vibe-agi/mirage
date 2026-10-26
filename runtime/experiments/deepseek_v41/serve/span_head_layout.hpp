@@ -19,7 +19,8 @@ namespace mirage::experiments::deepseek_v41::serve {
 
 class SpanHeadLayout final {
  public:
-  static constexpr std::size_t max_rows = 8;
+  // D2: = the serve's verify span rows (prefill_bindings.cpp static_asserts the match).
+  static constexpr std::size_t max_rows = 16;
   static constexpr std::size_t hidden = 5120;
   static constexpr std::size_t vocab = 129280;
 
