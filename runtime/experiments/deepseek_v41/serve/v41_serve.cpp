@@ -3545,10 +3545,25 @@ int run_cluster(const Arguments& args) {
   // shared weight reads per rank).
   const char* shared_split_text = std::getenv("MIRAGE_V41_SHARED_SPLIT");
   const bool shared_split = shared_split_text != nullptr && std::string_view(shared_split_text) == "1";
+  // MIRAGE_V41_RDMA_GATHER=1 (every rank): the decode-size all-gathers of the
+  // R4 reductions and all_gather_fp32 move over one-hop RoCE RDMA writes
+  // (tp2_serving/rdma_gather.hpp) under the unchanged fold; larger payloads
+  // and every other collective stay on NCCL. The rings (registered host
+  // memory) are allocated here, before activation measures MemAvailable.
+  std::unique_ptr<tp2::RdmaGather> rdma_gather;
+  if (const auto rdma_config = tp2::rdma_gather_config_from_env(rank, world)) {
+#ifdef MIRAGE_HAVE_RDMA_GATHER
+    rdma_gather = tp2::create_rdma_gather(*rdma_config);
+#else
+    throw std::runtime_error("MIRAGE_V41_RDMA_GATHER=1 needs a serve built with MIRAGE_BUILD_RDMA_GATHER=ON");
+#endif
+  }
   // World 4: R4 staging (world x 8 MiB device memory) is allocated here,
   // before activation measures MemAvailable (Rule H).
   Collective collective(links, rank, world, shared_split, &tp2::cuda_reduction_device(),
-                        tp2::spmd_bootstrap_limits, tp2::ConnectRetry::until_deadline);
+                        tp2::spmd_bootstrap_limits, tp2::ConnectRetry::until_deadline, std::move(rdma_gather));
+  if (collective.rdma_gather() != nullptr)
+    std::cerr << "V4.1 TP rank " << rank << " " << collective.rdma_gather()->describe() << std::endl;
   if (group_budget) {
     // Rule H: the CUDA context, every NCCL connection (NCCL_RUNTIME_CONNECT=0)
     // and the R4 staging are now allocated; together they must fit the
@@ -3557,7 +3572,8 @@ int run_cluster(const Arguments& args) {
     const auto after = tp2::mem_available_bytes();
     const auto used = before_collectives > after ? before_collectives - after : 0;
     std::cerr << "V4.1 TP4 rank " << rank << " Rule H collectives: measured=" << used
-              << " staging=" << collective.staging_bytes() << " declared=" << group_budget->collectives_bytes
+              << " staging=" << collective.staging_bytes() << " rdma_pinned=" << collective.rdma_bytes()
+              << " declared=" << group_budget->collectives_bytes
               << " mem_available_gib=" << after / double(tp4::gib) << std::endl;
     require(collective.staging_bytes() == tp4::r4_staging_bytes && used <= group_budget->collectives_bytes,
             "Rule H: CUDA context + NCCL + R4 staging (" + std::to_string(used) +

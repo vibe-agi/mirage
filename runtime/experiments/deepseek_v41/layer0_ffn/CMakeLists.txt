@@ -195,6 +195,18 @@ if(MIRAGE_V4_NCCL_ROOT)
     CUDA::cuda_driver CUDA::cudart nlohmann_json::nlohmann_json "${v41_nccl_library}")
   # SpmdCollective's R4 fold kernels and staging at world > 2 (tp2_serving).
   target_link_libraries(mirage_deepseek_v41_serve PRIVATE mirage_tp2_r4_cuda)
+  # The RDMA decode gather (MIRAGE_BUILD_RDMA_GATHER=ON; MIRAGE_V41_RDMA_GATHER=1
+  # at run time) and its four-host probe against NCCL (ring/rdma_gather_probe.cu).
+  if(TARGET mirage_tp2_rdma_gather)
+    target_link_libraries(mirage_deepseek_v41_serve PRIVATE mirage_tp2_rdma_gather)
+    add_executable(mirage_tp4_rdma_gather_probe ../ring/rdma_gather_probe.cu)
+    target_compile_features(mirage_tp4_rdma_gather_probe PRIVATE cxx_std_20)
+    target_include_directories(mirage_tp4_rdma_gather_probe SYSTEM PRIVATE "${MIRAGE_V4_NCCL_ROOT}/include")
+    target_link_libraries(mirage_tp4_rdma_gather_probe PRIVATE
+      mirage_tp2_serving mirage_tp2_r4_cuda mirage_tp2_rdma_gather CUDA::cudart "${v41_nccl_library}")
+    target_compile_options(mirage_tp4_rdma_gather_probe PRIVATE
+      $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>)
+  endif()
   # TP4 autoresearch: GPU-time split of the device-routed colsplit4 layer.
   add_executable(mirage_deepseek_v41_colsplit4_bench ../tp4/probes/colsplit4_bench.cu)
   target_compile_features(mirage_deepseek_v41_colsplit4_bench PRIVATE cxx_std_20)

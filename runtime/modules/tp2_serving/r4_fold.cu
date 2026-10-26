@@ -58,10 +58,25 @@ void destroy(void* handle) noexcept {
   static_cast<void>(cudaFree(staging->memory));
   delete staging;
 }
+// Inside a stream capture the ordering event is waited on and recorded as an
+// external event node (cudaEventWaitExternal / cudaEventRecordExternal): the
+// graph keeps the same wait-before-gather / record-after-fold discipline at
+// every replay, and an eager call after a replay still waits for the replayed
+// fold. A plain wait or record of an event last recorded outside the capture
+// would invalidate it. Arithmetic is untouched: only the event calls differ.
+bool capturing(cudaStream_t stream, bool& result) noexcept {
+  cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(stream, &status) != cudaSuccess) return false;
+  result = status != cudaStreamCaptureStatusNone;
+  return true;
+}
 // An event never recorded is complete, so the first wait is a no-op.
 void* acquire(void* handle, void* stream) noexcept {
   auto* staging = static_cast<Staging*>(handle);
-  return staging && cudaStreamWaitEvent(static_cast<cudaStream_t>(stream), staging->folded, 0) == cudaSuccess
+  const auto s = static_cast<cudaStream_t>(stream);
+  bool captured = false;
+  if (!staging || !capturing(s, captured)) return nullptr;
+  return cudaStreamWaitEvent(s, staging->folded, captured ? cudaEventWaitExternal : 0U) == cudaSuccess
              ? staging->memory
              : nullptr;
 }
@@ -71,9 +86,13 @@ bool fold(void* handle, void* output, std::size_t count, std::uint32_t world, vo
   auto* staging = static_cast<Staging*>(handle);
   if (!staging || !output || !count || world < 2) return false;
   const auto s = static_cast<cudaStream_t>(stream);
+  bool captured = false;
+  if (!capturing(s, captured)) return false;
   kernel<<<blocks(count), threads, 0, s>>>(static_cast<const Element*>(staging->memory),
                                            static_cast<Element*>(output), count, world);
-  return cudaGetLastError() == cudaSuccess && cudaEventRecord(staging->folded, s) == cudaSuccess;
+  return cudaGetLastError() == cudaSuccess &&
+         cudaEventRecordWithFlags(staging->folded, s,
+                                  captured ? cudaEventRecordExternal : cudaEventRecordDefault) == cudaSuccess;
 }
 bool fold_fp32(void* handle, void* output, std::size_t count, std::uint32_t world, void* stream) noexcept {
   return fold<float>(handle, output, count, world, stream, r4_fold_fp32_kernel);
