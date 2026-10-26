@@ -1785,12 +1785,12 @@ void component_gates(Gates& g, const MirageV41Prefill* k, Decode& d, bool quick)
     }
     // TP4 shapes (one rank of world 4: q_b's 16 heads, index_q's 8-head share,
     // wo_b's K quarter; no cubin of these shapes is admitted): the span rows
-    // (rows <= 8: prefill_gemv_rows_v41.cu) vs the decode's world-4 kernel,
+    // (rows <= 16: prefill_gemv_rows_v41.cu) vs the decode's world-4 kernel,
     // fp8_gemv_m1, per row; plain scales and 0x00 / 0xff / extremes.
     {
       const G tp4[] = {{"q_b tp4", nullptr, 8192, 1280}, {"index_q tp4", nullptr, 1024, 1280},
                        {"wo_b tp4", nullptr, 5120, 2048}, {"q_a", nullptr, 1280, 5120}, {"kv", nullptr, 512, 5120}};
-      constexpr int few = 8;
+      constexpr int few = 16;  // A1b: 9..16 rows (MIRAGE_V41_PREFILL_ROWS16) too
       for (const G& gm : tp4) {
         Buffer a(static_cast<std::size_t>(few) * gm.kk), as(static_cast<std::size_t>(few) * gm.kk / 32),
             b(static_cast<std::size_t>(gm.n) * gm.kk), bs(static_cast<std::size_t>(gm.n / 32) * (gm.kk / 32)),

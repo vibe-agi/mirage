@@ -400,7 +400,7 @@ int owner_block(int world) {
 }
 // L1: a call of at most span_twin_rows() rows (a verify span; span_rows is the call's
 // row count M, equal for every layer of the span, so layers 20 and 24 agree)
-// at world 4 uses B = 1 (M <= 4) or 2 (M = 5..8): owner(p) = (p / B) % 4, so
+// at world 4 uses B = 1 (M <= 4), 2 (M = 5..8) or 4 (M = 9..16, A1b): owner(p) = (p / B) % 4, so
 // the four ranks score the span's rows in parallel (w = 4: one row each)
 // instead of one rank scoring all of them while three wait at the lists
 // all-gather. Still a pure function of the
