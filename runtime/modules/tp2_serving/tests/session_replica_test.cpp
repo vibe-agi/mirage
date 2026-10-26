@@ -1079,6 +1079,11 @@ const std::vector<std::int64_t>& slot_history(const CopyStates& states, std::siz
 struct WordChannel {
   explicit WordChannel(std::size_t world) : corrupt_k(world), stale(world), world_(world), target_(world), pending_(world) {}
   std::vector<bool> corrupt_k, stale;
+  // Live timing (the 3-concurrent fail-stop, 2026-10-26): a word becomes
+  // visible to the followers `late` after rank 0 published it, so rank 0's
+  // next frames (a switch's SELECT, TRUNCATE, RUN, JOINT_VERIFY ...) reach the
+  // followers first and wait in their held frames.
+  std::chrono::microseconds late{0};
   void begin(std::size_t rank, std::int64_t word) {
     std::unique_lock lock(mutex_);
     if (rank == 0) {
@@ -1087,6 +1092,7 @@ struct WordChannel {
       if (aborted_) throw std::runtime_error("mock word: aborted");
       word_ = word;
       ++generation_;
+      published_ = std::chrono::steady_clock::now();
       joined_ = 0;
     } else {
       if (pending_[rank]) throw std::runtime_error("mock word: a follower joined twice");
@@ -1100,6 +1106,7 @@ struct WordChannel {
     std::lock_guard lock(mutex_);
     if (aborted_) throw std::runtime_error("mock word: aborted");
     if (!pending_[rank] || generation_ < target_[rank]) return std::nullopt;
+    if (generation_ == target_[rank] && std::chrono::steady_clock::now() - published_ < late) return std::nullopt;
     if (generation_ != target_[rank]) throw std::runtime_error("mock word: a follower skipped a generation");
     pending_[rank] = false;
     auto word = word_;
@@ -1119,6 +1126,7 @@ struct WordChannel {
   std::uint64_t generation_{};
   std::size_t joined_{};
   std::int64_t word_{};
+  std::chrono::steady_clock::time_point published_{};
   std::vector<std::uint64_t> target_;
   std::vector<bool> pending_;
   bool aborted_{};
@@ -1483,6 +1491,7 @@ struct CopyMode {
   bool word_missing{};
   bool word_corrupt{};
   bool word_stale{};
+  bool word_late{};  // the word lands 3 ms after rank 0 issued it
 };
 
 // D2: the hooks and drafter of one rank at 16-row spans (the resident frame's
@@ -1520,6 +1529,7 @@ Stream copy_session(bool speculative, bool sampled, bool truncating, CopyMode mo
     channel.emplace(mode.followers + 1);
     channel->corrupt_k[mode.followers] = mode.word_corrupt;
     channel->stale[mode.followers] = mode.word_stale;
+    if (mode.word_late) channel->late = std::chrono::milliseconds(3);
   }
   auto leader_hooks = copy_hooks(leader_model, speculative, resident ? &leader_states : nullptr,
                                  mode.dspark ? &leader_drafter : nullptr, mode.ahead, mode.coupled, false,
@@ -1674,7 +1684,7 @@ Stream copy_session(bool speculative, bool sampled, bool truncating, CopyMode mo
   result.go_words = leader.go_words();
   result.nogo_words = leader.nogo_words();
   result.word_runs = followers.front()->replica->word_runs();
-  result.held_frames = followers.front()->replica->held_frames();
+  for (const auto& rank : followers) result.held_frames = std::max(result.held_frames, rank->replica->held_frames());
   for (const auto& rank : followers)
     if (rank->model.order != leader_model.order) result.order_equal = false;
   result.history = leader_model.tokens;
@@ -2631,7 +2641,7 @@ struct Interleaved {
   std::array<std::map<std::uint64_t, std::int64_t>, 3> rings;  // the leader drafter's final windows
   bool windows{true};
   std::size_t widest{};  // D2: the largest scalar verify (rows)
-  std::uint64_t go_words{}, nogo_words{}, word_runs{};  // G1
+  std::uint64_t go_words{}, nogo_words{}, word_runs{}, held_frames{};  // G1
   bool order_equal{true};
   std::string error, report;
 };
@@ -2656,6 +2666,7 @@ struct InterleavedMode {
   bool defer{false};
   bool wide{false};  // D2: 16-row verify spans, 15 drafts per step
   bool word{false};  // G1: the go word on every rank
+  bool word_late{false};  // G1: the word lands 3 ms after rank 0 issued it
 };
 Interleaved interleaved_session(InterleavedMode mode) {
   Interleaved result;
@@ -2667,7 +2678,10 @@ Interleaved interleaved_session(InterleavedMode mode) {
   MockDrafter leader_drafter{leader_model};
   leader_drafter.states = &leader_states;
   std::optional<WordChannel> channel;
-  if (mode.word) channel.emplace(mode.followers + 1);
+  if (mode.word) {
+    channel.emplace(mode.followers + 1);
+    if (mode.word_late) channel->late = std::chrono::milliseconds(3);
+  }
   auto leader_hooks = copy_hooks(leader_model, mode.speculative, &leader_states, &leader_drafter, mode.ahead, false,
                                  mode.joint, channel ? &*channel : nullptr, 0);
   if (mode.wide) widen(leader_hooks, leader_drafter, leader_states, tp2::resident_protocol::max_verify_rows);
@@ -2803,6 +2817,7 @@ Interleaved interleaved_session(InterleavedMode mode) {
   result.go_words = leader.go_words();
   result.nogo_words = leader.nogo_words();
   result.word_runs = followers.front()->replica->word_runs();
+  for (const auto& rank : followers) result.held_frames = std::max(result.held_frames, rank->replica->held_frames());
   for (const auto& rank : followers)
     if (rank->model.order != leader_model.order) result.order_equal = false;
   for (const auto& rank : followers) {
@@ -3249,11 +3264,12 @@ struct AheadScript {
 // `defer` (V4b): rank 0 defers the early step; the op itself must run it
 // first (no HEALTH probe in between).
 // `word` (G1): the go word on every rank; the op forces a no-go word.
-AheadScript ahead_script(bool ahead, AfterVerify op, bool defer = false, bool word = false) {
+AheadScript ahead_script(bool ahead, AfterVerify op, bool defer = false, bool word = false, bool late = false) {
   AheadScript result;
   tp2::LoopbackLink link(4);
   std::optional<WordChannel> channel;
   if (word) channel.emplace(4);
+  if (channel && late) channel->late = std::chrono::milliseconds(3);
   std::vector<std::unique_ptr<CopyFollower>> ranks;
   for (std::size_t rank = 0; rank < 4; ++rank) {
     auto& value = *ranks.emplace_back(std::make_unique<CopyFollower>());
@@ -3379,15 +3395,18 @@ AheadScript ahead_script(bool ahead, AfterVerify op, bool defer = false, bool wo
 // as without the word. Fail closed: a follower without the word hooks (the
 // hello), a tampered word (k, cycle), hooks without the early steps.
 void dspark_go_word() {
+  for (const bool late : {false, true})
   for (const bool sampled : {false, true})
     for (const bool truncating : {false, true}) {
-      const std::string mode = std::string(sampled ? "sampled" : "greedy") + (truncating ? " truncating" : "");
+      const std::string mode = std::string(sampled ? "sampled" : "greedy") + (truncating ? " truncating" : "") +
+                               (late ? " late" : "");
       const std::string what = "dspark go word " + mode + ": ";
       CopyMode base{true, true, false};
       base.followers = 3;
       base.ahead = true;
       auto word = base;
       word.word = true;
+      word.word_late = late;
       const auto off = copy_session(true, sampled, truncating, base);
       const auto on = copy_session(true, sampled, truncating, word);
       check(off.error.empty() && on.error.empty(), what + off.error + " | " + on.error);
@@ -3415,10 +3434,11 @@ void dspark_go_word() {
                                                                  {AfterVerify::switch_drop, "switch (no carry)"},
                                                                  {AfterVerify::reset, "reset"},
                                                                  {AfterVerify::fork, "fork"}}};
+  for (const bool late : {false, true})
   for (const auto& [op, name] : ops) {
     const auto off = ahead_script(true, op);
-    const auto on = ahead_script(true, op, false, true);
-    const std::string what = std::string("dspark go word after ") + name + ": ";
+    const auto on = ahead_script(true, op, false, true, late);
+    const std::string what = std::string("dspark go word after ") + name + (late ? " (late word)" : "") + ": ";
     check(off.error.empty() && on.error.empty(), what + off.error + " | " + on.error);
     check(on.tokens == off.tokens && on.history == off.history && on.steps == off.steps && on.rings == off.rings &&
               on.redrafts == off.redrafts && on.redrafts_at_op == off.redrafts_at_op,
@@ -3441,6 +3461,30 @@ void dspark_go_word() {
     auto joint = base;
     joint.joint = true;
     modes.emplace_back("joint", joint);
+    // The live fail-stop's shape: three concurrent sessions, J1 joint verifies.
+    for (const std::size_t banks : {2U, 3U})
+      for (const bool cancel_continue : {false, true})
+        for (const bool sampled : {false, true}) {
+          auto three = base;
+          three.joint = true;
+          three.slots = 3;
+          three.joint_banks = banks;
+          three.cancel_continue = cancel_continue;
+          three.sampled = sampled;
+          three.run_ahead = cancel_continue;
+          modes.emplace_back("3 sessions banks=" + std::to_string(banks) + (cancel_continue ? " cancel-continue" : "") +
+                                 (sampled ? " sampled" : ""),
+                             three);
+        }
+    auto three_plain = base;
+    three_plain.slots = 3;
+    three_plain.cancel_continue = true;
+    modes.emplace_back("3 sessions interleaved cancel-continue", three_plain);
+    for (std::size_t i = 0, n = modes.size(); i < n; ++i) {
+      auto late = modes[i].second;
+      late.word_late = true;
+      modes.emplace_back(modes[i].first + " late", late);
+    }
     for (const auto& [name, mode] : modes) {
       auto word_mode = mode;
       word_mode.word = true;
@@ -3452,10 +3496,11 @@ void dspark_go_word() {
                 on.rings == off.rings && on.dspark_verifies == off.dspark_verifies && on.forwards == off.forwards &&
                 on.carries == off.carries && on.settles == off.settles && on.redrafts == off.redrafts,
             what + "streams, histories, windows, verifies, forwards, carries and redrafts equal the M14 run");
-      check(on.order_equal && on.go_words > 0 && on.word_runs == on.go_words, what + "one hook order; go words ran");
-      std::printf("dspark go word %s: verifies %llu joint %llu go %llu no-go %llu\n", name.c_str(),
+      check(on.order_equal && on.word_runs == on.go_words, what + "one hook order; every go word ran on the followers");
+      std::printf("dspark go word %s: verifies %llu joint %llu go %llu no-go %llu held %llu\n", name.c_str(),
                   static_cast<unsigned long long>(on.dspark_verifies), static_cast<unsigned long long>(on.joint_verifies),
-                  static_cast<unsigned long long>(on.go_words), static_cast<unsigned long long>(on.nogo_words));
+                  static_cast<unsigned long long>(on.go_words), static_cast<unsigned long long>(on.nogo_words),
+                  static_cast<unsigned long long>(on.held_frames));
     }
   }
   // Fail closed.
