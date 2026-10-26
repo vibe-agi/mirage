@@ -55,9 +55,17 @@ struct RdmaGatherConfig final {
   // The largest per-rank payload of one gather (one slot); larger calls stay on NCCL.
   std::size_t max_bytes{std::size_t{1} << 20};
   std::size_t slots{8};
-  std::size_t devices_per_link{1};   // PCIe functions of a cable used in parallel (1 or 2)
+  // PCIe functions of a cable used in parallel (1 or 2): with both, the ring
+  // beats NCCL at every decode size up to 1 MiB (1.6x there); with one it is
+  // bandwidth-bound above ~400 KB (docs/reports/2026-10-26-c1-rdma-gather.md).
+  std::size_t devices_per_link{2};
   int cpu{-1};                       // the proxy thread's CPU (-1: the last one)
-  std::chrono::seconds progress_timeout{60};
+  // A staged gather whose peers deliver nothing for this long fails (a hung
+  // but alive rank; a dead one is caught by the watchdog within its period).
+  // The default is the established link's frame deadline (tp2_link.hpp,
+  // 300 s): a healthy peer may be inside a long prefill chunk when this rank
+  // stages a small collective.
+  std::chrono::seconds progress_timeout{300};
   // The word every rank's hello carries (the ranks must agree on the ring).
   [[nodiscard]] std::uint64_t agreement_word() const noexcept {
     return 1ULL | (static_cast<std::uint64_t>(max_bytes >> 10) << 8) |
@@ -79,11 +87,14 @@ inline std::uint64_t env_number(const char* name, std::uint64_t fallback, std::u
 }  // namespace rdma_gather_detail
 
 // MIRAGE_V41_RDMA_GATHER (0/1, default 0) turns the ring on; with it
-// MIRAGE_V41_RDMA_GATHER_MAX_KB (16..8192, default 1024), _SLOTS (2..64,
-// default 8), _DEVICES (1..2, default 1), _CPU (0..1023; default the last
-// CPU), _TIMEOUT_S (1..3600, default 60). Every rank must set the same values
-// (the hello checks the agreement word). nullopt when off; a malformed value
-// throws (fail closed).
+// MIRAGE_V41_RDMA_GATHER_MAX_KB (16..8192, default 1024: with two functions a
+// cable the ring wins up to there, docs/reports/2026-10-26-c1-rdma-gather.md;
+// 512 is the eager crossover with one), _SLOTS (2..64, default 8), _DEVICES
+// (1..2, default 2), _CPU (0..1023; default the last CPU), _TIMEOUT_S
+// (1..3600, default 300 = the frame deadline). Every
+// rank must set the same values (the hello checks the agreement word; rank 0
+// learns of a mismatch when the follower closes its link). nullopt when off; a
+// malformed value throws (fail closed).
 [[nodiscard]] inline std::optional<RdmaGatherConfig> rdma_gather_config_from_env(std::uint32_t rank,
                                                                                  std::uint32_t world) {
   using rdma_gather_detail::env_number;
@@ -93,10 +104,10 @@ inline std::uint64_t env_number(const char* name, std::uint64_t fallback, std::u
   config.world = world;
   config.max_bytes = static_cast<std::size_t>(env_number("MIRAGE_V41_RDMA_GATHER_MAX_KB", 1024, 16, 8192)) << 10;
   config.slots = static_cast<std::size_t>(env_number("MIRAGE_V41_RDMA_GATHER_SLOTS", 8, 2, 64));
-  config.devices_per_link = static_cast<std::size_t>(env_number("MIRAGE_V41_RDMA_GATHER_DEVICES", 1, 1, 2));
+  config.devices_per_link = static_cast<std::size_t>(env_number("MIRAGE_V41_RDMA_GATHER_DEVICES", 2, 1, 2));
   config.cpu = static_cast<int>(env_number("MIRAGE_V41_RDMA_GATHER_CPU", 0xffff, 0, 1023));
   if (config.cpu == 0xffff) config.cpu = -1;
-  config.progress_timeout = std::chrono::seconds(env_number("MIRAGE_V41_RDMA_GATHER_TIMEOUT_S", 60, 1, 3600));
+  config.progress_timeout = std::chrono::seconds(env_number("MIRAGE_V41_RDMA_GATHER_TIMEOUT_S", 300, 1, 3600));
   return config;
 }
 

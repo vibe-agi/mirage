@@ -138,11 +138,33 @@ call. One PCIe function per cable (DEVICES=1). `reduce_bf16` is within 1 us of
 Reading: the NCCL p99 tail (157-630 us, the known ~1 % wake-up tail) is gone
 (RDMA p99 22-110 us below 320 K). Floors: 20 us eager / 15 us in a graph against
 NCCL's 32 / 54; the two-hop relay costs ~5 us over sudoingX's two-node 14.6 us.
-The eager win shrinks from 1.6x at 10-60 K to ~1.07x at 240-320 K and turns
-into a 2-3 % loss at 758 K-1 M, where one PCIe function per cable carrying two
-slots per directed link (own + relayed) is bandwidth-bound; in a graph the
-RDMA gather wins at every size. The reduce path refused capture in both modes
-before the capture-aware `acquire()` (external event nodes; see phase 3).
+With one function per cable the eager win shrinks from 1.6x at 10-60 K to
+~1.07x at 240-320 K and turns into a 2-3 % loss at 758 K-1 M (two slots per
+directed link, own + relayed, on one 100G function); in a graph the RDMA gather
+wins at every size. The reduce path refused capture in both modes before the
+capture-aware `acquire()` (external event nodes; see phase 3).
+
+Round 3, DEVICES=2 (both PCIe functions of every cable; the slot split in
+16-byte units over the two queue pairs, the relay forwarding each part on the
+same function). RDMA only (NCCL as above); same digests.
+
+| bytes | RDMA p50 | p99 | mean | graph | vs NCCL eager p50 | vs NCCL graph |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10 K | 19.5 | 29.5 | 16.3 | 14.4 | 1.66x | 3.75x |
+| 20 K | 21.9 | 27.6 | 19.7 | 17.7 | 1.61x | 3.12x |
+| 80 K | 33.5 | 58.0 | 30.0 | 27.8 | 1.55x | 2.73x |
+| 120 K | 39.2 | 53.6 | 35.5 | 33.6 | 1.54x | 2.35x |
+| 160 K | 46.2 | 59.4 | 42.0 | 40.5 | 1.45x | 2.20x |
+| 320 K | 66.1 | 87.5 | 62.9 | 61.8 | 1.75x | 2.19x |
+| 758 K | 129.9 | 178.0 | 127.5 | 124.7 | 1.62x | 1.89x |
+| 1 M | 168.0 | 230.2 | 175.2 | 175.6 | 1.61x | 1.70x |
+
+(`reduce_fp32` with DEVICES=2: 21.7 / 24.6 / 35.8 / 42.0 / 52.1 / 69.2 / 134.2 /
+169.7 us p50 at the same sizes.) Both functions win at every size, so the
+defaults are DEVICES=2 and MAX_KB=1024; with one function MAX_KB=512 is the
+eager crossover. The LM-head gather (126 / 505 / 758 KB at 1 / 4 / 6 rows) stays
+on the ring at the default; any smaller MAX_KB moves it between paths by k,
+deterministically per call.
 
 ## Gates
 
