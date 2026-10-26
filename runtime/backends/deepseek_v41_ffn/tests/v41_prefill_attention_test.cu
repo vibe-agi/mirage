@@ -3736,7 +3736,10 @@ void bench_weights(const std::vector<int>& widths_in) {
   rand_fp8(a8.p, a8.bytes, 301, 448.0F);
   rand_u8(as8.p, as8.bytes, 302, 110, 130);
   rand_bf16(xbf.p, xbf.bytes / 2, 303, -1.0F, 1.0F);
+  // MIRAGE_A1C_BENCH_SHAPE=<name prefix>: only the matching shapes (profiling runs).
+  const char* only = std::getenv("MIRAGE_A1C_BENCH_SHAPE");
   for (const Shape& sh : shapes) {
+    if (only != nullptr && std::string(sh.name).rfind(only, 0) != 0) continue;
     const int copies = static_cast<int>(std::max<std::size_t>(2, (96ULL << 20) / sh.weight_bytes + 1));
     std::vector<Buffer> w;
     for (int c = 0; c < copies; ++c) {
