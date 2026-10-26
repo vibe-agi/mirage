@@ -19,7 +19,14 @@ namespace resident_protocol {
 inline constexpr std::int64_t version = 1;
 inline constexpr std::uint64_t prefill = 1, chunk = 2, sampling = 4, joint = 8,
                                speculate = 16, dspark = 32, draft_ahead = 64, dspark_coupled = 128,
-                               joint_verify = 256;
+                               joint_verify = 256, go_word = 512;
+// go_word (512, G1, MIRAGE_V41_GO_WORD=1; docs/plans/deepseek-v41-g1-go-word.md):
+// after every DSpark VERIFY rank 0 broadcasts one word over the TP collective
+// that says whether the next frame is the predicted verify of the same slot
+// (and its k); the followers run that verify from their own drafts before the
+// frame arrives and check the frame afterwards. Requires draft_ahead (and so
+// dspark). Frames are unchanged; the hello must agree on every rank (a rank
+// without the word hooks would wait for a word that never comes).
 // D2: the row bound of one verify forward on the wire: a VERIFY frame's rows,
 // a JOINT_VERIFY's rows per bank and in all, a JOINT_COMMIT's kept rows. The
 // serve's verify span (prefill::max_span_rows) must not exceed it
@@ -88,13 +95,14 @@ inline std::size_t bound(std::size_t max_run_tokens) {
 // speculate (16): wire advertisement + VERIFY/COMMIT transitions (provisional
 // rows). SessionReplica still fail-closes hooks until transmit path lands.
 inline void validate_version(const Bank& bank) {
-  require((bank.version == 1 && bank.max_joint_rows == 0 && (bank.features & ~503ULL) == 0) ||
-          (bank.version == 2 && (bank.features & joint) && (bank.features & ~511ULL) == 0 &&
+  require((bank.version == 1 && bank.max_joint_rows == 0 && (bank.features & ~1015ULL) == 0) ||
+          (bank.version == 2 && (bank.features & joint) && (bank.features & ~1023ULL) == 0 &&
            bank.max_joint_rows >= 2 && bank.max_joint_rows <= 8));
   require(!(bank.features & dspark) || (bank.features & speculate));
   require(!(bank.features & draft_ahead) || (bank.features & dspark));
   require(!(bank.features & dspark_coupled) || ((bank.features & dspark) && (bank.features & sampling)));
   require(!(bank.features & joint_verify) || (bank.features & dspark));
+  require(!(bank.features & go_word) || (bank.features & draft_ahead));
 }
 inline std::size_t bound(const Bank& bank) {
   validate_version(bank);

@@ -32,6 +32,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <exception>
 #include <initializer_list>
@@ -46,6 +47,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -215,6 +217,18 @@ struct ReplicaHooks final {
   // rows as before, so this never changes a result.
   std::function<void(std::uint64_t position, std::span<const std::int64_t> tokens)> warm;
   std::function<void(std::size_t slot)> draft_restore;
+  // G1 (MIRAGE_V41_GO_WORD=1; optional, needs draft_ahead; docs/plans/
+  // deepseek-v41-g1-go-word.md): after every DSpark VERIFY rank 0 broadcasts
+  // one word over the TP collective (word_begin(word) enqueues the broadcast on
+  // every rank: rank 0's word, the followers pass 0 and receive); word_ready()
+  // polls it on a follower (nullopt until it landed; never blocks). The word
+  // says whether rank 0's next frame is the predicted verify of the same slot,
+  // and its k; the followers then run that verify from their own drafts before
+  // the frame and check the frame afterwards. Advertised as the bank feature
+  // go_word; every rank must agree (the hello).
+  bool go_word{false};
+  std::function<void(std::int64_t word)> word_begin;
+  std::function<std::optional<std::int64_t>()> word_ready;
   // J1 (MIRAGE_V41_JOINT_VERIFY=2|3; optional, both or none, needs the DSpark
   // drafter hooks and a resident bank; advertised as the bank feature
   // joint_verify, which every rank must agree on): joint_verify runs ONE
@@ -266,6 +280,9 @@ class SessionReplica final {
             "DSpark early draft steps need the draft hooks and draft_save/draft_restore");
     require(!hooks_.draft_coupled || (draft_hooks == 4 && static_cast<bool>(hooks_.draw)),
             "DSpark coupled drafts need the draft hooks and the sampler (draw)");
+    require(!hooks_.go_word || (hooks_.draft_ahead && static_cast<bool>(hooks_.word_begin) &&
+                                static_cast<bool>(hooks_.word_ready) && hooks_.max_joint_rows == 0),
+            "G1 go word needs draft_ahead, the word hooks and no joint decode");
     require(static_cast<bool>(hooks_.joint_verify) == static_cast<bool>(hooks_.joint_commit) &&
                 (!hooks_.joint_verify || (draft_hooks == 4 && hooks_.state_snapshot)),
             "J1 joint verify hooks need both, the DSpark drafter hooks and a resident bank");
@@ -321,6 +338,31 @@ class SessionReplica final {
   [[nodiscard]] bool draft_coupled() const noexcept {
     return dspark_available() && (bank_->features & resident_protocol::dspark_coupled) != 0 &&
            hooks_.draft_coupled;
+  }
+  // G1: rank 0 broadcasts the next verify's go word and the followers run that
+  // verify from it (the negotiated bank's feature go_word; ReplicaHooks::go_word).
+  [[nodiscard]] bool go_word() const noexcept {
+    return draft_ahead() && (bank_->features & resident_protocol::go_word) != 0 && hooks_.go_word &&
+           static_cast<bool>(hooks_.word_begin) && static_cast<bool>(hooks_.word_ready);
+  }
+  // Rank 0: go / no-go words issued. Followers: verifies run from a go word,
+  // frames that arrived while waiting for the word.
+  [[nodiscard]] std::uint64_t go_words() const noexcept { return go_words_; }
+  [[nodiscard]] std::uint64_t nogo_words() const noexcept { return nogo_words_; }
+  [[nodiscard]] std::uint64_t word_runs() const noexcept { return word_runs_; }
+  [[nodiscard]] std::uint64_t held_frames() const noexcept { return held_frames_; }
+  // Rank 0 (ReplicaSlotModel::end_request): the slot's request ended, so the
+  // predicted verify cannot follow: the armed word is settled as no-go now
+  // (after any deferred draft step), not when the next request's frames come.
+  void end_request(std::size_t slot) noexcept {
+    end_decode(slot);
+    if (!armed_ || armed_->slot != slot) return;
+    try {
+      flush_deferred();
+      issue_word(0);
+    } catch (...) {
+      word_failed_ = true;
+    }
   }
   // Early draft steps run, and those a shorter COMMIT undid (restore + redraft).
   [[nodiscard]] std::uint64_t early_drafts() const noexcept { return early_drafts_; }
@@ -386,6 +428,8 @@ class SessionReplica final {
       out << " deferred_drafts=" << deferred_drafts_ << " engram_warms=" << warmed_;
     if (chain_tested_ != 0)
       out << " chain=" << chain_shape_ << '/' << chain_tested_ << " chain_k=" << chain_k_;
+    if (go_words_ != 0 || nogo_words_ != 0) out << " go_words=" << go_words_ << '/' << go_words_ + nogo_words_;
+    if (word_runs_ != 0 || held_frames_ != 0) out << " word_runs=" << word_runs_ << " held_frames=" << held_frames_;
     if (joint_verifies_ != 0 || joint_banks_ != 0)
       out << " joint_verifies=" << joint_verifies_ << " joint_banks=" << joint_bank_count_
           << " joint_rows=" << joint_rows_ << " joint_passenger_kept=" << joint_passenger_kept_
@@ -704,6 +748,11 @@ class SessionReplica final {
     payload_.insert(payload_.end(), used.begin(), used.end());
     if (check) payload_.push_back(last_token_);
     if (sample) payload_.insert(payload_.end(), sampling->begin(), sampling->end());
+    // G1: the armed verify's word, go(k) iff this verify is the predicted one
+    // (the same slot and sampling, its COMMIT kept every accepted row, DSpark
+    // drafts: then every follower holds these inputs already).
+    if (armed_)
+      issue_word(dspark && armed_->kept_ok && slot == armed_->slot && sampling == armed_->sampling ? rows - 1 : 0);
     // Resident banks must envelope VERIFY; legacy peers still get the raw opcode.
     chain_rows_ = rows;
     transmit(session_verify,
@@ -721,6 +770,7 @@ class SessionReplica final {
     observe_verify();
     pending_->reach = reach_rows(*pending_, reach);
     if (arm_chain) chain_->bound = pending_->bound;
+    if (dspark && go_word()) armed_ = Armed{bank_->sequence, slot, pending_->bound, sampling, false};
     note_activity(slot);
     ++steps_;
     complete_bank();
@@ -1066,9 +1116,20 @@ class SessionReplica final {
     }
     for (;;) {
       complete_bank();
-      auto command = receive_long(link, bank_ ? resident_protocol::bound(*bank_)
-                                              : std::numeric_limits<std::size_t>::max());
-      if (bank_) {
+      Command command;
+      bool decoded = false;
+      if (!held_.empty()) {  // G1: frames that arrived while waiting for the word
+        command = std::move(held_.front());
+        held_.pop_front();
+        decoded = true;
+      } else if (await_) {
+        await_word(link, guard);  // answers HEALTH, holds the rest, runs a go word's verify
+        continue;
+      } else {
+        command = receive_long(link, bank_ ? resident_protocol::bound(*bank_)
+                                           : std::numeric_limits<std::size_t>::max());
+      }
+      if (bank_ && !decoded) {
         command = resident_protocol::decode(*bank_, command);
         // Local checkpoint lookup must also agree before entering a state hook.
         validate_checkpoint(command);
@@ -1120,7 +1181,7 @@ class SessionReplica final {
         complete_bank();
         continue;
       }
-      require(position() == command.position, "TP2 ranks disagree on the session position");
+      require(frame_position() == command.position, "TP2 ranks disagree on the session position");
       if (command.opcode == session_health) {
         require(values.empty() && command.flags == 0, "session health request differs");
         require(guard != nullptr || hooks_.memory_snapshot, "session health requires a Worker memory guard");
@@ -1199,6 +1260,13 @@ class SessionReplica final {
         continue;
       }
       if (command.opcode == session_verify) {
+        if (go_) {  // G1: this verify already ran from the go word
+          check_go_verify(command);
+          ++steps_;
+          complete_bank();
+          if (go_word()) arm_await();
+          continue;
+        }
         const bool vcheck = (command.flags & session_check_greedy) != 0;
         const bool vsample = (command.flags & session_sample) != 0;
         const bool vdraft = (command.flags & session_draft) != 0;
@@ -1236,9 +1304,15 @@ class SessionReplica final {
         if (vdraft && draft_ahead()) draft_early();
         ++steps_;
         complete_bank();
+        if (vdraft && go_word()) arm_await();  // G1: rank 0's word says what follows
         continue;
       }
       if (command.opcode == session_commit) {
+        if (go_ && !go_->commit_checked) {  // G1: the go run committed these rows already
+          check_go_commit(command);
+          complete_bank();
+          continue;
+        }
         require(pending_.has_value() && !values.empty() && values[0] >= 1 &&
                     static_cast<std::size_t>(values[0]) <= pending_->bound &&
                     values.size() == 1U + static_cast<std::size_t>(values[0]) &&
@@ -1615,6 +1689,9 @@ class SessionReplica final {
   std::optional<Drafts> draft_rows(std::size_t slot, std::uint64_t anchor, std::int64_t token, std::size_t rows,
                                    bool want, Clock::time_point begin,
                                    const std::optional<SamplingWords>& sampling = std::nullopt) {
+    // G1: the word precedes every drafter collective but the armed verify's
+    // own early step (the followers issue theirs in that order).
+    require(!armed_ || in_early_, "G1: a draft step while the go word is undecided");
     ReplicaDraftRequest request{slot, anchor, token, rows, want};
     if (want && sampling && draft_coupled()) {
       request.sampling = sampling;
@@ -1641,8 +1718,15 @@ class SessionReplica final {
     const auto start = position() - pending.inputs.size();  // the verify's first row
     const auto begin = Clock::now();
     if (rows >= 2) hooks_.draft_save(pending.slot, start, rows);
-    auto drafts =
-        draft_rows(pending.slot, start + rows - 1, pending.drawn[rows - 1], rows, true, begin, pending.sampling);
+    in_early_ = true;
+    std::optional<Drafts> drafts;
+    try {
+      drafts = draft_rows(pending.slot, start + rows - 1, pending.drawn[rows - 1], rows, true, begin, pending.sampling);
+    } catch (...) {
+      in_early_ = false;
+      throw;
+    }
+    in_early_ = false;
     pending.early = Early{rows, std::move(drafts)};
     ++early_drafts_;
   }
@@ -1693,6 +1777,195 @@ class SessionReplica final {
     }
     ++frames_;
   }
+  // ---- G1: the go word (docs/plans/deepseek-v41-g1-go-word.md) ----
+  // The word: k (bits 0-7; 0 = no-go), slot (8-15), bound (16-23), the bank
+  // sequence after the armed VERIFY's transition (24-63), the same on every rank.
+  struct Word final {
+    std::uint64_t sequence{};
+    std::size_t slot{}, bound{}, k{};
+  };
+  static constexpr std::uint64_t word_sequence_mask = (1ULL << 40) - 1;
+  static std::int64_t encode_word(const Word& word) {
+    return resident_protocol::word(((word.sequence & word_sequence_mask) << 24) |
+                                   (static_cast<std::uint64_t>(word.bound & 0xff) << 16) |
+                                   (static_cast<std::uint64_t>(word.slot & 0xff) << 8) | (word.k & 0xff));
+  }
+  static Word decode_word(std::int64_t value) {
+    const auto bits = resident_protocol::bits(value);
+    return Word{bits >> 24, static_cast<std::size_t>((bits >> 8) & 0xff), static_cast<std::size_t>((bits >> 16) & 0xff),
+                static_cast<std::size_t>(bits & 0xff)};
+  }
+  // Rank 0: the DSpark verify whose word is open.
+  struct Armed final {
+    std::uint64_t sequence{};
+    std::size_t slot{}, bound{};
+    std::optional<SamplingWords> sampling{};
+    bool kept_ok{};  // its COMMIT kept every accepted row (no redraft)
+  };
+  void issue_word(std::size_t k) {
+    require(!deferred_, "G1: the word before the deferred draft step");
+    const Word word{armed_->sequence, armed_->slot, armed_->bound, k};
+    armed_.reset();
+    if (k != 0) ++go_words_; else ++nogo_words_;
+    hooks_.word_begin(encode_word(word));
+  }
+  // Followers: the cycle waiting for its word, and a verify run from a go word
+  // until its frames (COMMIT_n, then VERIFY_{n+1}) confirmed it.
+  struct Await final {
+    std::uint64_t sequence{};
+    std::size_t slot{}, bound{};
+    std::uint64_t commit_position{}, verify_position{};  // the frames' positions
+  };
+  struct GoRun final {
+    std::uint64_t commit_position{}, verify_position{};
+    std::vector<std::int64_t> commit_drawn, inputs;
+    std::optional<SamplingWords> sampling{};
+    std::int64_t last{-1};
+    bool commit_checked{};
+  };
+  void arm_await() {
+    const auto rows = pending_->inputs.size();
+    await_.emplace(Await{bank_->sequence, pending_->slot, pending_->bound, position(), position() - rows + pending_->bound});
+    hooks_.word_begin(0);  // the broadcast completes when rank 0 issues its word
+  }
+  // While a go run's frames are due they describe rank 0's positions.
+  [[nodiscard]] std::uint64_t frame_position() const {
+    if (!go_) return position();
+    return go_->commit_checked ? go_->verify_position : go_->commit_position;
+  }
+  // The wait: the word and the link, polled together (tight for the first
+  // 8 ms, rank 0's turnaround, then 1 ms steps); HEALTH answered at once, every
+  // other frame decoded in order (the envelope's sequence) and held.
+  void await_word(ControlLink& link, const MemoryGuard* guard) {
+    const auto begin = Clock::now();
+    for (;;) {
+      if (const auto word = hooks_.word_ready()) {
+        apply_word(*word);
+        return;
+      }
+      const bool fast = ms_since(begin) < 8.0;
+      if (!link.pending(std::chrono::milliseconds(fast ? 0 : 1))) {
+        if (fast) std::this_thread::yield();
+        continue;
+      }
+      auto command = receive_long(link, resident_protocol::bound(*bank_));
+      command = resident_protocol::decode(*bank_, command);
+      validate_checkpoint(command);
+      require(command.opcode != session_joint_run, "G1: a joint run while the go word is pending");
+      remember_command(command.opcode, bank_->sequence);
+      bank_ = resident_protocol::transition(*bank_, command).post;
+      if (command.opcode == session_health) {
+        answer_health(link, guard, command);
+        continue;
+      }
+      if (command.opcode == session_commit) {
+        // What complete_bank() sets after that COMMIT's handler, needed by the
+        // next frame's greedy check (its transition) before the handler ran.
+        require(!command.values.empty() &&
+                    static_cast<std::size_t>(command.values[0]) + 1 == command.values.size(),
+                "session commit differs");
+        bank_->states[bank_->active].last_drawn_token = command.values.back();
+      }
+      require(held_.size() < 3, "G1: too many frames before the go word");
+      held_.push_back(std::move(command));
+      ++held_frames_;
+    }
+  }
+  void answer_health(ControlLink& link, const MemoryGuard* guard, const Command& command) {
+    require(command.values.empty() && command.flags == 0, "session health request differs");
+    require(position() == command.position, "TP2 ranks disagree on the session position");
+    require(guard != nullptr || hooks_.memory_snapshot, "session health requires a Worker memory guard");
+    const auto memory = hooks_.memory_snapshot ? hooks_.memory_snapshot() : guard->sample();
+    require(memory.available <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()),
+            "session health available bytes exceed the wire range");
+    const std::array<std::int64_t, 3> reply{static_cast<std::int64_t>(memory.available), memory.refuse, memory.cancel};
+    link.reply(session_health_reply, 0, position(), reply);
+  }
+  void apply_word(std::int64_t value) {
+    const auto word = decode_word(value);
+    const auto await = *await_;
+    await_.reset();
+    require(word.sequence == (await.sequence & word_sequence_mask) && word.slot == await.slot && word.bound == await.bound,
+            "G1 go word differs (another cycle, slot or bound)");
+    if (word.k == 0) return;
+    go_run(word.k, await.commit_position, await.verify_position);
+  }
+  // A go word: the pending verify's COMMIT as rank 0's frame will state it
+  // (every accepted row kept, the early step's drafts), then the next verify
+  // from those drafts with the word's k, and its early draft step; the frames
+  // are checked against this later (check_go_commit, check_go_verify).
+  void go_run(std::size_t k, std::uint64_t commit_position, std::uint64_t verify_position) {
+    require(pending_ && pending_->dspark && pending_->early && pending_->early->drafts && position() == commit_position,
+            "G1 go run without the pending DSpark verify and its early drafts");
+    GoRun run;
+    run.commit_position = commit_position;
+    run.verify_position = verify_position;
+    auto& pending = *pending_;
+    const auto kept = pending.bound;
+    run.commit_drawn.assign(pending.drawn.begin(), pending.drawn.begin() + static_cast<std::ptrdiff_t>(kept));
+    const auto early = std::move(pending.early);
+    const auto last = pending.drawn[kept - 1];
+    const auto previous_k = pending.inputs.size() - 1;
+    const auto verify_ms = pending.ms;
+    const auto sampling = pending.sampling;
+    const auto slot = pending.slot;
+    const auto commit_begin = Clock::now();
+    pending_.reset();
+    hooks_.commit(kept);
+    kept_rows_ += kept;
+    dspark_kept_ += kept;
+    if (schedule_) schedule_->observe_step(previous_k, verify_ms + ms_since(commit_begin));
+    last_token_ = last;
+    finish_early(*early, last, kept, sampling);  // kept == early rows: the drafts, no draft step
+    require(position() == verify_position && states_.active() == slot, "G1 go run: the committed position differs");
+    const auto& drafts = drafts_.at(slot);
+    require(drafts && drafts->anchor + 1 == position() && drafts->token == last && k <= drafts->count &&
+                k + 1 <= hooks_.max_verify_rows && position() + k + 1 <= states_.capacity(slot) &&
+                states_.next_boundary(position(), position() + k + 1) == position() + k + 1 &&
+                !states_.wanted(position()),
+            "G1 go run: k exceeds the drafts, the span, a checkpoint boundary or a wanted checkpoint");
+    run.inputs.assign(1, last);
+    run.inputs.insert(run.inputs.end(), drafts->drafts.begin(), drafts->drafts.begin() + static_cast<std::ptrdiff_t>(k));
+    run.sampling = sampling;
+    run.last = last;
+    drafts_.at(slot).reset();
+    last_token_ = -1;
+    const auto verify_begin = Clock::now();
+    auto drawn = hooks_.verify(run.inputs, sampling);
+    require(!drawn.empty() && drawn.size() <= run.inputs.size(), "verify returned no rows");
+    pending_.emplace(Pending{slot, run.inputs, std::move(drawn), 0, 0, true, ms_since(verify_begin)});
+    pending_->sampling = sampling;
+    observe_verify();
+    draft_early();
+    ++word_runs_;
+    go_.emplace(std::move(run));
+  }
+  void check_go_commit(const Command& command) {
+    const auto& values = command.values;
+    require(!values.empty() && static_cast<std::size_t>(values[0]) == go_->commit_drawn.size() &&
+                values.size() == 1 + go_->commit_drawn.size() &&
+                std::equal(values.begin() + 1, values.end(), go_->commit_drawn.begin()) &&
+                (command.flags & session_draft) != 0 && (command.flags & session_redraft) == 0,
+            "G1: the COMMIT differs from the verify run from the go word");
+    bank_->states[bank_->active].last_drawn_token = values.back();  // as the hold path sets it
+    go_->commit_checked = true;
+  }
+  void check_go_verify(const Command& command) {
+    require(go_->commit_checked, "G1: the VERIFY arrived before its COMMIT");
+    const auto& values = command.values;
+    const bool vcheck = (command.flags & session_check_greedy) != 0;
+    const bool vsample = (command.flags & session_sample) != 0;
+    const auto rows = go_->inputs.size();
+    require((command.flags & session_draft) != 0 && vcheck && !values.empty() &&
+                static_cast<std::size_t>(values[0]) == rows &&
+                values.size() == 1U + rows + 1U + (vsample ? 3U : 0U) &&
+                std::equal(values.begin() + 1, values.begin() + 1 + static_cast<std::ptrdiff_t>(rows), go_->inputs.begin()) &&
+                values[1 + static_cast<std::ptrdiff_t>(rows)] == go_->last && vsample == go_->sampling.has_value() &&
+                (!vsample || std::equal(values.begin() + 2 + static_cast<std::ptrdiff_t>(rows), values.end(),
+                                        go_->sampling->begin())),
+            "G1: the VERIFY differs from the verify run from the go word");
+    go_.reset();
+  }
   // V4b, rank 0: hooks_.warm with the next verify's candidate inputs.
   void warm_next(const std::optional<Drafts>& drafts) {
     if (!hooks_.warm || !drafts || drafts->count == 0 || hooks_.max_verify_rows < 2) return;
@@ -1740,6 +2013,7 @@ class SessionReplica final {
 
   void require_negotiated() const {
     require(!command_failed_, "command lane failed");
+    require(!word_failed_, "G1 go word failed");
     require(!joint_failed_ && !joint_inflight_, "joint lane failed or in flight");
     require(!hooks_.state_snapshot || bank_.has_value(), "resident bank requires negotiation");
   }
@@ -1757,6 +2031,7 @@ class SessionReplica final {
     if (can_draft()) bank.features |= resident_protocol::dspark;
     if (can_draft() && hooks_.draft_ahead) bank.features |= resident_protocol::draft_ahead;
     if (can_draft() && hooks_.draft_coupled) bank.features |= resident_protocol::dspark_coupled;
+    if (can_draft() && hooks_.draft_ahead && hooks_.go_word) bank.features |= resident_protocol::go_word;
     if (can_draft() && hooks_.joint_verify) bank.features |= resident_protocol::joint_verify;
     if (hooks_.max_joint_rows) {
       bank.version = 2;
@@ -1790,6 +2065,10 @@ class SessionReplica final {
 
   void complete_bank() {
     if (!bank_) return;
+    // G1: the frames of a verify run from the word are still due: the bank
+    // describes rank 0's positions, the state is already past them, and the
+    // bank's last drawn token is the COMMIT's (set when that frame decodes).
+    if (go_) return;
     validate_inventory();
     bank_->states[bank_->active].last_drawn_token = last_token_;
     if (command_pending_) {
@@ -1851,6 +2130,13 @@ class SessionReplica final {
                 std::span<const std::int64_t> values) {
     require(!deferred_, "a frame while a deferred draft step is outstanding");
     require_negotiated();
+    // G1: the armed verify's own COMMIT that keeps every accepted row (no
+    // redraft) leaves the word open; HEALTH decides nothing; any other frame
+    // settles no-go before it is sent (verify() settles its own frame above).
+    if (armed_) {
+      if (opcode == session_commit && (flags & session_redraft) == 0) armed_->kept_ok = true;
+      else if (opcode != session_health) issue_word(0);
+    }
     if (opcode != session_health) observe_chain(opcode, flags, values);
     if (bank_) {
       complete_bank();
@@ -2085,6 +2371,14 @@ class SessionReplica final {
   std::optional<Chain> chain_;
   std::size_t chain_rows_{};
   std::uint64_t chain_tested_{}, chain_shape_{}, chain_k_{};
+  // G1: rank 0's open word; followers' wait, held frames and the go run.
+  std::optional<Armed> armed_;
+  bool in_early_{false}, word_failed_{false};
+  std::uint64_t go_words_{}, nogo_words_{};
+  std::optional<Await> await_;
+  std::deque<Command> held_;
+  std::optional<GoRun> go_;
+  std::uint64_t word_runs_{}, held_frames_{};
   std::vector<std::optional<Drafts>> drafts_;
   // Rank 0 (M9c carry): rows of a slot's last verify committed when another
   // slot's work resolved it, not yet consumed by the engine: row j fed
@@ -2152,6 +2446,8 @@ struct SpeculationConfig final {
   // V4b (MIRAGE_V41_DRAFT_DEFER, rank 0, cursor stdio, with draft_ahead):
   // SessionReplica::set_defer_draft; the cursor service flushes after writes.
   bool defer_draft{true};
+  // G1 (MIRAGE_V41_GO_WORD): ReplicaHooks::go_word (configure_speculation).
+  bool go_word{false};
 };
 
 // One executor shared by every bank of a replica. Admission precedes all
@@ -2269,7 +2565,7 @@ class ReplicaSlotModel final : public model_service::SlotModel {
     return result;
   }
   // The engine retired the slot's request (done, cancelled, failed).
-  void end_request() noexcept override { replica_.end_decode(slot_); }
+  void end_request() noexcept override { replica_.end_request(slot_); }
 
  private:
   std::int64_t run_tokens(std::span<const std::int64_t> tokens, bool want_token) {
