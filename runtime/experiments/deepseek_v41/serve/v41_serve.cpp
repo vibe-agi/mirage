@@ -206,6 +206,18 @@ bool span_head_bf16_from_environment() {
   return value != "0";
 }
 
+// D2 MIRAGE_V41_HEAD_SHARED (unset or 1: at world 4 with the DSpark drafter's BF16
+// head quarter, the decode head and the verify span head both run the in-house
+// BF16 gemvx head, so span logits == decode logits bit for bit; 0: the cuBLAS decode
+// head on the FP32 widening, as before, with MIRAGE_V41_SPAN_HEAD_EXACT_SAMPLED for
+// sampled verifies). Every rank must agree (rank 0's and the followers' heads).
+bool head_shared_from_environment() {
+  const char* text = std::getenv("MIRAGE_V41_HEAD_SHARED");
+  const std::string_view value = text ? text : "";
+  require(value.empty() || value == "0" || value == "1", "MIRAGE_V41_HEAD_SHARED must be 0 or 1");
+  return value != "0";
+}
+
 constexpr std::size_t hidden = 5120;
 constexpr std::size_t vocab = 129280;
 constexpr std::size_t top_k = 6;
@@ -1656,6 +1668,10 @@ std::unique_ptr<Rank> activate_resources(std::uint32_t rank, const fs::path& man
   // drafter bridge writes around each draft step (the plugin's markov.i read it).
   if (prefill::dspark_coupled_from_environment())
     activation.dspark_sampling = std::make_shared<native::DsparkSampling>();
+  // D2: the shared head's channel (filled by binding_inputs once the drafter's
+  // BF16 quarter is bound; empty: the cuBLAS decode head).
+  if (collectives.world == 4 && head_shared_from_environment())
+    activation.shared_head = std::make_shared<native::SharedHead>();
   if (!pipeline && rank == 0) result->route_log = RouteLog::from_env();
   const auto facts = package_facts(manifest);
   if (target_manifest) {
@@ -3288,8 +3304,17 @@ prefill::PrefillGateInputs binding_inputs(Rank& rank, const Collectives& hooks,
                 binding.device != nullptr && binding.owner != nullptr,
             "the DSpark drafter's head view is not this rank's BF16 quarter: " + binding.view_id);
     inputs.span_head_bf16 = binding.device;
+    if (auto shared = rank.activation->shared_head) {
+      // D2: the decode head reads the same quarter as the span head.
+      shared->bf16_quarter = binding.device;
+      shared->owner = binding.owner;
+      inputs.head_shared = true;
+    }
     inputs.span_head_bf16_owner = std::move(binding.owner);
   }
+  std::cerr << "V4.1 rank " << rank.rank << " shared head (decode == span): " << (inputs.head_shared ? 1 : 0)
+            << (rank.activation->shared_head && !inputs.head_shared ? " (requested, no BF16 quarter: cuBLAS head)" : "")
+            << std::endl;
   return inputs;
 }
 

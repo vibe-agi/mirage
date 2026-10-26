@@ -2571,6 +2571,19 @@ std::int32_t launch_lm_head_local(ResidentInstance& instance, const ResidentLaun
                                  ? static_cast<std::size_t>(dspark_block_rows)
                                  : request.tokens;
     if (rows != 1 && rows != static_cast<std::size_t>(dspark_block_rows)) return tp2_invalid;
+    // D2 shared head: the target's decode row on the in-house BF16 kernel (the
+    // span head runs it too: span rows == decode rows by construction), then the
+    // all-gather below. The drafter's 5-row head keeps cuBLAS (drafts are not gated).
+    if (const auto* shared = instance.activation.shared_head.get();
+        rows == 1 && !dspark_glue_node(*request.descriptor) && shared != nullptr && shared->bf16_quarter != nullptr) {
+      launched = mirage_v41_lm_head_bf16(request.inputs[0], shared->bf16_quarter, logits + begin,
+                                         static_cast<int>(part), static_cast<int>(hidden),
+                                         reinterpret_cast<cudaStream_t>(stream)) == cudaSuccess;
+      const auto& gather = instance.activation;
+      return launched && gather.all_gather_fp32(gather.tensor_parallel_opaque, logits + begin, logits, part, stream)
+                 ? tp2_success
+                 : tp2_failure;
+    }
     const float alpha = 1.0F, beta = 0.0F;
     auto* workspace = static_cast<std::byte*>(request.workspace);
     CUdeviceptr input = reinterpret_cast<CUdeviceptr>(request.inputs[0]);

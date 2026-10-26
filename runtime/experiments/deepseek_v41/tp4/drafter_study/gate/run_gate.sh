@@ -12,7 +12,8 @@ mkdir -p "$LOGDIR"
 for h in "${HOSTS[@]}"; do scp -q /tmp/claude-1000/-workspace-github-vibe-agi-mirage/1ada8361-3b50-4624-a1d5-9695a3368302/scratchpad/d1/make_gate.py "null@$h:$D/make_gate.py"; done
 # lock holders (released by killing them)
 for h in "${HOSTS[@]}"; do
-  ssh -o BatchMode=yes "null@$h" "mkdir -p $D; (setsid nohup flock -o /home/null/tp4-agents/gpu.lock sh -c 'echo \$PPID > $D/gate-lock.pid; exec sleep 7200' > /dev/null 2>&1 < /dev/null &); for i in \$(seq 1 600); do [ -s $D/gate-lock.pid ] && kill -0 \$(cat $D/gate-lock.pid) 2>/dev/null && break; sleep 1; done; test -s $D/gate-lock.pid && echo locked-$h"
+  ssh -o BatchMode=yes "null@$h" "mkdir -p $D; (setsid nohup flock -o /home/null/tp4-agents/gpu.lock sh -c 'echo \$PPID > $D/gate-lock.pid; exec sleep 7200' > /dev/null 2>&1 < /dev/null &); for i in \$(seq 1 3600); do [ -s $D/gate-lock.pid ] && kill -0 \$(cat $D/gate-lock.pid) 2>/dev/null && break; sleep 1; done; test -s $D/gate-lock.pid && echo locked-$h" | grep -q locked || { echo "lock on $h not acquired within 10 min: abort"; exit 1; }
+  echo "locked-$h"
 done
 release() { for h in "${HOSTS[@]}"; do ssh -o BatchMode=yes "null@$h" "p=\$(cat $D/gate-lock.pid 2>/dev/null); [ -n \"\$p\" ] && { pkill -P \$p; kill \$p; }; rm -f $D/gate-lock.pid; sleep 1; flock -n /home/null/tp4-agents/gpu.lock true && echo released-\$(hostname) || echo STILL-HELD-\$(hostname)"; done; }
 trap release EXIT

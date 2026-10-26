@@ -72,6 +72,19 @@ struct DsparkSampling final {
   std::uint64_t seed{0};
 };
 
+// D2 shared head (world 4, MIRAGE_V41_HEAD_SHARED, default 1): this rank's vocab
+// quarter of the checkpoint's BF16 head (bf16 [32320][5120], device memory: the
+// DSpark drafter's M12 view, kept alive by `owner`). Set by the serve after the
+// drafter is bound, before the first step. When set, the target's one-row decode
+// head runs mirage_v41_lm_head_bf16 over it (the in-house gemvx order, FP32
+// accumulation of the official products) instead of cuBLAS on the FP32 widening,
+// and the verify span head runs the same kernel per row, so every span row's
+// logits equal the decode step's by construction. Null quarter: cuBLAS (unchanged).
+struct SharedHead final {
+  const void* bf16_quarter{};
+  std::shared_ptr<const void> owner;
+};
+
 struct ActivationInput final {
   void* expected_context{};
   std::shared_ptr<const void> context_owner;
@@ -162,6 +175,8 @@ struct ActivationInput final {
   // instance created with MIRAGE_V41_DSPARK_COUPLED=1; a sampled draw without it
   // fails the launch (fail closed).
   std::shared_ptr<DsparkSampling> dspark_sampling;
+  // D2 shared head (above); null or an empty quarter: the cuBLAS decode head.
+  std::shared_ptr<SharedHead> shared_head;
 };
 
 // Official ParallelEmbedding / ParallelHead vocabulary part per TP rank

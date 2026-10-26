@@ -58,6 +58,11 @@ class SpanHeadStage final {
   // logits, and the sampled draws, are bit-identical to sequential decoding. The
   // batched / BF16 heads are argmax-exact only (W1, V1): fine for greedy rows.
   void set_exact(bool exact) noexcept { exact_ = exact; }
+  // D2 shared head (world 4, needs the BF16 quarter): every span row on the decode
+  // head's own kernel (mirage_v41_lm_head_bf16 / _rows, the same per-row chain), so
+  // span logits == decode logits bit for bit, greedy and sampled; exact_ is moot.
+  void set_shared(bool shared);
+  [[nodiscard]] bool shared() const noexcept { return shared_; }
   [[nodiscard]] bool exact() const noexcept { return exact_; }
   [[nodiscard]] const SpanHeadLayout& layout() const noexcept { return layout_; }
   ~SpanHeadStage();
@@ -88,7 +93,7 @@ class SpanHeadStage final {
   SpanHeadLayout layout_;
   CUstream stream_;
   CUdeviceptr final_fp32_{}, blas_workspace_{}, compare_{};
-  bool exact_{false};
+  bool exact_{false}, shared_{false};
   cublasHandle_t blas_{};
   CUdeviceptr final_{}, staging_{}, logits_{};
   std::uint32_t* pinned_{};

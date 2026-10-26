@@ -94,6 +94,12 @@ SpanHeadStage::SpanHeadStage(const MirageV41Prefill* prefill, const void* norm_w
   }
 }
 
+void SpanHeadStage::set_shared(bool shared) {
+  if (shared && (layout_.world() != 4 || head_bf16_ == nullptr))
+    throw std::invalid_argument("V4.1 span head: the shared head needs world 4 and the BF16 quarter");
+  shared_ = shared;
+}
+
 // V1: the BF16 quarter must be the FP32 quarter's source, element for element
 // (its exact widening), and resident in device memory; fails closed otherwise.
 void SpanHeadStage::check_bf16_storage() {
@@ -168,6 +174,7 @@ void SpanHeadStage::compare_rows(CUdeviceptr candidate, std::size_t rows, bool r
   std::vector<float> a(local_vocab), b(local_vocab);
   double max_abs = 0.0, max_rel = 0.0;
   unsigned argmax_differ = 0, rows_differ = 0;
+  double differ_margin = -1.0;  // D2: the smallest reference top-1 - top-2 gap among argmax-differing rows
   for (std::size_t row = 0; row < rows; ++row) {
     cu(cuMemcpyDtoH(a.data(), candidate + row * stride * sizeof(float), local_vocab * sizeof(float)), "compare copy");
     cu(cuMemcpyDtoH(b.data(), compare_ + row * local_vocab * sizeof(float), local_vocab * sizeof(float)), "compare copy");
@@ -182,13 +189,20 @@ void SpanHeadStage::compare_rows(CUdeviceptr candidate, std::size_t rows, bool r
     max_abs = std::max(max_abs, row_abs);
     if (row_scale > 0.0) max_rel = std::max(max_rel, row_abs / row_scale);
     rows_differ += row_abs > 0.0;
-    argmax_differ += arg_a != arg_b;
+    if (arg_a != arg_b) {
+      ++argmax_differ;
+      float second = -INFINITY;
+      for (std::size_t i = 0; i < local_vocab; ++i)
+        if (i != arg_b) second = std::max(second, b[i]);
+      const double margin = static_cast<double>(b[arg_b]) - static_cast<double>(second);
+      differ_margin = differ_margin < 0.0 ? margin : std::min(differ_margin, margin);
+    }
   }
   std::fprintf(stderr,
                "[v41-span-head] rank=%u head=%s ref=%s rows=%zu rows_differ=%u max_abs=%.3e max_rel=%.3e "
-               "local_argmax_differ=%u\n",
+               "local_argmax_differ=%u differ_min_margin=%.3e\n",
                rank_, label, reference_batched ? "fp32_batched" : "fp32_per_row", rows, rows_differ, max_abs, max_rel,
-               argmax_differ);
+               argmax_differ, differ_margin);
 }
 
 SpanHeadStage::Result SpanHeadStage::run(const void* hc, const float* pre, std::size_t rows,
@@ -208,7 +222,32 @@ SpanHeadStage::Result SpanHeadStage::run(const void* hc, const float* pre, std::
   const CUdeviceptr own = staging_ + layout_.chunk_offset(rank_, rows) * sizeof(float);
   // D2: the gemvx twin takes 2..8 rows (decode_gemvx_v41.cu); spans of 9..16 rows
   // take the batched FP32 GEMM below (argmax-equal, W1) until a chunked twin exists.
-  if (layout_.world() == 4 && head_bf16_ != nullptr && batched_head() && !exact_ && rows > 1 && rows <= 8) {
+  if (shared_) {
+    // D2: the decode head's kernel per row (tokens == 1 is mirage_v41_lm_head_bf16
+    // itself; 2..8 rows its documented same-chain rows form, gated row by row against
+    // it in v41_gemvx_storage_twins_test), in launches of <= 8 rows.
+    for (std::size_t first = 0; first < rows; first += 8) {
+      const std::size_t count = std::min<std::size_t>(8, rows - first);
+      rt(mirage_v41_lm_head_bf16_rows(reinterpret_cast<const std::byte*>(final_) + first * hidden * 2,
+                                      static_cast<long long>(hidden), head_bf16_,
+                                      reinterpret_cast<float*>(own) + first * stride, static_cast<long long>(stride),
+                                      static_cast<int>(local_vocab), static_cast<int>(count), static_cast<int>(hidden),
+                                      stream),
+         "LM head shared rows failed");
+    }
+    if (compare_ != 0) {
+      // D2 report (MIRAGE_V41_SPAN_HEAD_COMPARE=1): the shared head vs the cuBLAS
+      // one-row call (the pre-D2 decode head) on the same rows.
+      rt(mirage_v41_bindings_bf16_to_fp32(reinterpret_cast<const void*>(final_),
+                                          reinterpret_cast<float*>(final_fp32_),
+                                          static_cast<long long>(rows * hidden), stream),
+         "FP32 final rows failed");
+      blas(cublasSetStream(blas_, stream), "cuBLAS stream failed");
+      blas(cublasSetWorkspace(blas_, reinterpret_cast<void*>(blas_workspace_), tp4_blas_workspace),
+           "cuBLAS workspace failed");
+      compare_rows(own, rows, false, "shared_vs_cublas_m1");
+    }
+  } else if (layout_.world() == 4 && head_bf16_ != nullptr && batched_head() && !exact_ && rows > 1 && rows <= 8) {
     // V1: one read of the BF16 quarter for the w rows (BF16 final rows in, the
     // gemvx Tx 16 chain, FP32 accumulation of the same products as the FP32
     // GEMM): another summation order than the batched GEMM, same inputs.

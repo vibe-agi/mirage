@@ -133,6 +133,8 @@ struct PrefillGateInputs final {
   // it for >= 2-row spans after checking that its widening equals the FP32
   // quarter (SpanHeadStage). nullptr: the FP32 quarter only.
   const void* span_head_bf16{};
+  // D2: the decode head runs the same BF16 kernel (v41_serve MIRAGE_V41_HEAD_SHARED).
+  bool head_shared{false};
   std::shared_ptr<const void> span_head_bf16_owner{};
 };
 

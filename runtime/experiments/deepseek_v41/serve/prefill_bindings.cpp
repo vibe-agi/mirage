@@ -756,6 +756,7 @@ class V41Model final : public JointModelPort {
                        local_vocab() * hidden * (world_ == 4 ? 4 : 2)), rank_,
         world_, stream_, world_ == 4 ? inputs.span_head_bf16 : nullptr,
         world_ == 4 ? inputs.span_head_bf16_owner : nullptr);
+    if (span_head_ && inputs.head_shared) span_head_->set_shared(true);
   }
 
   void publish_state(const PrefillStateBinding& record) noexcept {
