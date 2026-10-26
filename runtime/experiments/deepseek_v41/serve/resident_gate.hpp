@@ -29,6 +29,10 @@ void run_resident_gate(tp2_serving::SessionReplica<States>& replica, std::uint64
   const auto reset = [&] { for(std::size_t slot=0;slot<count;++slot) replica.reset(slot); };
   const auto finish = [&](service::SessionEngine& engine,std::size_t slot,Evidence& e,
                           const service::GenerateResult& result) {
+    // D2: with speculation the last verify's rows stay provisional until the next
+    // command resolves them (serving does that on the next request): commit the
+    // served rows before reading the native position. A no-op without a verify.
+    replica.resolve();
     const auto history=engine.history(slot);
     e.history.assign(history.begin(),history.end()); e.digest=engine.digest(slot);
     e.position=replica.hooks().state_snapshot(slot).position; e.reused=result.reused;
