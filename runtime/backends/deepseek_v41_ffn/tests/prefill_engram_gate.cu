@@ -30,6 +30,7 @@
 #include <cmath>
 #include <map>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -225,7 +226,7 @@ int main(int argc, char** argv) try {
   bool joint_components=false;
   fs::path fixture;
   std::string shard0, shard1, summary_path;
-  // 16: the D2 verify span (the replicated gate, above the split twin's 8 rows).
+  // 16: the D2 verify span (A1d: split up to 16 rows; 17 declines).
   // One start per case, ascending (the service consumes positions in order).
   std::vector<int> row_counts{1, 16, 17, 256, 4096};
   std::vector<std::uint64_t> starts{0, 500, 1000, 5000, 8000};
@@ -410,7 +411,10 @@ int main(int argc, char** argv) try {
       }
       // V3: the column-split gate (every rank's wkv part into one staging, as
       // the rank-ordered all-gather leaves it) == the M-row gate, byte for byte.
-      if (rows <= 8) {
+      // A1d: the split admits up to 16 rows (MIRAGE_V41_ENGRAM_SPLIT_ROWS16=0: 8).
+      const char* rows16 = std::getenv("MIRAGE_V41_ENGRAM_SPLIT_ROWS16");
+      const int split_cap = rows16 != nullptr && rows16[0] == '0' && rows16[1] == '\0' ? 8 : 16;
+      if (rows <= split_cap) {
         for (const int world : {2, 4}) {
           cu(cuMemcpyDtoD(hc, hc_input, n * 4 * 5120 * 2), "hc copy");
           cu(cuMemsetD8(workspace, 0xA5, workspace_bytes), "workspace poison");
@@ -427,11 +431,12 @@ int main(int argc, char** argv) try {
           pass = pass && d_split == 0;
         }
       } else {
-        // D2 (rows > 8, the 16-row verify span): the split twin declines before
-        // any launch; the serve then runs the replicated gate on every rank
-        // (the M-row path compared above).
+        // D2 (rows above the split cap): the split twin declines before any
+        // launch; the serve then runs the replicated gate on every rank (the
+        // M-row path compared above).
         const auto declined = mirage_v41_prefill_engram_wkv_part(engram, &args, 0, 4, nullptr);
-        entry["split_declined_above_8_rows"] = declined == cudaErrorInvalidValue;
+        entry["split_declined_above_cap"] = declined == cudaErrorInvalidValue;
+        entry["split_cap_rows"] = split_cap;
         pass = pass && declined == cudaErrorInvalidValue;
       }
       entry["hc_elements_changed"] = changed;

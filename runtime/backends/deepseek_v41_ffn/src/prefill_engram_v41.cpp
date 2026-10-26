@@ -31,12 +31,21 @@ constexpr int kKv = 5 * 5120;           // 4 keys + value
 constexpr unsigned kWkvTiles = kKv / 128;
 constexpr int kMaxRows = 65'535;        // gridDim.y of the dequant launch
 
-// V1: up to 8 rows (verify spans) the wkv GEMM runs as the few-row twin of the
+// V1: up to 8 (A1d: 16) rows (verify spans) the wkv GEMM runs as the few-row twin of the
 // admitted cubin (fp8_gemv_m1's schedule with the rows in the MMA row slots:
 // per element the cubin's chain, bit for bit; the 157 MB weight is read once at
 // ~230 GB/s instead of the cubin's 200 CTAs at ~114 GB/s, 1.38 -> ~0.7 ms).
 // MIRAGE_V41_SPAN_ENGRAM_GEMV=0 keeps the cubin.
-constexpr int kGemvMaxRows = 8;
+// A1d: up to 16 rows (16-row verify spans; the twin streams A through its ring
+// above 8 rows, same chains). MIRAGE_V41_ENGRAM_SPLIT_ROWS16=0: 8, as before
+// (9..16-row spans then take the replicated cubin GEMM).
+int gemv_max_rows() noexcept {
+  static const int rows = [] {
+    const char* value = std::getenv("MIRAGE_V41_ENGRAM_SPLIT_ROWS16");
+    return value != nullptr && value[0] == '0' && value[1] == '\0' ? 8 : 16;
+  }();
+  return rows;
+}
 bool gemv_rows_enabled() noexcept {
   static const bool on = [] {
     const char* value = std::getenv("MIRAGE_V41_SPAN_ENGRAM_GEMV");
@@ -154,7 +163,7 @@ namespace {
 // rows has room for it at <= 8 rows).
 constexpr unsigned long long parts_bytes(int rows) { return static_cast<unsigned long long>(rows) * kKv * 2; }
 bool split_admitted(const MirageV41PrefillEngramV1* args, int rank, int world) {
-  return args != nullptr && split_enabled() && args->rows >= 1 && args->rows <= kGemvMaxRows && world >= 2 &&
+  return args != nullptr && split_enabled() && args->rows >= 1 && args->rows <= gemv_max_rows() && world >= 2 &&
          rank >= 0 && rank < world && kKv % (32 * world) == 0 && args->workspace != nullptr &&
          reinterpret_cast<std::uintptr_t>(args->workspace) % 256 == 0 &&
          args->workspace_bytes >= views(0, args->rows).bytes + parts_bytes(args->rows) &&
@@ -206,7 +215,7 @@ extern "C" cudaError_t mirage_v41_prefill_engram_gate(const MirageV41PrefillEngr
     return cudaErrorLaunchFailure;
   // kv [rows][25600] = quantized [rows][6144] x wkv^T (row-major scales [rows][192]).
   cudaError_t twin = cudaErrorInvalidValue;
-  if (args->rows <= kGemvMaxRows && gemv_rows_enabled())
+  if (args->rows <= gemv_max_rows() && gemv_rows_enabled())
     twin = mirage_v41_prefill::fp8_gemv_rows(
         reinterpret_cast<const void*>(quantized), reinterpret_cast<const void*>(scales), args->wkv,
         args->wkv_scale, reinterpret_cast<void*>(kv), kKv, kKv, 0, args->rows, kKv, kColumns, stream);

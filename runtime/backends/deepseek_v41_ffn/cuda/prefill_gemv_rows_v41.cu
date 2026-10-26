@@ -569,7 +569,12 @@ cudaError_t fp8_gemv_rows(const void* a, const void* a_scale, const void* b, con
     if (rows <= 4)
       return launch_rows<6144, 4, 3, 256, 256, 4>(a, a_scale, b, b_scale, c, ldc, split, split_stride, rows, n,
                                                   stream);
-    if (rows > kMaxRows) return cudaErrorInvalidValue;  // 16 rows of A do not fit next to the ring
+    // A1d: 9..16 rows (16-row spans) with A streamed through the ring (16 rows
+    // of A do not fit next to it); same chains. Before, the Engram span split
+    // fell back to the replicated GEMM above 8 rows.
+    if (rows > kMaxRows)
+      return launch_rows16_stream<6144, 3, 256, 256>(a, a_scale, b, b_scale, c, ldc, split, split_stride, rows, n,
+                                                     stream);
     return launch_rows<6144, 1, 3, 256, 256, 8>(a, a_scale, b, b_scale, c, ldc, split, split_stride, rows, n, stream);
   }
   return cudaErrorInvalidValue;
@@ -645,7 +650,7 @@ __global__ void kv_parts_to_rows(const uint4* __restrict__ staging, int rows, in
 
 cudaError_t engram_kv_parts(const void* staging, int rows, int world, void* kv, cudaStream_t stream) {
   constexpr int columns = 25600;
-  if (staging == nullptr || kv == nullptr || rows < 1 || rows > kMaxRows || world < 1 ||
+  if (staging == nullptr || kv == nullptr || rows < 1 || rows > kSpanTwinMaxRows || world < 1 ||
       columns % (32 * world) != 0 || misaligned(staging, 16) || misaligned(kv, 16))
     return cudaErrorInvalidValue;
   const int part_vectors = columns / world * 2 / 16;
