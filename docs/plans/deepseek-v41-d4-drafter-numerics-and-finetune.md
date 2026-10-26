@@ -78,6 +78,30 @@ It needs no GPU and no gpu.lock, but it must not run while bc70 serves. Command:
 `bash /home/null/tp4-agents/d1/d4/d4_numerics.sh` (refuses if a mirage-tp4 container is up).
 Output: `/home/null/tp4-agents/d1/d4/out/paired.txt`.
 
+**Window 1 result (2026-10-27, bc70, CPU reference, 2 × 256 anchors, `out/paired.txt` sha256
+ee1f5b1b…2670).** The baselines reproduce the 2026-10-22 recordings exactly (prose 2.3477 / first-hit
+0.6367).
+
+| Variant | Trace | Loss of tokens/verify (capped) ± SE | Anchors differing | Trace tokens/ms | Harness | Replays (2 SE) |
+| --- | --- | ---: | ---: | ---: | --- | --- |
+| H8 1×128 UE8M0 | code | +0.023 ± 0.012 | 4 | +0.8 % | pays | pays (pays) |
+| H8 1×128 UE8M0 | prose | −0.004 ± 0.010 | 4 | +1.8 % | pays | pays (pays) |
+| H8 128×128 FP32 | code | −0.004 ± 0.018 | 6 | +1.6 % | pays | pays (pays) |
+| H8 128×128 FP32 | prose | +0.012 ± 0.013 | 8 | +1.1 % | pays | pays (pays) |
+| H4 NVFP4 | code | +0.063 ± 0.033 | 16 | +0.3 % | no | pays (no) |
+| H4 MXFP4 | code | +0.055 ± 0.041 | 27 | +0.5 % | pays | pays (no) |
+| M8 | code | +0.023 ± 0.025 | 6 | −0.3 % | no | no |
+| H8 + M8 | code | +0.059 ± 0.025 | 8 | +0.2 % | no | pays (no) |
+
+(Losses are positive when the candidate accepts fewer tokens. On prose, H4/M8/H8+M8 lose
+≤ 0.027 tokens/verify.)
+
+**Decision: build H8, the FP8 head.** Both scale layouts pass on both traces and both workloads,
+even at two standard errors. The FP4 heads and the FP8 Markov head do not pass on the code trace,
+which is closest to the agentic replays. Pick the scale layout by kernel reuse; the acceptance
+difference between the two is within noise. Weight error (relative RMS): FP8 0.027, NVFP4 0.095,
+MXFP4 0.118.
+
 **Then, only for a variant that pays on both traces:**
 
 1. Native FP8 head kernel `deepseek_v41.dspark_lm_head.tp4_local_fp8.v1`: E4M3 × UE8M0/128, 5 rows,
