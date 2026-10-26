@@ -330,6 +330,28 @@ void tcp_verify_roundtrip(bool narrow) {
   std::cout << "tcp 16-row verify roundtrip\n";
 }
 
+// G1: SessionLink::pending over real sockets: false while idle, true once a
+// frame is queued (and receive() returns it), true after the peer shut down
+// (and receive() fails).
+void tcp_pending() {
+  TcpPair pair; const auto endpoint = config(pair.listener.port);
+  auto leader = tp2::SessionLinkTestAccess::attach(endpoint, 0, pair.client);
+  auto follower = tp2::SessionLinkTestAccess::attach(endpoint, 1, pair.server);
+  const auto start = Clock::now();
+  assert(!follower->pending(50ms) && Clock::now() - start >= 40ms && Clock::now() - start < 2s);
+  leader->send(tp2::session_checkpoint, 0, 23, std::array<std::int64_t, 1>{1});
+  assert(follower->pending(500ms));
+  const auto command = follower->receive();
+  assert(command.opcode == tp2::session_checkpoint && command.position == 23 && command.values.size() == 1);
+  assert(!follower->pending(0ms));
+  ::shutdown(pair.client, SHUT_RDWR);
+  assert(follower->pending(500ms));
+  bool failed = false;
+  try { static_cast<void>(follower->receive()); } catch (const std::runtime_error&) { failed = true; }
+  assert(failed);
+  std::cout << "tcp pending\n";
+}
+
 void tcp_hello_fault(const std::string& fault) {
   TcpPair pair; const auto endpoint = config(pair.listener.port);
   std::exception_ptr error;
@@ -552,6 +574,7 @@ int main() {
   for(std::size_t count=1;count<=8;++count) tcp_bank_roundtrip(count);
   tcp_verify_roundtrip(false);
   tcp_verify_roundtrip(true);
+  tcp_pending();
   tcp_malformed_hello();
   for (const auto* fault : {"opcode", "direction", "sequence", "position", "flags", "version", "count",
         "zero_count", "rank_count", "negative_count", "overflow_count", "generation", "capacity", "features", "short", "long",

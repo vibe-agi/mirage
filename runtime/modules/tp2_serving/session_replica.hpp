@@ -1843,7 +1843,7 @@ class SessionReplica final {
         apply_word(*word);
         return;
       }
-      const bool fast = ms_since(begin) < 8.0;
+      const bool fast = ms_since(begin) < 20.0;  // the word's expected window; the core is idle anyway
       if (!link.pending(std::chrono::milliseconds(fast ? 0 : 1))) {
         if (fast) std::this_thread::yield();
         continue;
@@ -1866,7 +1866,10 @@ class SessionReplica final {
                 "session commit differs");
         bank_->states[bank_->active].last_drawn_token = command.values.back();
       }
-      require(held_.size() < 3, "G1: too many frames before the go word");
+      // Rank 0 issued the word before the deciding frame, so it arrives; how
+      // many frames land first is timing (a no-go switch sends SELECT,
+      // CHECKPOINT and PREFILL at once), so the bound only catches a bug.
+      require(held_.size() < 256, "G1: too many frames before the go word");
       held_.push_back(std::move(command));
       ++held_frames_;
     }
