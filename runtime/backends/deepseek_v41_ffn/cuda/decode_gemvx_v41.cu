@@ -134,3 +134,38 @@ extern "C" cudaError_t mirage_v41_lm_head_bf16_rows(const void* x_bf16, long lon
       return cudaErrorInvalidValue;
   }
 }
+
+// D4 (H8): the drafter's FP8 LM head, 1..8 token rows over one weight read (FP32 logits).
+namespace mirage_v41_gemvx_state {
+int lm_head_fp8_rows_configured[9] = {};
+}  // namespace mirage_v41_gemvx_state
+
+extern "C" cudaError_t mirage_v41_lm_head_fp8_rows(const void* x_bf16, long long x_ld, const void* w_fp8,
+                                                   const void* scale_e8m0, float* logits, long long logits_ld,
+                                                   int rows, int tokens, int k, cudaStream_t stream) {
+  if (x_bf16 == nullptr || w_fp8 == nullptr || scale_e8m0 == nullptr || logits == nullptr || rows <= 0 ||
+      rows % 32 != 0 || k <= 0 || k % wo_a_kc != 0 || k > 8192 || tokens < 1 || tokens > 8 || x_ld < k ||
+      x_ld % 4 != 0 || logits_ld < rows || reinterpret_cast<std::uintptr_t>(x_bf16) % 8 != 0)
+    return cudaErrorInvalidValue;
+  const auto* x = static_cast<const __nv_bfloat16*>(x_bf16);
+  const auto* s = static_cast<const std::uint8_t*>(scale_e8m0);
+  auto& configured = mirage_v41_gemvx_state::lm_head_fp8_rows_configured[tokens];
+  const bool pdl = mirage_v41_pdl_enabled();
+  switch (tokens) {
+#define MIRAGE_V41_LM_HEAD_FP8_ROWS(T)                                                                          \
+  case T:                                                                                                     \
+    return g::launch_staged_fp8_rows_f32<32, wo_a_kc, wo_a_stages, T>(configured, rows, stream, pdl, x, x_ld,  \
+                                                                      w_fp8, s, logits, logits_ld, k);
+    MIRAGE_V41_LM_HEAD_FP8_ROWS(1)
+    MIRAGE_V41_LM_HEAD_FP8_ROWS(2)
+    MIRAGE_V41_LM_HEAD_FP8_ROWS(3)
+    MIRAGE_V41_LM_HEAD_FP8_ROWS(4)
+    MIRAGE_V41_LM_HEAD_FP8_ROWS(5)
+    MIRAGE_V41_LM_HEAD_FP8_ROWS(6)
+    MIRAGE_V41_LM_HEAD_FP8_ROWS(7)
+    MIRAGE_V41_LM_HEAD_FP8_ROWS(8)
+#undef MIRAGE_V41_LM_HEAD_FP8_ROWS
+    default:
+      return cudaErrorInvalidValue;
+  }
+}

@@ -523,6 +523,21 @@ add_test(NAME mirage_deepseek_v41_gemvx_storage_twins_test
 set_tests_properties(mirage_deepseek_v41_gemvx_storage_twins_test PROPERTIES
   LABELS "cuda;sm121" TIMEOUT 900)
 
+# D4 (H8): the drafter's FP8 LM head rows (mirage_v41_lm_head_fp8_rows) vs the single-row FP8
+# gemvx twin with FP32 output, the tokens == 1 form and an FP64 bound; --time vs the M12 BF16 head.
+add_executable(mirage_deepseek_v41_lm_head_fp8_rows_test tests/v41_lm_head_fp8_rows_test.cu)
+add_dependencies(mirage_deepseek_v41_lm_head_fp8_rows_test mirage_deepseek_v41_ffn_plugin)
+target_compile_features(mirage_deepseek_v41_lm_head_fp8_rows_test PRIVATE cxx_std_20)
+target_include_directories(mirage_deepseek_v41_lm_head_fp8_rows_test PRIVATE
+  "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/cuda")
+target_link_libraries(mirage_deepseek_v41_lm_head_fp8_rows_test PRIVATE
+  mirage_deepseek_v41_ffn_plugin CUDA::cudart CUDA::cuda_driver)
+target_compile_options(mirage_deepseek_v41_lm_head_fp8_rows_test PRIVATE
+  "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")
+add_test(NAME mirage_deepseek_v41_lm_head_fp8_rows_test COMMAND mirage_deepseek_v41_lm_head_fp8_rows_test)
+set_tests_properties(mirage_deepseek_v41_lm_head_fp8_rows_test PROPERTIES
+  LABELS "cuda;sm121" TIMEOUT 600)
+
 # Rank-local TP2 halves vs the admitted central kernels: embedding (+0 masked
 # vocab halves, BF16 sum), the host emulation of NCCL's two-rank sums, and the
 # split FP32 LM-head GEMM.

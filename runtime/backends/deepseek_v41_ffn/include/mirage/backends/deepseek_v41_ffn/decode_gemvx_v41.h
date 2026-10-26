@@ -24,6 +24,16 @@ cudaError_t mirage_v41_lm_head_bf16(const void* x_bf16, const void* w_bf16, floa
 cudaError_t mirage_v41_lm_head_bf16_rows(const void* x_bf16, long long x_ld, const void* w_bf16, float* logits,
                                          long long logits_ld, int rows, int tokens, int k, cudaStream_t stream);
 
+// D4 (H8): the drafter's FP8 LM head for `tokens` rows (1..8) over one weight read:
+// logits[t * logits_ld + r] (FP32) for t < tokens, r < rows, with each weight widened as
+// BF16_RN(float(E4M3 W[r][j]) * 2^(S[r / 32][j / 32] - 127)) and accumulated in FP32 in the FP8
+// gemvx Tx 32 chain order (wo_a's twin); every token's row is bit for bit the tokens == 1 result.
+// x: BF16 [tokens][x_ld], 8-byte aligned, x_ld % 4 == 0 and >= k; W: E4M3 [rows][k]; S: UE8M0
+// [rows / 32][k / 32]. rows % 32 == 0, k % 512 == 0, k <= 8,192.
+cudaError_t mirage_v41_lm_head_fp8_rows(const void* x_bf16, long long x_ld, const void* w_fp8,
+                                        const void* scale_e8m0, float* logits, long long logits_ld, int rows,
+                                        int tokens, int k, cudaStream_t stream);
+
 // The rank-local wo_a of the 4 o-groups: y[g][r] (BF16) for g < 4, r < 1,024 =
 // cublasGemmStridedBatchedEx(T, N, 1024, 1, 4096, W_bf16, x, batch 4, COMPUTE_32F) bit for bit
 // (gemvx Tx 32, V 1) with W_bf16[g][r][j] = BF16_RN(float(E4M3 W[1024 g + r][j]) *

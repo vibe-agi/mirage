@@ -111,6 +111,11 @@ def _quantize_chunk(raw: bytes, rows: int, cols: int) -> tuple[bytes, bytes]:
     scale = np.ldexp(np.float32(1.0), e).astype(np.float32)
     v = (blocks / scale[:, None, :, None]).astype(np.float32)   # exact: power-of-two divisor
     codes = encode_e4m3(np, v.reshape(rows, cols))
+    # The kernel widens each element as BF16_RN(float(E4M3) * scale) (the FP8 gemvx twins'
+    # fold): every dequantized value must be exact in BF16 for it to read these values.
+    w = (decode_e4m3(np, codes).reshape(blocks.shape) * scale[:, None, :, None]).astype(np.float32)
+    _require(bool(np.all((w.view(np.uint32) & np.uint32(0xFFFF)) == 0)),
+             "a dequantized value is not exact in BF16 (scale below the BF16 range)")
     return codes.tobytes(), (e + 127).astype(np.uint8).tobytes()
 
 
