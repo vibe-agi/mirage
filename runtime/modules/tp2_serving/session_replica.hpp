@@ -1118,14 +1118,17 @@ class SessionReplica final {
       complete_bank();
       Command command;
       bool decoded = false;
-      if (!held_.empty()) {  // G1: frames that arrived while waiting for the word
+      if (await_) {
+        await_word(link, guard);  // answers HEALTH, holds the rest, runs a go word's verify
+        continue;
+      } else if (!held_.empty()) {  // G1: frames that arrived while waiting for the word
         command = std::move(held_.front().command);
         decoded = held_.front().decoded;  // raw frames decode here, in order, after their predecessors ran
         held_.pop_front();
         if (decoded) validate_checkpoint(command);
-      } else if (await_) {
-        await_word(link, guard);  // answers HEALTH, holds the rest, runs a go word's verify
-        continue;
+      } else if (!inbox_.empty()) {  // G1: received in an earlier wait, not yet looked at
+        command = std::move(inbox_.front());
+        inbox_.pop_front();
       } else {
         command = receive_long(link, bank_ ? resident_protocol::bound(*bank_)
                                            : std::numeric_limits<std::size_t>::max());
@@ -1825,6 +1828,13 @@ class SessionReplica final {
     bool commit_checked{};
   };
   void arm_await() {
+    // Raw frames still queued from the last wait belong to this cycle: they go
+    // through this wait again, in order, ahead of the link.
+    while (!held_.empty()) {
+      require(!held_.back().decoded, "G1: a decoded frame queued across cycles");
+      inbox_.push_front(std::move(held_.back().command));
+      held_.pop_back();
+    }
     const auto rows = pending_->inputs.size();
     await_.emplace(Await{bank_->sequence, pending_->slot, pending_->bound, position(), position() - rows + pending_->bound});
     hooks_.word_begin(0);  // the broadcast completes when rank 0 issues its word
@@ -1849,12 +1859,18 @@ class SessionReplica final {
         apply_word(*word);
         return;
       }
-      const bool fast = ms_since(begin) < 20.0;  // the word's expected window; the core is idle anyway
-      if (!link.pending(std::chrono::milliseconds(fast ? 0 : 1))) {
-        if (fast) std::this_thread::yield();
-        continue;
+      Command raw;
+      if (!inbox_.empty()) {  // frames of this cycle received during the last one's wait: in order, first
+        raw = std::move(inbox_.front());
+        inbox_.pop_front();
+      } else {
+        const bool fast = ms_since(begin) < 20.0;  // the word's expected window; the core is idle anyway
+        if (!link.pending(std::chrono::milliseconds(fast ? 0 : 1))) {
+          if (fast) std::this_thread::yield();
+          continue;
+        }
+        raw = receive_long(link, resident_protocol::bound(*bank_));
       }
-      auto raw = receive_long(link, resident_protocol::bound(*bank_));
       const bool raw_mode = !held_.empty() && !held_.back().decoded;
       if (!raw_mode) {
         auto command = resident_protocol::decode(*bank_, raw);  // pure: the bank is untouched
@@ -2400,6 +2416,7 @@ class SessionReplica final {
     bool decoded{};  // decoded and transitioned at arrival (HEALTH / the armed COMMIT); else raw
   };
   std::deque<Held> held_;
+  std::deque<Command> inbox_;  // raw frames received in a wait, re-examined by the next cycle's
   std::optional<GoRun> go_;
   std::uint64_t word_runs_{}, held_frames_{};
   std::vector<std::optional<Drafts>> drafts_;
