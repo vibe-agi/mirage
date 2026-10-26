@@ -28,6 +28,35 @@ if("CUDA" IN_LIST mirage_tp2_languages)
     $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>)
 endif()
 
+# The RDMA decode gather of SpmdCollective (rdma_gather.hpp / rdma_gather.cu):
+# one-hop RoCE writes under the unchanged R4 fold. Needs CUDA and libibverbs
+# (headers and the unversioned .so for the linker; the build image mounts them
+# from the host). Targets linking it see MIRAGE_HAVE_RDMA_GATHER=1.
+option(MIRAGE_BUILD_RDMA_GATHER "Build the RoCE RDMA decode gather of SpmdCollective" OFF)
+if(MIRAGE_BUILD_RDMA_GATHER)
+  if(NOT "CUDA" IN_LIST mirage_tp2_languages)
+    message(FATAL_ERROR "MIRAGE_BUILD_RDMA_GATHER needs the CUDA language")
+  endif()
+  find_path(MIRAGE_IBVERBS_INCLUDE infiniband/verbs.h REQUIRED)
+  find_library(MIRAGE_IBVERBS_LIBRARY ibverbs REQUIRED)
+  add_library(mirage_tp2_rdma_gather STATIC rdma_gather.cu)
+  target_include_directories(mirage_tp2_rdma_gather PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}
+    PRIVATE ${MIRAGE_IBVERBS_INCLUDE})
+  target_link_libraries(mirage_tp2_rdma_gather PUBLIC CUDA::cudart Threads::Threads
+    PRIVATE ${MIRAGE_IBVERBS_LIBRARY})
+  target_compile_definitions(mirage_tp2_rdma_gather PUBLIC MIRAGE_HAVE_RDMA_GATHER=1)
+  target_compile_options(mirage_tp2_rdma_gather PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>)
+endif()
+
+# Host-only: the RDMA gather's topology plan over the four-Spark ring as the
+# hosts report it, its relay assignment, the frame codecs and the refusals.
+add_executable(mirage_tp2_rdma_plan_test tests/rdma_plan_test.cpp)
+target_link_libraries(mirage_tp2_rdma_plan_test PRIVATE mirage_tp2_serving)
+target_compile_options(mirage_tp2_rdma_plan_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME mirage_tp2_rdma_plan_test COMMAND mirage_tp2_rdma_plan_test)
+set_tests_properties(mirage_tp2_rdma_plan_test PROPERTIES TIMEOUT 30)
+
 # Host-only: rank 0 and rank 1 replicas over the in-process link with a toy
 # state store and model (commands, checkpoints, rollback, chunks, layer-major
 # prefill payloads, sampling words, multi-frame commands), Memory Rule H4, the

@@ -1,0 +1,44 @@
+runtime/modules/tp2_serving/rdma_gather.cu adapts the one-hop RDMA gather of
+TensorFold (github.com/bertholomus/TensorFold, branch deepseek-v41-tp2,
+src/tensorfold/cuda/rdma_gather.cu, v5: the rings, flags, doorbell, staging
+and collecting kernels, CPU proxy, queue-pair setup and abort word), as carried
+by sudoingX/dgx-spark-deepseek-v41 (Apache License 2.0,
+patches/exl3_moe/vllm_exl3_moe/csrc/exl3_rdma.cu, whose NOTICE.tensorfold this
+file follows). The ring relay of the diagonal slots, the host-configuration
+topology plan, the bootstrap over Mirage's authenticated star links, the
+progress timeout and the byte-granular kernels are Mirage's.
+
+TensorFold is licensed under the Apache License, Version 2.0
+(http://www.apache.org/licenses/LICENSE-2.0). TensorFold's NOTICE:
+
+  TensorFold
+  Copyright 2026 TensorFold contributors
+  https://github.com/ashhart/TensorFold
+
+TensorFold's code written before its 0.6.0 release keeps its MIT notice
+(TensorFold's LICENSES/MIT.txt), included here for the parts of the adapted
+file that carry such code:
+
+  MIT License
+
+  Copyright (c) 2026 TensorFold contributors
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all
+  copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
+
+sudoingX/dgx-spark-deepseek-v41: Copyright 2026 sudoingX, Apache License 2.0.
