@@ -396,6 +396,39 @@ def paired_summary(a: dict, b: dict, tokens: list[int]) -> dict:
     }
 
 
+def break_even(a: dict, b: dict, tokens: list[int], t_ms: list[float], draft_ms: float,
+               saving_ms: float, workloads: list[tuple[str, float, float]]) -> dict:
+    """D4 break-even of candidate b (saving ``saving_ms`` per draft step) against a.
+
+    * ``trace``: tokens per ms on the trace itself, each anchor verifying k = its confidence-capped
+      k (<= 5) drafts at the measured cost T(k + 1 rows) + draft_ms (``t_ms[r-1]`` = T for r rows).
+    * ``workloads``: (name, tokens/verify, mean cycle ms) of a production workload; the candidate
+      pays there when the paired loss of tokens per verify (capped) stays below tau * saving / cycle,
+      also with the loss raised by two standard errors (``pays_2se``)."""
+    def rate(drafts, confidence, saving):
+        acc = accepted_rows(drafts, a["anchors"], tokens)
+        ks = [min(confidence_k(c), len(t_ms) - 1) for c in confidence]
+        made = sum(min(x, k) + 1 for x, k in zip(acc, ks))
+        spent = sum(t_ms[k] + draft_ms - saving for k in ks)
+        return made / spent
+
+    base = rate(a["drafts"], a["confidence"], 0.0)
+    cand = rate(b["drafts"], b["confidence"], saving_ms)
+    acc_a = accepted_rows(a["drafts"], a["anchors"], tokens)
+    acc_b = accepted_rows(b["drafts"], b["anchors"], tokens)
+    cap_a = [min(x, confidence_k(c)) for x, c in zip(acc_a, a["confidence"])]
+    cap_b = [min(x, confidence_k(c)) for x, c in zip(acc_b, b["confidence"])]
+    import draft_numerics as dn
+    p = dn.paired(cap_a, cap_b)
+    loss, se = -p["mean_delta"], p["se_delta"]
+    out = {"trace": {"tokens_per_ms": [base, cand], "relative": cand / base - 1, "pays": cand > base},
+           "paired_loss_tokens_per_verify": loss, "se": se}
+    for name, tau, cycle in workloads:
+        allowed = tau * saving_ms / cycle
+        out[name] = {"allowed_loss": allowed, "pays": loss < allowed, "pays_2se": loss + 2 * se < allowed}
+    return out
+
+
 def agreement(a: torch.Tensor, b: torch.Tensor) -> float:
     """Fraction of equal greedy draft tokens ([S, B] each)."""
     require(a.shape == b.shape and a.numel() > 0, "draft tensors differ")
@@ -472,12 +505,12 @@ def _cli_paired(ns) -> int:
     tokens = [int(t) for t in torch.load(ns.trace, map_location="cpu")["tokens"].tolist()]
     result = paired_summary(a, b, tokens)
     if ns.saving_ms is not None:
-        # Break-even: the relative loss of tokens per verify must stay below the relative time
-        # saved per cycle (cycle = the production verify cycle, saving = the draft-step saving).
-        base, cand = result["tokens_per_verify_capped"]
-        loss = (base - cand) / base
-        result["break_even"] = {"relative_loss": loss, "relative_saving": ns.saving_ms / ns.cycle_ms,
-                                "pays": loss < ns.saving_ms / ns.cycle_ms}
+        t_ms = [float(x) for x in ns.t_ms.split(",")]
+        workloads = []
+        for spec in ns.workload:
+            name, tau, cycle = spec.split(":")
+            workloads.append((name, float(tau), float(cycle)))
+        result["break_even"] = break_even(a, b, tokens, t_ms, ns.draft_ms, ns.saving_ms, workloads)
     print(json.dumps(result, indent=2))
     return 0
 
@@ -506,7 +539,12 @@ def main(argv: list[str] | None = None) -> int:
     par.add_argument("b", type=Path, help="the candidate's recording (same trace)")
     par.add_argument("trace", type=Path, help="the trace both recorded (its tokens)")
     par.add_argument("--saving-ms", type=float, help="draft-step time the candidate saves")
-    par.add_argument("--cycle-ms", type=float, default=44.0, help="production verify cycle")
+    # Measured 2026-10-26 (A1c arm aS): rank-0 T for 1..8 rows and the draft step.
+    par.add_argument("--t-ms", default="35.2,39.2,43.1,49.3,52.3,55.7,56.5,60.4",
+                     help="T(rows) ms, rows 1..n (the verify of k drafts runs k+1 rows)")
+    par.add_argument("--draft-ms", type=float, default=5.2, help="draft step ms today")
+    par.add_argument("--workload", action="append", default=[],
+                     help="name:tokens_per_verify:cycle_ms of a production workload (repeatable)")
     ns = parser.parse_args(argv)
     return {"record": _cli_record, "compare": _cli_compare, "paired": _cli_paired}[ns.command](ns)
 

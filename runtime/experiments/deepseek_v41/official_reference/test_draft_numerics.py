@@ -122,3 +122,23 @@ def test_paired_summary():
     assert s["row_agreement"] == [1.0, 1.0, 0.5, 0.5, 0.5]
     with pytest.raises(ValueError):
         dr.paired_summary(a, {**b, "anchors": torch.tensor([10, 21])}, tokens)
+
+
+def test_break_even():
+    tokens = list(range(100))
+    anchors = torch.tensor([10, 20])
+    drafts = torch.tensor([[12, 13, 14, 15, 16], [22, 23, 0, 0, 0]])
+    conf = torch.full((2, 5), 10.0)
+    a = {"anchors": anchors, "drafts": drafts, "confidence": conf}
+    t_ms = [35.2, 39.2, 43.1, 49.3, 52.3, 55.7]
+    # Identical drafts and a saving: the candidate pays everywhere.
+    r = dr.break_even(a, a, tokens, t_ms, 5.2, 0.8, [("replays", 3.7, 60.9)])
+    base, cand = r["trace"]["tokens_per_ms"]
+    assert base == pytest.approx((6 + 3) / (2 * (55.7 + 5.2)))
+    assert cand == pytest.approx((6 + 3) / (2 * (55.7 + 5.2 - 0.8)))
+    assert r["replays"]["pays"] and r["replays"]["allowed_loss"] == pytest.approx(3.7 * 0.8 / 60.9)
+    # Losing 1.5 tokens per verify on average is far beyond any 0.8 ms saving.
+    worse = {**a, "drafts": torch.tensor([[12, 13, 0, 0, 0], [22, 23, 0, 0, 0]])}
+    r = dr.break_even(a, worse, tokens, t_ms, 5.2, 0.8, [("harness", 2.55, 54.5)])
+    assert not r["trace"]["pays"] and not r["harness"]["pays"]
+    assert r["paired_loss_tokens_per_verify"] == pytest.approx(1.5)

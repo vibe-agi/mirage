@@ -20,7 +20,13 @@ STUB=${STUB:-/home/null/dspark-ref/kernel_stub.py}
 TRACES=${TRACES:-/home/null/dspark-ref}
 OUT=${OUT:-$D/out}
 JOBS=${JOBS:-4}
-CYCLE_MS=${CYCLE_MS:-44}
+# Break-even (dspark_reference.py paired): measured rank-0 T for 1..8 rows and the draft step (A1c
+# arm aS, 2026-10-26), and the two workloads that matter as name:tokens_per_verify:mean_cycle_ms.
+# The cycles assume k = 3 (harness, 2.55 tokens/verify) and k = 5 (agentic replays, ~3.7):
+# T(4) + 5.2 and T(6) + 5.2 ms; pass measured mean cycles when known.
+T_MS=${T_MS:-35.2,39.2,43.1,49.3,52.3,55.7,56.5,60.4}
+DRAFT_MS=${DRAFT_MS:-5.2}
+WORKLOADS=${WORKLOADS:-harness:2.55:54.5 replays:3.7:60.9}
 
 # variant  head-numerics  markov-numerics  predicted draft-step saving (ms; 199 GB/s head read)
 VARIANTS=(
@@ -67,6 +73,7 @@ for line in "${VARIANTS[@]}"; do
   for trace in code prose; do
     echo "== $name $trace"
     "$PY" "$REF/dspark_reference.py" paired "$OUT/$trace-base.pt" "$OUT/$trace-$name.pt" \
-      "$TRACES/$trace-trace.pt" --saving-ms "$saving" --cycle-ms "$CYCLE_MS"
+      "$TRACES/$trace-trace.pt" --saving-ms "$saving" --t-ms "$T_MS" --draft-ms "$DRAFT_MS" \
+      $(for w in $WORKLOADS; do printf -- '--workload %s ' "$w"; done)
   done
 done | tee "$OUT/paired.txt"
