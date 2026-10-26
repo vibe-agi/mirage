@@ -200,13 +200,22 @@ int main(int argc, char** argv) {
     } else {
       const k::SharedWeights& quarter = quarter_sets[set % kShared];
       const k::RowsRoute route{step_ids, device_table, status, static_cast<unsigned>(kExperts), top_k};
-      CHECK(k::rows_up(hidden, route_weights, rank, rows, quarter, low, workspace, route, stream, events.data() + 1));
-      CHECK(k::rows_down(rank, rows, quarter, low, workspace, route, stream, events.data() + 5));
+      // A1E_BENCH_UNMARKED=1: no phase events inside (launch overlap kept); only the total.
+      static const bool unmarked = std::getenv("A1E_BENCH_UNMARKED") != nullptr;
+      CHECK(k::rows_up(hidden, route_weights, rank, rows, quarter, low, workspace, route, stream,
+                       unmarked ? nullptr : events.data() + 1));
+      CHECK(k::rows_down(rank, rows, quarter, low, workspace, route, stream, unmarked ? nullptr : events.data() + 5));
       CHECK(k::rows_unpack(k::rows_pack(workspace, rows, top_k), rows, partial, shared_output, stream));
     }
     CHECK(cudaEventRecord(events[9], stream));
     CHECK(cudaStreamSynchronize(stream));
     if (iteration < 0) continue;
+    if (!one_token && std::getenv("A1E_BENCH_UNMARKED") != nullptr) {
+      float ms{};
+      CHECK(cudaEventElapsedTime(&ms, events[0], events[9]));
+      samples[0].push_back(ms * 1000.0F);
+      continue;
+    }
     for (std::size_t phase = 0; phase < 9; ++phase) {
       float ms{};
       CHECK(cudaEventElapsedTime(&ms, events[phase], events[phase + 1]));
@@ -220,6 +229,11 @@ int main(int argc, char** argv) {
                                                             mx::view_bytes(4, rank) + mx::view_bytes(5, rank));
   const double down_bytes = blocks_read * static_cast<double>(mx::view_bytes(2, rank) + mx::view_bytes(3, rank));
   const std::size_t down_phase = one_token ? 6 : 5;
+  if (!one_token && std::getenv("A1E_BENCH_UNMARKED") != nullptr) {
+    std::printf("rank %u rows %u k %u low %u: unmarked total %.1f us (per layer, no gathers)\n", rank, rows, top_k,
+                low, median(samples[0]));
+    return 0;
+  }
   double total = 0;
   std::printf("rank %u, %d iterations, rows %u, k %u, low %u (shared up rows %u), status=%u, "
               "MIRAGE_V41_ROUTED_PREFETCH=%s, %s path, %.1f blocks per step\n",
