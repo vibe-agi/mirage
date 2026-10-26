@@ -101,7 +101,7 @@ struct Environment {
                                     "MIRAGE_V41_SPEC_NMIN", "MIRAGE_V41_SPEC_FAULT", "MIRAGE_V41_SPEC_FAULT_MAX",
                                     "MIRAGE_V41_DSPARK", "MIRAGE_V41_DRAFTER", "MIRAGE_V41_DSPARK_K",
                                     "MIRAGE_V41_DSPARK_CONCURRENT_K", "MIRAGE_V41_SPEC_CARRY",
-                                    "MIRAGE_V41_FOLLOWER_AHEAD", "MIRAGE_V41_DSPARK_COUPLED"};
+                                    "MIRAGE_V41_FOLLOWER_AHEAD", "MIRAGE_V41_DSPARK_COUPLED", "MIRAGE_V41_DRAFT_DEFER"};
   std::array<std::optional<std::string>, names.size()> saved;
   Environment() {
     for (std::size_t i = 0; i < names.size(); ++i) {
@@ -489,6 +489,21 @@ void failed_verify_cases() {
   expect(!port.verify && !port.commit && port.max_verify_rows == 0 && trace.setters == 0,
          "disabled speculation removes verify capability without changing fault policy");
 }
+// V4b: MIRAGE_V41_DRAFT_DEFER (0/1, default 1) -> SpeculationConfig::defer_draft.
+void draft_defer_cases() {
+  Environment environment;
+  expect(serve::speculation_from_environment().defer_draft, "DRAFT_DEFER defaults on");
+  setenv("MIRAGE_V41_DRAFT_DEFER", "0", 1);
+  expect(!serve::speculation_from_environment().defer_draft, "DRAFT_DEFER=0 turns it off");
+  setenv("MIRAGE_V41_DRAFT_DEFER", "1", 1);
+  expect(serve::speculation_from_environment().defer_draft, "DRAFT_DEFER=1 keeps it on");
+  for (const char* bad : {"2", "x", "-1"}) {
+    setenv("MIRAGE_V41_DRAFT_DEFER", bad, 1);
+    bool rejected = false;
+    try { static_cast<void>(serve::speculation_from_environment()); } catch (const std::runtime_error&) { rejected = true; }
+    expect(rejected, "a malformed DRAFT_DEFER fails closed");
+  }
+}
 // M14: MIRAGE_V41_FOLLOWER_AHEAD (0/1, default 0) -> ReplicaHooks::draft_ahead
 // through configure_speculation; needs the DSpark drafter (its hooks).
 void follower_ahead_cases() {
@@ -627,6 +642,7 @@ int main() {
     resident_hello_cases();
     environment_cases();
     drafter_environment_cases();
+    draft_defer_cases();
     follower_ahead_cases();
     coupled_cases();
     failed_verify_cases();
