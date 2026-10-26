@@ -192,6 +192,20 @@ verify with one 4-row bank and one extended bank cannot exceed the max because e
 at `max_verify_rows / banks` first (at JOINT_VERIFY=2: 8 rows per bank, k <= 7 per bank), and the
 serve re-checks the total.
 
+## Branch state and merge recipe
+
+`perf/d2-span16`: `bd7ceff` = classes A + C (the flip, static_asserts, the rows test at
+w = 9..16), `17a5f29` = a class-B MIRROR with the shared names/values above (DROP AT MERGE:
+V4b's `perf/d2-protocol` is authoritative), `8d04449` = the T(k) probe switch + the bridge
+clamp (independent of B). Atomic merge = `bd7ceff` + cherry-pick `8d04449` + V4b's B commit(s);
+history is never rewritten, so the mirror commit is skipped, not rebased away.
+
+The probe: `MIRAGE_V41_DSPARK_PAD_ROWS=<k>` (0..15, 0 = off, needs `MIRAGE_V41_DSPARK_SUFFIX=1|2`)
+pads every want-draft reply to exactly k drafts with the drawn token on every rank, so the
+followers' draft check holds and the exact verify rejects the padding; with
+`MIRAGE_V41_DSPARK_FIXED_K=<k>` the serve's `T_ms[k]` is the step time at k + 1 rows. The start
+log prints `pad_rows=<k> (T(k) PROBE, not production)`.
+
 ## Rollout order
 
 1. This branch: design + the shared-split parser generalisation (host C++, behaviour unchanged at
