@@ -2133,7 +2133,10 @@ class SessionReplica final {
     // from the word awaits its frames the state is ahead of the bank; in both
     // cases the inventory settles with the last of those frames, and the
     // bank's last drawn token is the held COMMIT's (set when it decoded).
-    if (go_ || !held_.empty()) return;
+    // Raw held frames transition at replay, so they leave the bank in step:
+    // only an ahead-decoded entry (always the first held) or a go run's due
+    // frames put the bank and the state apart.
+    if (go_ || (!held_.empty() && held_.front().decoded)) return;
     validate_inventory();
     bank_->states[bank_->active].last_drawn_token = last_token_;
     if (command_pending_) {
