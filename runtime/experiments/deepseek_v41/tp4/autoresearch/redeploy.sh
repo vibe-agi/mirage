@@ -10,7 +10,7 @@
 # The stages (packages/activations) are untouched: only the serve binary, target.json and tp4-ring.env change.
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd); TP4=$HERE/..; ROOT=$(cd "$TP4/../../../.." && pwd)
-CONF=${CONF:-/tmp/claude-1000/-workspace-github-vibe-agi-mirage/1ada8361-3b50-4624-a1d5-9695a3368302/scratchpad/tp4.conf}
+CONF=${CONF:-/workspace/github/vibe-agi/mirage/.superpowers/tp4/tp4.conf}  # durable; the scratchpad copy was lost on a devcontainer restart
 REL=/home/null/mirage-tp4/tp4-20261022-v1
 BC=null@spark-bc70
 SRC=/home/null/tp4-agents/main/src
