@@ -1590,6 +1590,14 @@ class SessionReplica final {
     if (drafts && drafts->anchor + 1 == at && drafts->token == token && drafts->count != 0)
       rows = std::min({cap, static_cast<std::size_t>(states_.capacity(slot) - at), drafts->count + 1});
     rows = std::min<std::size_t>(rows, states_.next_boundary(at, at + rows) - at);
+    // D2: a joint verify is concurrent by definition, so DSPARK_CONCURRENT_K caps
+    // every bank as it caps an interleaved single verify (dspark_inputs). Before
+    // D2 the per-bank cap max_verify_rows / banks (4 at two banks) hid that this
+    // path never applied it; at 16 rows it is 8 per bank.
+    if (const auto ck = schedule_->config().concurrent_k; ck + 1 < rows) {
+      rows = ck + 1;
+      ++concurrent_caps_;
+    }
     const auto k = rows < 2 ? 0
                             : schedule_->choose({drafts->drafts.data(), drafts->count},
                                                 {drafts->confidence.data(), drafts->count}, rows - 1);

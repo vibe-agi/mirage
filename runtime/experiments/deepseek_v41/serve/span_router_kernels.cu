@@ -1,4 +1,5 @@
 // V3: the verify span's Router (route_device) at w <= 8 rows as a few-row twin
+// (D2: up to 16 rows as launches of <= 8 rows, bits unchanged)
 // of the decode Router's logits GEMV. The decode runs cuBLAS gemvx (BF16 W
 // [384][5120], BF16 x, FP32 out, n = 1) and the span ran its M-row twin
 // mirage_v41_prefill_router_rows (deepseek_v4_ffn/src/prefill_gemvx.cu: a tile
@@ -79,12 +80,13 @@ cudaError_t launch_logits(const void* x, const void* w, float* logits, cudaStrea
   return cudaGetLastError();
 }
 
-}  // namespace
+// D2: spans of up to kMaxRows = 16 rows run as launches of <= kChunkRows = 8 rows
+// (row r's chain reads only x[r] and W, in the same lanes and order whatever the
+// launch's row count, so every row's logits keep their bits).
+constexpr int kChunkRows = 8;
+constexpr int kMaxRows = 16;  // = the serve's max_span_rows (prefill_bindings.cpp checks it at start)
 
-// The logits alone (tests): FP32 [rows][384].
-extern "C" cudaError_t mirage_v41_span_router_logits(const void* x, const void* weight, int rows, float* logits,
-                                                     cudaStream_t stream) {
-  if (x == nullptr || weight == nullptr || logits == nullptr || rows < 1 || rows > 8) return cudaErrorInvalidValue;
+cudaError_t launch_chunk(const void* x, const void* weight, int rows, float* logits, cudaStream_t stream) {
   switch (rows) {
     case 1: return launch_logits<1>(x, weight, logits, stream);
     case 2: return launch_logits<2>(x, weight, logits, stream);
@@ -97,13 +99,33 @@ extern "C" cudaError_t mirage_v41_span_router_logits(const void* x, const void* 
   }
 }
 
+}  // namespace
+
+// The largest span the twin takes (the serve fails at start if it is below max_span_rows).
+extern "C" int mirage_v41_span_router_max_rows() { return kMaxRows; }
+
+// The logits alone (tests): FP32 [rows][384].
+extern "C" cudaError_t mirage_v41_span_router_logits(const void* x, const void* weight, int rows, float* logits,
+                                                     cudaStream_t stream) {
+  if (x == nullptr || weight == nullptr || logits == nullptr || rows < 1 || rows > kMaxRows)
+    return cudaErrorInvalidValue;
+  for (int first = 0; first < rows; first += kChunkRows) {
+    const int count = rows - first < kChunkRows ? rows - first : kChunkRows;
+    const cudaError_t status =
+        launch_chunk(static_cast<const __nv_bfloat16*>(x) + static_cast<std::size_t>(first) * kHidden, weight, count,
+                     logits + static_cast<std::size_t>(first) * kExperts, stream);
+    if (status != cudaSuccess) return status;
+  }
+  return cudaSuccess;
+}
+
 // Logits FP32 [rows][384] (row stride 384, as mirage_v41_prefill_router_rows),
 // then the top-6 selection into route_ids / route_weights [rows][6].
 extern "C" cudaError_t mirage_v41_span_router_rows(const void* x, const void* weight, const float* bias, int rows,
                                                    float* logits, std::int32_t* route_ids, float* route_weights,
                                                    cudaStream_t stream) {
   if (x == nullptr || weight == nullptr || bias == nullptr || logits == nullptr || route_ids == nullptr ||
-      route_weights == nullptr || rows < 1 || rows > 8 || reinterpret_cast<std::uintptr_t>(x) % 2 != 0 ||
+      route_weights == nullptr || rows < 1 || rows > kMaxRows || reinterpret_cast<std::uintptr_t>(x) % 2 != 0 ||
       reinterpret_cast<std::uintptr_t>(weight) % 2 != 0)
     return cudaErrorInvalidValue;
   if (const cudaError_t status = mirage_v41_span_router_logits(x, weight, rows, logits, stream); status != cudaSuccess)

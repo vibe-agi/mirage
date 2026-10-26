@@ -18,7 +18,8 @@ extern "C" cudaError_t mirage_v41_bindings_r4_single_bf16(void* data, long long 
 // mirage_v41_prefill_router_rows (the gemvx twin of the decode's cuBLAS order
 // + the top-6 kernel), byte for byte: logits alone (vs mirage_v41_router_gemvx_fast
 // at Tx 32) and the whole Router (scores in the logits slots, ids, weights), at
-// w = 1..8 on random, wide-range and signed-zero inputs; plus both times.
+// w = 1..16 on random, wide-range and signed-zero inputs (D2: 9..16 run as
+// 8-row launches); plus both times. And the joint head's finite check at 16 rows.
 extern "C" cudaError_t mirage_v41_span_router_logits(const void* x, const void* weight, int rows, float* logits,
                                                      cudaStream_t stream);
 extern "C" cudaError_t mirage_v41_span_router_rows(const void* x, const void* weight, const float* bias, int rows,
@@ -27,6 +28,10 @@ extern "C" cudaError_t mirage_v41_span_router_rows(const void* x, const void* we
 extern "C" cudaError_t mirage_v41_prefill_router_rows(const void* x, const void* weight, const float* bias, int rows,
                                                       float* logits, std::int32_t* route_ids, float* route_weights,
                                                       cudaStream_t stream);
+extern "C" cudaError_t mirage_v41_bindings_finite_head(const float* logits, int rows, int columns, int stride,
+                                                       unsigned* valid_rows, cudaStream_t stream);
+extern "C" int mirage_v41_span_router_max_rows();
+extern "C" int mirage_v41_bindings_finite_head_max_rows();
 extern "C" cudaError_t mirage_v41_router_gemvx_fast(const void* x, int ldx, const void* w, int ldw, void* y, int ldy,
                                                     int rows, int outputs, int k, int tx, int bf16_out,
                                                     cudaStream_t stream);
@@ -58,7 +63,7 @@ void fill(std::mt19937& rng, int mode, std::vector<std::uint16_t>& w, std::vecto
 }
 
 int router_test() {
-  constexpr int hidden = 5120, experts = 384, max_rows = 8;
+  constexpr int hidden = 5120, experts = 384, max_rows = 16;
   std::vector<std::uint16_t> w(static_cast<std::size_t>(experts) * hidden), x(static_cast<std::size_t>(max_rows) * hidden);
   std::vector<float> bias(experts);
   void *dw{}, *dx{}, *dbias{}, *la{}, *lb{}, *ia{}, *ib{}, *wa{}, *wb{};
@@ -146,6 +151,38 @@ int router_test() {
   return differ == 0 ? 0 : 1;
 }
 
+// D2: every row 0..15 checked: a non-finite value in any row clears the word,
+// all-finite rows keep it; 17 rows are refused.
+int finite_head_test() {
+  constexpr int rows = 16, columns = 1000, stride = 1001;
+  std::vector<float> host(static_cast<std::size_t>(rows) * stride, 1.0F);
+  float* d{};
+  unsigned* word{};
+  if (cudaMalloc(&d, host.size() * 4) != cudaSuccess || cudaMalloc(&word, 4) != cudaSuccess) return 2;
+  int failures = 0;
+  for (int bad = -1; bad < rows; ++bad) {
+    auto values = host;
+    if (bad >= 0) values[static_cast<std::size_t>(bad) * stride + 999] = NAN;
+    const unsigned start = 7;
+    unsigned got = 0;
+    if (cudaMemcpy(d, values.data(), values.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(word, &start, 4, cudaMemcpyHostToDevice) != cudaSuccess ||
+        mirage_v41_bindings_finite_head(d, rows, columns, stride, word, nullptr) != cudaSuccess ||
+        cudaMemcpy(&got, word, 4, cudaMemcpyDeviceToHost) != cudaSuccess)
+      return 2;
+    if (got != (bad < 0 ? start : 0U)) {
+      std::printf("prefill_bindings_kernels_test: finite head row %d: word %u\n", bad, got);
+      ++failures;
+    }
+  }
+  if (mirage_v41_bindings_finite_head(d, rows + 1, columns, stride, word, nullptr) != cudaErrorInvalidValue) ++failures;
+  if (mirage_v41_span_router_max_rows() < rows || mirage_v41_bindings_finite_head_max_rows() < rows) ++failures;
+  cudaFree(d);
+  cudaFree(word);
+  std::printf("prefill_bindings_kernels_test: finite head 16 rows: %s\n", failures == 0 ? "PASS" : "FAIL");
+  return failures == 0 ? 0 : 1;
+}
+
 }  // namespace
 
 int main() {
@@ -174,5 +211,7 @@ int main() {
   std::printf("prefill_bindings_kernels_test: r4_single_bf16 %lld / %lld differ: %s\n", differ, n,
               differ == 0 ? "PASS" : "FAIL");
   const int router = router_test();
-  return differ == 0 && router == 0 ? 0 : (router == 2 ? 2 : 1);
+  const int finite = finite_head_test();
+  if (router == 2 || finite == 2) return 2;
+  return differ == 0 && router == 0 && finite == 0 ? 0 : 1;
 }

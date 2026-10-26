@@ -68,6 +68,10 @@ extern "C" cudaError_t mirage_v41_bindings_r4_single_bf16(void* data, long long 
 extern "C" cudaError_t mirage_v41_span_router_rows(const void* x, const void* weight, const float* bias, int rows,
                                                    float* logits, std::int32_t* route_ids, float* route_weights,
                                                    cudaStream_t stream);
+// D2: the row capacities of the span kernels whose callers have no fallback
+// (a refusal there fails the verify): checked against max_span_rows at start.
+extern "C" int mirage_v41_span_router_max_rows();
+extern "C" int mirage_v41_bindings_finite_head_max_rows();
 
 namespace mirage::experiments::deepseek_v41::serve {
 
@@ -2547,7 +2551,14 @@ struct PrefillSession::Impl final {
 
 PrefillSession::PrefillSession(const PrefillGateInputs& inputs, model::ModelSession& session,
                                v4st::SessionStates& states)
-    : impl_(std::make_unique<Impl>(inputs, session, states)) {}
+    : impl_([&] {
+        // D2: fail at start, not at the first wide verify, when a span kernel
+        // without a fallback takes fewer rows than a verify span can carry.
+        check(mirage_v41_span_router_max_rows() >= static_cast<int>(max_span_rows) &&
+                  mirage_v41_bindings_finite_head_max_rows() >= static_cast<int>(max_span_rows),
+              "a span kernel takes fewer rows than max_span_rows (span Router twin / finite head)");
+        return std::make_unique<Impl>(inputs, session, states);
+      }()) {}
 
 PrefillSession::~PrefillSession() = default;
 

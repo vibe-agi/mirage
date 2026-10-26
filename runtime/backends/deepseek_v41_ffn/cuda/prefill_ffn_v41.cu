@@ -305,6 +305,7 @@ constexpr int kHostStatus = kMaxOwned;
 constexpr int kHostFlag = kMaxOwned + 1;
 constexpr int kHostRoutes = 512;
 constexpr int kSpanRows = MIRAGE_V41_PREFILL_SPAN_ROWS;
+constexpr int kNvfp4SpanMaxRows = 8;  // nvfp4_colsplit_span_* tokens bound (nvfp4_projection.cu)
 constexpr int kHostWords = kHostRoutes + kSpanRows * kTopK;
 static_assert(kHostRoutes > kHostFlag);
 
@@ -2586,6 +2587,9 @@ bool colsplit_span_m1_enabled(const MirageV41PrefillFfn* f) {
   if (!f->colsplit || f->backend != V41ExpertBackend::nvfp4_v1 || !f->small_enabled ||
       f->rows <= 0 || f->rows > kSpanRows)
     return false;
+  // D2: kSpanRows is 16, the nvfp4 span kernels (nvfp4_projection.cu) take <= 8
+  // tokens: wider spans run the normal waves.
+  if (f->rows > kNvfp4SpanMaxRows) return false;
   if (f->rows >= 2 && f->rows <= 4) return false;
   // Small rings may not fit span scratch in the aliased wave buffers. Use
   // the normal wave path before any span work is queued in that case.

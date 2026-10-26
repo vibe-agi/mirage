@@ -66,9 +66,13 @@ __global__ void finite_head_rows(const float* logits, int rows, int columns, int
 }
 // Joint-only validation over this rank's vocab slice (columns = vocab / world);
 // valid_rows is the rank's metadata word in the span head's gather staging.
+// D2: up to 16 rows (a joint verify of two 8-row banks); the kernel is per row.
+constexpr int kFiniteHeadMaxRows = 16;
+extern "C" int mirage_v41_bindings_finite_head_max_rows() { return kFiniteHeadMaxRows; }
 extern "C" cudaError_t mirage_v41_bindings_finite_head(const float* logits,int rows,int columns,int stride,
                                                         unsigned* valid_rows,cudaStream_t stream) {
-  if(!logits || !valid_rows || rows<1 || rows>8 || columns<1 || stride<columns) return cudaErrorInvalidValue;
+  if(!logits || !valid_rows || rows<1 || rows>kFiniteHeadMaxRows || columns<1 || stride<columns)
+    return cudaErrorInvalidValue;
   finite_head_rows<<<dim3(32,static_cast<unsigned>(rows)),256,0,stream>>>(logits,rows,columns,stride,valid_rows);
   return cudaGetLastError();
 }

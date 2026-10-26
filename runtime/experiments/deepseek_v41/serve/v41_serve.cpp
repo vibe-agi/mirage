@@ -3145,6 +3145,22 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
     if (resident_gate) {
       require(resident && resident_port->count()>=2, "resident gate requires at least two states");
       prefill::run_resident_gate(replica, vocab, guard, std::cerr);
+      // D2 span gate (MIRAGE_V41_DSPARK_PAD_ROWS=15 + MIRAGE_V41_DSPARK_FIXED_K=15 with
+      // JOINT_VERIFY=2): the resident gate's isolated and alternating generations
+      // then run every single verify at 16 rows and every joint verify at two
+      // 8-row banks through the real bindings; the gate above proved identity
+      // (alternating == isolated, cancel/fork/rollback), this proves the wide
+      // paths actually ran (a gate that never reached them proves nothing).
+      if (suffix && suffix->config().pad_rows != 0) {
+        const auto pad = suffix->config().pad_rows;
+        const auto hist = replica.dspark_k_histogram();
+        const auto joint = replica.joint_verifies();
+        std::cerr << "v41_span_gate pad_rows=" << pad << " single_verifies_at_pad=" << hist.at(pad)
+                  << " joint_verifies=" << joint << " joint_banks_configured=" << joint_verify_banks << std::endl;
+        require(hist.at(pad) > 0, "D2 span gate: no single verify ran at pad_rows + 1 rows");
+        require(joint_verify_banks < 2 || joint > 0, "D2 span gate: no joint verify ran (two banks x 8 rows)");
+        std::cerr << "v41_span_gate_result=PASS" << std::endl;
+      }
       if (const auto followers = replica.peer_memory())
         std::cerr << "v41_resident_gate_health followers=" << (link ? link->followers() : 0)
                   << " min_follower_mem_available=" << followers->available << " refuse=" << followers->refuse
