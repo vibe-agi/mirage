@@ -4,6 +4,7 @@
 // (src/plugin.cpp launch_resident, tokens == 1).
 #include "prefill_common_v41.cuh"
 #include "prefill_internal_v41.hpp"
+#include "mirage/backends/deepseek_v41_ffn/decode_twins_v41.h"
 
 #include "deepseek_v41_ffn_csa2.hpp"
 #include "deepseek_v41_ffn_glue.hpp"
@@ -56,6 +57,32 @@ cudaError_t act_quant(CUfunction function, const void* input, void* output, void
                         1, 2048, reinterpret_cast<CUstream>(stream), arguments.data(), nullptr) == CUDA_SUCCESS
              ? cudaSuccess
              : cudaErrorLaunchFailure;
+}
+
+// A1c: span rows (<= span_twin_rows()) of the quant_hidden / quant_q_lora /
+// quant_kv_inplace cubins on the decode's act_quant twins
+// (decode_twins_v41.cu: bit-identical to these cubins, gated in
+// v41_decode_twins_test). The twins are programmatic launches that release
+// their dependents at entry, so the next FP8 GEMV issues its weights early.
+// MIRAGE_V41_SPAN_ACT_QUANT_TWIN=0: the cubins.
+bool span_act_quant_twin_enabled() {
+  static const bool enabled = [] {
+    const char* value = std::getenv("MIRAGE_V41_SPAN_ACT_QUANT_TWIN");
+    return value == nullptr || value[0] != '0';
+  }();
+  return enabled;
+}
+cudaError_t act_quant_span(const MirageV41Prefill& k, CUfunction function, const void* input, void* output,
+                           void* scale, int groups, int rows, cudaStream_t stream) {
+  if (rows > 0 && rows <= span_twin_rows() && span_act_quant_twin_enabled()) {
+    cudaError_t status = cudaErrorInvalidValue;
+    if (function == k.act_kv_inplace && input == output)
+      status = mirage_v41_act_quant_inplace(output, scale, rows, groups * 32, stream);
+    else if (function == k.act_hidden || function == k.act_q_lora)
+      status = mirage_v41_act_quant(input, output, scale, rows, groups * 32, stream);
+    if (status != cudaErrorInvalidValue) return status;
+  }
+  return act_quant(function, input, output, scale, groups, rows, stream);
 }
 
 cudaError_t fp8_gemm(CUfunction function, const void* a, const void* b, void* c, const void* a_scale,
@@ -776,8 +803,9 @@ cudaError_t mirage_v41_prefill_attention(const MirageV41Prefill* prefill, const 
     V5_TRY(hc_pre_norm(k, hc, a->pre, a->attn_norm, x, M, stream));
   }
   // (3) act_quant of the rows with window KV or queries (quant_hidden).
-  V5_TRY(act_quant(k.act_hidden, x + static_cast<std::size_t>(P) * 5120, x_fp8 + static_cast<std::size_t>(P) * 5120,
-                   x_scale + static_cast<std::size_t>(P) * 160, 160, M - P, stream));
+  V5_TRY(act_quant_span(k, k.act_hidden, x + static_cast<std::size_t>(P) * 5120,
+                        x_fp8 + static_cast<std::size_t>(P) * 5120, x_scale + static_cast<std::size_t>(P) * 160, 160,
+                        M - P, stream));
   mark_stage("act_quant_x", stream);
   // (4) Window KV of rows [P, M): kv GEMM (twin of the kv cubin), kv_norm, RoPE, quant_kv_inplace;
   //     the ring's previous rows first (the queries' window reaches back).
@@ -791,7 +819,7 @@ cudaError_t mirage_v41_prefill_attention(const MirageV41Prefill* prefill, const 
   mark_stage("window_kv.gemm", stream);
   V5_TRY(rmsnorm(k, window_rows, a->kv_norm, window_rows, 512, M - P, stream));
   V5_TRY(rope_rows(window_rows, 512, 0, window_rows, 512, 0, 1, rope, p0 + P, 1, M - P, false, stream));
-  V5_TRY(act_quant(k.act_kv_inplace, window_rows, window_rows, kv_scale, 16, M - P, stream));
+  V5_TRY(act_quant_span(k, k.act_kv_inplace, window_rows, window_rows, kv_scale, 16, M - P, stream));
   mark_stage("window_kv", stream);
   // (5) Compressor + index keys of every span row (KV sources).
   if (kind.kv_source) {
@@ -824,7 +852,7 @@ cudaError_t mirage_v41_prefill_attention(const MirageV41Prefill* prefill, const 
                          a->wq_a, a->wq_a_scale, q_a, 1280, 1280, 0, F, 1280, 5120, gemm_scratch, stream));
     mark_stage("q.q_a", stream);
     V5_TRY(rmsnorm(k, q_a, a->q_norm, q_a, 1280, F, stream));
-    V5_TRY(act_quant(k.act_q_lora, q_a, q_fp8, q_scale, 40, F, stream));
+    V5_TRY(act_quant_span(k, k.act_q_lora, q_a, q_fp8, q_scale, 40, F, stream));
     mark_stage("q.norm_quant", stream);
     // WQ-B straight into the chunk-major layout of the sparse attention
     // ([chunks][F][16 heads][512]), then the query RoPE in place.
@@ -1090,7 +1118,7 @@ cudaError_t mirage_v41_prefill_attention_banks(const MirageV41Prefill* prefill, 
   }
   mark_stage("mhc_attn", stream);
   // (3) act_quant of every row.
-  J2_TRY(act_quant(k.act_hidden, x, x_fp8, x_scale, 160, M, stream));
+  J2_TRY(act_quant_span(k, k.act_hidden, x, x_fp8, x_scale, 160, M, stream));
   // (4) Window KV of every row (wkv read once) into the staging rows, kv_norm,
   //     RoPE at each bank's positions, quant_kv_inplace; then each bank's
   //     combined window = its ring, then its rows.
@@ -1098,7 +1126,7 @@ cudaError_t mirage_v41_prefill_attention_banks(const MirageV41Prefill* prefill, 
                        stream));
   J2_TRY(rmsnorm(k, staged, shared->kv_norm, staged, 512, M, stream));
   J2_TRY(rope_banks(staged, 512, 0, 1, rope, rows, M, false, stream));
-  J2_TRY(act_quant(k.act_kv_inplace, staged, staged, kv_scale, 16, M, stream));
+  J2_TRY(act_quant_span(k, k.act_kv_inplace, staged, staged, kv_scale, 16, M, stream));
   {
     BankRings rings{};
     for (int b = 0; b < count; ++b) rings.ring[b] = static_cast<const uint4*>(banks[b].window);
@@ -1145,7 +1173,7 @@ cudaError_t mirage_v41_prefill_attention_banks(const MirageV41Prefill* prefill, 
   J2_TRY(fp8_gemm_rows(x_fp8, x_scale, shared->wq_a, shared->wq_a_scale, q_a, 1280, 1280, 0, M, 1280, 5120, gemm_scratch,
                        stream));
   J2_TRY(rmsnorm(k, q_a, shared->q_norm, q_a, 1280, M, stream));
-  J2_TRY(act_quant(k.act_q_lora, q_a, q_fp8, q_scale, 40, M, stream));
+  J2_TRY(act_quant_span(k, k.act_q_lora, q_a, q_fp8, q_scale, 40, M, stream));
   J2_TRY(fp8_gemm_rows(q_fp8, q_scale, shared->wq_b, shared->wq_b_scale, qc, 8192, 8192, static_cast<long long>(M) * 8192,
                        M, heads * 512, 1280, gemm_scratch, stream));
   J2_TRY(rope_banks(qc, 8192, static_cast<long long>(M) * 8192, heads, rope, rows, M, false, stream));
