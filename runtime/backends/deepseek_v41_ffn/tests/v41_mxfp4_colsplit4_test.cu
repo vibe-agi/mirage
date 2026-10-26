@@ -1027,15 +1027,15 @@ void compare_rows(const Expected& e, const float* partial, const std::uint16_t* 
 }
 
 // Per rank: the Window table of `experts` entries (unused experts point at a
-// used block: never routed), a status word and the buffers of 8 rows.
+// used block: never routed), a status word and the buffers of max_rows rows.
 struct RankState {
   int rank;
   Device table, status, ids, weights, workspace, partial, shared, one_token_workspace;
   cudaStream_t stream{};
   RankState(const Fixture& f, int r, unsigned experts)
-      : rank(r), table(experts * sizeof(void*)), status(4), ids(8 * 6 * 4), weights(8 * 6 * 4),
-        workspace(mx::rows_workspace_bytes(8, 6)), partial(8 * kHidden * 4), shared(8 * kHidden * 2),
-        one_token_workspace(kTokenWorkspace) {
+      : rank(r), table(experts * sizeof(void*)), status(4), ids(mx::max_rows * 6 * 4), weights(mx::max_rows * 6 * 4),
+        workspace(mx::rows_workspace_bytes(mx::max_rows, 6)), partial(mx::max_rows * kHidden * 4),
+        shared(mx::max_rows * kHidden * 2), one_token_workspace(kTokenWorkspace) {
     std::vector<const void*> host(experts);
     const auto used = used_experts();
     for (unsigned e = 0; e < experts; ++e) host[e] = f.part_block(r, f.index.count(e) != 0 ? e : used[0]);
@@ -1045,8 +1045,8 @@ struct RankState {
   ~RankState() { cudaStreamDestroy(stream); }
   void load(const std::vector<std::int32_t>& id_values, const std::vector<float>& weight_values) {
     check(cudaMemset(status.data, 0, 4), "status");
-    check(cudaMemset(partial.data, 0x5a, 8 * kHidden * 4), "partial");
-    check(cudaMemset(shared.data, 0x5a, 8 * kHidden * 2), "shared");
+    check(cudaMemset(partial.data, 0x5a, mx::max_rows * kHidden * 4), "partial");
+    check(cudaMemset(shared.data, 0x5a, mx::max_rows * kHidden * 2), "shared");
     check(cudaMemcpy(ids.data, id_values.data(), id_values.size() * 4, cudaMemcpyHostToDevice), "ids");
     check(cudaMemcpy(weights.data, weight_values.data(), weight_values.size() * 4, cudaMemcpyHostToDevice), "weights");
   }
@@ -1062,7 +1062,7 @@ void test_rows(const Fixture& f, Reference& ref) {
   Inputs in;
   in.set(Inputs::random_x);
   const std::vector<float> all_weights = [] {
-    std::vector<float> w(8 * 6);
+    std::vector<float> w(mx::max_rows * 6);
     for (std::size_t i = 0; i < w.size(); ++i) w[i] = 0.05F + 0.35F * static_cast<float>((i * 7919) % 101) / 100.0F;
     return w;
   }();

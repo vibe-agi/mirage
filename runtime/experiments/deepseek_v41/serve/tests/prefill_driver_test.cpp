@@ -1652,7 +1652,7 @@ void test_spans(World& world, std::span<const std::size_t> widths) {
       std::uint64_t hash{};
       greedy(logits, &hash);
       logits_want[rank] = hash;
-      // Spans of <= 8 rows.
+      // Spans of <= max_span_rows rows (16 since D2).
       model.state = start;
       sv::SpanResult last{};
       std::size_t rows = 0;
@@ -1661,10 +1661,13 @@ void test_spans(World& world, std::span<const std::size_t> widths) {
         last = driver.run_span({p, rows, false},
                                std::span<const std::int64_t>(all).subspan(static_cast<std::size_t>(p), rows));
         check(last.valid_rows == rows && last.usable_rows == rows && model.store.live_sets() == 0, "span rows");
-        // M6: every span row's main_hidden equals the stepwise step's.
+        // M6: every span row's main_hidden equals the stepwise step's. run_span
+        // exports all w rows (only the run path bounds its tail by W; in V4.1
+        // W = main_hidden_rows = 128 >= max_span_rows), so the reference keeps
+        // every span row whatever the toy shape's window is.
         check(last.main_hidden.rows == rows && last.main_hidden.first_position == p &&
                   exported_main_hidden(last.main_hidden) ==
-                      tail_main_hidden(stepwise_main, p + rows, rows, shape.window),
+                      tail_main_hidden(stepwise_main, p + rows, rows, sv::main_hidden_rows),
               "span main_hidden differs from stepwise");
       }
       got[rank] = digest(model.state);

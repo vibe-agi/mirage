@@ -758,10 +758,13 @@ constexpr bool rows_layout_sound() noexcept {
 }
 static_assert(rows_layout_sound());
 
-// One CTA (64 threads): every row's route in (expert id, ordinal) order, its
-// group ends and ordinals; then the union of the rows' ids (ascending) with
+// One CTA of kPrepareThreads (one thread per (row, slot) pair, >= kMaxEntries;
+// 64 at 8 rows, 96 at 16: D2): every row's route in (expert id, ordinal) order,
+// its group ends and ordinals; then the union of the rows' ids (ascending) with
 // each expert's row mask and per-row slot. Any id outside [0, expert_count)
 // or repeated within a row empties the plan and sets status bit 1.
+constexpr unsigned kPrepareThreads = (kMaxEntries + 31) / 32 * 32;
+static_assert(kPrepareThreads >= kMaxEntries && kPrepareThreads >= max_rows && kPrepareThreads <= 1024);
 __global__ void rows_prepare(const std::int32_t* ids, const void* const* table, unsigned* status, unsigned rows,
                              unsigned k, unsigned expert_count, RowPlan* plan) {
   __shared__ int sorted[kMaxEntries];
@@ -1275,7 +1278,8 @@ cudaError_t rows_up(const __nv_bfloat16* hidden, const float* route_weights, uns
   const auto width = static_cast<int>(n::up_rows(4, rank));
   cudaError_t status = mirage_v41_act_quant(hidden, base + l.x, base + l.xs, static_cast<int>(rows), 5120, stream);
   if (status != cudaSuccess) return status;
-  rows_prepare<<<1, 64, 0, stream>>>(route.ids, route.blocks, route.status, rows, k, route.expert_count, plan);
+  rows_prepare<<<1, kPrepareThreads, 0, stream>>>(route.ids, route.blocks, route.status, rows, k, route.expert_count,
+                                                   plan);
   if ((status = cudaGetLastError()) != cudaSuccess) return status;
   rows_images<5120><<<dim3(5, rows), 256, 0, stream>>>(base + l.x, base + l.xs, base + l.x_images, rows, k, false);
   if ((status = cudaGetLastError()) != cudaSuccess) return status;
