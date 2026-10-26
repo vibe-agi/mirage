@@ -43,8 +43,9 @@ runs, with the same inputs, in the same collective order.
 
 ### Wire and negotiation
 
-* Bank feature bit `go_word = 512` (resident_protocol.hpp), requires `dspark` and
-  `draft_ahead`; advertised iff the rank has the word hooks and
+* Bank feature bit `go_word = 512` (resident_protocol.hpp; the feature masks of
+  `validate_version` grow to 1015 / 1023), requires `dspark` and `draft_ahead`;
+  advertised iff the rank has the word hooks and
   `MIRAGE_V41_GO_WORD=1`; the hello must agree (a rank without it fails the hello on
   both sides, as draft_ahead does). Frames are unchanged; the word is a side channel
   that every frame still validates.
@@ -70,17 +71,26 @@ runs, with the same inputs, in the same collective order.
   `word_armed_ = {slot, sampling words}`.
 * The COMMIT of that verify (`resolve`) records `word_kept_ok_ = (kept == early.rows)`,
   i.e. no redraft: the followers' drafts are the early step's.
-* Decide at `transmit()` of the first frame after that COMMIT that is not HEALTH:
-  `go(k)` iff the frame is a VERIFY with session_draft, on the same slot (no SELECT in
-  between: a SELECT is itself a frame and decides no-go), `word_kept_ok_`, the same
-  sampling words as the armed verify, and its inputs are `[t_{bound-1}, d_1 .. d_k]` of
-  the early drafts (true by construction of `dspark_inputs`; checked anyway). Else
-  `no-go` (0). `word_begin(word)` runs before the frame is sent; exactly one word per
-  armed cycle, disarmed after. CLOSE, RUN, TRUNCATE, RESET, FORK, MODEL, JOINT_VERIFY, a
-  lookup VERIFY, a VERIFY of another slot: no-go.
+* Decide in `transmit()`: the armed verify's own COMMIT decides `no-go` when it carries
+  session_redraft (kept < bound: the redraft's drafter collectives follow that COMMIT on
+  rank 0 at once, so the word must precede the frame); a plain COMMIT of the armed verify
+  and HEALTH do not decide. Otherwise the first frame after that COMMIT decides: `go(k)`
+  iff it is a VERIFY with session_draft, on the same slot (a SELECT is itself a frame and
+  decides no-go), `word_kept_ok_`, the same sampling words as the armed verify, and its
+  inputs are `[t_{bound-1}, d_1 .. d_k]` of the early drafts (true by construction of
+  `dspark_inputs`; checked anyway). Else `no-go`: CLOSE, RUN, CHECKPOINT (the follower
+  must take it before the span, and the frame may lose the race with the word), TRUNCATE,
+  RESET, FORK, MODEL, JOINT_VERIFY, a lookup VERIFY, a VERIFY of another slot.
+  `word_begin(word)` runs before the frame is sent; exactly one word per armed cycle,
+  disarmed after.
+* Word payload: `(bank sequence after the armed VERIFY's transition) << 8 | k`, k = 0
+  no-go. Every rank knows that sequence; a follower requires it equals its armed cycle's,
+  so a word can never be consumed for another cycle.
 * Collective order on rank 0: span_n, (deferred) early draft step, [HEALTH frames: no
-  collective], word, span_{n+1} or the redraft's drafter collectives. The followers
-  issue the same sequence (below), so the communicator sees one order on every rank.
+  collective], word, then span_{n+1} or the redraft's drafter collectives. The followers
+  issue the same sequence (below). Invariant, checked on every rank in `draft_rows()`:
+  no drafter collective while a word is armed and undecided (fail closed); the redraft
+  is the only path that could violate it, the check catches any other.
 * HEALTH never decides and never waits for anything new: it is answered by the
   followers while they wait for the word (the position is the provisional end on both
   sides, as today).
@@ -90,11 +100,23 @@ runs, with the same inputs, in the same collective order.
 After handling a DSpark VERIFY on a go_word bank and its early draft step, the follower
 enters `await_word()` instead of `receive()`:
 
-1. `word_begin(0)`; then loop: `word_ready()` -> word; `link.pending(poll)` -> a frame.
-   HEALTH is answered at once; any other frame is held (at most COMMIT_n and the
-   deciding frame can precede the word on the wire). Poll cadence: tight for the first
-   ~8 ms (the expected window: rank 0's draft step 5.6 ms + turnaround), then 1 ms
-   sleeps (idle sessions cost ~1 kHz wakeups on an otherwise idle host).
+1. Loop: `link.pending(poll)` -> a frame; `word_ready()` -> the word. Frames are
+   decoded and transitioned in order as they arrive (the envelope's sequence demands
+   it); HEALTH is answered at once; COMMIT_n, a CHECKPOINT and the deciding frame (at
+   most three) are held with their model work deferred. `word_begin(0)` is enqueued
+   when the first held frame arrives: COMMIT_n always precedes the word on the wire, and
+   a follower's enqueued broadcast spins a kernel on its span stream until rank 0 issues
+   the word, so enqueuing at COMMIT_n bounds that spin to one cycle (not the minutes
+   between requests). Poll cadence: tight for the first ~8 ms after COMMIT_n (rank 0's
+   turnaround), then 1 ms sleeps.
+   Bank bookkeeping while frames are held: `bank_ = transition(...)` per frame as today;
+   after COMMIT_n's transition set `bank_->states[active].last_drawn_token` to the
+   frame's last kept token (what `complete_bank()` would set after the handler), so
+   VERIFY_{n+1}'s greedy check decodes; `validate_inventory()` is suspended from the go
+   run until VERIFY_{n+1}'s frame is processed, where the physical and the bank
+   positions agree again and it is required to pass. The two frames' positions are
+   checked against the values recorded at go time (`start + rows_n`, `start + bound`),
+   not the physical position.
 2. `no-go`: replay the held frames through the normal handler; nothing else.
 3. `go(k)`: if V_n is still pending, commit it as the COMMIT frame would with
    kept = bound (`hooks_.commit(bound)`, counters, `last_token_`, drafts = the early
@@ -122,6 +144,11 @@ draft step on every rank), `t_{bound-1}` (the drawn tokens are compared by the C
 the position; k and the go/no-go come from rank 0's word. Every quantity the word
 leaves open is checked by the frames. A follower never runs a forward rank 0 does not
 run; it only runs it earlier.
+
+### Tests beyond the scenario list
+
+Every rank's mock hooks append `draft` / `redraft` / `word` / `span` as they are called;
+every test asserts the four logs are identical (the collective-order invariant, directly).
 
 ## Expected effect
 
