@@ -283,7 +283,7 @@ __global__ void __launch_bounds__(kThreads) fp8_gemv_rows(const std::uint8_t* __
   }
 }
 
-// A1b: 9..16 rows of the K = 5120 shapes (q_a, kv), where 16 rows of A (80 KB)
+// A1b: 9..16 rows of the K = 5120 shapes (q_a, kv; A1c: also the TP4 wo_b), where 16 rows of A (80 KB)
 // do not fit next to the ring: each warp's ring slot carries the stage's A
 // chunk of all 16 rows next to its 8 weight rows (A is re-read per warp from
 // L2; the weights, which bound the time, are still read once). Split 1 only;
@@ -495,6 +495,18 @@ cudaError_t fp8_gemv_rows(const void* a, const void* a_scale, const void* b, con
     return launch<1280, 1, 4, 128, 256>(a, a_scale, b, b_scale, c, ldc, split, split_stride, rows, n, stream);
   if (k == 4096 && n == 5120)  // wo_b (world 2)
     return launch<4096, 4, 3, 256, 256>(a, a_scale, b, b_scale, c, ldc, split, split_stride, rows, n, stream);
+  // A1c: TP4 wo_b at 9..16 rows with A streamed through the ring (4 stages of
+  // 128-byte chunks: two CTAs per SM, 69 -> 52 us at 16 rows); the 16-row
+  // in-shared-memory kernel with MIRAGE_V41_PREFILL_WO_B_STREAM=0.
+  if (k == 2048 && n == 5120 && rows > kMaxRows) {
+    static const bool stream_rows = [] {
+      const char* value = std::getenv("MIRAGE_V41_PREFILL_WO_B_STREAM");
+      return value == nullptr || value[0] != '0';
+    }();
+    if (stream_rows)
+      return launch_rows16_stream<2048, 4, 128, 256>(a, a_scale, b, b_scale, c, ldc, split, split_stride, rows, n,
+                                                     stream);
+  }
   if (k == 2048 && n == 5120)  // wo_b (world 4)
     return launch<2048, 4, 3, 256, 256>(a, a_scale, b, b_scale, c, ldc, split, split_stride, rows, n, stream);
   // Engram wkv (V1: the verify span's layers 1 / 14; V3: also one rank's
