@@ -2065,10 +2065,12 @@ class SessionReplica final {
 
   void complete_bank() {
     if (!bank_) return;
-    // G1: the frames of a verify run from the word are still due: the bank
-    // describes rank 0's positions, the state is already past them, and the
-    // bank's last drawn token is the COMMIT's (set when that frame decodes).
-    if (go_) return;
+    // G1: while frames wait in held_ (decoded, their handlers still due) the
+    // bank is ahead of the state by exactly those frames; while a verify run
+    // from the word awaits its frames the state is ahead of the bank; in both
+    // cases the inventory settles with the last of those frames, and the
+    // bank's last drawn token is the held COMMIT's (set when it decoded).
+    if (go_ || !held_.empty()) return;
     validate_inventory();
     bank_->states[bank_->active].last_drawn_token = last_token_;
     if (command_pending_) {
