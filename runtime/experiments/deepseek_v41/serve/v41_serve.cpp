@@ -2445,6 +2445,10 @@ tp2::ReplicaHooks replica_hooks(std::uint32_t rank, model::ModelSession& session
   // row's token drawn by the M7 sampler from that row's logits at its absolute
   // position p0 + j + 1 (greedy: the sampler's greedy rule, the decode's greedy
   // node's order); commit = V8 rollback_span (journal restore of rows >= e).
+  // D2: the verify span fits one VERIFY frame and the drafter's draft arrays
+  // (one binary on every rank; docs/plans/deepseek-v41-d2-span16.md).
+  static_assert(prefill::max_span_rows <= tp2::resident_protocol::max_verify_rows);
+  static_assert(tp2::max_draft_rows + 1 >= prefill::max_span_rows);
   hooks.max_verify_rows = prefill::max_span_rows;
   hooks.verify = [&prefill, &sampler, &session, &fail, sink, bridge](std::span<const std::int64_t> inputs,
                                                                     const std::optional<tp2::SamplingWords>& words) {
