@@ -1077,7 +1077,7 @@ const std::vector<std::int64_t>& slot_history(const CopyStates& states, std::siz
 // landed, a failure if it skipped one). Per follower: `corrupt_k` lowers a go
 // word's k, `stale` moves it to another cycle (both must fail closed).
 struct WordChannel {
-  explicit WordChannel(std::size_t world) : world_(world), target_(world), pending_(world), corrupt_k(world), stale(world) {}
+  explicit WordChannel(std::size_t world) : corrupt_k(world), stale(world), world_(world), target_(world), pending_(world) {}
   std::vector<bool> corrupt_k, stale;
   void begin(std::size_t rank, std::int64_t word) {
     std::unique_lock lock(mutex_);
