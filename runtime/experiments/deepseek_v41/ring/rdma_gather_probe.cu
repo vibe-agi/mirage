@@ -81,6 +81,16 @@ __global__ void fill_bf16(std::uint16_t* x, std::size_t n, int rank, unsigned se
   x[i] = static_cast<std::uint16_t>(__float_as_uint(ldexpf(m, e)) >> 16);
 }
 
+// A stand-in for one of a layer's small kernels: one block busy for `ns` on the
+// global timer (the GPU is occupied, nothing is read or written).
+__global__ void busy_kernel(unsigned long long ns, float* sink) {
+  unsigned long long t0;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+  unsigned long long t = t0;
+  while (t - t0 < ns) asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+  if (threadIdx.x == 0 && sink != nullptr && t == 0) *sink = 1.0f;   // never true: keeps the loop alive
+}
+
 std::uint64_t fnv(const void* data, std::size_t bytes) {
   const auto* p = static_cast<const unsigned char*>(data);
   std::uint64_t h = 1469598103934665603ull;
@@ -96,6 +106,8 @@ struct Timing final {
 
 int main(int argc, char** argv) try {
   int world = 0, rank = -1, rounds = 500, warmups = 50, graph_calls = 32;
+  int layer_kernels = 12, layer_layers = 40, layer_gathers = 1;
+  unsigned long long layer_kernel_ns = 4000;
   std::string sizes = "10240,20480,81920,122880,327680,1048576", ops = "gather,reduce_fp32,reduce_bf16";
   std::vector<std::string> cluster;
   for (int i = 1; i < argc; ++i) {
@@ -115,6 +127,10 @@ int main(int argc, char** argv) try {
     else if (k == "--rounds") rounds = std::stoi(v);
     else if (k == "--warmups") warmups = std::stoi(v);
     else if (k == "--graph-calls") graph_calls = std::stoi(v);
+    else if (k == "--layer-kernels") layer_kernels = std::stoi(v);
+    else if (k == "--layer-layers") layer_layers = std::stoi(v);
+    else if (k == "--layer-gathers") layer_gathers = std::stoi(v);
+    else if (k == "--layer-kernel-ns") layer_kernel_ns = std::stoull(v);
     else throw std::runtime_error("unknown option " + k);
   }
   require(world >= 2 && rank >= 0 && rank < world && cluster.size() == 6 && rounds > 0,
@@ -155,6 +171,65 @@ int main(int argc, char** argv) try {
   std::uint64_t proof = 1469598103934665603ull;
   const auto fold_proof = [&](std::uint64_t digest) { proof = (proof ^ digest) * 1099511628211ull; };
 
+  // One decode layer's FFN side as launches: `layer_kernels` busy kernels of
+  // `layer_kernel_ns` each, an R4 all-reduce of `bytes` after the first half
+  // (WO-B), `layer_gathers` 10 KB all-gathers after the second half (the
+  // routed Window's rows). Eager: `layer_layers` layers back to back; graph:
+  // one layer captured once, replayed `layer_layers` times. The difference per
+  // layer is the host launch idle a per-layer graph recovers; "layer_nocoll"
+  // is the same without collectives (launch overhead alone).
+  const auto layer_bench = [&](const std::string& op, std::size_t bytes, bool collectives) {
+    const std::size_t n = bytes / sizeof(float);
+    float* sink = recv;
+    const auto one_layer = [&]() -> bool {
+      for (int k = 0; k < layer_kernels; ++k) {
+        busy_kernel<<<1, 256, 0, stream>>>(layer_kernel_ns, sink);
+        if (collectives && k == layer_kernels / 2 - 1 && !collective.all_reduce_fp32(send, recv, n, stream))
+          return false;
+      }
+      if (collectives)
+        for (int g = 0; g < layer_gathers; ++g)
+          if (!collective.all_gather_fp32(send, gathered, 2560, stream)) return false;
+      return cudaGetLastError() == cudaSuccess;
+    };
+    for (int i = 0; i < 3; ++i) require(one_layer(), "layer warm-up failed");
+    cuda(cudaStreamSynchronize(stream), "layer warm");
+    float ms_eager = 0, ms_graph = 0;
+    cuda(cudaEventRecord(a, stream), "record");
+    for (int l = 0; l < layer_layers; ++l) require(one_layer(), "layer failed");
+    cuda(cudaEventRecord(b, stream), "record");
+    cuda(cudaEventSynchronize(b), "sync");
+    cuda(cudaEventElapsedTime(&ms_eager, a, b), "elapsed");
+    cudaGraph_t graph{};
+    cudaGraphExec_t exec{};
+    bool captured = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess && one_layer();
+    const auto end = cudaStreamEndCapture(stream, &graph);
+    captured = captured && end == cudaSuccess && graph != nullptr &&
+               cudaGraphInstantiate(&exec, graph, 0) == cudaSuccess;
+    if (!captured) {
+      const auto why = cudaGetLastError();
+      std::printf("{\"rank\":%d,\"mode\":\"%s\",\"op\":\"%s\",\"bytes\":%zu,\"eager_layer_us\":%.2f,\"error\":\"%s\"}\n",
+                  rank, mode.c_str(), op.c_str(), bytes, 1000.0 * ms_eager / layer_layers, cudaGetErrorString(why));
+      std::fflush(stdout);
+      if (graph) static_cast<void>(cudaGraphDestroy(graph));
+      return;
+    }
+    for (int i = 0; i < 3; ++i) cuda(cudaGraphLaunch(exec, stream), "graph warm");
+    cuda(cudaStreamSynchronize(stream), "graph warm sync");
+    cuda(cudaEventRecord(a, stream), "record");
+    for (int l = 0; l < layer_layers; ++l) cuda(cudaGraphLaunch(exec, stream), "graph replay");
+    cuda(cudaEventRecord(b, stream), "record");
+    cuda(cudaEventSynchronize(b), "sync");
+    cuda(cudaEventElapsedTime(&ms_graph, a, b), "elapsed");
+    std::printf("{\"rank\":%d,\"mode\":\"%s\",\"op\":\"%s\",\"bytes\":%zu,\"kernels\":%d,\"kernel_ns\":%llu,"
+                "\"gathers\":%d,\"layers\":%d,\"eager_layer_us\":%.2f,\"graph_layer_us\":%.2f}\n",
+                rank, mode.c_str(), op.c_str(), bytes, layer_kernels, layer_kernel_ns, collectives ? layer_gathers : 0,
+                layer_layers, 1000.0 * ms_eager / layer_layers, 1000.0 * ms_graph / layer_layers);
+    std::fflush(stdout);
+    static_cast<void>(cudaGraphExecDestroy(exec));
+    static_cast<void>(cudaGraphDestroy(graph));
+  };
+
   for (const auto& op : split(ops)) {
     for (const auto& s : split(sizes)) {
       const std::size_t bytes = std::stoull(s);
@@ -163,6 +238,11 @@ int main(int argc, char** argv) try {
       fill_fp32<<<static_cast<unsigned>((n + 255) / 256), 256, 0, stream>>>(send, n, rank, 7);
       fill_bf16<<<static_cast<unsigned>((n16 + 255) / 256), 256, 0, stream>>>(send16, n16, rank, 7);
       cuda(cudaStreamSynchronize(stream), "fill");
+      if (op == "layer" || op == "layer_nocoll") {
+        layer_bench(op, bytes, op == "layer");
+        if (op == "layer_nocoll") break;   // size-independent
+        continue;
+      }
       const void* out = gathered;
       std::size_t out_bytes = bytes * uworld;
       std::function<bool()> call;

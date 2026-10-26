@@ -75,6 +75,15 @@ def main():
             speed = f"{cells['nccl'][0] / cells['rdma'][0]:6.2f}x"
         print(f"{op:14} {nbytes:8d} | {fmt('nccl')} | {fmt('rdma')} | {speed:>7} | "
               f"{'equal' if same and all(len(d) <= 1 for _, d in digest_ok) else 'DIFFER'}")
+    layers = [r for r in rows if r.get("op", "").startswith("layer") and r.get("rank") == rank]
+    if layers:
+        print(f"\n{'layer bench':14} {'bytes':>8} | {'mode':>5} | {'kernels':>7} {'gathers':>7} | {'eager us/layer':>14} {'graph us/layer':>14} | recovered")
+        for r in sorted(layers, key=lambda r: (r["op"], r["bytes"], r["mode"])):
+            if "error" in r:
+                print(f"{r['op']:14} {r['bytes']:8d} | {r['mode']:>5} | capture refused: {r['error'][:40]} (eager {r['eager_layer_us']:.1f})")
+                continue
+            print(f"{r['op']:14} {r['bytes']:8d} | {r['mode']:>5} | {r['kernels']:7d} {r['gathers']:7d} | "
+                  f"{r['eager_layer_us']:14.1f} {r['graph_layer_us']:14.1f} | {r['eager_layer_us'] - r['graph_layer_us']:8.1f}")
     inits = [r for r in rows if r.get("event") == "init"]
     for r in inits:
         if r.get("ring"):

@@ -410,15 +410,19 @@ class Ring final : public RdmaGather {
     if (cudaStreamIsCapturing(s, &capture) != cudaSuccess) return false;
     const bool capturing = capture != cudaStreamCaptureStatusNone;
     // Calls on different streams run in call order (a stream waits for the
-    // last collect); inside a capture the graph's own order applies.
-    if (!capturing && cudaStreamWaitEvent(s, consumed_, 0) != cudaSuccess) return false;
+    // last collect). Inside a capture the event is waited on and recorded as
+    // an external event node, so a replayed graph keeps the same order with
+    // eager calls around it (a plain wait on an event recorded outside the
+    // capture would invalidate it).
+    if (cudaStreamWaitEvent(s, consumed_, capturing ? cudaEventWaitExternal : 0U) != cudaSuccess) return false;
     const auto alignment = reinterpret_cast<std::uintptr_t>(in) | reinterpret_cast<std::uintptr_t>(out) | bytes;
     bool ok = false;
     if ((alignment & 15U) == 0) ok = launch<uint4>(in, out, bytes / 16, bytes, in_place, s);
     else if ((alignment & 3U) == 0) ok = launch<unsigned int>(in, out, bytes / 4, bytes, in_place, s);
     else ok = launch<unsigned char>(in, out, bytes, bytes, in_place, s);
     if (!ok) return false;
-    return capturing || cudaEventRecord(consumed_, s) == cudaSuccess;
+    return cudaEventRecordWithFlags(consumed_, s, capturing ? cudaEventRecordExternal : cudaEventRecordDefault) ==
+           cudaSuccess;
   }
 
   void abort(const char* why) noexcept override { fail(why != nullptr ? why : "aborted"); }
