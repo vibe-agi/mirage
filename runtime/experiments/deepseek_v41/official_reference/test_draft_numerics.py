@@ -92,6 +92,12 @@ def test_apply_bf16_exactness_and_shards():
     assert torch.equal(sharded[64:128], dn.fake_quantize(big[64:128], dn.parse("fp8:128x128:fp32")))
     with pytest.raises(ValueError):
         dn.apply(torch.nn.Parameter(torch.zeros(6, 4)), dn.parse("mxfp4"), row_shards=4)
+    # An FP32 parameter (the reference's widened head): the report measures the real error.
+    head = torch.nn.Parameter(weight(rows=256), requires_grad=False)
+    before = head.detach().clone()
+    report = dn.apply(head, dn.parse("nvfp4"))
+    assert report["rel_rms_error"] > 0 and not torch.equal(head, before)
+    assert report["max_abs_error"] == (head - before).abs().max().item()
 
 
 def test_paired_stats():

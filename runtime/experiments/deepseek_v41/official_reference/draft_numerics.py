@@ -147,7 +147,7 @@ def apply(param: torch.nn.Parameter | torch.Tensor, numerics: Numerics, row_shar
         return {"spec": "bf16", "shape": list(param.shape)}
     if param.dim() != 2 or param.shape[0] % row_shards:
         raise ValueError("drafter numerics need a 2-D weight with equal row shards")
-    original = param.detach().to(torch.float32)
+    original = param.detach().to(torch.float32).clone()  # an FP32 param would alias otherwise
     q = torch.cat([fake_quantize(s, numerics) for s in original.chunk(row_shards, dim=0)])
     stored = q.to(param.dtype)
     if not torch.equal(stored.to(torch.float32), q):
