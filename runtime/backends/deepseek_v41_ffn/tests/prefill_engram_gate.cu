@@ -225,7 +225,8 @@ int main(int argc, char** argv) try {
   bool joint_components=false;
   fs::path fixture;
   std::string shard0, shard1, summary_path;
-  std::vector<int> row_counts{1, 17, 256, 4096};
+  // 16: the D2 verify span (the replicated gate, above the split twin's 8 rows).
+  std::vector<int> row_counts{1, 16, 17, 256, 4096};
   std::vector<std::uint64_t> starts{0, 1000, 5000, 8000};
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -424,6 +425,13 @@ int main(int argc, char** argv) try {
           entry[world == 2 ? "split2_vs_mrow" : "split4_vs_mrow"] = d_split;
           pass = pass && d_split == 0;
         }
+      } else {
+        // D2 (rows > 8, the 16-row verify span): the split twin declines before
+        // any launch; the serve then runs the replicated gate on every rank
+        // (the M-row path compared above).
+        const auto declined = mirage_v41_prefill_engram_wkv_part(engram, &args, 0, 4, nullptr);
+        entry["split_declined_above_8_rows"] = declined == cudaErrorInvalidValue;
+        pass = pass && declined == cudaErrorInvalidValue;
       }
       entry["hc_elements_changed"] = changed;
       summary["cases"].push_back(entry);

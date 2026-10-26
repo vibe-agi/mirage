@@ -30,13 +30,18 @@ namespace mirage::tp2_serving {
 // an invalid token). Rank 0 only: T(k) is wall time, so followers never
 // recompute k; they check the drafted tokens rank 0 sends.
 struct DsparkScheduleConfig final {
-  std::size_t k_max{5};
+  // D2: up to 15 drafts (the verify span's 16 rows): DSpark proposes at most 5,
+  // the suffix drafts (serve/suffix_drafter.hpp) up to 15.
+  std::size_t k_max{15};
   double min_survival{0.1};
   double confidence_clamp{60.0};
   double temperature{1.0};
-  // T(k) seeds in ms (k = 0..5): the W0/W1 phase split of 2026-10-22 (decode
-  // step ~30 ms, verify span 60-85 ms at 2..6 rows) plus the draft step seed.
-  std::array<double, 6> step_seed_ms{30.0, 60.0, 66.0, 72.0, 79.0, 85.0};
+  // T(k) seeds in ms (k = 0..15): the W0/W1 phase split of 2026-10-22 (decode
+  // step ~30 ms, verify span 60-85 ms at 2..6 rows) plus the draft step seed;
+  // k >= 6 continue the +6 ms per row of the seeds (D1, D2; the measured
+  // rows 9..16 curve replaces them: docs/plans/deepseek-v41-d2-span16.md).
+  std::array<double, 16> step_seed_ms{30.0,  60.0,  66.0,  72.0,  79.0,  85.0,  91.0,  97.0,
+                                      103.0, 109.0, 115.0, 121.0, 127.0, 133.0, 139.0, 145.0};
   double draft_seed_ms{5.0};
   double ema_alpha{0.1};
   // false: T(k) stays at the seeds (observations are dropped; deterministic tests).
@@ -47,7 +52,7 @@ struct DsparkScheduleConfig final {
   // 1 / (sum of every request's time per token), so the per-request optimum
   // (this rule) is also the interleaved optimum once switches keep accepted
   // rows (carry): the default does not cap.
-  std::size_t concurrent_k{5};
+  std::size_t concurrent_k{15};
   std::size_t concurrent_window{8};
   // Tuning A/B (2026-10-22): > 0 drafts exactly min(fixed_k, cap) tokens every
   // step (no throughput rule, no survival bound); 0 = the rule.
@@ -56,7 +61,8 @@ struct DsparkScheduleConfig final {
 
 class DsparkSchedule final {
  public:
-  static constexpr std::size_t max_k = 5;
+  static constexpr std::size_t max_k = 15;
+  static_assert(DsparkScheduleConfig{}.step_seed_ms.size() == max_k + 1);
 
   explicit DsparkSchedule(DsparkScheduleConfig config = {}) : config_(config) {
     if (config_.k_max > max_k) config_.k_max = max_k;

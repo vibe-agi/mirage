@@ -246,6 +246,90 @@ void tcp_bank_roundtrip(std::size_t count) {
   assert(proof == 8 && hs.positions == ws.positions && hs.generations == ws.generations);
 }
 
+// D2: a verify span of resident_protocol::max_verify_rows (16) rows over
+// authenticated TCP: the leader's VERIFY carries 16 rows (within the frame's
+// committed bound, max_run_tokens), the follower replays it, a HEALTH probe
+// runs at the provisional position, the accepted rows are served without a
+// forward and the COMMIT keeps them; both ranks end at the same position.
+// `narrow`: the follower's hooks keep the 8-row cap (an older binary), so the
+// first wider VERIFY fails closed on both sides.
+struct VerifyStates : BankStates {
+  using BankStates::BankStates;
+  std::size_t pending{};
+};
+tp2::ReplicaHooks verify_hooks(VerifyStates& states, std::size_t verify_rows) {
+  auto result = bank_hooks(states);
+  constexpr auto rows = tp2::resident_protocol::max_verify_rows;
+  result.max_run_tokens = rows;  // the resident frame's committed bound covers the span
+  result.chunk = [&states](std::span<const std::int64_t> tokens) {
+    states.positions[states.active()] += tokens.size();
+  };
+  result.max_verify_rows = verify_rows;
+  result.verify = [&states](std::span<const std::int64_t> inputs, const std::optional<tp2::SamplingWords>&) {
+    states.pending = inputs.size();
+    states.positions[states.active()] += inputs.size();
+    std::vector<std::int64_t> drawn;
+    for (const auto token : inputs) drawn.push_back(token + 1);  // row j accepts input j + 1
+    return drawn;
+  };
+  result.commit = [&states](std::size_t accepted) {
+    states.positions[states.active()] -= states.pending - accepted;
+    states.pending = 0;
+  };
+  return result;
+}
+void tcp_verify_roundtrip(bool narrow) {
+  TcpPair pair; const auto endpoint = config(pair.listener.port);
+  constexpr auto rows = tp2::resident_protocol::max_verify_rows;
+  VerifyStates hs(2), ws(2); std::exception_ptr error; std::uint64_t proof{};
+  bool follower_failed = false, leader_failed = false;
+  // The HEALTH probe below needs the follower's memory guard (as tcp_bank_roundtrip).
+  std::ostringstream log;
+  tp2::MemoryGuard guard({}, "worker", log, [] { return 10ULL << 30; });
+  std::thread worker([&] {
+    try {
+      auto link = tp2::SessionLinkTestAccess::attach(endpoint, 1, pair.server);
+      tp2::SessionReplica<VerifyStates> replica(ws, nullptr, verify_hooks(ws, narrow ? 8 : rows));
+      proof = replica.follow(*link, &guard);
+    } catch (const std::runtime_error& failure) {
+      follower_failed = true;
+      if (!narrow) std::cerr << "tcp verify roundtrip follower: " << failure.what() << '\n';
+      ::shutdown(pair.server, SHUT_RDWR);
+    } catch (...) { error = std::current_exception(); ::shutdown(pair.server, SHUT_RDWR); }
+  });
+  try {
+    auto link = tp2::SessionLinkTestAccess::attach(endpoint, 0, pair.client);
+    tp2::SessionReplica<VerifyStates> replica(hs, link.get(), verify_hooks(hs, rows));
+    replica.negotiate();
+    std::vector<std::int64_t> inputs(rows);
+    for (std::size_t i = 0; i < rows; ++i) inputs[i] = static_cast<std::int64_t>(7 + i);
+    assert(replica.verify(0, inputs, std::nullopt) == 8 && hs.positions[0] == rows);
+    // The probe while the 16 rows are provisional (the narrow follower died
+    // on the VERIFY: its reply never comes and the link fails).
+    assert(replica.peer_memory()->available == 10ULL << 30);
+    for (std::size_t i = 1; i < rows; ++i) {
+      const auto served = replica.take_pending(0, inputs[i]);
+      assert(served && *served == inputs[i] + 1);
+    }
+    replica.resolve();
+    assert(hs.positions[0] == rows && replica.steps() == 1);
+    replica.close();
+  } catch (const std::runtime_error& failure) {
+    leader_failed = true;
+    if (!narrow) std::cerr << "tcp verify roundtrip leader: " << failure.what() << '\n';
+    ::shutdown(pair.client, SHUT_RDWR);
+  } catch (...) { ::shutdown(pair.client, SHUT_RDWR); worker.join(); throw; }
+  worker.join(); if (error) std::rethrow_exception(error);
+  if (narrow) {
+    assert(leader_failed && follower_failed);
+    std::cout << "tcp 16-row verify refused by an 8-row follower on both sides\n";
+    return;
+  }
+  assert(!leader_failed && !follower_failed && proof == 1 && hs.positions == ws.positions &&
+         hs.positions[0] == rows && hs.pending == 0 && ws.pending == 0);
+  std::cout << "tcp 16-row verify roundtrip\n";
+}
+
 void tcp_hello_fault(const std::string& fault) {
   TcpPair pair; const auto endpoint = config(pair.listener.port);
   std::exception_ptr error;
@@ -466,6 +550,8 @@ int main() {
     tcp_joint_reply(tp2::session_command_complete,4,fault);
   tcp_roundtrip();
   for(std::size_t count=1;count<=8;++count) tcp_bank_roundtrip(count);
+  tcp_verify_roundtrip(false);
+  tcp_verify_roundtrip(true);
   tcp_malformed_hello();
   for (const auto* fault : {"opcode", "direction", "sequence", "position", "flags", "version", "count",
         "zero_count", "rank_count", "negative_count", "overflow_count", "generation", "capacity", "features", "short", "long",

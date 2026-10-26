@@ -845,6 +845,7 @@ struct CopyModel {
   std::vector<std::int64_t> tokens;
   std::uint64_t forwards{}, verify_calls{}, joint_calls{};
   std::size_t pending{};  // provisional rows of the last verify
+  std::size_t widest{};   // D2: the largest verify (rows) the mock ran
   std::vector<std::pair<std::size_t, std::size_t>> joint_rows;  // J1: (slot, rows) of the last joint verify
   bool truncating{};
   [[nodiscard]] std::uint64_t position() const { return tokens.size(); }
@@ -881,7 +882,10 @@ struct CopyStates {
   [[nodiscard]] bool lost(std::size_t) const { return false; }
   [[nodiscard]] std::size_t checkpoint_bytes() const { return 1; }
   [[nodiscard]] std::size_t checkpoint_limit(std::size_t) const { return 64; }
-  [[nodiscard]] std::uint64_t interval() const { return 13; }
+  // D2: the wide modes set 39 (= 3 x 13, so the rollback targets below keep
+  // their checkpoints) so a 16-row span fits between two periodic checkpoints.
+  std::uint64_t period{13};
+  [[nodiscard]] std::uint64_t interval() const { return period; }
   [[nodiscard]] std::size_t aux_bytes() const { return 1; }
   [[nodiscard]] std::size_t scratch_bytes() const { return 1; }
   void select(std::size_t slot) {
@@ -917,10 +921,10 @@ struct CopyStates {
   }
   [[nodiscard]] std::optional<Kind> wanted(std::uint64_t position) const {
     if (position == 0 || saved.at(active_slot).count(position)) return std::nullopt;
-    return position % 13 == 0 ? std::optional<Kind>(Kind::periodic) : std::nullopt;
+    return position % period == 0 ? std::optional<Kind>(Kind::periodic) : std::nullopt;
   }
   [[nodiscard]] std::uint64_t next_boundary(std::uint64_t from, std::uint64_t to) const {
-    const auto periodic = (from / 13 + 1) * 13;
+    const auto periodic = (from / period + 1) * period;
     return periodic > from && periodic < to ? periodic : to;
   }
   void checkpoint(Kind) { saved.at(active_slot)[model.position()] = model.tokens; }
@@ -955,6 +959,7 @@ struct MockDrafter {
   // joint commit's passengers); without it the active slot's history.
   const CopyStates* states{};
   std::size_t window{16};
+  std::size_t count{5};  // drafts per step (D2 wide modes: 15, the 16-row span)
   std::array<std::map<std::uint64_t, std::int64_t>, 3> rings;
   bool corrupt{};
   std::uint64_t draft_calls{}, window_calls{}, truncates{}, forks{}, clears{}, saves{}, restores{};
@@ -998,8 +1003,8 @@ struct MockDrafter {
     CopyModel oracle;
     oracle.tokens.assign(history.begin(), history.begin() + static_cast<std::ptrdiff_t>(request.anchor + 1));
     oracle.tokens.push_back(request.token);
-    reply.count = 5;
-    for (std::size_t i = 0; i < 5; ++i) {
+    reply.count = count;
+    for (std::size_t i = 0; i < count; ++i) {
       // Coupled: the target's own rule at the draft's position (anchor + 2 + i).
       reply.drafts[i] = request.sampling ? oracle.draw(*request.sampling) : oracle.next();
       reply.confidence[i] = 4.0F;
@@ -1116,6 +1121,7 @@ tp2::ReplicaHooks copy_hooks(CopyModel& model, bool speculative, CopyStates* sta
     value.verify = [&model](std::span<const std::int64_t> inputs, const std::optional<tp2::SamplingWords>& words) {
       std::vector<std::int64_t> drawn;
       model.pending = inputs.size();
+      model.widest = std::max(model.widest, inputs.size());
       for (const auto token : inputs) {
         model.tokens.push_back(token);
         drawn.push_back(words ? model.draw(*words) : model.next());
@@ -1360,11 +1366,12 @@ struct Stream {
   std::uint64_t drafter_truncates{}, drafter_forks{}, drafter_clears{};
   std::uint64_t early_drafts{}, redrafts{}, saves{}, restores{};
   std::uint64_t coupled_calls{}, replica_coupled{};  // V2: the leader drafter's / replica's counts
-  std::array<std::uint64_t, 6> k_hist{};
+  std::array<std::uint64_t, tp2::DsparkSchedule::max_k + 1> k_hist{};
   std::array<std::map<std::uint64_t, std::int64_t>, 3> rings;  // the leader drafter's final windows
   // V4b: rank 0's Engram warm calls, the DSpark verifies whose inputs were a
   // prefix of the last warm at their position, and those that were not.
   std::uint64_t warms{}, warm_hits{}, warm_misses{};
+  std::size_t widest{};  // D2: the largest verify (rows)
   std::string error, dspark_report;
 };
 
@@ -1392,7 +1399,21 @@ struct CopyMode {
   // V4b: rank 0's warm hook (records the candidate inputs) / deferred early steps.
   bool warm{};
   bool defer{};
+  // D2: 16-row verify spans (resident_protocol::max_verify_rows) with 15
+  // drafts per step on every rank; narrow_follower: the last follower keeps
+  // the 8-row cap (an older binary) and must fail closed on the first wider VERIFY.
+  bool wide{};
+  bool narrow_follower{};
 };
+
+// D2: the hooks and drafter of one rank at 16-row spans (the resident frame's
+// committed bound, max_run_tokens, must cover the span).
+void widen(tp2::ReplicaHooks& hooks, MockDrafter& drafter, CopyStates& states, std::size_t verify_rows) {
+  if (hooks.verify) hooks.max_verify_rows = verify_rows;  // a plain (non-speculative) run keeps its cap off
+  hooks.max_run_tokens = std::max<std::size_t>(hooks.max_run_tokens, tp2::resident_protocol::max_verify_rows);
+  drafter.count = tp2::resident_protocol::max_verify_rows - 1;
+  states.period = 39;
+}
 
 // One following rank of copy_session / interleaved_session.
 struct CopyFollower {
@@ -1417,6 +1438,7 @@ Stream copy_session(bool speculative, bool sampled, bool truncating, CopyMode mo
   const bool resident = mode.resident || mode.dspark;
   auto leader_hooks = copy_hooks(leader_model, speculative, resident ? &leader_states : nullptr,
                                  mode.dspark ? &leader_drafter : nullptr, mode.ahead, mode.coupled);
+  if (mode.wide) widen(leader_hooks, leader_drafter, leader_states, tp2::resident_protocol::max_verify_rows);
   std::map<std::uint64_t, std::vector<std::int64_t>> warmed;  // V4b: the last warm per position
   if (mode.warm) {
     leader_hooks.warm = [&](std::uint64_t position, std::span<const std::int64_t> tokens) {
@@ -1444,9 +1466,12 @@ Stream copy_session(bool speculative, bool sampled, bool truncating, CopyMode mo
     auto& rank = *followers.emplace_back(std::make_unique<CopyFollower>());
     rank.model.truncating = truncating && !(mode.diverge_follower && index + 1 == mode.followers);
     rank.drafter.corrupt = mode.corrupt_follower && index + 1 == mode.followers;
-    rank.replica.emplace(rank.states, nullptr,
-                         copy_hooks(rank.model, speculative, resident ? &rank.states : nullptr,
-                                    mode.dspark ? &rank.drafter : nullptr, mode.ahead, mode.coupled));
+    auto rank_hooks = copy_hooks(rank.model, speculative, resident ? &rank.states : nullptr,
+                                 mode.dspark ? &rank.drafter : nullptr, mode.ahead, mode.coupled);
+    if (mode.wide)
+      widen(rank_hooks, rank.drafter, rank.states,
+            mode.narrow_follower && index + 1 == mode.followers ? 8 : tp2::resident_protocol::max_verify_rows);
+    rank.replica.emplace(rank.states, nullptr, std::move(rank_hooks));
   }
   // The followers' threads; their errors are merged after the join.
   std::vector<std::thread> threads;
@@ -1559,6 +1584,7 @@ Stream copy_session(bool speculative, bool sampled, bool truncating, CopyMode mo
   result.history = leader_model.tokens;
   result.steps = leader.steps();
   result.forwards = leader_model.forwards;
+  result.widest = leader_model.widest;
   result.verifies = leader.verifies();
   result.rows = leader.verify_rows();
   result.usable = leader.usable_rows();
@@ -1968,6 +1994,30 @@ void resident_speculate_verify_commit_transition() {
     nested = true;
   }
   assert(nested);
+  // D2: a VERIFY of resident_protocol::max_verify_rows (16) rows and the
+  // COMMIT keeping all of them; one row more is refused.
+  {
+    constexpr auto rows = rp::max_verify_rows;
+    std::vector<std::int64_t> wide{static_cast<std::int64_t>(rows)};
+    for (std::size_t i = 0; i < rows; ++i) wide.push_back(static_cast<std::int64_t>(100 + i));
+    const tp2::Command verify16{tp2::session_verify, 0, 0, wide};
+    const auto after16 = rp::transition(bank, verify16).post;
+    assert(after16.states[0].snapshot.position == rows && after16.provisional_rows == rows);
+    static_cast<void>(rp::encode(bank, verify16));
+    std::vector<std::int64_t> keep{static_cast<std::int64_t>(rows)};
+    for (std::size_t i = 0; i < rows; ++i) keep.push_back(static_cast<std::int64_t>(200 + i));
+    const auto kept16 = rp::transition(after16, {tp2::session_commit, 0, rows, keep}).post;
+    assert(kept16.states[0].snapshot.position == rows && kept16.provisional_rows == 0);
+    wide[0] = static_cast<std::int64_t>(rows + 1);
+    wide.push_back(999);
+    bool too_wide = false;
+    try {
+      static_cast<void>(rp::transition(bank, {tp2::session_verify, 0, 0, wide}));
+    } catch (const std::runtime_error&) {
+      too_wide = true;
+    }
+    assert(too_wide);
+  }
   std::cout << "resident speculate verify/commit transition\n";
 }
 
@@ -2481,9 +2531,10 @@ struct Interleaved {
   std::uint64_t early_drafts{}, redrafts{};
   std::uint64_t deferred{}, deferred_seen{};  // V4b: deferred early steps; outstanding after an advance
   std::uint64_t joint_verifies{}, passenger_rows{};
-  std::array<std::uint64_t, 6> k_hist{};
+  std::array<std::uint64_t, tp2::DsparkSchedule::max_k + 1> k_hist{};
   std::array<std::map<std::uint64_t, std::int64_t>, 3> rings;  // the leader drafter's final windows
   bool windows{true};
+  std::size_t widest{};  // D2: the largest scalar verify (rows)
   std::string error, report;
 };
 struct InterleavedMode {
@@ -2505,6 +2556,7 @@ struct InterleavedMode {
   // V4b: rank 0 defers the early draft step past the advance (the cursor
   // service's after_write flush, then run-ahead, as serve_cursor_stdio does).
   bool defer{false};
+  bool wide{false};  // D2: 16-row verify spans, 15 drafts per step
 };
 Interleaved interleaved_session(InterleavedMode mode) {
   Interleaved result;
@@ -2515,17 +2567,19 @@ Interleaved interleaved_session(InterleavedMode mode) {
   leader_states.resize(mode.slots);
   MockDrafter leader_drafter{leader_model};
   leader_drafter.states = &leader_states;
-  tp2::SessionReplica<CopyStates> leader(
-      leader_states, &link.end(0),
-      copy_hooks(leader_model, mode.speculative, &leader_states, &leader_drafter, mode.ahead, false, mode.joint));
+  auto leader_hooks =
+      copy_hooks(leader_model, mode.speculative, &leader_states, &leader_drafter, mode.ahead, false, mode.joint);
+  if (mode.wide) widen(leader_hooks, leader_drafter, leader_states, tp2::resident_protocol::max_verify_rows);
+  tp2::SessionReplica<CopyStates> leader(leader_states, &link.end(0), std::move(leader_hooks));
   std::vector<std::unique_ptr<CopyFollower>> followers;
   for (std::size_t index = 0; index < mode.followers; ++index) {
     auto& rank = *followers.emplace_back(std::make_unique<CopyFollower>());
     rank.model.truncating = mode.truncating;
     rank.states.resize(mode.slots);
     rank.drafter.states = &rank.states;
-    rank.replica.emplace(rank.states, nullptr,
-                         copy_hooks(rank.model, mode.speculative, &rank.states, &rank.drafter, mode.ahead, false, mode.joint));
+    auto rank_hooks = copy_hooks(rank.model, mode.speculative, &rank.states, &rank.drafter, mode.ahead, false, mode.joint);
+    if (mode.wide) widen(rank_hooks, rank.drafter, rank.states, tp2::resident_protocol::max_verify_rows);
+    rank.replica.emplace(rank.states, nullptr, std::move(rank_hooks));
   }
   auto& follower_model = followers[0]->model;
   auto& follower_states = followers[0]->states;
@@ -2667,6 +2721,7 @@ Interleaved interleaved_session(InterleavedMode mode) {
   result.dspark_kept = leader.dspark_kept();
   result.k_hist = leader.dspark_k_histogram();
   result.forwards = leader_model.forwards;
+  result.widest = leader_model.widest;
   result.carries = leader.carries();
   result.settles = leader.settles();
   return result;
@@ -2866,6 +2921,108 @@ void dspark_step_glue() {
             glue.dspark_report.find(" deferred_drafts=0 ") != std::string::npos,
         "dspark step glue without draft_ahead: unchanged, warmed, nothing deferred: " + glue.error);
   std::cout << "dspark step glue\n";
+}
+
+// D2: verify spans of resident_protocol::max_verify_rows (16) rows: the
+// drafter offers 15 drafts, the k rule reaches k = 15 and 16-row VERIFY /
+// COMMIT frames cross the link (leader + three followers, early draft steps
+// on, checkpoints every 39 positions); the outputs equal the plain run's and
+// the ranks agree. Fail closed: a follower whose hooks keep the 8-row cap
+// refuses the first wider VERIFY on both sides; hooks whose cap exceeds the
+// wire bound or the frame's committed bound are refused at construction.
+void dspark_wide_spans() {
+  for (const bool sampled : {false, true})
+    for (const bool truncating : {false, true}) {
+      const std::string mode = std::string(sampled ? "sampled" : "greedy") + (truncating ? " truncating" : "");
+      const std::string what = "dspark wide " + mode + ": ";
+      const auto plain = copy_session(false, sampled, truncating);
+      CopyMode wide{true, true, false};
+      wide.followers = 3;
+      wide.ahead = true;
+      wide.wide = true;
+      const auto fast = copy_session(true, sampled, truncating, wide);
+      check(plain.error.empty() && fast.error.empty(), what + plain.error + " | " + fast.error);
+      check(fast.tokens == plain.tokens && fast.history == plain.history,
+            what + "the token streams and histories equal the plain run's");
+      check(fast.widest == tp2::resident_protocol::max_verify_rows && fast.k_hist[tp2::DsparkSchedule::max_k] > 0 &&
+                fast.k_hist[2] > 0 && fast.k_hist[3] > 0,
+            what + "16-row verifies ran (k = 15) beside the shorter choices (widest " + std::to_string(fast.widest) +
+                ")");
+      check(fast.dspark_verifies == fast.verifies && fast.early_drafts == fast.dspark_verifies &&
+                fast.forwards < plain.forwards,
+            what + "every verify a DSpark verify with an early draft step, fewer forwards");
+      std::printf("dspark wide %s: %zu tokens, forwards %llu -> %llu, widest %zu, k_hist[15] %llu\n", mode.c_str(),
+                  fast.tokens.size(), static_cast<unsigned long long>(plain.forwards),
+                  static_cast<unsigned long long>(fast.forwards), fast.widest,
+                  static_cast<unsigned long long>(fast.k_hist[tp2::DsparkSchedule::max_k]));
+    }
+  CopyMode narrow{true, true, false};
+  narrow.followers = 3;
+  narrow.ahead = true;
+  narrow.wide = true;
+  narrow.narrow_follower = true;
+  const auto mixed = copy_session(true, false, false, narrow);
+  check(!mixed.error.empty() && mixed.error.find("session verify differs") != std::string::npos,
+        "dspark wide: a follower capped at 8 rows fails closed on the first wider VERIFY: " + mixed.error);
+  {
+    CopyModel m;
+    CopyStates st{m};
+    MockDrafter d{m};
+    auto above_wire = copy_hooks(m, true, &st, &d);
+    above_wire.max_verify_rows = tp2::resident_protocol::max_verify_rows + 1;
+    above_wire.max_run_tokens = 64;
+    bool rejected = false;
+    try { tp2::SessionReplica<CopyStates> r(st, nullptr, std::move(above_wire)); }
+    catch (const std::runtime_error&) { rejected = true; }
+    check(rejected, "a verify cap above the wire bound is refused at construction");
+    auto above_frame = copy_hooks(m, true, &st, &d);
+    above_frame.max_verify_rows = tp2::resident_protocol::max_verify_rows;  // max_run_tokens stays 9
+    rejected = false;
+    try { tp2::SessionReplica<CopyStates> r(st, nullptr, std::move(above_frame)); }
+    catch (const std::runtime_error&) { rejected = true; }
+    check(rejected, "a verify cap above the resident frame's committed bound is refused at construction");
+  }
+  std::cout << "dspark wide spans\n";
+}
+
+// D2 under the engine: interleaved requests, run-ahead with cancel +
+// continuation, and J1 joint verifies (two banks of at most 8 rows each, k <= 7
+// per bank, 16 rows in all) at 16-row spans; the outputs equal the plain run's
+// and every rank agrees (interleaved_session checks the followers).
+void dspark_wide_interleaved() {
+  std::vector<std::pair<std::string, InterleavedMode>> modes;
+  InterleavedMode base;
+  base.ahead = true;
+  base.wide = true;
+  base.followers = 3;
+  base.concurrent_k = tp2::DsparkSchedule::max_k;
+  modes.emplace_back("interleaved", base);
+  auto cancel = base;
+  cancel.run_ahead = true;
+  cancel.cancel_continue = true;
+  modes.emplace_back("run-ahead cancel-continue", cancel);
+  auto joint = base;
+  joint.joint = true;
+  modes.emplace_back("joint", joint);
+  for (const auto& [name, mode] : modes) {
+    auto plain_mode = mode;
+    plain_mode.speculative = false;
+    const auto plain = interleaved_session(plain_mode);
+    const auto wide = interleaved_session(mode);
+    const std::string what = "dspark wide " + name + ": ";
+    check(plain.error.empty() && wide.error.empty(), what + plain.error + " | " + wide.error);
+    check(wide.tokens == plain.tokens && wide.history == plain.history && wide.model_history == wide.history &&
+              wide.windows,
+          what + "the token streams, histories and drafter windows equal the plain run's");
+    check(wide.dspark_verifies > 0 && wide.early_drafts > 0 && wide.forwards < plain.forwards,
+          what + "DSpark verifies with early draft steps, fewer forwards");
+    if (mode.joint) check(wide.joint_verifies > 0, what + "joint verifies ran");
+    else check(wide.widest == tp2::resident_protocol::max_verify_rows, what + "16-row verifies ran (widest " +
+                                                                              std::to_string(wide.widest) + ")");
+    std::printf("dspark wide %s: verifies %llu joint %llu widest %zu forwards %llu -> %llu\n", name.c_str(),
+                static_cast<unsigned long long>(wide.dspark_verifies), static_cast<unsigned long long>(wide.joint_verifies),
+                wide.widest, static_cast<unsigned long long>(plain.forwards), static_cast<unsigned long long>(wide.forwards));
+  }
 }
 
 // V2 coupled drafts (bank feature dspark_coupled): a sampled request's draft
@@ -3499,9 +3656,30 @@ void joint_verify_protocol() {
   bad = verify.values;
   bad[3] = 1;  // a check without a drawn token
   check(!accepted(joint, {tp2::session_joint_verify, tp2::session_draft, 0, bad}), "a check of no drawn token refused");
-  check(!accepted(joint, {tp2::session_joint_verify, tp2::session_draft, 0,
-                          {2, 0, 7, 0, -1, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 1, 2, 0, -1, 0, 0, 0, 0, 1, 2}}),
-        "more than eight rows in all refused");
+  // D2: up to resident_protocol::max_verify_rows (16) rows in all (the serve
+  // caps each bank at max_verify_rows / banks first); one row more is refused.
+  const auto two_banks = [](std::size_t rows0, std::size_t rows1) {
+    std::vector<std::int64_t> v{2, 0, static_cast<std::int64_t>(rows0), 0, -1, 0, 0, 0, 0};
+    for (std::size_t i = 0; i < rows0; ++i) v.push_back(static_cast<std::int64_t>(1 + i));
+    v.insert(v.end(), {1, static_cast<std::int64_t>(rows1), 0, -1, 0, 0, 0, 0});
+    for (std::size_t i = 0; i < rows1; ++i) v.push_back(static_cast<std::int64_t>(1 + i));
+    return v;
+  };
+  check(accepted(joint, {tp2::session_joint_verify, tp2::session_draft, 0, two_banks(7, 2)}),
+        "nine rows in all admitted (D2)");
+  check(accepted(joint, {tp2::session_joint_verify, tp2::session_draft, 0, two_banks(14, 2)}),
+        "sixteen rows in all admitted (D2)");
+  check(!accepted(joint, {tp2::session_joint_verify, tp2::session_draft, 0, two_banks(15, 2)}),
+        "more than sixteen rows in all refused");
+  {
+    const auto post14 = rp::transition(joint, {tp2::session_joint_verify, tp2::session_draft, 0, two_banks(14, 2)}).post;
+    std::vector<std::int64_t> commit14{2, 0, 14};
+    for (std::size_t i = 0; i < 14; ++i) commit14.push_back(static_cast<std::int64_t>(30 + i));
+    commit14.insert(commit14.end(), {1, 2, 40, 41});
+    check(post14.states[0].snapshot.position == 14 && post14.states[1].snapshot.position == 2 &&
+              accepted(post14, {tp2::session_joint_commit, tp2::session_draft, 14, commit14}),
+          "JOINT_COMMIT keeping 14 + 2 rows admitted (D2)");
+  }
   const auto post = rp::transition(joint, verify).post;
   check(post.states[0].snapshot.position == 3 && post.states[1].snapshot.position == 2 && post.joint_banks == 2,
         "JOINT_VERIFY advances every bank provisionally");
@@ -3570,6 +3748,8 @@ int main(int argc, char** argv) {
   dspark_ahead_fail_closed();
   dspark_follower_ahead();
   dspark_step_glue();
+  dspark_wide_spans();
+  dspark_wide_interleaved();
   dspark_ahead_undo();
   dspark_ahead_interleaved();
   dspark_coupled();

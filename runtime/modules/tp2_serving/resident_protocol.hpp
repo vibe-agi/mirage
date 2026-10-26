@@ -20,6 +20,14 @@ inline constexpr std::int64_t version = 1;
 inline constexpr std::uint64_t prefill = 1, chunk = 2, sampling = 4, joint = 8,
                                speculate = 16, dspark = 32, draft_ahead = 64, dspark_coupled = 128,
                                joint_verify = 256;
+// D2: the row bound of one verify forward on the wire: a VERIFY frame's rows,
+// a JOINT_VERIFY's rows per bank and in all, a JOINT_COMMIT's kept rows. The
+// serve's verify span (prefill::max_span_rows) must not exceed it
+// (v41_serve.cpp static_asserts it; SessionReplica checks its hooks' cap at
+// construction). Frames within the old bound of 8 decode as before, byte for
+// byte; every rank runs one binary, and a mixed pair fails closed at the first
+// frame above the lower side's bound (its require).
+inline constexpr std::size_t max_verify_rows = 16;
 // dspark (32): every rank holds the DSpark drafter (docs/plans/deepseek-v41-
 // dspark-drafter.md §5.5) and runs a draft step when a RUN / PREFILL / COMMIT
 // frame carries session_draft; a VERIFY frame with session_draft carries the
@@ -128,7 +136,7 @@ struct JointVerifyBank final {
 };
 inline constexpr std::size_t joint_verify_header_words = 8;  // slot, rows, check, last, sample, 3 words
 // Structural decode (the bank-independent checks): n in 2..8, distinct slots
-// below `slots`, rows >= 1 summing to <= 8, flags 0/1 with canonical padding,
+// below `slots`, rows >= 1 summing to <= max_verify_rows, flags 0/1 with canonical padding,
 // inputs >= 0. The transition adds the bank's own checks.
 inline std::size_t decode_joint_verify(std::span<const std::int64_t> v, std::size_t slots,
                                        std::array<JointVerifyBank, 8>& banks) {
@@ -141,7 +149,8 @@ inline std::size_t decode_joint_verify(std::span<const std::int64_t> v, std::siz
     auto& bank = banks[b];
     bank.slot = static_cast<std::size_t>(count(v[at]));
     bank.rows = static_cast<std::size_t>(count(v[at + 1]));
-    require(bank.slot < slots && bank.rows >= 1 && bank.rows <= 8 && (v[at + 2] == 0 || v[at + 2] == 1) &&
+    require(bank.slot < slots && bank.rows >= 1 && bank.rows <= max_verify_rows &&
+            (v[at + 2] == 0 || v[at + 2] == 1) &&
             (v[at + 4] == 0 || v[at + 4] == 1));
     bank.check = v[at + 2] == 1;
     bank.last = v[at + 3];
@@ -151,7 +160,7 @@ inline std::size_t decode_joint_verify(std::span<const std::int64_t> v, std::siz
     require(bank.sample || (bank.words[0] == 0 && bank.words[1] == 0 && bank.words[2] == 0));
     for (std::size_t j = 0; j < b; ++j) require(banks[j].slot != bank.slot);
     total += bank.rows;
-    require(total <= 8 && v.size() >= at + joint_verify_header_words + bank.rows);
+    require(total <= max_verify_rows && v.size() >= at + joint_verify_header_words + bank.rows);
     bank.inputs = v.subspan(at + joint_verify_header_words, bank.rows);
     for (const auto token : bank.inputs) require(token >= 0);
     at += joint_verify_header_words + bank.rows;
@@ -175,7 +184,8 @@ inline std::size_t decode_joint_commit(std::span<const std::int64_t> v, std::siz
     auto& bank = banks[b];
     bank.slot = static_cast<std::size_t>(count(v[at]));
     bank.kept = static_cast<std::size_t>(count(v[at + 1]));
-    require(bank.slot < slots && bank.kept >= 1 && bank.kept <= 8 && v.size() >= at + 2 + bank.kept);
+    require(bank.slot < slots && bank.kept >= 1 && bank.kept <= max_verify_rows &&
+            v.size() >= at + 2 + bank.kept);
     bank.drawn = v.subspan(at + 2, bank.kept);
     for (const auto token : bank.drawn) require(token >= 0);
     at += 2 + bank.kept;
@@ -335,7 +345,7 @@ inline Transition transition(const Bank& before, const Command& command) {
               (base & ~(session_check_greedy | session_sample)) == 0 &&
               (!sample || (bank.features & sampling)));
       const auto rows = count(v[0]);
-      require(rows >= 2 && rows <= 8 &&
+      require(rows >= 2 && rows <= max_verify_rows &&
               v.size() == 1U + rows + (check ? 1U : 0U) + (sample ? 3U : 0U));
       for (std::size_t i = 1; i <= rows; ++i) require(v[i] >= 0);
       if (check) require(v[1 + rows] == before.states[before.active].last_drawn_token);
