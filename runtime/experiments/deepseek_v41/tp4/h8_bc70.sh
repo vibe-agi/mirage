@@ -99,7 +99,7 @@ PY
 
 src_archive() {
   tar czf "$SHIP/h8-src.tgz" -C "$SRC" src/mirage runtime/experiments/deepseek_v41/full_target_build \
-      runtime/experiments/deepseek_v41/tp4/m9a_dspark_bind_host.sh runtime/experiments/deepseek_v41/tp4/h8_host.sh
+      runtime/experiments/deepseek_v41/layer0_ffn runtime/experiments/deepseek_v41/tp4
   (cd "$SHIP" && sha256sum h8-src.tgz) > "$SHIP/h8-src.tgz.sha256"
   say "$SHIP/h8-src.tgz $(cut -c1-16 "$SHIP/h8-src.tgz.sha256")…"
 }
