@@ -283,13 +283,19 @@ void tcp_verify_roundtrip(bool narrow) {
   constexpr auto rows = tp2::resident_protocol::max_verify_rows;
   VerifyStates hs(2), ws(2); std::exception_ptr error; std::uint64_t proof{};
   bool follower_failed = false, leader_failed = false;
+  // The HEALTH probe below needs the follower's memory guard (as tcp_bank_roundtrip).
+  std::ostringstream log;
+  tp2::MemoryGuard guard({}, "worker", log, [] { return 10ULL << 30; });
   std::thread worker([&] {
     try {
       auto link = tp2::SessionLinkTestAccess::attach(endpoint, 1, pair.server);
       tp2::SessionReplica<VerifyStates> replica(ws, nullptr, verify_hooks(ws, narrow ? 8 : rows));
-      proof = replica.follow(*link);
-    } catch (const std::runtime_error&) { follower_failed = true; ::shutdown(pair.server, SHUT_RDWR); }
-      catch (...) { error = std::current_exception(); ::shutdown(pair.server, SHUT_RDWR); }
+      proof = replica.follow(*link, &guard);
+    } catch (const std::runtime_error& failure) {
+      follower_failed = true;
+      if (!narrow) std::cerr << "tcp verify roundtrip follower: " << failure.what() << '\n';
+      ::shutdown(pair.server, SHUT_RDWR);
+    } catch (...) { error = std::current_exception(); ::shutdown(pair.server, SHUT_RDWR); }
   });
   try {
     auto link = tp2::SessionLinkTestAccess::attach(endpoint, 0, pair.client);
@@ -308,8 +314,11 @@ void tcp_verify_roundtrip(bool narrow) {
     replica.resolve();
     assert(hs.positions[0] == rows && replica.steps() == 1);
     replica.close();
-  } catch (const std::runtime_error&) { leader_failed = true; ::shutdown(pair.client, SHUT_RDWR); }
-    catch (...) { ::shutdown(pair.client, SHUT_RDWR); worker.join(); throw; }
+  } catch (const std::runtime_error& failure) {
+    leader_failed = true;
+    if (!narrow) std::cerr << "tcp verify roundtrip leader: " << failure.what() << '\n';
+    ::shutdown(pair.client, SHUT_RDWR);
+  } catch (...) { ::shutdown(pair.client, SHUT_RDWR); worker.join(); throw; }
   worker.join(); if (error) std::rethrow_exception(error);
   if (narrow) {
     assert(leader_failed && follower_failed);
