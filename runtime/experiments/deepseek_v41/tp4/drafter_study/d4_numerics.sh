@@ -33,6 +33,7 @@ VARIANTS=(
   "base      bf16              bf16              0"
   "h8row     fp8:1x128:ue8m0   bf16              0.83"
   "h8blk     fp8:128x128:fp32  bf16              0.83"
+  "h8w32     fp8:32x32:ue8m0   bf16              0.83"
   "h4nv      nvfp4             bf16              1.19"
   "h4mx      mxfp4             bf16              1.21"
   "m8row     bf16              fp8:1x128:ue8m0   0.21"
