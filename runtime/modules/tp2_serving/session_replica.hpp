@@ -372,6 +372,8 @@ class SessionReplica final {
         << " concurrent_caps=" << concurrent_caps_ << " coupled_drafts=" << coupled_drafts_;
     if (deferred_drafts_ != 0 || warmed_ != 0)
       out << " deferred_drafts=" << deferred_drafts_ << " engram_warms=" << warmed_;
+    if (chain_tested_ != 0)
+      out << " chain=" << chain_shape_ << '/' << chain_tested_ << " chain_k=" << chain_k_;
     if (joint_verifies_ != 0 || joint_banks_ != 0)
       out << " joint_verifies=" << joint_verifies_ << " joint_banks=" << joint_bank_count_
           << " joint_rows=" << joint_rows_ << " joint_passenger_kept=" << joint_passenger_kept_
@@ -691,9 +693,12 @@ class SessionReplica final {
     if (check) payload_.push_back(last_token_);
     if (sample) payload_.insert(payload_.end(), sampling->begin(), sampling->end());
     // Resident banks must envelope VERIFY; legacy peers still get the raw opcode.
+    chain_rows_ = rows;
     transmit(session_verify,
              (check ? session_check_greedy : 0U) | (sample ? session_sample : 0U) | (dspark ? session_draft : 0U),
              at, payload_);
+    const bool arm_chain = dspark && draft_ahead() && schedule_;
+    if (arm_chain) chain_.emplace(Chain{slot, frames_, 0, 0, std::nullopt, *schedule_});
     last_token_ = -1;
     drafts_.at(slot).reset();  // the slot's state moves: provisional rows
     auto drawn = hooks_.verify(used, sampling);
@@ -703,6 +708,7 @@ class SessionReplica final {
     pending_->sampling = sampling;
     observe_verify();
     pending_->reach = reach_rows(*pending_, reach);
+    if (arm_chain) chain_->bound = pending_->bound;
     note_activity(slot);
     ++steps_;
     complete_bank();
@@ -752,6 +758,15 @@ class SessionReplica final {
     const auto k = k_cap == 0 ? 0
                               : schedule_->choose({drafts->drafts.data(), drafts->count},
                                                   {drafts->confidence.data(), drafts->count}, k_cap);
+    // V4b measurement: k by the T(k) table of the last verify's transmit under
+    // the caps a follower knows (rows, capacity; no boundary or concurrency cap).
+    if (chain_ && chain_->slot == slot && chain_->frames + 1 == frames_) {
+      const auto known = std::min({hooks_.max_verify_rows, static_cast<std::size_t>(states_.capacity(slot) - at),
+                                   drafts->count + 1});
+      chain_->k_snap = known < 2 ? 0
+                                 : chain_->table.choose({drafts->drafts.data(), drafts->count},
+                                                        {drafts->confidence.data(), drafts->count}, known - 1);
+    }
     ++dspark_k_hist_.at(k);
     if (k == 0) {
       plain_choice_ = std::pair{slot, at};  // T(0) times this plain step (step())
@@ -1636,6 +1651,36 @@ class SessionReplica final {
     ++redrafts_;
     run_draft(last, kept, true, sampling);
   }
+  // V4b measurement (rank 0, no behaviour change): could a follower have
+  // started the next verify of a DSpark verify V_n (draft_ahead) without its
+  // frames? True when rank 0's next two frames are COMMIT(kept = V_n's bound)
+  // and a DSpark VERIFY of the same slot (no SELECT, CHECKPOINT or other frame
+  // in between, no boundary cap); k additionally agrees when the T(k) table
+  // of V_n's transmit picks the same k under the caps a follower knows.
+  struct Chain final {
+    std::size_t slot{};
+    std::uint64_t frames{};  // frames_ after V_n's VERIFY
+    std::size_t bound{}, kept{};
+    std::optional<std::size_t> k_snap;
+    DsparkSchedule table;
+  };
+  void observe_chain(std::uint32_t opcode, std::uint32_t flags, std::span<const std::int64_t> values) {
+    if (chain_ && frames_ == chain_->frames && opcode == session_commit && !values.empty())
+      chain_->kept = static_cast<std::size_t>(values[0]);
+    else if (chain_ && frames_ == chain_->frames + 1) {
+      ++chain_tested_;
+      if (opcode == session_verify && (flags & session_draft) != 0 && chain_->kept == chain_->bound &&
+          states_.active() == chain_->slot) {
+        ++chain_shape_;
+        if (chain_->k_snap && *chain_->k_snap + 1 == chain_rows_) ++chain_k_;
+      }
+      chain_.reset();
+    } else if (chain_) {
+      ++chain_tested_;  // another frame first: not predictable
+      chain_.reset();
+    }
+    ++frames_;
+  }
   // V4b, rank 0: hooks_.warm with the next verify's candidate inputs.
   void warm_next(const std::optional<Drafts>& drafts) {
     if (!hooks_.warm || !drafts || drafts->count == 0 || hooks_.max_verify_rows < 2) return;
@@ -1794,6 +1839,7 @@ class SessionReplica final {
                 std::span<const std::int64_t> values) {
     require(!deferred_, "a frame while a deferred draft step is outstanding");
     require_negotiated();
+    if (opcode != session_health) observe_chain(opcode, flags, values);
     if (bank_) {
       complete_bank();
       const Command inner{opcode, flags, at, {values.begin(), values.end()}};
@@ -2021,6 +2067,12 @@ class SessionReplica final {
   // V4b (rank 0): deferred early draft step outstanding / count; warm calls.
   bool defer_draft_{false}, deferred_{false};
   std::uint64_t deferred_drafts_{}, warmed_{};
+  // V4b chain measurement (rank 0): frames sent (HEALTH excluded), the armed
+  // verify, the rows of the VERIFY being sent; tested / shape / shape + k.
+  std::uint64_t frames_{};
+  std::optional<Chain> chain_;
+  std::size_t chain_rows_{};
+  std::uint64_t chain_tested_{}, chain_shape_{}, chain_k_{};
   std::vector<std::optional<Drafts>> drafts_;
   // Rank 0 (M9c carry): rows of a slot's last verify committed when another
   // slot's work resolved it, not yet consumed by the engine: row j fed

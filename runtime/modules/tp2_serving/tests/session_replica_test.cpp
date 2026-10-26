@@ -2845,6 +2845,9 @@ void dspark_step_glue() {
         check(off.warms == 0 && on.warms > 0 && on.warm_misses == 0 && on.warm_hits == on.dspark_verifies,
               what + "every DSpark verify's inputs were warmed (" + std::to_string(on.warm_hits) + "/" +
                   std::to_string(on.dspark_verifies) + ", misses " + std::to_string(on.warm_misses) + ")");
+        check(on.dspark_report.find(" chain=") != std::string::npos &&
+                  on.dspark_report.find(" chain=0/") == std::string::npos,
+              what + "the chain measurement saw predictable verifies: " + on.dspark_report);
         check(on.dspark_report.find(" engram_warms=") != std::string::npos &&
                   (on.dspark_report.find(" deferred_drafts=0 ") == std::string::npos) == defer,
               what + "the report counts warms and deferred steps: " + on.dspark_report);
