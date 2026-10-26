@@ -166,16 +166,126 @@ eager crossover. The LM-head gather (126 / 505 / 758 KB at 1 / 4 / 6 rows) stays
 on the ring at the default; any smaller MAX_KB moves it between paths by k,
 deterministically per call.
 
+### Rounds 4-5: the capture-aware fold, the defaults, the per-layer graph
+
+After c50ef17 (`acquire()`/`fold()` and the ring's ordering event as external
+event nodes inside a capture) the R4 reduce captures in both modes; digests of
+the captured reduces equal the eager ones. RDMA with the serve defaults
+(DEVICES=2), NCCL as before; rank 0; us per call.
+
+| op | bytes | NCCL eager p50 / p99 | NCCL graph | RDMA eager p50 / p99 | RDMA graph |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| gather | 10 K | 34.5 / 171 | 47.4 | 19.4 / 22.4 | 16.9 |
+| gather | 20 K | 41.8 / 443 | 51.1 | 22.1 / 28.1 | 18.5 |
+| gather | 80 K | 52.2 / 410 | 77.2 | 32.9 / 43.7 | 29.7 |
+| gather | 120 K | 58.8 / 280 | 87.8 | 40.7 / 55.2 | 35.2 |
+| gather | 320 K | 115.8 / 270 | 137.3 | 65.6 / 91.6 | 63.0 |
+| gather | 1 M | 270.6 / 620 | 287.6 | 162.9 / 230 | 167.1 |
+| reduce_fp32 | 10 K | 32.7 / 388 | 52.6 | 22.5 / 25.6 | 18.4 |
+| reduce_fp32 | 20 K | 38.9 / 158 | 53.4 | 24.6 / 35.8 | 20.7 |
+| reduce_fp32 | 80 K | 55.2 / 189 | 78.3 | 35.7 / 44.0 | 31.6 |
+| reduce_fp32 | 120 K | 61.5 / 179 | 96.7 | 43.9 / 54.3 | 37.7 |
+| reduce_fp32 | 320 K | 119.7 / 464 | 157.6 | 68.7 / 84.7 | 67.2 |
+| reduce_fp32 | 1 M | 275.9 / 358 | 325.6 | 172.4 / 227 | 175.2 |
+
+(`reduce_bf16` within 1-2 us of `reduce_fp32` everywhere.)
+
+Per-layer graph bench (`--ops layer`): 12 kernels of 4 us busy time each, one
+WO-B R4 reduce of `bytes` after the sixth, one 10 KB Window gather at the end;
+40 layers back to back eager, or one layer captured once and replayed 40
+times. `layer_nocoll`: the same without collectives.
+
+| bytes | NCCL eager | NCCL graph | RDMA eager | RDMA graph | no collectives eager / graph |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 10 K | 129.4 | 799.2 | 109.0 | 92.2 | 73.7 / 55.3 |
+| 20 K | 137.8 | 811.9 | 111.6 | 94.4 | |
+| 80 K | 155.7 | 884.7 | 122.1 | 103.8 | |
+| 120 K | 163.1 | 917.1 | 128.7 | 110.8 | |
+| 320 K | 222.9 | 918.9 | 158.9 | 140.7 | |
+| 1 M | 381.8 | 1282.4 | 255.8 | 239.1 | |
+
+Reading: NCCL inside a replayed graph costs +670..900 us per layer here (two
+collectives), which reproduces exp9's -45 % (the cause inside NCCL's graph
+launch path remains an inference); the ring inside
+the same graph costs nothing extra and the graph recovers 17-18 us of launch
+idle per layer (the 12 launches' gaps: 73.7 -> 55.3 without collectives). The
+eager ring saves 20-34 us per layer against eager NCCL at decode sizes (two
+collectives). The serve's host idle per layer (knowledge.md: ~55 us incl.
+route drains and per-layer syncs) is more than this synthetic's 18 us, so the
+graph figure is a lower bound.
+
 ## Gates
 
-- Host: `mirage_tp2_rdma_plan_test` (new), `mirage_tp2_spmd_lifecycle_test`,
-  `mirage_tp2_n_rank_test`, `mirage_tp2_serving_test`,
-  `mirage_tp2_memory_protocol_test`: PASS in the image on bc70 (2026-10-26).
-- GPU: `mirage_deepseek_v41_mxfp4_colsplit4_test --rows`; the probe's digest
-  equality (gather + fold bits equal to NCCL's on every size, every rank).
+- Host (image on bc70, 2026-10-26): `mirage_tp2_rdma_plan_test` (new),
+  `mirage_tp2_spmd_lifecycle_test`, `mirage_tp2_n_rank_test` (world-4
+  bootstrap, proofs, fail-stop), `mirage_tp2_serving_test`,
+  `mirage_tp2_memory_protocol_test`: PASS.
+- GPU: `mirage_deepseek_v41_mxfp4_colsplit4_test --rows`: PASS (bc70, the
+  1f7dff3 build; the test does not link r4_fold.cu, so the later event change
+  does not touch it). Probe digests: 30 (op, size) groups over rounds 1-3,
+  NCCL and RDMA, eager and graph, one and two functions: all equal.
 - Live: the autoresearch harness's output identity after the main session's
-  deploy.
+  deploy (rank-order fold bits are NCCL's by construction; this gate proves the
+  serve wiring).
+
+## Deploy (main session)
+
+- Binary: a serve built with `-DMIRAGE_BUILD_RDMA_GATHER=ON`. Main's
+  `build.sh` does not set it and mounts no verbs headers/libraries: either add
+  the option plus the mounts of `c1/build.sh` (`/usr/include/infiniband`,
+  `/usr/include/rdma`, `libibverbs.so{,.1,.1.14.50.0}`, `libnl-3.so.200`,
+  `libnl-route-3.so.200`) or release `SERVE_PATH=/home/null/tp4-agents/c1/out/
+  native/experiments/deepseek_v41/layer0_ffn/mirage_deepseek_v41_serve`
+  (branch ee08ae1). A serve without the library fails closed at start when the
+  switch is set ("needs a serve built with MIRAGE_BUILD_RDMA_GATHER=ON").
+- Switch: `MIRAGE_V41_RDMA_GATHER=1` in tp4.conf `EXTRA_RANK_ENV` (every rank;
+  the hello refuses a mix). Defaults otherwise (DEVICES=2, MAX_KB=1024, SLOTS=8,
+  proxy on the last CPU, 300 s progress timeout). The start-up log prints
+  `RDMA gather rank r of 4: ... link to rank ..: rocep1s0fX(gid ..), roceP2p1s0fX(..)
+  ...; relays rank a to rank b` and `rdma_pinned=41943040` in the Rule H line.
+- Rollback: unset the switch on every rank (the same binary runs NCCL alone;
+  the hello word is 0). No stage, target or model change.
+- Degraded cabling: the default DEVICES=2 needs both PCIe functions of every
+  cable up (`plan_ring` refuses a cable with one pair: fail closed at start,
+  "a cable has fewer device pairs than requested"); with a P2 function down,
+  set `MIRAGE_V41_RDMA_GATHER_DEVICES=1` on every rank (it is in the
+  agreement word; `_CPU` and `_TIMEOUT_S` are not and may differ per rank).
+- The built serve in `c1/out` is from ee08ae1; the two later commits
+  (1b25198 driver/table, a50f16e docs) change no binary.
+- Code default stays off; flipping it (one line in
+  `rdma_gather_config_from_env`) is a follow-up once the live identity run
+  passes.
 
 ## Phases and predicted T(k)
 
-Filled after the probe.
+Per-call deltas (eager p50, NCCL -> RDMA with two functions): 10 K -15 us,
+20 K -14..-20, 80 K -19, 120 K -18, 160 K -21, 320 K -50, 758 K -81, 1 M -103,
+plus ~2-4 us per call of NCCL tail (1 % at 157-630 us). Per span of r rows the
+ring carries: 40 WO-B R4 reduces (r x 20 KB; r >= 9: the P1 BF16 gather, r x
+10 KB), the routed Window gathers (per-row `all_gather_fp32` at
+`v41_serve.cpp:1215`: 40 x r calls of 10 KB, unless the side communicator
+groups them), the LM-head gather (r x 126 KB), the embedding and Engram BF16
+reduces, the drafter's small gathers.
+
+- Phase 1 (done): the probe above.
+- Phase 2 (this branch, eager, under `ordered_reduce` + `all_gather_fp32`):
+  T(1 row) 37.3 -> ~36.0 ms (-1.3), T(4 rows) 57.5 -> ~54.2 (-3.3), T(6 rows)
+  66.9 -> ~62.3 (-4.6), i.e. -3.5 % .. -7 %; about +5 % tok/s at today's
+  tokens per verify. The routed-gather term (40 x r calls) is the largest and
+  the least certain: the live span trace lists reduce_fp32 = 40 and
+  reduce_bf16 = 3 calls per span but not the Window gathers (they are timed
+  by the OwnerStore's `collective_timing_`, `MIRAGE_V41_COLLECTIVE_TIMING=1`);
+  if the rows are grouped, that term is ~0.7 ms instead of 2-3 ms. Measured
+  live by the main session's A/B (arm I NCCL, arm J the switch on).
+- Phase 3 (one CUDA graph per layer kind with the ring's stage + collect
+  kernels inside; the capture-aware staging events of c50ef17 are the
+  prerequisite, the probe's `layer` op the first measurement): graph-mode
+  collectives are 17-38 us (10-120 K) against 19-44 eager, and the layer's
+  host launch idle goes: 17-18 us per layer in the synthetic (a lower bound;
+  knowledge.md counts ~55 us per layer in the serve incl. route drains and
+  syncs). Prediction: -1.5 .. -3 ms per step on top of phase 2 (T(1) ~33-34
+  ms). The exp9 Window-graph code (`MIRAGE_V41_WINDOW_GRAPH`) is no longer in
+  the serve, so this is new code: capture the FFN side of a layer (the
+  Window's kernels + the routed gather(s) + the WO-B reduce's gather and fold)
+  on one stream per graph with the same call sequence on every rank; NCCL
+  must stay outside every graph (+670..900 us per layer inside one here).

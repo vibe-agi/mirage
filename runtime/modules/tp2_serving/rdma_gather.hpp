@@ -86,7 +86,7 @@ inline std::uint64_t env_number(const char* name, std::uint64_t fallback, std::u
 }
 }  // namespace rdma_gather_detail
 
-// MIRAGE_V41_RDMA_GATHER (0/1, default 0) turns the ring on; with it
+// MIRAGE_V41_RDMA_GATHER (0/1; default 1 at world 4 in builds linking the ring, else 0); with it
 // MIRAGE_V41_RDMA_GATHER_MAX_KB (16..8192, default 1024: with two functions a
 // cable the ring wins up to there, docs/reports/2026-10-26-c1-rdma-gather.md;
 // 512 is the eager crossover with one), _SLOTS (2..64, default 8), _DEVICES
@@ -98,7 +98,15 @@ inline std::uint64_t env_number(const char* name, std::uint64_t fallback, std::u
 [[nodiscard]] inline std::optional<RdmaGatherConfig> rdma_gather_config_from_env(std::uint32_t rank,
                                                                                  std::uint32_t world) {
   using rdma_gather_detail::env_number;
-  if (env_number("MIRAGE_V41_RDMA_GATHER", 0, 0, 1) == 0) return std::nullopt;
+  // Default on at world 4 in builds that link the ring (MIRAGE_HAVE_RDMA_GATHER;
+  // live A/B 2026-10-26: +11 % tok/s, outputs identical); off otherwise.
+  // MIRAGE_V41_RDMA_GATHER=0 on every rank restores NCCL alone.
+#ifdef MIRAGE_HAVE_RDMA_GATHER
+  const std::uint64_t default_on = world == 4 ? 1 : 0;
+#else
+  const std::uint64_t default_on = 0;
+#endif
+  if (env_number("MIRAGE_V41_RDMA_GATHER", default_on, 0, 1) == 0) return std::nullopt;
   RdmaGatherConfig config;
   config.rank = rank;
   config.world = world;

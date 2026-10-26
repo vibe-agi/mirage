@@ -531,10 +531,11 @@ class SpmdCollective final {
   }
   [[nodiscard]] std::vector<std::byte> receive_blob(std::size_t index, std::uint32_t round, std::uint64_t tag) {
     std::vector<std::byte> blob, buffer(limits_.payload_bytes);
+    std::uint64_t total = 0;   // the first chunk's declared length binds every later chunk
     for (std::uint64_t c = 0;; ++c) {
       const auto received = detail::receive_frame(*peers_[index], links_[index], buffer, limits_,
                                                   activation_deadline(), cancelled_);
-      const auto total = received.header.session_id;
+      if (c == 0) total = received.header.session_id;
       detail::require(received.header == rdma_frame(index, round, tag, c, total) && total <= rdma_blob_limit &&
                           blob.size() + received.payload_bytes <= total,
                       "TP SPMD RDMA bootstrap frame of " + rank_name(index) + " differs");
