@@ -102,21 +102,47 @@ which is closest to the agentic replays. Pick the scale layout by kernel reuse; 
 difference between the two is within noise. Weight error (relative RMS): FP8 0.027, NVFP4 0.095,
 MXFP4 0.118.
 
-**Then, only for a variant that pays on both traces:**
+### 1.3 H8: the FP8 drafter head (built offline, branch `perf/d4-drafter-numerics`)
 
-1. Native FP8 head kernel `deepseek_v41.dspark_lm_head.tp4_local_fp8.v1`: E4M3 × UE8M0/128, 5 rows,
-   FP32 accumulate. It reuses M11's few-row FP8 path and has a CPU contract test against
-   `draft_numerics.fake_quantize`.
-2. Plan builder: two views (values + scales) in place of the BF16 head view, plus kernel contract and
-   fixture updates (`tests/fixtures/deepseek_v41_dspark/tiny_rank3_plan.json`). The drafter reserve
-   shrinks by ~164 MB per rank.
-3. Package derivation: quantize the four BF16 head quarters deterministically (same code as the
-   emulation, byte-identical across ranks), record sha256s, and re-ship through the M12 flow
-   (`m12_ship.sh`/`m12_host.sh` pattern: new tree, stage re-bind, rollback = pointer flip). Only the
-   head views are new artifacts; the rest keeps its acceptance record.
-4. Gates: native replay `accepted_k5`/`first_hit` within the paired prediction, rank identity
-   (`dspark_replay.py check`), `step_ms` −0.8; live, tokens/verify on the 44 replays plus the usual
-   output identity (harness digests, 44-replay compare, sampled, concurrency, tool calls).
+**Layout:** E4M3 values with one UE8M0 scale per 32 × 32 block (`fp8:32x32:ue8m0`). This is the
+checkpoint's own FP8 convention and the layout the FP8 gemvx twins already read (wo_a). A vocab
+quarter tiles exactly: 32,320 × 5,120 → 1,010 × 160 scales. Per rank it is 165,478,400 B values +
+161,600 B scales, against 330,956,800 B of BF16. This exact layout sits between the two measured
+FP8 variants (1×128 UE8M0, 128×128 FP32), which both passed; `d4_numerics.sh h8w32` measures it
+directly in the next window.
+
+**What is in place:**
+
+| Piece | Where | Checked |
+| --- | --- | --- |
+| Deterministic quantizer (row-chunked; fails closed unless every widened value is exact in BF16, the kernel's fold) | `src/mirage/adapters/deepseek_v41_dspark_head_fp8.py` | CPU tests: every E4M3 code, RNE ties, scale bounds, bit-equal to the emulation (`tests/test_deepseek_v41_dspark_head_fp8.py`) |
+| `mirage_v41_lm_head_fp8_rows`: 1..8 rows, one weight read, FP32 logits with `logits_ld`; wo_a's FP8 gemvx Tx 32 chain per row | `runtime/backends/deepseek_v41_ffn/cuda/decode_gemvx_v41.{cuh,cu}` | GPU gate `mirage_deepseek_v41_lm_head_fp8_rows_test` (bit-exact vs the single-row FP8 twin with FP32 output and vs tokens == 1, FP64 bound, drafter shape, rejected shapes; `--time` vs the M12 BF16 head): **not yet compiled or run** |
+| Plugin kind `lm_head_fp8` (kernel `deepseek_v41.dspark_lm_head.tp4_local_fp8.v1`, two split views, contract, launch) | `plugin_dspark_{nodes,launch}_v41.inc`, `dspark_glue_v41.h` | compiles in the window build |
+| `DsparkInventory.head_numerics` (bf16 default = M12, fp8): rank bytes, draft-step cost, package views (`resident.head.weight.rank{r}` fp8_e4m3 + `resident.head.scale.rank{r}` uint8), Plan node/contract/workspace/provider contract | `deepseek_v41_dspark{,_package,_plan}.py` | `tests/test_deepseek_v41_dspark_head_fp8_plan.py`; the BF16 Plan and package are unchanged (all dspark tests pass) |
+| Reserve | — | the FP8 drafter's derived reserve is ~164 MB below the pinned M12 `TP4_DSPARK_RESERVE_BYTES`, so it binds with the same ceiling and the same bank bytes (44,686,450); **no target-stage re-bind** |
+| CLI and ship | `build_package.py --dspark-head-numerics fp8`, `m9a_dspark_adopt_bc70.sh` (`HEAD_NUMERICS=fp8`: reserve ≤ the pin), `tp4/h8_bc70.sh`, `tp4/h8_host.sh` | syntax only |
+
+**Window procedure (service down):**
+
+1. **bc70** (CPU + disk, ~10 GB read per rank). With the H8 tree at `/home/null/tp4-agents/d1/src`:
+   - run `bash runtime/experiments/deepseek_v41/tp4/h8_bc70.sh dspark 0 1 2 3 && … h8_bc70.sh src`;
+   - it checks each rank's views before the head against the live M12 package byte for byte, the
+     same Expert index, and the head source digest; then it compiles the H8 Plans and ships
+     `rank$r-dspark-h8.tar` + `h8-src.tgz`.
+2. **Every host:** copy that rank's tar and `h8-src.tgz` to `/home/null/tp4-dspark-h8/ship`, then
+   run `h8_host.sh $r` (verify, unpack into the new tree `/home/null/tp4-dspark-h8`, adopt the bc70
+   Plan, bind at the M12 ceiling).
+3. **Serve:** build from a commit containing this branch (plugin + kernel) and run the GPU gate once
+   (`mirage_deepseek_v41_lm_head_fp8_rows_test --time`).
+4. **Native replay gate:**
+   - set `MIRAGE_V41_DSPARK_ACTIVATION=/home/null/tp4-dspark-h8/rank{rank}/dspark/activation.json`
+     (bank bytes unchanged) and `MIRAGE_V41_DSPARK_REPLAY=…code/prose-trace.bin`;
+   - expect `accepted_k5`/`first_hit` within the paired prediction of the code/prose M12 values,
+     rank identity (`dspark_replay.py check`), and `step_ms` about −0.8.
+5. **Live:** tokens/verify on the 44 replays and the harness, plus the usual output identity.
+
+**Rollback:** point `MIRAGE_V41_DSPARK_ACTIVATION` back at the M12 activation. The M12 tree, the
+target stages and the TP4 profile are not touched.
 
 Not pursued: lower-precision experts (already FP4). R (row skipping) needs its own emulation of the
 shortened block before it is worth building.

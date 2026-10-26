@@ -28,6 +28,7 @@ Example (Head, rank 0; see scratchpad v2 build script for the containers):
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import hashlib
 import json
 import os
@@ -990,7 +991,8 @@ def _build_tp4_dspark_stage(stage: Path, args) -> dict:
             "--source, --shard-receipt and --manifest are required")
     source = args.source.resolve()
     inspection, contract = load_tp4_source(source)
-    inv = dspark.load_inventory(source)
+    # D4 (H8): --dspark-head-numerics fp8 stores the head quarter as E4M3 + UE8M0 32x32 views.
+    inv = dataclasses.replace(dspark.load_inventory(source), head_numerics=args.dspark_head_numerics)
     records = dp.select_records(inspection.tensor_records, inv)
     identity = {"model_id": inspection.model_id, "revision": inspection.revision,
                 "source_layout_sha256": inspection.layout_sha256,
@@ -1017,7 +1019,7 @@ def _build_tp4_dspark_stage(stage: Path, args) -> dict:
     return {"phase": "tp4-dspark", **result}
 
 
-def _dspark_identity(source: Path, manifest: Path) -> tuple[dict, dict, object]:
+def _dspark_identity(source: Path, manifest: Path, head_numerics: str = "bf16") -> tuple[dict, dict, object]:
     """(identity, HF config, inventory) of the drafter at the official source."""
     from mirage.adapters import deepseek_v41_dspark as dspark
     from runtime.experiments.deepseek_v41.full_target_build.plan_build import load_tp4_source
@@ -1027,7 +1029,7 @@ def _dspark_identity(source: Path, manifest: Path) -> tuple[dict, dict, object]:
                 "source_manifest_sha256": digest(read(manifest, limit=1 << 30)),
                 "config_sha256": contract.config_canonical_sha256}
     config = json.loads(read(source / "config.json", limit=1 << 24))
-    return identity, config, dspark.load_inventory(source)
+    return identity, config, dataclasses.replace(dspark.load_inventory(source), head_numerics=head_numerics)
 
 
 def _adopt_tp4_dspark_stage(stage: Path, args) -> dict:
@@ -1051,7 +1053,7 @@ def _adopt_tp4_dspark_stage(stage: Path, args) -> dict:
         require(args.source is not None and args.manifest is not None,
                 "--source and --manifest are required (or --plan <plan.json>)")
         source = args.source.resolve()
-        identity, config, inventory = _dspark_identity(source, args.manifest)
+        identity, config, inventory = _dspark_identity(source, args.manifest, args.dspark_head_numerics)
         plan = compile_deepseek_v41_dspark_rank_plan(config, args.rank, inventory, identity=identity,
                                                      tokenizer_sha256=TP4_TOKENIZER_SHA256,
                                                      max_positions=ROPE_POSITIONS)
@@ -1118,6 +1120,9 @@ def main() -> None:
                         help="TP4 tp4-dspark-adopt: an already compiled drafter plan.json for this rank "
                              "(hosts without the official source; excludes --source/--manifest)")
     parser.add_argument("--workers", type=int, default=8, help="TP4 tp4-dspark: expert cut threads")
+    parser.add_argument("--dspark-head-numerics", choices=("bf16", "fp8"), default="bf16",
+                        help="TP4 tp4-dspark / tp4-dspark-adopt: the drafter head quarter's storage "
+                             "(bf16: the checkpoint rows, M12; fp8: E4M3 + UE8M0 32x32, D4 H8)")
     parser.add_argument("--buffered-io", action="store_true",
                         help="TP4 tp4-dspark: buffered writes instead of O_DIRECT")
     parser.add_argument("--literals", type=Path,
