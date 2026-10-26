@@ -1917,6 +1917,14 @@ class SessionReplica final {
          << " provisional " << bank_->provisional_rows << " last drawn " << bank_->states[bank_->active].last_drawn_token
          << "; held " << held_.size() << " inbox " << inbox_.size() << (await_ ? " awaiting" : "") << (go_ ? " go" : "")
          << "; position " << position() << ")";
+    // rank 0's pre-state as the envelope states it vs this rank's bank: sequence, then per slot (gen, pos, last).
+    const auto& v = raw.values;
+    if (v.size() >= 11) {
+      text << " envelope sequence " << resident_protocol::bits(v[1]) << " active " << v[4] - 1;
+      for (std::size_t slot = 0; slot < bank_->states.size() && 11 + 5 * slot + 4 < v.size(); ++slot)
+        text << " | slot " << slot << " rank0 pos " << v[11 + 5 * slot + 2] << " last " << v[11 + 5 * slot + 4]
+             << " here pos " << bank_->states[slot].snapshot.position << " last " << bank_->states[slot].last_drawn_token;
+    }
     return text.str();
   }
   void hold_commit(Command command) {
