@@ -36,7 +36,7 @@ def main():
     rows = load(out_dir)
     by = {}
     for r in rows:
-        if "op" not in r:
+        if "op" not in r or r["op"].startswith("layer"):
             continue
         by.setdefault((r["op"], r["bytes"]), {}).setdefault(r["mode"], []).append(r)
     problems = []

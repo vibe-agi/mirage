@@ -34,8 +34,10 @@ dist() {
 run() {
   local out=${1:?OUT_DIR}; mkdir -p "$out"
   local modes=${MODES:-"nccl rdma"} sizes=${SIZES:-10240,20480,81920,122880,327680,1048576}
-  local ops=${OPS:-gather,reduce_fp32,reduce_bf16} rounds=${ROUNDS:-500} graph=${GRAPH:-32} devices=${DEVICES:-1}
+  local ops=${OPS:-gather,reduce_fp32,reduce_bf16} rounds=${ROUNDS:-500} graph=${GRAPH:-32}
   local timeout_s=${TIMEOUT_S:-900}
+  # DEVICES unset: the serve's default (rdma_gather_config_from_env); set: that many functions a cable.
+  local devices_env=""; [ -n "${DEVICES:-}" ] && devices_env="-e MIRAGE_V41_RDMA_GATHER_DEVICES=$DEVICES"
   # The locks, in order; each holder writes its pid and keeps the lock until released below.
   for h in "${HOSTS[@]}"; do
     sshh "$h" "rm -f /home/null/tp4-agents/c1-hold.pid"
@@ -61,7 +63,7 @@ run() {
         -e NCCL_SWITCHLESS_RING_ONLY=1 -e NCCL_ALGO=Ring -e 'NCCL_PROTO=^LL128' -e NCCL_MIN_NCHANNELS=2 -e NCCL_MAX_NCHANNELS=2 \
         -e NCCL_BUFFSIZE=1048576 -e NCCL_RUNTIME_CONNECT=0 -e NCCL_IB_SUBNET_AWARE_ROUTING=1 -e NCCL_IB_SUBNET_PREFIX_LEN=24 \
         -e NCCL_IB_DISABLE=0 -e 'NCCL_IB_HCA==rocep1s0f0,rocep1s0f1,roceP2p1s0f0,roceP2p1s0f1' -e NCCL_SOCKET_IFNAME=wlP9s9 -e NCCL_NET_PLUGIN=none \
-        -e MIRAGE_TP2_ACTIVATION_DEADLINE_S=600 -e MIRAGE_V41_RDMA_GATHER=$rdma -e MIRAGE_V41_RDMA_GATHER_DEVICES=$devices \
+        -e MIRAGE_TP2_ACTIVATION_DEADLINE_S=600 -e MIRAGE_V41_RDMA_GATHER=$rdma $devices_env \
         --entrypoint /probe/probe $IMAGE --world 4 --rank $r --cluster ${LOCALS[$r]} ${PEERS[$r]} ${PORTS[$r]} /probe/probe.key $DEPLOYMENT $CONNECTION \
         --sizes $sizes --ops $ops --rounds $rounds --graph-calls $graph" > "$out/$mode-rank$r.log" 2>&1 &
       pids+=($!)
