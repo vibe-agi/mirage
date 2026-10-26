@@ -13,11 +13,13 @@
 //    keep each slot's token history = the tokens fed at positions 0 .. P-1;
 //  * hooks.draft runs the DSpark draft step first (its window update is always
 //    needed), then, when a token was drawn, looks up the longest earlier
-//    occurrence of the history's suffix (+ the drawn token) and replaces the
-//    DSpark drafts with the occurrence's continuation when its estimated
-//    throughput is higher. The replacement drafts carry confidence logits from
-//    the layer's acceptance table, so the replica's k rule (DsparkSchedule)
-//    picks their length with the measured T(k) as for DSpark drafts.
+//    occurrence of the history's suffix (+ the drawn token). Mode extend (1,
+//    default): when that occurrence's continuation equals all of DSpark's
+//    drafts, its next tokens are appended (up to 7 drafts = the span's 8
+//    rows). Mode replace (2, A/B): the continuation replaces DSpark's drafts
+//    when its estimated rate is higher. Suffix positions carry confidence
+//    logits from the layer's acceptance table, so the replica's k rule
+//    (DsparkSchedule) picks the length with the measured T(k).
 //
 // Rank identity: every decision is a function of token data only (histories, the
 // DSpark drafts — which the replica checks across ranks — and acceptance counts
@@ -147,8 +149,16 @@ class SuffixIndex final {
   std::array<std::vector<std::uint32_t>, kOrders.size()> prev_{};
 };
 
+// off: DSpark drafts unchanged. extend (default): when the suffix candidate
+// equals every DSpark draft, its continuation is appended up to k_max (the
+// live-trace study: +2.7 % at 7 drafts; DSpark alone already drafts most
+// copies). replace: the candidate replaces DSpark's drafts when its estimated
+// rate is higher (the study: -3 % overall, +3..9 % on edit turns; A/B only).
+enum class SuffixMode { off, extend, replace };
+
 struct SuffixConfig final {
   bool enabled{false};
+  SuffixMode mode{SuffixMode::extend};
   std::size_t k_max{7};  // max_span_rows - 1
   // T(k) in ms used for the rank-invariant choice between the two candidates
   // (never measured: wall time differs per rank). k = 0..7: the V3 production
@@ -208,8 +218,10 @@ class SuffixLayer final {
     SuffixConfig config;
     const char* text = std::getenv("MIRAGE_V41_DSPARK_SUFFIX");
     const std::string_view value = text ? text : "1";
-    if (value != "0" && value != "1") throw std::runtime_error("MIRAGE_V41_DSPARK_SUFFIX must be 0 or 1");
-    config.enabled = value == "1";
+    if (value != "0" && value != "1" && value != "2")
+      throw std::runtime_error("MIRAGE_V41_DSPARK_SUFFIX must be 0 (off), 1 (extend) or 2 (replace)");
+    config.enabled = value != "0";
+    config.mode = value == "0" ? SuffixMode::off : value == "1" ? SuffixMode::extend : SuffixMode::replace;
     return config;
   }
 
@@ -272,7 +284,13 @@ class SuffixLayer final {
       std::copy_n(tokens.begin() + static_cast<std::ptrdiff_t>(end + 1), count, candidate.begin());
     }
     history.truncate(anchor_length);
-    const bool agree = count != 0 && dspark.count != 0 && candidate[0] == dspark.drafts[0];
+    const auto dspark_count = std::min<std::size_t>(dspark.count, config_.k_max);
+    std::size_t valid = 0;  // DSpark's drafts before the first invalid one
+    while (valid < dspark_count && dspark.drafts[valid] >= 0) ++valid;
+    // agree: the candidate equals every valid DSpark draft (and has at least one)
+    const bool agree = count != 0 && valid != 0 && count >= valid &&
+                       std::equal(dspark.drafts.begin(), dspark.drafts.begin() + static_cast<std::ptrdiff_t>(valid),
+                                  candidate.begin());
     const auto key = SuffixStats::suffix_key(SuffixStats::bucket(m), agree);
     Pending next;
     next.anchor = request.anchor;
@@ -286,13 +304,33 @@ class SuffixLayer final {
     queue.push_back(next);
     if (++drafts_ % 512 == 0) report();
     if (count == 0) return dspark;
-    // Rank-invariant choice: the expected tokens per ms of each candidate under
-    // the fixed T table, DSpark's from its learned per-position acceptance.
     std::array<double, tp2_serving::max_draft_rows> p_suffix{}, p_dspark{};
     for (std::size_t j = 1; j <= count; ++j) p_suffix[j - 1] = stats_.p(key, j);
-    const auto dspark_count = std::min<std::size_t>(dspark.count, config_.k_max);
-    std::size_t valid = 0;
-    while (valid < dspark_count && dspark.drafts[valid] >= 0) ++valid;
+    const auto logit = [](double p) {
+      p = std::clamp(p, 1e-6, 1.0 - 1e-6);
+      return static_cast<float>(std::log(p / (1.0 - p)));
+    };
+    if (config_.mode == SuffixMode::extend) {
+      // Token-only decision: extend DSpark's drafts with the agreeing
+      // candidate's continuation. Confidences (rank 0's k rule only): the
+      // agreeing positions take the larger of DSpark's and the learned one.
+      if (!agree || count <= valid) return dspark;
+      ++suffix_chosen_;
+      tp2_serving::ReplicaDraft reply = dspark;
+      reply.count = count;
+      for (std::size_t j = 0; j < count; ++j) {
+        const auto learned = logit(p_suffix[j]);
+        if (j < valid) reply.confidence[j] = std::max(dspark.confidence[j], learned);
+        else {
+          reply.drafts[j] = candidate[j];
+          reply.confidence[j] = learned;
+        }
+      }
+      queue.back().chosen = true;
+      return reply;
+    }
+    // replace: the expected tokens per ms of each candidate under the fixed T
+    // table, DSpark's from its learned per-position acceptance.
     for (std::size_t j = 1; j <= valid; ++j) p_dspark[j - 1] = stats_.p(SuffixStats::dspark_key, j);
     const auto suffix_rate = best_rate({p_suffix.data(), count});
     const auto dspark_rate = best_rate({p_dspark.data(), valid});
@@ -301,10 +339,7 @@ class SuffixLayer final {
     tp2_serving::ReplicaDraft reply;
     reply.count = count;
     std::copy_n(candidate.begin(), count, reply.drafts.begin());
-    for (std::size_t j = 0; j < count; ++j) {
-      const double p = std::clamp(p_suffix[j], 1e-6, 1.0 - 1e-6);
-      reply.confidence[j] = static_cast<float>(std::log(p / (1.0 - p)));
-    }
+    for (std::size_t j = 0; j < count; ++j) reply.confidence[j] = logit(p_suffix[j]);
     queue.back().chosen = true;
     return reply;
   }

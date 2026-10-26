@@ -78,6 +78,7 @@ struct Mock final {
   std::size_t active{};
   std::uint64_t verify_at{};
   std::size_t verify_rows{};
+  std::size_t dspark_right{1};  // DSpark's first `dspark_right` drafts are the target's tokens
   tp2::ReplicaHooks hooks() {
     tp2::ReplicaHooks h;
     h.position = [this] { return position; };
@@ -98,7 +99,7 @@ struct Mock final {
       tp2::ReplicaDraft d;
       d.count = 5;
       for (std::size_t j = 0; j < 5; ++j) d.drafts[j] = 900000 + static_cast<std::int64_t>(j);
-      d.drafts[0] = sequence.at(request.anchor + 2);  // DSpark gets the first draft right
+      for (std::size_t j = 0; j < dspark_right; ++j) d.drafts[j] = sequence.at(request.anchor + 2 + j);
       d.confidence.fill(0.0F);
       return d;
     };
@@ -115,12 +116,16 @@ struct Run final {
   std::vector<std::vector<std::int64_t>> drafts;
 };
 
-Run drive(bool suffix_on, const std::vector<std::int64_t>& sequence, std::size_t prompt) {
+Run drive(ds::SuffixMode mode, const std::vector<std::int64_t>& sequence, std::size_t prompt,
+          std::size_t dspark_right = 1) {
+  const bool suffix_on = mode != ds::SuffixMode::off;
   Mock mock;
   mock.sequence = sequence;
+  mock.dspark_right = dspark_right;
   auto hooks = mock.hooks();
   ds::SuffixConfig config;
   config.enabled = suffix_on;
+  config.mode = mode;
   ds::SuffixLayer layer(config, 2, [&mock] { return mock.active; });
   layer.install(hooks);
   Run run;
@@ -141,7 +146,7 @@ Run drive(bool suffix_on, const std::vector<std::int64_t>& sequence, std::size_t
     token = drawn[bound - 1];
     anchor = mock.position - 1;
     d = hooks.draft({0, anchor, token, bound, true, std::nullopt});
-    if (d.count != 5 || d.drafts[1] != 900001) ++run.suffix_drafts;
+    if (d.count != 5 || (dspark_right < 2 && d.drafts[1] != 900001)) ++run.suffix_drafts;
   }
   expect(!suffix_on || layer.history_size(0) == mock.position, "the layer's history follows the session position");
   return run;
@@ -159,24 +164,36 @@ void copies_are_drafted() {
   for (int i = 0; i < 40; ++i) seq.push_back(300 + static_cast<std::int64_t>(rng() % 50));
   seq.insert(seq.end(), file.begin(), file.end());
   for (int i = 0; i < 40; ++i) seq.push_back(400 + static_cast<std::int64_t>(rng() % 50));
-  const auto off = drive(false, seq, prompt);
-  const auto on = drive(true, seq, prompt);
-  const auto on_again = drive(true, seq, prompt);
+  const auto tpf = [](const Run& r) { return static_cast<double>(r.tokens) / static_cast<double>(r.forwards); };
+  // replace (2): a weak DSpark (first draft only) is replaced on the copy
+  const auto off = drive(ds::SuffixMode::off, seq, prompt);
+  const auto on = drive(ds::SuffixMode::replace, seq, prompt);
+  const auto on_again = drive(ds::SuffixMode::replace, seq, prompt);
   expect(off.suffix_drafts == 0, "MIRAGE_V41_DSPARK_SUFFIX=0 passes the DSpark drafts through");
   expect(on.drafts == on_again.drafts, "identical calls give identical drafts (rank invariance)");
-  const double tpf_off = static_cast<double>(off.tokens) / static_cast<double>(off.forwards);
-  const double tpf_on = static_cast<double>(on.tokens) / static_cast<double>(on.forwards);
-  std::printf("copy case: tokens/forward DSpark-only %.2f, with suffix %.2f (%zu suffix drafts)\n", tpf_off, tpf_on,
-              on.suffix_drafts);
-  expect(on.suffix_drafts > 20 && tpf_on > tpf_off * 1.8, "the copied file is drafted from the prompt");
+  std::printf("copy case, replace: tokens/forward DSpark-only %.2f, with suffix %.2f (%zu suffix drafts)\n",
+              tpf(off), tpf(on), on.suffix_drafts);
+  expect(on.suffix_drafts > 20 && tpf(on) > tpf(off) * 1.8, "the copied file is drafted from the prompt");
+  // extend (1): a weak DSpark is left alone; an agreeing DSpark is extended to 7 drafts
+  const auto weak = drive(ds::SuffixMode::extend, seq, prompt);
+  expect(weak.suffix_drafts == 0 && weak.drafts == off.drafts, "extend never overrides a disagreeing DSpark");
+  const auto strong_off = drive(ds::SuffixMode::off, seq, prompt, 5);
+  const auto strong = drive(ds::SuffixMode::extend, seq, prompt, 5);
+  const auto strong_again = drive(ds::SuffixMode::extend, seq, prompt, 5);
+  expect(strong.drafts == strong_again.drafts, "extend: identical calls give identical drafts");
+  std::size_t longest = 0;
+  for (const auto& d : strong.drafts) longest = std::max(longest, d.size());
+  std::printf("copy case, extend: tokens/forward DSpark-only %.2f, extended %.2f (longest draft %zu)\n",
+              tpf(strong_off), tpf(strong), longest);
+  expect(longest == 7 && tpf(strong) > tpf(strong_off) * 1.05, "an agreeing copy is extended to 7 drafts");
 }
 
 void stays_out_of_the_way_without_copies() {
   std::mt19937 rng(5);
   std::vector<std::int64_t> seq;
   for (int i = 0; i < 1200; ++i) seq.push_back(static_cast<std::int64_t>(rng() % 100000));
-  const auto off = drive(false, seq, 200);
-  const auto on = drive(true, seq, 200);
+  const auto off = drive(ds::SuffixMode::off, seq, 200);
+  const auto on = drive(ds::SuffixMode::replace, seq, 200);
   const double tpf_off = static_cast<double>(off.tokens) / static_cast<double>(off.forwards);
   const double tpf_on = static_cast<double>(on.tokens) / static_cast<double>(on.forwards);
   std::printf("no-copy case: tokens/forward DSpark-only %.2f, with suffix %.2f (%zu suffix drafts)\n", tpf_off,
