@@ -115,6 +115,20 @@ class DraftModules:
             param.data.copy_(value.to(param.device).to(param.dtype))
         return count
 
+    def markov_head_weight(self) -> torch.nn.Parameter:
+        """The last stage's Markov head [vocab, rank] (not its embedding)."""
+        found = [p for n, p in self.mtp[-1].markov_head.named_parameters()
+                 if p.dim() == 2 and p.shape[0] == self.args.vocab_size and "embed" not in n]
+        require(len(found) == 1, "the Markov head weight is not unique")
+        return found[0]
+
+    def apply_numerics(self, head: str = "bf16", markov: str = "bf16") -> dict:
+        """D4: fake-quantize the head / Markov head (draft_numerics.py) after ``load``."""
+        import draft_numerics as dn
+
+        return {"head": dn.apply(self.head.weight, dn.parse(head)),
+                "markov_head": dn.apply(self.markov_head_weight(), dn.parse(markov))}
+
     def official_forward_spec(self, input_ids: torch.Tensor, main_hidden: torch.Tensor,
                               start_pos: int):
         """The unmodified official ``Transformer.forward_spec`` over these modules (it mutates
@@ -347,6 +361,41 @@ def summarize(steps: list[DraftStep], tokens: list[int]) -> dict:
     }
 
 
+def accepted_rows(drafts: torch.Tensor, anchors: torch.Tensor, tokens: list[int]) -> list[int]:
+    """accepted_drafts over packed recordings: drafts [S, B], anchors [S]."""
+    out = []
+    for row, anchor in zip(drafts.tolist(), anchors.tolist()):
+        count = 0
+        for i, draft in enumerate(row):
+            position = anchor + 2 + i
+            if position >= len(tokens) or tokens[position] != draft:
+                break
+            count += 1
+        out.append(count)
+    return out
+
+
+def paired_summary(a: dict, b: dict, tokens: list[int]) -> dict:
+    """D4: b against a on the same anchors (a = the unmodified drafter): per-row draft agreement
+    and the paired change of accepted drafts at k = 5 and under the confidence cap."""
+    import draft_numerics as dn
+
+    require(torch.equal(a["anchors"], b["anchors"]), "anchors differ")
+    acc_a = accepted_rows(a["drafts"], a["anchors"], tokens)
+    acc_b = accepted_rows(b["drafts"], b["anchors"], tokens)
+    cap_a = [min(x, confidence_k(c)) for x, c in zip(acc_a, a["confidence"])]
+    cap_b = [min(x, confidence_k(c)) for x, c in zip(acc_b, b["confidence"])]
+    n = len(acc_a)
+    return {
+        "row_agreement": [float((a["drafts"][:, i] == b["drafts"][:, i]).double().mean())
+                          for i in range(a["drafts"].size(1))],
+        "tokens_per_verify_k5": [1 + sum(acc_a) / n, 1 + sum(acc_b) / n],
+        "tokens_per_verify_capped": [1 + sum(cap_a) / n, 1 + sum(cap_b) / n],
+        "k5": dn.paired(acc_a, acc_b),
+        "capped": dn.paired(cap_a, cap_b),
+    }
+
+
 def agreement(a: torch.Tensor, b: torch.Tensor) -> float:
     """Fraction of equal greedy draft tokens ([S, B] each)."""
     require(a.shape == b.shape and a.numel() > 0, "draft tensors differ")
@@ -393,6 +442,7 @@ def _cli_record(ns) -> int:
     modules = DraftModules(official, args, ns.device)
     checkpoint = Checkpoint(ns.checkpoint)
     loaded = modules.load(checkpoint)
+    numerics = modules.apply_numerics(ns.head_numerics, ns.markov_numerics)
     reference = DSparkReference(modules)
     steps = record(reference, main_hidden, tokens, prefill, ns.limit)
     result = pack(steps, full_logits=ns.full_logits)
@@ -402,6 +452,7 @@ def _cli_record(ns) -> int:
         "label": "CPU-override" if ns.kernel_override else "official-kernels",
         "device": ns.device, "tensors_loaded": loaded, "bytes_read": checkpoint.bytes_read,
         "trace": str(ns.trace), "prefill": prefill, "environment": environment(torch),
+        "numerics": numerics,
     }, default=str))  # plain JSON values: the file loads with torch.load(weights_only=True)
     torch.save(result, ns.output)
     print(json.dumps(result["summary"], indent=2))
@@ -416,6 +467,21 @@ def _cli_compare(ns) -> int:
     return 0 if value >= 0.99 else 1
 
 
+def _cli_paired(ns) -> int:
+    a, b = torch.load(ns.a, map_location="cpu"), torch.load(ns.b, map_location="cpu")
+    tokens = [int(t) for t in torch.load(ns.trace, map_location="cpu")["tokens"].tolist()]
+    result = paired_summary(a, b, tokens)
+    if ns.saving_ms is not None:
+        # Break-even: the relative loss of tokens per verify must stay below the relative time
+        # saved per cycle (cycle = the production verify cycle, saving = the draft-step saving).
+        base, cand = result["tokens_per_verify_capped"]
+        loss = (base - cand) / base
+        result["break_even"] = {"relative_loss": loss, "relative_saving": ns.saving_ms / ns.cycle_ms,
+                                "pays": loss < ns.saving_ms / ns.cycle_ms}
+    print(json.dumps(result, indent=2))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -427,13 +493,22 @@ def main(argv: list[str] | None = None) -> int:
     rec.add_argument("--device", default="cuda")
     rec.add_argument("--limit", type=int)
     rec.add_argument("--full-logits", action="store_true")
+    rec.add_argument("--head-numerics", default="bf16",
+                     help="D4: head weight numerics (draft_numerics.py: bf16, fp8:RxC:fp32|ue8m0, mxfp4, nvfp4)")
+    rec.add_argument("--markov-numerics", default="bf16", help="D4: Markov head weight numerics")
     rec.add_argument("--kernel-override", type=Path,
                      help="CPU stand-in for kernel.py (runs are labelled CPU-override)")
     cmp_ = sub.add_parser("compare", help="greedy draft-token agreement of two recordings")
     cmp_.add_argument("a", type=Path)
     cmp_.add_argument("b", type=Path)
+    par = sub.add_parser("paired", help="D4: a candidate recording against the unmodified one")
+    par.add_argument("a", type=Path, help="the unmodified drafter's recording")
+    par.add_argument("b", type=Path, help="the candidate's recording (same trace)")
+    par.add_argument("trace", type=Path, help="the trace both recorded (its tokens)")
+    par.add_argument("--saving-ms", type=float, help="draft-step time the candidate saves")
+    par.add_argument("--cycle-ms", type=float, default=44.0, help="production verify cycle")
     ns = parser.parse_args(argv)
-    return _cli_record(ns) if ns.command == "record" else _cli_compare(ns)
+    return {"record": _cli_record, "compare": _cli_compare, "paired": _cli_paired}[ns.command](ns)
 
 
 if __name__ == "__main__":
