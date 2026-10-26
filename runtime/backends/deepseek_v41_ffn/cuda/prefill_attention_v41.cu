@@ -72,6 +72,12 @@ bool span_act_quant_twin_enabled() {
   }();
   return enabled;
 }
+// A1d: MIRAGE_V41_SPAN_QKV_SPLIT (unset or 1 = on, 0 = the replicated q_a /
+// kv). Read per call (a gate compares both in one process; equal on every rank).
+bool qkv_split_enabled() {
+  const char* value = std::getenv("MIRAGE_V41_SPAN_QKV_SPLIT");
+  return value == nullptr || value[0] != '0';
+}
 cudaError_t act_quant_span(const MirageV41Prefill& k, CUfunction function, const void* input, void* output,
                            void* scale, int groups, int rows, cudaStream_t stream) {
   if (rows > 0 && rows <= span_twin_rows() && span_act_quant_twin_enabled()) {
@@ -287,7 +293,7 @@ LayerKind layer_kind(int layer) {
 struct Layout {
   std::size_t x, x_fp8, x_scale, mhc, attn_pre, attn_post, attn_comb, kv_scale, window, q_a, q_fp8, q_scale, q, qc,
       index_q, index_scale, weights, compressor, compressor_scale, indices, o_lora, o_fp8, o_scale, partial, scores,
-      counts, block_counts, candidate_scratch, topk_scratch, gemm, total;
+      counts, block_counts, candidate_scratch, topk_scratch, gemm, qkv, total;
 };
 std::size_t align256(std::size_t v) { return (v + 255) & ~std::size_t{255}; }
 Layout layout(int layer, int rows) {
@@ -333,6 +339,8 @@ Layout layout(int layer, int rows) {
   l.candidate_scratch = kind.candidate_source ? take(kMirageV41CandidateScratchBytes) : at;
   l.topk_scratch = kind.index_source ? take(kMirageV41TopkScratchBytes) : at;
   l.gemm = take(fp8_gemm_scratch_bytes(rows, 5120));  // the largest K (q_a / kv)
+  // A1d: the TP4 q_a / kv split slots of spans ([4][slot]; 0 above the twin rows).
+  l.qkv = take(rows <= kSpanTwinMaxRows ? 4 * qkv_split_slot_bytes(rows) : 0);
   l.total = at;
   return l;
 }
@@ -814,8 +822,24 @@ cudaError_t mirage_v41_prefill_attention(const MirageV41Prefill* prefill, const 
   V5_TRY(cudaGetLastError());
   mark_stage("window_kv.ring_copy", stream);
   __nv_bfloat16* window_rows = combined + static_cast<std::size_t>(128 + P) * 512;
-  V5_TRY(fp8_gemm_rows(x_fp8 + static_cast<std::size_t>(P) * 5120, x_scale + static_cast<std::size_t>(P) * 160,
-                       a->wkv, a->wkv_scale, window_rows, 512, 512, 0, M - P, 512, 5120, gemm_scratch, stream));
+  // A1d: TP4 verify spans (window-KV rows == query rows) split the replicated
+  // wq_a / wkv by output columns over the ranks, then one rank-ordered byte
+  // all-gather and an unpack into q_a and the window-KV rows; step (6) then
+  // skips its q_a. Every column's chain is the replicated call's.
+  bool q_a_done = false;
+  if (F > 0 && P == W && F <= kSpanTwinMaxRows && a->world == 4 && a->all_gather != nullptr && qkv_split_enabled()) {
+    void* slots = base + l.qkv;
+    V5_TRY(qkv_split_rows(x_fp8 + static_cast<std::size_t>(P) * 5120, x_scale + static_cast<std::size_t>(P) * 160,
+                          a->wq_a, a->wq_a_scale, a->wkv, a->wkv_scale, a->rank, F, slots, stream));
+    mark_stage("window_kv.qkv_split", stream);
+    if (!a->all_gather(a->collective, slots, qkv_split_slot_bytes(F), stream)) return cudaErrorLaunchFailure;
+    mark_stage("window_kv.qkv_gather", stream);
+    V5_TRY(qkv_split_unpack(slots, F, q_a, window_rows, 512, stream));
+    q_a_done = true;
+  } else {
+    V5_TRY(fp8_gemm_rows(x_fp8 + static_cast<std::size_t>(P) * 5120, x_scale + static_cast<std::size_t>(P) * 160,
+                         a->wkv, a->wkv_scale, window_rows, 512, 512, 0, M - P, 512, 5120, gemm_scratch, stream));
+  }
   mark_stage("window_kv.gemm", stream);
   V5_TRY(rmsnorm(k, window_rows, a->kv_norm, window_rows, 512, M - P, stream));
   V5_TRY(rope_rows(window_rows, 512, 0, window_rows, 512, 0, 1, rope, p0 + P, 1, M - P, false, stream));
@@ -848,8 +872,9 @@ cudaError_t mirage_v41_prefill_attention(const MirageV41Prefill* prefill, const 
   }
   // (6) Queries of the full rows: q_a, q_norm, quant_q_lora, q_b, RoPE (-> chunk-major).
   if (F > 0) {
-    V5_TRY(fp8_gemm_rows(x_fp8 + static_cast<std::size_t>(W) * 5120, x_scale + static_cast<std::size_t>(W) * 160,
-                         a->wq_a, a->wq_a_scale, q_a, 1280, 1280, 0, F, 1280, 5120, gemm_scratch, stream));
+    if (!q_a_done)
+      V5_TRY(fp8_gemm_rows(x_fp8 + static_cast<std::size_t>(W) * 5120, x_scale + static_cast<std::size_t>(W) * 160,
+                           a->wq_a, a->wq_a_scale, q_a, 1280, 1280, 0, F, 1280, 5120, gemm_scratch, stream));
     mark_stage("q.q_a", stream);
     V5_TRY(rmsnorm(k, q_a, a->q_norm, q_a, 1280, F, stream));
     V5_TRY(act_quant_span(k, k.act_q_lora, q_a, q_fp8, q_scale, 40, F, stream));

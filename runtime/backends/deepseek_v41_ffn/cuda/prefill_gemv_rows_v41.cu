@@ -288,37 +288,61 @@ __global__ void __launch_bounds__(kThreads) fp8_gemv_rows(const std::uint8_t* __
 // chunk of all 16 rows next to its 8 weight rows (A is re-read per warp from
 // L2; the weights, which bound the time, are still read once). Split 1 only;
 // per element the MMA, FMUL and FFMA chain of fp8_gemv_rows<..., 16> above.
-template <int K, int Stages, int Chunk>
+// A1d: Warps per CTA is a parameter (1 for the TP4 column-split q_a / kv,
+// whose per-rank slices are 320 / 128 columns), and a second matrix over the
+// same A may follow in the same launch (CTAs from second.cta0 on).
+struct StreamSecond {
+  const std::uint8_t* b;
+  const std::uint8_t* scales_b;
+  __nv_bfloat16* c;
+  long long ldc;
+  int split;
+  int cta0;  // 0x7fffffff: none
+};
+constexpr StreamSecond kNoStreamSecond{nullptr, nullptr, nullptr, 0, 1, 0x7fffffff};
+
+template <int K, int Stages, int Chunk, int Warps = kWarps>
 struct SmemStream {
   static constexpr int blocks = K / 32;
   static constexpr int row_bytes = Chunk + 16;
   static constexpr int b_bytes = 8 * row_bytes;
   static constexpr int slot_bytes = b_bytes + 16 * row_bytes;
   static constexpr int ring = 0;
-  static constexpr int sa_raw = ring + kWarps * Stages * slot_bytes;
+  static constexpr int sa_raw = ring + Warps * Stages * slot_bytes;
   static constexpr int sb_raw = sa_raw + 16 * blocks;
   static constexpr int sa = (sb_raw + blocks + 15) / 16 * 16;
   static constexpr int sb = sa + 16 * blocks * 4;
   static constexpr int bytes = sb + blocks * 4;
 };
 
-template <int K, int Stages, int Chunk, int Prefetch>
-__global__ void __launch_bounds__(kThreads) fp8_gemv_rows16_stream(const std::uint8_t* __restrict__ a,
-                                                                   const std::uint8_t* __restrict__ b,
-                                                                   __nv_bfloat16* __restrict__ c, long long ldc,
-                                                                   int split, long long split_stride,
-                                                                   const std::uint8_t* __restrict__ scales_a,
-                                                                   const std::uint8_t* __restrict__ scales_b,
-                                                                   int rows) {
+template <int K, int Stages, int Chunk, int Prefetch, int Warps = kWarps>
+__global__ void __launch_bounds__(Warps * 32) fp8_gemv_rows16_stream(const std::uint8_t* __restrict__ a,
+                                                                     const std::uint8_t* __restrict__ b,
+                                                                     __nv_bfloat16* __restrict__ c, long long ldc,
+                                                                     int split, long long split_stride,
+                                                                     const std::uint8_t* __restrict__ scales_a,
+                                                                     const std::uint8_t* __restrict__ scales_b,
+                                                                     int rows, StreamSecond second) {
   MIRAGE_V41_PDL_ENTRY();
-  using L = SmemStream<K, Stages, Chunk>;
+  using L = SmemStream<K, Stages, Chunk, Warps>;
+  constexpr int threads = Warps * 32;
   constexpr int blocks = L::blocks;
   constexpr int stage_blocks = Chunk / 32;
   constexpr int steps = blocks / stage_blocks;
   constexpr int row_chunks = Chunk / 16;
   static_assert(K % 128 == 0 && Chunk % 32 == 0 && blocks % stage_blocks == 0);
   static_assert((8 * row_chunks) % 32 == 0 && Stages >= 2 && steps >= Stages - 1);
-  static_assert(blocks % 4 == 0 && blocks / 4 <= kThreads);
+  static_assert(blocks % 4 == 0);
+  int cta = static_cast<int>(blockIdx.x);
+  if (cta >= second.cta0) {  // the second matrix's CTAs run the same code on it
+    b = second.b;
+    scales_b = second.scales_b;
+    c = second.c;
+    ldc = second.ldc;
+    split = second.split;
+    split_stride = 0;
+    cta -= second.cta0;
+  }
   extern __shared__ __align__(16) std::uint8_t smem[];
   std::uint8_t* const ring = smem + L::ring;
   std::uint8_t* const sa_bytes = smem + L::sa_raw;
@@ -329,7 +353,7 @@ __global__ void __launch_bounds__(kThreads) fp8_gemv_rows16_stream(const std::ui
   const int thread = static_cast<int>(threadIdx.x);
   const int warp = thread >> 5, lane = thread & 31;
   const int group = lane >> 2, quad = lane & 3;
-  const int cta_column0 = static_cast<int>(blockIdx.x) * kWarps * 8;
+  const int cta_column0 = cta * Warps * 8;
   const int column0 = cta_column0 + warp * 8;
   const std::uint8_t* b_rows = b + static_cast<std::size_t>(column0) * K;
   std::uint8_t* slots = ring + warp * Stages * L::slot_bytes;
@@ -353,10 +377,10 @@ __global__ void __launch_bounds__(kThreads) fp8_gemv_rows16_stream(const std::ui
     }
   };
   issue(0);
-  for (int word = thread; word < rows * (blocks / 4); word += kThreads)
+  for (int word = thread; word < rows * (blocks / 4); word += threads)
     copy4(sa_bytes + word * 4, scales_a + static_cast<std::size_t>(word) * 4);
-  if (thread < blocks / 4)
-    copy4(sb_bytes + thread * 4, scales_b + static_cast<std::size_t>(cta_column0 / 32) * blocks + thread * 4);
+  for (int word = thread; word < blocks / 4; word += threads)
+    copy4(sb_bytes + word * 4, scales_b + static_cast<std::size_t>(cta_column0 / 32) * blocks + word * 4);
   commit_group();
 #pragma unroll
   for (int step = 1; step < Stages - 1; ++step) {
@@ -365,8 +389,8 @@ __global__ void __launch_bounds__(kThreads) fp8_gemv_rows16_stream(const std::ui
   }
   wait_pending<Stages - 2>();
   __syncthreads();
-  for (int i = thread; i < rows * blocks; i += kThreads) sa_shared[i] = ue8m0_to_float(sa_bytes[i]);
-  for (int i = thread; i < blocks; i += kThreads) sb_shared[i] = ue8m0_to_float(sb_bytes[i]);
+  for (int i = thread; i < rows * blocks; i += threads) sa_shared[i] = ue8m0_to_float(sa_bytes[i]);
+  for (int i = thread; i < blocks; i += threads) sb_shared[i] = ue8m0_to_float(sb_bytes[i]);
   __syncthreads();
 
   const bool live = group < rows, live_high = group + 8 < rows;
@@ -423,7 +447,29 @@ cudaError_t launch_rows16_stream(const void* a, const void* a_scale, const void*
   pdl_launch(fp8_gemv_rows16_stream<K, Stages, Chunk, Prefetch>, dim3(static_cast<unsigned>(n / columns_per_cta)),
              dim3(kThreads), smem, stream, static_cast<const std::uint8_t*>(a), static_cast<const std::uint8_t*>(b),
              static_cast<__nv_bfloat16*>(c), ldc, split, split_stride, static_cast<const std::uint8_t*>(a_scale),
-             static_cast<const std::uint8_t*>(b_scale), rows);
+             static_cast<const std::uint8_t*>(b_scale), rows, kNoStreamSecond);
+  return cudaGetLastError();
+}
+
+// A1d: one TP4 rank's column slices of two K = 5120 matrices (q_a [n0 columns],
+// kv [n1 columns]) over the same A rows in one launch of 1-warp CTAs (8 columns
+// each: 40 + 16 CTAs at the TP4 slices), 5 stages of 256-byte chunks (two CTAs per SM).
+cudaError_t launch_split_pair(const void* a, const void* a_scale, const void* b0, const void* b0_scale, void* c0,
+                              long long ldc0, int n0, const void* b1, const void* b1_scale, void* c1, long long ldc1,
+                              int n1, int rows, cudaStream_t stream) {
+  constexpr int K = 5120, Stages = 5, Chunk = 256, Prefetch = 256, Warps = 1;
+  constexpr int smem = SmemStream<K, Stages, Chunk, Warps>::bytes;
+  static_assert(smem <= kMaxSmem / 2, "two CTAs per SM");
+  if (n0 % 8 != 0 || n1 % 8 != 0 || rows < 1 || rows > kSpanTwinMaxRows) return cudaErrorInvalidValue;
+  static const cudaError_t configured = cudaFuncSetAttribute(
+      fp8_gemv_rows16_stream<K, Stages, Chunk, Prefetch, Warps>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+  if (configured != cudaSuccess) return configured;
+  const StreamSecond second{static_cast<const std::uint8_t*>(b1), static_cast<const std::uint8_t*>(b1_scale),
+                            static_cast<__nv_bfloat16*>(c1), ldc1, n1, n0 / 8};
+  pdl_launch(fp8_gemv_rows16_stream<K, Stages, Chunk, Prefetch, Warps>, dim3(static_cast<unsigned>((n0 + n1) / 8)),
+             dim3(Warps * 32), smem, stream, static_cast<const std::uint8_t*>(a), static_cast<const std::uint8_t*>(b0),
+             static_cast<__nv_bfloat16*>(c0), ldc0, n0, 0LL, static_cast<const std::uint8_t*>(a_scale),
+             static_cast<const std::uint8_t*>(b0_scale), rows, second);
   return cudaGetLastError();
 }
 
@@ -527,6 +573,60 @@ cudaError_t fp8_gemv_rows(const void* a, const void* a_scale, const void* b, con
     return launch_rows<6144, 1, 3, 256, 256, 8>(a, a_scale, b, b_scale, c, ldc, split, split_stride, rows, n, stream);
   }
   return cudaErrorInvalidValue;
+}
+
+// ---- A1d: TP4 column split of the span's q_a / kv projections -----------------
+std::size_t qkv_split_slot_bytes(int rows) {
+  return static_cast<std::size_t>(rows) * (kQaSlice + kKvSlice) * 2;
+}
+
+cudaError_t qkv_split_rows(const void* a, const void* a_scale, const void* wq_a, const void* wq_a_scale,
+                           const void* wkv, const void* wkv_scale, int rank, int rows, void* staging,
+                           cudaStream_t stream) {
+  if (a == nullptr || a_scale == nullptr || wq_a == nullptr || wq_a_scale == nullptr || wkv == nullptr ||
+      wkv_scale == nullptr || staging == nullptr || rank < 0 || rank >= 4 || rows < 1 || rows > kSpanTwinMaxRows ||
+      misaligned(a, 16) || misaligned(wq_a, 16) || misaligned(wkv, 16) || misaligned(staging, 16) ||
+      misaligned(a_scale, 4) || misaligned(wq_a_scale, 4) || misaligned(wkv_scale, 4))
+    return cudaErrorInvalidValue;
+  constexpr int K = 5120;
+  auto* slot = static_cast<__nv_bfloat16*>(staging) + static_cast<std::size_t>(rank) * qkv_split_slot_bytes(rows) / 2;
+  // Rank r: wq_a rows (output columns) [320 r, +320), scale rows [10 r, +10);
+  // wkv rows [128 r, +128), scale rows [4 r, +4) (32-row scale blocks).
+  return launch_split_pair(
+      a, a_scale, static_cast<const std::uint8_t*>(wq_a) + static_cast<std::size_t>(rank) * kQaSlice * K,
+      static_cast<const std::uint8_t*>(wq_a_scale) + static_cast<std::size_t>(rank) * (kQaSlice / 32) * (K / 32),
+      slot, kQaSlice, kQaSlice, static_cast<const std::uint8_t*>(wkv) + static_cast<std::size_t>(rank) * kKvSlice * K,
+      static_cast<const std::uint8_t*>(wkv_scale) + static_cast<std::size_t>(rank) * (kKvSlice / 32) * (K / 32),
+      slot + static_cast<std::size_t>(rows) * kQaSlice, kKvSlice, kKvSlice, rows, stream);
+}
+
+namespace {
+// The gathered rank slots [4][q: rows x 320 | kv: rows x 128] (bf16) back to
+// q_a [rows][1280] and the window-KV rows [rows][ld_kv] (512 columns).
+__global__ void qkv_unpack(const uint4* __restrict__ staging, int rows, uint4* __restrict__ q_a,
+                           uint4* __restrict__ kv, long long ld_kv_vectors) {
+  MIRAGE_V41_PDL_ENTRY();
+  constexpr int q_vectors = kQaSlice * 2 / 16, kv_vectors = kKvSlice * 2 / 16;  // 40, 16 per row
+  const int s = static_cast<int>(blockIdx.x) / rows, r = static_cast<int>(blockIdx.x) % rows;
+  const int v = static_cast<int>(threadIdx.x);
+  const uint4* slot = staging + static_cast<std::size_t>(s) * rows * (q_vectors + kv_vectors);
+  if (v < q_vectors)
+    q_a[static_cast<std::size_t>(r) * (4 * q_vectors) + s * q_vectors + v] =
+        slot[static_cast<std::size_t>(r) * q_vectors + v];
+  else if (v < q_vectors + kv_vectors)
+    kv[static_cast<std::size_t>(r) * ld_kv_vectors + s * kv_vectors + (v - q_vectors)] =
+        slot[static_cast<std::size_t>(rows) * q_vectors + static_cast<std::size_t>(r) * kv_vectors + (v - q_vectors)];
+}
+}  // namespace
+
+cudaError_t qkv_split_unpack(const void* staging, int rows, void* q_a, void* kv, long long ld_kv,
+                             cudaStream_t stream) {
+  if (staging == nullptr || q_a == nullptr || kv == nullptr || rows < 1 || misaligned(staging, 16) ||
+      misaligned(q_a, 16) || misaligned(kv, 16) || ld_kv % 8 != 0)
+    return cudaErrorInvalidValue;
+  pdl_launch(qkv_unpack, dim3(static_cast<unsigned>(4 * rows)), dim3(64), 0, stream,
+             static_cast<const uint4*>(staging), rows, static_cast<uint4*>(q_a), static_cast<uint4*>(kv), ld_kv / 8);
+  return cudaGetLastError();
 }
 
 namespace {

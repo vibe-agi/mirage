@@ -41,6 +41,7 @@
 //        [--bench-span [--span-rank=0] [--span-p0=300,16384] [--span-w=1,4,6] [--span-chains=2,20]]
 //        [--tp4-span-ab [--span-p0=..] [--span-w=..]]  (TP4 verify spans: L1 schedules vs pre-L1, one GPU)
 //        [--tp4-indexer-split [--span-p0=..] [--span-w=..]]  (TP4 span Indexer, 4 emulated ranks vs one GPU)
+//        [--tp4-qkv-split [--span-p0=..] [--span-w=..]]  (A1d: q_a / kv column split, 4 emulated ranks, on vs off)
 #include "mirage/backends/deepseek_v41_ffn/decode_gemvx_v41.h"
 #include "mirage/backends/deepseek_v41_ffn/decode_twins_v41.h"
 #include "mirage/backends/deepseek_v41_ffn/plugin.hpp"
@@ -3334,6 +3335,223 @@ bool tp4_all_gather(void* opaque, void* data, std::size_t part_bytes, cudaStream
   return true;
 }
 
+// R4 FP32 all-reduce of four emulated ranks (dtype 1 only: the span WO-B
+// reduce): every rank gets ((x0 + x1) + x2) + x3 per element, in place.
+__global__ void r4_fold_fp32(const float* x0, const float* x1, const float* x2, const float* x3, float* out,
+                             long long count) {
+  const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < count) out[i] = __fadd_rn(__fadd_rn(__fadd_rn(x0[i], x1[i]), x2[i]), x3[i]);
+}
+struct Tp4Reduce {
+  Tp4Gather tp;
+  std::array<Buffer, 4> temp;
+};
+struct Tp4ReduceHook {
+  Tp4Reduce* tr;
+  int rank;
+};
+bool tp4_all_reduce(void* opaque, void* data, std::size_t count, int dtype, cudaStream_t stream) {
+  auto* h = static_cast<Tp4ReduceHook*>(opaque);
+  Tp4Gather& tp = h->tr->tp;
+  const int r = h->rank;
+  if (dtype != 1) return false;
+  Buffer& temp = h->tr->temp[static_cast<std::size_t>(r)];
+  if (temp.bytes < count * 4) temp = Buffer(count * 4);
+  tp.data[r] = data;
+  if (cudaEventRecord(tp.ready[r], stream) != cudaSuccess) return false;
+  tp.barrier();
+  for (int o = 0; o < 4; ++o)
+    if (o != r && cudaStreamWaitEvent(stream, tp.ready[o]) != cudaSuccess) return false;
+  r4_fold_fp32<<<static_cast<unsigned>((count + 255) / 256), 256, 0, stream>>>(
+      static_cast<const float*>(tp.data[0]), static_cast<const float*>(tp.data[1]),
+      static_cast<const float*>(tp.data[2]), static_cast<const float*>(tp.data[3]), temp.as<float>(),
+      static_cast<long long>(count));
+  if (cudaEventRecord(tp.copied[r], stream) != cudaSuccess) return false;
+  tp.barrier();  // every rank has read every input
+  for (int o = 0; o < 4; ++o)
+    if (o != r && cudaStreamWaitEvent(stream, tp.copied[o]) != cudaSuccess) return false;
+  return cudaMemcpyAsync(data, temp.p, count * 4, cudaMemcpyDeviceToDevice, stream) == cudaSuccess;
+}
+struct Tp4Hooks {  // one opaque for both hooks of a rank
+  Tp4Hook gather;
+  Tp4ReduceHook reduce;
+};
+bool tp4_hooks_gather(void* opaque, void* data, std::size_t part_bytes, cudaStream_t stream) {
+  return tp4_all_gather(&static_cast<Tp4Hooks*>(opaque)->gather, data, part_bytes, stream);
+}
+bool tp4_hooks_reduce(void* opaque, void* data, std::size_t count, int dtype, cudaStream_t stream) {
+  return tp4_all_reduce(&static_cast<Tp4Hooks*>(opaque)->reduce, data, count, dtype, stream);
+}
+
+// A1d gate (--tp4-qkv-split): (1) component: the four ranks' column-split
+// q_a / kv slices, unpacked from the shared slot buffer, against fp8_gemm_rows
+// of the whole wq_a / wkv, zero tolerance, w = 1..16; (2) the whole attention
+// side on four emulated ranks (host threads, one GPU, byte all-gather and R4
+// FP32 all-reduce) with MIRAGE_V41_SPAN_QKV_SPLIT=1 against =0: every rank's
+// row buffers and session state after the chain, zero tolerance.
+void tp4_qkv_split_gate(Gates& g, const MirageV41Prefill* k, const std::vector<int>& positions_in,
+                        const std::vector<int>& widths_in) {
+  constexpr int world = 4;
+  const std::vector<int> positions = positions_in.empty() ? std::vector<int>{300, 2045, 16383} : positions_in;
+  const std::vector<int> widths = widths_in.empty() ? std::vector<int>{1, 2, 3, 4, 8, 9, 12, 16} : widths_in;
+  const std::size_t cap =
+      std::max<std::size_t>(8, static_cast<std::size_t>(*std::max_element(widths.begin(), widths.end())));
+  // (1) component
+  {
+    Buffer a(cap * 5120), as(cap * 160), wq(1280ULL * 5120), wqs(40ULL * 160), wk(512ULL * 5120), wks(16ULL * 160);
+    rand_fp8(a.p, a.bytes, 401, 448.0F);
+    rand_u8(as.p, as.bytes, 402, 110, 130);
+    rand_fp8(wq.p, wq.bytes, 403, 448.0F);
+    rand_u8(wqs.p, wqs.bytes, 404, 100, 140);
+    rand_fp8(wk.p, wk.bytes, 405, 448.0F);
+    rand_u8(wks.p, wks.bytes, 406, 100, 140);
+    Buffer ref_q(cap * 1280 * 2), ref_kv(cap * 512 * 2), q(ref_q.bytes), kv(ref_kv.bytes),
+        staging(4 * pf::qkv_split_slot_bytes(static_cast<int>(cap))), scratch(pf::fp8_gemm_scratch_bytes(32, 5120));
+    for (int w : widths) {
+      CK(cudaMemset(q.p, 0x5a, q.bytes));
+      CK(cudaMemset(kv.p, 0x5a, kv.bytes));
+      CK(pf::fp8_gemm_rows(a.p, as.p, wq.p, wqs.p, ref_q.p, 1280, 1280, 0, w, 1280, 5120, scratch.p, nullptr));
+      CK(pf::fp8_gemm_rows(a.p, as.p, wk.p, wks.p, ref_kv.p, 512, 512, 0, w, 512, 5120, scratch.p, nullptr));
+      for (int r = 0; r < world; ++r)
+        CK(pf::qkv_split_rows(a.p, as.p, wq.p, wqs.p, wk.p, wks.p, r, w, staging.p, nullptr));
+      CK(pf::qkv_split_unpack(staging.p, w, q.p, kv.p, 512, nullptr));
+      CK(cudaDeviceSynchronize());
+      g.compare("qkv split q_a w=" + std::to_string(w) + " vs fp8_gemm_rows", q.p, ref_q.p,
+                static_cast<std::size_t>(w) * 1280 * 2);
+      g.compare("qkv split kv w=" + std::to_string(w) + " vs fp8_gemm_rows", kv.p, ref_kv.p,
+                static_cast<std::size_t>(w) * 512 * 2);
+    }
+  }
+  // (2) the attention side, split on vs off, four emulated ranks
+  const MirageV41IndexerOps& ops = test_ops();
+  static const MirageV41IndexerWorldOps world_ops{mirage_v41_indexer_scores_world,
+                                                  mirage_v41_indexer_scores_candidates_world};
+  for (const std::vector<int>& chain : {std::vector<int>{2, 3}, std::vector<int>{20, 21, 24}}) {
+    const int ratio = kind_of(chain.front()).ratio;
+    std::vector<LayerWeights> weights;
+    for (int l : chain) weights.push_back(make_weights(l, 77 + l));
+    const int max_position = *std::max_element(positions.begin(), positions.end()) + 32;
+    Buffer rope = make_rope_table(max_position + 2);
+    ChainState initial;
+    initial.init(chain, max_position / ratio + 8, 41);
+    std::size_t workspace_bytes = 0, journal_bytes = 0;
+    for (int l : chain) {
+      workspace_bytes =
+          std::max<std::size_t>(workspace_bytes, mirage_v41_prefill_attention_workspace(l, static_cast<int>(cap)));
+      journal_bytes =
+          std::max<std::size_t>(journal_bytes, mirage_v41_prefill_journal_bytes(l, static_cast<int>(cap)));
+    }
+    const std::size_t layers = chain.size();
+    Buffer hc_in(cap * 40960 * layers), pre_in(cap * 16 * layers);
+    rand_bf16(hc_in.p, hc_in.bytes / 2, 51, -1.0F, 1.0F);
+    rand_f32(pre_in.p, pre_in.bytes / 4, 52, 0.1F, 0.9F);
+    for (int p0 : positions)
+      for (int w : widths) {
+        struct Result {
+          std::map<std::string, std::vector<unsigned char>> state;
+          std::vector<unsigned char> hc, pre, ffn_input, ffn_post, ffn_comb, lists, cand;
+        };
+        auto run = [&](bool split) {
+          setenv("MIRAGE_V41_SPAN_QKV_SPLIT", split ? "1" : "0", 1);
+          std::array<Result, world> results;
+          std::array<std::string, world> errors;
+          Tp4Reduce reduce;
+          Tp4Gather gather;
+          std::array<ChainState, world> st;
+          std::array<RankRows, world> rows;
+          for (int r = 0; r < world; ++r) {
+            st[r].copy_from(initial);
+            rows[r].hc = Buffer(hc_in.bytes);
+            rows[r].pre = Buffer(pre_in.bytes);
+            CK(cudaMemcpy(rows[r].hc.p, hc_in.p, hc_in.bytes, cudaMemcpyDeviceToDevice));
+            CK(cudaMemcpy(rows[r].pre.p, pre_in.p, pre_in.bytes, cudaMemcpyDeviceToDevice));
+            rows[r].ffn_input = Buffer(cap * 10240);
+            rows[r].ffn_post = Buffer(cap * 16);
+            rows[r].ffn_comb = Buffer(cap * 64);
+            rows[r].lists = Buffer(cap * 2048);
+            rows[r].cand = Buffer(cap * 8192);
+            rows[r].workspace = Buffer(workspace_bytes);
+            for (Buffer* b : {&rows[r].ffn_input, &rows[r].ffn_post, &rows[r].ffn_comb, &rows[r].lists,
+                              &rows[r].cand})
+              CK(cudaMemset(b->p, 0xff, b->bytes));
+          }
+          CK(cudaDeviceSynchronize());
+          auto rank_main = [&](int r) {
+            try {
+              CK(cudaSetDevice(0));
+              cudaStream_t s;
+              CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+              Tp4Hooks hooks{{&gather, r}, {&reduce, r}};
+              Buffer journal(journal_bytes);
+              for (std::size_t li = 0; li < layers; ++li) {
+                // Every emulated rank reads rank 0's head slices (as --bench-span does); the replicated
+                // wq_a / wkv are what the split divides.
+                MirageV41PrefillAttentionV1 a = attention_args(weights[li], 0, st[r], rope.as<float>(), rows[r], 0,
+                                                               p0, w, rows[r].workspace.p, workspace_bytes);
+                a.world = world;
+                a.rank = r;
+                a.hc = rows[r].hc.as<unsigned char>() + li * cap * 40960;
+                a.pre = rows[r].pre.as<float>() + li * cap * 4;
+                a.indexer = &ops;
+                a.indexer_world = &world_ops;
+                a.all_reduce = tp4_hooks_reduce;
+                a.all_gather = tp4_hooks_gather;
+                a.collective = &hooks;
+                a.journal = journal.p;
+                a.journal_bytes = journal_bytes;
+                CK(mirage_v41_prefill_attention(k, &a, s));
+              }
+              CK(cudaStreamSynchronize(s));
+              CK(cudaStreamDestroy(s));
+            } catch (const std::exception& ex) {
+              errors[r] = ex.what();
+            }
+          };
+          std::vector<std::thread> threads;
+          for (int r = 0; r < world; ++r) threads.emplace_back(rank_main, r);
+          for (auto& t : threads) t.join();
+          for (int r = 0; r < world; ++r)
+            if (!errors[r].empty()) throw std::runtime_error("rank " + std::to_string(r) + ": " + errors[r]);
+          for (int r = 0; r < world; ++r) {
+            Result& res = results[r];
+            res.state = snapshot(st[r]);
+            res.hc = download(rows[r].hc.p, rows[r].hc.bytes);
+            res.pre = download(rows[r].pre.p, rows[r].pre.bytes);
+            res.ffn_input = download(rows[r].ffn_input.p, static_cast<std::size_t>(w) * 10240);
+            res.ffn_post = download(rows[r].ffn_post.p, static_cast<std::size_t>(w) * 16);
+            res.ffn_comb = download(rows[r].ffn_comb.p, static_cast<std::size_t>(w) * 64);
+            res.lists = download(rows[r].lists.p, static_cast<std::size_t>(w) * 2048);
+            res.cand = download(rows[r].cand.p, static_cast<std::size_t>(w) * 8192);
+          }
+          return results;
+        };
+        const auto off = run(false);
+        const auto on = run(true);
+        unsetenv("MIRAGE_V41_SPAN_QKV_SPLIT");
+        for (int r = 0; r < world; ++r) {
+          std::string label = "tp4 qkv split on vs off chain [";
+          for (int l : chain) label += " " + std::to_string(l);
+          label += " ] p0=" + std::to_string(p0) + " w=" + std::to_string(w) + " rank " + std::to_string(r);
+          auto cmp = [&](const std::string& name, const std::vector<unsigned char>& x,
+                         const std::vector<unsigned char>& y) {
+            std::size_t first = 0;
+            const std::size_t bad =
+                x.size() != y.size() ? x.size() + y.size() : diff_bytes(x, y.data(), y.size(), &first);
+            g.record(label + " " + name, bad, x.size(), bad ? "(first byte " + std::to_string(first) + ")" : "");
+          };
+          cmp("hc rows", off[r].hc, on[r].hc);
+          cmp("pre rows", off[r].pre, on[r].pre);
+          cmp("ffn input", off[r].ffn_input, on[r].ffn_input);
+          cmp("ffn post", off[r].ffn_post, on[r].ffn_post);
+          cmp("ffn comb", off[r].ffn_comb, on[r].ffn_comb);
+          cmp("lists", off[r].lists, on[r].lists);
+          cmp("L20 candidates", off[r].cand, on[r].cand);
+          for (const auto& [name, bytes] : off[r].state) cmp("state " + name, bytes, on[r].state.at(name));
+        }
+      }
+  }
+}
+
 void tp4_indexer_split_gate(Gates& g, const MirageV41Prefill* k, const std::vector<int>& positions_in,
                             const std::vector<int>& widths_in) {
   constexpr int world = 4;
@@ -4413,7 +4631,8 @@ std::vector<int> parse_list(const std::string& s) {
 
 int main(int argc, char** argv) {
   bool quick = false, components = true, layers = true, anchor = true, run_bench = false, null_scorer = false,
-       verify = false, small_bench = false, span_bench = false, prefill_bench = false, span_ab = false, split_gate = false;
+       verify = false, small_bench = false, span_bench = false, prefill_bench = false, span_ab = false, split_gate = false,
+       qkv_gate = false;
   int prefill_rows = 4096;
   bool wo_gather = false, owner = false, multibank = false, multibank_bench = false;
   std::vector<int> wo_a_bench_rows;
@@ -4440,6 +4659,7 @@ int main(int argc, char** argv) {
       weights_bench = true, weights_widths = parse_list(a.substr(16)), components = layers = anchor = false;
     else if (a == "--tp4-span-ab") span_ab = true, components = layers = anchor = false;
     else if (a == "--tp4-indexer-split") split_gate = true, components = layers = anchor = false;
+    else if (a == "--tp4-qkv-split") qkv_gate = true, components = layers = anchor = false;
     else if (a == "--bench-prefill") prefill_bench = true, components = layers = anchor = false;
     else if (a == "--wo-gather") wo_gather = true, components = layers = anchor = false;
     else if (a == "--owner-dump") owner = true, components = layers = anchor = false;
@@ -4549,6 +4769,7 @@ int main(int argc, char** argv) {
     if (weights_bench) bench_weights(weights_widths);
     if (span_ab) tp4_span_ab(g, k, span_p0s, span_widths);
     if (split_gate) tp4_indexer_split_gate(g, k, span_p0s, span_widths);
+    if (qkv_gate) tp4_qkv_split_gate(g, k, span_p0s, span_widths);
     if (prefill_bench)
       bench_prefill(k, prefill_ranks, span_p0s, prefill_rows,
                     chains == std::vector<std::vector<int>>{{0}, {1}, {2, 3}, {14}, {20, 21, 24}}

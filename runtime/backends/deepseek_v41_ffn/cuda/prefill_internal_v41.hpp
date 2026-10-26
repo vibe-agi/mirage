@@ -50,6 +50,19 @@ cudaError_t fp8_gemm_rows(const void* a, const void* a_scale, const void* b, con
 // the decode's M = 1 twin (fp8_gemv_m1) with the rows in the MMA row slots, same
 // layout contract as fp8_gemm_rows. cudaErrorInvalidValue (nothing launched) for
 // another shape / alignment or with MIRAGE_V41_PREFILL_GEMV_ROWS=0.
+// A1d: TP4 column split of the span's replicated q_a / kv projections. Rank r
+// computes wq_a output columns [320 r, +320) and wkv columns [128 r, +128) of
+// rows [0, rows) (each column's chain is fp8_gemv_rows's, i.e. the decode's)
+// into its slot of `staging` ([4][qkv_split_slot_bytes(rows)]: q [rows][320]
+// then kv [rows][128], BF16); after the rank-ordered all-gather of the slots,
+// qkv_split_unpack writes q_a [rows][1280] and kv rows [rows][ld_kv] (bytes only).
+inline constexpr int kQaSlice = 320, kKvSlice = 128;
+std::size_t qkv_split_slot_bytes(int rows);
+cudaError_t qkv_split_rows(const void* a, const void* a_scale, const void* wq_a, const void* wq_a_scale,
+                           const void* wkv, const void* wkv_scale, int rank, int rows, void* staging,
+                           cudaStream_t stream);
+cudaError_t qkv_split_unpack(const void* staging, int rows, void* q_a, void* kv, long long ld_kv,
+                             cudaStream_t stream);
 // A1c contract: b / b_scale are constant weights (never written by a kernel
 // earlier in the stream): their first slots are read before the PDL wait
 // (MIRAGE_V41_PREFILL_GEMV_EARLY=0: after it).
