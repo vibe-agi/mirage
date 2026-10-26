@@ -227,6 +227,10 @@ struct ReplicaHooks final {
   // the frame and check the frame afterwards. Advertised as the bank feature
   // go_word; every rank must agree (the hello).
   bool go_word{false};
+  // G1 diagnostics (MIRAGE_V41_G1_TRACE=<dir>; empty: off): every rank appends
+  // one line per frame it sends (rank 0) or handles (followers), per word and
+  // per go run, with the bank sequence and the positions (64 MB cap).
+  std::string trace_path;
   std::function<void(std::int64_t word)> word_begin;
   std::function<std::optional<std::int64_t>()> word_ready;
   // J1 (MIRAGE_V41_JOINT_VERIFY=2|3; optional, both or none, needs the DSpark
@@ -295,6 +299,12 @@ class SessionReplica final {
                   hooks_.max_joint_rows >= 2 && hooks_.max_joint_rows <= 8,
               "joint replica hooks differ");
   }
+
+  ~SessionReplica() {
+    if (trace_ != nullptr) std::fclose(trace_);
+  }
+  SessionReplica(const SessionReplica&) = delete;
+  SessionReplica& operator=(const SessionReplica&) = delete;
 
   [[nodiscard]] States& states() noexcept { return states_; }
   [[nodiscard]] const States& states() const noexcept { return states_; }
@@ -1118,6 +1128,7 @@ class SessionReplica final {
       complete_bank();
       Command command;
       bool decoded = false;
+      bool held_from = false;
       if (await_) {
         await_word(link, guard);  // answers HEALTH, holds the rest, runs a go word's verify
         continue;
@@ -1125,10 +1136,15 @@ class SessionReplica final {
         command = std::move(held_.front().command);
         decoded = held_.front().decoded;  // raw frames decode here, in order, after their predecessors ran
         held_.pop_front();
-        if (decoded) validate_checkpoint(command);
+        held_from = true;
+        if (decoded) {
+          trace_frame('R', command, bank_->sequence, "replay-ahead");
+          validate_checkpoint(command);
+        }
       } else if (!inbox_.empty()) {  // G1: received in an earlier wait, not yet looked at
         command = std::move(inbox_.front());
         inbox_.pop_front();
+        held_from = true;
       } else {
         command = receive_long(link, bank_ ? resident_protocol::bound(*bank_)
                                            : std::numeric_limits<std::size_t>::max());
@@ -1140,6 +1156,7 @@ class SessionReplica final {
           if (!go_word()) throw;
           throw std::runtime_error(describe_decode_failure("replay", command, error));
         }
+        trace_frame('R', command, bank_->sequence, held_from ? "replay" : "recv");
         // Local checkpoint lookup must also agree before entering a state hook.
         validate_checkpoint(command);
         if (command.opcode == session_joint_run) {
@@ -1823,6 +1840,7 @@ class SessionReplica final {
     require(!deferred_, "G1: the word before the deferred draft step");
     const Word word{armed_->sequence, armed_->slot, armed_->bound, k};
     armed_.reset();
+    trace_word('W', word);
     if (k != 0) ++go_words_; else ++nogo_words_;
     hooks_.word_begin(encode_word(word));
   }
@@ -1896,6 +1914,7 @@ class SessionReplica final {
                            (command.opcode == session_commit && held_.empty() &&
                             (command.flags & session_redraft) == 0);
         if (ahead) {
+          trace_frame('A', command, bank_->sequence, command.opcode == session_health ? "health" : "commit-ahead");
           validate_checkpoint(command);
           remember_command(command.opcode, bank_->sequence);
           bank_ = resident_protocol::transition(*bank_, command).post;
@@ -1908,6 +1927,7 @@ class SessionReplica final {
         }
       }
       require(held_.size() < 256, "G1: too many frames before the go word");
+      trace_line("H raw position=" + std::to_string(raw.position) + " held=" + std::to_string(held_.size() + 1));
       held_.push_back(Held{std::move(raw), false});
       ++held_frames_;
     }
@@ -1915,6 +1935,33 @@ class SessionReplica final {
   // The armed verify's plain COMMIT, decoded and transitioned at arrival: the
   // bank's last drawn token is what complete_bank() would set after its handler
   // (the next frame's greedy check reads it).
+  // G1 trace (ReplicaHooks::trace_path).
+  void trace_line(const std::string& line) {
+    if (hooks_.trace_path.empty() || trace_failed_) return;
+    if (trace_ == nullptr) {
+      trace_ = std::fopen(hooks_.trace_path.c_str(), "a");
+      if (trace_ == nullptr) { trace_failed_ = true; return; }
+    }
+    if (trace_bytes_ > (64ULL << 20)) return;
+    const auto at = std::chrono::duration<double, std::milli>(Clock::now().time_since_epoch()).count();
+    trace_bytes_ += static_cast<std::uint64_t>(std::fprintf(trace_, "%.3f %s\n", at, line.c_str()));
+    std::fflush(trace_);
+  }
+  void trace_frame(char kind, const Command& command, std::uint64_t sequence, const char* source) {
+    if (hooks_.trace_path.empty()) return;
+    std::ostringstream text;
+    text << kind << ' ' << source << " seq=" << sequence << " op=" << command.opcode << " flags=" << command.flags
+         << " frame_pos=" << command.position << " pos=" << position() << " active=" << states_.active()
+         << " held=" << held_.size() << " inbox=" << inbox_.size() << (await_ ? " await" : "") << (go_ ? " go" : "")
+         << (pending_ ? " pending" : "") << " n=" << command.values.size() << " v=";
+    for (std::size_t i = 0; i < command.values.size() && i < 12; ++i) text << (i ? "," : "") << command.values[i];
+    trace_line(text.str());
+  }
+  void trace_word(char kind, const Word& word) {
+    if (hooks_.trace_path.empty()) return;
+    trace_line(std::string(1, kind) + " word seq=" + std::to_string(word.sequence) + " slot=" + std::to_string(word.slot) +
+               " bound=" + std::to_string(word.bound) + " k=" + std::to_string(word.k) + " pos=" + std::to_string(position()));
+  }
   // G1 diagnostics: a frame the bank refused while the word machinery is on.
   [[nodiscard]] std::string describe_decode_failure(const char* where, const Command& raw,
                                                     const std::exception& error) const {
@@ -1944,16 +1991,22 @@ class SessionReplica final {
   }
   void answer_health(ControlLink& link, const MemoryGuard* guard, const Command& command) {
     require(command.values.empty() && command.flags == 0, "session health request differs");
-    require(position() == command.position, "TP2 ranks disagree on the session position");
+    // While a COMMIT decoded ahead still waits for its handler, rank 0 has
+    // committed and this rank is still at the provisional end: the position
+    // that must agree is the bank's (rank 0's state, which the HEALTH frame's
+    // transition already matched), not this rank's state.
+    require(bank_->states[bank_->active].snapshot.position == command.position,
+            "TP2 ranks disagree on the session position (health while awaiting the go word)");
     require(guard != nullptr || hooks_.memory_snapshot, "session health requires a Worker memory guard");
     const auto memory = hooks_.memory_snapshot ? hooks_.memory_snapshot() : guard->sample();
     require(memory.available <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()),
             "session health available bytes exceed the wire range");
     const std::array<std::int64_t, 3> reply{static_cast<std::int64_t>(memory.available), memory.refuse, memory.cancel};
-    link.reply(session_health_reply, 0, position(), reply);
+    link.reply(session_health_reply, 0, command.position, reply);
   }
   void apply_word(std::int64_t value) {
     const auto word = decode_word(value);
+    trace_word('w', word);
     const auto await = *await_;
     await_.reset();
     require(word.sequence == (await.sequence & word_sequence_mask) && word.slot == await.slot && word.bound == await.bound,
@@ -2009,6 +2062,8 @@ class SessionReplica final {
     observe_verify();
     draft_early();
     ++word_runs_;
+    trace_line("G k=" + std::to_string(k) + " commit_position=" + std::to_string(commit_position) +
+               " verify_position=" + std::to_string(verify_position) + " now=" + std::to_string(position()));
     go_.emplace(std::move(run));
   }
   void check_go_commit(const Command& command) {
@@ -2220,6 +2275,7 @@ class SessionReplica final {
       const auto envelope = resident_protocol::encode(*bank_, inner);
       validate_checkpoint(inner);
       const auto post = resident_protocol::transition(*bank_, inner).post;
+      trace_frame('T', inner, bank_->sequence, "send");
       if (link_) {
         send_long(*link_, envelope.opcode, envelope.flags, envelope.position, envelope.values);
         remember_command(opcode, bank_->sequence);
@@ -2457,7 +2513,10 @@ class SessionReplica final {
     bool decoded{};  // decoded and transitioned at arrival (HEALTH / the armed COMMIT); else raw
   };
   std::deque<Held> held_;
-  std::deque<Command> inbox_;  // raw frames received in a wait, re-examined by the next cycle's
+  std::deque<Command> inbox_;
+  std::FILE* trace_{};
+  bool trace_failed_{};
+  std::uint64_t trace_bytes_{};  // raw frames received in a wait, re-examined by the next cycle's
   std::optional<GoRun> go_;
   std::uint64_t word_runs_{}, held_frames_{};
   std::vector<std::optional<Drafts>> drafts_;

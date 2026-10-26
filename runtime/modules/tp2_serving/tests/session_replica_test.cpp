@@ -29,6 +29,9 @@
 #include <memory>
 #include <optional>
 #include <sstream>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <thread>
 #include <vector>
@@ -2667,6 +2670,11 @@ struct InterleavedMode {
   bool wide{false};  // D2: 16-row verify spans, 15 drafts per step
   bool word{false};  // G1: the go word on every rank
   bool word_late{false};  // G1: the word lands 3 ms after rank 0 issued it
+  // The serve's Memory Rule H4 probe: a guard on every slot model and a HEALTH
+  // round trip every `health_every` single-token runs (production: 16), also
+  // between a switch's COMMIT and the next request's first frame.
+  std::size_t health_every{0};
+  std::string trace_dir;  // G1 trace on every rank (empty: off)
 };
 Interleaved interleaved_session(InterleavedMode mode) {
   Interleaved result;
@@ -2684,6 +2692,13 @@ Interleaved interleaved_session(InterleavedMode mode) {
   }
   auto leader_hooks = copy_hooks(leader_model, mode.speculative, &leader_states, &leader_drafter, mode.ahead, false,
                                  mode.joint, channel ? &*channel : nullptr, 0);
+  std::ostringstream guard_log;
+  std::optional<tp2::MemoryGuard> guard;
+  if (!mode.trace_dir.empty()) leader_hooks.trace_path = mode.trace_dir + "/g1-rank0.log";
+  if (mode.health_every != 0) {
+    leader_hooks.health_observe_every = static_cast<std::uint32_t>(mode.health_every);
+    guard.emplace(tp2::MemoryGuard::Limits{}, "head", guard_log, [] { return 64ULL << 30; });
+  }
   if (mode.wide) widen(leader_hooks, leader_drafter, leader_states, tp2::resident_protocol::max_verify_rows);
   tp2::SessionReplica<CopyStates> leader(leader_states, &link.end(0), std::move(leader_hooks));
   std::vector<std::unique_ptr<CopyFollower>> followers;
@@ -2694,6 +2709,12 @@ Interleaved interleaved_session(InterleavedMode mode) {
     rank.drafter.states = &rank.states;
     auto rank_hooks = copy_hooks(rank.model, mode.speculative, &rank.states, &rank.drafter, mode.ahead, false, mode.joint,
                                  channel ? &*channel : nullptr, index + 1);
+    if (mode.health_every != 0)
+      rank_hooks.memory_snapshot = [] { return tp2::MemoryGuard::Snapshot{64ULL << 30, false, false}; };
+    // The G1 trace runs on every rank in one late+health case (the serve's
+    // diagnostics path; checked below to name frames, words and go runs).
+    if (!mode.trace_dir.empty())
+      rank_hooks.trace_path = mode.trace_dir + "/g1-rank" + std::to_string(index + 1) + ".log";
     if (mode.wide) widen(rank_hooks, rank.drafter, rank.states, tp2::resident_protocol::max_verify_rows);
     rank.replica.emplace(rank.states, nullptr, std::move(rank_hooks));
   }
@@ -2729,7 +2750,8 @@ Interleaved interleaved_session(InterleavedMode mode) {
     std::vector<std::unique_ptr<tp2::ReplicaSlotModel<CopyStates>>> slot_models;
     std::vector<service::SlotModel*> slot_pointers;
     for (std::size_t slot = 0; slot < mode.slots; ++slot) {
-      slot_models.push_back(std::make_unique<tp2::ReplicaSlotModel<CopyStates>>(leader, slot, nullptr, config));
+      slot_models.push_back(
+          std::make_unique<tp2::ReplicaSlotModel<CopyStates>>(leader, slot, guard ? &*guard : nullptr, config));
       slot_pointers.push_back(slot_models.back().get());
     }
     service::SessionEngine engine(slot_pointers, 50001);
@@ -3485,6 +3507,28 @@ void dspark_go_word() {
       late.word_late = true;
       modes.emplace_back(modes[i].first + " late", late);
     }
+    // The live 3-concurrent shape again with the serve's HEALTH probe (every
+    // 3rd token here, so it lands between a switch's COMMIT and the next
+    // frame: carried rows are served without a frame).
+    for (std::size_t i = 0, n = modes.size(); i < n; ++i) {
+      auto health = modes[i].second;
+      health.health_every = 3;
+      modes.emplace_back(modes[i].first + " health", health);
+    }
+    {
+      auto traced = base;
+      traced.slots = 3;
+      traced.joint = true;
+      traced.cancel_continue = true;
+      traced.sampled = true;
+      traced.run_ahead = true;
+      traced.word_late = true;
+      traced.health_every = 3;
+      traced.trace_dir = "/tmp/g1-trace-test";
+      std::filesystem::remove_all(traced.trace_dir);
+      std::filesystem::create_directories(traced.trace_dir);
+      modes.emplace_back("3 sessions traced", traced);
+    }
     for (const auto& [name, mode] : modes) {
       auto word_mode = mode;
       word_mode.word = true;
@@ -3502,6 +3546,17 @@ void dspark_go_word() {
                   static_cast<unsigned long long>(on.go_words), static_cast<unsigned long long>(on.nogo_words),
                   static_cast<unsigned long long>(on.held_frames));
     }
+  }
+  // The trace named the frames, words, holds and go runs on every rank.
+  for (std::size_t rank = 0; rank < 4; ++rank) {
+    std::ifstream file("/tmp/g1-trace-test/g1-rank" + std::to_string(rank) + ".log");
+    std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    check(!text.empty() && text.find(rank == 0 ? " T send seq=" : " R recv seq=") != std::string::npos &&
+              text.find(rank == 0 ? " W word seq=" : " w word seq=") != std::string::npos,
+          "the G1 trace of rank " + std::to_string(rank) + " names its frames and words");
+    if (rank != 0)
+      check(text.find(" H raw ") != std::string::npos && text.find(" A health ") != std::string::npos,
+            "the G1 trace of rank " + std::to_string(rank) + " names held frames and HEALTH answered while waiting");
   }
   // Fail closed.
   {

@@ -2604,6 +2604,9 @@ tp2::ReplicaHooks replica_hooks(std::uint32_t rank, model::ModelSession& session
   // draft_clear): every rank with the drafter advertises feature bit dspark;
   // rank 0 turns drafting on after the hello (run_session).
   if (bridge) bridge->install(hooks);
+  // G1 diagnostics: MIRAGE_V41_G1_TRACE=<dir> -> <dir>/g1-rank<r>.log on every rank.
+  if (const char* dir = std::getenv("MIRAGE_V41_G1_TRACE"); dir != nullptr && *dir != '\0')
+    hooks.trace_path = std::string(dir) + "/g1-rank" + std::to_string(rank) + ".log";
   // G1: the go word over the TP collective (configure_speculation turns it on
   // with MIRAGE_V41_GO_WORD=1 and refuses the switch without these hooks).
   if (prefill.word_available()) {
