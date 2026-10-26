@@ -93,9 +93,9 @@ bool wo_b_gather_enabled() {
   return value == nullptr || value[0] != '0';
 }
 
-// Per-instantiation launch state of wo_a_rows_staged (rows 2..8); one rank's
+// Per-instantiation launch state of wo_a_rows_staged (rows 2..16); one rank's
 // prefill launches are serialized on its stream thread.
-int wo_a_staged_configured[9] = {};
+int wo_a_staged_configured[kSpanTwinMaxRows + 1] = {};
 
 }  // namespace
 
@@ -107,8 +107,8 @@ cudaError_t wo_a_rows_staged(const void* x_bf16, const void* w_fp8, const void* 
   }();
   constexpr int outputs = 1024, k = 4096, kc = 512, stages = 3;
   if (!enabled || x_bf16 == nullptr || w_fp8 == nullptr || scale_e8m0 == nullptr || y_bf16 == nullptr || rows < 2 ||
-      rows > 8 || (groups != 4 && groups != 2) || reinterpret_cast<std::uintptr_t>(x_bf16) % 16 != 0 ||
-      reinterpret_cast<std::uintptr_t>(w_fp8) % 16 != 0)
+      rows > span_twin_rows() || (groups != 4 && groups != 2) ||
+      reinterpret_cast<std::uintptr_t>(x_bf16) % 16 != 0 || reinterpret_cast<std::uintptr_t>(w_fp8) % 16 != 0)
     return cudaErrorInvalidValue;
   const auto* x = static_cast<const __nv_bfloat16*>(x_bf16);
   const auto* scale = static_cast<const std::uint8_t*>(scale_e8m0);
@@ -129,6 +129,15 @@ cudaError_t wo_a_rows_staged(const void* x_bf16, const void* w_fp8, const void* 
     MIRAGE_V41_WO_A_STAGED(6)
     MIRAGE_V41_WO_A_STAGED(7)
     MIRAGE_V41_WO_A_STAGED(8)
+    // A1b: 9..16 rows (MIRAGE_V41_PREFILL_ROWS16), 99 KB of stages at 16.
+    MIRAGE_V41_WO_A_STAGED(9)
+    MIRAGE_V41_WO_A_STAGED(10)
+    MIRAGE_V41_WO_A_STAGED(11)
+    MIRAGE_V41_WO_A_STAGED(12)
+    MIRAGE_V41_WO_A_STAGED(13)
+    MIRAGE_V41_WO_A_STAGED(14)
+    MIRAGE_V41_WO_A_STAGED(15)
+    MIRAGE_V41_WO_A_STAGED(16)
 #undef MIRAGE_V41_WO_A_STAGED
     default:
       return cudaErrorInvalidValue;
@@ -170,7 +179,7 @@ cudaError_t wo(const MirageV41Prefill& k, const WoArgs& a, cudaStream_t stream) 
   // chunk-major o store (no pack). Opt out: MIRAGE_V41_PREFILL_WO_A_FP8=0.
   const int o_rows = a.groups * 1024;  // o_lora width = wo_b's K slice
   bool wo_a_done = false;
-  if (a.rows >= 1 && a.rows <= 8) {
+  if (a.rows >= 1 && a.rows <= span_twin_rows()) {
     const char* disable = std::getenv("MIRAGE_V41_PREFILL_WO_A_FP8");
     if (disable == nullptr || disable[0] != '0') {
       // Rows 2..8: the x-staged copy (M10-3), else the decode's rows kernel (same bits).
