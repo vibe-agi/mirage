@@ -67,6 +67,7 @@
 #include "tp_group_target.hpp"
 #include "tp4_expert_format.hpp"
 #include "dspark_bridge.hpp"
+#include "suffix_drafter.hpp"
 #include "dspark_drafter.hpp"
 #include "dspark_replay.hpp"
 #include "fail_stop.hpp"
@@ -2935,6 +2936,18 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
   }
   auto hooks = replica_hooks(rank.rank, session, prefill, sampler, targets, fail,
                              rank.route_log.get(), metrics.get(), sink.get(), bridge.get(), joint_verify_banks);
+  // D1: suffix drafts beside DSpark's (suffix_drafter.hpp; MIRAGE_V41_DSPARK_SUFFIX=0 disables).
+  // Every rank wraps its hooks alike (rank-invariant drafts; the followers check them).
+  std::unique_ptr<dspark::SuffixLayer> suffix;
+  if (speculation.enabled && speculation.drafter == tp2::DrafterKind::dspark && bridge != nullptr) {
+    auto suffix_config = dspark::SuffixLayer::config_from_environment();
+    if (suffix_config.enabled) {
+      suffix = std::make_unique<dspark::SuffixLayer>(suffix_config, session.conversation_state_count(),
+                                                     [&states] { return states.active(); });
+      suffix->install(hooks);
+    }
+    std::cerr << "V4.1 rank " << rank.rank << " DSpark suffix drafts: " << (suffix ? 1 : 0) << std::endl;
+  }
   prefill::configure_speculation(hooks, speculation, spec_fault,
                                  [&prefill](bool all) { prefill.set_spec_fault_all(all); });
   if (resident) {

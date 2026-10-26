@@ -5,8 +5,9 @@
 // (1..5, default 2) is the shortest lookup n-gram. DRAFTER (lookup|dspark)
 // picks the drafter: dspark by default when MIRAGE_V41_DSPARK=1 loads the
 // DSpark drafter (docs/plans/deepseek-v41-dspark-drafter.md §5), lookup
-// otherwise; dspark without the drafter fails closed. DSPARK_K (1..5, default
-// 5) caps the DSpark k rule; DSPARK_CONCURRENT_K (0..5, default 5 = no extra
+// otherwise; dspark without the drafter fails closed. DSPARK_K (1..7, default
+// 7; DSpark drafts at most 5, suffix drafts up to 7) caps the DSpark k rule;
+// DSPARK_CONCURRENT_K (0..7, default 7 = no extra
 // cap) caps it while requests interleave (0: plain steps then). SPEC_CARRY
 // (0/1, default 1): a switch to another request keeps the verify rows the
 // interrupted request will consume (SessionReplica::set_carry; rank 0 only,
@@ -65,11 +66,11 @@ inline tp2_serving::SpeculationConfig speculation_from_environment() {
   } else config.drafter = dspark_loaded ? tp2_serving::DrafterKind::dspark : tp2_serving::DrafterKind::lookup;
   if (config.enabled && config.drafter == tp2_serving::DrafterKind::dspark && !dspark_loaded)
     throw std::runtime_error("MIRAGE_V41_DRAFTER=dspark needs MIRAGE_V41_DSPARK=1 (the drafter on every rank)");
-  config.dspark.k_max = speculation_number("MIRAGE_V41_DSPARK_K", 5, 1, 5);
-  config.dspark.concurrent_k = speculation_number("MIRAGE_V41_DSPARK_CONCURRENT_K", 5, 0, 5);
+  config.dspark.k_max = speculation_number("MIRAGE_V41_DSPARK_K", 7, 1, 7);
+  config.dspark.concurrent_k = speculation_number("MIRAGE_V41_DSPARK_CONCURRENT_K", 7, 0, 7);
   // Tuning knobs (A/B without rebuilds): a fixed draft length, the confidence
   // temperature (x100) and the survival floor (x100).
-  config.dspark.fixed_k = speculation_number("MIRAGE_V41_DSPARK_FIXED_K", 0, 0, 5);
+  config.dspark.fixed_k = speculation_number("MIRAGE_V41_DSPARK_FIXED_K", 0, 0, 7);
   config.dspark.temperature = static_cast<double>(speculation_number("MIRAGE_V41_DSPARK_TEMP_PCT", 100, 10, 1000)) / 100.0;
   config.dspark.min_survival = static_cast<double>(speculation_number("MIRAGE_V41_DSPARK_MIN_SURV_PCT", 10, 0, 100)) / 100.0;
   config.carry = speculation_number("MIRAGE_V41_SPEC_CARRY", 1, 0, 1) == 1;
