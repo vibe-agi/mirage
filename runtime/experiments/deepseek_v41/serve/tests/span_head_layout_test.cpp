@@ -92,8 +92,10 @@ void simulate(std::uint32_t world, std::size_t rows, const std::vector<std::uint
 void test_world2_constants() {
   const sv::SpanHeadLayout layout(2);
   expect(layout.local_vocab() == 64640 && layout.stride() == 64641, "world 2: vocab half and stride");
-  expect(layout.staging_floats() == 2 * 8 * 64641, "world 2: staging [2][8][64641]");
-  expect(layout.device_bytes() == 8355904, "world 2: span head device bytes (TP2 ledger)");
+  constexpr std::size_t R = sv::SpanHeadLayout::max_rows;  // 8 at the TP2 ledger, 16 since D2
+  expect(layout.staging_floats() == 2 * R * 64641, "world 2: staging [2][max_rows][64641]");
+  expect(layout.device_bytes() == R * 5120 * 2 + 2 * R * 64641 * 4 + R * 129280 * 4,
+         "world 2: span head device bytes (the TP2 ledger's 8,355,904 at 8 rows)");
   expect(layout.pinned_bytes() == 8, "world 2: pinned valid words");
   expect(layout.chunk_offset(1, 5) == 5 * 64641 && layout.valid_word(1, 5) == 5 * 64641 + 64640,
          "world 2: rank 1's chunk and valid word");
@@ -103,8 +105,9 @@ void test_world2_constants() {
 void test_world4_constants() {
   const sv::SpanHeadLayout layout(4);
   expect(layout.local_vocab() == 32320 && layout.stride() == 32321, "world 4: vocab quarter and stride");
-  expect(layout.staging_floats() == 4 * 8 * 32321, "world 4: staging [4][8][32321]");
-  expect(layout.device_bytes() == 8 * 5120 * 2 + 4 * 8 * 32321 * 4 + 8 * 129280 * 4, "world 4: device bytes");
+  constexpr std::size_t R = sv::SpanHeadLayout::max_rows;
+  expect(layout.staging_floats() == 4 * R * 32321, "world 4: staging [4][max_rows][32321]");
+  expect(layout.device_bytes() == R * 5120 * 2 + 4 * R * 32321 * 4 + R * 129280 * 4, "world 4: device bytes");
   expect(layout.pinned_bytes() == 16, "world 4: pinned valid words");
   for (std::uint32_t rank = 0; rank < 4; ++rank) {
     expect(layout.logits_column(rank) == rank * 32320, "world 4: logits column of rank " + std::to_string(rank));
@@ -118,7 +121,8 @@ void test_refusals() {
   expect(throws([] { sv::SpanHeadLayout bad(3); }), "a world that does not divide the vocabulary refused");
   const sv::SpanHeadLayout layout(4);
   expect(throws([&] { static_cast<void>(layout.chunk_offset(4, 1)); }), "rank outside the world refused");
-  expect(throws([&] { static_cast<void>(layout.chunk_offset(0, 9)); }), "rows above max_rows refused");
+  expect(throws([&] { static_cast<void>(layout.chunk_offset(0, sv::SpanHeadLayout::max_rows + 1)); }),
+         "rows above max_rows refused");
   expect(throws([&] { static_cast<void>(layout.chunk_offset(0, 0)); }), "zero rows refused");
   const std::vector<std::uint32_t> words{3, 3, 3};
   expect(throws([&] { static_cast<void>(sv::span_usable_rows(words, 2)); }), "valid rows above the span refused");
@@ -131,7 +135,8 @@ int main() {
   test_world4_constants();
   test_refusals();
   for (const std::uint32_t world : {1U, 2U, 4U})
-    for (const std::size_t rows : {std::size_t{1}, std::size_t{2}, std::size_t{6}, std::size_t{8}}) {
+    for (const std::size_t rows : {std::size_t{1}, std::size_t{2}, std::size_t{6}, std::size_t{8},
+                                   sv::SpanHeadLayout::max_rows}) {
       std::vector<std::uint32_t> valid(world, static_cast<std::uint32_t>(rows));
       simulate(world, rows, valid);
       // Each rank in turn reports fewer valid rows; the minimum wins everywhere.
