@@ -33,7 +33,8 @@ def main():
     clean = []
     override = {e.split("=", 1)[0] for e in extra}
     for a in argv:
-        if clean and clean[-1] == "--env" and a.split("=", 1)[0] in override:
+        key = a.split("=", 1)[0]
+        if clean and clean[-1] == "--env" and (key in override or key.endswith("_TRACE") or "_TRACE_" in key):
             clean.pop()
             continue
         if a == "MIRAGE_V41_CURSOR_STDIO=1" and clean and clean[-1] == "--env":

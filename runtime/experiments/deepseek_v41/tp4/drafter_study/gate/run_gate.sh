@@ -9,14 +9,23 @@ HOSTS=(spark-2a59 spark-33bb spark-bc70 spark-c4e4)
 D=/home/null/tp4-agents/d1
 LOGDIR=/tmp/claude-1000/-workspace-github-vibe-agi-mirage/1ada8361-3b50-4624-a1d5-9695a3368302/scratchpad/d1/gate-$TAG
 mkdir -p "$LOGDIR"
-for h in "${HOSTS[@]}"; do scp -q /tmp/claude-1000/-workspace-github-vibe-agi-mirage/1ada8361-3b50-4624-a1d5-9695a3368302/scratchpad/d1/make_gate.py "null@$h:$D/make_gate.py"; done
-# lock holders (released by killing them)
+# One gate runner at a time on this controller (two runners with one tag replaced each
+# other's containers): an exclusive local lock taken before anything else, and no d1 gate
+# container may exist on any host yet. A refused runner exits without cleanup (not its run).
+exec 9> /tmp/claude-1000/-workspace-github-vibe-agi-mirage/1ada8361-3b50-4624-a1d5-9695a3368302/scratchpad/d1/gate-runner.lock
+flock -n 9 || { echo "another gate runner is active: abort"; exit 1; }
 for h in "${HOSTS[@]}"; do
-  ssh -o BatchMode=yes "null@$h" "mkdir -p $D; (setsid nohup flock -o /home/null/tp4-agents/gpu.lock sh -c 'echo \$PPID > $D/gate-lock.pid; exec sleep 7200' > /dev/null 2>&1 < /dev/null &); for i in \$(seq 1 3600); do [ -s $D/gate-lock.pid ] && kill -0 \$(cat $D/gate-lock.pid) 2>/dev/null && break; sleep 1; done; test -s $D/gate-lock.pid && echo locked-$h" | grep -q locked || { echo "lock on $h not acquired within 10 min: abort"; exit 1; }
+  n=$(ssh -o BatchMode=yes "null@$h" "docker ps -a --format '{{.Names}}' | grep -c '^d1-gate-'")
+  [ "$n" = 0 ] || { echo "$h already has d1 gate containers: abort"; exit 1; }
+done
+for h in "${HOSTS[@]}"; do scp -q /tmp/claude-1000/-workspace-github-vibe-agi-mirage/1ada8361-3b50-4624-a1d5-9695a3368302/scratchpad/d1/make_gate.py "null@$h:$D/make_gate.py"; done
+# lock holders (released by killing them); cleanup also removes pending holders and gate containers
+release() { bash /tmp/claude-1000/-workspace-github-vibe-agi-mirage/1ada8361-3b50-4624-a1d5-9695a3368302/scratchpad/d1/gate_cleanup.sh; }
+trap release EXIT
+for h in "${HOSTS[@]}"; do
+  ssh -o BatchMode=yes "null@$h" "mkdir -p $D; (setsid nohup flock -o /home/null/tp4-agents/gpu.lock sh -c 'echo \$PPID > $D/gate-lock.pid; exec sleep 7200' > /dev/null 2>&1 < /dev/null &); for i in \$(seq 1 3600); do [ -s $D/gate-lock.pid ] && kill -0 \$(cat $D/gate-lock.pid) 2>/dev/null && break; sleep 1; done; test -s $D/gate-lock.pid && echo locked-$h" | grep -q locked || { echo "lock on $h not acquired within 60 min: abort"; exit 1; }
   echo "locked-$h"
 done
-release() { for h in "${HOSTS[@]}"; do ssh -o BatchMode=yes "null@$h" "p=\$(cat $D/gate-lock.pid 2>/dev/null); [ -n \"\$p\" ] && { pkill -P \$p; kill \$p; }; rm -f $D/gate-lock.pid; sleep 1; flock -n /home/null/tp4-agents/gpu.lock true && echo released-\$(hostname) || echo STILL-HELD-\$(hostname)"; done; }
-trap release EXIT
 for r in 3 2 1 0; do
   ssh -o BatchMode=yes "null@${HOSTS[$r]}" "python3 $D/make_gate.py $r $TAG $*" || { echo "create r$r failed"; exit 1; }
 done

@@ -3,7 +3,7 @@
 # children; orphaned "sleep 7200" holders of this agent's gate runs (parent 1, fd on gpu.lock,
 # started after 2026-10-26 16:45 CST); remove this agent's gate containers; report.
 M=/home/null/tp4-agents/d1/gate-lock
-for p in $(pgrep -f "flock /home/null/tp4-agents/gpu.lock sh -c echo") $(pgrep -x sh); do
+for p in $(pgrep -f "flock (-o )?/home/null/tp4-agents/gpu.lock sh -c echo") $(pgrep -x sh); do
   if tr '\0' ' ' < /proc/$p/cmdline 2>/dev/null | grep -q "$M"; then pkill -P "$p" 2>/dev/null; kill "$p" 2>/dev/null; fi
 done
 since=$(date -d "2026-10-26 16:45:00 +0800" +%s)
