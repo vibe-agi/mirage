@@ -216,6 +216,50 @@ followers' draft check holds and the exact verify rejects the padding; with
 `MIRAGE_V41_DSPARK_FIXED_K=<k>` the serve's `T_ms[k]` is the step time at k + 1 rows. The start
 log prints `pad_rows=<k> (T(k) PROBE, not production)`.
 
+## GPU gate findings (bc70, 2026-10-26)
+
+Run 1 found one product defect and two test-harness limits, all fixed in `1b5741e` (the atomic
+build must carry it; `5749d52` alone compiles and is wrong above 64 pairs):
+
+- `rows_prepare` ran as one CTA of 64 threads with one thread per (row, slot) pair, so at
+  16 rows x top-6 (96 pairs) the pairs 64..95 were never written into the plan and their masks
+  never zeroed: illegal memory accesses from w = 11 at k = 6 (66 pairs; k = 3 at 16 rows = 48
+  pairs ran). Now `kPrepareThreads = kMaxEntries` rounded up to a warp (64 at 8 rows: unchanged;
+  96 at 16), static_assert-bounded. The compile-time asserts caught the RowPlan size, not this.
+- The colsplit4 rows test's harness sized ids / weights / workspace / partial / shared for 8 rows
+  (overran at w = 9: "invalid argument" on 3 of 4 ranks); now `mx::max_rows`.
+- The prefill_driver_test toy (`Shape::window{8}`) compared a 16-row span's main_hidden export
+  against a reference truncated to its window; `run_span` exports every row
+  (`prefill_driver.cpp:438`), only the run path bounds by W (= main_hidden_rows = 128 in V4.1).
+
+Run 2 (with `1b5741e`) then exposed the real product limit, fixed in `dd74c84`: the rows GEMVs
+(`rows_up_gemv`, `rows_down_gemv`, `fp8_rows_gemv`) compute one row per lane group (8 per warp)
+and fed zeros for the `mma.sync.m16n8k32` second row set, so rows 8..15 of a span were never
+computed (every row with index >= 8 differed from the EP2 reference; rows 0..7 bit-equal). Not
+fail-closed in service: a garbage row's drawn token can coincide with the draft and commit a
+corrupt KV row. The fix uses the MMA's native shape: `kHi` instantiations (rows > `kRowSet` = 8)
+feed row g+8's fragments as a1/a3 with its own activation scales and take d2/d3; the union's
+weights are read once for all 16 rows (a two-pass fix would have re-read the union: ~+35 ms per
+16-row step by the bench). `kHi = false` is textually the pre-D2 code. `static_assert(max_rows <=
+kMmaRows)` ties the span rows to what the MMA carries. Also: the plugin test's "capacity 16
+refused on a max_tokens 1 pool" encoded the old limit (16 is admitted by design: Windows run from
+their own workspace up to `kernels::max_rows`; 17 is refused).
+
+Run 3 (fix): `--rows` PASS (every row vs the EP2 reference, w in {1,2,3,4,5,6,8,9,11,12,15,16} x k
+in {3,6}, 5 cases each, 4 ranks), `--decode` PASS (the one-token path), `prefill_driver_test all`
+PASS, bench rows 1..8 within noise of run 2 (rank 0: 229.2 / 299.8 / 429.2 / 557.3 / 679.5 vs
+228.9 / 302.6 / 430.9 / 559.2 / 679.8 us per layer).
+
+FFN T(k) term (`colsplit4_bench`, us per layer, no gathers, k = 6, rank 0 / rank 2, run 3 with
+all 16 rows computed): rows 1: 229.2 / 208.8; 2: 299.8 / 271.3; 4: 429.2 / 379.7; 6: 557.3 /
+485.7; 8: 679.5 / 594.4; 9: 740.4 / 643.1; 10: 801.1 / 697.2; 11: 862.3 / 742.3; 12: 925.2 /
+803.7; 13: 989.1 / 850.9; 14: 1042.9 / 908.9; 15: 1120.3 / 962.2; 16: 1175.9 / 1015.8. Slope rows
+8 -> 16: 62 us/layer/row on rank 0 (53 on rank 2) = ~2.5 ms per row per step for the FFN alone
+(up 228 GB/s, down 222: bandwidth on the union; the 16-row MMA adds no time). k = 3 (drafter
+geometry): 5: 259.9, 8: 330.5, 12: 416.2, 16: 503.7. With A1b's attention term (~0.6 ms/row) the
+step slope is ~3.1 ms/row: extension estimates become all +3.1 % at 7 drafts, +5.8 % at 9, +8.1 %
+at 11, +10.3 % at 13, +12.3 % at 15 (edit turns ~2x these).
+
 ## Rollout order
 
 1. This branch: design + the shared-split parser generalisation (host C++, behaviour unchanged at
