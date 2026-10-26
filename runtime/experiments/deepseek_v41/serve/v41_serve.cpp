@@ -3144,7 +3144,10 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
     }
     if (resident_gate) {
       require(resident && resident_port->count()>=2, "resident gate requires at least two states");
-      prefill::run_resident_gate(replica, vocab, guard, std::cerr);
+      // D2: with MIRAGE_V41_DSPARK_PAD_ROWS the gate generates through the speculation path.
+      const bool span_gate = suffix && suffix->config().pad_rows != 0;
+      prefill::run_resident_gate(replica, vocab, guard, std::cerr,
+                                 span_gate ? speculation : tp2::SpeculationConfig{});
       // D2 span gate (MIRAGE_V41_DSPARK_PAD_ROWS=15 + MIRAGE_V41_DSPARK_FIXED_K=15 with
       // JOINT_VERIFY=2): the resident gate's isolated and alternating generations
       // then run every single verify at 16 rows and every joint verify at two

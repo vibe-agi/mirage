@@ -8,7 +8,10 @@
 namespace mirage::experiments::deepseek_v41::serve {
 template<class States>
 void run_resident_gate(tp2_serving::SessionReplica<States>& replica, std::uint64_t vocab,
-                       tp2_serving::MemoryGuard* guard, std::ostream& out) {
+                       tp2_serving::MemoryGuard* guard, std::ostream& out,
+                       tp2_serving::SpeculationConfig speculation = {}) {
+  // D2: with the serve's speculation config the gate's generations verify (DSpark,
+  // joint verify when interleaved) exactly as serving does; default: plain steps.
   namespace service = model_service;
   using Model = tp2_serving::ReplicaSlotModel<States>;
   const auto count = replica.states().slot_count();
@@ -17,7 +20,7 @@ void run_resident_gate(tp2_serving::SessionReplica<States>& replica, std::uint64
   std::vector<std::unique_ptr<Model>> models;
   std::vector<service::SlotModel*> slots;
   for(std::size_t slot=0;slot<count;++slot) {
-    models.push_back(std::make_unique<Model>(replica,slot,guard)); slots.push_back(models.back().get());
+    models.push_back(std::make_unique<Model>(replica,slot,guard,speculation)); slots.push_back(models.back().get());
   }
   struct Evidence {
     std::vector<std::int64_t> tokens,history;
