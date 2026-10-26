@@ -20,6 +20,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <cstdlib>
 
 // Defined in prefill_ffn_v41.cu (router_top6.cuh renamed); one block of 384 per row.
 extern "C" __global__ void mirage_v41_prefill_router_top6(const float* logits, const float* bias, float* scores,
@@ -73,8 +74,122 @@ __global__ void __launch_bounds__(kWarps * 32) router_logits_rows(const __nv_bfl
   }
 }
 
+// A1e: the same chains with the operands staged in shared memory: the span's x
+// rows once per CTA (16-byte cp.async), each warp's weight row through a
+// 4-deep ring of 256-element chunks (16-byte cp.async, the first chunks issued
+// before griddepcontrol.wait: the weights are constant). Lane t still keeps
+// chain t over j = t, t + 32, ... ascending, the halving tree is the same
+// shuffle sequence, so every logit keeps its bits. Programmatic dependent launch.
+// MIRAGE_V41_SPAN_ROUTER_STAGED=0: the kernel above (ordinary launches).
+constexpr int kChunk = 256;                // weight elements per ring slot (512 B)
+constexpr int kStages = 4;
+constexpr int kChunks = kHidden / kChunk;  // 20
+__device__ __forceinline__ void router_cp16(void* shared, const void* global) {
+  const auto address = static_cast<unsigned>(__cvta_generic_to_shared(shared));
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(address), "l"(global) : "memory");
+}
+__device__ __forceinline__ void router_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
+template <int N>
+__device__ __forceinline__ void router_wait() {
+  asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory");
+}
+template <int Rows>
+__global__ void __launch_bounds__(kWarps * 32) router_logits_staged(const __nv_bfloat16* __restrict__ x,
+                                                                     const __nv_bfloat16* __restrict__ w,
+                                                                     float* __restrict__ logits) {
+  extern __shared__ __align__(16) unsigned char router_smem[];
+  auto* xs = reinterpret_cast<unsigned short*>(router_smem);                                  // [Rows][5120]
+  auto* ring = reinterpret_cast<unsigned short*>(router_smem + Rows * kHidden * 2);           // [warp][stage][512]
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+  const int t = static_cast<int>(threadIdx.x), lane = t & 31, warp = t >> 5;
+  const int output = static_cast<int>(blockIdx.x) * kWarps + warp;
+  const unsigned char* row = reinterpret_cast<const unsigned char*>(w) + static_cast<std::size_t>(output) * kHidden * 2;
+  unsigned short* slots = ring + warp * kStages * kChunk;
+  const auto issue = [&](int chunk) {
+    if (chunk < kChunks) {
+      unsigned char* slot = reinterpret_cast<unsigned char*>(slots + (chunk % kStages) * kChunk);
+#pragma unroll
+      for (int i = 0; i < kChunk * 2 / 16 / 32; ++i) {  // 16 bytes a lane
+        const int v = lane + 32 * i;
+        router_cp16(slot + v * 16, row + static_cast<std::size_t>(chunk) * kChunk * 2 + v * 16);
+      }
+    }
+    router_commit();
+  };
+  // Weight chunks 0 .. kStages - 2 before the wait (one group each), x after it.
+#pragma unroll
+  for (int s = 0; s < kStages - 1; ++s) issue(s);
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  for (int v = t; v < Rows * kHidden * 2 / 16; v += kWarps * 32)
+    router_cp16(reinterpret_cast<unsigned char*>(xs) + v * 16, reinterpret_cast<const unsigned char*>(x) + v * 16);
+  router_commit();
+  router_wait<0>();
+  __syncthreads();
+  float acc[Rows];
+#pragma unroll
+  for (int r = 0; r < Rows; ++r) acc[r] = 0.0F;
+  for (int chunk = 0; chunk < kChunks; ++chunk) {
+    issue(chunk + kStages - 1);
+    router_wait<kStages - 1>();
+    __syncwarp();
+    const unsigned short* wc = slots + (chunk % kStages) * kChunk;
+#pragma unroll
+    for (int u = 0; u < kChunk / kChains; ++u) {  // 8 periods of the chunk
+      const int j = chunk * kChunk + u * kChains + lane;
+      const float wf = __uint_as_float(static_cast<unsigned>(wc[u * kChains + lane]) << 16);
+#pragma unroll
+      for (int r = 0; r < Rows; ++r) {
+        const float xf = __uint_as_float(static_cast<unsigned>(xs[r * kHidden + j]) << 16);
+        acc[r] = __fmaf_rn(wf, xf, acc[r]);
+      }
+    }
+    __syncwarp();  // the slot is refilled next
+  }
+  router_wait<0>();
+#pragma unroll
+  for (int r = 0; r < Rows; ++r) {
+    float s = acc[r];
+#pragma unroll
+    for (int half = kChains / 2; half >= 1; half >>= 1) s = __fadd_rn(s, __shfl_down_sync(0xffffffffU, s, half));
+    if (lane == 0) logits[r * kExperts + output] = __fadd_rn(__fmaf_rn(1.0F, s, 0.0F), 0.0F);
+  }
+}
+
+bool router_staged() {
+  static const bool on = [] {
+    const char* value = std::getenv("MIRAGE_V41_SPAN_ROUTER_STAGED");
+    return value == nullptr || value[0] != '0';
+  }();
+  return on;
+}
+bool router_pdl() {
+  static const bool on = [] {
+    const char* value = std::getenv("MIRAGE_V41_PDL");
+    return !(value != nullptr && value[0] == '0' && value[1] == '\0');
+  }();
+  return on;
+}
+
 template <int Rows>
 cudaError_t launch_logits(const void* x, const void* w, float* logits, cudaStream_t stream) {
+  if (router_staged()) {
+    constexpr int smem = Rows * kHidden * 2 + kWarps * kStages * kChunk * 2;
+    static const cudaError_t configured =
+        cudaFuncSetAttribute(router_logits_staged<Rows>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+    if (configured != cudaSuccess) return configured;
+    cudaLaunchAttribute attribute{};
+    attribute.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attribute.val.programmaticStreamSerializationAllowed = 1;
+    cudaLaunchConfig_t config{};
+    config.gridDim = dim3(kExperts / kWarps);
+    config.blockDim = dim3(kWarps * 32);
+    config.dynamicSmemBytes = smem;
+    config.stream = stream;
+    config.attrs = &attribute;
+    config.numAttrs = router_pdl() ? 1U : 0U;
+    return cudaLaunchKernelEx(&config, router_logits_staged<Rows>, static_cast<const __nv_bfloat16*>(x),
+                              static_cast<const __nv_bfloat16*>(w), logits);
+  }
   router_logits_rows<Rows><<<kExperts / kWarps, kWarps * 32, 0, stream>>>(
       static_cast<const __nv_bfloat16*>(x), static_cast<const __nv_bfloat16*>(w), logits);
   return cudaGetLastError();

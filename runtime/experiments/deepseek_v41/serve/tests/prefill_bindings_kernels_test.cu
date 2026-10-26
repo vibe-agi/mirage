@@ -138,8 +138,32 @@ int router_test() {
         ta = ta * 1000 / reps;
         tb = tb * 1000 / reps;
       }
-      std::printf("prefill_bindings_kernels_test: router mode=%d rows=%d logits=%s router=%s span_us=%.1f v6_us=%.1f\n",
-                  mode, rows, logits_differ ? "DIFFER" : "equal", router_differ ? "DIFFER" : "equal", ta, tb);
+      // A1e: the span Router with its weight read from DRAM (24 rotated copies,
+      // 94 MB, past the 24 MB L2), as in a span where the attention ran before it.
+      float tc = 0;
+      if (mode == 0) {
+        static std::vector<void*> copies;
+        if (copies.empty())
+          for (int c = 0; c < 24; ++c) {
+            void* p = nullptr;
+            if (cudaMalloc(&p, w.size() * 2) != cudaSuccess) break;
+            cudaMemcpy(p, dw, w.size() * 2, cudaMemcpyDeviceToDevice);
+            copies.push_back(p);
+          }
+        constexpr int reps = 240;
+        cudaEventRecord(a);
+        for (int i = 0; i < reps; ++i)
+          mirage_v41_span_router_rows(dx, copies[static_cast<std::size_t>(i) % copies.size()],
+                                      static_cast<float*>(dbias), rows, static_cast<float*>(la),
+                                      static_cast<std::int32_t*>(ia), static_cast<float*>(wa), nullptr);
+        cudaEventRecord(b);
+        cudaEventSynchronize(b);
+        cudaEventElapsedTime(&tc, a, b);
+        tc = tc * 1000 / reps;
+      }
+      std::printf("prefill_bindings_kernels_test: router mode=%d rows=%d logits=%s router=%s span_us=%.1f "
+                  "span_dram_us=%.1f v6_us=%.1f\n",
+                  mode, rows, logits_differ ? "DIFFER" : "equal", router_differ ? "DIFFER" : "equal", ta, tc, tb);
     }
   }
   if (cudaDeviceSynchronize() != cudaSuccess) {
