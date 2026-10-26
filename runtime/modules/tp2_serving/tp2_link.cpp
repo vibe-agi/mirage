@@ -152,6 +152,15 @@ SessionLink::SessionLink(const EndpointConfig& config, std::uint32_t rank, int c
 void SessionLink::send(std::uint32_t opcode,std::uint32_t flags,std::uint64_t position,
     std::span<const std::int64_t> values) { send_until(opcode,flags,position,values,frame_deadline()); }
 Command SessionLink::receive() { return receive_until(Clock::now()+std::chrono::hours(24*365)); }
+bool SessionLink::pending(std::chrono::milliseconds wait) {
+  require(rank_ != 0, "TP2 session commands flow from rank 0 to the followers");
+  if (cancelled_.load(std::memory_order_acquire) || fd_ < 0) return true;  // receive() reports the failure
+  pollfd item{fd_, POLLIN, 0};
+  const auto limit = static_cast<int>(std::clamp<std::int64_t>(wait.count(), 0, 1000));
+  const int result = ::poll(&item, 1, limit);
+  if (result < 0) return errno != EINTR;
+  return result > 0;  // readable, hung up or in error: receive() decides
+}
 void SessionLink::reply(std::uint32_t opcode,std::uint32_t flags,std::uint64_t position,
     std::span<const std::int64_t> values) { reply_until(opcode,flags,position,values,frame_deadline()); }
 Command SessionLink::receive_reply() { return receive_reply_until(frame_deadline()); }
@@ -378,6 +387,13 @@ void LoopbackLink::End::send(std::uint32_t opcode, std::uint32_t flags,
       queue.push_back({opcode, flags, position, std::vector<std::int64_t>(values.begin(), values.end())});
   }
   owner_.ready_.notify_all();
+}
+
+bool LoopbackLink::End::pending(std::chrono::milliseconds wait) {
+  require(rank_ != 0, "TP2 session commands flow from rank 0 to the followers");
+  auto& queue = owner_.queues_[rank_ - 1];
+  std::unique_lock lock(owner_.mutex_);
+  return owner_.ready_.wait_for(lock, wait, [&] { return owner_.aborted_ || !queue.empty(); });
 }
 
 Command LoopbackLink::End::receive() {

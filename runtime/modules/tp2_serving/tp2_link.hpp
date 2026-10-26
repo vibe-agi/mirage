@@ -186,6 +186,11 @@ class ControlLink {
                     std::span<const std::int64_t> values) = 0;
   // Followers only: blocks (idle-cheap) until rank 0's next command.
   virtual Command receive() = 0;
+  // Followers only (G1, docs/plans/deepseek-v41-g1-go-word.md): true when
+  // receive() would return a command, or fail, without blocking longer than
+  // `wait`; false when nothing arrived. Legacy adapters say true (receive
+  // blocks as before).
+  virtual bool pending(std::chrono::milliseconds) { return true; }
   // Follower -> rank 0; health and bank startup share the existing reader.
   virtual void reply(std::uint32_t opcode, std::uint32_t flags, std::uint64_t position,
                      std::span<const std::int64_t> values) = 0;
@@ -226,6 +231,7 @@ void send_long(ControlLink& link, std::uint32_t opcode, std::uint32_t flags,
 class SessionLink final : public ControlLink {
  public:
   SessionLink(const EndpointConfig& config, std::uint32_t rank);
+  bool pending(std::chrono::milliseconds wait) override;
   [[nodiscard]] bool peer_closed() const noexcept;
   void send_until(std::uint32_t,std::uint32_t,std::uint64_t,std::span<const std::int64_t>,wire::Deadline) override;
   Command receive_until(wire::Deadline) override;
@@ -302,6 +308,7 @@ class LoopbackLink final {
     void send(std::uint32_t opcode, std::uint32_t flags, std::uint64_t position,
               std::span<const std::int64_t> values) override;
     Command receive() override;
+    bool pending(std::chrono::milliseconds wait) override;
     void reply(std::uint32_t opcode, std::uint32_t flags, std::uint64_t position,
                std::span<const std::int64_t> values) override;
     Command receive_reply() override;

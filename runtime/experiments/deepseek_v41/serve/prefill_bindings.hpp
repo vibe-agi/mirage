@@ -33,6 +33,7 @@
 #include <iosfwd>
 
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 
@@ -178,6 +179,14 @@ class PrefillSession final {
   // expected at `position` with (a superset of) `tokens`; a cache warm-up only
   // (the span submits its own rows), a no-op without the Engram service.
   void engram_warm(std::uint64_t position, std::span<const std::int64_t> tokens);
+  // G1 (MIRAGE_V41_GO_WORD=1): the go word over the collective's broadcast on
+  // the span stream (tp2_serving::ReplicaHooks::word_begin / word_ready).
+  // word_available: the harness provided the broadcast (P1). word_begin:
+  // enqueue the word (root: `word`; a follower passes anything and receives).
+  // word_ready (followers): the word once it landed, nullopt until then.
+  [[nodiscard]] bool word_available() const noexcept;
+  void word_begin(std::int64_t word, bool root);
+  [[nodiscard]] std::optional<std::int64_t> word_ready();
   SpanHead joint(std::span<const JointModelRow> rows);
   // J1 (MIRAGE_V41_JOINT_VERIFY=2|3, TP4 span Windows): ONE verify span over
   // the rows of 2.. banks (bank b: rows [offset, offset + rows) of `tokens` at

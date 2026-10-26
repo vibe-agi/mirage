@@ -2581,6 +2581,26 @@ tp2::ReplicaHooks replica_hooks(std::uint32_t rank, model::ModelSession& session
   // draft_clear): every rank with the drafter advertises feature bit dspark;
   // rank 0 turns drafting on after the hello (run_session).
   if (bridge) bridge->install(hooks);
+  // G1: the go word over the TP collective (configure_speculation turns it on
+  // with MIRAGE_V41_GO_WORD=1 and refuses the switch without these hooks).
+  if (prefill.word_available()) {
+    hooks.word_begin = [&prefill, &fail, rank](std::int64_t word) {
+      try {
+        prefill.word_begin(word, rank == 0);
+      } catch (const std::exception& error) {
+        fail(std::string("go word failed: ") + error.what());
+        throw;
+      }
+    };
+    hooks.word_ready = [&prefill, &fail] {
+      try {
+        return prefill.word_ready();
+      } catch (const std::exception& error) {
+        fail(std::string("go word failed: ") + error.what());
+        throw;
+      }
+    };
+  }
   return hooks;
 }
 

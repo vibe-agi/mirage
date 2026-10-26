@@ -81,6 +81,10 @@ inline tp2_serving::SpeculationConfig speculation_from_environment() {
   config.dspark_coupled = dspark_coupled_from_environment();
   // V4b: rank 0 runs the early draft step after the yield's write (opt-out 0).
   config.defer_draft = speculation_number("MIRAGE_V41_DRAFT_DEFER", 1, 0, 1) == 1;
+  // G1: the next verify's go word over the TP collective (opt-in; needs FOLLOWER_AHEAD=1).
+  config.go_word = speculation_number("MIRAGE_V41_GO_WORD", 0, 0, 1) == 1;
+  if (config.enabled && config.go_word && !(dspark_loaded && config.follower_ahead))
+    throw std::runtime_error("MIRAGE_V41_GO_WORD=1 needs MIRAGE_V41_DSPARK=1 and MIRAGE_V41_FOLLOWER_AHEAD=1");
   if (config.enabled && config.dspark_coupled &&
       !(dspark_loaded && config.drafter == tp2_serving::DrafterKind::dspark))
     throw std::runtime_error("MIRAGE_V41_DSPARK_COUPLED=1 needs DSpark drafts (MIRAGE_V41_DSPARK=1, drafter dspark)");
@@ -137,6 +141,7 @@ void configure_speculation(tp2_serving::ReplicaHooks& hooks,
     hooks.draft_restore = {};
     hooks.draft_ahead = false;
     hooks.draft_coupled = false;
+    hooks.go_word = false;
     return;
   }
   // M14: early draft steps need the drafter's hooks (DrafterBridge::install).
@@ -145,6 +150,10 @@ void configure_speculation(tp2_serving::ReplicaHooks& hooks,
     throw std::runtime_error("MIRAGE_V41_FOLLOWER_AHEAD=1 needs the DSpark drafter's hooks on this rank");
   // V2: coupled drafts need the drafter's hooks and the sampler.
   hooks.draft_coupled = config.dspark_coupled;
+  // G1: the go word needs the early draft steps and the serve's word hooks.
+  hooks.go_word = config.go_word;
+  if (hooks.go_word && !(hooks.draft_ahead && hooks.word_begin && hooks.word_ready))
+    throw std::runtime_error("MIRAGE_V41_GO_WORD=1 needs FOLLOWER_AHEAD=1 and the TP collective's word hooks on this rank");
   if (hooks.draft_coupled && !(hooks.draft && hooks.draw))
     throw std::runtime_error("MIRAGE_V41_DSPARK_COUPLED=1 needs the DSpark drafter's hooks and the sampler on this rank");
   if (!config.controller || !config.adapt.enabled || !hooks.verify || !hooks.commit || hooks.max_verify_rows < 2)
