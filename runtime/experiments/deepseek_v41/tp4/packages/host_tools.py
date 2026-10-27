@@ -19,7 +19,7 @@ Run on a cluster host by the scripts mirage_packages.py renders (host python3, l
       everything else is hashed here.
   host_tools.py mounts --stage DIR        one docker --mount argument per mounts.json entry (sizes checked)
   host_tools.py check-reference --reference REF --rank R (--experts INDEX | --resident INDEX | --dspark DIR)
-  host_tools.py view --stage DIR --rank R --out DIR [--activation FILE]
+  host_tools.py view --stage DIR --rank R --out DIR [--activation FILE] [--profile FILE]
       the target-stage document view tp4_target.py reads (never overwrites a differing file).
   host_tools.py report --unit ID=STAGE_DIR ...    one REPORT line of digests per rank stage
 """
@@ -259,8 +259,9 @@ def check_reference(reference: dict, rank: int, *, experts=None, resident=None, 
 VIEW_FILES = ("control.json", "model/plan.json", "model/model.index.json", "tp4-profile.json")
 
 
-def write_view(stage: Path, rank: int, out: Path, activation: Path | None = None) -> list[str]:
-    pairs = [(stage / rel, out / rel) for rel in VIEW_FILES]
+def write_view(stage: Path, rank: int, out: Path, activation: Path | None = None,
+               profile: Path | None = None) -> list[str]:
+    pairs = [((profile if profile and rel == "tp4-profile.json" else stage / rel), out / rel) for rel in VIEW_FILES]
     rel = f"model/experts/rank{rank}/index.json"
     pairs.append((stage / rel, out / rel))
     pairs.append((activation or stage / "activation.json", out / "activation.json"))
@@ -374,6 +375,7 @@ def main(argv=None) -> int:
     w.add_argument("--rank", type=int, required=True)
     w.add_argument("--out", type=Path, required=True)
     w.add_argument("--activation", type=Path)
+    w.add_argument("--profile", type=Path, help="a tp4-profile.json from elsewhere (a paged profile derived on its host)")
     r = sub.add_parser("report")
     r.add_argument("--unit", action="append", default=[], help="ID=STAGE_DIR")
     r.add_argument("--literals", type=Path, help="the build's literals directory (build machine)")
@@ -416,7 +418,7 @@ def main(argv=None) -> int:
                 print(line)
             return 0
         if a.cmd == "view":
-            for path in write_view(a.stage, a.rank, a.out, a.activation):
+            for path in write_view(a.stage, a.rank, a.out, a.activation, a.profile):
                 print(path)
             return 0
         if a.cmd == "report":

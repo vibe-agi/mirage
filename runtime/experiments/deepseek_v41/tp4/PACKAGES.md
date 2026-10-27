@@ -168,8 +168,10 @@ host; ring hops run one after another.
   `--resident-states 1` and the sibling's footprint as `--co-tenant-bytes` (README table). The serve
   refuses speculation under a pipeline until A6, and admits these stages only with A2.
 - **1 or 2 machines**: the four full stages are built and shipped (each host holds the stages of its
-  4/m virtual ranks), but **bind waits for A4** (below): today's rank profile requires all 15,360
-  blocks resident per rank, which four (or two) ranks on one Spark cannot hold.
+  4/m virtual ranks, without the drafter: paged ranks refuse DSpark), made paged in place per host by
+  `paged_stage.py apply-host` (A3; one call over the host's stages with the cluster's bank count, snapshot
+  under `PW/paged-snapshot/<host>`, plan in `PW/paged-<host>.json`), then bound. The interface below was
+  the request; A3 delivered `apply-host` instead of a per-rank `tp4-reprofile`.
 
 ### Interface needed from A4 (paged expert pool)
 

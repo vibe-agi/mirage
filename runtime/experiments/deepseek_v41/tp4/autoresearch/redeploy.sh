@@ -31,6 +31,9 @@ P=${PIPELINE_STAGES:-1}
 N=$((4 * P))
 [ ${#HOSTS[@]} -eq $N ] && [ ${#STAGES[@]} -eq $N ] || { echo "redeploy: HOSTS/STAGES need $N entries" >&2; exit 2; }
 REL=$RELEASE_DIR
+# ORDERED: the processes start in a fixed order with no restart policies (a pipeline, A2; virtual ranks with the
+# socket collective, A3): siblings activating together on one host break Rule H's collectives measurement.
+ORDERED=0; { [ "$P" = 2 ] || [ "${COLLECTIVE:-nccl}" = socket ]; } && ORDERED=1
 BC=$SSH_USER@$BUILD_HOST
 SRC=$BUILD_TREE/src
 GEN=$GENERATION
@@ -151,7 +154,7 @@ start_group() {
   act bash "$TP4/tp4.sh" "$CONF" prepare | grep -o "deployment (target sha256) [0-9a-f]\{16\}"
   act bash "$TP4/tp4.sh" "$CONF" create >/dev/null
   local h r
-  if [ "$P" = 2 ]; then
+  if [ "$ORDERED" = 1 ]; then
     if on "${HOSTS[0]}" "systemctl --user cat $UNIT >/dev/null 2>&1" </dev/null; then
       on "${HOSTS[0]}" "systemctl --user reset-failed $UNIT 2>/dev/null; systemctl --user start $UNIT" </dev/null
     else
@@ -227,7 +230,7 @@ install() {
   # One stage: followers restart with docker (the P = 1 autostart only starts rank 0 + the frontend). A pipeline
   # has no restart policies: its autostart orders every process (Rule H).
   local r
-  if [ "$P" = 1 ]; then
+  if [ "$ORDERED" = 0 ]; then
     for r in 3 2 1; do do_on "${HOSTS[$r]}" "docker update --restart=unless-stopped $(container "$r") >/dev/null" </dev/null; done
   fi
   act "${dry[@]}" bash "$TP4/tp4.sh" "$CONF" start
@@ -237,7 +240,9 @@ install() {
 
 # Roll back to a snapshot: the same stages (activation + profile byte-equal on every host), its serve,
 # target(s) and conf. A stage change is not rolled back here: that needs its own snapshot of the stages.
-snap_prefix() { if [ "$P" = 1 ]; then echo ""; else echo "s$(($1 / 4))r$(($1 % 4))-"; fi; }  # per-process file names
+snap_prefix() {  # per-process file names (a host may hold several processes)
+  if [ "$P" = 2 ]; then echo "s$(($1 / 4))r$(($1 % 4))-"; elif [ "$ORDERED" = 1 ]; then echo "r$1-"; else echo ""; fi
+}
 restore() {
   local name=$1 D=$SNAPSHOT_DIR/$1 conf i pre
   for ((i = 0; i < N; i++)); do
@@ -316,7 +321,7 @@ EOF
 # under SNAPSHOT_DIR/<name>/ (never overwritten).
 snapshot() {
   local name=$1 r
-  if [ "$P" = 1 ]; then
+  if [ "$ORDERED" = 0 ]; then
     for r in 0 1 2 3; do
       on "${HOSTS[$r]}" "set -e; D=$SNAPSHOT_DIR/$name; [ ! -e \$D ] || { echo \"${HOSTS[$r]}: \$D exists\" >&2; exit 1; }; mkdir -p \$D; cp -p ${STAGES[$r]}/activation.json ${STAGES[$r]}/tp4-profile.json $REL/serve $REL/target.json \$D/ && ls \$D | tr '\n' ' ' && echo" </dev/null
     done

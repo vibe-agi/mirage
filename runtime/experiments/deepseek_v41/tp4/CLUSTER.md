@@ -53,8 +53,7 @@ has the same one) and `seccomp.json` (the pinned Moby policy + io_uring, `mirage
 `BOOTSTRAP_WORK/frontend-runtime` into rank 0's release, copies the checkpoint's `tokenizer.json` (when `tokenizer`
 is the release default) and the serve from the build machine over the ring (`SERVE_COPY`), writes each stage's
 target with `tp4_target.py` from the stage views build-packages left in `target_stages`, then `tp4.sh
-prepare`, `create`, `start` and waits for `/healthz` through rank 0's host. 1 and 2 machines are refused with the
-reason (A3/A4) before any host command.
+prepare`, `create`, `start` and waits for `/healthz` through rank 0's host. For 1 and 2 machines the conf carries `COLLECTIVE=socket` (below).
 
 `gate` runs `ops/gate.sh` with the private suite when `GATES_DIR/ref/SHA256SUMS` exists on rank 0's host, else
 the public suite (`gates/public_suite.py`, no private transcripts) against
@@ -68,13 +67,42 @@ Every stage computes the TP4 arithmetic (four ranks), so every machine count pro
 
 | M | (m, P) | Ranks per host | `tp4.sh` today |
 | --- | --- | --- | --- |
-| 1 | (1, 1) | 4 virtual | refused: virtual ranks (plan A3) + paged experts (A4) |
-| 2 | (2, 1) | 2 virtual | refused: A3 + A4 |
+| 1 | (1, 1) | 4 virtual (paged pools, socket collective) | **launches** (A3/A4; untested until the GPU window) |
+| 2 | (2, 1) | 2 virtual (paged pools, socket collective) | **launches** (A3/A4; untested until the GPU window) |
 | 4 | (4, 1) | 1 | **launches** |
 | 8 | (4, 2) | 1 per stage: 8 machines, or 2 per host on 4 machines (8 processes) | **launches** (A2; not yet run on a GPU) |
 | anything else (3, 6, 12, ...) | - | - | validation error with the reason: the only pipeline boundary is layer 20, and a TP group wider than 4 needs the deferred TP8 kernels |
 
 Rank r of stage s runs on `machines[s*m + r*m//4]`.
+
+### Virtual ranks: 1 and 2 machines (A3, A4)
+
+- **Placement.** M = 1: ranks 0-3 on machine 0. M = 2: ranks 0, 1 on machine 0, ranks 2, 3 on machine 1. Each rank
+  is its own container (`mirage-NAME-r<r>`, `--network=host`) and process on the host's one GPU.
+- **Collective.** A machine repeats, so the conf says `COLLECTIVE=socket` and every rank gets A3's list:
+  `MIRAGE_V41_COLLECTIVE=socket SPAN_WINDOWS=0 SPECULATE=0 DSPARK=0 JOINT_VERIFY=0 GO_WORD=0 FOLLOWER_AHEAD=0
+  RDMA_GATHER=0 SHARED_SPLIT=0` (all `MIRAGE_V41_*`; such entries in `serve.extra_rank_env` are replaced, with a
+  comment in the conf). `MIRAGE_V41_SHARED_SPLIT` is the side-gather switch A3 names; the colsplit4 row split
+  (`MIRAGE_V41_COLSPLIT4_SHARED_SPLIT`) is a different variable and passes through as written.
+- **Addresses and ports.** A follower f on rank 0's machine: `127.0.0.1` <-> `127.0.0.<f+1>`; on the other machine:
+  the cable's addresses (both followers share them). Follower f's base port is `session_port + 4 (f - 1)`:
+  +0 bootstrap, +1 session link, +2 collective data (19610..19620 here); preflight checks all three per follower.
+- **Banks.** `serve.resident_states`, default 1 at M = 1 (at most 2) and 2 at M = 2 (at most 3): the
+  `MIRAGE_SESSION_RESIDENT_STATES`/`MIRAGE_V41_RESIDENT_STATES` of every rank and the frontend's
+  `MIRAGE_CURSOR_MAX_ACTIVE`.
+- **Stages.** build-packages builds the four full rank stages, ships them, then on each host runs
+  `paged_stage.py apply-host PW/paged-snapshot/<host> STAGE... --resident-states B` over exactly that host's stages
+  (one pool size per host from Rule H, each rank charged the others' footprint; the result is
+  `PW/paged-<host>.json`), then binds; the build machine's target views take the remote ranks' paged
+  `tp4-profile.json` and `activation.json`. Rollback per stage: `paged_stage.py restore STAGE PW/paged-snapshot/<host>/rank<r>`.
+  Expected pools (plan section 4, A3's derivation, to be confirmed by `paged-<host>.json`): M = 1 with 1 bank
+  1,410 of 15,360 blocks per rank; M = 2 with 2 banks 6,142 / 6,347.
+- **Start order.** Drop caches once per host; ranks 3, 2, 1 one at a time, each until it logged `Rule H
+  collectives: measured=` (this run's log), then rank 0 (the frontend unit). No restart policies; `persist`
+  renders the same order from rank 0's host (ssh to the other machine at M = 2).
+- **Gate.** The reduced identity gate (plan section 2): private references present: the harness with 1 run and 5
+  of the 44 replays, the ids at positions 0, 11, 22, 33, 43 of the sorted ids of `ref/requests_all.jsonl`, then
+  health; otherwise the public suite and health.
 
 ### The (4, 2) pipeline (A2)
 
@@ -85,7 +113,8 @@ Rank r of stage s runs on `machines[s*m + r*m//4]`.
   bank count: 1 bank each when co-located, `serve.resident_states` (default 3) otherwise; build-packages derives
   the stages the same way).
 - **Lanes.** Rank r of stage 0 connects to rank r of stage 1 (`--stage-link down|up LOCAL PEER LANE_PORT`),
-  one TCP lane each, `LANE_PORT = session_port + 20`. Co-located: `127.0.0.1`. On 8 machines: each machine's
+  one TCP lane each, `LANE_PORT = session_port + 20`. Co-located: the loopback pair `127.0.0.1` (stage 0) <->
+  `127.0.0.2` (stage 1): the transport refuses `local == peer`. On 8 machines: each machine's
   `stage_link` address (the address its stage partner reaches), or, when the two are cabled, their addresses
   on that cable; a missing one is a validation error naming the machine.
 - **Ports.** Stage s's session star uses `session_port + 10 s` (and + 1): 19610/19611 and 19620/19621 here,

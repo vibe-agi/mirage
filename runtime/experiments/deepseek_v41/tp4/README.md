@@ -86,7 +86,7 @@ the ring with the patched 2.30.7 (`tp4-ring.env`).
 | Machines | Status | Notes |
 | --- | --- | --- |
 | 4 Sparks (TP4) | **tested, production** | harness 66.57 tok/s, code prompt 75.3, every gate PASS (`docs/reports/2026-10-27-tp4-release.md`) |
-| 1, 2 Sparks | in progress | four virtual TP4 ranks hosted on fewer machines; the routed experts (≈ 289 GB MXFP4) need a paged expert pool below 4 hosts |
+| 1, 2 Sparks | launchable, **untested** until the GPU window | four virtual TP4 ranks hosted on fewer machines (A3: socket collective; A4: paged expert pools, NVMe-bound, estimated ~1.5 tok/s at 1, ~5–7 at 2); `mirage_cluster.py build-packages` makes the stages paged per host, `deploy` and the reduced `gate` handle them (CLUSTER.md "Virtual ranks") |
 | 8 Sparks | in progress: launchable, not yet run | two pipeline stages of TP4 groups (layers 0–20, 20–40): same output bits, more memory and concurrency, not more single-stream speed. `mirage_cluster.py deploy` launches it on 8 machines or as 8 processes on 4 Sparks (CLUSTER.md "The (4, 2) pipeline"); CPU and DRY_RUN tested, no GPU run or gate yet |
 | 3, 5–7, 12+ Sparks | not supported | the model has one legal pipeline boundary (layer 20) and a TP group must divide the 8 `wo_a` groups |
 

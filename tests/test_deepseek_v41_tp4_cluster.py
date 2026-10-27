@@ -218,7 +218,8 @@ def test_eight_processes_on_four_hosts_use_loopback_lanes_and_one_bank(tmp_path)
     c = mc.conf_values(tmp_path / "tp4.conf", ["HOSTS", "LANE_ADDR", "RESIDENT_STATES", "EXTRA_RANK_ENV",
                                                "LEADER_ADDR", "FOLLOWER_ADDR"])
     assert c["HOSTS"] == ["node0", "node1", "node2", "node3"] * 2
-    assert c["LANE_ADDR"] == ["127.0.0.1"] * 8 and c["RESIDENT_STATES"] == "1"
+    # a distinct loopback pair per lane (the transport refuses local == peer): stage 0 .1, stage 1 .2
+    assert c["LANE_ADDR"] == ["127.0.0.1"] * 4 + ["127.0.0.2"] * 4 and c["RESIDENT_STATES"] == "1"
     assert c["LEADER_ADDR"][4:] == c["LEADER_ADDR"][:4] and c["FOLLOWER_ADDR"][4:] == c["FOLLOWER_ADDR"][:4]
     assert c["EXTRA_RANK_ENV"] == ["MIRAGE_V41_COLSPLIT4_SHARED_SPLIT=256,128,160,0,0,0,0"] + list(mc.PIPELINE_OFF)
     assert "dropped from serve.extra_rank_env: MIRAGE_V41_SPECULATE=1 MIRAGE_V41_DSPARK=1" in conf
@@ -243,21 +244,68 @@ def test_pipeline_lane_rules():
     assert "either every stage-1 rank on its stage-0 rank's host" in errors(doc)
 
 
-@pytest.mark.parametrize("machines", [1, 2])
-def test_virtual_rank_topologies_validate_but_do_not_render_a_launch_conf(machines, tmp_path):
+def small(machines: int) -> dict:
+    """1 or 2 machines (virtual ranks); two machines share one cable."""
     doc = star(4)
     doc["machines"] = doc["machines"][:machines]
     for m in doc["machines"]:
         m["ports"] = []
-    if machines == 2:  # one cable between the two
+    if machines == 2:
         doc["machines"][0]["ports"] = [{"iface": "eth1", "address": "10.1.0.1/24", "peer": "node1"}]
         doc["machines"][1]["ports"] = [{"iface": "eth0", "address": "10.1.0.2/24", "peer": "node0"}]
+    return doc
+
+
+@pytest.mark.parametrize("machines", [1, 2])
+def test_virtual_rank_topologies_render_a_socket_collective_conf(machines, tmp_path):
+    doc = small(machines)
+    doc["serve"] = {"extra_rank_env": ["MIRAGE_V41_RDMA_GATHER=1", "MIRAGE_V41_FOLLOWER_AHEAD=1", "MIRAGE_V41_DSPARK=1",
+                                       "MIRAGE_V41_EVICT=lfu"]}
     cluster = mc.validate(doc)
     assert cluster["topology"] == mc.topology(machines)
-    with pytest.raises(mc.ClusterError, match="virtual TP4 ranks.*plan A3"):
-        mc.render(cluster, tmp_path)
+    mc.render(cluster, tmp_path)
+    c = mc.conf_values(tmp_path / "tp4.conf", ["HOSTS", "LEADER_ADDR", "FOLLOWER_ADDR", "COLLECTIVE", "RESIDENT_STATES",
+                                               "EXTRA_RANK_ENV", "PIPELINE_STAGES"])
+    if machines == 1:
+        assert c["HOSTS"] == ["node0"] * 4
+        assert c["LEADER_ADDR"] == ["-", "127.0.0.1", "127.0.0.1", "127.0.0.1"]
+        assert c["FOLLOWER_ADDR"] == ["-", "127.0.0.2", "127.0.0.3", "127.0.0.4"]
+    else:
+        assert c["HOSTS"] == ["node0", "node0", "node1", "node1"]
+        assert c["LEADER_ADDR"] == ["-", "127.0.0.1", "10.1.0.1", "10.1.0.1"]
+        assert c["FOLLOWER_ADDR"] == ["-", "127.0.0.2", "10.1.0.2", "10.1.0.2"]
+    assert c["COLLECTIVE"] == "socket" and c["RESIDENT_STATES"] == str(machines) and c["PIPELINE_STAGES"] == "1"
+    assert c["EXTRA_RANK_ENV"] == ["MIRAGE_V41_EVICT=lfu"] + list(mc.SOCKET_ENV)
     topo = json.loads((tmp_path / "topology.json").read_text())
-    assert topo["virtual_ranks_per_host"] == 4 // mc.topology(machines)[0]
+    assert topo["virtual_ranks_per_host"] == 4 // mc.topology(machines)[0] and topo["collective"] == "socket"
+    assert "COLLECTIVE" not in PRODUCTION.read_text()  # four Sparks: NCCL, unchanged
+
+
+def test_virtual_rank_bank_limits():
+    doc = small(1)
+    doc["serve"] = {"resident_states": 3}
+    with pytest.raises(mc.ClusterError, match="1 machine\\(s\\) hold 1..2 resident banks"):
+        mc.render_conf(mc.validate(doc))
+    doc = small(2)
+    doc["serve"] = {"resident_states": 3}
+    assert "RESIDENT_STATES=3" in mc.render_conf(mc.validate(doc))
+    assert mc.SOCKET_ENV == ("MIRAGE_V41_COLLECTIVE=socket", "MIRAGE_V41_SPAN_WINDOWS=0", "MIRAGE_V41_SPECULATE=0",
+                             "MIRAGE_V41_DSPARK=0", "MIRAGE_V41_JOINT_VERIFY=0", "MIRAGE_V41_GO_WORD=0",
+                             "MIRAGE_V41_FOLLOWER_AHEAD=0", "MIRAGE_V41_RDMA_GATHER=0", "MIRAGE_V41_SHARED_SPLIT=0")
+
+
+def test_virtual_rank_persistence_starts_one_at_a_time(tmp_path):
+    files = mc.render_persist(mc.validate(small(2)))
+    script = files["tp4-autostart.sh"]
+    (tmp_path / "a.sh").write_text(script)
+    subprocess.run(["bash", "-n", str(tmp_path / "a.sh")], check=True)
+    order = re.findall(r"docker start (mirage-demo-r[0-3])|wait_measured '[^']*' (mirage-demo-r[0-3])", script)
+    assert [x or y for x, y in order] == ["mirage-demo-r3", "mirage-demo-r3", "mirage-demo-r2", "mirage-demo-r2",
+                                          "mirage-demo-r1", "mirage-demo-r1"]
+    assert "ssh -n -o BatchMode=yes op@node1 'docker start mirage-demo-r3'" in script
+    assert "docker start mirage-demo-r1\n" in script  # rank 0's own host: no ssh
+    assert 'LINKS="10.1.0.1>10.1.0.2 10.1.0.1>10.1.0.2"' in script  # loopback pairs are not waited for
+    assert script.rstrip().endswith("frontend.py")
 
 
 def test_validation_names_each_problem():
@@ -540,7 +588,8 @@ def test_deploy_dry_run_eight_processes_on_four_sparks(tmp_path):
         assert found >= 0, "missing or out of order: %s" % step
         at = found
     assert out.count("docker create") == 8 and "--restart=unless-stopped" not in out
-    assert "--stage-link up 127.0.0.1 127.0.0.1 20020" in out and "--stage-link down 127.0.0.1 127.0.0.1 20020" in out
+    assert "--stage-link up 127.0.0.2 127.0.0.1 20020" in out and "--stage-link down 127.0.0.1 127.0.0.2 20020" in out
+    assert out.count("--network=host") == 8
 
 
 def test_deploy_dry_run_one_group(tmp_path):
@@ -555,16 +604,26 @@ def test_deploy_dry_run_one_group(tmp_path):
 
 
 @pytest.mark.parametrize("machines", [1, 2])
-def test_deploy_refuses_virtual_rank_topologies_with_the_reason(machines, tmp_path):
-    doc = star(4)
-    doc["machines"] = doc["machines"][:machines]
-    for m in doc["machines"]:
-        m["ports"] = []
-    if machines == 2:
-        doc["machines"][0]["ports"] = [{"iface": "eth1", "address": "10.1.0.1/24", "peer": "node1"}]
-        doc["machines"][1]["ports"] = [{"iface": "eth0", "address": "10.1.0.2/24", "peer": "node0"}]
-    r, queries = run_deploy(tmp_path, doc)
-    assert r.returncode == 2 and "plan A3" in r.stdout and "A4" in r.stdout and queries == []
+def test_deploy_dry_run_virtual_ranks(machines, tmp_path):
+    r, queries = run_deploy(tmp_path, small(machines))
+    assert r.returncode == 0, r.stdout[-4000:]
+    out = r.stdout
+    assert not [q for q in queries if STATE_CHANGE.search(q)]
+    assert out.count("docker create") == 4 and out.count("--network=host") == 4
+    assert out.count("MIRAGE_V41_COLLECTIVE=socket") == 4 and "--restart=unless-stopped" not in out
+    assert "MIRAGE_SESSION_RESIDENT_STATES=%d" % machines in out
+    assert ("--cluster 127.0.0.1,127.0.0.1,127.0.0.1 127.0.0.2,127.0.0.3,127.0.0.4 20000,20004,20008" if machines == 1 else
+            "--cluster 127.0.0.1,10.1.0.1,10.1.0.1 127.0.0.2,10.1.0.2,10.1.0.2 20000,20004,20008") in out
+    assert ("--cluster %s 20008" % ("127.0.0.4 127.0.0.1" if machines == 1 else "10.1.0.2 10.1.0.1")) in out
+    steps = ["docker start mirage-demo-r3", "wait until mirage-demo-r3 on node%d logs 'Rule H collectives: measured='"
+             % (machines - 1), "docker start mirage-demo-r2", "wait until mirage-demo-r2", "docker start mirage-demo-r1",
+             "wait until mirage-demo-r1", "systemd-run --user --unit=mirage-demo.service", "deployed demo (1 stage(s))"]
+    at = 0
+    for step in steps:
+        found = out.find(step, at)
+        assert found >= 0, "missing or out of order: %s" % step
+        at = found
+    assert out.count("drop_caches") == machines
 
 
 def test_deploy_refuses_an_existing_generation(tmp_path):
@@ -630,3 +689,24 @@ def test_pipeline_persistence_starts_stage_one_first(tmp_path):
                                                              "mirage-demo-s0-r1", "frontend"]
     assert "ssh -n -o BatchMode=yes op@node1 'docker start mirage-demo-s1-r1'" in script
     assert script.count("drop_caches") == 4 and "mirage-demo.service" in files
+
+
+def test_reduced_gate_for_paged_topologies(tmp_path):
+    gate = (TP4 / "ops/gate.sh").read_text()
+    assert 'REDUCED=0; [ "${COLLECTIVE:-nccl}" = socket ] && REDUCED=1' in gate
+    assert "for i in (0, 11, 22, 33, 43)" in gate and "gate replay5" in gate and "5 equal, 0 differ, 0 missing" in gate
+
+    def row(rid, text):  # compare.py on a subset: the five ids only
+        return {"id": rid, "blocks": [{"type": "text"}], "events": [[0.1, 0, text]], "usage": {"output_tokens": 3},
+                "stop_reason": "end_turn"}
+    ref = tmp_path / "ref.jsonl"
+    ref.write_text("".join(json.dumps(row("r%02d" % i, "x%d" % i)) + "\n" for i in range(44)))
+    ids = sorted("r%02d" % i for i in range(44))
+    pick = [ids[i] for i in (0, 11, 22, 33, 43)]
+    run = tmp_path / "run.jsonl"
+    run.write_text("".join(json.dumps(row(i, "x%d" % int(i[1:]))) + "\n" for i in pick))
+    r = subprocess.run(["python3", str(TP4 / "gates/compare.py"), str(ref), str(run), ",".join(pick)],
+                       capture_output=True, text=True)
+    assert r.returncode == 0 and "identity: 5 equal, 0 differ, 0 missing" in r.stdout
+    r = subprocess.run(["python3", str(TP4 / "gates/compare.py"), str(ref), str(run)], capture_output=True, text=True)
+    assert r.returncode == 1 and "39 missing" in r.stdout
