@@ -447,8 +447,11 @@ TpGroupRankBudget admit(NativeReadSet& reads, const fs::path& activation_path, c
   // A stage profile (A1's deepseek_v41_tp4_pipeline.derive_tp4_stage_profile)
   // may shrink the ring to 0 and the banks to 1..3 so two stage processes
   // share one Spark; the whole model keeps today's 384 and 3.
+  // A3: a paged rank (several rank processes on one host) may hold 1..3 banks too.
+  const bool paged_profile = profile.contains("full_expert_residency") && profile.at("full_expert_residency") == false;
   const auto stream = target.pipelined() ? u64(profile.at("stream_slots"), "stream_slots") : tp4::stream_slots;
-  const auto banks = target.pipelined() ? u64(profile.at("resident_states"), "resident_states") : tp4::resident_states;
+  const auto banks = target.pipelined() || paged_profile ? u64(profile.at("resident_states"), "resident_states")
+                                                         : tp4::resident_states;
   require(stream == 0 || stream == tp4::stream_slots, "stage stream slots must be 0 or 384");
   require(banks >= 1 && banks <= tp4::resident_states, "stage resident banks must be 1..3");
   require(u64(profile.at("schema_version"), "profile schema") == 1 &&
@@ -483,12 +486,16 @@ TpGroupRankBudget admit(NativeReadSet& reads, const fs::path& activation_path, c
               u64(budget.at("os_floor_bytes"), "os_floor_bytes") == tp4::os_floor_bytes &&
               // A stage charges its co-located stage processes (co-tenants)
               // to its external baseline; only rank 0 of stage 0 runs the
-              // frontend (3 GB), every other stage rank declares 2 GB.
+              // frontend (3 GB), every other stage rank declares 2 GB. A3: a
+              // paged rank charges the other rank processes of its host the same way.
               (target.pipelined()
                    ? u64(budget.at("external_baseline_bytes"), "external_baseline_bytes") >=
                          tp4::external_baseline_bytes.at(engram_owner ? 0 : 1) + tp4::additional_host_reserve_bytes
-                   : u64(budget.at("external_baseline_bytes"), "external_baseline_bytes") ==
-                         tp4::external_baseline_bytes.at(rank) + tp4::additional_host_reserve_bytes),
+                   : residency.full
+                         ? u64(budget.at("external_baseline_bytes"), "external_baseline_bytes") ==
+                               tp4::external_baseline_bytes.at(rank) + tp4::additional_host_reserve_bytes
+                         : u64(budget.at("external_baseline_bytes"), "external_baseline_bytes") >=
+                               tp4::external_baseline_bytes.at(rank) + tp4::additional_host_reserve_bytes),
           "memory budget geometry/reserves differ");
   const auto* collectives = term(budget, tp4::collectives_term);
   require(collectives != nullptr && collectives->at("steady_state") == true &&
@@ -515,6 +522,15 @@ TpGroupRankBudget admit(NativeReadSet& reads, const fs::path& activation_path, c
                 (bytes == 0 || (bytes == tp4::dspark_reserve_bytes && geometry.lm_head)) &&
                 u64(profile.at("totals").at("dspark_reserve_bytes"), "totals dspark_reserve_bytes") == bytes,
             "stage DSpark reserve differs (0, or the pin on the last stage)");
+  } else if (!residency.full) {
+    // A paged rank refuses DSpark (A4): its reserve is the pin or 0 (A3 virtual
+    // ranks give it to the Expert pool), recorded consistently.
+    const auto bytes = reserve != nullptr ? u64(reserve->at("bytes"), "dspark_drafter_reserve") : 0;
+    require(reserve != nullptr && reserve->at("steady_state") == true &&
+                (bytes == 0 || bytes == tp4::dspark_reserve_bytes) &&
+                u64(profile.at("derivation_inputs").at("dspark_reserve_bytes"), "dspark_reserve_bytes") == bytes &&
+                u64(profile.at("totals").at("dspark_reserve_bytes"), "totals dspark_reserve_bytes") == bytes,
+            "paged TP4 rank DSpark reserve differs (the pin " + std::to_string(tp4::dspark_reserve_bytes) + " or 0)");
   } else
   require(reserve != nullptr && reserve->at("steady_state") == true &&
               u64(reserve->at("bytes"), "dspark_drafter_reserve") == tp4::dspark_reserve_bytes &&

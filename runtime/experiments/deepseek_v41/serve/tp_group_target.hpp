@@ -109,7 +109,7 @@ struct TpGroupRankBudget final {
   std::uint64_t collectives_bytes{};         // the declared cuda_context_collectives term
   std::uint64_t mem_available_floor_bytes{}; // 16 GiB: OS floor + additional host reserve
   std::uint64_t expert_blocks{};             // the stage's colsplit4 blocks (15,360 at P = 1)
-  std::uint64_t resident_states{};           // admitted resident banks (3 at P = 1; a stage: 1..3)
+  std::uint64_t resident_states{};           // admitted resident banks (3 at P = 1; a stage or a paged rank (A3): 1..3)
   bool full_expert_residency{true};           // A4: false = a paged (bounded) Expert pool
   std::uint64_t prewarm_blocks{};             // the activation's prewarm (15,360 when full)
 };
