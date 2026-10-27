@@ -3,8 +3,8 @@
 One `mirage_deepseek_v41_serve` per host at `MIRAGE_V41_TP_WORLD=4`
 (docs/plans/deepseek-v41-tp4-dspark.md): rank 0 on spark-2a59 serves the
 existing frontend over stdio, ranks 1-3 follow rank 0's commands over the
-session star. Nothing here is started automatically; the main session runs the
-commands below after the user approves the deployment.
+session star. The deployed service starts on boot (see Persistence); day-to-day
+operation is in "Production operations" below.
 
 | Rank | Host | Session-star link (rank 0 side, follower side) |
 | --- | --- | --- |
@@ -74,6 +74,48 @@ the ring with the patched 2.30.7 (`tp4-ring.env`).
    checkpoint on each rank's host, rank 0's Engram table shards on spark-2a59,
    and the tokenizer (`c90dfa01...`) of the official checkpoint on spark-2a59.
 
+## Production operations (since 2026-10-27)
+
+What runs: the serve built from this tree on spark-bc70 (`/home/null/tp4-agents/main`, synced and
+built by `autoresearch/redeploy.sh build`), copied to `/home/null/mirage-tp4/tp4-20261022-v1` on every
+host, with the stages in `ops/production.conf` and its opt-in switches (`EXTRA_RANK_ENV`: DSpark with
+the H8 drafter, joint verify of two banks, RDMA one-hop gather, go-word, multi-token cursor,
+colsplit4 shared split). The release record is `docs/reports/2026-10-27-tp4-release.md`.
+
+| File | Use |
+| --- | --- |
+| `ops/production.conf` | the live conf; every start copies it to spark-2a59:`~/tp4-persist/tp4.conf` |
+| `autoresearch/redeploy.sh` | `build`, `release`, `restart`, `snapshot NAME`, `restore NAME`, `gates`, `tests` |
+| `ops/gate.sh LABEL` | the release gate (harness, joint identity, long context, stream pause, 44 replays, health) |
+| `ops/hold_gpu_locks.sh SECONDS\|release` | keep agents/benches off the GPUs during a window |
+| `ops/traces.sh on\|off\|collect LABEL` | per-rank span/collective/speculation trace lines |
+| `gates/` | the probes `gate.sh` syncs to spark-2a59:`/home/null/tp4-gates` (replay references stay on the host) |
+
+```sh
+T=runtime/experiments/deepseek_v41/tp4
+$T/tp4.sh $T/ops/production.conf status       # unit, containers, NCCL, MemAvailable, /healthz
+$T/autoresearch/redeploy.sh restart           # recreate containers from the conf (env change), ~1 min to ready
+$T/autoresearch/redeploy.sh snapshot NAME     # before any release: serve, target, stage files, conf
+$T/autoresearch/redeploy.sh build && $T/autoresearch/redeploy.sh gates && $T/autoresearch/redeploy.sh tests
+$T/autoresearch/redeploy.sh release           # ~1 min downtime + readiness; then:
+$T/ops/gate.sh LABEL                          # ~45 min; exit 0 = PASS
+$T/autoresearch/redeploy.sh restore NAME      # rollback: refuses unless the snapshot's stages are the live ones
+```
+
+Rules: never build on spark-bc70 or run any container beside a live rank (rank 2's Rule H floor is
+16 GiB); drop caches before timing (every start does); the API key is read from the frontend config's
+`from_file` and never printed; stopped containers are rollback material, never prune them.
+
+Known gaps:
+- The serve refuses `MIRAGE_V41_JOINT_VERIFY` together with `MIRAGE_V41_MAIN_HIDDEN_TRACE`; trace runs
+  (drafter data) drop joint verify.
+- `MIRAGE_V41_RESIDENT_METRICS_DIR` creates its file exclusively: with it set, move the old file aside
+  before a restart or the unit's automatic restart fail-stops. Production does not set it.
+- The H8 drafter reserve re-pin (2,649,623,144 -> 2,815,298,152 B, perf/d4-h8-on-1c3c166 c2b3b39) is
+  not applied; it needs a stage re-derive window (`h8r_*.sh` on that branch). Until then the H8 drafter
+  is 165,675,008 B over the stages' M12 reserve (the ranks log `within_reserve=0`), so Rule H's
+  accounting is short by that much; the measured MemAvailable minimum is in the release record.
+
 ## Commands
 
 ```sh
@@ -89,7 +131,7 @@ $T/tp4.sh $CONF cutover              # stops today's unit and containers (kept)
 $T/tp4.sh $CONF start                # dropcache x4, start r3, r2, r1, then the frontend unit (rank 0)
 $T/tp4.sh $CONF status               # unit, containers, mapped libnccl, MemAvailable, /healthz
 $T/tp4.sh $CONF stop                 # TP4 only
-$T/tp4.sh $CONF rollback             # stop TP4; start today's r3, r2, r1 and its frontend unit
+$T/tp4.sh $CONF rollback             # only with a standing previous deployment in CURRENT_*; else redeploy.sh restore
 $T/tp4.sh $CONF remove               # docker rm of this generation's stopped containers (a deletion)
 ```
 
