@@ -474,10 +474,17 @@ rollback() {
     /usr/bin/python3 -B "$CURRENT_FRONTEND"
 }
 remove() {
-  local r
+  # Idempotent: a container that is already gone (an earlier, interrupted remove) is skipped; one that exists
+  # must carry this generation's label.
+  local r label
   for ((r = 0; r < N; r++)); do
-    [ "$(query "${HOSTS[$r]}" docker inspect -f '{{index .Config.Labels "mirage.tp4"}}' "$(container "$r")")" = "$GENERATION" ] ||
-      fail "$(container "$r") on ${HOSTS[$r]} is not this generation's container"
+    if ! label=$(query "${HOSTS[$r]}" docker inspect -f '{{index .Config.Labels "mirage.tp4"}}' "$(container "$r")" 2>&1); then
+      case "$label" in
+        *[Nn]"o such object"*) echo "tp4: $(container "$r") on ${HOSTS[$r]} is already removed" >&2; continue ;;
+        *) fail "cannot inspect $(container "$r") on ${HOSTS[$r]}: $label" ;;
+      esac
+    fi
+    [ "$label" = "$GENERATION" ] || fail "$(container "$r") on ${HOSTS[$r]} is not this generation's container"
     act "${HOSTS[$r]}" docker rm "$(container "$r")"
   done
 }
