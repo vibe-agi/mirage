@@ -14,6 +14,9 @@
 # 16K context, seeded sampling, the greedy cases concurrently) byte-equal to the reference recorded on the
 # 4-Spark official 1017 deployment (gates/reference/public-official-1017.json), then 2-4 and 6 as above.
 # The harness (1) is private-only: its reference outputs are those of our production deployment.
+# Paged topologies (COLLECTIVE=socket: 1 or 2 machines, NVMe-bound) run the reduced identity gate (plan section 2):
+# private: the harness with 1 run and 5 of the 44 replays (REPLAY_PICK below), then 6; public: the public suite
+# and 6 (the joint, long-context and pause probes are skipped: hours at a few tok/s).
 #
 # Hosts, paths and the frontend address come from CONF (default ops/production.conf, rendered from the
 # cluster file). The probes run on rank 0's host from GATES_DIR (this tree's gates/ is synced there first).
@@ -35,6 +38,10 @@ P=${PIPELINE_STAGES:-1}
 container() { if [ "$P" = 1 ]; then echo "mirage-$GENERATION-r$1"; else echo "mirage-$GENERATION-s$(($1 / 4))-r$(($1 % 4))"; fi; }
 R0=$(container 0)
 PUBLIC_REFERENCE=reference/public-official-1017.json  # under gates/ (synced to GATES_DIR)
+REDUCED=0; [ "${COLLECTIVE:-nccl}" = socket ] && REDUCED=1
+# The reduced gate's 5 replays: the ids at positions 0, 11, 22, 33 and 43 of the sorted ids of ref/requests_all.jsonl
+# (deterministic; spread over the recording; the ids themselves are user transcripts and stay on the host).
+REPLAY_PICK="import json; ids = sorted(json.loads(l)['id'] for l in open('ref/requests_all.jsonl')); print(','.join(ids[i] for i in (0, 11, 22, 33, 43)))"
 # The probes' endpoint (gates/ar_probe.py reads these; nothing in gates/ names a host or path).
 PROBE_ENV="MIRAGE_TP4_RELEASE=$(printf %q "$RELEASE_DIR") MIRAGE_TP4_SERVER_ADDR=$(printf %q "$SERVER_ADDR") MIRAGE_TP4_RANK0_CONTAINER=$(printf %q "$R0")"
 ssh() { command ssh -n -o BatchMode=yes "$@"; }
@@ -53,7 +60,7 @@ echo "gate $L: $SUITE suite"
 case "$SUITE" in
   private)
     ssh "$H0" "cd $G/ref && sha256sum -c --quiet SHA256SUMS" || { echo "reference replay files missing or changed"; exit 1; }
-    out=$(cd "$ROOT" && CONF=$CONF python3 runtime/experiments/deepseek_v41/tp4/autoresearch/harness.py measure --label "$L" --runs 3 2>&1 | tail -1)
+    out=$(cd "$ROOT" && CONF=$CONF python3 runtime/experiments/deepseek_v41/tp4/autoresearch/harness.py measure --label "$L" --runs $([ "$REDUCED" = 1 ] && echo 1 || echo 3) 2>&1 | tail -1)
     gate harness "$(echo "$out" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); print(int(all(d["guards"].values())))' 2>/dev/null || echo 0)" \
       "$(echo "$out" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); print(d["decode_tok_s"], d["per_prompt"])' 2>/dev/null || echo "$out" | cut -c1-300)" ;;
   public)
@@ -66,6 +73,7 @@ case "$SUITE" in
   *) echo "gate: GATE_SUITE=$SUITE: private, public or auto" >&2; exit 2 ;;
 esac
 
+if [ "$REDUCED" = 0 ]; then
 out=$(ssh "$H0" "cd $G && $PROBE_ENV timeout 1200 python3 joint_identity_probe.py" 2>&1 | tail -1)
 gate joint_identity "$(echo "$out" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); print(int(d["identical_three"] and d["identical_two"]))' 2>/dev/null || echo 0)" ""
 
@@ -74,10 +82,14 @@ gate long_context "$(echo "$out" | python3 -c 'import json,sys; print(int(json.l
 
 out=$(ssh "$H0" "cd $G && $PROBE_ENV timeout 900 python3 pause_probe.py 30" 2>&1 | tail -1)
 gate stream_pause "$(echo "$out" | python3 -c 'import json,sys; print(int(json.loads(sys.stdin.read())["identical"]))' 2>/dev/null || echo 0)" ""
+fi
 
-if [ "$SUITE" = private ]; then
+if [ "$SUITE" = private ] && [ "$REDUCED" = 0 ]; then
   out=$(ssh "$H0" "cd $G && mkdir -p runs && rm -f runs/$L.jsonl && $PROBE_ENV timeout 5400 python3 record.py ref/requests_all.jsonl runs/$L.jsonl 1 >/dev/null 2>&1; python3 compare.py ref/rec-ref-39eab2c.jsonl runs/$L.jsonl | tail -1")
   gate replay44 "$(echo "$out" | grep -q '44 equal, 0 differ, 0 missing' && echo 1 || echo 0)" "$out"
+elif [ "$SUITE" = private ]; then
+  out=$(ssh "$H0" "cd $G && ids=\$(python3 -c $(printf %q "$REPLAY_PICK")) && mkdir -p runs && rm -f runs/$L.jsonl && $PROBE_ENV timeout 21600 python3 record.py ref/requests_all.jsonl runs/$L.jsonl 1 \$ids >/dev/null 2>&1; python3 compare.py ref/rec-ref-39eab2c.jsonl runs/$L.jsonl \$ids | tail -1")
+  gate replay5 "$(echo "$out" | grep -q '5 equal, 0 differ, 0 missing' && echo 1 || echo 0)" "$out"
 fi
 
 ok=1; detail=""

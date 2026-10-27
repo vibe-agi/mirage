@@ -71,6 +71,7 @@ def variant(machines: int) -> dict:
             m["ports"] = [p for p in m["ports"] if p["peer"] in keep]
         for key in ("relays", "serve_copy"):
             d["network"].pop(key, None)
+        d["serve"].pop("resident_states")  # virtual ranks: the A3 default (1 bank at M = 1, 2 at M = 2)
     return d
 
 
@@ -155,15 +156,34 @@ def test_four_sparks_build_on_bc70_and_ship_each_rank_its_stage():
     assert pl["disk"]["spark-bc70"] == 4 * full + mp.LITERALS + 120_000_000
 
 
-def test_one_and_two_machines_build_all_four_ranks_but_wait_for_a4_to_bind():
+def test_one_and_two_machines_page_each_host_then_bind():
+    """A3/A4 (C1): the k full stages of a host become paged in place (paged_stage.py apply-host, one call per
+    host, the cluster's bank count), then every stage binds; no drafter (refused on paged ranks)."""
     for machines, hosts in ((1, ["spark-bc70"] * 4), (2, ["spark-bc70", "spark-bc70", "spark-33bb", "spark-33bb"])):
         pl = plan_of(variant(machines))
         assert [u["host"] for u in pl["layout"]["units"]] == hosts
-        assert ids(pl, "bind-") == [] and ids(pl, "views") == []
-        assert any("bind waits for A4" in n for n in pl["notes"])
+        assert not any(u["dspark"] for u in pl["layout"]["units"])
         assert ids(pl, "stage-r") == ["stage-r%d@spark-bc70" % r for r in range(4)]
+        paged = [a for a in pl["actions"] if a["id"].startswith("paged-")]
+        assert [a["id"] for a in paged] == ["paged-%s@%s" % (h, h) for h in dict.fromkeys(hosts)]
+        for a in paged:
+            mine = [u["dir"] for u in pl["layout"]["units"] if u["host"] == a["host"]]
+            assert ("runtime/experiments/deepseek_v41/tp4/paged_stage.py apply-host" in a["script"] and
+                    " ".join(mine) in a["script"] and "--resident-states %d" % machines in a["script"])
+        binds = ids(pl, "bind-")
+        assert sorted(binds) == sorted("bind-s0r%d@%s" % (r, h) for r, h in enumerate(hosts))
+        order = [a["id"] for a in pl["actions"] if a["wave"] == 8]
+        for h in set(hosts):  # per host: apply-host before its binds (a wave runs a host's actions in order)
+            mine = [x for x in order if x.endswith("@" + h)]
+            assert mine[0] == "paged-%s@%s" % (h, h)
+        assert ids(pl, "views") == ["views@spark-bc70"]
+        assert any("apply-host --resident-states %d" % machines in n for n in pl["notes"])
     pl = plan_of(variant(2))
     assert set(pl["ship"]) == {"spark-33bb"} and pl["ship"]["spark-33bb"]["units"] == ["s0r2", "s0r3"]
+    # the paged profile and activation of the remote ranks reach the build machine's views
+    assert {"view-act-s0r2", "view-prof-s0r2", "view-act-s0r3", "view-prof-s0r3"} <= set(ids(pl, "view-"))
+    views = next(a for a in pl["actions"] if a["id"] == "views@spark-bc70")["script"]
+    assert '--profile "$PW/views/s0r2.tp4-profile.json"' in views
     assert ids(plan_of(variant(1)), "fetch-") == []
 
 
@@ -685,4 +705,4 @@ def test_unbound_report_says_so():
            "resident_pack_sha256": ref["ranks"][2]["resident_pack"]["sha256"],
            "expert_pack_sha256": ref["ranks"][2]["expert_pack"]["sha256"]}
     report = mp.digest_report(pl, [row])
-    assert report["pass"] and not report["bound"] and "UNBOUND" in mp.render_report(report)
+    assert not report["pass"] and not report["units"][0]["checks"]["bound"]

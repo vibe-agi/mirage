@@ -158,7 +158,8 @@ def layout(cluster: dict, opts: dict) -> dict:
                 "id": "s%dr%d" % (s, r), "stage": s, "rank": r, "machine": machine["name"], "host": machine["host"],
                 "generation": st["generation"], "dir": dirs[r], "layers": [begin, end],
                 "kind": "full" if p == 1 else "layer-range", "engram": s == 0 and r == 0,
-                "dspark": bool(opts["dspark"]) and s == p - 1,
+                # Paged (virtual-rank) stages refuse DSpark (A3/A4): no drafter for m < 4.
+                "dspark": bool(opts["dspark"]) and s == p - 1 and m == RANKS,
                 "view": "%s/%srank%d" % (paths0["target_stages"], "" if p == 1 else "s%d/" % s, r),
             })
     parents = []
@@ -356,6 +357,14 @@ def _common(cluster: dict, lay: dict, opts: dict, key: str, src: str, action: st
         "ro_dirs": " ".join(_q(d) for d in ro_min) or "", "tools": TOOLS, "manifest_rel": MANIFEST_REL,
         "reference_rel": REFERENCE_REL, "bp": BP,
     }
+
+
+PAGED_STAGE = "runtime/experiments/deepseek_v41/tp4/paged_stage.py"
+
+
+def paged_resident_states(cluster: dict) -> int:
+    """Resident banks of a virtual-rank (paged) deployment: serve.resident_states, default 1 at M = 1, 2 at M = 2."""
+    return mc.resident_states(cluster)
 
 
 def _action(aid: str, host: str, wave: int, title: str, script: str = "", *, kind: str = "script",
@@ -648,10 +657,26 @@ def plan(cluster: dict, opts: dict, *, tree: str = "HEAD", download: bool = Fals
 
     # 8. Bind on every host (its own stages), 9. views + report.
     if m < RANKS:
-        notes.append("%d machine(s): every host holds %d virtual ranks; the stages are built and shipped, but bind waits "
-                     "for A4 (the profile/activation of a shared host: slots < blocks, co-tenant charge), see "
-                     "PACKAGES.md \"Interface needed from A4\"" % (len(cluster["machines"]), RANKS // m))
-    else:
+        # A3/A4: the k = 4/m full stages of a host become paged in place (paged_stage.py apply-host: one pool size
+        # per host from Rule H, each rank charged the others' footprint, snapshot of the three documents under
+        # PW/paged-snapshot/<host>), then bind as below. The derived pool sizes are in PW/paged-<host>.json.
+        banks = paged_resident_states(cluster)
+        notes.append("%d machine(s): every host holds %d virtual ranks; their stages are made paged per host "
+                     "(paged_stage.py apply-host --resident-states %d), then bound; the pool sizes are in "
+                     "%s/paged-<host>.json" % (len(cluster["machines"]), RANKS // m, banks, work))
+        for h in lay["hosts"]:
+            mine = [u for u in lay["units"] if u["host"] == h]
+            if not mine:
+                continue
+            snap = "%s/paged-snapshot/%s" % (work, h)
+            s = common("paged-" + h, h) + (
+                "no_ranks\nRESUMABLE=1 step paged-%s %s dk \"$IMAGE\" -- /src/%s apply-host %s %s --resident-states %d "
+                "> \"$PW/paged-%s.json\"\ncat \"$PW/paged-%s.json\" >&2\n" % (
+                    h, _q(snap), PAGED_STAGE, _q(snap), " ".join(_q(u["dir"]) for u in mine), banks, h, h))
+            actions.append(_action("paged-%s@%s" % (h, h), h, 8, "paged pools for %s on this host (apply-host, %d "
+                                   "bank(s); restore: paged_stage.py restore STAGE %s/rank<r>)" % (
+                                       ", ".join(u["id"] for u in mine), banks, snap), s))
+    if True:
         for u in lay["units"]:
             h = u["host"]
             lines = ["no_ranks"]
@@ -682,10 +707,17 @@ def plan(cluster: dict, opts: dict, *, tree: str = "HEAD", download: bool = Fals
                                        % (u["id"], b), kind="relay",
                                        extra={"from_host": u["host"], "path": u["dir"] + "/activation.json",
                                               "to_path": "%s/views/%s.activation.json" % (work, u["id"])}))
+                if m < RANKS:  # the paged profile was derived on that host
+                    actions.append(_action("view-prof-%s" % u["id"], b, 9, "tp4-profile.json of %s -> %s's view (via "
+                                           "the operator)" % (u["id"], b), kind="relay",
+                                           extra={"from_host": u["host"], "path": u["dir"] + "/tp4-profile.json",
+                                                  "to_path": "%s/views/%s.tp4-profile.json" % (work, u["id"])}))
         s = common("views", b)
         for u in lay["units"]:
             src_dir = u["dir"] if u["kind"] == "layer-range" or u["host"] == b else lay["parents"][u["rank"]]["dir"]
             act = "" if u["host"] == b else " --activation \"$PW/views/%s.activation.json\"" % u["id"]
+            if u["host"] != b and m < RANKS:
+                act += " --profile \"$PW/views/%s.tp4-profile.json\"" % u["id"]
             s += "tools view --stage %s --rank %d --out %s%s >&2\n" % (_q(src_dir), u["rank"], _q(u["view"]), act)
         actions.append(_action("views@" + b, b, 9, "target-stage views for tp4_target.py under %s"
                                % cluster["stages"][0]["paths"]["target_stages"], s))
@@ -949,20 +981,19 @@ def digest_report(pl: dict, rows: List[dict], literals: Optional[dict] = None) -
                     checks["resident_pack"] = row["resident_pack_sha256"] == want["resident_pack"]["sha256"]
             if row.get("dspark_resident_pack_sha256") and pl["options"]["head"] == "fp8":
                 checks["drafter_resident_pack"] = row["dspark_resident_pack_sha256"] == want["dspark_fp8"]["resident_pack"]["sha256"]
-        if lay_m(pl) == RANKS:
-            checks["bound"] = bool(row.get("binding_sha256")) and bool(row.get("activation_sha256"))
+        checks["bound"] = bool(row.get("binding_sha256")) and bool(row.get("activation_sha256"))
         ok = ok and all(checks.values())
         out.append(dict(row, checks=checks))
     lay = pl["layout"]
     env = []
-    if pl["options"]["dspark"] and lay["topology"][1] == 1:
+    if pl["options"]["dspark"] and lay["topology"] == [RANKS, 1]:  # paged (virtual-rank) stages carry no drafter
         stage_t = lay["stage_template"]
         bank = next((r["dspark_bank_bytes"] for r in rows if r.get("dspark_bank_bytes")), None)
         env = ["MIRAGE_V41_SPECULATE=1", "MIRAGE_V41_DSPARK=1", "MIRAGE_V41_DSPARK_ACTIVATION=%s/dspark/activation.json"
                % stage_t, "MIRAGE_V41_DSPARK_BANK_BYTES=%s" % bank]
     return {"schema": "mirage.v41.tp4-packages-report.v1", "cluster": pl["cluster"], "key": pl["key"],
             "tree": pl["tree"], "units": out, "pass": ok, "serve_extra_rank_env": env,
-            "bound": lay_m(pl) == RANKS, "literals": {"source": "packages.literals_dir" if pl["options"]["literals_dir"]
+            "bound": True, "literals": {"source": "packages.literals_dir" if pl["options"]["literals_dir"]
                                                       else "tp4-literals in the tools image",
                                                       "files": (literals or {}).get("files"), "checks": lits}}
 
@@ -974,8 +1005,7 @@ def lay_m(pl: dict) -> int:
 def render_report(report: dict) -> str:
     lines = ["digest report (%s, tree %s): %s%s" % (
         report["cluster"], report["tree"][:12], "PASS" if report["pass"] else "DIFFERS",
-        "" if report.get("bound", True) else " (payloads only: UNBOUND, the shared-host profile waits for A4; "
-                                             "not deployable)")]
+        "" if report.get("bound", True) else " (UNBOUND: not deployable)")]
     lit = report.get("literals") or {}
     if lit.get("checks"):
         lines.append("  literals (%s): %s" % (lit["source"], " ".join(

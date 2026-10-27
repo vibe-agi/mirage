@@ -2,7 +2,7 @@
 """Identity gate for a drafter change: the per-request output of a replay (record.py) must equal
 the reference replay's (exact decoding: every token is the target's own), block by block.
 
-usage: compare.py reference.jsonl candidate.jsonl
+usage: compare.py reference.jsonl candidate.jsonl [ID,ID,...]   (ids: compare only these, e.g. the reduced gate's five)
 """
 import hashlib
 import json
@@ -27,6 +27,13 @@ def outputs(path):
 
 def main():
     ref, cand = outputs(sys.argv[1]), outputs(sys.argv[2])
+    if len(sys.argv) > 3 and sys.argv[3]:
+        only = set(sys.argv[3].split(","))
+        missing_ids = only - set(ref)
+        if missing_ids:
+            print("not in the reference: " + ",".join(sorted(missing_ids)))
+            sys.exit(1)
+        ref = {k: v for k, v in ref.items() if k in only}
     same = differ = missing = 0
     for rid, value in ref.items():
         if rid not in cand:

@@ -112,13 +112,13 @@ order=$(grep -o -E -- '--name=mirage-dry8-s[01]-r[0-3]' "$WORK/pp2-create.out" |
 [ "$order" = "s1-r3 s1-r2 s1-r1 s1-r0 s0-r3 s0-r2 s0-r1 s0-r0 " ] || fail "create order: $order"
 line() { grep -- "--name=mirage-dry8-$1 " "$WORK/pp2-create.out" | head -1; }
 for want in '--cluster 10.10.12.11,10.10.12.11,10.10.14.11 10.10.12.21,10.10.23.31,10.10.14.41 19620,19620,19620' \
-            '--stage-link up 127.0.0.1 127.0.0.1 19630' 'MIRAGE_TARGET_MANIFEST=/home/null/release/dry8/target-s1.json' \
+            '--stage-link up 127.0.0.2 127.0.0.1 19630' 'MIRAGE_TARGET_MANIFEST=/home/null/release/dry8/target-s1.json' \
             'MIRAGE_V41_TP_RANK=0' 'MIRAGE_SESSION_RESIDENT_STATES=1' 'MIRAGE_V41_DSPARK=0' 'MIRAGE_V41_RDMA_GATHER=0' \
             'MIRAGE_V41_SPECULATE=0' '/home/null/stages/dry8-s1/rank0/activation.json' 'ssh null@spark-2a59 '; do
   grep -q -F -- "$want" <<<"$(line s1-r0)" || fail "stage 1 rank 0 argv lacks: $want"
 done
 grep -q -F -- '--interactive' <<<"$(line s1-r0)" && fail "stage 1 rank 0 with stdin"
-for want in '--cluster 10.10.23.31 10.10.12.11 19610' '--stage-link down 127.0.0.1 127.0.0.1 19630' \
+for want in '--cluster 10.10.23.31 10.10.12.11 19610' '--stage-link down 127.0.0.1 127.0.0.2 19630' \
             'MIRAGE_TARGET_MANIFEST=/home/null/release/dry8/target-s0.json' 'MIRAGE_V41_TP_RANK=2' 'ssh null@spark-bc70 '; do
   grep -q -F -- "$want" <<<"$(line s0-r2)" || fail "stage 0 rank 2 argv lacks: $want"
 done
@@ -134,5 +134,51 @@ order=$(grep -o -E "docker start mirage-dry8-s[01]-r[0-3]|wait until mirage-dry8
 [ "$(grep -c 'tp4-ring.env' "$WORK/pp2-prepare.out")" = 4 ] || fail "ring env once per host"
 "$HERE/tp4.sh" "$C8" stop > "$WORK/pp2-stop.out"
 [ "$(grep -c 'docker stop' "$WORK/pp2-stop.out")" = 8 ] || fail "eight stops"
+grep -q -E 'docker (rm|create|stop|start)' "$WORK/ssh.log" && fail "a state change ran under DRY_RUN"
+# 1 and 2 machines (A3): virtual ranks, the socket collective, loopback pairs on rank 0's machine, per-follower ports.
+python3 - "$HERE/ops/cluster.ours.json" "$WORK" <<'PY'
+import json, sys
+src = json.load(open(sys.argv[1]))
+for n, keep in ((1, ["spark-bc70"]), (2, ["spark-bc70", "spark-33bb"])):
+    d = json.loads(json.dumps(src))
+    d["name"] = "dry%d" % n
+    d["paths"] = {k: v for k, v in d["paths"].items() if k in ("checkpoint", "work_root", "nccl_lib_dir")}
+    for key in ("previous", "overlay", "packages"):
+        d.pop(key, None)
+    d["machines"] = sorted((m for m in d["machines"] if m["host"] in keep), key=lambda m: keep.index(m["host"]))
+    for m in d["machines"]:
+        m["ports"] = [p for p in m["ports"] if p["peer"] in keep]
+    for key in ("relays", "serve_copy"):
+        d["network"].pop(key, None)
+    d["build"] = {"machine": "spark-bc70"}
+    d["serve"].pop("resident_states")  # the virtual-rank default: 1 bank at M = 1, 2 at M = 2
+    json.dump(d, open("%s/cluster%d.json" % (sys.argv[2], n), "w"))
+PY
+for n in 1 2; do
+  python3 "$HERE/mirage_cluster.py" render "$WORK/cluster$n.json" --out "$WORK/r$n" >/dev/null
+  "$HERE/tp4.sh" "$WORK/r$n/tp4.conf" create > "$WORK/v$n-create.out"
+  [ "$(grep -c 'docker create' "$WORK/v$n-create.out")" = 4 ] || fail "M=$n: four creates"
+  for want in '--network=host' 'MIRAGE_V41_COLLECTIVE=socket' 'MIRAGE_V41_SPAN_WINDOWS=0' 'MIRAGE_V41_FOLLOWER_AHEAD=0' \
+              'MIRAGE_V41_RDMA_GATHER=0' 'MIRAGE_V41_SHARED_SPLIT=0' "MIRAGE_SESSION_RESIDENT_STATES=$n" \
+              "MIRAGE_V41_RESIDENT_STATES=$n"; do
+    [ "$(grep -c -F -- "$want" "$WORK/v$n-create.out")" = 4 ] || fail "M=$n: every rank needs $want"
+  done
+  grep -q -E 'MIRAGE_V41_(SPECULATE|DSPARK|JOINT_VERIFY|GO_WORD)=1' "$WORK/v$n-create.out" && fail "M=$n: a refused switch is on"
+  "$HERE/tp4.sh" "$WORK/r$n/tp4.conf" start > "$WORK/v$n-start.out"
+  order=$(grep -o -E "docker start mirage-dry$n-r[0-3]|wait until mirage-dry$n-r[0-3]|systemd-run" "$WORK/v$n-start.out" |
+          sed -e "s/docker start mirage-dry$n-/start /" -e "s/wait until mirage-dry$n-/wait /" | tr '\n' ' ')
+  [ "$order" = "start r3 wait r3 start r2 wait r2 start r1 wait r1 systemd-run " ] || fail "M=$n start order: $order"
+  [ "$(grep -c 'drop_caches' "$WORK/v$n-start.out")" = "$n" ] || fail "M=$n: dropcache once per host"
+done
+v1() { grep -- "--name=mirage-dry1-$1 " "$WORK/v1-create.out" | head -1; }
+grep -q -F -- '--cluster 127.0.0.1,127.0.0.1,127.0.0.1 127.0.0.2,127.0.0.3,127.0.0.4 19610,19614,19618' <<<"$(v1 r0)" || fail "M=1 rank 0 links"
+grep -q -F -- '--cluster 127.0.0.4 127.0.0.1 19618' <<<"$(v1 r3)" || fail "M=1 rank 3 link"
+[ "$(grep -c 'ssh null@spark-bc70 ' "$WORK/v1-create.out")" -ge 4 ] || fail "M=1: every rank on spark-bc70"
+v2() { grep -- "--name=mirage-dry2-$1 " "$WORK/v2-create.out" | head -1; }
+grep -q -F -- '--cluster 127.0.0.1,10.10.23.31,10.10.23.31 127.0.0.2,10.10.23.21,10.10.23.21 19610,19614,19618' <<<"$(v2 r0)" ||
+  fail "M=2 rank 0 links: $(v2 r0)"
+grep -q -F -- '--cluster 10.10.23.21 10.10.23.31 19618' <<<"$(v2 r3)" || fail "M=2 rank 3 link"
+grep -q -F -- 'ssh null@spark-33bb ' <<<"$(v2 r2)" || fail "M=2 rank 2 on the second machine"
+grep -q -F -- 'ssh null@spark-bc70 ' <<<"$(v2 r1)" || fail "M=2 rank 1 on rank 0's machine"
 grep -q -E 'docker (rm|create|stop|start)' "$WORK/ssh.log" && fail "a state change ran under DRY_RUN"
 echo "tp4.sh dry run PASS"

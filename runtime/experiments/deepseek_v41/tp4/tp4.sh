@@ -3,7 +3,10 @@
 # docs/plans/2026-10-27-tp-world-n.md): one TP4 group (P = 1: rank 0 on HOSTS[0] behind the frontend,
 # ranks 1-3 following over the session star) or a pipeline of two TP4 groups (P = 2, A2: stage 0 =
 # layers 0-20 with the frontend on its rank 0, stage 1 = layers 20-40; rank r of stage 0 -> rank r of
-# stage 1 over one TCP lane each). Runs on the controller; every host action is `ssh SSH_USER@HOST`.
+# stage 1 over one TCP lane each), or, on 1 or 2 machines, one group
+# whose machines host several ranks (A3, COLLECTIVE=socket: paged pools, the socket collective, loopback pairs
+# on rank 0's machine, follower f on ports PORT + 4 (f - 1) + 0/1/2). Runs on the controller; every host
+# action is `ssh SSH_USER@HOST`.
 # CONF is rendered from the cluster file (mirage_cluster.py render; CLUSTER.md): no host, user, path or
 # address is named here. Per-process arrays are indexed 4*stage+rank. Only containers/units named after
 # GENERATION are created, started, stopped or removed; a previous deployment (CURRENT_*) is only
@@ -15,7 +18,8 @@
 #   tp4.sh CONF cutover     stop the previous deployment's unit and containers (kept intact)
 #   tp4.sh CONF start       drop caches; P = 1: ranks 3, 2, 1, then the frontend unit (rank 0);
 #                           P = 2: stage 1's four processes, wait until each logs `listening for`,
-#                           then stage 0's ranks 3, 2, 1 and the frontend unit
+#                           then stage 0's ranks 3, 2, 1 and the frontend unit; socket: ranks 3, 2, 1
+#                           one at a time, each until `Rule H collectives: measured=`, then rank 0
 #   tp4.sh CONF status      unit, containers, loaded NCCL, MemAvailable, health
 #   tp4.sh CONF stop        stop the unit and every container of this generation
 #   tp4.sh CONF rollback    stop, then start the previous deployment's containers (r3, r2, r1) and unit
@@ -71,9 +75,15 @@ if [ "$P" = 2 ]; then
   [ -n "${LANE_PORT:-}" ] && [ "${#LANE_ADDR[@]}" -eq 8 ] ||
     { echo "tp4: a pipeline conf needs LANE_PORT and eight LANE_ADDR (stage 0's four, then stage 1's)" >&2; exit 2; }
 fi
+SOCKET=0
+case "${COLLECTIVE:-nccl}" in
+  nccl) ;;
+  socket) SOCKET=1; [ "$P" = 1 ] || { echo "tp4: the socket collective (A3) runs one TP4 group, not a pipeline" >&2; exit 2; } ;;
+  *) echo "tp4: COLLECTIVE=$COLLECTIVE: nccl or socket" >&2; exit 2 ;;
+esac
 for ((s = 0; s < P; s++)); do
-  [ "$(printf '%s\n' "${HOSTS[@]:$((4 * s)):4}" | sort -u | wc -l)" -eq 4 ] ||
-    { echo "tp4: stage $s repeats a host; virtual ranks (fewer than four machines per stage) are plan A3" >&2; exit 2; }
+  [ "$SOCKET" = 1 ] || [ "$(printf '%s\n' "${HOSTS[@]:$((4 * s)):4}" | sort -u | wc -l)" -eq 4 ] ||
+    { echo "tp4: stage $s repeats a host: virtual ranks need COLLECTIVE=socket (render the conf from the cluster file)" >&2; exit 2; }
 done
 DRY_RUN=${DRY_RUN:-0}
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -81,6 +91,9 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 # container I: process I's container (mirage-GEN-r<r>; a pipeline: mirage-GEN-s<s>-r<r>, two per host on 4 Sparks).
 container() { if [ "$P" = 1 ]; then echo "mirage-$GENERATION-r$1"; else echo "mirage-$GENERATION-s$(($1 / 4))-r$(($1 % 4))"; fi; }
 stage_port() { echo $((PORT + 10 * $1)); }  # stage s's star: PORT + 10 s (bootstrap) and + 1 (session link)
+# follower_port I: the base port of process I's link to its rank 0: the stage's port; socket mode (A3) gives
+# every follower f its own base PORT + 4 (f - 1) (+0 bootstrap, +1 session, +2 collective data).
+follower_port() { if [ "$SOCKET" = 1 ]; then echo $((PORT + 4 * ($1 % 4 - 1))); else stage_port $(($1 / 4)); fi; }
 target_file() { if [ "$P" = 1 ]; then echo target.json; else echo "target-s$1.json"; fi; }  # one per stage
 targets() { local s; for ((s = 0; s < P; s++)); do printf '%s ' "$RELEASE_DIR/$(target_file "$s")"; done; }
 uniq_hosts() { printf '%s\n' "${HOSTS[@]}" | awk '!seen[$0]++'; }  # every host once, in process order
@@ -193,7 +206,12 @@ preflight() {
       query "${HOSTS[$lead]}" ip route get "${FOLLOWER_ADDR[$i]}" from "${LEADER_ADDR[$i]}" || problems=1
       query "${HOSTS[$lead]}" ping -c 3 -W 2 -I "${LEADER_ADDR[$i]}" "${FOLLOWER_ADDR[$i]}" | tail -2 || problems=1
       query "${HOSTS[$i]}" ping -c 3 -W 2 -I "${FOLLOWER_ADDR[$i]}" "${LEADER_ADDR[$i]}" | tail -2 || problems=1
-      query "${HOSTS[$i]}" sh -c "! ss -ltn | grep -E ':(${port}|$((port + 1))) '" || { echo "port $port/$((port + 1)) in use on ${HOSTS[$i]}"; problems=1; }
+      port=$(follower_port "$i")
+      if [ "$SOCKET" = 1 ]; then
+        query "${HOSTS[$i]}" sh -c "! ss -ltn | grep -E ':(${port}|$((port + 1))|$((port + 2))) '" || { echo "port $port..$((port + 2)) in use on ${HOSTS[$i]}"; problems=1; }
+      else
+        query "${HOSTS[$i]}" sh -c "! ss -ltn | grep -E ':(${port}|$((port + 1))) '" || { echo "port $port/$((port + 1)) in use on ${HOSTS[$i]}"; problems=1; }
+      fi
     done
   done
   # Pipeline lanes: stage 0 rank r connects to stage 1 rank r (loopback when they share a host).
@@ -289,9 +307,9 @@ rank_argv() {  # process index -> the docker create argv on stdout (one word per
   if [ "$r" = 0 ]; then
     locals="${LEADER_ADDR[$((lead + 1))]},${LEADER_ADDR[$((lead + 2))]},${LEADER_ADDR[$((lead + 3))]}"
     peers="${FOLLOWER_ADDR[$((lead + 1))]},${FOLLOWER_ADDR[$((lead + 2))]},${FOLLOWER_ADDR[$((lead + 3))]}"
-    ports="$port,$port,$port"
+    ports="$(follower_port $((lead + 1))),$(follower_port $((lead + 2))),$(follower_port $((lead + 3)))"
   else
-    locals=${FOLLOWER_ADDR[$i]} peers=${LEADER_ADDR[$i]} ports=$port
+    locals=${FOLLOWER_ADDR[$i]} peers=${LEADER_ADDR[$i]} ports=$(follower_port "$i")
   fi
   local -a argv=(docker create --pull=never "--name=$(container "$i")" "--label=mirage.tp4=$GENERATION")
   [ "$i" = 0 ] && argv+=(--interactive)
@@ -392,8 +410,19 @@ start() {
       wait_listening "ssh -n -o BatchMode=yes $SSH_USER@${HOSTS[$((4 + r))]}" "$(container $((4 + r)))"
     done
   fi
+  if [ "$SOCKET" = 1 ]; then
+    # A3: a co-located process started inside a sibling's Rule H collectives window would be measured with it:
+    # one at a time, each until it logged `Rule H collectives: measured=` (before it connects); rank 0 last.
+    eval "$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import mirage_cluster as m; print(m.LISTENING_SH)' "$HERE")"
+    for r in 3 2 1; do
+      act "${HOSTS[$r]}" docker start "$(container "$r")"
+      if [ "$DRY_RUN" = 1 ]; then echo "# wait until $(container "$r") on ${HOSTS[$r]} logs 'Rule H collectives: measured='"; continue; fi
+      wait_measured "ssh -n -o BatchMode=yes $SSH_USER@${HOSTS[$r]}" "$(container "$r")"
+    done
+  else
   # Followers listen first (rank 0 retries its connects until the activation deadline).
   for r in 3 2 1; do act "${HOSTS[$r]}" docker start "$(container "$r")"; done
+  fi
   act "${HOSTS[0]}" sh -c "systemctl --user reset-failed $(printf %q "$UNIT") 2>/dev/null || true"
   act "${HOSTS[0]}" systemd-run --user "--unit=$UNIT" --property=Restart=no --property=TimeoutStopSec=15 \
     /usr/bin/python3 -B "$RELEASE_DIR/frontend.py"

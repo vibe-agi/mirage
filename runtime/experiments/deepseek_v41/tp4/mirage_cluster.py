@@ -435,8 +435,8 @@ def _stage(cluster: dict, s: int) -> dict:
     leader, follower = ["-"], ["-"]
     for r in range(1, RANKS):
         a, b = ranks[0], ranks[r]
-        if a == b:
-            leader.append("-"); follower.append("-")  # virtual rank on the leader's machine (plan A3)
+        if a == b:  # a virtual rank on rank 0's machine (A3): a distinct loopback pair
+            leader.append("127.0.0.1"); follower.append("127.0.0.%d" % (r + 1))
             continue
         la, fa = _port_toward(cluster, a, b), _port_toward(cluster, b, a)
         if la is None:
@@ -465,7 +465,8 @@ LANE_PORT_OFFSET = 20
 
 def _lanes(cluster: dict) -> Optional[dict]:
     """(4, 2): rank r of stage 0 -> rank r of stage 1, one TCP lane each (A2). Per stage, the four addresses
-    each rank uses for its lane: 127.0.0.1 when both ends share a host (8 processes on 4 Sparks), else the
+    each rank uses for its lane: 127.0.0.1 (stage 0) <-> 127.0.0.2 (stage 1) when both ends share a host (8
+    processes on 4 Sparks; the transport refuses local == peer), else the
     machines' `stage_link` addresses or, when the two are cabled, their addresses on that cable."""
     m, p = cluster["topology"]
     if p == 1:
@@ -482,8 +483,8 @@ def _lanes(cluster: dict) -> Optional[dict]:
             for i in (a, b):
                 if machines[i]["stage_link"] is not None:
                     raise ClusterError("machines[%d].stage_link: unused, stage 0 and stage 1 rank %d share host %s "
-                                       "(the lane is 127.0.0.1)" % (i, r, machines[a]["host"]))
-            addrs[0].append("127.0.0.1"); addrs[1].append("127.0.0.1")
+                                       "(the lane is 127.0.0.1 <-> 127.0.0.2)" % (i, r, machines[a]["host"]))
+            addrs[0].append("127.0.0.1"); addrs[1].append("127.0.0.2")
             continue
         for side, (i, j) in enumerate(((a, b), (b, a))):
             if machines[i]["stage_link"] is not None:
@@ -565,12 +566,46 @@ def _pipeline_env(values: List[str]) -> Tuple[List[str], List[str]]:
     return [v for v in values if v not in dropped] + list(PIPELINE_OFF), dropped
 
 
+# A3 (plan section 4): every rank of a virtual-rank group (a machine hosts several TP4 ranks; paged pools, A4). The
+# serve cannot detect co-location, so the launcher sets the socket collective. MIRAGE_V41_SHARED_SPLIT is the side
+# gathers switch (not MIRAGE_V41_COLSPLIT4_SHARED_SPLIT, the shared-expert row split, which A3 does not name).
+REFUSED_ON_SOCKET = REFUSED_ON_PIPELINE + ("MIRAGE_V41_FOLLOWER_AHEAD", "MIRAGE_V41_SPAN_WINDOWS",
+                                           "MIRAGE_V41_WINDOW_GRAPH", "MIRAGE_V41_SHARED_SPLIT",
+                                           "MIRAGE_V41_COLLECTIVE")
+SOCKET_ENV = ("MIRAGE_V41_COLLECTIVE=socket", "MIRAGE_V41_SPAN_WINDOWS=0", "MIRAGE_V41_SPECULATE=0",
+              "MIRAGE_V41_DSPARK=0", "MIRAGE_V41_JOINT_VERIFY=0", "MIRAGE_V41_GO_WORD=0",
+              "MIRAGE_V41_FOLLOWER_AHEAD=0", "MIRAGE_V41_RDMA_GATHER=0", "MIRAGE_V41_SHARED_SPLIT=0")
+# Banks that fit beside the paged pools (plan section 4 table): M = 1 up to 2, M = 2 up to 3.
+VIRTUAL_BANKS = {1: (1, 2), 2: (2, 3)}  # machines -> (default, maximum)
+
+
+def _socket_env(values: List[str]) -> Tuple[List[str], List[str]]:
+    def name(v: str) -> str:
+        return v.split("=", 1)[0]
+    dropped = [v for v in values if name(v) in REFUSED_ON_SOCKET or name(v).startswith("MIRAGE_V41_DSPARK_")]
+    return [v for v in values if v not in dropped] + list(SOCKET_ENV), dropped
+
+
+def socket_collective(cluster: dict) -> bool:
+    """True when a stage repeats a machine (virtual ranks): every rank then runs MIRAGE_V41_COLLECTIVE=socket."""
+    return any(st["virtual"] for st in cluster["stages"])
+
+
 def resident_states(cluster: dict) -> Optional[int]:
-    """Resident banks per process: the serve's value (default 3), 1 when two stage processes share a host
-    (build-packages derives those stages with --resident-states 1; the lane identity binds the count)."""
+    """Resident banks per process: the serve's value (default 3); 1 when two stage processes share a host
+    (build-packages derives those stages with --resident-states 1; the lane identity binds the count); virtual
+    ranks: serve.resident_states, default 1 at M = 1 and 2 at M = 2 (paged_stage.py apply-host derives the pools
+    for that count)."""
     lanes = cluster.get("lanes")
     if lanes and lanes["colocated"]:
         return 1
+    if socket_collective(cluster):
+        default, most = VIRTUAL_BANKS[len(cluster["machines"])]
+        banks = cluster["serve"].get("resident_states", default)
+        if not 1 <= banks <= most:
+            raise ClusterError("serve.resident_states: %d machine(s) hold 1..%d resident banks beside the paged pools "
+                               "(plan section 4), got %d" % (len(cluster["machines"]), most, banks))
+        return banks
     return cluster["serve"].get("resident_states", 3 if lanes else None)
 
 
@@ -578,11 +613,8 @@ def render_conf(cluster: dict) -> str:
     """The deployment's conf (bash, sourced by tp4.sh, redeploy.sh, gate.sh, harness.py, ...). Per-process arrays
     (HOSTS, STAGES, LEADER_ADDR, FOLLOWER_ADDR, LANE_ADDR) are indexed 4 s + r (stage s, rank r)."""
     m, p = cluster["topology"]
-    if any(st["virtual"] for st in cluster["stages"]):
-        raise ClusterError(
-            "topology (%d, %d): %d machine(s) per stage host 4/%d virtual TP4 ranks each; tp4.sh launches one rank "
-            "per machine today (virtual-rank hosting is plan A3, the paged expert pool A4)" % (m, p, m, m))
     stages = cluster["stages"]
+    socket = socket_collective(cluster)
     st = stages[0]
     paths, serve, prev = st["paths"], cluster["serve"], cluster["previous"]
     lanes = cluster["lanes"]
@@ -590,6 +622,8 @@ def render_conf(cluster: dict) -> str:
     dropped: List[str] = []
     if lanes:
         env, dropped = _pipeline_env(env)
+    elif socket:
+        env, dropped = _socket_env(env)
     lines = [
         "# Rendered by mirage_cluster.py from %s (%s); do not edit: change the cluster file and" % (
             cluster.get("source", "the cluster file"), SCHEMA),
@@ -615,6 +649,8 @@ def render_conf(cluster: dict) -> str:
     ]
     if lanes:
         lines += ["LANE_PORT=%d" % lanes["port"], "LANE_ADDR=" + _arr(a for side in lanes["addr"] for a in side)]
+    if socket:  # A3: follower f's ports PORT + 4 (f - 1) + {0 bootstrap, 1 session, 2 data}; ordered starts
+        lines.append("COLLECTIVE=socket")
     lines += [
         "SERVER_ADDR=" + _q(cluster["listen"]),
         "FRONTEND_RUNTIME_DIR=" + _q(paths["frontend_runtime_dir"]),
@@ -628,7 +664,8 @@ def render_conf(cluster: dict) -> str:
         if value is not None:
             lines.append("%s=%s" % (conf_key, _q(value)))
     if dropped:
-        lines.append("# Pipeline: refused on a stage (A2), dropped from serve.extra_rank_env: " + " ".join(dropped))
+        lines.append("# %s, dropped from serve.extra_rank_env: %s" % (
+            "Pipeline: refused on a stage (A2)" if lanes else "Virtual ranks: refused or set by A3", " ".join(dropped)))
     lines += [
         "CURRENT_UNIT=" + _q(prev.get("unit", "")),
         "CURRENT_FRONTEND=" + _q(prev.get("frontend", "")),
@@ -672,7 +709,7 @@ def topology_doc(cluster: dict) -> dict:
         "schema": "mirage.cluster.topology.v1", "name": cluster["name"], "machines": len(cluster["machines"]),
         "hosts_per_stage": m, "stages": p, "virtual_ranks_per_host": RANKS // m,
         "checkpoint": cluster["paths_in"]["checkpoint"], "overlay": cluster["overlay"],
-        "launchable_by_tp4_sh": not any(s["virtual"] for s in cluster["stages"]),
+        "launchable_by_tp4_sh": True, "collective": "socket" if socket_collective(cluster) else "nccl",
         "resident_states": resident_states(cluster),
         "lanes": None if not lanes else {"port": lanes["port"], "colocated": lanes["colocated"],
                                          "stage0": lanes["addr"][0], "stage1": lanes["addr"][1]},
@@ -687,7 +724,7 @@ def topology_doc(cluster: dict) -> dict:
 
 
 def render(cluster: dict, out: Path) -> List[Path]:
-    """DIR/topology.json (every topology) and DIR/tp4.conf (the launch conf; refused for virtual ranks)."""
+    """DIR/topology.json and DIR/tp4.conf (the launch conf)."""
     out.mkdir(parents=True, exist_ok=True)
     written = [out / "topology.json"]
     written[0].write_text(json.dumps(topology_doc(cluster), indent=1) + "\n")
@@ -727,20 +764,23 @@ def seccomp_bytes() -> bytes:
     return (json.dumps(policy, sort_keys=True, separators=(",", ":")) + "\n").encode()
 
 
-# Waits for a stage-1 process's lane (A2: it logs `listening for` after its activation and Rule H); only this
-# run's log counts (--since its StartedAt). Shared by tp4.sh (start) and the pipeline autostart.
-LISTENING_SH = r"""listened() {  # HOST-PREFIX CONTAINER: 1 once this run of CONTAINER logged `listening for`
-  local cmd="docker logs --since \"\$(docker inspect -f '{{.State.StartedAt}}' $2)\" $2 2>&1 | grep -c 'listening for'"
+# Waits on a process's log line; only this run's log counts (--since its StartedAt). Shared by tp4.sh start and
+# the ordered autostart. A2: a stage-1 process logs `listening for` after its activation and Rule H. A3: a virtual
+# rank logs `Rule H collectives: measured=` before it connects; the next process on that host starts only then.
+LISTENING_SH = r"""logged() {  # HOST-PREFIX CONTAINER PATTERN: >0 once this run of CONTAINER logged PATTERN
+  local cmd="docker logs --since \"\$(docker inspect -f '{{.State.StartedAt}}' $2)\" $2 2>&1 | grep -c '$3'"
   if [ -z "$1" ]; then sh -c "$cmd"; else $1 "$cmd"; fi
 }
-wait_listening() {  # HOST-PREFIX CONTAINER
+wait_log() {  # HOST-PREFIX CONTAINER PATTERN
   local until=$(( $(date +%s) + 1800 ))
-  until [ "$(listened "$1" "$2")" -gt 0 ] 2>/dev/null; do
-    [ "$(date +%s)" -lt "$until" ] || { echo "tp4: $2 not listening after 1800 s" >&2; exit 1; }
+  until [ "$(logged "$1" "$2" "$3")" -gt 0 ] 2>/dev/null; do
+    [ "$(date +%s)" -lt "$until" ] || { echo "tp4: $2 did not log '$3' within 1800 s" >&2; exit 1; }
     sleep 10
   done
-  echo "tp4: $2 listening"
+  echo "tp4: $2 logged '$3'"
 }
+wait_listening() { wait_log "$1" "$2" 'listening for'; }
+wait_measured() { wait_log "$1" "$2" 'Rule H collectives: measured='; }
 """
 
 
@@ -775,16 +815,33 @@ def render_persist(cluster: dict) -> Dict[str, str]:
     st = cluster["stages"][0]
     paths = st["paths"]
     unit = "mirage-%s.service" % cluster["name"]
-    links = " ".join("%s>%s" % (a, b) for a, b in zip(st["leader_addr"][1:], st["follower_addr"][1:]) if a != "-")
+    links = " ".join("%s>%s" % (a, b) for a, b in zip(st["leader_addr"][1:], st["follower_addr"][1:])
+                     if a != "-" and not a.startswith("127."))
     p = cluster["topology"][1]
+    socket = socket_collective(cluster)
     followers = ("Followers restart on their own\n# (docker --restart unless-stopped, set by autoresearch/redeploy.sh)."
-                 if p == 1 else "Every other process is started from here,\n# in the pipeline order "
-                 "(ssh %s@HOST from this host: keys must be set up)." % cluster["ssh_user"])
+                 if p == 1 and not socket else "Every other process is started from here,\n# in the %s order "
+                 "(ssh %s@HOST from this host: keys must be set up)." % (
+                     "pipeline" if p == 2 else "virtual-rank", cluster["ssh_user"]))
     script = _AUTOSTART_HEAD.format(source=cluster.get("source", "the cluster file"), generation=cluster["name"],
                                     unit=unit, links=links, followers=followers)
     image = _q(cluster["image"])
-    if p == 1:
+    if p == 1 and not socket:
         script += _DROPCACHE.format(image=image) + "\n"
+    elif socket:  # A3: ranks 3, 2, 1 one at a time per host, each until `Rule H collectives: measured=`
+        rank0 = st["hosts"][0]
+
+        def on_(host: str, command: str) -> str:
+            return command if host == rank0 else "ssh -n -o BatchMode=yes %s %s" % (
+                _q("%s@%s" % (cluster["ssh_user"], host)), _q(command))
+        for h in [h for i, h in enumerate(st["hosts"]) if h not in st["hosts"][:i]]:
+            script += on_(h, _DROPCACHE.format(image=image).replace(" \\\n  ", " ")) + "\n"
+        script += LISTENING_SH.replace("tp4:", "tp4-autostart:")
+        for r in (3, 2, 1):
+            host = st["hosts"][r]
+            prefix = "" if host == rank0 else "ssh -n -o BatchMode=yes %s" % _q("%s@%s" % (cluster["ssh_user"], host))
+            script += on_(host, "docker start %s" % container_name(cluster, 0, r)) + "\n"
+            script += "wait_measured %s %s\n" % (_q(prefix), container_name(cluster, 0, r))
     else:
         rank0 = st["hosts"][0]
         hosts = []
@@ -911,8 +968,8 @@ def check(cluster: dict, out=sys.stdout) -> int:
     bad = 0
     m, p = cluster["topology"]
     print("topology: %d machine(s) -> %d host(s) per stage x %d stage(s)" % (len(machines), m, p), file=out)
-    if any(s["virtual"] for s in cluster["stages"]):
-        print("NOTE virtual-rank stages: tp4.sh cannot launch this topology yet (plan A3/A4)", file=out)
+    if socket_collective(cluster):
+        print("NOTE virtual ranks: %d per host, socket collective, paged pools (A3/A4)" % (RANKS // m), file=out)
     done = set()
     for i, mach in enumerate(machines):
         if mach["host"] in done:
@@ -1040,7 +1097,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
         cluster = load(a.cluster)
         if a.cmd in ("deploy", "gate"):
-            render(cluster, Path(a.out))  # refuses virtual-rank topologies (A3/A4) with the reason
+            render(cluster, Path(a.out))
             conf = Path(a.out) / "tp4.conf"
             env = dict(os.environ, CONF=str(conf))
             if a.cmd == "deploy":
