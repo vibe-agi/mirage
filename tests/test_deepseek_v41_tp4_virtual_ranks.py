@@ -25,6 +25,7 @@ from mirage.adapters import deepseek_v41_tp_profile as tpp
 from mirage.errors import MirageError
 
 TOOL = Path(__file__).resolve().parents[1] / "runtime/experiments/deepseek_v41/tp4/paged_stage.py"
+TARGET_TOOL = Path(__file__).resolve().parents[1] / "runtime/experiments/deepseek_v41/tp4/tp4_target.py"
 DOCUMENTS = ("tp4-profile.json", "memory-budget.json", "activation.json")
 SLOT = colsplit.TP4_EXPERTS.slot_bytes
 
@@ -34,8 +35,8 @@ def _inputs(plans, ranks, **extra):  # noqa: F811
                  resident_pack_bytes=RESIDENT_PACK, dspark_reserve_bytes=0, **extra) for r in ranks]
 
 
-def _tool():
-    spec = importlib.util.spec_from_file_location("paged_stage", TOOL)
+def _tool(path: Path = TOOL, name: str = "paged_stage"):
+    spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -123,6 +124,12 @@ def test_host_plan_apply_host_admit_and_restore(plans, tmp_path):  # noqa: F811
         assert admitted["full_expert_residency"] is False and admitted["resident_states"] == 1
         assert admitted["expert_slots"] == plan["ranks"][rank]["expert_slots"]
         assert report["applied"][rank]["co_tenant_bytes"] == plan["ranks"][rank]["co_tenant_bytes"] > 0
+    # tp4_target.py digests the documents (no residency pins): its target admits every co-located rank.
+    serve = tmp_path / "serve"
+    serve.write_bytes(b"serve")
+    rendered = _tool(TARGET_TOOL, "tp4_target").build(stages, serve)
+    for rank, stage in enumerate(stages):
+        assert adm.admit_tp4_rank_stage(stage, rendered, rank, HOST_MEM_TOTAL)["resident_states"] == 1
     with pytest.raises(MirageError, match="full stages"):
         tool.host_plan(stages, 1)
     for rank, stage in enumerate(stages):
