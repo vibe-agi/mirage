@@ -1,304 +1,123 @@
-# TP4 group launch (four Sparks, one tensor-parallel group)
+# DeepSeek-V4.1-Flash-1017 on DGX Sparks: quickstart
 
-One `mirage_deepseek_v41_serve` per host at `MIRAGE_V41_TP_WORLD=4`
-(docs/plans/deepseek-v41-tp4-dspark.md): rank 0 on spark-2a59 serves the
-existing frontend over stdio, ranks 1-3 follow rank 0's commands over the
-session star. The deployed service starts on boot (see Persistence); day-to-day
-operation is in "Production operations" below.
+Mirage serves the official [DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)
+checkpoint on **1, 2, 4 or 8 NVIDIA DGX Sparks** behind a Claude-compatible (Anthropic Messages) endpoint, also
+speaking the OpenAI chat and responses formats. Every machine count computes the same arithmetic (the official
+model's four-way tensor-parallel layout) and returns **byte-identical outputs**; more machines buy speed and memory.
+Weights are the official MXFP4 experts, unconverted.
 
-| Rank | Host | Session-star link (rank 0 side, follower side) |
-| --- | --- | --- |
-| 0 | spark-2a59 | leader: connects to every follower |
-| 1 | spark-33bb | 10.10.12.11 -> 10.10.12.21 (direct cable) |
-| 2 | spark-bc70 | 10.10.12.11 -> 10.10.23.31 (no cable: forwarded by spark-33bb) |
-| 3 | spark-c4e4 | 10.10.14.11 -> 10.10.14.41 (direct cable) |
+Everything below runs from one **operator machine** (any Linux box with Python 3.10+ and ssh to every Spark).
+The Sparks never need ssh to each other.
 
-Port 19610 carries the bootstrap of the NCCL identities, 19611 the session
-link; followers listen. NCCL itself bootstraps over `wlP9s9` and moves data on
-the ring with the patched 2.30.7 (`tp4-ring.env`).
+## Sizes
 
-## Files
+| Sparks | Layout | Status | Measured (public suite: median decode / code prompt) | Limits |
+| --- | --- | --- | --- | --- |
+| 4 | one TP4 group, all experts resident, DSpark speculation | **tested** | 65.6 / 76.2 tok/s | needs a 4-host cable ring |
+| 8 | two pipeline stages of TP4 (layers 0–20, 20–40) | see Results | see Results | no speculation across stages yet: plain decode; needs 8 hosts and the stage links |
+| 2 | 2 TP4 ranks per Spark, experts paged from NVMe | see Results | see Results | slow (NVMe-bound), no speculation, 2 resident sessions |
+| 1 | all 4 TP4 ranks on one Spark, experts paged from NVMe | see Results | see Results | slowest, no speculation, 1 resident session |
 
-- `mirage_cluster.py` + `CLUSTER.md` - the cluster file (`mirage.cluster.v1`, one JSON file: machines in rank
-  order, ring cables, paths, image, frontend, API key file) and its CLI: `validate`, `check` (read-only ssh
-  probes), `render` (the confs below), `status`, `persist`, `topology M`. Nothing else names a host or path.
-- `tp4.sh CONF COMMAND` - preflight, prepare, create, cutover, start, status, stop, rollback, remove
-  (`DRY_RUN=1` prints every state-changing host command; `tp4_dry_run_test.sh` checks it host-free).
-- `tp4.conf.example` - a hand-written conf showing the keys (the dry-run test's input); real confs are rendered.
-- `tp4-ring.env` - NCCL ring environment template; `prepare` fills in the conf's three cluster lines
-  (`NCCL_IB_HCA`, `NCCL_SOCKET_IFNAME`, `NCCL_IB_SUBNET_PREFIX_LEN`) and copies it into the release.
-- `tp4_target.py` - writes the `mirage.v41.tp-group-target` from the four rank stages and the serve binary.
-- `mirage_packages.py` + `PACKAGES.md` + `packages/` - `mirage_cluster.py build-packages CLUSTER.json`: the official
-  checkpoint (committed manifest) -> every rank stage of the topology on its host, verified, bound, and checked
-  against the 4-Spark reference payload digests.
+Other counts are not supported: the model has one legal pipeline boundary (layer 20) and a tensor-parallel group
+must divide the model's 8 output groups.
 
-## What the serve checks at world 4 (before NCCL, at activation, at readiness)
+## 1. Prerequisites
 
-- The target (`serve/tp_group_target.hpp`): official 1017 checkpoint, MXFP4
-  colsplit4 Experts (`deepseek_v41.fp4_routed_expert.colsplit4.v1`,
-  `mirage.mxfp4.sm121.colsplit4.v1`, 5,050,368 B slots), one package,
-  activation and profile digest per rank, `release_build_id` = SHA-256 of the
-  running serve executable.
-- The rank stage: TP4 graph `...-tp4-rank{r}` with the tp4 rank-local kernels,
-  40 colsplit4 domains, the rank's 15,360-block Expert index, Engram row
-  stores on rank 0 only, three resident 1M banks (M5; four before), the
-  2,649,623,144 B DSpark drafter reserve (M12; M5: 2,368,809,576), 44 Expert demand slots, and the
-  rank's Rule H recomputed in C++ (every block resident, 8 GiB OS floor +
-  8 GiB reserve). Re-deriving a deployed stage after a profile-code change:
-  `rederive_profile.py` and `docs/plans/deepseek-v41-dspark-m5-rebind.md`.
-- NCCL: exactly one `libnccl.so.2.30.7` mapped, version 23007, and the ring
-  settings of `tp4-ring.env`.
-- Rule H: CUDA context + NCCL connections + R4 staging (4 x 8 MiB) measured
-  against the budget's `cuda_context_collectives` term; all 15,360 blocks
-  prewarmed with the ready/read-failure counters checked; MemAvailable >= 16
-  GiB on every rank after activation, and on rank 0 plus every follower
-  (combined health) after the warm-up.
+- **Sparks:** DGX OS 7 (Ubuntu 24.04), driver 580+, Docker with the overlay2 image store and the NVIDIA container
+  toolkit, rdma-core (`libibverbs`), `/dev/infiniband/uverbs*`. Full table: [bootstrap/README.md](bootstrap/README.md).
+- **Disk:** the build machine holds the checkpoint (≈ 510 GB) plus every stage it builds (≈ 340 GB for 4 Sparks,
+  ≈ 700 GB for 8); every other Spark ≈ 90 GB (rank 0's host ≈ 290 GB: it also keeps the Engram tables).
+- **Network between Sparks** (2, 4, 8): the ConnectX ports cabled as a ring (4 Sparks: A–B–C–D–A; 2: one cable),
+  one IPv4 subnet per cable. A Spark with no cable to rank 0 is reached through a neighbour (`network.relays`;
+  routes + forwarding, [OPERATIONS.md](OPERATIONS.md) "Host prerequisites"). 8 Sparks: each stage is such a ring,
+  plus a link between rank r of stage 0 and rank r of stage 1 (`stage_link`).
+- **Internet** (build machine, first run only): `huggingface.co` (or `HF_ENDPOINT`, e.g. a mirror), `nvcr.io`,
+  `snapshot.ubuntu.com`, `developer.download.nvidia.com`, `files.pythonhosted.org`, `github.com`,
+  `static.rust-lang.org`, `crates.io`.
 
-## Host prerequisites (operator, root; not done by tp4.sh)
-
-1. Patched NCCL on every host: `/home/null/tp4-ring/bin/lib/libnccl.so.2.30.7`
-   (sha256 `4950b7609feb1d9c57247559c1b585fd0b75036e4bd364d97e05e3e962f5a24e`,
-   `libnccl.so.2` -> it). Present on all four hosts as of 2026-10-21.
-2. `/dev/infiniband/uverbs0..3` and `rdma_cm` on every host (present); the
-   containers get all five (today's get uverbs0/1 only).
-3. Rank 2 reachability through spark-33bb (non-persistent; repeat after a reboot):
-
-   ```sh
-   # spark-2a59 (rank 0)
-   ip route add 10.10.23.0/24 via 10.10.12.21 dev enp1s0f0np0
-   # spark-bc70 (rank 2)
-   ip route add 10.10.12.0/24 via 10.10.23.21 dev enp1s0f1np1
-   # spark-33bb (forwarder): Docker sets ip_forward=1 and FORWARD policy DROP
-   sysctl -w net.ipv4.ip_forward=1
-   iptables -I FORWARD 1 -i enp1s0f0np0 -o enp1s0f1np1 -s 10.10.12.0/24 -d 10.10.23.0/24 -j ACCEPT
-   iptables -I FORWARD 1 -i enp1s0f1np1 -o enp1s0f0np0 -s 10.10.23.0/24 -d 10.10.12.0/24 -j ACCEPT
-   ```
-
-   Without sudo, a privileged host-network container can install the same
-   rules (`docker run --rm --privileged --network host --user 0:0 --entrypoint /bin/sh IMAGE -c '...'`).
-   `tp4.sh preflight` pings both directions and prints `ip route get`.
-4. Rank stages built by M2's `tp4-*` phases from the hash-verified official
-   checkpoint on each rank's host, rank 0's Engram table shards on spark-2a59,
-   and the tokenizer (`c90dfa01...`) of the official checkpoint on spark-2a59.
-
-## Deployment topologies (status 2026-10-27)
-
-| Machines | Status | Notes |
-| --- | --- | --- |
-| 4 Sparks (TP4) | **tested, production** | harness 66.57 tok/s, code prompt 75.3, every gate PASS (`docs/reports/2026-10-27-tp4-release.md`) |
-| 1, 2 Sparks | launchable, **untested** until the GPU window | four virtual TP4 ranks hosted on fewer machines (A3: socket collective; A4: paged expert pools, NVMe-bound, estimated ~1.5 tok/s at 1, ~5–7 at 2); `mirage_cluster.py build-packages` makes the stages paged per host, `deploy` and the reduced `gate` handle them (CLUSTER.md "Virtual ranks") |
-| 8 Sparks | in progress: launchable, not yet run | two pipeline stages of TP4 groups (layers 0–20, 20–40): same output bits, more memory and concurrency, not more single-stream speed. `mirage_cluster.py deploy` launches it on 8 machines or as 8 processes on 4 Sparks (CLUSTER.md "The (4, 2) pipeline"); CPU and DRY_RUN tested, no GPU run or gate yet |
-| 3, 5–7, 12+ Sparks | not supported | the model has one legal pipeline boundary (layer 20) and a TP group must divide the 8 `wo_a` groups |
-
-Every machine count is to produce exactly the TP4 output bits (user decision 2026-10-27: four virtual ranks
-hosted on fewer machines, or TP4 groups in pipeline stages). Plan and status: `docs/plans/2026-10-27-tp-world-n.md`
-on branch `tpn/world-n`. Rows move to "tested" only with an `ops/gate.sh` run on real hosts.
-
-## Production operations (since 2026-10-27)
-
-What runs: the serve built from this tree on spark-bc70 (`/home/null/tp4-agents/main`, synced and
-built by `autoresearch/redeploy.sh build`), copied to `/home/null/mirage-tp4/tp4-20261022-v1` on every
-host, with the stages in `ops/production.conf` and its opt-in switches (`EXTRA_RANK_ENV`: DSpark with
-the H8 drafter, joint verify of two banks, RDMA one-hop gather, go-word, multi-token cursor,
-colsplit4 shared split). The release record is `docs/reports/2026-10-27-tp4-release.md`.
-
-| File | Use |
-| --- | --- |
-| `ops/cluster.ours.json` | our four Sparks as a cluster file: the source of `ops/production.conf` |
-| `ops/production.conf` | the live conf, rendered from `ops/cluster.ours.json` (a test keeps them equal); every start copies it to rank 0's `PERSIST_DIR/tp4.conf` |
-| `autoresearch/redeploy.sh` | `build`, `release`, `restart`, `snapshot NAME`, `restore NAME`, `gates`, `tests` |
-| `ops/gate.sh LABEL` | the release gate (harness, joint identity, long context, stream pause, 44 replays, health) |
-| `ops/hold_gpu_locks.sh SECONDS\|release` | keep agents/benches off the GPUs during a window |
-| `ops/traces.sh on\|off\|collect LABEL` | per-rank span/collective/speculation trace lines |
-| `gates/` | the probes `gate.sh` syncs to rank 0's `GATES_DIR` (replay references stay on the host); their endpoint comes from `MIRAGE_TP4_RELEASE` / `MIRAGE_TP4_SERVER_ADDR`, which `gate.sh` and `harness.py` set from the conf |
+## 2. Describe the cluster
 
 ```sh
+git clone <this repository> mirage && cd mirage
 T=runtime/experiments/deepseek_v41/tp4
-python3 $T/mirage_cluster.py render $T/ops/cluster.ours.json --out /tmp/c && cmp /tmp/c/tp4.conf $T/ops/production.conf
-$T/tp4.sh $T/ops/production.conf status       # unit, containers, NCCL, MemAvailable, /healthz
-$T/autoresearch/redeploy.sh restart           # recreate containers from the conf (env change), ~1 min to ready
-$T/autoresearch/redeploy.sh snapshot NAME     # before any release: serve, target, stage files, conf
-$T/autoresearch/redeploy.sh build && $T/autoresearch/redeploy.sh gates && $T/autoresearch/redeploy.sh tests
-$T/autoresearch/redeploy.sh release           # ~1 min downtime + readiness; then:
-$T/ops/gate.sh LABEL                          # ~45 min; exit 0 = PASS
-$T/autoresearch/redeploy.sh restore NAME      # rollback: refuses unless the snapshot's stages are the live ones
+cp $T/ops/cluster.example.json cluster.json     # edit: machines, ports, paths, frontend, build machine
+python3 $T/mirage_cluster.py validate cluster.json
+python3 $T/mirage_cluster.py check cluster.json  # read-only probe of every machine
 ```
 
-Rules: never build on spark-bc70 or run any container beside a live rank (rank 2's Rule H floor is
-16 GiB); drop caches before timing (every start does); the API key is read from the frontend config's
-`from_file` and never printed; stopped containers are rollback material, never prune them.
+One JSON file describes the deployment: the machines in rank order (ssh name, cabled ports and their peers), the
+checkpoint path and a work root on each machine, the frontend address and API key file, the build machine. Every
+field: [CLUSTER.md](CLUSTER.md).
 
-Known gaps:
-- The serve refuses `MIRAGE_V41_JOINT_VERIFY` together with `MIRAGE_V41_MAIN_HIDDEN_TRACE`; trace runs
-  (drafter data) drop joint verify.
-- `MIRAGE_V41_RESIDENT_METRICS_DIR` creates its file exclusively: with it set, move the old file aside
-  before a restart or the unit's automatic restart fail-stops. Production does not set it.
-- The H8 drafter reserve re-pin (2,649,623,144 -> 2,815,298,152 B, perf/d4-h8-on-1c3c166 c2b3b39) is
-  not applied; it needs a stage re-derive window (`h8r_*.sh` on that branch). Until then the H8 drafter
-  is 165,675,008 B over the stages' M12 reserve (the ranks log `within_reserve=0`), so Rule H's
-  accounting is short by that much; the measured MemAvailable minimum is in the release record.
-- `redeploy.sh snapshot` / `restore` read the stage files from the conf's `STAGES` (since the cluster file;
-  before, a hard-coded path). A snapshot conf taken before the cluster file lacks the cluster keys (`SSH_USER`,
-  NCCL lines, ops paths): `restore` adds them from the current conf (`redeploy.sh complete-conf FILE`).
+## 3. Build the toolchain (once; ≈ 10 min after downloads)
 
-## Commands
+On the build machine (from a clone of this repository, the same commit):
 
 ```sh
-T=runtime/experiments/deepseek_v41/tp4
-# The conf: rendered from the cluster file (CLUSTER.md; start from ops/cluster.example.json).
-python3 $T/mirage_cluster.py check cluster.json              # read-only: ssh, GPU, memory, disk, docker, image, ring
-python3 $T/mirage_cluster.py render cluster.json --out DIR
-CONF=DIR/tp4.conf                   # one conf per deployment (both stages of a pipeline)
-# Release on every host at RELEASE_DIR: serve, target.json, peer.key (600), seccomp.json
-# (+ mirage-model-server on spark-2a59). The target, from the four stages:
-python3 $T/tp4_target.py --stage S0 --stage S1 --stage S2 --stage S3 --serve RELEASE_DIR/serve --output RELEASE_DIR/target.json
-$T/tp4.sh $CONF preflight            # read-only; prints each rank's Rule H and live MemAvailable
-DRY_RUN=1 $T/tp4.sh $CONF prepare    # review, then without DRY_RUN
-DRY_RUN=1 $T/tp4.sh $CONF create     # review the four docker create lines, then without DRY_RUN
-$T/tp4.sh $CONF cutover              # stops today's unit and containers (kept)
-$T/tp4.sh $CONF start                # dropcache x4, start r3, r2, r1, then the frontend unit (rank 0)
-$T/tp4.sh $CONF status               # unit, containers, mapped libnccl, MemAvailable, /healthz
-$T/tp4.sh $CONF stop                 # TP4 only
-$T/tp4.sh $CONF rollback             # only with a standing previous deployment in CURRENT_*; else redeploy.sh restore
-$T/tp4.sh $CONF remove               # docker rm of this generation's stopped containers (a deletion)
+python3 runtime/experiments/deepseek_v41/tp4/bootstrap/bootstrap.py all --work WORK_ROOT
 ```
 
-Expected downtime: from `cutover` to TP4 readiness (four full Expert prewarms
-in parallel, ~78 GB per rank, plus activation); a rollback restores today's
-service in its usual start time.
-
-Known gap: the frontend has no TP-group provenance variant yet, so the TP4
-frontend runs without `MIRAGE_TARGET_MANIFEST`; the target is admitted
-natively on every rank (and the serve logs its digest at readiness).
-
-## Layer-range stages for pipelines of TP4 groups (plan A1, not deployed)
-
-`build_package.py --phase tp4-layer-range` derives rank r of pipeline stage s (layers
-`[--layer-begin, --layer-end)`) from a full TP4 rank stage. The Plan is the exact node/operand/state
-subset of the rank Plan (`deepseek_v41_tp4_pipeline`); the Resident views and Expert blocks are byte
-copies of the parent's, each hashed against its parent record (`deepseek_v41_tp4_layer_range`). No link
-is made and nothing is re-cut. The Expert pack is always copied: the package format allows no partial
-reference (blocks must run contiguously to `pack_bytes`, the file size).
-
-Which ranges are legal follows from the Plan. Layer 20's compressed KV, index keys and candidates are
-read by every layer from 21 to 39, so session state allows only the boundaries 1, 2, 8, 14 and 20.
-Stage 0 must hold both Engram layers (1 and 14), which leaves boundary 20 alone: **P = 2 as [0, 20) +
-[20, 40)** is the only pipeline. With `--dspark`, the last stage must also hold layers 37 to 39.
-
-Rule H per stage process, using the 1017 rank Plans with the pinned MemTotal of 130.56 GB:
-
-| Stage, rank | Experts | Headroom, one process per Spark | Headroom, two per Spark (4 Sparks), 1 bank + ring |
-| --- | --- | --- | --- |
-| 0 [0, 20), rank 0 | 38.79 GB (7,680 blocks) | 52.04 GB | 1.57 GB |
-| 0 [0, 20), ranks 1-3 | 38.79 GB | 54.11 GB | 3.64 GB |
-| 1 [20, 40) + DSpark reserve | 38.79 GB | 53.48 GB | 1 bank, no ring, DSpark: 2.80 / 4.87 GB |
-
-With today's three 1M banks, two stage processes do not fit on one Spark. Use `--resident-states 1`, or
-`--resident-states 2 --stream-slots 0`, and pass the sibling's footprint as `--co-tenant-bytes`. The
-derived profile charges it as external baseline, so the OS floor and reserve count once per host.
-
-(4, 2) on the four Sparks: on each host r, stage 0 rank r and stage 1 rank r, derived from that host's
-live stage. The copies are about 85 GB per host. Run them in a window and drop the caches afterwards:
+It builds, from pinned public inputs only: the build/run image, the patched NCCL 2.30.7, the serve and the
+frontend, and prints the `image` and `nccl.lib_sha256` values to put into `cluster.json`. Then, from the operator:
 
 ```sh
-B=runtime/experiments/deepseek_v41/full_target_build/build_package.py
-R=0                                              # this host's rank (spark-2a59=0, 33bb=1, bc70=2, c4e4=3)
-PARENT=/home/null/tp4-overlay-1017-20261022/rank$R
-OUT=/home/null/tp4-pp2-1017; mkdir -p $OUT/stage0 $OUT/stage1
-S0="--stages 2 --stage 0 --layer-begin 0 --layer-end 20 --output $OUT/stage0/rank$R"
-S1="--stages 2 --stage 1 --layer-begin 20 --layer-end 40 --output $OUT/stage1/rank$R"
-K="--resident-states 1"                          # two stage processes per Spark (table above)
-# 1. sizes and footprints, nothing written:
-PYTHONPATH=src python3 -B $B --phase tp4-layer-range --rank $R --parent-stage $PARENT $S0 $K --dry-run
-PYTHONPATH=src python3 -B $B --phase tp4-layer-range --rank $R --parent-stage $PARENT $S1 $K --dry-run
-# 2. derive both, each charged with the other's footprint_bytes:
-PYTHONPATH=src python3 -B $B --phase tp4-layer-range --rank $R --parent-stage $PARENT $S0 $K --co-tenant-bytes F1
-PYTHONPATH=src python3 -B $B --phase tp4-layer-range --rank $R --parent-stage $PARENT $S1 $K --co-tenant-bytes F0
-/data/mirage/dropcache.sh
-# 3. bind (hashes the new packs). Stage 0 rank 0 runs inside the container with its mounts.json applied
-#    (the Engram shards) and inherits the parent's binding for those shards:
-PYTHONPATH=src python3 -B $B --phase tp4-bind --rank $R --build-plan BUILD_PLAN --output $OUT/stage0/rank$R \
-  $( [ $R = 0 ] && echo --prior-binding $PARENT/binding.json )
-PYTHONPATH=src python3 -B $B --phase tp4-bind --rank $R --build-plan BUILD_PLAN --output $OUT/stage1/rank$R
-# 4. one group target per pipeline stage (the four ranks' stage directories, as for today's target):
-python3 runtime/experiments/deepseek_v41/tp4/tp4_target.py --stage .../stage0/rank0 ... --stage .../stage0/rank3 \
-  --serve RELEASE_DIR/serve --output RELEASE_DIR/target-stage0.json     # likewise target-stage1.json
+python3 $T/mirage_cluster.py distribute-toolchain cluster.json
 ```
 
-`tp4-bind` needs `--build-plan` (the CLI requires it for TP4 phases), but the phase never reads it.
-A stage derived with `--dspark` (last stage only) also gets a plain copy of the parent's `dspark/`
-package, rebound with `tp4-dspark-bind`. That package shares the target's embedding quarter, which only
-stage 0 holds, so speculation across stages (A6) still has to resolve where the drafter gets it.
-`layer-range.json` in every stage records the parent identity and each copied extent. The control,
-profile and target carry `"pipeline": {"stages", "stage", "layer_begin", "layer_end"}`; without it
-(P = 1) every document is today's, byte for byte (`tests/test_deepseek_v41_tp4_p1_golden.py`). The serve
-does not yet admit these stages (A2: graph variant `...-tp4-pp2-stage<s>-rank<r>`, the stage profile
-kind and block counts, the boundary transfer).
-
-## 1017 abliteration overlay (deployed 2026-10-23)
-
-The TP4 target optionally carries `overlay`: the pinned drowzeys 1017 patch
-(`wo_b_l10_35_1017.safetensors`, SHA-256 `88324ceaa2c0754a2bdb4ef6bb388a088438e352358343e6c2c882009cdde864`)
-and the four resulting resident-pack digests. Base model identity still names
-the official 1017 source; the overlay records its replacement tensors separately.
-Every native rank checks its resident index against these pins. Startup logs
-print the overlay digest; the existing frontend health response has no TP-group
-provenance field, so use the target and native readiness log to identify it.
-
-To prepare a new stage while keeping the original intact:
+## 4. Build the model packages (≈ 35–45 min for 4 Sparks)
 
 ```sh
-PYTHONPATH=src python3 -m mirage.adapters.deepseek_v41_tp4_overlay \
-  --stage ORIGINAL_STAGE --output NEW_STAGE --patch wo_b_l10_35_1017.safetensors --rank 0
+python3 $T/mirage_cluster.py build-packages cluster.json --dry-run   # the plan: bytes per host, time
+python3 $T/mirage_cluster.py build-packages cluster.json --download  # --download fetches the checkpoint first
 ```
 
-Repeat for ranks 0–3. This replaces only the FP8 `wo_b.weight` and E8M0 scales
-of layers 10–35, split into row-wise column quarters without conversion.
-Bind the new stage with the existing `tp4-bind --prior-binding ORIGINAL_STAGE/binding.json`
-flow and its original payload mounts, then generate the target with `tp4_target.py`.
-Expert packs, Engram shards, DSpark packages, kernel arithmetic and memory budgets
-are unchanged. The prior bindings avoid rehashing unchanged large payloads.
+The build machine verifies the checkpoint against the pinned manifest (revision
+`1bae0e1088993b9b82de08f59de5be5a34e42170`), cuts every rank stage (byte copies of the official tensors; nothing
+is requantized), builds the DSpark drafter, ships each Spark its files over the cables (sha256-checked) and binds
+them there. Rerunning resumes. [PACKAGES.md](PACKAGES.md).
 
-Live stages are `/home/null/tp4-overlay-1017-20261022/rank{r}` on their rank hosts;
-the existing persistent unit and container names remain in use. The directory's
-`rollback/` contains the previous serve, target, nonce and launch records.
-Stopped original containers have suffix `-official-before-overlay`; restore the
-matching old release files and launch records before starting them. Never combine
-old containers with the new target. No reboot is required for this cutover.
+## 5. Deploy and verify
 
-Same code prompt, greedy 128-token streaming test: official checkpoint
-49.98/49.74/50.00 tok/s; patched checkpoint 52.73/50.07/49.90 tok/s. These short
-runs show approximately 50 tok/s is retained; they do not establish a speedup.
-DSpark remains enabled, all 15,360 expert blocks per rank are preloaded, and the
-existing three 1M histories and adaptive-prefill settings are retained.
-The patched service also passed the tool-call round trip, the 18K prompt's three
-needle lookups (9.49 s first token), and cancel/continue against a fresh session;
-health reported zero failed requests, desyncs or sampling mismatches. Full 1M input
-execution was not repeated for this weight-only overlay.
+```sh
+python3 $T/mirage_cluster.py deploy cluster.json --out deploy/    # --dry-run first to review
+python3 $T/mirage_cluster.py gate cluster.json first --out deploy/
+```
 
-## Persistence (installed 2026-10-22)
+`deploy` writes the release on every Spark, starts the ranks in order and waits for `/healthz`. `gate` checks the
+endpoint against the reference recorded on four Sparks
+([gates/reference/public-official-1017.json](gates/reference/public-official-1017.json)): 10 deterministic
+requests (greedy, seeded sampling, an agentic tool-use turn, a 16K-token prompt) plus 3 concurrent replays must
+match **byte for byte**, then health (no restarts, memory floor). Start on boot:
+`python3 $T/mirage_cluster.py persist cluster.json --out deploy/ --install --apply`.
 
-`mirage_cluster.py persist CLUSTER --out DIR [--install [--apply]]` renders the autostart script and user unit
-from a cluster file (CLUSTER.md). The rendered files are new: they follow the description below but were not
-diffed against the hand-written ones installed on spark-2a59 in 2026-10-22; `--apply` refuses to overwrite a
-differing installed file, so diff before `--replace`.
+## 6. Use it
 
-The deployment survives a power cycle without operator steps:
+```sh
+export ANTHROPIC_BASE_URL=http://FRONTEND_HOST:18971      # cluster.json frontend.listen
+export ANTHROPIC_API_KEY="$(cat API_KEY_FILE)"             # cluster.json frontend.api_key_file
+claude --model deepseek-v4.1-flash
+```
 
-- **Routes** for the rank-2 session-star link live in NetworkManager (`nmcli con modify ... +ipv4.routes`):
-  `roce-primary` on spark-2a59 (`10.10.23.0/24 via 10.10.12.21`) and `mirage-ring-20261020-enp1s0f1np1` on
-  spark-bc70 (`10.10.12.0/24 via 10.10.23.21`).
-- **Forwarding** on spark-33bb: `/etc/systemd/system/mirage-ring-forward.service` (runs after Docker, puts two
-  ACCEPT rules in Docker's `DOCKER-USER` chain, which Docker never flushes).
-- **Service**: follower containers r1–r3 have `--restart unless-stopped`; rank 0 + frontend is the enabled user
-  unit `mirage-tp4-20261022-v1.service` on spark-2a59 (`~/tp4-persist/tp4-autostart.sh`: waits for the ring
-  links and the rank-2 route, drops the page cache, runs `frontend.py`; `Restart=on-failure`). Lingering is on.
-  Because that unit file exists, `tp4.sh start` (which uses `systemd-run` under the same name) is replaced by
-  `docker start` of r3, r2, r1 and `systemctl --user start mirage-tp4-20261022-v1.service`; `stop`, `status`
-  and `rollback` work unchanged.
-- **MemTotal**: profiles pin `TP4_MEM_TOTAL_BYTES` (130,560,000,000), below every host's reading; a host's
-  MemTotal moves by a few KB across boots and admission requires host >= profile.
-- **Cabling**: the ring is port0↔port0 / port1↔port1 alternating (2a59p0–33bb p0, 33bb p1–bc70 p1,
-  bc70 p0–c4e4 p0, c4e4 p1–2a59 p1). After any cable work, measure `ib_write_bw` in both directions on every
-  link: a node whose cables were re-seated live can come back with a ~13 Gb/s outbound limit, cleared by
-  rebooting that node with the cables attached.
+Any Anthropic Messages client works the same way (`POST /v1/messages`, streaming, tools); OpenAI clients use
+`/v1/chat/completions` or `/v1/responses`. Requests that omit `temperature` sample at the model's defaults
+(T 1.0, top_p 0.95); `seed` makes sampling reproducible.
+
+## Results
+
+Measured on our four Sparks (GB10, 128 GB), 2026-10-27, with the public suite (median over its cases of decode
+tokens per second after the first token; "code" = its greedy code prompt) and the identity verdict against the
+4-Spark reference:
+
+| Sparks | Identity | Median decode | Code prompt | Notes |
+| --- | --- | --- | --- | --- |
+| 4 | **13/13 byte-identical** + joint identity, 16K/50K context, 30 s stream pause, health | 65.6 tok/s | 76.2 tok/s | adopter path end to end from the official checkpoint (bootstrap 8 min 44 s after downloads, build-packages 36 min, deploy ready in 45 s); DSpark on |
+
+## Known limits
+
+- Speculation (DSpark) runs only with 4 Sparks; 8 Sparks decode without it until speculation crosses stages.
+- 1 and 2 Sparks page experts from NVMe: decode and prefill are bound by the drive.
+- 8 Sparks have been tested here as 8 processes on 4 Sparks (two per GPU); real 8-Spark hardware is untested.
+- One stage boundary (layer 20) and TP groups of 4: 3, 5–7 or 12+ Sparks are not supported.
+
+Our own cluster's operations (rollback, snapshots, the abliteration overlay we run, measurements, history):
+[OPERATIONS.md](OPERATIONS.md).

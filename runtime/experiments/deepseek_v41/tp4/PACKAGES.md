@@ -81,7 +81,7 @@ files (`src-*`, `shards.json`, `tp4-build-plan.json`, `literals/`, `state/`, `lo
 8 machines the full parents in `parents/`) live in `paths.package_work/<name>` (default
 `{work_root}/packages/<name>`). `paths.stage_dir` must have `{rank}` in its last path component.
 
-After it: build the serve and write the target (README "Commands": `tp4_target.py --stage
+After it: build the serve and write the target (OPERATIONS.md "Commands": `tp4_target.py --stage
 TARGET_STAGES/rank0 … --serve RELEASE_DIR/serve`), then `tp4.sh CONF preflight`.
 
 ### Resume and safety
@@ -200,7 +200,7 @@ a host that carries k = 4/m rank stages, with this contract:
   (resident, Expert and drafter packs, literals) are compared byte for byte with the 4-Spark
   reference (`packages/reference-payloads.json`); the release gate (`ops/gate.sh`) is the output check.
 - The H8 drafter's ceiling is its own derived reserve, 165,675,008 B above the TP4 profile's pinned
-  M12 term (README "Known gaps"); `dspark_head_numerics: bf16` has no such gap.
+  M12 term (OPERATIONS.md "Known gaps"); `dspark_head_numerics: bf16` has no such gap.
 - The overlay is applied from the build machine's `overlay.patch`; its resident packs are not in
   the reference, so the report checks only the Expert packs for an overlay build.
 - A destination that already holds a checkpoint file at its path (e.g. the Engram shards) hashes it

@@ -37,7 +37,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 SCHEMA = "mirage.cluster.v1"
 RANKS = 4  # every stage computes the TP4 arithmetic (docs/plans/2026-10-27-tp-world-n.md)
-# The profiles pin TP4_MEM_TOTAL_BYTES; admission needs host MemTotal >= it (README "Persistence").
+# The profiles pin TP4_MEM_TOTAL_BYTES; admission needs host MemTotal >= it (OPERATIONS.md "Persistence").
 DEFAULT_MIN_MEM_TOTAL = 130_560_000_000
 HERE = Path(__file__).resolve().parent
 

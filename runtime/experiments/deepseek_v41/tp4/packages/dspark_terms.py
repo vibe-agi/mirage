@@ -8,7 +8,7 @@ bank_bytes is MIRAGE_V41_DSPARK_BANK_BYTES; ceiling_bytes the --ceiling of tp4-d
 for the BF16 head (M12) the Plan derives the pinned TP4_DSPARK_RESERVE_BYTES exactly; for the
 FP8 head (H8) the drafter is larger by at most the FP8 copy of the head quarter and its ceiling
 is its own derived reserve (the TP4 profile's pinned term understates it by that copy; the serve's
-Rule H floor after activation is enforced -- README "Known gaps").
+Rule H floor after activation is enforced -- OPERATIONS.md "Known gaps").
 """
 import dataclasses
 import hashlib

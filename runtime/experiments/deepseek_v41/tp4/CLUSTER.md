@@ -24,7 +24,7 @@ python3 $T/mirage_cluster.py build-packages cluster.json --dry-run  # checkpoint
 ```
 
 `render` writes one launch conf for the whole deployment, `DIR/tp4.conf` (both stages of a pipeline);
-`tp4.sh DIR/tp4.conf preflight|prepare|create|start|...` as in README "Commands", and the ops scripts take it as
+`tp4.sh DIR/tp4.conf preflight|prepare|create|start|...` as in OPERATIONS.md "Commands", and the ops scripts take it as
 `CONF=DIR/tp4.conf`. Start a new cluster from `ops/cluster.example.json` (four Sparks on a
 ring, generic names). The gate probes take their endpoint from `MIRAGE_TP4_RELEASE` and
 `MIRAGE_TP4_SERVER_ADDR`; `ops/gate.sh` sets them and leaves `GATES_DIR/endpoint.env` for manual runs
@@ -198,7 +198,7 @@ Derived (never written by hand):
 - **Session star.** For follower r, `LEADER_ADDR[r]`/`FOLLOWER_ADDR[r]` are rank 0's and rank r's addresses on
   the cable between them. A follower with no cable to rank 0 needs `network.relays` naming a machine cabled to
   both; the pair is then rank 0's address toward the relay and the follower's address toward the relay. The
-  **routes and forwarding** that make this pair reachable are the operator's (README "Host prerequisites" 3).
+  **routes and forwarding** that make this pair reachable are the operator's (OPERATIONS.md "Host prerequisites" 3).
 - **NCCL_IB_SUBNET_PREFIX_LEN** from the ring ports' prefix length (all ports must share one).
 - **Serve copy** (`SERVE_COPY`, used by `redeploy.sh release`): `network.serve_copy`, or breadth-first from the
   build machine over the cables, machine order breaking ties. Each hop: the source serves the release dir over
