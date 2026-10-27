@@ -531,10 +531,22 @@ def step_nccl(layout: Layout, args) -> dict:
 
 # ---- serve -------------------------------------------------------------------------------------------
 def export_source(layout: Layout) -> dict:
-    """The build tree's src/: `git archive` of this checkout's HEAD (uncommitted changes are not built)."""
+    """The build tree's src/: `git archive` of this checkout's HEAD (uncommitted changes are not built).
+
+    Re-exported whenever HEAD's tree differs from the exported one (src/.bootstrap-tree), so a rerun after a
+    pull builds the new sources. Every exported file is stamped with the export time: `git archive` writes the
+    commit time, which can be older than the previous build's objects (an older commit built after a newer
+    one), and the incremental build must never skip a changed file.
+    """
     src = layout.tree / "src"
-    if src.is_dir():
-        return {"exported": False, "path": str(src)}
+    if src.is_dir() and Path(REPO).resolve() == src.resolve():
+        # Called through BUILD_TREE/build.sh: redeploy.sh build synced src/ (its .synced-head) and builds it.
+        return {"exported": False, "path": str(src), "synced_by": "redeploy.sh build"}
+    marker = src / ".bootstrap-tree"
+    tree = run(["git", "-C", str(REPO), "rev-parse", "HEAD^{tree}"], timeout=30, capture=True)
+    tree = tree.stdout.strip() if tree else "HEAD^{tree}"
+    if src.is_dir() and marker.is_file() and marker.read_text().strip() == tree:
+        return {"exported": False, "path": str(src), "tree": tree}
     commit = run(["git", "-C", str(REPO), "rev-parse", "HEAD"], timeout=30, capture=True)
     commit = commit.stdout.strip() if commit else "HEAD"
     archive = layout.tree / f"source-{commit[:12]}.tar"
@@ -545,10 +557,18 @@ def export_source(layout: Layout) -> dict:
     shutil.rmtree(pending, ignore_errors=True)
     pending.mkdir()
     run(["tar", "-xf", str(archive), "-C", str(pending)], timeout=600)
+    now = time.time()
+    for path in pending.rglob("*"):
+        if not path.is_symlink():
+            os.utime(path, (now, now))
+    (pending / ".bootstrap-tree").write_text(tree + "\n")
+    if src.is_dir():
+        shutil.rmtree(src)
     os.replace(pending, src)
     dirty = run(["git", "-C", str(REPO), "status", "--porcelain", "--untracked-files=no"], timeout=60,
                 capture=True).stdout.strip() != ""
-    return {"exported": True, "commit": commit, "archive": describe(archive), "checkout_had_uncommitted_changes": dirty}
+    return {"exported": True, "commit": commit, "tree": tree, "archive": describe(archive),
+            "checkout_had_uncommitted_changes": dirty}
 
 
 def verbs_mounts(root: str = "/") -> list[tuple[str, str, str]]:
