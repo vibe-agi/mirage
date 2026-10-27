@@ -1,0 +1,53 @@
+{
+  "schema": "mirage.tp4.bootstrap-pins.v1",
+  "note": "Public inputs of the TP4 toolchain that toolchain_authority/index.json does not cover, plus the digests of today's production artifacts (references: compared and reported, not required, for compiled outputs).",
+  "cutlass": {
+    "commit": "0b55a2f691d69981583568fd9eb69687b1f0de8a",
+    "archive": {
+      "url": "https://github.com/NVIDIA/cutlass/archive/0b55a2f691d69981583568fd9eb69687b1f0de8a.tar.gz",
+      "sha256": "9e205e91f7faa0add2e68dad52dbc9932a6520fb01b033c7971d5b0267983d72",
+      "bytes": 43737323
+    },
+    "identity": "toolchain_authority/cutlass-public-full-inventory.json (7934 files); the archive digest is advisory (GitHub archives are not guaranteed byte-stable)"
+  },
+  "nccl": {
+    "version": "2.30.7",
+    "commit": "73cf112295c33aee2b895f329f592f2a9b4b0f97",
+    "archive": {
+      "url": "https://github.com/NVIDIA/nccl/archive/73cf112295c33aee2b895f329f592f2a9b4b0f97.tar.gz",
+      "sha256": "230dbb3f4eae4eaa020fc9942586833ea5d20efbcc78c4cdb0404f607ec3c0af",
+      "bytes": 3590641,
+      "root": "nccl-73cf112295c33aee2b895f329f592f2a9b4b0f97"
+    },
+    "patch": {
+      "url": "https://raw.githubusercontent.com/FujitsuPolycom/sparkring/9932204d25ab857ec4a5a7c437f4dc0f5bddee2e/spark_transport/nccl/nccl-2.30.7-dual-pci-domain.patch",
+      "sha256": "8e2b8715d62d2b07a74caca3778da0eff2e7b54caf8a184bb728f179a5d1eba4",
+      "git_blob": "f4853e84334eaa3f980dce69a12660d8f1774d7c",
+      "bytes": 31610
+    },
+    "patched_tree": {
+      "digest": "736ef6f280c24aafa0b3c3c15c4daa0675a307964518294a35d66d7513014f37",
+      "files": 1090,
+      "algorithm": "sha256 over the `sha256sum` lines ('<hex>  ./<path>\\n') of every regular file, paths sorted bytewise, build/ excluded"
+    },
+    "nvcc_gencode": "-gencode=arch=compute_121,code=sm_121"
+  },
+  "reference": {
+    "recorded": "2026-10-27, four-Spark TP4 production (read-only host inspection)",
+    "image_id": "sha256:c5cfdf9f11e46ee840f309e0642c8726e045edf77671bea3d6f7c25c012b34fe",
+    "dpkg_inventory_sha256": "2572fd68069afc21b1a62b10a8229ce7c65d19f1432b918b5886a80b1bef426e",
+    "toolchain_json_sha256": "42f5eeb07079a6c3ecc6f6fe5a5393252356e4e4ec9c95af67f1056373b03041",
+    "nccl_lib_sha256": "4950b7609feb1d9c57247559c1b585fd0b75036e4bd364d97e05e3e962f5a24e",
+    "nccl_lib_bytes": 61419904,
+    "serve_sha256": "cae30434e68a2a767b30b331197d46f898aedb958d68415322f9a1968f4620c1",
+    "frontend_sha256": "75ef57125a828a1d572c538f17390bb8580d091a818cb8cfe3c1e81a1a6d9fcf",
+    "frontend_note": "built from c5867c1 in rust:1.90-slim-bookworm with apt g++ (not the pinned Rust 1.93.1 recipe used here), so a bootstrap frontend differs by construction",
+    "frontend_runtime": {
+      "ld-linux-aarch64.so.1": "390027e5f45f236bd1838bc54bf464c5ff01d260ab9f8b415ea8276641bce505",
+      "libc.so.6": "0f1905dc27dbc6715875c70527bc8da846a10084c9c483e9d8ff76dce8d69d0e",
+      "libgcc_s.so.1": "f2d3ad2bf0b61f6bc944cc37d7b6ab7f88d2582b41ff989ca164803f56cc5f20",
+      "libm.so.6": "5e0391562de36de323fb9cb0f2c1b6bd6d034c840b1dac018499f5fe4ded1b4a",
+      "libstdc++.so.6": "6e3112d35cfc86db7ee85b27e1746f67408e2837ff8628b46386c3eabd5682a4"
+    }
+  }
+}
