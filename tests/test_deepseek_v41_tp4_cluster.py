@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
@@ -98,13 +99,13 @@ def test_placement_hosts_four_virtual_ranks_per_stage():
 def test_ours_renders_production_conf_byte_for_byte():
     cluster = mc.load(OURS)
     assert cluster["topology"] == (4, 1)
-    assert mc.render_conf(cluster, 0) == PRODUCTION.read_text()
+    assert mc.render_conf(cluster) == PRODUCTION.read_text()
 
 
 def test_ours_keeps_every_setting_of_the_hand_written_production_conf(tmp_path):
     names = conf_names(BEFORE_CONF)
     assert len(names) == 23
-    rendered = tmp_path / "stage0.conf"
+    rendered = tmp_path / "tp4.conf"
     mc.render(mc.load(OURS), tmp_path)
     before, after = mc.conf_values(BEFORE_CONF, names), mc.conf_values(rendered, names)
     assert {n: after[n] for n in names} == before
@@ -118,7 +119,7 @@ def test_ours_ops_settings_equal_the_former_script_literals():
     c = mc.conf_values(PRODUCTION, ["SSH_USER", "BUILD_HOST", "BUILD_TREE", "GPU_LOCK", "GATES_DIR", "SNAPSHOT_DIR",
                                     "PERSIST_DIR", "TARGET_STAGES", "TARGET_WORK_DIR", "SERVE_COPY",
                                     "NCCL_SOCKET_IFNAME", "NCCL_IB_HCA", "NCCL_IB_SUBNET_PREFIX_LEN",
-                                    "PIPELINE_STAGES"])
+                                    "PIPELINE_STAGES", "BOOTSTRAP_WORK", "CHECKPOINT"])
     assert c == {
         "SSH_USER": "null", "BUILD_HOST": "spark-bc70", "BUILD_TREE": "/home/null/tp4-agents/main",
         "GPU_LOCK": "/home/null/tp4-agents/gpu.lock", "GATES_DIR": "/home/null/tp4-gates",
@@ -128,7 +129,8 @@ def test_ours_ops_settings_equal_the_former_script_literals():
         "SERVE_COPY": ["spark-bc70 10.10.23.31 spark-33bb", "spark-bc70 10.10.34.31 spark-c4e4",
                        "spark-c4e4 10.10.14.41 spark-2a59"],
         "NCCL_SOCKET_IFNAME": "wlP9s9", "NCCL_IB_HCA": "=rocep1s0f0,rocep1s0f1,roceP2p1s0f0,roceP2p1s0f1",
-        "NCCL_IB_SUBNET_PREFIX_LEN": "24", "PIPELINE_STAGES": "1"}
+        "NCCL_IB_SUBNET_PREFIX_LEN": "24", "PIPELINE_STAGES": "1", "BOOTSTRAP_WORK": "/home/null",
+        "CHECKPOINT": "/home/null/models/DeepSeek-V4.1-Flash-1017"}
 
 
 def test_ring_env_renders_back_to_the_pre_template_file():
@@ -161,33 +163,84 @@ def test_minimal_cluster_takes_paths_under_work_root():
     st = cluster["stages"][0]
     assert st["paths"]["release_dir"] == "/srv/mirage/release/demo"
     assert st["paths"]["stages"][3] == "/srv/mirage/stages/demo/rank3"
-    assert st["paths"]["tokenizer"] == "/data/DeepSeek-V4.1-Flash-1017/tokenizer.json"
+    assert st["paths"]["tokenizer"] == "/srv/mirage/release/demo/tokenizer.json"  # deploy copies it from the checkpoint
+    assert st["paths"]["frontend_runtime_dir"] == "/srv/mirage/release/demo/frontend-runtime"
     assert st["leader_addr"] == ["-", "10.0.1.1", "10.0.2.1", "10.0.3.1"]
     assert st["follower_addr"] == ["-", "10.0.1.2", "10.0.2.2", "10.0.3.2"]
-    conf = mc.render_conf(cluster, 0)
+    conf = mc.render_conf(cluster)
     assert "spark" not in conf and "/home/null" not in conf
     assert "SERVE_COPY=('node0 10.0.1.1 node1' 'node0 10.0.2.1 node2' 'node0 10.0.3.1 node3')" in conf
     assert "CURRENT_CONTAINERS=()" in conf
 
 
-def test_eight_machines_render_two_pipeline_stage_groups(tmp_path):
-    cluster = mc.validate(star(8))
+def eight(colocated: bool) -> dict:
+    """8 machines: stage 1 on four more hosts (lanes over stage_link addresses) or, colocated, on the same four
+    hosts under other machine names (8 processes on 4 Sparks, as tests/test_deepseek_v41_tp4_packages builds it)."""
+    if not colocated:
+        doc = star(8)
+        for i, m in enumerate(doc["machines"]):
+            m["stage_link"] = "10.50.0.%d" % (i + 1)
+        return doc
+    doc = star(4)
+    extra = copy.deepcopy(doc["machines"])
+    for m in extra:
+        m["name"] = m["host"] + "-s1"
+        for p in m["ports"]:
+            p["peer"] += "-s1"
+    doc["machines"] += extra
+    return doc
+
+
+def test_eight_machines_render_one_pipeline_conf(tmp_path):
+    cluster = mc.validate(eight(colocated=False))
     written = mc.render(cluster, tmp_path)
-    assert [p.name for p in written] == ["topology.json", "stage0.conf", "stage1.conf"]
-    s0 = mc.conf_values(tmp_path / "stage0.conf", ["GENERATION", "HOSTS", "PORT", "PIPELINE_STAGES", "PIPELINE_STAGE",
-                                                  "UNIT", "RELEASE_DIR"])
-    s1 = mc.conf_values(tmp_path / "stage1.conf", ["GENERATION", "HOSTS", "PORT", "PIPELINE_STAGE", "UNIT"])
-    assert s0 == {"GENERATION": "demo-s0", "HOSTS": ["node0", "node1", "node2", "node3"], "PORT": "20000",
-                  "PIPELINE_STAGES": "2", "PIPELINE_STAGE": "0", "UNIT": "mirage-demo-s0.service",
-                  "RELEASE_DIR": "/srv/mirage/release/demo-s0"}
-    assert s1 == {"GENERATION": "demo-s1", "HOSTS": ["node4", "node5", "node6", "node7"], "PORT": "20002",
-                  "PIPELINE_STAGE": "1", "UNIT": "mirage-demo-s1.service"}
+    assert [p.name for p in written] == ["topology.json", "tp4.conf"]
+    c = mc.conf_values(tmp_path / "tp4.conf", ["GENERATION", "HOSTS", "PORT", "PIPELINE_STAGES", "UNIT", "RELEASE_DIR",
+                                               "STAGES", "LANE_PORT", "LANE_ADDR", "RESIDENT_STATES", "EXTRA_RANK_ENV"])
+    assert c == {"GENERATION": "demo", "HOSTS": ["node%d" % i for i in range(8)], "PORT": "20000",
+                 "PIPELINE_STAGES": "2", "UNIT": "mirage-demo.service", "RELEASE_DIR": "/srv/mirage/release/demo",
+                 "STAGES": ["/srv/mirage/stages/demo-s%d/rank%d" % (s_, r) for s_ in (0, 1) for r in range(4)],
+                 "LANE_PORT": "20020", "LANE_ADDR": ["10.50.0.%d" % (i + 1) for i in range(8)], "RESIDENT_STATES": "3",
+                 "EXTRA_RANK_ENV": list(mc.PIPELINE_OFF)}
     topo = json.loads((tmp_path / "topology.json").read_text())
-    assert (topo["hosts_per_stage"], topo["stages"], topo["launchable_by_tp4_sh"]) == (4, 2, False)
-    # tp4.sh refuses a pipeline stage before any host command (plan A2)
-    r = subprocess.run(["bash", str(TP4 / "tp4.sh"), str(tmp_path / "stage1.conf"), "status"], capture_output=True,
-                       text=True, env=dict(os.environ, PATH="/nonexistent-ssh:" + os.environ["PATH"]))
-    assert r.returncode == 2 and "plan A2" in r.stderr
+    assert (topo["hosts_per_stage"], topo["stages"], topo["launchable_by_tp4_sh"]) == (4, 2, True)
+    assert [s_["target"] for s_ in topo["pipeline"]] == ["target-s0.json", "target-s1.json"]
+    assert topo["pipeline"][1]["ranks"][2]["container"] == "mirage-demo-s1-r2"
+
+
+def test_eight_processes_on_four_hosts_use_loopback_lanes_and_one_bank(tmp_path):
+    doc = eight(colocated=True)
+    doc["serve"] = {"extra_rank_env": ["MIRAGE_V41_SPECULATE=1", "MIRAGE_V41_DSPARK=1",
+                                       "MIRAGE_V41_DSPARK_ACTIVATION={work_root}/d/rank{rank}/a.json",
+                                       "MIRAGE_V41_RDMA_GATHER=1", "MIRAGE_V41_COLSPLIT4_SHARED_SPLIT=256,128,160,0,0,0,0"]}
+    conf = mc.render_conf(mc.validate(doc))
+    (tmp_path / "tp4.conf").write_text(conf)
+    c = mc.conf_values(tmp_path / "tp4.conf", ["HOSTS", "LANE_ADDR", "RESIDENT_STATES", "EXTRA_RANK_ENV",
+                                               "LEADER_ADDR", "FOLLOWER_ADDR"])
+    assert c["HOSTS"] == ["node0", "node1", "node2", "node3"] * 2
+    assert c["LANE_ADDR"] == ["127.0.0.1"] * 8 and c["RESIDENT_STATES"] == "1"
+    assert c["LEADER_ADDR"][4:] == c["LEADER_ADDR"][:4] and c["FOLLOWER_ADDR"][4:] == c["FOLLOWER_ADDR"][:4]
+    assert c["EXTRA_RANK_ENV"] == ["MIRAGE_V41_COLSPLIT4_SHARED_SPLIT=256,128,160,0,0,0,0"] + list(mc.PIPELINE_OFF)
+    assert "dropped from serve.extra_rank_env: MIRAGE_V41_SPECULATE=1 MIRAGE_V41_DSPARK=1" in conf
+
+
+def test_pipeline_lane_rules():
+    doc = eight(colocated=False)
+    del doc["machines"][5]["stage_link"]
+    assert "machines[5].stage_link: required: rank 1 of stage 1 (node5) and its stage partner node1" in errors(doc)
+    doc = eight(colocated=False)
+    del doc["machines"][0]["stage_link"], doc["machines"][4]["stage_link"]  # node0 and node4 are cabled
+    lanes = mc.validate(doc)["lanes"]
+    assert (lanes["addr"][0][0], lanes["addr"][1][0]) == ("10.99.1.1", "10.99.1.2")
+    doc = eight(colocated=False)
+    doc["machines"][0]["stage_link"] = "10.50.0"
+    assert "machines[0].stage_link: '10.50.0' is not an IPv4 address" in errors(doc)
+    doc = eight(colocated=True)
+    doc["machines"][5]["stage_link"] = "10.50.0.6"
+    assert "machines[5].stage_link: unused" in errors(doc)
+    doc = eight(colocated=True)  # half co-located: banks would differ across a lane
+    doc["machines"][7]["host"] = "node9"
+    assert "either every stage-1 rank on its stage-0 rank's host" in errors(doc)
 
 
 @pytest.mark.parametrize("machines", [1, 2])
@@ -332,7 +385,7 @@ def test_status_is_read_only(tmp_path):
     r = run_cli(["status", str(OURS)], f["env"])
     assert r.returncode == 0, r.stderr
     for _, command in (line.split("\t") for line in f["log"].read_text().splitlines()):
-        assert re.match(r"^(docker ps -a --filter label=mirage\.tp4=tp4-20261022-v1|systemctl --user is-active)",
+        assert re.match(r"^(docker ps -a --filter 'name=\^mirage-tp4-20261022-v1-r[0-3]\$'|systemctl --user is-active)",
                         command), command
 
 
@@ -379,10 +432,10 @@ def test_example_cluster_validates_and_names_nothing_of_ours(tmp_path):
     cluster = mc.load(example)
     assert cluster["topology"] == (4, 1)
     mc.render(cluster, tmp_path)
-    c = mc.conf_values(tmp_path / "stage0.conf", ["LEADER_ADDR", "FOLLOWER_ADDR", "HOSTS"])
+    c = mc.conf_values(tmp_path / "tp4.conf", ["LEADER_ADDR", "FOLLOWER_ADDR", "HOSTS"])
     assert c["FOLLOWER_ADDR"][2] == "192.168.23.3"  # rank 2 relayed through rank 1
     ours_ = re.compile(r"spark-[0-9a-f]{4}|/home/null|\bnull\b|100\.64\.|10\.10\.|18971\.|wlP9s9")
-    for text in [example.read_text(), (tmp_path / "stage0.conf").read_text()]:
+    for text in [example.read_text(), (tmp_path / "tp4.conf").read_text()]:
         assert not ours_.search(text), ours_.search(text)
 
 
@@ -415,3 +468,165 @@ def test_probes_take_the_endpoint_from_the_environment(tmp_path):
     env.pop("MIRAGE_TP4_RELEASE")
     r = subprocess.run(["python3", "-c", code], capture_output=True, text=True, env=env)
     assert r.returncode != 0 and "MIRAGE_TP4_RELEASE" in r.stderr
+
+
+# ---- deploy / gate (DRY_RUN, fake ssh) --------------------------------------------------------------------------
+DEPLOY_SSH = r'''#!/bin/bash
+while [ "${1:-}" = -o ] || [ "${1:-}" = -n ]; do [ "$1" = -o ] && shift; shift; done
+host=${1#*@}; shift
+command="$*"
+printf '%s\t%s\n' "$host" "$command" >> "$FAKE_SSH_LOG"
+case "$command" in
+  *"docker ps -a --filter label="*) ;;
+  *peer.key*"echo none"*) echo none ;;
+  *"find "*mirage_deepseek_v41_serve*) echo /build/out/native/bin/mirage_deepseek_v41_serve ;;
+  *sha256sum*) echo "4444444444444444444444444444444444444444444444444444444444444444  f" ;;
+  *operator-nonce*) echo 1111111111111111111111111111111111111111111111111111111111111111 ;;
+  *"/deployment"*) echo 2222222222222222222222222222222222222222222222222222222222222222 ;;
+  *mounts.json*) echo "type=bind,src=/packs/$host/experts.pack,dst=/stages/$host/model/experts/rank/experts.pack,readonly" ;;
+  "docker ps"*) ;;
+  *) echo "unexpected query: $command" >&2; exit 9 ;;
+esac
+'''
+
+
+def deploy_env(tmp_path: Path) -> dict:
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    (bin_ / "ssh").write_text(DEPLOY_SSH)
+    (bin_ / "ssh").chmod(0o755)
+    return dict(os.environ, PATH="%s:%s" % (bin_, os.environ["PATH"]), FAKE_SSH_LOG=str(tmp_path / "ssh.log"))
+
+
+def run_deploy(tmp_path: Path, doc: dict):
+    (tmp_path / "cluster.json").write_text(json.dumps(doc))
+    env = deploy_env(tmp_path)
+    r = subprocess.run(["python3", str(TP4 / "mirage_cluster.py"), "deploy", str(tmp_path / "cluster.json"), "--out",
+                        str(tmp_path / "r"), "--dry-run"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                       env=env)  # one stream: the order of the printed steps is checked
+    log = tmp_path / "ssh.log"
+    queries = [line.split("\t", 1)[-1] for line in log.read_text().splitlines()] if log.exists() else []
+    return r, queries
+
+
+STATE_CHANGE = re.compile(r"docker (create|start|stop|rm|run)|mkdir|cat >|cp |mv |systemd-run|systemctl --user (start|stop)")
+
+
+def test_deploy_dry_run_eight_processes_on_four_sparks(tmp_path):
+    r, queries = run_deploy(tmp_path, eight(colocated=True))
+    assert r.returncode == 0, r.stdout[-4000:]
+    out = r.stdout
+    assert not [q for q in queries if STATE_CHANGE.search(q)], "a state change ran under DRY_RUN"
+    steps = [
+        "ssh op@node0 mkdir -p /srv/mirage/release/demo",
+        "umask 077 && cat > /srv/mirage/release/demo/peer.key",
+        "cat > /srv/mirage/release/demo/seccomp.json",
+        "cp /srv/mirage/frontend/mirage-model-server /srv/mirage/release/demo/mirage-model-server",
+        "cp -a /srv/mirage/frontend-runtime /srv/mirage/release/demo/frontend-runtime.new",
+        "cp /data/DeepSeek-V4.1-Flash-1017/tokenizer.json /srv/mirage/release/demo/tokenizer.json",
+        "cp /build/out/native/bin/mirage_deepseek_v41_serve /srv/mirage/release/demo/serve.new",
+        "http://10.0.1.1:47811/serve.new", "http://10.0.1.1:47811/tokenizer.json",
+        "mv /srv/mirage/release/demo/serve.new /srv/mirage/release/demo/serve",
+        "--stage /srv/mirage/target-stages/s0/rank3 --serve /srv/mirage/release/demo/serve "
+        "--output /srv/mirage/target/target-s0.json",
+        "--stage /srv/mirage/target-stages/s1/rank0", "cat > /srv/mirage/release/demo/target-s1.json",
+        "--name=mirage-demo-s1-r3", "--name=mirage-demo-s0-r0",
+        "docker start mirage-demo-s1-r0", "wait until mirage-demo-s1-r3", "docker start mirage-demo-s0-r1",
+        "systemd-run --user --unit=mirage-demo.service", "wait for http://0.0.0.0:8080/healthz on node0",
+        "deployed demo (2 stage(s))"]
+    at = 0
+    for step in steps:
+        found = out.find(step, at)
+        assert found >= 0, "missing or out of order: %s" % step
+        at = found
+    assert out.count("docker create") == 8 and "--restart=unless-stopped" not in out
+    assert "--stage-link up 127.0.0.1 127.0.0.1 20020" in out and "--stage-link down 127.0.0.1 127.0.0.1 20020" in out
+
+
+def test_deploy_dry_run_one_group(tmp_path):
+    r, queries = run_deploy(tmp_path, star(4))
+    assert r.returncode == 0, r.stdout[-4000:]
+    out = r.stdout
+    assert out.count("docker create") == 4 and "--name=mirage-demo-r0" in out and "--stage-link" not in out
+    assert "--output /srv/mirage/target/target.json" in out and "cat > /srv/mirage/release/demo/target.json" in out
+    assert all("ssh op@node%d docker update --restart=unless-stopped mirage-demo-r%d" % (r, r) in out for r in (1, 2, 3))
+    assert "tp4.sh %s/r/tp4.conf preflight" % tmp_path in out
+    assert not [q for q in queries if STATE_CHANGE.search(q)]
+
+
+@pytest.mark.parametrize("machines", [1, 2])
+def test_deploy_refuses_virtual_rank_topologies_with_the_reason(machines, tmp_path):
+    doc = star(4)
+    doc["machines"] = doc["machines"][:machines]
+    for m in doc["machines"]:
+        m["ports"] = []
+    if machines == 2:
+        doc["machines"][0]["ports"] = [{"iface": "eth1", "address": "10.1.0.1/24", "peer": "node1"}]
+        doc["machines"][1]["ports"] = [{"iface": "eth0", "address": "10.1.0.2/24", "peer": "node0"}]
+    r, queries = run_deploy(tmp_path, doc)
+    assert r.returncode == 2 and "plan A3" in r.stdout and "A4" in r.stdout and queries == []
+
+
+def test_deploy_refuses_an_existing_generation(tmp_path):
+    env = deploy_env(tmp_path)
+    (tmp_path / "bin" / "ssh").write_text(DEPLOY_SSH.replace('*"docker ps -a --filter label="*) ;;',
+                                                            '*"docker ps -a --filter label="*) echo mirage-demo-r0 ;;'))
+    (tmp_path / "cluster.json").write_text(json.dumps(star(4)))
+    r = run_cli(["deploy", str(tmp_path / "cluster.json"), "--out", str(tmp_path / "r"), "--dry-run"], env)
+    assert r.returncode == 1 and "already deployed" in r.stderr
+
+
+def test_listening_wait_reads_only_this_run(tmp_path):
+    """LISTENING_SH (tp4.sh start, pipeline autostart): `docker logs --since <StartedAt>`, locally or through ssh."""
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    (bin_ / "docker").write_text("#!/bin/bash\ncase \"$1\" in inspect) echo 2026-10-27T10:00:00Z ;;\n"
+                                 "logs) [ \"$2\" = --since ] && [ \"$3\" = 2026-10-27T10:00:00Z ] && "
+                                 "echo 'V4.1 stage 1/2 rank 0 layers [20,40) banks=1: listening for 127.0.0.1:20020' ;;\n"
+                                 "esac\n")
+    (bin_ / "ssh").write_text("#!/bin/bash\nwhile [ \"${1:-}\" = -o ] || [ \"${1:-}\" = -n ]; do "
+                              "[ \"$1\" = -o ] && shift; shift; done\nshift\nbash -c \"$*\"\n")
+    for f in ("docker", "ssh"):
+        (bin_ / f).chmod(0o755)
+    script = mc.LISTENING_SH + "wait_listening 'ssh -n -o BatchMode=yes op@node1' mirage-demo-s1-r1\nwait_listening '' x\n"
+    r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60,
+                       env=dict(os.environ, PATH="%s:%s" % (bin_, os.environ["PATH"])))
+    assert r.returncode == 0 and r.stdout.count("listening") == 2, r.stdout + r.stderr
+
+
+def test_gate_selects_the_public_suite_without_private_references():
+    gate = (TP4 / "ops/gate.sh").read_text()
+    assert "GATE_SUITE:-auto" in gate and "test -f $G/ref/SHA256SUMS" in gate
+    assert "public_suite.py record --url http://$SERVER_ADDR --key-file" in gate
+    assert "PUBLIC_REFERENCE=reference/public-official-1017.json" in gate
+    r = run_cli(["gate", "--help"], os.environ)
+    assert r.returncode == 0 and "--public" in r.stdout
+
+
+def test_seccomp_is_the_nvfp4_policy():
+    import hashlib
+    assert hashlib.sha256(mc.seccomp_bytes()).hexdigest() == \
+        "bccf73beb66bc47c448d500f72c4df0fb52ad925487fda614609aebcdf82845d"
+
+
+def test_deploy_dry_run_eight_machines_lanes_over_stage_link(tmp_path):
+    r, queries = run_deploy(tmp_path, eight(colocated=False))
+    assert r.returncode == 0, r.stdout[-4000:]
+    assert "--stage-link down 10.50.0.2 10.50.0.6 20020" in r.stdout  # stage 0 rank 1 -> stage 1 rank 1
+    assert "--stage-link up 10.50.0.6 10.50.0.2 20020" in r.stdout
+    assert "MIRAGE_SESSION_RESIDENT_STATES=3" in r.stdout
+    assert not [q for q in queries if STATE_CHANGE.search(q)]
+
+
+def test_pipeline_persistence_starts_stage_one_first(tmp_path):
+    files = mc.render_persist(mc.validate(eight(colocated=True)))
+    script = files["tp4-autostart.sh"]
+    (tmp_path / "a.sh").write_text(script)
+    subprocess.run(["bash", "-n", str(tmp_path / "a.sh")], check=True)
+    order = [m.group(0) for m in re.finditer(r"docker start mirage-demo-s[01]-r[0-3]|wait_listening '[^']*' "
+                                             r"mirage-demo-s1-r[0-3]|exec /usr/bin/python3", script)]
+    assert [o.split()[-1] if not o.startswith("exec") else "frontend" for o in order] == \
+        ["mirage-demo-s1-r%d" % r for r in range(4)] * 2 + ["mirage-demo-s0-r3", "mirage-demo-s0-r2",
+                                                             "mirage-demo-s0-r1", "frontend"]
+    assert "ssh -n -o BatchMode=yes op@node1 'docker start mirage-demo-s1-r1'" in script
+    assert script.count("drop_caches") == 4 and "mirage-demo.service" in files
