@@ -519,14 +519,19 @@ void pipeline_agreement_success_and_legacy_idle() {
 }
 
 void production_endpoint_rejection() {
+  // Production endpoints are an RFC1918 interconnect, or (A3: TP ranks sharing a host) a pair of distinct
+  // 127.0.0.0/8 addresses; a public address or a loopback/RFC1918 mix is refused before any connect.
   std::atomic_bool cancelled{false};
-  bool rejected = false;
-  try {
-    wire::PeerConnection peer(false, {"127.0.0.1", "127.0.0.2", 12345}, Clock::now() + 1s, cancelled);
-  } catch (const std::runtime_error& error) {
-    rejected = std::string(error.what()).find("RFC1918") != std::string::npos;
-  }
-  assert(rejected);
+  const auto refused = [&](const char* local, const char* peer, const char* reason) {
+    try {
+      wire::PeerConnection connection(false, {local, peer, 12345}, Clock::now() + 1s, cancelled);
+    } catch (const std::runtime_error& error) {
+      return reason == nullptr || std::string(error.what()).find(reason) != std::string::npos;
+    }
+    return false;
+  };
+  assert(refused("8.8.8.8", "1.1.1.1", "RFC1918"));
+  assert(refused("10.10.12.11", "127.0.0.2", nullptr));
 }
 
 void loopback_abort() {
