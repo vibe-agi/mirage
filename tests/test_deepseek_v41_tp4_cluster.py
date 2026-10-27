@@ -575,9 +575,9 @@ def test_deploy_dry_run_eight_processes_on_four_sparks(tmp_path):
         "cp /build/out/native/bin/mirage_deepseek_v41_serve /srv/mirage/release/demo/serve.new",
         "http://10.0.1.1:47811/serve.new", "http://10.0.1.1:47811/tokenizer.json",
         "mv /srv/mirage/release/demo/serve.new /srv/mirage/release/demo/serve",
-        "--stage /srv/mirage/target-stages/s0/rank3 --serve /srv/mirage/release/demo/serve "
-        "--output /srv/mirage/target/target-s0.json",
-        "--stage /srv/mirage/target-stages/s1/rank0", "cat > /srv/mirage/release/demo/target-s1.json",
+        "--stage /srv/mirage/target-stages/demo/s0/rank3 --serve /srv/mirage/release/demo/serve "
+        "--output /srv/mirage/target/demo/target-s0.json",
+        "--stage /srv/mirage/target-stages/demo/s1/rank0", "cat > /srv/mirage/release/demo/target-s1.json",
         "--name=mirage-demo-s1-r3", "--name=mirage-demo-s0-r0",
         "docker start mirage-demo-s1-r0", "wait until mirage-demo-s1-r3", "docker start mirage-demo-s0-r1",
         "systemd-run --user --unit=mirage-demo.service", "wait for http://0.0.0.0:8080/healthz on node0",
@@ -597,7 +597,7 @@ def test_deploy_dry_run_one_group(tmp_path):
     assert r.returncode == 0, r.stdout[-4000:]
     out = r.stdout
     assert out.count("docker create") == 4 and "--name=mirage-demo-r0" in out and "--stage-link" not in out
-    assert "--output /srv/mirage/target/target.json" in out and "cat > /srv/mirage/release/demo/target.json" in out
+    assert "--output /srv/mirage/target/demo/target.json" in out and "cat > /srv/mirage/release/demo/target.json" in out
     assert all("ssh op@node%d docker update --restart=unless-stopped mirage-demo-r%d" % (r, r) in out for r in (1, 2, 3))
     assert "tp4.sh %s/r/tp4.conf preflight" % tmp_path in out
     assert not [q for q in queries if STATE_CHANGE.search(q)]

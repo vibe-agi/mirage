@@ -164,8 +164,8 @@ Rank r of stage s runs on `machines[s*m + r*m//4]`.
   "gpu_lock":       "{work_root}/gpu.lock",
   "gates_dir":      "{work_root}/gates",              // on rank 0: probes + ref/ (replay references)
   "persist_dir":    "{work_root}/persist",            // on rank 0: tp4.conf in use, tp4-autostart.sh
-  "target_stages":  "{work_root}/target-stages",      // on the build machine: rank{r} stage documents
-  "target_work_dir":"{work_root}/target",             // on the build machine: target.json is written here
+  "target_stages":  "{work_root}/target-stages/{generation}",  // on the build machine: rank{r} stage documents
+  "target_work_dir":"{work_root}/target/{generation}",        // on the build machine: target.json is written here
   "nccl_lib_dir":   "{work_root}/nccl/lib",           // patched libnccl.so.2.30.7
   "frontend_runtime_dir": "{release_dir}/frontend-runtime",  // deploy copies bootstrap's into the release
   "tokenizer":      "{release_dir}/tokenizer.json",     // deploy copies the checkpoint's from the build machine
