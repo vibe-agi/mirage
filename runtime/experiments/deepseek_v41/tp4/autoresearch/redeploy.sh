@@ -134,6 +134,7 @@ CLUSTER_KEYS="PIPELINE_STAGES PIPELINE_STAGE SSH_USER NCCL_SOCKET_IFNAME NCCL_IB
   BUILD_TREE GPU_LOCK GATES_DIR SNAPSHOT_DIR PERSIST_DIR TARGET_STAGES TARGET_WORK_DIR SERVE_COPY"
 complete_conf() {
   local conf=$1 key added=""
+  [ -z "$(tail -c 1 "$conf")" ] || printf '\n' >> "$conf"  # a last line without newline
   for key in $CLUSTER_KEYS; do
     bash -c 'source "$1" >/dev/null 2>&1; declare -p "$2" >/dev/null 2>&1' _ "$conf" "$key" && continue
     grep -E "^$key=" "$CLUSTER_CONF" >> "$conf" || { echo "redeploy: $key missing from $CLUSTER_CONF" >&2; exit 1; }

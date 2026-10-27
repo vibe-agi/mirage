@@ -31,6 +31,9 @@ fails=()
 gate() { local name=$1 ok=$2 detail=$3; echo "$name: $([ "$ok" = 1 ] && echo PASS || echo FAIL) $detail"; [ "$ok" = 1 ] || fails+=("$name"); }
 
 tar cf - -C "$TP4/gates" . | command ssh -o BatchMode=yes "$H0" "mkdir -p $G && tar xf - -C $G"
+# For manual probe runs on rank 0's host: `cd GATES_DIR && . ./endpoint.env && python3 joint_identity_probe.py`.
+printf 'export MIRAGE_TP4_RELEASE=%q MIRAGE_TP4_SERVER_ADDR=%q MIRAGE_TP4_RANK0_CONTAINER=%q\n' \
+  "$RELEASE_DIR" "$SERVER_ADDR" "mirage-$GENERATION-r0" | command ssh -o BatchMode=yes "$H0" "cat > $G/endpoint.env"
 ssh "$H0" "cd $G/ref && sha256sum -c --quiet SHA256SUMS" || { echo "reference replay files missing or changed"; exit 1; }
 
 out=$(cd "$ROOT" && CONF=$CONF python3 runtime/experiments/deepseek_v41/tp4/autoresearch/harness.py measure --label "$L" --runs 3 2>&1 | tail -1)

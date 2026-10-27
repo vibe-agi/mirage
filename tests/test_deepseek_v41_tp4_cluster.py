@@ -381,6 +381,18 @@ def test_scripts_parse(script):
     subprocess.run(["bash", "-n", str(TP4 / script)], check=True)
 
 
+def test_example_cluster_validates_and_names_nothing_of_ours(tmp_path):
+    example = TP4 / "ops/cluster.example.json"
+    cluster = mc.load(example)
+    assert cluster["topology"] == (4, 1)
+    mc.render(cluster, tmp_path)
+    c = mc.conf_values(tmp_path / "stage0.conf", ["LEADER_ADDR", "FOLLOWER_ADDR", "HOSTS"])
+    assert c["FOLLOWER_ADDR"][2] == "192.168.23.3"  # rank 2 relayed through rank 1
+    ours_ = re.compile(r"spark-[0-9a-f]{4}|/home/null|\bnull\b|100\.64\.|10\.10\.|18971\.|wlP9s9")
+    for text in [example.read_text(), (tmp_path / "stage0.conf").read_text()]:
+        assert not ours_.search(text), ours_.search(text)
+
+
 def test_no_script_names_our_hosts_or_paths():
     pattern = re.compile(r"spark-[0-9a-f]{4}|/home/null|null@|100\.64\.|10\.10\.\d+\.\d+|18971|wlP9s9|rocep")
     files = SCRIPTS[:1] + SCRIPTS[2:] + ["tp4-ring.env", "autoresearch/harness.py", "autoresearch/probe.py",

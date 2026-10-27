@@ -21,7 +21,10 @@ python3 $T/mirage_cluster.py topology 8                     # {"hosts_per_stage"
 ```
 
 Then `tp4.sh DIR/stage0.conf preflight|prepare|create|start|...` as in README "Commands"; the ops scripts take
-the conf as `CONF=DIR/stage0.conf`. Our four Sparks are `ops/cluster.ours.json`; `ops/production.conf` is its
+the conf as `CONF=DIR/stage0.conf`. Start a new cluster from `ops/cluster.example.json` (four Sparks on a
+ring, generic names). The gate probes take their endpoint from `MIRAGE_TP4_RELEASE` and
+`MIRAGE_TP4_SERVER_ADDR`; `ops/gate.sh` sets them and leaves `GATES_DIR/endpoint.env` for manual runs
+(`. ./endpoint.env`). Our four Sparks are `ops/cluster.ours.json`; `ops/production.conf` is its
 rendering, committed, and `tests/test_deepseek_v41_tp4_cluster.py` fails if they differ. Change the cluster file,
 re-render, copy `stage0.conf` over `ops/production.conf`.
 

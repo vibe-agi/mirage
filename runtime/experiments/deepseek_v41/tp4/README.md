@@ -142,7 +142,10 @@ Known gaps:
 
 ```sh
 T=runtime/experiments/deepseek_v41/tp4
-CONF=/path/to/tp4.conf              # filled copy of tp4.conf.example
+# The conf: rendered from the cluster file (CLUSTER.md; start from ops/cluster.example.json).
+python3 $T/mirage_cluster.py check cluster.json              # read-only: ssh, GPU, memory, disk, docker, image, ring
+python3 $T/mirage_cluster.py render cluster.json --out DIR
+CONF=DIR/stage0.conf
 # Release on every host at RELEASE_DIR: serve, target.json, peer.key (600), seccomp.json
 # (+ mirage-model-server on spark-2a59). The target, from the four stages:
 python3 $T/tp4_target.py --stage S0 --stage S1 --stage S2 --stage S3 --serve RELEASE_DIR/serve --output RELEASE_DIR/target.json

@@ -1,0 +1,36 @@
+{
+ "_comment": "Template: four DGX Sparks on a switchless ring (A-B-C-D-A, port0<->port0 / port1<->port1 alternating). Replace hosts, user, addresses, paths, image digest, NCCL sha256 and the frontend address; see CLUSTER.md. Then: mirage_cluster.py check THIS; mirage_cluster.py render THIS --out DIR; tp4.sh DIR/stage0.conf preflight.",
+ "schema": "mirage.cluster.v1",
+ "name": "dsv41-1017-v1",
+ "ssh_user": "operator",
+ "image": "mirage-v41:REPLACE-WITH-THE-IMAGE-ID",
+ "machines": [
+  {"host": "spark-a", "ports": [
+   {"iface": "enp1s0f0np0", "address": "192.168.12.1/24", "peer": "spark-b"},
+   {"iface": "enp1s0f1np1", "address": "192.168.14.1/24", "peer": "spark-d"}]},
+  {"host": "spark-b", "ports": [
+   {"iface": "enp1s0f0np0", "address": "192.168.12.2/24", "peer": "spark-a"},
+   {"iface": "enp1s0f1np1", "address": "192.168.23.2/24", "peer": "spark-c"}]},
+  {"host": "spark-c", "ports": [
+   {"iface": "enp1s0f0np0", "address": "192.168.34.3/24", "peer": "spark-d"},
+   {"iface": "enp1s0f1np1", "address": "192.168.23.3/24", "peer": "spark-b"}]},
+  {"host": "spark-d", "ports": [
+   {"iface": "enp1s0f0np0", "address": "192.168.34.4/24", "peer": "spark-c"},
+   {"iface": "enp1s0f1np1", "address": "192.168.14.4/24", "peer": "spark-a"}]}
+ ],
+ "network": {
+  "_comment": "spark-c (rank 2) has no cable to rank 0: route its session link through spark-b (routes on a and c, forwarding on b; README Host prerequisites 3). nccl_bootstrap_iface: an interface every host routes to every other (NCCL init only).",
+  "session_port": 19610,
+  "nccl_bootstrap_iface": "eth0",
+  "nccl_ib_hca": ["rocep1s0f0", "rocep1s0f1", "roceP2p1s0f0", "roceP2p1s0f1"],
+  "relays": {"spark-c": "spark-b"}
+ },
+ "paths": {
+  "checkpoint": "/srv/models/DeepSeek-V4.1-Flash-1017",
+  "work_root": "/srv/mirage"
+ },
+ "nccl": {"lib_sha256": "4950b7609feb1d9c57247559c1b585fd0b75036e4bd364d97e05e3e962f5a24e"},
+ "frontend": {"listen": "0.0.0.0:18971", "api_key_file": "/srv/mirage/api-key"},
+ "build": {"machine": "spark-c"},
+ "serve": {"resident_states": 3}
+}
