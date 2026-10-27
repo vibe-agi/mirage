@@ -1,0 +1,53 @@
+#!/bin/bash
+# gate.sh LABEL : the release gate of the live TP4 service (run after every release, restart or restore).
+#
+#   1. harness: 3 runs x 3 prompts, greedy; output identity vs the harness reference, tool call,
+#      18K needle, cancel/continue, rank-0 MemAvailable >= 16 GiB (Rule H)
+#   2. joint identity: 3 prompts (greedy + seeded sampled) alone, then 3 and 2 concurrently, byte-equal
+#   3. long context: the 16K and 50K prompts alone, then concurrently, byte-equal
+#   4. stream pause: a 30 s SSE read pause leaves the output byte-equal
+#   5. replay: the 44 recorded Claude CLI requests, greedy, byte-equal to the reference replay
+#   6. health: no container restarts, MemAvailable >= 16 GiB on every host, /healthz ok
+#
+# The probes run on spark-2a59 from /home/null/tp4-gates (this tree's gates/ is synced there first).
+# The replay inputs and reference outputs are user transcripts: they stay on the host in
+# /home/null/tp4-gates/ref and are checked against ref/SHA256SUMS; they are never committed.
+# Take the GPU locks (ops/hold_gpu_locks.sh) or keep other GPU work off the hosts while this runs (~45 min).
+set -u
+L=${1:?label}
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd); TP4=$HERE/..; ROOT=$(cd "$TP4/../../../.." && pwd)
+H0=null@spark-2a59; G=/home/null/tp4-gates
+ssh() { command ssh -n -o BatchMode=yes "$@"; }
+fails=()
+gate() { local name=$1 ok=$2 detail=$3; echo "$name: $([ "$ok" = 1 ] && echo PASS || echo FAIL) $detail"; [ "$ok" = 1 ] || fails+=("$name"); }
+
+tar cf - -C "$TP4/gates" . | command ssh -o BatchMode=yes $H0 "mkdir -p $G && tar xf - -C $G"
+ssh $H0 "cd $G/ref && sha256sum -c --quiet SHA256SUMS" || { echo "reference replay files missing or changed"; exit 1; }
+
+out=$(cd "$ROOT" && python3 runtime/experiments/deepseek_v41/tp4/autoresearch/harness.py measure --label "$L" --runs 3 2>&1 | tail -1)
+gate harness "$(echo "$out" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); print(int(all(d["guards"].values())))' 2>/dev/null || echo 0)" \
+  "$(echo "$out" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); print(d["decode_tok_s"], d["per_prompt"])' 2>/dev/null || echo "$out" | cut -c1-300)"
+
+out=$(ssh $H0 "cd $G && timeout 1200 python3 joint_identity_probe.py" 2>&1 | tail -1)
+gate joint_identity "$(echo "$out" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); print(int(d["identical_three"] and d["identical_two"]))' 2>/dev/null || echo 0)" ""
+
+out=$(ssh $H0 "cd $G && timeout 1800 python3 joint_context_probe.py" 2>&1 | tail -1)
+gate long_context "$(echo "$out" | python3 -c 'import json,sys; print(int(json.loads(sys.stdin.read())["identical"]))' 2>/dev/null || echo 0)" ""
+
+out=$(ssh $H0 "cd $G && timeout 900 python3 pause_probe.py 30" 2>&1 | tail -1)
+gate stream_pause "$(echo "$out" | python3 -c 'import json,sys; print(int(json.loads(sys.stdin.read())["identical"]))' 2>/dev/null || echo 0)" ""
+
+out=$(ssh $H0 "cd $G && mkdir -p runs && rm -f runs/$L.jsonl && timeout 5400 python3 record.py ref/requests_all.jsonl runs/$L.jsonl 1 >/dev/null 2>&1; python3 compare.py ref/rec-ref-39eab2c.jsonl runs/$L.jsonl | tail -1")
+gate replay44 "$(echo "$out" | grep -q '44 equal, 0 differ, 0 missing' && echo 1 || echo 0)" "$out"
+
+ok=1; detail=""
+for spec in "spark-2a59 0" "spark-33bb 1" "spark-bc70 2" "spark-c4e4 3"; do set -- $spec
+  line=$(ssh null@$1 "echo \$(docker inspect -f '{{.RestartCount}} {{.State.Status}}' mirage-tp4-20261022-v1-r$2) \$(awk '/MemAvailable/{print int(\$2/1048576)}' /proc/meminfo)")
+  set -- $1 $line; detail+="$1:restarts=$2,$3,mem=${4}G "
+  [ "$2" = 0 ] && [ "$3" = running ] && [ "$4" -ge 16 ] || ok=0
+done
+ssh $H0 "curl -s -m 10 http://100.64.0.9:18971/healthz" | grep -q '"status":"ok"' || ok=0
+gate health $ok "$detail"
+
+[ ${#fails[@]} -eq 0 ] && { echo "gate $L: PASS"; exit 0; }
+echo "gate $L: FAIL (${fails[*]})"; exit 1

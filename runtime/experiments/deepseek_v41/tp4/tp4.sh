@@ -339,6 +339,8 @@ stop() {
   for r in 0 1 2 3; do act "${HOSTS[$r]}" sh -c "docker stop -t 30 $(container "$r") 2>/dev/null || true"; done
 }
 rollback() {
+  [ "${#CURRENT_CONTAINERS[@]}" -gt 0 ] ||
+    fail "no standing previous deployment in this conf; roll back with autoresearch/redeploy.sh restore SNAPSHOT"
   stop
   local item host name i
   # Today's recipe (docs/reports/2026-10-21-four-spark-handoff.md): r3, r2, r1, then the frontend.

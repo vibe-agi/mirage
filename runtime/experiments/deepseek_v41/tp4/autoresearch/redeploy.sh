@@ -6,11 +6,14 @@
 #   redeploy.sh release        copy the new serve to every host's release dir, write + distribute the target,
 #                              recreate the containers (tp4.sh prepare/create), restart, wait for /healthz
 #   redeploy.sh all            build + release
+#   redeploy.sh restart        same serve + target, containers recreated from CONF (env or mount change), restart
+#   redeploy.sh snapshot NAME  save every host's serve, target.json, stage activation/profile and (2a59) the conf
+#   redeploy.sh restore NAME   roll back to snapshot NAME: its serve + target + conf, same stages (refuses otherwise)
 #
 # The stages (packages/activations) are untouched: only the serve binary, target.json and tp4-ring.env change.
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd); TP4=$HERE/..; ROOT=$(cd "$TP4/../../../.." && pwd)
-CONF=${CONF:-/workspace/github/vibe-agi/mirage/.superpowers/tp4/tp4.conf}  # durable; the scratchpad copy was lost on a devcontainer restart
+CONF=${CONF:-$TP4/ops/production.conf}
 REL=/home/null/mirage-tp4/tp4-20261022-v1
 BC=null@spark-bc70
 SRC=/home/null/tp4-agents/main/src
@@ -67,6 +70,12 @@ release() {
   for h in spark-2a59 spark-33bb spark-bc70 spark-c4e4; do
     ssh -o BatchMode=yes null@$h "mv $REL/serve.new $REL/serve && cat > $REL/target.json && sha256sum $REL/target.json | cut -c1-16" < /tmp/ar-target.json
   done
+  start_group
+}
+# Recreate the four rank containers from $CONF around the release dir's serve + target, start r3, r2, r1,
+# then the rank-0/frontend unit, wait for /healthz. The conf in use is kept at spark-2a59:~/tp4-persist/tp4.conf.
+start_group() {
+  ssh -o BatchMode=yes null@spark-2a59 "cat > /home/null/tp4-persist/tp4.conf" < "$CONF"
   act bash "$TP4/tp4.sh" "$CONF" remove >/dev/null
   act bash "$TP4/tp4.sh" "$CONF" prepare | grep -o "deployment (target sha256) [0-9a-f]\{16\}"
   act bash "$TP4/tp4.sh" "$CONF" create >/dev/null
@@ -87,6 +96,24 @@ release() {
   echo "not ready in 20 min" >&2; return 1
 }
 
+# Roll back to a snapshot: the same stages (activation + profile byte-equal on every host), its serve,
+# target.json and conf. A stage change is not rolled back here: that needs its own snapshot of the stages.
+restore() {
+  local name=$1 D=/home/null/mirage-tp4/snapshots/$1 conf
+  for spec in "spark-2a59 0" "spark-33bb 1" "spark-bc70 2" "spark-c4e4 3"; do set -- $spec
+    ssh -n -o BatchMode=yes null@$1 "set -e; cd $D; S=/home/null/tp4-overlay-1017-20261022/rank$2
+      cmp -s activation.json \$S/activation.json && cmp -s tp4-profile.json \$S/tp4-profile.json" ||
+      { echo "$1: snapshot $name missing or its stage files differ from the live stage; not restoring" >&2; exit 1; }
+  done
+  conf=$(mktemp); ssh -n -o BatchMode=yes null@spark-2a59 "cat $D/tp4.conf" > "$conf" ||
+    { echo "snapshot $name has no tp4.conf" >&2; exit 1; }
+  CONF=$conf
+  act bash "$TP4/tp4.sh" "$CONF" stop >/dev/null
+  for h in spark-2a59 spark-33bb spark-bc70 spark-c4e4; do
+    ssh -n -o BatchMode=yes null@$h "cp $D/serve $REL/serve && cp $D/target.json $REL/target.json && sha256sum $REL/serve | cut -c1-16"
+  done
+  start_group
+}
 # The pillar's kernel gates (code mutations): on spark-bc70 with the service
 # stopped (gpu_gate.sh skips below 22 GiB MemAvailable). Exit 1 on any failure.
 gates() {
@@ -132,12 +159,14 @@ EOF
 snapshot() {
   local name=$1
   for spec in "spark-2a59 0" "spark-33bb 1" "spark-bc70 2" "spark-c4e4 3"; do set -- $spec
-    ssh -o BatchMode=yes null@$1 "set -e; D=/home/null/mirage-tp4/snapshots/$name; [ ! -e \$D ] || { echo \"$1: \$D exists\" >&2; exit 1; }; mkdir -p \$D; cp -p /home/null/tp4-overlay-1017-20261022/rank$2/activation.json /home/null/tp4-overlay-1017-20261022/rank$2/tp4-profile.json $REL/serve $REL/target.json \$D/ && ls \$D | tr '\n' ' ' && echo"
+    ssh -o BatchMode=yes null@$1 "set -e; D=/home/null/mirage-tp4/snapshots/$name; [ ! -e \$D ] || { echo \"$1: \$D exists\" >&2; exit 1; }; mkdir -p \$D; cp -p /home/null/tp4-overlay-1017-20261022/rank$2/activation.json /home/null/tp4-overlay-1017-20261022/rank$2/tp4-profile.json $REL/serve $REL/target.json \$D/ && ls \$D | tr '\n' ' ' && echo" </dev/null
   done
+  ssh -o BatchMode=yes null@spark-2a59 "cat > /home/null/mirage-tp4/snapshots/$name/tp4.conf" < "$CONF"
 }
 
 case "${1:-all}" in
   build) build ;; release) release ;; all) build; release ;;
-  gates) gates ;; tests) tests ;; snapshot) snapshot "${2:?snapshot name}" ;;
-  *) echo "usage: redeploy.sh build|release|all|gates|tests|snapshot NAME" >&2; exit 2 ;;
+  restart) act bash "$TP4/tp4.sh" "$CONF" stop >/dev/null; start_group ;;
+  gates) gates ;; tests) tests ;; snapshot) snapshot "${2:?snapshot name}" ;; restore) restore "${2:?snapshot name}" ;;
+  *) echo "usage: redeploy.sh build|release|all|gates|tests|snapshot NAME|restore NAME" >&2; exit 2 ;;
 esac
