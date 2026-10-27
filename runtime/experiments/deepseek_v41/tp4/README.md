@@ -14,7 +14,7 @@ The Sparks never need ssh to each other.
 | Sparks | Layout | Status | Measured (public suite: median decode / code prompt) | Limits |
 | --- | --- | --- | --- | --- |
 | 4 | one TP4 group, all experts resident, DSpark speculation | **tested** | 65.6 / 76.2 tok/s | needs a 4-host cable ring |
-| 8 | two pipeline stages of TP4 (layers 0–20, 20–40) | **tested** as 8 processes on 4 Sparks | 27.5 / 27.9 tok/s | no speculation across stages yet: plain decode; needs 8 hosts and the stage links |
+| 8 | two pipeline stages of TP4 (layers 0–20, 20–40) | **functional test only** (8 processes on 4 Sparks; no 8-Spark hardware) | not measured | no speculation across stages yet (plain decode); needs 8 hosts and the stage links |
 | 2 | 2 TP4 ranks per Spark, experts paged from NVMe | **tested** | 5.6 / 5.6 tok/s | slow (NVMe-bound), no speculation, 2 resident sessions |
 | 1 | all 4 TP4 ranks on one Spark, experts paged from NVMe | see Results | see Results | slowest, no speculation, 1 resident session |
 
@@ -111,14 +111,14 @@ tokens per second after the first token; "code" = its greedy code prompt) and th
 | Sparks | Identity | Median decode | Code prompt | Notes |
 | --- | --- | --- | --- | --- |
 | 4 | **13/13 byte-identical** + joint identity, 16K/50K context, 30 s stream pause, health | 65.6 tok/s | 76.2 tok/s | adopter path end to end from the official checkpoint (bootstrap 8 min 44 s after downloads, build-packages 36 min, deploy ready in 45 s); DSpark on |
-| 8 (as 8 processes on 4 Sparks) | **13/13 byte-identical** + joint identity, 16K/50K context, 30 s stream pause, health on all 8 processes | 27.5 tok/s | 27.9 tok/s | two pipeline stages, two stage processes per GPU, plain decode (no speculation across stages); build-packages 43 min (four full stages + eight layer-range stages), deploy ready in 30 s |
+| 8, functional test (8 processes on 4 Sparks, two per GPU) | **13/13 byte-identical** + joint identity, 16K/50K context, 30 s stream pause, health on all 8 processes | n/a | n/a | proves the 8-machine layout runs and matches the reference bit for bit; not a speed figure (two processes share each GPU here); build-packages 43 min, deploy ready in 30 s |
 | 2 | **13/13 byte-identical** (reduced gate: public suite + health on all 4 rank processes) | 5.6 tok/s | 5.6 tok/s | 2 TP4 ranks per Spark over the socket collective; each rank's pool 6,143 of 15,360 Expert blocks (40 %), misses read from NVMe; 2 resident sessions; no speculation; build-packages 28 min, ready in 30 s |
 
 ## Known limits
 
 - Speculation (DSpark) runs only with 4 Sparks; 8 Sparks decode without it until speculation crosses stages.
 - 1 and 2 Sparks page experts from NVMe: decode and prefill are bound by the drive.
-- 8 Sparks have been tested here as 8 processes on 4 Sparks (two per GPU); real 8-Spark hardware is untested.
+- 8 Sparks: only a functional test (8 processes on our 4 Sparks, two per GPU) has run; there is no 8-Spark hardware here, so 8-Spark speed is unmeasured.
 - One stage boundary (layer 20) and TP groups of 4: 3, 5–7 or 12+ Sparks are not supported.
 
 Our own cluster's operations (rollback, snapshots, the abliteration overlay we run, measurements, history):
