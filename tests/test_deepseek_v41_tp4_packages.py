@@ -195,13 +195,14 @@ def test_eight_machines_derive_layer_ranges_on_the_build_machine():
     units = {u["id"]: u for u in lay["units"]}
     assert units["s0r0"]["layers"] == [0, 20] and units["s1r3"]["layers"] == [20, 40]
     assert units["s1r3"]["dir"] == "/home/null/mirage-stages/q2-m8-s1/rank3"
-    assert [u["dspark"] for u in lay["units"]] == [False] * 4 + [True] * 4
+    # no drafter by default under the pipeline (the serve refuses speculation on stages until A6)
+    assert [u["dspark"] for u in lay["units"]] == [False] * 8
     assert [u["engram"] for u in lay["units"]] == [True] + [False] * 7
     assert units["s0r1"]["co_tenants"] == ["s1r1"]  # four Sparks: two stage processes per host
     layer = [a for a in pl["actions"] if a["id"].startswith("layer-")]
     assert len(layer) == 8 and all("--resident-states 1" in a["script"] and "--co-tenant-bytes" in a["script"]
                                    for a in layer)
-    assert "--dspark" in next(a for a in layer if a["id"].startswith("layer-s1r0"))["script"]
+    assert "--dspark" not in next(a for a in layer if a["id"].startswith("layer-s1r0"))["script"]
     assert "--dspark" not in next(a for a in layer if a["id"].startswith("layer-s0r0"))["script"].split("--dry-run")[-1]
     half = mp.LAYER_EXPERT_PACK + mp.RESIDENT_PACK + mp.EXPERT_INDEX + mp.STAGE_DOCS
     assert pl["ship"]["spark-33bb"]["bytes"] == 2 * half + mp.DSPARK_PACKAGE
@@ -328,7 +329,7 @@ def test_dry_run_cli_prints_the_plan_without_host_access(tmp_path, capsys):
         os.environ["PATH"] = env_path
     out = capsys.readouterr().out
     assert "8 machine(s) -> (m=4 hosts per stage, P=2 stage(s)); build machine spark-bc70" in out
-    assert "s1r3  spark-c4e4" in out and "layers 20-40 layer-range +drafter" in out
+    assert "s1r3  spark-c4e4" in out and "layers 20-40 layer-range" in out and "+drafter" not in out
     assert "spark-c4e4   disk" in out and "transient relay" in out
     assert "estimate: ~" in out
     assert mp.main([str(path), "--commands"]) == 0

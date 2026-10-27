@@ -122,7 +122,10 @@ def options(cluster: dict, overrides: Optional[dict] = None) -> dict:
     pk = dict(cluster.get("packages") or {}, **(overrides or {}))
     tools = tools_pins()
     downloads = "%s/toolchain/downloads/packages-tools" % cluster["paths_in"]["work_root"].rstrip("/")
-    opts = {"dspark": pk.get("dspark", True), "head": pk.get("dspark_head_numerics", "fp8"),
+    # The drafter serves only one TP4 group (speculation is refused on pipeline stages and on paged ranks):
+    # built by default for 4 machines only; `packages.dspark: true` still forces it.
+    one_group = tuple(cluster.get("topology") or (RANKS, 1)) == (RANKS, 1)
+    opts = {"dspark": pk.get("dspark", one_group), "head": pk.get("dspark_head_numerics", "fp8"),
             "tools_image": pk.get("tools_image", tools["image"]["ref"]), "literals_dir": pk.get("literals_dir"),
             "overlay": bool(pk.get("overlay", False)), "port": pk.get("port", 47820),
             "memory": pk.get("container_memory", "48g"),
