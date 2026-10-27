@@ -37,7 +37,7 @@ P=${PIPELINE_STAGES:-1}
 # Process I's container (4*stage+rank), as tp4.sh names it.
 container() { if [ "$P" = 1 ]; then echo "mirage-$GENERATION-r$1"; else echo "mirage-$GENERATION-s$(($1 / 4))-r$(($1 % 4))"; fi; }
 R0=$(container 0)
-PUBLIC_REFERENCE=reference/public-official-1017.json  # under gates/ (synced to GATES_DIR)
+PUBLIC_REFERENCE=${PUBLIC_REFERENCE:-reference/public-official-1017.json}  # under gates/ (synced to GATES_DIR); mirage_cluster.py gate picks it by the weights
 REDUCED=0; [ "${COLLECTIVE:-nccl}" = socket ] && REDUCED=1
 # The reduced gate's 5 replays: the ids at positions 0, 11, 22, 33 and 43 of the sorted ids of ref/requests_all.jsonl
 # (deterministic; spread over the recording; the ids themselves are user transcripts and stay on the host).

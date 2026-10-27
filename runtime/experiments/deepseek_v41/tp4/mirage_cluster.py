@@ -101,6 +101,24 @@ def topology(machines: int) -> Tuple[int, int]:
         "kernels (track B), and TP worlds must divide the 8 wo_a output groups." % machines)
 
 
+# The public suite's reference for the deployment's weights (gates/reference/): the official checkpoint, or the
+# official checkpoint + a patch whose sha256 has a recorded reference. Another patch needs --reference FILE.
+PUBLIC_REFERENCES = {
+    None: "reference/public-official-1017.json",
+    "88324ceaa2c0754a2bdb4ef6bb388a088438e352358343e6c2c882009cdde864": "reference/public-overlay-1017-abliterated.json",
+}
+
+
+def public_reference(cluster: dict, explicit: Optional[str] = None) -> str:
+    if explicit:
+        return explicit
+    patch = (cluster.get("overlay") or {}).get("sha256")
+    if patch not in PUBLIC_REFERENCES:
+        raise ClusterError("overlay %s has no recorded public reference: record one on a trusted deployment "
+                           "(gates/public_suite.py record) and pass it with gate --reference FILE" % patch)
+    return PUBLIC_REFERENCES[patch]
+
+
 def placement(machines: int) -> List[List[int]]:
     """Per stage, the machine index hosting each of the four TP4 ranks (virtual ranks when m < 4)."""
     m, p = topology(machines)
@@ -1149,6 +1167,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                                      "exists on rank 0, else the public suite)")
     gp.add_argument("cluster"); gp.add_argument("label"); gp.add_argument("--out", required=True)
     gp.add_argument("--public", action="store_true", help="the public suite even when private references exist")
+    gp.add_argument("--reference", help="public suite reference JSON relative to gates/ (default: by the "
+                    "deployment's weights: official, or a patch with a recorded reference)")
     ps = sub.add_parser("persist"); ps.add_argument("cluster"); ps.add_argument("--out", required=True)
     ps.add_argument("--install", action="store_true", help="print the install commands")
     ps.add_argument("--apply", action="store_true", help="with --install: run them (refuses to overwrite)")
@@ -1187,6 +1207,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             else:
                 if a.public:
                     env["GATE_SUITE"] = "public"
+                reference = public_reference(cluster, a.reference)
+                env["PUBLIC_REFERENCE"] = reference
+                print("gate: public reference %s" % reference, file=sys.stderr)
                 argv_ = ["bash", str(HERE / "ops/gate.sh"), a.label]
             print("+ CONF=%s %s%s" % (conf, "DRY_RUN=1 " if env.get("DRY_RUN") == "1" else "", " ".join(argv_)),
                   file=sys.stderr)

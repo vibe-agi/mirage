@@ -174,6 +174,28 @@ Any Anthropic Messages client works the same way (`POST /v1/messages`, streaming
 `/v1/chat/completions` or `/v1/responses`. Requests that omit `temperature` sample at the model's defaults
 (T 1.0, top_p 0.95); `seed` makes sampling reproducible.
 
+## Optional: the 1017 abliteration patch
+
+The build can apply one supported patch on top of the official checkpoint: drowzeys'
+[keys-DeepSeek-V4.1-Flash-1017-Abliterated](https://huggingface.co/drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abliterated)
+`wo_b_l10_35_1017.safetensors` (revision `1aa2ab915d75d7686ce28274877e764769552662`, sha256 `88324cea…cde864`), which
+replaces `wo_b` of layers 10–35. Download it to the build machine, then add to `cluster.json`:
+
+```json
+"packages": {"overlay": true},
+"overlay": {"patch": "/abs/path/wo_b_l10_35_1017.safetensors",
+            "sha256": "88324ceaa2c0754a2bdb4ef6bb388a088438e352358343e6c2c882009cdde864"}
+```
+
+and run steps 5–6 as usual (a new `name` if official stages already exist). Only the resident packs change (the
+Expert packs stay the official bytes); `gate` then checks against the patched reference
+([gates/reference/public-overlay-1017-abliterated.json](gates/reference/public-overlay-1017-abliterated.json)).
+Other patch files are not supported yet (the patch's tensors and layout are pinned).
+
+Tested 2026-10-27 on 4 Sparks from the checkpoint + patch: the rebuilt patched resident packs are byte-identical to
+our production's on all four ranks; our 44 recorded Claude CLI sessions 44/44 equal; harness, joint identity, long
+context, stream pause, health PASS; public suite 13/13 equal to the patched reference (median 63.7 tok/s, code 72.8).
+
 ## Results
 
 Measured on our four Sparks (GB10, 128 GB), 2026-10-27, with the public suite (median over its cases of decode

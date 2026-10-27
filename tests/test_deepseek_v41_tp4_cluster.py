@@ -772,7 +772,7 @@ def test_gate_selects_the_public_suite_without_private_references():
     gate = (TP4 / "ops/gate.sh").read_text()
     assert "GATE_SUITE:-auto" in gate and "test -f $G/ref/SHA256SUMS" in gate
     assert "public_suite.py record --url http://$SERVER_ADDR --key-file" in gate
-    assert "PUBLIC_REFERENCE=reference/public-official-1017.json" in gate
+    assert "PUBLIC_REFERENCE=${PUBLIC_REFERENCE:-reference/public-official-1017.json}" in gate
     r = run_cli(["gate", "--help"], os.environ)
     assert r.returncode == 0 and "--public" in r.stdout
 
@@ -871,3 +871,17 @@ def test_source_tree_is_uploaded_once_then_relayed_over_the_ring(tool, tmp_path,
     serves = [a for a in pl["actions"] if a["id"].startswith("src-serve-")]
     assert [(a["id"].split("@")[1], a["id"][10:].split("@")[0]) for a in serves] == [
         ("node0", "node%d" % i) for i in range(1, 5)] + [("node4", "node%d" % i) for i in range(5, 8)]
+
+
+def test_gate_public_reference_follows_the_weights():
+    official = {"overlay": None}
+    assert mc.public_reference(official) == "reference/public-official-1017.json"
+    patched = {"overlay": {"patch": "/x/wo_b_l10_35_1017.safetensors",
+                           "sha256": "88324ceaa2c0754a2bdb4ef6bb388a088438e352358343e6c2c882009cdde864"}}
+    assert mc.public_reference(patched) == "reference/public-overlay-1017-abliterated.json"
+    assert mc.public_reference(patched, "reference/mine.json") == "reference/mine.json"
+    other = {"overlay": {"patch": "/x/p.safetensors", "sha256": "1" * 64}}
+    with pytest.raises(mc.ClusterError, match="no recorded public reference"):
+        mc.public_reference(other)
+    for name in set(mc.PUBLIC_REFERENCES.values()):
+        assert (Path(mc.__file__).parent / "gates" / name).is_file()

@@ -1,0 +1,124 @@
+{
+ "cases": {
+  "agent-edit": {
+   "decode_tok_s": 76.55,
+   "output_tokens": 386,
+   "sha": "1b21e0213bae0659f305ede343da216eb815871be907a3ceddfdc7d8bc8ee3ee",
+   "stop_reason": "tool_use",
+   "total_s": 5.914,
+   "ttft_s": 0.824
+  },
+  "agent-tool-roundtrip": {
+   "decode_tok_s": 137.78,
+   "output_tokens": 59,
+   "sha": "a3b4bd035bd99a18aea6473ccfa2ca6be9cc71ca069c667a308b7e934aef2eba",
+   "stop_reason": "tool_use",
+   "total_s": 1.178,
+   "ttft_s": 0.662
+  },
+  "context-16k": {
+   "decode_tok_s": 63.47,
+   "output_tokens": 256,
+   "sha": "d5d1fcfbd91534a3578dd40235debe0c540c8e65df0eb3fcff5f39543d8077ee",
+   "stop_reason": "max_tokens",
+   "total_s": 10.942,
+   "ttft_s": 6.924
+  },
+  "greedy-bptree": {
+   "decode_tok_s": 58.18,
+   "output_tokens": 256,
+   "sha": "911afa58765717da86df0f49de353a4771670a736ab4a287f679f922434c06ba",
+   "stop_reason": "max_tokens",
+   "total_s": 4.717,
+   "ttft_s": 0.334
+  },
+  "greedy-code": {
+   "decode_tok_s": 65.3,
+   "output_tokens": 256,
+   "sha": "01519586e1516e0640f2e60cbc03a865e77fdd57a076685eb5f1cbb492700832",
+   "stop_reason": "max_tokens",
+   "total_s": 4.275,
+   "ttft_s": 0.369
+  },
+  "greedy-prose": {
+   "decode_tok_s": 53.98,
+   "output_tokens": 256,
+   "sha": "559e8657bf64d19d136a1e93c457e0f50225f54f580a3f429eeb8af85ba4e5a2",
+   "stop_reason": "max_tokens",
+   "total_s": 5.044,
+   "ttft_s": 0.32
+  },
+  "sampled-code-1234567": {
+   "decode_tok_s": 63.04,
+   "output_tokens": 256,
+   "sha": "a7ee9ef50ebbd11201e79801e949793d07eb087451fbf03360bc92e73ecb661f",
+   "stop_reason": "max_tokens",
+   "total_s": 4.407,
+   "ttft_s": 0.362
+  },
+  "sampled-code-7": {
+   "decode_tok_s": 69.35,
+   "output_tokens": 256,
+   "sha": "0f634fda9d0f20c5c9f008dd4144e008ca6dad6f44e8556bfe52ce61e04f207c",
+   "stop_reason": "max_tokens",
+   "total_s": 4.039,
+   "ttft_s": 0.361
+  },
+  "sampled-prose-1234567": {
+   "decode_tok_s": 52.64,
+   "output_tokens": 256,
+   "sha": "f918ca712dd781495e34e3597f1807cb1d64cf82bc9f140276508126b099fce2",
+   "stop_reason": "max_tokens",
+   "total_s": 5.146,
+   "ttft_s": 0.303
+  },
+  "sampled-prose-7": {
+   "decode_tok_s": 53.95,
+   "output_tokens": 256,
+   "sha": "0d562434ba6c76fd5f8e442da39569d5c1751ea08c2a45a074c0fd0abbf91d6e",
+   "stop_reason": "max_tokens",
+   "total_s": 5.036,
+   "ttft_s": 0.309
+  }
+ },
+ "concurrent": {
+  "greedy-bptree": {
+   "decode_tok_s": 31.75,
+   "output_tokens": 256,
+   "sha": "911afa58765717da86df0f49de353a4771670a736ab4a287f679f922434c06ba",
+   "stop_reason": "max_tokens",
+   "total_s": 9.103,
+   "ttft_s": 1.07
+  },
+  "greedy-code": {
+   "decode_tok_s": 27.75,
+   "output_tokens": 256,
+   "sha": "01519586e1516e0640f2e60cbc03a865e77fdd57a076685eb5f1cbb492700832",
+   "stop_reason": "max_tokens",
+   "total_s": 9.888,
+   "ttft_s": 0.699
+  },
+  "greedy-prose": {
+   "decode_tok_s": 23.92,
+   "output_tokens": 256,
+   "sha": "559e8657bf64d19d136a1e93c457e0f50225f54f580a3f429eeb8af85ba4e5a2",
+   "stop_reason": "max_tokens",
+   "total_s": 10.963,
+   "ttft_s": 0.303
+  }
+ },
+ "label": "overlay-1",
+ "provenance": {
+  "determinism": "recorded twice on production (13/13 equal); reproduced 13/13 by a deployment rebuilt from the checkpoint + patch with build-packages (patched resident packs byte-identical to production's)",
+  "features": "production: DSpark H8 drafter, joint verify 2, RDMA gather, go-word, multi-token cursor, shared split",
+  "machines": 4,
+  "recorded": "2026-10-27",
+  "topology": "(4,1)",
+  "weights": "official DeepSeek-V4.1-Flash-1017 + drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abliterated wo_b_l10_35_1017.safetensors (sha256 88324cea...)"
+ },
+ "suite_version": 1,
+ "summary": {
+  "greedy_code_decode_tok_s": 65.3,
+  "median_decode_tok_s": 63.254999999999995
+ }
+}
