@@ -1,0 +1,871 @@
+#!/usr/bin/env python3
+"""One cluster file -> the confs the TP4 launcher and the ops scripts consume.
+
+A Mirage DeepSeek-V4.1 cluster is described by ONE JSON file (schema mirage.cluster.v1,
+documented in CLUSTER.md next to this file). Nothing in tp4.sh, autoresearch/redeploy.sh,
+ops/*.sh or gates/ names a host, a user, a path or an address: they read the conf this tool
+renders from that file.
+
+  mirage_cluster.py validate CLUSTER.json            schema + topology only (no host access)
+  mirage_cluster.py topology M                       (hosts per stage, stages) for M machines, or why not
+  mirage_cluster.py render CLUSTER.json --out DIR    DIR/topology.json + DIR/stage{s}.conf (tp4.sh confs)
+  mirage_cluster.py check CLUSTER.json               validate, then read-only ssh probes of every machine:
+                                                     GPU, MemTotal, disk free, docker, image, ring links,
+                                                     RDMA devices, NCCL library, checkpoint
+  mirage_cluster.py status CLUSTER.json              per machine: this generation's containers, MemAvailable;
+                                                     rank 0's unit and /healthz
+  mirage_cluster.py persist CLUSTER.json --out DIR   the rank-0 autostart script + systemd user unit
+                    [--install [--apply [--replace]]]  print (or run) the install commands
+
+Python >= 3.9, standard library only (pyproject: no dependencies), hence JSON rather than TOML.
+"""
+from __future__ import annotations
+
+import argparse
+import ipaddress
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+SCHEMA = "mirage.cluster.v1"
+RANKS = 4  # every stage computes the TP4 arithmetic (docs/plans/2026-10-27-tp-world-n.md)
+# The profiles pin TP4_MEM_TOTAL_BYTES; admission needs host MemTotal >= it (README "Persistence").
+DEFAULT_MIN_MEM_TOTAL = 130_560_000_000
+HERE = Path(__file__).resolve().parent
+
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{0,62}$")
+HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,252}$")
+USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+IFACE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,15}$")
+HCA_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
+SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+IMAGE_RE = re.compile(r"^\S+$")
+
+PATH_KEYS = ("checkpoint", "work_root", "release_dir", "stage_dir", "snapshot_dir", "build_tree", "gpu_lock",
+             "gates_dir", "persist_dir", "target_stages", "target_work_dir", "nccl_lib_dir",
+             "frontend_runtime_dir", "tokenizer")
+# Defaults under work_root ({generation} is the stage's generation; {rank} only in stage_dir).
+PATH_DEFAULTS = {
+    "release_dir": "{work_root}/release/{generation}",
+    "stage_dir": "{work_root}/stages/{generation}/rank{rank}",
+    "snapshot_dir": "{work_root}/snapshots",
+    "build_tree": "{work_root}/build/mirage",
+    "gpu_lock": "{work_root}/gpu.lock",
+    "gates_dir": "{work_root}/gates",
+    "persist_dir": "{work_root}/persist",
+    "target_stages": "{work_root}/target-stages",
+    "target_work_dir": "{work_root}/target",
+    "nccl_lib_dir": "{work_root}/nccl/lib",
+    "frontend_runtime_dir": "{work_root}/frontend-runtime",
+    "tokenizer": "{checkpoint}/tokenizer.json",
+}
+SERVE_INT_KEYS = ("resident_states", "cursor_quantum", "cursor_duty_percent", "prefill_contended_quantum", "queue_s")
+SERVE_CONF = {"resident_states": "RESIDENT_STATES", "cursor_quantum": "CURSOR_QUANTUM",
+              "cursor_duty_percent": "CURSOR_DUTY_PERCENT", "prefill_scheduling": "PREFILL_SCHEDULING",
+              "prefill_contended_quantum": "PREFILL_CONTENDED_QUANTUM", "queue_s": "QUEUE_S"}
+SERVE_DEFAULTS = {"cursor_quantum": 32768, "cursor_duty_percent": 100}
+
+
+class ClusterError(Exception):
+    """A cluster file that cannot describe a deployment; the message lists every problem."""
+
+
+# ---- topology --------------------------------------------------------------------------------------
+def topology(machines: int) -> Tuple[int, int]:
+    """(hosts per stage m, pipeline stages P) for M machines (plan 2026-10-27-tp-world-n, section 1)."""
+    if isinstance(machines, bool) or not isinstance(machines, int) or machines < 1:
+        raise ClusterError("machine count must be a positive integer, got %r" % (machines,))
+    fixed = {1: (1, 1), 2: (2, 1), 3: (1, 3)}
+    if machines in fixed:
+        return fixed[machines]
+    if machines % RANKS == 0:
+        return RANKS, machines // RANKS
+    raise ClusterError(
+        "%d machines: not supported. Every stage runs the TP4 arithmetic (4 ranks) so the output bits equal the "
+        "4-Spark reference; a stage spans 1, 2 or 4 machines and stages divide the 40 layers. Supported counts are "
+        "1, 2, 3 and multiples of 4 (4 -> one TP4 group, 8 -> two pipeline stages of TP4). A tensor-parallel group "
+        "wider than 4 (e.g. %d as one group) would need the deferred TP8 kernels (track B), and TP worlds must divide "
+        "the 8 wo_a output groups." % (machines, machines))
+
+
+def placement(machines: int) -> List[List[int]]:
+    """Per stage, the machine index hosting each of the four TP4 ranks (virtual ranks when m < 4)."""
+    m, p = topology(machines)
+    return [[s * m + (r * m) // RANKS for r in range(RANKS)] for s in range(p)]
+
+
+# ---- loading and validation --------------------------------------------------------------------------
+def _strip_comments(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {k: _strip_comments(v) for k, v in value.items() if not k.startswith("_")}
+    if isinstance(value, list):
+        return [_strip_comments(v) for v in value]
+    return value
+
+
+class _Problems:
+    def __init__(self) -> None:
+        self.items: List[str] = []
+
+    def add(self, where: str, message: str) -> None:
+        self.items.append("%s: %s" % (where, message))
+
+    def unknown(self, where: str, obj: dict, allowed: Sequence[str]) -> None:
+        for key in obj:
+            if key not in allowed:
+                self.add(where, "unknown key %r (allowed: %s)" % (key, ", ".join(allowed)))
+
+
+def _obj(problems: _Problems, where: str, value: Any, required: bool = True) -> dict:
+    if value is None and not required:
+        return {}
+    if not isinstance(value, dict):
+        problems.add(where, "must be an object")
+        return {}
+    return value
+
+
+def _str(problems: _Problems, where: str, value: Any, regex: Optional[re.Pattern] = None,
+         required: bool = True) -> Optional[str]:
+    if value is None:
+        if required:
+            problems.add(where, "is required")
+        return None
+    if not isinstance(value, str) or not value:
+        problems.add(where, "must be a non-empty string")
+        return None
+    if regex is not None and not regex.match(value):
+        problems.add(where, "%r does not match %s" % (value, regex.pattern))
+        return None
+    return value
+
+
+def _int(problems: _Problems, where: str, value: Any, lo: int, hi: int) -> Optional[int]:
+    if isinstance(value, bool) or not isinstance(value, int) or not lo <= value <= hi:
+        problems.add(where, "must be an integer in [%d, %d], got %r" % (lo, hi, value))
+        return None
+    return value
+
+
+def load(path: os.PathLike) -> dict:
+    """Read and validate a cluster file; returns the normalized cluster (raises ClusterError)."""
+    try:
+        raw = json.loads(Path(path).read_text())
+    except OSError as e:
+        raise ClusterError("%s: cannot read: %s" % (path, e))
+    except json.JSONDecodeError as e:
+        raise ClusterError("%s: not JSON: %s" % (path, e))
+    cluster = validate(raw)
+    cluster["source"] = Path(path).name
+    return cluster
+
+
+def validate(raw: Any) -> dict:
+    p = _Problems()
+    doc = _strip_comments(_obj(p, "cluster", raw))
+    if p.items:
+        raise ClusterError("\n".join(p.items))
+    p.unknown("cluster", doc, ("schema", "name", "ssh_user", "image", "machines", "network", "paths", "nccl",
+                               "frontend", "build", "serve", "previous", "overlay", "requirements"))
+    if doc.get("schema") != SCHEMA:
+        p.add("schema", "must be %r, got %r" % (SCHEMA, doc.get("schema")))
+    name = _str(p, "name", doc.get("name"), NAME_RE)
+    user = _str(p, "ssh_user", doc.get("ssh_user"), USER_RE)
+    image = _str(p, "image", doc.get("image"), IMAGE_RE)
+
+    # machines and their ring ports
+    machines = doc.get("machines")
+    if not isinstance(machines, list) or not machines:
+        p.add("machines", "must be a non-empty list, in rank order")
+        machines = []
+    out_machines: List[dict] = []
+    for i, m in enumerate(machines):
+        where = "machines[%d]" % i
+        m = _obj(p, where, m)
+        p.unknown(where, m, ("name", "host", "ports"))
+        host = _str(p, where + ".host", m.get("host"), HOST_RE)
+        mname = _str(p, where + ".name", m.get("name", host), HOST_RE)
+        ports = []
+        for j, port in enumerate(m.get("ports", [])):
+            pw = "%s.ports[%d]" % (where, j)
+            port = _obj(p, pw, port)
+            p.unknown(pw, port, ("iface", "address", "peer"))
+            iface = _str(p, pw + ".iface", port.get("iface"), IFACE_RE)
+            peer = _str(p, pw + ".peer", port.get("peer"), HOST_RE)
+            addr = _str(p, pw + ".address", port.get("address"))
+            iface_addr = None
+            if addr is not None:
+                try:
+                    iface_addr = ipaddress.IPv4Interface(addr)
+                    if "/" not in addr:
+                        raise ValueError("needs a prefix length, e.g. 10.10.12.11/24")
+                except ValueError as e:
+                    p.add(pw + ".address", "%r is not IPv4 address/prefix: %s" % (addr, e))
+                    iface_addr = None
+            ports.append({"iface": iface, "address": iface_addr, "peer": peer})
+        out_machines.append({"name": mname, "host": host, "ports": ports})
+    names = [m["name"] for m in out_machines]
+    for n in sorted({n for n in names if n is not None and names.count(n) > 1}):
+        p.add("machines", "name %r appears more than once (give each machine a distinct name)" % n)
+    by_name = {m["name"]: i for i, m in enumerate(out_machines) if m["name"] is not None}
+    for i, m in enumerate(out_machines):
+        for j, port in enumerate(m["ports"]):
+            pw = "machines[%d].ports[%d]" % (i, j)
+            if port["peer"] is None or port["address"] is None:
+                continue
+            if port["peer"] not in by_name:
+                p.add(pw + ".peer", "%r is not a machine name" % port["peer"])
+                continue
+            back = [q for q in out_machines[by_name[port["peer"]]]["ports"]
+                    if q["peer"] == m["name"] and q["address"] is not None]
+            if not back:
+                p.add(pw, "%s lists no port back to %s (a ring cable has two ends)" % (port["peer"], m["name"]))
+            elif not any(q["address"].network == port["address"].network and q["address"].ip != port["address"].ip
+                         for q in back):
+                p.add(pw, "%s and %s have no port pair on one subnet (%s)" % (m["name"], port["peer"],
+                                                                              port["address"].network))
+
+    topo = None
+    if out_machines:
+        try:
+            topo = topology(len(out_machines))
+        except ClusterError as e:
+            p.add("machines", str(e))
+    places = placement(len(out_machines)) if topo else []
+    for s, ranks in enumerate(places):
+        hosts = [out_machines[i]["host"] for i in sorted(set(ranks))]
+        for h in sorted({h for h in hosts if hosts.count(h) > 1}):
+            p.add("machines", "stage %d uses host %r for two machines; a stage's machines must be distinct hosts" % (s, h))
+
+    # network
+    net = _obj(p, "network", doc.get("network"))
+    p.unknown("network", net, ("session_port", "nccl_bootstrap_iface", "nccl_ib_hca", "relays", "serve_copy"))
+    session_port = _int(p, "network.session_port", net.get("session_port"), 1024, 65000)
+    boot_iface = _str(p, "network.nccl_bootstrap_iface", net.get("nccl_bootstrap_iface"), IFACE_RE)
+    hcas = net.get("nccl_ib_hca")
+    if not isinstance(hcas, list) or not hcas or not all(isinstance(h, str) and HCA_RE.match(h) for h in hcas):
+        p.add("network.nccl_ib_hca", "must be a non-empty list of RDMA device names (ibv_devices)")
+        hcas = []
+    relays = _obj(p, "network.relays", net.get("relays"), required=False)
+    for k, v in relays.items():
+        if k not in by_name or v not in by_name:
+            p.add("network.relays", "%r -> %r: both must be machine names" % (k, v))
+    prefixes = {port["address"].network.prefixlen for m in out_machines for port in m["ports"]
+                if port["address"] is not None}
+    if len(prefixes) > 1:
+        p.add("machines", "ring ports use different prefix lengths %s; NCCL_IB_SUBNET_PREFIX_LEN is one value"
+              % sorted(prefixes))
+
+    # paths
+    paths_in = _obj(p, "paths", doc.get("paths"))
+    p.unknown("paths", paths_in, PATH_KEYS)
+    for key in ("checkpoint", "work_root"):
+        if key not in paths_in:
+            p.add("paths." + key, "is required")
+    for key, value in paths_in.items():
+        if key in PATH_KEYS and not (isinstance(value, str) and re.match(r"^(/|\{(work_root|checkpoint|release_dir)\})", value)):
+            p.add("paths." + key, "must be an absolute host path (or start with {work_root}), got %r" % (value,))
+    for key in ("checkpoint", "work_root"):
+        if key in paths_in and isinstance(paths_in[key], str) and not paths_in[key].startswith("/"):
+            p.add("paths." + key, "must be an absolute host path, no placeholders")
+
+    nccl = _obj(p, "nccl", doc.get("nccl"))
+    p.unknown("nccl", nccl, ("lib_sha256",))
+    nccl_sha = _str(p, "nccl.lib_sha256", nccl.get("lib_sha256"), SHA_RE)
+
+    fe = _obj(p, "frontend", doc.get("frontend"))
+    p.unknown("frontend", fe, ("listen", "api_key_file"))
+    listen = _str(p, "frontend.listen", fe.get("listen"))
+    if listen is not None:
+        host_part, _, port_part = listen.rpartition(":")
+        if not host_part or not port_part.isdigit() or not 0 < int(port_part) < 65536:
+            p.add("frontend.listen", "must be ADDRESS:PORT, got %r" % listen)
+    api_key = _str(p, "frontend.api_key_file", fe.get("api_key_file"))
+    if api_key is not None and not api_key.startswith("/"):
+        p.add("frontend.api_key_file", "must be an absolute host path")
+
+    build = _obj(p, "build", doc.get("build"), required=False)
+    p.unknown("build", build, ("machine",))
+    build_machine = build.get("machine", names[0] if names else None)
+    if build_machine not in by_name:
+        p.add("build.machine", "%r is not a machine name" % (build_machine,))
+
+    serve = _obj(p, "serve", doc.get("serve"), required=False)
+    p.unknown("serve", serve, tuple(SERVE_CONF) + ("extra_rank_env", "extra_rank_mounts"))
+    for key in SERVE_INT_KEYS:
+        if key in serve:
+            _int(p, "serve." + key, serve[key], 0, 1 << 40)
+    if "prefill_scheduling" in serve and serve["prefill_scheduling"] not in ("adaptive", "fixed"):
+        p.add("serve.prefill_scheduling", "must be 'adaptive' or 'fixed'")
+    for key in ("extra_rank_env", "extra_rank_mounts"):
+        v = serve.get(key, [])
+        if not isinstance(v, list) or not all(isinstance(x, str) and x and "\n" not in x for x in v):
+            p.add("serve." + key, "must be a list of non-empty one-line strings")
+    for i, env in enumerate(serve.get("extra_rank_env", []) if isinstance(serve.get("extra_rank_env"), list) else []):
+        if isinstance(env, str) and not re.match(r"^[A-Z_][A-Z0-9_]*=", env):
+            p.add("serve.extra_rank_env[%d]" % i, "must be NAME=VALUE, got %r" % env)
+
+    prev = _obj(p, "previous", doc.get("previous"), required=False)
+    p.unknown("previous", prev, ("unit", "frontend", "containers"))
+    for i, item in enumerate(prev.get("containers", [])):
+        if not isinstance(item, str) or ":" not in item:
+            p.add("previous.containers[%d]" % i, "must be HOST:CONTAINER")
+
+    overlay = doc.get("overlay")
+    if overlay is not None:
+        overlay = _obj(p, "overlay", overlay)
+        p.unknown("overlay", overlay, ("patch", "sha256"))
+        patch = _str(p, "overlay.patch", overlay.get("patch"), required=False)
+        if patch is not None and not patch.startswith("/"):
+            p.add("overlay.patch", "must be an absolute host path")
+        _str(p, "overlay.sha256", overlay.get("sha256"), SHA_RE)
+
+    req = _obj(p, "requirements", doc.get("requirements"), required=False)
+    p.unknown("requirements", req, ("min_mem_total_bytes", "min_disk_free_bytes"))
+    for key in req:
+        _int(p, "requirements." + key, req[key], 0, 1 << 50)
+
+    if p.items:
+        raise ClusterError("\n".join(p.items))
+    cluster = {
+        "name": name, "ssh_user": user, "image": image, "machines": out_machines, "topology": topo,
+        "placement": places, "session_port": session_port, "nccl_bootstrap_iface": boot_iface, "nccl_ib_hca": hcas,
+        "nccl_ib_subnet_prefix_len": prefixes.pop() if prefixes else 24, "relays": relays,
+        "serve_copy_explicit": net.get("serve_copy"), "paths_in": paths_in, "nccl_lib_sha256": nccl_sha,
+        "listen": listen, "api_key_file": api_key, "build_machine": build_machine, "serve": serve,
+        "previous": prev, "overlay": overlay, "requirements": req,
+    }
+    # Derivations that can fail on a well-formed file (missing link, bad template, bad copy plan).
+    cluster["stages"] = [_stage(cluster, s) for s in range(topo[1])]
+    cluster["serve_copy"] = _serve_copy(cluster)
+    return cluster
+
+
+# ---- derivations ------------------------------------------------------------------------------------------
+def _expand(template: str, values: Dict[str, str], where: str, allow: Sequence[str] = ()) -> str:
+    out = template
+    for key, value in values.items():
+        out = out.replace("{%s}" % key, value)
+    left = [k for k in re.findall(r"\{([a-z_]+)\}", out) if k not in allow]
+    if left:
+        raise ClusterError("%s: unknown placeholder(s) %s in %r (known: %s)" % (
+            where, ", ".join("{%s}" % k for k in left), template, ", ".join("{%s}" % k for k in values)))
+    return out
+
+
+def stage_generation(cluster: dict, stage: int) -> str:
+    return cluster["name"] if cluster["topology"][1] == 1 else "%s-s%d" % (cluster["name"], stage)
+
+
+def stage_paths(cluster: dict, stage: int) -> Dict[str, Any]:
+    pin = cluster["paths_in"]
+    base = {"work_root": pin["work_root"].rstrip("/") or "/", "generation": stage_generation(cluster, stage),
+            "checkpoint": pin["checkpoint"]}
+    out: Dict[str, Any] = {"work_root": base["work_root"], "checkpoint": base["checkpoint"]}
+    for key in ("release_dir", "stage_dir", "snapshot_dir", "build_tree", "gpu_lock", "gates_dir", "persist_dir",
+                "target_stages", "target_work_dir", "nccl_lib_dir", "frontend_runtime_dir"):
+        allow = ("rank",) if key == "stage_dir" else ()
+        out[key] = _expand(pin.get(key, PATH_DEFAULTS[key]), base, "paths." + key, allow)
+    out["tokenizer"] = _expand(pin.get("tokenizer", PATH_DEFAULTS["tokenizer"]),
+                               dict(base, release_dir=out["release_dir"]), "paths.tokenizer")
+    if "{rank}" not in out["stage_dir"]:
+        raise ClusterError("paths.stage_dir: must contain {rank} (one stage directory per rank)")
+    for key, value in out.items():
+        if not value.startswith("/") or "/../" in value + "/" or "//" in value:
+            raise ClusterError("paths.%s: expands to %r, not a normalized absolute path" % (key, value))
+    out["stages"] = [out["stage_dir"].replace("{rank}", str(r)) for r in range(RANKS)]
+    return out
+
+
+def _port_toward(cluster: dict, a: int, b: int) -> Optional[ipaddress.IPv4Interface]:
+    """Machine a's ring address on its cable to machine b (None if not adjacent)."""
+    ma, mb = cluster["machines"][a], cluster["machines"][b]
+    theirs = [q["address"] for q in mb["ports"] if q["peer"] == ma["name"]]
+    for port in ma["ports"]:
+        if port["peer"] == mb["name"] and any(t.network == port["address"].network for t in theirs):
+            return port["address"]
+    return None
+
+
+def _stage(cluster: dict, s: int) -> dict:
+    ranks = cluster["placement"][s]
+    machines = cluster["machines"]
+    index = {m["name"]: i for i, m in enumerate(machines)}
+    leader, follower = ["-"], ["-"]
+    for r in range(1, RANKS):
+        a, b = ranks[0], ranks[r]
+        if a == b:
+            leader.append("-"); follower.append("-")  # virtual rank on the leader's machine (plan A3)
+            continue
+        la, fa = _port_toward(cluster, a, b), _port_toward(cluster, b, a)
+        if la is None:
+            via = cluster["relays"].get(machines[b]["name"])
+            if via is None:
+                raise ClusterError(
+                    "stage %d rank %d: %s has no ring cable to rank 0's %s; add network.relays {%r: MACHINE} naming "
+                    "a machine cabled to both (it forwards the session link; routes are the operator's, see "
+                    "CLUSTER.md)" % (s, r, machines[b]["name"], machines[a]["name"], machines[b]["name"]))
+            v = index[via]
+            la, fa = _port_toward(cluster, a, v), _port_toward(cluster, b, v)
+            if la is None or fa is None:
+                raise ClusterError("network.relays: %s is not cabled to both %s and %s" % (
+                    via, machines[a]["name"], machines[b]["name"]))
+        leader.append(str(la.ip)); follower.append(str(fa.ip))
+    paths = stage_paths(cluster, s)
+    return {"index": s, "generation": stage_generation(cluster, s), "ranks": ranks,
+            "hosts": [machines[i]["host"] for i in ranks], "leader_addr": leader, "follower_addr": follower,
+            "port": cluster["session_port"] + 2 * s, "paths": paths, "virtual": len(set(ranks)) < RANKS}
+
+
+def _serve_copy(cluster: dict) -> List[Tuple[str, str, str]]:
+    """Ring hops that carry a new serve from the build machine to every other host: (from, address, to)."""
+    machines = cluster["machines"]
+    index = {m["name"]: i for i, m in enumerate(machines)}
+    start = index[cluster["build_machine"]]
+    hosts = {m["host"] for m in machines}
+    explicit = cluster["serve_copy_explicit"]
+    hops: List[Tuple[int, int]] = []
+    if explicit is not None:
+        if not isinstance(explicit, list):
+            raise ClusterError("network.serve_copy: must be a list of [FROM, TO] machine names")
+        have = {start}
+        for k, hop in enumerate(explicit):
+            if not (isinstance(hop, list) and len(hop) == 2 and all(h in index for h in hop)):
+                raise ClusterError("network.serve_copy[%d]: must be [FROM, TO] machine names, got %r" % (k, hop))
+            a, b = index[hop[0]], index[hop[1]]
+            if a not in have:
+                raise ClusterError("network.serve_copy[%d]: %s has no copy yet" % (k, hop[0]))
+            if _port_toward(cluster, a, b) is None:
+                raise ClusterError("network.serve_copy[%d]: %s and %s share no ring cable" % (k, hop[0], hop[1]))
+            hops.append((a, b)); have.add(b)
+        missing = {machines[i]["host"] for i in range(len(machines))} - {machines[i]["host"] for i in have}
+        if missing:
+            raise ClusterError("network.serve_copy: never reaches %s" % ", ".join(sorted(missing)))
+    else:  # breadth-first over the ring cables, machine order breaking ties
+        have, queue = {start}, [start]
+        while queue:
+            a = queue.pop(0)
+            for b in range(len(machines)):
+                if b not in have and machines[b]["host"] not in {machines[i]["host"] for i in have} \
+                        and _port_toward(cluster, a, b) is not None:
+                    hops.append((a, b)); have.add(b); queue.append(b)
+        reached = {machines[i]["host"] for i in have}
+        if reached != hosts and len(hosts) > 1:
+            raise ClusterError("ring cables do not connect %s to %s; set network.serve_copy or fix machines[].ports"
+                               % (cluster["build_machine"], ", ".join(sorted(hosts - reached))))
+    return [(machines[a]["host"], str(_port_toward(cluster, a, b).ip), machines[b]["host"]) for a, b in hops]
+
+
+# ---- rendering ----------------------------------------------------------------------------------------------
+def _q(value: Any) -> str:
+    return shlex.quote(str(value))
+
+
+def _arr(values: Sequence[Any]) -> str:
+    return "(" + " ".join(_q(v) for v in values) + ")"
+
+
+def render_conf(cluster: dict, stage: int = 0) -> str:
+    """The tp4.sh conf of one stage group (bash, sourced by tp4.sh, redeploy.sh, gate.sh, ...)."""
+    st = cluster["stages"][stage]
+    if st["virtual"]:
+        m, p = cluster["topology"]
+        raise ClusterError(
+            "topology (%d, %d): %d machine(s) per stage host 4/%d virtual TP4 ranks each; tp4.sh launches one rank "
+            "per machine today (virtual-rank hosting is plan A3, the paged expert pool A4)" % (m, p, m, m))
+    paths, serve, prev = st["paths"], cluster["serve"], cluster["previous"]
+    lines = [
+        "# Rendered by mirage_cluster.py from %s (%s); do not edit: change the cluster file and" % (
+            cluster.get("source", "the cluster file"), SCHEMA),
+        "# re-render. Sourced by tp4.sh, autoresearch/redeploy.sh, autoresearch/harness.py and ops/*.sh.",
+        "# Topology (%d hosts per stage, %d stage(s)); this conf: stage %d." % (
+            cluster["topology"][0], cluster["topology"][1], stage),
+        "GENERATION=" + _q(st["generation"]),
+        "PIPELINE_STAGES=%d" % cluster["topology"][1],
+        "PIPELINE_STAGE=%d" % stage,
+        "SSH_USER=" + _q(cluster["ssh_user"]),
+        "RELEASE_DIR=" + _q(paths["release_dir"]),
+        "IMAGE=" + _q(cluster["image"]),
+        "NCCL_LIB_DIR=" + _q(paths["nccl_lib_dir"]),
+        "NCCL_LIB_SHA256=" + cluster["nccl_lib_sha256"],
+        "NCCL_SOCKET_IFNAME=" + _q(cluster["nccl_bootstrap_iface"]),
+        "NCCL_IB_HCA=" + _q("=" + ",".join(cluster["nccl_ib_hca"])),
+        "NCCL_IB_SUBNET_PREFIX_LEN=%d" % cluster["nccl_ib_subnet_prefix_len"],
+        "HOSTS=" + _arr(st["hosts"]),
+        "STAGES=" + _arr(paths["stages"]),
+        "PORT=%d" % st["port"],
+        "LEADER_ADDR=" + _arr(st["leader_addr"]),
+        "FOLLOWER_ADDR=" + _arr(st["follower_addr"]),
+        "SERVER_ADDR=" + _q(cluster["listen"]),
+        "FRONTEND_RUNTIME_DIR=" + _q(paths["frontend_runtime_dir"]),
+        "TOKENIZER=" + _q(paths["tokenizer"]),
+        "API_KEY_FILE=" + _q(cluster["api_key_file"]),
+        "UNIT=" + _q("mirage-%s.service" % st["generation"]),
+    ]
+    for key, conf_key in SERVE_CONF.items():
+        value = serve.get(key, SERVE_DEFAULTS.get(key))
+        if value is not None:
+            lines.append("%s=%s" % (conf_key, _q(value)))
+    lines += [
+        "CURRENT_UNIT=" + _q(prev.get("unit", "")),
+        "CURRENT_FRONTEND=" + _q(prev.get("frontend", "")),
+        "CURRENT_CONTAINERS=" + _arr(prev.get("containers", [])),
+        "EXTRA_RANK_ENV=" + _arr(_expand_list(serve.get("extra_rank_env", []), paths, st)),
+        "EXTRA_RANK_MOUNTS=" + _arr(_expand_list(serve.get("extra_rank_mounts", []), paths, st)),
+        "# Operations: build machine and tree, locks, gate and snapshot dirs, the serve copy over the ring.",
+        "BUILD_HOST=" + _q(cluster["machines"][[m["name"] for m in cluster["machines"]].index(
+            cluster["build_machine"])]["host"]),
+        "BUILD_TREE=" + _q(paths["build_tree"]),
+        "GPU_LOCK=" + _q(paths["gpu_lock"]),
+        "GATES_DIR=" + _q(paths["gates_dir"]),
+        "SNAPSHOT_DIR=" + _q(paths["snapshot_dir"]),
+        "PERSIST_DIR=" + _q(paths["persist_dir"]),
+        "TARGET_STAGES=" + _q(paths["target_stages"]),
+        "TARGET_WORK_DIR=" + _q(paths["target_work_dir"]),
+        "SERVE_COPY=" + _arr(" ".join(h) for h in cluster["serve_copy"]),
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _expand_list(values: Sequence[str], paths: dict, st: dict) -> List[str]:
+    # {work_root} and {generation} only: a literal {rank} stays for the serve to expand per rank.
+    keep = ("rank",)
+    return [_expand(v, {"work_root": paths["work_root"], "generation": st["generation"]}, "serve", keep)
+            for v in values]
+
+
+def topology_doc(cluster: dict) -> dict:
+    m, p = cluster["topology"]
+    return {
+        "schema": "mirage.cluster.topology.v1", "name": cluster["name"], "machines": len(cluster["machines"]),
+        "hosts_per_stage": m, "stages": p, "virtual_ranks_per_host": RANKS // m,
+        "checkpoint": cluster["paths_in"]["checkpoint"], "overlay": cluster["overlay"],
+        "launchable_by_tp4_sh": not any(s["virtual"] for s in cluster["stages"]) and p == 1,
+        "pipeline": [{"stage": s["index"], "generation": s["generation"], "port": s["port"],
+                      "ranks": [{"rank": r, "machine": cluster["machines"][i]["name"], "host": s["hosts"][r],
+                                 "stage_dir": s["paths"]["stages"][r]} for r, i in enumerate(s["ranks"])]}
+                     for s in cluster["stages"]],
+        "serve_copy": [list(h) for h in cluster["serve_copy"]],
+    }
+
+
+def render(cluster: dict, out: Path) -> List[Path]:
+    out.mkdir(parents=True, exist_ok=True)
+    written = [out / "topology.json"]
+    written[0].write_text(json.dumps(topology_doc(cluster), indent=1) + "\n")
+    for s in range(cluster["topology"][1]):
+        path = out / ("stage%d.conf" % s)
+        path.write_text(render_conf(cluster, s))
+        written.append(path)
+    return written
+
+
+RING_ENV_KEYS = ("NCCL_IB_HCA", "NCCL_SOCKET_IFNAME", "NCCL_IB_SUBNET_PREFIX_LEN")
+
+
+def render_ring_env(template: str, values: Dict[str, str]) -> str:
+    """tp4-ring.env with the cluster's NCCL interface lines (the same substitution tp4.sh prepare does)."""
+    out = template
+    for key in RING_ENV_KEYS:
+        out, n = re.subn(r"(?m)^%s=.*$" % key, lambda _m, k=key: "%s=%s" % (k, values[k]), out)
+        if n != 1:
+            raise ClusterError("tp4-ring.env: expected one %s= line, found %d" % (key, n))
+    return out
+
+
+# ---- persistence --------------------------------------------------------------------------------------------
+def render_persist(cluster: dict) -> Dict[str, str]:
+    """Rank 0's autostart script and systemd user unit (stage 0; tp4.sh's one-group topology)."""
+    st = cluster["stages"][0]
+    paths = st["paths"]
+    unit = "mirage-%s.service" % st["generation"]
+    links = " ".join("%s>%s" % (a, b) for a, b in zip(st["leader_addr"][1:], st["follower_addr"][1:]) if a != "-")
+    script = """#!/bin/bash
+# Rendered by mirage_cluster.py from {source}: the boot path of rank 0 + the frontend ({generation}).
+# Run by the user unit {unit} (Restart=on-failure). Followers restart on their own
+# (docker --restart unless-stopped, set by autoresearch/redeploy.sh).
+#  1. wait until every session-star link answers (direct cables and relayed routes come up late)
+#  2. drop the page cache and compact memory (a big cache makes Rule H admission fail)
+#  3. exec the frontend, which attaches rank 0's container
+set -u
+LINKS="{links}"
+deadline=$(( $(date +%s) + 900 ))
+for link in $LINKS; do
+  from=${{link%%>*}} to=${{link#*>}}
+  until ping -c 1 -W 2 -I "$from" "$to" >/dev/null 2>&1; do
+    [ "$(date +%s)" -lt "$deadline" ] || {{ echo "tp4-autostart: $from -> $to unreachable after 900 s" >&2; exit 1; }}
+    sleep 5
+  done
+  echo "tp4-autostart: link $from -> $to up"
+done
+docker run --rm --privileged --network none --user 0:0 --entrypoint /bin/sh {image} -c \\
+  'sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory; grep MemAvailable /proc/meminfo'
+exec /usr/bin/python3 -B {frontend}
+""".format(source=cluster.get("source", "the cluster file"), generation=st["generation"], unit=unit, links=links,
+           image=_q(cluster["image"]), frontend=_q(paths["release_dir"] + "/frontend.py"))
+    unit_text = """# Rendered by mirage_cluster.py from {source}.
+[Unit]
+Description=Mirage DeepSeek-V4.1 rank 0 + frontend ({generation})
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=/bin/bash {script}
+Restart=on-failure
+RestartSec=30
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target
+""".format(source=cluster.get("source", "the cluster file"), generation=st["generation"],
+           script=paths["persist_dir"] + "/tp4-autostart.sh")
+    return {"tp4-autostart.sh": script, unit: unit_text}
+
+
+def persist_commands(cluster: dict, files_dir: Path) -> List[List[str]]:
+    """(argv, stdin file or '') pairs installing the persistence files on rank 0's host."""
+    st = cluster["stages"][0]
+    dest = "%s@%s" % (cluster["ssh_user"], st["hosts"][0])
+    persist = st["paths"]["persist_dir"]
+    unit = "mirage-%s.service" % st["generation"]
+    ssh = ["ssh", "-o", "BatchMode=yes", dest]
+    return [
+        ssh + ["mkdir -p %s ~/.config/systemd/user && cat > %s && chmod 755 %s" % (
+            _q(persist), _q(persist + "/tp4-autostart.sh"), _q(persist + "/tp4-autostart.sh"))],
+        [str(files_dir / "tp4-autostart.sh")],
+        ssh + ["cat > ~/.config/systemd/user/%s" % _q(unit)], [str(files_dir / unit)],
+        ssh + ["systemctl --user daemon-reload && systemctl --user enable %s && loginctl enable-linger" % _q(unit)],
+        [""],
+    ]
+
+
+# ---- host probes (read-only) --------------------------------------------------------------------------------
+CHECK_PY = r"""
+import json, os, subprocess, sys
+a = json.loads(sys.argv[1])
+res = {"problems": [], "notes": []}
+def run(*argv):
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+        return p.returncode, p.stdout.strip()
+    except Exception as e:
+        return 127, str(e)
+rc, out = run("nvidia-smi", "--query-gpu=name", "--format=csv,noheader")
+res["gpu"] = out if rc == 0 else None
+if rc != 0: res["problems"].append("nvidia-smi failed (no GPU or driver)")
+mem = dict(l.split(":", 1) for l in open("/proc/meminfo"))
+res["mem_total"] = int(mem["MemTotal"].split()[0]) * 1024
+res["mem_available"] = int(mem["MemAvailable"].split()[0]) * 1024
+if res["mem_total"] < a["min_mem_total"]:
+    res["problems"].append("MemTotal %d < %d (the profiles' TP4_MEM_TOTAL_BYTES)" % (res["mem_total"], a["min_mem_total"]))
+root = a["work_root"]
+probe = root
+while not os.path.exists(probe): probe = os.path.dirname(probe)
+st = os.statvfs(probe)
+res["disk_free"] = st.f_bavail * st.f_frsize
+if res["disk_free"] < a["min_disk_free"]:
+    res["problems"].append("free space under %s %d < %d" % (probe, res["disk_free"], a["min_disk_free"]))
+if not os.path.isdir(root): res["notes"].append("work_root %s does not exist yet" % root)
+rc, out = run("docker", "version", "--format", "{{.Server.Version}}")
+res["docker"] = out if rc == 0 else None
+if rc != 0: res["problems"].append("docker unusable by this user: " + out[-200:])
+elif run("docker", "image", "inspect", "--format", "{{.Id}}", a["image"])[0] != 0:
+    res["problems"].append("image %s missing" % a["image"])
+for dev in ["rdma_cm"] + ["uverbs%d" % i for i in range(4)]:
+    if not os.path.exists("/dev/infiniband/" + dev): res["problems"].append("missing /dev/infiniband/" + dev)
+for port in a["ports"]:
+    iface = port["iface"]
+    try: state = open("/sys/class/net/%s/operstate" % iface).read().strip()
+    except OSError: state = "absent"
+    rc, out = run("ip", "-o", "-4", "addr", "show", "dev", iface)
+    if state != "up": res["problems"].append("ring port %s is %s" % (iface, state))
+    if (" %s " % port["address"]) not in (out + " "): res["problems"].append("ring port %s lacks %s" % (iface, port["address"]))
+    rc, _ = run("ping", "-c", "2", "-W", "2", "-I", port["address"].split("/")[0], port["peer_address"])
+    if rc != 0: res["problems"].append("ring %s -> %s (%s) does not answer" % (iface, port["peer"], port["peer_address"]))
+lib = os.path.join(a["nccl_lib_dir"], "libnccl.so.2.30.7")
+if not os.path.isfile(lib): res["problems"].append("patched NCCL missing: " + lib)
+if not os.path.isdir(a["checkpoint"]):
+    (res["problems"] if a["needs_checkpoint"] else res["notes"]).append("checkpoint %s not on this host" % a["checkpoint"])
+print(json.dumps(res))
+"""
+
+
+def _ssh(cluster: dict, host: str, command: str, stdin: Optional[str] = None, timeout: int = 120):
+    return subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+                           "%s@%s" % (cluster["ssh_user"], host), command],
+                          input=stdin, capture_output=True, text=True, timeout=timeout)
+
+
+def check(cluster: dict, out=sys.stdout) -> int:
+    machines = cluster["machines"]
+    req = cluster["requirements"]
+    paths = cluster["stages"][0]["paths"]
+    index = {m["name"]: i for i, m in enumerate(machines)}
+    bad = 0
+    m, p = cluster["topology"]
+    print("topology: %d machine(s) -> %d host(s) per stage x %d stage(s)" % (len(machines), m, p), file=out)
+    if any(s["virtual"] for s in cluster["stages"]):
+        print("NOTE virtual-rank stages: tp4.sh cannot launch this topology yet (plan A3/A4)", file=out)
+    done = set()
+    for i, mach in enumerate(machines):
+        if mach["host"] in done:
+            continue
+        done.add(mach["host"])
+        ports = []
+        for port in mach["ports"]:
+            peer = machines[index[port["peer"]]]
+            peer_addr = next(str(q["address"].ip) for q in peer["ports"]
+                             if q["peer"] == mach["name"] and q["address"].network == port["address"].network)
+            ports.append({"iface": port["iface"], "address": str(port["address"]), "peer": port["peer"],
+                          "peer_address": peer_addr})
+        args = {"min_mem_total": req.get("min_mem_total_bytes", DEFAULT_MIN_MEM_TOTAL),
+                "min_disk_free": req.get("min_disk_free_bytes", 0), "work_root": paths["work_root"],
+                "image": cluster["image"], "ports": ports, "nccl_lib_dir": paths["nccl_lib_dir"],
+                "checkpoint": paths["checkpoint"], "needs_checkpoint": mach["name"] == cluster["build_machine"]}
+        try:
+            r = _ssh(cluster, mach["host"], "python3 - %s" % _q(json.dumps(args)), stdin=CHECK_PY)
+            res = json.loads(r.stdout.strip().splitlines()[-1]) if r.returncode == 0 else None
+        except (subprocess.TimeoutExpired, ValueError, IndexError):
+            r, res = None, None
+        if res is None:
+            bad = 1
+            print("== %s (%s): UNREACHABLE or probe failed: %s" % (
+                mach["name"], mach["host"], (r.stderr.strip()[-300:] if r is not None else "timeout")), file=out)
+            continue
+        print("== %s (%s): gpu=%s mem_total=%.1fGiB mem_available=%.1fGiB disk_free=%.0fGiB docker=%s" % (
+            mach["name"], mach["host"], res.get("gpu"), res["mem_total"] / 2**30, res["mem_available"] / 2**30,
+            res["disk_free"] / 2**30, res.get("docker")), file=out)
+        for note in res["notes"]:
+            print("  note: " + note, file=out)
+        for problem in res["problems"]:
+            print("  PROBLEM " + problem, file=out)
+            bad = 1
+    print("check %s" % ("FAIL" if bad else "PASS"), file=out)
+    return bad
+
+
+def status(cluster: dict, out=sys.stdout) -> int:
+    for st in cluster["stages"]:
+        gen = st["generation"]
+        print("== stage %d %s" % (st["index"], gen), file=out)
+        for r, host in enumerate(st["hosts"]):
+            r_ = _ssh(cluster, host, "docker ps -a --filter %s --format '{{.Names}} {{.Status}}'; "
+                                     "grep MemAvailable /proc/meminfo" % _q("label=mirage.tp4=" + gen), timeout=60)
+            print("rank %d %s: %s" % (r, host, " | ".join(r_.stdout.split("\n")).strip(" |") or r_.stderr.strip()),
+                  file=out)
+        r_ = _ssh(cluster, st["hosts"][0], "systemctl --user is-active %s; curl --noproxy '*' -s -m 5 %s" % (
+            _q("mirage-%s.service" % gen), _q("http://%s/healthz" % cluster["listen"])), timeout=60)
+        print("unit + healthz: " + " ".join(r_.stdout.split()), file=out)
+    return 0
+
+
+# ---- bash conf reader (for harness.py and tests) ---------------------------------------------------------------
+def conf_values(conf: os.PathLike, names: Sequence[str]) -> Dict[str, Any]:
+    """Source a bash conf and return the named variables (arrays as lists, unset as None)."""
+    script = 'source "$1"; shift; for n in "$@"; do declare -p "$n" 2>/dev/null || echo "unset $n"; done'
+    r = subprocess.run(["bash", "-c", script, "conf", str(conf), *names], capture_output=True, text=True,
+                       check=True)
+    out: Dict[str, Any] = {}
+    for line in r.stdout.splitlines():
+        if line.startswith("unset "):
+            out[line[6:]] = None
+            continue
+        m = re.match(r"^declare -(\S+) ([A-Za-z_][A-Za-z0-9_]*)=(.*)$", line)
+        if not m:
+            continue
+        flags, name, value = m.groups()
+        if "a" in flags:
+            body = value[1:-1] if value.startswith("(") else ""
+            items = re.findall(r'\[\d+\]="((?:[^"\\]|\\.)*)"', body)
+            out[name] = [re.sub(r'\\(.)', r'\1', x) for x in items]
+        else:
+            out[name] = shlex.split(value)[0] if value else ""
+    return out
+
+
+# ---- CLI ---------------------------------------------------------------------------------------------------------
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("validate").add_argument("cluster")
+    sub.add_parser("topology").add_argument("machines", type=int)
+    r = sub.add_parser("render"); r.add_argument("cluster"); r.add_argument("--out", required=True)
+    sub.add_parser("check").add_argument("cluster")
+    sub.add_parser("status").add_argument("cluster")
+    re_ = sub.add_parser("ring-env", help="tp4-ring.env TEMPLATE with a conf's cluster lines (used by tp4.sh)")
+    re_.add_argument("template")
+    for key in RING_ENV_KEYS:
+        re_.add_argument("--" + key.lower().replace("_", "-"), required=True)
+    ps = sub.add_parser("persist"); ps.add_argument("cluster"); ps.add_argument("--out", required=True)
+    ps.add_argument("--install", action="store_true", help="print the install commands")
+    ps.add_argument("--apply", action="store_true", help="with --install: run them (refuses to overwrite)")
+    ps.add_argument("--replace", action="store_true", help="with --apply: overwrite differing installed files")
+    a = ap.parse_args(argv)
+    try:
+        if a.cmd == "topology":
+            m, p = topology(a.machines)
+            print(json.dumps({"machines": a.machines, "hosts_per_stage": m, "stages": p,
+                              "virtual_ranks_per_host": RANKS // m}))
+            return 0
+        if a.cmd == "ring-env":
+            values = {k: getattr(a, k.lower()) for k in RING_ENV_KEYS}
+            sys.stdout.write(render_ring_env(Path(a.template).read_text(), values))
+            return 0
+        cluster = load(a.cluster)
+        if a.cmd == "validate":
+            print("%s: valid; topology %s" % (a.cluster, cluster["topology"]))
+            return 0
+        if a.cmd == "render":
+            for path in render(cluster, Path(a.out)):
+                print(path)
+            return 0
+        if a.cmd == "check":
+            return check(cluster)
+        if a.cmd == "status":
+            return status(cluster)
+        if a.cmd == "persist":
+            out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
+            files = render_persist(cluster)
+            for name, text in files.items():
+                (out / name).write_text(text)
+                print(out / name)
+            if not a.install:
+                return 0
+            cmds = persist_commands(cluster, out)
+            for argv_, stdin in zip(cmds[0::2], cmds[1::2]):
+                print(" ".join(_q(x) for x in argv_) + (" < " + _q(stdin[0]) if stdin[0] else ""))
+            if not a.apply:
+                return 0
+            return _persist_apply(cluster, out, files, cmds, a.replace)
+    except ClusterError as e:
+        print("mirage_cluster: " + str(e).replace("\n", "\nmirage_cluster: "), file=sys.stderr)
+        return 2
+    return 2
+
+
+def _persist_apply(cluster: dict, out: Path, files: Dict[str, str], cmds, replace: bool) -> int:
+    st = cluster["stages"][0]
+    installed = {"tp4-autostart.sh": st["paths"]["persist_dir"] + "/tp4-autostart.sh"}
+    unit = [n for n in files if n.endswith(".service")][0]
+    installed[unit] = "~/.config/systemd/user/" + unit
+    for name, path in installed.items():
+        r = _ssh(cluster, st["hosts"][0], "cat %s 2>/dev/null || true" % (
+            path if path.startswith("~/") else _q(path)))
+        if r.stdout and r.stdout != files[name] and not replace:
+            print("persist: %s on %s differs from the rendered file; diff it, then rerun with --replace"
+                  % (path, st["hosts"][0]), file=sys.stderr)
+            return 1
+    for argv_, stdin in zip(cmds[0::2], cmds[1::2]):
+        with open(stdin[0], "rb") if stdin[0] else open(os.devnull, "rb") as f:
+            if subprocess.run(argv_, stdin=f).returncode:
+                return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

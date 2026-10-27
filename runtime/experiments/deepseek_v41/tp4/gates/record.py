@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Runs ON spark-2a59: replays requests.jsonl against the TP4 frontend one at a time and
+"""Runs ON rank 0's host: replays requests.jsonl against the TP4 frontend one at a time and
 records every stream delta with its arrival time (per-verify bursts), the block structure
 and rank 0's [v41-speculation] counter line before/after each request.
 Uses ar_probe's endpoint and key (the key is never printed).
@@ -15,10 +15,12 @@ import time
 
 import ar_probe  # noqa: E402
 
-CONTAINER = os.environ.get("D1_RANK0_CONTAINER", "mirage-tp4-20261022-v1-r0")  # rank 0 container for the counter lines
+CONTAINER = os.environ.get("MIRAGE_TP4_RANK0_CONTAINER")  # rank 0 container for the counter lines (gate.sh sets it)
 
 
 def spec_line():
+    if not CONTAINER:
+        return None
     try:
         out = subprocess.run(["docker", "logs", "--tail", "300", CONTAINER], capture_output=True, text=True,
                              timeout=30)

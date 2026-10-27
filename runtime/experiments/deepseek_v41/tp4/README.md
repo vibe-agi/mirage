@@ -19,10 +19,14 @@ the ring with the patched 2.30.7 (`tp4-ring.env`).
 
 ## Files
 
+- `mirage_cluster.py` + `CLUSTER.md` - the cluster file (`mirage.cluster.v1`, one JSON file: machines in rank
+  order, ring cables, paths, image, frontend, API key file) and its CLI: `validate`, `check` (read-only ssh
+  probes), `render` (the confs below), `status`, `persist`, `topology M`. Nothing else names a host or path.
 - `tp4.sh CONF COMMAND` - preflight, prepare, create, cutover, start, status, stop, rollback, remove
   (`DRY_RUN=1` prints every state-changing host command; `tp4_dry_run_test.sh` checks it host-free).
-- `tp4.conf.example` - the operator configuration (copy and fill the `FILL` paths).
-- `tp4-ring.env` - NCCL ring environment, copied into the release by `prepare`.
+- `tp4.conf.example` - a hand-written conf showing the keys (the dry-run test's input); real confs are rendered.
+- `tp4-ring.env` - NCCL ring environment template; `prepare` fills in the conf's three cluster lines
+  (`NCCL_IB_HCA`, `NCCL_SOCKET_IFNAME`, `NCCL_IB_SUBNET_PREFIX_LEN`) and copies it into the release.
 - `tp4_target.py` - writes the `mirage.v41.tp-group-target` from the four rank stages and the serve binary.
 
 ## What the serve checks at world 4 (before NCCL, at activation, at readiness)
@@ -97,15 +101,17 @@ colsplit4 shared split). The release record is `docs/reports/2026-10-27-tp4-rele
 
 | File | Use |
 | --- | --- |
-| `ops/production.conf` | the live conf; every start copies it to spark-2a59:`~/tp4-persist/tp4.conf` |
+| `ops/cluster.ours.json` | our four Sparks as a cluster file: the source of `ops/production.conf` |
+| `ops/production.conf` | the live conf, rendered from `ops/cluster.ours.json` (a test keeps them equal); every start copies it to rank 0's `PERSIST_DIR/tp4.conf` |
 | `autoresearch/redeploy.sh` | `build`, `release`, `restart`, `snapshot NAME`, `restore NAME`, `gates`, `tests` |
 | `ops/gate.sh LABEL` | the release gate (harness, joint identity, long context, stream pause, 44 replays, health) |
 | `ops/hold_gpu_locks.sh SECONDS\|release` | keep agents/benches off the GPUs during a window |
 | `ops/traces.sh on\|off\|collect LABEL` | per-rank span/collective/speculation trace lines |
-| `gates/` | the probes `gate.sh` syncs to spark-2a59:`/home/null/tp4-gates` (replay references stay on the host) |
+| `gates/` | the probes `gate.sh` syncs to rank 0's `GATES_DIR` (replay references stay on the host); their endpoint comes from `MIRAGE_TP4_RELEASE` / `MIRAGE_TP4_SERVER_ADDR`, which `gate.sh` and `harness.py` set from the conf |
 
 ```sh
 T=runtime/experiments/deepseek_v41/tp4
+python3 $T/mirage_cluster.py render $T/ops/cluster.ours.json --out /tmp/c && cmp /tmp/c/stage0.conf $T/ops/production.conf
 $T/tp4.sh $T/ops/production.conf status       # unit, containers, NCCL, MemAvailable, /healthz
 $T/autoresearch/redeploy.sh restart           # recreate containers from the conf (env change), ~1 min to ready
 $T/autoresearch/redeploy.sh snapshot NAME     # before any release: serve, target, stage files, conf
@@ -128,8 +134,9 @@ Known gaps:
   not applied; it needs a stage re-derive window (`h8r_*.sh` on that branch). Until then the H8 drafter
   is 165,675,008 B over the stages' M12 reserve (the ranks log `within_reserve=0`), so Rule H's
   accounting is short by that much; the measured MemAvailable minimum is in the release record.
-- `redeploy.sh snapshot` / `restore` read the stage files at `/home/null/tp4-overlay-1017-20261022/rank{r}`
-  (hard-coded, not `STAGES` from the conf): after any stage move, update them before relying on a restore.
+- `redeploy.sh snapshot` / `restore` read the stage files from the conf's `STAGES` (since the cluster file;
+  before, a hard-coded path). A snapshot conf taken before the cluster file lacks the cluster keys (`SSH_USER`,
+  NCCL lines, ops paths): `restore` adds them from the current conf (`redeploy.sh complete-conf FILE`).
 
 ## Commands
 
@@ -200,6 +207,11 @@ health reported zero failed requests, desyncs or sampling mismatches. Full 1M in
 execution was not repeated for this weight-only overlay.
 
 ## Persistence (installed 2026-10-22)
+
+`mirage_cluster.py persist CLUSTER --out DIR [--install [--apply]]` renders the autostart script and user unit
+from a cluster file (CLUSTER.md). The rendered files are new: they follow the description below but were not
+diffed against the hand-written ones installed on spark-2a59 in 2026-10-22; `--apply` refuses to overwrite a
+differing installed file, so diff before `--replace`.
 
 The deployment survives a power cycle without operator steps:
 

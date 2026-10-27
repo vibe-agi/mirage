@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""The autoresearch harness (frozen): runs probe.py on spark-2a59 against the live
-TP4 service, computes the metric and the guards, appends a row to
+"""The autoresearch harness (frozen): runs probe.py on rank 0's host against the live
+TP4 service (hosts and the endpoint from CONF, default ops/production.conf), computes the metric and the guards, appends a row to
 autoresearch/results.tsv and prints a verdict.
 
   harness.py measure --label <experiment> [--runs 3] [--baseline]  (--baseline writes reference_outputs.json)
@@ -8,17 +8,24 @@ autoresearch/results.tsv and prints a verdict.
 Metric: decode_tok_s = median over prompts of the median per-prompt decode rate.
 Guards: output sha per prompt == reference, tool call, needle 3/3, rank-0 MemAvailable >= 16 GiB.
 """
-import argparse, datetime, json, pathlib, statistics, subprocess, sys
+import argparse, datetime, json, os, pathlib, shlex, statistics, subprocess, sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[5]
 AR = ROOT / "autoresearch"
 PROBE = pathlib.Path(__file__).with_name("probe.py")
-HOST = "null@spark-2a59"
+CONF = pathlib.Path(os.environ.get("CONF") or pathlib.Path(__file__).resolve().parents[1] / "ops" / "production.conf")
 FLOOR_GIB = 16.0
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+from mirage_cluster import conf_values  # noqa: E402
 
 
 def run_probe(runs: int) -> dict:
-    out = subprocess.run(["ssh", "-o", "BatchMode=yes", HOST, "cat > /tmp/ar-probe.py && python3 /tmp/ar-probe.py %d; rm -f /tmp/ar-probe.py" % runs],
+    c = conf_values(CONF, ["SSH_USER", "HOSTS", "RELEASE_DIR", "SERVER_ADDR"])
+    if not (c["SSH_USER"] and c["HOSTS"] and c["RELEASE_DIR"] and c["SERVER_ADDR"]):
+        raise SystemExit("%s lacks SSH_USER/HOSTS/RELEASE_DIR/SERVER_ADDR (render it from the cluster file)" % CONF)
+    host = "%s@%s" % (c["SSH_USER"], c["HOSTS"][0])
+    env = "MIRAGE_TP4_RELEASE=%s MIRAGE_TP4_SERVER_ADDR=%s" % (shlex.quote(c["RELEASE_DIR"]), shlex.quote(c["SERVER_ADDR"]))
+    out = subprocess.run(["ssh", "-o", "BatchMode=yes", host, "cat > /tmp/ar-probe.py && %s python3 /tmp/ar-probe.py %d; rm -f /tmp/ar-probe.py" % (env, runs)],
                          input=PROBE.read_bytes(), capture_output=True, timeout=3600)
     if out.returncode != 0:
         raise SystemExit("probe failed: " + out.stderr.decode()[-800:])

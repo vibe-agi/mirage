@@ -1,4 +1,4 @@
-"""Long-context concurrency identity ON spark-2a59: the context_decode_probe 16K and 50K prompts, first each alone, then both
+"""Long-context concurrency identity ON rank 0's host: the context_decode_probe 16K and 50K prompts, first each alone, then both
 concurrently (joint verify with the indexer active); greedy 256-token digests must match."""
 import sys, json, time, uuid, hashlib, threading, http.client
 import ar_probe as p

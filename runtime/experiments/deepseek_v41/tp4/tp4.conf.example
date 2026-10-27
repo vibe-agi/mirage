@@ -1,10 +1,15 @@
-# TP4 group launch configuration, sourced by tp4.sh (bash). Copy, fill in the
-# paths marked FILL, keep it next to the release. All paths are host paths.
+# TP4 group launch configuration, sourced by tp4.sh (bash). Normally RENDERED
+# from a cluster file (mirage_cluster.py render CLUSTER.json --out DIR; see
+# CLUSTER.md); this hand-written example (our four Sparks, FILL paths) shows the
+# keys and is what tp4_dry_run_test.sh runs against. All paths are host paths.
 # Packages, Expert packs and activations must be the TP4 rank stages built
 # from the hash-verified official 1017 checkpoint (M2 tp4-prepare/resident/
 # assemble/bind); nothing from today's TP2xPP2 deployment is mounted.
 
 GENERATION=tp4-20261022-v1                  # names the containers, the unit and the labels
+PIPELINE_STAGES=1                           # tp4.sh runs one TP4 group (pipelines: plan A2)
+PIPELINE_STAGE=0
+SSH_USER=null                               # every host action is ssh SSH_USER@HOSTS[r]
 # Same path on all four hosts. Holds: serve (the TP4 build), target.json
 # (mirage.v41.tp-group-target), peer.key (32 bytes, mode 600), seccomp.json.
 # Rank 0 also holds mirage-model-server (the frontend binary). tp4.sh prepare
@@ -15,6 +20,11 @@ IMAGE=sha256:c5cfdf9f11e46ee840f309e0642c8726e045edf77671bea3d6f7c25c012b34fe
 # Patched NCCL 2.30.7 on every host (mounted at /opt/tp4-nccl/lib).
 NCCL_LIB_DIR=/home/null/tp4-ring/bin/lib
 NCCL_LIB_SHA256=4950b7609feb1d9c57247559c1b585fd0b75036e4bd364d97e05e3e962f5a24e
+# The cluster lines of tp4-ring.env (prepare writes them into the release's copy):
+# NCCL bootstrap interface, the RDMA devices (leading '=' = exact match), the ring subnet prefix.
+NCCL_SOCKET_IFNAME=wlP9s9
+NCCL_IB_HCA==rocep1s0f0,rocep1s0f1,roceP2p1s0f0,roceP2p1s0f1
+NCCL_IB_SUBNET_PREFIX_LEN=24
 
 # TP rank r runs on HOSTS[r] from its stage STAGES[r] (the directory holding
 # activation.json, tp4-profile.json, memory-budget.json, mounts.json, model/).
