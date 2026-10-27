@@ -3380,7 +3380,12 @@ prefill::PipelineCopies stage_copies() {
 // keeps the cuBLAS head (not today's bits).
 void bind_stage_shared_head(Rank& rank, const prefill::PipelinePlacement& placement) {
   const auto& shared = rank.activation->shared_head;
-  if (!placement.has_head() || shared == nullptr) return;
+  if (!placement.has_head()) return;
+  if (shared == nullptr) {
+    std::cerr << "V4.1 stage " << placement.stage << " rank " << rank.rank
+              << " shared head: off (MIRAGE_V41_HEAD_SHARED=0): cuBLAS decode head, not today's TP4 bits" << std::endl;
+    return;
+  }
   constexpr std::size_t rows = vocab / tp4::world, elements = rows * hidden;
   const auto view_id = "resident.head.weight.rank" + std::to_string(rank.rank);
   const auto head = rank.runtime->export_operand(view_id);
