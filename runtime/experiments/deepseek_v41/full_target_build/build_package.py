@@ -594,6 +594,11 @@ def run(args):
 #                 root with shared_operands) + adoption.json (M3c)
 #   tp4-dspark-bind   <stage>/dspark/{binding.json,activation.json} (--ceiling: the drafter's
 #                 cuda_uma_ceiling_bytes from the M5 budget)
+#   tp4-layer-range  CPU, no checkpoint: pipeline stage --stage of --stages ([--layer-begin,
+#                 --layer-end)) of rank --rank, derived from the full TP4 stage --parent-stage
+#                 by byte copies of its Resident views and Expert blocks (no links, no re-cut;
+#                 deepseek_v41_tp4_layer_range, docs/plans/2026-10-27-tp-world-n.md A1); then
+#                 tp4-bind (hashes the new packs) and, with --dspark, tp4-dspark-bind
 
 TP4_LITERAL_VIEWS = ("resident.engram.token_map", "resident.engram.primes",
                      "resident.engram.offsets", "resident.engram.multipliers",
@@ -852,7 +857,11 @@ def write_tp4_activation(stage: Path) -> dict:
     from mirage.model_activation import parse_model_activation_manifest, validate_model_activation
     root_sha = digest(read(stage / "model" / "model.index.json"))
     profile = json.loads(read(stage / "tp4-profile.json"))
-    validate_tp4_rank_profile(profile)
+    if "pipeline" in profile:  # a layer-range stage (tp4-layer-range)
+        from mirage.adapters.deepseek_v41_tp4_pipeline import validate_tp4_stage_profile
+        validate_tp4_stage_profile(profile)
+    else:
+        validate_tp4_rank_profile(profile)
     require(profile["activation"]["model_index_sha256"] == root_sha, "TP4 profile belongs to another root")
     require((stage / "binding.json").is_file(), "binding.json is missing")
     validate_model_activation(parse_model_activation_manifest(profile["activation"], base=stage))
@@ -877,6 +886,8 @@ def run_tp4(args):
         return _adopt_tp4_dspark_stage(stage, args)
     if args.phase == "tp4-dspark-bind":
         return _bind_tp4_dspark_stage(stage, args)
+    if args.phase == "tp4-layer-range":
+        return _derive_tp4_layer_range_stage(stage, args)
     require(args.source is not None, "--source (the official 1017 copy) is required")
     rank, source = args.rank, args.source.resolve()
     raw_build_plan, build_plan, inspection, contract, plan, recipes = _tp4_definition(
@@ -1074,6 +1085,21 @@ def _bind_tp4_dspark_stage(stage: Path, args) -> dict:
             "model_executed": False, "numeric_comparison_passed": False}
 
 
+def _derive_tp4_layer_range_stage(stage: Path, args) -> dict:
+    """tp4-layer-range: <stage> = layers [--layer-begin, --layer-end) of --parent-stage."""
+    from mirage.adapters import deepseek_v41_tp4_layer_range as lr
+    from mirage.adapters.deepseek_v41_tp4_pipeline import Tp4StageSpec
+    require(None not in (args.parent_stage, args.stages, args.stage, args.layer_begin, args.layer_end),
+            "--parent-stage, --stages, --stage, --layer-begin and --layer-end are required")
+    spec = Tp4StageSpec(args.stages, args.stage, args.layer_begin, args.layer_end)
+    return {"phase": "tp4-layer-range", "tp_rank": args.rank, "pipeline": spec.to_dict(),
+            **lr.derive_layer_range_stage(
+                args.parent_stage, stage, spec=spec, tp_rank=args.rank, expert_pack=args.expert_pack,
+                dspark=args.dspark, mem_total_bytes=args.mem_total, co_tenant_bytes=args.co_tenant_bytes,
+                resident_states=args.resident_states, stream_slots=args.stream_slots,
+                dry_run=args.dry_run)}
+
+
 def _bind_tp4_stage(stage: Path, args) -> dict:
     """tp4-bind: binding.json and activation.json of an assembled stage, inside
     a container with mounts.json applied (the payloads at their targets)."""
@@ -1093,6 +1119,10 @@ def _bind_tp4_stage(stage: Path, args) -> dict:
         # hashed like the resident pack; only the Expert pack and Engram shards
         # (77-101 GB, bind-mounted at the same inode) inherit the prior binding.
         hashed = (None if args.hash_large_payloads or not prior else frozenset(("resident-pack", "expert-index")))
+        if hashed is not None and "pipeline" in control:
+            # A layer-range stage's Expert pack is a new copy (tp4-layer-range): hash it;
+            # only the mounted Engram shards (stage 0 rank 0) inherit the prior binding.
+            hashed = hashed | {"expert-pack"}
         bind_with_inheritance(package, stage / "binding.json", root_sha, prior, hash_large=hashed)
     written = write_tp4_activation(stage)
     return {"phase": "tp4-bind", "tp_rank": args.rank, "model_index_sha256": root_sha,
@@ -1107,7 +1137,25 @@ def main() -> None:
     parser.add_argument("--phase", required=True,
                         choices=("rope", "prepare", "resident", "assemble", "bind", "tp4-prepare",
                                  "tp4-literals", "tp4-resident", "tp4-reseal-resident", "tp4-assemble",
-                                 "tp4-bind", "tp4-dspark", "tp4-dspark-adopt", "tp4-dspark-bind"))
+                                 "tp4-bind", "tp4-dspark", "tp4-dspark-adopt", "tp4-dspark-bind",
+                                 "tp4-layer-range"))
+    parser.add_argument("--parent-stage", type=Path,
+                        help="TP4 tp4-layer-range: the full TP4 rank stage to derive from (read only)")
+    parser.add_argument("--stages", type=int, help="TP4 tp4-layer-range: pipeline stages P")
+    parser.add_argument("--stage", type=int, help="TP4 tp4-layer-range: this stage s (0..P-1)")
+    parser.add_argument("--layer-begin", type=int, help="TP4 tp4-layer-range: first layer of the stage")
+    parser.add_argument("--layer-end", type=int, help="TP4 tp4-layer-range: one past its last layer")
+    parser.add_argument("--dspark", action="store_true",
+                        help="TP4 tp4-layer-range: last stage carries the DSpark drafter (copied) + reserve")
+    parser.add_argument("--co-tenant-bytes", type=int, default=0,
+                        help="TP4 tp4-layer-range: bytes other stage processes hold on this host "
+                             "(their tp4_stage_footprint_bytes; charged as external baseline)")
+    parser.add_argument("--resident-states", type=int, default=3,
+                        help="TP4 tp4-layer-range: resident 1M banks (1..3; today 3)")
+    parser.add_argument("--stream-slots", type=int, default=384, choices=(0, 384),
+                        help="TP4 tp4-layer-range: prefill stream ring slots (today 384)")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="TP4 tp4-layer-range: print sizes, Rule H and footprint_bytes; write nothing")
     parser.add_argument("--previous-build-plan-sha256",
                         help="TP4 tp4-reseal-resident: the snapshot control.json build_plan_sha256")
     parser.add_argument("--previous-plan-sha256",
@@ -1155,7 +1203,7 @@ def main() -> None:
     parser.add_argument("--no-device-copy", action="store_true",
                         help="budget a mapped Resident instead of a device copy")
     args = parser.parse_args()
-    if args.phase in ("tp4-dspark", "tp4-dspark-adopt", "tp4-dspark-bind"):
+    if args.phase in ("tp4-dspark", "tp4-dspark-adopt", "tp4-dspark-bind", "tp4-layer-range"):
         require(args.rank is not None and args.output is not None, "--rank and --output are required")
     elif args.phase not in ("rope", "tp4-literals"):
         require(args.build_plan is not None and args.rank is not None and

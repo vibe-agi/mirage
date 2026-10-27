@@ -11,6 +11,12 @@ profile's self digest; release_build_id is the SHA-256 of the serve
 executable, which the serve checks against itself at start. Only small
 metadata files are read; no payload is hashed. The native reader
 (serve/tp_group_target.cpp) re-validates everything at admission.
+
+Pipeline stages (build_package.py --phase tp4-layer-range): the four stages of one
+pipeline stage carry the same control.json ``pipeline`` object
+{stages, stage, layer_begin, layer_end}; the target then gains that object as
+``pipeline`` (one target per pipeline stage). Without it (P = 1) the target is
+today's, byte for byte.
 """
 from __future__ import annotations
 
@@ -59,6 +65,14 @@ def build(stages: list[Path], serve: Path) -> dict:
         if same != (first["control"]["build_plan_sha256"], identity["source_layout_sha256"],
                     first["index"]["quantization"]["layout_sha256"], EXPERT_FORMAT["kernel_id"]):
             raise SystemExit("the four stages are not one TP4 build of the admitted Expert format")
+    pipelines = [row["control"].get("pipeline") for row in rows]
+    if any(item != pipelines[0] for item in pipelines):
+        raise SystemExit("the four stages belong to different pipeline stages")
+    pipeline = pipelines[0]
+    if pipeline is not None:
+        if (not isinstance(pipeline, dict) or set(pipeline) != {"stages", "stage", "layer_begin", "layer_end"} or
+                any(row["profile"].get("pipeline") != pipeline for row in rows)):
+            raise SystemExit("pipeline stage object differs between control.json and tp4-profile.json")
     target = {
         "schema_version": 1, "kind": KIND, "tp_world": 4,
         "architecture_profile": "deepseek-v41-flash-1017-mxfp4-sm121a-v1",
@@ -73,6 +87,8 @@ def build(stages: list[Path], serve: Path) -> dict:
         "profile_sha256": [row["profile"]["profile_sha256"] for row in rows],
         "release_build_id": sha_bytes(serve),
     }
+    if pipeline is not None:
+        target["pipeline"] = dict(pipeline)
     overlays = [stage / "overlay.json" for stage in stages]
     if any(path.exists() for path in overlays):
         if not all(path.exists() for path in overlays):

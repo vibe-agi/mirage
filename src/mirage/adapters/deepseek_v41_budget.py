@@ -86,7 +86,8 @@ TP4_LAYER_BLOCKS = 384  # colsplit4: every rank holds its rows of all 384 expert
 
 def _plan_world(plan: dict[str, object]) -> int:
     variant = str(plan.get("identity", {}).get("graph_variant", ""))
-    return 4 if "-text-decode-tp4-rank" in variant else 2
+    # TP4 rank Plans (...-tp4-rank<r>) and TP4 pipeline stage Plans (...-tp4-pp<P>-stage<s>-rank<r>).
+    return 4 if "-text-decode-tp4-rank" in variant or "-text-decode-tp4-pp" in variant else 2
 
 
 def _parked_prefix(plan: dict[str, object], positions: int) -> dict[str, int]:
