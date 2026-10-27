@@ -12,6 +12,9 @@ inline constexpr std::size_t pipeline_hidden_row_bytes = 40960,
 inline constexpr std::uint32_t pipeline_frame_rows = 256,
                                pipeline_chunk_rows = 32768;
 inline constexpr std::uint64_t pipeline_history_positions = 1048576;
+// Lanes per stage the wire admits: TP2 x PP2 lanes 0..1, TP4 stages 0..3
+// (module A2). A link/channel further binds its own world (PipelineConnection).
+inline constexpr std::uint32_t pipeline_wire_max_tp_world = 4;
 inline constexpr std::size_t pipeline_body_capacity = 96 + 256 * 40976;
 inline constexpr pipeline_wire::FrameLimits pipeline_frame_limits{pipeline_body_capacity,0,pipeline_frame_rows};
 struct PipelineKey {

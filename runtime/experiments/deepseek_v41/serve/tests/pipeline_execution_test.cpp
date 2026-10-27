@@ -4,6 +4,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <condition_variable>
+#include <deque>
 #include <cstring>
 #include <future>
 #include <iostream>
@@ -228,8 +229,205 @@ void agreement_cases() {
   auto first=std::async(std::launch::async,[&]{rejects([&]{d(left,deadline);});});
   rejects([&]{c(wrong,deadline);});first.get();check(transport.aborted);
 }
+// ---- Module A2: (4,2) lanes. Four stage-0 lanes (TP4 ranks) each drive their
+// own link to the same rank of stage 1; the four stage-1 lanes agree on every
+// command over their stage star before running; three banks; the last stage
+// also exports main_hidden (A1's [20,40) Plan keeps it).
+struct StarState {
+  using Command=mirage::tp2_serving::Command;
+  std::mutex mutex;std::condition_variable cv;
+  std::array<std::deque<Command>,3> requests,replies;bool aborted{};
+};
+struct StarEnd final:mirage::tp2_serving::ControlLink {
+  using Command=mirage::tp2_serving::Command;
+  StarState& s;std::uint32_t rank;
+  StarEnd(StarState& state,std::uint32_t r):s(state),rank(r) {}
+  std::size_t followers()const noexcept override{return rank==0?3:1;}
+  Command pop(std::deque<Command>& queue,pipeline_wire::Deadline deadline) {
+    std::unique_lock lock(s.mutex);check(s.cv.wait_until(lock,deadline,[&]{return !queue.empty()||s.aborted;}));
+    if(s.aborted) throw std::runtime_error("star aborted");
+    auto value=std::move(queue.front());queue.pop_front();return value;
+  }
+  void send_until(std::uint32_t op,std::uint32_t f,std::uint64_t p,std::span<const std::int64_t> w,pipeline_wire::Deadline)override {
+    check(rank==0);{std::lock_guard lock(s.mutex);for(auto& q:s.requests) q.push_back({op,f,p,{w.begin(),w.end()}});}s.cv.notify_all();
+  }
+  Command receive_until(pipeline_wire::Deadline d)override{check(rank!=0);return pop(s.requests[rank-1],d);}
+  void reply_until(std::uint32_t op,std::uint32_t f,std::uint64_t p,std::span<const std::int64_t> w,pipeline_wire::Deadline)override {
+    check(rank!=0);{std::lock_guard lock(s.mutex);s.replies[rank-1].push_back({op,f,p,{w.begin(),w.end()}});}s.cv.notify_all();
+  }
+  Command receive_reply_from_until(std::size_t follower,pipeline_wire::Deadline d)override{check(rank==0 && follower<3);return pop(s.replies[follower],d);}
+  void send(std::uint32_t,std::uint32_t,std::uint64_t,std::span<const std::int64_t>)override{throw std::runtime_error("unbounded");}
+  Command receive()override{throw std::runtime_error("unbounded");}
+  void reply(std::uint32_t,std::uint32_t,std::uint64_t,std::span<const std::int64_t>)override{throw std::runtime_error("unbounded");}
+  Command receive_reply()override{throw std::runtime_error("unbounded");}
+  void abort()noexcept override{{std::lock_guard lock(s.mutex);s.aborted=true;}s.cv.notify_all();}
+};
+struct LaneStage final:PipelineStageExecution {
+  PipelinePlacement where;
+  mirage::KernelRegistry registry;
+  std::unique_ptr<mr::ModelRuntime> runtime;
+  mr::ModelSession session;
+  PrefillDriver::BoundaryTransfer importer,exporter;
+  BoundaryPort boundary;
+  std::atomic<int> runs{};
+  explicit LaneStage(PipelinePlacement p):where(p) {
+    mr::PlanSpec plan;plan.target_sm="sm_test";plan.max_sessions=1;plan.max_positions=1048576;
+    std::vector<std::size_t> inputs;
+    const auto add=[&](std::string id,mr::BufferStorage storage,mirage::ScalarType dtype,std::initializer_list<std::int64_t> shape,std::size_t bytes) {
+      std::array<std::int64_t,4> dims{},strides{};std::copy(shape.begin(),shape.end(),dims.begin());
+      std::int64_t stride=1;for(std::size_t i=shape.size();i>0;--i){strides[i-1]=stride;stride*=dims[i-1];}
+      plan.buffers.push_back({std::move(id),storage,dtype,static_cast<std::uint32_t>(shape.size()),dims,strides,bytes,256,0,0});
+    };
+    if(p.first()){
+      add("token",mr::BufferStorage::input,mirage::ScalarType::int64,{1},8);
+      add("hidden",mr::BufferStorage::output,mirage::ScalarType::bf16,{1,4,5120},40960);
+      add("pre",mr::BufferStorage::output,mirage::ScalarType::fp32,{1,4},16);inputs={0};plan.output_buffers={1,2};
+    }else{
+      add("pre",mr::BufferStorage::input,mirage::ScalarType::fp32,{1,4},16);
+      add("hidden",mr::BufferStorage::input,mirage::ScalarType::bf16,{1,4,5120},40960);
+      add("final",mr::BufferStorage::output,mirage::ScalarType::bf16,{1,5120},10240);
+      add("logits",mr::BufferStorage::output,mirage::ScalarType::fp32,{1,129280},517120);
+      add("greedy",mr::BufferStorage::output,mirage::ScalarType::int64,{1},8);
+      add("main_hidden",mr::BufferStorage::output,mirage::ScalarType::bf16,{1,15360},30720);
+      inputs={1,0};plan.output_buffers={2,3,4,5};
+    }
+    plan.nodes.push_back({"stage",mr::NodeKind::resident,"stage","pipeline.lane",{},inputs,plan.output_buffers,{}, {},0,16});
+    const char* kernels[]={"pipeline.lane"};
+    registry.register_resident_plugin({mirage::kernel_plugin_abi_v1,"pipeline.lane",kernels,1,
+      [](const mirage::ResidentNodeDescriptorV1*,const char**){return true;},
+      [](const void* user,const mirage::ResidentNodeDescriptorV1* const*,std::size_t,const char**)->void*{return const_cast<void*>(user);},
+      [](void*){},
+      [](void* user,const mirage::ResidentLaunchV1* launch)->std::int32_t{
+        auto& s=*static_cast<LaneStage*>(user);++s.runs;
+        if(s.where.first()){std::memset(launch->outputs[0],0x5a,40960);std::memset(launch->outputs[1],0x3c,16);}
+        else{
+          const auto* hc=static_cast<const unsigned char*>(launch->inputs[0]);const auto* pre=static_cast<const unsigned char*>(launch->inputs[1]);
+          for(std::size_t i=0;i<40960;++i)check(hc[i]==0x5a);
+          for(std::size_t i=0;i<16;++i)check(pre[i]==0x3c);
+          *static_cast<std::int64_t*>(launch->outputs[2])=42;
+        }return 0;
+      }},std::shared_ptr<void>(this,[](void*){}));
+    runtime=mr::ModelRuntime::activate({std::move(plan),{}},registry,std::make_shared<HostPlatform>(),{});
+    session=runtime->open_session();validate_tp_stage_ports(where,session);
+  }
+  static PipelineCopies io(){return FakeStage::io();}
+  StageSpec spec()const noexcept override{return where.spec();}
+  PipelinePlacement placement()const noexcept override{return where;}
+  std::size_t banks()const noexcept override{return 3;}
+  void producer_step(std::int64_t t,std::span<std::byte> h,std::span<std::byte> p)override{pipeline_producer_step(session,t,io(),h,p);}
+  std::int64_t consumer_step(std::span<const std::byte> h,std::span<const std::byte> p)override{return pipeline_consumer_step(session,io(),h,p);}
+  std::int64_t draw(const mirage::tp2_serving::SamplingWords&,std::uint64_t p)override{check(p==session.snapshot().position);return 43;}
+  PrefillResult run_prefill(std::span<const std::int64_t> t,std::span<const CheckpointTarget>)override{
+    const auto p=session.snapshot().position;exporter({p,p+t.size()},boundary);session.set_position(p+t.size());return {};
+  }
+  PrefillResult run_consumer(std::uint64_t p,std::uint64_t n,std::span<const CheckpointTarget>)override{
+    boundary.begin_boundary_chunk({p,p+n});importer({p,p+n},boundary);check(boundary.copied==n);session.set_position(p+n);return {};
+  }
+  void boundary_import(PrefillDriver::BoundaryTransfer f)override{importer=std::move(f);}
+  void boundary_export(PrefillDriver::BoundaryTransfer f)override{exporter=std::move(f);}
+  mirage::tp2_serving::ReplicaStateSnapshot snapshot(std::size_t slot)const override{check(slot<3);return {7,slot==0?session.snapshot().position:0,1048576};}
+  std::size_t active()const override{return 0;}
+  void abort()noexcept override{}
+};
+void tp4_lanes(bool disagree) {
+  constexpr std::uint32_t world=4;
+  std::array<std::unique_ptr<LaneStage>,world> producers,consumers;
+  for(std::uint32_t r=0;r<world;++r) {
+    producers[r]=std::make_unique<LaneStage>(PipelinePlacement{2,0,world,r,0,20});
+    consumers[r]=std::make_unique<LaneStage>(PipelinePlacement{2,1,world,r,20,40});
+  }
+  // A TP4 consumer without its main_hidden port, and placements the stage
+  // contract refuses (the old TP2 seam stays the TP2 seam).
+  rejects([&]{validate_pipeline_ports(consumers[2]->spec(),consumers[2]->session);});
+  rejects([&]{validate_tp_stage_ports({2,1,world,2,24,40},consumers[2]->session);});
+  rejects([&]{validate_tp_stage_ports({1,0,world,2,0,40},producers[2]->session);});
+  StarState star;std::array<std::unique_ptr<StarEnd>,world> ends;
+  std::array<std::unique_ptr<PipelineAgreement>,world> agreements;
+  std::array<int,2*world> fds{};
+  std::vector<std::unique_ptr<SocketPipelinePeer>> peers;
+  std::vector<std::vector<std::byte>> bodies;
+  std::array<std::unique_ptr<PipelineLink>,world> links;
+  std::array<std::unique_ptr<PipelineWorkerChannel>,world> channels;
+  std::array<std::unique_ptr<PipelineBridge>,world> bridges;
+  std::array<std::unique_ptr<PipelineWorker>,world> workers;
+  std::array<std::uint64_t,world> transactions{};
+  std::atomic_bool cancelled{};
+  const auto nonce=[]{pipeline_wire::Digest d{};d.fill(std::byte{9});return d;}();
+  const std::string release(64,'a');
+  for(std::uint32_t r=0;r<world;++r) {
+    check(socketpair(AF_UNIX,SOCK_STREAM,0,&fds[2*r])==0);
+    peers.push_back(std::make_unique<SocketPipelinePeer>(fds[2*r]));peers.push_back(std::make_unique<SocketPipelinePeer>(fds[2*r+1]));
+    bodies.emplace_back(pipeline_body_capacity);bodies.emplace_back(pipeline_body_capacity);
+    const auto id=tp_stage_link_identity(nonce,release,producers[r]->where,true,3);
+    PipelineConnection config;config.authentication_key.fill(std::byte{1});config.target=id.target;
+    config.connection_nonce=id.connection;config.contract=id.contract;config.tp_rank=r;config.tp_world=world;
+    links[r]=std::make_unique<PipelineLink>(*peers[2*r],bodies[2*r],config,cancelled);
+    channels[r]=std::make_unique<PipelineWorkerChannel>(*peers[2*r+1],bodies[2*r+1],config,cancelled);
+    PipelineProducerHooks hooks;
+    hooks.next_key=[&,r]{return PipelineKey{++transactions[r],7,producers[r]->snapshot(0).position,0,r};};
+    hooks.completed=[&,r](const PipelineCompletion& c){check(c.key.tp_rank==r && c.final_position==consumers[r]->snapshot(0).position);};
+    bridges[r]=std::make_unique<PipelineBridge>(*producers[r],*links[r],bodies[2*r],std::move(hooks));
+    ends[r]=std::make_unique<StarEnd>(star,r);
+    agreements[r]=std::make_unique<PipelineAgreement>(*ends[r],r,world);
+    PipelineConsumerHooks consumer;
+    consumer.agree=[&,r](const Message& m){(*agreements[r])(m,channels[r]->active_deadline());};
+    consumer.completion=[&,r](PipelineKey k,std::int64_t token){PipelineCompletion c{k,consumers[r]->snapshot(k.slot).position,token,{}};c.bank_digest.fill(std::byte{9});return c;};
+    consumer.mutate=[](const PipelineMutation&){throw std::runtime_error("unused");};
+    consumer.health=[]{return mirage::tp2_serving::MemoryGuard::Snapshot{100,false,false};};
+    workers[r]=std::make_unique<PipelineWorker>(*consumers[r],*channels[r],std::move(consumer));
+  }
+  // A TP4 lane identity never authenticates as another lane or boundary.
+  check(tp_stage_link_identity(nonce,release,producers[0]->where,true,3).connection!=tp_stage_link_identity(nonce,release,producers[1]->where,true,3).connection);
+  check(tp_stage_link_identity(nonce,release,producers[0]->where,true,3).contract!=tp_stage_link_identity(nonce,release,producers[0]->where,true,4).contract);
+  rejects([&]{static_cast<void>(tp_stage_link_identity(nonce,release,consumers[0]->where,true,3));});
+  rejects([&]{static_cast<void>(tp_stage_link_identity(nonce,release,producers[0]->where,false,3));});
+  for(std::uint32_t r=0;r<world;++r) {
+    const auto up=tp_stage_link_identity(nonce,release,producers[r]->where,true,3);
+    const auto down=tp_stage_link_identity(nonce,release,consumers[r]->where,false,3);
+    check(up.connection==down.connection && up.contract==down.contract && up.target==down.target);
+  }
+  auto other_nonce=nonce;other_nonce[0]=std::byte{1};
+  check(tp_stage_link_identity(other_nonce,release,producers[0]->where,true,3).connection!=
+        tp_stage_link_identity(nonce,release,producers[0]->where,true,3).connection);
+  std::vector<std::future<void>> remote;
+  std::atomic<int> worker_failures{};
+  for(std::uint32_t r=0;r<world;++r)
+    remote.push_back(std::async(std::launch::async,[&,r]{
+      try {while(workers[r]->serve_one()) {}} catch(const std::exception&) {++worker_failures;star.cv.notify_all();}
+    }));
+  std::vector<std::future<std::int64_t>> steps;
+  for(std::uint32_t r=0;r<world;++r)
+    steps.push_back(std::async(std::launch::async,[&,r]{return bridges[r]->step(disagree && r==2?18:17,true);}));
+  if(disagree) {
+    // Lane 2's command differs: no stage-1 lane may run, every lane fails closed.
+    for(auto& f:remote) f.get();
+    check(worker_failures==4);
+    for(std::uint32_t r=0;r<world;++r) check(consumers[r]->runs==0);
+    for(auto& s:steps) rejects([&]{static_cast<void>(s.get());});
+  } else {
+    for(auto& s:steps) check(s.get()==42);
+    for(std::uint32_t r=0;r<world;++r) check(consumers[r]->runs==1 && producers[r]->runs==1);
+    std::vector<std::future<std::int64_t>> draws;
+    for(std::uint32_t r=0;r<world;++r) draws.push_back(std::async(std::launch::async,[&,r]{return bridges[r]->draw({1,2,3},1);}));
+    for(auto& d:draws) check(d.get()==43);
+    std::vector<std::int64_t> prompt(300,17);
+    std::vector<std::future<void>> prefills;
+    for(std::uint32_t r=0;r<world;++r) prefills.push_back(std::async(std::launch::async,[&,r]{static_cast<void>(bridges[r]->prefill(prompt,{}));}));
+    for(auto& p:prefills) p.get();
+    for(std::uint32_t r=0;r<world;++r) check(bridges[r]->snapshot(0).position==301 && consumers[r]->boundary.copied==300);
+    // CLOSE is agreed like any command: every stage-0 rank closes its own
+    // lane concurrently (one process each in production).
+    std::vector<std::future<void>> closes;
+    for(std::uint32_t r=0;r<world;++r) closes.push_back(std::async(std::launch::async,[&,r]{links[r]->shutdown();}));
+    for(auto& c:closes) c.get();
+    for(auto& f:remote) f.get();
+    check(worker_failures==0);
+  }
+  for(auto fd:fds) close(fd);
+}
 int main()try {
   graceful_watch_interleaving();launch_cases();agreement_cases();
+  tp4_lanes(false);tp4_lanes(true);
   mirage::backends::deepseek_v41_ffn::ActivationInput activation;
   check(activation.use_lookahead(true));check(!activation.use_lookahead(false));
   activation.lookahead_enabled=false;check(!activation.use_lookahead(true));

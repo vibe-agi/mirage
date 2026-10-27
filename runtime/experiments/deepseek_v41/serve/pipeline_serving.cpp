@@ -2,7 +2,9 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <charconv>
 #include <cstring>
+#include <nlohmann/json.hpp>
 #include "../../../src/sha256.hpp"
 #include "../../../modules/tp2_serving/session_replica.hpp"
 
@@ -18,8 +20,11 @@ Message reply(const Message& m){Message result;result.descriptor=m.descriptor;re
 }
 PipelineBridge::PipelineBridge(PipelineStageExecution& stage,PipelineLink& link,std::span<std::byte> body,PipelineProducerHooks hooks)
     :stage_(stage),link_(link),body_(body),hooks_(std::move(hooks)) {
-  validate_stage_spec(stage.spec());
-  check(stage.spec().stage==0 && body.size()>=pipeline_body_capacity && hooks_.next_key && hooks_.completed,"producer execution inputs missing");
+  const auto placement=stage.placement();
+  validate_pipeline_placement(placement);
+  check(placement.spec().stage==stage.spec().stage && placement.spec().tp_rank==stage.spec().tp_rank,
+        "producer placement differs from its stage");
+  check(placement.first() && placement.pipelined() && body.size()>=pipeline_body_capacity && hooks_.next_key && hooks_.completed,"producer execution inputs missing");
 }
 PipelineKey PipelineBridge::next_key(){check(!failed_ && !busy_,"pipeline bridge unavailable");auto k=hooks_.next_key();key_matches(stage_,k);drawable_=false;return k;}
 void PipelineBridge::complete(const PipelineCompletion& c,PipelineKey key,std::uint64_t rows) {
@@ -140,8 +145,60 @@ pipeline_wire::Digest pipeline_connection_identity(std::string_view target,std::
     {"target_sha256",target},{"release_build_id",release},{"role",role},{"endpoints",{std::min(global,peer),std::max(global,peer)}}};
   return pipeline_wire::parse_digest(mirage::detail::sha256_hex(identity.dump()));
 }
+namespace {
+std::string digest_hex(const pipeline_wire::Digest& digest) {
+  constexpr char digits[]="0123456789abcdef";
+  std::string out;
+  for(const auto byte:digest){const auto v=std::to_integer<unsigned>(byte);out+=digits[v>>4];out+=digits[v&15];}
+  return out;
+}
+pipeline_wire::Digest json_digest(const nlohmann::json& value) {
+  return pipeline_wire::parse_digest(mirage::detail::sha256_hex(value.dump()));
+}
+}
+TpStageLinkIdentity tp_stage_link_identity(const pipeline_wire::Digest& operator_nonce,
+    std::string_view release_build_id,const PipelinePlacement& self,bool downstream,std::size_t banks) {
+  validate_pipeline_placement(self);
+  check((downstream ? self.exports_boundary() : self.imports_boundary()) && banks>=1 && banks<=4,
+        "stage link needs a lane on that side of the stage and 1..4 banks");
+  struct {std::uint32_t stages,stage,layer_end,tp_world,tp_rank;} upstream{
+      self.stages,downstream?self.stage:self.stage-1,downstream?self.layer_end:self.layer_begin,self.tp_world,self.tp_rank};
+  check(std::any_of(operator_nonce.begin(),operator_nonce.end(),[](auto b){return b!=std::byte{};}),"stage link nonce missing");
+  static_cast<void>(pipeline_wire::parse_digest(release_build_id));
+  TpStageLinkIdentity result;
+  result.target=json_digest({{"domain","mirage.v41.tp-stage-target.v1"},{"release_build_id",release_build_id}});
+  result.connection=json_digest({{"domain","mirage.v41.tp-stage-link.v1"},{"nonce",digest_hex(operator_nonce)},
+    {"release_build_id",release_build_id},{"stages",upstream.stages},{"upstream_stage",upstream.stage},
+    {"boundary_layer",upstream.layer_end},{"tp_world",upstream.tp_world},{"tp_rank",upstream.tp_rank}});
+  result.contract=json_digest({{"domain","mirage.v41.tp-stage-contract.v1"},{"boundary_format","hc4x5120-bf16-pre4-fp32-v1"},
+    {"boundary_layer",upstream.layer_end},{"stages",upstream.stages},{"tp_world",upstream.tp_world},
+    {"banks",banks},{"positions",pipeline_history_positions}});
+  return result;
+}
+std::vector<TpStageLinkEndpoint> take_stage_links(std::vector<std::string_view>& args) {
+  std::vector<TpStageLinkEndpoint> result;
+  for(std::size_t i=0;i<args.size();) {
+    if(args[i]!="--stage-link") {++i;continue;}
+    check(i+4<args.size(),"--stage-link needs up|down LOCAL_IP PEER_IP PORT");
+    TpStageLinkEndpoint link;
+    check(args[i+1]=="up" || args[i+1]=="down","--stage-link direction must be up or down");
+    link.downstream=args[i+1]=="down";
+    link.local=std::string(args[i+2]);link.peer=std::string(args[i+3]);
+    check(!link.local.empty() && !link.peer.empty() && !link.local.starts_with("--") && !link.peer.starts_with("--"),
+          "--stage-link addresses differ");
+    unsigned port{};const auto text=args[i+4];
+    const auto [end,status]=std::from_chars(text.data(),text.data()+text.size(),port);
+    check(status==std::errc{} && end==text.data()+text.size() && port>=1 && port<=65535,"--stage-link port must be 1..65535");
+    link.port=static_cast<std::uint16_t>(port);
+    for(const auto& other:result) check(other.downstream!=link.downstream,"--stage-link repeats a direction");
+    result.push_back(std::move(link));
+    args.erase(args.begin()+static_cast<std::ptrdiff_t>(i),args.begin()+static_cast<std::ptrdiff_t>(i+5));
+  }
+  return result;
+}
 void PipelineAgreement::operator()(const Message& message,pipeline_wire::Deadline deadline) {
-  check(rank_<2 && message.descriptor.key.tp_rank==rank_,"pipeline TP agreement rank differs");
+  check((world_==2 || world_==pipeline_wire_max_tp_world) && rank_<world_ && message.descriptor.key.tp_rank==rank_,
+        "pipeline TP agreement rank differs");
   if (message.descriptor.operation==Operation::health) return;
   const auto descriptor=worker_command_descriptor(message);
   std::array<std::int64_t,tp2_serving::session_pipeline_agreement_words> words{};
@@ -157,20 +214,37 @@ void PipelineAgreement::operator()(const Message& message,pipeline_wire::Deadlin
       std::memcpy(remote.data(),peer.values.data()+1,remote.size());
       check(worker_commands_agree(descriptor,remote),"pipeline TP worker commands disagree");
     };
-    if(rank_==0) {
+    if(rank_==0 && world_==2) {
       link_.send_until(tp2_serving::session_pipeline_agree,0,sequence,words,deadline);
       validate(link_.receive_reply_until(deadline),tp2_serving::session_pipeline_agreed);
+    } else if(rank_==0) {
+      check(link_.followers()+1==world_,"pipeline TP agreement star differs from the stage");
+      link_.send_until(tp2_serving::session_pipeline_agree,0,sequence,words,deadline);
+      for(std::size_t follower=0;follower<link_.followers();++follower)
+        validate(link_.receive_reply_from_until(follower,deadline),tp2_serving::session_pipeline_agreed);
+      // Every follower agreed with rank 0: release them (a follower only
+      // saw its own comparison, so it waits for this before executing).
+      link_.send_until(tp2_serving::session_pipeline_agreed,0,sequence,words,deadline);
     } else {
       validate(link_.receive_until(deadline),tp2_serving::session_pipeline_agree);
       link_.reply_until(tp2_serving::session_pipeline_agreed,0,sequence,words,deadline);
+      if(world_>2) validate(link_.receive_until(deadline),tp2_serving::session_pipeline_agreed);
     }
   } catch(...) { link_.abort(); throw; }
 }
 PipelineWorker::PipelineWorker(PipelineStageExecution& stage,PipelineWorkerChannel& channel,PipelineConsumerHooks hooks)
  :stage_(stage),channel_(channel),hooks_(std::move(hooks)) {
-  validate_stage_spec(stage.spec());check(stage.spec().stage==1 && hooks_.agree && hooks_.completion && hooks_.mutate && hooks_.health,"consumer execution inputs missing");seed();
+  const auto placement=stage.placement();
+  validate_pipeline_placement(placement);
+  check(placement.spec().stage==stage.spec().stage && placement.spec().tp_rank==stage.spec().tp_rank,
+        "consumer placement differs from its stage");
+  // The consumer is the last stage: a middle (relay) stage is not built.
+  check(!placement.first() && placement.last() && stage.banks()>=1 && stage.banks()<=4 &&
+        hooks_.agree && hooks_.completion && hooks_.mutate && hooks_.health,"consumer execution inputs missing");seed();
 }
-void PipelineWorker::seed(){for(std::uint32_t i=0;i<4;++i){auto s=stage_.snapshot(i);transaction_.seed_bank(i,s.generation,s.position,s.max_positions);}}
+void PipelineWorker::seed(){
+  for(std::uint32_t i=0;i<stage_.banks();++i){auto s=stage_.snapshot(i);transaction_.seed_bank(i,s.generation,s.position,s.max_positions);}
+}
 PipelineCompletion PipelineWorker::complete(PipelineKey k,std::int64_t token,std::uint64_t position,bool mutation) {
   const auto s=stage_.snapshot(k.slot);check((mutation || s.generation==k.generation) && s.position==position,"consumer did not complete");
   auto c=hooks_.completion(k,token);
@@ -182,6 +256,7 @@ bool PipelineWorker::serve_one() {
   try {
     check(!failed_,"pipeline worker failed");
     auto m=channel_.receive(true);hooks_.agree(m);
+    check(m.descriptor.key.slot<stage_.banks(),"pipeline bank outside the admitted banks");
     const auto key=m.descriptor.key;auto response=reply(m);
     const auto op=m.descriptor.operation;
     if(op==Operation::prefill_begin) {

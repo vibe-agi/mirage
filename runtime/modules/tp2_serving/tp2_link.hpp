@@ -211,6 +211,12 @@ class ControlLink {
   virtual Command receive_reply_until(wire::Deadline) {
     throw std::logic_error("control link has no bounded reply receive");
   }
+  // Leader side, bounded: follower f + 1's next reply (the pipeline's TP4
+  // stage agreement reads every follower of its stage star).
+  virtual Command receive_reply_from_until(std::size_t follower, wire::Deadline deadline) {
+    if (follower != 0) throw std::logic_error("control link has one follower");
+    return receive_reply_until(deadline);
+  }
   // Legacy adapters may leave this empty. Completion-enabled owners must
   // provide fail-stop through command_abort as well as transport shutdown.
   virtual void abort() noexcept {}
@@ -287,6 +293,7 @@ class SessionStar final : public ControlLink {
   Command receive_reply() override;
   Command receive_reply_until(wire::Deadline) override;
   Command receive_reply_from(std::size_t follower) override;
+  Command receive_reply_from_until(std::size_t follower, wire::Deadline) override;
   void abort() noexcept override;
 
  private:

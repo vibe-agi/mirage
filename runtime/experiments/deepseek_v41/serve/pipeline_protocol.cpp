@@ -28,7 +28,7 @@ bool mutation_op(Operation op) {
 }
 void valid(const Descriptor& d) {
   need(d.operation >= Operation::select && d.operation <= Operation::close);
-  need(d.key.slot < 4 && d.key.tp_rank < 2 &&
+  need(d.key.slot < 4 && d.key.tp_rank < pipeline_wire_max_tp_world &&
        d.key.position <= pipeline_history_positions);
   need(d.checkpoint_count <= pipeline_chunk_rows &&
        d.total_rows <= pipeline_chunk_rows && d.rows <= pipeline_frame_rows);
@@ -275,8 +275,10 @@ WorkerCommandDescriptor worker_command_descriptor(const Message& m) {
 }
 bool worker_commands_agree(const WorkerCommandDescriptor& a,
                            const WorkerCommandDescriptor& b) {
-  const auto rank = get(a, 8, 4);
-  return rank < 2 && get(b, 8, 4) == 1 - rank &&
+  // Two lanes of one TP group: distinct ranks (TP2: complementary), all
+  // control identical. The star agreement compares rank 0 with each follower.
+  const auto rank = get(a, 8, 4), other = get(b, 8, 4);
+  return rank < pipeline_wire_max_tp_world && other < pipeline_wire_max_tp_world && rank != other &&
          std::equal(a.begin(), a.begin() + 8, b.begin()) &&
          std::equal(a.begin() + 12, a.end(), b.begin() + 12);
 }
@@ -298,7 +300,7 @@ void WorkerTransaction::seed_bank(std::uint32_t slot, std::uint64_t gen,
   drawable_ = false;
 }
 void WorkerTransaction::validate_key(PipelineKey k) {
-  require(k.slot < 4 && k.tp_rank < 2 &&
+  require(k.slot < 4 && k.tp_rank < pipeline_wire_max_tp_world &&
           k.position <= pipeline_history_positions);
   const auto& b = banks_[k.slot];
   if (b.seeded)
@@ -361,7 +363,7 @@ void WorkerTransaction::control(Operation op, PipelineKey k) {
   if (op == Operation::draw) {
     require(drawable_ && k == last_decode_);
   } else if (op == Operation::health || op == Operation::close) {
-    require(k.slot < 4 && k.tp_rank < 2 &&
+    require(k.slot < 4 && k.tp_rank < pipeline_wire_max_tp_world &&
             k.position <= pipeline_history_positions);
   } else {
     validate_key(k);

@@ -2429,6 +2429,18 @@ PrefillConfig serving_config(const PrefillGateInputs& inputs, model::ModelSessio
     check_workspace(config,workspace_model,projection.budget_term("prefill_workspace"));
     return config;
   }
+  // Module A2: a TP4 group pipeline stage keeps the TP4 configuration below
+  // (CED, colsplit4 pool, prefetch, Rule H workspace) and runs only its
+  // layer range as the producer (stage 0) or the consumer (the last stage).
+  if (inputs.stage) {
+    const auto& stage = *inputs.stage;
+    validate_pipeline_placement(stage);
+    check(stage.pipelined() && inputs.rank == stage.tp_rank && config.world == stage.tp_world,
+          "prefill stage placement differs from the rank");
+    config.layer_begin = stage.layer_begin;
+    config.layer_end = stage.layer_end;
+    config.boundary_role = stage.first() ? BoundaryRole::producer : BoundaryRole::consumer;
+  }
   const char* ced_env = std::getenv("MIRAGE_V41_CED");
   const std::string_view ced = ced_env ? ced_env : "";
   check(ced.empty() || ced == "0" || ced == "1", "MIRAGE_V41_CED must be 0 or 1");
@@ -2472,13 +2484,15 @@ struct PrefillSession::Impl final {
       }
       if(inputs.pipeline) bindings.push_back(make_prefill_state_binding(views,session.snapshot().max_positions,
         StageSpec{inputs.pipeline->spec.stage,inputs.rank,config.layer_begin,config.layer_end}));
+      else if(inputs.stage) bindings.push_back(make_prefill_state_binding(views,session.snapshot().max_positions,*inputs.stage));
       else bindings.push_back(make_prefill_state_binding(views,session.snapshot().max_positions));
     }
     if(!bindings.empty()) {
       session.bind_state(session.conversation_state(0).handle);
       port.publish_state(bindings[0]);
     }
-    if(!inputs.pipeline) port.cache_joint_bindings(bindings);
+    // Joint decode is a whole-model path (a stage's role refuses it).
+    if(!inputs.pipeline && !inputs.stage) port.cache_joint_bindings(bindings);
     if(port.joint_verify_banks() >= 2) joint_verify.emplace(config, port, collective, port.joint_verify_banks());
     // Lever 1 (MIRAGE_V41_PREFILL_OVERLAP=1): Experts in arrival order; off by
     // default until measured (same bits either way).

@@ -12,6 +12,7 @@
 
 #include <array>
 #include <cstdint>
+#include <string>
 #include <string_view>
 
 namespace mirage::experiments::deepseek_v41::serve::tp4 {
@@ -60,6 +61,12 @@ inline constexpr std::string_view architecture_profile = "deepseek-v41-flash-101
 inline constexpr std::string_view model_id = "deepseek-ai/DeepSeek-V4.1-Flash-1017";
 inline constexpr std::string_view source_revision = "1bae0e1088993b9b82de08f59de5be5a34e42170";
 inline constexpr std::string_view graph_variant_prefix = "deepseek-v41-flash-1017-text-decode-tp4-rank";
+// Module A2: rank r of stage s of a P-stage pipeline of TP4 groups (by
+// analogy with TP2 x PP2's "...-tp2-pp2-stage{s}-rank{r}").
+inline std::string stage_graph_variant(std::uint32_t stages, std::uint32_t stage, std::uint32_t rank) {
+  return "deepseek-v41-flash-1017-text-decode-tp4-pp" + std::to_string(stages) + "-stage" + std::to_string(stage) +
+         "-rank" + std::to_string(rank);
+}
 
 // Rank-local kernels of the TP4 Plan (deepseek_v41_plan.py, module M2/M3).
 inline constexpr std::array<std::string_view, 4> attention_kernels{

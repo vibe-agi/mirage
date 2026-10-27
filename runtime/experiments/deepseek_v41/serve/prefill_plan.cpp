@@ -18,16 +18,29 @@ void check_config(const PrefillConfig& config) {
   require(config.layers >= 1 && config.first_decoder_layer <= config.layers, "layer counts differ");
   require(config.layer_begin < config.execution_layer_end() && config.execution_layer_end() <= config.layers,
           "execution layer range differs");
+  // Pipeline stages (TP2 x PP2, and module A2's TP4 stages): the 40-layer
+  // model at TP world 2 or 4, producer [0, b) and consumer [b, 40). Only the
+  // producer embeds and runs Engram, so every Engram layer must lie below b.
+  // Which b the serve may use (a KV source layer) is pipeline_stage.hpp's
+  // validate_pipeline_placement; the plan composes for any such b.
+  const auto stage_model = [&] {
+    if (config.layers != 40 || config.first_decoder_layer != 20 || (config.world != 2 && config.world != 4))
+      return false;
+    const auto boundary = config.boundary_role == BoundaryRole::producer ? config.execution_layer_end() : config.layer_begin;
+    for (const auto layer : config.engram_layers)
+      if (layer >= boundary) return false;
+    return true;
+  };
   switch (config.boundary_role) {
     case BoundaryRole::full_model:
       require(config.layer_begin == 0 && config.execution_layer_end() == config.layers, "full-model range differs");
       break;
     case BoundaryRole::producer:
-      require(config.layers == 40 && config.first_decoder_layer == 20 && config.world == 2 && config.layer_begin == 0 && config.execution_layer_end() == 20,
-              "producer range differs"); break;
+      require(stage_model() && config.layer_begin == 0 && config.execution_layer_end() < 40, "producer range differs");
+      break;
     case BoundaryRole::consumer:
-      require(config.layers == 40 && config.first_decoder_layer == 20 && config.world == 2 && config.layer_begin == 20 && config.execution_layer_end() == 40,
-              "consumer range differs"); break;
+      require(stage_model() && config.layer_begin > 0 && config.execution_layer_end() == 40, "consumer range differs");
+      break;
     default: require(false, "boundary role differs");
   }
   require(config.window >= 1, "window must be >= 1");
