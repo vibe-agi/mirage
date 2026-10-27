@@ -286,8 +286,17 @@ def step_fetch(layout: Layout, args) -> dict:
     tools = p["packages_tools"]
     for wheel in tools["wheels"]:  # build-packages: tp4-literals' tokenizer (mounted, never installed)
         download(wheel["url"], packages_wheel(layout, wheel), wheel["sha256"], wheel["bytes"])
-    ref, config_digest = base_image_ref()
-    run(["docker", "pull", "--platform", "linux/arm64", ref], timeout=1800)
+    hub_ref, config_digest = base_image_ref()
+    # The same manifest digest is published on NVIDIA's registry and Docker Hub; the digest pins the bytes, so
+    # either mirror is fine. nvcr.io first: Docker Hub is unreachable from some networks (e.g. mainland China).
+    ref = None
+    for candidate in ("nvcr.io/" + hub_ref, hub_ref):
+        pulled = run(["docker", "pull", "--platform", "linux/arm64", candidate], timeout=1800, check=False)
+        if pulled is None or pulled.returncode == 0:  # None: --dry-run
+            ref = candidate
+            break
+    if ref is None:
+        raise BootstrapError(f"cannot pull the CUDA base image {hub_ref} from nvcr.io or Docker Hub")
     run(["docker", "pull", "--platform", tools["image"]["platform"], tools["image"]["ref"]], timeout=3600)
     if DRY:
         return {}

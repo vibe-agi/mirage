@@ -20,7 +20,7 @@ on a host (it was validated offline: pinned inputs, dry runs, tests).
 | RDMA | rdma-core / libibverbs-dev / librdmacm-dev 50.0, libnl-3-200 and libnl-route-3-200 3.7.0, `/dev/infiniband/uverbs0..3`, `rdma_cm` | The image has no verbs. The serve build bind-mounts the host's headers and libraries read-only, and the rank containers mount them at run time |
 | Tools | python3 3.10 or newer, git, rsync, ssh between the machines | No Python packages needed |
 | Disk under `WORK` | at least 15 GB free | Downloads about 2 GB, image 3.4 GB, builds about 3 GB |
-| Network (fetch only) | `snapshot.ubuntu.com`, `developer.download.nvidia.com`, `files.pythonhosted.org`, `github.com` / `raw.githubusercontent.com`, `static.rust-lang.org`, `index.crates.io` / `static.crates.io`, Docker Hub (`nvidia/cuda`) | Every container build runs with `--network none` |
+| Network (fetch only) | `snapshot.ubuntu.com`, `developer.download.nvidia.com`, `files.pythonhosted.org`, `github.com` / `raw.githubusercontent.com`, `static.rust-lang.org`, `index.crates.io` / `static.crates.io`, `nvcr.io` (CUDA base and NGC PyTorch; Docker Hub `nvidia/cuda` is the fallback for the base) | Every container build runs with `--network none` |
 
 **Never build beside a live rank.** Every container step refuses to start while a serving rank
 container is running on the machine (a build can push a rank below its memory floor). Stop the
