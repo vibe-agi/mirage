@@ -8,7 +8,10 @@ so the outputs land where the cluster config expects them.
 
 ## Prerequisites (every machine)
 
-| Item | Tested with | Notes |
+The versions are those of the production hosts. The bootstrap itself has not yet run end to end
+on a host (it was validated offline: pinned inputs, dry runs, tests).
+
+| Item | Production hosts (recorded 2026-10-27) | Notes |
 | --- | --- | --- |
 | Hardware | NVIDIA DGX Spark (GB10, aarch64, 128 GB) | sm_121; the build targets `121a` |
 | OS | DGX OS 7.2.3 (OTA 7.6.0), Ubuntu 24.04.5, kernel 7.0.0-1019-nvidia | |
@@ -71,9 +74,11 @@ with an existing local image instead of the one the `image` step installed.
   is pinned by digest, and the patched NCCL source tree is pinned as well (equal to the production
   tree). A pinned GitHub archive whose bytes change is accepted only when its extracted tree still
   matches.
-- `toolchain.json` derives from the authority plus the installed image's dpkg inventory. With the
-  production inventory (`2572fd68…`) it is byte-identical to the production file (`42f5eeb0…`). The
-  manifest reports whether the rebuilt image reproduced that inventory.
+- `toolchain.json` derives from the authority plus the image's dpkg inventory (also for `--image`). Given the
+  production inventory digest (`2572fd68…`), the generated file is byte-identical to the production
+  file (`42f5eeb0…`). The manifest reports whether a rebuilt image reproduces that digest. That the
+  digest covers the same `dpkg-query` listing written by `install_image` is inferred (the original
+  inventory file no longer exists on the hosts).
 - The image ID differs on every install (`docker commit`). Its content identity is the dpkg
   inventory. Every machine must run the same ID, so build it once and `distribute` it.
 - The compiled outputs (`libnccl.so.2.30.7`, the serve, the frontend) are recorded and compared

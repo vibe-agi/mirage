@@ -148,6 +148,20 @@ def test_serve_targets_follow_the_separator(tmp_path):
     assert "--target mirage_deepseek_v41_serve >" in out.getvalue()
 
 
+def test_serve_with_an_existing_image_derives_toolchain_json(tmp_path):
+    image = "sha256:" + "c" * 64
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out):
+            assert b.main(["serve", "--work", str(tmp_path / "w"), "--image", image, "--dry-run"]) == 0
+    finally:
+        b.DRY = False
+    lines = out.getvalue().splitlines()
+    assert any(line.startswith("docker run --rm --network none --read-only --entrypoint /usr/bin/dpkg-query " + image)
+               for line in lines)
+    assert any(line.startswith("docker run ") and image in line and "mirage-bootstrap-serve" in line for line in lines)
+
+
 def test_distribute_rejects_bad_destinations(tmp_path):
     layout = b.Layout(tmp_path / "w")
     layout.work.mkdir(parents=True)

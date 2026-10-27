@@ -219,13 +219,20 @@ def download(url: str, path: Path, sha256: str | None, size: int | None = None, 
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name("." + path.name + ".part")
     request = urllib.request.Request(url, headers={"User-Agent": "mirage-bootstrap"})
-    h = hashlib.sha256()
-    count = 0
-    with urllib.request.urlopen(request, timeout=120) as response, tmp.open("wb") as out:
-        for chunk in iter(lambda: response.read(1 << 20), b""):
-            out.write(chunk)
-            h.update(chunk)
-            count += len(chunk)
+    for attempt in range(4):  # public mirrors reset connections now and then
+        h = hashlib.sha256()
+        count = 0
+        try:
+            with urllib.request.urlopen(request, timeout=120) as response, tmp.open("wb") as out:
+                for chunk in iter(lambda: response.read(1 << 20), b""):
+                    out.write(chunk)
+                    h.update(chunk)
+                    count += len(chunk)
+            break
+        except OSError as exc:
+            if attempt == 3:
+                raise BootstrapError(f"download failed: {url}: {exc}") from exc
+            time.sleep(5 * (attempt + 1))
     ok = (sha256 is None or h.hexdigest() == sha256) and (size is None or count == size)
     if not ok and strict:
         tmp.unlink()
@@ -335,6 +342,23 @@ def toolchain_json_bytes(dpkg_inventory_sha256: str) -> bytes:
              "observed_dpkg_inventory_sha256": dpkg_inventory_sha256,
              "schema": "mirage.v41.aot-toolchain.v1", "scope": TOOLCHAIN_SCOPE}
     return (json.dumps(value, indent=2, sort_keys=True) + "\n").encode()
+
+
+def derive_toolchain_json(layout: Layout, image: str) -> None:
+    """toolchain.json for an existing image (--image): its dpkg inventory, as install_image records it."""
+    host_idle()
+    argv = ["docker", "run", "--rm", "--network", "none", "--read-only", "--entrypoint", "/usr/bin/dpkg-query",
+            image, "-W", "-f=${Package}\\t${Version}\\n"]
+    result = run(argv, timeout=60, capture=True)
+    if DRY:
+        return
+    inventory = layout.toolchain / "image-dpkg-inventory.tsv"
+    inventory.parent.mkdir(parents=True, exist_ok=True)
+    inventory.write_text(result.stdout)
+    digest = sha256_file(inventory)
+    layout.toolchain_json.write_bytes(toolchain_json_bytes(digest))
+    if digest != pins()["reference"]["dpkg_inventory_sha256"]:
+        say(f"WARNING: {image} has dpkg inventory {digest}, not the production image's")
 
 
 def step_image(layout: Layout, args) -> dict:
@@ -595,6 +619,8 @@ def find_one(root: Path, name: str) -> Path:
 def step_serve(layout: Layout, args) -> dict:
     image = image_id(layout, args.image)
     targets = list(args.targets or DEFAULT_TARGETS)
+    if not layout.toolchain_json.is_file() and args.image:
+        derive_toolchain_json(layout, image)
     if not DRY:
         for need in (layout.cutlass, layout.toolchain_json, layout.downloads / "tilelang.whl"):
             if not need.exists():
@@ -914,6 +940,9 @@ def main(argv: list[str] | None = None) -> int:
             say(f"{step} done in {time.monotonic() - started:.0f} s")
     except BootstrapError as exc:
         print(f"bootstrap: {exc}", file=sys.stderr)
+        return 1
+    except OSError as exc:  # a missing input: an earlier step has not run
+        print(f"bootstrap: {step}: {exc} (run the earlier steps first: {' '.join(ALL)})", file=sys.stderr)
         return 1
     return 0
 
