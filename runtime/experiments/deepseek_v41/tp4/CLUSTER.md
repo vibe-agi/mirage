@@ -37,10 +37,9 @@ Every stage computes the TP4 arithmetic (four ranks), so every machine count pro
 | --- | --- | --- | --- |
 | 1 | (1, 1) | 4 virtual | refused: virtual ranks (plan A3) + paged experts (A4) |
 | 2 | (2, 1) | 2 virtual | refused: A3 + A4 |
-| 3 | (1, 3) | 4 virtual, 3 stages | refused: A3 + pipeline (A2) |
 | 4 | (4, 1) | 1 | **launches** |
-| 4·P (8, 12, ...) | (4, P) | 1, P stages | renders one conf per stage; refused until A2 |
-| anything else | - | - | validation error with the reason |
+| 8 | (4, 2) | 1, 2 stages (layers 0–20, 20–40) | renders one conf per stage; refused until A2 |
+| anything else (3, 6, 12, ...) | - | - | validation error with the reason: the only pipeline boundary is layer 20, and a TP group wider than 4 needs the deferred TP8 kernels |
 
 Rank r of stage s runs on `machines[s*m + r*m//4]`. Stage s's conf names generation `NAME` when P = 1 and
 `NAME-s<s>` otherwise, and its session port is `session_port + 2s`.

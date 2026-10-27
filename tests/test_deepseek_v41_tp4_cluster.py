@@ -70,15 +70,14 @@ def errors(doc: dict) -> str:
 
 
 # ---- topology ------------------------------------------------------------------------------------------------
-@pytest.mark.parametrize("machines,expected", [(1, (1, 1)), (2, (2, 1)), (3, (1, 3)), (4, (4, 1)), (8, (4, 2)),
-                                               (12, (4, 3))])
+@pytest.mark.parametrize("machines,expected", [(1, (1, 1)), (2, (2, 1)), (4, (4, 1)), (8, (4, 2))])
 def test_topology_follows_the_plan(machines, expected):
     assert mc.topology(machines) == expected
 
 
-@pytest.mark.parametrize("machines", [5, 6, 7, 9, 10])
+@pytest.mark.parametrize("machines", [3, 5, 6, 7, 9, 10, 12, 16])
 def test_other_machine_counts_are_rejected_with_the_reason(machines):
-    with pytest.raises(mc.ClusterError, match="not supported.*1, 2, 3 and multiples of 4.*wo_a"):
+    with pytest.raises(mc.ClusterError, match="not supported.*layer 20.*1, 2, 4 and 8.*wo_a"):
         mc.topology(machines)
 
 
@@ -91,7 +90,6 @@ def test_machine_count_must_be_a_positive_integer(bad):
 def test_placement_hosts_four_virtual_ranks_per_stage():
     assert mc.placement(1) == [[0, 0, 0, 0]]
     assert mc.placement(2) == [[0, 0, 1, 1]]
-    assert mc.placement(3) == [[0, 0, 0, 0], [1, 1, 1, 1], [2, 2, 2, 2]]
     assert mc.placement(4) == [[0, 1, 2, 3]]
     assert mc.placement(8) == [[0, 1, 2, 3], [4, 5, 6, 7]]
 
@@ -192,7 +190,7 @@ def test_eight_machines_render_two_pipeline_stage_groups(tmp_path):
     assert r.returncode == 2 and "plan A2" in r.stderr
 
 
-@pytest.mark.parametrize("machines", [1, 2, 3])
+@pytest.mark.parametrize("machines", [1, 2])
 def test_virtual_rank_topologies_validate_but_do_not_render_a_launch_conf(machines, tmp_path):
     doc = star(4)
     doc["machines"] = doc["machines"][:machines]
@@ -201,11 +199,6 @@ def test_virtual_rank_topologies_validate_but_do_not_render_a_launch_conf(machin
     if machines == 2:  # one cable between the two
         doc["machines"][0]["ports"] = [{"iface": "eth1", "address": "10.1.0.1/24", "peer": "node1"}]
         doc["machines"][1]["ports"] = [{"iface": "eth0", "address": "10.1.0.2/24", "peer": "node0"}]
-    if machines == 3:
-        doc["machines"][0]["ports"] = [{"iface": "eth1", "address": "10.1.0.1/24", "peer": "node1"}]
-        doc["machines"][1]["ports"] = [{"iface": "eth0", "address": "10.1.0.2/24", "peer": "node0"},
-                                       {"iface": "eth1", "address": "10.2.0.1/24", "peer": "node2"}]
-        doc["machines"][2]["ports"] = [{"iface": "eth0", "address": "10.2.0.2/24", "peer": "node1"}]
     cluster = mc.validate(doc)
     assert cluster["topology"] == mc.topology(machines)
     with pytest.raises(mc.ClusterError, match="virtual TP4 ranks.*plan A3"):

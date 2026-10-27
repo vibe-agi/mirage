@@ -80,17 +80,15 @@ def topology(machines: int) -> Tuple[int, int]:
     """(hosts per stage m, pipeline stages P) for M machines (plan 2026-10-27-tp-world-n, section 1)."""
     if isinstance(machines, bool) or not isinstance(machines, int) or machines < 1:
         raise ClusterError("machine count must be a positive integer, got %r" % (machines,))
-    fixed = {1: (1, 1), 2: (2, 1), 3: (1, 3)}
+    fixed = {1: (1, 1), 2: (2, 1), 4: (RANKS, 1), 8: (RANKS, 2)}
     if machines in fixed:
         return fixed[machines]
-    if machines % RANKS == 0:
-        return RANKS, machines // RANKS
     raise ClusterError(
         "%d machines: not supported. Every stage runs the TP4 arithmetic (4 ranks) so the output bits equal the "
-        "4-Spark reference; a stage spans 1, 2 or 4 machines and stages divide the 40 layers. Supported counts are "
-        "1, 2, 3 and multiples of 4 (4 -> one TP4 group, 8 -> two pipeline stages of TP4). A tensor-parallel group "
-        "wider than 4 (e.g. %d as one group) would need the deferred TP8 kernels (track B), and TP worlds must divide "
-        "the 8 wo_a output groups." % (machines, machines))
+        "4-Spark reference; a stage spans 1, 2 or 4 machines, and the model has one legal pipeline boundary "
+        "(layer 20: layer 20's compressed KV, index keys and candidates feed layers 21-39), so at most 2 stages. "
+        "Supported counts are 1, 2, 4 and 8. A tensor-parallel group wider than 4 would need the deferred TP8 "
+        "kernels (track B), and TP worlds must divide the 8 wo_a output groups." % machines)
 
 
 def placement(machines: int) -> List[List[int]]:
