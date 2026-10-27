@@ -731,7 +731,7 @@ def test_source_tree_goes_up_once_then_follows_the_serve_copy_tree():
     tree = "0123456789abcdef" * 2
     assert all(("printf %%s %s > \"$S.part/.tree\"" % tree) in a["remote"] for a in streams)
     out = mp.render_plan(pl, commands=True)
-    assert out.count("git archive") == 1 and out.count("git show 0123456789ab:%s" % mp.RINGCOPY) == 3
+    assert out.count("git archive") == 1 and out.count("git cat-file blob 0123456789ab:%s" % mp.RINGCOPY) == 3
     assert ids(plan_of(variant(1)), "src") == ["src@spark-bc70"]
 
 
@@ -821,7 +821,9 @@ def test_source_tree_relays_over_the_ring_and_is_idempotent(tmp_path, monkeypatc
     assert leftovers("spark-c4e4") == [new + "json", new + "tar.gz", new + "verified.json"]
     assert leftovers("spark-33bb") == [new + "json"]
 
-    # a host whose src-<tree12> holds another tree is refused, never replaced
-    (hosts / "spark-33bb" / src / ".tree").write_text("f" * 40)
+    # a host whose src-<tree12> holds another tree is refused, never replaced (the build machine: the first
+    # action, so no server is left running)
+    (hosts / "spark-bc70" / src / ".tree").write_text("f" * 40)
     text = run(1, code=1)
-    assert "exists with another tree" in text and "FAILED src@spark-33bb" in text
+    assert "exists with another tree" in text and "FAILED src@spark-bc70" in text
+    assert (hosts / "spark-bc70" / src / ".tree").read_text() == "f" * 40

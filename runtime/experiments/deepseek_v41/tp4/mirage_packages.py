@@ -893,7 +893,7 @@ def render_plan(pl: dict, commands: bool = False) -> str:
 def render_stream(tree: str, a: dict) -> str:
     """What a stream action sends: the archive (`src@BUILD`, the one upload) or ringcopy.py from the tree."""
     what = "git archive %s | gzip" % tree[:12] if a.get("payload", "archive") == "archive" else \
-        "git show %s:%s" % (tree[:12], a["payload"])
+        "git cat-file blob %s:%s" % (tree[:12], a["payload"])
     return "%s | ssh %s %s" % (what, a["host"], a["remote"])
 
 
@@ -918,7 +918,7 @@ def _archive(tree: str) -> bytes:
 
 def _tree_file(tree: str, path: str) -> bytes:
     """One file of the tree (ringcopy.py for a host that has no source tree yet)."""
-    return subprocess.run(["git", "-C", str(REPO), "show", "%s:%s" % (tree, path)], capture_output=True,
+    return subprocess.run(["git", "-C", str(REPO), "cat-file", "blob", "%s:%s" % (tree, path)], capture_output=True,
                           check=True).stdout
 
 
