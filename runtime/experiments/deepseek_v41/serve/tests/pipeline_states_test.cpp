@@ -15,10 +15,10 @@ template<class F> void rejects(F f) { bool caught=false; try { f(); } catch (con
 struct Banks final : st::SessionPort, st::ResidentStatePort {
   std::array<st::ResidentStateSnapshot,4> slots{{{1,0,1048576},{1,0,1048576},{1,0,1048576},{1,0,1048576}}};
   std::array<std::array<std::byte,64>,4> data{};
-  std::size_t selected{}, bytes;
+  std::size_t selected{}, bytes, banks{4};
   bool failed{};
-  explicit Banks(std::size_t n):bytes(n) {}
-  std::size_t count() const noexcept override { return 4; }
+  explicit Banks(std::size_t n, std::size_t count=4):bytes(n),banks(count) {}
+  std::size_t count() const noexcept override { return banks; }
   std::size_t active() const noexcept override { return selected; }
   st::ResidentStateSnapshot snapshot(std::size_t s) const override { return slots.at(s); }
   std::uint64_t position() const override { return slots[selected].position; }
@@ -129,6 +129,53 @@ void bank_operations() {
   check(d.local.actual(0)==d.remote.actual(0));
   check(d.producer.digest()!=d.consumer.digest()); // kind is logical state
   rejects([&]{d.producer.select(0);});
+}
+
+// Module A2: four TP4 lanes with the stage's three resident banks. Every
+// lane's producer and consumer inventory digests agree after the same
+// mutations; the bank count is part of the digest; TP2 keeps exactly four.
+struct Tp4Lane {
+  Banks local, remote;
+  st::SessionStates ls, rs;
+  PipelineStates consumer;
+  Remote peer;
+  std::vector<std::byte> body=std::vector<std::byte>(pipeline_body_capacity);
+  std::atomic_bool cancelled{};
+  PipelineLink link;
+  PipelineStates producer;
+  static PipelineConnection tp4_connection(unsigned rank) { auto c=connection(rank); c.tp_world=4; return c; }
+  Tp4Lane(unsigned rank,std::size_t banks)
+      :local(16,banks),remote(32,banks),ls(local,ops(),config(),&local),rs(remote,ops(),config(),&remote),
+       consumer(rs,[&](auto s){return remote.actual(s);},[&]{remote.failed=true;},rank,nullptr,4),
+       link(peer,body,tp4_connection(rank),cancelled),
+       producer(ls,[&](auto s){return local.actual(s);},[&]{local.failed=true;},rank,&link,4) { peer.states=&consumer; peer.banks=&remote; }
+  ~Tp4Lane() { peer.states=nullptr; }
+  void advance(std::uint64_t p) { local.set_position(p); remote.set_position(p); }
+};
+void tp4_banks() {
+  std::array<std::unique_ptr<Tp4Lane>,4> lanes;
+  for(unsigned r=0;r<4;++r) lanes[r]=std::make_unique<Tp4Lane>(r,3);
+  for(auto& lane:lanes) {
+    auto& s=lane->producer; s.select(0); lane->advance(4); s.checkpoint(st::CheckpointKind::periodic);
+    lane->advance(8); s.restore(4); s.fork(1,0,4); s.select(2); s.reset(2,false); s.select(1);
+    check(s.slot_count()==3);
+  }
+  const auto d=lanes[0]->producer.digest();
+  for(auto& lane:lanes) check(lane->producer.digest()==d && lane->consumer.digest()==d);
+  // The same history over four banks digests differently (bank count word).
+  Tp4Lane four(0,4); auto& s=four.producer; s.select(0); four.advance(4); s.checkpoint(st::CheckpointKind::periodic);
+  four.advance(8); s.restore(4); s.fork(1,0,4); s.select(2); s.reset(2,false); s.select(1);
+  check(s.digest()!=d);
+  // A slot past the admitted banks never reaches the bank policy.
+  rejects([&]{lanes[1]->producer.select(3);});
+  // TP2 x PP2 keeps four banks and lanes 0/1; a TP4 stage keeps 1..4 banks and lanes 0..3.
+  Banks three(16,3); st::SessionStates t(three,ops(),config(),&three);
+  const auto snapshot=[&](std::size_t slot){return three.actual(slot);};
+  rejects([&]{PipelineStates bad(t,snapshot,[]{},0);});
+  rejects([&]{PipelineStates bad(t,snapshot,[]{},4,nullptr,4);});
+  rejects([&]{PipelineStates bad(t,snapshot,[]{},0,nullptr,3);});
+  rejects([&]{PipelineConnection c=connection(2);PipelineLink bad(lanes[0]->peer,lanes[0]->body,c,lanes[0]->cancelled);});
+  PipelineStates fine(t,snapshot,[]{},3,nullptr,4); check(fine.slot_count()==3);
 }
 
 #ifdef MIRAGE_PIPELINE_REPLICA_TEST
@@ -252,6 +299,7 @@ void four_worker_policy() {
 #endif
 int main() {
   bank_operations();
+  tp4_banks();
 #ifdef MIRAGE_PIPELINE_REPLICA_TEST
   for(auto mode:{ReplyFault::none,ReplyFault::missing,ReplyFault::stale,ReplyFault::duplicate,ReplyFault::token,ReplyFault::close_missing})
     four_worker_barrier(mode);

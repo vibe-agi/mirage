@@ -219,9 +219,13 @@ void PipelineAgreement::operator()(const Message& message,pipeline_wire::Deadlin
       link_.send_until(tp2_serving::session_pipeline_agree,0,sequence,words,deadline);
       for(std::size_t follower=0;follower<link_.followers();++follower)
         validate(link_.receive_reply_from_until(follower,deadline),tp2_serving::session_pipeline_agreed);
+      // Every follower agreed with rank 0: release them (a follower only
+      // saw its own comparison, so it waits for this before executing).
+      link_.send_until(tp2_serving::session_pipeline_agreed,0,sequence,words,deadline);
     } else {
       validate(link_.receive_until(deadline),tp2_serving::session_pipeline_agree);
       link_.reply_until(tp2_serving::session_pipeline_agreed,0,sequence,words,deadline);
+      if(world_>2) validate(link_.receive_until(deadline),tp2_serving::session_pipeline_agreed);
     }
   } catch(...) { link_.abort(); throw; }
 }
