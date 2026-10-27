@@ -123,6 +123,15 @@ void live(const Deadline deadline, const std::atomic_bool& cancelled) {
           "Peer connection absolute deadline expired");
 }
 
+bool loopback_ipv4(const in_addr address) noexcept {
+  return (ntohl(address.s_addr) >> 24) == 127;
+}
+
+// An explicit RFC1918 interconnect address, or a 127.0.0.0/8 loopback
+// address: several TP rank processes on one host (virtual ranks, module A3)
+// reach each other over loopback, which never leaves the host. The
+// constructor requires both ends of a connection to be loopback or both
+// RFC1918.
 in_addr private_ipv4(const std::string& text) {
   in_addr result{};
   require(text.find('\0') == std::string::npos &&
@@ -130,8 +139,8 @@ in_addr private_ipv4(const std::string& text) {
           "Peer requires explicit IPv4, not DNS");
   const auto ip = ntohl(result.s_addr);
   require((ip >> 24) == 10 || (ip >> 20) == 0xac1 ||
-              (ip >> 16) == 0xc0a8,
-          "Peer permits only an explicit RFC1918 interconnect");
+              (ip >> 16) == 0xc0a8 || loopback_ipv4(result),
+          "Peer permits only an explicit RFC1918 interconnect (or host loopback)");
   return result;
 }
 
@@ -248,6 +257,8 @@ PeerConnection::PeerConnection(const bool server, const PeerEndpoint& config,
   const auto peer_ip = private_ipv4(config.peer_ip);
   require(local_ip.s_addr != peer_ip.s_addr,
           "Peer local and remote addresses must differ");
+  require(loopback_ipv4(local_ip) == loopback_ipv4(peer_ip),
+          "Peer loopback admits only loopback ends (both 127.0.0.0/8)");
   require(config.port >= 1024, "Peer port must be in [1024,65535]");
   live(deadline, cancelled);
   Fd socket(::socket(AF_INET, SOCK_STREAM, 0));

@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <ifaddrs.h>
 #include <iostream>
+#include <memory>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -331,6 +332,49 @@ bool restart_rebinds() {
   require(fd_count() == descriptors, "The rebind test leaked a socket FD");
   return true;
 }
+// Module A3: rank processes on one host connect over loopback; both ends
+// must be 127.0.0.0/8 and distinct, never a loopback end with an RFC1918 one.
+void loopback_pairs() {
+  const std::atomic_bool active{false};
+  const auto later = [] { return Clock::now() + 2s; };
+  rejected([&] { d::PeerConnection peer(true, {"127.0.0.1", "127.0.0.1", 65431}, later(), active); }, "differ");
+  rejected([&] { d::PeerConnection peer(true, {"127.0.0.1", "10.10.12.12", 65431}, later(), active); }, "loopback");
+  rejected([&] { d::PeerConnection peer(false, {"10.10.12.11", "127.0.0.2", 65431}, later(), active); }, "loopback");
+  const auto descriptors = fd_count();
+  const auto port = unused_port("127.0.0.1");
+  std::unique_ptr<d::PeerConnection> server;
+  std::string server_error;
+  {
+    std::jthread listen([&] {
+      try {
+        server = std::make_unique<d::PeerConnection>(true, d::PeerEndpoint{"127.0.0.1", "127.0.0.2", port},
+                                                     later(), active);
+      } catch (const std::exception& error) {
+        server_error = error.what();
+      }
+    });
+    std::unique_ptr<d::PeerConnection> client;
+    for (int attempt = 0; attempt < 100 && !client; ++attempt) {
+      try {
+        client = std::make_unique<d::PeerConnection>(false, d::PeerEndpoint{"127.0.0.2", "127.0.0.1", port},
+                                                     later(), active);
+      } catch (const std::exception&) {
+        std::this_thread::sleep_for(10ms);
+      }
+    }
+    require(client != nullptr, "loopback client could not connect");
+    listen.join();
+    require(server != nullptr && server_error.empty(), "loopback server did not accept");
+    const char byte = 'x';
+    char received{};
+    require(::send(client->fd(), &byte, 1, MSG_NOSIGNAL) == 1, "loopback send failed");
+    for (int attempt = 0; attempt < 200 && ::recv(server->fd(), &received, 1, MSG_DONTWAIT) != 1; ++attempt)
+      std::this_thread::sleep_for(5ms);
+    require(received == 'x', "loopback byte did not arrive");
+  }
+  server.reset();
+  require(fd_count() == descriptors, "The loopback test leaked a socket FD");
+}
 }  // namespace
 
 int main() {
@@ -338,10 +382,12 @@ int main() {
     files_and_digests();
     const bool listeners = connection_failures();
     const bool rebinds = restart_rebinds();
+    loopback_pairs();
     std::cout << "Peer file/digest/negative connection boundaries passed; RFC1918 listener cancellation/deadline "
               << (listeners ? "passed" : "skipped (no local RFC1918 interface)")
               << "; server rebind over TIME_WAIT "
               << (rebinds ? "passed" : "skipped (no local RFC1918 interface)")
+              << "; loopback pair (127.0.0.1 <-> 127.0.0.2) passed"
               << "; successful cross-host connection NOT tested.\n";
     return 0;
   } catch (const std::exception& e) {
