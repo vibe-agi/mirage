@@ -9,6 +9,8 @@
 #include <map>
 #include <cstdio>
 #include <stdexcept>
+#include <string>
+#include <vector>
 namespace sv = mirage::experiments::deepseek_v41::serve;
 void check(bool ok) { if (!ok) throw std::runtime_error("pipeline prefill assertion failed"); }
 void trace() {
@@ -44,6 +46,85 @@ void trace() {
     for(auto& step : p.steps) if(step.kind==sv::StepKind::capture)
       check(step.layer>=c.layer_begin && step.layer<c.layer_end);
   }
+}
+
+template<class F> void must_reject(F f) {
+  bool caught=false; try { f(); } catch(const std::exception&) { caught=true; } check(caught);
+}
+// Module A2: a stage plan is the whole-model plan restricted to its layers.
+// For every layer the attention spans (project/window/full rows), Engram
+// steps, checkpoint captures and FFN row sets with their Expert policy equal
+// the full plan's, at TP world 2 and 4 (colsplit), with CED, for boundaries
+// 20 (the one split the serve admits) and 24 (a CED layer, to show the plan
+// does not depend on the boundary sitting at the first decoder layer).
+std::vector<std::string> layer_trace(const sv::PrefillPlan& plan, std::uint32_t layer) {
+  std::vector<std::string> out;
+  for (const auto& s : plan.steps) {
+    if (s.layer != layer) continue;
+    switch (s.kind) {
+      case sv::StepKind::attention:
+        out.push_back("A" + std::to_string(s.begin) + "," + std::to_string(s.window) + "," + std::to_string(s.full) +
+                      "," + std::to_string(s.end));
+        break;
+      case sv::StepKind::engram: out.push_back("E" + std::to_string(s.begin) + "," + std::to_string(s.end)); break;
+      case sv::StepKind::capture: out.push_back("C" + std::to_string(s.begin)); break;
+      case sv::StepKind::ffn: {
+        std::string rows = "F" + std::to_string(s.aux);
+        for (const auto& r : plan.ffn_rows(s)) rows += ":" + std::to_string(r.begin) + "-" + std::to_string(r.end);
+        out.push_back(rows);
+        break;
+      }
+      default: break;
+    }
+  }
+  return out;
+}
+std::vector<std::pair<std::uint64_t, std::uint64_t>> chunks(const sv::PrefillPlan& plan) {
+  std::vector<std::pair<std::uint64_t, std::uint64_t>> out;
+  for (const auto& s : plan.steps) if (s.kind == sv::StepKind::chunk) out.emplace_back(s.begin, s.end);
+  return out;
+}
+void composition() {
+  std::size_t compared = 0;
+  for (const std::uint32_t world : {2U, 4U})
+    for (const std::uint32_t boundary : {20U, 24U})
+      for (const bool ced : {false, true}) {
+        sv::PrefillConfig full;
+        full.world = world; full.colsplit = world == 4; full.ced = ced;
+        full.super_chunk_rows = 300; full.sub_chunk_rows = 97; full.prefetch_min_rows = 150;
+        full.max_positions = 4096;
+        auto first = full, last = full;
+        first.layer_end = boundary; first.boundary_role = sv::BoundaryRole::producer;
+        last.layer_begin = boundary; last.boundary_role = sv::BoundaryRole::consumer;
+        const sv::CheckpointTarget cp[]{{140, 1}, {301, 2}, {700, 0}, {900, 1}};
+        // A pipeline prefill never scalar-decodes its last token (the session
+        // runs it as a DECODE); compare against the same full-model request.
+        const sv::PrefillRequest request{37, 863, false, cp};
+        const auto whole = sv::plan_prefill(full, request), head = sv::plan_prefill(first, request),
+                   tail = sv::plan_prefill(last, request);
+        check(sv::validate(whole).empty() && sv::validate(head).empty() && sv::validate(tail).empty());
+        check(chunks(whole) == chunks(head) && chunks(whole) == chunks(tail) && chunks(whole).size() == 3);
+        for (std::uint32_t layer = 0; layer < 40; ++layer) {
+          const auto& stage = layer < boundary ? head : tail;
+          const auto& other = layer < boundary ? tail : head;
+          check(layer_trace(whole, layer) == layer_trace(stage, layer) && !layer_trace(whole, layer).empty());
+          check(layer_trace(other, layer).empty());
+          ++compared;
+        }
+        std::size_t exports = 0, imports = 0;
+        for (const auto& s : head.steps) exports += s.kind == sv::StepKind::boundary_export;
+        for (const auto& s : tail.steps) imports += s.kind == sv::StepKind::boundary_import;
+        check(exports == 3 && imports == 3);
+      }
+  check(compared == 2 * 2 * 2 * 40);
+  // The plan refuses stages that would lose an Engram layer or leave the model.
+  sv::PrefillConfig c; c.world = 4; c.colsplit = true;
+  auto bad = c; bad.layer_end = 14; bad.boundary_role = sv::BoundaryRole::producer;
+  must_reject([&] { static_cast<void>(sv::plan_prefill(bad, {0, 3, false, {}})); });
+  bad = c; bad.layer_begin = 14; bad.boundary_role = sv::BoundaryRole::consumer;
+  must_reject([&] { static_cast<void>(sv::plan_prefill(bad, {0, 3, false, {}})); });
+  bad = c; bad.world = 3; bad.experts = 384; bad.layer_end = 20; bad.boundary_role = sv::BoundaryRole::producer;
+  must_reject([&] { static_cast<void>(sv::plan_prefill(bad, {0, 3, false, {}})); });
 }
 
 template<class F> void rejects(F f) {
@@ -270,5 +351,5 @@ void binding_and_checkpoints() {
     rejects([&]{cp.close(129);});check(states.open_checkpoints()==0);
   }
 }
-int main() { try { trace(); execution(); binding_and_checkpoints(); std::puts("pipeline prefill PASS"); }
+int main() { try { trace(); composition(); execution(); binding_and_checkpoints(); std::puts("pipeline prefill PASS"); }
 catch(const std::exception& e) { std::fprintf(stderr,"FAIL: %s\n",e.what()); return 1; } }

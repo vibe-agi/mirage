@@ -49,14 +49,30 @@ J read(const fs::path& path) {
 constexpr std::uint64_t mem_total = 127'598'772ULL * 1024;  // spark-2a59 /proc/meminfo
 const std::string build_plan_sha(64, 'b'), source_layout(64, 'c'), layout_sha(64, 'd'), release(64, 'e');
 
-J plan_for(std::uint32_t rank) {
+// Module A2: a stage of a pipeline ({stages, stage, layer_begin, layer_end});
+// null is the whole model (P = 1, the original fixture byte for byte).
+struct Stage final {
+  J pipeline;  // null: P = 1
+  std::uint32_t begin() const { return pipeline.is_null() ? 0 : pipeline["layer_begin"].get<std::uint32_t>(); }
+  std::uint32_t end() const { return pipeline.is_null() ? 40 : pipeline["layer_end"].get<std::uint32_t>(); }
+  bool first() const { return pipeline.is_null() || pipeline["stage"] == 0; }
+  bool last() const { return pipeline.is_null() || pipeline["stage"].get<std::uint32_t>() + 1 == pipeline["stages"]; }
+  std::uint64_t blocks() const { return std::uint64_t{end() - begin()} * 384; }
+};
+J stage_pipeline(std::uint32_t stage) {
+  return {{"stages", 2}, {"stage", stage}, {"layer_begin", 20 * stage}, {"layer_end", 20 * stage + 20}};
+}
+
+J plan_for(std::uint32_t rank, const Stage& s = {}) {
   J identity{{"model_id", std::string(tp4::model_id)}, {"revision", std::string(tp4::source_revision)},
              {"source_layout_sha256", source_layout}, {"graph_sha256", std::string(64, '1')},
-             {"graph_variant", std::string(tp4::graph_variant_prefix) + std::to_string(rank)},
+             {"graph_variant", s.pipeline.is_null() ? std::string(tp4::graph_variant_prefix) + std::to_string(rank)
+                                                    : tp4::stage_graph_variant(2, s.pipeline["stage"], rank)},
              {"target_sm", "sm_121"}, {"kernel_plugin_abi", 1}};
   J nodes = J::array(), domains = J::array();
-  nodes.push_back({{"node_id", "embed"}, {"kernel_id", std::string(tp4::embedding_kernel)}, {"node_kind", "resident"}});
-  for (std::uint32_t layer = 0; layer < tp4::layers; ++layer) {
+  if (s.first())
+    nodes.push_back({{"node_id", "embed"}, {"kernel_id", std::string(tp4::embedding_kernel)}, {"node_kind", "resident"}});
+  for (std::uint32_t layer = s.begin(); layer < s.end(); ++layer) {
     const auto attention = tp4::attention_kernels[layer % 4];
     nodes.push_back({{"node_id", "attn" + std::to_string(layer)}, {"kernel_id", std::string(attention)}, {"node_kind", "resident"}});
     if (layer == 1 || layer == 14)
@@ -68,7 +84,8 @@ J plan_for(std::uint32_t rank) {
                        {"expert_kernel_id", std::string(tp4::expert_format.kernel_id)},
                        {"quantization_id", std::string(tp4::expert_format.quantization_id)}});
   }
-  nodes.push_back({{"node_id", "lm_head"}, {"kernel_id", std::string(tp4::lm_head_kernel)}, {"node_kind", "resident"}});
+  if (s.last())
+    nodes.push_back({{"node_id", "lm_head"}, {"kernel_id", std::string(tp4::lm_head_kernel)}, {"node_kind", "resident"}});
   return {{"schema_version", 1}, {"identity", identity}, {"limits", {{"max_sessions", 1}, {"max_positions", tp4::positions}}},
           {"nodes", nodes}, {"routed_domains", domains}};
 }
@@ -101,6 +118,7 @@ J rule_h(const J& budget, std::uint64_t memory) {
 struct Group final {
   fs::path root;
   J target;
+  Stage layers;
   fs::path target_path() const { return root / "target.json"; }
   fs::path stage(std::uint32_t rank) const { return root / ("rank" + std::to_string(rank)); }
   fs::path activation(std::uint32_t rank) const { return stage(rank) / "activation.json"; }
@@ -112,49 +130,56 @@ using Edit = std::function<void(std::uint32_t, J& plan, J& index, J& budget, J& 
 void build_rank(Group& group, std::uint32_t rank, const Edit& edit = {}) {
   const auto stage = group.stage(rank);
   const auto& format = tp4::expert_format;
-  auto plan = plan_for(rank);
+  const auto& s = group.layers;
+  const auto count = s.blocks();
+  const bool engram_owner = rank == 0 && s.first();
+  auto plan = plan_for(rank, s);
   J blocks = J::array();
-  for (std::uint32_t layer = 0; layer < tp4::layers; ++layer)
+  for (std::uint32_t layer = s.begin(); layer < s.end(); ++layer)
     for (std::uint32_t expert = 0; expert < tp4::experts; ++expert)
       blocks.push_back({{"layer_id", layer}, {"expert_id", expert}, {"stored_bytes", format.slot_bytes},
                         {"useful_bytes", format.useful_bytes[rank]}, {"padding_bytes", format.slot_bytes - format.useful_bytes[rank]}});
   J index{{"owner", "rank" + std::to_string(rank)}, {"kernel_id", std::string(format.kernel_id)},
           {"quantization_id", std::string(format.quantization_id)}, {"arena_slot_bytes", format.slot_bytes},
-          {"pack_bytes", tp4::expert_blocks * format.slot_bytes}, {"quantization", {{"layout_sha256", layout_sha}}},
+          {"pack_bytes", count * format.slot_bytes}, {"quantization", {{"layout_sha256", layout_sha}}},
           {"blocks", blocks}};
   J budget{{"schema_version", 1}, {"kind", "mirage-memory-budget-rule-h-v1"}, {"model_index_sha256", ""}, {"plan_sha256", ""},
-           {"tp_rank", rank}, {"slot_bytes", format.slot_bytes}, {"minimum_slots", 384}, {"maximum_slots", 15360 + 384},
-           {"stream_slots", 384}, {"external_baseline_bytes", tp4::external_baseline_bytes[rank] + tp4::additional_host_reserve_bytes},
+           {"tp_rank", rank}, {"slot_bytes", format.slot_bytes}, {"minimum_slots", 384}, {"maximum_slots", count + 384},
+           {"stream_slots", 384}, {"external_baseline_bytes", tp4::external_baseline_bytes[s.pipeline.is_null() ? rank : (engram_owner ? 0 : 1)] + tp4::additional_host_reserve_bytes},
            {"os_floor_bytes", tp4::os_floor_bytes},
            {"terms", J::array({term("resident_mapped_source", 3'600'000'000, "package", true, false),
                                term("resident_device_image", 3'602'000'000, "package", true),
                                term("runtime_state_bank", 2'400'000'000, "plan", true),
-                               term("expert_page_table", 15360 * 24, "package", true),
+                               term("expert_page_table", count * 24, "package", true),
                                term("checkpoints", 300'000'000, "plan", false),
                                term("prefill_workspace", 3'970'306'048, "declared", false),
-                               term("engram_row_cache", rank == 0 ? tp4::engram_row_cache_bytes : 0, "declared", true),
+                               term("engram_row_cache", engram_owner ? tp4::engram_row_cache_bytes : 0, "declared", true),
                                term("cuda_context_collectives", 2'000'000'000, "declared", false),
                                term("runtime_warmup", 1'700'000'000, "measured", false),
-                               term(std::string(tp4::dspark_reserve_term).c_str(), tp4::dspark_reserve_bytes, "declared", false)})}};
+                               term(std::string(tp4::dspark_reserve_term).c_str(), s.pipeline.is_null() ? tp4::dspark_reserve_bytes : 0, "declared", false)})}};
   J activation{{"schema_version", 1}, {"runtime_abi", "mirage-model-runtime-v1"}, {"target", plan["identity"]},
                {"model_package_dir", "model"}, {"binding_receipt", "binding.json"}, {"model_index_sha256", ""},
                {"limits", {{"sessions", 1}, {"positions", tp4::positions}, {"cuda_uma_ceiling_bytes", 0}}},
                {"expert_pools", J::array({{{"pool_id", "text-routed"}, {"kernel_id", std::string(format.kernel_id)},
-                                            {"quantization_id", std::string(format.quantization_id)}, {"slots", 15360},
-                                            {"stream_slots", 384}, {"demand_slots", tp4::demand_slots}, {"prewarm_blocks", 15360}}})},
-               {"io", {{"mode", "io-uring-direct"}, {"queue_depth", 15360 + 384}, {"register_files", true}, {"register_buffers", "disabled"}}},
+                                            {"quantization_id", std::string(format.quantization_id)}, {"slots", count},
+                                            {"stream_slots", 384}, {"demand_slots", s.pipeline.is_null() ? tp4::demand_slots : 1 + (s.end() - s.begin()) + tp4::verify_span_sets}, {"prewarm_blocks", count}}})},
+               {"io", {{"mode", "io-uring-direct"}, {"queue_depth", count + 384}, {"register_files", true}, {"register_buffers", "disabled"}}},
                {"integrity", {{"activation", "verified-model-binding"}, {"fault", "retained-fd"}}}};
-  J profile{{"schema_version", 1}, {"kind", "deepseek-v41-tp4-rank-profile"}, {"tp_world", 4}, {"tp_rank", rank},
+  J profile{{"schema_version", 1}, {"kind", s.pipeline.is_null() ? "deepseek-v41-tp4-rank-profile" : "deepseek-v41-tp4-stage-profile"}, {"tp_world", 4}, {"tp_rank", rank},
             {"host", std::string(tp4::hosts[rank])}, {"attention_profile", "flash_1017_v1"}, {"kernel_layout_sha256", layout_sha},
-            {"positions", tp4::positions}, {"side_slots", 0}, {"side_positions", 131072}, {"expert_block_count", 15360},
+            {"positions", tp4::positions}, {"side_slots", 0}, {"side_positions", 131072}, {"expert_block_count", count},
             {"resident_states", tp4::resident_states},
-            {"slot_bytes", format.slot_bytes}, {"slot_count", 15360}, {"stream_slots", 384}, {"full_expert_residency", true},
+            {"slot_bytes", format.slot_bytes}, {"slot_count", count}, {"stream_slots", 384}, {"full_expert_residency", true},
             {"derivation_inputs", {{"mem_total_bytes", mem_total}, {"tp_rank", rank},
                                    {"dspark_reserve_bytes", tp4::dspark_reserve_bytes}}}};
   J control{{"schema_version", 1}, {"kind", "deepseek-v41-tp4-rank-build-control"}, {"model_id", std::string(tp4::model_id)},
             {"revision", std::string(tp4::source_revision)}, {"source_layout_sha256", source_layout}, {"tp_world", 4},
             {"tp_rank", rank}, {"host", std::string(tp4::hosts[rank])}, {"build_plan_sha256", build_plan_sha},
             {"model_plan_sha256", ""}, {"max_positions", tp4::positions}, {"resident_views", 600}};
+  if (!s.pipeline.is_null()) {
+    control["pipeline"] = s.pipeline;
+    profile["pipeline"] = s.pipeline;
+  }
   if (edit) edit(rank, plan, index, budget, activation, profile, control);
   write(stage / "model/plan.json", plan);
   const auto plan_sha = bytes_sha(stage / "model/plan.json");
@@ -166,8 +191,8 @@ void build_rank(Group& group, std::uint32_t rank, const Edit& edit = {}) {
           {"resident", {{"relative_path", "resident/index.json"}, {"index_sha256", bytes_sha(stage / "model/resident/index.json")}}},
           {"experts", J::array({{{"owner", "rank" + std::to_string(rank)}, {"relative_path", expert},
                                   {"index_sha256", bytes_sha(stage / "model" / expert)}}})},
-          {"totals", {{"expert_blocks", 15360}}}};
-  if (rank == 0) {
+          {"totals", {{"expert_blocks", count}}}};
+  if (engram_owner) {
     model["artifacts"] = J::array();
     for (const auto* layer : {"1", "14"})
       for (const auto* role : {"descriptor", "shard"})
@@ -183,10 +208,19 @@ void build_rank(Group& group, std::uint32_t rank, const Edit& edit = {}) {
   if (activation["limits"]["cuda_uma_ceiling_bytes"] == 0)
     activation["limits"]["cuda_uma_ceiling_bytes"] = rule["cuda_uma_ceiling_bytes"];
   if (!profile.contains("rule_h")) profile["rule_h"] = rule;
-  if (!profile.contains("totals"))
+  if (!profile.contains("totals")) {
+    // The P = 1 fixture's values; a stage records its own ring and reserve.
+    std::uint64_t reserve = tp4::dspark_reserve_bytes, ring = 384;
+    if (!s.pipeline.is_null()) {
+      reserve = 0;
+      for (const auto& t : budget["terms"])
+        if (t["name"] == tp4::dspark_reserve_term) reserve = t["bytes"].get<std::uint64_t>();
+      ring = budget["stream_slots"].get<std::uint64_t>();
+    }
     profile["totals"] = {{"mem_available_floor_bytes", tp4::mem_available_floor_bytes},
-                         {"headroom_bytes", rule["headroom_bytes"]}, {"expert_arena_bytes", (15360 + 384) * format.slot_bytes},
-                         {"dspark_reserve_bytes", tp4::dspark_reserve_bytes}};
+                         {"headroom_bytes", rule["headroom_bytes"]}, {"expert_arena_bytes", (count + ring) * format.slot_bytes},
+                         {"dspark_reserve_bytes", reserve}};
+  }
   profile["activation"] = activation;
   profile["activation_sha256"] = canonical(activation);
   profile["memory_budget"] = budget;
@@ -204,7 +238,7 @@ void build_rank(Group& group, std::uint32_t rank, const Edit& edit = {}) {
   write(group.target_path(), group.target);
 }
 
-Group make_group(const fs::path& root) {
+Group make_group(const fs::path& root, const J& pipeline = nullptr) {
   fs::remove_all(root);
   Group group{root, {{"schema_version", 1}, {"kind", serve::tp_group_target_kind}, {"tp_world", 4},
                      {"architecture_profile", std::string(tp4::architecture_profile)}, {"model_id", std::string(tp4::model_id)},
@@ -214,7 +248,9 @@ Group make_group(const fs::path& root) {
                      {"layout_sha256", layout_sha}, {"quantization_id", std::string(tp4::expert_format.quantization_id)},
                      {"target_sm", "sm_121"}, {"code_arch", "sm_121a"}, {"block_bytes", tp4::expert_format.slot_bytes},
                      {"package_sha256", J::array({"", "", "", ""})}, {"activation_sha256", J::array({"", "", "", ""})},
-                     {"profile_sha256", J::array({"", "", "", ""})}, {"release_build_id", release}}};
+                     {"profile_sha256", J::array({"", "", "", ""})}, {"release_build_id", release}},
+                Stage{pipeline}};
+  if (!pipeline.is_null()) group.target["pipeline"] = pipeline;
   for (std::uint32_t rank = 0; rank < 4; ++rank) build_rank(group, rank);
   return group;
 }
@@ -246,6 +282,15 @@ void rejects_rank(const fs::path& root, std::uint32_t rank, const Edit& edit, co
   auto group = make_group(root);
   build_rank(group, rank, edit);
   check(!admits(group, rank), "rank " + std::to_string(rank) + " " + what);
+}
+// Module A2: rank `rank` of stage `stage` of the (4,2) pipeline after `edit`.
+bool stage_admits(const fs::path& root, std::uint32_t stage, std::uint32_t rank, const Edit& edit) {
+  auto group = make_group(root, stage_pipeline(stage));
+  build_rank(group, rank, edit);
+  return admits(group, rank);
+}
+void rejects_stage_target(const fs::path& root, const std::function<void(J&)>& edit, const std::string& what) {
+  rejects_target(root, [&](J& t) { t["pipeline"] = stage_pipeline(0); edit(t["pipeline"]); }, "pipeline " + what);
 }
 }  // namespace
 
@@ -356,6 +401,118 @@ int main() {
   rejects_rank(root, 1, [](auto, J&, J&, J&, J&, J& f, J&) { f["rule_h"] = J::object(); }, "profile Rule H");
   rejects_rank(root, 1, [](auto, J&, J&, J&, J&, J&, J& c) { c["build_plan_sha256"] = std::string(64, '7'); }, "other build plan");
   rejects_rank(root, 2, [](auto, J&, J&, J&, J&, J&, J& c) { c["host"] = "spark-c4e4"; }, "rank on another host");
+
+  // ---- Module A2: the whole model stays P = 1; (4,2) stage groups admit.
+  {
+    auto group = make_group(root);
+    const auto target = serve::read_tp_group_target(group.target_path());
+    const auto geometry = serve::tp_group_stage_geometry(target);
+    check(!target.pipelined() && target.pipeline == serve::TpGroupTarget::Pipeline{} &&
+              target.sha256 == canonical(group.target),
+          "P = 1: no pipeline field, the whole model, the document's own digest");
+    check(geometry.layer_begin == 0 && geometry.layer_end == 40 && geometry.expert_blocks == tp4::expert_blocks &&
+              geometry.embedding && geometry.lm_head && geometry.engram_nodes == 2,
+          "P = 1 geometry");
+    const auto budget = serve::admit_tp_group_rank(group.activation(0), target, 0, mem_total);
+    check(budget.expert_blocks == tp4::expert_blocks, "P = 1 budget blocks");
+  }
+  for (std::uint32_t stage = 0; stage < 2; ++stage) {
+    auto group = make_group(root, stage_pipeline(stage));
+    const auto target = serve::read_tp_group_target(group.target_path());
+    const auto geometry = serve::tp_group_stage_geometry(target);
+    check(target.pipelined() && target.pipeline.stages == 2 && target.pipeline.stage == stage &&
+              geometry.layer_begin == 20 * stage && geometry.expert_blocks == 7680 &&
+              geometry.embedding == (stage == 0) && geometry.lm_head == (stage == 1) &&
+              geometry.engram_nodes == (stage == 0 ? 2U : 0U),
+          "stage " + std::to_string(stage) + " target and geometry");
+    for (std::uint32_t rank = 0; rank < 4; ++rank) {
+      const auto budget = serve::admit_tp_group_rank(group.activation(rank), target, rank, mem_total);
+      const auto placement = serve::tp_group_placement(target, rank);
+      check(budget.expert_blocks == 7680 && budget.expert_slots == 7680 && placement.global_rank() == 4 * stage + rank &&
+                placement.tp_world == 4 && placement.first() == (stage == 0) && placement.last() == (stage == 1),
+            "stage " + std::to_string(stage) + " rank " + std::to_string(rank) + " admission");
+    }
+    // A stage target admits only its own stage directories.
+    auto other = make_group(root.string() + "-other", stage_pipeline(1 - stage));
+    bool crossed = false;
+    try { static_cast<void>(serve::admit_tp_group_rank(other.activation(1), target, 1, mem_total)); }
+    catch (const std::exception&) { crossed = true; }
+    check(crossed, "stage " + std::to_string(stage) + " target admitted the other stage's package");
+    fs::remove_all(root.string() + "-other");
+  }
+  rejects_stage_target(root, [](J& p) { p["stages"] = 1; p["layer_end"] = 40; }, "one stage spelled out");
+  rejects_stage_target(root, [](J& p) { p["layer_end"] = 21; }, "a stage ending off a KV source layer");
+  rejects_stage_target(root, [](J& p) { p["layer_end"] = 14; }, "Engram layer 14 off stage 0");
+  rejects_stage_target(root, [](J& p) { p["stages"] = 3; }, "three stages");
+  rejects_stage_target(root, [](J& p) { p["stage"] = 2; }, "stage outside the pipeline");
+  rejects_stage_target(root, [](J& p) { p["layer_begin"] = 8; }, "stage 0 not at layer 0");
+  rejects_stage_target(root, [](J& p) { p["extra"] = 1; }, "extra field");
+  rejects_stage_target(root, [](J& p) { p.erase("layer_end"); }, "missing field");
+  check(!stage_admits(root, 0, 1, [](auto, J&, J&, J&, J&, J&, J& c) { c["pipeline"]["stage"] = 1; }),
+        "stage 0 control of another stage");
+  check(!stage_admits(root, 1, 2, [](auto, J&, J&, J&, J&, J& f, J&) { f.erase("pipeline"); }),
+        "stage profile without the pipeline");
+  check(!stage_admits(root, 1, 3, [](auto r, J& p, J&, J&, J&, J&, J&) {
+          p["identity"]["graph_variant"] = std::string(tp4::graph_variant_prefix) + std::to_string(r);
+        }), "a stage Plan with the whole-model graph variant");
+  check(!stage_admits(root, 1, 0, [](auto, J& p, J&, J&, J&, J&, J&) {
+          p["nodes"].insert(p["nodes"].begin(), J{{"node_id", "embed"}, {"kernel_id", std::string(tp4::embedding_kernel)},
+                                                  {"node_kind", "resident"}});
+        }), "an embedding on the last stage");
+  check(!stage_admits(root, 0, 0, [](auto, J& p, J&, J&, J&, J&, J&) {
+          p["nodes"].push_back({{"node_id", "lm_head"}, {"kernel_id", std::string(tp4::lm_head_kernel)}, {"node_kind", "resident"}});
+        }), "an LM head on stage 0");
+  check(!stage_admits(root, 1, 1, [](auto, J&, J& i, J&, J&, J&, J&) { i["blocks"][0]["layer_id"] = 0; }),
+        "stage 1 Expert blocks of layer 0");
+  check(!stage_admits(root, 1, 0, [](auto, J&, J&, J& b, J&, J&, J&) { b["terms"][6]["bytes"] = tp4::engram_row_cache_bytes; }),
+        "an Engram row cache on stage 1");
+  check(!stage_admits(root, 1, 2, [](auto, J&, J&, J&, J& a, J&, J&) { a["expert_pools"][0]["slots"] = 15360; }),
+        "a stage pool sized for the whole model");
+  check(stage_admits(root, 1, 1, [](auto, J&, J&, J& b, J&, J& f, J&) {
+          b["terms"].erase(9);
+          f["derivation_inputs"].erase("dspark_reserve_bytes");
+          f.erase("totals");
+        }), "a stage without the DSpark reserve");
+  check(stage_admits(root, 1, 1, [](auto, J&, J&, J& b, J&, J&, J&) {
+          b["external_baseline_bytes"] = b["external_baseline_bytes"].get<std::uint64_t>() + 40'000'000'000ULL;
+          b["terms"][9]["bytes"] = tp4::dspark_reserve_bytes;
+        }), "a last stage declaring its co-located sibling as external, with the DSpark pin");
+  // A1's sharing levers: no stream ring and one resident bank (two stage
+  // processes on one Spark); the counts must agree everywhere.
+  const Edit shrink = [](auto, J&, J&, J& b, J& a, J& f, J&) {
+    b["stream_slots"] = 0;
+    b["maximum_slots"] = 7680;
+    a["expert_pools"][0]["stream_slots"] = 0;
+    a["io"]["queue_depth"] = 7680;
+    f["stream_slots"] = 0;
+    f["resident_states"] = 1;
+  };
+  for (std::uint32_t stage = 0; stage < 2; ++stage) {
+    auto group = make_group(root, stage_pipeline(stage));
+    build_rank(group, 2, shrink);
+    const auto target = serve::read_tp_group_target(group.target_path());
+    const auto budget = serve::admit_tp_group_rank(group.activation(2), target, 2, mem_total);
+    check(budget.stream_slots == 0 && budget.resident_states == 1 && budget.expert_slots == 7680,
+          "stage " + std::to_string(stage) + " without a ring, one bank");
+  }
+  check(!stage_admits(root, 1, 2, [&](auto r, J& p, J& i, J& b, J& a, J& f, J& c) {
+          shrink(r, p, i, b, a, f, c);
+          a["io"]["queue_depth"] = 7680 + 384;
+        }), "a ring-less stage with the ring's I/O queue");
+  check(!stage_admits(root, 1, 2, [](auto, J&, J&, J&, J&, J& f, J&) { f["resident_states"] = 4; }), "four stage banks");
+  check(!stage_admits(root, 0, 3, [](auto, J&, J&, J& b, J& a, J& f, J&) {
+          b["stream_slots"] = 100; b["maximum_slots"] = 7780;
+          a["expert_pools"][0]["stream_slots"] = 100; a["io"]["queue_depth"] = 7780; f["stream_slots"] = 100;
+        }), "a partial stream ring");
+  check(!stage_admits(root, 0, 1, [](auto, J&, J&, J& b, J&, J&, J&) { b["terms"][9]["bytes"] = tp4::dspark_reserve_bytes; }),
+        "the DSpark reserve on stage 0");
+  check(!stage_admits(root, 1, 1, [](auto, J&, J&, J&, J&, J& f, J&) { f["kind"] = "deepseek-v41-tp4-rank-profile"; }),
+        "a whole-model profile kind on a stage");
+  check(!stage_admits(root, 1, 1, [](auto, J&, J&, J&, J& a, J&, J&) { a["expert_pools"][0]["demand_slots"] = tp4::demand_slots; }),
+        "the whole model's 44 demand slots on a 20-layer stage");
+  check(!stage_admits(root, 1, 0, [](auto, J&, J&, J& b, J&, J&, J&) {
+          b["external_baseline_bytes"] = tp4::external_baseline_bytes[1] + tp4::additional_host_reserve_bytes - 1;
+        }), "a stage baseline below 2 GB + the host reserve");
   fs::remove_all(root);
   if (failures) {
     std::cerr << failures << " TP group target check(s) failed\n";
