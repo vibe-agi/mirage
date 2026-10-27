@@ -179,3 +179,12 @@ a host that carries k = 4/m rank stages, with this contract:
   M12 term (README "Known gaps"); `dspark_head_numerics: bf16` has no such gap.
 - The overlay is applied from the build machine's `overlay.patch`; its resident packs are not in
   the reference, so the report checks only the Expert packs for an overlay build.
+- A destination that already holds a checkpoint file at its path (e.g. the Engram shards) hashes it
+  and keeps it instead of receiving it; the dry-run still counts those bytes as ring traffic.
+- 8 machines: the last stage's drafter is A1's plain copy of the parent's adopted `dspark/`, bound
+  by `tp4-dspark-bind`, which reads only that directory. A1's tests derive it from a placeholder
+  drafter, so binding a real derived drafter is first exercised in the window.
+- Our cluster file (`ops/cluster.ours.json`) names the live overlay stages as `stage_dir` and
+  `target_stages`: `build-packages` refuses them. Build from a copy with a new `name` and
+  `stage_dir`; it already sets `packages.literals_dir` (the 2026-10-21 literals on spark-bc70). The
+  H8 head still needs a numpy image (`packages.tools_image`) or `dspark_head_numerics: bf16`.

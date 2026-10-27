@@ -44,7 +44,7 @@ def fresh(doc: dict, name: str) -> dict:
     doc["name"] = name
     doc["paths"] = {k: v for k, v in doc["paths"].items() if k in ("checkpoint", "work_root", "nccl_lib_dir")}
     doc["paths"]["stage_dir"] = "{work_root}/mirage-stages/{generation}/rank{rank}"
-    for key in ("previous", "overlay"):
+    for key in ("previous", "overlay", "packages"):
         doc.pop(key, None)
     doc["serve"] = {"resident_states": 3}
     return doc
@@ -539,3 +539,44 @@ def test_package_scripts_name_no_host_or_path_of_ours():
     for path in (TP4 / "mirage_packages.py", TP4 / "packages/host_tools.py", TP4 / "packages/ringcopy.py",
                  TP4 / "packages/dspark_terms.py"):
         assert pattern.findall(path.read_text()) == [], path
+
+
+def test_step_without_an_output_path(tmp_path):
+    r = _bash(_prelude(tmp_path) + "RESUMABLE=1 step dl '' true\nRESUMABLE=1 step dl '' false\n")
+    assert r.returncode == 0 and "dl: done (kept)" in r.stderr, r.stderr
+
+
+def test_ours_names_the_literals_and_is_refused_as_a_build_target():
+    cluster = mc.validate(ours())
+    assert cluster["packages"]["literals_dir"] == "/home/null/tp4-pkg/literals"
+    pl = mp.plan(cluster, mp.options(cluster), tree="t" * 40)
+    pre = next(a for a in pl["actions"] if a["id"] == "preflight@spark-bc70")["script"]
+    # the live overlay stage is a target path here: the preflight refuses unless this build made it
+    assert "/home/null/tp4-overlay-1017-20261022/rank2 ] ||" in pre and "was not built by this build" in pre
+    assert "import numpy" in pre
+
+
+def test_executor_streams_lines_and_thins_block_progress(tmp_path, monkeypatch):
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    (bindir / "ssh").write_text("#!/bin/bash\ncat > /dev/null\nfor i in $(seq 1 1100); do "
+                                "echo '{\"blocks_done\": '$i', \"blocks\": 1100}' >&2; done\necho tail-line\n")
+    (bindir / "ssh").chmod(0o755)
+    monkeypatch.setenv("PATH", "%s:%s" % (bindir, os.environ["PATH"]))
+    cluster = mc.validate(variant(1))
+    pl = mp.plan(cluster, mp.options(cluster), tree="t" * 40)
+    runner = mp.Runner(cluster, pl, tmp_path / "build-packages.log", out=open(os.devnull, "w"))
+    assert runner.execute(only=["experts"]) == 0
+    log = (tmp_path / "build-packages.log").read_text()
+    assert log.count("blocks_done") == 1100 // mp.PROGRESS_EVERY and "tail-line" in log
+
+
+def test_unbound_report_says_so():
+    pl = plan_of(variant(2), overrides={"dspark": False})
+    ref = mp.reference()
+    row = {"unit": "s0r2", "host": "spark-33bb", "tp_rank": 2, "model_index_sha256": "a" * 64,
+           "activation_sha256": None, "binding_sha256": None,
+           "resident_pack_sha256": ref["ranks"][2]["resident_pack"]["sha256"],
+           "expert_pack_sha256": ref["ranks"][2]["expert_pack"]["sha256"]}
+    report = mp.digest_report(pl, [row])
+    assert report["pass"] and not report["bound"] and "UNBOUND" in mp.render_report(report)

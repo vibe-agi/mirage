@@ -75,6 +75,7 @@ RESIDENT_PACK = 4_967_370_752                # layer-range stages hold a subset 
 STAGE_DOCS = 4_000_000                       # plan, profile, resident index, control, mounts, ...
 DSPARK_PACKAGE = 2_698_489_804               # model/dspark of the H8 drafter (the adoption links it)
 LITERALS = 268_953_408
+PROGRESS_EVERY = 512                         # log every Nth per-block progress line
 
 DEFAULT_RATES = {  # bytes/s or seconds; basis in PACKAGES.md "Time estimates" (override with --rate K=V)
     "hash": 2.0e9,              # assumed: sha256 of local NVMe files (verify, bind, ship digests)
@@ -407,7 +408,7 @@ def plan(cluster: dict, opts: dict, *, tree: str = "HEAD", download: bool = Fals
                                    " && echo \"src $S unpacked\"" % (_q(src), _q(tree), _q(tree)))}))
 
     # 2. checkpoint on the build machine
-    cb = common("checkpoint", b)
+    cb = common("checkpoint", b) + "no_ranks\n"  # every container step re-checks: a unit may restart a rank
     s = cb
     if download:
         s += ("RESUMABLE=1 step checkpoint-download '' python3 \"$SRC/%s\" download --checkpoint %s --manifest "
@@ -429,7 +430,7 @@ def plan(cluster: dict, opts: dict, *, tree: str = "HEAD", download: bool = Fals
                            s, seconds=t))
 
     # 3. Build plan + literals
-    s = common("plan", b)
+    s = common("plan", b) + "no_ranks\n"
     s += ("step build-plan \"$PW/tp4-build-plan.json\" dk \"$IMAGE\" -- -m runtime.experiments.deepseek_v41.full_target_build."
           "plan_build --tp-world 4 --source %s --manifest \"$MAN\" --output \"$PW/tp4-build-plan.json\"\n" % _q(ckpt))
     if opts["literals_dir"]:
@@ -457,7 +458,7 @@ def plan(cluster: dict, opts: dict, *, tree: str = "HEAD", download: bool = Fals
     # 4. Expert packs, four ranks in one pass
     roots = sorted({x["experts_root"] for x in lay["parents"]})
     assert len(roots) == 1
-    s = common("experts", b)
+    s = common("experts", b) + "no_ranks\n"
     s += ("RESUMABLE=1 step experts %s/rank0 dk \"$IMAGE\" -- -m runtime.experiments.deepseek_v41.nvfp4.colsplit derive-colsplit4 "
           "--source %s --manifest \"$MAN\" --shard-receipt \"$PW/shards.json\" --rank 0 --rank 1 --rank 2 --rank 3 "
           "--output-root %s --workers 8\n" % (_q(roots[0]), _q(ckpt), _q(roots[0])))
@@ -768,22 +769,44 @@ class Runner:
                     f.write("%s %s\n" % (stamp, line))
             print(text.rstrip("\n"), file=self.out, flush=True)
 
-    def run_action(self, a: dict) -> subprocess.CompletedProcess:
+    def _stream(self, argv: List[str], payload: bytes, on_line) -> int:
+        """Run argv with ``payload`` on stdin; hand every output line (stdout + stderr) to on_line as it arrives."""
+        proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+        def feed() -> None:
+            try:
+                proc.stdin.write(payload)
+            except OSError:
+                pass
+            finally:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+
+        writer = threading.Thread(target=feed)
+        writer.start()
+        for raw in proc.stdout:
+            on_line(raw.decode(errors="replace").rstrip("\n"))
+        writer.join()
+        return proc.wait()
+
+    def run_action(self, a: dict, on_line) -> int:
         c = self.cluster
         if a["kind"] == "script":
-            r = subprocess.run(_ssh_argv(c, a["host"], "bash -s"), input=a["script"].encode(), capture_output=True)
-        elif a["kind"] == "stream":
+            return self._stream(_ssh_argv(c, a["host"], "bash -s"), a["script"].encode(), on_line)
+        if a["kind"] == "stream":
             if self._archive is None:
                 self._archive = _archive(self.pl["tree"])
-            r = subprocess.run(_ssh_argv(c, a["host"], a["remote"]), input=self._archive, capture_output=True)
-        else:  # relay: a small file from one host to another through this machine
-            got = subprocess.run(_ssh_argv(c, a["from_host"], "cat %s" % _q(a["path"])), capture_output=True)
-            if got.returncode:
-                return got
-            dst = a.get("to_path", a["path"])
-            r = subprocess.run(_ssh_argv(c, a["host"], "mkdir -p %s && cat > %s.part && mv %s.part %s" % (
-                _q(dst.rsplit("/", 1)[0]), _q(dst), _q(dst), _q(dst))), input=got.stdout, capture_output=True)
-        return r
+            return self._stream(_ssh_argv(c, a["host"], a["remote"]), self._archive, on_line)
+        # relay: a small file from one host to another through this machine
+        got = subprocess.run(_ssh_argv(c, a["from_host"], "cat %s" % _q(a["path"])), capture_output=True)
+        if got.returncode:
+            on_line((got.stderr or b"").decode(errors="replace").strip())
+            return got.returncode
+        dst = a.get("to_path", a["path"])
+        return self._stream(_ssh_argv(c, a["host"], "mkdir -p %s && cat > %s.part && mv %s.part %s" % (
+            _q(dst.rsplit("/", 1)[0]), _q(dst), _q(dst), _q(dst))), got.stdout, on_line)
 
     def execute(self, only: Optional[Sequence[str]] = None, start_at: Optional[str] = None) -> int:
         actions = self.pl["actions"]
@@ -812,17 +835,23 @@ class Runner:
                         return
                     t0 = time.time()
                     self.log("==> %s (%s): %s" % (a["id"], a["host"], a["title"]))
-                    r = self.run_action(a)
-                    text = (r.stdout or b"").decode(errors="replace") + (r.stderr or b"").decode(errors="replace")
-                    for line in text.splitlines():
+                    progress = [0]
+
+                    def on_line(line: str, a=a, progress=progress) -> None:
                         if line.startswith("REPORT "):
                             with self.lock:
-                                reports.append(json.loads(line[7:]) | {"host": a["host"]})
-                        else:
-                            self.log("    %s" % line)
-                    if r.returncode:
+                                reports.append(dict(json.loads(line[7:]), host=a["host"]))
+                            return
+                        if '"blocks_done"' in line:  # derive-colsplit4 / tp4-dspark: one line per block
+                            progress[0] += 1
+                            if progress[0] % PROGRESS_EVERY:
+                                return
+                        self.log("    [%s] %s" % (a["host"], line))
+
+                    code = self.run_action(a, on_line)
+                    if code:
                         self.log("FAILED %s (exit %d) after %.0f s; rerun the same command to resume" % (
-                            a["id"], r.returncode, time.time() - t0))
+                            a["id"], code, time.time() - t0))
                         failed.append(a["id"])
                         return
                     self.log("<== %s ok in %.0f s" % (a["id"], time.time() - t0))
@@ -874,7 +903,8 @@ def digest_report(pl: dict, rows: List[dict]) -> dict:
         env = ["MIRAGE_V41_SPECULATE=1", "MIRAGE_V41_DSPARK=1", "MIRAGE_V41_DSPARK_ACTIVATION=%s/dspark/activation.json"
                % stage_t, "MIRAGE_V41_DSPARK_BANK_BYTES=%s" % bank]
     return {"schema": "mirage.v41.tp4-packages-report.v1", "cluster": pl["cluster"], "key": pl["key"],
-            "tree": pl["tree"], "units": out, "pass": ok, "serve_extra_rank_env": env}
+            "tree": pl["tree"], "units": out, "pass": ok, "serve_extra_rank_env": env,
+            "bound": lay_m(pl) == RANKS}
 
 
 def lay_m(pl: dict) -> int:
@@ -882,8 +912,10 @@ def lay_m(pl: dict) -> int:
 
 
 def render_report(report: dict) -> str:
-    lines = ["digest report (%s, tree %s): %s" % (report["cluster"], report["tree"][:12],
-                                                    "PASS" if report["pass"] else "DIFFERS")]
+    lines = ["digest report (%s, tree %s): %s%s" % (
+        report["cluster"], report["tree"][:12], "PASS" if report["pass"] else "DIFFERS",
+        "" if report.get("bound", True) else " (payloads only: UNBOUND, the shared-host profile waits for A4; "
+                                             "not deployable)")]
     for u in report["units"]:
         lines.append("  %-5s %-12s root %s act %s resident %s experts %s %s" % (
             u["unit"], u["host"], (u["model_index_sha256"] or "-")[:12], (u["activation_sha256"] or "-")[:12],
