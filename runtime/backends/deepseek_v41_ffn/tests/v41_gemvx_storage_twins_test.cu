@@ -18,8 +18,9 @@
 // --time: medians of 50 launches of cuBLAS and the twins (wo_a over 16 rotating weight copies, so
 // the 24 MB L2 holds none of them).
 // TP4 (world 4; the official world-4 shapes, whose cuBLAS kernel choice is not implied by the
-// TP2 one): 3. the LM head quarter cublasGemmEx(T, N, 32320, 1, 5120, ...) vs
-// mirage_v41_lm_head_bf16(rows 32320) at every rank offset; 4. wo_a of 2 local groups,
+// TP2 one): 3. the LM head quarter mirage_v41_lm_head_bf16(rows 32320): every rank offset equal to
+// rank 0's bits, and within the FP32 summation bound of cublasGemmEx(T, N, 32320, 1, 5120, ...) (the
+// shared decode/verify head is no longer a cuBLAS bit twin); 4. wo_a of 2 local groups,
 // cublasGemmStridedBatchedEx(..., batch 2) vs mirage_v41_wo_a_fp8_groups(.., 2), and the
 // 2..8-token form vs the single-token twin. --only-tp4 runs just these.
 #include "mirage/backends/deepseek_v41_ffn/decode_gemvx_v41.h"
@@ -31,6 +32,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -387,6 +389,43 @@ void woa_cases(cublasHandle_t blas, cudaStream_t s) {
 }
 
 // ---- TP4 shapes -----------------------------------------------------------------------------
+// The TP4 LM head is the in-house BF16 kernel shared by decode and verify (fixed FP32 order; the
+// 2026-10-26 head decision), not a cuBLAS bit twin. Its gate: every rank computes the same bits,
+// and each logit is within the FP32 summation bound k * eps * sum |w x| of cuBLAS's FP32 result.
+float bf16_value(std::uint16_t code) {
+  const std::uint32_t bits = static_cast<std::uint32_t>(code) << 16;
+  float value;
+  std::memcpy(&value, &bits, sizeof(value));
+  return value;
+}
+
+void head_error_bound(const std::string& name, const std::vector<float>& got, const std::vector<float>& want,
+                      const std::vector<std::uint16_t>& w, const std::vector<std::uint16_t>& x, int rows) {
+  std::vector<double> xd(head_k);
+  for (int j = 0; j < head_k; ++j) xd[j] = std::fabs(static_cast<double>(bf16_value(x[j])));
+  std::size_t bad = 0, first = static_cast<std::size_t>(rows);
+  double worst = 0.0;
+  for (int i = 0; i < rows; ++i) {
+    double magnitude = 0.0;
+    const std::uint16_t* row = w.data() + static_cast<std::size_t>(i) * head_k;
+    for (int j = 0; j < head_k; ++j) magnitude += std::fabs(static_cast<double>(bf16_value(row[j]))) * xd[j];
+    const double bound = head_k * static_cast<double>(FLT_EPSILON) * magnitude;
+    const double error = std::fabs(static_cast<double>(got[i]) - static_cast<double>(want[i]));
+    if (!(error <= bound)) {  // also catches NaN (the 0xff fill)
+      if (bad++ == 0) first = static_cast<std::size_t>(i);
+    } else if (bound > 0.0) {
+      worst = std::max(worst, error / bound);
+    }
+  }
+  compared += static_cast<std::size_t>(rows);
+  if (bad != 0) {
+    ++failures;
+    std::printf("FAIL %s: %zu of %d outside the FP32 bound (first at %zu)\n", name.c_str(), bad, rows, first);
+  } else {
+    std::printf("ok   %s: %d values within the FP32 bound (worst %.3g of it)\n", name.c_str(), rows, worst);
+  }
+}
+
 void head_cases_tp4(cublasHandle_t blas, cudaStream_t s) {
   constexpr int rows = vocab / 4;  // 32,320
   Device<std::uint16_t> w16(static_cast<std::size_t>(rows) * head_k), x16(head_k);
@@ -409,14 +448,19 @@ void head_cases_tp4(cublasHandle_t blas, cudaStream_t s) {
                        CUBLAS_GEMM_DEFAULT),
           "TP4 lm head cublasGemmEx");
     const auto want = y_ref.get(s);
+    std::vector<float> rank0;
     for (int rank = 0; rank < 4; ++rank) {
       check(cudaMemsetAsync(y.p, 0xff, vocab * sizeof(float), s), "memset");
       check(mirage_v41_lm_head_bf16(x16.p, w16.p, y.p + rank * rows, rows, head_k, s), "TP4 lm head twin");
       const auto got = y.get(s);
       std::vector<float> got_part(got.begin() + rank * rows, got.begin() + (rank + 1) * rows);
-      std::vector<float> want_part(want.begin(), want.begin() + rows);
-      compare(std::string("TP4 lm head ") + names[kind] + " rank " + std::to_string(rank), got_part, want_part,
-              rows);
+      const std::string name = std::string("TP4 lm head ") + names[kind] + " rank " + std::to_string(rank);
+      if (rank == 0) {
+        rank0 = got_part;
+        head_error_bound(name + " vs cuBLAS FP32", got_part, want, w, x, rows);
+      } else {
+        compare(name + " vs rank 0", got_part, rank0, rows);
+      }
     }
   }
 }
