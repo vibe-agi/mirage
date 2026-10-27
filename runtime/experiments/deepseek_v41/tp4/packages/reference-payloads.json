@@ -1,0 +1,51 @@
+{
+ "_comment": "Payload digests of the 4-Spark reference build from the official checkpoint (no overlay). Stage DOCUMENT digests (model.index.json, binding.json, activation.json) are host-specific by design (the shard receipt records inodes, the bindings record inode identities) and are not compared; these payload bytes are. Read-only discovery on spark-bc70, 2026-10-27, from the central build of 2026-10-21 (/home/null/tp4-pkg: step123.sh = verify-official-shards --all-shards, plan_build --tp-world 4, derive-colsplit4 --rank 0..3; stage.sh = tp4-prepare + tp4-resident; Build plans 78c86726 then b2136cad (M5 re-prepare: the resident packs were resealed, not rebuilt, so their bytes are unchanged; rank 2's M12 stage still holds 0c430586)) and the H8 drafter build (/home/null/tp4-agents/d1/h8: tp4-dspark --dspark-head-numerics fp8). The live service runs the 1017 abliteration overlay: its resident packs (rank 2: e2a3899c...) are NOT this reference.",
+ "schema": "mirage.v41.tp4-reference-payloads.v1",
+ "model_id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+ "revision": "1bae0e1088993b9b82de08f59de5be5a34e42170",
+ "source_manifest_sha256": "a834158bf50d0832c7e551a5ec40760e64ce6792aff804e2719809a75934247e",
+ "source_layout_sha256": "e5ac58cfa405c414404f6109b2cee84fa1ce7a7d65b089d9e450854066128c6b",
+ "expert_layout_sha256": "73cc62e075b9657207ac5961c8ac69a307afd14a8e7ad65d8338d0e19d494232",
+ "literals": {
+  "resident.engram.multipliers": {"file": "multipliers.i64", "bytes": 64, "sha256": "7345f44ec93e965df6581af59c78a5dd6efba7be2e855486450a6594d7ebd7c6"},
+  "resident.engram.offsets": {"file": "offsets.i64", "bytes": 384, "sha256": "edf229962df441c86f9c20cbc126579dd548421e231250b146ee6f5bea0b2f8b"},
+  "resident.engram.primes": {"file": "primes.i64", "bytes": 384, "sha256": "ed542f58c4b3593c4120e899620231785b695dfc61bcc3d04b61b113abd9cf9e"},
+  "resident.engram.token_map": {"file": "token_map.i32", "bytes": 517120, "sha256": "c60a86322ec17b4142bfef3c57a8d81fb428550cdf487f88a4320cb59fe46481"},
+  "resident.rope.compressed": {"file": "rope_compressed_p1048576.f32", "bytes": 268435456, "sha256": "05106ae8c428f59e11ea3e53aeda4e5fa8e31b554d2b30c652e0f03e074cd1e8"}
+ },
+ "engram_shards": [
+  {"layer_id": 1, "path": "model-00047-of-00048.safetensors", "bytes": 101535150936, "sha256": "76a05106ece259be83d1bfea0dcb54f23377864ee60fd321690f35e6698a2af5"},
+  {"layer_id": 14, "path": "model-00048-of-00048.safetensors", "bytes": 101537926640, "sha256": "9dc51433e195bc78b5ad846b68643cc0351d3b174e5e4309222d3b7402c83afd"}
+ ],
+ "ranks": [
+  {"tp_rank": 0,
+   "expert_pack": {"bytes": 77573652480, "sha256": "735418f73a7b67ec90de43049567049cb5b7089d9701b22411b8e409f78a7c99"},
+   "resident_pack": {"bytes": 4967370752, "sha256": "64254e4df7d03383a9d2bb676878d69d445083b102ba5dc115f1ea0085d86914"},
+   "dspark_fp8": {"resident_pack": {"bytes": 757276672, "sha256": "de868773b23ec752af97e8b97c3ba419d8d23828d555a040810de5d013aa07e0"},
+                  "expert_pack": {"bytes": 1939341312, "sha256": "fc6256cce46736df99cd18e1d2021e72dd532693f3b05a44df60d94eda3b8fb5"}}},
+  {"tp_rank": 1,
+   "expert_pack": {"bytes": 77573652480, "sha256": "baf84f0804605706baac904a89a57f4e39dadcd9ac47ad98d3e1ea3ae190d6b2"},
+   "resident_pack": {"bytes": 4967370752, "sha256": "2210031d5160ef20f159ad7f19b367cdaa4dfeaeb9fe704b9b3f0d5e5750f934"},
+   "dspark_fp8": {"resident_pack": {"bytes": 757276672, "sha256": "12e1ea8acedcc17ce5b9dda609a4c3e24d726f3584868e4fdd4dce2c985f5f90"},
+                  "expert_pack": {"bytes": 1939341312, "sha256": "7e31dc5eddab0d8826f4032bff6711d6e0f7e0a95a7b78563be2574aef3afb7c"}}},
+  {"tp_rank": 2,
+   "expert_pack": {"bytes": 77573652480, "sha256": "9398a30f09353759ff754ca438a9af82e747f9fb8fddf875e342edc2e1d8770f"},
+   "resident_pack": {"bytes": 4967370752, "sha256": "0c430586a3c6186dea7b23470066b19cddd93e87627eb2ce90f19fcfa4c0ba38"},
+   "dspark_fp8": {"resident_pack": {"bytes": 757276672, "sha256": "fa350dfd5dc5dff1735b3db28ac23eb2fce7c137e6f3d35baefa030f9d2c87d0"},
+                  "expert_pack": {"bytes": 1939341312, "sha256": "73e4ca8d860c2bc24ba15d64a6efcc38b2f05d6a9453d9816a03234c215e4706"}}},
+  {"tp_rank": 3,
+   "expert_pack": {"bytes": 77573652480, "sha256": "4f0efb7554707b30c6eb6d76a8e0801331d72699e21121efd2a26e9f4551ee77"},
+   "resident_pack": {"bytes": 4967370752, "sha256": "c3c44aa1eba940e5e4c6c39304b49bdca5d8465cb40faca901bb9e3bf9c32dec"},
+   "dspark_fp8": {"resident_pack": {"bytes": 757276672, "sha256": "f0d87d91135e2a24479678d97e223f50d3f039e4f78d96cb91caf3dff339980c"},
+                  "expert_pack": {"bytes": 1939341312, "sha256": "7890eb3749d5e0ab6402bec5585c62d3ff059c458803269b385e8cbbbe32b9c9"}}}
+ ],
+ "dspark_fp8_terms": {"bank_bytes": 44686450, "ceiling_bytes": 2815298152, "resident_states": 3},
+ "measured": {
+  "_comment": "Timings on spark-bc70 (GB10, 3.7 TB NVMe) used as the dry-run basis; every rate is overridable.",
+  "derive_colsplit4_all_ranks_seconds": 318.2,
+  "tp4_resident_seconds_per_rank": 35,
+  "tp4_literals_seconds": 100,
+  "ringcopy_bytes_per_second": 4180000000,
+  "ringcopy_basis": "ringcopy.py fetch of the checkpoint between ring neighbours, 2026-10-21: 443.7 GB in 106 s"
+ }
+}
