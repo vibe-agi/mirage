@@ -12,8 +12,18 @@ MemTotal, and the activation with every one of the 15,360 colsplit4 blocks
 resident and prewarmed, plus the one-layer stream ring (384 slots): the native
 store write-combines the Arena only for a streaming pool (package_runtime.cpp
 write_combined_arena), and the WC Arena is what reads at device speed on GB10,
-so the ring stays even though prewarm makes every block resident. A rank whose budget cannot hold all blocks fails closed:
-TP4 has no Expert paging. No file is read and no payload identity is admitted.
+so the ring stays even though prewarm makes every block resident. A rank whose budget cannot hold all blocks fails
+closed unless its profile is explicitly paged.
+
+Paged Expert pool (docs/plans/2026-10-27-tp-world-n.md module A4,
+``expert_residency="paged"``): the cache holds ``slots`` < 15,360 blocks (Rule H's
+count, optionally capped by ``expert_slots`` through the budget's ``maximum_slots``),
+``prewarm_blocks`` of them are read at start (default: all ``slots``), and misses are
+read from the rank's expert pack on demand. The serve then runs the host-routed
+decode path (the same colsplit4 arithmetic over an LRU/LFU cache) instead of the
+device-routed Windows (docs/plans/2026-10-27-a4-paged-experts.md). The default
+(``"full"``) derives exactly the profile it derived before A4.
+No file is read and no payload identity is admitted.
 """
 from __future__ import annotations
 
@@ -67,6 +77,10 @@ TP4_MEM_TOTAL_BYTES = 130_560_000_000
 # Rule H: MemAvailable >= 16 GiB = the 8 GiB OS floor + this reserve, added to
 # the external baseline exactly as the native and pipeline profiles do.
 ADDITIONAL_HOST_RESERVE_BYTES = 8 * 1024**3
+# A4: the Expert residency modes. "full": every block resident and prewarmed (the
+# production profile, the only one before A4). "paged": a bounded cache, misses read
+# from the rank's expert pack (serve/v41_serve.cpp; tp_group_target.cpp admits it).
+EXPERT_RESIDENCY_MODES = ("full", "paged")
 
 
 def _require(ok: bool, reason: str) -> None:
@@ -82,15 +96,27 @@ def _digest(value) -> str:
 def derive_tp4_rank_profile(*, plan: dict, tp_rank: int, model_index_sha256: str, plan_sha256: str,
                             resident_pack_bytes: int, mem_total_bytes: int | None = None,
                             dspark_reserve_bytes: int = TP4_DSPARK_RESERVE_BYTES,
-                            resident_device_copy: bool = True) -> dict:
+                            resident_device_copy: bool = True, expert_residency: str = "full",
+                            expert_slots: int | None = None, prewarm_blocks: int | None = None) -> dict:
     """One rank's ledger and activation; deterministic in its inputs.
 
     ``mem_total_bytes`` defaults to TP4_MEM_TOTAL_BYTES, a pin below every host's
     MemTotal; the serve requires its host to have at least it. ``dspark_reserve_bytes``
     defaults to the M5 pin; the admissions accept only that value.
+
+    ``expert_residency="paged"`` (A4) derives a bounded pool: ``expert_slots`` (optional,
+    MINIMUM_SLOTS..15,359) caps the cache through the budget's ``maximum_slots``; Rule H
+    may give fewer; the result must be below 15,360 (a pool that holds every block is
+    the full profile). ``prewarm_blocks`` (default: every slot) are read at start.
     """
     if mem_total_bytes is None:
         mem_total_bytes = TP4_MEM_TOTAL_BYTES
+    _require(expert_residency in EXPERT_RESIDENCY_MODES, f"expert_residency must be one of {EXPERT_RESIDENCY_MODES}")
+    paged = expert_residency == "paged"
+    _require(paged or (expert_slots is None and prewarm_blocks is None),
+             "expert_slots and prewarm_blocks belong to the paged Expert pool")
+    _require(expert_slots is None or (type(expert_slots) is int and MINIMUM_SLOTS <= expert_slots < EXPERT_BLOCKS),
+             f"expert_slots must be an integer in [{MINIMUM_SLOTS}, {EXPERT_BLOCKS})")
     admitted = validate_model_plan(plan)
     _require(type(tp_rank) is int and 0 <= tp_rank < 4 and plan["identity"]["graph_variant"] ==
              deepseek_v41_rank_graph_variant(tp_rank, attention_profile="flash_1017_v1", tp_world=4),
@@ -110,13 +136,21 @@ def derive_tp4_rank_profile(*, plan: dict, tp_rank: int, model_index_sha256: str
         layer_blocks=TP4_LAYER_BLOCKS, stream_slots=STREAM_SLOTS,
         dspark_reserve_bytes=dspark_reserve_bytes)
     _require(budget["minimum_slots"] == MINIMUM_SLOTS, "Rule H floor differs from one layer")
-    # Physical Arena slots: the whole cache plus the one-layer stream ring.
-    budget["maximum_slots"] = EXPERT_BLOCKS + STREAM_SLOTS
+    # Physical Arena slots: the whole cache (or the paged cap) plus the one-layer stream ring.
+    budget["maximum_slots"] = (expert_slots if expert_slots is not None else EXPERT_BLOCKS) + STREAM_SLOTS
     budget["external_baseline_bytes"] += ADDITIONAL_HOST_RESERVE_BYTES
     rule = derive_rule_h(budget, mem_total_bytes=mem_total_bytes)
-    _require(rule["expert_slots"] == EXPERT_BLOCKS,
-             f"rank {tp_rank} holds only {rule['expert_slots']} of {EXPERT_BLOCKS} expert blocks "
-             "(TP4 keeps every block resident)")
+    slots = rule["expert_slots"]
+    if paged:
+        _require(slots < EXPERT_BLOCKS, f"rank {tp_rank} holds all {EXPERT_BLOCKS} expert blocks: "
+                 "derive the full-residency profile")
+        prewarm = slots if prewarm_blocks is None else prewarm_blocks
+        _require(type(prewarm) is int and 0 <= prewarm <= slots, f"prewarm_blocks must be in [0, {slots}]")
+    else:
+        _require(slots == EXPERT_BLOCKS,
+                 f"rank {tp_rank} holds only {slots} of {EXPERT_BLOCKS} expert blocks "
+                 "(full residency; a bounded pool needs expert_residency='paged')")
+        prewarm = EXPERT_BLOCKS
     activation = {
         "schema_version": 1, "runtime_abi": "mirage-model-runtime-v1",
         "target": plan["identity"], "model_package_dir": "model", "binding_receipt": "binding.json",
@@ -125,9 +159,9 @@ def derive_tp4_rank_profile(*, plan: dict, tp_rank: int, model_index_sha256: str
                    "cuda_uma_ceiling_bytes": rule["cuda_uma_ceiling_bytes"]},
         "expert_pools": [{"pool_id": "text-routed", "kernel_id": colsplit.TP4_EXPERTS.kernel_id,
                           "quantization_id": colsplit.TP4_EXPERTS.quantization_id,
-                          "slots": EXPERT_BLOCKS, "stream_slots": STREAM_SLOTS, "demand_slots": DEMAND_SLOTS,
-                          "prewarm_blocks": EXPERT_BLOCKS}],
-        "io": {"mode": "io-uring-direct", "queue_depth": EXPERT_BLOCKS + STREAM_SLOTS,
+                          "slots": slots, "stream_slots": STREAM_SLOTS, "demand_slots": DEMAND_SLOTS,
+                          "prewarm_blocks": prewarm}],
+        "io": {"mode": "io-uring-direct", "queue_depth": slots + STREAM_SLOTS,
                "register_files": True, "register_buffers": "disabled"},
         "integrity": {"activation": "verified-model-binding", "fault": "retained-fd"},
     }
@@ -139,7 +173,7 @@ def derive_tp4_rank_profile(*, plan: dict, tp_rank: int, model_index_sha256: str
         "resident_bytes": terms.get("resident_device_image", terms.get("resident_mapped", 0)),
         "session_state_bytes": (terms["runtime_state_bank"] + terms["runtime_state_bank_alignment"] +
                                 terms["aux_slot_state"] + terms["checkpoints"] + terms["swap_scratch"]),
-        "expert_arena_bytes": (EXPERT_BLOCKS + STREAM_SLOTS) * colsplit.TP4_EXPERTS.slot_bytes,
+        "expert_arena_bytes": (slots + STREAM_SLOTS) * colsplit.TP4_EXPERTS.slot_bytes,
         "dspark_reserve_bytes": dspark_reserve_bytes,
         "fixed_steady_state_bytes": rule["fixed_steady_state_bytes"],
         "headroom_bytes": rule["headroom_bytes"],
@@ -150,7 +184,7 @@ def derive_tp4_rank_profile(*, plan: dict, tp_rank: int, model_index_sha256: str
         "kernel_layout_sha256": colsplit.colsplit4_mxfp4_kernel_layout()["layout_sha256"],
         "positions": POSITIONS, "resident_states": RESIDENT_STATES, "side_slots": 0,
         "expert_block_count": EXPERT_BLOCKS, "slot_bytes": colsplit.TP4_EXPERTS.slot_bytes,
-        "slot_count": EXPERT_BLOCKS, "stream_slots": STREAM_SLOTS, "full_expert_residency": True,
+        "slot_count": slots, "stream_slots": STREAM_SLOTS, "full_expert_residency": not paged,
         "memory_budget": budget, "memory_budget_sha256": _digest(budget), "rule_h": rule,
         "activation": activation, "activation_sha256": _digest(activation), "totals": totals,
         "derivation_inputs": {
@@ -159,6 +193,9 @@ def derive_tp4_rank_profile(*, plan: dict, tp_rank: int, model_index_sha256: str
             "mem_total_bytes": mem_total_bytes, "dspark_reserve_bytes": dspark_reserve_bytes,
             "resident_device_copy": resident_device_copy},
     }
+    if paged:  # recorded only for the paged pool: the full profile keeps its pre-A4 bytes
+        result["derivation_inputs"].update(expert_residency=expert_residency, expert_slots=expert_slots,
+                                           prewarm_blocks=prewarm_blocks)
     result["profile_sha256"] = _digest(result)
     return result
 

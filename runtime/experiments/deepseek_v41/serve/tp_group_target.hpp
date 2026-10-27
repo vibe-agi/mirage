@@ -56,7 +56,9 @@ inline constexpr char tp_group_target_kind[] = "mirage.v41.tp-group-target";
                                                             const TpGroupTarget& target);
 
 // One rank's Rule H (rule_h.derive_rule_h, recomputed here and required to
-// equal the profile's): every one of the 15,360 colsplit4 blocks is resident.
+// equal the profile's): every one of the 15,360 colsplit4 blocks is resident,
+// or (A4, a paged profile: full_expert_residency false) expert_slots of them
+// with prewarm_blocks read at start and misses read from the rank's pack.
 struct TpGroupRankBudget final {
   std::uint32_t rank{};
   std::uint64_t mem_total_bytes{}, os_floor_bytes{}, external_baseline_bytes{}, available_bytes{};
@@ -64,6 +66,8 @@ struct TpGroupRankBudget final {
   std::uint64_t slot_bytes{}, expert_arena_bytes{}, headroom_bytes{}, cuda_uma_ceiling_bytes{};
   std::uint64_t collectives_bytes{};         // the declared cuda_context_collectives term
   std::uint64_t mem_available_floor_bytes{}; // 16 GiB: OS floor + additional host reserve
+  bool full_expert_residency{true};           // A4: false = a paged (bounded) Expert pool
+  std::uint64_t prewarm_blocks{};             // the activation's prewarm (15,360 when full)
 };
 
 // Admits rank `rank`'s stage (activation.json's directory) against the

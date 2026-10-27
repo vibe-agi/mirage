@@ -185,7 +185,8 @@ void build_rank(Group& group, std::uint32_t rank, const Edit& edit = {}) {
   if (!profile.contains("rule_h")) profile["rule_h"] = rule;
   if (!profile.contains("totals"))
     profile["totals"] = {{"mem_available_floor_bytes", tp4::mem_available_floor_bytes},
-                         {"headroom_bytes", rule["headroom_bytes"]}, {"expert_arena_bytes", (15360 + 384) * format.slot_bytes},
+                         {"headroom_bytes", rule["headroom_bytes"]},
+                         {"expert_arena_bytes", (profile["slot_count"].get<std::uint64_t>() + 384) * format.slot_bytes},
                          {"dspark_reserve_bytes", tp4::dspark_reserve_bytes}};
   profile["activation"] = activation;
   profile["activation_sha256"] = canonical(activation);
@@ -240,6 +241,21 @@ void rejects_target(const fs::path& root, const std::function<void(J&)>& edit, c
     refused = true;
   }
   check(refused, "target " + what);
+}
+
+// A4: the paged profile of deepseek_v41_tp_profile.py (expert_residency="paged",
+// expert_slots = slots): Rule H capped through maximum_slots, the pool, its
+// prewarm and queue depth, the flag and slot count; `then` edits further.
+Edit paged(std::uint64_t slots, std::uint64_t prewarm, const Edit& then = {}) {
+  return [=](std::uint32_t rank, J& plan, J& index, J& budget, J& activation, J& profile, J& control) {
+    budget["maximum_slots"] = slots + 384;
+    activation["expert_pools"][0]["slots"] = slots;
+    activation["expert_pools"][0]["prewarm_blocks"] = prewarm;
+    activation["io"]["queue_depth"] = slots + 384;
+    profile["slot_count"] = slots;
+    profile["full_expert_residency"] = false;
+    if (then) then(rank, plan, index, budget, activation, profile, control);
+  };
 }
 
 void rejects_rank(const fs::path& root, std::uint32_t rank, const Edit& edit, const std::string& what) {
@@ -356,6 +372,39 @@ int main() {
   rejects_rank(root, 1, [](auto, J&, J&, J&, J&, J& f, J&) { f["rule_h"] = J::object(); }, "profile Rule H");
   rejects_rank(root, 1, [](auto, J&, J&, J&, J&, J&, J& c) { c["build_plan_sha256"] = std::string(64, '7'); }, "other build plan");
   rejects_rank(root, 2, [](auto, J&, J&, J&, J&, J&, J& c) { c["host"] = "spark-c4e4"; }, "rank on another host");
+  // A4: a paged rank (bounded pool, partial prewarm) admits beside full ranks.
+  {
+    auto group = make_group(root);
+    build_rank(group, 2, paged(7680, 1000));
+    const auto target = serve::read_tp_group_target(group.target_path());
+    for (std::uint32_t rank = 0; rank < 4; ++rank) {
+      bool ok = false;
+      try {
+        const auto budget = serve::admit_tp_group_rank(group.activation(rank), target, rank, mem_total);
+        ok = rank == 2 ? !budget.full_expert_residency && budget.expert_slots == 7680 && budget.prewarm_blocks == 1000 &&
+                             budget.expert_arena_bytes == 7680ULL * tp4::expert_format.slot_bytes
+                       : budget.full_expert_residency && budget.expert_slots == 15360 && budget.prewarm_blocks == 15360;
+      } catch (const std::exception& error) {
+        std::cerr << "  rejected: " << error.what() << '\n';
+      }
+      check(ok, "A4 rank " + std::to_string(rank) + " admission beside a paged rank 2");
+    }
+    build_rank(group, 1, paged(384, 0));
+    check(admits(group, 1), "A4 one-layer paged pool without prewarm");
+  }
+  rejects_rank(root, 2, paged(7680, 7681), "A4 paged prewarm beyond its slots");
+  rejects_rank(root, 2, paged(7680, 0, [](auto, J&, J&, J&, J& a, J&, J&) { a["expert_pools"][0]["slots"] = 7000; }),
+               "A4 paged pool slots differ from the profile's");
+  rejects_rank(root, 2, paged(7680, 0, [](auto, J&, J&, J&, J&, J& f, J&) { f["slot_count"] = 7000; }),
+               "A4 paged profile slots differ from Rule H's");
+  rejects_rank(root, 2, paged(7680, 0, [](auto, J&, J&, J&, J& a, J&, J&) { a["io"]["queue_depth"] = 15360 + 384; }),
+               "A4 paged queue depth of the full pool");
+  rejects_rank(root, 2, paged(7680, 0, [](auto, J&, J&, J&, J&, J& f, J&) { f["full_expert_residency"] = true; }),
+               "A4 bounded pool flagged full");
+  rejects_rank(root, 2, paged(15360, 15360), "A4 paged flag over every block");
+  rejects_rank(root, 2, paged(383, 0), "A4 paged pool below one layer");
+  rejects_rank(root, 2, paged(7680, 0, [](auto, J&, J&, J& b, J&, J&, J&) { b["maximum_slots"] = 15360 + 385; }),
+               "A4 paged maximum_slots beyond the whole pool");
   fs::remove_all(root);
   if (failures) {
     std::cerr << failures << " TP group target check(s) failed\n";
