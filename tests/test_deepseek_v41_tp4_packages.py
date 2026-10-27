@@ -208,7 +208,7 @@ def test_eight_machines_derive_layer_ranges_on_the_build_machine():
     assert pl["ship"]["spark-33bb"]["bytes"] == 2 * half  # no drafter on pipeline stages by default
     assert sorted(ids(pl, "bind-")) == sorted("bind-s%dr%d@%s" % (s, r, h) for s in (0, 1) for r, h in
                                               enumerate(["spark-2a59", "spark-33bb", "spark-bc70", "spark-c4e4"]))
-    assert any("until A6" in n for n in pl["notes"])
+    assert not any("until A6" in n for n in pl["notes"])  # the note appears only when the drafter is forced
 
 
 def test_eight_distinct_sparks_keep_three_resident_banks():
