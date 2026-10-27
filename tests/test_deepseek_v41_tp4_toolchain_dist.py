@@ -52,7 +52,8 @@ def test_plan_for_our_sparks_follows_the_serve_copy_tree():
     assert all(a["from_host"] != a["host"] or a["id"].startswith("ship-") for a in relays)
     for a in pl["actions"]:
         if a["kind"] == "script":
-            assert "no_ranks" in a["script"] or a["id"].startswith(("serve-", "stop-", "relay-clean-", "ship-manifest-")) \
+            assert "no_ranks" in a["script"] or a["id"].startswith(
+                ("serve-", "stop-", "relay-clean-", "ship-manifest-", "src-serve-", "src-stop-")) \
                 or (a["id"].startswith("fetch-") and "(relay)" in a["title"]), a["id"]
             subprocess.run(["bash", "-n"], input=a["script"].encode(), check=True)
     text = td.render(pl, commands=True)

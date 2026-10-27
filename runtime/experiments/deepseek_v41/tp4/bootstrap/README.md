@@ -64,6 +64,8 @@ python3 runtime/experiments/deepseek_v41/tp4/mirage_cluster.py distribute-toolch
 
 `distribute-toolchain` (`toolchain_dist.py`) does the following:
 
+0. The source tree (this tool and `ringcopy.py`) goes from the operator's machine to the build machine
+   only; the other machines fetch it over the ring as `build-packages` does (PACKAGES.md, wave 1).
 1. The build machine checks bootstrap's outputs against `toolchain-manifest.json` and places its own
    copies at the cluster paths: the patched NCCL in `paths.nccl_lib_dir` (with its `libnccl.so.2` and
    `libnccl.so` links), and the frontend, its runtime and the manifest under `paths.bootstrap_work`.

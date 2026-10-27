@@ -10,6 +10,9 @@ From the operator's machine, with the cluster file only (PACKAGES.md next to thi
 
 What runs where (one central build, then the ring):
 
+* the source tree (`git archive` of the tree) leaves the operator's machine once, to the build machine; every
+  other host fetches it over the ring (src_actions), and each host's src-<tree12>/.tree must equal the tree.
+
 * the build machine (`build.machine`) holds the official checkpoint. It verifies it against the
   committed manifest (packages/official-1017-manifest.json, every file's sha256 or git blob id),
   writes the TP4 Build plan, the five literals, the four colsplit4 Expert packs in ONE pass over
@@ -206,6 +209,86 @@ def route(cluster: dict, build: str, dest: str) -> List[tuple]:
         hops.append((src, addr, here))
         here = src
     return list(reversed(hops))
+
+
+# ---- the source tree: one upload from this machine, then the ring ------------------------------------------------
+# The operator's link can be slow (minutes per host for the ~15 MB archive) while the hosts share a fast ring: the
+# archive goes once to the build machine (`src@BUILD`, sha256-checked on arrival), then every other host fetches the
+# same bytes from its serve-copy parent with ringcopy.py (`src-serve-H@PARENT`, `src@H`, `src-stop-H@PARENT`; hosts
+# in route order, so a parent holds the archive before its children ask). `git archive` of a tree stamps the time,
+# so the archive's bytes (and sha256) differ per run: the Runner substitutes them for these placeholders, and the
+# archive file is named by its sha12 (an older one, its manifest and ledger are removed). Identity is the tree:
+# src-<tree12>/.tree holds the full tree hash, and a host whose tree matches is skipped (unless it serves children:
+# then it only fetches this run's archive, never re-unpacks).
+ARCHIVE_SHA256, ARCHIVE_SHA12, ARCHIVE_BYTES = "@ARCHIVE_SHA256@", "@ARCHIVE_SHA12@", "@ARCHIVE_BYTES@"
+ARCHIVE_FIELDS = (ARCHIVE_SHA256, ARCHIVE_SHA12, ARCHIVE_BYTES)
+SRC_LIFETIME = 1800
+
+
+def _src_head(src: str, tree: str) -> str:
+    q = _q
+    return ("set -e; S=%s; R=$(dirname \"$S\"); want=%s; bytes=%s; T=\"$S-%s.tar.gz\"; "
+            "M=\"$S-%s.json\"; L=\"$S-%s.verified.json\"; mkdir -p \"$R\"; "
+            "tree_ok() { [ -f \"$S/.tree\" ] && [ \"$(cat \"$S/.tree\")\" = %s ]; }; "
+            "tar_ok() { [ -f \"$T\" ] && [ \"$(sha256sum \"$T\" | cut -d' ' -f1)\" = \"$want\" ]; }; "
+            "if [ -e \"$S\" ] && ! tree_ok; then cat >/dev/null; echo \"$S exists with another tree\" >&2; exit 1; fi; "
+            "for f in \"$S\"-*.tar.gz \"$S\"-*.json; do case \"$f\" in \"$S-%s\".*|*'*'*) ;; *) rm -f \"$f\";; "
+            "esac; done; "
+            "printf '{\"%%s\": {\"size\": %%d, \"oid\": \"\", \"sha256\": \"%%s\"}}\\n' \"$(basename \"$T\")\" \"$bytes\" "
+            "\"$want\" > \"$M\"; " % (q(src), ARCHIVE_SHA256, ARCHIVE_BYTES, ARCHIVE_SHA12, ARCHIVE_SHA12, ARCHIVE_SHA12,
+                                         q(tree), ARCHIVE_SHA12))
+
+
+def _src_tail(tree: str) -> str:
+    return ("if tree_ok; then echo \"src $S kept (tree %s)\"; else rm -rf \"$S.part\"; mkdir -p \"$S.part\"; "
+            "tar xzf \"$T\" -C \"$S.part\"; printf %%s %s > \"$S.part/.tree\"; mv \"$S.part\" \"$S\"; "
+            "echo \"src $S unpacked (tree %s, archive sha256 $want)\"; fi" % (tree, _q(tree), tree))
+
+
+def src_actions(cluster: dict, build: str, hosts: Sequence[str], src: str, tree: str, port: int,
+                wave: int = 1) -> List[dict]:
+    """The source tree at ``src`` on every host: one upload to ``build``, then ring hops (pure: no host access)."""
+    order = [h for h in hosts if h != build]
+    routes = {h: route(cluster, build, h) for h in order}
+    for h in list(order):  # a relay-only host on a route receives the archive too (it serves the next hop)
+        for _s, _a, mid in routes[h][:-1]:
+            if mid not in routes:
+                routes[mid] = route(cluster, build, mid)
+                order.append(mid)
+    order.sort(key=lambda h: len(routes[h]))  # stable: parents before children
+    parents = {routes[h][-1][0] for h in order}
+    acts = [_action("src@" + build, build, wave, "the source tree %s at %s: the one upload from this machine "
+                    "(sha256-checked on arrival)%s" % (tree[:12], src, "; the ring carries it on" if order else ""),
+                    kind="stream", extra={"serial": True, "payload": "archive", "remote": _src_head(src, tree) + (
+                        "if tar_ok; then cat >/dev/null; else cat > \"$T.part\"; got=$(sha256sum \"$T.part\" | cut -d' ' -f1); "
+                        "[ \"$got\" = \"$want\" ] || { rm -f \"$T.part\"; echo \"archive differs in transit ($got)\" >&2; "
+                        "exit 1; }; mv \"$T.part\" \"$T\"; fi; ") + _src_tail(tree)})]
+    pk = _q(_pkill_pattern(port))
+    for h in order:
+        parent, addr, _to = routes[h][-1]
+        serves = h in parents
+        acts.append(_action("src-serve-%s@%s" % (h, parent), parent, wave, "ringcopy serve of the source archive on "
+                            "%s:%d" % (addr, port), (
+                                "set -euo pipefail\nS=%s; R=$(dirname \"$S\"); M=\"$S-%s.json\"\n"
+                                "[ -f \"$M\" ] || { echo \"$M missing: run src@%s first\" >&2; exit 1; }\n"
+                                "mkdir -p \"$R/logs\"\npkill -f %s || true\n"
+                                "nohup timeout %d python3 \"$S/%s\" serve --root \"$R\" --bind %s:%d --allow \"$M\" "
+                                "--lifetime %d >> \"$R/logs/ringcopy-src.log\" 2>&1 < /dev/null &\nsleep 2\n"
+                                "echo \"serving $M on %s:%d\"\n" % (_q(src), ARCHIVE_SHA12, parent, pk, SRC_LIFETIME,
+                                                                     RINGCOPY, addr, port, SRC_LIFETIME, addr, port)),
+                            extra={"serial": True}))
+        keep = "tree_ok && tar_ok" if serves else "tree_ok"
+        acts.append(_action("src@" + h, h, wave, "the source tree %s from %s over the ring (%s:%d; sha256 checked)%s"
+                            % (tree[:12], parent, addr, port, "; kept to serve the next hop" if serves else ""),
+                            kind="stream", extra={"serial": True, "payload": RINGCOPY, "remote": _src_head(src, tree) + (
+                                "if %s; then cat >/dev/null; echo \"src $S kept (tree %s)\"; exit 0; fi; "
+                                "[ ! -e \"$T\" ] || tar_ok || rm -f \"$T\" \"$L\"; "
+                                "python3 - fetch --manifest \"$M\" --dest \"$R\" --server %s:%d --streams 1 --state \"$L\" "
+                                "--wait 300; tar_ok || { echo \"$T differs from the archive\" >&2; exit 1; }; "
+                                % (keep, tree, addr, port)) + _src_tail(tree)}))
+        acts.append(_action("src-stop-%s@%s" % (h, parent), parent, wave, "stop that server",
+                            "pkill -f %s || true\n" % pk, extra={"serial": True}))
+    return acts
 
 
 def host_files(lay: dict, opts: dict, man: dict) -> Dict[str, List[tuple]]:
@@ -448,14 +531,7 @@ def plan(cluster: dict, opts: dict, *, tree: str = "HEAD", download: bool = Fals
         actions.append(_action("preflight@" + h, h, 0, "read-only checks: no rank container, image, %s free%s"
                                % (_gb(need), ", checkpoint" if h == b else ""),
                                common("preflight", h) + "\n".join(lines) + "\n"))
-    for h in lay["hosts"]:
-        actions.append(_action("src@" + h, h, 1, "unpack the source tree %s at %s" % (tree[:12], src),
-                               kind="stream", extra={"remote": (
-                                   "set -e; S=%s; if [ -f \"$S/.tree\" ] && [ \"$(cat \"$S/.tree\")\" = %s ]; then "
-                                   "cat >/dev/null; echo \"src $S kept\"; exit 0; fi; [ ! -e \"$S\" ] || "
-                                   "{ echo \"$S exists with another tree\" >&2; exit 1; }; mkdir -p \"$S.part\" && "
-                                   "tar xzf - -C \"$S.part\" && printf %%s %s > \"$S.part/.tree\" && mv \"$S.part\" \"$S\""
-                                   " && echo \"src $S unpacked\"" % (_q(src), _q(tree), _q(tree)))}))
+    actions += src_actions(cluster, b, lay["hosts"], src, tree, opts["port"])
 
     # 2. checkpoint on the build machine
     cb = common("checkpoint", b) + "no_ranks\n"  # every container step re-checks: a unit may restart a rank
@@ -800,10 +876,12 @@ def render_plan(pl: dict, commands: bool = False) -> str:
         if commands and a["kind"] == "script":
             out += ["      | " + line for line in a["script"].rstrip("\n").split("\n")]
         elif commands and a["kind"] == "stream":
-            out.append("      | git archive %s | gzip | ssh HOST %s" % (pl["tree"][:12], a["remote"]))
+            out.append("      | " + render_stream(pl["tree"], a))
         elif commands and a["kind"] == "relay":
             out.append("      | ssh %s cat %s | ssh %s 'cat > %s'" % (a["from_host"], a["path"], a["host"],
                                                                        a.get("to_path", a["path"])))
+    if commands:
+        out.append("(%s: the operator's archive of this run, substituted when it runs)" % ", ".join(ARCHIVE_FIELDS))
     wall = sum(max(h.values()) for h in wave_t.values())
     out += ["", "estimate: ~%s wall clock (sum of the slowest host per wave; %s of host work in total)" % (
         _dur(wall), _dur(total))]
@@ -813,6 +891,13 @@ def render_plan(pl: dict, commands: bool = False) -> str:
                "TP4_HOSTS, compared with serve/tp4_expert_format.hpp tp4::hosts, never with a hostname) as \"host\": "
                "the same on every cluster")
     return "\n".join(out) + "\n"
+
+
+def render_stream(tree: str, a: dict) -> str:
+    """What a stream action sends: the archive (`src@BUILD`, the one upload) or ringcopy.py from the tree."""
+    what = "git archive %s | gzip" % tree[:12] if a.get("payload", "archive") == "archive" else \
+        "git cat-file blob %s:%s" % (tree[:12], a["payload"])
+    return "%s | ssh %s %s" % (what, a["host"], a["remote"])
 
 
 def route_from_actions(pl: dict, dest: str) -> List[tuple]:
@@ -834,12 +919,33 @@ def _archive(tree: str) -> bytes:
     return subprocess.run(["gzip", "-n"], input=raw, capture_output=True, check=True).stdout
 
 
+def _tree_file(tree: str, path: str) -> bytes:
+    """One file of the tree (ringcopy.py for a host that has no source tree yet)."""
+    return subprocess.run(["git", "-C", str(REPO), "cat-file", "blob", "%s:%s" % (tree, path)], capture_output=True,
+                          check=True).stdout
+
+
 class Runner:
     def __init__(self, cluster: dict, pl: dict, log_path: Path, out=sys.stdout):
         self.cluster, self.pl, self.out = cluster, pl, out
         self.log_path = log_path
         self.lock = threading.Lock()
         self._archive: Optional[bytes] = None
+        self._files: Dict[str, bytes] = {}
+
+    def archive(self) -> bytes:
+        with self.lock:
+            if self._archive is None:
+                self._archive = _archive(self.pl["tree"])
+            return self._archive
+
+    def fill(self, text: str) -> str:
+        """The archive's digest and size for the src actions' placeholders (computed once per run)."""
+        if not any(f in text for f in ARCHIVE_FIELDS):
+            return text
+        raw = self.archive()
+        sha = hashlib.sha256(raw).hexdigest()
+        return text.replace(ARCHIVE_SHA256, sha).replace(ARCHIVE_SHA12, sha[:12]).replace(ARCHIVE_BYTES, str(len(raw)))
 
     def log(self, text: str) -> None:
         stamp = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -874,11 +980,16 @@ class Runner:
     def run_action(self, a: dict, on_line) -> int:
         c = self.cluster
         if a["kind"] == "script":
-            return self._stream(_ssh_argv(c, a["host"], "bash -s"), a["script"].encode(), on_line)
+            return self._stream(_ssh_argv(c, a["host"], "bash -s"), self.fill(a["script"]).encode(), on_line)
         if a["kind"] == "stream":
-            if self._archive is None:
-                self._archive = _archive(self.pl["tree"])
-            return self._stream(_ssh_argv(c, a["host"], a["remote"]), self._archive, on_line)
+            what = a.get("payload", "archive")
+            if what == "archive":
+                payload = self.archive()
+            else:
+                if what not in self._files:
+                    self._files[what] = _tree_file(self.pl["tree"], what)
+                payload = self._files[what]
+            return self._stream(_ssh_argv(c, a["host"], self.fill(a["remote"])), payload, on_line)
         # relay: a small file from one host to another through this machine
         got = subprocess.run(_ssh_argv(c, a["from_host"], "cat %s" % _q(a["path"])), capture_output=True)
         if got.returncode:
@@ -906,8 +1017,10 @@ class Runner:
             by_host: Dict[str, List[dict]] = {}
             for a in waves[wave]:
                 by_host.setdefault(a["host"], []).append(a)
-            # Ship actions depend on each other across hosts: run that wave strictly in order.
-            groups = [waves[wave]] if wave == 7 else list(by_host.values())
+            # Ring actions (serve on one host, fetch on the next) depend on each other across hosts: a wave holding
+            # any (ship = wave 7, the src hops) runs strictly in order.
+            serial = wave == 7 or any(a.get("serial") for a in waves[wave])
+            groups = [waves[wave]] if serial else list(by_host.values())
             failed: List[str] = []
 
             def worker(seq: List[dict]) -> None:

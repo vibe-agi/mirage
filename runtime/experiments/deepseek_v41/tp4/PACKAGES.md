@@ -12,7 +12,8 @@ python3 $T/mirage_cluster.py build-packages cluster.json               # run (re
 python3 $T/mirage_cluster.py build-packages cluster.json --download    # fetch the checkpoint from the hub first
 ```
 
-It ships the committed tree (`git archive` of HEAD; uncommitted changes are not used) to every host,
+It ships the committed tree (`git archive` of HEAD; uncommitted changes are not used) to every host
+(uploaded once from the operator's machine, to the build machine; the other hosts fetch it over the ring),
 runs every model phase in the cluster's `image` with `--network none`, and leaves
 `build-packages.log` and `packages-report.json` in `--log-dir` (default: the current directory).
 Options: `--only PREFIX` / `--from ACTION` (run part of the plan), `--no-dspark`, `--rate K=V`
@@ -60,7 +61,7 @@ and forwards, then removes its copy.
 | Wave | Where | Action |
 | --- | --- | --- |
 | 0 | every host | `preflight`: no rank container, image present, free disk ≥ the plan's figure, no foreign stage directory at a target path; on the build machine the checkpoint, the tools image, the pinned tokenizers wheel, and `import numpy, sympy, torch` + CUDA in the tools image |
-| 1 | every host | `src`: the tree at `PACKAGE_WORK/src-<tree id>` |
+| 1 | every host | `src`: the tree at `PACKAGE_WORK/src-<tree id>` (`.tree` holds the full tree id). The archive is sent once from the operator's machine, to the build machine (`src@BUILD`, sha256 checked); every other host fetches the same archive from its serve-copy parent with `ringcopy.py` (`src-serve-H@PARENT`, `src@H`, `src-stop-H@PARENT`; the operator sends it only `ringcopy.py`, about 10 KB). A host whose tree already matches is skipped (a relay only refreshes the archive it serves). `git archive` of a tree stamps the time, so the archive is named by this run's sha256 (`src-<tree id>-<sha12>.tar.gz`, next to its ringcopy manifest; older ones are removed) |
 | 2 | build | `checkpoint`: (download), verify, shard receipt |
 | 3 | build | `plan`: `plan_build --tp-world 4` → `tp4-build-plan.json`; the pinned wheel unpacked; the five literals (`tp4-literals` in the tools image on the GPU, or a copy of `packages.literals_dir`), checked against their pins |
 | 4 | build | `experts`: `derive-colsplit4 --rank 0..3` into `<stage parent>/experts/rank<r>/`, each pack checked against the reference |
