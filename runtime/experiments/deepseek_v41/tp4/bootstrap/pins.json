@@ -32,6 +32,24 @@
     },
     "nvcc_gencode": "-gencode=arch=compute_121,code=sm_121"
   },
+  "packages_tools": {
+    "note": "build-packages (PACKAGES.md): the two phases that need more than the build image's standard-library Python run in this public image: tp4-literals (torch with CUDA for the pinned RoPE table, numpy, sympy for the official engram.py) and the H8 drafter head (numpy). The official token map needs the Rust `tokenizers` package (not transformers): the pinned wheel is unpacked by build-packages and mounted read-only on PYTHONPATH (no derived image).",
+    "image": {
+      "ref": "nvcr.io/nvidia/pytorch:25.09-py3@sha256:f3b4a33fd60d5e0358287bb44d57e91eda45e8f1681fef1bfd6c969371417130",
+      "id": "sha256:8cd4d4cfc0ddeecd16cfc416d5cc32984288c356a6b78cb39c54e57e98869e11",
+      "platform": "linux/arm64"
+    },
+    "wheels": [
+      {
+        "name": "tokenizers",
+        "version": "0.23.3",
+        "file": "tokenizers-0.23.3-cp310-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl",
+        "url": "https://files.pythonhosted.org/packages/15/fc/ae987741829b1cd547668c4c94be732ae3eefd1d74344e64c3d2ca714acd/tokenizers-0.23.3-cp310-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl",
+        "sha256": "ec82e80e65a862275b97c3d90b7a523df8d9519ee48aeb4e9625b2cc909274e0",
+        "bytes": 3519944
+      }
+    ]
+  },
   "reference": {
     "recorded": "2026-10-27, four-Spark TP4 production (read-only host inspection)",
     "image_id": "sha256:c5cfdf9f11e46ee840f309e0642c8726e045edf77671bea3d6f7c25c012b34fe",

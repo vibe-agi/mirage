@@ -4,7 +4,7 @@
     bootstrap.py STEP --work WORK [options]
 
 Steps, in order (`all` runs fetch .. manifest):
-  fetch      network: pinned .debs, TileLang wheel, nlohmann/json, Rust, CUTLASS, NCCL + patch; docker pull
+  fetch      network: pinned .debs, TileLang wheel, nlohmann/json, Rust, CUTLASS, NCCL + patch, the build-packages tokenizers wheel; docker pull (+ the packages tools image)
              of the official CUDA base; verifies every byte and the CUTLASS tree (no container)
   image      install the pinned package closure into the base (toolchain.py), tag it, write toolchain.json
   rust       Rust 1.93.1 prefix (container), Cargo.lock crates (network, host cargo), offline vendor (container)
@@ -247,6 +247,11 @@ def nccl_inputs(layout: Layout) -> tuple[Path, Path]:
             layout.downloads / Path(p["patch"]["url"]).name)
 
 
+def packages_wheel(layout: Layout, wheel: dict) -> Path:
+    """Where `fetch` puts a build-packages wheel (mirage_packages.py reads the same path)."""
+    return layout.downloads / "packages-tools" / wheel["file"]
+
+
 def cutlass_archive(layout: Layout) -> Path:
     return layout.downloads / ("cutlass-" + pins()["cutlass"]["commit"] + ".tar.gz")
 
@@ -278,10 +283,19 @@ def step_fetch(layout: Layout, args) -> dict:
     nccl_tar, nccl_patch = nccl_inputs(layout)
     archive_ok["nccl"] = download(p["nccl"]["archive"]["url"], nccl_tar, p["nccl"]["archive"]["sha256"], strict=False)
     download(p["nccl"]["patch"]["url"], nccl_patch, p["nccl"]["patch"]["sha256"], p["nccl"]["patch"]["bytes"])
+    tools = p["packages_tools"]
+    for wheel in tools["wheels"]:  # build-packages: tp4-literals' tokenizer (mounted, never installed)
+        download(wheel["url"], packages_wheel(layout, wheel), wheel["sha256"], wheel["bytes"])
     ref, config_digest = base_image_ref()
     run(["docker", "pull", "--platform", "linux/arm64", ref], timeout=1800)
+    run(["docker", "pull", "--platform", tools["image"]["platform"], tools["image"]["ref"]], timeout=3600)
     if DRY:
         return {}
+    tools_local = run(["docker", "image", "inspect", "--format", "{{.Id}}", tools["image"]["ref"]], timeout=30,
+                      capture=True).stdout.strip()
+    if tools_local != tools["image"]["id"]:
+        raise BootstrapError(f"the packages tools image {tools['image']['ref']} has local ID {tools_local}, "
+                             f"not {tools['image']['id']} (containerd image store? see the base image note)")
     local = run(["docker", "image", "inspect", "--format", "{{.Id}}", ref], timeout=30, capture=True).stdout.strip()
     if local != config_digest:
         raise BootstrapError(
@@ -291,7 +305,7 @@ def step_fetch(layout: Layout, args) -> dict:
     verified = toolchain.verify_downloads(d)
     cutlass = extract_cutlass(layout)
     receipt = {"schema": SCHEMA, "step": "fetch", "verified_downloads": verified, "base_image": ref,
-               "base_image_id": local, "cutlass_tree_files": cutlass,
+               "base_image_id": local, "packages_tools_image_id": tools_local, "cutlass_tree_files": cutlass,
                "archive_digest_matched": archive_ok,
                "nccl_patch_sha256": sha256_file(nccl_patch), "nccl_archive_sha256": sha256_file(nccl_tar)}
     write_json(layout.receipt("fetch"), receipt)

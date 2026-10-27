@@ -109,13 +109,26 @@ def reference() -> dict:
     return json.loads(REFERENCE.read_bytes())
 
 
+BOOTSTRAP_PINS = HERE / "bootstrap" / "pins.json"
+
+
+def tools_pins() -> dict:
+    """The packages tools image and wheels (bootstrap/pins.json `packages_tools`, fetched by bootstrap.py fetch)."""
+    return json.loads(BOOTSTRAP_PINS.read_bytes())["packages_tools"]
+
+
 # ---- what to build, where ------------------------------------------------------------------------------------
 def options(cluster: dict, overrides: Optional[dict] = None) -> dict:
     pk = dict(cluster.get("packages") or {}, **(overrides or {}))
+    tools = tools_pins()
+    downloads = "%s/toolchain/downloads/packages-tools" % cluster["paths_in"]["work_root"].rstrip("/")
     opts = {"dspark": pk.get("dspark", True), "head": pk.get("dspark_head_numerics", "fp8"),
-            "tools_image": pk.get("tools_image"), "literals_dir": pk.get("literals_dir"),
+            "tools_image": pk.get("tools_image", tools["image"]["ref"]), "literals_dir": pk.get("literals_dir"),
             "overlay": bool(pk.get("overlay", False)), "port": pk.get("port", 47820),
-            "memory": pk.get("container_memory", "48g")}
+            "memory": pk.get("container_memory", "48g"),
+            # tp4-literals' tokenizer: bootstrap.py fetch puts the pinned wheels here (WORK = work_root)
+            "wheels": [{"path": "%s/%s" % (downloads, w["file"]), "sha256": w["sha256"], "name": w["name"],
+                        "version": w["version"]} for w in tools["wheels"]]}
     if opts["overlay"]:
         opts["patch"] = cluster["overlay"]["patch"]
     return opts
@@ -297,6 +310,19 @@ dk() {  # dk IMAGE [docker args --] python args...
   docker run --rm --network none --user "$(id -u):$(id -g)" -e HOME=/tmp -e LANG=C -e PYTHONPATH=/src/src:/src \
     --memory="$MEM" "${DOCKER_MOUNTS[@]}" "${extra[@]}" -w /src --entrypoint python3 "$image" "$@"
 }
+# dkt OUT [docker args --] python args...: the tools image (numpy/torch phases) with the narrowest view:
+# the source tree, the checkpoint, the unpacked wheels and the shard receipt read-only, OUT writable.
+CKPT=%(checkpoint)s; PYDEPS="$PW/pydeps"
+dkt() {
+  local out=$1; shift; local extra=()
+  while [ $# -gt 0 ] && [ "$1" != -- ]; do extra+=("$1"); shift; done; [ "${1:-}" = -- ] && shift
+  local m=(-v "$SRC:/src:ro" -v "$CKPT:$CKPT:ro" -v "$out:$out")
+  [ ! -d "$PYDEPS" ] || m+=(-v "$PYDEPS:/pydeps:ro")
+  [ ! -f "$PW/shards.json" ] || m+=(-v "$PW/shards.json:$PW/shards.json:ro")
+  docker run --rm --pull=never --network none --user "$(id -u):$(id -g)" -e HOME=/tmp -e LANG=C \
+    -e PYTHONPATH=/pydeps:/src/src:/src -e PYTHONDONTWRITEBYTECODE=1 --memory="$MEM" "${m[@]}" "${extra[@]}" \
+    -w /src --entrypoint python3 "$TOOLS_IMAGE" "$@"
+}
 dropcache() {
   docker run --rm --privileged --network none --user 0:0 --entrypoint /bin/sh "$IMAGE" -c \
     'sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory' || say "drop caches failed (continuing)"
@@ -325,6 +351,7 @@ def _common(cluster: dict, lay: dict, opts: dict, key: str, src: str, action: st
     return PRELUDE % {
         "work": _q(lay["work"]), "src": _q(src), "image": _q(cluster["image"]),
         "tools_image": _q(opts["tools_image"] or cluster["image"]), "key": _q(key), "memory": _q(opts["memory"]),
+        "checkpoint": _q(lay["checkpoint"]),
         "action": _q(action), "rw_dirs": " ".join(_q(d) for d in rw_min) or "''",
         "ro_dirs": " ".join(_q(d) for d in ro_min) or "", "tools": TOOLS, "manifest_rel": MANIFEST_REL,
         "reference_rel": REFERENCE_REL, "bp": BP,
@@ -380,12 +407,23 @@ def plan(cluster: dict, opts: dict, *, tree: str = "HEAD", download: bool = Fals
                              % (_q(opts["literals_dir"]), opts["literals_dir"]))
             if opts["overlay"]:
                 lines.append("[ -f %s ] || die \"overlay patch %s missing\"" % (_q(opts["patch"]), opts["patch"]))
-            if opts["dspark"] and opts["head"] == "fp8":
-                lines.append("docker run --rm --network none --user \"$(id -u):$(id -g)\" --entrypoint python3 "
-                             "\"$TOOLS_IMAGE\" -c 'import numpy' "
-                             ">/dev/null 2>&1 || die \"the FP8 drafter head needs numpy in $TOOLS_IMAGE: set "
-                             "packages.tools_image (an image with python3 + numpy) or packages.dspark_head_numerics "
-                             "= bf16\"")
+            gen_literals = not opts["literals_dir"]
+            if gen_literals:
+                for w in opts["wheels"]:
+                    lines.append("[ \"$(sha256sum %s 2>/dev/null | cut -d' ' -f1)\" = %s ] || die \"%s %s missing or "
+                                 "differs at %s: run bootstrap.py fetch --work WORK_ROOT on this machine\""
+                                 % (_q(w["path"]), w["sha256"], w["name"], w["version"], w["path"]))
+            imports = (["numpy"] if opts["dspark"] and opts["head"] == "fp8" else []) + \
+                (["numpy", "sympy", "torch"] if gen_literals else [])
+            if imports:
+                mods = sorted(set(imports))
+                check = "import %s" % ", ".join(mods) + ("; assert torch.cuda.is_available(), 'no CUDA'"
+                                                          if gen_literals else "")
+                lines.append("docker run --rm --pull=never --network none %s--user \"$(id -u):$(id -g)\" --entrypoint "
+                             "python3 \"$TOOLS_IMAGE\" -c %s >/dev/null 2>&1 || die \"the tools image $TOOLS_IMAGE "
+                             "lacks %s%s (packages.tools_image)\"" % (
+                                 "--gpus all " if gen_literals else "", _q(check), "/".join(mods),
+                                 " or the GPU" if gen_literals else ""))
         for u in lay["units"]:
             if u["host"] == h:
                 lines.append("[ ! -e %s ] || [ -f \"$PW/state/stage-%s.done\" ] || [ -f \"$PW/state/stage-%s.started\" ] "
@@ -438,14 +476,15 @@ def plan(cluster: dict, opts: dict, *, tree: str = "HEAD", download: bool = Fals
               "\"$1\"/*.f32 \"$2.part\"/ && mv \"$2.part\" \"$2\"' _ %s \"$PW/literals\"\n" % _q(opts["literals_dir"]))
         lit_t = LITERALS / rates["copy"]
     else:
-        s += ("step literals \"$PW/literals\" dk \"$TOOLS_IMAGE\" --gpus all -- %s --phase tp4-literals --source %s "
-              "--literals \"$PW/literals\"\n" % (BP, _q(ckpt)))
+        # The pinned wheels (tokenizers) unpacked once, mounted read-only on the tools image's PYTHONPATH.
+        s += "step pydeps \"$PYDEPS\" tools unpack-wheels --out \"$PYDEPS\" %s\n" % " ".join(
+            "--wheel %s=%s" % (_q(w["path"]), w["sha256"]) for w in opts["wheels"])
+        s += ("make_literals() {\n  rm -rf \"$PW/literals.build\"; mkdir \"$PW/literals.build\"\n"
+              "  dkt \"$PW/literals.build\" --gpus all -- $BP --phase tp4-literals --source \"$CKPT\" "
+              "--literals \"$PW/literals.build/literals\"\n"
+              "  mv \"$PW/literals.build/literals\" \"$PW/literals\" && rmdir \"$PW/literals.build\"\n}\n"
+              "step literals \"$PW/literals\" make_literals\n")
         lit_t = rates["literals_s"]
-        if not opts["tools_image"]:
-            notes.append("tp4-literals needs torch (CUDA, for the pinned RoPE table), transformers and numpy, which the "
-                         "cluster image lacks: set packages.tools_image, or packages.literals_dir to a directory of the "
-                         "five pinned literal files (any provenance: every file is checked against its sha256 pin "
-                         "when the resident phase reads it)")
     # The literals are checked against their pins here as well (load_tp4_literals re-checks in tp4-resident).
     s += ("python3 - \"$PW/literals\" \"$REF\" <<'PY' || die \"literals differ from their pins\"\n"
           "import hashlib, json, sys\nfrom pathlib import Path\nd, ref = Path(sys.argv[1]), json.load(open(sys.argv[2]))\n"
@@ -488,9 +527,11 @@ def plan(cluster: dict, opts: dict, *, tree: str = "HEAD", download: bool = Fals
                         "--rank %d" % (_q(base), _q(final), _q(opts["patch"]), r))
         if opts["dspark"]:
             body += [
-                "dk \"$TOOLS_IMAGE\" -- $BP --phase tp4-dspark --rank %d --source %s --output %s --shard-receipt "
-                "\"$PW/shards.json\" --manifest \"$MAN\" --workers 4 --dspark-head-numerics %s" % (r, _q(ckpt), _q(final),
-                                                                                                   opts["head"]),
+                # FP8 head (H8): numpy, so the tools image, writing only this stage; BF16: the build image.
+                "%s -- $BP --phase tp4-dspark --rank %d --source %s --output %s --shard-receipt "
+                "\"$PW/shards.json\" --manifest \"$MAN\" --workers 4 --dspark-head-numerics %s" % (
+                    ("dkt %s" % _q(final)) if opts["head"] == "fp8" else "dk \"$IMAGE\"", r, _q(ckpt), _q(final),
+                    opts["head"]),
                 ("tools check-reference --reference \"$REF\" --rank %d --dspark %s/model/dspark >&2" % (r, _q(final)))
                 if opts["head"] == "fp8" else "true",
                 "dk \"$IMAGE\" -- $BP --phase tp4-dspark-adopt --rank %d --output %s --source %s --manifest \"$MAN\" "
@@ -650,9 +691,13 @@ def plan(cluster: dict, opts: dict, *, tree: str = "HEAD", download: bool = Fals
                                % cluster["stages"][0]["paths"]["target_stages"], s))
     for h in lay["hosts"]:
         mine = [u for u in lay["units"] if u["host"] == h]
-        if mine:
-            s = common("report", h) + "tools report %s\n" % " ".join("--unit %s=%s" % (u["id"], _q(u["dir"])) for u in mine)
-            actions.append(_action("report@" + h, h, 10, "digests of %s" % ", ".join(u["id"] for u in mine), s))
+        if mine or h == b:
+            args = " ".join("--unit %s=%s" % (u["id"], _q(u["dir"])) for u in mine)
+            if h == b:
+                args += " --literals \"$PW/literals\""
+            s = common("report", h) + "tools report %s\n" % args
+            actions.append(_action("report@" + h, h, 10, "digests of %s" % ", ".join(
+                [u["id"] for u in mine] + (["the literals"] if h == b else [])), s))
 
     return {"cluster": cluster["name"], "key": key, "tree": tree, "layout": lay, "options": opts, "actions": actions,
             "notes": notes, "disk": disk, "relay": relay, "ship": shipped, "checkpoint_bytes": ckpt_bytes, "rates": rates,
@@ -817,7 +862,8 @@ class Runner:
             actions = actions[ids.index(start_at):]
         if only:
             actions = [a for a in actions if any(a["id"].startswith(o) for o in only)]
-        reports = []
+        reports: List[dict] = []
+        literals: List[dict] = []
         waves: Dict[int, List[dict]] = {}
         for a in actions:
             waves.setdefault(a["wave"], []).append(a)
@@ -842,6 +888,9 @@ class Runner:
                             with self.lock:
                                 reports.append(dict(json.loads(line[7:]), host=a["host"]))
                             return
+                        if line.startswith("REPORT-LITERALS "):
+                            literals.append(json.loads(line[16:]))
+                            return
                         if '"blocks_done"' in line:  # derive-colsplit4 / tp4-dspark: one line per block
                             progress[0] += 1
                             if progress[0] % PROGRESS_EVERY:
@@ -863,8 +912,8 @@ class Runner:
                 t.join()
             if failed:
                 return 1
-        if reports:
-            report = digest_report(self.pl, reports)
+        if reports or literals:
+            report = digest_report(self.pl, reports, literals[0] if literals else None)
             path = self.log_path.with_name("packages-report.json")
             path.write_text(json.dumps(report, indent=1, sort_keys=True) + "\n")
             self.log(render_report(report))
@@ -873,9 +922,18 @@ class Runner:
         return 0
 
 
-def digest_report(pl: dict, rows: List[dict]) -> dict:
+def literal_checks(ref: dict, got: Optional[dict]) -> Dict[str, bool]:
+    """Each of the five literal files of the build against its pinned 4-Spark reference digest."""
+    files = (got or {}).get("files", {})
+    return {view: files.get(view, {}).get("sha256") == pin["sha256"] and files.get(view, {}).get("bytes") == pin["bytes"]
+            for view, pin in sorted(ref["literals"].items())}
+
+
+def digest_report(pl: dict, rows: List[dict], literals: Optional[dict] = None) -> dict:
     ref = reference()
     out, ok = [], True
+    lits = literal_checks(ref, literals) if literals is not None else {}
+    ok = all(lits.values())
     for row in sorted(rows, key=lambda x: x["unit"]):
         rank = row["tp_rank"]
         want = ref["ranks"][rank] if isinstance(rank, int) and 0 <= rank < RANKS else None
@@ -904,7 +962,9 @@ def digest_report(pl: dict, rows: List[dict]) -> dict:
                % stage_t, "MIRAGE_V41_DSPARK_BANK_BYTES=%s" % bank]
     return {"schema": "mirage.v41.tp4-packages-report.v1", "cluster": pl["cluster"], "key": pl["key"],
             "tree": pl["tree"], "units": out, "pass": ok, "serve_extra_rank_env": env,
-            "bound": lay_m(pl) == RANKS}
+            "bound": lay_m(pl) == RANKS, "literals": {"source": "packages.literals_dir" if pl["options"]["literals_dir"]
+                                                      else "tp4-literals in the tools image",
+                                                      "files": (literals or {}).get("files"), "checks": lits}}
 
 
 def lay_m(pl: dict) -> int:
@@ -916,6 +976,10 @@ def render_report(report: dict) -> str:
         report["cluster"], report["tree"][:12], "PASS" if report["pass"] else "DIFFERS",
         "" if report.get("bound", True) else " (payloads only: UNBOUND, the shared-host profile waits for A4; "
                                              "not deployable)")]
+    lit = report.get("literals") or {}
+    if lit.get("checks"):
+        lines.append("  literals (%s): %s" % (lit["source"], " ".join(
+            "%s=%s" % (k.split(".")[-1], "ok" if v else "DIFFERS") for k, v in lit["checks"].items())))
     for u in report["units"]:
         lines.append("  %-5s %-12s root %s act %s resident %s experts %s %s" % (
             u["unit"], u["host"], (u["model_index_sha256"] or "-")[:12], (u["activation_sha256"] or "-")[:12],

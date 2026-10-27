@@ -71,8 +71,7 @@
   "containers": []
  },
  "packages": {
-  "_comment": "build-packages (PACKAGES.md). The literals of the 2026-10-21 central build on spark-bc70 (every file is checked against its pin). The live paths above (stage_dir, target_stages) name the deployed overlay stages, which build-packages refuses to touch: build a new generation from a copy of this file with a new name and stage_dir. The production H8 drafter head needs numpy, which the cluster image lacks: add packages.tools_image or set dspark_head_numerics to bf16.",
-  "literals_dir": "/home/null/tp4-pkg/literals"
+  "_comment": "build-packages (PACKAGES.md) with its defaults: literals generated from the checkpoint and the H8 drafter head, both in the pinned tools image (bootstrap/pins.json packages_tools). The live paths above (stage_dir, target_stages) name the deployed overlay stages, which build-packages refuses to touch: build a new generation from a copy of this file with a new name and stage_dir. Optional override for a window without the GPU literals step: \"literals_dir\": \"/home/null/tp4-pkg/literals\" (the 2026-10-21 literals; checked against their pins)."
  },
  "overlay": {
   "_comment": "The pinned drowzeys 1017 patch wo_b_l10_35_1017.safetensors, already applied in the stages above (README: 1017 abliteration overlay).",

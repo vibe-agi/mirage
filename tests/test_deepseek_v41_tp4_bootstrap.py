@@ -172,3 +172,21 @@ def test_distribute_rejects_bad_destinations(tmp_path):
 
     with pytest.raises(b.BootstrapError, match="bad destination"):
         b.step_distribute(layout, A())
+
+
+def test_fetch_gets_the_packages_tools_wheel_and_image(tmp_path):
+    tools = b.pins()["packages_tools"]
+    assert tools["image"]["ref"].startswith("nvcr.io/nvidia/pytorch:25.09-py3@sha256:f3b4a33f")
+    assert tools["image"]["id"].startswith("sha256:8cd4d4cf")
+    (wheel,) = tools["wheels"]
+    assert (wheel["name"], wheel["version"]) == ("tokenizers", "0.23.3") and wheel["url"].endswith("/" + wheel["file"])
+    assert "aarch64" in wheel["file"] and "abi3" in wheel["file"] and len(wheel["sha256"]) == 64
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out):
+            assert b.main(["fetch", "--work", str(tmp_path / "w"), "--dry-run"]) == 0
+    finally:
+        b.DRY = False
+    text = out.getvalue()
+    assert str(tmp_path / "w/toolchain/downloads/packages-tools" / wheel["file"]) in text
+    assert "docker pull --platform linux/arm64 " + tools["image"]["ref"] in text

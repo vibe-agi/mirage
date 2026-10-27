@@ -243,16 +243,35 @@ def test_overlay_is_opt_in_and_builds_from_a_base_stage():
     assert "step stage-r1 '/home/null/packages/q2-m4/base/rank1|/home/null/mirage-stages/q2-m4/rank1'" in s
 
 
-def test_literal_and_tools_image_requirements_are_stated():
+def test_literals_and_the_h8_head_run_in_the_pinned_tools_image_by_default():
+    tools = mp.tools_pins()
     pl = plan_of(variant(4))
-    assert any("packages.tools_image" in n and "literals_dir" in n for n in pl["notes"])
+    opts = pl["options"]
+    assert opts["tools_image"] == tools["image"]["ref"] and opts["head"] == "fp8" and not opts["literals_dir"]
+    assert opts["wheels"] == [{"path": "/home/null/toolchain/downloads/packages-tools/" + tools["wheels"][0]["file"],
+                               "sha256": tools["wheels"][0]["sha256"], "name": "tokenizers", "version": "0.23.3"}]
+    assert not any("tp4-literals needs" in n for n in pl["notes"])
+    acts = {a["id"]: a["script"] for a in pl["actions"]}
+    s = acts["plan@spark-bc70"]
+    assert "step pydeps \"$PYDEPS\" tools unpack-wheels --out \"$PYDEPS\" --wheel " in s
+    assert "dkt \"$PW/literals.build\" --gpus all -- $BP --phase tp4-literals" in s and "cp -p" not in s
+    assert "dkt /home/null/mirage-stages/q2-m4/rank1 -- $BP --phase tp4-dspark --rank 1" in acts["stage-r1@spark-bc70"]
+    assert "--dspark-head-numerics fp8" in acts["stage-r1@spark-bc70"]
+    # the tools image sees the tree, the checkpoint, the wheels and the receipt read-only, only OUT writable
+    assert ('local m=(-v "$SRC:/src:ro" -v "$CKPT:$CKPT:ro" -v "$out:$out")' in s and '"$PYDEPS:/pydeps:ro"' in s
+            and '"$PW/shards.json:$PW/shards.json:ro"' in s and "--pull=never --network none" in s)
+    pre = acts["preflight@spark-bc70"]
+    assert tools["wheels"][0]["sha256"] in pre and "bootstrap.py fetch" in pre
+    assert "--gpus all" in pre and "import numpy, sympy, torch" in pre and "cuda.is_available" in pre
+    # BF16 head: the build image; literals_dir: a verified copy, no GPU, no wheel
     doc = variant(4)
-    doc["packages"] = {"literals_dir": "/srv/literals", "tools_image": "mirage-tools:1", "dspark": False}
-    pl = plan_of(doc)
-    assert not pl["notes"] or all("tp4-literals needs" not in n for n in pl["notes"])
-    s = next(a for a in pl["actions"] if a["id"] == "plan@spark-bc70")["script"]
-    assert "cp -p" in s and "tp4-literals" not in s
-    assert all(not u["dspark"] for u in pl["layout"]["units"])
+    doc["packages"] = {"literals_dir": "/srv/literals", "dspark_head_numerics": "bf16"}
+    acts = {a["id"]: a["script"] for a in plan_of(doc)["actions"]}
+    assert "cp -p" in acts["plan@spark-bc70"] and "tp4-literals" not in acts["plan@spark-bc70"]
+    assert "dk \"$IMAGE\" -- $BP --phase tp4-dspark" in acts["stage-r0@spark-bc70"]
+    assert "--gpus all" not in acts["preflight@spark-bc70"] and "unpack-wheels" not in acts["plan@spark-bc70"]
+    doc["packages"] = {"literals_dir": "/srv/literals", "dspark": False}
+    assert all(not u["dspark"] for u in plan_of(doc)["layout"]["units"])
 
 
 def test_every_host_script_parses():
@@ -272,7 +291,7 @@ def test_scripts_run_models_only_in_docker_and_never_link():
     assert "ln " not in text and "cp -al" not in text and "cp -l" not in text
     for line in text.splitlines():
         if "$BP --phase" in line or "-m runtime.experiments" in line or "-m mirage.adapters" in line:
-            assert line.strip().startswith(("dk ", "step ", "RESUMABLE=1 step ", "co=$(dk ", "if [")) or " dk " in line, line
+            assert line.strip().startswith(("dk ", "dkt ", "step ", "RESUMABLE=1 step ", "co=$(dk ", "if [")) or " dk " in line, line
     assert text.count("--network none") >= 2
 
 
@@ -546,14 +565,99 @@ def test_step_without_an_output_path(tmp_path):
     assert r.returncode == 0 and "dl: done (kept)" in r.stderr, r.stderr
 
 
-def test_ours_names_the_literals_and_is_refused_as_a_build_target():
+def test_ours_takes_the_defaults_and_is_refused_as_a_build_target():
     cluster = mc.validate(ours())
-    assert cluster["packages"]["literals_dir"] == "/home/null/tp4-pkg/literals"
+    assert "literals_dir" not in cluster["packages"]  # generated from the checkpoint by default
     pl = mp.plan(cluster, mp.options(cluster), tree="t" * 40)
     pre = next(a for a in pl["actions"] if a["id"] == "preflight@spark-bc70")["script"]
     # the live overlay stage is a target path here: the preflight refuses unless this build made it
     assert "/home/null/tp4-overlay-1017-20261022/rank2 ] ||" in pre and "was not built by this build" in pre
-    assert "import numpy" in pre
+    assert "import numpy, sympy, torch" in pre
+
+
+def test_unpack_wheels_checks_the_pin_and_stays_inside(tmp_path):
+    import zipfile
+    wheel = tmp_path / "demo-1.0-py3-none-any.whl"
+    with zipfile.ZipFile(wheel, "w") as z:
+        z.writestr("demo/__init__.py", "VALUE = 7\n")
+    sha = hashlib.sha256(wheel.read_bytes()).hexdigest()
+    with pytest.raises(ht.ToolError, match="pinned"):
+        ht.unpack_wheels(tmp_path / "bad", [(wheel, "0" * 64)])
+    assert ht.unpack_wheels(tmp_path / "deps", [(wheel, sha)]) == [wheel.name]
+    assert (tmp_path / "deps/demo/__init__.py").read_text() == "VALUE = 7\n"
+    with pytest.raises(ht.ToolError, match="exists"):
+        ht.unpack_wheels(tmp_path / "deps", [(wheel, sha)])
+    evil = tmp_path / "evil.whl"
+    with zipfile.ZipFile(evil, "w") as z:
+        z.writestr("../escape.py", "")
+    with pytest.raises(ht.ToolError, match="unsafe"):
+        ht.unpack_wheels(tmp_path / "e", [(evil, hashlib.sha256(evil.read_bytes()).hexdigest())])
+
+
+def test_report_compares_the_literals_with_the_pins(tmp_path):
+    ref = mp.reference()
+    d = tmp_path / "literals"
+    d.mkdir()
+    files = {}
+    for view, pin in ref["literals"].items():
+        if pin["bytes"] < 1 << 20:  # the four Engram tables are committed fixtures with the pinned bytes
+            data = (ROOT / "tests/fixtures/deepseek_v41_engram_hash" / pin["file"]).read_bytes()
+        else:
+            data = b"\0" * 16  # the RoPE table stands in with other bytes
+        (d / pin["file"]).write_bytes(data)
+        files[view] = {"file": pin["file"]}
+    (d / "literals.json").write_text(json.dumps({"files": files, "rope_device": "cuda"}))
+    got = ht.literal_digests(d)
+    pl = plan_of(variant(4), overrides={"dspark": False})
+    report = mp.digest_report(pl, [], got)
+    checks = dict(report["literals"]["checks"])
+    assert checks.pop("resident.rope.compressed") is False and all(checks.values()) and not report["pass"]
+    assert "compressed=DIFFERS" in mp.render_report(report) and "token_map=ok" in mp.render_report(report)
+
+
+def test_official_token_map_needs_tokenizers_not_transformers(tmp_path):
+    """OfficialTokenizerView gives the official build_compressed_token_map what it reads (no transformers)."""
+    tokenizers = pytest.importorskip("tokenizers")
+    from runtime.experiments.deepseek_v41.full_target_build.build_package import OfficialTokenizerView
+    from tokenizers import Tokenizer, models, decoders, pre_tokenizers
+    tok = Tokenizer(models.BPE(vocab={"a": 0, "b": 1, "ab": 2}, merges=[("a", "b")]))
+    tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tok.decoder = decoders.ByteLevel()
+    tok.add_special_tokens(["<|end|>"])
+    path = tmp_path / "tokenizer.json"
+    tok.save(str(path))
+    view = OfficialTokenizerView(path)
+    assert len(view) == 4 and view.backend_tokenizer.id_to_token(3) == "<|end|>"
+    assert view.backend_tokenizer.decode([3], skip_special_tokens=False) == "<|end|>"
+    # The real checkpoint (opt-in: MIRAGE_V41_1017_SOURCE with tokenizer.json + inference/engram.py):
+    # the official function over this view reproduces the pinned token map byte for byte.
+    source = os.environ.get("MIRAGE_V41_1017_SOURCE")
+    if not source:
+        return
+    import importlib.util
+    import struct
+    import types
+    stubs = {}
+    for name in ("torch", "numpy", "sympy"):  # module-level imports of engram.py the token map never uses
+        if name not in sys.modules:
+            stubs[name] = sys.modules[name] = types.ModuleType(name)
+    if "torch" in stubs:
+        stubs["torch"].nn = types.SimpleNamespace(Module=object)
+        stubs["torch"].inference_mode = lambda *a, **k: (lambda f: f)
+        stubs["torch"].Tensor = object
+    if "sympy" in stubs:
+        stubs["sympy"].isprime = None
+    try:
+        spec = importlib.util.spec_from_file_location("official_engram_test", Path(source) / "inference/engram.py")
+        engram = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(engram)
+        lookup, size = engram.build_compressed_token_map(OfficialTokenizerView(Path(source) / "tokenizer.json"))
+    finally:
+        for name in stubs:
+            del sys.modules[name]
+    payload = struct.pack("<%di" % len(lookup), *lookup)
+    assert (len(lookup), size) == (129_280, 99_092)
+    assert payload == (ROOT / "tests/fixtures/deepseek_v41_engram_hash/token_map.i32").read_bytes()
 
 
 def test_executor_streams_lines_and_thins_block_progress(tmp_path, monkeypatch):
