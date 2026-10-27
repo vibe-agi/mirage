@@ -63,3 +63,6 @@ reports/**/sanitized/
 autoresearch/results.tsv
 autoresearch/knowledge.md
 run.log
+
+# local scratch (agent notes, experiment logs); never committed
+.superpowers/
