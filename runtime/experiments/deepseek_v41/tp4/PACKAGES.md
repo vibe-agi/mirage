@@ -16,8 +16,9 @@ It ships the committed tree (`git archive` of HEAD; uncommitted changes are not 
 (uploaded once from the operator's machine, to the build machine; the other hosts fetch it over the ring),
 runs every model phase in the cluster's `image` with `--network none`, and leaves
 `build-packages.log` and `packages-report.json` in `--log-dir` (default: the current directory).
-Options: `--only PREFIX` / `--from ACTION` (run part of the plan), `--no-dspark`, `--rate K=V`
-(estimate rates), `--tree TREE-ISH`.
+Options: `--only PREFIX` / `--from ACTION` (run part of the plan), `--rebuild STEP` (redo a step
+and everything downstream; "Resume and safety"), `--no-dspark`, `--rate K=V` (estimate rates),
+`--tree TREE-ISH`.
 
 **Run it in a window.** Every host refuses to build or bind while a Mirage rank container runs on
 it (a build pushes a live rank below its Rule H floor), and the build reads the whole checkpoint.
@@ -87,13 +88,49 @@ TARGET_STAGES/rank0 … --serve RELEASE_DIR/serve`), then `tp4.sh CONF preflight
 
 ### Resume and safety
 
-Each step records `PACKAGE_WORK/state/<step>.done` (the plan key: tree, options, topology, manifest).
-Rerunning skips done steps. A step that was interrupted removes the partial output it created
-(the `.started` marker names it) and runs again; `derive-colsplit4` and the ring fetch resume in place.
-An output that exists without a marker was not made by this build and is never touched: the step
-refuses. Nothing is hard-linked or overwritten (bindings record inode, size, mtime and ctime; a link
-or rename after binding stales them), so binding is the last write to every stage. Large I/O is
-followed by a page-cache drop through the image.
+Each step records `PACKAGE_WORK/state/<step>.done` holding that step's own key. Rerunning skips a
+done step whose key is unchanged, so a new commit that leaves a step's inputs alone (docs, tests,
+the operator's CLI, code the step does not run) keeps it done: no new generation name needed. A
+step key hashes only:
+
+* its **definition**: the step line and the function it calls, as rendered (paths, flags and the
+  options that reach the command: head numerics, `--resident-states`, the co-tenant charge, the
+  layer range, the wheel digests, `literals_dir`, the overlay patch path);
+* the **images** it runs in (`image` for `dk`, `packages.tools_image` for `dkt`), the manifest pin,
+  the overlay patch's `sha256` (steps that apply it), and the `dk`/`dkt` runners;
+* its **code**: the git blob ids of the files its definition runs (`$BP`, `tools` = host_tools.py,
+  `-m MODULE`, `$SRC/...` paths, `$MAN`/`$REF`), their Python import closure in the shipped tree
+  (every `import` statement, lazy ones in functions included, plus package `__init__.py`s), and the
+  data files those modules read by their own path (`DATA_READS` in mirage_packages.py; a module of
+  a closure that names `__file__` must be listed there, which the tests check; `*.md` under a data
+  directory is not code). The closure is computed, not hand-listed, so a new import cannot drift
+  out of the key; it over-approximates (a lazily imported module counts even if the step never
+  calls it). Example: `nvfp4/colsplit.py` reaches build_package.py through `nvfp4/prepare.py`'s
+  lazy `.stage` imports, so a build_package.py edit also redoes `checkpoint-shards` and `experts`;
+  `checkpoint-small`, `build-plan` and `pydeps` stay done;
+* the **keys of the steps whose outputs it reads** (experts -> stage -> ship manifest -> ring
+  fetches -> adopt/bind -> paged pools), so a redone step's dependents are redone too.
+
+The tree hash, the cluster name and unrelated options are not in any step key. The dry run prints
+where the code digests came from (the shipped tree, or the working tree when git is unavailable).
+
+A done step whose key changed refuses, as before: keep or remove the output it names and its
+marker, or rerun with `--rebuild STEP` (a name prefix, repeatable): before anything else runs
+(whatever `--only` / `--from` say), each host drops the markers of those steps and of every step
+downstream of them, and removes the outputs those markers prove this build made (the relayed copy
+and the delivered stages, Expert packs and drafter Plans for a ring fetch); then the plan redoes
+them. Resume after a failure without `--rebuild`, or those steps are dropped again. A paged host's
+`paged-HOST` is rebuilt only with all of that host's binds (tp4-bind rewrites the documents
+apply-host pages; its snapshot is their only pre-paged copy). A step without a marker is never
+touched. Markers written before per-step keys hold the old plan key: such a build refuses once
+(rebuild it with `--rebuild`, or under a new name).
+
+A step that was interrupted removes the partial output it created (the `.started` marker names it)
+and runs again; `derive-colsplit4` and the ring fetch resume in place. An output that exists
+without a marker was not made by this build and is never touched: the step refuses. Nothing is
+hard-linked or overwritten (bindings record inode, size, mtime and ctime; a link or rename after
+binding stales them; ringcopy accepts an equal file and refuses a differing one), so binding is the
+last write to every stage. Large I/O is followed by a page-cache drop through the image.
 
 ## Cluster file keys (`mirage.cluster.v1`)
 
