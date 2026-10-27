@@ -866,7 +866,7 @@ def plan(cluster: dict, opts: dict, *, tree: str = "HEAD", download: bool = Fals
     for parent in lay["parents"]:
         r = parent["rank"]
         base, final = parent["base"], parent["dir"]
-        body = ["set -e",
+        body = ["set -e"] + (["mkdir -p %s" % _q(os.path.dirname(base))] if base != final else []) + [
                 "dk \"$IMAGE\" -- $BP --phase tp4-prepare --build-plan \"$PW/tp4-build-plan.json\" --rank %d --source %s "
                 "--output %s" % (r, _q(ckpt), _q(base)),
                 "dk \"$IMAGE\" -- $BP --phase tp4-resident --build-plan \"$PW/tp4-build-plan.json\" --rank %d --source %s "

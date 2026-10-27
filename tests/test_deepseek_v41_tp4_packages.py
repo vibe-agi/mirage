@@ -266,6 +266,11 @@ def test_overlay_is_opt_in_and_builds_from_a_base_stage():
     s = next(a for a in pl["actions"] if a["id"] == "stage-r1@spark-bc70")["script"]
     assert "--stage /home/null/packages/q2-m4/base/rank1 --output /home/null/mirage-stages/q2-m4/rank1" in s
     assert "step stage-r1 '/home/null/packages/q2-m4/base/rank1|/home/null/mirage-stages/q2-m4/rank1'" in s
+    # the base stage's parent is created first: tp4-prepare refuses an output whose parent is missing (seen on
+    # the Sparks 2026-10-27: "stage must be an explicit ordinary directory")
+    assert s.index("mkdir -p /home/null/packages/q2-m4/base") < s.index("--phase tp4-prepare")
+    plain = next(a for a in plan_of(variant(4))["actions"] if a["id"] == "stage-r1@spark-bc70")["script"]
+    assert "/base" not in plain
 
 
 def test_literals_and_the_h8_head_run_in_the_pinned_tools_image_by_default():
