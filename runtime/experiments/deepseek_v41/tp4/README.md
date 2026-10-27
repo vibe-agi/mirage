@@ -74,6 +74,19 @@ the ring with the patched 2.30.7 (`tp4-ring.env`).
    checkpoint on each rank's host, rank 0's Engram table shards on spark-2a59,
    and the tokenizer (`c90dfa01...`) of the official checkpoint on spark-2a59.
 
+## Deployment topologies (status 2026-10-27)
+
+| Machines | Status | Notes |
+| --- | --- | --- |
+| 4 Sparks (TP4) | **tested, production** | harness 66.57 tok/s, code prompt 75.3, every gate PASS (`docs/reports/2026-10-27-tp4-release.md`) |
+| 1, 2, 3 Sparks | not supported today | the serve admits only world 2 or 4, and world 2 is the old pair path whose packages were removed on 2026-10-26; the routed experts (≈ 289 GB MXFP4) need a paged expert pool below 3 hosts |
+| 8 (or 4·P) Sparks | not supported today | planned as P pipeline stages of TP4 groups: same output bits, more memory and concurrency, not more single-stream speed |
+| 6 Sparks as one TP group | impossible for this model | a tensor-parallel world must divide the 8 `wo_a` output groups: TP worlds are 1, 2, 4 or 8 |
+
+Every machine count is to produce exactly the TP4 output bits (user decision 2026-10-27: four virtual ranks
+hosted on fewer machines, or TP4 groups in pipeline stages). Plan and status: `docs/plans/2026-10-27-tp-world-n.md`
+on branch `tpn/world-n`. Rows move to "tested" only with an `ops/gate.sh` run on real hosts.
+
 ## Production operations (since 2026-10-27)
 
 What runs: the serve built from this tree on spark-bc70 (`/home/null/tp4-agents/main`, synced and
