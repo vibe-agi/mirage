@@ -28,6 +28,9 @@ the ring with the patched 2.30.7 (`tp4-ring.env`).
 - `tp4-ring.env` - NCCL ring environment template; `prepare` fills in the conf's three cluster lines
   (`NCCL_IB_HCA`, `NCCL_SOCKET_IFNAME`, `NCCL_IB_SUBNET_PREFIX_LEN`) and copies it into the release.
 - `tp4_target.py` - writes the `mirage.v41.tp-group-target` from the four rank stages and the serve binary.
+- `mirage_packages.py` + `PACKAGES.md` + `packages/` - `mirage_cluster.py build-packages CLUSTER.json`: the official
+  checkpoint (committed manifest) -> every rank stage of the topology on its host, verified, bound, and checked
+  against the 4-Spark reference payload digests.
 
 ## What the serve checks at world 4 (before NCCL, at activation, at readiness)
 

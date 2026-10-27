@@ -70,6 +70,10 @@
   "frontend": "/home/null/mirage-tp4/tp4-20261022-v1/frontend.py",
   "containers": []
  },
+ "packages": {
+  "_comment": "build-packages (PACKAGES.md). The literals of the 2026-10-21 central build on spark-bc70 (every file is checked against its pin). The live paths above (stage_dir, target_stages) name the deployed overlay stages, which build-packages refuses to touch: build a new generation from a copy of this file with a new name and stage_dir. The production H8 drafter head needs numpy, which the cluster image lacks: add packages.tools_image or set dspark_head_numerics to bf16.",
+  "literals_dir": "/home/null/tp4-pkg/literals"
+ },
  "overlay": {
   "_comment": "The pinned drowzeys 1017 patch wo_b_l10_35_1017.safetensors, already applied in the stages above (README: 1017 abliteration overlay).",
   "sha256": "88324ceaa2c0754a2bdb4ef6bb388a088438e352358343e6c2c882009cdde864"

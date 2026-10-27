@@ -16,6 +16,9 @@ renders from that file.
                                                      rank 0's unit and /healthz
   mirage_cluster.py persist CLUSTER.json --out DIR   the rank-0 autostart script + systemd user unit
                     [--install [--apply [--replace]]]  print (or run) the install commands
+  mirage_cluster.py build-packages CLUSTER.json      the official checkpoint -> every rank stage of the
+                    [--dry-run] [--commands] ...      topology on its hosts, verified and bound
+                                                     (mirage_packages.py; PACKAGES.md)
 
 Python >= 3.9, standard library only (pyproject: no dependencies), hence JSON rather than TOML.
 """
@@ -48,7 +51,7 @@ IMAGE_RE = re.compile(r"^\S+$")
 
 PATH_KEYS = ("checkpoint", "work_root", "release_dir", "stage_dir", "snapshot_dir", "build_tree", "gpu_lock",
              "gates_dir", "persist_dir", "target_stages", "target_work_dir", "nccl_lib_dir",
-             "frontend_runtime_dir", "tokenizer")
+             "frontend_runtime_dir", "tokenizer", "package_work")
 # Defaults under work_root ({generation} is the stage's generation; {rank} only in stage_dir).
 PATH_DEFAULTS = {
     "release_dir": "{work_root}/release/{generation}",
@@ -63,7 +66,10 @@ PATH_DEFAULTS = {
     "nccl_lib_dir": "{work_root}/nccl/lib",
     "frontend_runtime_dir": "{work_root}/frontend-runtime",
     "tokenizer": "{checkpoint}/tokenizer.json",
+    "package_work": "{work_root}/packages",
 }
+PACKAGE_KEYS = ("dspark", "dspark_head_numerics", "tools_image", "literals_dir", "overlay", "port",
+                "container_memory")
 SERVE_INT_KEYS = ("resident_states", "cursor_quantum", "cursor_duty_percent", "prefill_contended_quantum", "queue_s")
 SERVE_CONF = {"resident_states": "RESIDENT_STATES", "cursor_quantum": "CURSOR_QUANTUM",
               "cursor_duty_percent": "CURSOR_DUTY_PERCENT", "prefill_scheduling": "PREFILL_SCHEDULING",
@@ -169,7 +175,7 @@ def validate(raw: Any) -> dict:
     if p.items:
         raise ClusterError("\n".join(p.items))
     p.unknown("cluster", doc, ("schema", "name", "ssh_user", "image", "machines", "network", "paths", "nccl",
-                               "frontend", "build", "serve", "previous", "overlay", "requirements"))
+                               "frontend", "build", "serve", "previous", "overlay", "requirements", "packages"))
     if doc.get("schema") != SCHEMA:
         p.add("schema", "must be %r, got %r" % (SCHEMA, doc.get("schema")))
     name = _str(p, "name", doc.get("name"), NAME_RE)
@@ -323,6 +329,25 @@ def validate(raw: Any) -> dict:
             p.add("overlay.patch", "must be an absolute host path")
         _str(p, "overlay.sha256", overlay.get("sha256"), SHA_RE)
 
+    pk = _obj(p, "packages", doc.get("packages"), required=False)
+    p.unknown("packages", pk, PACKAGE_KEYS)
+    for key in ("dspark", "overlay"):
+        if key in pk and not isinstance(pk[key], bool):
+            p.add("packages." + key, "must be true or false")
+    if pk.get("dspark_head_numerics", "fp8") not in ("bf16", "fp8"):
+        p.add("packages.dspark_head_numerics", "must be 'fp8' (H8, production) or 'bf16' (M12)")
+    if "tools_image" in pk:
+        _str(p, "packages.tools_image", pk["tools_image"], IMAGE_RE)
+    if "literals_dir" in pk and not (isinstance(pk["literals_dir"], str) and pk["literals_dir"].startswith("/")):
+        p.add("packages.literals_dir", "must be an absolute path on the build machine")
+    if "port" in pk:
+        _int(p, "packages.port", pk["port"], 1024, 65000)
+    if "container_memory" in pk and not (isinstance(pk["container_memory"], str) and
+                                         re.match(r"^[0-9]+[kmg]$", pk["container_memory"])):
+        p.add("packages.container_memory", "must be a docker --memory value such as '48g'")
+    if pk.get("overlay") and not (isinstance(overlay, dict) and overlay.get("patch")):
+        p.add("packages.overlay", "needs overlay.patch (the patch file on the build machine)")
+
     req = _obj(p, "requirements", doc.get("requirements"), required=False)
     p.unknown("requirements", req, ("min_mem_total_bytes", "min_disk_free_bytes"))
     for key in req:
@@ -336,7 +361,7 @@ def validate(raw: Any) -> dict:
         "nccl_ib_subnet_prefix_len": prefixes.pop() if prefixes else 24, "relays": relays,
         "serve_copy_explicit": net.get("serve_copy"), "paths_in": paths_in, "nccl_lib_sha256": nccl_sha,
         "listen": listen, "api_key_file": api_key, "build_machine": build_machine, "serve": serve,
-        "previous": prev, "overlay": overlay, "requirements": req,
+        "previous": prev, "overlay": overlay, "requirements": req, "packages": pk,
     }
     # Derivations that can fail on a well-formed file (missing link, bad template, bad copy plan).
     cluster["stages"] = [_stage(cluster, s) for s in range(topo[1])]
@@ -366,7 +391,7 @@ def stage_paths(cluster: dict, stage: int) -> Dict[str, Any]:
             "checkpoint": pin["checkpoint"]}
     out: Dict[str, Any] = {"work_root": base["work_root"], "checkpoint": base["checkpoint"]}
     for key in ("release_dir", "stage_dir", "snapshot_dir", "build_tree", "gpu_lock", "gates_dir", "persist_dir",
-                "target_stages", "target_work_dir", "nccl_lib_dir", "frontend_runtime_dir"):
+                "target_stages", "target_work_dir", "nccl_lib_dir", "frontend_runtime_dir", "package_work"):
         allow = ("rank",) if key == "stage_dir" else ()
         out[key] = _expand(pin.get(key, PATH_DEFAULTS[key]), base, "paths." + key, allow)
     out["tokenizer"] = _expand(pin.get("tokenizer", PATH_DEFAULTS["tokenizer"]),
@@ -795,6 +820,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     r = sub.add_parser("render"); r.add_argument("cluster"); r.add_argument("--out", required=True)
     sub.add_parser("check").add_argument("cluster")
     sub.add_parser("status").add_argument("cluster")
+    sub.add_parser("build-packages", help="checkpoint -> rank stages on their hosts (mirage_packages.py --help)",
+                   add_help=False)
     re_ = sub.add_parser("ring-env", help="tp4-ring.env TEMPLATE with a conf's cluster lines (used by tp4.sh)")
     re_.add_argument("template")
     for key in RING_ENV_KEYS:
@@ -803,6 +830,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ps.add_argument("--install", action="store_true", help="print the install commands")
     ps.add_argument("--apply", action="store_true", help="with --install: run them (refuses to overwrite)")
     ps.add_argument("--replace", action="store_true", help="with --apply: overwrite differing installed files")
+    if argv is None:
+        argv = sys.argv[1:]
+    if argv and argv[0] == "build-packages":  # its own options (mirage_packages.py)
+        import mirage_packages  # noqa: E402  (a sibling module; it loads the cluster file itself)
+        return mirage_packages.main(argv[1:])
     a = ap.parse_args(argv)
     try:
         if a.cmd == "topology":
