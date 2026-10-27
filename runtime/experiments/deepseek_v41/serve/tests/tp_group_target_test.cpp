@@ -216,6 +216,9 @@ void build_rank(Group& group, std::uint32_t rank, const Edit& edit = {}) {
       for (const auto& t : budget["terms"])
         if (t["name"] == tp4::dspark_reserve_term) reserve = t["bytes"].get<std::uint64_t>();
       ring = budget["stream_slots"].get<std::uint64_t>();
+    } else {
+      for (const auto& t : budget["terms"])  // A3: a co-located paged rank may reserve 0
+        if (t["name"] == tp4::dspark_reserve_term) reserve = t["bytes"].get<std::uint64_t>();
     }
     profile["totals"] = {{"mem_available_floor_bytes", tp4::mem_available_floor_bytes},
                          {"headroom_bytes", rule["headroom_bytes"]},
@@ -290,6 +293,20 @@ Edit paged(std::uint64_t slots, std::uint64_t prewarm, const Edit& then = {}) {
     activation["io"]["queue_depth"] = slots + 384;
     profile["slot_count"] = slots;
     profile["full_expert_residency"] = false;
+    if (then) then(rank, plan, index, budget, activation, profile, control);
+  };
+}
+
+// A3: a rank process co-located with others on one host (virtual ranks):
+// the co-tenants' footprint on the external baseline, `banks` resident banks
+// and the DSpark reserve `reserve` (the pin or 0 on a paged rank).
+Edit co_located(std::uint64_t co_tenant, std::uint64_t banks, std::uint64_t reserve, const Edit& then = {}) {
+  return [=](std::uint32_t rank, J& plan, J& index, J& budget, J& activation, J& profile, J& control) {
+    budget["external_baseline_bytes"] = budget["external_baseline_bytes"].get<std::uint64_t>() + co_tenant;
+    for (auto& t : budget["terms"])
+      if (t["name"] == tp4::dspark_reserve_term) t["bytes"] = reserve;
+    profile["resident_states"] = banks;
+    profile["derivation_inputs"]["dspark_reserve_bytes"] = reserve;
     if (then) then(rank, plan, index, budget, activation, profile, control);
   };
 }
@@ -562,6 +579,36 @@ int main() {
   rejects_rank(root, 2, paged(383, 0), "A4 paged pool below one layer");
   rejects_rank(root, 2, paged(7680, 0, [](auto, J&, J&, J& b, J&, J&, J&) { b["maximum_slots"] = 15360 + 385; }),
                "A4 paged maximum_slots beyond the whole pool");
+  // A3: four co-located paged rank processes (one bank, no drafter reserve,
+  // each charged its co-tenants) admit; the levers stay refused on full ranks.
+  {
+    auto group = make_group(root);
+    for (std::uint32_t rank = 0; rank < 4; ++rank) build_rank(group, rank, paged(1162, 1162, co_located(40'000'000'000, 1, 0)));
+    const auto target = serve::read_tp_group_target(group.target_path());
+    for (std::uint32_t rank = 0; rank < 4; ++rank) {
+      bool ok = false;
+      try {
+        const auto budget = serve::admit_tp_group_rank(group.activation(rank), target, rank, mem_total);
+        ok = !budget.full_expert_residency && budget.expert_slots == 1162 && budget.resident_states == 1 &&
+             budget.external_baseline_bytes ==
+                 tp4::external_baseline_bytes[rank] + tp4::additional_host_reserve_bytes + 40'000'000'000;
+      } catch (const std::exception& error) {
+        std::cerr << "  rejected: " << error.what() << '\n';
+      }
+      check(ok, "A3 co-located paged rank " + std::to_string(rank) + " admits (1 bank, co-tenant charge, reserve 0)");
+    }
+    build_rank(group, 2, paged(1162, 0, co_located(40'000'000'000, 2, tp4::dspark_reserve_bytes)));
+    check(admits(group, 2), "A3 co-located paged rank with 2 banks and the drafter pin");
+  }
+  rejects_rank(root, 1, co_located(1, 3, tp4::dspark_reserve_bytes), "A3 co-tenant charge on a full rank");
+  rejects_rank(root, 1, co_located(0, 1, tp4::dspark_reserve_bytes), "A3 one bank on a full rank");
+  rejects_rank(root, 1, co_located(0, 3, 0), "A3 no drafter reserve on a full rank");
+  rejects_rank(root, 2, paged(1162, 0, co_located(0, 0, 0)), "A3 paged rank with no bank");
+  rejects_rank(root, 2, paged(1162, 0, co_located(0, 4, 0)), "A3 paged rank with four banks");
+  rejects_rank(root, 2, paged(1162, 0, co_located(0, 1, 12345)), "A3 paged rank with another reserve");
+  rejects_rank(root, 2, paged(1162, 0, co_located(0, 1, 0, [](auto, J&, J&, J&, J&, J& f, J&) {
+                 f["derivation_inputs"]["dspark_reserve_bytes"] = tp4::dspark_reserve_bytes; })),
+               "A3 paged reserve recorded inconsistently");
   fs::remove_all(root);
   if (failures) {
     std::cerr << failures << " TP group target check(s) failed\n";

@@ -254,20 +254,32 @@ def admit_tp4_rank_stage(stage: Path, target: dict, rank: int, host_mem_total: i
              (budget["maximum_slots"] == EXPERT_BLOCKS + STREAM_SLOTS if full else
               slots + STREAM_SLOTS <= budget["maximum_slots"] <= EXPERT_BLOCKS + STREAM_SLOTS) and
              budget["os_floor_bytes"] == OS_FLOOR_BYTES and
-             budget["external_baseline_bytes"] == EXTERNAL_BASELINE_BYTES[rank] + ADDITIONAL_HOST_RESERVE_BYTES,
+             # A3: a paged rank charges the other rank processes of its host (co-tenants).
+             (budget["external_baseline_bytes"] == EXTERNAL_BASELINE_BYTES[rank] + ADDITIONAL_HOST_RESERVE_BYTES
+              if full else
+              budget["external_baseline_bytes"] >= EXTERNAL_BASELINE_BYTES[rank] + ADDITIONAL_HOST_RESERVE_BYTES),
              "memory budget geometry/reserves differ")
     collectives = _term(budget, "cuda_context_collectives")
     _require(collectives is not None and collectives["steady_state"] is True and
              collectives["bytes"] >= R4_STAGING_BYTES, "budget must declare cuda_context_collectives")
     bank = _term(budget, "runtime_state_bank")
+    banks = profile["resident_states"] if not full else RESIDENT_STATES  # A3: a paged rank holds 1..3
+    _require(type(banks) is int and 1 <= banks <= RESIDENT_STATES, "stage resident banks must be 1..3")
     _require(bank is not None and bank["steady_state"] is True and bank["bytes"] > 0 and
-             profile["side_slots"] == 0 and profile["resident_states"] == RESIDENT_STATES,
-             f"TP4 serves {RESIDENT_STATES} resident banks (runtime_state_bank, resident_states, side_slots=0)")
+             profile["side_slots"] == 0 and profile["resident_states"] == banks,
+             f"TP4 serves {banks} resident banks (runtime_state_bank, resident_states, side_slots=0)")
     reserve = _term(budget, DSPARK_RESERVE_TERM)
-    _require(reserve is not None and reserve["steady_state"] is True and
-             reserve["bytes"] == DSPARK_RESERVE_BYTES ==
-             profile["derivation_inputs"]["dspark_reserve_bytes"] == profile["totals"]["dspark_reserve_bytes"],
-             f"TP4 budget must reserve {DSPARK_RESERVE_BYTES} B for the DSpark drafter ({DSPARK_RESERVE_TERM})")
+    if full:
+        _require(reserve is not None and reserve["steady_state"] is True and
+                 reserve["bytes"] == DSPARK_RESERVE_BYTES ==
+                 profile["derivation_inputs"]["dspark_reserve_bytes"] == profile["totals"]["dspark_reserve_bytes"],
+                 f"TP4 budget must reserve {DSPARK_RESERVE_BYTES} B for the DSpark drafter ({DSPARK_RESERVE_TERM})")
+    else:  # a paged rank refuses DSpark (A4): the pin or 0 (A3), recorded consistently
+        _require(reserve is not None and reserve["steady_state"] is True and
+                 reserve["bytes"] in (0, DSPARK_RESERVE_BYTES) and
+                 reserve["bytes"] == profile["derivation_inputs"]["dspark_reserve_bytes"] ==
+                 profile["totals"]["dspark_reserve_bytes"],
+                 f"paged TP4 rank DSpark reserve differs (the pin {DSPARK_RESERVE_BYTES} or 0)")
     engram = _term(budget, "engram_row_cache")
     _require(engram is not None and engram["bytes"] == (ENGRAM_ROW_CACHE_BYTES if rank == 0 else 0),
              "Engram row cache term differs (rank 0 only)")
@@ -306,4 +318,4 @@ def admit_tp4_rank_stage(stage: Path, target: dict, rank: int, host_mem_total: i
         _require((stage / name).is_file(), "stage is missing " + name)
     return dict(rule, rank=rank, collectives_bytes=collectives["bytes"],
                 mem_available_floor_bytes=MEM_AVAILABLE_FLOOR_BYTES, full_expert_residency=full,
-                prewarm_blocks=prewarm)
+                prewarm_blocks=prewarm, resident_states=banks)

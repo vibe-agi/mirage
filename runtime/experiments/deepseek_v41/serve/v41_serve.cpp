@@ -24,6 +24,11 @@
 //       NCCL_RUNTIME_CONNECT=0, NCCL_MAX_NCHANNELS=16; see run_cluster), PORT =
 //       the NCCL bootstrap, PORT + 1 = the session control link; rank 1 listens
 //       and rank 0 retries its connects, so the ranks may start in either order.
+//       MIRAGE_V41_COLLECTIVE=socket (every rank; world 4, a P = 1 TP group
+//       target): no NCCL; the same collectives and bits over these links
+//       (tp2_serving/socket_collective.hpp; PORT + 2 = its data link), so
+//       several rank processes may share one GPU (module A3, virtual ranks;
+//       same-host links use loopback pairs such as 127.0.0.1 / 127.0.0.2).
 //   --loopback RANK1_ACTIVATION
 //       both ranks in this process on one GPU (rank 0: ACTIVATION); host-
 //       emulated collectives with NCCL's two-rank arithmetic. Development only.
@@ -90,6 +95,7 @@
 #include "session_replica.hpp"
 #include "sha256.hpp"
 #include "spmd_collective.hpp"
+#include "socket_collective.hpp"
 #include "tp2_link.hpp"
 #include "tp_world.hpp"
 #include "v41_session_state.hpp"
@@ -134,6 +140,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <unistd.h>
 #include <vector>
 
@@ -3962,10 +3969,30 @@ TpStageLane tp_stage_lane(const Arguments& args, const prefill::TpGroupTarget& t
   return lane;
 }
 
+// Module A3: MIRAGE_V41_COLLECTIVE=socket runs the group's collectives over
+// TCP without NCCL (tp2_serving/socket_collective.hpp, same hooks and bits),
+// so several TP4 rank processes may share one GPU (1 or 2 Sparks). Admitted
+// for a P = 1 TP4 group target only; RDMA gather (an NCCL-path feature) and
+// graph-captured Window gathers are refused. Unset or "nccl": today's path.
+tp2::CollectiveTransport cluster_transport(std::uint32_t world, bool pipelined) {
+  const auto transport = tp2::collective_transport_from_environment();
+  if (transport == tp2::CollectiveTransport::nccl) return transport;
+  require(world == tp4::world, "MIRAGE_V41_COLLECTIVE=socket runs a TP4 group (MIRAGE_V41_TP_WORLD=4)");
+  require(!pipelined, "MIRAGE_V41_COLLECTIVE=socket is not admitted on a pipeline stage (module A3 runs P = 1)");
+  const char* rdma = std::getenv("MIRAGE_V41_RDMA_GATHER");
+  require(rdma == nullptr || *rdma == '\0' || std::string_view(rdma) == "0",
+          "MIRAGE_V41_COLLECTIVE=socket refuses MIRAGE_V41_RDMA_GATHER (set it to 0)");
+  const char* graphs = std::getenv("MIRAGE_V41_WINDOW_GRAPH");
+  require(graphs == nullptr || (std::string_view(graphs) != "all" && std::string_view(graphs) != "1"),
+          "MIRAGE_V41_COLLECTIVE=socket refuses MIRAGE_V41_WINDOW_GRAPH=all (its gathers cannot be captured)");
+  return transport;
+}
+
 int run_cluster(const Arguments& args) {
   const auto world = configured_world();
   const auto rank = configured_rank(world);
   auto endpoints=args.cluster;
+  auto transport = tp2::CollectiveTransport::nccl;
   std::optional<TargetManifestV1> bootstrap_target;
   std::optional<prefill::TpGroupTarget> group_target;
   std::optional<prefill::TpGroupRankBudget> group_budget;
@@ -3990,7 +4017,12 @@ int run_cluster(const Arguments& args) {
               << " headroom=" << b.headroom_bytes << " ceiling=" << b.cuda_uma_ceiling_bytes
               << " collectives=" << b.collectives_bytes << " (R4 staging " << tp4::r4_staging_bytes << ")"
               << std::endl;
-    require_tp4_nccl();
+    transport = cluster_transport(world, group_target->pipelined());
+    if (transport == tp2::CollectiveTransport::nccl)
+      require_tp4_nccl();
+    else
+      std::cerr << "V4.1 TP4 rank " << rank << " collective transport: socket (MIRAGE_V41_COLLECTIVE=socket; "
+                << "no NCCL communicator)" << std::endl;
     // A4: a paged Expert pool's fail-closed environment (before NCCL).
     if (!b.full_expert_residency) {
       const auto refused = prefill::paged_experts::refusal(std::getenv("MIRAGE_V41_SPAN_WINDOWS"),
@@ -4030,6 +4062,12 @@ int run_cluster(const Arguments& args) {
     }
   }
   require(world == tp4::world || args.stage_links.empty(), "--stage-link needs a TP4 group pipeline stage");
+  if (world != tp4::world) static_cast<void>(cluster_transport(world, false));
+  if (transport == tp2::CollectiveTransport::socket)
+    for (auto& endpoint : endpoints) {
+      endpoint.connection = tp2::collective_mode_connection(endpoint.connection, "socket");
+      std::cerr << "V4.1 TP4 socket-collective wire_connection=" << hex_digest(endpoint.connection) << std::endl;
+    }
   // Rank 0: one link per follower; a follower: its link to rank 0.
   const auto links=tp2::star_links(std::move(endpoints),world,rank);
   // Official references and the service share one NCCL protocol. Every NCCL
@@ -4050,57 +4088,16 @@ int run_cluster(const Arguments& args) {
             << " activation_deadline_s=" << tp2::activation_timeout().count() << std::endl;
   const auto before_collectives = tp2::mem_available_bytes();
   auto context = std::make_shared<Context>();
-  using Collective = tp2::SpmdCollective<wire::PeerConnection>;
   std::cerr << (rank != 0 ? "V4.1 TP rank " + std::to_string(rank) + " waiting for rank 0"
                           : "V4.1 TP rank 0 connecting to " + std::to_string(world - 1) + " follower(s)")
             << std::endl;
   tp2::FailStop fail_stop("V4.1 TP2 rank " + std::to_string(rank), std::cerr);
-  // NCCL first: both ranks then activate concurrently (and any later prewarm
-  // runs after the communicator exists, design 3.2). Rank 1 listens; rank 0
-  // retries until it is there (within the activation deadline), so the ranks
-  // may start in either order.
-  // MIRAGE_V41_SHARED_SPLIT=1 (both ranks): a second communicator for the
-  // shared Expert's side-stream column-half gathers (same bits, half the
-  // shared weight reads per rank).
   const char* shared_split_text = std::getenv("MIRAGE_V41_SHARED_SPLIT");
   const bool shared_split = shared_split_text != nullptr && std::string_view(shared_split_text) == "1";
-  // MIRAGE_V41_RDMA_GATHER=1 (every rank): the decode-size all-gathers of the
-  // R4 reductions and all_gather_fp32 move over one-hop RoCE RDMA writes
-  // (tp2_serving/rdma_gather.hpp) under the unchanged fold; larger payloads
-  // and every other collective stay on NCCL. The rings (registered host
-  // memory) are allocated here, before activation measures MemAvailable.
-  std::unique_ptr<tp2::RdmaGather> rdma_gather;
-  if (const auto rdma_config = tp2::rdma_gather_config_from_env(rank, world)) {
-#ifdef MIRAGE_HAVE_RDMA_GATHER
-    rdma_gather = tp2::create_rdma_gather(*rdma_config);
-#else
-    throw std::runtime_error("MIRAGE_V41_RDMA_GATHER=1 needs a serve built with MIRAGE_BUILD_RDMA_GATHER=ON");
-#endif
-  }
-  // World 4: R4 staging (world x 8 MiB device memory) is allocated here,
-  // before activation measures MemAvailable (Rule H).
-  Collective collective(links, rank, world, shared_split, &tp2::cuda_reduction_device(),
-                        tp2::spmd_bootstrap_limits, tp2::ConnectRetry::until_deadline, std::move(rdma_gather));
-  if (collective.rdma_gather() != nullptr)
-    std::cerr << "V4.1 TP rank " << rank << " " << collective.rdma_gather()->describe() << std::endl;
-  if (group_budget) {
-    // Rule H: the CUDA context, every NCCL connection (NCCL_RUNTIME_CONNECT=0)
-    // and the R4 staging are now allocated; together they must fit the
-    // declared cuda_context_collectives term.
-    static_assert(tp4::r4_chunk_bytes == tp2::spmd_reduce_chunk_bytes);
-    const auto after = tp2::mem_available_bytes();
-    const auto used = before_collectives > after ? before_collectives - after : 0;
-    std::cerr << "V4.1 TP4 rank " << rank << " Rule H collectives: measured=" << used
-              << " staging=" << collective.staging_bytes() << " rdma_pinned=" << collective.rdma_bytes()
-              << " declared=" << group_budget->collectives_bytes
-              << " mem_available_gib=" << after / double(tp4::gib) << std::endl;
-    require(collective.staging_bytes() == tp4::r4_staging_bytes && used <= group_budget->collectives_bytes,
-            "Rule H: CUDA context + NCCL + R4 staging (" + std::to_string(used) +
-                " B) exceed the declared cuda_context_collectives term (" +
-                std::to_string(group_budget->collectives_bytes) + " B)");
-  }
-  std::cerr << "V4.1 TP2 rank " << rank << " NCCL communicator ready shared_split="
-            << shared_split << " world=" << collective.world() << std::endl;
+  // Everything after the collective exists, identical for both transports
+  // (the body keeps its historical indentation).
+  const auto serve = [&](auto& collective) -> int {
+  using Collective = std::remove_reference_t<decltype(collective)>;
   // Until finish(): the peer's death (also during activation) or an NCCL
   // asynchronous error ends this rank too.
   collective.watch([&fail_stop](const std::string& why) { fail_stop.fail(why); });
@@ -4176,6 +4173,79 @@ int run_cluster(const Arguments& args) {
   runtime->shutdown();
   // The prefill gate's proof is its result (0 = PASS) on both ranks.
   return (args.prefill_gate || args.joint_gate) && proof != 0 ? 1 : 0;
+  };
+  if (transport == tp2::CollectiveTransport::socket) {
+    // A3: allocate (R4 staging as the NCCL path, pinned host staging) and
+    // measure the Rule H collectives term BEFORE any connect, so a sibling
+    // rank process on this host that starts after this line is outside the
+    // window (the launch recipe starts the processes one after another on
+    // this log line); then form the group over TCP.
+    static_assert(tp2::socket_chunk_bytes == tp2::spmd_reduce_chunk_bytes);
+    tp2::SocketCollective<wire::PeerConnection> collective(links, rank, world, &tp2::cuda_reduction_device(),
+                                                           tp2::ConnectRetry::until_deadline);
+    if (group_budget) {
+      const auto after = tp2::mem_available_bytes();
+      const auto used = before_collectives > after ? before_collectives - after : 0;
+      std::cerr << "V4.1 TP4 rank " << rank << " Rule H collectives: measured=" << used
+                << " staging=" << collective.staging_bytes() << " socket_pinned=" << collective.pinned_bytes()
+                << " declared=" << group_budget->collectives_bytes
+                << " mem_available_gib=" << after / double(tp4::gib) << std::endl;
+      require(collective.staging_bytes() == tp4::r4_staging_bytes && used <= group_budget->collectives_bytes,
+              "Rule H: CUDA context + socket collective staging (" + std::to_string(used) +
+                  " B) exceed the declared cuda_context_collectives term (" +
+                  std::to_string(group_budget->collectives_bytes) + " B)");
+    }
+    collective.connect();
+    std::cerr << "V4.1 TP2 rank " << rank << " socket collective ready shared_split=" << shared_split
+              << " world=" << collective.world() << std::endl;
+    return serve(collective);
+  }
+  // NCCL first: both ranks then activate concurrently (and any later prewarm
+  // runs after the communicator exists, design 3.2). Rank 1 listens; rank 0
+  // retries until it is there (within the activation deadline), so the ranks
+  // may start in either order.
+  // MIRAGE_V41_SHARED_SPLIT=1 (both ranks): a second communicator for the
+  // shared Expert's side-stream column-half gathers (same bits, half the
+  // shared weight reads per rank).
+  // MIRAGE_V41_RDMA_GATHER=1 (every rank): the decode-size all-gathers of the
+  // R4 reductions and all_gather_fp32 move over one-hop RoCE RDMA writes
+  // (tp2_serving/rdma_gather.hpp) under the unchanged fold; larger payloads
+  // and every other collective stay on NCCL. The rings (registered host
+  // memory) are allocated here, before activation measures MemAvailable.
+  std::unique_ptr<tp2::RdmaGather> rdma_gather;
+  if (const auto rdma_config = tp2::rdma_gather_config_from_env(rank, world)) {
+#ifdef MIRAGE_HAVE_RDMA_GATHER
+    rdma_gather = tp2::create_rdma_gather(*rdma_config);
+#else
+    throw std::runtime_error("MIRAGE_V41_RDMA_GATHER=1 needs a serve built with MIRAGE_BUILD_RDMA_GATHER=ON");
+#endif
+  }
+  // World 4: R4 staging (world x 8 MiB device memory) is allocated here,
+  // before activation measures MemAvailable (Rule H).
+  using Collective = tp2::SpmdCollective<wire::PeerConnection>;
+  Collective collective(links, rank, world, shared_split, &tp2::cuda_reduction_device(),
+                        tp2::spmd_bootstrap_limits, tp2::ConnectRetry::until_deadline, std::move(rdma_gather));
+  if (collective.rdma_gather() != nullptr)
+    std::cerr << "V4.1 TP rank " << rank << " " << collective.rdma_gather()->describe() << std::endl;
+  if (group_budget) {
+    // Rule H: the CUDA context, every NCCL connection (NCCL_RUNTIME_CONNECT=0)
+    // and the R4 staging are now allocated; together they must fit the
+    // declared cuda_context_collectives term.
+    static_assert(tp4::r4_chunk_bytes == tp2::spmd_reduce_chunk_bytes);
+    const auto after = tp2::mem_available_bytes();
+    const auto used = before_collectives > after ? before_collectives - after : 0;
+    std::cerr << "V4.1 TP4 rank " << rank << " Rule H collectives: measured=" << used
+              << " staging=" << collective.staging_bytes() << " rdma_pinned=" << collective.rdma_bytes()
+              << " declared=" << group_budget->collectives_bytes
+              << " mem_available_gib=" << after / double(tp4::gib) << std::endl;
+    require(collective.staging_bytes() == tp4::r4_staging_bytes && used <= group_budget->collectives_bytes,
+            "Rule H: CUDA context + NCCL + R4 staging (" + std::to_string(used) +
+                " B) exceed the declared cuda_context_collectives term (" +
+                std::to_string(group_budget->collectives_bytes) + " B)");
+  }
+  std::cerr << "V4.1 TP2 rank " << rank << " NCCL communicator ready shared_split="
+            << shared_split << " world=" << collective.world() << std::endl;
+  return serve(collective);
 }
 
 // Pipeline connections bind public operator freshness, retained target, actual

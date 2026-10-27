@@ -23,6 +23,15 @@ read from the rank's expert pack on demand. The serve then runs the host-routed
 decode path (the same colsplit4 arithmetic over an LRU/LFU cache) instead of the
 device-routed Windows (docs/plans/2026-10-27-a4-paged-experts.md). The default
 (``"full"``) derives exactly the profile it derived before A4.
+
+Virtual ranks (module A3): on 1 or 2 Sparks a host runs k = 4 / m paged rank
+processes on its one GPU. Each process charges the others' footprint
+(``tp4_rank_footprint_bytes``) as ``co_tenant_bytes`` on its external baseline,
+exactly as A1's stage profiles do, so the OS floor and the host reserve count once
+per host, and may hold fewer resident 1M banks (``resident_states`` 1..3).
+``derive_tp4_co_located_paged_profiles`` solves the pool size of the k ranks of one
+host from Rule H. Both levers belong to the paged pool only; their defaults derive
+the A4 profile byte for byte.
 No file is read and no payload identity is admitted.
 """
 from __future__ import annotations
@@ -97,7 +106,8 @@ def derive_tp4_rank_profile(*, plan: dict, tp_rank: int, model_index_sha256: str
                             resident_pack_bytes: int, mem_total_bytes: int | None = None,
                             dspark_reserve_bytes: int = TP4_DSPARK_RESERVE_BYTES,
                             resident_device_copy: bool = True, expert_residency: str = "full",
-                            expert_slots: int | None = None, prewarm_blocks: int | None = None) -> dict:
+                            expert_slots: int | None = None, prewarm_blocks: int | None = None,
+                            co_tenant_bytes: int = 0, resident_states: int | None = None) -> dict:
     """One rank's ledger and activation; deterministic in its inputs.
 
     ``mem_total_bytes`` defaults to TP4_MEM_TOTAL_BYTES, a pin below every host's
@@ -108,6 +118,10 @@ def derive_tp4_rank_profile(*, plan: dict, tp_rank: int, model_index_sha256: str
     MINIMUM_SLOTS..15,359) caps the cache through the budget's ``maximum_slots``; Rule H
     may give fewer; the result must be below 15,360 (a pool that holds every block is
     the full profile). ``prewarm_blocks`` (default: every slot) are read at start.
+
+    A3 (paged only): ``co_tenant_bytes`` is what the other rank processes on this host
+    hold (the sum of their ``tp4_rank_footprint_bytes``), charged as external baseline;
+    ``resident_states`` (1..3, default None: RESIDENT_STATES) is the number of resident 1M banks.
     """
     if mem_total_bytes is None:
         mem_total_bytes = TP4_MEM_TOTAL_BYTES
@@ -117,6 +131,13 @@ def derive_tp4_rank_profile(*, plan: dict, tp_rank: int, model_index_sha256: str
              "expert_slots and prewarm_blocks belong to the paged Expert pool")
     _require(expert_slots is None or (type(expert_slots) is int and MINIMUM_SLOTS <= expert_slots < EXPERT_BLOCKS),
              f"expert_slots must be an integer in [{MINIMUM_SLOTS}, {EXPERT_BLOCKS})")
+    if resident_states is None:
+        resident_states = RESIDENT_STATES
+    _require(type(co_tenant_bytes) is int and 0 <= co_tenant_bytes < 1 << 50, "co-tenant bytes differ")
+    _require(type(resident_states) is int and 1 <= resident_states <= RESIDENT_STATES,
+             f"resident states must be 1..{RESIDENT_STATES}")
+    _require(paged or (co_tenant_bytes == 0 and resident_states == RESIDENT_STATES),
+             "co_tenant_bytes and resident_states belong to the paged Expert pool (A3 virtual ranks)")
     admitted = validate_model_plan(plan)
     _require(type(tp_rank) is int and 0 <= tp_rank < 4 and plan["identity"]["graph_variant"] ==
              deepseek_v41_rank_graph_variant(tp_rank, attention_profile="flash_1017_v1", tp_world=4),
@@ -132,13 +153,13 @@ def derive_tp4_rank_profile(*, plan: dict, tp_rank: int, model_index_sha256: str
         plan, tp_rank=tp_rank, model_index_sha256=model_index_sha256, plan_sha256=plan_sha256,
         resident_pack_bytes=resident_pack_bytes, expert_block_count=EXPERT_BLOCKS,
         slot_bytes=colsplit.TP4_EXPERTS.slot_bytes, resident_device_copy=resident_device_copy,
-        side_slots=0, side_positions=SIDE_POSITIONS, resident_states=RESIDENT_STATES,
+        side_slots=0, side_positions=SIDE_POSITIONS, resident_states=resident_states,
         layer_blocks=TP4_LAYER_BLOCKS, stream_slots=STREAM_SLOTS,
         dspark_reserve_bytes=dspark_reserve_bytes)
     _require(budget["minimum_slots"] == MINIMUM_SLOTS, "Rule H floor differs from one layer")
     # Physical Arena slots: the whole cache (or the paged cap) plus the one-layer stream ring.
     budget["maximum_slots"] = (expert_slots if expert_slots is not None else EXPERT_BLOCKS) + STREAM_SLOTS
-    budget["external_baseline_bytes"] += ADDITIONAL_HOST_RESERVE_BYTES
+    budget["external_baseline_bytes"] += ADDITIONAL_HOST_RESERVE_BYTES + co_tenant_bytes
     rule = derive_rule_h(budget, mem_total_bytes=mem_total_bytes)
     slots = rule["expert_slots"]
     if paged:
@@ -168,7 +189,7 @@ def derive_tp4_rank_profile(*, plan: dict, tp_rank: int, model_index_sha256: str
     terms = {term["name"]: term["bytes"] for term in rule["terms"]}
     totals = {
         "mem_total_bytes": mem_total_bytes, "mem_available_floor_bytes": rule["os_floor_bytes"] + ADDITIONAL_HOST_RESERVE_BYTES,
-        "external_baseline_bytes": rule["external_baseline_bytes"] - ADDITIONAL_HOST_RESERVE_BYTES,
+        "external_baseline_bytes": rule["external_baseline_bytes"] - ADDITIONAL_HOST_RESERVE_BYTES - co_tenant_bytes,
         "additional_host_reserve_bytes": ADDITIONAL_HOST_RESERVE_BYTES,
         "resident_bytes": terms.get("resident_device_image", terms.get("resident_mapped", 0)),
         "session_state_bytes": (terms["runtime_state_bank"] + terms["runtime_state_bank_alignment"] +
@@ -182,7 +203,7 @@ def derive_tp4_rank_profile(*, plan: dict, tp_rank: int, model_index_sha256: str
         "schema_version": 1, "kind": PROFILE_KIND, "tp_world": 4, "tp_rank": tp_rank,
         "host": TP4_HOSTS[tp_rank], "attention_profile": "flash_1017_v1",
         "kernel_layout_sha256": colsplit.colsplit4_mxfp4_kernel_layout()["layout_sha256"],
-        "positions": POSITIONS, "resident_states": RESIDENT_STATES, "side_slots": 0,
+        "positions": POSITIONS, "resident_states": resident_states, "side_slots": 0,
         "expert_block_count": EXPERT_BLOCKS, "slot_bytes": colsplit.TP4_EXPERTS.slot_bytes,
         "slot_count": slots, "stream_slots": STREAM_SLOTS, "full_expert_residency": not paged,
         "memory_budget": budget, "memory_budget_sha256": _digest(budget), "rule_h": rule,
@@ -196,8 +217,72 @@ def derive_tp4_rank_profile(*, plan: dict, tp_rank: int, model_index_sha256: str
     if paged:  # recorded only for the paged pool: the full profile keeps its pre-A4 bytes
         result["derivation_inputs"].update(expert_residency=expert_residency, expert_slots=expert_slots,
                                            prewarm_blocks=prewarm_blocks)
+        # A3, recorded only when used: an A4 paged profile keeps its bytes.
+        if co_tenant_bytes:
+            result["derivation_inputs"]["co_tenant_bytes"] = co_tenant_bytes
+            totals["co_tenant_bytes"] = co_tenant_bytes
+        if resident_states != RESIDENT_STATES:
+            result["derivation_inputs"]["resident_states"] = resident_states
     result["profile_sha256"] = _digest(result)
     return result
+
+
+def tp4_rank_footprint_bytes(profile: dict) -> int:
+    """What one rank process holds on its host beyond the OS floor: its Rule H fixed
+    steady state, its Expert Arena and its external baseline (without the host reserve
+    and without any co-tenant term); A1's ``tp4_stage_footprint_bytes`` for a rank.
+    A co-located rank process charges this as co-tenant."""
+    rule = profile["rule_h"]
+    return rule["fixed_steady_state_bytes"] + rule["expert_arena_bytes"] + profile["totals"]["external_baseline_bytes"]
+
+
+# A3: Rule H headroom left on a host shared by k paged rank processes (one budget for
+# the whole host; every process reports the same value).
+CO_LOCATED_HEADROOM_BYTES = 2 * 1024**3
+
+
+def co_located_paged_slots(ranks: list[dict], *, resident_states: int = 1,
+                           headroom_bytes: int = CO_LOCATED_HEADROOM_BYTES) -> int:
+    """The paged pool size s (blocks per rank, equal on every rank) of the k = len(ranks)
+    rank processes of one host: the largest s with k * s * slot_bytes <= MemTotal - floor -
+    host reserve - sum(fixed + external) - headroom. ``ranks``: the
+    ``derive_tp4_rank_profile`` inputs of those ranks (without residency arguments)."""
+    _require(type(ranks) is list and 2 <= len(ranks) <= 4 and
+             len({item["tp_rank"] for item in ranks}) == len(ranks), "co-located ranks differ (2..4 distinct ranks)")
+    _require(type(headroom_bytes) is int and headroom_bytes >= 0, "co-located headroom differs")
+    probes = [derive_tp4_rank_profile(**item, expert_residency="paged", expert_slots=MINIMUM_SLOTS,
+                                      resident_states=resident_states) for item in ranks]
+    mem_total = {p["totals"]["mem_total_bytes"] for p in probes}
+    _require(len(mem_total) == 1, "co-located ranks name different MemTotal")
+    fixed = sum(p["rule_h"]["fixed_steady_state_bytes"] + p["totals"]["external_baseline_bytes"] for p in probes)
+    host = mem_total.pop() - probes[0]["rule_h"]["os_floor_bytes"] - ADDITIONAL_HOST_RESERVE_BYTES - fixed
+    slots = min(EXPERT_BLOCKS - 1, (host - headroom_bytes) // (len(ranks) * colsplit.TP4_EXPERTS.slot_bytes))
+    _require(slots >= MINIMUM_SLOTS, f"{len(ranks)} rank processes do not fit one host: {slots} Expert slots each "
+             f"(the floor is {MINIMUM_SLOTS}); hold fewer resident banks")
+    return int(slots)
+
+
+def derive_tp4_co_located_paged_profiles(ranks: list[dict], *, resident_states: int = 1,
+                                         headroom_bytes: int = CO_LOCATED_HEADROOM_BYTES,
+                                         prewarm_blocks: int | None = None) -> list[dict]:
+    """The paged profiles of the k rank processes of one host (A3): every rank holds
+    ``co_located_paged_slots`` blocks and is charged the other ranks' footprints as
+    co-tenant, so each rank's own Rule H gives exactly that pool size."""
+    slots = co_located_paged_slots(ranks, resident_states=resident_states, headroom_bytes=headroom_bytes)
+    alone = [derive_tp4_rank_profile(**item, expert_residency="paged", expert_slots=slots,
+                                     resident_states=resident_states, prewarm_blocks=prewarm_blocks)
+             for item in ranks]
+    footprints = [tp4_rank_footprint_bytes(p) for p in alone]
+    profiles = []
+    for index, item in enumerate(ranks):
+        co_tenant = sum(footprints) - footprints[index]
+        profile = derive_tp4_rank_profile(**item, expert_residency="paged", expert_slots=slots,
+                                          resident_states=resident_states, prewarm_blocks=prewarm_blocks,
+                                          co_tenant_bytes=co_tenant)
+        _require(profile["slot_count"] == slots,
+                 f"rank {item['tp_rank']} Rule H gives {profile['slot_count']} slots beside its co-tenants, not {slots}")
+        profiles.append(profile)
+    return profiles
 
 
 def validate_tp4_rank_profile(profile: dict) -> dict:

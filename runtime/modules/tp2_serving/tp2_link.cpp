@@ -110,6 +110,16 @@ wire::Digest star_connection(const wire::Digest& base, std::uint32_t world, std:
   return hash.finish();
 }
 
+wire::Digest collective_mode_connection(const wire::Digest& base, std::string_view mode) {
+  require(!mode.empty(), "TP collective mode differs");
+  mirage::detail::Sha256 hash;
+  constexpr std::string_view domain{"mirage.tp.collective-mode.v1"};
+  hash.update(reinterpret_cast<const std::byte*>(domain.data()), domain.size());
+  hash.update(base.data(), base.size());
+  hash.update(reinterpret_cast<const std::byte*>(mode.data()), mode.size());
+  return hash.finish();
+}
+
 std::vector<EndpointConfig> star_links(std::vector<EndpointConfig> endpoints, std::uint32_t world,
                                        std::uint32_t rank) {
   require(world >= 2 && rank < world, "TP star world/rank differs");

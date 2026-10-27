@@ -21,6 +21,7 @@
 #include <mutex>
 #include <span>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 namespace mirage::tp2_serving {
@@ -62,6 +63,12 @@ struct EndpointConfig final {
 // SHA-256("mirage.tp.star.v1" || base || world (u32 BE) || follower (u32 BE)).
 [[nodiscard]] wire::Digest star_connection(const wire::Digest& base, std::uint32_t world,
                                            std::uint32_t follower);
+// SHA-256("mirage.tp.collective-mode.v1" || base || mode): the identity of a
+// link whose collectives run over another transport than NCCL (module A3:
+// mode "socket" for the group, "socket-data" for a socket collective's data
+// connection), so a group whose ranks disagree on the transport fails at
+// connect. The NCCL path keeps `base` (no call).
+[[nodiscard]] wire::Digest collective_mode_connection(const wire::Digest& base, std::string_view mode);
 
 // Absolute deadline for the ranks' activation handshake (peer connect, NCCL
 // identity exchange, readiness): MIRAGE_TP2_ACTIVATION_DEADLINE_S seconds

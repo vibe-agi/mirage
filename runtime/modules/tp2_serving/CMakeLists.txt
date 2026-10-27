@@ -4,7 +4,8 @@
 # header-only template over the model's state store), the single-GPU
 # loopback collective and the fail-stop of a serving process (fail_stop.hpp).
 # The NCCL collective (spmd_collective.hpp) is header-only; only targets built
-# with NCCL include it.
+# with NCCL include it. The NCCL-free socket collective (socket_collective.hpp,
+# module A3: several rank processes on one GPU) is header-only too.
 find_package(Threads REQUIRED)
 add_library(mirage_tp2_serving STATIC tp2_link.cpp)
 target_compile_features(mirage_tp2_serving PUBLIC cxx_std_20)
@@ -123,4 +124,14 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_compile_options(mirage_tp2_n_rank_test PRIVATE -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
   add_test(NAME mirage_tp2_n_rank_test COMMAND mirage_tp2_n_rank_test)
   set_tests_properties(mirage_tp2_n_rank_test PROPERTIES TIMEOUT 60)
+
+  # Module A3: the NCCL-free socket collective (socket_collective.hpp) at
+  # world 4 over localhost TCP (loopback ends 127.0.0.1 <-> 127.0.0.2..4):
+  # R4 bit-equal to the r4_fold reference, exact gathers and broadcasts,
+  # close proofs, fail-closed shape disagreement and peer death.
+  add_executable(mirage_tp2_socket_collective_test tests/socket_collective_test.cpp)
+  target_link_libraries(mirage_tp2_socket_collective_test PRIVATE mirage_tp2_serving)
+  target_compile_options(mirage_tp2_socket_collective_test PRIVATE -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  add_test(NAME mirage_tp2_socket_collective_test COMMAND mirage_tp2_socket_collective_test)
+  set_tests_properties(mirage_tp2_socket_collective_test PROPERTIES TIMEOUT 120)
 endif()
