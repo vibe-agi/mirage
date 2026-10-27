@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Four-host TP4 group of mirage_deepseek_v41_serve (docs/plans/deepseek-v41-tp4-dspark.md):
-# rank 0 on spark-2a59 behind the existing frontend, ranks 1-3 following over
-# the session star. Runs on the controller; every host action is
-# `ssh null@HOST` (plain hostnames). Only containers/units named after
-# GENERATION are created, started, stopped or removed; today's TP2xPP2
-# service is only stopped (cutover) and started (rollback).
+# rank 0 on HOSTS[0] behind the frontend, ranks 1-3 following over the
+# session star. Runs on the controller; every host action is
+# `ssh SSH_USER@HOST`. CONF is rendered from the cluster file
+# (mirage_cluster.py render; CLUSTER.md): no host, user, path or address is
+# named here. Only containers/units named after GENERATION are created,
+# started, stopped or removed; a previous deployment (CURRENT_*) is only
+# stopped (cutover) and started (rollback).
 #
 #   tp4.sh CONF preflight   read-only: files, NCCL, RDMA devices, reachability, Rule H per rank
 #   tp4.sh CONF prepare     write the generation files into RELEASE_DIR on every host
@@ -43,16 +45,23 @@ QUEUE_S=${QUEUE_S:-600}
 # Optional extra docker --mount specs for every rank container (the only
 # writable path otherwise is the 256 MB /tmp tmpfs). The M1 main_hidden trace
 # (docs/plans/deepseek-v41-dspark-m1-trace.md) uses one writable bind mount:
-#   EXTRA_RANK_MOUNTS=("type=bind,src=/home/null/mirage-tp4/trace,dst=/home/null/mirage-tp4/trace")
+#   EXTRA_RANK_MOUNTS=("type=bind,src=$WORK_ROOT/mirage-tp4/trace,dst=$WORK_ROOT/mirage-tp4/trace")
 # The source directory must exist on every host (docker create refuses a
 # missing bind source) and be writable by uid 1000.
 EXTRA_RANK_MOUNTS=("${EXTRA_RANK_MOUNTS[@]:-}")
-for name in GENERATION RELEASE_DIR IMAGE NCCL_LIB_DIR NCCL_LIB_SHA256 PORT SERVER_ADDR UNIT \
-            FRONTEND_RUNTIME_DIR TOKENIZER API_KEY_FILE CURRENT_UNIT CURRENT_FRONTEND; do
-  [ -n "${!name:-}" ] || { echo "tp4: $name is not set in $CONF" >&2; exit 2; }
+for name in GENERATION SSH_USER RELEASE_DIR IMAGE NCCL_LIB_DIR NCCL_LIB_SHA256 PORT SERVER_ADDR UNIT \
+            FRONTEND_RUNTIME_DIR TOKENIZER API_KEY_FILE NCCL_SOCKET_IFNAME NCCL_IB_HCA NCCL_IB_SUBNET_PREFIX_LEN; do
+  [ -n "${!name:-}" ] || { echo "tp4: $name is not set in $CONF (render it from the cluster file: mirage_cluster.py render)" >&2; exit 2; }
 done
+# Optional: a previous deployment to stop at cutover and start at rollback.
+CURRENT_UNIT=${CURRENT_UNIT:-} CURRENT_FRONTEND=${CURRENT_FRONTEND:-}
+CURRENT_CONTAINERS=("${CURRENT_CONTAINERS[@]:-}")
 [ ${#HOSTS[@]} -eq 4 ] && [ ${#STAGES[@]} -eq 4 ] && [ ${#LEADER_ADDR[@]} -eq 4 ] && [ ${#FOLLOWER_ADDR[@]} -eq 4 ] ||
   { echo "tp4: HOSTS, STAGES, LEADER_ADDR, FOLLOWER_ADDR need four entries" >&2; exit 2; }
+[ "${PIPELINE_STAGES:-1}" = 1 ] ||
+  { echo "tp4: $CONF is stage ${PIPELINE_STAGE:-?} of ${PIPELINE_STAGES} pipeline stages; this launcher runs one TP4 group (plan A2 adds pipelines)" >&2; exit 2; }
+[ "$(printf '%s\n' "${HOSTS[@]}" | sort -u | wc -l)" -eq 4 ] ||
+  { echo "tp4: HOSTS repeat a host; virtual ranks (fewer than four machines) are plan A3" >&2; exit 2; }
 DRY_RUN=${DRY_RUN:-0}
 HERE=$(cd "$(dirname "$0")" && pwd)
 
@@ -66,18 +75,18 @@ quote() {
   done
 }
 # query HOST CMD...: read-only, always runs.
-query() { local host=$1; shift; ssh -o BatchMode=yes "null@$host" "$(quote "$@")"; }
+query() { local host=$1; shift; ssh -o BatchMode=yes "$SSH_USER@$host" "$(quote "$@")"; }
 # act HOST CMD...: changes host state; printed under DRY_RUN=1.
 act() {
   local host=$1; shift
-  if [ "$DRY_RUN" = 1 ]; then echo "ssh null@$host $(squote "$(quote "$@")")"; return 0; fi
-  ssh -o BatchMode=yes "null@$host" "$(quote "$@")"
+  if [ "$DRY_RUN" = 1 ]; then echo "ssh $SSH_USER@$host $(squote "$(quote "$@")")"; return 0; fi
+  ssh -o BatchMode=yes "$SSH_USER@$host" "$(quote "$@")"
 }
 # act_stdin HOST FILE CMD...: as act, with FILE on stdin.
 act_stdin() {
   local host=$1 input=$2; shift 2
-  if [ "$DRY_RUN" = 1 ]; then echo "ssh null@$host $(squote "$(quote "$@")") < $input"; return 0; fi
-  ssh -o BatchMode=yes "null@$host" "$(quote "$@")" < "$input"
+  if [ "$DRY_RUN" = 1 ]; then echo "ssh $SSH_USER@$host $(squote "$(quote "$@")") < $input"; return 0; fi
+  ssh -o BatchMode=yes "$SSH_USER@$host" "$(quote "$@")" < "$input"
 }
 fail() { echo "tp4: $*" >&2; exit 1; }
 
@@ -164,6 +173,12 @@ preflight() {
 }
 
 # ---- prepare: generation files in RELEASE_DIR ---------------------------------
+# tp4-ring.env with the cluster's lines (each must occur once in the template).
+ring_env_render() {
+  python3 "$HERE/mirage_cluster.py" ring-env "$HERE/tp4-ring.env" \
+    --nccl-ib-hca "$NCCL_IB_HCA" --nccl-socket-ifname "$NCCL_SOCKET_IFNAME" \
+    --nccl-ib-subnet-prefix-len "$NCCL_IB_SUBNET_PREFIX_LEN"
+}
 prepare() {
   local nonce r host target_sha="" sha
   for r in 0 1 2 3; do
@@ -173,9 +188,12 @@ prepare() {
   done
   nonce=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
   echo "deployment (target sha256) $target_sha, operator nonce $nonce"
+  local ring_env
+  ring_env=$(mktemp)
+  ring_env_render > "$ring_env"
   for r in 0 1 2 3; do
     host=${HOSTS[$r]}
-    act_stdin "$host" "$HERE/tp4-ring.env" sh -c "umask 022 && cat > $(printf %q "$RELEASE_DIR/tp4-ring.env")"
+    act_stdin "$host" "$ring_env" sh -c "umask 022 && cat > $(printf %q "$RELEASE_DIR/tp4-ring.env")"
     act "$host" sh -c "umask 022 && printf '%s\n' $nonce > $(printf %q "$RELEASE_DIR/operator-nonce") && printf '%s\n' $target_sha > $(printf %q "$RELEASE_DIR/deployment")"
   done
   # Rank 0: the frontend (today's shape) and its backend wrapper.
@@ -215,7 +233,7 @@ PY
   printf '#!/usr/bin/python3\nimport os\nos.execv("/usr/bin/docker", ["docker","start","--attach","--interactive",%s])\n' \
     "'$(container 0)'" > "$tmp"
   act_stdin "${HOSTS[0]}" "$tmp" sh -c "umask 022 && cat > $(printf %q "$RELEASE_DIR/attach-tp4") && chmod 755 $(printf %q "$RELEASE_DIR/attach-tp4")"
-  rm -f "$tmp"
+  rm -f "$tmp" "$ring_env"
 }
 
 # ---- create: one container per rank -------------------------------------------
@@ -289,10 +307,11 @@ create() {
 }
 
 # ---- lifecycle -------------------------------------------------------------------
-current_running() {  # true if any part of today's service runs
+current_running() {  # true if any part of the previous deployment runs
   local item host name
-  query "${HOSTS[0]}" systemctl --user is-active --quiet "$CURRENT_UNIT" && return 0
+  [ -n "$CURRENT_UNIT" ] && query "${HOSTS[0]}" systemctl --user is-active --quiet "$CURRENT_UNIT" && return 0
   for item in "${CURRENT_CONTAINERS[@]}"; do
+    [ -n "$item" ] || continue
     host=${item%%:*} name=${item#*:}
     [ "$(query "$host" docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null || echo false)" = true ] && return 0
   done
@@ -300,8 +319,9 @@ current_running() {  # true if any part of today's service runs
 }
 cutover() {
   local item
-  act "${HOSTS[0]}" systemctl --user stop "$CURRENT_UNIT"
-  for item in "${CURRENT_CONTAINERS[@]}"; do act "${item%%:*}" docker stop -t 30 "${item#*:}"; done
+  [ -n "$CURRENT_UNIT" ] && act "${HOSTS[0]}" systemctl --user stop "$CURRENT_UNIT"
+  for item in "${CURRENT_CONTAINERS[@]}"; do [ -n "$item" ] && act "${item%%:*}" docker stop -t 30 "${item#*:}"; done
+  return 0
 }
 dropcache() {  # clean page cache + compaction (host user has no sudo)
   act "$1" docker run --rm --privileged --network none --user 0:0 --entrypoint /bin/sh "$IMAGE" -c \
@@ -339,7 +359,7 @@ stop() {
   for r in 0 1 2 3; do act "${HOSTS[$r]}" sh -c "docker stop -t 30 $(container "$r") 2>/dev/null || true"; done
 }
 rollback() {
-  [ "${#CURRENT_CONTAINERS[@]}" -gt 0 ] ||
+  [ -n "${CURRENT_CONTAINERS[0]}" ] && [ -n "$CURRENT_UNIT" ] && [ -n "$CURRENT_FRONTEND" ] ||
     fail "no standing previous deployment in this conf; roll back with autoresearch/redeploy.sh restore SNAPSHOT"
   stop
   local item host name i

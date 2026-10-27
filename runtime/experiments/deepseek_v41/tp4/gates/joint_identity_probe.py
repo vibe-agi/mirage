@@ -1,4 +1,4 @@
-"""Concurrency identity + throughput ON spark-2a59: 3 prompts greedy (and one seeded sampled) alone, then concurrently;
+"""Concurrency identity + throughput ON rank 0's host: 3 prompts greedy (and one seeded sampled) alone, then concurrently;
 outputs must be byte-identical; prints per-session tok/s. Key handling via ar_probe (never printed)."""
 import sys, json, time, uuid, threading, hashlib, http.client
 import ar_probe as p

@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""M1 trace prompts (docs/plans/deepseek-v41-dspark-m1-trace.md). Runs ON spark-2a59 against
+"""M1 trace prompts (docs/plans/deepseek-v41-dspark-m1-trace.md). Runs ON rank 0's host against
 the TP4 frontend like probe.py (whose PROMPTS, stream() and API-key handling it reuses): the
 `code` and `prose` prompts, greedy (temperature 0, top_p 1), 256 tokens, one fresh session id
 each, strictly one after the other, so the serve's main_hidden trace holds one sequence per

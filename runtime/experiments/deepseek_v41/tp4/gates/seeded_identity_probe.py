@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Seeded-sampling output identity probe (V2 coupled drafts; runs ON spark-2a59,
+"""Seeded-sampling output identity probe (V2 coupled drafts; runs ON rank 0's host,
 like probe.py, against the live TP4 frontend). Speculation must never change a
 sampled request's tokens: the draw for the token at absolute position p is a
 function of the logits, the request's sampling words and p only (sampler.hpp),
@@ -13,16 +13,19 @@ drafter proposed (greedy or coupled drafts).
             DSPARK_COUPLED=0 vs 1): every case must have the same sha and
             output_tokens; prints the per-configuration decode rates.
 
-  python3 seeded_identity_probe.py record --label spec-off --out /home/null/tp4-gates/spec-off.json
-  python3 seeded_identity_probe.py record --label coupled  --out /home/null/tp4-gates/coupled.json
-  python3 seeded_identity_probe.py compare /home/null/tp4-gates/spec-off.json /home/null/tp4-gates/coupled.json
+  python3 seeded_identity_probe.py record --label spec-off --out GATES_DIR/spec-off.json
+  python3 seeded_identity_probe.py record --label coupled  --out GATES_DIR/coupled.json
+  python3 seeded_identity_probe.py compare GATES_DIR/spec-off.json GATES_DIR/coupled.json
 
 The API key is read from the release's frontend-config.json and never printed.
 `seed` is the frontend's sampling extension on /v1/messages (protocol.rs)."""
-import argparse, hashlib, http.client, json, pathlib, statistics, sys, time, uuid
+import argparse, hashlib, http.client, json, os, pathlib, statistics, sys, time, uuid
 
-RELEASE = pathlib.Path("/home/null/mirage-tp4/tp4-20261022-v1")
-HOST, PORT = "100.64.0.9", 18971
+# Endpoint defaults from the environment (as gates/ar_probe.py: set from the cluster conf); --release,
+# --host and --port override them.
+RELEASE = os.environ.get("MIRAGE_TP4_RELEASE")
+HOST, _, _PORT = os.environ.get("MIRAGE_TP4_SERVER_ADDR", "").rpartition(":")
+PORT = int(_PORT) if _PORT.isdigit() else None
 PROMPTS = {
     "code": "Write a Python function parse_iso_duration(s) that parses ISO-8601 durations like 'P3DT4H5M6S' "
             "into a datetime.timedelta, with input validation and three unit tests using pytest.",
@@ -131,9 +134,9 @@ def main():
     r.add_argument("--out", required=True)
     r.add_argument("--max-tokens", type=int, default=160)
     r.add_argument("--repeats", type=int, default=2)
-    r.add_argument("--release", default=str(RELEASE))
-    r.add_argument("--host", default=HOST)
-    r.add_argument("--port", type=int, default=PORT)
+    r.add_argument("--release", default=RELEASE, required=RELEASE is None)
+    r.add_argument("--host", default=HOST or None, required=not HOST)
+    r.add_argument("--port", type=int, default=PORT, required=PORT is None)
     c = sub.add_parser("compare")
     c.add_argument("a")
     c.add_argument("b")

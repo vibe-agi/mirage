@@ -1,12 +1,23 @@
 #!/usr/bin/python3
-"""Runs ON spark-2a59 against the TP4 frontend. Prints one JSON object:
+"""Runs ON rank 0's host against the TP4 frontend. Prints one JSON object:
 per-prompt greedy decode rates and output sha256 (runs x prompts), the tool-call
 round trip, an ~17K-token needle check and rank 0's MemAvailable. The API key is
 read from the release's frontend-config.json and never printed."""
-import hashlib, http.client, json, pathlib, random, sys, time, uuid
+import hashlib, http.client, json, os, pathlib, random, sys, time, uuid
 
-RELEASE = pathlib.Path("/home/null/mirage-tp4/tp4-20261022-v1")
-HOST, PORT = "100.64.0.9", 18971
+
+def _endpoint():
+    """The release dir and frontend address, from the environment (gate.sh / harness.py set them from the
+    cluster conf: RELEASE_DIR, SERVER_ADDR); no host or path is named here."""
+    try:
+        release, addr = os.environ["MIRAGE_TP4_RELEASE"], os.environ["MIRAGE_TP4_SERVER_ADDR"]
+    except KeyError as e:
+        raise SystemExit("set %s (gate.sh and harness.py set it from the cluster conf)" % e)
+    host, _, port = addr.rpartition(":")
+    return pathlib.Path(release), host, int(port)
+
+
+RELEASE, HOST, PORT = _endpoint()
 cfg = json.loads((RELEASE / "frontend-config.json").read_text())
 ref = cfg["environment"]["MIRAGE_API_KEY"]
 KEY = pathlib.Path(ref["from_file"]).read_text().strip() if isinstance(ref, dict) else ref

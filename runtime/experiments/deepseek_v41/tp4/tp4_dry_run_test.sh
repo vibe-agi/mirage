@@ -13,7 +13,7 @@ mkdir -p "$WORK/bin"
 cat > "$WORK/bin/ssh" <<'SH'
 #!/usr/bin/env bash
 while [ "${1:-}" = -o ]; do shift 2; done
-host=${1#null@}; shift
+host=${1#*@}; shift
 command="$*"
 echo "$host $command" >> "$FAKE_SSH_LOG"
 case "$command" in
@@ -61,5 +61,28 @@ order=$(grep -o -E 'docker start mirage-adaptive32k-r[0-3]' "$WORK/rollback.out"
   fail "rollback order: $order"
 "$HERE/tp4.sh" "$WORK/tp4.conf" stop > "$WORK/stop.out"
 grep -q adaptive32k "$WORK/stop.out" && fail "stop names today's service"
+grep -q -E 'docker (rm|create|stop)' "$WORK/ssh.log" && fail "a state change ran under DRY_RUN"
+
+# The production conf (rendered from ops/cluster.ours.json): same session star, its stages, its user.
+"$HERE/tp4.sh" "$HERE/ops/production.conf" create > "$WORK/prod-create.out"
+p0=$(grep -- '-r0 ' "$WORK/prod-create.out" | head -1)
+for want in 'ssh null@spark-2a59 ' '--cluster 10.10.12.11,10.10.12.11,10.10.14.11 10.10.12.21,10.10.23.31,10.10.14.41 19610,19610,19610' \
+            'type=bind,src=/home/null/tp4-overlay-1017-20261022/rank0,dst=/home/null/tp4-overlay-1017-20261022/rank0,readonly' \
+            'MIRAGE_V41_DSPARK_ACTIVATION=/home/null/tp4-dspark-h8/rank{rank}/dspark/activation.json' \
+            'MIRAGE_SESSION_RESIDENT_STATES=3'; do
+  grep -q -F -- "$want" <<<"$p0" || fail "production rank 0 argv lacks: $want"
+done
+grep -q -F -- 'ssh null@spark-bc70 ' <<<"$(grep -- '-r2 ' "$WORK/prod-create.out" | head -1)" || fail "production rank 2 host"
+# prepare: the release's tp4-ring.env carries the conf's cluster lines.
+"$HERE/tp4.sh" "$HERE/ops/production.conf" prepare > "$WORK/prod-prepare.out"
+[ "$(grep -c 'tp4-ring.env' "$WORK/prod-prepare.out")" = 4 ] || fail "ring env to four hosts"
+python3 "$HERE/mirage_cluster.py" ring-env "$HERE/tp4-ring.env" --nccl-ib-hca '=a,b' --nccl-socket-ifname eth9 \
+  --nccl-ib-subnet-prefix-len 16 > "$WORK/ring.env"
+grep -q -x 'NCCL_IB_HCA==a,b' "$WORK/ring.env" && grep -q -x 'NCCL_SOCKET_IFNAME=eth9' "$WORK/ring.env" &&
+  grep -q -x 'NCCL_IB_SUBNET_PREFIX_LEN=16' "$WORK/ring.env" && ! grep -q '@cluster@' "$WORK/ring.env" || fail "ring env render"
+# Topologies tp4.sh does not launch yet are refused before any host command.
+sed 's/^PIPELINE_STAGES=1$/PIPELINE_STAGES=2/' "$HERE/ops/production.conf" > "$WORK/pp2.conf"
+"$HERE/tp4.sh" "$WORK/pp2.conf" status 2> "$WORK/pp2.err" && fail "a pipeline conf was accepted"
+grep -q 'plan A2' "$WORK/pp2.err" || fail "pipeline refusal reason"
 grep -q -E 'docker (rm|create|stop)' "$WORK/ssh.log" && fail "a state change ran under DRY_RUN"
 echo "tp4.sh dry run PASS"

@@ -1,0 +1,77 @@
+{
+ "_comment": "Our four Sparks (production since 2026-10-22). ops/production.conf is rendered from this file: python3 runtime/experiments/deepseek_v41/tp4/mirage_cluster.py render THIS --out DIR; cp DIR/stage0.conf ops/production.conf (tests/test_deepseek_v41_tp4_cluster.py checks they are equal).",
+ "schema": "mirage.cluster.v1",
+ "name": "tp4-20261022-v1",
+ "ssh_user": "null",
+ "image": "sha256:c5cfdf9f11e46ee840f309e0642c8726e045edf77671bea3d6f7c25c012b34fe",
+ "machines": [
+  {"host": "spark-2a59", "ports": [
+   {"iface": "enp1s0f0np0", "address": "10.10.12.11/24", "peer": "spark-33bb"},
+   {"iface": "enp1s0f1np1", "address": "10.10.14.11/24", "peer": "spark-c4e4"}]},
+  {"host": "spark-33bb", "ports": [
+   {"iface": "enp1s0f0np0", "address": "10.10.12.21/24", "peer": "spark-2a59"},
+   {"iface": "enp1s0f1np1", "address": "10.10.23.21/24", "peer": "spark-bc70"}]},
+  {"host": "spark-bc70", "ports": [
+   {"iface": "enp1s0f0np0", "address": "10.10.34.31/24", "peer": "spark-c4e4"},
+   {"iface": "enp1s0f1np1", "address": "10.10.23.31/24", "peer": "spark-33bb"}]},
+  {"host": "spark-c4e4", "ports": [
+   {"iface": "enp1s0f0np0", "address": "10.10.34.41/24", "peer": "spark-bc70"},
+   {"iface": "enp1s0f1np1", "address": "10.10.14.41/24", "peer": "spark-2a59"}]}
+ ],
+ "network": {
+  "_comment": "Rank 2 (spark-bc70) has no cable to rank 0: its session link is routed through spark-33bb (NetworkManager routes on 2a59/bc70, FORWARD rules on 33bb; README Persistence). serve_copy is explicit: 2a59 fetches from c4e4, as the hand-written redeploy.sh did.",
+  "session_port": 19610,
+  "nccl_bootstrap_iface": "wlP9s9",
+  "nccl_ib_hca": ["rocep1s0f0", "rocep1s0f1", "roceP2p1s0f0", "roceP2p1s0f1"],
+  "relays": {"spark-bc70": "spark-33bb"},
+  "serve_copy": [["spark-bc70", "spark-33bb"], ["spark-bc70", "spark-c4e4"], ["spark-c4e4", "spark-2a59"]]
+ },
+ "paths": {
+  "checkpoint": "/home/null/models/DeepSeek-V4.1-Flash-1017",
+  "work_root": "/home/null",
+  "release_dir": "{work_root}/mirage-tp4/{generation}",
+  "stage_dir": "{work_root}/tp4-overlay-1017-20261022/rank{rank}",
+  "snapshot_dir": "{work_root}/mirage-tp4/snapshots",
+  "build_tree": "{work_root}/tp4-agents/main",
+  "gpu_lock": "{work_root}/tp4-agents/gpu.lock",
+  "gates_dir": "{work_root}/tp4-gates",
+  "persist_dir": "{work_root}/tp4-persist",
+  "target_stages": "{work_root}/tp4-pkg/overlay/target-stages",
+  "target_work_dir": "{work_root}/tp4-release",
+  "nccl_lib_dir": "{work_root}/tp4-ring/bin/lib",
+  "frontend_runtime_dir": "{work_root}/mirage-v41-1017-adoption-20261018/first-model-perf-owners-v3/frontend-runtime-04d694cbb00f225cd2da207ed42990ca94352d630a77dcf2d6fe52c89488387b",
+  "tokenizer": "{release_dir}/tokenizer.json"
+ },
+ "nccl": {"lib_sha256": "4950b7609feb1d9c57247559c1b585fd0b75036e4bd364d97e05e3e962f5a24e"},
+ "frontend": {
+  "listen": "100.64.0.9:18971",
+  "api_key_file": "/home/null/mirage-nvfp4-20261008/qualification-inputs-v1/api-token"
+ },
+ "build": {"machine": "spark-bc70"},
+ "serve": {
+  "_comment": "Opt-in production features: DSpark + H8 drafter, joint verify, RDMA gather, go-word, multi-token cursor, colsplit4 shared split. {rank} in the DSpark activation is expanded by the serve, per rank.",
+  "resident_states": 3,
+  "cursor_quantum": 32768,
+  "cursor_duty_percent": 100,
+  "extra_rank_env": [
+   "MIRAGE_V41_SPECULATE=1", "MIRAGE_V41_DSPARK=1",
+   "MIRAGE_V41_DSPARK_ACTIVATION={work_root}/tp4-dspark-h8/rank{rank}/dspark/activation.json",
+   "MIRAGE_V41_DSPARK_BANK_BYTES=44686450", "MIRAGE_V41_FOLLOWER_AHEAD=1", "MIRAGE_V41_JOINT_VERIFY=2",
+   "MIRAGE_V41_RDMA_GATHER=1", "MIRAGE_V41_COLSPLIT4_SHARED_SPLIT=256,128,160,0,0,0,0", "MIRAGE_V41_GO_WORD=1",
+   "MIRAGE_V41_CURSOR_MULTI_TOKENS=16"],
+  "extra_rank_mounts": [
+   "type=bind,src={work_root}/tp4-dspark-m12,dst={work_root}/tp4-dspark-m12,readonly",
+   "type=bind,src={work_root}/mirage-tp4/trace,dst={work_root}/mirage-tp4/trace",
+   "type=bind,src={work_root}/tp4-dspark-h8,dst={work_root}/tp4-dspark-h8,readonly"]
+ },
+ "previous": {
+  "_comment": "No standing pre-TP4 deployment remains (TP2xPP2 deleted 2026-10-26; the stopped *-official-before-overlay containers need their old release files). Roll back with autoresearch/redeploy.sh restore SNAPSHOT; tp4.sh rollback refuses while containers is empty.",
+  "unit": "mirage-tp4-official-before-overlay.service",
+  "frontend": "/home/null/mirage-tp4/tp4-20261022-v1/frontend.py",
+  "containers": []
+ },
+ "overlay": {
+  "_comment": "The pinned drowzeys 1017 patch wo_b_l10_35_1017.safetensors, already applied in the stages above (README: 1017 abliteration overlay).",
+  "sha256": "88324ceaa2c0754a2bdb4ef6bb388a088438e352358343e6c2c882009cdde864"
+ }
+}
