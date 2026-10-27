@@ -156,9 +156,9 @@ def test_four_sparks_build_on_bc70_and_ship_each_rank_its_stage():
     assert pl["disk"]["spark-bc70"] == 4 * full + mp.LITERALS + 120_000_000
 
 
-def test_one_and_two_machines_page_each_host_then_bind():
-    """A3/A4 (C1): the k full stages of a host become paged in place (paged_stage.py apply-host, one call per
-    host, the cluster's bank count), then every stage binds; no drafter (refused on paged ranks)."""
+def test_one_and_two_machines_bind_then_page_each_host():
+    """A3/A4 (C1): every stage binds (tp4-bind writes the activation), then the k full stages of a host become
+    paged in place (paged_stage.py apply-host, one call per host, the cluster's bank count); no drafter."""
     for machines, hosts in ((1, ["spark-bc70"] * 4), (2, ["spark-bc70", "spark-bc70", "spark-33bb", "spark-33bb"])):
         pl = plan_of(variant(machines))
         assert [u["host"] for u in pl["layout"]["units"]] == hosts
@@ -173,9 +173,9 @@ def test_one_and_two_machines_page_each_host_then_bind():
         binds = ids(pl, "bind-")
         assert sorted(binds) == sorted("bind-s0r%d@%s" % (r, h) for r, h in enumerate(hosts))
         order = [a["id"] for a in pl["actions"] if a["wave"] == 8]
-        for h in set(hosts):  # per host: apply-host before its binds (a wave runs a host's actions in order)
+        for h in set(hosts):  # per host: its binds, then apply-host (a wave runs a host's actions in order)
             mine = [x for x in order if x.endswith("@" + h)]
-            assert mine[0] == "paged-%s@%s" % (h, h)
+            assert mine[-1] == "paged-%s@%s" % (h, h) and all(x.startswith("bind-") for x in mine[:-1])
         assert ids(pl, "views") == ["views@spark-bc70"]
         assert any("apply-host --resident-states %d" % machines in n for n in pl["notes"])
     pl = plan_of(variant(2))

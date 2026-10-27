@@ -734,14 +734,16 @@ def plan(cluster: dict, opts: dict, *, tree: str = "HEAD", download: bool = Fals
             actions.append(_action("engram-%s@%s" % (dest, dest), dest, 7, "rank 0's Engram shards + tokenizer.json at %s "
                                    "(sha256-checked on arrival)" % lay["checkpoint"], ver))
 
-    # 8. Bind on every host (its own stages), 9. views + report.
+    # 8. Bind on every host (its own stages), then (m < 4) page them, 9. views + report.
+    paged_actions = []
     if m < RANKS:
-        # A3/A4: the k = 4/m full stages of a host become paged in place (paged_stage.py apply-host: one pool size
-        # per host from Rule H, each rank charged the others' footprint, snapshot of the three documents under
-        # PW/paged-snapshot/<host>), then bind as below. The derived pool sizes are in PW/paged-<host>.json.
+        # A3/A4: after binding, the k = 4/m full stages of a host become paged in place (paged_stage.py
+        # apply-host: one pool size per host from Rule H, each rank charged the others' footprint; it rewrites only
+        # the three stage documents -- profile, memory budget, activation -- which tp4-bind writes and binding.json
+        # does not pin; snapshot of the three under PW/paged-snapshot/<host>). The derived pool sizes are in PW/paged-<host>.json.
         banks = paged_resident_states(cluster)
         notes.append("%d machine(s): every host holds %d virtual ranks; their stages are made paged per host "
-                     "(paged_stage.py apply-host --resident-states %d), then bound; the pool sizes are in "
+                     "after binding (paged_stage.py apply-host --resident-states %d); the pool sizes are in "
                      "%s/paged-<host>.json" % (len(cluster["machines"]), RANKS // m, banks, work))
         for h in lay["hosts"]:
             mine = [u for u in lay["units"] if u["host"] == h]
@@ -752,7 +754,7 @@ def plan(cluster: dict, opts: dict, *, tree: str = "HEAD", download: bool = Fals
                 "no_ranks\nRESUMABLE=1 step paged-%s %s dk \"$IMAGE\" -- /src/%s apply-host %s %s --resident-states %d "
                 "> \"$PW/paged-%s.json\"\ncat \"$PW/paged-%s.json\" >&2\n" % (
                     h, _q(snap), PAGED_STAGE, _q(snap), " ".join(_q(u["dir"]) for u in mine), banks, h, h))
-            actions.append(_action("paged-%s@%s" % (h, h), h, 8, "paged pools for %s on this host (apply-host, %d "
+            paged_actions.append(_action("paged-%s@%s" % (h, h), h, 8, "paged pools for %s on this host (apply-host, %d "
                                    "bank(s); restore: paged_stage.py restore STAGE %s/rank<r>)" % (
                                        ", ".join(u["id"] for u in mine), banks, snap), s))
     if True:
@@ -780,6 +782,7 @@ def plan(cluster: dict, opts: dict, *, tree: str = "HEAD", download: bool = Fals
             actions.append(_action("bind-%s@%s" % (u["id"], h), h, 8, "bind stage %d rank %d (hash %s%s)" % (
                 u["stage"], u["rank"], _gb(size), "; adopt the shipped drafter Plan" if u["dspark"] and u["kind"] == "full"
                 and h != b else ""), common("bind-" + u["id"], h) + "\n".join(lines) + "\n", seconds=size / rates["hash"]))
+        actions.extend(paged_actions)  # same wave, after each host's binds (a host's actions run in plan order)
         for u in lay["units"]:
             if u["host"] != b:
                 actions.append(_action("view-act-%s" % u["id"], b, 9, "activation.json of %s -> %s's view (via the operator)"
