@@ -23,7 +23,7 @@ The Sparks never need ssh to each other.
 | 4 | one TP4 group, all experts resident, DSpark speculation | **tested** | 65.6 / 76.2 tok/s | needs a 4-host cable ring |
 | 8 | two pipeline stages of TP4 (layers 0–20, 20–40) | **functional test only** (8 processes on 4 Sparks; no 8-Spark hardware) | not measured | no speculation across stages yet (plain decode); needs 8 hosts and the stage links |
 | 2 | 2 TP4 ranks per Spark, experts paged from NVMe | **tested** | 5.6 / 5.6 tok/s | slow (NVMe-bound), no speculation, 2 resident sessions |
-| 1 | all 4 TP4 ranks on one Spark, experts paged from NVMe | see Results | see Results | slowest, no speculation, 1 resident session |
+| 1 | all 4 TP4 ranks on one Spark, experts paged from NVMe | **tested** | 2.75 / 2.71 tok/s | slowest, no speculation, 1 resident session |
 
 Other counts are not supported: the model has one legal pipeline boundary (layer 20) and a tensor-parallel group
 must divide the model's 8 output groups. This table and "Results" below are the status of record; the other
@@ -185,7 +185,7 @@ tokens per second after the first token; "code" = its greedy code prompt) and th
 | 4 | **13/13 byte-identical** + joint identity, 16K/50K context, 30 s stream pause, health | 65.6 tok/s | 76.2 tok/s | adopter path end to end from the official checkpoint (bootstrap 8 min 44 s after downloads, build-packages 36 min, deploy ready in 45 s); DSpark on |
 | 8, functional test (8 processes on 4 Sparks, two per GPU) | **13/13 byte-identical** + joint identity, 16K/50K context, 30 s stream pause, health on all 8 processes | n/a | n/a | proves the 8-machine layout runs and matches the reference bit for bit; not a speed figure (two processes share each GPU here); build-packages 43 min, deploy ready in 30 s |
 | 2 | **13/13 byte-identical** (reduced gate: public suite + health on all 4 rank processes) | 5.6 tok/s | 5.6 tok/s | 2 TP4 ranks per Spark over the socket collective; each rank's pool 6,143 of 15,360 Expert blocks (40 %), misses read from NVMe; 2 resident sessions; no speculation; build-packages 28 min, ready in 30 s |
-| 1 | (being measured) | | | |
+| 1 | **13/13 byte-identical** (reduced gate: public suite + health on all 4 rank processes) | 2.75 tok/s | 2.71 tok/s | 4 TP4 ranks on one Spark over the socket collective; each rank's pool 1,410 of 15,360 Expert blocks (9 %), misses read from NVMe; 1 resident session; no speculation; build-packages 38 min, ready in 30 s |
 
 The five literals build-packages generates in the pinned NGC PyTorch image (the CUDA RoPE table among them)
 matched their pins (`packages-report.json` PASS).

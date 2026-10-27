@@ -1,0 +1,336 @@
+2026-10-27 04:34:16 ==> preflight@spark-bc70 (spark-bc70): read-only checks: no rank container, image, 330.9 GB free, checkpoint
+2026-10-27 04:34:26     [spark-bc70] [packages preflight spark-bc70] preflight ok: 993842581504 bytes free under /home/null/mirage-q/work/packages/q1-20261027 (needs 330853842928)
+2026-10-27 04:34:26 <== preflight@spark-bc70 ok in 10 s
+2026-10-27 04:34:26 ==> src@spark-bc70 (spark-bc70): the source tree 25bf61630577 at /home/null/mirage-q/work/packages/q1-20261027/src-25bf61630577: the one upload from this machine (sha256-checked on arrival)
+2026-10-27 04:46:27     [spark-bc70] src /home/null/mirage-q/work/packages/q1-20261027/src-25bf61630577 unpacked (tree 25bf616305774c53af2d2c953d097ce84ae3bd47, archive sha256 e110c57da3e97b9ff89cb5c0fee2b925759ae95ca4c67fb065b490aa45d68b20)
+2026-10-27 04:46:27 <== src@spark-bc70 ok in 721 s
+2026-10-27 04:46:27 ==> checkpoint@spark-bc70 (spark-bc70): verify the official checkpoint (510.3 GB: manifest sizes, git ids, sha256 of every shard -> shard receipt)
+2026-10-27 04:46:33     [spark-bc70] [packages checkpoint spark-bc70] checkpoint-small: start
+2026-10-27 04:46:34     [spark-bc70] [packages checkpoint spark-bc70] checkpoint-small: done in 0 s
+2026-10-27 04:46:34     [spark-bc70] [packages checkpoint spark-bc70] checkpoint-shards: start
+2026-10-27 04:46:37     [spark-bc70] {"verified": 1, "shards": 48, "path": "model-00001-of-00048.safetensors"}
+2026-10-27 04:46:38     [spark-bc70] {"verified": 2, "shards": 48, "path": "model-00002-of-00048.safetensors"}
+2026-10-27 04:46:48     [spark-bc70] {"verified": 3, "shards": 48, "path": "model-00003-of-00048.safetensors"}
+2026-10-27 04:46:49     [spark-bc70] {"verified": 4, "shards": 48, "path": "model-00004-of-00048.safetensors"}
+2026-10-27 04:46:50     [spark-bc70] {"verified": 5, "shards": 48, "path": "model-00005-of-00048.safetensors"}
+2026-10-27 04:46:50     [spark-bc70] {"verified": 6, "shards": 48, "path": "model-00006-of-00048.safetensors"}
+2026-10-27 04:47:00     [spark-bc70] {"verified": 7, "shards": 48, "path": "model-00007-of-00048.safetensors"}
+2026-10-27 04:47:02     [spark-bc70] {"verified": 8, "shards": 48, "path": "model-00008-of-00048.safetensors"}
+2026-10-27 04:47:02     [spark-bc70] {"verified": 9, "shards": 48, "path": "model-00009-of-00048.safetensors"}
+2026-10-27 04:47:02     [spark-bc70] {"verified": 10, "shards": 48, "path": "model-00010-of-00048.safetensors"}
+2026-10-27 04:47:13     [spark-bc70] {"verified": 11, "shards": 48, "path": "model-00011-of-00048.safetensors"}
+2026-10-27 04:47:15     [spark-bc70] {"verified": 12, "shards": 48, "path": "model-00012-of-00048.safetensors"}
+2026-10-27 04:47:15     [spark-bc70] {"verified": 13, "shards": 48, "path": "model-00013-of-00048.safetensors"}
+2026-10-27 04:47:15     [spark-bc70] {"verified": 14, "shards": 48, "path": "model-00014-of-00048.safetensors"}
+2026-10-27 04:47:25     [spark-bc70] {"verified": 15, "shards": 48, "path": "model-00015-of-00048.safetensors"}
+2026-10-27 04:47:27     [spark-bc70] {"verified": 16, "shards": 48, "path": "model-00016-of-00048.safetensors"}
+2026-10-27 04:47:27     [spark-bc70] {"verified": 17, "shards": 48, "path": "model-00017-of-00048.safetensors"}
+2026-10-27 04:47:32     [spark-bc70] {"verified": 18, "shards": 48, "path": "model-00018-of-00048.safetensors"}
+2026-10-27 04:47:38     [spark-bc70] {"verified": 19, "shards": 48, "path": "model-00019-of-00048.safetensors"}
+2026-10-27 04:47:40     [spark-bc70] {"verified": 20, "shards": 48, "path": "model-00020-of-00048.safetensors"}
+2026-10-27 04:47:40     [spark-bc70] {"verified": 21, "shards": 48, "path": "model-00021-of-00048.safetensors"}
+2026-10-27 04:47:49     [spark-bc70] {"verified": 22, "shards": 48, "path": "model-00022-of-00048.safetensors"}
+2026-10-27 04:47:50     [spark-bc70] {"verified": 23, "shards": 48, "path": "model-00023-of-00048.safetensors"}
+2026-10-27 04:47:52     [spark-bc70] {"verified": 24, "shards": 48, "path": "model-00024-of-00048.safetensors"}
+2026-10-27 04:47:52     [spark-bc70] {"verified": 25, "shards": 48, "path": "model-00025-of-00048.safetensors"}
+2026-10-27 04:48:04     [spark-bc70] {"verified": 26, "shards": 48, "path": "model-00026-of-00048.safetensors"}
+2026-10-27 04:48:04     [spark-bc70] {"verified": 27, "shards": 48, "path": "model-00027-of-00048.safetensors"}
+2026-10-27 04:48:04     [spark-bc70] {"verified": 28, "shards": 48, "path": "model-00028-of-00048.safetensors"}
+2026-10-27 04:48:05     [spark-bc70] {"verified": 29, "shards": 48, "path": "model-00029-of-00048.safetensors"}
+2026-10-27 04:48:17     [spark-bc70] {"verified": 30, "shards": 48, "path": "model-00030-of-00048.safetensors"}
+2026-10-27 04:48:17     [spark-bc70] {"verified": 31, "shards": 48, "path": "model-00031-of-00048.safetensors"}
+2026-10-27 04:48:18     [spark-bc70] {"verified": 32, "shards": 48, "path": "model-00032-of-00048.safetensors"}
+2026-10-27 04:48:18     [spark-bc70] {"verified": 33, "shards": 48, "path": "model-00033-of-00048.safetensors"}
+2026-10-27 04:48:28     [spark-bc70] {"verified": 34, "shards": 48, "path": "model-00034-of-00048.safetensors"}
+2026-10-27 04:48:30     [spark-bc70] {"verified": 35, "shards": 48, "path": "model-00035-of-00048.safetensors"}
+2026-10-27 04:48:32     [spark-bc70] {"verified": 36, "shards": 48, "path": "model-00036-of-00048.safetensors"}
+2026-10-27 04:48:32     [spark-bc70] {"verified": 37, "shards": 48, "path": "model-00037-of-00048.safetensors"}
+2026-10-27 04:48:39     [spark-bc70] {"verified": 38, "shards": 48, "path": "model-00038-of-00048.safetensors"}
+2026-10-27 04:48:44     [spark-bc70] {"verified": 39, "shards": 48, "path": "model-00039-of-00048.safetensors"}
+2026-10-27 04:48:45     [spark-bc70] {"verified": 40, "shards": 48, "path": "model-00040-of-00048.safetensors"}
+2026-10-27 04:48:45     [spark-bc70] {"verified": 41, "shards": 48, "path": "model-00041-of-00048.safetensors"}
+2026-10-27 04:48:51     [spark-bc70] {"verified": 42, "shards": 48, "path": "model-00042-of-00048.safetensors"}
+2026-10-27 04:48:51     [spark-bc70] {"verified": 43, "shards": 48, "path": "model-00043-of-00048.safetensors"}
+2026-10-27 04:48:51     [spark-bc70] {"verified": 44, "shards": 48, "path": "model-00044-of-00048.safetensors"}
+2026-10-27 04:48:51     [spark-bc70] {"verified": 45, "shards": 48, "path": "model-00045-of-00048.safetensors"}
+2026-10-27 04:48:51     [spark-bc70] {"verified": 46, "shards": 48, "path": "model-00046-of-00048.safetensors"}
+2026-10-27 04:51:29     [spark-bc70] {"verified": 47, "shards": 48, "path": "model-00047-of-00048.safetensors"}
+2026-10-27 04:51:29     [spark-bc70] {"verified": 48, "shards": 48, "path": "model-00048-of-00048.safetensors"}
+2026-10-27 04:51:29     [spark-bc70] {
+2026-10-27 04:51:29     [spark-bc70]   "bytes": 510296708312,
+2026-10-27 04:51:29     [spark-bc70]   "receipt_sha256": "b55eb79ac8b12ce45ad2d9de93dacca7901097b75ee59d242f005b4dd9276ed1",
+2026-10-27 04:51:29     [spark-bc70]   "seconds": 293.7,
+2026-10-27 04:51:29     [spark-bc70]   "shards": 48
+2026-10-27 04:51:29     [spark-bc70] }
+2026-10-27 04:51:29     [spark-bc70] [packages checkpoint spark-bc70] checkpoint-shards: done in 296 s
+2026-10-27 04:51:30 <== checkpoint@spark-bc70 ok in 302 s
+2026-10-27 04:51:30 ==> plan@spark-bc70 (spark-bc70): TP4 Build plan + the five literals
+2026-10-27 04:51:38     [spark-bc70] [packages plan spark-bc70] build-plan: start
+2026-10-27 04:51:40     [spark-bc70] {"max_positions": 1048576, "output": "/home/null/mirage-q/work/packages/q1-20261027/tp4-build-plan.json", "rank_resident_bytes": [4965650176, 4965650176, 4965650176, 4965650176], "sha256": "b2136cad3cf3b7418daccf33207d8fb8ed70bbc56e3f89575ad46000b822ad6d"}
+2026-10-27 04:51:40     [spark-bc70] [packages plan spark-bc70] build-plan: done in 3 s
+2026-10-27 04:51:40     [spark-bc70] [packages plan spark-bc70] pydeps: start
+2026-10-27 04:51:40     [spark-bc70] {"unpacked": ["tokenizers-0.23.3-cp310-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl"], "into": "/home/null/mirage-q/work/packages/q1-20261027/pydeps"}
+2026-10-27 04:51:40     [spark-bc70] [packages plan spark-bc70] pydeps: done in 0 s
+2026-10-27 04:51:40     [spark-bc70] [packages plan spark-bc70] literals: start
+2026-10-27 04:51:42     [spark-bc70] /usr/local/lib/python3.12/dist-packages/torch/cuda/__init__.py:63: FutureWarning: The pynvml package is deprecated. Please install nvidia-ml-py instead. If you did not install pynvml directly, please report this to the maintainers of the package that installed pynvml for you.
+2026-10-27 04:51:42     [spark-bc70]   import pynvml  # type: ignore[import]
+2026-10-27 04:51:46     [spark-bc70] {"engram_source_sha256": "11f35ecbead8150c35aa002b3d180ef290b05a25afe883a11884f94d476d3897", "files": {"resident.engram.multipliers": {"bytes": 64, "file": "multipliers.i64", "sha256": "7345f44ec93e965df6581af59c78a5dd6efba7be2e855486450a6594d7ebd7c6"}, "resident.engram.offsets": {"bytes": 384, "file": "offsets.i64", "sha256": "edf229962df441c86f9c20cbc126579dd548421e231250b146ee6f5bea0b2f8b"}, "resident.engram.primes": {"bytes": 384, "file": "primes.i64", "sha256": "ed542f58c4b3593c4120e899620231785b695dfc61bcc3d04b61b113abd9cf9e"}, "resident.engram.token_map": {"bytes": 517120, "file": "token_map.i32", "sha256": "c60a86322ec17b4142bfef3c57a8d81fb428550cdf487f88a4320cb59fe46481"}, "resident.rope.compressed": {"bytes": 268435456, "file": "rope_compressed_p1048576.f32", "sha256": "05106ae8c428f59e11ea3e53aeda4e5fa8e31b554d2b30c652e0f03e074cd1e8"}}, "inference_config_sha256": "2e84f45cf1dac8c7fcbb200e96667d4b913275690668ed496f24c7747207a809", "kind": "deepseek-v41-tp4-literals", "rope_device": "cuda", "rope_positions": 1048576, "schema_version": 1, "source": "/home/null/models/DeepSeek-V4.1-Flash-1017", "tokenizer_json_sha256": "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b"}
+2026-10-27 04:51:47     [spark-bc70] [packages plan spark-bc70] literals: done in 7 s
+2026-10-27 04:51:47     [spark-bc70] literals: five files equal their pins
+2026-10-27 04:51:47 <== plan@spark-bc70 ok in 17 s
+2026-10-27 04:51:47 ==> experts@spark-bc70 (spark-bc70): four colsplit4 Expert packs in one pass (4 x 77.6 GB), checked against the reference
+2026-10-27 04:51:54     [spark-bc70] [packages experts spark-bc70] experts: start
+2026-10-27 04:57:44     [spark-bc70] {
+2026-10-27 04:57:44     [spark-bc70]   "layout_sha256": "73cc62e075b9657207ac5961c8ac69a307afd14a8e7ad65d8338d0e19d494232",
+2026-10-27 04:57:44     [spark-bc70]   "ranks": {
+2026-10-27 04:57:44     [spark-bc70]     "0": {
+2026-10-27 04:57:44     [spark-bc70]       "index_sha256": "f5664da1f095b3e72107939e7adfeb2986955505d78cd87ee947d81f476492c0",
+2026-10-27 04:57:44     [spark-bc70]       "pack_bytes": 77573652480,
+2026-10-27 04:57:44     [spark-bc70]       "pack_sha256": "735418f73a7b67ec90de43049567049cb5b7089d9701b22411b8e409f78a7c99"
+2026-10-27 04:57:44     [spark-bc70]     },
+2026-10-27 04:57:44     [spark-bc70]     "1": {
+2026-10-27 04:57:44     [spark-bc70]       "index_sha256": "54296bdca22584c8732de79263084142f56033c4efaf0e41557bdd7d36b4e05e",
+2026-10-27 04:57:44     [spark-bc70]       "pack_bytes": 77573652480,
+2026-10-27 04:57:44     [spark-bc70]       "pack_sha256": "baf84f0804605706baac904a89a57f4e39dadcd9ac47ad98d3e1ea3ae190d6b2"
+2026-10-27 04:57:44     [spark-bc70]     },
+2026-10-27 04:57:44     [spark-bc70]     "2": {
+2026-10-27 04:57:44     [spark-bc70]       "index_sha256": "a763a7b3a3d1ad5635ed2d3c5dd0b31249c3dfb915aca51739e3a78a2a102256",
+2026-10-27 04:57:44     [spark-bc70]       "pack_bytes": 77573652480,
+2026-10-27 04:57:44     [spark-bc70]       "pack_sha256": "9398a30f09353759ff754ca438a9af82e747f9fb8fddf875e342edc2e1d8770f"
+2026-10-27 04:57:44     [spark-bc70]     },
+2026-10-27 04:57:44     [spark-bc70]     "3": {
+2026-10-27 04:57:44     [spark-bc70]       "index_sha256": "fd75ee06d2f0d1ed251546e07118f718103f81b77ec5be1fa8e913f6d13d1c38",
+2026-10-27 04:57:44     [spark-bc70]       "pack_bytes": 77573652480,
+2026-10-27 04:57:44     [spark-bc70]       "pack_sha256": "4f0efb7554707b30c6eb6d76a8e0801331d72699e21121efd2a26e9f4551ee77"
+2026-10-27 04:57:44     [spark-bc70]     }
+2026-10-27 04:57:44     [spark-bc70]   },
+2026-10-27 04:57:44     [spark-bc70]   "seconds": 347.6
+2026-10-27 04:57:44     [spark-bc70] }
+2026-10-27 04:57:44     [spark-bc70] [packages experts spark-bc70] experts: done in 350 s
+2026-10-27 04:57:45     [spark-bc70] rank 0 expert pack 735418f73a7b67ec90de43049567049cb5b7089d9701b22411b8e409f78a7c99 = reference
+2026-10-27 04:57:45     [spark-bc70] rank 1 expert pack baf84f0804605706baac904a89a57f4e39dadcd9ac47ad98d3e1ea3ae190d6b2 = reference
+2026-10-27 04:57:45     [spark-bc70] rank 2 expert pack 9398a30f09353759ff754ca438a9af82e747f9fb8fddf875e342edc2e1d8770f = reference
+2026-10-27 04:57:45     [spark-bc70] rank 3 expert pack 4f0efb7554707b30c6eb6d76a8e0801331d72699e21121efd2a26e9f4551ee77 = reference
+2026-10-27 04:57:46 <== experts@spark-bc70 ok in 359 s
+2026-10-27 04:57:46 ==> stage-r0@spark-bc70 (spark-bc70): rank 0 full stage at /home/null/mirage-q/work/stages/q1-20261027/rank0
+2026-10-27 04:57:54     [spark-bc70] [packages stage-r0 spark-bc70] stage-r0: start
+2026-10-27 04:57:56     [spark-bc70] {"build_plan_sha256": "b2136cad3cf3b7418daccf33207d8fb8ed70bbc56e3f89575ad46000b822ad6d", "host": "spark-2a59", "kind": "deepseek-v41-tp4-rank-build-control", "max_positions": 1048576, "model_id": "deepseek-ai/DeepSeek-V4.1-Flash-1017", "model_plan_sha256": "876de6448b61e11fbdb76b60d17dccae6a91a4908bc624e5a96ae14ab0d682e9", "resident_views": 1219, "revision": "1bae0e1088993b9b82de08f59de5be5a34e42170", "schema_version": 1, "source_layout_sha256": "e5ac58cfa405c414404f6109b2cee84fa1ce7a7d65b089d9e450854066128c6b", "tp_rank": 0, "tp_world": 4}
+2026-10-27 04:58:34     [spark-bc70] {"build_contract_sha256": "1940205b18eb06714efc0f7c1a03109caa35d4d9b0f3ee349d93034a4f4b24d8", "data_bytes": 4965650176, "pack_bytes": 4967370752, "phase": "tp4-resident", "plan_sha256": "876de6448b61e11fbdb76b60d17dccae6a91a4908bc624e5a96ae14ab0d682e9", "views": 1219}
+2026-10-27 04:58:34     [spark-bc70] rank 0 resident pack 64254e4df7d03383a9d2bb676878d69d445083b102ba5dc115f1ea0085d86914 = reference
+2026-10-27 04:58:37     [spark-bc70] {"headroom_bytes": 4140030321, "model_index_sha256": "2061ab4ea5899a6c34e78e880be9a1de905ed46e7e45512745691412cbdb35cd", "mounts": [{"bytes": 77573652480, "sha256": "735418f73a7b67ec90de43049567049cb5b7089d9701b22411b8e409f78a7c99", "source": "/home/null/mirage-q/work/stages/q1-20261027/experts/rank0/experts.pack", "target": "model/experts/rank0/experts.pack"}, {"bytes": 101535150936, "sha256": "76a05106ece259be83d1bfea0dcb54f23377864ee60fd321690f35e6698a2af5", "source": "/home/null/models/DeepSeek-V4.1-Flash-1017/model-00047-of-00048.safetensors", "target": "model/artifacts/model-00047-of-00048.safetensors"}, {"bytes": 101537926640, "sha256": "9dc51433e195bc78b5ad846b68643cc0351d3b174e5e4309222d3b7402c83afd", "source": "/home/null/models/DeepSeek-V4.1-Flash-1017/model-00048-of-00048.safetensors", "target": "model/artifacts/model-00048-of-00048.safetensors"}], "phase": "tp4-assemble"}
+2026-10-27 04:58:37     [spark-bc70] [packages stage-r0 spark-bc70] stage-r0: done in 44 s
+2026-10-27 04:58:38 <== stage-r0@spark-bc70 ok in 52 s
+2026-10-27 04:58:38 ==> stage-r1@spark-bc70 (spark-bc70): rank 1 full stage at /home/null/mirage-q/work/stages/q1-20261027/rank1
+2026-10-27 04:58:47     [spark-bc70] [packages stage-r1 spark-bc70] stage-r1: start
+2026-10-27 04:58:49     [spark-bc70] {"build_plan_sha256": "b2136cad3cf3b7418daccf33207d8fb8ed70bbc56e3f89575ad46000b822ad6d", "host": "spark-33bb", "kind": "deepseek-v41-tp4-rank-build-control", "max_positions": 1048576, "model_id": "deepseek-ai/DeepSeek-V4.1-Flash-1017", "model_plan_sha256": "b0cc542ef10ef17a4fb9e1a36a1668d834a3e8749e82bfbcec4ddad20170b9e1", "resident_views": 1219, "revision": "1bae0e1088993b9b82de08f59de5be5a34e42170", "schema_version": 1, "source_layout_sha256": "e5ac58cfa405c414404f6109b2cee84fa1ce7a7d65b089d9e450854066128c6b", "tp_rank": 1, "tp_world": 4}
+2026-10-27 04:59:28     [spark-bc70] {"build_contract_sha256": "d926f0cfc168dfeccca1c2394a556945311831a5eaf8d4414f6e15e42b8b8b7d", "data_bytes": 4965650176, "pack_bytes": 4967370752, "phase": "tp4-resident", "plan_sha256": "b0cc542ef10ef17a4fb9e1a36a1668d834a3e8749e82bfbcec4ddad20170b9e1", "views": 1219}
+2026-10-27 04:59:28     [spark-bc70] rank 1 resident pack 2210031d5160ef20f159ad7f19b367cdaa4dfeaeb9fe704b9b3f0d5e5750f934 = reference
+2026-10-27 04:59:31     [spark-bc70] {"headroom_bytes": 6211408753, "model_index_sha256": "fcfc156e718f149545df60cc1c0ebec697864783ab494b001ec423e1fce07841", "mounts": [{"bytes": 77573652480, "sha256": "baf84f0804605706baac904a89a57f4e39dadcd9ac47ad98d3e1ea3ae190d6b2", "source": "/home/null/mirage-q/work/stages/q1-20261027/experts/rank1/experts.pack", "target": "model/experts/rank1/experts.pack"}], "phase": "tp4-assemble"}
+2026-10-27 04:59:31     [spark-bc70] [packages stage-r1 spark-bc70] stage-r1: done in 43 s
+2026-10-27 04:59:31 <== stage-r1@spark-bc70 ok in 53 s
+2026-10-27 04:59:31 ==> stage-r2@spark-bc70 (spark-bc70): rank 2 full stage at /home/null/mirage-q/work/stages/q1-20261027/rank2
+2026-10-27 04:59:39     [spark-bc70] [packages stage-r2 spark-bc70] stage-r2: start
+2026-10-27 04:59:41     [spark-bc70] {"build_plan_sha256": "b2136cad3cf3b7418daccf33207d8fb8ed70bbc56e3f89575ad46000b822ad6d", "host": "spark-bc70", "kind": "deepseek-v41-tp4-rank-build-control", "max_positions": 1048576, "model_id": "deepseek-ai/DeepSeek-V4.1-Flash-1017", "model_plan_sha256": "aeb83f7469fe24eed6161c3aa865c317d5f9cab07f9e6a043b487032fdd1f79a", "resident_views": 1219, "revision": "1bae0e1088993b9b82de08f59de5be5a34e42170", "schema_version": 1, "source_layout_sha256": "e5ac58cfa405c414404f6109b2cee84fa1ce7a7d65b089d9e450854066128c6b", "tp_rank": 2, "tp_world": 4}
+2026-10-27 05:00:18     [spark-bc70] {"build_contract_sha256": "2d98bccb8e1e9d3351106957b7e49d6d4e57b108d15a523c6f02901b8c27f1db", "data_bytes": 4965650176, "pack_bytes": 4967370752, "phase": "tp4-resident", "plan_sha256": "aeb83f7469fe24eed6161c3aa865c317d5f9cab07f9e6a043b487032fdd1f79a", "views": 1219}
+2026-10-27 05:00:18     [spark-bc70] rank 2 resident pack 0c430586a3c6186dea7b23470066b19cddd93e87627eb2ce90f19fcfa4c0ba38 = reference
+2026-10-27 05:00:21     [spark-bc70] {"headroom_bytes": 6211408753, "model_index_sha256": "0d2e62783409630e119823549d7a6f06d740ee52e3a8701926976fff975e80e4", "mounts": [{"bytes": 77573652480, "sha256": "9398a30f09353759ff754ca438a9af82e747f9fb8fddf875e342edc2e1d8770f", "source": "/home/null/mirage-q/work/stages/q1-20261027/experts/rank2/experts.pack", "target": "model/experts/rank2/experts.pack"}], "phase": "tp4-assemble"}
+2026-10-27 05:00:21     [spark-bc70] [packages stage-r2 spark-bc70] stage-r2: done in 43 s
+2026-10-27 05:00:22 <== stage-r2@spark-bc70 ok in 50 s
+2026-10-27 05:00:22 ==> stage-r3@spark-bc70 (spark-bc70): rank 3 full stage at /home/null/mirage-q/work/stages/q1-20261027/rank3
+2026-10-27 05:00:29     [spark-bc70] [packages stage-r3 spark-bc70] stage-r3: start
+2026-10-27 05:00:31     [spark-bc70] {"build_plan_sha256": "b2136cad3cf3b7418daccf33207d8fb8ed70bbc56e3f89575ad46000b822ad6d", "host": "spark-c4e4", "kind": "deepseek-v41-tp4-rank-build-control", "max_positions": 1048576, "model_id": "deepseek-ai/DeepSeek-V4.1-Flash-1017", "model_plan_sha256": "5985cd299743bdde1a23ec229506c2dfd02455374af0aebc48bb5f28cf50c8d9", "resident_views": 1219, "revision": "1bae0e1088993b9b82de08f59de5be5a34e42170", "schema_version": 1, "source_layout_sha256": "e5ac58cfa405c414404f6109b2cee84fa1ce7a7d65b089d9e450854066128c6b", "tp_rank": 3, "tp_world": 4}
+2026-10-27 05:01:05     [spark-bc70] {"build_contract_sha256": "5c28dc7648b9d26b03bfc685997254c09263a07f18d63daf4d93788f3ea9a8f0", "data_bytes": 4965650176, "pack_bytes": 4967370752, "phase": "tp4-resident", "plan_sha256": "5985cd299743bdde1a23ec229506c2dfd02455374af0aebc48bb5f28cf50c8d9", "views": 1219}
+2026-10-27 05:01:05     [spark-bc70] rank 3 resident pack c3c44aa1eba940e5e4c6c39304b49bdca5d8465cb40faca901bb9e3bf9c32dec = reference
+2026-10-27 05:01:08     [spark-bc70] {"headroom_bytes": 6211408753, "model_index_sha256": "5cbd987ee98dc610a0cd6e1ba0dd0628ec60de777ff971a594de4c8102207ade", "mounts": [{"bytes": 77573652480, "sha256": "4f0efb7554707b30c6eb6d76a8e0801331d72699e21121efd2a26e9f4551ee77", "source": "/home/null/mirage-q/work/stages/q1-20261027/experts/rank3/experts.pack", "target": "model/experts/rank3/experts.pack"}], "phase": "tp4-assemble"}
+2026-10-27 05:01:08     [spark-bc70] [packages stage-r3 spark-bc70] stage-r3: done in 40 s
+2026-10-27 05:01:09 <== stage-r3@spark-bc70 ok in 47 s
+2026-10-27 05:01:09 ==> bind-s0r0@spark-bc70 (spark-bc70): bind stage 0 rank 0 (hash 285.6 GB)
+2026-10-27 05:01:16     [spark-bc70] [packages bind-s0r0 spark-bc70] bind-s0r0: start
+2026-10-27 05:07:41     [spark-bc70] {"activation_sha256": "6e7a33a50de527af8eed5c96ef8cc39644d377d0329875e306c2f90870440a3d", "model_executed": false, "model_index_sha256": "2061ab4ea5899a6c34e78e880be9a1de905ed46e7e45512745691412cbdb35cd", "numeric_comparison_passed": false, "phase": "tp4-bind", "tp_rank": 0}
+2026-10-27 05:07:42     [spark-bc70] [packages bind-s0r0 spark-bc70] bind-s0r0: done in 385 s
+2026-10-27 05:07:42 <== bind-s0r0@spark-bc70 ok in 394 s
+2026-10-27 05:07:42 ==> bind-s0r1@spark-bc70 (spark-bc70): bind stage 0 rank 1 (hash 82.5 GB)
+2026-10-27 05:07:50     [spark-bc70] [packages bind-s0r1 spark-bc70] bind-s0r1: start
+2026-10-27 05:09:34     [spark-bc70] {"activation_sha256": "1f11371751d68a3c24846737394167ccbd41a5224dcbbe46800dc79c2441587a", "model_executed": false, "model_index_sha256": "fcfc156e718f149545df60cc1c0ebec697864783ab494b001ec423e1fce07841", "numeric_comparison_passed": false, "phase": "tp4-bind", "tp_rank": 1}
+2026-10-27 05:09:34     [spark-bc70] [packages bind-s0r1 spark-bc70] bind-s0r1: done in 104 s
+2026-10-27 05:09:35 <== bind-s0r1@spark-bc70 ok in 113 s
+2026-10-27 05:09:35 ==> bind-s0r2@spark-bc70 (spark-bc70): bind stage 0 rank 2 (hash 82.5 GB)
+2026-10-27 05:09:45     [spark-bc70] [packages bind-s0r2 spark-bc70] bind-s0r2: start
+2026-10-27 05:11:33     [spark-bc70] {"activation_sha256": "b58544720414ef4c29a60490b0ce9bdb99736a804436564ec67eacb4d657ebba", "model_executed": false, "model_index_sha256": "0d2e62783409630e119823549d7a6f06d740ee52e3a8701926976fff975e80e4", "numeric_comparison_passed": false, "phase": "tp4-bind", "tp_rank": 2}
+2026-10-27 05:11:33     [spark-bc70] [packages bind-s0r2 spark-bc70] bind-s0r2: done in 109 s
+2026-10-27 05:11:34 <== bind-s0r2@spark-bc70 ok in 119 s
+2026-10-27 05:11:34 ==> bind-s0r3@spark-bc70 (spark-bc70): bind stage 0 rank 3 (hash 82.5 GB)
+2026-10-27 05:11:43     [spark-bc70] [packages bind-s0r3 spark-bc70] bind-s0r3: start
+2026-10-27 05:13:29     [spark-bc70] {"activation_sha256": "62c53ed0cafd593c88d5d7a328146a341ac8f0a493aa0cb66016764f5fa05445", "model_executed": false, "model_index_sha256": "5cbd987ee98dc610a0cd6e1ba0dd0628ec60de777ff971a594de4c8102207ade", "numeric_comparison_passed": false, "phase": "tp4-bind", "tp_rank": 3}
+2026-10-27 05:13:29     [spark-bc70] [packages bind-s0r3 spark-bc70] bind-s0r3: done in 106 s
+2026-10-27 05:13:29 <== bind-s0r3@spark-bc70 ok in 115 s
+2026-10-27 05:13:29 ==> paged-spark-bc70@spark-bc70 (spark-bc70): paged pools for s0r0, s0r1, s0r2, s0r3 on this host (apply-host, 1 bank(s); restore: paged_stage.py restore STAGE /home/null/mirage-q/work/packages/q1-20261027/paged-snapshot/spark-bc70/rank<r>)
+2026-10-27 05:13:37     [spark-bc70] [packages paged-spark-bc70 spark-bc70] paged-spark-bc70: start
+2026-10-27 05:13:38     [spark-bc70] [packages paged-spark-bc70 spark-bc70] paged-spark-bc70: done in 1 s
+2026-10-27 05:13:38     [spark-bc70] {
+2026-10-27 05:13:38     [spark-bc70]   "host_ranks": 4,
+2026-10-27 05:13:38     [spark-bc70]   "resident_states": 1,
+2026-10-27 05:13:38     [spark-bc70]   "headroom_bytes": 2147483648,
+2026-10-27 05:13:38     [spark-bc70]   "dspark_reserve_bytes": 0,
+2026-10-27 05:13:38     [spark-bc70]   "ranks": [
+2026-10-27 05:13:38     [spark-bc70]     {
+2026-10-27 05:13:38     [spark-bc70]       "stage": "/home/null/mirage-q/work/stages/q1-20261027/rank0",
+2026-10-27 05:13:38     [spark-bc70]       "tp_rank": 0,
+2026-10-27 05:13:38     [spark-bc70]       "expert_slots": 1410,
+2026-10-27 05:13:38     [spark-bc70]       "prewarm_blocks": 1410,
+2026-10-27 05:13:38     [spark-bc70]       "resident_states": 1,
+2026-10-27 05:13:38     [spark-bc70]       "co_tenant_bytes": 81858294219,
+2026-10-27 05:13:38     [spark-bc70]       "footprint_bytes": 29357476505,
+2026-10-27 05:13:38     [spark-bc70]       "headroom_bytes": 2164360092,
+2026-10-27 05:13:38     [spark-bc70]       "profile_sha256": "138a0c88ce97df903d36b5aca0b980076e4dfdaf83318ee9e0b35d4018546c05"
+2026-10-27 05:13:38     [spark-bc70]     },
+2026-10-27 05:13:38     [spark-bc70]     {
+2026-10-27 05:13:38     [spark-bc70]       "stage": "/home/null/mirage-q/work/stages/q1-20261027/rank1",
+2026-10-27 05:13:38     [spark-bc70]       "tp_rank": 1,
+2026-10-27 05:13:38     [spark-bc70]       "expert_slots": 1410,
+2026-10-27 05:13:38     [spark-bc70]       "prewarm_blocks": 1410,
+2026-10-27 05:13:38     [spark-bc70]       "resident_states": 1,
+2026-10-27 05:13:38     [spark-bc70]       "co_tenant_bytes": 83929672651,
+2026-10-27 05:13:38     [spark-bc70]       "footprint_bytes": 27286098073,
+2026-10-27 05:13:38     [spark-bc70]       "headroom_bytes": 2164360092,
+2026-10-27 05:13:38     [spark-bc70]       "profile_sha256": "3e0689013d9fe356b9b8bbf743f292e7ff4c04556b19008fec5b898d43b2df6e"
+2026-10-27 05:13:38     [spark-bc70]     },
+2026-10-27 05:13:38     [spark-bc70]     {
+2026-10-27 05:13:38     [spark-bc70]       "stage": "/home/null/mirage-q/work/stages/q1-20261027/rank2",
+2026-10-27 05:13:38     [spark-bc70]       "tp_rank": 2,
+2026-10-27 05:13:38     [spark-bc70]       "expert_slots": 1410,
+2026-10-27 05:13:38     [spark-bc70]       "prewarm_blocks": 1410,
+2026-10-27 05:13:38     [spark-bc70]       "resident_states": 1,
+2026-10-27 05:13:38     [spark-bc70]       "co_tenant_bytes": 83929672651,
+2026-10-27 05:13:38     [spark-bc70]       "footprint_bytes": 27286098073,
+2026-10-27 05:13:38     [spark-bc70]       "headroom_bytes": 2164360092,
+2026-10-27 05:13:38     [spark-bc70]       "profile_sha256": "11acb143a51545bbc5b4f506faa766c9f884150d9ca28dcf1542e54dd392bfac"
+2026-10-27 05:13:38     [spark-bc70]     },
+2026-10-27 05:13:38     [spark-bc70]     {
+2026-10-27 05:13:38     [spark-bc70]       "stage": "/home/null/mirage-q/work/stages/q1-20261027/rank3",
+2026-10-27 05:13:38     [spark-bc70]       "tp_rank": 3,
+2026-10-27 05:13:38     [spark-bc70]       "expert_slots": 1410,
+2026-10-27 05:13:38     [spark-bc70]       "prewarm_blocks": 1410,
+2026-10-27 05:13:38     [spark-bc70]       "resident_states": 1,
+2026-10-27 05:13:38     [spark-bc70]       "co_tenant_bytes": 83929672651,
+2026-10-27 05:13:38     [spark-bc70]       "footprint_bytes": 27286098073,
+2026-10-27 05:13:38     [spark-bc70]       "headroom_bytes": 2164360092,
+2026-10-27 05:13:38     [spark-bc70]       "profile_sha256": "18c419c3665fcbf29c1cb1ebacd859102a4077460ab059f41f755e83cf5db82a"
+2026-10-27 05:13:38     [spark-bc70]     }
+2026-10-27 05:13:38     [spark-bc70]   ],
+2026-10-27 05:13:38     [spark-bc70]   "host_footprint_bytes": 111215770724,
+2026-10-27 05:13:38     [spark-bc70]   "applied": [
+2026-10-27 05:13:38     [spark-bc70]     {
+2026-10-27 05:13:38     [spark-bc70]       "stage": "/home/null/mirage-q/work/stages/q1-20261027/rank0",
+2026-10-27 05:13:38     [spark-bc70]       "snapshot": "/home/null/mirage-q/work/packages/q1-20261027/paged-snapshot/spark-bc70/rank0",
+2026-10-27 05:13:38     [spark-bc70]       "tp_rank": 0,
+2026-10-27 05:13:38     [spark-bc70]       "slots": 1410,
+2026-10-27 05:13:38     [spark-bc70]       "prewarm_blocks": 1410,
+2026-10-27 05:13:38     [spark-bc70]       "expert_arena_bytes": 9060360192,
+2026-10-27 05:13:38     [spark-bc70]       "resident_states": 1,
+2026-10-27 05:13:38     [spark-bc70]       "co_tenant_bytes": 81858294219,
+2026-10-27 05:13:38     [spark-bc70]       "footprint_bytes": 29357476505,
+2026-10-27 05:13:38     [spark-bc70]       "headroom_bytes": 2164360092,
+2026-10-27 05:13:38     [spark-bc70]       "profile_sha256": "138a0c88ce97df903d36b5aca0b980076e4dfdaf83318ee9e0b35d4018546c05",
+2026-10-27 05:13:38     [spark-bc70]       "activation_sha256": "8f38f64079923af9240bfe0c05a8b111473fba4b058f11efc1391ba50f9ff598",
+2026-10-27 05:13:38     [spark-bc70]       "previous_sha256": {
+2026-10-27 05:13:38     [spark-bc70]         "tp4-profile.json": "b367240247ea43bebc8c6f22b5c0cc1b3f6bd973e0888662f74d2baca00c4dbe",
+2026-10-27 05:13:38     [spark-bc70]         "memory-budget.json": "b0cedb5ee378ec0486dfce73809a85750d9d936bed9231108e4fb49fed36b9ee",
+2026-10-27 05:13:38     [spark-bc70]         "activation.json": "6e7a33a50de527af8eed5c96ef8cc39644d377d0329875e306c2f90870440a3d"
+2026-10-27 05:13:38     [spark-bc70]       }
+2026-10-27 05:13:38     [spark-bc70]     },
+2026-10-27 05:13:38     [spark-bc70]     {
+2026-10-27 05:13:38     [spark-bc70]       "stage": "/home/null/mirage-q/work/stages/q1-20261027/rank1",
+2026-10-27 05:13:38     [spark-bc70]       "snapshot": "/home/null/mirage-q/work/packages/q1-20261027/paged-snapshot/spark-bc70/rank1",
+2026-10-27 05:13:38     [spark-bc70]       "tp_rank": 1,
+2026-10-27 05:13:38     [spark-bc70]       "slots": 1410,
+2026-10-27 05:13:38     [spark-bc70]       "prewarm_blocks": 1410,
+2026-10-27 05:13:38     [spark-bc70]       "expert_arena_bytes": 9060360192,
+2026-10-27 05:13:38     [spark-bc70]       "resident_states": 1,
+2026-10-27 05:13:38     [spark-bc70]       "co_tenant_bytes": 83929672651,
+2026-10-27 05:13:38     [spark-bc70]       "footprint_bytes": 27286098073,
+2026-10-27 05:13:38     [spark-bc70]       "headroom_bytes": 2164360092,
+2026-10-27 05:13:38     [spark-bc70]       "profile_sha256": "3e0689013d9fe356b9b8bbf743f292e7ff4c04556b19008fec5b898d43b2df6e",
+2026-10-27 05:13:38     [spark-bc70]       "activation_sha256": "35f1ce426a88954947c849f5cd65e958a40e5a8872460971d18cb5c4b1efadfc",
+2026-10-27 05:13:38     [spark-bc70]       "previous_sha256": {
+2026-10-27 05:13:38     [spark-bc70]         "tp4-profile.json": "6e2363638c2d6838da1d2877398f8c01a1c95b422024c49c83f8f3266108509a",
+2026-10-27 05:13:38     [spark-bc70]         "memory-budget.json": "852ce3a054666bb77874a5d3c4d3879d66c6fe3065dbaa329cbda4fed5aca34f",
+2026-10-27 05:13:38     [spark-bc70]         "activation.json": "1f11371751d68a3c24846737394167ccbd41a5224dcbbe46800dc79c2441587a"
+2026-10-27 05:13:38     [spark-bc70]       }
+2026-10-27 05:13:38     [spark-bc70]     },
+2026-10-27 05:13:38     [spark-bc70]     {
+2026-10-27 05:13:38     [spark-bc70]       "stage": "/home/null/mirage-q/work/stages/q1-20261027/rank2",
+2026-10-27 05:13:38     [spark-bc70]       "snapshot": "/home/null/mirage-q/work/packages/q1-20261027/paged-snapshot/spark-bc70/rank2",
+2026-10-27 05:13:38     [spark-bc70]       "tp_rank": 2,
+2026-10-27 05:13:38     [spark-bc70]       "slots": 1410,
+2026-10-27 05:13:38     [spark-bc70]       "prewarm_blocks": 1410,
+2026-10-27 05:13:38     [spark-bc70]       "expert_arena_bytes": 9060360192,
+2026-10-27 05:13:38     [spark-bc70]       "resident_states": 1,
+2026-10-27 05:13:38     [spark-bc70]       "co_tenant_bytes": 83929672651,
+2026-10-27 05:13:38     [spark-bc70]       "footprint_bytes": 27286098073,
+2026-10-27 05:13:38     [spark-bc70]       "headroom_bytes": 2164360092,
+2026-10-27 05:13:38     [spark-bc70]       "profile_sha256": "11acb143a51545bbc5b4f506faa766c9f884150d9ca28dcf1542e54dd392bfac",
+2026-10-27 05:13:38     [spark-bc70]       "activation_sha256": "55cad4b3f5a661bda0c99709be543fe98ee25a19562abad2274b34823abe1e47",
+2026-10-27 05:13:38     [spark-bc70]       "previous_sha256": {
+2026-10-27 05:13:38     [spark-bc70]         "tp4-profile.json": "76b6e292efc429ef187c084dad35dd54a7d4cb1394845b2fd74704d51c2ddf82",
+2026-10-27 05:13:39     [spark-bc70]         "memory-budget.json": "64f18b04feb010746a5fdbdd5ef67eb03c0d9bb278fe90346df9129098780835",
+2026-10-27 05:13:39     [spark-bc70]         "activation.json": "b58544720414ef4c29a60490b0ce9bdb99736a804436564ec67eacb4d657ebba"
+2026-10-27 05:13:39     [spark-bc70]       }
+2026-10-27 05:13:39     [spark-bc70]     },
+2026-10-27 05:13:39     [spark-bc70]     {
+2026-10-27 05:13:39     [spark-bc70]       "stage": "/home/null/mirage-q/work/stages/q1-20261027/rank3",
+2026-10-27 05:13:39     [spark-bc70]       "snapshot": "/home/null/mirage-q/work/packages/q1-20261027/paged-snapshot/spark-bc70/rank3",
+2026-10-27 05:13:39     [spark-bc70]       "tp_rank": 3,
+2026-10-27 05:13:39     [spark-bc70]       "slots": 1410,
+2026-10-27 05:13:39     [spark-bc70]       "prewarm_blocks": 1410,
+2026-10-27 05:13:39     [spark-bc70]       "expert_arena_bytes": 9060360192,
+2026-10-27 05:13:39     [spark-bc70]       "resident_states": 1,
+2026-10-27 05:13:39     [spark-bc70]       "co_tenant_bytes": 83929672651,
+2026-10-27 05:13:39     [spark-bc70]       "footprint_bytes": 27286098073,
+2026-10-27 05:13:39     [spark-bc70]       "headroom_bytes": 2164360092,
+2026-10-27 05:13:39     [spark-bc70]       "profile_sha256": "18c419c3665fcbf29c1cb1ebacd859102a4077460ab059f41f755e83cf5db82a",
+2026-10-27 05:13:39     [spark-bc70]       "activation_sha256": "7541d2b77743f7a569f66fe0eddac8a818543e8e91d8743fda12e3140dc9e1b4",
+2026-10-27 05:13:39     [spark-bc70]       "previous_sha256": {
+2026-10-27 05:13:39     [spark-bc70]         "tp4-profile.json": "ff2b5f5ab61b70ca9664630bfa6c505ec7d5acb8a85c0593d930f0a257a2ae1c",
+2026-10-27 05:13:39     [spark-bc70]         "memory-budget.json": "84e5e3badb0fd2ca5260fe17c5b45569aef739aad50d64107c651a312d6d45b8",
+2026-10-27 05:13:39     [spark-bc70]         "activation.json": "62c53ed0cafd593c88d5d7a328146a341ac8f0a493aa0cb66016764f5fa05445"
+2026-10-27 05:13:39     [spark-bc70]       }
+2026-10-27 05:13:39     [spark-bc70]     }
+2026-10-27 05:13:39     [spark-bc70]   ]
+2026-10-27 05:13:39     [spark-bc70] }
+2026-10-27 05:13:39 <== paged-spark-bc70@spark-bc70 ok in 9 s
+2026-10-27 05:13:39 ==> views@spark-bc70 (spark-bc70): target-stage views for tp4_target.py under /home/null/mirage-q/work/target-stages/q1-20261027
+2026-10-27 05:13:47     [spark-bc70] /home/null/mirage-q/work/target-stages/q1-20261027/rank0/control.json
+2026-10-27 05:13:47     [spark-bc70] /home/null/mirage-q/work/target-stages/q1-20261027/rank0/model/plan.json
+2026-10-27 05:13:47     [spark-bc70] /home/null/mirage-q/work/target-stages/q1-20261027/rank0/model/model.index.json
+2026-10-27 05:13:47     [spark-bc70] /home/null/mirage-q/work/target-stages/q1-20261027/rank0/tp4-profile.json
+2026-10-27 05:13:47     [spark-bc70] /home/null/mirage-q/work/target-stages/q1-20261027/rank0/model/experts/rank0/index.json
+2026-10-27 05:13:47     [spark-bc70] /home/null/mirage-q/work/target-stages/q1-20261027/rank0/activation.json
+2026-10-27 05:13:47     [spark-bc70] /home/null/mirage-q/work/target-stages/q1-20261027/rank1/control.json
+2026-10-27 05:13:47     [spark-bc70] /home/null/mirage-q/work/target-stages/q1-20261027/rank1/model/plan.json
+2026-10-27 05:13:47     [spark-bc70] /home/null/mirage-q/work/target-stages/q1-20261027/rank1/model/model.index.json
+2026-10-27 05:13:47     [spark-bc70] /home/null/mirage-q/work/target-stages/q1-20261027/rank1/tp4-profile.json
+2026-10-27 05:13:47     [spark-bc70] /home/null/mirage-q/work/target-stages/q1-20261027/rank1/model/experts/rank1/index.json
+2026-10-27 05:13:47     [spark-bc70] /home/null/mirage-q/work/target-stages/q1-20261027/rank1/activation.json
+2026-10-27 05:13:47     [spark-bc70] /home/null/mirage-q/work/target-stages/q1-20261027/rank2/control.json
+2026-10-27 05:13:47     [spark-bc70] /home/null/mirage-q/work/target-stages/q1-20261027/rank2/model/plan.json
+2026-10-27 05:13:47     [spark-bc70] /home/null/mirage-q/work/target-stages/q1-20261027/rank2/model/model.index.json
+2026-10-27 05:13:47     [spark-bc70] /home/null/mirage-q/work/target-stages/q1-20261027/rank2/tp4-profile.json
+2026-10-27 05:13:47     [spark-bc70] /home/null/mirage-q/work/target-stages/q1-20261027/rank2/model/experts/rank2/index.json
+2026-10-27 05:13:47     [spark-bc70] /home/null/mirage-q/work/target-stages/q1-20261027/rank2/activation.json
+2026-10-27 05:13:47     [spark-bc70] /home/null/mirage-q/work/target-stages/q1-20261027/rank3/control.json
+2026-10-27 05:13:47     [spark-bc70] /home/null/mirage-q/work/target-stages/q1-20261027/rank3/model/plan.json
+2026-10-27 05:13:47     [spark-bc70] /home/null/mirage-q/work/target-stages/q1-20261027/rank3/model/model.index.json
+2026-10-27 05:13:47     [spark-bc70] /home/null/mirage-q/work/target-stages/q1-20261027/rank3/tp4-profile.json
+2026-10-27 05:13:47     [spark-bc70] /home/null/mirage-q/work/target-stages/q1-20261027/rank3/model/experts/rank3/index.json
+2026-10-27 05:13:47     [spark-bc70] /home/null/mirage-q/work/target-stages/q1-20261027/rank3/activation.json
+2026-10-27 05:13:47 <== views@spark-bc70 ok in 9 s
+2026-10-27 05:13:47 ==> report@spark-bc70 (spark-bc70): digests of s0r0, s0r1, s0r2, s0r3, the literals
+2026-10-27 05:13:55 <== report@spark-bc70 ok in 8 s
+2026-10-27 05:13:55 digest report (q1-20261027, tree 25bf61630577): PASS
+2026-10-27 05:13:55   literals (tp4-literals in the tools image): multipliers=ok offsets=ok primes=ok token_map=ok compressed=ok
+2026-10-27 05:13:55   s0r0  spark-bc70   root 2061ab4ea589 act 8f38f6407992 resident 64254e4df7d0 experts 735418f73a7b expert_pack=ok resident_pack=ok bound=ok
+2026-10-27 05:13:55   s0r1  spark-bc70   root fcfc156e718f act 35f1ce426a88 resident 2210031d5160 experts baf84f080460 expert_pack=ok resident_pack=ok bound=ok
+2026-10-27 05:13:55   s0r2  spark-bc70   root 0d2e62783409 act 55cad4b3f5a6 resident 0c430586a3c6 experts 9398a30f0935 expert_pack=ok resident_pack=ok bound=ok
+2026-10-27 05:13:55   s0r3  spark-bc70   root 5cbd987ee98d act 7541d2b77743 resident c3c44aa1eba9 experts 4f0efb755470 expert_pack=ok resident_pack=ok bound=ok
+2026-10-27 05:13:55 report: packages-report.json

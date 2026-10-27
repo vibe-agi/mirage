@@ -1,0 +1,144 @@
+{
+ "bound": true,
+ "cluster": "q1-20261027",
+ "key": "c2e9c7d53523513d678f1abb8fe6acfb",
+ "literals": {
+  "checks": {
+   "resident.engram.multipliers": true,
+   "resident.engram.offsets": true,
+   "resident.engram.primes": true,
+   "resident.engram.token_map": true,
+   "resident.rope.compressed": true
+  },
+  "files": {
+   "resident.engram.multipliers": {
+    "bytes": 64,
+    "file": "multipliers.i64",
+    "sha256": "7345f44ec93e965df6581af59c78a5dd6efba7be2e855486450a6594d7ebd7c6"
+   },
+   "resident.engram.offsets": {
+    "bytes": 384,
+    "file": "offsets.i64",
+    "sha256": "edf229962df441c86f9c20cbc126579dd548421e231250b146ee6f5bea0b2f8b"
+   },
+   "resident.engram.primes": {
+    "bytes": 384,
+    "file": "primes.i64",
+    "sha256": "ed542f58c4b3593c4120e899620231785b695dfc61bcc3d04b61b113abd9cf9e"
+   },
+   "resident.engram.token_map": {
+    "bytes": 517120,
+    "file": "token_map.i32",
+    "sha256": "c60a86322ec17b4142bfef3c57a8d81fb428550cdf487f88a4320cb59fe46481"
+   },
+   "resident.rope.compressed": {
+    "bytes": 268435456,
+    "file": "rope_compressed_p1048576.f32",
+    "sha256": "05106ae8c428f59e11ea3e53aeda4e5fa8e31b554d2b30c652e0f03e074cd1e8"
+   }
+  },
+  "source": "tp4-literals in the tools image"
+ },
+ "pass": true,
+ "schema": "mirage.v41.tp4-packages-report.v1",
+ "serve_extra_rank_env": [],
+ "tree": "25bf616305774c53af2d2c953d097ce84ae3bd47",
+ "units": [
+  {
+   "activation_sha256": "8f38f64079923af9240bfe0c05a8b111473fba4b058f11efc1391ba50f9ff598",
+   "binding_sha256": "5246ad82667aaaaba73d5b509fb04a44582b22ccc8a9dfc3a1aa94e95834caec",
+   "checks": {
+    "bound": true,
+    "expert_pack": true,
+    "resident_pack": true
+   },
+   "dspark_activation_sha256": null,
+   "dspark_bank_bytes": null,
+   "dspark_ceiling_bytes": null,
+   "dspark_resident_pack_sha256": null,
+   "expert_blocks": 15360,
+   "expert_pack_sha256": "735418f73a7b67ec90de43049567049cb5b7089d9701b22411b8e409f78a7c99",
+   "host": "spark-bc70",
+   "layer_range": null,
+   "model_index_sha256": "2061ab4ea5899a6c34e78e880be9a1de905ed46e7e45512745691412cbdb35cd",
+   "overlay": null,
+   "pipeline": null,
+   "resident_pack_sha256": "64254e4df7d03383a9d2bb676878d69d445083b102ba5dc115f1ea0085d86914",
+   "stage_dir": "/home/null/mirage-q/work/stages/q1-20261027/rank0",
+   "tp_rank": 0,
+   "unit": "s0r0"
+  },
+  {
+   "activation_sha256": "35f1ce426a88954947c849f5cd65e958a40e5a8872460971d18cb5c4b1efadfc",
+   "binding_sha256": "8156ce5d7fd0304dc925729529e63da935ed538bbb05632e67a43c907f17139e",
+   "checks": {
+    "bound": true,
+    "expert_pack": true,
+    "resident_pack": true
+   },
+   "dspark_activation_sha256": null,
+   "dspark_bank_bytes": null,
+   "dspark_ceiling_bytes": null,
+   "dspark_resident_pack_sha256": null,
+   "expert_blocks": 15360,
+   "expert_pack_sha256": "baf84f0804605706baac904a89a57f4e39dadcd9ac47ad98d3e1ea3ae190d6b2",
+   "host": "spark-bc70",
+   "layer_range": null,
+   "model_index_sha256": "fcfc156e718f149545df60cc1c0ebec697864783ab494b001ec423e1fce07841",
+   "overlay": null,
+   "pipeline": null,
+   "resident_pack_sha256": "2210031d5160ef20f159ad7f19b367cdaa4dfeaeb9fe704b9b3f0d5e5750f934",
+   "stage_dir": "/home/null/mirage-q/work/stages/q1-20261027/rank1",
+   "tp_rank": 1,
+   "unit": "s0r1"
+  },
+  {
+   "activation_sha256": "55cad4b3f5a661bda0c99709be543fe98ee25a19562abad2274b34823abe1e47",
+   "binding_sha256": "f329eb597d5fcc3758f78a5a53b881aa9b6548a7bd18dccadcabf32b71222a6a",
+   "checks": {
+    "bound": true,
+    "expert_pack": true,
+    "resident_pack": true
+   },
+   "dspark_activation_sha256": null,
+   "dspark_bank_bytes": null,
+   "dspark_ceiling_bytes": null,
+   "dspark_resident_pack_sha256": null,
+   "expert_blocks": 15360,
+   "expert_pack_sha256": "9398a30f09353759ff754ca438a9af82e747f9fb8fddf875e342edc2e1d8770f",
+   "host": "spark-bc70",
+   "layer_range": null,
+   "model_index_sha256": "0d2e62783409630e119823549d7a6f06d740ee52e3a8701926976fff975e80e4",
+   "overlay": null,
+   "pipeline": null,
+   "resident_pack_sha256": "0c430586a3c6186dea7b23470066b19cddd93e87627eb2ce90f19fcfa4c0ba38",
+   "stage_dir": "/home/null/mirage-q/work/stages/q1-20261027/rank2",
+   "tp_rank": 2,
+   "unit": "s0r2"
+  },
+  {
+   "activation_sha256": "7541d2b77743f7a569f66fe0eddac8a818543e8e91d8743fda12e3140dc9e1b4",
+   "binding_sha256": "3fe31e6b55007e8afbd7c93d8c26707480138a52762731b7e4c0cdf3169e6cdf",
+   "checks": {
+    "bound": true,
+    "expert_pack": true,
+    "resident_pack": true
+   },
+   "dspark_activation_sha256": null,
+   "dspark_bank_bytes": null,
+   "dspark_ceiling_bytes": null,
+   "dspark_resident_pack_sha256": null,
+   "expert_blocks": 15360,
+   "expert_pack_sha256": "4f0efb7554707b30c6eb6d76a8e0801331d72699e21121efd2a26e9f4551ee77",
+   "host": "spark-bc70",
+   "layer_range": null,
+   "model_index_sha256": "5cbd987ee98dc610a0cd6e1ba0dd0628ec60de777ff971a594de4c8102207ade",
+   "overlay": null,
+   "pipeline": null,
+   "resident_pack_sha256": "c3c44aa1eba940e5e4c6c39304b49bdca5d8465cb40faca901bb9e3bf9c32dec",
+   "stage_dir": "/home/null/mirage-q/work/stages/q1-20261027/rank3",
+   "tp_rank": 3,
+   "unit": "s0r3"
+  }
+ ]
+}
