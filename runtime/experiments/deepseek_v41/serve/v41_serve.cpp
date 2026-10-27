@@ -24,6 +24,11 @@
 //       NCCL_RUNTIME_CONNECT=0, NCCL_MAX_NCHANNELS=16; see run_cluster), PORT =
 //       the NCCL bootstrap, PORT + 1 = the session control link; rank 1 listens
 //       and rank 0 retries its connects, so the ranks may start in either order.
+//       MIRAGE_V41_COLLECTIVE=socket (every rank; world 4, a P = 1 TP group
+//       target): no NCCL; the same collectives and bits over these links
+//       (tp2_serving/socket_collective.hpp; PORT + 2 = its data link), so
+//       several rank processes may share one GPU (module A3, virtual ranks;
+//       same-host links use loopback pairs such as 127.0.0.1 / 127.0.0.2).
 //   --loopback RANK1_ACTIVATION
 //       both ranks in this process on one GPU (rank 0: ACTIVATION); host-
 //       emulated collectives with NCCL's two-rank arithmetic. Development only.
