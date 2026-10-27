@@ -413,8 +413,8 @@ def plan(cluster: dict, opts: dict, *, tree: str = "HEAD", download: bool = Fals
         s += ("RESUMABLE=1 step checkpoint-download '' python3 \"$SRC/%s\" download --checkpoint %s --manifest "
               "\"$SRC/%s\" --repo %s --revision %s\n" % (TOOLS, _q(ckpt), MANIFEST_REL, MODEL_ID, REVISION))
     s += ("step checkpoint-small \"$PW/checkpoint-small.json\" sh -c 'python3 \"$1/%s\" verify-checkpoint "
-          "--checkpoint \"$2\" --manifest \"$1/%s\" > \"$3.part\" && mv \"$3.part\" \"$3\"' _ \"$SRC\" %s "
-          "\"$PW/checkpoint-small.json\"\n" % (TOOLS, MANIFEST_REL, _q(ckpt)))
+          "--checkpoint \"$2\" --manifest \"$1/%s\" > \"$3.part\" || { cat \"$3.part\" >&2; exit 1; }; "
+          "mv \"$3.part\" \"$3\"' _ \"$SRC\" %s \"$PW/checkpoint-small.json\"\n" % (TOOLS, MANIFEST_REL, _q(ckpt)))
     s += ("if [ -f \"$PW/shards.json\" ]; then dk \"$IMAGE\" -- -c 'import json,sys; from pathlib import Path; "
           "from mirage.adapters.deepseek_v41_tp4_experts import check_shard_receipt as c; r=json.load(open(sys.argv[2])); "
           "c(Path(sys.argv[1]), r, sorted(r[\"files\"]))' %s \"$PW/shards.json\" || die \"the checkpoint changed since "

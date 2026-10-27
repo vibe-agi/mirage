@@ -18,6 +18,7 @@ python3 $T/mirage_cluster.py status cluster.json            # containers, MemAva
 python3 $T/mirage_cluster.py persist cluster.json --out DIR --install          # print the install commands
 python3 $T/mirage_cluster.py persist cluster.json --out DIR --install --apply  # run them (never overwrites)
 python3 $T/mirage_cluster.py topology 8                     # {"hosts_per_stage": 4, "stages": 2, ...}
+python3 $T/mirage_cluster.py build-packages cluster.json --dry-run  # checkpoint -> rank stages (PACKAGES.md)
 ```
 
 Then `tp4.sh DIR/stage0.conf preflight|prepare|create|start|...` as in README "Commands"; the ops scripts take
@@ -78,7 +79,8 @@ Rank r of stage s runs on `machines[s*m + r*m//4]`. Stage s's conf names generat
   "target_work_dir":"{work_root}/target",             // on the build machine: target.json is written here
   "nccl_lib_dir":   "{work_root}/nccl/lib",           // patched libnccl.so.2.30.7
   "frontend_runtime_dir": "{work_root}/frontend-runtime",
-  "tokenizer":      "{checkpoint}/tokenizer.json"
+  "tokenizer":      "{checkpoint}/tokenizer.json",
+  "package_work":   "{work_root}/packages"          // build-packages' working files (PACKAGES.md)
  },
  "nccl": {"lib_sha256": "..."},    // sha256 of the patched libnccl.so.2.30.7
  "frontend": {"listen": "ADDRESS:PORT", "api_key_file": "/abs/path"},  // on rank 0; the key is never printed
@@ -90,7 +92,9 @@ Rank r of stage s runs on `machines[s*m + r*m//4]`. Stage s's conf names generat
  },
  "previous": {"unit": "...", "frontend": "...", "containers": ["HOST:NAME"]},  // optional: tp4.sh cutover/rollback
  "overlay": {"patch": "/abs/path.safetensors", "sha256": "..."},             // optional, recorded in topology.json
- "requirements": {"min_mem_total_bytes": 130560000000, "min_disk_free_bytes": 0}  // optional, for check
+ "requirements": {"min_mem_total_bytes": 130560000000, "min_disk_free_bytes": 0},  // optional, for check
+ "packages": {"dspark": true, "dspark_head_numerics": "fp8", "tools_image": "...",   // optional, build-packages
+              "literals_dir": "/abs/path", "overlay": false, "port": 47820, "container_memory": "48g"}
 }
 ```
 
