@@ -15,7 +15,7 @@ The Sparks never need ssh to each other.
 | --- | --- | --- | --- | --- |
 | 4 | one TP4 group, all experts resident, DSpark speculation | **tested** | 65.6 / 76.2 tok/s | needs a 4-host cable ring |
 | 8 | two pipeline stages of TP4 (layers 0–20, 20–40) | **tested** as 8 processes on 4 Sparks | 27.5 / 27.9 tok/s | no speculation across stages yet: plain decode; needs 8 hosts and the stage links |
-| 2 | 2 TP4 ranks per Spark, experts paged from NVMe | see Results | see Results | slow (NVMe-bound), no speculation, 2 resident sessions |
+| 2 | 2 TP4 ranks per Spark, experts paged from NVMe | **tested** | 5.6 / 5.6 tok/s | slow (NVMe-bound), no speculation, 2 resident sessions |
 | 1 | all 4 TP4 ranks on one Spark, experts paged from NVMe | see Results | see Results | slowest, no speculation, 1 resident session |
 
 Other counts are not supported: the model has one legal pipeline boundary (layer 20) and a tensor-parallel group
@@ -112,6 +112,7 @@ tokens per second after the first token; "code" = its greedy code prompt) and th
 | --- | --- | --- | --- | --- |
 | 4 | **13/13 byte-identical** + joint identity, 16K/50K context, 30 s stream pause, health | 65.6 tok/s | 76.2 tok/s | adopter path end to end from the official checkpoint (bootstrap 8 min 44 s after downloads, build-packages 36 min, deploy ready in 45 s); DSpark on |
 | 8 (as 8 processes on 4 Sparks) | **13/13 byte-identical** + joint identity, 16K/50K context, 30 s stream pause, health on all 8 processes | 27.5 tok/s | 27.9 tok/s | two pipeline stages, two stage processes per GPU, plain decode (no speculation across stages); build-packages 43 min (four full stages + eight layer-range stages), deploy ready in 30 s |
+| 2 | **13/13 byte-identical** (reduced gate: public suite + health on all 4 rank processes) | 5.6 tok/s | 5.6 tok/s | 2 TP4 ranks per Spark over the socket collective; each rank's pool 6,143 of 15,360 Expert blocks (40 %), misses read from NVMe; 2 resident sessions; no speculation; build-packages 28 min, ready in 30 s |
 
 ## Known limits
 
