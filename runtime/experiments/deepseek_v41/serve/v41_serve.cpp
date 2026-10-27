@@ -1269,6 +1269,7 @@ class OwnerStore final : public model::ExpertStorePort, public prefill::SpanWind
     local_.shutdown();
   }
   void complete_step(std::size_t) override {
+    if (paging_report_steps_ != 0 && ++paging_steps_ % paging_report_steps_ == 0) report_paging();
     if (log_) log_->complete_step();
     if (status_armed_) {
       // The Windows' step (stream already complete): invalid device routes
@@ -1291,6 +1292,8 @@ class OwnerStore final : public model::ExpertStorePort, public prefill::SpanWind
   }
   // Rank 0's opt-in route log (outlives the runtime; null when off).
   void set_route_log(RouteLog* log) noexcept { log_ = log; }
+  // A4: a paged pool's paging line every `steps` completed steps (0: off).
+  void set_paging_report(std::uint64_t steps) noexcept { paging_report_steps_ = steps; }
 
   [[nodiscard]] std::uint64_t dispatches() const noexcept { return dispatches_; }
   [[nodiscard]] std::uint64_t routes() const noexcept { return routes_; }
@@ -1401,8 +1404,21 @@ class OwnerStore final : public model::ExpertStorePort, public prefill::SpanWind
     if (!spec_keys_.empty()) static_cast<void>(pool_->speculate(spec_keys_, lookahead_.cap));
   }
 
+  // A4: one stderr line of the pool's paging counters since the previous one.
+  void report_paging() noexcept {
+    try {
+      const auto now = pool_->snapshot().counters;
+      std::cerr << prefill::paged_experts::paging_line(rank_, paging_report_steps_, now, paging_last_) << std::endl;
+      paging_last_ = now;
+    } catch (...) {
+      // Reporting is optional: never fail a step over it.
+    }
+  }
+
   mirage::PackageRuntime* pool_{};  // owned by local_; declared first to capture it
   model::PackageRuntimeExpertStore local_;
+  std::uint64_t paging_report_steps_{}, paging_steps_{};
+  mirage::ExpertStoreCounters paging_last_{};
   std::shared_ptr<const native::ActivationInput> activation_;
   LookaheadConfig lookahead_;
   std::array<bool, routed_layers> selected_domains_{};
@@ -1847,10 +1863,13 @@ std::unique_ptr<Rank> activate_resources(std::uint32_t rank, const fs::path& man
   // pool (A4) prepares none: its decode takes the host route path, which
   // reads misses from the rank's Expert pack.
   const bool paged_experts = group && !result->group_budget->full_expert_residency;
-  if (paged_experts)
+  if (paged_experts) {
     std::cerr << "V4.1 rank " << rank << " paged Expert pool: " << result->group_budget->expert_slots << " of "
               << tp4::expert_blocks << " blocks cached, " << result->group_budget->prewarm_blocks
               << " prewarmed; host-routed decode, no device-routed Windows" << std::endl;
+    result->store->set_paging_report(
+        prefill::paged_experts::report_steps(std::getenv("MIRAGE_V41_PAGED_REPORT_STEPS")));
+  }
   if (group && tp4_windows_enabled() && !paged_experts) {
     const auto window_started = Clock::now();
     result->store->prepare_windows();
@@ -3626,7 +3645,7 @@ int run_cluster(const Arguments& args) {
     for (auto& endpoint : endpoints) {
       const auto nonce = endpoint.connection;
       endpoint.connection = prefill::paged_experts::span_mode_connection(
-          prefill::tp_group_connection(nonce, *group_target), span_windows_enabled());
+          prefill::tp_group_connection(nonce, *group_target), span_windows_enabled() && tp4_windows_enabled());
       std::cerr << "V4.1 TP4 operator_connection=" << hex_digest(nonce)
                 << " wire_connection=" << hex_digest(endpoint.connection) << std::endl;
     }

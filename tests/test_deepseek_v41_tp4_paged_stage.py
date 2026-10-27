@@ -1,11 +1,10 @@
-"""A4: tp4/paged_stage.py derives a paged-Expert copy of a full TP4 rank stage
-(hard links, three new documents) that the admission mirror accepts, without
-touching the source stage."""
+"""A4: tp4/paged_stage.py switches a full TP4 rank stage to a paged Expert pool in
+place (three documents, atomic replace, snapshot) and back, without touching any
+other file's identity (binding.json pins model files by inode and ctime)."""
 
 from __future__ import annotations
 
 import importlib.util
-import json
 import os
 from pathlib import Path
 
@@ -18,6 +17,7 @@ from mirage.adapters import deepseek_v41_tp4_admission as adm
 from mirage.errors import MirageError
 
 TOOL = Path(__file__).resolve().parents[1] / "runtime/experiments/deepseek_v41/tp4/paged_stage.py"
+DOCUMENTS = ("tp4-profile.json", "memory-budget.json", "activation.json")
 
 
 def _tool():
@@ -27,38 +27,62 @@ def _tool():
     return module
 
 
-def _snapshot(root: Path) -> dict[str, bytes]:
-    return {str(path.relative_to(root)): path.read_bytes() for path in sorted(root.rglob("*")) if path.is_file()}
+def _identities(root: Path) -> dict[str, tuple]:
+    """Every file but the three documents: bytes and the stat fields binding.json pins."""
+    out = {}
+    for path in sorted(root.rglob("*")):
+        if path.is_file() and path.name not in DOCUMENTS:
+            st = os.stat(path)
+            out[str(path.relative_to(root))] = (path.read_bytes(), st.st_dev, st.st_ino, st.st_size,
+                                                st.st_mtime_ns, st.st_ctime_ns)
+    return out
 
 
-def test_paged_copy_admits_and_leaves_the_stage_unchanged(plans, tmp_path):  # noqa: F811
+def _admit(stage: Path) -> dict:
+    return adm.admit_tp4_rank_stage(stage, make_target([stage] * 4), 2, HOST_MEM_TOTAL)
+
+
+def test_apply_and_restore_switch_only_the_three_documents(plans, tmp_path):  # noqa: F811
     tool = _tool()
     stage = tmp_path / "rank2"
     make_stage(stage, plans[2], 2)
-    (stage / "overlay.json").write_text("{}\n")
-    before = _snapshot(stage)
-    full_rule = adm.admit_tp4_rank_stage(stage, make_target([stage] * 4), 2, HOST_MEM_TOTAL)
-    assert full_rule["full_expert_residency"] is True
+    others = _identities(stage)
+    original = {name: (stage / name).read_bytes() for name in DOCUMENTS}
+    assert _admit(stage)["full_expert_residency"] is True
 
-    report = tool.make_paged_stage(stage, tmp_path / "rank2-paged", 7680)
-    out = Path(report["out"])
-    assert _snapshot(stage) == before  # the source stage is byte-for-byte unchanged
-    assert report["slots"] == 7680 and report["prewarm_blocks"] == 7680 and report["tp_rank"] == 2
-    for name in ("model/plan.json", "model/model.index.json", "control.json", "mounts.json", "overlay.json"):
-        assert os.stat(out / name).st_ino == os.stat(stage / name).st_ino  # linked, not copied
-    for name in ("activation.json", "tp4-profile.json", "memory-budget.json"):
-        assert os.stat(out / name).st_ino != os.stat(stage / name).st_ino
-    rule = adm.admit_tp4_rank_stage(out, make_target([out] * 4), 2, HOST_MEM_TOTAL)
+    report = tool.apply(stage, tmp_path / "snap", 7680)
+    assert (report["slots"], report["prewarm_blocks"], report["tp_rank"]) == (7680, 7680, 2)
+    assert _identities(stage) == others  # no other file's bytes, inode or ctime moved
+    rule = _admit(stage)
     assert rule["full_expert_residency"] is False and rule["expert_slots"] == 7680
-    assert json.loads((out / "tp4-profile.json").read_bytes())["profile_sha256"] == report["profile_sha256"]
+    assert {name: (tmp_path / "snap" / name).read_bytes() for name in DOCUMENTS} == original
 
-    quarter = tool.make_paged_stage(stage, tmp_path / "rank2-quarter", 3840, 0)
-    assert (quarter["slots"], quarter["prewarm_blocks"]) == (3840, 0)
-    assert adm.admit_tp4_rank_stage(Path(quarter["out"]), make_target([Path(quarter["out"])] * 4), 2,
-                                    HOST_MEM_TOTAL)["prewarm_blocks"] == 0
+    with pytest.raises(MirageError, match="already paged"):
+        tool.apply(stage, tmp_path / "snap", 3840)
+    tool.restore(stage, tmp_path / "snap")
+    assert {name: (stage / name).read_bytes() for name in DOCUMENTS} == original
+    assert _identities(stage) == others and _admit(stage)["full_expert_residency"] is True
+
+    # Again at 25 % without prewarm, reusing the (identical) snapshot.
+    report = tool.apply(stage, tmp_path / "snap", 3840, 0)
+    assert (report["slots"], report["prewarm_blocks"]) == (3840, 0)
+    assert _admit(stage)["prewarm_blocks"] == 0
+    tool.restore(stage, tmp_path / "snap")
+    assert {name: (stage / name).read_bytes() for name in DOCUMENTS} == original
+
+
+def test_apply_refuses_bad_requests_without_writing(plans, tmp_path):  # noqa: F811
+    tool = _tool()
+    stage = tmp_path / "rank2"
+    make_stage(stage, plans[2], 2)
+    before = {name: (stage / name).read_bytes() for name in DOCUMENTS}
     with pytest.raises(MirageError):
-        tool.make_paged_stage(stage, tmp_path / "rank2-paged", 7680)  # OUT exists
+        tool.apply(stage, tmp_path / "snap", 15360)  # not a bounded pool
     with pytest.raises(MirageError):
-        tool.make_paged_stage(stage, tmp_path / "rank2-bad", 15360)  # not a bounded pool
-    assert not (tmp_path / "rank2-bad").exists()
-    assert _snapshot(stage) == before
+        tool.apply(stage, tmp_path / "snap", 7680, 7681)  # prewarm beyond the slots
+    assert not (tmp_path / "snap").exists()
+    (tmp_path / "other").mkdir()
+    (tmp_path / "other" / "tp4-profile.json").write_text("{}\n")
+    with pytest.raises(MirageError, match="other documents"):
+        tool.apply(stage, tmp_path / "other", 7680)
+    assert {name: (stage / name).read_bytes() for name in DOCUMENTS} == before

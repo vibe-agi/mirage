@@ -38,10 +38,10 @@ full; production's wire connection identity is unchanged.
 | Profile | `src/mirage/adapters/deepseek_v41_tp_profile.py` | `derive_tp4_rank_profile(..., expert_residency="paged", expert_slots=N, prewarm_blocks=P)`: `maximum_slots = N + 384` caps Rule H; slots = Rule H's count (must be < 15,360); pool `slots`, `prewarm_blocks` (default all slots), `queue_depth = slots + 384`, `expert_arena_bytes`, `slot_count`, `full_expert_residency: false`. The A4 inputs are recorded in `derivation_inputs` only when paged. Default `"full"` unchanged. |
 | Admission (native) | `serve/tp_group_target.cpp/.hpp` | `expert_residency(profile)`: full (15,360) or paged (384 .. 15,359); every geometry check uses that slot count; prewarm `== 15,360` (full) or `<= slots` (paged); `TpGroupRankBudget.full_expert_residency`, `.prewarm_blocks`. |
 | Admission (mirror) | `src/mirage/adapters/deepseek_v41_tp4_admission.py` | the same, line for line. |
-| Serve | `serve/v41_serve.cpp` (call sites only) | keeps the admitted budget in `Rank::group_budget`; prewarm check = admitted prewarm; no Windows when paged (log line); DSpark refused when paged; span-set reservation; paged-rank environment check before NCCL; span mode folded into the wire connection. |
-| Serve policy | `serve/paged_experts.hpp` (new, host-only) | `expected_prewarm`, `refusal` (environment), `reserved_demand_slots`, `span_mode_connection`. |
+| Serve | `serve/v41_serve.cpp` (call sites + one `OwnerStore` hook) | keeps the admitted budget in `Rank::group_budget`; prewarm check = admitted prewarm; no Windows when paged (log line); DSpark refused when paged; span-set reservation; paged-rank environment check before NCCL; effective span mode folded into the wire connection; the paging line (`OwnerStore::complete_step`, paged ranks only). |
+| Serve policy | `serve/paged_experts.hpp` (new, host-only) | `expected_prewarm`, `refusal` (environment), `reserved_demand_slots`, `report_steps` / `paging_line`, `span_mode_connection`. |
 | Launcher | `tp4/tp4.sh` | the preflight's "all 15,360 blocks" check skips paged profiles. |
-| Tool | `tp4/paged_stage.py` (new) | paged copy of a deployed rank stage (hard links + three new documents). |
+| Tool | `tp4/paged_stage.py` (new) | `apply` / `restore`: switch a deployed rank stage to a paged profile in place (three documents, snapshot, atomic replace) and back. |
 
 ### Verify spans, DSpark, joint verify
 
@@ -52,9 +52,11 @@ reference row, contract R). Every rank of a group must run the same span mode (W
 collectives), so:
 
 - a paged rank refuses to start unless `MIRAGE_V41_SPAN_WINDOWS=0` is set (explicitly, meant for every rank);
-- with span Windows off a rank folds `"lease-set-spans"` into its wire connection identity
-  (`paged_experts::span_mode_connection`), so a group whose ranks disagree fails at connect instead of hanging at
-  the first span; production (span Windows on) keeps its identity;
+- with span Windows effectively off (`MIRAGE_V41_SPAN_WINDOWS=0` or `MIRAGE_V41_TP4_WINDOWS=0`) a rank folds
+  `"lease-set-spans"` into its wire connection identity (`paged_experts::span_mode_connection`), so a group whose
+  ranks disagree fails at connect instead of hanging at the first span; production (both on) keeps its identity;
+- `MIRAGE_V41_JOINT_VERIFY` must stay unset/0 on every rank: joint verify needs span Windows and the bindings
+  fail closed without them (prefill_bindings.cpp:731);
 - the span sets keep production's three live Lease sets (`reserved_demand_slots` = 40 for a paged rank, which
   holds no Windows; otherwise 43 sets x up to 96 pinned blocks could pin a small cache);
 - DSpark (drafter Windows, span Windows, joint verify) is refused on a paged rank. Route for A6/A3: the drafter's
@@ -62,9 +64,14 @@ collectives), so:
 
 ### Prefill
 
-Unchanged: `PackageStore` over the pool with stream admission (the 384-slot ring). Layers whose super-chunk has
+Code unchanged: `PackageStore` over the pool with stream admission into the ring. Layers whose super-chunk has
 enough rows are prefetched whole (384 blocks, 1.94 GB), the others read their routed set on demand
-(`MIRAGE_V41_PREFILL_OVERLAP=1` launches arrivals as they land; bits do not depend on the order).
+(`MIRAGE_V41_PREFILL_OVERLAP=1` launches arrivals as they land; bits do not depend on the order). Throughput is
+not production's: the ring is `stream_slots = 384` = exactly one colsplit4 layer (it was two layers of owned
+Experts under EP2), so a prefetched layer L+1 cannot take ring slots until layer L's are released after its
+combine: reads and compute of consecutive prefetched layers serialize (no deadlock). Expect ~0.3 s of reads per
+prefetched layer per super-chunk (1.94 GB at 6 GB/s), i.e. ~13 s per 40-layer super-chunk, minus cache hits.
+Lever: a two-layer ring (`stream_slots = 768`), a profile and admission change (both pin 384 today).
 
 ### Readahead and eviction (existing knobs, measure-free defaults)
 
@@ -75,6 +82,7 @@ enough rows are prefetched whole (384 blocks, 1.94 GB), the others read their ro
 | `MIRAGE_V41_PREFILL_LFU` | 0 | 1 with `lfu`: prefill hits count toward decode residency. |
 | `MIRAGE_V41_SPEC_CHUNKS` | 1 | speculative reads in parts behind demand. |
 | prewarm (`paged_stage.py --prewarm-blocks`) | all slots | key order (layer-major) unless an activation `prewarm_profile` is given; LRU/LFU reshapes it. |
+| `MIRAGE_V41_PAGED_REPORT_STEPS` | 256 | paged ranks only: one `[v41-paged-experts]` line per that many steps (decode lookups, hits, misses, hit rate, miss MB, stall ms/step; prefill lookups, streamed MB, stall); 0: off. |
 | lookahead | off | TP4 admission keeps `lookahead_enabled = false`: the TP4 resident Plugin's lookahead Routers are not verified at world 4. First follow-up lever (`OwnerStore::speculate` is already wired to `PackageRuntime::speculate`). |
 
 ### NVMe reads and expected throughput
@@ -90,13 +98,16 @@ add up (x 4/m); the ranks' caches are separate (4 x 77.6 GB > 128 GB).
 
 ## Tests (local, done)
 
-- Python (`PYTHONPATH=src`): `tests/test_deepseek_v41_tp_profile.py` (paged derivation, Rule H bound, malformed
-  requests), `tests/test_deepseek_v41_tp4_admission.py` (paged stage admits; seven forged paged documents and a
-  forged partial full pool rejected), `tests/test_deepseek_v41_tp4_paged_stage.py` (tool: links, unchanged source,
-  admitted copy), the P = 1 goldens and every `tests/test_deepseek_v41_tp4*.py` (153 passed).
-- gcc 13 `-Wall -Wextra -Wpedantic -Werror` + ASan/UBSan: `tp_group_target_test` (a paged rank 2 admits beside
-  full ranks; one-layer pool without prewarm; eight A4 rejections, each for its own reason) and
-  `paged_experts_test`. `v41_serve.cpp` `-fsyntax-only -Werror` against CUDA 13.4 wheel headers.
+- Python (`PYTHONPATH=src`, 2026-10-26, this branch): `tests/test_deepseek_v41_tp_profile.py` (paged derivation,
+  Rule H bound, malformed requests), `tests/test_deepseek_v41_tp4_admission.py` (paged stage admits; seven forged
+  paged documents and a forged partial full pool rejected), `tests/test_deepseek_v41_tp4_paged_stage.py` (apply /
+  restore change only the three documents: every other file's bytes, inode, mtime and ctime unchanged), plus
+  `test_deepseek_v41_tp4_{audit,budget,build,cluster,experts,layer_range,overlay,p1_golden,plan,rederive,resident}`,
+  `test_deepseek_v41_dspark_plan` and `test_deepseek_v41_pipeline_profile`: 219 passed, 2 skipped.
+- gcc 13.5 (docker `gcc:13`) `-Wall -Wextra -Wpedantic -Werror` + ASan/UBSan: `tp_group_target_test` (a paged rank
+  2 admits beside full ranks; one-layer pool without prewarm; eight A4 rejections, each for its own reason) and
+  `paged_experts_test`. `v41_serve.cpp` `-fsyntax-only -Wall -Wextra -Wpedantic -Werror` against the CUDA 13.4 /
+  NCCL 2.32 wheel headers (no nvcc, no link). Not built: any CUDA TU, the serve binary.
 
 ## GPU window test plan (spark-bc70 build; production stopped)
 
@@ -107,18 +118,23 @@ Build (one `-k` build in mirage-build-env, service stopped): `mirage_deepseek_v4
 1. Baseline A/B (no new stage): all four ranks full, `EXTRA_RANK_ENV=(MIRAGE_V41_SPAN_WINDOWS=0)` and once more
    with `MIRAGE_V41_TP4_WINDOWS=0` on rank 2 only: harness identity + 5 replays byte-equal; decode tok/s. This
    isolates the host-path cost at 100 % hits and proves mixed host/Window ranks.
-2. Paged rank 2 at 50 %: `paged_stage.py <rank2 stage> <rank2 stage>-paged50 --expert-slots 7680` (hard links,
-   same filesystem); `tp4_target.py --stage s0 --stage s1 --stage <paged50> --stage s3 --serve <new serve>
-   --output <release>/target.json`; conf `STAGES[2]` = the paged copy; `EXTRA_RANK_ENV=(MIRAGE_V41_SPAN_WINDOWS=0
-   MIRAGE_V41_DSPARK=0)`. Expect the log line "paged Expert pool: 7680 of 15360 blocks cached".
-3. Same at 25 %: `--expert-slots 3840`; then `MIRAGE_V41_EVICT=lfu MIRAGE_V41_PREFILL_LFU=1`.
+2. Paged rank 2 at 50 %: `PYTHONPATH=src paged_stage.py apply <rank2 stage> <snapshot dir> --expert-slots 7680`
+   (in place: only tp4-profile.json, memory-budget.json and activation.json change; binding.json stays valid
+   because no model file is touched; never copy or hard-link the stage, a link moves the pinned ctime);
+   `tp4_target.py --stage s0 --stage s1 --stage s2 --stage s3 --serve <new serve> --output <release>/target.json`;
+   `EXTRA_RANK_ENV=(MIRAGE_V41_SPAN_WINDOWS=0 MIRAGE_V41_DSPARK=0)` (and no `MIRAGE_V41_JOINT_VERIFY`). Expect
+   "paged Expert pool: 7680 of 15360 blocks cached" and `[v41-paged-experts]` lines on rank 2.
+3. Same at 25 %: `paged_stage.py restore`, then `apply ... --expert-slots 3840`; then
+   `MIRAGE_V41_EVICT=lfu MIRAGE_V41_PREFILL_LFU=1`.
 4. Optional: `--prewarm-blocks 0` (cold start) to measure warm-up.
+5. `paged_stage.py restore <rank2 stage> <snapshot dir>`, the previous target.json, production env.
 
 Measure per run: reduced gate (harness 1 run: identity, tool call, needle; 5 of the 44 replays byte-equal to
-`rec-ref-39eab2c`; health); decode tok/s (harness, code prompt and long prompt); rank 2's pool snapshot
-(`cache_hits`, `cache_misses` -> hit rate, `stall_ns`/token, `filesystem_bytes`, prewarm time, ring hits in
-prefill); prefill tok/s on the 16K prompt; MemAvailable on bc70. Rollback: the unchanged stages and target
-(paged copies are separate directories; the original stage is never written).
+`rec-ref-39eab2c`; health); decode tok/s (harness, code prompt and long prompt); rank 2's `[v41-paged-experts]`
+lines (hit rate, miss MB, stall ms per step; set `MIRAGE_V41_PAGED_REPORT_STEPS` to the run's token count for one
+line per run) and its prewarm time (activation log); 16K-prompt prefill tok/s separately (the one-layer ring
+serializes prefetched layers, see Prefill); MemAvailable on bc70. Rollback: `paged_stage.py restore` (the snapshot
+holds the three original documents with SHA256SUMS) and the previous target.json; nothing else changed.
 
 ## Risks
 

@@ -16,6 +16,7 @@
 // joint verify) needs span Windows and is refused.
 #pragma once
 
+#include "mirage/package_runtime.hpp"
 #include "sha256.hpp"
 #include "tp4_expert_format.hpp"
 #include "tp_group_target.hpp"
@@ -23,6 +24,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
@@ -56,8 +58,55 @@ namespace mirage::experiments::deepseek_v41::serve::paged_experts {
   return paged ? static_cast<std::size_t>(tp4::layers) : windows;
 }
 
+// MIRAGE_V41_PAGED_REPORT_STEPS: a paged rank's paging line (hit rate, misses,
+// read MB, stall) every that many completed steps; unset: 256, "0": off.
+// Anything but an integer in [0, 1e9] is refused.
+[[nodiscard]] inline std::uint64_t report_steps(const char* text) {
+  if (text == nullptr || *text == '\0') return 256;
+  std::uint64_t value = 0;
+  for (const char* at = text; *at != '\0'; ++at) {
+    if (*at < '0' || *at > '9' || value > 100'000'000) {
+      value = 1'000'000'001;
+      break;
+    }
+    value = value * 10 + static_cast<std::uint64_t>(*at - '0');
+  }
+  if (value > 1'000'000'000) throw std::invalid_argument("MIRAGE_V41_PAGED_REPORT_STEPS must be an integer in [0, 1e9]");
+  return value;
+}
+
+// The paging line of `steps` completed steps (counters `now` minus `last`):
+// decode unique-block lookups, hits (cache + ring), misses, hit rate, read MB,
+// stall ms per step; prefill lookups, streamed MB, stall ms.
+[[nodiscard]] inline std::string paging_line(std::uint32_t rank, std::uint64_t steps,
+                                             const mirage::ExpertStoreCounters& now,
+                                             const mirage::ExpertStoreCounters& last) {
+  const auto d = [](std::uint64_t a, std::uint64_t b) { return a >= b ? a - b : 0; };
+  const auto lookups = d(now.decode_lookups, last.decode_lookups);
+  const auto hits = d(now.decode_hits, last.decode_hits) + d(now.decode_ring_hits, last.decode_ring_hits);
+  const auto misses = d(now.decode_misses, last.decode_misses);
+  const auto stall_ns = d(now.decode_stall_ns, last.decode_stall_ns);
+  const auto fixed = [](double value) {
+    const auto scaled = static_cast<std::uint64_t>(value * 1000.0 + 0.5);
+    std::string text = std::to_string(scaled / 1000) + ".";
+    const auto fraction = std::to_string(scaled % 1000);
+    return text + std::string(3 - fraction.size(), '0') + fraction;
+  };
+  return "[v41-paged-experts] rank=" + std::to_string(rank) + " steps=" + std::to_string(steps) +
+         " decode lookups=" + std::to_string(lookups) + " hits=" + std::to_string(hits) +
+         " misses=" + std::to_string(misses) +
+         " hit_rate=" + fixed(lookups == 0 ? 1.0 : static_cast<double>(hits) / static_cast<double>(lookups)) +
+         " miss_mb=" + std::to_string(d(now.decode_miss_bytes, last.decode_miss_bytes) / 1'000'000) +
+         " stall_ms_per_step=" + fixed(steps == 0 ? 0.0 : static_cast<double>(stall_ns) / 1e6 / static_cast<double>(steps)) +
+         " | prefill lookups=" + std::to_string(d(now.prefill_lookups, last.prefill_lookups)) +
+         " stream_mb=" + std::to_string(d(now.prefill_bytes, last.prefill_bytes) / 1'000'000) +
+         " stall_ms=" + std::to_string(d(now.prefill_stall_ns, last.prefill_stall_ns) / 1'000'000) +
+         " (since the previous line)";
+}
+
 // A rank's wire connection identity with its span mode folded in when that
-// differs from production (span Windows off): ranks whose verify spans would
+// differs from production (span Windows effectively off: MIRAGE_V41_SPAN_WINDOWS=0
+// or MIRAGE_V41_TP4_WINDOWS=0, or no Windows at all): ranks whose verify spans would
 // run different collectives (Window gathers vs the Lease-set path) then fail
 // at connect instead of hanging at the first span. Production (span Windows
 // on) keeps the identity unchanged.

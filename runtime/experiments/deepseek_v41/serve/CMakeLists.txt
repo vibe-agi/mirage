@@ -183,7 +183,8 @@ set_tests_properties(mirage_deepseek_v41_tp_group_target_test PROPERTIES TIMEOUT
 add_executable(mirage_deepseek_v41_paged_experts_test tests/paged_experts_test.cpp)
 target_link_libraries(mirage_deepseek_v41_paged_experts_test PRIVATE mirage_deepseek_v41_target_manifest mirage_sha256)
 target_compile_options(mirage_deepseek_v41_paged_experts_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
-target_include_directories(mirage_deepseek_v41_paged_experts_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../../src)
+target_include_directories(mirage_deepseek_v41_paged_experts_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../../src
+  ${CMAKE_CURRENT_SOURCE_DIR}/../../../include)
 add_test(NAME mirage_deepseek_v41_paged_experts_test COMMAND mirage_deepseek_v41_paged_experts_test)
 # Opt in only this integrated test child; standalone generic arithmetic mode
 # has no V4.1 reader/header dependency.
