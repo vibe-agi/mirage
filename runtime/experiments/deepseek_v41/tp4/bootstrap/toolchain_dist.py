@@ -21,7 +21,8 @@ is refused (NCCL: never replaced) or, for bootstrap's own outputs under `bootstr
 before the new one lands. Every step refuses while a Mirage rank container runs on its machine.
 
 The same file is the host tool the plan's scripts run (`prepare`, `have`, `ship-manifest`, `install`; stdlib
-only), from the source tree the plan unpacks on every machine.
+only), from the source tree the plan unpacks on every machine (uploaded once, to the build machine, then over the
+ring: mirage_packages.src_actions).
 """
 from __future__ import annotations
 
@@ -311,14 +312,8 @@ def plan(cluster: dict, *, work: Optional[str] = None, port: int = DEFAULT_PORT,
         actions.append(A("preflight@" + h, h, 0, "no rank container, docker and python3 present", common("preflight") +
                          "no_ranks\ndocker info >/dev/null || die \"docker unavailable\"\ncommand -v python3 >/dev/null || "
                          "die \"python3 missing\"\nsay \"preflight ok\"\n"))
-    for h in hosts:
-        actions.append(A("src@" + h, h, 1, "unpack the source tree %s at %s (ringcopy.py, this tool)" % (tree[:12], src),
-                         kind="stream", extra={"remote": (
-                             "set -e; S=%s; if [ -f \"$S/.tree\" ] && [ \"$(cat \"$S/.tree\")\" = %s ]; then "
-                             "cat >/dev/null; echo \"src $S kept\"; exit 0; fi; [ ! -e \"$S\" ] || "
-                             "{ echo \"$S exists with another tree\" >&2; exit 1; }; mkdir -p \"$S.part\" && "
-                             "tar xzf - -C \"$S.part\" && printf %%s %s > \"$S.part/.tree\" && mv \"$S.part\" \"$S\""
-                             " && echo \"src $S unpacked\"" % (q(src), q(tree), q(tree)))}))
+    # the source tree (ringcopy.py, this tool): one upload to the build machine, then the ring
+    actions += mp.src_actions(cluster, b, hosts, src, tree, port)
     actions.append(A("prepare@" + b, b, 2, "verify %s/toolchain-manifest.json's outputs, place them at the cluster paths "
                      "(%s, %s), docker save the image to %s" % (work, nccl, bw, dist), common("prepare") +
                      "no_ranks\ntool prepare %s --cluster-image %s --cluster-nccl-sha %s\n" % (
@@ -389,7 +384,7 @@ def render(pl: dict, commands: bool = False) -> str:
         if commands and a["kind"] == "script":
             out += ["      | " + line for line in a["script"].rstrip("\n").split("\n")]
         elif commands and a["kind"] == "stream":
-            out.append("      | git archive %s | gzip | ssh HOST %s" % (pl["tree"][:12], a["remote"]))
+            out.append("      | " + _mp().render_stream(pl["tree"], a))
         elif commands and a["kind"] == "relay":
             out.append("      | ssh %s cat %s | ssh %s 'cat > %s'" % (a["from_host"], a["path"], a["host"],
                                                                        a.get("to_path", a["path"])))

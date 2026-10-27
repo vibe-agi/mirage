@@ -710,3 +710,49 @@ def test_reduced_gate_for_paged_topologies(tmp_path):
     assert r.returncode == 0 and "identity: 5 equal, 0 differ, 0 missing" in r.stdout
     r = subprocess.run(["python3", str(TP4 / "gates/compare.py"), str(ref), str(run)], capture_output=True, text=True)
     assert r.returncode == 1 and "39 missing" in r.stdout
+
+
+# ---- the source tree: one operator upload, then ring relays (build-packages, distribute-toolchain) ---------------
+SRC_SSH = r'''#!/bin/bash
+while [ "${1:-}" = -o ]; do shift 2; done
+data=$(mktemp); cat > "$data"
+printf '%s\t%s\t%s\t%s\n' "${1#*@}" "$(wc -c < "$data")" "$(sha256sum "$data" | cut -c1-64)" "$2" >> "$FAKE_SSH_LOG"
+rm -f "$data"
+'''
+
+
+@pytest.mark.parametrize("tool", ["build-packages", "distribute-toolchain"])
+def test_source_tree_is_uploaded_once_then_relayed_over_the_ring(tool, tmp_path, monkeypatch):
+    import hashlib
+    from runtime.experiments.deepseek_v41.tp4 import mirage_packages as mp
+    from runtime.experiments.deepseek_v41.tp4.bootstrap import toolchain_dist as td
+    (tmp_path / "ssh").write_text(SRC_SSH)
+    (tmp_path / "ssh").chmod(0o755)
+    monkeypatch.setenv("PATH", "%s:%s" % (tmp_path, os.environ["PATH"]))
+    monkeypatch.setenv("FAKE_SSH_LOG", str(tmp_path / "ssh.log"))
+    archive, ringcopy = os.urandom(1 << 20), (TP4 / "packages/ringcopy.py").read_bytes()
+    monkeypatch.setattr(mp, "_archive", lambda tree: archive)
+    monkeypatch.setattr(mp, "_tree_file", lambda tree, path: (ROOT / path).read_bytes())
+    cluster = mc.validate(eight(colocated=False))  # node0 -> node1..4; node4 -> node5..7 (stage leaders chained)
+    tree = "ab" * 20
+    pl = mp.plan(cluster, mp.options(cluster), tree=tree) if tool == "build-packages" else td.plan(cluster, tree=tree)
+    assert mp.Runner(cluster, pl, tmp_path / "run.log", out=open(os.devnull, "w")).execute(only=["src"]) == 0
+    calls = [line.split("\t", 3) for line in (tmp_path / "ssh.log").read_text().splitlines()]
+    sha = hashlib.sha256(archive).hexdigest()
+    # exactly one transfer of the archive leaves this machine, to the build machine
+    uploads = [c[0] for c in calls if c[2] == sha]
+    assert uploads == ["node0"]
+    # every other host gets only ringcopy.py from here (its own source arrives over the ring)
+    fetchers = [c[0] for c in calls if c[2] == hashlib.sha256(ringcopy).hexdigest()]
+    assert sorted(fetchers) == ["node%d" % i for i in range(1, 8)]
+    assert fetchers.index("node4") < min(fetchers.index("node%d" % i) for i in (5, 6, 7))  # the relay first
+    assert all(int(c[1]) < len(archive) // 8 for c in calls if c[2] != sha)  # scripts and ringcopy.py: small
+    port = 47820 if tool == "build-packages" else td.DEFAULT_PORT
+    for c in calls:
+        assert "@ARCHIVE" not in c[3], c  # the run's archive digest and size were substituted
+        if c[0] in ("node5", "node6", "node7") and "fetch" in c[3]:
+            assert "--server 10.1.%d.1:%d" % (int(c[0][-1]) - 4, port) in c[3]  # from node4, not node0
+            assert ('M="$S-%s.json"' % sha[:12]) in c[3] and ("want=%s;" % sha) in c[3]
+    serves = [a for a in pl["actions"] if a["id"].startswith("src-serve-")]
+    assert [(a["id"].split("@")[1], a["id"][10:].split("@")[0]) for a in serves] == [
+        ("node0", "node%d" % i) for i in range(1, 5)] + [("node4", "node%d" % i) for i in range(5, 8)]

@@ -706,3 +706,122 @@ def test_unbound_report_says_so():
            "expert_pack_sha256": ref["ranks"][2]["expert_pack"]["sha256"]}
     report = mp.digest_report(pl, [row])
     assert not report["pass"] and not report["units"][0]["checks"]["bound"]
+
+
+# ---- the source tree: one upload, then the ring ----------------------------------------------------------------------
+def test_source_tree_goes_up_once_then_follows_the_serve_copy_tree():
+    pl = plan_of(variant(4))
+    src = [a for a in pl["actions"] if a["id"].startswith("src")]
+    assert [a["id"] for a in src] == [
+        "src@spark-bc70",
+        "src-serve-spark-33bb@spark-bc70", "src@spark-33bb", "src-stop-spark-33bb@spark-bc70",
+        "src-serve-spark-c4e4@spark-bc70", "src@spark-c4e4", "src-stop-spark-c4e4@spark-bc70",
+        "src-serve-spark-2a59@spark-c4e4", "src@spark-2a59", "src-stop-spark-2a59@spark-c4e4"]
+    streams = [a for a in src if a["kind"] == "stream"]
+    # exactly one archive upload from the operator (to the build machine); the others get ringcopy.py (stdin)
+    assert [(a["host"], a["payload"]) for a in streams] == [("spark-bc70", "archive")] + [
+        (h, mp.RINGCOPY) for h in ("spark-33bb", "spark-c4e4", "spark-2a59")]
+    assert all(a["serial"] and a["wave"] == 1 for a in src)
+    by = {a["id"]: a for a in src}
+    assert "--server 10.10.14.41:47820" in by["src@spark-2a59"]["remote"]  # from c4e4, its serve-copy parent
+    assert "--bind 10.10.14.41:47820" in by["src-serve-spark-2a59@spark-c4e4"]["script"]
+    # a relay keeps this run's archive to serve the next hop; a leaf only needs the tree
+    assert "if tree_ok && tar_ok; then" in by["src@spark-c4e4"]["remote"]
+    assert "if tree_ok; then cat" in by["src@spark-33bb"]["remote"]
+    tree = "0123456789abcdef" * 2
+    assert all(("printf %%s %s > \"$S.part/.tree\"" % tree) in a["remote"] for a in streams)
+    out = mp.render_plan(pl, commands=True)
+    assert out.count("git archive") == 1 and out.count("git show 0123456789ab:%s" % mp.RINGCOPY) == 3
+    assert ids(plan_of(variant(1)), "src") == ["src@spark-bc70"]
+
+
+def _src_world(tmp_path: Path) -> Path:
+    """Hosts as directories (/home/null -> FAKE_ROOT/<host>), ring addresses -> localhost; stream stdin recorded."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    (bindir / "ssh").write_text(r'''#!/bin/bash
+while [ "${1:-}" = -o ]; do shift 2; done
+host=${1#*@}; cmd=$2; root=$FAKE_ROOT/$host; mkdir -p "$root"
+fix() { sed -e "s#/home/null#$root#g" -E -e 's/10\.10\.[0-9]+\.[0-9]+/127.0.0.1/g'; }
+if [ "$cmd" = "bash -s" ]; then fix | bash -s; exit; fi  # stdin, as on a host (pkill -f sees no script)
+n=$(ls "$FAKE_ROOT"/stdin.* 2>/dev/null | wc -l)
+cmd=$(printf '%s' "$cmd" | fix)
+tee "$FAKE_ROOT/stdin.$(printf %03d "$n").$host" | bash -c "$cmd"
+''')
+    (bindir / "ssh").chmod(0o755)
+    hosts = tmp_path / "hosts"
+    hosts.mkdir()
+    os.environ["FAKE_ROOT"] = str(hosts)
+    os.environ["PATH"] = "%s:%s" % (bindir, os.environ["PATH"])
+    return hosts
+
+
+def _fake_archive(stamp: int) -> bytes:
+    import io
+    import tarfile
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for name, data in ((mp.RINGCOPY, RINGCOPY.read_bytes()), ("marker.txt", b"tree contents\n")):
+            info = tarfile.TarInfo(name)
+            info.size, info.mtime = len(data), stamp  # git archive of a tree stamps the time
+            tar.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def test_source_tree_relays_over_the_ring_and_is_idempotent(tmp_path, monkeypatch):
+    """The plan's src actions run for real: fake ssh into per-host directories, ringcopy.py over localhost."""
+    monkeypatch.setenv("PATH", os.environ["PATH"])  # restored after the test
+    monkeypatch.setenv("FAKE_ROOT", "")
+    hosts = _src_world(tmp_path)
+    tree = "0123456789abcdef" * 2
+    archives = [_fake_archive(1_700_000_000), _fake_archive(1_700_000_999)]
+    assert archives[0] != archives[1]
+    monkeypatch.setattr(mp, "_tree_file", lambda t, path: (ROOT / path).read_bytes())
+    pl = plan_of(variant(4), overrides={"port": _free_port()})
+    work = pl["layout"]["work"].replace("/home/null/", "")
+    src = "%s/src-%s" % (work, tree[:12])
+    order = ["spark-bc70", "spark-33bb", "spark-c4e4", "spark-2a59"]
+
+    def run(k: int, code: int = 0) -> str:
+        monkeypatch.setattr(mp, "_archive", lambda t: archives[k])
+        log = tmp_path / ("run%d.log" % k)
+        for f in hosts.glob("stdin.*"):
+            f.unlink()
+        got = mp.Runner(mc.validate(variant(4)), pl, log, out=open(os.devnull, "w")).execute(only=["src"])
+        assert got == code, log.read_text()[-3000:]
+        return log.read_text()
+
+    def leftovers(h: str) -> list:
+        return sorted(p.name for p in (hosts / h / work).glob("src-%s-*" % tree[:12]))
+
+    text = run(0)
+    sha = hashlib.sha256(archives[0]).hexdigest()
+    sent = sorted(hosts.glob("stdin.*"))
+    # one upload of the archive from this machine (to the build machine); ringcopy.py (~10 KB) to the others
+    assert [p.name.split(".", 2)[2] for p in sent] == order
+    assert sent[0].read_bytes() == archives[0] and all(p.read_bytes() == RINGCOPY.read_bytes() for p in sent[1:])
+    for h in order:
+        d = hosts / h / src
+        assert (d / ".tree").read_text() == tree and (d / "marker.txt").read_text() == "tree contents\n", h
+        assert json.loads((hosts / h / ("%s-%s.json" % (src, sha[:12]))).read_text()) == {
+            "src-%s-%s.tar.gz" % (tree[:12], sha[:12]): {"size": len(archives[0]), "oid": "", "sha256": sha}}
+    assert text.count("unpacked (tree %s, archive sha256 %s)" % (tree, sha)) == 4
+    assert text.count("ok src-%s-%s.tar.gz" % (tree[:12], sha[:12])) == 3  # ringcopy verified each arrival
+    # 2a59 fetched from c4e4 (its serve-copy parent), which kept the archive to serve it
+    assert (hosts / "spark-c4e4" / ("%s-%s.tar.gz" % (src, sha[:12]))).read_bytes() == archives[0]
+
+    # rerun: same tree, new archive bytes (the time stamp): nothing unpacks, leaves fetch nothing, the relay
+    # (c4e4) fetches this run's archive to serve 2a59; the older archive files are removed
+    text = run(1)
+    sha1 = hashlib.sha256(archives[1]).hexdigest()
+    assert "unpacked" not in text and text.count("kept (tree %s)" % tree) == 4
+    assert text.count("ok src-%s-%s.tar.gz" % (tree[:12], sha1[:12])) == 1
+    new = "src-%s-%s." % (tree[:12], sha1[:12])
+    assert leftovers("spark-bc70") == [new + "json", new + "tar.gz"]
+    assert leftovers("spark-c4e4") == [new + "json", new + "tar.gz", new + "verified.json"]
+    assert leftovers("spark-33bb") == [new + "json"]
+
+    # a host whose src-<tree12> holds another tree is refused, never replaced
+    (hosts / "spark-33bb" / src / ".tree").write_text("f" * 40)
+    text = run(1, code=1)
+    assert "exists with another tree" in text and "FAILED src@spark-33bb" in text
