@@ -115,6 +115,8 @@ Known gaps:
   not applied; it needs a stage re-derive window (`h8r_*.sh` on that branch). Until then the H8 drafter
   is 165,675,008 B over the stages' M12 reserve (the ranks log `within_reserve=0`), so Rule H's
   accounting is short by that much; the measured MemAvailable minimum is in the release record.
+- `redeploy.sh snapshot` / `restore` read the stage files at `/home/null/tp4-overlay-1017-20261022/rank{r}`
+  (hard-coded, not `STAGES` from the conf): after any stage move, update them before relying on a restore.
 
 ## Commands
 
