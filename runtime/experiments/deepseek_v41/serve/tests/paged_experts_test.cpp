@@ -21,11 +21,16 @@ void check(bool ok, const std::string& what) {
 int main() {
   serve::TpGroupRankBudget full{}, bounded{};
   full.full_expert_residency = true;
+  full.expert_blocks = serve::tp4::expert_blocks;  // admission sets the stage's block count
   full.prewarm_blocks = 15360;
   bounded.full_expert_residency = false;
   bounded.expert_slots = 7680;
   bounded.prewarm_blocks = 1000;
   check(paged::expected_prewarm(full) == serve::tp4::expert_blocks, "full pool prewarms every block");
+  serve::TpGroupRankBudget stage = full;  // a (4,2) stage: its 20 layers' 7,680 blocks
+  stage.expert_blocks = 7680;
+  stage.prewarm_blocks = 7680;
+  check(paged::expected_prewarm(stage) == 7680, "full stage pool prewarms every block of the stage");
   check(paged::expected_prewarm(bounded) == 1000, "paged pool prewarms its admitted count");
   bounded.prewarm_blocks = 0;
   check(paged::expected_prewarm(bounded) == 0, "paged pool without prewarm");
