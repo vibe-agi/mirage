@@ -241,9 +241,13 @@ prepare() {
   mapfile -t hosts < <(uniq_hosts)
   for host in "${hosts[@]}"; do
     if [ "$P" = 1 ]; then
-      sha=$(query "$host" sha256sum "$RELEASE_DIR/target.json" | cut -d' ' -f1)
+      sha=$(query "$host" sha256sum "$RELEASE_DIR/target.json" | cut -d' ' -f1) || sha=""
     else
-      sha=$(query "$host" sh -c "cat $(targets) | sha256sum" | cut -d' ' -f1)
+      sha=$(query "$host" sh -c "cat $(targets) | sha256sum" | cut -d' ' -f1) || sha=""
+    fi
+    if [ -z "$sha" ]; then  # DRY_RUN of a first deployment: the targets were only printed, not written
+      [ "$DRY_RUN" = 1 ] || fail "no readable $(targets)on $host"
+      sha=DRY-RUN-TARGET-SHA256
     fi
     [ -z "$target_sha" ] && target_sha=$sha
     [ "$sha" = "$target_sha" ] || fail "$(targets)differ on $host"
@@ -302,8 +306,13 @@ rank_argv() {  # process index -> the docker create argv on stdout (one word per
   local i=$1 host=${HOSTS[$1]} stage=${STAGES[$1]} locals peers ports deployment nonce
   local s=$(($1 / 4)) r=$(($1 % 4)) lead=$((4 * ($1 / 4))) port
   port=$(stage_port "$s")
-  deployment=$(query "$host" cat "$RELEASE_DIR/deployment")
-  nonce=$(query "$host" cat "$RELEASE_DIR/operator-nonce")
+  if [ "$DRY_RUN" = 1 ]; then  # a first deployment's prepare was only printed: placeholders, plan continues
+    deployment=$(query "$host" cat "$RELEASE_DIR/deployment" 2>/dev/null) || deployment=DRY-RUN-DEPLOYMENT
+    nonce=$(query "$host" cat "$RELEASE_DIR/operator-nonce" 2>/dev/null) || nonce=DRY-RUN-NONCE
+  else
+    deployment=$(query "$host" cat "$RELEASE_DIR/deployment")
+    nonce=$(query "$host" cat "$RELEASE_DIR/operator-nonce")
+  fi
   if [ "$r" = 0 ]; then
     locals="${LEADER_ADDR[$((lead + 1))]},${LEADER_ADDR[$((lead + 2))]},${LEADER_ADDR[$((lead + 3))]}"
     peers="${FOLLOWER_ADDR[$((lead + 1))]},${FOLLOWER_ADDR[$((lead + 2))]},${FOLLOWER_ADDR[$((lead + 3))]}"

@@ -1496,7 +1496,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     help="redo the steps whose name starts with this, and every step downstream of them: their "
                          "markers and the outputs they made are removed first (repeatable)")
     ap.add_argument("--rate", action="append", default=[], help="override an estimate rate, e.g. ring=2e9")
-    ap.add_argument("--log-dir", default=".", help="where build-packages.log and packages-report.json go")
+    ap.add_argument("--log-dir", default=None, help="where build-packages.log and packages-report.json go "
+                    "(default ./mirage-logs/NAME, NAME = the cluster file's name; ignored by git)")
     ap.add_argument("--no-dspark", action="store_true", help="skip the DSpark drafter")
     a = ap.parse_args(argv)
     try:
@@ -1525,7 +1526,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         sys.stdout.write(render_plan(pl, commands=a.commands))
         if a.dry_run or a.commands:
             return 0
-        log_dir = Path(a.log_dir)
+        log_dir = Path(a.log_dir) if a.log_dir else Path("mirage-logs") / cluster["name"]
         log_dir.mkdir(parents=True, exist_ok=True)
         return Runner(cluster, pl, log_dir / "build-packages.log").execute(a.only, a.start_at)
     except (mc.ClusterError, PackagesError) as e:

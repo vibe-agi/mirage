@@ -424,6 +424,64 @@ def test_check_reports_host_problems(tmp_path):
     assert r.returncode == 1 and "PROBLEM image sha256:x missing" in r.stdout and "check FAIL" in r.stdout
 
 
+def test_check_asks_each_host_for_the_files_and_devices_it_needs(tmp_path):
+    ok = {"problems": [], "notes": ["running Mirage rank containers: mirage-x-r0 (stop them ...)"],
+          "ok": ["ring enp1s0f0np0 10.10.12.11/24 up, spark-33bb (10.10.12.21) answers", "nccl_ib_hca rocep1s0f0"],
+          "containers": ["mirage-x-r0"], "gpu": "NVIDIA GB10", "mem_total": 130_600_000_000,
+          "mem_available": 100 * 2**30, "disk_free": 2**40, "docker": "28.0"}
+    f = fake_ssh(tmp_path, json.dumps(ok))
+    r = run_cli(["check", str(OURS)], f["env"])
+    assert r.returncode == 0 and "check PASS" in r.stdout, r.stdout + r.stderr  # containers are informational
+    assert "  OK ring enp1s0f0np0 10.10.12.11/24 up" in r.stdout and "note: running Mirage rank containers" in r.stdout
+    calls = [json.loads(shlex.split(line.split("\t")[1])[2]) for line in f["log"].read_text().splitlines()]
+    hosts = [m["host"] for m in ours()["machines"]]
+    by_host = dict(zip(hosts, calls))
+    man = json.loads((TP4 / "packages/official-1017-manifest.json").read_text())
+    assert all(a["hcas"] == ours()["network"]["nccl_ib_hca"] for a in calls)
+    build = by_host[ours()["build"]["machine"]]
+    assert build["checkpoint_files"] == {k: v["size"] for k, v in man.items()} and len(build["checkpoint_files"]) == 83
+    rank0 = by_host[hosts[0]]
+    assert sorted(rank0["checkpoint_files"]) == sorted(
+        [k for k in man if re.match(r"model-0004[78]-of-00048\.safetensors$", k)] + ["tokenizer.json"])
+    assert all(by_host[h]["checkpoint_files"] == {} for h in hosts[1:] if h != ours()["build"]["machine"])
+
+
+def _run_probe(tmp_path, args):
+    """CHECK_PY on this machine with fake system tools on PATH (no GPU, docker, RDMA or ring needed)."""
+    bin_ = tmp_path / "bin"
+    bin_.mkdir(exist_ok=True)
+    for tool, body in {"nvidia-smi": "echo GB10", "docker": 'case "$1" in version) echo 28;; image) echo sha256:x;; '
+                       'ps) printf "mirage-old-r1 \\nweb-1 \\n";; esac', "ip": "exit 0", "ping": "exit 0"}.items():
+        (bin_ / tool).write_text("#!/bin/bash\n" + body + "\n")
+        (bin_ / tool).chmod(0o755)
+    env = dict(os.environ, PATH="%s:%s" % (bin_, os.environ["PATH"]))
+    r = subprocess.run(["python3", "-", json.dumps(args)], input=mc.CHECK_PY, capture_output=True, text=True, env=env)
+    assert r.returncode == 0, r.stderr
+    return json.loads(r.stdout.strip().splitlines()[-1])
+
+
+def test_check_probe_verifies_checkpoint_sizes_hca_names_and_lists_rank_containers(tmp_path):
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    (ckpt / "tokenizer.json").write_bytes(b"x" * 10)
+    (ckpt / "a.safetensors").write_bytes(b"x" * 5)
+    args = {"min_mem_total": 0, "min_disk_free": 0, "work_root": str(tmp_path), "image": "img", "ports": [],
+            "nccl_lib_dir": str(tmp_path), "hcas": ["no_such_hca_0"], "checkpoint": str(ckpt),
+            "checkpoint_files": {"tokenizer.json": 10, "a.safetensors": 6, "b.safetensors": 1},
+            "checkpoint_role": "rank 0", "checkpoint_source": "build-packages ships them", "needs_checkpoint": False}
+    res = _run_probe(tmp_path, args)
+    problems = "\n".join(res["problems"])
+    assert "a.safetensors (5 B, manifest 6 B)" in problems and "tokenizer.json" not in problems
+    assert "network.nccl_ib_hca no_such_hca_0 not in /sys/class/infiniband" in problems
+    notes = "\n".join(res["notes"])
+    assert "1 of 3 files this host needs" in notes and "b.safetensors" in notes and "ships them" in notes
+    assert res["containers"] == ["mirage-old-r1"]
+    args["checkpoint_files"] = {"tokenizer.json": 10}
+    args["hcas"] = []
+    res = _run_probe(tmp_path, args)
+    assert any(line.startswith("checkpoint: all 1 files") for line in res["ok"]), res
+
+
 def test_check_probe_script_compiles():
     compile(mc.CHECK_PY, "check_py", "exec")
 
@@ -475,16 +533,33 @@ def test_scripts_parse(script):
     subprocess.run(["bash", "-n", str(TP4 / script)], check=True)
 
 
-def test_example_cluster_validates_and_names_nothing_of_ours(tmp_path):
+def test_example_cluster_fails_until_filled_from_the_bootstrap_manifest_then_validates(tmp_path):
     example = TP4 / "ops/cluster.example.json"
-    cluster = mc.load(example)
+    with pytest.raises(mc.ClusterError) as e:
+        mc.load(example)  # a stale image or NCCL digest must never pass silently
+    msg = str(e.value)
+    assert re.search(r"(?m)^image: .*fill from bootstrap manifest", msg), msg
+    assert re.search(r"(?m)^nccl\.lib_sha256: .*fill from bootstrap manifest", msg), msg
+    doc = json.loads(example.read_text())
+    doc["image"], doc["nccl"]["lib_sha256"] = "sha256:" + "ab" * 32, "cd" * 32
+    cluster = mc.validate(doc)
     assert cluster["topology"] == (4, 1)
     mc.render(cluster, tmp_path)
     c = mc.conf_values(tmp_path / "tp4.conf", ["LEADER_ADDR", "FOLLOWER_ADDR", "HOSTS"])
     assert c["FOLLOWER_ADDR"][2] == "192.168.23.3"  # rank 2 relayed through rank 1
-    ours_ = re.compile(r"spark-[0-9a-f]{4}|/home/null|\bnull\b|100\.64\.|10\.10\.|18971\.|wlP9s9")
+    # wlP9s9 is a Spark interface name (the example's nccl_bootstrap_iface), not one of our sites'.
+    ours_ = re.compile(r"spark-[0-9a-f]{4}|/home/null|\bnull\b|100\.64\.|10\.10\.|18971\.")
     for text in [example.read_text(), (tmp_path / "tp4.conf").read_text()]:
         assert not ours_.search(text), ours_.search(text)
+    assert "stage0.conf" not in example.read_text() and "Host prerequisites" not in example.read_text()
+
+
+@pytest.mark.parametrize("field,value", [("image", "mirage-v41:REPLACE-WITH-THE-IMAGE-ID"),
+                                         ("image", "fill-me"), ("nccl", {"lib_sha256": "FILL"})])
+def test_placeholders_are_refused(field, value):
+    doc = star(4)
+    doc[field] = value
+    assert "fill from bootstrap manifest" in errors(doc)
 
 
 def test_no_script_names_our_hosts_or_paths():
@@ -601,6 +676,46 @@ def test_deploy_dry_run_one_group(tmp_path):
     assert all("ssh op@node%d docker update --restart=unless-stopped mirage-demo-r%d" % (r, r) in out for r in (1, 2, 3))
     assert "tp4.sh %s/r/tp4.conf preflight" % tmp_path in out
     assert not [q for q in queries if STATE_CHANGE.search(q)]
+
+
+# A fresh cluster before bootstrap: no serve in the build tree, no release files, no stage documents yet.
+FRESH_SSH = r'''#!/bin/bash
+while [ "${1:-}" = -o ] || [ "${1:-}" = -n ]; do [ "$1" = -o ] && shift; shift; done
+host=${1#*@}; shift
+command="$*"
+printf '%s\t%s\n' "$host" "$command" >> "$FAKE_SSH_LOG"
+case "$command" in
+  *peer.key*"echo none"*) echo none ;;
+  *"find "*mirage_deepseek_v41_serve*) ;;
+  *sha256sum*|*"cat "*|*mounts.json*) echo "No such file or directory" >&2; exit 1 ;;
+  "docker ps"*|*"docker ps -a --filter label="*) ;;
+  *) echo "unexpected query: $command" >&2; exit 9 ;;
+esac
+'''
+
+
+def test_deploy_dry_run_before_bootstrap_runs_the_whole_plan(tmp_path):
+    env = deploy_env(tmp_path)
+    (tmp_path / "bin" / "ssh").write_text(FRESH_SSH)
+    (tmp_path / "cluster.json").write_text(json.dumps(star(4)))
+    r = subprocess.run(["python3", str(TP4 / "mirage_cluster.py"), "deploy", str(tmp_path / "cluster.json"), "--out",
+                        str(tmp_path / "r"), "--dry-run"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                       env=env)
+    out = r.stdout
+    assert r.returncode == 0, out[-4000:]
+    steps = ["no serve in node0:/srv/mirage/build/mirage/out/native yet",
+             "cp /srv/mirage/build/mirage/out/native/SERVE-NOT-BUILT-YET/mirage_deepseek_v41_serve "
+             "/srv/mirage/release/demo/serve.new", "tp4.sh %s/r/tp4.conf prepare" % tmp_path,
+             "tp4-ring.env", "tp4.sh %s/r/tp4.conf create" % tmp_path, "--name=mirage-demo-r3",
+             "DRY-RUN-DEPLOYMENT DRY-RUN-NONCE", "tp4.sh %s/r/tp4.conf start" % tmp_path,
+             "docker start mirage-demo-r1", "systemd-run --user --unit=mirage-demo.service", "deployed demo"]
+    at = 0
+    for step in steps:
+        found = out.find(step, at)
+        assert found >= 0, "missing or out of order: %s\n%s" % (step, out[-3000:])
+        at = found
+    queries = [line.split("\t", 1)[-1] for line in (tmp_path / "ssh.log").read_text().splitlines()]
+    assert not [q for q in queries if STATE_CHANGE.search(q)], "a state change ran under DRY_RUN"
 
 
 @pytest.mark.parametrize("machines", [1, 2])

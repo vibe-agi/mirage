@@ -1,4 +1,4 @@
-# Toolchain bootstrap (README quickstart section, draft)
+# Toolchain bootstrap (README step 3)
 
 One command builds every binary the TP4 service needs from this repository and public inputs:
 the build/run image, the patched NCCL, the serve and the Claude-compatible frontend. Each input
@@ -8,8 +8,8 @@ so the outputs land where the cluster config expects them.
 
 ## Prerequisites (every machine)
 
-The versions are those of the production hosts. The bootstrap itself has not yet run end to end
-on a host (it was validated offline: pinned inputs, dry runs, tests).
+The versions are those of the production hosts. `bootstrap.py all` ran end to end on one of them in
+8 min 44 s after the downloads (README "Results").
 
 | Item | Production hosts (recorded 2026-10-27) | Notes |
 | --- | --- | --- |
@@ -18,7 +18,7 @@ on a host (it was validated offline: pinned inputs, dry runs, tests).
 | GPU driver | 580.178.04 | CUDA 13.0 runtime in the image needs driver 580 or newer |
 | Docker | 29.6.2 with the **overlay2** image store, nvidia-container-toolkit 1.20.1 | With the containerd image store, image IDs are not config digests and `fetch` stops with instructions |
 | RDMA | rdma-core / libibverbs-dev / librdmacm-dev 50.0, libnl-3-200 and libnl-route-3-200 3.7.0, `/dev/infiniband/uverbs0..3`, `rdma_cm` | The image has no verbs. The serve build bind-mounts the host's headers and libraries read-only, and the rank containers mount them at run time |
-| Tools | python3 3.10 or newer, git, rsync, ssh between the machines | No Python packages needed |
+| Tools | python3 3.9 or newer, git (the build machine's clone) | No Python packages needed; rsync and ssh between the machines only for the legacy `bootstrap.py distribute` |
 | Disk under `WORK` | at least 15 GB free | Downloads about 2 GB, image 3.4 GB, builds about 3 GB |
 | Network (fetch only) | `snapshot.ubuntu.com`, `developer.download.nvidia.com`, `files.pythonhosted.org`, `github.com` / `raw.githubusercontent.com`, `static.rust-lang.org`, `index.crates.io` / `static.crates.io`, `nvcr.io` (CUDA base and NGC PyTorch; Docker Hub `nvidia/cuda` is the fallback for the base) | Every container build runs with `--network none` |
 
@@ -28,10 +28,11 @@ service first. The build itself uses no GPU.
 
 ## Commands
 
-Run the build on one machine (the cluster's build machine):
+Run the build on one machine (the cluster's build machine), from a clone at the commit the operator deploys
+(the `serve` step builds that clone's HEAD; `build-packages` ships the operator's):
 
 ```sh
-git clone <this repository> mirage && cd mirage
+git clone <this repository> mirage && cd mirage && git checkout COMMIT   # COMMIT: git rev-parse HEAD on the operator
 WORK=/path/to/work_root        # absolute; the cluster config's paths.work_root
 python3 runtime/experiments/deepseek_v41/tp4/bootstrap/bootstrap.py all --work "$WORK"
 ```
@@ -50,7 +51,8 @@ from its receipt:
 | `frontend` | no | cargo + closure | `WORK/frontend/mirage-model-server` (`--locked --offline`), `WORK/frontend-runtime/` (the loader, libc, libm, libgcc_s and libstdc++ the frontend runs with; `tp4.sh prepare` launches it through that loader) |
 | `manifest` | no | none | `WORK/toolchain-manifest.json`; prints the cluster-config values |
 
-Then put the printed values into the cluster config (`image`, `nccl.lib_sha256`; `nccl_lib_dir`,
+Then put the printed values into the cluster config (`image`, `nccl.lib_sha256`: the example's placeholders
+fail validation until then; `nccl_lib_dir`,
 `build_tree` and `bootstrap_work` are the `work_root` defaults; `mirage_cluster.py deploy` copies
 `WORK/frontend/mirage-model-server` and `WORK/frontend-runtime` into rank 0's release dir, the default
 `frontend_runtime_dir`) and copy the

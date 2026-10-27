@@ -61,7 +61,8 @@ the ring with the patched 2.30.7 (`tp4-ring.env`).
    `libnccl.so.2` -> it). Present on all four hosts as of 2026-10-21.
 2. `/dev/infiniband/uverbs0..3` and `rdma_cm` on every host (present); the
    containers get all five (today's get uverbs0/1 only).
-3. Rank 2 reachability through spark-33bb (non-persistent; repeat after a reboot):
+3. Rank 2 reachability through spark-33bb: our instance of CLUSTER.md "Relays" (the generic recipe and how to
+   make it persistent; ours is persistent, see Persistence below). By hand:
 
    ```sh
    # spark-2a59 (rank 0)
@@ -81,18 +82,13 @@ the ring with the patched 2.30.7 (`tp4-ring.env`).
    checkpoint on each rank's host, rank 0's Engram table shards on spark-2a59,
    and the tokenizer (`c90dfa01...`) of the official checkpoint on spark-2a59.
 
-## Deployment topologies (status 2026-10-27)
+## Deployment topologies
 
-| Machines | Status | Notes |
-| --- | --- | --- |
-| 4 Sparks (TP4) | **tested, production** | harness 66.57 tok/s, code prompt 75.3, every gate PASS (`docs/reports/2026-10-27-tp4-release.md`) |
-| 1, 2 Sparks | launchable, **untested** until the GPU window | four virtual TP4 ranks hosted on fewer machines (A3: socket collective; A4: paged expert pools, NVMe-bound, estimated ~1.5 tok/s at 1, ~5–7 at 2); `mirage_cluster.py build-packages` makes the stages paged per host, `deploy` and the reduced `gate` handle them (CLUSTER.md "Virtual ranks") |
-| 8 Sparks | in progress: launchable, not yet run | two pipeline stages of TP4 groups (layers 0–20, 20–40): same output bits, more memory and concurrency, not more single-stream speed. `mirage_cluster.py deploy` launches it on 8 machines or as 8 processes on 4 Sparks (CLUSTER.md "The (4, 2) pipeline"); CPU and DRY_RUN tested, no GPU run or gate yet |
-| 3, 5–7, 12+ Sparks | not supported | the model has one legal pipeline boundary (layer 20) and a TP group must divide the 8 `wo_a` groups |
-
-Every machine count is to produce exactly the TP4 output bits (user decision 2026-10-27: four virtual ranks
-hosted on fewer machines, or TP4 groups in pipeline stages). Plan and status: `docs/plans/2026-10-27-tp-world-n.md`
-on branch `tpn/world-n`. Rows move to "tested" only with an `ops/gate.sh` run on real hosts.
+Status and measurements of every machine count: README "Sizes" and "Results" (the one status table). Our
+production is the 4-Spark row (release gate: `docs/reports/2026-10-27-tp4-release.md`). Every machine count
+produces exactly the TP4 output bits (user decision 2026-10-27: four virtual ranks hosted on fewer machines, or
+TP4 groups in pipeline stages); the layouts are in CLUSTER.md "Topology", the plan in
+`docs/plans/2026-10-27-tp-world-n.md`. A row moves to "tested" only with a gate run on real hosts.
 
 ## Production operations (since 2026-10-27)
 
@@ -171,7 +167,10 @@ Known gap: the frontend has no TP-group provenance variant yet, so the TP4
 frontend runs without `MIRAGE_TARGET_MANIFEST`; the target is admitted
 natively on every rank (and the serve logs its digest at readiness).
 
-## Layer-range stages for pipelines of TP4 groups (plan A1, not deployed)
+## Layer-range stages for pipelines of TP4 groups (plan A1)
+
+`build-packages` runs this for 8 machines (PACKAGES.md "Topologies"); the commands below are the by-hand form
+on our live stages.
 
 `build_package.py --phase tp4-layer-range` derives rank r of pipeline stage s (layers
 `[--layer-begin, --layer-end)`) from a full TP4 rank stage. The Plan is the exact node/operand/state
@@ -232,8 +231,8 @@ stage 0 holds, so speculation across stages (A6) still has to resolve where the 
 `layer-range.json` in every stage records the parent identity and each copied extent. The control,
 profile and target carry `"pipeline": {"stages", "stage", "layer_begin", "layer_end"}`; without it
 (P = 1) every document is today's, byte for byte (`tests/test_deepseek_v41_tp4_p1_golden.py`). The serve
-does not yet admit these stages (A2: graph variant `...-tp4-pp2-stage<s>-rank<r>`, the stage profile
-kind and block counts, the boundary transfer).
+admits these stages (A2: graph variant `...-tp4-pp2-stage<s>-rank<r>`, the stage profile kind and block
+counts, the boundary transfer); README "Results" has the 8-machine functional test.
 
 ## 1017 abliteration overlay (deployed 2026-10-23)
 

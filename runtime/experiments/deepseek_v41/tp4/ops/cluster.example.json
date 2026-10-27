@@ -1,9 +1,9 @@
 {
- "_comment": "Template: four DGX Sparks on a switchless ring (A-B-C-D-A, port0<->port0 / port1<->port1 alternating). Replace hosts, user, addresses, paths, image digest, NCCL sha256 and the frontend address; see CLUSTER.md. Then: mirage_cluster.py check THIS; mirage_cluster.py render THIS --out DIR; tp4.sh DIR/stage0.conf preflight.",
+ "_comment": "Template: four DGX Sparks on a switchless ring (A-B-C-D-A, port0<->port0 / port1<->port1 alternating). Replace hosts, user, addresses, paths and the frontend address (CLUSTER.md). image and nccl.lib_sha256 fail validation until you fill them from the bootstrap manifest (README step 3). Then: mirage_cluster.py validate THIS; render THIS --out DIR writes DIR/tp4.conf.",
  "schema": "mirage.cluster.v1",
  "name": "dsv41-1017-v1",
  "ssh_user": "operator",
- "image": "mirage-v41:REPLACE-WITH-THE-IMAGE-ID",
+ "image": "FILL-FROM-BOOTSTRAP-MANIFEST",
  "machines": [
   {"host": "spark-a", "ports": [
    {"iface": "enp1s0f0np0", "address": "192.168.12.1/24", "peer": "spark-b"},
@@ -19,9 +19,9 @@
    {"iface": "enp1s0f1np1", "address": "192.168.14.4/24", "peer": "spark-a"}]}
  ],
  "network": {
-  "_comment": "spark-c (rank 2) has no cable to rank 0: route its session link through spark-b (routes on a and c, forwarding on b; README Host prerequisites 3). nccl_bootstrap_iface: an interface every host routes to every other (NCCL init only).",
+  "_comment": "spark-c (rank 2) has no cable to rank 0: its session link goes through spark-b (routes on spark-a and spark-c, forwarding on spark-b: CLUSTER.md 'Relays'). nccl_bootstrap_iface: your management interface (NCCL init only; our Sparks use wlP9s9): it must have the same name on every host and reach every other host (ip -br addr). nccl_ib_hca: the four GB10 RDMA devices of the two ring ports (CLUSTER.md 'RDMA devices').",
   "session_port": 19610,
-  "nccl_bootstrap_iface": "eth0",
+  "nccl_bootstrap_iface": "wlP9s9",
   "nccl_ib_hca": ["rocep1s0f0", "rocep1s0f1", "roceP2p1s0f0", "roceP2p1s0f1"],
   "relays": {"spark-c": "spark-b"}
  },
@@ -29,8 +29,8 @@
   "checkpoint": "/srv/models/DeepSeek-V4.1-Flash-1017",
   "work_root": "/srv/mirage"
  },
- "nccl": {"lib_sha256": "4950b7609feb1d9c57247559c1b585fd0b75036e4bd364d97e05e3e962f5a24e"},
+ "nccl": {"lib_sha256": "FILL-FROM-BOOTSTRAP-MANIFEST"},
  "frontend": {"listen": "0.0.0.0:18971", "api_key_file": "/srv/mirage/api-key"},
- "build": {"machine": "spark-c"},
+ "build": {"machine": "spark-a"},
  "serve": {"resident_states": 3}
 }

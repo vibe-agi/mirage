@@ -15,7 +15,8 @@ python3 $T/mirage_cluster.py build-packages cluster.json --download    # fetch t
 It ships the committed tree (`git archive` of HEAD; uncommitted changes are not used) to every host
 (uploaded once from the operator's machine, to the build machine; the other hosts fetch it over the ring),
 runs every model phase in the cluster's `image` with `--network none`, and leaves
-`build-packages.log` and `packages-report.json` in `--log-dir` (default: the current directory).
+`build-packages.log` and `packages-report.json` on the operator's machine in `--log-dir` (default
+`./mirage-logs/NAME/`, NAME = the cluster file's `name`; ignored by git).
 Options: `--only PREFIX` / `--from ACTION` (run part of the plan), `--rebuild STEP` (redo a step
 and everything downstream; "Resume and safety"), `--no-dspark`, `--rate K=V` (estimate rates),
 `--tree TREE-ISH`.
@@ -50,8 +51,9 @@ One central build, then the ring. The build machine reads the checkpoint once fo
 | stage 0 rank 0's host | its rank stages + the two Engram shards (`model-00047/48`, 203 GB: the serve reads Engram rows from them at run time) and `tokenizer.json`, at their `paths.checkpoint` paths |
 | every other host | its rank stages only (≈ 85 GB per full rank; ≈ 41–44 GB per layer-range rank) |
 
-Make the first machine (rank 0) the build machine when you can: the Engram shards then never cross
-the ring. Transfers use `packages/ringcopy.py` (plain TCP on the ring addresses, sha256 of every file
+Make the first machine (rank 0) the build machine when you can, or a machine cabled to it: the Engram
+shards then never cross the ring, or cross one cable and no relay. The dry run prints every host's figure,
+transient relay copies included (README "Prerequisites" has them for 1, 2, 4 and 8 machines). Transfers use `packages/ringcopy.py` (plain TCP on the ring addresses, sha256 of every file
 on arrival, `--allow` = only the destination's manifest is served). Hosts never ssh each other:
 the operator's machine starts a server on one end and the fetch on the other, hop by hop along the
 cluster's serve-copy tree (`network.serve_copy`, or derived from the cables). A relay host stores
@@ -83,8 +85,8 @@ files (`src-*`, `shards.json`, `tp4-build-plan.json`, `literals/`, `state/`, `lo
 8 machines the full parents in `parents/`) live in `paths.package_work/<name>` (default
 `{work_root}/packages/<name>`). `paths.stage_dir` must have `{rank}` in its last path component.
 
-After it: build the serve and write the target (OPERATIONS.md "Commands": `tp4_target.py --stage
-TARGET_STAGES/rank0 … --serve RELEASE_DIR/serve`), then `tp4.sh CONF preflight`.
+After it, `mirage_cluster.py deploy` writes each stage's target from the target-stage views and runs
+`tp4.sh preflight` before creating anything (README step 6).
 
 ### Resume and safety
 
@@ -137,7 +139,7 @@ last write to every stage. Large I/O is followed by a page-cache drop through th
 ```jsonc
 "paths": {"package_work": "{work_root}/packages"},  // optional; the build's working files
 "packages": {                                       // optional, every key optional
-  "dspark": true,                  // build the DSpark drafter (default true)
+  "dspark": true,                  // build the DSpark drafter (default: true for 4 machines, else false)
   "dspark_head_numerics": "fp8",   // "fp8" = H8 (production, default) or "bf16" = M12
   "tools_image": "nvcr.io/nvidia/pytorch:25.09-py3@sha256:f3b4a33f…",  // default: bootstrap/pins.json
   "literals_dir": "/abs/dir",      // optional override: the five pinned literal files instead of tp4-literals
@@ -198,35 +200,19 @@ host; ring hops run one after another.
 
 - **4 machines**: four full stages, one per host (today's production layout).
 - **8 machines**: the build machine builds the four full stages under `PACKAGE_WORK/parents`, then
-  derives stage 0 (layers 0–20, rank 0 with the Engram mounts) and stage 1 (layers 20–40, with the
-  drafter copy when `dspark`) by A1's `tp4-layer-range` and ships each to its host. Deriving on the
+  derives stage 0 (layers 0–20, rank 0 with the Engram mounts) and stage 1 (layers 20–40) by A1's
+  `tp4-layer-range` and ships each to its host. No drafter by default (`packages.dspark` defaults to
+  true only for 4 machines): the serve refuses speculation on pipeline stages, and on 4 Sparks the
+  drafter's reserve would push the co-located stage 0 rank 0 below full residency. Deriving on the
   build machine moves 8 × ~43 GB over the ring instead of 4 full stages; the full parents stay on
   the build machine (≈ 341 GB; remove them yourself once the stages are bound). When two machines of
   the cluster file are the same host (the (4, 2) layout on four Sparks), each stage process gets
-  `--resident-states 1` and the sibling's footprint as `--co-tenant-bytes` (README table). The serve
-  refuses speculation under a pipeline until A6, and admits these stages only with A2.
+  `--resident-states 1` and the sibling's footprint as `--co-tenant-bytes` (OPERATIONS.md
+  "Layer-range stages").
 - **1 or 2 machines**: the four full stages are built and shipped (each host holds the stages of its
   4/m virtual ranks, without the drafter: paged ranks refuse DSpark), made paged in place per host by
   `paged_stage.py apply-host` (A3; one call over the host's stages with the cluster's bank count, snapshot
-  under `PW/paged-snapshot/<host>`, plan in `PW/paged-<host>.json`), then bound. The interface below was
-  the request; A3 delivered `apply-host` instead of a per-rank `tp4-reprofile`.
-
-### Interface needed from A4 (paged expert pool)
-
-`build-packages` will bind m < 4 stages as soon as `build_package.py` has a profile re-derivation for
-a host that carries k = 4/m rank stages, with this contract:
-
-- `--phase tp4-reprofile --rank R --output STAGE --host-ranks K [--co-tenant-bytes F]` (or the same
-  options on `tp4-assemble`) rewrites only `tp4-profile.json` and `memory-budget.json` of an
-  assembled stage. It does not touch `model/` (the binding covers `model/` only, so an existing
-  `binding.json` stays valid) and needs no checkpoint.
-- The derived profile has `slots < expert_block_count` and `full_expert_residency: false`, with
-  `prewarm_blocks <= slots`. Its Rule H charges the other k − 1 ranks of the host once, as
-  `co_tenant_bytes` does in A1, so the OS floor and the reserve count once per host.
-- It reports `footprint_bytes` (as `tp4-layer-range --dry-run` does), so `build-packages` can pass
-  each rank its siblings' sum. The per-host rank list is already in the plan (`layout().units[*].co_tenants`).
-- `tp4-bind` then writes the activation from that profile as today, and the serve's admission
-  (`tp_group_target.cpp`, `package_runtime.cpp`) accepts it.
+  under `PW/paged-snapshot/<host>`, plan in `PW/paged-<host>.json`), then bound.
 
 ## Known limits
 
@@ -243,31 +229,13 @@ a host that carries k = 4/m rank stages, with this contract:
   the reference, so the report checks only the Expert packs for an overlay build.
 - A destination that already holds a checkpoint file at its path (e.g. the Engram shards) hashes it
   and keeps it instead of receiving it; the dry-run still counts those bytes as ring traffic.
-- 8 machines: the last stage's drafter is A1's plain copy of the parent's adopted `dspark/`, bound
-  by `tp4-dspark-bind`, which reads only that directory. A1's tests derive it from a placeholder
-  drafter, so binding a real derived drafter is first exercised in the window.
+- 8 machines with `packages.dspark: true` (not the default): the last stage's drafter is A1's plain
+  copy of the parent's adopted `dspark/`, bound by `tp4-dspark-bind`, which reads only that
+  directory. Nothing serves it yet (the serve refuses speculation on pipeline stages).
 - Our cluster file (`ops/cluster.ours.json`) names the live overlay stages as `stage_dir` and
   `target_stages`: `build-packages` refuses them. Build from a copy with a new `name` and `stage_dir`.
-- Not yet run on the GPU: whether the NGC image's torch (2.9.0a0+50eac81, CUDA 13.0) reproduces the
-  pinned CUDA RoPE table (`05106ae8…`; the 2026-10-21 table came from another torch build). The
-  literals step fails closed if not; the fallback is `packages.literals_dir`. Check it first in a
-  window (below).
-
-## Window commands (the tools image, once)
-
-The service must be stopped on the build machine (no rank containers). On the build machine:
-
-```sh
-T=nvcr.io/nvidia/pytorch:25.09-py3@sha256:f3b4a33fd60d5e0358287bb44d57e91eda45e8f1681fef1bfd6c969371417130
-docker run --rm --pull=never --network none --gpus all --user "$(id -u):$(id -g)" --entrypoint python3 "$T" -c \
-  'import numpy, sympy, torch; print(torch.__version__, numpy.__version__, sympy.__version__, torch.cuda.is_available())'
-```
-
-Then, from the operator's machine, the literals alone (about 3 minutes plus the checkpoint verification;
-it stops with "generated literal differs from its pin" if a byte moves):
-
-```sh
-python3 runtime/experiments/deepseek_v41/tp4/bootstrap/bootstrap.py fetch --work WORK_ROOT   # on the build machine
-python3 runtime/experiments/deepseek_v41/tp4/mirage_cluster.py build-packages CLUSTER.json \
-  --only preflight@BUILD_HOST --only src@BUILD_HOST --only checkpoint --only plan
-```
+- The NGC image's torch (2.9.0a0+50eac81, CUDA 13.0) reproduced the pinned CUDA RoPE table
+  (`05106ae8…`) and the other four literals (`packages-report.json` PASS, README "Results"). Should a
+  later image differ, the literals step fails closed ("generated literal differs from its pin"); the
+  fallback is `packages.literals_dir`. To check the literals alone: `build-packages CLUSTER.json --only
+  preflight@BUILD_HOST --only src@BUILD_HOST --only checkpoint --only plan`.

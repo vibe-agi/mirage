@@ -403,7 +403,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--tree", default="HEAD", help="git tree-ish to unpack on the machines (default HEAD)")
     ap.add_argument("--only", action="append", help="run only actions whose id starts with this (repeatable)")
     ap.add_argument("--from", dest="start_at", help="start at this action id")
-    ap.add_argument("--log-dir", default=".", help="where distribute-toolchain.log goes")
+    ap.add_argument("--log-dir", default=None, help="where distribute-toolchain.log goes "
+                    "(default ./mirage-logs/NAME, NAME = the cluster file's name; ignored by git)")
     a = ap.parse_args(argv)
     try:
         cluster = mc.load(a.cluster)
@@ -415,7 +416,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         sys.stdout.write(render(pl, commands=a.commands))
         if a.dry_run or a.commands:
             return 0
-        log_dir = Path(a.log_dir)
+        log_dir = Path(a.log_dir) if a.log_dir else Path("mirage-logs") / cluster["name"]
         log_dir.mkdir(parents=True, exist_ok=True)
         return mp.Runner(cluster, pl, log_dir / "distribute-toolchain.log").execute(a.only, a.start_at)
     except (mc.ClusterError, mp.PackagesError, DistError) as e:

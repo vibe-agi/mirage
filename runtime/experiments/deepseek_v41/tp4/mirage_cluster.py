@@ -8,10 +8,11 @@ renders from that file.
 
   mirage_cluster.py validate CLUSTER.json            schema + topology only (no host access)
   mirage_cluster.py topology M                       (hosts per stage, stages) for M machines, or why not
-  mirage_cluster.py render CLUSTER.json --out DIR    DIR/topology.json + DIR/stage{s}.conf (tp4.sh confs)
+  mirage_cluster.py render CLUSTER.json --out DIR    DIR/topology.json + DIR/tp4.conf (the tp4.sh conf)
   mirage_cluster.py check CLUSTER.json               validate, then read-only ssh probes of every machine:
-                                                     GPU, MemTotal, disk free, docker, image, ring links,
-                                                     RDMA devices, NCCL library, checkpoint
+                                                     GPU, MemTotal, disk free, docker, image, running rank
+                                                     containers, ring links, RDMA devices and nccl_ib_hca
+                                                     names, NCCL library, the checkpoint files it needs
   mirage_cluster.py status CLUSTER.json              per machine: this generation's containers, MemAvailable;
                                                      rank 0's unit and /healthz
   mirage_cluster.py persist CLUSTER.json --out DIR   the rank-0 autostart script + systemd user unit
@@ -48,6 +49,8 @@ IFACE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,15}$")
 HCA_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
 SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 IMAGE_RE = re.compile(r"^\S+$")
+# The example's values that bootstrap prints (cluster_config of WORK/toolchain-manifest.json): never valid.
+PLACEHOLDER_RE = re.compile(r"FILL|REPLACE", re.IGNORECASE)
 
 PATH_KEYS = ("checkpoint", "work_root", "release_dir", "stage_dir", "snapshot_dir", "build_tree", "gpu_lock",
              "gates_dir", "persist_dir", "target_stages", "target_work_dir", "nccl_lib_dir",
@@ -182,6 +185,9 @@ def validate(raw: Any) -> dict:
     name = _str(p, "name", doc.get("name"), NAME_RE)
     user = _str(p, "ssh_user", doc.get("ssh_user"), USER_RE)
     image = _str(p, "image", doc.get("image"), IMAGE_RE)
+    if isinstance(image, str) and PLACEHOLDER_RE.search(image):
+        p.add("image", "%r is a placeholder: fill from bootstrap manifest (`bootstrap.py all` prints it; "
+              "WORK/toolchain-manifest.json cluster_config.image)" % image)
 
     # machines and their ring ports
     machines = doc.get("machines")
@@ -287,7 +293,12 @@ def validate(raw: Any) -> dict:
 
     nccl = _obj(p, "nccl", doc.get("nccl"))
     p.unknown("nccl", nccl, ("lib_sha256",))
-    nccl_sha = _str(p, "nccl.lib_sha256", nccl.get("lib_sha256"), SHA_RE)
+    if isinstance(nccl.get("lib_sha256"), str) and PLACEHOLDER_RE.search(nccl["lib_sha256"]):
+        p.add("nccl.lib_sha256", "%r is a placeholder: fill from bootstrap manifest (`bootstrap.py all` prints it; "
+              "WORK/toolchain-manifest.json cluster_config.nccl.lib_sha256)" % nccl["lib_sha256"])
+        nccl_sha = None
+    else:
+        nccl_sha = _str(p, "nccl.lib_sha256", nccl.get("lib_sha256"), SHA_RE)
 
     fe = _obj(p, "frontend", doc.get("frontend"))
     p.unknown("frontend", fe, ("listen", "api_key_file"))
@@ -932,24 +943,64 @@ if res["disk_free"] < a["min_disk_free"]:
 if not os.path.isdir(root): res["notes"].append("work_root %s does not exist yet" % root)
 rc, out = run("docker", "version", "--format", "{{.Server.Version}}")
 res["docker"] = out if rc == 0 else None
+res["ok"] = []
 if rc != 0: res["problems"].append("docker unusable by this user: " + out[-200:])
-elif run("docker", "image", "inspect", "--format", "{{.Id}}", a["image"])[0] != 0:
-    res["problems"].append("image %s missing" % a["image"])
-for dev in ["rdma_cm"] + ["uverbs%d" % i for i in range(4)]:
-    if not os.path.exists("/dev/infiniband/" + dev): res["problems"].append("missing /dev/infiniband/" + dev)
+else:
+    if run("docker", "image", "inspect", "--format", "{{.Id}}", a["image"])[0] != 0:
+        res["problems"].append("image %s missing (distribute-toolchain loads it)" % a["image"])
+    else: res["ok"].append("image " + a["image"])
+    # Running Mirage rank containers (the test of build-packages' and distribute-toolchain's preflights):
+    # informational here; builds and distribution refuse to run beside one.
+    rc, out = run("docker", "ps", "--format", '{{.Names}} {{.Label "mirage.tp4"}}')
+    ranks = [l.split()[0] for l in out.splitlines() if l.strip() and (l.startswith("mirage-") or len(l.split()) > 1)]
+    res["containers"] = ranks
+    if ranks: res["notes"].append("running Mirage rank containers: %s (stop them before build-packages, "
+                                  "distribute-toolchain or deploy)" % " ".join(ranks))
+    else: res["ok"].append("no running Mirage rank container")
+devs = ["rdma_cm"] + ["uverbs%d" % i for i in range(4)]
+missing = [d for d in devs if not os.path.exists("/dev/infiniband/" + d)]
+for dev in missing: res["problems"].append("missing /dev/infiniband/" + dev)
+if not missing: res["ok"].append("/dev/infiniband: " + " ".join(devs))
+hca_missing = [h for h in a["hcas"] if not os.path.isdir("/sys/class/infiniband/" + h)]
+if hca_missing:
+    try: present = " ".join(sorted(os.listdir("/sys/class/infiniband"))) or "none"
+    except OSError: present = "none"
+    res["problems"].append("network.nccl_ib_hca %s not in /sys/class/infiniband (present: %s)" % (" ".join(hca_missing), present))
+else: res["ok"].append("nccl_ib_hca " + " ".join(a["hcas"]))
 for port in a["ports"]:
     iface = port["iface"]
     try: state = open("/sys/class/net/%s/operstate" % iface).read().strip()
     except OSError: state = "absent"
     rc, out = run("ip", "-o", "-4", "addr", "show", "dev", iface)
-    if state != "up": res["problems"].append("ring port %s is %s" % (iface, state))
-    if (" %s " % port["address"]) not in (out + " "): res["problems"].append("ring port %s lacks %s" % (iface, port["address"]))
+    good = True
+    if state != "up":
+        res["problems"].append("ring port %s is %s" % (iface, state)); good = False
+    if (" %s " % port["address"]) not in (out + " "):
+        res["problems"].append("ring port %s lacks %s" % (iface, port["address"])); good = False
     rc, _ = run("ping", "-c", "2", "-W", "2", "-I", port["address"].split("/")[0], port["peer_address"])
-    if rc != 0: res["problems"].append("ring %s -> %s (%s) does not answer" % (iface, port["peer"], port["peer_address"]))
+    if rc != 0:
+        res["problems"].append("ring %s -> %s (%s) does not answer" % (iface, port["peer"], port["peer_address"])); good = False
+    if good: res["ok"].append("ring %s %s up, %s (%s) answers" % (iface, port["address"], port["peer"], port["peer_address"]))
 lib = os.path.join(a["nccl_lib_dir"], "libnccl.so.2.30.7")
-if not os.path.isfile(lib): res["problems"].append("patched NCCL missing: " + lib)
-if not os.path.isdir(a["checkpoint"]):
-    (res["problems"] if a["needs_checkpoint"] else res["notes"]).append("checkpoint %s not on this host" % a["checkpoint"])
+if not os.path.isfile(lib): res["problems"].append("patched NCCL missing: %s (distribute-toolchain places it)" % lib)
+else: res["ok"].append("patched NCCL " + lib)
+# The checkpoint files this host needs: the build machine the whole manifest, rank 0's host the Engram shards and
+# tokenizer.json (build-packages ships them). A present file must have the manifest's size; a missing one is a
+# note naming what provides it.
+want = a.get("checkpoint_files") or {}
+if want:
+    wrong, absent = [], []
+    for rel, size in sorted(want.items()):
+        try: got = os.stat(os.path.join(a["checkpoint"], rel)).st_size
+        except OSError: absent.append(rel); continue
+        if got != size: wrong.append("%s (%d B, manifest %d B)" % (rel, got, size))
+    for w in wrong: res["problems"].append("checkpoint file differs from the pinned manifest: " + w)
+    if absent:
+        res["notes"].append("checkpoint: %d of %d files this host needs (%s) are not under %s yet; %s: %s" % (
+            len(absent), len(want), a["checkpoint_role"], a["checkpoint"], a["checkpoint_source"],
+            " ".join(absent[:4]) + (" ..." if len(absent) > 4 else "")))
+    elif not wrong:
+        res["ok"].append("checkpoint: all %d files this host needs (%s), manifest sizes" % (len(want), a["checkpoint_role"]))
 print(json.dumps(res))
 """
 
@@ -958,6 +1009,25 @@ def _ssh(cluster: dict, host: str, command: str, stdin: Optional[str] = None, ti
     return subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
                            "%s@%s" % (cluster["ssh_user"], host), command],
                           input=stdin, capture_output=True, text=True, timeout=timeout)
+
+
+def checkpoint_needs(cluster: dict, host: str) -> Tuple[Dict[str, int], str, str]:
+    """The checkpoint files HOST needs ({path: manifest size}), its role, and what provides missing ones."""
+    try:  # a sibling that imports this module: loaded only here
+        from . import mirage_packages as mp
+    except ImportError:
+        if str(HERE) not in sys.path:
+            sys.path.insert(0, str(HERE))
+        import mirage_packages as mp  # type: ignore[no-redef]
+    man = mp.manifest()
+    build = next(m["host"] for m in cluster["machines"] if m["name"] == cluster["build_machine"])
+    if host == build:
+        return ({rel: e["size"] for rel, e in man.items()}, "build machine: the whole pinned manifest",
+                "build-packages --download fetches them")
+    if host == cluster["stages"][0]["hosts"][0]:
+        return ({rel: man[rel]["size"] for rel in mp.engram_files(man)}, "rank 0: Engram shards + tokenizer.json",
+                "build-packages ships them from the build machine")
+    return {}, "", ""
 
 
 def check(cluster: dict, out=sys.stdout) -> int:
@@ -982,10 +1052,13 @@ def check(cluster: dict, out=sys.stdout) -> int:
                              if q["peer"] == mach["name"] and q["address"].network == port["address"].network)
             ports.append({"iface": port["iface"], "address": str(port["address"]), "peer": port["peer"],
                           "peer_address": peer_addr})
+        files, role, source = checkpoint_needs(cluster, mach["host"])
         args = {"min_mem_total": req.get("min_mem_total_bytes", DEFAULT_MIN_MEM_TOTAL),
                 "min_disk_free": req.get("min_disk_free_bytes", 0), "work_root": paths["work_root"],
                 "image": cluster["image"], "ports": ports, "nccl_lib_dir": paths["nccl_lib_dir"],
-                "checkpoint": paths["checkpoint"], "needs_checkpoint": mach["name"] == cluster["build_machine"]}
+                "hcas": cluster["nccl_ib_hca"], "checkpoint": paths["checkpoint"], "checkpoint_files": files,
+                "checkpoint_role": role, "checkpoint_source": source,
+                "needs_checkpoint": mach["name"] == cluster["build_machine"]}
         try:
             r = _ssh(cluster, mach["host"], "python3 - %s" % _q(json.dumps(args)), stdin=CHECK_PY)
             res = json.loads(r.stdout.strip().splitlines()[-1]) if r.returncode == 0 else None
@@ -999,6 +1072,8 @@ def check(cluster: dict, out=sys.stdout) -> int:
         print("== %s (%s): gpu=%s mem_total=%.1fGiB mem_available=%.1fGiB disk_free=%.0fGiB docker=%s" % (
             mach["name"], mach["host"], res.get("gpu"), res["mem_total"] / 2**30, res["mem_available"] / 2**30,
             res["disk_free"] / 2**30, res.get("docker")), file=out)
+        for line in res.get("ok", []):
+            print("  OK " + line, file=out)
         for note in res["notes"]:
             print("  note: " + note, file=out)
         for problem in res["problems"]:

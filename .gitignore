@@ -5,6 +5,8 @@ __pycache__/
 .ruff_cache/
 .venv/
 .codegraph/
+# build-packages / distribute-toolchain logs and reports on the operator's machine.
+mirage-logs/
 # Local native/Rust build caches are not source artifacts.
 target/
 CMakeFiles/

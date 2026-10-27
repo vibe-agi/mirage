@@ -268,3 +268,19 @@ def test_executor_runs_the_plan_through_the_operator(tmp_path, monkeypatch):
     assert hosts.count("null@spark-bc70") >= 1 + 1 + 3 + 3 + 3 * 2  # preflight, prepare, have-out, ship manifests, serve/stop
     log = (tmp_path / "distribute-toolchain.log").read_text()
     assert log.index("==> install@spark-2a59") > log.index("==> relay-clean-spark-2a59@spark-c4e4")
+
+
+def test_log_defaults_to_mirage_logs_name(tmp_path, monkeypatch, capsys):
+    seen = []
+
+    class FakeRunner:
+        def __init__(self, cluster, pl, log_path):
+            seen.append(Path(log_path))
+
+        def execute(self, only, start_at):
+            return 0
+
+    monkeypatch.setattr(mp, "Runner", FakeRunner)
+    monkeypatch.chdir(tmp_path)
+    assert td.main([str(OURS)]) == 0
+    assert seen == [Path("mirage-logs/%s/distribute-toolchain.log" % ours()["name"])]

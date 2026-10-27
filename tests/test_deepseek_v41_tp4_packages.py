@@ -1007,3 +1007,25 @@ def test_rebuild_runs_its_forget_actions_whatever_only_and_from_say(tmp_path, mo
     calls.unlink()
     assert runner.execute(start_at="report@spark-bc70") == 0
     assert calls.read_text().splitlines()[0] == "null@spark-33bb ACTION=forget"
+
+
+def test_log_and_report_default_to_mirage_logs_name(tmp_path, monkeypatch):
+    """Not the repository root: ./mirage-logs/<cluster name>/ (ignored by git), or --log-dir."""
+    path = tmp_path / "m4.json"
+    path.write_text(json.dumps(variant(4)))
+    seen = []
+
+    class FakeRunner:
+        def __init__(self, cluster, pl, log_path):
+            seen.append(Path(log_path))
+
+        def execute(self, only, start_at):
+            return 0
+
+    monkeypatch.setattr(mp, "Runner", FakeRunner)
+    monkeypatch.chdir(tmp_path)
+    assert mp.main([str(path)]) == 0
+    assert mp.main([str(path), "--log-dir", str(tmp_path / "elsewhere")]) == 0
+    assert seen == [Path("mirage-logs/q2-m4/build-packages.log"), tmp_path / "elsewhere/build-packages.log"]
+    assert (tmp_path / "mirage-logs/q2-m4").is_dir()
+    assert "mirage-logs/" in (ROOT / ".gitignore").read_text().splitlines()

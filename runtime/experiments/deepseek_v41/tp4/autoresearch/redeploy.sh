@@ -71,7 +71,10 @@ build() {
 ring_copy() {
   local f files=("$@") want got hop from addr to serving="" addrs h
   declare -A sha=()
-  for f in "${files[@]}"; do sha[$f]=$(on "$BUILD_HOST" "sha256sum $REL/$f | cut -d' ' -f1"); done
+  # DRY_RUN: the files were not copied into $REL (only printed), so there is nothing to hash yet.
+  for f in "${files[@]}"; do
+    if [ "$DRY_RUN" = 1 ]; then sha[$f]="(dry-run)"; else sha[$f]=$(on "$BUILD_HOST" "sha256sum $REL/$f | cut -d' ' -f1"); fi
+  done
   ring_serve() { do_on "$1" "cd $REL && for ip in $2; do nohup timeout 900 python3 -m http.server 47811 --bind \$ip >/dev/null 2>&1 & done; sleep 1"; }
   ring_fetch() { do_on "$1" "curl -sf --noproxy '*' -m 600 -o $REL/$3 http://$2:47811/$3 && chmod 755 $REL/$3 && sha256sum $REL/$3 | cut -d' ' -f1"; }
   for hop in "${SERVE_COPY[@]}"; do read -r from addr to <<<"$hop"
@@ -90,9 +93,16 @@ ring_copy() {
 
 # The new serve from BUILD_TREE (SERVE_PATH on BUILD_HOST: another tree's, for an A/B) as $REL/serve.new everywhere.
 copy_serve() {
-  local serve=${SERVE_PATH:-}; [ -n "$serve" ] || serve=$(on "$BUILD_HOST" "find $BUILD_TREE/out/native -type f -name mirage_deepseek_v41_serve | head -1")
-  [ -n "$serve" ] || { echo "serve binary not found in the $BUILD_HOST build tree" >&2; exit 1; }
-  echo "serve $(on "$BUILD_HOST" "sha256sum $serve | cut -d' ' -f1")" >&2
+  local serve=${SERVE_PATH:-}; [ -n "$serve" ] || serve=$(on "$BUILD_HOST" "find $BUILD_TREE/out/native -type f -name mirage_deepseek_v41_serve 2>/dev/null | head -1" </dev/null || true)
+  if [ -z "$serve" ] && [ "$DRY_RUN" = 1 ]; then
+    # Before bootstrap (or on a fresh build machine) the plan still runs to the end, with a placeholder path.
+    serve="$BUILD_TREE/out/native/SERVE-NOT-BUILT-YET/mirage_deepseek_v41_serve"
+    echo "# (dry run) no serve in $BUILD_HOST:$BUILD_TREE/out/native yet (bootstrap.py all builds it); placeholder $serve" >&2
+  elif [ -z "$serve" ]; then
+    echo "serve binary not found in the $BUILD_HOST build tree ($BUILD_TREE/out/native): run bootstrap.py all there" >&2; exit 1
+  else
+    echo "serve $(on "$BUILD_HOST" "sha256sum $serve | cut -d' ' -f1" </dev/null)" >&2
+  fi
   do_on "$BUILD_HOST" "mkdir -p $REL && cp $serve $REL/serve.new && chmod 755 $REL/serve.new"
   ring_copy serve.new "$@"
 }
