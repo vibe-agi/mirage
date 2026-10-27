@@ -1643,8 +1643,12 @@ std::unique_ptr<Rank> activate_resources(std::uint32_t rank, const fs::path& man
   if (!pipeline && !target_manifest && prefill::expert_backend_from_environment(std::getenv("MIRAGE_V41_EXPERT_BACKEND")) ==
            mirage::backends::deepseek_v41_ffn::V41ExpertBackend::nvfp4_v1)
     throw std::runtime_error("NVFP4 requires a validated MIRAGE_TARGET_MANIFEST");
+  // Module A2: a TP4 group pipeline stage holds the lane scratch of its layers only.
+  const bool group_stage = group != nullptr && group->pipelined();
   const auto bank_config = pipeline ? prefill::pipeline_bank_config(*pipeline) :
-      serving ? prefill::resident_config(manifest) : model::ConversationStateConfig{};
+      serving ? (group_stage ? prefill::resident_config(manifest, group->pipeline.layer_begin, group->pipeline.layer_end)
+                             : prefill::resident_config(manifest))
+              : model::ConversationStateConfig{};
   auto result = std::make_unique<Rank>();
   result->rank = rank;
   if(pipeline) result->pipeline_admission=*pipeline;
@@ -1725,12 +1729,13 @@ std::unique_ptr<Rank> activate_resources(std::uint32_t rank, const fs::path& man
   // Activation ceiling; a Package that binds the row stores on rank 1 too (a
   // central Package run rank-locally) leaves them unused there.
   std::optional<EngramHashHost> hash;
-  const bool engram_owner=rank==0 && (!pipeline || pipeline->spec.stage==0);
+  const bool engram_owner=rank==0 && (!pipeline || pipeline->spec.stage==0) && (!group_stage || group->pipeline.stage==0);
   if (engram_owner && facts.artifacts) hash = engram_hash_host(manifest);
   const model::ModelArtifactFactory artifact_factory{
       engram_owner ? engram_row_cache_bytes : 0,
       [raw, &hash](std::span<const model::BoundModelArtifact> artifacts) {
-        if (raw->rank != 0 || (raw->pipeline_admission && raw->pipeline_admission->spec.stage!=0)) return;
+        if (raw->rank != 0 || (raw->pipeline_admission && raw->pipeline_admission->spec.stage!=0) ||
+            (raw->group_target && raw->group_target->pipeline.stage != 0)) return;
         const auto& group_target = raw->group_target;
         const auto expected_model = group_target ? std::string_view(group_target->model_id) : raw->pipeline_admission ? std::string_view(raw->pipeline_admission->activation().source_model_id) : raw->target_manifest ? std::string_view(raw->target_manifest->model_id) : std::string_view(model_id);
         const auto expected_revision = group_target ? std::string_view(group_target->source_revision) : raw->pipeline_admission ? std::string_view(raw->pipeline_admission->activation().source_revision) : raw->target_manifest ? std::string_view(raw->target_manifest->source_revision) : std::string_view("dba1be0a40aa45a94ad051997016db3960a90277");
@@ -1816,11 +1821,14 @@ std::unique_ptr<Rank> activate_resources(std::uint32_t rank, const fs::path& man
   // A planned prewarm (adaptive full residency) completes before readiness.
   // wait_prewarm() also returns when the cache fills early, so the snapshot
   // must show every planned Block read and ready, with no failed read. TP4
-  // has no Expert paging: all 15,360 colsplit4 blocks are planned.
-  if (group)
-    require(result->pool->snapshot().prewarm_planned == tp4::expert_blocks,
-            "V4.1 TP4 requires a full Expert prewarm (" + std::to_string(tp4::expert_blocks) + " blocks), planned " +
+  // has no Expert paging: all 15,360 colsplit4 blocks are planned (a
+  // pipeline stage: its layers' 384 each).
+  if (group) {
+    const auto blocks = prefill::tp_group_stage_geometry(*group).expert_blocks;
+    require(result->pool->snapshot().prewarm_planned == blocks,
+            "V4.1 TP4 requires a full Expert prewarm (" + std::to_string(blocks) + " blocks), planned " +
                 std::to_string(result->pool->snapshot().prewarm_planned));
+  }
   if (const auto planned = result->pool->snapshot().prewarm_planned; planned != 0) {
     const auto prewarm_started = Clock::now();
     result->pool->wait_prewarm();
@@ -1860,6 +1868,7 @@ std::unique_ptr<Rank> activate_resources(std::uint32_t rank, const fs::path& man
   // is the drafter's real host+device footprint on this UMA host, reported
   // against the M5 reserve (tp4::dspark_reserve_bytes); Rule H below covers it.
   if (const auto drafter = dspark::drafter_switch_from_environment(rank); drafter.on) {
+    require(!group_stage, "MIRAGE_V41_DSPARK=1 is refused on a pipeline stage (speculation across stages is module A6)");
     require(group != nullptr && !pipeline, "MIRAGE_V41_DSPARK=1 requires the TP4 group target (world 4)");
     require(tp4_windows_enabled(), "MIRAGE_V41_DSPARK=1 requires the device-routed Windows (MIRAGE_V41_TP4_WINDOWS=1)");
     const model::ExpertStoreFactory drafter_experts{
@@ -3324,6 +3333,309 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
   }
 }
 
+// ---- module A2: a stage of a pipeline of TP4 groups ---------------------------
+// docs/plans/2026-10-27-tp-world-n.md. P stages, each a TP4 group with its own
+// NCCL communicator and session star (the process's ordinary --cluster
+// links), the stage's layers only (the group target's "pipeline" object).
+//   * Stage 0 owns the frontend (rank 0: cursor stdio), the session replica
+//     and the Engram rows; its four ranks replay every command as today. Each
+//     rank's PipelineBridge forwards its lane's work to the same rank of the
+//     next stage: DECODE carries the token and the layer-(b-1) hc rows and
+//     pre-mix weights (replicated after every layer's R4 fold, so every lane
+//     sends identical bytes), PREFILL the super-chunk's boundary rows, and
+//     every bank mutation (select/reset/fork/restore/checkpoint) goes along.
+//   * The last stage runs its layers, the LM head (the shared BF16 head as
+//     today) and the sampler: greedy tokens return in the DECODE completion,
+//     sampled tokens in the DRAW completion, to every stage-0 lane.
+//   * Every completion carries the remote bank-inventory digest; stage 0
+//     compares it with its own before publishing anything (fail-stop).
+//   * The last stage's four ranks agree on every command over their star
+//     (PipelineAgreement) before any lane runs; a disagreement fails closed.
+//   * Lanes are TCP (the RDMA peer is not in the production build); the two
+//     processes of one lane share a host in the (4,2)-on-4-Sparks layout and
+//     use loopback. The downstream rank listens after its activation; the
+//     upstream rank connects after its own, so the first mutation only
+//     happens once both are ready.
+// Speculation, joint decode and the DSpark drafter are refused across stages.
+
+// The serve's synchronous device copies for the stage boundary (the same
+// fences as session_step: a pageable upload lands before the next run).
+prefill::PipelineCopies stage_copies() {
+  return {[](void* device, std::span<const std::byte> host) {
+            cuda(cuMemcpyHtoD(reinterpret_cast<CUdeviceptr>(device), host.data(), host.size()),
+                 "stage boundary upload failed");
+          },
+          [](std::span<std::byte> host, const void* device) {
+            cuda(cuMemcpyDtoH(host.data(), reinterpret_cast<CUdeviceptr>(device), host.size()),
+                 "stage boundary download failed");
+          },
+          [] { cuda(cuCtxSynchronize(), "stage boundary synchronization failed"); }};
+}
+
+// D2 on the last stage: the decode head runs the shared in-house BF16 kernel as
+// today's TP4 serve does with the drafter's BF16 quarter. A stage has no
+// drafter; its BF16 quarter is the target's FP32 quarter narrowed back, which
+// is exact because that quarter is the BF16 checkpoint's widening (every low
+// half is zero, checked here element by element). MIRAGE_V41_HEAD_SHARED=0
+// keeps the cuBLAS head (not today's bits).
+void bind_stage_shared_head(Rank& rank, const prefill::PipelinePlacement& placement) {
+  const auto& shared = rank.activation->shared_head;
+  if (!placement.has_head() || shared == nullptr) return;
+  constexpr std::size_t rows = vocab / tp4::world, elements = rows * hidden;
+  const auto view_id = "resident.head.weight.rank" + std::to_string(rank.rank);
+  const auto head = rank.runtime->export_operand(view_id);
+  require(head.dtype == mirage::ScalarType::fp32 && head.rank == 2 && head.shape[0] == static_cast<std::int64_t>(rows) &&
+              head.shape[1] == static_cast<std::int64_t>(hidden) && head.element_strides[1] == 1 &&
+              head.element_strides[0] == static_cast<std::int64_t>(hidden) && head.bytes >= elements * 4 &&
+              head.device != nullptr,
+          "the last stage's head view is not this rank's FP32 quarter: " + head.view_id);
+  auto owner = std::make_shared<DeviceResidentImage>();
+  owner->context = rank.context;
+  cuda(cuMemAlloc(&owner->base, elements * 2), "stage BF16 head allocation failed");
+  constexpr std::size_t chunk = std::size_t{1} << 22;  // elements per copy
+  std::vector<std::uint32_t> wide(chunk);
+  std::vector<std::uint16_t> narrow(chunk);
+  for (std::size_t at = 0; at < elements; at += chunk) {
+    const auto count = std::min(chunk, elements - at);
+    cuda(cuMemcpyDtoH(wide.data(), reinterpret_cast<CUdeviceptr>(head.device) + at * 4, count * 4),
+         "stage FP32 head download failed");
+    for (std::size_t i = 0; i < count; ++i) {
+      require((wide[i] & 0xffffU) == 0, "the FP32 head quarter is not a BF16 widening (element " +
+                                            std::to_string(at + i) + ")");
+      narrow[i] = static_cast<std::uint16_t>(wide[i] >> 16);
+    }
+    cuda(cuMemcpyHtoD(owner->base + at * 2, narrow.data(), count * 2), "stage BF16 head upload failed");
+  }
+  shared->bf16_quarter = reinterpret_cast<const void*>(owner->base);
+  shared->owner = std::move(owner);
+  std::cerr << "V4.1 stage " << placement.stage << " rank " << rank.rank
+            << " shared head: BF16 quarter narrowed from the FP32 quarter (exact, " << elements * 2 << " B)" << std::endl;
+}
+
+// One rank's stage: the session, its resident banks and V8's prefill over the
+// stage's layers, behind the pipeline's execution seam.
+class TpStageSession final : public prefill::PipelineStageExecution {
+ public:
+  TpStageSession(Rank& rank, const prefill::PrefillGateInputs& inputs, const prefill::PipelinePlacement& placement)
+      : placement_(placement),
+        session_(open(rank, placement)),
+        port_(session_),
+        config_(checked_config(port_, session_, inputs)),
+        states_(port_, state_ops(), config_, &port_),
+        prefill_(inputs, session_, states_),
+        abort_(inputs.collectives.abort) {
+    port_.set_binder([this](std::size_t slot, std::uint64_t generation) { prefill_.bind_state(slot, generation); });
+    if (placement_.has_head())
+      sampler_ = std::make_unique<v4s::TokenSampler>(nullptr, nullptr, v4s::full_logits_layout);
+  }
+  prefill::StageSpec spec() const noexcept override { return placement_.spec(); }
+  prefill::PipelinePlacement placement() const noexcept override { return placement_; }
+  std::size_t banks() const noexcept override { return session_.conversation_state_count(); }
+  void producer_step(std::int64_t token, std::span<std::byte> hidden_rows, std::span<std::byte> pre_mix) override {
+    ready(true);
+    try { prefill::pipeline_producer_step(session_, token, stage_copies(), hidden_rows, pre_mix); }
+    catch (...) { abort(); throw; }
+  }
+  std::int64_t consumer_step(std::span<const std::byte> hidden_rows, std::span<const std::byte> pre_mix) override {
+    ready(false);
+    try { return prefill::pipeline_consumer_step(session_, stage_copies(), hidden_rows, pre_mix); }
+    catch (...) { abort(); throw; }
+  }
+  std::int64_t draw(const tp2::SamplingWords& words, std::uint64_t position) override {
+    ready(false);
+    require(position == session_.snapshot().position, "stage sampling position differs");
+    try { return sampler_->draw(session_.output(1), v4s::decode_sampling(words.data()), position); }
+    catch (...) { abort(); throw; }
+  }
+  prefill::PrefillResult run_prefill(std::span<const std::int64_t> tokens,
+                                     std::span<const prefill::CheckpointTarget> checkpoints) override {
+    ready(true);
+    return prefill_.run(tokens, checkpoints);
+  }
+  prefill::PrefillResult run_consumer(std::uint64_t position, std::uint64_t rows,
+                                      std::span<const prefill::CheckpointTarget> checkpoints) override {
+    ready(false);
+    return prefill_.run_consumer(position, rows, checkpoints);
+  }
+  void boundary_import(prefill::PrefillDriver::BoundaryTransfer transfer) override {
+    prefill_.set_boundary_import(std::move(transfer));
+  }
+  void boundary_export(prefill::PrefillDriver::BoundaryTransfer transfer) override {
+    prefill_.set_boundary_export(std::move(transfer));
+  }
+  tp2::ReplicaStateSnapshot snapshot(std::size_t slot) const override {
+    require(!failed_, "stage session failed");
+    const auto s = port_.snapshot(slot);
+    return {s.generation, s.position, s.max_positions};
+  }
+  std::size_t active() const override { return port_.active(); }
+  void abort() noexcept override {
+    failed_ = true;
+    try { if (abort_) abort_(); } catch (...) {}
+  }
+  v4st::SessionStates& states() noexcept { return states_; }
+
+ private:
+  static model::ModelSession open(Rank& rank, const prefill::PipelinePlacement& placement) {
+    rank.context->bind();
+    auto session = rank.runtime->open_session();
+    prefill::validate_tp_stage_ports(placement, session);
+    require(session.snapshot().max_positions == tp4::positions && session.conversation_state_count() >= 1 &&
+                session.conversation_state_count() <= tp4::resident_states,
+            "V4.1 stage session needs the 1,048,576-position Plan and one to three resident banks");
+    return session;
+  }
+  static v4st::Config checked_config(prefill::ResidentSessionPort& port, model::ModelSession& session,
+                                     const prefill::PrefillGateInputs& inputs) {
+    auto config = state_config();  // the whole model's checkpoint policy, unchanged
+    static_cast<void>(prefill::admit_resident_checkpoints(
+        port.states(0), session.snapshot().max_positions, port.count(), config,
+        prefill::resident_budget_term(inputs.activation_manifest, "checkpoints")));
+    return config;
+  }
+  void ready(bool producer) const {
+    require(!failed_ && (producer ? placement_.exports_boundary() && placement_.first()
+                                  : placement_.imports_boundary() && placement_.last()),
+            "stage role/health differs");
+  }
+  prefill::PipelinePlacement placement_;
+  model::ModelSession session_;
+  prefill::ResidentSessionPort port_;
+  v4st::Config config_;
+  v4st::SessionStates states_;
+  prefill::PrefillSession prefill_;
+  std::function<void()> abort_;
+  std::unique_ptr<v4s::TokenSampler> sampler_;
+  bool failed_{};
+};
+
+std::string hex_digest(std::span<const std::byte> bytes);
+
+struct TpStageLane final {
+  prefill::PipelinePlacement placement;
+  prefill::TpStageLinkEndpoint endpoint;   // up (the last stage) or down (stage 0)
+  wire::Digest key{}, operator_nonce{};
+  std::string release_build_id;
+};
+
+// The pinned boundary body (link frames and boundary staging share it).
+struct PinnedBody final {
+  void* data{};
+  PinnedBody() { cuda(cuMemHostAlloc(&data, prefill::pipeline_boundary_staging_bytes, 0), "stage boundary staging failed"); }
+  ~PinnedBody() { if (data) static_cast<void>(cuMemFreeHost(data)); }
+  PinnedBody(const PinnedBody&) = delete;
+  PinnedBody& operator=(const PinnedBody&) = delete;
+  std::span<std::byte> body() const { return {static_cast<std::byte*>(data), prefill::pipeline_boundary_staging_bytes}; }
+};
+
+// Every rank of a stage: stage 0 serves (rank 0) or follows (ranks 1..3) the
+// session through its lane; the last stage executes its lane's commands.
+// Returns the close proof (stage 0: the replica's steps; the last stage: 0).
+std::uint64_t run_tp_stage(Rank& rank, tp2::ControlLink* link, prefill::PrefillGateInputs inputs,
+                           tp2::MemoryGuard* guard, const Fail& fail, const TpStageLane& lane) {
+  const auto& placement = lane.placement;
+  require(link != nullptr && guard != nullptr && inputs.stage != nullptr && *inputs.stage == placement &&
+              placement.tp_rank == rank.rank && placement.tp_world == tp4::world &&
+              lane.endpoint.downstream == placement.first() && placement.pipelined(),
+          "V4.1 stage serving inputs differ");
+  rank.context->bind();
+  bind_stage_shared_head(rank, placement);
+  TpStageSession session(rank, inputs, placement);
+  const auto banks = session.banks();
+  const auto identity =
+      prefill::tp_stage_link_identity(lane.operator_nonce, lane.release_build_id, placement, lane.endpoint.downstream, banks);
+  const tp2::EndpointConfig endpoint{{lane.endpoint.local, lane.endpoint.peer, lane.endpoint.port}, lane.key,
+                                     identity.target, identity.connection};
+  PinnedBody body;
+  // A stage prefill chunk or the first request's lazy allocations may take
+  // longer than TP2 x PP2's 30 s per exchange; fail-stop still bounds it.
+  prefill::PipelineConnection connection{endpoint.key, endpoint.deployment, endpoint.connection, identity.contract,
+                                         rank.rank, std::chrono::milliseconds(300000), std::chrono::milliseconds(5000),
+                                         tp4::world};
+  std::atomic_bool cancelled{};
+  std::cerr << "V4.1 stage " << placement.stage << "/" << placement.stages << " rank " << rank.rank << " layers ["
+            << placement.layer_begin << "," << placement.layer_end << ") banks=" << banks << ": "
+            << (placement.first() ? "connecting to " : "listening for ") << lane.endpoint.peer << ":"
+            << lane.endpoint.port << " (TCP) wire_connection=" << hex_digest(identity.connection) << std::endl;
+  // The downstream rank listens; the upstream rank retries until it does.
+  auto socket = tp2::detail::connect_peer<wire::PeerConnection>(!placement.first(), endpoint, tp2::activation_deadline(),
+                                                                cancelled, prefill::pipeline_frame_limits,
+                                                                tp2::ConnectRetry::until_deadline);
+  prefill::SocketPipelinePeer peer(*socket);
+  std::cerr << "V4.1 stage " << placement.stage << " rank " << rank.rank << " lane connected" << std::endl;
+  try {
+    if (!placement.first()) {
+      prefill::PipelineWorkerChannel channel(peer, body.body(), connection, cancelled);
+      prefill::PipelineStates states(session.states(), [&](std::size_t slot) { return session.snapshot(slot); },
+                                     [&] { session.abort(); }, rank.rank, nullptr, tp4::world);
+      prefill::PipelineAgreement agreement(*link, rank.rank, tp4::world);
+      prefill::PipelineWorker worker(
+          session, channel,
+          {[&](const prefill::Message& m) { agreement(m, channel.active_deadline()); },
+           [&](prefill::PipelineKey key, std::int64_t token) { return states.completion(key, token); },
+           [&](const prefill::PipelineMutation& m) { states.apply(m); }, [&] { return guard->sample(); }});
+      std::cerr << "V4.1 stage " << placement.stage << " rank " << rank.rank << " serving its lane" << std::endl;
+      while (worker.serve_one()) {
+      }
+      socket->close();
+      return 0;
+    }
+    prefill::PipelineLink pipeline_link(peer, body.body(), connection, cancelled);
+    prefill::PipelineStates states(session.states(), [&](std::size_t slot) { return session.snapshot(slot); },
+                                   [&] { session.abort(); }, rank.rank, &pipeline_link, tp4::world);
+    prefill::PipelineBridge bridge(session, pipeline_link, body.body(), states.producer_hooks());
+    auto hooks = prefill::pipeline_hooks(bridge);
+    hooks.label = "V4.1 stage 0";
+    hooks.memory_snapshot = [&] { return prefill::merge_memory(guard->sample(), bridge.remote_health()); };
+    const auto native_abort = hooks.command_abort;
+    hooks.command_abort = [&, native_abort] {
+      native_abort();
+      fail("stage 0 replica failed");
+    };
+    tp2::SessionReplica<prefill::PipelineStates> replica(states, rank.rank == 0 ? link : nullptr, std::move(hooks));
+    // Every stage-0 lane issues the same real inventory mutation before the
+    // hello; the last stage's lanes agree first, then return their digests.
+    states.select(states.active());
+    std::uint64_t proof{};
+    if (rank.rank != 0) {
+      proof = replica.follow(*link, guard);
+    } else {
+      replica.negotiate();
+      const auto local = replica.local_memory(), remote = replica.peer_memory();
+      require(local && remote && !local->refuse && !remote->refuse, "V4.1 stage pipeline memory admission refused");
+      tp2::warm_up(replica, std::array<std::int64_t, 3>{0, 671, 4787});
+      // Rule H at readiness on every host of both stages (each lane's health
+      // includes its last-stage partner's).
+      const auto followers = replica.peer_memory();
+      const auto own = replica.local_memory();
+      require(followers && own && followers->available >= tp4::mem_available_floor_bytes &&
+                  own->available >= tp4::mem_available_floor_bytes && !followers->refuse && !own->refuse,
+              "Rule H: a pipeline host is below 16 GiB MemAvailable after warm-up");
+      std::cerr << "V4.1 stage pipeline Rule H after warm-up: min_mem_available_gib="
+                << std::min(followers->available, own->available) / double(tp4::gib) << std::endl;
+      const auto* cursor_env = std::getenv("MIRAGE_V41_CURSOR_STDIO");
+      const bool cursor_stdio = cursor_env && std::string_view(cursor_env) == "1";
+      proof = tp2::serve_leader(
+          replica, std::string(model_id), vocab,
+          [&](std::ostream& log, const std::vector<std::uint64_t>& positions) {
+            log << "V4.1 session service ready: max_positions=" << positions.front() << " slots=" << positions.size()
+                << " vocab=" << vocab << " pipeline_stages=" << placement.stages
+                << " prefill_chunk=" << replica.max_run_tokens() << " sampling=" << replica.can_sample()
+                << " speculate=0" << std::endl;
+          },
+          std::cin, std::cout, std::cerr, guard, {}, {}, {},
+          cursor_stdio ? tp2::SessionStdioMode::cursor_v3 : tp2::SessionStdioMode::serial_v2);
+      replica.close();
+    }
+    pipeline_link.shutdown();
+    return proof;
+  } catch (...) {
+    cancelled = true;
+    fail("stage session failed: " + describe(std::current_exception()));
+    throw;
+  }
+}
+
 // V8's layer-major prefill gate (S3). Both ranks call it with their collective
 // hooks; it opens its own session and returns 0 on PASS (the close proof, so
 // ranks that disagree fail finish()).
@@ -3396,6 +3708,8 @@ struct Arguments final {
   // The --cluster endpoints (base connection identities; run_cluster binds them).
   std::vector<tp2::EndpointConfig> cluster;
   std::optional<fs::path> loopback;
+  // Module A2: --stage-link up|down LOCAL PEER PORT (a TP4 group pipeline stage).
+  std::vector<prefill::TpStageLinkEndpoint> stage_links;
 };
 
 std::size_t positive(std::string_view text, const char* what) {
@@ -3416,6 +3730,8 @@ Arguments parse(int argc, char** argv) {
     result.pipeline_release=pipeline->release_build_id;result.pipeline_nonce=pipeline->operator_nonce;
     result.pipeline_key=pipeline->key_file;result.serve=true;return result;
   }
+  // Absent (every P = 1 launch): no argument changes.
+  result.stage_links = prefill::take_stage_links(args);
   for (std::size_t index = 0; index < args.size();) {
     if (args[index] == "--cluster") {
       require(index + 6 < args.size() && result.cluster.empty(), "--cluster needs 6 values");
@@ -3437,6 +3753,7 @@ Arguments parse(int argc, char** argv) {
   }
   require(!result.cluster.empty() != static_cast<bool>(result.loopback),
           "exactly one of --cluster and --loopback is required");
+  require(result.stage_links.empty() || !result.cluster.empty(), "--stage-link needs --cluster (a TP4 group stage)");
   require(args.size() >= 2,
           "usage: ACTIVATION (--generate N OUTPUT_DIR TOKEN... | --serve-session | --prefill-gate)");
   result.activation = fs::path(std::string(args[0]));
@@ -3569,6 +3886,43 @@ std::string executable_sha256() {
   return hex_digest(digest);
 }
 
+// Module A2: a stage of a pipeline of TP4 groups serves sessions only, with
+// speculation, joint decode, the DSpark drafter and its traces off (refused,
+// not ignored), and exactly the one lane its position needs.
+TpStageLane tp_stage_lane(const Arguments& args, const prefill::TpGroupTarget& target, std::uint32_t rank) {
+  require(args.serve && !args.prefill_gate && !args.joint_gate && !args.resident_gate,
+          "a V4.1 pipeline stage serves sessions only (--serve-session)");
+  require(!prefill::speculation_from_environment().enabled,
+          "speculation across pipeline stages is not admitted (MIRAGE_V41_SPECULATE=0; module A6)");
+  for (const char* name : {"MIRAGE_V41_DSPARK", "MIRAGE_V41_JOINT_VERIFY", "MIRAGE_V41_JOINT_ROWS",
+                           "MIRAGE_CURSOR_JOINT_ROWS", "MIRAGE_V41_GO_WORD"}) {
+    const char* value = std::getenv(name);
+    require(value == nullptr || std::string_view(value).empty() || std::string_view(value) == "0",
+            std::string(name) + " is refused on a pipeline stage (set it to 0)");
+  }
+  for (const char* name : {"MIRAGE_V41_MAIN_HIDDEN_TRACE", "MIRAGE_V41_DSPARK_REPLAY"}) {
+    const char* value = std::getenv(name);
+    require(value == nullptr || *value == '\0', std::string(name) + " is refused on a pipeline stage");
+  }
+  TpStageLane lane;
+  lane.placement = prefill::tp_group_placement(target, rank);
+  prefill::validate_pipeline_placement(lane.placement);
+  require(args.stage_links.size() == 1 && args.stage_links.front().downstream == lane.placement.first(),
+          std::string("V4.1 pipeline stage ") + std::to_string(lane.placement.stage) + " needs exactly --stage-link " +
+              (lane.placement.first() ? "down" : "up") + " LOCAL PEER PORT");
+  require(!args.cluster.empty(), "a V4.1 pipeline stage needs its group's --cluster links");
+  lane.endpoint = args.stage_links.front();
+  // The operator's nonce (before the group-target transform) and key: every
+  // process of the deployment receives the same; each stage has its own target.
+  lane.key = args.cluster.front().key;
+  lane.operator_nonce = args.cluster.front().connection;
+  lane.release_build_id = target.release_build_id;
+  std::cerr << "V4.1 TP4 pipeline stage " << lane.placement.stage << "/" << lane.placement.stages << " rank " << rank
+            << " global_rank=" << lane.placement.global_rank() << " layers [" << lane.placement.layer_begin << ","
+            << lane.placement.layer_end << ")" << std::endl;
+  return lane;
+}
+
 int run_cluster(const Arguments& args) {
   const auto world = configured_world();
   const auto rank = configured_rank(world);
@@ -3576,6 +3930,7 @@ int run_cluster(const Arguments& args) {
   std::optional<TargetManifestV1> bootstrap_target;
   std::optional<prefill::TpGroupTarget> group_target;
   std::optional<prefill::TpGroupRankBudget> group_budget;
+  std::optional<TpStageLane> stage_lane;  // module A2: a pipeline stage
   const char* target_path = std::getenv("MIRAGE_TARGET_MANIFEST");
   if (world == tp4::world) {
     // The whole rank stage is admitted before NCCL: a wrong package, profile,
@@ -3597,10 +3952,15 @@ int run_cluster(const Arguments& args) {
               << " collectives=" << b.collectives_bytes << " (R4 staging " << tp4::r4_staging_bytes << ")"
               << std::endl;
     require_tp4_nccl();
-    require(!(args.serve || args.resident_gate) || prefill::resident_state_count() == tp4::resident_states,
-            "V4.1 TP4 serves " + std::to_string(tp4::resident_states) +
-                " resident banks (MIRAGE_SESSION_RESIDENT_STATES=" + std::to_string(tp4::resident_states) +
+    require(!(args.serve || args.resident_gate) || prefill::resident_state_count() == b.resident_states,
+            "V4.1 TP4 serves " + std::to_string(b.resident_states) +
+                " resident banks (MIRAGE_SESSION_RESIDENT_STATES=" + std::to_string(b.resident_states) +
                 ", side slots 0)");
+    if (group_target->pipelined()) {
+      stage_lane = tp_stage_lane(args, *group_target, rank);
+    } else {
+      require(args.stage_links.empty(), "--stage-link needs a pipeline stage target (the group target's \"pipeline\")");
+    }
     for (auto& endpoint : endpoints) {
       const auto nonce = endpoint.connection;
       endpoint.connection = prefill::tp_group_connection(nonce, *group_target);
@@ -3623,6 +3983,7 @@ int run_cluster(const Arguments& args) {
       }
     }
   }
+  require(world == tp4::world || args.stage_links.empty(), "--stage-link needs a TP4 group pipeline stage");
   // Rank 0: one link per follower; a follower: its link to rank 0.
   const auto links=tp2::star_links(std::move(endpoints),world,rank);
   // Official references and the service share one NCCL protocol. Every NCCL
@@ -3707,8 +4068,8 @@ int run_cluster(const Arguments& args) {
                           collective.world(), &Collective::broadcast};
   auto runtime = activate_rank(rank, args.activation, context, hooks, args.serve || args.resident_gate || args.joint_gate,
                                &bootstrap_target, group_target ? &*group_target : nullptr);
-  const auto inputs =
-      binding_inputs(*runtime, hooks, [&collective] { collective.abort(); }, 0, args.activation);
+  auto inputs = binding_inputs(*runtime, hooks, [&collective] { collective.abort(); }, 0, args.activation);
+  if (stage_lane) inputs.stage = &stage_lane->placement;
   std::uint64_t proof{};
   try {
     // M9a: MIRAGE_V41_DSPARK_REPLAY (with the drafter on): every rank replays
@@ -3741,7 +4102,8 @@ int run_cluster(const Arguments& args) {
       std::unique_ptr<tp2::ControlLink> link;
       if (rank == 0) link = std::make_unique<tp2::SessionStar>(links);
       else link = std::make_unique<tp2::SessionLink>(links[0], rank);
-      proof = run_session(*runtime, link.get(), inputs, &guard, fail, args.resident_gate);
+      if (stage_lane) proof = run_tp_stage(*runtime, link.get(), inputs, &guard, fail, *stage_lane);
+      else proof = run_session(*runtime, link.get(), inputs, &guard, fail, args.resident_gate);
     } else {
       const auto result = run_generation(*runtime, args.prompt, args.new_tokens, generate_passes());
       report_generation(*runtime, result,

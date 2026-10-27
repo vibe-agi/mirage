@@ -24,6 +24,7 @@
 
 #include "prefill_driver.hpp"
 #include "joint_decode_driver.hpp"
+#include "pipeline_stage.hpp"
 #include "pipeline_target.hpp"
 
 #include <cstddef>
@@ -121,6 +122,10 @@ struct PrefillGateInputs final {
   std::filesystem::path activation_manifest; // legacy directory holds memory-budget.json
   // Borrowed only during construction; authorizes stage, backend and policy.
   const AdmittedPipelineRank* pipeline{};
+  // Module A2: this rank's stage of a TP4 group pipeline (the admitted group
+  // target's "pipeline" object); null: the whole model. Borrowed during
+  // construction only; mutually exclusive with `pipeline`.
+  const PipelinePlacement* stage{};
   // Demand slots the decode's prepared Windows hold permanently (TP4): the
   // span mode's Lease sets come out of the remainder.
   std::size_t reserved_demand_slots{};

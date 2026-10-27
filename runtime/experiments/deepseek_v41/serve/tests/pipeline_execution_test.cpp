@@ -358,7 +358,7 @@ void tp4_lanes(bool disagree) {
     check(socketpair(AF_UNIX,SOCK_STREAM,0,&fds[2*r])==0);
     peers.push_back(std::make_unique<SocketPipelinePeer>(fds[2*r]));peers.push_back(std::make_unique<SocketPipelinePeer>(fds[2*r+1]));
     bodies.emplace_back(pipeline_body_capacity);bodies.emplace_back(pipeline_body_capacity);
-    const auto id=tp_stage_link_identity(nonce,release,producers[r]->where,3);
+    const auto id=tp_stage_link_identity(nonce,release,producers[r]->where,true,3);
     PipelineConnection config;config.authentication_key.fill(std::byte{1});config.target=id.target;
     config.connection_nonce=id.connection;config.contract=id.contract;config.tp_rank=r;config.tp_world=world;
     links[r]=std::make_unique<PipelineLink>(*peers[2*r],bodies[2*r],config,cancelled);
@@ -377,9 +377,18 @@ void tp4_lanes(bool disagree) {
     workers[r]=std::make_unique<PipelineWorker>(*consumers[r],*channels[r],std::move(consumer));
   }
   // A TP4 lane identity never authenticates as another lane or boundary.
-  check(tp_stage_link_identity(nonce,release,producers[0]->where,3).connection!=tp_stage_link_identity(nonce,release,producers[1]->where,3).connection);
-  check(tp_stage_link_identity(nonce,release,producers[0]->where,3).contract!=tp_stage_link_identity(nonce,release,producers[0]->where,4).contract);
-  rejects([&]{static_cast<void>(tp_stage_link_identity(nonce,release,consumers[0]->where,3));});
+  check(tp_stage_link_identity(nonce,release,producers[0]->where,true,3).connection!=tp_stage_link_identity(nonce,release,producers[1]->where,true,3).connection);
+  check(tp_stage_link_identity(nonce,release,producers[0]->where,true,3).contract!=tp_stage_link_identity(nonce,release,producers[0]->where,true,4).contract);
+  rejects([&]{static_cast<void>(tp_stage_link_identity(nonce,release,consumers[0]->where,true,3));});
+  rejects([&]{static_cast<void>(tp_stage_link_identity(nonce,release,producers[0]->where,false,3));});
+  for(std::uint32_t r=0;r<world;++r) {
+    const auto up=tp_stage_link_identity(nonce,release,producers[r]->where,true,3);
+    const auto down=tp_stage_link_identity(nonce,release,consumers[r]->where,false,3);
+    check(up.connection==down.connection && up.contract==down.contract && up.target==down.target);
+  }
+  auto other_nonce=nonce;other_nonce[0]=std::byte{1};
+  check(tp_stage_link_identity(other_nonce,release,producers[0]->where,true,3).connection!=
+        tp_stage_link_identity(nonce,release,producers[0]->where,true,3).connection);
   std::vector<std::future<void>> remote;
   std::atomic<int> worker_failures{};
   for(std::uint32_t r=0;r<world;++r)

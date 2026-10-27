@@ -157,9 +157,12 @@ pipeline_wire::Digest json_digest(const nlohmann::json& value) {
 }
 }
 TpStageLinkIdentity tp_stage_link_identity(const pipeline_wire::Digest& operator_nonce,
-    std::string_view release_build_id,const PipelinePlacement& upstream,std::size_t banks) {
-  validate_pipeline_placement(upstream);
-  check(upstream.exports_boundary() && banks>=1 && banks<=4,"stage link needs an exporting stage and 1..4 banks");
+    std::string_view release_build_id,const PipelinePlacement& self,bool downstream,std::size_t banks) {
+  validate_pipeline_placement(self);
+  check((downstream ? self.exports_boundary() : self.imports_boundary()) && banks>=1 && banks<=4,
+        "stage link needs a lane on that side of the stage and 1..4 banks");
+  struct {std::uint32_t stages,stage,layer_end,tp_world,tp_rank;} upstream{
+      self.stages,downstream?self.stage:self.stage-1,downstream?self.layer_end:self.layer_begin,self.tp_world,self.tp_rank};
   check(std::any_of(operator_nonce.begin(),operator_nonce.end(),[](auto b){return b!=std::byte{};}),"stage link nonce missing");
   static_cast<void>(pipeline_wire::parse_digest(release_build_id));
   TpStageLinkIdentity result;

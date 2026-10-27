@@ -201,8 +201,11 @@ class PipelineAgreement final {
 struct TpStageLinkIdentity final {
   pipeline_wire::Digest target{}, connection{}, contract{};
 };
+// `self` names the lane from either end: `downstream` true is self's lane to
+// stage + 1 (self exports), false its lane to stage - 1 (self imports). Both
+// ends of one lane derive the same identity.
 TpStageLinkIdentity tp_stage_link_identity(const pipeline_wire::Digest& operator_nonce,
-    std::string_view release_build_id,const PipelinePlacement& upstream,std::size_t banks);
+    std::string_view release_build_id,const PipelinePlacement& self,bool downstream,std::size_t banks);
 // `--stage-link up|down LOCAL_IP PEER_IP PORT` (one per direction the rank
 // has; stage 0 only down, the last stage only up). The downstream rank
 // listens, the upstream rank connects.
