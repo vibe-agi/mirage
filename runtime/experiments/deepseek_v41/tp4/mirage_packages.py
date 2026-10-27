@@ -39,6 +39,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -120,6 +121,215 @@ def tools_pins() -> dict:
     return json.loads(BOOTSTRAP_PINS.read_bytes())["packages_tools"]
 
 
+# ---- step keys: each step's own inputs ---------------------------------------------------------------------------
+# A step's key (its PW/state/<step>.done) hashes only what that step reads and runs (PACKAGES.md "Resume and
+# safety"): its definition (the step line + its function body: paths, flags, options as they reach the command),
+# the images it runs in, the manifest pin, the runners (dk/dkt), the keys of the steps whose outputs it reads, and
+# the code it executes: the files its definition names ($BP, `tools`, `-m MODULE`, runtime/... paths), their
+# Python import closure (every import statement, lazy ones included, + package __init__s) in the shipped tree,
+# and the data files those modules read by path (DATA_READS). A docs or test edit changes no step key.
+SRC_ROOTS = ("src/", "")      # PYTHONPATH=/src/src:/src in dk/dkt
+IMPORT_ROOTS = ("mirage", "runtime")
+# Non-Python files a module of a step's closure reads by its own path (Path(__file__) / REPO). Every closure
+# module that mentions __file__ must be listed (tests/test_deepseek_v41_tp4_packages.py checks it); [] = it only
+# sets sys.path or hashes itself. A directory entry covers its files except *.md.
+DATA_READS: Dict[str, List[str]] = {
+    BP: ["tests/fixtures/deepseek_v41_engram_hash"],
+    REL + "/full_target_build/plan_build.py": [],
+    REL + "/layer0_ffn/build_package.py": [],
+    REL + "/tp4/paged_stage.py": [],
+    REL + "/nvfp4/acquire.py": [REL + "/nvfp4/source_authority"],
+    REL + "/nvfp4/build.py": ["runtime/backends/deepseek_v41_ffn"],
+    REL + "/nvfp4/deploy.py": [REL + "/nvfp4/seccomp"],
+    REL + "/nvfp4/literals.py": [REL + "/nvfp4/literal_wheels.json", REL + "/nvfp4/probe.cu",
+                                 "tests/fixtures/deepseek_v41_engram_hash", "tests/fixtures/deepseek_v41_rope"],
+    "runtime/backends/deepseek_v41_ffn/aot/generate.py": [],
+    "src/mirage/adapters/deepseek_v41_composition_profile.py": ["src/mirage/adapters/profiles"],
+    "src/mirage/adapters/deepseek_v41_nvfp4.py": ["src/mirage/adapters/profiles"],
+}
+
+
+def blob_oid(data: bytes) -> str:
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+class SourceFiles:
+    """The files of one source tree: the shipped git tree (a run), or the working tree (dry run, tests)."""
+
+    def __init__(self, label: str, oids: Optional[Dict[str, str]], read, root: Optional[Path] = None,
+                 overrides: Optional[Dict[str, Optional[bytes]]] = None):
+        self.label, self._oids, self._read, self.root = label, oids, read, root
+        self.overrides = dict(overrides or {})
+        self._cache: Dict[str, Optional[bytes]] = {}
+
+    @classmethod
+    def git(cls, tree: str) -> "SourceFiles":
+        raw = subprocess.run(["git", "-C", str(REPO), "ls-tree", "-r", "-z", "--full-tree", tree], capture_output=True,
+                             check=True).stdout
+        oids = {}
+        for row in raw.split(b"\0"):
+            if row:
+                meta, path = row.split(b"\t", 1)
+                _mode, kind, oid = meta.split()
+                if kind == b"blob":
+                    oids[path.decode()] = oid.decode()
+        return cls("tree %s" % tree[:12], oids, lambda p: _tree_file(tree, p))
+
+    @classmethod
+    def worktree(cls, root: Path = REPO, overrides: Optional[Dict[str, Optional[bytes]]] = None) -> "SourceFiles":
+        """``overrides``: path -> bytes (an edited file) or None (a removed one), for tests."""
+        def read(path: str) -> Optional[bytes]:
+            f = root / path
+            return f.read_bytes() if f.is_file() else None
+        return cls("working tree %s" % root, None, read, root, overrides)
+
+    def read(self, path: str) -> Optional[bytes]:
+        if path in self.overrides:
+            return self.overrides[path]
+        if self._oids is not None and path not in self._oids:
+            return None
+        if path not in self._cache:
+            self._cache[path] = self._read(path)
+        return self._cache[path]
+
+    def exists(self, path: str) -> bool:
+        if path in self.overrides:
+            return self.overrides[path] is not None
+        if self._oids is not None:
+            return path in self._oids
+        if path not in self._cache:
+            self._cache[path] = self._read(path)
+        return self._cache[path] is not None
+
+    def oid(self, path: str) -> Optional[str]:
+        if self._oids is not None and path not in self.overrides:
+            return self._oids.get(path)
+        data = self.read(path)
+        return None if data is None else blob_oid(data)
+
+    def files(self, prefix: str) -> List[str]:
+        """``prefix`` itself if it is a file, else every file under the directory ``prefix``."""
+        if self.exists(prefix):
+            return [prefix]
+        if self._oids is not None:
+            got = {p for p in self._oids if p.startswith(prefix + "/")}
+        else:
+            got = set()
+            base = self.root / prefix
+            for dirpath, dirnames, names in os.walk(base):
+                dirnames[:] = [d for d in dirnames if d != "__pycache__"]
+                for n in names:
+                    if not n.endswith(".pyc"):
+                        got.add(str(Path(dirpath, n).relative_to(self.root)))
+        got |= {p for p, v in self.overrides.items() if p.startswith(prefix + "/") and v is not None}
+        got -= {p for p, v in self.overrides.items() if v is None}
+        return sorted(got)
+
+
+def _module_file(src: SourceFiles, module: str) -> Optional[str]:
+    if module.split(".")[0] not in IMPORT_ROOTS:
+        return None
+    rel = module.replace(".", "/")
+    for root in SRC_ROOTS:
+        for cand in (root + rel + ".py", root + rel + "/__init__.py"):
+            if src.exists(cand):
+                return cand
+    return None
+
+
+def _package_parts(path: str) -> List[str]:
+    rel = path[len("src/"):] if path.startswith("src/") else path
+    return rel.split("/")[:-1]
+
+
+_IMPORTS: Dict[tuple, List[str]] = {}  # (path, blob id) -> its imports
+
+
+def _imports(path: str, data: bytes) -> List[str]:
+    k = (path, blob_oid(data))
+    if k not in _IMPORTS:
+        _IMPORTS[k] = _parse_imports(path, data)
+    return _IMPORTS[k]
+
+
+def _parse_imports(path: str, data: bytes) -> List[str]:
+    import ast
+    try:
+        tree = ast.parse(data, filename=path)
+    except SyntaxError as e:
+        raise PackagesError("step code %s does not parse: %s" % (path, e))
+    out: List[str] = []
+    for node in ast.walk(tree):  # every import statement, the lazy ones in functions included
+        if isinstance(node, ast.Import):
+            out += [a.name for a in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            base = node.module or ""
+            if node.level:
+                pkg = _package_parts(path)
+                pkg = pkg[:len(pkg) - (node.level - 1)] if node.level > 1 else pkg
+                base = ".".join(pkg + ([base] if base else []))
+            out += [base] + ["%s.%s" % (base, a.name) for a in node.names if a.name != "*"]
+    return [m for m in out if m]
+
+
+def code_files(src: SourceFiles, entries: Sequence[str]) -> Dict[str, str]:
+    """path -> git blob id of everything ``entries`` execute: the import closure + DATA_READS (fails closed)."""
+    seen: Dict[str, str] = {}
+    todo = list(entries)
+    while todo:
+        path = todo.pop()
+        if path in seen:
+            continue
+        data = src.read(path)
+        if data is None:
+            raise PackagesError("step code %s is not in the %s" % (path, src.label))
+        seen[path] = src.oid(path) or blob_oid(data)
+        if not path.endswith(".py"):
+            continue
+        parts = _package_parts(path)
+        prefix = "src/" if path.startswith("src/") else ""
+        for i in range(1, len(parts) + 1):
+            init = prefix + "/".join(parts[:i]) + "/__init__.py"
+            if src.exists(init):
+                todo.append(init)
+        for module in _imports(path, data):
+            f = _module_file(src, module)
+            if f:
+                todo.append(f)
+        for d in DATA_READS.get(path, ()):
+            rows = [p for p in src.files(d) if not p.endswith(".md")]
+            if not rows:
+                raise PackagesError("%s reads %s, which is not in the %s" % (path, d, src.label))
+            for p in rows:
+                if p not in seen:
+                    seen[p] = src.oid(p) or ""
+    return dict(sorted(seen.items()))
+
+
+_ENTRY_PATH = re.compile(r"(?:\$SRC/|/src/|\$1/)((?:runtime|src/mirage)/[\w./-]+\.(?:py|json))")
+_ENTRY_MODULE = re.compile(r"(?:-m |from )((?:runtime|mirage)\.[\w.]+)")
+_ENTRY_TOOLS = re.compile(r"(?:^|[\s;(])tools\s")
+
+
+def step_entries(src: SourceFiles, definition: str) -> List[str]:
+    """The source files a step definition runs: $BP, `tools` (host_tools.py), `-m MODULE`, runtime/... paths."""
+    out = set(_ENTRY_PATH.findall(definition))
+    if "$BP" in definition:
+        out.add(BP)
+    if _ENTRY_TOOLS.search(definition):
+        out.add(TOOLS)
+    if "$MAN" in definition:
+        out.add(MANIFEST_REL)
+    if "$REF" in definition:
+        out.add(REFERENCE_REL)
+    for module in _ENTRY_MODULE.findall(definition):
+        f = _module_file(src, module)
+        if f is None:
+            raise PackagesError("step module %s is not in the %s" % (module, src.label))
+        out.add(f)
+    return sorted(out)
+
+
 # ---- what to build, where ------------------------------------------------------------------------------------
 def options(cluster: dict, overrides: Optional[dict] = None) -> dict:
     pk = dict(cluster.get("packages") or {}, **(overrides or {}))
@@ -137,6 +347,7 @@ def options(cluster: dict, overrides: Optional[dict] = None) -> dict:
                         "version": w["version"]} for w in tools["wheels"]]}
     if opts["overlay"]:
         opts["patch"] = cluster["overlay"]["patch"]
+        opts["patch_sha256"] = cluster["overlay"].get("sha256")
     return opts
 
 
@@ -347,7 +558,7 @@ def ship_sets(lay: dict, opts: dict, man: dict) -> Dict[str, dict]:
 
 
 # ---- host scripts ------------------------------------------------------------------------------------------------
-PRELUDE = r'''set -euo pipefail
+LEDGER = r'''set -euo pipefail
 PW=%(work)s; SRC=%(src)s; IMAGE=%(image)s; TOOLS_IMAGE=%(tools_image)s; KEY=%(key)s; MEM=%(memory)s
 ACTION=%(action)s
 mkdir -p "$PW/state" "$PW/logs"
@@ -358,14 +569,16 @@ no_ranks() {
     die "a Mirage rank container runs here: stop the service first (builds and binds never run beside a live rank)"
   fi
 }
-# One step = one directory or file it creates. Done -> kept; started but not done -> its partial output
-# (created by this build: the started marker proves it) is removed and the step redone; an output that
-# exists without a marker was not made by this build -> refuse.
+# One step = one directory or file it creates. KEY (set on the line before each step) is that step's own
+# key: its inputs only (PACKAGES.md "Resume and safety"). Done -> kept; done with another key -> refuse;
+# started but not done -> its partial output (created by this build: the started marker proves it) is
+# removed and the step redone; an output that exists without a marker was not made by this build -> refuse.
 step() {
   local name=$1 out=$2; shift 2
   local done_f="$PW/state/$name.done" started="$PW/state/$name.started"
+  [ -n "$KEY" ] || die "$name: no step key"
   if [ -f "$done_f" ]; then
-    [ "$(cat "$done_f")" = "$KEY" ] || die "$name was built with other inputs ($done_f); keep or remove its output $out and the marker"
+    [ "$(cat "$done_f")" = "$KEY" ] || die "$name was built with other inputs ($done_f); keep or remove its output $out and the marker (or rerun with --rebuild $name)"
     say "$name: done (kept)"; return 0
   fi
   local outs=() o; IFS='|' read -r -a outs <<<"$out"
@@ -388,7 +601,21 @@ step() {
   printf '%%s' "$KEY" > "$done_f.part" && mv "$done_f.part" "$done_f" && rm -f "$started"
   say "$name: done in $(( $(date +%%s) - t0 )) s"
 }
-DOCKER_MOUNTS=(-v "$SRC:/src:ro")
+# --rebuild: forget NAME OUT drops a step's marker and the output it created (only with a marker: it proves that).
+forget() {
+  local name=$1 out=$2 o outs=()
+  local done_f="$PW/state/$name.done" started="$PW/state/$name.started"
+  if [ ! -f "$done_f" ] && [ ! -f "$started" ]; then say "$name: not built here (nothing to forget)"; return 0; fi
+  IFS='|' read -r -a outs <<<"$out"
+  for o in "${outs[@]}"; do
+    if [ -n "$o" ] && [ -e "$o" ]; then say "$name: removing its output $o"; rm -rf -- "$o"; fi
+  done
+  rm -f "$done_f" "$started"; say "$name: forgotten (this run rebuilds it)"
+}
+'''
+
+# The runners every step command goes through (docker flags, mounts, BP): hashed into every step key.
+RUNNERS = r'''DOCKER_MOUNTS=(-v "$SRC:/src:ro")
 for d in %(rw_dirs)s; do mkdir -p "$d"; DOCKER_MOUNTS+=(-v "$d:$d"); done
 for d in %(ro_dirs)s; do DOCKER_MOUNTS+=(-v "$d:$d:ro"); done
 dk() {  # dk IMAGE [docker args --] python args...
@@ -417,6 +644,8 @@ dropcache() {
 tools() { python3 "$SRC/%(tools)s" "$@"; }
 MAN=/src/%(manifest_rel)s; REF="$SRC/%(reference_rel)s"; BP=%(bp)s
 '''
+PRELUDE = LEDGER + RUNNERS
+RUNNERS_SHA256 = hashlib.sha256(RUNNERS.encode()).hexdigest()
 
 
 def _common(cluster: dict, lay: dict, opts: dict, key: str, src: str, action: str, host: str) -> str:
@@ -461,24 +690,58 @@ def _action(aid: str, host: str, wave: int, title: str, script: str = "", *, kin
 
 
 def plan(cluster: dict, opts: dict, *, tree: str = "HEAD", download: bool = False,
-         rates: Optional[dict] = None) -> dict:
-    """The whole build as ordered actions (pure: no host access). ``tree`` names the source tree."""
+         rates: Optional[dict] = None, source: Optional[SourceFiles] = None,
+         rebuild: Sequence[str] = ()) -> dict:
+    """The whole build as ordered actions (pure: no host access). ``tree`` names the source tree, ``source`` its
+    files (the step keys' code digests; default: the working tree), ``rebuild`` steps (name prefixes) to redo."""
     rates = dict(DEFAULT_RATES, **(rates or {}))
     man = manifest()
     lay = layout(cluster, opts)
     m, p = lay["topology"]
     b, work, ckpt = lay["build_host"], lay["work"], lay["checkpoint"]
     src = "%s/src-%s" % (work, tree[:12])
-    key = hashlib.sha256(json.dumps({"tree": tree, "name": cluster["name"], "topology": lay["topology"],
-                                     "options": opts, "manifest": MANIFEST_SHA256}, sort_keys=True).encode()
-                         ).hexdigest()[:32]
+    source = source or SourceFiles.worktree()
     notes: List[str] = []
     actions: List[dict] = []
     ckpt_bytes = sum(e["size"] for e in man.values())
     shipped = ship_sets(lay, opts, man)
+    steps: Dict[str, dict] = {}
+    closures: Dict[str, Dict[str, str]] = {}  # entry file -> its code files (shared by the steps that run it)
 
     def common(aid: str, host: str) -> str:
-        return _common(cluster, lay, opts, key, src, aid, host)
+        return _common(cluster, lay, opts, "", src, aid, host)
+
+    def step(name: str, host: str, out: str, cmd: str, *, func: str = "", upstream: Sequence[str] = (),
+             resumable: bool = False, code: Sequence[str] = (), forget: Optional[str] = None,
+             marker: bool = False) -> str:
+        """Register one ledger step and return its bash (``func`` = the function the command calls)."""
+        assert name not in steps, name
+        line = "" if marker else "%sstep %s %s %s\n" % ("RESUMABLE=1 " if resumable else "", name, out, cmd)
+        definition = func + line
+        entries = tuple(sorted(set(step_entries(source, definition)) | set(code)))
+        code_map: Dict[str, str] = {}
+        for e in entries:
+            if e not in closures:
+                closures[e] = code_files(source, [e])
+            code_map.update(closures[e])
+        images = {}
+        if "\"$IMAGE\"" in definition:
+            images["image"] = cluster["image"]
+        if re.search(r"(?:^|[\s(])dkt\s", definition):
+            images["tools_image"] = opts["tools_image"] or cluster["image"]
+        missing = [u for u in upstream if u not in steps]
+        assert not missing, (name, missing)
+        inputs = {"schema": "mirage.v41.tp4-packages-step.v1", "step": name, "definition": definition,
+                  "manifest": MANIFEST_SHA256, "runners": RUNNERS_SHA256, "images": images,
+                  "code": hashlib.sha256(json.dumps(code_map, sort_keys=True).encode()).hexdigest(),
+                  "upstream": {u: steps[u]["key"] for u in upstream}}
+        if opts["overlay"] and opts["patch"] in definition:
+            inputs["overlay_sha256"] = opts.get("patch_sha256")
+        key = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()[:32]
+        steps[name] = {"name": name, "host": host, "key": key, "upstream": list(upstream), "entries": list(entries),
+                       "code_files": sorted(code_map), "forget": out if forget is None else forget,
+                       "marker": marker}
+        return func + "KEY=%s\n" % key + line
 
     # 0. preflight (read-only) and 1. the source tree, on every host involved.
     disk = {h: sum(f[1] for f in fs) for h, fs in host_files(lay, opts, man).items()}
@@ -537,19 +800,20 @@ def plan(cluster: dict, opts: dict, *, tree: str = "HEAD", download: bool = Fals
     cb = common("checkpoint", b) + "no_ranks\n"  # every container step re-checks: a unit may restart a rank
     s = cb
     if download:
-        s += ("RESUMABLE=1 step checkpoint-download '' python3 \"$SRC/%s\" download --checkpoint %s --manifest "
-              "\"$SRC/%s\" --repo %s --revision %s\n" % (TOOLS, _q(ckpt), MANIFEST_REL, MODEL_ID, REVISION))
-    s += ("step checkpoint-small \"$PW/checkpoint-small.json\" sh -c 'python3 \"$1/%s\" verify-checkpoint "
-          "--checkpoint \"$2\" --manifest \"$1/%s\" > \"$3.part\" || { cat \"$3.part\" >&2; exit 1; }; "
-          "mv \"$3.part\" \"$3\"' _ \"$SRC\" %s \"$PW/checkpoint-small.json\"\n" % (TOOLS, MANIFEST_REL, _q(ckpt)))
+        s += step("checkpoint-download", b, "''", "python3 \"$SRC/%s\" download --checkpoint %s --manifest "
+                  "\"$SRC/%s\" --repo %s --revision %s" % (TOOLS, _q(ckpt), MANIFEST_REL, MODEL_ID, REVISION),
+                  resumable=True)
+    s += step("checkpoint-small", b, "\"$PW/checkpoint-small.json\"", "sh -c 'python3 \"$1/%s\" verify-checkpoint "
+              "--checkpoint \"$2\" --manifest \"$1/%s\" > \"$3.part\" || { cat \"$3.part\" >&2; exit 1; }; "
+              "mv \"$3.part\" \"$3\"' _ \"$SRC\" %s \"$PW/checkpoint-small.json\"" % (TOOLS, MANIFEST_REL, _q(ckpt)))
     s += ("if [ -f \"$PW/shards.json\" ]; then dk \"$IMAGE\" -- -c 'import json,sys; from pathlib import Path; "
           "from mirage.adapters.deepseek_v41_tp4_experts import check_shard_receipt as c; r=json.load(open(sys.argv[2])); "
           "c(Path(sys.argv[1]), r, sorted(r[\"files\"]))' %s \"$PW/shards.json\" || die \"the checkpoint changed since "
           "$PW/shards.json was written (inode, size or time): remove that receipt and its marker to re-verify\"; fi\n"
           % _q(ckpt))
-    s += ("step checkpoint-shards \"$PW/shards.json\" dk \"$IMAGE\" -- -m runtime.experiments.deepseek_v41.nvfp4.colsplit "
-          "verify-official-shards --source %s --manifest \"$MAN\" --all-shards --output \"$PW/shards.json\" --workers 4\n"
-          "dropcache\n" % _q(ckpt))
+    s += step("checkpoint-shards", b, "\"$PW/shards.json\"", "dk \"$IMAGE\" -- -m runtime.experiments.deepseek_v41.nvfp4."
+              "colsplit verify-official-shards --source %s --manifest \"$MAN\" --all-shards --output \"$PW/shards.json\" "
+              "--workers 4" % _q(ckpt)) + "dropcache\n"
     t = (ckpt_bytes / rates["download"] if download else 0) + ckpt_bytes / rates["hash"]
     actions.append(_action("checkpoint@" + b, b, 2, "%sverify the official checkpoint (%s: manifest sizes, git ids, "
                            "sha256 of every shard -> shard receipt)" % ("download + " if download else "", _gb(ckpt_bytes)),
@@ -557,21 +821,23 @@ def plan(cluster: dict, opts: dict, *, tree: str = "HEAD", download: bool = Fals
 
     # 3. Build plan + literals
     s = common("plan", b) + "no_ranks\n"
-    s += ("step build-plan \"$PW/tp4-build-plan.json\" dk \"$IMAGE\" -- -m runtime.experiments.deepseek_v41.full_target_build."
-          "plan_build --tp-world 4 --source %s --manifest \"$MAN\" --output \"$PW/tp4-build-plan.json\"\n" % _q(ckpt))
+    s += step("build-plan", b, "\"$PW/tp4-build-plan.json\"", "dk \"$IMAGE\" -- -m runtime.experiments.deepseek_v41."
+              "full_target_build.plan_build --tp-world 4 --source %s --manifest \"$MAN\" --output "
+              "\"$PW/tp4-build-plan.json\"" % _q(ckpt))
     if opts["literals_dir"]:
-        s += ("step literals \"$PW/literals\" sh -c 'mkdir \"$2.part\" && cp -p \"$1\"/literals.json \"$1\"/*.i32 \"$1\"/*.i64 "
-              "\"$1\"/*.f32 \"$2.part\"/ && mv \"$2.part\" \"$2\"' _ %s \"$PW/literals\"\n" % _q(opts["literals_dir"]))
+        s += step("literals", b, "\"$PW/literals\"", "sh -c 'mkdir \"$2.part\" && cp -p \"$1\"/literals.json \"$1\"/*.i32 "
+                  "\"$1\"/*.i64 \"$1\"/*.f32 \"$2.part\"/ && mv \"$2.part\" \"$2\"' _ %s \"$PW/literals\""
+                  % _q(opts["literals_dir"]))
         lit_t = LITERALS / rates["copy"]
     else:
         # The pinned wheels (tokenizers) unpacked once, mounted read-only on the tools image's PYTHONPATH.
-        s += "step pydeps \"$PYDEPS\" tools unpack-wheels --out \"$PYDEPS\" %s\n" % " ".join(
-            "--wheel %s=%s" % (_q(w["path"]), w["sha256"]) for w in opts["wheels"])
-        s += ("make_literals() {\n  rm -rf \"$PW/literals.build\"; mkdir \"$PW/literals.build\"\n"
-              "  dkt \"$PW/literals.build\" --gpus all -- $BP --phase tp4-literals --source \"$CKPT\" "
-              "--literals \"$PW/literals.build/literals\"\n"
-              "  mv \"$PW/literals.build/literals\" \"$PW/literals\" && rmdir \"$PW/literals.build\"\n}\n"
-              "step literals \"$PW/literals\" make_literals\n")
+        s += step("pydeps", b, "\"$PYDEPS\"", "tools unpack-wheels --out \"$PYDEPS\" %s" % " ".join(
+            "--wheel %s=%s" % (_q(w["path"]), w["sha256"]) for w in opts["wheels"]))
+        s += step("literals", b, "\"$PW/literals\"", "make_literals", upstream=["pydeps"], func=(
+            "make_literals() {\n  rm -rf \"$PW/literals.build\"; mkdir \"$PW/literals.build\"\n"
+            "  dkt \"$PW/literals.build\" --gpus all -- $BP --phase tp4-literals --source \"$CKPT\" "
+            "--literals \"$PW/literals.build/literals\"\n"
+            "  mv \"$PW/literals.build/literals\" \"$PW/literals\" && rmdir \"$PW/literals.build\"\n}\n"))
         lit_t = rates["literals_s"]
     # The literals are checked against their pins here as well (load_tp4_literals re-checks in tp4-resident).
     s += ("python3 - \"$PW/literals\" \"$REF\" <<'PY' || die \"literals differ from their pins\"\n"
@@ -586,9 +852,10 @@ def plan(cluster: dict, opts: dict, *, tree: str = "HEAD", download: bool = Fals
     roots = sorted({x["experts_root"] for x in lay["parents"]})
     assert len(roots) == 1
     s = common("experts", b) + "no_ranks\n"
-    s += ("RESUMABLE=1 step experts %s/rank0 dk \"$IMAGE\" -- -m runtime.experiments.deepseek_v41.nvfp4.colsplit derive-colsplit4 "
-          "--source %s --manifest \"$MAN\" --shard-receipt \"$PW/shards.json\" --rank 0 --rank 1 --rank 2 --rank 3 "
-          "--output-root %s --workers 8\n" % (_q(roots[0]), _q(ckpt), _q(roots[0])))
+    s += step("experts", b, _q("|".join("%s/rank%d" % (roots[0], r) for r in range(RANKS))),
+              "dk \"$IMAGE\" -- -m runtime.experiments.deepseek_v41.nvfp4.colsplit derive-colsplit4 "
+              "--source %s --manifest \"$MAN\" --shard-receipt \"$PW/shards.json\" --rank 0 --rank 1 --rank 2 --rank 3 "
+              "--output-root %s --workers 8" % (_q(ckpt), _q(roots[0])), resumable=True, upstream=["checkpoint-shards"])
     for r in range(RANKS):
         s += ("tools check-reference --reference \"$REF\" --rank %d --experts %s/rank%d/index.json >&2\n" % (r, _q(roots[0]), r))
     s += "dropcache\n"
@@ -630,9 +897,10 @@ def plan(cluster: dict, opts: dict, *, tree: str = "HEAD", download: bool = Fals
                 "mkdir -p \"$PW/dspark-plan/s0r%d\" && cp %s/dspark/model/plan.json %s/dspark/m9a-terms.json "
                 "\"$PW/dspark-plan/s0r%d/\"" % (r, _q(final), _q(final), r)]
         fn = "build_rank_%d" % r
-        s = common("stage-r%d" % r, b) + "%s() {\n  %s\n}\n" % (fn, "\n  ".join(body))
         outs = _q(final) if not opts["overlay"] else _q(base + "|" + final)
-        s += "no_ranks\nstep stage-r%d %s %s\n" % (r, outs, fn)
+        s = common("stage-r%d" % r, b) + "no_ranks\n" + step(
+            "stage-r%d" % r, b, outs, fn, func="%s() {\n  %s\n}\n" % (fn, "\n  ".join(body)),
+            upstream=["checkpoint-shards", "build-plan", "literals", "experts"])
         if opts["overlay"]:
             s += ("[ -f %s/overlay.json ] || die \"overlay output missing\"\n" % _q(final))
         s += "dropcache\n"
@@ -659,14 +927,16 @@ def plan(cluster: dict, opts: dict, *, tree: str = "HEAD", download: bool = Fals
                                 " --dspark" if o["dspark"] else ""))
                 lines.append("say \"co-tenant %s on this host: footprint $co B\"" % o["id"])
             fn = "derive_%s" % u["id"]
+            reads = ["stage-r%d" % u["rank"]] + ["stage-r%d" % o["rank"] for o in sib if o["rank"] != u["rank"]]
             body = "\n  ".join(lines + [
                 "dk \"$IMAGE\" -- $BP --phase tp4-layer-range --rank %d --parent-stage %s --stages 2 --stage %d "
                 "--layer-begin %d --layer-end %d --output %s --expert-pack %s %s%s%s"
                 % (u["rank"], _q(parent["dir"]), u["stage"], u["layers"][0], u["layers"][1], _q(u["dir"]),
                    _q(parent["expert_pack"]), states, " --co-tenant-bytes \"$co\"" if sib else "",
                    " --dspark" if u["dspark"] else "")])
-            s = common("layer-" + u["id"], b) + "%s() {\n  %s\n}\nno_ranks\nstep layer-%s %s %s\ndropcache\n" % (
-                fn, body, u["id"], _q(u["dir"]), fn)
+            s = common("layer-" + u["id"], b) + "no_ranks\n" + step(
+                "layer-" + u["id"], b, _q(u["dir"]), fn, func="%s() {\n  %s\n}\n" % (fn, body),
+                upstream=reads) + "dropcache\n"
             size = LAYER_EXPERT_PACK + RESIDENT_PACK + (DSPARK_PACKAGE if u["dspark"] else 0)
             actions.append(_action("layer-%s@%s" % (u["id"], b), b, 6, "stage %d rank %d = layers [%d, %d) of rank %d's "
                                    "full stage (byte copies, %s)%s%s" % (
@@ -697,9 +967,21 @@ def plan(cluster: dict, opts: dict, *, tree: str = "HEAD", download: bool = Fals
             if u["engram"]:
                 args += ["--file %s/%s" % (_q(lay["checkpoint"]), rel) for rel in engram_files(man)]
         mf = "%s/ship/%s.json" % (work, dest)
-        s = common("ship-manifest-" + dest, b) + (
-            "step ship-manifest-%s %s tools ship-manifest --out %s %s --known-manifest \"$SRC/%s\" --known-root %s\n"
-            % (dest, _q(mf), _q(mf), " ".join(args), MANIFEST_REL, _q(lay["checkpoint"])))
+        made = [("stage-r%d" % u["rank"]) if u["kind"] == "full" else "layer-" + u["id"] for u in units_d]
+        made += ["experts"] if any(u["kind"] == "full" for u in units_d) else []
+        s = common("ship-manifest-" + dest, b) + step(
+            "ship-manifest-" + dest, b, _q(mf), "tools ship-manifest --out %s %s --known-manifest \"$SRC/%s\" "
+            "--known-root %s" % (_q(mf), " ".join(args), MANIFEST_REL, _q(lay["checkpoint"])),
+            upstream=list(dict.fromkeys(made)))
+        # What a fetch leaves on its host (a --rebuild removes it; ringcopy never overwrites a differing file):
+        # the relayed copy, or on the destination its stages, their Expert packs and drafter Plans (not the
+        # checkpoint's Engram files: pinned by the manifest, accepted when equal).
+        delivered = [u["dir"] for u in units_d]
+        for u in units_d:
+            if u["kind"] == "full":
+                delivered.append(lay["parents"][u["rank"]]["expert_pack"])
+                if u["dspark"]:
+                    delivered.append("%s/dspark-plan/%s" % (work, u["id"]))
         actions.append(_action("ship-manifest-%s@%s" % (dest, b), b, 7, "the file list + digests %s receives (%s)"
                                % (dest, _gb(entry["bytes"])), s, seconds=STAGE_DOCS * len(units_d) / rates["hash"]))
         for i, (src_host, addr, to) in enumerate(hops):
@@ -713,11 +995,16 @@ def plan(cluster: dict, opts: dict, *, tree: str = "HEAD", download: bool = Fals
                 "nohup timeout 21600 python3 \"$SRC/%s\" serve --root %s --bind %s:%d --allow %s --lifetime 21600 "
                 ">> \"$PW/logs/ringcopy-serve-%s.log\" 2>&1 < /dev/null &\nsleep 2\nsay \"serving %s on %s:%d\"\n"
                 % (_q(_pkill_pattern(port)), RINGCOPY, _q(root_from), addr, port, _q(mf), dest, root_from, addr, port))
-            fetch = common("fetch-%s-%d" % (dest, i), to) + (
-                "%sRESUMABLE=1 step ship-%s-%d '' python3 \"$SRC/%s\" fetch --manifest %s --dest %s --server %s:%d "
-                "--streams 8 --state \"$PW/ship/%s.%s.verified.json\"\n%s"
-                % ("no_ranks\n" if last else "", dest, i, RINGCOPY, _q(mf), _q(root_to), addr, port, dest, to,
-                   ("printf %%s \"$KEY\" > \"$PW/state/ship-%s.done\"\ndropcache\n" % dest) if last else ""))
+            ledger = "%s/ship/%s.%s.verified.json" % (work, dest, to)
+            fetch = common("fetch-%s-%d" % (dest, i), to) + ("no_ranks\n" if last else "") + step(
+                "ship-%s-%d" % (dest, i), to, "''", "python3 \"$SRC/%s\" fetch --manifest %s --dest %s --server %s:%d "
+                "--streams 8 --state \"$PW/ship/%s.%s.verified.json\"" % (RINGCOPY, _q(mf), _q(root_to), addr, port,
+                                                                          dest, to),
+                resumable=True, upstream=["ship-manifest-" + dest] + (["ship-%s-%d" % (dest, i - 1)] if i else []),
+                forget=_q("|".join((delivered if last else ["%s/relay/%s" % (work, dest)]) + [ledger])))
+            if last:
+                fetch += step("ship-" + dest, to, "''", "", upstream=["ship-%s-%d" % (dest, i)], marker=True)
+                fetch += "printf %%s \"$KEY\" > \"$PW/state/ship-%s.done\"\ndropcache\n" % dest
             stop = common("stop-%s-%d" % (dest, i), src_host) + "pkill -f %s || true\n" % _q(_pkill_pattern(port))
             actions.append(_action("serve-%s-%d@%s" % (dest, i, src_host), src_host, 7, "ringcopy serve on %s:%d (root %s)"
                                    % (addr, port, root_from), serve))
@@ -736,52 +1023,64 @@ def plan(cluster: dict, opts: dict, *, tree: str = "HEAD", download: bool = Fals
 
     # 8. Bind on every host (its own stages), then (m < 4) page them, 9. views + report.
     paged_actions = []
-    if m < RANKS:
-        # A3/A4: after binding, the k = 4/m full stages of a host become paged in place (paged_stage.py
-        # apply-host: one pool size per host from Rule H, each rank charged the others' footprint; it rewrites only
-        # the three stage documents -- profile, memory budget, activation -- which tp4-bind writes and binding.json
-        # does not pin; snapshot of the three under PW/paged-snapshot/<host>). The derived pool sizes are in PW/paged-<host>.json.
-        banks = paged_resident_states(cluster)
-        notes.append("%d machine(s): every host holds %d virtual ranks; their stages are made paged per host "
-                     "after binding (paged_stage.py apply-host --resident-states %d); the pool sizes are in "
-                     "%s/paged-<host>.json" % (len(cluster["machines"]), RANKS // m, banks, work))
-        for h in lay["hosts"]:
-            mine = [u for u in lay["units"] if u["host"] == h]
-            if not mine:
-                continue
-            snap = "%s/paged-snapshot/%s" % (work, h)
-            s = common("paged-" + h, h) + (
-                "no_ranks\nRESUMABLE=1 step paged-%s %s dk \"$IMAGE\" -- /src/%s apply-host %s %s --resident-states %d "
-                "> \"$PW/paged-%s.json\"\ncat \"$PW/paged-%s.json\" >&2\n" % (
-                    h, _q(snap), PAGED_STAGE, _q(snap), " ".join(_q(u["dir"]) for u in mine), banks, h, h))
-            paged_actions.append(_action("paged-%s@%s" % (h, h), h, 8, "paged pools for %s on this host (apply-host, %d "
-                                   "bank(s); restore: paged_stage.py restore STAGE %s/rank<r>)" % (
-                                       ", ".join(u["id"] for u in mine), banks, snap), s))
     if True:
         for u in lay["units"]:
             h = u["host"]
             lines = ["no_ranks"]
+            if h != b:
+                made = ["ship-" + h]
+            else:
+                made = ["stage-r%d" % u["rank"] if u["kind"] == "full" else "layer-" + u["id"]]
             if u["dspark"] and u["kind"] == "full" and h != b:
-                lines.append("step adopt-%s %s/dspark dk \"$IMAGE\" -- $BP --phase tp4-dspark-adopt --rank %d --output %s "
-                             "--plan \"$PW/dspark-plan/%s/plan.json\"" % (u["id"], _q(u["dir"]), u["rank"], _q(u["dir"]), u["id"]))
+                lines.append(step("adopt-" + u["id"], h, "%s/dspark" % _q(u["dir"]), "dk \"$IMAGE\" -- $BP --phase "
+                                  "tp4-dspark-adopt --rank %d --output %s --plan \"$PW/dspark-plan/%s/plan.json\""
+                                  % (u["rank"], _q(u["dir"]), u["id"]), upstream=made).rstrip("\n"))
+                made = made + ["adopt-" + u["id"]]
                 lines.append("[ -f %s/dspark/m9a-terms.json ] || cp \"$PW/dspark-plan/%s/m9a-terms.json\" %s/dspark/"
                              % (_q(u["dir"]), u["id"], _q(u["dir"])))
             lines.append("mounts=$(tools mounts --stage %s) || die \"mounts.json of %s\"" % (_q(u["dir"]), u["id"]))
             lines.append("margs=(); while IFS= read -r x; do [ -z \"$x\" ] || margs+=(--mount \"$x\"); done <<<\"$mounts\"")
-            lines.append("step bind-%s %s/binding.json dk \"$IMAGE\" \"${margs[@]}\" -- $BP --phase tp4-bind --rank %d "
-                         "--build-plan %s/control.json --output %s --hash-large-payloads"
-                         % (u["id"], _q(u["dir"]), u["rank"], _q(u["dir"]), _q(u["dir"])))
+            # `tools mounts` (host_tools.py) derives the bind's --mount arguments: its code is the bind's too.
+            lines.append(step("bind-" + u["id"], h, "%s/binding.json" % _q(u["dir"]), "dk \"$IMAGE\" \"${margs[@]}\" -- "
+                              "$BP --phase tp4-bind --rank %d --build-plan %s/control.json --output %s "
+                              "--hash-large-payloads" % (u["rank"], _q(u["dir"]), _q(u["dir"])),
+                              upstream=made, code=[TOOLS]).rstrip("\n"))
             if u["dspark"]:
                 lines.append("ceiling=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[\"ceiling_bytes\"])' "
                              "%s/dspark/m9a-terms.json)" % _q(u["dir"]))
-                lines.append("step dspark-bind-%s %s/dspark/binding.json dk \"$IMAGE\" -- $BP --phase tp4-dspark-bind --rank %d "
-                             "--output %s --ceiling \"$ceiling\"" % (u["id"], _q(u["dir"]), u["rank"], _q(u["dir"])))
+                lines.append(step("dspark-bind-" + u["id"], h, "%s/dspark/binding.json" % _q(u["dir"]),
+                                  "dk \"$IMAGE\" -- $BP --phase tp4-dspark-bind --rank %d --output %s --ceiling "
+                                  "\"$ceiling\"" % (u["rank"], _q(u["dir"])),
+                                  upstream=["bind-" + u["id"]]).rstrip("\n"))
             lines.append("dropcache")
             size = (EXPERT_PACK if u["kind"] == "full" else LAYER_EXPERT_PACK) + RESIDENT_PACK + \
                 (DSPARK_PACKAGE if u["dspark"] else 0) + (sum(man[x]["size"] for x in engram_files(man)[:2]) if u["engram"] else 0)
             actions.append(_action("bind-%s@%s" % (u["id"], h), h, 8, "bind stage %d rank %d (hash %s%s)" % (
                 u["stage"], u["rank"], _gb(size), "; adopt the shipped drafter Plan" if u["dspark"] and u["kind"] == "full"
                 and h != b else ""), common("bind-" + u["id"], h) + "\n".join(lines) + "\n", seconds=size / rates["hash"]))
+        if m < RANKS:
+            # A3/A4: after binding, the k = 4/m full stages of a host become paged in place (paged_stage.py
+            # apply-host: one pool size per host from Rule H, each rank charged the others' footprint; it rewrites
+            # only the three stage documents -- profile, memory budget, activation -- which tp4-bind writes and
+            # binding.json does not pin; snapshot of the three under PW/paged-snapshot/<host>). The derived pool
+            # sizes are in PW/paged-<host>.json.
+            banks = paged_resident_states(cluster)
+            notes.append("%d machine(s): every host holds %d virtual ranks; their stages are made paged per host "
+                         "after binding (paged_stage.py apply-host --resident-states %d); the pool sizes are in "
+                         "%s/paged-<host>.json" % (len(cluster["machines"]), RANKS // m, banks, work))
+            for h in lay["hosts"]:
+                mine = [u for u in lay["units"] if u["host"] == h]
+                if not mine:
+                    continue
+                snap = "%s/paged-snapshot/%s" % (work, h)
+                s = common("paged-" + h, h) + "no_ranks\n" + step(
+                    "paged-" + h, h, _q(snap), "dk \"$IMAGE\" -- /src/%s apply-host %s %s --resident-states %d "
+                    "> \"$PW/paged-%s.json\"" % (PAGED_STAGE, _q(snap), " ".join(_q(u["dir"]) for u in mine), banks, h),
+                    resumable=True, upstream=["bind-" + u["id"] for u in mine]) + \
+                    "cat \"$PW/paged-%s.json\" >&2\n" % h
+                paged_actions.append(_action("paged-%s@%s" % (h, h), h, 8, "paged pools for %s on this host (apply-host, "
+                                             "%d bank(s); restore: paged_stage.py restore STAGE %s/rank<r>)" % (
+                                                 ", ".join(u["id"] for u in mine), banks, snap), s))
         actions.extend(paged_actions)  # same wave, after each host's binds (a host's actions run in plan order)
         for u in lay["units"]:
             if u["host"] != b:
@@ -813,9 +1112,46 @@ def plan(cluster: dict, opts: dict, *, tree: str = "HEAD", download: bool = Fals
             actions.append(_action("report@" + h, h, 10, "digests of %s" % ", ".join(
                 [u["id"] for u in mine] + (["the literals"] if h == b else [])), s))
 
+    for a in actions:  # every ledger step of a script is registered (has its own key on the line before it)
+        if a["kind"] == "script":
+            for name in re.findall(r"(?m)^(?:RESUMABLE=1 )?step (\S+) ", a["script"]):
+                assert name in steps and "KEY=%s\n" % steps[name]["key"] in a["script"], (a["id"], name)
+
+    # --rebuild: the named steps and every step that reads their outputs, forgotten first on each host.
+    forgotten = rebuild_set(steps, rebuild)
+    forget_actions = []
+    for h in lay["hosts"]:
+        mine = [n for n in steps if n in forgotten and steps[n]["host"] == h]
+        if mine:
+            s = common("forget", h) + "no_ranks\n" + "".join("forget %s %s\n" % (n, steps[n]["forget"]) for n in mine)
+            forget_actions.append(_action("forget@" + h, h, 0, "--rebuild: drop %s (markers + the outputs they made)"
+                                          % ", ".join(mine), s, extra={"always": True}))
+    actions[:0] = forget_actions
+    key = hashlib.sha256(json.dumps({n: st["key"] for n, st in steps.items()}, sort_keys=True).encode()).hexdigest()[:32]
     return {"cluster": cluster["name"], "key": key, "tree": tree, "layout": lay, "options": opts, "actions": actions,
             "notes": notes, "disk": disk, "relay": relay, "ship": shipped, "checkpoint_bytes": ckpt_bytes, "rates": rates,
-            "download": download}
+            "download": download, "steps": steps, "source": source.label, "rebuild": sorted(forgotten, key=list(steps).index)}
+
+
+def rebuild_set(steps: Dict[str, dict], rebuild: Sequence[str]) -> set:
+    """Steps whose name starts with a --rebuild prefix, plus everything downstream of them (fails closed)."""
+    out = set()
+    for prefix in rebuild:
+        hit = [n for n in steps if n.startswith(prefix)]
+        if not hit:
+            raise PackagesError("--rebuild %s: no such step (steps: %s)" % (prefix, ", ".join(steps)))
+        out |= set(hit)
+    grew = True
+    while grew:
+        more = {n for n, st in steps.items() if n not in out and any(u in out for u in st["upstream"])}
+        out |= more
+        grew = bool(more)
+    for n in sorted(out):
+        if n.startswith("paged-") and not all(u in out for u in steps[n]["upstream"]):
+            raise PackagesError("--rebuild %s: rebuild its binds instead (%s): tp4-bind rewrites the documents "
+                                "apply-host pages, and %s holds their only pre-paged snapshot"
+                                % (n, ", ".join(steps[n]["upstream"]), n))
+    return out
 
 
 def _pkill_pattern(port: int) -> str:
@@ -844,7 +1180,11 @@ def render_plan(pl: dict, commands: bool = False) -> str:
            "checkpoint %s on %s: %s (manifest %s, %s @ %s)%s" % (
                lay["checkpoint"], lay["build_host"], _gb(pl["checkpoint_bytes"]), MANIFEST_SHA256[:12], MODEL_ID,
                REVISION[:12], "; downloaded first" if pl["download"] else ""),
-           "", "rank stages:"]
+           "step keys: %d steps, each from its own inputs (code digests from the %s)" % (
+               len(pl["steps"]), pl["source"])]
+    if pl["rebuild"]:
+        out.append("rebuild (markers + their outputs removed first): " + ", ".join(pl["rebuild"]))
+    out += ["", "rank stages:"]
     for u in lay["units"]:
         out.append("  %-5s %-12s %-28s layers %2d-%-2d %s%s%s" % (
             u["id"], u["host"], u["dir"], u["layers"][0], u["layers"][1], u["kind"], " +engram" if u["engram"] else "",
@@ -1004,6 +1344,7 @@ class Runner:
 
     def execute(self, only: Optional[Sequence[str]] = None, start_at: Optional[str] = None) -> int:
         actions = self.pl["actions"]
+        always = [a for a in actions if a.get("always")]  # --rebuild's forget@ actions run whatever --only / --from say
         if start_at:
             ids = [a["id"] for a in actions]
             if start_at not in ids:
@@ -1011,6 +1352,7 @@ class Runner:
             actions = actions[ids.index(start_at):]
         if only:
             actions = [a for a in actions if any(a["id"].startswith(o) for o in only)]
+        actions = always + [a for a in actions if not a.get("always")]
         reports: List[dict] = []
         literals: List[dict] = []
         waves: Dict[int, List[dict]] = {}
@@ -1050,8 +1392,9 @@ class Runner:
 
                     code = self.run_action(a, on_line)
                     if code:
-                        self.log("FAILED %s (exit %d) after %.0f s; rerun the same command to resume" % (
-                            a["id"], code, time.time() - t0))
+                        self.log("FAILED %s (exit %d) after %.0f s; rerun the same command%s to resume" % (
+                            a["id"], code, time.time() - t0,
+                            " without --rebuild (it would redo those steps again)" if self.pl.get("rebuild") else ""))
                         failed.append(a["id"])
                         return
                     self.log("<== %s ok in %.0f s" % (a["id"], time.time() - t0))
@@ -1149,6 +1492,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--tree", default=None, help="git tree-ish to ship (default HEAD; uncommitted changes are not used)")
     ap.add_argument("--only", action="append", help="run only actions whose id starts with this (repeatable)")
     ap.add_argument("--from", dest="start_at", help="start at this action id")
+    ap.add_argument("--rebuild", action="append", default=[], metavar="STEP",
+                    help="redo the steps whose name starts with this, and every step downstream of them: their "
+                         "markers and the outputs they made are removed first (repeatable)")
     ap.add_argument("--rate", action="append", default=[], help="override an estimate rate, e.g. ring=2e9")
     ap.add_argument("--log-dir", default=".", help="where build-packages.log and packages-report.json go")
     ap.add_argument("--no-dspark", action="store_true", help="skip the DSpark drafter")
@@ -1168,7 +1514,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if not (a.dry_run or a.commands):
             tree = subprocess.run(["git", "-C", str(REPO), "rev-parse", tree + "^{tree}"], capture_output=True, text=True,
                                   check=True).stdout.strip()
-        pl = plan(cluster, options(cluster, overrides), tree=tree, download=a.download, rates=rates)
+            source = SourceFiles.git(tree)  # the step keys digest the code that is shipped
+        else:
+            try:
+                source = SourceFiles.git(tree)
+            except (OSError, subprocess.CalledProcessError):  # no git here: the dry run digests the working tree
+                source = SourceFiles.worktree()
+        pl = plan(cluster, options(cluster, overrides), tree=tree, download=a.download, rates=rates, source=source,
+                  rebuild=a.rebuild)
         sys.stdout.write(render_plan(pl, commands=a.commands))
         if a.dry_run or a.commands:
             return 0

@@ -6,6 +6,8 @@
   co-tenant levers for (4, 2) on four Sparks, the dry-run text;
 - every rendered host script parses, and the resumable `step` ledger behaves (done -> kept,
   interrupted -> its own partial output removed, foreign output -> refused);
+- every step's key depends on its own inputs only (definition, images, code closure, upstream keys): a docs
+  edit keeps every step done, a code or options change redoes the steps it reaches; `--rebuild`;
 - host_tools.py (checkpoint verification, ship manifests, views, reference checks) and ringcopy.py
   (allowlist, no overwrite, verified relay) on synthetic files; the executor through a fake ssh.
 """
@@ -828,3 +830,180 @@ def test_source_tree_relays_over_the_ring_and_is_idempotent(tmp_path, monkeypatc
     text = run(1, code=1)
     assert "exists with another tree" in text and "FAILED src@spark-bc70" in text
     assert (hosts / "spark-bc70" / src / ".tree").read_text() == "f" * 40
+
+
+# ---- step keys: each step's own inputs ----------------------------------------------------------------------------
+def keys_of(doc: dict, edits: dict = None, **kw) -> dict:
+    src = mp.SourceFiles.worktree(mp.REPO, overrides=edits)
+    return {n: st["key"] for n, st in plan_of(doc, source=src, **kw)["steps"].items()}
+
+
+def _edit(path: str, extra: bytes = b"\n# an edit\n") -> dict:
+    return {path: (mp.REPO / path).read_bytes() + extra}
+
+
+def _changed(a: dict, b: dict) -> set:
+    assert set(a) == set(b)
+    return {n for n in a if a[n] != b[n]}
+
+
+def test_docs_and_test_edits_and_a_new_commit_keep_every_step_done():
+    for machines in (2, 4, 8):
+        doc = variant(machines)
+        base = keys_of(doc)
+        edits = dict(_edit("README.md", b"\nanother line\n"), **_edit(mp.REL + "/tp4/PACKAGES.md"))
+        edits.update(_edit("tests/test_deepseek_v41_tp4_packages.py"))
+        edits.update(_edit(mp.REL + "/tp4/mirage_cluster.py"))  # the operator's CLI runs on no host
+        edits.update(_edit("runtime/backends/deepseek_v41_ffn/PROVENANCE.md"))  # *.md under a data directory
+        assert keys_of(doc, edits) == base
+        cluster = mc.validate(doc)
+        other_tree = mp.plan(cluster, mp.options(cluster), tree="f" * 40, source=mp.SourceFiles.worktree())
+        assert {n: st["key"] for n, st in other_tree["steps"].items()} == base  # the tree hash is in no step key
+
+
+def test_a_build_package_edit_invalidates_the_phases_that_run_it():
+    doc = variant(4)
+    base = keys_of(doc)
+    changed = _changed(base, keys_of(doc, _edit(mp.BP)))
+    # nvfp4/colsplit.py (checkpoint-shards, experts) reaches build_package statically (nvfp4/prepare.py's lazy
+    # `.stage` imports; nvfp4/stage.py imports build_package): the closure counts every import, so they redo too.
+    assert "%s/full_target_build/build_package.py" % mp.REL in plan_of(doc)["steps"]["experts"]["code_files"]
+    kept = {"checkpoint-small", "build-plan", "pydeps"}
+    assert changed == set(base) - kept
+    assert {"literals", "stage-r0", "stage-r3", "bind-s0r2", "adopt-s0r0", "dspark-bind-s0r1"} <= changed
+    # ... and downstream of a rebuilt stage: its ship manifest, the ring fetches, the remote binds
+    assert {"ship-manifest-spark-33bb", "ship-spark-33bb-0", "ship-spark-33bb", "bind-s0r1"} <= changed
+    # an adapter only build_package imports (lazily, inside a function) is its code too
+    assert _changed(base, keys_of(doc, _edit("src/mirage/adapters/deepseek_v41_tp4_layer_range.py"))) == changed
+    # ringcopy.py: only the ring fetches (and what reads their output)
+    ring = _changed(base, keys_of(doc, _edit(mp.RINGCOPY)))
+    assert ring and all(n.startswith(("ship-spark", "adopt-", "bind-", "dspark-bind-")) for n in ring)
+    assert not any(n.startswith(("stage-", "ship-manifest", "experts", "literals")) for n in ring)
+    assert "bind-s0r2" not in ring  # rank 2 is bound where it was built: no fetch
+    # a data file an adapter reads by path is code as well
+    profile = "src/mirage/adapters/profiles/deepseek_v41_mxfp4_layout.json"
+    assert "stage-r0" in _changed(base, keys_of(doc, _edit(profile, b" ")))
+    # code a step runs must be in the shipped tree: a missing file refuses the plan
+    with pytest.raises(mp.PackagesError, match="not in the working tree"):
+        keys_of(doc, {mp.REL + "/tp4/packages/dspark_terms.py": None})
+
+
+def test_an_options_change_invalidates_only_the_steps_it_reaches():
+    doc = variant(4)
+    base = keys_of(doc)
+    early = {"checkpoint-small", "checkpoint-shards", "build-plan", "pydeps", "literals", "experts"}
+    head = _changed(base, keys_of(doc, overrides={"dspark_head_numerics": "bf16"}))
+    assert head and not head & early and {"stage-r0", "stage-r1", "stage-r2", "stage-r3"} <= head
+    over = copy.deepcopy(doc)
+    over["overlay"] = {"patch": "/home/null/patches/wo_b_l10_35_1017.safetensors", "sha256": "8" * 64}
+    over["packages"] = {"overlay": True}
+    with_overlay = keys_of(over)
+    assert not _changed(base, with_overlay) & early
+    over2 = copy.deepcopy(over)
+    over2["overlay"]["sha256"] = "9" * 64  # another patch at the same path
+    assert {n for n in _changed(with_overlay, keys_of(over2)) if n.startswith("stage-")} == {
+        "stage-r%d" % r for r in range(4)}
+    assert not _changed(with_overlay, keys_of(over2)) & early
+    lit = copy.deepcopy(doc)
+    lit["packages"] = {"literals_dir": "/srv/literals"}
+    got = keys_of(lit)
+    assert "pydeps" not in got and got["experts"] == base["experts"] and got["literals"] != base["literals"]
+    # virtual ranks: the resident bank count reaches the paged pools only
+    two = variant(2)
+    two_b = copy.deepcopy(two)
+    two_b["serve"]["resident_states"] = 1
+    assert _changed(keys_of(two), keys_of(two_b)) == {"paged-spark-bc70", "paged-spark-33bb"}
+    # (4, 2): a stage's layer range and co-tenant charge are its definition
+    eight = keys_of(variant(8))
+    assert eight["layer-s0r0"] != eight["layer-s1r0"] and eight["stage-r0"] != base["stage-r0"]
+
+
+def test_data_reads_cover_every_module_that_reads_by_its_own_path():
+    """A closure module that names __file__ (data next to it, or the repo root) is declared in DATA_READS."""
+    seen = set()
+    for machines in (1, 2, 4, 8):
+        for st in plan_of(variant(machines))["steps"].values():
+            seen |= set(st["code_files"])
+    doc = variant(4)
+    doc["overlay"] = {"patch": "/p/x.safetensors", "sha256": "8" * 64}
+    doc["packages"] = {"overlay": True, "dspark_head_numerics": "bf16", "literals_dir": "/srv/l"}
+    for st in plan_of(doc)["steps"].values():
+        seen |= set(st["code_files"])
+    assert "src/mirage/adapters/deepseek_v41_tp4_overlay.py" in seen
+    py = sorted(p for p in seen if p.endswith(".py") and "__file__" in (mp.REPO / p).read_text())
+    undeclared = [p for p in py if p not in mp.DATA_READS and not any(
+        p.startswith(d + "/") for ds in mp.DATA_READS.values() for d in ds)]
+    assert undeclared == [], undeclared
+    assert not [p for p in seen if p.startswith("tests/") and not p.startswith("tests/fixtures/")]
+    assert not [p for p in seen if p.endswith(".md")]
+
+
+def test_rebuild_forgets_a_step_and_everything_downstream():
+    pl = plan_of(variant(4), rebuild=["stage-r1"])
+    want = {"stage-r1", "ship-manifest-spark-33bb", "ship-spark-33bb-0", "ship-spark-33bb", "adopt-s0r1",
+            "bind-s0r1", "dspark-bind-s0r1"}
+    assert set(pl["rebuild"]) == want
+    forget = {a["id"]: a["script"] for a in pl["actions"] if a["id"].startswith("forget@")}
+    assert set(forget) == {"forget@spark-bc70", "forget@spark-33bb"} and pl["actions"][0]["id"].startswith("forget@")
+    assert "forget stage-r1 /home/null/mirage-stages/q2-m4/rank1\n" in forget["forget@spark-bc70"]
+    fetch = next(line for line in forget["forget@spark-33bb"].splitlines() if line.startswith("forget ship-spark-33bb-0"))
+    assert "/home/null/mirage-stages/q2-m4/rank1|" in fetch and "experts/rank1/experts.pack" in fetch
+    assert "no_ranks" in forget["forget@spark-33bb"]
+    with pytest.raises(mp.PackagesError, match="no such step"):
+        plan_of(variant(4), rebuild=["stage-r9"])
+    with pytest.raises(mp.PackagesError, match="rebuild its binds instead"):
+        plan_of(variant(2), rebuild=["paged-spark-33bb"])
+    with pytest.raises(mp.PackagesError, match="rebuild its binds instead"):  # the host's other stage is paged too
+        plan_of(variant(2), rebuild=["bind-s0r2"])
+    assert set(plan_of(variant(2), rebuild=["bind-s0r2", "bind-s0r3"])["rebuild"]) == {
+        "bind-s0r2", "bind-s0r3", "paged-spark-33bb"}
+    for a in pl["actions"]:
+        if a["kind"] == "script":
+            r = subprocess.run(["bash", "-n"], input=a["script"], text=True, capture_output=True)
+            assert r.returncode == 0, (a["id"], r.stderr)
+
+
+def test_forget_removes_only_what_its_marker_proves_then_the_step_reruns(tmp_path):
+    out = tmp_path / "stage"
+    make = 'mk() { mkdir "$1"; echo x > "$1/f"; }\n'
+    r = _bash(_prelude(tmp_path) + make + "step s1 %s mk %s\n" % (out, out))
+    assert r.returncode == 0
+    r = _bash(_prelude(tmp_path, "k2") + make + "step s1 %s mk %s\n" % (out, out))
+    assert r.returncode != 0 and "other inputs" in r.stderr and "--rebuild s1" in r.stderr
+    r = _bash(_prelude(tmp_path) + "forget s1 %s\n" % out)
+    assert r.returncode == 0 and "removing its output" in r.stderr and not out.exists()
+    assert not (tmp_path / "pw/state/s1.done").exists()
+    r = _bash(_prelude(tmp_path, "k2") + make + "step s1 %s mk %s\n" % (out, out))
+    assert r.returncode == 0 and (out / "f").exists() and (tmp_path / "pw/state/s1.done").read_text() == "k2"
+    # no marker: a foreign directory at that path is never removed
+    foreign = tmp_path / "foreign"
+    foreign.mkdir()
+    r = _bash(_prelude(tmp_path) + "forget s9 %s\n" % foreign)
+    assert r.returncode == 0 and "nothing to forget" in r.stderr and foreign.exists()
+    # an interrupted step's partial output is its own as well
+    part = tmp_path / "part"
+    _bash(_prelude(tmp_path) + 'half() { mkdir "$1"; exit 3; }\nstep s2 %s half %s\n' % (part, part))
+    r = _bash(_prelude(tmp_path) + "forget s2 %s\n" % part)
+    assert r.returncode == 0 and not part.exists() and not (tmp_path / "pw/state/s2.started").exists()
+    r = _bash(_prelude(tmp_path, "") + "step s3 %s true\n" % (tmp_path / "x"))
+    assert r.returncode != 0 and "no step key" in r.stderr
+
+
+def test_rebuild_runs_its_forget_actions_whatever_only_and_from_say(tmp_path, monkeypatch):
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    calls = tmp_path / "calls"
+    (bindir / "ssh").write_text("#!/bin/bash\nscript=$(cat)\nhost=${@: -2:1}\n"
+                                "first=$(printf '%%s\\n' \"$script\" | grep -m1 '^ACTION=')\n"
+                                "echo \"$host $first\" >> %s\nexit 0\n" % calls)
+    (bindir / "ssh").chmod(0o755)
+    monkeypatch.setenv("PATH", "%s:%s" % (bindir, os.environ["PATH"]))
+    cluster = mc.validate(variant(4))
+    pl = mp.plan(cluster, mp.options(cluster), tree="t" * 40, rebuild=["bind-s0r1"])
+    runner = mp.Runner(cluster, pl, tmp_path / "build-packages.log", out=open(os.devnull, "w"))
+    assert runner.execute(only=["preflight@spark-33bb"]) == 0
+    got = calls.read_text().splitlines()
+    assert got == ["null@spark-33bb ACTION=forget", "null@spark-33bb ACTION=preflight"], got
+    calls.unlink()
+    assert runner.execute(start_at="report@spark-bc70") == 0
+    assert calls.read_text().splitlines()[0] == "null@spark-33bb ACTION=forget"
