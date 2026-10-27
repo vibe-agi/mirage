@@ -539,7 +539,7 @@ def test_deploy_dry_run_eight_processes_on_four_sparks(tmp_path):
         found = out.find(step, at)
         assert found >= 0, "missing or out of order: %s" % step
         at = found
-    assert out.count("docker create") == 8
+    assert out.count("docker create") == 8 and "--restart=unless-stopped" not in out
     assert "--stage-link up 127.0.0.1 127.0.0.1 20020" in out and "--stage-link down 127.0.0.1 127.0.0.1 20020" in out
 
 
@@ -549,6 +549,8 @@ def test_deploy_dry_run_one_group(tmp_path):
     out = r.stdout
     assert out.count("docker create") == 4 and "--name=mirage-demo-r0" in out and "--stage-link" not in out
     assert "--output /srv/mirage/target/target.json" in out and "cat > /srv/mirage/release/demo/target.json" in out
+    assert all("ssh op@node%d docker update --restart=unless-stopped mirage-demo-r%d" % (r, r) in out for r in (1, 2, 3))
+    assert "tp4.sh %s/r/tp4.conf preflight" % tmp_path in out
     assert not [q for q in queries if STATE_CHANGE.search(q)]
 
 

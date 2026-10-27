@@ -219,8 +219,17 @@ install() {
   make_targets "$REL/serve"
   put_targets
   local dry=(); [ "$DRY_RUN" = 1 ] && dry=(env DRY_RUN=1)
+  # Read-only: stage files, NCCL, Rule H per process, star/lane reachability and ports, before anything is created.
+  if [ "$DRY_RUN" = 1 ]; then echo "# then: tp4.sh $CONF preflight (read-only; must PASS)"
+  else act bash "$TP4/tp4.sh" "$CONF" preflight; fi
   act "${dry[@]}" bash "$TP4/tp4.sh" "$CONF" prepare
   act "${dry[@]}" bash "$TP4/tp4.sh" "$CONF" create
+  # One stage: followers restart with docker (the P = 1 autostart only starts rank 0 + the frontend). A pipeline
+  # has no restart policies: its autostart orders every process (Rule H).
+  local r
+  if [ "$P" = 1 ]; then
+    for r in 3 2 1; do do_on "${HOSTS[$r]}" "docker update --restart=unless-stopped $(container "$r") >/dev/null" </dev/null; done
+  fi
   act "${dry[@]}" bash "$TP4/tp4.sh" "$CONF" start
   wait_ready
   echo "deployed $GEN ($P stage(s)); gate: mirage_cluster.py gate CLUSTER --out DIR LABEL; persistence: mirage_cluster.py persist"
