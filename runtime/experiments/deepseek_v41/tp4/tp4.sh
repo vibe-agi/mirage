@@ -1,27 +1,30 @@
 #!/usr/bin/env bash
-# Four-host TP4 group of mirage_deepseek_v41_serve (docs/plans/deepseek-v41-tp4-dspark.md):
-# rank 0 on HOSTS[0] behind the frontend, ranks 1-3 following over the
-# session star. Runs on the controller; every host action is
-# `ssh SSH_USER@HOST`. CONF is rendered from the cluster file
-# (mirage_cluster.py render; CLUSTER.md): no host, user, path or address is
-# named here. Only containers/units named after GENERATION are created,
-# started, stopped or removed; a previous deployment (CURRENT_*) is only
+# The TP4 serving processes of mirage_deepseek_v41_serve (docs/plans/deepseek-v41-tp4-dspark.md,
+# docs/plans/2026-10-27-tp-world-n.md): one TP4 group (P = 1: rank 0 on HOSTS[0] behind the frontend,
+# ranks 1-3 following over the session star) or a pipeline of two TP4 groups (P = 2, A2: stage 0 =
+# layers 0-20 with the frontend on its rank 0, stage 1 = layers 20-40; rank r of stage 0 -> rank r of
+# stage 1 over one TCP lane each). Runs on the controller; every host action is `ssh SSH_USER@HOST`.
+# CONF is rendered from the cluster file (mirage_cluster.py render; CLUSTER.md): no host, user, path or
+# address is named here. Per-process arrays are indexed 4*stage+rank. Only containers/units named after
+# GENERATION are created, started, stopped or removed; a previous deployment (CURRENT_*) is only
 # stopped (cutover) and started (rollback).
 #
-#   tp4.sh CONF preflight   read-only: files, NCCL, RDMA devices, reachability, Rule H per rank
+#   tp4.sh CONF preflight   read-only: files, NCCL, RDMA devices, reachability, ports, Rule H per process
 #   tp4.sh CONF prepare     write the generation files into RELEASE_DIR on every host
-#   tp4.sh CONF create      docker create the four rank containers (refuses existing names)
-#   tp4.sh CONF cutover     stop today's TP2xPP2 unit and containers (kept intact)
-#   tp4.sh CONF start       drop caches, start ranks 3, 2, 1, then the frontend unit (rank 0)
+#   tp4.sh CONF create      docker create every process's container (refuses existing names)
+#   tp4.sh CONF cutover     stop the previous deployment's unit and containers (kept intact)
+#   tp4.sh CONF start       drop caches; P = 1: ranks 3, 2, 1, then the frontend unit (rank 0);
+#                           P = 2: stage 1's four processes, wait until each logs `listening for`,
+#                           then stage 0's ranks 3, 2, 1 and the frontend unit
 #   tp4.sh CONF status      unit, containers, loaded NCCL, MemAvailable, health
-#   tp4.sh CONF stop        stop the TP4 unit and containers
-#   tp4.sh CONF rollback    stop TP4, then start today's containers (r3, r2, r1) and frontend unit
-#   tp4.sh CONF remove      docker rm the stopped TP4 containers (needs approval: a deletion)
+#   tp4.sh CONF stop        stop the unit and every container of this generation
+#   tp4.sh CONF rollback    stop, then start the previous deployment's containers (r3, r2, r1) and unit
+#   tp4.sh CONF remove      docker rm this generation's stopped containers (needs approval: a deletion)
 # DRY_RUN=1 prints every host command instead of running it (read-only
 # queries still run so the printed commands are complete).
 set -euo pipefail
 
-usage() { sed -n '2,20p' "$0" >&2; exit 2; }
+usage() { sed -n '2,24p' "$0" >&2; exit 2; }
 [ $# -eq 2 ] || usage
 CONF=$1
 COMMAND=$2
@@ -56,16 +59,31 @@ done
 # Optional: a previous deployment to stop at cutover and start at rollback.
 CURRENT_UNIT=${CURRENT_UNIT:-} CURRENT_FRONTEND=${CURRENT_FRONTEND:-}
 CURRENT_CONTAINERS=("${CURRENT_CONTAINERS[@]:-}")
-[ ${#HOSTS[@]} -eq 4 ] && [ ${#STAGES[@]} -eq 4 ] && [ ${#LEADER_ADDR[@]} -eq 4 ] && [ ${#FOLLOWER_ADDR[@]} -eq 4 ] ||
-  { echo "tp4: HOSTS, STAGES, LEADER_ADDR, FOLLOWER_ADDR need four entries" >&2; exit 2; }
-[ "${PIPELINE_STAGES:-1}" = 1 ] ||
-  { echo "tp4: $CONF is stage ${PIPELINE_STAGE:-?} of ${PIPELINE_STAGES} pipeline stages; this launcher runs one TP4 group (plan A2 adds pipelines)" >&2; exit 2; }
-[ "$(printf '%s\n' "${HOSTS[@]}" | sort -u | wc -l)" -eq 4 ] ||
-  { echo "tp4: HOSTS repeat a host; virtual ranks (fewer than four machines) are plan A3" >&2; exit 2; }
+P=${PIPELINE_STAGES:-1}
+case "$P" in
+  1|2) ;;
+  *) echo "tp4: PIPELINE_STAGES=$P: one TP4 group or a pipeline of two (layer 20 is the only legal boundary)" >&2; exit 2 ;;
+esac
+N=$((4 * P))  # processes; index 4*stage+rank
+[ ${#HOSTS[@]} -eq $N ] && [ ${#STAGES[@]} -eq $N ] && [ ${#LEADER_ADDR[@]} -eq $N ] && [ ${#FOLLOWER_ADDR[@]} -eq $N ] ||
+  { echo "tp4: HOSTS, STAGES, LEADER_ADDR, FOLLOWER_ADDR need $N entries (four per stage)" >&2; exit 2; }
+if [ "$P" = 2 ]; then
+  [ -n "${LANE_PORT:-}" ] && [ "${#LANE_ADDR[@]}" -eq 8 ] ||
+    { echo "tp4: a pipeline conf needs LANE_PORT and eight LANE_ADDR (stage 0's four, then stage 1's)" >&2; exit 2; }
+fi
+for ((s = 0; s < P; s++)); do
+  [ "$(printf '%s\n' "${HOSTS[@]:$((4 * s)):4}" | sort -u | wc -l)" -eq 4 ] ||
+    { echo "tp4: stage $s repeats a host; virtual ranks (fewer than four machines per stage) are plan A3" >&2; exit 2; }
+done
 DRY_RUN=${DRY_RUN:-0}
 HERE=$(cd "$(dirname "$0")" && pwd)
 
-container() { echo "mirage-$GENERATION-r$1"; }
+# container I: process I's container (mirage-GEN-r<r>; a pipeline: mirage-GEN-s<s>-r<r>, two per host on 4 Sparks).
+container() { if [ "$P" = 1 ]; then echo "mirage-$GENERATION-r$1"; else echo "mirage-$GENERATION-s$(($1 / 4))-r$(($1 % 4))"; fi; }
+stage_port() { echo $((PORT + 10 * $1)); }  # stage s's star: PORT + 10 s (bootstrap) and + 1 (session link)
+target_file() { if [ "$P" = 1 ]; then echo target.json; else echo "target-s$1.json"; fi; }  # one per stage
+targets() { local s; for ((s = 0; s < P; s++)); do printf '%s ' "$RELEASE_DIR/$(target_file "$s")"; done; }
+uniq_hosts() { printf '%s\n' "${HOSTS[@]}" | awk '!seen[$0]++'; }  # every host once, in process order
 squote() { local s=${1//\'/\'\\\'\'}; printf "'%s'" "$s"; }  # one shell word, pasteable
 # The words as one command line for the remote bash (plain words stay readable).
 quote() {
@@ -95,15 +113,15 @@ fail() { echo "tp4: $*" >&2; exit 1; }
 rank_check_py() {
   cat <<'PY'
 import hashlib, json, os, subprocess, sys
-release, stage, nccl, nccl_sha, rank, image = sys.argv[1:7]
-rank = int(rank)
+release, stage, nccl, nccl_sha, rank, image, target, banks = sys.argv[1:9]
+rank, banks = int(rank), int(banks)  # rank: the process index (0 = the frontend's)
 bad = []
 def sha(path):
     h = hashlib.sha256()
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 24), b""): h.update(chunk)
     return h.hexdigest()
-for name in ["serve", "target.json", "peer.key", "seccomp.json"] + (["mirage-model-server"] if rank == 0 else []):
+for name in ["serve", target, "peer.key", "seccomp.json"] + (["mirage-model-server"] if rank == 0 else []):
     if not os.path.isfile(os.path.join(release, name)): bad.append("missing " + os.path.join(release, name))
 if os.path.isfile(os.path.join(release, "peer.key")):
     st = os.stat(os.path.join(release, "peer.key"))
@@ -137,11 +155,15 @@ try:
           rh["fixed_steady_state_bytes"], rh["expert_slots"], rh["stream_slots"], rh["expert_arena_bytes"],
           rh["headroom_bytes"], rh["cuda_uma_ceiling_bytes"], t["mem_available_floor_bytes"]))
     if total < rh["mem_total_bytes"]: bad.append("host MemTotal below the profile's")
-    if rh["expert_slots"] != 15360: bad.append("profile does not hold all 15,360 blocks")
+    pipe = p.get("pipeline") or {"layer_begin": 0, "layer_end": 40}
+    blocks = (pipe["layer_end"] - pipe["layer_begin"]) * 384
+    if rh["expert_slots"] != blocks: bad.append("profile does not hold all %d blocks of its layers" % blocks)
+    if p.get("resident_states", banks) != banks:
+        bad.append("profile has %s resident banks, the conf RESIDENT_STATES=%d" % (p.get("resident_states"), banks))
 except Exception as e:
     bad.append("tp4-profile.json unreadable: %s" % e)
 print("mem_available_now=%d (%.1f GiB)" % (avail, avail / 2**30))
-print("target_sha256=" + (sha(os.path.join(release, "target.json")) if os.path.isfile(os.path.join(release, "target.json")) else "-"))
+print("target_sha256=" + (sha(os.path.join(release, target)) if os.path.isfile(os.path.join(release, target)) else "-"))
 print("serve_sha256=" + (sha(os.path.join(release, "serve")) if os.path.isfile(os.path.join(release, "serve")) else "-"))
 for b in bad: print("PROBLEM " + b)
 sys.exit(1 if bad else 0)
@@ -149,26 +171,39 @@ PY
 }
 
 preflight() {
-  local problems=0 r host stage
-  for r in 0 1 2 3; do
-    host=${HOSTS[$r]} stage=${STAGES[$r]}
-    echo "== rank $r $host"
+  local problems=0 i r s host stage port out lead
+  for ((i = 0; i < N; i++)); do
+    host=${HOSTS[$i]} stage=${STAGES[$i]} s=$((i / 4))
+    echo "== $([ "$P" = 1 ] || echo "stage $s ")rank $((i % 4)) $host"
     # Release files, the stage, the patched NCCL, the four uverbs devices.
-    local out
-    out=$(rank_check_py | query "$host" python3 - "$RELEASE_DIR" "$stage" "$NCCL_LIB_DIR" "$NCCL_LIB_SHA256" "$r" "$IMAGE" 2>&1) || problems=1
+    out=$(rank_check_py | query "$host" python3 - "$RELEASE_DIR" "$stage" "$NCCL_LIB_DIR" "$NCCL_LIB_SHA256" "$i" "$IMAGE" \
+          "$(target_file "$s")" "$RESIDENT_STATES" 2>&1) || problems=1
     echo "$out"
     grep -q '^PROBLEM' <<<"$out" && problems=1
     # TP4 containers must not exist yet for create; a running one is reported.
-    query "$host" docker ps -a --filter "name=^$(container "$r")\$" --format '{{.Names}} {{.Status}}' || true
+    query "$host" docker ps -a --filter "name=^$(container "$i")\$" --format '{{.Names}} {{.Status}}' || true
   done
-  # Session-star reachability: rank 0 <-> rank r on the configured addresses.
-  for r in 1 2 3; do
-    echo "== link rank 0 ${LEADER_ADDR[$r]} <-> rank $r ${FOLLOWER_ADDR[$r]}"
-    query "${HOSTS[0]}" ip route get "${FOLLOWER_ADDR[$r]}" from "${LEADER_ADDR[$r]}" || problems=1
-    query "${HOSTS[0]}" ping -c 3 -W 2 -I "${LEADER_ADDR[$r]}" "${FOLLOWER_ADDR[$r]}" | tail -2 || problems=1
-    query "${HOSTS[$r]}" ping -c 3 -W 2 -I "${FOLLOWER_ADDR[$r]}" "${LEADER_ADDR[$r]}" | tail -2 || problems=1
-    query "${HOSTS[$r]}" sh -c "! ss -ltn | grep -E ':(${PORT}|$((PORT + 1))) '" || { echo "port $PORT/$((PORT + 1)) in use on ${HOSTS[$r]}"; problems=1; }
+  # Session-star reachability per stage: rank 0 <-> rank r on the configured addresses; the star ports free.
+  for ((s = 0; s < P; s++)); do
+    lead=$((4 * s)) port=$(stage_port "$s")
+    for r in 1 2 3; do
+      i=$((lead + r))
+      echo "== link$([ "$P" = 1 ] || echo " stage $s") rank 0 ${LEADER_ADDR[$i]} <-> rank $r ${FOLLOWER_ADDR[$i]}"
+      query "${HOSTS[$lead]}" ip route get "${FOLLOWER_ADDR[$i]}" from "${LEADER_ADDR[$i]}" || problems=1
+      query "${HOSTS[$lead]}" ping -c 3 -W 2 -I "${LEADER_ADDR[$i]}" "${FOLLOWER_ADDR[$i]}" | tail -2 || problems=1
+      query "${HOSTS[$i]}" ping -c 3 -W 2 -I "${FOLLOWER_ADDR[$i]}" "${LEADER_ADDR[$i]}" | tail -2 || problems=1
+      query "${HOSTS[$i]}" sh -c "! ss -ltn | grep -E ':(${port}|$((port + 1))) '" || { echo "port $port/$((port + 1)) in use on ${HOSTS[$i]}"; problems=1; }
+    done
   done
+  # Pipeline lanes: stage 0 rank r connects to stage 1 rank r (loopback when they share a host).
+  if [ "$P" = 2 ]; then
+    for r in 0 1 2 3; do
+      echo "== lane rank $r ${LANE_ADDR[$r]} -> ${LANE_ADDR[$((4 + r))]}:$LANE_PORT"
+      query "${HOSTS[$((4 + r))]}" sh -c "! ss -ltn | grep -E ':${LANE_PORT} '" || { echo "port $LANE_PORT in use on ${HOSTS[$((4 + r))]}"; problems=1; }
+      [ "${LANE_ADDR[$r]}" = 127.0.0.1 ] && continue
+      query "${HOSTS[$r]}" ping -c 3 -W 2 -I "${LANE_ADDR[$r]}" "${LANE_ADDR[$((4 + r))]}" | tail -2 || problems=1
+    done
+  fi
   [ $problems -eq 0 ] && echo "preflight PASS" || fail "preflight found problems (above)"
 }
 
@@ -180,19 +215,26 @@ ring_env_render() {
     --nccl-ib-subnet-prefix-len "$NCCL_IB_SUBNET_PREFIX_LEN"
 }
 prepare() {
-  local nonce r host target_sha="" sha
-  for r in 0 1 2 3; do
-    sha=$(query "${HOSTS[$r]}" sha256sum "$RELEASE_DIR/target.json" | cut -d' ' -f1)
+  # The deployment digest: sha256 of target.json (P = 1), of target-s0.json + target-s1.json (P = 2); the
+  # same on every host, as are the operator nonce and peer.key (every process of the deployment shares them).
+  local nonce host target_sha="" sha
+  local -a hosts
+  mapfile -t hosts < <(uniq_hosts)
+  for host in "${hosts[@]}"; do
+    if [ "$P" = 1 ]; then
+      sha=$(query "$host" sha256sum "$RELEASE_DIR/target.json" | cut -d' ' -f1)
+    else
+      sha=$(query "$host" sh -c "cat $(targets) | sha256sum" | cut -d' ' -f1)
+    fi
     [ -z "$target_sha" ] && target_sha=$sha
-    [ "$sha" = "$target_sha" ] || fail "target.json differs on ${HOSTS[$r]}"
+    [ "$sha" = "$target_sha" ] || fail "$(targets)differ on $host"
   done
   nonce=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
   echo "deployment (target sha256) $target_sha, operator nonce $nonce"
   local ring_env
   ring_env=$(mktemp)
   ring_env_render > "$ring_env"
-  for r in 0 1 2 3; do
-    host=${HOSTS[$r]}
+  for host in "${hosts[@]}"; do
     act_stdin "$host" "$ring_env" sh -c "umask 022 && cat > $(printf %q "$RELEASE_DIR/tp4-ring.env")"
     act "$host" sh -c "umask 022 && printf '%s\n' $nonce > $(printf %q "$RELEASE_DIR/operator-nonce") && printf '%s\n' $target_sha > $(printf %q "$RELEASE_DIR/deployment")"
   done
@@ -237,19 +279,21 @@ PY
 }
 
 # ---- create: one container per rank -------------------------------------------
-rank_argv() {  # rank -> the docker create argv on stdout (one word per line)
-  local r=$1 host=${HOSTS[$1]} stage=${STAGES[$1]} locals peers ports deployment nonce
+rank_argv() {  # process index -> the docker create argv on stdout (one word per line)
+  local i=$1 host=${HOSTS[$1]} stage=${STAGES[$1]} locals peers ports deployment nonce
+  local s=$(($1 / 4)) r=$(($1 % 4)) lead=$((4 * ($1 / 4))) port
+  port=$(stage_port "$s")
   deployment=$(query "$host" cat "$RELEASE_DIR/deployment")
   nonce=$(query "$host" cat "$RELEASE_DIR/operator-nonce")
   if [ "$r" = 0 ]; then
-    locals="${LEADER_ADDR[1]},${LEADER_ADDR[2]},${LEADER_ADDR[3]}"
-    peers="${FOLLOWER_ADDR[1]},${FOLLOWER_ADDR[2]},${FOLLOWER_ADDR[3]}"
-    ports="$PORT,$PORT,$PORT"
+    locals="${LEADER_ADDR[$((lead + 1))]},${LEADER_ADDR[$((lead + 2))]},${LEADER_ADDR[$((lead + 3))]}"
+    peers="${FOLLOWER_ADDR[$((lead + 1))]},${FOLLOWER_ADDR[$((lead + 2))]},${FOLLOWER_ADDR[$((lead + 3))]}"
+    ports="$port,$port,$port"
   else
-    locals=${FOLLOWER_ADDR[$r]} peers=${LEADER_ADDR[$r]} ports=$PORT
+    locals=${FOLLOWER_ADDR[$i]} peers=${LEADER_ADDR[$i]} ports=$port
   fi
-  local -a argv=(docker create --pull=never "--name=$(container "$r")" "--label=mirage.tp4=$GENERATION")
-  [ "$r" = 0 ] && argv+=(--interactive)
+  local -a argv=(docker create --pull=never "--name=$(container "$i")" "--label=mirage.tp4=$GENERATION")
+  [ "$i" = 0 ] && argv+=(--interactive)
   argv+=(--network=host --gpus=all --read-only --user 1000:1000 --memory=110g --memory-swap=110g
          --cap-drop=ALL --security-opt=no-new-privileges "--security-opt=seccomp=$RELEASE_DIR/seccomp.json"
          --ulimit memlock=-1:-1 --ulimit nofile=65536:65536 --shm-size=256m --tmpfs /tmp:rw,size=256m
@@ -275,7 +319,7 @@ for m in json.load(open(os.path.join(stage, "mounts.json")))["mounts"]:
          --device=/dev/infiniband/uverbs2 --device=/dev/infiniband/uverbs3
          "--env-file=$RELEASE_DIR/tp4-ring.env")
   local env
-  for env in "MIRAGE_V41_TP_WORLD=4" "MIRAGE_V41_TP_RANK=$r" "MIRAGE_TARGET_MANIFEST=$RELEASE_DIR/target.json" \
+  for env in "MIRAGE_V41_TP_WORLD=4" "MIRAGE_V41_TP_RANK=$r" "MIRAGE_TARGET_MANIFEST=$RELEASE_DIR/$(target_file "$s")" \
              "MIRAGE_SESSION_RESIDENT_STATES=$RESIDENT_STATES" "MIRAGE_V41_RESIDENT_STATES=$RESIDENT_STATES" MIRAGE_SESSION_SIDE_SLOTS=0 \
              MIRAGE_SESSION_AUX_POSITIONS=0 MIRAGE_V41_CURSOR_STDIO=1 MIRAGE_V4_SAMPLER_EAGER=1 \
              MIRAGE_V41_LOOKAHEAD=0 MIRAGE_V41_PREFILL_LOOKAHEAD=0 MIRAGE_V41_CED=1 MIRAGE_V41_PREFILL_OVERLAP=1 \
@@ -286,22 +330,27 @@ for m in json.load(open(os.path.join(stage, "mounts.json")))["mounts"]:
   done
   argv+=("--entrypoint=$RELEASE_DIR/serve" "$IMAGE" "$stage/activation.json" --serve-session
          --cluster "$locals" "$peers" "$ports" "$RELEASE_DIR/peer.key" "$deployment" "$nonce")
+  # A2: stage 0 exports to (connects to) stage 1, which listens: --stage-link down|up LOCAL PEER PORT.
+  if [ "$P" = 2 ]; then
+    argv+=(--stage-link "$([ "$s" = 0 ] && echo down || echo up)" "${LANE_ADDR[$i]}" "${LANE_ADDR[$(((1 - s) * 4 + r))]}" "$LANE_PORT")
+  fi
   printf '%s\n' "${argv[@]}"
 }
 create() {
-  local r
-  for r in 3 2 1 0; do
+  local i record
+  for ((i = N - 1; i >= 0; i--)); do
     local -a argv=()
-    mapfile -t argv < <(rank_argv "$r")
-    query "${HOSTS[$r]}" docker ps -a --filter "name=^$(container "$r")\$" --format '{{.Names}}' | grep -q . &&
-      fail "$(container "$r") already exists on ${HOSTS[$r]}"
-    act "${HOSTS[$r]}" "${argv[@]}"
+    mapfile -t argv < <(rank_argv "$i")
+    query "${HOSTS[$i]}" docker ps -a --filter "name=^$(container "$i")\$" --format '{{.Names}}' | grep -q . &&
+      fail "$(container "$i") already exists on ${HOSTS[$i]}"
+    act "${HOSTS[$i]}" "${argv[@]}"
     # Record the exact argv next to the release (no secrets: the key is a path).
     local tmp
     tmp=$(mktemp)
     python3 -c 'import json,sys; print(json.dumps({"host":sys.argv[1],"rank":int(sys.argv[2]),"argv":sys.argv[3:]},indent=1))' \
-      "${HOSTS[$r]}" "$r" "${argv[@]}" > "$tmp"
-    act_stdin "${HOSTS[$r]}" "$tmp" sh -c "cat > $(printf %q "$RELEASE_DIR/launch-r$r.json")"
+      "${HOSTS[$i]}" "$((i % 4))" "${argv[@]}" > "$tmp"
+    if [ "$P" = 1 ]; then record=launch-r$i.json; else record=launch-s$((i / 4))-r$((i % 4)).json; fi
+    act_stdin "${HOSTS[$i]}" "$tmp" sh -c "cat > $(printf %q "$RELEASE_DIR/$record")"
     rm -f "$tmp"
   done
 }
@@ -329,8 +378,19 @@ dropcache() {  # clean page cache + compaction (host user has no sudo)
 }
 start() {
   [ "$DRY_RUN" = 1 ] || ! current_running || fail "today's service is running: run 'tp4.sh $CONF cutover' first"
-  local r
-  for r in 0 1 2 3; do dropcache "${HOSTS[$r]}"; done
+  local r host
+  while read -r host; do dropcache "$host"; done < <(uniq_hosts)
+  if [ "$P" = 2 ]; then
+    # A2: stage 1's group first; its processes listen for their lanes after activation + Rule H. Stage 0
+    # starts only then: a sibling activating on the same host would skew Rule H's collectives measurement.
+    # wait_listening HOST-PREFIX CONTAINER: mirage_cluster.LISTENING_SH, shared with the pipeline autostart.
+    eval "$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import mirage_cluster as m; print(m.LISTENING_SH)' "$HERE")"
+    for r in 0 1 2 3; do act "${HOSTS[$((4 + r))]}" docker start "$(container $((4 + r)))"; done
+    for r in 0 1 2 3; do
+      if [ "$DRY_RUN" = 1 ]; then echo "# wait until $(container $((4 + r))) on ${HOSTS[$((4 + r))]} logs 'listening for'"; continue; fi
+      wait_listening "ssh -n -o BatchMode=yes $SSH_USER@${HOSTS[$((4 + r))]}" "$(container $((4 + r)))"
+    done
+  fi
   # Followers listen first (rank 0 retries its connects until the activation deadline).
   for r in 3 2 1; do act "${HOSTS[$r]}" docker start "$(container "$r")"; done
   act "${HOSTS[0]}" sh -c "systemctl --user reset-failed $(printf %q "$UNIT") 2>/dev/null || true"
@@ -341,9 +401,9 @@ start() {
 status() {
   local r host
   query "${HOSTS[0]}" systemctl --user status "$UNIT" --no-pager --lines=5 || true
-  for r in 0 1 2 3; do
+  for ((r = 0; r < N; r++)); do
     host=${HOSTS[$r]}
-    echo "== rank $r $host $(container "$r")"
+    echo "== rank $((r % 4)) $host $(container "$r")"
     query "$host" sh -c "docker inspect -f '{{.State.Status}} pid={{.State.Pid}} started={{.State.StartedAt}}' $(container "$r") 2>&1;
       pid=\$(docker inspect -f '{{.State.Pid}}' $(container "$r") 2>/dev/null || echo 0);
       [ \"\$pid\" != 0 ] && echo \"nccl_mapped=\$(grep -o '/[^ ]*libnccl[^ ]*' /proc/\$pid/maps 2>/dev/null | sort -u | tr '\n' ' ')\";
@@ -356,7 +416,7 @@ status() {
 stop() {
   act "${HOSTS[0]}" sh -c "systemctl --user stop $(printf %q "$UNIT") 2>/dev/null || true"
   local r
-  for r in 0 1 2 3; do act "${HOSTS[$r]}" sh -c "docker stop -t 30 $(container "$r") 2>/dev/null || true"; done
+  for ((r = 0; r < N; r++)); do act "${HOSTS[$r]}" sh -c "docker stop -t 30 $(container "$r") 2>/dev/null || true"; done
 }
 rollback() {
   [ -n "${CURRENT_CONTAINERS[0]}" ] && [ -n "$CURRENT_UNIT" ] && [ -n "$CURRENT_FRONTEND" ] ||
@@ -376,7 +436,7 @@ rollback() {
 }
 remove() {
   local r
-  for r in 0 1 2 3; do
+  for ((r = 0; r < N; r++)); do
     [ "$(query "${HOSTS[$r]}" docker inspect -f '{{index .Config.Labels "mirage.tp4"}}' "$(container "$r")")" = "$GENERATION" ] ||
       fail "$(container "$r") on ${HOSTS[$r]} is not this generation's container"
     act "${HOSTS[$r]}" docker rm "$(container "$r")"

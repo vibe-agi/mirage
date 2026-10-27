@@ -87,7 +87,7 @@ the ring with the patched 2.30.7 (`tp4-ring.env`).
 | --- | --- | --- |
 | 4 Sparks (TP4) | **tested, production** | harness 66.57 tok/s, code prompt 75.3, every gate PASS (`docs/reports/2026-10-27-tp4-release.md`) |
 | 1, 2 Sparks | in progress | four virtual TP4 ranks hosted on fewer machines; the routed experts (≈ 289 GB MXFP4) need a paged expert pool below 4 hosts |
-| 8 Sparks | in progress | two pipeline stages of TP4 groups (layers 0–20, 20–40): same output bits, more memory and concurrency, not more single-stream speed |
+| 8 Sparks | in progress: launchable, not yet run | two pipeline stages of TP4 groups (layers 0–20, 20–40): same output bits, more memory and concurrency, not more single-stream speed. `mirage_cluster.py deploy` launches it on 8 machines or as 8 processes on 4 Sparks (CLUSTER.md "The (4, 2) pipeline"); CPU and DRY_RUN tested, no GPU run or gate yet |
 | 3, 5–7, 12+ Sparks | not supported | the model has one legal pipeline boundary (layer 20) and a TP group must divide the 8 `wo_a` groups |
 
 Every machine count is to produce exactly the TP4 output bits (user decision 2026-10-27: four virtual ranks
@@ -114,7 +114,7 @@ colsplit4 shared split). The release record is `docs/reports/2026-10-27-tp4-rele
 
 ```sh
 T=runtime/experiments/deepseek_v41/tp4
-python3 $T/mirage_cluster.py render $T/ops/cluster.ours.json --out /tmp/c && cmp /tmp/c/stage0.conf $T/ops/production.conf
+python3 $T/mirage_cluster.py render $T/ops/cluster.ours.json --out /tmp/c && cmp /tmp/c/tp4.conf $T/ops/production.conf
 $T/tp4.sh $T/ops/production.conf status       # unit, containers, NCCL, MemAvailable, /healthz
 $T/autoresearch/redeploy.sh restart           # recreate containers from the conf (env change), ~1 min to ready
 $T/autoresearch/redeploy.sh snapshot NAME     # before any release: serve, target, stage files, conf
@@ -148,7 +148,7 @@ T=runtime/experiments/deepseek_v41/tp4
 # The conf: rendered from the cluster file (CLUSTER.md; start from ops/cluster.example.json).
 python3 $T/mirage_cluster.py check cluster.json              # read-only: ssh, GPU, memory, disk, docker, image, ring
 python3 $T/mirage_cluster.py render cluster.json --out DIR
-CONF=DIR/stage0.conf
+CONF=DIR/tp4.conf                   # one conf per deployment (both stages of a pipeline)
 # Release on every host at RELEASE_DIR: serve, target.json, peer.key (600), seccomp.json
 # (+ mirage-model-server on spark-2a59). The target, from the four stages:
 python3 $T/tp4_target.py --stage S0 --stage S1 --stage S2 --stage S3 --serve RELEASE_DIR/serve --output RELEASE_DIR/target.json

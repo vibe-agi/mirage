@@ -80,9 +80,59 @@ python3 "$HERE/mirage_cluster.py" ring-env "$HERE/tp4-ring.env" --nccl-ib-hca '=
   --nccl-ib-subnet-prefix-len 16 > "$WORK/ring.env"
 grep -q -x 'NCCL_IB_HCA==a,b' "$WORK/ring.env" && grep -q -x 'NCCL_SOCKET_IFNAME=eth9' "$WORK/ring.env" &&
   grep -q -x 'NCCL_IB_SUBNET_PREFIX_LEN=16' "$WORK/ring.env" && ! grep -q '@cluster@' "$WORK/ring.env" || fail "ring env render"
-# Topologies tp4.sh does not launch yet are refused before any host command.
-sed 's/^PIPELINE_STAGES=1$/PIPELINE_STAGES=2/' "$HERE/ops/production.conf" > "$WORK/pp2.conf"
-"$HERE/tp4.sh" "$WORK/pp2.conf" status 2> "$WORK/pp2.err" && fail "a pipeline conf was accepted"
-grep -q 'plan A2' "$WORK/pp2.err" || fail "pipeline refusal reason"
-grep -q -E 'docker (rm|create|stop)' "$WORK/ssh.log" && fail "a state change ran under DRY_RUN"
+# A conf that is not a full pipeline is refused before any host command.
+sed 's/^PIPELINE_STAGES=1$/PIPELINE_STAGES=2/' "$HERE/ops/production.conf" > "$WORK/pp2-bad.conf"
+"$HERE/tp4.sh" "$WORK/pp2-bad.conf" status 2> "$WORK/pp2-bad.err" && fail "a 4-entry conf was accepted as a pipeline"
+grep -q 'need 8 entries' "$WORK/pp2-bad.err" || fail "pipeline conf refusal reason"
+
+# (4, 2) on our four Sparks: 8 processes, stage 1 (layers 20-40) on the same hosts under other machine names.
+python3 - "$HERE/ops/cluster.ours.json" "$WORK/cluster8.json" <<'PY'
+import copy, json, sys
+d = json.load(open(sys.argv[1]))
+d["name"] = "dry8"
+d["paths"] = {k: v for k, v in d["paths"].items() if k in ("checkpoint", "work_root", "nccl_lib_dir")}
+for key in ("previous", "overlay", "packages"):
+    d.pop(key, None)
+extra = []
+for m in d["machines"]:
+    n = copy.deepcopy(m)
+    n["name"] = m["host"] + "-s1"
+    for p in n["ports"]:
+        p["peer"] += "-s1"
+    extra.append(n)
+d["machines"] += extra
+d["network"]["relays"] = {"spark-bc70": "spark-33bb", "spark-bc70-s1": "spark-33bb-s1"}
+json.dump(d, open(sys.argv[2], "w"))
+PY
+python3 "$HERE/mirage_cluster.py" render "$WORK/cluster8.json" --out "$WORK/r8" >/dev/null
+C8=$WORK/r8/tp4.conf
+"$HERE/tp4.sh" "$C8" create > "$WORK/pp2-create.out"
+[ "$(grep -c 'docker create' "$WORK/pp2-create.out")" = 8 ] || fail "eight creates"
+order=$(grep -o -E -- '--name=mirage-dry8-s[01]-r[0-3]' "$WORK/pp2-create.out" | sed 's/--name=mirage-dry8-//' | tr '\n' ' ')
+[ "$order" = "s1-r3 s1-r2 s1-r1 s1-r0 s0-r3 s0-r2 s0-r1 s0-r0 " ] || fail "create order: $order"
+line() { grep -- "--name=mirage-dry8-$1 " "$WORK/pp2-create.out" | head -1; }
+for want in '--cluster 10.10.12.11,10.10.12.11,10.10.14.11 10.10.12.21,10.10.23.31,10.10.14.41 19620,19620,19620' \
+            '--stage-link up 127.0.0.1 127.0.0.1 19630' 'MIRAGE_TARGET_MANIFEST=/home/null/release/dry8/target-s1.json' \
+            'MIRAGE_V41_TP_RANK=0' 'MIRAGE_SESSION_RESIDENT_STATES=1' 'MIRAGE_V41_DSPARK=0' 'MIRAGE_V41_RDMA_GATHER=0' \
+            'MIRAGE_V41_SPECULATE=0' '/home/null/stages/dry8-s1/rank0/activation.json' 'ssh null@spark-2a59 '; do
+  grep -q -F -- "$want" <<<"$(line s1-r0)" || fail "stage 1 rank 0 argv lacks: $want"
+done
+grep -q -F -- '--interactive' <<<"$(line s1-r0)" && fail "stage 1 rank 0 with stdin"
+for want in '--cluster 10.10.23.31 10.10.12.11 19610' '--stage-link down 127.0.0.1 127.0.0.1 19630' \
+            'MIRAGE_TARGET_MANIFEST=/home/null/release/dry8/target-s0.json' 'MIRAGE_V41_TP_RANK=2' 'ssh null@spark-bc70 '; do
+  grep -q -F -- "$want" <<<"$(line s0-r2)" || fail "stage 0 rank 2 argv lacks: $want"
+done
+grep -q -F -- '--interactive' <<<"$(line s0-r0)" || fail "stage 0 rank 0 has the frontend's stdin"
+grep -q -E 'MIRAGE_V41_(SPECULATE|DSPARK|JOINT_VERIFY|GO_WORD|RDMA_GATHER)=[1-9]' "$WORK/pp2-create.out" && fail "a refused switch is on"
+"$HERE/tp4.sh" "$C8" start > "$WORK/pp2-start.out"
+order=$(grep -o -E "docker start mirage-dry8-s[01]-r[0-3]|wait until mirage-dry8-s1-r[0-3]|systemd-run" "$WORK/pp2-start.out" |
+        sed -e 's/docker start mirage-dry8-/start /' -e 's/wait until mirage-dry8-/wait /' | tr '\n' ' ')
+[ "$order" = "start s1-r0 start s1-r1 start s1-r2 start s1-r3 wait s1-r0 wait s1-r1 wait s1-r2 wait s1-r3 start s0-r3 start s0-r2 start s0-r1 systemd-run " ] ||
+  fail "pipeline start order: $order"
+[ "$(grep -c 'drop_caches' "$WORK/pp2-start.out")" = 4 ] || fail "dropcache once per host"
+"$HERE/tp4.sh" "$C8" prepare > "$WORK/pp2-prepare.out"
+[ "$(grep -c 'tp4-ring.env' "$WORK/pp2-prepare.out")" = 4 ] || fail "ring env once per host"
+"$HERE/tp4.sh" "$C8" stop > "$WORK/pp2-stop.out"
+[ "$(grep -c 'docker stop' "$WORK/pp2-stop.out")" = 8 ] || fail "eight stops"
+grep -q -E 'docker (rm|create|stop|start)' "$WORK/ssh.log" && fail "a state change ran under DRY_RUN"
 echo "tp4.sh dry run PASS"

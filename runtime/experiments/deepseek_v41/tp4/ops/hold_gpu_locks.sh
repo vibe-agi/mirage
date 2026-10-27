@@ -10,7 +10,7 @@ CONF=${CONF:-$HERE/production.conf}
 source "$CONF"
 [ -n "${SSH_USER:-}" ] && [ -n "${GPU_LOCK:-}" ] && [ ${#HOSTS[@]} -gt 0 ] ||
   { echo "hold_gpu_locks: SSH_USER, GPU_LOCK and HOSTS must be set in $CONF" >&2; exit 2; }
-hosts=("${HOSTS[@]}")
+mapfile -t hosts < <(printf '%s\n' "${HOSTS[@]}" | awk '!seen[$0]++')  # once per host (a pipeline on 4 Sparks repeats them)
 if [ "$T" = release ]; then
   for h in "${hosts[@]}"; do ssh -n -o BatchMode=yes "$SSH_USER@$h" "pkill -f '[t]p4-gpu-hold'; pgrep -fa '[t]p4-gpu-hold' || echo \$(hostname) released"; done
   exit 0

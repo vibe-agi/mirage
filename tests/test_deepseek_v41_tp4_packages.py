@@ -205,6 +205,8 @@ def test_eight_distinct_sparks_keep_three_resident_banks():
     with pytest.raises(mc.ClusterError):  # spark-33bb and spark-2a59x share no cable: the copy plan is checked
         mc.validate(doc)
     doc["network"].pop("serve_copy")
+    for i, m in enumerate(doc["machines"]):  # the (4, 2) lanes: stage-0 rank r <-> stage-1 rank r (C1 stage_link)
+        m["stage_link"] = "10.30.0.%d" % (i + 1)
     for a, b in (("spark-2a59", "spark-2a59x"),):  # one cable between the two rings
         doc["machines"][0]["ports"].append({"iface": "enp2", "address": "10.20.0.1/24", "peer": b})
         doc["machines"][4]["ports"].append({"iface": "enp2", "address": "10.20.0.2/24", "peer": a})

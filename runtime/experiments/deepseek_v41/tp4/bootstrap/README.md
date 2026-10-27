@@ -51,7 +51,9 @@ from its receipt:
 | `manifest` | no | none | `WORK/toolchain-manifest.json`; prints the cluster-config values |
 
 Then put the printed values into the cluster config (`image`, `nccl.lib_sha256`; `nccl_lib_dir`,
-`frontend_runtime_dir` and `build_tree` are the `work_root` defaults) and copy the
+`build_tree` and `bootstrap_work` are the `work_root` defaults; `mirage_cluster.py deploy` copies
+`WORK/frontend/mirage-model-server` and `WORK/frontend-runtime` into rank 0's release dir, the default
+`frontend_runtime_dir`) and copy the
 machine-independent artifacts to the other machines:
 
 ```sh
