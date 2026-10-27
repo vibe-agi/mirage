@@ -278,6 +278,38 @@ def write_view(stage: Path, rank: int, out: Path, activation: Path | None = None
     return written
 
 
+def unpack_wheels(out: Path, wheels: list[tuple[Path, str]]) -> list[str]:
+    """Unpack pinned wheels (zip archives) into ``out`` for a read-only PYTHONPATH mount: no pip, no
+    derived image. Each wheel's sha256 must equal its pin; members must stay inside ``out``."""
+    import zipfile
+    _require(not out.exists(), f"{out} exists")
+    part = out.with_name(out.name + ".part")
+    if part.exists():
+        shutil.rmtree(part)
+    part.mkdir(parents=True)
+    names = []
+    for path, sha in wheels:
+        got = file_hash(path)
+        _require(got == sha, f"{path}: sha256 {got}, pinned {sha}")
+        with zipfile.ZipFile(path) as z:
+            for member in z.namelist():
+                _require(not member.startswith("/") and ".." not in member.split("/"), f"unsafe member {member}")
+            z.extractall(part)
+        names.append(path.name)
+    os.rename(part, out)
+    return names
+
+
+def literal_digests(directory: Path) -> dict:
+    """{file: {bytes, sha256}} of a literals directory (the report compares them with the pins)."""
+    receipt = json.loads((directory / "literals.json").read_bytes())
+    out = {}
+    for view, row in sorted(receipt["files"].items()):
+        path = directory / row["file"]
+        out[view] = {"file": row["file"], "bytes": path.stat().st_size, "sha256": file_hash(path)}
+    return {"rope_device": receipt.get("rope_device"), "files": out}
+
+
 def _sha_file(path: Path):
     return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
 
@@ -343,9 +375,17 @@ def main(argv=None) -> int:
     w.add_argument("--out", type=Path, required=True)
     w.add_argument("--activation", type=Path)
     r = sub.add_parser("report")
-    r.add_argument("--unit", action="append", required=True, help="ID=STAGE_DIR")
+    r.add_argument("--unit", action="append", default=[], help="ID=STAGE_DIR")
+    r.add_argument("--literals", type=Path, help="the build's literals directory (build machine)")
+    u = sub.add_parser("unpack-wheels")
+    u.add_argument("--out", type=Path, required=True)
+    u.add_argument("--wheel", action="append", required=True, help="PATH=SHA256")
     a = ap.parse_args(argv)
     try:
+        if a.cmd == "unpack-wheels":
+            pairs = [(Path(w.rpartition("=")[0]), w.rpartition("=")[2]) for w in a.wheel]
+            print(json.dumps({"unpacked": unpack_wheels(a.out, pairs), "into": str(a.out)}))
+            return 0
         if a.cmd == "verify-checkpoint":
             result = verify_checkpoint(a.checkpoint, json.loads(a.manifest.read_bytes()), a.only)
             print(json.dumps(result))
@@ -383,6 +423,8 @@ def main(argv=None) -> int:
             for item in a.unit:
                 unit, _, stage = item.partition("=")
                 print("REPORT " + json.dumps(report_unit(unit, Path(stage)), sort_keys=True))
+            if a.literals is not None:
+                print("REPORT-LITERALS " + json.dumps(literal_digests(a.literals), sort_keys=True))
             return 0
     except (ToolError, OSError, ValueError, KeyError) as error:
         print("host_tools: %s" % error, file=sys.stderr)

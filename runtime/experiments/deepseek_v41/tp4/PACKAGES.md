@@ -59,10 +59,10 @@ and forwards, then removes its copy.
 
 | Wave | Where | Action |
 | --- | --- | --- |
-| 0 | every host | `preflight`: no rank container, image present, free disk ≥ the plan's figure, no foreign stage directory at a target path; on the build machine the checkpoint, the literal source and (FP8 drafter) numpy in the tools image |
+| 0 | every host | `preflight`: no rank container, image present, free disk ≥ the plan's figure, no foreign stage directory at a target path; on the build machine the checkpoint, the tools image, the pinned tokenizers wheel, and `import numpy, sympy, torch` + CUDA in the tools image |
 | 1 | every host | `src`: the tree at `PACKAGE_WORK/src-<tree id>` |
 | 2 | build | `checkpoint`: (download), verify, shard receipt |
-| 3 | build | `plan`: `plan_build --tp-world 4` → `tp4-build-plan.json`; the five literals (`tp4-literals`, GPU, or a copy of `packages.literals_dir`), checked against their pins |
+| 3 | build | `plan`: `plan_build --tp-world 4` → `tp4-build-plan.json`; the pinned wheel unpacked; the five literals (`tp4-literals` in the tools image on the GPU, or a copy of `packages.literals_dir`), checked against their pins |
 | 4 | build | `experts`: `derive-colsplit4 --rank 0..3` into `<stage parent>/experts/rank<r>/`, each pack checked against the reference |
 | 5 | build | `stage-r<r>`: `tp4-prepare`, `tp4-resident` (checked against the reference), `tp4-assemble` (rank 0: Engram descriptors, mounts of `paths.checkpoint/model-0004{7,8}…`), optional overlay, `tp4-dspark` (+ reference check for FP8), `tp4-dspark-adopt` (compiles the drafter Plan), reserve terms (`packages/dspark_terms.py` → `dspark/m9a-terms.json`) |
 | 6 | build | 8 machines: `layer-s<s>r<r>`: `tp4-layer-range` from the four full stages (A1; byte copies) |
@@ -100,22 +100,44 @@ followed by a page-cache drop through the image.
 "paths": {"package_work": "{work_root}/packages"},  // optional; the build's working files
 "packages": {                                       // optional, every key optional
   "dspark": true,                  // build the DSpark drafter (default true)
-  "dspark_head_numerics": "fp8",   // "fp8" = H8 (production; needs numpy) or "bf16" = M12
-  "tools_image": "IMAGE",          // python3 + numpy (FP8 head) and torch-CUDA + transformers (tp4-literals)
-  "literals_dir": "/abs/dir",      // on the build machine: the five pinned literal files instead of tp4-literals
+  "dspark_head_numerics": "fp8",   // "fp8" = H8 (production, default) or "bf16" = M12
+  "tools_image": "nvcr.io/nvidia/pytorch:25.09-py3@sha256:f3b4a33f…",  // default: bootstrap/pins.json
+  "literals_dir": "/abs/dir",      // optional override: the five pinned literal files instead of tp4-literals
   "overlay": false,                // apply the top-level overlay.patch (the 1017 abliteration); default off
   "port": 47820,                   // ringcopy port on the ring addresses
   "container_memory": "48g"        // docker --memory of the build containers
 }
 ```
 
-**The tools-image gap.** The cluster image (Q1's build image) has Python's standard library only.
-Two phases need more: `tp4-literals` (torch with CUDA, for the pinned RoPE table; transformers for
-the official Engram token map; numpy) and the FP8 drafter head (numpy). Either name an image that has
-them in `packages.tools_image`, or give `packages.literals_dir` (any copy of the five files: each is
-checked against its sha256 pin, here and again when `tp4-resident` reads it) and set
-`dspark_head_numerics` to `bf16` (or add numpy to the image: one Ubuntu package). The preflight tests
-numpy in the tools image before anything is written.
+### The tools image (two phases need more than the standard library)
+
+The cluster image (Q1's build image) has Python's standard library only. Two phases need more, and
+run in a public, digest-pinned tools image instead (`bootstrap/pins.json` `packages_tools`, the
+default of `packages.tools_image`): `nvcr.io/nvidia/pytorch:25.09-py3@sha256:f3b4a33f…` (local ID
+`sha256:8cd4d4cf…`; torch with CUDA for sm_121, numpy, sympy).
+
+| Phase | Needs | How it runs |
+| --- | --- | --- |
+| `tp4-literals` | torch + CUDA (the pinned RoPE table), numpy + sympy (official `engram.py`: primes, offsets, multipliers), the Rust `tokenizers` package (the official token map) | `--gpus all --network none --pull=never`; the source tree, the checkpoint and the unpacked wheel read-only; only `PACKAGE_WORK/literals.build` writable |
+| `tp4-dspark --dspark-head-numerics fp8` (H8, default) | numpy (the FP8 head quantizer) | `--network none --pull=never`; tree, checkpoint, wheel and shard receipt read-only; only the rank's stage writable |
+
+**Not transformers.** The official `build_compressed_token_map` reads only
+`tokenizer.backend_tokenizer` (the Rust `Tokenizer`: `decode`, `id_to_token`) and `len(tokenizer)`.
+`build_package.OfficialTokenizerView` gives it `Tokenizer.from_file(tokenizer.json)` and
+`get_vocab_size(with_added_tokens=True)` (= transformers' `PreTrainedTokenizerFast.__len__`;
+`tokenizer_config.json` adds no tokens). With tokenizers 0.23.3 this reproduces the pinned token map
+byte for byte (`c60a8632…`, 129,280 ids, 99,092 compressed; checked 2026-10-27 on x86-64,
+`MIRAGE_V41_1017_SOURCE=… pytest tests/test_deepseek_v41_tp4_packages.py`). The NGC image does not
+list `tokenizers` among its installs, so the pinned aarch64 wheel
+(`tokenizers-0.23.3-cp310-abi3-manylinux_2_17_aarch64…whl`, sha256 `ec82e80e…`) is fetched by
+`bootstrap.py fetch` into `WORK/toolchain/downloads/packages-tools/` and unpacked by build-packages
+into `PACKAGE_WORK/pydeps` (sha256 checked; no pip, no derived image), first on `PYTHONPATH`.
+
+`fetch` also pulls the tools image by digest and checks its local ID. The preflight checks the wheel's
+sha256 and runs `import numpy, sympy, torch` + `torch.cuda.is_available()` in the tools image (with
+`--gpus all`) before anything is written. Every generated literal must equal its pin (fail closed in
+`tp4-literals`, again in `plan`, again when `tp4-resident` reads it), and the report lists the five
+comparisons. `packages.literals_dir` remains an override (any copy of the five files; same checks).
 
 ## Time estimates (dry-run basis)
 
@@ -185,6 +207,27 @@ a host that carries k = 4/m rank stages, with this contract:
   by `tp4-dspark-bind`, which reads only that directory. A1's tests derive it from a placeholder
   drafter, so binding a real derived drafter is first exercised in the window.
 - Our cluster file (`ops/cluster.ours.json`) names the live overlay stages as `stage_dir` and
-  `target_stages`: `build-packages` refuses them. Build from a copy with a new `name` and
-  `stage_dir`; it already sets `packages.literals_dir` (the 2026-10-21 literals on spark-bc70). The
-  H8 head still needs a numpy image (`packages.tools_image`) or `dspark_head_numerics: bf16`.
+  `target_stages`: `build-packages` refuses them. Build from a copy with a new `name` and `stage_dir`.
+- Not yet run on the GPU: whether the NGC image's torch (2.9.0a0+50eac81, CUDA 13.0) reproduces the
+  pinned CUDA RoPE table (`05106ae8…`; the 2026-10-21 table came from another torch build). The
+  literals step fails closed if not; the fallback is `packages.literals_dir`. Check it first in a
+  window (below).
+
+## Window commands (the tools image, once)
+
+The service must be stopped on the build machine (no rank containers). On the build machine:
+
+```sh
+T=nvcr.io/nvidia/pytorch:25.09-py3@sha256:f3b4a33fd60d5e0358287bb44d57e91eda45e8f1681fef1bfd6c969371417130
+docker run --rm --pull=never --network none --gpus all --user "$(id -u):$(id -g)" --entrypoint python3 "$T" -c \
+  'import numpy, sympy, torch; print(torch.__version__, numpy.__version__, sympy.__version__, torch.cuda.is_available())'
+```
+
+Then, from the operator's machine, the literals alone (about 3 minutes plus the checkpoint verification;
+it stops with "generated literal differs from its pin" if a byte moves):
+
+```sh
+python3 runtime/experiments/deepseek_v41/tp4/bootstrap/bootstrap.py fetch --work WORK_ROOT   # on the build machine
+python3 runtime/experiments/deepseek_v41/tp4/mirage_cluster.py build-packages CLUSTER.json \
+  --only preflight@BUILD_HOST --only src@BUILD_HOST --only checkpoint --only plan
+```

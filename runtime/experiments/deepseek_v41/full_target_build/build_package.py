@@ -666,6 +666,26 @@ def official_engram_tables(engram_module, cfg: dict, token_map=None) -> dict[str
     return tables
 
 
+class OfficialTokenizerView:
+    """What the official ``build_compressed_token_map`` reads of a tokenizer, without transformers.
+
+    The function uses only ``tokenizer.backend_tokenizer`` (the Rust ``tokenizers.Tokenizer``:
+    ``decode``, ``id_to_token``) and ``len(tokenizer)``. For the checkpoint's
+    ``PreTrainedTokenizerFast`` (tokenizer_config.json: no tokens beyond tokenizer.json) the backend
+    is ``Tokenizer.from_file(tokenizer.json)`` and ``len`` is
+    ``get_vocab_size(with_added_tokens=True)`` (transformers' ``PreTrainedTokenizerFast.__len__``):
+    129,280 ids. The resulting token map is checked against its pin (c60a8632...), so a different
+    view fails closed; tokenizers 0.23.3 reproduces the pin (2026-10-27).
+    """
+
+    def __init__(self, tokenizer_json: Path):
+        from tokenizers import Tokenizer
+        self.backend_tokenizer = Tokenizer.from_file(str(tokenizer_json))
+
+    def __len__(self) -> int:
+        return self.backend_tokenizer.get_vocab_size(with_added_tokens=True)
+
+
 def generate_tp4_literals(source: Path, output: Path, *, rope_device: str = "cuda") -> dict:
     """Write the five literal files + receipt from the official checkpoint sources."""
     import importlib.util
@@ -678,9 +698,7 @@ def generate_tp4_literals(source: Path, output: Path, *, rope_device: str = "cud
     spec = importlib.util.spec_from_file_location("official_engram_1017", engram_path)
     engram_module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(engram_module)
-    from transformers import AutoTokenizer  # as the official reference loads it
-    tokenizer = AutoTokenizer.from_pretrained(source, local_files_only=True)
-    token_map, vocab_size = engram_module.build_compressed_token_map(tokenizer)
+    token_map, vocab_size = engram_module.build_compressed_token_map(OfficialTokenizerView(tokenizer_path))
     require(vocab_size == cfg["engram_compressed_vocab_size"], "compressed Engram vocab differs")
     tables = official_engram_tables(engram_module, cfg, token_map)
     _inspection, contract = load_tp4_source(source)

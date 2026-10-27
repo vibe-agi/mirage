@@ -41,7 +41,7 @@ from its receipt:
 
 | Step | Network | Container | Produces |
 | --- | --- | --- | --- |
-| `fetch` | yes | none | `WORK/toolchain/downloads`: 156 `.deb`s (19 NVIDIA, 137 Ubuntu snapshot 2026-09-20), TileLang 0.1.12 wheel, nlohmann/json 3.12.0, Rust 1.93.1, CUTLASS 0b55a2f, NCCL 73cf112 + `nccl-2.30.7-dual-pci-domain.patch`; `nvidia/cuda@sha256:351f28…` pulled; CUTLASS checked against its 7,934-file public inventory |
+| `fetch` | yes | none | `WORK/toolchain/downloads`: 156 `.deb`s (19 NVIDIA, 137 Ubuntu snapshot 2026-09-20), TileLang 0.1.12 wheel, nlohmann/json 3.12.0, Rust 1.93.1, CUTLASS 0b55a2f, NCCL 73cf112 + `nccl-2.30.7-dual-pci-domain.patch`; `packages-tools/tokenizers-0.23.3-…aarch64.whl` (build-packages); `nvidia/cuda@sha256:351f28…` and the build-packages tools image `nvcr.io/nvidia/pytorch:25.09-py3@sha256:f3b4a33f…` pulled; CUTLASS checked against its 7,934-file public inventory |
 | `image` | no | install (offline APT, empty sources) | the image (`docker tag mirage-build-env:bootstrap-<id>`), `toolchain/image/dpkg-inventory.tsv`, `toolchain/toolchain.json` (the AOT toolchain provenance) |
 | `rust` | crates only | language + vendor | Rust prefix (checked against the pinned tree), the 259 Cargo.lock crates (checked against `cargo-lock-inventory.json`), the vendored tree |
 | `nccl` | no | build | `WORK/nccl/lib/libnccl.so.2.30.7` (+ `libnccl.so.2`, `libnccl.so`); patched source tree checked against its pin |
