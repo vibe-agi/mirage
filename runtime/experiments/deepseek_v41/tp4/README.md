@@ -158,6 +158,70 @@ Known gap: the frontend has no TP-group provenance variant yet, so the TP4
 frontend runs without `MIRAGE_TARGET_MANIFEST`; the target is admitted
 natively on every rank (and the serve logs its digest at readiness).
 
+## Layer-range stages for pipelines of TP4 groups (plan A1, not deployed)
+
+`build_package.py --phase tp4-layer-range` derives rank r of pipeline stage s (layers
+`[--layer-begin, --layer-end)`) from a full TP4 rank stage. The Plan is the exact node/operand/state
+subset of the rank Plan (`deepseek_v41_tp4_pipeline`); the Resident views and Expert blocks are byte
+copies of the parent's, each hashed against its parent record (`deepseek_v41_tp4_layer_range`). No link
+is made and nothing is re-cut. The Expert pack is always copied: the package format allows no partial
+reference (blocks must run contiguously to `pack_bytes`, the file size).
+
+Which ranges are legal follows from the Plan. Layer 20's compressed KV, index keys and candidates are
+read by every layer from 21 to 39, so session state allows only the boundaries 1, 2, 8, 14 and 20.
+Stage 0 must hold both Engram layers (1 and 14), which leaves boundary 20 alone: **P = 2 as [0, 20) +
+[20, 40)** is the only pipeline. With `--dspark`, the last stage must also hold layers 37 to 39.
+
+Rule H per stage process, using the 1017 rank Plans with the pinned MemTotal of 130.56 GB:
+
+| Stage, rank | Experts | Headroom, one process per Spark | Headroom, two per Spark (4 Sparks), 1 bank + ring |
+| --- | --- | --- | --- |
+| 0 [0, 20), rank 0 | 38.79 GB (7,680 blocks) | 52.04 GB | 1.57 GB |
+| 0 [0, 20), ranks 1-3 | 38.79 GB | 54.11 GB | 3.64 GB |
+| 1 [20, 40) + DSpark reserve | 38.79 GB | 53.48 GB | 1 bank, no ring, DSpark: 2.80 / 4.87 GB |
+
+With today's three 1M banks, two stage processes do not fit on one Spark. Use `--resident-states 1`, or
+`--resident-states 2 --stream-slots 0`, and pass the sibling's footprint as `--co-tenant-bytes`. The
+derived profile charges it as external baseline, so the OS floor and reserve count once per host.
+
+(4, 2) on the four Sparks: on each host r, stage 0 rank r and stage 1 rank r, derived from that host's
+live stage. The copies are about 85 GB per host. Run them in a window and drop the caches afterwards:
+
+```sh
+B=runtime/experiments/deepseek_v41/full_target_build/build_package.py
+R=0                                              # this host's rank (spark-2a59=0, 33bb=1, bc70=2, c4e4=3)
+PARENT=/home/null/tp4-overlay-1017-20261022/rank$R
+OUT=/home/null/tp4-pp2-1017; mkdir -p $OUT/stage0 $OUT/stage1
+S0="--stages 2 --stage 0 --layer-begin 0 --layer-end 20 --output $OUT/stage0/rank$R"
+S1="--stages 2 --stage 1 --layer-begin 20 --layer-end 40 --output $OUT/stage1/rank$R"
+K="--resident-states 1"                          # two stage processes per Spark (table above)
+# 1. sizes and footprints, nothing written:
+PYTHONPATH=src python3 -B $B --phase tp4-layer-range --rank $R --parent-stage $PARENT $S0 $K --dry-run
+PYTHONPATH=src python3 -B $B --phase tp4-layer-range --rank $R --parent-stage $PARENT $S1 $K --dry-run
+# 2. derive both, each charged with the other's footprint_bytes:
+PYTHONPATH=src python3 -B $B --phase tp4-layer-range --rank $R --parent-stage $PARENT $S0 $K --co-tenant-bytes F1
+PYTHONPATH=src python3 -B $B --phase tp4-layer-range --rank $R --parent-stage $PARENT $S1 $K --co-tenant-bytes F0
+/data/mirage/dropcache.sh
+# 3. bind (hashes the new packs). Stage 0 rank 0 runs inside the container with its mounts.json applied
+#    (the Engram shards) and inherits the parent's binding for those shards:
+PYTHONPATH=src python3 -B $B --phase tp4-bind --rank $R --build-plan BUILD_PLAN --output $OUT/stage0/rank$R \
+  $( [ $R = 0 ] && echo --prior-binding $PARENT/binding.json )
+PYTHONPATH=src python3 -B $B --phase tp4-bind --rank $R --build-plan BUILD_PLAN --output $OUT/stage1/rank$R
+# 4. one group target per pipeline stage (the four ranks' stage directories, as for today's target):
+python3 runtime/experiments/deepseek_v41/tp4/tp4_target.py --stage .../stage0/rank0 ... --stage .../stage0/rank3 \
+  --serve RELEASE_DIR/serve --output RELEASE_DIR/target-stage0.json     # likewise target-stage1.json
+```
+
+`tp4-bind` needs `--build-plan` (the CLI requires it for TP4 phases), but the phase never reads it.
+A stage derived with `--dspark` (last stage only) also gets a plain copy of the parent's `dspark/`
+package, rebound with `tp4-dspark-bind`. That package shares the target's embedding quarter, which only
+stage 0 holds, so speculation across stages (A6) still has to resolve where the drafter gets it.
+`layer-range.json` in every stage records the parent identity and each copied extent. The control,
+profile and target carry `"pipeline": {"stages", "stage", "layer_begin", "layer_end"}`; without it
+(P = 1) every document is today's, byte for byte (`tests/test_deepseek_v41_tp4_p1_golden.py`). The serve
+does not yet admit these stages (A2: graph variant `...-tp4-pp2-stage<s>-rank<r>`, the stage profile
+kind and block counts, the boundary transfer).
+
 ## 1017 abliteration overlay (deployed 2026-10-23)
 
 The TP4 target optionally carries `overlay`: the pinned drowzeys 1017 patch
