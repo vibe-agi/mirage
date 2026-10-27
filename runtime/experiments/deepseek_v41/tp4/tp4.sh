@@ -137,7 +137,7 @@ try:
           rh["fixed_steady_state_bytes"], rh["expert_slots"], rh["stream_slots"], rh["expert_arena_bytes"],
           rh["headroom_bytes"], rh["cuda_uma_ceiling_bytes"], t["mem_available_floor_bytes"]))
     if total < rh["mem_total_bytes"]: bad.append("host MemTotal below the profile's")
-    if rh["expert_slots"] != 15360: bad.append("profile does not hold all 15,360 blocks")
+    if rh["expert_slots"] != 15360 and p.get("full_expert_residency", True): bad.append("profile does not hold all 15,360 blocks")  # A4: paged profiles hold fewer
 except Exception as e:
     bad.append("tp4-profile.json unreadable: %s" % e)
 print("mem_available_now=%d (%.1f GiB)" % (avail, avail / 2**30))

@@ -92,3 +92,57 @@ def test_m5_pins_three_banks_three_span_sets_and_the_drafter_reserve(plans):  # 
         assert validate_tp4_rank_profile(profile) == profile
     group = derive_tp4_group_profiles(_inputs(plans))
     assert all(p["totals"]["headroom_bytes"] > 0 for p in group["ranks"])
+
+
+def test_paged_profile_bounds_the_pool_and_keeps_the_full_profile_bytes(plans):  # noqa: F811
+    """A4 (docs/plans/2026-10-27-a4-paged-experts.md): expert_residency="paged" with a
+    cap derives slots < 15,360 through the budget's maximum_slots; the full profile's
+    derivation inputs (and so its digest) carry no A4 field."""
+    slot = colsplit.TP4_EXPERTS.slot_bytes
+    full = derive_tp4_rank_profile(**_inputs(plans)[2])
+    assert "expert_residency" not in full["derivation_inputs"]
+    for cap, prewarm in ((7680, None), (3840, 0), (384, 100)):
+        kwargs = dict(_inputs(plans)[2], expert_residency="paged", expert_slots=cap, prewarm_blocks=prewarm)
+        profile = derive_tp4_rank_profile(**kwargs)
+        pool = profile["activation"]["expert_pools"][0]
+        assert profile["full_expert_residency"] is False and profile["slot_count"] == cap
+        assert profile["rule_h"]["expert_slots"] == cap and profile["memory_budget"]["maximum_slots"] == cap + 384
+        assert (pool["slots"], pool["stream_slots"], pool["prewarm_blocks"], pool["demand_slots"]) == (
+            cap, 384, cap if prewarm is None else prewarm, 44)
+        assert profile["activation"]["io"]["queue_depth"] == cap + 384
+        assert profile["totals"]["expert_arena_bytes"] == (cap + 384) * slot
+        assert profile["totals"]["headroom_bytes"] > full["totals"]["headroom_bytes"]
+        assert profile["derivation_inputs"]["expert_residency"] == "paged"
+        assert validate_tp4_rank_profile(profile) == profile
+        assert profile["profile_sha256"] != full["profile_sha256"]
+
+
+def test_paged_profile_takes_rule_h_slots_on_a_small_host(plans):  # noqa: F811
+    """Without a cap the paged pool holds what Rule H gives (here a host 40 GB short)."""
+    small = dict(_inputs(plans)[1], mem_total_bytes=MEM_TOTAL - 40 * 10**9)
+    with pytest.raises(MirageError, match="paged"):
+        derive_tp4_rank_profile(**small)
+    profile = derive_tp4_rank_profile(**small, expert_residency="paged")
+    slots = profile["slot_count"]
+    assert 384 <= slots < 15360 and slots == profile["rule_h"]["expert_slots"]
+    assert profile["memory_budget"]["maximum_slots"] == 15360 + 384
+    assert profile["activation"]["expert_pools"][0]["prewarm_blocks"] == slots
+    assert validate_tp4_rank_profile(profile) == profile
+
+
+def test_paged_profile_rejects_malformed_requests(plans):  # noqa: F811
+    base = _inputs(plans)[3]
+    with pytest.raises(MirageError, match="holds all"):  # everything fits: that is the full profile
+        derive_tp4_rank_profile(**base, expert_residency="paged")
+    for bad in (dict(expert_residency="streamed"), dict(expert_slots=7680), dict(prewarm_blocks=0),
+                dict(expert_residency="paged", expert_slots=383),
+                dict(expert_residency="paged", expert_slots=15360),
+                dict(expert_residency="paged", expert_slots=7680, prewarm_blocks=7681),
+                dict(expert_residency="paged", expert_slots=7680, prewarm_blocks=-1)):
+        with pytest.raises(MirageError):
+            derive_tp4_rank_profile(**base, **bad)
+    profile = derive_tp4_rank_profile(**base, expert_residency="paged", expert_slots=7680)
+    forged = copy.deepcopy(profile)
+    forged["activation"]["expert_pools"][0]["slots"] = 15360
+    with pytest.raises(MirageError):
+        validate_tp4_rank_profile(forged)

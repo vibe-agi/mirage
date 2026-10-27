@@ -66,6 +66,7 @@
 #include "target_manifest.hpp"
 #include "tp_group_target.hpp"
 #include "tp4_expert_format.hpp"
+#include "paged_experts.hpp"
 #include "dspark_bridge.hpp"
 #include "suffix_drafter.hpp"
 #include "dspark_drafter.hpp"
@@ -1268,6 +1269,7 @@ class OwnerStore final : public model::ExpertStorePort, public prefill::SpanWind
     local_.shutdown();
   }
   void complete_step(std::size_t) override {
+    if (paging_report_steps_ != 0 && ++paging_steps_ % paging_report_steps_ == 0) report_paging();
     if (log_) log_->complete_step();
     if (status_armed_) {
       // The Windows' step (stream already complete): invalid device routes
@@ -1290,6 +1292,8 @@ class OwnerStore final : public model::ExpertStorePort, public prefill::SpanWind
   }
   // Rank 0's opt-in route log (outlives the runtime; null when off).
   void set_route_log(RouteLog* log) noexcept { log_ = log; }
+  // A4: a paged pool's paging line every `steps` completed steps (0: off).
+  void set_paging_report(std::uint64_t steps) noexcept { paging_report_steps_ = steps; }
 
   [[nodiscard]] std::uint64_t dispatches() const noexcept { return dispatches_; }
   [[nodiscard]] std::uint64_t routes() const noexcept { return routes_; }
@@ -1400,8 +1404,21 @@ class OwnerStore final : public model::ExpertStorePort, public prefill::SpanWind
     if (!spec_keys_.empty()) static_cast<void>(pool_->speculate(spec_keys_, lookahead_.cap));
   }
 
+  // A4: one stderr line of the pool's paging counters since the previous one.
+  void report_paging() noexcept {
+    try {
+      const auto now = pool_->snapshot().counters;
+      std::cerr << prefill::paged_experts::paging_line(rank_, paging_report_steps_, now, paging_last_) << std::endl;
+      paging_last_ = now;
+    } catch (...) {
+      // Reporting is optional: never fail a step over it.
+    }
+  }
+
   mirage::PackageRuntime* pool_{};  // owned by local_; declared first to capture it
   model::PackageRuntimeExpertStore local_;
+  std::uint64_t paging_report_steps_{}, paging_steps_{};
+  mirage::ExpertStoreCounters paging_last_{};
   std::shared_ptr<const native::ActivationInput> activation_;
   LookaheadConfig lookahead_;
   std::array<bool, routed_layers> selected_domains_{};
@@ -1545,6 +1562,8 @@ struct Rank final {
   std::optional<TargetManifestV1> target_manifest;
   // World 4: the admitted TP group target (target_manifest stays empty).
   std::optional<prefill::TpGroupTarget> group_target;
+  // World 4: this rank's admitted Rule H (A4: full or paged Expert residency, prewarm).
+  std::optional<prefill::TpGroupRankBudget> group_budget;
 
   // Releases the runtime (and its pool) after the Engram row service lost its
   // pressure target; the drafter (which borrows the target's bytes) first.
@@ -1709,8 +1728,8 @@ std::unique_ptr<Rank> activate_resources(std::uint32_t rank, const fs::path& man
   } else if (group) {
     // Every rank holds rows of all 384 Experts: no lookahead reads.
     activation.lookahead_enabled = false;
-    static_cast<void>(prefill::admit_tp_group_rank(manifest, *group, rank, prefill::host_mem_total_bytes(),
-                                                   register_plugins));
+    result->group_budget = prefill::admit_tp_group_rank(manifest, *group, rank, prefill::host_mem_total_bytes(),
+                                                        register_plugins);
   } else prefill::admit_rank_execution(manifest,target_manifest,rank,
       std::getenv("MIRAGE_V41_EXPERT_BACKEND"),register_plugins);
   auto* raw = result.get();
@@ -1821,12 +1840,12 @@ std::unique_ptr<Rank> activate_resources(std::uint32_t rank, const fs::path& man
   // A planned prewarm (adaptive full residency) completes before readiness.
   // wait_prewarm() also returns when the cache fills early, so the snapshot
   // must show every planned Block read and ready, with no failed read. TP4
-  // has no Expert paging: all 15,360 colsplit4 blocks are planned (a
-  // pipeline stage: its layers' 384 each).
+  // plans every colsplit4 block of its stage (15,360 for the whole model),
+  // a paged pool (A4) its admitted prewarm.
   if (group) {
-    const auto blocks = prefill::tp_group_stage_geometry(*group).expert_blocks;
+    const auto blocks = prefill::paged_experts::expected_prewarm(*result->group_budget);
     require(result->pool->snapshot().prewarm_planned == blocks,
-            "V4.1 TP4 requires a full Expert prewarm (" + std::to_string(blocks) + " blocks), planned " +
+            "V4.1 TP4 requires the admitted Expert prewarm (" + std::to_string(blocks) + " blocks), planned " +
                 std::to_string(result->pool->snapshot().prewarm_planned));
   }
   if (const auto planned = result->pool->snapshot().prewarm_planned; planned != 0) {
@@ -1847,8 +1866,18 @@ std::unique_ptr<Rank> activate_resources(std::uint32_t rank, const fs::path& man
   }
   // TP4 decode: the prepared device-routed Windows (one per layer, their
   // Leases and address tables are the last allocations before Rule H is
-  // read). MIRAGE_V41_TP4_WINDOWS=0 keeps the host route path (A/B).
-  if (group && tp4_windows_enabled()) {
+  // read). MIRAGE_V41_TP4_WINDOWS=0 keeps the host route path (A/B). A paged
+  // pool (A4) prepares none: its decode takes the host route path, which
+  // reads misses from the rank's Expert pack.
+  const bool paged_experts = group && !result->group_budget->full_expert_residency;
+  if (paged_experts) {
+    std::cerr << "V4.1 rank " << rank << " paged Expert pool: " << result->group_budget->expert_slots << " of "
+              << tp4::expert_blocks << " blocks cached, " << result->group_budget->prewarm_blocks
+              << " prewarmed; host-routed decode, no device-routed Windows" << std::endl;
+    result->store->set_paging_report(
+        prefill::paged_experts::report_steps(std::getenv("MIRAGE_V41_PAGED_REPORT_STEPS")));
+  }
+  if (group && tp4_windows_enabled() && !paged_experts) {
     const auto window_started = Clock::now();
     result->store->prepare_windows();
     std::cerr << "V4.1 rank " << rank << " prepared " << result->store->window_count()
@@ -1870,6 +1899,7 @@ std::unique_ptr<Rank> activate_resources(std::uint32_t rank, const fs::path& man
   if (const auto drafter = dspark::drafter_switch_from_environment(rank); drafter.on) {
     require(!group_stage, "MIRAGE_V41_DSPARK=1 is refused on a pipeline stage (speculation across stages is module A6)");
     require(group != nullptr && !pipeline, "MIRAGE_V41_DSPARK=1 requires the TP4 group target (world 4)");
+    require(!paged_experts, prefill::paged_experts::refusal("0", true));
     require(tp4_windows_enabled(), "MIRAGE_V41_DSPARK=1 requires the device-routed Windows (MIRAGE_V41_TP4_WINDOWS=1)");
     const model::ExpertStoreFactory drafter_experts{
         OwnerStore::drafter_allocation_reserve,
@@ -3662,8 +3692,12 @@ prefill::PrefillGateInputs binding_inputs(Rank& rank, const Collectives& hooks,
                                      hooks.world,  // from Spmd/Loopback::world()
                                      hooks.broadcast},
                                     activation};
-  // The decode Windows hold their Demand slots for the store's lifetime.
-  inputs.reserved_demand_slots = rank.store ? rank.store->window_count() : 0;
+  // The decode Windows hold their Demand slots for the store's lifetime; a
+  // paged pool (A4) reserves as many, keeping three span sets.
+  inputs.reserved_demand_slots =
+      rank.store ? prefill::paged_experts::reserved_demand_slots(
+                       rank.group_budget && !rank.group_budget->full_expert_residency, rank.store->window_count())
+                 : 0;
   // M10: the span mode runs its FFN through those Windows when they exist and
   // the store admitted span nodes (MIRAGE_V41_SPAN_WINDOWS).
   inputs.span_windows =
@@ -3957,6 +3991,12 @@ int run_cluster(const Arguments& args) {
               << " collectives=" << b.collectives_bytes << " (R4 staging " << tp4::r4_staging_bytes << ")"
               << std::endl;
     require_tp4_nccl();
+    // A4: a paged Expert pool's fail-closed environment (before NCCL).
+    if (!b.full_expert_residency) {
+      const auto refused = prefill::paged_experts::refusal(std::getenv("MIRAGE_V41_SPAN_WINDOWS"),
+                                                           dspark::drafter_switch_from_environment(rank).on);
+      require(refused.empty(), "V4.1 TP4 rank " + std::to_string(rank) + ": " + refused);
+    }
     require(!(args.serve || args.resident_gate) || prefill::resident_state_count() == b.resident_states,
             "V4.1 TP4 serves " + std::to_string(b.resident_states) +
                 " resident banks (MIRAGE_SESSION_RESIDENT_STATES=" + std::to_string(b.resident_states) +
@@ -3968,7 +4008,8 @@ int run_cluster(const Arguments& args) {
     }
     for (auto& endpoint : endpoints) {
       const auto nonce = endpoint.connection;
-      endpoint.connection = prefill::tp_group_connection(nonce, *group_target);
+      endpoint.connection = prefill::paged_experts::span_mode_connection(
+          prefill::tp_group_connection(nonce, *group_target), span_windows_enabled() && tp4_windows_enabled());
       std::cerr << "V4.1 TP4 operator_connection=" << hex_digest(nonce)
                 << " wire_connection=" << hex_digest(endpoint.connection) << std::endl;
     }

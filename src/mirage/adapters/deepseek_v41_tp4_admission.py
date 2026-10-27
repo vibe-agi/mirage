@@ -185,6 +185,17 @@ def _validate_expert_index(index: dict, target: dict, rank: int) -> None:
                  block["padding_bytes"] == slot - useful, f"colsplit4 block {i} differs from rank {rank}'s cut")
 
 
+def expert_residency(profile: dict) -> tuple[bool, int]:
+    """``expert_residency()`` of tp_group_target.cpp (A4): (full, cache slots). Full:
+    every one of the 15,360 blocks resident. Paged: the profile's ``slot_count`` S with
+    one layer <= S < 15,360; every geometry check below then uses S."""
+    full, slots = profile["full_expert_residency"], profile["slot_count"]
+    _require(type(full) is bool and type(slots) is int, "TP4 profile residency fields differ")
+    _require(slots == EXPERT_BLOCKS if full else MINIMUM_SLOTS <= slots < EXPERT_BLOCKS,
+             "TP4 profile residency differs (full: 15,360 slots; paged: one layer .. 15,359)")
+    return full, slots
+
+
 def admit_tp4_rank_stage(stage: Path, target: dict, rank: int, host_mem_total: int) -> dict:
     """Mirror of ``admit()``; returns the Rule H numbers (as the native side)."""
     validate_target(target)
@@ -230,8 +241,8 @@ def admit_tp4_rank_stage(stage: Path, target: dict, rank: int, host_mem_total: i
              profile["attention_profile"] == "flash_1017_v1" and
              profile["kernel_layout_sha256"] == target["layout_sha256"] and profile["positions"] == POSITIONS and
              profile["expert_block_count"] == EXPERT_BLOCKS and profile["slot_bytes"] == target["block_bytes"] and
-             profile["slot_count"] == EXPERT_BLOCKS and profile["stream_slots"] == STREAM_SLOTS and
-             profile["full_expert_residency"] is True, "TP4 profile identity/geometry differs")
+             profile["stream_slots"] == STREAM_SLOTS, "TP4 profile identity/geometry differs")
+    full, slots = expert_residency(profile)
     _require(canonical_sha(profile["activation"]) == canonical_sha(activation) and
              profile["activation_sha256"] == canonical_sha(activation), "profile activation differs")
     budget = _doc(stage / "memory-budget.json")
@@ -240,7 +251,8 @@ def admit_tp4_rank_stage(stage: Path, target: dict, rank: int, host_mem_total: i
     _require(budget["model_index_sha256"] == target["package_sha256"][rank] and budget["plan_sha256"] == plan_sha and
              budget["tp_rank"] == rank and budget["slot_bytes"] == target["block_bytes"] and
              budget["minimum_slots"] == MINIMUM_SLOTS and budget["stream_slots"] == STREAM_SLOTS and
-             budget["maximum_slots"] == EXPERT_BLOCKS + STREAM_SLOTS and
+             (budget["maximum_slots"] == EXPERT_BLOCKS + STREAM_SLOTS if full else
+              slots + STREAM_SLOTS <= budget["maximum_slots"] <= EXPERT_BLOCKS + STREAM_SLOTS) and
              budget["os_floor_bytes"] == OS_FLOOR_BYTES and
              budget["external_baseline_bytes"] == EXTERNAL_BASELINE_BYTES[rank] + ADDITIONAL_HOST_RESERVE_BYTES,
              "memory budget geometry/reserves differ")
@@ -263,11 +275,12 @@ def admit_tp4_rank_stage(stage: Path, target: dict, rank: int, host_mem_total: i
     _require(host_mem_total >= mem_total, f"host MemTotal {host_mem_total} is below the profile's {mem_total}")
     rule = derive_rule_h_mirror(budget, mem_total)
     _require(canonical_sha(profile["rule_h"]) == canonical_sha(rule), "profile Rule H differs")
-    _require(rule["expert_slots"] == EXPERT_BLOCKS, f"rank {rank} holds only {rule['expert_slots']} blocks")
+    _require(rule["expert_slots"] == slots, f"rank {rank} holds {rule['expert_slots']} blocks, its profile {slots}"
+             + (" (full residency keeps every block resident)" if full else ""))
     totals = profile["totals"]
     _require(totals["mem_available_floor_bytes"] == MEM_AVAILABLE_FLOOR_BYTES and
              totals["headroom_bytes"] == rule["headroom_bytes"] and
-             totals["expert_arena_bytes"] == (EXPERT_BLOCKS + STREAM_SLOTS) * target["block_bytes"],
+             totals["expert_arena_bytes"] == (slots + STREAM_SLOTS) * target["block_bytes"],
              "profile totals differ from the Rule H derivation")
     _require(canonical_sha(activation["target"]) == canonical_sha(plan["identity"]) and
              activation["model_index_sha256"] == target["package_sha256"][rank] and
@@ -276,16 +289,21 @@ def admit_tp4_rank_stage(stage: Path, target: dict, rank: int, host_mem_total: i
     _require(activation["limits"] == {"sessions": 1, "positions": POSITIONS,
                                       "cuda_uma_ceiling_bytes": rule["cuda_uma_ceiling_bytes"]},
              "activation limits differ from the rank's Rule H")
-    _require(activation["expert_pools"] == [{"pool_id": "text-routed", "kernel_id": target["kernel_id"],
-                                             "quantization_id": target["quantization_id"],
-                                             "slots": EXPERT_BLOCKS, "stream_slots": STREAM_SLOTS,
-                                             "demand_slots": DEMAND_SLOTS, "prewarm_blocks": EXPERT_BLOCKS}],
-             "activation Expert pool must hold and prewarm all 15,360 blocks")
-    _require(activation["io"] == {"mode": "io-uring-direct", "queue_depth": EXPERT_BLOCKS + STREAM_SLOTS,
+    pools = activation["expert_pools"]
+    prewarm = pools[0].get("prewarm_blocks") if type(pools) is list and len(pools) == 1 else None
+    _require(type(prewarm) is int and (prewarm == EXPERT_BLOCKS if full else 0 <= prewarm <= slots) and
+             pools == [{"pool_id": "text-routed", "kernel_id": target["kernel_id"],
+                        "quantization_id": target["quantization_id"],
+                        "slots": slots, "stream_slots": STREAM_SLOTS,
+                        "demand_slots": DEMAND_SLOTS, "prewarm_blocks": prewarm}],
+             "activation Expert pool must hold and prewarm all 15,360 blocks" if full else
+             "activation paged Expert pool differs (its profile's slots, prewarm <= slots)")
+    _require(activation["io"] == {"mode": "io-uring-direct", "queue_depth": slots + STREAM_SLOTS,
                                   "register_files": True, "register_buffers": "disabled"}, "activation I/O differs")
     _require(activation["integrity"] == {"activation": "verified-model-binding", "fault": "retained-fd"},
              "activation integrity differs")
     for name in ("binding.json", "mounts.json"):
         _require((stage / name).is_file(), "stage is missing " + name)
     return dict(rule, rank=rank, collectives_bytes=collectives["bytes"],
-                mem_available_floor_bytes=MEM_AVAILABLE_FLOOR_BYTES)
+                mem_available_floor_bytes=MEM_AVAILABLE_FLOOR_BYTES, full_expert_residency=full,
+                prewarm_blocks=prewarm)

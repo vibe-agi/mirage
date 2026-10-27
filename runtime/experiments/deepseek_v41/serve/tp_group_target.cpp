@@ -313,8 +313,29 @@ void validate_expert_index(const Json& index, const TpGroupTarget& target, std::
   }
 }
 
-void validate_activation(const Json& activation, const Json& plan, const TpGroupTarget& target, std::uint32_t rank,
-                         const TpGroupRankBudget& rule) {
+// A4 (docs/plans/2026-10-27-a4-paged-experts.md): the profile's Expert
+// residency. Full: every one of the 15,360 blocks resident (the only mode
+// before A4). Paged: slot_count S with one layer <= S < 15,360; the geometry
+// checks below then use S (pool slots, queue depth, Arena, Rule H's slots).
+struct ExpertResidency final {
+  bool full{true};
+  std::uint64_t slots{tp4::expert_blocks};
+};
+// `blocks`: the stage's colsplit4 block count (15,360 for the whole model).
+ExpertResidency expert_residency(const Json& profile, std::uint64_t blocks) {
+  const auto& full = profile.at("full_expert_residency");
+  require(full.is_boolean(), "TP4 profile full_expert_residency differs");
+  const ExpertResidency residency{full.get<bool>(), u64(profile.at("slot_count"), "slot_count")};
+  require(residency.full ? residency.slots == blocks
+                         : residency.slots >= tp4::stream_slots && residency.slots < blocks,
+          "TP4 profile residency differs (full: every block of the stage; paged: one layer .. blocks - 1)");
+  return residency;
+}
+
+// Returns the admitted prewarm block count.
+std::uint64_t validate_activation(const Json& activation, const Json& plan, const TpGroupTarget& target,
+                                  std::uint32_t rank, const TpGroupRankBudget& rule,
+                                  const ExpertResidency& residency) {
   fields(activation, {"schema_version", "runtime_abi", "target", "model_package_dir", "binding_receipt",
                       "model_index_sha256", "limits", "expert_pools", "io", "integrity"},
          "activation");
@@ -331,19 +352,28 @@ void validate_activation(const Json& activation, const Json& plan, const TpGroup
   // the stage profile's ring (0 or one layer); the whole model: today's.
   const auto demand = target.pipelined() ? 1 + geometry.layers() + tp4::verify_span_sets : tp4::demand_slots;
   const auto stream = rule.stream_slots;
-  same(activation.at("expert_pools"),
+  const std::string full_pool =
+      target.pipelined() ? "activation Expert pool must hold and prewarm the stage's " + std::to_string(blocks) +
+                               " colsplit4 blocks"
+                         : std::string("activation Expert pool must hold and prewarm all 15,360 colsplit4 blocks");
+  const auto& pools = activation.at("expert_pools");
+  require(pools.is_array() && pools.size() == 1 && pools[0].is_object() && pools[0].contains("prewarm_blocks"),
+          "activation Expert pool differs");
+  const auto prewarm = u64(pools[0].at("prewarm_blocks"), "prewarm_blocks");
+  require(residency.full ? prewarm == blocks : prewarm <= residency.slots,
+          residency.full ? full_pool : "activation paged Expert pool prewarms more blocks than it holds");
+  same(pools,
        Json::array({Json{{"pool_id", "text-routed"}, {"kernel_id", target.kernel_id},
-                         {"quantization_id", target.quantization_id}, {"slots", blocks},
+                         {"quantization_id", target.quantization_id}, {"slots", residency.slots},
                          {"stream_slots", stream}, {"demand_slots", demand},
-                         {"prewarm_blocks", blocks}}}),
-       target.pipelined() ? "activation Expert pool must hold and prewarm the stage's " + std::to_string(blocks) +
-                                " colsplit4 blocks"
-                          : std::string("activation Expert pool must hold and prewarm all 15,360 colsplit4 blocks"));
-  same(activation.at("io"), Json{{"mode", "io-uring-direct"}, {"queue_depth", blocks + stream},
+                         {"prewarm_blocks", prewarm}}}),
+       residency.full ? full_pool : "activation paged Expert pool differs from its profile");
+  same(activation.at("io"), Json{{"mode", "io-uring-direct"}, {"queue_depth", residency.slots + stream},
                                  {"register_files", true}, {"register_buffers", "disabled"}},
        "activation I/O differs");
   same(activation.at("integrity"), Json{{"activation", "verified-model-binding"}, {"fault", "retained-fd"}},
        "activation integrity differs");
+  return prewarm;
 }
 
 TpGroupRankBudget admit(NativeReadSet& reads, const fs::path& activation_path, const TpGroupTarget& target,
@@ -429,13 +459,12 @@ TpGroupRankBudget admit(NativeReadSet& reads, const fs::path& activation_path, c
               u64(profile.at("positions"), "positions") == tp4::positions &&
               u64(profile.at("expert_block_count"), "expert_block_count") == geometry.expert_blocks &&
               u64(profile.at("slot_bytes"), "slot_bytes") == target.block_bytes &&
-              u64(profile.at("slot_count"), "slot_count") == geometry.expert_blocks &&
-              u64(profile.at("stream_slots"), "stream_slots") == stream &&
-              profile.at("full_expert_residency") == true,
+              u64(profile.at("stream_slots"), "stream_slots") == stream,
           "TP4 profile identity/geometry differs");
   if (target.pipelined())
     require(profile.contains("pipeline") && canonical_sha(profile.at("pipeline")) == canonical_sha(pipeline_json()),
             "TP4 profile is not this pipeline stage");
+  const auto residency = expert_residency(profile, geometry.expert_blocks);
   same(profile.at("activation"), activation, "profile activation differs from activation.json");
   require(profile.at("activation_sha256") == canonical_sha(activation), "profile activation digest differs");
   const auto budget = doc(stage / "memory-budget.json");
@@ -447,7 +476,10 @@ TpGroupRankBudget admit(NativeReadSet& reads, const fs::path& activation_path, c
               u64(budget.at("tp_rank"), "tp_rank") == rank && u64(budget.at("slot_bytes"), "slot_bytes") == target.block_bytes &&
               u64(budget.at("minimum_slots"), "minimum_slots") == tp4::stream_slots &&
               u64(budget.at("stream_slots"), "stream_slots") == stream &&
-              u64(budget.at("maximum_slots"), "maximum_slots") == geometry.expert_blocks + stream &&
+              (residency.full ? u64(budget.at("maximum_slots"), "maximum_slots") == geometry.expert_blocks + stream
+                              : u64(budget.at("maximum_slots"), "maximum_slots") >= residency.slots + stream &&
+                                    u64(budget.at("maximum_slots"), "maximum_slots") <=
+                                        geometry.expert_blocks + stream) &&
               u64(budget.at("os_floor_bytes"), "os_floor_bytes") == tp4::os_floor_bytes &&
               // A stage charges its co-located stage processes (co-tenants)
               // to its external baseline; only rank 0 of stage 0 runs the
@@ -503,18 +535,20 @@ TpGroupRankBudget admit(NativeReadSet& reads, const fs::path& activation_path, c
                                            " is below the profile's " + std::to_string(mem_total));
   auto rule = derive_rule_h(budget, mem_total);
   same(profile.at("rule_h"), rule.document, "profile Rule H differs from its independent derivation");
-  require(rule.numbers.expert_slots == geometry.expert_blocks,
-          "rank " + std::to_string(rank) + " holds only " + std::to_string(rule.numbers.expert_slots) +
-              (target.pipelined() ? " of the stage's " + std::to_string(geometry.expert_blocks) + " Expert blocks"
-                                  : std::string(" of 15,360 Expert blocks")) +
-              " (TP4 keeps every block resident)");
+  require(rule.numbers.expert_slots == residency.slots,
+          "rank " + std::to_string(rank) + " holds " + std::to_string(rule.numbers.expert_slots) + " of " +
+              (target.pipelined() ? "the stage's " + std::to_string(geometry.expert_blocks)
+                                  : std::string("15,360")) +
+              " Expert blocks, its profile " + std::to_string(residency.slots) +
+              (residency.full ? " (full residency keeps every block resident)" : " (paged)"));
   const auto& totals = profile.at("totals");
   require(u64(totals.at("mem_available_floor_bytes"), "floor") == tp4::mem_available_floor_bytes &&
               u64(totals.at("headroom_bytes"), "headroom") == rule.numbers.headroom_bytes &&
               u64(totals.at("expert_arena_bytes"), "arena") ==
-                  multiply(geometry.expert_blocks + stream, target.block_bytes),
+                  multiply(residency.slots + stream, target.block_bytes),
           "profile totals differ from the Rule H derivation");
-  validate_activation(activation, plan, target, rank, rule.numbers);
+  rule.numbers.prewarm_blocks = validate_activation(activation, plan, target, rank, rule.numbers, residency);
+  rule.numbers.full_expert_residency = residency.full;
   for (const auto* name : {"binding.json", "mounts.json"})
     require(fs::is_regular_file(stage / name), std::string("stage is missing ") + name);
   rule.numbers.rank = rank;

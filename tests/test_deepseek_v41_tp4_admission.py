@@ -184,3 +184,55 @@ def test_forged_documents_are_rejected(plans, tmp_path):  # noqa: F811
     target = make_target([stage] * 4)
     with pytest.raises(MirageError, match="demand_slots|Expert pool"):
         adm.admit_tp4_rank_stage(stage, target, 2, HOST_MEM_TOTAL)
+
+
+def test_paged_stage_admits_with_its_bounded_pool(plans, tmp_path):  # noqa: F811
+    """A4: a paged rank stage (expert_residency="paged") admits with its own slot count
+    and prewarm; the full stage still admits only with all 15,360 blocks."""
+    stage, target, profile = _rebuilt(plans, tmp_path, 2, expert_residency="paged", expert_slots=7680,
+                                      prewarm_blocks=1000)
+    rule = adm.admit_tp4_rank_stage(stage, target, 2, HOST_MEM_TOTAL)
+    assert rule["expert_slots"] == 7680 and rule["full_expert_residency"] is False
+    assert rule["prewarm_blocks"] == 1000 and rule["expert_arena_bytes"] == 7680 * adm.SLOT_BYTES
+    full_stage, full_target, _ = _rebuilt(plans, tmp_path / "full", 2)
+    rule = adm.admit_tp4_rank_stage(full_stage, full_target, 2, HOST_MEM_TOTAL)
+    assert rule["full_expert_residency"] is True and rule["prewarm_blocks"] == 15360
+
+
+def _reseal(stage: Path, profile: dict) -> dict:
+    profile = copy.deepcopy(profile)
+    profile["activation_sha256"] = adm.canonical_sha(profile["activation"])
+    profile["memory_budget_sha256"] = adm.canonical_sha(profile["memory_budget"])
+    profile.pop("profile_sha256")
+    profile["profile_sha256"] = adm.canonical_sha(profile)
+    _write(stage / "tp4-profile.json", profile)
+    _write(stage / "activation.json", profile["activation"])
+    _write(stage / "memory-budget.json", profile["memory_budget"])
+    return make_target([stage] * 4)
+
+
+@pytest.mark.parametrize("edit", [
+    lambda p: p.update(full_expert_residency=True),                      # paged geometry, full flag
+    lambda p: p.update(slot_count=7000),                                 # profile slots != Rule H's
+    lambda p: p["activation"]["expert_pools"][0].update(slots=7000),     # pool slots != profile's
+    lambda p: p["activation"]["expert_pools"][0].update(prewarm_blocks=7681),
+    lambda p: p["activation"]["io"].update(queue_depth=15360 + 384),
+    lambda p: p["totals"].update(expert_arena_bytes=(15360 + 384) * adm.SLOT_BYTES),
+    lambda p: p.update(slot_count=383, full_expert_residency=False),
+])
+def test_forged_paged_documents_are_rejected(plans, tmp_path, edit):  # noqa: F811
+    stage, _, profile = _rebuilt(plans, tmp_path, 1, expert_residency="paged", expert_slots=7680)
+    forged = copy.deepcopy(profile)
+    edit(forged)
+    target = _reseal(stage, forged)
+    with pytest.raises(MirageError):
+        adm.admit_tp4_rank_stage(stage, target, 1, HOST_MEM_TOTAL)
+
+
+def test_full_stage_with_a_forged_partial_pool_is_rejected(plans, tmp_path):  # noqa: F811
+    stage, _, profile = _rebuilt(plans, tmp_path, 3)
+    forged = copy.deepcopy(profile)
+    forged["activation"]["expert_pools"][0]["prewarm_blocks"] = 0
+    target = _reseal(stage, forged)
+    with pytest.raises(MirageError, match="all 15,360"):
+        adm.admit_tp4_rank_stage(stage, target, 3, HOST_MEM_TOTAL)
