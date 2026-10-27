@@ -205,7 +205,7 @@ def test_eight_machines_derive_layer_ranges_on_the_build_machine():
     assert "--dspark" not in next(a for a in layer if a["id"].startswith("layer-s1r0"))["script"]
     assert "--dspark" not in next(a for a in layer if a["id"].startswith("layer-s0r0"))["script"].split("--dry-run")[-1]
     half = mp.LAYER_EXPERT_PACK + mp.RESIDENT_PACK + mp.EXPERT_INDEX + mp.STAGE_DOCS
-    assert pl["ship"]["spark-33bb"]["bytes"] == 2 * half + mp.DSPARK_PACKAGE
+    assert pl["ship"]["spark-33bb"]["bytes"] == 2 * half  # no drafter on pipeline stages by default
     assert sorted(ids(pl, "bind-")) == sorted("bind-s%dr%d@%s" % (s, r, h) for s in (0, 1) for r, h in
                                               enumerate(["spark-2a59", "spark-33bb", "spark-bc70", "spark-c4e4"]))
     assert any("until A6" in n for n in pl["notes"])
