@@ -89,6 +89,8 @@ struct PipelineConnection {
       contract{};
   std::uint32_t tp_rank{};
   std::chrono::milliseconds operation_timeout{30000}, shutdown_timeout{1000};
+  // The stage's TP world (2: TP2 x PP2; 4: module A2's TP4 stages).
+  std::uint32_t tp_world{2};
 };
 // Consumer-side bounded framing. receive() authenticates and validates the full
 // request before returning a view; respond() accepts exactly its matching

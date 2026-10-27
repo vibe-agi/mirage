@@ -359,6 +359,11 @@ Command SessionStar::receive_reply_from(std::size_t follower) try {
   return links_[follower]->receive_reply();
 } catch (...) { abort(); throw; }
 
+Command SessionStar::receive_reply_from_until(std::size_t follower, wire::Deadline deadline) try {
+  require(follower < links_.size(), "TP2 session star follower differs");
+  return links_[follower]->receive_reply_until(deadline);
+} catch (...) { abort(); throw; }
+
 void SessionStar::abort() noexcept {
   for (auto& link : links_) link->abort();
 }

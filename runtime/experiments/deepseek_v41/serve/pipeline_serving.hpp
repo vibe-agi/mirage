@@ -2,6 +2,8 @@
 #include "pipeline_link.hpp"
 #include "pipeline_stage.hpp"
 #include <sstream>
+#include <string>
+#include <vector>
 #include "prefill_bindings.hpp"
 #include "../../../modules/model_runtime/model_runtime.hpp"
 #include "../../../modules/tp2_serving/resident_protocol.hpp"
@@ -25,8 +27,12 @@ struct PipelineCopies {
 // Outputs instead follow the schema2 explicitly ordered named output list.
 inline constexpr std::size_t pipeline_consumer_pre_mix_input=0;
 inline constexpr std::size_t pipeline_consumer_hidden_input=1;
-inline void validate_pipeline_ports(StageSpec spec,const pipeline_model::ModelSession& session) {
-  validate_stage_spec(spec);
+// The boundary and terminal ports of one stage session: the producer (stage
+// 0) takes the token and returns the layer-(b-1) hc rows and pre-mix weights;
+// the consumer (the last stage) takes those two and returns the three head
+// ports (no main_hidden: speculation is off across stages). Shared by the
+// TP2 x PP2 stages (StageSpec) and module A2's TP4 stages (PipelinePlacement).
+inline void validate_pipeline_port_shapes(StageSpec spec,const pipeline_model::ModelSession& session) {
   const auto tensor=[spec](std::string_view port,pipeline_model::BufferView b,ScalarType dtype,
       std::initializer_list<std::int64_t> shape,std::size_t bytes) {
     bool matches=b.device && b.dtype==dtype && b.rank==shape.size() && b.bytes==bytes;
@@ -69,6 +75,15 @@ inline void validate_pipeline_ports(StageSpec spec,const pipeline_model::ModelSe
     tensor("output[2] greedy_token (output.greedy_token)",session.output(2),ScalarType::int64,{1},8);
   }
 }
+inline void validate_pipeline_ports(StageSpec spec,const pipeline_model::ModelSession& session) {
+  validate_stage_spec(spec);
+  validate_pipeline_port_shapes(spec,session);
+}
+inline void validate_tp_stage_ports(const PipelinePlacement& placement,const pipeline_model::ModelSession& session) {
+  validate_pipeline_placement(placement);
+  if(!placement.pipelined()) throw std::invalid_argument("pipeline ports need a pipelined placement");
+  validate_pipeline_port_shapes(placement.spec(),session);
+}
 inline void pipeline_producer_step(pipeline_model::ModelSession& session,std::int64_t token,const PipelineCopies& io,
                             std::span<std::byte> hidden,std::span<std::byte> pre_mix) {
   if(token<0 || token>=129280 || hidden.size()!=40960 || pre_mix.size()!=16) throw std::invalid_argument("producer boundary differs");
@@ -92,6 +107,13 @@ class PipelineStageExecution {
  public:
   virtual ~PipelineStageExecution()=default;
   virtual StageSpec spec() const noexcept=0;
+  // The rank's place in the pipeline. TP2 x PP2 stages keep this default:
+  // two stages of a TP2 group with four banks.
+  virtual PipelinePlacement placement() const noexcept {
+    const auto s=spec();
+    return {2,s.stage,2,s.tp_rank,s.layer_begin,s.layer_end};
+  }
+  virtual std::size_t banks() const noexcept {return 4;}
   virtual void producer_step(std::int64_t,std::span<std::byte>,std::span<std::byte>)=0;
   virtual std::int64_t consumer_step(std::span<const std::byte>,std::span<const std::byte>)=0;
   virtual std::int64_t draw(const tp2_serving::SamplingWords&,std::uint64_t)=0;
@@ -146,15 +168,44 @@ pipeline_wire::Digest pipeline_connection_identity(std::string_view target,std::
     std::string_view nonce,std::string_view role,std::uint32_t global,std::uint32_t peer);
 // Stage1 only: HEALTH is authenticated lane-local observation; mutations,
 // compute and CLOSE compare complementary TP descriptors before work.
+// TP4 stages (module A2): the same exchange over the stage's session star.
+// Rank 0 sends its descriptor to every follower and requires each follower's
+// reply to agree; a follower compares rank 0's with its own. No lane executes
+// before every lane of its stage holds the same command.
 class PipelineAgreement final {
  public:
-  PipelineAgreement(tp2_serving::ControlLink& link, std::uint32_t rank):link_(link),rank_(rank) {}
+  PipelineAgreement(tp2_serving::ControlLink& link, std::uint32_t rank, std::uint32_t world = 2)
+      :link_(link),rank_(rank),world_(world) {}
   void operator()(const Message&,pipeline_wire::Deadline);
  private:
   tp2_serving::ControlLink& link_;
-  std::uint32_t rank_;
+  std::uint32_t rank_, world_;
   std::uint64_t sequence_{};
 };
+
+// Module A2: the authenticated lane between rank r of stage s and rank r of
+// stage s + 1 of a TP-group pipeline. Every process of the deployment
+// receives the same operator nonce and release (the serve's SHA-256); each
+// stage has its own group target, so the target digest is not shared and is
+// not part of the identity. The identity binds the stage count, the
+// boundary layer (stage s ends where s + 1 begins), the lane and the TP
+// world, so a lane of another boundary, rank or deployment never
+// authenticates. The contract binds the boundary format and bank geometry.
+struct TpStageLinkIdentity final {
+  pipeline_wire::Digest target{}, connection{}, contract{};
+};
+TpStageLinkIdentity tp_stage_link_identity(const pipeline_wire::Digest& operator_nonce,
+    std::string_view release_build_id,const PipelinePlacement& upstream,std::size_t banks);
+// `--stage-link up|down LOCAL_IP PEER_IP PORT` (one per direction the rank
+// has; stage 0 only down, the last stage only up). The downstream rank
+// listens, the upstream rank connects.
+struct TpStageLinkEndpoint final {
+  bool downstream{};
+  std::string local, peer;
+  std::uint16_t port{};
+};
+// Removes every --stage-link group from `args` (unchanged when absent).
+std::vector<TpStageLinkEndpoint> take_stage_links(std::vector<std::string_view>& args);
 struct PipelineConsumerHooks {
   // Required stage-local TP command agreement; invoked before any execution.
   std::function<void(const Message&)> agree;

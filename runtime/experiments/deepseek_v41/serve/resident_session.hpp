@@ -33,7 +33,10 @@ inline std::uint64_t resident_budget_term(const std::filesystem::path& manifest,
   deepseek_v4_state::ensure(found,"resident budget term missing");
   return bytes;
 }
-inline resident_model::ConversationStateConfig resident_config(const std::filesystem::path& manifest) {
+// [layer_begin, layer_end): a pipeline stage's layers (module A2); the
+// default is the whole model. Lane-local scratch exists only for held layers.
+inline resident_model::ConversationStateConfig resident_config(const std::filesystem::path& manifest,
+    std::uint32_t layer_begin = 0, std::uint32_t layer_end = 40) {
   resident_model::ConversationStateConfig config;
   config.count=resident_state_count();
   if(!config.count) return config;
@@ -47,9 +50,10 @@ inline resident_model::ConversationStateConfig resident_config(const std::filesy
   const auto bytes=resident_budget_term(manifest,"runtime_state_bank");
   deepseek_v4_state::ensure(bytes && bytes<=SIZE_MAX,"resident bank budget invalid");
   config.max_reserved_bytes=static_cast<std::size_t>(bytes);
-  for(int layer:{2,8,14,20,24,28,32,36})
-    config.lane_state_buffers.push_back("state.layer."+std::to_string(layer)+".index_topk");
-  config.lane_state_buffers.push_back("state.layer.20.candidates");
+  for(std::uint32_t layer:{2U,8U,14U,20U,24U,28U,32U,36U})
+    if(layer>=layer_begin && layer<layer_end)
+      config.lane_state_buffers.push_back("state.layer."+std::to_string(layer)+".index_topk");
+  if(layer_begin<=20 && layer_end>20) config.lane_state_buffers.push_back("state.layer.20.candidates");
   return config;
 }
 

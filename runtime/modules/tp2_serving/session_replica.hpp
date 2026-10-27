@@ -294,7 +294,8 @@ class SessionReplica final {
                 (!hooks_.joint_verify || (draft_hooks == 4 && hooks_.state_snapshot)),
             "J1 joint verify hooks need both, the DSpark drafter hooks and a resident bank");
     if (hooks_.require_command_completion)
-      require(hooks_.state_snapshot && hooks_.command_abort && states_.slot_count() == 4 &&
+      // TP2 x PP2: four banks; TP4 pipeline stages (module A2): 1..4 banks.
+      require(hooks_.state_snapshot && hooks_.command_abort && states_.slot_count() >= 1 && states_.slot_count() <= 4 &&
                   !hooks_.max_joint_rows && !hooks_.verify && !hooks_.commit && !hooks_.draft,
               "command completion requires four resident banks and scalar execution");
     if (hooks_.max_joint_rows || hooks_.joint_step || hooks_.joint_abort)
@@ -1526,13 +1527,17 @@ class SessionReplica final {
     command_pending_ = std::pair{sequence, opcode};
   }
   std::array<std::int64_t, session_command_complete_words> command_completion() const {
-    require(bank_ && bank_->states.size() == 4 && command_pending_, "command completion inventory missing");
+    // Four (generation, position, capacity) triples; banks beyond the
+    // replica's count (fewer than four) stay zero on every rank.
+    require(bank_ && bank_->states.size() == states_.slot_count() && bank_->states.size() >= 1 &&
+                bank_->states.size() <= 4 && command_pending_,
+            "command completion inventory missing");
     std::array<std::int64_t, session_command_complete_words> result{};
     result[0] = 1;
     result[1] = static_cast<std::int64_t>(command_pending_->first);
     result[2] = command_pending_->second;
     result[3] = static_cast<std::int64_t>(states_.active());
-    for (std::size_t i = 0; i < 4; ++i) {
+    for (std::size_t i = 0; i < bank_->states.size(); ++i) {
       const auto s = hooks_.state_snapshot(i);
       result[4 + 3*i] = static_cast<std::int64_t>(s.generation);
       result[5 + 3*i] = static_cast<std::int64_t>(s.position);

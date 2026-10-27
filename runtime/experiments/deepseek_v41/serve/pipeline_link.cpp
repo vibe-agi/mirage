@@ -44,7 +44,9 @@ PipelineWorkerChannel::PipelineWorkerChannel(PipelinePeer& peer,
                                              PipelineConnection config,
                                              const std::atomic_bool& cancelled)
     : peer_(peer), body_(body), config_(config), cancelled_(cancelled) {
-  if (body.size() < pipeline_body_capacity || config.tp_rank > 1 ||
+  if (body.size() < pipeline_body_capacity ||
+      (config.tp_world != 2 && config.tp_world != pipeline_wire_max_tp_world) ||
+      config.tp_rank >= config.tp_world ||
       config.operation_timeout.count() <= 0 ||
       config.shutdown_timeout.count() <= 0 ||
       !nonzero(config.authentication_key) || !nonzero(config.target) ||
@@ -140,7 +142,9 @@ PipelineLink::PipelineLink(PipelinePeer& peer, std::span<std::byte> body,
                            PipelineConnection config,
                            const std::atomic_bool& cancelled)
     : peer_(peer), body_(body), config_(config), cancelled_(cancelled) {
-  if (body.size() < pipeline_body_capacity || config.tp_rank > 1 ||
+  if (body.size() < pipeline_body_capacity ||
+      (config.tp_world != 2 && config.tp_world != pipeline_wire_max_tp_world) ||
+      config.tp_rank >= config.tp_world ||
       config.operation_timeout.count() <= 0 ||
       config.shutdown_timeout.count() <= 0 ||
       !nonzero(config.authentication_key) || !nonzero(config.target) ||

@@ -14,12 +14,16 @@ class PipelineStates final {
   using Local = mirage::experiments::deepseek_v4_state::SessionStates;
   using Kind = mirage::experiments::deepseek_v4_state::CheckpointKind;
   using Snapshot = tp2_serving::ReplicaStateSnapshot;
+  // `world`: the stage's TP world (2: TP2 x PP2 with its four banks; 4: a TP4
+  // stage, module A2, with the group's admitted bank count, 1..4).
   PipelineStates(Local& local, std::function<Snapshot(std::size_t)> snapshot,
-                 std::function<void()> abort, std::uint32_t rank, PipelineLink* link = nullptr)
+                 std::function<void()> abort, std::uint32_t rank, PipelineLink* link = nullptr,
+                 std::uint32_t world = 2)
       : local_(local), snapshot_(std::move(snapshot)), abort_(std::move(abort)), rank_(rank), link_(link) {
-    require(local.resident() && local.slot_count()==4 && snapshot_ && abort_ && rank<2,
-            "pipeline requires four actual resident banks");
-    for(std::size_t i=0;i<4;++i) require(this->snapshot(i).max_positions==pipeline_history_positions,
+    require(local.resident() && snapshot_ && abort_ && (world==2 || world==pipeline_wire_max_tp_world) && rank<world &&
+            (world==2 ? local.slot_count()==4 : local.slot_count()>=1 && local.slot_count()<=4),
+            "pipeline requires four actual resident banks (TP4 stage: one to four)");
+    for(std::size_t i=0;i<local.slot_count();++i) require(this->snapshot(i).max_positions==pipeline_history_positions,
                                        "pipeline bank capacity differs");
   }
   Snapshot snapshot(std::size_t slot) const {
@@ -41,8 +45,9 @@ class PipelineStates final {
       for(std::size_t i=0;i<8;++i) bytes[7-i]=std::byte((value>>(i*8))&255);
       hash.update(bytes.data(),bytes.size());
     };
-    word(0x5049504542414e4bULL); word(1); word(active()); word(4);
-    for(std::size_t i=0;i<4;++i) {
+    // Bank count: four for TP2 x PP2 (the digest bytes are unchanged there).
+    word(0x5049504542414e4bULL); word(1); word(active()); word(local_.slot_count());
+    for(std::size_t i=0;i<local_.slot_count();++i) {
       const auto s=snapshot(i); word(s.generation); word(s.position); word(s.max_positions); word(local_.lost(i));
       const auto positions=local_.checkpoints(i); const auto kinds=local_.checkpoint_kinds(i);
       require(positions.size()==kinds.size(),"pipeline checkpoint inventory differs");

@@ -111,4 +111,12 @@ inline PrefillStateBinding make_prefill_state_binding(
   validate_stage_spec(stage);
   return make_prefill_state_binding_range(views,max_positions,stage.layer_begin,stage.layer_end);
 }
+// A TP-group pipeline stage (module A2): the same range rules at any TP world.
+inline PrefillStateBinding make_prefill_state_binding(
+    std::span<const deepseek_v4_state::StateView> views, std::uint64_t max_positions,
+    const PipelinePlacement& placement) {
+  validate_pipeline_placement(placement);
+  return make_prefill_state_binding_range(views,max_positions,
+      static_cast<int>(placement.layer_begin),static_cast<int>(placement.layer_end));
+}
 } // namespace mirage::experiments::deepseek_v41::serve
