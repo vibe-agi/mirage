@@ -15,7 +15,9 @@ Steps, in order (`all` runs fetch .. manifest):
              -> WORK/frontend/mirage-model-server, WORK/frontend-runtime/
   manifest   re-hash every output -> WORK/toolchain-manifest.json (+ the cluster-config values)
   verify     re-hash the outputs named by WORK/toolchain-manifest.json
-  distribute copy image, NCCL, frontend and manifest to other hosts (same WORK path) and verify there
+  distribute copy image, NCCL, frontend and manifest to other hosts (same WORK path) and verify there,
+             for clusters whose hosts ssh each other; the default is the operator-driven, ring-routed
+             `mirage_cluster.py distribute-toolchain CLUSTER` (toolchain_dist.py)
 
 Every container step is CPU-only and refuses to run beside a live serving rank. Nothing here names a
 host or a host path: WORK is the only location (C1's work_root gives the same layout). --dry-run

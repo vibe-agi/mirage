@@ -1059,6 +1059,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     sub.add_parser("status").add_argument("cluster")
     sub.add_parser("build-packages", help="checkpoint -> rank stages on their hosts (mirage_packages.py --help)",
                    add_help=False)
+    sub.add_parser("distribute-toolchain", help="bootstrap's image, NCCL, frontend -> every machine over the ring "
+                                                "(bootstrap/toolchain_dist.py --help)", add_help=False)
     re_ = sub.add_parser("ring-env", help="tp4-ring.env TEMPLATE with a conf's cluster lines (used by tp4.sh)")
     re_.add_argument("template")
     for key in RING_ENV_KEYS:
@@ -1081,6 +1083,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if argv and argv[0] == "build-packages":  # its own options (mirage_packages.py)
         import mirage_packages  # noqa: E402  (a sibling module; it loads the cluster file itself)
         return mirage_packages.main(argv[1:])
+    if argv and argv[0] == "distribute-toolchain":  # its own options (bootstrap/toolchain_dist.py)
+        sys.path.insert(0, str(Path(__file__).resolve().parent / "bootstrap"))
+        import toolchain_dist  # noqa: E402
+        return toolchain_dist.main(argv[1:])
     a = ap.parse_args(argv)
     try:
         if a.cmd == "topology":

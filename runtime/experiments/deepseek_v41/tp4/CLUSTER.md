@@ -37,7 +37,7 @@ re-render, copy `tp4.conf` over `ops/production.conf`.
 ```sh
 T=runtime/experiments/deepseek_v41/tp4
 python3 $T/bootstrap/bootstrap.py all --work WORK                  # on the build machine; WORK = paths.work_root
-python3 $T/bootstrap/bootstrap.py distribute --work WORK --to HOST2 HOST3 ...   # image, NCCL, frontend
+python3 $T/mirage_cluster.py distribute-toolchain cluster.json     # image, NCCL, frontend -> every machine (ring)
 python3 $T/mirage_cluster.py check cluster.json                    # read-only prerequisites of every machine
 python3 $T/mirage_cluster.py build-packages cluster.json           # checkpoint -> every rank stage (PACKAGES.md)
 python3 $T/mirage_cluster.py deploy cluster.json --out DIR --dry-run   # review every host command

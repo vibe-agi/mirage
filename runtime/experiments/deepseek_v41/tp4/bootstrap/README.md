@@ -54,16 +54,41 @@ Then put the printed values into the cluster config (`image`, `nccl.lib_sha256`;
 `build_tree` and `bootstrap_work` are the `work_root` defaults; `mirage_cluster.py deploy` copies
 `WORK/frontend/mirage-model-server` and `WORK/frontend-runtime` into rank 0's release dir, the default
 `frontend_runtime_dir`) and copy the
-machine-independent artifacts to the other machines:
+machine-independent artifacts to the other machines. Run this from the operator machine with the
+cluster file; the machines never need to ssh each other:
 
 ```sh
-python3 runtime/experiments/deepseek_v41/tp4/bootstrap/bootstrap.py distribute --work "$WORK" --to HOST2 HOST3 HOST4
+python3 runtime/experiments/deepseek_v41/tp4/mirage_cluster.py distribute-toolchain cluster.json --dry-run   # the plan
+python3 runtime/experiments/deepseek_v41/tp4/mirage_cluster.py distribute-toolchain cluster.json             # run it
 ```
 
-`distribute` copies the image with `docker save | docker load` (which keeps its ID, so one
-`image` value serves every machine), the NCCL directory, the frontend and the manifest to the same
-`WORK` path on each machine. It then re-checks every digest there. The serve reaches the other
-machines through the release step (`redeploy.sh release`), not through `distribute`.
+`distribute-toolchain` (`toolchain_dist.py`) does the following:
+
+1. The build machine checks bootstrap's outputs against `toolchain-manifest.json` and places its own
+   copies at the cluster paths: the patched NCCL in `paths.nccl_lib_dir` (with its `libnccl.so.2` and
+   `libnccl.so` links), and the frontend, its runtime and the manifest under `paths.bootstrap_work`.
+   It then saves the image to a file with `docker save`.
+2. Every other machine reports what it already holds (the image ID, files with equal digests). Only
+   what is missing is sent, so a machine that is up to date receives nothing.
+3. The bytes travel over the cluster's ring routes, using the same mechanism as `build-packages`
+   (`packages/ringcopy.py` along the `serve_copy` tree). The operator starts the serve, fetch and stop
+   for each hop. Every file is checked with sha256 on arrival, and relays forward the files and then
+   remove their copy.
+4. The destination checks every file and the NCCL links, then runs `docker load`. The loaded ID must
+   equal the manifest's, so one `image` value serves every machine. Finally it removes the image file
+   and writes the manifest.
+
+A differing NCCL library at a destination path is never replaced. Point `paths.nccl_lib_dir`
+elsewhere, or remove the old library. A differing frontend file under `bootstrap_work` is bootstrap's
+own output, so the step keeps it as `NAME.prev-<sha12>` and lets the new file land. Every step
+refuses to run while a Mirage rank container runs on its machine. A rerun continues from where the
+previous run stopped. `--work W` names bootstrap's WORK on the build machine when it is not
+`paths.bootstrap_work`.
+
+On clusters whose machines can ssh each other, the older
+`bootstrap.py distribute --work "$WORK" --to HOST2 HOST3 ...` still works: it runs
+`docker save | ssh docker load`, then rsyncs the files to the same `WORK` path. The serve reaches the
+other machines through `deploy` (or `redeploy.sh release`), not through either command.
 
 `verify --work WORK` re-hashes every output named in the manifest on the current machine.
 `--dry-run` prints every docker/ssh/network action without running it. `--image ID` builds
