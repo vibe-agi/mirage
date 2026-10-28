@@ -28,7 +28,10 @@ invalid training cuts (HTTP 400), and `train-0209` (no `usage`: in flight when t
 `train-0210` refused). Complete: 43 + 43 hold-out, 176 training requests (~85 K generated positions; hold-out
 14.4 K greedy + 13.7 K sampled). Every training cut is a sampled request, so nearly every training row has a
 top-32 target distribution (LK loss), CE only where the sidecar lacks a row. Hold-out and training transcripts
-are disjoint (31 vs 54 files, 0 shared).
+are disjoint (31 vs 54 files, 0 shared). File sizes are whole records: (5,642,266,672 − 64) / 30,768 = 183,381
+rows, 190,896,160 / 32 = 5,965,505 prompt-token records, (30,093,936 − 64) / 304 = 98,993 top-32 rows (≈ 85 K
+training + 13.7 K sampled hold-out generated rows: the sidecar covers essentially every sampled row), so the
+"truncated trace" checks will not fire on the partial request at the end.
 
 `w2_convert.py` handles exactly this: error / no-usage rows are skipped and reported; `--allow-trailing 1`
 admits the one partial sequence at the end (any other count mismatch fails closed; a request whose generated
@@ -73,7 +76,10 @@ Stages (each resumable; outputs under `/home/null/tp4-agents/d1/ft`):
 
 Total ≈ 2.5 h (the train step time on GB10 is the unknown: the wall budget bounds it; `train/steps.jsonl` has
 the per-step seconds). If the window is shorter: `TRAIN_SECONDS=3600 REFIT_SECONDS=600`, or run stages one by
-one (`d1_finetune.sh convert`, … ; each stage skips work it already has).
+one (`d1_finetune.sh convert`, … ; each stage skips work it already has; an interrupted convert is moved aside
+to `w2.failed-*`). Knobs when convert stops: `MAX_FAILED` (requests the converter may reject, default 8) and
+`MAX_DROP` (share of training traces the hold-out guard may drop, default 0.5: shared boilerplate between hold-out
+generations and training prompts is the plausible cause; read `guard.json` before raising it).
 
 ### Hyperparameters and why
 
@@ -123,6 +129,12 @@ SHIPDIR=/home/null/tp4-dspark-ft/ship DPKG=/home/null/tp4-dspark-ft bash .../h8_
 # 4. tp4.conf: MIRAGE_V41_DSPARK_ACTIVATION=/home/null/tp4-dspark-ft/rank{rank}/dspark/activation.json
 #    and a readonly mount of /home/null/tp4-dspark-ft (EXTRA_RANK_MOUNTS)
 ```
+
+Verified offline: the patched-source drafter drafts exactly what checkpoint + overrides draft (tiny drafter,
+`test_cli_d1_chain_compact_traces_eval_and_patched_source`), `check-package`, and that
+`m9a_dspark_adopt_bc70.sh` compares no bytes against a reference (it compiles the Plan against `$SOURCE`, whose
+config and index are the official ones, and derives the terms). Not executed: `tp4-dspark` / adopt / bind on the
+patched source; the first packaging window is their first run.
 
 What changes in the stage: only the drafter's resident pack (`model/dspark/resident/`: the views cut from a
 patched tensor; `check-package` fails the build if any other view's bytes, any view's offset/length/shape or

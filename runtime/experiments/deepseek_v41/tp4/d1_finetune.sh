@@ -27,7 +27,7 @@ IMAGE=${IMAGE:-nvcr.io/nvidia/pytorch:25.09-py3}
 LR=${LR:-2e-5}; BATCH=${BATCH:-32}; SELF_FEED=${SELF_FEED:-0.25}; EPOCHS=${EPOCHS:-2}
 TRAIN_SECONDS=${TRAIN_SECONDS:-5400}                      # 90 min wall budget for the main phase
 REFIT_LR=${REFIT_LR:-1e-4}; REFIT_STEPS=${REFIT_STEPS:-400}; REFIT_SECONDS=${REFIT_SECONDS:-900}
-EVAL_BATCH=${EVAL_BATCH:-64}; MIN_GAIN=${MIN_GAIN:-0.03}; MAX_FAILED=${MAX_FAILED:-8}
+EVAL_BATCH=${EVAL_BATCH:-64}; MIN_GAIN=${MIN_GAIN:-0.03}; MAX_FAILED=${MAX_FAILED:-8}; MAX_DROP=${MAX_DROP:-0.5}
 SEED=${SEED:-20261027}
 
 REF=$SRC/runtime/experiments/deepseek_v41/official_reference
@@ -86,6 +86,9 @@ PY
 
 convert() {
   done_or "$OUT/w2/summary.json" && return 0
+  if [ -e "$OUT/w2" ]; then  # an interrupted convert: set it aside (never deleted here), start clean
+    local aside; aside="$OUT/w2.failed-$(date +%Y%m%d%H%M%S)"; mv "$OUT/w2" "$aside"; say "moved a partial convert to $aside"
+  fi
   local reqs=()
   if [ -d "$REQ" ]; then for f in "$REQ"/requests_*.jsonl; do reqs+=(--requests "$f"); done; fi
   # Send order = the trace's order (MANIFEST.txt). One trailing partial request (train-0209 has no
@@ -97,7 +100,7 @@ convert() {
   tail -1 "$OUT/plan.jsonl" >&2
   cpu w2_convert.py convert "$DATA/main_hidden-rank0.bin" --out "$OUT/w2" --allow-trailing 1 \
     --sums "$DATA/SHA256SUMS" --holdout-group holdout --holdout-group holdout_sampled "${reqs[@]}" \
-    --max-failed "$MAX_FAILED" \
+    --max-failed "$MAX_FAILED" --max-drop "$MAX_DROP" \
     --group "holdout=$DATA/rec_holdout.jsonl:greedy" --group "holdout_sampled=$DATA/rec_holdout_sampled.jsonl" \
     --group "train=$DATA/rec_train_first20.jsonl" --group "train=$DATA/rec_train_rest.jsonl" \
     --group "train=$DATA/rec_train_tail.jsonl" > "$OUT/convert.log"
