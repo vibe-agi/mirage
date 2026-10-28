@@ -57,7 +57,7 @@ inline constexpr std::size_t max_candidates = 3 * top_k;
 inline constexpr std::size_t max_cap = 24;
 
 struct Config final {
-  bool lookahead{true};          // MIRAGE_V41_PAGED_LOOKAHEAD (0|1, default 1)
+  bool lookahead{false};         // MIRAGE_V41_PAGED_LOOKAHEAD (0|1, default 0: window 6 measured -8 % on 2 Sparks)
   bool previous{false};          // MIRAGE_V41_PAGED_PREVIOUS (0|1, default 0)
   std::size_t cap{4};            // MIRAGE_V41_PAGED_PREFETCH_CAP: reads started per layer (0..24, default 4)
   std::size_t k{top_k};          // MIRAGE_V41_PAGED_PREFETCH_K: lookahead ids per depth (1..6, default 6)
@@ -92,7 +92,7 @@ namespace detail {
 [[nodiscard]] inline Config config_from(const char* lookahead, const char* previous, const char* cap, const char* k,
                                         const char* wait_us) {
   Config config;
-  config.lookahead = detail::number("MIRAGE_V41_PAGED_LOOKAHEAD", lookahead, 1, 0, 1) == 1;
+  config.lookahead = detail::number("MIRAGE_V41_PAGED_LOOKAHEAD", lookahead, 0, 0, 1) == 1;
   config.previous = detail::number("MIRAGE_V41_PAGED_PREVIOUS", previous, 0, 0, 1) == 1;
   config.cap = static_cast<std::size_t>(detail::number("MIRAGE_V41_PAGED_PREFETCH_CAP", cap, 4, 0, max_cap));
   config.k = static_cast<std::size_t>(detail::number("MIRAGE_V41_PAGED_PREFETCH_K", k, top_k, 1, top_k));
@@ -110,12 +110,10 @@ namespace detail {
 // scored (V10: LFU -7 % decode misses; V7m: prefill LFU 1 -6 % decode and -17 %
 // prefill misses), unless the switch is set. A full pool (production) never
 // evicts and keeps exactly the switch it was given.
-[[nodiscard]] inline const char* eviction_switch(bool paged, const char* evict) noexcept {
-  return paged && (evict == nullptr || *evict == '\0') ? "lfu" : evict;
-}
-[[nodiscard]] inline const char* prefill_lfu_switch(bool paged, const char* score) noexcept {
-  return paged && (score == nullptr || *score == '\0') ? "1" : score;
-}
+// Window 6 (2026-10-27, 2 Sparks): lookahead + LFU together measured 5.19 vs 5.64 tok/s for the A4 defaults, so
+// the defaults stay A4's (LRU, prefill not scored); the switches still select LFU / prefill scoring.
+[[nodiscard]] inline const char* eviction_switch(bool /*paged*/, const char* evict) noexcept { return evict; }
+[[nodiscard]] inline const char* prefill_lfu_switch(bool /*paged*/, const char* score) noexcept { return score; }
 
 // Since the start; one writer (the planning thread), any reader.
 struct Tally final {

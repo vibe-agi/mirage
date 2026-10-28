@@ -88,3 +88,14 @@ build machine in windows, gates, and decides. Results and decisions are appended
   0.39 ms (both hosts on one machine). Containers need `--ipc=host`. Design, numbers and the window plan (M = 1 and
   M = 2 A/B with `MIRAGE_V41_COLLECTIVE_STATS`, reduced gate) are in tp-world-n.md §5. Keep/discard decided in the
   window.
+- **Window 6 (2026-10-27, 2 Sparks, official weights, same binary 1c422d59; reduced gate 13/13 byte-identical in
+  every arm).** a: A4 defaults 5.64 tok/s; b: S1 defaults (lookahead prefetch + LFU) 5.19 (−8 %, **discard**: the
+  lookahead was ready in 1,287 of 10,240 layers, absent in 7,946, so it mostly added waits); d: A4 paging + S2 shm
+  4.79 (−15 %, **discard as default**). What 2-Spark decode really is: decode hit rate is already 0.92–0.94 (pool 40 %)
+  and paging stalls are ≈ 16–27 ms of a ≈ 178 ms token; the shm stats show ≈ 1.4 ms per collective (download ≈ 0.34
+  waiting for the GPU + D2H, exchange ≈ 1.0 waiting for peers + the cross-host hop, upload/fold ≈ 0.07) × ≈ 120–160
+  collectives per token ≈ the whole token. The cost is the HOST-BLOCKING collective (GPU idle per collective, two
+  processes time-slicing one GPU), not the bytes. New to-do **S4**: a stream-ordered co-located collective (device-side
+  flags between processes, or the co-located ranks in one process on shared streams). S1/S2 code stays opt-in;
+  defaults reverted to A4 (lookahead off, LRU). Launcher fixes found: restart with no persistent unit, shm as a
+  virtual-rank topology (22895e6).

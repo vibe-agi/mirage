@@ -33,14 +33,23 @@ bool throws(F f) {
 std::vector<ExpertKey> keys(std::span<const ExpertKey> span) { return {span.begin(), span.end()}; }
 }  // namespace
 
+// The planner's behaviour with the lookahead source on (off by default since window 6).
+prefetch::Config lookahead_on() {
+  prefetch::Config c{};
+  c.lookahead = true;
+  return c;
+}
+
 int main() {
   // ---- switches ----
   const auto defaults = prefetch::config_from(nullptr, nullptr, nullptr, nullptr, nullptr);
-  check(defaults.lookahead && !defaults.previous && defaults.cap == 4 && defaults.k == 6 && defaults.wait_us == 1000,
-        "defaults: lookahead on, previous off, cap 4, k 6, 1 ms poll");
-  check(defaults.active() && defaults.lookahead_routers(), "defaults run the lookahead Routers");
+  check(!defaults.lookahead && !defaults.previous && defaults.cap == 4 && defaults.k == 6 && defaults.wait_us == 1000,
+        "defaults: lookahead off (window 6), previous off, cap 4, k 6, 1 ms poll");
+  check(!defaults.active() && !defaults.lookahead_routers(), "defaults: no prefetch, no lookahead Routers");
+  const auto on = prefetch::config_from("1", nullptr, nullptr, nullptr, nullptr);
+  check(on.active() && on.lookahead_routers(), "lookahead 1 runs the lookahead Routers");
   const auto empty = prefetch::config_from("", "", "", "", "");
-  check(empty.lookahead && empty.cap == 4, "empty switches are the defaults");
+  check(!empty.lookahead && empty.cap == 4, "empty switches are the defaults");
   const auto off = prefetch::config_from("0", "0", nullptr, nullptr, nullptr);
   check(!off.active() && !off.lookahead_routers(), "both sources off: no prefetch, no lookahead Routers");
   const auto capless = prefetch::config_from("1", "1", "0", nullptr, nullptr);
@@ -61,19 +70,18 @@ int main() {
         "overflowing cap refused");
 
   // ---- eviction defaults: paged pools only ----
-  check(std::string(prefetch::eviction_switch(true, nullptr)) == "lfu", "paged pool: LFU by default");
-  check(std::string(prefetch::eviction_switch(true, "")) == "lfu", "paged pool: empty switch is the default");
+  check(prefetch::eviction_switch(true, nullptr) == nullptr, "paged pool: unset stays unset (LRU, window 6)");
   check(std::string(prefetch::eviction_switch(true, "lru")) == "lru", "paged pool: an explicit switch wins");
   check(prefetch::eviction_switch(false, nullptr) == nullptr, "full pool: unset stays unset (production)");
   const char* given = "lfu";
   check(prefetch::eviction_switch(false, given) == given, "full pool: the switch passes through");
-  check(std::string(prefetch::prefill_lfu_switch(true, nullptr)) == "1", "paged pool: prefill LFU 1 by default");
+  check(prefetch::prefill_lfu_switch(true, nullptr) == nullptr, "paged pool: prefill LFU unset stays unset");
   check(std::string(prefetch::prefill_lfu_switch(true, "0")) == "0", "paged pool: explicit prefill LFU wins");
   check(prefetch::prefill_lfu_switch(false, nullptr) == nullptr, "full pool: prefill LFU unset stays unset");
 
   // ---- Planner: candidate order, de-duplication, bounds ----
   {
-    prefetch::Planner planner(prefetch::config_from(nullptr, "1", nullptr, "3", nullptr));  // both sources, k 3
+    prefetch::Planner planner(prefetch::config_from("1", "1", nullptr, "3", nullptr));  // both sources, k 3
     const std::array<std::uint32_t, 6> first{10, 11, 12, 13, 14, 15};
     // Token 1 (position 100), layer 5: no previous step yet; lookahead L+1 = 20,21,22 (k 3), L+2 = 30,31,32.
     const std::array<std::int32_t, 12> look{20, 21, 22, 23, 24, 25, 30, 31, 32, 33, 34, 35};
@@ -109,7 +117,7 @@ int main() {
 
   // ---- stand-in: L+2 guesses made at L-1 replace a late lookahead ----
   {
-    prefetch::Planner planner(prefetch::Config{});  // lookahead only, k 6
+    prefetch::Planner planner(lookahead_on());  // lookahead only, k 6
     const std::array<std::uint32_t, 6> routes{0, 1, 2, 3, 4, 5};
     const std::array<std::int32_t, 12> look{6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17};
     (void)planner.plan(7, 500, 10, routes, look.data(), true);  // L+2 guess for layer 12: 12..17
@@ -127,7 +135,7 @@ int main() {
 
   // ---- agreement tallies (world-4 verification of the lookahead Routers) ----
   {
-    prefetch::Planner planner(prefetch::Config{});
+    prefetch::Planner planner(lookahead_on());
     const std::array<std::uint32_t, 6> l0{0, 1, 2, 3, 4, 5};
     // At layer 0 the lookahead guesses layer 1 = {10, 11, 12, 90, 91, 92}.
     const std::array<std::int32_t, 12> look0{10, 11, 12, 90, 91, 92, -1, -1, -1, -1, -1, -1};
