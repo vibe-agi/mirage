@@ -808,7 +808,7 @@ def test_pipeline_persistence_starts_stage_one_first(tmp_path):
 
 def test_reduced_gate_for_paged_topologies(tmp_path):
     gate = (TP4 / "ops/gate.sh").read_text()
-    assert 'REDUCED=0; [ "${COLLECTIVE:-nccl}" = socket ] && REDUCED=1' in gate
+    assert 'REDUCED=0; [ "${COLLECTIVE:-nccl}" != nccl ] && REDUCED=1' in gate
     assert "for i in (0, 11, 22, 33, 43)" in gate and "gate replay5" in gate and "5 equal, 0 differ, 0 missing" in gate
 
     def row(rid, text):  # compare.py on a subset: the five ids only
