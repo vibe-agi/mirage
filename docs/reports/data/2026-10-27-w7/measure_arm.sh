@@ -7,14 +7,14 @@ ARM=${1:?arm}; ROUND=/workspace/github/vibe-agi/mirage/.worktrees/round
 D=$(cd "$(dirname "$0")" && pwd); OUT=$D/arms/$ARM; mkdir -p "$OUT"
 H0=null@spark-2a59; G=/home/null/tp4-gates; IDS=btool-17,btool-19,edit-00
 source "$ROUND/runtime/experiments/deepseek_v41/tp4/ops/production.conf"
-(cd "$ROUND" && CONF=${CONF:-$ROUND/runtime/experiments/deepseek_v41/tp4/ops/production.conf} timeout 3000 python3 runtime/experiments/deepseek_v41/tp4/autoresearch/harness.py measure --runs 1 --label w7-$ARM 2>&1 | tail -1) > "$OUT/harness.json"
-echo "harness: $(cat "$OUT/harness.json" | cut -c1-300)"
-ssh -n -o BatchMode=yes $H0 "cd $G && rm -f runs/w7-$ARM-probe.json && timeout 3000 python3 prefill_probe.py --url http://$SERVER_ADDR --key-file $API_KEY_FILE --sizes 4000,16000,50000 --out runs/w7-$ARM-probe.json >/dev/null 2>&1; cat runs/w7-$ARM-probe.json" > "$OUT/probe.json"
-python3 - "$OUT/probe.json" <<'PY'
+[[ ",${SKIP:-}," == *,harness,* ]] || (cd "$ROUND" && CONF=${CONF:-$ROUND/runtime/experiments/deepseek_v41/tp4/ops/production.conf} timeout 3000 python3 runtime/experiments/deepseek_v41/tp4/autoresearch/harness.py measure --runs 1 --label w7-$ARM 2>&1 | tail -1) > "$OUT/harness.json"
+[[ ",${SKIP:-}," == *,harness,* ]] || echo "harness: $(cat "$OUT/harness.json" | cut -c1-300)"
+[[ ",${SKIP:-}," == *,probe,* ]] || ssh -n -o BatchMode=yes $H0 "cd $G && rm -f runs/w7-$ARM-probe.json && timeout 3000 python3 prefill_probe.py --url http://$SERVER_ADDR --key-file $API_KEY_FILE --sizes 4000,16000,50000 --out runs/w7-$ARM-probe.json >/dev/null 2>&1; cat runs/w7-$ARM-probe.json" > "$OUT/probe.json"
+[[ ",${SKIP:-}," == *,probe,* ]] || python3 - "$OUT/probe.json" <<'PY'
 import json,sys
 for r in json.load(open(sys.argv[1])): print("probe", r["size"], "cold", r["cold"], "follow", r["followup"])
 PY
-ssh -n -o BatchMode=yes $H0 "cd $G && . ./endpoint.env && rm -f runs/w7-$ARM-rep.jsonl && timeout 3000 python3 record.py ref/requests_all.jsonl runs/w7-$ARM-rep.jsonl 1 $IDS >/dev/null 2>&1; python3 compare.py ref/rec-ref-39eab2c.jsonl runs/w7-$ARM-rep.jsonl $IDS | tail -1; python3 -c \"
+ssh -n -o BatchMode=yes $H0 "cd $G && rm -f runs/w7-$ARM-rep.jsonl && MIRAGE_TP4_RELEASE=$RELEASE_DIR MIRAGE_TP4_SERVER_ADDR=$SERVER_ADDR MIRAGE_TP4_RANK0_CONTAINER=mirage-$GENERATION-r0 timeout 3000 python3 record.py ref/requests_all.jsonl runs/w7-$ARM-rep.jsonl 1 $IDS >/dev/null 2>&1; python3 compare.py ref/rec-ref-39eab2c.jsonl runs/w7-$ARM-rep.jsonl $IDS | tail -1; python3 -c \"
 import json
 for l in open('runs/w7-$ARM-rep.jsonl'):
     r=json.loads(l); ev=r.get('events') or [[None]]
