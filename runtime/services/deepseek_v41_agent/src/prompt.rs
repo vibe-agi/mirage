@@ -25,7 +25,14 @@ pub enum Segment {
     /// A rendered assistant body and its canonical form: the same body with
     /// every tool call's arguments canonicalized ([`canonical_arguments`]),
     /// the key under which generated turns are spliced in `structural` mode.
-    AssistantBody { text: String, canonical: String },
+    AssistantBody {
+        text: String,
+        canonical: String,
+        /// A thinking-mode body rendered without its reasoning (official
+        /// `drop_thinking` of an earlier round): never the rendering of a
+        /// recorded turn, so not counted as a splice miss.
+        reasoning_dropped: bool,
+    },
     /// A message boundary other conversations are likely to share (the end
     /// of the leading system/tools block and of the first user message). It
     /// renders as nothing; the text after it starts with a special token, so

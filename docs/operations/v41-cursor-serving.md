@@ -38,6 +38,27 @@ An explicitly empty namespace is invalid. Omitted settings use these defaults.
 | `MIRAGE_CURSOR_REQUEST_S` | 7200 | Total deadline starting at submission |
 | `MIRAGE_CURSOR_CANCEL_S` | 150 | Cancellation completion deadline |
 
+Frontend settings outside the cursor transport (KV1, 2026-10-28):
+
+| Variable | Default | Meaning |
+| --- | ---: | --- |
+| `MIRAGE_SPLICE_STORE_MIB` | 32 | Byte budget (1..=1024 MiB) of the generated-turn splice store, least recently used out; 4 B per token + 256 B per turn. A full 1M-token context of generated turns needs < 5 MiB |
+| `MIRAGE_STREAM_PROGRESS_S` | 60 | Anthropic streams: after this long without `message_start`, start the message with the planned cache hits, then every period until the first token send an empty `thinking_delta` of the open thinking block (else a `message_delta` without stop reason). 0 = off (pings only) |
+
+Claude Code (2.1.283) ignores `ping` events: its event watchdog counts its own
+10 s heartbeats while bytes arrive, stops counting them after 30 (300 s) and then
+aborts after `CLAUDE_STREAM_IDLE_TIMEOUT_MS` (default and minimum 300 s): a
+stream without any other event for ~600 s is cut ("Stream idle timeout") and
+retried, whatever `API_TIMEOUT_MS` says. `MIRAGE_STREAM_PROGRESS_S` keeps long
+prefills inside that window; client-side, `CLAUDE_STREAM_IDLE_TIMEOUT_MS=7200000`
+has the same effect.
+
+The request log line also carries `spliced=` (assistant turns replaced by the
+model's own tokens), `splice_missed=` (turns tokenized from text while splicing is
+on), `splice_first_miss=` (index of the first missed turn, `-` if none) and
+`evicted=` (history rows of the chosen bank the request discards; `-` in serial
+mode).
+
 Request timeout must be at least queue timeout; cancel timeout must exceed
 operation timeout. These are failure bounds, not latency promises. The legacy
 `MIRAGE_BACKEND_STALL_WARN_S`/`MIRAGE_BACKEND_STALL_S` watcher runs only in

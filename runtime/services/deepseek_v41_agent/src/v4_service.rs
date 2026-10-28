@@ -113,6 +113,18 @@ pub struct ServiceConfig {
     pub images: ImagePolicy,
     pub strip_attribution: bool,
     pub splice: SpliceMode,
+    /// Byte budget of the generated-turn store (`MIRAGE_SPLICE_STORE_MIB`,
+    /// default 32 MiB; see [`crate::splice::DEFAULT_BUDGET_BYTES`]).
+    pub splice_budget: usize,
+    /// Anthropic streams: the longest wait without a protocol event while the
+    /// prompt is prefilled (`MIRAGE_STREAM_PROGRESS_S`, default 60; 0 = off).
+    /// After it, `message_start` is sent with the planned cache hits, then an
+    /// empty delta of the open thinking block (or a no-op `message_delta`)
+    /// every period until the first token. Claude Code's stream watchdog
+    /// ignores `ping` events: it aborts a stream that carried no other event
+    /// for about 600 s (30 heartbeats of 10 s, then its 300 s idle timeout),
+    /// which cut long cold prefills before this.
+    pub stream_progress: Option<Duration>,
     /// Deterministic ids for tests (`None` = boot time).
     pub id_seed: Option<u64>,
     pub log_requests: bool,
@@ -166,6 +178,8 @@ impl ServiceConfig {
             images: ImagePolicy::Placeholder,
             strip_attribution: true,
             splice: SpliceMode::Structural,
+            splice_budget: crate::splice::DEFAULT_BUDGET_BYTES,
+            stream_progress: Some(Duration::from_secs(60)),
             id_seed: None,
             log_requests: true,
             dump_requests: None,
@@ -306,6 +320,15 @@ impl ServiceConfig {
             config.splice = SpliceMode::parse(&mode)
                 .ok_or_else(|| format!("MIRAGE_SPLICE must be off|exact|structural, not {mode}"))?;
         }
+        if let Some(mib) = env_parse::<usize>("MIRAGE_SPLICE_STORE_MIB")? {
+            if mib == 0 || mib > 1024 {
+                return Err(format!("MIRAGE_SPLICE_STORE_MIB must be in 1..=1024, not {mib}"));
+            }
+            config.splice_budget = mib << 20;
+        }
+        if let Some(seconds) = env_parse::<u64>("MIRAGE_STREAM_PROGRESS_S")? {
+            config.stream_progress = (seconds > 0).then(|| Duration::from_secs(seconds));
+        }
         config.dump_requests = std::env::var_os("MIRAGE_DUMP_REQUESTS")
             .filter(|dir| !dir.is_empty())
             .map(std::path::PathBuf::from);
@@ -425,6 +448,10 @@ struct Tap {
     t_prefilled: Mutex<Option<Instant>>,
     t_first_token: Mutex<Option<Instant>>,
     t_first_emit: Mutex<Option<Instant>>,
+    /// Splicing of the prompt's assistant turns.
+    splice: Mutex<Option<SpliceCount>>,
+    /// History rows of the bank the request overwrote (resident scheduler).
+    evicted: Mutex<Option<usize>>,
 }
 
 /// Logs a request whose client went away before it finished (the response
@@ -457,6 +484,50 @@ impl Tap {
     }
 }
 
+/// What an Anthropic stream has written while it waits for the first token.
+#[derive(Default)]
+struct ProgressState {
+    /// The protocol start (`message_start`) was written.
+    started: bool,
+    /// The index of the open thinking block, if one is open.
+    thinking: Option<u64>,
+}
+
+impl ProgressState {
+    fn observe<C: Serialize>(&mut self, chunk: &C) {
+        self.started = true;
+        let Ok(value) = serde_json::to_value(chunk) else {
+            return;
+        };
+        match value["type"].as_str() {
+            Some("content_block_start") if value["content_block"]["type"] == "thinking" => {
+                self.thinking = value["index"].as_u64();
+            }
+            Some("content_block_stop") => self.thinking = None,
+            _ => {}
+        }
+    }
+
+    /// A progress event that adds nothing to the message: an empty
+    /// `thinking_delta` of the open thinking block (thinking requests open it
+    /// with `message_start`), else a `message_delta` without a stop reason
+    /// (the protocol allows several; the last one carries the stop reason).
+    fn event(&self) -> Event {
+        match self.thinking {
+            Some(index) => Event::default().event("content_block_delta").data(
+                json!({"type": "content_block_delta", "index": index,
+                       "delta": {"type": "thinking_delta", "thinking": ""}})
+                .to_string(),
+            ),
+            None => Event::default().event("message_delta").data(
+                json!({"type": "message_delta", "delta": {"stop_reason": null, "stop_sequence": null},
+                       "usage": {"output_tokens": 0}})
+                .to_string(),
+            ),
+        }
+    }
+}
+
 /// The prompt usage a response reports. Cache hits are the kept tokens the
 /// backend did not recompute (`prefilled.reused`); with checkpoint rollback
 /// that can be less than the kept prefix, which is only known after the
@@ -475,21 +546,41 @@ fn ready_chunk(tap: &Tap, prompt_tokens: usize, reused: usize) -> InferenceChunk
     }
 }
 
+/// The engine's events as inference chunks. `start_by`: a deadline for the
+/// protocol start (`Ready`); a prefill still running then starts the response
+/// with the planned cache hits (`kept`, 0 before scheduling) instead of the
+/// achieved ones, so the stream can carry progress events (see
+/// [`ServiceConfig::stream_progress`]). The log keeps the achieved reuse.
 fn inference_stream(
     mut rx: crate::engine::JobEvents,
     tap: Arc<Tap>,
+    prompt_len: usize,
+    start_by: Option<tokio::time::Instant>,
 ) -> impl Stream<Item = InferenceChunk> + Send {
     stream! {
         let mut finished = false;
-        let mut prompt = 0usize;
+        let mut prompt = prompt_len;
         let mut planned = 0usize;
         let mut ready = false;
-        while let Some(event) = rx.recv().await {
+        loop {
+            let event = match start_by {
+                Some(deadline) if !ready => match tokio::time::timeout_at(deadline, rx.recv()).await {
+                    Ok(event) => event,
+                    Err(_) => {
+                        ready = true;
+                        yield ready_chunk(&tap, prompt, planned);
+                        continue;
+                    }
+                },
+                _ => rx.recv().await,
+            };
+            let Some(event) = event else { break };
             match event {
-                JobEvent::Scheduled { slot, prompt_tokens, cached_tokens, kept, queued_ms } => {
+                JobEvent::Scheduled { slot, prompt_tokens, cached_tokens, kept, queued_ms, evicted } => {
                     *tap.slot.lock().expect("tap") = Some(slot);
                     *tap.scheduled.lock().expect("tap") = Some((prompt_tokens, cached_tokens, queued_ms));
                     *tap.kept.lock().expect("tap") = Some(kept);
+                    *tap.evicted.lock().expect("tap") = evicted;
                     prompt = prompt_tokens;
                     planned = cached_tokens;
                 }
@@ -499,6 +590,9 @@ fn inference_stream(
                     if !ready {
                         ready = true;
                         yield ready_chunk(&tap, prompt, reused);
+                    } else if let Some(scheduled) = tap.scheduled.lock().expect("tap").as_mut() {
+                        // Started early: the log still reports the achieved reuse.
+                        scheduled.1 = reused;
                     }
                 }
                 JobEvent::Token(token_id) => {
@@ -513,6 +607,11 @@ fn inference_stream(
                 JobEvent::Finished { stop, reused, stats, .. } => {
                     if !ready {
                         yield ready_chunk(&tap, prompt, reused);
+                    } else if tap.t_prefilled.lock().expect("tap").is_none() {
+                        if let Some(scheduled) = tap.scheduled.lock().expect("tap").as_mut() {
+                            // Started early and never prefilled: log the achieved reuse.
+                            scheduled.1 = reused;
+                        }
                     }
                     *tap.stop.lock().expect("tap") = Some(stop);
                     *tap.stats.lock().expect("tap") = stats;
@@ -563,7 +662,22 @@ struct Prepared {
     custom_tools: HashSet<String>,
 }
 
-type Tokenized = (Vec<u32>, usize, Vec<usize>);
+type Tokenized = (Vec<u32>, SpliceCount, Vec<usize>);
+
+/// Splicing of one prompt's assistant turns (the request log's `spliced`,
+/// `splice_missed`, `splice_first_miss`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SpliceCount {
+    /// Turns replaced by the tokens the model generated.
+    spliced: usize,
+    /// Turns tokenized from text while splicing is on: never generated here
+    /// (another server, before a restart, not ended by EOS), aged out of the
+    /// store, or not at a token boundary. A turn that was spliced before and
+    /// misses now changes the prompt's tokens inside the backend's history.
+    missed: usize,
+    /// Index (among the prompt's assistant turns) of the first missed turn.
+    first_miss: Option<usize>,
+}
 
 /// Keep parsed input charged and heavy work bounded until it is converted into
 /// the small amount of state needed to generate the response.
@@ -579,7 +693,7 @@ enum Admission {
     Ready {
         prompt: Vec<u32>,
         max_new_tokens: u32,
-        spliced: usize,
+        spliced: SpliceCount,
         /// Token positions of the shared-prefix boundaries (end of the
         /// system/tools block and of the first user message).
         rollback_points: Vec<usize>,
@@ -620,7 +734,7 @@ impl V4Service {
         Ok(Self {
             inner: Arc::new(Inner {
                 card,
-                splice: SpliceStore::new(config.splice, 512),
+                splice: SpliceStore::new(config.splice, config.splice_budget),
                 engine,
                 tokenizer,
                 preprocess,
@@ -830,7 +944,8 @@ impl V4Service {
         let tokenizer = &self.inner.tokenizer;
         let mut tokens = Vec::new();
         let mut text = String::new();
-        let mut spliced = 0usize;
+        let mut count = SpliceCount::default();
+        let mut turns = 0usize;
         let mut boundaries = Vec::new();
         let flush = |text: &mut String, tokens: &mut Vec<u32>| -> Result<(), String> {
             if !text.is_empty() {
@@ -847,17 +962,24 @@ impl V4Service {
         for segment in segments {
             match segment {
                 Segment::Text(part) => text.push_str(part),
-                Segment::AssistantBody { text: body, canonical } => {
+                Segment::AssistantBody { text: body, canonical, reasoning_dropped } => {
                     let boundary = text.is_empty()
                         || SPLICE_ANCHORS.iter().any(|token| text.ends_with(token));
                     match self.inner.splice.lookup(body, canonical) {
                         Some(recorded) if boundary => {
                             flush(&mut text, &mut tokens)?;
                             tokens.extend_from_slice(&recorded);
-                            spliced += 1;
+                            count.spliced += 1;
                         }
-                        _ => text.push_str(body),
+                        _ => {
+                            if self.inner.splice.mode() != SpliceMode::Off && !reasoning_dropped {
+                                count.missed += 1;
+                                count.first_miss.get_or_insert(turns);
+                            }
+                            text.push_str(body)
+                        }
                     }
+                    turns += 1;
                 }
                 // The next text starts with a special token (the encoder
                 // checks), so tokenizing up to here changes no token.
@@ -868,7 +990,7 @@ impl V4Service {
             }
         }
         flush(&mut text, &mut tokens)?;
-        Ok((tokens, spliced, boundaries))
+        Ok((tokens, count, boundaries))
     }
 
     fn render_and_tokenize(
@@ -887,7 +1009,7 @@ impl V4Service {
         for segment in &segments {
             let bytes = match segment {
                 Segment::Text(text) => text.len(),
-                Segment::AssistantBody { text, canonical } => text.len().saturating_add(canonical.len()),
+                Segment::AssistantBody { text, canonical, .. } => text.len().saturating_add(canonical.len()),
                 Segment::Boundary => 0,
             };
             lease.try_charge(bytes).map_err(|error| self.submit_error(&prepared.meta, error))?;
@@ -947,6 +1069,7 @@ impl V4Service {
                 };
                 let tap = Tap::default();
                 *tap.scheduled.lock().expect("tap") = Some((prompt.len(), 0, 0));
+                *tap.splice.lock().expect("tap") = Some(spliced);
                 self.log(
                     &logged,
                     &tap,
@@ -1064,6 +1187,9 @@ impl V4Service {
         };
         let effort = meta.effort.as_deref().unwrap_or("off");
         let kept = tap.kept.lock().expect("tap").unwrap_or(0);
+        let splice = tap.splice.lock().expect("tap").unwrap_or_default();
+        let splice_first_miss = splice.first_miss.map_or("-".to_string(), |turn| turn.to_string());
+        let evicted = tap.evicted.lock().expect("tap").map_or("-".to_string(), |rows| rows.to_string());
         let slot = tap.slot.lock().expect("tap").map_or("-".to_string(), |slot| slot.to_string());
         let class = match (meta.class, meta.agent) {
             (RequestClass::Main, false) => "main",
@@ -1092,11 +1218,13 @@ impl V4Service {
             .and_then(expert_stats::log_tokens)
             .map_or(String::new(), |tokens| format!("{tokens} "));
         let line = format!(
-            "[mirage] {} {} model={} prompt={prompt} cached={cached} queued_ms={queued} prefill_ms={prefill} generated={generated} decode_tok_s={:.2} total_ms={total} sampling={sampling} effort={effort} kept={kept} slot={slot} class={class} first_token_ms={first_token_ms} decode1_ms={decode1_ms} emit_ms={emit_ms} {paging}{outcome}",
+            "[mirage] {} {} model={} prompt={prompt} cached={cached} queued_ms={queued} prefill_ms={prefill} generated={generated} decode_tok_s={:.2} total_ms={total} sampling={sampling} effort={effort} spliced={} splice_missed={} splice_first_miss={splice_first_miss} evicted={evicted} kept={kept} slot={slot} class={class} first_token_ms={first_token_ms} decode1_ms={decode1_ms} emit_ms={emit_ms} {paging}{outcome}",
             meta.id,
             meta.protocol.name(),
             meta.model,
             generated as f64 * 1000.0 / decode_ms as f64,
+            splice.spliced,
+            splice.missed,
         );
         if let Some(capture) = &config.log_capture {
             capture.lock().expect("log capture").push(line.clone());
@@ -1151,6 +1279,7 @@ impl V4Service {
         if let Some(response) = self.memory_guard(&meta) {
             return response;
         }
+        let prompt_len = prompt.len();
         let job = Job {
             request_id: meta.id.clone(),
             prompt,
@@ -1166,10 +1295,11 @@ impl V4Service {
             Ok(rx) => rx,
             Err(error) => return self.submit_error(&meta, error),
         };
-        if spliced > 0 && self.inner.config.log_requests {
-            eprintln!("[mirage] {} spliced {spliced} generated assistant turn(s)", meta.id);
+        if spliced.spliced > 0 && self.inner.config.log_requests {
+            eprintln!("[mirage] {} spliced {} generated assistant turn(s)", meta.id, spliced.spliced);
         }
         let tap = Arc::new(Tap::default());
+        *tap.splice.lock().expect("tap") = Some(spliced);
         let capture = Arc::new(Mutex::new(TurnCapture::default()));
         let processor = StreamProcessor::new(
             RecordingGenerator::new(generator, capture.clone()),
@@ -1181,7 +1311,15 @@ impl V4Service {
         drop(custom_tools);
         drop(lease);
         drop(heavy);
-        let processed = processor.process(inference_stream(rx, tap.clone()));
+        // Anthropic streams carry progress while a long prefill runs (Claude
+        // Code ignores pings; see ServiceConfig::stream_progress).
+        let progress = self
+            .inner
+            .config
+            .stream_progress
+            .filter(|_| meta.stream && meta.protocol == Protocol::Anthropic);
+        let start_by = progress.map(|period| tokio::time::Instant::now() + period);
+        let processed = processor.process(inference_stream(rx, tap.clone(), prompt_len, start_by));
         let service = self.clone();
 
         if meta.stream {
@@ -1189,12 +1327,32 @@ impl V4Service {
                 let mut abandon = AbandonLog::new(service.clone(), meta.clone(), tap.clone());
                 yield Ok::<Event, Infallible>(initial);
                 let mut processed = pin!(processed);
-                while let Some(item) = processed.next().await {
+                let mut progress_state = ProgressState::default();
+                loop {
+                    let waiting = progress.filter(|_| {
+                        progress_state.started && tap.t_first_token.lock().expect("tap").is_none()
+                    });
+                    let item = match waiting {
+                        Some(period) => match tokio::time::timeout(period, processed.next()).await {
+                            Ok(item) => item,
+                            Err(_) => {
+                                yield Ok(progress_state.event());
+                                continue;
+                            }
+                        },
+                        None => processed.next().await,
+                    };
+                    let Some(item) = item else { break };
                     if let Some(message) = tap.failure() {
                         abandon.disarm();
                         service.log(&meta, &tap, &format!("failed: {message}"));
                         yield Ok(error_event(service.failure_kind(), &message));
                         return;
+                    }
+                    if let (Some(_), Ok(chunk)) = (progress, &item) {
+                        if tap.t_first_token.lock().expect("tap").is_none() {
+                            progress_state.observe(chunk);
+                        }
                     }
                     match item.map_err(|error| error.to_string()).and_then(|chunk| encode_event::<R>(&chunk)) {
                         Ok(event) => {
@@ -1612,6 +1770,8 @@ async fn health(State(service): State<V4Service>) -> Response {
         "stats": engine.stats(),
         "expert_store": engine.backend_stats().as_ref().and_then(expert_stats::healthz),
         "spliced_turns_cached": service.splice_store().len(),
+        "spliced_turn_bytes": service.splice_store().bytes(),
+        "splice_store_budget_bytes": service.splice_store().budget(),
         "mem_available_bytes": mem_available(),
     })))
     .into_response()

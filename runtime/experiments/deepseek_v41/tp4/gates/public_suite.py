@@ -122,8 +122,10 @@ class Endpoint:
                 parts.append("\x1d" + block.get("type", "") + ":" + block.get("name", ""))
             elif kind == "content_block_delta":
                 d = ev["delta"]
-                parts.append(d.get("text", "") + d.get("thinking", "") + d.get("partial_json", ""))
-                stamps.append(time.monotonic())
+                piece = d.get("text", "") + d.get("thinking", "") + d.get("partial_json", "")
+                parts.append(piece)
+                if piece:  # empty deltas are the frontend's prefill progress events (KV1)
+                    stamps.append(time.monotonic())
             elif kind == "message_delta":
                 usage.update(ev.get("usage", {}))
                 stop = ev.get("delta", {}).get("stop_reason", stop)

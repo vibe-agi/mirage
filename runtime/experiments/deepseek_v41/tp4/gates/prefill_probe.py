@@ -41,10 +41,12 @@ def stream(host, port, headers, body, session):
         except ValueError:
             continue
         if ev.get("type") == "content_block_delta":
-            if ttft is None:
-                ttft = time.monotonic() - t0
             d = ev["delta"]
-            text.append(d.get("text", "") + d.get("thinking", ""))
+            piece = d.get("text", "") + d.get("thinking", "")
+            # Empty deltas are the frontend's prefill progress events (KV1).
+            if ttft is None and (piece or d.get("partial_json")):
+                ttft = time.monotonic() - t0
+            text.append(piece)
         elif ev.get("type") in ("message_start", "message_delta"):
             usage.update((ev.get("message") or {}).get("usage", {}) or ev.get("usage", {}))
     c.close()

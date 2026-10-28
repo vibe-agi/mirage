@@ -380,6 +380,8 @@ struct Mirror {
     readers: usize,
     version: u64,
     last_used: u64,
+    /// When the history was last committed (staleness for the bank choice).
+    used_at: Instant,
 }
 impl Mirror {
     fn new(capacity: usize) -> Self {
@@ -393,6 +395,7 @@ impl Mirror {
             readers: 0,
             version: 0,
             last_used: 0,
+            used_at: Instant::now(),
         }
     }
     fn idle(&self) -> bool {
@@ -466,6 +469,95 @@ impl Active {
         }
     }
 }
+/// An idle bank whose history was last committed this long ago is "stale":
+/// losing it is cheaper than losing any live conversation's bank.
+const STALE_AFTER: Duration = Duration::from_secs(3600);
+/// A bank of the request's own owner is reused in place when the reuse is at
+/// least this fraction of the history it discards (the discarded tail is that
+/// conversation's own superseded branch, e.g. a turn re-rendered differently):
+/// reuse >= 1/4 of the tail, i.e. at least 20 % of the bank.
+const OWN_TAIL_PER_REUSE: usize = 4;
+
+/// An idle bank as the bank choice sees it (lengths only).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BankView {
+    index: usize,
+    /// Committed history (0 for an invalid mirror).
+    len: usize,
+    /// Prefix the request can keep (0 below `min_reuse_tokens`).
+    reuse: usize,
+    /// Last committed by the request's own owner (session and agent).
+    own: bool,
+    /// The requesting subagent's parent main history.
+    parent: bool,
+    last_used: u64,
+    stale: bool,
+}
+
+impl BankView {
+    /// History rows lost if the request runs here in place.
+    fn tail(&self) -> usize {
+        self.len - self.reuse.min(self.len)
+    }
+
+    /// The bank holds a real prefix of the request: it reuses at least as many
+    /// rows as it discards (a quarter for the owner's own history), and it is
+    /// not a waiting parent's history.
+    fn reusable(&self) -> bool {
+        self.reuse > 0
+            && !self.parent
+            && if self.own {
+                self.tail() <= self.reuse.saturating_mul(OWN_TAIL_PER_REUSE)
+            } else {
+                self.tail() <= self.reuse
+            }
+    }
+
+    /// Cost class of losing the history: 0 empty, else the bit length of its
+    /// length (each class twice the previous).
+    fn class(&self) -> u32 {
+        usize::BITS - self.len.leading_zeros()
+    }
+}
+
+/// The bank a request runs on, among idle banks (KV0 K1b):
+/// 1. a bank holding a real prefix of the request ([`BankView::reusable`]),
+///    the owner's own banks first (another bank of the group with a longer
+///    prefix is forked into it instead of overwritten), then the longest
+///    reuse, then the most recent;
+/// 2. otherwise the bank whose history is cheapest to lose: not a waiting
+///    parent's, empty, stale (idle >= [`STALE_AFTER`]), then the shortest by
+///    power-of-two class, then the larger incidental reuse, then the least
+///    recently used.
+///
+/// So a side request that shares little with a long conversation's bank (a
+/// title, a summary, a small subagent call of the same session) takes an idle
+/// cheaper bank instead of overwriting it; the next main turn then still finds
+/// its history. Same-group prefix forks still apply to the chosen bank.
+fn choose_bank(banks: &[BankView]) -> Option<usize> {
+    if let Some(bank) = banks
+        .iter()
+        .filter(|b| b.reusable())
+        .max_by_key(|b| (b.own, b.reuse, b.last_used, usize::MAX - b.index))
+    {
+        return Some(bank.index);
+    }
+    banks
+        .iter()
+        .max_by_key(|b| {
+            (
+                !b.parent,
+                b.len == 0,
+                b.stale,
+                u32::MAX - b.class(),
+                b.reuse,
+                u64::MAX - b.last_used,
+                usize::MAX - b.index,
+            )
+        })
+        .map(|b| b.index)
+}
+
 // Captured before launch; reply handling never reclassifies launched work.
 #[derive(Clone, Copy)]
 struct DispatchContext {
@@ -780,43 +872,37 @@ impl Actor {
         {
             return None;
         }
-        self.slots
+        let prompt = &p.submission.job.prompt;
+        let min_reuse = self.engine.min_reuse_tokens.min(prompt.len());
+        let now = Instant::now();
+        let banks: Vec<BankView> = self
+            .slots
             .iter()
             .enumerate()
+            // Busy banks (a writer or fork readers) are never candidates.
             .filter(|(_, s)| s.idle())
-            .max_by_key(|(i, s)| {
-                let own_cache = s.valid && s.owner.as_ref() == Some(&p.owner);
-                let own_prefix = if own_cache {
-                    common_prefix(&s.tokens, &p.submission.job.prompt)
-                } else {
-                    0
-                };
-                // A child's new target should preserve its idle parent's
-                // history when another target exists. Ranking, rather than
-                // filtering, keeps the only usable slot available.
-                let parent_cache = p.owner.agent.is_some()
-                    && s.valid
-                    && !s.tokens.is_empty()
-                    && s.owner
-                        .as_ref()
-                        .is_some_and(|o| o.group == p.owner.group && o.agent.is_none());
-                (
-                    own_cache,
-                    own_prefix,
-                    !parent_cache,
-                    s.tokens.is_empty(),
-                    // Refusal/cancel can retain an older version in one slot
-                    // after its owner committed elsewhere. Choose the best
-                    // matching valid version, then the most recent one.
-                    if own_cache {
-                        s.last_used
-                    } else {
-                        u64::MAX - s.last_used
-                    },
-                    usize::MAX - *i,
-                )
+            .map(|(index, s)| {
+                // An invalid mirror holds nothing usable: it costs nothing.
+                let len = if s.valid { s.tokens.len() } else { 0 };
+                let lcp = if s.valid { common_prefix(&s.tokens, prompt) } else { 0 };
+                BankView {
+                    index,
+                    len,
+                    reuse: if lcp >= min_reuse { lcp.min(prompt.len().saturating_sub(1)) } else { 0 },
+                    own: s.valid && s.owner.as_ref() == Some(&p.owner),
+                    // A child's new target should preserve its idle parent's
+                    // history when another target exists.
+                    parent: p.owner.agent.is_some()
+                        && len > 0
+                        && s.owner
+                            .as_ref()
+                            .is_some_and(|o| o.group == p.owner.group && o.agent.is_none()),
+                    last_used: s.last_used,
+                    stale: len > 0 && now.saturating_duration_since(s.used_at) >= STALE_AFTER,
+                }
             })
-            .map(|(i, _)| i)
+            .collect();
+        choose_bank(&banks)
     }
     fn admit(&mut self) -> Option<CursorCommand> {
         // A cancelling cursor remains live until authoritative retirement.
@@ -860,6 +946,7 @@ impl Actor {
             } else {
                 0
             };
+            let target_len = if target.valid { target.tokens.len() } else { 0 };
             let mut keep = if lcp >= self.engine.min_reuse_tokens.min(job.prompt.len()) {
                 lcp.min(job.prompt.len() - 1)
             } else {
@@ -953,6 +1040,8 @@ impl Actor {
                 cached_tokens: reused,
                 kept: keep,
                 queued_ms: p.submission.submitted.elapsed().as_millis() as u64,
+                // A fork resets the target; otherwise its tail beyond keep goes.
+                evicted: Some(if source.is_some() { target_len } else { target_len - keep.min(target_len) }),
             });
             self.active.insert(
                 id.clone(),
@@ -1557,6 +1646,7 @@ impl Actor {
             .ok_or("slot version exhausted")?;
         self.tick += 1;
         slot.last_used = self.tick;
+        slot.used_at = Instant::now();
         Ok(())
     }
     fn fail(&mut self, message: String) {
