@@ -42,6 +42,7 @@ a verified restore; profiling only on bench containers or announced windows; one
 | S1 | 1/2 Sparks | paged pool: lookahead prefetch of next-layer experts (the TP4 lookahead routers, unverified at world 4), LFU + prefill-LFU defaults, two-layer stream ring for prefill | agent offline + window | 2-Spark decode/TTFT; reduced gate |
 | S2 | 1/2 Sparks | same-host collective over shared memory (CUDA IPC / host shm) instead of TCP for co-located ranks | agent offline + window | collective ms/step; reduced gate |
 | S3 | 1/2 Sparks | speculation on paged ranks (span experts via the Lease-set path) | after S1/S2 | 2-Spark decode |
+| S4 | 1/2 Sparks | stream-ordered co-located collective: no host wait per collective (window 6: the host-blocking calls are the token) | agent offline + window | 2-Spark / 1-Spark decode vs socket; reduced gate |
 | D1 | 4-Spark decode | (last; needs an overnight slot, else deferred) drafter fine-tune pilot on the W2 data (177 cuts + hold-out; trainer on the D4 branch; user-approved scope) → held-out acceptance → ship only if acceptance rises | long GPU windows (training) | replay decode, harness; byte-identical (drafter is outside the output contract) |
 | E1 | 8 Sparks | speculation across pipeline stages (A6) | — | functional only (no hardware) |
 | O1 | ops | small product debts found on the way (source upload every rerun, build-package import closure, …) | — | tests |
@@ -117,3 +118,30 @@ build machine in windows, gates, and decides. Results and decisions are appended
   (the likely real-text ×2.5); eligible fixes: KV prefetch / split-phase loads in `sparse_rows`, multi-tile CTAs in
   the candidate scorer, re-tiled dense scorer with fused selection, WO-A FP32-chain tiling. Needs a window (build,
   matrix, ncu; recorded mode needs an approved serve restart with the dump).
+- **S4 (offline, 2026-10-27; branch `opt/s4-stream-collective`; design, tests, gain model and window plan in
+  tp-world-n.md §6).** `MIRAGE_V41_COLLECTIVE=stream` (launcher `COLLECTIVE=stream`, `--ipc=host`) is built.
+  - *What it does.* It keeps S2's plan, segments, bootstrap and frames, but no call waits on the host. Each round is
+    enqueued on the caller's stream:
+    1. a slot-reuse wait;
+    2. a publish kernel, then an `arrived` stream write;
+    3. GPU front-end waits (`cuStreamBatchMemOp` GEQ) on the co-located peers' words, plus the host leader's word when
+       there are several hosts;
+    4. a consume kernel that checks every part's record and the abort words, then folds with `r4_fold.hpp`'s element
+       functions in rank order;
+    5. a `consumed` write.
+
+    The segments are registered with `DEVICEMAP`, so no CUDA IPC is needed. At M = 2, the leader's monitor thread
+    proxies the TCP hop asynchronously.
+  - *Failures.* Every failure sets the abort word and releases all waits. Released consume kernels trap, so no rank
+    ever writes output for a failed round.
+  - *Option (a)*, all ranks of a host in one process, is estimated at 2–3 weeks. It is a follow-up only if the window
+    shows context switching dominates and MPS is unavailable.
+  - *Tests.* The host tests (four forked processes, emulated streams, five plans) pass with `-Werror` and ASan/UBSan:
+    the bits, back-pressure over 25 ring wraps on two streams, and failures (shape mismatch from each rank, abort,
+    death, stall), with no output ever written. S2 and A3 pass unchanged. The CUDA side compiles with nvcc 13
+    `-Werror` for `sm_121`, and the serve passes `-fsyntax-only`.
+  - *Estimate.* M = 2 should reach ≈ 9–17 tok/s (central ≈ 12, about 2× socket). One host drain per layer stays,
+    because the paged decode is host-routed. The window decides.
+  - *Window.* Step 0 runs `mirage_tp2_stream_collective_gpu_test`: probe, cross-context ping-pong, collective
+    correctness, a socket/shm/stream bench, and kill. It is the go/no-go before the serve's 1-Spark and 2-Spark A/B
+    against socket.
