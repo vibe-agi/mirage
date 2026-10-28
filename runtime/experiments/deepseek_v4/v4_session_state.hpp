@@ -240,12 +240,20 @@ inline std::vector<Region> layout(const std::vector<StateView>& views,
 
 struct Config final {
   std::uint64_t aux_positions{};       // 0: main slot only
-  std::size_t checkpoints{8};          // per main slot; 0: no checkpoints (recompute)
-  std::size_t aux_checkpoints{4};
+  // Per main slot, and per bank in resident mode (every resident bank is an
+  // equal history: KV2); 0: no checkpoints (recompute).
+  std::size_t checkpoints{8};
+  std::size_t aux_checkpoints{4};      // per side slot (legacy parked slots only)
   std::uint64_t interval{8192};        // periodic checkpoint positions (0: none)
   // Shared-prefix checkpoints (the newest ones) kept out of eviction, within
   // the slot's checkpoint limit.
   std::size_t shared_keep{2};
+  // Geometric anchors (KV2): for each distance d, eviction also keeps the
+  // newest checkpoint at or below (incoming position - d), so a rollback d
+  // positions behind the head replays at most about the next distance. Empty:
+  // spread eviction only. Positions and kinds only (never rank 0's hints), so
+  // every rank evicts alike.
+  std::vector<std::uint64_t> anchors{};
   // Classification of another model's state buffers (empty: layout()). It sets
   // role, ratio, layer, row_bytes, checkpoint_bytes and aux_bytes of every
   // view; SessionStates assigns checkpoint_at / aux_at in region order.
@@ -257,6 +265,16 @@ struct Config final {
   // checkpoint list (aux_checkpoints).
   std::size_t side_slots{1};
 };
+
+// Checkpoint buffers a resident store of `banks` banks allocates: every bank
+// holds config.checkpoints (aux_checkpoints is the legacy side-slot count).
+// The native admission (deepseek_v41 serve/resident_session.hpp) and the Rule H
+// "checkpoints" term (deepseek_v41_budget.py) use this same count.
+inline std::size_t resident_checkpoint_buffers(std::size_t banks, const Config& config) {
+  ensure(banks == 0 || config.checkpoints <= std::numeric_limits<std::size_t>::max() / banks,
+         "V4 resident checkpoint count overflow");
+  return banks * config.checkpoints;
+}
 
 // Logical slots multiplexed on one session: 0 = main (the Plan's capacity),
 // 1..side_slots = side slots (capacity aux_positions each). Every mutating
@@ -449,7 +467,9 @@ class SessionStates final {
 
   // Rollback hint (rank 0 only): keep a checkpoint of `kind` when the history
   // of `slot` reaches `position`. A new turn hint replaces a pending one; a
-  // position hinted twice keeps the stronger kind; at most 8 stay pending.
+  // position hinted twice keeps the stronger kind; at most 8 stay pending (an
+  // overflow drops the highest non-turn hint: the earliest boundaries, e.g. the
+  // end of the system prompt, are the ones other conversations share).
   void hint(std::size_t slot, std::uint64_t position, CheckpointKind kind) {
     auto& pending = at(slot).hints;
     if (kind == CheckpointKind::turn)
@@ -465,7 +485,12 @@ class SessionStates final {
                                       return item.position < value;
                                     }),
                    Hint{position, kind});
-    if (pending.size() > 8) pending.erase(pending.begin());
+    if (pending.size() > 8) {
+      auto victim = pending.end();
+      for (auto item = pending.begin(); item != pending.end(); ++item)
+        if (item->kind != CheckpointKind::turn) victim = item;
+      pending.erase(victim != pending.end() ? victim : pending.begin());
+    }
   }
   [[nodiscard]] std::vector<std::uint64_t> hints(std::size_t slot) const {
     std::vector<std::uint64_t> positions;
@@ -512,7 +537,7 @@ class SessionStates final {
            "V4 checkpoint differs");
     std::erase_if(state.hints, [&](const Hint& item) { return item.position <= position; });
     if (has(active_, position)) return;
-    if (state.checkpoints.size() == state.limit) evict(state);
+    if (state.checkpoints.size() == state.limit) evict(state, position);
     Checkpoint checkpoint{position, take(), ++sequence_, kind};
     try {
       ops_.fence();
@@ -662,7 +687,7 @@ class SessionStates final {
     const auto held = static_cast<std::size_t>(
         std::count_if(open_.begin(), open_.end(), [](const Open& item) { return item.buffer != nullptr; }));
     ensure(held < state.limit, "V4 open checkpoints exceed the slot's limit");
-    if (state.checkpoints.size() + held >= state.limit) evict(state);
+    if (state.checkpoints.size() + held >= state.limit) evict(state, position);
     open_.push_back({position, take(), kind});
   }
   void capture(std::uint64_t position, std::span<const std::size_t> regions) {
@@ -797,13 +822,15 @@ class SessionStates final {
       }
     }
   }
-  // Keep the two newest and the newest `shared_keep` shared-prefix
-  // checkpoints (the boundaries a new conversation restores); among the rest
-  // drop the one closest to its predecessor (checkpoints stay spread, bounding
-  // the replay after a deep rollback). When everything is protected, only the
-  // newest stays protected. A resident store with only one candidate must
-  // replace it so an admitted one-checkpoint limit can continue capturing.
-  void evict(Slot& state) {
+  // Keep the two newest, the newest `shared_keep` shared-prefix checkpoints
+  // (the boundaries a new conversation restores) and, per Config::anchors
+  // distance d, the newest checkpoint at or below head - d (`head`: the
+  // position about to be checkpointed); among the rest drop the one closest
+  // to its predecessor (checkpoints stay spread, bounding the replay after a
+  // deep rollback). When that protects everything, the anchors are released
+  // first, then all but the newest. A resident store with only one candidate
+  // must replace it so an admitted one-checkpoint limit can continue capturing.
+  void evict(Slot& state, std::uint64_t head) {
     auto& list = state.checkpoints;
     const auto newest_of = [&](auto keep, std::size_t count) {
       std::vector<std::uint64_t> sequences;
@@ -819,6 +846,14 @@ class SessionStates final {
         [](const Checkpoint& item) { return item.kind == CheckpointKind::shared_prefix; },
         config_.shared_keep);
     protect.insert(protect.end(), shared.begin(), shared.end());
+    auto anchored = protect;
+    for (const auto distance : config_.anchors) {
+      if (distance >= head) continue;
+      const Checkpoint* anchor = nullptr;  // list ascends by position
+      for (const auto& item : list)
+        if (item.position <= head - distance) anchor = &item;
+      if (anchor) anchored.push_back(anchor->sequence);
+    }
     const auto pick = [&](const std::vector<std::uint64_t>& keep) {
       std::size_t victim = list.size();
       std::uint64_t gap = none;
@@ -832,7 +867,8 @@ class SessionStates final {
       }
       return victim;
     };
-    auto victim = pick(protect);
+    auto victim = pick(anchored);
+    if (victim == list.size()) victim = pick(protect);
     if (victim == list.size())
       victim = pick(newest_of([](const Checkpoint&) { return true; }, 1));
     if (victim == list.size() && resident_ && list.size() == 1) victim = 0;
@@ -915,9 +951,9 @@ class SessionStates final {
       auto& state = slots_[slot];
       state.capacity = capacity;
       state.generation = snap.generation;
-      state.limit = !config_.checkpoints ? 0 : slot ? config_.aux_checkpoints : config_.checkpoints;
-      buffers = checked_add(buffers, state.limit);
+      state.limit = config_.checkpoints;
     }
+    buffers = resident_checkpoint_buffers(slots_.size(), config_);
     ensure(checkpoint_bytes_ && buffers <= std::numeric_limits<std::size_t>::max() / checkpoint_bytes_,
            "V4 resident checkpoint allocation overflow");
     for (auto& state : slots_) state.checkpoints.reserve(state.limit);

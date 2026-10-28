@@ -18,7 +18,8 @@ allocate them at activation (H2):
   Expert Arena.
 * resident states: opt-in full persistent histories on one lane, shared
   derived scratch, two padded node workspaces and a 16 MiB native metadata
-  reserve; bank payload and physical alignment are separate loader terms.
+  reserve; bank payload and physical alignment are separate loader terms;
+  ``RESIDENT_CHECKPOINTS`` ring+tail checkpoints per state (KV2).
   Native exact admission rejects layouts that exceed the supplied ceiling.
 """
 
@@ -47,6 +48,12 @@ SIDE_SLOTS = 3
 SIDE_POSITIONS = 131_072
 MAIN_CHECKPOINTS = 8
 SIDE_CHECKPOINTS = 4
+# KV2 (docs/plans/2026-10-28-kv-cache.md): checkpoints per resident bank, every
+# bank alike (the banks are equal histories; 8 + 4 + 4 was a leftover of the
+# main/side-slot design). The serve's default when MIRAGE_SESSION_CHECKPOINTS is
+# unset (serve/resident_session.hpp resident_checkpoints_default; a test ties
+# the two); the native admission requires banks x checkpoints <= this term.
+RESIDENT_CHECKPOINTS = 10
 MAX_SIDE_SLOTS = 16
 # V8 PrefillConfig / WorkspaceModel defaults (runtime/experiments/deepseek_v41/
 # serve/prefill_plan.hpp); V8's check_workspace fails closed against this term.
@@ -404,12 +411,12 @@ def deepseek_v41_memory_budget(
         ),
         budget_term(
             "checkpoints",
-            (MAIN_CHECKPOINTS + SIDE_CHECKPOINTS *
-             (resident_states - 1 if resident_states else side_slots)) * _checkpoint_bytes(plan),
+            (RESIDENT_CHECKPOINTS * resident_states if resident_states else
+             MAIN_CHECKPOINTS + SIDE_CHECKPOINTS * side_slots) * _checkpoint_bytes(plan),
             source="plan",
             loader_ledger=False,
-            note=(f"{MAIN_CHECKPOINTS} main + {SIDE_CHECKPOINTS} x {resident_states - 1} "
-                  "other resident states: checkpoints of (40 window rings + compressor tails)"
+            note=(f"{RESIDENT_CHECKPOINTS} per resident state x {resident_states} (KV2: every bank "
+                  "alike): checkpoints of (40 window rings + compressor tails)"
                   if resident_states else
                   f"{MAIN_CHECKPOINTS} main + {SIDE_CHECKPOINTS} x {side_slots} side "
                   "checkpoints of (40 window rings + compressor tails)"),

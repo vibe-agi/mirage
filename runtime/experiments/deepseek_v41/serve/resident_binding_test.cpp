@@ -205,14 +205,20 @@ void canonical_environment_counts() {
 void admission() {
   Layout layout;
   st::Config config; config.side_slots=0; config.aux_positions=0;
-  for(std::size_t count=1;count<=8;++count) {
-    const auto expected=(8+4*(count-1))*5267456ULL;
-    check(serve::admit_resident_checkpoints(layout.views,4096,count,config,expected)==expected);
-    rejects([&]{serve::admit_resident_checkpoints(layout.views,4096,count,config,expected-1);});
+  // KV2: every bank holds config.checkpoints; aux_checkpoints (side slots) is not counted.
+  for(const std::size_t per_bank:{std::size_t{8},serve::resident_checkpoints_default}) {
+    config.checkpoints=per_bank; config.aux_checkpoints=4;
+    for(std::size_t count=1;count<=8;++count) {
+      const auto expected=count*per_bank*5267456ULL;
+      check(serve::admit_resident_checkpoints(layout.views,4096,count,config,expected)==expected);
+      rejects([&]{serve::admit_resident_checkpoints(layout.views,4096,count,config,expected-1);});
+    }
   }
+  config.checkpoints=8;
   for(auto count:{0U,9U}) rejects([&]{serve::admit_resident_checkpoints(layout.views,4096,count,config,UINT64_MAX);});
-  config.aux_checkpoints=SIZE_MAX;
+  config.checkpoints=SIZE_MAX;
   rejects([&]{serve::admit_resident_checkpoints(layout.views,4096,4,config,UINT64_MAX);});
+  config.checkpoints=8;
   char directory[]="/tmp/mirage-resident-binding-XXXXXX";
   check(mkdtemp(directory)!=nullptr);
   const auto manifest=std::filesystem::path(directory)/"activation.json";

@@ -75,8 +75,10 @@ class SlotModel {
     reset();
     return 0;
   }
-  // Rollback hints. Before a request's prompt suffix runs, the engine names
-  // history lengths inside it that later requests are likely to roll back to:
+  // Rollback hints. After truncate()/fork_from() and before the replay of the
+  // kept prefix and the prompt suffix run (K1c), the engine names history
+  // lengths at or above the restored length that later requests are likely to
+  // roll back to:
   // the frontend's shared-prefix boundaries (GenerateCommand::rollback_points)
   // and the length just before the final prompt token (`turn`). A target that
   // snapshots state may keep one where a run passes the position (the V4

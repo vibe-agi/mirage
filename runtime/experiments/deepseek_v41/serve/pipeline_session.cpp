@@ -22,8 +22,9 @@ deepseek_v4_state::DeviceOps state_ops() {
   ops.fence=[]{cu(cuCtxSynchronize());}; return ops;
 }
 deepseek_v4_state::Config state_config() {
-  deepseek_v4_state::Config c; c.side_slots=0;c.aux_positions=0;c.checkpoints=8;c.aux_checkpoints=4;
-  c.layout=deepseek_v41_state::layout_v41;return c;
+  // Every resident bank holds resident_checkpoints_default checkpoints (KV2).
+  deepseek_v4_state::Config c; c.side_slots=0;c.aux_positions=0;c.checkpoints=resident_checkpoints_default;
+  c.aux_checkpoints=0;c.anchors=checkpoint_anchors();c.layout=deepseek_v41_state::layout_v41;return c;
 }
 PipelineRankResources validated(PipelineRankResources r) {
   r.admitted.verify_unchanged();validate_stage_spec(r.spec);

@@ -86,9 +86,9 @@ def test_m5_pins_three_banks_three_span_sets_and_the_drafter_reserve(plans):  # 
         assert profile["totals"]["dspark_reserve_bytes"] == TP4_DSPARK_RESERVE_BYTES
         assert profile["resident_states"] == 3
         # 3 banks: the bank term is 3/4 of the four-bank term up to alignment slack;
-        # checkpoints 8 + 4 x 2 instead of 8 + 4 x 3.
+        # checkpoints: 10 per bank (KV2), 3 x 10 x 5,267,456 B.
         checkpoint = {t["name"]: t["bytes"] for t in profile["memory_budget"]["terms"]}["checkpoints"]
-        assert checkpoint % 16 == 0 and terms["runtime_state_bank"] > 10 * 10**9
+        assert checkpoint == 30 * 5_267_456 and terms["runtime_state_bank"] > 10 * 10**9
         assert validate_tp4_rank_profile(profile) == profile
     group = derive_tp4_group_profiles(_inputs(plans))
     assert all(p["totals"]["headroom_bytes"] > 0 for p in group["ranks"])
