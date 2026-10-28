@@ -117,3 +117,14 @@ build machine in windows, gates, and decides. Results and decisions are appended
   (the likely real-text ×2.5); eligible fixes: KV prefetch / split-phase loads in `sparse_rows`, multi-tile CTAs in
   the candidate scorer, re-tiled dense scorer with fused selection, WO-A FP32-chain tiling. Needs a window (build,
   matrix, ncu; recorded mode needs an approved serve restart with the dump).
+- **Window 7 (2026-10-27/28, 4 Sparks, patched production weights; data docs/reports/data/2026-10-27-w7/).** P1a
+  lever 1 (bulk RDMA ring for > 1 MiB gathers): 28–29 GB/s vs NCCL 17 (1.7×, probe digests equal); cold TTFT
+  btool-17 3.06 → 2.78 s, btool-19 11.04 → 9.78, edit-00 15.02 → 13.34, 16.8K 6.38 → 5.64, 55.5K 20.33 → 17.93
+  (−9..−12 %); 44-replay TTFT median 11.21 → 10.48 s, p90 15.52 → 13.70; decode +0.8 % (3 runs); full private gate
+  PASS → **KEEP, DEPLOYED 2026-10-28** (serve 08bee508, MIRAGE_V41_PREFILL_RDMA_GATHER=1; snapshot rel-p1a-20261028;
+  rollback rel-abfbb67-20261027). Post-deploy: harness 67.35 all guards, 16.8K 5.63 s, 55.5K 17.90 s, needle TTFT
+  5.93 s. Lever 2 (sub-chunk overlap; startup bug fixed d435b90): ≤ 1.5 % over J → **discard**. P1b bench/ncu:
+  WO-A FP32 chains 5.56 vs 2.22 ms floor in every layer (one CTA/SM, 62 KB smem; ≈ 134 ms per 4K chunk) → **next
+  kernel change**; ratio-2 compressor same kind (6.7 vs 1.39); sparse_rows at 49K L2-bound with spread lists (second);
+  candidate scorer L2-bandwidth bound; fp8 GEMM tiles tensor pipe 26 %. Selection spread explains real-text cost only
+  at ≥ 32K positions; at replay sizes the extra cost is Experts and routing.
