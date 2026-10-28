@@ -19,11 +19,16 @@
 //    after a failure; a stale segment of an earlier run is replaced;
 //  - host plans: derivation from links, contiguity, encoding;
 //  - MIRAGE_V41_COLLECTIVE=shm parsing.
+// Needs >= 512 MiB of /dev/shm (four 64 MiB segments per group; Docker's
+// default --shm-size is 64 MiB).
 // `--bench [iterations]`: per-call latency of all-reduce FP32 and all-gather
 // at decode sizes (4 KB .. 256 KB per rank), socket (TCP) vs shm M = 1 vs shm
 // M = 2, host memory only (no GPU copies, host fold).
 #include "socket_collective.hpp"
 
+#if defined(__SANITIZE_ADDRESS__)
+#include <sanitizer/lsan_interface.h>
+#endif
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
@@ -188,6 +193,9 @@ Outcome run_group(const Topology& topology, const Body& body, bool finish = true
       ::close(fds[1]);
       std::cout.flush();
       std::cerr.flush();
+#if defined(__SANITIZE_ADDRESS__)
+      __lsan_do_leak_check();  // _exit skips LeakSanitizer: check the rank's lifetimes here
+#endif
       ::_exit(0);
     }
     ::close(fds[1]);

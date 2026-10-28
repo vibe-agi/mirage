@@ -140,7 +140,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   # 0,1,2,3 / 0,1|2,3 / uneven / three hosts): R4 bit-equal to the r4_fold
   # reference, exact gathers and broadcasts, fail-closed shape disagreement,
   # abort and rank death, segment hygiene, host plans. `--bench [N]`: per-call
-  # latency, socket vs shm (not part of ctest).
+  # latency, socket vs shm (not part of ctest). Needs >= 512 MiB of /dev/shm
+  # (four 64 MiB segments per group; Docker's default --shm-size is 64 MiB).
   add_executable(mirage_tp2_shm_collective_test tests/shm_collective_test.cpp)
   target_link_libraries(mirage_tp2_shm_collective_test PRIVATE mirage_tp2_serving)
   target_compile_options(mirage_tp2_shm_collective_test PRIVATE -Wall -Wextra -Wpedantic -Werror -UNDEBUG)

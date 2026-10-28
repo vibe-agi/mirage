@@ -40,8 +40,8 @@
 // host's parts, the remote leaders exchange them with rank 0 over the data
 // links (one frame each way per round: the host's parts to rank 0, the other
 // hosts' parts back), and the leader publishes the assembled table to its
-// host. Rank 0 sends the host plan in its
-// hello. Construction then creates this rank's segment (2 x world x 8 MiB,
+// host. Rank 0 sends the host plan in its hello. Construction then creates
+// this rank's segment (2 x world x 8 MiB,
 // instead of the pinned host staging) and registers it with Memory (pinned
 // for the copies when the platform admits it; plain mapped memory otherwise:
 // the same bytes either way). Every shared wait has a timeout slice and
