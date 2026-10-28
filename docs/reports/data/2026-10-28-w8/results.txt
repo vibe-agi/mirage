@@ -12,3 +12,8 @@ Fault check (docker kill r3 during decode, stream): M=2 others exited 0.7-2.3 s 
 Stats per call: see stats/summary.txt (M=2 socket total 1.54-1.62 ms/call; stream device wait 1.03-1.07 ms/round, hop 0.69-0.73 ms/round on the proxies r0,r2;
   M=1 socket total 1.98-2.20 ms/call; stream device wait 0.97-1.06 ms/round; enqueue 14-17 us/call).
 Production restored: rel-p1a-20261028 (serve 08bee508, PREFILL_RDMA_GATHER=1 on all ranks), healthz ok, harness w8-restored 67.1 tok/s all guards.
+Caveats: M=2 is a nominal pass inside run-to-run noise (socket runs differ 1.6 %; per case stream -5 %..+8 %); one more stream run (ABBA) before any default change.
+  Same socket config was 5.64 in window 6 (binary 1c422d59) vs 5.16/5.245 today (c13f2d74), same hit rate and stalls: unexplained ~8 % drop, not attributable within this window.
+  Serve stream ranks run with lazy module loading (no CUDA_MODULE_LOADING in the rank env): a kernel first launched behind a cross-process wait blocks the host until peers
+  arrive (the ping-pong hang); gates passed, but EAGER (measure its Rule H cost) or a preload audit is a precondition for making stream the default.
+  Window-6 shm arm left six 64 MiB /dev/shm/mirage-tp-* segments on 33bb (4) and bc70 (2) despite clean exits (S2 bug); left in place.
