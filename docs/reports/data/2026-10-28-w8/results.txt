@@ -1,0 +1,19 @@
+Window 8 (2026-10-28 UTC 08:56-12:47): S4 stream-ordered collective; serve c13f2d74 (opt/round 49934cd, tree 347bb155), official 1017 weights.
+Public suite median decode tok/s (13/13 byte-identical in every arm; health PASS):
+  M=2 (q2c, bc70 r0,r1 | 33bb r2,r3, 2 banks): socket w8a 5.16, socket w8a2 5.245, stream w8s 5.30  (+1.9 % vs socket mean; code 4.99 vs 5.22/5.25)
+  M=1 (q1, bc70 r0..r3, 1 bank):              socket w8q1a 2.74, stream w8q1s 3.415 (+24.6 %; every case +22..26 %)
+  (w8q1a's gate printed FAIL only because the operator ssh dropped after the suite finished; compare run by hand: 13 equal, 0 differ)
+Step 0 (GPU test, rank-like container: --ipc=host --gpus all, seccomp.json, user 1000): probe GO (DEVICEMAP register 0, memop wait released by host write);
+  ping-pong memop busy 0: 14 us/round trip; memop busy 50: 273 us (173 us overhead = 2 context switches); spin kernel: 4.3 ms (timeslice);
+  first ping-pong runs hung in every kernel arm: lazy module loading (first launch syncs the context behind the closed gate); CUDA_MODULE_LOADING=EAGER or a warm-up launch fixes it.
+  collective m1/m2 all ok after the test's pageable-upload race fix. Bench (us per 16 KB call, decode loop busy 0 / busy 100):
+  m1 socket 641/1001, shm 623/1014, stream 317/732; m2 socket 676/1006, shm 522/963, stream 554/1007. kill: ranks 0..2 fail in 1.7-2.7 s.
+Fault check (docker kill r3 during decode, stream): M=2 others exited 0.7-2.3 s after (FinishedAt), M=1 0.6-1.9 s; no new /dev/shm/mirage-tp-*.
+Stats per call: see stats/summary.txt (M=2 socket total 1.54-1.62 ms/call; stream device wait 1.03-1.07 ms/round, hop 0.69-0.73 ms/round on the proxies r0,r2;
+  M=1 socket total 1.98-2.20 ms/call; stream device wait 0.97-1.06 ms/round; enqueue 14-17 us/call).
+Production restored: rel-p1a-20261028 (serve 08bee508, PREFILL_RDMA_GATHER=1 on all ranks), healthz ok, harness w8-restored 67.1 tok/s all guards.
+Caveats: M=2 is a nominal pass inside run-to-run noise (socket runs differ 1.6 %; per case stream -5 %..+8 %); one more stream run (ABBA) before any default change.
+  Same socket config was 5.64 in window 6 (binary 1c422d59) vs 5.16/5.245 today (c13f2d74), same hit rate and stalls: unexplained ~8 % drop, not attributable within this window.
+  Serve stream ranks run with lazy module loading (no CUDA_MODULE_LOADING in the rank env): a kernel first launched behind a cross-process wait blocks the host until peers
+  arrive (the ping-pong hang); gates passed, but EAGER (measure its Rule H cost) or a preload audit is a precondition for making stream the default.
+  Window-6 shm arm left six 64 MiB /dev/shm/mirage-tp-* segments on 33bb (4) and bc70 (2) despite clean exits (S2 bug); left in place.

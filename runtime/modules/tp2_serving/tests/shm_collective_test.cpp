@@ -189,7 +189,7 @@ Outcome run_group(const Topology& topology, const Body& body, bool finish = true
         error = caught.what();
         if (error.empty()) error = "(empty error)";
       }
-      if (!error.empty()) static_cast<void>(::write(fds[1], error.data(), error.size()));
+      if (!error.empty() && ::write(fds[1], error.data(), error.size()) < 0) error.clear();  // best effort
       ::close(fds[1]);
       std::cout.flush();
       std::cerr.flush();
@@ -548,11 +548,12 @@ void identity_and_plan_refusals() {
       const auto path = segment_path(group, 1);
       const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
       if (fd >= 0) {
-        static_cast<void>(::ftruncate(fd, 12345));
-        static_cast<void>(::write(fd, "stale", 5));
+        // warn_unused_result ignores a void cast under _FORTIFY_SOURCE (gcc 13, Release): test the results.
+        const bool planted = ::ftruncate(fd, 12345) == 0 && ::write(fd, "stale", 5) == 5;
         ::close(fd);
+        return planted;
       }
-      return fd >= 0;
+      return false;
     };
     // run_group's identities follow its serial counter: a no-op group first
     // (connect and close without a call), then plant under serial + 1.

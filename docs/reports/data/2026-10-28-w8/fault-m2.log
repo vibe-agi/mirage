@@ -1,0 +1,30 @@
+deltas before kill: 34
+killed r3 at 10:12:26.116390253
+r0 exited after 15.04 s
+r1 exited after 22.23 s
+r2 exited after 28.51 s
+/mirage-q2c-20261027-r0 exit=133 oom=false finished=2026-10-28T10:12:27.657385197Z
+V4.1 TP4 rank 0 stream collective host plan 0,1|2,3
+V4.1 TP2 rank 0 fail-stop: TP2 bootstrap receive failed; exiting with status 4 within 3000 ms
+terminate called after throwing an instance of 'mirage::model_runtime_candidate::ModelRuntimeError'
+  what():  Resident Plugin launch failed: node=layer.1.engram, operation=layer.1.engram, kernel=deepseek_v41.engram_streamed.tp4_local.v1
+/mirage-q2c-20261027-r1 exit=133 oom=false finished=2026-10-28T10:12:28.147270974Z
+V4.1 TP2 rank 1 fail-stop: TP stream collective: rank 0 failed its call; exiting with status 4 within 3000 ms
+terminate called after throwing an instance of 'mirage::model_runtime_candidate::ModelRuntimeError'
+  what():  execution completion event failed
+/mirage-q2c-20261027-r2 exit=133 oom=false finished=2026-10-28T10:12:26.561178163Z
+V4.1 TP2 rank 2 fail-stop: TP stream collective: rank 3 ended (its process exited); exiting with status 4 within 3000 ms
+terminate called after throwing an instance of 'mirage::model_runtime_candidate::ModelRuntimeError'
+  what():  execution completion event failed
+/mirage-q2c-20261027-r3 exit=137 oom=false finished=2026-10-28T10:12:25.82105708Z
+bc70 shm:  (beyond baseline)
+33bb shm:  (beyond baseline)
+102
+lta":{"type":"thinking_delta","thinking":" but"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":" user"}}
+
+event: error
+data: {"type":"error","error":{"type":"overloaded_error","message":"cursor backend EOF during operation"}}
+

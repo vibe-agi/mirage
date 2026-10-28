@@ -1,0 +1,22 @@
+device: NVIDIA GB10, driver 13000
+  INTEGRATED                                     1
+  CAN_MAP_HOST_MEMORY                            1
+  CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM        1
+  CAN_USE_STREAM_MEM_OPS_V1                      0
+  CAN_USE_64_BIT_STREAM_MEM_OPS                  1
+  CAN_USE_STREAM_WAIT_VALUE_NOR                  1
+  CAN_FLUSH_REMOTE_WRITES                        0
+  HOST_NATIVE_ATOMIC_SUPPORTED                   1
+  PAGEABLE_MEMORY_ACCESS                         1
+  PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES   1
+  COMPUTE_PREEMPTION_SUPPORTED                   1
+  HANDLE_TYPE_POSIX_FILE_DESCRIPTOR_SUPPORTED    1
+  MPS_ENABLED                                    0
+  cudaDevAttrIpcEventSupport                     1
+  cudaIpcGetMemHandle on cudaMalloc memory: no error (informational: S4 does not use CUDA IPC)
+  cuMemHostRegister(PORTABLE|DEVICEMAP) of a 64 MiB /dev/shm MAP_SHARED mapping: 0 (page size 4096)
+  device pointer equals the host address
+  memop wait on the mapping held (yes), released by a host write, its write seen by the host after 3.6 us
+  stream device: memop
+ok   probe: shm mapping registers for the device and a memory-op wait on it is released by a host write 
+stream collective GPU test: passed

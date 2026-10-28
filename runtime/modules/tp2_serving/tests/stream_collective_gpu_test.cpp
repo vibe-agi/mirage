@@ -256,6 +256,14 @@ void pingpong(std::uint32_t rounds) {
             cu(cuStreamWaitValue32(stream, reinterpret_cast<CUdeviceptr>(word), value, CU_STREAM_WAIT_VALUE_GEQ), "wait");
           }
         };
+        // Load both kernels before anything waits: under lazy module loading
+        // (the CUDA 13 default) a kernel's first launch synchronizes the
+        // context, and behind the closed gate below that never returns
+        // (window 8: every kernel arm hung until the 180 s timeout; with
+        // CUDA_MODULE_LOADING=EAGER they completed).
+        mirage_s4_busy(stream, 0);
+        if (!mirage_s4_spin_wait(stream, ping + 40, 0)) throw std::runtime_error("spin wait warm-up");
+        cu(cuStreamSynchronize(stream), "warm-up");
         // Batches of at most 250 rounds, each enqueued by both sides behind a
         // gate word (a bounded queue never fills before the gate opens), then
         // started together; only the gate-to-sync time is counted.
@@ -371,6 +379,9 @@ T* device_copy(const std::vector<T>& host) {
   void* device = nullptr;
   rt(cudaMalloc(&device, host.size() * sizeof(T) + 16), "cudaMalloc");
   rt(cudaMemcpy(device, host.data(), host.size() * sizeof(T), cudaMemcpyHostToDevice), "upload");
+  // A pageable cudaMemcpy may return before its DMA lands, and the collective's
+  // copies run on a non-blocking stream that does not order behind it.
+  rt(cudaDeviceSynchronize(), "upload sync");
   return static_cast<T*>(device);
 }
 template <class T>
@@ -423,7 +434,12 @@ void correctness(Mode mode, bool m2) {
       auto* buffer = device_copy(rank == root ? bytes : std::vector<std::byte>(bytes.size()));
       expect(c.broadcast_bytes(buffer, buffer, bytes.size(), root, stream), "broadcast");
       cu(cuStreamSynchronize(stream), "sync");
-      expect(host_copy(buffer, bytes.size()) == bytes, "broadcast bytes differ");
+      const auto got = host_copy(buffer, bytes.size());
+      std::size_t first = 0, differing = 0;
+      for (std::size_t i = bytes.size(); i-- > 0;)
+        if (got[i] != bytes[i]) first = i, ++differing;
+      expect(differing == 0, "broadcast from root " + std::to_string(root) + " differs on rank " + std::to_string(rank) +
+                                 ": " + std::to_string(differing) + " bytes, first at " + std::to_string(first) + "; ");
       rt(cudaFree(buffer), "free");
     }
   });
