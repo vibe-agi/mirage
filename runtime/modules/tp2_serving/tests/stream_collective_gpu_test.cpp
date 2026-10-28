@@ -249,9 +249,6 @@ void pingpong(std::uint32_t rounds) {
         auto* ready = words + 32;
         CUstream stream{};
         cu(cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING), "stream");
-        // Both sides enqueue everything first, then start together.
-        auto* gate = ping + 48;
-        cu(cuStreamWaitValue32(stream, reinterpret_cast<CUdeviceptr>(gate), 1, CU_STREAM_WAIT_VALUE_GEQ), "gate");
         const auto wait = [&](std::uint32_t* word, std::uint32_t value) {
           if (spin) {
             if (!mirage_s4_spin_wait(stream, word, value)) throw std::runtime_error("spin wait launch");
@@ -259,24 +256,34 @@ void pingpong(std::uint32_t rounds) {
             cu(cuStreamWaitValue32(stream, reinterpret_cast<CUdeviceptr>(word), value, CU_STREAM_WAIT_VALUE_GEQ), "wait");
           }
         };
-        for (std::uint32_t k = 1; k <= rounds; ++k) {
-          if (side == 0) {
-            if (busy_us) mirage_s4_busy(stream, busy_us);
-            cu(cuStreamWriteValue32(stream, reinterpret_cast<CUdeviceptr>(ping), k, 0), "ping");
-            wait(pong, k);
-          } else {
-            wait(ping, k);
-            if (busy_us) mirage_s4_busy(stream, busy_us);
-            cu(cuStreamWriteValue32(stream, reinterpret_cast<CUdeviceptr>(pong), k, 0), "pong");
+        // Batches of at most 250 rounds, each enqueued by both sides behind a
+        // gate word (a bounded queue never fills before the gate opens), then
+        // started together; only the gate-to-sync time is counted.
+        auto* gate = ping + 48;
+        double micros = 0;
+        for (std::uint32_t first = 1, batch = 1; first <= rounds; first += 250, ++batch) {
+          const auto last = std::min(rounds, first + 249);
+          cu(cuStreamWaitValue32(stream, reinterpret_cast<CUdeviceptr>(gate), batch, CU_STREAM_WAIT_VALUE_GEQ), "gate");
+          for (std::uint32_t k = first; k <= last; ++k) {
+            if (side == 0) {
+              if (busy_us) mirage_s4_busy(stream, busy_us);
+              cu(cuStreamWriteValue32(stream, reinterpret_cast<CUdeviceptr>(ping), k, 0), "ping");
+              wait(pong, k);
+            } else {
+              wait(ping, k);
+              if (busy_us) mirage_s4_busy(stream, busy_us);
+              cu(cuStreamWriteValue32(stream, reinterpret_cast<CUdeviceptr>(pong), k, 0), "pong");
+            }
           }
+          std::atomic_ref<std::uint32_t>(ready[side]).store(batch, std::memory_order_release);
+          while (std::atomic_ref<std::uint32_t>(ready[1 - side]).load(std::memory_order_acquire) < batch)
+            std::this_thread::yield();
+          const auto start = std::chrono::steady_clock::now();
+          if (side == 0) std::atomic_ref<std::uint32_t>(words[48]).store(batch, std::memory_order_release);
+          cu(cuStreamSynchronize(stream), "sync");
+          micros += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
         }
-        std::atomic_ref<std::uint32_t>(ready[side]).store(1);
-        while (std::atomic_ref<std::uint32_t>(ready[1 - side]).load() == 0) std::this_thread::yield();
-        const auto start = std::chrono::steady_clock::now();
-        if (side == 0) std::atomic_ref<std::uint32_t>(words[48]).store(1, std::memory_order_release);
-        cu(cuStreamSynchronize(stream), "sync");
-        if (side == 0)
-          *result = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+        if (side == 0) *result = micros;
         cu(cuMemHostUnregister(words), "unregister");
       });
       const double per = *result / rounds;
