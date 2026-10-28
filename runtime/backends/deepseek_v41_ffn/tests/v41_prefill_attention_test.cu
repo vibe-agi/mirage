@@ -43,6 +43,11 @@
 //        [--tp4-indexer-split [--span-p0=..] [--span-w=..]]  (TP4 span Indexer, 4 emulated ranks vs one GPU)
 //        [--tp4-qkv-split [--span-p0=..] [--span-w=..]]  (A1d: q_a / kv column split, 4 emulated ranks, on vs off)
 //        [--tp4-wo-b-gather [--span-p0=..] [--span-w=..]]  (A1e: WO-B gather at <= 8 rows, 4 emulated ranks, on vs off)
+//        [--bench-attention [--attn-layers=20,21,24] [--attn-p0=4096,16384,49152] [--attn-rows=4096]
+//         [--attn-rank=0] [--attn-lists=uniform,local,drift:K,stale,recorded:DIR] [--attn-reps=5]
+//         [--attn-seed=1] [--attn-warm-l2] [--attn-no-census] [--peak-bf16=125] [--peak-fp8=250]
+//         [--peak-fp32=31] [--dram=236]]  (P1b: one TP4 rank's prefill attention of one layer, realistic
+//         Indexer selections, per-stage times / launches / FLOP-byte model; see the p1b plan)
 #include "mirage/backends/deepseek_v41_ffn/decode_gemvx_v41.h"
 #include "mirage/backends/deepseek_v41_ffn/decode_twins_v41.h"
 #include "mirage/backends/deepseek_v41_ffn/plugin.hpp"
@@ -71,6 +76,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -78,6 +84,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <memory>
@@ -4582,6 +4590,849 @@ void bench_prefill(const MirageV41Prefill* k, const std::vector<int>& ranks, con
   }
 }
 
+// ------------------------------------------------- P1b attention bench
+// --bench-attention (docs/plans/2026-10-27-p1b-attention-bench.md): one TP4
+// rank's prefill attention of ONE layer over a span of R rows at p0, with the
+// Indexer selections set by the bench instead of left to random data:
+//   * reuse layers (no Indexer: 3..7, 9..13, 15..19, 21..23, 25..27, ...) read
+//     `lists`; the bench writes every row's list before each call;
+//   * layers 24 / 28 / 32 / 36 score inside layer 20's candidate blocks; the
+//     bench writes every row's blocks before each call (the call reads the rows
+//     this rank owns);
+//   * index sources compute the lists of the rows this rank owns; the rows of
+//     the other three owners arrive by the lists all-gather, which the bench
+//     emulates byte for byte from its own lists (the S5 hook contract), so the
+//     sparse attention gathers a real list on EVERY row. (The older
+//     --bench-prefill passes a no-op gather: three quarters of its rows take
+//     stale score bytes as lists, mostly out of range, so the sparse kernel
+//     loads zero rows there: its MMA work is measured, ~3/4 of its KV gather
+//     is not.)
+// Selection modes (--attn-lists, comma list = matrix):
+//   uniform   each row: 512 distinct compressed rows of [0, c) (2,047 random
+//             blocks + the newest of ceil(c / 8)), independent per row: the
+//             spread case (no reuse between neighbouring rows);
+//   local     the newest 512 rows / 2,048 blocks (maximal reuse, L2-friendly);
+//   drift:K   row 0 uniform, every next row replaces K entries of the previous
+//             row's set (K = 0: one shared spread set; K = 512: uniform lists;
+//             candidate blocks replace K of their 2,047, so not uniform there);
+//   stale     the --bench-prefill lists behaviour: the rank's own rows uniform,
+//             the other owners' rows out of range (what its no-op gather leaves:
+//             the sparse kernel loads nothing there), no-op gather; candidate
+//             blocks as uniform;
+//   recorded:DIR  the serve's MIRAGE_V41_INDEXER_DUMP files (prefill_bindings.cpp
+//             IndexerDump): lists of the layer's list source (20 for 21..23,
+//             24 for 24..27, ...), layer 20's candidate rows of this rank; p0
+//             and R come from the files (--attn-p0 filters).
+// Per case: plain stream time (median; marks off, PDL intact), the marked
+// per-stage times (mark_stage events: PDL boundaries serialize there), the
+// launches of each stage (one CUDA-graph capture of the call: node names and
+// grids), a FLOP / byte model per stage with the achieved rates and the floor
+// against the peaks (--peak-bf16 / --peak-fp8 / --peak-fp32 TFLOPS, --dram
+// GB/s), the selection's statistics, and a check of the lists the call left.
+// Deterministic: fixed weight / state seeds, host-side mt19937_64 selections.
+// The KV / index caches are random, which leaves the selection the only
+// text-dependent input of the kernels' traffic.
+namespace p1b {
+
+constexpr int kWorld = 4;
+constexpr int kTopK = 512, kBlocks = 2048, kBlockSize = 8;
+
+struct Peaks {
+  double bf16 = 125.0, fp8 = 250.0, fp32 = 31.0, dram = 236.0;  // TFLOPS, TFLOPS, TFLOPS, GB/s
+};
+Peaks peaks;
+
+int owner_block() {  // prefill_indexer_v41.cu owner_block(4)
+  const char* text = std::getenv("MIRAGE_V41_PREFILL_INDEXER_BLOCK");
+  if (text == nullptr || *text == '\0') return 1024;
+  const int block = std::atoi(text);
+  if (block != 512 && block != 1024 && block != 2048)
+    throw std::runtime_error("MIRAGE_V41_PREFILL_INDEXER_BLOCK must be 512, 1024 or 2048");
+  return block;
+}
+int owner_of(long long p, int block) { return static_cast<int>((p / block) % kWorld); }
+int visible(long long p, int ratio) { return static_cast<int>((p + 1) / ratio); }
+
+struct Mode {
+  std::string text, name, dir;
+  int drift{};
+};
+Mode parse_mode(const std::string& text) {
+  Mode m;
+  m.text = text;
+  if (text == "uniform" || text == "local" || text == "stale") {
+    m.name = text;
+  } else if (text.rfind("drift:", 0) == 0) {
+    m.name = "drift";
+    m.drift = std::stoi(text.substr(6));
+    if (m.drift < 0 || m.drift > kTopK) throw std::runtime_error("drift:K needs 0 <= K <= 512");
+  } else if (text.rfind("recorded:", 0) == 0) {
+    m.name = "recorded";
+    m.dir = text.substr(9);
+  } else {
+    throw std::runtime_error("unknown --attn-lists mode " + text);
+  }
+  return m;
+}
+
+// ------------------------------------------------------------ selections
+struct Selection {
+  std::vector<int> lists;       // [rows][512], -1 padded
+  std::vector<int> candidates;  // [rows][2048], -1 padded (empty: the layer reads none)
+  std::string source;
+};
+
+// Draws `k` distinct values of [lo, hi) not marked in `seen` (k <= hi - lo - marked).
+void draw(std::mt19937_64& rng, int lo, int hi, int k, std::vector<unsigned char>& seen, std::vector<int>& out) {
+  std::uniform_int_distribution<int> pick(lo, hi - 1);
+  while (k > 0) {
+    const int v = pick(rng);
+    if (seen[static_cast<std::size_t>(v)] != 0) continue;
+    seen[static_cast<std::size_t>(v)] = 1;
+    out.push_back(v);
+    --k;
+  }
+}
+// One row's set of `k` of [0, n) (all of it when n <= k) under the mode; `kept`
+// carries the previous row's set (drift), values < n stay valid as n grows.
+void row_set(const Mode& m, std::mt19937_64& rng, int n, int k, std::vector<int>& kept,
+             std::vector<unsigned char>& seen, std::vector<int>& out) {
+  out.clear();
+  if (n <= k) {
+    for (int v = 0; v < n; ++v) out.push_back(v);
+    kept = out;
+    return;
+  }
+  if (m.name == "local") {
+    for (int v = n - k; v < n; ++v) out.push_back(v);
+    kept = out;
+    return;
+  }
+  if (seen.size() < static_cast<std::size_t>(n)) seen.resize(static_cast<std::size_t>(n), 0);
+  std::fill(seen.begin(), seen.begin() + n, 0);
+  if (m.name == "drift" && kept.size() == static_cast<std::size_t>(k)) {
+    // Keep k - K random members of the previous set, draw K new ones.
+    std::vector<int> base = kept;
+    std::shuffle(base.begin(), base.end(), rng);
+    base.resize(static_cast<std::size_t>(k - m.drift));
+    for (int v : base) seen[static_cast<std::size_t>(v)] = 1;
+    out = base;
+    draw(rng, 0, n, m.drift, seen, out);
+  } else {
+    draw(rng, 0, n, k, seen, out);
+  }
+  std::sort(out.begin(), out.end());
+  kept = out;
+}
+
+Selection synthetic(const Mode& m, int layer, int p0, int rows, std::uint64_t seed) {
+  const Kind kind = kind_of(layer);
+  Selection s;
+  s.source = m.text;
+  std::mt19937_64 rng(seed * 0x9e3779b97f4a7c15ULL + static_cast<std::uint64_t>(layer) * 131 +
+                      static_cast<std::uint64_t>(p0));
+  const auto r = static_cast<std::size_t>(rows);
+  s.lists.assign(r * kTopK, -1);
+  if (kind.ratio == 0) return s;  // window layers read no lists
+  std::vector<int> kept, row;
+  std::vector<unsigned char> seen;
+  for (int i = 0; i < rows; ++i) {
+    row_set(m, rng, visible(static_cast<long long>(p0) + i, kind.ratio), kTopK, kept, seen, row);
+    std::copy(row.begin(), row.end(), s.lists.begin() + static_cast<std::ptrdiff_t>(static_cast<std::size_t>(i) * kTopK));
+  }
+  if (kind.uses_candidates) {
+    s.candidates.assign(r * kBlocks, -1);
+    kept.clear();
+    for (int i = 0; i < rows; ++i) {
+      const int c = visible(static_cast<long long>(p0) + i, kind.ratio);
+      const int nb = (c + kBlockSize - 1) / kBlockSize;
+      if (nb <= kBlocks) {
+        row.clear();
+        for (int b = 0; b < nb; ++b) row.push_back(b);
+        kept.clear();
+      } else {
+        // The newest block is pinned (candidate_blocks' +inf key); 2,047 others of [0, nb - 1).
+        row_set(m, rng, nb - 1, kBlocks - 1, kept, seen, row);
+        row.push_back(nb - 1);
+      }
+      std::copy(row.begin(), row.end(),
+                s.candidates.begin() + static_cast<std::ptrdiff_t>(static_cast<std::size_t>(i) * kBlocks));
+    }
+  }
+  return s;
+}
+
+// ------------------------------------------------------- recorded selections
+struct DumpFile {
+  std::string path;
+  std::uint32_t world{}, rank{}, layer{}, rows{}, owner_block{}, has_candidates{};
+  std::uint64_t position{};
+};
+bool read_header(const std::string& path, DumpFile& d) {
+  std::ifstream in(path, std::ios::binary);
+  char magic[8]{};
+  std::uint32_t head[4]{}, tail[2]{};
+  in.read(magic, 8);
+  in.read(reinterpret_cast<char*>(head), sizeof(head));
+  in.read(reinterpret_cast<char*>(&d.position), sizeof(d.position));
+  in.read(reinterpret_cast<char*>(tail), sizeof(tail));
+  if (!in || std::memcmp(magic, "MV41IDX1", 8) != 0) return false;
+  d.path = path;
+  d.world = head[0];
+  d.rank = head[1];
+  d.layer = head[2];
+  d.rows = head[3];
+  d.owner_block = tail[0];
+  d.has_candidates = tail[1];
+  return true;
+}
+constexpr std::size_t kDumpHeader = 40;
+std::vector<DumpFile> list_dumps(const std::string& dir) {
+  std::vector<DumpFile> out;
+  for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+    const std::string name = entry.path().filename().string();
+    if (name.rfind("indexer_r", 0) != 0 || entry.path().extension() != ".bin") continue;
+    DumpFile d;
+    if (read_header(entry.path().string(), d)) out.push_back(d);
+  }
+  std::sort(out.begin(), out.end(), [](const DumpFile& a, const DumpFile& b) {
+    return std::tie(a.layer, a.position, a.rank) < std::tie(b.layer, b.position, b.rank);
+  });
+  return out;
+}
+std::vector<int> read_ints(const DumpFile& d, std::size_t offset_ints, std::size_t count) {
+  std::vector<int> v(count);
+  std::ifstream in(d.path, std::ios::binary);
+  in.seekg(static_cast<std::streamoff>(kDumpHeader + offset_ints * 4));
+  in.read(reinterpret_cast<char*>(v.data()), static_cast<std::streamsize>(count * 4));
+  if (!in) throw std::runtime_error("short Indexer dump " + d.path);
+  return v;
+}
+// The index source whose lists `layer` reads (itself at index sources).
+int list_source(int layer) {
+  int source = -1;
+  for (int s : {2, 8, 14, 20, 24, 28, 32, 36})
+    if (s <= layer) source = s;
+  return source;
+}
+// The recorded cases of `layer`: (p0, rows) of every dumped span of its list source.
+std::vector<std::pair<int, int>> recorded_cases(const Mode& m, int layer) {
+  std::vector<std::pair<int, int>> cases;
+  for (const DumpFile& d : list_dumps(m.dir))
+    if (static_cast<int>(d.layer) == list_source(layer)) {
+      const std::pair<int, int> c{static_cast<int>(d.position), static_cast<int>(d.rows)};
+      if (std::find(cases.begin(), cases.end(), c) == cases.end()) cases.push_back(c);
+    }
+  return cases;
+}
+Selection recorded(const Mode& m, int layer, int rank, int p0, int rows) {
+  const Kind kind = kind_of(layer);
+  Selection s;
+  const std::vector<DumpFile> files = list_dumps(m.dir);
+  auto find = [&](int l, int r) -> const DumpFile* {
+    for (const DumpFile& d : files)
+      if (static_cast<int>(d.layer) == l && static_cast<int>(d.position) == p0 && static_cast<int>(d.rows) == rows &&
+          (r < 0 || static_cast<int>(d.rank) == r))
+        return &d;
+    return nullptr;
+  };
+  const DumpFile* lists = find(list_source(layer), -1);
+  if (lists == nullptr) throw std::runtime_error("no dump of layer " + std::to_string(list_source(layer)) + " at p0 " +
+                                                 std::to_string(p0) + " rows " + std::to_string(rows));
+  if (lists->world != kWorld || static_cast<int>(lists->owner_block) != owner_block())
+    throw std::runtime_error("dump world / owner block differ from the bench's: " + lists->path);
+  s.lists = read_ints(*lists, 0, static_cast<std::size_t>(rows) * kTopK);
+  s.source = "recorded " + lists->path;
+  if (kind.uses_candidates) {
+    const DumpFile* cand = find(20, rank);
+    if (cand == nullptr || cand->has_candidates == 0)
+      throw std::runtime_error("no layer-20 dump of rank " + std::to_string(rank) + " at p0 " + std::to_string(p0));
+    s.candidates = read_ints(*cand, static_cast<std::size_t>(rows) * kTopK, static_cast<std::size_t>(rows) * kBlocks);
+    // Rows other owners scored hold whatever the serve's buffer held: write
+    // every block (a valid set) there; the call never reads them.
+    const int block = owner_block();
+    for (int i = 0; i < rows; ++i)
+      if (owner_of(static_cast<long long>(p0) + i, block) != rank) {
+        const int c = visible(static_cast<long long>(p0) + i, kind.ratio);
+        const int nb = (c + kBlockSize - 1) / kBlockSize, first = std::max(0, nb - kBlocks);
+        int* row = s.candidates.data() + static_cast<std::size_t>(i) * kBlocks;
+        for (int j = 0; j < kBlocks; ++j) row[j] = first + j < nb ? first + j : -1;  // the newest <= 2,048 blocks
+      }
+    s.source += " + " + cand->path;
+  }
+  return s;
+}
+
+// ---------------------------------------------------------- selection stats
+struct SelectionStats {
+  double entries = 0, union_rows = 0, adjacent_overlap = 0;  // lists
+  double blocks = 0, union_blocks = 0, adjacent_block_overlap = 0;
+};
+double overlap(const int* a, const int* b, int width) {
+  int na = 0, nb = 0, both = 0;
+  for (int i = 0; i < width && a[i] >= 0; ++i) ++na;
+  for (int i = 0; i < width && b[i] >= 0; ++i) ++nb;
+  for (int i = 0, j = 0; i < na && j < nb;) {  // ascending lists
+    if (a[i] == b[j]) ++both, ++i, ++j;
+    else if (a[i] < b[j]) ++i;
+    else ++j;
+  }
+  const int any = na + nb - both;
+  return any == 0 ? 1.0 : static_cast<double>(both) / any;
+}
+SelectionStats stats(const Selection& s, int rows) {
+  SelectionStats st;
+  std::vector<unsigned char> seen;
+  auto one = [&](const std::vector<int>& v, int width, double& entries, double& uni, double& adj) {
+    std::size_t distinct = 0;
+    for (int i = 0; i < rows; ++i) {
+      const int* row = v.data() + static_cast<std::size_t>(i) * width;
+      for (int j = 0; j < width && row[j] >= 0; ++j) {
+        entries += 1;
+        const auto x = static_cast<std::size_t>(row[j]);
+        if (x >= seen.size()) seen.resize(x + 1, 0);
+        if (seen[x] == 0) seen[x] = 1, ++distinct;
+      }
+      if (i + 1 < rows) adj += overlap(row, row + width, width);
+    }
+    entries /= rows;
+    uni = static_cast<double>(distinct);
+    adj /= std::max(1, rows - 1);
+    std::fill(seen.begin(), seen.end(), 0);
+  };
+  one(s.lists, kTopK, st.entries, st.union_rows, st.adjacent_overlap);
+  if (!s.candidates.empty()) one(s.candidates, kBlocks, st.blocks, st.union_blocks, st.adjacent_block_overlap);
+  return st;
+}
+
+// ------------------------------------------------------ lists all-gather hook
+// Emulates the S5 lists all-gather of one rank: the first gather of a call
+// whose part size is the lists' (the WO-B partial gathers differ in size and
+// stay no-ops) receives the other owners' rows from `packed`, rank-major as
+// gather_lists packs them.
+struct GatherEmu {
+  bool armed{};
+  int rank{};
+  std::size_t part{};
+  std::array<std::size_t, kWorld> bytes{};
+  const unsigned char* packed{};
+  int consumed{};
+};
+bool emu_all_gather(void* opaque, void* data, std::size_t part_bytes, cudaStream_t stream) {
+  auto* g = static_cast<GatherEmu*>(opaque);
+  if (g == nullptr || !g->armed || part_bytes != g->part) return true;
+  g->armed = false;
+  ++g->consumed;
+  for (int o = 0; o < kWorld; ++o)
+    if (o != g->rank && g->bytes[o] != 0 &&
+        cudaMemcpyAsync(static_cast<unsigned char*>(data) + o * part_bytes, g->packed + o * g->part, g->bytes[o],
+                        cudaMemcpyDeviceToDevice, stream) != cudaSuccess)
+      return false;
+  return true;
+}
+bool emu_all_reduce(void*, void*, std::size_t, int, cudaStream_t) { return true; }
+
+// ------------------------------------------------------------- stage model
+struct Work {
+  double flop = 0, bytes = 0;
+  const char* unit = "";  // peak class: bf16 / fp8 / fp32 / mem
+};
+struct CaseShape {
+  int layer{}, rows{}, owned{}, ratio{};
+  Kind kind{};
+  double sum_c_owned = 0;  // sum over owned rows of c (dense score columns)
+  double max_c = 0;
+  double sum_blocks_owned = 0;  // sum over owned rows of the candidate block count
+  double sum_l = 0;             // sum over rows of the sparse list length (window + compressed)
+  bool selects = false;         // the Indexer selects (else the prefix path)
+};
+Work model(const std::string& stage, const CaseShape& c) {
+  const double M = c.rows, O = c.owned;
+  Work w;
+  auto fp8 = [&](double n, double k, double rows) {
+    w.flop = 2 * rows * n * k;
+    w.bytes = n * k + rows * k + rows * n * 2;
+    w.unit = "fp8";
+  };
+  if (stage == "window_kv.gemm") fp8(512, 5120, M);
+  else if (stage == "q.q_a") fp8(1280, 5120, M);
+  else if (stage == "q.q_b") fp8(8192, 1280, M);
+  else if (stage == "indexer_q.gemm") fp8(4096, 1280, O);
+  // WO-A: gemvx_fp8, the cuBLAS gemvx FP32 FMA chains (CUDA cores) on the BF16 fold of E4M3 W.
+  else if (stage == "wo_a") w = {2 * M * 2048 * 4096, 2048.0 * 4096 + M * 8192 + M * 4096, "fp32"};
+  else if (stage == "wo_b") fp8(5120, 2048, M);
+  else if (stage == "indexer_q.weights") w = {2 * O * 32 * 5120, O * 10240 + 32 * 5120 * 2, "fp32"};
+  else if (stage == "compressor") {
+    if (c.ratio == 2) w = {2 * 2 * M * 512 * 5120, 2 * 512 * 5120 * 4 + M * 10240 + 2 * M * 2048, "fp32"};
+    else w = {2 * M * 512 * 5120 + 2 * M * 128 * 512, 512 * 5120 * 2 + M * 10240 + M * 1280, "fp32"};
+  } else if (stage == "indexer_scores" && c.selects) {
+    if (c.kind.uses_candidates) {
+      w.flop = c.sum_blocks_owned * kBlockSize * 32 * 128 * 2;
+      w.bytes = c.sum_blocks_owned * kBlockSize * 256 + O * kBlocks * kBlockSize * 2;  // key gathers (no reuse) + scores
+    } else {
+      w.flop = c.sum_c_owned * 32 * 128 * 2;
+      w.bytes = (O / 8) * c.max_c * 256 + O * c.max_c * 2;  // keys once per 8-query CTA + the score tile
+    }
+    w.unit = "bf16";
+  } else if (stage == "indexer_topk" && c.selects) {
+    // Score reads: the fused one-CTA select (<= 16,384 elements) reads once,
+    // the multi-pass select three times (hist_hi, hist_lo, collect).
+    const double dense_passes = c.max_c > 16384 ? 3 : 1;
+    if (c.kind.uses_candidates) w.bytes = O * kBlocks * kBlockSize * 2 + O * kBlocks * 4;
+    else if (c.kind.candidate_source) w.bytes = O * c.max_c * 2 * (1 + dense_passes) + O * kBlocks * 4;
+    else w.bytes = O * c.max_c * 2 * dense_passes;
+    w.unit = "mem";
+  } else if (stage == "sparse") {
+    w.flop = c.sum_l * 16 * 512 * 2 * 2;            // QK and PV, 16 heads x 512
+    w.bytes = c.sum_l * 1024 + M * 16 * 512 * 2 * 2;  // gathered KV rows + q / o
+    w.unit = "bf16";
+  } else if (stage == "mhc.mix" || stage == "ffn.mix") {
+    w = {2 * M * 24 * 20480, M * 40960, "fp32"};
+  } else if (stage == "hc_pre_norm" || stage == "ffn.hc_pre_norm") {
+    w = {0, M * 40960 + M * 10240, "mem"};
+  } else if (stage == "hc_post") {
+    w = {0, M * 40960 * 2 + M * 10240, "mem"};
+  } else if (stage == "act_quant_x") {
+    w = {0, M * 10240 + M * 5280, "mem"};
+  } else if (stage == "wo_o_quant") {
+    w = {0, M * 16384 * 2 + M * 8192, "mem"};
+  } else if (stage == "wo_reduce") {
+    w = {0, M * 5120 * 2 * (kWorld + 1), "mem"};
+  }
+  return w;
+}
+double peak_of(const char* unit) {
+  const std::string u = unit;
+  return u == "bf16" ? peaks.bf16 : u == "fp8" ? peaks.fp8 : u == "fp32" ? peaks.fp32 : 0.0;
+}
+
+// ----------------------------------------------------------- launch census
+// One capture of the call: per stage (mark_stage order) the kernel nodes'
+// names and grids. Nodes are attributed by creation order (the graph's node
+// list order), the stage of a node is the next mark after it.
+struct CaptureMarks {
+  std::vector<std::pair<std::string, std::size_t>> marks;  // stage, nodes so far
+  static void mark(void* user, const char* stage, cudaStream_t stream) {
+    auto* self = static_cast<CaptureMarks*>(user);
+    cudaStreamCaptureStatus status{};
+    cudaGraph_t graph{};
+    std::size_t nodes = 0;
+    if (cudaStreamGetCaptureInfo(stream, &status, nullptr, &graph) == cudaSuccess && graph != nullptr)
+      cudaGraphGetNodes(graph, nullptr, &nodes);
+    self->marks.emplace_back(stage, nodes);
+  }
+};
+struct NodeInfo {
+  std::string name;
+  unsigned gx{}, gy{}, gz{}, block{}, smem{};
+};
+NodeInfo node_info(cudaGraphNode_t node) {
+  NodeInfo n;
+  cudaGraphNodeType type{};
+  CK(cudaGraphNodeGetType(node, &type));
+  if (type == cudaGraphNodeTypeMemcpy) return {"memcpy"};
+  if (type == cudaGraphNodeTypeMemset) return {"memset"};
+  if (type != cudaGraphNodeTypeKernel) return {"other"};
+  CUDA_KERNEL_NODE_PARAMS p{};
+  if (cuGraphKernelNodeGetParams(reinterpret_cast<CUgraphNode>(node), &p) != CUDA_SUCCESS) return {"kernel"};
+  const char* name = nullptr;
+  if (p.func != nullptr) cuFuncGetName(&name, p.func);
+  if (name == nullptr && p.kern != nullptr) cuKernelGetName(&name, p.kern);
+  n.name = name != nullptr ? name : "kernel";
+  // Shorten mangled names to the identifier between "_Z<len>" and the arguments.
+  if (n.name.rfind("_Z", 0) == 0) {
+    std::size_t at = 2;
+    if (n.name[at] == 'N') {  // nested name: keep the last component
+      std::string last;
+      std::size_t i = at + 1;
+      while (i < n.name.size() && std::isdigit(static_cast<unsigned char>(n.name[i]))) {
+        std::size_t len = 0;
+        while (i < n.name.size() && std::isdigit(static_cast<unsigned char>(n.name[i])))
+          len = len * 10 + static_cast<std::size_t>(n.name[i++] - '0');
+        last = n.name.substr(i, len);
+        i += len;
+      }
+      if (!last.empty()) n.name = last;
+    } else {
+      std::size_t len = 0;
+      while (at < n.name.size() && std::isdigit(static_cast<unsigned char>(n.name[at])))
+        len = len * 10 + static_cast<std::size_t>(n.name[at++] - '0');
+      if (len > 0) n.name = n.name.substr(at, len);
+    }
+  }
+  n.gx = p.gridDimX;
+  n.gy = p.gridDimY;
+  n.gz = p.gridDimZ;
+  n.block = p.blockDimX * p.blockDimY * p.blockDimZ;
+  n.smem = p.sharedMemBytes;
+  return n;
+}
+
+// ------------------------------------------------------------- the bench
+struct Options {
+  std::vector<int> layers{20, 21, 24};
+  std::vector<int> positions{4096, 16384, 49152};
+  bool positions_given = false;
+  int rows = 4096, rank = 0, reps = 5;
+  std::uint64_t seed = 1;
+  std::vector<std::string> modes{"uniform"};
+  bool flush_l2 = true, census = true;
+};
+
+// The lists the call left: rows other owners scored (and every row of a reuse
+// layer) equal the injection; the rows this rank scored hold a valid top-512
+// (ascending, distinct, < c, min(512, c) entries; inside the row's candidate
+// blocks at 24 / 28 / 32 / 36). Returns the failures.
+int check_lists(const std::vector<int>& got, const Selection& s, const CaseShape& c, int p0, int rank, int block,
+                bool scored) {
+  int bad = 0;
+  for (int i = 0; i < c.rows; ++i) {
+    const int* g = got.data() + static_cast<std::size_t>(i) * kTopK;
+    const int* want = s.lists.data() + static_cast<std::size_t>(i) * kTopK;
+    const long long p = static_cast<long long>(p0) + i;
+    if (!scored || owner_of(p, block) != rank) {
+      if (!std::equal(g, g + kTopK, want)) ++bad;
+      continue;
+    }
+    const int cv = visible(p, c.ratio), n = std::min(kTopK, cv);
+    bool ok = true;
+    for (int j = 0; j < kTopK && ok; ++j) {
+      if (j < n) ok = g[j] >= 0 && g[j] < cv && (j == 0 || g[j] > g[j - 1]);
+      else ok = g[j] == -1;
+    }
+    if (ok && c.kind.uses_candidates) {
+      const int* blocks = s.candidates.data() + static_cast<std::size_t>(i) * kBlocks;
+      for (int j = 0; j < n && ok; ++j)
+        ok = std::binary_search(blocks, std::find(blocks, blocks + kBlocks, -1), g[j] / kBlockSize);
+    }
+    if (!ok) ++bad;
+  }
+  return bad;
+}
+
+void run(const MirageV41Prefill* k, const Options& opt) {
+  const int block = owner_block();
+  const MirageV41IndexerOps& ops = test_ops();
+  static const MirageV41IndexerWorldOps world_ops{mirage_v41_indexer_scores_world,
+                                                  mirage_v41_indexer_scores_candidates_world};
+  std::vector<Mode> modes;
+  for (const std::string& t : opt.modes) modes.push_back(parse_mode(t));
+  cudaStream_t s;
+  CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+  cudaEvent_t a, b;
+  CK(cudaEventCreate(&a));
+  CK(cudaEventCreate(&b));
+  Buffer flush(opt.flush_l2 ? 96ULL << 20 : 0);
+  StageEvents events;
+  auto median = [](std::vector<double> v) {
+    std::sort(v.begin(), v.end());
+    return v.empty() ? 0.0 : v[v.size() / 2];
+  };
+  std::printf("bench-attention: rank %d of TP4, owner block %d, peaks bf16 %.0f / fp8 %.0f / fp32 %.0f TFLOPS, "
+              "DRAM %.0f GB/s, L2 %s before each call, %d reps\n",
+              opt.rank, block, peaks.bf16, peaks.fp8, peaks.fp32, peaks.dram, opt.flush_l2 ? "flushed" : "warm",
+              opt.reps);
+  for (const int layer : opt.layers) {
+    const Kind kind = kind_of(layer);
+    // The cases of every mode (recorded modes bring their own p0 / rows).
+    std::vector<std::tuple<std::size_t, int, int>> cases;  // mode, p0, rows
+    for (std::size_t mi = 0; mi < modes.size(); ++mi) {
+      if (modes[mi].name == "recorded") {
+        for (auto [p0, rows] : recorded_cases(modes[mi], layer))
+          if (!opt.positions_given ||
+              std::find(opt.positions.begin(), opt.positions.end(), p0) != opt.positions.end())
+            cases.emplace_back(mi, p0, rows);
+      } else {
+        for (int p0 : opt.positions) cases.emplace_back(mi, p0, opt.rows);
+      }
+    }
+    if (cases.empty()) {
+      std::printf("bench-attention layer %d: no cases\n", layer);
+      continue;
+    }
+    int max_rows = 0, max_position = 0;
+    for (const auto& one : cases)
+      max_rows = std::max(max_rows, std::get<2>(one)), max_position = std::max(max_position, std::get<1>(one) + std::get<2>(one));
+    LayerWeights weights = make_weights(layer, 99 + static_cast<std::uint64_t>(layer));
+    Buffer rope = make_rope_table(max_position + 18);
+    ChainState st;
+    st.init({layer}, kind.ratio == 0 ? 0 : (max_position + 16) / kind.ratio + 8, 3);
+    const std::size_t workspace_bytes = mirage_v41_prefill_attention_workspace(layer, max_rows);
+    const auto r = static_cast<std::size_t>(max_rows);
+    RankRows rows_buf;
+    rows_buf.hc = Buffer(r * 40960);
+    rows_buf.pre = Buffer(r * 16);
+    rows_buf.ffn_input = Buffer(r * 10240);
+    rows_buf.ffn_post = Buffer(r * 16);
+    rows_buf.ffn_comb = Buffer(r * 64);
+    rows_buf.lists = Buffer(r * kTopK * 4);
+    rows_buf.cand = Buffer(r * kBlocks * 4);
+    rows_buf.workspace = Buffer(workspace_bytes);
+    Buffer hc0(r * 40960), pre0(r * 16), lists0(r * kTopK * 4), cand0(r * kBlocks * 4);
+    Buffer packed(static_cast<std::size_t>(kWorld) * r * kTopK * 4);
+    // The state a call overwrites (window ring; ratio-2 tails), restored before each call.
+    Buffer ring0(128 * 512 * 2), kv_tail0(st.kv_tail.bytes), score_tail0(st.score_tail.bytes);
+    CK(cudaMemcpy(ring0.p, st.rings.at(layer).p, ring0.bytes, cudaMemcpyDeviceToDevice));
+    if (st.kv_tail.bytes != 0) {
+      CK(cudaMemcpy(kv_tail0.p, st.kv_tail.p, st.kv_tail.bytes, cudaMemcpyDeviceToDevice));
+      CK(cudaMemcpy(score_tail0.p, st.score_tail.p, st.score_tail.bytes, cudaMemcpyDeviceToDevice));
+    }
+    rand_bf16(hc0.p, hc0.bytes / 2, 5, -1.0F, 1.0F);
+    rand_f32(pre0.p, pre0.bytes / 4, 6, 0.1F, 0.9F);
+    CK(cudaDeviceSynchronize());
+    for (const auto& one : cases) {
+      const Mode& mode = modes[std::get<0>(one)];
+      const int p0 = std::get<1>(one), rows = std::get<2>(one);
+      const bool stale = mode.name == "stale";
+      // stale: uniform candidate blocks (24 / 28 / 32 / 36 still score 2,048
+      // blocks), but no lists written and a no-op gather, as --bench-prefill.
+      Selection sel = mode.name == "recorded" ? recorded(mode, layer, opt.rank, p0, rows)
+                                              : synthetic(stale ? parse_mode("uniform") : mode, layer, p0, rows, opt.seed);
+      // Shape of the case.
+      CaseShape c;
+      c.layer = layer;
+      c.rows = rows;
+      c.ratio = kind.ratio;
+      c.kind = kind;
+      c.selects = kind.index_source && kind.ratio != 0 && (static_cast<long long>(p0) + rows) / kind.ratio > kTopK;
+      for (int i = 0; i < rows; ++i) {
+        const long long p = static_cast<long long>(p0) + i;
+        const int cv = kind.ratio == 0 ? 0 : visible(p, kind.ratio);
+        c.sum_l += (p == 0 ? 1 : 128) + std::min(kTopK, cv);
+        c.max_c = std::max<double>(c.max_c, cv);
+        if (owner_of(p, block) == opt.rank) {
+          ++c.owned;
+          c.sum_c_owned += cv;
+          c.sum_blocks_owned += std::min(kBlocks, (cv + kBlockSize - 1) / kBlockSize);
+        }
+      }
+      if (!kind.index_source) c.owned = 0;
+      // Upload the selection and the emulated gather's packed parts.
+      GatherEmu emu;
+      emu.rank = opt.rank;
+      if (!sel.candidates.empty())
+        CK(cudaMemcpy(cand0.p, sel.candidates.data(), sel.candidates.size() * 4, cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(lists0.p, sel.lists.data(), sel.lists.size() * 4, cudaMemcpyHostToDevice));
+      // stale: the other owners' rows hold out-of-range entries (0x3c3c3c3c, as the
+      // stale score bytes the no-op gather leaves: build_lists maps them past n).
+      std::vector<std::pair<int, int>> foreign;  // [begin, end) runs of the other owners' rows
+      for (int i = 0; i < rows;) {
+        int e = i;
+        while (e < rows && (owner_of(static_cast<long long>(p0) + e, block) == opt.rank) ==
+                               (owner_of(static_cast<long long>(p0) + i, block) == opt.rank))
+          ++e;
+        if (owner_of(static_cast<long long>(p0) + i, block) != opt.rank) foreign.emplace_back(i, e);
+        i = e;
+      }
+      if (!stale) {
+        std::array<std::vector<int>, kWorld> parts;
+        for (int i = 0; i < rows; ++i) {
+          const int o = owner_of(static_cast<long long>(p0) + i, block);
+          parts[o].insert(parts[o].end(), sel.lists.begin() + static_cast<std::ptrdiff_t>(i) * kTopK,
+                          sel.lists.begin() + static_cast<std::ptrdiff_t>(i + 1) * kTopK);
+        }
+        std::size_t most = 0;
+        for (auto& part : parts) most = std::max(most, part.size() * 4);
+        emu.part = most;
+        for (int o = 0; o < kWorld; ++o) {
+          emu.bytes[o] = parts[o].size() * 4;
+          if (!parts[o].empty())
+            CK(cudaMemcpy(packed.as<unsigned char>() + o * most, parts[o].data(), emu.bytes[o], cudaMemcpyHostToDevice));
+        }
+        emu.packed = packed.as<unsigned char>();
+      }
+      MirageV41PrefillAttentionV1 args = attention_args(weights, 0, st, rope.as<float>(), rows_buf, 0, p0, rows,
+                                                        rows_buf.workspace.p, workspace_bytes);
+      args.world = kWorld;
+      args.rank = opt.rank;
+      args.attention_profile = mirage::backends::deepseek_v41_ffn::V41AttentionProfile::flash_1017_v1;
+      args.indexer = &ops;
+      args.indexer_world = &world_ops;
+      args.all_reduce = emu_all_reduce;
+      args.all_gather = emu_all_gather;
+      args.collective = stale ? nullptr : &emu;
+      const bool gathers = !stale && c.selects;
+      // Every call starts from the same bytes: rows' hc / pre and the selection.
+      auto prepare = [&] {
+        CK(cudaMemcpyAsync(rows_buf.hc.p, hc0.p, static_cast<std::size_t>(rows) * 40960, cudaMemcpyDeviceToDevice, s));
+        CK(cudaMemcpyAsync(rows_buf.pre.p, pre0.p, static_cast<std::size_t>(rows) * 16, cudaMemcpyDeviceToDevice, s));
+        CK(cudaMemcpyAsync(st.rings.at(layer).p, ring0.p, ring0.bytes, cudaMemcpyDeviceToDevice, s));
+        if (st.kv_tail.bytes != 0) {
+          CK(cudaMemcpyAsync(st.kv_tail.p, kv_tail0.p, kv_tail0.bytes, cudaMemcpyDeviceToDevice, s));
+          CK(cudaMemcpyAsync(st.score_tail.p, score_tail0.p, score_tail0.bytes, cudaMemcpyDeviceToDevice, s));
+        }
+        CK(cudaMemcpyAsync(rows_buf.lists.p, lists0.p, static_cast<std::size_t>(rows) * kTopK * 4,
+                           cudaMemcpyDeviceToDevice, s));
+        if (stale)
+          for (auto [fb, fe] : foreign)
+            CK(cudaMemsetAsync(rows_buf.lists.as<int>() + static_cast<std::size_t>(fb) * kTopK, 0x3c,
+                               static_cast<std::size_t>(fe - fb) * kTopK * 4, s));
+        if (!sel.candidates.empty())
+          CK(cudaMemcpyAsync(rows_buf.cand.p, cand0.p, static_cast<std::size_t>(rows) * kBlocks * 4,
+                             cudaMemcpyDeviceToDevice, s));
+        if (flush.bytes != 0) CK(cudaMemsetAsync(flush.p, 0x5a, flush.bytes, s));
+        emu.armed = gathers;
+      };
+      // Warm-up and the lists check.
+      prepare();
+      CK(mirage_v41_prefill_attention(k, &args, s));
+      CK(cudaStreamSynchronize(s));
+      // Digest of what the call wrote (HC residual rows, FFN input, lists): equal
+      // digests before / after a kernel change = the same bits on this case.
+      const unsigned long long digest = static_cast<unsigned long long>(
+          joint_hash(download(rows_buf.hc.p, static_cast<std::size_t>(rows) * 40960)) ^
+          (joint_hash(download(rows_buf.ffn_input.p, static_cast<std::size_t>(rows) * 10240)) * 3) ^
+          (joint_hash(download(rows_buf.lists.p, static_cast<std::size_t>(rows) * kTopK * 4)) * 7));
+      std::string check = "not checked (stale)";
+      if (!stale && kind.index_source && !c.selects) {
+        check = "prefix path (no selection)";
+      } else if (!stale && kind.ratio != 0) {
+        std::vector<int> got(static_cast<std::size_t>(rows) * kTopK);
+        CK(cudaMemcpy(got.data(), rows_buf.lists.p, got.size() * 4, cudaMemcpyDeviceToHost));
+        const int bad = check_lists(got, sel, c, p0, opt.rank, block, c.selects);
+        check = bad == 0 ? "ok" : "FAILED " + std::to_string(bad) + " rows";
+        if (gathers && emu.consumed == 0) check += " (lists gather not seen)";
+      }
+      // Plain: the stream time of the call (PDL intact, no marks).
+      std::vector<double> plain;
+      for (int rep = 0; rep < opt.reps; ++rep) {
+        prepare();
+        CK(cudaEventRecord(a, s));
+        CK(mirage_v41_prefill_attention(k, &args, s));
+        CK(cudaEventRecord(b, s));
+        CK(cudaEventSynchronize(b));
+        float ms = 0;
+        CK(cudaEventElapsedTime(&ms, a, b));
+        plain.push_back(ms);
+      }
+      // Marked: per-stage times.
+      std::map<std::string, std::vector<double>> stage_ms;
+      std::vector<std::string> order;
+      std::vector<double> marked;
+      for (int rep = 0; rep < opt.reps; ++rep) {
+        prepare();
+        CK(cudaStreamSynchronize(s));
+        events.reset();
+        pf::set_stage_marker(&StageEvents::mark, &events);
+        CK(cudaEventRecord(a, s));
+        const cudaError_t launched = mirage_v41_prefill_attention(k, &args, s);
+        CK(cudaEventRecord(b, s));
+        pf::set_stage_marker(nullptr, nullptr);
+        CK(launched);
+        CK(cudaEventSynchronize(b));
+        float total = 0;
+        CK(cudaEventElapsedTime(&total, a, b));
+        marked.push_back(total);
+        cudaEvent_t previous = a;
+        std::map<std::string, double> this_rep;
+        for (auto& [name, e] : events.marks) {
+          float step = 0;
+          CK(cudaEventElapsedTime(&step, previous, e));
+          if (rep == 0 && this_rep.find(name) == this_rep.end()) order.emplace_back(name);
+          this_rep[name] += step;
+          previous = e;
+        }
+        float tail = 0;
+        CK(cudaEventElapsedTime(&tail, previous, b));
+        if (rep == 0) order.emplace_back("tail");
+        this_rep["tail"] += tail;
+        for (auto& [name, ms] : this_rep) stage_ms[name].push_back(ms);
+      }
+      // Launch census (one capture; not executed).
+      std::map<std::string, std::vector<NodeInfo>> launches;
+      std::size_t nodes_total = 0, kernels_total = 0;
+      std::string census = "off";
+      if (opt.census) {
+        prepare();
+        CK(cudaStreamSynchronize(s));
+        CaptureMarks marks;
+        cudaGraph_t graph{};
+        CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed));
+        pf::set_stage_marker(&CaptureMarks::mark, &marks);
+        const cudaError_t captured = mirage_v41_prefill_attention(k, &args, s);
+        pf::set_stage_marker(nullptr, nullptr);
+        const cudaError_t ended = cudaStreamEndCapture(s, &graph);
+        if (captured == cudaSuccess && ended == cudaSuccess && graph != nullptr) {
+          CK(cudaGraphGetNodes(graph, nullptr, &nodes_total));
+          std::vector<cudaGraphNode_t> nodes(nodes_total);
+          CK(cudaGraphGetNodes(graph, nodes.data(), &nodes_total));
+          std::size_t at = 0;
+          auto take = [&](const std::string& stage, std::size_t until) {
+            for (; at < until && at < nodes.size(); ++at) {
+              NodeInfo n = node_info(nodes[at]);
+              if (n.name != "memcpy" && n.name != "memset" && n.name != "other") ++kernels_total;
+              launches[stage].push_back(std::move(n));
+            }
+          };
+          for (auto& [stage, until] : marks.marks) take(stage, until);
+          take("tail", nodes.size());
+          census = "ok";
+          CK(cudaGraphDestroy(graph));
+        } else {
+          census = std::string("capture failed: ") + cudaGetErrorString(captured != cudaSuccess ? captured : ended);
+          cudaGetLastError();
+        }
+        emu.armed = false;
+      }
+      const SelectionStats ss = stale ? SelectionStats{} : stats(sel, rows);
+      const double plain_ms = median(plain);
+      std::printf("\nbench-attention layer %2d p0=%6d R=%d rank %d lists=%s: %.3f ms plain (%.2f us/row), %.3f ms "
+                  "marked, %zu graph nodes (%zu kernels; census %s); owned rows %d; lists check %s; digest %016llx\n",
+                  layer, p0, rows, opt.rank, mode.text.c_str(), plain_ms, plain_ms * 1000.0 / rows, median(marked),
+                  nodes_total, kernels_total, census.c_str(), c.owned, check.c_str(), digest);
+      if (!stale && kind.ratio != 0)
+        std::printf("  selection: %.1f list entries/row, %.0f distinct compressed rows (%.1f MB of KV), adjacent-row "
+                    "overlap %.3f%s",
+                    ss.entries, ss.union_rows, ss.union_rows * 1024 / 1e6, ss.adjacent_overlap,
+                    sel.candidates.empty() ? "\n" : "");
+      if (!stale && !sel.candidates.empty())
+        std::printf("; %.0f candidate blocks/row, %.0f distinct blocks (%.1f MB of index keys), adjacent overlap %.3f\n",
+                    ss.blocks, ss.union_blocks, ss.union_blocks * kBlockSize * 256 / 1e6, ss.adjacent_block_overlap);
+      double modeled = 0;
+      for (const std::string& name : order) {
+        const double ms = median(stage_ms[name]);
+        const Work w = model(name, c);
+        std::printf("  stage %-22s %9.3f ms %5.1f %%", name.c_str(), ms, 100.0 * ms / std::max(1e-9, median(marked)));
+        const auto& ln = launches[name];
+        std::printf("  launches %3zu", ln.size());
+        if (w.flop > 0 || w.bytes > 0) {
+          const double peak = peak_of(w.unit);
+          const double floor_ms = std::max(peak > 0 ? w.flop / (peak * 1e9) : 0.0, w.bytes / (peaks.dram * 1e6));
+          std::printf("  model %8.2f GFLOP %-4s %9.1f MB -> %6.2f TFLOPS %7.1f GB/s, floor %7.3f ms (%4.0f %%)",
+                      w.flop / 1e9, w.unit, w.bytes / 1e6, ms > 0 ? w.flop / (ms * 1e9) : 0.0,
+                      ms > 0 ? w.bytes / (ms * 1e6) : 0.0, floor_ms, ms > 0 ? 100.0 * floor_ms / ms : 0.0);
+          modeled += floor_ms;
+        }
+        // Kernel names with their counts and the first grid.
+        std::map<std::string, std::pair<int, NodeInfo>> by_name;
+        std::vector<std::string> names;
+        for (const NodeInfo& n : ln) {
+          auto it = by_name.find(n.name);
+          if (it == by_name.end()) by_name[n.name] = {1, n}, names.push_back(n.name);
+          else ++it->second.first;
+        }
+        for (const std::string& n : names) {
+          const auto& [count, info] = by_name[n];
+          if (info.block != 0)
+            std::printf(" | %s x%d [%ux%ux%u, %u thr, %u B smem]", n.c_str(), count, info.gx, info.gy, info.gz,
+                        info.block, info.smem);
+          else
+            std::printf(" | %s x%d", n.c_str(), count);
+        }
+        std::printf("\n");
+      }
+      std::printf("  sum of modeled floors %.3f ms = %.0f %% of the marked time\n", modeled,
+                  100.0 * modeled / std::max(1e-9, median(marked)));
+      std::fflush(stdout);
+    }
+  }
+  CK(cudaEventDestroy(a));
+  CK(cudaEventDestroy(b));
+  CK(cudaStreamDestroy(s));
+}
+
+}  // namespace p1b
+
 // P1 owner-block probe (--owner-dump): world-4 geometry on one GPU (no hooks:
 // the one-GPU Indexer scores the rows of every owner, run by run in the
 // owner's grouping), index-source chains [2, 3] and [20, 21, 24] over spans of
@@ -4669,6 +5520,8 @@ int main(int argc, char** argv) {
   bool weights_bench = false;
   std::vector<int> weights_widths;
   std::vector<int> prefill_ranks{0, 1, 2, 3};
+  bool attention_bench = false;
+  p1b::Options attention;
   int span_rank = 0;
   std::vector<int> span_p0s, span_widths, span_chains;
   std::vector<std::vector<int>> chains = {{0}, {1}, {2, 3}, {14}, {20, 21, 24}};
@@ -4692,6 +5545,24 @@ int main(int argc, char** argv) {
     else if (a == "--tp4-qkv-split") qkv_gate = true, components = layers = anchor = false;
     else if (a == "--tp4-wo-b-gather") wo_b_gate = true, components = layers = anchor = false;
     else if (a == "--bench-prefill") prefill_bench = true, components = layers = anchor = false;
+    else if (a == "--bench-attention") attention_bench = true, components = layers = anchor = false;
+    else if (a.rfind("--attn-layers=", 0) == 0) attention.layers = parse_list(a.substr(14));
+    else if (a.rfind("--attn-p0=", 0) == 0)
+      attention.positions = parse_list(a.substr(10)), attention.positions_given = true;
+    else if (a.rfind("--attn-rows=", 0) == 0) attention.rows = std::stoi(a.substr(12));
+    else if (a.rfind("--attn-rank=", 0) == 0) attention.rank = std::stoi(a.substr(12));
+    else if (a.rfind("--attn-reps=", 0) == 0) attention.reps = std::stoi(a.substr(12));
+    else if (a.rfind("--attn-seed=", 0) == 0) attention.seed = std::stoull(a.substr(12));
+    else if (a.rfind("--attn-lists=", 0) == 0) {
+      attention.modes.clear();
+      std::stringstream in(a.substr(13));
+      for (std::string item; std::getline(in, item, ',');) attention.modes.push_back(item);
+    } else if (a == "--attn-warm-l2") attention.flush_l2 = false;
+    else if (a == "--attn-no-census") attention.census = false;
+    else if (a.rfind("--peak-bf16=", 0) == 0) p1b::peaks.bf16 = std::stod(a.substr(12));
+    else if (a.rfind("--peak-fp8=", 0) == 0) p1b::peaks.fp8 = std::stod(a.substr(11));
+    else if (a.rfind("--peak-fp32=", 0) == 0) p1b::peaks.fp32 = std::stod(a.substr(12));
+    else if (a.rfind("--dram=", 0) == 0) p1b::peaks.dram = std::stod(a.substr(7));
     else if (a == "--wo-gather") wo_gather = true, components = layers = anchor = false;
     else if (a == "--owner-dump") owner = true, components = layers = anchor = false;
     else if (a == "--multibank") multibank = true, components = layers = anchor = false;
@@ -4803,6 +5674,11 @@ int main(int argc, char** argv) {
     if (qkv_gate) tp4_qkv_split_gate(g, k, span_p0s, span_widths);
     if (wo_b_gate)
       tp4_switch_gate(g, k, span_p0s, span_widths, "MIRAGE_V41_SPAN_WO_B_GATHER", "wo_b gather", false, 8);
+    if (attention_bench) {
+      if (attention.rank < 0 || attention.rank >= p1b::kWorld || attention.rows < 1 || attention.reps < 1)
+        throw std::runtime_error("--attn-rank must be 0..3, --attn-rows and --attn-reps >= 1");
+      p1b::run(k, attention);
+    }
     if (prefill_bench)
       bench_prefill(k, prefill_ranks, span_p0s, prefill_rows,
                     chains == std::vector<std::vector<int>>{{0}, {1}, {2, 3}, {14}, {20, 21, 24}}

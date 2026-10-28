@@ -79,3 +79,12 @@ build machine in windows, gates, and decides. Results and decisions are appended
   indexer candidates); real Claude CLI text spreads over many Experts and candidate blocks. Workload, not a defect →
   **the prefill benchmark is the real replays** (btool-17 4.8K, btool-19 27K, edit-00 38K; cold TTFT 3.07 / 11.06 /
   15.02 s at M0) plus the probe's follow-up turn; synthetic sizes only as a secondary curve.
+- **P1b (offline, 2026-10-27; docs/plans/2026-10-27-p1b-attention-bench.md).** Prefill attention bench
+  `mirage_deepseek_v41_prefill_attention_test --bench-attention` (one TP4 rank, one layer, realistic Indexer
+  selections: uniform / local / drift / recorded, emulated lists gather, per-stage times + launch census + FLOP/byte
+  floors, digest) and an opt-in serve dump of the Indexer's lists / candidates (`MIRAGE_V41_INDEXER_DUMP`, off by
+  default). The 10-26 `--bench-prefill` under-measures the sparse gather (no-op gather → 3/4 of the rows read no KV).
+  Model: at 50K the ratio-1 KV (53 MB) is 2× L2, so spread lists make `sparse_rows` a DRAM gather in layers 20–39
+  (the likely real-text ×2.5); eligible fixes: KV prefetch / split-phase loads in `sparse_rows`, multi-tile CTAs in
+  the candidate scorer, re-tiled dense scorer with fused selection, WO-A FP32-chain tiling. Needs a window (build,
+  matrix, ncu; recorded mode needs an approved serve restart with the dump).
