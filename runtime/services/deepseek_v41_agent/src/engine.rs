@@ -515,6 +515,10 @@ pub enum JobEvent {
         /// The prefix of the slot history the request keeps (`keep`).
         kept: usize,
         queued_ms: u64,
+        /// History rows of the chosen bank the request discards (the bank's
+        /// length beyond the kept prefix; all of it when the request forks
+        /// another bank's prefix into it). Resident scheduler only.
+        evicted: Option<usize>,
     },
     Prefilled {
         reused: usize,
@@ -1137,6 +1141,7 @@ impl Engine {
             cached_tokens: plan.reused,
             kept: plan.keep,
             queued_ms,
+            evicted: None,
         });
         let wanted = job.sampling.filter(|sampling| !sampling.is_greedy());
         let sampling = wanted.filter(|_| self.backend.info().sampling);

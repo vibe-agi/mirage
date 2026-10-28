@@ -1,4 +1,5 @@
 mod active_limit;
+mod bank_choice;
 mod adaptive_prefill;
 mod joint_decode;
 mod multi_token;

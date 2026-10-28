@@ -1527,3 +1527,169 @@ async fn preprocessing_errors_and_context_refusals_return_all_capacity() {
         drop(reservations);
     }
 }
+
+/// The value of `key` (e.g. "cached=") in a request log line.
+fn log_field<'a>(line: &'a str, key: &str) -> &'a str {
+    line.split(' ')
+        .find_map(|token| token.strip_prefix(key))
+        .unwrap_or_else(|| panic!("no {key} in {line}"))
+}
+
+fn splice_fields(line: &str) -> (&str, &str, &str) {
+    (log_field(line, "spliced="), log_field(line, "splice_missed="), log_field(line, "splice_first_miss="))
+}
+
+/// Turn 1 (a tool call), unrelated traffic that also records a turn, then
+/// turn 2 sending turn 1 back. Returns the log line of turn 2 and whether its
+/// prompt continues turn 1's committed history (prompt + generated tokens).
+async fn spliced_second_turn(budget: usize) -> (String, bool) {
+    let reply1 = format!("\nNeed weather.\n</think>{TOOL_CALL}");
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let config = ServiceConfig { splice_budget: budget, log_capture: Some(log.clone()), ..test_config() };
+    let h = harness_with(replies(&[&reply1, "Other.</think>Unrelated.", "Ok.</think>Sunny."]), mock_config(), config);
+    let first = json!({
+        "model": "deepseek-v4-flash", "max_tokens": 256,
+        "thinking": {"type": "enabled"}, "tools": weather_tool_anthropic(),
+        "messages": [{"role": "user", "content": "Weather in Paris?"}]
+    });
+    let (_, body) = post(&h.app, "/v1/messages", first.clone()).await;
+    let message: Value = serde_json::from_str(&body).unwrap();
+    let line = log.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(splice_fields(&line), ("0", "0", "-"), "a first turn has no assistant turns: {line}");
+    let other = json!({"model": "m", "max_tokens": 64, "thinking": {"type": "enabled"},
+        "messages": [{"role": "user", "content": "Something else"}]});
+    assert_eq!(post(&h.app, "/v1/messages", other).await.0, StatusCode::OK);
+    let mut second = first;
+    second["messages"] = json!([
+        {"role": "user", "content": "Weather in Paris?"},
+        {"role": "assistant", "content": message["content"]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": message["content"][1]["id"], "content": "sunny"}]}
+    ]);
+    assert_eq!(post(&h.app, "/v1/messages", second).await.0, StatusCode::OK);
+    let line = log.lock().unwrap().last().cloned().unwrap();
+    let stats = h.stats.lock().unwrap().clone();
+    let mut history = stats.prompts[0].clone();
+    history.extend(tokens(&reply1));
+    history.push(1); // EOS
+    (line, stats.prompts[2].starts_with(&history))
+}
+
+#[tokio::test]
+async fn request_log_counts_spliced_and_missed_assistant_turns() {
+    // The store holds the turn: it is spliced, so turn 2's prompt continues
+    // the generated tokens, other traffic in between notwithstanding.
+    let (line, continues) = spliced_second_turn(mirage_model_server::splice::DEFAULT_BUDGET_BYTES).await;
+    assert_eq!(splice_fields(&line), ("1", "0", "-"), "{line}");
+    assert!(continues);
+    // A store too small for both turns ages turn 1 out: it is re-tokenized
+    // from text (the parser trimmed its newlines), the request log says so,
+    // and the prompt diverges inside the history (the deep-rollback
+    // signature KV0 measured).
+    let (line, continues) = spliced_second_turn(1).await;
+    assert_eq!(splice_fields(&line), ("0", "1", "0"), "{line}");
+    assert!(!continues);
+    // The routing tokens still end the line.
+    assert!(routing(&line).ends_with(" class=main ok"), "{line}");
+}
+
+/// An Anthropic stream of `request` against a mock that prefills 20 ms per
+/// token, with progress every `progress`.
+async fn slow_stream(request: Value, reply: &str, progress: Option<Duration>, thinking: Option<bool>) -> (String, String) {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mock = MockConfig { prefill_delay: Duration::from_millis(20), ..mock_config() };
+    let config = ServiceConfig {
+        stream_progress: progress,
+        thinking_override: thinking,
+        log_capture: Some(log.clone()),
+        ..test_config()
+    };
+    let h = harness_with(replies(&[reply]), mock, config);
+    let (status, body) = post(&h.app, "/v1/messages", request).await;
+    assert_eq!(status, StatusCode::OK);
+    let line = log.lock().unwrap().last().cloned().unwrap();
+    (body, line)
+}
+
+#[tokio::test]
+async fn long_prefills_stream_progress_and_the_same_message() {
+    // Claude Code ignores pings: a stream without another event for ~600 s
+    // is aborted (17 requests >= 300K tokens were cut at 600 s mid-prefill).
+    // A prefill longer than the progress period starts the message and sends
+    // empty thinking deltas; the message is unchanged.
+    let request = json!({"model": "m", "max_tokens": 64, "stream": true, "thinking": {"type": "adaptive"},
+        "messages": [{"role": "user", "content": "please wait for the long prefill"}]});
+    let reply = "Let me think.</think>Hello there!";
+    let (with, line) = slow_stream(request.clone(), reply, Some(Duration::from_millis(60)), None).await;
+    let (without, _) = slow_stream(request, reply, None, None).await;
+    assert!(line.ends_with(" ok"), "{line}");
+    let prefill = log_field(&line, "prefill_ms=").parse::<u64>().unwrap();
+    assert!(prefill >= 3 * 60, "the test needs a prefill of several periods: {line}");
+    let events: Vec<Value> = json_events(&with).into_iter().filter(|e| e["type"] != "ping").collect();
+    assert_eq!(events[0]["type"], "message_start");
+    assert_eq!(events[1]["content_block"]["type"], "thinking");
+    let progress = events[2..]
+        .iter()
+        .take_while(|e| e["type"] == "content_block_delta" && e["delta"]["thinking"] == "")
+        .count();
+    assert!(progress >= 2, "expected progress during the prefill: {events:?}");
+    assert!(events[2..2 + progress].iter().all(|e| e["index"] == 0 && e["delta"]["type"] == "thinking_delta"));
+    // Merged, the transcripts are identical: same blocks, text and usage.
+    assert_eq!(anthropic_transcript(&with), anthropic_transcript(&without));
+    // Without progress the stream before message_start is pings only.
+    let events = sse(&without);
+    let start = events.iter().position(|(e, _)| e.as_deref() == Some("message_start")).unwrap();
+    assert!(start >= 3 && events[..start].iter().all(|(e, _)| e.as_deref() == Some("ping")));
+}
+
+#[tokio::test]
+async fn long_prefills_without_thinking_send_no_op_message_deltas() {
+    let request = json!({"model": "m", "max_tokens": 8, "stream": true,
+        "messages": [{"role": "user", "content": "please wait for the long prefill"}]});
+    let (with, _) = slow_stream(request.clone(), "Hi", Some(Duration::from_millis(60)), Some(false)).await;
+    let (without, _) = slow_stream(request, "Hi", None, Some(false)).await;
+    let events: Vec<Value> = json_events(&with).into_iter().filter(|e| e["type"] != "ping").collect();
+    assert_eq!(events[0]["type"], "message_start");
+    let no_op = |e: &Value| e["type"] == "message_delta" && e["delta"]["stop_reason"].is_null();
+    let progress: Vec<&Value> = events.iter().filter(|e| no_op(e)).collect();
+    assert!(progress.len() >= 2, "{events:?}");
+    assert!(progress.iter().all(|e| e["usage"] == json!({"output_tokens": 0})));
+    // All of them precede the first content block; the final message_delta
+    // carries the stop reason as before.
+    let first_block = events.iter().position(|e| e["type"] == "content_block_start").unwrap();
+    assert!(events[first_block..].iter().all(|e| !no_op(e)));
+    let strip = |body: &str| -> Vec<Value> { anthropic_transcript(body).into_iter().filter(|e| !no_op(e)).collect() };
+    assert_eq!(strip(&with), strip(&without));
+}
+
+#[tokio::test]
+async fn an_early_start_reports_planned_cache_hits_and_logs_the_achieved_reuse() {
+    // The retry keeps prompt - 1 tokens; the checkpointing mock restores a
+    // multiple of 8 and replays the rest. Started before the prefill ends,
+    // the message reports the planned hits; the log keeps the achieved ones.
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mock = MockConfig {
+        rollback: Rollback::Exact,
+        rollback_granularity: 8,
+        prefill_delay: Duration::from_millis(20),
+        ..mock_config()
+    };
+    let config = ServiceConfig {
+        stream_progress: Some(Duration::from_millis(30)),
+        thinking_override: Some(false),
+        log_capture: Some(log.clone()),
+        ..test_config()
+    };
+    let h = harness_with(replies(&["A", "B"]), mock, config);
+    let body = json!({"model": "m", "max_tokens": 4, "stream": true, "messages": [{"role": "user", "content": "same prompt, retried"}]});
+    post(&h.app, "/v1/messages", body.clone()).await;
+    let (_, second) = post(&h.app, "/v1/messages", body).await;
+    let start = json_events(&second).into_iter().find(|e| e["type"] == "message_start").unwrap();
+    let usage = &start["message"]["usage"];
+    let prompt = usage["input_tokens"].as_u64().unwrap() + usage["cache_read_input_tokens"].as_u64().unwrap();
+    assert_eq!(usage["cache_read_input_tokens"].as_u64().unwrap(), prompt - 1, "planned: the kept prefix");
+    let line = log.lock().unwrap().last().cloned().unwrap();
+    let reused = (prompt - 1) / 8 * 8;
+    assert!(reused < prompt - 1, "the test needs a replay");
+    assert_eq!(log_field(&line, "cached="), reused.to_string(), "{line}");
+    assert_eq!(log_field(&line, "kept="), (prompt - 1).to_string(), "{line}");
+}
