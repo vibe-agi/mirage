@@ -1383,6 +1383,31 @@ void test_equivalence(World& world, const std::string& group) {
               tested, world.ranks(), static_cast<unsigned long long>(idle_owner_total));
 }
 
+// P1a (MIRAGE_V41_PREFILL_SUBCHUNKS = N): the same requests with their
+// attention spans cut at M, M / 2, M / 4. Each cut must equal the stepwise
+// reference byte for byte (test_case: state, checkpoints, logits, next tokens,
+// for the layer-major and the CED driver, every rank, the ranks' collective
+// sequences identical), so the cuts equal each other: the span cut changes
+// only how many attention calls (and gathers) carry a layer's rows.
+void test_subchunks(World& world) {
+  const std::vector<Case> bases{
+      {8, 0, 257, {{64, 0}, {65, 2}, {200, 2}, {256, 1}}, true, 64, 16, 16},
+      {8, 37, 300, {{64, 0}, {200, 2}, {336, 1}}, true, 100, 32, 16},
+      {8, 0, 50, {{17, 2}, {49, 1}}, false, 16, 8, 8},
+      {128, 300, 900, {{512, 2}, {1199, 1}}, true, 512, 128, 64}};
+  std::size_t tested = 0;
+  for (const auto& base : bases)
+    for (const std::uint64_t n : {1ULL, 2ULL, 4ULL}) {
+      auto item = base;
+      item.sub_chunk = std::max<std::uint64_t>(1, base.sub_chunk / n);
+      item.seed = static_cast<std::int64_t>(base.tokens * 31 + base.prefix);
+      item.overlap = n == 4;  // lever 1 on one cut too
+      test_case(item, world);
+      ++tested;
+    }
+  std::printf("subchunks: %zu cases (spans cut at M, M/2, M/4) x %u ranks\n", tested, world.ranks());
+}
+
 // A mutated plan (a shrunk window prefix, a capture moved after a later span,
 // a missing capture) must not pass silently: the toy's strict checks throw.
 void test_mutations(World& world) {
@@ -2423,12 +2448,18 @@ void test_colsplit_ownership(std::uint32_t world) {
 int main(int argc, char** argv) {
   const std::string group = argc == 1 ? "all" : argv[1];
   if (argc > 2 || (group != "all" && group != "equivalence-plain" && group != "equivalence-overlap" &&
-                   group != "remaining" && group != "world4")) {
-    std::fprintf(stderr, "usage: %s [all|equivalence-plain|equivalence-overlap|remaining|world4]\n", argv[0]);
+                   group != "remaining" && group != "world4" && group != "subchunks")) {
+    std::fprintf(stderr, "usage: %s [all|equivalence-plain|equivalence-overlap|remaining|world4|subchunks]\n",
+                 argv[0]);
     return 1;
   }
   World world;
   try {
+    if (group == "all" || group == "subchunks") {
+      test_subchunks(world);
+      World world4(4);
+      test_subchunks(world4);
+    }
     if (group == "all" || group == "equivalence-plain" || group == "equivalence-overlap")
       test_equivalence(world, group);
     if (group == "all" || group == "remaining") {

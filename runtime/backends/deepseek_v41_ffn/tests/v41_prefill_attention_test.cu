@@ -43,6 +43,7 @@
 //        [--tp4-indexer-split [--span-p0=..] [--span-w=..]]  (TP4 span Indexer, 4 emulated ranks vs one GPU)
 //        [--tp4-qkv-split [--span-p0=..] [--span-w=..]]  (A1d: q_a / kv column split, 4 emulated ranks, on vs off)
 //        [--tp4-wo-b-gather [--span-p0=..] [--span-w=..]]  (A1e: WO-B gather at <= 8 rows, 4 emulated ranks, on vs off)
+//        [--tp4-defer [--span-p0=..] [--span-w=..]]  (P1a: deferred tails, 3 spans of w rows a layer, 4 emulated ranks)
 #include "mirage/backends/deepseek_v41_ffn/decode_gemvx_v41.h"
 #include "mirage/backends/deepseek_v41_ffn/decode_twins_v41.h"
 #include "mirage/backends/deepseek_v41_ffn/plugin.hpp"
@@ -3577,6 +3578,177 @@ void tp4_switch_gate(Gates& g, const MirageV41Prefill* k, const std::vector<int>
       }
   }
 }
+// P1a gate (--tp4-defer): deferred attention tails (MirageV41AttentionDefer,
+// MIRAGE_V41_PREFILL_SUBCHUNKS >= 2 in the serve) on four emulated ranks (host
+// threads, one GPU, byte all-gather): per layer K = 3 consecutive spans of n
+// full rows each, the arm "deferred" passing a defer (a second stream per rank,
+// its events and buffer; the stream joins `done` after each layer's spans, as
+// the bindings' FFN does) against the arm "inline" (the same spans, no defer).
+// Zero tolerance on every rank's hc / pre / FFN-side rows, the lists and
+// candidates and the session state (window ring, compressed KV, index keys,
+// tails); the arms' collective counts must be equal and the deferred arm must
+// have deferred every span (can_defer).
+void tp4_defer_gate(Gates& g, const MirageV41Prefill* k, const std::vector<int>& positions_in,
+                    const std::vector<int>& widths_in) {
+  constexpr int world = 4, spans = 3;
+  const std::vector<int> positions = positions_in.empty() ? std::vector<int>{300, 2045, 16380} : positions_in;
+  const std::vector<int> widths = widths_in.empty() ? std::vector<int>{16, 100} : widths_in;
+  const int widest = *std::max_element(widths.begin(), widths.end());
+  const std::size_t cap = static_cast<std::size_t>(spans * widest);
+  const MirageV41IndexerOps& ops = test_ops();
+  static const MirageV41IndexerWorldOps world_ops{mirage_v41_indexer_scores_world,
+                                                  mirage_v41_indexer_scores_candidates_world};
+  for (const std::vector<int>& chain : {std::vector<int>{2, 3}, std::vector<int>{20, 21, 24}}) {
+    const int ratio = kind_of(chain.front()).ratio;
+    std::vector<LayerWeights> weights;
+    for (int l : chain) weights.push_back(make_weights(l, 77 + l));
+    const int max_position = *std::max_element(positions.begin(), positions.end()) + static_cast<int>(cap) + 32;
+    Buffer rope = make_rope_table(max_position + 2);
+    ChainState initial;
+    initial.init(chain, max_position / ratio + 8, 41);
+    std::size_t workspace_bytes = 0;
+    for (int l : chain)
+      workspace_bytes =
+          std::max<std::size_t>(workspace_bytes, mirage_v41_prefill_attention_workspace(l, widest));
+    const std::size_t defer_bytes = mirage_v41_prefill_attention_defer_bytes(widest);
+    const std::size_t layers = chain.size();
+    Buffer hc_in(cap * 40960 * layers), pre_in(cap * 16 * layers);
+    rand_bf16(hc_in.p, hc_in.bytes / 2, 61, -1.0F, 1.0F);
+    rand_f32(pre_in.p, pre_in.bytes / 4, 62, 0.1F, 0.9F);
+    for (int p0 : positions)
+      for (int n : widths) {
+        struct Result {
+          std::map<std::string, std::vector<unsigned char>> state;
+          std::vector<unsigned char> hc, pre, ffn_input, ffn_post, ffn_comb, lists, cand;
+          int gathers = 0, deferred = 0;
+        };
+        auto run = [&](bool defer) {
+          std::array<Result, world> results;
+          std::array<std::string, world> errors;
+          Tp4Reduce reduce;
+          Tp4Gather gather;
+          std::array<ChainState, world> st;
+          std::array<RankRows, world> rows;
+          std::array<Buffer, world> buffers;
+          for (int r = 0; r < world; ++r) {
+            st[r].copy_from(initial);
+            rows[r].hc = Buffer(hc_in.bytes);
+            rows[r].pre = Buffer(pre_in.bytes);
+            CK(cudaMemcpy(rows[r].hc.p, hc_in.p, hc_in.bytes, cudaMemcpyDeviceToDevice));
+            CK(cudaMemcpy(rows[r].pre.p, pre_in.p, pre_in.bytes, cudaMemcpyDeviceToDevice));
+            rows[r].ffn_input = Buffer(cap * 10240);
+            rows[r].ffn_post = Buffer(cap * 16);
+            rows[r].ffn_comb = Buffer(cap * 64);
+            rows[r].lists = Buffer(cap * 2048);
+            rows[r].cand = Buffer(cap * 8192);
+            rows[r].workspace = Buffer(workspace_bytes);
+            buffers[r] = Buffer(defer_bytes);
+            for (Buffer* b : {&rows[r].ffn_input, &rows[r].ffn_post, &rows[r].ffn_comb, &rows[r].lists,
+                              &rows[r].cand, &buffers[r]})
+              CK(cudaMemset(b->p, 0xff, b->bytes));
+          }
+          CK(cudaDeviceSynchronize());
+          auto rank_main = [&](int r) {
+            try {
+              CK(cudaSetDevice(0));
+              cudaStream_t s{}, side{};
+              cudaEvent_t ready{}, done{};
+              CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+              CK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
+              CK(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming));
+              CK(cudaEventCreateWithFlags(&done, cudaEventDisableTiming));
+              MirageV41AttentionDefer d{side, ready, done, buffers[r].p, defer_bytes};
+              Tp4Hooks hooks{{&gather, r}, {&reduce, r}};
+              for (std::size_t li = 0; li < layers; ++li) {
+                for (int j = 0; j < spans; ++j) {
+                  const int row0 = j * n;
+                  MirageV41PrefillAttentionV1 a = attention_args(weights[li], 0, st[r], rope.as<float>(), rows[r],
+                                                                 row0, p0 + row0, n, rows[r].workspace.p,
+                                                                 workspace_bytes);
+                  a.world = world;
+                  a.rank = r;
+                  a.hc = rows[r].hc.as<unsigned char>() + (li * cap + static_cast<std::size_t>(row0)) * 40960;
+                  a.pre = rows[r].pre.as<float>() + (li * cap + static_cast<std::size_t>(row0)) * 4;
+                  a.indexer = &ops;
+                  a.indexer_world = &world_ops;
+                  a.all_reduce = tp4_hooks_reduce;
+                  a.all_gather = tp4_hooks_gather;
+                  a.collective = &hooks;
+                  if (defer) {
+                    a.defer = &d;
+                    if (mirage_v41_prefill_attention_can_defer(&a) == 0)
+                      throw std::runtime_error("a span the deferred arm cannot defer");
+                    ++results[r].deferred;
+                  }
+                  CK(mirage_v41_prefill_attention(k, &a, s));
+                }
+                if (defer) CK(cudaStreamWaitEvent(s, done, 0));  // the bindings' join before the FFN
+              }
+              CK(cudaStreamSynchronize(s));
+              CK(cudaStreamSynchronize(side));
+              CK(cudaEventDestroy(ready));
+              CK(cudaEventDestroy(done));
+              CK(cudaStreamDestroy(side));
+              CK(cudaStreamDestroy(s));
+            } catch (const std::exception& ex) {
+              errors[r] = ex.what();
+            }
+          };
+          std::vector<std::thread> threads;
+          for (int r = 0; r < world; ++r) threads.emplace_back(rank_main, r);
+          for (auto& t : threads) t.join();
+          for (int r = 0; r < world; ++r)
+            if (!errors[r].empty()) throw std::runtime_error("rank " + std::to_string(r) + ": " + errors[r]);
+          for (int r = 0; r < world; ++r) {
+            Result& res = results[r];
+            res.state = snapshot(st[r]);
+            res.hc = download(rows[r].hc.p, rows[r].hc.bytes);
+            res.pre = download(rows[r].pre.p, rows[r].pre.bytes);
+            res.ffn_input = download(rows[r].ffn_input.p, cap * 10240);
+            res.ffn_post = download(rows[r].ffn_post.p, cap * 16);
+            res.ffn_comb = download(rows[r].ffn_comb.p, cap * 64);
+            res.lists = download(rows[r].lists.p, cap * 2048);
+            res.cand = download(rows[r].cand.p, cap * 8192);
+            res.gathers = gather.calls[r];
+          }
+          return results;
+        };
+        const auto inline_arm = run(false);
+        const auto deferred_arm = run(true);
+        for (int r = 0; r < world; ++r) {
+          std::string head = "tp4 deferred tails chain [";
+          for (int l : chain) head += " " + std::to_string(l);
+          head += " ] p0=" + std::to_string(p0) + " spans=3x" + std::to_string(n) + " rank " + std::to_string(r);
+          g.record(head + " every span deferred, same gathers (" + std::to_string(inline_arm[r].gathers) + " / " +
+                       std::to_string(deferred_arm[r].gathers) + ")",
+                   deferred_arm[r].deferred == spans * static_cast<int>(layers) &&
+                           deferred_arm[r].gathers == inline_arm[r].gathers
+                       ? 0
+                       : 1,
+                   1);
+          auto cmp = [&](const std::string& what, const std::vector<unsigned char>& x,
+                         const std::vector<unsigned char>& y) {
+            std::size_t first = 0;
+            const std::size_t bad =
+                x.size() != y.size() ? x.size() + y.size() : diff_bytes(x, y.data(), y.size(), &first);
+            g.record(head + " deferred vs inline " + what, bad, x.size(),
+                     bad ? "(first byte " + std::to_string(first) + ")" : "");
+          };
+          const auto& x = inline_arm[r];
+          const auto& y = deferred_arm[r];
+          cmp("hc rows", x.hc, y.hc);
+          cmp("pre rows", x.pre, y.pre);
+          cmp("ffn input", x.ffn_input, y.ffn_input);
+          cmp("ffn post", x.ffn_post, y.ffn_post);
+          cmp("ffn comb", x.ffn_comb, y.ffn_comb);
+          cmp("lists", x.lists, y.lists);
+          cmp("L20 candidates", x.cand, y.cand);
+          for (const auto& [what, bytes] : x.state) cmp("state " + what, bytes, y.state.at(what));
+        }
+      }
+  }
+}
+
 void tp4_qkv_split_gate(Gates& g, const MirageV41Prefill* k, const std::vector<int>& positions,
                         const std::vector<int>& widths) {
   tp4_switch_gate(g, k, positions, widths, "MIRAGE_V41_SPAN_QKV_SPLIT", "qkv split", true, 16);
@@ -4662,7 +4834,7 @@ std::vector<int> parse_list(const std::string& s) {
 int main(int argc, char** argv) {
   bool quick = false, components = true, layers = true, anchor = true, run_bench = false, null_scorer = false,
        verify = false, small_bench = false, span_bench = false, prefill_bench = false, span_ab = false, split_gate = false,
-       qkv_gate = false, wo_b_gate = false;
+       qkv_gate = false, wo_b_gate = false, defer_gate = false;
   int prefill_rows = 4096;
   bool wo_gather = false, owner = false, multibank = false, multibank_bench = false;
   std::vector<int> wo_a_bench_rows;
@@ -4691,6 +4863,7 @@ int main(int argc, char** argv) {
     else if (a == "--tp4-indexer-split") split_gate = true, components = layers = anchor = false;
     else if (a == "--tp4-qkv-split") qkv_gate = true, components = layers = anchor = false;
     else if (a == "--tp4-wo-b-gather") wo_b_gate = true, components = layers = anchor = false;
+    else if (a == "--tp4-defer") defer_gate = true, components = layers = anchor = false;
     else if (a == "--bench-prefill") prefill_bench = true, components = layers = anchor = false;
     else if (a == "--wo-gather") wo_gather = true, components = layers = anchor = false;
     else if (a == "--owner-dump") owner = true, components = layers = anchor = false;
@@ -4803,6 +4976,7 @@ int main(int argc, char** argv) {
     if (qkv_gate) tp4_qkv_split_gate(g, k, span_p0s, span_widths);
     if (wo_b_gate)
       tp4_switch_gate(g, k, span_p0s, span_widths, "MIRAGE_V41_SPAN_WO_B_GATHER", "wo_b gather", false, 8);
+    if (defer_gate) tp4_defer_gate(g, k, span_p0s, span_widths);
     if (prefill_bench)
       bench_prefill(k, prefill_ranks, span_p0s, prefill_rows,
                     chains == std::vector<std::vector<int>>{{0}, {1}, {2, 3}, {14}, {20, 21, 24}}

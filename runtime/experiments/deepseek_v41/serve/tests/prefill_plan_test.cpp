@@ -431,10 +431,120 @@ void test_rule_h() {
   }
 }
 
+// P1a (MIRAGE_V41_PREFILL_SUBCHUNKS = N): the serving configuration's spans cut
+// at sub_chunk_rows / N. The rows every layer computes (and their class), the
+// FFN row sets, the checkpoint captures and the Expert policy stay those of
+// N = 1; only the attention calls are smaller (disjoint, ascending, <= the cut).
+// With deferred tails the layout reserves the tail's buffer behind the
+// attention scratch inside the phase region, and the workspace does not grow.
+void test_subchunks() {
+  struct Request {
+    std::uint64_t position, tokens;
+    bool decode_last;
+    std::vector<sv::CheckpointTarget> checkpoints;
+  };
+  const std::vector<Request> requests{
+      {0, 16839, true, {{8192, 0}, {16384, 0}, {16838, 1}}},
+      {0, 4239, true, {{4238, 1}}},
+      {16839, 752, true, {{17590, 1}}},
+      {0, 32768, false, {{8192, 0}, {16384, 0}, {24576, 0}, {32768, 1}}},
+      {100, 3001, true, {{1101, 2}, {2048, 0}, {3100, 1}}}};
+  for (const bool ced : {true, false})
+    for (const auto& request : requests) {
+      sv::PrefillConfig base;
+      base.world = 4;
+      base.ced = ced;
+      base.colsplit = true;
+      const auto reference = make(base, request.position, request.tokens, request.decode_last, request.checkpoints);
+      const auto reference_classes = classes(reference);
+      const auto ffn_rows = [](const sv::PrefillPlan& plan) {
+        std::vector<std::vector<sv::RowInterval>> rows(plan.config.layers);
+        for (const auto& step : plan.steps)
+          if (step.kind == sv::StepKind::ffn)
+            for (const auto& interval : plan.ffn_rows(step)) rows[step.layer].push_back(interval);
+        return rows;
+      };
+      const auto captures = [](const sv::PrefillPlan& plan) {
+        std::vector<std::pair<std::uint64_t, std::uint32_t>> result;
+        for (const auto& step : plan.steps)
+          if (step.kind == sv::StepKind::capture) result.emplace_back(step.begin, step.layer);
+        return result;
+      };
+      const auto name = "P=" + std::to_string(request.position) + " N=" + std::to_string(request.tokens) +
+                        (ced ? " ced" : "");
+      for (const std::uint64_t n : {2ULL, 4ULL, 8ULL}) {
+        auto config = base;
+        config.sub_chunk_rows /= n;
+        config.deferred_tail = true;
+        const auto plan = make(config, request.position, request.tokens, request.decode_last, request.checkpoints);
+        const auto label = name + " subchunks=" + std::to_string(n);
+        expect(classes(plan) == reference_classes, label + ": every layer computes the same rows in the same class");
+        const auto a = ffn_rows(plan), b = ffn_rows(reference);
+        bool same_ffn = a.size() == b.size();
+        for (std::size_t layer = 0; same_ffn && layer < a.size(); ++layer) {
+          same_ffn = a[layer].size() == b[layer].size();
+          for (std::size_t i = 0; same_ffn && i < a[layer].size(); ++i)
+            same_ffn = a[layer][i].begin == b[layer][i].begin && a[layer][i].end == b[layer][i].end;
+        }
+        expect(same_ffn, label + ": the FFN row sets per layer are N = 1's");
+        expect(captures(plan) == captures(reference), label + ": the same checkpoint captures");
+        expect(plan.stats.prefetched_layers == reference.stats.prefetched_layers &&
+                   plan.stats.on_demand_layers == reference.stats.on_demand_layers &&
+                   plan.stats.full_row_layers == reference.stats.full_row_layers,
+               label + ": the same Expert policy and full row-layers");
+        // Spans of a layer within a super-chunk: ascending, disjoint, <= the cut.
+        std::vector<std::uint64_t> last_end(config.layers, 0);
+        bool ordered = true;
+        for (const auto& step : plan.steps) {
+          if (step.kind == sv::StepKind::chunk) std::fill(last_end.begin(), last_end.end(), step.begin);
+          if (step.kind != sv::StepKind::attention) continue;
+          ordered = ordered && step.begin >= last_end[step.layer] && step.end - step.begin <= config.sub_chunk_rows;
+          last_end[step.layer] = step.end;
+        }
+        expect(ordered, label + ": spans ascend, are disjoint and fit the cut");
+        expect(plan.stats.spans >= reference.stats.spans, label + ": at least as many spans");
+      }
+    }
+  // Layout: N = 1 has no tail buffer (the layout without P1a); N >= 2 places
+  // it behind the attention scratch inside the phase region, and the
+  // workspace shrinks (the span scratch is per span row).
+  const sv::WorkspaceModel model;
+  sv::PrefillConfig one;
+  one.world = 4;
+  one.colsplit = true;
+  const auto plain = sv::chunk_layout(one, model);
+  expect(plain.defer == 0 && plain.defer_bytes == 0, "no tail buffer without deferred tails");
+  for (const std::uint64_t n : {2ULL, 4ULL, 8ULL}) {
+    auto config = one;
+    config.sub_chunk_rows /= n;
+    config.deferred_tail = true;
+    const auto layout = sv::chunk_layout(config, model);
+    const auto label = "layout subchunks=" + std::to_string(n);
+    expect(layout.defer == layout.phase + layout.attention_scratch_bytes && layout.defer % 256 == 0,
+           label + ": the tail buffer follows the attention scratch");
+    expect(layout.defer_bytes >= sv::deferred_tail_bytes(config.sub_chunk_rows) &&
+               layout.defer + layout.defer_bytes <= layout.phase + layout.phase_bytes,
+           label + ": the tail buffer is inside the phase region");
+    expect(layout.bytes <= plain.bytes, label + ": the workspace does not grow");
+    // V5's exact carve (prefill_attention_v41.cu defer_layout) fits the bound.
+    const auto align = [](std::uint64_t v) { return (v + 255) / 256 * 256; };
+    const auto r = config.sub_chunk_rows;
+    std::uint64_t exact = 0;
+    for (const std::uint64_t piece : {4 * r * 5120 * 2, r * 5120 * 2, r * 16, r * 16, r * 64, r * 24 * 19 * 4})
+      exact = align(exact + piece);
+    expect(exact <= sv::deferred_tail_bytes(r), label + ": the bound covers V5's carve");
+    std::printf("subchunks=%llu: span rows %llu, tail buffer %.1f MB, workspace %.3f GB (N=1: %.3f GB)\n",
+                static_cast<unsigned long long>(n), static_cast<unsigned long long>(r),
+                static_cast<double>(layout.defer_bytes) / 1e6, static_cast<double>(layout.bytes) / 1e9,
+                static_cast<double>(plain.bytes) / 1e9);
+  }
+}
+
 }  // namespace
 
 int main() {
   try {
+    test_subchunks();
     test_design_numbers();
     test_unions_and_splits();
     test_random(3000);

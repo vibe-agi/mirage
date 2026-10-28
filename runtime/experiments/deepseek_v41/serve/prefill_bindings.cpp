@@ -453,7 +453,12 @@ class SpanTiming final {
 // that collective's event, and every call records it. (NCCL on one
 // communicator from two unordered streams can deadlock; the RDMA rings order
 // their own calls too.) Shared by the driver's and the FFN's HookCollective;
-// absent (nullptr) without deferred tails, so nothing changes then.
+// absent (nullptr) without deferred tails, so nothing changes then. Active
+// only while a tail is in flight (enable() right before a deferring attention
+// call, disable() at the join): a tail's gather already follows every earlier
+// collective through the tail's `ready` event, so the order only has to hold
+// the prefill stream's later collectives behind it; outside that window (the
+// FFN's own side-stream gathers, verify spans, decode) nothing is added.
 class CollectiveOrder final {
  public:
   CollectiveOrder() { cu(cuEventCreate(&event_, CU_EVENT_DISABLE_TIMING), "collective order event failed"); }
@@ -462,10 +467,18 @@ class CollectiveOrder final {
   }
   CollectiveOrder(const CollectiveOrder&) = delete;
   CollectiveOrder& operator=(const CollectiveOrder&) = delete;
+  void enable() noexcept {
+    if (enabled_) return;
+    enabled_ = true;
+    recorded_ = false;
+  }
+  void disable() noexcept { enabled_ = false; }
   void before(CUstream stream) {
-    if (recorded_ && stream != last_) cu(cuStreamWaitEvent(stream, event_, 0), "collective order wait failed");
+    if (enabled_ && recorded_ && stream != last_)
+      cu(cuStreamWaitEvent(stream, event_, 0), "collective order wait failed");
   }
   void after(CUstream stream) {
+    if (!enabled_) return;
     cu(cuEventRecord(event_, stream), "collective order record failed");
     last_ = stream;
     recorded_ = true;
@@ -474,7 +487,7 @@ class CollectiveOrder final {
  private:
   CUevent event_{};
   CUstream last_{};
-  bool recorded_{};
+  bool enabled_{}, recorded_{};
 };
 
 // ---- TP-N collective over the harness's C hooks -----------------------------
@@ -1351,6 +1364,7 @@ class V41Model final : public JointModelPort {
       }
     }
     if (args.defer == nullptr) join_deferred();
+    else if (order_) order_->enable();  // the tail's gather is issued inside this call
     launch_attention(args);
     if (args.defer != nullptr) {
       defer_pending_ = true;
@@ -1364,6 +1378,7 @@ class V41Model final : public JointModelPort {
     if (!defer_pending_) return;
     cu(cuStreamWaitEvent(stream_, defer_done_, 0), "deferred tail join failed");
     defer_pending_ = false;
+    if (order_) order_->disable();
   }
   [[nodiscard]] std::shared_ptr<CollectiveOrder> collective_order() const noexcept { return order_; }
   [[nodiscard]] std::uint64_t deferred_tails() const noexcept { return deferred_tails_; }
