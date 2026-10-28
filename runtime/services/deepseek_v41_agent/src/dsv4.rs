@@ -465,6 +465,7 @@ pub fn render_segments(
                     include_thinking,
                     &defaults,
                 ),
+                reasoning_dropped: thinking && !include_thinking,
             });
         } else if Some(index) == first_user {
             // The first user message ends before a generation prefix it may carry.

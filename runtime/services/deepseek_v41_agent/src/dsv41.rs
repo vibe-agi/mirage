@@ -703,6 +703,8 @@ struct Rendered {
     tail: String,
     /// Assistant messages: the body with canonical tool-call arguments.
     canonical: Option<String>,
+    /// Assistant messages in thinking mode rendered without reasoning.
+    reasoning_dropped: bool,
 }
 
 fn render_one(
@@ -753,6 +755,7 @@ fn render_one(
 
     let mut body = String::new();
     let mut canonical = None;
+    let mut reasoning_dropped = false;
     match role.and_then(Value::as_str) {
         Some("system") => {
             if index > 0 {
@@ -832,6 +835,7 @@ fn render_one(
             let include_thinking = thinking
                 && !previous_task
                 && (!drop_thinking || last_user.is_none_or(|last| index > last));
+            reasoning_dropped = thinking && !include_thinking;
             let mut calls = Vec::new();
             let mut canonical_calls = Vec::new();
             for (name, arguments) in tool_calls.iter().flatten() {
@@ -902,6 +906,7 @@ fn render_one(
         body,
         tail,
         canonical,
+        reasoning_dropped,
     })
 }
 
@@ -964,6 +969,7 @@ pub fn render_segments(
             Some(canonical) => segments.push(Segment::AssistantBody {
                 text: rendered.body,
                 canonical,
+                reasoning_dropped: rendered.reasoning_dropped,
             }),
             None => segments.push(Segment::Text(rendered.body)),
         }
@@ -1337,7 +1343,7 @@ mod tests {
         let body = segments
             .iter()
             .find_map(|segment| match segment {
-                Segment::AssistantBody { text, canonical } => Some((text.clone(), canonical.clone())),
+                Segment::AssistantBody { text, canonical, .. } => Some((text.clone(), canonical.clone())),
                 _ => None,
             })
             .unwrap();

@@ -1693,3 +1693,33 @@ async fn an_early_start_reports_planned_cache_hits_and_logs_the_achieved_reuse()
     assert_eq!(log_field(&line, "cached="), reused.to_string(), "{line}");
     assert_eq!(log_field(&line, "kept="), (prompt - 1).to_string(), "{line}");
 }
+
+#[tokio::test]
+async fn earlier_rounds_rendered_without_reasoning_are_not_splice_misses() {
+    // Without tools the official drop_thinking renders assistant turns before
+    // the last user message without their reasoning: no recorded turn can
+    // match them, so they are neither spliced nor counted as misses.
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let config = ServiceConfig { log_capture: Some(log.clone()), ..test_config() };
+    let h = harness_with(replies(&["Hm.</think>First answer.", "Ok.</think>Second answer."]), mock_config(), config);
+    let ask = |messages: Value| json!({"model": "m", "max_tokens": 64, "thinking": {"type": "enabled"}, "messages": messages});
+    let (_, body) = post(&h.app, "/v1/messages", ask(json!([{"role": "user", "content": "one"}]))).await;
+    let first: Value = serde_json::from_str(&body).unwrap();
+    let (_, body) = post(&h.app, "/v1/messages", ask(json!([
+        {"role": "user", "content": "one"},
+        {"role": "assistant", "content": first["content"]},
+        {"role": "user", "content": "two"}
+    ]))).await;
+    let second: Value = serde_json::from_str(&body).unwrap();
+    let line = log.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(splice_fields(&line), ("0", "0", "-"), "{line}");
+    post(&h.app, "/v1/messages", ask(json!([
+        {"role": "user", "content": "one"},
+        {"role": "assistant", "content": first["content"]},
+        {"role": "user", "content": "two"},
+        {"role": "assistant", "content": second["content"]},
+        {"role": "user", "content": "three"}
+    ]))).await;
+    let line = log.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(splice_fields(&line), ("0", "0", "-"), "{line}");
+}

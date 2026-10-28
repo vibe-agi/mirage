@@ -962,7 +962,7 @@ impl V4Service {
         for segment in segments {
             match segment {
                 Segment::Text(part) => text.push_str(part),
-                Segment::AssistantBody { text: body, canonical } => {
+                Segment::AssistantBody { text: body, canonical, reasoning_dropped } => {
                     let boundary = text.is_empty()
                         || SPLICE_ANCHORS.iter().any(|token| text.ends_with(token));
                     match self.inner.splice.lookup(body, canonical) {
@@ -972,7 +972,7 @@ impl V4Service {
                             count.spliced += 1;
                         }
                         _ => {
-                            if self.inner.splice.mode() != SpliceMode::Off {
+                            if self.inner.splice.mode() != SpliceMode::Off && !reasoning_dropped {
                                 count.missed += 1;
                                 count.first_miss.get_or_insert(turns);
                             }
@@ -1009,7 +1009,7 @@ impl V4Service {
         for segment in &segments {
             let bytes = match segment {
                 Segment::Text(text) => text.len(),
-                Segment::AssistantBody { text, canonical } => text.len().saturating_add(canonical.len()),
+                Segment::AssistantBody { text, canonical, .. } => text.len().saturating_add(canonical.len()),
                 Segment::Boundary => 0,
             };
             lease.try_charge(bytes).map_err(|error| self.submit_error(&prepared.meta, error))?;
