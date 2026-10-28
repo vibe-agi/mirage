@@ -184,3 +184,29 @@ build machine in windows, gates, and decides. Results and decisions are appended
   greedy drop), export to a patched checkpoint source the unchanged H8 build packages (`h8_bc70.sh FT_PATCH=`; same
   sizes, so the H8 reserve). Runbook, hyperparameters and risks: `2026-10-27-d1-drafter-finetune.md`. No GPU step has
   run yet.
+- **Window 10 (2026-10-28): D1 drafter fine-tune pilot** — ran end to end on bc70 (train 2,961 steps / 59 min; the
+  hold-out guard kept 103 of 176 traces, ≈ 47K anchors vs the plan's 0.5M). Hold-out tokens/verify (capped): sampled
+  3.9536 → 3.9639 (+0.26 %, SE ±0.015), greedy 4.3509 → 4.3346 (−0.38 %) → **do not ship**. Converter fixes merged
+  (21aead3 pairing, 8ce879b chunked-prefill rows, 320e26f epochs). A future attempt needs ~10× the data or a different
+  objective.
+
+## Round close (2026-10-28)
+
+| ID | Decision | Effect |
+| --- | --- | --- |
+| M0a/M0 | done | prefill profile; real replays are the benchmark |
+| P1a lever 1 (prefill bulk RDMA ring) | **deployed** | cold TTFT −9..−12 %; decode unchanged |
+| P1a lever 2 (sub-chunk overlap) | discarded | ≤ 1.5 % |
+| P1b (attention bench + ncu) | done | measurement tooling; targets ranked |
+| K1 (WO-A / compressor tile 2) | discarded | byte-exact; < 1 % TTFT (WO-A spills) |
+| KV1 (frontend turn store, bank choice, stream progress) | **deployed** | targets 82 % avoidable-miss share; re-measure from logs |
+| KV2 (checkpoint hints + 10 per bank) | **deployed** | restores land near the divergence |
+| S1 / S2 (paged prefetch, shm collective) | discarded as defaults | −8 % / −15 % on 2 Sparks |
+| S4 (stream-ordered collective) | **default on 1 machine** | +24.6 % on 1 Spark; noise on 2 |
+| D1 (drafter fine-tune) | do not ship | no measurable acceptance change |
+| P2 | folded into KV | |
+| S3, E1, KV3, KV4 | deferred | S3/E1 need new design (and E1 hardware); KV3/KV4 after a week of KV1 logs |
+
+Open findings: 2-Spark socket decode 5.64 (w6) → ~5.2 (w8) unexplained; stale /dev/shm segments from S2; WO-A needs a
+register-lean design to beat its 2.5× floor; the ratio-2 compressor tile 2 is ×1.88 on its own (worth folding into a
+later prefill kernel change).
