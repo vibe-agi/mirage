@@ -1,0 +1,165 @@
+== ncu-l20-p49152-uniform.raw.csv (dur in ms)
+fp8_gemm_tile                grid     (4, 32, 1) dur      0.5 sm%     24.6 mem%     54.4 l2hit%     90.1 warps%     16.3 tensor%     23.6 fma%     14.1 | stalls wait 1.7, mio_throttle 1.5, selected 1.0
+Tile<16, 8, 1, 4, 12, 8, 1,  grid    (688, 1, 1) dur      1.6 sm%     63.6 mem%     44.3 l2hit%     93.5 warps%     16.5 tensor%      0.0 fma%     56.6 | stalls selected 1.0, not_selected 0.8, dispatch_stall 0.2
+gemvx_v16_kernel             grid   (8192, 1, 1) dur      0.2 sm%     54.8 mem%     69.1 l2hit%     97.3 warps%     89.3 tensor%      0.0 fma%     27.9 | stalls long_scoreboard 8.1, short_scoreboard 3.9, wait 1.9
+fp8_gemm_tile                grid    (10, 32, 1) dur      0.9 sm%     32.0 mem%     70.8 l2hit%     95.1 warps%     15.5 tensor%     26.8 fma%     16.0 | stalls wait 1.7, mio_throttle 1.2, selected 1.0
+fp8_gemm_tile                grid    (64, 32, 1) dur      1.6 sm%     33.0 mem%     70.4 l2hit%     94.2 warps%     16.6 tensor%     26.0 fma%     16.1 | stalls wait 1.7, selected 1.0, mio_throttle 0.9
+fp8_gemm_tile                grid      (8, 8, 1) dur      0.1 sm%     16.4 mem%     34.9 l2hit%     90.1 warps%     17.7 tensor%     22.7 fma%     14.1 | stalls wait 1.7, selected 1.0, mio_throttle 1.0
+Tile<32, 8, 2, 4, 12, 8, 1,  grid     (22, 1, 1) dur      0.1 sm%     16.1 mem%     11.2 l2hit%     41.7 warps%     18.5 tensor%      0.0 fma%     31.8 | stalls selected 1.0, branch_resolving 0.7, not_selected 0.6
+fp8_gemm_tile                grid      (8, 8, 1) dur      0.1 sm%     16.2 mem%     34.5 l2hit%     90.0 warps%     18.4 tensor%     23.3 fma%     14.4 | stalls wait 1.7, selected 1.0, mio_throttle 0.9
+Tile<32, 8, 2, 4, 12, 8, 1,  grid     (22, 1, 1) dur      0.1 sm%     16.4 mem%     11.4 l2hit%     41.7 warps%     23.9 tensor%      0.0 fma%     41.1 | stalls selected 1.0, branch_resolving 0.9, long_scoreboard 0.7
+fp8_gemm_tile                grid      (8, 8, 1) dur      0.1 sm%     15.5 mem%     33.0 l2hit%     90.0 warps%     18.8 tensor%     23.2 fma%     14.3 | stalls wait 1.7, selected 1.0, mio_throttle 1.0
+Tile<32, 8, 2, 4, 12, 8, 1,  grid     (22, 1, 1) dur      0.1 sm%     15.9 mem%     11.1 l2hit%     41.7 warps%     19.7 tensor%      0.0 fma%     33.3 | stalls selected 1.0, branch_resolving 0.8, long_scoreboard 0.7
+fp8_gemm_tile                grid      (8, 8, 1) dur      0.1 sm%     16.2 mem%     34.5 l2hit%     90.1 warps%     18.2 tensor%     22.8 fma%     14.1 | stalls wait 1.7, mio_throttle 1.0, selected 1.0
+Tile<32, 8, 2, 4, 12, 8, 1,  grid     (22, 1, 1) dur      0.1 sm%     15.8 mem%     11.0 l2hit%     41.7 warps%     19.1 tensor%      0.0 fma%     33.4 | stalls selected 1.0, branch_resolving 0.9, long_scoreboard 0.8
+batch_scores_kernel<8, 4>    grid  (128, 196, 1) dur     14.1 sm%     28.5 mem%     28.5 l2hit%     98.6 warps%     16.7 tensor%     28.2 fma%      7.9 | stalls wait 3.4, short_scoreboard 1.6, selected 1.0
+select_single_kernel<2>      grid   (1024, 1, 1) dur      0.9 sm%     47.7 mem%     47.7 l2hit%     14.5 warps%     64.5 tensor%      0.0 fma%      3.3 | stalls long_scoreboard 5.7, barrier 3.9, wait 3.4
+select_hist_hi_kernel<0>     grid   (1, 1024, 1) dur      0.5 sm%     12.4 mem%     11.7 l2hit%      0.1 warps%     96.7 tensor%      0.0 fma%      0.1 | stalls long_scoreboard 75.0, mio_throttle 16.3, short_scoreboard 4.7
+select_hist_lo_kernel<0>     grid   (1, 1024, 1) dur      0.5 sm%     14.1 mem%     11.5 l2hit%      0.1 warps%     96.8 tensor%      0.0 fma%      0.8 | stalls long_scoreboard 52.6, mio_throttle 11.5, barrier 3.6
+select_collect_kernel<0>     grid   (1, 1024, 1) dur      0.9 sm%     46.5 mem%     43.9 l2hit%     19.2 warps%     85.5 tensor%      0.0 fma%      2.2 | stalls long_scoreboard 11.9, barrier 4.8, wait 2.7
+select_finalize_kernel<0>    grid   (1024, 1, 1) dur      0.3 sm%     34.7 mem%     32.8 l2hit%      2.3 warps%     66.0 tensor%      0.0 fma%      2.2 | stalls barrier 11.5, wait 3.2, short_scoreboard 1.6
+sparse_rows                  grid   (4096, 1, 1) dur      8.9 sm%     12.1 mem%     17.2 l2hit%     50.4 warps%     16.6 tensor%      9.2 fma%      1.8 | stalls long_scoreboard 13.7, barrier 3.4, wait 2.6
+Tile<32, 8, 2, 4, 12, 8, 1,  grid   (2752, 1, 1) dur      3.3 sm%     55.8 mem%     38.8 l2hit%     97.1 warps%     16.4 tensor%      0.0 fma%     43.6 | stalls selected 1.0, not_selected 0.7, barrier 0.6
+Tile<32, 8, 2, 4, 12, 8, 1,  grid   (2752, 1, 1) dur      3.3 sm%     56.0 mem%     38.7 l2hit%     97.1 warps%     16.4 tensor%      0.0 fma%     43.5 | stalls selected 1.0, not_selected 0.7, barrier 0.6
+fp8_gemm_tile                grid    (40, 32, 1) dur      1.6 sm%     32.3 mem%     70.4 l2hit%     96.6 warps%     17.1 tensor%     27.3 fma%     16.6 | stalls wait 1.7, mio_throttle 1.0, selected 1.0
+fp8_gemm_tile                grid     (4, 32, 1) dur      0.5 sm%     26.5 mem%     58.4 l2hit%     90.1 warps%     15.9 tensor%     24.0 fma%     14.4 | stalls wait 1.7, mio_throttle 1.6, long_scoreboard 1.1
+Tile<16, 8, 1, 4, 12, 8, 1,  grid    (688, 1, 1) dur      1.6 sm%     62.8 mem%     44.0 l2hit%     93.5 warps%     16.7 tensor%      0.0 fma%     56.7 | stalls selected 1.0, not_selected 0.8, dispatch_stall 0.2
+gemvx_v16_kernel             grid   (8192, 1, 1) dur      0.2 sm%     54.5 mem%     68.7 l2hit%     96.9 warps%     90.7 tensor%      0.0 fma%     28.2 | stalls long_scoreboard 8.4, short_scoreboard 3.8, wait 1.9
+fp8_gemm_tile                grid    (10, 32, 1) dur      0.9 sm%     31.6 mem%     69.6 l2hit%     95.1 warps%     15.8 tensor%     26.9 fma%     16.1 | stalls wait 1.7, mio_throttle 1.2, selected 1.0
+fp8_gemm_tile                grid    (64, 32, 1) dur      1.6 sm%     32.7 mem%     69.5 l2hit%     94.2 warps%     16.9 tensor%     26.1 fma%     16.1 | stalls wait 1.7, mio_throttle 1.1, selected 1.0
+fp8_gemm_tile                grid      (8, 8, 1) dur      0.1 sm%     15.4 mem%     32.7 l2hit%     90.1 warps%     18.7 tensor%     23.2 fma%     14.4 | stalls wait 1.7, selected 1.0, mio_throttle 0.9
+Tile<32, 8, 2, 4, 12, 8, 1,  grid     (22, 1, 1) dur      0.1 sm%     15.9 mem%     11.0 l2hit%     41.6 warps%     19.5 tensor%      0.0 fma%     32.6 | stalls selected 1.0, branch_resolving 0.8, not_selected 0.6
+== ncu-l21-mhc.raw.csv (dur in us)
+mhc_mix_rows                 grid     (50, 4, 8) dur    123.5 sm%     32.4 mem%     32.4 l2hit%     83.0 warps%     47.7 tensor%      0.0 fma%     21.2 | stalls long_scoreboard 2.5, short_scoreboard 2.3, lg_throttle 1.6
+hc_pre_norm_rows             grid    (256, 1, 1) dur     54.2 sm%      6.2 mem%     14.1 l2hit%     13.5 warps%     88.3 tensor%      0.0 fma%      3.0 | stalls long_scoreboard 90.4, barrier 26.8, mio_throttle 9.7
+mhc_mix_rows                 grid     (50, 4, 8) dur    113.8 sm%     35.1 mem%     35.1 l2hit%     82.3 warps%     43.2 tensor%      0.0 fma%     20.8 | stalls long_scoreboard 2.5, short_scoreboard 2.3, lg_throttle 1.5
+hc_pre_norm_rows             grid    (256, 1, 1) dur     53.9 sm%      6.3 mem%     14.1 l2hit%     11.7 warps%     93.0 tensor%      0.0 fma%      3.0 | stalls long_scoreboard 89.6, barrier 27.4, mio_throttle 11.4
+mhc_mix_rows                 grid     (50, 4, 8) dur    121.1 sm%     32.8 mem%     32.8 l2hit%     82.8 warps%     45.0 tensor%      0.0 fma%     21.1 | stalls long_scoreboard 2.5, short_scoreboard 2.3, lg_throttle 1.6
+== ncu-l21-p4096-uniform.raw.csv (dur in ms)
+fp8_gemm_tile                grid     (4, 32, 1) dur      0.5 sm%     24.3 mem%     53.6 l2hit%     90.1 warps%     17.1 tensor%     24.1 fma%     14.4 | stalls wait 1.7, mio_throttle 1.6, selected 1.0
+fp8_gemm_tile                grid    (10, 32, 1) dur      0.9 sm%     31.8 mem%     70.2 l2hit%     95.0 warps%     15.7 tensor%     27.0 fma%     16.1 | stalls wait 1.7, mio_throttle 1.1, long_scoreboard 1.0
+fp8_gemm_tile                grid    (64, 32, 1) dur      1.6 sm%     32.5 mem%     69.1 l2hit%     94.9 warps%     14.4 tensor%     22.2 fma%     13.7 | stalls wait 1.7, selected 1.0, mio_throttle 1.0
+sparse_rows                  grid   (4096, 1, 1) dur      5.4 sm%     19.9 mem%     28.4 l2hit%     94.4 warps%     16.7 tensor%     15.2 fma%      2.9 | stalls long_scoreboard 6.5, wait 2.6, short_scoreboard 1.4
+Tile<32, 8, 2, 4, 12, 8, 1,  grid   (2752, 1, 1) dur      3.3 sm%     55.8 mem%     38.7 l2hit%     97.1 warps%     15.3 tensor%      0.0 fma%     40.4 | stalls selected 1.0, not_selected 0.7, barrier 0.6
+Tile<32, 8, 2, 4, 12, 8, 1,  grid   (2752, 1, 1) dur      3.4 sm%     54.7 mem%     37.9 l2hit%     97.1 warps%     17.2 tensor%      0.0 fma%     44.4 | stalls selected 1.0, not_selected 0.7, barrier 0.5
+fp8_gemm_tile                grid    (40, 32, 1) dur      1.5 sm%     32.4 mem%     70.8 l2hit%     95.8 warps%     16.5 tensor%     26.6 fma%     16.2 | stalls wait 1.7, selected 1.0, mio_throttle 1.0
+fp8_gemm_tile                grid     (4, 32, 1) dur      0.5 sm%     24.3 mem%     53.7 l2hit%     90.1 warps%     16.7 tensor%     23.8 fma%     14.2 | stalls mio_throttle 1.7, wait 1.7, selected 1.0
+fp8_gemm_tile                grid    (10, 32, 1) dur      0.9 sm%     31.6 mem%     69.8 l2hit%     95.0 warps%     16.9 tensor%     28.7 fma%     17.2 | stalls wait 1.7, mio_throttle 1.2, selected 1.0
+fp8_gemm_tile                grid    (64, 32, 1) dur      1.6 sm%     33.1 mem%     70.3 l2hit%     94.9 warps%     16.7 tensor%     26.1 fma%     16.1 | stalls wait 1.7, selected 1.0, mio_throttle 1.0
+sparse_rows                  grid   (4096, 1, 1) dur      5.4 sm%     19.9 mem%     28.4 l2hit%     94.4 warps%     16.7 tensor%     15.2 fma%      2.9 | stalls long_scoreboard 6.6, wait 2.6, short_scoreboard 1.4
+Tile<32, 8, 2, 4, 12, 8, 1,  grid   (2752, 1, 1) dur      3.3 sm%     55.8 mem%     38.8 l2hit%     97.1 warps%     16.4 tensor%      0.0 fma%     43.3 | stalls selected 1.0, not_selected 0.7, barrier 0.6
+Tile<32, 8, 2, 4, 12, 8, 1,  grid   (2752, 1, 1) dur      3.3 sm%     55.8 mem%     38.8 l2hit%     97.1 warps%     16.4 tensor%      0.0 fma%     43.5 | stalls selected 1.0, not_selected 0.7, barrier 0.6
+fp8_gemm_tile                grid    (40, 32, 1) dur      1.6 sm%     31.7 mem%     69.3 l2hit%     96.0 warps%     16.8 tensor%     26.7 fma%     16.2 | stalls wait 1.7, selected 1.0, mio_throttle 0.9
+fp8_gemm_tile                grid     (4, 32, 1) dur      0.5 sm%     24.5 mem%     54.1 l2hit%     90.1 warps%     16.9 tensor%     24.2 fma%     14.4 | stalls wait 1.7, mio_throttle 1.6, long_scoreboard 1.1
+fp8_gemm_tile                grid    (10, 32, 1) dur      0.9 sm%     32.1 mem%     70.9 l2hit%     95.0 warps%     16.6 tensor%     28.7 fma%     17.2 | stalls wait 1.7, mio_throttle 1.2, selected 1.0
+fp8_gemm_tile                grid    (64, 32, 1) dur      1.6 sm%     31.9 mem%     67.8 l2hit%     95.0 warps%     16.9 tensor%     25.6 fma%     15.8 | stalls wait 1.7, mio_throttle 1.4, selected 1.0
+sparse_rows                  grid   (4096, 1, 1) dur      5.4 sm%     19.9 mem%     28.4 l2hit%     94.4 warps%     16.7 tensor%     15.2 fma%      2.9 | stalls long_scoreboard 6.7, wait 2.6, short_scoreboard 1.4
+Tile<32, 8, 2, 4, 12, 8, 1,  grid   (2752, 1, 1) dur      3.3 sm%     55.4 mem%     38.8 l2hit%     97.1 warps%     16.5 tensor%      0.0 fma%     43.9 | stalls selected 1.0, not_selected 0.7, barrier 0.6
+Tile<32, 8, 2, 4, 12, 8, 1,  grid   (2752, 1, 1) dur      3.3 sm%     55.8 mem%     38.8 l2hit%     97.1 warps%     15.2 tensor%      0.0 fma%     40.2 | stalls selected 1.0, not_selected 0.7, barrier 0.6
+fp8_gemm_tile                grid    (40, 32, 1) dur      1.6 sm%     32.2 mem%     70.4 l2hit%     96.0 warps%     16.5 tensor%     26.4 fma%     16.0 | stalls wait 1.7, mio_throttle 1.1, selected 1.0
+== ncu-l21-p49152-local.raw.csv (dur in ms)
+fp8_gemm_tile                grid     (4, 32, 1) dur      0.5 sm%     26.1 mem%     57.4 l2hit%     90.0 warps%     17.3 tensor%     25.6 fma%     15.3 | stalls wait 1.7, mio_throttle 1.5, long_scoreboard 1.0
+fp8_gemm_tile                grid    (10, 32, 1) dur      0.9 sm%     31.9 mem%     70.3 l2hit%     95.1 warps%     15.5 tensor%     26.6 fma%     15.9 | stalls wait 1.7, mio_throttle 1.2, selected 1.0
+fp8_gemm_tile                grid    (64, 32, 1) dur      1.6 sm%     32.5 mem%     69.2 l2hit%     93.2 warps%     16.1 tensor%     24.9 fma%     15.4 | stalls wait 1.7, mio_throttle 1.4, selected 1.0
+sparse_rows                  grid   (4096, 1, 1) dur      5.3 sm%     20.2 mem%     28.8 l2hit%     94.6 warps%     16.6 tensor%     15.3 fma%      3.0 | stalls long_scoreboard 6.3, wait 2.6, short_scoreboard 1.4
+Tile<32, 8, 2, 4, 12, 8, 1,  grid   (2752, 1, 1) dur      3.3 sm%     55.9 mem%     38.9 l2hit%     97.1 warps%     16.3 tensor%      0.0 fma%     43.4 | stalls selected 1.0, not_selected 0.7, barrier 0.6
+Tile<32, 8, 2, 4, 12, 8, 1,  grid   (2752, 1, 1) dur      3.3 sm%     56.2 mem%     38.8 l2hit%     97.0 warps%     16.4 tensor%      0.0 fma%     43.2 | stalls selected 1.0, not_selected 0.7, barrier 0.5
+fp8_gemm_tile                grid    (40, 32, 1) dur      1.5 sm%     32.5 mem%     71.0 l2hit%     96.2 warps%     16.2 tensor%     26.5 fma%     16.1 | stalls wait 1.7, selected 1.0, mio_throttle 0.9
+fp8_gemm_tile                grid     (4, 32, 1) dur      0.4 sm%     26.8 mem%     59.0 l2hit%     90.0 warps%     16.5 tensor%     25.3 fma%     15.1 | stalls wait 1.7, mio_throttle 1.5, long_scoreboard 1.1
+fp8_gemm_tile                grid    (10, 32, 1) dur      0.9 sm%     31.7 mem%     69.8 l2hit%     95.1 warps%     16.7 tensor%     28.5 fma%     17.0 | stalls wait 1.7, mio_throttle 1.3, selected 1.0
+fp8_gemm_tile                grid    (64, 32, 1) dur      1.6 sm%     32.6 mem%     69.2 l2hit%     93.1 warps%     16.2 tensor%     25.0 fma%     15.5 | stalls wait 1.7, selected 1.0, mio_throttle 0.9
+sparse_rows                  grid   (4096, 1, 1) dur      5.3 sm%     20.2 mem%     28.8 l2hit%     94.6 warps%     16.6 tensor%     15.3 fma%      3.0 | stalls long_scoreboard 7.2, wait 2.6, short_scoreboard 1.4
+Tile<32, 8, 2, 4, 12, 8, 1,  grid   (2752, 1, 1) dur      3.3 sm%     56.4 mem%     38.9 l2hit%     97.1 warps%     16.8 tensor%      0.0 fma%     44.4 | stalls selected 1.0, not_selected 0.7, barrier 0.5
+Tile<32, 8, 2, 4, 12, 8, 1,  grid   (2752, 1, 1) dur      3.3 sm%     56.0 mem%     38.8 l2hit%     97.1 warps%     16.4 tensor%      0.0 fma%     43.3 | stalls selected 1.0, not_selected 0.7, barrier 0.6
+fp8_gemm_tile                grid    (40, 32, 1) dur      1.5 sm%     32.9 mem%     71.8 l2hit%     96.2 warps%     16.4 tensor%     27.0 fma%     16.4 | stalls wait 1.7, selected 1.0, mio_throttle 1.0
+fp8_gemm_tile                grid     (4, 32, 1) dur      0.5 sm%     25.8 mem%     56.8 l2hit%     90.0 warps%     17.3 tensor%     25.3 fma%     15.1 | stalls wait 1.7, mio_throttle 1.5, selected 1.0
+fp8_gemm_tile                grid    (10, 32, 1) dur      0.9 sm%     31.8 mem%     70.2 l2hit%     95.1 warps%     15.7 tensor%     27.0 fma%     16.2 | stalls wait 1.7, mio_throttle 1.3, selected 1.0
+fp8_gemm_tile                grid    (64, 32, 1) dur      1.6 sm%     32.9 mem%     69.8 l2hit%     93.7 warps%     16.9 tensor%     26.3 fma%     16.3 | stalls wait 1.7, mio_throttle 1.3, selected 1.0
+sparse_rows                  grid   (4096, 1, 1) dur      5.4 sm%     20.1 mem%     28.7 l2hit%     94.6 warps%     15.5 tensor%     14.3 fma%      2.8 | stalls long_scoreboard 6.3, wait 2.6, short_scoreboard 1.4
+Tile<32, 8, 2, 4, 12, 8, 1,  grid   (2752, 1, 1) dur      3.3 sm%     55.1 mem%     38.7 l2hit%     97.1 warps%     16.5 tensor%      0.0 fma%     43.6 | stalls selected 1.0, not_selected 0.7, barrier 0.6
+Tile<32, 8, 2, 4, 12, 8, 1,  grid   (2752, 1, 1) dur      3.3 sm%     55.6 mem%     38.8 l2hit%     97.0 warps%     16.4 tensor%      0.0 fma%     43.5 | stalls selected 1.0, not_selected 0.7, barrier 0.6
+fp8_gemm_tile                grid    (40, 32, 1) dur      1.6 sm%     32.0 mem%     69.8 l2hit%     96.2 warps%     16.7 tensor%     26.6 fma%     16.2 | stalls wait 1.7, mio_throttle 1.0, selected 1.0
+== ncu-l21-p49152-uniform.raw.csv (dur in ms)
+fp8_gemm_tile                grid     (4, 32, 1) dur      0.5 sm%     24.6 mem%     54.3 l2hit%     90.0 warps%     16.7 tensor%     23.8 fma%     14.3 | stalls wait 1.7, mio_throttle 1.4, long_scoreboard 1.0
+fp8_gemm_tile                grid    (10, 32, 1) dur      1.0 sm%     30.0 mem%     66.2 l2hit%     95.1 warps%     16.5 tensor%     26.5 fma%     15.9 | stalls wait 1.7, mio_throttle 1.2, selected 1.0
+fp8_gemm_tile                grid    (64, 32, 1) dur      1.7 sm%     31.6 mem%     67.3 l2hit%     94.9 warps%     17.5 tensor%     26.2 fma%     16.2 | stalls wait 1.7, mio_throttle 1.0, selected 1.0
+sparse_rows                  grid   (4096, 1, 1) dur      9.1 sm%     11.9 mem%     16.9 l2hit%     49.4 warps%     16.6 tensor%      9.0 fma%      1.7 | stalls long_scoreboard 14.1, wait 2.6, barrier 2.3
+Tile<32, 8, 2, 4, 12, 8, 1,  grid   (2752, 1, 1) dur      3.3 sm%     55.3 mem%     38.7 l2hit%     97.1 warps%     16.7 tensor%      0.0 fma%     44.4 | stalls selected 1.0, not_selected 0.7, barrier 0.6
+Tile<32, 8, 2, 4, 12, 8, 1,  grid   (2752, 1, 1) dur      3.3 sm%     55.3 mem%     38.6 l2hit%     97.1 warps%     15.6 tensor%      0.0 fma%     41.2 | stalls selected 1.0, not_selected 0.7, barrier 0.6
+fp8_gemm_tile                grid    (40, 32, 1) dur      1.5 sm%     32.4 mem%     70.8 l2hit%     96.4 warps%     16.4 tensor%     26.5 fma%     16.1 | stalls wait 1.7, mio_throttle 1.0, selected 1.0
+fp8_gemm_tile                grid     (4, 32, 1) dur      0.4 sm%     26.6 mem%     58.7 l2hit%     90.1 warps%     15.5 tensor%     23.5 fma%     14.1 | stalls wait 1.7, mio_throttle 1.5, selected 1.0
+fp8_gemm_tile                grid    (10, 32, 1) dur      0.9 sm%     31.8 mem%     70.1 l2hit%     95.1 warps%     15.8 tensor%     27.0 fma%     16.2 | stalls wait 1.7, mio_throttle 1.2, long_scoreboard 1.1
+fp8_gemm_tile                grid    (64, 32, 1) dur      1.6 sm%     31.9 mem%     68.0 l2hit%     94.9 warps%     16.8 tensor%     25.6 fma%     15.8 | stalls wait 1.7, mio_throttle 1.0, selected 1.0
+sparse_rows                  grid   (4096, 1, 1) dur      9.1 sm%     11.9 mem%     16.8 l2hit%     49.3 warps%     15.6 tensor%      8.5 fma%      1.6 | stalls long_scoreboard 14.1, wait 2.6, barrier 2.4
+Tile<32, 8, 2, 4, 12, 8, 1,  grid   (2752, 1, 1) dur      3.3 sm%     56.1 mem%     38.7 l2hit%     97.1 warps%     15.0 tensor%      0.0 fma%     39.5 | stalls selected 1.0, not_selected 0.7, barrier 0.6
+Tile<32, 8, 2, 4, 12, 8, 1,  grid   (2752, 1, 1) dur      3.3 sm%     55.7 mem%     38.8 l2hit%     97.1 warps%     16.4 tensor%      0.0 fma%     43.4 | stalls selected 1.0, not_selected 0.7, barrier 0.6
+fp8_gemm_tile                grid    (40, 32, 1) dur      1.6 sm%     32.3 mem%     70.5 l2hit%     96.4 warps%     13.6 tensor%     21.9 fma%     13.3 | stalls wait 1.7, selected 1.0, mio_throttle 1.0
+fp8_gemm_tile                grid     (4, 32, 1) dur      0.5 sm%     24.5 mem%     53.9 l2hit%     90.1 warps%     16.4 tensor%     23.5 fma%     14.1 | stalls wait 1.7, mio_throttle 1.5, selected 1.0
+fp8_gemm_tile                grid    (10, 32, 1) dur      1.0 sm%     30.2 mem%     66.6 l2hit%     95.1 warps%     16.4 tensor%     26.7 fma%     16.0 | stalls wait 1.7, mio_throttle 1.2, selected 1.0
+fp8_gemm_tile                grid    (64, 32, 1) dur      1.6 sm%     32.7 mem%     69.6 l2hit%     95.0 warps%     16.3 tensor%     25.3 fma%     15.6 | stalls wait 1.7, mio_throttle 1.3, selected 1.0
+sparse_rows                  grid   (4096, 1, 1) dur      9.1 sm%     11.9 mem%     16.8 l2hit%     49.4 warps%     16.6 tensor%      9.0 fma%      1.7 | stalls long_scoreboard 14.1, wait 2.6, barrier 2.4
+Tile<32, 8, 2, 4, 12, 8, 1,  grid   (2752, 1, 1) dur      3.3 sm%     55.5 mem%     38.8 l2hit%     97.1 warps%     16.8 tensor%      0.0 fma%     44.5 | stalls selected 1.0, not_selected 0.7, barrier 0.6
+Tile<32, 8, 2, 4, 12, 8, 1,  grid   (2752, 1, 1) dur      3.4 sm%     54.9 mem%     37.8 l2hit%     97.0 warps%     16.8 tensor%      0.0 fma%     43.4 | stalls selected 1.0, not_selected 0.7, barrier 0.5
+fp8_gemm_tile                grid    (40, 32, 1) dur      1.5 sm%     32.7 mem%     71.4 l2hit%     96.4 warps%     15.7 tensor%     25.5 fma%     15.5 | stalls wait 1.7, mio_throttle 1.4, selected 1.0
+== ncu-l24-p49152-local.raw.csv (dur in ms)
+fp8_gemm_tile                grid     (4, 32, 1) dur      0.5 sm%     24.0 mem%     53.1 l2hit%     90.1 warps%     16.9 tensor%     23.7 fma%     14.2 | stalls wait 1.7, mio_throttle 1.5, long_scoreboard 1.1
+fp8_gemm_tile                grid    (10, 32, 1) dur      1.0 sm%     29.9 mem%     66.0 l2hit%     95.1 warps%     14.9 tensor%     24.1 fma%     14.4 | stalls wait 1.7, selected 1.0, mio_throttle 1.0
+fp8_gemm_tile                grid    (64, 32, 1) dur      1.6 sm%     31.8 mem%     67.9 l2hit%     95.4 warps%     16.5 tensor%     24.9 fma%     15.4 | stalls wait 1.7, selected 1.0, mio_throttle 0.9
+fp8_gemm_tile                grid      (8, 8, 1) dur      0.1 sm%     15.6 mem%     33.3 l2hit%     90.0 warps%     17.6 tensor%     21.7 fma%     13.4 | stalls wait 1.7, mio_throttle 1.3, long_scoreboard 1.3
+Tile<32, 8, 2, 4, 12, 8, 1,  grid     (22, 1, 1) dur      0.1 sm%     16.3 mem%     11.5 l2hit%     41.7 warps%     19.5 tensor%      0.0 fma%     34.3 | stalls selected 1.0, branch_resolving 0.7, not_selected 0.6
+fp8_gemm_tile                grid      (8, 8, 1) dur      0.1 sm%     15.4 mem%     32.7 l2hit%     89.9 warps%     20.2 tensor%     21.8 fma%     13.5 | stalls wait 1.7, selected 1.0, barrier 0.8
+Tile<32, 8, 2, 4, 12, 8, 1,  grid     (22, 1, 1) dur      0.1 sm%     18.2 mem%     11.5 l2hit%     41.7 warps%     19.1 tensor%      0.0 fma%     33.2 | stalls selected 1.0, long_scoreboard 0.8, branch_resolving 0.7
+fp8_gemm_tile                grid      (8, 8, 1) dur      0.1 sm%     14.9 mem%     31.9 l2hit%     90.1 warps%     19.9 tensor%     22.3 fma%     13.8 | stalls wait 1.7, selected 1.0, long_scoreboard 0.9
+Tile<32, 8, 2, 4, 12, 8, 1,  grid     (22, 1, 1) dur      0.1 sm%     16.3 mem%     11.5 l2hit%     41.7 warps%     20.2 tensor%      0.0 fma%     35.1 | stalls selected 1.0, not_selected 0.7, wait 0.5
+fp8_gemm_tile                grid      (8, 8, 1) dur      0.1 sm%     15.7 mem%     33.4 l2hit%     90.0 warps%     17.6 tensor%     21.6 fma%     13.4 | stalls wait 1.7, mio_throttle 1.3, selected 1.0
+Tile<32, 8, 2, 4, 12, 8, 1,  grid     (22, 1, 1) dur      0.1 sm%     16.3 mem%     11.4 l2hit%     41.7 warps%     19.2 tensor%      0.0 fma%     34.2 | stalls selected 1.0, branch_resolving 0.9, not_selected 0.6
+candidate_scores_kernel<8, 4 grid (256, 1024, 1) dur     10.3 sm%     38.5 mem%     75.0 l2hit%     99.7 warps%     49.0 tensor%     12.8 fma%      6.3 | stalls long_scoreboard 6.3, mio_throttle 3.1, lg_throttle 3.0
+select_single_kernel<1>      grid   (1024, 1, 1) dur      0.6 sm%     39.0 mem%     39.0 l2hit%      2.0 warps%     66.6 tensor%      0.0 fma%      3.0 | stalls long_scoreboard 5.8, barrier 5.4, wait 2.9
+sparse_rows                  grid   (4096, 1, 1) dur      5.4 sm%     19.8 mem%     28.3 l2hit%     93.5 warps%     16.7 tensor%     15.1 fma%      2.9 | stalls long_scoreboard 6.5, wait 2.6, short_scoreboard 1.4
+Tile<32, 8, 2, 4, 12, 8, 1,  grid   (2752, 1, 1) dur      3.3 sm%     55.7 mem%     38.7 l2hit%     97.1 warps%     16.8 tensor%      0.0 fma%     44.4 | stalls selected 1.0, not_selected 0.7, barrier 0.6
+Tile<32, 8, 2, 4, 12, 8, 1,  grid   (2752, 1, 1) dur      3.3 sm%     56.1 mem%     38.8 l2hit%     97.0 warps%     16.8 tensor%      0.0 fma%     44.4 | stalls selected 1.0, not_selected 0.7, barrier 0.5
+fp8_gemm_tile                grid    (40, 32, 1) dur      1.6 sm%     31.6 mem%     69.0 l2hit%     96.8 warps%     16.6 tensor%     26.1 fma%     15.9 | stalls wait 1.7, selected 1.0, mio_throttle 0.9
+fp8_gemm_tile                grid     (4, 32, 1) dur      0.5 sm%     24.2 mem%     53.3 l2hit%     90.1 warps%     17.8 tensor%     25.1 fma%     15.0 | stalls wait 1.7, mio_throttle 1.5, selected 1.0
+fp8_gemm_tile                grid    (10, 32, 1) dur      0.9 sm%     31.8 mem%     70.3 l2hit%     95.0 warps%     15.6 tensor%     26.7 fma%     16.0 | stalls wait 1.7, selected 1.0, mio_throttle 1.0
+fp8_gemm_tile                grid    (64, 32, 1) dur      1.7 sm%     31.6 mem%     67.1 l2hit%     95.4 warps%     14.7 tensor%     22.0 fma%     13.6 | stalls wait 1.7, long_scoreboard 1.0, selected 1.0
+fp8_gemm_tile                grid      (8, 8, 1) dur      0.1 sm%     15.7 mem%     33.5 l2hit%     90.0 warps%     18.2 tensor%     22.6 fma%     14.0 | stalls wait 1.7, mio_throttle 1.3, long_scoreboard 1.1
+Tile<32, 8, 2, 4, 12, 8, 1,  grid     (22, 1, 1) dur      0.1 sm%     16.9 mem%     11.8 l2hit%     41.7 warps%     19.0 tensor%      0.0 fma%     33.7 | stalls selected 1.0, long_scoreboard 0.7, branch_resolving 0.7
+fp8_gemm_tile                grid      (8, 8, 1) dur      0.1 sm%     15.7 mem%     33.5 l2hit%     89.8 warps%     18.5 tensor%     22.4 fma%     13.8 | stalls wait 1.7, selected 1.0, mio_throttle 0.9
+Tile<32, 8, 2, 4, 12, 8, 1,  grid     (22, 1, 1) dur      0.1 sm%     16.1 mem%     11.3 l2hit%     41.5 warps%     20.9 tensor%      0.0 fma%     36.9 | stalls selected 1.0, branch_resolving 1.0, long_scoreboard 0.7
+fp8_gemm_tile                grid      (8, 8, 1) dur      0.1 sm%     15.9 mem%     33.8 l2hit%     90.0 warps%     17.6 tensor%     21.5 fma%     13.3 | stalls wait 1.7, mio_throttle 1.3, long_scoreboard 1.2
+Tile<32, 8, 2, 4, 12, 8, 1,  grid     (22, 1, 1) dur      0.1 sm%     16.4 mem%     11.6 l2hit%     41.7 warps%     24.8 tensor%      0.0 fma%     43.1 | stalls selected 1.0, branch_resolving 0.8, not_selected 0.7
+fp8_gemm_tile                grid      (8, 8, 1) dur      0.1 sm%     15.6 mem%     33.3 l2hit%     90.0 warps%     17.8 tensor%     21.6 fma%     13.4 | stalls wait 1.7, long_scoreboard 1.1, mio_throttle 1.0
+Tile<32, 8, 2, 4, 12, 8, 1,  grid     (22, 1, 1) dur      0.1 sm%     15.7 mem%     10.9 l2hit%     41.7 warps%     18.1 tensor%      0.0 fma%     30.7 | stalls selected 1.0, not_selected 0.6, long_scoreboard 0.6
+candidate_scores_kernel<8, 4 grid (256, 1024, 1) dur      9.7 sm%     40.8 mem%     79.6 l2hit%     99.6 warps%     46.2 tensor%     12.8 fma%      6.3 | stalls long_scoreboard 5.7, mio_throttle 3.1, lg_throttle 2.8
+select_single_kernel<1>      grid   (1024, 1, 1) dur      0.6 sm%     42.5 mem%     42.5 l2hit%      1.7 warps%     61.2 tensor%      0.0 fma%      3.0 | stalls long_scoreboard 7.4, barrier 5.6, wait 2.9
+== ncu-l24-p49152-uniform.raw.csv (dur in ms)
+fp8_gemm_tile                grid     (4, 32, 1) dur      0.5 sm%     26.3 mem%     58.1 l2hit%     90.1 warps%     17.3 tensor%     25.9 fma%     15.5 | stalls wait 1.7, mio_throttle 1.6, long_scoreboard 1.1
+fp8_gemm_tile                grid    (10, 32, 1) dur      0.9 sm%     32.2 mem%     71.0 l2hit%     95.1 warps%     15.5 tensor%     27.0 fma%     16.2 | stalls wait 1.7, mio_throttle 1.2, selected 1.0
+fp8_gemm_tile                grid    (64, 32, 1) dur      1.6 sm%     33.1 mem%     70.4 l2hit%     95.6 warps%     16.7 tensor%     26.2 fma%     16.2 | stalls wait 1.7, selected 1.0, mio_throttle 0.9
+fp8_gemm_tile                grid      (8, 8, 1) dur      0.1 sm%     15.8 mem%     33.6 l2hit%     90.0 warps%     18.8 tensor%     24.1 fma%     14.9 | stalls wait 1.7, selected 1.0, mio_throttle 0.8
+Tile<32, 8, 2, 4, 12, 8, 1,  grid     (22, 1, 1) dur      0.1 sm%     15.3 mem%     10.6 l2hit%     41.6 warps%     18.8 tensor%      0.0 fma%     32.2 | stalls selected 1.0, branch_resolving 0.9, long_scoreboard 0.8
+fp8_gemm_tile                grid      (8, 8, 1) dur      0.1 sm%     16.1 mem%     34.0 l2hit%     90.0 warps%     17.8 tensor%     22.8 fma%     14.1 | stalls wait 1.7, mio_throttle 1.1, selected 1.0
+Tile<32, 8, 2, 4, 12, 8, 1,  grid     (22, 1, 1) dur      0.1 sm%     15.7 mem%     10.8 l2hit%     41.7 warps%     19.4 tensor%      0.0 fma%     33.1 | stalls selected 1.0, long_scoreboard 0.9, branch_resolving 0.8
+fp8_gemm_tile                grid      (8, 8, 1) dur      0.1 sm%     16.0 mem%     33.9 l2hit%     89.9 warps%     17.3 tensor%     21.9 fma%     13.6 | stalls wait 1.7, mio_throttle 1.2, long_scoreboard 1.1
+Tile<32, 8, 2, 4, 12, 8, 1,  grid     (22, 1, 1) dur      0.1 sm%     16.0 mem%     11.2 l2hit%     41.7 warps%     19.6 tensor%      0.0 fma%     34.7 | stalls selected 1.0, branch_resolving 0.8, not_selected 0.6
+fp8_gemm_tile                grid      (8, 8, 1) dur      0.1 sm%     15.7 mem%     33.3 l2hit%     90.0 warps%     18.1 tensor%     22.7 fma%     14.0 | stalls wait 1.7, mio_throttle 1.1, selected 1.0
+Tile<32, 8, 2, 4, 12, 8, 1,  grid     (22, 1, 1) dur      0.1 sm%     16.2 mem%     11.2 l2hit%     41.7 warps%     18.3 tensor%      0.0 fma%     32.7 | stalls selected 1.0, branch_resolving 0.9, not_selected 0.6
+candidate_scores_kernel<8, 4 grid (256, 1024, 1) dur      9.5 sm%     41.7 mem%     81.3 l2hit%     99.1 warps%     48.9 tensor%     13.9 fma%      6.9 | stalls long_scoreboard 5.8, lg_throttle 3.0, mio_throttle 2.9
+select_single_kernel<1>      grid   (1024, 1, 1) dur      0.5 sm%     43.2 mem%     43.2 l2hit%      1.9 warps%     61.2 tensor%      0.0 fma%      3.1 | stalls long_scoreboard 7.3, barrier 5.4, wait 2.9
+sparse_rows                  grid   (4096, 1, 1) dur      9.2 sm%     11.8 mem%     16.7 l2hit%     49.3 warps%     15.6 tensor%      8.4 fma%      1.6 | stalls long_scoreboard 13.9, wait 2.6, barrier 2.3
+Tile<32, 8, 2, 4, 12, 8, 1,  grid   (2752, 1, 1) dur      3.3 sm%     56.1 mem%     38.8 l2hit%     97.1 warps%     16.6 tensor%      0.0 fma%     44.0 | stalls selected 1.0, not_selected 0.7, barrier 0.6
+Tile<32, 8, 2, 4, 12, 8, 1,  grid   (2752, 1, 1) dur      3.3 sm%     56.1 mem%     38.8 l2hit%     97.1 warps%     16.8 tensor%      0.0 fma%     44.6 | stalls selected 1.0, not_selected 0.7, barrier 0.6
+fp8_gemm_tile                grid    (40, 32, 1) dur      1.5 sm%     32.9 mem%     71.7 l2hit%     96.1 warps%     15.8 tensor%     26.1 fma%     15.9 | stalls wait 1.7, selected 1.0, mio_throttle 0.9
+fp8_gemm_tile                grid     (4, 32, 1) dur      0.5 sm%     26.3 mem%     57.9 l2hit%     90.0 warps%     15.7 tensor%     23.6 fma%     14.1 | stalls wait 1.7, mio_throttle 1.5, long_scoreboard 1.1
+fp8_gemm_tile                grid    (10, 32, 1) dur      0.9 sm%     32.2 mem%     71.1 l2hit%     95.1 warps%     15.4 tensor%     26.7 fma%     16.0 | stalls wait 1.7, mio_throttle 1.2, selected 1.0
+fp8_gemm_tile                grid    (64, 32, 1) dur      1.6 sm%     32.8 mem%     69.8 l2hit%     95.6 warps%     16.6 tensor%     25.9 fma%     16.0 | stalls wait 1.7, selected 1.0, mio_throttle 0.9
+fp8_gemm_tile                grid      (8, 8, 1) dur      0.1 sm%     16.4 mem%     34.9 l2hit%     90.1 warps%     11.6 tensor%     15.1 fma%      9.4 | stalls wait 1.7, long_scoreboard 1.1, selected 1.0
+Tile<32, 8, 2, 4, 12, 8, 1,  grid     (22, 1, 1) dur      0.1 sm%     16.3 mem%     11.3 l2hit%     41.6 warps%     18.1 tensor%      0.0 fma%     31.8 | stalls selected 1.0, branch_resolving 0.7, not_selected 0.6
+fp8_gemm_tile                grid      (8, 8, 1) dur      0.1 sm%     14.4 mem%     30.7 l2hit%     90.0 warps%     20.3 tensor%     22.7 fma%     14.0 | stalls wait 1.7, mio_throttle 1.2, long_scoreboard 1.1
+Tile<32, 8, 2, 4, 12, 8, 1,  grid     (22, 1, 1) dur      0.1 sm%     15.7 mem%     10.9 l2hit%     41.7 warps%     18.4 tensor%      0.0 fma%     30.9 | stalls selected 1.0, branch_resolving 0.9, long_scoreboard 0.8
+fp8_gemm_tile                grid      (8, 8, 1) dur      0.1 sm%     16.1 mem%     34.4 l2hit%     90.0 warps%     18.2 tensor%     22.6 fma%     14.0 | stalls wait 1.7, long_scoreboard 1.1, selected 1.0
+Tile<32, 8, 2, 4, 12, 8, 1,  grid     (22, 1, 1) dur      0.1 sm%     15.9 mem%     11.0 l2hit%     41.6 warps%     19.1 tensor%      0.0 fma%     33.2 | stalls selected 1.0, long_scoreboard 0.7, not_selected 0.6
+fp8_gemm_tile                grid      (8, 8, 1) dur      0.1 sm%     16.4 mem%     34.9 l2hit%     90.0 warps%     17.2 tensor%     22.3 fma%     13.8 | stalls wait 1.7, selected 1.0, mio_throttle 0.8
+Tile<32, 8, 2, 4, 12, 8, 1,  grid     (22, 1, 1) dur      0.1 sm%     16.3 mem%     11.1 l2hit%     41.7 warps%     18.4 tensor%      0.0 fma%     32.1 | stalls selected 1.0, branch_resolving 0.8, long_scoreboard 0.7
+candidate_scores_kernel<8, 4 grid (256, 1024, 1) dur      9.5 sm%     41.6 mem%     81.2 l2hit%     99.1 warps%     48.8 tensor%     13.8 fma%      6.8 | stalls long_scoreboard 6.0, lg_throttle 3.1, mio_throttle 2.9
+select_single_kernel<1>      grid   (1024, 1, 1) dur      0.5 sm%     43.1 mem%     43.1 l2hit%      1.9 warps%     60.9 tensor%      0.0 fma%      3.1 | stalls long_scoreboard 6.3, barrier 5.5, wait 2.9
