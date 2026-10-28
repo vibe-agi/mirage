@@ -156,3 +156,13 @@ build machine in windows, gates, and decides. Results and decisions are appended
   - *Window.* Step 0 runs `mirage_tp2_stream_collective_gpu_test`: probe, cross-context ping-pong, collective
     correctness, a socket/shm/stream bench, and kill. It is the go/no-go before the serve's 1-Spark and 2-Spark A/B
     against socket.
+- **KV track (user request 2026-10-28: one user, ≤ 4 concurrent requests). KV0 survey (docs/plans/2026-10-28-kv-cache.md
+  on opt/kv0-cache; journal aggregates 10-21..10-28, 5,787 user requests, 93 active hours):** 145.4 M rows prefilled
+  (23.6 h), **82 % avoidable** (≈ 18.2 h); contexts up to 1,016,730 tokens; 187 of 189 requests with TTFT > 60 s were
+  avoidable misses (≥ 100K: p50 341 s, max 601 s). Causes: history diverging deep inside the bank (12.6 h, suspected
+  frontend assistant-turn FIFO of 512 → re-tokenized turns), same-session side requests taking the main bank while
+  another bank was idle (5.1 h), sparse/lost checkpoints (≈ 4.8 h; hints marked after the replay; banks 1–2 keep 4).
+  Banks are not the bottleneck (3 × 1M; occupancy 24 % mean, concurrency ≥ 4 for 15 s total). 17 prefills ≥ 300K cut
+  at exactly 600 s (cause to find). **Priority: this track first** — KV1 (frontend turn store + bank choice + 600 s)
+  and KV2 (checkpoint hints + 8–12 geometric checkpoints per bank) in progress; KV3 (NVMe spill of used prefix) and
+  KV4 (cross-session prefix fork) after measurement.
