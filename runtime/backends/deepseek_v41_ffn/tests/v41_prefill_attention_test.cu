@@ -49,6 +49,8 @@
 //         [--attn-seed=1] [--attn-warm-l2] [--attn-no-census] [--peak-bf16=125] [--peak-fp8=250]
 //         [--peak-fp32=31] [--dram=236]]  (P1b: one TP4 rank's prefill attention of one layer, realistic
 //         Indexer selections, per-stage times / launches / FLOP-byte model; see the p1b plan)
+//        [--wo-a-tile[=all]]  (K1: tile 2 of wo_a / the ratio-2 compressor vs today's kernels, zero tolerance;
+//         =all: every row count 1..4096)  [--bench-tile2[=512,4096]]  (K1: their times, old vs tile 2)
 #include "mirage/backends/deepseek_v41_ffn/decode_gemvx_v41.h"
 #include "mirage/backends/deepseek_v41_ffn/decode_twins_v41.h"
 #include "mirage/backends/deepseek_v41_ffn/plugin.hpp"
@@ -1242,6 +1244,299 @@ void wo_a_tile_gates(Gates* g, const std::vector<int>& bench_rows) {
   unsetenv("MIRAGE_V41_PREFILL_WO_A_SMEM_SCALES");
   CK(cudaEventDestroy(a));
   CK(cudaEventDestroy(b));
+  CK(cudaStreamDestroy(s));
+}
+
+// K1 tile 2 (cuda/prefill_gemvx_v41.cu tile2_kernel): MIRAGE_V41_WO_A_TILE=2 (gemvx_fp8, wo_a) and
+// MIRAGE_V41_COMPRESSOR_TILE=2 (gemvx fp32 W Tx 32, the ratio-2 compressor) against today's kernels
+// (the staged-scale tile, gemvx_fast), zero tolerance on every byte of y including two guard rows past
+// the last row (both start from the same fill), for every data set x row count:
+//   sets   random   x U[-2, 2), W rand_fp8(2) / U[-0.05, 0.05), UE8M0 100..140 + 0 / 1 / 254 / 255;
+//          wide     x and W over +-2^24 (fp32 W: +-2^30) of exponents with random mantissas, 1/64 +-0,
+//                   1/64 subnormals, every finite E4M3 code (subnormals, -0), UE8M0 96..160 + 0 / 1 /
+//                   9 / 10 / 200 / 246 / 247 / 254 (W * s overflows to Inf in the fold);
+//          special  wide + Inf / NaN in x (2^-15 each) and NaN codes in W (2^-14) + a NaN scale block;
+//          cancel   x = +-2^20 (1 + u / 8) alternating in sign every 32 elements (each chain's partial sums
+//                   swing between ~2^20 |w| and ~0), W equal on k and k + 32 inside each 64-block,
+//                   scale 127;
+//   rows   1..64 (every residue of the 48-row tile), the tile / raster-group edges up to 4,096;
+//          --wo-a-tile=all: every row count 1..4,096 (special set, world-4 wo_a + the compressor).
+// wo_a runs both serving layouts (world 4: 2 groups, ldx 8192; world 2: 4 groups, ldx 16384), the
+// compressor one 512 x 5120 matrix. A capture of each switch setting checks which kernel ran.
+// bench_rows: old vs tile 2 per kernel (median of 9; wo_a = the world-4 pair of launches).
+namespace k1 {
+__device__ __forceinline__ unsigned short bf16_bits_of(float v) {
+  return __bfloat16_as_ushort(__float2bfloat16_rn(v));
+}
+// mode 1 / 2 / 3 operand bits (mode 0 uses the shared uniform fills).
+__device__ unsigned short wide_bf16(std::uint64_t h, bool special) {
+  const unsigned sign = static_cast<unsigned>(h >> 63) << 15;
+  const unsigned kind = static_cast<unsigned>(h >> 20) & 63U;
+  const unsigned mant = static_cast<unsigned>(h >> 40) & 0x7fU;
+  if (special) {
+    const unsigned rare = static_cast<unsigned>(h >> 44) & 0x7fffU;
+    if (rare == 1) return static_cast<unsigned short>(sign | 0x7f80U);                   // +-Inf
+    if (rare == 2) return static_cast<unsigned short>(sign | 0x7fc0U | (mant & 0x3fU));  // NaN
+  }
+  if (kind == 0) return static_cast<unsigned short>(sign);                                // +-0
+  if (kind == 1) return static_cast<unsigned short>(sign | (mant == 0 ? 1U : mant));      // subnormal
+  const unsigned exponent = 103U + static_cast<unsigned>((h >> 8) % 49U);                 // 2^-24 .. 2^24
+  return static_cast<unsigned short>(sign | (exponent << 7) | mant);
+}
+__global__ void fill_x(__nv_bfloat16* p, std::size_t n, std::uint64_t seed, int mode) {
+  for (std::size_t i = blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x; i < n;
+       i += static_cast<std::size_t>(gridDim.x) * blockDim.x) {
+    const std::uint64_t h = mix64(seed * 0x100000001b3ULL + i);
+    unsigned short bits;
+    if (mode == 3) {
+      const float u = static_cast<float>(h >> 40) * (1.0F / 16777216.0F);
+      const float v = 1048576.0F * (1.0F + u / 8.0F);
+      bits = bf16_bits_of(((i >> 5) & 1U) != 0 ? -v : v);
+    } else {
+      bits = wide_bf16(h, mode == 2);
+    }
+    p[i] = __ushort_as_bfloat16(bits);
+  }
+}
+// E4M3 W [rows][k] row-major: mode 1 every finite code, mode 2 + NaN codes (2^-14), mode 3 equal codes
+// on k and k + 32 inside each 64-block (finite).
+__global__ void fill_w8(unsigned char* p, std::size_t n, int k, std::uint64_t seed, int mode) {
+  for (std::size_t i = blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x; i < n;
+       i += static_cast<std::size_t>(gridDim.x) * blockDim.x) {
+    std::size_t key = i;
+    if (mode == 3) key = (i / static_cast<std::size_t>(k)) * static_cast<std::size_t>(k) + (i % k) / 64 * 64 + (i % 32);
+    const std::uint64_t h = mix64(seed * 0x9e3779b97f4a7c15ULL + key);
+    unsigned code = static_cast<unsigned>(h % 254U);  // 0x00..0x7e, then 0x80..0xfe
+    code = code < 127U ? code : code + 1U;
+    if (mode == 2 && ((h >> 32) & 0x3fffU) == 0) code = (h >> 50) & 1U ? 0xffU : 0x7fU;
+    p[i] = static_cast<unsigned char>(code);
+  }
+}
+// fp32 W: mode 1 wide (+-2^-30 .. 2^30, 1/64 +-0, 1/64 subnormal), mode 2 + Inf / NaN (2^-14 each),
+// mode 3 equal on k and k + 32 inside each 64-block (moderate magnitudes).
+__global__ void fill_w32(float* p, std::size_t n, int k, std::uint64_t seed, int mode) {
+  for (std::size_t i = blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x; i < n;
+       i += static_cast<std::size_t>(gridDim.x) * blockDim.x) {
+    std::size_t key = i;
+    if (mode == 3) key = (i / static_cast<std::size_t>(k)) * static_cast<std::size_t>(k) + (i % k) / 64 * 64 + (i % 32);
+    const std::uint64_t h = mix64(seed * 0xbf58476d1ce4e5b9ULL + key);
+    const unsigned sign = static_cast<unsigned>(h >> 63) << 31;
+    const unsigned mant = static_cast<unsigned>(h >> 9) & 0x7fffffU;
+    const unsigned kind = static_cast<unsigned>(h >> 2) & 63U;
+    unsigned bits;
+    if (mode == 3) {
+      bits = sign | ((120U + static_cast<unsigned>((h >> 33) % 8U)) << 23) | mant;
+    } else if (mode == 2 && ((h >> 34) & 0x3fffU) == 1) {
+      bits = sign | 0x7f800000U;
+    } else if (mode == 2 && ((h >> 34) & 0x3fffU) == 2) {
+      bits = sign | 0x7fc00000U | (mant & 0x3fffffU);
+    } else if (kind == 0) {
+      bits = sign;
+    } else if (kind == 1) {
+      bits = sign | (mant == 0 ? 1U : mant);
+    } else {
+      bits = sign | ((97U + static_cast<unsigned>((h >> 33) % 61U)) << 23) | mant;
+    }
+    p[i] = __uint_as_float(bits);
+  }
+}
+__global__ void count_diff(const unsigned char* a, const unsigned char* b, std::size_t n,
+                           unsigned long long* out) {  // out[0] = mismatching bytes, out[1] = first index
+  for (std::size_t i = blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x; i < n;
+       i += static_cast<std::size_t>(gridDim.x) * blockDim.x)
+    if (a[i] != b[i]) {
+      atomicAdd(&out[0], 1ULL);
+      atomicMin(&out[1], static_cast<unsigned long long>(i));
+    }
+}
+// Mangled name of the one kernel `launch` enqueues (captured, not run).
+std::string captured_kernel(cudaStream_t s, const std::function<void()>& launch) {
+  cudaGraph_t graph{};
+  CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+  launch();
+  CK(cudaStreamEndCapture(s, &graph));
+  std::size_t count = 0;
+  CK(cudaGraphGetNodes(graph, nullptr, &count));
+  std::vector<cudaGraphNode_t> nodes(count);
+  if (count != 0) CK(cudaGraphGetNodes(graph, nodes.data(), &count));
+  std::string names;
+  for (cudaGraphNode_t node : nodes) {
+    cudaGraphNodeType type{};
+    CK(cudaGraphNodeGetType(node, &type));
+    if (type != cudaGraphNodeTypeKernel) continue;
+    CUDA_KERNEL_NODE_PARAMS params{};
+    CK(cuGraphKernelNodeGetParams(reinterpret_cast<CUgraphNode>(node), &params));
+    const char* name = nullptr;
+    if (params.func != nullptr) cuFuncGetName(&name, params.func);
+    if (name == nullptr && params.kern != nullptr) cuKernelGetName(&name, params.kern);
+    names += std::string(names.empty() ? "" : ",") + (name != nullptr ? name : "?");
+  }
+  CK(cudaGraphDestroy(graph));
+  return names;
+}
+}  // namespace k1
+
+void tile2_gates(Gates* g, bool sweep, const std::vector<int>& bench_rows) {
+  cudaStream_t s;
+  CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+  std::vector<int> rows_list;
+  if (sweep) {
+    for (int r = 1; r <= 4096; ++r) rows_list.push_back(r);
+  } else if (g != nullptr) {
+    for (int r = 1; r <= 64; ++r) rows_list.push_back(r);
+    for (int r : {65, 95, 96, 97, 127, 128, 129, 143, 144, 145, 191, 192, 193, 255, 256, 257, 300, 383, 384, 385,
+                  431, 432, 433, 511, 512, 513, 767, 768, 769, 1000, 1023, 1024, 1025, 1535, 1536, 1537, 2047, 2048,
+                  2049, 3001, 3071, 3072, 3073, 4095, 4096})
+      rows_list.push_back(r);
+  }
+  int max_rows = 4096;
+  for (int r : bench_rows) max_rows = std::max(max_rows, r);
+  constexpr int kGuard = 2;
+  const std::size_t xrows = static_cast<std::size_t>(max_rows) + kGuard;
+  // wo_a: W [4 groups x 1024][4096] E4M3, scales [128][128], x [rows][16384] bf16, y [rows][4096] bf16.
+  // compressor: W [512][5120] fp32, x [rows][5120] bf16, y [rows][512] fp32.
+  Buffer w8(4096ULL * 4096), ws(128 * 128), xa(xrows * 16384 * 2), w32(512ULL * 5120 * 4), xc(xrows * 5120 * 2);
+  const std::size_t ya_bytes = xrows * 4096 * 2, yc_bytes = xrows * 512 * 4;
+  Buffer ya_old(ya_bytes), ya_new(ya_bytes), yc_old(yc_bytes), yc_new(yc_bytes), diff(16);
+  const auto set_switch = [](const char* name, bool tile2) {
+    if (setenv(name, tile2 ? "2" : "1", 1) != 0) throw std::runtime_error("setenv");
+  };
+  const auto run_wo_a = [&](bool tile2, int groups, int rows, void* y) {
+    set_switch("MIRAGE_V41_WO_A_TILE", tile2);
+    const int ldx = groups == 2 ? 8192 : 16384, ldy = groups * 1024;
+    for (int gidx = 0; gidx < groups; ++gidx)
+      CK(pf::gemvx_fp8(xa.as<__nv_bfloat16>() + gidx * 4096, ldx,
+                       w8.as<unsigned char>() + static_cast<std::size_t>(gidx) * 1024 * 4096,
+                       ws.as<unsigned char>() + static_cast<std::size_t>(gidx) * 32 * 128, 128,
+                       static_cast<__nv_bfloat16*>(y) + gidx * 1024, ldy, rows, 1024, 4096, s));
+  };
+  const auto run_comp = [&](bool tile2, int rows, void* y) {
+    set_switch("MIRAGE_V41_COMPRESSOR_TILE", tile2);
+    CK(pf::gemvx(xc.p, 5120, w32.p, true, y, 512, false, rows, 512, 5120, 32, s));
+  };
+  const auto compare = [&](const std::string& name, const Buffer& a, const Buffer& b, std::size_t bytes) {
+    const unsigned long long init[2] = {0, ~0ULL};
+    CK(cudaMemcpyAsync(diff.p, init, sizeof(init), cudaMemcpyHostToDevice, s));
+    k1::count_diff<<<kFillGrid, 256, 0, s>>>(a.as<unsigned char>(), b.as<unsigned char>(), bytes,
+                                             diff.as<unsigned long long>());
+    CK(cudaGetLastError());
+    unsigned long long out[2]{};
+    CK(cudaMemcpyAsync(out, diff.p, sizeof(out), cudaMemcpyDeviceToHost, s));
+    CK(cudaStreamSynchronize(s));
+    g->record(name, static_cast<std::size_t>(out[0]), bytes,
+              out[0] == 0 ? "" : "(first at byte " + std::to_string(out[1]) + ")");
+  };
+  struct Set {
+    const char* name;
+    int mode;
+  };
+  const std::vector<Set> sets = sweep ? std::vector<Set>{{"special", 2}}
+                                      : std::vector<Set>{{"random", 0}, {"wide", 1}, {"special", 2}, {"cancel", 3}};
+  const auto load = [&](const Set& set) {
+    if (set.mode == 0) {
+      rand_fp8(w8.p, 4096ULL * 4096, 41, 2.0F);
+      rand_bf16(xa.p, xrows * 16384, 43, -2.0F, 2.0F);
+      rand_f32(w32.p, 512ULL * 5120, 11, -0.05F, 0.05F);
+      rand_bf16(xc.p, xrows * 5120, 12, -2.0F, 2.0F);
+    } else {
+      k1::fill_w8<<<kFillGrid, 256>>>(w8.as<unsigned char>(), 4096ULL * 4096, 4096, 51 + set.mode, set.mode);
+      k1::fill_x<<<kFillGrid, 256>>>(xa.as<__nv_bfloat16>(), xrows * 16384, 53 + set.mode, set.mode);
+      k1::fill_w32<<<kFillGrid, 256>>>(w32.as<float>(), 512ULL * 5120, 5120, 55 + set.mode, set.mode);
+      k1::fill_x<<<kFillGrid, 256>>>(xc.as<__nv_bfloat16>(), xrows * 5120, 57 + set.mode, set.mode);
+      CK(cudaGetLastError());
+    }
+    std::vector<unsigned char> scale(128 * 128);
+    std::mt19937_64 rng(61 + set.mode);
+    for (auto& v : scale)
+      v = static_cast<unsigned char>(set.mode == 3 ? 127 : set.mode == 0 ? 100 + rng() % 41 : 96 + rng() % 65);
+    if (set.mode != 3) {
+      // Specials in both groups of every wo_a layout (group g owns scale rows 32 g .. 32 g + 31).
+      const int specials[] = {0, 1, 254, 9, 10, 200, 246, 247};
+      for (int i = 0; i < 8; ++i)
+        for (int group = 0; group < 4; ++group)
+          scale[(32 * group + (5 * i + 3) % 32) * 128 + (17 * i + 5) % 128] =
+              static_cast<unsigned char>(set.mode == 0 && i > 2 ? 100 + i : specials[i]);
+      if (set.mode != 1)
+        for (int group = 0; group < 4; ++group) scale[(32 * group + 8) * 128 + 7] = 255;  // a NaN block
+    }
+    CK(cudaMemcpy(ws.p, scale.data(), scale.size(), cudaMemcpyHostToDevice));
+    CK(cudaDeviceSynchronize());
+  };
+  if (g != nullptr) {
+    for (const Set& set : sets) {
+      load(set);
+      for (int rows : rows_list) {
+        const std::string tag = std::string(" ") + set.name + " rows=" + std::to_string(rows);
+        for (int groups : sweep ? std::vector<int>{2} : std::vector<int>{2, 4}) {
+          const std::size_t bytes = (static_cast<std::size_t>(rows) + kGuard) * groups * 1024 * 2;
+          CK(cudaMemsetAsync(ya_old.p, 0x7b, bytes, s));
+          CK(cudaMemsetAsync(ya_new.p, 0x7b, bytes, s));
+          run_wo_a(false, groups, rows, ya_old.p);
+          run_wo_a(true, groups, rows, ya_new.p);
+          compare("K1 wo_a tile 2 vs tile groups=" + std::to_string(groups) + tag, ya_new, ya_old, bytes);
+        }
+        const std::size_t bytes = (static_cast<std::size_t>(rows) + kGuard) * 512 * 4;
+        CK(cudaMemsetAsync(yc_old.p, 0x7b, bytes, s));
+        CK(cudaMemsetAsync(yc_new.p, 0x7b, bytes, s));
+        run_comp(false, rows, yc_old.p);
+        run_comp(true, rows, yc_new.p);
+        compare("K1 compressor tile 2 vs gemvx_fast" + tag, yc_new, yc_old, bytes);
+      }
+    }
+    // The switches select the kernels they name.
+    for (int tile2 = 0; tile2 < 2; ++tile2) {
+      const std::string a = k1::captured_kernel(s, [&] { run_wo_a(tile2 != 0, 2, 300, ya_new.p); }),
+                        c = k1::captured_kernel(s, [&] { run_comp(tile2 != 0, 300, yc_new.p); });
+      const bool ok = (a.find("tile2_kernel") != std::string::npos) == (tile2 != 0) &&
+                      (c.find("tile2_kernel") != std::string::npos) == (tile2 != 0) &&
+                      (tile2 != 0 || (a.find("tile_kernel") != std::string::npos &&
+                                      c.find("gemvx_fast") != std::string::npos));
+      g->record(std::string("K1 switches select ") + (tile2 ? "tile 2" : "today's kernels"), ok ? 0 : 1, 1,
+                ok ? "" : "(wo_a: " + a + "; compressor: " + c + ")");
+    }
+  }
+  if (!bench_rows.empty()) {
+    load(sets.front());
+    cudaEvent_t a, b;
+    CK(cudaEventCreate(&a));
+    CK(cudaEventCreate(&b));
+    const auto time = [&](const std::function<void()>& launch) {
+      launch();
+      std::vector<double> t;
+      for (int rep = 0; rep < 9; ++rep) {
+        CK(cudaEventRecord(a, s));
+        launch();
+        CK(cudaEventRecord(b, s));
+        CK(cudaEventSynchronize(b));
+        float v = 0;
+        CK(cudaEventElapsedTime(&v, a, b));
+        t.push_back(v);
+      }
+      std::sort(t.begin(), t.end());
+      return t[t.size() / 2];
+    };
+    for (int rows : bench_rows) {
+      const double ma = time([&] { run_wo_a(false, 2, rows, ya_old.p); }),
+                   mb = time([&] { run_wo_a(true, 2, rows, ya_new.p); }),
+                   mc = time([&] { run_comp(false, rows, yc_old.p); }),
+                   md = time([&] { run_comp(true, rows, yc_new.p); });
+      const double fa = 2.0 * rows * 2048 * 4096 * 1e-9, fc = 2.0 * rows * 512 * 5120 * 1e-9;
+      const bool eqa = download(ya_old.p, static_cast<std::size_t>(rows) * 2048 * 2) ==
+                       download(ya_new.p, static_cast<std::size_t>(rows) * 2048 * 2);
+      const bool eqc = download(yc_old.p, static_cast<std::size_t>(rows) * 512 * 4) ==
+                       download(yc_new.p, static_cast<std::size_t>(rows) * 512 * 4);
+      std::printf("bench-tile2 rows=%d wo_a (world 4, 2 x 1024 x 4096): tile %.3f ms (%.2f TFLOPS), tile 2 %.3f ms "
+                  "(%.2f TFLOPS), x%.2f, %s | compressor gemvx (512 x 5120 fp32 W, one matrix): gemvx_fast %.3f ms "
+                  "(%.2f TFLOPS), tile 2 %.3f ms (%.2f TFLOPS), x%.2f, %s\n",
+                  rows, ma, fa / ma, mb, fa / mb, ma / mb, eqa ? "equal" : "DIFFER", mc, fc / mc, md, fc / md, mc / md,
+                  eqc ? "equal" : "DIFFER");
+      std::fflush(stdout);
+    }
+    CK(cudaEventDestroy(a));
+    CK(cudaEventDestroy(b));
+  }
+  unsetenv("MIRAGE_V41_WO_A_TILE");
+  unsetenv("MIRAGE_V41_COMPRESSOR_TILE");
   CK(cudaStreamDestroy(s));
 }
 
@@ -5691,6 +5986,8 @@ int main(int argc, char** argv) {
   int prefill_rows = 4096;
   bool wo_gather = false, owner = false, multibank = false, multibank_bench = false;
   std::vector<int> wo_a_bench_rows;
+  bool tile2_gate = false, tile2_sweep = false;  // K1: --wo-a-tile[=all]
+  std::vector<int> tile2_bench_rows;             // K1: --bench-tile2[=rows]
   bool weights_bench = false;
   std::vector<int> weights_widths;
   std::vector<int> prefill_ranks{0, 1, 2, 3};
@@ -5743,6 +6040,11 @@ int main(int argc, char** argv) {
     else if (a == "--multibank") multibank = true, components = layers = anchor = false;
     else if (a == "--multibank-bench") multibank = multibank_bench = true, components = layers = anchor = false;
     else if (a == "--bench-wo-a") wo_a_bench_rows = {512, 4096, 32768}, components = layers = anchor = false;
+    else if (a == "--wo-a-tile") tile2_gate = true, components = layers = anchor = false;
+    else if (a == "--wo-a-tile=all") tile2_gate = tile2_sweep = true, components = layers = anchor = false;
+    else if (a == "--bench-tile2") tile2_bench_rows = {512, 4096}, components = layers = anchor = false;
+    else if (a.rfind("--bench-tile2=", 0) == 0)
+      tile2_bench_rows = parse_list(a.substr(14)), components = layers = anchor = false;
     else if (a.rfind("--bench-wo-a=", 0) == 0)
       wo_a_bench_rows = parse_list(a.substr(13)), components = layers = anchor = false;
     else if (a.rfind("--prefill-rows=", 0) == 0) prefill_rows = std::stoi(a.substr(15));
@@ -5788,6 +6090,8 @@ int main(int argc, char** argv) {
     if (components || wo_gather) wo_gather_gates(g, k);
     if (components && !joint_components) wo_a_tile_gates(&g, {});
     if (!wo_a_bench_rows.empty()) wo_a_tile_gates(nullptr, wo_a_bench_rows);
+    if ((components && !joint_components) || tile2_gate) tile2_gates(&g, tile2_sweep, {});
+    if (!tile2_bench_rows.empty()) tile2_gates(nullptr, false, tile2_bench_rows);
     if (owner) owner_dump(k);
     // J2: with --components too (the multi-bank component gate), quick set under --quick.
     if (multibank || (components && !joint_components)) multibank_gates(g, k, quick && !multibank, multibank_bench);

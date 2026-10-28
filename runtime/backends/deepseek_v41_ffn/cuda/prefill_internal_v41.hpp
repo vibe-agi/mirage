@@ -120,6 +120,10 @@ cudaError_t gemvx(const void* x, int ldx, const void* w, bool w_fp32, void* y, i
 // blocks (scale of row r, k-block b at scale[(r / 32) * scale_ld + b]): every
 // FMA sees float(BF16_RN(float(q) * 2^(e - 127))), the BF16 fold's value, so the
 // result equals gemvx on the folded BF16 W bit for bit (W is read once, as E4M3).
+// K1 (read per call): MIRAGE_V41_WO_A_TILE=2 runs gemvx_fp8 on tile 2 and
+// MIRAGE_V41_COMPRESSOR_TILE=2 runs gemvx's fp32-W Tx 32 shape (the ratio-2
+// compressor) on tile 2: the same chains, tree and operand values, another
+// staging schedule (prefill_gemvx_v41.cu); unset = today's kernels.
 cudaError_t gemvx_fp8(const void* x, int ldx, const void* w, const void* scale, int scale_ld, void* y, int ldy,
                       int rows, int outputs, int k, cudaStream_t stream);
 // M10-3: gemvx of 1..8 rows (A1b: 16) (the verify span's compressor) on one or two W
