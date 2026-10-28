@@ -885,3 +885,23 @@ def test_gate_public_reference_follows_the_weights():
         mc.public_reference(other)
     for name in set(mc.PUBLIC_REFERENCES.values()):
         assert (Path(mc.__file__).parent / "gates" / name).is_file()
+
+
+def test_virtual_rank_collective_can_be_shm(tmp_path):
+    doc = json.loads((Path(mc.__file__).parent / "ops/cluster.example.json").read_text())
+    doc["machines"] = doc["machines"][:2]
+    doc["image"] = "sha256:" + "a" * 64
+    doc["nccl"] = {"lib_sha256": "b" * 64}
+    for m in doc["machines"]:
+        m["ports"] = []
+    doc["machines"][0]["ports"] = [{"iface": "eth1", "address": "10.1.0.1/24", "peer": doc["machines"][1]["host"]}]
+    doc["machines"][1]["ports"] = [{"iface": "eth1", "address": "10.1.0.2/24", "peer": doc["machines"][0]["host"]}]
+    doc.setdefault("network", {}).pop("relays", None)
+    doc["network"].pop("serve_copy", None)
+    doc.setdefault("serve", {})["collective"] = "shm"
+    cluster = mc.validate(doc)
+    conf = next(p for p in mc.render(cluster, tmp_path) if str(p).endswith("tp4.conf")).read_text()
+    assert "COLLECTIVE=shm" in conf and "MIRAGE_V41_COLLECTIVE=shm" in conf and "MIRAGE_V41_COLLECTIVE=socket" not in conf
+    doc["serve"]["collective"] = "nvlink"
+    with pytest.raises(mc.ClusterError, match="serve.collective"):
+        mc.validate(doc)

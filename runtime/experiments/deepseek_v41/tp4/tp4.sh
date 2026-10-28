@@ -78,8 +78,8 @@ fi
 SOCKET=0
 case "${COLLECTIVE:-nccl}" in
   nccl) ;;
-  socket) SOCKET=1; [ "$P" = 1 ] || { echo "tp4: the socket collective (A3) runs one TP4 group, not a pipeline" >&2; exit 2; } ;;
-  *) echo "tp4: COLLECTIVE=$COLLECTIVE: nccl or socket" >&2; exit 2 ;;
+  socket|shm) SOCKET=1; [ "$P" = 1 ] || { echo "tp4: the $COLLECTIVE collective (A3/S2) runs one TP4 group, not a pipeline" >&2; exit 2; } ;;
+  *) echo "tp4: COLLECTIVE=$COLLECTIVE: nccl, socket or shm" >&2; exit 2 ;;
 esac
 for ((s = 0; s < P; s++)); do
   [ "$SOCKET" = 1 ] || [ "$(printf '%s\n' "${HOSTS[@]:$((4 * s)):4}" | sort -u | wc -l)" -eq 4 ] ||
@@ -322,9 +322,11 @@ rank_argv() {  # process index -> the docker create argv on stdout (one word per
   fi
   local -a argv=(docker create --pull=never "--name=$(container "$i")" "--label=mirage.tp4=$GENERATION")
   [ "$i" = 0 ] && argv+=(--interactive)
+  # S2: co-located ranks share their collective segments through the host's /dev/shm (IPC namespace).
+  if [ "${COLLECTIVE:-nccl}" = shm ]; then argv+=(--ipc=host); else argv+=(--shm-size=256m); fi
   argv+=(--network=host --gpus=all --read-only --user 1000:1000 --memory=110g --memory-swap=110g
          --cap-drop=ALL --security-opt=no-new-privileges "--security-opt=seccomp=$RELEASE_DIR/seccomp.json"
-         --ulimit memlock=-1:-1 --ulimit nofile=65536:65536 --shm-size=256m --tmpfs /tmp:rw,size=256m
+         --ulimit memlock=-1:-1 --ulimit nofile=65536:65536 --tmpfs /tmp:rw,size=256m
          --mount "type=bind,src=$stage,dst=$stage,readonly"
          --mount "type=bind,src=$RELEASE_DIR,dst=$RELEASE_DIR,readonly"
          --mount "type=bind,src=$NCCL_LIB_DIR,dst=/opt/tp4-nccl/lib,readonly")

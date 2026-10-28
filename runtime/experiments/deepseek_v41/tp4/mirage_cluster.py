@@ -336,7 +336,9 @@ def validate(raw: Any) -> dict:
         p.add("build.machine", "%r is not a machine name" % (build_machine,))
 
     serve = _obj(p, "serve", doc.get("serve"), required=False)
-    p.unknown("serve", serve, tuple(SERVE_CONF) + ("extra_rank_env", "extra_rank_mounts"))
+    p.unknown("serve", serve, tuple(SERVE_CONF) + ("extra_rank_env", "extra_rank_mounts", "collective"))
+    if serve.get("collective", "socket") not in ("socket", "shm"):
+        p.add("serve.collective", "socket or shm (the collective of ranks that share a machine; S2)")
     for key in SERVE_INT_KEYS:
         if key in serve:
             _int(p, "serve." + key, serve[key], 0, 1 << 40)
@@ -608,11 +610,12 @@ SOCKET_ENV = ("MIRAGE_V41_COLLECTIVE=socket", "MIRAGE_V41_SPAN_WINDOWS=0", "MIRA
 VIRTUAL_BANKS = {1: (1, 2), 2: (2, 3)}  # machines -> (default, maximum)
 
 
-def _socket_env(values: List[str]) -> Tuple[List[str], List[str]]:
+def _socket_env(values: List[str], collective: str = "socket") -> Tuple[List[str], List[str]]:
     def name(v: str) -> str:
         return v.split("=", 1)[0]
     dropped = [v for v in values if name(v) in REFUSED_ON_SOCKET or name(v).startswith("MIRAGE_V41_DSPARK_")]
-    return [v for v in values if v not in dropped] + list(SOCKET_ENV), dropped
+    forced = ["MIRAGE_V41_COLLECTIVE=" + collective if v == "MIRAGE_V41_COLLECTIVE=socket" else v for v in SOCKET_ENV]
+    return [v for v in values if v not in dropped] + forced, dropped
 
 
 def socket_collective(cluster: dict) -> bool:
@@ -652,7 +655,7 @@ def render_conf(cluster: dict) -> str:
     if lanes:
         env, dropped = _pipeline_env(env)
     elif socket:
-        env, dropped = _socket_env(env)
+        env, dropped = _socket_env(env, serve.get("collective") or "socket")
     lines = [
         "# Rendered by mirage_cluster.py from %s (%s); do not edit: change the cluster file and" % (
             cluster.get("source", "the cluster file"), SCHEMA),
@@ -679,7 +682,7 @@ def render_conf(cluster: dict) -> str:
     if lanes:
         lines += ["LANE_PORT=%d" % lanes["port"], "LANE_ADDR=" + _arr(a for side in lanes["addr"] for a in side)]
     if socket:  # A3: follower f's ports PORT + 4 (f - 1) + {0 bootstrap, 1 session, 2 data}; ordered starts
-        lines.append("COLLECTIVE=socket")
+        lines.append("COLLECTIVE=" + (serve.get("collective") or "socket"))
     lines += [
         "SERVER_ADDR=" + _q(cluster["listen"]),
         "FRONTEND_RUNTIME_DIR=" + _q(paths["frontend_runtime_dir"]),
