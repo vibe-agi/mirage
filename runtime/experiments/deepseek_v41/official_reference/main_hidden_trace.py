@@ -12,9 +12,11 @@ last <= 128 positions only.
 A slot's records are split into *sequences* (one per request from an empty slot, plus the warm-up):
 a record continues the sequence when its position is the next one, or when it is the first
 exported tail row of a prefill run that begins exactly where the sequence ends (the run's older
-rows are not exported). A record at or below the sequence's last position starts a new sequence
-(reset, rollback replay, the next request); a step or span row above the next position is an error
-(a row the sink missed).
+rows are not exported) and the sequence has not produced a token yet. A record at or below the
+sequence's last position starts a new sequence (reset, rollback replay, the next request), and so
+does a prefill run after the sequence produced a token, also one that begins exactly at its end (the
+next request extends the conversation and the engine keeps the whole prefix: only the new tokens
+are prefilled); a step or span row above the next position is an error (a row the sink missed).
 
 ``convert`` writes ``{"tokens": int64 [N+1], "main_hidden": bf16 [N, 15360], "prefill": L}`` for one
 sequence: ``main_hidden[q]`` is the row of position q, ``tokens[q]`` the token fed there, and
@@ -60,6 +62,14 @@ KIND_NAMES = {KIND_STEP: "step", KIND_PREFILL_TAIL: "prefill_tail", KIND_SPAN: "
 WINDOW = 128  # the official window_size (config.json); append_main keeps min(n, window) rows
 
 assert HEADER.size == HEADER_BYTES and PREFIX_BYTES == 48 and RECORD_BYTES == 30768
+
+# D4 fine-tune: the top-32 sidecar of sampled rows (MIRAGE_V41_MAIN_HIDDEN_TRACE_TOPK=1;
+# main_hidden_trace.hpp MainHiddenTraceTopk): 64-byte header, then 304-byte records.
+TOPK_MAGIC = b"MIRMHK01"
+TOPK = 32
+TOPK_HEADER = struct.Struct("<8s14I")      # magic, schema, k, record_bytes, rank, reserved x 10
+TOPK_RECORD = struct.Struct("<qqqdffII32i32f")  # slot, position, record, logsumexp, temperature, top_p, top_k, reserved, ids, logits
+assert TOPK_HEADER.size == 64 and TOPK_RECORD.size == 304
 
 
 class TraceError(ValueError):
@@ -110,6 +120,9 @@ class Trace:
     # The token run of each prefill run, keyed by the file index of the run's first tail record
     # (empty without the sidecar).
     run_tokens: dict[int, TokenRun]
+    # D4: the sampled rows' top-k records, keyed by the file index of their row's record
+    # (empty without the top-k sidecar).
+    topk: dict[int, "TopkRecord"] = field(default_factory=dict)
 
     def row(self, record: Record) -> bytes:
         return self.data[record.offset:record.offset + PAYLOAD_BYTES]
@@ -197,6 +210,50 @@ def read_token_runs(path: Path) -> list[TokenRun]:
     return runs
 
 
+@dataclass(frozen=True)
+class TopkRecord:
+    slot: int
+    position: int
+    record: int
+    logsumexp: float
+    temperature: float
+    top_p: float
+    top_k: int
+    ids: tuple[int, ...]
+    logits: tuple[float, ...]
+
+
+def topk_sidecar(path: Path) -> Path:
+    require(path.suffix == ".bin", f"{path}: expected a .bin trace")
+    return path.with_name(path.name[:-len(".bin")] + ".topk.bin")
+
+
+def read_topk(path: Path, records: list[Record], rank: int) -> dict[int, TopkRecord]:
+    """The top-k sidecar keyed by row record index; each record must name a row of the same slot
+    and position (the writer stamps the row it follows)."""
+    if not path.exists():
+        return {}
+    data = path.read_bytes()
+    require(len(data) >= TOPK_HEADER.size, f"{path}: no header")
+    magic, schema, k, record_bytes, header_rank, *reserved = TOPK_HEADER.unpack_from(data, 0)
+    require(magic == TOPK_MAGIC and schema == 1 and k == TOPK and record_bytes == TOPK_RECORD.size and
+            header_rank == rank and not any(reserved), f"{path}: top-k header differs")
+    body = len(data) - TOPK_HEADER.size
+    require(body % TOPK_RECORD.size == 0, f"{path}: truncated top-k records")
+    out: dict[int, TopkRecord] = {}
+    for index in range(body // TOPK_RECORD.size):
+        fields = TOPK_RECORD.unpack_from(data, TOPK_HEADER.size + index * TOPK_RECORD.size)
+        slot, position, record, lse, temperature, top_p, top_k, reserved_word = fields[:8]
+        ids, logits = tuple(fields[8:8 + TOPK]), tuple(fields[8 + TOPK:])
+        require(0 <= record < len(records) and records[record].slot == slot and records[record].position == position,
+                f"{path}: top-k record {index} names no matching row")
+        require(reserved_word == 0 and temperature > 0 and 0 < top_p <= 1 and record not in out and
+                all(a >= b for a, b in zip(logits, logits[1:])) and len(set(ids)) == TOPK,
+                f"{path}: top-k record {index} differs")
+        out[record] = TopkRecord(slot, position, record, lse, temperature, top_p, top_k, ids, logits)
+    return out
+
+
 def tokens_sidecar(path: Path) -> Path:
     require(path.suffix == ".bin", f"{path}: expected a .bin trace")
     return path.with_name(path.name[:-len(".bin")] + ".tokens.bin")
@@ -207,7 +264,8 @@ def read_trace(path: Path) -> Trace:
     rank = read_header(data, path)
     records = read_records(data, path)
     token_runs = read_token_runs(tokens_sidecar(path))
-    return Trace(path, rank, data, records, token_runs, pair_token_runs(records, token_runs, path))
+    return Trace(path, rank, data, records, token_runs, pair_token_runs(records, token_runs, path),
+                 read_topk(topk_sidecar(path), records, rank))
 
 
 # ---- sequences --------------------------------------------------------------------------------
@@ -262,23 +320,32 @@ class Sequence:
 def split_sequences(records: list[Record]) -> list[Sequence]:
     """Per slot, in file order (see the module docstring for the rule)."""
     by_slot: dict[int, list[Sequence]] = {}
+    current_produced: dict[int, bool] = {}  # per slot: the current sequence has produced a token
     for record in records:
         sequences = by_slot.setdefault(record.slot, [])
         if sequences:
             current = sequences[-1]
             expected = current.last_position + 1
-            if record.position == expected or (record.kind == KIND_PREFILL_TAIL and record.run_begin == expected
-                                               and record.position >= expected):
+            # A prefill run after the sequence produced a token is the next request, also when it
+            # begins exactly at the sequence's end (a prompt extending the previous conversation:
+            # the engine keeps that prefix and prefills only the new tokens). Within one request
+            # every prefill run precedes the first produced token.
+            next_request = record.kind == KIND_PREFILL_TAIL and current_produced.get(record.slot, False)
+            if not next_request and (record.position == expected or (
+                    record.kind == KIND_PREFILL_TAIL and record.run_begin == expected and record.position >= expected)):
                 current.records.append(record)
+                current_produced[record.slot] = current_produced.get(record.slot, False) or record.produced >= 0
                 continue
             if record.kind == KIND_PREFILL_TAIL:
                 starts_below = record.run_begin < expected
             else:
                 starts_below = record.position < expected
-            require(starts_below, f"record {record.index} (slot {record.slot}, {record.kind_name} at "
-                                  f"{record.position}, run_begin {record.run_begin}) skips positions "
-                                  f"{expected}..: rows the sink did not write")
+            require(starts_below or (next_request and record.run_begin == expected),
+                    f"record {record.index} (slot {record.slot}, {record.kind_name} at "
+                    f"{record.position}, run_begin {record.run_begin}) skips positions "
+                    f"{expected}..: rows the sink did not write")
         sequences.append(Sequence(record.slot, len(sequences), [record]))
+        current_produced[record.slot] = record.produced >= 0
     result = [sequence for sequences in by_slot.values() for sequence in sequences]
     result.sort(key=lambda s: s.records[0].index)
     return result
@@ -307,6 +374,8 @@ class Converted:
     first_hidden_row: int        # rows below are zeros
     tokens_known_from: int       # tokens below are 0 (unknown)
     meta: dict
+    # D4: the sampled decode rows' top-k (row positions q: the distribution of tokens[q + 1]).
+    topk: list[TopkRecord] = field(default_factory=list)
 
 
 def prompt_tokens(trace: Trace, sequence: Sequence) -> dict[int, int]:
@@ -371,14 +440,23 @@ def convert(trace: Trace, sequence: Sequence, positions: int | None = None, last
             f"the trace's first row is position {first} but the recorder's window needs rows from "
             f"{window_from} (prefill {prefill}): the prefill tail is incomplete (a reused prefix needs the "
             f"earlier sequences, see --no-stitch)")
+    # A chunked prefill exports the last <= 128 rows of every run, so rows between runs are absent:
+    # start at the lowest row from which the rows are contiguous (never above the window's first).
+    for q in range(window_from - 1, first - 1, -1):
+        if q not in by_position:
+            first = q + 1
+            break
     for q in range(first, n):
         require(q in by_position, f"position {q} missing from the sequence")
     # Prompt rows produce nothing; every row from the last prompt token on produces a token (the
-    # last row may lack one when --last-token supplies it).
+    # last row may lack one when --last-token supplies it). Stitched rows are exempt: they may be the
+    # earlier request's decode rows (this prompt extends that conversation), fed the same tokens.
+    stitched_set = set(stitched)
     for q in range(first, n):
         record = by_position[q]
         if q < prefill - 1:
-            require(record.produced < 0, f"position {q} produced a token before the inferred prompt end {prefill}")
+            require(record.produced < 0 or q in stitched_set,
+                    f"position {q} produced a token before the inferred prompt end {prefill}")
         elif q == n - 1:
             require(record.produced >= 0 or last_token is not None, "the last step produced no token: pass --last-token")
         else:
@@ -416,7 +494,10 @@ def convert(trace: Trace, sequence: Sequence, positions: int | None = None, last
         "stitched_rows": [stitched[0], stitched[-1] + 1] if stitched else None,
         "stitched_from": {"slot": stitched_from[0], "sequence": stitched_from[1]} if stitched_from else None,
     }
-    return Converted(tokens, rows, prefill, first, tokens_known_from, meta)
+    topk = [trace.topk[by_position[q].index] for q in range(prefill - 1, n - 1)
+            if by_position[q].index in trace.topk]
+    meta["topk_rows"] = len(topk)
+    return Converted(tokens, rows, prefill, first, tokens_known_from, meta, topk)
 
 
 def write_pt(converted: Converted, output: Path) -> None:
@@ -429,8 +510,19 @@ def write_pt(converted: Converted, output: Path) -> None:
             buffer[q * PAYLOAD_BYTES:(q + 1) * PAYLOAD_BYTES] = row
     main_hidden = torch.frombuffer(buffer, dtype=torch.bfloat16).view(n, HIDDEN).clone()
     tokens = torch.tensor(converted.tokens, dtype=torch.int64)
-    torch.save({"tokens": tokens, "main_hidden": main_hidden, "prefill": int(converted.prefill),
-                "meta": json.loads(json.dumps(converted.meta))}, output)
+    value = {"tokens": tokens, "main_hidden": main_hidden, "prefill": int(converted.prefill),
+             "meta": json.loads(json.dumps(converted.meta))}
+    if converted.topk:
+        # D4: the sampled rows' targets for the LK loss (row positions; logits are raw FP32).
+        value["topk"] = {
+            "positions": torch.tensor([r.position for r in converted.topk], dtype=torch.int64),
+            "ids": torch.tensor([r.ids for r in converted.topk], dtype=torch.int64),
+            "logits": torch.tensor([r.logits for r in converted.topk], dtype=torch.float32),
+            "logsumexp": torch.tensor([r.logsumexp for r in converted.topk], dtype=torch.float64),
+            "sampling": torch.tensor([[r.temperature, r.top_p, float(r.top_k)] for r in converted.topk],
+                                     dtype=torch.float32),
+        }
+    torch.save(value, output)
 
 
 # ---- CLI ----------------------------------------------------------------------------------------

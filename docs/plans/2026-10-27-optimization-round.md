@@ -178,3 +178,9 @@ build machine in windows, gates, and decides. Results and decisions are appended
   compressor): gates byte-exact; WO-A not faster (spills at 255 regs), compressor ×1.88; TTFT −0.5..−0.9 % → **discard**.
   KV1's splice_missed/evicted fields now in production logs: re-measure the avoidable-miss share after a week of use
   before KV3 (NVMe spill) / KV4 (cross-session prefix fork).
+- **D1 prep (offline, 2026-10-27, branch `opt/d1-finetune`).** The fine-tune pilot is packaged for one window on
+  bc70 (`tp4/d1_finetune.sh all`, ~2.5 h incl. a 90 min training budget): W2 converter finished (compact traces,
+  hold-out guard, sha256 manifest), batched hold-out eval with the ship rule (sampled tokens/verify ≥ +3 % and no
+  greedy drop), export to a patched checkpoint source the unchanged H8 build packages (`h8_bc70.sh FT_PATCH=`; same
+  sizes, so the H8 reserve). Runbook, hyperparameters and risks: `2026-10-27-d1-drafter-finetune.md`. No GPU step has
+  run yet.

@@ -93,7 +93,8 @@ def fp4_act_quant(x, block_size=32, inplace=False, scale_dtype=torch.float8_e8m0
     else:
         s = torch.exp2(torch.ceil(torch.log2(amax.clamp(min=6 * 2.0 ** -126) / 6.0)))
     v = (blocks / s).clamp(-6.0, 6.0)
-    q = FP4_GRID[(v.abs().unsqueeze(-1) - FP4_GRID).abs().argmin(-1)] * torch.sign(v)
+    grid = FP4_GRID.to(v.device)
+    q = grid[(v.abs().unsqueeze(-1) - grid).abs().argmin(-1)] * torch.sign(v)
     x.copy_((q * s).to(x.dtype).reshape(z.shape))
     return x
 
@@ -115,7 +116,8 @@ def fp8_gemm(a, a_s, b, b_s, scale_dtype=torch.float32, block_size=128):
 def fp4_gemm(a, a_s, b, b_s, scale_dtype=torch.float32, act_block_size=128):
     k, n = a.size(-1), b.size(0)
     raw = b.view(torch.uint8)
-    w = torch.stack([FP4_TABLE[(raw & 0x0F).long()], FP4_TABLE[(raw >> 4).long()]],
+    table = FP4_TABLE.to(raw.device)
+    w = torch.stack([table[(raw & 0x0F).long()], table[(raw >> 4).long()]],
                     dim=-1).reshape(n, k) * _to_float(b_s).repeat_interleave(32, 1)
     c = _dequant_rows(a, a_s, act_block_size) @ w.t()
     return c.to(torch.get_default_dtype()).reshape(*a.shape[:-1], n)
@@ -125,7 +127,7 @@ def sparse_attn(q, kv, attn_sink, topk_idxs, softmax_scale):
     b = q.size(0)
     idx = topk_idxs.long()
     valid = idx >= 0
-    gathered = kv[torch.arange(b)[:, None, None], idx.clamp(min=0)]
+    gathered = kv[torch.arange(b, device=kv.device)[:, None, None], idx.clamp(min=0)]
     gathered = torch.where(valid[..., None], gathered, torch.zeros_like(gathered)).float()
     scores = torch.einsum("bmhd,bmkd->bmhk", q.float(), gathered) * softmax_scale
     scores = scores.masked_fill(~valid[:, :, None, :], float("-inf"))

@@ -111,8 +111,40 @@ class DraftModules:
             count += 1
             require(tuple(value.shape) == tuple(param.shape), f"{name} shape differs")
             if param.dtype == torch.float4_e2m1fn_x2:
-                value = value.view(torch.float4_e2m1fn_x2)
+                # Raw bytes: torch 2.9 (NGC 25.09) has no copy kernel for float4_e2m1fn_x2.
+                param.data.view(torch.uint8).copy_(value.view(torch.uint8).to(param.device))
+                continue
             param.data.copy_(value.to(param.device).to(param.dtype))
+        return count
+
+    @torch.no_grad()
+    def load_overrides(self, overrides: dict) -> int:
+        """D4: replace drafter tensors by fine-tuned ones after ``load`` (dspark_train.py export:
+        checkpoint names and dtypes, FP8 weights with their UE8M0 scales, BF16 heads). Refuses
+        unknown names, shape or dtype changes and the frozen tensors (routed experts, the shared
+        embed / head). Returns the number of parameters replaced."""
+        from engine import fold_wo_a
+
+        params = dict(self.own_parameters())
+        count = 0
+        for name, value in overrides.items():
+            require(not name.startswith(("embed.", "head.")) and ".ffn.experts." not in name,
+                    f"{name} is frozen: an override may not replace it")
+            if name.endswith("attn.wo_a.scale"):
+                require(name.replace(".scale", ".weight") in overrides, f"{name} without its weight")
+                continue
+            require(name in params, f"{name}: no such drafter tensor")
+            param = params[name]
+            if name.endswith("attn.wo_a.weight"):
+                scale = overrides.get(name.replace(".weight", ".scale"))
+                require(value.dtype == torch.float8_e4m3fn and scale is not None, f"{name}: FP8 with a scale")
+                value = fold_wo_a(value, scale)
+            require(tuple(value.shape) == tuple(param.shape), f"{name} shape differs")
+            widened = param.dtype == torch.float32 and value.dtype == torch.bfloat16  # BF16 heads
+            require(value.dtype == param.dtype or widened, f"{name}: {value.dtype}, expected {param.dtype}")
+            param.data.copy_(value.to(param.device).to(param.dtype))
+            count += 1
+        require(count > 0, "the overrides replace nothing")
         return count
 
     def markov_head_weight(self) -> torch.nn.Parameter:
@@ -475,6 +507,13 @@ def _cli_record(ns) -> int:
     modules = DraftModules(official, args, ns.device)
     checkpoint = Checkpoint(ns.checkpoint)
     loaded = modules.load(checkpoint)
+    weights = None
+    if ns.weights is not None:  # D4: a fine-tuned drafter (dspark_train.py overrides)
+        import hashlib
+
+        weights = {"path": str(ns.weights), "sha256": hashlib.sha256(ns.weights.read_bytes()).hexdigest(),
+                   "replaced": modules.load_overrides(
+                       torch.load(ns.weights, map_location="cpu", weights_only=True))}
     numerics = modules.apply_numerics(ns.head_numerics, ns.markov_numerics)
     reference = DSparkReference(modules)
     steps = record(reference, main_hidden, tokens, prefill, ns.limit)
@@ -485,7 +524,7 @@ def _cli_record(ns) -> int:
         "label": "CPU-override" if ns.kernel_override else "official-kernels",
         "device": ns.device, "tensors_loaded": loaded, "bytes_read": checkpoint.bytes_read,
         "trace": str(ns.trace), "prefill": prefill, "environment": environment(torch),
-        "numerics": numerics,
+        "numerics": numerics, "weights": weights,
     }, default=str))  # plain JSON values: the file loads with torch.load(weights_only=True)
     torch.save(result, ns.output)
     print(json.dumps(result["summary"], indent=2))
@@ -529,6 +568,7 @@ def main(argv: list[str] | None = None) -> int:
     rec.add_argument("--head-numerics", default="bf16",
                      help="D4: head weight numerics (draft_numerics.py: bf16, fp8:RxC:fp32|ue8m0, mxfp4, nvfp4)")
     rec.add_argument("--markov-numerics", default="bf16", help="D4: Markov head weight numerics")
+    rec.add_argument("--weights", type=Path, help="D4: fine-tuned drafter overrides (dspark_train.py)")
     rec.add_argument("--kernel-override", type=Path,
                      help="CPU stand-in for kernel.py (runs are labelled CPU-override)")
     cmp_ = sub.add_parser("compare", help="greedy draft-token agreement of two recordings")
