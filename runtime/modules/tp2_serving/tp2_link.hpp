@@ -69,6 +69,13 @@ struct EndpointConfig final {
 // connection), so a group whose ranks disagree on the transport fails at
 // connect. The NCCL path keeps `base` (no call).
 [[nodiscard]] wire::Digest collective_mode_connection(const wire::Digest& base, std::string_view mode);
+// SHA-256("mirage.tp.shm-segment.v1" || key || deployment || group || world
+// (u32 BE) || rank (u32 BE)): the name and tag of rank `rank`'s shared-memory
+// segment (shm_collective.hpp). `group` is the group's wire identity (the
+// same on every rank); the secret key keeps the name unpredictable, so it is
+// never logged.
+[[nodiscard]] wire::Digest shm_segment_digest(const wire::Digest& key, const wire::Digest& deployment,
+                                              const wire::Digest& group, std::uint32_t world, std::uint32_t rank);
 
 // Absolute deadline for the ranks' activation handshake (peer connect, NCCL
 // identity exchange, readiness): MIRAGE_TP2_ACTIVATION_DEADLINE_S seconds

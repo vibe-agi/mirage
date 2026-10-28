@@ -134,4 +134,16 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_compile_options(mirage_tp2_socket_collective_test PRIVATE -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
   add_test(NAME mirage_tp2_socket_collective_test COMMAND mirage_tp2_socket_collective_test)
   set_tests_properties(mirage_tp2_socket_collective_test PROPERTIES TIMEOUT 120)
+
+  # Module S2: the shared-memory mode (MIRAGE_V41_COLLECTIVE=shm,
+  # shm_collective.hpp) with four forked rank processes per group (host plans
+  # 0,1,2,3 / 0,1|2,3 / uneven / three hosts): R4 bit-equal to the r4_fold
+  # reference, exact gathers and broadcasts, fail-closed shape disagreement,
+  # abort and rank death, segment hygiene, host plans. `--bench [N]`: per-call
+  # latency, socket vs shm (not part of ctest).
+  add_executable(mirage_tp2_shm_collective_test tests/shm_collective_test.cpp)
+  target_link_libraries(mirage_tp2_shm_collective_test PRIVATE mirage_tp2_serving)
+  target_compile_options(mirage_tp2_shm_collective_test PRIVATE -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  add_test(NAME mirage_tp2_shm_collective_test COMMAND mirage_tp2_shm_collective_test)
+  set_tests_properties(mirage_tp2_shm_collective_test PROPERTIES TIMEOUT 300)
 endif()

@@ -50,3 +50,12 @@ Execution model: offline agents per module in worktrees (no host access), the ma
 build machine in windows, gates, and decides. Results and decisions are appended below as they land.
 
 ## Log
+
+- **S2 (2026-10-27, offline, branch `opt/s2-shm-collective`):** `MIRAGE_V41_COLLECTIVE=shm` is built. Ranks on one
+  host exchange rounds through POSIX shared memory, and only host leaders use TCP (one frame per direction and
+  round). The bits, chunking and fold are A3's; `socket` is unchanged and stays the A/B control. CPU tests use four
+  forked processes on five host plans: R4 bit-equal to `r4_fold`, exact gathers and broadcasts, and every fault
+  failing all ranks within seconds. Host-only per-call latency at 16 KB: socket 0.69 ms, shm M = 1 8 µs, shm M = 2
+  0.39 ms (both hosts on one machine). Containers need `--ipc=host`. Design, numbers and the window plan (M = 1 and
+  M = 2 A/B with `MIRAGE_V41_COLLECTIVE_STATS`, reduced gate) are in tp-world-n.md §5. Keep/discard decided in the
+  window.

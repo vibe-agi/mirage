@@ -29,6 +29,13 @@
 //       (tp2_serving/socket_collective.hpp; PORT + 2 = its data link), so
 //       several rank processes may share one GPU (module A3, virtual ranks;
 //       same-host links use loopback pairs such as 127.0.0.1 / 127.0.0.2).
+//       MIRAGE_V41_COLLECTIVE=shm (every rank; same admission): the same
+//       collectives and bits, but the ranks of one host exchange through
+//       POSIX shared memory (tp2_serving/shm_collective.hpp; containers need
+//       a shared /dev/shm, e.g. --ipc=host) and only the hosts' leaders use
+//       TCP (module S2). Rank 0 derives the host plan from its links (a
+//       loopback follower shares its host; followers on one other address
+//       share that host) and refuses a placement without co-located ranks.
 //   --loopback RANK1_ACTIVATION
 //       both ranks in this process on one GPU (rank 0: ACTIVATION); host-
 //       emulated collectives with NCCL's two-rank arithmetic. Development only.
@@ -3971,20 +3978,23 @@ TpStageLane tp_stage_lane(const Arguments& args, const prefill::TpGroupTarget& t
 
 // Module A3: MIRAGE_V41_COLLECTIVE=socket runs the group's collectives over
 // TCP without NCCL (tp2_serving/socket_collective.hpp, same hooks and bits),
-// so several TP4 rank processes may share one GPU (1 or 2 Sparks). Admitted
-// for a P = 1 TP4 group target only; RDMA gather (an NCCL-path feature) and
-// graph-captured Window gathers are refused. Unset or "nccl": today's path.
+// so several TP4 rank processes may share one GPU (1 or 2 Sparks). Module S2:
+// MIRAGE_V41_COLLECTIVE=shm, the same with shared memory between the ranks of
+// one host. Both admitted for a P = 1 TP4 group target only; RDMA gather (an
+// NCCL-path feature) and graph-captured Window gathers are refused. Unset or
+// "nccl": today's path.
 tp2::CollectiveTransport cluster_transport(std::uint32_t world, bool pipelined) {
   const auto transport = tp2::collective_transport_from_environment();
   if (transport == tp2::CollectiveTransport::nccl) return transport;
-  require(world == tp4::world, "MIRAGE_V41_COLLECTIVE=socket runs a TP4 group (MIRAGE_V41_TP_WORLD=4)");
-  require(!pipelined, "MIRAGE_V41_COLLECTIVE=socket is not admitted on a pipeline stage (module A3 runs P = 1)");
+  const auto name = "MIRAGE_V41_COLLECTIVE=" + std::string(tp2::collective_transport_name(transport));
+  require(world == tp4::world, name + " runs a TP4 group (MIRAGE_V41_TP_WORLD=4)");
+  require(!pipelined, name + " is not admitted on a pipeline stage (modules A3/S2 run P = 1)");
   const char* rdma = std::getenv("MIRAGE_V41_RDMA_GATHER");
   require(rdma == nullptr || *rdma == '\0' || std::string_view(rdma) == "0",
-          "MIRAGE_V41_COLLECTIVE=socket refuses MIRAGE_V41_RDMA_GATHER (set it to 0)");
+          name + " refuses MIRAGE_V41_RDMA_GATHER (set it to 0)");
   const char* graphs = std::getenv("MIRAGE_V41_WINDOW_GRAPH");
   require(graphs == nullptr || (std::string_view(graphs) != "all" && std::string_view(graphs) != "1"),
-          "MIRAGE_V41_COLLECTIVE=socket refuses MIRAGE_V41_WINDOW_GRAPH=all (its gathers cannot be captured)");
+          name + " refuses MIRAGE_V41_WINDOW_GRAPH=all (its gathers cannot be captured)");
   return transport;
 }
 
@@ -4021,8 +4031,9 @@ int run_cluster(const Arguments& args) {
     if (transport == tp2::CollectiveTransport::nccl)
       require_tp4_nccl();
     else
-      std::cerr << "V4.1 TP4 rank " << rank << " collective transport: socket (MIRAGE_V41_COLLECTIVE=socket; "
-                << "no NCCL communicator)" << std::endl;
+      std::cerr << "V4.1 TP4 rank " << rank << " collective transport: " << tp2::collective_transport_name(transport)
+                << " (MIRAGE_V41_COLLECTIVE=" << tp2::collective_transport_name(transport)
+                << "; no NCCL communicator)" << std::endl;
     // A4: a paged Expert pool's fail-closed environment (before NCCL).
     if (!b.full_expert_residency) {
       const auto refused = prefill::paged_experts::refusal(std::getenv("MIRAGE_V41_SPAN_WINDOWS"),
@@ -4063,11 +4074,15 @@ int run_cluster(const Arguments& args) {
   }
   require(world == tp4::world || args.stage_links.empty(), "--stage-link needs a TP4 group pipeline stage");
   if (world != tp4::world) static_cast<void>(cluster_transport(world, false));
-  if (transport == tp2::CollectiveTransport::socket)
+  if (transport != tp2::CollectiveTransport::nccl)
     for (auto& endpoint : endpoints) {
-      endpoint.connection = tp2::collective_mode_connection(endpoint.connection, "socket");
-      std::cerr << "V4.1 TP4 socket-collective wire_connection=" << hex_digest(endpoint.connection) << std::endl;
+      endpoint.connection =
+          tp2::collective_mode_connection(endpoint.connection, tp2::collective_transport_name(transport));
+      std::cerr << "V4.1 TP4 " << tp2::collective_transport_name(transport)
+                << "-collective wire_connection=" << hex_digest(endpoint.connection) << std::endl;
     }
+  // S2: the group's identity (the same on every rank), naming the shared segments.
+  const auto group_identity = endpoints.front().connection;
   // Rank 0: one link per follower; a follower: its link to rank 0.
   const auto links=tp2::star_links(std::move(endpoints),world,rank);
   // Official references and the service share one NCCL protocol. Every NCCL
@@ -4174,20 +4189,33 @@ int run_cluster(const Arguments& args) {
   // The prefill gate's proof is its result (0 = PASS) on both ranks.
   return (args.prefill_gate || args.joint_gate) && proof != 0 ? 1 : 0;
   };
-  if (transport == tp2::CollectiveTransport::socket) {
-    // A3: allocate (R4 staging as the NCCL path, pinned host staging) and
-    // measure the Rule H collectives term BEFORE any connect, so a sibling
-    // rank process on this host that starts after this line is outside the
-    // window (the launch recipe starts the processes one after another on
-    // this log line); then form the group over TCP.
+  if (transport != tp2::CollectiveTransport::nccl) {
+    // A3: allocate (R4 staging as the NCCL path, pinned host staging; S2: this
+    // rank's shared segment instead of the pinned staging) and measure the
+    // Rule H collectives term BEFORE any connect, so a sibling rank process on
+    // this host that starts after this line is outside the window (the launch
+    // recipe starts the processes one after another on this log line); then
+    // form the group.
     static_assert(tp2::socket_chunk_bytes == tp2::spmd_reduce_chunk_bytes);
+    std::optional<tp2::ShmCollectiveOptions> shm;
+    if (transport == tp2::CollectiveTransport::shm) {
+      shm = tp2::ShmCollectiveOptions{group_identity, std::nullopt, true};
+      if (rank == 0) {
+        shm->plan = tp2::shm_plan_from_links(links);
+        require(shm->plan->co_located(),
+                "MIRAGE_V41_COLLECTIVE=shm needs co-located ranks (host plan " + shm->plan->describe() +
+                    " from the --cluster links); use socket or nccl");
+        std::cerr << "V4.1 TP4 rank 0 shm collective host plan " << shm->plan->describe() << std::endl;
+      }
+    }
     tp2::SocketCollective<wire::PeerConnection> collective(links, rank, world, &tp2::cuda_reduction_device(),
-                                                           tp2::ConnectRetry::until_deadline);
+                                                           tp2::ConnectRetry::until_deadline, std::move(shm));
     if (group_budget) {
       const auto after = tp2::mem_available_bytes();
       const auto used = before_collectives > after ? before_collectives - after : 0;
       std::cerr << "V4.1 TP4 rank " << rank << " Rule H collectives: measured=" << used
                 << " staging=" << collective.staging_bytes() << " socket_pinned=" << collective.pinned_bytes()
+                << " " << collective.describe()
                 << " declared=" << group_budget->collectives_bytes
                 << " mem_available_gib=" << after / double(tp4::gib) << std::endl;
       require(collective.staging_bytes() == tp4::r4_staging_bytes && used <= group_budget->collectives_bytes,
@@ -4197,7 +4225,7 @@ int run_cluster(const Arguments& args) {
     }
     collective.connect();
     std::cerr << "V4.1 TP2 rank " << rank << " socket collective ready shared_split=" << shared_split
-              << " world=" << collective.world() << std::endl;
+              << " world=" << collective.world() << " " << collective.describe() << std::endl;
     return serve(collective);
   }
   // NCCL first: both ranks then activate concurrently (and any later prewarm
