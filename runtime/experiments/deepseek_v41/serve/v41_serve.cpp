@@ -72,6 +72,7 @@
 #include "tp_group_target.hpp"
 #include "tp4_expert_format.hpp"
 #include "paged_experts.hpp"
+#include "paged_prefetch.hpp"
 #include "dspark_bridge.hpp"
 #include "suffix_drafter.hpp"
 #include "dspark_drafter.hpp"
@@ -788,13 +789,28 @@ class OwnerStore final : public model::ExpertStorePort, public prefill::SpanWind
   static constexpr std::uint32_t drafter_first_layer = 40;
   static constexpr std::uint32_t drafter_experts = 128, drafter_top_k = 3;
 
+  // `paged` (S1): a paged TP4 rank's decode prefetch policy; empty for every
+  // other store (full residency, TP2, the drafter), which run exactly as before.
   OwnerStore(std::unique_ptr<mirage::PackageRuntime> pool, const model::PlanSpec& plan,
-             std::shared_ptr<const native::ActivationInput> activation)
+             std::shared_ptr<const native::ActivationInput> activation,
+             const std::optional<prefill::paged_prefetch::Config>& paged = std::nullopt)
       : pool_(pool.get()), local_(std::move(pool), plan.max_sessions),
         activation_(std::move(activation)), lookahead_(activation_->lookahead_enabled.has_value()?LookaheadConfig{}:lookahead_config()),
         rank_(activation_->tensor_parallel_rank),
         begin_(rank_ * native::ep2_experts_per_rank) {
     if(activation_->lookahead_enabled) lookahead_.on=*activation_->lookahead_enabled;
+    if (paged) {
+      // The activation ran the lookahead Routers exactly when this policy uses them.
+      require(activation_->tensor_parallel_world == tp4::world &&
+                  activation_->lookahead_enabled == std::optional<bool>(paged->lookahead_routers()),
+              "V4.1 paged prefetch needs a world-4 activation with its lookahead Routers");
+      lookahead_.on = paged->lookahead_routers();
+      lookahead_.cap = paged->cap;
+      lookahead_.k = paged->k;
+      lookahead_.wait_us = paged->wait_us;
+      lookahead_.async = true;
+      if (paged->active()) planner_.emplace(*paged);
+    }
     require(!plan.routed_domains.empty(), "V4.1 routed store needs routed domains");
     // One domain shape per store: the target's (layers < 40, 384 experts,
     // top-6, the step's tokens) or the drafter's (layers 40..42, 128 experts,
@@ -923,7 +939,10 @@ class OwnerStore final : public model::ExpertStorePort, public prefill::SpanWind
     }
     keys_.reserve(bindings_.size());
     spec_keys_.reserve(12);
-    if (lookahead_.on && lookahead_.cap != 0 && lookahead_.async) {
+    if (planner_ && lookahead_.on) {
+      // S1: the paged speculator owns the Planner (previous-only plans inline).
+      speculator_ = std::thread([this] { paged_speculator_loop(); });
+    } else if (!planner_ && lookahead_.on && lookahead_.cap != 0 && lookahead_.async) {
       speculator_ = std::thread([this] { speculator_loop(); });
     }
   }
@@ -1261,7 +1280,13 @@ class OwnerStore final : public model::ExpertStorePort, public prefill::SpanWind
     // Decode only, with this layer's experts already enqueued (the GPU is busy):
     // the lookahead Routers' guesses for L+1 and L+2 that this rank owns, in
     // score order, as speculative reads behind every demand read.
-    if (lookahead_.on && lookahead_.cap != 0 && launch.tokens == 1) {
+    // S1 (paged rank): the Planner's hints, posted here too, i.e. after this
+    // layer's demand reads completed: the I/O thread submits speculative reads
+    // beside in-flight demand reads (expert_store.cpp io_loop), so posting
+    // before acquire would make them share the drive with this layer's misses.
+    if (planner_) {
+      if (launch.tokens == 1) plan_paged(layer, launch.session_id, launch.position, request.route_ids);
+    } else if (lookahead_.on && lookahead_.cap != 0 && launch.tokens == 1) {
       if (lookahead_.async) {
         post(layer, launch.session_id, launch.position);
       } else {
@@ -1366,6 +1391,94 @@ class OwnerStore final : public model::ExpertStorePort, public prefill::SpanWind
     if (speculator_.joinable()) speculator_.join();
   }
 
+  // ---- S1: paged decode prefetch (planner_ engaged: a paged TP4 rank) ----
+  struct PagedRequest {
+    std::uint64_t session{}, position{};
+    std::uint32_t layer{};
+    std::array<std::uint32_t, prefill::paged_prefetch::top_k> routes{};
+  };
+  // Layers the speculator may lag behind (more than a token's 40): the oldest
+  // is dropped (counted as skipped), never the newest.
+  static constexpr std::size_t paged_queue_capacity = 64;
+
+  // The decode thread, after layer `layer`'s launch (one row). With the
+  // lookahead Routers the speculator plans (it polls their ids); otherwise
+  // (previous-step hints only) the plan is made here: no wait, no poll.
+  void plan_paged(std::uint32_t layer, std::uint64_t session, std::uint64_t position,
+                  std::span<const std::uint32_t> routes) {
+    if (routes.size() != prefill::paged_prefetch::top_k) return;
+    if (!lookahead_.on) {
+      const auto keys = planner_->plan(session, position, layer, routes, nullptr, true);
+      if (!keys.empty()) static_cast<void>(pool_->speculate(keys, lookahead_.cap));
+      return;
+    }
+    PagedRequest request{session, position, layer, {}};
+    std::copy(routes.begin(), routes.end(), request.routes.begin());
+    {
+      const std::lock_guard lock(spec_mutex_);
+      if (paged_count_ == paged_queue_capacity) {
+        paged_head_ = (paged_head_ + 1) % paged_queue_capacity;
+        --paged_count_;
+        ++lookahead_skipped_;
+      }
+      paged_queue_[(paged_head_ + paged_count_) % paged_queue_capacity] = request;
+      ++paged_count_;
+      newer_.store(true, std::memory_order_release);
+    }
+    spec_changed_.notify_one();
+  }
+
+  // Takes every queued layer: the older ones are only recorded (their routes
+  // feed the scores and the previous-step hints), the newest is planned with
+  // its lookahead ids, polled for up to wait_us or until a newer layer arrives.
+  void paged_speculator_loop() noexcept {
+    if (cuCtxSetCurrent(static_cast<CUcontext>(activation_->expected_context)) != CUDA_SUCCESS) return;
+    std::array<PagedRequest, paged_queue_capacity> batch{};
+    std::unique_lock lock(spec_mutex_);
+    for (;;) {
+      spec_changed_.wait(lock, [this] { return stop_ || paged_count_ != 0; });
+      if (stop_) return;
+      const auto count = paged_count_;
+      for (std::size_t index = 0; index < count; ++index)
+        batch[index] = paged_queue_[(paged_head_ + index) % paged_queue_capacity];
+      paged_head_ = (paged_head_ + count) % paged_queue_capacity;
+      paged_count_ = 0;
+      newer_.store(false, std::memory_order_release);
+      lock.unlock();
+      try {
+        for (std::size_t index = 0; index < count; ++index) {
+          const auto& request = batch[index];
+          if (index + 1 != count) {
+            ++lookahead_skipped_;
+            static_cast<void>(planner_->plan(request.session, request.position, request.layer, request.routes,
+                                             nullptr, false));
+            continue;
+          }
+          std::array<std::int32_t, prefill::paged_prefetch::lookahead_ids> ids{};
+          bool ready = false;
+          const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(lookahead_.wait_us);
+          for (;;) {
+            ready = native::lookahead_ids(activation_.get(), request.session, request.position, request.layer,
+                                          ids.data(), 0);
+            if (ready || newer_.load(std::memory_order_acquire) || std::chrono::steady_clock::now() >= deadline)
+              break;
+            // ~10 us between queries: no sleep (wake-up latency), no lock hammering.
+            const auto resume = std::chrono::steady_clock::now() + std::chrono::microseconds(10);
+            while (std::chrono::steady_clock::now() < resume) {
+            }
+          }
+          ++(ready ? lookahead_ready_ : lookahead_late_);
+          const auto keys = planner_->plan(request.session, request.position, request.layer, request.routes,
+                                           ready ? ids.data() : nullptr, true);
+          if (!keys.empty()) static_cast<void>(pool_->speculate(keys, lookahead_.cap));
+        }
+      } catch (...) {
+        // Speculation is optional: a failed read request never stops serving.
+      }
+      lock.lock();
+    }
+  }
+
   // This layer's lookahead (L+1 by score, then L+2), polled for up to wait_us
   // or until `abandon` (a newer layer arrived). Not ready: the previous
   // layer's L+2 guesses (finished by now), which target the same next layer,
@@ -1416,6 +1529,12 @@ class OwnerStore final : public model::ExpertStorePort, public prefill::SpanWind
     try {
       const auto now = pool_->snapshot().counters;
       std::cerr << prefill::paged_experts::paging_line(rank_, paging_report_steps_, now, paging_last_) << std::endl;
+      if (planner_) {  // S1: recall of the hints and the speculative reads since the previous line
+        const auto tally = prefill::paged_prefetch::snapshot(planner_->tally());
+        std::cerr << prefill::paged_prefetch::prefetch_line(rank_, tally, prefetch_last_, now, paging_last_)
+                  << std::endl;
+        prefetch_last_ = tally;
+      }
       paging_last_ = now;
     } catch (...) {
       // Reporting is optional: never fail a step over it.
@@ -1426,6 +1545,12 @@ class OwnerStore final : public model::ExpertStorePort, public prefill::SpanWind
   model::PackageRuntimeExpertStore local_;
   std::uint64_t paging_report_steps_{}, paging_steps_{};
   mirage::ExpertStoreCounters paging_last_{};
+  // S1: a paged rank's decode prefetch (engaged only when its policy can read);
+  // the speculator thread's alone when the lookahead Routers run, else the decode thread's.
+  std::optional<prefill::paged_prefetch::Planner> planner_;
+  prefill::paged_prefetch::TallySnapshot prefetch_last_{};
+  std::array<PagedRequest, paged_queue_capacity> paged_queue_{};  // guarded by spec_mutex_
+  std::size_t paged_head_{}, paged_count_{};
   std::shared_ptr<const native::ActivationInput> activation_;
   LookaheadConfig lookahead_;
   std::array<bool, routed_layers> selected_domains_{};
@@ -1571,6 +1696,8 @@ struct Rank final {
   std::optional<prefill::TpGroupTarget> group_target;
   // World 4: this rank's admitted Rule H (A4: full or paged Expert residency, prewarm).
   std::optional<prefill::TpGroupRankBudget> group_budget;
+  // S1: a paged rank's decode prefetch policy (empty: full residency, or not world 4).
+  std::optional<prefill::paged_prefetch::Config> paged_prefetch;
 
   // Releases the runtime (and its pool) after the Engram row service lost its
   // pressure target; the drafter (which borrows the target's bytes) first.
@@ -1737,6 +1864,13 @@ std::unique_ptr<Rank> activate_resources(std::uint32_t rank, const fs::path& man
     activation.lookahead_enabled = false;
     result->group_budget = prefill::admit_tp_group_rank(manifest, *group, rank, prefill::host_mem_total_bytes(),
                                                         register_plugins);
+    // S1: a paged pool prefetches the next layers' Experts; the resident
+    // Plugin's lookahead Routers (created at activation, below) supply the
+    // hints. Hints only: the real Router's routes drive every launch.
+    if (!result->group_budget->full_expert_residency) {
+      result->paged_prefetch = prefill::paged_prefetch::config_from_environment();
+      activation.lookahead_enabled = result->paged_prefetch->lookahead_routers();
+    }
   } else prefill::admit_rank_execution(manifest,target_manifest,rank,
       std::getenv("MIRAGE_V41_EXPERT_BACKEND"),register_plugins);
   auto* raw = result.get();
@@ -1746,7 +1880,7 @@ std::unique_ptr<Rank> activate_resources(std::uint32_t rank, const fs::path& man
             std::size_t index) -> std::shared_ptr<model::ExpertStorePort> {
         require(index == 0 && raw->pool == nullptr, "V4.1 requires one routed Expert pool");
         raw->pool = value.get();
-        raw->store = std::make_shared<OwnerStore>(std::move(value), plan, raw->activation);
+        raw->store = std::make_shared<OwnerStore>(std::move(value), plan, raw->activation, raw->paged_prefetch);
         raw->store->set_route_log(raw->route_log.get());
         return raw->store;
       }};
@@ -1806,8 +1940,11 @@ std::unique_ptr<Rank> activate_resources(std::uint32_t rank, const fs::path& man
   result->pressure_pool.store(result->pool);
   // MIRAGE_V41_EVICT=lru|lfu (unset: lru) and MIRAGE_V41_LFU_HALF_LIFE (decode
   // tokens, default 128): the Expert cache's eviction (V10: decayed LFU -7%
-  // misses at no read cost).
-  const char* evict_text = std::getenv("MIRAGE_V41_EVICT");
+  // misses at no read cost). S1: a paged TP4 pool defaults to lfu with
+  // MIRAGE_V41_PREFILL_LFU=1 (paged_prefetch.hpp); a full pool never evicts and
+  // reads the switches exactly as before.
+  const bool paged_pool = group && !result->group_budget->full_expert_residency;
+  const char* evict_text = prefill::paged_prefetch::eviction_switch(paged_pool, std::getenv("MIRAGE_V41_EVICT"));
   const std::string_view evict = evict_text != nullptr ? evict_text : "";
   require(evict.empty() || evict == "lru" || evict == "lfu", "MIRAGE_V41_EVICT must be lru or lfu");
   double half_life = 128.0;
@@ -1825,7 +1962,8 @@ std::unique_ptr<Rank> activate_resources(std::uint32_t rank, const fs::path& man
   // score, once per key and layer pass (V7 M3 on the int11 trace: -17% prefill
   // misses on on-demand turns and -6% decode misses; no admission).
   double prefill_lfu = 0.0;
-  if (const char* text = std::getenv("MIRAGE_V41_PREFILL_LFU"); text != nullptr && *text != '\0') {
+  if (const char* text = prefill::paged_prefetch::prefill_lfu_switch(paged_pool, std::getenv("MIRAGE_V41_PREFILL_LFU"));
+      text != nullptr && *text != '\0') {
     char* end = nullptr;
     prefill_lfu = std::strtod(text, &end);
     require(end != text && *end == '\0' && prefill_lfu >= 0.0 && prefill_lfu <= 64.0,
@@ -1880,7 +2018,12 @@ std::unique_ptr<Rank> activate_resources(std::uint32_t rank, const fs::path& man
   if (paged_experts) {
     std::cerr << "V4.1 rank " << rank << " paged Expert pool: " << result->group_budget->expert_slots << " of "
               << tp4::expert_blocks << " blocks cached, " << result->group_budget->prewarm_blocks
-              << " prewarmed; host-routed decode, no device-routed Windows" << std::endl;
+              << " prewarmed; host-routed decode, no device-routed Windows; prefetch (S1): lookahead="
+              << result->paged_prefetch->lookahead << " previous=" << result->paged_prefetch->previous
+              << " cap=" << result->paged_prefetch->cap << "/layer k=" << result->paged_prefetch->k
+              << " wait_us=" << result->paged_prefetch->wait_us << " evict=" << (lfu ? "lfu" : "lru")
+              << " prefill_lfu=" << prefill_lfu << " stream_slots=" << result->group_budget->stream_slots
+              << std::endl;
     result->store->set_paging_report(
         prefill::paged_experts::report_steps(std::getenv("MIRAGE_V41_PAGED_REPORT_STEPS")));
   }
@@ -4028,6 +4171,7 @@ int run_cluster(const Arguments& args) {
       const auto refused = prefill::paged_experts::refusal(std::getenv("MIRAGE_V41_SPAN_WINDOWS"),
                                                            dspark::drafter_switch_from_environment(rank).on);
       require(refused.empty(), "V4.1 TP4 rank " + std::to_string(rank) + ": " + refused);
+      static_cast<void>(prefill::paged_prefetch::config_from_environment());  // S1: malformed switches fail here
     }
     require(!(args.serve || args.resident_gate) || prefill::resident_state_count() == b.resident_states,
             "V4.1 TP4 serves " + std::to_string(b.resident_states) +

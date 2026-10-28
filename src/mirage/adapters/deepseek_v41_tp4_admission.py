@@ -16,6 +16,7 @@ from ..errors import MirageError
 WORLD, LAYERS, EXPERTS = 4, 40, 384
 EXPERT_BLOCKS = LAYERS * EXPERTS
 STREAM_SLOTS = EXPERTS  # tp4::stream_slots: one layer (keeps the write-combined Arena)
+PAGED_STREAM_SLOTS = (STREAM_SLOTS, 2 * STREAM_SLOTS)  # S1: a paged pool's ring, one or two layers
 VERIFY_SPAN_SETS = 3  # tp4::verify_span_sets: pipelined verify-span Lease sets (span_sets = free - 1)
 DEMAND_SLOTS = 1 + LAYERS + VERIFY_SPAN_SETS  # tp4::demand_slots: decode's own + Windows + span sets
 MINIMUM_SLOTS = EXPERTS  # one layer (the C++ check compares minimum_slots with stream_slots)
@@ -236,12 +237,17 @@ def admit_tp4_rank_stage(stage: Path, target: dict, rank: int, host_mem_total: i
     profile_sha = profile.pop("profile_sha256")
     _require(profile_sha == canonical_sha(profile) and profile_sha == target["profile_sha256"][rank],
              "TP4 profile digest differs from the target")
+    # S1: a paged pool may stream through a two-layer ring; a full pool keeps one layer.
+    paged_profile = profile.get("full_expert_residency") is False
+    stream = profile["stream_slots"] if paged_profile else STREAM_SLOTS
+    _require(stream in (PAGED_STREAM_SLOTS if paged_profile else (STREAM_SLOTS,)),
+             "TP4 stream slots must be one layer (a paged pool: one or two layers)")
     _require(profile["schema_version"] == 1 and profile["kind"] == "deepseek-v41-tp4-rank-profile" and
              profile["tp_world"] == 4 and profile["tp_rank"] == rank and profile["host"] == HOSTS[rank] and
              profile["attention_profile"] == "flash_1017_v1" and
              profile["kernel_layout_sha256"] == target["layout_sha256"] and profile["positions"] == POSITIONS and
              profile["expert_block_count"] == EXPERT_BLOCKS and profile["slot_bytes"] == target["block_bytes"] and
-             profile["stream_slots"] == STREAM_SLOTS, "TP4 profile identity/geometry differs")
+             profile["stream_slots"] == stream, "TP4 profile identity/geometry differs")
     full, slots = expert_residency(profile)
     _require(canonical_sha(profile["activation"]) == canonical_sha(activation) and
              profile["activation_sha256"] == canonical_sha(activation), "profile activation differs")
@@ -250,9 +256,9 @@ def admit_tp4_rank_stage(stage: Path, target: dict, rank: int, host_mem_total: i
              profile["memory_budget_sha256"] == canonical_sha(budget), "profile memory budget differs")
     _require(budget["model_index_sha256"] == target["package_sha256"][rank] and budget["plan_sha256"] == plan_sha and
              budget["tp_rank"] == rank and budget["slot_bytes"] == target["block_bytes"] and
-             budget["minimum_slots"] == MINIMUM_SLOTS and budget["stream_slots"] == STREAM_SLOTS and
-             (budget["maximum_slots"] == EXPERT_BLOCKS + STREAM_SLOTS if full else
-              slots + STREAM_SLOTS <= budget["maximum_slots"] <= EXPERT_BLOCKS + STREAM_SLOTS) and
+             budget["minimum_slots"] == MINIMUM_SLOTS and budget["stream_slots"] == stream and
+             (budget["maximum_slots"] == EXPERT_BLOCKS + stream if full else
+              slots + stream <= budget["maximum_slots"] <= EXPERT_BLOCKS + stream) and
              budget["os_floor_bytes"] == OS_FLOOR_BYTES and
              # A3: a paged rank charges the other rank processes of its host (co-tenants).
              (budget["external_baseline_bytes"] == EXTERNAL_BASELINE_BYTES[rank] + ADDITIONAL_HOST_RESERVE_BYTES
@@ -292,7 +298,7 @@ def admit_tp4_rank_stage(stage: Path, target: dict, rank: int, host_mem_total: i
     totals = profile["totals"]
     _require(totals["mem_available_floor_bytes"] == MEM_AVAILABLE_FLOOR_BYTES and
              totals["headroom_bytes"] == rule["headroom_bytes"] and
-             totals["expert_arena_bytes"] == (slots + STREAM_SLOTS) * target["block_bytes"],
+             totals["expert_arena_bytes"] == (slots + stream) * target["block_bytes"],
              "profile totals differ from the Rule H derivation")
     _require(canonical_sha(activation["target"]) == canonical_sha(plan["identity"]) and
              activation["model_index_sha256"] == target["package_sha256"][rank] and
@@ -306,11 +312,11 @@ def admit_tp4_rank_stage(stage: Path, target: dict, rank: int, host_mem_total: i
     _require(type(prewarm) is int and (prewarm == EXPERT_BLOCKS if full else 0 <= prewarm <= slots) and
              pools == [{"pool_id": "text-routed", "kernel_id": target["kernel_id"],
                         "quantization_id": target["quantization_id"],
-                        "slots": slots, "stream_slots": STREAM_SLOTS,
+                        "slots": slots, "stream_slots": stream,
                         "demand_slots": DEMAND_SLOTS, "prewarm_blocks": prewarm}],
              "activation Expert pool must hold and prewarm all 15,360 blocks" if full else
              "activation paged Expert pool differs (its profile's slots, prewarm <= slots)")
-    _require(activation["io"] == {"mode": "io-uring-direct", "queue_depth": slots + STREAM_SLOTS,
+    _require(activation["io"] == {"mode": "io-uring-direct", "queue_depth": slots + stream,
                                   "register_files": True, "register_buffers": "disabled"}, "activation I/O differs")
     _require(activation["integrity"] == {"activation": "verified-model-binding", "fault": "retained-fd"},
              "activation integrity differs")

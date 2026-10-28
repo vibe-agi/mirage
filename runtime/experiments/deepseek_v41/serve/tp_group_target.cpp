@@ -449,10 +449,18 @@ TpGroupRankBudget admit(NativeReadSet& reads, const fs::path& activation_path, c
   // share one Spark; the whole model keeps today's 384 and 3.
   // A3: a paged rank (several rank processes on one host) may hold 1..3 banks too.
   const bool paged_profile = profile.contains("full_expert_residency") && profile.at("full_expert_residency") == false;
-  const auto stream = target.pipelined() ? u64(profile.at("stream_slots"), "stream_slots") : tp4::stream_slots;
+  // S1: a paged P = 1 pool may stream through a two-layer ring (768), so layer
+  // L+1's prefill reads overlap layer L's compute; a full pool keeps today's 384.
+  const bool paged_ring = paged_profile && !target.pipelined();
+  const auto stream =
+      target.pipelined() || paged_ring ? u64(profile.at("stream_slots"), "stream_slots") : tp4::stream_slots;
   const auto banks = target.pipelined() || paged_profile ? u64(profile.at("resident_states"), "resident_states")
                                                          : tp4::resident_states;
-  require(stream == 0 || stream == tp4::stream_slots, "stage stream slots must be 0 or 384");
+  if (paged_ring)
+    require(stream == tp4::stream_slots || stream == 2 * tp4::stream_slots,
+            "paged stream slots must be one or two layers (384 or 768)");
+  else
+    require(stream == 0 || stream == tp4::stream_slots, "stage stream slots must be 0 or 384");
   require(banks >= 1 && banks <= tp4::resident_states, "stage resident banks must be 1..3");
   require(u64(profile.at("schema_version"), "profile schema") == 1 &&
               profile.at("kind") == (target.pipelined() ? "deepseek-v41-tp4-stage-profile" : "deepseek-v41-tp4-rank-profile") &&
