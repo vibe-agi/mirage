@@ -1,0 +1,112 @@
+Indexer ops: V4 long-context Indexer (R-idx; prefill: fused scorer, query split)
+bench-attention: rank 0 of TP4, owner block 1024, peaks bf16 125 / fp8 250 / fp32 31 TFLOPS, DRAM 236 GB/s, L2 flushed before each call, 2 reps
+
+bench-attention layer 20 p0= 16384 R=4096 rank 0 lists=uniform: 30.130 ms plain (7.36 us/row), 30.764 ms marked, 153 graph nodes (145 kernels; census ok); owned rows 1024; lists check ok; digest 4e12ee9c345a94aa
+  selection: 512.0 list entries/row, 20442 distinct compressed rows (20.9 MB of KV), adjacent-row overlap 0.014
+  stage mhc.mix                    1.502 ms   4.9 %  launches  16  model     4.03 GFLOP fp32     167.8 MB ->   2.68 TFLOPS   111.7 GB/s, floor   0.711 ms (  47 %) | mhc_mix_rows x16 [50x4x8, 128 thr, 0 B smem]
+  stage hc_pre_norm                0.250 ms   0.8 %  launches  16  model     0.00 GFLOP mem      209.7 MB ->   0.00 TFLOPS   837.4 GB/s, floor   0.889 ms ( 355 %) | hc_pre_norm_rows x16 [256x1x1, 512 thr, 0 B smem]
+  stage mhc.reduce                 0.124 ms   0.4 %  launches   2 | mhc_reduce_scale_rows x2 [512x1x1, 256 thr, 0 B smem]
+  stage mhc_attn                   0.023 ms   0.1 %  launches   1 | hc_split_sinkhorn_kernel__kernel x1 [4096x1x1, 64 thr, 96 B smem]
+  stage act_quant_x                0.317 ms   1.0 %  launches   1  model     0.00 GFLOP mem       63.6 MB ->   0.00 TFLOPS   200.8 GB/s, floor   0.269 ms (  85 %) | act_quant_kernel__kernel x1 [128x160x1, 128 thr, 2048 B smem]
+  stage window_kv.ring_copy        0.006 ms   0.0 %  launches   1 | copy_rows x1 [32x1x1, 256 thr, 0 B smem]
+  stage window_kv.gemm             0.358 ms   1.2 %  launches   2  model    21.47 GFLOP fp8       27.8 MB ->  59.92 TFLOPS    77.5 GB/s, floor   0.118 ms (  33 %) | transpose_scales x1 [16x160x1, 256 thr, 0 B smem] | fp8_gemm_tile x1 [4x32x1, 256 thr, 74496 B smem]
+  stage window_kv                  0.057 ms   0.2 %  launches   3 | deepseek_v41_rmsnorm x1 [4096x1x1, 512 thr, 0 B smem] | rope_kernel x1 [1x4096x1, 256 thr, 0 B smem] | act_quant_kernel__kernel x1 [128x16x1, 128 thr, 2048 B smem]
+  stage compressor                 1.567 ms   5.1 %  launches   8  model    22.01 GFLOP fp32      52.4 MB ->  14.05 TFLOPS    33.5 GB/s, floor   0.710 ms (  45 %) | tile_kernel x1 [688x1x1, 256 thr, 92176 B smem] | deepseek_v41_rmsnorm x2 [4096x1x1, 512 thr, 0 B smem] | gemvx_v16_kernel x1 [8192x1x1, 256 thr, 0 B smem] | index_rope_kernel x1 [1x4096x1, 256 thr, 0 B smem] | fp4_quant_kernel__kernel x2 [128x4x1, 128 thr, 2048 B smem] | rope_kernel x1 [1x4096x1, 256 thr, 0 B smem]
+  stage q.q_a                      0.771 ms   2.5 %  launches   2  model    53.69 GFLOP fp8       38.0 MB ->  69.64 TFLOPS    49.3 GB/s, floor   0.215 ms (  28 %) | transpose_scales x1 [16x160x1, 256 thr, 0 B smem] | fp8_gemm_tile x1 [10x32x1, 256 thr, 74496 B smem]
+  stage q.norm_quant               0.086 ms   0.3 %  launches   2 | deepseek_v41_rmsnorm x1 [4096x1x1, 512 thr, 0 B smem] | act_quant_kernel__kernel x1 [128x40x1, 128 thr, 2048 B smem]
+  stage q.q_b                      1.446 ms   4.7 %  launches   2  model    85.90 GFLOP fp8       82.8 MB ->  59.40 TFLOPS    57.3 GB/s, floor   0.351 ms (  24 %) | transpose_scales x1 [16x40x1, 256 thr, 0 B smem] | fp8_gemm_tile x1 [64x32x1, 256 thr, 74496 B smem]
+  stage q                          0.075 ms   0.2 %  launches   1 | rope_kernel x1 [1x4096x1, 256 thr, 0 B smem]
+  stage indexer_q.gemm             0.595 ms   1.9 %  launches   8  model    10.74 GFLOP fp8       14.9 MB ->  18.05 TFLOPS    25.1 GB/s, floor   0.063 ms (  11 %) | transpose_scales x4 [4x40x1, 256 thr, 0 B smem] | fp8_gemm_tile x4 [8x8x1, 256 thr, 74496 B smem]
+  stage indexer_q.rope             0.035 ms   0.1 %  launches   4 | index_rope_kernel x4 [1x1024x1, 256 thr, 0 B smem]
+  stage indexer_q.quant            0.087 ms   0.3 %  launches   4 | fp4_quant_kernel__kernel x4 [256x4x1, 128 thr, 2048 B smem]
+  stage indexer_q.weights          0.264 ms   0.9 %  launches   4  model     0.34 GFLOP fp32      10.8 MB ->   1.27 TFLOPS    41.0 GB/s, floor   0.046 ms (  17 %) | tile_kernel x4 [22x1x1, 256 thr, 65552 B smem]
+  stage indexer_q                  0.001 ms   0.0 %  launches   0
+  stage indexer_scores             4.251 ms  13.8 %  launches   1  model   141.74 GFLOP bf16     713.0 MB ->  33.34 TFLOPS   167.7 GB/s, floor   3.021 ms (  71 %) | batch_scores_kernel x1 [128x68x1, 256 thr, 99328 B smem]
+  stage indexer_topk               1.593 ms   5.2 %  launches   8  model     0.00 GFLOP mem      176.2 MB ->   0.00 TFLOPS   110.6 GB/s, floor   0.746 ms (  47 %) | select_single_kernel x1 [1024x1x1, 1024 thr, 0 B smem] | pad_rows x2 [8x1024x1, 256 thr, 0 B smem] | memset x1 | select_hist_hi_kernel x1 [1x1024x1, 256 thr, 0 B smem] | select_hist_lo_kernel x1 [1x1024x1, 256 thr, 0 B smem] | select_collect_kernel x1 [1x1024x1, 256 thr, 0 B smem] | select_finalize_kernel x1 [1024x1x1, 1024 thr, 0 B smem]
+  stage indexer_scores_topk        0.001 ms   0.0 %  launches   0
+  stage indexer_gather             0.116 ms   0.4 %  launches   7 | memcpy x7
+  stage sparse                     5.708 ms  18.6 %  launches   2  model    85.90 GFLOP bf16    2818.6 MB ->  15.05 TFLOPS   493.8 GB/s, floor  11.943 ms ( 209 %) | build_lists x1 [4096x1x1, 256 thr, 0 B smem] | sparse_rows x1 [4096x1x1, 256 thr, 86016 B smem]
+  stage o_rope                     0.058 ms   0.2 %  launches   1 | rope_kernel x1 [1x4096x1, 256 thr, 0 B smem]
+  stage wo_o_quant                 0.567 ms   1.8 %  launches   1  model     0.00 GFLOP mem      167.8 MB ->   0.00 TFLOPS   295.7 GB/s, floor   0.711 ms ( 125 %) | act_quant_rows x1 [32768x1x1, 256 thr, 0 B smem]
+  stage wo_a                       5.608 ms  18.2 %  launches   2  model    68.72 GFLOP fp32      58.7 MB ->  12.25 TFLOPS    10.5 GB/s, floor   2.217 ms (  40 %) | tile_kernel x2 [2752x1x1, 256 thr, 62480 B smem]
+  stage wo_lora_quant              0.078 ms   0.3 %  launches   1 | act_quant_rows x1 [8192x1x1, 256 thr, 0 B smem]
+  stage wo_b                       2.252 ms   7.3 %  launches   3  model    85.90 GFLOP fp8       60.8 MB ->  38.14 TFLOPS    27.0 GB/s, floor   0.344 ms (  15 %) | transpose_scales x1 [16x64x1, 256 thr, 0 B smem] | fp8_gemm_tile x1 [40x32x1, 256 thr, 74496 B smem] | fold_bf16_partials x1 [10240x1x1, 256 thr, 0 B smem]
+  stage wo_reduce                  0.001 ms   0.0 %  launches   0  model     0.00 GFLOP mem      209.7 MB ->   0.00 TFLOPS 204800.0 GB/s, floor   0.889 ms (86780 %)
+  stage hc_post                    1.744 ms   5.7 %  launches  16  model     0.00 GFLOP mem      377.5 MB ->   0.00 TFLOPS   216.5 GB/s, floor   1.600 ms (  92 %) | hc_post_rows x16 [20x256x1, 256 thr, 0 B smem]
+  stage ffn.mix                    1.150 ms   3.7 %  launches  16  model     4.03 GFLOP fp32     167.8 MB ->   3.50 TFLOPS   145.8 GB/s, floor   0.711 ms (  62 %) | mhc_mix_rows x16 [50x4x8, 128 thr, 0 B smem]
+  stage ffn.hc_pre_norm            0.291 ms   0.9 %  launches  16  model     0.00 GFLOP mem      209.7 MB ->   0.00 TFLOPS   721.4 GB/s, floor   0.889 ms ( 306 %) | hc_pre_norm_rows x16 [256x1x1, 512 thr, 0 B smem]
+  stage mhc_ffn                    0.036 ms   0.1 %  launches   1 | hc_split_sinkhorn_kernel__kernel x1 [4096x1x1, 64 thr, 96 B smem]
+  stage ffn_input                  0.002 ms   0.0 %  launches   0
+  stage ring_commit                0.007 ms   0.0 %  launches   1 | commit_ring x1 [128x1x1, 64 thr, 0 B smem]
+  stage tail                       0.001 ms   0.0 %  launches   0
+  sum of modeled floors 26.441 ms = 86 % of the marked time
+
+bench-attention layer 21 p0= 16384 R=4096 rank 0 lists=uniform: 22.193 ms plain (5.42 us/row), 23.142 ms marked, 109 graph nodes (109 kernels; census ok); owned rows 0; lists check ok; digest 7f0851153bf6c37a
+  selection: 512.0 list entries/row, 20444 distinct compressed rows (20.9 MB of KV), adjacent-row overlap 0.014
+  stage mhc.mix                    1.779 ms   7.7 %  launches  16  model     4.03 GFLOP fp32     167.8 MB ->   2.26 TFLOPS    94.3 GB/s, floor   0.711 ms (  40 %) | mhc_mix_rows x16 [50x4x8, 128 thr, 0 B smem]
+  stage hc_pre_norm                0.300 ms   1.3 %  launches  16  model     0.00 GFLOP mem      209.7 MB ->   0.00 TFLOPS   699.4 GB/s, floor   0.889 ms ( 296 %) | hc_pre_norm_rows x16 [256x1x1, 512 thr, 0 B smem]
+  stage mhc.reduce                 0.121 ms   0.5 %  launches   2 | mhc_reduce_scale_rows x2 [512x1x1, 256 thr, 0 B smem]
+  stage mhc_attn                   0.023 ms   0.1 %  launches   1 | hc_split_sinkhorn_kernel__kernel x1 [4096x1x1, 64 thr, 96 B smem]
+  stage act_quant_x                0.329 ms   1.4 %  launches   1  model     0.00 GFLOP mem       63.6 MB ->   0.00 TFLOPS   193.4 GB/s, floor   0.269 ms (  82 %) | act_quant_kernel__kernel x1 [128x160x1, 128 thr, 2048 B smem]
+  stage window_kv.ring_copy        0.006 ms   0.0 %  launches   1 | copy_rows x1 [32x1x1, 256 thr, 0 B smem]
+  stage window_kv.gemm             0.348 ms   1.5 %  launches   2  model    21.47 GFLOP fp8       27.8 MB ->  61.70 TFLOPS    79.8 GB/s, floor   0.118 ms (  34 %) | transpose_scales x1 [16x160x1, 256 thr, 0 B smem] | fp8_gemm_tile x1 [4x32x1, 256 thr, 74496 B smem]
+  stage window_kv                  0.078 ms   0.3 %  launches   3 | deepseek_v41_rmsnorm x1 [4096x1x1, 512 thr, 0 B smem] | rope_kernel x1 [1x4096x1, 256 thr, 0 B smem] | act_quant_kernel__kernel x1 [128x16x1, 128 thr, 2048 B smem]
+  stage q.q_a                      0.829 ms   3.6 %  launches   2  model    53.69 GFLOP fp8       38.0 MB ->  64.73 TFLOPS    45.8 GB/s, floor   0.215 ms (  26 %) | transpose_scales x1 [16x160x1, 256 thr, 0 B smem] | fp8_gemm_tile x1 [10x32x1, 256 thr, 74496 B smem]
+  stage q.norm_quant               0.092 ms   0.4 %  launches   2 | deepseek_v41_rmsnorm x1 [4096x1x1, 512 thr, 0 B smem] | act_quant_kernel__kernel x1 [128x40x1, 128 thr, 2048 B smem]
+  stage q.q_b                      1.658 ms   7.2 %  launches   2  model    85.90 GFLOP fp8       82.8 MB ->  51.81 TFLOPS    50.0 GB/s, floor   0.351 ms (  21 %) | transpose_scales x1 [16x40x1, 256 thr, 0 B smem] | fp8_gemm_tile x1 [64x32x1, 256 thr, 74496 B smem]
+  stage q                          0.069 ms   0.3 %  launches   1 | rope_kernel x1 [1x4096x1, 256 thr, 0 B smem]
+  stage sparse                     5.842 ms  25.2 %  launches   2  model    85.90 GFLOP bf16    2818.6 MB ->  14.70 TFLOPS   482.5 GB/s, floor  11.943 ms ( 204 %) | build_lists x1 [4096x1x1, 256 thr, 0 B smem] | sparse_rows x1 [4096x1x1, 256 thr, 86016 B smem]
+  stage o_rope                     0.058 ms   0.3 %  launches   1 | rope_kernel x1 [1x4096x1, 256 thr, 0 B smem]
+  stage wo_o_quant                 0.571 ms   2.5 %  launches   1  model     0.00 GFLOP mem      167.8 MB ->   0.00 TFLOPS   293.6 GB/s, floor   0.711 ms ( 124 %) | act_quant_rows x1 [32768x1x1, 256 thr, 0 B smem]
+  stage wo_a                       5.746 ms  24.8 %  launches   2  model    68.72 GFLOP fp32      58.7 MB ->  11.96 TFLOPS    10.2 GB/s, floor   2.217 ms (  39 %) | tile_kernel x2 [2752x1x1, 256 thr, 62480 B smem]
+  stage wo_lora_quant              0.077 ms   0.3 %  launches   1 | act_quant_rows x1 [8192x1x1, 256 thr, 0 B smem]
+  stage wo_b                       2.253 ms   9.7 %  launches   3  model    85.90 GFLOP fp8       60.8 MB ->  38.13 TFLOPS    27.0 GB/s, floor   0.344 ms (  15 %) | transpose_scales x1 [16x64x1, 256 thr, 0 B smem] | fp8_gemm_tile x1 [40x32x1, 256 thr, 74496 B smem] | fold_bf16_partials x1 [10240x1x1, 256 thr, 0 B smem]
+  stage wo_reduce                  0.001 ms   0.0 %  launches   0  model     0.00 GFLOP mem      209.7 MB ->   0.00 TFLOPS 211406.5 GB/s, floor   0.889 ms (89579 %)
+  stage hc_post                    1.753 ms   7.6 %  launches  16  model     0.00 GFLOP mem      377.5 MB ->   0.00 TFLOPS   215.3 GB/s, floor   1.600 ms (  91 %) | hc_post_rows x16 [20x256x1, 256 thr, 0 B smem]
+  stage ffn.mix                    1.170 ms   5.1 %  launches  16  model     4.03 GFLOP fp32     167.8 MB ->   3.44 TFLOPS   143.4 GB/s, floor   0.711 ms (  61 %) | mhc_mix_rows x16 [50x4x8, 128 thr, 0 B smem]
+  stage ffn.hc_pre_norm            0.285 ms   1.2 %  launches  16  model     0.00 GFLOP mem      209.7 MB ->   0.00 TFLOPS   736.4 GB/s, floor   0.889 ms ( 312 %) | hc_pre_norm_rows x16 [256x1x1, 512 thr, 0 B smem]
+  stage mhc_ffn                    0.023 ms   0.1 %  launches   1 | hc_split_sinkhorn_kernel__kernel x1 [4096x1x1, 64 thr, 96 B smem]
+  stage ffn_input                  0.001 ms   0.0 %  launches   0
+  stage ring_commit                0.005 ms   0.0 %  launches   1 | commit_ring x1 [128x1x1, 64 thr, 0 B smem]
+  stage tail                       0.001 ms   0.0 %  launches   0
+  sum of modeled floors 21.854 ms = 94 % of the marked time
+
+bench-attention layer 24 p0= 16384 R=4096 rank 0 lists=uniform: 31.450 ms plain (7.68 us/row), 31.909 ms marked, 140 graph nodes (133 kernels; census ok); owned rows 1024; lists check ok; digest ba5f791eed5bc2e7
+  selection: 512.0 list entries/row, 20445 distinct compressed rows (20.9 MB of KV), adjacent-row overlap 0.014; 2048 candidate blocks/row, 2560 distinct blocks (5.2 MB of index keys), adjacent overlap 0.811
+  stage mhc.mix                    1.421 ms   4.5 %  launches  16  model     4.03 GFLOP fp32     167.8 MB ->   2.83 TFLOPS   118.1 GB/s, floor   0.711 ms (  50 %) | mhc_mix_rows x16 [50x4x8, 128 thr, 0 B smem]
+  stage hc_pre_norm                0.247 ms   0.8 %  launches  16  model     0.00 GFLOP mem      209.7 MB ->   0.00 TFLOPS   848.5 GB/s, floor   0.889 ms ( 360 %) | hc_pre_norm_rows x16 [256x1x1, 512 thr, 0 B smem]
+  stage mhc.reduce                 0.128 ms   0.4 %  launches   2 | mhc_reduce_scale_rows x2 [512x1x1, 256 thr, 0 B smem]
+  stage mhc_attn                   0.023 ms   0.1 %  launches   1 | hc_split_sinkhorn_kernel__kernel x1 [4096x1x1, 64 thr, 96 B smem]
+  stage act_quant_x                0.318 ms   1.0 %  launches   1  model     0.00 GFLOP mem       63.6 MB ->   0.00 TFLOPS   199.6 GB/s, floor   0.269 ms (  85 %) | act_quant_kernel__kernel x1 [128x160x1, 128 thr, 2048 B smem]
+  stage window_kv.ring_copy        0.006 ms   0.0 %  launches   1 | copy_rows x1 [32x1x1, 256 thr, 0 B smem]
+  stage window_kv.gemm             0.469 ms   1.5 %  launches   2  model    21.47 GFLOP fp8       27.8 MB ->  45.76 TFLOPS    59.2 GB/s, floor   0.118 ms (  25 %) | transpose_scales x1 [16x160x1, 256 thr, 0 B smem] | fp8_gemm_tile x1 [4x32x1, 256 thr, 74496 B smem]
+  stage window_kv                  0.086 ms   0.3 %  launches   3 | deepseek_v41_rmsnorm x1 [4096x1x1, 512 thr, 0 B smem] | rope_kernel x1 [1x4096x1, 256 thr, 0 B smem] | act_quant_kernel__kernel x1 [128x16x1, 128 thr, 2048 B smem]
+  stage q.q_a                      0.941 ms   2.9 %  launches   2  model    53.69 GFLOP fp8       38.0 MB ->  57.07 TFLOPS    40.4 GB/s, floor   0.215 ms (  23 %) | transpose_scales x1 [16x160x1, 256 thr, 0 B smem] | fp8_gemm_tile x1 [10x32x1, 256 thr, 74496 B smem]
+  stage q.norm_quant               0.088 ms   0.3 %  launches   2 | deepseek_v41_rmsnorm x1 [4096x1x1, 512 thr, 0 B smem] | act_quant_kernel__kernel x1 [128x40x1, 128 thr, 2048 B smem]
+  stage q.q_b                      1.605 ms   5.0 %  launches   2  model    85.90 GFLOP fp8       82.8 MB ->  53.52 TFLOPS    51.6 GB/s, floor   0.351 ms (  22 %) | transpose_scales x1 [16x40x1, 256 thr, 0 B smem] | fp8_gemm_tile x1 [64x32x1, 256 thr, 74496 B smem]
+  stage q                          0.071 ms   0.2 %  launches   1 | rope_kernel x1 [1x4096x1, 256 thr, 0 B smem]
+  stage indexer_q.gemm             0.302 ms   0.9 %  launches   8  model    10.74 GFLOP fp8       14.9 MB ->  35.59 TFLOPS    49.5 GB/s, floor   0.063 ms (  21 %) | transpose_scales x4 [4x40x1, 256 thr, 0 B smem] | fp8_gemm_tile x4 [8x8x1, 256 thr, 74496 B smem]
+  stage indexer_q.rope             0.040 ms   0.1 %  launches   4 | index_rope_kernel x4 [1x1024x1, 256 thr, 0 B smem]
+  stage indexer_q.quant            0.076 ms   0.2 %  launches   4 | fp4_quant_kernel__kernel x4 [256x4x1, 128 thr, 2048 B smem]
+  stage indexer_q.weights          0.290 ms   0.9 %  launches   4  model     0.34 GFLOP fp32      10.8 MB ->   1.16 TFLOPS    37.2 GB/s, floor   0.046 ms (  16 %) | tile_kernel x4 [22x1x1, 256 thr, 65552 B smem]
+  stage indexer_q                  0.053 ms   0.2 %  launches   1 | count_blocks_kernel x1 [1024x1x1, 256 thr, 0 B smem]
+  stage indexer_scores             8.184 ms  25.6 %  launches   1  model   137.44 GFLOP bf16    4328.5 MB ->  16.79 TFLOPS   528.9 GB/s, floor  18.341 ms ( 224 %) | candidate_scores_kernel x1 [256x1024x1, 256 thr, 24576 B smem]
+  stage indexer_topk               0.478 ms   1.5 %  launches   2  model     0.00 GFLOP mem       41.9 MB ->   0.00 TFLOPS    87.7 GB/s, floor   0.178 ms (  37 %) | select_single_kernel x1 [1024x1x1, 1024 thr, 0 B smem] | pad_rows x1 [2x1024x1, 256 thr, 0 B smem]
+  stage indexer_scores_topk        0.001 ms   0.0 %  launches   0
+  stage indexer_gather             0.087 ms   0.3 %  launches   7 | memcpy x7
+  stage sparse                     5.259 ms  16.5 %  launches   2  model    85.90 GFLOP bf16    2818.6 MB ->  16.33 TFLOPS   535.9 GB/s, floor  11.943 ms ( 227 %) | build_lists x1 [4096x1x1, 256 thr, 0 B smem] | sparse_rows x1 [4096x1x1, 256 thr, 86016 B smem]
+  stage o_rope                     0.057 ms   0.2 %  launches   1 | rope_kernel x1 [1x4096x1, 256 thr, 0 B smem]
+  stage wo_o_quant                 0.572 ms   1.8 %  launches   1  model     0.00 GFLOP mem      167.8 MB ->   0.00 TFLOPS   293.1 GB/s, floor   0.711 ms ( 124 %) | act_quant_rows x1 [32768x1x1, 256 thr, 0 B smem]
+  stage wo_a                       5.603 ms  17.6 %  launches   2  model    68.72 GFLOP fp32      58.7 MB ->  12.26 TFLOPS    10.5 GB/s, floor   2.217 ms (  40 %) | tile_kernel x2 [2752x1x1, 256 thr, 62480 B smem]
+  stage wo_lora_quant              0.079 ms   0.2 %  launches   1 | act_quant_rows x1 [8192x1x1, 256 thr, 0 B smem]
+  stage wo_b                       2.239 ms   7.0 %  launches   3  model    85.90 GFLOP fp8       60.8 MB ->  38.37 TFLOPS    27.2 GB/s, floor   0.344 ms (  15 %) | transpose_scales x1 [16x64x1, 256 thr, 0 B smem] | fp8_gemm_tile x1 [40x32x1, 256 thr, 74496 B smem] | fold_bf16_partials x1 [10240x1x1, 256 thr, 0 B smem]
+  stage wo_reduce                  0.001 ms   0.0 %  launches   0  model     0.00 GFLOP mem      209.7 MB ->   0.00 TFLOPS 218453.3 GB/s, floor   0.889 ms (92565 %)
+  stage hc_post                    1.750 ms   5.5 %  launches  16  model     0.00 GFLOP mem      377.5 MB ->   0.00 TFLOPS   215.7 GB/s, floor   1.600 ms (  91 %) | hc_post_rows x16 [20x256x1, 256 thr, 0 B smem]
+  stage ffn.mix                    1.148 ms   3.6 %  launches  16  model     4.03 GFLOP fp32     167.8 MB ->   3.51 TFLOPS   146.2 GB/s, floor   0.711 ms (  62 %) | mhc_mix_rows x16 [50x4x8, 128 thr, 0 B smem]
+  stage ffn.hc_pre_norm            0.281 ms   0.9 %  launches  16  model     0.00 GFLOP mem      209.7 MB ->   0.00 TFLOPS   747.6 GB/s, floor   0.889 ms ( 317 %) | hc_pre_norm_rows x16 [256x1x1, 512 thr, 0 B smem]
+  stage mhc_ffn                    0.023 ms   0.1 %  launches   1 | hc_split_sinkhorn_kernel__kernel x1 [4096x1x1, 64 thr, 96 B smem]
+  stage ffn_input                  0.001 ms   0.0 %  launches   0
+  stage ring_commit                0.005 ms   0.0 %  launches   1 | commit_ring x1 [128x1x1, 64 thr, 0 B smem]
+  stage tail                       0.001 ms   0.0 %  launches   0
+  sum of modeled floors 40.482 ms = 127 % of the marked time
+v41_prefill_attention_test: 0 passed, 0 failed

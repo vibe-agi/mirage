@@ -1,0 +1,50 @@
+Window 9 (2026-10-28, 4 Sparks, patched production weights). Build: opt/round 9853474 (tree a5365329) on spark-bc70
+bootstrap (mirage-q), serve 5221a0c5, prefill_attention_test 097668fc, frontend (KV1) d8562bcd. Build status 0
+(shm_collective_test -Werror fix confirmed); cpu-tests 5/5; v41_session_state_test and session_backend_service_test pass.
+resident_binding_test does not compile at 9853474 (stale explicit instantiation since af4f388; fix c31f4dd on opt/w9-fixes,
+gcc 13 -fsyntax-only only).
+
+K1 (tile 2: MIRAGE_V41_WO_A_TILE=2 / MIRAGE_V41_COMPRESSOR_TILE=2)
+  gates: --wo-a-tile 1310 passed 0 failed; --wo-a-tile=all 8194 passed 0 failed; switch selection PASS
+  registers: tile2_kernel 255 regs, stack 64 B (wo_a) / 40 B (compressor) vs tile_kernel 248-252 regs, stack 8 B
+  bench-tile2 (ms, old -> tile 2):  rows 512: wo_a 0.778 -> 0.791/0.810 (x0.96-0.98), compressor 0.437 -> 0.247 (x1.77)
+                                   rows 4096: wo_a 5.654 -> 5.745 (x0.98), compressor 3.341 -> 1.775 (x1.88); outputs equal
+  ncu (4096 rows, ncu clocks): tile_kernel 3.31-3.33 ms, issue 55-56 %, 0 spill requests; tile2_kernel<0,1> 3.38 ms,
+    issue 55 %, 3.30 M local spill requests; gemvx_fast (old compressor) 3.86 ms, issue 30 %
+  bench-attention digests equal plain vs tile 2 and equal window 7 (4e12ee9c / 7f085115 / ba5f791e at L20/21/24 16K;
+    L2/L3 4K/49K equal). Layer ms plain -> tile2: L20 30.1-30.3 -> 30.5, L21 22.2-22.3 -> 22.2, L24 31.5-31.8 -> 31.9-32.5,
+    L2 30.18 -> 27.65 (4K), 37.77 -> 34.49 (49K), L3 unchanged
+  A/B (same serve; A = production, B = A + both switches), cold TTFT s:
+                     A        B
+    btool-17  4812   3.15     2.77   (A looks like an outlier; w7 J 2.78)
+    btool-19 26996   9.76     9.71   -0.5 %
+    edit-00  38305  13.36    13.27   -0.7 %
+    probe 4K          1.81     1.80
+    probe 16.8K       5.65     5.60   -0.9 %
+    probe 55.5K      18.00    17.83   -0.9 %
+    follow-up     0.73-0.83 0.72-0.83
+    harness tok/s    68.24    67.48  (1 run each)
+  -> below the 3 % TTFT threshold: DISCARD (switches stay off). The compressor variant alone is worth ~0.5-1 %; wo_a tile 2
+     is slower (spills).
+
+KV1 + KV2 (arm A), deployed:
+  KV2 re-derive (documents only, every host): checkpoints term 84,279,296 -> 158,023,680, headroom -73,744,384, plan
+    unchanged, expert_slots 15360, model/ and binding.json unchanged (ls -liR ctime equal); views on bc70 equal the stages;
+    rank start logs checkpoints=10+10, rank 0 Rule H headroom 4,066,285,937 (was 4,140,030,321); target 1b9be16e.
+  Full private gate w9-kv: PASS (harness 66.24 all guards, joint identity, 16K/50K, stream pause, 44/44 replays equal, health).
+  Rollback test (kv2/rollback-run2.txt; synthetic 334K conversation on slot 2, a 4-checkpoint bank before KV2):
+    depth  kept     restored  gap
+    4K     334123   327680    6443
+    40K    298718   294912    3806
+    150K   186477   163840    22637 (returning to the main branch then restored 180224: a checkpoint of the replay)
+    300K   36628 reuse < 1/4 of the bank's history: K1b sent it to slot 0 (system block forked, cached 3639) and the main
+           bank kept its 335K history (back: cached = kept = 335309). The 256K anchor was not exercised in-bank.
+    system boundary: new system prompt cached 0, then same system + different turn cached 3790 / kept 3793.
+  Cold equality (after restarts, empty banks; kv2/cold.json): 334K prompt (depth 4K) cold TTFT 114.7 s, 202K prompt
+    (depth 150K) cold 67.8 s: byte-identical to the restored continuations. The 40K prompt restored at 180224 instead of
+    cold: also identical. (run1: same-run "cold" requests were restores, see the probe docstring.)
+  Request line on spark-2a59 carries spliced / splice_missed / splice_first_miss / evicted / kept.
+  MemAvailable (kB) before stop 17,873,912 (rank 0); after the gate 17,807,436 / 18,679,488 / 18,537,612 / 18,674,492;
+    final 17,664,024 / 18,688,716 / 18,554,408 / 18,709,312 (all >= 16 GiB).
+Production: serve 5221a0c5 + KV2 documents + KV1 frontend d8562bcd, ops/production.conf unchanged; snapshot
+  rel-kv-20261028 (+ mirage-model-server); final healthz ok, harness w9-final 66.93 all guards.

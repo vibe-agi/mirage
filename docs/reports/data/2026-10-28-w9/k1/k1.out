@@ -1,0 +1,11 @@
+wo_a_tile rc=0 memavail_before=116GiB v41_prefill_attention_test: 1310 passed, 0 failed
+wo_a_tile_all rc=0 memavail_before=116GiB v41_prefill_attention_test: 8194 passed, 0 failed
+bench_tile2 rc=0 memavail_before=116GiB v41_prefill_attention_test: 0 passed, 0 failed
+bench_tile2_b rc=0 memavail_before=116GiB v41_prefill_attention_test: 0 passed, 0 failed
+attn_plain_1 rc=0 memavail_before=116GiB v41_prefill_attention_test: 0 passed, 0 failed
+attn_tile2_1 rc=0 memavail_before=116GiB v41_prefill_attention_test: 0 passed, 0 failed
+attn_plain_2 rc=0 memavail_before=116GiB v41_prefill_attention_test: 0 passed, 0 failed
+attn_tile2_2 rc=0 memavail_before=116GiB v41_prefill_attention_test: 0 passed, 0 failed
+attn_r2_plain rc=0 memavail_before=115GiB v41_prefill_attention_test: 0 passed, 0 failed
+attn_r2_tile2 rc=0 memavail_before=115GiB v41_prefill_attention_test: 0 passed, 0 failed
+K1DONE
