@@ -107,9 +107,12 @@ convert() {
   tail -1 "$OUT/convert.log" >&2
 }
 
-train_steps() {  # EPOCHS x the training anchors / BATCH (the wall budget usually binds first)
-  python3 -c "import json,sys; s=json.load(open(sys.argv[1])); g=s['groups']['train']
-print(max(1, int(${EPOCHS} * g['generated'] / ${BATCH})))" "$OUT/w2/summary.json"
+train_steps() {  # EPOCHS x the anchors of the traces the hold-out guard kept (train.txt) / BATCH
+  python3 -c "import json,sys; kept=set(open(sys.argv[2]).read().split())
+r=[x for x in json.load(open(sys.argv[1]))['results'] if x.get('output') in kept]
+assert len(r) == len(kept), 'train.txt lists traces convert.json lacks'
+print(max(1, int(${EPOCHS} * sum(x['positions'] - x['prefill'] for x in r) / ${BATCH})))" \
+    "$OUT/w2/convert.json" "$OUT/w2/train.txt"
 }
 
 smoke() {  # the whole chain on a few steps: catches a crash before the long run, not after it
