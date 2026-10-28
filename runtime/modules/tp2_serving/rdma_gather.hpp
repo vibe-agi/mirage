@@ -66,10 +66,27 @@ struct RdmaGatherConfig final {
   // 300 s): a healthy peer may be inside a long prefill chunk when this rank
   // stages a small collective.
   std::chrono::seconds progress_timeout{300};
+  // P1a bulk ring (MIRAGE_V41_PREFILL_RDMA_GATHER): max_bytes is then the
+  // chunk (one slot), a gather of any size moves as consecutive chunks with at
+  // most slots / 2 staged ahead (rdma_gather_plan.hpp bulk_schedule), and
+  // split_relay sends each diagonal half via either neighbour (bulk_routes).
+  bool bulk{false};
+  bool split_relay{true};
   // The word every rank's hello carries (the ranks must agree on the ring).
   [[nodiscard]] std::uint64_t agreement_word() const noexcept {
     return 1ULL | (static_cast<std::uint64_t>(max_bytes >> 10) << 8) |
            (static_cast<std::uint64_t>(slots) << 40) | (static_cast<std::uint64_t>(devices_per_link) << 48);
+  }
+  // The bulk ring's share of the hello word: bits 56..63 (bit 56: on; 57..63:
+  // a hash of chunk, slots, devices and the split; the decode word uses bits
+  // 0..55). Rank 0's word must equal every follower's.
+  [[nodiscard]] std::uint64_t bulk_agreement_bits() const noexcept {
+    if (!bulk) return 0;
+    std::uint64_t h = 1469598103934665603ULL;
+    for (const std::uint64_t v : {static_cast<std::uint64_t>(max_bytes >> 10), static_cast<std::uint64_t>(slots),
+                                  static_cast<std::uint64_t>(devices_per_link), static_cast<std::uint64_t>(split_relay)})
+      h = (h ^ v) * 1099511628211ULL;
+    return (1ULL | ((h % 127) << 1)) << 56;
   }
 };
 
@@ -119,6 +136,40 @@ inline std::uint64_t env_number(const char* name, std::uint64_t fallback, std::u
   return config;
 }
 
+// P1a: MIRAGE_V41_PREFILL_RDMA_GATHER (0/1, default 0): a second ring, the
+// bulk ring, carries every gather whose per-rank payload exceeds the decode
+// ring's slot (prefill's WO-B partial, S5 list, FFN wave-part and branch
+// gathers; R4 reductions above MAX_KB, e.g. the embedding's) instead of NCCL,
+// as chunks pipelined through its slots. Same bytes as NCCL's all-gather
+// (bit-exact by construction). Needs the decode ring
+// (MIRAGE_V41_RDMA_GATHER=1) for its bootstrap. With it
+// MIRAGE_V41_PREFILL_RDMA_GATHER_CHUNK_KB (64..16384, default 2048: one slot),
+// _SLOTS (4..64, default 8; slots / 2 chunks in flight), _DEVICES (1..2,
+// default 2), _SPLIT (0/1, default 1: the split relay), _CPU (proxy core;
+// default the second-to-last), _TIMEOUT_S (1..3600, default 300). Pinned host
+// bytes: slots x chunk x (1 + world) (80 MiB at the defaults). Every rank must
+// set the same values (bits 56..63 of the hello word).
+[[nodiscard]] inline std::optional<RdmaGatherConfig> rdma_bulk_config_from_env(std::uint32_t rank,
+                                                                               std::uint32_t world) {
+  using rdma_gather_detail::env_number;
+  if (env_number("MIRAGE_V41_PREFILL_RDMA_GATHER", 0, 0, 1) == 0) return std::nullopt;
+  RdmaGatherConfig config;
+  config.rank = rank;
+  config.world = world;
+  config.bulk = true;
+  config.max_bytes = static_cast<std::size_t>(env_number("MIRAGE_V41_PREFILL_RDMA_GATHER_CHUNK_KB", 2048, 64, 16384))
+                     << 10;
+  config.slots = static_cast<std::size_t>(env_number("MIRAGE_V41_PREFILL_RDMA_GATHER_SLOTS", 8, 4, 64));
+  config.devices_per_link =
+      static_cast<std::size_t>(env_number("MIRAGE_V41_PREFILL_RDMA_GATHER_DEVICES", 2, 1, 2));
+  config.split_relay = env_number("MIRAGE_V41_PREFILL_RDMA_GATHER_SPLIT", 1, 0, 1) != 0;
+  config.cpu = static_cast<int>(env_number("MIRAGE_V41_PREFILL_RDMA_GATHER_CPU", 0xffff, 0, 1023));
+  if (config.cpu == 0xffff) config.cpu = -2;  // the second-to-last CPU (the decode proxy has the last)
+  config.progress_timeout =
+      std::chrono::seconds(env_number("MIRAGE_V41_PREFILL_RDMA_GATHER_TIMEOUT_S", 300, 1, 3600));
+  return config;
+}
+
 class RdmaGather {
  public:
   virtual ~RdmaGather() = default;
@@ -134,7 +185,8 @@ class RdmaGather {
   virtual void start() = 0;
   // Asynchronous on `stream`: output + o * bytes receives rank o's `bytes`
   // input bytes for o = 0 .. world - 1 (in place when input == output + rank *
-  // bytes; otherwise the buffers must not overlap). bytes <= max_bytes().
+  // bytes; otherwise the buffers must not overlap). bytes <= max_bytes() (the
+  // decode ring: one slot; the bulk ring: any size, in chunks of config().max_bytes).
   // Every rank calls the ring's gathers in the same order with the same
   // bytes, as NCCL requires; calls on different streams are serialized in
   // call order. False (nothing enqueued) on a bad call or after a failure.
@@ -150,6 +202,7 @@ class RdmaGather {
 
 // rdma_gather.cu (library mirage_tp2_rdma_gather). Allocates and registers
 // the rings (Rule H: at construction, nothing later) and enumerates devices.
+// config.bulk selects the bulk ring (rdma_bulk_config_from_env).
 [[nodiscard]] std::unique_ptr<RdmaGather> create_rdma_gather(const RdmaGatherConfig& config);
 
 }  // namespace mirage::tp2_serving

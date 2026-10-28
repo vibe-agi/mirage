@@ -143,14 +143,19 @@ int main(int argc, char** argv) try {
   cuda(cudaFree(nullptr), "cuda context");
   std::unique_ptr<tp2::RdmaGather> rdma;
   if (const auto config = tp2::rdma_gather_config_from_env(urank, uworld)) rdma = tp2::create_rdma_gather(*config);
-  const std::string mode = rdma ? "rdma" : "nccl";
+  // P1a: MIRAGE_V41_PREFILL_RDMA_GATHER=1 adds the bulk ring (payloads above MAX_KB).
+  std::unique_ptr<tp2::RdmaGather> bulk;
+  if (const auto config = tp2::rdma_bulk_config_from_env(urank, uworld)) bulk = tp2::create_rdma_gather(*config);
+  const std::string mode = rdma ? (bulk ? "rdma+bulk" : "rdma") : "nccl";
   const auto t0 = std::chrono::steady_clock::now();
   tp2::SpmdCollective<Peer> collective(links, urank, uworld, false, &tp2::cuda_reduction_device(),
                                        tp2::spmd_bootstrap_limits, tp2::ConnectRetry::until_deadline,
-                                       std::move(rdma));
+                                       std::move(rdma), std::move(bulk));
   const double init_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-  std::printf("{\"rank\":%d,\"mode\":\"%s\",\"event\":\"init\",\"seconds\":%.3f,\"ring\":\"%s\"}\n", rank,
-              mode.c_str(), init_s, collective.rdma_gather() ? collective.rdma_gather()->describe().c_str() : "");
+  std::printf("{\"rank\":%d,\"mode\":\"%s\",\"event\":\"init\",\"seconds\":%.3f,\"ring\":\"%s\",\"bulk\":\"%s\"}\n",
+              rank, mode.c_str(), init_s,
+              collective.rdma_gather() ? collective.rdma_gather()->describe().c_str() : "",
+              collective.rdma_bulk_gather() ? collective.rdma_bulk_gather()->describe().c_str() : "");
   std::fflush(stdout);
 
   cudaStream_t stream{};
@@ -248,6 +253,14 @@ int main(int argc, char** argv) try {
       std::function<bool()> call;
       if (op == "gather") {
         call = [&] { return collective.all_gather_fp32(send, gathered, n, stream); };
+      } else if (op == "gather_inplace") {
+        // P1a: the prefill's form (this rank's part already at its slot of the
+        // output, as HookCollective::all_gather_on passes it). The part is
+        // refilled first so the digest is the out-of-place gather's.
+        cuda(cudaMemcpyAsync(gathered + static_cast<std::size_t>(rank) * n, send, bytes, cudaMemcpyDeviceToDevice,
+                             stream),
+             "in-place part");
+        call = [&] { return collective.all_gather_fp32(gathered + static_cast<std::size_t>(rank) * n, gathered, n, stream); };
       } else if (op == "reduce_fp32") {
         call = [&] { return collective.all_reduce_fp32(send, recv, n, stream); };
         out = recv;
@@ -281,10 +294,12 @@ int main(int argc, char** argv) try {
       cuda(cudaMemcpy(host.data(), out, out_bytes, cudaMemcpyDeviceToHost), "d2h");
       const auto digest = fnv(host.data(), out_bytes);
       fold_proof(digest);
+      // out_gbs: gathered output bytes (world x bytes) per back-to-back mean,
+      // the unit of the M0 trace's gather_*_mb / gather_*_ms (~15 GB/s NCCL).
       std::printf("{\"rank\":%d,\"mode\":\"%s\",\"op\":\"%s\",\"bytes\":%zu,\"p50_us\":%.2f,\"p99_us\":%.2f,"
-                  "\"max_us\":%.2f,\"mean_us\":%.2f,\"digest\":\"%016llx\"}\n",
+                  "\"max_us\":%.2f,\"mean_us\":%.2f,\"out_gbs\":%.2f,\"digest\":\"%016llx\"}\n",
                   rank, mode.c_str(), op.c_str(), bytes, t.p50, t.p99, t.max, t.mean,
-                  static_cast<unsigned long long>(digest));
+                  static_cast<double>(bytes) * uworld / (t.mean * 1e3), static_cast<unsigned long long>(digest));
       std::fflush(stdout);
       if (graph_calls <= 0) continue;
       // The same calls captured into one graph: NCCL's graph path against the

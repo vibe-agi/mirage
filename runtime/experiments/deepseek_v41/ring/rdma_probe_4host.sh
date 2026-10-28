@@ -4,7 +4,8 @@
 #   dist: copy the probe binary and a fresh 32-byte key from spark-bc70's build tree to every host over the
 #         ring links (python3 -m http.server on bc70; 2a59 fetches through 33bb's forwarding, like the TCP star).
 #   run OUT_DIR: take every host's gpu.lock in order 2a59, 33bb, bc70, c4e4, run the probe once per mode
-#         (MODES="nccl rdma"; SIZES, OPS, ROUNDS, GRAPH, DEVICES as the probe's options), stop the containers
+#         (MODES="nccl rdma", P1a also "bulk ncclwide"; SIZES, OPS, ROUNDS, GRAPH, DEVICES as the probe's
+#         options; ops gather_inplace = the prefill's in-place form), stop the containers
 #         on timeout (TIMEOUT_S, 900), release the locks; rank logs land in OUT_DIR/MODE-rankR.log.
 # Topology per tp4.conf (LEADER_ADDR/FOLLOWER_ADDR): rank 0 reaches rank 2 through spark-33bb's IP forwarding.
 set -euo pipefail
@@ -48,7 +49,19 @@ run() {
   release() { for h in "${HOSTS[@]}"; do sshh "$h" "kill \$(cat /home/null/tp4-agents/c1-hold.pid) 2>/dev/null; rm -f /home/null/tp4-agents/c1-hold.pid; docker stop -t 2 c1-probe-r0 c1-probe-r1 c1-probe-r2 c1-probe-r3 >/dev/null 2>&1 || true" || true; done; wait || true; }
   trap release EXIT
   for mode in $modes; do
-    local rdma=0; [ "$mode" = rdma ] && rdma=1
+    # P1a modes: bulk = the decode ring + the bulk ring (MIRAGE_V41_PREFILL_RDMA_GATHER; BULK_CHUNK_KB,
+    # BULK_SLOTS, BULK_SPLIT, BULK_DEVICES pass through); ncclwide = NCCL alone with WIDE_CHANNELS (8)
+    # channels and WIDE_BUFFSIZE (4 MiB) instead of production's 2 / 1 MiB (an env-only arm for prefill sizes).
+    local rdma=0 bulk=0 nchan=2 buff=1048576 bulk_env=""
+    case $mode in
+      rdma) rdma=1 ;;
+      bulk) rdma=1; bulk=1
+            [ -n "${BULK_CHUNK_KB:-}" ] && bulk_env="$bulk_env -e MIRAGE_V41_PREFILL_RDMA_GATHER_CHUNK_KB=$BULK_CHUNK_KB"
+            [ -n "${BULK_SLOTS:-}" ] && bulk_env="$bulk_env -e MIRAGE_V41_PREFILL_RDMA_GATHER_SLOTS=$BULK_SLOTS"
+            [ -n "${BULK_SPLIT:-}" ] && bulk_env="$bulk_env -e MIRAGE_V41_PREFILL_RDMA_GATHER_SPLIT=$BULK_SPLIT"
+            [ -n "${BULK_DEVICES:-}" ] && bulk_env="$bulk_env -e MIRAGE_V41_PREFILL_RDMA_GATHER_DEVICES=$BULK_DEVICES" ;;
+      ncclwide) nchan=${WIDE_CHANNELS:-8}; buff=${WIDE_BUFFSIZE:-4194304} ;;
+    esac
     local pids=()
     for r in 0 1 2 3; do
       local h=${HOSTS[$r]}
@@ -60,10 +73,10 @@ run() {
         -v $LIB/libnl-route-3.so.200:$LIB/libnl-route-3.so.200:ro -v $LIB/librdmacm.so.1:$LIB/librdmacm.so.1:ro \
         -v /etc/libibverbs.d:/etc/libibverbs.d:ro -v $PROBE_DIR:/probe:ro \
         -e LD_LIBRARY_PATH=/opt/tp4-nccl/lib:/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/local/cuda/lib64 \
-        -e NCCL_SWITCHLESS_RING_ONLY=1 -e NCCL_ALGO=Ring -e 'NCCL_PROTO=^LL128' -e NCCL_MIN_NCHANNELS=2 -e NCCL_MAX_NCHANNELS=2 \
-        -e NCCL_BUFFSIZE=1048576 -e NCCL_RUNTIME_CONNECT=0 -e NCCL_IB_SUBNET_AWARE_ROUTING=1 -e NCCL_IB_SUBNET_PREFIX_LEN=24 \
+        -e NCCL_SWITCHLESS_RING_ONLY=1 -e NCCL_ALGO=Ring -e 'NCCL_PROTO=^LL128' -e NCCL_MIN_NCHANNELS=$nchan -e NCCL_MAX_NCHANNELS=$nchan \
+        -e NCCL_BUFFSIZE=$buff -e NCCL_RUNTIME_CONNECT=0 -e NCCL_IB_SUBNET_AWARE_ROUTING=1 -e NCCL_IB_SUBNET_PREFIX_LEN=24 \
         -e NCCL_IB_DISABLE=0 -e 'NCCL_IB_HCA==rocep1s0f0,rocep1s0f1,roceP2p1s0f0,roceP2p1s0f1' -e NCCL_SOCKET_IFNAME=wlP9s9 -e NCCL_NET_PLUGIN=none \
-        -e MIRAGE_TP2_ACTIVATION_DEADLINE_S=600 -e MIRAGE_V41_RDMA_GATHER=$rdma $devices_env \
+        -e MIRAGE_TP2_ACTIVATION_DEADLINE_S=600 -e MIRAGE_V41_RDMA_GATHER=$rdma $devices_env -e MIRAGE_V41_PREFILL_RDMA_GATHER=$bulk $bulk_env \
         --entrypoint /probe/probe $IMAGE --world 4 --rank $r --cluster ${LOCALS[$r]} ${PEERS[$r]} ${PORTS[$r]} /probe/probe.key $DEPLOYMENT $CONNECTION \
         --sizes $sizes --ops $ops --rounds $rounds --graph-calls $graph" > "$out/$mode-rank$r.log" 2>&1 &
       pids+=($!)

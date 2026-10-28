@@ -4220,13 +4220,28 @@ int run_cluster(const Arguments& args) {
     throw std::runtime_error("MIRAGE_V41_RDMA_GATHER=1 needs a serve built with MIRAGE_BUILD_RDMA_GATHER=ON");
 #endif
   }
+  // P1a: MIRAGE_V41_PREFILL_RDMA_GATHER=1 (every rank; default off): the
+  // bulk ring carries every gather above the decode ring's slot (prefill's
+  // multi-MB WO-B / S5 / FFN gathers, R4 chunks above MAX_KB) instead of NCCL.
+  // Same bytes; its rings are registered here too (rdma_pinned= below).
+  std::unique_ptr<tp2::RdmaGather> rdma_bulk;
+  if (const auto bulk_config = tp2::rdma_bulk_config_from_env(rank, world)) {
+#ifdef MIRAGE_HAVE_RDMA_GATHER
+    rdma_bulk = tp2::create_rdma_gather(*bulk_config);
+#else
+    throw std::runtime_error("MIRAGE_V41_PREFILL_RDMA_GATHER=1 needs a serve built with MIRAGE_BUILD_RDMA_GATHER=ON");
+#endif
+  }
   // World 4: R4 staging (world x 8 MiB device memory) is allocated here,
   // before activation measures MemAvailable (Rule H).
   using Collective = tp2::SpmdCollective<wire::PeerConnection>;
   Collective collective(links, rank, world, shared_split, &tp2::cuda_reduction_device(),
-                        tp2::spmd_bootstrap_limits, tp2::ConnectRetry::until_deadline, std::move(rdma_gather));
+                        tp2::spmd_bootstrap_limits, tp2::ConnectRetry::until_deadline, std::move(rdma_gather),
+                        std::move(rdma_bulk));
   if (collective.rdma_gather() != nullptr)
     std::cerr << "V4.1 TP rank " << rank << " " << collective.rdma_gather()->describe() << std::endl;
+  if (collective.rdma_bulk_gather() != nullptr)
+    std::cerr << "V4.1 TP rank " << rank << " " << collective.rdma_bulk_gather()->describe() << std::endl;
   if (group_budget) {
     // Rule H: the CUDA context, every NCCL connection (NCCL_RUNTIME_CONNECT=0)
     // and the R4 staging are now allocated; together they must fit the

@@ -27,6 +27,7 @@
 // q: R's NIC has finished reading the slot. The same chain keeps C's relayed
 // slot and R's own send slots from being overwritten early.
 #include "rdma_gather.hpp"
+#include "rdma_bulk_proxy.hpp"
 
 #include <cuda_runtime_api.h>
 #include <infiniband/verbs.h>
@@ -38,11 +39,13 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <stdexcept>
@@ -156,6 +159,41 @@ __global__ void __launch_bounds__(collect_threads) collect_kernel(
   }
 }
 
+// The bulk ring's collect (rdma_gather_plan.hpp bulk_schedule): chunk k of a
+// gather is sequence (*seq - lag), staged `lag` stages before this kernel
+// runs; origin p's chunk goes to dst + p * origin_stride (the chunk's offset
+// within every origin's part is applied by the caller). Otherwise the decode
+// collect: wait for every other origin's flag, copy in rank order.
+template <class Unit>
+__global__ void __launch_bounds__(collect_threads) bulk_collect_kernel(
+    Unit* __restrict__ dst, std::size_t units, std::size_t origin_stride, const char* recv_ring,
+    const std::uint64_t* flags, const std::uint64_t* seq, std::uint64_t lag, std::uint32_t rank, std::uint32_t world,
+    std::uint32_t slots, std::uint64_t chunk_bytes, const std::uint64_t* abort_word) {
+  const std::uint64_t q = *seq - lag;
+  const auto slot = static_cast<std::uint32_t>(q % slots);
+  if (threadIdx.x < world && threadIdx.x != rank)
+    for (std::uint32_t i = 1; load_sys(flags + static_cast<std::size_t>(slot) * world + threadIdx.x) < q; ++i)
+      if ((i & 1023U) == 0 && load_sys(abort_word)) break;
+  __syncthreads();
+  const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+  const std::size_t first = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  for (std::uint32_t p = 0; p < world; ++p) {
+    if (p == rank) continue;
+    Unit* out = dst + static_cast<std::size_t>(p) * origin_stride;
+    const Unit* in =
+        reinterpret_cast<const Unit*>(recv_ring + (static_cast<std::size_t>(slot) * world + p) * chunk_bytes);
+    for (std::size_t b = first; b < units; b += 4 * stride) {
+      Unit v[4] = {};
+#pragma unroll
+      for (unsigned u = 0; u < 4; ++u)
+        if (b + u * stride < units) v[u] = __ldcv(in + b + u * stride);
+#pragma unroll
+      for (unsigned u = 0; u < 4; ++u)
+        if (b + u * stride < units) out[b + u * stride] = v[u];
+    }
+  }
+}
+
 struct Nic final {
   std::string name;
   ibv_context* ctx{};
@@ -253,6 +291,137 @@ std::string ipv4_text(std::uint32_t ip) {
          "." + std::to_string(ip & 255);
 }
 
+void release_nic(Nic& nic) noexcept {
+  if (nic.qp) ibv_destroy_qp(nic.qp);
+  if (nic.send) ibv_dereg_mr(nic.send);
+  if (nic.recv) ibv_dereg_mr(nic.recv);
+  if (nic.cq) ibv_destroy_cq(nic.cq);
+  if (nic.pd) ibv_dealloc_pd(nic.pd);
+  if (nic.ctx) ibv_close_device(nic.ctx);
+}
+
+// One (link, device) endpoint: the device's context, a PD, a CQ, both rings
+// registered, an RC queue pair in INIT with its receives posted. A partial
+// Nic lives in `partial` while it is built, so the owner's destructor releases
+// it if anything throws.
+Nic open_nic(const RdmaAddress& address, std::random_device& random, char* send_ring, std::size_t send_bytes,
+             char* recv_ring, std::size_t recv_bytes, std::vector<Nic>& partial) {
+  int count = 0;
+  ibv_device** list = ibv_get_device_list(&count);
+  require(list != nullptr && count > 0, "no RDMA devices");
+  ibv_device* chosen = nullptr;
+  for (int i = 0; i < count; ++i)
+    if (address.device == ibv_get_device_name(list[i])) chosen = list[i];
+  Nic nic;
+  nic.name = address.device;
+  nic.ctx = chosen != nullptr ? ibv_open_device(chosen) : nullptr;
+  ibv_free_device_list(list);
+  require(nic.ctx != nullptr, "cannot open RDMA device " + address.device);
+  auto& slot = partial.emplace_back(std::move(nic));
+  slot.port = address.port;
+  slot.gid_index = address.gid_index;
+  slot.pd = ibv_alloc_pd(slot.ctx);
+  require(slot.pd != nullptr, "ibv_alloc_pd failed on " + address.device);
+  slot.cq = ibv_create_cq(slot.ctx, 4096, nullptr, nullptr, 0);
+  require(slot.cq != nullptr, "ibv_create_cq failed on " + address.device);
+  slot.send = ibv_reg_mr(slot.pd, send_ring, send_bytes, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
+  require(slot.send != nullptr, "ibv_reg_mr of the send ring failed on " + address.device);
+  slot.recv = ibv_reg_mr(slot.pd, recv_ring, recv_bytes, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
+  require(slot.recv != nullptr, "ibv_reg_mr of the receive ring failed on " + address.device);
+  require(ibv_query_gid(slot.ctx, slot.port, slot.gid_index, &slot.gid) == 0 &&
+              std::memcmp(slot.gid.raw, address.gid.data(), 16) == 0,
+          "the GID table of " + address.device + " changed since enumeration");
+  ibv_port_attr port{};
+  require(ibv_query_port(slot.ctx, slot.port, &port) == 0 && port.state == IBV_PORT_ACTIVE,
+          "port of " + address.device + " is not active");
+  slot.mtu = port.active_mtu;   // a path MTU above the link's drops every packet
+  ibv_qp_init_attr attr{};
+  attr.send_cq = slot.cq;
+  attr.recv_cq = slot.cq;
+  attr.qp_type = IBV_QPT_RC;
+  attr.cap.max_send_wr = 512;
+  attr.cap.max_recv_wr = recv_depth;
+  attr.cap.max_send_sge = 1;
+  attr.cap.max_recv_sge = 1;
+  attr.sq_sig_all = 0;
+  slot.qp = ibv_create_qp(slot.pd, &attr);
+  require(slot.qp != nullptr, "ibv_create_qp failed on " + address.device);
+  ibv_qp_attr init{};
+  init.qp_state = IBV_QPS_INIT;
+  init.pkey_index = 0;
+  init.port_num = slot.port;
+  init.qp_access_flags = IBV_ACCESS_REMOTE_WRITE;
+  require(ibv_modify_qp(slot.qp, &init, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS) == 0,
+          "QP to INIT failed on " + address.device);
+  require(post_recvs(slot.qp, recv_depth), "ibv_post_recv failed on " + address.device);
+  slot.psn = random() & 0xffffffU;
+  Nic done = slot;
+  partial.pop_back();
+  return done;
+}
+
+void bring_up(Nic& nic, const Remote& remote, std::size_t link, std::size_t device) {
+  ibv_qp_attr rtr{};
+  rtr.qp_state = IBV_QPS_RTR;
+  rtr.path_mtu = nic.mtu;
+  rtr.dest_qp_num = remote.qpn;
+  rtr.rq_psn = remote.psn;
+  rtr.max_dest_rd_atomic = 1;
+  rtr.min_rnr_timer = 12;
+  rtr.ah_attr.is_global = 1;
+  rtr.ah_attr.grh.dgid = remote.gid;
+  rtr.ah_attr.grh.sgid_index = nic.gid_index;
+  rtr.ah_attr.grh.hop_limit = 64;
+  rtr.ah_attr.port_num = nic.port;
+  require(ibv_modify_qp(nic.qp, &rtr,
+                        IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN | IBV_QP_RQ_PSN |
+                            IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER) == 0,
+          "QP to RTR failed (link " + std::to_string(link) + ", device " + std::to_string(device) + ")");
+  ibv_qp_attr rts{};
+  rts.qp_state = IBV_QPS_RTS;
+  rts.timeout = 14;
+  rts.retry_cnt = 7;
+  rts.rnr_retry = 7;
+  rts.sq_psn = nic.psn;
+  rts.max_rd_atomic = 1;
+  require(ibv_modify_qp(nic.qp, &rts,
+                        IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN |
+                            IBV_QP_MAX_QP_RD_ATOMIC) == 0,
+          "QP to RTS failed (link " + std::to_string(link) + ", device " + std::to_string(device) + ")");
+}
+
+// One RDMA write with immediate (host-order `imm`); false when the post is refused.
+bool post_write(Nic& nic, std::uint32_t lkey, const char* local, std::uint64_t remote_address, std::uint32_t rkey,
+                std::uint32_t length, std::uint32_t imm, std::uint64_t wr_id) noexcept {
+  ibv_sge sge{reinterpret_cast<std::uint64_t>(local), length, lkey};
+  ibv_send_wr wr{};
+  wr.wr_id = wr_id;
+  wr.sg_list = &sge;
+  wr.num_sge = length != 0 ? 1 : 0;
+  wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
+  wr.send_flags = IBV_SEND_SIGNALED;
+  wr.imm_data = htonl(imm);
+  wr.wr.rdma.remote_addr = remote_address;
+  wr.wr.rdma.rkey = rkey;
+  ibv_send_wr* bad = nullptr;
+  return ibv_post_send(nic.qp, &wr, &bad) == 0;
+}
+
+// The proxy's core (-1: the last CPU, -2: the one before it).
+int proxy_cpu(int configured) {
+  if (configured >= 0) return configured;
+  const long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+  const long chosen = cpus + configured;
+  return chosen >= 0 ? static_cast<int>(chosen) : -1;
+}
+void pin_thread(int cpu) {
+  if (cpu < 0) return;
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  CPU_SET(cpu, &set);
+  static_cast<void>(pthread_setaffinity_np(pthread_self(), sizeof(set), &set));
+}
+
 class Ring final : public RdmaGather {
  public:
   explicit Ring(const RdmaGatherConfig& config) : config_(config) {
@@ -335,7 +504,8 @@ class Ring final : public RdmaGather {
         require(mine[link].devices.size() == plan.devices_per_link, "link devices differ");
         const auto local = mine[link].devices[device].local;
         require(local < addresses[config_.rank].size(), "plan names an unknown local address");
-        nics_[link].push_back(open_nic(addresses[config_.rank][local], random));
+        nics_[link].push_back(
+            open_nic(addresses[config_.rank][local], random, send_ring_, send_bytes_, recv_ring_, recv_bytes_, partial_));
       }
     rdma_plan_detail::Writer w;
     w.u64(reinterpret_cast<std::uint64_t>(recv_ring_));
@@ -458,93 +628,6 @@ class Ring final : public RdmaGather {
   }
 
  private:
-  Nic open_nic(const RdmaAddress& address, std::random_device& random) {
-    int count = 0;
-    ibv_device** list = ibv_get_device_list(&count);
-    require(list != nullptr && count > 0, "no RDMA devices");
-    ibv_device* chosen = nullptr;
-    for (int i = 0; i < count; ++i)
-      if (address.device == ibv_get_device_name(list[i])) chosen = list[i];
-    Nic nic;
-    nic.name = address.device;
-    nic.ctx = chosen != nullptr ? ibv_open_device(chosen) : nullptr;
-    ibv_free_device_list(list);
-    require(nic.ctx != nullptr, "cannot open RDMA device " + address.device);
-    // A partial Nic is released by the destructor through nics_; keep the
-    // handles there before anything can throw.
-    auto& slot = partial_.emplace_back(std::move(nic));
-    slot.port = address.port;
-    slot.gid_index = address.gid_index;
-    slot.pd = ibv_alloc_pd(slot.ctx);
-    require(slot.pd != nullptr, "ibv_alloc_pd failed on " + address.device);
-    slot.cq = ibv_create_cq(slot.ctx, 4096, nullptr, nullptr, 0);
-    require(slot.cq != nullptr, "ibv_create_cq failed on " + address.device);
-    slot.send = ibv_reg_mr(slot.pd, send_ring_, send_bytes_, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
-    require(slot.send != nullptr, "ibv_reg_mr of the send ring failed on " + address.device);
-    slot.recv = ibv_reg_mr(slot.pd, recv_ring_, recv_bytes_, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
-    require(slot.recv != nullptr, "ibv_reg_mr of the receive ring failed on " + address.device);
-    require(ibv_query_gid(slot.ctx, slot.port, slot.gid_index, &slot.gid) == 0 &&
-                std::memcmp(slot.gid.raw, address.gid.data(), 16) == 0,
-            "the GID table of " + address.device + " changed since enumeration");
-    ibv_port_attr port{};
-    require(ibv_query_port(slot.ctx, slot.port, &port) == 0 && port.state == IBV_PORT_ACTIVE,
-            "port of " + address.device + " is not active");
-    slot.mtu = port.active_mtu;   // a path MTU above the link's drops every packet
-    ibv_qp_init_attr attr{};
-    attr.send_cq = slot.cq;
-    attr.recv_cq = slot.cq;
-    attr.qp_type = IBV_QPT_RC;
-    attr.cap.max_send_wr = 512;
-    attr.cap.max_recv_wr = recv_depth;
-    attr.cap.max_send_sge = 1;
-    attr.cap.max_recv_sge = 1;
-    attr.sq_sig_all = 0;
-    slot.qp = ibv_create_qp(slot.pd, &attr);
-    require(slot.qp != nullptr, "ibv_create_qp failed on " + address.device);
-    ibv_qp_attr init{};
-    init.qp_state = IBV_QPS_INIT;
-    init.pkey_index = 0;
-    init.port_num = slot.port;
-    init.qp_access_flags = IBV_ACCESS_REMOTE_WRITE;
-    require(ibv_modify_qp(slot.qp, &init, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS) == 0,
-            "QP to INIT failed on " + address.device);
-    require(post_recvs(slot.qp, recv_depth), "ibv_post_recv failed on " + address.device);
-    slot.psn = random() & 0xffffffU;
-    Nic done = slot;
-    partial_.pop_back();
-    return done;
-  }
-
-  void bring_up(Nic& nic, const Remote& remote, std::size_t link, std::size_t device) {
-    ibv_qp_attr rtr{};
-    rtr.qp_state = IBV_QPS_RTR;
-    rtr.path_mtu = nic.mtu;
-    rtr.dest_qp_num = remote.qpn;
-    rtr.rq_psn = remote.psn;
-    rtr.max_dest_rd_atomic = 1;
-    rtr.min_rnr_timer = 12;
-    rtr.ah_attr.is_global = 1;
-    rtr.ah_attr.grh.dgid = remote.gid;
-    rtr.ah_attr.grh.sgid_index = nic.gid_index;
-    rtr.ah_attr.grh.hop_limit = 64;
-    rtr.ah_attr.port_num = nic.port;
-    require(ibv_modify_qp(nic.qp, &rtr,
-                          IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN | IBV_QP_RQ_PSN |
-                              IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER) == 0,
-            "QP to RTR failed (link " + std::to_string(link) + ", device " + std::to_string(device) + ")");
-    ibv_qp_attr rts{};
-    rts.qp_state = IBV_QPS_RTS;
-    rts.timeout = 14;
-    rts.retry_cnt = 7;
-    rts.rnr_retry = 7;
-    rts.sq_psn = nic.psn;
-    rts.max_rd_atomic = 1;
-    require(ibv_modify_qp(nic.qp, &rts,
-                          IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN |
-                              IBV_QP_MAX_QP_RD_ATOMIC) == 0,
-            "QP to RTS failed (link " + std::to_string(link) + ", device " + std::to_string(device) + ")");
-  }
-
   template <class Unit>
   bool launch(const std::byte* in, std::byte* out, std::size_t units, std::size_t bytes, bool in_place,
               cudaStream_t s) noexcept {
@@ -788,9 +871,386 @@ class Ring final : public RdmaGather {
   std::string why_;
 };
 
+// ---- P1a: the bulk ring (MIRAGE_V41_PREFILL_RDMA_GATHER) ---------------------
+// Prefill-size gathers (MBs per rank) over the same cables as the decode ring,
+// on queue pairs, rings and a proxy thread of their own: a gather of B bytes
+// is ceil(B / chunk) sequences issued as bulk_schedule orders them (at most
+// slots / 2 staged ahead of the oldest uncollected one: the slot-reuse
+// argument of rdma_gather_plan.hpp), so the stage copy of chunk k + 1, the
+// wire time of chunk k, the relays and the collect of chunk k - 1 overlap.
+// The proxy decisions are RdmaBulkProxy's (rdma_bulk_proxy.hpp; the host
+// test drives the same object over a simulated ring); with the split relay
+// every directed link carries 1.5 chunks per sequence. The stage kernel is the
+// decode ring's; the collect reads its sequence as *seq - lag. Fail closed as
+// the decode ring (abort word, progress timeout, completion errors).
+class BulkRing final : public RdmaGather {
+ public:
+  explicit BulkRing(const RdmaGatherConfig& config) : config_(config), window_(config.slots / 2) {
+    require(config.bulk, "the bulk ring needs a bulk configuration");
+    require(config.world >= 2 && config.world <= 8 && config.rank < config.world, "rank/world differ");
+    require(config.max_bytes >= 64 && config.max_bytes % 64 == 0 && config.max_bytes <= (std::size_t{1} << 30),
+            "the bulk chunk must be a multiple of 64 bytes up to 1 GiB");
+    require(config.slots >= 4 && config.slots <= 64, "4..64 bulk slots");
+    const auto slots = config.slots, world = static_cast<std::size_t>(config.world);
+    send_bytes_ = slots * config.max_bytes;
+    recv_bytes_ = slots * world * config.max_bytes;
+    const std::size_t meta_words = slots * world + 1 + 2 * slots + 1;
+    meta_bytes_ = ((meta_words * 8) + 4095) / 4096 * 4096;
+    send_ring_ = pinned(send_bytes_);
+    recv_ring_ = pinned(recv_bytes_);
+    meta_ = pinned(meta_bytes_);
+    auto* meta = reinterpret_cast<std::uint64_t*>(meta_);
+    flags_ = meta;
+    doorbell_ = flags_ + slots * world;
+    sizes_ = doorbell_ + 1;
+    sent_ = sizes_ + slots;
+    abort_word_ = sent_ + slots;
+    cuda(cudaMalloc(reinterpret_cast<void**>(&seq_), 8), "cudaMalloc");
+    cuda(cudaMemset(seq_, 0, 8), "cudaMemset");
+    cuda(cudaMalloc(reinterpret_cast<void**>(&staged_), 8), "cudaMalloc");
+    cuda(cudaMemset(staged_, 0, 8), "cudaMemset");
+    cuda(cudaEventCreateWithFlags(&consumed_, cudaEventDisableTiming), "cudaEventCreate");
+    send_ring_dev_ = device_alias(send_ring_);
+    recv_ring_dev_ = device_alias(recv_ring_);
+    flags_dev_ = device_alias(flags_);
+    doorbell_dev_ = device_alias(doorbell_);
+    sizes_dev_ = device_alias(sizes_);
+    sent_dev_ = device_alias(sent_);
+    abort_dev_ = device_alias(abort_word_);
+    cpu_ = proxy_cpu(config.cpu);
+  }
+
+  ~BulkRing() override {
+    if (abort_word_ != nullptr) __atomic_store_n(abort_word_, std::uint64_t{1}, __ATOMIC_RELEASE);
+    running_.store(false);
+    if (proxy_.joinable()) proxy_.join();
+    for (auto& link : nics_)
+      for (auto& nic : link) release_nic(nic);
+    for (auto& nic : partial_) release_nic(nic);
+    if (consumed_) static_cast<void>(cudaEventDestroy(consumed_));
+    if (seq_) static_cast<void>(cudaFree(seq_));
+    if (staged_) static_cast<void>(cudaFree(staged_));
+    for (char* ring : {send_ring_, recv_ring_, meta_}) {
+      if (ring == nullptr) continue;
+      static_cast<void>(cudaHostUnregister(ring));
+      std::free(ring);
+    }
+  }
+  BulkRing(const BulkRing&) = delete;
+  BulkRing& operator=(const BulkRing&) = delete;
+
+  [[nodiscard]] std::vector<RdmaAddress> addresses() const override { return enumerate_addresses(); }
+
+  [[nodiscard]] std::vector<std::byte> open(const RdmaPlan& plan,
+                                            const std::vector<std::vector<RdmaAddress>>& addresses) override {
+    require(!opened_, "already open");
+    require(plan.world == config_.world && addresses.size() == config_.world && plan.links.size() == config_.world &&
+                plan.devices_per_link == config_.devices_per_link,
+            "plan differs from this bulk ring");
+    const auto& mine = plan.links[config_.rank];
+    require(!mine.empty() && mine.size() <= 2 && plan.devices_per_link >= 1, "a rank has one or two links");
+    plan_ = plan;
+    addresses_ = addresses;
+    core_ = std::make_unique<RdmaBulkProxy>(plan, bulk_routes(plan, config_.split_relay), config_.rank,
+                                            config_.slots, config_.max_bytes);
+    std::random_device random;
+    nics_.assign(mine.size(), {});
+    for (std::size_t link = 0; link < mine.size(); ++link)
+      for (std::size_t device = 0; device < plan.devices_per_link; ++device) {
+        require(mine[link].devices.size() == plan.devices_per_link, "link devices differ");
+        const auto local = mine[link].devices[device].local;
+        require(local < addresses[config_.rank].size(), "plan names an unknown local address");
+        nics_[link].push_back(open_nic(addresses[config_.rank][local], random, send_ring_, send_bytes_, recv_ring_,
+                                       recv_bytes_, partial_));
+      }
+    rdma_plan_detail::Writer w;
+    w.u64(reinterpret_cast<std::uint64_t>(recv_ring_));
+    for (const auto& link : nics_)
+      for (const auto& nic : link) {
+        w.u32(nic.qp->qp_num);
+        w.u32(nic.psn);
+        w.u32(nic.recv->rkey);
+      }
+    opened_ = true;
+    return w.take();
+  }
+
+  void connect(const std::vector<std::vector<std::byte>>& infos) override {
+    require(opened_ && !connected_, "open the bulk ring first, connect once");
+    require(infos.size() == config_.world, "one info a rank");
+    std::vector<std::uint64_t> recv(config_.world);
+    std::vector<std::vector<std::array<std::uint32_t, 3>>> qps(config_.world);
+    for (std::uint32_t r = 0; r < config_.world; ++r) {
+      rdma_plan_detail::Reader reader(infos[r]);
+      recv[r] = reader.u64();
+      for (std::size_t n = plan_.links[r].size() * plan_.devices_per_link; n > 0; --n) {
+        std::array<std::uint32_t, 3> qp{};
+        for (auto& v : qp) v = reader.u32();
+        qps[r].push_back(qp);
+      }
+      require(reader.done(), "rank " + std::to_string(r) + "'s bulk connection info has trailing bytes");
+    }
+    const auto& mine = plan_.links[config_.rank];
+    remote_.assign(mine.size(), {});
+    for (std::size_t link = 0; link < mine.size(); ++link) {
+      const auto peer = mine[link].peer;
+      const auto back = plan_.peer_link(config_.rank, peer);
+      require(back < plan_.links[peer].size(), "the peer has no link to this rank");
+      for (std::size_t device = 0; device < plan_.devices_per_link; ++device) {
+        const auto& qp = qps[peer].at(back * plan_.devices_per_link + device);
+        Remote remote;
+        remote.recv = recv[peer];
+        remote.qpn = qp[0];
+        remote.psn = qp[1];
+        remote.rkey = qp[2];
+        const auto index = mine[link].devices[device].peer;
+        require(index < addresses_[peer].size(), "plan names an unknown peer address");
+        std::memcpy(remote.gid.raw, addresses_[peer][index].gid.data(), 16);
+        remote_[link].push_back(remote);
+        bring_up(nics_[link][device], remote, link, device);
+      }
+    }
+    connected_ = true;
+  }
+
+  void start() override {
+    require(connected_ && !running_.load() && !started_, "connect the bulk ring first, start once");
+    running_.store(true);
+    proxy_ = std::thread([this] { proxy_loop(); });
+    started_ = true;
+  }
+
+  [[nodiscard]] bool gather(const void* input, void* output, std::size_t bytes, void* stream) noexcept override {
+    if (!started_ || failed_.load() || input == nullptr || output == nullptr || bytes == 0 || stream == nullptr)
+      return false;
+    const auto* in = static_cast<const std::byte*>(input);
+    auto* out = static_cast<std::byte*>(output);
+    const bool in_place = in == out + static_cast<std::size_t>(config_.rank) * bytes;
+    if (!in_place && in < out + static_cast<std::size_t>(config_.world) * bytes && out < in + bytes) return false;
+    const auto s = static_cast<cudaStream_t>(stream);
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s, &capture) != cudaSuccess) return false;
+    const bool capturing = capture != cudaStreamCaptureStatusNone;
+    if (cudaStreamWaitEvent(s, consumed_, capturing ? cudaEventWaitExternal : 0U) != cudaSuccess) return false;
+    const auto alignment = reinterpret_cast<std::uintptr_t>(in) | reinterpret_cast<std::uintptr_t>(out) | bytes |
+                           config_.max_bytes;
+    bool ok = false;
+    if ((alignment & 15U) == 0) ok = launch<uint4>(in, out, bytes, in_place, s);
+    else if ((alignment & 3U) == 0) ok = launch<unsigned int>(in, out, bytes, in_place, s);
+    else ok = launch<unsigned char>(in, out, bytes, in_place, s);
+    if (!ok) return false;
+    return cudaEventRecordWithFlags(consumed_, s, capturing ? cudaEventRecordExternal : cudaEventRecordDefault) ==
+           cudaSuccess;
+  }
+
+  void abort(const char* why) noexcept override { fail(why != nullptr ? why : "aborted"); }
+  [[nodiscard]] std::string failure() const override {
+    if (!failed_.load()) return {};
+    const std::lock_guard lock(why_mutex_);
+    return why_;
+  }
+  [[nodiscard]] const RdmaGatherConfig& config() const noexcept override { return config_; }
+  [[nodiscard]] std::size_t max_bytes() const noexcept override { return std::numeric_limits<std::size_t>::max(); }
+  [[nodiscard]] std::size_t pinned_bytes() const noexcept override { return send_bytes_ + recv_bytes_ + meta_bytes_; }
+
+  [[nodiscard]] std::string describe() const override {
+    std::string out = "RDMA bulk gather rank " + std::to_string(config_.rank) + " of " +
+                      std::to_string(config_.world) + ": " + std::to_string(config_.slots) + " slots x " +
+                      std::to_string(config_.max_bytes >> 10) + " KiB (window " + std::to_string(window_) +
+                      "), relay " + (config_.split_relay && config_.world == 4 ? "split" : "single") + ", " +
+                      std::to_string(pinned_bytes() >> 20) + " MiB pinned, proxy cpu " + std::to_string(cpu_);
+    if (!opened_) return out;
+    for (std::size_t link = 0; link < nics_.size(); ++link) {
+      const auto& mine = plan_.links[config_.rank][link];
+      out += "; link to rank " + std::to_string(mine.peer) + ":";
+      for (std::size_t device = 0; device < nics_[link].size(); ++device)
+        out += " " + nics_[link][device].name + "(gid " + std::to_string(nics_[link][device].gid_index) + ")";
+    }
+    return out;
+  }
+
+ private:
+  template <class Unit>
+  bool launch(const std::byte* in, std::byte* out, std::size_t bytes, bool in_place, cudaStream_t s) noexcept {
+    const std::size_t chunk = config_.max_bytes;
+    const std::size_t chunks = bulk_chunks(bytes, chunk);
+    const std::size_t origin_stride = bytes / sizeof(Unit);
+    return bulk_visit(chunks, window_, [&](const RdmaBulkOp& op) {
+      const auto part = bulk_chunk(bytes, chunk, op.chunk);
+      const std::size_t units = part.length / sizeof(Unit);
+      if (op.stage) {
+        const auto sblocks =
+            static_cast<unsigned>(std::clamp<std::size_t>((units + 1023) / 1024, 1, stage_max_blocks));
+        Unit* own = in_place ? nullptr
+                             : reinterpret_cast<Unit*>(out + static_cast<std::size_t>(config_.rank) * bytes + part.offset);
+        stage_kernel<Unit><<<sblocks, stage_threads, 0, s>>>(
+            reinterpret_cast<const Unit*>(in + part.offset), units, part.length, send_ring_dev_, sizes_dev_,
+            doorbell_dev_, sent_dev_, seq_, static_cast<std::uint32_t>(config_.slots), chunk, abort_dev_, staged_,
+            own);
+      } else {
+        const std::size_t total = units * (config_.world - 1);
+        const auto cblocks = static_cast<unsigned>(
+            std::clamp<std::size_t>((total + collect_threads * 4 - 1) / (collect_threads * 4), 1, collect_max_blocks));
+        bulk_collect_kernel<Unit><<<cblocks, collect_threads, 0, s>>>(
+            reinterpret_cast<Unit*>(out + part.offset), units, origin_stride, recv_ring_dev_, flags_dev_, seq_,
+            op.lag, config_.rank, config_.world, static_cast<std::uint32_t>(config_.slots), chunk, abort_dev_);
+      }
+      return cudaGetLastError() == cudaSuccess;
+    });
+  }
+
+  void fail(const std::string& why) noexcept {
+    if (!failed_.exchange(true)) {
+      const std::lock_guard lock(why_mutex_);
+      why_ = why;
+    }
+    __atomic_store_n(abort_word_, std::uint64_t{1}, __ATOMIC_RELEASE);
+  }
+
+  // The posts the core decided, in order; false (and failed) when one is refused.
+  bool flush(std::vector<RdmaPost>& posts) noexcept {
+    for (const auto& p : posts) {
+      auto& nic = nics_[p.link][p.device];
+      const auto& remote = remote_[p.link][p.device];
+      const char* local = (p.relay ? recv_ring_ : send_ring_) + p.local;
+      if (!post_write(nic, p.relay ? nic.recv->lkey : nic.send->lkey, local, remote.recv + p.remote, remote.rkey,
+                      p.length, p.immediate, p.sequence | (p.relay ? relay_wr : 0))) {
+        fail(p.relay ? "ibv_post_send of a relayed bulk part failed" : "ibv_post_send of a bulk part failed");
+        posts.clear();
+        return false;
+      }
+    }
+    posts.clear();
+    return true;
+  }
+
+  void proxy_loop() {
+    pin_thread(cpu_);
+    auto& core = *core_;
+    const std::uint32_t world = config_.world;
+    const auto links = nics_.size();
+    const auto nd = plan_.devices_per_link;
+    const auto slots = static_cast<std::uint64_t>(config_.slots);
+    std::vector<RdmaPost> posts;
+    posts.reserve(64);
+    std::vector<std::pair<std::uint32_t, std::uint64_t>> complete;
+    complete.reserve(16);
+    std::string error;
+    ibv_wc wc[64];
+    const volatile std::uint64_t* doorbell = doorbell_;
+    std::uint64_t waiting_seq = 0;
+    auto waiting_since = std::chrono::steady_clock::now();
+    std::uint32_t loops = 0;
+    while (running_.load(std::memory_order_relaxed)) {
+      const std::uint64_t ring = *doorbell;
+      while (core.staged() < ring) {
+        const std::uint64_t q = core.staged() + 1;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        const std::uint64_t n = static_cast<volatile std::uint64_t*>(sizes_)[q % slots];
+        if (!core.stage(q, n, posts, error)) {
+          fail(error);
+          return;
+        }
+      }
+      if (!core.relays(posts, error)) {
+        fail(error);
+        return;
+      }
+      if (!flush(posts)) return;
+      for (std::size_t l = 0; l < links; ++l)
+        for (std::size_t d = 0; d < nd; ++d) {
+          const int k = ibv_poll_cq(nics_[l][d].cq, 64, wc);
+          if (k < 0) {
+            fail("ibv_poll_cq failed");
+            return;
+          }
+          for (int i = 0; i < k; ++i) {
+            if (wc[i].status != IBV_WC_SUCCESS) {
+              fail(std::string("RDMA bulk completion: ") + ibv_wc_status_str(wc[i].status) + " on " +
+                   nics_[l][d].name);
+              return;
+            }
+            if (wc[i].opcode == IBV_WC_RECV_RDMA_WITH_IMM) {
+              complete.clear();
+              if (wc[i].qp_num != nics_[l][d].qp->qp_num ||
+                  !core.receive(l, static_cast<std::uint32_t>(d), ntohl(wc[i].imm_data), wc[i].byte_len, complete,
+                                error)) {
+                fail(error.empty() ? std::string("a bulk write arrived on an unexpected queue pair") : error);
+                return;
+              }
+              for (const auto& [origin, q] : complete)
+                __atomic_store_n(flags_ + static_cast<std::size_t>(q % slots) * world + origin, q, __ATOMIC_RELEASE);
+              if (!post_recvs(nics_[l][d].qp, 1)) {
+                fail("ibv_post_recv failed");
+                return;
+              }
+            } else if ((wc[i].wr_id & relay_wr) == 0) {
+              if (const auto q = core.sent(wc[i].wr_id); q != 0)
+                __atomic_store_n(sent_ + q % slots, q, __ATOMIC_RELEASE);
+            }
+          }
+        }
+      // Fail closed: a sequence this rank staged whose bytes some origin does
+      // not deliver within the progress timeout.
+      if ((++loops & 1023U) == 0) {
+        const auto [oldest, who] = core.owed();
+        if (who < world) {
+          const auto now = std::chrono::steady_clock::now();
+          if (waiting_seq != oldest) {
+            waiting_seq = oldest;
+            waiting_since = now;
+          } else if (now - waiting_since > config_.progress_timeout) {
+            fail("rank " + std::to_string(who) + " delivered no bulk bytes for sequence " + std::to_string(oldest) +
+                 " within " + std::to_string(config_.progress_timeout.count()) + " s");
+            return;
+          }
+        } else {
+          waiting_seq = 0;
+        }
+      }
+    }
+  }
+
+  RdmaGatherConfig config_;
+  std::size_t window_;
+  RdmaPlan plan_;
+  std::unique_ptr<RdmaBulkProxy> core_;
+  std::vector<std::vector<RdmaAddress>> addresses_;
+  std::vector<std::vector<Nic>> nics_;      // [link][device]
+  std::vector<Nic> partial_;
+  std::vector<std::vector<Remote>> remote_; // [link][device]
+  std::size_t send_bytes_{}, recv_bytes_{}, meta_bytes_{};
+  char* send_ring_{};
+  char* recv_ring_{};
+  char* meta_{};
+  std::uint64_t* flags_{};
+  std::uint64_t* doorbell_{};
+  std::uint64_t* sizes_{};
+  std::uint64_t* sent_{};
+  std::uint64_t* abort_word_{};
+  char* send_ring_dev_{};
+  char* recv_ring_dev_{};
+  std::uint64_t* flags_dev_{};
+  std::uint64_t* doorbell_dev_{};
+  std::uint64_t* sizes_dev_{};
+  std::uint64_t* sent_dev_{};
+  std::uint64_t* abort_dev_{};
+  std::uint64_t* seq_{};
+  unsigned* staged_{};
+  cudaEvent_t consumed_{};
+  int cpu_{-1};
+  bool opened_{}, connected_{}, started_{};
+  std::thread proxy_;
+  std::atomic_bool running_{false};
+  std::atomic_bool failed_{false};
+  mutable std::mutex why_mutex_;
+  std::string why_;
+};
+
 }  // namespace
 
 std::unique_ptr<RdmaGather> create_rdma_gather(const RdmaGatherConfig& config) {
+  if (config.bulk) return std::make_unique<BulkRing>(config);
   return std::make_unique<Ring>(config);
 }
 
