@@ -337,8 +337,8 @@ def validate(raw: Any) -> dict:
 
     serve = _obj(p, "serve", doc.get("serve"), required=False)
     p.unknown("serve", serve, tuple(SERVE_CONF) + ("extra_rank_env", "extra_rank_mounts", "collective"))
-    if serve.get("collective", "socket") not in ("socket", "shm"):
-        p.add("serve.collective", "socket or shm (the collective of ranks that share a machine; S2)")
+    if serve.get("collective", "socket") not in ("socket", "shm", "stream"):
+        p.add("serve.collective", "socket, shm or stream (the collective of ranks that share a machine; S2, S4)")
     for key in SERVE_INT_KEYS:
         if key in serve:
             _int(p, "serve." + key, serve[key], 0, 1 << 40)

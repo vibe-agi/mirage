@@ -902,6 +902,9 @@ def test_virtual_rank_collective_can_be_shm(tmp_path):
     cluster = mc.validate(doc)
     conf = next(p for p in mc.render(cluster, tmp_path) if str(p).endswith("tp4.conf")).read_text()
     assert "COLLECTIVE=shm" in conf and "MIRAGE_V41_COLLECTIVE=shm" in conf and "MIRAGE_V41_COLLECTIVE=socket" not in conf
+    doc["serve"]["collective"] = "stream"  # S4: the stream-ordered mode of the same segments
+    conf = next(p for p in mc.render(mc.validate(doc), tmp_path / "stream") if str(p).endswith("tp4.conf")).read_text()
+    assert "COLLECTIVE=stream" in conf and "MIRAGE_V41_COLLECTIVE=stream" in conf and "MIRAGE_V41_COLLECTIVE=socket" not in conf
     doc["serve"]["collective"] = "nvlink"
     with pytest.raises(mc.ClusterError, match="serve.collective"):
         mc.validate(doc)
