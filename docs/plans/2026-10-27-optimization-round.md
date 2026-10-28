@@ -79,3 +79,12 @@ build machine in windows, gates, and decides. Results and decisions are appended
   indexer candidates); real Claude CLI text spreads over many Experts and candidate blocks. Workload, not a defect →
   **the prefill benchmark is the real replays** (btool-17 4.8K, btool-19 27K, edit-00 38K; cold TTFT 3.07 / 11.06 /
   15.02 s at M0) plus the probe's follow-up turn; synthetic sizes only as a secondary curve.
+- **P1a (offline, 2026-10-27; branch opt/p1a-prefill-collectives; docs/reports/2026-10-27-p1a-prefill-collectives.md).**
+  Lever (a) implemented behind switches, defaults unchanged: `MIRAGE_V41_PREFILL_RDMA_GATHER=1` (a second, bulk RDMA
+  ring for every gather > 1 MiB per rank: chunked, slots/2 in flight, split relay = 1.5 n per directed link) and
+  `MIRAGE_V41_PREFILL_SUBCHUNKS=N` (spans cut at 4096/N; at world 4 each span's WO-B gather + FFN-side tail run on a
+  second stream while the next span computes). The narrower-format lever is already exhausted (BF16 / E4M3 parts).
+  Host tests (simulated ring, SPMD routing, plan / driver under the cut, a happens-before model of the deferral)
+  pass; compile-checked offline. Expected: 16.8K 6.3 s → ≈ 4.8–5.2 s, 50K 20.3 s → ≈ 15.5–17 s. Window plan in the
+  report (probe gate bulk ≥ 1.5× NCCL at 10–40 MB first; A/B arms I / J bulk / K +N=2 / L +N=4 on the real replays
+  btool-17 / btool-19 / edit-00 plus the probe; decide J first).
