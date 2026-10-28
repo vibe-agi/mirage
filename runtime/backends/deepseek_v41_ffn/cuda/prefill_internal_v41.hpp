@@ -277,11 +277,21 @@ struct WoArgs {
   void* gather_staging{};
   std::size_t gather_staging_bytes{};
   int gather_chunk_rows{};  // rows per gather (0: all rows)
+  // P1a deferred tail: the gather path's GEMM of all rows into this rank's
+  // staging slot only (no gather, no fold: wo_gather_fold runs them on the
+  // tail's stream); any other path fails (cudaErrorInvalidValue).
+  bool defer_gather{};
 };
 // The smallest span that gathers with MIRAGE_V41_SPAN_WO_B_GATHER=0 (verify
 // spans of <= 8 rows then keep the FP32 all-reduce; A1e default: every span).
 inline constexpr int kWoGatherMinRows = 9;
 cudaError_t wo(const MirageV41Prefill& k, const WoArgs& a, cudaStream_t stream);
+// P1a: the gather + R4 fold of a staging wo() filled with defer_gather.
+cudaError_t wo_gather_fold(const WoArgs& a, cudaStream_t stream);
+// P1a: whether wo() takes its BF16 partial-gather path for `rows` rows at
+// world 4 (MIRAGE_V41_PREFILL_WO_B_GATHER and MIRAGE_V41_SPAN_WO_B_GATHER as
+// wo() reads them).
+bool wo_gather_path(int rows);
 // M10-3: wo_a at 2..8 rows with the x chunks staged in shared memory
 // (cuda/prefill_wo_a_rows_v41.cuh; bits = mirage_v41_wo_a_fp8_rows_groups,
 // layout as that call). cudaErrorInvalidValue (nothing launched) for another

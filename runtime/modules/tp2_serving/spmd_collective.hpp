@@ -25,6 +25,13 @@
 // bootstraps over the same links (addresses -> plan -> queue pairs -> a
 // barrier). A ring failure (completion error, timeout, abort) fails the hooks
 // like an NCCL error and is reported by the watchdog.
+//
+// RDMA bulk gather (P1a, optional; MIRAGE_V41_PREFILL_RDMA_GATHER=1 on every
+// rank, needs the ring above): a second ring with its own queue pairs carries
+// every gather above the decode ring's slot (prefill's multi-MB gathers, R4
+// chunks above MAX_KB) in pipelined chunks instead of NCCL; same bytes. Its
+// settings ride in bits 56..63 of the hello word; it bootstraps after the
+// decode ring (rounds 3 and 4).
 #pragma once
 
 #include "r4_fold.hpp"
@@ -83,14 +90,18 @@ class SpmdCollective final {
   // `retry`: whether rank 0 retries its connects to the listening followers.
   // `rdma`: the RDMA gather ring (create_rdma_gather; every rank or none),
   // bootstrapped here after the NCCL handshake; nullptr keeps NCCL alone.
+  // `bulk` (P1a, MIRAGE_V41_PREFILL_RDMA_GATHER): the bulk ring for gathers
+  // above the decode ring's slot; needs `rdma` (its bootstrap follows it).
   SpmdCollective(std::vector<EndpointConfig> links, std::uint32_t rank, std::uint32_t world,
                  bool side, const ReductionDevice* device,
                  wire::FrameLimits limits = spmd_bootstrap_limits,
                  ConnectRetry retry = ConnectRetry::none,
-                 std::unique_ptr<RdmaGather> rdma = nullptr)
+                 std::unique_ptr<RdmaGather> rdma = nullptr,
+                 std::unique_ptr<RdmaGather> bulk = nullptr)
       : links_(std::move(links)), rank_(rank), world_(world), side_(side), limits_(limits),
-        device_(device), rdma_(std::move(rdma)),
-        rdma_word_(rdma_ ? rdma_->config().agreement_word() : 0) {
+        device_(device), rdma_(std::move(rdma)), bulk_(std::move(bulk)),
+        rdma_word_((rdma_ ? rdma_->config().agreement_word() : 0) |
+                   (bulk_ ? bulk_->config().bulk_agreement_bits() : 0)) {
     detail::require(admitted_tp_world(world_) && rank_ < world_ &&
                         links_.size() == (rank_ == 0 ? world_ - 1 : 1U),
                     "TP SPMD collective world/rank/links differ");
@@ -98,6 +109,10 @@ class SpmdCollective final {
                     "TP SPMD collective at world > 2 needs the R4 reduction device");
     detail::require(!rdma_ || (rdma_->config().rank == rank_ && rdma_->config().world == world_),
                     "TP SPMD RDMA gather rank/world differ");
+    detail::require(!bulk_ || (rdma_ && bulk_->config().bulk && bulk_->config().rank == rank_ &&
+                               bulk_->config().world == world_),
+                    "TP SPMD RDMA bulk gather (MIRAGE_V41_PREFILL_RDMA_GATHER) needs the RDMA gather "
+                    "(MIRAGE_V41_RDMA_GATHER=1) and this rank/world");
     // Followers listen; rank 0 reaches them in rank order.
     for (const auto& link : links_)
       peers_.push_back(detail::connect_peer<Peer>(rank_ != 0, link, activation_deadline(), cancelled_,
@@ -236,7 +251,10 @@ class SpmdCollective final {
   // The RDMA gather ring (nullptr: NCCL alone) and its registered host bytes
   // (they lower MemAvailable; Rule H's collectives term covers them).
   [[nodiscard]] const RdmaGather* rdma_gather() const noexcept { return rdma_.get(); }
-  [[nodiscard]] std::size_t rdma_bytes() const noexcept { return rdma_ ? rdma_->pinned_bytes() : 0; }
+  [[nodiscard]] const RdmaGather* rdma_bulk_gather() const noexcept { return bulk_.get(); }
+  [[nodiscard]] std::size_t rdma_bytes() const noexcept {
+    return (rdma_ ? rdma_->pinned_bytes() : 0) + (bulk_ ? bulk_->pinned_bytes() : 0);
+  }
 
   // R4 sum of every rank's `count` elements (in place when input == output;
   // otherwise the buffers must not overlap).
@@ -265,6 +283,7 @@ class SpmdCollective final {
                                      void* stream) noexcept {
     if (!usable() || !input || !output || !count || !stream) return false;
     if (ring_fits(count * sizeof(float))) return rdma_->gather(input, output, count * sizeof(float), stream);
+    if (bulk_) return bulk_->gather(input, output, count * sizeof(float), stream);
     return ncclAllGather(input, output, count, ncclFloat32, comm_,
                          reinterpret_cast<cudaStream_t>(stream)) == ncclSuccess;
   }
@@ -390,10 +409,10 @@ class SpmdCollective final {
       void* staging = device_->acquire(staging_.get(), stream);
       if (!staging) return false;
       const bool gathered =
-          ring_fits(n * element)
-              ? rdma_->gather(in + offset * element, staging, n * element, stream)
-              : ncclAllGather(in + offset * element, staging, n, type, comm_,
-                              reinterpret_cast<cudaStream_t>(stream)) == ncclSuccess;
+          ring_fits(n * element) ? rdma_->gather(in + offset * element, staging, n * element, stream)
+          : bulk_                ? bulk_->gather(in + offset * element, staging, n * element, stream)
+                                 : ncclAllGather(in + offset * element, staging, n, type, comm_,
+                                                 reinterpret_cast<cudaStream_t>(stream)) == ncclSuccess;
       if (!gathered || !fold(staging_.get(), out + offset * element, n, world_, stream)) return false;
     }
     return true;
@@ -421,6 +440,19 @@ class SpmdCollective final {
     std::vector<std::vector<std::byte>> barrier(world_);
     exchange_rdma(2, barrier, digest);
     rdma_->start();
+    if (!bulk_) return;
+    // P1a: the bulk ring on the same address table (its own plan for its
+    // device count, its own queue pairs): round 3 its queue-pair info, round 4
+    // the barrier (the hello word already carried its settings).
+    const auto bulk_plan = plan_ring(addresses, bulk_->config().devices_per_link);
+    const auto bulk_digest = plan_digest(bulk_plan) ^ 0x62756c6bULL;  // "bulk"
+    std::vector<std::vector<std::byte>> bulk_infos(world_);
+    bulk_infos[rank_] = bulk_->open(bulk_plan, addresses);
+    exchange_rdma(3, bulk_infos, bulk_digest);
+    bulk_->connect(bulk_infos);
+    std::vector<std::vector<std::byte>> bulk_barrier(world_);
+    exchange_rdma(4, bulk_barrier, bulk_digest);
+    bulk_->start();
   }
   void exchange_rdma(std::uint32_t round, std::vector<std::vector<std::byte>>& table, std::uint64_t tag) {
     if (rank_ == 0) {
@@ -501,6 +533,7 @@ class SpmdCollective final {
     if (aborted_.exchange(true)) return;
     // The ring's GPU waits give up first (its abort word is a host store).
     if (rdma_) rdma_->abort("the TP collective was aborted");
+    if (bulk_) bulk_->abort("the TP collective was aborted");
     if (side_comm_) static_cast<void>(ncclCommAbort(side_comm_));
     if (comm_) static_cast<void>(ncclCommAbort(comm_));
   }
@@ -519,6 +552,8 @@ class SpmdCollective final {
   [[nodiscard]] std::string failure() {
     if (rdma_)
       if (const auto why = rdma_->failure(); !why.empty()) return "RDMA gather: " + why;
+    if (bulk_)
+      if (const auto why = bulk_->failure(); !why.empty()) return "RDMA bulk gather: " + why;
     for (auto* comm : {comm_, side_comm_}) {
       ncclResult_t state = ncclSuccess;
       if (comm == nullptr || ncclCommGetAsyncError(comm, &state) != ncclSuccess ||
@@ -555,6 +590,7 @@ class SpmdCollective final {
   };
   std::unique_ptr<void, ReleaseStaging> staging_;
   std::unique_ptr<RdmaGather> rdma_;
+  std::unique_ptr<RdmaGather> bulk_;
   std::uint64_t rdma_word_{};
   bool finished_{};
   std::atomic_bool aborted_{false};

@@ -119,6 +119,35 @@ typedef struct MirageV41IndexerWorldOps {
 const MirageV41IndexerOps* mirage_v41_prefill_reference_indexer();
 
 // ------------------------------------------------------------ attention side
+// P1a (MIRAGE_V41_PREFILL_SUBCHUNKS >= 2 in the serve's bindings): the
+// deferred FFN-side tail of a prefill span. With args.defer set, the call runs
+// everything up to the WO-B GEMM on the caller's stream as without it (the
+// GEMM writes this rank's BF16 partials straight into `buffer`'s rank slot of
+// the gather staging), commits the window ring, copies the span's attention
+// mixes (pre / post / comb) into `buffer`, records `ready` and returns; on
+// `stream` it then waits for `ready` and runs the WO-B partial gather, the R4
+// fold, hc_post, the FFN-side mHC and ffn_input over the same rows with the
+// same kernels and arguments (only the scratch addresses differ: `buffer`
+// instead of the span workspace), and records `done`. The caller's next span
+// may then run its attention while this tail's gather is on the wire: the
+// tail touches only `buffer` and the span's own rows of hc / pre / ffn_input
+// / ffn_post / ffn_comb (row-disjoint from any later span), and before
+// writing `buffer` again a call waits for the previous `done`. The caller
+// must make its stream wait for `done` before anything reads those rows (the
+// layer's FFN, a checkpoint, a synchronize) and must keep every collective in
+// one GPU-side order across its streams (the tail's gather is issued from
+// this call, before any later collective of the caller). Same bits as
+// without `defer` (the same kernels on the same bytes in the same order per
+// element). Only the single-bank call at world 4 with full rows, no journal
+// and the BF16 WO-B partial gather defers (mirage_v41_prefill_attention_can_defer).
+typedef struct MirageV41AttentionDefer {
+  cudaStream_t stream;       // the tail's stream
+  cudaEvent_t ready;         // recorded on the caller's stream at the handoff
+  cudaEvent_t done;          // recorded on `stream` after the tail
+  void* buffer;              // device, 256-byte aligned, outside the span workspace
+  unsigned long long bytes;  // >= mirage_v41_prefill_attention_defer_bytes(full rows)
+} MirageV41AttentionDefer;
+
 typedef struct MirageV41PrefillAttentionV1 {
   int layer;         // 0..39: 0-1 window; 2-19 ratio 2 (2, 8, 14 KV + index sources);
                      // 20-39 ratio 1 (20 KV + index + candidate source; 24/28/32/36
@@ -216,7 +245,21 @@ typedef struct MirageV41PrefillAttentionV1 {
   // P1 (world 4): rows per all-gather of the BF16 WO-B partials (0: the whole
   // span in one gather; the caller bounds it by its collective's capacity).
   int wo_gather_rows{};
+  // P1a: the deferred tail (nullptr: none, the call as before; see
+  // MirageV41AttentionDefer). Ignored by nothing: an ineligible call with a
+  // defer fails (cudaErrorInvalidValue); the banks call refuses one.
+  const MirageV41AttentionDefer* defer{};
 } MirageV41PrefillAttentionV1;
+
+// P1a: bytes of a deferred tail's buffer for spans of <= max_full_rows full
+// rows (the [4][rows][5120] BF16 gather staging, the folded [rows][5120] BF16
+// attention output, the span's attention mixes and the FFN-side mHC scratch;
+// 256-byte aligned pieces): 53,120 B per row + 1,536.
+unsigned long long mirage_v41_prefill_attention_defer_bytes(int max_full_rows);
+// 1 when `args` (with args->defer set) would defer its tail, else 0 (world 4,
+// the single-bank call, full rows, no journal, the BF16 WO-B partial gather on,
+// both hooks, a buffer of enough bytes and the stream / events set).
+int mirage_v41_prefill_attention_can_defer(const MirageV41PrefillAttentionV1* args);
 
 // Workspace bytes of one span of <= max_rows rows at `layer` (O(1) in the
 // context: the Indexer score tile is capped at kMirageV41ScoreTileBytes).

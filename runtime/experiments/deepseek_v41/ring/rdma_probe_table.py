@@ -3,6 +3,9 @@
 us, with the digest checks (every rank equal; NCCL == RDMA for the same inputs).
 
   rdma_probe_table.py OUT_DIR [--rank R]   (default: rank 0's latencies; digests are checked over every rank)
+
+P1a: runs with other modes (bulk, ncclwide: the driver's MODES) also get a per-mode table of the back-to-back
+mean us and out_gbs (gathered output GB/s), and the digest check spans every mode.
 """
 import glob
 import json
@@ -23,7 +26,8 @@ def load(out_dir):
                     row = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                row["mode"] = row.get("mode", mode)
+                row["transport"] = row.get("mode", mode)
+                row["mode"] = mode  # the driver's mode (nccl, rdma, bulk, ncclwide), from the file name
                 rows.append(row)
     return rows
 
@@ -75,6 +79,26 @@ def main():
             speed = f"{cells['nccl'][0] / cells['rdma'][0]:6.2f}x"
         print(f"{op:14} {nbytes:8d} | {fmt('nccl')} | {fmt('rdma')} | {speed:>7} | "
               f"{'equal' if same and all(len(d) <= 1 for _, d in digest_ok) else 'DIFFER'}")
+    extra = sorted({r["mode"] for r in rows} - {"nccl", "rdma"})
+    if extra:
+        # P1a: every mode's back-to-back mean (us) and gathered output GB/s, one digest per (op, bytes).
+        modes = [m for m in ("nccl", "rdma") if any(r["mode"] == m for r in rows)] + extra
+        print("\n" + f"{'op':14} {'bytes':>9} | " + " | ".join(f"{m + ' mean':>14} {'GB/s':>6}" for m in modes)
+              + " | digests")
+        for (op, nbytes), by_mode in sorted(by.items(), key=lambda kv: (kv[0][0], kv[0][1])):
+            if op.endswith("_graph"):
+                continue
+            cells, digests = [], set()
+            for m in modes:
+                mine = [r for r in by_mode.get(m, []) if r.get("rank") == rank and "mean_us" in r]
+                digests |= {r.get("digest") for r in by_mode.get(m, []) if "digest" in r}
+                if mine:
+                    cells.append(f"{mine[0]['mean_us']:14.1f} {mine[0].get('out_gbs', float('nan')):6.2f}")
+                else:
+                    cells.append(f"{'-':>14} {'-':>6}")
+            if len(digests) > 1:
+                problems.append(f"{op} {nbytes}: modes or ranks differ {sorted(digests)}")
+            print(f"{op:14} {nbytes:9d} | " + " | ".join(cells) + f" | {'equal' if len(digests) <= 1 else 'DIFFER'}")
     layers = [r for r in rows if r.get("op", "").startswith("layer") and r.get("rank") == rank]
     if layers:
         print(f"\n{'layer bench':14} {'bytes':>8} | {'mode':>5} | {'kernels':>7} {'gathers':>7} | {'eager us/layer':>14} {'graph us/layer':>14} | recovered")
@@ -88,9 +112,12 @@ def main():
     for r in inits:
         if r.get("ring"):
             print(f"rank {r['rank']} {r['mode']}: init {r['seconds']:.1f} s; {r['ring']}")
+        if r.get("bulk"):
+            print(f"rank {r['rank']} {r['mode']}: {r['bulk']}")
     finishes = [r for r in rows if r.get("event") == "finish"]
     print(f"finish lines: {len(finishes)} (4 per mode expected); proofs per mode: "
-          + ", ".join(f"{m}={sorted({r['proof'] for r in finishes if r['mode'] == m})}" for m in ("nccl", "rdma")))
+          + ", ".join(f"{m}={sorted({r['proof'] for r in finishes if r['mode'] == m})}"
+                      for m in sorted({r['mode'] for r in finishes})))
     for p in problems:
         print("PROBLEM:", p)
     return 1 if problems else 0

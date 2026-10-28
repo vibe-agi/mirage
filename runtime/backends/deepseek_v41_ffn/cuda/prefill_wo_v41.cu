@@ -273,7 +273,10 @@ cudaError_t wo(const MirageV41Prefill& k, const WoArgs& a, cudaStream_t stream) 
   const int min_rows = span_gather == nullptr || span_gather[0] != '0' ? 1 : kWoGatherMinRows;
   if (status == cudaSuccess && a.groups == 2 && a.rows >= min_rows && a.all_gather != nullptr &&
       a.all_reduce != nullptr && a.gather_staging != nullptr && a.out != a.partial && wo_b_gather_enabled()) {
-    const int chunk = a.gather_chunk_rows > 0 ? std::min(a.rows, a.gather_chunk_rows) : a.rows;
+    // P1a deferred tail: one chunk of all rows, the GEMM only (the gather and
+    // the fold run on the tail's stream, wo_gather_fold).
+    const int chunk =
+        a.defer_gather ? a.rows : a.gather_chunk_rows > 0 ? std::min(a.rows, a.gather_chunk_rows) : a.rows;
     if (static_cast<std::size_t>(chunk) * 4 * 5120 * sizeof(__nv_bfloat16) > a.gather_staging_bytes ||
         reinterpret_cast<std::uintptr_t>(a.gather_staging) % 16 != 0 ||
         reinterpret_cast<std::uintptr_t>(a.out) % 16 != 0 || a.rank < 0 || a.rank >= 4)
@@ -287,6 +290,10 @@ cudaError_t wo(const MirageV41Prefill& k, const WoArgs& a, cudaStream_t stream) 
                                   a.wo_b, a.wo_b_scale, staging + static_cast<std::size_t>(a.rank) * count, 5120, 5120,
                                   0, n, 5120, o_rows, a.gemm_scratch, stream)) != cudaSuccess)
         return status;
+      if (a.defer_gather) {
+        mark_stage("wo_b", stream);
+        return cudaSuccess;
+      }
       if (!a.all_gather(a.collective, staging, count * sizeof(__nv_bfloat16), stream)) return cudaErrorLaunchFailure;
       const long long vectors = static_cast<long long>(count / 8);
       pdl_launch(fold_bf16_partials, dim3(static_cast<unsigned>((vectors + 255) / 256)), dim3(256), 0, stream,
@@ -299,6 +306,7 @@ cudaError_t wo(const MirageV41Prefill& k, const WoArgs& a, cudaStream_t stream) 
     mark_stage("wo_reduce", stream);
     return cudaSuccess;
   }
+  if (a.defer_gather) return status != cudaSuccess ? status : cudaErrorInvalidValue;  // P1a needs the gather path
   if (status != cudaSuccess ||
       (status = fp8_gemm_rows(a.o_fp8, a.o_scale, a.wo_b, a.wo_b_scale, a.partial, 5120, 5120, 0, a.rows, 5120, o_rows,
                               a.gemm_scratch, stream)) != cudaSuccess)
@@ -322,6 +330,31 @@ cudaError_t wo(const MirageV41Prefill& k, const WoArgs& a, cudaStream_t stream) 
       !a.all_reduce(a.collective, a.partial32, static_cast<std::size_t>(count), 1, stream))
     return cudaErrorLaunchFailure;
   status = fp32_to_bf16(a.partial32, a.out, count, stream);
+  if (status == cudaSuccess) mark_stage("wo_reduce", stream);
+  return status;
+}
+
+bool wo_gather_path(int rows) {
+  const char* span_gather = std::getenv("MIRAGE_V41_SPAN_WO_B_GATHER");
+  const int min_rows = span_gather == nullptr || span_gather[0] != '0' ? 1 : kWoGatherMinRows;
+  return rows >= min_rows && wo_b_gather_enabled();
+}
+
+// P1a: the deferred tail's half of wo()'s gather path (after wo() with
+// defer_gather): the in-place all-gather of the rank-major [4][rows][5120]
+// BF16 staging and the R4 fold into out, on `stream` -- the calls wo() makes
+// for its one chunk, with the same arguments.
+cudaError_t wo_gather_fold(const WoArgs& a, cudaStream_t stream) {
+  if (a.rows <= 0 || a.all_gather == nullptr || a.gather_staging == nullptr || a.out == nullptr ||
+      static_cast<std::size_t>(a.rows) * 4 * 5120 * sizeof(__nv_bfloat16) > a.gather_staging_bytes)
+    return cudaErrorInvalidValue;
+  const std::size_t count = static_cast<std::size_t>(a.rows) * 5120;
+  auto* staging = static_cast<__nv_bfloat16*>(a.gather_staging);
+  if (!a.all_gather(a.collective, staging, count * sizeof(__nv_bfloat16), stream)) return cudaErrorLaunchFailure;
+  const long long vectors = static_cast<long long>(count / 8);
+  pdl_launch(fold_bf16_partials, dim3(static_cast<unsigned>((vectors + 255) / 256)), dim3(256), 0, stream,
+             reinterpret_cast<const uint4*>(staging), reinterpret_cast<uint4*>(a.out), vectors);
+  const cudaError_t status = cudaGetLastError();
   if (status == cudaSuccess) mark_stage("wo_reduce", stream);
   return status;
 }

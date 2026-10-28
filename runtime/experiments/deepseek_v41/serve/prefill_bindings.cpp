@@ -444,6 +444,52 @@ class SpanTiming final {
   Clock::time_point origin_{}, last_end_{};
 };
 
+// ---- P1a: one GPU-side order of the prefill's collectives across streams ------
+// With deferred tails (MIRAGE_V41_PREFILL_SUBCHUNKS >= 2) a span's WO-B gather
+// runs on the tail stream while the next span's collectives (S5 lists, the
+// Engram rows) are issued on the prefill stream. Every rank issues the same
+// calls in the same host order; this object makes the GPUs run them in that
+// order too: a call on another stream than the previous collective's waits for
+// that collective's event, and every call records it. (NCCL on one
+// communicator from two unordered streams can deadlock; the RDMA rings order
+// their own calls too.) Shared by the driver's and the FFN's HookCollective;
+// absent (nullptr) without deferred tails, so nothing changes then. Active
+// only while a tail is in flight (enable() right before a deferring attention
+// call, disable() at the join): a tail's gather already follows every earlier
+// collective through the tail's `ready` event, so the order only has to hold
+// the prefill stream's later collectives behind it; outside that window (the
+// FFN's own side-stream gathers, verify spans, decode) nothing is added.
+class CollectiveOrder final {
+ public:
+  CollectiveOrder() { cu(cuEventCreate(&event_, CU_EVENT_DISABLE_TIMING), "collective order event failed"); }
+  ~CollectiveOrder() {
+    if (event_) static_cast<void>(cuEventDestroy(event_));
+  }
+  CollectiveOrder(const CollectiveOrder&) = delete;
+  CollectiveOrder& operator=(const CollectiveOrder&) = delete;
+  void enable() noexcept {
+    if (enabled_) return;
+    enabled_ = true;
+    recorded_ = false;
+  }
+  void disable() noexcept { enabled_ = false; }
+  void before(CUstream stream) {
+    if (enabled_ && recorded_ && stream != last_)
+      cu(cuStreamWaitEvent(stream, event_, 0), "collective order wait failed");
+  }
+  void after(CUstream stream) {
+    if (!enabled_) return;
+    cu(cuEventRecord(event_, stream), "collective order record failed");
+    last_ = stream;
+    recorded_ = true;
+  }
+
+ private:
+  CUevent event_{};
+  CUstream last_{};
+  bool enabled_{}, recorded_{};
+};
+
 // ---- TP-N collective over the harness's C hooks -----------------------------
 // all_reduce_* are the hooks' rank-ordered reductions (world 2: x0 + x1; world
 // 4: R4, ((x0 + x1) + x2) + x3); all_gather is rank-ordered and in place.
@@ -458,6 +504,8 @@ class HookCollective final : public CollectivePort {
   }
   // G1: the harness provided the broadcast (P1), so the go word can ride on it.
   [[nodiscard]] bool can_broadcast() const noexcept { return hooks_.broadcast != nullptr; }
+  // P1a: the GPU-side order shared with the other prefill collectives (nullptr: none).
+  void set_order(std::shared_ptr<CollectiveOrder> order) noexcept { order_ = std::move(order); }
   [[nodiscard]] std::uint32_t rank() const override { return rank_; }
   [[nodiscard]] std::uint32_t world() const override { return world_; }
   void all_reduce_fp32(void* data, std::size_t count) override {
@@ -489,22 +537,26 @@ class HookCollective final : public CollectivePort {
     if (bytes == 0) return;
     auto* output = static_cast<unsigned char*>(data);
     const CUstream s = stream != nullptr ? stream : stream_;
+    if (order_) order_->before(s);
     const long mark = trace_ ? trace_->begin(ffn_ ? CollectiveTrace::gather_ffn : CollectiveTrace::gather_attention,
                                             bytes * world_, s)
                              : -1;
     check(hooks_.all_gather_fp32(hooks_.opaque, output + rank_ * bytes, output, bytes / 4, s),
           "TP2 all-gather failed");
     if (trace_) trace_->end(mark, s);
+    if (order_) order_->after(s);
   }
   // P1: root's `bytes` at data to every rank, bit-preserving (false: no
   // broadcast hook, the caller reduces instead).
   bool broadcast_on(void* data, std::size_t bytes, std::uint32_t root, CUstream stream) {
     if (hooks_.broadcast == nullptr || bytes == 0 || root >= world_) return false;
     const CUstream s = stream != nullptr ? stream : stream_;
+    if (order_) order_->before(s);
     const long mark = trace_ ? trace_->begin(CollectiveTrace::broadcast, bytes, s) : -1;
     check(hooks_.broadcast(hooks_.opaque, rank_ == root ? data : nullptr, data, bytes, root, s),
           "TP broadcast failed");
     if (trace_) trace_->end(mark, s);
+    if (order_) order_->after(s);
     return true;
   }
   // Grouped in-place gathers on the side communicator when the harness
@@ -513,7 +565,10 @@ class HookCollective final : public CollectivePort {
     if (hooks_.side_gather_fp32 == nullptr || rows == nullptr || words == nullptr || count == 0)
       return false;
     const CUstream s = stream != nullptr ? stream : stream_;
-    return hooks_.side_gather_fp32(hooks_.opaque, rows, words, count, s);
+    if (order_) order_->before(s);
+    const bool ok = hooks_.side_gather_fp32(hooks_.opaque, rows, words, count, s);
+    if (order_) order_->after(s);
+    return ok;
   }
   void abort() noexcept override {
     if (!hooks_.abort) return;
@@ -533,6 +588,7 @@ class HookCollective final : public CollectivePort {
     const std::size_t step = hooks_.max_words ? hooks_.max_words : count;
     auto* bytes = static_cast<unsigned char*>(data);
     const CUstream s = stream != nullptr ? stream : stream_;
+    if (order_) order_->before(s);
     const long mark =
         trace_ ? trace_->begin(element == 4 ? CollectiveTrace::reduce_fp32 : CollectiveTrace::reduce_bf16,
                                count * element * world_, s)
@@ -543,6 +599,7 @@ class HookCollective final : public CollectivePort {
             std::string("TP2 ") + what + " failed");
     }
     if (trace_) trace_->end(mark, s);
+    if (order_) order_->after(s);
   }
 
   CollectiveHooks hooks_;
@@ -551,6 +608,7 @@ class HookCollective final : public CollectivePort {
   CUstream stream_;
   bool ffn_{};
   CollectiveTrace* trace_{};
+  std::shared_ptr<CollectiveOrder> order_;
 };
 
 // V5's collective hooks: honor the caller's stream (WO-B / list AG on the
@@ -674,10 +732,12 @@ class Views final {
 class V41Model final : public JointModelPort {
  public:
   void begin_boundary_chunk(RowInterval rows) override {
+    join_deferred();  // P1a: a deferred attention tail completes first
     check(config_.boundary_role==BoundaryRole::consumer, "boundary import role differs");
     begin_chunk(rows);
   }
   void read_boundary_rows(RowInterval rows, std::span<std::byte> hc, std::span<std::byte> pre) override {
+    join_deferred();  // P1a: a deferred attention tail completes first
     check(config_.boundary_role==BoundaryRole::producer, "boundary export role differs");
     boundary_range(rows,hc.size(),pre.size());
     cu(cuStreamSynchronize(stream_), "boundary export dependency failed");
@@ -685,6 +745,7 @@ class V41Model final : public JointModelPort {
     cu(cuMemcpyDtoH(pre.data(),reinterpret_cast<CUdeviceptr>(array(layout_.pre,rows.begin-chunk_.begin)),pre.size()),"boundary pre-mix export failed");
   }
   void write_boundary_rows(RowInterval rows, std::span<const std::byte> hc, std::span<const std::byte> pre) override {
+    join_deferred();  // P1a: a deferred attention tail completes first
     check(config_.boundary_role==BoundaryRole::consumer, "boundary import role differs");
     boundary_range(rows,hc.size(),pre.size());
     cu(cuMemcpyHtoDAsync(reinterpret_cast<CUdeviceptr>(array(layout_.hc,rows.begin-chunk_.begin)),hc.data(),hc.size(),stream_),"boundary hidden import failed");
@@ -748,6 +809,7 @@ class V41Model final : public JointModelPort {
     }
     allocate();
     create_modules(inputs);
+    setup_deferred_tails();
     // V3's span head (§8.1 (B)/(C)): final rows, the w-row LM head over this
     // rank's BF16 vocab slice, one all-gather with the ranks' valid rows.
     if(config_.boundary_role!=BoundaryRole::producer) span_head_ = std::make_unique<SpanHeadStage>(
@@ -794,6 +856,7 @@ class V41Model final : public JointModelPort {
               << std::endl;
   }
   void joint_prepare(std::span<const JointModelRow> rows) override {
+    join_deferred();  // P1a: a deferred attention tail completes first
     joint_head_=true;
     check(!rows.empty() && rows.size()<=max_span_rows,"joint preparation width differs");
     for(const auto& row:rows) {
@@ -819,6 +882,7 @@ class V41Model final : public JointModelPort {
     }
   }
   void joint_engram(std::uint32_t layer, RowInterval rows, CollectivePort& collective) override {
+    join_deferred();  // P1a: a deferred attention tail completes first
     check((layer==1 || layer==14) && rows.begin==0 && rows.end==chunk_.end,"joint Engram rows differ");
     const auto count=rows.size();
     const auto table=layer==1?0:1;
@@ -868,6 +932,7 @@ class V41Model final : public JointModelPort {
   }
   void joint_attention(std::uint32_t layer, std::size_t compact_row, const JointModelRow& row,
                        CollectivePort& collective) override {
+    join_deferred();  // P1a: a deferred attention tail completes first
     check(layer<layer_count && compact_row<chunk_.size(),"joint attention row differs");
     const auto& state=joint_bindings_[row.slot].layers[layer];
     auto args=attention_[layer];
@@ -882,6 +947,7 @@ class V41Model final : public JointModelPort {
   // ---- J1: the joint verify span (JointVerifyDriver) ----
   [[nodiscard]] std::size_t joint_verify_banks() const noexcept { return joint_verify_banks_; }
   void joint_span_prepare(std::span<const JointSpanBank> banks, std::span<const std::int64_t> tokens) override {
+    join_deferred();  // P1a: a deferred attention tail completes first
     joint_head_ = false;
     check(joint_verify_banks_ >= 2 && banks.size() >= 2 && banks.size() <= joint_verify_banks_ &&
               !tokens.empty() && tokens.size() <= max_span_rows && !joint_journaling_ && !journaling_ &&
@@ -953,6 +1019,7 @@ class V41Model final : public JointModelPort {
     joint_journaling_ = true;
   }
   void joint_span_attention(std::uint32_t layer, std::size_t index, CollectivePort& collective) override {
+    join_deferred();  // P1a: a deferred attention tail completes first
     check(joint_journaling_ && index < joint_span_count_ && layer < layer_count, "joint verify attention differs");
     const auto& bank = joint_span_banks_[index];
     const auto& state = joint_bindings_[bank.slot].layers[layer];
@@ -972,6 +1039,7 @@ class V41Model final : public JointModelPort {
   }
   [[nodiscard]] bool joint_attention_banks() const noexcept { return joint_attention_banks_; }
   bool joint_span_attention_banks(std::uint32_t layer, CollectivePort& collective) override {
+    join_deferred();  // P1a: a deferred attention tail completes first
     if (!joint_attention_banks_) return false;
     check(joint_journaling_ && joint_span_count_ >= 2 && joint_span_count_ <= kMirageV41AttentionMaxBanks &&
               layer < layer_count,
@@ -1017,6 +1085,7 @@ class V41Model final : public JointModelPort {
     return true;
   }
   void joint_span_rollback(std::span<const std::size_t> accepted) override {
+    join_deferred();  // P1a: a deferred attention tail completes first
     check(joint_journaling_ && accepted.size() == joint_span_count_, "joint verify rollback without its span");
     for (std::size_t b = 0; b < joint_span_count_; ++b) {
       const auto& bank = joint_span_banks_[b];
@@ -1049,7 +1118,11 @@ class V41Model final : public JointModelPort {
   }
 
   ~V41Model() override {
+    if (defer_stream_) static_cast<void>(cuStreamSynchronize(defer_stream_));
     if (stream_) static_cast<void>(cuStreamSynchronize(stream_));
+    if (defer_ready_) static_cast<void>(cuEventDestroy(defer_ready_));
+    if (defer_done_) static_cast<void>(cuEventDestroy(defer_done_));
+    if (defer_stream_) static_cast<void>(cuStreamDestroy(defer_stream_));
     for (auto* event : fences_)
       if (event) static_cast<void>(cuEventDestroy(event));
     if (engram_staged_) static_cast<void>(cuEventDestroy(engram_staged_));
@@ -1170,6 +1243,7 @@ class V41Model final : public JointModelPort {
   }
 
   void begin_chunk(RowInterval rows) override {
+    join_deferred();  // P1a: a deferred attention tail completes first
     check(rows.size() >= 1 && rows.size() <= config_.super_chunk_rows, "super-chunk exceeds the workspace");
     chunk_ = rows;
     span_status_armed_ = false;   // a new span zeroes the Windows' status word at its first layer
@@ -1182,6 +1256,7 @@ class V41Model final : public JointModelPort {
   // +0, the BF16 all-reduce (one non-zero term), four identical HC copies and
   // pre {1, 0, 0, 0}.
   void embed(RowInterval rows, std::span<const std::int64_t> tokens, CollectivePort& collective) override {
+    join_deferred();  // P1a: a deferred attention tail completes first
     const auto count = rows.size();
     check(rows.begin == chunk_.begin && rows.end == chunk_.end && tokens.size() == count, "embedding rows differ");
     std::copy(tokens.begin(), tokens.end(), pinned_tokens_);
@@ -1202,6 +1277,7 @@ class V41Model final : public JointModelPort {
   }
 
   void engram(std::uint32_t layer, RowInterval rows, CollectivePort& collective) override {
+    join_deferred();  // P1a: a deferred attention tail completes first
     check(layer == 1 || layer == 14, "Engram at a layer without Engram");
     const auto table = layer == 1 ? 0 : 1;
     const auto count = rows.size();
@@ -1273,9 +1349,39 @@ class V41Model final : public JointModelPort {
       args.journal_bytes = journal_bytes_[layer];
       verify_args_[layer] = args;
     }
+    // P1a (MIRAGE_V41_PREFILL_SUBCHUNKS >= 2): the span's WO-B gather and
+    // FFN-side tail go to the tail stream when V5 accepts (full rows, the BF16
+    // partial gather, the whole span in one gather); this call's attention
+    // then stays inside the attention scratch (the tail's buffer follows it).
+    // Anything else waits for a pending tail first and runs as before.
+    if (defer_stream_ != nullptr && !journaling_ && wo_gather_rows_ == 0 &&
+        mirage_v41_prefill_attention_workspace(static_cast<int>(layer), args.rows) <= layout_.attention_scratch_bytes) {
+      args.defer = &defer_;
+      args.workspace_bytes = layout_.attention_scratch_bytes;
+      if (mirage_v41_prefill_attention_can_defer(&args) == 0) {
+        args.defer = nullptr;
+        args.workspace_bytes = layout_.phase_bytes;
+      }
+    }
+    if (args.defer == nullptr) join_deferred();
+    else if (order_) order_->enable();  // the tail's gather is issued inside this call
     launch_attention(args);
+    if (args.defer != nullptr) {
+      defer_pending_ = true;
+      ++deferred_tails_;
+    }
     span_timing_.mark(SpanTiming::attention);
   }
+
+  // P1a: the prefill stream waits for the last deferred tail (no host wait).
+  void join_deferred() {
+    if (!defer_pending_) return;
+    cu(cuStreamWaitEvent(stream_, defer_done_, 0), "deferred tail join failed");
+    defer_pending_ = false;
+    if (order_) order_->disable();
+  }
+  [[nodiscard]] std::shared_ptr<CollectiveOrder> collective_order() const noexcept { return order_; }
+  [[nodiscard]] std::uint64_t deferred_tails() const noexcept { return deferred_tails_; }
 
   MirageV41PrefillAttentionV1 prepare_attention_rows(MirageV41PrefillAttentionV1 args,
                                                     std::size_t row, CollectivePort& collective) {
@@ -1304,6 +1410,7 @@ class V41Model final : public JointModelPort {
   }
 
   void route(std::uint32_t layer, std::span<const RowInterval> rows, std::span<std::uint32_t> counts) override {
+    join_deferred();  // P1a: a deferred attention tail completes first
     check(layer < layer_count && rows.size() <= intervals_.size() && counts.size() == local_experts_,
           "FFN rows differ");
     for (std::size_t index = 0; index < rows.size(); ++index) {
@@ -1321,6 +1428,7 @@ class V41Model final : public JointModelPort {
   // flag (no stream synchronize, no D2H copies).
   void route_span(std::uint32_t layer, RowInterval rows, std::span<std::uint32_t> counts,
                   std::span<std::int32_t> ids) override {
+    join_deferred();  // P1a: a deferred attention tail completes first
     check(layer < layer_count && rows.begin == chunk_.begin && rows.end == chunk_.end &&
               rows.size() <= MIRAGE_V41_PREFILL_SPAN_ROWS && counts.size() == local_experts_ &&
               ids.size() == rows.size() * 6,
@@ -1340,6 +1448,7 @@ class V41Model final : public JointModelPort {
   // Verify spans: V5's per-layer journal (armed here, written by the span's
   // attention calls) and the span's Engram token-cache entries.
   void begin_verify(std::uint64_t position, std::size_t rows) override {
+    join_deferred();  // P1a: a deferred attention tail completes first
     check(rows >= 1 && rows <= max_span_rows && position + rows <= config_.max_positions, "verify span differs");
     verify_armed_ = true;
     verify_position_ = position;
@@ -1350,6 +1459,7 @@ class V41Model final : public JointModelPort {
          "token-cache save failed");
   }
   void rollback_verify(std::size_t accepted) override {
+    join_deferred();  // P1a: a deferred attention tail completes first
     check(journaling_ && accepted >= 1 && accepted <= verify_rows_, "rollback without a journaled verify span");
     for (std::uint32_t layer = 0; layer < layer_count; ++layer)
       rt(mirage_v41_prefill_journal_restore(&verify_args_[layer], static_cast<int>(accepted), stream_),
@@ -1365,6 +1475,7 @@ class V41Model final : public JointModelPort {
   // The span's end-of-layer point: the layer's Expert blocks are free for
   // their set's release once the event passed.
   void fence(std::uint32_t layer) override {
+    join_deferred();  // P1a: a deferred attention tail completes first
     check(layer < layer_count, "fence layer differs");
     cu(cuEventRecord(fences_[layer], stream_), "fence record failed");
   }
@@ -1386,6 +1497,7 @@ class V41Model final : public JointModelPort {
     return span_windows_ != nullptr && layer < layer_count && span_nodes_[layer] != nullptr;
   }
   void route_device(std::uint32_t layer, RowInterval rows) override {
+    join_deferred();  // P1a: a deferred attention tail completes first
     check(window_layer(layer) && rows.begin == chunk_.begin && rows.end == chunk_.end &&
               rows.size() <= max_span_rows,
           "span Window route rows differ");
@@ -1403,6 +1515,7 @@ class V41Model final : public JointModelPort {
     span_timing_.mark(SpanTiming::route);
   }
   void window(std::uint32_t layer, RowInterval rows) override {
+    join_deferred();  // P1a: a deferred attention tail completes first
     check(window_layer(layer) && rows.begin == chunk_.begin && rows.end == chunk_.end &&
               rows.size() <= max_span_rows && span_status_armed_,
           "span Window rows differ");
@@ -1425,6 +1538,7 @@ class V41Model final : public JointModelPort {
     span_timing_.mark(SpanTiming::expert);
   }
   void finish_window(std::uint32_t layer, RowInterval rows) override {
+    join_deferred();  // P1a: a deferred attention tail completes first
     check(window_layer(layer) && rows.begin == chunk_.begin && rows.end == chunk_.end &&
               rows.size() <= max_span_rows,
           "span Window finish rows differ");
@@ -1436,6 +1550,7 @@ class V41Model final : public JointModelPort {
     span_timing_.mark(SpanTiming::finish);
   }
   void end_span() override {
+    join_deferred();  // P1a: a deferred attention tail completes first
     if (!span_status_armed_) return;  // no Window layer ran in this span
     span_status_armed_ = false;
     std::uint32_t observed{};
@@ -1449,6 +1564,7 @@ class V41Model final : public JointModelPort {
   // the world ranks' valid rows. Until V3's span-head stage is linked, spans fail
   // closed here (after their layers; the driver unwinds the sets).
   SpanHead span_head(RowInterval rows, std::size_t valid_rows, CollectivePort& collective) override {
+    join_deferred();  // P1a: a deferred attention tail completes first
     check(span_head_ != nullptr && rows.begin >= chunk_.begin && rows.end <= chunk_.end && rows.end > rows.begin,
           "span head rows differ");
     const auto row = rows.begin - chunk_.begin;
@@ -1464,6 +1580,7 @@ class V41Model final : public JointModelPort {
   // the decode Plan's main_hidden node runs the same kernel on its own buffers.
   void export_main_hidden(std::uint32_t layer, RowInterval rows, std::size_t export_row,
                           std::size_t third) override {
+    join_deferred();  // P1a: a deferred attention tail completes first
     check(main_hidden_ != 0 && third < 3 && layer == main_hidden_layers[third] && rows.begin >= chunk_.begin &&
               rows.end <= chunk_.end && rows.begin < rows.end && export_row + rows.size() <= main_hidden_rows,
           "main_hidden export rows differ");
@@ -1482,6 +1599,7 @@ class V41Model final : public JointModelPort {
   // FFN input and rows (V6 predict: its own stream, one host wait on its Router
   // work; valid between route() and partial(); never touches the layer's state).
   bool predict(std::uint32_t layer, std::span<const RowInterval> rows, std::span<std::uint32_t> counts) override {
+    join_deferred();  // P1a: a deferred attention tail completes first
     if (layer + 1 >= layer_count) return false;
     check(rows.size() <= intervals_.size() && counts.size() == local_experts_, "predicted rows differ");
     for (std::size_t index = 0; index < rows.size(); ++index) {
@@ -1497,11 +1615,13 @@ class V41Model final : public JointModelPort {
 
   // Any order (V6 arrival-order ABI); y stays in ascending Expert id.
   void expert(std::uint32_t, std::uint32_t expert, const void* weights) override {
+    join_deferred();  // P1a: a deferred attention tail completes first
     rt(mirage_v41_prefill_ffn_expert(ffn_, expert, weights, stream_), "V6 Expert failed");
   }
   void launch(std::uint32_t) override { rt(mirage_v41_prefill_ffn_launch(ffn_, stream_), "V6 launch failed"); }
 
   void combine(std::uint32_t, std::span<const RowInterval>, CollectivePort& collective) override {
+    join_deferred();  // P1a: a deferred attention tail completes first
     float* y{};
     std::size_t count{};
     rt(mirage_v41_prefill_ffn_partial(ffn_, &y, &count, stream_), "V6 partial failed");
@@ -1512,7 +1632,10 @@ class V41Model final : public JointModelPort {
     rt(mirage_v41_prefill_ffn_finish(ffn_, &hc, nullptr, stream_), "V6 finish failed");
   }
 
-  void synchronize() override { cu(cuStreamSynchronize(stream_), "prefill stream failed"); }
+  void synchronize() override {
+    join_deferred();  // P1a: the tail's stream is part of the prefill stream's work
+    cu(cuStreamSynchronize(stream_), "prefill stream failed");
+  }
   [[nodiscard]] std::uint64_t position() const override { return session_.snapshot().position; }
   void set_position(std::uint64_t position) override {
     synchronize();
@@ -1522,6 +1645,7 @@ class V41Model final : public JointModelPort {
   // (its collectives run through the Plugin's hooks, in the same order on both
   // ranks); the logits are output(1), fp32 [129280] after the all-gather.
   LogitsView decode(std::int64_t token, CollectivePort&) override {
+    join_deferred();  // P1a: a deferred attention tail completes first
     synchronize();
     step(token);
     const auto logits = session_.output(1);
@@ -1764,6 +1888,38 @@ class V41Model final : public JointModelPort {
     }
   }
 
+  // P1a: the tail stream, its events and buffer, and the collectives' order,
+  // when serving_config / the gate set PrefillConfig::deferred_tail (world 4,
+  // full model, MIRAGE_V41_PREFILL_SUBCHUNKS >= 2). Fail closed at start when
+  // V5's span workspace or tail buffer outgrow the layout (Rule H: everything
+  // inside the prefill workspace, nothing allocated later).
+  void setup_deferred_tails() {
+    if (!config_.deferred_tail) return;
+    check(world_ == 4 && config_.boundary_role == BoundaryRole::full_model && layout_.defer_bytes != 0,
+          "deferred tails need a world-4 full-model prefill");
+    const auto rows = static_cast<int>(config_.sub_chunk_rows);
+    check(mirage_v41_prefill_attention_defer_bytes(rows) != 0 &&
+              mirage_v41_prefill_attention_defer_bytes(rows) <= layout_.defer_bytes,
+          "V5's deferred tail buffer exceeds the layout's");
+    for (std::uint32_t layer = config_.layer_begin; layer < config_.execution_layer_end(); ++layer)
+      check(mirage_v41_prefill_attention_workspace(static_cast<int>(layer), rows) <= layout_.attention_scratch_bytes,
+            "V5 span workspace exceeds the attention scratch (deferred tails) at layer " + std::to_string(layer));
+    cu(cuStreamCreate(&defer_stream_, CU_STREAM_NON_BLOCKING), "deferred tail stream creation failed");
+    cu(cuEventCreate(&defer_ready_, CU_EVENT_DISABLE_TIMING), "deferred tail event creation failed");
+    cu(cuEventCreate(&defer_done_, CU_EVENT_DISABLE_TIMING), "deferred tail event creation failed");
+    defer_.stream = defer_stream_;
+    defer_.ready = defer_ready_;
+    defer_.done = defer_done_;
+    defer_.buffer = reinterpret_cast<void*>(workspace_ + layout_.defer);
+    defer_.bytes = layout_.defer_bytes;
+    order_ = std::make_shared<CollectiveOrder>();
+    if (ffn_collective_) ffn_collective_->set_order(order_);
+    std::cerr << "v41_prefill_subchunks rank=" << rank_ << " span_rows=" << config_.sub_chunk_rows
+              << " deferred_tail=1 defer_bytes=" << layout_.defer_bytes
+              << " attention_scratch_bytes=" << layout_.attention_scratch_bytes
+              << " prefill_workspace=" << layout_.bytes << std::endl;
+  }
+
   void create_modules(const PrefillGateInputs& inputs) {
     const char* reason = nullptr;
     attention_module_ = mirage_v41_prefill_create(&reason);
@@ -1861,6 +2017,16 @@ class V41Model final : public JointModelPort {
   PrefillConfig config_;
   ChunkLayout layout_;
   int wo_gather_rows_{};
+  // P1a deferred tails (PrefillConfig::deferred_tail): the tail stream, its
+  // events and buffer (ChunkLayout::defer), whether a tail is in flight, the
+  // collectives' cross-stream order (shared with ffn_collective_ and the
+  // driver's collective), and a count for the start-up / run log.
+  CUstream defer_stream_{};
+  CUevent defer_ready_{}, defer_done_{};
+  MirageV41AttentionDefer defer_{};
+  bool defer_pending_{};
+  std::uint64_t deferred_tails_{};
+  std::shared_ptr<CollectiveOrder> order_;
   RowInterval chunk_{};
   CUdeviceptr workspace_{}, tokens_device_{};
   std::int64_t* pinned_tokens_{};
@@ -2102,6 +2268,31 @@ void apply_prefetch_environment(PrefillConfig& config) {
   config.prefetch_min_rows = rows;
 }
 
+// P1a: MIRAGE_V41_PREFILL_SUBCHUNKS=N (1, 2, 4 or 8; unset: 1, today's
+// behaviour byte for byte): the attention spans are cut at sub_chunk_rows / N
+// rows (row-exact by construction: the S3 gate's layer / ced modes against the
+// scalar reference cover any span cut), and at N >= 2 on a world-4 full model
+// each span's WO-B gather and FFN-side tail run on a second stream while the
+// next span computes (PrefillConfig::deferred_tail, V5's
+// MirageV41AttentionDefer). Every rank must use the same N (the span cut
+// decides the collective sequence). A malformed value fails closed.
+std::uint64_t prefill_subchunks() {
+  const char* text = std::getenv("MIRAGE_V41_PREFILL_SUBCHUNKS");
+  const std::string_view value = text ? text : "";
+  if (value.empty()) return 1;
+  check(value == "1" || value == "2" || value == "4" || value == "8",
+        "MIRAGE_V41_PREFILL_SUBCHUNKS must be 1, 2, 4 or 8");
+  return static_cast<std::uint64_t>(value[0] - '0');
+}
+void apply_subchunks_environment(PrefillConfig& config) {
+  const auto n = prefill_subchunks();
+  if (n == 1) return;
+  check(config.sub_chunk_rows % n == 0 && config.sub_chunk_rows / n >= 256,
+        "MIRAGE_V41_PREFILL_SUBCHUNKS leaves spans below 256 rows");
+  config.sub_chunk_rows /= n;
+  config.deferred_tail = config.world == 4 && config.boundary_role == BoundaryRole::full_model;
+}
+
 // A 0/1 switch from the environment (unset: off); anything else fails closed.
 bool environment_switch(const char* name) {
   const char* text = std::getenv(name);
@@ -2306,6 +2497,7 @@ int run_prefill_gate_main(const PrefillGateInputs& inputs, std::ostream& out) {
   config.world = world;
   config.max_positions = session.snapshot().max_positions;
   apply_prefetch_environment(config);  // the same Expert policy as serving
+  apply_subchunks_environment(config);  // P1a: the same span cut and deferred tails as serving
   const WorkspaceModel workspace_model(selected_expert_backend());
   // A column-split pool runs the V6 column split (NVFP4), as in serving.
   config.colsplit = colsplit_pool(inputs, workspace_model, config.world);
@@ -2314,6 +2506,7 @@ int run_prefill_gate_main(const PrefillGateInputs& inputs, std::ostream& out) {
 
   HookCollective collective(inputs.collectives, inputs.rank, stream);
   V41Model model(inputs, session, config, workspace_model, stream);
+  collective.set_order(model.collective_order());  // P1a (nullptr without deferred tails)
   PackageStore<mirage::PackageRuntime, mirage::ExpertKey, mirage::ExpertAdmission> store(
       *inputs.pool, MIRAGE_V41_PREFILL_EXPERTS, span_sets(*inputs.pool, inputs.reserved_demand_slots));
   StatePort state_port(session);
@@ -2448,6 +2641,7 @@ PrefillConfig serving_config(const PrefillGateInputs& inputs, model::ModelSessio
   config.expert_backend = workspace_model.expert_backend;
   config.colsplit = colsplit_pool(inputs, workspace_model, config.world);
   apply_prefetch_environment(config);
+  apply_subchunks_environment(config);  // P1a (MIRAGE_V41_PREFILL_SUBCHUNKS)
   check_workspace(config, workspace_model, budget_term(inputs.activation_manifest, "prefill_workspace"));
   return config;
 }
@@ -2471,6 +2665,8 @@ struct PrefillSession::Impl final {
         driver(config, port, store, collective, checkpoints, config.super_chunk_rows, max_run_checkpoints),
         joint_driver(config, port, store, collective),
         rank(inputs.rank), session(session), states(states) {
+    // P1a: the driver's collective joins the deferred tails' GPU-side order.
+    collective.set_order(port.collective_order());
     // Startup only. No callback is installed yet, so bind native handles
     // directly while gathering all immutable records, then restore slot zero.
     bindings.reserve(session.conversation_state_count());

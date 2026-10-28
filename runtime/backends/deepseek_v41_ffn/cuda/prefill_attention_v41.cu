@@ -345,6 +345,33 @@ Layout layout(int layer, int rows) {
   return l;
 }
 
+// ---- P1a: the deferred tail's buffer (MirageV41AttentionDefer) for `rows`
+// full rows: the [4][rows][5120] BF16 gather staging (wo()'s rank-major
+// layout), the folded [rows][5120] BF16 attention output, the attention mixes
+// (pre [rows][4], post [rows][4], comb [rows][16] FP32) and the FFN mixes'
+// scratch (mhc_scratch_floats(rows)).
+struct DeferLayout {
+  std::size_t staging, out, pre, post, comb, mhc, total;
+};
+DeferLayout defer_layout(int rows) {
+  const auto r = static_cast<std::size_t>(rows);
+  DeferLayout d{};
+  std::size_t at = 0;
+  auto take = [&](std::size_t bytes) {
+    const std::size_t offset = at;
+    at = align256(at + bytes);
+    return offset;
+  };
+  d.staging = take(4 * r * 5120 * 2);
+  d.out = take(r * 5120 * 2);
+  d.pre = take(r * 4 * 4);
+  d.post = take(r * 4 * 4);
+  d.comb = take(r * 16 * 4);
+  d.mhc = take(mhc_scratch_floats(rows) * 4);
+  d.total = at;
+  return d;
+}
+
 // ---- rollback journal of a verify span (prefill_v41.hpp)
 struct JournalLayout {
   std::size_t ring, kv, index, tails, projections, total;
@@ -738,9 +765,27 @@ unsigned long long mirage_v41_prefill_attention_workspace(int layer, int max_row
   return layout(layer, max_rows).total;
 }
 
+unsigned long long mirage_v41_prefill_attention_defer_bytes(int max_full_rows) {
+  if (max_full_rows <= 0) return 0;
+  return defer_layout(max_full_rows).total;
+}
+
+int mirage_v41_prefill_attention_can_defer(const MirageV41PrefillAttentionV1* a) {
+  if (a == nullptr || a->defer == nullptr || !valid_args(*a)) return 0;
+  const MirageV41AttentionDefer& d = *a->defer;
+  const int F = a->rows - a->window_end;
+  return a->world == 4 && F > 0 && a->journal == nullptr && a->all_gather != nullptr && a->all_reduce != nullptr &&
+                 d.stream != nullptr && d.ready != nullptr && d.done != nullptr && d.buffer != nullptr &&
+                 reinterpret_cast<std::uintptr_t>(d.buffer) % 256 == 0 && d.bytes >= defer_layout(F).total &&
+                 wo_gather_path(F)
+             ? 1
+             : 0;
+}
+
 cudaError_t mirage_v41_prefill_attention(const MirageV41Prefill* prefill, const MirageV41PrefillAttentionV1* a,
                                          cudaStream_t stream) {
   if (prefill == nullptr || a == nullptr || !valid_args(*a)) return cudaErrorInvalidValue;
+  if (a->defer != nullptr && !mirage_v41_prefill_attention_can_defer(a)) return cudaErrorInvalidValue;  // P1a
   const int heads = 64 / a->world, chunks = heads / 16, groups = 8 / a->world;
   const MirageV41Prefill& k = *prefill;
   const LayerKind kind = layer_kind(a->layer);
@@ -974,45 +1019,90 @@ cudaError_t mirage_v41_prefill_attention(const MirageV41Prefill* prefill, const 
     w.gather_staging = base + l.q;
     w.gather_staging_bytes = l.index_q - l.q;
     w.gather_chunk_rows = a->wo_gather_rows;
-    V5_TRY(wo(k, w, stream));
     // (10) hc_post into the HC stream (in place), then the FFN-side mHC:
     //      next pre / post / comb, ffn_input = ffn_norm(hc_pre(residual, attention pre)).
+    //      `out` is the folded attention output, pre / post / comb the span's
+    //      attention mixes, `scratch` the FFN mixes' scratch (P1a: the deferred
+    //      tail passes its buffer's copies and runs on its stream).
     __nv_bfloat16* full_hc = hc + static_cast<std::size_t>(W) * 20480;
     auto* ffn_input = static_cast<__nv_bfloat16*>(a->ffn_input) + static_cast<std::size_t>(W) * 5120;
     float* next_pre = a->pre + static_cast<std::size_t>(W) * 4;
-    if (const int chunk = mhc_chunk_rows(F); chunk != 0) {
-      // P2: hc_post, the FFN mixes' read and ffn_input per chunk (the last two
-      // read the chunk hc_post just wrote from L2); the mixes finish once.
-      // ffn_input depends on (1)'s attn_pre only, next_pre is written last.
-      for (int c0 = 0; c0 < F; c0 += chunk) {
-        const int n = std::min(chunk, F - c0);
-        V5_TRY(hc_post_inplace(attention_out + static_cast<std::size_t>(c0) * 5120,
-                               full_hc + static_cast<std::size_t>(c0) * 20480, attn_post + c0 * 4,
-                               attn_comb + c0 * 16, n, stream));
-        mark_stage("hc_post", stream);
-        V5_TRY(mhc_mix_part(full_hc, a->hc_ffn_fn, mhc, F, c0, n, stream));
-        mark_stage("ffn.mix", stream);
-        V5_TRY(hc_pre_norm(full_hc + static_cast<std::size_t>(c0) * 20480, attn_pre + c0 * 4, a->ffn_norm,
-                           ffn_input + static_cast<std::size_t>(c0) * 5120, n, stream));
-        mark_stage("ffn.hc_pre_norm", stream);
+    const auto tail = [&](const __nv_bfloat16* out, const float* tail_pre, const float* tail_post,
+                          const float* tail_comb, float* scratch, cudaStream_t s) -> cudaError_t {
+      if (const int chunk = mhc_chunk_rows(F); chunk != 0) {
+        // P2: hc_post, the FFN mixes' read and ffn_input per chunk (the last two
+        // read the chunk hc_post just wrote from L2); the mixes finish once.
+        // ffn_input depends on (1)'s attn_pre only, next_pre is written last.
+        for (int c0 = 0; c0 < F; c0 += chunk) {
+          const int n = std::min(chunk, F - c0);
+          V5_TRY(hc_post_inplace(out + static_cast<std::size_t>(c0) * 5120,
+                                 full_hc + static_cast<std::size_t>(c0) * 20480, tail_post + c0 * 4,
+                                 tail_comb + c0 * 16, n, s));
+          mark_stage("hc_post", s);
+          V5_TRY(mhc_mix_part(full_hc, a->hc_ffn_fn, scratch, F, c0, n, s));
+          mark_stage("ffn.mix", s);
+          V5_TRY(hc_pre_norm(full_hc + static_cast<std::size_t>(c0) * 20480, tail_pre + c0 * 4, a->ffn_norm,
+                             ffn_input + static_cast<std::size_t>(c0) * 5120, n, s));
+          mark_stage("ffn.hc_pre_norm", s);
+        }
+        V5_TRY(mhc_mix_finish(k, a->hc_ffn_scale, a->hc_ffn_base, scratch, next_pre,
+                              a->ffn_post + static_cast<std::size_t>(W) * 4,
+                              a->ffn_comb + static_cast<std::size_t>(W) * 16, F, s));
+        mark_stage("mhc_ffn", s);
+      } else {
+        V5_TRY(hc_post_inplace(out, full_hc, tail_post, tail_comb, F, s));
+        mark_stage("hc_post", s);
+        V5_TRY(mhc_mixes(k, full_hc, a->hc_ffn_fn, a->hc_ffn_scale, a->hc_ffn_base, scratch, next_pre,
+                         a->ffn_post + static_cast<std::size_t>(W) * 4, a->ffn_comb + static_cast<std::size_t>(W) * 16,
+                         F, s));
+        mark_stage("mhc_ffn", s);
+        V5_TRY(hc_pre_norm(k, full_hc, tail_pre, a->ffn_norm, ffn_input, F, s));
       }
-      V5_TRY(mhc_mix_finish(k, a->hc_ffn_scale, a->hc_ffn_base, mhc, next_pre,
-                            a->ffn_post + static_cast<std::size_t>(W) * 4,
-                            a->ffn_comb + static_cast<std::size_t>(W) * 16, F, stream));
-      mark_stage("mhc_ffn", stream);
-    } else {
-      V5_TRY(hc_post_inplace(attention_out, full_hc, attn_post, attn_comb, F, stream));
-      mark_stage("hc_post", stream);
-      V5_TRY(mhc_mixes(k, full_hc, a->hc_ffn_fn, a->hc_ffn_scale, a->hc_ffn_base, mhc, next_pre,
-                       a->ffn_post + static_cast<std::size_t>(W) * 4, a->ffn_comb + static_cast<std::size_t>(W) * 16,
-                       F, stream));
-      mark_stage("mhc_ffn", stream);
-      V5_TRY(hc_pre_norm(k, full_hc, attn_pre, a->ffn_norm, ffn_input, F, stream));
+      if (a->ffn_fp8 != nullptr && a->ffn_scale != nullptr)
+        V5_TRY(act_quant(k.act_hidden, ffn_input, static_cast<unsigned char*>(a->ffn_fp8) + static_cast<std::size_t>(W) * 5120,
+                         static_cast<unsigned char*>(a->ffn_scale) + static_cast<std::size_t>(W) * 160, 160, F, s));
+      mark_stage("ffn_input", s);
+      return cudaSuccess;
+    };
+    if (a->defer != nullptr) {
+      // P1a deferred tail (validated at entry: world 4, full rows, no journal,
+      // the BF16 partial gather). Here: wait until the previous tail released
+      // the buffer, WO-B's GEMM straight into the buffer's staging slot, the
+      // span's mixes copied out of the workspace, the ring commit (the next
+      // span's step (4) reads the ring), the handoff. On the tail's stream: the
+      // gather + fold (wo()'s own calls), the tail above, `done`.
+      const DeferLayout d = defer_layout(F);
+      auto* buffer = static_cast<unsigned char*>(a->defer->buffer);
+      V5_TRY(cudaStreamWaitEvent(stream, a->defer->done, 0));
+      w.out = buffer + d.out;
+      w.gather_staging = buffer + d.staging;
+      w.gather_staging_bytes = d.out - d.staging;
+      w.defer_gather = true;
+      V5_TRY(wo(k, w, stream));
+      auto* tail_pre = reinterpret_cast<float*>(buffer + d.pre);
+      auto* tail_post = reinterpret_cast<float*>(buffer + d.post);
+      auto* tail_comb = reinterpret_cast<float*>(buffer + d.comb);
+      V5_TRY(cudaMemcpyAsync(tail_pre, attn_pre, static_cast<std::size_t>(F) * 4 * sizeof(float),
+                             cudaMemcpyDeviceToDevice, stream));
+      V5_TRY(cudaMemcpyAsync(tail_post, attn_post, static_cast<std::size_t>(F) * 4 * sizeof(float),
+                             cudaMemcpyDeviceToDevice, stream));
+      V5_TRY(cudaMemcpyAsync(tail_comb, attn_comb, static_cast<std::size_t>(F) * 16 * sizeof(float),
+                             cudaMemcpyDeviceToDevice, stream));
+      pdl_launch(commit_ring, dim3(128), dim3(64), 0, stream, reinterpret_cast<const uint4*>(combined),
+                 static_cast<uint4*>(a->window), p0, P, M);
+      V5_TRY(cudaGetLastError());
+      mark_stage("ring_commit", stream);
+      V5_TRY(cudaEventRecord(a->defer->ready, stream));
+      const cudaStream_t side = a->defer->stream;
+      V5_TRY(cudaStreamWaitEvent(side, a->defer->ready, 0));
+      V5_TRY(wo_gather_fold(w, side));
+      V5_TRY(tail(static_cast<const __nv_bfloat16*>(w.out), tail_pre, tail_post, tail_comb,
+                  reinterpret_cast<float*>(buffer + d.mhc), side));
+      V5_TRY(cudaEventRecord(a->defer->done, side));
+      return cudaSuccess;
     }
-    if (a->ffn_fp8 != nullptr && a->ffn_scale != nullptr)
-      V5_TRY(act_quant(k.act_hidden, ffn_input, static_cast<unsigned char*>(a->ffn_fp8) + static_cast<std::size_t>(W) * 5120,
-                       static_cast<unsigned char*>(a->ffn_scale) + static_cast<std::size_t>(W) * 160, 160, F, stream));
-    mark_stage("ffn_input", stream);
+    V5_TRY(wo(k, w, stream));
+    V5_TRY(tail(attention_out, attn_pre, attn_post, attn_comb, mhc, stream));
   }
   // (11) Ring commit: each slot takes the newest span row with window KV.
   pdl_launch(commit_ring, dim3(128), dim3(64), 0, stream, reinterpret_cast<const uint4*>(combined),
@@ -1037,7 +1127,8 @@ cudaError_t mirage_v41_prefill_attention_banks(const MirageV41Prefill* prefill, 
                                                const MirageV41PrefillAttentionBank* banks, int count,
                                                cudaStream_t stream) {
   if (prefill == nullptr || shared == nullptr || banks == nullptr || count < 1 || count > kMaxBanks ||
-      shared->world != 4 || shared->project_rows != 0 || shared->window_end != 0 || shared->rows <= 0)
+      shared->world != 4 || shared->project_rows != 0 || shared->window_end != 0 || shared->rows <= 0 ||
+      shared->defer != nullptr)  // P1a: prefill spans only
     return cudaErrorInvalidValue;
   const LayerKind kind = layer_kind(shared->layer < 0 || shared->layer >= 40 ? 0 : shared->layer);
   // Every bank's arguments as its single-bank call's: the shared ones, its own

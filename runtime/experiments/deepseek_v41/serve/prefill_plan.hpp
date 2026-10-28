@@ -91,6 +91,12 @@ struct PrefillConfig final {
   std::uint32_t world{2};                  // Expert owners (TP2/EP2 ranks)
   std::vector<std::uint32_t> engram_layers{1, 14};
   bool ced{false};
+  // P1a (MIRAGE_V41_PREFILL_SUBCHUNKS >= 2 at world 4): each attention span's
+  // WO-B gather and FFN-side tail run on a second stream while the next span
+  // computes (V5's MirageV41AttentionDefer). chunk_layout then reserves the
+  // tail's buffer behind the attention scratch (ChunkLayout::defer). The plan
+  // itself does not change (spans are cut by sub_chunk_rows as always).
+  bool deferred_tail{false};
   mirage::backends::deepseek_v41_ffn::V41ExpertBackend expert_backend{
       mirage::backends::deepseek_v41_ffn::V41ExpertBackend::mxfp4_v1};
   // Column split (colsplit2 NVFP4 packages): every rank holds the column half
@@ -261,8 +267,21 @@ struct ChunkLayout final {
   ChunkArray y;                     // fp32 [5120] partial y inside the phase region (FFN phase)
   std::uint64_t ffn_scratch{}, ffn_scratch_bytes{};  // after y, inside the phase region
   std::uint64_t attention_scratch_bytes{};           // at `phase` (attention phase)
+  // P1a (PrefillConfig::deferred_tail): the deferred tail's buffer, inside the
+  // phase region right behind the attention scratch (a span's tail outlives
+  // the span but not the layer: the FFN phase starts after it joined); 0 bytes
+  // otherwise (the layout is then exactly the one without P1a).
+  std::uint64_t defer{}, defer_bytes{};
   std::uint64_t bytes{};            // the whole allocation (W)
 };
+
+// P1a: the deferred tail's buffer for spans of `rows` rows, an upper bound of
+// V5's mirage_v41_prefill_attention_defer_bytes(rows) (the bindings check it
+// at start): [4][rows][5120] + [rows][5120] BF16, [rows][24] FP32 mixes and
+// the FFN mixes' scratch (rows x 24 x 19 FP32), each 256-byte aligned.
+[[nodiscard]] constexpr std::uint64_t deferred_tail_bytes(std::uint64_t rows) noexcept {
+  return rows * (4 * 5120 * 2 + 5120 * 2 + 16 + 16 + 64 + 24 * 19 * 4) + 6 * 256;
+}
 
 [[nodiscard]] ChunkLayout chunk_layout(const PrefillConfig& config, const WorkspaceModel& model);
 [[nodiscard]] std::uint64_t workspace_bytes(const PrefillConfig& config, const WorkspaceModel& model);

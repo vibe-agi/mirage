@@ -63,12 +63,19 @@ target_link_libraries(mirage_deepseek_v41_prefill_driver_test PRIVATE mirage_dee
 target_compile_options(mirage_deepseek_v41_prefill_driver_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 # Keep the full exact case inventory, but give each independent group the
 # original deadline. Serial execution avoids competing with other host tests.
-foreach(group IN ITEMS equivalence-plain equivalence-overlap remaining world4)
+foreach(group IN ITEMS equivalence-plain equivalence-overlap remaining world4 subchunks)
   add_test(NAME mirage_deepseek_v41_prefill_driver_test_${group}
     COMMAND mirage_deepseek_v41_prefill_driver_test ${group})
   set_tests_properties(mirage_deepseek_v41_prefill_driver_test_${group}
     PROPERTIES TIMEOUT 600 RUN_SERIAL TRUE)
 endforeach()
+# P1a: the deferred attention tails' stream / event protocol as a
+# happens-before model (no data race, one collective order, sequential values;
+# four negative controls caught). Host only.
+add_executable(mirage_deepseek_v41_deferred_tail_model_test tests/deferred_tail_model_test.cpp)
+target_compile_features(mirage_deepseek_v41_deferred_tail_model_test PRIVATE cxx_std_20)
+target_compile_options(mirage_deepseek_v41_deferred_tail_model_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME mirage_deepseek_v41_deferred_tail_model_test COMMAND mirage_deepseek_v41_deferred_tail_model_test)
 # Four rank threads per case: ~380 s on an 18-core host, unsanitized.
 set_tests_properties(mirage_deepseek_v41_prefill_driver_test_world4 PROPERTIES TIMEOUT 1800)
 

@@ -350,4 +350,182 @@ class Reader final {
   return h;
 }
 
+// ---- the bulk gather (prefill-size payloads; rdma_gather.hpp, bulk ring) -------
+//
+// A bulk gather of B bytes per rank moves as ceil(B / C) sequences of at most C
+// bytes (one slot each, C = the bulk ring's chunk). Every sequence travels as
+// the decode ring's does (each origin's bytes to both neighbours, split over
+// the cable's devices in 16-byte units), except the diagonal: with the split
+// relay (world 4) origin o's first half [0, h) reaches its diagonal through
+// next[o] and the second half [h, n) through prev[o], h = 16 * floor(n / 32).
+// Every directed link then carries 1.5 n per sequence (its own n and half of
+// the origin behind it) instead of n or 2 n, so a bandwidth-bound gather takes
+// 3/4 of the single relay's time on the busiest cable. Bits are untouched: the
+// relays re-post received bytes unchanged at the same slot offsets.
+
+// [offset, offset + length) of a sequence of n bytes.
+struct RdmaPart final {
+  std::uint64_t offset{}, length{};
+  bool operator==(const RdmaPart&) const = default;
+};
+
+// Device d's share of `n` bytes over `devices` queue pairs: whole 16-byte units
+// a device, the last device takes the rest (the decode ring's split).
+[[nodiscard]] inline RdmaPart rdma_device_part(std::uint64_t n, std::uint32_t d, std::uint32_t devices) noexcept {
+  const std::uint64_t unit = ((n / 16) / devices) * 16;
+  const std::uint64_t offset = unit * d;
+  return {offset, d + 1 == devices ? n - offset : unit};
+}
+
+// The relayed piece of a sequence of n bytes: half 0 = [0, h), half 1 = [h, n)
+// (split relay), whole = [0, n) (the decode ring's single relay).
+inline constexpr std::uint32_t rdma_relay_whole = 2;
+[[nodiscard]] inline RdmaPart rdma_relay_piece(std::uint64_t n, std::uint32_t half) noexcept {
+  if (half == rdma_relay_whole) return {0, n};
+  const std::uint64_t h = (n / 32) * 16;
+  return half == 0 ? RdmaPart{0, h} : RdmaPart{h, n - h};
+}
+
+// One relay a rank performs: origin's piece `half`, received on in_link,
+// re-posted on out_link to `target` (the origin's diagonal).
+struct RdmaRelayRoute final {
+  std::uint32_t origin{}, half{}, target{};
+  std::size_t in_link{}, out_link{};
+  bool operator==(const RdmaRelayRoute&) const = default;
+};
+// One inbound stream of an origin's bytes at a rank: the link it arrives on and
+// the piece it carries (rdma_relay_whole for a neighbour's direct bytes).
+struct RdmaInbound final {
+  std::size_t link{};
+  std::uint32_t half{};
+  bool operator==(const RdmaInbound&) const = default;
+};
+struct RdmaBulkRoutes final {
+  bool split{};
+  std::vector<std::vector<RdmaRelayRoute>> relays;             // [rank]: relays in posting order
+  std::vector<std::vector<std::vector<RdmaInbound>>> inbound;  // [rank][origin]: streams (none for itself)
+  static constexpr std::size_t npos = static_cast<std::size_t>(-1);
+  // The stream of `origin` arriving at `rank` on `link` (index into
+  // inbound[rank][origin]); npos when that link carries nothing of the origin.
+  // A receiver's lanes of an origin are stream * devices + device.
+  [[nodiscard]] std::size_t stream(std::uint32_t rank, std::uint32_t origin, std::size_t link) const noexcept {
+    if (rank >= inbound.size() || origin >= inbound[rank].size()) return npos;
+    const auto& list = inbound[rank][origin];
+    for (std::size_t i = 0; i < list.size(); ++i)
+      if (list[i].link == link) return i;
+    return npos;
+  }
+};
+
+namespace rdma_plan_detail {
+inline std::size_t link_to(const RdmaPlan& plan, std::uint32_t rank, std::uint32_t peer) {
+  for (std::size_t index = 0; index < plan.links[rank].size(); ++index)
+    if (plan.links[rank][index].peer == peer) return index;
+  require(false, "no link between the ranks");
+  return 0;
+}
+}  // namespace rdma_plan_detail
+
+// The routes of a plan: the split relay (world 4 only) or the plan's single
+// relay (the decode ring's).
+[[nodiscard]] inline RdmaBulkRoutes bulk_routes(const RdmaPlan& plan, bool split) {
+  using rdma_plan_detail::link_to;
+  using rdma_plan_detail::require;
+  const auto world = plan.world;
+  RdmaBulkRoutes routes;
+  routes.split = split && world == 4;
+  routes.relays.assign(world, {});
+  routes.inbound.assign(world, std::vector<std::vector<RdmaInbound>>(world));
+  for (std::uint32_t rank = 0; rank < world; ++rank)
+    for (std::uint32_t origin = 0; origin < world; ++origin) {
+      if (origin == rank) continue;
+      if (plan.next[rank] == origin || plan.prev[rank] == origin) {
+        routes.inbound[rank][origin].push_back({link_to(plan, rank, origin), rdma_relay_whole});
+        continue;
+      }
+      require(world == 4 && plan.next[plan.next[origin]] == rank, "only a world-4 ring has diagonals");
+      if (routes.split) {
+        routes.inbound[rank][origin].push_back({link_to(plan, rank, plan.next[origin]), 0});
+        routes.inbound[rank][origin].push_back({link_to(plan, rank, plan.prev[origin]), 1});
+      } else {
+        require(plan.relay[origin] < world && plan.relay_target[origin] == rank, "the plan's relay differs");
+        routes.inbound[rank][origin].push_back({link_to(plan, rank, plan.relay[origin]), rdma_relay_whole});
+      }
+    }
+  if (world == 4)
+    for (std::uint32_t origin = 0; origin < world; ++origin) {
+      const auto target = plan.next[plan.next[origin]];
+      const auto add = [&](std::uint32_t via, std::uint32_t half) {
+        routes.relays[via].push_back({origin, half, target, link_to(plan, via, origin), link_to(plan, via, target)});
+      };
+      if (routes.split) {
+        add(plan.next[origin], 0);
+        add(plan.prev[origin], 1);
+      } else {
+        add(plan.relay[origin], rdma_relay_whole);
+      }
+    }
+  return routes;
+}
+
+// Bytes each directed link (rank, link) carries per sequence of n bytes: its
+// own n plus the pieces it relays.
+[[nodiscard]] inline std::vector<std::vector<std::uint64_t>> bulk_link_bytes(const RdmaPlan& plan,
+                                                                            const RdmaBulkRoutes& routes,
+                                                                            std::uint64_t n) {
+  std::vector<std::vector<std::uint64_t>> bytes(plan.world);
+  for (std::uint32_t rank = 0; rank < plan.world; ++rank) {
+    bytes[rank].assign(plan.links[rank].size(), n);
+    for (const auto& relay : routes.relays[rank])
+      bytes[rank][relay.out_link] += rdma_relay_piece(n, relay.half).length;
+  }
+  return bytes;
+}
+
+// The issue order of one bulk gather on its stream: K sequences, at most
+// `window` staged ahead of the oldest uncollected one. With window <= slots / 2
+// the decode ring's slot-reuse argument holds: a rank's stage of q + slots
+// follows its collect of q + slots - window, which needs every peer's stage of
+// that sequence, which follows the peer's collect of q + slots - 2 window >= q
+// (so every relay and every receive of q has completed). Collect k reads the
+// sequence (stages issued so far) - lag, so the kernels need no host counter.
+struct RdmaBulkOp final {
+  bool stage{};         // stage (true) or collect (false)
+  std::size_t chunk{};  // sequence index within the gather
+  std::size_t lag{};    // collect only: stages issued after this chunk's stage
+  bool operator==(const RdmaBulkOp&) const = default;
+};
+[[nodiscard]] inline std::size_t bulk_chunks(std::uint64_t bytes, std::uint64_t chunk) noexcept {
+  return chunk == 0 ? 0 : static_cast<std::size_t>((bytes + chunk - 1) / chunk);
+}
+[[nodiscard]] inline RdmaPart bulk_chunk(std::uint64_t bytes, std::uint64_t chunk, std::size_t index) noexcept {
+  const std::uint64_t offset = chunk * index;
+  return {offset, std::min<std::uint64_t>(chunk, bytes - offset)};
+}
+// Calls visit(RdmaBulkOp) in issue order (no allocation: the ring's gather
+// path); bulk_schedule collects the same ops for tests.
+template <class Visit>
+bool bulk_visit(std::size_t chunks, std::size_t window, Visit&& visit) {
+  if (window < 1) return false;
+  const std::size_t ahead = std::min(window, chunks);
+  for (std::size_t k = 0; k < ahead; ++k)
+    if (!visit(RdmaBulkOp{true, k, 0})) return false;
+  for (std::size_t k = 0; k < chunks; ++k) {
+    const std::size_t staged = std::min(chunks, k + ahead);  // stages issued before this collect
+    if (!visit(RdmaBulkOp{false, k, staged - (k + 1)})) return false;
+    if (k + ahead < chunks && !visit(RdmaBulkOp{true, k + ahead, 0})) return false;
+  }
+  return true;
+}
+[[nodiscard]] inline std::vector<RdmaBulkOp> bulk_schedule(std::size_t chunks, std::size_t window) {
+  rdma_plan_detail::require(window >= 1, "the bulk window needs one sequence");
+  std::vector<RdmaBulkOp> ops;
+  ops.reserve(2 * chunks);
+  bulk_visit(chunks, window, [&](const RdmaBulkOp& op) {
+    ops.push_back(op);
+    return true;
+  });
+  return ops;
+}
+
 }  // namespace mirage::tp2_serving

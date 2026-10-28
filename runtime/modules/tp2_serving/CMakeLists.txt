@@ -58,6 +58,16 @@ target_compile_options(mirage_tp2_rdma_plan_test PRIVATE -Wall -Wextra -Wpedanti
 add_test(NAME mirage_tp2_rdma_plan_test COMMAND mirage_tp2_rdma_plan_test)
 set_tests_properties(mirage_tp2_rdma_plan_test PROPERTIES TIMEOUT 30)
 
+# Host-only (P1a): the RDMA bulk gather's routes (split relay), link balance,
+# issue schedule and proxy (rdma_bulk_proxy.hpp, the object rdma_gather.cu
+# runs) over a simulated four-rank ring: byte-exact gathers, no slot reuse
+# before consumption, no deadlock, and the window > slots / 2 hazard caught.
+add_executable(mirage_tp2_rdma_bulk_test tests/rdma_bulk_test.cpp)
+target_link_libraries(mirage_tp2_rdma_bulk_test PRIVATE mirage_tp2_serving)
+target_compile_options(mirage_tp2_rdma_bulk_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME mirage_tp2_rdma_bulk_test COMMAND mirage_tp2_rdma_bulk_test)
+set_tests_properties(mirage_tp2_rdma_bulk_test PROPERTIES TIMEOUT 120)
+
 # Host-only: rank 0 and rank 1 replicas over the in-process link with a toy
 # state store and model (commands, checkpoints, rollback, chunks, layer-major
 # prefill payloads, sampling words, multi-frame commands), Memory Rule H4, the
@@ -124,6 +134,15 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_compile_options(mirage_tp2_n_rank_test PRIVATE -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
   add_test(NAME mirage_tp2_n_rank_test COMMAND mirage_tp2_n_rank_test)
   set_tests_properties(mirage_tp2_n_rank_test PROPERTIES TIMEOUT 60)
+
+  # P1a: SpmdCollective with the RDMA bulk ring (recording rings, CPU NCCL):
+  # bootstrap order, routing by payload size, hello disagreement, env parser.
+  add_executable(mirage_tp2_spmd_bulk_test tests/spmd_bulk_test.cpp)
+  target_include_directories(mirage_tp2_spmd_bulk_test BEFORE PRIVATE tests/fake_nccl)
+  target_link_libraries(mirage_tp2_spmd_bulk_test PRIVATE mirage_tp2_serving)
+  target_compile_options(mirage_tp2_spmd_bulk_test PRIVATE -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  add_test(NAME mirage_tp2_spmd_bulk_test COMMAND mirage_tp2_spmd_bulk_test)
+  set_tests_properties(mirage_tp2_spmd_bulk_test PROPERTIES TIMEOUT 60)
 
   # Module A3: the NCCL-free socket collective (socket_collective.hpp) at
   # world 4 over localhost TCP (loopback ends 127.0.0.1 <-> 127.0.0.2..4):
