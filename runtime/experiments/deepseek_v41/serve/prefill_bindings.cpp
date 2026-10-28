@@ -1474,17 +1474,14 @@ class V41Model final : public JointModelPort {
     if (args.defer == nullptr) join_deferred();
     else if (order_) order_->enable();  // the tail's gather is issued inside this call
     launch_attention(args);
-<<<<<<< HEAD
     if (args.defer != nullptr) {
       defer_pending_ = true;
       ++deferred_tails_;
     }
-=======
     // P1b: opt-in Indexer selection dump (MIRAGE_V41_INDEXER_DUMP; prefill spans only).
     if (indexer_dump_ != nullptr && !journaling_ && span.end - span.begin > max_span_rows &&
         indexer_dump_->wants(layer))
       indexer_dump_->write(stream_, args);
->>>>>>> opt/p1b-attention-bench
     span_timing_.mark(SpanTiming::attention);
   }
 
@@ -2132,7 +2129,6 @@ class V41Model final : public JointModelPort {
   PrefillConfig config_;
   ChunkLayout layout_;
   int wo_gather_rows_{};
-<<<<<<< HEAD
   // P1a deferred tails (PrefillConfig::deferred_tail): the tail stream, its
   // events and buffer (ChunkLayout::defer), whether a tail is in flight, the
   // collectives' cross-stream order (shared with ffn_collective_ and the
@@ -2143,9 +2139,7 @@ class V41Model final : public JointModelPort {
   bool defer_pending_{};
   std::uint64_t deferred_tails_{};
   std::shared_ptr<CollectiveOrder> order_;
-=======
   std::unique_ptr<IndexerDump> indexer_dump_;  // P1b (MIRAGE_V41_INDEXER_DUMP; null: off)
->>>>>>> opt/p1b-attention-bench
   RowInterval chunk_{};
   CUdeviceptr workspace_{}, tokens_device_{};
   std::int64_t* pinned_tokens_{};

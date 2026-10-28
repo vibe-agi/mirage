@@ -43,15 +43,12 @@
 //        [--tp4-indexer-split [--span-p0=..] [--span-w=..]]  (TP4 span Indexer, 4 emulated ranks vs one GPU)
 //        [--tp4-qkv-split [--span-p0=..] [--span-w=..]]  (A1d: q_a / kv column split, 4 emulated ranks, on vs off)
 //        [--tp4-wo-b-gather [--span-p0=..] [--span-w=..]]  (A1e: WO-B gather at <= 8 rows, 4 emulated ranks, on vs off)
-<<<<<<< HEAD
 //        [--tp4-defer [--span-p0=..] [--span-w=..]]  (P1a: deferred tails, 3 spans of w rows a layer, 4 emulated ranks)
-=======
 //        [--bench-attention [--attn-layers=20,21,24] [--attn-p0=4096,16384,49152] [--attn-rows=4096]
 //         [--attn-rank=0] [--attn-lists=uniform,local,drift:K,stale,recorded:DIR] [--attn-reps=5]
 //         [--attn-seed=1] [--attn-warm-l2] [--attn-no-census] [--peak-bf16=125] [--peak-fp8=250]
 //         [--peak-fp32=31] [--dram=236]]  (P1b: one TP4 rank's prefill attention of one layer, realistic
 //         Indexer selections, per-stage times / launches / FLOP-byte model; see the p1b plan)
->>>>>>> opt/p1b-attention-bench
 #include "mirage/backends/deepseek_v41_ffn/decode_gemvx_v41.h"
 #include "mirage/backends/deepseek_v41_ffn/decode_twins_v41.h"
 #include "mirage/backends/deepseek_v41_ffn/plugin.hpp"
@@ -5852,15 +5849,12 @@ int main(int argc, char** argv) {
     if (qkv_gate) tp4_qkv_split_gate(g, k, span_p0s, span_widths);
     if (wo_b_gate)
       tp4_switch_gate(g, k, span_p0s, span_widths, "MIRAGE_V41_SPAN_WO_B_GATHER", "wo_b gather", false, 8);
-<<<<<<< HEAD
     if (defer_gate) tp4_defer_gate(g, k, span_p0s, span_widths);
-=======
     if (attention_bench) {
       if (attention.rank < 0 || attention.rank >= p1b::kWorld || attention.rows < 1 || attention.reps < 1)
         throw std::runtime_error("--attn-rank must be 0..3, --attn-rows and --attn-reps >= 1");
       p1b::run(k, attention);
     }
->>>>>>> opt/p1b-attention-bench
     if (prefill_bench)
       bench_prefill(k, prefill_ranks, span_p0s, prefill_rows,
                     chains == std::vector<std::vector<int>>{{0}, {1}, {2, 3}, {14}, {20, 21, 24}}
