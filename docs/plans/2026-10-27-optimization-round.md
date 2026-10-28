@@ -50,3 +50,10 @@ Execution model: offline agents per module in worktrees (no host access), the ma
 build machine in windows, gates, and decides. Results and decisions are appended below as they land.
 
 ## Log
+- **M0a (offline, 2026-10-27).** Cold TTFT over the 44 replays (patched weights, 4 Sparks, m4-overlay run; each
+  request a fresh session, so cold prefill of a real Claude CLI prompt): 0–8K tokens median 3.44 s (1,449 tok/s),
+  8–16K 5.82 s (2,005), 16–32K 11.63 s (2,398), 32–64K 15.00 s (2,414); overall median TTFT 11.5 s, max 16.8 s at
+  39.8K. The shape is chunk-quantized (prefill chunk 4,096): 2.4K → 1.98 s, 4.4–6.9K → a 3.5 s plateau, then
+  ≈ +1.2–1.5 s per further ~4K; a 40-token prompt → 0.33 s. Per 4K chunk ≈ 1.4 s against a ≈ 0.33 s floor for
+  streaming one rank's 77.6 GB of Experts once → the time is not Expert bandwidth: M0 must split it into attention /
+  indexer, Expert compute, dense, collectives and gaps, and measure the first-chunk setup.
