@@ -73,3 +73,9 @@ build machine in windows, gates, and decides. Results and decisions are appended
   at the same size, spread over all phases. Lever ranking: (a) prefill collectives: RDMA gather path + overlap by
   sub-chunk pipelining (≤ 30 %); (b) attention/indexer kernels at long context (ncu on a bench container);
   (c) why real prompts cost more per row (per-layer traces, routing spread).
+- **M0 (c) explained (offline, per-layer traces).** Real vs synthetic per row: Experts 216 vs 159 µs (×1.36),
+  attention 277 vs 218 (×1.27), combine ×1.26, Engram ×1.05. Layers 0–19 cost the same; layers 20–39 cost ×2.0–2.8
+  (attention and Experts) on real text. Synthetic code is repetitive (few distinct Experts per deep layer, narrow
+  indexer candidates); real Claude CLI text spreads over many Experts and candidate blocks. Workload, not a defect →
+  **the prefill benchmark is the real replays** (btool-17 4.8K, btool-19 27K, edit-00 38K; cold TTFT 3.07 / 11.06 /
+  15.02 s at M0) plus the probe's follow-up turn; synthetic sizes only as a secondary curve.
