@@ -57,3 +57,9 @@ build machine in windows, gates, and decides. Results and decisions are appended
   ≈ +1.2–1.5 s per further ~4K; a 40-token prompt → 0.33 s. Per 4K chunk ≈ 1.4 s against a ≈ 0.33 s floor for
   streaming one rank's 77.6 GB of Experts once → the time is not Expert bandwidth: M0 must split it into attention /
   indexer, Expert compute, dense, collectives and gaps, and measure the first-chunk setup.
+- **Baseline probe (production, patched, 2026-10-27; gates/prefill_probe.py).** Cold synthetic prompts: 2.1K 1.41 s,
+  4.2K 2.01 s, 8.4K 3.41 s, 16.8K 6.37 s, 34.8K 13.13 s, 55.5K 20.30 s (1,520 → 2,736 tok/s). Follow-up turn in the
+  same session (+753 tokens, prefix reused): 0.77–0.87 s at every context size, against 0.33 s for a 40-token cold
+  prompt → ≈ 0.45 s per-turn overhead on the path agentic turns take most. Real Claude CLI prompts prefill slower than
+  synthetic ones of the same size (4.8K replay 3.4 s vs 4.2K synthetic 2.0 s): find what real requests add (tool and
+  system blocks, templating, Engram lookups on real text).
