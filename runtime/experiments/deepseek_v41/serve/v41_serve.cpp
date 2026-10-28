@@ -4123,9 +4123,11 @@ TpStageLane tp_stage_lane(const Arguments& args, const prefill::TpGroupTarget& t
 // TCP without NCCL (tp2_serving/socket_collective.hpp, same hooks and bits),
 // so several TP4 rank processes may share one GPU (1 or 2 Sparks). Module S2:
 // MIRAGE_V41_COLLECTIVE=shm, the same with shared memory between the ranks of
-// one host. Both admitted for a P = 1 TP4 group target only; RDMA gather (an
-// NCCL-path feature) and graph-captured Window gathers are refused. Unset or
-// "nccl": today's path.
+// one host. Module S4: MIRAGE_V41_COLLECTIVE=stream, shm's plan and segments
+// with every call stream-ordered (no host wait; tp2_serving/stream_protocol.hpp).
+// All admitted for a P = 1 TP4 group target only; RDMA gather (an NCCL-path
+// feature) and graph-captured Window gathers are refused. Unset or "nccl":
+// today's path.
 tp2::CollectiveTransport cluster_transport(std::uint32_t world, bool pipelined) {
   const auto transport = tp2::collective_transport_from_environment();
   if (transport == tp2::CollectiveTransport::nccl) return transport;
@@ -4342,14 +4344,18 @@ int run_cluster(const Arguments& args) {
     // form the group.
     static_assert(tp2::socket_chunk_bytes == tp2::spmd_reduce_chunk_bytes);
     std::optional<tp2::ShmCollectiveOptions> shm;
-    if (transport == tp2::CollectiveTransport::shm) {
+    if (transport == tp2::CollectiveTransport::shm || transport == tp2::CollectiveTransport::stream) {
+      const auto name = std::string(tp2::collective_transport_name(transport));
       shm = tp2::ShmCollectiveOptions{group_identity, std::nullopt, true};
+      // S4: the stream seam (MIRAGE_V41_STREAM_WAIT=memop|kernel; a malformed
+      // switch fails here, before any allocation).
+      if (transport == tp2::CollectiveTransport::stream) shm->stream = &tp2::cuda_stream_device();
       if (rank == 0) {
         shm->plan = tp2::shm_plan_from_links(links);
         require(shm->plan->co_located(),
-                "MIRAGE_V41_COLLECTIVE=shm needs co-located ranks (host plan " + shm->plan->describe() +
+                "MIRAGE_V41_COLLECTIVE=" + name + " needs co-located ranks (host plan " + shm->plan->describe() +
                     " from the --cluster links); use socket or nccl");
-        std::cerr << "V4.1 TP4 rank 0 shm collective host plan " << shm->plan->describe() << std::endl;
+        std::cerr << "V4.1 TP4 rank 0 " << name << " collective host plan " << shm->plan->describe() << std::endl;
       }
     }
     tp2::SocketCollective<wire::PeerConnection> collective(links, rank, world, &tp2::cuda_reduction_device(),

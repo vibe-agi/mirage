@@ -22,7 +22,10 @@
 //     round counters, abort flag, the two round shapes, a process-shared
 //     robust "alive" mutex held by the owner for its lifetime) and the
 //     double-buffered table [2][world][chunk] (a round's parts dense at q x n,
-//     as the TCP table).
+//     as the TCP table). The stream-ordered mode (module S4,
+//     stream_collective.hpp) uses the same segment with another ShmLayout: an
+//     extra region after the header page (its per-slot words and records) and
+//     a ring of `tables` slots instead of two.
 //   - futex waits with a timeout slice (never an unbounded block): a waiter
 //     re-checks the abort flags, its peers' alive mutexes (EOWNERDEAD: the
 //     owner died) and its TCP links every slice.
@@ -206,6 +209,7 @@ struct Header final {
   std::uint64_t magic{};
   std::uint32_t world{}, rank{};
   std::uint64_t chunk_bytes{}, bytes{};
+  std::uint32_t tables{}, extra_bytes{};  // ShmLayout: tables, extra region after the header page
   std::array<std::byte, 32> tag{};
   alignas(64) std::atomic<std::uint32_t> arrived{};   // last round this rank's input is in (futex word)
   alignas(64) std::atomic<std::uint32_t> complete{};  // leader: last round its assembled table is final
@@ -255,23 +259,33 @@ inline std::string hex_name(const wire::Digest& digest) {
 
 }  // namespace shm_detail
 
+// How a segment is laid out after its header page: `extra` bytes (a multiple
+// of 4096; the stream mode's words and records), then `tables` tables of
+// world x chunk bytes. S2 (shm): two tables, no extra region.
+struct ShmLayout final {
+  std::uint32_t tables{2};
+  std::uint32_t extra{0};
+  friend bool operator==(const ShmLayout&, const ShmLayout&) = default;
+};
+
 // One rank's segment, as its owner (create) or a co-located peer (open).
 class ShmSegment final {
  public:
   using Header = shm_detail::Header;
 
-  [[nodiscard]] static std::size_t bytes_for(std::uint32_t world, std::size_t chunk) noexcept {
-    return shm_detail::header_bytes + 2 * std::size_t{world} * chunk;
+  [[nodiscard]] static std::size_t bytes_for(std::uint32_t world, std::size_t chunk, ShmLayout layout = {}) noexcept {
+    return shm_detail::header_bytes + layout.extra + std::size_t{layout.tables} * world * chunk;
   }
 
   // The owner: unlinks a stale segment of an earlier run under this name,
   // creates it (O_EXCL, 0600), touches every page (so the caller's Rule H
   // window measures it) and locks the alive mutex on the calling thread.
   static ShmSegment create(const wire::Digest& name_digest, std::uint32_t world, std::uint32_t rank,
-                           std::size_t chunk) {
+                           std::size_t chunk, ShmLayout layout = {}) {
+    detail::require(layout.tables >= 2 && layout.extra % 4096 == 0, "TP shm collective segment layout differs");
     ShmSegment segment;
     segment.name_ = shm_detail::hex_name(name_digest);
-    segment.bytes_ = bytes_for(world, chunk);
+    segment.bytes_ = bytes_for(world, chunk, layout);
     segment.owner_ = true;
     static_cast<void>(::shm_unlink(segment.name_.c_str()));  // a stale one of an earlier run
     const int fd = ::shm_open(segment.name_.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, S_IRUSR | S_IWUSR);
@@ -296,6 +310,8 @@ class ShmSegment final {
     header->rank = rank;
     header->chunk_bytes = chunk;
     header->bytes = segment.bytes_;
+    header->tables = layout.tables;
+    header->extra_bytes = layout.extra;
     header->tag = name_digest;
     pthread_mutexattr_t attributes;
     pthread_mutexattr_init(&attributes);
@@ -317,10 +333,11 @@ class ShmSegment final {
   // it accepts or makes a TCP connection). Fails if it is missing (that rank
   // runs on another host, in another IPC namespace, or under another group
   // identity) or its header differs.
-  static ShmSegment open(const wire::Digest& name_digest, std::uint32_t world, std::uint32_t rank, std::size_t chunk) {
+  static ShmSegment open(const wire::Digest& name_digest, std::uint32_t world, std::uint32_t rank, std::size_t chunk,
+                         ShmLayout layout = {}) {
     ShmSegment segment;
     segment.name_ = shm_detail::hex_name(name_digest);
-    segment.bytes_ = bytes_for(world, chunk);
+    segment.bytes_ = bytes_for(world, chunk, layout);
     const int fd = ::shm_open(segment.name_.c_str(), O_RDWR | O_CLOEXEC, 0);
     if (fd < 0)
       throw std::runtime_error("TP shm collective: rank " + std::to_string(rank) +
@@ -339,7 +356,8 @@ class ShmSegment final {
     detail::require(std::atomic_ref<std::uint64_t>(header->magic).load(std::memory_order_acquire) ==
                             shm_detail::magic &&
                         header->world == world && header->rank == rank && header->chunk_bytes == chunk &&
-                        header->bytes == segment.bytes_ && header->tag == name_digest,
+                        header->bytes == segment.bytes_ && header->tables == layout.tables &&
+                        header->extra_bytes == layout.extra && header->tag == name_digest,
                     "TP shm collective: rank " + std::to_string(rank) + "'s segment header differs");
     return segment;
   }
@@ -363,11 +381,15 @@ class ShmSegment final {
   ~ShmSegment() { release(); }
 
   [[nodiscard]] Header* header() const noexcept { return static_cast<Header*>(base_); }
-  // The [world][n] table of rounds with this parity (world x chunk bytes).
+  // The [world][n] table of rounds with this parity (world x chunk bytes);
+  // the stream mode: of ring slot `parity` (0 .. tables - 1).
   [[nodiscard]] std::byte* table(std::uint32_t parity) const noexcept {
     const auto* h = header();
-    return static_cast<std::byte*>(base_) + shm_detail::header_bytes + std::size_t{parity} * h->world * h->chunk_bytes;
+    return static_cast<std::byte*>(base_) + shm_detail::header_bytes + h->extra_bytes +
+           std::size_t{parity} * h->world * h->chunk_bytes;
   }
+  // The extra region after the header page (ShmLayout::extra bytes).
+  [[nodiscard]] std::byte* extra() const noexcept { return static_cast<std::byte*>(base_) + shm_detail::header_bytes; }
   [[nodiscard]] void* base() const noexcept { return base_; }
   [[nodiscard]] std::size_t bytes() const noexcept { return bytes_; }
   [[nodiscard]] const std::string& name() const noexcept { return name_; }

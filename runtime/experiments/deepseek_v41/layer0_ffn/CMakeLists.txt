@@ -193,8 +193,9 @@ if(MIRAGE_V4_NCCL_ROOT)
     mirage_tp2_serving mirage_full_target_token_driver mirage_cuda_execution_platform
     mirage_cuda_runtime_api mirage_package_runtime mirage_sha256 mirage_token_sampler
     CUDA::cuda_driver CUDA::cudart nlohmann_json::nlohmann_json "${v41_nccl_library}")
-  # SpmdCollective's R4 fold kernels and staging at world > 2 (tp2_serving).
-  target_link_libraries(mirage_deepseek_v41_serve PRIVATE mirage_tp2_r4_cuda)
+  # SpmdCollective's R4 fold kernels and staging at world > 2 (tp2_serving);
+  # the stream-ordered collective's device side (S4, MIRAGE_V41_COLLECTIVE=stream).
+  target_link_libraries(mirage_deepseek_v41_serve PRIVATE mirage_tp2_r4_cuda mirage_tp2_stream_cuda)
   # The RDMA decode gather (MIRAGE_BUILD_RDMA_GATHER=ON; MIRAGE_V41_RDMA_GATHER=1
   # at run time) and its four-host probe against NCCL (ring/rdma_gather_probe.cu).
   if(TARGET mirage_tp2_rdma_gather)
