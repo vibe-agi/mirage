@@ -1,0 +1,41 @@
+[
+ {
+  "size": 4000,
+  "cold": {
+   "ttft_s": 1.76,
+   "input_tokens": 4240,
+   "error": null
+  },
+  "followup": {
+   "ttft_s": 0.725,
+   "input_tokens": 753,
+   "error": null
+  }
+ },
+ {
+  "size": 16000,
+  "cold": {
+   "ttft_s": 5.6,
+   "input_tokens": 16840,
+   "error": null
+  },
+  "followup": {
+   "ttft_s": 0.748,
+   "input_tokens": 753,
+   "error": null
+  }
+ },
+ {
+  "size": 50000,
+  "cold": {
+   "ttft_s": 18.229,
+   "input_tokens": 55540,
+   "error": null
+  },
+  "followup": {
+   "ttft_s": 0.828,
+   "input_tokens": 753,
+   "error": null
+  }
+ }
+]

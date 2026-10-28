@@ -1,0 +1,1 @@
+{"label": "w7-L", "decode_tok_s": 67.87, "per_prompt": {"bptree": 59.52, "code": 72.75, "prose": 67.87}, "guards": {"output_identity": true, "tool_call": true, "needle_18k": true, "cancel_continue": true, "rank0_mem_available_gib": true}, "mem_gib": 17.52, "needle_ttft_s": 5.902}
