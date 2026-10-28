@@ -238,7 +238,7 @@ void admission() {
 // Compile the actual gate specialization on the host as well as on native ARM.
 template void serve::run_resident_gate<st::SessionStates>(
     mirage::tp2_serving::SessionReplica<st::SessionStates>&,std::uint64_t,
-    mirage::tp2_serving::MemoryGuard*,std::ostream&);
+    mirage::tp2_serving::MemoryGuard*,std::ostream&,mirage::tp2_serving::SpeculationConfig);
 int main() { try {
   for(int count : {1,2,3,4,5,6,7,8}) {
     std::vector<std::unique_ptr<Layout>> layouts;
