@@ -27,6 +27,30 @@ if("CUDA" IN_LIST mirage_tp2_languages)
   target_link_libraries(mirage_tp2_r4_cuda PUBLIC CUDA::cudart)
   target_compile_options(mirage_tp2_r4_cuda PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>)
+
+  # Module S4: the device side of the stream-ordered co-located collective
+  # (MIRAGE_V41_COLLECTIVE=stream; stream_protocol.hpp / stream_collective.cu):
+  # host-segment mapping, stream memory-op waits and writes, the publish and
+  # the checked consume kernels.
+  add_library(mirage_tp2_stream_cuda STATIC stream_collective.cu)
+  target_include_directories(mirage_tp2_stream_cuda PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(mirage_tp2_stream_cuda PUBLIC CUDA::cudart CUDA::cuda_driver)
+  target_compile_options(mirage_tp2_stream_cuda PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>)
+
+  # S4 on a GPU (the window's step 0; not in ctest: it needs the GPU and
+  # >= 1 GiB of /dev/shm): probes, a cross-context ping-pong, the collective
+  # in four rank processes against the host reference, the socket / shm /
+  # stream A/B bench and a rank-death check.
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(mirage_tp2_stream_collective_gpu_test
+      tests/stream_collective_gpu_test.cpp tests/stream_collective_gpu_kernels.cu)
+    target_link_libraries(mirage_tp2_stream_collective_gpu_test PRIVATE
+      mirage_tp2_serving mirage_tp2_r4_cuda mirage_tp2_stream_cuda CUDA::cudart CUDA::cuda_driver)
+    target_compile_options(mirage_tp2_stream_collective_gpu_test PRIVATE
+      $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Werror -UNDEBUG>
+      $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>)
+  endif()
 endif()
 
 # The RDMA decode gather of SpmdCollective (rdma_gather.hpp / rdma_gather.cu):
@@ -166,4 +190,17 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_compile_options(mirage_tp2_shm_collective_test PRIVATE -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
   add_test(NAME mirage_tp2_shm_collective_test COMMAND mirage_tp2_shm_collective_test)
   set_tests_properties(mirage_tp2_shm_collective_test PROPERTIES TIMEOUT 300)
+
+  # Module S4: the stream-ordered mode (MIRAGE_V41_COLLECTIVE=stream) with
+  # four forked rank processes and emulated streams (stream_emulation.hpp):
+  # bits against the r4_fold reference with every call enqueued ahead, the
+  # slot ring under back-pressure on two streams, the M = 2 proxies, and the
+  # failure paths (shape disagreement from each rank, abort, death, stall):
+  # every rank fails within seconds and no output is written. Needs >= 512 MiB
+  # of /dev/shm.
+  add_executable(mirage_tp2_stream_collective_test tests/stream_collective_test.cpp)
+  target_link_libraries(mirage_tp2_stream_collective_test PRIVATE mirage_tp2_serving)
+  target_compile_options(mirage_tp2_stream_collective_test PRIVATE -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  add_test(NAME mirage_tp2_stream_collective_test COMMAND mirage_tp2_stream_collective_test)
+  set_tests_properties(mirage_tp2_stream_collective_test PROPERTIES TIMEOUT 600)
 endif()

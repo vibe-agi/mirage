@@ -51,10 +51,30 @@
 // The download/upload seam (Memory) is where a CUDA IPC variant would plug
 // in (device slots instead of host slots; see the S2 section of the plan);
 // on GB10 both are copies within the same DRAM.
+//
+// Stream-ordered mode (MIRAGE_V41_COLLECTIVE=stream, module S4;
+// stream_protocol.hpp): the shm mode's plan, segments, bootstrap, wire
+// identity and failure detection, but no host wait per call. Each round is
+// enqueued on the caller's stream (slot reuse wait, publish kernel, arrived
+// word, waits on the co-located peers' arrived words and, across hosts, on
+// the host leader's remote word, the consume kernel that checks the round's
+// records and abort words and folds with r4_fold.hpp's element functions,
+// consumed word) and the call returns. The segments are a ring of
+// stream_slots slots of stream_chunk_bytes per rank, mapped into the device
+// (StreamDevice::map; refused = the mode cannot run). A monitor thread per
+// rank watches liveness (robust mutexes, abort words, TCP links) and stalls;
+// on a host leader of several hosts it is also the proxy: it waits on its
+// host's arrived words, exchanges the host's parts with rank 0 over the data
+// link (the shm mode's frames) and publishes the other hosts' parts with the
+// remote word. Any failure sets this rank's abort word and writes a release
+// value into every awaited word of every co-located segment: released
+// streams run their consume kernel, which sees the abort word and traps, so
+// no rank ever folds a part of a failed or mismatched round.
 #pragma once
 
 #include "r4_fold.hpp"
 #include "shm_collective.hpp"
+#include "stream_protocol.hpp"
 #include "tp2_link.hpp"
 #include "tp_bootstrap.hpp"
 #include "tp_world.hpp"
@@ -91,19 +111,25 @@
 namespace mirage::tp2_serving {
 
 // MIRAGE_V41_COLLECTIVE: "nccl" (unset or empty: the default, today's path),
-// "socket" (this file over TCP only) or "shm" (this file, shared memory
-// between the ranks of one host, TCP between hosts). Anything else is refused.
-enum class CollectiveTransport : std::uint8_t { nccl, socket, shm };
+// "socket" (this file over TCP only), "shm" (this file, shared memory
+// between the ranks of one host, TCP between hosts) or "stream" (the shm
+// plan and segments, stream-ordered: no host wait per call). Anything else
+// is refused.
+enum class CollectiveTransport : std::uint8_t { nccl, socket, shm, stream };
 [[nodiscard]] inline CollectiveTransport collective_transport_from_environment(
     const char* value = std::getenv("MIRAGE_V41_COLLECTIVE")) {
   if (value == nullptr || *value == '\0' || std::string_view(value) == "nccl") return CollectiveTransport::nccl;
   if (std::string_view(value) == "socket") return CollectiveTransport::socket;
   if (std::string_view(value) == "shm") return CollectiveTransport::shm;
-  throw std::runtime_error("MIRAGE_V41_COLLECTIVE must be nccl (default), socket or shm, got \"" +
+  if (std::string_view(value) == "stream") return CollectiveTransport::stream;
+  throw std::runtime_error("MIRAGE_V41_COLLECTIVE must be nccl (default), socket, shm or stream, got \"" +
                            std::string(value) + "\"");
 }
 [[nodiscard]] constexpr std::string_view collective_transport_name(CollectiveTransport transport) noexcept {
-  return transport == CollectiveTransport::shm ? "shm" : transport == CollectiveTransport::socket ? "socket" : "nccl";
+  return transport == CollectiveTransport::stream   ? "stream"
+         : transport == CollectiveTransport::shm    ? "shm"
+         : transport == CollectiveTransport::socket ? "socket"
+                                                    : "nccl";
 }
 
 // Per-rank bytes of one exchange round; equals spmd_reduce_chunk_bytes (the
@@ -117,6 +143,10 @@ inline constexpr std::uint64_t socket_collective_word = 0x534f434b45540000ULL | 
 // Shared-memory mode's hello word ("SHMCOL" v1 with the chunk size); its
 // session_id carries rank 0's ShmHostPlan code.
 inline constexpr std::uint64_t shm_collective_word = 0x53484d434f4c0000ULL | (socket_chunk_bytes >> 20);
+// Stream mode's hello word ("STRCOL" with the slot count and the slot bytes
+// in MiB); its session_id carries the same ShmHostPlan code.
+inline constexpr std::uint64_t stream_collective_word =
+    0x535452434f4c0000ULL | (std::uint64_t{stream_slots} << 8) | (stream_chunk_bytes >> 20);
 
 // Shared-memory mode (MIRAGE_V41_COLLECTIVE=shm) of BasicSocketCollective.
 struct ShmCollectiveOptions final {
@@ -131,8 +161,21 @@ struct ShmCollectiveOptions final {
   // to rank 0 is a loopback pair exactly when it shares rank 0's host). Off
   // only in tests that emulate several hosts on one.
   bool check_follower_link{true};
+  // Stream mode (MIRAGE_V41_COLLECTIVE=stream): the device seam
+  // (cuda_stream_device() in the serve, host_stream_device() in CPU tests).
+  // Null: the synchronous shm mode.
+  const StreamDevice* stream{};
+  // Stream mode: a rank whose enqueued rounds make no progress for this long
+  // fails (a peer that never arrives). Zero: the data deadline's span (at
+  // least the per-frame 300 s and the activation deadline).
+  std::chrono::milliseconds stall{0};
 };
 inline constexpr wire::FrameLimits socket_bootstrap_limits{0, 6, 1};
+// Stream mode: the monitor's liveness / stall period, and how long a host
+// leader's proxy spins on its host's arrived words before it naps 20 us
+// between polls (a decode round is a few hundred microseconds of GPU work).
+inline constexpr std::chrono::milliseconds stream_monitor_slice{2};
+inline constexpr std::chrono::microseconds stream_proxy_spin{1000};
 
 // Host-addressable buffers ("device" pointers are host pointers): CPU tests.
 struct HostSocketMemory final {
@@ -219,7 +262,8 @@ class BasicSocketCollective final {
       data.connection = collective_mode_connection(link.connection, "socket-data");
       data_links_.push_back(std::move(data));
     }
-    stats_.label = "rank=" + std::to_string(rank_) + " transport=" + (shm_ ? "shm" : "socket");
+    stats_.label = "rank=" + std::to_string(rank_) +
+                   " transport=" + std::string(collective_transport_name(transport()));
     staging_.reset(device_->create(world_ * socket_chunk_bytes));
     staging_.get_deleter().device = device_;
     detail::require(staging_ != nullptr, "TP socket collective R4 staging allocation failed");
@@ -228,6 +272,23 @@ class BasicSocketCollective final {
       detail::require(rank_ == 0 ? shm_->plan.has_value() && shm_->plan->valid() && shm_->plan->world == world_
                                  : !shm_->plan.has_value(),
                       "TP shm collective: rank 0 (only) brings the host plan");
+      if (stream_mode()) {
+        detail::require(shm_->stream->complete() && world_ <= stream_max_world,
+                        "TP stream collective needs a complete StreamDevice");
+        own_segment_ =
+            ShmSegment::create(segment_digest(rank_), world_, rank_, stream_chunk_bytes, stream_layout());
+        segments_[rank_] = &own_segment_;
+        map_segment(rank_);
+        // The proxy's buffers (a leader of several hosts uses them; the plan
+        // is known only at connect), touched here inside the Rule H window.
+        proxy_table_.assign(world_ * stream_chunk_bytes, std::byte{0});
+        proxy_send_.assign(world_ * stream_chunk_bytes, std::byte{0});
+        stall_ = shm_->stall.count() > 0
+                     ? shm_->stall
+                     : std::chrono::duration_cast<std::chrono::milliseconds>(data_deadline() -
+                                                                             std::chrono::steady_clock::now());
+        return;
+      }
       own_segment_ = ShmSegment::create(segment_digest(rank_), world_, rank_, socket_chunk_bytes);
       registered_[rank_] = Memory::register_host(own_segment_.base(), own_segment_.bytes());
       segments_[rank_] = &own_segment_;
@@ -242,9 +303,13 @@ class BasicSocketCollective final {
   ~BasicSocketCollective() {
     stop_watch();
     if (std::this_thread::get_id() != owner_thread_) std::terminate();
+    stop_monitor();
     close_peers();
-    for (std::uint32_t part = 0; part < world_; ++part)
-      if (segments_[part] != nullptr && registered_[part]) Memory::unregister_host(segments_[part]->base());
+    for (std::uint32_t part = 0; part < world_; ++part) {
+      if (segments_[part] == nullptr) continue;
+      if (stream_mode() && device_base_[part] != nullptr) shm_->stream->unmap(segments_[part]->base());
+      if (!stream_mode() && registered_[part]) Memory::unregister_host(segments_[part]->base());
+    }
   }
 
   // Forms the group: followers listen on PORT then PORT + 2; rank 0 reaches
@@ -275,7 +340,7 @@ class BasicSocketCollective final {
     } else {
       const auto received =
           detail::receive_frame(*peers_[0], links_[0], {}, socket_bootstrap_limits, deadline, cancelled_);
-      detail::require(received.header.position == (shm_ ? shm_collective_word : socket_collective_word),
+      detail::require(received.header.position == hello_word(),
                       "TP socket collective transport differs from rank 0's (MIRAGE_V41_COLLECTIVE)");
       if (shm_) {
         const auto plan = ShmHostPlan::decode(received.header.session_id);
@@ -292,6 +357,7 @@ class BasicSocketCollective final {
       detail::send_frame(*peers_[0], links_[0], ready(0), {}, socket_bootstrap_limits, deadline, cancelled_);
     }
     connected_.store(true);
+    if (stream_mode()) start_monitor();
   }
 
   // After a local failure: every current and later call fails, a peer blocked
@@ -299,6 +365,10 @@ class BasicSocketCollective final {
   void abort() noexcept {
     stop_watch();
     cancel();
+    // Stream mode: the monitor keeps releasing waits and still polls the
+    // links; they close at destruction, after it stopped (cancel() already
+    // shut them down, so the peers see the failure now).
+    if (stream_mode()) return;
     if (std::this_thread::get_id() == owner_thread_) {
       const std::unique_lock lock(call_mutex_, std::try_to_lock);
       if (lock.owns_lock()) close_peers();
@@ -314,6 +384,10 @@ class BasicSocketCollective final {
     detail::require(static_cast<bool>(failed) && connected_ && !watchdog_.joinable() && !finished_ &&
                         !aborted_.load(),
                     "TP socket collective watchdog differs");
+    if (stream_mode()) {
+      const std::lock_guard lock(monitor_mutex_);
+      monitor_failed_ = failed;  // the stream monitor reports through it too
+    }
     watchdog_ = std::thread([this, failed = std::move(failed), period] {
       std::unique_lock lock(watch_mutex_);
       while (!watch_changed_.wait_for(lock, period, [this] { return stop_watch_; })) {
@@ -338,7 +412,12 @@ class BasicSocketCollective final {
     return shm_ ? own_segment_.bytes() : (world_ + 1) * socket_chunk_bytes;
   }
   [[nodiscard]] CollectiveTransport transport() const noexcept {
-    return shm_ ? CollectiveTransport::shm : CollectiveTransport::socket;
+    return stream_mode() ? CollectiveTransport::stream : shm_ ? CollectiveTransport::shm : CollectiveTransport::socket;
+  }
+  // Stream mode: the failure the monitor saw ("" while healthy).
+  [[nodiscard]] std::string stream_failure() const {
+    const std::lock_guard lock(monitor_mutex_);
+    return monitor_why_;
   }
   // Shared-memory mode, after connect(): the host plan every rank runs.
   [[nodiscard]] const ShmHostPlan& plan() const noexcept { return plan_; }
@@ -347,6 +426,14 @@ class BasicSocketCollective final {
   // One line for the log: plan, segment bytes, registrations.
   [[nodiscard]] std::string describe() const {
     if (!shm_) return "transport=socket";
+    if (stream_mode()) {
+      std::uint32_t mapped = 0;
+      for (std::uint32_t part = 0; part < world_; ++part) mapped += device_base_[part] != nullptr ? 1U : 0U;
+      return "transport=stream plan=" + (connected_ ? plan_.describe() : std::string("(before connect)")) +
+             " segment_bytes=" + std::to_string(own_segment_.bytes()) + " slots=" + std::to_string(stream_slots) +
+             " slot_bytes=" + std::to_string(stream_chunk_bytes) + " device_mapped=" + std::to_string(mapped) +
+             " wait=" + shm_->stream->name + " stall_s=" + std::to_string(stall_.count() / 1000);
+    }
     std::uint32_t mapped = 0, registered = 0;
     for (std::uint32_t part = 0; part < world_; ++part) {
       mapped += segments_[part] != nullptr ? 1U : 0U;
@@ -395,6 +482,12 @@ class BasicSocketCollective final {
     detail::require(!finished_ && connected_, "TP socket collective already closed or never connected");
     detail::require(!aborted_.load(), "TP socket collective was aborted");
     const std::lock_guard lock(call_mutex_);
+    if (stream_mode()) {
+      // Every enqueued round consumed (and proxied) before the links close.
+      drain_stream();
+      stop_monitor();
+      detail::require(!aborted_.load(), "TP stream collective failed: " + stream_failure());
+    }
     if (rank_ == 0) {
       for (std::size_t index = 0; index < peers_.size(); ++index)
         detail::send_frame(*peers_[index], links_[index], close(index, proof), {}, socket_bootstrap_limits,
@@ -478,10 +571,12 @@ class BasicSocketCollective final {
 
   bool reduce(const void* input, void* output, std::size_t count, Kind kind, std::size_t element,
               bool (*fold)(void*, void*, std::size_t, std::uint32_t, void*) noexcept, void* stream) {
-    if (!input || !output || !count || !stream || Memory::capturing(stream)) return false;
+    if (!input || !output || !count || !stream) return false;
     const auto* in = static_cast<const std::byte*>(input);
     auto* out = static_cast<std::byte*>(output);
     if (in != out && in < out + count * element && out < in + count * element) return false;
+    if (stream_mode()) return stream_call(kind, in, out, count, element, 0, stream);
+    if (Memory::capturing(stream)) return false;
     const auto sequence = next_sequence();
     const std::size_t step = socket_chunk_bytes / element;
     for (std::size_t offset = 0; offset < count; offset += step) {
@@ -500,13 +595,17 @@ class BasicSocketCollective final {
   }
 
   bool gather(const void* input, float* output, std::size_t count, void* stream) {
-    if (!input || !output || !count || !stream || Memory::capturing(stream)) return false;
+    if (!input || !output || !count || !stream) return false;
     const auto* in = static_cast<const float*>(input);
     // In place only as NCCL admits it: input == output + rank * count.
     if (in != output + rank_ * count && reinterpret_cast<const std::byte*>(in) <
                                             reinterpret_cast<const std::byte*>(output + world_ * count) &&
         reinterpret_cast<const std::byte*>(output) < reinterpret_cast<const std::byte*>(in + count))
       return false;
+    if (stream_mode())
+      return stream_call(Kind::gather_fp32, reinterpret_cast<const std::byte*>(in),
+                         reinterpret_cast<std::byte*>(output), count, sizeof(float), 0, stream);
+    if (Memory::capturing(stream)) return false;
     const auto sequence = next_sequence();
     const std::size_t step = socket_chunk_bytes / sizeof(float);
     for (std::size_t offset = 0; offset < count; offset += step) {
@@ -522,9 +621,10 @@ class BasicSocketCollective final {
   }
 
   bool broadcast_impl(const void* input, std::byte* output, std::size_t bytes, std::uint32_t root, void* stream) {
-    if (!output || !bytes || !stream || root >= world_ || (!input && rank_ == root) || Memory::capturing(stream))
-      return false;
+    if (!output || !bytes || !stream || root >= world_ || (!input && rank_ == root)) return false;
     const auto* in = static_cast<const std::byte*>(input);
+    if (stream_mode()) return stream_call(Kind::broadcast, in, output, bytes, 1, root, stream);
+    if (Memory::capturing(stream)) return false;
     const auto sequence = next_sequence();
     for (std::size_t offset = 0; offset < bytes; offset += socket_chunk_bytes) {
       const auto n = std::min(socket_chunk_bytes, bytes - offset);
@@ -564,6 +664,15 @@ class BasicSocketCollective final {
     }()};
     std::uint64_t calls{}, download_ns{}, exchange_ns{}, total_ns{};
     std::string label;
+    // Stream mode: the host time per call is only the enqueue; the device
+    // side comes from this rank's consume kernels (rounds, device wait =
+    // consume start minus own publish, device clock) and the proxy (hop =
+    // its TCP exchange per round).
+    const StreamHeader* device{};
+    const std::atomic<std::uint64_t>* hop_ns{};
+    const std::atomic<std::uint64_t>* hop_rounds{};
+    unsigned long long last_rounds{}, last_wait_ns{};
+    std::uint64_t last_hop_ns{}, last_hop_rounds{};
     static std::uint64_t since(std::chrono::steady_clock::time_point start) noexcept {
       return static_cast<std::uint64_t>(
           std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
@@ -572,7 +681,28 @@ class BasicSocketCollective final {
       total_ns += since(start);
       if (every == 0 || ++calls < every) return;
       const double n = static_cast<double>(calls) * 1000.0;
-      char line[256];
+      char line[320];
+      if (device != nullptr) {
+        const auto rounds = std::atomic_ref<const unsigned long long>(device->stats_rounds).load(std::memory_order_relaxed);
+        const auto wait = std::atomic_ref<const unsigned long long>(device->stats_wait_ns).load(std::memory_order_relaxed);
+        const auto hops = hop_rounds->load(std::memory_order_relaxed), hop = hop_ns->load(std::memory_order_relaxed);
+        const auto dr = rounds - last_rounds;
+        const auto dh = hops - last_hop_rounds;
+        std::snprintf(line, sizeof(line),
+                      "[tp-collective] %s calls=%llu per_call_us enqueue=%.1f rounds=%llu device_wait_us_per_round=%.1f "
+                      "hop_us_per_round=%.1f (hop rounds %llu)\n",
+                      label.c_str(), static_cast<unsigned long long>(calls), total_ns / n,
+                      static_cast<unsigned long long>(dr), dr ? static_cast<double>(wait - last_wait_ns) / dr / 1000.0 : 0.0,
+                      dh ? static_cast<double>(hop - last_hop_ns) / dh / 1000.0 : 0.0,
+                      static_cast<unsigned long long>(dh));
+        last_rounds = rounds;
+        last_wait_ns = wait;
+        last_hop_rounds = hops;
+        last_hop_ns = hop;
+        std::fputs(line, stderr);
+        calls = download_ns = exchange_ns = total_ns = 0;
+        return;
+      }
       std::snprintf(line, sizeof(line),
                     "[tp-collective] %s calls=%llu per_call_us download=%.1f exchange=%.1f upload_fold=%.1f "
                     "total=%.1f\n",
@@ -817,6 +947,12 @@ class BasicSocketCollective final {
   void open_host_segments() {
     for (auto q = plan_.first(rank_); q <= plan_.last(rank_); ++q) {
       if (q == rank_) continue;
+      if (stream_mode()) {
+        peer_segments_[q] = ShmSegment::open(segment_digest(q), world_, q, stream_chunk_bytes, stream_layout());
+        segments_[q] = &peer_segments_[q];
+        map_segment(q);
+        continue;
+      }
       peer_segments_[q] = ShmSegment::open(segment_digest(q), world_, q, socket_chunk_bytes);
       segments_[q] = &peer_segments_[q];
       registered_[q] = Memory::register_host(segments_[q]->base(), segments_[q]->bytes());
@@ -838,9 +974,12 @@ class BasicSocketCollective final {
   // longer (the first call after activations that differ in length).
   [[nodiscard]] static wire::Deadline data_deadline() { return std::max(frame_deadline(), activation_deadline()); }
 
+  [[nodiscard]] std::uint64_t hello_word() const noexcept {
+    return stream_mode() ? stream_collective_word : shm_ ? shm_collective_word : socket_collective_word;
+  }
   [[nodiscard]] wire::FrameHeader hello(std::size_t index) const {
     if (!shm_) return detail::bootstrap_frame(wire::MessageKind::hello, links_[index], 1, socket_collective_word, false);
-    auto header = detail::bootstrap_frame(wire::MessageKind::hello, links_[index], 1, shm_collective_word, false);
+    auto header = detail::bootstrap_frame(wire::MessageKind::hello, links_[index], 1, hello_word(), false);
     header.session_id = plan_.code();
     return header;
   }
@@ -865,8 +1004,17 @@ class BasicSocketCollective final {
       for (auto* segment : segments_)
         if (segment != nullptr) segment->wake_all();
     }
-    if constexpr (requires(Peer& p) { p.fd(); })
+    if (stream_mode()) {
+      release_waits();
+      monitor_changed_.notify_all();
+    }
+    if constexpr (requires(Peer& p) { p.fd(); }) {
       for (const auto& peer : data_) static_cast<void>(::shutdown(peer->fd(), SHUT_RDWR));
+      // Stream mode closes nothing before its monitor stopped: shutting the
+      // bootstrap links down lets the peers' watchdogs see the failure now.
+      if (stream_mode())
+        for (const auto& peer : peers_) static_cast<void>(::shutdown(peer->fd(), SHUT_RDWR));
+    }
   }
   void close_peers() noexcept {
     own_segment_.unlink();
@@ -887,6 +1035,441 @@ class BasicSocketCollective final {
         if (peer_closed(peers_[index]->fd())) return rank_name(index) + " closed its TP link (its process ended)";
     }
     return {};
+  }
+
+
+  // ---- Stream-ordered rounds (module S4) ---------------------------------------
+  // Round r uses ring slot r % stream_slots. A rank's stream publishes round r
+  // into its slot only after every co-located rank's stream consumed round
+  // r - stream_slots there (a GPU-side wait, never a host one), so the host
+  // may enqueue any number of rounds ahead and on any streams: every slot's
+  // words only grow, and a reader never sees a slot overwritten early.
+  [[nodiscard]] bool stream_mode() const noexcept { return shm_ && shm_->stream != nullptr; }
+  [[nodiscard]] static constexpr ShmLayout stream_layout() noexcept { return {stream_slots, stream_extra_bytes}; }
+  [[nodiscard]] StreamHeader* stream_header(std::uint32_t q) const noexcept {
+    return reinterpret_cast<StreamHeader*>(segments_[q]->extra());
+  }
+  // The device address of `host`, a location in rank q's segment.
+  template <class T>
+  [[nodiscard]] T* device(std::uint32_t q, T* host) const noexcept {
+    const auto delta = reinterpret_cast<const std::byte*>(host) - static_cast<const std::byte*>(segments_[q]->base());
+    return reinterpret_cast<T*>(static_cast<std::byte*>(device_base_[q]) + delta);
+  }
+  [[nodiscard]] static std::uint32_t load_word(const std::uint32_t& word) noexcept {
+    return std::atomic_ref<std::uint32_t>(const_cast<std::uint32_t&>(word)).load(std::memory_order_acquire);
+  }
+  [[nodiscard]] const std::uint32_t* abort_word(std::uint32_t q) const noexcept {
+    return reinterpret_cast<const std::uint32_t*>(&segments_[q]->header()->abort);
+  }
+  void map_segment(std::uint32_t q) {
+    void* mapped = nullptr;
+    detail::require(shm_->stream->map(segments_[q]->base(), segments_[q]->bytes(), &mapped) && mapped != nullptr,
+                    "TP stream collective: rank " + std::to_string(q) +
+                        "'s segment cannot be mapped into the device (host registration refused); "
+                        "MIRAGE_V41_COLLECTIVE=shm runs without it");
+    device_base_[q] = mapped;
+  }
+  [[nodiscard]] static StreamRecord record_of(std::uint32_t round, std::uint64_t sequence, const Shape& shape) noexcept {
+    StreamRecord record{};
+    record.round = round;
+    record.kind = static_cast<std::uint32_t>(shape.kind);
+    record.root = shape.root;
+    record.element = static_cast<std::uint32_t>(shape.element);
+    record.sequence = sequence;
+    record.count = shape.count;
+    record.offset = shape.offset;
+    record.n = shape.n;
+    return record;
+  }
+  void add_wait(StreamWaits& waits, std::uint32_t q, std::uint32_t* word, std::uint32_t value) const noexcept {
+    waits.word[waits.count] = device(q, word);
+    waits.value[waits.count++] = value;
+  }
+
+  bool stream_call(Kind kind, const std::byte* in, std::byte* out, std::size_t count, std::size_t element,
+                   std::uint32_t root, void* stream) {
+    if (shm_->stream->capturing(stream)) return false;
+    const auto sequence = next_sequence();
+    const std::size_t step = stream_chunk_bytes / element;
+    for (std::size_t offset = 0; offset < count; offset += step)
+      if (!stream_round(sequence, Shape{kind, count, offset, std::min(step, count - offset), root, element}, in, out,
+                        stream))
+        return false;
+    return true;
+  }
+
+  bool stream_round(std::uint64_t sequence, const Shape& shape, const std::byte* in, std::byte* out, void* stream) {
+    const auto round = ++round_;
+    const std::uint32_t s = round % stream_slots;
+    const auto part = static_cast<std::size_t>(shape.n * shape.element);
+    const auto first = plan_.first(rank_), last = plan_.last(rank_);
+    const auto* device_seam = shm_->stream;
+    auto* own = stream_header(rank_);
+    StreamWaits waits{};
+    for (auto q = first; q <= last; ++q) waits.abort[waits.aborts++] = device(q, abort_word(q));
+    // 1. The slot is free: every co-located rank consumed its previous round.
+    if (++rounds_total_ > stream_slots) {
+      for (auto q = first; q <= last; ++q) add_wait(waits, q, &stream_header(q)->consumed[s], round - stream_slots);
+      if (!device_seam->wait(stream, waits)) return false;
+    }
+    // 2. Publish this rank's part and the round's record; 3. signal.
+    const bool contributes = shape.kind != Kind::broadcast || rank_ == shape.root;
+    StreamPublish publish{};
+    publish.slot = device(rank_, own_segment_.table(s) + rank_ * part);
+    publish.input = contributes ? in + shape.offset * shape.element : nullptr;
+    publish.bytes = contributes ? part : 0;
+    publish.record = device(rank_, &own->record[s]);
+    publish.value = record_of(round, sequence, shape);
+    if (!device_seam->publish(stream, publish) || !device_seam->write(stream, device(rank_, &own->arrived[s]), round))
+      return false;
+    // 4. Every co-located part arrived; across hosts, the leader's proxy
+    // published the other hosts' parts.
+    waits.count = 0;
+    for (auto q = first; q <= last; ++q)
+      if (q != rank_) add_wait(waits, q, &stream_header(q)->arrived[s], round);
+    if (!plan_.single_host()) add_wait(waits, first, &stream_header(first)->remote[s], round);
+    if (waits.count != 0 && !device_seam->wait(stream, waits)) return false;
+    // 5. Consume (checked: abort words and every part's record); 6. release.
+    StreamConsume consume{};
+    consume.world = world_;
+    for (std::uint32_t q = 0; q < world_; ++q) {
+      const bool local = plan_.same_host(q, rank_);
+      const auto holder = local ? q : first;
+      consume.part[q] = device(holder, segments_[holder]->table(s) + q * part);
+      consume.record[q] = local ? device(q, &stream_header(q)->record[s]) : device(first, &stream_header(first)->remote_record[s]);
+    }
+    consume.aborts = waits.aborts;
+    for (std::uint32_t a = 0; a < waits.aborts; ++a) consume.abort[a] = waits.abort[a];
+    consume.expect = publish.value;
+    consume.output = out + shape.offset * shape.element;
+    consume.gather_count = shape.kind == Kind::gather_fp32 ? shape.count : 0;
+    consume.stats = device(rank_, &own->stats_rounds);
+    consume.own = device(rank_, &own->record[s]);
+    if (!device_seam->consume(stream, consume) || !device_seam->write(stream, device(rank_, &own->consumed[s]), round))
+      return false;
+    slot_round_[s].store(round, std::memory_order_release);
+    std::atomic_ref<std::uint32_t>(own->issued).store(round, std::memory_order_release);
+    issued_.store(round, std::memory_order_release);
+    if (proxy_) {
+      { const std::lock_guard lock(monitor_mutex_); }  // no lost wake-up between its check and its wait
+      monitor_changed_.notify_all();
+    }
+    // Every co-located peer mapped this segment once it enqueued a round (it
+    // opens its host's segments in connect()): the name can go.
+    if (own_segment_.linked()) {
+      bool started = true;
+      for (auto q = first; q <= last && started; ++q)
+        started = q == rank_ || load_word(stream_header(q)->issued) != 0;
+      if (started) own_segment_.unlink();
+    }
+    return true;
+  }
+
+  // Rounds this rank enqueued that its stream has not consumed yet (or, on a
+  // proxy, not proxied yet).
+  [[nodiscard]] bool stream_pending() const noexcept {
+    for (std::uint32_t s = 0; s < stream_slots; ++s)
+      if (!stream_reached(load_word(stream_header(rank_)->consumed[s]), slot_round_[s].load(std::memory_order_acquire)))
+        return true;
+    return proxy_ && proxied_.load(std::memory_order_acquire) != issued_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] std::uint64_t progress_signature() const noexcept {
+    std::uint64_t signature = proxied_.load(std::memory_order_acquire);
+    for (std::uint32_t s = 0; s < stream_slots; ++s) signature = signature * 31 + load_word(stream_header(rank_)->consumed[s]);
+    return signature;
+  }
+
+  // Liveness of what this rank's rounds depend on; "" while healthy. A
+  // co-located peer that DIED (its robust mutex: EOWNERDEAD) fails the group;
+  // one that closed normally only if it never enqueued a round this rank did.
+  [[nodiscard]] std::string stream_health() {
+    if (cancelled_.load(std::memory_order_acquire)) return "TP stream collective cancelled";
+    const auto first = plan_.first(rank_), last = plan_.last(rank_);
+    for (auto q = first; q <= last; ++q)
+      if (const auto word = std::atomic_ref<const std::uint32_t>(*abort_word(q)).load(std::memory_order_acquire);
+          word != 0)
+        return "TP stream collective: rank " + std::to_string(q) +
+               (word == 2 ? " ended (its process exited)" : " failed its call");
+    for (auto q = first; q <= last; ++q) {
+      if (q == rank_) continue;
+      auto* h = segments_[q]->header();
+      const int status = pthread_mutex_trylock(&h->alive);
+      if (status == EBUSY) continue;
+      if (status == 0) {
+        static_cast<void>(pthread_mutex_unlock(&h->alive));
+        if (stream_reached(load_word(stream_header(q)->issued), issued_.load(std::memory_order_acquire))) continue;
+        return "TP stream collective: rank " + std::to_string(q) + " closed before its last round";
+      }
+      // EOWNERDEAD (or ENOTRECOVERABLE once a peer saw it): the process died.
+      if (status == EOWNERDEAD) {
+        static_cast<void>(::shm_unlink(segments_[q]->name().c_str()));
+        static_cast<void>(pthread_mutex_unlock(&h->alive));
+      }
+      h->abort.store(2, std::memory_order_release);
+      return "TP stream collective: rank " + std::to_string(q) + " ended (its process exited)";
+    }
+    return link_failure();
+  }
+
+  // Releases every wait of every co-located stream (after the abort word is
+  // set): every word of every co-located segment jumps ahead of the newest
+  // round any of them enqueued. A released consume traps on the abort word.
+  void release_waits() noexcept {
+    const auto first = plan_.first(rank_), last = plan_.last(rank_);
+    own_segment_.header()->abort.store(1, std::memory_order_release);
+    std::uint32_t newest = load_word(stream_header(rank_)->issued);
+    for (auto q = first; q <= last; ++q)
+      if (segments_[q] != nullptr) {
+        const auto issued = load_word(stream_header(q)->issued);
+        if (static_cast<std::int32_t>(issued - newest) > 0) newest = issued;
+      }
+    const std::uint32_t value = newest + stream_release_lead;
+    for (auto q = first; q <= last; ++q) {
+      if (segments_[q] == nullptr) continue;
+      auto* h = stream_header(q);
+      for (std::uint32_t s = 0; s < stream_slots; ++s) {
+        std::atomic_ref<std::uint32_t>(h->arrived[s]).store(value, std::memory_order_release);
+        std::atomic_ref<std::uint32_t>(h->consumed[s]).store(value, std::memory_order_release);
+        std::atomic_ref<std::uint32_t>(h->remote[s]).store(value, std::memory_order_release);
+      }
+    }
+  }
+
+  void start_monitor() {
+    proxy_ = !plan_.single_host() && plan_.leader(rank_);
+    if (stats_.every != 0) {
+      stats_.device = stream_header(rank_);
+      stats_.hop_ns = &hop_ns_;
+      stats_.hop_rounds = &hop_rounds_;
+    }
+    monitor_ = std::thread([this] { monitor_loop(); });
+  }
+  void stop_monitor() noexcept {
+    {
+      const std::lock_guard lock(monitor_mutex_);
+      monitor_stop_ = true;
+    }
+    monitor_changed_.notify_all();
+    if (monitor_.joinable() && monitor_.get_id() != std::this_thread::get_id()) monitor_.join();
+  }
+  void monitor_fail(const std::string& why) noexcept {
+    std::function<void(const std::string&)> failed;
+    try {
+      const std::lock_guard lock(monitor_mutex_);
+      if (monitor_why_.empty()) monitor_why_ = why;
+      failed = monitor_failed_;
+    } catch (...) {
+    }
+    cancel();
+    if (failed) failed(why);
+  }
+  // The monitor: proxy rounds (a leader of several hosts), liveness, stalls;
+  // after a failure it keeps the waits released (a co-located stream's late
+  // word write must not block another stream again) until destruction.
+  void monitor_loop() noexcept {
+    auto progress_at = std::chrono::steady_clock::now();
+    auto signature = progress_signature();
+    for (;;) {
+      try {
+        if (!aborted_.load(std::memory_order_acquire)) {
+          while (proxy_ && proxied_.load() != issued_.load(std::memory_order_acquire)) {
+            proxy_round(proxied_.load() + 1);
+            proxied_.store(proxied_.load() + 1, std::memory_order_release);
+          }
+          if (const auto why = stream_health(); !why.empty()) throw std::runtime_error(why);
+          const auto now = std::chrono::steady_clock::now();
+          if (const auto current = progress_signature(); current != signature || !stream_pending()) {
+            signature = current;
+            progress_at = now;
+          } else if (now - progress_at > stall_) {
+            throw std::runtime_error("TP stream collective: rank " + std::to_string(rank_) +
+                                     "'s enqueued rounds made no progress for " +
+                                     std::to_string(stall_.count()) + " ms (a peer never arrived)");
+          }
+        } else {
+          release_waits();
+        }
+      } catch (const std::exception& error) {
+        monitor_fail(error.what());
+      } catch (...) {
+        monitor_fail("TP stream collective monitor failed");
+      }
+      std::unique_lock lock(monitor_mutex_);
+      if (monitor_stop_) return;
+      monitor_changed_.wait_for(lock, stream_monitor_slice, [this] {
+        return monitor_stop_ ||
+               (proxy_ && !aborted_.load() && proxied_.load() != issued_.load(std::memory_order_acquire));
+      });
+      if (monitor_stop_) return;
+    }
+  }
+
+  // Until `ready()`: spins (stream_proxy_spin), then naps; every millisecond
+  // the health and stall checks run. Throws on a failure.
+  template <class Ready>
+  void spin_until(Ready ready, const std::string& what) {
+    const auto start = std::chrono::steady_clock::now();
+    auto check_at = start;
+    for (std::uint32_t spins = 0; !ready(); ++spins) {
+      if ((spins & 255U) != 255U) {
+        shm_detail::cpu_relax();
+        continue;
+      }
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= check_at) {
+        if (const auto why = stream_health(); !why.empty()) throw std::runtime_error(why);
+        if (now - start > stall_)
+          throw std::runtime_error("TP stream collective: timed out waiting for " + what);
+        check_at = now + std::chrono::milliseconds(1);
+      }
+      if (now - start > stream_proxy_spin) std::this_thread::sleep_for(std::chrono::microseconds(20));
+    }
+    detail::require(!cancelled_.load(std::memory_order_acquire), "TP stream collective cancelled");
+  }
+
+  // A host leader's proxy round: its host's parts (in the owners' segments,
+  // published by their streams) to rank 0 and the other hosts' parts back
+  // into this leader's slot, then remote[s] = round for the host's streams.
+  void proxy_round(std::uint32_t round) {
+    const std::uint32_t s = round % stream_slots;
+    const auto first = plan_.first(rank_), last = plan_.last(rank_);
+    for (auto q = first; q <= last; ++q) {
+      const auto* word = &stream_header(q)->arrived[s];
+      spin_until([&] { return stream_reached(load_word(*word), round); },
+                 "rank " + std::to_string(q) + "'s round " + std::to_string(round));
+    }
+    const auto start = std::chrono::steady_clock::now();
+    const auto* mine = &stream_header(rank_)->record[s];
+    StreamRecord expect{};
+    expect.round = stream_load(&mine->round);
+    expect.kind = stream_load(&mine->kind);
+    expect.root = stream_load(&mine->root);
+    expect.element = stream_load(&mine->element);
+    expect.sequence = stream_load(&mine->sequence);
+    expect.count = stream_load(&mine->count);
+    expect.offset = stream_load(&mine->offset);
+    expect.n = stream_load(&mine->n);
+    detail::require(expect.round == round && expect.kind >= 1 && expect.kind <= 4 &&
+                        (expect.element == 1 || expect.element == 2 || expect.element == 4) &&
+                        expect.n * expect.element <= stream_chunk_bytes && expect.root < world_,
+                    "TP stream collective: this rank's round record differs");
+    for (auto q = first; q <= last; ++q)
+      detail::require(q == rank_ || stream_record_matches(&stream_header(q)->record[s], expect),
+                      "TP stream collective call of rank " + std::to_string(q) +
+                          " differs (kind, count, root or call order)");
+    const Shape shape{static_cast<Kind>(expect.kind), expect.count, expect.offset, expect.n, expect.root,
+                      expect.element};
+    const auto part = static_cast<std::size_t>(expect.n * expect.element);
+    // The leader slot's remote parts are free once the host consumed round -
+    // slots. Implied by the arrivals above (each stream published only after
+    // its own reuse wait on every co-located consumed word); kept as a check.
+    if (++proxied_total_ > stream_slots)
+      for (auto q = first; q <= last; ++q) {
+        const auto* word = &stream_header(q)->consumed[s];
+        spin_until([&] { return stream_reached(load_word(*word), round - stream_slots); },
+                   "rank " + std::to_string(q) + "'s slot " + std::to_string(s));
+      }
+    if (rank_ == 0)
+      proxy_hub(s, expect.sequence, shape, part);
+    else
+      proxy_leader(s, expect.sequence, shape, part);
+    auto* own = stream_header(rank_);
+    own->remote_record[s] = expect;
+    std::atomic_thread_fence(std::memory_order_release);
+    std::atomic_ref<std::uint32_t>(own->remote[s]).store(round, std::memory_order_release);
+    hop_ns_.fetch_add(CallStats::since(start), std::memory_order_relaxed);
+    hop_rounds_.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  // Rank 0: every other host's leader sends its host's parts (a broadcast:
+  // the root's bytes if the root runs there) and gets back what its host
+  // lacks (the parts of every other host in rank order), as in shm mode.
+  void proxy_hub(std::uint32_t s, std::uint64_t sequence, const Shape& shape, std::size_t part) {
+    const bool broadcast = shape.kind == Kind::broadcast;
+    const auto deadline = data_deadline();
+    auto* table = proxy_table_.data();
+    const auto here = plan_.last(0);
+    for (std::uint32_t q = 0; q <= here; ++q)
+      if (!broadcast || q == shape.root) std::memcpy(table + q * part, segments_[q]->table(s) + q * part, part);
+    for (auto leader = here + 1; leader < world_; leader = plan_.last(leader) + 1) {
+      const std::size_t index = leader - 1;
+      const bool root_here = broadcast && plan_.same_host(leader, shape.root);
+      const auto into = broadcast ? std::span(table + shape.root * part, root_here ? part : 0)
+                                  : std::span(table + leader * part, plan_.size(leader) * part);
+      const auto received =
+          detail::receive_frame(*data_[index], data_links_[index], into, data_limits(), deadline, cancelled_);
+      detail::require(received.header == frame(wire::MessageKind::execute, index, sequence, shape) &&
+                          received.payload_bytes == into.size(),
+                      "TP stream collective call of " + rank_name(index) +
+                          "'s host differs (kind, count, root or call order)");
+    }
+    for (auto leader = here + 1; leader < world_; leader = plan_.last(leader) + 1) {
+      const std::size_t index = leader - 1;
+      const auto end = plan_.last(leader);
+      std::span<const std::byte> result;
+      if (broadcast) {
+        result = {table + shape.root * part, plan_.same_host(leader, shape.root) ? 0 : part};
+      } else {
+        auto* send = proxy_send_.data();
+        std::memcpy(send, table, leader * part);
+        std::memcpy(send + leader * part, table + (end + 1) * part, (world_ - end - 1) * part);
+        result = {send, (world_ - plan_.size(leader)) * part};
+      }
+      detail::send_frame(*data_[index], data_links_[index], frame(wire::MessageKind::result, index, sequence, shape),
+                         result, data_limits(), deadline, cancelled_);
+    }
+    auto* slot = own_segment_.table(s);
+    for (auto q = here + 1; q < world_; ++q)
+      if (!broadcast || q == shape.root) std::memcpy(slot + q * part, table + q * part, part);
+  }
+
+  // Another host's leader: its host's parts to rank 0, the other hosts'
+  // parts back into this leader's slot.
+  void proxy_leader(std::uint32_t s, std::uint64_t sequence, const Shape& shape, std::size_t part) {
+    const bool broadcast = shape.kind == Kind::broadcast;
+    const auto deadline = data_deadline();
+    const auto first = plan_.first(rank_), last = plan_.last(rank_);
+    const bool root_here = broadcast && plan_.same_host(rank_, shape.root);
+    auto* send = proxy_send_.data();
+    std::size_t sent = 0;
+    if (broadcast) {
+      if (root_here) std::memcpy(send, segments_[shape.root]->table(s) + shape.root * part, sent = part);
+    } else {
+      for (auto q = first; q <= last; ++q) std::memcpy(send + (q - first) * part, segments_[q]->table(s) + q * part, part);
+      sent = plan_.size(rank_) * part;
+    }
+    detail::send_frame(*data_[0], data_links_[0], frame(wire::MessageKind::execute, 0, sequence, shape),
+                       std::span<const std::byte>(send, sent), data_limits(), deadline, cancelled_);
+    auto* in = proxy_table_.data();
+    const auto into = std::span(in, broadcast ? (root_here ? 0 : part) : (world_ - plan_.size(rank_)) * part);
+    const auto received = detail::receive_frame(*data_[0], data_links_[0], into, data_limits(), deadline, cancelled_);
+    detail::require(received.header == frame(wire::MessageKind::result, 0, sequence, shape) &&
+                        received.payload_bytes == into.size(),
+                    "TP stream collective result of rank 0 differs");
+    auto* slot = own_segment_.table(s);
+    if (broadcast) {
+      if (!root_here) std::memcpy(slot + shape.root * part, in, part);
+      return;
+    }
+    for (std::uint32_t q = 0; q < first; ++q) std::memcpy(slot + q * part, in + q * part, part);
+    for (auto q = last + 1; q < world_; ++q) std::memcpy(slot + q * part, in + (q - plan_.size(rank_)) * part, part);
+  }
+
+  // finish(): every enqueued round consumed and proxied (or a failure).
+  void drain_stream() {
+    const auto start = std::chrono::steady_clock::now();
+    auto signature = progress_signature();
+    auto progress_at = start;
+    while (stream_pending()) {
+      detail::require(!aborted_.load(), "TP stream collective failed: " + stream_failure());
+      const auto now = std::chrono::steady_clock::now();
+      if (const auto current = progress_signature(); current != signature) {
+        signature = current;
+        progress_at = now;
+      }
+      detail::require(now - progress_at <= stall_, "TP stream collective: the last rounds made no progress");
+      std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
   }
 
   struct ReleaseStaging final {
@@ -923,6 +1506,23 @@ class BasicSocketCollective final {
   std::uint32_t round_{};
   // The current round's parts (exchange()).
   std::array<const std::byte*, 8> view_{};
+  // Stream mode (S4): device addresses of the mapped segments, the newest
+  // round of each slot, this rank's newest enqueued round, the proxy's
+  // progress and buffers, the monitor and its hop statistics.
+  std::array<void*, 8> device_base_{};
+  std::array<std::atomic<std::uint32_t>, stream_slots> slot_round_{};
+  std::uint64_t rounds_total_{}, proxied_total_{};
+  std::atomic<std::uint32_t> issued_{}, proxied_{};
+  bool proxy_{};
+  std::chrono::milliseconds stall_{0};
+  std::vector<std::byte> proxy_table_, proxy_send_;
+  std::atomic<std::uint64_t> hop_ns_{}, hop_rounds_{};
+  mutable std::mutex monitor_mutex_;
+  std::condition_variable monitor_changed_;
+  bool monitor_stop_{};
+  std::function<void(const std::string&)> monitor_failed_;
+  std::string monitor_why_;
+  std::thread monitor_;
   std::mutex call_mutex_;
   std::uint64_t sequence_{1000};
   std::atomic<std::uint64_t> calls_{};
