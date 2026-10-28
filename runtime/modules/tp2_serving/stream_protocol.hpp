@@ -40,9 +40,12 @@ namespace mirage::tp2_serving {
 // Ring depth and per-rank bytes of one slot: a call of more bytes per rank
 // runs as several rounds (the fold is elementwise, so the chunking never
 // changes a bit). 16 x 4 x 1 MiB = 64 MiB per segment, S2's segment size.
+// The header page plus the extra region are 64 KiB, so the segment (and every
+// slot table) stays page-aligned on a 64 KiB-page kernel too: the device
+// registration of the whole segment must not be refused for its size.
 inline constexpr std::uint32_t stream_slots = 16;
 inline constexpr std::size_t stream_chunk_bytes = std::size_t{1} << 20;
-inline constexpr std::uint32_t stream_extra_bytes = 4096;
+inline constexpr std::uint32_t stream_extra_bytes = 61440;
 inline constexpr std::uint32_t stream_max_world = 8;
 // A release value is this far ahead of the newest round anyone issued (the
 // waits compare cyclically: (int32)(word - round) >= 0).

@@ -198,8 +198,8 @@ void probe() {
     constexpr std::size_t bytes = std::size_t{64} << 20;
     auto* base = static_cast<std::uint32_t*>(shared_mapping(bytes));
     const auto registered = cuMemHostRegister(base, bytes, CU_MEMHOSTREGISTER_PORTABLE | CU_MEMHOSTREGISTER_DEVICEMAP);
-    std::printf("  cuMemHostRegister(PORTABLE|DEVICEMAP) of a 64 MiB /dev/shm MAP_SHARED mapping: %d\n",
-                static_cast<int>(registered));
+    std::printf("  cuMemHostRegister(PORTABLE|DEVICEMAP) of a 64 MiB /dev/shm MAP_SHARED mapping: %d (page size %ld)\n",
+                static_cast<int>(registered), ::sysconf(_SC_PAGESIZE));
     if (registered != CUDA_SUCCESS) throw std::runtime_error("the stream mode cannot run: registration refused");
     CUdeviceptr mapped{};
     cu(cuMemHostGetDevicePointer(&mapped, base, 0), "cuMemHostGetDevicePointer");

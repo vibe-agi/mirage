@@ -48,7 +48,7 @@ if("CUDA" IN_LIST mirage_tp2_languages)
     target_link_libraries(mirage_tp2_stream_collective_gpu_test PRIVATE
       mirage_tp2_serving mirage_tp2_r4_cuda mirage_tp2_stream_cuda CUDA::cudart CUDA::cuda_driver)
     target_compile_options(mirage_tp2_stream_collective_gpu_test PRIVATE
-      $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Werror -UNDEBUG>
+      $<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Werror;-UNDEBUG>
       $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>)
   endif()
 endif()
