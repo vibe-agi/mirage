@@ -108,3 +108,12 @@ build machine in windows, gates, and decides. Results and decisions are appended
   pass; compile-checked offline. Expected: 16.8K 6.3 s → ≈ 4.8–5.2 s, 50K 20.3 s → ≈ 15.5–17 s. Window plan in the
   report (probe gate bulk ≥ 1.5× NCCL at 10–40 MB first; A/B arms I / J bulk / K +N=2 / L +N=4 on the real replays
   btool-17 / btool-19 / edit-00 plus the probe; decide J first).
+- **P1b (offline, 2026-10-27; docs/plans/2026-10-27-p1b-attention-bench.md).** Prefill attention bench
+  `mirage_deepseek_v41_prefill_attention_test --bench-attention` (one TP4 rank, one layer, realistic Indexer
+  selections: uniform / local / drift / recorded, emulated lists gather, per-stage times + launch census + FLOP/byte
+  floors, digest) and an opt-in serve dump of the Indexer's lists / candidates (`MIRAGE_V41_INDEXER_DUMP`, off by
+  default). The 10-26 `--bench-prefill` under-measures the sparse gather (no-op gather → 3/4 of the rows read no KV).
+  Model: at 50K the ratio-1 KV (53 MB) is 2× L2, so spread lists make `sparse_rows` a DRAM gather in layers 20–39
+  (the likely real-text ×2.5); eligible fixes: KV prefetch / split-phase loads in `sparse_rows`, multi-tile CTAs in
+  the candidate scorer, re-tiled dense scorer with fused selection, WO-A FP32-chain tiling. Needs a window (build,
+  matrix, ncu; recorded mode needs an approved serve restart with the dump).

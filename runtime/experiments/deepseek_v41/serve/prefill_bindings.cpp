@@ -40,6 +40,7 @@ static_assert(mirage::experiments::deepseek_v41::serve::SpanHeadLayout::max_rows
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <memory>
@@ -728,6 +729,112 @@ class Views final {
   std::map<std::string, model::BufferView> states_;
 };
 
+// ---- opt-in Indexer selection dump (P1b attention bench; every rank) ----------
+// Off unless MIRAGE_V41_INDEXER_DUMP=DIR (an existing directory). Then, after
+// each prefill attention call (spans of > max_span_rows rows, never a verify
+// span) at a dumped index source (MIRAGE_V41_INDEXER_DUMP_LAYERS, default
+// "20,24"; any of 2,8,14,20,24,28,32,36), this rank synchronizes its stream and
+// writes DIR/indexer_r{rank}_l{layer}_p{position}_n{rows}.bin:
+//   header (little-endian): char[8] "MV41IDX1", u32 world, rank, layer, rows,
+//          u64 position (of the first full row), u32 owner_block, has_candidates
+//   int32 lists[rows][512]        every full row's top-512 (after the gather:
+//                                 identical on every rank), -1 padded
+//   int32 candidates[rows][2048]  layer 20 only; valid for the rows this rank
+//                                 owns (owner(p) = (p / owner_block) % world),
+//                                 other rows hold whatever the buffer held
+// position/rows cover the span's full rows only (CED project/window rows are
+// skipped). A later request at the same position overwrites the file (move DIR
+// between requests). MIRAGE_V41_INDEXER_DUMP_MAX_MB (default 4096) caps the
+// bytes per process; past it the dump stops with one stderr line. Measurement
+// only: the arithmetic and every output byte are unchanged (a stream
+// synchronize and device-to-host copies of buffers the call already wrote).
+class IndexerDump final {
+ public:
+  static std::unique_ptr<IndexerDump> from_env(std::uint32_t rank, std::uint32_t world) {
+    const char* dir = std::getenv("MIRAGE_V41_INDEXER_DUMP");
+    if (dir == nullptr || *dir == '\0') return nullptr;
+    check(std::filesystem::is_directory(dir), "MIRAGE_V41_INDEXER_DUMP must name an existing directory");
+    auto dump = std::unique_ptr<IndexerDump>(new IndexerDump(dir, rank, world));
+    const char* layers = std::getenv("MIRAGE_V41_INDEXER_DUMP_LAYERS");
+    const std::string_view list = layers != nullptr && *layers != '\0' ? layers : "20,24";
+    for (std::size_t at = 0; at <= list.size();) {
+      const std::size_t end = std::min(list.find(',', at), list.size());
+      std::uint32_t layer = 0;
+      const auto [stop, error] = std::from_chars(list.data() + at, list.data() + end, layer);
+      check(error == std::errc{} && stop == list.data() + end && layer < layer_count && index_source(layer),
+            "MIRAGE_V41_INDEXER_DUMP_LAYERS must list index sources (2,8,14,20,24,28,32,36)");
+      dump->layers_[layer] = true;
+      at = end + 1;
+    }
+    if (const char* text = std::getenv("MIRAGE_V41_INDEXER_DUMP_MAX_MB"); text != nullptr && *text != '\0') {
+      const std::string_view value(text);
+      std::uint64_t mb = 0;
+      const auto [stop, error] = std::from_chars(value.data(), value.data() + value.size(), mb);
+      check(error == std::errc{} && stop == value.data() + value.size() && mb > 0 && mb <= (1ULL << 20),
+            "MIRAGE_V41_INDEXER_DUMP_MAX_MB must be a positive integer");
+      dump->cap_bytes_ = mb << 20;
+    }
+    // The prefill Indexer's owner rule (prefill_indexer_v41.cu owner_block).
+    dump->owner_block_ = world == 4 ? 1024U : 2048U;
+    if (const char* text = std::getenv("MIRAGE_V41_PREFILL_INDEXER_BLOCK"); world == 4 && text && *text)
+      dump->owner_block_ = static_cast<std::uint32_t>(std::atoi(text));
+    std::cerr << "V4.1 Indexer dump: " << dir << " rank=" << rank << " layers=" << list
+              << " cap_mb=" << (dump->cap_bytes_ >> 20) << std::endl;
+    return dump;
+  }
+  [[nodiscard]] bool wants(std::uint32_t layer) const noexcept { return layer < layer_count && layers_[layer]; }
+  // After the call on `stream` (args: the call's arguments).
+  void write(CUstream stream, const MirageV41PrefillAttentionV1& args) {
+    const int full = args.rows - args.window_end;
+    if (stopped_ || full <= 0 || args.lists == nullptr) return;
+    const bool with_candidates = args.layer == 20 && args.candidates != nullptr;
+    const std::size_t rows = static_cast<std::size_t>(full);
+    const std::size_t bytes = rows * 512 * 4 + (with_candidates ? rows * 2048 * 4 : 0);
+    if (written_ + bytes > cap_bytes_) {
+      std::cerr << "V4.1 Indexer dump: cap reached after " << written_ << " bytes; stopped" << std::endl;
+      stopped_ = true;
+      return;
+    }
+    cu(cuStreamSynchronize(stream), "Indexer dump synchronization failed");
+    host_.resize(bytes / 4);
+    const std::size_t w = static_cast<std::size_t>(args.window_end);
+    cu(cuMemcpyDtoH(host_.data(), reinterpret_cast<CUdeviceptr>(args.lists + w * 512), rows * 512 * 4),
+       "Indexer dump lists copy failed");
+    if (with_candidates)
+      cu(cuMemcpyDtoH(host_.data() + rows * 512, reinterpret_cast<CUdeviceptr>(args.candidates + w * 2048),
+                      rows * 2048 * 4),
+         "Indexer dump candidates copy failed");
+    const std::uint64_t position = static_cast<std::uint64_t>(args.position) + w;
+    const std::string name = "indexer_r" + std::to_string(rank_) + "_l" + std::to_string(args.layer) + "_p" +
+                             std::to_string(position) + "_n" + std::to_string(rows) + ".bin";
+    std::ofstream out(dir_ / name, std::ios::binary | std::ios::trunc);
+    const std::uint32_t head[4] = {world_, rank_, static_cast<std::uint32_t>(args.layer),
+                                   static_cast<std::uint32_t>(rows)};
+    const std::uint32_t tail[2] = {owner_block_, with_candidates ? 1U : 0U};
+    out.write("MV41IDX1", 8);
+    out.write(reinterpret_cast<const char*>(head), sizeof(head));
+    out.write(reinterpret_cast<const char*>(&position), sizeof(position));
+    out.write(reinterpret_cast<const char*>(tail), sizeof(tail));
+    out.write(reinterpret_cast<const char*>(host_.data()), static_cast<std::streamsize>(bytes));
+    if (!out) {
+      std::cerr << "V4.1 Indexer dump: write of " << name << " failed; stopped" << std::endl;
+      stopped_ = true;
+      return;
+    }
+    written_ += bytes;
+  }
+
+ private:
+  IndexerDump(std::filesystem::path dir, std::uint32_t rank, std::uint32_t world)
+      : dir_(std::move(dir)), rank_(rank), world_(world) {}
+  std::filesystem::path dir_;
+  std::uint32_t rank_, world_, owner_block_{};
+  std::array<bool, layer_count> layers_{};
+  std::uint64_t cap_bytes_{4096ULL << 20}, written_{};
+  bool stopped_{};
+  std::vector<std::int32_t> host_;
+};
+
 // ---- the ModelPort of one rank -------------------------------------------------
 class V41Model final : public JointModelPort {
  public:
@@ -769,7 +876,8 @@ class V41Model final : public JointModelPort {
         wo_gather_rows_(inputs.collectives.max_words == 0
                             ? 0
                             : static_cast<int>(std::max<std::size_t>(
-                                  32, inputs.collectives.max_words * 4 / (hidden * 2) / 32 * 32))) {
+                                  32, inputs.collectives.max_words * 4 / (hidden * 2) / 32 * 32))),
+        indexer_dump_(IndexerDump::from_env(inputs.rank, config.world)) {
     check(config_.layers == layer_count && config_.super_chunk_rows <= MIRAGE_V41_PREFILL_MAX_ROWS &&
               config_.sub_chunk_rows <= config_.super_chunk_rows && world_ >= 1 && vocab % world_ == 0 &&
               rank_ < world_,
@@ -1366,10 +1474,17 @@ class V41Model final : public JointModelPort {
     if (args.defer == nullptr) join_deferred();
     else if (order_) order_->enable();  // the tail's gather is issued inside this call
     launch_attention(args);
+<<<<<<< HEAD
     if (args.defer != nullptr) {
       defer_pending_ = true;
       ++deferred_tails_;
     }
+=======
+    // P1b: opt-in Indexer selection dump (MIRAGE_V41_INDEXER_DUMP; prefill spans only).
+    if (indexer_dump_ != nullptr && !journaling_ && span.end - span.begin > max_span_rows &&
+        indexer_dump_->wants(layer))
+      indexer_dump_->write(stream_, args);
+>>>>>>> opt/p1b-attention-bench
     span_timing_.mark(SpanTiming::attention);
   }
 
@@ -2017,6 +2132,7 @@ class V41Model final : public JointModelPort {
   PrefillConfig config_;
   ChunkLayout layout_;
   int wo_gather_rows_{};
+<<<<<<< HEAD
   // P1a deferred tails (PrefillConfig::deferred_tail): the tail stream, its
   // events and buffer (ChunkLayout::defer), whether a tail is in flight, the
   // collectives' cross-stream order (shared with ffn_collective_ and the
@@ -2027,6 +2143,9 @@ class V41Model final : public JointModelPort {
   bool defer_pending_{};
   std::uint64_t deferred_tails_{};
   std::shared_ptr<CollectiveOrder> order_;
+=======
+  std::unique_ptr<IndexerDump> indexer_dump_;  // P1b (MIRAGE_V41_INDEXER_DUMP; null: off)
+>>>>>>> opt/p1b-attention-bench
   RowInterval chunk_{};
   CUdeviceptr workspace_{}, tokens_device_{};
   std::int64_t* pinned_tokens_{};
