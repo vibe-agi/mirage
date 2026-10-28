@@ -1,0 +1,52 @@
+# Optimization round (2026-10-27): every stage, measured first
+
+Mandate (user, 2026-10-27): drive the optimization of each stage; outline the to-dos, then oversee execution.
+Constraints that hold throughout: output bits never change (every change gated byte-identical against the
+references: private 44 replays + harness on the patched production weights, public suite for official weights);
+production is the patched 4-Spark service the user now uses daily, so GPU windows are announced, short and end with
+a verified restore; profiling only on bench containers or announced windows; one change per keep/discard decision.
+
+- **Prefill exactness.** KV and states written during prefill feed every later token, so a prefill change must keep each
+  element's arithmetic order. Eligible: overlap, scheduling, transport (RDMA for prefill-size gathers), launch
+  shape, kernels that keep the reduction order. A GEMM re-tiling is eligible only if it keeps the accumulation order
+  (the twins/G2 gates reject the rest). Prefill changes always get the **full** private gate (44 replays + 16K/50K
+  context + concurrency), never the reduced one.
+- **Profiling boundary.** In-serve trace switches (STEP_TIMING, PREFILL_COLLECTIVE_TRACE, span/window traces) on any
+  deployment; ncu/nsys only on bench containers (user approval 2026-10-26), not on rank containers.
+- **Windows.** The user uses the 4-Spark service daily: GPU windows only in an agreed slot, always ending with a
+  verified restore. Offline analysis and agents need no window.
+- **Keep thresholds.** Decode ≥ 1 % (same-binary A/B), TTFT ≥ 3 % at 20K and 50K cold, paged sizes ≥ 5 %.
+- **Round end.** When M0 is done and every to-do has a keep/discard (or is deferred with its reason), or after
+  three consecutive discards per stage; a closing report then states what is left and why.
+
+## Where we stand
+
+| Stage | Today | Bound | Notes |
+| --- | --- | --- | --- |
+| 4-Spark decode | 65.6 / code 76 tok/s (official), 67 (patched) | DRAM wall on verify spans | kernel/collective levers 1–2 % each; acceptance is the big lever |
+| 4-Spark cold prefill | ~2,200 tok/s (19K: 8.5 s; 50K: 23.4 s) | unknown (≈ 10–15 TFLOPS/GPU: far from compute) | last push 10-26 (P1/P2); never profiled since |
+| Agentic turn TTFT | prefix reuse; incremental prefill of new tool output | mixed prefill + decode scheduling | not measured as a distribution |
+| 2-Spark decode | 5.6 tok/s | NVMe misses, TCP collective, no lookahead | old lossy NVFP4 TP2 did ~22 |
+| 1-Spark decode | 2.75 tok/s | NVMe misses (9 % pool) | |
+| 1/2-Spark prefill | one-layer stream ring | NVMe, no overlap | ~13 s of reads per 40-layer chunk (A4 estimate) |
+| 8-Spark | functional only | no hardware | speculation refused on stages |
+
+## To-dos (order = priority; each row ends in a measured keep/discard)
+
+| ID | Stage | To-do | Needs | Gate / metric |
+| --- | --- | --- | --- | --- |
+| M0a | all | **Offline first**: TTFT distribution of the 44 replays from existing recordings (rec-*.jsonl events, reused positions in rank-0 logs); mine the 10-12 prefill profile report and the 10-26 P1/P2 traces | none | numbers below |
+| M0 | all | **Baseline + profile (window)** for what M0a cannot answer: per-phase time of 4-Spark cold prefill at 4K/20K/50K (attention+indexer, experts, dense, collectives, host gaps); agentic TTFT distribution over the 44 replays (cached vs new tokens); 2-Spark decode/prefill breakdown (hit rate, miss MB, collective ms, stall ms) | 1 window (~1.5 h) | numbers in this doc; ranks the levers below |
+| P1 | 4-Spark prefill | the top 1–2 measured levers (candidates: expert GEMM tiling for prefill rows, collective/compute overlap and the RDMA path for prefill-size gathers, attention/indexer kernels at 50K, scheduling gaps) | agents offline + windows | TTFT 20K/50K; byte-identical |
+| P2 | agentic TTFT | prefix-reuse hit rate, chunk size under contention, cancel/continue paths (from M0's replay distribution) | — | median/p90 TTFT on the 44 replays |
+| S1 | 1/2 Sparks | paged pool: lookahead prefetch of next-layer experts (the TP4 lookahead routers, unverified at world 4), LFU + prefill-LFU defaults, two-layer stream ring for prefill | agent offline + window | 2-Spark decode/TTFT; reduced gate |
+| S2 | 1/2 Sparks | same-host collective over shared memory (CUDA IPC / host shm) instead of TCP for co-located ranks | agent offline + window | collective ms/step; reduced gate |
+| S3 | 1/2 Sparks | speculation on paged ranks (span experts via the Lease-set path) | after S1/S2 | 2-Spark decode |
+| D1 | 4-Spark decode | (last; needs an overnight slot, else deferred) drafter fine-tune pilot on the W2 data (177 cuts + hold-out; trainer on the D4 branch; user-approved scope) → held-out acceptance → ship only if acceptance rises | long GPU windows (training) | replay decode, harness; byte-identical (drafter is outside the output contract) |
+| E1 | 8 Sparks | speculation across pipeline stages (A6) | — | functional only (no hardware) |
+| O1 | ops | small product debts found on the way (source upload every rerun, build-package import closure, …) | — | tests |
+
+Execution model: offline agents per module in worktrees (no host access), the main session integrates, builds on the
+build machine in windows, gates, and decides. Results and decisions are appended below as they land.
+
+## Log
