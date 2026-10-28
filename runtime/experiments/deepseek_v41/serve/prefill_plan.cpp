@@ -670,8 +670,13 @@ ChunkLayout chunk_layout(const PrefillConfig& config, const WorkspaceModel& mode
     ffn_fixed += 16'384ULL * 3 * 2'304 * 2 + model.nvfp4_projection_scratch;
   }
   layout.ffn_scratch_bytes = align(layout.rows * ffn_per_row + ffn_fixed);
-  layout.phase_bytes =
-      std::max(layout.attention_scratch_bytes, layout.ffn_scratch + layout.ffn_scratch_bytes - layout.phase);
+  // P1a: the deferred tail's buffer right behind the attention scratch.
+  if (config.deferred_tail) {
+    layout.defer = layout.phase + layout.attention_scratch_bytes;
+    layout.defer_bytes = align(deferred_tail_bytes(config.sub_chunk_rows));
+  }
+  layout.phase_bytes = std::max(layout.attention_scratch_bytes + layout.defer_bytes,
+                                layout.ffn_scratch + layout.ffn_scratch_bytes - layout.phase);
   layout.bytes = layout.phase + layout.phase_bytes;
   return layout;
 }
