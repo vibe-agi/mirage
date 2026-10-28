@@ -368,6 +368,26 @@ std::optional<GenerateResult> SessionEngine::advance(RequestCursorId id, Advance
       if (cancelled()) return finish(SessionStopReason::cancelled);
     }
 
+    // K1c: name the rollback points before the replay of a restored or forked
+    // prefix runs, once its truncate/fork/reset (which clear pending hints) is
+    // done: the replay [restored, keep) passes the shared-prefix boundaries a
+    // restore to 0 (or to a checkpoint below them) lost, and the target
+    // checkpoints them on the way exactly as on a first prefill.
+    if (!cursor.hints_marked) {
+      const auto prompt_end = command.keep + command.append.size();
+      for (const auto position : command.rollback_points) {
+        if (position >= history.tokens.size() && position < prompt_end) {
+          if (cancelled()) return finish(SessionStopReason::cancelled);
+          model.mark_rollback_point(position, RollbackHint::shared_prefix);
+          if (cancelled()) return finish(SessionStopReason::cancelled);
+        }
+      }
+      if (cancelled()) return finish(SessionStopReason::cancelled);
+      model.mark_rollback_point(prompt_end - 1, RollbackHint::turn);
+      cursor.hints_marked = true;
+      if (cancelled()) return finish(SessionStopReason::cancelled);
+    }
+
     const auto limit = std::min(budget.max_input_tokens, model.max_run_tokens());
     if (limit == 0) throw std::runtime_error("model run extent is zero");
     const auto progress = [&] {
@@ -386,20 +406,6 @@ std::optional<GenerateResult> SessionEngine::advance(RequestCursorId id, Advance
       if (cancelled()) return finish(SessionStopReason::cancelled);
       progress();
       return yield();
-    }
-    if (!cursor.hints_marked) {
-      const auto prompt_end = command.keep + command.append.size();
-      for (const auto position : command.rollback_points) {
-        if (position >= history.tokens.size() && position < prompt_end) {
-          if (cancelled()) return finish(SessionStopReason::cancelled);
-          model.mark_rollback_point(position, RollbackHint::shared_prefix);
-          if (cancelled()) return finish(SessionStopReason::cancelled);
-        }
-      }
-      if (cancelled()) return finish(SessionStopReason::cancelled);
-      model.mark_rollback_point(prompt_end - 1, RollbackHint::turn);
-      cursor.hints_marked = true;
-      if (cancelled()) return finish(SessionStopReason::cancelled);
     }
     if (cursor.append_offset < command.append.size()) {
       const auto remaining = command.append.size() - cursor.append_offset;

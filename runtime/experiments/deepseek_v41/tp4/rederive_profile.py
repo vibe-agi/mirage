@@ -7,8 +7,9 @@ model/) was derived by ``deepseek_v41_tp_profile.derive_tp4_rank_profile`` from 
 ``derivation_inputs`` the profile records. When the profile code changes (exp7:
 ``demand_slots`` 1 -> 41; M5: resident banks 4 -> 3, ``demand_slots`` 41 -> 44,
 the ``dspark_drafter_reserve`` term; M12: that term re-pinned M5 -> M12 for the
-drafter's own BF16 head quarter, docs/plans/deepseek-v41-dspark-m12-bf16-head.md) the
-stage is re-derived in place; this tool makes that cascade explicit and fail-closed:
+drafter's own BF16 head quarter, docs/plans/deepseek-v41-dspark-m12-bf16-head.md; KV2:
+the "checkpoints" term 8 + 4 x 2 -> 10 x 3 checkpoints, docs/plans/2026-10-28-kv-cache.md §5)
+the stage is re-derived in place; this tool makes that cascade explicit and fail-closed:
 
     rederive_profile.py snapshot STAGE SNAPSHOT_DIR
         copy every stage document (never a payload) into SNAPSHOT_DIR; refuses to
@@ -61,7 +62,7 @@ from mirage.rule_h import read_mem_total  # noqa: E402
 MAIN_HIDDEN_NODE = "main_hidden"
 MAIN_HIDDEN_KERNEL = "deepseek_v41.main_hidden.tp4_local.v1"
 MAIN_HIDDEN_BUFFER = "output.main_hidden"
-# Budget terms the M5 re-budget moves (three banks; the drafter reserve).
+# Budget terms the M5 re-budget moves (three banks; the drafter reserve); KV2 moves "checkpoints" only.
 BANK_TERMS = ("runtime_state_bank", "runtime_state_bank_alignment", "checkpoints", "dspark_drafter_reserve")
 # Profile paths that may differ between the snapshot and the re-derived stage.
 ALLOWED = {

@@ -427,7 +427,7 @@ void resident_selection_preserves_histories() {
     mirage::experiments::deepseek_v41::serve::SessionCheckpoints adapter(states, 40);
     check(states.resident() && states.slot_count() == count, "resident slot count");
     check(states.aux_bytes() == 0 && states.scratch_bytes() == 0 && states.swaps() == 0, "resident has no swap allocation");
-    check(states.reserved_bytes() == (3 + (count - 1) * 2) * 5'267'456, "exact resident checkpoint payload");
+    check(states.reserved_bytes() == count * 3 * 5'267'456, "exact resident checkpoint payload");
     for (std::size_t slot = 0; slot < count; ++slot) {
       const auto before = ops.counts(); const auto views = port.view_requests;
       states.select(slot);
@@ -691,7 +691,7 @@ void resident_checkpoint_pool_and_zero_limit() {
     for (auto position : {301U, 303U, 305U, 307U}) {
       port.set_position(position); states.checkpoint(v4st::CheckpointKind::turn);
     }
-    check(ops.allocations == 5 && states.checkpoints(0).size() == 3, "failed capture and eviction reuse bounded pool");
+    check(ops.allocations == 6 && states.checkpoints(0).size() == 3, "failed capture and eviction reuse bounded pool");
     const auto source_generation = states.generation(0);
     states.fork(1, 0, 0);
     check(port.position() == 0 && states.checkpoints(1).empty() && states.generation(0) == source_generation,
@@ -853,7 +853,131 @@ void resident_open_checkpoint_blocks_restore() {
 
 }  // namespace
 
+// KV2: every resident bank holds Config::checkpoints (aux_checkpoints counts
+// legacy side slots only), allocated up front; the native admission and the
+// Rule H term use resident_checkpoint_buffers.
+void resident_equal_limits_per_bank() {
+  for (auto count : {1U, 2U, 3U}) {
+    ResidentPort port(count); CountingOps ops;
+    auto config = resident_config(); config.checkpoints = 10; config.aux_checkpoints = 4;
+    {
+      v4st::SessionStates states(port, ops.ops(), config, &port);
+      for (std::size_t slot = 0; slot < count; ++slot)
+        check(states.checkpoint_limit(slot) == 10, "every resident bank has the same limit");
+      check(ops.allocations == 10 * count && v4st::resident_checkpoint_buffers(count, config) == 10 * count &&
+                states.reserved_bytes() == 10 * count * states.checkpoint_bytes(),
+            "resident pool = banks x checkpoints");
+      // The last bank fills its own ten buffers without borrowing another bank's.
+      states.select(count - 1);
+      for (std::uint64_t position = 64; position <= 64 * 12; position += 64) {
+        port.set_position(position); states.checkpoint(v4st::CheckpointKind::periodic);
+      }
+      check(states.checkpoints(count - 1).size() == 10, "a side bank keeps ten checkpoints");
+    }
+    check(ops.held.empty(), "resident pool released");
+  }
+  check(throws([] { v4st::Config c; c.checkpoints = std::numeric_limits<std::size_t>::max();
+                    static_cast<void>(v4st::resident_checkpoint_buffers(2, c)); }),
+        "resident checkpoint count overflow refused");
+}
+
+// KV2 placement at 1/256 scale (interval 8192 -> 32, anchors 4K/16K/64K/256K ->
+// 16/64/256/1024, capacity 1M -> 4096): a conversation grows by turns, rolls
+// back deep now and then (KV0: divergence 42K..423K behind the head), and is
+// restored to the best checkpoint at or below the divergence, as the engine
+// does. Against the old side-bank policy (4 checkpoints, spread eviction only):
+// the restores land closer, every anchor distance has a checkpoint not far
+// below it, and the shared-prefix checkpoints survive.
+struct PlacementRun {
+  std::uint64_t replay{}, sweep{};
+  std::vector<std::uint64_t> anchor_replay;
+  std::vector<std::uint64_t> final_checkpoints;
+  std::vector<v4st::CheckpointKind> final_kinds;
+};
+PlacementRun placement_run(std::size_t limit, std::vector<std::uint64_t> anchors) {
+  ResidentPort port(1); CountingOps ops;
+  auto config = resident_config();
+  config.checkpoints = limit; config.interval = 32; config.anchors = std::move(anchors);
+  v4st::SessionStates states(port, ops.ops(), config, &port);
+  PlacementRun out;
+  // Prefill/decode [from, to]: checkpoints where wanted, split at hints (the
+  // replica's loop: wanted(position) first, then next_boundary).
+  const auto run = [&](std::uint64_t from, std::uint64_t to) {
+    for (std::uint64_t at = from;;) {
+      port.set_position(at);
+      if (const auto kind = states.wanted(at)) states.checkpoint(*kind);
+      if (at == to) break;
+      at = states.next_boundary(at, to);
+    }
+  };
+  const std::uint64_t system_end = 47, first_user_end = 58;
+  std::uint64_t head = 0;
+  for (std::uint64_t turn = 0; head < 3600; ++turn) {
+    std::uint64_t keep = head, start = head;
+    if (turn % 9 == 8 && head > 1800) {
+      static constexpr std::uint64_t depths[] = {200, 1400, 1650, 170, 900};
+      keep = head - depths[(turn / 9) % 5];
+      start = states.best(0, keep);
+      states.restore(start);
+      out.replay += keep - start;
+    }
+    // The prompt is the whole conversation plus the new turn: after a divergence
+    // at `keep` its tail [keep, head) is re-rendered and recomputed too.
+    const auto prompt_end = head + (turn ? 5 + (37 * turn) % 70 : 59);
+    for (const auto point : {system_end, first_user_end})  // K1c: before the replay
+      if (point >= start && point < prompt_end) states.hint(0, point, v4st::CheckpointKind::shared_prefix);
+    states.hint(0, prompt_end - 1, v4st::CheckpointKind::turn);
+    run(start, prompt_end);
+    head = prompt_end + 1 + (13 * turn) % 6;
+    run(prompt_end, head);
+    check(states.checkpoints(0).size() <= limit, "a bank never exceeds its limit");
+  }
+  for (std::uint64_t depth = 16; depth < head; depth += 16) out.sweep += (head - depth) - states.best(0, head - depth);
+  for (const std::uint64_t d : {16U, 64U, 256U, 1024U}) out.anchor_replay.push_back((head - d) - states.best(0, head - d));
+  out.final_checkpoints = states.checkpoints(0);
+  out.final_kinds = states.checkpoint_kinds(0);
+  return out;
+}
+void resident_geometric_placement() {
+  const auto old = placement_run(4, {});
+  const auto kv2 = placement_run(10, {16, 64, 256, 1024});
+  std::fprintf(stderr, "placement: rollback replay %llu -> %llu, sweep %llu -> %llu, anchors",
+               static_cast<unsigned long long>(old.replay), static_cast<unsigned long long>(kv2.replay),
+               static_cast<unsigned long long>(old.sweep), static_cast<unsigned long long>(kv2.sweep));
+  for (std::size_t i = 0; i < 4; ++i)
+    std::fprintf(stderr, " %llu->%llu", static_cast<unsigned long long>(old.anchor_replay[i]),
+                 static_cast<unsigned long long>(kv2.anchor_replay[i]));
+  std::fprintf(stderr, "; kept");
+  for (const auto p : kv2.final_checkpoints) std::fprintf(stderr, " %llu", static_cast<unsigned long long>(p));
+  std::fprintf(stderr, "\n");
+  check(kv2.replay * 3 <= old.replay, "deep rollbacks replay at least 3x less");
+  check(kv2.sweep * 3 <= old.sweep, "rollbacks at every depth replay at least 3x less");
+  static constexpr std::uint64_t distances[] = {16, 64, 256, 1024};
+  for (std::size_t i = 0; i < 4; ++i)
+    check(kv2.anchor_replay[i] <= 2 * distances[i], "each anchor distance has a checkpoint within twice that distance below");
+  std::size_t shared = 0;
+  for (const auto kind : kv2.final_kinds) shared += kind == v4st::CheckpointKind::shared_prefix;
+  check(shared == 2 && kv2.final_checkpoints.size() >= 2 && kv2.final_checkpoints[0] == 47 &&
+            kv2.final_checkpoints[1] == 58,
+        "both shared-prefix checkpoints survive");
+}
+
+// Hints: at most 8 pending; an overflow drops the highest non-turn hint, never
+// the earliest shared-prefix boundary or the turn point.
+void hint_overflow_keeps_the_earliest_boundary() {
+  ResidentPort port(1); CountingOps ops;
+  v4st::SessionStates states(port, ops.ops(), resident_config(), &port);
+  states.hint(0, 900, v4st::CheckpointKind::turn);
+  for (std::uint64_t position = 10; position <= 90; position += 10)
+    states.hint(0, position, v4st::CheckpointKind::shared_prefix);
+  check(states.hints(0) == std::vector<std::uint64_t>({10, 20, 30, 40, 50, 60, 70, 900}),
+        "hint overflow keeps the system boundary and the turn point");
+}
+
 int main() {
+  resident_equal_limits_per_bank();
+  resident_geometric_placement();
+  hint_overflow_keeps_the_earliest_boundary();
   resident_open_checkpoint_blocks_restore();
   resident_single_checkpoint_replacement();
   resident_checkpoint_pool_and_zero_limit();

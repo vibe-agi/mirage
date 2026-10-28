@@ -57,7 +57,20 @@ inline resident_model::ConversationStateConfig resident_config(const std::filesy
   return config;
 }
 
-// Evaluate the complete configured pool before SessionStates allocates it.
+// KV2: checkpoints per resident bank when MIRAGE_SESSION_CHECKPOINTS is unset
+// (every bank alike). The Rule H "checkpoints" term budgets exactly this:
+// RESIDENT_CHECKPOINTS in src/mirage/adapters/deepseek_v41_budget.py (a test
+// ties the two).
+inline constexpr std::size_t resident_checkpoints_default = 10;
+// Geometric anchors of the V4.1 checkpoint eviction (Config::anchors): the
+// newest checkpoint at or below head - 4K, 16K, 64K and 256K is kept.
+inline const std::vector<std::uint64_t>& checkpoint_anchors() {
+  static const std::vector<std::uint64_t> anchors{4096, 16384, 65536, 262144};
+  return anchors;
+}
+
+// Evaluate the complete configured pool before SessionStates allocates it:
+// `count` banks x config.checkpoints buffers (resident_checkpoint_buffers).
 inline std::size_t admit_resident_checkpoints(const std::vector<deepseek_v4_state::StateView>& views,
     std::uint64_t capacity, std::size_t count, const deepseek_v4_state::Config& config,
     std::uint64_t admitted) {
@@ -69,9 +82,7 @@ inline std::size_t admit_resident_checkpoints(const std::vector<deepseek_v4_stat
     bytes+=region.checkpoint_bytes;
   }
   ensure(!config.side_slots && !config.aux_positions,"resident checkpoints exclude parked slots");
-  ensure(count==1 || config.aux_checkpoints<=(SIZE_MAX-config.checkpoints)/(count-1),
-         "resident checkpoint count overflow");
-  const auto checkpoints=config.checkpoints?config.checkpoints+(count-1)*config.aux_checkpoints:0;
+  const auto checkpoints=deepseek_v4_state::resident_checkpoint_buffers(count,config);
   ensure(bytes && checkpoints<=SIZE_MAX/bytes && checkpoints<=admitted/bytes,
          "resident checkpoint budget exceeded");
   return checkpoints*bytes;

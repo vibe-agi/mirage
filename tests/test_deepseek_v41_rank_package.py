@@ -513,7 +513,7 @@ class DeepseekV41RankPackageTest(unittest.TestCase):
                         self.assertTrue(terms["runtime_state_bank"]["loader_ledger"])
                         self.assertTrue(terms["runtime_state_bank_alignment"]["loader_ledger"])
                         checkpoint = sum(b["bytes"] for b in plan["buffers"] if b["storage"] == "session-state" and b["buffer_id"].endswith((".window_kv", "_tail")))
-                        self.assertEqual(terms["checkpoints"]["bytes"], (8 + 4 * (count - 1)) * checkpoint)
+                        self.assertEqual(terms["checkpoints"]["bytes"], 10 * count * checkpoint)  # KV2: 10 per bank
                         self.assertEqual(terms["aux_slot_state"]["bytes"], 0)
                         self.assertEqual(terms["swap_scratch"]["bytes"], 0)
                         self.assertEqual(budget["os_floor_bytes"], 8 * 1024**3)

@@ -52,7 +52,8 @@
 // (default 3, 0 = main only) of MIRAGE_SESSION_AUX_POSITIONS each (default
 // 131,072; one subagent conversation or side request each; V11's engine places
 // them), exact rollback from M8 checkpoints (V11's V4.1 layout;
-// MIRAGE_SESSION_CHECKPOINTS 8, _AUX_CHECKPOINTS 4, _CHECKPOINT_INTERVAL 8192),
+// MIRAGE_SESSION_CHECKPOINTS 8 per main slot or 10 per resident bank,
+// _AUX_CHECKPOINTS 4 per side slot, _CHECKPOINT_INTERVAL 8192),
 // prompt bodies through V8's layer-major prefill (runs of up to the
 // super-chunk, 32,768 tokens), sampling with the M7 sampler, and Memory Rule
 // H4 (tp2_serving/memory_guard.hpp: refuse below 8 GiB MemAvailable, the Rule H
@@ -2414,7 +2415,7 @@ v4st::DeviceOps state_ops(std::uint64_t* copied_bytes = nullptr) {
 // whole session state at S = the main capacity) plus aux_checkpoints
 // checkpoints, printed as per_slot_bytes on the `session slots=` line; once:
 // the swap scratch (swap_scratch_bytes, the largest single prefix).
-v4st::Config state_config() {
+v4st::Config state_config(bool resident) {
   const auto number = [](const char* generic, const char* legacy, std::uint64_t fallback) {
     const char* text = v4st::session_environment(generic, legacy);
     if (!text || !*text) return fallback;
@@ -2428,7 +2429,11 @@ v4st::Config state_config() {
   v4st::Config config;
   config.side_slots = static_cast<std::size_t>(number("MIRAGE_SESSION_SIDE_SLOTS", "MIRAGE_V41_SIDE_SLOTS", 3));
   config.aux_positions = number("MIRAGE_SESSION_AUX_POSITIONS", "MIRAGE_V41_AUX_POSITIONS", 131072);
-  config.checkpoints = static_cast<std::size_t>(number("MIRAGE_SESSION_CHECKPOINTS", "MIRAGE_V41_CHECKPOINTS", 8));
+  // Resident banks are equal histories: each holds `checkpoints` (KV2: 10 by
+  // default, the Rule H term's count); aux_checkpoints counts side slots only.
+  config.checkpoints = static_cast<std::size_t>(number("MIRAGE_SESSION_CHECKPOINTS", "MIRAGE_V41_CHECKPOINTS",
+                                                       resident ? prefill::resident_checkpoints_default : 8));
+  config.anchors = prefill::checkpoint_anchors();
   config.aux_checkpoints = static_cast<std::size_t>(number("MIRAGE_SESSION_AUX_CHECKPOINTS", "MIRAGE_V41_AUX_CHECKPOINTS", 4));
   config.interval = number("MIRAGE_SESSION_CHECKPOINT_INTERVAL", "MIRAGE_V41_CHECKPOINT_INTERVAL", 8192);
   config.layout = v41st::layout_v41;
@@ -3125,7 +3130,7 @@ std::uint64_t run_session(Rank& rank, tp2::ControlLink* link, const prefill::Pre
   std::unique_ptr<SessionPort> legacy_port;
   if (resident) resident_port = std::make_unique<prefill::ResidentSessionPort>(session);
   else legacy_port = std::make_unique<SessionPort>(session);
-  auto config = state_config();
+  auto config = state_config(resident);
   if (resident) {
     require(session.snapshot().max_positions==524288 || session.snapshot().max_positions==1048576,
             "resident serving requires a real 512K or 1M Plan");
@@ -3679,7 +3684,7 @@ class TpStageSession final : public prefill::PipelineStageExecution {
   }
   static v4st::Config checked_config(prefill::ResidentSessionPort& port, model::ModelSession& session,
                                      const prefill::PrefillGateInputs& inputs) {
-    auto config = state_config();  // the whole model's checkpoint policy, unchanged
+    auto config = state_config(true);  // the whole model's checkpoint policy, unchanged
     static_cast<void>(prefill::admit_resident_checkpoints(
         port.states(0), session.snapshot().max_positions, port.count(), config,
         prefill::resident_budget_term(inputs.activation_manifest, "checkpoints")));

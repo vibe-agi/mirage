@@ -73,6 +73,7 @@ class FakeSlot final : public service::SlotModel {
   }
   void mark_rollback_point(std::uint64_t position, service::RollbackHint kind) override {
     fault("hint");
+    hint_runs.push_back(runs);
     hints.push_back(position);
     kinds.push_back(kind);
     pending_.push_back(position);
@@ -163,6 +164,7 @@ class FakeSlot final : public service::SlotModel {
   bool lost{};
   std::vector<std::vector<std::int64_t>> snapshots;
   std::vector<std::uint64_t> hints;
+  std::vector<std::size_t> hint_runs;  // runs() completed when each hint arrived
   std::vector<service::RollbackHint> kinds;
   std::atomic<std::size_t> progress{0};
   std::size_t resets{}, truncations{}, runs{}, run_tokens{}, full_runs{};
@@ -1077,6 +1079,56 @@ void lost_state_is_recomputed() {
   require(scratch.tokens == next.tokens, "recomputed lost state differs from a fresh run");
 }
 
+// K1c: a Begin that restores below a shared-prefix boundary (to 0 after the
+// bank lost its checkpoints, or after a truncate finds none at or below keep)
+// names the boundary before the replay runs, so the replay checkpoints it and
+// the next divergence restores there instead of to 0. Output bits are those of
+// a fresh run.
+void rollback_points_are_marked_before_the_replay() {
+  for (const bool lost : {false, true}) {
+    FakeSlot slot(256, Rollback::snapshots, 4);
+    service::SessionEngine engine({&slot}, 128);
+    std::atomic_bool cancel{false};
+    std::vector<std::int64_t> prompt{0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 20, 21, 22, 23, 24, 25, 26, 27};
+    auto first = command("a", 0, digest({}, 0), prompt, 2);
+    if (lost) first.rollback_points = {12};
+    Collector one;
+    engine.generate(first, one.observer(), cancel);
+    const std::vector<std::int64_t> history(engine.history(0).begin(), engine.history(0).end());
+    // lost: the device state (and every checkpoint) is gone; else the second
+    // request diverges at 15, above the system boundary 12, and the only
+    // checkpoint (the turn point 19) lies above it: both restore to 0.
+    const std::size_t keep = lost ? history.size() : 15;
+    if (lost) slot.lost = true;
+    const auto hints_before = slot.hints.size();
+    const auto runs_before = slot.runs;
+    auto second = command("b", keep, digest(history, keep), {40, 41, 42}, 2);
+    second.rollback_points = {12};
+    Collector two;
+    const auto result = engine.generate(second, two.observer(), cancel);
+    require(result.reused == 0, "the second request did not restore to 0");
+    require(slot.hints.size() == hints_before + 2 && slot.hints[hints_before] == 12 &&
+                slot.kinds[hints_before] == service::RollbackHint::shared_prefix &&
+                slot.hint_runs[hints_before] == runs_before && slot.hint_runs[hints_before + 1] == runs_before,
+            "rollback points were not marked before the replay");
+    require(std::any_of(slot.snapshots.begin(), slot.snapshots.end(),
+                        [](const auto& item) { return item.size() == 12; }),
+            "the replay did not checkpoint the shared prefix");
+    std::vector<std::int64_t> second_prompt(history.begin(), history.begin() + static_cast<std::ptrdiff_t>(keep));
+    second_prompt.insert(second_prompt.end(), {40, 41, 42});
+    FakeSlot fresh_slot(256, Rollback::recompute, 4);
+    service::SessionEngine fresh({&fresh_slot}, 128);
+    Collector scratch;
+    fresh.generate(command("c", 0, digest({}, 0), second_prompt, 2), scratch.observer(), cancel);
+    require(scratch.tokens == two.tokens, "replay with early hints differs from a fresh run");
+    // The next conversation diverging at 13 restores the system boundary.
+    const std::vector<std::int64_t> after(engine.history(0).begin(), engine.history(0).end());
+    Collector three;
+    const auto third = engine.generate(command("d", 13, digest(after, 13), {77, 78}, 2), three.observer(), cancel);
+    require(third.reused == 12, "a later divergence did not restore the shared-prefix checkpoint");
+  }
+}
+
 void model_failure_is_recovered_by_the_serve_loop() {
   FakeSlot slot(64);
   slot.fail_at = 3;
@@ -1651,6 +1703,7 @@ int main(int argc, char** argv) {
     two_slots_keep_independent_histories();
     lost_state_is_recomputed();
     shared_prefix_points_survive_a_new_conversation();
+    rollback_points_are_marked_before_the_replay();
     model_failure_is_recovered_by_the_serve_loop();
     stdio_transcript();
     sampling_fields();
