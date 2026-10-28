@@ -166,3 +166,15 @@ build machine in windows, gates, and decides. Results and decisions are appended
   at exactly 600 s (cause to find). **Priority: this track first** — KV1 (frontend turn store + bank choice + 600 s)
   and KV2 (checkpoint hints + 8–12 geometric checkpoints per bank) in progress; KV3 (NVMe spill of used prefix) and
   KV4 (cross-session prefix fork) after measurement.
+- **Window 8 (2026-10-28):** S4 stream-ordered collective: go/no-go GO (DEVICEMAP on tmpfs + memop waits released
+  across contexts on GB10); 1 Spark 2.74 → 3.415 tok/s (+24.6 %, all cases +22–26 %) → **KEEP, default for 1 machine
+  (with CUDA_MODULE_LOADING=EAGER)**; 2 Sparks +1.9 % (within run-to-run noise; cross-host hop ≈ 0.7 ms) → socket
+  stays the default. Fault check PASS. Open: 2-Spark socket 5.64 (w6) → 5.2 (w8), unexplained; S2 leaves stale
+  /dev/shm segments.
+- **Window 9 (2026-10-28): KV1 (frontend turn store + bank choice + stream progress) and KV2 (checkpoint hints before
+  replay, 10 checkpoints per bank, +70 MiB/rank) DEPLOYED** — full private gate PASS (44/44), rollback probe on a 334K
+  conversation: restores at 6.4K/3.8K/22.6K below divergences of 4K/40K/150K; continuations byte-identical to truly
+  cold runs; snapshot rel-kv-20261028 (rollback procedure in docs/reports/data/2026-10-28-w9/). K1 (tile-2 WO-A +
+  compressor): gates byte-exact; WO-A not faster (spills at 255 regs), compressor ×1.88; TTFT −0.5..−0.9 % → **discard**.
+  KV1's splice_missed/evicted fields now in production logs: re-measure the avoidable-miss share after a week of use
+  before KV3 (NVMe spill) / KV4 (cross-session prefix fork).
