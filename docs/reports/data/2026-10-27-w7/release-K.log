@@ -1,0 +1,13 @@
+serve 08bee50856c2b2844ea870573d89c45132fdd547fc78375e5e90eb5f745a03d6
+on every host: serve.new 08bee50856c2b284
+{"output": "/home/null/tp4-release/target.json", "sha256": "9ae5b6e216253195ceeb6e6a991a0d1cd9429031d3191b8b2a231f8377969e6e"}
++ bash /workspace/github/vibe-agi/mirage/.worktrees/round/runtime/experiments/deepseek_v41/tp4/autoresearch/../tp4.sh /workspace/github/vibe-agi/mirage/.worktrees/w7/docs/reports/data/2026-10-27-w7/confs/K.conf stop
+9ae5b6e216253195
+9ae5b6e216253195
+9ae5b6e216253195
+9ae5b6e216253195
++ bash /workspace/github/vibe-agi/mirage/.worktrees/round/runtime/experiments/deepseek_v41/tp4/autoresearch/../tp4.sh /workspace/github/vibe-agi/mirage/.worktrees/w7/docs/reports/data/2026-10-27-w7/confs/K.conf remove
++ bash /workspace/github/vibe-agi/mirage/.worktrees/round/runtime/experiments/deepseek_v41/tp4/autoresearch/../tp4.sh /workspace/github/vibe-agi/mirage/.worktrees/w7/docs/reports/data/2026-10-27-w7/confs/K.conf prepare
+deployment (target sha256) 9ae5b6e216253195
++ bash /workspace/github/vibe-agi/mirage/.worktrees/round/runtime/experiments/deepseek_v41/tp4/autoresearch/../tp4.sh /workspace/github/vibe-agi/mirage/.worktrees/w7/docs/reports/data/2026-10-27-w7/confs/K.conf create
+ready after 45 s
