@@ -12,9 +12,11 @@ last <= 128 positions only.
 A slot's records are split into *sequences* (one per request from an empty slot, plus the warm-up):
 a record continues the sequence when its position is the next one, or when it is the first
 exported tail row of a prefill run that begins exactly where the sequence ends (the run's older
-rows are not exported). A record at or below the sequence's last position starts a new sequence
-(reset, rollback replay, the next request); a step or span row above the next position is an error
-(a row the sink missed).
+rows are not exported) and the sequence has not produced a token yet. A record at or below the
+sequence's last position starts a new sequence (reset, rollback replay, the next request), and so
+does a prefill run after the sequence produced a token, also one that begins exactly at its end (the
+next request extends the conversation and the engine keeps the whole prefix: only the new tokens
+are prefilled); a step or span row above the next position is an error (a row the sink missed).
 
 ``convert`` writes ``{"tokens": int64 [N+1], "main_hidden": bf16 [N, 15360], "prefill": L}`` for one
 sequence: ``main_hidden[q]`` is the row of position q, ``tokens[q]`` the token fed there, and
@@ -318,23 +320,32 @@ class Sequence:
 def split_sequences(records: list[Record]) -> list[Sequence]:
     """Per slot, in file order (see the module docstring for the rule)."""
     by_slot: dict[int, list[Sequence]] = {}
+    current_produced: dict[int, bool] = {}  # per slot: the current sequence has produced a token
     for record in records:
         sequences = by_slot.setdefault(record.slot, [])
         if sequences:
             current = sequences[-1]
             expected = current.last_position + 1
-            if record.position == expected or (record.kind == KIND_PREFILL_TAIL and record.run_begin == expected
-                                               and record.position >= expected):
+            # A prefill run after the sequence produced a token is the next request, also when it
+            # begins exactly at the sequence's end (a prompt extending the previous conversation:
+            # the engine keeps that prefix and prefills only the new tokens). Within one request
+            # every prefill run precedes the first produced token.
+            next_request = record.kind == KIND_PREFILL_TAIL and current_produced.get(record.slot, False)
+            if not next_request and (record.position == expected or (
+                    record.kind == KIND_PREFILL_TAIL and record.run_begin == expected and record.position >= expected)):
                 current.records.append(record)
+                current_produced[record.slot] = current_produced.get(record.slot, False) or record.produced >= 0
                 continue
             if record.kind == KIND_PREFILL_TAIL:
                 starts_below = record.run_begin < expected
             else:
                 starts_below = record.position < expected
-            require(starts_below, f"record {record.index} (slot {record.slot}, {record.kind_name} at "
-                                  f"{record.position}, run_begin {record.run_begin}) skips positions "
-                                  f"{expected}..: rows the sink did not write")
+            require(starts_below or (next_request and record.run_begin == expected),
+                    f"record {record.index} (slot {record.slot}, {record.kind_name} at "
+                    f"{record.position}, run_begin {record.run_begin}) skips positions "
+                    f"{expected}..: rows the sink did not write")
         sequences.append(Sequence(record.slot, len(sequences), [record]))
+        current_produced[record.slot] = record.produced >= 0
     result = [sequence for sequences in by_slot.values() for sequence in sequences]
     result.sort(key=lambda s: s.records[0].index)
     return result
@@ -432,11 +443,14 @@ def convert(trace: Trace, sequence: Sequence, positions: int | None = None, last
     for q in range(first, n):
         require(q in by_position, f"position {q} missing from the sequence")
     # Prompt rows produce nothing; every row from the last prompt token on produces a token (the
-    # last row may lack one when --last-token supplies it).
+    # last row may lack one when --last-token supplies it). Stitched rows are exempt: they may be the
+    # earlier request's decode rows (this prompt extends that conversation), fed the same tokens.
+    stitched_set = set(stitched)
     for q in range(first, n):
         record = by_position[q]
         if q < prefill - 1:
-            require(record.produced < 0, f"position {q} produced a token before the inferred prompt end {prefill}")
+            require(record.produced < 0 or q in stitched_set,
+                    f"position {q} produced a token before the inferred prompt end {prefill}")
         elif q == n - 1:
             require(record.produced >= 0 or last_token is not None, "the last step produced no token: pass --last-token")
         else:

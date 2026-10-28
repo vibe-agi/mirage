@@ -158,6 +158,34 @@ def test_second_request_on_the_same_slot_starts_a_new_sequence(tmp_path):
     assert [(s.index, s.first_position) for s in sequences] == [(0, 0), (1, 10)]
 
 
+def test_next_request_extending_the_conversation_starts_a_new_sequence(tmp_path):
+    # Request 2 extends request 1's conversation: the engine keeps the whole prefix (0..22) and
+    # prefills only the new tokens from 23 (a run beginning exactly at the first sequence's end).
+    first = request(slot=0, prompt=20, steps=3)
+    new = b"".join(record(0, q, prompt_token(q), -1, 23, mt.KIND_PREFILL_TAIL, salt=3) for q in range(23, 30))
+    new += record(0, 30, prompt_token(30), generated(0), 30, mt.KIND_STEP, salt=3)
+    new += record(0, 31, generated(0), generated(1), 31, mt.KIND_STEP, salt=3)
+    trace = mt.read_trace(write_trace(tmp_path, [first, (new, token_records(0, 23, [prompt_token(q) for q in range(23, 30)]))]))
+    sequences = mt.split_sequences(trace.records)
+    assert [(s.index, s.first_position, s.last_position) for s in sequences] == [(0, 0, 22), (1, 23, 31)]
+    assert sequences[1].describe()["prefill"] == 31
+    converted = mt.convert(trace, sequences[1], earlier=sequences)
+    assert converted.meta["stitched_from"] == {"slot": 0, "sequence": 0} and converted.rows[10] == row_bytes(10)
+    # Chunked prefill inside one request (no token produced yet) stays one sequence.
+    chunked = b"".join(record(1, q, prompt_token(q), -1, 0, mt.KIND_PREFILL_TAIL) for q in range(0, 10))
+    chunked += b"".join(record(1, q, prompt_token(q), -1, 10, mt.KIND_PREFILL_TAIL) for q in range(10, 15))
+    chunked += record(1, 15, prompt_token(15), generated(0), 15, mt.KIND_STEP)
+    (tmp_path / "chunked").mkdir()
+    trace = mt.read_trace(write_trace(tmp_path / "chunked", [(chunked, token_records(1, 0, [prompt_token(q) for q in range(10)]) +
+                                                                  token_records(1, 10, [prompt_token(q) for q in range(10, 15)]))]))
+    assert [s.describe()["prefill_runs"] for s in mt.split_sequences(trace.records)] == [[(0, 10), (10, 15)]]
+    # A prefill run that begins above the end after a produced token is still a gap.
+    gap = record(0, 25, prompt_token(25), -1, 25, mt.KIND_PREFILL_TAIL)
+    (tmp_path / "gap").mkdir()
+    with pytest.raises(mt.TraceError, match="skips positions 23"):
+        mt.split_sequences(mt.read_trace(write_trace(tmp_path / "gap", [first, (gap, token_records(0, 25, [prompt_token(25)]))])).records)
+
+
 def test_missing_rows_are_an_error(tmp_path):
     recs = record(0, 0, 1, -1, 0, mt.KIND_PREFILL_TAIL) + record(0, 1, 2, 3, 1, mt.KIND_STEP)
     recs += record(0, 3, 4, 5, 3, mt.KIND_STEP)  # position 2 never written
