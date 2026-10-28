@@ -1,0 +1,8 @@
+tp4_defer rc=0 memavail_before=116GiB v41_prefill_attention_test: 1188 passed, 0 failed
+wo_gather rc=0 memavail_before=115GiB v41_prefill_attention_test: 408 passed, 0 failed
+tp4_wo_b_gather rc=0 memavail_before=115GiB v41_prefill_attention_test: 6144 passed, 0 failed
+tp4_qkv_split rc=0 memavail_before=116GiB v41_prefill_attention_test: 6160 passed, 0 failed
+quick rc=0 memavail_before=116GiB v41_prefill_attention_test: 4658 passed, 0 failed
+sanity1 rc=0 memavail_before=116GiB v41_prefill_attention_test: 0 passed, 0 failed
+sanity2 rc=0 memavail_before=116GiB v41_prefill_attention_test: 0 passed, 0 failed
+ALLDONE

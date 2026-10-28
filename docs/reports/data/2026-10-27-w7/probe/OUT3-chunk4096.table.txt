@@ -1,0 +1,36 @@
+op                bytes | nccl p50      p99     mean | rdma p50      p99     mean | speedup | digests
+gather_inplace  1048576 |        -        -        - |        -        -        - |         | equal
+gather_inplace  2097152 |        -        -        - |        -        -        - |         | equal
+gather_inplace  4194304 |        -        -        - |        -        -        - |         | equal
+gather_inplace 10485760 |        -        -        - |        -        -        - |         | equal
+gather_inplace 20971520 |        -        -        - |        -        -        - |         | equal
+gather_inplace 41943040 |        -        -        - |        -        -        - |         | equal
+reduce_bf16     1048576 |        -        -        - |        -        -        - |         | equal
+reduce_bf16     2097152 |        -        -        - |        -        -        - |         | equal
+reduce_bf16     4194304 |        -        -        - |        -        -        - |         | equal
+reduce_bf16    10485760 |        -        -        - |        -        -        - |         | equal
+reduce_bf16    20971520 |        -        -        - |        -        -        - |         | equal
+reduce_bf16    41943040 |        -        -        - |        -        -        - |         | equal
+
+op                 bytes |      bulk mean   GB/s | digests
+gather_inplace   1048576 |          175.8  23.85 | equal
+gather_inplace   2097152 |          307.3  27.30 | equal
+gather_inplace   4194304 |          653.6  25.67 | equal
+gather_inplace  10485760 |         1539.8  27.24 | equal
+gather_inplace  20971520 |         2986.6  28.09 | equal
+gather_inplace  41943040 |         5862.1  28.62 | equal
+reduce_bf16      1048576 |          179.4  23.38 | equal
+reduce_bf16      2097152 |          333.4  25.16 | equal
+reduce_bf16      4194304 |          720.5  23.28 | equal
+reduce_bf16     10485760 |         1790.3  23.43 | equal
+reduce_bf16     20971520 |         3613.2  23.22 | equal
+reduce_bf16     41943040 |         7255.9  23.12 | equal
+rank 0 bulk: init 2.8 s; RDMA gather rank 0 of 4: 8 slots x 1024 KiB, 40 MiB pinned, proxy cpu 19; link to rank 1: rocep1s0f0(gid 3, 10.10.12.11) roceP2p1s0f0(gid 3, 10.10.13.11); link to rank 3: rocep1s0f1(gid 5, 10.10.14.11) roceP2p1s0f1(gid 5, 10.10.15.11); relays rank 1 to rank 3
+rank 0 bulk: RDMA bulk gather rank 0 of 4: 8 slots x 4096 KiB (window 4), relay split, 160 MiB pinned, proxy cpu 18; link to rank 1: rocep1s0f0(gid 3) roceP2p1s0f0(gid 3); link to rank 3: rocep1s0f1(gid 5) roceP2p1s0f1(gid 5)
+rank 1 bulk: init 2.4 s; RDMA gather rank 1 of 4: 8 slots x 1024 KiB, 40 MiB pinned, proxy cpu 19; link to rank 2: rocep1s0f1(gid 5, 10.10.23.21) roceP2p1s0f1(gid 5, 10.10.24.21); link to rank 0: rocep1s0f0(gid 3, 10.10.12.21) roceP2p1s0f0(gid 3, 10.10.13.21); relays rank 0 to rank 2
+rank 1 bulk: RDMA bulk gather rank 1 of 4: 8 slots x 4096 KiB (window 4), relay split, 160 MiB pinned, proxy cpu 18; link to rank 2: rocep1s0f1(gid 5) roceP2p1s0f1(gid 5); link to rank 0: rocep1s0f0(gid 3) roceP2p1s0f0(gid 3)
+rank 2 bulk: init 3.0 s; RDMA gather rank 2 of 4: 8 slots x 1024 KiB, 40 MiB pinned, proxy cpu 19; link to rank 3: rocep1s0f0(gid 5, 10.10.34.31) roceP2p1s0f0(gid 5, 10.10.35.31); link to rank 1: rocep1s0f1(gid 5, 10.10.23.31) roceP2p1s0f1(gid 5, 10.10.24.31); relays rank 3 to rank 1
+rank 2 bulk: RDMA bulk gather rank 2 of 4: 8 slots x 4096 KiB (window 4), relay split, 160 MiB pinned, proxy cpu 18; link to rank 3: rocep1s0f0(gid 5) roceP2p1s0f0(gid 5); link to rank 1: rocep1s0f1(gid 5) roceP2p1s0f1(gid 5)
+rank 3 bulk: init 0.6 s; RDMA gather rank 3 of 4: 8 slots x 1024 KiB, 40 MiB pinned, proxy cpu 19; link to rank 0: rocep1s0f1(gid 5, 10.10.14.41) roceP2p1s0f1(gid 5, 10.10.15.41); link to rank 2: rocep1s0f0(gid 5, 10.10.34.41) roceP2p1s0f0(gid 5, 10.10.35.41); relays rank 2 to rank 0
+rank 3 bulk: RDMA bulk gather rank 3 of 4: 8 slots x 4096 KiB (window 4), relay split, 160 MiB pinned, proxy cpu 18; link to rank 0: rocep1s0f1(gid 5) roceP2p1s0f1(gid 5); link to rank 2: rocep1s0f0(gid 5) roceP2p1s0f0(gid 5)
+finish lines: 4 (4 per mode expected); proofs per mode: bulk=['82de2eeeb0ccf509']

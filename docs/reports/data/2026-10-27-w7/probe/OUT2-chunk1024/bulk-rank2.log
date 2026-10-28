@@ -1,0 +1,14 @@
+{"rank":2,"mode":"rdma+bulk","event":"init","seconds":1.909,"ring":"RDMA gather rank 2 of 4: 8 slots x 1024 KiB, 40 MiB pinned, proxy cpu 19; link to rank 3: rocep1s0f0(gid 5, 10.10.34.31) roceP2p1s0f0(gid 5, 10.10.35.31); link to rank 1: rocep1s0f1(gid 5, 10.10.23.31) roceP2p1s0f1(gid 5, 10.10.24.31); relays rank 3 to rank 1","bulk":"RDMA bulk gather rank 2 of 4: 8 slots x 1024 KiB (window 4), relay split, 40 MiB pinned, proxy cpu 18; link to rank 3: rocep1s0f0(gid 5) roceP2p1s0f0(gid 5); link to rank 1: rocep1s0f1(gid 5) roceP2p1s0f1(gid 5)"}
+{"rank":2,"mode":"rdma+bulk","op":"gather_inplace","bytes":1048576,"p50_us":176.96,"p99_us":230.98,"max_us":230.98,"mean_us":172.67,"out_gbs":24.29,"digest":"4369a29c20dc9199"}
+{"rank":2,"mode":"rdma+bulk","op":"gather_inplace","bytes":2097152,"p50_us":295.54,"p99_us":344.31,"max_us":344.31,"mean_us":291.29,"out_gbs":28.80,"digest":"c9c0c45326bc6baf"}
+{"rank":2,"mode":"rdma+bulk","op":"gather_inplace","bytes":4194304,"p50_us":602.39,"p99_us":707.04,"max_us":707.04,"mean_us":576.40,"out_gbs":29.11,"digest":"497e44af7ae7a633"}
+{"rank":2,"mode":"rdma+bulk","op":"gather_inplace","bytes":10485760,"p50_us":1408.71,"p99_us":1494.70,"max_us":1494.70,"mean_us":1408.24,"out_gbs":29.78,"digest":"0d26de5f0ea49f1f"}
+{"rank":2,"mode":"rdma+bulk","op":"gather_inplace","bytes":20971520,"p50_us":2798.25,"p99_us":2931.11,"max_us":2931.11,"mean_us":2791.46,"out_gbs":30.05,"digest":"c839912b5499b5a4"}
+{"rank":2,"mode":"rdma+bulk","op":"gather_inplace","bytes":41943040,"p50_us":5541.02,"p99_us":5700.28,"max_us":5700.28,"mean_us":5545.30,"out_gbs":30.25,"digest":"953de9863abba9df"}
+{"rank":2,"mode":"rdma+bulk","op":"reduce_bf16","bytes":1048576,"p50_us":186.34,"p99_us":208.05,"max_us":208.05,"mean_us":170.04,"out_gbs":24.67,"digest":"f8dd97b0bc4c1c11"}
+{"rank":2,"mode":"rdma+bulk","op":"reduce_bf16","bytes":2097152,"p50_us":316.72,"p99_us":400.48,"max_us":400.48,"mean_us":317.25,"out_gbs":26.44,"digest":"e78a8f1c1ef109ec"}
+{"rank":2,"mode":"rdma+bulk","op":"reduce_bf16","bytes":4194304,"p50_us":655.59,"p99_us":836.76,"max_us":836.76,"mean_us":638.14,"out_gbs":26.29,"digest":"6f558a780178a577"}
+{"rank":2,"mode":"rdma+bulk","op":"reduce_bf16","bytes":10485760,"p50_us":1629.23,"p99_us":1790.41,"max_us":1790.41,"mean_us":1627.94,"out_gbs":25.76,"digest":"b7fcdc944d08fc15"}
+{"rank":2,"mode":"rdma+bulk","op":"reduce_bf16","bytes":20971520,"p50_us":3267.88,"p99_us":3404.25,"max_us":3404.25,"mean_us":3247.98,"out_gbs":25.83,"digest":"bda8ee12fe24a751"}
+{"rank":2,"mode":"rdma+bulk","op":"reduce_bf16","bytes":41943040,"p50_us":6553.91,"p99_us":6653.08,"max_us":6653.08,"mean_us":6537.90,"out_gbs":25.66,"digest":"80b30330a246277f"}
+{"rank":2,"mode":"rdma+bulk","event":"finish","proof":"82de2eeeb0ccf509"}

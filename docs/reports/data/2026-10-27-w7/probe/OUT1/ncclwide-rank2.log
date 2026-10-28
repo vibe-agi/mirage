@@ -1,0 +1,14 @@
+{"rank":2,"mode":"nccl","event":"init","seconds":3.558,"ring":"","bulk":""}
+{"rank":2,"mode":"nccl","op":"gather_inplace","bytes":1048576,"p50_us":401.35,"p99_us":765.32,"max_us":765.32,"mean_us":258.27,"out_gbs":16.24,"digest":"4369a29c20dc9199"}
+{"rank":2,"mode":"nccl","op":"gather_inplace","bytes":2097152,"p50_us":601.33,"p99_us":1107.03,"max_us":1107.03,"mean_us":493.40,"out_gbs":17.00,"digest":"c9c0c45326bc6baf"}
+{"rank":2,"mode":"nccl","op":"gather_inplace","bytes":4194304,"p50_us":1021.72,"p99_us":1471.76,"max_us":1471.76,"mean_us":947.96,"out_gbs":17.70,"digest":"497e44af7ae7a633"}
+{"rank":2,"mode":"nccl","op":"gather_inplace","bytes":10485760,"p50_us":2407.71,"p99_us":2794.55,"max_us":2794.55,"mean_us":2585.95,"out_gbs":16.22,"digest":"0d26de5f0ea49f1f"}
+{"rank":2,"mode":"nccl","op":"gather_inplace","bytes":20971520,"p50_us":4775.59,"p99_us":5143.81,"max_us":5143.81,"mean_us":4699.17,"out_gbs":17.85,"digest":"c839912b5499b5a4"}
+{"rank":2,"mode":"nccl","op":"gather_inplace","bytes":41943040,"p50_us":9346.17,"p99_us":9719.02,"max_us":9719.02,"mean_us":9474.33,"out_gbs":17.71,"digest":"953de9863abba9df"}
+{"rank":2,"mode":"nccl","op":"reduce_bf16","bytes":1048576,"p50_us":353.30,"p99_us":780.23,"max_us":780.23,"mean_us":273.97,"out_gbs":15.31,"digest":"f8dd97b0bc4c1c11"}
+{"rank":2,"mode":"nccl","op":"reduce_bf16","bytes":2097152,"p50_us":514.08,"p99_us":1051.42,"max_us":1051.42,"mean_us":523.77,"out_gbs":16.02,"digest":"e78a8f1c1ef109ec"}
+{"rank":2,"mode":"nccl","op":"reduce_bf16","bytes":4194304,"p50_us":1004.10,"p99_us":1357.51,"max_us":1357.51,"mean_us":1021.59,"out_gbs":16.42,"digest":"6f558a780178a577"}
+{"rank":2,"mode":"nccl","op":"reduce_bf16","bytes":10485760,"p50_us":2666.42,"p99_us":2920.21,"max_us":2920.21,"mean_us":2590.33,"out_gbs":16.19,"digest":"b7fcdc944d08fc15"}
+{"rank":2,"mode":"nccl","op":"reduce_bf16","bytes":20971520,"p50_us":5199.19,"p99_us":5805.50,"max_us":5805.50,"mean_us":5146.18,"out_gbs":16.30,"digest":"bda8ee12fe24a751"}
+{"rank":2,"mode":"nccl","op":"reduce_bf16","bytes":41943040,"p50_us":10590.85,"p99_us":11883.15,"max_us":11883.15,"mean_us":10356.01,"out_gbs":16.20,"digest":"80b30330a246277f"}
+{"rank":2,"mode":"nccl","event":"finish","proof":"82de2eeeb0ccf509"}
