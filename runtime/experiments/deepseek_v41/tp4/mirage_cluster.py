@@ -618,6 +618,15 @@ def _socket_env(values: List[str], collective: str = "socket") -> Tuple[List[str
     return [v for v in values if v not in dropped] + forced, dropped
 
 
+def virtual_collective(cluster: dict) -> str:
+    """The collective of machines hosting several ranks: serve.collective, else by measurement (window 8,
+    2026-10-28): stream on one machine (+25 % decode over socket), socket on two (stream within noise)."""
+    chosen = (cluster.get("serve") or {}).get("collective")
+    if chosen:
+        return chosen
+    return "stream" if len(cluster["machines"]) == 1 else "socket"
+
+
 def socket_collective(cluster: dict) -> bool:
     """True when a stage repeats a machine (virtual ranks): every rank then runs MIRAGE_V41_COLLECTIVE=socket."""
     return any(st["virtual"] for st in cluster["stages"])
@@ -655,7 +664,10 @@ def render_conf(cluster: dict) -> str:
     if lanes:
         env, dropped = _pipeline_env(env)
     elif socket:
-        env, dropped = _socket_env(env, serve.get("collective") or "socket")
+        collective = virtual_collective(cluster)
+        env, dropped = _socket_env(env, collective)
+        if collective == "stream":  # window 8: a lazily loaded kernel's first launch can block behind a peer's wait
+            env.append("CUDA_MODULE_LOADING=EAGER")
     lines = [
         "# Rendered by mirage_cluster.py from %s (%s); do not edit: change the cluster file and" % (
             cluster.get("source", "the cluster file"), SCHEMA),
@@ -682,7 +694,7 @@ def render_conf(cluster: dict) -> str:
     if lanes:
         lines += ["LANE_PORT=%d" % lanes["port"], "LANE_ADDR=" + _arr(a for side in lanes["addr"] for a in side)]
     if socket:  # A3: follower f's ports PORT + 4 (f - 1) + {0 bootstrap, 1 session, 2 data}; ordered starts
-        lines.append("COLLECTIVE=" + (serve.get("collective") or "socket"))
+        lines.append("COLLECTIVE=" + virtual_collective(cluster))
     lines += [
         "SERVER_ADDR=" + _q(cluster["listen"]),
         "FRONTEND_RUNTIME_DIR=" + _q(paths["frontend_runtime_dir"]),
@@ -741,7 +753,7 @@ def topology_doc(cluster: dict) -> dict:
         "schema": "mirage.cluster.topology.v1", "name": cluster["name"], "machines": len(cluster["machines"]),
         "hosts_per_stage": m, "stages": p, "virtual_ranks_per_host": RANKS // m,
         "checkpoint": cluster["paths_in"]["checkpoint"], "overlay": cluster["overlay"],
-        "launchable_by_tp4_sh": True, "collective": "socket" if socket_collective(cluster) else "nccl",
+        "launchable_by_tp4_sh": True, "collective": virtual_collective(cluster) if socket_collective(cluster) else "nccl",
         "resident_states": resident_states(cluster),
         "lanes": None if not lanes else {"port": lanes["port"], "colocated": lanes["colocated"],
                                          "stage0": lanes["addr"][0], "stage1": lanes["addr"][1]},

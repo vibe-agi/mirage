@@ -158,7 +158,8 @@ for n in 1 2; do
   python3 "$HERE/mirage_cluster.py" render "$WORK/cluster$n.json" --out "$WORK/r$n" >/dev/null
   "$HERE/tp4.sh" "$WORK/r$n/tp4.conf" create > "$WORK/v$n-create.out"
   [ "$(grep -c 'docker create' "$WORK/v$n-create.out")" = 4 ] || fail "M=$n: four creates"
-  for want in '--network=host' 'MIRAGE_V41_COLLECTIVE=socket' 'MIRAGE_V41_SPAN_WINDOWS=0' 'MIRAGE_V41_FOLLOWER_AHEAD=0' \
+  coll=socket; [ "$n" = 1 ] && coll=stream  # measured defaults (window 8)
+  for want in '--network=host' "MIRAGE_V41_COLLECTIVE=$coll" 'MIRAGE_V41_SPAN_WINDOWS=0' 'MIRAGE_V41_FOLLOWER_AHEAD=0' \
               'MIRAGE_V41_RDMA_GATHER=0' 'MIRAGE_V41_SHARED_SPLIT=0' "MIRAGE_SESSION_RESIDENT_STATES=$n" \
               "MIRAGE_V41_RESIDENT_STATES=$n"; do
     [ "$(grep -c -F -- "$want" "$WORK/v$n-create.out")" = 4 ] || fail "M=$n: every rank needs $want"

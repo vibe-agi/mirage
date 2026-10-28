@@ -75,7 +75,7 @@ Every stage computes the TP4 arithmetic (four ranks), so every machine count pro
 
 | M | (m, P) | Ranks per host |
 | --- | --- | --- |
-| 1 | (1, 1) | 4 virtual (paged pools, socket collective) |
+| 1 | (1, 1) | 4 virtual (paged pools, stream-ordered collective by default) |
 | 2 | (2, 1) | 2 virtual (paged pools, socket collective) |
 | 4 | (4, 1) | 1 |
 | 8 | (4, 2) | 1 per stage: 8 machines, or 2 per host on 4 machines (8 processes) |

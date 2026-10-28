@@ -274,10 +274,12 @@ def test_virtual_rank_topologies_render_a_socket_collective_conf(machines, tmp_p
         assert c["HOSTS"] == ["node0", "node0", "node1", "node1"]
         assert c["LEADER_ADDR"] == ["-", "127.0.0.1", "10.1.0.1", "10.1.0.1"]
         assert c["FOLLOWER_ADDR"] == ["-", "127.0.0.2", "10.1.0.2", "10.1.0.2"]
-    assert c["COLLECTIVE"] == "socket" and c["RESIDENT_STATES"] == str(machines) and c["PIPELINE_STAGES"] == "1"
-    assert c["EXTRA_RANK_ENV"] == ["MIRAGE_V41_EVICT=lfu"] + list(mc.SOCKET_ENV)
+    want = "stream" if machines == 1 else "socket"  # measured defaults (window 8)
+    assert c["COLLECTIVE"] == want and c["RESIDENT_STATES"] == str(machines) and c["PIPELINE_STAGES"] == "1"
+    forced = ["MIRAGE_V41_COLLECTIVE=" + want if v == "MIRAGE_V41_COLLECTIVE=socket" else v for v in mc.SOCKET_ENV]
+    assert c["EXTRA_RANK_ENV"] == ["MIRAGE_V41_EVICT=lfu"] + forced + (["CUDA_MODULE_LOADING=EAGER"] if want == "stream" else [])
     topo = json.loads((tmp_path / "topology.json").read_text())
-    assert topo["virtual_ranks_per_host"] == 4 // mc.topology(machines)[0] and topo["collective"] == "socket"
+    assert topo["virtual_ranks_per_host"] == 4 // mc.topology(machines)[0] and topo["collective"] == ("stream" if machines == 1 else "socket")
     assert "COLLECTIVE" not in PRODUCTION.read_text()  # four Sparks: NCCL, unchanged
 
 
@@ -725,7 +727,8 @@ def test_deploy_dry_run_virtual_ranks(machines, tmp_path):
     out = r.stdout
     assert not [q for q in queries if STATE_CHANGE.search(q)]
     assert out.count("docker create") == 4 and out.count("--network=host") == 4
-    assert out.count("MIRAGE_V41_COLLECTIVE=socket") == 4 and "--restart=unless-stopped" not in out
+    want = "stream" if machines == 1 else "socket"
+    assert out.count("MIRAGE_V41_COLLECTIVE=" + want) == 4 and "--restart=unless-stopped" not in out
     assert "MIRAGE_SESSION_RESIDENT_STATES=%d" % machines in out
     assert ("--cluster 127.0.0.1,127.0.0.1,127.0.0.1 127.0.0.2,127.0.0.3,127.0.0.4 20000,20004,20008" if machines == 1 else
             "--cluster 127.0.0.1,10.1.0.1,10.1.0.1 127.0.0.2,10.1.0.2,10.1.0.2 20000,20004,20008") in out
