@@ -402,3 +402,135 @@ def test_evaluation_pairs_base_and_candidate(tmp_path, world):
     cand = torch.load(tmp_path / "out" / "candidate" / "00-held0.pt", weights_only=True)
     assert torch.equal(base["anchors"], cand["anchors"]) and not torch.equal(base["drafts"], cand["drafts"])
     assert results["00-held0"]["paired"]["tokens_per_verify_k5"][0] == results["00-held0"]["base"]["mean_tokens_per_verify_k5"]
+
+
+# ---- D1: compact traces, the batched hold-out recorder, checkpoint-dtype export -------------------
+
+WINDOW = TINY["window_size"]
+
+
+def compact(seq, row_base):
+    """The w2_convert form of a full sequence: rows from row_base only."""
+    return dt.Sequence(list(seq.tokens), seq.main_hidden[row_base:].clone(), seq.prefill, dict(seq.meta),
+                       dict(seq.topk), row_base)
+
+
+def test_compact_sequences_train_like_full_ones(trainer, world):
+    full = sequence(world, prefill=13)
+    small = compact(full, 13 - WINDOW)
+    assert small.anchors == full.anchors and small.positions == full.positions
+    assert torch.equal(small.full_main_hidden()[small.row_base:], full.main_hidden[small.row_base:])
+    anchors = full.anchors[:6]
+    a, _ = dt.step_loss(trainer, full, anchors, 0.0, None)
+    b, _ = dt.step_loss(trainer, small, anchors, 0.0, None)
+    assert torch.equal(a.detach(), b.detach())
+    with pytest.raises(ValueError, match="outside the stored"):
+        compact(full, 13 - WINDOW + 1).rows(13 - WINDOW, 20)
+
+
+def test_batched_holdout_recorder_equals_the_reference(world):
+    import dspark_holdout_eval as he
+
+    modules = fresh(world)
+    full = sequence(world, prefill=13)
+    steps = dr.record(dr.DSparkReference(modules), full.main_hidden, full.tokens, full.prefill)
+    t = dt.DraftTrainer(modules)
+    try:
+        recorded = he.record_trace(t, compact(full, 13 - WINDOW), batch=5)
+    finally:
+        t.release()
+    assert recorded["anchors"] == [s.anchor for s in steps]
+    assert recorded["drafts"] == [list(s.tokens) for s in steps]
+    reference = [dr.accepted_drafts(s, full.tokens) for s in steps]
+    assert he.accepted_counts(recorded["drafts"], recorded["anchors"], full.tokens) == reference
+    assert [he.confidence_k(c) for c in recorded["confidence"]] == [dr.confidence_k(s.confidence) for s in steps]
+
+
+def test_cli_d1_chain_compact_traces_eval_and_patched_source(tmp_path, world):
+    """The d1_finetune.sh chain on CPU: compact traces -> train (time budget) -> holdout eval of
+    both arms -> compare -> ft patch -> patched source; the drafter loaded from the patched source
+    alone drafts exactly what the checkpoint + overrides draft."""
+    from safetensors.torch import save_file
+
+    import dspark_ft_export as fx
+    import dspark_holdout_eval as he
+
+    official, _, tensors, hidden, tokens = world
+    root = Path(official.__file__).resolve().parents[1]
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    save_file({k: v.contiguous() for k, v in tensors.items()}, str(ckpt / "m.safetensors"))
+    (ckpt / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {k: "m.safetensors" for k in tensors}}))
+    model = ["--official", str(root), "--checkpoint", str(ckpt), "--device", "cpu",
+             "--kernel-override", str(root.parent / "kernel_stub.py"), "--max-seq-len", "64"]
+
+    def save_compact(path, toks, prefill, group):
+        base = prefill - WINDOW
+        torch.save({"kind": "mirage.d1.compact-trace", "schema": 1, "tokens": torch.tensor(toks, dtype=torch.int64),
+                    "main_hidden": hidden[base:].clone(), "row_base": base, "prefill": prefill,
+                    "meta": {"group": group}}, path)
+
+    g = torch.Generator().manual_seed(5)
+    held = [tmp_path / "h-greedy.pt", tmp_path / "h-sampled.pt"]
+    save_compact(held[0], tokens, 13, "holdout")
+    save_compact(held[1], torch.randint(0, 500, (41,), generator=g).tolist(), 20, "holdout_sampled")
+    train = tmp_path / "t.pt"
+    save_compact(train, torch.randint(0, 500, (41,), generator=g).tolist(), 10, "train")
+    holdout = tmp_path / "holdout.json"
+    assert dt.main(["holdout", "--traces", *map(str, held), "--output", str(holdout), "--ngram", "16"]) == 0
+    stopped = tmp_path / "stopped.pt"
+    assert dt.main(["train", *model, "--traces", str(train), "--holdout", str(holdout), "--output", str(stopped),
+                    "--steps", "50", "--max-seconds", "1e-9"]) == 0
+    meta = json.loads(Path(str(stopped) + ".json").read_text())
+    assert meta["stopped_by"] == "max_seconds" and meta["steps_done"] == 0
+    trained = tmp_path / "trained.pt"
+    assert dt.main(["train", *model, "--traces", str(train), "--holdout", str(holdout), "--output", str(trained),
+                    "--steps", "4", "--batch", "6", "--lr", "3e-3", "--log-jsonl", str(tmp_path / "steps.jsonl")]) == 0
+    assert len((tmp_path / "steps.jsonl").read_text().splitlines()) == 4
+    rec = ["record", *model, "--holdout", str(holdout), "--batch", "5"]
+    assert he.main([*rec, "--output", str(tmp_path / "base.json")]) == 0
+    assert he.main([*rec, "--weights", str(trained), "--output", str(tmp_path / "cand.json")]) == 0
+    code = he.main(["compare", str(tmp_path / "base.json"), str(tmp_path / "cand.json"),
+                    "--output", str(tmp_path / "decision.json")])
+    decision = json.loads((tmp_path / "decision.json").read_text())
+    assert code == (0 if decision["decision"]["ship"] else 10)
+    assert decision["groups"]["holdout"]["base"]["anchors"] == 40 - 12
+    assert decision["groups"]["holdout_sampled"]["base"]["anchors"] == 40 - 19
+
+    patch = tmp_path / "ft-patch.safetensors"
+    assert fx.main(["patch", "--overrides", str(trained), "--checkpoint", str(ckpt), "--output", str(patch)]) == 0
+    report = json.loads((tmp_path / "ft-patch.json").read_text())
+    assert report["changed"] > 0 and all(r["name"].startswith("mtp.") for r in report["tensors"])
+    receipt = {"kind": fx.SHARD_RECEIPT_KIND, "files": {"m.safetensors": {
+        "bytes": (ckpt / "m.safetensors").stat().st_size, "sha256": fx.sha256_file(ckpt / "m.safetensors"),
+        "identity": fx.identity(ckpt / "m.safetensors")}}}
+    (tmp_path / "shards.json").write_text(json.dumps(receipt))
+    source = tmp_path / "source"
+    assert fx.main(["source", "--checkpoint", str(ckpt), "--patch", str(patch), "--receipt",
+                    str(tmp_path / "shards.json"), "--output", str(source)]) == 0
+    model_ft = [a if a != str(ckpt) else str(source) for a in model]
+    assert he.main(["record", *model_ft, "--holdout", str(holdout), "--batch", "5",
+                    "--output", str(tmp_path / "ft.json")]) == 0
+    cand = json.loads((tmp_path / "cand.json").read_text())["traces"]
+    ft = json.loads((tmp_path / "ft.json").read_text())["traces"]
+    assert {n: v["drafts"] for n, v in ft.items()} == {n: v["drafts"] for n, v in cand.items()}
+    assert {n: v["confidence"] for n, v in ft.items()} == {n: v["confidence"] for n, v in cand.items()}
+
+
+def test_export_rounds_to_the_checkpoint_dtypes(world):
+    t = dt.DraftTrainer(fresh(world))
+    try:
+        with torch.no_grad():
+            norm = t.parameters_by_name()["mtp.0.attn_norm.weight"]
+            norm.add_(1e-3 * torch.arange(norm.numel(), dtype=norm.dtype))  # FP32 values off the BF16 grid
+        plain = t.export()
+        shipped = t.export({"mtp.0.attn_norm.weight": torch.bfloat16})
+    finally:
+        t.release()
+    assert plain["mtp.0.attn_norm.weight"].dtype == norm.dtype
+    assert shipped["mtp.0.attn_norm.weight"].dtype == torch.bfloat16
+    assert torch.equal(shipped["mtp.0.attn_norm.weight"], plain["mtp.0.attn_norm.weight"].bfloat16())
+    modules = fresh(world)
+    modules.load_overrides(shipped)  # BF16 into the FP32 parameter: widened, what the package holds
+    loaded = dict(modules.own_parameters())["mtp.0.attn_norm.weight"]
+    assert torch.equal(loaded, shipped["mtp.0.attn_norm.weight"].to(loaded.dtype))

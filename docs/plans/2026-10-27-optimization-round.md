@@ -79,3 +79,9 @@ build machine in windows, gates, and decides. Results and decisions are appended
   indexer candidates); real Claude CLI text spreads over many Experts and candidate blocks. Workload, not a defect →
   **the prefill benchmark is the real replays** (btool-17 4.8K, btool-19 27K, edit-00 38K; cold TTFT 3.07 / 11.06 /
   15.02 s at M0) plus the probe's follow-up turn; synthetic sizes only as a secondary curve.
+- **D1 prep (offline, 2026-10-27, branch `opt/d1-finetune`).** The fine-tune pilot is packaged for one window on
+  bc70 (`tp4/d1_finetune.sh all`, ~2.5 h incl. a 90 min training budget): W2 converter finished (compact traces,
+  hold-out guard, sha256 manifest), batched hold-out eval with the ship rule (sampled tokens/verify ≥ +3 % and no
+  greedy drop), export to a patched checkpoint source the unchanged H8 build packages (`h8_bc70.sh FT_PATCH=`; same
+  sizes, so the H8 reserve). Runbook, hyperparameters and risks: `2026-10-27-d1-drafter-finetune.md`. No GPU step has
+  run yet.

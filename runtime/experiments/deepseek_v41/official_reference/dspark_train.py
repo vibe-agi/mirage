@@ -63,6 +63,7 @@ import json
 import math
 import random
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -387,8 +388,13 @@ class DraftTrainer:
 
     # export --------------------------------------------------------------------------------
     @torch.no_grad()
-    def export(self) -> dict[str, torch.Tensor]:
-        """Checkpoint-format tensors of every trained parameter (FP8 weights + UE8M0 scales)."""
+    def export(self, dtypes: dict[str, torch.dtype] | None = None) -> dict[str, torch.Tensor]:
+        """Checkpoint-format tensors of every trained parameter (FP8 weights + UE8M0 scales).
+
+        ``dtypes`` (checkpoint name -> the checkpoint's dtype, e.g. from Checkpoint.info): the
+        non-FP8 tensors are rounded to it (round-to-nearest-even), so a BF16 norm the official
+        model widens to FP32 ships, and is evaluated, as the BF16 the package will hold. Without
+        it the parameter's own dtype is kept (the Markov / confidence heads: BF16)."""
         out: dict[str, torch.Tensor] = {}
         for name, param in self.parameters_by_name().items():
             if name.startswith(FROZEN_PREFIXES) or is_routed_expert(name):
@@ -402,6 +408,9 @@ class DraftTrainer:
                 dtype = torch.bfloat16 if param.dtype == torch.bfloat16 else param.dtype
                 if name.endswith(("markov_head.head.weight", "confidence_head.proj.weight")):
                     dtype = torch.bfloat16  # BF16 in the checkpoint, widened by the official model
+                if dtypes is not None and name in dtypes:
+                    dtype = dtypes[name]
+                    require(dtype in (torch.bfloat16, torch.float32), f"{name}: checkpoint dtype {dtype}")
                 out[name] = param.data.to(dtype).cpu().clone()
         return out
 
@@ -410,17 +419,39 @@ class DraftTrainer:
 
 @dataclass
 class Sequence:
+    """A training / evaluation trace. ``main_hidden`` holds rows ``row_base .. N-1`` (a full
+    trace.pt: row_base 0; a w2_convert compact trace: the first exported row)."""
     tokens: list[int]
     main_hidden: torch.Tensor
     prefill: int
     meta: dict
     topk: dict[int, tuple[torch.Tensor, torch.Tensor, float, float, float, int]] = field(default_factory=dict)
+    row_base: int = 0
+
+    @property
+    def positions(self) -> int:
+        """N: positions 0 .. N-1 have a row (tokens holds N + 1 ids)."""
+        return len(self.tokens) - 1
 
     @property
     def anchors(self) -> list[int]:
         """Anchors P with at least one label (tokens[P + 2] exists)."""
-        n = self.main_hidden.size(0)
+        n = self.positions
         return [q for q in range(self.prefill - 1, n) if q + 2 <= n]
+
+    def rows(self, first: int, last: int) -> torch.Tensor:
+        """main_hidden rows of positions first .. last (inclusive)."""
+        require(self.row_base <= first <= last < self.positions,
+                f"rows {first}..{last} outside the stored {self.row_base}..{self.positions - 1}")
+        return self.main_hidden[first - self.row_base:last + 1 - self.row_base]
+
+    def full_main_hidden(self) -> torch.Tensor:
+        """[N, 3*dim] with zeros below row_base: what dspark_reference.record reads."""
+        if self.row_base == 0:
+            return self.main_hidden
+        full = torch.zeros(self.positions, self.main_hidden.size(1), dtype=self.main_hidden.dtype)
+        full[self.row_base:] = self.main_hidden
+        return full
 
 
 def prompt_digest(tokens: list[int], prefill: int) -> str:
@@ -428,8 +459,11 @@ def prompt_digest(tokens: list[int], prefill: int) -> str:
 
 
 def load_sequence(path: Path) -> Sequence:
+    """A trace.pt (main_hidden_trace.write_pt) or a compact training trace (w2_convert)."""
     value = torch.load(path, map_location="cpu", weights_only=True)
     tokens = [int(t) for t in value["tokens"].tolist()]
+    row_base = int(value.get("row_base", 0))
+    require(value["main_hidden"].size(0) == len(tokens) - 1 - row_base, f"{path}: main_hidden rows differ")
     topk = {}
     if "topk" in value:
         t = value["topk"]
@@ -437,7 +471,8 @@ def load_sequence(path: Path) -> Sequence:
             temperature, top_p, top_k = t["sampling"][j].tolist()
             topk[int(position)] = (t["ids"][j], t["logits"][j], float(t["logsumexp"][j]), temperature, top_p,
                                    int(top_k))
-    return Sequence(tokens, value["main_hidden"], int(value["prefill"]), dict(value.get("meta", {})), topk)
+    return Sequence(tokens, value["main_hidden"], int(value["prefill"]), dict(value.get("meta", {})), topk,
+                    row_base)
 
 
 HOLDOUT_NGRAM = 64
@@ -578,7 +613,7 @@ def step_loss(trainer: DraftTrainer, sequence: Sequence, anchors: list[int], sel
     rows, win = trainer.args.dspark_block_size, trainer.args.window_size
     first = max(0, min(anchors) - win + 1)
     last = max(anchors)
-    windows = trainer.window_kv(sequence.main_hidden[first:last + 1].to(device), first)
+    windows = trainer.window_kv(sequence.rows(first, last).to(device), first)
     anchor_t = torch.tensor(anchors, dtype=torch.long, device=device)
     inputs = torch.tensor([sequence.tokens[p + 1] for p in anchors], dtype=torch.long, device=device)
     labels, sampled = batch_labels(sequence, anchors, rows, device)
@@ -616,7 +651,7 @@ def refit_loss(trainer: DraftTrainer, sequence: Sequence, anchors: list[int]) ->
     rows, win = trainer.args.dspark_block_size, trainer.args.window_size
     first = max(0, min(anchors) - win + 1)
     with torch.no_grad():
-        windows = trainer.window_kv(sequence.main_hidden[first:max(anchors) + 1].to(device), first)
+        windows = trainer.window_kv(sequence.rows(first, max(anchors)).to(device), first)
     anchor_t = torch.tensor(anchors, dtype=torch.long, device=device)
     inputs = torch.tensor([sequence.tokens[p + 1] for p in anchors], dtype=torch.long, device=device)
     labels, _ = batch_labels(sequence, anchors, rows, device)
@@ -716,9 +751,16 @@ def _cli_train(ns, refit: bool) -> int:
         print(json.dumps({"holdout": holdout, "world": world}), flush=True)
     trainer = DraftTrainer(_load_modules(ns), train_confidence=refit)
     optimizer = MasterAdamW(trainer.trainable(), lr=ns.lr)
+    # Sequences are drawn in proportion to their anchors (a long generation is not under-sampled).
+    weights = [len(s.anchors) for _, s in data]
     log = []
+    started = time.monotonic()
+    stopped_by = "steps"
     for step in range(ns.steps):
-        path, sequence = rng.choice(data)
+        if ns.max_seconds and _stop(time.monotonic() - started > ns.max_seconds):
+            stopped_by = "max_seconds"
+            break
+        path, sequence = rng.choices(data, weights=weights)[0]
         anchors = sorted(rng.sample(sequence.anchors, min(ns.batch, len(sequence.anchors))))
         optimizer.zero_grad()
         if refit:
@@ -728,21 +770,45 @@ def _cli_train(ns, refit: bool) -> int:
         loss.backward()
         grad_norm = optimizer.step()
         entry = {"step": step, "loss": float(loss.detach()), "grad_norm": grad_norm, "trace": str(path),
+                 "seconds": round(time.monotonic() - started, 1),
                  **{k: sum(v) / len(v) for k, v in stats.items() if v}}
         log.append(entry)
         if rank == 0 and step % ns.log_every == 0:
             print(json.dumps(entry), flush=True)
     if rank != 0:
         return 0
-    torch.save(trainer.export(), ns.output)
+    from official_source import Checkpoint
+
+    checkpoint = Checkpoint(ns.checkpoint)
+    names = [n for n in trainer.parameters_by_name() if checkpoint.has(n)]
+    dtypes = {n: getattr(torch, checkpoint.info(n)[0]) for n in names}
+    torch.save(trainer.export(dtypes), ns.output)
+    tail = log[-50:]
     Path(str(ns.output) + ".json").write_text(json.dumps({
         "kind": "mirage.d4.dspark-overrides", "phase": "refit" if refit else "train", "steps": ns.steps,
+        "steps_done": len(log), "stopped_by": stopped_by, "seconds": round(time.monotonic() - started, 1),
+        "max_seconds": ns.max_seconds,
         "world": world, "batch": ns.batch, "lr": ns.lr, "self_feed": getattr(ns, "self_feed", 0.0), "seed": ns.seed,
         "traces": [str(p) for p, _ in data], "holdout": {"path": str(ns.holdout), **holdout},
         "base_weights": str(ns.weights) if getattr(ns, "weights", None) else None,
         "anchors": sum(len(s.anchors) for _, s in data), "topk_rows": sum(len(s.topk) for _, s in data),
-        "head_numerics": ns.head_numerics, "loss_last": log[-1]["loss"] if log else None}, indent=1))
+        "head_numerics": ns.head_numerics, "loss_last": log[-1]["loss"] if log else None,
+        "loss_tail_mean": sum(e["loss"] for e in tail) / len(tail) if tail else None,
+        "loss_head_mean": sum(e["loss"] for e in log[:50]) / len(log[:50]) if log else None}, indent=1))
+    if ns.log_jsonl:
+        Path(ns.log_jsonl).write_text("".join(json.dumps(e) + "\n" for e in log))
     return 0
+
+
+def _stop(local: bool) -> bool:
+    """One stop decision for every data-parallel rank (rank 0's clock decides)."""
+    import torch.distributed as dist
+
+    if not (dist.is_available() and dist.is_initialized()):
+        return local
+    flag = torch.tensor([1 if local else 0], device="cuda" if torch.cuda.is_available() else "cpu")
+    dist.broadcast(flag, 0)
+    return bool(flag.item())
 
 
 def compare_forward(trainer: DraftTrainer, sequence: Sequence, steps: list, batch: int = 32) -> dict:
@@ -757,7 +823,7 @@ def compare_forward(trainer: DraftTrainer, sequence: Sequence, steps: list, batc
             chunk = steps[i:i + batch]
             anchors = [s.anchor for s in chunk]
             first = max(0, min(anchors) - win + 1)
-            windows = trainer.window_kv(sequence.main_hidden[first:max(anchors) + 1].to(device), first)
+            windows = trainer.window_kv(sequence.rows(first, max(anchors)).to(device), first)
             inputs = torch.tensor([s.input_token for s in chunk], device=device)
             logits, confidence, drafts = trainer.forward(
                 windows, first, torch.tensor(anchors, device=device), inputs, None)
@@ -781,7 +847,7 @@ def _cli_check(ns) -> int:
         install_gb10_sparse_attention(modules.official, torch)
     sequence = load_sequence(ns.trace)
     reference = dr.DSparkReference(modules)
-    steps = dr.record(reference, sequence.main_hidden, sequence.tokens, sequence.prefill, ns.limit)
+    steps = dr.record(reference, sequence.full_main_hidden(), sequence.tokens, sequence.prefill, ns.limit)
     trainer = DraftTrainer(modules)
     result = compare_forward(trainer, sequence, steps, ns.batch)
     result.update({"trace": str(ns.trace), "weights": str(ns.weights) if ns.weights else None,
@@ -816,6 +882,9 @@ def main(argv: list[str] | None = None) -> int:
         cmd.add_argument("--log-every", type=int, default=10)
         cmd.add_argument("--max-drop", type=float, default=0.5,
                          help="fail when more than this share of the training sequences leak into the hold-out")
+        cmd.add_argument("--max-seconds", type=float, default=0.0,
+                         help="wall-clock budget: stop after the step that crosses it (0 = steps only)")
+        cmd.add_argument("--log-jsonl", type=Path, help="every step's log entry")
         if name == "train":
             cmd.add_argument("--self-feed", type=float, default=0.25)
     chk = sub.add_parser("check", help="the training forward against the reference recorder")

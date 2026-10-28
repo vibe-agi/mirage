@@ -71,7 +71,11 @@ def evaluate(modules: dr.DraftModules, traces: list[Path], overrides: dict | Non
     loaded = []
     for path in traces:
         trace = torch.load(path, map_location="cpu", weights_only=True)
-        loaded.append((path, [int(t) for t in trace["tokens"].tolist()], trace["main_hidden"], int(trace["prefill"])))
+        # A w2_convert compact trace stores rows from row_base only: expanded per trace when recorded.
+        from w2_convert import expand_main_hidden
+
+        loaded.append((path, [int(t) for t in trace["tokens"].tolist()], trace,
+                       int(trace["prefill"])))
     names = [f"{i:02d}-{path.stem}" for i, (path, *_rest) in enumerate(loaded)]
     results: dict[str, dict] = {}
     arms = [("base", None)] + ([("candidate", overrides)] if overrides is not None else [])
@@ -84,7 +88,7 @@ def evaluate(modules: dr.DraftModules, traces: list[Path], overrides: dict | Non
         (output / arm).mkdir(parents=True, exist_ok=True)
         reference = dr.DSparkReference(modules)
         for name, (path, tokens, main_hidden, prefill) in zip(names, loaded):
-            steps = dr.record(reference, main_hidden, tokens, prefill, limit)
+            steps = dr.record(reference, expand_main_hidden(main_hidden), tokens, prefill, limit)  # one at a time
             packed = dr.pack(steps)
             packed["summary"] = dr.summarize(steps, tokens)
             packed["provenance"] = {"trace": str(path), "arm": arm}

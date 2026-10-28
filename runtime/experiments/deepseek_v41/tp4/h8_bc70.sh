@@ -18,6 +18,11 @@
 # reserve term (M12) understates it by that much, and the Rule H floor (16 GiB MemAvailable after
 # activation, enforced) is the guard. Bank bytes are unchanged (44,686,450). Never touches
 # /home/null/tp4-dspark*, /home/null/tp4-deploy, /home/null/mirage-tp4 or the service.
+#
+# D1 fine-tuned drafter (docs/plans/2026-10-27-d1-drafter-finetune.md): FT_PATCH=<ft-patch.json>
+# SOURCE=<patched source dir> RECEIPT=<that dir>/shards.json WORK=/home/null/tp4-agents/d1/ft: the
+# same build, with the view check replaced by dspark_ft_export.py check-package (same views and
+# sizes as OLD_PKG; only views cut from a patched tensor change bytes).
 set -euo pipefail
 
 SRC=${SRC:-/home/null/tp4-agents/d1/src}
@@ -49,6 +54,11 @@ sanity() {
   if docker ps --format '{{.Names}}' | grep -q mirage-tp4; then die "a rank container is up: run in a window"; fi
   grep -q "dspark-head-numerics" "$SRC/$BP" || die "$SRC lacks the H8 build flag"
   grep -q "dspark_lm_head.tp4_local_fp8.v1" "$SRC/src/mirage/adapters/deepseek_v41_dspark_plan.py" || die "$SRC lacks the H8 Plan"
+  if [ -n "${FT_PATCH:-}" ]; then  # D1: a fine-tuned drafter from a patched source (dspark_ft_export.py)
+    [ -f "$FT_PATCH" ] && [ -f "$SOURCE/ft-source.json" ] && [ "$RECEIPT" = "$SOURCE/shards.json" ] ||
+      die "FT_PATCH needs SOURCE=<dspark_ft_export.py source dir> and RECEIPT=\$SOURCE/shards.json"
+    [ -f "$SRC/runtime/experiments/deepseek_v41/official_reference/dspark_ft_export.py" ] || die "$SRC lacks dspark_ft_export.py"
+  fi
   docker image inspect "$IMAGE" >/dev/null 2>&1 || die "build image $IMAGE missing"
   if ! py -c "import numpy" 2>/dev/null; then
     "$PYENV" -c "import numpy" || die "neither the build image nor $PYENV has numpy (the FP8 head quantizer)"
@@ -68,6 +78,13 @@ dspark_rank() {
      --manifest "$MANIFEST" --workers 4 --dspark-head-numerics fp8 2>&1 | tail -1 | cut -c1-400 >&2
   local new=$stage/model/dspark
   cmp -s "$old/experts/rank$r/index.json" "$new/experts/rank$r/index.json" || die "rank $r: the Expert index differs from the live M12 one"
+  if [ -n "${FT_PATCH:-}" ]; then
+    # D1 fine-tuned drafter (SOURCE = dspark_ft_export.py's patched source): the views and sizes of
+    # $OLD_PKG (M12 + the FP8 head, or H8); bytes differ only where the source tensor is patched.
+    python3 "$SRC/runtime/experiments/deepseek_v41/official_reference/dspark_ft_export.py" check-package \
+      --old "$old/resident/index.json" --new "$new/resident/index.json" --patch "$FT_PATCH" >&2 ||
+      die "rank $r: the FT resident pack is not the current pack with only the patched views changed"
+  else
   python3 - "$old/resident/index.json" "$new/resident/index.json" "$r" <<'PY' || die "rank $r: the resident pack is not the M12 pack with the FP8 head"
 import json, sys
 old, new, r = json.load(open(sys.argv[1])), json.load(open(sys.argv[2])), int(sys.argv[3])
@@ -87,6 +104,7 @@ print(f"rank {r}: BF16 head {o[-1]['length']} B kept + FP8 {values['length'] + s
       f"pack {old['pack_bytes']} -> {new['pack_bytes']}; values {values['sha256'][:16]}… scales {scales['sha256'][:16]}…",
       file=sys.stderr)
 PY
+  fi
   say "rank $r: adopt (compile the H8 Plan) + reserve terms"
   SRC=$SRC PKG=$PKG SHIP=$SHIP IMAGE=$IMAGE SOURCE=$SOURCE MANIFEST=$MANIFEST HEAD_NUMERICS=fp8 \
     bash "$SRC/runtime/experiments/deepseek_v41/tp4/m9a_dspark_adopt_bc70.sh" "$r"
