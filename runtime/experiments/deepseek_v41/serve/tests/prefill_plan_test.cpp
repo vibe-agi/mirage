@@ -538,6 +538,30 @@ void test_subchunks() {
                 static_cast<double>(layout.defer_bytes) / 1e6, static_cast<double>(layout.bytes) / 1e9,
                 static_cast<double>(plain.bytes) / 1e9);
   }
+  // The V6 floor (PrefillConfig::ffn_workspace_floor, window 7): below the
+  // other terms the layout is unchanged (N = 1 today), above them the phase
+  // region is exactly the floor (aligned), so V6's create check holds with
+  // deferred tails; the defer buffer stays inside.
+  for (const std::uint64_t n : {1ULL, 2ULL, 4ULL}) {
+    auto config = one;
+    config.sub_chunk_rows /= n;
+    config.deferred_tail = n > 1;
+    const auto base_layout = sv::chunk_layout(config, model);
+    const auto label = "ffn floor subchunks=" + std::to_string(n);
+    auto low = config;
+    low.ffn_workspace_floor = base_layout.phase_bytes - 1000;
+    const auto low_layout = sv::chunk_layout(low, model);
+    expect(low_layout.phase_bytes == base_layout.phase_bytes && low_layout.bytes == base_layout.bytes &&
+               low_layout.defer == base_layout.defer,
+           label + ": a floor below the other terms changes nothing");
+    auto high = config;
+    high.ffn_workspace_floor = base_layout.phase_bytes + 12345;
+    const auto high_layout = sv::chunk_layout(high, model);
+    expect(high_layout.phase_bytes == (high.ffn_workspace_floor + 255) / 256 * 256 &&
+               high_layout.phase_bytes >= high.ffn_workspace_floor &&
+               high_layout.defer == base_layout.defer && high_layout.phase == base_layout.phase,
+           label + ": a floor above them is the phase region");
+  }
 }
 
 }  // namespace

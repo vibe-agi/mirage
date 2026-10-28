@@ -675,8 +675,9 @@ ChunkLayout chunk_layout(const PrefillConfig& config, const WorkspaceModel& mode
     layout.defer = layout.phase + layout.attention_scratch_bytes;
     layout.defer_bytes = align(deferred_tail_bytes(config.sub_chunk_rows));
   }
-  layout.phase_bytes = std::max(layout.attention_scratch_bytes + layout.defer_bytes,
-                                layout.ffn_scratch + layout.ffn_scratch_bytes - layout.phase);
+  layout.phase_bytes = std::max({layout.attention_scratch_bytes + layout.defer_bytes,
+                                 layout.ffn_scratch + layout.ffn_scratch_bytes - layout.phase,
+                                 align(config.ffn_workspace_floor)});
   layout.bytes = layout.phase + layout.phase_bytes;
   return layout;
 }

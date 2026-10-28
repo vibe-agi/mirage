@@ -97,6 +97,13 @@ struct PrefillConfig final {
   // tail's buffer behind the attention scratch (ChunkLayout::defer). The plan
   // itself does not change (spans are cut by sub_chunk_rows as always).
   bool deferred_tail{false};
+  // The V6 FFN workspace the bindings create over the phase region (their
+  // mirage_v41_prefill_ffn_workspace_bytes{_for,_colsplit} of S rows), or 0 =
+  // the WorkspaceModel's estimate alone. The model's FFN term predates the
+  // column split and is smaller than V6's colsplit layout; with N = 1 the
+  // attention scratch covered the difference, with deferred tails (smaller
+  // spans) it does not (window 7: "V6 FFN workspace exceeds the phase region").
+  std::uint64_t ffn_workspace_floor{0};
   mirage::backends::deepseek_v41_ffn::V41ExpertBackend expert_backend{
       mirage::backends::deepseek_v41_ffn::V41ExpertBackend::mxfp4_v1};
   // Column split (colsplit2 NVFP4 packages): every rank holds the column half

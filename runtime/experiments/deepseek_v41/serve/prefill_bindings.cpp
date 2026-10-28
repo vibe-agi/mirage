@@ -688,6 +688,20 @@ std::size_t colsplit_block_bytes(std::uint32_t world) {
   return world == 2 ? native::colsplit::slot_bytes : native::mxfp4_colsplit4::slot_bytes;
 }
 
+// The V6 workspace V41Model creates over the phase region (the same call as its
+// create check), so chunk_layout sizes the phase region for it; with deferred
+// tails the attention scratch no longer covers it. Call after colsplit and
+// expert_backend are final, before check_workspace.
+void apply_ffn_workspace_floor(PrefillConfig& config) {
+  const auto rows = static_cast<int>(config.super_chunk_rows);
+  config.ffn_workspace_floor =
+      config.colsplit ? mirage_v41_prefill_ffn_workspace_bytes_colsplit(static_cast<int>(config.world),
+                                                                        colsplit_block_bytes(config.world), rows,
+                                                                        wave_pairs)
+                      : mirage_v41_prefill_ffn_workspace_bytes_for(config.expert_backend, rows, wave_pairs);
+  check(config.ffn_workspace_floor != 0, "V6 FFN workspace size unavailable for this configuration");
+}
+
 // ---- Resident views and session state by id ----------------------------------
 class Views final {
  public:
@@ -2615,6 +2629,7 @@ int run_prefill_gate_main(const PrefillGateInputs& inputs, std::ostream& out) {
   // A column-split pool runs the V6 column split (NVFP4), as in serving.
   config.colsplit = colsplit_pool(inputs, workspace_model, config.world);
   config.expert_backend = workspace_model.expert_backend;  // as serving (NVFP4 for an NVFP4 pool)
+  apply_ffn_workspace_floor(config);
   check_workspace(config, workspace_model, budget_term(inputs.activation_manifest, "prefill_workspace"));
 
   HookCollective collective(inputs.collectives, inputs.rank, stream);
@@ -2732,6 +2747,7 @@ PrefillConfig serving_config(const PrefillGateInputs& inputs, model::ModelSessio
     config.ced=true;
     config.expert_backend=native::V41ExpertBackend::mxfp4_v1;
     config.colsplit=false;
+    apply_ffn_workspace_floor(config);
     check_workspace(config,workspace_model,projection.budget_term("prefill_workspace"));
     return config;
   }
@@ -2755,6 +2771,7 @@ PrefillConfig serving_config(const PrefillGateInputs& inputs, model::ModelSessio
   config.colsplit = colsplit_pool(inputs, workspace_model, config.world);
   apply_prefetch_environment(config);
   apply_subchunks_environment(config);  // P1a (MIRAGE_V41_PREFILL_SUBCHUNKS)
+  apply_ffn_workspace_floor(config);
   check_workspace(config, workspace_model, budget_term(inputs.activation_manifest, "prefill_workspace"));
   return config;
 }
