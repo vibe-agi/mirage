@@ -102,6 +102,15 @@ What is overlapped: per layer, the WO-B gather (+ fold + tail) of span k with sp
 GEMM. Not overlapped: the last span of each layer (the FFN joins), the FFN's own gathers (only lever 1 helps them),
 and at the 8 index-source layers the next span's S5 list gather waits for the pending tail's gather.
 
+### Scoped out on purpose: FFN gather overlap
+
+The task named the FFN gathers for sub-chunk overlap too. Not done here: each colsplit wave's parts gather sits
+between that wave's up GEMM and its down GEMM, and the next wave's up GEMM writes the same parts staging, so
+overlap needs double-buffered wave staging inside `prefill_ffn_v41.cu` (the V6 wave scheduler, its ring slots and
+the side-stream combines) — a separate, larger change with its own exactness gates. Lever 1 already moves the FFN's
+transport (0.77 s at 16.8K) to the bulk ring; FFN overlap is the follow-up if the A/B shows the FFN gathers still
+matter after J.
+
 ## Tests (offline, this branch)
 
 Host, docker gcc:13 (`-Wall -Wextra -Wpedantic -Werror`, ASan + UBSan where noted), all PASS:
