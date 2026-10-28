@@ -3592,7 +3592,9 @@ void tp4_defer_gate(Gates& g, const MirageV41Prefill* k, const std::vector<int>&
                     const std::vector<int>& widths_in) {
   constexpr int world = 4, spans = 3;
   const std::vector<int> positions = positions_in.empty() ? std::vector<int>{300, 2045, 16380} : positions_in;
-  const std::vector<int> widths = widths_in.empty() ? std::vector<int>{16, 100} : widths_in;
+  // 16: the span-twin kernels and the qkv-split gather inside the deferring call; 100: the whole-span tail;
+  // 512: the P2 chunked tail (mhc_chunk_rows: F > 256) on the tail stream.
+  const std::vector<int> widths = widths_in.empty() ? std::vector<int>{16, 100, 512} : widths_in;
   const int widest = *std::max_element(widths.begin(), widths.end());
   const std::size_t cap = static_cast<std::size_t>(spans * widest);
   const MirageV41IndexerOps& ops = test_ops();
