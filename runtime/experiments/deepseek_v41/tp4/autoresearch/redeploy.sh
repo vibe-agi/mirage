@@ -33,7 +33,7 @@ N=$((4 * P))
 REL=$RELEASE_DIR
 # ORDERED: the processes start in a fixed order with no restart policies (a pipeline, A2; virtual ranks with the
 # socket collective, A3): siblings activating together on one host break Rule H's collectives measurement.
-ORDERED=0; { [ "$P" = 2 ] || [ "${COLLECTIVE:-nccl}" = socket ]; } && ORDERED=1
+ORDERED=0; { [ "$P" = 2 ] || [ "${COLLECTIVE:-nccl}" != nccl ]; } && ORDERED=1
 BC=$SSH_USER@$BUILD_HOST
 SRC=$BUILD_TREE/src
 GEN=$GENERATION
@@ -170,6 +170,11 @@ start_group() {
     else
       act bash "$TP4/tp4.sh" "$CONF" start
     fi
+    wait_ready; return
+  fi
+  # No persistent unit (a test deployment's transient unit is gone once stopped): tp4.sh start owns the start.
+  if ! on "${HOSTS[0]}" "systemctl --user cat $UNIT >/dev/null 2>&1" </dev/null; then
+    act bash "$TP4/tp4.sh" "$CONF" start
     wait_ready; return
   fi
   for h in "${HOSTS[@]}"; do
