@@ -77,13 +77,13 @@ Lever: a two-layer ring (`stream_slots = 768`), a profile and admission change (
 
 | Knob | Default | Note |
 | --- | --- | --- |
-| `MIRAGE_V41_EVICT=lru\|lfu` | lru | V10: decayed LFU -7 % misses at no read cost; try `lfu` first in the window. |
+| `MIRAGE_V41_EVICT=lru\|lfu` | lfu on a paged pool (S1), unset elsewhere | V10: decayed LFU -7 % misses at no read cost. A full pool never evicts; its switch is read as before. |
 | `MIRAGE_V41_LFU_HALF_LIFE` | 128 tokens | |
-| `MIRAGE_V41_PREFILL_LFU` | 0 | 1 with `lfu`: prefill hits count toward decode residency. |
+| `MIRAGE_V41_PREFILL_LFU` | 1 on a paged pool (S1), 0 elsewhere | with `lfu`: prefill hits count toward decode residency (V7m: -6 % decode, -17 % prefill misses). |
 | `MIRAGE_V41_SPEC_CHUNKS` | 1 | speculative reads in parts behind demand. |
 | prewarm (`paged_stage.py --prewarm-blocks`) | all slots | key order (layer-major) unless an activation `prewarm_profile` is given; LRU/LFU reshapes it. |
 | `MIRAGE_V41_PAGED_REPORT_STEPS` | 256 | paged ranks only: one `[v41-paged-experts]` line per that many steps (decode lookups, hits, misses, hit rate, miss MB, stall ms/step; prefill lookups, streamed MB, stall); 0: off. |
-| lookahead | off | TP4 admission keeps `lookahead_enabled = false`: the TP4 resident Plugin's lookahead Routers are not verified at world 4. First follow-up lever (`OwnerStore::speculate` is already wired to `PackageRuntime::speculate`). |
+| lookahead | on for a paged pool (S1) | `MIRAGE_V41_PAGED_LOOKAHEAD` etc., see S1 below; a full pool keeps `lookahead_enabled = false`. |
 
 ### NVMe reads and expected throughput
 
@@ -142,9 +142,152 @@ holds the three original documents with SHA256SUMS) and the previous target.json
   later features were developed on the Windows. Step 1 of the window plan checks it first.
 - **Span Lease-set path at world 4** (pre-M10) is likewise unexercised recently; spans only run with speculation,
   which a paged rank refuses, but the full ranks of a mixed group run with span Windows off too.
-- **Lookahead off**: decode misses are not prefetched; expect the h-bound numbers above until lookahead is wired.
+- **Lookahead**: S1 (below) wires it for paged ranks; before S1 decode misses were not prefetched.
 - **NVMe contention**: rank 0's Engram row service reads the same class of drive; on one Spark (A3) four ranks
   share one drive.
 - **Merges**: A2 also edits `v41_serve.cpp` and `tp_group_target.cpp`; A4's edits there are call sites and one
   helper (`expert_residency`). The layer-range stage profile (A1, P = 2) still requires full residency (39 GB per
   rank fits); paging a stage profile is a follow-up if ever needed.
+
+## S1: decode prefetch, eviction default and the two-layer ring (2026-10-27)
+
+To-do S1 of `docs/plans/2026-10-27-optimization-round.md`. Everything below is gated on a paged pool
+(`full_expert_residency: false`); a full pool (the 4-Spark production) runs exactly the code it ran before:
+`lookahead_enabled = false`, no Planner, the eviction switches read as given, the one-layer ring hard-coded in
+admission, and the P = 1 profile bytes unchanged (P = 1 goldens pass).
+
+Bits: speculation and eviction only decide which blocks are already in device memory when a layer's real Router
+ids arrive. The routes, the bytes bound to them (`bindings_[i].device_block` of the acquired Lease) and the
+colsplit4 launch are the real Router's; the lookahead Routers are hints and never reach a launch.
+
+### Decode prefetch (`serve/paged_prefetch.hpp`, `OwnerStore`)
+
+- The resident Plugin's lookahead Routers (plugin.cpp `launch_lookahead`: the Routers of L+1 and L+2 applied to
+  layer L's Router input on a side stream, top-6 each) run on a paged rank. They approximate the next layers'
+  routes (the real input of L+1 is L's output), so they are only prefetch hints. At world 4 the Router node
+  (`layer.<L>.router`, full 384 x 5120 weight, replicated input) is the one TP2 has, so the Plugin needs no change;
+  what was unverified is behaviour, which the window measures with the agreement counters below.
+- `paged_prefetch::Planner` (one thread: the store's speculator thread) turns each layer's hints into an ordered
+  candidate list: lookahead L+1 (first k by score), optionally the previous step's routes at L+1, then lookahead
+  L+2; de-duplicated; when L's lookahead is late, the L+2 guesses made at L-1 stand in for L+1.
+  `PackageRuntime::speculate(keys, cap)` starts at most `cap` reads per layer (skips resident and in-flight
+  blocks; ring slots or free cache slots only, never an eviction; a queued guess becomes demand when its layer is
+  demanded, one whose layer passed is dropped unread). Bounded by cap per layer, the ring (FIFO recycling of
+  landed, unpinned blocks; the current layer's blocks are pinned by its Lease) and a 64-entry request queue.
+- Posted after the layer's `acquire` (as the TP2 lookahead): the I/O thread submits speculative reads beside
+  in-flight demand reads (expert_store.cpp `io_loop`), so posting earlier would make them share the drive with the
+  layer's own misses.
+- Previous-step hints are off by default: the previous token's blocks are the most recently used and still
+  resident, so this source starts almost no useful reads (simulator, below).
+- Agreement: when layer L's real routes arrive, the Planner scores what each source guessed for L. A
+  `[v41-paged-prefetch]` line follows every `[v41-paged-experts]` line: recall of lookahead / previous / union, how
+  often the lookahead was ready / stood in / absent, and the pool's `spec issued/used/promoted/cancelled/wasted`.
+  This is the world-4 verification of the lookahead Routers.
+- Cost: the side-stream GEMVs read 2 x 3.9 MB of Router weights per layer and token (~1.2 ms/token of DRAM time
+  per rank at both depths; `MIRAGE_V41_LOOKAHEAD_DEPTHS=1` halves it); < 1 MB device scratch inside the UMA ceiling.
+
+| Switch (paged ranks only) | Default | |
+| --- | --- | --- |
+| `MIRAGE_V41_PAGED_LOOKAHEAD` | 1 | lookahead Router hints (0: the Routers are not created) |
+| `MIRAGE_V41_PAGED_PREVIOUS` | 0 | previous-step hints for L+1 (planned on the decode thread when the lookahead is off) |
+| `MIRAGE_V41_PAGED_PREFETCH_CAP` | 4 | reads started per layer, 0..24 (0: no prefetch) |
+| `MIRAGE_V41_PAGED_PREFETCH_K` | 6 | lookahead ids per depth, 1..6 |
+| `MIRAGE_V41_PAGED_LOOKAHEAD_WAIT_US` | 1000 | longest poll for a layer's lookahead (a newer layer ends it) |
+| `MIRAGE_V41_EVICT` / `MIRAGE_V41_PREFILL_LFU` | lfu / 1 | explicit values win |
+
+Malformed values fail before NCCL. tp4.sh's `MIRAGE_V41_LOOKAHEAD=0` (the TP2 switch) does not affect paged ranks.
+
+### Eviction default
+
+Paged pools default to decayed LFU with prefill hits scored (`MIRAGE_V41_EVICT=lfu MIRAGE_V41_PREFILL_LFU=1`). The
+only real-trace evidence is V10 (LFU -7 % decode misses, TP2 owner cache at 63 %) and V7m (prefill LFU 1: -6 %
+decode, -17 % prefill misses). The toy trace below disagrees at a 9 % pool (LFU loses to LRU when routing is
+recency-dominated with flat popularity), so the 1-Spark window A/B decides; the default is one switch.
+
+### Two-layer ring (profile, admission)
+
+`derive_tp4_rank_profile(..., stream_layers=2)` (paged only; recorded in `derivation_inputs` only when 2, so A4/A3
+profiles keep their bytes) gives the pool 768 stream slots: the budget's `stream_slots` and `maximum_slots`, Rule H's
+`expert_streaming_ring` term, the pool, the I/O queue depth and the totals. Rule H takes the extra ring out of the
+cache (2 Sparks: 6,143 -> 5,759 slots per rank; 1 Spark: 1,410 -> 1,026, -27 %). `prefill_plan.cpp` already emits
+`prefetch(L+1)` before layer L, so a 768 ring lets a whole-layer prefetched pass of L+1 stream in while L computes;
+on-demand passes (< `prefetch_min_rows`) gain nothing. Admission (native and Python mirror): a paged P = 1 profile
+admits 384 or 768, a full one only 384, a stage 0 or 384 (unchanged). Tool: `paged_stage.py apply|host-plan|apply-host
+--stream-layers 2`. The default stays 1.
+
+### Simulator (`routing_profile/paged_tp4_sim.py`)
+
+One paged rank (TP4 ranks route identically), cache S + ring R, layer-major prewarm, LRU / decayed LFU (+ prefill
+LFU), speculation as above, `prefetch_eval.SharedNvme` (V7h-calibrated shared drive) with k ranks per drive (one
+logical miss = k reads of 5,050,368 B, 0.84 ms each), prefill passes from kind-3 records (one-layer ring serial,
+two-layer ring overlapped for prefetched passes). Predictors: none, previous, lookahead (the official Routers on the
+logged Router inputs), both, oracle.
+
+**No route log exists in the repo**, so only the toy trace (`--synthetic`: a random Router over drifting inputs plus
+kind-3 records; 400 decode steps, compute 1 ms per layer) has run. Its numbers exercise the model; they are not a
+forecast:
+
+| Toy trace | 2 Sparks (S 6,143, 2 ranks/drive) | 1 Spark (S 1,410, 4 ranks/drive) |
+| --- | --- | --- |
+| LRU, no prefetch | h 0.60, stall 161 ms/token | h 0.31, stall 560 |
+| LFU + prefill LFU, no prefetch | h 0.59, 166 | h 0.21, 637 |
+| + previous, cap 4 | h 0.62, 171 (wasted reads) | h 0.29, 683 |
+| + lookahead, cap 4 | h 0.92, 132 | h 0.75, 593 |
+| + oracle, cap 4 | h 0.99, 128 | h 0.85, 598 |
+| LRU + lookahead + previous, cap 4 | h 0.92, 127 | h 0.81, 519 |
+| two-layer ring (S - 384), LFU, lookahead + previous cap 4 | h 0.91, 137; prefill 82 -> 63 s | h 0.72, 618; prefill 226 -> 187 s |
+
+What holds independently of the trace: on a drive-bound rank prefetch hides reads behind compute, it does not remove
+them. The saving per token is bounded by min(non-I/O time, stall) times the share of misses guessed in time; even
+the oracle only removes about the 40 ms of compute here. Hit rate rises a lot (misses become ring hits), stall much
+less. Fewer bytes (eviction, cache size) are the other half.
+
+Expected on the real service, from the measured totals and V10's prior (lookahead covers ~half of the misses), with
+C = non-I/O ms/token and X = stall ms/token (the paging line gives X; C = token time - X):
+- 2 Sparks (178 ms/token): if C ~ 50-70 ms, saving ~0.5-0.8 x C = 25-55 ms -> 6.5-7.9 tok/s (+15-40 %); LFU a few
+  ms more if V10's -7 % holds.
+- 1 Spark (364 ms/token, 3.4 ms per logical miss): C ~ 70-100 ms -> 3.0-3.4 tok/s (+10-25 %).
+- Prefill on 2 Sparks with the two-layer ring: a prefetched pass goes from reads + compute to max(reads, compute),
+  ~1.0 -> 0.65 s per layer of a 16K super-chunk (-35 %), for ~6 % of the decode cache.
+
+What to record (routing does not depend on residency, so any deployment's rank 0 gives a paged rank's trace):
+`MIRAGE_V41_ROUTE_LOG=<dir> MIRAGE_V41_ROUTER_INPUT_LOG=1` on rank 0 (forces the host-routed path, +1.7 %: window
+only) during the harness and a few agentic replays (decode-heavy and long-prompt turns). Then
+`paged_tp4_sim.py --log <dir> --checkpoint <1017 safetensors dir> --index <model.safetensors.index.json>
+--topology 2spark|1spark --attn-ms/--ffn-ms <measured C / 80> --out sim.json` prices every arm on real routes and
+picks cap, eviction and ring per topology.
+
+### Tests (local, done)
+
+- gcc 13.5 (docker `gcc:13`), `-Wall -Wextra -Wpedantic -Werror`, ASan/UBSan: `paged_prefetch_test` (switches,
+  eviction defaults, candidate order / de-duplication / bounds, stand-in, agreement tallies, the line),
+  `tp_group_target_test` (+ S1: a paged 768 ring admits beside full 384 ranks; full 768, paged 1152 / 0 and ring
+  mismatches in pool / I/O queue / profile are rejected, each for its own reason), `paged_experts_test`.
+  `v41_serve.cpp` `-fsyntax-only -Werror` against the CUDA 13 / NCCL wheel headers (a negative control fails as
+  expected). Not built: any CUDA TU, the serve binary.
+- Python: `tests/test_deepseek_v41_tp4_paged_ring.py` (new) with the TP4 profile / admission / stage / virtual-rank /
+  P = 1 golden / package / layer-range / pipeline-profile / rederive / budget suites: 167 passed.
+  `routing_profile/test_paged_tp4_sim.py`: 7 passed (needs numpy).
+
+### GPU window plan (S1)
+
+Build as in the A4 plan (one `-k` build, service stopped), plus `mirage_deepseek_v41_paged_prefetch_test`. Every arm:
+`EXTRA_RANK_ENV=(MIRAGE_V41_SPAN_WINDOWS=0 MIRAGE_V41_DSPARK=0 MIRAGE_V41_PAGED_REPORT_STEPS=<run tokens>)`, reduced
+gate (harness identity / tool call / needle, 5 replays byte-equal to the reference, health), harness decode tok/s
+(code and long prompt), 16K-prompt TTFT, the rank logs' `[v41-paged-experts]` and `[v41-paged-prefetch]` lines,
+MemAvailable.
+
+0. (Optional, in a 4-Spark production window) record the route log above; run the simulator offline.
+1. 2 Sparks (A3 `apply-host`, stream_layers 1), A4 baseline arm: `MIRAGE_V41_PAGED_LOOKAHEAD=0 MIRAGE_V41_EVICT=lru
+   MIRAGE_V41_PREFILL_LFU=0` -> expect today's 5.6 tok/s; note X and C.
+2. Same stages, defaults (lookahead, cap 4, lfu + prefill LFU): expect lookahead recall > 0.4, spec used / issued
+   > 0.6, stall down 25-55 ms, 6.5-7.9 tok/s. Then with `MIRAGE_V41_EVICT=lru MIRAGE_V41_PREFILL_LFU=0` (eviction
+   A/B), `MIRAGE_V41_PAGED_PREFETCH_CAP=8`, and `MIRAGE_V41_SPEC_CHUNKS=4` if wasted reads exceed 30 %.
+3. 2 Sparks, `restore` + `apply-host --stream-layers 2`: 16K TTFT down (expect -20-35 % on prefetched chunks), decode
+   within 1-3 % of step 2.
+4. 1 Spark (four ranks): steps 1-2 (expect 2.75 -> 3.0-3.4 tok/s), the eviction A/B (the toy trace favours LRU at
+   9 %), and stream_layers 2 only if its TTFT gain outweighs the decode loss.
+5. Restore: `paged_stage.py restore` per rank, then the 4-Spark production as before with its target.json.
+
+Keep threshold (round doc): paged sizes >= 5 %. Without a rebuild, `MIRAGE_V41_PAGED_LOOKAHEAD=0
+MIRAGE_V41_EVICT=lru MIRAGE_V41_PREFILL_LFU=0` and stream_layers 1 restore A4's behaviour exactly.

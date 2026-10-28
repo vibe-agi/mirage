@@ -186,6 +186,13 @@ target_compile_options(mirage_deepseek_v41_paged_experts_test PRIVATE -Wall -Wex
 target_include_directories(mirage_deepseek_v41_paged_experts_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../../src
   ${CMAKE_CURRENT_SOURCE_DIR}/../../../include)
 add_test(NAME mirage_deepseek_v41_paged_experts_test COMMAND mirage_deepseek_v41_paged_experts_test)
+# S1: the paged rank's decode prefetch policy (host-only header).
+add_executable(mirage_deepseek_v41_paged_prefetch_test tests/paged_prefetch_test.cpp)
+target_compile_features(mirage_deepseek_v41_paged_prefetch_test PRIVATE cxx_std_20)
+target_compile_options(mirage_deepseek_v41_paged_prefetch_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+target_include_directories(mirage_deepseek_v41_paged_prefetch_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+  ${CMAKE_CURRENT_SOURCE_DIR}/../../../include)
+add_test(NAME mirage_deepseek_v41_paged_prefetch_test COMMAND mirage_deepseek_v41_paged_prefetch_test)
 # Opt in only this integrated test child; standalone generic arithmetic mode
 # has no V4.1 reader/header dependency.
 target_compile_definitions(mirage_cursor_backend_harness PRIVATE MIRAGE_CURSOR_TARGET_FIXTURE=1)

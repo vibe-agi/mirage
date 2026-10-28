@@ -2,10 +2,16 @@
 """Switch one TP4 rank stage to a paged Expert pool and back (A4, docs/plans/2026-10-27-a4-paged-experts.md).
 
     paged_stage.py apply STAGE SNAPSHOT --expert-slots N [--prewarm-blocks P]
-                         [--co-tenant-bytes F] [--resident-states B] [--no-dspark-reserve]
+                         [--co-tenant-bytes F] [--resident-states B] [--no-dspark-reserve] [--stream-layers 1|2]
     paged_stage.py restore STAGE SNAPSHOT
     paged_stage.py host-plan STAGE... --resident-states B [--headroom-bytes H] [--prewarm-blocks P]
+                                      [--stream-layers 1|2]
     paged_stage.py apply-host SNAPSHOT_ROOT STAGE... --resident-states B [--headroom-bytes H] [--prewarm-blocks P]
+                                      [--stream-layers 1|2]
+
+``--stream-layers 2`` (S1) gives the paged pool a two-layer (768-slot) stream ring, so a
+prefetched prefill pass of layer L+1 streams in while layer L computes; Rule H takes the
+extra 384 ring slots out of the cache. Default 1: the A4/A3 profile byte for byte.
 
 Virtual ranks (module A3, docs/plans/2026-10-27-tp-world-n.md): on 1 or 2 Sparks a
 host runs k = 4 / m rank processes. ``host-plan`` takes the k full stages of one
@@ -82,7 +88,8 @@ def full_inputs(current: dict, dspark_reserve_bytes: int | None = None) -> dict:
     if current.get("kind") != "deepseek-v41-tp4-rank-profile" or "pipeline" in current:
         fail("STAGE is not a P = 1 TP4 rank stage")
     inputs = dict(current["derivation_inputs"], tp_rank=current["tp_rank"])
-    for key in ("expert_residency", "expert_slots", "prewarm_blocks", "co_tenant_bytes", "resident_states"):
+    for key in ("expert_residency", "expert_slots", "prewarm_blocks", "co_tenant_bytes", "resident_states",
+                "stream_layers"):
         inputs.pop(key, None)
     if dspark_reserve_bytes is not None:
         inputs["dspark_reserve_bytes"] = dspark_reserve_bytes
@@ -90,20 +97,22 @@ def full_inputs(current: dict, dspark_reserve_bytes: int | None = None) -> dict:
 
 
 def paged_profile(current: dict, expert_slots: int, prewarm_blocks: int | None, co_tenant_bytes: int = 0,
-                  resident_states: int | None = None, dspark_reserve_bytes: int | None = None) -> dict:
+                  resident_states: int | None = None, dspark_reserve_bytes: int | None = None,
+                  stream_layers: int = 1) -> dict:
     profile = derive_tp4_rank_profile(**full_inputs(current, dspark_reserve_bytes), expert_residency="paged",
                                       expert_slots=expert_slots, prewarm_blocks=prewarm_blocks,
-                                      co_tenant_bytes=co_tenant_bytes, resident_states=resident_states)
+                                      co_tenant_bytes=co_tenant_bytes, resident_states=resident_states,
+                                      stream_layers=stream_layers)
     return validate_tp4_rank_profile(profile)
 
 
 def apply(stage: Path, snapshot: Path, expert_slots: int, prewarm_blocks: int | None = None,
           co_tenant_bytes: int = 0, resident_states: int | None = None,
-          dspark_reserve_bytes: int | None = None) -> dict:
+          dspark_reserve_bytes: int | None = None, stream_layers: int = 1) -> dict:
     stage, snapshot = Path(stage), Path(snapshot)
     current = {name: (stage / name).read_bytes() for name in DOCUMENTS}
     profile = paged_profile(json.loads(current["tp4-profile.json"]), expert_slots, prewarm_blocks,
-                            co_tenant_bytes, resident_states, dspark_reserve_bytes)
+                            co_tenant_bytes, resident_states, dspark_reserve_bytes, stream_layers)
     if json.loads(current["tp4-profile.json"]).get("full_expert_residency") is not True:
         fail("STAGE is already paged: restore it first")
     if snapshot.exists():
@@ -123,7 +132,8 @@ def apply(stage: Path, snapshot: Path, expert_slots: int, prewarm_blocks: int | 
         written[name] = sha(payload)
     pool = profile["activation"]["expert_pools"][0]
     return {"stage": str(stage), "snapshot": str(snapshot), "tp_rank": profile["tp_rank"], "slots": pool["slots"],
-            "prewarm_blocks": pool["prewarm_blocks"], "expert_arena_bytes": profile["totals"]["expert_arena_bytes"],
+            "prewarm_blocks": pool["prewarm_blocks"], "stream_slots": pool["stream_slots"],
+            "expert_arena_bytes": profile["totals"]["expert_arena_bytes"],
             "resident_states": profile["resident_states"],
             "co_tenant_bytes": profile["totals"].get("co_tenant_bytes", 0),
             "footprint_bytes": tp4_rank_footprint_bytes(profile),
@@ -148,7 +158,7 @@ def restore(stage: Path, snapshot: Path) -> dict:
 
 
 def host_plan(stages: list[Path], resident_states: int, headroom_bytes: int = CO_LOCATED_HEADROOM_BYTES,
-              prewarm_blocks: int | None = None) -> dict:
+              prewarm_blocks: int | None = None, stream_layers: int = 1) -> dict:
     """A3: the paged profiles of the k full stages of one host (nothing written)."""
     stages = [Path(stage) for stage in stages]
     currents = [json.loads((stage / "tp4-profile.json").read_bytes()) for stage in stages]
@@ -156,29 +166,31 @@ def host_plan(stages: list[Path], resident_states: int, headroom_bytes: int = CO
         fail("host-plan needs the full stages (restore paged stages first)")
     profiles = derive_tp4_co_located_paged_profiles([full_inputs(c, 0) for c in currents],
                                                     resident_states=resident_states, headroom_bytes=headroom_bytes,
-                                                    prewarm_blocks=prewarm_blocks)
+                                                    prewarm_blocks=prewarm_blocks, stream_layers=stream_layers)
     ranks = []
     for stage, profile in zip(stages, profiles):
         ranks.append({"stage": str(stage), "tp_rank": profile["tp_rank"], "expert_slots": profile["slot_count"],
                       "prewarm_blocks": profile["activation"]["expert_pools"][0]["prewarm_blocks"],
+                      "stream_slots": profile["stream_slots"],
                       "resident_states": profile["resident_states"],
                       "co_tenant_bytes": profile["totals"]["co_tenant_bytes"],
                       "footprint_bytes": tp4_rank_footprint_bytes(profile),
                       "headroom_bytes": profile["totals"]["headroom_bytes"],
                       "profile_sha256": profile["profile_sha256"]})
     return {"host_ranks": len(stages), "resident_states": resident_states, "headroom_bytes": headroom_bytes,
-            "dspark_reserve_bytes": 0, "ranks": ranks,
+            "stream_layers": stream_layers, "dspark_reserve_bytes": 0, "ranks": ranks,
             "host_footprint_bytes": sum(rank["footprint_bytes"] for rank in ranks)}
 
 
 def apply_host(snapshot_root: Path, stages: list[Path], resident_states: int,
-               headroom_bytes: int = CO_LOCATED_HEADROOM_BYTES, prewarm_blocks: int | None = None) -> dict:
+               headroom_bytes: int = CO_LOCATED_HEADROOM_BYTES, prewarm_blocks: int | None = None,
+               stream_layers: int = 1) -> dict:
     """A3: host_plan, then apply each stage's profile of that plan (snapshot per rank)."""
-    plan = host_plan(stages, resident_states, headroom_bytes, prewarm_blocks)
+    plan = host_plan(stages, resident_states, headroom_bytes, prewarm_blocks, stream_layers)
     applied = []
     for rank in plan["ranks"]:
         report = apply(Path(rank["stage"]), Path(snapshot_root) / f"rank{rank['tp_rank']}", rank["expert_slots"],
-                       prewarm_blocks, rank["co_tenant_bytes"], resident_states, 0)
+                       prewarm_blocks, rank["co_tenant_bytes"], resident_states, 0, stream_layers)
         if report["profile_sha256"] != rank["profile_sha256"]:
             fail(f"rank {rank['tp_rank']} applied another profile than its host plan")
         applied.append(report)
@@ -196,6 +208,7 @@ def main() -> None:
     paged.add_argument("--co-tenant-bytes", type=int, default=0)
     paged.add_argument("--resident-states", type=int)
     paged.add_argument("--no-dspark-reserve", action="store_true")
+    paged.add_argument("--stream-layers", type=int, default=1, choices=(1, 2))
     back = commands.add_parser("restore")
     back.add_argument("stage", type=Path)
     back.add_argument("snapshot", type=Path)
@@ -208,15 +221,17 @@ def main() -> None:
         sub.add_argument("--resident-states", type=int, required=True)
         sub.add_argument("--headroom-bytes", type=int, default=CO_LOCATED_HEADROOM_BYTES)
         sub.add_argument("--prewarm-blocks", type=int)
+        sub.add_argument("--stream-layers", type=int, default=1, choices=(1, 2))
     args = parser.parse_args()
     if args.command == "apply":
         result = apply(args.stage, args.snapshot, args.expert_slots, args.prewarm_blocks, args.co_tenant_bytes,
-                       args.resident_states, 0 if args.no_dspark_reserve else None)
+                       args.resident_states, 0 if args.no_dspark_reserve else None, args.stream_layers)
     elif args.command == "host-plan":
-        result = host_plan(args.stages, args.resident_states, args.headroom_bytes, args.prewarm_blocks)
+        result = host_plan(args.stages, args.resident_states, args.headroom_bytes, args.prewarm_blocks,
+                           args.stream_layers)
     elif args.command == "apply-host":
         result = apply_host(args.snapshot_root, args.stages, args.resident_states, args.headroom_bytes,
-                            args.prewarm_blocks)
+                            args.prewarm_blocks, args.stream_layers)
     else:
         result = restore(args.stage, args.snapshot)
     print(json.dumps(result, indent=2))

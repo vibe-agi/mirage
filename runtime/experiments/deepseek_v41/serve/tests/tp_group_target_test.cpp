@@ -219,6 +219,7 @@ void build_rank(Group& group, std::uint32_t rank, const Edit& edit = {}) {
     } else {
       for (const auto& t : budget["terms"])  // A3: a co-located paged rank may reserve 0
         if (t["name"] == tp4::dspark_reserve_term) reserve = t["bytes"].get<std::uint64_t>();
+      ring = budget["stream_slots"].get<std::uint64_t>();  // S1: a paged rank may hold two layers
     }
     profile["totals"] = {{"mem_available_floor_bytes", tp4::mem_available_floor_bytes},
                          {"headroom_bytes", rule["headroom_bytes"]},
@@ -293,6 +294,21 @@ Edit paged(std::uint64_t slots, std::uint64_t prewarm, const Edit& then = {}) {
     activation["io"]["queue_depth"] = slots + 384;
     profile["slot_count"] = slots;
     profile["full_expert_residency"] = false;
+    if (then) then(rank, plan, index, budget, activation, profile, control);
+  };
+}
+
+// S1: a stream ring of `ring` slots (deepseek_v41_tp_profile.py stream_layers;
+// 768 = two layers) recorded everywhere the ring appears: the budget (and its
+// maximum_slots), the pool, the I/O queue and the profile; `then` edits further.
+Edit stream_ring(std::uint64_t ring, const Edit& then = {}) {
+  return [=](std::uint32_t rank, J& plan, J& index, J& budget, J& activation, J& profile, J& control) {
+    const auto slots = profile["slot_count"].get<std::uint64_t>();
+    budget["stream_slots"] = ring;
+    budget["maximum_slots"] = slots + ring;
+    activation["expert_pools"][0]["stream_slots"] = ring;
+    activation["io"]["queue_depth"] = slots + ring;
+    profile["stream_slots"] = ring;
     if (then) then(rank, plan, index, budget, activation, profile, control);
   };
 }
@@ -579,6 +595,34 @@ int main() {
   rejects_rank(root, 2, paged(383, 0), "A4 paged pool below one layer");
   rejects_rank(root, 2, paged(7680, 0, [](auto, J&, J&, J& b, J&, J&, J&) { b["maximum_slots"] = 15360 + 385; }),
                "A4 paged maximum_slots beyond the whole pool");
+  // S1: a paged rank may stream through a two-layer ring (768); a full rank keeps 384.
+  {
+    auto group = make_group(root);
+    build_rank(group, 2, paged(7296, 1000, stream_ring(768)));
+    const auto target = serve::read_tp_group_target(group.target_path());
+    const auto budget = serve::admit_tp_group_rank(group.activation(2), target, 2, mem_total);
+    check(!budget.full_expert_residency && budget.stream_slots == 768 && budget.expert_slots == 7296 &&
+              budget.expert_arena_bytes == 7296ULL * tp4::expert_format.slot_bytes,
+          "S1 paged rank with a two-layer ring admits");
+    for (const std::uint32_t rank : {0U, 1U, 3U})
+      check(serve::admit_tp_group_rank(group.activation(rank), target, rank, mem_total).stream_slots == 384,
+            "S1 full ranks beside it keep the one-layer ring");
+  }
+  rejects_rank(root, 2, stream_ring(768), "S1 full pool with a two-layer ring");
+  rejects_rank(root, 2, paged(7296, 0, stream_ring(1152)), "S1 paged ring of three layers");
+  rejects_rank(root, 2, paged(7296, 0, stream_ring(0)), "S1 paged pool without a ring");
+  rejects_rank(root, 2, paged(7296, 0, stream_ring(768, [](auto, J&, J&, J&, J& a, J&, J&) {
+                 a["expert_pools"][0]["stream_slots"] = 384;
+               })),
+               "S1 paged pool ring differs from its profile's");
+  rejects_rank(root, 2, paged(7296, 0, stream_ring(768, [](auto, J&, J&, J&, J& a, J&, J&) {
+                 a["io"]["queue_depth"] = 7296 + 384;
+               })),
+               "S1 paged I/O queue of the one-layer ring");
+  rejects_rank(root, 2, paged(7296, 0, stream_ring(768, [](auto, J&, J&, J&, J&, J& f, J&) {
+                 f["stream_slots"] = 384;
+               })),
+               "S1 paged profile ring differs from the budget's");
   // A3: four co-located paged rank processes (one bank, no drafter reserve,
   // each charged its co-tenants) admit; the levers stay refused on full ranks.
   {
