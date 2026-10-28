@@ -440,6 +440,12 @@ def convert(trace: Trace, sequence: Sequence, positions: int | None = None, last
             f"the trace's first row is position {first} but the recorder's window needs rows from "
             f"{window_from} (prefill {prefill}): the prefill tail is incomplete (a reused prefix needs the "
             f"earlier sequences, see --no-stitch)")
+    # A chunked prefill exports the last <= 128 rows of every run, so rows between runs are absent:
+    # start at the lowest row from which the rows are contiguous (never above the window's first).
+    for q in range(window_from - 1, first - 1, -1):
+        if q not in by_position:
+            first = q + 1
+            break
     for q in range(first, n):
         require(q in by_position, f"position {q} missing from the sequence")
     # Prompt rows produce nothing; every row from the last prompt token on produces a token (the

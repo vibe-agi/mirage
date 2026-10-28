@@ -186,6 +186,23 @@ def test_next_request_extending_the_conversation_starts_a_new_sequence(tmp_path)
         mt.split_sequences(mt.read_trace(write_trace(tmp_path / "gap", [first, (gap, token_records(0, 25, [prompt_token(25)]))])).records)
 
 
+def test_chunked_prefill_rows_below_the_window_are_not_required(tmp_path):
+    # Two prefill runs (0..299, 300..499): each exports its last 128 rows (172..299, 372..499), so
+    # 300..371 are absent; the window (prompt 501: rows 373..500) is complete.
+    recs = b"".join(record(0, q, prompt_token(q), -1, 0, mt.KIND_PREFILL_TAIL) for q in range(172, 300))
+    recs += b"".join(record(0, q, prompt_token(q), -1, 300, mt.KIND_PREFILL_TAIL) for q in range(372, 500))
+    recs += record(0, 500, prompt_token(500), generated(0), 500, mt.KIND_STEP)
+    recs += record(0, 501, generated(0), generated(1), 501, mt.KIND_STEP)
+    toks = token_records(0, 0, [prompt_token(q) for q in range(300)]) + token_records(0, 300, [prompt_token(q) for q in range(300, 500)])
+    trace = mt.read_trace(write_trace(tmp_path, [(recs, toks)]))
+    sequences = mt.split_sequences(trace.records)
+    assert [s.describe()["prefill_runs"] for s in sequences] == [[(0, 300), (300, 500)]]
+    converted = mt.convert(trace, sequences[0])
+    assert converted.prefill == 501 and converted.first_hidden_row == 372
+    assert converted.rows[371] is None and converted.rows[372] == row_bytes(372)
+    assert converted.tokens[:501] == [prompt_token(q) for q in range(501)]
+
+
 def test_missing_rows_are_an_error(tmp_path):
     recs = record(0, 0, 1, -1, 0, mt.KIND_PREFILL_TAIL) + record(0, 1, 2, 3, 1, mt.KIND_STEP)
     recs += record(0, 3, 4, 5, 3, mt.KIND_STEP)  # position 2 never written
