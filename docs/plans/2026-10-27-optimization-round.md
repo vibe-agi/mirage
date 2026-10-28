@@ -79,3 +79,12 @@ build machine in windows, gates, and decides. Results and decisions are appended
   indexer candidates); real Claude CLI text spreads over many Experts and candidate blocks. Workload, not a defect →
   **the prefill benchmark is the real replays** (btool-17 4.8K, btool-19 27K, edit-00 38K; cold TTFT 3.07 / 11.06 /
   15.02 s at M0) plus the probe's follow-up turn; synthetic sizes only as a secondary curve.
+
+- **S2 (2026-10-27, offline, branch `opt/s2-shm-collective`):** `MIRAGE_V41_COLLECTIVE=shm` is built. Ranks on one
+  host exchange rounds through POSIX shared memory, and only host leaders use TCP (one frame per direction and
+  round). The bits, chunking and fold are A3's; `socket` is unchanged and stays the A/B control. CPU tests use four
+  forked processes on five host plans: R4 bit-equal to `r4_fold`, exact gathers and broadcasts, and every fault
+  failing all ranks within seconds. Host-only per-call latency at 16 KB: socket 0.69 ms, shm M = 1 8 µs, shm M = 2
+  0.39 ms (both hosts on one machine). Containers need `--ipc=host`. Design, numbers and the window plan (M = 1 and
+  M = 2 A/B with `MIRAGE_V41_COLLECTIVE_STATS`, reduced gate) are in tp-world-n.md §5. Keep/discard decided in the
+  window.

@@ -120,6 +120,21 @@ wire::Digest collective_mode_connection(const wire::Digest& base, std::string_vi
   return hash.finish();
 }
 
+wire::Digest shm_segment_digest(const wire::Digest& key, const wire::Digest& deployment, const wire::Digest& group,
+                                std::uint32_t world, std::uint32_t rank) {
+  require(rank < world, "TP shm segment rank differs");
+  mirage::detail::Sha256 hash;
+  constexpr std::string_view domain{"mirage.tp.shm-segment.v1"};
+  hash.update(reinterpret_cast<const std::byte*>(domain.data()), domain.size());
+  for (const auto* digest : {&key, &deployment, &group}) hash.update(digest->data(), digest->size());
+  for (const auto value : {world, rank}) {
+    const std::array<std::byte, 4> word{std::byte(value >> 24), std::byte(value >> 16),
+                                        std::byte(value >> 8), std::byte(value)};
+    hash.update(word.data(), word.size());
+  }
+  return hash.finish();
+}
+
 std::vector<EndpointConfig> star_links(std::vector<EndpointConfig> endpoints, std::uint32_t world,
                                        std::uint32_t rank) {
   require(world >= 2 && rank < world, "TP star world/rank differs");
