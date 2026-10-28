@@ -1,0 +1,10 @@
+ok   collective socket 0,1,2,3: R4 FP32/BF16, gathers, broadcasts equal to the host reference 
+ok   collective shm 0,1,2,3: R4 FP32/BF16, gathers, broadcasts equal to the host reference 
+ok   collective stream 0,1,2,3: R4 FP32/BF16, gathers, broadcasts equal to the host reference 
+bench socket 0,1,2,3 : per-call latency (sync each)    654.5 us; decode-like loop: busy 0 us    640.8 us/call ( 89.72 ms per 140), busy 100 us   1000.5 us/call (140.07 ms per 140; GPU floor 4 x 100 us = 400 us)
+ok   bench socket 
+bench shm    0,1,2,3 : per-call latency (sync each)    622.2 us; decode-like loop: busy 0 us    623.2 us/call ( 87.25 ms per 140), busy 100 us   1014.1 us/call (141.98 ms per 140; GPU floor 4 x 100 us = 400 us)
+ok   bench shm 
+bench stream 0,1,2,3 : per-call latency (sync each)    626.6 us; decode-like loop: busy 0 us    316.7 us/call ( 44.33 ms per 140), busy 100 us    732.0 us/call (102.48 ms per 140; GPU floor 4 x 100 us = 400 us)
+ok   bench stream 
+stream collective GPU test: passed

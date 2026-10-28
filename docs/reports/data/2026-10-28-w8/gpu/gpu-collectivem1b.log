@@ -1,0 +1,10 @@
+FAIL collective socket 0,1,2,3: R4 FP32/BF16, gathers, broadcasts equal to the host reference broadcast from root 0 differs on rank 0: 12297 bytes, first at 0; broadcast from root 0 differs on rank 1: 12297 bytes, first at 0; broadcast from root 0 differs on rank 2: 12297 bytes, first at 0; broadcast from root 0 differs on rank 3: 12297 bytes, first at 0; 
+FAIL collective shm 0,1,2,3: R4 FP32/BF16, gathers, broadcasts equal to the host reference broadcast from root 0 differs on rank 0: 12297 bytes, first at 0; broadcast from root 0 differs on rank 1: 12297 bytes, first at 0; broadcast from root 0 differs on rank 2: 12297 bytes, first at 0; broadcast from root 0 differs on rank 3: 12297 bytes, first at 0; 
+ok   collective stream 0,1,2,3: R4 FP32/BF16, gathers, broadcasts equal to the host reference 
+bench socket 0,1,2,3 : per-call latency (sync each)    599.9 us; decode-like loop: busy 0 us    602.3 us/call ( 84.32 ms per 140), busy 100 us   1042.1 us/call (145.90 ms per 140; GPU floor 4 x 100 us = 400 us)
+ok   bench socket 
+bench shm    0,1,2,3 : per-call latency (sync each)    599.1 us; decode-like loop: busy 0 us    608.2 us/call ( 85.14 ms per 140), busy 100 us   1001.0 us/call (140.14 ms per 140; GPU floor 4 x 100 us = 400 us)
+ok   bench shm 
+bench stream 0,1,2,3 : per-call latency (sync each)    626.8 us; decode-like loop: busy 0 us    316.3 us/call ( 44.29 ms per 140), busy 100 us    732.2 us/call (102.50 ms per 140; GPU floor 4 x 100 us = 400 us)
+ok   bench stream 
+stream collective GPU test: FAILED

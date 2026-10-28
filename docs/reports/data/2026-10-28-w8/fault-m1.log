@@ -1,0 +1,28 @@
+deltas before kill: 24
+killed r3 at 12:24:48.633660680
+r1 exited after 3.7 s
+r2 exited after 4.29 s
+r0 exited after 5.44 s
+/mirage-q1-20261027-r0 exit=133 oom=false finished=2026-10-28T12:24:49.540514067Z
+V4.1 TP4 rank 0 stream collective host plan 0,1,2,3
+V4.1 TP2 rank 0 fail-stop: TP stream collective: rank 1 failed its call; exiting with status 4 within 3000 ms
+terminate called after throwing an instance of 'mirage::model_runtime_candidate::ModelRuntimeError'
+  what():  execution completion event failed
+/mirage-q1-20261027-r1 exit=1 oom=false finished=2026-10-28T12:24:48.884171042Z
+V4.1 TP2 rank 1 fail-stop: TP stream collective: rank 3 ended (its process exited); exiting with status 4 within 3000 ms
+V4.1 TP2 serve failed: V4.1 TP4 colsplit4 launch failed
+/mirage-q1-20261027-r2 exit=133 oom=false finished=2026-10-28T12:24:50.158170116Z
+V4.1 TP2 rank 2 fail-stop: TP stream collective: rank 1 failed its call; exiting with status 4 within 3000 ms
+terminate called after throwing an instance of 'mirage::model_runtime_candidate::ModelRuntimeError'
+  what():  execution completion event failed
+/mirage-q1-20261027-r3 exit=137 oom=false finished=2026-10-28T12:24:48.256503905Z
+bc70 shm:  (beyond baseline)
+28
+lta":{"type":"thinking_delta","thinking":" origins"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":","}}
+
+event: error
+data: {"type":"error","error":{"type":"overloaded_error","message":"cursor backend EOF during operation"}}
+
