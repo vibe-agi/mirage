@@ -63,3 +63,13 @@ build machine in windows, gates, and decides. Results and decisions are appended
   prompt → ≈ 0.45 s per-turn overhead on the path agentic turns take most. Real Claude CLI prompts prefill slower than
   synthetic ones of the same size (4.8K replay 3.4 s vs 4.2K synthetic 2.0 s): find what real requests add (tool and
   system blocks, templating, Engram lookups on real text).
+- **M0 window (2026-10-27, production weights; data: docs/reports/data/2026-10-27-m0-*).** Phase trace (serializing)
+  gave the same TTFT as without it → prefill phases already run back to back. Cold prefill shares (ranks agree):
+  attention (incl. its gathers) 47–54 %, Experts (incl. gathers) 27–37 %, combine 9–10 %, Engram 3–5 %, route 3 %;
+  0.36–0.38 ms/row at 16–33K rows. Collectives (non-serializing trace) ≈ 29–31 % of wall: at 16.8K rows 1.92 s of
+  6.26 s (gather_attention 16.3 GB/1.06 s, gather_ffn 11.9 GB/0.77 s, ≈ 15 GB/s, NCCL), not overlapped with compute.
+  Follow-up turn (752 rows): 0.71 s, Experts 54 % ≈ one read of the rank's 77.6 GB of Experts (≈ 0.33 s floor) →
+  near its floor except attention 0.25 s and collectives 0.14 s. Real prompts cost ≈ 1.3× per row of synthetic ones
+  at the same size, spread over all phases. Lever ranking: (a) prefill collectives: RDMA gather path + overlap by
+  sub-chunk pipelining (≤ 30 %); (b) attention/indexer kernels at long context (ncu on a bench container);
+  (c) why real prompts cost more per row (per-layer traces, routing spread).
