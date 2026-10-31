@@ -1,0 +1,394 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mirage Cluster Monitor</title>
+<link rel="stylesheet" href="static/uPlot.min.css">
+<script src="static/uPlot.iife.min.js"></script>
+<style>
+:root {
+  --bg: #f6f7f9; --panel: #ffffff; --ink: #1b1f24; --muted: #5f6b7a; --line: #e2e6eb; --grid: #eef1f4;
+  --ok: #1a7f37; --warn: #b26b00; --crit: #c62828; --accent: #2f6fde; --chip: #eef2f7;
+  --s0: #2f6fde; --s1: #d9480f; --s2: #2b8a3e; --s3: #9c36b5; --s4: #0b7285; --s5: #e8590c; --s6: #5c940d; --s7: #c2255c;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0f1216; --panel: #171b21; --ink: #e6e9ee; --muted: #94a0ae; --line: #262c35; --grid: #20262e;
+    --ok: #3fb950; --warn: #e3a008; --crit: #f85149; --accent: #6ea8ff; --chip: #212833;
+    --s0: #6ea8ff; --s1: #ff8a4c; --s2: #56d364; --s3: #d2a8ff; --s4: #39c5cf; --s5: #ffa657; --s6: #a5d6a7; --s7: #ff7b9c;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0f1216; --panel: #171b21; --ink: #e6e9ee; --muted: #94a0ae; --line: #262c35; --grid: #20262e;
+  --ok: #3fb950; --warn: #e3a008; --crit: #f85149; --accent: #6ea8ff; --chip: #212833;
+  --s0: #6ea8ff; --s1: #ff8a4c; --s2: #56d364; --s3: #d2a8ff; --s4: #39c5cf; --s5: #ffa657; --s6: #a5d6a7; --s7: #ff7b9c;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+header { position: sticky; top: 0; z-index: 5; background: var(--panel); border-bottom: 1px solid var(--line);
+  display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; padding: 10px 16px; }
+header h1 { font-size: 16px; margin: 0; font-weight: 650; }
+.sub { color: var(--muted); font-size: 12px; }
+.spacer { flex: 1; }
+.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.seg button { background: none; border: 0; color: var(--ink); padding: 5px 10px; cursor: pointer; font: inherit; font-size: 13px; }
+.seg button + button { border-left: 1px solid var(--line); }
+.seg button.on { background: var(--accent); color: #fff; }
+main { padding: 16px; max-width: 1600px; margin: 0 auto; }
+h2 { font-size: 15px; margin: 22px 0 10px; font-weight: 650; }
+.pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px; font-weight: 600; font-size: 13px; background: var(--chip); }
+.dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; background: var(--muted); flex: none; }
+.ok { color: var(--ok); } .warn { color: var(--warn); } .crit { color: var(--crit); }
+.dot.ok { background: var(--ok); } .dot.warn { background: var(--warn); } .dot.crit { background: var(--crit); }
+#alerts { display: flex; flex-direction: column; gap: 6px; }
+.alert { background: var(--panel); border: 1px solid var(--line); border-left: 4px solid var(--warn); border-radius: 8px; padding: 7px 12px; }
+.alert.crit { border-left-color: var(--crit); }
+.alert b { margin-right: 8px; }
+.kpis { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 10px; }
+.kpi { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
+.kpi .k { color: var(--muted); font-size: 12px; }
+.kpi .v { font-size: 22px; font-weight: 650; font-variant-numeric: tabular-nums; }
+.kpi .d { color: var(--muted); font-size: 12px; }
+.banks { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; margin-top: 10px; }
+.bank { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
+.bar { height: 8px; background: var(--grid); border-radius: 4px; overflow: hidden; margin-top: 6px; }
+.bar > div { height: 100%; background: var(--accent); }
+.hosts { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 12px; }
+.host { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px; }
+.host h3 { margin: 0 0 8px; font-size: 14px; display: flex; align-items: center; gap: 8px; }
+.host h3 .sub { font-weight: 400; margin-left: auto; }
+.kv { display: grid; grid-template-columns: auto 1fr; gap: 3px 12px; font-size: 13px; }
+.kv .k { color: var(--muted); }
+.kv .v { font-variant-numeric: tabular-nums; text-align: right; }
+.ports { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.chip { background: var(--chip); border-radius: 6px; padding: 2px 8px; font-size: 12px; display: inline-flex; align-items: center; gap: 5px; }
+.charts { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 520px), 1fr)); gap: 12px; }
+.chart { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 10px 4px; min-width: 0; }
+.chart .t { font-weight: 600; font-size: 13px; margin: 0 4px 4px; display: flex; gap: 8px; }
+.chart .t .sub { margin-left: auto; font-weight: 400; }
+.uplot { font-family: inherit; }
+.u-legend { font-size: 12px; color: var(--ink); }
+.u-legend .u-marker { border-radius: 2px; }
+table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; font-size: 13px; }
+th, td { padding: 6px 10px; text-align: right; border-bottom: 1px solid var(--line); font-variant-numeric: tabular-nums; white-space: nowrap; }
+th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align: left; }
+th { color: var(--muted); font-weight: 600; font-size: 12px; }
+.tablewrap { overflow-x: auto; }
+footer { color: var(--muted); font-size: 12px; padding: 20px 16px 30px; text-align: center; }
+@media (max-width: 600px) { .kpi .v { font-size: 19px; } header { padding: 8px 12px; } main { padding: 12px; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Mirage cluster</h1>
+  <span class="sub" id="cname"></span>
+  <span class="pill" id="svc"><span class="dot"></span><span>loading…</span></span>
+  <span class="spacer"></span>
+  <div class="seg" id="ranges"></div>
+  <span class="sub" id="updated"></span>
+</header>
+<main>
+  <div id="alerts"></div>
+
+  <h2>Service</h2>
+  <div class="kpis" id="kpis"></div>
+  <div class="banks" id="banks"></div>
+  <h2 style="margin-top:16px">Service trends <span class="sub" id="svcnote"></span></h2>
+  <div class="charts" id="svccharts"></div>
+
+  <h2>Machines</h2>
+  <div class="hosts" id="hosts"></div>
+  <h2 style="margin-top:16px">Machine trends</h2>
+  <div class="charts" id="hostcharts"></div>
+
+  <h2>Recent requests</h2>
+  <div class="tablewrap"><table id="recent"></table></div>
+</main>
+<footer>Times in your browser's time zone. Request numbers come from the frontend's log lines (lengths and timings only).
+  Charts: raw 10 s samples up to 8 h, 1-minute averages up to 8 days, 15-minute averages beyond (shaded band = min–max).</footer>
+
+<script>
+"use strict";
+const RANGES = [["1h", 3600], ["6h", 21600], ["24h", 86400], ["7d", 604800], ["30d", 2592000], ["1y", 31536000]];
+let range = 3600;
+try { const r = +localStorage.getItem("mirage-range"); if (RANGES.some(x => x[1] === r)) range = r; } catch (e) {}
+let latest = null, hostOrder = [], xFrom = 0, xTo = 0;
+const charts = new Map();
+
+const $ = s => document.querySelector(s);
+const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+const color = i => css("--s" + (i % 8));
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+const fmt = (v, d = 1) => v == null || isNaN(v) ? "–" : (+v).toFixed(d);
+const fmtK = v => v == null ? "–" : v >= 1e6 ? (v / 1e6).toFixed(2) + "M" : v >= 1e3 ? (v / 1e3).toFixed(1) + "K" : String(Math.round(v));
+const ago = s => s < 90 ? Math.round(s) + "s" : s < 5400 ? Math.round(s / 60) + "m" : s < 172800 ? Math.round(s / 3600) + "h" : Math.round(s / 86400) + "d";
+const short = h => h.replace(/^spark-/, "");
+
+async function j(url) { const r = await fetch(url, {cache: "no-store"}); if (!r.ok) throw new Error(url + " " + r.status); return r.json(); }
+
+function buildRanges() {
+  const el = $("#ranges");
+  el.innerHTML = RANGES.map(([l, s]) => `<button data-s="${s}" class="${s === range ? "on" : ""}">${l}</button>`).join("");
+  el.onclick = e => {
+    const s = +e.target.dataset.s; if (!s) return;
+    range = s; try { localStorage.setItem("mirage-range", s); } catch (x) {}
+    el.querySelectorAll("button").forEach(b => b.classList.toggle("on", +b.dataset.s === s));
+    refreshCharts();
+  };
+}
+
+// ------------------------------------------------------------------ latest: header, alerts, KPIs, banks, hosts
+
+function level(v, warn, crit, lowerIsBad = false) {
+  if (v == null) return "";
+  if (lowerIsBad) return v < crit ? "crit" : v < warn ? "warn" : "ok";
+  return v >= crit ? "crit" : v >= warn ? "warn" : "ok";
+}
+
+function renderLatest(d) {
+  latest = d;
+  hostOrder = d.hosts.map(h => h.host);
+  $("#cname").textContent = `${d.cluster.name} · frontend ${d.cluster.frontend}`;
+  const s = d.service, crit = d.alerts.some(a => a.level === "crit"), warn = d.alerts.length > 0;
+  const up = s && s.status === "ok" && !s.backend_failure && d.service_values.health_ok === 1;
+  const st = !s ? ["crit", "service unreachable"] : !up ? ["crit", "service " + esc(s.status)] :
+             crit ? ["crit", "serving · problems"] : warn ? ["warn", "serving · warnings"] :
+             ["ok", s.busy ? "serving · busy" : "serving · idle"];
+  $("#svc").innerHTML = `<span class="dot ${st[0]}"></span><span class="${st[0]}">${st[1]}</span>`;
+  $("#updated").textContent = "updated " + new Date(d.now * 1000).toLocaleTimeString();
+  $("#alerts").innerHTML = d.alerts.map(a =>
+    `<div class="alert ${a.level}"><b class="${a.level}">${a.level === "crit" ? "Problem" : "Warning"}</b>${esc(short(a.where))}: ${esc(a.what)}</div>`).join("");
+
+  const r = d.requests_24h, sv = d.service_values;
+  const kpi = (k, v, dsc = "", cls = "") => `<div class="kpi"><div class="k">${k}</div><div class="v ${cls}">${v}</div><div class="d">${dsc}</div></div>`;
+  $("#kpis").innerHTML = [
+    kpi("Health", up ? "OK" : "DOWN", s ? `${esc(s.model || "")}` : "no /healthz", up ? "ok" : "crit"),
+    kpi("Now", s ? (s.active ? `${s.active} active` : "idle") : "–", s ? `queue ${s.queued ?? 0} · ${fmt(sv.gen_tok_s, 0)} tok/s out` : ""),
+    kpi("Requests (24h)", fmtK(r.requests), `${r.failed} not ok · ${r.other_requests} harness/gates`, r.failed ? "warn" : ""),
+    kpi("Decode speed (24h)", fmt(r.decode_p50, 1), "tok/s per request, median · p90 " + fmt(r.decode_p90, 1)),
+    kpi("Cache hit (24h)", r.hit_pct == null ? "–" : fmt(r.hit_pct, 1) + " %", `${fmtK(r.prefilled_rows)} rows prefilled · ${fmt(r.prefill_h * 60, 1)} min`),
+    kpi("Warm-turn TTFT (24h)", r.warm_ttft_p50 == null ? "–" : fmt(r.warm_ttft_p50, 1) + " s", "median · p90 " + fmt(r.warm_ttft_p90, 1) + " s"),
+    kpi("Generated (24h)", fmtK(r.generated), "tokens · longest prompt " + fmtK(r.prompt_max)),
+    kpi("Rank-0 memory", fmt(s ? s.mem_available_gib : null, 2) + " GiB", `MemAvailable · floor ${d.floor_gib} GiB`,
+        level(s ? s.mem_available_gib : null, d.floor_gib + 0.25, d.floor_gib, true)),
+  ].join("");
+
+  $("#banks").innerHTML = (s ? s.slots : []).map((b, i) => {
+    const p = b.capacity ? 100 * b.tokens / b.capacity : 0;
+    const tag = !b.valid ? "empty" : b.agent ? "agent session" : b.main ? "main session" : "cached";
+    return `<div class="bank"><div style="display:flex;justify-content:space-between"><b>Cache bank ${i}</b><span class="sub">${tag}</span></div>
+      <div class="sub">${fmtK(b.tokens)} of ${fmtK(b.capacity)} positions (${fmt(p, 0)} %)</div><div class="bar"><div style="width:${p}%"></div></div></div>`;
+  }).join("");
+
+  $("#hosts").innerHTML = d.hosts.map(renderHost).join("");
+}
+
+function renderHost(h) {
+  const v = h.values || {}, g = h.gpu || {}, now = latest.now;
+  const stale = !h.last_seen || now - h.last_seen > 3 * latest.interval + 10;
+  const memLvl = level(v["mem/available_gib"], latest.floor_gib + 0.25, latest.floor_gib, true);
+  const row = (k, val, cls = "") => `<span class="k">${k}</span><span class="v ${cls}">${val}</span>`;
+  const ports = Object.entries(h.rdma || {}).map(([dev, e]) => {
+    const tx = v[`rdma/${dev}/tx_gbps`], rx = v[`rdma/${dev}/rx_gbps`];
+    const lvl = e.state === "ACTIVE" ? "ok" : "crit";
+    return `<span class="chip" title="${esc(dev)} ${esc(e.netdev || "")} ${esc(e.state)} ${fmt(e.rate_gbps, 0)} Gb/s · error counters ${e.errors_total}"><span class="dot ${lvl}"></span>${esc(e.netdev || dev)} ↑${fmt(tx, 1)} ↓${fmt(rx, 1)}</span>`;
+  }).join("");
+  const peers = Object.entries(h.peers || {}).map(([a, p]) =>
+    `<span class="chip"><span class="dot ${p.ok ? "ok" : "crit"}"></span>${esc(a)} ${p.ok ? fmt(p.ms, 1) + " ms" : "no reply"}</span>`).join("");
+  const cont = Object.entries(h.containers || {}).map(([n, c]) =>
+    `<span class="chip"><span class="dot ${c.state === "running" ? "ok" : "crit"}"></span>${esc(n.replace(/^mirage-/, ""))} · ${esc(c.status)}</span>`).join("");
+  const units = Object.entries(h.units || {}).filter(([n, u]) => u.sub !== "running" && u.sub !== "dead").map(([n, u]) =>
+    `<span class="chip"><span class="dot warn"></span>${esc(n)} ${esc(u.sub)}</span>`).join("");
+  const w = h.wifi || {};
+  return `<div class="host"><h3><span class="dot ${stale ? "crit" : "ok"}"></span>${esc(h.host)} <span class="sub">rank ${h.rank} · ${stale ? "no data " + (h.last_seen ? ago(now - h.last_seen) : "") : "up " + ago(h.uptime_s || 0)}</span></h3>
+    <div class="kv">
+      ${row("GPU", `${fmt(g["temperature.gpu"], 0)} °C · ${fmt(g["power.draw"], 1)} W · ${fmt(g["clocks.sm"], 0)} MHz · ${fmt(g["utilization.gpu"], 0)} %`, level(g["temperature.gpu"], 85, 95))}
+      ${row("CPU", `${fmt(v["cpu/util_pct"], 0)} % · ${fmt(v["cpu/freq_avg_mhz"], 0)} MHz avg · load ${fmt(v["cpu/load1"], 2)}`)}
+      ${row("Hottest thermal zone", fmt(v["temp/zone_max"], 1) + " °C", level(v["temp/zone_max"], 90, 100))}
+      ${row("NVMe / NIC / Wi-Fi chip", `${fmt(v["temp/nvme_max"], 0)} / ${fmt(v["temp/nic_max"], 0)} / ${fmt(v["temp/mt7925_phy0.temp1"], 0)} °C`)}
+      ${row("MemAvailable", fmt(v["mem/available_gib"], 2) + " GiB", memLvl)}
+      ${row("Wi-Fi", w.connected ? `${fmt(w.signal_dbm, 0)} dBm · ${fmt(w.tx_mbps, 0)} Mb/s` : "not connected", w.connected ? "" : "crit")}
+      ${row("Disk free", Object.entries(h.disk || {}).map(([m, x]) => `${esc(m)} ${fmt(x.free / 2 ** 40, 2)} TiB`).join(" · "))}
+    </div>
+    <div class="ports">${ports}</div><div class="ports">${peers}</div><div class="ports">${cont}${units}</div></div>`;
+}
+
+// ------------------------------------------------------------------ charts
+
+function axisOpts(unit) {
+  const stroke = css("--muted"), grid = css("--grid");
+  const tfmt = (u, splits) => {
+    const span = u.scales.x.max - u.scales.x.min;
+    return splits.map(ts => {
+      const d = new Date(ts * 1000);
+      const midnight = d.getHours() === 0 && d.getMinutes() === 0;
+      if (span <= 2 * 86400 && !midnight) return d.toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"});
+      if (span <= 14 * 86400 && !midnight) return d.toLocaleTimeString([], {hour: "2-digit"});
+      return d.toLocaleDateString([], {month: "short", day: "numeric"});
+    });
+  };
+  return [
+    {stroke, grid: {stroke: grid, width: 1}, ticks: {stroke: grid}, values: tfmt, space: 80},
+    {stroke, grid: {stroke: grid, width: 1}, ticks: {stroke: grid}, size: 52,
+     values: (u, vals) => vals.map(x => x == null ? "" : Math.abs(x) >= 1e4 ? fmtK(x) : String(+x.toFixed(2)))},
+  ];
+}
+
+// defs: [{label, t:[], v:[], color, points?:bool, dash?:[], fill?}] ; opts: {unit, floor, band}
+function drawChart(id, parent, title, sub, defs, opts = {}) {
+  let box = charts.get(id);
+  if (!box) {
+    const el = document.createElement("div");
+    el.className = "chart";
+    el.innerHTML = `<div class="t"><span>${esc(title)}</span><span class="sub">${esc(sub || "")}</span></div><div class="plot"></div>`;
+    parent.appendChild(el);
+    box = {el, plot: null, key: ""};
+    charts.set(id, box);
+  }
+  const plotEl = box.el.querySelector(".plot");
+  const width = Math.max(260, plotEl.clientWidth || box.el.clientWidth - 20);
+  defs = defs.filter(d => d.t && d.t.length);
+  if (!defs.length) { if (box.plot) { box.plot.destroy(); box.plot = null; } plotEl.innerHTML = `<div class="sub" style="padding:40px 8px">no data in this range</div>`; box.key = ""; return; }
+  if (opts.floor != null) {
+    const t0 = Math.min(...defs.map(d => d.t[0])), t1 = Math.max(...defs.map(d => d.t[d.t.length - 1]));
+    defs.push({label: opts.floorLabel || "floor", t: [t0, t1], v: [opts.floor, opts.floor], color: css("--crit"), dash: [6, 4], width: 1});
+  }
+  const data = uPlot.join(defs.map(d => [d.t, d.v]));
+  const series = [{value: (u, ts) => ts == null ? "–" : new Date(ts * 1000).toLocaleString([], {month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"})}].concat(defs.map(d => ({
+    label: d.label, stroke: d.color, width: d.width ?? 1.6, dash: d.dash, spanGaps: d.spanGaps ?? (opts.spanGaps ?? false),
+    paths: d.points ? () => null : undefined, points: d.points ? {show: true, size: 4, width: 0, fill: d.color, stroke: d.color} : {show: false},
+    value: (u, x) => x == null ? "–" : (Math.abs(x) >= 1e4 ? fmtK(x) : (+x).toFixed(opts.decimals ?? 1)) + (opts.unit ? " " + opts.unit : ""),
+  })));
+  const key = title + "|" + defs.map(d => d.label).join(",");
+  const height = opts.height || 220;
+  if (box.plot && box.key === key) { box.plot.setData(data, false); box.plot.setScale("x", {min: xFrom, max: xTo}); box.plot.setSize({width, height}); return; }
+  if (box.plot) box.plot.destroy();
+  plotEl.innerHTML = "";
+  box.key = key;
+  box.plot = new uPlot({width, height, series, axes: axisOpts(opts.unit), legend: {live: true},
+    scales: {x: {time: true, range: () => [xFrom, xTo]}, y: opts.log ? {distr: 3} : opts.yRange ? {range: opts.yRange} : {}},
+    cursor: {drag: {x: true, y: false}}}, data, plotEl);
+}
+
+const S = (res, name) => res.series[name] || null;
+
+function perHost(res, metric, transform) {
+  return hostOrder.map((h, i) => {
+    const s = S(res, `${h}/${metric}`);
+    return {label: short(h), t: s ? s.t : [], v: s ? (transform ? s.v.map(transform) : s.v) : [], color: color(i)};
+  });
+}
+
+// Sum several series per host (e.g. the four RDMA functions) on their common timestamps.
+function sumPerHost(res, pattern) {
+  return hostOrder.map((h, i) => {
+    const rx = new RegExp("^" + h.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "/" + pattern + "$");
+    const acc = new Map();
+    for (const [n, s] of Object.entries(res.series)) if (rx.test(n)) s.t.forEach((t, k) => { if (s.v[k] != null) acc.set(t, (acc.get(t) || 0) + s.v[k]); });
+    const t = [...acc.keys()].sort((a, b) => a - b);
+    return {label: short(h), t, v: t.map(x => acc.get(x)), color: color(i)};
+  });
+}
+
+async function refreshCharts() {
+  if (!hostOrder.length) return;
+  const now = Math.floor(Date.now() / 1000), from = now - range;
+  xFrom = from; xTo = now;
+  const names = ["*/gpu/temp_c", "*/gpu/power_w", "*/gpu/sm_mhz", "*/gpu/util_pct", "*/cpu/util_pct", "*/cpu/freq_avg_mhz",
+    "*/temp/zone_max", "*/temp/nvme_max", "*/temp/nic_max", "*/mem/available_gib", "*/wifi/signal_dbm",
+    "*/rdma/*/tx_gbps", "*/rdma/*/rx_gbps", "*/rdma/*/errors", "*/rdma/*/congestion", "*/peer/*/ms",
+    "*/diskio/*/write_mbps", "*/diskio/*/read_mbps", "*/containers/running",
+    "service/gen_tok_s", "service/prefill_tok_s", "service/slot*/tokens_k", "service/spec_tokens_per_verify",
+    "service/health_ok", "service/active", "service/queued", "service/hit_pct"];
+  const [res, rq] = await Promise.all([
+    j(`/api/series?names=${encodeURIComponent(names.join(","))}&from=${from}&to=${now}&points=700`),
+    j(`/api/requests?from=${from}&to=${now}&who=user`)]);
+  const step = rq.step, b = rq.buckets;
+  $("#svcnote").textContent = `· your requests, ${step >= 3600 ? step / 3600 + " h" : step / 60 + " min"} buckets · ${res.tier === "t0" ? "raw samples" : res.tier === "t1" ? "1-min averages" : "15-min averages"}`;
+  const sc = $("#svccharts"), hc = $("#hostcharts");
+
+  const pts = rq.points.filter(p => p[8] && p[2] >= 64 && p[1]);
+  drawChart("dec", sc, "Decode speed per request", "tok/s; dots = requests with ≥ 64 tokens", [
+    {label: "request", t: pts.map(p => p[0]), v: pts.map(p => p[1]), color: color(0), points: true},
+    {label: "median", t: b.t, v: b.decode_p50, color: color(1), width: 2, spanGaps: true},
+    {label: "p10", t: b.t, v: b.decode_p10, color: color(3), dash: [4, 3], spanGaps: true}], {unit: "tok/s"});
+  const pos = a => a.map(x => x == null ? null : Math.max(x, 0.05));
+  drawChart("ttft", sc, "Time to first token", "seconds per bucket, log scale", [
+    {label: "p50", t: b.t, v: pos(b.ttft_p50), color: color(0)},
+    {label: "p90", t: b.t, v: pos(b.ttft_p90), color: color(1)},
+    {label: "queued p90", t: b.t, v: b.queued_p90.map(x => x == null || x < 0.05 ? null : x), color: color(3), dash: [4, 3]}], {unit: "s", log: true, decimals: 2});
+  drawChart("reqs", sc, "Requests", "per bucket", [
+    {label: "requests", t: b.t, v: b.n, color: color(0)},
+    {label: "not ok", t: b.t, v: b.failed, color: css("--crit")}], {decimals: 0});
+  drawChart("hit", sc, "Cache hit", "% of prompt positions served from cache", [
+    {label: "hit", t: b.t, v: b.hit_pct, color: color(2)}], {unit: "%", yRange: (u, mn, mx) => [Math.min(mn ?? 0, 90), 100]});
+  drawChart("pf", sc, "Prefill work", "seconds of prefill and thousand positions prefilled, per bucket", [
+    {label: "prefill s", t: b.t, v: b.prefill_s, color: color(1)},
+    {label: "positions K", t: b.t, v: b.prefilled_rows.map(x => x / 1000), color: color(3), dash: [4, 3]}], {});
+  const tps = [S(res, "service/gen_tok_s"), S(res, "service/prefill_tok_s")];
+  drawChart("tps", sc, "Throughput", "from /healthz counters", [
+    {label: "generated tok/s", t: tps[0]?.t, v: tps[0]?.v, color: color(0)},
+    {label: "prefilled tok/s", t: tps[1]?.t, v: tps[1]?.v, color: color(1)}], {unit: "tok/s"});
+  const slots = Object.keys(res.series).filter(n => /^service\/slot\d+\/tokens_k$/.test(n)).sort();
+  drawChart("slots", sc, "Cache bank occupancy", "thousand positions", slots.map((n, i) =>
+    ({label: "bank " + n.match(/slot(\d+)/)[1], t: res.series[n].t, v: res.series[n].v, color: color(i)})), {unit: "K", decimals: 0});
+  const sp = S(res, "service/spec_tokens_per_verify"), act = S(res, "service/active"), q = S(res, "service/queued");
+  drawChart("spec", sc, "Speculative decoding", "tokens accepted per verify step", [
+    {label: "tokens/verify", t: sp?.t, v: sp?.v, color: color(4)}], {decimals: 2});
+  drawChart("act", sc, "Active and queued requests", "from /healthz", [
+    {label: "active", t: act?.t, v: act?.v, color: color(0)}, {label: "queued", t: q?.t, v: q?.v, color: css("--crit")}], {decimals: 0});
+
+  drawChart("gt", hc, "GPU temperature", "°C", perHost(res, "gpu/temp_c"), {unit: "°C", decimals: 0});
+  drawChart("gp", hc, "GPU power", "W", perHost(res, "gpu/power_w"), {unit: "W"});
+  drawChart("gc", hc, "GPU SM clock", "MHz", perHost(res, "gpu/sm_mhz"), {unit: "MHz", decimals: 0});
+  drawChart("gu", hc, "GPU utilization", "%", perHost(res, "gpu/util_pct"), {unit: "%", decimals: 0, yRange: [0, 100]});
+  drawChart("cu", hc, "CPU utilization", "%", perHost(res, "cpu/util_pct"), {unit: "%", decimals: 0});
+  drawChart("cf", hc, "CPU clock (average of cores)", "MHz", perHost(res, "cpu/freq_avg_mhz"), {unit: "MHz", decimals: 0});
+  drawChart("tz", hc, "Hottest thermal zone", "°C (ACPI zones)", perHost(res, "temp/zone_max"), {unit: "°C", decimals: 1});
+  drawChart("tn", hc, "NVMe temperature", "°C", perHost(res, "temp/nvme_max"), {unit: "°C", decimals: 0});
+  drawChart("tc", hc, "Network card temperature", "°C, hottest port", perHost(res, "temp/nic_max"), {unit: "°C", decimals: 0});
+  drawChart("ma", hc, "MemAvailable", "GiB; the service needs ≥ " + (latest ? latest.floor_gib : 16), perHost(res, "mem/available_gib"),
+    {unit: "GiB", decimals: 2, floor: latest ? latest.floor_gib : 16, floorLabel: "floor"});
+  drawChart("rt", hc, "Ring traffic sent", "Gb/s, all RDMA ports", sumPerHost(res, "rdma/[^/]+/tx_gbps"), {unit: "Gb/s"});
+  drawChart("rr", hc, "Ring traffic received", "Gb/s, all RDMA ports", sumPerHost(res, "rdma/[^/]+/rx_gbps"), {unit: "Gb/s"});
+  drawChart("re", hc, "Ring errors and congestion", "error counter increments; congestion events/s", [
+    ...sumPerHost(res, "rdma/[^/]+/errors").map(d => ({...d, label: d.label + " errors"})),
+    ...sumPerHost(res, "rdma/[^/]+/congestion").map(d => ({...d, label: d.label + " congestion", dash: [4, 3]}))], {decimals: 2});
+  drawChart("pl", hc, "Ring peer ping", "ms (gap = no reply)", Object.keys(res.series).filter(n => /\/peer\/.+\/ms$/.test(n)).sort().map((n, i) => {
+    const [h, , a] = n.split("/"); return {label: `${short(h)}→${a}`, t: res.series[n].t, v: res.series[n].v, color: color(i)}; }), {unit: "ms"});
+  drawChart("ws", hc, "Wi-Fi signal", "dBm (NCCL bootstrap link)", perHost(res, "wifi/signal_dbm"), {unit: "dBm", decimals: 0});
+  drawChart("dw", hc, "Disk writes", "MB/s", sumPerHost(res, "diskio/[^/]+/write_mbps"), {unit: "MB/s"});
+}
+
+async function recent() {
+  const rows = await j("/api/requests/recent?limit=40");
+  const hd = "<tr><th>Time</th><th>Kind</th><th>Prompt</th><th>Cached</th><th>Prefill</th><th>First token</th><th>Generated</th><th>Decode</th><th>Total</th><th>Outcome</th></tr>";
+  $("#recent").innerHTML = hd + rows.map(r => `<tr>
+    <td>${new Date(r.ts * 1000).toLocaleString([], {month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit"})}</td>
+    <td>${esc(r.user ? r.cls || "user" : "harness/gate")}</td>
+    <td>${fmtK(r.prompt)}</td><td>${r.prompt ? fmt(100 * r.cached / r.prompt, 1) + " %" : "–"}</td>
+    <td>${fmt((r.prefill_ms || 0) / 1000, 1)} s</td><td>${r.first_token_ms == null ? "–" : fmt(r.first_token_ms / 1000, 1) + " s"}</td>
+    <td>${fmtK(r.generated)}</td><td>${r.generated >= 16 ? fmt(r.decode_tok_s, 1) + " tok/s" : "–"}</td>
+    <td>${fmt(r.total_ms / 1000, 1)} s</td><td class="${r.outcome === "ok" ? "" : "warn"}">${esc(r.outcome)}</td></tr>`).join("");
+}
+
+async function tick() {
+  try { renderLatest(await j("/api/latest")); }
+  catch (e) { $("#svc").innerHTML = `<span class="dot crit"></span><span class="crit">monitor unreachable</span>`; }
+}
+
+let n = 0;
+async function loop() {
+  await tick();
+  if (n % 3 === 0) { try { await refreshCharts(); await recent(); } catch (e) { console.error(e); } }
+  n++;
+  setTimeout(loop, Math.max(5, latest ? latest.interval : 10) * 1000);
+}
+buildRanges();
+loop();
+let rz; window.addEventListener("resize", () => { clearTimeout(rz); rz = setTimeout(() => refreshCharts().catch(() => {}), 250); });
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { charts.forEach(b => { if (b.plot) b.plot.destroy(); b.plot = null; b.key = ""; }); refreshCharts(); });
+</script>
+</body>
+</html>
