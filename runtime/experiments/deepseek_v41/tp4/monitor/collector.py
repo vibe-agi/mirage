@@ -287,26 +287,37 @@ class Store:
             self.db.execute("COMMIT")
 
     def rollup(self, now=None):
-        """t0 -> t1 per minute, t1 -> t2 per 15 minutes, for complete buckets only; then prune old rows."""
+        """t0 -> t1 per minute, t1 -> t2 per 15 minutes, for complete buckets only; prune old rows once an hour.
+
+        Every statement names one series (sid = ?), so SQLite searches the (sid, ts) key instead of scanning the
+        table (t0 holds ~6M rows at 2 days, t1 ~24M at 45 days)."""
         now = int(now or time.time())
         with self.lock:
+            sids = list(self.sids.values())
             for src, dst, step, avg_expr, mn, mx in (("t0", "t1", 60, "avg(v)", "min(v)", "max(v)"),
                                                      ("t1", "t2", 900, "avg(avg)", "min(mn)", "max(mx)")):
                 done = int((self.db.execute("SELECT v FROM meta WHERE k=?", ("rolled_" + dst,)).fetchone() or [0])[0])
                 end = now // step * step
-                start = done if done else (self.db.execute("SELECT min(ts) FROM %s" % src).fetchone()[0] or end)
-                start = start // step * step
+                start = (done or end - RETENTION_DAYS[src] * 86400) // step * step
                 if start >= end:
                     continue
                 self.db.execute("BEGIN")
-                self.db.execute(
-                    "INSERT OR REPLACE INTO %s SELECT sid, ts/%d*%d, %s, %s, %s FROM %s WHERE ts>=? AND ts<? "
-                    "GROUP BY sid, ts/%d" % (dst, step, step, avg_expr, mn, mx, src, step), (start, end))
+                for sid in sids:
+                    self.db.execute(
+                        "INSERT OR REPLACE INTO %s SELECT sid, ts/%d*%d, %s, %s, %s FROM %s WHERE sid=? AND ts>=? "
+                        "AND ts<? GROUP BY ts/%d" % (dst, step, step, avg_expr, mn, mx, src, step), (sid, start, end))
                 self.db.execute("INSERT OR REPLACE INTO meta VALUES(?, ?)", ("rolled_" + dst, end))
                 self.db.execute("COMMIT")
-            for t in ("t0", "t1", "t2"):
-                self.db.execute("DELETE FROM %s WHERE ts < ?" % t, (now - RETENTION_DAYS[t] * 86400,))
-            self.db.execute("DELETE FROM requests WHERE ts < ?", (now - RETENTION_DAYS["requests"] * 86400,))
+            pruned = int((self.db.execute("SELECT v FROM meta WHERE k='pruned'").fetchone() or [0])[0])
+            if now - pruned >= 3600:
+                self.db.execute("BEGIN")
+                for t in ("t0", "t1", "t2"):
+                    for sid in sids:
+                        self.db.execute("DELETE FROM %s WHERE sid=? AND ts<?" % t,
+                                        (sid, now - RETENTION_DAYS[t] * 86400))
+                self.db.execute("DELETE FROM requests WHERE ts < ?", (now - RETENTION_DAYS["requests"] * 86400,))
+                self.db.execute("INSERT OR REPLACE INTO meta VALUES('pruned', ?)", (now,))
+                self.db.execute("COMMIT")
 
     def names(self, patterns):
         out = []
@@ -346,6 +357,25 @@ class Store:
                 res[n] = {"t": [r[0] for r in rows], "v": [r[1] for r in rows],
                           "mn": [r[2] for r in rows], "mx": [r[3] for r in rows]}
         return {"tier": tier, "series": res}
+
+    def request_sums(self, t_from, t_to, step, user_only):
+        """Per-bucket counts and sums computed in SQL (no rows materialized)."""
+        q = ("SELECT CAST(ts/? AS INTEGER)*?, count(*), sum(outcome!='ok'), sum(outcome NOT IN ('ok','disconnected')), "
+             "sum(generated), sum(prompt), sum(cached), sum(prefill_ms) FROM requests WHERE ts>=? AND ts<=?"
+             + (" AND user=1" if user_only else "") + " GROUP BY 1")
+        with self.lock:
+            return {int(r[0]): r[1:] for r in self.db.execute(q, (step, step, t_from, t_to))}
+
+    def request_sample(self, t_from, t_to, user_only, limit):
+        """At most ~limit requests spread evenly over the range (rowid stride), as dicts, for percentiles/points."""
+        where = "ts>=? AND ts<=?" + (" AND user=1" if user_only else "")
+        cols = ("ts",) + REQ_FIELDS + ("cls", "outcome", "user")
+        with self.lock:
+            n = self.db.execute("SELECT count(*) FROM requests WHERE " + where, (t_from, t_to)).fetchone()[0]
+            k = max(1, math.ceil(n / limit))
+            rows = self.db.execute("SELECT %s FROM requests WHERE %s%s ORDER BY ts" % (
+                ",".join(cols), where, " AND rowid %% %d = 0" % k if k > 1 else ""), (t_from, t_to)).fetchall()
+        return [dict(zip(cols, r)) for r in rows], n
 
     def last_request_ts(self):
         with self.lock:
@@ -391,25 +421,27 @@ def pct(vals, q):
     return v[lo] + (v[hi] - v[lo]) * (i - lo)
 
 
-def request_buckets(rows, t_from, t_to, step, user_only=True):
-    """Per-bucket request aggregates, the same quantities as the written cache/latency analyses."""
-    b = {}
-    for r in rows:
-        if user_only and not r["user"]:
-            continue
-        b.setdefault(int(r["ts"] // step * step), []).append(r)
-    out = {k: [] for k in ("t", "n", "failed", "gen_tokens", "prompt_rows", "cached_rows", "prefilled_rows",
+PERCENTILE_SAMPLE = 20000  # requests used for percentiles over a long range (a year holds ~450k): ~25 MB
+
+
+def request_buckets(sums, sample, t_from, t_to, step):
+    """Per-bucket request aggregates: counts and sums exact (SQL), percentiles from the even sample."""
+    by = {}
+    for r in sample:
+        by.setdefault(int(r["ts"] // step * step), []).append(r)
+    out = {k: [] for k in ("t", "n", "failed", "errors", "gen_tokens", "prompt_rows", "cached_rows", "prefilled_rows",
                            "hit_pct", "ttft_p50", "ttft_p90", "decode_p50", "decode_p10", "prefill_s", "queued_p90")}
     for t in range(int(t_from // step * step), int(t_to) + 1, step):
-        rs = b.get(t, [])
-        prompt = sum(r["prompt"] or 0 for r in rs)
-        cached = sum(r["cached"] or 0 for r in rs)
+        n, failed, errors, gen, prompt, cached, prefill_ms = sums.get(t, (0, 0, 0, 0, 0, 0, 0))
+        rs = by.get(t, [])
         dec = [r["decode_tok_s"] for r in rs if (r["generated"] or 0) >= 64 and r["decode_tok_s"]]
         ttft = [r["first_token_ms"] / 1000 for r in rs if r["first_token_ms"] is not None]
+        prompt, cached = prompt or 0, cached or 0
         out["t"].append(t)
-        out["n"].append(len(rs))
-        out["failed"].append(sum(1 for r in rs if r["outcome"] != "ok"))
-        out["gen_tokens"].append(sum(r["generated"] or 0 for r in rs))
+        out["n"].append(n)
+        out["failed"].append(failed or 0)
+        out["errors"].append(errors or 0)
+        out["gen_tokens"].append(gen or 0)
         out["prompt_rows"].append(prompt)
         out["cached_rows"].append(cached)
         out["prefilled_rows"].append(prompt - cached)
@@ -418,12 +450,13 @@ def request_buckets(rows, t_from, t_to, step, user_only=True):
         out["ttft_p90"].append(pct(ttft, .9))
         out["decode_p50"].append(pct(dec, .5))
         out["decode_p10"].append(pct(dec, .1))
-        out["prefill_s"].append(sum(r["prefill_ms"] or 0 for r in rs) / 1000)
+        out["prefill_s"].append((prefill_ms or 0) / 1000)
         out["queued_p90"].append(pct([(r["queued_ms"] or 0) / 1000 for r in rs], .9) if rs else None)
     return out
 
 
 def request_summary(rows):
+    """Summary of a (small) row list: the 24-hour KPIs. Long ranges use request_buckets on SQL sums instead."""
     u = [r for r in rows if r["user"]]
     prompt = sum(r["prompt"] or 0 for r in u)
     cached = sum(r["cached"] or 0 for r in u)
@@ -432,6 +465,7 @@ def request_summary(rows):
             if r["first_token_ms"] is not None and 0 < (r["prompt"] or 0) - (r["cached"] or 0) <= 8192]
     return {"requests": len(u), "other_requests": len(rows) - len(u),
             "failed": sum(1 for r in u if r["outcome"] != "ok"),
+            "disconnected": sum(1 for r in u if r["outcome"] == "disconnected"),
             "outcomes": {o: sum(1 for r in u if r["outcome"] == o) for o in sorted({r["outcome"] for r in u})},
             "hit_pct": 100.0 * cached / prompt if prompt else None, "prefilled_rows": prompt - cached,
             "prefill_h": sum(r["prefill_ms"] or 0 for r in u) / 3.6e6,
@@ -548,10 +582,12 @@ class JournalSource(Source):
             if cur and self.last_error and "cursor" in self.last_error.lower():
                 cur = None  # an unusable cursor (journal rotated or vacuumed): resume from the newest stored request
             argv = ["journalctl", "--user", "-u", unit, "-o", "json", "--output-fields=MESSAGE", "--no-pager"]
-            if self.caught_up and cur:
+            if self.caught_up:
                 argv.append("-f")
             if cur:
                 argv += ["--after-cursor", cur]
+            elif self.caught_up:
+                argv += ["-n", "0"]  # nothing logged yet: follow new lines only
             else:
                 last = mon.store.last_request_ts()
                 self.skip_until = last or 0
@@ -850,15 +886,16 @@ def make_handler(mon: Monitor):
                 if u.path == "/api/names":
                     return self.send(200, sorted(mon.store.sids))
                 if u.path == "/api/requests":
-                    rows = mon.store.requests(t_from, t_to)
                     step = int(q.get("step", 0)) or max(60, int((t_to - t_from) / 120) // 60 * 60)
-                    return self.send(200, {"step": step, "summary": request_summary(rows),
-                                           "buckets": request_buckets(rows, t_from, t_to, step,
-                                                                      q.get("who", "user") == "user"),
+                    user_only = q.get("who", "user") == "user"
+                    sums = mon.store.request_sums(t_from, t_to, step, user_only)
+                    sample, n = mon.store.request_sample(t_from, t_to, user_only, PERCENTILE_SAMPLE)
+                    return self.send(200, {"step": step, "requests": n, "sampled": len(sample),
+                                           "buckets": request_buckets(sums, sample, t_from, t_to, step),
                                            "points": [[r["ts"], r["decode_tok_s"], r["generated"], r["prompt"],
                                                        r["cached"], (r["first_token_ms"] or 0) / 1000,
                                                        r["outcome"], r["cls"], r["user"]]
-                                                      for r in thin(rows, int(q.get("max_points", 6000)))]})
+                                                      for r in thin(sample, int(q.get("max_points", 6000)))]})
                 if u.path == "/api/requests/recent":
                     return self.send(200, mon.store.requests(0, now, int(q.get("limit", 50))))
                 return self.send(404, {"error": "not found"})

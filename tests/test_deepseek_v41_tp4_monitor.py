@@ -120,9 +120,12 @@ def test_store_grid_rollup_query_and_retention(tmp_path):
     assert t1[1][1] == pytest.approx(52.5) and t1[1][2] == 50 and t1[1][3] == 55
     day = st.query(["h/gpu/temp_c"], now - 2 * 86400, now)
     assert day["tier"] == "t1" and len(day["series"]["h/gpu/temp_c"]["t"]) >= 170
-    # retention: raw samples older than 2 days are pruned at the next rollup
+    # retention: raw samples older than 2 days are pruned at the next hourly prune
     st.put(now - 3 * 86400, {"h/gpu/temp_c": 1})
-    st.rollup(now)
+    st.rollup(now + 60)
+    with st.lock:
+        assert st.db.execute("SELECT min(ts) FROM t0").fetchone()[0] < now - 2 * 86400  # not yet: pruned < 1 h ago
+    st.rollup(now + 3600)
     with st.lock:
         assert st.db.execute("SELECT min(ts) FROM t0").fetchone()[0] >= now - 2 * 86400
 
@@ -139,11 +142,45 @@ def test_requests_roundtrip_buckets_and_summary(tmp_path):
     got = st.requests(0, 2000)
     assert len(got) == 10 and st.last_request_ts() == pytest.approx(1270.0)
     s = col.request_summary(got)
-    assert s["requests"] == 10 and s["failed"] == 1 and s["hit_pct"] == pytest.approx(99.0)
+    assert s["requests"] == 10 and s["failed"] == 1 and s["disconnected"] == 1 and s["hit_pct"] == pytest.approx(99.0)
     assert s["warm_ttft_p50"] == pytest.approx(0.9)
-    b = col.request_buckets(got, 1000, 1299, 60)
-    assert sum(b["n"]) == 10 and b["hit_pct"][0] == pytest.approx(99.0)
+    sums = st.request_sums(1000, 1299, 60, True)
+    sample, n = st.request_sample(1000, 1299, True, 1000)
+    b = col.request_buckets(sums, sample, 1000, 1299, 60)
+    assert n == 10 and sum(b["n"]) == 10 and b["hit_pct"][0] == pytest.approx(99.0)
+    assert sum(b["failed"]) == 1 and sum(b["errors"]) == 0  # a client disconnect is not a server error
+    assert b["decode_p50"][0] == pytest.approx(70.0)  # bucket 960-1019 holds only the request at ts 1000
     assert col.thin(list(range(100)), 10)[-1] == 99 and len(col.thin(list(range(100)), 10)) == 10
+
+
+def test_a_year_of_requests_stays_bounded(tmp_path):
+    """~450k requests (a year at the observed ~1,250/day): sums stay exact, the percentile sample stays bounded."""
+    st = col.Store(str(tmp_path / "m.db"))
+    n = 450_000
+    with st.lock:
+        st.db.execute("BEGIN")
+        st.db.executemany("INSERT INTO requests(ts, prompt, cached, generated, decode_tok_s, first_token_ms, "
+                          "prefill_ms, queued_ms, total_ms, outcome, user, cls) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                          ((1e9 + i * 70.0, 1000.0, 990.0, 100.0, 70.0, 900.0, 10.0, 0.0, 2000.0,
+                            "ok", 1, "main") for i in range(n)))
+        st.db.execute("COMMIT")
+    t0 = time.time()
+    sums = st.request_sums(0, 2e9, 86400 * 3, True)
+    sample, total = st.request_sample(0, 2e9, True, col.PERCENTILE_SAMPLE)
+    b = col.request_buckets(sums, sample, 1e9, 1e9 + n * 70.0, 86400 * 3)
+    assert time.time() - t0 < 10
+    assert total == n and sum(b["n"]) == n and sum(b["gen_tokens"]) == n * 100
+    assert len(sample) <= col.PERCENTILE_SAMPLE + 1
+
+
+def test_rollup_and_prune_search_the_series_key(tmp_path):
+    st = col.Store(str(tmp_path / "m.db"))
+    st.put(time.time(), {"h/x": 1.0})
+    with st.lock:
+        for sql in ("SELECT ts/60*60, avg(v) FROM t0 WHERE sid=? AND ts>=? AND ts<? GROUP BY ts/60",
+                    "DELETE FROM t1 WHERE sid=? AND ts<?", "SELECT ts, v FROM t0 WHERE sid=? AND ts>=? AND ts<=?"):
+            plan = " ".join(r[-1] for r in st.db.execute("EXPLAIN QUERY PLAN " + sql, (1,) * sql.count("?")))
+            assert "SEARCH" in plan and "SCAN" not in plan, (sql, plan)
 
 
 def test_remote_commands_are_quoted_for_the_remote_shell():
@@ -195,7 +232,7 @@ def test_http_endpoints(server):
     latest = json.loads(get(server + "/api/latest")[2])
     assert [h["host"] for h in latest["hosts"]] == ["spark-2a59", "spark-33bb", "spark-bc70", "spark-c4e4"]
     assert any("no samples" in a["what"] for a in latest["alerts"])  # sources were never started
-    assert json.loads(get(server + "/api/requests?from=0&to=%d" % now)[2])["summary"]["requests"] == 0
+    assert json.loads(get(server + "/api/requests?from=0&to=%d" % now)[2])["requests"] == 0
     with pytest.raises(urllib.error.HTTPError):
         get(server + "/static/../collector.py")
 

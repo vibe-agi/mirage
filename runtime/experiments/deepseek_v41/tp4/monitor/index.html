@@ -165,7 +165,8 @@ function renderLatest(d) {
   $("#kpis").innerHTML = [
     kpi("Health", up ? "OK" : "DOWN", s ? `${esc(s.model || "")}` : "no /healthz", up ? "ok" : "crit"),
     kpi("Now", s ? (s.active ? `${s.active} active` : "idle") : "–", s ? `queue ${s.queued ?? 0} · ${fmt(sv.gen_tok_s, 0)} tok/s out` : ""),
-    kpi("Requests (24h)", fmtK(r.requests), `${r.failed} not ok · ${r.other_requests} harness/gates`, r.failed ? "warn" : ""),
+    kpi("Requests (24h)", fmtK(r.requests), `${r.failed - r.disconnected} failed · ${r.disconnected} client disconnects · ${r.other_requests} harness/gates`,
+        r.failed - r.disconnected ? "warn" : ""),
     kpi("Decode speed (24h)", fmt(r.decode_p50, 1), "tok/s per request, median · p90 " + fmt(r.decode_p90, 1)),
     kpi("Cache hit (24h)", r.hit_pct == null ? "–" : fmt(r.hit_pct, 1) + " %", `${fmtK(r.prefilled_rows)} rows prefilled · ${fmt(r.prefill_h * 60, 1)} min`),
     kpi("Warm-turn TTFT (24h)", r.warm_ttft_p50 == null ? "–" : fmt(r.warm_ttft_p50, 1) + " s", "median · p90 " + fmt(r.warm_ttft_p90, 1) + " s"),
@@ -320,7 +321,8 @@ async function refreshCharts() {
     {label: "queued p90", t: b.t, v: b.queued_p90.map(x => x == null || x < 0.05 ? null : x), color: color(3), dash: [4, 3]}], {unit: "s", log: true, decimals: 2});
   drawChart("reqs", sc, "Requests", "per bucket", [
     {label: "requests", t: b.t, v: b.n, color: color(0)},
-    {label: "not ok", t: b.t, v: b.failed, color: css("--crit")}], {decimals: 0});
+    {label: "failed", t: b.t, v: b.errors, color: css("--crit")},
+    {label: "client disconnects", t: b.t, v: b.failed.map((x, i) => x - b.errors[i]), color: css("--warn"), dash: [4, 3]}], {decimals: 0});
   drawChart("hit", sc, "Cache hit", "% of prompt positions served from cache", [
     {label: "hit", t: b.t, v: b.hit_pct, color: color(2)}], {unit: "%", yRange: (u, mn, mx) => [Math.min(mn ?? 0, 90), 100]});
   drawChart("pf", sc, "Prefill work", "seconds of prefill and thousand positions prefilled, per bucket", [
