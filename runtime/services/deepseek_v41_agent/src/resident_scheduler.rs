@@ -490,6 +490,8 @@ impl Active {
 /// An idle bank whose history was last committed this long ago is "stale":
 /// losing it is cheaper than losing any live conversation's bank.
 const STALE_AFTER: Duration = Duration::from_secs(3600);
+/// A serve without KV6 refuses a fork whose source has a writer with this.
+const LIVE_FORK_REFUSED: &str = "fork source is busy";
 /// A bank of the request's own owner is reused in place when the reuse is at
 /// least this fraction of the history it discards (the discarded tail is that
 /// conversation's own superseded branch, e.g. a turn re-rendered differently):
@@ -1011,6 +1013,12 @@ impl Actor {
             } else {
                 0
             };
+            // The live fork is judged against the target's own reuse, as in
+            // choose_slot: a request admitted beside its busy owner always
+            // gets the live fork that admitted it (never a second writer of
+            // the owner without one).
+            let own_keep = keep;
+            let owner_busy = self.active.values().any(|a| a.owner == p.owner);
             let mut source = None;
             if self.forks_enabled() {
                 if let Some((i, gain)) = self
@@ -1038,7 +1046,16 @@ impl Actor {
                     source = Some((i, self.slots[i].version));
                 }
             }
-            let live = self.live_fork_source(&group, slot, &job.prompt, keep);
+            let live = self
+                .live_fork_source(&group, slot, &job.prompt, own_keep)
+                .filter(|&(_, n, _)| owner_busy || n > keep);
+            if owner_busy && live.is_none() {
+                // choose_slot admitted it for a live fork that is gone: wait.
+                self.pending.insert(index, p);
+                self.waiting_groups.retain(|g| g != &group);
+                self.waiting_groups.push_back(group);
+                continue;
+            }
             let keep_digest = match live {
                 Some((i, n, digest)) => {
                     keep = n;
@@ -1657,10 +1674,11 @@ impl Actor {
 
             CursorBoundary::Rejected { message, .. } => {
                 let mut a = self.release(id);
-                if a.source_live && !a.prepared {
+                if a.source_live && !a.prepared && message == LIVE_FORK_REFUSED {
                     // A backend without live forks refuses the begin (KV6):
                     // the request waits for its owner as before, and live
                     // forks stay off. Its next Scheduled replaces this plan.
+                    eprintln!("[mirage] backend refused a live fork ({message}): live forks are off until restart");
                     self.live_forks = false;
                     self.stats.requests -= 1;
                     self.stats.prompt_tokens -= a.prompt_len as u64;

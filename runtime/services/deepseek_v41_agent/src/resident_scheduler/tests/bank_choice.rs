@@ -308,3 +308,40 @@ async fn a_backend_refusing_live_forks_makes_the_side_question_wait() {
     assert!(matches!(drain(side_events).await.last(), Some(JobEvent::Finished { .. })));
     assert!(engine.backend_healthy());
 }
+
+#[tokio::test]
+async fn a_busy_owner_is_admitted_only_with_its_live_fork() {
+    // An idle, unleased bank of the group (the main conversation, not reusable
+    // in place: its tail is longer than the prefix) offers the same reuse as the
+    // agent's live turn. The busy agent's side question must take the live fork
+    // that admitted it, never the idle fork as a second writer of its owner.
+    let (engine, mut h) = fixture(3, 4, ResidentConfig::default());
+    let shared = tokens(20000, 3000);
+    let mut main = shared.clone();
+    main.extend(tokens(60000, 4000));
+    let (begin, _) = run(&engine, &mut h, prompt_job("main", "s", main, 2)).await;
+    let main_slot = begin.slot;
+    // The agent's first turn forks the shared prefix from the main bank and ends
+    // (its lease on the main bank ends with it); the next turn continues in place.
+    let (first, _) = run(&engine, &mut h, agent_job("turn-1", "s", "a", shared.clone(), 2)).await;
+    let mut next = h.histories[first.slot].clone();
+    next.extend(tokens(30000, 100));
+    let (turn_events, turn_slot) = busy_agent_turn(&engine, &mut h, &next, 8).await;
+    assert_eq!(turn_slot, first.slot, "the turn continues its own bank");
+    assert_ne!(turn_slot, main_slot);
+    let mut side = shared.clone();
+    side.extend(tokens(40000, 40));
+    let side_events = engine
+        .submit(agent_job("side", "s", "a", side, 2))
+        .unwrap();
+    let begins = drive_until(&mut h, |h| h.live.contains_key("side")).await;
+    let begin = begins
+        .iter()
+        .find(|r| r.request_id == "side")
+        .expect("admitted beside its owner");
+    assert_eq!((begin.fork_from, begin.keep), (Some(turn_slot), shared.len()));
+    assert!(h.live.contains_key("turn"));
+    drive_until(&mut h, |h| h.live.is_empty()).await;
+    assert!(matches!(drain(turn_events).await.last(), Some(JobEvent::Finished { .. })));
+    assert!(matches!(drain(side_events).await.last(), Some(JobEvent::Finished { .. })));
+}
