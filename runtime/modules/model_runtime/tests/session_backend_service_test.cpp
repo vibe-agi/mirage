@@ -606,6 +606,57 @@ void cursor_fork_source_lease() {
   engine.advance(freed, {1}, {}, cancel);
 }
 
+// KV6: a busy source qualifies for a fork once its request is prepared (its
+// truncate is done; its history only grows). The fork copies a prefix the begin
+// checked, including rows the live request appended, while the source keeps
+// running; both streams equal isolated runs.
+void cursor_fork_live_source() {
+  FakeSlot source(128, Rollback::snapshots, 4), target(128, Rollback::snapshots, 4);
+  source.forks = target.forks = true;
+  service::SessionEngine engine({&source, &target}, 128);
+  std::atomic_bool cancel{false};
+  const auto first = command("first", 0, digest({}, 0), {0, 2, 3, 4, 5, 6, 7, 8, 9}, 2);
+  Collector initial;
+  engine.generate(first, initial.observer(), cancel);
+  const std::vector<std::int64_t> committed(engine.history(0).begin(), engine.history(0).end());
+  const auto turn = command("turn", committed.size(), digest(committed, committed.size()), {11, 12, 13}, 6);
+  const auto writer = engine.begin(turn);
+  auto early = command("early", 7, digest(committed, 7), {20, 21}, 3);
+  early.slot = 1;
+  early.fork_from = 0;
+  rejected([&] { engine.begin(early); });  // not prepared: its truncate may still come
+  CursorRun live;
+  live.step(engine, source, writer, 0, 1, cancel);
+  live.step(engine, source, writer, 0, 1, cancel);
+  // The source is prepared and has appended `11`: fork a prefix that includes it.
+  const std::vector<std::int64_t> grown(engine.history(0).begin(), engine.history(0).end());
+  require(grown.size() > committed.size(), "the live source did not append");
+  auto fork = command("fork", committed.size() + 1, digest(grown, committed.size() + 1), {30, 31}, 3);
+  fork.slot = 1;
+  fork.fork_from = 0;
+  const auto id = engine.begin(fork);
+  CursorRun forked;
+  forked.step(engine, target, id, 1, 1, cancel);
+  live.step(engine, source, writer, 0, 1, cancel);
+  forked.finish(engine, target, id, 1, 1, cancel);
+  live.finish(engine, source, writer, 0, 1, cancel);
+  FakeSlot fresh(128, true, 4);
+  service::SessionEngine reference({&fresh}, 128);
+  auto prompt = std::vector<std::int64_t>(grown.begin(), grown.begin() + static_cast<std::ptrdiff_t>(committed.size() + 1));
+  prompt.insert(prompt.end(), {30, 31});
+  Collector expected;
+  reference.generate(command("reference", 0, digest({}, 0), prompt, 3), expected.observer(), cancel);
+  require(forked.output.tokens == expected.tokens && target.state == fresh.state,
+          "a live fork differs from an isolated run");
+  FakeSlot alone(128, Rollback::snapshots, 4);
+  service::SessionEngine solo({&alone}, 128);
+  Collector solo_first, solo_turn;
+  solo.generate(first, solo_first.observer(), cancel);
+  solo.generate(turn, solo_turn.observer(), cancel);
+  require(live.output.tokens == solo_turn.tokens && source.state == alone.state,
+          "a live fork changed its source's stream");
+}
+
 void cursor_busy_slot_rejected() {
   FakeSlot slot(64, true, 4);
   service::SessionEngine engine({&slot}, 128);
@@ -1692,6 +1743,7 @@ int main(int argc, char** argv) {
     cursor_rollback_and_lost_state_replay();
     cursor_lost_state_while_yielded();
     cursor_fork_source_lease();
+    cursor_fork_live_source();
     cursor_busy_slot_rejected();
     cursor_exception_recovery();
     cursor_preparation_exceptions();

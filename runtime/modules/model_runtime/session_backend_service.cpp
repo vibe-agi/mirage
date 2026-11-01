@@ -234,7 +234,12 @@ RequestCursorId SessionEngine::begin(const GenerateCommand& command) {
   reject_unless(writers_[command.slot] == 0 && readers_[command.slot] == 0, "slot is busy");
   if (fork) {
     reject_unless(!needs_recovery_[*fork], "fork source requires recovery");
-    reject_unless(writers_[*fork] == 0, "fork source is busy");
+    // KV6: a busy source qualifies once its request is prepared. From then on
+    // its history only grows (the truncate to its own kept prefix is done), so
+    // the kept prefix checked above stays put until this fork's preparation
+    // copies it; the reader lease keeps any new writer off the source.
+    const auto writer = writers_[*fork];
+    reject_unless(writer == 0 || cursors_.at(writer).prepared, "fork source is busy");
   }
   reject_unless(next_cursor_ != 0, "cursor IDs exhausted");
   Cursor cursor;
@@ -314,6 +319,11 @@ std::optional<GenerateResult> SessionEngine::advance(RequestCursorId id, Advance
     if (!cursor.prepared) {
       const auto fork = command.fork_from;
       if (fork) {
+        // The kept prefix the begin checked must still be the source's (KV6:
+        // a live source has only appended since; fail closed otherwise).
+        const auto& kept = histories_[*fork];
+        if (kept.tokens.size() < command.keep || kept.digests[command.keep] != command.keep_digest)
+          throw std::runtime_error("fork source history differs from the kept prefix");
         const auto& source_history = histories_[*fork].tokens;
         cursor.replay.assign(source_history.begin(),
                              source_history.begin() + static_cast<std::ptrdiff_t>(command.keep));

@@ -263,6 +263,7 @@ impl Handle {
             groups: VecDeque::new(),
             prefill_groups: VecDeque::new(),
             waiting_groups: VecDeque::new(),
+            live_forks: true,
             begins_since_dispatch: 0,
             next_prefill_at: None,
             prefill_budgeter,
@@ -424,6 +425,9 @@ struct Active {
     owner: Owner,
     slot: usize,
     source: Option<(usize, u64)>,
+    /// The fork source was busy (KV6): its own request commits once while this
+    /// lease lasts, so the source version may advance by one.
+    source_live: bool,
     keep: usize,
     prompt_len: usize,
     started: Instant,
@@ -467,6 +471,20 @@ impl Active {
         if self.cancel.is_none() {
             self.cancel = Some((Instant::now(), reason.into()));
         }
+    }
+    /// The history this request's bank holds for certain (KV6): its tokens up
+    /// to the last authoritative position, once native preparation has
+    /// truncated the bank to its kept prefix. From there the bank only grows
+    /// while the request lives, so a fork may copy any prefix of it. None
+    /// before preparation, when cancelling, or when its batches are untrusted.
+    fn live_history(&self) -> Option<(&[u32], &[u64])> {
+        let position = self.authoritative.0;
+        (self.prepared
+            && self.cancel.is_none()
+            && !self.untrusted
+            && position > 0
+            && position <= self.submission.job.prompt.len())
+        .then(|| (&self.submission.job.prompt[..position], &self.digests[..=position]))
     }
 }
 /// An idle bank whose history was last committed this long ago is "stale":
@@ -587,6 +605,9 @@ struct Actor {
     // gets the next global pacing opening. One bounded entry per active cursor.
     prefill_groups: VecDeque<(Group, VecDeque<String>)>,
     waiting_groups: VecDeque<Group>,
+    /// KV6 live forks (a busy, prepared source). Off for good once a backend
+    /// refuses one (a serve without them): such requests then wait as before.
+    live_forks: bool,
     begins_since_dispatch: usize,
     next_prefill_at: Option<Instant>,
     prefill_budgeter: Option<PrefillBudgeter>,
@@ -864,14 +885,18 @@ impl Actor {
         // committed history, which can belong to a different owner's target
         // until preparation succeeds. Only source readers lock that historical
         // owner against rewriting elsewhere.
-        if self.active.values().any(|a| a.owner == p.owner)
-            || self
-                .slots
-                .iter()
-                .any(|s| s.owner.as_ref() == Some(&p.owner) && s.readers > 0)
+        if self
+            .slots
+            .iter()
+            .any(|s| s.owner.as_ref() == Some(&p.owner) && s.readers > 0)
         {
             return None;
         }
+        // One writer per owner, except (KV6) a request that runs beside its
+        // owner's live request by forking that request's prepared history: a
+        // side question of a decoding agent then starts at once instead of
+        // waiting out the turn. Without such a fork it waits as before.
+        let owner_busy = self.active.values().any(|a| a.owner == p.owner);
         let prompt = &p.submission.job.prompt;
         let min_reuse = self.engine.min_reuse_tokens.min(prompt.len());
         let now = Instant::now();
@@ -902,7 +927,41 @@ impl Actor {
                 }
             })
             .collect();
-        choose_bank(&banks)
+        let slot = choose_bank(&banks)?;
+        if owner_busy {
+            let keep = banks.iter().find(|b| b.index == slot).map_or(0, |b| b.reuse);
+            self.live_fork_source(&p.owner.group, slot, prompt, keep)?;
+        }
+        Some(slot)
+    }
+    /// The best fork source among busy banks of `group` (KV6): a live request
+    /// with a prepared history ([`Active::live_history`]) sharing a prefix
+    /// with `prompt` that beats `keep` by at least `min_fork_gain`. Returns
+    /// the bank, the prefix (capped at `prompt.len() - 1`) and its digest.
+    fn live_fork_source(
+        &self,
+        group: &Group,
+        target: usize,
+        prompt: &[u32],
+        keep: usize,
+    ) -> Option<(usize, usize, u64)> {
+        if !self.live_forks || !self.forks_enabled() {
+            return None;
+        }
+        self.active
+            .values()
+            .filter(|a| a.slot != target && &a.owner.group == group && self.slots[a.slot].valid)
+            .filter_map(|a| {
+                let (tokens, digests) = a.live_history()?;
+                let n = common_prefix(tokens, prompt).min(prompt.len() - 1);
+                (n > keep && n - keep >= self.engine.min_fork_gain).then(|| (a.slot, n, digests[n]))
+            })
+            .max_by_key(|&(i, n, _)| (n, usize::MAX - i))
+    }
+    fn forks_enabled(&self) -> bool {
+        self.backend.info().fork
+            && self.backend.info().rollback == Rollback::Exact
+            && self.engine.min_fork_gain != usize::MAX
     }
     fn admit(&mut self) -> Option<CursorCommand> {
         // A cancelling cursor remains live until authoritative retirement.
@@ -953,10 +1012,7 @@ impl Actor {
                 0
             };
             let mut source = None;
-            if self.backend.info().fork
-                && self.backend.info().rollback == Rollback::Exact
-                && self.engine.min_fork_gain != usize::MAX
-            {
+            if self.forks_enabled() {
                 if let Some((i, gain)) = self
                     .slots
                     .iter()
@@ -982,8 +1038,16 @@ impl Actor {
                     source = Some((i, self.slots[i].version));
                 }
             }
+            let live = self.live_fork_source(&group, slot, &job.prompt, keep);
+            let keep_digest = match live {
+                Some((i, n, digest)) => {
+                    keep = n;
+                    source = Some((i, self.slots[i].version));
+                    digest
+                }
+                None => self.slots[source.map(|(i, _)| i).unwrap_or(slot)].digests[keep],
+            };
             let from = source.map(|(i, _)| i).unwrap_or(slot);
-            let keep_digest = self.slots[from].digests[keep];
             let sampling = job
                 .sampling
                 .filter(|s| !s.is_greedy() && self.backend.info().sampling)
@@ -1050,6 +1114,7 @@ impl Actor {
                     owner: p.owner,
                     slot,
                     source,
+                    source_live: live.is_some(),
                     keep,
                     prompt_len,
                     started: Instant::now(),
@@ -1232,7 +1297,10 @@ impl Actor {
         let a = self.active.remove(id).expect("live request");
         self.slots[a.slot].writer = false;
         if let Some((source, version)) = a.source {
-            assert_eq!(self.slots[source].version, version);
+            // A live source's own request may have committed meanwhile (once:
+            // the lease keeps any further writer off the source bank).
+            let current = self.slots[source].version;
+            assert!(current == version || (a.source_live && current == version + 1));
             self.slots[source].readers -= 1;
         }
         for (_, ids) in &mut self.groups {
@@ -1589,6 +1657,27 @@ impl Actor {
 
             CursorBoundary::Rejected { message, .. } => {
                 let mut a = self.release(id);
+                if a.source_live && !a.prepared {
+                    // A backend without live forks refuses the begin (KV6):
+                    // the request waits for its owner as before, and live
+                    // forks stay off. Its next Scheduled replaces this plan.
+                    self.live_forks = false;
+                    self.stats.requests -= 1;
+                    self.stats.prompt_tokens -= a.prompt_len as u64;
+                    self.stats.forks -= 1;
+                    if !a.sampling.is_greedy() {
+                        self.stats.sampled -= 1;
+                    }
+                    let group = a.owner.group.clone();
+                    self.pending.push_front(Pending {
+                        submission: a.submission,
+                        owner: a.owner,
+                    });
+                    if !self.waiting_groups.contains(&group) {
+                        self.waiting_groups.push_back(group);
+                    }
+                    return Ok(());
+                }
                 if a.prepared {
                     let position = a.authoritative.0;
                     self.commit_prefix(&mut a, position)?;

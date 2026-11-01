@@ -107,6 +107,8 @@ struct Harness {
     rx: mpsc::Receiver<Operation>,
     histories: Vec<Vec<u32>>,
     live: HashMap<String, Native>,
+    /// Behave as a serve without KV6: refuse a fork whose source is busy.
+    refuse_live_forks: bool,
 }
 impl Harness {
     async fn next(&mut self) -> Operation {
@@ -115,6 +117,20 @@ impl Harness {
     fn batch(&mut self, command: &CursorCommand) -> CursorBatch {
         let id = command.request_id().to_string();
         let (slot, observations, boundary) = match command {
+            CursorCommand::Begin(r)
+                if self.refuse_live_forks
+                    && r.fork_from.is_some_and(|f| self.live.values().any(|n| n.request.slot == f)) =>
+            {
+                (
+                    r.slot,
+                    vec![],
+                    CursorBoundary::Rejected {
+                        terminal: false,
+                        message: "fork source is busy".into(),
+                        snapshot: None,
+                    },
+                )
+            }
             CursorCommand::Begin(r) => {
                 let source = r.fork_from.unwrap_or(r.slot);
                 assert_eq!(digest(&self.histories[source][..r.keep]), r.keep_digest);
@@ -293,6 +309,7 @@ fn fixture_outputs(
             rx,
             histories: vec![vec![]; slots],
             live: HashMap::new(),
+            refuse_live_forks: false,
         },
     )
 }
@@ -1310,6 +1327,8 @@ async fn resident_requires_cursor_and_valid_bounds() {
     assert_eq!(engine.side_capacity(), Some(engine.capacity()));
 }
 
+/// A live source forks from its request's prepared history, never from the
+/// bank's committed mirror (stale beyond the request's kept prefix): KV6.
 #[tokio::test]
 async fn resident_active_source_cannot_fork_stale_mirror() {
     let (engine, mut h) = fixture(2, 2, ResidentConfig::default());
@@ -1327,8 +1346,11 @@ async fn resident_active_source_cannot_fork_stale_mirror() {
         .unwrap();
     h.respond(held);
     let begin = h.next().await;
+    // The rewrite is prepared: its live history ([3; 6]) is the source, one
+    // row longer than the stale mirror's shared prefix (the seed's [3; 5]).
     assert!(
-        matches!(&begin.command,CursorCommand::Begin(r) if r.request_id=="child" && r.slot==1 && r.keep==0 && r.fork_from.is_none())
+        matches!(&begin.command,CursorCommand::Begin(r) if r.request_id=="child" && r.slot==1 && r.keep==6
+            && r.fork_from==Some(0) && r.keep_digest==digest(&[3; 6]))
     );
     h.respond(begin);
     drop(child);
@@ -1977,6 +1999,7 @@ async fn duty_cached_probe_validates_actual_budget() {
         groups: VecDeque::new(),
         prefill_groups: VecDeque::new(),
         waiting_groups: VecDeque::new(),
+        live_forks: true,
         begins_since_dispatch: 0,
         next_prefill_at: None,
         prefill_budgeter: None,
@@ -2599,6 +2622,7 @@ async fn duty_expiry_between_dispatch_and_idle_wait_retries_without_notify() {
         groups: VecDeque::new(),
         prefill_groups: VecDeque::new(),
         waiting_groups: VecDeque::new(),
+        live_forks: true,
         begins_since_dispatch: 0,
         next_prefill_at: None,
         prefill_budgeter: None,
@@ -2693,9 +2717,11 @@ async fn paced_stdio_failure(shutdown: bool) {
     let active = engine
         .submit(job("active", Some("owner"), None, 10, 2))
         .unwrap();
-    let queued = engine
-        .submit(job("queued", Some("owner"), None, 10, 2))
-        .unwrap();
+    // Shares nothing with "active": no live fork (KV6) admits it beside its
+    // owner's request, so it stays queued behind the one writer.
+    let mut queued = job("queued", Some("owner"), None, 10, 2);
+    queued.prompt.fill(4);
+    let queued = engine.submit(queued).unwrap();
     tokio::time::timeout(Duration::from_secs(4), async {
         while std::fs::read_to_string(&trace).unwrap_or_default() != "begin\nadvance\nyield\n" {
             tokio::time::sleep(Duration::from_millis(10)).await;

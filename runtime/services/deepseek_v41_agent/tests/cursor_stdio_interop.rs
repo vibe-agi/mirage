@@ -1,7 +1,10 @@
 //! Actual C++ SessionEngine CPU stdio interop; no skipped fixture gate.
 mod cursor_common;
 use cursor_common::*;
-use mirage_model_server::{engine::JobEvent, resident_scheduler::ResidentConfig};
+use mirage_model_server::{
+    engine::{Engine, EngineConfig, Job, JobEvent},
+    resident_scheduler::ResidentConfig,
+};
 use std::time::Duration;
 
 #[tokio::test]
@@ -955,4 +958,87 @@ async fn nvfp4_schema2_child_provenance() {
         println!("CPU arithmetic child schema{schema} provenance {value}");
         child.shutdown().await.unwrap();
     }
+}
+
+/// KV6: an agent's side question forks the agent's live (decoding) turn on the
+/// actual C++ engine, runs beside it, and both streams equal isolated runs.
+#[tokio::test]
+async fn cpp_side_question_forks_a_decoding_turn() {
+    fn agent(id: &str, group: &str, prompt: Vec<u32>, output: u32) -> Job {
+        Job {
+            prompt,
+            agent: Some("a".into()),
+            ..job(id, group, 1, output)
+        }
+    }
+    let turn: Vec<u32> = (0..6000u32).map(|i| 2 + (i * 7919) % 1000).collect();
+    let mut side = turn.clone();
+    side.extend((0..24u32).map(|i| 500 + i));
+    // Isolated references, each in its own session (nothing to fork from).
+    let reference = Engine::new_resident(
+        cpp().await,
+        EngineConfig {
+            max_queue: 4,
+            min_reuse_tokens: 1,
+            min_fork_gain: usize::MAX,
+        },
+        ResidentConfig::default(),
+    )
+    .unwrap();
+    let solo_turn = reference.submit(agent("solo-turn", "r1", turn.clone(), 200));
+    let solo_turn = drain(solo_turn.unwrap()).await;
+    let solo_side = reference.submit(agent("solo-side", "r2", side.clone(), 8));
+    let solo_side = drain(solo_side.unwrap()).await;
+    let engine = Engine::new_resident(
+        cpp().await,
+        EngineConfig {
+            max_queue: 4,
+            min_reuse_tokens: 64,
+            min_fork_gain: 1024,
+        },
+        ResidentConfig::default(),
+    )
+    .unwrap();
+    let mut a = engine.submit(agent("turn", "s", turn.clone(), 200)).unwrap();
+    let mut ea = vec![];
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while let Some(e) = a.recv().await {
+            let first = matches!(e, JobEvent::Token(_));
+            ea.push(e);
+            if first {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the turn decodes");
+    let mut b = engine.submit(agent("side", "s", side.clone(), 8)).unwrap();
+    let mut eb = vec![];
+    let (mut done_a, mut done_b, mut a_done_first) = (false, false, false);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !done_a || !done_b {
+            tokio::select! {
+                e = a.recv(), if !done_a => match e { Some(e) => ea.push(e), None => { done_a = true; a_done_first = !done_b; } },
+                e = b.recv(), if !done_b => match e { Some(e) => eb.push(e), None => done_b = true },
+            }
+        }
+    })
+    .await
+    .expect("both finish");
+    let scheduled = eb.iter().find_map(|e| match e {
+        JobEvent::Scheduled {
+            kept, cached_tokens, ..
+        } => Some((*kept, *cached_tokens)),
+        _ => None,
+    });
+    let (kept, cached) = scheduled.expect("the side question was scheduled");
+    assert!(
+        kept >= turn.len() && cached == kept,
+        "forked the live turn: kept {kept} cached {cached}"
+    );
+    assert!(!a_done_first, "the side question ran beside the turn, not after it");
+    assert!(matches!(eb.last(), Some(JobEvent::Finished { reused, .. }) if *reused >= turn.len()), "{:?}", eb.last());
+    assert_eq!(tokens(&eb), tokens(&solo_side), "the forked stream equals the isolated one");
+    assert_eq!(tokens(&ea), tokens(&solo_turn), "the source's stream is unchanged");
+    assert!(engine.backend_healthy());
 }

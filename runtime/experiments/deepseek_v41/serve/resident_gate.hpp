@@ -188,6 +188,41 @@ void run_resident_gate(tp2_serving::SessionReplica<States>& replica, std::uint64
       require(rollback_evidence.reused==prefix,"rollback did not reuse retained checkpoint");
       out << "v41_resident_gate_prefix prefix=" << prefix << " source_lease_rejected=1 source_lease_released=1 retained_checkpoint=1\n";
     }
+    // KV6: fork from a busy source. The source is prepared and decoding (with
+    // the serve's speculation: verifies, carried rows) when the fork begins; the
+    // two then advance interleaved, and both streams equal fresh execution.
+    {
+      constexpr std::size_t prefix=301;
+      auto source=commands[0]; source.append=synthetic_tokens(191,513,vocab); source.rollback_points={301};
+      auto forked=commands[1]; forked.keep=prefix; forked.fork_from=0;
+      forked.append=synthetic_tokens(991,9,vocab);
+      std::uint64_t digest=service::history_digest_seed;
+      for(std::size_t i=0;i<prefix;++i) digest=service::history_digest_push(digest,source.append[i]);
+      forked.keep_digest=digest;
+      auto fresh=forked; fresh.keep=0; fresh.keep_digest=service::history_digest_seed; fresh.fork_from.reset();
+      fresh.append.assign(source.append.begin(),source.append.begin()+prefix);
+      fresh.append.insert(fresh.append.end(),forked.append.begin(),forked.append.end());
+      Evidence fork_reference,source_reference;
+      reset(); { service::SessionEngine isolated(slots,vocab); fork_reference=complete(isolated,fresh,"live-fork-reference"); }
+      reset(); { service::SessionEngine isolated(slots,vocab); source_reference=complete(isolated,source,"live-source-reference"); }
+      reset(); service::SessionEngine engine(slots,vocab);
+      const auto running=engine.begin(source);
+      Evidence source_evidence,fork_evidence;
+      bool source_done=false,fork_done=false;
+      while(!source_done && source_evidence.tokens.size()<2)
+        source_done=bool(advance(engine,running,0,source_evidence,"live-source"));
+      require(!source_done && replica.states().best(0,prefix)==prefix,
+              "live source finished before the fork or lacks its checkpoint");
+      const auto cursor=engine.begin(forked);
+      while(!source_done || !fork_done) {
+        if(!fork_done) fork_done=bool(advance(engine,cursor,1,fork_evidence,"live-fork"));
+        if(!source_done) source_done=bool(advance(engine,running,0,source_evidence,"live-source"));
+      }
+      equal(fork_evidence,fork_reference); compare_line("live-fork",1,fork_evidence);
+      equal(source_evidence,source_reference); compare_line("live-source",0,source_evidence);
+      require(fork_evidence.reused==prefix,"live fork did not reuse the source checkpoint");
+      out << "v41_resident_gate_live_fork prefix=" << prefix << " beside_decoding_source=1\n";
+    }
   }
   out << "v41_resident_gate_result=PASS diagnostics=aggregate\n";
 }

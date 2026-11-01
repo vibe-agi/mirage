@@ -217,6 +217,7 @@ fn actor_fixture(config: ResidentConfig) -> (Actor, Harness) {
         groups: VecDeque::new(),
         prefill_groups: VecDeque::new(),
         waiting_groups: VecDeque::new(),
+        live_forks: true,
         begins_since_dispatch: 0,
         next_prefill_at: None,
         joint_status: JointStatus::default(),

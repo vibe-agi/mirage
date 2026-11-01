@@ -160,3 +160,151 @@ async fn scheduled_reports_the_history_the_request_discards() {
         "{scheduled:?}"
     );
 }
+
+fn agent_job(id: &str, group: &str, agent: &str, prompt: Vec<u32>, output: u32) -> Job {
+    Job {
+        prompt,
+        ..job(id, Some(group), Some(agent), 1, output)
+    }
+}
+
+/// Answer operations (any request) until `done` holds; returns the Begins seen.
+async fn drive_until(
+    h: &mut Harness,
+    mut done: impl FnMut(&Harness) -> bool,
+) -> Vec<BackendRequest> {
+    let mut begins = vec![];
+    for _ in 0..4096 {
+        if done(h) {
+            return begins;
+        }
+        let op = h.next().await;
+        if let CursorCommand::Begin(r) = &op.command {
+            begins.push(r.clone());
+        }
+        h.respond(op);
+    }
+    panic!("condition not reached");
+}
+
+/// Start an agent turn of session "s" and drive it until it is decoding (its
+/// bank holds the whole prompt plus a token); returns its bank.
+async fn busy_agent_turn(
+    engine: &Arc<Engine>,
+    h: &mut Harness,
+    turn: &[u32],
+    output: u32,
+) -> (JobEvents, usize) {
+    let events = engine
+        .submit(agent_job("turn", "s", "a", turn.to_vec(), output))
+        .unwrap();
+    let begin = h.next().await;
+    let slot = match &begin.command {
+        CursorCommand::Begin(r) => r.slot,
+        other => panic!("expected a begin: {other:?}"),
+    };
+    h.respond(begin);
+    let len = turn.len();
+    drive_until(h, |h| h.histories[slot].len() > len).await;
+    (events, slot)
+}
+
+#[tokio::test]
+async fn a_side_question_forks_its_busy_agent_turn() {
+    // KV6: an agent's side question (same session and agent) used to wait for
+    // the agent's decoding turn; it now forks that turn's prepared history
+    // into an idle bank and runs beside it.
+    let (engine, mut h) = fixture(3, 4, ResidentConfig::default());
+    let (_, _) = run(&engine, &mut h, prompt_job("main", "s", tokens(10, 2000), 2)).await;
+    let mut turn = tokens(10, 64);
+    turn.extend(tokens(20000, 3000));
+    let (turn_events, turn_slot) = busy_agent_turn(&engine, &mut h, &turn, 24).await;
+    assert_ne!(turn_slot, 0, "the agent does not take the main conversation's bank");
+    let mut side = turn.clone();
+    side.extend(tokens(40000, 40));
+    let side_events = engine
+        .submit(agent_job("side", "s", "a", side.clone(), 60))
+        .unwrap();
+    let begins = drive_until(&mut h, |h| h.live.contains_key("side")).await;
+    let begin = begins
+        .iter()
+        .find(|r| r.request_id == "side")
+        .expect("the side question is admitted at once");
+    assert_ne!(begin.slot, 0, "the main conversation's bank is not overwritten");
+    assert_ne!(begin.slot, turn_slot);
+    assert_eq!((begin.fork_from, begin.keep), (Some(turn_slot), turn.len()));
+    assert!(h.live.contains_key("turn"), "both run at the same time");
+    // The turn finishes first: the source commits while the fork still holds
+    // its lease (the source version moves by one), then the side question ends.
+    drive_until(&mut h, |h| h.live.is_empty()).await;
+    for events in [turn_events, side_events] {
+        assert!(matches!(drain(events).await.last(), Some(JobEvent::Finished { .. })));
+    }
+    // The agent's next turn continues on its own bank, whole.
+    let history = h.histories[turn_slot].clone();
+    let mut next = history.clone();
+    next.extend(tokens(50000, 10));
+    let (begin, _) = run(&engine, &mut h, agent_job("turn-2", "s", "a", next, 2)).await;
+    assert_eq!((begin.slot, begin.keep, begin.fork_from), (turn_slot, history.len(), None));
+    assert!(engine.backend_healthy());
+}
+
+#[tokio::test]
+async fn an_unrelated_request_of_a_busy_owner_still_waits() {
+    let (engine, mut h) = fixture(3, 4, ResidentConfig::default());
+    let turn = tokens(20000, 3000);
+    let (turn_events, _) = busy_agent_turn(&engine, &mut h, &turn, 8).await;
+    // Same owner, nothing shared with the live turn (the fixture's
+    // min_fork_gain is 1): no fork pays, so the one-writer-per-owner rule
+    // holds and it waits for the turn.
+    let other = tokens(70000, 500);
+    let other_events = engine
+        .submit(agent_job("other", "s", "a", other, 2))
+        .unwrap();
+    let begins = drive_until(&mut h, |h| !h.live.contains_key("turn")).await;
+    assert!(
+        begins.iter().all(|r| r.request_id != "other"),
+        "admitted beside its busy owner"
+    );
+    drive_until(&mut h, |h| h.live.contains_key("other")).await;
+    drive_until(&mut h, |h| h.live.is_empty()).await;
+    assert!(matches!(drain(turn_events).await.last(), Some(JobEvent::Finished { .. })));
+    assert!(matches!(drain(other_events).await.last(), Some(JobEvent::Finished { .. })));
+}
+
+#[tokio::test]
+async fn a_backend_refusing_live_forks_makes_the_side_question_wait() {
+    // A serve without KV6 refuses the live fork: the side question is not
+    // failed; it waits for its owner's turn as before, and the frontend stops
+    // asking for live forks.
+    let (engine, mut h) = fixture(3, 4, ResidentConfig::default());
+    h.refuse_live_forks = true;
+    let turn = tokens(20000, 3000);
+    let (turn_events, turn_slot) = busy_agent_turn(&engine, &mut h, &turn, 8).await;
+    let mut side = turn.clone();
+    side.extend(tokens(40000, 40));
+    let side_events = engine
+        .submit(agent_job("side", "s", "a", side.clone(), 2))
+        .unwrap();
+    let begins = drive_until(&mut h, |h| !h.live.contains_key("turn")).await;
+    let attempts: Vec<_> = begins.iter().filter(|r| r.request_id == "side").collect();
+    assert_eq!(attempts.len(), 1, "one live-fork attempt, refused");
+    assert_eq!(attempts[0].fork_from, Some(turn_slot));
+    let begins = {
+        let mut seen = drive_until(&mut h, |h| h.live.contains_key("side")).await;
+        seen.extend(drive_until(&mut h, |h| h.live.is_empty()).await);
+        seen
+    };
+    let retry = begins
+        .iter()
+        .find(|r| r.request_id == "side")
+        .expect("admitted after the turn");
+    assert_eq!(
+        (retry.slot, retry.fork_from),
+        (turn_slot, None),
+        "it continues the turn's own bank"
+    );
+    assert!(matches!(drain(turn_events).await.last(), Some(JobEvent::Finished { .. })));
+    assert!(matches!(drain(side_events).await.last(), Some(JobEvent::Finished { .. })));
+    assert!(engine.backend_healthy());
+}
