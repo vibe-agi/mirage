@@ -49,11 +49,12 @@ fn replies(texts: &[&str]) -> Script {
     })
 }
 
-/// A request log line without the service-clock TTFT tokens (first_token_ms,
-/// decode1_ms, emit_ms), so routing assertions read "slot=.. class=.. outcome".
+/// A request log line without the service-clock timing tokens (first_token_ms,
+/// decode1_ms, emit_ms, parse_ms, tokenize_ms), so routing assertions read
+/// "slot=.. class=.. outcome".
 fn routing(line: &str) -> String {
     line.split(' ')
-        .filter(|token| !["first_token_ms=", "decode1_ms=", "emit_ms="].iter().any(|key| token.starts_with(key)))
+        .filter(|token| !["first_token_ms=", "decode1_ms=", "emit_ms=", "parse_ms=", "tokenize_ms="].iter().any(|key| token.starts_with(key)))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -1198,7 +1199,9 @@ async fn request_log_carries_the_service_clock_ttft() {
         let first = field(&line, "first_token_ms=").unwrap_or_else(|| panic!("{line}"));
         let decode1 = field(&line, "decode1_ms=").unwrap_or_else(|| panic!("{line}"));
         let total = field(&line, "total_ms=").unwrap();
-        assert!(first >= prefill && first <= total, "{line}");
+        let tokenize = field(&line, "tokenize_ms=").unwrap_or_else(|| panic!("{line}"));
+        assert!(field(&line, "parse_ms=").is_some(), "{line}");
+        assert!(first >= prefill && first <= total && tokenize <= first, "{line}");
         assert!(decode1 <= first, "{line}");
         if stream {
             let emit = field(&line, "emit_ms=").unwrap_or_else(|| panic!("{line}"));

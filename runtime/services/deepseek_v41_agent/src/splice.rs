@@ -205,6 +205,81 @@ impl SpliceStore {
     }
 }
 
+/// Default byte budget of the prompt-text token cache
+/// (`MIRAGE_TOKEN_CACHE_MIB`): 64 MiB, about 15 conversations of a full
+/// 1,048,576-token context (4 MiB of token ids plus the per-chunk overhead).
+pub const DEFAULT_TOKEN_CACHE_BYTES: usize = 64 << 20;
+
+/// The tokens of prompt text chunks, least recently used first out, bounded
+/// by bytes.
+///
+/// The service tokenizes a prompt chunk by chunk: the text between spliced
+/// assistant turns and prefix boundaries, each chunk on its own. An agent
+/// conversation resends every earlier chunk unchanged, so a chunk's tokens are
+/// looked up by the SHA-256 of its text (the splice store's key) instead of
+/// being tokenized again; a hit returns exactly the ids `encode` returned for
+/// that text. Every request refreshes all of its chunks, so a live
+/// conversation's chunks stay together at the recent end.
+pub struct TokenCache {
+    budget: usize,
+    inner: Mutex<Lru>,
+}
+
+impl TokenCache {
+    /// A cache of `budget_bytes`; 0 disables it.
+    pub fn new(budget_bytes: usize) -> Self {
+        Self {
+            budget: budget_bytes,
+            inner: Mutex::new(Lru::default()),
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.budget > 0
+    }
+
+    /// The byte budget (0: disabled).
+    pub fn budget(&self) -> usize {
+        self.budget
+    }
+
+    /// Bytes charged by the cached chunks.
+    pub fn bytes(&self) -> usize {
+        self.inner.lock().expect("token cache").bytes
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.lock().expect("token cache").map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The cached tokens of `text`; a hit makes the chunk the most recently
+    /// used.
+    pub fn lookup(&self, text: &str) -> Option<Arc<Vec<u32>>> {
+        if !self.enabled() {
+            return None;
+        }
+        let key = SpliceStore::key(text);
+        self.inner.lock().expect("token cache").touch(&key)
+    }
+
+    /// Cache the tokens `encode` returned for `text`.
+    pub fn insert(&self, text: &str, mut tokens: Vec<u32>) {
+        if !self.enabled() {
+            return;
+        }
+        let key = SpliceStore::key(text);
+        tokens.shrink_to_fit();
+        self.inner
+            .lock()
+            .expect("token cache")
+            .insert(key, Arc::new(tokens), self.budget);
+    }
+}
+
 /// Parsed content of one generated assistant turn.
 #[derive(Clone, Debug, Default)]
 pub struct TurnCapture {
@@ -336,6 +411,27 @@ mod tests {
         let off = SpliceStore::new(SpliceMode::Off, DEFAULT_BUDGET_BYTES);
         assert!(!off.record("body", "body", vec![1], Some("body")));
         assert!(off.lookup("body", "body").is_none());
+    }
+
+    #[test]
+    fn token_cache_is_bounded_refreshed_and_off_at_zero() {
+        let cache = TokenCache::new(2 * turn_bytes(2));
+        cache.insert("alpha", vec![1, 2]);
+        cache.insert("beta", vec![3, 4]);
+        assert_eq!(cache.lookup("alpha").as_deref(), Some(&vec![1, 2]));
+        // "beta" is now the least recently used chunk.
+        cache.insert("gamma", vec![5, 6]);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.bytes(), 2 * turn_bytes(2));
+        assert!(cache.lookup("beta").is_none());
+        assert_eq!(cache.lookup("gamma").as_deref(), Some(&vec![5, 6]));
+        assert!(cache.lookup("alph").is_none());
+
+        let off = TokenCache::new(0);
+        off.insert("alpha", vec![1]);
+        assert!(!off.enabled());
+        assert!(off.is_empty());
+        assert!(off.lookup("alpha").is_none());
     }
 
     #[test]

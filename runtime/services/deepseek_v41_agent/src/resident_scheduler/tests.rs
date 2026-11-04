@@ -706,9 +706,11 @@ async fn same_owner_and_fork_leases() {
 #[tokio::test]
 async fn slow_receiver_and_cancel() {
     let (engine, mut h) = fixture(2, 2, ResidentConfig::default());
-    let mut slow = engine.submit(job("slow", None, None, 1, 1000)).unwrap();
+    let mut slow = engine
+        .submit(job("slow", None, None, 1, resident_mailbox::DATA_EVENTS as u32 + 1000))
+        .unwrap();
     h.step().await;
-    for _ in 0..255 {
+    for _ in 0..resident_mailbox::DATA_EVENTS - 1 {
         h.step().await;
     }
     let cancel = h.next().await;
@@ -1185,16 +1187,17 @@ async fn deadlines_are_separate() {
 #[tokio::test]
 async fn resident_terminal_batch_overflow_is_failure() {
     let (engine, mut h) = fixture(1, 0, ResidentConfig::default());
-    let response = engine.submit(job("last", None, None, 1, 255)).unwrap();
+    let last = resident_mailbox::DATA_EVENTS - 1;
+    let response = engine.submit(job("last", None, None, 1, last as u32)).unwrap();
     h.step().await;
-    for _ in 0..255 {
+    for _ in 0..last {
         h.step().await;
     }
     while engine.busy() {
         tokio::task::yield_now().await;
     }
     let events = drain(response).await;
-    assert_eq!(events.len(), 257, "256 data plus reserved terminal");
+    assert_eq!(events.len(), resident_mailbox::DATA_EVENTS + 1, "full data plus reserved terminal");
     assert!(matches!(events.last(), Some(JobEvent::Failed(_))));
     assert!(engine.backend_healthy());
     assert!(!engine.busy());

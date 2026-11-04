@@ -4,8 +4,11 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{Notify, OwnedSemaphorePermit};
 
-pub const DATA_EVENTS: usize = 256;
-pub const DATA_BYTES: usize = 64 << 10;
+// One Token event per generated token: 16384 events ride out about 3 minutes
+// of a stalled client at 85 tok/s (256 cancelled a turn after about 3 s).
+// The byte bound stays above 16384 fixed-size events.
+pub const DATA_EVENTS: usize = 16384;
+pub const DATA_BYTES: usize = 2 << 20;
 pub const TERMINAL_BYTES: usize = 64 << 10;
 struct State {
     data: VecDeque<(JobEvent, usize)>,

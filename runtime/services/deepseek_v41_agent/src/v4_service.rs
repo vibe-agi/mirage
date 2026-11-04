@@ -80,7 +80,7 @@ use crate::protocol::{
 };
 use crate::model_card::{Effort, ModelCard, SPLICE_ANCHORS};
 use crate::prompt::{self, ImagePolicy, Segment};
-use crate::splice::{RecordingGenerator, SpliceMode, SpliceStore, TurnCapture};
+use crate::splice::{RecordingGenerator, SpliceMode, SpliceStore, TokenCache, TurnCapture};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ChatKeepalive {
@@ -116,6 +116,9 @@ pub struct ServiceConfig {
     /// Byte budget of the generated-turn store (`MIRAGE_SPLICE_STORE_MIB`,
     /// default 32 MiB; see [`crate::splice::DEFAULT_BUDGET_BYTES`]).
     pub splice_budget: usize,
+    /// Byte budget of the prompt-text token cache (`MIRAGE_TOKEN_CACHE_MIB`,
+    /// default 64 MiB, 0 = off; see [`crate::splice::TokenCache`]).
+    pub token_cache_budget: usize,
     /// Anthropic streams: the longest wait without a protocol event while the
     /// prompt is prefilled (`MIRAGE_STREAM_PROGRESS_S`, default 60; 0 = off).
     /// After it, `message_start` is sent with the planned cache hits, then an
@@ -179,6 +182,7 @@ impl ServiceConfig {
             strip_attribution: true,
             splice: SpliceMode::Structural,
             splice_budget: crate::splice::DEFAULT_BUDGET_BYTES,
+            token_cache_budget: crate::splice::DEFAULT_TOKEN_CACHE_BYTES,
             stream_progress: Some(Duration::from_secs(60)),
             id_seed: None,
             log_requests: true,
@@ -326,6 +330,12 @@ impl ServiceConfig {
             }
             config.splice_budget = mib << 20;
         }
+        if let Some(mib) = env_parse::<usize>("MIRAGE_TOKEN_CACHE_MIB")? {
+            if mib > 1024 {
+                return Err(format!("MIRAGE_TOKEN_CACHE_MIB must be in 0..=1024, not {mib}"));
+            }
+            config.token_cache_budget = mib << 20;
+        }
         if let Some(seconds) = env_parse::<u64>("MIRAGE_STREAM_PROGRESS_S")? {
             config.stream_progress = (seconds > 0).then(|| Duration::from_secs(seconds));
         }
@@ -386,6 +396,7 @@ struct Inner {
     think_end_id: Option<u32>,
     config: ServiceConfig,
     splice: SpliceStore,
+    token_cache: TokenCache,
     boot: u64,
     seed_base: u64,
     seeds: AtomicU64,
@@ -425,6 +436,10 @@ struct Meta {
     class: RequestClass,
     /// A subagent's request (Claude Code's agent id).
     agent: bool,
+    /// Preprocessing before submission (the log line's parse_ms /
+    /// tokenize_ms): body complete to `started` (JSON parse and conversion),
+    /// then `started` to the prompt tokens (render, splice, tokenize).
+    preprocess: Option<(u64, u64)>,
 }
 
 #[derive(Default)]
@@ -735,6 +750,7 @@ impl V4Service {
             inner: Arc::new(Inner {
                 card,
                 splice: SpliceStore::new(config.splice, config.splice_budget),
+                token_cache: TokenCache::new(config.token_cache_budget),
                 engine,
                 tokenizer,
                 preprocess,
@@ -768,7 +784,7 @@ impl V4Service {
         let meta = Meta {
             protocol, id: "admission".into(), model: self.inner.config.served_model.clone(),
             stream: false, thinking: false, effort: None, started: Instant::now(),
-            sampling: None, class: RequestClass::Main, agent: false,
+            sampling: None, class: RequestClass::Main, agent: false, preprocess: None,
         };
         if let Some(response) = self.memory_guard(&meta) { return Err(response); }
         let reservation = if count { None } else {
@@ -789,8 +805,14 @@ impl V4Service {
         let service = self.clone();
         tokio::task::spawn_blocking(move || {
             let _heavy = heavy;
-            let prepared = prepare(&service, &headers, &bytes)?;
+            let received = Instant::now();
+            let mut prepared = prepare(&service, &headers, &bytes)?;
             let tokenized = service.render_and_tokenize(&prepared, &mut lease)?;
+            let started = prepared.meta.started;
+            prepared.meta.preprocess = Some((
+                started.saturating_duration_since(received).as_millis() as u64,
+                started.elapsed().as_millis() as u64,
+            ));
             Ok(Preprocessed { prepared, tokenized, lease, heavy: _heavy, reservation })
         }).await.map_err(|error| error_response(protocol, ErrorKind::Internal, &error.to_string()))?
     }
@@ -942,6 +964,7 @@ impl V4Service {
     /// backend may keep a checkpoint at).
     fn tokenize_segments(&self, segments: &[Segment]) -> Result<Tokenized, String> {
         let tokenizer = &self.inner.tokenizer;
+        let cache = &self.inner.token_cache;
         let mut tokens = Vec::new();
         let mut text = String::new();
         let mut count = SpliceCount::default();
@@ -949,12 +972,17 @@ impl V4Service {
         let mut boundaries = Vec::new();
         let flush = |text: &mut String, tokens: &mut Vec<u32>| -> Result<(), String> {
             if !text.is_empty() {
-                #[cfg(test)]
-                if let Some(hook) = self.inner.encode_hook.lock().expect("encode hook").clone() { hook(); }
-                let encoding = tokenizer
-                    .encode(text.as_str(), false)
-                    .map_err(|error| format!("cannot tokenize prompt: {error}"))?;
-                tokens.extend_from_slice(encoding.get_ids());
+                if let Some(cached) = cache.lookup(text) {
+                    tokens.extend_from_slice(&cached);
+                } else {
+                    #[cfg(test)]
+                    if let Some(hook) = self.inner.encode_hook.lock().expect("encode hook").clone() { hook(); }
+                    let encoding = tokenizer
+                        .encode(text.as_str(), false)
+                        .map_err(|error| format!("cannot tokenize prompt: {error}"))?;
+                    tokens.extend_from_slice(encoding.get_ids());
+                    cache.insert(text, encoding.get_ids().to_vec());
+                }
                 text.clear();
             }
             Ok(())
@@ -1208,6 +1236,9 @@ impl V4Service {
             None => "-".to_string(),
         };
         let emit_ms = since(&tap.t_first_emit, meta.started);
+        let (parse_ms, tokenize_ms) = meta
+            .preprocess
+            .map_or(("-".to_string(), "-".to_string()), |(parse, tokenize)| (parse.to_string(), tokenize.to_string()));
         // The backend's Expert-paging summary per rank, before the outcome (a
         // request logged before its `done`, e.g. abandoned, has none).
         let paging = tap
@@ -1218,7 +1249,7 @@ impl V4Service {
             .and_then(expert_stats::log_tokens)
             .map_or(String::new(), |tokens| format!("{tokens} "));
         let line = format!(
-            "[mirage] {} {} model={} prompt={prompt} cached={cached} queued_ms={queued} prefill_ms={prefill} generated={generated} decode_tok_s={:.2} total_ms={total} sampling={sampling} effort={effort} spliced={} splice_missed={} splice_first_miss={splice_first_miss} evicted={evicted} kept={kept} slot={slot} class={class} first_token_ms={first_token_ms} decode1_ms={decode1_ms} emit_ms={emit_ms} {paging}{outcome}",
+            "[mirage] {} {} model={} prompt={prompt} cached={cached} queued_ms={queued} prefill_ms={prefill} generated={generated} decode_tok_s={:.2} total_ms={total} sampling={sampling} effort={effort} spliced={} splice_missed={} splice_first_miss={splice_first_miss} evicted={evicted} kept={kept} slot={slot} class={class} first_token_ms={first_token_ms} decode1_ms={decode1_ms} emit_ms={emit_ms} parse_ms={parse_ms} tokenize_ms={tokenize_ms} {paging}{outcome}",
             meta.id,
             meta.protocol.name(),
             meta.model,
@@ -1424,6 +1455,7 @@ impl V4Service {
             sampling: None,
             class: RequestClass::Main,
             agent: false,
+            preprocess: None,
         }
     }
 }
@@ -1772,6 +1804,9 @@ async fn health(State(service): State<V4Service>) -> Response {
         "spliced_turns_cached": service.splice_store().len(),
         "spliced_turn_bytes": service.splice_store().bytes(),
         "splice_store_budget_bytes": service.splice_store().budget(),
+        "token_cache_chunks": service.inner.token_cache.len(),
+        "token_cache_bytes": service.inner.token_cache.bytes(),
+        "token_cache_budget_bytes": service.inner.token_cache.budget(),
         "mem_available_bytes": mem_available(),
     })))
     .into_response()
@@ -1928,6 +1963,55 @@ fn prepare_responses(service: &V4Service, headers: &HeaderMap, body: &[u8]) -> R
     custom_tools.extend(prepared.custom_tools.drain());
     prepared.custom_tools = custom_tools;
     Ok(prepared)
+}
+
+#[cfg(test)]
+mod token_cache_tests {
+    use super::*;
+    use crate::{engine::EngineConfig, mock::{MockBackend, MockConfig}, model_card::DEEPSEEK_V41_FLASH, testing::byte_level_tokenizer};
+    use std::sync::atomic::AtomicUsize;
+
+    fn service(token_cache_budget: usize) -> V4Service {
+        let engine = Engine::new(Arc::new(MockBackend::new(MockConfig { slots: vec![65536], vocab_size: 512, ..MockConfig::default() }, Arc::new(|_| vec![32]))), EngineConfig::default());
+        let config = ServiceConfig { token_cache_budget, log_requests: false, ..ServiceConfig::for_card(&DEEPSEEK_V41_FLASH) };
+        V4Service::new(&DEEPSEEK_V41_FLASH, engine, Arc::new(byte_level_tokenizer()), config).unwrap()
+    }
+
+    /// A conversation of `rounds` rounds: user text, then an assistant body
+    /// the splice store holds (so each round's text is its own chunk).
+    fn conversation(service: &V4Service, rounds: usize) -> Vec<Segment> {
+        let mut segments = vec![Segment::Text(format!("{}system prompt", crate::dsv41::BOS)), Segment::Boundary];
+        for round in 0..rounds {
+            segments.push(Segment::Text(format!("{}question {round} with a tool result{}", crate::dsv41::USER, crate::dsv41::ASSISTANT)));
+            let body = format!("answer {round}{}", crate::dsv41::EOS);
+            service.inner.splice.record(&body, &body, vec![40 + round as u32], None);
+            segments.push(Segment::AssistantBody { text: body.clone(), canonical: body, reasoning_dropped: false });
+        }
+        segments.push(Segment::Text(format!("{}the next question{}", crate::dsv41::USER, crate::dsv41::ASSISTANT)));
+        segments
+    }
+
+    #[test]
+    fn cached_chunks_give_the_tokens_of_tokenizing_the_text() {
+        let off = service(0);
+        let on = service(crate::splice::DEFAULT_TOKEN_CACHE_BYTES);
+        let encodes = Arc::new(AtomicUsize::new(0));
+        let counter = encodes.clone();
+        *on.inner.encode_hook.lock().unwrap() = Some(Arc::new(move || { counter.fetch_add(1, Ordering::SeqCst); }));
+        let expected = off.tokenize_segments(&conversation(&off, 3)).unwrap();
+        let first = on.tokenize_segments(&conversation(&on, 3)).unwrap();
+        assert_eq!(first, expected);
+        assert_eq!(first.1.spliced, 3);
+        let cold = encodes.swap(0, Ordering::SeqCst);
+        assert_eq!(cold, 5, "system, three rounds, the last question");
+        // The next request resends every chunk and adds one round: only the
+        // new chunk is tokenized, and the tokens equal a cold tokenization.
+        let second = on.tokenize_segments(&conversation(&on, 4)).unwrap();
+        assert_eq!(second, off.tokenize_segments(&conversation(&off, 4)).unwrap());
+        assert_eq!(encodes.load(Ordering::SeqCst), 1, "only round 3's question is new");
+        assert_eq!(on.inner.token_cache.len(), 6);
+        assert!(off.inner.token_cache.is_empty());
+    }
 }
 
 #[cfg(test)]

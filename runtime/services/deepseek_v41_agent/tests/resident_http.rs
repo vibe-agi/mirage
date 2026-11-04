@@ -10,6 +10,7 @@ use cursor_common::*;
 use mirage_model_server::{
     engine::Engine,
     model_card::DEEPSEEK_V41_FLASH,
+    resident_mailbox,
     resident_scheduler::ResidentConfig,
     testing::byte_level_tokenizer,
     v4_service::{ServiceConfig, V4Service, router},
@@ -175,7 +176,7 @@ async fn equal_role_capacity() {
     assert_eq!(health["resident"]["joint"]["calls"], 0);
     assert_eq!(health["resident"]["capacity"], 128);
     assert_eq!(health["resident"]["slot_count"], 2);
-    assert_eq!(health["resident"]["data_events"], 256);
+    assert_eq!(health["resident"]["data_events"], 16384);
     assert_eq!(health["resident"]["prefill_scheduling"], "fixed");
     assert!(health["resident"]["adaptive_prefill"].is_null());
     assert_eq!(health["output_window_policy"], "reserve_full_budget");
@@ -521,7 +522,7 @@ async fn slow_drop_and_overload() {
     let mut slow = response(
         &app,
         "/v1/messages",
-        message("slow", Some(2048), true),
+        message("slow", Some(resident_mailbox::DATA_EVENTS as u32 + 2048), true),
         &[("x-claude-code-session-id", "same")],
     )
     .await
@@ -563,7 +564,8 @@ async fn slow_drop_and_overload() {
     assert_eq!(chat.status(), StatusCode::TOO_MANY_REQUESTS);
     let other_body = body(other).await;
     assert!(other_body.contains("event: message_stop"));
-    tokio::time::timeout(Duration::from_secs(5), async {
+    // The stopped body overflows after DATA_EVENTS tokens of 1 ms each.
+    tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             if backend
                 .commands
@@ -618,8 +620,9 @@ async fn slow_drop_and_overload() {
             .filter(|c| *c == &format!("advance:{slow_id}"))
             .count();
         assert_eq!(
-            advances, 255,
-            "Scheduled + Prefilled + 254 tokens fill the 256-event mailbox; next token cancels"
+            advances,
+            resident_mailbox::DATA_EVENTS - 1,
+            "Scheduled + Prefilled + DATA_EVENTS - 2 tokens fill the mailbox; next token cancels"
         );
     }
     tokio::time::timeout(Duration::from_secs(5), async {
