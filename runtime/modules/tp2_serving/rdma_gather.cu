@@ -43,6 +43,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -64,6 +65,31 @@ constexpr std::uint32_t imm_sequence_mask = (1U << imm_sequence_bits) - 1;
 constexpr std::uint64_t relay_wr = std::uint64_t{1} << 63;   // wr_id bit of a relayed write
 
 [[noreturn]] void fail_with(const std::string& why) { throw std::runtime_error("RDMA gather: " + why); }
+
+// Programmatic dependent launch (PDL) of the decode ring's two kernels
+// (MIRAGE_V41_RDMA_PDL=1; MIRAGE_V41_PDL=0 turns it off with the rest of the
+// V4.1 PDL): stage_kernel and collect_kernel are launched with programmatic
+// stream serialization and start with the PDL entry below, so each may be
+// scheduled while its predecessor in the stream still runs but reads and
+// writes nothing before that predecessor has completed (griddepcontrol.wait);
+// the launch_dependents half lets the next kernel (the consumer, itself a PDL
+// kernel) become resident while the collect spins. Same-stream calls then
+// skip the consumed_ event bracket (an event node between two kernels
+// serializes their edge): stream order already runs consume before the next
+// stage. A call on another stream first waits for everything the previous
+// call's stream has enqueued. Bytes and order of every gather are unchanged;
+// under ordinary launches the entry is a no-op.
+bool rdma_pdl_enabled() noexcept {
+  static const bool enabled = [] {
+    const char* pdl = std::getenv("MIRAGE_V41_PDL");
+    if (pdl != nullptr && std::strcmp(pdl, "0") == 0) return false;
+    const char* value = std::getenv("MIRAGE_V41_RDMA_PDL");
+    return value != nullptr && std::strcmp(value, "1") == 0;
+  }();
+  return enabled;
+}
+#define MIRAGE_RDMA_PDL_ENTRY() \
+  asm volatile("griddepcontrol.launch_dependents;\n\tgriddepcontrol.wait;\n" ::: "memory")
 void require(bool ok, const std::string& why) {
   if (!ok) fail_with(why);
 }
@@ -92,6 +118,7 @@ __global__ void __launch_bounds__(stage_threads) stage_kernel(
     std::uint64_t max_bytes, const std::uint64_t* abort_word, unsigned* staged, Unit* __restrict__ own) {
   __shared__ std::uint64_t s_seq;
   __shared__ int s_last;
+  MIRAGE_RDMA_PDL_ENTRY();
   if (threadIdx.x == 0) {
     const std::uint64_t q = *seq + 1;
     const auto slot = static_cast<std::uint32_t>(q % slots);
@@ -134,6 +161,7 @@ __global__ void __launch_bounds__(collect_threads) collect_kernel(
     Unit* __restrict__ dst, std::size_t units, const char* recv_ring, const std::uint64_t* flags,
     const std::uint64_t* seq, std::uint32_t rank, std::uint32_t world, std::uint32_t slots, std::uint64_t max_bytes,
     const std::uint64_t* abort_word) {
+  MIRAGE_RDMA_PDL_ENTRY();
   const std::uint64_t q = *seq;
   const auto slot = static_cast<std::uint32_t>(q % slots);
   if (threadIdx.x < world && threadIdx.x != rank)
@@ -584,13 +612,34 @@ class Ring final : public RdmaGather {
     // an external event node, so a replayed graph keeps the same order with
     // eager calls around it (a plain wait on an event recorded outside the
     // capture would invalidate it).
-    if (cudaStreamWaitEvent(s, consumed_, capturing ? cudaEventWaitExternal : 0U) != cudaSuccess) return false;
+    // PDL (rdma_pdl_enabled): eager calls on the previous call's stream skip the event; a switch waits for
+    // all of the previous stream's work; a capture keeps the event bracket (after making the event cover
+    // the last eager stream's work) and leaves the next eager call to wait for it, as before.
+    const bool lazy = pdl_ && !capturing;
+    if (lazy) {
+      if (s != last_stream_) {
+        if (last_stream_ != nullptr &&
+            cudaEventRecordWithFlags(consumed_, last_stream_, cudaEventRecordDefault) != cudaSuccess)
+          return false;
+        if (cudaStreamWaitEvent(s, consumed_, 0U) != cudaSuccess) return false;
+      }
+    } else {
+      if (pdl_ && last_stream_ != nullptr && last_stream_ != s &&
+          cudaEventRecordWithFlags(consumed_, last_stream_, cudaEventRecordDefault) != cudaSuccess)
+        return false;
+      if (cudaStreamWaitEvent(s, consumed_, capturing ? cudaEventWaitExternal : 0U) != cudaSuccess) return false;
+    }
     const auto alignment = reinterpret_cast<std::uintptr_t>(in) | reinterpret_cast<std::uintptr_t>(out) | bytes;
     bool ok = false;
     if ((alignment & 15U) == 0) ok = launch<uint4>(in, out, bytes / 16, bytes, in_place, s);
     else if ((alignment & 3U) == 0) ok = launch<unsigned int>(in, out, bytes / 4, bytes, in_place, s);
     else ok = launch<unsigned char>(in, out, bytes, bytes, in_place, s);
     if (!ok) return false;
+    if (lazy) {
+      last_stream_ = s;
+      return true;
+    }
+    last_stream_ = nullptr;
     return cudaEventRecordWithFlags(consumed_, s, capturing ? cudaEventRecordExternal : cudaEventRecordDefault) ==
            cudaSuccess;
   }
@@ -633,12 +682,40 @@ class Ring final : public RdmaGather {
               cudaStream_t s) noexcept {
     const auto sblocks = static_cast<unsigned>(std::clamp<std::size_t>((units + 1023) / 1024, 1, stage_max_blocks));
     Unit* own = in_place ? nullptr : reinterpret_cast<Unit*>(out + static_cast<std::size_t>(config_.rank) * bytes);
-    stage_kernel<Unit><<<sblocks, stage_threads, 0, s>>>(
-        reinterpret_cast<const Unit*>(in), units, bytes, send_ring_dev_, sizes_dev_, doorbell_dev_, sent_dev_, seq_,
-        static_cast<std::uint32_t>(config_.slots), config_.max_bytes, abort_dev_, staged_, own);
     const std::size_t total = units * (config_.world - 1);
     const auto cblocks = static_cast<unsigned>(
         std::clamp<std::size_t>((total + collect_threads * 4 - 1) / (collect_threads * 4), 1, collect_max_blocks));
+    if (pdl_) {
+      cudaLaunchAttribute attribute{};
+      attribute.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+      attribute.val.programmaticStreamSerializationAllowed = 1;
+      cudaLaunchConfig_t stage{};
+      stage.gridDim = dim3(sblocks);
+      stage.blockDim = dim3(stage_threads);
+      stage.stream = s;
+      stage.attrs = &attribute;
+      stage.numAttrs = 1;
+      if (cudaLaunchKernelEx(&stage, stage_kernel<Unit>, reinterpret_cast<const Unit*>(in), units,
+                             static_cast<std::uint64_t>(bytes), send_ring_dev_, sizes_dev_, doorbell_dev_,
+                             static_cast<const std::uint64_t*>(sent_dev_), seq_,
+                             static_cast<std::uint32_t>(config_.slots), static_cast<std::uint64_t>(config_.max_bytes),
+                             static_cast<const std::uint64_t*>(abort_dev_), staged_, own) != cudaSuccess)
+        return false;
+      cudaLaunchConfig_t collect = stage;
+      collect.gridDim = dim3(cblocks);
+      collect.blockDim = dim3(collect_threads);
+      if (cudaLaunchKernelEx(&collect, collect_kernel<Unit>, reinterpret_cast<Unit*>(out), units,
+                             static_cast<const char*>(recv_ring_dev_), static_cast<const std::uint64_t*>(flags_dev_),
+                             static_cast<const std::uint64_t*>(seq_), static_cast<std::uint32_t>(config_.rank),
+                             static_cast<std::uint32_t>(config_.world), static_cast<std::uint32_t>(config_.slots),
+                             static_cast<std::uint64_t>(config_.max_bytes),
+                             static_cast<const std::uint64_t*>(abort_dev_)) != cudaSuccess)
+        return false;
+      return cudaGetLastError() == cudaSuccess;
+    }
+    stage_kernel<Unit><<<sblocks, stage_threads, 0, s>>>(
+        reinterpret_cast<const Unit*>(in), units, bytes, send_ring_dev_, sizes_dev_, doorbell_dev_, sent_dev_, seq_,
+        static_cast<std::uint32_t>(config_.slots), config_.max_bytes, abort_dev_, staged_, own);
     collect_kernel<Unit><<<cblocks, collect_threads, 0, s>>>(
         reinterpret_cast<Unit*>(out), units, recv_ring_dev_, flags_dev_, seq_, config_.rank, config_.world,
         static_cast<std::uint32_t>(config_.slots), config_.max_bytes, abort_dev_);
@@ -862,6 +939,8 @@ class Ring final : public RdmaGather {
   std::uint64_t* seq_{};     // device: gathers so far
   unsigned* staged_{};       // device: blocks of the current staging launch done copying
   cudaEvent_t consumed_{};
+  const bool pdl_ = rdma_pdl_enabled();
+  cudaStream_t last_stream_{};  // PDL: the stream of the last eager call (nullptr: none, or a capture since)
   int cpu_{-1};
   bool opened_{}, connected_{}, started_{};
   std::thread proxy_;

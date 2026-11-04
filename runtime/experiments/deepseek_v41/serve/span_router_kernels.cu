@@ -247,6 +247,29 @@ extern "C" cudaError_t mirage_v41_span_router_rows(const void* x, const void* we
     return status;
   // As mirage_v41_prefill_router_rows: the selection kernel rewrites each
   // Expert's own logit slot with its score / selection score after reading it.
+  // MIRAGE_V41_ROUTER_PDL=1 (MIRAGE_V41_PDL=0 turns it off): the selection kernel, whose first statement is
+  // MIRAGE_V41_PDL_ENTRY (router_top6.cuh), is launched with programmatic stream serialization like the
+  // kernels around it, so its launch overlaps the logits GEMV's tail; it reads nothing before that completes.
+  static const bool pdl = [] {
+    const char* all = std::getenv("MIRAGE_V41_PDL");
+    if (all != nullptr && all[0] == '0' && all[1] == '\0') return false;
+    const char* value = std::getenv("MIRAGE_V41_ROUTER_PDL");
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+  }();
+  if (pdl) {
+    cudaLaunchAttribute attribute{};
+    attribute.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attribute.val.programmaticStreamSerializationAllowed = 1;
+    cudaLaunchConfig_t config{};
+    config.gridDim = dim3(static_cast<unsigned>(rows));
+    config.blockDim = dim3(384);
+    config.stream = stream;
+    config.attrs = &attribute;
+    config.numAttrs = 1;
+    const float* scores_in = logits;
+    return cudaLaunchKernelEx(&config, mirage_v41_prefill_router_top6, scores_in, bias, logits, logits, route_ids,
+                              route_weights);
+  }
   mirage_v41_prefill_router_top6<<<static_cast<unsigned>(rows), 384, 0, stream>>>(logits, bias, logits, logits,
                                                                                   route_ids, route_weights);
   return cudaGetLastError();
