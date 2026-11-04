@@ -58,7 +58,8 @@
    "MIRAGE_V41_DSPARK_ACTIVATION={work_root}/tp4-dspark-h8/rank{rank}/dspark/activation.json",
    "MIRAGE_V41_DSPARK_BANK_BYTES=44686450", "MIRAGE_V41_FOLLOWER_AHEAD=1", "MIRAGE_V41_JOINT_VERIFY=2",
    "MIRAGE_V41_RDMA_GATHER=1", "MIRAGE_V41_COLSPLIT4_SHARED_SPLIT=256,128,160,0,0,0,0", "MIRAGE_V41_GO_WORD=1",
-   "MIRAGE_V41_CURSOR_MULTI_TOKENS=16", "MIRAGE_V41_PREFILL_RDMA_GATHER=1"],
+   "MIRAGE_V41_CURSOR_MULTI_TOKENS=16", "MIRAGE_V41_PREFILL_RDMA_GATHER=1",
+   "MIRAGE_V41_RDMA_PDL=1"],
   "extra_rank_mounts": [
    "type=bind,src={work_root}/tp4-dspark-m12,dst={work_root}/tp4-dspark-m12,readonly",
    "type=bind,src={work_root}/mirage-tp4/trace,dst={work_root}/mirage-tp4/trace",
