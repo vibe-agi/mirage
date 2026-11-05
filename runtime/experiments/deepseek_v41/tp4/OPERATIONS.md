@@ -94,14 +94,16 @@ TP4 groups in pipeline stages); the layouts are in CLUSTER.md "Topology", the pl
 
 What runs: the serve copied to `/home/null/mirage-tp4/tp4-20261022-v1` on every host, with the stages in
 `ops/production.conf` and its opt-in switches (`EXTRA_RANK_ENV`: DSpark with the H8 drafter, joint verify of two
-banks, RDMA one-hop gather with PDL launches (`MIRAGE_V41_RDMA_PDL=1`, since 2026-11-04), go-word, multi-token
-cursor, colsplit4 shared split). Since KV6 (2026-11-01) the serve and the frontend are built on spark-bc70 in the
+banks, RDMA one-hop gather with PDL launches (`MIRAGE_V41_RDMA_PDL=1`, since 2026-11-04), the drafter's mHC
+projection on its bit-identical 48-CTA twin instead of cuBLAS (`MIRAGE_V41_DSPARK_MHC_SN=1`, since 2026-11-05),
+go-word, multi-token cursor, colsplit4 shared split). `MIRAGE_V41_MHC_SPLIT_TWIN=1` (the Sinkhorn split's PDL
+twin, proven identical) exists and stays off: +0.55 % measured, under the 1 % rule. Since KV6 (2026-11-01) the serve and the frontend are built on spark-bc70 in the
 bootstrap tree `/home/null/mirage-q/work/build/mirage` (`build.sh <targets>`, incremental, under a minute;
 released with `SERVE_PATH=<its out/native/.../mirage_deepseek_v41_serve> redeploy.sh release`); its `src` is the
 release commit's tree plus nothing else: snapshot it (`source-pre-*.tar`) before applying an experiment patch and
 reverse the patch after a discard. `/home/null/tp4-agents/main` (`redeploy.sh build`) is behind and not the
-production builder. The release record is `docs/reports/2026-11-04-tp4-release.md` (before:
-`docs/reports/2026-10-27-tp4-release.md`).
+production builder. The release record is `docs/reports/2026-11-05-tp4-release.md` (before:
+`docs/reports/2026-11-04-tp4-release.md`, `docs/reports/2026-10-27-tp4-release.md`).
 
 | File | Use |
 | --- | --- |
@@ -145,6 +147,10 @@ Known gaps:
   job is cleared. spark-2a59 / 33bb lock GPU clocks at 2418 MHz, bc70 / c4e4 do not (no speed effect, H2).
 - The first unit start after a stop can fail with `cursor backend EOF during readiness`; `Restart=on-failure`
   brings it up 60 s later (~2 min to ready instead of ~1).
+- `redeploy.sh gates` runs bc70's `/home/null/tp4-agents/main/gpu_gate.sh`, which hard-codes that old tree's
+  `out/native`: it does not test bootstrap-built binaries. Until the conf / script point at the bootstrap tree,
+  run the gate lines from `/home/null/mirage-q/work/build/mirage/out/native` with gpu_gate.sh's docker invocation
+  (the 2026-11-05 release record's method notes).
 - R1's lazy event bracket relies on the device being idle around every captured or replayed gather (the drafter
   bridge's fence, completed sampler draws and Runtime steps): see the 2026-11-04 release record before overlapping
   a captured step with eager target work.

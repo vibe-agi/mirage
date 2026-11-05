@@ -98,3 +98,10 @@ Timing allowance: the first unit start after a stop can fail once with `cursor b
 - Previous release: `$R restore rel-r1-20261104` (serve 7fb87749 + `MIRAGE_V41_RDMA_PDL=1`, frontend 9223c9b5),
   ~5 min. bc70's bootstrap source: `tar xf source-pre-mhc.tar`, then rebuild before any later release.
 - Model weights, packages, stages and the drafter bundle are not touched: no payload re-validation.
+
+## Outcome (2026-11-05)
+
+Run as planned (13:24-15:50 +08, down 13:24-13:43). Every GPU test bit-identical; replay drafts identical; gate
+`gate-mhc-20261105` PASS with both switches; A/B: SN +2.45 % (kept, `MIRAGE_V41_DSPARK_MHC_SN=1` in production),
+split twin +0.55 % over SN (switch left off). Serve 76c59137, target 9e3bf7bd, snapshot `rel-mhc-20261105`.
+Record: `docs/reports/2026-11-05-tp4-release.md`.
