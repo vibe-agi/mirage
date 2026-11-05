@@ -26,8 +26,11 @@
 //
 // mHC dot at n = 5 (the DSpark drafter's block): cublasGemmEx(T, N, 24, 5,
 // 20480, fn, flat) FP32 PEDANTIC = cuBLAS 13.0.2.14's gemmSN_TN_kernel<float,
-// 128, 16, 2, 4, 6, 7, false> (sm_120 cubin, SASS-derived; the 8/9, 10/11 and
-// 14/15 instances compute each output by the same operations): CTA = 8 output
+// 128, 16, 2, 4, 6, 7, false> (sm_120 cubin, SASS-derived; the 8/9 instance,
+// also traced, computes each output by the same operations, and 10/11 and
+// 14/15 share the structure: 8 rows per CTA, 16 lanes, 256-wide K steps, a
+// shared S per step; so the instance cuBLAS picks does not change the bits
+// as long as it is a gemmSN_TN): CTA = 8 output
 // rows x 16 K lanes, grid (3, 1). Per output (j, r), lane l = k mod 16: for
 // each 256-wide K step s, acc = +0, then acc = fma(fn[j][k], flat[r][k] * 1
 // (alpha, FMUL), acc) over k = 256 s + 16 i + l, i = 0..15 ascending; then
@@ -224,7 +227,7 @@ static_assert(MIRAGE_V41_MHC_SN_PARTIAL_BYTES == sizeof(float) * kSnM * kSnN * k
 static_assert(MIRAGE_V41_MHC_SN_COUNTER_OFFSET + sizeof(unsigned) * kSnGroups <= MIRAGE_V41_MHC_SN_SCRATCH_BYTES);
 
 // partial[((j * 5 + r) * 80 + s) * 16 + l]: lane l's acc of K step s (16 fma from +0).
-__global__ void __launch_bounds__(kSnThreads) mhc_dot_sn(const float* __restrict__ fn,
+__global__ void __launch_bounds__(kSnThreads, 1) mhc_dot_sn(const float* __restrict__ fn,
                                                         const float* __restrict__ flat,
                                                         float* __restrict__ partial,
                                                         float* __restrict__ mixes,
@@ -266,18 +269,32 @@ __global__ void __launch_bounds__(kSnThreads) mhc_dot_sn(const float* __restrict
   __syncthreads();
   if (!last) return;
   __threadfence();
+  // Thread (p0 = t >> 4, lane l) owns chains p = p0 + 10 c, c = 0..3: (row jj, column r) =
+  // (p / 5, p % 5). Two chains at a time, their 160 partials loaded before either add
+  // chain starts (one L2 round trip per pair, not one per unrolled step).
   const int l = t & (kSnLanes - 1);
+  constexpr int kSnPairs = kSnChains / kSnThreads / 2;
 #pragma unroll 1
-  for (int c = 0; c < kSnChains / kSnThreads; ++c) {
-    const int p = (t >> 4) + (kSnThreads / kSnLanes) * c;  // (row jj, column r) = (p / 5, p % 5)
-    const float* src = partial + (static_cast<std::size_t>(g * kSnRowsPerCta * kSnN + p) * kSnSteps) * kSnLanes + l;
-    float chain = 0.0F;  // cuBLAS's shared S_l: (((0 + acc_0) + acc_1) + ...) + acc_79
-#pragma unroll 8
-    for (int step = 0; step < kSnSteps; ++step) chain = add_rn(chain, __ldcg(src + step * kSnLanes));
-    float sum = __shfl_sync(0xffffffffU, chain, 0, kSnLanes);  // S_0 + S_1, + S_2, .. + S_15
+  for (int pair = 0; pair < kSnPairs; ++pair) {
+    float v[2][kSnSteps];
 #pragma unroll
-    for (int lane = 1; lane < kSnLanes; ++lane) sum = add_rn(sum, __shfl_sync(0xffffffffU, chain, lane, kSnLanes));
-    if (l == 0) mixes[(p % kSnN) * kSnM + g * kSnRowsPerCta + p / kSnN] = add_rn(sum, 0.0F);  // + bias (+0)
+    for (int c = 0; c < 2; ++c) {
+      const int p = (t >> 4) + (kSnThreads / kSnLanes) * (2 * pair + c);
+      const float* src = partial + (static_cast<std::size_t>(g * kSnRowsPerCta * kSnN + p) * kSnSteps) * kSnLanes + l;
+#pragma unroll
+      for (int step = 0; step < kSnSteps; ++step) v[c][step] = __ldcg(src + step * kSnLanes);
+    }
+#pragma unroll
+    for (int c = 0; c < 2; ++c) {
+      const int p = (t >> 4) + (kSnThreads / kSnLanes) * (2 * pair + c);
+      float chain = 0.0F;  // cuBLAS's shared S_l: (((0 + acc_0) + acc_1) + ...) + acc_79
+#pragma unroll
+      for (int step = 0; step < kSnSteps; ++step) chain = add_rn(chain, v[c][step]);
+      float sum = __shfl_sync(0xffffffffU, chain, 0, kSnLanes);  // S_0 + S_1, + S_2, .. + S_15
+#pragma unroll
+      for (int lane = 1; lane < kSnLanes; ++lane) sum = add_rn(sum, __shfl_sync(0xffffffffU, chain, lane, kSnLanes));
+      if (l == 0) mixes[(p % kSnN) * kSnM + g * kSnRowsPerCta + p / kSnN] = add_rn(sum, 0.0F);  // + bias (+0)
+    }
   }
   if (t == 0) counters[g] = 0U;  // the next launch on this stream starts from zero
 }
