@@ -506,6 +506,23 @@ add_test(NAME mirage_deepseek_v41_decode_twins_test
 set_tests_properties(mirage_deepseek_v41_decode_twins_test PROPERTIES
   LABELS "cuda;sm121" TIMEOUT 600)
 
+# The DSpark drafter's mHC projection twin (cuda/decode_twins_v41.cu mhc_dot_sn) vs the
+# cuBLAS gemmSN_TN call it replaces (24 x 5 x 20480, PEDANTIC, 4 MiB workspace) and the CPU
+# model of the derived order: zero tolerance, order-revealing inputs, L2-cold / warm timing.
+# The host model's products must stay separate from its adds (-ffp-contract=off).
+add_executable(mirage_deepseek_v41_mhc_sn_test tests/v41_mhc_sn_test.cu)
+add_dependencies(mirage_deepseek_v41_mhc_sn_test mirage_deepseek_v41_ffn_plugin)
+target_compile_features(mirage_deepseek_v41_mhc_sn_test PRIVATE cxx_std_20)
+target_include_directories(mirage_deepseek_v41_mhc_sn_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/cuda")
+target_link_libraries(mirage_deepseek_v41_mhc_sn_test PRIVATE
+  mirage_deepseek_v41_ffn_plugin CUDA::cudart CUDA::cuda_driver CUDA::cublas)
+target_compile_options(mirage_deepseek_v41_mhc_sn_test PRIVATE
+  "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror,-ffp-contract=off>")
+add_test(NAME mirage_deepseek_v41_mhc_sn_test
+  COMMAND mirage_deepseek_v41_mhc_sn_test)
+set_tests_properties(mirage_deepseek_v41_mhc_sn_test PROPERTIES
+  LABELS "cuda;sm121" TIMEOUT 600)
+
 # Storage twins (cuda/decode_gemvx_v41.cu: BF16-stored LM head, FP8-stored wo_a) vs the cuBLAS
 # gemvx calls they replace (FP32 LM head GEMM, batch-4 BF16 wo_a GEMM) with the Plugin's handle
 # settings: zero tolerance. --probe prints other gemvx orders' mismatches; --time the speeds.

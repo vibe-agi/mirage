@@ -102,6 +102,8 @@ bool launch_dspark_mhc(ResidentInstance& instance, CUdeviceptr hidden_rows, CUde
   const float alpha = 1.0F, beta = 0.0F;
   if (dspark_mhc_rows_on(instance)) {  // M11 opt-in: the decode's one-row order per row
     if (!launch_dspark_mhc_dot_rows(instance, function_weight, flat, mixes, rows, stream)) return false;
+  } else if (dspark_mhc_sn_on(instance)) {  // the cuBLAS n = 5 order, bit for bit, in 48 CTAs
+    if (!launch_dspark_mhc_dot_sn(instance, function_weight, flat, mixes, rows, stream)) return false;
   } else if (cublasGemmEx(instance.blas, CUBLAS_OP_T, CUBLAS_OP_N, 24, rows, 20480, &alpha,
                           reinterpret_cast<const void*>(function_weight), CUDA_R_32F, 20480,
                           reinterpret_cast<const void*>(flat), CUDA_R_32F, 20480, &beta,

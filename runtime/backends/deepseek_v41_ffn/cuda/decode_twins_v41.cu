@@ -23,6 +23,22 @@
 // to 32) from +0, ((((0 + r0) + r1) + r2) + r3), y = fma(sum, 1, 0) + 0. Here
 // one CTA per (block, output) as cuBLAS's grid, and the last of the 432 CTAs
 // does the reduction (one launch instead of two).
+//
+// mHC dot at n = 5 (the DSpark drafter's block): cublasGemmEx(T, N, 24, 5,
+// 20480, fn, flat) FP32 PEDANTIC = cuBLAS 13.0.2.14's gemmSN_TN_kernel<float,
+// 128, 16, 2, 4, 6, 7, false> (sm_120 cubin, SASS-derived; the 8/9, 10/11 and
+// 14/15 instances compute each output by the same operations): CTA = 8 output
+// rows x 16 K lanes, grid (3, 1). Per output (j, r), lane l = k mod 16: for
+// each 256-wide K step s, acc = +0, then acc = fma(fn[j][k], flat[r][k] * 1
+// (alpha, FMUL), acc) over k = 256 s + 16 i + l, i = 0..15 ascending; then
+// S_l = S_l + acc in shared memory (S_l from +0; 80 steps). After the K loop,
+// sum = S_0 + S_1 (sequential) + S_2 .. + S_15, and mixes[r * 24 + j] = sum +
+// 0 (the bias register, +0; beta = 0: C is never read; alpha = 1: the FMUL is
+// the identity). K = 20480 = 80 x 256 exactly: no remainder path runs. Here
+// (mhc_dot_sn) 48 CTAs of 160 threads (warp = one K step, 8 rows x 4 lane
+// quads of float4 loads) write every (j, r, s, l) acc to `partial`, and the
+// last CTA of each 8-row group (one counter per group, left at zero) runs the
+// 80-term S chains and the 16-lane sums of its 40 outputs in that order.
 #include "mirage/backends/deepseek_v41_ffn/decode_twins_v41.h"
 #include "mirage/backends/deepseek_v41_ffn/attention_profile.hpp"
 #include "pdl_launch_v41.hpp"
@@ -189,6 +205,83 @@ __global__ void __launch_bounds__(128) mhc_dot_m1(const float* __restrict__ fn,
   if (t == 0) *counter = 0U;  // the next launch on this stream starts from zero
 }
 
+// ---- mHC dot at n = 5 (cuBLAS gemmSN_TN_kernel<float, 128, 16, 2, 4, 6, 7, false>) ----
+constexpr int kSnK = kHcK;
+constexpr int kSnN = MIRAGE_V41_MHC_SN_ROWS;  // cuBLAS n: the drafter's 5 rows
+constexpr int kSnM = kHcOutputs;              // cuBLAS m: 24 outputs
+constexpr int kSnLanes = 16;                  // K lanes per output row (cuBLAS tid & 15)
+constexpr int kSnStep = 256;                  // cuBLAS's K step (two 128-element halves)
+constexpr int kSnSteps = kSnK / kSnStep;      // 80
+constexpr int kSnRowsPerCta = 8;              // cuBLAS's output rows per CTA = our row group
+constexpr int kSnGroups = kSnM / kSnRowsPerCta;         // 3 (grid.y, one counter each)
+constexpr int kSnStepsPerCta = 5;                       // K steps per CTA (one warp each)
+constexpr int kSnChunks = kSnSteps / kSnStepsPerCta;    // 16 (grid.x)
+constexpr int kSnThreads = 32 * kSnStepsPerCta;         // 160: warp = step, 8 rows x 4 lane quads
+constexpr int kSnChains = kSnRowsPerCta * kSnN * kSnLanes;  // 640 (j, r, l) chains per group
+static_assert(kSnK % kSnStep == 0 && kSnSteps % kSnStepsPerCta == 0 && kSnM % kSnRowsPerCta == 0);
+static_assert(kSnChains % kSnThreads == 0 && kSnStep / kSnLanes == 16);
+static_assert(MIRAGE_V41_MHC_SN_PARTIAL_BYTES == sizeof(float) * kSnM * kSnN * kSnSteps * kSnLanes);
+static_assert(MIRAGE_V41_MHC_SN_COUNTER_OFFSET + sizeof(unsigned) * kSnGroups <= MIRAGE_V41_MHC_SN_SCRATCH_BYTES);
+
+// partial[((j * 5 + r) * 80 + s) * 16 + l]: lane l's acc of K step s (16 fma from +0).
+__global__ void __launch_bounds__(kSnThreads) mhc_dot_sn(const float* __restrict__ fn,
+                                                        const float* __restrict__ flat,
+                                                        float* __restrict__ partial,
+                                                        float* __restrict__ mixes,
+                                                        unsigned* __restrict__ counters) {
+  MIRAGE_V41_PDL_ENTRY();
+  __shared__ bool last;
+  const int t = static_cast<int>(threadIdx.x);
+  const int g = static_cast<int>(blockIdx.y);                                    // rows 8 g .. 8 g + 7
+  const int s = static_cast<int>(blockIdx.x) * kSnStepsPerCta + (t >> 5);        // this warp's K step
+  const int jj = (t & 31) >> 2, q = t & 3;                                       // row in group, lane quad
+  const int j = g * kSnRowsPerCta + jj;
+  const float* f = fn + static_cast<std::size_t>(j) * kSnK + s * kSnStep + 4 * q;
+  const float* x = flat + s * kSnStep + 4 * q;
+  float acc[kSnN][4];
+#pragma unroll
+  for (int r = 0; r < kSnN; ++r)
+#pragma unroll
+    for (int u = 0; u < 4; ++u) acc[r][u] = 0.0F;
+#pragma unroll
+  for (int i = 0; i < kSnStep / kSnLanes; ++i) {  // k = 256 s + 16 i + (4 q + u): lanes 4 q .. 4 q + 3
+    const float4 a = *reinterpret_cast<const float4*>(f + kSnLanes * i);
+#pragma unroll
+    for (int r = 0; r < kSnN; ++r) {
+      const float4 b = *reinterpret_cast<const float4*>(x + static_cast<std::size_t>(r) * kSnK + kSnLanes * i);
+      acc[r][0] = fma_rn(a.x, b.x, acc[r][0]);
+      acc[r][1] = fma_rn(a.y, b.y, acc[r][1]);
+      acc[r][2] = fma_rn(a.z, b.z, acc[r][2]);
+      acc[r][3] = fma_rn(a.w, b.w, acc[r][3]);
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < kSnN; ++r)
+    *reinterpret_cast<float4*>(partial + (static_cast<std::size_t>(j * kSnN + r) * kSnSteps + s) * kSnLanes + 4 * q) =
+        make_float4(acc[r][0], acc[r][1], acc[r][2], acc[r][3]);
+  // The last of the group's 16 CTAs reduces its 8 rows x 5 columns.
+  __threadfence();
+  __syncthreads();
+  if (t == 0) last = atomicAdd(counters + g, 1U) == kSnChunks - 1;
+  __syncthreads();
+  if (!last) return;
+  __threadfence();
+  const int l = t & (kSnLanes - 1);
+#pragma unroll 1
+  for (int c = 0; c < kSnChains / kSnThreads; ++c) {
+    const int p = (t >> 4) + (kSnThreads / kSnLanes) * c;  // (row jj, column r) = (p / 5, p % 5)
+    const float* src = partial + (static_cast<std::size_t>(g * kSnRowsPerCta * kSnN + p) * kSnSteps) * kSnLanes + l;
+    float chain = 0.0F;  // cuBLAS's shared S_l: (((0 + acc_0) + acc_1) + ...) + acc_79
+#pragma unroll 8
+    for (int step = 0; step < kSnSteps; ++step) chain = add_rn(chain, __ldcg(src + step * kSnLanes));
+    float sum = __shfl_sync(0xffffffffU, chain, 0, kSnLanes);  // S_0 + S_1, + S_2, .. + S_15
+#pragma unroll
+    for (int lane = 1; lane < kSnLanes; ++lane) sum = add_rn(sum, __shfl_sync(0xffffffffU, chain, lane, kSnLanes));
+    if (l == 0) mixes[(p % kSnN) * kSnM + g * kSnRowsPerCta + p / kSnN] = add_rn(sum, 0.0F);  // + bias (+0)
+  }
+  if (t == 0) counters[g] = 0U;  // the next launch on this stream starts from zero
+}
+
 }  // namespace
 
 extern "C" cudaError_t mirage_v41_act_quant(const void* x, void* fp8, void* scale_bytes, int rows,
@@ -240,4 +333,14 @@ extern "C" cudaError_t mirage_v41_mhc_dot(const float* fn, const float* flat, fl
     return cudaErrorInvalidValue;
   return mirage_v41_pdl_launch(mhc_dot_m1, dim3(kHcBlocks, kHcOutputs), dim3(128), 0, stream, fn, flat,
                                partial, mixes, counter);
+}
+
+extern "C" cudaError_t mirage_v41_mhc_dot_sn(const float* fn, const float* flat, int rows, float* partial,
+                                             float* mixes, unsigned* counters, cudaStream_t stream) {
+  if (fn == nullptr || flat == nullptr || partial == nullptr || mixes == nullptr || counters == nullptr ||
+      rows != kSnN || reinterpret_cast<std::uintptr_t>(fn) % 16 != 0 ||
+      reinterpret_cast<std::uintptr_t>(flat) % 16 != 0 || reinterpret_cast<std::uintptr_t>(partial) % 16 != 0)
+    return cudaErrorInvalidValue;
+  return mirage_v41_pdl_launch(mhc_dot_sn, dim3(kSnChunks, kSnGroups), dim3(kSnThreads), 0, stream, fn, flat,
+                               partial, mixes, counters);
 }

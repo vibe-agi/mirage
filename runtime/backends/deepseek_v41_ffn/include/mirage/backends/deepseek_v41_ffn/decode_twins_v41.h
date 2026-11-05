@@ -44,6 +44,24 @@ cudaError_t mirage_v41_attention_input_quant_heads(void* attended, void* tempora
 cudaError_t mirage_v41_mhc_dot(const float* fn, const float* flat, float* partial, float* mixes,
                                unsigned* counter, cudaStream_t stream);
 
+// The DSpark drafter's mHC projection at rows == 5: mixes[r * 24 + j] =
+// cublasGemmEx(T, N, 24, 5, 20480, fn FP32 [24][20480], flat FP32 [5][20480],
+// COMPUTE_32F_PEDANTIC, ldc 24) bit for bit (cuBLAS 13.0.2.14 on GB10:
+// gemmSN_TN_kernel<float, 128, 16, 2, 4, 6, 7, false>, grid (3, 1); order in
+// cuda/decode_twins_v41.cu) in one launch of 48 CTAs. partial: a device
+// buffer of MIRAGE_V41_MHC_SN_SCRATCH_BYTES (16-byte aligned) whose first
+// MIRAGE_V41_MHC_SN_PARTIAL_BYTES hold the per-(output, column, K step, lane)
+// accumulators; counters: the 3 unsigned at MIRAGE_V41_MHC_SN_COUNTER_OFFSET
+// of that buffer, zeroed once; every launch leaves them zeroed
+// (stream-ordered reuse only). rows must be MIRAGE_V41_MHC_SN_ROWS; fn and
+// flat 16-byte aligned. mixes is never read (beta = 0).
+#define MIRAGE_V41_MHC_SN_ROWS 5
+#define MIRAGE_V41_MHC_SN_PARTIAL_BYTES (24U * 5U * 80U * 16U * 4U)  /* 614,400 */
+#define MIRAGE_V41_MHC_SN_COUNTER_OFFSET MIRAGE_V41_MHC_SN_PARTIAL_BYTES
+#define MIRAGE_V41_MHC_SN_SCRATCH_BYTES (MIRAGE_V41_MHC_SN_PARTIAL_BYTES + 256U)
+cudaError_t mirage_v41_mhc_dot_sn(const float* fn, const float* flat, int rows, float* partial,
+                                  float* mixes, unsigned* counters, cudaStream_t stream);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

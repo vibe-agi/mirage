@@ -1398,6 +1398,14 @@ struct ResidentInstance final {
     const char* value = std::getenv("MIRAGE_V41_DSPARK_MHC_ROWS");
     return value != nullptr && value[0] == '1';
   }()};
+  // MIRAGE_V41_DSPARK_MHC_SN=1 serves the same 5-row cublasGemmEx call by its bit-identical
+  // twin mirage_v41_mhc_dot_sn (48 CTAs, one PDL launch; launch_dspark_mhc_dot_sn) instead
+  // of cuBLAS's 3-CTA gemmSN_TN kernel. Precedence: MHC_ROWS, when also set, wins (it
+  // chooses the n = 1 order; SN only re-implements the cuBLAS n = 5 order it replaces).
+  bool dspark_mhc_sn{[] {
+    const char* value = std::getenv("MIRAGE_V41_DSPARK_MHC_SN");
+    return value != nullptr && value[0] == '1';
+  }()};
   bool dspark_embed_host_check{[] {
     const char* value = std::getenv("MIRAGE_V41_DSPARK_EMBED_HOST_CHECK");
     return value != nullptr && value[0] == '1';
@@ -1409,6 +1417,10 @@ struct ResidentInstance final {
   // The mHC twin's 24 x 18 partials and its counter (zeroed; each launch
   // leaves it zeroed), when the decode twins are on.
   CUdeviceptr mhc_scratch{};
+  // The n = 5 mHC twin's partials and its three counters (MIRAGE_V41_MHC_SN_SCRATCH_BYTES,
+  // zeroed; each launch leaves the counters zeroed), when MIRAGE_V41_DSPARK_MHC_SN=1.
+  // Its own buffer: mhc_scratch is 2,048 bytes.
+  CUdeviceptr mhc_sn_scratch{};
   // V2 coupled drafts (plugin_dspark_nodes_v41.inc DsparkCoupledLayout): allocated by
   // create for an instance with markov.i nodes when MIRAGE_V41_DSPARK_COUPLED=1; 0
   // otherwise (a sampled Markov step is then refused).
@@ -1444,6 +1456,7 @@ struct ResidentInstance final {
       lookahead.reset();
     }
     if (mhc_scratch != 0 && cuMemFree(mhc_scratch) != CUDA_SUCCESS) std::terminate();
+    if (mhc_sn_scratch != 0 && cuMemFree(mhc_sn_scratch) != CUDA_SUCCESS) std::terminate();
     if (dspark_coupled != 0 && cuMemFree(dspark_coupled) != CUDA_SUCCESS) std::terminate();
     if (engram_rows_device != 0 && cuMemFree(engram_rows_device) != CUDA_SUCCESS)
       std::terminate();
@@ -1707,6 +1720,11 @@ void* create_resident(const void* opaque,
         (cuMemAlloc(&instance->mhc_scratch, mhc_scratch_bytes) != CUDA_SUCCESS ||
          cuMemsetD8(instance->mhc_scratch, 0, mhc_scratch_bytes) != CUDA_SUCCESS)) {
       return reject(reason, "DeepSeek mHC twin scratch allocation failed"), nullptr;
+    }
+    if (instance->dspark_mhc_sn &&
+        (cuMemAlloc(&instance->mhc_sn_scratch, MIRAGE_V41_MHC_SN_SCRATCH_BYTES) != CUDA_SUCCESS ||
+         cuMemsetD8(instance->mhc_sn_scratch, 0, MIRAGE_V41_MHC_SN_SCRATCH_BYTES) != CUDA_SUCCESS)) {
+      return reject(reason, "DeepSeek mHC n = 5 twin scratch allocation failed"), nullptr;
     }
     if (need_dspark_markov && dspark_coupled_enabled()) {
       instance->dspark_coupled_layout = dspark_coupled_layout();
@@ -2136,6 +2154,21 @@ bool launch_dspark_mhc_dot_rows(const ResidentInstance& instance, CUdeviceptr fu
   return true;
 }
 
+// MIRAGE_V41_DSPARK_MHC_SN=1: the same cublasGemmEx(T, N, 24, 5, 20480) call served by its
+// twin mirage_v41_mhc_dot_sn (cuda/decode_twins_v41.cu: cuBLAS 13.0.2.14's gemmSN_TN order,
+// bit for bit, 48 CTAs instead of 3; gate tests/v41_mhc_sn_test.cu). Drafts are unchanged.
+bool dspark_mhc_sn_on(const ResidentInstance& instance) noexcept {
+  return instance.dspark_mhc_sn && instance.mhc_sn_scratch != 0;
+}
+bool launch_dspark_mhc_dot_sn(const ResidentInstance& instance, CUdeviceptr function_weight,
+                              CUdeviceptr flat, CUdeviceptr mixes, int rows, CUstream stream) noexcept {
+  return mirage_v41_mhc_dot_sn(
+             reinterpret_cast<const float*>(function_weight), reinterpret_cast<const float*>(flat), rows,
+             reinterpret_cast<float*>(instance.mhc_sn_scratch), reinterpret_cast<float*>(mixes),
+             reinterpret_cast<unsigned*>(instance.mhc_sn_scratch + MIRAGE_V41_MHC_SN_COUNTER_OFFSET),
+             reinterpret_cast<cudaStream_t>(stream)) == cudaSuccess;
+}
+
 bool launch_mhc(ResidentInstance& instance, CUdeviceptr hidden,
                 CUdeviceptr function_weight, CUdeviceptr scale,
                 CUdeviceptr base, CUdeviceptr flat, CUdeviceptr mixes,
@@ -2162,6 +2195,8 @@ bool launch_mhc(ResidentInstance& instance, CUdeviceptr hidden,
   } else if (tokens == dspark_block_rows && dspark_mhc_rows_on(instance)) {
     // Only the DSpark drafter's Plans carry capacity 5 (its reused ffn_prepare).
     if (!launch_dspark_mhc_dot_rows(instance, function_weight, flat, mixes, tokens, stream)) return false;
+  } else if (tokens == dspark_block_rows && dspark_mhc_sn_on(instance)) {
+    if (!launch_dspark_mhc_dot_sn(instance, function_weight, flat, mixes, tokens, stream)) return false;
   } else if (cublasGemmEx(instance.blas, CUBLAS_OP_T, CUBLAS_OP_N, 24, tokens, 20480,
                    &alpha, reinterpret_cast<const void*>(function_weight),
                    CUDA_R_32F, 20480,
