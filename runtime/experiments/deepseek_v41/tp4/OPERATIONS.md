@@ -147,10 +147,13 @@ Known gaps:
   job is cleared. spark-2a59 / 33bb lock GPU clocks at 2418 MHz, bc70 / c4e4 do not (no speed effect, H2).
 - The first unit start after a stop can fail with `cursor backend EOF during readiness`; `Restart=on-failure`
   brings it up 60 s later (~2 min to ready instead of ~1).
-- `redeploy.sh gates` runs bc70's `/home/null/tp4-agents/main/gpu_gate.sh`, which hard-codes that old tree's
-  `out/native`: it does not test bootstrap-built binaries. Until the conf / script point at the bootstrap tree,
-  run the gate lines from `/home/null/mirage-q/work/build/mirage/out/native` with gpu_gate.sh's docker invocation
-  (the 2026-11-05 release record's method notes).
+- `redeploy.sh gates` tests the production build since 2026-11-05: `GATE_OUT`, default the `out/native` of
+  `SERVE_PATH` (the binary a release copies), else `SERVE_TREE/out/native` (default the bootstrap tree), each
+  line in the conf's `IMAGE` with the GPU and `CHECKPOINT`, under `GPU_LOCK`, skipped below 22 GiB (a live
+  rank). Before, it ran bc70's `/home/null/tp4-agents/main/gpu_gate.sh`, which hard-codes the old tree's
+  binaries, and a failing line ended it silently. Checked so far with `DRY_RUN=1` and beside live ranks (every
+  line SKIPs, exit 1); its first full run is at the next window. `redeploy.sh tests` still runs the old tree's
+  `cpu_test.sh` and stops at its first failing line (not changed: it needs bootstrap.py and a window).
 - R1's lazy event bracket relies on the device being idle around every captured or replayed gather (the drafter
   bridge's fence, completed sampler draws and Runtime steps): see the 2026-11-04 release record before overlapping
   a captured step with eager target work.

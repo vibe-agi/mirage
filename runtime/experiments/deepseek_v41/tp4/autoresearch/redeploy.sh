@@ -292,15 +292,32 @@ complete_conf() {
   done
   [ -z "$added" ] || echo "redeploy: $conf completed from $CLUSTER_CONF:$added" >&2
 }
-# The pillar's kernel gates (code mutations): on BUILD_HOST with the service
-# stopped (gpu_gate.sh skips below 22 GiB MemAvailable). Exit 1 on any failure.
+# The pillar's kernel gates (code mutations), on BUILD_HOST with the service stopped. They test the production
+# build: GATE_OUT, default SERVE_PATH's out/native (the binary a release copies), else SERVE_TREE/out/native.
+# Since KV6 the serve is built in the bootstrap tree, not BUILD_TREE, whose gpu_gate.sh hard-codes that tree's
+# out/native (it ran the old binaries). Each line runs as gpu_gate.sh did: the rank image (IMAGE) with the GPU,
+# 20 GB, the checkpoint read-only, one at a time under GPU_LOCK, skipped below 22 GiB MemAvailable (a live rank).
+# Logs: BUILD_HOST:<out>/../gates/NAME.log. Exit 1 on any failure or skip.
+SERVE_TREE=${SERVE_TREE:-/home/null/mirage-q/work/build/mirage}
 gates() {
-  local G=$BUILD_TREE/gpu_gate.sh B=backends/deepseek_v41_ffn S=experiments/deepseek_v41/serve rc=0 line
-  while read -r line; do
-    [ -n "$line" ] || continue
-    local out; out=$(ssh -n -o BatchMode=yes $BC "$G $line" 2>&1 | tail -1)
-    echo "$out"
-    echo "$out" | grep -q " rc=0 " || rc=1
+  local out=${GATE_OUT:-} B=backends/deepseek_v41_ffn S=experiments/deepseek_v41/serve rc=0 name cmd remote result
+  if [ -z "$out" ] && [ -n "${SERVE_PATH:-}" ]; then out=${SERVE_PATH%%/out/native/*}/out/native; fi
+  [ -n "$out" ] || out=$SERVE_TREE/out/native
+  local log=${out%/native}/gates
+  echo "gates: $BUILD_HOST:$out, image ${IMAGE:7:12}" >&2
+  while read -r name cmd; do
+    [ -n "$name" ] || continue
+    remote="mkdir -p $log; avail=\$(awk '/MemAvailable/{print int(\$2/1048576)}' /proc/meminfo)"
+    remote+="; if [ \$avail -lt 22 ]; then echo \"$name SKIP memavail=\${avail}GiB\"; exit 3; fi"
+    remote+="; flock $GPU_LOCK timeout \${GATE_TIMEOUT:-1800} docker run --rm --name gate-$name --network none"
+    remote+=" --gpus all --memory=20g --user 1000:1000 -e HOME=/tmp -v $out:$out:ro -v $CHECKPOINT:$CHECKPOINT:ro"
+    remote+=" -w $out --entrypoint /bin/bash $IMAGE -c $(printf %q "$cmd") > $log/$name.log 2>&1; rc=\$?"
+    remote+="; echo \"$name rc=\$rc memavail_before=\${avail}GiB \$(tail -1 $log/$name.log | cut -c1-160)\"; exit \$rc"
+    if [ "$DRY_RUN" = 1 ]; then echo "ssh $BC $remote"; continue; fi
+    # A failing or skipped line must not end the loop (set -e / pipefail): report it and go on.
+    result=$(on "$BUILD_HOST" "$remote" </dev/null 2>&1 | tail -1) || true
+    echo "$result"
+    echo "$result" | grep -q " rc=0 " || rc=1
   done <<EOF
 mx_decode $B/mirage_deepseek_v41_mxfp4_colsplit4_test --decode
 mx_prefill $B/mirage_deepseek_v41_mxfp4_colsplit4_test --prefill
