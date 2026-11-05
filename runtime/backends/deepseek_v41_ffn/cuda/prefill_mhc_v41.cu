@@ -35,6 +35,7 @@
 // reads it before any lane writes) multiplies the reduced mixes by it.
 #include "prefill_common_v41.cuh"
 #include "prefill_internal_v41.hpp"
+#include "mirage/backends/deepseek_v41_ffn/mhc_split_v41.h"
 
 #include <array>
 #include <cstdint>
@@ -479,9 +480,13 @@ cudaError_t mhc_mixes(const MirageV41Prefill& k, const void* hc, const float* fn
   return mhc_split(k, scale, base, mixes, pre, post, comb, rows, stream);
 }
 
-// The admitted Sinkhorn cubin (one CTA per row) on the scaled mixes.
+// The admitted Sinkhorn cubin (one CTA per row) on the scaled mixes, or its PDL twin
+// (MIRAGE_V41_MHC_SPLIT_TWIN=1; cuda/mhc_split_v41.cu: the same instructions, same bits),
+// so the edges from mhc_reduce_scale_rows and to hc_pre_norm_rows overlap.
 cudaError_t mhc_split(const MirageV41Prefill& k, const float* scale, const float* base, const float* mixes,
                       float* pre, float* post, float* comb, int rows, cudaStream_t stream) {
+  if (mirage_v41_mhc_split_twin_enabled())
+    return mirage_v41_mhc_split(comb, base, scale, mixes, post, pre, rows, stream);
   CUdeviceptr comb_arg = reinterpret_cast<CUdeviceptr>(comb), base_arg = reinterpret_cast<CUdeviceptr>(base),
               scale_arg = reinterpret_cast<CUdeviceptr>(scale), mixes_arg = reinterpret_cast<CUdeviceptr>(mixes),
               post_arg = reinterpret_cast<CUdeviceptr>(post), pre_arg = reinterpret_cast<CUdeviceptr>(pre);

@@ -116,9 +116,7 @@ bool launch_dspark_mhc(ResidentInstance& instance, CUdeviceptr hidden_rows, CUde
   if (launch_kernel(instance.scale_mhc, static_cast<unsigned>(rows), 1, 1, 512, 1, 1, 0, stream,
                     scale_arguments.data(), nullptr) != CUDA_SUCCESS)
     return false;
-  std::array<void*, 7> split_arguments{&comb, &base, &scale, &mixes, &post, &pre, &rows};
-  return launch_kernel(instance.mhc, static_cast<unsigned>(rows), 1, 1, 64, 1, 1, 96, stream,
-                       split_arguments.data(), nullptr) == CUDA_SUCCESS;
+  return launch_mhc_split(instance, comb, base, scale, mixes, post, pre, rows, stream);
 }
 
 // deepseek_v41.dspark_window_append.v1: rows 0..E-1 of main_x (E = tokens) are the
