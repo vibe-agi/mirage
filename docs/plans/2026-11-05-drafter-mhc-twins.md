@@ -26,6 +26,11 @@ are real (R2's router PDL measured as noise, so this one may be below resolution
 - **Compiles** with nvcc 13.0.88 (`-Xcompiler=-Wall,-Wextra,-Werror`): decode_twins_v41.cu, mhc_split_v41.cu,
   prefill_mhc_v41.cu, both new tests; plugin.cpp + both `.inc` with g++ `-fsyntax-only -Werror` (stub cubin
   headers). Not done: the CMake build and link, any GPU run.
+- **Patch base.** `runtime/backends/deepseek_v41_ffn` is identical in 19f8c41 (production's serve source) and
+  main. bc70's bootstrap `src/runtime` was hash-compared with `git archive 19f8c41 runtime` (2026-11-05, read-only):
+  every compiled source matches; the 22 differences are Python tools / scripts (official_reference, monitor,
+  h8_bc70.sh, d1_finetune.sh, ...) and `serve/resident_binding_test.cpp` (the e4167c1 version, before the
+  test-only fix c31f4dd; not linked into the serve and not a target below).
 
 ## Window (needs the service; ~2-2.5 h, the first ~40 min fully down)
 
@@ -33,7 +38,8 @@ Paths: `T=/home/null/mirage-q/work/build/mirage` (bootstrap tree on bc70), `OUT=
 `B=$OUT/backends/deepseek_v41_ffn`, image = the bootstrap image (R1 used `c5cfdf9f11e4`; take the ID from the
 tree's `image` receipt), `R=runtime/experiments/deepseek_v41/tp4/autoresearch/redeploy.sh`.
 
-1. **Snapshot + stop** (down from here): `$R snapshot pre-mhc-20261105`; stop the unit.
+1. **Snapshot + stop** (down from here): `$R snapshot pre-mhc-20261105`; stop the unit. Re-run the src hash
+   comparison above (the tree must not have moved since).
 2. **Source + build** (bc70, ~10 min): `tar cf $T/source-pre-mhc.tar -C $T src`; apply
    `git diff main cand/mhc-20261105 -- runtime/backends/deepseek_v41_ffn` to `$T/src`; `$T/build.sh
    mirage_deepseek_v41_serve mirage_deepseek_v41_mhc_sn_test mirage_deepseek_v41_mhc_split_twin_test
@@ -46,13 +52,20 @@ tree's `image` receipt), `R=runtime/experiments/deepseek_v41/tp4/autoresearch/re
      62bb7cc5.. (else the derivation does not apply: stop);
    - `mirage_deepseek_v41_mhc_sn_test`: `61 cases, 0 failing`, `orders matching cuBLAS on every case: derived`,
      counters at zero, timing; again with `MIRAGE_V41_PDL=0 ... --no-time`; and with `CUBLASLT_LOG_LEVEL=5
-     ... --no-time` to record the kernel cuBLAS picks;
+     ... --no-time` to record the kernel cuBLAS picks (a legacy gemmEx dispatch may log nothing: then `nsys profile
+     --stats=true` on the test, if the image has nsys; the bit comparison decides either way, the name is for the
+     record);
    - `mirage_deepseek_v41_mhc_split_twin_test` (PDL on, then `MIRAGE_V41_PDL=0`), then `--time`: bit-identical;
    - `mirage_deepseek_v41_decode_twins_test` (unchanged n = 1 twin): green;
    - `MIRAGE_V41_MHC_SPLIT_TWIN=1 mirage_deepseek_v41_prefill_attention_test --components`: the span mHC through
      the twin vs the decode reference (cubin), bit for bit;
    - `mirage_deepseek_v41_dspark_attention_test` with both switches on: green as with them off;
-   - `$R gates` (the standard kernel gates).
+   - the standard kernel gates, from **this** `$OUT`: `$R gates` / `gpu_gate.sh` hard-code the old tree
+     (`/home/null/tp4-agents/main/out/native`) and would pass on binaries without the candidate. Run its six lines
+     (`mxfp4_colsplit4 --decode`, `--prefill`, `fp8_gemv --cubins=resident-aot/cubins`, `long_context
+     --only=partial8`, `gemvx_storage_twins --only-tp4` (links the changed plugin), `tp_group_target`) with
+     gpu_gate.sh's invocation and `OUT` = the bootstrap `out/native` (`-w $OUT`, plus the checkpoint mount
+     `/home/null/models/DeepSeek-V4.1-Flash-1017:ro`).
    Any mismatch: restore `source-pre-mhc.tar`, start the unchanged release (nothing deployed), stop.
 4. **Deploy the candidate serve, switches off** (`SERVE_PATH=$OUT/.../mirage_deepseek_v41_serve $R release`, ~3 min).
 5. **Replay: drafts identical** (two restarts, ~15 min): `EXTRA_RANK_ENV` +=
@@ -61,16 +74,22 @@ tree's `image` receipt), `R=runtime/experiments/deepseek_v41/tp4/autoresearch/re
    switches on. Per rank and trace: `dspark_replay.py check mhc-off/X.native-rankR.bin mhc-on/X.native-rankR.bin`
    must print `"identical": true` (draft tokens and confidence equal; the files' step_ms differ by design), the
    JSONs' acceptance equal, and the drafter footprint line within its reserve (the SN scratch adds 0.6 MB).
-   Then drop the two REPLAY entries.
-6. **Release gate, switches on**: `ops/gate.sh gate-mhc-20261105` (harness, joint identity, 16K / 50K, 30 s pause,
-   44 replays, health; ~30 min).
+   Conf sequence: restart 1 = REPLAY + `_OUT=.../mhc-off`, switches off; restart 2 = REPLAY + `_OUT=.../mhc-on` +
+   both switches; then remove both REPLAY entries **before** the next restart (the replay re-runs on every start
+   and overwrites its files).
+6. **Release gate, switches on** (REPLAY entries removed): `ops/gate.sh gate-mhc-20261105` (harness, joint
+   identity, 16K / 50K, 30 s pause, 44 replays, health; ~30 min).
 7. **Same-binary A/B** (`autoresearch/arm.sh`, ~50 min, nobody else on the service): A (both off), S
    (`MIRAGE_V41_DSPARK_MHC_SN=1`), SP (both on), A' (both off); harness clean runs + the seeded sampled probe,
    outputs identical in every arm.
-8. **Decide** (per switch): keep SN if S beats A/A' by >= 1 % with every guard PASS; keep the split twin only
-   if SP is not below S (it is exact, so a neutral result costs nothing, but a slower one is reverted). Keep: add
-   the kept switches to `ops/cluster.ours.json`, re-render `production.conf`, `$R snapshot rel-mhc-20261105`,
-   release record + tag. Discard: unset the switches (same binary) or restore.
+8. **Decide** (per switch, the loop's rule): keep SN if S beats A/A' by >= 1 % with every guard PASS; enable the
+   split twin only if SP beats S by >= 1 % as well, else its code stays with the switch off and the measurement
+   is recorded (as R2's router PDL). Keep: add the kept switches to `ops/cluster.ours.json`, re-render
+   `production.conf`, `$R snapshot rel-mhc-20261105`, release record + tag. Discard: unset the switches (same
+   binary) or restore.
+
+Timing allowance: the first unit start after a stop can fail once with `cursor backend EOF during readiness`
+(seen 10-30 and 11-04); `Restart=on-failure` retries 60 s later, so allow ~4 min per restart.
 
 ## Rollback
 
