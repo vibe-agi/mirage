@@ -62,6 +62,7 @@ reports/**/sanitized/
 # autoresearch runtime outputs (survive git reset during the loop)
 autoresearch/results.tsv
 autoresearch/knowledge.md
+autoresearch/sampled.jsonl
 run.log
 
 # local scratch (agent notes, experiment logs); never committed

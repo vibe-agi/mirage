@@ -210,3 +210,10 @@ build machine in windows, gates, and decides. Results and decisions are appended
 Open findings: 2-Spark socket decode 5.64 (w6) → ~5.2 (w8) unexplained; stale /dev/shm segments from S2; WO-A needs a
 register-lean design to beat its 2.5× floor; the ratio-2 compressor tile 2 is ×1.88 on its own (worth folding into a
 later prefill kernel change).
+
+## Follow-up round (2026-11-04)
+
+Autoresearch decode round on the free cluster: 9 experiments, one kept (R1, the PDL-aware RDMA decode gather,
++1.9 % harness, release gate PASS); host tuning, policy temperature, router PDL, gather-spin L2 prefetch, draft-step
+CUDA graphs and the compressor geometry measured and discarded. Record, data and next levers:
+`docs/reports/2026-11-04-tp4-release.md`.

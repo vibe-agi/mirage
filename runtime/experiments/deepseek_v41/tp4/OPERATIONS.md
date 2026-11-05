@@ -92,11 +92,16 @@ TP4 groups in pipeline stages); the layouts are in CLUSTER.md "Topology", the pl
 
 ## Production operations (since 2026-10-27)
 
-What runs: the serve built from this tree on spark-bc70 (`/home/null/tp4-agents/main`, synced and
-built by `autoresearch/redeploy.sh build`), copied to `/home/null/mirage-tp4/tp4-20261022-v1` on every
-host, with the stages in `ops/production.conf` and its opt-in switches (`EXTRA_RANK_ENV`: DSpark with
-the H8 drafter, joint verify of two banks, RDMA one-hop gather, go-word, multi-token cursor,
-colsplit4 shared split). The release record is `docs/reports/2026-10-27-tp4-release.md`.
+What runs: the serve copied to `/home/null/mirage-tp4/tp4-20261022-v1` on every host, with the stages in
+`ops/production.conf` and its opt-in switches (`EXTRA_RANK_ENV`: DSpark with the H8 drafter, joint verify of two
+banks, RDMA one-hop gather with PDL launches (`MIRAGE_V41_RDMA_PDL=1`, since 2026-11-04), go-word, multi-token
+cursor, colsplit4 shared split). Since KV6 (2026-11-01) the serve and the frontend are built on spark-bc70 in the
+bootstrap tree `/home/null/mirage-q/work/build/mirage` (`build.sh <targets>`, incremental, under a minute;
+released with `SERVE_PATH=<its out/native/.../mirage_deepseek_v41_serve> redeploy.sh release`); its `src` is the
+release commit's tree plus nothing else: snapshot it (`source-pre-*.tar`) before applying an experiment patch and
+reverse the patch after a discard. `/home/null/tp4-agents/main` (`redeploy.sh build`) is behind and not the
+production builder. The release record is `docs/reports/2026-11-04-tp4-release.md` (before:
+`docs/reports/2026-10-27-tp4-release.md`).
 
 | File | Use |
 | --- | --- |
@@ -106,6 +111,8 @@ colsplit4 shared split). The release record is `docs/reports/2026-10-27-tp4-rele
 | `ops/gate.sh LABEL` | the release gate (harness, joint identity, long context, stream pause, 44 replays, health) |
 | `ops/hold_gpu_locks.sh SECONDS\|release` | keep agents/benches off the GPUs during a window |
 | `ops/traces.sh on\|off\|collect LABEL` | per-rank span/collective/speculation trace lines |
+| `autoresearch/arm.sh LABEL "ENV=V"` | one same-binary A/B arm: restart with extra rank env, warm-up, 3 clean harness + 2 clean sampled runs |
+| `autoresearch/clean_runs.py`, `sampled_runs.py` | harness / seeded sampled-probe runs that no outside request overlapped (another client's request halves a run's rate) |
 | `gates/` | the probes `gate.sh` syncs to rank 0's `GATES_DIR` (replay references stay on the host); their endpoint comes from `MIRAGE_TP4_RELEASE` / `MIRAGE_TP4_SERVER_ADDR`, which `gate.sh` and `harness.py` set from the conf |
 
 ```sh
@@ -133,6 +140,14 @@ Known gaps:
   not applied; it needs a stage re-derive window (`h8r_*.sh` on that branch). Until then the H8 drafter
   is 165,675,008 B over the stages' M12 reserve (the ranks log `within_reserve=0`), so Rule H's
   accounting is short by that much; the measured MemAvailable minimum is in the release record.
+- spark-bc70's `mirage-host-tuning` unit waits behind a hung `plymouth-quit-wait` job since the 2026-10-30
+  boot (getty too): cpuidle 2-3 were applied by hand (2026-11-05) and are lost at the next reboot until that
+  job is cleared. spark-2a59 / 33bb lock GPU clocks at 2418 MHz, bc70 / c4e4 do not (no speed effect, H2).
+- The first unit start after a stop can fail with `cursor backend EOF during readiness`; `Restart=on-failure`
+  brings it up 60 s later (~2 min to ready instead of ~1).
+- R1's lazy event bracket relies on the device being idle around every captured or replayed gather (the drafter
+  bridge's fence, completed sampler draws and Runtime steps): see the 2026-11-04 release record before overlapping
+  a captured step with eager target work.
 - `redeploy.sh snapshot` / `restore` read the stage files from the conf's `STAGES` (since the cluster file;
   before, a hard-coded path). A snapshot conf taken before the cluster file lacks the cluster keys (`SSH_USER`,
   NCCL lines, ops paths): `restore` adds them from the current conf (`redeploy.sh complete-conf FILE`).
