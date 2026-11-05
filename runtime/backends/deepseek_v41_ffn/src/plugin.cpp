@@ -1418,8 +1418,8 @@ struct ResidentInstance final {
   // leaves it zeroed), when the decode twins are on.
   CUdeviceptr mhc_scratch{};
   // The n = 5 mHC twin's partials and its three counters (MIRAGE_V41_MHC_SN_SCRATCH_BYTES,
-  // zeroed; each launch leaves the counters zeroed), when MIRAGE_V41_DSPARK_MHC_SN=1.
-  // Its own buffer: mhc_scratch is 2,048 bytes.
+  // zeroed; each launch leaves the counters zeroed), when MIRAGE_V41_DSPARK_MHC_SN=1 and the
+  // Plan has DSpark nodes (the drafter's). Its own buffer: mhc_scratch is 2,048 bytes.
   CUdeviceptr mhc_sn_scratch{};
   // V2 coupled drafts (plugin_dspark_nodes_v41.inc DsparkCoupledLayout): allocated by
   // create for an instance with markov.i nodes when MIRAGE_V41_DSPARK_COUPLED=1; 0
@@ -1721,7 +1721,8 @@ void* create_resident(const void* opaque,
          cuMemsetD8(instance->mhc_scratch, 0, mhc_scratch_bytes) != CUDA_SUCCESS)) {
       return reject(reason, "DeepSeek mHC twin scratch allocation failed"), nullptr;
     }
-    if (instance->dspark_mhc_sn &&
+    // Only the drafter's Plan runs the 5-row mHC (dspark attention, ffn_prepare at capacity 5).
+    if (instance->dspark_mhc_sn && need_dspark &&
         (cuMemAlloc(&instance->mhc_sn_scratch, MIRAGE_V41_MHC_SN_SCRATCH_BYTES) != CUDA_SUCCESS ||
          cuMemsetD8(instance->mhc_sn_scratch, 0, MIRAGE_V41_MHC_SN_SCRATCH_BYTES) != CUDA_SUCCESS)) {
       return reject(reason, "DeepSeek mHC n = 5 twin scratch allocation failed"), nullptr;

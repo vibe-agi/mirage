@@ -409,6 +409,13 @@ int main(int argc, char** argv) {
     check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
     cublasHandle_t blas{};
     check(cublasCreate(&blas), "cublasCreate");
+    // The order was derived from cuBLAS 13.0.2.14 (the serve's libcublasLt.so.13.0.2.14, sha256
+    // 62bb7cc5..); another build may pick another kernel, which the comparison below would show.
+    int major = 0, minor = 0, patch = 0;
+    check(cublasGetProperty(MAJOR_VERSION, &major), "cuBLAS version");
+    check(cublasGetProperty(MINOR_VERSION, &minor), "cuBLAS version");
+    check(cublasGetProperty(PATCH_LEVEL, &patch), "cuBLAS version");
+    std::printf("cuBLAS %d.%d.%d (derived against 13.0.2)\n", major, minor, patch);
     check(cublasSetMathMode(blas, CUBLAS_PEDANTIC_MATH), "math mode");
     check(cublasSetAtomicsMode(blas, CUBLAS_ATOMICS_NOT_ALLOWED), "atomics");
     void* workspace{};
