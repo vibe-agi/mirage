@@ -365,6 +365,9 @@ set(v41_long_context_sources
   cuda/sparse_attention_v41.cu cuda/decode_layer_v41.cu)
 add_library(mirage_deepseek_v41_ffn_plugin STATIC src/plugin.cpp
   cuda/fp8_gemv_m1.cu cuda/decode_twins_v41.cu cuda/decode_gemvx_v41.cu cuda/tp_world_v41.cu
+  # The Sinkhorn split's PDL twin (MIRAGE_V41_MHC_SPLIT_TWIN=1), also called by the verify
+  # span's mhc_split (prefill_v41.cmake's library links this one).
+  cuda/mhc_split_v41.cu
   cuda/main_hidden_v41.cu cuda/dspark_v41.cu
   # The verify span's few-row FP8 GEMMs (prefill_v41.cmake's library links this
   # one): also the DSpark drafter's 5-row attention GEMMs (M11).
@@ -505,6 +508,23 @@ add_test(NAME mirage_deepseek_v41_decode_twins_test
   COMMAND mirage_deepseek_v41_decode_twins_test)
 set_tests_properties(mirage_deepseek_v41_decode_twins_test PROPERTIES
   LABELS "cuda;sm121" TIMEOUT 600)
+
+# The Sinkhorn split's PDL twin (cuda/mhc_split_v41.cu) vs the admitted mhc cubin: pre / post /
+# comb byte for byte at 1..4,096 rows, between PDL neighbours; --time the chain speeds. The
+# SASS-level equality of the two is checked by aot/sass_equiv.py (see its header).
+add_executable(mirage_deepseek_v41_mhc_split_twin_test tests/v41_mhc_split_twin_test.cu)
+add_dependencies(mirage_deepseek_v41_mhc_split_twin_test mirage_deepseek_v41_ffn_plugin)
+target_compile_features(mirage_deepseek_v41_mhc_split_twin_test PRIVATE cxx_std_20)
+target_include_directories(mirage_deepseek_v41_mhc_split_twin_test PRIVATE
+  "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/cuda")
+target_link_libraries(mirage_deepseek_v41_mhc_split_twin_test PRIVATE
+  mirage_deepseek_v41_ffn_plugin CUDA::cudart CUDA::cuda_driver)
+target_compile_options(mirage_deepseek_v41_mhc_split_twin_test PRIVATE
+  "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")
+add_test(NAME mirage_deepseek_v41_mhc_split_twin_test
+  COMMAND mirage_deepseek_v41_mhc_split_twin_test)
+set_tests_properties(mirage_deepseek_v41_mhc_split_twin_test PROPERTIES
+  LABELS "cuda;sm121" TIMEOUT 300)
 
 # Storage twins (cuda/decode_gemvx_v41.cu: BF16-stored LM head, FP8-stored wo_a) vs the cuBLAS
 # gemvx calls they replace (FP32 LM head GEMM, batch-4 BF16 wo_a GEMM) with the Plugin's handle

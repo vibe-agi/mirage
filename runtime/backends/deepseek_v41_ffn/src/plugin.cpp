@@ -8,6 +8,7 @@
 #include "mirage/backends/deepseek_v41_ffn/sparse_attention_v41.h"
 #include "mirage/backends/deepseek_v41_ffn/tp_world_v41.h"
 #include "mirage/backends/deepseek_v41_ffn/main_hidden_v41.h"
+#include "mirage/backends/deepseek_v41_ffn/mhc_split_v41.h"
 #include "mirage/backends/deepseek_v4_ffn/sampler.hpp"  // V2 coupled drafts: the M7b TP exchange
 
 #include "deepseek_v41_ffn_fp4_gemv.hpp"
@@ -2136,6 +2137,21 @@ bool launch_dspark_mhc_dot_rows(const ResidentInstance& instance, CUdeviceptr fu
   return true;
 }
 
+// The Sinkhorn split over `rows` rows: the admitted cubin, or its PDL twin
+// (MIRAGE_V41_MHC_SPLIT_TWIN=1; cuda/mhc_split_v41.cu: the same instructions, same bits).
+bool launch_mhc_split(const ResidentInstance& instance, CUdeviceptr comb, CUdeviceptr base,
+                      CUdeviceptr scale, CUdeviceptr mixes, CUdeviceptr post, CUdeviceptr pre,
+                      int rows, CUstream stream) noexcept {
+  if (mirage_v41_mhc_split_twin_enabled())
+    return mirage_v41_mhc_split(reinterpret_cast<float*>(comb), reinterpret_cast<const float*>(base),
+                                reinterpret_cast<const float*>(scale), reinterpret_cast<const float*>(mixes),
+                                reinterpret_cast<float*>(post), reinterpret_cast<float*>(pre), rows,
+                                reinterpret_cast<cudaStream_t>(stream)) == cudaSuccess;
+  std::array<void*, 7> split_arguments{&comb, &base, &scale, &mixes, &post, &pre, &rows};
+  return launch_kernel(instance.mhc, static_cast<unsigned>(rows), 1, 1, 64, 1, 1, 96, stream,
+                       split_arguments.data(), nullptr) == CUDA_SUCCESS;
+}
+
 bool launch_mhc(ResidentInstance& instance, CUdeviceptr hidden,
                 CUdeviceptr function_weight, CUdeviceptr scale,
                 CUdeviceptr base, CUdeviceptr flat, CUdeviceptr mixes,
@@ -2196,10 +2212,7 @@ bool launch_mhc(ResidentInstance& instance, CUdeviceptr hidden,
           CUDA_SUCCESS) {
     return false;
   }
-  std::array<void*, 7> split_arguments{&comb, &base, &scale, &mixes,
-                                       &post, &pre, &tokens};
-  return launch_kernel(instance.mhc, tokens, 1, 1, 64, 1, 1, 96, stream,
-                        split_arguments.data(), nullptr) == CUDA_SUCCESS;
+  return launch_mhc_split(instance, comb, base, scale, mixes, post, pre, tokens, stream);
 }
 
 bool launch_hc_pre(CUfunction function, CUdeviceptr hidden, CUdeviceptr pre,
