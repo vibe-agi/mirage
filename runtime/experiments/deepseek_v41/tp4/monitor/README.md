@@ -14,13 +14,16 @@ Hosts, ring peers, the unit and the container names all come from the cluster fi
 
 ## What it records
 
-- **Service** (from the frontend's request log lines — lengths, timings, class and outcome only; request ids,
-  connection hashes and text are dropped while parsing): per-request decode speed, time to first token, queue
-  time, cache hit rate, prefill seconds and positions, generated tokens, failures; speculative tokens per verify
-  step. From `/healthz`: health, active / queued requests, cache bank occupancy, throughput, rank-0 MemAvailable.
+- **Service** (from the frontend's request log lines — lengths, timings, class, outcome and the served model name
+  only; request ids, connection hashes and text are dropped while parsing): per-request decode speed, time to first
+  token, queue time, cache hit rate, prefill seconds and positions, generated tokens, failures; speculative tokens
+  per verify step; token consumption by model (input, cached, output) for the last 24 hours, 7 days and the
+  current month. Requests stored before the model column existed get it once from the journal at start. From `/healthz`: health, active / queued requests, cache bank occupancy, throughput, rank-0 MemAvailable.
   The first start reads the last 14 days of the journal.
 - **Machines**: everything `probe.py` reports, plus rates computed from counters (RDMA Gb/s per port, CPU
-  utilization, disk MB/s, Wi-Fi Mb/s).
+  utilization, disk MB/s, Wi-Fi Mb/s). The dashboard's fixed 24-hour temperature section plots the CPU (the hottest
+  of the four core-cluster zones: ACPI TS0E, TS0P, TS1E, TS1P = thermal zones 1-4; zone 0 is TSOC, 5 TGPU, 6 TUNC)
+  and the GPU (nvidia-smi) per machine.
 - **Alerts**: service unreachable or unhealthy; a host with no samples; ring port not ACTIVE or a peer not
   answering ping (carrier up with ARP failing shows up here); Wi-Fi down; a rank container not running; a
   `mirage-*` user unit restarting or failed; MemAvailable under the 16 GiB floor (warning under 16.25 GiB); GPU,
@@ -58,4 +61,7 @@ and removes the unit (the database stays).
 
 `/api/latest` (current state + alerts), `/api/series?names=PATTERN,...&from=&to=` (`*` matches one path segment,
 e.g. `*/gpu/temp_c`; `/api/names` lists all series), `/api/requests?from=&to=&step=` (buckets + summary),
-`/api/requests/recent?limit=N`. Times are UTC epoch seconds; the page shows them in the browser's time zone.
+`/api/requests/recent?limit=N`, `/api/tokens?since=TS,TS,..&who=user|all` (requests and prompt / cached / generated
+token sums by model, one window per start; `user` = sampled client requests, harness and gate runs are greedy).
+Times are UTC epoch seconds; the page shows them in the browser's time zone. `collector.py --no-collect` serves an
+existing database without probing, following the journal or polling (for reviewing a copy).
