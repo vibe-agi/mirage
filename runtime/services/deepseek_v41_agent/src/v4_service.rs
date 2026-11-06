@@ -151,6 +151,10 @@ pub struct ServiceConfig {
     pub preprocess_max_bytes: usize,
     /// Maximum concurrent parse/render/tokenize stages.
     pub preprocess_concurrency: usize,
+    /// A request body that delivers no bytes for this long (ms) fails with 408. The body is read
+    /// while the request holds a heavy preprocessing permit (one by default), so an upload that
+    /// stalls without closing its connection would otherwise block every later request.
+    pub body_idle_timeout_ms: usize,
     /// Debugging aid: write every rendered prompt (with the V4.1 official
     /// message list) to this directory as `<n>-prompt.json`. Contains prompts.
     pub dump_prompts: Option<std::path::PathBuf>,
@@ -195,6 +199,7 @@ impl ServiceConfig {
             mem_floor: None,
             preprocess_max_bytes: 67_108_864,
             preprocess_concurrency: 1,
+            body_idle_timeout_ms: 30_000,
             dump_prompts: None,
             log_capture: None,
         }
@@ -241,6 +246,7 @@ impl ServiceConfig {
         for (name, target) in [
             ("MIRAGE_PREPROCESS_MAX_BYTES", &mut config.preprocess_max_bytes),
             ("MIRAGE_PREPROCESS_CONCURRENCY", &mut config.preprocess_concurrency),
+            ("MIRAGE_BODY_IDLE_TIMEOUT_MS", &mut config.body_idle_timeout_ms),
         ] {
             if let Some(value) = env_parse::<usize>(name)? {
                 if value == 0 { return Err(format!("{name} must be greater than zero")); }
@@ -771,7 +777,8 @@ impl V4Service {
 
     /// Reserve before polling a body. All large temporaries and all permits
     /// move into the blocking closure, so dropping its JoinHandle cannot
-    /// release capacity while the tokenizer is still running.
+    /// release capacity while the tokenizer is still running. A body that
+    /// stalls (no bytes for body_idle_timeout_ms) fails with 408 and frees them.
     async fn preprocess(
         &self,
         protocol: Protocol,
@@ -794,7 +801,18 @@ impl V4Service {
         let heavy = lease.acquire_heavy().await.map_err(|error| self.submit_error(&meta, error))?;
         let mut stream = body.into_data_stream();
         let mut bytes = Vec::new();
-        while let Some(chunk) = stream.next().await {
+        let idle = Duration::from_millis(self.inner.config.body_idle_timeout_ms as u64);
+        loop {
+            let chunk = match tokio::time::timeout(idle, stream.next()).await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
+                Err(_) => {
+                    if self.inner.config.log_requests {
+                        eprintln!("[mirage] request body stalled: no bytes for {} ms after {} bytes; request dropped", idle.as_millis(), bytes.len());
+                    }
+                    return Err((StatusCode::REQUEST_TIMEOUT, "request body stalled: no data within the idle timeout").into_response());
+                }
+            };
             let chunk = chunk.map_err(|error| error_response(protocol, ErrorKind::InvalidRequest, &error.to_string()))?;
             if chunk.len() > (64 * 1024 * 1024usize).saturating_sub(bytes.len()) {
                 return Err((StatusCode::PAYLOAD_TOO_LARGE, "Failed to buffer the request body: length limit exceeded").into_response());
