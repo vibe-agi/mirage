@@ -10,19 +10,19 @@
 :root {
   --bg: #f6f7f9; --panel: #ffffff; --ink: #1b1f24; --muted: #5f6b7a; --line: #e2e6eb; --grid: #eef1f4;
   --ok: #1a7f37; --warn: #b26b00; --crit: #c62828; --accent: #2f6fde; --chip: #eef2f7;
-  --s0: #2f6fde; --s1: #d9480f; --s2: #2b8a3e; --s3: #9c36b5; --s4: #0b7285; --s5: #e8590c; --s6: #5c940d; --s7: #c2255c;
+  --s0: #2f6fde; --s1: #d9480f; --s2: #138a62; --s3: #9c36b5; --s4: #0b7285; --s5: #e8590c; --s6: #5c940d; --s7: #c2255c;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     --bg: #0f1216; --panel: #171b21; --ink: #e6e9ee; --muted: #94a0ae; --line: #262c35; --grid: #20262e;
     --ok: #3fb950; --warn: #e3a008; --crit: #f85149; --accent: #6ea8ff; --chip: #212833;
-    --s0: #6ea8ff; --s1: #ff8a4c; --s2: #56d364; --s3: #d2a8ff; --s4: #39c5cf; --s5: #ffa657; --s6: #a5d6a7; --s7: #ff7b9c;
+    --s0: #3987e5; --s1: #d95926; --s2: #199e70; --s3: #9085e9; --s4: #39c5cf; --s5: #ffa657; --s6: #a5d6a7; --s7: #ff7b9c;
   }
 }
 :root[data-theme="dark"] {
   --bg: #0f1216; --panel: #171b21; --ink: #e6e9ee; --muted: #94a0ae; --line: #262c35; --grid: #20262e;
   --ok: #3fb950; --warn: #e3a008; --crit: #f85149; --accent: #6ea8ff; --chip: #212833;
-  --s0: #6ea8ff; --s1: #ff8a4c; --s2: #56d364; --s3: #d2a8ff; --s4: #39c5cf; --s5: #ffa657; --s6: #a5d6a7; --s7: #ff7b9c;
+  --s0: #3987e5; --s1: #d95926; --s2: #199e70; --s3: #9085e9; --s4: #39c5cf; --s5: #ffa657; --s6: #a5d6a7; --s7: #ff7b9c;
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
@@ -97,8 +97,15 @@ footer { color: var(--muted); font-size: 12px; padding: 20px 16px 30px; text-ali
   <h2 style="margin-top:16px">Service trends <span class="sub" id="svcnote"></span></h2>
   <div class="charts" id="svccharts"></div>
 
+  <h2>Token consumption <span class="sub" id="toknote"></span></h2>
+  <div style="display:flex;gap:8px;align-items:center;margin:-2px 0 10px"><div class="seg" id="tokwho"></div></div>
+  <div class="kpis" id="tokkpis"></div>
+  <div class="tablewrap" style="margin-top:10px"><table id="tokens"></table></div>
+
   <h2>Machines</h2>
   <div class="hosts" id="hosts"></div>
+  <h2 style="margin-top:16px">Temperatures · last 24 hours</h2>
+  <div class="charts" id="tempcharts"></div>
   <h2 style="margin-top:16px">Machine trends</h2>
   <div class="charts" id="hostcharts"></div>
 
@@ -106,6 +113,9 @@ footer { color: var(--muted); font-size: 12px; padding: 20px 16px 30px; text-ali
   <div class="tablewrap"><table id="recent"></table></div>
 </main>
 <footer>Times in your browser's time zone. Request numbers come from the frontend's log lines (lengths and timings only).
+  Tokens: input = prompt tokens including the part served from the cache; output = generated tokens; total = input + output;
+  "This month" starts on the 1st in your time zone. CPU temperature = the hottest of the four CPU core-cluster sensors (ACPI TS0E, TS0P, TS1E, TS1P);
+  GPU temperature = nvidia-smi.
   Charts: raw 10 s samples up to 8 h, 1-minute averages up to 8 days, 15-minute averages beyond (shaded band = min–max).</footer>
 
 <script>
@@ -121,7 +131,7 @@ const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).
 const color = i => css("--s" + (i % 8));
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
 const fmt = (v, d = 1) => v == null || isNaN(v) ? "–" : (+v).toFixed(d);
-const fmtK = v => v == null ? "–" : v >= 1e6 ? (v / 1e6).toFixed(2) + "M" : v >= 1e3 ? (v / 1e3).toFixed(1) + "K" : String(Math.round(v));
+const fmtK = v => v == null ? "–" : v >= 1e9 ? (v / 1e9).toFixed(2) + "B" : v >= 1e6 ? (v / 1e6).toFixed(2) + "M" : v >= 1e3 ? (v / 1e3).toFixed(1) + "K" : String(Math.round(v));
 const ago = s => s < 90 ? Math.round(s) + "s" : s < 5400 ? Math.round(s / 60) + "m" : s < 172800 ? Math.round(s / 3600) + "h" : Math.round(s / 86400) + "d";
 const short = h => h.replace(/^spark-/, "");
 
@@ -248,6 +258,9 @@ function drawChart(id, parent, title, sub, defs, opts = {}) {
     charts.set(id, box);
   }
   const plotEl = box.el.querySelector(".plot");
+  box.el.querySelector(".t .sub").textContent = sub || "";
+  box.xr = opts.xRange || null;  // a fixed window (e.g. the 24-hour temperature charts); else the range selector's
+  const xr = () => box.xr || [xFrom, xTo];
   const width = Math.max(260, plotEl.clientWidth || box.el.clientWidth - 20);
   defs = defs.filter(d => d.t && d.t.length);
   if (!defs.length) { if (box.plot) { box.plot.destroy(); box.plot = null; } plotEl.innerHTML = `<div class="sub" style="padding:40px 8px">no data in this range</div>`; box.key = ""; return; }
@@ -263,13 +276,15 @@ function drawChart(id, parent, title, sub, defs, opts = {}) {
   })));
   const key = title + "|" + defs.map(d => d.label).join(",");
   const height = opts.height || 220;
-  if (box.plot && box.key === key) { box.plot.setData(data, false); box.plot.setScale("x", {min: xFrom, max: xTo}); box.plot.setSize({width, height}); return; }
+  if (box.plot && box.key === key) { box.plot.setData(data, false); box.plot.setScale("x", {min: xr()[0], max: xr()[1]}); box.plot.setSize({width, height}); return; }
   if (box.plot) box.plot.destroy();
   plotEl.innerHTML = "";
   box.key = key;
-  box.plot = new uPlot({width, height, series, axes: axisOpts(opts.unit), legend: {live: true},
-    scales: {x: {time: true, range: () => [xFrom, xTo]}, y: opts.log ? {distr: 3} : opts.yRange ? {range: opts.yRange} : {}},
-    cursor: {drag: {x: true, y: false}}}, data, plotEl);
+  const o = {width, height, series, axes: axisOpts(opts.unit), legend: {live: true},
+    scales: {x: {time: true, range: () => xr()}, y: opts.log ? {distr: 3} : opts.yRange ? {range: opts.yRange} : {}},
+    cursor: {drag: {x: true, y: false}}};
+  if (opts.endLabels) { o.padding = [12, 64, 0, 0]; o.plugins = [endLabels(defs.map(d => d.color))]; }
+  box.plot = new uPlot(o, data, plotEl);
 }
 
 const S = (res, name) => res.series[name] || null;
@@ -290,6 +305,106 @@ function sumPerHost(res, pattern) {
     const t = [...acc.keys()].sort((a, b) => a - b);
     return {label: short(h), t, v: t.map(x => acc.get(x)), color: color(i)};
   });
+}
+
+// The maximum of several series per host (e.g. the four CPU core-cluster zones) on their common timestamps.
+function maxPerHost(res, pattern) {
+  return hostOrder.map((h, i) => {
+    const rx = new RegExp("^" + h.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "/" + pattern + "$");
+    const acc = new Map();
+    for (const [n, s] of Object.entries(res.series)) if (rx.test(n)) s.t.forEach((t, k) => { const v = s.v[k]; if (v != null) acc.set(t, Math.max(acc.get(t) ?? -Infinity, v)); });
+    const t = [...acc.keys()].sort((a, b) => a - b);
+    return {label: short(h), t, v: t.map(x => acc.get(x)), color: color(i)};
+  });
+}
+
+// Direct labels at each line's newest point (identity without relying on color): a short colored key tick and the
+// series name in ink, nudged apart so they never overlap; drawn in the plot's right padding.
+function endLabels(colors) {
+  return {hooks: {draw: u => {
+    const ctx = u.ctx, dpr = devicePixelRatio || 1, items = [];
+    u.series.forEach((s, i) => {
+      if (i === 0 || !s.show || !colors[i - 1]) return;
+      const ys = u.data[i]; let k = ys.length - 1;
+      while (k >= 0 && ys[k] == null) k--;
+      if (k >= 0) items.push({label: s.label, color: colors[i - 1], y: u.valToPos(ys[k], "y", true)});
+    });
+    items.sort((a, b) => a.y - b.y);
+    const gap = 14 * dpr;
+    for (let i = 1; i < items.length; i++) if (items[i].y - items[i - 1].y < gap) items[i].y = items[i - 1].y + gap;
+    const x0 = u.bbox.left + u.bbox.width + 6 * dpr;
+    ctx.save();
+    ctx.font = `${11 * dpr}px system-ui, -apple-system, "Segoe UI", sans-serif`;
+    ctx.textBaseline = "middle";
+    for (const it of items) {
+      ctx.fillStyle = it.color; ctx.fillRect(x0, it.y - dpr, 8 * dpr, 2 * dpr);
+      ctx.fillStyle = css("--ink"); ctx.fillText(it.label, x0 + 11 * dpr, it.y);
+    }
+    ctx.restore();
+  }}};
+}
+
+function peakNote(defs, unit, d) {
+  let best = null;
+  for (const x of defs) x.v.forEach(v => { if (v != null && (!best || v > best.v)) best = {v, h: x.label}; });
+  return unit + (best ? ` · 24 h peak ${fmt(best.v, d)} ${unit} (${best.h})` : "");
+}
+
+// Fixed 24 h, independent of the range selector; 1-minute averages, not downsampled (1,440 points), so the four
+// zone series share their timestamps.
+async function refreshTemps() {
+  if (!hostOrder.length) return;
+  const now = Math.floor(Date.now() / 1000), from = now - 86400;
+  const res = await j(`/api/series?names=${encodeURIComponent("*/temp/zone1,*/temp/zone2,*/temp/zone3,*/temp/zone4,*/gpu/temp_c")}&from=${from}&to=${now}&points=1500`);
+  const tc = $("#tempcharts"), xRange = [from, now];
+  const cpu = maxPerHost(res, "temp/zone[1-4]"), gpu = perHost(res, "gpu/temp_c");
+  drawChart("t24c", tc, "CPU temperature", peakNote(cpu, "°C", 1) + " · hottest core cluster", cpu, {unit: "°C", decimals: 1, xRange, endLabels: true});
+  drawChart("t24g", tc, "GPU temperature", peakNote(gpu, "°C", 0), gpu, {unit: "°C", decimals: 0, xRange, endLabels: true});
+}
+
+// ------------------------------------------------------------------ token consumption
+
+const WHO = [["user", "Clients"], ["all", "All requests"]];
+let tokWho = "user";
+try { const w = localStorage.getItem("mirage-tokwho"); if (WHO.some(x => x[0] === w)) tokWho = w; } catch (e) {}
+const exact = v => v == null ? "" : Math.round(v).toLocaleString();
+
+function buildTokWho() {
+  const el = $("#tokwho");
+  el.innerHTML = WHO.map(([k, l]) => `<button data-w="${k}" class="${k === tokWho ? "on" : ""}">${l}</button>`).join("");
+  el.onclick = e => {
+    const w = e.target.dataset.w; if (!w) return;
+    tokWho = w; try { localStorage.setItem("mirage-tokwho", w); } catch (x) {}
+    el.querySelectorAll("button").forEach(b => b.classList.toggle("on", b.dataset.w === w));
+    refreshTokens().catch(console.error);
+  };
+}
+
+async function refreshTokens() {
+  const now = Math.floor(Date.now() / 1000), d = new Date();
+  const month = Math.floor(new Date(d.getFullYear(), d.getMonth(), 1).getTime() / 1000);
+  const windows = [["Last 24 hours", now - 86400], ["Last 7 days", now - 7 * 86400],
+                   [`This month (since ${new Date(month * 1000).toLocaleDateString([], {month: "short", day: "numeric"})})`, month]];
+  const r = await j(`/api/tokens?since=${windows.map(w => w[1]).join(",")}&to=${now}&who=${tokWho}`);
+  const sum = rows => rows.reduce((a, x) => ({requests: a.requests + x.requests, prompt: a.prompt + x.prompt, cached: a.cached + x.cached,
+                                              generated: a.generated + x.generated}), {requests: 0, prompt: 0, cached: 0, generated: 0});
+  const totals = r.windows.map(sum);
+  const kpi = (k, t) => `<div class="kpi"><div class="k">Tokens · ${k}</div><div class="v" title="${exact(t.prompt + t.generated)}">${fmtK(t.prompt + t.generated)}</div>
+    <div class="d">${fmtK(t.prompt)} in · ${fmtK(t.generated)} out · ${fmtK(t.requests)} requests</div></div>`;
+  $("#tokkpis").innerHTML = windows.map((w, i) => kpi(w[0], totals[i])).join("");
+  const models = [...new Set(r.windows.flatMap(w => w.map(x => x.model)))].sort((a, b) => (a === "") - (b === "") || a.localeCompare(b));
+  const cell = v => `<td title="${exact(v)}">${fmtK(v)}</td>`;
+  const row = (label, wname, x) => `<tr><td>${label}</td><td>${wname}</td><td>${exact(x.requests)}</td>${cell(x.prompt)}
+    <td>${x.prompt ? fmt(100 * x.cached / x.prompt, 1) + " %" : "–"}</td>${cell(x.generated)}<td title="${exact(x.prompt + x.generated)}"><b>${fmtK(x.prompt + x.generated)}</b></td></tr>`;
+  const zero = {requests: 0, prompt: 0, cached: 0, generated: 0};
+  let body = "";
+  for (const m of models) windows.forEach((w, i) =>
+    body += row(i ? "" : esc(m || "not recorded"), w[0], r.windows[i].find(x => x.model === m) || zero));
+  if (models.length > 1) windows.forEach((w, i) => body += row(i ? "" : "<b>All models</b>", w[0], totals[i]));
+  $("#tokens").innerHTML = "<tr><th>Model</th><th>Window</th><th>Requests</th><th>Input</th><th>Cached</th><th>Output</th><th>Total</th></tr>" +
+    (body || `<tr><td colspan="7" class="sub">no requests</td></tr>`);
+  $("#toknote").textContent = `· ${tokWho === "user" ? "client requests (sampled); harness and gate runs (greedy) excluded" : "all requests, including harness and gate runs"}` +
+    (r.unrecorded ? ` · model not recorded for ${fmtK(r.unrecorded)} older requests` : "");
 }
 
 async function refreshCharts() {
@@ -383,14 +498,16 @@ async function tick() {
 let n = 0;
 async function loop() {
   await tick();
-  if (n % 3 === 0) { try { await refreshCharts(); await recent(); } catch (e) { console.error(e); } }
+  if (n % 3 === 0) { try { await refreshCharts(); await recent(); await refreshTokens(); } catch (e) { console.error(e); } }
+  if (n % 12 === 0) { try { await refreshTemps(); } catch (e) { console.error(e); } }
   n++;
   setTimeout(loop, Math.max(5, latest ? latest.interval : 10) * 1000);
 }
 buildRanges();
+buildTokWho();
 loop();
-let rz; window.addEventListener("resize", () => { clearTimeout(rz); rz = setTimeout(() => refreshCharts().catch(() => {}), 250); });
-matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { charts.forEach(b => { if (b.plot) b.plot.destroy(); b.plot = null; b.key = ""; }); refreshCharts(); });
+let rz; window.addEventListener("resize", () => { clearTimeout(rz); rz = setTimeout(() => { refreshCharts().catch(() => {}); refreshTemps().catch(() => {}); }, 250); });
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { charts.forEach(b => { if (b.plot) b.plot.destroy(); b.plot = null; b.key = ""; }); refreshCharts(); refreshTemps(); });
 </script>
 </body>
 </html>

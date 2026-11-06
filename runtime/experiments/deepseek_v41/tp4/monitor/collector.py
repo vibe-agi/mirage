@@ -10,8 +10,9 @@ name -> unit mirage-NAME.service and containers mirage-NAME-rN). Sources:
   this machine); reconnects with back-off. Nothing is installed on the hosts.
 - the frontend host: `journalctl --user -u UNIT -o json -f`, incrementally from a stored cursor. From each request
   line only numbers and enums are kept (prompt cached kept queued_ms prefill_ms first_token_ms decode_tok_s
-  generated total_ms slot class outcome, user vs. greedy from `sampling`); request ids, connection hashes and any
-  text are never stored. `[v41-speculation]` lines give tokens per verify.
+  generated total_ms slot class outcome, the served model name, user vs. greedy from `sampling`); request ids,
+  connection hashes and any text are never stored. `[v41-speculation]` lines give tokens per verify. Requests
+  stored before the model column existed get their model once from the same journal lines (ModelBackfill).
 - GET http://FRONTEND/healthz every interval (slots without their affinity ids, queue, counters, MemAvailable).
 
 Storage: t0 raw samples (default 2 days), t1 1-minute avg/min/max (45 days), t2 15-minute avg/min/max (2 years),
@@ -101,6 +102,8 @@ def parse_request_line(msg: str):
     out = msg.rstrip().rsplit(" ", 1)[-1]
     r["outcome"] = out if re.fullmatch(r"[a-z_]{1,24}", out) else "other"
     r["user"] = 1 if f.get("sampling", "").startswith("t") else 0
+    model = f.get("model")
+    r["model"] = None if model is None else model if re.fullmatch(r"[A-Za-z0-9._:/@+-]{1,64}", model) else "other"
     return r
 
 
@@ -247,10 +250,12 @@ class Store:
                                               PRIMARY KEY(sid, ts)) WITHOUT ROWID;
                 CREATE TABLE IF NOT EXISTS requests(ts REAL, prompt REAL, cached REAL, kept REAL, queued_ms REAL,
                     prefill_ms REAL, first_token_ms REAL, decode_tok_s REAL, generated REAL, total_ms REAL,
-                    slot REAL, cls TEXT, outcome TEXT, user INTEGER);
+                    slot REAL, cls TEXT, outcome TEXT, user INTEGER, model TEXT);
                 CREATE INDEX IF NOT EXISTS requests_ts ON requests(ts);
                 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
             """)
+            if "model" not in [r[1] for r in self.db.execute("PRAGMA table_info(requests)")]:
+                self.db.execute("ALTER TABLE requests ADD COLUMN model TEXT")  # databases from before 2026-11-06
         self.sids = dict((n, i) for i, n in self.db.execute("SELECT id, name FROM series"))
 
     def meta(self, k, v=None):
@@ -279,7 +284,7 @@ class Store:
     def put_requests(self, rows):
         if not rows:
             return
-        cols = ("ts",) + REQ_FIELDS + ("cls", "outcome", "user")
+        cols = ("ts",) + REQ_FIELDS + ("cls", "outcome", "user", "model")
         with self.lock:
             self.db.execute("BEGIN")
             self.db.executemany("INSERT INTO requests(%s) VALUES(%s)" % (",".join(cols), ",".join("?" * len(cols))),
@@ -376,6 +381,25 @@ class Store:
             rows = self.db.execute("SELECT %s FROM requests WHERE %s%s ORDER BY ts" % (
                 ",".join(cols), where, " AND rowid %% %d = 0" % k if k > 1 else ""), (t_from, t_to)).fetchall()
         return [dict(zip(cols, r)) for r in rows], n
+
+    def token_totals(self, since_list, t_to, user_only):
+        """Per window start: requests and prompt / cached / generated tokens by model name (SQL sums)."""
+        q = ("SELECT coalesce(model, ''), count(*), sum(prompt), sum(cached), sum(generated) FROM requests "
+             "WHERE ts>=? AND ts<=?" + (" AND user=1" if user_only else "") + " GROUP BY 1 ORDER BY 1")
+        with self.lock:
+            return [[{"model": m, "requests": n, "prompt": p or 0, "cached": c or 0, "generated": g or 0}
+                     for m, n, p, c, g in self.db.execute(q, (since, t_to))] for since in since_list]
+
+    def unrecorded_models(self):
+        """(count, oldest ts, newest ts) of requests without a model name (stored before the column existed)."""
+        with self.lock:
+            return self.db.execute("SELECT count(*), min(ts), max(ts) FROM requests WHERE model IS NULL").fetchone()
+
+    def set_models(self, pairs):
+        with self.lock:
+            self.db.execute("BEGIN")
+            self.db.executemany("UPDATE requests SET model=? WHERE ts=? AND model IS NULL", pairs)
+            self.db.execute("COMMIT")
 
     def last_request_ts(self):
         with self.lock:
@@ -644,6 +668,52 @@ class JournalSource(Source):
         self.last_flush = time.time()
 
 
+class ModelBackfill(threading.Thread):
+    """Once per start while any are missing: the model name of requests stored before the column existed, read
+    from the same journal lines and matched by timestamp (the journal reader stores __REALTIME_TIMESTAMP / 1e6, so
+    the same line gives the identical value). Runs at nice 19 on the frontend host, streaming; rows whose lines
+    have left the journal stay without a model (shown as "not recorded")."""
+
+    def __init__(self, mon):
+        super().__init__(daemon=True, name="model-backfill")
+        self.mon = mon
+
+    def run(self):
+        n, lo, hi = self.mon.store.unrecorded_models()
+        if not n:
+            return
+        argv = ["nice", "-n", "19", "journalctl", "--user", "-u", self.mon.cluster["unit"], "-o", "json",
+                "--output-fields=MESSAGE", "--no-pager", "--since", "@%d" % int(lo), "--until", "@%d" % (int(hi) + 2)]
+        t0, found, batch = time.time(), 0, []
+        try:
+            proc = subprocess.Popen(remote(self.mon.cluster, self.mon.cluster["frontend_host"], argv, self.mon.local_host),
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=False)
+            for raw in proc.stdout:
+                if b" prompt=" not in raw:
+                    continue
+                try:
+                    e = json.loads(raw)
+                    msg = e.get("MESSAGE")
+                    if isinstance(msg, list):
+                        msg = bytes(msg).decode("utf-8", "replace")
+                    r = parse_request_line(msg or "")
+                except Exception:
+                    continue
+                if r and r["model"]:
+                    batch.append((r["model"], int(e["__REALTIME_TIMESTAMP"]) / 1e6))
+                    found += 1
+                if len(batch) >= 1000:
+                    self.mon.store.set_models(batch)
+                    batch = []
+            self.mon.store.set_models(batch)
+            proc.wait(timeout=30)
+        except Exception as e:
+            log("model backfill:", e)
+        left = self.mon.store.unrecorded_models()[0]
+        log("model backfill: %d requests had no model; %d request lines read from the journal; %d still unrecorded; %.0f s"
+            % (n, found, left, time.time() - t0))
+
+
 class HealthPoller(threading.Thread):
     COUNTERS = ("requests", "completed", "failed", "cancelled", "prompt_tokens", "cached_tokens",
                 "prefilled_tokens", "generated_tokens")
@@ -723,18 +793,21 @@ class Monitor:
         self.local_host = args.local_host or socket.gethostname()
         self.store = Store(args.db, args.interval)
         self.latest_values = {}
-        self.hosts = [HostSource(self, h) for h in self.cluster["hosts"]]
-        self.journal = JournalSource(self) if not args.no_journal else None
-        self.health = HealthPoller(self) if self.cluster.get("frontend") else None
+        collect = not args.no_collect
+        self.hosts = [HostSource(self, h) for h in self.cluster["hosts"]]  # not started with --no-collect
+        self.journal = JournalSource(self) if collect and not args.no_journal else None
+        self.health = HealthPoller(self) if collect and self.cluster.get("frontend") else None
 
     def start(self):
-        for s in self.hosts:
+        for s in self.hosts if not self.args.no_collect else []:
             s.start()
         if self.journal:
             self.journal.start()
+            ModelBackfill(self).start()
         if self.health:
             self.health.start()
-        threading.Thread(target=self._rollup_loop, daemon=True, name="rollup").start()
+        if not self.args.no_collect:
+            threading.Thread(target=self._rollup_loop, daemon=True, name="rollup").start()
 
     def _rollup_loop(self):
         while True:
@@ -896,6 +969,13 @@ def make_handler(mon: Monitor):
                                                        r["cached"], (r["first_token_ms"] or 0) / 1000,
                                                        r["outcome"], r["cls"], r["user"]]
                                                       for r in thin(sample, int(q.get("max_points", 6000)))]})
+                if u.path == "/api/tokens":
+                    # since=TS,TS,...: one window per start (the page sends the last 24 h, 7 days, its local month)
+                    since = [float(x) for x in q.get("since", "").split(",") if x][:8] or [t_to - 86400]
+                    user_only = q.get("who", "user") == "user"
+                    return self.send(200, {"to": t_to, "since": since, "who": "user" if user_only else "all",
+                                           "unrecorded": mon.store.unrecorded_models()[0],
+                                           "windows": mon.store.token_totals(since, t_to, user_only)})
                 if u.path == "/api/requests/recent":
                     return self.send(200, mon.store.requests(0, now, int(q.get("limit", 50))))
                 return self.send(404, {"error": "not found"})
@@ -916,6 +996,8 @@ def main():
     p.add_argument("--backfill-days", type=int, default=14, help="journal history read on the first start")
     p.add_argument("--local-host", default=None, help="this machine's cluster host name (default: hostname)")
     p.add_argument("--no-journal", action="store_true")
+    p.add_argument("--no-collect", action="store_true",
+                   help="serve an existing database only: no probes, journal, /healthz polls or rollups (review)")
     p.add_argument("--gpu-temp-warn", type=float, default=85)
     p.add_argument("--gpu-temp-crit", type=float, default=95)
     p.add_argument("--zone-temp-warn", type=float, default=95)
