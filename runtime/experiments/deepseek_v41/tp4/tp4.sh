@@ -49,6 +49,11 @@ PREFILL_SCHEDULING=${PREFILL_SCHEDULING:-adaptive}
 # so larger chunks keep the long prompt's TTFT close to uncontended).
 PREFILL_CONTENDED_QUANTUM=${PREFILL_CONTENDED_QUANTUM:-4096}
 QUEUE_S=${QUEUE_S:-600}
+# Frontend allocator: glibc gives every thread pool its own 64 MB arenas; the frontend's ~100 MB of live cache
+# was spread over nine of them (0.55 GiB resident, 2026-11-11). Empty = glibc's default.
+FRONTEND_MALLOC_ARENA_MAX=${FRONTEND_MALLOC_ARENA_MAX-2}
+# Container logs (json-file): rank 0's stdout is the frontend's event stream, 0.4 GB a day unrotated.
+RANK_LOG_MAX_SIZE=${RANK_LOG_MAX_SIZE:-100m} RANK_LOG_MAX_FILE=${RANK_LOG_MAX_FILE:-3}
 # Optional extra docker --mount specs for every rank container (the only
 # writable path otherwise is the 256 MB /tmp tmpfs). The M1 main_hidden trace
 # (docs/plans/deepseek-v41-dspark-m1-trace.md) uses one writable bind mount:
@@ -264,9 +269,10 @@ prepare() {
   # Rank 0: the frontend (today's shape) and its backend wrapper.
   local config
   config=$(python3 - "$RELEASE_DIR" "$FRONTEND_RUNTIME_DIR" "$TOKENIZER" "$API_KEY_FILE" "$SERVER_ADDR" \
-           "$CURSOR_QUANTUM" "$CURSOR_DUTY_PERCENT" "$RESIDENT_STATES" "$PREFILL_SCHEDULING" "$QUEUE_S" "$PREFILL_CONTENDED_QUANTUM" <<'PY'
+           "$CURSOR_QUANTUM" "$CURSOR_DUTY_PERCENT" "$RESIDENT_STATES" "$PREFILL_SCHEDULING" "$QUEUE_S" "$PREFILL_CONTENDED_QUANTUM" \
+           "$FRONTEND_MALLOC_ARENA_MAX" <<'PY'
 import json, sys
-release, runtime, tokenizer, api_key, address, quantum, duty, banks, scheduling, queue_s, contended = sys.argv[1:12]
+release, runtime, tokenizer, api_key, address, quantum, duty, banks, scheduling, queue_s, contended, arenas = sys.argv[1:13]
 print(json.dumps({
     "argv": [runtime + "/ld-linux-aarch64.so.1", "--inhibit-cache", "--library-path", runtime,
              release + "/mirage-model-server"],
@@ -279,6 +285,7 @@ print(json.dumps({
         "MIRAGE_CURSOR_QUEUE_S": queue_s, "MIRAGE_CURSOR_OPERATION_S": "3600", "MIRAGE_CURSOR_REQUEST_S": "3600",
         "MIRAGE_CURSOR_CANCEL_S": "3601", "MIRAGE_CURSOR_SHUTDOWN_S": "5",
         "MIRAGE_API_KEY": {"from_file": api_key},
+        **({"MALLOC_ARENA_MAX": arenas} if arenas else {}),
         **({"MIRAGE_CURSOR_PREFILL_CONTENDED_QUANTUM": contended} if contended and scheduling == "adaptive" else {})},
     "secret_env_names": ["MIRAGE_API_KEY"]}, indent=1, sort_keys=True))
 PY
@@ -324,6 +331,7 @@ rank_argv() {  # process index -> the docker create argv on stdout (one word per
   [ "$i" = 0 ] && argv+=(--interactive)
   # S2/S4: co-located ranks share their collective segments through the host's /dev/shm (IPC namespace).
   case "${COLLECTIVE:-nccl}" in shm|stream) argv+=(--ipc=host) ;; *) argv+=(--shm-size=256m) ;; esac
+  argv+=(--log-opt "max-size=$RANK_LOG_MAX_SIZE" --log-opt "max-file=$RANK_LOG_MAX_FILE")
   argv+=(--network=host --gpus=all --read-only --user 1000:1000 --memory=110g --memory-swap=110g
          --cap-drop=ALL --security-opt=no-new-privileges "--security-opt=seccomp=$RELEASE_DIR/seccomp.json"
          --ulimit memlock=-1:-1 --ulimit nofile=65536:65536 --tmpfs /tmp:rw,size=256m
