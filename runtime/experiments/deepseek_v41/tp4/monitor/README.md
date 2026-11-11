@@ -24,7 +24,12 @@ Hosts, ring peers, the unit and the container names all come from the cluster fi
   utilization, disk MB/s, Wi-Fi Mb/s). The dashboard's fixed 24-hour temperature section plots the CPU (the hottest
   of the four core-cluster zones: ACPI TS0E, TS0P, TS1E, TS1P = thermal zones 1-4; zone 0 is TSOC, 5 TGPU, 6 TUNC)
   and the GPU (nvidia-smi) per machine.
-- **Alerts**: service unreachable or unhealthy; a host with no samples; ring port not ACTIVE or a peer not
+- **Frontend intake and process memory** (rank 0's probe, `--frontend-port`): connections holding request bytes
+  the frontend has not read for 30 s or more (`intake/unread`, `intake/oldest_s`), and the anonymous / resident
+  memory of the serve, the frontend, journald and dockerd on every host (`proc/NAME/anon_gib`).
+- **Alerts**: frontend intake jammed (a request unread for `--intake-stall-s`, default 60 s: a stalled upload holds
+  the request-reading turn; `/healthz` stays ok and the engine idle while every client times out); service
+  unreachable or unhealthy; a host with no samples; ring port not ACTIVE or a peer not
   answering ping (carrier up with ARP failing shows up here); Wi-Fi down; a rank container not running; a
   `mirage-*` user unit restarting or failed; MemAvailable under the 16 GiB floor (warning under 16.25 GiB); GPU,
   thermal zone and NVMe temperature thresholds (`--gpu-temp-warn` etc.); GPU clock event reasons; RDMA error

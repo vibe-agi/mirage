@@ -13,6 +13,7 @@ import argparse
 import glob
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -127,7 +128,7 @@ def memory():
     for line in read("/proc/meminfo", "").splitlines():
         k, _, v = line.partition(":")
         if k in ("MemTotal", "MemAvailable", "MemFree", "Cached", "Buffers", "SwapTotal", "SwapFree", "Dirty",
-                 "Shmem", "HugePages_Total"):
+                 "Shmem", "HugePages_Total", "AnonPages", "Slab", "SUnreclaim", "PageTables"):
             m[k] = int(v.split()[0]) * (1024 if "kB" in v else 1)
     return m
 
@@ -219,6 +220,55 @@ def docker_and_units():
     return c, u
 
 
+PROC_NAMES = {"serve": "serve", "systemd-journal": "journald", "dockerd": "dockerd"}
+
+
+def processes():
+    """Anonymous and total resident bytes of the serving stack's processes (the rank's serve, the frontend, journald,
+    dockerd), summed per name: where a slow MemAvailable drift goes."""
+    out = {}
+    for d in glob.glob("/proc/[0-9]*"):
+        comm = (read(d + "/comm") or "").strip()
+        name = PROC_NAMES.get(comm)
+        if name is None and comm.startswith("ld-linux"):  # the frontend runs under its bundled loader
+            name = "frontend" if "mirage-model-server" in (read(d + "/cmdline") or "") else None
+        if name is None:
+            continue
+        st = dict(l.split(":", 1) for l in (read(d + "/status") or "").splitlines() if ":" in l)
+        try:
+            anon, rss = int(st["RssAnon"].split()[0]) * 1024, int(st["VmRSS"].split()[0]) * 1024
+        except (KeyError, ValueError, IndexError):
+            continue
+        e = out.setdefault(name, {"anon": 0, "rss": 0})
+        e["anon"] += anon
+        e["rss"] += rss
+    return out
+
+
+def intake(port):
+    """Established connections to the frontend port: how many hold request bytes the frontend has not read for
+    30 s or more, and for how long. The frontend reads one request body at a time; an upload that stalls without
+    closing keeps that turn, and every later request sits unread in its socket (seen 2026-11-06 and 2026-11-11)."""
+    out = run(["ss", "-Htnoi", "state", "established", "( sport = :%d )" % port])
+    if out is None:
+        return None
+    n = unread = 0
+    oldest = 0.0
+    recvq = None
+    for line in out.splitlines():
+        if line[:1] not in (" ", "\t"):
+            f = line.split()
+            recvq = int(f[0]) if f and f[0].isdigit() else None
+            n += recvq is not None
+        elif recvq:
+            m = re.search(r"\blastrcv:(\d+)", line)
+            if m and int(m.group(1)) >= 30000:
+                unread += 1
+                oldest = max(oldest, int(m.group(1)) / 1000)
+            recvq = None
+    return {"connections": n, "unread": unread, "oldest_s": oldest}
+
+
 def sample(args, n):
     s = {"ts": time.time(), "host": socket.gethostname(), "uptime_s": float(read("/proc/uptime", "0 0").split()[0])}
     s["gpu"] = gpu()
@@ -232,6 +282,9 @@ def sample(args, n):
     s["peers"] = {a: ping(a) for a in args.peers}
     if args.docker_every and n % args.docker_every == 0:
         s["containers"], s["units"] = docker_and_units()
+        s["procs"] = processes()
+    if args.frontend_port:
+        s["intake"] = intake(args.frontend_port)
     return s
 
 
@@ -242,6 +295,7 @@ def main():
     p.add_argument("--peers", default="", help="comma-separated ring peer addresses to ping")
     p.add_argument("--wifi", default="wlP9s9")
     p.add_argument("--docker-every", type=int, default=3)
+    p.add_argument("--frontend-port", type=int, default=0, help="the frontend's port on this host (0 = not here)")
     a = p.parse_args()
     a.peers = [x for x in a.peers.split(",") if x]
     n = 0

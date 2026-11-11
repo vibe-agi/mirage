@@ -178,6 +178,18 @@ class Deriver:
         if "MemAvailable" in m:
             put("mem/available_gib", m["MemAvailable"] / GIB)
             put("mem/used_gib", (m["MemTotal"] - m["MemAvailable"]) / GIB)
+        for k, name in (("AnonPages", "anon_gib"), ("Slab", "slab_gib"), ("SUnreclaim", "slab_unreclaim_gib"),
+                        ("PageTables", "pagetables_gib")):
+            if k in m:
+                put("mem/" + name, m[k] / GIB)
+        for name, e in (s.get("procs") or {}).items():
+            put("proc/%s/anon_gib" % name, e["anon"] / GIB)
+            put("proc/%s/rss_gib" % name, e["rss"] / GIB)
+        it = s.get("intake")
+        if it:
+            put("intake/connections", it["connections"])
+            put("intake/unread", it["unread"])
+            put("intake/oldest_s", it["oldest_s"])
         for k in ("Cached", "MemFree", "Dirty"):
             if k in m:
                 put("mem/%s_gib" % k.lower(), m[k] / GIB)
@@ -575,6 +587,8 @@ class HostSource(Source):
         self.mon, self.host = mon, h["host"]
         peers = ",".join(p["address"] for p in h["peers"])
         argv = ["python3", "-", "--interval", str(mon.args.interval), "--peers", peers]
+        if self.host == mon.cluster["frontend_host"] and mon.cluster.get("frontend"):
+            argv += ["--frontend-port", mon.cluster["frontend"].rsplit(":", 1)[1]]  # intake stalls (probe.intake)
         if self.host == mon.local_host:
             argv[1] = str(HERE / "probe.py")
             super().__init__("host:" + self.host, lambda: argv)
@@ -854,6 +868,11 @@ class Monitor:
             if lv.get(h + "/wifi/connected") == 0:
                 add("crit", h, "Wi-Fi not connected (NCCL bootstrap interface)")
             sample = s.latest or {}
+            it = sample.get("intake") or {}
+            if it.get("unread") and it.get("oldest_s", 0) >= t.intake_stall_s:
+                add("crit", "service", "frontend intake jammed: %d request(s) unread for %s (a stalled upload holds the "
+                    "request-reading turn; on %s: sudo ss -K state established '( sport = :%s and dst CLIENT )')"
+                    % (it["unread"], ago(it["oldest_s"]), h, self.cluster["frontend"].rsplit(":", 1)[1]))
             for dev, e in (sample.get("rdma") or {}).items():
                 if e.get("state") != "ACTIVE":
                     add("crit", h, "RDMA %s %s" % (dev, e.get("state") or "missing"))
@@ -1003,6 +1022,8 @@ def main():
     p.add_argument("--zone-temp-warn", type=float, default=95)
     p.add_argument("--nvme-temp-warn", type=float, default=70)
     p.add_argument("--mem-margin-gib", type=float, default=0.25, help="warn when MemAvailable < floor + this")
+    p.add_argument("--intake-stall-s", type=float, default=60,
+                   help="alert when a request has sat unread in the frontend's socket this long")
     a = p.parse_args()
     mon = Monitor(a)
     listen = a.listen or "%s:18980" % (mon.cluster["frontend"] or "127.0.0.1:0").split(":")[0]

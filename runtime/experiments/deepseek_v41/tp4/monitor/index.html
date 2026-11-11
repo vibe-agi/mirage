@@ -416,7 +416,8 @@ async function refreshCharts() {
     "*/rdma/*/tx_gbps", "*/rdma/*/rx_gbps", "*/rdma/*/errors", "*/rdma/*/congestion", "*/peer/*/ms",
     "*/diskio/*/write_mbps", "*/diskio/*/read_mbps", "*/containers/running",
     "service/gen_tok_s", "service/prefill_tok_s", "service/slot*/tokens_k", "service/spec_tokens_per_verify",
-    "service/health_ok", "service/active", "service/queued", "service/hit_pct"];
+    "service/health_ok", "service/active", "service/queued", "service/hit_pct",
+    "*/proc/*/anon_gib", "*/intake/unread", "*/intake/oldest_s"];
   const [res, rq] = await Promise.all([
     j(`/api/series?names=${encodeURIComponent(names.join(","))}&from=${from}&to=${now}&points=700`),
     j(`/api/requests?from=${from}&to=${now}&who=user`)]);
@@ -456,6 +457,14 @@ async function refreshCharts() {
   drawChart("act", sc, "Active and queued requests", "from /healthz", [
     {label: "active", t: act?.t, v: act?.v, color: color(0)}, {label: "queued", t: q?.t, v: q?.v, color: css("--crit")}], {decimals: 0});
 
+  const iu = Object.keys(res.series).find(n => /\/intake\/oldest_s$/.test(n));
+  drawChart("intake", sc, "Requests waiting unread", "seconds the oldest request has sat unread in the frontend's socket (0 = healthy; a stalled upload blocks the rest)", [
+    {label: "oldest unread", t: iu ? res.series[iu].t : [], v: iu ? res.series[iu].v : [], color: css("--crit")}], {unit: "s", decimals: 0});
+  const fh = latest ? latest.cluster.frontend_host : hostOrder[0];
+  drawChart("pm", sc, "Frontend host process memory", "anonymous memory, GiB (" + short(fh) + "; the serve's weights are not counted)",
+    ["frontend", "serve", "dockerd", "journald"].map((n, i) => { const x = S(res, `${fh}/proc/${n}/anon_gib`);
+      return {label: n, t: x ? x.t : [], v: x ? x.v : [], color: color(i)}; }), {unit: "GiB", decimals: 3});
+  drawChart("sm", hc, "Serve anonymous memory", "GiB per rank (host-side allocations; slow growth = drift)", perHost(res, "proc/serve/anon_gib"), {unit: "GiB", decimals: 3});
   drawChart("gt", hc, "GPU temperature", "°C", perHost(res, "gpu/temp_c"), {unit: "°C", decimals: 0});
   drawChart("gp", hc, "GPU power", "W", perHost(res, "gpu/power_w"), {unit: "W"});
   drawChart("gc", hc, "GPU SM clock", "MHz", perHost(res, "gpu/sm_mhz"), {unit: "MHz", decimals: 0});
