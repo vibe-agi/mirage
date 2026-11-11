@@ -191,3 +191,32 @@ async fn zero_waiting_queue_still_admits_one_active_request() {
     events.recv().await.unwrap();
     assert!(engine.try_reserve().is_err());
 }
+
+#[tokio::test]
+async fn stalled_body_times_out_and_frees_the_heavy_permit() {
+    // 2026-11-06: a client's upload stopped mid-body without closing its connection; the request kept
+    // the single heavy permit while waiting for bytes, and every later request waited before reading its
+    // own body. A body that delivers nothing for body_idle_timeout_ms now fails with 408 and frees it.
+    let (app, engine, _) = setup_config(ServiceConfig { body_idle_timeout_ms: 200, log_requests: false, ..ServiceConfig::for_card(&DEEPSEEK_V41_FLASH) });
+    for path in ["/v1/messages", "/v1/chat/completions", "/v1/responses", "/v1/messages/count_tokens"] {
+        let stalled = Body::from_stream(async_stream::stream! {
+            yield Ok::<_, std::io::Error>(Bytes::from_static(b"{\"model\":\"m\",\"messages\":["));
+            std::future::pending::<()>().await;
+        });
+        let first = tokio::spawn(app.clone().oneshot(Request::post(path).header("content-type", "application/json").body(stalled).unwrap()));
+        // A second request waits for the heavy permit without reading its body, then runs once the stall times out.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let polls = Arc::new(AtomicUsize::new(0));
+        let second = tokio::spawn(app.clone().oneshot(request("/v1/messages/count_tokens", polls.clone())));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(polls.load(Ordering::SeqCst), 0, "{path}: the waiter read its body before the permit was free");
+        let response = tokio::time::timeout(Duration::from_secs(5), first).await.expect("stalled request did not time out").unwrap().unwrap();
+        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT, "{path}");
+        let response = tokio::time::timeout(Duration::from_secs(5), second).await.expect("waiter did not proceed").unwrap().unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}: waiter after the stall");
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+        // Both leases are back: two generation reservations and the full byte budget.
+        let (a, b) = (engine.try_reserve().unwrap(), engine.try_reserve().unwrap());
+        drop((a, b));
+    }
+}
