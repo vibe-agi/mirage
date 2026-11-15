@@ -24,10 +24,8 @@ target_compile_options(mirage_expert_transport_test PRIVATE -Wall -Wextra -Wpeda
 add_test(NAME mirage_expert_transport_test COMMAND mirage_expert_transport_test)
 set_tests_properties(mirage_expert_transport_test PROPERTIES TIMEOUT 20)
 
-# Keep the existing reader/socket boundary checks when building this shared
-# transport alone; the compatibility header also exercises the old GLM callers.
-add_executable(mirage_expert_peer_connection_test
-  ../../experiments/glm_moe_dsa/dual_node/peer_connection_test.cpp)
+# Reader/socket boundary checks of the shared transport.
+add_executable(mirage_expert_peer_connection_test peer_connection_test.cpp)
 target_link_libraries(mirage_expert_peer_connection_test PRIVATE
   mirage_expert_transport Threads::Threads)
 target_compile_options(mirage_expert_peer_connection_test PRIVATE

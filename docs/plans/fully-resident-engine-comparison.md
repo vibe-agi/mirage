@@ -57,9 +57,9 @@ prefill，然后是grouped Expert和实测host/GPU空洞；不是继续复做单
 | CPU/GPU等待 | Runtime逐node完成边界存在；旧E2a减少完成点后未稳定提速 | 必须看GPU时间线中的实际空洞，不能将CPU等待GPU的累计时长都当可消除开销 |
 | 容量与I/O | 旧753B实验decode仍平均读取约6.741GB文件字节/token | 旧数据混有容量问题，不能代替新全常驻引擎对照；文件读量也不等于NVMe设备流量 |
 
-源码：[生成入口](../../runtime/experiments/glm_moe_dsa/full_target_runtime/generation.cpp)、
+源码：生成入口、
 [通用执行循环](../../runtime/modules/model_runtime/model_runtime.cpp)、
-[既有逐route执行](../../runtime/backends/deepgemm_aot/routed/src/routed_executor.cpp)。
+既有逐route执行。
 反例与读量：[E2a](../../reports/glm53-753b-dual-node/d5-engineering-stream/README.md)、
 [E2b](../../reports/glm53-753b-dual-node/d5-engineering-overlap/README.md)。
 

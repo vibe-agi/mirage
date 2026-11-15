@@ -11,7 +11,7 @@ from ..model import ExpertKey
 from ..package import ExecutionTensorView
 from ..physical import ExpertBlock
 from ..source_reader import SourceTensorReader
-from .glm_moe_dsa_fp8 import combine_deepgemm_scales, requantize_fp8_block_weight
+from .fp8_blocks import combine_deepgemm_scales, requantize_fp8_block_weight
 from .qwen3_moe_fp8_contract import Qwen3MoeFp8Contract
 
 

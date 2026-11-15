@@ -68,7 +68,7 @@ Gate command:
 - [x] No adapter is selected by assumption: the fastest valid Spark result becomes
       the default, and an unsupported direct path fails explicitly.
 
-Gate evidence: [Spark experiment](../experiments/glm53-direct-disk-io.md) and its
+Gate evidence: Spark experiment and its
 machine-readable JSON reports. Direct I/O is selected for cold Faults; an explicit
 Arena, rather than the OS page cache, owns warm residency.
 
@@ -90,8 +90,8 @@ package/source hashes, and reduces six reads to one. The full 144-Expert owner
 partition of layer 3 builds in 15.73 seconds with 126,184 KiB peak RSS and verifies
 independently. The first SM121 CUDA consumer reads its four operand views directly
 from the slot with no weight H2D copy. See [format](../execution-package-format.md),
-[CUDA evidence](../experiments/glm53-direct-arena-kernel.md), and
-[I/O evidence](../experiments/glm53-execution-layout-io.md).
+CUDA evidence, and
+I/O evidence.
 
 ### G4 — Bounded Arena and device Page Table
 
@@ -110,7 +110,7 @@ single preallocated 25,174,016-byte registered UMA slot has cycled through 144 r
 blocks while a CUDA checksum consumed it through the Page Table. ASan, UBSan, and
 LeakSanitizer pass. A 10,000-cycle O_DIRECT/CUDA stress run reports zero RSS growth
 after setup and 9,999 evictions. G4 passes. See
-[native evidence](../experiments/glm53-direct-arena-kernel.md).
+native evidence.
 
 ### G5 — SM121 CUDA single-layer closure
 
@@ -134,7 +134,7 @@ zero weight H2D copies on the Fault path. The compiled shared Expert now remains
 outside the evictable Arena and is included in every reference/output path. A
 complete Nsight trace separates Router, direct reads, Page Table publication,
 execution, warm hits, resident setup, and scalar validation. G5 passes. See
-[Adapter evidence](../experiments/glm53-router-routed-layer.md).
+Adapter evidence.
 
 ### G6 — Failure and recovery
 

@@ -8,8 +8,6 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from test_execution_package import _fixture
-
 from mirage import execution_build
 from mirage.errors import MirageError
 from mirage.execution_build import (
@@ -19,7 +17,100 @@ from mirage.execution_build import (
     compile_execution_package,
 )
 from mirage.model import ExpertKey
+from mirage.inspection import TensorRecord
+from mirage.physical import (
+    ExpertBlock,
+    MaterializationRange,
+    PhysicalManifest,
+    ShardSummary,
+)
 from mirage.package import ExecutionTensorView, verify_execution_package
+
+
+def _fixture(root: Path) -> tuple[PhysicalManifest, Path, ExpertKey]:
+    source = root / "source"
+    source.mkdir()
+    config = {
+        "architectures": ["FixtureMoeForCausalLM"],
+        "text_config": {
+            "model_type": "fixture_moe_text",
+            "hidden_size": 4,
+            "moe_intermediate_size": 2,
+            "n_routed_experts": 8,
+            "num_experts_per_tok": 2,
+            "routed_scaling_factor": 2.5,
+            "norm_topk_prob": True,
+            "n_group": 1,
+            "topk_group": 1,
+        },
+        "quantization_config": {
+            "quant_method": "fp8",
+            "fmt": "e4m3",
+            "activation_scheme": "dynamic",
+            "weight_block_size": [2, 2],
+        },
+    }
+    (source / "config.json").write_text(json.dumps(config))
+    expert = ExpertKey(3, 7)
+    values = (
+        ("down_proj.weight_scale_inv", "F32", (2, 1), b"d" * 8),
+        ("gate_proj.weight", "F8_E4M3", (2, 4), b"G" * 8),
+        ("up_proj.weight_scale_inv", "F32", (1, 2), b"u" * 8),
+        ("down_proj.weight", "F8_E4M3", (4, 2), b"D" * 8),
+        ("gate_proj.weight_scale_inv", "F32", (1, 2), b"g" * 8),
+        ("up_proj.weight", "F8_E4M3", (2, 4), b"U" * 8),
+    )
+    offset = 0
+    payload = bytearray()
+    records: list[TensorRecord] = []
+    for suffix, dtype, shape, data in values:
+        records.append(
+            TensorRecord(
+                name=f"model.layers.3.mlp.experts.7.{suffix}",
+                shard="weights.bin",
+                offset=offset,
+                storage_bytes=len(data),
+                dtype=dtype,
+                shape=shape,
+                category="routed_expert",
+                expert=expert,
+            )
+        )
+        payload.extend(data)
+        offset += len(data)
+    (source / "weights.bin").write_bytes(payload)
+    block = ExpertBlock(expert, "a", len(payload), tuple(records))
+    manifest = PhysicalManifest(
+        schema_version=1,
+        source="fixture",
+        model_id="fixture/moe",
+        revision="revision",
+        layout_sha256="a" * 64,
+        ownership_policy="fixture",
+        resident_bytes=0,
+        auxiliary_bytes=0,
+        owners=({"owner": "a", "experts": 1, "resident_bytes": len(payload)},),
+        shards=(
+            ShardSummary(
+                shard="weights.bin",
+                file_bytes=len(payload),
+                main_expert_bytes=len(payload),
+                owners=("a",),
+                ranges=1,
+            ),
+        ),
+        ranges=(
+            MaterializationRange(
+                owner="a",
+                shard="weights.bin",
+                offset=0,
+                length=len(payload),
+                tensor_count=len(records),
+            ),
+        ),
+        experts=(block,),
+    )
+    return manifest, source, expert
 
 
 def _two_expert_fixture(root: Path):

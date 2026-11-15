@@ -18,8 +18,8 @@ Machine-readable evidence:
 - [R0 inventory](../../reports/full-model-r0-inventory.json)
 - [public prompt token IDs](../../reports/full-model-r0-prompts.json)
 - [source public prompts](../../examples/pilot-prompts.jsonl)
-- [upstream graph audit](../research/glm53-full-model-graph.md)
-- [layerwise reference feasibility](glm53-layerwise-reference.md)
+- upstream graph audit
+- layerwise reference feasibility
 - [independent full-model reference agreement](../../reports/glm53-full-model-reference-agreement.json)
 - [native source and workspace probe](../../reports/glm53-native-reference-probe.json)
 - [native operation contracts](../../reports/glm53-native-operation-contracts.json)
@@ -204,7 +204,7 @@ that Mirage already runs the full model.
 The bounded upstream branch probes are also closed for the two distinct decoder
 shapes: KDA state mutation and four consecutive DSA decode steps through the
 first kpool-compression boundary all pass deterministic GPU checks. See
-[`glm53-layerwise-reference.md`](glm53-layerwise-reference.md) and its
+`glm53-layerwise-reference.md` and its
 machine-readable forward receipt. These probes also froze the SM12 layout: a
 256-token logical MLA page maps to 4 × 64-token physical pages, while the
 128-position acceptance run uses only its first half. They are operation evidence,

@@ -1,7 +1,7 @@
 # Native kernel source lock and attribution
 
-This directory records the immutable upstream inputs selected by
-`docs/research/native-kernel-decision-matrix.md`. It is not a vendored runtime:
+This directory records the immutable upstream inputs selected for Mirage's
+native kernels. It is not a vendored runtime:
 no upstream source or binary is currently checked in here, and Mirage's online
 runtime does not load vLLM, Python, PyTorch, or Triton.
 
@@ -14,12 +14,6 @@ runtime does not load vLLM, Python, PyTorch, or Triton.
 | NVIDIA CUTLASS (vLLM pin) | `da5e086dab31d63815acafdac9a9c5893b1c69e2` (`4.4.2`) | `LICENSE.cutlass.txt`, SHA-256 `6fc6ad419e4d26571a14c7c4d26b65345865c20dd8686ddcf5e8673f54d3d233` | Prospective Build-time CuTe DSL/AOT input; no copy in this change. |
 | B12X | installed package `0.15.3` in `dgxspark/deepseek-v4-flash:0.1.12-stable-20260825`; `w4a16/kernel.py` SHA-256 `28872ab5e474f13212a9e57b22a06e1ccba8fef012ba183bf69208d8f8c9e677`; `w4a16/prepare.py` SHA-256 `55a5e5ff35d09af704aadfd9b933dbb64a927d2aa46c8144e08433522f009033` | package metadata declares Apache-2.0; umbrella `APACHE-2.0.txt` is retained here | Offline-only packed-weight conversion and CuTe DSL AOT export for the DeepSeek-V4 FP4 routed-Expert Plugin. Mirage ships the generated native object/receipt, not Python, PyTorch, B12X or vLLM in the online path. The image does not expose an upstream Git revision, so both consumed source files and every output are hash-pinned instead of inventing a revision. |
 | Dao-AILab fast-hadamard-transform | `e7706faf8d1c3b9f241e36860640ad1dac644ede` (`1.1.0`) | `LICENSE.fast-hadamard-transform.txt`, byte-identical to upstream SHA-256 `8c9ccb96c065e706135b6cbad279b721da6156e51f3a5f27c6b3329af9416d73` | Offline official DeepSeek-V4 ratio-4 reference only. A temporary CUDA 13/sm_121 wheel SHA was `2e440589c9b93b03f35f1ed4b0ba073ad0ca46ace80ec8d39fb300f2e76b6be6`; it is not shipped or loaded online. Mirage's bounded 128-point native kernel is independently written and checked against this pinned Oracle. |
-
-The independently written file
-`runtime/experiments/glm_moe_dsa_native/reference_routed_backend.cu` is a slow
-contract/correctness implementation. It does not contain copied DeepGEMM,
-FlashInfer, CUTLASS, or vLLM source. Its results must still be compared with the
-pinned upstream oracle before it can support a correctness claim.
 
 ## Change-log rule
 
@@ -126,8 +120,8 @@ SHA `88525753f79d3bec27d2fa7c66aa0b92b3aa9498dafd93d7cfa4b3780cdae313`.
 `Configure linux-aarch64 no-shared no-tests --prefix=/out/sdk --libdir=lib -O3`
 and GCC 13.3.0 produce static `libcrypto.a` SHA
 `7db0e2c9d8fb21f0ce05f750e4e8568cc423afd5869c473f31b64c6c504520eb`.
-The actual headers/configuration, commands and logs are retained in
-[D5 evidence](../../reports/glm53-753b-dual-node/d5-candidate/).
+The actual headers/configuration, commands and logs were kept with the D5
+evidence reports, which are no longer in this repository.
 This isolated SDK is not an upgrade/replacement of host TLS libraries or a
 recommendation to use this historical version for a public service. No FIPS or
 provider-validated execution is claimed. Production dependencies should receive
@@ -140,72 +134,12 @@ redistributed. Mirage wrapper modifications are confined to its own SHA helper,
 SDK linkage and regression tests. Build callers select a matching header/library
 pair using `OPENSSL_ROOT_DIR` (and `OPENSSL_USE_STATIC_LIBS=TRUE` for these artifacts).
 
-## Current QKV-A build attribution
+## Exact CUTLASS license for the Qwen3 resident builds
 
-The rows above originated at source selection; the bounded QKV-A backend now
-compiles unchanged DeepGEMM/CUTLASS native headers offline and ships embedded
-cubins. It does not link the Python/Torch extension. Its complete source,
-generated-instantiation hashes, compiler flags and local wrapper changes are in
-[the private provenance](../../runtime/backends/glm_moe_dsa_resident/qkv_a/PROVENANCE.md).
-
-For CUTLASS revision `f3fde58372d33e9a5650ba7b80fc48b3b49d40c8`, the exact
-upstream root license has SHA-256
-`80a7a18b73d41f64dd9ca881af35938f8de88b18c728703251f4c94d1299884d`
-and is retained [with that backend](../../runtime/backends/glm_moe_dsa_resident/qkv_a/LICENSES/CUTLASS-BSD-3-Clause.txt).
+The Qwen3 resident linear and routed builds compile unchanged CUTLASS native
+headers at revision `f3fde58372d33e9a5650ba7b80fc48b3b49d40c8`. The exact
+upstream root license of that revision (SHA-256
+`80a7a18b73d41f64dd9ca881af35938f8de88b18c728703251f4c94d1299884d`) is retained
+at [`runtime/backends/qwen3_moe_resident/LICENSES/CUTLASS-BSD-3-Clause.txt`](../../runtime/backends/qwen3_moe_resident/LICENSES/CUTLASS-BSD-3-Clause.txt).
 The older `LICENSE.cutlass.txt` above is not a byte-identical receipt of that
-revision and must not establish QKV-A attribution. All 802 selected native
-header files were independently compared with the pin and are hash-admitted
-at Build. No `python/CuTeDSL` files or Python DSL runtime are used.
-
-## SM120 stage-release modification
-
-`runtime/backends/glm_moe_dsa_resident/patches/sm120-math-stage-release.patch`
-is a 405-byte offline-only patch (SHA-256
-`04f56f43b7baa34ef9c0f02343952ca2ef4bb7579ed10635bc83fe38abecd1c5`).
-Its source is DeepGEMM revision `8b1392b978f5a03c828dd1711090d7fb50958b8a`,
-`deep_gemm/include/deep_gemm/impls/sm120_fp8_fp4_gemm_1d1d.cuh`, original SHA
-`21b18f54b16fdc4903638471ffc7c6185b52d94de3006e984d70749a979d4aef`.
-It adds one unaligned CUTLASS math-group barrier before SF-major stage release;
-the resulting header SHA is
-`e54e82782793b5bb2431616fcc504c445de9e339739c68105120de120168e022`.
-
-The full header is not vendored into Git. The build tool emits a separately
-verified immutable overlay with the exact patch and unchanged
-`LICENSE.deepgemm.txt`; the base source/image is never modified. QKV-A, q_b and
-the measured attention-output GEMM builds select it. Their quant/reduce modules and other DeepGEMM users
-remain on the original inputs. The [QKV provenance](../../runtime/backends/glm_moe_dsa_resident/qkv_a/PROVENANCE.md#narrow-stage-release-correction)
-and per-build attestations record scope, compiler/operand facts and evidence
-limits. The short patch retains the upstream MIT license through this record
-and every generated overlay's license artifact.
-
-The attention-output backend adds the unchanged 607-byte measured DeepGEMM
-instantiation `runtime/backends/glm_moe_dsa_resident/attention_output/cuda/gemm_m1.cu`,
-SHA `c6645964b6748da8f6520d335a2edf1ecf455e34faad6b21e51b9d0a656fdd23`.
-Its base revision/header map and scoped modification are separately admitted;
-the full vendor implementation is not copied. The selected cubin has SHA
-`ce751667374095a51e594f82e5cfaef842d1d814aae936eac143b3faee79937d`.
-Build adds the recorded short NVCC seed for reproducible symbol metadata, not
-a numerical policy change. Keep the DeepGEMM MIT and exact CUTLASS BSD licenses
-with redistribution; [backend provenance](../../runtime/backends/glm_moe_dsa_resident/attention_output/PROVENANCE.md)
-records the original measurement and new-shape acceptance scope.
-
-## Selected Sparse MLA compilation
-
-The private `runtime/backends/glm_moe_dsa_resident/sparse_mla` backend compiles
-two explicit CUDA template instantiations from unchanged FlashInfer revision
-`a0a6b019b9b27d49d209f85d028a1ae5a9b347d7` headers, rather than linking the
-Python/TVM-FFI module. No vendor kernel source is copied into the repo.
-`cuda/attention_m1.cu` is an own instantiation (SHA
-`3f22cff336cfe7b50deb63325d40214181b7edcad20f539670e0be05cdaeb710`),
-including upstream `include/flashinfer/attention/sparse_mla_sm120/` decode and
-merge implementations. The original 18 selected header hashes are retained in
-the frozen sparse-MLA measurement and rechecked during Build.
-
-NVIDIA copyright/SPDX headers remain unchanged. The BSD terms, FlashInfer
-umbrella Apache license and NOTICE already retained here must accompany
-redistributed artifacts. Mirage's `cuda/metadata_m1.cu` (SHA
-`36281d4a82dcc25ff7e0eb9788ff5a71cafc7d8ca404f462e27ab629a0899bc9`)
-is an independently written Apache-2.0 scalar metadata store; it does not replace
-attention arithmetic. Compiler commands, cubin identities, observed native
-resources and evidence limits are in the
-[backend provenance](../../runtime/backends/glm_moe_dsa_resident/sparse_mla/PROVENANCE.md).
+revision.

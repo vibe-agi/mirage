@@ -51,7 +51,7 @@ The complete `runtime` SHA include/call inventory and every CMake occurrence of 
 
 - [PackageRuntime](../../runtime/src/package_runtime.cpp): `digest_matches` uses stack `Sha256` and compares the 32-byte result directly against existing hexadecimal metadata. Both demand acquisition and prefetch perform the full SHA before page publication. Preserve this one shared seam.
 - [Transport](../../runtime/modules/expert_transport/transport.cpp): HMAC has stack inner/outer SHA objects and chunked cancellation/deadline checks; do not change framing, HMAC math or its lifecycle. Existing allocation tests intercept **C++ new**, not OpenSSL's direct C allocation, so they alone cannot prove a native library is heap-free.
-- [ClusterStore](../../runtime/experiments/glm_moe_dsa/dual_node/cluster_store.cpp): stack SHA for control/payload identities; receipt/catalog/Model loader/bridge/fixture code uses `sha256_hex` mainly during load or diagnostics. `sha256_hex` intentionally returns an allocating `std::string`; do not silently substitute it into Fault/HMAC.
+- ClusterStore: stack SHA for control/payload identities; receipt/catalog/Model loader/bridge/fixture code uses `sha256_hex` mainly during load or diagnostics. `sha256_hex` intentionally returns an allocating `std::string`; do not silently substitute it into Fault/HMAC.
 - Capture writer/tests, native text tests, AOT export and numerical harnesses also use the same helper. Their expected digests and old receipts must not change. The existing SHA test has empty/`abc`/incremental cases, but not the complete boundary/allocation matrix needed for this replacement.
 
 Nine CMake files directly compile the implementation; fixing only the root target misses standalone builds:
@@ -70,7 +70,7 @@ Nine CMake files directly compile the implementation; fixing only the root targe
 
 Use native `find_package(OpenSSL ... REQUIRED COMPONENTS Crypto)` and `OpenSSL::Crypto`, with the explicitly selected SDK root/library. If `sha256.hpp` contains the real SDK `SHA256_CTX`, consumers of that header need its include requirements too: propagate the Crypto usage requirements, not only the final link flag. A tiny shared CMake include for these nine owners is sufficient if Main chooses to deduplicate; no backend/plugin registry is needed. Configure must reject a missing/mismatched SDK instead of silently selecting a scalar fallback. [Official CMake module](https://cmake.org/cmake/help/latest/module/FindOpenSSL.html)
 
-There is also a non-CMake compile in [run_text_acceptance.sh](../../runtime/experiments/glm_moe_dsa/full_target_runtime/run_text_acceptance.sh), compiling `sha256.cpp` directly into the text Oracle. Its future invocation needs the selected SDK includes/library too. Preserve historical source/ELFs/reports; rebuild and separately pin the new candidate rather than rewriting old commands as if already run.
+There is also a non-CMake compile in run_text_acceptance.sh, compiling `sha256.cpp` directly into the text Oracle. Its future invocation needs the selected SDK includes/library too. Preserve historical source/ELFs/reports; rebuild and separately pin the new candidate rather than rewriting old commands as if already run.
 
 ## Reliable SDK acquisition, without ABI guesses
 

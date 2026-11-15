@@ -102,8 +102,8 @@ offload. [vLLM cache/offload arguments](https://docs.vllm.ai/en/latest/configura
 Neither model is drop-in today. The current
 [compiler registry](../../src/mirage/compiler.py) registers the GLM5Next fixture
 and GLM MoE-DSA adapters; the former lacks a complete Model Plan compiler, while
-[GLM MoE-DSA admission](../../src/mirage/adapters/glm_moe_dsa.py) requires its own
-architecture/model type. Current [native shape gates](../../src/mirage/adapters/glm_moe_dsa_plan.py)
+GLM MoE-DSA admission requires its own
+architecture/model type. Current native shape gates
 also constrain dimensions such as hidden=6144. A new family Adapter and required
 Plugin shape/attention support are needed; Generic Runtime must not gain model
 branches. Main's local compatibility review determines which work is reusable.

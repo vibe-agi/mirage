@@ -185,7 +185,7 @@ T_{\rm lead}\ge T_{\rm predict}+T_{\rm queue}+T_{\rm read}+T_{\rm publish}.
 
 ## 7. 建议的验证顺序
 
-继续遵守当前代表层正确性门和 full Build 的先后关系。以下是这些门通过后的性能工作建议，不修改既定 scope lock。[当前 native workplan](../plans/glm53-753b-native-execution-workplan.md)
+继续遵守当前代表层正确性门和 full Build 的先后关系。以下是这些门通过后的性能工作建议，不修改既定 scope lock。当前 native workplan
 
 1. 获取真实开发会话的连续路由，区分 prefill/decode，回放实际容量下的 cache 状态，记录 miss bytes/token、复用距离和峰值工作集。比较 LRU、按层/热度准入，以及在明确约束下求得的离线读量下界；用独立请求评估第 6 节的候选预测方法及实际可用提前量。
 2. 测完整执行时间线，优先减少不必要的逐节点 CPU 等待；为 demand 保留资源，对预取限制在途字节和准入，接入候选预测并对照测量保留与预取的独立收益，评估部分就绪执行及 shared Expert 与读取重叠。报告收益，同时覆盖取消和失败后槽位存活。

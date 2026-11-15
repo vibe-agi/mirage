@@ -28,7 +28,7 @@
 
 namespace {
 namespace backend = mirage::backends::qwen3_moe_resident;
-namespace aot = mirage::backends::glm_moe_dsa_resident::embedded;
+namespace aot = mirage::backends::qwen3_moe_resident::embedded;
 constexpr std::size_t guard_bytes = 256;
 void require(bool value, const char* why) { if (!value) throw std::runtime_error(why); }
 void cuda(CUresult value, const char* why) { require(value == CUDA_SUCCESS, why); }

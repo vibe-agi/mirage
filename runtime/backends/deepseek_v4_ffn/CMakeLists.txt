@@ -5,7 +5,7 @@ set(attention_bundle "${CMAKE_CURRENT_SOURCE_DIR}/../../../reports/deepseek-v4-f
 set(indexer_bundle "${CMAKE_CURRENT_SOURCE_DIR}/../../../reports/deepseek-v4-flash-mirage-admission-20260925/attention-aot-indexer")
 set(hc_bundle "${CMAKE_CURRENT_SOURCE_DIR}/../../../reports/deepseek-v4-flash-mirage-admission-20260925/hc-aot-connected")
 set(shared_tp2_bundle "${CMAKE_CURRENT_SOURCE_DIR}/../../../reports/deepseek-v4-0731-vllm-parity-20260927/shared-tp2-aot")
-set(embed_script "${CMAKE_CURRENT_SOURCE_DIR}/../glm_moe_dsa_resident/cmake/embed_cubin.cmake")
+set(embed_script "${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/embed_cubin.cmake")
 set(generated_headers)
 
 function(embed_v4 name digest)
@@ -511,10 +511,10 @@ add_executable(mirage_deepseek_v4_ffn_model_runtime
   ../../experiments/deepseek_v4/layer0_ffn_model_runtime.cpp)
 if(NOT TARGET mirage_full_target_token_driver)
   add_library(mirage_full_target_token_driver STATIC
-    ../../experiments/glm_moe_dsa/full_target_runtime/generation.cpp)
+    ../../modules/full_target_runtime/generation.cpp)
   target_compile_features(mirage_full_target_token_driver PUBLIC cxx_std_20)
   target_include_directories(mirage_full_target_token_driver PUBLIC
-    ../../experiments/glm_moe_dsa/full_target_runtime)
+    ../../modules/full_target_runtime)
   target_link_libraries(mirage_full_target_token_driver PUBLIC
     mirage_model_runtime_candidate)
   target_compile_options(mirage_full_target_token_driver PRIVATE

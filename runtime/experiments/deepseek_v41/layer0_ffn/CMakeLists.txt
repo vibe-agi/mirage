@@ -8,10 +8,10 @@ endif()
 
 if(NOT TARGET mirage_full_target_token_driver)
   add_library(mirage_full_target_token_driver STATIC
-    ../../glm_moe_dsa/full_target_runtime/generation.cpp)
+    ../../../modules/full_target_runtime/generation.cpp)
   target_compile_features(mirage_full_target_token_driver PUBLIC cxx_std_20)
   target_include_directories(mirage_full_target_token_driver PUBLIC
-    ../../glm_moe_dsa/full_target_runtime)
+    ../../../modules/full_target_runtime)
   target_link_libraries(mirage_full_target_token_driver PUBLIC
     mirage_model_runtime_candidate)
   target_compile_options(mirage_full_target_token_driver PRIVATE
@@ -19,7 +19,7 @@ if(NOT TARGET mirage_full_target_token_driver)
 endif()
 if(NOT TARGET mirage_full_target_generation_test)
   add_executable(mirage_full_target_generation_test
-    ../../glm_moe_dsa/full_target_runtime/generation_test.cpp)
+    ../../../modules/full_target_runtime/generation_test.cpp)
   target_link_libraries(mirage_full_target_generation_test PRIVATE
     mirage_full_target_token_driver)
   target_compile_options(mirage_full_target_generation_test PRIVATE

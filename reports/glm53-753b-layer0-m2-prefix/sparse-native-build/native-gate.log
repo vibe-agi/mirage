@@ -1,9 +1,0 @@
-accepted: /build/c2-t2-release
-accepted: /build/c2-t2-sanitized
-accepted: /build/c2-t2-memcheck
-accepted: /build/c1-t1-release
-accepted: /build/c1-t1-sanitized
-accepted: /build/c1-t1-memcheck
-accepted: /build/c2-t1-release
-accepted: /build/c2-t1-sanitized
-accepted: /build/c2-t1-memcheck

@@ -88,7 +88,7 @@ else()
     message(FATAL_ERROR "Legacy AOT evidence root is missing: ${evidence}")
   endif()
 endif()
-set(embed_script "${CMAKE_CURRENT_SOURCE_DIR}/../glm_moe_dsa_resident/cmake/embed_cubin.cmake")
+set(embed_script "${CMAKE_CURRENT_SOURCE_DIR}/../../cmake/embed_cubin.cmake")
 set(generated_headers)
 
 function(embed_admitted_cubin name input source digest)

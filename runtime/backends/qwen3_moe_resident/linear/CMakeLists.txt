@@ -85,6 +85,6 @@ if(MIRAGE_QWEN3_LINEAR_ENABLE_CUDA)
     "${CMAKE_CURRENT_BINARY_DIR}/LICENSES/vLLM-Apache-2.0.txt" COPYONLY)
   configure_file(../../../../third_party/native-kernels/LICENSE.deepgemm.txt
     "${CMAKE_CURRENT_BINARY_DIR}/LICENSES/DeepGEMM-MIT.txt" COPYONLY)
-  configure_file(../../glm_moe_dsa_resident/qkv_a/LICENSES/CUTLASS-BSD-3-Clause.txt
+  configure_file(../LICENSES/CUTLASS-BSD-3-Clause.txt
     "${CMAKE_CURRENT_BINARY_DIR}/LICENSES/CUTLASS-BSD-3-Clause.txt" COPYONLY)
 endif()

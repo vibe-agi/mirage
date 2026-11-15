@@ -1,9 +1,0 @@
-{
-  "mirage_quantized_sha256": "b3b889ebc831bc2d89cd550586a049215f5b3e5be7dae57a81bb25d2f39e8901",
-  "mirage_scales_sha256": "222c2bfcd9192aedca3ddc91b4b063972c92d49f2e5d820a1b56c87052fc8672",
-  "quantized_differences": 0,
-  "quantized_equal": true,
-  "scale_max_abs_error": 0.0,
-  "vllm_quantized_sha256": "b3b889ebc831bc2d89cd550586a049215f5b3e5be7dae57a81bb25d2f39e8901",
-  "vllm_scales_sha256": "222c2bfcd9192aedca3ddc91b4b063972c92d49f2e5d820a1b56c87052fc8672"
-}

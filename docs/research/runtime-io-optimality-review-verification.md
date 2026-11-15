@@ -82,7 +82,7 @@ NVIDIA 官方给出每台 273 GB/s LPDDR5x 带宽。若每个矩阵每输出 tok
 
 ## 6. 单节点容量、双节点容量与关键链
 
-[用于本次复算的 FP8 Plan 快照](../../reports/glm53-753b-dense-workspace-model-plan-contracts.json) 给出 Resident operand 21,909,778,432 B，约 20.4051 GiB；这是结构账本，不是全模型峰值验收。[96 GiB 门](../plans/glm53-753b-native-execution-workplan.md) 是单节点 Runtime/UMA 预算，不能直接用作两台聚合缓存。
+[用于本次复算的 FP8 Plan 快照](../../reports/glm53-753b-dense-workspace-model-plan-contracts.json) 给出 Resident operand 21,909,778,432 B，约 20.4051 GiB；这是结构账本，不是全模型峰值验收。96 GiB 门 是单节点 Runtime/UMA 预算，不能直接用作两台聚合缓存。
 
 | 明确的容量情景 | 复算 |
 |---|---|
@@ -144,8 +144,8 @@ T_{\rm token}\ge\sum_l\max_o\frac{D_{l,o}}{B_o}
 
 1. 先记录完整 `demand → Ready/Lease` 与 token 时间账，分离锁等待、I/O、同一完整性策略下的校验、发布、GPU 和暴露等待。若校验支配开销，再比较保持同一 SHA-256 结果与损坏拒绝行为的加速实现；不通过关闭校验制造收益。
 2. 以同一 trace、真实容量、初始 cache、pin/loading 约束比较 LRU 与层/会话热度保留；再用有截止时间的回放分别评估预取及其组合。预测器必须和其调度成本一起评估，不能沿用无时间轴的 coverage 作为就绪率。
-3. 代表层准确基线后，先评估纯设备节点的连续提交，再评估 shared-compute 与 I/O 重叠。当前 shared 节点还消费 `routed_output` 并执行最终加法，不能整个前移；最小方向是 Adapter/私有 Plugin 分开 shared-compute 和 late-add，保持原舍入与加法顺序。先用同一 GPU stream 研究读算重叠，不必先做 GPU 多 stream 并行。[Plan](../../src/mirage/adapters/glm_moe_dsa_plan.py#L910)、[shared 的最后加法](../../runtime/backends/glm_moe_dsa_resident/src/shared_executor.cpp#L93)
-4. 稳定 demand 优先和有界生命周期后再接持续预取；部分 Expert 就绪先算比上述改动需要更多接口工作。部分结果按原 route ordinal 存放，最后按原顺序归约，不能按磁盘完成顺序累加。取消不是允许释放仍被 I/O/GPU 使用的槽位。[当前完整集 Interface](../../runtime/modules/model_runtime/runtime_ports.hpp#L104)、[归约](../../runtime/backends/deepgemm_aot/routed/cuda/routed_m1_glue.cu#L192)
+3. 代表层准确基线后，先评估纯设备节点的连续提交，再评估 shared-compute 与 I/O 重叠。当前 shared 节点还消费 `routed_output` 并执行最终加法，不能整个前移；最小方向是 Adapter/私有 Plugin 分开 shared-compute 和 late-add，保持原舍入与加法顺序。先用同一 GPU stream 研究读算重叠，不必先做 GPU 多 stream 并行。Plan、shared 的最后加法
+4. 稳定 demand 优先和有界生命周期后再接持续预取；部分 Expert 就绪先算比上述改动需要更多接口工作。部分结果按原 route ordinal 存放，最后按原顺序归约，不能按磁盘完成顺序累加。取消不是允许释放仍被 I/O/GPU 使用的槽位。[当前完整集 Interface](../../runtime/modules/model_runtime/runtime_ports.hpp#L104)、归约
 
 SPDK/GDS 暂不作为优先重写理由：SPDK 的设备绑定/队列模型不是 ext4 读函数的无条件替换；GDS 的路径和收益需按实际内存类型验证。当前 UMA 路径已避免权重 H2D，不存在已证明可再省去的一次同类拷贝。[SPDK](https://spdk.io/doc/userspace.html)、[GDS](https://docs.nvidia.com/gpudirect-storage/overview-guide/index.html)、[Spark UMA](https://docs.nvidia.com/dgx/dgx-spark-porting-guide/overview.html)
 

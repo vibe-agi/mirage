@@ -132,7 +132,7 @@ class CompilerRegistry:
 
 
 def default_compiler_registry() -> CompilerRegistry:
-    from .adapters.glm5_next import Glm5NextCompilerAdapter
-    from .adapters.glm_moe_dsa import GlmMoeDsaCompilerAdapter
+    """The registered Offline Compiler Adapters. None is registered; model-specific builds
+    use their own Adapter modules directly."""
 
-    return CompilerRegistry((Glm5NextCompilerAdapter(), GlmMoeDsaCompilerAdapter()))
+    raise MirageError("no Offline Compiler Adapter is registered")

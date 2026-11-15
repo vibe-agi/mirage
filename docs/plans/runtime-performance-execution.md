@@ -2,13 +2,13 @@
 
 状态：历史双轨计划；剩余正式验收与优化保留，首跑顺序已替换。更新：2026-09-08。
 
-权威目标仍为 [GLM-5.3 Exact Mode](glm53-753b-exact-mode.md)。本计划落实
+权威目标仍为 GLM-5.3 Exact Mode。本计划落实
 [I/O 复核](../research/runtime-io-optimality-review-verification.md)与
 [预测复核](../research/dynamic-expert-prediction-algorithms-verification.md)。
 逐项进度见 [todos](runtime-performance-todos.md)。写完计划不是完成执行。
-当前执行顺序以[最小完整功能与整模型首跑](glm53-minimal-full-target-bringup.md)为准：
+当前执行顺序以最小完整功能与整模型首跑为准：
 补齐功能、必要预检、全量 Build/78 层/一个 Prompt 的生成，按实际问题修复。
-[layers3/6集成计划](glm53-layer36-native-integration.md)及本页保留历史证据与未完成验收；
+layers3/6集成计划及本页保留历史证据与未完成验收；
 不得把下文「立即」「当前」理解为新主线之前必须再开性能/预测或故障矩阵。
 
 ## 不变量
@@ -125,7 +125,7 @@ reset 后重放，共260个完整 Plan 步。每步观察上述六 state，单�
 新增伴随联合门已通过（receipt `a31e5b7b…`）：同一完整Plan连续执行，三种native模式的
 10,150,308B输出逐字节一致，含p1/63/64定义明确的中间量；两次原生参考捕获独立一致。
 Main已从原始archive/capture另行重建期望并核对三份完整raw，未调用验收脚本的比较函数。
-见[证据与范围](../../reports/glm53-753b-layer0-intermediates/README.md)。随后
+见证据与范围。随后
 [producer-negative](../../reports/glm53-753b-layer0-producer-negatives/README.md)的18/18也通过，
 新receipt `69534187…`绑定两套44/44 CTests及504项源码；六项memcheck零错误/泄漏。
 Main独立重建原始参考并逐字节复核全部18份raw，不导入正式比较模块。

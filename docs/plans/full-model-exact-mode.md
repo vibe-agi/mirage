@@ -4,7 +4,7 @@ Status: superseded as the final Target on 2026-09-04
 Date: 2026-09-03  
 Goal: active (`01a00576-beb4-74a0-9eb8-aa4988f4d909`)  
 Predecessor: [Generic C++ Package Runtime](generic-cpp-package-runtime.md) (complete)  
-Successor: [Official GLM-5.3 753B Exact Mode](glm53-753b-exact-mode.md)  
+Successor: Official GLM-5.3 753B Exact Mode  
 Scope: one DGX Spark, batch 1, short-context correctness, full Target graph
 
 The official GLM-5.3-Flash FP8 work in this plan remains valid bring-up and

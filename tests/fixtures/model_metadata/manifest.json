@@ -1,36 +1,6 @@
 {
   "schema_version": 1,
   "fixtures": {
-    "glm53-753b-fp8-native-graph.json": {
-      "repository_file": "tests/fixtures/model_metadata/glm53-753b-fp8-native-graph.json",
-      "compression": "none",
-      "raw_bytes": 31446,
-      "raw_sha256": "9e44e039587301fcb4f07961b4eb39e586e09d486be4a066aa5b5c560c1c7404",
-      "recovery_source": {
-        "host": "spark-2a59",
-        "path": "/home/null/Code/github/vibe-agi/mirage-claude/reports/glm53-753b-fp8-native-graph.json"
-      }
-    },
-    "glm53-753b-model-plan-contracts.json": {
-      "repository_file": "tests/fixtures/model_metadata/glm53-753b-model-plan-contracts.json",
-      "compression": "none",
-      "raw_bytes": 7263,
-      "raw_sha256": "eaa10edf5cf5456e7654b0ab80f41cf04a180868c77471bd87d310ef165309c1",
-      "recovery_source": {
-        "host": "spark-2a59",
-        "path": "/home/null/Code/github/vibe-agi/mirage-claude/reports/glm53-753b-model-plan-contracts.json"
-      }
-    },
-    "glm53-753b-fp8-transform-oracle.json": {
-      "repository_file": "tests/fixtures/model_metadata/glm53-753b-fp8-transform-oracle.json",
-      "compression": "none",
-      "raw_bytes": 2701,
-      "raw_sha256": "ad2f3e348c7f699970c9b8d751302fb0efa371a514ae7d75f560f3b586115578",
-      "recovery_source": {
-        "host": "spark-2a59",
-        "path": "/home/null/Code/github/vibe-agi/mirage-claude/reports/glm53-753b-fp8-transform-oracle.json"
-      }
-    },
     "deepseek-v41-flash-admission-20260919/inspection.json": {
       "repository_file": "tests/fixtures/model_metadata/deepseek-v41-flash-admission-20260919/inspection.json.gz",
       "compression": "gzip",

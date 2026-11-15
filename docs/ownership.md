@@ -2,7 +2,7 @@
 
 The Flash command and numerical split below are **historical ownership-pilot
 examples**, not the formal Target or current acceptance gate. The current
-authority is [official GLM-5.3 753B](plans/glm53-753b-exact-mode.md): pinned FP8
+authority is official GLM-5.3 753B: pinned FP8
 revision `187fb9fff6319062325ff825627ef6db084d9bc6`, 19,200 Experts and a 96 GiB
 execution gate. Dual-node transport remains downstream of native single-layer
 and model correctness; no current two-node execution is claimed here.

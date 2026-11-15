@@ -1,7 +1,7 @@
 // Build-only experiment linkage: --wrap affects direct references from linked
 // Mirage objects, not CUDA/libc shared-library internals or Driver allocations.
 #include "pool_post_create_audit.hpp"
-#include "../../../experiments/glm_moe_dsa/layer0_runtime/prefix3_resource_ledger.hpp"
+#include "prefix3_resource_ledger.hpp"
 
 #include <cuda_runtime_api.h>
 #include <nlohmann/json.hpp>

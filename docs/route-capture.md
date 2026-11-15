@@ -16,7 +16,7 @@ Start an isolated vLLM profile with:
 
 For the selected GLM EXL3 Proxy, scientific capture also requires
 `EXL3_FUSED_MOE=0`. The fused path failed the repeatability gate; see
-[experiments/glm53-route-repeatability.md](experiments/glm53-route-repeatability.md).
+experiments/glm53-route-repeatability.md.
 
 Then capture the same raw prompts from Proxy and Target:
 

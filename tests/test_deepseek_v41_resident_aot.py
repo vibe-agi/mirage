@@ -109,13 +109,13 @@ def test_candidate_build_and_embed_are_bound_to_full_hashes(inputs, tmp_path, mo
     header = tmp_path / 'embedded.hpp'
     aot.embed(manifest=inputs['manifest'], artifacts=inputs['output'] / 'artifacts.json',
               symbol='shared_up', output=header, cmake=Path(shutil.which('cmake')),
-              embed_script=ROOT / 'runtime/backends/glm_moe_dsa_resident/cmake/embed_cubin.cmake')
+              embed_script=ROOT / 'runtime/cmake/embed_cubin.cmake')
     artifact = next(r for r in receipt['artifacts'] if r['symbol'] == 'shared_up')
     assert artifact['cubin_sha256'] in header.read_text()
     monkeypatch.chdir(tmp_path)
     aot.embed(manifest=inputs['manifest'].relative_to(tmp_path), artifacts=(inputs['output'] / 'artifacts.json').relative_to(tmp_path),
               symbol='shared_up', output=Path('relative.hpp'), cmake=Path(shutil.which('cmake')),
-              embed_script=ROOT / 'runtime/backends/glm_moe_dsa_resident/cmake/embed_cubin.cmake')
+              embed_script=ROOT / 'runtime/cmake/embed_cubin.cmake')
     assert artifact['cubin_sha256'] in Path('relative.hpp').read_text()
     assert artifact['cubin_sha256'] != json.loads(inputs['manifest'].read_text())['sources'][0]['legacy_cubin_sha256']
 
@@ -213,7 +213,7 @@ def test_engram_receipt_and_embedded_exports_are_exact(inputs, tmp_path):
     header = tmp_path / 'engram.hpp'
     aot.embed(manifest=inputs['manifest'], artifacts=inputs['output'] / 'artifacts.json',
               symbol='engram_hash', output=header, cmake=Path(shutil.which('cmake')),
-              embed_script=ROOT / 'runtime/backends/glm_moe_dsa_resident/cmake/embed_cubin.cmake')
+              embed_script=ROOT / 'runtime/cmake/embed_cubin.cmake')
     for actual in record['entries'].values(): assert actual in header.read_text()
     record['entries']['update_cache'] = 'wrong'
     receipt['artifact_set_id'] = aot.identity(aot.SCHEMA, {'recipe_id': receipt['recipe_id'], 'artifacts': receipt['artifacts']})
@@ -229,7 +229,8 @@ def test_embedding_reuses_original_legacy_pin(tmp_path):
     source = tmp_path / 'source.cu'; source.write_text('// source')
     result = subprocess.run(['cmake', f'-DINPUT={path}', f'-DSOURCE={source}',
                              f'-DOUTPUT={tmp_path / "legacy.hpp"}', '-DEXPECTED_SHA256=' + 'a' * 64,
-                             '-P', str(ROOT / 'runtime/backends/glm_moe_dsa_resident/cmake/embed_cubin.cmake')], capture_output=True, text=True)
+                             '-DNAMESPACE=mirage::backends::deepseek_v41_ffn::embedded',
+                             '-P', str(ROOT / 'runtime/cmake/embed_cubin.cmake')], capture_output=True, text=True)
     assert result.returncode != 0
     assert 'SHA-256 differs' in result.stderr
 
@@ -237,7 +238,7 @@ def test_embedding_reuses_original_legacy_pin(tmp_path):
 def cmake_configure(tmp_path, inputs, mode, evidence=None, generator='Ninja', synthetic_build=False):
     import subprocess
     wrapper = tmp_path / 'cmake-source'; wrapper.mkdir(exist_ok=True)
-    backend = tmp_path / 'cmake-backend'
+    backend = tmp_path / 'backends' / 'cmake-backend'  # ../../cmake = the embed script
     if not backend.exists():
         shutil.copytree(AOT.parent, backend, ignore=shutil.ignore_patterns('__pycache__'))
         cmake_file = backend / 'CMakeLists.txt'
@@ -247,9 +248,9 @@ def cmake_configure(tmp_path, inputs, mode, evidence=None, generator='Ninja', sy
         if synthetic_build:
             # Exercise the real build/embed commands with deliberately synthetic inputs.
             shutil.copytree(inputs['manifest'].parent.parent, backend, dirs_exist_ok=True)
-            embed_dir = tmp_path / 'glm_moe_dsa_resident/cmake'
+            embed_dir = tmp_path / 'cmake'
             embed_dir.mkdir(parents=True)
-            shutil.copyfile(ROOT / 'runtime/backends/glm_moe_dsa_resident/cmake/embed_cubin.cmake',
+            shutil.copyfile(ROOT / 'runtime/cmake/embed_cubin.cmake',
                             embed_dir / 'embed_cubin.cmake')
             with cmake_file.open('a') as stream:
                 stream.write('''

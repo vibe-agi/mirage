@@ -1,9 +1,0 @@
-g++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
-Copyright (C) 2023 Free Software Foundation, Inc.
-This is free software; see the source for copying conditions.  There is NO
-warranty; not even for MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
-
-abb5b9fb1f53bad8bc363efcf131058bfc7c66f58d82ac747f99f9148e2b2494  /source/reports/glm53-753b-layer0-m2-prefix/attention-launch-trace.cpp
-3fcfd36f074f0f08dd8e5e4b37934ac87278f60a3d06ee8514c6e174d8b7e924  /out/attention-launch-trace.so
-a16363474f49afc45a862aecb57a5b623b1e1a03360a999fae48c9e8adebea8c  /source/runtime/experiments/glm_moe_dsa/indexer_topk_probe/trace.cpp
-c11d3173244e8f9446ded78a0013855c0fc493a50aba710e86f4d963b1a1f470  /out/topk-trace.so

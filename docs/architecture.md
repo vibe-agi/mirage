@@ -135,8 +135,8 @@ single layer does not demand nearly every Expert at once.
 
 The v1 Package Runtime closes routed-Expert activation; earlier one-layer pilot
 evidence is not official 753B full-layer evidence. The current authority is the
-[official GLM-5.3 753B Exact Mode plan](plans/glm53-753b-exact-mode.md), decomposed
-by the [native execution workplan](plans/glm53-753b-native-execution-workplan.md).
+official GLM-5.3 753B Exact Mode plan, decomposed
+by the native execution workplan.
 Later work depends on
 it in this order; none of these items is silently included in the completed
 Package Runtime milestone:

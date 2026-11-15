@@ -65,7 +65,7 @@ y_l=\sum_{e\in S_l(s)}g_{l,e}(s)E_{l,e}(x_l;W_{l,e}).
 
 则选中集合保持不变：任意已选分数下降至多 \(\epsilon\)，未选分数上升至多 \(\epsilon\)，两者仍不能交换。若没有 margin 条件，小误差也可能改变路由；logits 的 argmax 同理。
 
-所以高 cosine、低 RMSE、Router 权重 hash 相同，都不能单独证明所有输入的 route 或生成 token 相同。必须分别验证：存储切换等价、算子数值等价、完整状态轨迹等价。官方 FP8 与 BF16 各自匹配各自参考；二者不必输出相同。[当前验收计划](../plans/glm53-753b-exact-mode.md)
+所以高 cosine、低 RMSE、Router 权重 hash 相同，都不能单独证明所有输入的 route 或生成 token 相同。必须分别验证：存储切换等价、算子数值等价、完整状态轨迹等价。官方 FP8 与 BF16 各自匹配各自参考；二者不必输出相同。当前验收计划
 
 ## 3. 定理二：容量由同时存活的工作集决定
 
@@ -116,7 +116,7 @@ K_{\rm cache}(T)=64\lceil T/64\rceil(78\times656+21\times132)
 =64\lceil T/64\rceil\times53{,}940\ \mathrm B.
 \]
 
-1M positions 的 cache payload 约 **52.68 GiB**，还需加其他会话状态、随长度变化的 RoPE/工作区等。不能把旧 93 GiB 当作当前 Plan 的必需缓存，也不能仅凭 52.68 GiB 便宣称 1M 全流程可用。固定 64 GiB Arena 与该缓存和 Resident operand 的和已经超过 96 GiB，需要重新分配预算。此外，当前 Adapter 仅为两页×64 的 native selector specialization 提供经过测量的 workspace；其他容量没有可接受的该 Plugin 执行契约。上述 1M 数字只是结构容量外推，缩小 Arena 也不能直接使当前 Runtime 支持 1M。[当前 Adapter 公式与限制](../../src/mirage/adapters/glm_moe_dsa_plan.py)、[历史 BF16 估算](glm53-753b-full-model-graph.md)
+1M positions 的 cache payload 约 **52.68 GiB**，还需加其他会话状态、随长度变化的 RoPE/工作区等。不能把旧 93 GiB 当作当前 Plan 的必需缓存，也不能仅凭 52.68 GiB 便宣称 1M 全流程可用。固定 64 GiB Arena 与该缓存和 Resident operand 的和已经超过 96 GiB，需要重新分配预算。此外，当前 Adapter 仅为两页×64 的 native selector specialization 提供经过测量的 workspace；其他容量没有可接受的该 Plugin 执行契约。上述 1M 数字只是结构容量外推，缩小 Arena 也不能直接使当前 Runtime 支持 1M。当前 Adapter 公式与限制、历史 BF16 估算
 
 ## 4. 定理三：稀疏计算不能消除必须读取的字节
 
@@ -259,7 +259,7 @@ T_{l,\rm IO}\ge\max_j D_{l,j}/B_j.
 | 完整 753B Mirage 能连续精确生成 | 当前工作计划仍在完成 0/3/6 代表层和相关门槛 | 尚未完成 |
 | 预测提高目标 workload 的最终吞吐 | 目前主要是 correspondence/coverage 工具 | 尚需真正带时序和 I/O 的测量 |
 
-来源：[单层验收](../experiments/package-runtime-v1.md)、[stress 收据](../../reports/package-runtime-v1-stress.json)、[当前 native workplan](../plans/glm53-753b-native-execution-workplan.md)。历史 layer-streamed vLLM 完整参考是数值基准，不是 Mirage 完整 Runtime 的验收替代品。
+来源：[单层验收](../experiments/package-runtime-v1.md)、[stress 收据](../../reports/package-runtime-v1-stress.json)、当前 native workplan。历史 layer-streamed vLLM 完整参考是数值基准，不是 Mirage 完整 Runtime 的验收替代品。
 
 工程上支持现有优先级：冻结一致参考 → 真实 Package/ModelRuntime 代表层 → 全图及连续 token → 全部资源与性能测量 → 再评价预测/分布式。无需为这份理论分析改变现有验收门或扩建另一套 Runtime。
 

@@ -1,22 +1,15 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import tempfile
 import unittest
 from pathlib import Path
 
-from frozen_metadata import read_frozen
-from test_execution_package import _fixture, _router_inspection
-from test_glm_moe_dsa_compiler import _glm_moe_dsa_fixture
 from test_model_package import _plan
 
-from mirage.adapters.glm_moe_dsa import GlmMoeDsaCompilerAdapter
 from mirage.compiler import (
     CompilerRegistry,
-    ExpertCompileRequest,
     ModelPlanCompileRequest,
-    RouterCompileRequest,
     default_compiler_registry,
 )
 from mirage.errors import MirageError
@@ -98,26 +91,9 @@ class CompilerRegistryTest(unittest.TestCase):
             with self.assertRaisesRegex(MirageError, "duplicate field: adapter"):
                 registry.resolve(root)
 
-    def test_default_registry_detects_glm5_next_fixture(self) -> None:
-        with tempfile.TemporaryDirectory() as raw:
-            root = Path(raw)
-            _, source, _ = _fixture(root)
-            adapter = default_compiler_registry().resolve(source)
-        self.assertEqual(adapter.adapter_id, "glm5-next")
-
-    def test_default_registry_detects_official_glm_moe_dsa(self) -> None:
-        with tempfile.TemporaryDirectory() as raw:
-            root = Path(raw)
-            (root / "config.json").write_text(
-                json.dumps(
-                    {
-                        "architectures": ["GlmMoeDsaForCausalLM"],
-                        "model_type": "glm_moe_dsa",
-                    }
-                )
-            )
-            adapter = default_compiler_registry().resolve(root)
-        self.assertEqual(adapter.adapter_id, "glm-moe-dsa")
+    def test_default_registry_has_no_adapter(self) -> None:
+        with self.assertRaisesRegex(MirageError, "no Offline Compiler Adapter is registered"):
+            default_compiler_registry()
 
     def test_unrelated_synthetic_adapter_uses_the_same_plan_contract(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
@@ -147,138 +123,6 @@ class CompilerRegistryTest(unittest.TestCase):
         self.assertEqual(
             {domain["expert_kernel_id"] for domain in plan["routed_domains"]},
             {"fixture.expert.bf16"},
-        )
-
-    def test_glm_moe_dsa_adapter_uses_its_own_expert_kernel(self) -> None:
-        with tempfile.TemporaryDirectory() as raw:
-            root = Path(raw)
-            manifest, source, experts = _glm_moe_dsa_fixture(root)
-            adapter = default_compiler_registry().resolve(source)
-            package = adapter.compile_experts(
-                ExpertCompileRequest(
-                    manifest=manifest,
-                    source_root=source,
-                    output_dir=root / "experts",
-                    owner="local",
-                    experts=experts,
-                    target_sm="sm_121",
-                    alignment=64,
-                )
-            )
-        self.assertEqual(
-            package.kernel_id,
-            "glm_moe_dsa.fp8_routed_expert.v1",
-        )
-
-    def test_official_glm_moe_dsa_graph_compiles_complete_model_plan(self) -> None:
-        graph_payload = read_frozen("glm53-753b-fp8-native-graph.json")
-        graph = json.loads(graph_payload)
-        adapter = GlmMoeDsaCompilerAdapter()
-        plan = adapter.compile_model_plan(
-            ModelPlanCompileRequest(
-                graph=graph,
-                graph_sha256=hashlib.sha256(graph_payload).hexdigest(),
-                model_id="zai-org/GLM-5.3",
-                revision="187fb9fff6319062325ff825627ef6db084d9bc6",
-                source_layout_sha256=(
-                    "395d1b9e5efbd01780a774f9461668ee70cc61a611d0479a05ada9b44bcfcbbb"
-                ),
-                tokenizer_sha256=(
-                    "19e773648cb4e65de8660ea6365e10acca112d42a854923df93db4a6f333a82d"
-                ),
-                checkpoint_storage_dtype="fp8",
-                target_sm="sm_121",
-                max_sessions=1,
-                max_positions=128,
-            )
-        )
-        self.assertEqual(len(plan["routed_domains"]), 75)
-        self.assertEqual(
-            sum(item["expert_count"] for item in plan["routed_domains"]),
-            19_200,
-        )
-        validation = validate_model_plan(plan)
-        self.assertEqual(validation.max_positions, 128)
-        # Physical native 64-position tiles: 78 MLA caches, 21 full indexer
-        # caches, plus one BF16 residual. Not the old graph's BF16 estimate.
-        self.assertEqual(
-            validation.session_state_bytes,
-            78 * 2 * 41_984 + 21 * 2 * 8_448 + 6_144 * 2,
-        )
-        k_norm_views = [
-            view
-            for view in plan["resident_operands"]
-            if ".indexer.k_norm." in view["view_id"]
-        ]
-        self.assertEqual(len(k_norm_views), 42)
-        self.assertTrue(all(view["dtype"] == "fp32" for view in k_norm_views))
-        self.assertEqual(sum(view["bytes"] for view in k_norm_views), 21_504)
-
-    def test_official_bf16_plan_accounts_for_resident_load_time_casts(self) -> None:
-        graph_payload = read_frozen("glm53-753b-fp8-native-graph.json")
-        graph = json.loads(graph_payload)
-        plan = GlmMoeDsaCompilerAdapter().compile_model_plan(
-            ModelPlanCompileRequest(
-                graph=graph,
-                graph_sha256=hashlib.sha256(graph_payload).hexdigest(),
-                model_id="zai-org/GLM-5.3-BF16",
-                revision="304b8051cfb2b260b61ce0cbe330e02a98e73639",
-                source_layout_sha256="a" * 64,
-                tokenizer_sha256=(
-                    "19e773648cb4e65de8660ea6365e10acca112d42a854923df93db4a6f333a82d"
-                ),
-                checkpoint_storage_dtype="bf16",
-                target_sm="sm_121",
-                max_sessions=1,
-                max_positions=128,
-            )
-        )
-        validation = validate_model_plan(plan)
-        source_checkpoint_resident_bytes = 37_202_615_808
-        self.assertEqual(validation.resident_operand_bytes, 37_202_642_944)
-        self.assertEqual(
-            validation.resident_operand_bytes - source_checkpoint_resident_bytes,
-            10_752 + 128 * 64 * 2,  # FP32 norm cast + derived BF16 RoPE table
-        )
-        self.assertEqual(len(plan["routed_domains"]), 75)
-        self.assertEqual(
-            {domain["expert_kernel_id"] for domain in plan["routed_domains"]},
-            {"glm_moe_dsa.bf16_routed_expert.v1"},
-        )
-
-    def test_glm_adapter_emits_versioned_kernel_contracts(self) -> None:
-        with tempfile.TemporaryDirectory() as raw:
-            root = Path(raw)
-            manifest, source, expert = _fixture(root)
-            adapter = default_compiler_registry().resolve(source)
-            expert_package = adapter.compile_experts(
-                ExpertCompileRequest(
-                    manifest=manifest,
-                    source_root=source,
-                    output_dir=root / "experts",
-                    owner="a",
-                    experts=(expert,),
-                    target_sm="sm_121",
-                    alignment=64,
-                )
-            )
-            router = adapter.compile_router(
-                RouterCompileRequest(
-                    inspection=_router_inspection(source),
-                    source_root=source,
-                    output_dir=root / "router",
-                    layer_id=3,
-                    target_sm="sm_121",
-                    alignment=64,
-                )
-            )
-        self.assertEqual(
-            expert_package.kernel_id,
-            "glm5-next-fp8-block128-swiglu-w8a8-pilot-v1",
-        )
-        self.assertEqual(
-            router.kernel_abi,
-            "glm-sigmoid-topk-router-bf16-fp32acc-v1",
         )
 
 

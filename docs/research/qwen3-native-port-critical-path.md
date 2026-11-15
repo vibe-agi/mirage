@@ -181,15 +181,15 @@ Existing Mirage seams to reuse:
 - [`aot_freeze_support.py`](../../runtime/backends/deepgemm_aot/tools/aot_freeze_support.py):
   exact compiler-command/source checks, cubin/ELF/no-PTX checks, attributed
   artifacts and atomic publication. Caller supplies shape/entry policy.
-- [`DriverKernelBundle`](../../runtime/backends/deepgemm_aot/src/driver_bundle.cpp):
+- `DriverKernelBundle`:
   preloaded module/function ownership, by-value TMA arguments, capacity/alias
-  checks and launch. Its [receipt reader](../../runtime/backends/deepgemm_aot/src/receipt.cpp)
-  and [historical freezer](../../runtime/backends/deepgemm_aot/tools/freeze_w2_m1_bundle.py)
+  checks and launch. Its receipt reader
+  and historical freezer
   currently accept only GLM W13/W2, M=1, split-K=1. They are not Qwen admission.
-- The [GLM QKV backend](../../runtime/backends/glm_moe_dsa_resident/qkv_a/src/plugin.cpp)
+- The GLM QKV backend
   demonstrates quant → GEMM → FP32 partials → reduction → split outputs,
   preallocated in 32,768 bytes. Its N=2624/K=6144/F=2 and offsets are evidence
-  for that old shape only. The [O backend](../../runtime/backends/glm_moe_dsa_resident/attention_output/src/plugin.cpp)
+  for that old shape only. The O backend
   demonstrates the separate F=1/no-partials route for another old shape.
 
 One concrete reuse hazard: Qwen W2 K=768 has six groups of 128, requiring
@@ -244,7 +244,7 @@ These are not interchangeable merely because all use the word SiLU. The actual
 DeepGemmExperts E8M0 branch directly selects the packed kernel independently of
 the generic graph-fusion flag. Its default alpha=1/beta=0/no-clamp path is what
 must be reproduced if confirmed in the executed grouped call. Existing Mirage
-[routed glue](../../runtime/backends/deepgemm_aot/routed/cuda/routed_m1_glue.cu)
+routed glue
 already has the FP32 product → one BF16 round pattern, but still needs Qwen
 shape/tail and numerical qualification. Preserve normal vLLM as the oracle;
 do not turn off fusion or switch to standalone BF16 as the acceptance reference.

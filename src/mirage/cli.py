@@ -48,7 +48,6 @@ from .trace_io import (
     write_trace,
 )
 from .vllm_adapter import decode_response
-from .vllm_patch import patch_routed_experts_capturer
 
 _BYTE_UNITS = {
     "": 1,
@@ -348,12 +347,6 @@ def _capture_openai(args: argparse.Namespace) -> int:
     print(
         f"requests={summary.requests} events={summary.events} output={summary.output}"
     )
-    return 0
-
-
-def _patch_vllm_capture(args: argparse.Namespace) -> int:
-    result = patch_routed_experts_capturer(args.file)
-    print(f"result={result} file={args.file}")
     return 0
 
 
@@ -759,13 +752,6 @@ def build_parser() -> argparse.ArgumentParser:
     capture.add_argument("--raw-dir", type=Path)
     capture.add_argument("--timeout", type=float, default=900.0)
     capture.set_defaults(handler=_capture_openai)
-
-    patch_capture = subparsers.add_parser(
-        "patch-vllm-capture",
-        help="patch vLLM route capture for uniform MLA KV groups",
-    )
-    patch_capture.add_argument("--file", type=Path, required=True)
-    patch_capture.set_defaults(handler=_patch_vllm_capture)
 
     ownership = subparsers.add_parser(
         "plan-ownership",

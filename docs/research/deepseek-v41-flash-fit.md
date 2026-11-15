@@ -141,8 +141,8 @@ GB 为十进制。基础来源同上 DeepSeek config、`Linear`、
 其主图有 75 个 routed 层，每层 Top-8。现有 CUDA-ready block 为
 38,043,648 B，故一次完整 decode 的 routed 逻辑块量为
 `75×8×38,043,648 = 22,826,188,800 B`。
-[GLM 计划](../plans/glm53-753b-exact-mode.md)，
-[最终物理布局](glm53-753b-full-model-graph.md)。
+GLM 计划，
+最终物理布局。
 DeepSeek 的 4.512 GB 是 reference 压缩布局估算，GLM 的 22.826 GB 是已建
 Package 块量；未来 DeepSeek native padding 尚未知。这支持约五倍 routed
 工作集差异的方向判断，**不是五倍速度、五倍 SSD 流量降幅或公平实测结果**。
@@ -154,7 +154,7 @@ GLM 最近实验实际换入 **5.956548 GB/decode step**，已受 cache hits 影
 Main 检查 `src/mirage/adapters/`，当前为 GLM/Qwen 家族，未有 V4.1 Adapter。
 GLM Plan 的 sigmoid Router、MLA/DSA、普通残差及 FP8 Expert 不能通过改模型
 名称变成 V4.1 的 sqrt-softplus Router、CSA2、mHC、Engram 与 FP4 Expert。
-[现有 GLM Plan](../../src/mirage/adapters/glm_moe_dsa_plan.py)。
+现有 GLM Plan。
 可保持 Adapter → Package → Generic Runtime → Plugin 架构不变，但不能
 假设当前全部接口与 Plugin 已覆盖这些新状态和算子。
 

@@ -231,10 +231,10 @@ alone is not sufficient to establish identical effective numerical execution.
 | Existing norm, dense GEMM, embedding/logit and gated-Expert building blocks where their descriptors/math truly match | Q/K width-128 norm, 32/4 GQA with its KV state, ordinary RoPE, softmax Router and selected FP8 finalization; old MLA/DSA or sigmoid Router cannot substitute |
 | Offline provenance, finalizer oracle and licenses/source-revision process | Old GLM weights, receipts, workspace constants and numerical references do not qualify a Qwen operator |
 
-Local evidence: [Driver launch descriptor](../../runtime/backends/deepgemm_aot/include/mirage/backends/deepgemm_aot/driver_bundle.hpp),
-[fixed receipt admission](../../runtime/backends/deepgemm_aot/src/receipt.cpp)
+Local evidence: Driver launch descriptor,
+fixed receipt admission
 (`expected_shape`, currently around lines 498–518),
-[physical scale capacity check](../../runtime/backends/deepgemm_aot/src/driver_bundle.cpp)
+physical scale capacity check
 (around lines 233–245). In particular, require the full TMA-padded scale
 footprint, not its logical strided span; do not reuse GLM's 192/64-byte values
 for different K dimensions. Keep all public contracts v1. Reuse upstream native

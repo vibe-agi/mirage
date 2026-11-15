@@ -253,10 +253,10 @@ if(TARGET mirage_package_runtime AND TARGET mirage_cuda_runtime_api)
                                MIRAGE_EXPERIMENT_POOL_POST_CREATE=1)
     target_compile_options(mirage_model_package_pool_failure_harness PRIVATE
                            "$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic;-Werror>")
-    # Reuse the existing pure direct-call ledger without moving its source or
-    # making it a public Runtime Interface. Only this experiment includes it.
+    # The pure direct-call ledger (tests/prefix3_resource_ledger.hpp) is not a
+    # public Runtime Interface. Only this experiment includes it.
     target_include_directories(mirage_model_package_pool_failure_harness PRIVATE
-                               ${CMAKE_CURRENT_SOURCE_DIR}/../../experiments/glm_moe_dsa/layer0_runtime)
+                               ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     target_link_libraries(mirage_model_package_pool_failure_harness PRIVATE
                           mirage_model_runtime_candidate mirage_cuda_runtime_api
                           mirage_package_runtime nlohmann_json::nlohmann_json)

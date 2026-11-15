@@ -1,6 +1,6 @@
 # Frozen model metadata
 
-These 15 original JSON files make the GLM, Qwen3 and DeepSeek-V4.1 contract
+These 12 original JSON files make the Qwen3 and DeepSeek-V4.1 contract
 tests reproducible from a clean checkout. They contain model configuration,
 tensor/header inventories and retained native proof receipts; no model weights
 or credentials are included. Existing numerical and frozen digest assertions

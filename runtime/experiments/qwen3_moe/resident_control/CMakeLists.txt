@@ -7,15 +7,15 @@ endif()
 add_subdirectory(../dual_node ${CMAKE_CURRENT_BINARY_DIR}/dual_node)
 if(NOT TARGET mirage_full_target_token_driver)
   add_library(mirage_full_target_token_driver STATIC
-    ../../glm_moe_dsa/full_target_runtime/generation.cpp)
+    ../../../modules/full_target_runtime/generation.cpp)
   target_compile_features(mirage_full_target_token_driver PUBLIC cxx_std_20)
   target_include_directories(mirage_full_target_token_driver PUBLIC
-    ../../glm_moe_dsa/full_target_runtime)
+    ../../../modules/full_target_runtime)
   target_link_libraries(mirage_full_target_token_driver PUBLIC mirage_model_runtime_candidate)
   target_compile_options(mirage_full_target_token_driver PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()
 add_executable(mirage_qwen3_generation_contract_test
-  ../../glm_moe_dsa/full_target_runtime/generation_test.cpp)
+  ../../../modules/full_target_runtime/generation_test.cpp)
 target_link_libraries(mirage_qwen3_generation_contract_test PRIVATE mirage_full_target_token_driver)
 target_compile_options(mirage_qwen3_generation_contract_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
 add_test(NAME mirage_qwen3_generation_contract_test COMMAND mirage_qwen3_generation_contract_test)

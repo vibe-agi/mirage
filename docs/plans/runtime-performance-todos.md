@@ -4,7 +4,7 @@
 **当前唯一执行队列：[DeepSeek-V4.1-Flash 计划与 Todos](deepseek-v41-flash-bringup.md)。**
 下文保留历史范围；未完成项不因此通过，也不再自动恢复 GLM/Qwen 性能队列。
 
-更新：2026-09-12（SG）。F1–F6 已通过，[最终验收与证据](../../reports/glm53-753b-full-target-bringup/final-acceptance.md)。当前计划：[完整常驻模型与vLLM的执行效率对照](fully-resident-engine-comparison.md)。旧[N节点优化计划](glm53-dual-node-exact-performance.md)已按用户最新指令暂停，保留未完成状态，不再自动推进其小优化。
+更新：2026-09-12（SG）。F1–F6 已通过，[最终验收与证据](../../reports/glm53-753b-full-target-bringup/final-acceptance.md)。当前计划：[完整常驻模型与vLLM的执行效率对照](fully-resident-engine-comparison.md)。旧N节点优化计划已按用户最新指令暂停，保留未完成状态，不再自动推进其小优化。
 只有证据可复核才勾选；本清单不替代原M4/M5/M6门。
 
 ## 当前主线：先定位基础执行效率的大头问题
@@ -230,7 +230,7 @@ F3b原生文本并行，F6前交付，不阻挡token-ID首跑；完整activation
 
 ## Layers 3/6 集成批次
 
-历史阶段与保留验收：[真实Package到layers3/6](glm53-layer36-native-integration.md)。
+历史阶段与保留验收：真实Package到layers3/6。
 下文「下一项」「随后」「本轮Goal」均对应旧C1–C6批次，不覆盖上面的新主线；
 未完成的失败/压力项不是全量首跑的全部前置，仍须在后续正式验收中闭合。
 
@@ -279,7 +279,7 @@ F3b原生文本并行，F6前交付，不阻挡token-ID首跑；完整activation
   Main与独立Review重核全部artifact；新root control `1074f36e…`、candidate `f62eb5a6…`。这是编译/绑定证据，不是重复数值门。
 - [x] C4/Main：上述两组w13单投影分别通过Release、ASan/UBSan/LSan、memcheck，6次均4096/4096 BF16 bit-exact、11个非法descriptor拒绝；两个device日志零错误/泄漏。
 - [x] C4/Main：单投影Oracle后，每variant固定8个fresh进程×最多64步；候选8/8、512步一致且35角色与冻结参考完全相同；control 6/8漂移（其中一轮首帧即错误），全部保留。独立raw审计 `44233088…`，不是C4总门。
-- [x] C4/Main：上述候选的正常p0三模式及47项CTest回归，去掉新增workspace诊断但保留原35-role观测；三模式各4完整步、35角色全bit-exact，真实37→49 producer/consumer闭合、reset/资源退役和device 0/0通过。[正常p0审计](../../reports/glm53-753b-prefix3-native/w13-normal-p0.json) `5cc4bc2b…`；仅解锁后续0..64，C4总门不勾选。
+- [x] C4/Main：上述候选的正常p0三模式及47项CTest回归，去掉新增workspace诊断但保留原35-role观测；三模式各4完整步、35角色全bit-exact，真实37→49 producer/consumer闭合、reset/资源退役和device 0/0通过。正常p0审计 `5cc4bc2b…`；仅解锁后续0..64，C4总门不勾选。
 - [ ] C4/Main：从空KV连续0..64、两Session/reset；真实layer2→3索引生产消费证明及错误前驱负例。
   - [x] S0/Main+B+C：正常 p0 独立 raw/JUnit 审计通过；重新认证原 65×27 项，不重跑原参考；冻结 row27 的跨位置原始 residual 合同。
   - [x] S1/B+Main：新 p1..64 MoE/tail 补采及 host 测试，保留 p0 helper/receipt；新receipt `ffb41cd4…`，两个fresh worker完整27 binary一致，3520 artifact/64 source/cuBLAS同配置经独立复核。Main实际全35比对和独立raw切片一致；不是native重复性通过。
@@ -326,7 +326,7 @@ F3b原生文本并行，F6前交付，不阻挡token-ID首跑；完整activation
   每进程4步/2次reset/2 sessions；输出322056B，设备零错误/泄漏。非零位置和完整P6仍待N3。
   [新证据](../../reports/glm53-753b-plan-review/layer0-package-native-review.json)
 - [x] N2b/Main：真实Plugin同stream快照六state共145920B与原Worker逐字节一致；5组native全过，
-  Release/san各41/41 CTests，memcheck零错误/泄漏；新[证据](../../reports/glm53-753b-layer0-state/README.md)
+  Release/san各41/41 CTests，memcheck零错误/泄漏；新证据
   `02bb0ad2…`。仅单顺序caller/position0，不是非零、并发probe或完整P6。
 
 R1a首个真实样本对照：固定decay=.99、空初态、8–256 slots。16槽少读约15.14%，
@@ -344,7 +344,7 @@ R1a首个真实样本对照：固定decay=.99、空初态、8–256 slots。16�
 - [ ] R2：先预算再采集官方参考路由；公开/私有、teacher-forced/decode分开。
 - [ ] R3：保留-only/预取-only/结合的同预算对照，内容/会话族train/validation/test防泄漏。
 - [ ] R3：最近路由/热度/先验计数，报告读量、整Top-K、及时性和浪费。
-- [x] N3/设计：Main复核[非零位置/shared契约](../research/layer0-nonzero-position-contract-review.md)，
+- [x] N3/设计：Main复核非零位置/shared契约，
   确认selector/MLA混用length=1、两种cache packing、真实shared producer和现有参考边界。
 - [x] N3a/六state连续门：N2b通过后，在既有128-capacity Package上实际递进0..64，Query位置、selector因果长度、
   Sparse有效count一起闭合；逐步比原52c/671的hidden/residual/Top-K/全cache，跨63→64和reset。
@@ -355,7 +355,7 @@ R1a首个真实样本对照：固定decay=.99、空初态、8–256 slots。16�
   - [x] 新build `c9bfb131…`，两套41/41 CTests；验收脚本11项独立测试与Ruff通过。
   - [x] 新候选完整position0五组回归；65位置Release/ASan+UBSan/memcheck逐字节一致，
     各260整Plan步/2 sessions/2 resets，设备零错误/泄漏；新receipt `22e01912…`。
-    [候选与证据范围](../../reports/glm53-753b-layer0-sequence/README.md)
+    候选与证据范围
 
 - [x] N3a/伴随算子与本组注入门：同一冻结profile、真实调用的bounded capture，补p1/63/64 normalized Q、
   完整73728B Query、index-Q/adjusted weights、有效logits与Sparse defined outputs直接对照；
@@ -369,7 +369,7 @@ R1a首个真实样本对照：固定decay=.99、空初态、8–256 slots。16�
     不读取未定义Sparse planes，不上传参考tensor，不改通用Runtime/公开ABI。
   - [x] 新build `5504f5d7…`的Release/san各42/42 CTests；三模式原生连续输出10,150,308B逐字节一致，
     各260完整Plan步/2 sessions/2 resets，设备零错误/泄漏。Main独立从原始artifact重建期望并比较三份raw，
-    新receipt `a31e5b7b…`；[伴随证据与待验收范围](../../reports/glm53-753b-layer0-intermediates/README.md)。
+    新receipt `a31e5b7b…`；伴随证据与待验收范围。
   - [x] producer-negative：在真实执行路径验证错误length、future/越界ID、物理页置换可被发现；
     区分Plugin host admission与设备内容契约，不故意发起越界访问、不把正例数值相等当负例通过。
     - [x] 私有故障 wrapper 的 Main/独立 Review；先复现并修复 non-owning owner、非 sticky 错误、

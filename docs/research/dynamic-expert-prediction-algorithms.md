@@ -65,7 +65,7 @@ Pre-Attention Expert Prediction 研究了利用同层 attention 前激活、两�
 
 **结论：可作为早期预取方案，值得加入对照实验。推荐“输入嵌入与上下文做早期预测，执行过程中再用中间状态修正”，目前没有 GLM 实测证明其命中率或提速。**
 
-现有 GLM Plan 首先用 token IDs 产生 `activation.embedding`，随后执行各层；真实 Router 的输入是该层 attention、残差和归一化之后的 `ffn_input`。因此，原始词嵌入不是深层 Router 的真实输入，直接在它上面运行 Router 只能作为预测。[Embedding 与 Router 的实际图连接](../../src/mirage/adapters/glm_moe_dsa_plan.py)
+现有 GLM Plan 首先用 token IDs 产生 `activation.embedding`，随后执行各层；真实 Router 的输入是该层 attention、残差和归一化之后的 `ffn_input`。因此，原始词嵌入不是深层 Router 的真实输入，直接在它上面运行 Router 只能作为预测。Embedding 与 Router 的实际图连接
 
 固定模型及数值实现后，某个已知 token 在各层的路由由已知上下文和计算状态决定，从输入到路由的函数存在；但这不证明存在一个足够小、足够快且足够准确的近似模型。需要区分三种输入：
 
@@ -302,7 +302,7 @@ u_{l,e}^{W}=\sum_{t\in W}\mathbf 1\{e\in S_{l,t}\}.
 
 #### Router 权重很小，但其输入依赖前面实际计算
 
-GLM 的 Router 分布在各个 MoE 层。当前 Plan 中，Router 消费本层 Attention、残差和归一化产生的 `post_norm`；选中的 routed experts 与 shared expert 产生 `layer_output`，随后成为下一层的输入。保存全部 Router 的权重，不等于已经得到各层正确的 Router 输入。[实际 GLM 执行图](../../src/mirage/adapters/glm_moe_dsa_plan.py)
+GLM 的 Router 分布在各个 MoE 层。当前 Plan 中，Router 消费本层 Attention、残差和归一化产生的 `post_norm`；选中的 routed experts 与 shared expert 产生 `layer_output`，随后成为下一层的输入。保存全部 Router 的权重，不等于已经得到各层正确的 Router 输入。实际 GLM 执行图
 
 下面省略残差、归一化和 shared expert 细节，只表达相关依赖：
 

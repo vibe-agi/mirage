@@ -33,15 +33,16 @@ if(MIRAGE_QWEN3_MOE_QK_ROPE_ENABLE_CUDA)
       message(FATAL_ERROR "Frozen QK/RoPE ${extension} SHA-256 differs")
     endif()
   endforeach()
-  # Existing generic embedding mechanism is reused verbatim, including its
-  # legacy private C++ data namespace. No reference arithmetic is regenerated.
-  set(qk_embed "${CMAKE_CURRENT_SOURCE_DIR}/../../glm_moe_dsa_resident/cmake/embed_cubin.cmake")
+  # The shared embedding script is reused verbatim; the embedded data lives in
+  # the Qwen3 namespace. No reference arithmetic is regenerated.
+  set(qk_embed "${CMAKE_CURRENT_SOURCE_DIR}/../../../cmake/embed_cubin.cmake")
   set(qk_original "${MIRAGE_QWEN3_MOE_QK_AOT_DIR}/triton_red_fused_2.cubin")
   set(qk_original_source "${MIRAGE_QWEN3_MOE_QK_AOT_DIR}/triton_red_fused_2.source")
   set(qk_original_header "${CMAKE_CURRENT_BINARY_DIR}/qk_rope_cubin.hpp")
   add_custom_command(OUTPUT "${qk_original_header}"
     COMMAND "${CMAKE_COMMAND}" "-DINPUT=${qk_original}" "-DSOURCE=${qk_original_source}"
-      "-DOUTPUT=${qk_original_header}" -DSYMBOL_PREFIX=qwen3_qk_original -P "${qk_embed}"
+      "-DOUTPUT=${qk_original_header}" -DSYMBOL_PREFIX=qwen3_qk_original
+      -DNAMESPACE=mirage::backends::qwen3_moe_resident::embedded -P "${qk_embed}"
     DEPENDS "${qk_original}" "${qk_original_source}" "${qk_embed}" VERBATIM)
   set(qk_prepare_source "${CMAKE_CURRENT_SOURCE_DIR}/cuda/prepare_v_m1.cu")
   set(qk_prepare_cubin "${CMAKE_CURRENT_BINARY_DIR}/qk_rope_prepare.cubin")
@@ -52,7 +53,8 @@ if(MIRAGE_QWEN3_MOE_QK_ROPE_ENABLE_CUDA)
     DEPENDS "${qk_prepare_source}" VERBATIM)
   add_custom_command(OUTPUT "${qk_prepare_header}"
     COMMAND "${CMAKE_COMMAND}" "-DINPUT=${qk_prepare_cubin}" "-DSOURCE=${qk_prepare_source}"
-      "-DOUTPUT=${qk_prepare_header}" -DSYMBOL_PREFIX=qwen3_qk_prepare -P "${qk_embed}"
+      "-DOUTPUT=${qk_prepare_header}" -DSYMBOL_PREFIX=qwen3_qk_prepare
+      -DNAMESPACE=mirage::backends::qwen3_moe_resident::embedded -P "${qk_embed}"
     DEPENDS "${qk_prepare_cubin}" "${qk_prepare_source}" "${qk_embed}" VERBATIM)
   add_library(mirage_qwen3_moe_qk_rope_plugin STATIC src/plugin.cpp "${qk_original_header}" "${qk_prepare_header}")
   target_compile_features(mirage_qwen3_moe_qk_rope_plugin PUBLIC cxx_std_20)

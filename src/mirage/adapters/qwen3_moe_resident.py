@@ -15,8 +15,7 @@ from ..resident_build import (
     CompiledResidentView, ResidentBuildContract, ResidentBuildRecipe, compile_resident_package,
 )
 from ..source_reader import SourceTensorPayload
-from .glm_moe_dsa_fp8 import combine_deepgemm_scales, requantize_fp8_block_weight
-from .glm_moe_dsa_resident import _float32_to_bf16_bytes
+from .fp8_blocks import _float32_to_bf16_bytes, combine_deepgemm_scales, requantize_fp8_block_weight
 from .qwen3_moe_fp8_contract import Qwen3MoeFp8Contract
 
 _COPY = "qwen3_moe.resident.bf16_identity.v1"

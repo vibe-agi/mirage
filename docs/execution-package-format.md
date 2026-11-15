@@ -121,11 +121,11 @@ load issues one read rather than six checkpoint-layout reads.
 ## Evidence
 
 The early 16-Expert physical-layout comparison is documented in
-[the execution-layout experiment](experiments/glm53-execution-layout-io.md).
+the execution-layout experiment.
 The first direct mapped-Arena CUDA consumer is documented in
-[the SM121 kernel experiment](experiments/glm53-direct-arena-kernel.md).
+the SM121 kernel experiment.
 The Router and real Top-8 validation is documented separately as a
-[GLM5Next Adapter experiment](experiments/glm53-router-routed-layer.md).
+GLM5Next Adapter experiment.
 
 The official 753B first-Block byte oracle is
 [`glm53-753b-layer3-expert0-package-oracle.json`](../reports/glm53-753b-layer3-expert0-package-oracle.json).
@@ -133,6 +133,6 @@ The official 753B first-Block byte oracle is
 Both current W8A8 owner partitions contain 144 blocks and 3,625,058,304 bytes; the
 resident shared package contains one 25,174,016-byte block. Their final model,
 owner, SM, quantization, workspace, kernel ID, pack hash, and index hash contracts
-are [recorded together](../reports/glm53-final-package-contracts.json). Build
+are recorded together. Build
 interruption and full verification evidence is in the
 [recovery experiment](experiments/execution-build-recovery.md).

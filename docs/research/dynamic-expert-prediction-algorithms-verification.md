@@ -73,7 +73,7 @@ Top-K 的固定基数也意味着标签之间存在依赖。在同一已知信�
 
 ## 5. Embedding、上下文与未来 token：原区分正确
 
-当前 [Adapter](../../src/mirage/adapters/glm_moe_dsa_plan.py#L508) 的 embedding 节点只由 token IDs 查表产生 `activation.embedding`；同一 token 的该向量不含本次前文。真实 [Router 输入](../../src/mirage/adapters/glm_moe_dsa_plan.py#L807) 则来自 attention output、残差与 post-attention norm 后的 `ffn_input`。因此在原始 embedding 上应用 Router 或独立预测头只是提示，不等于运行真实 Router。
+当前 Adapter 的 embedding 节点只由 token IDs 查表产生 `activation.embedding`；同一 token 的该向量不含本次前文。真实 Router 输入 则来自 attention output、残差与 post-attention norm 后的 `ffn_input`。因此在原始 embedding 上应用 Router 或独立预测头只是提示，不等于运行真实 Router。
 
 原文的以下区分应保留：
 
@@ -103,7 +103,7 @@ Top-K 的固定基数也意味着标签之间存在依赖。在同一已知信�
 2. `request_fingerprint` 只哈希请求 ID。当前 train/eval ID 防重有用，却不能识别改名后的重复输入、相邻对话片段或同一模板族。新实验须按真实会话/内容族分组，单独留最终测试集；不能反复用最终测试集选择 lambda、阈值或候选预算。[请求标识](../../src/mirage/pairing.py#L12)、[现有防重](../../src/mirage/simulator.py#L173)
 3. simulator 先汇总整个 request/layer/window 的 Proxy 事件，再计算容量和集合覆盖。它没有 `available_at`、deadline、I/O 完成或跨窗口缓存状态，不能在 decode 窗口起点声称已经知道后续事件。`softmax` 只归一化捕获的候选；当前 vLLM importer 的分数还是数组顺序生成的 `top_k-rank`，不是原始 Router logits。[聚合](../../src/mirage/simulator.py#L181)、[人工 rank 分数](../../src/mirage/vllm_adapter.py#L114)
 4. 当前采集器明确是 prompt-only、`max_tokens=1`，并校验捕获 token 数等于 prompt token 数。它不能直接提供连续 decode 的因果预测数据；Python EVM 也只是同步语义参考，不是可上线的 native 预取调度器。[采集](../../src/mirage/capture_client.py#L90)、[EVM](../../src/mirage/evm.py#L64)
-5. 本层 `ffn_input` 是 attention/residual/postnorm 后的真实 Router 输入。若声明切点是 embedding 后或同层 pre-attention，却读取这个同 token 的输入，就是未来特征泄漏；等它真的可用再使用并非非法，但须按其实际、更短的提前量计量。[真实图连接](../../src/mirage/adapters/glm_moe_dsa_plan.py#L807)
+5. 本层 `ffn_input` 是 attention/residual/postnorm 后的真实 Router 输入。若声明切点是 embedding 后或同层 pre-attention，却读取这个同 token 的输入，就是未来特征泄漏；等它真的可用再使用并非非法，但须按其实际、更短的提前量计量。真实图连接
 
 原论文核对：Pre-Attention 的小预测头思路可借鉴，但其 §7.2 仍列端到端集成为后续工作，且未测试此 GLM/GB10/NVMe 组合；ExpertFlow 的确使用 T5 与逐层预测头，不是免费读取一个静态 embedding；CasMoE 摘要包含效率/质量权衡，不能把其结果直接当 Exact Mode 保证。[Pre-Attention](https://arxiv.org/html/2511.10676v1#S7.SS2)、[ExpertFlow](https://arxiv.org/html/2410.17954v1#S3.SS1)、[CasMoE](https://ojs.aaai.org/index.php/AAAI/article/view/39816)
 
