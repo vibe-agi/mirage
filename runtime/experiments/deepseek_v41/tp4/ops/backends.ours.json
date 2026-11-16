@@ -1,0 +1,10 @@
+{
+ "_comment": "Serving backends the monitor can switch between (monitor/README.md, Backends). One runs at a time: both serve on the cluster's frontend address (rank 0, port 18971) and each needs most of every machine's memory. mirage = this cluster's TP4 deployment (unit and containers come from the cluster file). sglang = the existing red-snow-fp8-rankN containers created by /home/null/red-snow-fp8-deploy-v0523/launch-node.sh; a switch only docker-stops and docker-starts them, so their mounts and arguments stay as created. typical_start_s: measured startup (sglang 477 s on 2026-11-16, sglang:startup_time_seconds); the dashboard prefers the last measured switch. start_timeout_s 900 = about twice that before a rollback.",
+ "schema": "mirage.backends.v1",
+ "backends": [
+  {"id": "mirage", "kind": "mirage", "label": "Mirage", "model": "DeepSeek-V4.1-Flash-1017 (TP4)"},
+  {"id": "sglang", "kind": "sglang", "label": "SGLang", "model": "RED-SNOW 5.3 Flash FP8 + DFlash2 (TP4)",
+   "containers": "red-snow-fp8-rank{rank}", "typical_start_s": 480, "start_timeout_s": 900,
+   "source": "https://github.com/xujinzheng/sglang/tree/red-snow-gb10"}
+ ]
+}

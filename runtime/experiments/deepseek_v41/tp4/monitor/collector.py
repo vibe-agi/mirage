@@ -14,6 +14,14 @@ name -> unit mirage-NAME.service and containers mirage-NAME-rN). Sources:
   connection hashes and any text are never stored. `[v41-speculation]` lines give tokens per verify. Requests
   stored before the model column existed get their model once from the same journal lines (ModelBackfill).
 - GET http://FRONTEND/healthz every interval (slots without their affinity ids, queue, counters, MemAvailable).
+  With SGLang serving instead: its /healthz (readiness: 200 or 503) and /metrics (Prometheus counters and gauges).
+
+Backends (--backends, default backends.json next to this file; without one only Mirage is known): the serving
+stacks that share the frontend address, one at a time. The monitor detects which one runs from the hosts' containers
+and units, applies that backend's memory floor and health check, and can switch between them (POST
+/api/backend/switch, allowed only with the secret in --control-token-file): stop what runs, drop the page cache, wait
+for the memory, start the target, wait until it is healthy, and on failure stop it and start the previous backend.
+`--plan TO` prints the per-host commands of a switch without contacting any host.
 
 Storage: t0 raw samples (default 2 days), t1 1-minute avg/min/max (45 days), t2 15-minute avg/min/max (2 years),
 requests (1 year). Standard library only.
@@ -21,6 +29,7 @@ requests (1 year). Standard library only.
 from __future__ import annotations
 
 import argparse
+import hmac
 import json
 import math
 import os
@@ -33,6 +42,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -73,9 +83,67 @@ def load_cluster(path: str) -> dict:
                  for p in m.get("ports", [])]
         hosts.append({"host": m["host"], "rank": r, "peers": [x for x in peers if x["address"]]})
     name = doc["name"]
-    return {"name": name, "ssh_user": doc.get("ssh_user"), "hosts": hosts, "frontend_host": machines[0]["host"],
+    return {"name": name, "ssh_user": doc.get("ssh_user"), "image": doc.get("image"),
+            "hosts": hosts, "frontend_host": machines[0]["host"],
             "frontend": doc.get("frontend", {}).get("listen"), "unit": "mirage-%s.service" % name,
             "container_prefix": "mirage-%s-r" % name, "container_re": r"^mirage-%s-r\d+$" % re.escape(name)}
+
+
+BACKENDS_SCHEMA = "mirage.backends.v1"
+# Per kind: health check (GET on the frontend address; json = Mirage's /healthz document with "status":"ok",
+# status = the HTTP code alone, SGLang's readiness: 200 ready, 503 starting), memory floor while it serves, and the
+# switch timeouts (Mirage's 20 minutes = autoresearch/redeploy.sh start_group).
+BACKEND_KINDS = {
+    "mirage": {"health_path": "/healthz", "health": "json", "metrics_path": None, "mem_floor_gib": RULE_H_FLOOR_GIB,
+               "start_timeout_s": 1200, "stop_timeout_s": 30},
+    "sglang": {"health_path": "/healthz", "health": "status", "metrics_path": "/metrics", "mem_floor_gib": 4.0,
+               "start_timeout_s": 1800, "stop_timeout_s": 60},
+}
+CONTAINER_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+
+
+def load_backends(path, cluster) -> list:
+    """The serving backends (README, Backends): rank r's container runs on machines[r]. Without a file: Mirage alone.
+
+    Mirage's containers and unit come from the cluster file; another kind names its containers with a {rank}
+    template. Each entry gets its kind's defaults, overridable in the file (mem_floor_gib, start_timeout_s, ...)."""
+    entries = [{"id": "mirage", "kind": "mirage", "label": "Mirage"}]
+    if path:
+        doc = json.loads(Path(path).read_text())
+        if doc.get("schema") != BACKENDS_SCHEMA:
+            raise SystemExit("%s: not a %s file" % (path, BACKENDS_SCHEMA))
+        entries = doc.get("backends") or []
+    hosts = [h["host"] for h in cluster["hosts"]]
+    out, seen = [], set()
+    for e in entries:
+        bid, kind = e.get("id", ""), e.get("kind")
+        if kind not in BACKEND_KINDS:
+            raise SystemExit("backend %r: kind must be one of %s" % (bid, ", ".join(BACKEND_KINDS)))
+        if not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", bid) or bid in seen:
+            raise SystemExit("backend id %r: lowercase letters, digits, - and _, unique" % bid)
+        seen.add(bid)
+        b = dict(BACKEND_KINDS[kind])
+        b.update({k: v for k, v in e.items() if not k.startswith("_")})
+        if kind == "mirage":
+            b["containers"] = ["%s%d" % (cluster["container_prefix"], r) for r in range(len(hosts))]
+            b["unit"] = cluster["unit"]
+        else:
+            tmpl = e.get("containers", "")
+            if "{rank}" not in tmpl:
+                raise SystemExit("backend %s: containers must be a name template with {rank}" % bid)
+            b["containers"] = [tmpl.replace("{rank}", str(r)) for r in range(len(hosts))]
+            b["unit"] = None
+        for n in b["containers"]:
+            if not CONTAINER_NAME_RE.fullmatch(n):
+                raise SystemExit("backend %s: bad container name %r" % (bid, n))
+        b["hosts"] = hosts
+        b.setdefault("label", bid)
+        b.setdefault("model", "")
+        b["name_filter"] = b["containers"][0].rstrip("0123456789")  # a `docker ps --filter name=` prefix of every rank
+        out.append(b)
+    if not out:
+        raise SystemExit("%s: no backends" % path)
+    return out
 
 
 # --------------------------------------------------------------------------------------------- parsing
@@ -115,6 +183,58 @@ SPEC_RE = re.compile(r"^\[v41-speculation\] .*?\bverifies=(\d+) .*?\bkept=(\d+)"
 def parse_spec_line(msg: str):
     m = SPEC_RE.match(msg)
     return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+PROM_LINE_RE = re.compile(r"^([A-Za-z_:][A-Za-z0-9_:]*)(?:\{(.*)\})?\s+(\S+)")
+PROM_LABEL_RE = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)="((?:[^"\\]|\\.)*)"')
+
+
+def parse_prometheus(text: str) -> dict:
+    """Prometheus text exposition -> {metric name: [(labels, value), ...]} (comments and bad lines skipped)."""
+    out = {}
+    for line in text.splitlines():
+        if not line or line[0] == "#":
+            continue
+        m = PROM_LINE_RE.match(line)
+        if not m:
+            continue
+        try:
+            v = float(m.group(3))
+        except ValueError:
+            continue
+        labels = {k: re.sub(r"\\(.)", r"\1", x) for k, x in PROM_LABEL_RE.findall(m.group(2) or "")}
+        out.setdefault(m.group(1), []).append((labels, v))
+    return out
+
+
+SGLANG_COUNTERS = (("requests", "sglang:num_requests_total"), ("prompt", "sglang:prompt_tokens_total"),
+                   ("cached", "sglang:cached_tokens_total"), ("generated", "sglang:generation_tokens_total"))
+
+
+def sglang_snapshot(m: dict) -> dict:
+    """The numbers the monitor keeps from SGLang's /metrics: per-model counters (summed over streaming / cache
+    source labels), the scheduler gauges of tensor-parallel rank 0, and the time-to-first-token sums."""
+    def total(name, model=None):
+        return sum(v for lab, v in m.get(name, [])
+                   if (model is None or lab.get("model_name") == model) and not math.isnan(v))
+
+    def gauge(name):
+        vals = [v for lab, v in m.get(name, []) if lab.get("tp_rank", "0") == "0" and not math.isnan(v)]
+        return sum(vals) if vals else None
+
+    models = sorted({lab.get("model_name", "") for _, name in SGLANG_COUNTERS for lab, _ in m.get(name, [])})
+    return {"models": {md: {k: total(name, md) for k, name in SGLANG_COUNTERS} for md in models},
+            "running": gauge("sglang:num_running_reqs"), "queued": gauge("sglang:num_queue_reqs"),
+            "token_usage": gauge("sglang:token_usage"), "spec_accept_length": gauge("sglang:spec_accept_length"),
+            "ttft_sum": total("sglang:time_to_first_token_seconds_sum"),
+            "ttft_count": total("sglang:time_to_first_token_seconds_count")}
+
+
+def counter_increase(cur, prev):
+    """Counter increase between two readings; a decrease means the server restarted and counted from zero."""
+    if cur is None or prev is None:
+        return None
+    return cur - prev if cur >= prev else cur
 
 
 class Deriver:
@@ -265,6 +385,12 @@ class Store:
                     slot REAL, cls TEXT, outcome TEXT, user INTEGER, model TEXT);
                 CREATE INDEX IF NOT EXISTS requests_ts ON requests(ts);
                 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
+                -- Token counts of a backend without request log lines (SGLang): counter increases per poll.
+                CREATE TABLE IF NOT EXISTS token_counts(ts REAL, backend TEXT, model TEXT, requests REAL, prompt REAL,
+                                                        cached REAL, generated REAL);
+                CREATE INDEX IF NOT EXISTS token_counts_ts ON token_counts(ts);
+                CREATE TABLE IF NOT EXISTS backend_events(ts REAL, frm TEXT, too TEXT, outcome TEXT, seconds REAL,
+                                                          detail TEXT);
             """)
             if "model" not in [r[1] for r in self.db.execute("PRAGMA table_info(requests)")]:
                 self.db.execute("ALTER TABLE requests ADD COLUMN model TEXT")  # databases from before 2026-11-06
@@ -333,6 +459,7 @@ class Store:
                         self.db.execute("DELETE FROM %s WHERE sid=? AND ts<?" % t,
                                         (sid, now - RETENTION_DAYS[t] * 86400))
                 self.db.execute("DELETE FROM requests WHERE ts < ?", (now - RETENTION_DAYS["requests"] * 86400,))
+                self.db.execute("DELETE FROM token_counts WHERE ts < ?", (now - RETENTION_DAYS["requests"] * 86400,))
                 self.db.execute("INSERT OR REPLACE INTO meta VALUES('pruned', ?)", (now,))
                 self.db.execute("COMMIT")
 
@@ -395,12 +522,48 @@ class Store:
         return [dict(zip(cols, r)) for r in rows], n
 
     def token_totals(self, since_list, t_to, user_only):
-        """Per window start: requests and prompt / cached / generated tokens by model name (SQL sums)."""
-        q = ("SELECT coalesce(model, ''), count(*), sum(prompt), sum(cached), sum(generated) FROM requests "
-             "WHERE ts>=? AND ts<=?" + (" AND user=1" if user_only else "") + " GROUP BY 1 ORDER BY 1")
+        """Per window start: requests and prompt / cached / generated tokens by model name (SQL sums), from Mirage's
+        request lines and the counter increases of backends without them (counted as client requests)."""
+        q = ("SELECT m, sum(n), sum(p), sum(c), sum(g) FROM ("
+             "SELECT coalesce(model, '') m, 1 n, prompt p, cached c, generated g FROM requests WHERE ts>=? AND ts<=?"
+             + (" AND user=1" if user_only else "") +
+             " UNION ALL SELECT coalesce(model, ''), requests, prompt, cached, generated FROM token_counts"
+             " WHERE ts>=? AND ts<=?) GROUP BY 1 ORDER BY 1")
         with self.lock:
-            return [[{"model": m, "requests": n, "prompt": p or 0, "cached": c or 0, "generated": g or 0}
-                     for m, n, p, c, g in self.db.execute(q, (since, t_to))] for since in since_list]
+            return [[{"model": m, "requests": n or 0, "prompt": p or 0, "cached": c or 0, "generated": g or 0}
+                     for m, n, p, c, g in self.db.execute(q, (since, t_to, since, t_to))] for since in since_list]
+
+    def put_token_counts(self, ts, backend, per_model):
+        rows = [(ts, backend, m, x["requests"], x["prompt"], x["cached"], x["generated"])
+                for m, x in per_model.items() if any(x.values())]
+        if rows:
+            with self.lock:
+                self.db.execute("BEGIN")
+                self.db.executemany("INSERT INTO token_counts VALUES(?, ?, ?, ?, ?, ?, ?)", rows)
+                self.db.execute("COMMIT")
+
+    def counter_totals(self, t_from, t_to, backend):
+        with self.lock:
+            r = self.db.execute("SELECT sum(requests), sum(prompt), sum(cached), sum(generated) FROM token_counts "
+                                "WHERE ts>=? AND ts<=? AND backend=?", (t_from, t_to, backend)).fetchone()
+        return {"requests": r[0] or 0, "prompt": r[1] or 0, "cached": r[2] or 0, "generated": r[3] or 0}
+
+    def add_backend_event(self, ts, frm, to, outcome, seconds, detail):
+        with self.lock:
+            self.db.execute("INSERT INTO backend_events VALUES(?, ?, ?, ?, ?, ?)",
+                            (ts, frm, to, outcome, seconds, (detail or "")[:500]))
+
+    def backend_events(self, limit=10):
+        with self.lock:
+            rows = self.db.execute("SELECT ts, frm, too, outcome, seconds, detail FROM backend_events "
+                                   "ORDER BY ts DESC LIMIT ?", (limit,)).fetchall()
+        return [dict(zip(("ts", "from", "to", "outcome", "seconds", "detail"), r)) for r in rows]
+
+    def last_start_seconds(self):
+        """Per backend: how long its last successful switch took (stop + start + healthy)."""
+        with self.lock:
+            rows = self.db.execute("SELECT too, seconds FROM backend_events WHERE outcome='ok' ORDER BY ts").fetchall()
+        return {to: s for to, s in rows}
 
     def unrecorded_models(self):
         """(count, oldest ts, newest ts) of requests without a model name (stored before the column existed)."""
@@ -586,7 +749,8 @@ class HostSource(Source):
     def __init__(self, mon, h):
         self.mon, self.host = mon, h["host"]
         peers = ",".join(p["address"] for p in h["peers"])
-        argv = ["python3", "-", "--interval", str(mon.args.interval), "--peers", peers]
+        argv = ["python3", "-", "--interval", str(mon.args.interval), "--peers", peers,
+                "--container-filter", ",".join(dict.fromkeys(b["name_filter"] for b in mon.backends))]
         if self.host == mon.cluster["frontend_host"] and mon.cluster.get("frontend"):
             argv += ["--frontend-port", mon.cluster["frontend"].rsplit(":", 1)[1]]  # intake stalls (probe.intake)
         if self.host == mon.local_host:
@@ -595,7 +759,7 @@ class HostSource(Source):
         else:
             super().__init__("host:" + self.host, lambda: remote(mon.cluster, self.host, argv, mon.local_host),
                              (HERE / "probe.py").read_bytes())
-        self.deriver = Deriver(mon.cluster["container_re"])
+        self.deriver = Deriver(mon.container_re)
         self.latest = None
 
     def on_line(self, line):
@@ -728,29 +892,133 @@ class ModelBackfill(threading.Thread):
             % (n, found, left, time.time() - t0))
 
 
+def http_get(url, timeout):
+    """(status, body) of a GET: HTTP error statuses are returned; no answer (nothing listening, timeout) raises."""
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+
+
 class HealthPoller(threading.Thread):
+    """Polls the serving backend's health every interval: Mirage's /healthz document, or SGLang's readiness and
+    /metrics. Which backend: the one a running switch is starting, else the one the hosts show running."""
     COUNTERS = ("requests", "completed", "failed", "cancelled", "prompt_tokens", "cached_tokens",
                 "prefilled_tokens", "generated_tokens")
 
-    def __init__(self, mon):
+    def __init__(self, mon, http=None):
         super().__init__(daemon=True, name="healthz")
         self.mon, self.prev, self.latest, self.last_error, self.last_ok = mon, None, None, None, 0.0
-        self.url = "http://%s/healthz" % mon.cluster["frontend"]
+        self.http = http or http_get
+        self.base = "http://%s" % mon.cluster["frontend"]
+        self.url = self.base + "/healthz"
+        self.backend_id = "?"
+        self.counters = {}  # backend id -> the previous counter reading (also kept in meta across restarts)
 
     def run(self):
         while True:
             t0 = time.time()
             try:
-                self.poll(t0)
+                self.poll_once(t0)
             except Exception as e:
                 self.last_error = str(e)[:200]
                 self.mon.store.put(t0, {"service/health_ok": 0})
                 self.mon.latest_values["service/health_ok"] = 0
             time.sleep(max(1.0, self.mon.args.interval - (time.time() - t0)))
 
-    def poll(self, t0):
-        with urllib.request.urlopen(self.url, timeout=5) as r:
-            d = json.loads(r.read())
+    def poll_once(self, t0):
+        b = self.mon.health_backend()
+        bid = b["id"] if b else None
+        if bid != self.backend_id:
+            self.prev, self.backend_id = None, bid  # rates never mix two backends' counters
+        if b is None:
+            self.latest = {"ts": t0, "backend": None, "status": "stopped", "backend_failure": False, "model": None,
+                           "slots": [], "busy": False, "queue_depth": None, "active": None, "queued": None,
+                           "stats": {}, "mem_available_gib": self._rank0_mem()}
+            self.last_ok, self.last_error = t0, None
+            self.mon.store.put(t0, {"service/health_ok": 0})
+            self.mon.latest_values["service/health_ok"] = 0
+            return
+        if b["health"] == "json":
+            return self.poll(t0, b)
+        return self.poll_metrics(t0, b)
+
+    def _rank0_mem(self):
+        return self.mon.latest_values.get(self.mon.cluster["frontend_host"] + "/mem/available_gib")
+
+    def poll_metrics(self, t0, b):
+        """A backend with a status-only health check and Prometheus counters (SGLang)."""
+        code, _ = self.http(self.base + b["health_path"], 5)
+        lat = time.time() - t0
+        mcode, body = self.http(self.base + b["metrics_path"], 5)
+        if mcode != 200:
+            raise RuntimeError("%s answered HTTP %d" % (b["metrics_path"], mcode))
+        snap = sglang_snapshot(parse_prometheus(body.decode("utf-8", "replace")))
+        ok = code == 200
+        v = {"service/health_ok": 1 if ok else 0, "service/healthz_ms": lat * 1000,
+             "service/busy": 1 if (snap["running"] or 0) > 0 else 0}
+        for k, name in (("running", "active"), ("queued", "queued")):
+            if snap[k] is not None:
+                v["service/" + name] = snap[k]
+        if snap["token_usage"] is not None:
+            v["service/kv_usage_pct"] = 100.0 * snap["token_usage"]
+        mem = self._rank0_mem()
+        if mem is not None:
+            v["service/mem_available_gib"] = mem
+        ttft = None
+        inc = self.increase(t0, b["id"], snap)
+        if inc:
+            dt, per_model, d_ttft_sum, d_ttft_n = inc
+            self.mon.store.put_token_counts(t0, b["id"], per_model)
+            tot = {k: sum(x[k] for x in per_model.values()) for k, _ in SGLANG_COUNTERS}
+            if dt <= 3 * self.mon.args.interval + 30:  # a baseline from before a monitor restart gives no rates
+                v["service/requests_per_min"] = tot["requests"] * 60 / dt
+                v["service/gen_tok_s"] = tot["generated"] / dt
+                v["service/prefill_tok_s"] = max(0.0, tot["prompt"] - tot["cached"]) / dt
+                if tot["prompt"]:
+                    v["service/hit_pct"] = 100.0 * tot["cached"] / tot["prompt"]
+                if tot["generated"] and snap["spec_accept_length"] is not None:
+                    v["service/spec_tokens_per_verify"] = snap["spec_accept_length"]
+                if d_ttft_n:
+                    ttft = d_ttft_sum / d_ttft_n
+                    v["service/ttft_mean_s"] = ttft
+        models = sorted(m for m in snap["models"] if m)
+        self.latest = {"ts": t0, "backend": b["id"], "status": "ok" if ok else ("starting" if code == 503 else
+                                                                                  "HTTP %d" % code),
+                       "backend_failure": False, "model": ", ".join(models) or None, "slots": [],
+                       "busy": bool(snap["running"]), "queue_depth": snap["queued"], "active": snap["running"],
+                       "queued": snap["queued"], "stats": {}, "mem_available_gib": mem,
+                       "kv_usage_pct": v.get("service/kv_usage_pct"), "spec_accept_length": snap["spec_accept_length"],
+                       "ttft_mean_s": ttft}
+        self.last_ok, self.last_error = t0, None
+        self.mon.store.put(t0, v)
+        self.mon.latest_values.update(v)
+
+    def increase(self, t0, bid, snap):
+        """Counter increases since the previous reading of this backend (the first reading after a monitor restart
+        uses the one stored in meta; none at all: baseline only): (dt, {model: increases}, ttft sum, ttft count)."""
+        prev = self.counters.get(bid)
+        if prev is None:
+            raw = self.mon.store.meta("counters:" + bid)
+            prev = json.loads(raw) if raw else None
+        cur = {"ts": t0, "models": snap["models"], "ttft_sum": snap["ttft_sum"], "ttft_count": snap["ttft_count"]}
+        self.counters[bid] = cur
+        self.mon.store.meta("counters:" + bid, json.dumps(cur))
+        if not prev or t0 <= prev["ts"]:
+            return None
+        per_model = {}
+        for m, x in snap["models"].items():
+            p = prev["models"].get(m) or {}
+            per_model[m] = {k: counter_increase(x[k], p.get(k, 0.0)) or 0.0 for k, _ in SGLANG_COUNTERS}
+        return (t0 - prev["ts"], per_model, counter_increase(snap["ttft_sum"], prev.get("ttft_sum")) or 0.0,
+                counter_increase(snap["ttft_count"], prev.get("ttft_count")) or 0.0)
+
+    def poll(self, t0, b=None):
+        code, body = self.http(self.base + (b["health_path"] if b else "/healthz"), 5)
+        if code != 200 and not body:
+            raise RuntimeError("/healthz answered HTTP %d" % code)
+        d = json.loads(body)
         lat = time.time() - t0
         v = {"service/health_ok": 1 if d.get("status") == "ok" and not d.get("backend_failure") else 0,
              "service/healthz_ms": lat * 1000}
@@ -786,7 +1054,8 @@ class HealthPoller(threading.Thread):
         self.prev = (t0, st)
         slots = [{k: s.get(k) for k in ("capacity", "tokens", "valid", "main")} | {"agent": bool(s.get("agent"))}
                  for s in d.get("slots") or []]
-        self.latest = {"ts": t0, "status": d.get("status"), "backend_failure": bool(d.get("backend_failure")),
+        self.latest = {"ts": t0, "backend": b["id"] if b else None,
+                       "status": d.get("status"), "backend_failure": bool(d.get("backend_failure")),
                        "model": d.get("model"), "slots": slots, "busy": bool(d.get("busy")),
                        "queue_depth": d.get("queue_depth"), "active": res.get("active"), "queued": res.get("queued"),
                        "stats": {k: st.get(k) for k in self.COUNTERS + ("forks", "desyncs", "abandoned_in_queue")},
@@ -798,12 +1067,472 @@ class HealthPoller(threading.Thread):
         self.mon.latest_values.update(v)
 
 
+# --------------------------------------------------------------------------------------------- backend switch
+
+DEFAULT_TOKEN_FILE = Path.home() / ".config/mirage-monitor/control-token"
+DROP_CACHES = "sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory"
+LIVE_STATES = ("running", "restarting", "paused")
+UNIT_UP = ("active", "activating", "reloading", "deactivating")
+
+
+class SwitchError(Exception):
+    pass
+
+
+def fmt_s(s):
+    s = int(s)
+    return "%d s" % s if s < 120 else "%d min %02d s" % (s // 60, s % 60)
+
+
+class Switcher:
+    """Switches the serving backend (README, Switching), one switch at a time, in a thread:
+
+      preflight  every target container exists (and Mirage's unit is installed); nothing is stopped otherwise
+      stop       every backend with anything running, the target's leftovers included. Mirage: its unit, then its
+                 containers; others: their containers (docker stop, kept for the next start). Then all stopped, the
+                 unit inactive and the frontend port free
+      free       drop the page cache on every host (sudo -n, else a privileged container of the cluster image) and
+                 wait until every host's MemAvailable is above --switch-min-free-gib (the previous backend's memory
+                 is back)
+      start      Mirage: docker start r3, r2, r1 (restart unless-stopped), then reset-failed + start its unit, as
+                 OPERATIONS.md Persistence and autoresearch/redeploy.sh do; others: docker start every rank
+      wait       the target's health check passes (early failure: its unit failed, or a container it started is
+                 exited on two checks in a row)
+
+    A failure after preflight stops the target again and starts the previous backend, if one was serving, and waits
+    for it. The state is saved after every step; a monitor restart during a switch marks it interrupted and resumes
+    nothing (switch again: every step is idempotent)."""
+
+    LOG_LINES = 80
+
+    def __init__(self, mon, token_file=None, run=None, http=None, sleep=None, clock=None, poll_s=15.0):
+        self.mon = mon
+        self.token_file = Path(token_file) if token_file else None
+        self.run = run or self._ssh
+        self.http = http or http_get
+        self.sleep = sleep or time.sleep
+        self.clock = clock or time.time
+        self.poll_s = poll_s
+        self.min_free_gib = float(getattr(mon.args, "switch_min_free_gib", 64.0))
+        self.lock = threading.Lock()
+        self.thread = None
+        raw = mon.store.meta("switch_state")
+        self.state = json.loads(raw) if raw else None
+        if self.state and not self.state.get("finished"):
+            self._log("the monitor restarted during step '%s'; nothing was resumed: check the backend status and "
+                      "switch again" % self.state.get("step"))
+            self._finish("interrupted")
+
+    # ---- requests
+
+    def running(self):
+        return self.thread is not None and self.thread.is_alive()
+
+    def _secret(self):
+        try:
+            s = self.token_file.read_text().strip() if self.token_file else ""
+        except OSError:
+            return None
+        return s or None
+
+    def control_enabled(self):
+        return self._secret() is not None and not getattr(self.mon.args, "no_collect", False)
+
+    def request(self, to, force=False, token="", client=""):
+        """Start a switch to backend `to`: (HTTP status, response)."""
+        if getattr(self.mon.args, "no_collect", False):
+            return 409, {"error": "this monitor only serves a stored database (--no-collect)"}
+        secret = self._secret()
+        if secret is None:
+            return 403, {"error": "switching is disabled: no control token file on the monitor host (%s)"
+                         % self.token_file}
+        if not hmac.compare_digest(str(token).encode(), secret.encode()):
+            return 403, {"error": "wrong control token"}
+        b = self.mon.backend_by_id.get(to)
+        if b is None:
+            return 400, {"error": "unknown backend %r (known: %s)" % (to, ", ".join(self.mon.backend_by_id))}
+        with self.lock:
+            if self.running():
+                return 409, {"error": "a switch to %s is in progress (%s)" % (self.state["to"], self.state["step"])}
+            st = self.mon.backend_status()
+            if not st["known"]:
+                return 409, {"error": "the machines' container states are not known yet; try again in a minute"}
+            frm = st["active"]
+            h = (self.mon.health.latest if self.mon.health else None) or {}
+            if frm == to and st["backends"][to]["full"] and h.get("backend") == to and h.get("status") == "ok" \
+                    and not force:
+                return 409, {"error": "%s is already serving" % b["label"]}
+            busy = int(h.get("active") or 0) + int(h.get("queued") or 0) if h.get("backend") == frm else 0
+            if busy and not force:
+                return 409, {"error": "%d request(s) in flight on %s; switching now interrupts them" % (busy, frm),
+                             "busy": busy}
+            self._begin(frm, to, force, client)
+            self.thread = threading.Thread(target=self._switch, args=(frm, to), daemon=True, name="switch")
+            self.thread.start()
+            return 202, {"ok": True, "switch": self.state}
+
+    def run_now(self, frm, to, client="plan"):
+        """The whole switch in this thread, without the request checks (--plan and the tests)."""
+        self._begin(frm, to, False, client)
+        self._switch(frm, to)
+        return self.state
+
+    def _begin(self, frm, to, force, client):
+        now = self.clock()
+        self.state = {"id": int(now), "from": frm, "to": to, "step": "preflight", "started": now, "finished": None,
+                      "outcome": None, "force": bool(force), "client": client, "log": []}
+        self._log("switch %s -> %s requested by %s%s" % (frm, to, client or "?", " (forced)" if force else ""))
+
+    # ---- state
+
+    def _save(self):
+        self.mon.store.meta("switch_state", json.dumps(self.state))
+
+    def _log(self, msg):
+        self.state["log"] = (self.state.get("log") or [])[-(self.LOG_LINES - 1):] + [[self.clock(), msg]]
+        self._save()
+        log("switch:", msg)
+
+    def _step(self, name):
+        self.state["step"] = name
+        self._log("step: " + name)
+
+    def _seed(self):
+        """Hand the states the switch just verified to the monitor (the probes' docker ps is up to 30 s old)."""
+        try:
+            for b in self.mon.backends:
+                self.mon.seed_backend_states(b, self._states(b), self._unit(b) if b["unit"] else None)
+        except Exception as e:
+            log("switch: could not refresh the container states: %s" % e)
+
+    def _finish(self, outcome):
+        if outcome != "interrupted":
+            self._seed()
+        self.state["finished"], self.state["outcome"] = self.clock(), outcome
+        self._log("finished: %s after %s" % (outcome, fmt_s(self.state["finished"] - self.state["started"])))
+        detail = next((m for _, m in reversed(self.state["log"][:-1]) if not m.startswith("step: ")), "")
+        self.mon.store.add_backend_event(self.state["started"], self.state["from"], self.state["to"], outcome,
+                                         self.state["finished"] - self.state["started"], detail)
+
+    # ---- the switch
+
+    def _switch(self, frm, to):
+        t = self.mon.backend_by_id[to]
+        prev = self.mon.backend_by_id.get(frm) if frm != to else None
+        try:
+            self._preflight(t)
+        except Exception as e:
+            self._log("refused: %s (nothing was stopped)" % e)
+            return self._finish("failed")
+        try:
+            self._step("stop")
+            self._stop_all()
+            self._step("free")
+            self._free()
+            self._step("start")
+            self._start(t)
+            self._step("wait")
+            self._wait(t)
+            return self._finish("ok")
+        except Exception as e:
+            self._log("%s failed: %s" % (t["label"], e))
+        try:
+            self._step("rollback: stop")
+            self._stop_all()
+            if prev is None:
+                return self._finish("failed")
+            self._step("rollback: free")
+            self._free()
+            self._step("rollback: start")
+            self._start(prev)
+            self._step("rollback: wait")
+            self._wait(prev)
+            return self._finish("failed; rolled back to %s" % prev["id"])
+        except Exception as e:
+            self._log("rollback failed: %s" % e)
+            return self._finish("failed; rollback failed")
+
+    # ---- host commands
+
+    def _ssh(self, host, argv, timeout):
+        """(returncode, stdout, stderr) of argv on host; only stdout is ever parsed (ssh warns on stderr)."""
+        try:
+            p = subprocess.run(remote(self.mon.cluster, host, argv, self.mon.local_host), capture_output=True,
+                               text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return 124, "", "timed out after %d s" % timeout
+        return p.returncode, p.stdout, p.stderr
+
+    def _must(self, host, argv, timeout=120):
+        rc, out, err = self.run(host, argv, timeout)
+        if rc != 0:
+            raise SwitchError("%s: `%s` exited %s: %s" % (host, " ".join(argv), rc, (err or out).strip()[-200:]))
+        return out
+
+    def _query(self, host, argv, timeout=30, missing=None):
+        """A read-only query: stdout stripped, or `missing` when stderr says the object does not exist. Any other
+        failure (ssh down, docker daemon, timeout) is retried twice and then raised: it never reads as stopped."""
+        for attempt in range(3):
+            rc, out, err = self.run(host, argv, timeout)
+            if rc == 0:
+                return out.strip()
+            if missing is not None and "no such object" in (err + out).lower():
+                return missing
+            if attempt < 2:
+                self.sleep(5)
+        raise SwitchError("cannot query %s: `%s` exited %s: %s" % (host, " ".join(argv), rc, (err or out).strip()[-200:]))
+
+    @staticmethod
+    def _parallel(fn, items):
+        """fn(item) for every item at once; the first error is raised once all have finished."""
+        errors, threads = [], []
+
+        def call(x):
+            try:
+                fn(x)
+            except Exception as e:
+                errors.append(e)
+        for x in items:
+            th = threading.Thread(target=call, args=(x,), daemon=True)
+            th.start()
+            threads.append(th)
+        for th in threads:
+            th.join()
+        if errors:
+            raise errors[0]
+
+    def _states(self, b):
+        res = {}
+
+        def one(i):
+            res[i] = self._query(b["hosts"][i], ["docker", "inspect", "-f", "{{.State.Status}}", b["containers"][i]],
+                                 missing="missing")
+        self._parallel(one, range(len(b["containers"])))
+        return [res[i] for i in range(len(b["containers"]))]
+
+    def _unit(self, b, prop="ActiveState"):
+        return self._query(self.mon.cluster["frontend_host"],
+                           ["systemctl", "--user", "show", "-p", prop, "--value", b["unit"]])
+
+    def _preflight(self, t):
+        missing = ["%s on %s" % (n, h) for h, n, s in zip(t["hosts"], t["containers"], self._states(t))
+                   if s == "missing"]
+        if missing:
+            raise SwitchError("container(s) not found: %s" % ", ".join(missing))
+        if t["unit"] and self._unit(t, "LoadState") != "loaded":
+            raise SwitchError("unit %s is not installed on %s" % (t["unit"], self.mon.cluster["frontend_host"]))
+        self._log("preflight: %s's %d containers exist%s" % (t["label"], len(t["containers"]),
+                                                            "; unit %s installed" % t["unit"] if t["unit"] else ""))
+
+    def _stop_all(self):
+        head = self.mon.cluster["frontend_host"]
+        for b in self.mon.backends:
+            if b["unit"] and self._unit(b) in UNIT_UP:
+                self._log("stopping %s: systemctl --user stop %s on %s" % (b["label"], b["unit"], head))
+                self._must(head, ["systemctl", "--user", "stop", b["unit"]], 120)
+            up = [i for i, s in enumerate(self._states(b)) if s in LIVE_STATES]
+            if up:
+                self._log("stopping %s: docker stop %s" % (b["label"], ", ".join(
+                    "%s on %s" % (b["containers"][i], b["hosts"][i]) for i in up)))
+                st = int(b["stop_timeout_s"])
+                self._parallel(lambda i: self._must(b["hosts"][i], ["docker", "stop", "-t", str(st), b["containers"][i]],
+                                                    st + 60), up)
+        for b in self.mon.backends:
+            still = [n for n, s in zip(b["containers"], self._states(b)) if s in LIVE_STATES]
+            if still:
+                raise SwitchError("still running after docker stop: %s" % ", ".join(still))
+            if b["unit"] and self._unit(b) in UNIT_UP:
+                raise SwitchError("unit %s is still active" % b["unit"])
+        if self.mon.cluster.get("frontend"):
+            port = self.mon.cluster["frontend"].rsplit(":", 1)[1]
+            deadline = self.clock() + 60
+            while self._query(head, ["ss", "-Htln", "( sport = :%s )" % port]):
+                if self.clock() >= deadline:
+                    raise SwitchError("port %s on %s is still bound after every backend stopped" % (port, head))
+                self.sleep(5)
+            self._log("every backend stopped; port %s on %s is free" % (port, head))
+
+    def _mem_gib(self, host):
+        out = self._query(host, ["grep", "MemAvailable", "/proc/meminfo"])
+        return int(out.split()[1]) / 2 ** 20
+
+    def _free(self):
+        hosts = [h["host"] for h in self.mon.cluster["hosts"]]
+
+        def drop(h):
+            rc, _, _ = self.run(h, ["sudo", "-n", "sh", "-c", DROP_CACHES], 180)
+            if rc != 0:
+                if not self.mon.cluster.get("image"):
+                    raise SwitchError("%s: no sudo and no cluster image to drop the page cache" % h)
+                self._must(h, ["docker", "run", "--rm", "--privileged", "--network", "none", "--user", "0:0",
+                               "--entrypoint", "/bin/sh", self.mon.cluster["image"], "-c", DROP_CACHES], 240)
+        self._parallel(drop, hosts)
+        deadline = self.clock() + 300
+        while True:
+            mem = {h: self._mem_gib(h) for h in hosts}
+            low = {h: m for h, m in mem.items() if m < self.min_free_gib}
+            if not low:
+                break
+            if self.clock() >= deadline:
+                raise SwitchError("memory not released within 5 min (MemAvailable %s; need %.0f GiB)" % (
+                    ", ".join("%s %.1f GiB" % (h, m) for h, m in low.items()), self.min_free_gib))
+            self.sleep(10)
+        self._log("page cache dropped; MemAvailable %s GiB" % " / ".join("%.1f" % mem[h] for h in hosts))
+
+    def _start(self, t):
+        head = self.mon.cluster["frontend_host"]
+        if t["kind"] == "mirage":
+            for r in range(len(t["containers"]) - 1, 0, -1):  # followers first: r3, r2, r1
+                h, n = t["hosts"][r], t["containers"][r]
+                self._must(h, ["docker", "update", "--restart=unless-stopped", n], 60)
+                self._must(h, ["docker", "start", n], 120)
+                self._log("started %s on %s" % (n, h))
+            self.run(head, ["systemctl", "--user", "reset-failed", t["unit"]], 30)  # nonzero when not failed
+            self._must(head, ["systemctl", "--user", "start", t["unit"]], 120)
+            self._log("started %s on %s (rank 0 + frontend)" % (t["unit"], head))
+        else:
+            self._parallel(lambda i: self._must(t["hosts"][i], ["docker", "start", t["containers"][i]], 120),
+                           range(len(t["containers"])))
+            self._log("started %s" % ", ".join("%s on %s" % (n, h) for h, n in zip(t["hosts"], t["containers"])))
+
+    def _healthy(self, t):
+        url = "http://%s%s" % (self.mon.cluster["frontend"], t["health_path"])
+        try:
+            code, body = self.http(url, 10)
+        except Exception as e:
+            return False, "no answer (%s)" % str(e)[:80]
+        if t["health"] == "status":
+            return code == 200, "HTTP %d" % code
+        try:
+            d = json.loads(body or b"{}")
+        except ValueError:
+            return False, "HTTP %d, not JSON" % code
+        return code == 200 and d.get("status") == "ok" and not d.get("backend_failure"), "status %s" % d.get("status")
+
+    def _wait(self, t):
+        started = list(range(1, len(t["containers"]))) if t["kind"] == "mirage" else list(range(len(t["containers"])))
+        t0 = self.clock()
+        deadline, last_note, n, dead_before = t0 + float(t["start_timeout_s"]), t0, 0, set()
+        while True:
+            ok, note = self._healthy(t)
+            if ok:
+                self._log("%s is healthy after %s" % (t["label"], fmt_s(self.clock() - t0)))
+                return
+            n += 1
+            if n % 2 == 0:
+                try:
+                    unit = self._unit(t) if t["unit"] else None
+                    states = self._states(t)
+                except SwitchError as e:  # a host did not answer: keep waiting for the health check
+                    note = "%s; %s" % (note, e)
+                    unit, states = None, None
+                if unit == "failed":
+                    raise SwitchError("unit %s failed (journalctl --user -u %s on %s)" % (
+                        t["unit"], t["unit"], self.mon.cluster["frontend_host"]))
+                if states is not None:
+                    dead = {t["containers"][i] for i in started if states[i] in ("exited", "dead", "missing")}
+                    if dead & dead_before:
+                        raise SwitchError("exited while starting: %s (docker logs)" % ", ".join(sorted(dead & dead_before)))
+                    dead_before = dead
+            if self.clock() >= deadline:
+                raise SwitchError("not healthy within %s (%s)" % (fmt_s(t["start_timeout_s"]), note))
+            if self.clock() - last_note >= 120:
+                self._log("waiting for %s: %s (%s)" % (t["label"], note, fmt_s(self.clock() - t0)))
+                last_note = self.clock()
+            self.sleep(self.poll_s)
+
+
+class FakeCluster:
+    """A simulated cluster for --plan and the tests: answers the Switcher's queries from an assumed state, applies
+    its docker / systemctl commands to that state and records every command. Nothing is contacted.
+
+    running: the backends whose processes run at the start; ready_after_s: how long a started backend takes to
+    pass its health check; never_ready: backends that never do; unreachable: hosts whose ssh fails (255) for
+    every command; flaky: {host: n} fails the host's next n commands."""
+
+    def __init__(self, mon, running=(), ready_after_s=0.0, never_ready=(), mem_gib=110.0, unreachable=(), flaky=None):
+        self.mon, self.t, self.cmds = mon, 1.0e9, []
+        self.unreachable, self.flaky = set(unreachable), dict(flaky or {})
+        self.c = {(h, n): ("running" if b["id"] in running else "exited")
+                  for b in mon.backends for h, n in zip(b["hosts"], b["containers"])}
+        self.units = {b["unit"]: ("active" if b["id"] in running else "inactive") for b in mon.backends if b["unit"]}
+        self.started = {}
+        self.ready_after_s, self.never_ready, self.mem_gib = ready_after_s, set(never_ready), mem_gib
+
+    def clock(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += s
+
+    def _rank0(self, unit):
+        b = next(b for b in self.mon.backends if b["unit"] == unit)
+        return b["hosts"][0], b["containers"][0]
+
+    def run(self, host, argv, timeout):
+        a = list(argv)
+        self.cmds.append((host, a))
+        if host in self.unreachable or self.flaky.get(host, 0) > 0:
+            self.flaky[host] = self.flaky.get(host, 0) - 1
+            return 255, "", "ssh: connect to host %s port 22: Connection timed out" % host
+        if a[:2] == ["docker", "inspect"]:
+            st = self.c.get((host, a[-1]))
+            return (0, st + "\n", "") if st else (1, "", "Error: No such object: " + a[-1])
+        if a[:2] == ["docker", "stop"]:
+            self.c[(host, a[-1])] = "exited"
+            return 0, a[-1] + "\n", ""
+        if a[:2] == ["docker", "start"]:
+            self.c[(host, a[-1])], self.started[a[-1]] = "running", self.t
+            return 0, a[-1] + "\n", ""
+        if a[:2] == ["systemctl", "--user"]:
+            verb, unit = a[2], a[-1]
+            if verb == "show":
+                return 0, ("loaded" if "LoadState" in a else self.units.get(unit, "inactive")) + "\n", ""
+            if verb == "stop":  # the frontend's rank 0 stops with it
+                self.units[unit] = "inactive"
+                self.c[self._rank0(unit)] = "exited"
+            elif verb == "start":
+                self.units[unit], self.started[unit] = "active", self.t
+                self.c[self._rank0(unit)] = "running"
+            elif verb == "reset-failed":
+                return 1, "", "Failed to reset failed state of unit %s: Unit %s not loaded or not failed." % (unit, unit)
+            return 0, "", ""
+        if a[0] == "grep":
+            return 0, "MemAvailable:   %d kB\n" % int(self.mem_gib * 2 ** 20), ""
+        return 0, "", ""  # ss (nothing bound), docker update, page cache drop
+
+    def http(self, url, timeout):
+        for b in self.mon.backends:  # the backend with every process running answers on the frontend port
+            if all(self.c[(h, n)] == "running" for h, n in zip(b["hosts"], b["containers"])) and \
+                    (b["unit"] is None or self.units.get(b["unit"]) == "active"):
+                since = max(self.started.get(n, 0.0) for n in b["containers"] + ([b["unit"]] if b["unit"] else []))
+                ready = b["id"] not in self.never_ready and self.t - since >= self.ready_after_s
+                if b["health"] == "status":
+                    return (200 if ready else 503), b""
+                return (200 if ready else 503), json.dumps({"status": "ok" if ready else "starting"}).encode()
+        raise ConnectionRefusedError("nothing listens on %s" % url)
+
+    def plan(self):
+        """The recorded commands as `host  $ remote command` lines; queries are marked with `?`."""
+        out = []
+        for host, a in self.cmds:
+            q = a[0] in ("ss", "grep") or a[:2] == ["docker", "inspect"] or a[:3] == ["systemctl", "--user", "show"]
+            out.append("%s %-11s $ %s" % ("?" if q else " ", host, " ".join(shlex.quote(x) for x in a)))
+        return out
+
+
 # --------------------------------------------------------------------------------------------- monitor + alerts
 
 class Monitor:
     def __init__(self, args):
         self.args = args
         self.cluster = load_cluster(args.cluster)
+        bpath = getattr(args, "backends", None)
+        if bpath is None and (HERE / "backends.json").exists():  # the installed copy (install.sh)
+            bpath = str(HERE / "backends.json")
+        self.backends = load_backends(bpath, self.cluster)
+        self.backend_by_id = {b["id"]: b for b in self.backends}
+        self.container_re = "^(%s)$" % "|".join(re.escape(n) for b in self.backends for n in b["containers"])
         self.local_host = args.local_host or socket.gethostname()
         self.store = Store(args.db, args.interval)
         self.latest_values = {}
@@ -811,6 +1540,66 @@ class Monitor:
         self.hosts = [HostSource(self, h) for h in self.cluster["hosts"]]  # not started with --no-collect
         self.journal = JournalSource(self) if collect and not args.no_journal else None
         self.health = HealthPoller(self) if collect and self.cluster.get("frontend") else None
+        self.switcher = Switcher(self, getattr(args, "control_token_file", None) or DEFAULT_TOKEN_FILE)
+
+    def backend_status(self):
+        """Per backend: each rank container's state and the unit's (from the hosts' latest docker ps / user units);
+        active = the one backend with anything running, "none", or "conflict" (more than one)."""
+        by_host = {s.host: s for s in self.hosts}
+        head = by_host.get(self.cluster["frontend_host"])
+        per, known = {}, all(s.deriver.containers is not None for s in self.hosts)
+        for b in self.backends:
+            states = []
+            for h, n in zip(b["hosts"], b["containers"]):
+                cs = by_host[h].deriver.containers
+                states.append(None if cs is None else (cs.get(n) or {}).get("state", "missing"))
+            unit = None
+            if b["unit"]:
+                units = head.deriver.units if head else None
+                unit = None if units is None else (units.get(b["unit"]) or {}).get("sub", "dead")
+            running = sum(1 for s in states if s in LIVE_STATES)
+            up = running > 0 or unit not in (None, "dead", "failed")
+            full = running == len(states) and (b["unit"] is None or unit == "running")
+            per[b["id"]] = {"containers": states, "running": running, "of": len(states), "unit": unit,
+                            "up": up, "full": full}
+        ups = [k for k, v in per.items() if v["up"]]
+        active = ups[0] if len(ups) == 1 else ("conflict" if ups else "none")
+        return {"known": known, "active": active, "backends": per}
+
+    def seed_backend_states(self, b, states, active_state):
+        """Container states (and the unit's ActiveState) a switch verified, until the next docker ps sample."""
+        by_host = {s.host: s for s in self.hosts}
+        for h, n, st in zip(b["hosts"], b["containers"], states):
+            d = by_host[h].deriver
+            if d.containers is not None:
+                d.containers[n] = {"state": st, "status": st + " (verified by the switch)"}
+        head = by_host.get(self.cluster["frontend_host"])
+        if b["unit"] and head and head.deriver.units is not None:
+            sub = {"active": "running", "inactive": "dead", "failed": "failed"}.get(active_state, active_state)
+            if sub == "dead":
+                head.deriver.units.pop(b["unit"], None)
+            else:
+                head.deriver.units[b["unit"]] = {"active": active_state, "sub": sub}
+
+    def health_backend(self):
+        """The backend whose health the poller checks: a running switch's target, else the active one (before the
+        first docker samples: the only backend, if there is one)."""
+        if self.switcher.running():
+            return self.backend_by_id.get(self.switcher.state["to"])
+        st = self.backend_status()
+        if not st["known"]:
+            return self.backends[0] if len(self.backends) == 1 else None
+        return self.backend_by_id.get(st["active"])
+
+    def backend_info(self):
+        last = self.store.last_start_seconds()
+        sw = self.switcher
+        keys = ("id", "kind", "label", "model", "source", "containers", "unit", "typical_start_s", "mem_floor_gib",
+                "start_timeout_s")
+        return {"backends": [dict({k: b.get(k) for k in keys}, last_start_s=last.get(b["id"])) for b in self.backends],
+                "status": self.backend_status(), "switching": sw.running(), "switch": sw.state,
+                "control": sw.control_enabled(), "token_file": str(sw.token_file) if sw.token_file else None,
+                "history": self.store.backend_events(8)}
 
     def start(self):
         for s in self.hosts if not self.args.no_collect else []:
@@ -833,12 +1622,40 @@ class Monitor:
             except Exception as e:
                 log("rollup:", e)
 
+    def floor_gib(self, bs=None):
+        """The MemAvailable floor of the backend that serves (or is being started)."""
+        b = self.backend_by_id.get(self.switcher.state["to"]) if self.switcher.running() else \
+            self.backend_by_id.get((bs or self.backend_status())["active"])
+        return float(b["mem_floor_gib"]) if b else RULE_H_FLOOR_GIB
+
     def alerts(self):
         a, now, t = [], time.time(), self.args
         lv = self.latest_values
 
         def add(level, where, what):
             a.append({"level": level, "where": where, "what": what})
+
+        bs = self.backend_status()
+        switching = self.switcher.running()
+        ab = self.backend_by_id.get(bs["active"])
+        floor = self.floor_gib(bs)
+        if switching:
+            st = self.switcher.state
+            add("warn", "service", "switching %s -> %s: %s (%s); the service is down until it finishes" % (
+                st["from"], st["to"], st["step"], ago(now - st["started"])))
+        elif bs["known"]:
+            if bs["active"] == "conflict":
+                add("crit", "service", "more than one backend is running: %s" % ", ".join(
+                    k for k, v in bs["backends"].items() if v["up"]))
+            elif bs["active"] == "none":
+                add("crit", "service", "no serving backend is running (start one under Backend)")
+            elif not bs["backends"][ab["id"]]["full"]:
+                x = bs["backends"][ab["id"]]
+                for h, n, state in zip(ab["hosts"], ab["containers"], x["containers"]):
+                    if state not in LIVE_STATES:
+                        add("crit", h, "%s container %s %s" % (ab["label"], n, state))
+                if ab["unit"] and x["unit"] != "running":
+                    add("crit", self.cluster["frontend_host"], "%s unit %s %s" % (ab["label"], ab["unit"], x["unit"]))
 
         for s in self.hosts:
             h = s.host
@@ -858,10 +1675,12 @@ class Monitor:
             if nv is not None and nv >= t.nvme_temp_warn:
                 add("warn", h, "NVMe %.0f °C" % nv)
             m = lv.get(h + "/mem/available_gib")
-            if m is not None and m < RULE_H_FLOOR_GIB:
-                add("crit", h, "MemAvailable %.2f GiB < %.0f GiB floor" % (m, RULE_H_FLOOR_GIB))
-            elif m is not None and m < RULE_H_FLOOR_GIB + t.mem_margin_gib:
-                add("warn", h, "MemAvailable %.2f GiB (floor %.0f)" % (m, RULE_H_FLOOR_GIB))
+            if switching or ab is None:
+                pass  # the floor belongs to the serving backend; memory moves while a switch runs
+            elif m is not None and m < floor:
+                add("crit", h, "MemAvailable %.2f GiB < %s floor %g GiB" % (m, ab["label"], floor))
+            elif m is not None and m < floor + t.mem_margin_gib:
+                add("warn", h, "MemAvailable %.2f GiB (%s floor %g GiB)" % (m, ab["label"], floor))
             mask = lv.get(h + "/gpu/throttle_mask")
             if mask:
                 add("warn", h, "GPU clock event reasons 0x%x" % int(mask))
@@ -885,20 +1704,15 @@ class Monitor:
                 if d.get("total") and d["free"] / d["total"] < 0.1:
                     add("warn", h, "disk %s %.0f%% free" % (mnt, 100 * d["free"] / d["total"]))
             if s.deriver.containers is not None:
-                mine = [k for k in s.deriver.containers if s.deriver.rx.match(k)]
-                for k in mine:
-                    if s.deriver.containers[k].get("state") != "running":
-                        add("crit", h, "container %s %s" % (k, s.deriver.containers[k].get("state")))
-                if not mine:
-                    add("crit", h, "no %s* container" % self.cluster["container_prefix"])
                 for u, st in (s.deriver.units or {}).items():
                     if st.get("sub") in ("auto-restart", "failed"):
                         add("warn", h, "user unit %s %s" % (u, st.get("sub")))
-        if self.health:
+        if self.health and not switching and ab is not None:
+            hl = self.health.latest
             if self.health.last_error:
-                add("crit", "service", "/healthz unreachable: %s" % self.health.last_error)
-            elif self.health.latest and (self.health.latest["status"] != "ok" or self.health.latest["backend_failure"]):
-                add("crit", "service", "/healthz status %s" % self.health.latest["status"])
+                add("crit", "service", "%s health check unreachable: %s" % (ab["label"], self.health.last_error))
+            elif hl and hl.get("backend") == ab["id"] and (hl["status"] != "ok" or hl["backend_failure"]):
+                add("crit", "service", "%s health: %s" % (ab["label"], hl["status"]))
         if self.journal and self.journal.last_error and self.journal.restarts and \
                 now - self.journal.last_line > 600:
             add("warn", "monitor", "journal stream: %s" % self.journal.last_error)
@@ -922,8 +1736,12 @@ class Monitor:
                           "values": {k.split("/", 1)[1]: v for k, v in self.latest_values.items()
                                      if k.startswith(s.host + "/")}})
         day = self.store.requests(now - 86400, now)
+        info = self.backend_info()
+        active = self.backend_by_id.get(info["status"]["active"])
         return {"now": now, "cluster": {k: self.cluster[k] for k in ("name", "frontend", "frontend_host", "unit")},
-                "interval": self.args.interval, "floor_gib": RULE_H_FLOOR_GIB, "hosts": hosts,
+                "interval": self.args.interval, "floor_gib": self.floor_gib(info["status"]), "hosts": hosts,
+                "backend": info,
+                "counters_24h": self.store.counter_totals(now - 86400, now, active["id"]) if active else None,
                 "service": self.health.latest if self.health else None,
                 "service_values": {k.split("/", 1)[1]: v for k, v in self.latest_values.items()
                                    if k.startswith("service/")},
@@ -997,7 +1815,34 @@ def make_handler(mon: Monitor):
                                            "windows": mon.store.token_totals(since, t_to, user_only)})
                 if u.path == "/api/requests/recent":
                     return self.send(200, mon.store.requests(0, now, int(q.get("limit", 50))))
+                if u.path == "/api/backend":
+                    return self.send(200, mon.backend_info())
                 return self.send(404, {"error": "not found"})
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            except Exception as e:
+                return self.send(500, {"error": str(e)})
+
+        def do_POST(self):
+            # The only write: start a backend switch. The secret travels in a custom header, so a page on another
+            # origin cannot send it without a CORS preflight, which this server never grants (no OPTIONS handler).
+            try:
+                if urlparse(self.path).path != "/api/backend/switch":
+                    return self.send(404, {"error": "not found"})
+                n = int(self.headers.get("Content-Length") or 0)
+                if n > 4096:
+                    return self.send(413, {"error": "body too large"})
+                if not (self.headers.get("Content-Type") or "").startswith("application/json"):
+                    return self.send(415, {"error": "send application/json"})
+                try:
+                    body = json.loads(self.rfile.read(n) or b"{}")
+                except ValueError:
+                    return self.send(400, {"error": "body is not JSON"})
+                if not isinstance(body, dict):
+                    return self.send(400, {"error": "body must be a JSON object"})
+                code, res = mon.switcher.request(str(body.get("to", "")), bool(body.get("force")),
+                                                 self.headers.get("X-Monitor-Token", ""), self.client_address[0])
+                return self.send(code, res)
             except (BrokenPipeError, ConnectionResetError):
                 pass
             except Exception as e:
@@ -1006,10 +1851,70 @@ def make_handler(mon: Monitor):
     return H
 
 
+def print_check(mon):
+    """The switch's read-only queries through the real runner (ssh, or locally on this host): what a switch would
+    see now. Exit 1 when a query fails."""
+    sw = mon.switcher
+    ok = True
+    print("# backend check on cluster %s from %s (read-only)" % (mon.cluster["name"], mon.local_host))
+    for b in mon.backends:
+        try:
+            states = sw._states(b)
+            unit = " · unit %s: %s / %s" % (b["unit"], sw._unit(b, "LoadState"), sw._unit(b)) if b["unit"] else ""
+            print("%-8s %s%s" % (b["id"], ", ".join("%s %s" % (n, st) for n, st in zip(b["containers"], states)), unit))
+        except SwitchError as e:
+            ok = False
+            print("%-8s FAILED: %s" % (b["id"], e))
+    head = mon.cluster["frontend_host"]
+    try:
+        port = mon.cluster["frontend"].rsplit(":", 1)[1]
+        bound = sw._query(head, ["ss", "-Htln", "( sport = :%s )" % port])
+        print("port     %s on %s: %s" % (port, head, "bound" if bound else "free"))
+    except SwitchError as e:
+        ok = False
+        print("port     FAILED: %s" % e)
+    for h in [x["host"] for x in mon.cluster["hosts"]]:
+        try:
+            mem = sw._mem_gib(h)
+            rc, _, err = sw.run(h, ["sudo", "-n", "true"], 30)
+            print("host     %s: MemAvailable %.1f GiB · sudo -n %s" % (h, mem, "ok" if rc == 0 else "no (%s)" % err.strip()[:60]))
+        except SwitchError as e:
+            ok = False
+            print("host     %s FAILED: %s" % (h, e))
+    st = mon.switcher._secret() is not None
+    print("control  token file %s: %s" % (sw.token_file, "present (switching allowed)" if st else "absent (switching off)"))
+    return 0 if ok else 1
+
+
+def print_plan(mon, frm, to):
+    """The per-host commands of a switch from `frm` (assumed fully running; "none" = nothing) to `to`, simulated."""
+    fake = FakeCluster(mon, running=[frm] if frm in mon.backend_by_id else [])
+    sw = Switcher(mon, run=fake.run, http=fake.http, sleep=fake.sleep, clock=fake.clock, poll_s=15.0)
+    state = sw.run_now(frm, to)
+    print("# switch %s -> %s on cluster %s (simulated: no host contacted; ? = read-only query)" % (
+        frm, to, mon.cluster["name"]))
+    print("\n".join(fake.plan()))
+    print("# outcome in the simulation: %s" % state["outcome"])
+    return 0 if state["outcome"] == "ok" else 1
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--cluster", required=True, help="mirage.cluster.v1 file (ops/cluster.ours.json)")
-    p.add_argument("--db", required=True, help="SQLite file; a durable path (never /tmp on the Sparks)")
+    p.add_argument("--db", help="SQLite file; a durable path (never /tmp on the Sparks); not needed with --plan")
+    p.add_argument("--backends", default=None,
+                   help="mirage.backends.v1 file (ops/backends.ours.json; default: backends.json next to this file, "
+                        "else Mirage only)")
+    p.add_argument("--control-token-file", default=None,
+                   help="secret that allows backend switches (default %s; absent = switching disabled)"
+                        % DEFAULT_TOKEN_FILE)
+    p.add_argument("--switch-min-free-gib", type=float, default=64.0,
+                   help="MemAvailable every host must reach after the stop, before the target starts")
+    p.add_argument("--plan", metavar="TO", help="print the commands of a switch to backend TO and exit (simulated)")
+    p.add_argument("--check", action="store_true",
+                   help="run a switch's read-only queries on every host now (containers, unit, port, memory, sudo)")
+    p.add_argument("--plan-from", metavar="FROM", default=None,
+                   help="with --plan: the backend assumed running (default: the first other backend; none = nothing)")
     p.add_argument("--listen", default=None, help="ADDR:PORT (default: the frontend address, port 18980)")
     p.add_argument("--interval", type=float, default=10.0, help="seconds between host samples and /healthz polls")
     p.add_argument("--backfill-days", type=int, default=14, help="journal history read on the first start")
@@ -1025,6 +1930,18 @@ def main():
     p.add_argument("--intake-stall-s", type=float, default=60,
                    help="alert when a request has sat unread in the frontend's socket this long")
     a = p.parse_args()
+    if a.check:
+        a.db, a.no_collect = ":memory:", True
+        raise SystemExit(print_check(Monitor(a)))
+    if a.plan:
+        a.db, a.no_collect, a.local_host = ":memory:", True, a.local_host or "plan"
+        mon = Monitor(a)
+        if a.plan not in mon.backend_by_id:
+            raise SystemExit("unknown backend %r (known: %s)" % (a.plan, ", ".join(mon.backend_by_id)))
+        frm = a.plan_from or next((b["id"] for b in mon.backends if b["id"] != a.plan), "none")
+        raise SystemExit(print_plan(mon, frm, a.plan))
+    if not a.db:
+        p.error("--db is required")
     mon = Monitor(a)
     listen = a.listen or "%s:18980" % (mon.cluster["frontend"] or "127.0.0.1:0").split(":")[0]
     host, port = listen.rsplit(":", 1)

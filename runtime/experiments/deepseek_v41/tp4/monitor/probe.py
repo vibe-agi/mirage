@@ -6,7 +6,7 @@
 
 Standard library only (hosts run Python 3.12). Cheap by design, since it runs next to a live rank: sysfs and /proc
 reads, one `nvidia-smi --query-gpu` call, `iw dev <wifi> link`, one 1-packet ping per ring peer, and every K-th
-sample `docker ps` and the mirage user units. Counters are emitted raw (cumulative); the collector turns them into
+sample `docker ps` (the serving backends' containers, --container-filter) and the mirage user units. Counters are emitted raw (cumulative); the collector turns them into
 rates. A source that is missing on a host (no /data mount, no Wi-Fi, no GPU) is left out instead of failing.
 """
 import argparse
@@ -205,9 +205,12 @@ def ping(addr):
     return {"ok": int(ok), "ms": round((time.monotonic() - t0) * 1000, 1) if ok else None}
 
 
-def docker_and_units():
+def docker_and_units(name_filters=("mirage-",)):
+    """Containers whose names contain one of name_filters (the serving backends' rank containers), and the mirage-*
+    user units."""
     c = {}
-    out = run(["docker", "ps", "-a", "--filter", "name=mirage-", "--format", "{{.Names}}\t{{.State}}\t{{.Status}}"])
+    filters = [a for f in name_filters for a in ("--filter", "name=" + f)]
+    out = run(["docker", "ps", "-a"] + filters + ["--format", "{{.Names}}\t{{.State}}\t{{.Status}}"])
     for line in (out or "").splitlines():
         name, state, status = (line.split("\t") + ["", ""])[:3]
         c[name] = {"state": state, "status": status}
@@ -281,7 +284,7 @@ def sample(args, n):
     s["wifi"] = wifi(args.wifi)
     s["peers"] = {a: ping(a) for a in args.peers}
     if args.docker_every and n % args.docker_every == 0:
-        s["containers"], s["units"] = docker_and_units()
+        s["containers"], s["units"] = docker_and_units(args.container_filter)
         s["procs"] = processes()
     if args.frontend_port:
         s["intake"] = intake(args.frontend_port)
@@ -296,8 +299,11 @@ def main():
     p.add_argument("--wifi", default="wlP9s9")
     p.add_argument("--docker-every", type=int, default=3)
     p.add_argument("--frontend-port", type=int, default=0, help="the frontend's port on this host (0 = not here)")
+    p.add_argument("--container-filter", default="mirage-",
+                   help="comma-separated container name filters (docker ps --filter name=, OR'ed)")
     a = p.parse_args()
     a.peers = [x for x in a.peers.split(",") if x]
+    a.container_filter = [x for x in a.container_filter.split(",") if x] or ["mirage-"]
     n = 0
     while True:
         t0 = time.monotonic()

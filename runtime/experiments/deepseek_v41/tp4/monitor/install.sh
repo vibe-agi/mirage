@@ -5,6 +5,13 @@
 #   monitor/install.sh update  CLUSTER.json HUB          copy the code again and restart the unit (data kept)
 #   monitor/install.sh status  CLUSTER.json HUB          unit state and the dashboard's /api/latest summary
 #   monitor/install.sh remove  CLUSTER.json HUB          stop and remove the unit (database kept; delete it by hand)
+#   monitor/install.sh enable-switch  CLUSTER.json HUB   create the control token on the hub (switching allowed)
+#   monitor/install.sh disable-switch CLUSTER.json HUB   delete it (the dashboard only shows the backends again)
+#
+# The serving backends come from BACKENDS (default: backends.ours.json next to CLUSTER, when present), copied to the
+# hub as backends.json; without it the monitor knows Mirage only. Switching needs the control token
+# (~/.config/mirage-monitor/control-token on the hub, mode 600); install and update never create it, and the token is
+# never printed: read it on the hub (ssh HUB cat ~/.config/mirage-monitor/control-token) and paste it into the page.
 #
 # Run from the operator machine (it needs ssh to every host). Nothing runs on the other hosts except the probe the
 # hub streams over ssh (python3 from stdin, no files). The hub's ssh key is added to each host's authorized_keys and
@@ -13,13 +20,15 @@
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
-ACTION=${1:?usage: install.sh install|update|status|remove CLUSTER.json HUB [PORT]}
+ACTION=${1:?usage: install.sh install|update|status|remove|enable-switch|disable-switch CLUSTER.json HUB [PORT]}
 CLUSTER=${2:?cluster file}
 HUB=${3:?hub host (one of the cluster machines)}
 PORT=${4:-18980}
 UNIT=mirage-monitor.service
 DEST=/home/$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['ssh_user'])" "$CLUSTER")/mirage-monitor
 DATA=/data/mirage/monitor
+BACKENDS=${BACKENDS:-$(dirname "$CLUSTER")/backends.ours.json}
+TOKEN=.config/mirage-monitor/control-token
 USER_=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['ssh_user'])" "$CLUSTER")
 HOSTS=$(python3 -c "import json,sys; print(' '.join(m['host'] for m in json.load(open(sys.argv[1]))['machines']))" "$CLUSTER")
 case " $HOSTS " in *" $HUB "*) ;; *) echo "install.sh: $HUB is not a machine of $CLUSTER ($HOSTS)" >&2; exit 2;; esac
@@ -30,6 +39,14 @@ copy() {
   tar -C "$HERE" -cf - collector.py probe.py index.html static/uPlot.iife.min.js static/uPlot.min.css static/uPlot.LICENSE \
     | ssh -o BatchMode=yes "$USER_@$HUB" "tar -C $DEST -xf -"
   scp -q -o BatchMode=yes "$CLUSTER" "$USER_@$HUB:$DEST/cluster.json"
+  if [ -f "$BACKENDS" ]; then
+    python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert d['schema']=='mirage.backends.v1'" "$BACKENDS"
+    scp -q -o BatchMode=yes "$BACKENDS" "$USER_@$HUB:$DEST/backends.json"
+    echo "backends: $BACKENDS -> $HUB:$DEST/backends.json"
+  else
+    on "$HUB" "rm -f $DEST/backends.json"
+    echo "backends: none ($BACKENDS absent): Mirage only"
+  fi
 }
 
 trust() {
@@ -79,7 +96,7 @@ EOF
 
 status() {
   on "$HUB" "systemctl --user is-active $UNIT; systemctl --user show $UNIT -p MemoryCurrent; \
-    curl -s -m 5 http://\$(tailscale ip -4 | head -1):$PORT/api/latest | python3 -c 'import json,sys; d=json.load(sys.stdin); print(\"alerts:\", [a[\"what\"] for a in d[\"alerts\"]]); print(\"journal:\", d[\"journal\"])'"
+    curl -s -m 5 http://\$(tailscale ip -4 | head -1):$PORT/api/latest | python3 -c 'import json,sys; d=json.load(sys.stdin); print(\"alerts:\", [a[\"what\"] for a in d[\"alerts\"]]); print(\"journal:\", d[\"journal\"]); b=d.get(\"backend\") or {}; print(\"backend:\", (b.get(\"status\") or {}).get(\"active\"), \"switching allowed:\", b.get(\"control\"))'"
 }
 
 case "$ACTION" in
@@ -89,7 +106,13 @@ case "$ACTION" in
     copy; echo "ssh trust:"; trust; unit; sleep 15; status ;;
   update) copy; on "$HUB" "systemctl --user restart $UNIT"; sleep 15; status ;;
   status) status ;;
+  enable-switch)
+    on "$HUB" "umask 077; mkdir -p \$(dirname ~/$TOKEN); test -s ~/$TOKEN || head -c 32 /dev/urandom | base64 | tr -d '/+=\n' > ~/$TOKEN; chmod 600 ~/$TOKEN"
+    echo "switching enabled: control token in $HUB:~/$TOKEN (read it there; it is not printed)" ;;
+  disable-switch)
+    on "$HUB" "rm -f ~/$TOKEN"
+    echo "switching disabled on $HUB" ;;
   remove) on "$HUB" "systemctl --user disable --now $UNIT; rm -f ~/.config/systemd/user/$UNIT; systemctl --user daemon-reload"
           echo "removed $UNIT on $HUB; kept $DEST and $DATA" ;;
-  *) echo "usage: install.sh install|update|status|remove CLUSTER.json HUB [PORT]" >&2; exit 2 ;;
+  *) echo "usage: install.sh install|update|status|remove|enable-switch|disable-switch CLUSTER.json HUB [PORT]" >&2; exit 2 ;;
 esac

@@ -75,6 +75,19 @@ th, td { padding: 6px 10px; text-align: right; border-bottom: 1px solid var(--li
 th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align: left; }
 th { color: var(--muted); font-weight: 600; font-size: 12px; }
 .tablewrap { overflow-x: auto; }
+.backends { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr)); gap: 10px; }
+.bcard { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px; display: flex; flex-direction: column; gap: 6px; }
+.bcard.on { border-color: var(--ok); box-shadow: inset 4px 0 0 var(--ok); }
+.bcard h3 { margin: 0; font-size: 14px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.bcard h3 .sub { margin-left: auto; font-weight: 500; }
+.btn { font: inherit; font-size: 13px; padding: 6px 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--chip); color: var(--ink); cursor: pointer; }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.btn.danger { background: var(--crit); border-color: var(--crit); color: #fff; }
+.btn:disabled { opacity: .5; cursor: not-allowed; }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px; margin-top: 10px; }
+.panel p { margin: 6px 0; }
+.panel input[type=password] { font: inherit; padding: 6px 8px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); width: min(100%, 340px); margin-left: 6px; }
+.log { font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--muted); max-height: 240px; overflow: auto; white-space: pre-wrap; margin-top: 8px; }
 footer { color: var(--muted); font-size: 12px; padding: 20px 16px 30px; text-align: center; }
 @media (max-width: 600px) { .kpi .v { font-size: 19px; } header { padding: 8px 12px; } main { padding: 12px; } }
 </style>
@@ -90,6 +103,11 @@ footer { color: var(--muted); font-size: 12px; padding: 20px 16px 30px; text-ali
 </header>
 <main>
   <div id="alerts"></div>
+
+  <h2>Backend <span class="sub" id="bnote"></span></h2>
+  <div class="backends" id="bcards"></div>
+  <div id="bconfirm"></div>
+  <div id="bprogress"></div>
 
   <h2>Service</h2>
   <div class="kpis" id="kpis"></div>
@@ -109,10 +127,11 @@ footer { color: var(--muted); font-size: 12px; padding: 20px 16px 30px; text-ali
   <h2 style="margin-top:16px">Machine trends</h2>
   <div class="charts" id="hostcharts"></div>
 
-  <h2>Recent requests</h2>
+  <h2>Recent requests <span class="sub">· Mirage frontend log</span></h2>
   <div class="tablewrap"><table id="recent"></table></div>
 </main>
-<footer>Times in your browser's time zone. Request numbers come from the frontend's log lines (lengths and timings only).
+<footer>Times in your browser's time zone. Request numbers come from the Mirage frontend's log lines (lengths and timings only);
+  with SGLang serving, requests and tokens come from its /metrics counters (no per-request rows), counted from when the monitor first read them.
   Tokens: input = prompt tokens including the part served from the cache; output = generated tokens; total = input + output;
   "This month" starts on the 1st in your time zone. CPU temperature = the hottest of the four CPU core-cluster sensors (ACPI TS0E, TS0P, TS1E, TS1P);
   GPU temperature = nvidia-smi.
@@ -161,17 +180,38 @@ function renderLatest(d) {
   hostOrder = d.hosts.map(h => h.host);
   $("#cname").textContent = `${d.cluster.name} · frontend ${d.cluster.frontend}`;
   const s = d.service, crit = d.alerts.some(a => a.level === "crit"), warn = d.alerts.length > 0;
+  const bi = d.backend, bl = bi ? bi.backends.find(b => b.id === bi.status.active) : null;
   const up = s && s.status === "ok" && !s.backend_failure && d.service_values.health_ok === 1;
-  const st = !s ? ["crit", "service unreachable"] : !up ? ["crit", "service " + esc(s.status)] :
+  const st = bi && bi.switching ? ["warn", `switching to ${esc((bi.backends.find(b => b.id === bi.switch.to) || {}).label || bi.switch.to)}`] :
+             bi && bi.status.known && bi.status.active === "none" ? ["crit", "no backend running"] :
+             !s ? ["crit", "service unreachable"] : !up ? ["crit", "service " + esc(s.status)] :
              crit ? ["crit", "serving · problems"] : warn ? ["warn", "serving · warnings"] :
              ["ok", s.busy ? "serving · busy" : "serving · idle"];
-  $("#svc").innerHTML = `<span class="dot ${st[0]}"></span><span class="${st[0]}">${st[1]}</span>`;
+  $("#svc").innerHTML = `<span class="dot ${st[0]}"></span><span class="${st[0]}">${bl && !(bi && bi.switching) ? esc(bl.label) + " · " : ""}${st[1]}</span>`;
+  renderBackend(d);
   $("#updated").textContent = "updated " + new Date(d.now * 1000).toLocaleTimeString();
   $("#alerts").innerHTML = d.alerts.map(a =>
     `<div class="alert ${a.level}"><b class="${a.level}">${a.level === "crit" ? "Problem" : "Warning"}</b>${esc(short(a.where))}: ${esc(a.what)}</div>`).join("");
 
   const r = d.requests_24h, sv = d.service_values;
   const kpi = (k, v, dsc = "", cls = "") => `<div class="kpi"><div class="k">${k}</div><div class="v ${cls}">${v}</div><div class="d">${dsc}</div></div>`;
+  const mem = kpi("Rank-0 memory", fmt(s ? s.mem_available_gib : null, 2) + " GiB", `MemAvailable · floor ${d.floor_gib} GiB`,
+                  level(s ? s.mem_available_gib : null, d.floor_gib + 0.25, d.floor_gib, true));
+  if (bl && bl.kind !== "mirage") {  // a backend without request log lines: its /metrics counters
+    const c = d.counters_24h || {requests: 0, prompt: 0, cached: 0, generated: 0};
+    $("#kpis").innerHTML = [
+      kpi("Health", up ? "OK" : "DOWN", s ? esc(s.model || bl.model || "") : "no health check yet", up ? "ok" : "crit"),
+      kpi("Now", s && s.active != null ? (s.active ? `${s.active} running` : "idle") : "–", s ? `queue ${s.queued ?? 0} · ${fmt(sv.gen_tok_s, 0)} tok/s out` : ""),
+      kpi("Requests (24h)", fmtK(c.requests), "from the backend's counters"),
+      kpi("Cache hit (24h)", c.prompt ? fmt(100 * c.cached / c.prompt, 1) + " %" : "–", `${fmtK(c.prompt - c.cached)} prompt tokens prefilled`),
+      kpi("Generated (24h)", fmtK(c.generated), `tokens · ${fmtK(c.prompt)} prompt tokens in`),
+      kpi("Speculative accept", fmt(s ? s.spec_accept_length : null, 2), "tokens per verify step (latest)"),
+      kpi("KV cache in use", s && s.kv_usage_pct != null ? fmt(s.kv_usage_pct, 1) + " %" : "–", "of the token pool"),
+      mem].join("");
+    $("#banks").innerHTML = "";
+    $("#hosts").innerHTML = d.hosts.map(renderHost).join("");
+    return;
+  }
   $("#kpis").innerHTML = [
     kpi("Health", up ? "OK" : "DOWN", s ? `${esc(s.model || "")}` : "no /healthz", up ? "ok" : "crit"),
     kpi("Now", s ? (s.active ? `${s.active} active` : "idle") : "–", s ? `queue ${s.queued ?? 0} · ${fmt(sv.gen_tok_s, 0)} tok/s out` : ""),
@@ -181,8 +221,7 @@ function renderLatest(d) {
     kpi("Cache hit (24h)", r.hit_pct == null ? "–" : fmt(r.hit_pct, 1) + " %", `${fmtK(r.prefilled_rows)} rows prefilled · ${fmt(r.prefill_h * 60, 1)} min`),
     kpi("Warm-turn TTFT (24h)", r.warm_ttft_p50 == null ? "–" : fmt(r.warm_ttft_p50, 1) + " s", "median · p90 " + fmt(r.warm_ttft_p90, 1) + " s"),
     kpi("Generated (24h)", fmtK(r.generated), "tokens · longest prompt " + fmtK(r.prompt_max)),
-    kpi("Rank-0 memory", fmt(s ? s.mem_available_gib : null, 2) + " GiB", `MemAvailable · floor ${d.floor_gib} GiB`,
-        level(s ? s.mem_available_gib : null, d.floor_gib + 0.25, d.floor_gib, true)),
+    mem,
   ].join("");
 
   $("#banks").innerHTML = (s ? s.slots : []).map((b, i) => {
@@ -224,6 +263,108 @@ function renderHost(h) {
     </div>
     <div class="ports">${ports}</div><div class="ports">${peers}</div><div class="ports">${cont}${units}</div></div>`;
 }
+
+// ------------------------------------------------------------------ backend: which stack serves, and switching
+
+const TOKEN_KEY = "mirage-monitor-control-token";
+const mins = s => s == null ? "–" : s < 90 ? Math.round(s) + " s" : Math.round(s / 60) + " min";
+let confirmTo = null;
+
+function backendState(bi, b) {
+  const s = bi.status.backends[b.id] || {}, sw = bi.switch;
+  if (bi.switching && sw.to === b.id) return ["warn", "starting · " + esc(sw.step)];
+  if (bi.switching && sw.from === b.id) return ["warn", "being stopped"];
+  if (!bi.status.known) return ["", "state not known yet"];
+  if (s.full) return ["ok", "serving"];
+  if (s.up) return ["crit", `partly running · ${s.running}/${s.of} containers` + (b.unit ? ` · unit ${esc(s.unit || "?")}` : "")];
+  return ["", "stopped"];
+}
+
+function renderBackend(d) {
+  const bi = d.backend;
+  if (!bi) return;
+  $("#bnote").textContent = bi.backends.length < 2 ? "· one backend configured" :
+    bi.control ? "· one backend serves at a time; a switch stops the other on every machine" :
+    `· switching is off on this monitor (no control token file ${bi.token_file || ""})`;
+  $("#bcards").innerHTML = bi.backends.map(b => {
+    const [lvl, txt] = backendState(bi, b), s = bi.status.backends[b.id] || {}, on = bi.status.active === b.id;
+    const est = b.last_start_s ? `last switch took ${mins(b.last_start_s)}` : b.typical_start_s ? `starts in about ${mins(b.typical_start_s)}` : "start time not measured yet";
+    const label = on && s.full ? "Serving" : on ? "Restart " + esc(b.label) : "Switch to " + esc(b.label);
+    const can = bi.control && !bi.switching && bi.status.known && !(on && s.full);
+    return `<div class="bcard ${on ? "on" : ""}"><h3><span class="dot ${lvl}"></span>${esc(b.label)}<span class="sub ${lvl}">${txt}</span></h3>
+      <div>${esc(b.model || "")}</div>
+      <div class="sub">${b.containers.length} rank containers${b.unit ? " · rank 0 + frontend unit " + esc(b.unit) : ""} · ${est}</div>
+      ${bi.backends.length > 1 ? `<div><button class="btn ${on ? "" : "primary"}" data-to="${esc(b.id)}" ${can ? "" : "disabled"}>${label}</button></div>` : ""}</div>`;
+  }).join("");
+  const sw = bi.switch;
+  if (sw && (bi.switching || d.now - (sw.finished || 0) < 12 * 3600)) {
+    const cls = bi.switching ? "warn" : sw.outcome === "ok" ? "ok" : "crit";
+    const when = bi.switching ? `${esc(sw.step)} · ${mins(d.now - sw.started)} so far` : `${esc(sw.outcome)} after ${mins(sw.finished - sw.started)}`;
+    const hist = (bi.history || []).slice(bi.switching ? 0 : 1, 6).map(e =>
+      `${new Date(e.ts * 1000).toLocaleString([], {month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"})}  ${esc(e.from)} → ${esc(e.to)}  ${esc(e.outcome)} (${mins(e.seconds)})`).join("\n");
+    $("#bprogress").innerHTML = `<div class="panel"><b class="${cls}">${bi.switching ? "Switching" : "Last switch"} ${esc(sw.from)} → ${esc(sw.to)}</b>
+      <span class="sub">· ${when} · started ${new Date(sw.started * 1000).toLocaleString()} from ${esc(sw.client || "?")}</span>
+      <div class="log">${(sw.log || []).slice(-16).map(([t, m]) => `${new Date(t * 1000).toLocaleTimeString()}  ${esc(m)}`).join("\n")}</div>
+      ${hist ? `<div class="sub" style="margin-top:8px">Earlier switches</div><div class="log">${hist}</div>` : ""}</div>`;
+  } else {
+    $("#bprogress").innerHTML = "";
+  }
+  if (confirmTo && (bi.switching || !bi.control)) closeConfirm();
+}
+
+function closeConfirm() { confirmTo = null; $("#bconfirm").innerHTML = ""; }
+
+function openConfirm(to) {
+  const bi = latest.backend, b = bi.backends.find(x => x.id === to), cur = bi.backends.find(x => x.id === bi.status.active);
+  const s = latest.service || {}, busy = s.backend && s.backend === bi.status.active ? (s.active || 0) + (s.queued || 0) : 0;
+  const est = b.last_start_s || b.typical_start_s;
+  let tok = "";
+  try { tok = localStorage.getItem(TOKEN_KEY) || ""; } catch (e) {}
+  confirmTo = to;
+  const stop = cur && cur.id !== to ? esc(cur.label) : bi.status.active === "conflict" ? "every running backend" : "";
+  $("#bconfirm").innerHTML = `<div class="panel"><b>${cur && cur.id === to ? "Restart" : "Switch to"} ${esc(b.label)}?</b>
+    <p>${stop ? `This stops ${stop} on all four machines, drops the page cache, and starts ${esc(b.label)}` : `This starts ${esc(b.label)}`}
+      (${esc(b.model || b.id)}). Nothing answers on ${esc(latest.cluster.frontend)} until ${esc(b.label)} is healthy${est ? `: about ${mins(est)}` : ""}.
+      If it is not healthy within ${mins(b.start_timeout_s)}, the monitor stops it${cur && cur.id !== to ? ` and starts ${esc(cur.label)} again` : ""}.</p>
+    <p class="sub">Clients need ${esc(b.label)}'s API key and model name once it serves.</p>
+    ${busy ? `<p class="warn">${busy} request(s) in flight on ${esc(cur ? cur.label : "")}: switching interrupts them.</p>` : ""}
+    <p><label>Control token<input type="password" id="btoken" autocomplete="off" value="${esc(tok)}"></label></p>
+    <p class="sub"><label><input type="checkbox" id="bremember" ${tok ? "checked" : ""}> remember on this browser</label>
+      ${busy ? ` · <label><input type="checkbox" id="bforce"> interrupt the requests in flight</label>` : ""}</p>
+    <div id="berr" class="sub"></div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px"><button class="btn danger" id="bgo">${stop ? `Stop ${stop}, start ${esc(b.label)}` : `Start ${esc(b.label)}`}</button>
+      <button class="btn" id="bcancel">Cancel</button></div></div>`;
+  $("#bcancel").onclick = closeConfirm;
+  $("#bgo").onclick = () => doSwitch(to);
+}
+
+async function doSwitch(to) {
+  const tok = $("#btoken").value.trim(), force = !!($("#bforce") && $("#bforce").checked);
+  if (!tok) { $("#berr").innerHTML = `<span class="crit">enter the control token</span>`; return; }
+  $("#bgo").disabled = true;
+  $("#berr").textContent = "sending…";
+  try {
+    const r = await fetch("/api/backend/switch", {method: "POST", cache: "no-store",
+      headers: {"Content-Type": "application/json", "X-Monitor-Token": tok}, body: JSON.stringify({to, force})});
+    const b = await r.json().catch(() => ({}));
+    if (r.status === 202) {
+      try { if ($("#bremember").checked) localStorage.setItem(TOKEN_KEY, tok); else localStorage.removeItem(TOKEN_KEY); } catch (e) {}
+      closeConfirm();
+      await tick();
+      return;
+    }
+    $("#berr").innerHTML = `<span class="crit">${esc(b.error || "HTTP " + r.status)}</span>` +
+      (b.busy && !$("#bforce") ? ` <label><input type="checkbox" id="bforce"> interrupt them</label>` : "");
+  } catch (e) {
+    $("#berr").innerHTML = `<span class="crit">${esc(e.message)}</span>`;
+  }
+  $("#bgo").disabled = false;
+}
+
+$("#bcards").addEventListener("click", e => {
+  const btn = e.target.closest("button[data-to]");
+  if (btn && !btn.disabled) openConfirm(btn.dataset.to);
+});
 
 // ------------------------------------------------------------------ charts
 
@@ -416,7 +557,7 @@ async function refreshCharts() {
     "*/rdma/*/tx_gbps", "*/rdma/*/rx_gbps", "*/rdma/*/errors", "*/rdma/*/congestion", "*/peer/*/ms",
     "*/diskio/*/write_mbps", "*/diskio/*/read_mbps", "*/containers/running",
     "service/gen_tok_s", "service/prefill_tok_s", "service/slot*/tokens_k", "service/spec_tokens_per_verify",
-    "service/health_ok", "service/active", "service/queued", "service/hit_pct",
+    "service/health_ok", "service/active", "service/queued", "service/hit_pct", "service/ttft_mean_s", "service/kv_usage_pct",
     "*/proc/*/anon_gib", "*/intake/unread", "*/intake/oldest_s"];
   const [res, rq] = await Promise.all([
     j(`/api/series?names=${encodeURIComponent(names.join(","))}&from=${from}&to=${now}&points=700`),
@@ -431,9 +572,11 @@ async function refreshCharts() {
     {label: "median", t: b.t, v: b.decode_p50, color: color(1), width: 2, spanGaps: true},
     {label: "p10", t: b.t, v: b.decode_p10, color: color(3), dash: [4, 3], spanGaps: true}], {unit: "tok/s"});
   const pos = a => a.map(x => x == null ? null : Math.max(x, 0.05));
-  drawChart("ttft", sc, "Time to first token", "seconds per bucket, log scale", [
+  const tm = S(res, "service/ttft_mean_s");
+  drawChart("ttft", sc, "Time to first token", "seconds per bucket, log scale; mean = SGLang counters per poll", [
     {label: "p50", t: b.t, v: pos(b.ttft_p50), color: color(0)},
     {label: "p90", t: b.t, v: pos(b.ttft_p90), color: color(1)},
+    {label: "mean", t: tm ? tm.t : [], v: tm ? pos(tm.v) : [], color: color(2), points: true},
     {label: "queued p90", t: b.t, v: b.queued_p90.map(x => x == null || x < 0.05 ? null : x), color: color(3), dash: [4, 3]}], {unit: "s", log: true, decimals: 2});
   drawChart("reqs", sc, "Requests", "per bucket", [
     {label: "requests", t: b.t, v: b.n, color: color(0)},
@@ -445,7 +588,7 @@ async function refreshCharts() {
     {label: "prefill s", t: b.t, v: b.prefill_s, color: color(1)},
     {label: "positions K", t: b.t, v: b.prefilled_rows.map(x => x / 1000), color: color(3), dash: [4, 3]}], {});
   const tps = [S(res, "service/gen_tok_s"), S(res, "service/prefill_tok_s")];
-  drawChart("tps", sc, "Throughput", "from /healthz counters", [
+  drawChart("tps", sc, "Throughput", "from the backend's counters (Mirage /healthz, SGLang /metrics)", [
     {label: "generated tok/s", t: tps[0]?.t, v: tps[0]?.v, color: color(0)},
     {label: "prefilled tok/s", t: tps[1]?.t, v: tps[1]?.v, color: color(1)}], {unit: "tok/s"});
   const slots = Object.keys(res.series).filter(n => /^service\/slot\d+\/tokens_k$/.test(n)).sort();
@@ -454,8 +597,11 @@ async function refreshCharts() {
   const sp = S(res, "service/spec_tokens_per_verify"), act = S(res, "service/active"), q = S(res, "service/queued");
   drawChart("spec", sc, "Speculative decoding", "tokens accepted per verify step", [
     {label: "tokens/verify", t: sp?.t, v: sp?.v, color: color(4)}], {decimals: 2});
-  drawChart("act", sc, "Active and queued requests", "from /healthz", [
+  drawChart("act", sc, "Active and queued requests", "from the backend's health / metrics", [
     {label: "active", t: act?.t, v: act?.v, color: color(0)}, {label: "queued", t: q?.t, v: q?.v, color: css("--crit")}], {decimals: 0});
+  const kv = S(res, "service/kv_usage_pct");
+  drawChart("kv", sc, "SGLang KV cache in use", "% of the token pool", [
+    {label: "in use", t: kv ? kv.t : [], v: kv ? kv.v : [], color: color(4)}], {unit: "%", decimals: 1});
 
   const iu = Object.keys(res.series).find(n => /\/intake\/oldest_s$/.test(n));
   drawChart("intake", sc, "Requests waiting unread", "seconds the oldest request has sat unread in the frontend's socket (0 = healthy; a stalled upload blocks the rest)", [
