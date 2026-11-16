@@ -1,5 +1,5 @@
 {
- "_comment": "Serving backends the monitor can switch between (monitor/README.md, Backends). One runs at a time: both serve on the cluster's frontend address (rank 0, port 18971) and each needs most of every machine's memory. mirage = this cluster's TP4 deployment (unit and containers come from the cluster file). sglang = the existing red-snow-fp8-rankN containers created by /home/null/red-snow-fp8-deploy-v0523/launch-node.sh; a switch only docker-stops and docker-starts them, so their mounts and arguments stay as created. typical_start_s: measured startup (sglang 477 s on 2026-11-16, sglang:startup_time_seconds); the dashboard prefers the last measured switch. start_timeout_s 900 = about twice that before a rollback. mirage-glm / mirage-glm-nvfp4 = the native GLM engine (runtime/experiments/glm53_flash/engine, local branch glm/native) serving the same RED-SNOW model with the native DFlash2 drafter: containers glm-srv-rN / glm4-srv-rN created by glm_service.sh create fp8|nvfp4 (the sglang image; rank 0 runs the engine and glm_front.py, the OpenAI-compatible API with sglang's template and parsers). NVFP4 requantizes the routed and shared experts at load (a precision change: top-1 agreement with the FP8 service 97.6 % vs FP8's 98.9 %).",
+ "_comment": "Serving backends the monitor can switch between (monitor/README.md, Backends). One runs at a time: both serve on the cluster's frontend address (rank 0, port 18971) and each needs most of every machine's memory. mirage = this cluster's TP4 deployment (unit and containers come from the cluster file). sglang = the existing red-snow-fp8-rankN containers created by /home/null/red-snow-fp8-deploy-v0523/launch-node.sh; a switch only docker-stops and docker-starts them, so their mounts and arguments stay as created. typical_start_s: measured startup (sglang 477 s on 2026-11-16, sglang:startup_time_seconds); the dashboard prefers the last measured switch. start_timeout_s 900 = about twice that before a rollback. mirage-glm / mirage-glm-nvfp4 = the native GLM engine (runtime/experiments/glm53_flash/engine, local branch glm/native) serving the same RED-SNOW model with the native DFlash2 drafter: containers glm-srv-rN / glm4-srv-rN created by glm_service.sh create fp8|nvfp4 (the sglang image; rank 0 runs the engine and glm_front.py, the OpenAI-compatible API with sglang's template and parsers). Both run greedy decoding with the drafter at block 8 and the confidence cutoff 0.2 (glm_service.sh defaults). NVFP4 requantizes the routed and shared experts at load (a precision change: top-1 agreement with the FP8 service 97.6 % vs FP8's 98.9 %).",
  "schema": "mirage.backends.v1",
  "backends": [
   {
@@ -24,7 +24,7 @@
    "label": "Mirage GLM",
    "model": "RED-SNOW 5.3 Flash FP8, native engine + DFlash2 (TP4)",
    "containers": "glm-srv-r{rank}",
-   "typical_start_s": 60,
+   "typical_start_s": 40,
    "start_timeout_s": 600
   },
   {
@@ -33,7 +33,7 @@
    "label": "Mirage GLM NVFP4",
    "model": "RED-SNOW 5.3 Flash, NVFP4 experts, native engine + DFlash2 (TP4)",
    "containers": "glm4-srv-r{rank}",
-   "typical_start_s": 90,
+   "typical_start_s": 45,
    "start_timeout_s": 600
   }
  ]
