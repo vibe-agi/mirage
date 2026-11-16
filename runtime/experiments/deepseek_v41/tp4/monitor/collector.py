@@ -19,7 +19,7 @@ name -> unit mirage-NAME.service and containers mirage-NAME-rN). Sources:
 Backends (--backends, default backends.json next to this file; without one only Mirage is known): the serving
 stacks that share the frontend address, one at a time. The monitor detects which one runs from the hosts' containers
 and units, applies that backend's memory floor and health check, and can switch between them (POST
-/api/backend/switch, allowed only with the secret in --control-token-file): stop what runs, drop the page cache, wait
+/api/backend/switch with the X-Monitor-Switch header; --no-switch turns it off): stop what runs, drop the page cache, wait
 for the memory, start the target, wait until it is healthy, and on failure stop it and start the previous backend.
 `--plan TO` prints the per-host commands of a switch without contacting any host.
 
@@ -29,7 +29,6 @@ requests (1 year). Standard library only.
 from __future__ import annotations
 
 import argparse
-import hmac
 import json
 import math
 import os
@@ -1069,7 +1068,7 @@ class HealthPoller(threading.Thread):
 
 # --------------------------------------------------------------------------------------------- backend switch
 
-DEFAULT_TOKEN_FILE = Path.home() / ".config/mirage-monitor/control-token"
+SWITCH_HEADER = "X-Monitor-Switch"  # not a secret: a custom header a page on another origin cannot send unasked
 DROP_CACHES = "sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory"
 LIVE_STATES = ("running", "restarting", "paused")
 UNIT_UP = ("active", "activating", "reloading", "deactivating")
@@ -1105,9 +1104,8 @@ class Switcher:
 
     LOG_LINES = 80
 
-    def __init__(self, mon, token_file=None, run=None, http=None, sleep=None, clock=None, poll_s=15.0):
+    def __init__(self, mon, run=None, http=None, sleep=None, clock=None, poll_s=15.0):
         self.mon = mon
-        self.token_file = Path(token_file) if token_file else None
         self.run = run or self._ssh
         self.http = http or http_get
         self.sleep = sleep or time.sleep
@@ -1128,26 +1126,17 @@ class Switcher:
     def running(self):
         return self.thread is not None and self.thread.is_alive()
 
-    def _secret(self):
-        try:
-            s = self.token_file.read_text().strip() if self.token_file else ""
-        except OSError:
-            return None
-        return s or None
-
     def control_enabled(self):
-        return self._secret() is not None and not getattr(self.mon.args, "no_collect", False)
+        """Switching is on unless the monitor runs with --no-switch or only serves a stored database. The
+        dashboard is for local use (the hub's Tailscale address): no secret, the page's confirmation is the gate."""
+        return not getattr(self.mon.args, "no_switch", False) and not getattr(self.mon.args, "no_collect", False)
 
-    def request(self, to, force=False, token="", client=""):
+    def request(self, to, force=False, client=""):
         """Start a switch to backend `to`: (HTTP status, response)."""
         if getattr(self.mon.args, "no_collect", False):
             return 409, {"error": "this monitor only serves a stored database (--no-collect)"}
-        secret = self._secret()
-        if secret is None:
-            return 403, {"error": "switching is disabled: no control token file on the monitor host (%s)"
-                         % self.token_file}
-        if not hmac.compare_digest(str(token).encode(), secret.encode()):
-            return 403, {"error": "wrong control token"}
+        if not self.control_enabled():
+            return 403, {"error": "switching is turned off on this monitor (--no-switch)"}
         b = self.mon.backend_by_id.get(to)
         if b is None:
             return 400, {"error": "unknown backend %r (known: %s)" % (to, ", ".join(self.mon.backend_by_id))}
@@ -1540,7 +1529,7 @@ class Monitor:
         self.hosts = [HostSource(self, h) for h in self.cluster["hosts"]]  # not started with --no-collect
         self.journal = JournalSource(self) if collect and not args.no_journal else None
         self.health = HealthPoller(self) if collect and self.cluster.get("frontend") else None
-        self.switcher = Switcher(self, getattr(args, "control_token_file", None) or DEFAULT_TOKEN_FILE)
+        self.switcher = Switcher(self)
 
     def backend_status(self):
         """Per backend: each rank container's state and the unit's (from the hosts' latest docker ps / user units);
@@ -1598,7 +1587,7 @@ class Monitor:
                 "start_timeout_s")
         return {"backends": [dict({k: b.get(k) for k in keys}, last_start_s=last.get(b["id"])) for b in self.backends],
                 "status": self.backend_status(), "switching": sw.running(), "switch": sw.state,
-                "control": sw.control_enabled(), "token_file": str(sw.token_file) if sw.token_file else None,
+                "control": sw.control_enabled(),
                 "history": self.store.backend_events(8)}
 
     def start(self):
@@ -1824,8 +1813,9 @@ def make_handler(mon: Monitor):
                 return self.send(500, {"error": str(e)})
 
         def do_POST(self):
-            # The only write: start a backend switch. The secret travels in a custom header, so a page on another
-            # origin cannot send it without a CORS preflight, which this server never grants (no OPTIONS handler).
+            # The only write: start a backend switch. It needs JSON and the X-Monitor-Switch header: a page on
+            # another origin cannot send either without a CORS preflight, which this server never grants (no OPTIONS
+            # handler), so only the dashboard itself (or a deliberate curl) can switch.
             try:
                 if urlparse(self.path).path != "/api/backend/switch":
                     return self.send(404, {"error": "not found"})
@@ -1834,6 +1824,8 @@ def make_handler(mon: Monitor):
                     return self.send(413, {"error": "body too large"})
                 if not (self.headers.get("Content-Type") or "").startswith("application/json"):
                     return self.send(415, {"error": "send application/json"})
+                if self.headers.get(SWITCH_HEADER) != "1":
+                    return self.send(403, {"error": "send the header %s: 1" % SWITCH_HEADER})
                 try:
                     body = json.loads(self.rfile.read(n) or b"{}")
                 except ValueError:
@@ -1841,7 +1833,7 @@ def make_handler(mon: Monitor):
                 if not isinstance(body, dict):
                     return self.send(400, {"error": "body must be a JSON object"})
                 code, res = mon.switcher.request(str(body.get("to", "")), bool(body.get("force")),
-                                                 self.headers.get("X-Monitor-Token", ""), self.client_address[0])
+                                                 self.client_address[0])
                 return self.send(code, res)
             except (BrokenPipeError, ConnectionResetError):
                 pass
@@ -1881,8 +1873,7 @@ def print_check(mon):
         except SwitchError as e:
             ok = False
             print("host     %s FAILED: %s" % (h, e))
-    st = mon.switcher._secret() is not None
-    print("control  token file %s: %s" % (sw.token_file, "present (switching allowed)" if st else "absent (switching off)"))
+    print("control  switching %s" % ("off (--no-switch)" if getattr(mon.args, "no_switch", False) else "on"))
     return 0 if ok else 1
 
 
@@ -1905,9 +1896,8 @@ def main():
     p.add_argument("--backends", default=None,
                    help="mirage.backends.v1 file (ops/backends.ours.json; default: backends.json next to this file, "
                         "else Mirage only)")
-    p.add_argument("--control-token-file", default=None,
-                   help="secret that allows backend switches (default %s; absent = switching disabled)"
-                        % DEFAULT_TOKEN_FILE)
+    p.add_argument("--no-switch", action="store_true",
+                   help="show the backends but refuse switches (the dashboard is read-only)")
     p.add_argument("--switch-min-free-gib", type=float, default=64.0,
                    help="MemAvailable every host must reach after the stop, before the target starts")
     p.add_argument("--plan", metavar="TO", help="print the commands of a switch to backend TO and exit (simulated)")

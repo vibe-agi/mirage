@@ -34,12 +34,12 @@ the recent-requests table stay Mirage-only.
 
 ## Switching
 
-The dashboard's Backend section switches the serving stack: **Switch to …**, then paste the control token. A switch
-interrupts the service on every machine. The token is `~/.config/mirage-monitor/control-token` on the hub, created by
-`install.sh enable-switch` (mode 600, never printed; `disable-switch` deletes it). Without that file the section is
-read-only.
-`POST /api/backend/switch` `{"to": ID, "force": false}` with the header `X-Monitor-Token` does the same. The page
-sends it from its own origin; the server answers no CORS preflight, so other sites cannot.
+The dashboard's Backend section switches the serving stack: **Switch to …**, then confirm. A switch interrupts the
+service on every machine. The dashboard is for local use (the hub's Tailscale address), so there is no secret; the
+collector's `--no-switch` makes it read-only.
+`POST /api/backend/switch` `{"to": ID, "force": false}` with `Content-Type: application/json` and the header
+`X-Monitor-Switch: 1` does the same. The page sends both from its own origin; the server answers no CORS preflight,
+so a page on another site cannot.
 
 One switch at a time, in the collector:
 
@@ -66,8 +66,8 @@ while requests are in flight unless forced (the page asks).
 
 `collector.py --cluster C --backends B --plan TO [--plan-from FROM]` prints every per-host command of a switch,
 simulated (no host contacted). `--check` runs a switch's read-only queries now, through the same runner a switch uses:
-every backend container's state, the unit, the frontend port, MemAvailable, `sudo -n`, and the control token's
-presence. Run it on the hub after an install; there the hub's own commands run without ssh.
+every backend container's state, the unit, the frontend port, MemAvailable and `sudo -n`. Run it on the hub after
+an install; there the hub's own commands run without ssh.
 
 Clients: the two stacks use **different API keys and model names** (Mirage: `frontend.api_key_file` in the cluster
 file, model `deepseek-v4.1-flash`; SGLang: `red-snow-fp8-deploy/api-key`, model `red-snow-5.3-flash-fp8`). A client
@@ -125,8 +125,7 @@ Production, as a systemd user unit on one hub host (here spark-33bb):
 `install` copies the files to `~/mirage-monitor` (with `ops/backends.ours.json` as `backends.json`), adds the hub's
 ssh key to the other hosts and their host keys to the hub, writes `mirage-monitor.service` (Nice 10, MemoryMax 300M,
 data in `/data/mirage/monitor`) and prints the URL: `http://<hub Tailscale address>:18980`. `update` re-copies and
-restarts, `status` summarizes, `remove` stops and removes the unit (the database stays), `enable-switch` /
-`disable-switch` create / delete the control token (Switching).
+restarts, `status` summarizes, `remove` stops and removes the unit (the database stays).
 
 ## API
 

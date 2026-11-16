@@ -86,7 +86,6 @@ th { color: var(--muted); font-weight: 600; font-size: 12px; }
 .btn:disabled { opacity: .5; cursor: not-allowed; }
 .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px; margin-top: 10px; }
 .panel p { margin: 6px 0; }
-.panel input[type=password] { font: inherit; padding: 6px 8px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); width: min(100%, 340px); margin-left: 6px; }
 .log { font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--muted); max-height: 240px; overflow: auto; white-space: pre-wrap; margin-top: 8px; }
 footer { color: var(--muted); font-size: 12px; padding: 20px 16px 30px; text-align: center; }
 @media (max-width: 600px) { .kpi .v { font-size: 19px; } header { padding: 8px 12px; } main { padding: 12px; } }
@@ -266,7 +265,6 @@ function renderHost(h) {
 
 // ------------------------------------------------------------------ backend: which stack serves, and switching
 
-const TOKEN_KEY = "mirage-monitor-control-token";
 const mins = s => s == null ? "–" : s < 90 ? Math.round(s) + " s" : Math.round(s / 60) + " min";
 let confirmTo = null;
 
@@ -285,7 +283,7 @@ function renderBackend(d) {
   if (!bi) return;
   $("#bnote").textContent = bi.backends.length < 2 ? "· one backend configured" :
     bi.control ? "· one backend serves at a time; a switch stops the other on every machine" :
-    `· switching is off on this monitor (no control token file ${bi.token_file || ""})`;
+    "· switching is turned off on this monitor (--no-switch)";
   $("#bcards").innerHTML = bi.backends.map(b => {
     const [lvl, txt] = backendState(bi, b), s = bi.status.backends[b.id] || {}, on = bi.status.active === b.id;
     const est = b.last_start_s ? `last switch took ${mins(b.last_start_s)}` : b.typical_start_s ? `starts in about ${mins(b.typical_start_s)}` : "start time not measured yet";
@@ -318,8 +316,6 @@ function openConfirm(to) {
   const bi = latest.backend, b = bi.backends.find(x => x.id === to), cur = bi.backends.find(x => x.id === bi.status.active);
   const s = latest.service || {}, busy = s.backend && s.backend === bi.status.active ? (s.active || 0) + (s.queued || 0) : 0;
   const est = b.last_start_s || b.typical_start_s;
-  let tok = "";
-  try { tok = localStorage.getItem(TOKEN_KEY) || ""; } catch (e) {}
   confirmTo = to;
   const stop = cur && cur.id !== to ? esc(cur.label) : bi.status.active === "conflict" ? "every running backend" : "";
   $("#bconfirm").innerHTML = `<div class="panel"><b>${cur && cur.id === to ? "Restart" : "Switch to"} ${esc(b.label)}?</b>
@@ -327,10 +323,8 @@ function openConfirm(to) {
       (${esc(b.model || b.id)}). Nothing answers on ${esc(latest.cluster.frontend)} until ${esc(b.label)} is healthy${est ? `: about ${mins(est)}` : ""}.
       If it is not healthy within ${mins(b.start_timeout_s)}, the monitor stops it${cur && cur.id !== to ? ` and starts ${esc(cur.label)} again` : ""}.</p>
     <p class="sub">Clients need ${esc(b.label)}'s API key and model name once it serves.</p>
-    ${busy ? `<p class="warn">${busy} request(s) in flight on ${esc(cur ? cur.label : "")}: switching interrupts them.</p>` : ""}
-    <p><label>Control token<input type="password" id="btoken" autocomplete="off" value="${esc(tok)}"></label></p>
-    <p class="sub"><label><input type="checkbox" id="bremember" ${tok ? "checked" : ""}> remember on this browser</label>
-      ${busy ? ` · <label><input type="checkbox" id="bforce"> interrupt the requests in flight</label>` : ""}</p>
+    ${busy ? `<p class="warn">${busy} request(s) in flight on ${esc(cur ? cur.label : "")}: switching interrupts them.
+      <label><input type="checkbox" id="bforce"> interrupt them</label></p>` : ""}
     <div id="berr" class="sub"></div>
     <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px"><button class="btn danger" id="bgo">${stop ? `Stop ${stop}, start ${esc(b.label)}` : `Start ${esc(b.label)}`}</button>
       <button class="btn" id="bcancel">Cancel</button></div></div>`;
@@ -339,16 +333,14 @@ function openConfirm(to) {
 }
 
 async function doSwitch(to) {
-  const tok = $("#btoken").value.trim(), force = !!($("#bforce") && $("#bforce").checked);
-  if (!tok) { $("#berr").innerHTML = `<span class="crit">enter the control token</span>`; return; }
+  const force = !!($("#bforce") && $("#bforce").checked);
   $("#bgo").disabled = true;
   $("#berr").textContent = "sending…";
   try {
     const r = await fetch("/api/backend/switch", {method: "POST", cache: "no-store",
-      headers: {"Content-Type": "application/json", "X-Monitor-Token": tok}, body: JSON.stringify({to, force})});
+      headers: {"Content-Type": "application/json", "X-Monitor-Switch": "1"}, body: JSON.stringify({to, force})});
     const b = await r.json().catch(() => ({}));
     if (r.status === 202) {
-      try { if ($("#bremember").checked) localStorage.setItem(TOKEN_KEY, tok); else localStorage.removeItem(TOKEN_KEY); } catch (e) {}
       closeConfirm();
       await tick();
       return;

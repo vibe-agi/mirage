@@ -10,7 +10,8 @@
 - backends (ops/backends.ours.json): Mirage and SGLang's containers, which one is active, its memory floor and health
   check (SGLang's /metrics counters become rates and token counts);
 - a switch runs the production stop/start sequence on a simulated cluster, rolls back when the target never gets
-  healthy, refuses without the control token or while requests are in flight, and is never resumed after a restart.
+  healthy, refuses when turned off, without the switch header or while requests are in flight, and is never resumed
+  after a restart.
 No host is contacted.
 """
 
@@ -213,7 +214,7 @@ def server(tmp_path):
     args = SimpleNamespace(cluster=str(OURS), db=str(tmp_path / "m.db"), interval=10.0, backfill_days=1,
                            local_host="nowhere", no_journal=True, no_collect=False, gpu_temp_warn=85,
                            gpu_temp_crit=95, zone_temp_warn=95, nvme_temp_warn=70, mem_margin_gib=0.25,
-                           intake_stall_s=60, control_token_file=str(tmp_path / "no-token"))
+                           intake_stall_s=60)
     mon = col.Monitor(args)  # sources are not started: no host is contacted
     mon.store.put(time.time(), {"spark-2a59/gpu/temp_c": 61.0})
     srv = ThreadingHTTPServer(("127.0.0.1", 0), col.make_handler(mon))
@@ -254,15 +255,12 @@ BACKENDS = ROOT / "runtime/experiments/deepseek_v41/tp4/ops/backends.ours.json"
 MIRAGE_UNIT = "mirage-tp4-20261022-v1.service"
 
 
-def monitor(tmp_path, backends=str(BACKENDS), token=None):
+def monitor(tmp_path, backends=str(BACKENDS), no_switch=False):
     tmp_path.mkdir(parents=True, exist_ok=True)
-    tok = tmp_path / "control-token"
-    if token:
-        tok.write_text(token + "\n")
     args = SimpleNamespace(cluster=str(OURS), db=str(tmp_path / "m.db"), interval=10.0, backfill_days=1,
                            local_host="nowhere", no_journal=True, no_collect=False, gpu_temp_warn=85,
                            gpu_temp_crit=95, zone_temp_warn=95, nvme_temp_warn=70, mem_margin_gib=0.25,
-                           intake_stall_s=60, backends=backends, control_token_file=str(tok),
+                           intake_stall_s=60, backends=backends, no_switch=no_switch,
                            switch_min_free_gib=64.0)
     return col.Monitor(args)  # sources are not started: no host is contacted
 
@@ -283,7 +281,7 @@ def show(mon, running=(), stopped=()):
 
 def fake_switcher(mon, **kw):
     fake = col.FakeCluster(mon, **kw)
-    sw = col.Switcher(mon, token_file=mon.switcher.token_file, run=fake.run, http=fake.http, sleep=fake.sleep,
+    sw = col.Switcher(mon, run=fake.run, http=fake.http, sleep=fake.sleep,
                       clock=fake.clock)
     mon.switcher = sw
     return fake, sw
@@ -416,7 +414,7 @@ def test_active_backend_floor_and_alerts(tmp_path):
     assert st["active"] == "sglang" and not st["backends"]["sglang"]["full"]
     assert {"level": "crit", "where": "spark-bc70", "what": "SGLang container red-snow-fp8-rank2 exited"} in mon.alerts()
     info = mon.latest()["backend"]
-    assert [b["id"] for b in info["backends"]] == ["mirage", "sglang"] and info["control"] is False
+    assert [b["id"] for b in info["backends"]] == ["mirage", "sglang"] and info["control"] is True
 
 
 def test_switch_sglang_to_mirage_runs_the_production_start(tmp_path):
@@ -490,32 +488,31 @@ def test_unreleased_memory_stops_the_switch_and_rolls_back(tmp_path):
 
 
 def test_switch_requests_are_guarded(tmp_path):
-    off = monitor(tmp_path / "off")
+    off = monitor(tmp_path / "off", no_switch=True)
     show(off, running=["mirage"])
-    code, r = off.switcher.request("sglang", token="anything")
-    assert code == 403 and "disabled" in r["error"] and off.backend_info()["control"] is False
-    mon = monitor(tmp_path / "on", token="s3cret")
+    code, r = off.switcher.request("sglang")
+    assert code == 403 and "turned off" in r["error"] and off.backend_info()["control"] is False
+    mon = monitor(tmp_path / "on")  # local use: switching is on without any secret
     assert mon.backend_info()["control"] is True
-    assert mon.switcher.request("sglang", token="wrong")[0] == 403
-    assert mon.switcher.request("vllm", token="s3cret")[0] == 400
-    assert mon.switcher.request("sglang", token="s3cret")[0] == 409  # no docker samples yet: state unknown
+    assert mon.switcher.request("vllm")[0] == 400
+    assert mon.switcher.request("sglang")[0] == 409  # no docker samples yet: state unknown
     show(mon, running=["mirage"])
     fake, sw = fake_switcher(mon, running=["mirage"])
     mon.health.latest = {"backend": "mirage", "status": "ok", "active": 1, "queued": 2}
-    code, r = sw.request("sglang", token="s3cret")
+    code, r = sw.request("sglang")
     assert code == 409 and r["busy"] == 3 and not fake.cmds
-    code, r = sw.request("sglang", force=True, token="s3cret", client="100.64.0.3")
+    code, r = sw.request("sglang", force=True, client="100.64.0.3")
     assert code == 202
     sw.thread.join(30)
     assert sw.state["outcome"] == "ok" and sw.state["client"] == "100.64.0.3" and sw.state["force"]
     show(mon, running=["sglang"])
     mon.health.latest = {"backend": "sglang", "status": "ok", "active": 0, "queued": 0}
-    code, r = sw.request("sglang", token="s3cret")
+    code, r = sw.request("sglang")
     assert code == 409 and "already serving" in r["error"]
     gate = threading.Event()
     sw.thread = threading.Thread(target=gate.wait, daemon=True)
     sw.thread.start()
-    assert sw.request("mirage", token="s3cret")[0] == 409  # one switch at a time
+    assert sw.request("mirage")[0] == 409  # one switch at a time
     gate.set()
 
 
@@ -531,7 +528,7 @@ def test_interrupted_switch_is_never_resumed(tmp_path):
 
 
 def test_backend_http_endpoints(tmp_path):
-    mon = monitor(tmp_path, token="s3cret")
+    mon = monitor(tmp_path)
     srv = ThreadingHTTPServer(("127.0.0.1", 0), col.make_handler(mon))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     base = "http://127.0.0.1:%d" % srv.server_port
@@ -549,9 +546,12 @@ def test_backend_http_endpoints(tmp_path):
                 return e.code, json.loads(e.read() or b"{}")
         js = {"Content-Type": "application/json"}
         assert post("/api/backend/switch", b'{"to":"sglang"}', {"Content-Type": "text/plain"})[0] == 415
-        assert post("/api/backend/switch", b'{"to":"sglang"}', js)[0] == 403  # no token header
-        assert post("/api/backend/switch", b"[1]", dict(js, **{"X-Monitor-Token": "s3cret"}))[0] == 400
-        code, r = post("/api/backend/switch", b'{"to":"sglang"}', dict(js, **{"X-Monitor-Token": "s3cret"}))
+        code, r = post("/api/backend/switch", b'{"to":"sglang"}', js)  # without the switch header
+        assert code == 403 and "X-Monitor-Switch" in r["error"]
+        sh = dict(js, **{"X-Monitor-Switch": "1"})
+        assert post("/api/backend/switch", b"[1]", sh)[0] == 400
+        assert post("/api/backend/switch", b'{"to":"vllm"}', sh)[0] == 400
+        code, r = post("/api/backend/switch", b'{"to":"sglang"}', sh)
         assert code == 409 and "not known yet" in r["error"]
         assert post("/api/other", b"{}", js)[0] == 404
         req = urllib.request.Request(base + "/api/backend/switch", method="OPTIONS")  # no CORS preflight answer
@@ -659,7 +659,7 @@ vm.runInContext(code, ctx);  // runs loop(): /api/latest, charts, recent request
 
 @pytest.mark.skipif(not __import__("shutil").which("node"), reason="node not installed")
 def test_dashboard_renders_every_backend_state(tmp_path):
-    mon = monitor(tmp_path, token="s3cret")
+    mon = monitor(tmp_path)
     srv = ThreadingHTTPServer(("127.0.0.1", 0), col.make_handler(mon))
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     now = time.time()
@@ -708,7 +708,7 @@ def test_dashboard_renders_every_backend_state(tmp_path):
     o = res["out"]
     assert "SGLang · serving" in o["sglang"]["svc"] and "Speculative accept" in o["sglang"]["kpis"]
     assert 'data-to="mirage"' in o["sglang"]["cards"] and "Switch to Mirage" in o["sglang"]["cards"]
-    assert "Stop SGLang, start Mirage" in o["sglang"]["confirm"] and "Control token" in o["sglang"]["confirm"]
+    assert "Stop SGLang, start Mirage" in o["sglang"]["confirm"] and "token" not in o["sglang"]["confirm"].lower()
     assert "Mirage · serving" in o["mirage"]["svc"] and "Decode speed (24h)" in o["mirage"]["kpis"]
     assert "no backend running" in o["none"]["svc"] and "no serving backend" in o["none"]["alerts"]
     assert "more than one backend" in o["conflict"]["alerts"]
