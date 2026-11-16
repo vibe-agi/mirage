@@ -414,7 +414,8 @@ def test_active_backend_floor_and_alerts(tmp_path):
     assert st["active"] == "sglang" and not st["backends"]["sglang"]["full"]
     assert {"level": "crit", "where": "spark-bc70", "what": "SGLang container red-snow-fp8-rank2 exited"} in mon.alerts()
     info = mon.latest()["backend"]
-    assert [b["id"] for b in info["backends"]] == ["mirage", "sglang"] and info["control"] is True
+    assert [b["id"] for b in info["backends"]] == ["mirage", "sglang", "mirage-glm", "mirage-glm-nvfp4"] \
+        and info["control"] is True
 
 
 def test_switch_sglang_to_mirage_runs_the_production_start(tmp_path):
@@ -534,7 +535,8 @@ def test_backend_http_endpoints(tmp_path):
     base = "http://127.0.0.1:%d" % srv.server_port
     try:
         info = json.loads(get(base + "/api/backend")[2])
-        assert [b["id"] for b in info["backends"]] == ["mirage", "sglang"] and info["control"] is True
+        assert [b["id"] for b in info["backends"]] == ["mirage", "sglang", "mirage-glm", "mirage-glm-nvfp4"] \
+        and info["control"] is True
         assert json.loads(get(base + "/api/latest")[2])["backend"]["status"]["known"] is False
 
         def post(path, body, headers):
