@@ -704,6 +704,13 @@ def test_plan_prints_the_commands_without_contacting_hosts():
     assert [a[-1] for a in acts if a[:2] == ["docker", "stop"]] == ["glm-srv-r%d" % r for r in range(4)]
     assert sorted(a[-1] for a in acts if a[:2] == ["docker", "start"]) == ["glm4-srv-r%d" % r for r in range(4)]
     assert run("sglang").returncode != 0
+    # the models' labels are not ASCII: they load under an ASCII locale too (the hub's unit sets no locale)
+    ascii_env = dict(__import__("os").environ, LANG="C", LC_ALL="C", LC_CTYPE="C", PYTHONUTF8="0",
+                     PYTHONCOERCECLOCALE="0")
+    out = subprocess.run([sys.executable, str(MON / "collector.py"), "--cluster", str(OURS), "--backends", str(BACKENDS),
+                          "--plan", NVFP4, "--plan-from", "mirage"], capture_output=True, text=True, timeout=60,
+                         env=ascii_env)
+    assert out.returncode == 0 and out.stdout.splitlines()[-1] == "# outcome in the simulation: ok", out.stderr[-500:]
 
 
 def test_unreachable_host_never_reads_as_stopped(tmp_path):

@@ -69,7 +69,7 @@ def log(*a):
 
 def load_cluster(path: str) -> dict:
     """The parts of a mirage.cluster.v1 file the monitor needs (rank r = machines[r]; rank 0 serves the frontend)."""
-    doc = json.loads(Path(path).read_text())
+    doc = json.loads(Path(path).read_text(encoding="utf-8"))  # whatever the unit's locale (labels are not ASCII)
     if doc.get("schema") != "mirage.cluster.v1":
         raise SystemExit("%s: not a mirage.cluster.v1 file" % path)
     machines = doc["machines"]
@@ -117,7 +117,7 @@ def load_backends(path, cluster) -> list:
     A former kind name (BACKEND_KIND_ALIASES) loads as the kind it became."""
     entries = [{"id": "mirage", "kind": "mirage", "label": "DeepSeek V4.1 Flash"}]
     if path:
-        doc = json.loads(Path(path).read_text())
+        doc = json.loads(Path(path).read_text(encoding="utf-8"))
         if doc.get("schema") != BACKENDS_SCHEMA:
             raise SystemExit("%s: not a %s file" % (path, BACKENDS_SCHEMA))
         entries = doc.get("backends") or []
