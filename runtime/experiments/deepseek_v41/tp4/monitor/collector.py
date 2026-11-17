@@ -14,14 +14,15 @@ name -> unit mirage-NAME.service and containers mirage-NAME-rN). Sources:
   connection hashes and any text are never stored. `[v41-speculation]` lines give tokens per verify. Requests
   stored before the model column existed get their model once from the same journal lines (ModelBackfill).
 - GET http://FRONTEND/healthz every interval (slots without their affinity ids, queue, counters, MemAvailable).
-  With SGLang serving instead: its /healthz (readiness: 200 or 503) and /metrics (Prometheus counters and gauges).
+  With a container-stack model serving instead (RED-SNOW on the native GLM engine): its /healthz (readiness: 200 or
+  503) and /metrics (Prometheus counters and gauges under sglang's metric names, which its front exports).
 
-Backends (--backends, default backends.json next to this file; without one only Mirage is known): the serving
-stacks that share the frontend address, one at a time. The monitor detects which one runs from the hosts' containers
-and units, applies that backend's memory floor and health check, and can switch between them (POST
-/api/backend/switch with the X-Monitor-Switch header; --no-switch turns it off): stop what runs, drop the page cache, wait
-for the memory, start the target, wait until it is healthy, and on failure stop it and start the previous backend.
-`--plan TO` prints the per-host commands of a switch without contacting any host.
+Models (--backends, default backends.json next to this file; without one only DeepSeek on Mirage is known): the
+serving stacks ("backends" in the API) that share the frontend address, one at a time. The monitor detects which one
+runs from the hosts' containers and units, applies that model's memory floor and health check, and can switch between
+them (POST /api/backend/switch with the X-Monitor-Switch header; --no-switch turns it off): stop what runs, drop the
+page cache, wait for the memory, start the target, wait until it is healthy, and on failure stop it and start the
+previous model. `--plan TO` prints the per-host commands of a switch without contacting any host.
 
 Storage: t0 raw samples (default 2 days), t1 1-minute avg/min/max (45 days), t2 15-minute avg/min/max (2 years),
 requests (1 year). Standard library only.
@@ -90,23 +91,31 @@ def load_cluster(path: str) -> dict:
 
 BACKENDS_SCHEMA = "mirage.backends.v1"
 # Per kind: health check (GET on the frontend address; json = Mirage's /healthz document with "status":"ok",
-# status = the HTTP code alone, SGLang's readiness: 200 ready, 503 starting), memory floor while it serves, and the
-# switch timeouts (Mirage's 20 minutes = autoresearch/redeploy.sh start_group).
+# status = the HTTP code alone, readiness: 200 ready, 503 starting), memory floor while it serves, and the switch
+# timeouts (Mirage's 20 minutes = autoresearch/redeploy.sh start_group).
+#   mirage      this cluster's Mirage TP4 deployment: rank containers + the rank-0 / frontend user unit
+#   containers  a stack of rank containers only (docker start / stop all of them) with a status-only /healthz and
+#               Prometheus counters at /metrics under sglang's metric names: the native GLM engine's front
+#               (glm_front.py) exports those names, as the SGLang server it replaced did
 BACKEND_KINDS = {
     "mirage": {"health_path": "/healthz", "health": "json", "metrics_path": None, "mem_floor_gib": RULE_H_FLOOR_GIB,
                "start_timeout_s": 1200, "stop_timeout_s": 30},
-    "sglang": {"health_path": "/healthz", "health": "status", "metrics_path": "/metrics", "mem_floor_gib": 4.0,
-               "start_timeout_s": 1800, "stop_timeout_s": 60},
+    "containers": {"health_path": "/healthz", "health": "status", "metrics_path": "/metrics", "mem_floor_gib": 4.0,
+                   "start_timeout_s": 1800, "stop_timeout_s": 60},
 }
+# Former kind names, still accepted: "sglang" = containers (the kind's name until 2026-11-17, when it served SGLang).
+BACKEND_KIND_ALIASES = {"sglang": "containers"}
 CONTAINER_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 
 
 def load_backends(path, cluster) -> list:
-    """The serving backends (README, Backends): rank r's container runs on machines[r]. Without a file: Mirage alone.
+    """The models / serving backends (README, Models): rank r's container runs on machines[r]. Without a file:
+    Mirage's DeepSeek alone.
 
-    Mirage's containers and unit come from the cluster file; another kind names its containers with a {rank}
-    template. Each entry gets its kind's defaults, overridable in the file (mem_floor_gib, start_timeout_s, ...)."""
-    entries = [{"id": "mirage", "kind": "mirage", "label": "Mirage"}]
+    Mirage's containers and unit come from the cluster file; a containers stack names its containers with a {rank}
+    template. Each entry gets its kind's defaults, overridable in the file (mem_floor_gib, start_timeout_s, ...).
+    A former kind name (BACKEND_KIND_ALIASES) loads as the kind it became."""
+    entries = [{"id": "mirage", "kind": "mirage", "label": "DeepSeek V4.1 Flash"}]
     if path:
         doc = json.loads(Path(path).read_text())
         if doc.get("schema") != BACKENDS_SCHEMA:
@@ -116,13 +125,16 @@ def load_backends(path, cluster) -> list:
     out, seen = [], set()
     for e in entries:
         bid, kind = e.get("id", ""), e.get("kind")
+        kind = BACKEND_KIND_ALIASES.get(kind, kind) if isinstance(kind, str) else kind
         if kind not in BACKEND_KINDS:
-            raise SystemExit("backend %r: kind must be one of %s" % (bid, ", ".join(BACKEND_KINDS)))
+            raise SystemExit("backend %r: kind must be one of %s" % (bid, ", ".join(
+                list(BACKEND_KINDS) + ["%s (= %s)" % x for x in BACKEND_KIND_ALIASES.items()])))
         if not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", bid) or bid in seen:
             raise SystemExit("backend id %r: lowercase letters, digits, - and _, unique" % bid)
         seen.add(bid)
         b = dict(BACKEND_KINDS[kind])
         b.update({k: v for k, v in e.items() if not k.startswith("_")})
+        b["kind"] = kind
         if kind == "mirage":
             b["containers"] = ["%s%d" % (cluster["container_prefix"], r) for r in range(len(hosts))]
             b["unit"] = cluster["unit"]
@@ -138,6 +150,7 @@ def load_backends(path, cluster) -> list:
         b["hosts"] = hosts
         b.setdefault("label", bid)
         b.setdefault("model", "")
+        b.setdefault("served_model", None)  # the API model id clients send (same id + key: no client change)
         b["name_filter"] = b["containers"][0].rstrip("0123456789")  # a `docker ps --filter name=` prefix of every rank
         out.append(b)
     if not out:
@@ -211,8 +224,9 @@ SGLANG_COUNTERS = (("requests", "sglang:num_requests_total"), ("prompt", "sglang
 
 
 def sglang_snapshot(m: dict) -> dict:
-    """The numbers the monitor keeps from SGLang's /metrics: per-model counters (summed over streaming / cache
-    source labels), the scheduler gauges of tensor-parallel rank 0, and the time-to-first-token sums."""
+    """The numbers the monitor keeps from a /metrics page with sglang's metric names (the native GLM front's, as the
+    SGLang server's before it): per-model counters (summed over streaming / cache source labels), the scheduler gauges
+    of tensor-parallel rank 0, and the time-to-first-token sums. Gauges a server does not export stay None."""
     def total(name, model=None):
         return sum(v for lab, v in m.get(name, [])
                    if (model is None or lab.get("model_name") == model) and not math.isnan(v))
@@ -384,7 +398,7 @@ class Store:
                     slot REAL, cls TEXT, outcome TEXT, user INTEGER, model TEXT);
                 CREATE INDEX IF NOT EXISTS requests_ts ON requests(ts);
                 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
-                -- Token counts of a backend without request log lines (SGLang): counter increases per poll.
+                -- Token counts of a model without request log lines (/metrics counters): increases per poll.
                 CREATE TABLE IF NOT EXISTS token_counts(ts REAL, backend TEXT, model TEXT, requests REAL, prompt REAL,
                                                         cached REAL, generated REAL);
                 CREATE INDEX IF NOT EXISTS token_counts_ts ON token_counts(ts);
@@ -522,7 +536,7 @@ class Store:
 
     def token_totals(self, since_list, t_to, user_only):
         """Per window start: requests and prompt / cached / generated tokens by model name (SQL sums), from Mirage's
-        request lines and the counter increases of backends without them (counted as client requests)."""
+        request lines and the counter increases of models without them (counted as client requests)."""
         q = ("SELECT m, sum(n), sum(p), sum(c), sum(g) FROM ("
              "SELECT coalesce(model, '') m, 1 n, prompt p, cached c, generated g FROM requests WHERE ts>=? AND ts<=?"
              + (" AND user=1" if user_only else "") +
@@ -901,8 +915,8 @@ def http_get(url, timeout):
 
 
 class HealthPoller(threading.Thread):
-    """Polls the serving backend's health every interval: Mirage's /healthz document, or SGLang's readiness and
-    /metrics. Which backend: the one a running switch is starting, else the one the hosts show running."""
+    """Polls the serving model's health every interval: Mirage's /healthz document, or a containers stack's
+    readiness and /metrics. Which one: the one a running switch is starting, else the one the hosts show running."""
     COUNTERS = ("requests", "completed", "failed", "cancelled", "prompt_tokens", "cached_tokens",
                 "prefilled_tokens", "generated_tokens")
 
@@ -947,7 +961,7 @@ class HealthPoller(threading.Thread):
         return self.mon.latest_values.get(self.mon.cluster["frontend_host"] + "/mem/available_gib")
 
     def poll_metrics(self, t0, b):
-        """A backend with a status-only health check and Prometheus counters (SGLang)."""
+        """A model with a status-only health check and Prometheus counters (kind containers)."""
         code, _ = self.http(self.base + b["health_path"], 5)
         lat = time.time() - t0
         mcode, body = self.http(self.base + b["metrics_path"], 5)
@@ -1117,7 +1131,7 @@ class Switcher:
         raw = mon.store.meta("switch_state")
         self.state = json.loads(raw) if raw else None
         if self.state and not self.state.get("finished"):
-            self._log("the monitor restarted during step '%s'; nothing was resumed: check the backend status and "
+            self._log("the monitor restarted during step '%s'; nothing was resumed: check which model runs and "
                       "switch again" % self.state.get("step"))
             self._finish("interrupted")
 
@@ -1139,7 +1153,7 @@ class Switcher:
             return 403, {"error": "switching is turned off on this monitor (--no-switch)"}
         b = self.mon.backend_by_id.get(to)
         if b is None:
-            return 400, {"error": "unknown backend %r (known: %s)" % (to, ", ".join(self.mon.backend_by_id))}
+            return 400, {"error": "unknown model %r (known: %s)" % (to, ", ".join(self.mon.backend_by_id))}
         with self.lock:
             if self.running():
                 return 409, {"error": "a switch to %s is in progress (%s)" % (self.state["to"], self.state["step"])}
@@ -1337,9 +1351,9 @@ class Switcher:
             deadline = self.clock() + 60
             while self._query(head, ["ss", "-Htln", "( sport = :%s )" % port]):
                 if self.clock() >= deadline:
-                    raise SwitchError("port %s on %s is still bound after every backend stopped" % (port, head))
+                    raise SwitchError("port %s on %s is still bound after every model stopped" % (port, head))
                 self.sleep(5)
-            self._log("every backend stopped; port %s on %s is free" % (port, head))
+            self._log("every model stopped; port %s on %s is free" % (port, head))
 
     def _mem_gib(self, host):
         out = self._query(host, ["grep", "MemAvailable", "/proc/meminfo"])
@@ -1583,8 +1597,8 @@ class Monitor:
     def backend_info(self):
         last = self.store.last_start_seconds()
         sw = self.switcher
-        keys = ("id", "kind", "label", "model", "source", "containers", "unit", "typical_start_s", "mem_floor_gib",
-                "start_timeout_s")
+        keys = ("id", "kind", "label", "model", "served_model", "source", "containers", "unit", "typical_start_s",
+                "mem_floor_gib", "start_timeout_s")
         return {"backends": [dict({k: b.get(k) for k in keys}, last_start_s=last.get(b["id"])) for b in self.backends],
                 "status": self.backend_status(), "switching": sw.running(), "switch": sw.state,
                 "control": sw.control_enabled(),
@@ -1634,10 +1648,10 @@ class Monitor:
                 st["from"], st["to"], st["step"], ago(now - st["started"])))
         elif bs["known"]:
             if bs["active"] == "conflict":
-                add("crit", "service", "more than one backend is running: %s" % ", ".join(
+                add("crit", "service", "more than one model is running: %s" % ", ".join(
                     k for k, v in bs["backends"].items() if v["up"]))
             elif bs["active"] == "none":
-                add("crit", "service", "no serving backend is running (start one under Backend)")
+                add("crit", "service", "no model is running (start one under Model)")
             elif not bs["backends"][ab["id"]]["full"]:
                 x = bs["backends"][ab["id"]]
                 for h, n, state in zip(ab["hosts"], ab["containers"], x["containers"]):
@@ -1665,7 +1679,7 @@ class Monitor:
                 add("warn", h, "NVMe %.0f °C" % nv)
             m = lv.get(h + "/mem/available_gib")
             if switching or ab is None:
-                pass  # the floor belongs to the serving backend; memory moves while a switch runs
+                pass  # the floor belongs to the serving model; memory moves while a switch runs
             elif m is not None and m < floor:
                 add("crit", h, "MemAvailable %.2f GiB < %s floor %g GiB" % (m, ab["label"], floor))
             elif m is not None and m < floor + t.mem_margin_gib:
@@ -1813,7 +1827,7 @@ def make_handler(mon: Monitor):
                 return self.send(500, {"error": str(e)})
 
         def do_POST(self):
-            # The only write: start a backend switch. It needs JSON and the X-Monitor-Switch header: a page on
+            # The only write: start a model switch. It needs JSON and the X-Monitor-Switch header: a page on
             # another origin cannot send either without a CORS preflight, which this server never grants (no OPTIONS
             # handler), so only the dashboard itself (or a deliberate curl) can switch.
             try:
@@ -1894,17 +1908,17 @@ def main():
     p.add_argument("--cluster", required=True, help="mirage.cluster.v1 file (ops/cluster.ours.json)")
     p.add_argument("--db", help="SQLite file; a durable path (never /tmp on the Sparks); not needed with --plan")
     p.add_argument("--backends", default=None,
-                   help="mirage.backends.v1 file (ops/backends.ours.json; default: backends.json next to this file, "
-                        "else Mirage only)")
+                   help="mirage.backends.v1 file, the models (ops/backends.ours.json; default: backends.json next to "
+                        "this file, else DeepSeek on Mirage only)")
     p.add_argument("--no-switch", action="store_true",
-                   help="show the backends but refuse switches (the dashboard is read-only)")
+                   help="show the models but refuse switches (the dashboard is read-only)")
     p.add_argument("--switch-min-free-gib", type=float, default=64.0,
                    help="MemAvailable every host must reach after the stop, before the target starts")
-    p.add_argument("--plan", metavar="TO", help="print the commands of a switch to backend TO and exit (simulated)")
+    p.add_argument("--plan", metavar="TO", help="print the commands of a switch to model TO and exit (simulated)")
     p.add_argument("--check", action="store_true",
                    help="run a switch's read-only queries on every host now (containers, unit, port, memory, sudo)")
     p.add_argument("--plan-from", metavar="FROM", default=None,
-                   help="with --plan: the backend assumed running (default: the first other backend; none = nothing)")
+                   help="with --plan: the model assumed running (default: the first other one; none = nothing)")
     p.add_argument("--listen", default=None, help="ADDR:PORT (default: the frontend address, port 18980)")
     p.add_argument("--interval", type=float, default=10.0, help="seconds between host samples and /healthz polls")
     p.add_argument("--backfill-days", type=int, default=14, help="journal history read on the first start")
@@ -1927,7 +1941,7 @@ def main():
         a.db, a.no_collect, a.local_host = ":memory:", True, a.local_host or "plan"
         mon = Monitor(a)
         if a.plan not in mon.backend_by_id:
-            raise SystemExit("unknown backend %r (known: %s)" % (a.plan, ", ".join(mon.backend_by_id)))
+            raise SystemExit("unknown model %r (known: %s)" % (a.plan, ", ".join(mon.backend_by_id)))
         frm = a.plan_from or next((b["id"] for b in mon.backends if b["id"] != a.plan), "none")
         raise SystemExit(print_plan(mon, frm, a.plan))
     if not a.db:

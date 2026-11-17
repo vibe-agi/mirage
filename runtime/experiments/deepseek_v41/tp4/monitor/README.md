@@ -7,34 +7,53 @@ page needs no internet access):
 | File | Role |
 | --- | --- |
 | `probe.py` | One JSON sample per interval from a host: GPU (temperature, power, SM clock, utilization, clock event reasons), every thermal zone, NVMe / NIC / Wi-Fi chip temperatures, CPU load / utilization / clocks, MemAvailable, disks, RDMA port state + data / error / congestion counters, Wi-Fi signal and bitrate, a 1-packet ping to each ring peer, the `mirage-*` containers and user units. Standard library, nothing installed on the host. |
-| `collector.py` | Streams `probe.py` from every host over one ssh session each, follows the service journal on rank 0, polls `/healthz`, stores everything in SQLite and serves the dashboard and a JSON API. |
+| `collector.py` | Streams `probe.py` from every host over one ssh session each, follows the DeepSeek service journal on rank 0, polls the serving model's `/healthz` (and `/metrics`), stores everything in SQLite and serves the dashboard and a JSON API. |
 | `index.html` | The dashboard: alerts, service KPIs and cache banks, per-machine cards, service and machine trend charts, recent requests. Light and dark, works on a phone. |
 
 Hosts, ring peers, the unit and the container names all come from the cluster file (`ops/cluster.ours.json`); the
-serving backends come from `ops/backends.ours.json` (below).
+models come from `ops/backends.ours.json` (below).
 
-## Backends
+## Models
 
-The four machines serve with one stack at a time. Both stacks answer on the cluster's frontend address (rank 0, port
-18971), and each needs most of every machine's memory. `ops/backends.ours.json` (`mirage.backends.v1`) names them.
-`install.sh` copies it next to the collector as `backends.json`; without it the monitor knows Mirage only.
+The four machines serve one model at a time, and Mirage serves every one of them: DeepSeek on the Mirage TP4
+deployment, RED-SNOW on the native Mirage GLM engine. Each answers on the cluster's frontend address (rank 0, port
+18971) and needs most of every machine's memory. `ops/backends.ours.json` (`mirage.backends.v1`; the API and the file
+call the entries backends) names them. `install.sh` copies it next to the collector as `backends.json`; without it the
+monitor knows DeepSeek only.
 
-| id | Stack | Processes | Health | Memory floor |
-| --- | --- | --- | --- | --- |
-| `mirage` | Mirage TP4, DeepSeek-V4.1-Flash-1017 | containers `mirage-NAME-r0..3` + user unit `mirage-NAME.service` on rank 0 (cluster file) | `/healthz` JSON `"status":"ok"` | 16 GiB (Rule H) |
-| `sglang` | SGLang, RED-SNOW 5.3 Flash FP8 + DFlash2 ([fork](https://github.com/xujinzheng/sglang/tree/red-snow-gb10)) | containers `red-snow-fp8-rank0..3` (made by `red-snow-fp8-deploy-v0523/launch-node.sh`) | `/healthz` = SGLang readiness (200; 503 while loading) | 4 GiB |
+| id | Model | Kind | Processes | Health | Memory floor |
+| --- | --- | --- | --- | --- | --- |
+| `mirage` | DeepSeek V4.1 Flash (DeepSeek-V4.1-Flash-1017), Mirage TP4 engine | `mirage` | containers `mirage-NAME-r0..3` + user unit `mirage-NAME.service` on rank 0 (cluster file) | `/healthz` JSON `"status":"ok"` | 16 GiB (Rule H) |
+| `mirage-glm` | RED-SNOW 5.3 Flash · FP8: full precision (the checkpoint's FP8 experts) | `containers` | containers `glm-srv-r0..3` (made by `glm_service.sh create fp8`) | `/healthz` readiness (200; 503 while loading) | 4 GiB |
+| `mirage-glm-nvfp4` | RED-SNOW 5.3 Flash · NVFP4: faster decode, slightly lower precision (experts requantized to 4-bit NVFP4 at load) | `containers` | containers `glm4-srv-r0..3` (made by `glm_service.sh create nvfp4`) | as FP8 | 4 GiB |
 
-The active backend is the one whose containers or unit the hosts' `docker ps` / user units show running; "none" and
+RED-SNOW's two entries are one model in two precisions to pick between: NVFP4 decodes faster (2026-11-16, streamed
+through the front: 78.3 vs 69.7 tok/s), FP8 keeps the checkpoint's precision (top-1 agreement with the reference
+outputs 98.9 % vs 97.6 % for NVFP4). Both run the native GLM engine (`runtime/experiments/glm53_flash/engine`, local
+branch `glm/native`) with its DFlash2 drafter, greedy, with the settings `glm_service.sh` gave their containers when
+it created them (cutoff 0.35 for FP8, 0.25 for NVFP4; grouped-MoE prefill on FP8 only). A switch only docker-stops
+and docker-starts the containers, so a changed setting needs `glm_service.sh create fp8|nvfp4` first.
+
+Kinds: `mirage` = this cluster's Mirage deployment (unit and containers from the cluster file); `containers` = a stack
+of rank containers named by a `{rank}` template, with a status-only `/healthz` and Prometheus counters at `/metrics`.
+The GLM front (`glm_front.py`) exports those counters under sglang's metric names (`sglang:num_requests_total`, ...),
+which the monitor reads; `sglang`, the kind's former name, still loads as `containers`. The GLM stack still needs
+sglang's container image: its containers run `red-snow-sglang:v0.5.23-gb10-f07b6da`, and `glm_front.py` imports
+sglang's `Tool`, `FunctionCallParser` and `ReasoningParser`. The SGLang server itself (containers
+`red-snow-fp8-rank0..3`) is no longer a choice: the monitor neither shows nor stops those containers (they are kept,
+stopped, on the hosts).
+
+The active model is the one whose containers or unit the hosts' `docker ps` / user units show running; "none" and
 "conflict" (more than one) are alerts. The memory-floor alerts, the container alerts and the health check follow it.
-For SGLang the monitor reads `/metrics` (open, no API key): running and queued requests, KV cache use, speculative
-accept length, and the per-model request / prompt / cached / generated counters. Their increases per poll go to the
-`token_counts` table and feed the token consumption tables like Mirage's request lines do, counted from when the
-monitor first read them. There are no per-request rows (SGLang logs at warning level), so the per-request charts and
-the recent-requests table stay Mirage-only.
+For a `containers` model the monitor reads `/metrics` (open, no API key): running and queued requests, the KV cache
+use and speculative accept length where the server exports them (the GLM front does not), and the per-model
+request / prompt / cached / generated counters. Their increases per poll go to the `token_counts` table and feed the
+token consumption tables like DeepSeek's request lines do, counted from when the monitor first read them. There are no
+per-request rows, so the per-request charts and the recent-requests table stay DeepSeek-only.
 
 ## Switching
 
-The dashboard's Backend section switches the serving stack: **Switch to …**, then confirm. A switch interrupts the
+The dashboard's Model section switches the serving model: **Switch to …**, then confirm. A switch interrupts the
 service on every machine. The dashboard is for local use (the hub's Tailscale address), so there is no secret; the
 collector's `--no-switch` makes it read-only.
 `POST /api/backend/switch` `{"to": ID, "force": false}` with `Content-Type: application/json` and the header
@@ -44,20 +63,21 @@ so a page on another site cannot.
 One switch at a time, in the collector:
 
 1. **preflight**: every target container exists (Mirage: its unit is installed). Nothing stops otherwise.
-2. **stop**: every backend with anything running. Mirage: `systemctl --user stop UNIT`, then `docker stop -t 30` its
-   containers (as `tp4.sh stop`). SGLang: `docker stop -t 60` its containers. The containers are kept; restart
-   policies don't bring a stopped container back. Then everything must be stopped and port 18971 free.
+2. **stop**: every model with anything running. Mirage (DeepSeek): `systemctl --user stop UNIT`, then `docker stop
+   -t 30` its containers (as `tp4.sh stop`). A `containers` model: `docker stop -t 60` its containers. The containers
+   are kept; restart policies don't bring a stopped container back. Then everything must be stopped and port 18971
+   free.
 3. **free**: drop the page cache on every host (`sudo -n`, else a privileged container of the cluster image). Then
    wait until every MemAvailable is above 64 GiB (`--switch-min-free-gib`).
-4. **start**. Mirage: `docker update --restart=unless-stopped` + `docker start` r3, r2, r1, then `systemctl --user
-   reset-failed` + `start` the unit (OPERATIONS.md Persistence; `autoresearch/redeploy.sh` start_group). SGLang:
-   `docker start` all four, with the mounts and arguments they were created with.
-5. **wait** for the health check: Mirage up to 20 min, SGLang 15 min (`start_timeout_s`; its start took 477 s on
-   2026-11-16). It fails early when the unit failed or a started container stayed exited. A host that does not
-   answer a query (ssh down, timeout) is retried and then reported. It never counts as a stopped container, and
-   while waiting it does not end the start.
+4. **start**. Mirage (DeepSeek): `docker update --restart=unless-stopped` + `docker start` r3, r2, r1, then
+   `systemctl --user reset-failed` + `start` the unit (OPERATIONS.md Persistence; `autoresearch/redeploy.sh`
+   start_group). A `containers` model: `docker start` all four, with the mounts and arguments they were created with.
+5. **wait** for the health check: DeepSeek up to 20 min, RED-SNOW 10 min (`start_timeout_s`; it is healthy about 30 s
+   after the start; whole switches took 40-60 s on 2026-11-16 and 17). It fails early when the unit failed or a
+   started container stayed exited. A host that does not answer a query (ssh down, timeout) is retried and then
+   reported. It never counts as a stopped container, and while waiting it does not end the start.
 
-If anything fails after preflight, the target is stopped again and the backend that was serving is started and
+If anything fails after preflight, the target is stopped again and the model that was serving is started and
 waited for. The outcome is `failed; rolled back to ID`, or `failed; rollback failed` (then the machines need a look).
 Each switch is logged (dashboard and `backend_events`) with its duration; the page shows the last one as the
 expected downtime. The state is saved after every step. If the monitor restarts during a switch, the switch shows
@@ -66,16 +86,18 @@ while requests are in flight unless forced (the page asks).
 
 `collector.py --cluster C --backends B --plan TO [--plan-from FROM]` prints every per-host command of a switch,
 simulated (no host contacted). `--check` runs a switch's read-only queries now, through the same runner a switch uses:
-every backend container's state, the unit, the frontend port, MemAvailable and `sudo -n`. Run it on the hub after
+every model's container states, the unit, the frontend port, MemAvailable and `sudo -n`. Run it on the hub after
 an install; there the hub's own commands run without ssh.
 
-Clients: the two stacks use **different API keys and model names** (Mirage: `frontend.api_key_file` in the cluster
-file, model `deepseek-v4.1-flash`; SGLang: `red-snow-fp8-deploy/api-key`, model `red-snow-5.3-flash-fp8`). A client
-must change both after a switch.
+Clients (`served_model` in the file): DeepSeek and RED-SNOW use **different API keys and model names** (DeepSeek:
+`frontend.api_key_file` in the cluster file, model `deepseek-v4.1-flash`; RED-SNOW: `red-snow-fp8-deploy/api-key`,
+model `red-snow-5.3-flash-fp8`), so a client changes both after a switch between them. RED-SNOW's FP8 and NVFP4 serve
+the same model id with the same key: switching between the two precisions needs no client change (the page's
+confirmation says which case applies).
 
-After a reboot: SGLang's containers come back by their restart policy if they were running. Mirage's followers come
-back too, but its unit is currently disabled, so rank 0 and the frontend stay down until the unit is started (a
-switch does that).
+After a reboot: the GLM containers have no restart policy, so RED-SNOW stays down until a switch starts it. Mirage's
+followers come back by their restart policy, but its unit is currently disabled, so rank 0 and the frontend stay down
+until the unit is started (a switch does that).
 
 ## What it records
 
@@ -133,7 +155,8 @@ restarts, `status` summarizes, `remove` stops and removes the unit (the database
 e.g. `*/gpu/temp_c`; `/api/names` lists all series), `/api/requests?from=&to=&step=` (buckets + summary),
 `/api/requests/recent?limit=N`, `/api/tokens?since=TS,TS,..&who=user|all` (requests and prompt / cached / generated
 token sums by model, one window per start; `user` = sampled client requests, harness and gate runs are greedy).
-`/api/backend` (backends, which runs, the current or last switch with its log, recent switches, whether switching is
-allowed), `POST /api/backend/switch` (above).
+`/api/backend` (the models as `backends`, which runs, the current or last switch with its log, recent switches,
+whether switching is allowed), `POST /api/backend/switch` (above; an unknown id such as the former `sglang` answers
+400).
 Times are UTC epoch seconds; the page shows them in the browser's time zone. `collector.py --no-collect` serves an
 existing database without probing, following the journal or polling (for reviewing a copy; no switching).

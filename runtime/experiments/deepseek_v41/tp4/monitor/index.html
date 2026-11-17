@@ -103,7 +103,7 @@ footer { color: var(--muted); font-size: 12px; padding: 20px 16px 30px; text-ali
 <main>
   <div id="alerts"></div>
 
-  <h2>Backend <span class="sub" id="bnote"></span></h2>
+  <h2>Model <span class="sub" id="bnote"></span></h2>
   <div class="backends" id="bcards"></div>
   <div id="bconfirm"></div>
   <div id="bprogress"></div>
@@ -126,11 +126,11 @@ footer { color: var(--muted); font-size: 12px; padding: 20px 16px 30px; text-ali
   <h2 style="margin-top:16px">Machine trends</h2>
   <div class="charts" id="hostcharts"></div>
 
-  <h2>Recent requests <span class="sub">· Mirage frontend log</span></h2>
+  <h2>Recent requests <span class="sub">· DeepSeek frontend log</span></h2>
   <div class="tablewrap"><table id="recent"></table></div>
 </main>
-<footer>Times in your browser's time zone. Request numbers come from the Mirage frontend's log lines (lengths and timings only);
-  with SGLang serving, requests and tokens come from its /metrics counters (no per-request rows), counted from when the monitor first read them.
+<footer>Times in your browser's time zone. Request numbers come from the DeepSeek frontend's log lines (lengths and timings only);
+  with RED-SNOW serving, requests and tokens come from its front's /metrics counters (no per-request rows), counted from when the monitor first read them.
   Tokens: input = prompt tokens including the part served from the cache; output = generated tokens; total = input + output;
   "This month" starts on the 1st in your time zone. CPU temperature = the hottest of the four CPU core-cluster sensors (ACPI TS0E, TS0P, TS1E, TS1P);
   GPU temperature = nvidia-smi.
@@ -182,7 +182,7 @@ function renderLatest(d) {
   const bi = d.backend, bl = bi ? bi.backends.find(b => b.id === bi.status.active) : null;
   const up = s && s.status === "ok" && !s.backend_failure && d.service_values.health_ok === 1;
   const st = bi && bi.switching ? ["warn", `switching to ${esc((bi.backends.find(b => b.id === bi.switch.to) || {}).label || bi.switch.to)}`] :
-             bi && bi.status.known && bi.status.active === "none" ? ["crit", "no backend running"] :
+             bi && bi.status.known && bi.status.active === "none" ? ["crit", "no model running"] :
              !s ? ["crit", "service unreachable"] : !up ? ["crit", "service " + esc(s.status)] :
              crit ? ["crit", "serving · problems"] : warn ? ["warn", "serving · warnings"] :
              ["ok", s.busy ? "serving · busy" : "serving · idle"];
@@ -196,12 +196,12 @@ function renderLatest(d) {
   const kpi = (k, v, dsc = "", cls = "") => `<div class="kpi"><div class="k">${k}</div><div class="v ${cls}">${v}</div><div class="d">${dsc}</div></div>`;
   const mem = kpi("Rank-0 memory", fmt(s ? s.mem_available_gib : null, 2) + " GiB", `MemAvailable · floor ${d.floor_gib} GiB`,
                   level(s ? s.mem_available_gib : null, d.floor_gib + 0.25, d.floor_gib, true));
-  if (bl && bl.kind !== "mirage") {  // a backend without request log lines: its /metrics counters
+  if (bl && bl.kind !== "mirage") {  // a model served without request log lines (kind containers): its /metrics counters
     const c = d.counters_24h || {requests: 0, prompt: 0, cached: 0, generated: 0};
     $("#kpis").innerHTML = [
       kpi("Health", up ? "OK" : "DOWN", s ? esc(s.model || bl.model || "") : "no health check yet", up ? "ok" : "crit"),
       kpi("Now", s && s.active != null ? (s.active ? `${s.active} running` : "idle") : "–", s ? `queue ${s.queued ?? 0} · ${fmt(sv.gen_tok_s, 0)} tok/s out` : ""),
-      kpi("Requests (24h)", fmtK(c.requests), "from the backend's counters"),
+      kpi("Requests (24h)", fmtK(c.requests), "from the server's /metrics counters"),
       kpi("Cache hit (24h)", c.prompt ? fmt(100 * c.cached / c.prompt, 1) + " %" : "–", `${fmtK(c.prompt - c.cached)} prompt tokens prefilled`),
       kpi("Generated (24h)", fmtK(c.generated), `tokens · ${fmtK(c.prompt)} prompt tokens in`),
       kpi("Speculative accept", fmt(s ? s.spec_accept_length : null, 2), "tokens per verify step (latest)"),
@@ -263,7 +263,7 @@ function renderHost(h) {
     <div class="ports">${ports}</div><div class="ports">${peers}</div><div class="ports">${cont}${units}</div></div>`;
 }
 
-// ------------------------------------------------------------------ backend: which stack serves, and switching
+// ------------------------------------------------------------------ model: which one serves, and switching
 
 const mins = s => s == null ? "–" : s < 90 ? Math.round(s) + " s" : Math.round(s / 60) + " min";
 let confirmTo = null;
@@ -281,8 +281,8 @@ function backendState(bi, b) {
 function renderBackend(d) {
   const bi = d.backend;
   if (!bi) return;
-  $("#bnote").textContent = bi.backends.length < 2 ? "· one backend configured" :
-    bi.control ? "· one backend serves at a time; a switch stops the other on every machine" :
+  $("#bnote").textContent = bi.backends.length < 2 ? "· one model configured" :
+    bi.control ? "· one model serves at a time; a switch stops the running one on every machine" :
     "· switching is turned off on this monitor (--no-switch)";
   $("#bcards").innerHTML = bi.backends.map(b => {
     const [lvl, txt] = backendState(bi, b), s = bi.status.backends[b.id] || {}, on = bi.status.active === b.id;
@@ -317,12 +317,15 @@ function openConfirm(to) {
   const s = latest.service || {}, busy = s.backend && s.backend === bi.status.active ? (s.active || 0) + (s.queued || 0) : 0;
   const est = b.last_start_s || b.typical_start_s;
   confirmTo = to;
-  const stop = cur && cur.id !== to ? esc(cur.label) : bi.status.active === "conflict" ? "every running backend" : "";
+  const stop = cur && cur.id !== to ? esc(cur.label) : bi.status.active === "conflict" ? "every running model" : "";
+  // same served model id (FP8 <-> NVFP4 of one model): the same key and model name, so clients change nothing
+  const same = cur && cur.id !== to && b.served_model && cur.served_model === b.served_model;
   $("#bconfirm").innerHTML = `<div class="panel"><b>${cur && cur.id === to ? "Restart" : "Switch to"} ${esc(b.label)}?</b>
     <p>${stop ? `This stops ${stop} on all four machines, drops the page cache, and starts ${esc(b.label)}` : `This starts ${esc(b.label)}`}
       (${esc(b.model || b.id)}). Nothing answers on ${esc(latest.cluster.frontend)} until ${esc(b.label)} is healthy${est ? `: about ${mins(est)}` : ""}.
       If it is not healthy within ${mins(b.start_timeout_s)}, the monitor stops it${cur && cur.id !== to ? ` and starts ${esc(cur.label)} again` : ""}.</p>
-    <p class="sub">Clients need ${esc(b.label)}'s API key and model name once it serves.</p>
+    <p class="sub">${same ? `Clients keep their API key and model name (${esc(b.served_model)}): nothing changes for them.` :
+      `Clients need ${esc(b.label)}'s API key and model name${b.served_model ? ` (${esc(b.served_model)})` : ""} once it serves.`}</p>
     ${busy ? `<p class="warn">${busy} request(s) in flight on ${esc(cur ? cur.label : "")}: switching interrupts them.
       <label><input type="checkbox" id="bforce"> interrupt them</label></p>` : ""}
     <div id="berr" class="sub"></div>
@@ -565,7 +568,7 @@ async function refreshCharts() {
     {label: "p10", t: b.t, v: b.decode_p10, color: color(3), dash: [4, 3], spanGaps: true}], {unit: "tok/s"});
   const pos = a => a.map(x => x == null ? null : Math.max(x, 0.05));
   const tm = S(res, "service/ttft_mean_s");
-  drawChart("ttft", sc, "Time to first token", "seconds per bucket, log scale; mean = SGLang counters per poll", [
+  drawChart("ttft", sc, "Time to first token", "seconds per bucket, log scale; mean = /metrics counters per poll (RED-SNOW)", [
     {label: "p50", t: b.t, v: pos(b.ttft_p50), color: color(0)},
     {label: "p90", t: b.t, v: pos(b.ttft_p90), color: color(1)},
     {label: "mean", t: tm ? tm.t : [], v: tm ? pos(tm.v) : [], color: color(2), points: true},
@@ -580,7 +583,7 @@ async function refreshCharts() {
     {label: "prefill s", t: b.t, v: b.prefill_s, color: color(1)},
     {label: "positions K", t: b.t, v: b.prefilled_rows.map(x => x / 1000), color: color(3), dash: [4, 3]}], {});
   const tps = [S(res, "service/gen_tok_s"), S(res, "service/prefill_tok_s")];
-  drawChart("tps", sc, "Throughput", "from the backend's counters (Mirage /healthz, SGLang /metrics)", [
+  drawChart("tps", sc, "Throughput", "from the serving model's counters (DeepSeek /healthz, RED-SNOW /metrics)", [
     {label: "generated tok/s", t: tps[0]?.t, v: tps[0]?.v, color: color(0)},
     {label: "prefilled tok/s", t: tps[1]?.t, v: tps[1]?.v, color: color(1)}], {unit: "tok/s"});
   const slots = Object.keys(res.series).filter(n => /^service\/slot\d+\/tokens_k$/.test(n)).sort();
@@ -589,10 +592,10 @@ async function refreshCharts() {
   const sp = S(res, "service/spec_tokens_per_verify"), act = S(res, "service/active"), q = S(res, "service/queued");
   drawChart("spec", sc, "Speculative decoding", "tokens accepted per verify step", [
     {label: "tokens/verify", t: sp?.t, v: sp?.v, color: color(4)}], {decimals: 2});
-  drawChart("act", sc, "Active and queued requests", "from the backend's health / metrics", [
+  drawChart("act", sc, "Active and queued requests", "from the serving model's health / metrics", [
     {label: "active", t: act?.t, v: act?.v, color: color(0)}, {label: "queued", t: q?.t, v: q?.v, color: css("--crit")}], {decimals: 0});
   const kv = S(res, "service/kv_usage_pct");
-  drawChart("kv", sc, "SGLang KV cache in use", "% of the token pool", [
+  drawChart("kv", sc, "KV cache in use", "% of the token pool (/metrics token_usage, where the server exports it)", [
     {label: "in use", t: kv ? kv.t : [], v: kv ? kv.v : [], color: color(4)}], {unit: "%", decimals: 1});
 
   const iu = Object.keys(res.series).find(n => /\/intake\/oldest_s$/.test(n));

@@ -6,9 +6,10 @@
 #   monitor/install.sh status  CLUSTER.json HUB          unit state and the dashboard's /api/latest summary
 #   monitor/install.sh remove  CLUSTER.json HUB          stop and remove the unit (database kept; delete it by hand)
 #
-# The serving backends come from BACKENDS (default: backends.ours.json next to CLUSTER, when present), copied to the
-# hub as backends.json; without it the monitor knows Mirage only. The dashboard (local use, on the hub's Tailscale
-# address) switches between them without a secret; run the collector with --no-switch for a read-only dashboard.
+# The models (serving backends) come from BACKENDS (default: backends.ours.json next to CLUSTER, when present), copied
+# to the hub as backends.json; without it the monitor knows DeepSeek on Mirage only. The dashboard (local use, on the
+# hub's Tailscale address) switches between them without a secret; run the collector with --no-switch for a read-only
+# dashboard. update only copies the monitor's files and restarts its unit: no serving container or unit is touched.
 #
 # Run from the operator machine (it needs ssh to every host). Nothing runs on the other hosts except the probe the
 # hub streams over ssh (python3 from stdin, no files). The hub's ssh key is added to each host's authorized_keys and
@@ -42,7 +43,7 @@ copy() {
     echo "backends: $BACKENDS -> $HUB:$DEST/backends.json"
   else
     on "$HUB" "rm -f $DEST/backends.json"
-    echo "backends: none ($BACKENDS absent): Mirage only"
+    echo "backends: none ($BACKENDS absent): DeepSeek on Mirage only"
   fi
 }
 
