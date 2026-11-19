@@ -255,7 +255,8 @@ def test_install_script_parses():
 
 BACKENDS = ROOT / "runtime/experiments/deepseek_v41/tp4/ops/backends.ours.json"
 MIRAGE_UNIT = "mirage-tp4-20261022-v1.service"
-FP8, NVFP4 = "mirage-glm", "mirage-glm-nvfp4"
+FP8, NVFP4, LC = "mirage-glm", "mirage-glm-nvfp4", "mirage-glm-lc"
+LC_LABEL = "RED-SNOW 5.3 Flash · 1M context"
 FP8_LABEL, NVFP4_LABEL, DS_LABEL = "RED-SNOW 5.3 Flash · FP8", "RED-SNOW 5.3 Flash · NVFP4", "DeepSeek V4.1 Flash"
 HOSTS = ("spark-2a59", "spark-33bb", "spark-bc70", "spark-c4e4")
 # the models file as deployed before 2026-11-17 (bd612e9): the SGLang server as a choice, kind "sglang" everywhere
@@ -310,7 +311,7 @@ def actions(fake):
 def test_backends_file_names_the_models(tmp_path):
     import re
     mon = monitor(tmp_path)
-    assert [b["id"] for b in mon.backends] == ["mirage", FP8, NVFP4]  # the SGLang server is no longer a choice
+    assert [b["id"] for b in mon.backends] == ["mirage", FP8, NVFP4, LC]  # the SGLang server is no longer a choice
     m, f, n = (mon.backend_by_id[i] for i in ("mirage", FP8, NVFP4))
     assert m["containers"] == ["mirage-tp4-20261022-v1-r%d" % r for r in range(4)] and m["unit"] == MIRAGE_UNIT
     assert f["containers"] == ["glm-srv-r%d" % r for r in range(4)] and f["unit"] is None
@@ -321,6 +322,10 @@ def test_backends_file_names_the_models(tmp_path):
     # labels name the model; RED-SNOW's two entries are one model in two precisions behind one API model id
     assert (m["label"], f["label"], n["label"]) == (DS_LABEL, FP8_LABEL, NVFP4_LABEL)
     assert m["served_model"] == "deepseek-v4.1-flash" and f["served_model"] == n["served_model"] == "red-snow-5.3-flash-fp8"
+    # the 1M-context stack (roadmap #5): the same model id and key, its own containers, one sequence at a time
+    lc = mon.backend_by_id[LC]
+    assert lc["kind"] == "containers" and lc["label"] == LC_LABEL and lc["served_model"] == "red-snow-5.3-flash-fp8"
+    assert lc["containers"] == ["glm-lc-r%d" % r for r in range(4)] and lc["unit"] is None and lc["start_timeout_s"] == 600
     text = BACKENDS.read_text().lower()
     assert "not in use" not in text and "declined" not in text and "red-snow-fp8-rank" not in text
     rx = re.compile(mon.container_re)
@@ -328,7 +333,8 @@ def test_backends_file_names_the_models(tmp_path):
     # the former SGLang server's containers, and older containers sharing a prefix, are no model's rank containers
     assert not rx.match("red-snow-fp8-rank0") and not rx.match("mirage-tp4-20261022-v1-r0-official-before-overlay")
     probe_cmd = mon.hosts[1].cmd_fn()[-1]  # the probe asks docker for the models' containers only
-    assert "--container-filter mirage-tp4-20261022-v1-r,glm-srv-r,glm4-srv-r" in probe_cmd and "red-snow" not in probe_cmd
+    assert rx.match("glm-lc-r2") and not rx.match("glm-cc-r0")  # the 1M stack's ranks; a test stack's are no model's
+    assert "--container-filter mirage-tp4-20261022-v1-r,glm-srv-r,glm4-srv-r,glm-lc-r" in probe_cmd and "red-snow" not in probe_cmd
     assert [b["id"] for b in monitor(tmp_path / "only", backends=None).backends] == ["mirage"]
 
 
@@ -468,8 +474,8 @@ def test_active_model_floor_and_alerts(tmp_path):
     assert st["active"] == NVFP4 and not st["backends"][NVFP4]["full"]
     assert {"level": "crit", "where": "spark-bc70", "what": NVFP4_LABEL + " container glm4-srv-r2 exited"} in mon.alerts()
     info = mon.latest()["backend"]
-    assert [b["id"] for b in info["backends"]] == ["mirage", FP8, NVFP4] and info["control"] is True
-    assert [b["served_model"] for b in info["backends"]] == ["deepseek-v4.1-flash"] + ["red-snow-5.3-flash-fp8"] * 2
+    assert [b["id"] for b in info["backends"]] == ["mirage", FP8, NVFP4, LC] and info["control"] is True
+    assert [b["served_model"] for b in info["backends"]] == ["deepseek-v4.1-flash"] + ["red-snow-5.3-flash-fp8"] * 3
     assert not any("sglang" in a["what"].lower() or "backend" in a["what"].lower() for a in mon.alerts())
 
 
@@ -581,7 +587,7 @@ def test_switch_requests_are_guarded(tmp_path):
     mon = monitor(tmp_path / "on")  # local use: switching is on without any secret
     assert mon.backend_info()["control"] is True
     code, r = mon.switcher.request("sglang")  # the former SGLang choice: unknown, before any other check
-    assert code == 400 and r["error"] == "unknown model 'sglang' (known: mirage, mirage-glm, mirage-glm-nvfp4)"
+    assert code == 400 and r["error"] == "unknown model 'sglang' (known: mirage, mirage-glm, mirage-glm-nvfp4, mirage-glm-lc)"
     assert mon.switcher.request("vllm")[0] == 400
     assert mon.switcher.request(NVFP4)[0] == 409  # no docker samples yet: state unknown
     show(mon, running=["mirage"])
@@ -635,7 +641,7 @@ def test_state_saved_with_the_former_sglang_choice_still_loads(tmp_path):
     assert mon.switcher.state["outcome"] == "interrupted" and mon.switcher.state["from"] == "sglang"
     assert not mon.switcher.running()
     info = mon.backend_info()
-    assert [b["id"] for b in info["backends"]] == ["mirage", FP8, NVFP4]
+    assert [b["id"] for b in info["backends"]] == ["mirage", FP8, NVFP4, LC]
     assert [(e["from"], e["to"]) for e in info["history"]][:3] == [("sglang", "mirage"), ("sglang", "mirage"),
                                                                    ("mirage", "sglang")]
     assert mon.store.last_start_seconds() == {"mirage": 59.0}
@@ -656,8 +662,8 @@ def test_backend_http_endpoints(tmp_path):
     base = "http://127.0.0.1:%d" % srv.server_port
     try:
         info = json.loads(get(base + "/api/backend")[2])
-        assert [b["id"] for b in info["backends"]] == ["mirage", FP8, NVFP4] and info["control"] is True
-        assert [b["label"] for b in info["backends"]] == [DS_LABEL, FP8_LABEL, NVFP4_LABEL]
+        assert [b["id"] for b in info["backends"]] == ["mirage", FP8, NVFP4, LC] and info["control"] is True
+        assert [b["label"] for b in info["backends"]] == [DS_LABEL, FP8_LABEL, NVFP4_LABEL, LC_LABEL]
         assert info["switching"] is False and set(info) == {"backends", "status", "switching", "switch", "control",
                                                             "history"}
         assert json.loads(get(base + "/api/latest")[2])["backend"]["status"]["known"] is False

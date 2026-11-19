@@ -26,8 +26,12 @@ monitor knows DeepSeek only.
 | `mirage` | DeepSeek V4.1 Flash (DeepSeek-V4.1-Flash-1017), Mirage TP4 engine | `mirage` | containers `mirage-NAME-r0..3` + user unit `mirage-NAME.service` on rank 0 (cluster file) | `/healthz` JSON `"status":"ok"` | 16 GiB (Rule H) |
 | `mirage-glm` | RED-SNOW 5.3 Flash · FP8: full precision (the checkpoint's FP8 experts) | `containers` | containers `glm-srv-r0..3` (made by `glm_service.sh create fp8`) | `/healthz` readiness (200; 503 while loading) | 4 GiB |
 | `mirage-glm-nvfp4` | RED-SNOW 5.3 Flash · NVFP4: faster decode, slightly lower precision (experts requantized to 4-bit NVFP4 at load) | `containers` | containers `glm4-srv-r0..3` (made by `glm_service.sh create nvfp4`) | as FP8 | 4 GiB |
+| `mirage-glm-lc` | RED-SNOW 5.3 Flash · 1M context: FP8 with a 1,048,576-token context, one request at a time (long documents) | `containers` | containers `glm-lc-r0..3` (made by `PFX=glm-lc CTX=1048576 SLOTS=1 glm_service.sh create fp8`) | as FP8 | 4 GiB |
 
-RED-SNOW's two entries are one model in two precisions to pick between: NVFP4 decodes faster (2026-11-16, streamed
+`mirage-glm-lc` is the FP8 entry's model, precision and settings with a 1,048,576-token context instead of 131,072
+(roadmap #5, local branch `glm/ctx1m`): its 18.5 GB of position caches per machine leave room for one sequence only,
+a full window takes ~1.5-2.7 h to prefill and decodes at ~25-38 tok/s at full depth, so it is for long documents, picked
+deliberately; the other entries keep their context. RED-SNOW's two other entries are one model in two precisions to pick between: NVFP4 decodes faster (2026-11-16, streamed
 through the front: 78.3 vs 69.7 tok/s), FP8 keeps the checkpoint's precision (top-1 agreement with the reference
 outputs 98.9 % vs 97.6 % for NVFP4). Both run the native GLM engine (`runtime/experiments/glm53_flash/engine`, local
 branch `glm/native`) with its DFlash2 drafter, greedy, with the settings `glm_service.sh` gave their containers when
