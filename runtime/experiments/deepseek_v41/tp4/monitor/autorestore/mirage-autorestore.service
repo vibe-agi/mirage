@@ -1,0 +1,14 @@
+[Unit]
+Description=Mirage auto-restore: after a power loss, bring back the model that was serving (once per boot)
+After=mirage-monitor.service
+Wants=mirage-monitor.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /home/null/mirage-autorestore/autorestore.py
+Restart=no
+Nice=10
+MemoryMax=200M
+
+[Install]
+WantedBy=default.target
