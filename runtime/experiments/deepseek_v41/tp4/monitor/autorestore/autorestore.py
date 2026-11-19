@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
-"""After a power loss, bring back the model that was serving when the power went out (asked for 2026-11-19, after
+"""After a power loss or a reboot, bring back the model that was serving at the end (asked for 2026-11-19, after
 the four Sparks were unplugged and the service stayed down for four hours: no container restarts by itself).
 
 Runs once per boot as the user unit mirage-autorestore.service on the monitor host, after the monitor:
 1. Guard: acts only within MAX_UPTIME_S of boot and once per boot id (a stamp in STATE_DIR).
 2. Waits (up to WAIT_S) for the monitor's API and for every machine of the monitor's cluster file: reachable, docker
    and the GPU answering; then up to TUNING_WAIT_S for their Mirage boot units (host tuning ...) to finish.
-3. Reads which containers the power loss killed. On each machine: State.ExitCode 255 and State.FinishedAt after that
-   machine's boot (the docker daemon records running containers so when it starts after an unclean stop; a
-   `docker stop` gives 0 / 137 / 143 at a time before the boot). FINISH_MARGIN_S allows for a clock set late at boot.
-4. Maps them to the monitor's models (the monitor's own cluster / backends loaders, so the names always agree):
-   one model's ranks -> that model; several models -> the one with most ranks killed; only GLM test containers
-   (names starting "glm" that belong to no model: a test window, which always ends on mirage-glm) -> mirage-glm;
-   nothing, or only unknown containers -> nothing was serving: it does nothing.
+3. Reads which containers the end of the last boot stopped. On each machine: after a power loss, State.ExitCode 255
+   with State.FinishedAt after that machine's boot (the docker daemon records the containers that were running so
+   when it starts after an unclean stop; FINISH_MARGIN_S allows for a clock set late at boot); after an orderly
+   shutdown or reboot, any exit code with FinishedAt within SHUTDOWN_WINDOW_S before the previous boot's last journal
+   entry (the shutdown stops every running container then; the monitor's switches stop them at other times).
+4. Maps them to the monitor's models (the monitor's own cluster / backends loaders, so the names always agree): the
+   model whose containers stopped last; GLM test containers (names starting "glm" that belong to no model: a test
+   window, which always ends on mirage-glm) stopped last -> mirage-glm; nothing, or only unknown containers ->
+   nothing was serving: it does nothing.
 5. If the monitor already shows a model fully up, it does nothing (someone restored it already). Otherwise it asks
    the monitor to switch -- the same POST as the page's model selector -- waits, verifies, and tries up to 3 times.
 
@@ -42,6 +44,7 @@ MAX_UPTIME_S = 1800         # a later start of the unit (no reboot) does nothing
 WAIT_S = 1200               # for the monitor and every machine after power-on
 TUNING_WAIT_S = 300         # for the machines' Mirage boot units (host tuning ...), then it goes on without them
 FINISH_MARGIN_S = 300       # a container's recorded end may precede the boot by this much (clock set late)
+SHUTDOWN_WINDOW_S = 300     # an orderly shutdown stops the running containers within this before the journal's end
 SWITCH_ATTEMPTS = 3
 DEFAULT_GLM = "mirage-glm"  # where every GLM test window restores the service
 PREFERENCE = ["mirage-glm", "mirage-glm-nvfp4", "mirage"]
@@ -65,47 +68,62 @@ def docker_time(s: str):
     return datetime.datetime(*map(int, m.groups()), tzinfo=datetime.timezone.utc).timestamp()
 
 
-def killed_containers(rows, btime: float, margin: float = FINISH_MARGIN_S) -> list:
-    """rows: (name, status, exit_code, finished_at) -> the names the power loss killed (see 3. above)."""
+def killed_containers(rows, btime: float, prev_end=None, margin: float = FINISH_MARGIN_S,
+                      window: float = SHUTDOWN_WINDOW_S) -> list:
+    """rows: (name, status, exit_code, finished_at) -> [(name, end epoch, how)] of the containers the end of the last
+    boot stopped: "power loss" = exit code 255 recorded after this boot (the daemon marks the containers that were
+    running so when it starts after an unclean stop); "shutdown" = stopped (any code) within `window` s before the
+    previous boot's last journal entry, prev_end (an orderly shutdown / reboot stops every running container then)."""
     out = []
     for name, status, code, finished in rows:
         t = docker_time(finished)
-        if status == "exited" and str(code) == "255" and t is not None and t >= btime - margin:
-            out.append(name.lstrip("/"))
+        if status != "exited" or t is None:
+            continue
+        if str(code) == "255" and t >= btime - margin:
+            out.append((name.lstrip("/"), t, "power loss"))
+        elif prev_end is not None and prev_end - window <= t <= prev_end + 60:
+            out.append((name.lstrip("/"), t, "shutdown"))
     return sorted(out)
 
 
-def decide(killed: dict, backends: list):
-    """killed: {host: [container, ...]} -> (backend id or None, reason)."""
+def decide(found: dict, backends: list):
+    """found: {host: [(container, end epoch, how), ...]} -> (backend id or None, reason). The model whose containers
+    stopped LAST wins (a power-loss record is always later than any shutdown record): a switch shortly before the end
+    leaves the previous model's containers stopped a little earlier. A GLM test container stopped last means a test
+    window was running (it would have restored mirage-glm)."""
     owner = {}
     for b in backends:
         for host, name in zip(b["hosts"], b["containers"]):
             owner[(host, name)] = b["id"]
-    hits, glm_tests, unknown = {}, [], []
-    for host in sorted(killed):
-        for name in killed[host]:
+    last, ranks, how, glm_tests, unknown = {}, {}, {}, [], []
+    for host in sorted(found):
+        for item in found[host]:
+            name, t, kind = (item, float("inf"), "power loss") if isinstance(item, str) else item
             bid = owner.get((host, name))
-            if bid:
-                hits[bid] = hits.get(bid, 0) + 1
-            elif name.startswith("glm"):
+            if bid is None and name.startswith("glm"):
+                bid = "(GLM test window)"
                 glm_tests.append("%s:%s" % (host, name))
-            else:
+            elif bid is None:
                 unknown.append("%s:%s" % (host, name))
-    ids = [b["id"] for b in backends]
-    if hits:
-        best = sorted(hits, key=lambda b: (-hits[b], PREFERENCE.index(b) if b in PREFERENCE else len(PREFERENCE)))[0]
-        what = ", ".join("%s %d rank(s)" % (b, hits[b]) for b in sorted(hits))
-        if len(hits) == 1:
-            return best, "serving at the power loss: %s" % what
-        return best, "several models had ranks running (%s): the one with most ranks" % what
-    if glm_tests:
-        if DEFAULT_GLM in ids:
-            return DEFAULT_GLM, "a GLM test window was running (%s): it would have restored %s" % (
-                ", ".join(glm_tests), DEFAULT_GLM)
+                continue
+            ranks[bid] = ranks.get(bid, 0) + 1
+            if t >= last.get(bid, float("-inf")):
+                last[bid], how[bid] = t, kind
+    if not last:
+        if unknown:
+            return None, "only containers that belong to no model stopped at the end of the last boot (%s): not guessing" % (
+                ", ".join(unknown))
+        return None, "no container was running at the end of the last boot"
+    best = sorted(last, key=lambda b: (-last[b], -ranks[b], PREFERENCE.index(b) if b in PREFERENCE else len(PREFERENCE)))[0]
+    what = "; ".join("%s: %d rank(s), %s" % (b, ranks[b], how[b]) for b in sorted(last))
+    if best == "(GLM test window)":
+        if DEFAULT_GLM in [b["id"] for b in backends]:
+            return DEFAULT_GLM, "a GLM test window was running (%s): it would have restored %s [%s]" % (
+                ", ".join(glm_tests), DEFAULT_GLM, what)
         return None, "a GLM test window was running but the monitor has no %s" % DEFAULT_GLM
-    if unknown:
-        return None, "only containers that belong to no model were running (%s): not guessing" % ", ".join(unknown)
-    return None, "no container was running at the power loss"
+    if len(last) == 1:
+        return best, "serving at the end of the last boot (%s)" % what
+    return best, "stopped last of several (%s)" % what
 
 
 # ---- the monitor and the machines
@@ -163,7 +181,9 @@ def wait_for(what: str, test, limit: float, every: float = 10):
 
 
 def collect_killed(collector, cluster) -> dict:
-    script = ("awk '/^btime/{print \"btime \" $2}' /proc/stat; docker ps -aq | xargs -r docker inspect -f "
+    script = ("awk '/^btime/{print \"btime \" $2}' /proc/stat; "
+              "echo \"prevend $(journalctl -b -1 -n 1 -o short-unix --no-pager 2>/dev/null | awk 'NR==1{print $1}')\"; "
+              "docker ps -aq | xargs -r docker inspect -f "
               "'{{.Name}}|{{.State.Status}}|{{.State.ExitCode}}|{{.State.FinishedAt}}'")
     killed = {}
     for h in cluster["hosts"]:
@@ -172,8 +192,16 @@ def collect_killed(collector, cluster) -> dict:
             raise RuntimeError("%s: container query exited %s" % (h["host"], rc))
         lines = out.splitlines()
         btime = float(next(x for x in lines if x.startswith("btime ")).split()[1])
+        pe = next((x.split()[1] for x in lines if x.startswith("prevend ") and len(x.split()) > 1), None)
+        try:
+            prev_end = float(pe) if pe else None
+        except ValueError:
+            prev_end = None
         rows = [tuple(x.split("|", 3)) for x in lines if x.count("|") == 3]
-        killed[h["host"]] = killed_containers(rows, btime)
+        killed[h["host"]] = killed_containers(rows, btime, prev_end)
+        log("  %s: boot %s, previous boot's last journal entry %s" % (
+            h["host"], time.strftime("%H:%M:%SZ", time.gmtime(btime)),
+            time.strftime("%H:%M:%SZ", time.gmtime(prev_end)) if prev_end else "unknown"))
     return killed
 
 
@@ -258,7 +286,9 @@ def main() -> int:
         killed = json.load(open(fixture))
     else:
         killed = collect_killed(collector, cluster)
-    log("killed by the power loss: %s" % (json.dumps(killed, sort_keys=True)))
+    log("stopped at the end of the last boot: %s" % json.dumps(
+        {h: [x if isinstance(x, str) else "%s (%s, %s)" % (x[0], x[2], time.strftime("%H:%M:%SZ", time.gmtime(x[1])))
+             for x in v] for h, v in killed.items()}, sort_keys=True))
     target, why = decide(killed, backends)
     log("decision: %s -- %s" % (target or "nothing to restore", why))
     if target is None:
