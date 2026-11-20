@@ -1,0 +1,17 @@
+[Unit]
+Description=Mirage thermal governor: caps the GPU clock from board / GPU temperature (keeps the Spark below its heat limits)
+After=nvidia-persistenced.service mirage-gpu-clock.service
+Wants=nvidia-persistenced.service
+
+[Service]
+Type=simple
+# GOVERNOR_ARGS: e.g. "--dry-run" (decide and log only) or "--ceil 2418 --target-board 89"; empty = the defaults.
+EnvironmentFile=-/etc/default/mirage-thermal-governor
+ExecStart=/usr/bin/python3 /usr/local/sbin/mirage-thermal-governor.py $GOVERNOR_ARGS
+# Fail-safe: whenever the governor stops or dies, the GPU goes back to the production lock.
+ExecStopPost=/usr/bin/nvidia-smi -lgc 2418,2418
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
