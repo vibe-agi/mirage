@@ -1,0 +1,59 @@
+# Mirage Control Plane & Studio OS (`miraged`)
+
+**Branch:** `local/control-plane` (local-only, branched off `local/engine-switch` `57178834`; never pushed to public `main`).
+**Design Mandate:** Zero backward-compatibility baggage. Built cleanly from first principles as the single unified, orthogonal, industrial AI serving and self-evolution OS for 4× NVIDIA DGX Spark GB10 (512 GB unified memory, TP4 RoCEv2).
+
+---
+
+## 1. Core Architectural Choices
+
+1. **Zero Exotic Dependencies (Pure Python 3.12 Stdlib):**
+   - Runs directly on `/usr/bin/python3` inside `miraged.service` (`Nice=10`, `MemoryMax=300M`) on the hub Spark (`spark-33bb`).
+   - Heavy operations (model downloads, verification, packing, switching, drafter training) execute asynchronously via `JobEngine` with disk-streamed logs (`/data/mirage/miraged/logs/<job_id>.log`).
+2. **One Unified SQLite WAL Database (`miraged.db`):**
+   - Telemetry (`series`, `t0`, `t1`, `t2`, `requests`, `token_counts`) and control-plane state (`meta`, `audit_log`, `leases`, `artifacts`, `recipes`, `jobs`, `job_steps`, `gates`, `evo_samples`, `evo_runs`, `watchdogs`) live in one atomic WAL store (`miraged/store.py`).
+3. **One Orthogonal REST + SSE API (`/api/*`):**
+   - Single write guard: `Content-Type: application/json` + `X-Mirage-Control: 1`, `<= 64 KiB`, no `OPTIONS`.
+   - Real-time Server-Sent Events at `GET /api/events` eliminate polling lag across Mirage Studio and CLI consumers.
+4. **One Unified Execution Path for Model Switching & Recovery:**
+   - Studio UI, `mirage-ctl`, and `miraged.autorestore` all activate serving Recipes through `POST /api/recipes/<id>/activate` -> `JobEngine` (`recipe_switch`, `OPERATOR_SWITCH=80` GPU lease, automatically preempting any lower-priority `IDLE_EVOLUTION=20` training) -> static Rule-H 4-Spark admission -> `ClusterRuntime.activate` (preflight -> stop -> drop_caches + MemAvailable reclaim -> start -> health wait -> automatic rollback) -> durable `desired_serving` intent persisted for boot recovery.
+
+---
+
+## 2. Module Layout (`runtime/experiments/deepseek_v41/tp4/miraged/`)
+
+```text
+miraged/
+├── __init__.py          # Package metadata
+├── __main__.py          # CLI entrypoint: `python3 -m miraged serve|plan|ctl`
+├── config.py            # Cluster topology & remote SSH argv builder
+├── store.py             # Unified SQLite WAL store (telemetry + control plane + rollups + audit)
+├── probe.py             # Zero-install per-Spark stdin probe (GPU, governor, temps, CPU, mem, NVMe, RDMA, docker, units, procs, gpu.lock, intake)
+├── telemetry.py         # HostDeriver, HostProbeStream, HealthPoller (JSON & Prometheus), AlertEvaluator
+├── leases.py            # Priority GPU Lease Manager (USER_SERVING > OPERATOR_SWITCH > GATE_WINDOW > PACK_BUILD > IDLE_EVOLUTION), preemption, T_CEIL give-back guard, desired_serving intent
+├── models.py            # Content-addressed Artifact Registry (incremental SHA256 reuse), Composable Recipes, Rule-H 4-Spark static admission
+├── runtime.py           # Atomic 4-Spark Recipe Activator (with rollback) + deterministic FakeCluster simulator
+├── jobs.py              # Unified SQLite Job Queue (concurrent CPU/net + lease-serialized GPU with active preemption, disk logs, EventBus)
+├── gates.py             # Fail-closed Gate Verdict Ledger (clock validity, twin equality, sub-gates, approval guard)
+├── evolution.py         # Self-Evolving Drafter OS (leakage-free 85/15 split, Replay Buffer, idle trigger + preemption, double-exam paired replay gate, immutable promotion + 24h canary watchdog & failed-candidate lockout)
+├── daemon.py            # Top-level MirageDaemon coordinator wiring all subsystems
+├── http_api.py          # Unified REST + SSE ThreadingHTTPServer + static SPA server
+├── cli.py               # Standalone operator CLI (`python3 -m miraged ctl ...`)
+├── autorestore.py       # Clean boot-time restorer driven by `desired_serving`
+├── install.sh           # Systemd user-unit installer (supports side-by-side testing on port 18981 before cutting over 18980)
+└── ui/
+    ├── index.html       # Clean semantic SPA shell (zero inline scripts)
+    ├── app.css          # Dark industrial theme
+    ├── app.js           # Unified 5-view Mirage Studio SPA (Overview, Models & Recipes, Jobs & Gates, Evolution Lab, Cluster Ops)
+    └── vendor/          # Vendored uPlot
+```
+
+---
+
+## 3. Side-by-Side Live Testing & Cutover Plan (Post GLM Campaign)
+
+1. Run full offline verification suite (`pytest tests/test_miraged.py`) — zero network/GPU dependency, deterministic `FakeCluster`.
+2. Dry-run exact 4-Spark switch plans offline:
+   `python3 -m miraged plan --cluster runtime/experiments/deepseek_v41/tp4/ops/cluster.ours.json --from deepseek-v41-1017 --to glm53-fp8`
+3. Deploy side-by-side on `spark-33bb` port `18981` (`--read-only` first) while existing monitor stays on `18980`, verify live 4-Spark probe telemetry, governor readings, and uPlot charts.
+4. Obtain explicit operator approval, switch `mirage-monitor.service` off, cut over `miraged.service` + `miraged-autorestore.service` onto port `18980`.
