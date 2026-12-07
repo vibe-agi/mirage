@@ -1,13 +1,21 @@
-"""Self-Evolving Speculative Drafter OS (`miraged.evolution`).
+"""Multi-Tenant Token-Isolated Self-Evolving Speculative Drafter OS (`miraged.evolution`).
 
-Supports DeepSeek DSpark, GLM DFlash2, and future drafters with hard safety invariants:
-1. Target bit-identity: only drafter weights evolve; target verification guarantees 0% semantic drift.
-2. Leakage-free split at ingest: deterministic `sha256(session_id) % 100 < heldout_pct` locks
-   15% of sessions permanently into `recent_heldout` (excluded in SQL from training).
-3. Anti-forgetting Replay Buffer: domain-balanced, rejection-prioritized training mix.
-4. Idle-window trigger + priority preemption via `IDLE_EVOLUTION` (priority 20) GPU lease.
-5. Fail-closed paired replay double-exam (`2*SE` heldout gain + general guardrail + target identity + Rule-H).
-6. Immutable version promotion + 24h canary watchdog with automatic rollback & failed-candidate lockout.
+Supports both:
+- **Tenant-isolated LoRA Drafter Adapters** (`tenant_id = "zhangsan"`, `adapter_scope = "tenant_adapter"`,
+  8-25 MB/rank, zero-restart `<1 ms` pointer swap & isolated rollback, physically barred from cross-tenant data)
+- **Shared Global Base Drafter** (`tenant_id = "shared"`, `adapter_scope = "recipe_drafter"`,
+  full DSpark / DFlash2 drafter promotion + automated rollback switch)
+
+Hard mathematical & operational safety invariants:
+1. Target bit-identity == 100% (only drafter / drafter LoRA evolves; target model frozen).
+2. Physical tenant isolation: every SQL query for samples, Replay Buffer, heldout eval, runs,
+   and watchdogs strictly filters `WHERE tenant_id = ?`; `learning_mode == "off"` drops samples before DB write.
+3. Leakage-free split at ingest: deterministic `sha256(f"{tenant_id}:{session_id}") % 100 < heldout_pct`
+   permanently locks 15% of each tenant's sessions into `recent_heldout`.
+4. Anti-forgetting Replay Buffer: domain-balanced, Draft-OPD rejection-prioritized training mix.
+5. Idle trigger + priority preemption (`IDLE_EVOLUTION=20`) + checkpoint resume across preemptions.
+6. Fail-closed paired replay double-exam (`2*SE` heldout gain + general guardrail + target identity + Rule-H).
+7. Immutable version promotion + 24h canary watchdog with automatic rollback & failed-candidate lockout.
 """
 from __future__ import annotations
 
@@ -20,6 +28,7 @@ from typing import Any, Callable
 from .gates import GateEngine
 from .models import ModelRegistry
 from .store import MirageStore, new_id
+from .tenants import TenantManager
 
 DEFAULT_POLICY: dict[str, Any] = {
     "enabled": False,
@@ -27,6 +36,7 @@ DEFAULT_POLICY: dict[str, Any] = {
     "any_hour_when_idle": False,
     "min_idle_minutes": 30.0,
     "min_new_train_tokens": 200_000,
+    "tenant_lora_min_train_tokens": 60_000,
     "drift_tau_drop_pct": 3.0,
     "max_board_c": 82.0,
     "heldout_pct": 15,
@@ -38,6 +48,7 @@ DEFAULT_POLICY: dict[str, Any] = {
     "watchdog_max_error_rate": 0.02,
     "watchdog_min_samples": 20,
     "max_domain_share": 0.50,
+    "multi_lora_enabled": False,
 }
 
 
@@ -47,14 +58,16 @@ class EvolutionError(ValueError):
         self.status_code = status_code
 
 
-def deterministic_split(session_id: str, heldout_pct: int = 15) -> str:
-    bucket = int(hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:8], 16) % 100
+def deterministic_split(session_id: str, heldout_pct: int = 15, *, tenant_id: str = "shared") -> str:
+    key = session_id if tenant_id == "shared" else f"{tenant_id}:{session_id}"
+    bucket = int(hashlib.sha256(key.encode("utf-8")).hexdigest()[:8], 16) % 100
     return "recent_heldout" if bucket < max(1, min(50, int(heldout_pct))) else "train_pool"
 
 
 def _decode_run(row: dict[str, Any]) -> dict[str, Any]:
     out = dict(row)
     out["paired_eval"] = json.loads(out.pop("paired_eval_json"))
+    out["resume_state"] = json.loads(out.pop("resume_state_json"))
     return out
 
 
@@ -65,22 +78,26 @@ def _decode_watchdog(row: dict[str, Any]) -> dict[str, Any]:
 
 
 class EvolutionEngine:
-    """Orchestrates leakage-free telemetry, idle triggers, paired gates, promotions, and watchdogs."""
+    """Tenant-aware self-evolving drafter coordinator."""
 
     def __init__(
         self,
         store: MirageStore,
         models: ModelRegistry,
         gates: GateEngine,
+        tenants: TenantManager | None = None,
         *,
         clock: Callable[[], float] = time.time,
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
+        on_recipe_rollback: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.store = store
         self.models = models
         self.gates = gates
+        self.tenants = tenants
         self._clock = clock
         self._on_event = on_event
+        self._on_recipe_rollback = on_recipe_rollback
 
     def _emit(self, kind: str, payload: dict[str, Any]) -> None:
         if self._on_event is not None:
@@ -89,11 +106,17 @@ class EvolutionEngine:
             except Exception:
                 pass
 
-    def get_policy(self) -> dict[str, Any]:
+    def get_policy(self, *, tenant_id: str | None = None) -> dict[str, Any]:
         stored = self.store.get_meta("evolution_policy")
         policy = dict(DEFAULT_POLICY)
         if isinstance(stored, dict):
             policy.update(stored)
+        if tenant_id and tenant_id != "shared" and self.tenants is not None:
+            t = self.tenants.get(tenant_id)
+            if t and isinstance(t.get("policy_overrides"), dict):
+                for k, v in t["policy_overrides"].items():
+                    if k in DEFAULT_POLICY:
+                        policy[k] = v
         return policy
 
     def update_policy(self, patch: dict[str, Any], *, actor: str = "operator") -> dict[str, Any]:
@@ -121,6 +144,25 @@ class EvolutionEngine:
         self._emit("evolution.policy", {"policy": cur})
         return cur
 
+    def _resolve_effective_tenant(self, tenant_id: str | None, bearer_token: str | None) -> tuple[str | None, str]:
+        """Resolve `(effective_tenant_id, reason)`. Returns `(None, reason)` if sample must be dropped."""
+        t = None
+        if bearer_token and self.tenants is not None:
+            t = self.tenants.resolve_token(bearer_token)
+            if t is None:
+                return "shared", "unmapped_token_shared"
+        elif tenant_id and tenant_id != "shared" and self.tenants is not None:
+            t = self.tenants.get(tenant_id)
+            if t is None:
+                raise EvolutionError(f"unknown tenant: {tenant_id}", status_code=404)
+        if t is not None:
+            if t["status"] != "active" or t["learning_mode"] == "off":
+                return None, "tenant_learning_off"
+            if t["learning_mode"] == "shared":
+                return "shared", "tenant_shared_opt_in"
+            return t["tenant_id"], "tenant_isolated"
+        return (tenant_id or "shared"), "default_shared"
+
     def ingest_sample(
         self,
         *,
@@ -133,24 +175,37 @@ class EvolutionEngine:
         accepted_tokens: int,
         rejected_positions: int,
         decode_tok_s: float,
+        tenant_id: str = "shared",
+        bearer_token: str | None = None,
         metadata: dict[str, Any] | None = None,
         ts: float | None = None,
     ) -> dict[str, Any]:
         if not session_id or not model_family:
             raise EvolutionError("session_id and model_family are required")
+        eff_tenant, route_reason = self._resolve_effective_tenant(tenant_id, bearer_token)
+        if eff_tenant is None:
+            return {"dropped": True, "reason": route_reason, "session_id": session_id}
+
         now = self._clock() if ts is None else ts
-        policy = self.get_policy()
-        existing = self.store.query_one("SELECT split FROM evo_samples WHERE session_id = ? LIMIT 1", (session_id,))
-        split = existing["split"] if existing is not None else deterministic_split(session_id, int(policy["heldout_pct"]))
+        policy = self.get_policy(tenant_id=eff_tenant)
+        existing = self.store.query_one(
+            "SELECT split FROM evo_samples WHERE tenant_id = ? AND session_id = ? LIMIT 1",
+            (eff_tenant, session_id),
+        )
+        split = (
+            existing["split"]
+            if existing is not None
+            else deterministic_split(session_id, int(policy["heldout_pct"]), tenant_id=eff_tenant)
+        )
         with self.store.tx() as conn:
             cur = conn.execute(
                 """INSERT INTO evo_samples(
-                       session_id, ts, model_family, domain_tag, split,
+                       tenant_id, session_id, ts, model_family, domain_tag, split,
                        prompt_tokens, generated_tokens, verify_steps, accepted_tokens,
                        rejected_positions, decode_tok_s, metadata_json
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
-                    session_id, now, model_family, domain_tag or "general", split,
+                    eff_tenant, session_id, now, model_family, domain_tag or "general", split,
                     max(0, int(prompt_tokens)), max(0, int(generated_tokens)),
                     max(0, int(verify_steps)), max(0, int(accepted_tokens)),
                     max(0, int(rejected_positions)), float(decode_tok_s),
@@ -158,13 +213,27 @@ class EvolutionEngine:
                 ),
             )
             sid = int(cur.lastrowid)
-        return {"id": sid, "session_id": session_id, "split": split, "model_family": model_family, "domain_tag": domain_tag}
+        return {
+            "id": sid,
+            "dropped": False,
+            "tenant_id": eff_tenant,
+            "session_id": session_id,
+            "split": split,
+            "model_family": model_family,
+            "domain_tag": domain_tag,
+        }
 
-    def telemetry_summary(self, model_family: str, *, since_ts: float = 0.0) -> dict[str, Any]:
+    def telemetry_summary(
+        self,
+        model_family: str,
+        *,
+        tenant_id: str = "shared",
+        since_ts: float = 0.0,
+    ) -> dict[str, Any]:
         rows = self.store.query_all(
             "SELECT split, domain_tag, generated_tokens, verify_steps, accepted_tokens, decode_tok_s "
-            "FROM evo_samples WHERE model_family = ? AND ts >= ?",
-            (model_family, since_ts),
+            "FROM evo_samples WHERE tenant_id = ? AND model_family = ? AND ts >= ?",
+            (tenant_id, model_family, since_ts),
         )
         by_split: dict[str, dict[str, Any]] = {}
         by_domain: dict[str, dict[str, Any]] = {}
@@ -185,6 +254,7 @@ class EvolutionEngine:
             for v in b.values():
                 v["tau"] = round(v["accepted_tokens"] / v["verify_steps"], 4) if v["verify_steps"] > 0 else 0.0
         return {
+            "tenant_id": tenant_id,
             "model_family": model_family,
             "total_samples": len(rows),
             "train_tokens": by_split.get("train_pool", {}).get("generated_tokens", 0),
@@ -195,17 +265,31 @@ class EvolutionEngine:
             "by_domain": by_domain,
         }
 
-    def select_training_mix(self, model_family: str, *, max_samples: int = 1000) -> dict[str, Any]:
-        """Select a domain-balanced, Draft-OPD rejection-prioritized training set (strictly `train_pool`)."""
-        policy = self.get_policy()
+    def select_training_mix(
+        self,
+        model_family: str,
+        *,
+        tenant_id: str = "shared",
+        max_samples: int = 1000,
+    ) -> dict[str, Any]:
+        """Select a tenant-isolated, domain-balanced, rejection-prioritized training set (strictly `train_pool`)."""
+        policy = self.get_policy(tenant_id=tenant_id)
         max_share = float(policy["max_domain_share"])
         rows = self.store.query_all(
-            "SELECT id, session_id, ts, domain_tag, generated_tokens, rejected_positions, split "
-            "FROM evo_samples WHERE model_family = ? AND split = 'train_pool' ORDER BY ts DESC LIMIT ?",
-            (model_family, max_samples * 4),
+            "SELECT id, tenant_id, session_id, ts, domain_tag, generated_tokens, rejected_positions, split "
+            "FROM evo_samples WHERE tenant_id = ? AND model_family = ? AND split = 'train_pool' "
+            "ORDER BY ts DESC LIMIT ?",
+            (tenant_id, model_family, max_samples * 4),
         )
         if not rows:
-            return {"selected_ids": [], "domain_counts": {}, "total_tokens": 0, "heldout_excluded": True}
+            return {
+                "tenant_id": tenant_id,
+                "selected_ids": [],
+                "domain_counts": {},
+                "total_tokens": 0,
+                "heldout_excluded": True,
+                "tenant_isolated": True,
+            }
 
         by_dom: dict[str, list[dict[str, Any]]] = {}
         for r in rows:
@@ -236,11 +320,30 @@ class EvolutionEngine:
                 break
 
         return {
+            "tenant_id": tenant_id,
             "selected_ids": [r["id"] for r in selected],
             "domain_counts": dom_counts,
             "total_tokens": sum(int(r["generated_tokens"]) for r in selected),
             "heldout_excluded": all(r["split"] == "train_pool" for r in selected),
+            "tenant_isolated": all(r["tenant_id"] == tenant_id for r in selected),
         }
+
+    def list_heldout_anchors(
+        self,
+        model_family: str,
+        *,
+        tenant_id: str = "shared",
+        limit: int = 128,
+    ) -> list[dict[str, Any]]:
+        """Read tenant-isolated `recent_heldout` anchor metadata for paired replay evaluation."""
+        rows = self.store.query_all(
+            "SELECT id, tenant_id, session_id, domain_tag, prompt_tokens, generated_tokens, "
+            "verify_steps, accepted_tokens, rejected_positions, decode_tok_s "
+            "FROM evo_samples WHERE tenant_id = ? AND model_family = ? AND split = 'recent_heldout' "
+            "ORDER BY ts DESC LIMIT ?",
+            (tenant_id, model_family, max(1, min(limit, 500))),
+        )
+        return rows
 
     def evaluate_trigger(
         self,
@@ -250,62 +353,86 @@ class EvolutionEngine:
         in_flight: int,
         max_board_c: float,
         baseline_tau: float,
+        tenant_id: str = "shared",
         has_higher_lease: bool = False,
         now_ts: float | None = None,
     ) -> dict[str, Any]:
-        policy = self.get_policy()
+        policy = self.get_policy(tenant_id=tenant_id)
         now = self._clock() if now_ts is None else now_ts
         if not policy["enabled"]:
-            return {"should_trigger": False, "reason": "evolution policy disabled"}
+            return {"should_trigger": False, "tenant_id": tenant_id, "reason": "evolution policy disabled"}
+        if tenant_id != "shared" and self.tenants is not None:
+            t = self.tenants.get(tenant_id)
+            if t is None or t["status"] != "active" or t["learning_mode"] != "isolated":
+                return {"should_trigger": False, "tenant_id": tenant_id, "reason": "tenant not eligible for isolated learning"}
         if in_flight > 0:
-            return {"should_trigger": False, "reason": f"serving busy (in_flight={in_flight})"}
+            return {"should_trigger": False, "tenant_id": tenant_id, "reason": f"serving busy (in_flight={in_flight})"}
         if has_higher_lease:
-            return {"should_trigger": False, "reason": "higher-priority cluster lease active"}
+            return {"should_trigger": False, "tenant_id": tenant_id, "reason": "higher-priority cluster lease active"}
         if idle_minutes < float(policy["min_idle_minutes"]):
-            return {"should_trigger": False, "reason": f"idle {idle_minutes:.1f}m < min_idle_minutes {policy['min_idle_minutes']}"}
+            return {"should_trigger": False, "tenant_id": tenant_id, "reason": f"idle {idle_minutes:.1f}m < min_idle_minutes {policy['min_idle_minutes']}"}
         if max_board_c > float(policy["max_board_c"]):
-            return {"should_trigger": False, "reason": f"max board temp {max_board_c:.1f}C > cap {policy['max_board_c']}C"}
+            return {"should_trigger": False, "tenant_id": tenant_id, "reason": f"max board temp {max_board_c:.1f}C > cap {policy['max_board_c']}C"}
         if not policy["any_hour_when_idle"]:
             utc_hour = time.gmtime(now).tm_hour
             allowed = [int(h) for h in policy["window_utc_hours"]]
             if utc_hour not in allowed:
-                return {"should_trigger": False, "reason": f"UTC hour {utc_hour} outside allowed window {allowed}"}
+                return {"should_trigger": False, "tenant_id": tenant_id, "reason": f"UTC hour {utc_hour} outside allowed window {allowed}"}
 
         active_wd = self.store.query_one(
-            "SELECT watchdog_id FROM watchdogs WHERE model_family = ? AND state = 'soaking' LIMIT 1",
-            (model_family,),
+            "SELECT watchdog_id FROM watchdogs WHERE tenant_id = ? AND model_family = ? AND state = 'soaking' LIMIT 1",
+            (tenant_id, model_family),
         )
         if active_wd is not None:
-            return {"should_trigger": False, "reason": f"watchdog {active_wd['watchdog_id']} still soaking"}
+            return {"should_trigger": False, "tenant_id": tenant_id, "reason": f"watchdog {active_wd['watchdog_id']} still soaking"}
         active_run = self.store.query_one(
-            "SELECT run_id, state FROM evo_runs WHERE model_family = ? "
+            "SELECT run_id, state FROM evo_runs WHERE tenant_id = ? AND model_family = ? "
             "AND state IN ('triggered', 'extracting', 'training', 'gating', 'awaiting_approval') LIMIT 1",
-            (model_family,),
+            (tenant_id, model_family),
         )
         if active_run is not None:
-            return {"should_trigger": False, "reason": f"run {active_run['run_id']} already {active_run['state']}"}
+            return {"should_trigger": False, "tenant_id": tenant_id, "reason": f"run {active_run['run_id']} already {active_run['state']}"}
+
+        # Check if there is a preempted run waiting to resume first!
+        preempted_run = self.store.query_one(
+            "SELECT run_id FROM evo_runs WHERE tenant_id = ? AND model_family = ? AND state = 'preempted' "
+            "ORDER BY updated_ts DESC LIMIT 1",
+            (tenant_id, model_family),
+        )
+        if preempted_run is not None:
+            return {
+                "should_trigger": True,
+                "tenant_id": tenant_id,
+                "resume_run_id": preempted_run["run_id"],
+                "reason": f"resuming preempted run {preempted_run['run_id']}",
+                "summary": self.telemetry_summary(model_family, tenant_id=tenant_id),
+            }
 
         last_done = self.store.query_one(
-            "SELECT finished_ts FROM evo_runs WHERE model_family = ? AND state IN ('promoted', 'rejected', 'rolled_back') "
-            "ORDER BY finished_ts DESC LIMIT 1",
-            (model_family,),
+            "SELECT finished_ts FROM evo_runs WHERE tenant_id = ? AND model_family = ? "
+            "AND state IN ('promoted', 'rejected', 'rolled_back') ORDER BY finished_ts DESC LIMIT 1",
+            (tenant_id, model_family),
         )
         since_ts = float(last_done["finished_ts"]) if last_done and last_done["finished_ts"] else 0.0
-        summary = self.telemetry_summary(model_family, since_ts=since_ts)
+        summary = self.telemetry_summary(model_family, tenant_id=tenant_id, since_ts=since_ts)
         train_tokens = summary["train_tokens"]
+        min_tokens = int(
+            policy["tenant_lora_min_train_tokens"] if tenant_id != "shared" else policy["min_new_train_tokens"]
+        )
         tau_drop_pct = (
             100.0 * (baseline_tau - summary["rolling_tau"]) / baseline_tau
             if baseline_tau > 0 and summary["rolling_tau"] > 0
             else 0.0
         )
 
-        if train_tokens >= int(policy["min_new_train_tokens"]):
-            return {"should_trigger": True, "reason": f"token quota met ({train_tokens} >= {policy['min_new_train_tokens']})", "summary": summary}
-        if tau_drop_pct >= float(policy["drift_tau_drop_pct"]) and train_tokens >= int(policy["min_new_train_tokens"]) // 4:
-            return {"should_trigger": True, "reason": f"tau drift detected (-{tau_drop_pct:.2f}% >= {policy['drift_tau_drop_pct']}%)", "summary": summary}
+        if train_tokens >= min_tokens:
+            return {"should_trigger": True, "tenant_id": tenant_id, "reason": f"token quota met ({train_tokens} >= {min_tokens})", "summary": summary}
+        if tau_drop_pct >= float(policy["drift_tau_drop_pct"]) and train_tokens >= max(1, min_tokens // 4):
+            return {"should_trigger": True, "tenant_id": tenant_id, "reason": f"tau drift detected (-{tau_drop_pct:.2f}% >= {policy['drift_tau_drop_pct']}%)", "summary": summary}
         return {
             "should_trigger": False,
-            "reason": f"insufficient new tokens ({train_tokens} < {policy['min_new_train_tokens']}) and tau drift {tau_drop_pct:.2f}%",
+            "tenant_id": tenant_id,
+            "reason": f"insufficient new tokens ({train_tokens} < {min_tokens}) and tau drift {tau_drop_pct:.2f}%",
             "summary": summary,
         }
 
@@ -316,20 +443,24 @@ class EvolutionEngine:
         recipe_id: str,
         baseline_drafter_id: str,
         trigger_reason: str,
+        tenant_id: str = "shared",
+        adapter_scope: str | None = None,
         train_tokens: int = 0,
         job_id: str | None = None,
         actor: str = "evolution",
     ) -> dict[str, Any]:
         run_id = new_id("evo")
         now = self._clock()
+        scope = adapter_scope or ("tenant_adapter" if tenant_id != "shared" else "recipe_drafter")
         with self.store.tx() as conn:
             conn.execute(
                 """INSERT INTO evo_runs(
-                       run_id, model_family, recipe_id, baseline_drafter_id, candidate_drafter_id,
-                       state, trigger_reason, train_tokens, heldout_anchors, paired_eval_json,
-                       gate_id, job_id, approved_by, created_ts, updated_ts, finished_ts
-                   ) VALUES (?, ?, ?, ?, NULL, 'triggered', ?, ?, 0, '{}', NULL, ?, NULL, ?, ?, NULL)""",
-                (run_id, model_family, recipe_id, baseline_drafter_id, trigger_reason, int(train_tokens), job_id, now, now),
+                       run_id, tenant_id, adapter_scope, model_family, recipe_id, baseline_drafter_id,
+                       candidate_drafter_id, state, trigger_reason, train_tokens, heldout_anchors,
+                       paired_eval_json, resume_state_json, gate_id, job_id, approved_by,
+                       created_ts, updated_ts, finished_ts
+                   ) VALUES (?, ?, ?, ?, ?, ?, NULL, 'triggered', ?, ?, 0, '{}', '{}', NULL, ?, NULL, ?, ?, NULL)""",
+                (run_id, tenant_id, scope, model_family, recipe_id, baseline_drafter_id, trigger_reason, int(train_tokens), job_id, now, now),
             )
         run = self.get_run(run_id)
         assert run is not None
@@ -339,11 +470,37 @@ class EvolutionEngine:
             resource_kind="evolution",
             resource_id=run_id,
             outcome="triggered",
-            detail={"model_family": model_family, "trigger_reason": trigger_reason},
+            detail={"tenant_id": tenant_id, "adapter_scope": scope, "model_family": model_family, "trigger_reason": trigger_reason},
             ts=now,
         )
         self._emit("evolution.run", {"run": run})
         return run
+
+    def update_run_state(
+        self,
+        run_id: str,
+        *,
+        state: str,
+        job_id: str | None = None,
+        train_tokens: int | None = None,
+        resume_state: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        run = self.get_run(run_id)
+        if run is None:
+            raise EvolutionError(f"evolution run not found: {run_id}", status_code=404)
+        now = self._clock()
+        new_resume = run["resume_state"] if resume_state is None else resume_state
+        new_job = run["job_id"] if job_id is None else job_id
+        new_toks = run["train_tokens"] if train_tokens is None else int(train_tokens)
+        with self.store.tx() as conn:
+            conn.execute(
+                "UPDATE evo_runs SET state=?, job_id=?, train_tokens=?, resume_state_json=?, updated_ts=? WHERE run_id=?",
+                (state, new_job, new_toks, json.dumps(new_resume, sort_keys=True), now, run_id),
+            )
+        updated = self.get_run(run_id)
+        assert updated is not None
+        self._emit("evolution.run", {"run": updated})
+        return updated
 
     def evaluate_paired_replay(
         self,
@@ -369,8 +526,14 @@ class EvolutionEngine:
         cand = self.models.get_artifact(candidate_drafter_id)
         if cand is not None and cand["acceptance_status"] == "invalidated":
             raise EvolutionError(f"candidate drafter {candidate_drafter_id} is invalidated/locked out", status_code=409)
+        if cand is not None and run["adapter_scope"] == "tenant_adapter":
+            if cand.get("owner_tenant_id") and cand["owner_tenant_id"] != run["tenant_id"]:
+                raise EvolutionError(
+                    f"tenant isolation violation: artifact owned by {cand['owner_tenant_id']}, run belongs to {run['tenant_id']}",
+                    status_code=403,
+                )
 
-        policy = self.get_policy()
+        policy = self.get_policy(tenant_id=run["tenant_id"])
         min_gain = float(policy["min_net_gain_pct"])
         max_drop = float(policy["max_general_drop_pct"])
 
@@ -406,12 +569,15 @@ class EvolutionEngine:
 
         gate = self.gates.record_verdict(
             recipe_id=run["recipe_id"],
+            tenant_id=run["tenant_id"],
             gate_suite="drafter_paired_replay",
             candidate_sha=candidate_sha,
             baseline_sha=baseline_sha,
             verdict=verdict,
             sub_gates=sub_gates,
             metrics={
+                "tenant_id": run["tenant_id"],
+                "adapter_scope": run["adapter_scope"],
                 "heldout_net_gain_pct": round(heldout_net_gain_pct, 3),
                 "heldout_se_pct": round(heldout_se_pct, 3),
                 "worst_general_delta_pct": round(worst_slice[1], 3),
@@ -463,7 +629,7 @@ class EvolutionEngine:
         if cand is None or cand["acceptance_status"] == "invalidated":
             raise EvolutionError(f"candidate drafter {run['candidate_drafter_id']} is missing or invalidated", status_code=409)
 
-        policy = self.get_policy()
+        policy = self.get_policy(tenant_id=run["tenant_id"])
         if auto_policy and policy["require_manual_approval"]:
             raise EvolutionError("manual approval is required by evolution policy", status_code=403)
 
@@ -473,11 +639,18 @@ class EvolutionEngine:
         if not ok:
             raise EvolutionError(f"gate not promotable: {why}", status_code=409)
 
-        self.models.update_recipe_component(
-            run["recipe_id"],
-            drafter_artifact_id=run["candidate_drafter_id"],
-            actor=approver,
-        )
+        rollback_pointer = run["baseline_drafter_id"]
+        if run["adapter_scope"] == "tenant_adapter":
+            if self.tenants is None:
+                raise EvolutionError("TenantManager not configured", status_code=500)
+            t = self.tenants.get(run["tenant_id"])
+            if t is None:
+                raise EvolutionError(f"tenant not found: {run['tenant_id']}", status_code=404)
+            rollback_pointer = t["active_adapters"].get(run["model_family"]) or ""
+            # Zero-restart atomic LoRA pointer swap isolated to this tenant only!
+            self.tenants.set_active_adapter(run["tenant_id"], run["model_family"], run["candidate_drafter_id"], actor=approver)
+        else:
+            self.models.update_recipe_component(run["recipe_id"], drafter_artifact_id=run["candidate_drafter_id"], actor=approver)
 
         now = self._clock()
         soak_hours = float(policy["soak_hours"])
@@ -489,14 +662,14 @@ class EvolutionEngine:
             )
             conn.execute(
                 """INSERT INTO watchdogs(
-                       watchdog_id, evo_run_id, model_family, recipe_id,
+                       watchdog_id, evo_run_id, tenant_id, adapter_scope, model_family, recipe_id,
                        active_drafter_id, rollback_drafter_id, baseline_tau, baseline_tok_s,
                        max_tau_drop_pct, max_error_rate, soak_hours, state, samples_json,
                        started_ts, ends_ts, finished_ts, reason
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'soaking', '[]', ?, ?, NULL, NULL)""",
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'soaking', '[]', ?, ?, NULL, NULL)""",
                 (
-                    wd_id, run_id, run["model_family"], run["recipe_id"],
-                    run["candidate_drafter_id"], run["baseline_drafter_id"],
+                    wd_id, run_id, run["tenant_id"], run["adapter_scope"], run["model_family"], run["recipe_id"],
+                    run["candidate_drafter_id"], rollback_pointer,
                     float(baseline_tau), float(baseline_tok_s),
                     float(policy["watchdog_max_tau_drop_pct"]),
                     float(policy["watchdog_max_error_rate"]),
@@ -509,7 +682,13 @@ class EvolutionEngine:
             resource_kind="evolution",
             resource_id=run_id,
             outcome="promoted",
-            detail={"watchdog_id": wd_id, "drafter": run["candidate_drafter_id"], "rollback_to": run["baseline_drafter_id"]},
+            detail={
+                "tenant_id": run["tenant_id"],
+                "adapter_scope": run["adapter_scope"],
+                "watchdog_id": wd_id,
+                "drafter": run["candidate_drafter_id"],
+                "rollback_to": rollback_pointer or "base_drafter",
+            },
             ts=now,
         )
         wd = self.get_watchdog(wd_id)
@@ -538,7 +717,7 @@ class EvolutionEngine:
         samples.append({"ts": now, "tau": float(tau), "decode_tok_s": float(decode_tok_s), "error_rate": float(error_rate), "restarts": int(restarts)})
         samples = samples[-500:]
 
-        policy = self.get_policy()
+        policy = self.get_policy(tenant_id=wd["tenant_id"])
         min_samples = int(policy["watchdog_min_samples"])
         rollback_reason: str | None = None
 
@@ -569,7 +748,7 @@ class EvolutionEngine:
                 resource_kind="watchdog",
                 resource_id=watchdog_id,
                 outcome="passed",
-                detail={"samples": len(samples)},
+                detail={"tenant_id": wd["tenant_id"], "samples": len(samples)},
                 ts=now,
             )
             self._emit("evolution.watchdog_passed", {"watchdog": passed})
@@ -580,6 +759,28 @@ class EvolutionEngine:
         updated = self.get_watchdog(watchdog_id)
         assert updated is not None
         return updated
+
+    def feed_live_metric(
+        self,
+        *,
+        model_family: str,
+        tau: float,
+        decode_tok_s: float,
+        tenant_id: str = "shared",
+        error_rate: float = 0.0,
+        restarts: int = 0,
+    ) -> list[dict[str, Any]]:
+        """Feed live serving metrics into all matching soaking watchdogs."""
+        rows = self.store.query_all(
+            "SELECT watchdog_id FROM watchdogs WHERE state = 'soaking' AND model_family = ? AND tenant_id = ?",
+            (model_family, tenant_id),
+        )
+        return [
+            self.observe_watchdog(
+                r["watchdog_id"], tau=tau, decode_tok_s=decode_tok_s, error_rate=error_rate, restarts=restarts
+            )
+            for r in rows
+        ]
 
     def rollback_watchdog(
         self,
@@ -594,9 +795,14 @@ class EvolutionEngine:
             raise EvolutionError(f"watchdog not found: {watchdog_id}", status_code=404)
         now = self._clock() if now_ts is None else now_ts
 
-        # Revert Recipe drafter pointer & lock out failed candidate artifact to prevent retry storms
-        self.models.update_recipe_component(wd["recipe_id"], drafter_artifact_id=wd["rollback_drafter_id"], actor=actor)
-        if wd["active_drafter_id"] != wd["rollback_drafter_id"]:
+        if wd["adapter_scope"] == "tenant_adapter" and self.tenants is not None:
+            # Instant <1ms per-tenant LoRA rollback; zero effect on other tenants!
+            prev = wd["rollback_drafter_id"] or None
+            self.tenants.set_active_adapter(wd["tenant_id"], wd["model_family"], prev, actor=actor)
+        else:
+            self.models.update_recipe_component(wd["recipe_id"], drafter_artifact_id=wd["rollback_drafter_id"], actor=actor)
+
+        if wd["active_drafter_id"] and wd["active_drafter_id"] != wd["rollback_drafter_id"]:
             try:
                 self.models.invalidate_artifact(wd["active_drafter_id"], reason=f"watchdog rollback: {reason}", actor=actor)
             except Exception:
@@ -618,11 +824,16 @@ class EvolutionEngine:
             resource_kind="watchdog",
             resource_id=watchdog_id,
             outcome="rolled_back",
-            detail={"reverted_to": wd["rollback_drafter_id"], "locked_out": wd["active_drafter_id"], "reason": reason},
+            detail={"tenant_id": wd["tenant_id"], "adapter_scope": wd["adapter_scope"], "reverted_to": wd["rollback_drafter_id"] or "base", "locked_out": wd["active_drafter_id"], "reason": reason},
             ts=now,
         )
         rolled = self.get_watchdog(watchdog_id)
         assert rolled is not None
+        if wd["adapter_scope"] == "recipe_drafter" and self._on_recipe_rollback is not None:
+            try:
+                self._on_recipe_rollback(rolled)
+            except Exception:
+                pass
         self._emit("evolution.rolled_back", {"watchdog": rolled, "reason": reason})
         return rolled
 
@@ -630,20 +841,36 @@ class EvolutionEngine:
         row = self.store.query_one("SELECT * FROM evo_runs WHERE run_id = ?", (run_id,))
         return _decode_run(row) if row is not None else None
 
-    def list_runs(self, *, model_family: str | None = None, limit: int = 30) -> list[dict[str, Any]]:
+    def list_runs(
+        self,
+        *,
+        model_family: str | None = None,
+        tenant_id: str | None = None,
+        limit: int = 30,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
         if model_family:
-            rows = self.store.query_all(
-                "SELECT * FROM evo_runs WHERE model_family = ? ORDER BY created_ts DESC LIMIT ?",
-                (model_family, max(1, min(limit, 200))),
-            )
-        else:
-            rows = self.store.query_all("SELECT * FROM evo_runs ORDER BY created_ts DESC LIMIT ?", (max(1, min(limit, 200)),))
+            clauses.append("model_family = ?")
+            params.append(model_family)
+        if tenant_id:
+            clauses.append("tenant_id = ?")
+            params.append(tenant_id)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        params.append(max(1, min(limit, 200)))
+        rows = self.store.query_all(f"SELECT * FROM evo_runs{where} ORDER BY created_ts DESC LIMIT ?", tuple(params))
         return [_decode_run(r) for r in rows]
 
     def get_watchdog(self, watchdog_id: str) -> dict[str, Any] | None:
         row = self.store.query_one("SELECT * FROM watchdogs WHERE watchdog_id = ?", (watchdog_id,))
         return _decode_watchdog(row) if row is not None else None
 
-    def list_watchdogs(self, limit: int = 20) -> list[dict[str, Any]]:
-        rows = self.store.query_all("SELECT * FROM watchdogs ORDER BY started_ts DESC LIMIT ?", (max(1, min(limit, 100)),))
+    def list_watchdogs(self, *, tenant_id: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
+        if tenant_id:
+            rows = self.store.query_all(
+                "SELECT * FROM watchdogs WHERE tenant_id = ? ORDER BY started_ts DESC LIMIT ?",
+                (tenant_id, max(1, min(limit, 100))),
+            )
+        else:
+            rows = self.store.query_all("SELECT * FROM watchdogs ORDER BY started_ts DESC LIMIT ?", (max(1, min(limit, 100)),))
         return [_decode_watchdog(r) for r in rows]

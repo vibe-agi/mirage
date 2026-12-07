@@ -89,13 +89,36 @@ def run_cli(argv: list[str] | None = None) -> int:
     p_gates = sub.add_parser("gates", help="List gate verdicts")
     p_gates.add_argument("--approve", default="", help="approve gate_id")
 
-    p_evo = sub.add_parser("evolve", help="Evolution engine status / trigger / promote / rollback")
+    p_ten = sub.add_parser("tenants", help="Manage API-token-isolated tenants")
+    tsub = p_ten.add_subparsers(dest="tenant_cmd", required=True)
+    tsub.add_parser("list")
+    ta = tsub.add_parser("add")
+    ta.add_argument("tenant_id")
+    ta.add_argument("--label", required=True)
+    ta.add_argument("--token", required=True, help="raw API bearer token (hashed SHA256 server-side)")
+    ta.add_argument("--mode", default="isolated", choices=["off", "isolated", "shared"])
+    tr = tsub.add_parser("route")
+    tr.add_argument("--family", default="deepseek_v41")
+    tr.add_argument("--token", default="")
+    tr.add_argument("--tenant", default="")
+
+    p_evo = sub.add_parser("evolve", help="Evolution engine status / cycle / tick / promote / rollback")
     esub = p_evo.add_subparsers(dest="evo_cmd", required=True)
-    esub.add_parser("status")
+    es = esub.add_parser("status")
+    es.add_argument("--family", default="deepseek_v41")
+    es.add_argument("--tenant", default="shared")
     et = esub.add_parser("trigger")
     et.add_argument("--family", default="deepseek_v41")
     et.add_argument("--recipe", default="deepseek-v41-1017")
+    et.add_argument("--tenant", default="shared")
     et.add_argument("--force", action="store_true")
+    ec = esub.add_parser("cycle")
+    ec.add_argument("--family", default="deepseek_v41")
+    ec.add_argument("--recipe", default="deepseek-v41-1017")
+    ec.add_argument("--tenant", default="shared")
+    ec.add_argument("--force", action="store_true")
+    ec.add_argument("--steps", type=int, default=20)
+    esub.add_parser("tick")
     ep = esub.add_parser("promote")
     ep.add_argument("run_id")
     er = esub.add_parser("rollback")
@@ -148,11 +171,34 @@ def run_cli(argv: list[str] | None = None) -> int:
             out = _req(hub, "POST", f"/api/gates/{args.approve}/approve", {"actor": "cli"})
         else:
             out = _req(hub, "GET", "/api/gates?limit=30")
+    elif args.cmd == "tenants":
+        if args.tenant_cmd == "list":
+            out = _req(hub, "GET", "/api/tenants")
+        elif args.tenant_cmd == "add":
+            out = _req(hub, "POST", "/api/tenants", {
+                "tenant_id": args.tenant_id, "label": args.label,
+                "raw_token": args.token, "learning_mode": args.mode, "actor": "cli",
+            })
+        else:
+            out = _req(hub, "POST", "/api/tenants/resolve", {
+                "model_family": args.family,
+                "bearer_token": args.token or None,
+                "tenant_id": args.tenant or None,
+            })
     elif args.cmd == "evolve":
         if args.evo_cmd == "status":
-            out = _req(hub, "GET", "/api/evolution")
+            out = _req(hub, "GET", f"/api/evolution?model_family={args.family}&tenant_id={args.tenant}")
         elif args.evo_cmd == "trigger":
-            out = _req(hub, "POST", "/api/evolution/trigger", {"model_family": args.family, "recipe_id": args.recipe, "force": args.force})
+            out = _req(hub, "POST", "/api/evolution/trigger", {
+                "model_family": args.family, "recipe_id": args.recipe, "tenant_id": args.tenant, "force": args.force,
+            })
+        elif args.evo_cmd == "cycle":
+            out = _req(hub, "POST", "/api/evolution/cycle", {
+                "model_family": args.family, "recipe_id": args.recipe, "tenant_id": args.tenant,
+                "force": args.force, "total_steps": args.steps,
+            })
+        elif args.evo_cmd == "tick":
+            out = _req(hub, "POST", "/api/evolution/tick", {})
         elif args.evo_cmd == "promote":
             out = _req(hub, "POST", f"/api/evolution/runs/{args.run_id}/promote", {"actor": "cli"})
         else:

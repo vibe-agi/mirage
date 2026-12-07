@@ -31,6 +31,7 @@ VALID_JOB_KINDS = frozenset({
     "evo_train",
     "evo_gate",
     "evo_promote",
+    "evo_cycle",
     "custom_ops",
 })
 TERMINAL_STATES = frozenset({"succeeded", "failed", "cancelled", "preempted", "interrupted"})

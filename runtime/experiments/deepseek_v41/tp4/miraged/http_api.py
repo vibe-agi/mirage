@@ -17,8 +17,9 @@ from .daemon import MirageDaemon
 from .evolution import EvolutionError
 from .gates import GateError
 from .jobs import JobError
-from .leases import LeaseError
+from .leases import KIND_PRIORITY, LeaseError
 from .models import ModelRegistryError
+from .tenants import TenantError
 
 CONTROL_HEADER = "X-Mirage-Control"
 MAX_BODY_BYTES = 65536
@@ -144,7 +145,7 @@ def make_handler(daemon: MirageDaemon):
             try:
                 code, resp = self._route(method, path, query, body)
                 self._send_json(code, resp)
-            except (LeaseError, ModelRegistryError, JobError, GateError, EvolutionError) as exc:
+            except (LeaseError, ModelRegistryError, JobError, GateError, EvolutionError, TenantError) as exc:
                 extra = {"holder": exc.holder} if isinstance(exc, LeaseError) and exc.holder else {}
                 self._send_json(exc.status_code, {"error": str(exc), **extra})
             except PermissionError as exc:
@@ -390,13 +391,63 @@ def make_handler(daemon: MirageDaemon):
                 ok, why = daemon.gates.check_promotable(gid)
                 return 200, {"gate_id": gid, "promotable": ok, "reason": why}
 
+            # --- Tenants & API Token Isolation ---
+            if method == "GET" and path == "/api/tenants":
+                mode = (query.get("learning_mode") or [None])[0]
+                return 200, {"tenants": daemon.tenants.list_tenants(learning_mode=mode)}
+
+            if method == "POST" and path == "/api/tenants":
+                t = daemon.tenants.register_tenant(
+                    tenant_id=body.get("tenant_id", ""),
+                    label=body.get("label", ""),
+                    raw_token=body.get("raw_token"),
+                    token_sha256=body.get("token_sha256"),
+                    learning_mode=body.get("learning_mode", "isolated"),
+                    policy_overrides=body.get("policy_overrides"),
+                    actor=body.get("actor", "operator"),
+                )
+                return 201, {"tenant": t}
+
+            if method == "POST" and path == "/api/tenants/resolve":
+                route = daemon.tenants.resolve_adapter_route(
+                    model_family=body.get("model_family", "deepseek_v41"),
+                    raw_token=body.get("bearer_token") or body.get("raw_token"),
+                    tenant_id=body.get("tenant_id"),
+                    concurrent_tenant_ids=body.get("concurrent_tenant_ids"),
+                    multi_lora_enabled=bool(daemon.evolution.get_policy().get("multi_lora_enabled", False)),
+                )
+                return 200, {"route": route}
+
+            if method == "GET" and path.startswith("/api/tenants/") and path.count("/") == 3:
+                tid = path.split("/")[3]
+                t = daemon.tenants.get(tid)
+                if t is None:
+                    raise KeyError(f"tenant not found: {tid}")
+                return 200, {"tenant": t}
+
+            if method == "PUT" and path.startswith("/api/tenants/") and path.count("/") == 3:
+                tid = path.split("/")[3]
+                t = daemon.tenants.update_tenant(
+                    tid,
+                    label=body.get("label"),
+                    learning_mode=body.get("learning_mode"),
+                    policy_overrides=body.get("policy_overrides"),
+                    status=body.get("status"),
+                    raw_token=body.get("raw_token"),
+                    actor=body.get("actor", "operator"),
+                )
+                return 200, {"tenant": t}
+
             # --- Self-Evolving Drafter OS ---
             if method == "GET" and path == "/api/evolution":
                 family = (query.get("model_family") or ["deepseek_v41"])[0]
+                tid = (query.get("tenant_id") or ["shared"])[0]
                 return 200, {
-                    "policy": daemon.evolution.get_policy(),
-                    "telemetry": daemon.evolution.telemetry_summary(family),
-                    "runs": daemon.evolution.list_runs(limit=30),
+                    "tenant_id": tid,
+                    "policy": daemon.evolution.get_policy(tenant_id=tid),
+                    "telemetry": daemon.evolution.telemetry_summary(family, tenant_id=tid),
+                    "tenants": daemon.tenants.list_tenants(),
+                    "runs": daemon.evolution.list_runs(tenant_id=None if (query.get("all_tenants") or ["1"])[0] == "1" else tid, limit=30),
                     "watchdogs": daemon.evolution.list_watchdogs(limit=20),
                 }
 
@@ -416,20 +467,55 @@ def make_handler(daemon: MirageDaemon):
                     accepted_tokens=int(body.get("accepted_tokens", 0)),
                     rejected_positions=int(body.get("rejected_positions", 0)),
                     decode_tok_s=float(body.get("decode_tok_s", 0.0)),
+                    tenant_id=body.get("tenant_id", "shared"),
+                    bearer_token=body.get("bearer_token"),
                     metadata=body.get("metadata"),
                 )
                 return 201, {"sample": sample}
 
-            if method == "POST" and path == "/api/evolution/trigger":
+            if method == "POST" and path == "/api/evolution/tap":
+                tapped = daemon.traces.tap_request(
+                    session_id=body.get("session_id", ""),
+                    model_family=body.get("model_family", "deepseek_v41"),
+                    domain_tag=body.get("domain_tag", "general"),
+                    prompt_tokens=int(body.get("prompt_tokens", 0)),
+                    generated_tokens=int(body.get("generated_tokens", 0)),
+                    verify_steps=int(body.get("verify_steps", 0)),
+                    accepted_tokens=int(body.get("accepted_tokens", 0)),
+                    rejected_positions=int(body.get("rejected_positions", 0)),
+                    decode_tok_s=float(body.get("decode_tok_s", 0.0)),
+                    tenant_id=body.get("tenant_id", "shared"),
+                    bearer_token=body.get("bearer_token"),
+                    error_rate=float(body.get("error_rate", 0.0)),
+                    trace_payload=body.get("trace"),
+                )
+                return 201, {"tapped": tapped}
+
+            if method == "POST" and path == "/api/evolution/tick":
+                res = daemon.evolution_tick(
+                    idle_minutes_override=body.get("idle_minutes"),
+                    max_board_c_override=body.get("max_board_c"),
+                )
+                return 200, res
+
+            if method == "POST" and path in ("/api/evolution/trigger", "/api/evolution/cycle"):
                 family = body.get("model_family", "deepseek_v41")
                 recipe_id = body.get("recipe_id", "deepseek-v41-1017")
+                tid = body.get("tenant_id", "shared")
                 rcp = daemon.models.get_recipe(recipe_id)
                 if rcp is None:
                     raise KeyError(f"recipe not found: {recipe_id}")
                 baseline_drafter = body.get("baseline_drafter_id") or rcp.get("drafter_artifact_id") or "unknown"
+                if tid != "shared":
+                    t_rec = daemon.tenants.get(tid)
+                    if t_rec is None:
+                        raise KeyError(f"tenant not found: {tid}")
+                    if t_rec["active_adapters"].get(family):
+                        baseline_drafter = t_rec["active_adapters"][family]
                 if not body.get("force"):
                     decision = daemon.evolution.evaluate_trigger(
                         model_family=family,
+                        tenant_id=tid,
                         idle_minutes=float(body.get("idle_minutes", daemon.health.idle_minutes())),
                         in_flight=int(body.get("in_flight", daemon.health.latest.get("active") or 0)),
                         max_board_c=float(body.get("max_board_c", 65.0)),
@@ -442,23 +528,33 @@ def make_handler(daemon: MirageDaemon):
                     train_tokens = (decision.get("summary") or {}).get("train_tokens", 0)
                 else:
                     reason = body.get("reason") or "manual operator trigger"
-                    train_tokens = daemon.evolution.telemetry_summary(family)["train_tokens"]
+                    train_tokens = daemon.evolution.telemetry_summary(family, tenant_id=tid)["train_tokens"]
 
                 run = daemon.evolution.create_run(
                     model_family=family,
                     recipe_id=recipe_id,
+                    tenant_id=tid,
                     baseline_drafter_id=baseline_drafter,
                     trigger_reason=reason,
                     train_tokens=train_tokens,
                     actor=body.get("actor", "operator"),
                 )
+                is_cycle = path == "/api/evolution/cycle" or bool(body.get("full_cycle", False))
                 job = daemon.jobs.submit(
-                    kind="evo_train",
-                    title=f"Evolution train {family} ({run['run_id']})",
+                    kind="evo_cycle" if is_cycle else "evo_train",
+                    title=f"Evolution {'cycle' if is_cycle else 'train'} [{tid}] {family} ({run['run_id']})",
                     requires_gpu=True,
+                    priority=KIND_PRIORITY["IDLE_EVOLUTION"],
                     recipe_id=recipe_id,
-                    steps=["select_mix_and_train"],
-                    payload={"run_id": run["run_id"], "model_family": family, "max_samples": int(body.get("max_samples", 1000))},
+                    steps=["extract_signals", "train_resumable", "export_artifact", "paired_replay_gate"] if is_cycle else ["select_mix_and_train"],
+                    payload={
+                        "run_id": run["run_id"],
+                        "tenant_id": tid,
+                        "model_family": family,
+                        "max_samples": int(body.get("max_samples", 1000)),
+                        "total_steps": int(body.get("total_steps", 20)),
+                        "override_eval": body.get("override_eval"),
+                    },
                     actor=body.get("actor", "operator"),
                 )
                 return 202, {"triggered": True, "run": run, "job": job}

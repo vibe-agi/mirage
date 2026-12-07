@@ -344,9 +344,27 @@
     if (!evo) return;
     const p = evo.policy || {};
     const tel = evo.telemetry || {};
+    const tenants = evo.tenants || [];
+    const tenantRows = tenants.map((t) => {
+      const adapters = Object.entries(t.active_adapters || {}).map(([mf, aid]) => `${mf}:${aid}`).join(", ") || "base drafter";
+      return `
+      <tr>
+        <td class="mono"><strong>${esc(t.tenant_id)}</strong></td>
+        <td>${esc(t.label)}</td>
+        <td class="mono muted">${esc(t.token_fingerprint)}…</td>
+        <td><span class="pill ${t.learning_mode === "isolated" ? "accent" : t.learning_mode === "off" ? "" : "ok"}">${esc(t.learning_mode)}</span></td>
+        <td class="mono">${esc(adapters)}</td>
+        <td>
+          ${t.learning_mode === "isolated" ? `<button class="btn primary" data-tenant-cycle="${esc(t.tenant_id)}">Run Cycle</button>` : ""}
+          <button class="btn" data-tenant-mode="${esc(t.tenant_id)}" data-next-mode="${t.learning_mode === "off" ? "isolated" : "off"}">${t.learning_mode === "off" ? "Enable" : "Opt-Out"}</button>
+        </td>
+      </tr>`;
+    }).join("");
+
     const runRows = (evo.runs || []).map((r) => `
       <tr>
         <td class="mono">${esc(r.run_id)}</td>
+        <td><span class="pill ${r.tenant_id === "shared" ? "" : "accent"}">${esc(r.tenant_id)}</span> <span class="muted">${esc(r.adapter_scope)}</span></td>
         <td>${esc(r.recipe_id)}</td>
         <td><span class="pill ${pillClass(r.state)}">${esc(r.state)}</span></td>
         <td>${esc(r.trigger_reason)}</td>
@@ -357,9 +375,10 @@
     const wdRows = (evo.watchdogs || []).map((w) => `
       <tr>
         <td class="mono">${esc(w.watchdog_id)}</td>
+        <td><span class="pill ${w.tenant_id === "shared" ? "" : "accent"}">${esc(w.tenant_id)}</span></td>
         <td>${esc(w.recipe_id)}</td>
         <td><span class="pill ${pillClass(w.state)}">${esc(w.state)}</span></td>
-        <td class="mono">${esc(w.active_drafter_id)} -> ${esc(w.rollback_drafter_id)}</td>
+        <td class="mono">${esc(w.active_drafter_id)} -> ${esc(w.rollback_drafter_id || "base")}</td>
         <td>base tau ${fmtNum(w.baseline_tau, 2)} · ${w.samples.length} samples</td>
         <td>${w.state === "soaking" ? `<button class="btn danger" data-wd-rollback="${esc(w.watchdog_id)}">Rollback</button>` : esc(w.reason || "—")}</td>
       </tr>`).join("");
@@ -367,8 +386,34 @@
     $("#view-evolution").innerHTML = `
       <div class="card">
         <div class="card-head">
+          <h2>Multi-Tenant API Token Isolation (${tenants.length} tenants)</h2>
+          <span class="pill accent">Shared Frozen Base + Private LoRA Bank (8-25 MB/tenant)</span>
+        </div>
+        <form id="form-tenant-add" class="form-grid" style="margin-bottom:12px">
+          <div class="field"><label>Tenant ID</label><input name="tenant_id" placeholder="zhangsan" required></div>
+          <div class="field"><label>Display Name</label><input name="label" placeholder="Zhang San" required></div>
+          <div class="field"><label>API Bearer Token (hashed SHA256)</label><input type="password" name="raw_token" placeholder="sk-..." required></div>
+          <div class="field"><label>Learning Mode</label>
+            <select name="learning_mode">
+              <option value="isolated" selected>isolated (private LoRA)</option>
+              <option value="off">off (no capture)</option>
+              <option value="shared">shared (global pool)</option>
+            </select>
+          </div>
+          <div class="field" style="align-self:end"><button class="btn primary" type="submit">Register Tenant</button></div>
+        </form>
+        <table>
+          <thead><tr><th>Tenant</th><th>Label</th><th>Token SHA</th><th>Mode</th><th>Active LoRA Adapters</th><th>Actions</th></tr></thead>
+          <tbody>${tenantRows || '<tr><td colspan="6" class="muted">No tenants registered yet (all unmapped traffic uses shared base)</td></tr>'}</tbody>
+        </table>
+      </div>
+      <div class="card">
+        <div class="card-head">
           <h2>Self-Evolving Drafter Policy &amp; Leakage-Free Telemetry</h2>
-          <button class="btn primary" id="btn-evo-trigger">Trigger Manual Cycle</button>
+          <div class="chip-row">
+            <button class="btn" id="btn-evo-tick">Run Scheduler Tick</button>
+            <button class="btn primary" id="btn-evo-trigger">Trigger Full Cycle (shared)</button>
+          </div>
         </div>
         <div class="kpi-row" style="margin-bottom:12px">
           <div class="kpi"><div class="label">Train Pool (85%)</div><div class="val">${esc(tel.train_tokens || 0)} tok</div></div>
@@ -384,7 +429,7 @@
             <select name="require_manual_approval"><option value="true" ${p.require_manual_approval ? "selected" : ""}>Yes (Semi-Auto)</option><option value="false" ${!p.require_manual_approval ? "selected" : ""}>No (Full Canary)</option></select>
           </div>
           <div class="field"><label>Min Idle Minutes</label><input type="number" step="1" name="min_idle_minutes" value="${esc(p.min_idle_minutes)}"></div>
-          <div class="field"><label>Min New Train Tokens</label><input type="number" step="10000" name="min_new_train_tokens" value="${esc(p.min_new_train_tokens)}"></div>
+          <div class="field"><label>Tenant LoRA Min Tokens</label><input type="number" step="10000" name="tenant_lora_min_train_tokens" value="${esc(p.tenant_lora_min_train_tokens || 60000)}"></div>
           <div class="field"><label>Min Net Gain (%)</label><input type="number" step="0.5" name="min_net_gain_pct" value="${esc(p.min_net_gain_pct)}"></div>
           <div class="field"><label>Max General Drop (%)</label><input type="number" step="0.2" name="max_general_drop_pct" value="${esc(p.max_general_drop_pct)}"></div>
           <div class="field" style="align-self:end"><button class="btn primary" type="submit">Save Policy</button></div>
@@ -393,15 +438,15 @@
       <div class="card">
         <div class="card-head"><h2>Evolution Runs</h2></div>
         <table>
-          <thead><tr><th>Run ID</th><th>Recipe</th><th>State</th><th>Trigger</th><th>Data</th><th>Action</th></tr></thead>
-          <tbody>${runRows || '<tr><td colspan="6" class="muted">No evolution runs yet</td></tr>'}</tbody>
+          <thead><tr><th>Run ID</th><th>Tenant / Scope</th><th>Recipe</th><th>State</th><th>Trigger</th><th>Data</th><th>Action</th></tr></thead>
+          <tbody>${runRows || '<tr><td colspan="7" class="muted">No evolution runs yet</td></tr>'}</tbody>
         </table>
       </div>
       <div class="card">
         <div class="card-head"><h2>24h Canary Watchdogs</h2></div>
         <table>
-          <thead><tr><th>Watchdog</th><th>Recipe</th><th>State</th><th>Active -> Rollback</th><th>Soak Stats</th><th>Action</th></tr></thead>
-          <tbody>${wdRows || '<tr><td colspan="6" class="muted">No watchdogs recorded</td></tr>'}</tbody>
+          <thead><tr><th>Watchdog</th><th>Tenant</th><th>Recipe</th><th>State</th><th>Active -> Rollback</th><th>Soak Stats</th><th>Action</th></tr></thead>
+          <tbody>${wdRows || '<tr><td colspan="7" class="muted">No watchdogs recorded</td></tr>'}</tbody>
         </table>
       </div>`;
     bindEvolutionActions();
@@ -555,6 +600,42 @@
   }
 
   function bindEvolutionActions() {
+    const tform = $("#form-tenant-add");
+    if (tform) {
+      tform.onsubmit = async (ev) => {
+        ev.preventDefault();
+        const fd = new FormData(tform);
+        try {
+          await apiWrite("POST", "/api/tenants", {
+            tenant_id: fd.get("tenant_id"),
+            label: fd.get("label"),
+            raw_token: fd.get("raw_token"),
+            learning_mode: fd.get("learning_mode"),
+          });
+          toast(`Registered tenant ${fd.get("tenant_id")}`);
+          await refreshAll();
+        } catch (e) { toast(e.message); }
+      };
+    }
+    document.querySelectorAll("[data-tenant-cycle]").forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          const tid = btn.dataset.tenantCycle;
+          const r = await apiWrite("POST", "/api/evolution/cycle", { force: true, tenant_id: tid, model_family: "deepseek_v41", recipe_id: "deepseek-v41-1017" });
+          toast(`Started isolated cycle ${r.run.run_id} for ${tid}`);
+          await refreshAll();
+        } catch (e) { toast(e.message); }
+      };
+    });
+    document.querySelectorAll("[data-tenant-mode]").forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          await apiWrite("PUT", `/api/tenants/${encodeURIComponent(btn.dataset.tenantMode)}`, { learning_mode: btn.dataset.nextMode });
+          toast(`Tenant ${btn.dataset.tenantMode} -> ${btn.dataset.nextMode}`);
+          await refreshAll();
+        } catch (e) { toast(e.message); }
+      };
+    });
     const form = $("#form-evo-policy");
     if (form) {
       form.onsubmit = async (ev) => {
@@ -565,7 +646,7 @@
             enabled: fd.get("enabled") === "true",
             require_manual_approval: fd.get("require_manual_approval") === "true",
             min_idle_minutes: Number(fd.get("min_idle_minutes")),
-            min_new_train_tokens: Number(fd.get("min_new_train_tokens")),
+            tenant_lora_min_train_tokens: Number(fd.get("tenant_lora_min_train_tokens")),
             min_net_gain_pct: Number(fd.get("min_net_gain_pct")),
             max_general_drop_pct: Number(fd.get("max_general_drop_pct")),
           });
@@ -574,12 +655,22 @@
         } catch (e) { toast(e.message); }
       };
     }
+    const tickBtn = $("#btn-evo-tick");
+    if (tickBtn) {
+      tickBtn.onclick = async () => {
+        try {
+          const r = await apiWrite("POST", "/api/evolution/tick", {});
+          toast(`Scheduler tick: ${r.actions.length} action(s)`);
+          await refreshAll();
+        } catch (e) { toast(e.message); }
+      };
+    }
     const trig = $("#btn-evo-trigger");
     if (trig) {
       trig.onclick = async () => {
         try {
-          const r = await apiWrite("POST", "/api/evolution/trigger", { force: true, model_family: "deepseek_v41", recipe_id: "deepseek-v41-1017" });
-          toast(`Triggered evolution run ${r.run.run_id}`);
+          const r = await apiWrite("POST", "/api/evolution/cycle", { force: true, model_family: "deepseek_v41", recipe_id: "deepseek-v41-1017" });
+          toast(`Started full evolution cycle ${r.run.run_id}`);
           await refreshAll();
         } catch (e) { toast(e.message); }
       };
@@ -676,7 +767,7 @@
     es.onopen = () => { dot.className = "dot ok"; };
     es.onerror = () => { dot.className = "dot err"; };
     const onChange = () => refreshAll();
-    ["lease.acquired", "lease.released", "lease.changed", "lease.preempting", "job.queued", "job.started", "job.finished", "gate.recorded", "gate.approved", "recipe.updated", "cluster.active_changed", "evolution.promoted", "evolution.rolled_back"].forEach((t) => es.addEventListener(t, onChange));
+    ["lease.acquired", "lease.released", "lease.changed", "lease.preempting", "job.queued", "job.started", "job.finished", "gate.recorded", "gate.approved", "recipe.updated", "cluster.active_changed", "tenant.updated", "tenant.adapter_changed", "evolution.promoted", "evolution.rolled_back"].forEach((t) => es.addEventListener(t, onChange));
   }
 
   document.querySelectorAll("#nav-tabs .tab").forEach((btn) => {

@@ -19,6 +19,7 @@ VALID_ARTIFACT_KINDS = frozenset({
     "base_weights",
     "overlay",
     "drafter",
+    "drafter_adapter",
     "rank_package",
     "engine_release",
     "front_release",
@@ -93,6 +94,7 @@ class ModelRegistry:
         revision: str,
         sha256: str,
         size_bytes: int,
+        owner_tenant_id: str | None = None,
         hosts: list[str] | None = None,
         acceptance_status: str = "unverified",
         provenance: dict[str, Any] | None = None,
@@ -141,11 +143,11 @@ class ModelRegistry:
                 conn.execute(
                     """INSERT INTO artifacts(
                            artifact_id, kind, name, source_uri, revision, sha256, size_bytes,
-                           hosts_json, acceptance_status, verified_at, provenance_json, created_ts, updated_ts
-                       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                           owner_tenant_id, hosts_json, acceptance_status, verified_at, provenance_json, created_ts, updated_ts
+                       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         aid, kind, name, source_uri, revision, sha256, int(size_bytes),
-                        json.dumps(host_list), acceptance_status, verified_at,
+                        owner_tenant_id, json.dumps(host_list), acceptance_status, verified_at,
                         json.dumps(prov, sort_keys=True), now, now,
                     ),
                 )
@@ -153,11 +155,11 @@ class ModelRegistry:
                 conn.execute(
                     """UPDATE artifacts SET
                            kind=?, name=?, source_uri=?, revision=?, sha256=?, size_bytes=?,
-                           hosts_json=?, acceptance_status=?, verified_at=?, provenance_json=?, updated_ts=?
+                           owner_tenant_id=?, hosts_json=?, acceptance_status=?, verified_at=?, provenance_json=?, updated_ts=?
                        WHERE artifact_id=?""",
                     (
                         kind, name, source_uri, revision, sha256, int(size_bytes),
-                        json.dumps(host_list), acceptance_status, verified_at,
+                        owner_tenant_id, json.dumps(host_list), acceptance_status, verified_at,
                         json.dumps(prov, sort_keys=True), now, aid,
                     ),
                 )
@@ -251,11 +253,17 @@ class ModelRegistry:
         row = self.store.query_one("SELECT * FROM artifacts WHERE artifact_id = ?", (artifact_id,))
         return _decode_artifact(row) if row is not None else None
 
-    def list_artifacts(self, *, kind: str | None = None) -> list[dict[str, Any]]:
+    def list_artifacts(self, *, kind: str | None = None, owner_tenant_id: str | None = None) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
         if kind:
-            rows = self.store.query_all("SELECT * FROM artifacts WHERE kind = ? ORDER BY updated_ts DESC", (kind,))
-        else:
-            rows = self.store.query_all("SELECT * FROM artifacts ORDER BY updated_ts DESC")
+            clauses.append("kind = ?")
+            params.append(kind)
+        if owner_tenant_id is not None:
+            clauses.append("owner_tenant_id = ?")
+            params.append(owner_tenant_id)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        rows = self.store.query_all(f"SELECT * FROM artifacts{where} ORDER BY updated_ts DESC", tuple(params))
         return [_decode_artifact(r) for r in rows]
 
     # --- Composable Serving Recipes ---
@@ -434,6 +442,7 @@ class ModelRegistry:
             kv_gib = float(prof["kv_gib_override"])
 
         drafter_gib = float(prof.get("drafter_gib", 2.5 if recipe.get("drafter_artifact_id") else 0.0))
+        adapter_bank_gib = float(prof.get("adapter_bank_gib", 0.5 if recipe.get("drafter_artifact_id") else 0.0))
         workspace_gib = float(prof.get("workspace_gib", 5.5))
         rank0_extra_gib = float(prof.get("rank0_extra_gib", 4.0))
         os_baseline_gib = float(prof.get("os_baseline_gib", 8.0))
@@ -443,7 +452,7 @@ class ModelRegistry:
         total_cluster = 0.0
         for r in range(world):
             extra = rank0_extra_gib if r == 0 else 0.0
-            used = weights_per_rank + kv_gib + drafter_gib + workspace_gib + os_baseline_gib + extra
+            used = weights_per_rank + kv_gib + drafter_gib + adapter_bank_gib + workspace_gib + os_baseline_gib + extra
             headroom = ram_list[r] - used
             min_headroom = min(min_headroom, headroom)
             total_cluster += used
@@ -453,6 +462,7 @@ class ModelRegistry:
                 "weights_gib": round(weights_per_rank, 2),
                 "kv_gib": round(kv_gib, 2),
                 "drafter_gib": round(drafter_gib, 2),
+                "adapter_bank_gib": round(adapter_bank_gib, 2),
                 "workspace_gib": round(workspace_gib, 2),
                 "rank0_extra_gib": round(extra, 2),
                 "os_baseline_gib": round(os_baseline_gib, 2),

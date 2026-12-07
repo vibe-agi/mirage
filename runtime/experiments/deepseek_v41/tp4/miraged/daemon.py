@@ -9,6 +9,7 @@ import threading
 import time
 from typing import Any, Callable
 
+from .evo_pipeline import IdleEvolutionScheduler, PairedReplayEvaluator, TraceVault, get_adapter
 from .evolution import EvolutionEngine
 from .gates import GateEngine
 from .jobs import EventBus, JobContext, JobEngine
@@ -17,6 +18,7 @@ from .models import ModelRegistry
 from .runtime import ClusterRuntime, HttpFn, RemoteFn, RuntimeSwitchError
 from .store import MirageStore
 from .telemetry import HealthPoller, HostDeriver, HostProbeStream, evaluate_alerts, http_get
+from .tenants import TenantManager
 
 
 class MirageDaemon:
@@ -66,10 +68,29 @@ class MirageDaemon:
             on_governor_giveback=self._on_governor_giveback,
             on_event=self.events.publish,
         )
+        self.data_dir = os.path.dirname(os.path.abspath(log_dir))
         self.models = ModelRegistry(self.store, clock=clock, on_event=self.events.publish)
+        self.tenants = TenantManager(self.store, clock=clock, on_event=self.events.publish)
         self.gates = GateEngine(self.store, clock=clock, on_event=self.events.publish)
-        self.evolution = EvolutionEngine(self.store, self.models, self.gates, clock=clock, on_event=self.events.publish)
+        self.evolution = EvolutionEngine(
+            self.store,
+            self.models,
+            self.gates,
+            self.tenants,
+            clock=clock,
+            on_event=self.events.publish,
+            on_recipe_rollback=self._on_watchdog_recipe_rollback,
+        )
         self.jobs = JobEngine(self.store, self.leases, log_dir=log_dir, events=self.events, clock=clock)
+        self.traces = TraceVault(os.path.join(self.data_dir, "traces"), self.evolution)
+        self.evaluator = PairedReplayEvaluator(os.path.join(self.data_dir, "evidence"), self.evolution)
+        self.evo_scheduler = IdleEvolutionScheduler(
+            evolution=self.evolution,
+            tenants=self.tenants,
+            leases=self.leases,
+            jobs=self.jobs,
+            models=self.models,
+        )
 
         self.models.seed_defaults(cluster)
 
@@ -114,6 +135,9 @@ class MirageDaemon:
         rt = threading.Thread(target=self._rollup_loop, name="miraged-rollup", daemon=True)
         rt.start()
         self._threads.append(rt)
+        et = threading.Thread(target=self._evo_loop, name="miraged-evo-sched", daemon=True)
+        et.start()
+        self._threads.append(et)
 
     def close(self) -> None:
         self._stop.set()
@@ -147,6 +171,48 @@ class MirageDaemon:
             except Exception:
                 pass
             self._stop.wait(timeout=60.0)
+
+    def _evo_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self.evolution_tick()
+            except Exception:
+                pass
+            self._stop.wait(timeout=max(5.0, self.interval_s))
+
+    def evolution_tick(self, *, idle_minutes_override: float | None = None, max_board_c_override: float | None = None) -> dict[str, Any]:
+        """Run one autonomous self-evolution scheduling, preemption & live-watchdog feeding tick."""
+        now = self._clock()
+        hosts = [self.derivers[h["host"]].snapshot(now) for h in self.cluster["hosts"]]
+        board_temps = [
+            float((h.get("governor") or {}).get("board_c") or (h.get("temps") or {}).get("board_max_c") or 55.0)
+            for h in hosts
+        ]
+        max_board = max(board_temps) if board_temps else 55.0
+        if max_board_c_override is not None:
+            max_board = float(max_board_c_override)
+        head = self.derivers.get(self.cluster["frontend_host"])
+        intake_conns = int(((head.intake if head else None) or {}).get("connections") or 0)
+        in_flight = int(self.health.latest.get("active") or 0) + int(self.health.latest.get("queued") or 0)
+        idle_m = self.health.idle_minutes(now) if idle_minutes_override is None else float(idle_minutes_override)
+        return self.evo_scheduler.tick(
+            active_recipe=self.detect_active_recipe(),
+            idle_minutes=idle_m,
+            in_flight=in_flight,
+            intake_connections=intake_conns,
+            max_board_c=max_board,
+            live_spec_tau=self.health.latest.get("spec_tau"),
+            live_decode_tok_s=self.health.latest.get("last_decode_tok_s"),
+        )
+
+    def _on_watchdog_recipe_rollback(self, watchdog: dict[str, Any]) -> None:
+        """When a shared recipe-level drafter watchdog rolls back, automatically reactivate the recipe."""
+        if not self.control_enabled:
+            return
+        try:
+            self.activate_recipe(watchdog["recipe_id"], force=True, actor="watchdog")
+        except Exception:
+            pass
 
     def recipe_live_status(self) -> dict[str, dict[str, Any]]:
         """Compute live container & unit counts per Recipe from latest host probes."""
@@ -218,6 +284,7 @@ class MirageDaemon:
         self.jobs.register_handler("recipe_switch", self._job_recipe_switch)
         self.jobs.register_handler("gate_window", self._job_gate_window)
         self.jobs.register_handler("evo_train", self._job_evo_train)
+        self.jobs.register_handler("evo_cycle", self._job_evo_cycle)
         self.jobs.register_handler("custom_ops", self._job_custom_ops)
 
     def activate_recipe(
@@ -405,15 +472,109 @@ class MirageDaemon:
         p = job["payload"]
         run_id = p["run_id"]
         family = p["model_family"]
-        ctx.update_step(0, "running", {"run_id": run_id})
-        mix = self.evolution.select_training_mix(family, max_samples=int(p.get("max_samples", 1000)))
-        ctx.log(f"Selected {len(mix['selected_ids'])} leakage-free samples ({mix['total_tokens']} tokens)")
+        tenant_id = p.get("tenant_id", "shared")
+        ctx.update_step(0, "running", {"run_id": run_id, "tenant_id": tenant_id})
+        mix = self.evolution.select_training_mix(family, tenant_id=tenant_id, max_samples=int(p.get("max_samples", 1000)))
+        ctx.log(f"Selected {len(mix['selected_ids'])} leakage-free samples for tenant={tenant_id} ({mix['total_tokens']} tokens)")
         if ctx.should_stop:
             ctx.update_step(0, "cancelled", {"preempted": ctx.preempted})
             return {"preempted": ctx.preempted}
         ctx.update_step(0, "succeeded", {"samples": len(mix["selected_ids"]), "tokens": mix["total_tokens"]})
         ctx.set_progress(100.0, "trained")
         return {"run_id": run_id, "training_mix": mix}
+
+    def _job_evo_cycle(self, job: dict[str, Any], ctx: JobContext) -> dict[str, Any]:
+        """Full 4-stage tenant-isolated resumable evolution pipeline: extract -> train -> export -> paired gate."""
+        p = job["payload"]
+        run_id = p["run_id"]
+        run = self.evolution.get_run(run_id)
+        if run is None:
+            raise ValueError(f"evolution run not found: {run_id}")
+        family = run["model_family"]
+        tenant_id = run["tenant_id"]
+        adapter = get_adapter(family)
+        work_dir = os.path.join(self.data_dir, "evo_work", run_id)
+
+        # Stage 0: Extract Draft-OPD signals strictly from tenant's train_pool
+        ctx.update_step(0, "running", {"tenant_id": tenant_id, "adapter": adapter.name})
+        self.evolution.update_run_state(run_id, state="extracting", job_id=job["job_id"])
+        mix = self.evolution.select_training_mix(family, tenant_id=tenant_id, max_samples=int(p.get("max_samples", 1000)))
+        traces = self.traces.read_split(tenant_id, family, "train_pool", limit=int(p.get("max_samples", 1000)))
+        signals = adapter.extract_signals(work_dir=work_dir, run=run, train_mix=mix, traces=traces, ctx=ctx)
+        ctx.update_step(0, "succeeded", {"examples": signals["manifest"]["examples_count"], "tokens": mix["total_tokens"]})
+        ctx.set_progress(25.0, "extracted")
+
+        # Stage 1: Resumable training (flushes checkpoint cleanly if preempted by USER_SERVING / OPERATOR_SWITCH)
+        resume_step = int((run.get("resume_state") or {}).get("resume_step", 0))
+        total_steps = int(p.get("total_steps", 20))
+        ctx.update_step(1, "running", {"resume_step": resume_step, "total_steps": total_steps})
+        self.evolution.update_run_state(run_id, state="training", train_tokens=mix["total_tokens"])
+        train_res = adapter.train_resumable(
+            work_dir=work_dir,
+            run=run,
+            signals=signals,
+            total_steps=total_steps,
+            resume_step=resume_step,
+            ctx=ctx,
+            live_cmd=p.get("live_cmd"),
+            step_sleep_s=float(p.get("step_sleep_s", 0.0)),
+        )
+        if not train_res["completed"]:
+            self.evolution.update_run_state(
+                run_id,
+                state="preempted" if train_res.get("preempted") else "failed",
+                resume_state={"resume_step": train_res.get("resume_step", resume_step), "ckpt_path": train_res.get("ckpt_path")},
+            )
+            ctx.update_step(1, "cancelled", train_res)
+            return {"run_id": run_id, "preempted": bool(train_res.get("preempted")), "resume_step": train_res.get("resume_step")}
+        ctx.update_step(1, "succeeded", {"final_step": train_res["final_step"], "final_loss": train_res.get("final_loss")})
+        ctx.set_progress(75.0, "exported")
+
+        # Stage 2: Quantized export + real streaming SHA256 artifact registration
+        ctx.update_step(2, "running", {"adapter_scope": run["adapter_scope"]})
+        cand = adapter.export_artifact(
+            work_dir=work_dir,
+            run=run,
+            ckpt_path=train_res["ckpt_path"],
+            models=self.models,
+            hosts=self.cluster["host_names"],
+            actor=job["created_by"],
+        )
+        ctx.update_step(2, "succeeded", {"artifact_id": cand["artifact_id"], "sha256": cand["sha256"][:16]})
+        ctx.set_progress(88.0, "gating")
+
+        # Stage 3: Fail-closed Paired Replay double-exam on tenant's locked recent_heldout + general guardrail
+        ctx.update_step(3, "running", {"candidate_id": cand["artifact_id"]})
+        self.evolution.update_run_state(run_id, state="gating")
+        heldout = self.evolution.list_heldout_anchors(family, tenant_id=tenant_id, limit=128)
+        base_art = self.models.get_artifact(run["baseline_drafter_id"])
+        baseline_sha = base_art["sha256"] if base_art else run["baseline_drafter_id"]
+        gated_run = self.evaluator.evaluate(
+            run=run,
+            candidate_artifact=cand,
+            baseline_sha=baseline_sha,
+            adapter=adapter,
+            heldout_anchors=heldout,
+            override_eval=p.get("override_eval"),
+            actor=job["created_by"],
+        )
+        ctx.update_step(3, "succeeded" if gated_run["state"] == "awaiting_approval" else "failed", {"state": gated_run["state"]})
+
+        # Optional auto-canary promotion if policy explicitly allows auto_policy (require_manual_approval == False)
+        promoted_res = None
+        policy = self.evolution.get_policy(tenant_id=tenant_id)
+        if gated_run["state"] == "awaiting_approval" and not policy["require_manual_approval"]:
+            summary = self.evolution.telemetry_summary(family, tenant_id=tenant_id)
+            promoted_res = self.evolution.promote_run(
+                run_id,
+                baseline_tau=float(summary.get("rolling_tau") or 4.5),
+                baseline_tok_s=float(summary.get("mean_decode_tok_s") or 80.0),
+                auto_policy=True,
+            )
+            ctx.log(f"Auto-canary promoted {cand['artifact_id']} for tenant={tenant_id}; watchdog={promoted_res['watchdog']['watchdog_id']}")
+
+        ctx.set_progress(100.0, gated_run["state"])
+        return {"run": gated_run, "candidate": cand, "promoted": promoted_res}
 
     def _job_custom_ops(self, job: dict[str, Any], ctx: JobContext) -> dict[str, Any]:
         ctx.update_step(0, "running", {})
@@ -448,6 +609,7 @@ class MirageDaemon:
             "priorities": KIND_PRIORITY,
             "active_jobs": [j for j in self.jobs.list_jobs(limit=25) if j["state"] in ("queued", "waiting_lease", "running")],
             "recent_gates": self.gates.list_gates(limit=10),
+            "tenants": self.tenants.list_tenants(),
             "evolution": {
                 "policy": self.evolution.get_policy(),
                 "active_watchdogs": [w for w in self.evolution.list_watchdogs(limit=10) if w["state"] == "soaking"],

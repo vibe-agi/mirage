@@ -71,6 +71,7 @@ class GateEngine:
         evidence_path: str | None = None,
         job_id: str | None = None,
         gate_id: str | None = None,
+        tenant_id: str = "shared",
         actor: str = "gate_runner",
     ) -> dict[str, Any]:
         if gate_suite not in VALID_SUITES:
@@ -86,13 +87,13 @@ class GateEngine:
         with self.store.tx() as conn:
             conn.execute(
                 """INSERT INTO gates(
-                       gate_id, recipe_id, gate_suite, candidate_sha, baseline_sha,
+                       gate_id, recipe_id, tenant_id, gate_suite, candidate_sha, baseline_sha,
                        t_ceil_mhz, clock_valid, twin_verified, verdict,
                        sub_gates_json, metrics_json, evidence_path, job_id,
                        approved_by, approved_ts, created_ts
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?)""",
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?)""",
                 (
-                    gid, recipe_id, gate_suite, candidate_sha, baseline_sha,
+                    gid, recipe_id, tenant_id, gate_suite, candidate_sha, baseline_sha,
                     t_ceil_mhz, 1 if clock_valid else 0, 1 if twin_verified else 0,
                     effective_verdict, json.dumps(sub_gates, sort_keys=True),
                     json.dumps(metrics or {}, sort_keys=True), evidence_path, job_id, now,

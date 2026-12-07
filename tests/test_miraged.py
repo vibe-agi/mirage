@@ -665,3 +665,200 @@ def test_http_full_route_matrix_and_rollups(env):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+# ---- 8. Multi-Tenant API Token Isolation, TraceVault & LoRA Routing ----
+
+def test_multi_tenant_token_isolation_and_lora_routing(env):
+    daemon, _fake, _clock, _cluster = env
+    tok_zs = "sk-zhangsan-secret-token-111"
+    tok_ls = "sk-lisi-secret-token-222"
+    tok_ww = "sk-wangwu-optout-token-333"
+
+    t_zs = daemon.tenants.register_tenant(tenant_id="zhangsan", label="Zhang San", raw_token=tok_zs, learning_mode="isolated")
+    t_ls = daemon.tenants.register_tenant(tenant_id="lisi", label="Li Si", raw_token=tok_ls, learning_mode="isolated")
+    t_ww = daemon.tenants.register_tenant(tenant_id="wangwu", label="Wang Wu", raw_token=tok_ww, learning_mode="off")
+    assert t_zs["token_fingerprint"] != t_ls["token_fingerprint"]
+
+    # Plaintext tokens MUST NEVER appear anywhere in SQLite database bytes
+    raw_db = Path(daemon.store.path).read_bytes()
+    for secret in (tok_zs, tok_ls, tok_ww):
+        assert secret.encode("utf-8") not in raw_db
+
+    # Tap live requests via bearer tokens
+    for i in range(16):
+        r_zs = daemon.traces.tap_request(
+            session_id=f"zs-sess-{i}", model_family="deepseek_v41", domain_tag="rust_cuda",
+            prompt_tokens=800, generated_tokens=8000, verify_steps=1600, accepted_tokens=7000,
+            rejected_positions=400, decode_tok_s=86.0, bearer_token=f"Bearer {tok_zs}",
+        )
+        assert r_zs["dropped"] is False and r_zs["tenant_id"] == "zhangsan"
+        r_ls = daemon.traces.tap_request(
+            session_id=f"ls-sess-{i}", model_family="deepseek_v41", domain_tag="legal_docs",
+            prompt_tokens=600, generated_tokens=7000, verify_steps=1500, accepted_tokens=6200,
+            rejected_positions=300, decode_tok_s=82.0, bearer_token=tok_ls,
+        )
+        assert r_ls["dropped"] is False and r_ls["tenant_id"] == "lisi"
+
+    # Opt-out tenant (learning_mode="off") captures ZERO DB rows and ZERO disk traces
+    r_ww = daemon.traces.tap_request(
+        session_id="ww-sess-1", model_family="deepseek_v41", domain_tag="private",
+        prompt_tokens=500, generated_tokens=5000, verify_steps=1000, accepted_tokens=4000,
+        rejected_positions=200, decode_tok_s=80.0, bearer_token=tok_ww,
+    )
+    assert r_ww["dropped"] is True
+    assert daemon.evolution.telemetry_summary("deepseek_v41", tenant_id="wangwu")["total_samples"] == 0
+    assert not (Path(daemon.traces.base_dir) / "wangwu").exists()
+
+    # Strict physical isolation: zhangsan's Replay Buffer sees ONLY rust_cuda (0 of lisi's legal_docs!)
+    mix_zs = daemon.evolution.select_training_mix("deepseek_v41", tenant_id="zhangsan", max_samples=50)
+    mix_ls = daemon.evolution.select_training_mix("deepseek_v41", tenant_id="lisi", max_samples=50)
+    assert mix_zs["tenant_isolated"] is True and mix_zs["heldout_excluded"] is True
+    assert set(mix_zs["domain_counts"].keys()) == {"rust_cuda"}
+    assert set(mix_ls["domain_counts"].keys()) == {"legal_docs"}
+
+    # Adapter routing: cold start -> base_drafter; after LoRA swap -> tenant_lora + mixed-slot fallback
+    assert daemon.tenants.resolve_adapter_route(model_family="deepseek_v41", raw_token=tok_zs)["mode"] == "base_drafter"
+    daemon.tenants.set_active_adapter("zhangsan", "deepseek_v41", "art-lora-zs-v1")
+    rt_solo = daemon.tenants.resolve_adapter_route(model_family="deepseek_v41", raw_token=tok_zs)
+    assert rt_solo["mode"] == "tenant_lora" and rt_solo["adapter_id"] == "art-lora-zs-v1"
+    # Lisi is unaffected (still base_drafter)
+    assert daemon.tenants.resolve_adapter_route(model_family="deepseek_v41", raw_token=tok_ls)["mode"] == "base_drafter"
+    # Mixed-tenant joint step falls back safely when multi_lora_enabled=False, uses batched_lora when True
+    rt_mix_safe = daemon.tenants.resolve_adapter_route(
+        model_family="deepseek_v41", raw_token=tok_zs, concurrent_tenant_ids=["zhangsan", "lisi"], multi_lora_enabled=False
+    )
+    assert rt_mix_safe["mode"] == "base_fallback" and rt_mix_safe["adapter_id"] is None
+    rt_mix_batched = daemon.tenants.resolve_adapter_route(
+        model_family="deepseek_v41", raw_token=tok_zs, concurrent_tenant_ids=["zhangsan", "lisi"], multi_lora_enabled=True
+    )
+    assert rt_mix_batched["mode"] == "batched_lora" and rt_mix_batched["adapter_id"] == "art-lora-zs-v1"
+
+
+# ---- 9. Full 4-Stage Self-Learning Cycle, Preemption Resume & Isolated Watchdog Rollback ----
+
+def test_full_4stage_evo_cycle_preemption_resume_and_isolated_rollback(env):
+    daemon, _fake, _clock, _cluster = env
+    daemon.jobs.start()
+
+    tok_zs = "sk-zs-evo-cycle"
+    tok_ls = "sk-ls-evo-cycle"
+    daemon.tenants.register_tenant(tenant_id="zhangsan", label="Zhang San", raw_token=tok_zs, learning_mode="isolated")
+    daemon.tenants.register_tenant(tenant_id="lisi", label="Li Si", raw_token=tok_ls, learning_mode="isolated")
+    daemon.tenants.set_active_adapter("lisi", "deepseek_v41", "art-lora-ls-stable")
+
+    # Seed enough tenant-isolated traces (both train_pool and recent_heldout) for zhangsan
+    for i in range(25):
+        daemon.traces.tap_request(
+            session_id=f"cycle-zs-{i}", model_family="deepseek_v41", domain_tag="code" if i % 2 == 0 else "tool",
+            prompt_tokens=500, generated_tokens=6000, verify_steps=1200, accepted_tokens=5400,
+            rejected_positions=250, decode_tok_s=85.0, bearer_token=tok_zs,
+        )
+
+    daemon.evolution.update_policy({
+        "enabled": True,
+        "any_hour_when_idle": True,
+        "min_idle_minutes": 10.0,
+        "tenant_lora_min_train_tokens": 20_000,
+        "require_manual_approval": False,  # full auto-canary for this test
+        "watchdog_min_samples": 3,
+    })
+
+    # 9a. Test user-traffic preemption mid-training -> checkpoint flushed -> resume cleanly on next idle tick!
+    run_p = daemon.evolution.create_run(
+        model_family="deepseek_v41", recipe_id="deepseek-v41-1017", tenant_id="zhangsan",
+        baseline_drafter_id="art-deepseek-dspark-h8", trigger_reason="preempt_resume_test",
+    )
+    j1 = daemon.jobs.submit(
+        kind="evo_cycle", title="Preemptible evo cycle", requires_gpu=True,
+        recipe_id="deepseek-v41-1017",
+        steps=["extract_signals", "train_resumable", "export_artifact", "paired_replay_gate"],
+        payload={"run_id": run_p["run_id"], "tenant_id": "zhangsan", "model_family": "deepseek_v41", "total_steps": 40, "step_sleep_s": 0.02},
+    )
+    # Wait until running then trigger user-traffic preemption!
+    for _ in range(80):
+        if daemon.jobs.get(j1["job_id"])["state"] == "running" and daemon.leases.current():
+            break
+        time.sleep(0.02)
+    assert daemon.evo_scheduler.preempt_for_user_traffic(reason="zhangsan sent prompt") is True
+    for _ in range(100):
+        if daemon.jobs.get(j1["job_id"])["state"] in ("preempted", "succeeded", "failed"):
+            break
+        time.sleep(0.02)
+    assert daemon.jobs.get(j1["job_id"])["state"] == "preempted"
+    preempted_run = daemon.evolution.get_run(run_p["run_id"])
+    assert preempted_run["state"] == "preempted"
+    assert preempted_run["resume_state"]["resume_step"] >= 0
+    assert Path(preempted_run["resume_state"]["ckpt_path"]).exists()
+
+    # Release USER_SERVING lease once user request finishes -> next idle scheduler tick auto-resumes & auto-promotes!
+    cur_l = daemon.leases.current()
+    if cur_l:
+        daemon.leases.release(cur_l["lease_id"], actor="serving-frontend", force=True)
+    tick_res = daemon.evolution_tick(idle_minutes_override=45.0, max_board_c_override=60.0)
+    assert tick_res["actions"] and tick_res["actions"][0]["action"] == "triggered_evo_cycle"
+    j2_id = tick_res["actions"][0]["job_id"]
+    for _ in range(120):
+        j2 = daemon.jobs.get(j2_id)
+        if j2["state"] in ("succeeded", "failed"):
+            break
+        time.sleep(0.03)
+    assert daemon.jobs.get(j2_id)["state"] == "succeeded", daemon.jobs.get(j2_id)
+
+    # Verify auto-canary promoted zhangsan's private LoRA adapter (NOT recipe's global drafter!)
+    final_run = daemon.evolution.get_run(run_p["run_id"])
+    assert final_run["state"] == "promoted"
+    cand_id = final_run["candidate_drafter_id"]
+    cand_art = daemon.models.get_artifact(cand_id)
+    assert cand_art["kind"] == "drafter_adapter" and cand_art["owner_tenant_id"] == "zhangsan"
+    assert daemon.tenants.get("zhangsan")["active_adapters"]["deepseek_v41"] == cand_id
+    assert daemon.models.get_recipe("deepseek-v41-1017")["drafter_artifact_id"] == "art-deepseek-dspark-h8"
+
+    # 9b. Live regression via TraceVault.tap_request auto-rolls back ONLY zhangsan; lisi untouched!
+    for i in range(3):
+        daemon.traces.tap_request(
+            session_id=f"reg-zs-{i}", model_family="deepseek_v41", domain_tag="code",
+            prompt_tokens=200, generated_tokens=400, verify_steps=100, accepted_tokens=360,  # tau=3.6 << 4.5
+            rejected_positions=60, decode_tok_s=62.0, bearer_token=tok_zs,
+        )
+    assert "deepseek_v41" not in daemon.tenants.get("zhangsan")["active_adapters"]
+    assert daemon.models.get_artifact(cand_id)["acceptance_status"] == "invalidated"
+    # Lisi's active LoRA adapter is 100% untouched!
+    assert daemon.tenants.get("lisi")["active_adapters"]["deepseek_v41"] == "art-lora-ls-stable"
+
+
+# ---- 10. Multi-Tenant & Evolution Data-Plane HTTP + CLI Integration ----
+
+def test_tenants_and_evolution_http_cli_end_to_end(env):
+    daemon, _fake, _clock, _cluster = env
+    daemon.jobs.start()
+    srv = make_server(daemon, "127.0.0.1", 0)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        assert run_cli(["--hub", base, "tenants", "add", "zhangsan", "--label", "Zhang San", "--token", "sk-cli-zs", "--mode", "isolated"]) == 0
+        assert run_cli(["--hub", base, "tenants", "list"]) == 0
+        assert run_cli(["--hub", base, "tenants", "route", "--token", "sk-cli-zs", "--family", "deepseek_v41"]) == 0
+
+        # Tap trace over HTTP
+        req_tap = urllib.request.Request(
+            base + "/api/evolution/tap",
+            data=json.dumps({
+                "session_id": "http-tap-1", "model_family": "deepseek_v41", "domain_tag": "code",
+                "prompt_tokens": 300, "generated_tokens": 5000, "verify_steps": 1000, "accepted_tokens": 4600,
+                "rejected_positions": 120, "decode_tok_s": 88.0, "bearer_token": "sk-cli-zs",
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-Mirage-Control": "1"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_tap, timeout=5) as r:
+            assert r.status == 201
+            assert json.loads(r.read().decode("utf-8"))["tapped"]["tenant_id"] == "zhangsan"
+
+        assert run_cli(["--hub", base, "evolve", "cycle", "--tenant", "zhangsan", "--force", "--steps", "8"]) == 0
+        assert run_cli(["--hub", base, "evolve", "tick"]) == 0
+    finally:
+        srv.shutdown()
+        srv.server_close()

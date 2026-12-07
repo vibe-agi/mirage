@@ -123,14 +123,28 @@ CREATE TABLE IF NOT EXISTS leases (
 );
 CREATE INDEX IF NOT EXISTS idx_leases_scope_state ON leases(scope, state);
 
+CREATE TABLE IF NOT EXISTS tenants (
+    tenant_id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    token_sha256 TEXT UNIQUE NOT NULL,
+    learning_mode TEXT NOT NULL,      -- off | isolated | shared
+    active_adapters_json TEXT NOT NULL, -- {model_family: artifact_id}
+    policy_overrides_json TEXT NOT NULL,
+    status TEXT NOT NULL,             -- active | disabled
+    created_ts REAL NOT NULL,
+    updated_ts REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tenants_token ON tenants(token_sha256);
+
 CREATE TABLE IF NOT EXISTS artifacts (
     artifact_id TEXT PRIMARY KEY,
-    kind TEXT NOT NULL,               -- base_weights | overlay | drafter | rank_package | engine_release | front_release
+    kind TEXT NOT NULL,               -- base_weights | overlay | drafter | drafter_adapter | rank_package | engine_release | front_release
     name TEXT NOT NULL,
     source_uri TEXT NOT NULL,
     revision TEXT NOT NULL,
     sha256 TEXT NOT NULL,
     size_bytes INTEGER NOT NULL,
+    owner_tenant_id TEXT,             -- NULL for shared/cluster artifacts; tenant_id for private LoRA adapters
     hosts_json TEXT NOT NULL,
     acceptance_status TEXT NOT NULL,  -- unverified | verified | invalidated
     verified_at REAL,
@@ -139,6 +153,7 @@ CREATE TABLE IF NOT EXISTS artifacts (
     updated_ts REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_artifacts_kind_sha ON artifacts(kind, sha256);
+CREATE INDEX IF NOT EXISTS idx_artifacts_owner ON artifacts(owner_tenant_id);
 
 CREATE TABLE IF NOT EXISTS recipes (
     recipe_id TEXT PRIMARY KEY,
@@ -195,6 +210,7 @@ CREATE TABLE IF NOT EXISTS job_steps (
 CREATE TABLE IF NOT EXISTS gates (
     gate_id TEXT PRIMARY KEY,
     recipe_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL DEFAULT 'shared',
     gate_suite TEXT NOT NULL,
     candidate_sha TEXT NOT NULL,
     baseline_sha TEXT NOT NULL,
@@ -214,6 +230,7 @@ CREATE INDEX IF NOT EXISTS idx_gates_recipe_ts ON gates(recipe_id, created_ts DE
 
 CREATE TABLE IF NOT EXISTS evo_samples (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tenant_id TEXT NOT NULL DEFAULT 'shared',
     session_id TEXT NOT NULL,
     ts REAL NOT NULL,
     model_family TEXT NOT NULL,
@@ -227,10 +244,12 @@ CREATE TABLE IF NOT EXISTS evo_samples (
     decode_tok_s REAL NOT NULL,
     metadata_json TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_evo_samples_family_split ON evo_samples(model_family, split, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_evo_samples_tenant_family_split ON evo_samples(tenant_id, model_family, split, ts DESC);
 
 CREATE TABLE IF NOT EXISTS evo_runs (
     run_id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL DEFAULT 'shared',
+    adapter_scope TEXT NOT NULL DEFAULT 'recipe_drafter', -- recipe_drafter | tenant_adapter
     model_family TEXT NOT NULL,
     recipe_id TEXT NOT NULL,
     baseline_drafter_id TEXT NOT NULL,
@@ -240,6 +259,7 @@ CREATE TABLE IF NOT EXISTS evo_runs (
     train_tokens INTEGER NOT NULL DEFAULT 0,
     heldout_anchors INTEGER NOT NULL DEFAULT 0,
     paired_eval_json TEXT NOT NULL,
+    resume_state_json TEXT NOT NULL DEFAULT '{}',
     gate_id TEXT,
     job_id TEXT,
     approved_by TEXT,
@@ -247,11 +267,13 @@ CREATE TABLE IF NOT EXISTS evo_runs (
     updated_ts REAL NOT NULL,
     finished_ts REAL
 );
-CREATE INDEX IF NOT EXISTS idx_evo_runs_family_ts ON evo_runs(model_family, created_ts DESC);
+CREATE INDEX IF NOT EXISTS idx_evo_runs_tenant_family ON evo_runs(tenant_id, model_family, created_ts DESC);
 
 CREATE TABLE IF NOT EXISTS watchdogs (
     watchdog_id TEXT PRIMARY KEY,
     evo_run_id TEXT,
+    tenant_id TEXT NOT NULL DEFAULT 'shared',
+    adapter_scope TEXT NOT NULL DEFAULT 'recipe_drafter', -- recipe_drafter | tenant_adapter
     model_family TEXT NOT NULL,
     recipe_id TEXT NOT NULL,
     active_drafter_id TEXT NOT NULL,

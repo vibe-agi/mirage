@@ -31,12 +31,14 @@ miraged/
 ├── probe.py             # Zero-install per-Spark stdin probe (GPU, governor, temps, CPU, mem, NVMe, RDMA, docker, units, procs, gpu.lock, intake)
 ├── telemetry.py         # HostDeriver, HostProbeStream, HealthPoller (JSON & Prometheus), AlertEvaluator
 ├── leases.py            # Priority GPU Lease Manager (USER_SERVING > OPERATOR_SWITCH > GATE_WINDOW > PACK_BUILD > IDLE_EVOLUTION), preemption, T_CEIL give-back guard, desired_serving intent
-├── models.py            # Content-addressed Artifact Registry (incremental SHA256 reuse), Composable Recipes, Rule-H 4-Spark static admission
+├── models.py            # Content-addressed Artifact Registry (incremental SHA256 reuse), Composable Recipes, Rule-H 4-Spark static admission (incl. Adapter Bank reserve)
+├── tenants.py           # Multi-tenant API token SHA256 registry, learning_mode (off|isolated|shared), zero-restart per-tenant LoRA adapter routing
 ├── runtime.py           # Atomic 4-Spark Recipe Activator (with rollback) + deterministic FakeCluster simulator
 ├── jobs.py              # Unified SQLite Job Queue (concurrent CPU/net + lease-serialized GPU with active preemption, disk logs, EventBus)
 ├── gates.py             # Fail-closed Gate Verdict Ledger (clock validity, twin equality, sub-gates, approval guard)
-├── evolution.py         # Self-Evolving Drafter OS (leakage-free 85/15 split, Replay Buffer, idle trigger + preemption, double-exam paired replay gate, immutable promotion + 24h canary watchdog & failed-candidate lockout)
-├── daemon.py            # Top-level MirageDaemon coordinator wiring all subsystems
+├── evolution.py         # Tenant-isolated Self-Evolving Drafter OS (85/15 split, Replay Buffer, idle trigger + preemption resume, double-exam gate, 24h watchdog & lockout)
+├── evo_pipeline.py      # 5 real self-learning data-plane modules: TraceVault, IdleEvolutionScheduler, DSpark/DFlash2 Adapters, PairedReplayEvaluator, live Watchdog feeder
+├── daemon.py            # Top-level MirageDaemon coordinator wiring all subsystems + background scheduler loop
 ├── http_api.py          # Unified REST + SSE ThreadingHTTPServer + static SPA server
 ├── cli.py               # Standalone operator CLI (`python3 -m miraged ctl ...`)
 ├── autorestore.py       # Clean boot-time restorer driven by `desired_serving`
