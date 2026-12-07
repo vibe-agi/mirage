@@ -17,6 +17,7 @@ from .store import MirageStore, new_id
 
 VALID_ARTIFACT_KINDS = frozenset({
     "base_weights",
+    "exl3_weights",
     "overlay",
     "drafter",
     "drafter_adapter",
@@ -291,7 +292,7 @@ class ModelRegistry:
             raise ModelRegistryError("label, model_family, and served_model are required")
 
         refs = [
-            (base_artifact_id, {"base_weights", "rank_package"}, "base_artifact_id"),
+            (base_artifact_id, {"base_weights", "exl3_weights", "rank_package"}, "base_artifact_id"),
             (overlay_artifact_id, {"overlay"}, "overlay_artifact_id"),
             (drafter_artifact_id, {"drafter"}, "drafter_artifact_id"),
             (engine_artifact_id, {"engine_release"}, "engine_artifact_id"),

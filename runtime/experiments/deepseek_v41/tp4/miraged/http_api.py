@@ -14,7 +14,9 @@ import urllib.parse
 from typing import Any
 
 from .daemon import MirageDaemon
+from .effort_tiers import EffortTierError
 from .evolution import EvolutionError
+from .exl3 import Exl3Error, estimate_giant_model_fit, inspect_exl3_dir
 from .gates import GateError
 from .jobs import JobError
 from .leases import KIND_PRIORITY, LeaseError
@@ -145,7 +147,7 @@ def make_handler(daemon: MirageDaemon):
             try:
                 code, resp = self._route(method, path, query, body)
                 self._send_json(code, resp)
-            except (LeaseError, ModelRegistryError, JobError, GateError, EvolutionError, TenantError) as exc:
+            except (LeaseError, ModelRegistryError, JobError, GateError, EvolutionError, TenantError, EffortTierError, Exl3Error) as exc:
                 extra = {"holder": exc.holder} if isinstance(exc, LeaseError) and exc.holder else {}
                 self._send_json(exc.status_code, {"error": str(exc), **extra})
             except PermissionError as exc:
@@ -316,6 +318,83 @@ def make_handler(daemon: MirageDaemon):
                     rid,
                     force=bool(body.get("force", False)),
                     override_admission=bool(body.get("override_admission", False)),
+                    actor=body.get("actor", "operator"),
+                )
+                return 202, {"job": job}
+
+            # --- Effort-Bound Precision Tiering & EXL3 Giant-Model Engine ---
+            if method == "GET" and path == "/api/effort/tiers":
+                fam = (query.get("model_family") or [None])[0]
+                return 200, {"tiers": daemon.effort.list_tiers(model_family=fam)}
+
+            if method == "POST" and path == "/api/effort/tiers":
+                tier = daemon.effort.upsert_tier(
+                    model_family=body.get("model_family", ""),
+                    effort_level=body.get("effort_level", ""),
+                    recipe_id=body.get("recipe_id", ""),
+                    precision_mode=body.get("precision_mode", "exl3"),
+                    bpw_target=float(body.get("bpw_target", 4.0)),
+                    thinking_budget=int(body.get("thinking_budget", 75)),
+                    verify_tau=float(body.get("verify_tau", 0.35)),
+                    switch_policy=body.get("switch_policy", "prefer_active_fallback"),
+                    enabled=bool(body.get("enabled", True)),
+                    metadata=body.get("metadata"),
+                    actor=body.get("actor", "operator"),
+                )
+                return 200, {"tier": tier}
+
+            if method == "POST" and path == "/api/effort/resolve":
+                route = daemon.resolve_effort_request(
+                    model_family=body.get("model_family", "glm53_flash"),
+                    effort=body.get("effort"),
+                    co_resident_recipe_ids=body.get("co_resident_recipe_ids"),
+                    raw_token=body.get("bearer_token") or body.get("raw_token"),
+                    tenant_id=body.get("tenant_id"),
+                    allow_switch=bool(body.get("allow_switch", False)),
+                    force_switch=bool(body.get("force_switch", False)),
+                    actor=body.get("actor", "router"),
+                )
+                return 200, {"route": route}
+
+            if method == "POST" and path == "/api/exl3/inspect":
+                src_dir = body.get("checkpoint_dir") or ""
+                if not src_dir:
+                    raise Exl3Error("checkpoint_dir is required")
+                info = inspect_exl3_dir(src_dir)
+                return 200, {"inspection": info}
+
+            if method == "POST" and path == "/api/exl3/estimate":
+                est = estimate_giant_model_fit(
+                    total_params_b=float(body.get("total_params_b", 1100.0)),
+                    active_params_b=float(body.get("active_params_b", 55.0)),
+                    expert_fraction=float(body.get("expert_fraction", 0.94)),
+                    expert_bpw=float(body.get("expert_bpw", 3.08)),
+                    dense_bpw=float(body.get("dense_bpw", 4.0)),
+                    embed_offload_nvme=bool(body.get("embed_offload_nvme", True)),
+                    embed_params_b=float(body.get("embed_params_b", 34.0)),
+                    embed_gib=float(body.get("embed_gib", 17.0)),
+                    world_size=int(body.get("world_size", len(daemon.cluster["host_names"]))),
+                    host_ram_gib=float(body.get("host_ram_gib", 128.0)),
+                    kv_per_rank_gib=float(body.get("kv_per_rank_gib", 6.0)),
+                    drafter_gib=float(body.get("drafter_gib", 0.0)),
+                    adapter_bank_gib=float(body.get("adapter_bank_gib", 0.5)),
+                    workspace_gib=float(body.get("workspace_gib", 4.5)),
+                    os_baseline_gib=float(body.get("os_baseline_gib", 8.0)),
+                    rank0_extra_gib=float(body.get("rank0_extra_gib", 2.5)),
+                    mem_floor_gib=float(body.get("mem_floor_gib", 8.0)),
+                )
+                return 200, {"estimate": est}
+
+            if method == "POST" and path == "/api/exl3/pack":
+                src_dir = body.get("checkpoint_dir") or ""
+                if not src_dir:
+                    raise Exl3Error("checkpoint_dir is required")
+                job = daemon.jobs.submit(
+                    kind="exl3_pack",
+                    title=body.get("title") or f"EXL3 TP4 pack {os.path.basename(src_dir.rstrip('/'))}",
+                    requires_gpu=False,
+                    steps=["inspect_and_pack_tp4"],
+                    payload=body,
                     actor=body.get("actor", "operator"),
                 )
                 return 202, {"job": job}

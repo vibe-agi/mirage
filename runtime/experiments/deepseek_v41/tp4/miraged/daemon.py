@@ -9,8 +9,10 @@ import threading
 import time
 from typing import Any, Callable
 
+from .effort_tiers import EffortTierRouter
 from .evo_pipeline import IdleEvolutionScheduler, PairedReplayEvaluator, TraceVault, get_adapter
 from .evolution import EvolutionEngine
+from .exl3 import inspect_exl3_dir, pack_exl3_tp4_manifest
 from .gates import GateEngine
 from .jobs import EventBus, JobContext, JobEngine
 from .leases import KIND_PRIORITY, LeaseManager
@@ -71,6 +73,7 @@ class MirageDaemon:
         self.data_dir = os.path.dirname(os.path.abspath(log_dir))
         self.models = ModelRegistry(self.store, clock=clock, on_event=self.events.publish)
         self.tenants = TenantManager(self.store, clock=clock, on_event=self.events.publish)
+        self.effort = EffortTierRouter(self.store, self.models, self.tenants, clock=clock, on_event=self.events.publish)
         self.gates = GateEngine(self.store, clock=clock, on_event=self.events.publish)
         self.evolution = EvolutionEngine(
             self.store,
@@ -93,6 +96,7 @@ class MirageDaemon:
         )
 
         self.models.seed_defaults(cluster)
+        self.effort.seed_defaults(cluster)
 
         self.derivers: dict[str, HostDeriver] = {
             h["host"]: HostDeriver(h["host"], h["rank"]) for h in cluster["hosts"]
@@ -281,11 +285,46 @@ class MirageDaemon:
         self.jobs.register_handler("model_verify", self._job_model_verify)
         self.jobs.register_handler("model_pack", self._job_model_pack)
         self.jobs.register_handler("model_distribute", self._job_model_distribute)
+        self.jobs.register_handler("exl3_inspect", self._job_exl3_inspect)
+        self.jobs.register_handler("exl3_pack", self._job_exl3_pack)
         self.jobs.register_handler("recipe_switch", self._job_recipe_switch)
         self.jobs.register_handler("gate_window", self._job_gate_window)
         self.jobs.register_handler("evo_train", self._job_evo_train)
         self.jobs.register_handler("evo_cycle", self._job_evo_cycle)
         self.jobs.register_handler("custom_ops", self._job_custom_ops)
+
+    def resolve_effort_request(
+        self,
+        *,
+        model_family: str,
+        effort: str | None = None,
+        co_resident_recipe_ids: list[str] | None = None,
+        raw_token: str | None = None,
+        tenant_id: str | None = None,
+        allow_switch: bool = False,
+        force_switch: bool = False,
+        actor: str = "router",
+    ) -> dict[str, Any]:
+        """Resolve an incoming request's `(model_family, effort, tenant)` against live cluster state."""
+        active = self.detect_active_recipe()
+        active_id = active["recipe_id"] if active else None
+        route = self.effort.resolve_request(
+            model_family=model_family,
+            effort=effort,
+            active_recipe_id=active_id,
+            co_resident_recipe_ids=co_resident_recipe_ids,
+            raw_token=raw_token,
+            tenant_id=tenant_id,
+            allow_switch=allow_switch,
+        )
+        if route["action"] == "trigger_switch" and self.control_enabled:
+            job = self.activate_recipe(
+                route["target_recipe_id"],
+                force=force_switch,
+                actor=actor,
+            )
+            route["switch_job"] = job
+        return route
 
     def activate_recipe(
         self,
@@ -445,6 +484,82 @@ class MirageDaemon:
         ctx.update_step(0, "succeeded", {"hosts": hosts})
         ctx.set_progress(100.0, "distributed")
         return {"distributed_hosts": hosts}
+
+    def _job_exl3_inspect(self, job: dict[str, Any], ctx: JobContext) -> dict[str, Any]:
+        p = job["payload"]
+        src_dir = p["checkpoint_dir"]
+        ctx.update_step(0, "running", {"checkpoint_dir": src_dir})
+        info = inspect_exl3_dir(src_dir)
+        ctx.log(
+            f"EXL3 inspect {src_dir}: layers={info['exl3_layer_count']} codebook={info['primary_codebook']} "
+            f"avg_bpw={info['avg_exl3_bpw']} alignment_ok={info['alignment_ok']}"
+        )
+        art = None
+        if p.get("register_artifact", True):
+            art = self.models.register_artifact(
+                kind="exl3_weights",
+                name=p.get("name") or f"{info['model_type']} EXL3-{info['avg_exl3_bpw']}bpw ({info['primary_codebook']})",
+                source_uri=f"local://{os.path.abspath(src_dir)}",
+                revision=p.get("revision") or info["structural_sha256"][:12],
+                sha256=info["structural_sha256"],
+                size_bytes=int(info["total_file_bytes"]),
+                hosts=p.get("hosts") or [self.local_host],
+                acceptance_status="verified" if info["alignment_ok"] else "invalidated",
+                provenance={
+                    "format": "exl3",
+                    "codebook": info["primary_codebook"],
+                    "avg_exl3_bpw": info["avg_exl3_bpw"],
+                    "avg_expert_bpw": info["avg_expert_bpw"],
+                    "avg_dense_bpw": info["avg_dense_bpw"],
+                    "exl3_layer_count": info["exl3_layer_count"],
+                    "alignment_ok": info["alignment_ok"],
+                    "job_id": job["job_id"],
+                },
+                actor=job["created_by"],
+            )
+        ctx.update_step(0, "succeeded", {"structural_sha256": info["structural_sha256"][:16], "alignment_ok": info["alignment_ok"]})
+        ctx.set_progress(100.0, "inspected")
+        return {"inspection": info, "artifact": art}
+
+    def _job_exl3_pack(self, job: dict[str, Any], ctx: JobContext) -> dict[str, Any]:
+        p = job["payload"]
+        src_dir = p["checkpoint_dir"]
+        out_dir = p.get("out_dir") or os.path.join(self.data_dir, "exl3_packs", job["job_id"])
+        hosts = p.get("hosts") or self.cluster["host_names"]
+        world_size = int(p.get("world_size") or len(hosts))
+        ctx.update_step(0, "running", {"checkpoint_dir": src_dir, "out_dir": out_dir, "world_size": world_size})
+        manifest = pack_exl3_tp4_manifest(src_dir, out_dir, world_size=world_size, hosts=hosts)
+        ctx.log(
+            f"EXL3 TP{world_size} manifest generated at {manifest['manifest_path']} "
+            f"(codebook={manifest['primary_codebook']}, avg_bpw={manifest['avg_exl3_bpw']})"
+        )
+        weights_art = self.models.register_artifact(
+            kind="exl3_weights",
+            name=p.get("name") or f"{manifest['model_type']} EXL3-{manifest['avg_exl3_bpw']}bpw",
+            source_uri=f"local://{os.path.abspath(src_dir)}",
+            revision=manifest["structural_sha256"][:12],
+            sha256=manifest["structural_sha256"],
+            size_bytes=int(manifest["total_weight_bytes"]),
+            hosts=hosts,
+            acceptance_status="verified",
+            provenance={"format": "exl3", "codebook": manifest["primary_codebook"], "avg_bpw": manifest["avg_exl3_bpw"], "job_id": job["job_id"]},
+            actor=job["created_by"],
+        )
+        pkg_art = self.models.register_artifact(
+            kind="rank_package",
+            name=f"{manifest['model_type']} EXL3 TP{world_size} Rank Manifest",
+            source_uri=f"local://{manifest['manifest_path']}",
+            revision=manifest["manifest_sha256"][:12],
+            sha256=manifest["manifest_sha256"],
+            size_bytes=os.path.getsize(manifest["manifest_path"]),
+            hosts=hosts,
+            acceptance_status="verified",
+            provenance={"format": manifest["format"], "world_size": world_size, "weights_artifact_id": weights_art["artifact_id"], "job_id": job["job_id"]},
+            actor=job["created_by"],
+        )
+        ctx.update_step(0, "succeeded", {"manifest_sha256": manifest["manifest_sha256"][:16], "rank_package_id": pkg_art["artifact_id"]})
+        ctx.set_progress(100.0, "packed")
+        return {"manifest": manifest, "weights_artifact": weights_art, "rank_package_artifact": pkg_art}
 
     def _job_gate_window(self, job: dict[str, Any], ctx: JobContext) -> dict[str, Any]:
         p = job["payload"]
@@ -609,6 +724,7 @@ class MirageDaemon:
             "priorities": KIND_PRIORITY,
             "active_jobs": [j for j in self.jobs.list_jobs(limit=25) if j["state"] in ("queued", "waiting_lease", "running")],
             "recent_gates": self.gates.list_gates(limit=10),
+            "effort_tiers": self.effort.list_tiers(),
             "tenants": self.tenants.list_tenants(),
             "evolution": {
                 "policy": self.evolution.get_policy(),

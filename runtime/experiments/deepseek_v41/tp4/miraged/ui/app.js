@@ -13,6 +13,8 @@
     audit: [],
     selectedJobId: null,
     jobLogText: "",
+    effortSimResult: null,
+    exl3EstResult: null,
     rangeHours: 1,
     charts: {},
   };
@@ -258,8 +260,84 @@
         <td><button class="btn" data-verify-art="${esc(a.artifact_id)}" data-sha="${esc(a.sha256)}">Verify</button></td>
       </tr>`).join("");
 
+    const tierRows = (ov.effort_tiers || []).map((t) => `
+      <tr>
+        <td class="mono">${esc(t.model_family)}</td>
+        <td><span class="pill ${t.effort_level === "max" ? "ok" : t.effort_level === "xhigh" ? "accent" : ""}">${esc(t.effort_level)}</span></td>
+        <td class="mono">${esc(t.recipe_id)}</td>
+        <td><span class="pill ${t.precision_mode === "full" ? "ok" : t.precision_mode === "exl3" ? "accent" : ""}">${esc(t.precision_mode)}</span></td>
+        <td class="mono">${fmtNum(t.bpw_target, 2)} bpw</td>
+        <td>${esc(t.thinking_budget)}%</td>
+        <td class="mono muted">${esc(t.switch_policy)}</td>
+      </tr>`).join("");
+
+    const sim = state.effortSimResult;
+    const est = state.exl3EstResult;
+
     $("#view-models").innerHTML = `
       <div class="grid-2">${cards}</div>
+      <div class="card">
+        <div class="card-head">
+          <h2>Effort-Bound Precision &amp; EXL3 Tiering</h2>
+          <span class="pill accent">max = Full Lossless · xhigh = EXL3 4bpw · Giant 1.1T = EXL3 3.08-3.5bpw</span>
+        </div>
+        <table style="margin-bottom:14px">
+          <thead><tr><th>Model Family</th><th>Effort</th><th>Target Recipe</th><th>Precision</th><th>Bitrate</th><th>Think Budget</th><th>Switch Policy</th></tr></thead>
+          <tbody>${tierRows || '<tr><td colspan="7" class="muted">No effort tiers configured</td></tr>'}</tbody>
+        </table>
+        <div class="grid-2">
+          <div>
+            <h3 style="margin-bottom:8px">Effort Request Router Simulator</h3>
+            <form id="form-effort-sim" class="form-grid">
+              <div class="field"><label>Model Family</label>
+                <select name="model_family">
+                  <option value="glm53_flash">glm53_flash</option>
+                  <option value="ergo_1t">ergo_1t (1.1T Giant)</option>
+                  <option value="deepseek_v41">deepseek_v41</option>
+                </select>
+              </div>
+              <div class="field"><label>Effort Level</label>
+                <select name="effort">
+                  <option value="max">max</option>
+                  <option value="xhigh" selected>xhigh</option>
+                  <option value="high">high</option>
+                  <option value="medium">medium</option>
+                  <option value="low">low</option>
+                </select>
+              </div>
+              <div class="field"><label>Tenant ID (optional)</label><input name="tenant_id" placeholder="shared / zhangsan"></div>
+              <div class="field" style="align-self:end"><button class="btn primary" type="submit">Simulate Route</button></div>
+            </form>
+            ${sim ? `
+              <div class="chip-row" style="margin-top:8px">
+                <span class="pill ${sim.action === "route_direct" ? "ok" : "warn"}">${esc(sim.action)}</span>
+                <span class="pill accent">${esc(sim.precision_mode)} · ${fmtNum(sim.bpw_target, 2)} bpw</span>
+                <span class="pill">target: ${esc(sim.target_recipe_id)}</span>
+                <span class="pill">served: ${esc(sim.served_recipe_id)}</span>
+                <span class="pill">think: ${esc(sim.thinking_budget)}%</span>
+              </div>
+              <div class="muted" style="margin-top:6px">${esc(sim.reason)}</div>` : ""}
+          </div>
+          <div>
+            <h3 style="margin-bottom:8px">EXL3 Giant-Model 4× Spark Rule-H Calculator</h3>
+            <form id="form-exl3-est" class="form-grid">
+              <div class="field"><label>Total Params (B)</label><input type="number" step="10" name="total_params_b" value="1100"></div>
+              <div class="field"><label>Active Params (B)</label><input type="number" step="1" name="active_params_b" value="55"></div>
+              <div class="field"><label>Expert BPW</label><input type="number" step="0.05" name="expert_bpw" value="3.08"></div>
+              <div class="field"><label>KV / Rank (GiB)</label><input type="number" step="1" name="kv_per_rank_gib" value="6"></div>
+              <div class="field" style="align-self:end"><button class="btn primary" type="submit">Estimate Fit</button></div>
+            </form>
+            ${est ? `
+              <div class="chip-row" style="margin-top:8px">
+                <span class="pill ${est.admitted ? "ok" : "err"}">${est.admitted ? "Rule-H PASS" : "Rule-H REFUSED"}</span>
+                <span class="pill">weights/rank: ${fmtNum(est.weights_per_rank_gib, 1)} GiB</span>
+                <span class="pill">rank0 used: ${fmtNum(est.rank0_used_gib, 1)} / 128 GiB</span>
+                <span class="pill accent">est decode: ~${fmtNum(est.est_decode_tok_s, 1)} tok/s</span>
+              </div>
+              <div class="muted" style="margin-top:6px">${esc(est.reason)}</div>` : ""}
+          </div>
+        </div>
+      </div>
       <div class="card">
         <div class="card-head"><h2>Download / Register Model Artifact</h2></div>
         <form id="form-download" class="form-grid">
@@ -268,6 +346,7 @@
           <div class="field"><label>Artifact Kind</label>
             <select name="artifact_kind">
               <option value="base_weights">base_weights</option>
+              <option value="exl3_weights">exl3_weights</option>
               <option value="overlay">overlay</option>
               <option value="drafter">drafter</option>
               <option value="rank_package">rank_package</option>
@@ -549,6 +628,39 @@
         } catch (e) { toast(e.message); }
       };
     });
+    const effForm = $("#form-effort-sim");
+    if (effForm) {
+      effForm.onsubmit = async (ev) => {
+        ev.preventDefault();
+        const fd = new FormData(effForm);
+        try {
+          const r = await apiWrite("POST", "/api/effort/resolve", {
+            model_family: fd.get("model_family"),
+            effort: fd.get("effort"),
+            tenant_id: fd.get("tenant_id") || null,
+          });
+          state.effortSimResult = r.route;
+          renderModels();
+        } catch (e) { toast(e.message); }
+      };
+    }
+    const exlForm = $("#form-exl3-est");
+    if (exlForm) {
+      exlForm.onsubmit = async (ev) => {
+        ev.preventDefault();
+        const fd = new FormData(exlForm);
+        try {
+          const r = await apiWrite("POST", "/api/exl3/estimate", {
+            total_params_b: Number(fd.get("total_params_b")),
+            active_params_b: Number(fd.get("active_params_b")),
+            expert_bpw: Number(fd.get("expert_bpw")),
+            kv_per_rank_gib: Number(fd.get("kv_per_rank_gib")),
+          });
+          state.exl3EstResult = r.estimate;
+          renderModels();
+        } catch (e) { toast(e.message); }
+      };
+    }
     const form = $("#form-download");
     if (form) {
       form.onsubmit = async (ev) => {
@@ -767,7 +879,7 @@
     es.onopen = () => { dot.className = "dot ok"; };
     es.onerror = () => { dot.className = "dot err"; };
     const onChange = () => refreshAll();
-    ["lease.acquired", "lease.released", "lease.changed", "lease.preempting", "job.queued", "job.started", "job.finished", "gate.recorded", "gate.approved", "recipe.updated", "cluster.active_changed", "tenant.updated", "tenant.adapter_changed", "evolution.promoted", "evolution.rolled_back"].forEach((t) => es.addEventListener(t, onChange));
+    ["lease.acquired", "lease.released", "lease.changed", "lease.preempting", "job.queued", "job.started", "job.finished", "gate.recorded", "gate.approved", "recipe.updated", "cluster.active_changed", "effort.tier_updated", "tenant.updated", "tenant.adapter_changed", "evolution.promoted", "evolution.rolled_back"].forEach((t) => es.addEventListener(t, onChange));
   }
 
   document.querySelectorAll("#nav-tabs .tab").forEach((btn) => {

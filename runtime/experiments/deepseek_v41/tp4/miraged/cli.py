@@ -125,6 +125,39 @@ def run_cli(argv: list[str] | None = None) -> int:
     er.add_argument("watchdog_id")
     er.add_argument("--reason", default="cli rollback")
 
+    p_eff = sub.add_parser("effort", help="Effort-bound precision tiering & routing")
+    effsub = p_eff.add_subparsers(dest="effort_cmd", required=True)
+    efl = effsub.add_parser("list")
+    efl.add_argument("--family", default="")
+    efs = effsub.add_parser("set")
+    efs.add_argument("--family", required=True)
+    efs.add_argument("--effort", required=True)
+    efs.add_argument("--recipe", required=True)
+    efs.add_argument("--mode", default="exl3", choices=["full", "fp8", "nvfp4", "exl3"])
+    efs.add_argument("--bpw", type=float, default=4.0)
+    efs.add_argument("--budget", type=int, default=75)
+    efs.add_argument("--policy", default="prefer_active_fallback")
+    efr = effsub.add_parser("resolve")
+    efr.add_argument("--family", default="glm53_flash")
+    efr.add_argument("--effort", default="xhigh")
+    efr.add_argument("--token", default="")
+    efr.add_argument("--tenant", default="")
+    efr.add_argument("--allow-switch", action="store_true")
+
+    p_exl = sub.add_parser("exl3", help="EXL3 giant-model inspection, Rule-H estimator, and TP4 packing")
+    exsub = p_exl.add_subparsers(dest="exl3_cmd", required=True)
+    exi = exsub.add_parser("inspect")
+    exi.add_argument("checkpoint_dir")
+    exe = exsub.add_parser("estimate")
+    exe.add_argument("--params-b", type=float, default=1100.0)
+    exe.add_argument("--active-b", type=float, default=55.0)
+    exe.add_argument("--expert-bpw", type=float, default=3.08)
+    exe.add_argument("--dense-bpw", type=float, default=4.0)
+    exe.add_argument("--kv-gib", type=float, default=6.0)
+    exp = exsub.add_parser("pack")
+    exp.add_argument("checkpoint_dir")
+    exp.add_argument("--out-dir", default="")
+
     sub.add_parser("audit", help="Recent audit log")
 
     args = ap.parse_args(argv)
@@ -203,6 +236,46 @@ def run_cli(argv: list[str] | None = None) -> int:
             out = _req(hub, "POST", f"/api/evolution/runs/{args.run_id}/promote", {"actor": "cli"})
         else:
             out = _req(hub, "POST", f"/api/evolution/watchdogs/{args.watchdog_id}/rollback", {"reason": args.reason, "actor": "cli"})
+    elif args.cmd == "effort":
+        if args.effort_cmd == "list":
+            q = f"?model_family={args.family}" if args.family else ""
+            out = _req(hub, "GET", f"/api/effort/tiers{q}")
+        elif args.effort_cmd == "set":
+            out = _req(hub, "POST", "/api/effort/tiers", {
+                "model_family": args.family,
+                "effort_level": args.effort,
+                "recipe_id": args.recipe,
+                "precision_mode": args.mode,
+                "bpw_target": args.bpw,
+                "thinking_budget": args.budget,
+                "switch_policy": args.policy,
+                "actor": "cli",
+            })
+        else:
+            out = _req(hub, "POST", "/api/effort/resolve", {
+                "model_family": args.family,
+                "effort": args.effort,
+                "bearer_token": args.token or None,
+                "tenant_id": args.tenant or None,
+                "allow_switch": args.allow_switch,
+                "actor": "cli",
+            })
+    elif args.cmd == "exl3":
+        if args.exl3_cmd == "inspect":
+            out = _req(hub, "POST", "/api/exl3/inspect", {"checkpoint_dir": args.checkpoint_dir})
+        elif args.exl3_cmd == "estimate":
+            out = _req(hub, "POST", "/api/exl3/estimate", {
+                "total_params_b": args.params_b,
+                "active_params_b": args.active_b,
+                "expert_bpw": args.expert_bpw,
+                "dense_bpw": args.dense_bpw,
+                "kv_per_rank_gib": args.kv_gib,
+            })
+        else:
+            body = {"checkpoint_dir": args.checkpoint_dir, "actor": "cli"}
+            if args.out_dir:
+                body["out_dir"] = args.out_dir
+            out = _req(hub, "POST", "/api/exl3/pack", body)
     elif args.cmd == "audit":
         out = _req(hub, "GET", "/api/audit?limit=40")
     else:

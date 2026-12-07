@@ -25,6 +25,8 @@ VALID_JOB_KINDS = frozenset({
     "model_verify",
     "model_pack",
     "model_distribute",
+    "exl3_inspect",
+    "exl3_pack",
     "recipe_switch",
     "gate_window",
     "evo_extract",
