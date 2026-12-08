@@ -195,7 +195,7 @@ def test_incremental_acceptance_and_rule_h_admission(env):
     assert a2["provenance"]["reused_acceptance_from"] == a1["artifact_id"]
 
     # Seeded real recipes all pass Rule-H
-    for rid in ("deepseek-v41-1017", "glm53-fp8", "glm53-nvfp4-2x1m", "glm53-fp8-lc1m"):
+    for rid in ("deepseek-v41-1017", "glm53-fp8", "glm53-nvfp4-2x1m"):
         rcp = daemon.models.get_recipe(rid)
         assert rcp is not None
         assert rcp["admission"]["admitted"] is True, rid

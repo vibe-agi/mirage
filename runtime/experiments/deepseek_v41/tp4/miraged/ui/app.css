@@ -238,3 +238,18 @@ th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: upp
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
   gap: 10px;
 }
+.input-group {
+  display: flex;
+  gap: 6px;
+  align-items: stretch;
+}
+.input-group input {
+  flex: 1;
+  min-width: 0;
+}
+.field.span-2 {
+  grid-column: span 2;
+}
+@media (max-width: 780px) {
+  .field.span-2 { grid-column: span 1; }
+}

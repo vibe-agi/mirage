@@ -18,6 +18,7 @@
     expandedModelId: null,
     exl3InspectResult: null,
     exl3EstResult: null,
+    draftTenant: { tenant_id: "", label: "", raw_token: "", learning_mode: "isolated" },
     rangeHours: 1,
     charts: {},
   };
@@ -580,14 +581,21 @@
           <span class="pill accent">Shared Frozen Base + Private LoRA Bank (8-25 MB/tenant)</span>
         </div>
         <form id="form-tenant-add" class="form-grid" style="margin-bottom:12px">
-          <div class="field"><label>Tenant ID</label><input name="tenant_id" placeholder="zhangsan" required></div>
-          <div class="field"><label>Display Name</label><input name="label" placeholder="Zhang San" required></div>
-          <div class="field"><label>API Bearer Token (hashed SHA256)</label><input type="password" name="raw_token" placeholder="sk-..." required></div>
+          <div class="field"><label>Tenant ID</label><input name="tenant_id" placeholder="zhangsan" value="${esc(state.draftTenant.tenant_id)}" required></div>
+          <div class="field"><label>Display Name</label><input name="label" placeholder="Zhang San" value="${esc(state.draftTenant.label)}" required></div>
+          <div class="field span-2">
+            <label>API Bearer Token (server stores SHA256 only — copy after generating)</label>
+            <div class="input-group">
+              <input class="mono" type="text" id="input-tenant-token" name="raw_token" placeholder="sk-mirage-..." value="${esc(state.draftTenant.raw_token)}" autocomplete="off" required>
+              <button class="btn" type="button" id="btn-gen-token">Generate</button>
+              <button class="btn" type="button" id="btn-copy-token">Copy</button>
+            </div>
+          </div>
           <div class="field"><label>Learning Mode</label>
             <select name="learning_mode">
-              <option value="isolated" selected>isolated (private LoRA)</option>
-              <option value="off">off (no capture)</option>
-              <option value="shared">shared (global pool)</option>
+              <option value="isolated" ${state.draftTenant.learning_mode === "isolated" ? "selected" : ""}>isolated (private LoRA)</option>
+              <option value="off" ${state.draftTenant.learning_mode === "off" ? "selected" : ""}>off (no capture)</option>
+              <option value="shared" ${state.draftTenant.learning_mode === "shared" ? "selected" : ""}>shared (global pool)</option>
             </select>
           </div>
           <div class="field" style="align-self:end"><button class="btn primary" type="submit">Register Tenant</button></div>
@@ -856,9 +864,74 @@
     if (refBtn) refBtn.onclick = async () => { await loadJobLog(); renderJobs(); };
   }
 
+  function generateBearerToken() {
+    const bytes = new Uint8Array(24);
+    if (window.crypto && window.crypto.getRandomValues) {
+      window.crypto.getRandomValues(bytes);
+    } else {
+      for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+    }
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+    return `sk-mirage-${hex}`;
+  }
+
+  async function copyText(text) {
+    if (!text) return false;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch (_) {}
+    }
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try { ok = document.execCommand("copy"); } catch (_) {}
+    document.body.removeChild(ta);
+    return ok;
+  }
+
   function bindEvolutionActions() {
     const tform = $("#form-tenant-add");
     if (tform) {
+      const syncDraft = () => {
+        state.draftTenant = {
+          tenant_id: tform.querySelector("[name='tenant_id']").value,
+          label: tform.querySelector("[name='label']").value,
+          raw_token: tform.querySelector("[name='raw_token']").value,
+          learning_mode: tform.querySelector("[name='learning_mode']").value,
+        };
+      };
+      tform.querySelectorAll("input, select").forEach((el) => {
+        el.oninput = syncDraft;
+        el.onchange = syncDraft;
+      });
+      const genBtn = $("#btn-gen-token");
+      if (genBtn) {
+        genBtn.onclick = async () => {
+          const tok = generateBearerToken();
+          const inp = $("#input-tenant-token");
+          if (inp) inp.value = tok;
+          syncDraft();
+          const copied = await copyText(tok);
+          toast(copied ? "Generated token & copied to clipboard (save it now — only SHA256 is stored)" : "Generated token — click Copy before registering");
+        };
+      }
+      const copyBtn = $("#btn-copy-token");
+      if (copyBtn) {
+        copyBtn.onclick = async () => {
+          const inp = $("#input-tenant-token");
+          const val = inp ? inp.value.trim() : "";
+          if (!val) { toast("Generate or enter a token first"); return; }
+          const ok = await copyText(val);
+          toast(ok ? "Copied Bearer token to clipboard" : "Copy failed — select and copy manually");
+        };
+      }
       tform.onsubmit = async (ev) => {
         ev.preventDefault();
         const fd = new FormData(tform);
@@ -869,7 +942,8 @@
             raw_token: fd.get("raw_token"),
             learning_mode: fd.get("learning_mode"),
           });
-          toast(`Registered tenant ${fd.get("tenant_id")}`);
+          state.draftTenant = { tenant_id: "", label: "", raw_token: "", learning_mode: "isolated" };
+          toast(`Registered tenant ${fd.get("tenant_id")} (only SHA256 saved)`);
           await refreshAll();
         } catch (e) { toast(e.message); }
       };

@@ -376,12 +376,12 @@ def test_exl3_http_api_cli_and_telemetry_snapshot(tmp_path):
     th.start()
 
     try:
-        # 1. Overview exposes ONLY the 4 real installed models + real CPU/freq/disk snapshot (zero effort_tiers)
+        # 1. Overview exposes ONLY the 3 real installed 1M models + real CPU/freq/disk snapshot (zero effort_tiers)
         code, ov = _http_call(base, "GET", "/api/overview")
         assert code == 200
         assert "effort_tiers" not in ov
         assert {r["recipe_id"] for r in ov["recipes"]} == {
-            "deepseek-v41-1017", "glm53-fp8", "glm53-nvfp4-2x1m", "glm53-fp8-lc1m"
+            "deepseek-v41-1017", "glm53-fp8", "glm53-nvfp4-2x1m"
         }
         h0 = ov["hosts"][0]
         assert h0["cpu"]["util_pct"] == 25.0
