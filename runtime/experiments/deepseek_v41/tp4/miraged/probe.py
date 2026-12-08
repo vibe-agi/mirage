@@ -69,6 +69,7 @@ MOUNTS = ["/", "/data", "/home"]
 PROC_NAMES = {
     "serve": "serve",
     "glm_engine": "glm_engine",
+    "dgpp-serve": "dgpp-serve",
     "systemd-journal": "journald",
     "dockerd": "dockerd",
 }
@@ -410,12 +411,12 @@ def main() -> int:
     ap.add_argument("--wifi", default="wlP9s9")
     ap.add_argument("--docker-every", type=int, default=3)
     ap.add_argument("--frontend-port", type=int, default=0)
-    ap.add_argument("--container-filter", default="mirage-,glm")
+    ap.add_argument("--container-filter", default="mirage-,glm,ergo-,dsv41-")
     ap.add_argument("--gpu-lock-path", default="/home/null/tp4-agents/gpu.lock")
     args = ap.parse_args()
 
     peers = [p for p in args.peers.split(",") if p]
-    filters = [f for f in args.container_filter.split(",") if f] or ["mirage-", "glm"]
+    filters = [f for f in args.container_filter.split(",") if f] or ["mirage-", "glm", "ergo-", "dsv41-"]
     seq = 0
     while True:
         t0 = time.monotonic()

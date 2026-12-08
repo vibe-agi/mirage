@@ -32,6 +32,7 @@ from .anthropic_compat import (
     OpenAIToAnthropicStreamAdapter,
     anthropic_to_openai_request,
     estimate_anthropic_input_tokens,
+    openai_error_to_anthropic,
     openai_to_anthropic_response,
 )
 
@@ -39,6 +40,7 @@ MAX_REQ_BODY_BYTES = 64 * 1024 * 1024  # 64 MiB (supports base64 images & 1M-con
 UPSTREAM_TIMEOUT_S = 1800.0            # 30 min (supports deep 1M-context prefills)
 
 _HOP_BY_HOP = frozenset({
+    "accept-encoding",
     "connection",
     "keep-alive",
     "proxy-authenticate",
@@ -50,6 +52,35 @@ _HOP_BY_HOP = frozenset({
     "host",
     "content-length",
 })
+
+
+def _read_chunked_body(rfile: Any, max_bytes: int) -> bytes:
+    """Decode an HTTP/1.1 Transfer-Encoding: chunked request body with size cap."""
+    out = bytearray()
+    while True:
+        size_line = rfile.readline(65536)
+        if not size_line:
+            raise ValueError("Truncated chunked request body")
+        size_tok = size_line.split(b";", 1)[0].strip()
+        try:
+            chunk_len = int(size_tok, 16)
+        except ValueError as exc:
+            raise ValueError("Invalid chunk size") from exc
+        if chunk_len < 0:
+            raise ValueError("Negative chunk size")
+        if chunk_len == 0:
+            while True:
+                trailer = rfile.readline(65536)
+                if not trailer or trailer in (b"\r\n", b"\n"):
+                    break
+            return bytes(out)
+        if len(out) + chunk_len > max_bytes:
+            raise OverflowError("Request payload too large")
+        chunk = rfile.read(chunk_len)
+        if len(chunk) != chunk_len:
+            raise ValueError("Truncated chunk payload")
+        out.extend(chunk)
+        rfile.readline(65536)  # trailing CRLF
 
 
 def _extract_client_token(headers: Any) -> str:
@@ -88,6 +119,7 @@ class _StreamMetricsTracker:
         self.generated_tokens: int = 0
         self.has_exact_usage: bool = False
         self._delta_chunks: int = 0
+        self.stream_error: str | None = None
 
     def feed(self, chunk: bytes) -> None:
         if not chunk:
@@ -126,6 +158,15 @@ class _StreamMetricsTracker:
 
         if obj.get("model") and not self.model:
             self.model = str(obj["model"])
+
+        # Detect in-stream upstream errors (OpenAI or Anthropic SSE).
+        if obj.get("type") == "error" or (isinstance(obj.get("error"), dict) and not obj.get("choices")):
+            err_obj = obj.get("error")
+            if isinstance(err_obj, dict):
+                self.stream_error = str(err_obj.get("message") or err_obj.get("type") or "stream error")[:200]
+            else:
+                self.stream_error = str(err_obj or "stream error")[:200]
+            return
 
         # --- Anthropic /v1/messages SSE ---
         ev_type = obj.get("type")
@@ -461,6 +502,12 @@ def make_gateway_server(
                 err_type = "authentication_error" if code == 401 else "permission_error"
                 self._send_json(code, {"error": {"message": msg, "type": err_type, "code": code}})
 
+        def _send_client_error(self, path: str, code: int, msg: str) -> None:
+            if path.startswith("/v1/messages"):
+                self._send_json(code, openai_error_to_anthropic(code, json.dumps({"error": {"message": msg}})))
+            else:
+                self._send_json(code, {"error": {"message": msg, "code": code}})
+
         def _client_ip(self) -> str:
             return str(self.client_address[0]) if self.client_address else ""
 
@@ -503,16 +550,27 @@ def make_gateway_server(
             is_stream = False
             req_model = ""
             if method == "POST":
-                try:
-                    length = int(self.headers.get("Content-Length") or "0")
-                except ValueError:
-                    self._send_json(400, {"error": {"message": "Invalid Content-Length"}})
-                    return
-                if length < 0 or length > MAX_REQ_BODY_BYTES:
-                    self._send_json(413, {"error": {"message": "Request payload too large"}})
-                    return
-                if length > 0:
-                    body_bytes = self.rfile.read(length)
+                te = (self.headers.get("Transfer-Encoding") or "").lower()
+                if "chunked" in te:
+                    try:
+                        body_bytes = _read_chunked_body(self.rfile, MAX_REQ_BODY_BYTES)
+                    except OverflowError:
+                        self._send_client_error(endpoint, 413, "Request payload too large")
+                        return
+                    except ValueError as exc:
+                        self._send_client_error(endpoint, 400, str(exc))
+                        return
+                else:
+                    try:
+                        length = int(self.headers.get("Content-Length") or "0")
+                    except ValueError:
+                        self._send_client_error(endpoint, 400, "Invalid Content-Length")
+                        return
+                    if length < 0 or length > MAX_REQ_BODY_BYTES:
+                        self._send_client_error(endpoint, 413, "Request payload too large")
+                        return
+                    if length > 0:
+                        body_bytes = self.rfile.read(length)
                 ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
                 if ctype == "application/json" and body_bytes:
                     try:
@@ -520,13 +578,7 @@ def make_gateway_server(
                         if isinstance(parsed_body, dict):
                             req_json = parsed_body
                             req_model = str(req_json.get("model") or "")
-                            is_stream = bool(req_json.get("stream"))
-                            # Ensure exact usage is always emitted on OpenAI chat streams
-                            if endpoint == "/v1/chat/completions" and is_stream:
-                                sopt = req_json.get("stream_options")
-                                if not isinstance(sopt, dict) or "include_usage" not in sopt:
-                                    req_json["stream_options"] = {**(sopt if isinstance(sopt, dict) else {}), "include_usage": True}
-                                    body_bytes = json.dumps(req_json, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                            is_stream = req_json.get("stream") is True
                     except (UnicodeDecodeError, ValueError):
                         pass
 
@@ -535,8 +587,36 @@ def make_gateway_server(
             model_family = active_rcp["model_family"] if active_rcp else "generic"
             rprof = (active_rcp.get("runtime_profile") or {}) if isinstance(active_rcp, dict) else {}
             prefer_translate = bool(rprof.get("openai_only")) or rprof.get("anthropic_compat") == "translate"
+            served_model = str((active_rcp or {}).get("served_model") or "")
             if not req_model and active_rcp:
-                req_model = str(active_rcp.get("served_model") or recipe_id)
+                req_model = served_model or recipe_id
+
+            # Strict engines (e.g. dgpp-serve) reject unknown model names with 404.
+            # Rewrite Claude/Anthropic aliases, recipe IDs, or HF repo paths to the active served_model.
+            upstream_model = req_model
+            if served_model and prefer_translate:
+                lm = req_model.lower()
+                if (
+                    not req_model
+                    or endpoint == "/v1/messages"
+                    or lm.startswith("claude-")
+                    or req_model == recipe_id
+                    or "/" in req_model
+                ):
+                    upstream_model = served_model
+
+            if req_json is not None and method == "POST":
+                mutated = False
+                if endpoint in ("/v1/chat/completions", "/v1/completions") and is_stream:
+                    sopt = req_json.get("stream_options")
+                    if not isinstance(sopt, dict) or "include_usage" not in sopt:
+                        req_json["stream_options"] = {**(sopt if isinstance(sopt, dict) else {}), "include_usage": True}
+                        mutated = True
+                if endpoint in ("/v1/chat/completions", "/v1/completions", "/v1/responses") and upstream_model and req_json.get("model") != upstream_model:
+                    req_json["model"] = upstream_model
+                    mutated = True
+                if mutated:
+                    body_bytes = json.dumps(req_json, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
             if method == "POST" and endpoint == "/v1/messages/count_tokens" and prefer_translate and req_json is not None:
                 self._send_json(
@@ -558,7 +638,11 @@ def make_gateway_server(
 
             def _build_upstream_payload(do_translate: bool) -> tuple[str, bytes]:
                 if do_translate and req_json is not None:
-                    oai_req = anthropic_to_openai_request(req_json, default_model=req_model)
+                    oai_req = anthropic_to_openai_request(
+                        req_json,
+                        default_model=served_model or req_model,
+                        override_model=served_model if served_model else "",
+                    )
                     return (
                         "/v1/chat/completions",
                         json.dumps(oai_req, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
@@ -601,6 +685,7 @@ def make_gateway_server(
             cached_toks = 0
             gen_toks = 0
             t_first_tok: float | None = None
+            headers_sent = False
 
             try:
                 conn = http.client.HTTPConnection(gw.upstream_host, gw.upstream_port, timeout=UPSTREAM_TIMEOUT_S)
@@ -663,33 +748,61 @@ def make_gateway_server(
                         if hv:
                             self.send_header(hdr, hv)
                     self.end_headers()
+                    headers_sent = True
+
+                    def _write_chunk(data: bytes) -> None:
+                        self.wfile.write(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
 
                     try:
                         while True:
-                            chunk = resp.read1(4096) if hasattr(resp, "read1") else resp.read(1024)
+                            try:
+                                chunk = resp.read1(4096) if hasattr(resp, "read1") else resp.read(1024)
+                            except (http.client.HTTPException, OSError) as up_exc:
+                                status_str = "upstream_error"
+                                err_msg = f"upstream stream broken: {str(up_exc)[:180]}"
+                                err_ev = (
+                                    f"event: error\ndata: {json.dumps(openai_error_to_anthropic(502, json.dumps({'error': {'message': err_msg}})), separators=(',', ':'))}\n\n".encode("utf-8")
+                                    if translate_anthropic or endpoint.startswith("/v1/messages")
+                                    else f"data: {json.dumps({'error': {'message': err_msg, 'type': 'upstream_error'}}, separators=(',', ':'))}\n\n".encode("utf-8")
+                                )
+                                try:
+                                    _write_chunk(err_ev)
+                                    self.wfile.write(b"0\r\n\r\n")
+                                    self.wfile.flush()
+                                except OSError:
+                                    pass
+                                break
                             if not chunk:
                                 break
                             if adapter is not None:
                                 for ev in adapter.feed(chunk):
                                     tracker.feed(ev)
-                                    self.wfile.write(f"{len(ev):x}\r\n".encode("ascii") + ev + b"\r\n")
+                                    _write_chunk(ev)
                                 self.wfile.flush()
                             else:
                                 tracker.feed(chunk)
-                                self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                                _write_chunk(chunk)
                                 self.wfile.flush()
-                        if adapter is not None:
-                            for ev in adapter.finalize():
-                                tracker.feed(ev)
-                                self.wfile.write(f"{len(ev):x}\r\n".encode("ascii") + ev + b"\r\n")
+                        else:
+                            pass
+                        if status_str == "ok":
+                            if adapter is not None:
+                                for ev in adapter.finalize():
+                                    tracker.feed(ev)
+                                    _write_chunk(ev)
+                                self.wfile.flush()
+                            self.wfile.write(b"0\r\n\r\n")
                             self.wfile.flush()
-                        self.wfile.write(b"0\r\n\r\n")
-                        self.wfile.flush()
                     except (BrokenPipeError, ConnectionResetError, OSError):
                         status_str = "client_abort"
                         err_msg = "client disconnected mid-stream"
                     finally:
                         tracker.finalize()
+                        if status_str == "ok":
+                            s_err = (adapter.stream_error if adapter is not None else None) or tracker.stream_error
+                            if s_err:
+                                status_str = "upstream_error"
+                                err_msg = s_err[:200]
                         if tracker.model:
                             resp_model = tracker.model
                         prompt_toks = tracker.prompt_tokens
@@ -714,6 +827,10 @@ def make_gateway_server(
                             pass
                     elif up_status >= 400:
                         err_msg = raw_body.decode("utf-8", errors="replace")[:200]
+                        if endpoint.startswith("/v1/messages"):
+                            anth_err = openai_error_to_anthropic(up_status, raw_body)
+                            raw_body = json.dumps(anth_err, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                            up_ctype = "application/json; charset=utf-8"
 
                     self.send_response(up_status)
                     self.send_header("Content-Type", up_ctype)
@@ -724,15 +841,20 @@ def make_gateway_server(
                     if translate_anthropic:
                         self.send_header("X-Mirage-Compat", "anthropic-to-openai")
                     self.end_headers()
+                    headers_sent = True
                     self.wfile.write(raw_body)
                     self.wfile.flush()
             except Exception as exc:
                 status_str = "upstream_error"
                 err_msg = str(exc)[:200]
-                try:
-                    self._send_json(502, {"error": {"message": f"Upstream inference error: {err_msg}", "type": "upstream_error"}})
-                except OSError:
-                    pass
+                if not headers_sent:
+                    try:
+                        if endpoint.startswith("/v1/messages"):
+                            self._send_json(502, openai_error_to_anthropic(502, json.dumps({"error": {"message": f"Upstream inference error: {err_msg}"}})))
+                        else:
+                            self._send_json(502, {"error": {"message": f"Upstream inference error: {err_msg}", "type": "upstream_error"}})
+                    except OSError:
+                        pass
             finally:
                 if conn is not None:
                     try:

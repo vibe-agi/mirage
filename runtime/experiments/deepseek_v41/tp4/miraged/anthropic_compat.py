@@ -42,7 +42,53 @@ def _map_finish_reason(finish_reason: str | None, *, saw_tool_use: bool = False)
     return "end_turn"
 
 
-def anthropic_to_openai_request(req: dict[str, Any], *, default_model: str = "") -> dict[str, Any]:
+def openai_error_to_anthropic(status_code: int, raw_body: bytes | str) -> dict[str, Any]:
+    """Translate an OpenAI/upstream HTTP error body into Anthropic's error envelope."""
+    text = raw_body.decode("utf-8", errors="replace") if isinstance(raw_body, bytes) else str(raw_body or "")
+    msg = text.strip()[:500] or f"Upstream HTTP {status_code}"
+    raw_type = ""
+    raw_code = ""
+    try:
+        doc = json.loads(text) if text else None
+        if isinstance(doc, dict):
+            if doc.get("type") == "error" and isinstance(doc.get("error"), dict):
+                return doc
+            err = doc.get("error")
+            if isinstance(err, dict):
+                msg = str(err.get("message") or msg)
+                raw_type = str(err.get("type") or "").lower()
+                raw_code = str(err.get("code") or "").lower()
+            elif isinstance(doc.get("message"), str):
+                msg = doc["message"]
+    except ValueError:
+        pass
+
+    combined = f"{raw_type} {raw_code} {msg.lower()}"
+    if status_code == 401 or "auth" in raw_type:
+        atype = "authentication_error"
+    elif status_code == 403 or "permission" in raw_type:
+        atype = "permission_error"
+    elif status_code == 404 or "not_found" in combined:
+        atype = "not_found_error"
+    elif status_code == 413:
+        atype = "request_too_large"
+    elif status_code == 429 or "rate_limit" in combined:
+        atype = "rate_limit_error"
+    elif status_code in (503, 529) or "overloaded" in combined:
+        atype = "overloaded_error"
+    elif status_code == 400 or "invalid_request" in raw_type or "context_length" in combined:
+        atype = "invalid_request_error"
+    else:
+        atype = "api_error"
+    return {"type": "error", "error": {"type": atype, "message": msg}}
+
+
+def anthropic_to_openai_request(
+    req: dict[str, Any],
+    *,
+    default_model: str = "",
+    override_model: str = "",
+) -> dict[str, Any]:
     """Translate an Anthropic `/v1/messages` JSON body into OpenAI `/v1/chat/completions`."""
     messages: list[dict[str, Any]] = []
 
@@ -66,6 +112,7 @@ def anthropic_to_openai_request(req: dict[str, Any], *, default_model: str = "")
 
         if role == "assistant":
             text_parts: list[str] = []
+            thinking_parts: list[str] = []
             tool_calls: list[dict[str, Any]] = []
             for blk in content:
                 if not isinstance(blk, dict):
@@ -73,6 +120,10 @@ def anthropic_to_openai_request(req: dict[str, Any], *, default_model: str = "")
                 btype = blk.get("type")
                 if btype == "text":
                     text_parts.append(str(blk.get("text") or ""))
+                elif btype == "thinking":
+                    t = blk.get("thinking")
+                    if isinstance(t, str) and t:
+                        thinking_parts.append(t)
                 elif btype == "tool_use":
                     arg_obj = blk.get("input")
                     args_str = json.dumps(arg_obj if arg_obj is not None else {}, ensure_ascii=False)
@@ -85,6 +136,8 @@ def anthropic_to_openai_request(req: dict[str, Any], *, default_model: str = "")
                         },
                     })
             oai_msg: dict[str, Any] = {"role": "assistant", "content": "".join(text_parts) if text_parts else None}
+            if thinking_parts:
+                oai_msg["reasoning_content"] = "".join(thinking_parts)
             if tool_calls:
                 oai_msg["tool_calls"] = tool_calls
             elif oai_msg["content"] is None:
@@ -103,7 +156,14 @@ def anthropic_to_openai_request(req: dict[str, Any], *, default_model: str = "")
                 btype = blk.get("type")
                 if btype == "tool_result":
                     t_content = blk.get("content")
-                    t_str = _flatten_text_blocks(t_content) if isinstance(t_content, list) else str(t_content or "")
+                    if isinstance(t_content, list):
+                        t_str = _flatten_text_blocks(t_content)
+                    elif t_content is None:
+                        t_str = ""
+                    else:
+                        t_str = str(t_content)
+                    if blk.get("is_error") and not t_str.startswith("[ERROR]"):
+                        t_str = f"[ERROR] {t_str}" if t_str else "[ERROR]"
                     tool_msgs.append({
                         "role": "tool",
                         "tool_call_id": str(blk.get("tool_use_id") or ""),
@@ -116,7 +176,7 @@ def anthropic_to_openai_request(req: dict[str, Any], *, default_model: str = "")
                 messages.append({"role": role, "content": "\n".join(user_text_parts)})
 
     out: dict[str, Any] = {
-        "model": str(req.get("model") or default_model),
+        "model": str(override_model or req.get("model") or default_model),
         "messages": messages,
     }
     if req.get("max_tokens") is not None:
@@ -127,8 +187,18 @@ def anthropic_to_openai_request(req: dict[str, Any], *, default_model: str = "")
         out["top_p"] = float(req["top_p"])
     if req.get("top_k") is not None:
         out["top_k"] = int(req["top_k"])
-    if req.get("stop_sequences"):
-        out["stop"] = list(req["stop_sequences"])
+    stops = req.get("stop_sequences")
+    if isinstance(stops, list):
+        clean_stops = [str(s) for s in stops if isinstance(s, str) and s]
+        if clean_stops:
+            out["stop"] = clean_stops[:4]
+
+    thinking_cfg = req.get("thinking")
+    if isinstance(thinking_cfg, dict):
+        if thinking_cfg.get("type") == "disabled":
+            out["chat_template_kwargs"] = {"enable_thinking": False}
+        elif thinking_cfg.get("type") == "enabled":
+            out["chat_template_kwargs"] = {"enable_thinking": True}
 
     tools = req.get("tools")
     if isinstance(tools, list) and tools:
@@ -150,16 +220,20 @@ def anthropic_to_openai_request(req: dict[str, Any], *, default_model: str = "")
     tc = req.get("tool_choice")
     if isinstance(tc, dict):
         tct = tc.get("type")
-        if tct == "auto":
-            out["tool_choice"] = "auto"
-        elif tct == "any":
-            out["tool_choice"] = "required"
-        elif tct == "none":
+        has_tools = bool(out.get("tools"))
+        if tct == "none":
             out["tool_choice"] = "none"
-        elif tct == "tool" and tc.get("name"):
-            out["tool_choice"] = {"type": "function", "function": {"name": str(tc["name"])}}
+        elif has_tools:
+            if tct == "auto":
+                out["tool_choice"] = "auto"
+            elif tct == "any":
+                out["tool_choice"] = "required"
+            elif tct == "tool" and tc.get("name"):
+                out["tool_choice"] = {"type": "function", "function": {"name": str(tc["name"])}}
+        if has_tools and tc.get("disable_parallel_tool_use") is True:
+            out["parallel_tool_calls"] = False
 
-    if req.get("stream"):
+    if req.get("stream") is True:
         out["stream"] = True
         out["stream_options"] = {"include_usage": True}
 
@@ -274,9 +348,11 @@ class OpenAIToAnthropicStreamAdapter:
         self._active_block_idx: int = -1
         self._next_block_idx: int = 0
         self._tool_blocks: dict[int, int] = {}
+        self._closed_tool_indices: set[int] = set()
         self._saw_tool_use = False
         self._finish_reason: str | None = None
         self._usage: dict[str, int] = _openai_usage_to_anthropic(None)
+        self.stream_error: str | None = None
 
     def _ensure_started(self, out: list[bytes]) -> None:
         if self._started:
@@ -298,6 +374,11 @@ class OpenAIToAnthropicStreamAdapter:
 
     def _close_active_block(self, out: list[bytes]) -> None:
         if self._active_block_type is not None:
+            if self._active_block_type.startswith("tool:"):
+                try:
+                    self._closed_tool_indices.add(int(self._active_block_type.split(":", 1)[1]))
+                except ValueError:
+                    pass
             out.append(_sse_event("content_block_stop", {
                 "type": "content_block_stop",
                 "index": self._active_block_idx,
@@ -365,7 +446,16 @@ class OpenAIToAnthropicStreamAdapter:
 
     def _handle_line(self, raw_line: bytes, out: list[bytes]) -> None:
         line = raw_line.strip()
-        if not line or not line.startswith(b"data:"):
+        if not line:
+            return
+        if line.startswith(b":"):
+            # Forward keep-alive pings during long prefills so Anthropic clients do not time out.
+            if self._started and not self._finished:
+                out.append(_sse_event("ping", {"type": "ping"}))
+            elif not self._finished:
+                out.append(b": keep-alive\n\n")
+            return
+        if not line.startswith(b"data:"):
             return
         payload = line[5:].strip()
         if not payload:
@@ -378,6 +468,14 @@ class OpenAIToAnthropicStreamAdapter:
         except ValueError:
             return
         if not isinstance(obj, dict):
+            return
+
+        if obj.get("error"):
+            err_env = openai_error_to_anthropic(502, json.dumps(obj))
+            self.stream_error = str((err_env.get("error") or {}).get("message") or "upstream stream error")
+            self._finished = True
+            self._close_active_block(out)
+            out.append(_sse_event("error", err_env))
             return
 
         if obj.get("model"):
@@ -424,8 +522,9 @@ class OpenAIToAnthropicStreamAdapter:
                     continue
                 t_idx = int(tc.get("index") or 0)
                 fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
-                if t_idx not in self._tool_blocks:
+                if t_idx not in self._tool_blocks or t_idx in self._closed_tool_indices:
                     self._close_active_block(out)
+                    self._closed_tool_indices.discard(t_idx)
                     b_idx = self._next_block_idx
                     self._next_block_idx += 1
                     self._tool_blocks[t_idx] = b_idx

@@ -311,7 +311,11 @@ class MirageDaemon:
         adm = self.models.evaluate_admission(rcp)
         if not adm.admitted and not override_admission:
             raise ValueError(adm.reason)
-        busy = int(self.health.latest.get("active") or 0) + int(self.health.latest.get("queued") or 0)
+        gw_in_flight = len(self._gateway.list_in_flight()) if self._gateway is not None else 0
+        busy = max(
+            int(self.health.latest.get("active") or 0) + int(self.health.latest.get("queued") or 0),
+            gw_in_flight,
+        )
         if busy > 0 and not force:
             raise RuntimeError(f"{busy} request(s) currently in flight; pass force=true to interrupt")
 
@@ -349,8 +353,12 @@ class MirageDaemon:
                 log_fn=ctx.log,
                 step_fn=ctx.update_step,
             )
-        except Exception:
-            self._active_recipe_override = prev["recipe_id"] if prev else None
+        except Exception as exc:
+            self._sync_live_states_after_switch(all_recipes)
+            if prev is not None and getattr(exc, "rolled_back", False):
+                self._active_recipe_override = prev["recipe_id"]
+            else:
+                self._active_recipe_override = None
             raise
 
         # Sync live host container state immediately so Overview reflects the new active Recipe without delay
@@ -825,7 +833,10 @@ class MirageDaemon:
         live = self.recipe_live_status()
         active_rcp = self.detect_active_recipe()
         lease = self.leases.current()
-        alerts = evaluate_alerts(hosts, self.health.latest, lease)
+        rprof = (active_rcp.get("runtime_profile") or {}) if isinstance(active_rcp, dict) else {}
+        floor_gib = rprof.get("mem_floor_gib")
+        mem_crit_gib = max(2.0, min(8.0, float(floor_gib) - 2.0)) if floor_gib is not None and float(floor_gib) < 8.0 else 8.0
+        alerts = evaluate_alerts(hosts, self.health.latest, lease, mem_crit_gib=mem_crit_gib)
         recipes = self.models.list_recipes()
         for r in recipes:
             r["live"] = live.get(r["recipe_id"], {"running": 0, "of": 0, "known": False, "full": False})

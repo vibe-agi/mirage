@@ -28,7 +28,9 @@ HttpFn = Callable[[str, float], tuple[int, bytes]]
 
 
 class RuntimeSwitchError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, rolled_back: bool = False) -> None:
+        super().__init__(message)
+        self.rolled_back = rolled_back
 
 
 def _fmt_s(sec: float) -> str:
@@ -200,8 +202,9 @@ class ClusterRuntime:
         out = self._query(host, ["grep", "MemAvailable", "/proc/meminfo"])
         return int(out.split()[1]) / float(1024 * 1024)
 
-    def reclaim_memory(self, log_fn: Callable[[str], None]) -> None:
+    def reclaim_memory(self, log_fn: Callable[[str], None], *, required_free_gib: float | None = None) -> None:
         hosts = self.cluster["host_names"]
+        target_free = max(self.min_free_gib, float(required_free_gib or 0.0))
 
         def drop(h: str) -> None:
             rc, _, _ = self.run(h, ["sudo", "-n", "sh", "-c", DROP_CACHES], 180)
@@ -220,13 +223,13 @@ class ClusterRuntime:
         deadline = self.clock() + 300.0
         while True:
             mem = {h: self._mem_avail_gib(h) for h in hosts}
-            low = {h: v for h, v in mem.items() if v < self.min_free_gib}
+            low = {h: v for h, v in mem.items() if v < target_free}
             if not low:
                 log_fn("memory reclaimed: " + " / ".join(f"{h}={mem[h]:.1f}GiB" for h in hosts))
                 return
             if self.clock() >= deadline:
                 detail = ", ".join(f"{h}={v:.1f}GiB" for h, v in low.items())
-                raise RuntimeSwitchError(f"memory reclaim timeout (need >= {self.min_free_gib:.0f}GiB; {detail})")
+                raise RuntimeSwitchError(f"memory reclaim timeout (need >= {target_free:.0f}GiB; {detail})")
             self.sleep(min(5.0, self.poll_s))
 
     def start_recipe(self, recipe: dict[str, Any], log_fn: Callable[[str], None]) -> None:
@@ -299,6 +302,19 @@ class ClusterRuntime:
                 raise RuntimeSwitchError(f"not healthy within {_fmt_s(timeout_s)} ({note})")
             self.sleep(self.poll_s)
 
+    @staticmethod
+    def _recipe_reclaim_target_gib(recipe: dict[str, Any]) -> float:
+        rp = recipe.get("runtime_profile") or {}
+        w = float(rp.get("weights_per_rank_gib") or 0.0)
+        if w <= 0.0:
+            return 0.0
+        kv = float(rp.get("kv_gib_override") or 0.0)
+        dr = float(rp.get("drafter_gib") or 0.0)
+        ws = float(rp.get("workspace_gib") or 0.0)
+        # Cap at 112 GiB so dense 100+ GiB recipes wait for full GPU/page-cache release
+        # without deadlocking on a 128 GiB host with ~8-12 GiB OS footprint.
+        return min(112.0, w + kv + dr + ws)
+
     def activate(
         self,
         *,
@@ -309,35 +325,48 @@ class ClusterRuntime:
         step_fn: Callable[[int, str, dict[str, Any] | None], None] = lambda _i, _s, _d=None: None,
     ) -> dict[str, Any]:
         """Full atomic switch with automatic rollback to `previous` on post-preflight failure."""
-        step_fn(0, "running", {"recipe_id": target["recipe_id"]})
-        self.preflight(target, log_fn)
-        step_fn(0, "succeeded", {"recipe_id": target["recipe_id"]})
+        cur_step = 0
+        try:
+            step_fn(0, "running", {"recipe_id": target["recipe_id"]})
+            self.preflight(target, log_fn)
+            step_fn(0, "succeeded", {"recipe_id": target["recipe_id"]})
+        except Exception as exc:
+            step_fn(0, "failed", {"error": str(exc)[:200]})
+            raise
 
         try:
+            cur_step = 1
             step_fn(1, "running", None)
             self.stop_all(all_recipes, log_fn)
             step_fn(1, "succeeded", None)
 
+            cur_step = 2
             step_fn(2, "running", None)
-            self.reclaim_memory(log_fn)
+            self.reclaim_memory(log_fn, required_free_gib=self._recipe_reclaim_target_gib(target))
             step_fn(2, "succeeded", None)
 
+            cur_step = 3
             step_fn(3, "running", None)
             self.start_recipe(target, log_fn)
             step_fn(3, "succeeded", None)
 
+            cur_step = 4
             step_fn(4, "running", None)
             self.wait_healthy(target, log_fn)
             step_fn(4, "succeeded", None)
             return {"outcome": "ok", "active_recipe_id": target["recipe_id"], "rolled_back": False}
         except Exception as exc:
+            step_fn(cur_step, "failed", {"error": str(exc)[:200]})
             log_fn(f"activation failed ({exc}); starting rollback")
             self.stop_all(all_recipes, log_fn)
             if previous is not None and previous["recipe_id"] != target["recipe_id"]:
-                self.reclaim_memory(log_fn)
+                self.reclaim_memory(log_fn, required_free_gib=self._recipe_reclaim_target_gib(previous))
                 self.start_recipe(previous, log_fn)
                 self.wait_healthy(previous, log_fn)
-                raise RuntimeSwitchError(f"activation failed ({exc}); rolled back to {previous['recipe_id']}") from exc
+                raise RuntimeSwitchError(
+                    f"activation failed ({exc}); rolled back to {previous['recipe_id']}",
+                    rolled_back=True,
+                ) from exc
             raise
 
 

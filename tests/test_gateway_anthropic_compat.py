@@ -19,11 +19,13 @@ if str(TP4_DIR) not in sys.path:
 from miraged.anthropic_compat import (  # noqa: E402
     OpenAIToAnthropicStreamAdapter,
     anthropic_to_openai_request,
+    openai_error_to_anthropic,
     openai_to_anthropic_response,
 )
 from miraged.config import load_cluster  # noqa: E402
 from miraged.daemon import MirageDaemon  # noqa: E402
 from miraged.gateway import make_gateway_server  # noqa: E402
+from miraged.telemetry import HealthPoller, evaluate_alerts, extract_prometheus_serving, parse_prometheus  # noqa: E402
 
 CLUSTER_JSON = TP4_DIR / "ops" / "cluster.ours.json"
 UPSTREAM_KEY = "sk-dgpp-internal-test"
@@ -328,5 +330,198 @@ def test_dgpp_exl3_recipes_rule_h_admission(tmp_path: Path):
             adm = saved["admission"]
             assert adm["admitted"] is True, f"{rcp['recipe_id']} refused: {adm['reason']}"
             assert adm["min_headroom_gib"] >= adm["floor_gib"]
+    finally:
+        daemon.close()
+
+
+def test_anthropic_hardening_thinking_stops_tools_keepalive_and_errors():
+    # 1. Assistant thinking history preserved as reasoning_content; thinking disabled mapped;
+    #    stop_sequences filtered & capped to 4; tool_choice suppressed when tools absent;
+    #    disable_parallel_tool_use -> parallel_tool_calls=False; tool_result is_error & falsy 0 preserved.
+    oai = anthropic_to_openai_request({
+        "model": "claude-sonnet-4-5",
+        "thinking": {"type": "disabled"},
+        "stop_sequences": ["", "A", "B", "C", "D", "E"],
+        "tool_choice": {"type": "auto", "disable_parallel_tool_use": True},
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "Internal step"},
+                    {"type": "text", "text": "Reply"},
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": 0, "is_error": True},
+                ],
+            },
+        ],
+    }, override_model="ergo-uncensored-exl3-3.08bpw")
+    assert oai["model"] == "ergo-uncensored-exl3-3.08bpw"
+    assert oai["stop"] == ["A", "B", "C", "D"]
+    assert oai["chat_template_kwargs"] == {"enable_thinking": False}
+    assert "tool_choice" not in oai
+    assert oai["messages"][1]["reasoning_content"] == "Internal step"
+    assert oai["messages"][2]["content"] == "[ERROR] 0"
+
+    oai_tools = anthropic_to_openai_request({
+        "model": "claude-sonnet-4-5",
+        "tools": [{"name": "bash", "input_schema": {"type": "object"}}],
+        "tool_choice": {"type": "any", "disable_parallel_tool_use": True},
+        "messages": [{"role": "user", "content": "run"}],
+    })
+    assert oai_tools["tool_choice"] == "required"
+    assert oai_tools["parallel_tool_calls"] is False
+
+    # 2. Keep-alive comments and in-stream error propagation
+    adp = OpenAIToAnthropicStreamAdapter(req_model="ergo-uncensored-exl3-3.08bpw")
+    pre_ping = adp.feed(b": keep-alive\n\n")
+    assert pre_ping == [b": keep-alive\n\n"]
+    evs = adp.feed(b'data: {"id":"chatcmpl-1","choices":[{"delta":{"content":"hi"}}]}\n\n')
+    assert any(b"event: message_start" in e for e in evs)
+    mid_ping = adp.feed(b": keep-alive\n\n")
+    assert any(b"event: ping" in e for e in mid_ping)
+    err_evs = adp.feed(b'data: {"error":{"type":"overloaded","message":"engine busy"}}\n\ndata: [DONE]\n\n')
+    assert any(b"event: error" in e and b'"type":"overloaded_error"' in e for e in err_evs)
+    assert not any(b"event: message_stop" in e for e in err_evs)
+    assert adp.stream_error == "engine busy"
+
+    # 3. Non-stream HTTP error envelope translation
+    env = openai_error_to_anthropic(400, json.dumps({"error": {"message": "context_length_exceeded"}}))
+    assert env == {"type": "error", "error": {"type": "invalid_request_error", "message": "context_length_exceeded"}}
+
+
+def test_dgpp_prometheus_scraping_and_model_alias_and_install_manifest(tmp_path: Path):
+    # 1. Verify dgpp_* Prometheus metrics extraction & spec_tau delta calculation
+    prom1 = """
+dgpp_num_requests_running 2
+dgpp_num_requests_waiting 1
+dgpp_kv_cache_usage_perc 0.42
+dgpp_requests_total 10
+dgpp_prompt_tokens_total 5000
+dgpp_prompt_tokens_cached_total 2000
+dgpp_generation_tokens_total 400
+dgpp_spec_decode_num_drafts_total 100
+dgpp_spec_decode_num_accepted_tokens_total 250
+"""
+    prom2 = """
+dgpp_num_requests_running 1
+dgpp_num_requests_waiting 0
+dgpp_kv_cache_usage_perc 0.50
+dgpp_requests_total 12
+dgpp_prompt_tokens_total 6000
+dgpp_prompt_tokens_cached_total 2500
+dgpp_generation_tokens_total 900
+dgpp_spec_decode_num_drafts_total 200
+dgpp_spec_decode_num_accepted_tokens_total 650
+"""
+    snap1 = extract_prometheus_serving(parse_prometheus(prom1))
+    assert snap1["running"] == 2.0
+    assert snap1["queued"] == 1.0
+    assert snap1["token_usage"] == 0.42
+
+    cluster = load_cluster(str(CLUSTER_JSON))
+    daemon = MirageDaemon(
+        cluster=cluster,
+        db_path=str(tmp_path / "miraged.db"),
+        log_dir=str(tmp_path / "logs"),
+        collect=False,
+        control_enabled=True,
+        start_background=False,
+    )
+    try:
+        daemon.models.register_artifact(
+            artifact_id="art-ergo-unc-test",
+            kind="exl3_weights",
+            name="Ergo Uncensored Test",
+            source_uri="local:///data/models/ergo-uncensored-exl3-3.08bpw",
+            revision="test",
+            sha256="a" * 64,
+            size_bytes=436000000000,
+        )
+        rcp = daemon.models.save_recipe(
+            recipe_id="ergo-uncensored-308",
+            label="Ergo Uncensored",
+            model_family="ergo",
+            served_model="ergo-uncensored-exl3-3.08bpw",
+            base_artifact_id="art-ergo-unc-test",
+            status="staging",
+            deploy={"kind": "containers", "hosts": cluster["host_names"], "containers": [f"ergo-unc-dgpp-r{i}" for i in range(4)],
+                    "health_mode": "prometheus", "health_path": "/health", "metrics_path": "/metrics/prometheus"},
+            runtime_profile={"weights_per_rank_gib": 102.55, "kv_gib_override": 7.5, "mem_floor_gib": 6.0, "openai_only": True, "anthropic_compat": "translate"},
+        )
+        t = [1000.0]
+        bodies = [prom1.encode(), prom2.encode()]
+        idx = [0]
+
+        def fake_http(url: str, timeout: float = 5.0):
+            if url.endswith("/health"):
+                return 200, b'{"status":"ok"}'
+            b = bodies[idx[0]]
+            idx[0] += 1
+            return 200, b
+
+        poller = HealthPoller(cluster=cluster, store=daemon.store, get_active_recipe=lambda: rcp, http=fake_http, clock=lambda: t[0])
+        h1 = poller.poll_once()
+        assert h1["active"] == 2 and h1["queued"] == 1 and h1["busy"] is True
+        assert h1["model"] == "ergo-uncensored-exl3-3.08bpw"
+        assert round(h1["kv_usage_pct"], 1) == 42.0
+        assert round(h1["spec_tau"], 2) == 3.5
+
+        t[0] = 1010.0
+        h2 = poller.poll_once()
+        assert h2["active"] == 1 and h2["queued"] == 0
+        # delta accepted = 400 over delta drafts = 100 -> tau = 1 + 4.0 = 5.0
+        assert round(h2["spec_tau"], 2) == 5.0
+        # 500 gen tokens over 10s = 50 tok/s
+        assert round(h2["last_decode_tok_s"], 1) == 50.0
+
+        # 2. Verify alerts respect mem_crit_gib for dense Ergo recipe
+        alerts_default = evaluate_alerts([{"host": "spark-2a59", "online": True, "mem": {"available_gib": 6.5}}], h2, None)
+        assert len(alerts_default) == 1
+        alerts_ergo = evaluate_alerts([{"host": "spark-2a59", "online": True, "mem": {"available_gib": 6.5}}], h2, None, mem_crit_gib=4.0)
+        assert alerts_ergo == []
+
+        # 3. Verify install.sh includes anthropic_compat.py and probe.py includes ergo-/dsv41-
+        miraged_dir = TP4_DIR / "miraged"
+        assert "anthropic_compat.py" in (miraged_dir / "install.sh").read_text(encoding="utf-8")
+        probe_src = (miraged_dir / "probe.py").read_text(encoding="utf-8")
+        assert "ergo-" in probe_src and "dsv41-" in probe_src and "dgpp-serve" in probe_src
+
+        # 4. Verify gateway model alias rewrite for strict OpenAI-only engine
+        up_srv, seen, up_addr = _start_openai_only_upstream()
+        daemon._active_recipe_override = "ergo-uncensored-308"
+        gw_srv, gw = make_gateway_server(daemon, "127.0.0.1", 0, upstream=up_addr, upstream_key=UPSTREAM_KEY)
+        threading.Thread(target=gw_srv.serve_forever, daemon=True).start()
+        try:
+            tok = "sk-mirage-alias-test"
+            daemon.tenants.register_tenant(tenant_id="alias-user", label="Alias", raw_token=tok)
+            code, _, _ = _post(
+                gw.listen_port,
+                "/v1/messages",
+                {"model": "claude-sonnet-4-5", "max_tokens": 32, "messages": [{"role": "user", "content": "hi"}]},
+                tok,
+            )
+            assert code == 200
+            assert seen[-1][0] == "/v1/chat/completions"
+            assert seen[-1][1]["model"] == "ergo-uncensored-exl3-3.08bpw"
+
+            # OpenAI client passing recipe_id also rewritten to served_model
+            code2, _, _ = _post(
+                gw.listen_port,
+                "/v1/chat/completions",
+                {"model": "ergo-uncensored-308", "max_tokens": 32, "messages": [{"role": "user", "content": "hi"}]},
+                tok,
+            )
+            assert code2 == 200
+            assert seen[-1][1]["model"] == "ergo-uncensored-exl3-3.08bpw"
+        finally:
+            gw_srv.shutdown()
+            gw_srv.server_close()
+            up_srv.shutdown()
+            up_srv.server_close()
     finally:
         daemon.close()
