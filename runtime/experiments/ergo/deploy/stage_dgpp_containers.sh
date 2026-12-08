@@ -101,11 +101,13 @@ docker create \
   -v '/home/null/tp4-ring/bin/lib:/opt/tp4-nccl/lib:ro' \
   -v '/usr/local/cuda/targets/sbsa-linux/lib:/opt/cuda-lib:ro' \
   -v '${MODEL_ROOT}:${MODEL_ROOT}:ro' \
+  -v '/data/dgpp-resident-cache:/data/dgpp-resident-cache:rw' \
+  -v '/data/dgpp-nvme-cache:/data/dgpp-nvme-cache:rw' \
   -e 'LD_PRELOAD=/opt/tp4-nccl/lib/libnccl.so.2' \
   -e 'LD_LIBRARY_PATH=/opt/tp4-nccl/lib:/opt/cuda-lib:/usr/local/cuda/targets/sbsa-linux/lib:/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/lib/aarch64-linux-gnu' \
   -e 'CUDA_DEVICE_MAX_CONNECTIONS=32' \
-  -e 'DGPP_RESIDENT_CACHE=off' \
   -e 'DGPP_TRANSPORT=nccl' \
+  -e 'DGPP_NCCL_TOKEN_PARTITION_MIN_ROWS=8' \
   -e 'DGPP_LOG_LEVEL=info' \
   -e 'NCCL_SOCKET_IFNAME=wlP9s9' \
   -e 'NCCL_IB_HCA==rocep1s0f0,rocep1s0f1,roceP2p1s0f0,roceP2p1s0f1' \
@@ -114,9 +116,10 @@ docker create \
   -e 'NCCL_SWITCHLESS_RING_ONLY=1' \
   -e 'NCCL_ALGO=Ring' \
   -e 'NCCL_PROTO=^LL128' \
+  -e 'NCCL_LL_THRESHOLD=262144' \
   -e 'NCCL_BUFFSIZE=1048576' \
-  -e 'NCCL_MIN_NCHANNELS=2' \
-  -e 'NCCL_MAX_NCHANNELS=2' \
+  -e 'NCCL_MIN_NCHANNELS=4' \
+  -e 'NCCL_MAX_NCHANNELS=4' \
   -e 'NCCL_NET_PLUGIN=none' \
   -e 'NCCL_RUNTIME_CONNECT=0' \
   -e 'NCCL_IB_DISABLE=0' \
@@ -137,7 +140,7 @@ for rank in 0 1 2 3; do
   host="${HOSTS[$rank]}"
   echo "--> Staging binary & configs on ${host} (rank ${rank})"
   run_host "$host" "set -euo pipefail
-mkdir -p '${STAGE_DIR}/bin' '${STAGE_DIR}/configs'
+mkdir -p '${STAGE_DIR}/bin' '${STAGE_DIR}/configs' '/data/dgpp-resident-cache' '/data/dgpp-nvme-cache'
 link_hf() {
   local repo_key=\"\$1\" target=\"\$2\"
   mkdir -p \"${MODEL_ROOT}/hf-cache/models--\${repo_key}/refs\" \"${MODEL_ROOT}/hf-cache/models--\${repo_key}/snapshots\"

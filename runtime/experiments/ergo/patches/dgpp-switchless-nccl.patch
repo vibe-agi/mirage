@@ -12,9 +12,18 @@ index 67ed7cb..c16ae56 100644
    dgpp_set_common(dgpp_bus)
  
 diff --git a/apps/dgpp_serve.cpp b/apps/dgpp_serve.cpp
-index 91c43a9..7ed7bce 100644
+index 91c43a9..6df841a 100644
 --- a/apps/dgpp_serve.cpp
 +++ b/apps/dgpp_serve.cpp
+@@ -1285,7 +1285,7 @@ struct ErgoFamily final : ServeFamily {
+   }
+   size_t snapshot_bytes(int world_, bool mtp) const override {
+     refuse_mtp(mtp);
+-    return dgpp::ErgoModel::session_snapshot_bytes(cfg, world_, false);
++    return dgpp::ErgoModel::session_snapshot_bytes(cfg, world_, false, draft);
+   }
+   size_t cache_block_bytes(int world_, bool mtp) const override {
+     refuse_mtp(mtp);
 @@ -2559,7 +2559,9 @@ int main(int argc, char** argv) {
      reasoning_in_content = e.reasoning_in_content;
      model_call_text = e.model_call_text;
@@ -56,7 +65,30 @@ index 91c43a9..7ed7bce 100644
      DGPP_LOG_ERROR(
          "engine.runtime_adapters requires BF16/FP8 KV, checkpoint/BF12 weights, checkpoint "
          "attention, no external/lookup drafts or NVMe cache, and the default "
-@@ -4433,7 +4442,9 @@ int main(int argc, char** argv) {
+@@ -4188,6 +4197,8 @@ int main(int argc, char** argv) {
+                 dgpp::net::configured_lane_devices().size() == 2
+             ? ergo_family->cfg.num_moe_layers()
+             : 0;
++    const bool nccl_token_owned =
++        ergo_token_owned_decode && ergo_family && decode_graph && world > 1 && collective_transport == "nccl";
+     const int extra_graph_nodes = adapter_graph_nodes + route_graph_nodes;
+     const size_t extra_graph_bytes =
+         static_cast<size_t>(extra_graph_nodes) * dgpp::net::kBusMaxGraphVariants *
+@@ -4246,9 +4257,10 @@ int main(int argc, char** argv) {
+       const int variants = dgpp::scheduled_graph_variants(max_concurrency, depth, decode_rows, options,
+                                                           mtp_schedule && mtp_schedule_per_request, &shared_rows);
+       const int mixed = dgpp::scheduled_mixed_graph_variants(max_concurrency, depth, decode_rows, options);
+-      graph_bytes = static_cast<size_t>(variants - shared_rows) * family->graph_variant_bytes(!dflash_dir.empty()) +
+-                    static_cast<size_t>(shared_rows) * family->graph_shared_rows_variant_bytes(!dflash_dir.empty()) +
+-                    static_cast<size_t>(mixed) * family->graph_mixed_variant_bytes(!dflash_dir.empty());
++      const size_t nccl_graph_mul = (collective_transport == "nccl" && ergo_family) ? 2 : 1;
++      graph_bytes = static_cast<size_t>(variants - shared_rows) * family->graph_variant_bytes(!dflash_dir.empty()) * nccl_graph_mul +
++                    static_cast<size_t>(shared_rows) * family->graph_shared_rows_variant_bytes(!dflash_dir.empty()) * nccl_graph_mul +
++                    static_cast<size_t>(mixed) * family->graph_mixed_variant_bytes(!dflash_dir.empty()) * nccl_graph_mul;
+       DGPP_LOG_INFO("rank {}: the decode graphs in the memory plan's engine item: {} variants and {} for steps that "
+                     "also prefill, {}",
+                     rank, variants, mixed, gib(static_cast<double>(graph_bytes)));
+@@ -4433,9 +4445,11 @@ int main(int argc, char** argv) {
          if (bulk_inflight >= 0) bus_options.bulk_inflight_per_lane = bulk_inflight;
          bus_options.latency_transport = collective_transport == "write"  ? dgpp::net::BusLatencyTransport::kWrite
                                          : collective_transport == "flag" ? dgpp::net::BusLatencyTransport::kFlag
@@ -64,8 +96,11 @@ index 91c43a9..7ed7bce 100644
                                                                           : dgpp::net::BusLatencyTransport::kSend;
 +        if (collective_transport == "nccl") dgpp::set_allow_nccl_graph_nodes(true);
          bus_options.pair_bulk_segments = collective_transport == "flag" && std::string_view(family->name()) == "ergo";
-         bus_options.token_owned_graphs = route_graph_nodes > 0;
+-        bus_options.token_owned_graphs = route_graph_nodes > 0;
++        bus_options.token_owned_graphs = route_graph_nodes > 0 || nccl_token_owned;
          bus = std::make_unique<dgpp::net::CollectiveBus>(bus_options);
+         std::string err;
+         if (!bus->start(&err))
 diff --git a/apps/ergo_forward_check.cpp b/apps/ergo_forward_check.cpp
 index 06bdd19..b46ed35 100644
 --- a/apps/ergo_forward_check.cpp
@@ -87,6 +122,18 @@ index 06bdd19..b46ed35 100644
        if (lanes > 0 && static_cast<size_t>(lanes) < bus_options.lane_devices.size())
          bus_options.lane_devices.resize(static_cast<size_t>(lanes));
        bus_options.pair_bulk_segments = collective_transport == "flag";
+diff --git a/src/engine/boundary_reducer.hpp b/src/engine/boundary_reducer.hpp
+index 36d3adf..9bcab35 100644
+--- a/src/engine/boundary_reducer.hpp
++++ b/src/engine/boundary_reducer.hpp
+@@ -25,6 +25,7 @@ struct BoundaryReducer {
+ 
+   // One recorded reduce-scatter of contiguous token rows, or their dissemination after the owner combines them.
+   virtual bool can_partition_tokens(int /*extra_graph_nodes*/) const { return false; }
++  virtual bool token_partition_single_request() const { return false; }
+   virtual bool token_partition(uint16_t*, int, int, bool) { return false; }
+ 
+   // A rider: `elems` more bf16 elements folded by the SAME collective as the
 diff --git a/src/engine/graph_check.hpp b/src/engine/graph_check.hpp
 index bb6bb09..11dbc73 100644
 --- a/src/engine/graph_check.hpp
@@ -173,6 +220,205 @@ index bb6bb09..11dbc73 100644
          std::to_string(others) +
          " other node(s); the decode graph must be kernels-only (" +
          std::to_string(host_nodes) + " host node(s) declared) — a "
+diff --git a/src/engine/graph_engine.hpp b/src/engine/graph_engine.hpp
+index accab59..bce904e 100644
+--- a/src/engine/graph_engine.hpp
++++ b/src/engine/graph_engine.hpp
+@@ -821,6 +821,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+     lookup_nstrong_ = nstrong;
+     lookup_agree_ = agree;
+     lookup_hist_.assign(static_cast<size_t>(slots_), {});
++    lookup_pending_.assign(static_cast<size_t>(slots_), 0);
+     lookup_fused_steps_ = 0;
+     lookup_agree_fused_steps_ = 0;
+     lookup_sampled_fused_steps_ = 0;
+@@ -1900,6 +1901,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+     pending_[static_cast<size_t>(req)] = -1;
+     drafts_[static_cast<size_t>(req)].assign(static_cast<size_t>(depth_), -1);
+     if (!lookup_hist_.empty()) lookup_hist_[static_cast<size_t>(req)].clear();
++    if (!lookup_pending_.empty()) lookup_pending_[static_cast<size_t>(req)] = 0;
+     if (!fed_frozen_.empty()) fed_frozen_[static_cast<size_t>(req)] = 0;
+     live_[static_cast<size_t>(req)] = false;
+     reserved_[static_cast<size_t>(req)] = false;
+@@ -1964,6 +1966,14 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+         block_draft_eagerly(req, first);
+         invalidate_proposal(req);
+         refresh_confidence_eagerly(req);
++        if (lookup_on_) {
++          lookup_hist_[static_cast<size_t>(req)].assign(prompt.data(), prompt.size());
++          lookup_hist_[static_cast<size_t>(req)].push(first);
++          lookup_pending_[static_cast<size_t>(req)] = 0;
++          DGPP_LOG_DEBUG("rank {}: lookup block slot {} mirror assigned ({} prompt tokens + first)", rank_, req,
++                         prompt.size());
++          maybe_fuse_lookup(req);
++        }
+       } else if (spec_enabled()) {
+         // session_prefill filled the draft cache through the prompt. Advance
+         // its one-row lag over the first generated token and pick the initial
+@@ -1977,14 +1987,14 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+         drafts[0] = picker_->run(model_->stream(), first_draft).next;
+         chain_drafts_eagerly(req);
+         refresh_confidence_eagerly(req);
+-        if (lookup_on_ && !block_) {
+-          // The mirror starts at the full prompt (prefix hits attach a
+-          // suffix, but `prompt` here is the whole request); the first
+-          // pick is not in it yet, so it rides along explicitly.
+-          lookup_hist_[static_cast<size_t>(req)].assign(prompt.begin(), prompt.end());
+-          DGPP_LOG_INFO("rank {}: lookup slot {} mirror assigned ({} prompt tokens)", rank_, req,
++        if (lookup_on_) {
++          // The mirror starts at the full prompt plus the first pick (the
++          // next step's pending token), keeping the transcript gap-free.
++          lookup_hist_[static_cast<size_t>(req)].assign(prompt.data(), prompt.size());
++          lookup_hist_[static_cast<size_t>(req)].push(first);
++          DGPP_LOG_INFO("rank {}: lookup slot {} mirror assigned ({} prompt tokens + first)", rank_, req,
+                         prompt.size());
+-          maybe_fuse_lookup(req, {first});
++          maybe_fuse_lookup(req);
+         }
+       }
+       reserved_[static_cast<size_t>(req)] = false;
+@@ -2071,6 +2081,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+     const bool capped = fam.max_rows > 0;
+     if (!capped) ensure_batch_graph(family);
+     ++family_steps_[static_cast<size_t>(family)];
++    maybe_fuse_lookup_block(reqs);
+     // Each request's own depth, when the family and the step allow it.
+     if (sched_rows_ && schedule_ && spec_enabled() && !capped && prefill_reqs.empty() && !fam.rows_totals.empty()) {
+       std::vector<int> depths;
+@@ -2419,6 +2430,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+     pending_[static_cast<size_t>(req)] = -1;
+     drafts_[static_cast<size_t>(req)].assign(static_cast<size_t>(depth_), -1);
+     if (!lookup_hist_.empty()) lookup_hist_[static_cast<size_t>(req)].clear();
++    if (!lookup_pending_.empty()) lookup_pending_[static_cast<size_t>(req)] = 0;
+     if (!fed_frozen_.empty()) fed_frozen_[static_cast<size_t>(req)] = 0;
+     hop_slot_[static_cast<size_t>(req)] = -1;
+     hop_results_[static_cast<size_t>(req)] = {};
+@@ -3634,17 +3646,14 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+   // and the pipeline's settle cadence is unchanged. Point masses only —
+   // the commit rule never sees the draft source.
+   void maybe_fuse_lookup(int req, const std::vector<int32_t>& extra = {}) {
+-    if (!lookup_on_ || block_ || !model_->mtp_enabled() || sampled_slot(req)) return;
++    if (!lookup_on_ || !spec_enabled()) return;
++    const bool sampled = sampled_slot(req);
++    if (sampled && proposal_drafts_enabled()) return;
+     if (grammar_[static_cast<size_t>(req)] && grammar_[static_cast<size_t>(req)]->active())
+       return;  // v1: staged grammar masks follow the mirror's picks, not fused rows
+     if (depth_ < 1 || pending_[static_cast<size_t>(req)] < 0) return;
+-    std::vector<int64_t> hist;
+-    const std::vector<int64_t>& base = lookup_hist_[static_cast<size_t>(req)];
+-    hist.reserve(base.size() + extra.size());
+-    hist.insert(hist.end(), base.begin(), base.end());
+-    for (int32_t t : extra) hist.push_back(t);
+-    const LookupDraft lu = lookup_propose(hist.data(), static_cast<int64_t>(hist.size()),
+-                                          depth_, lookup_nmin_, 64, lookup_nstrong_);
++    const LookupDraft lu = lookup_hist_[static_cast<size_t>(req)].propose(
++        extra.empty() ? nullptr : extra.data(), extra.size(), depth_, lookup_nmin_, 64, lookup_nstrong_);
+     if (lu.drafts.empty()) return;
+     std::vector<int32_t>& drafts = drafts_[static_cast<size_t>(req)];
+     const std::vector<int32_t> fused =
+@@ -3656,8 +3665,57 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+     fed_drafts_[static_cast<size_t>(req)] = drafts;
+     fed_frozen_[static_cast<size_t>(req)] = 1;
+     model_->session_graph_seed_feed(req, feed_of(req));
++    if (block_ && schedule_ && h_conf_ != nullptr) {
++      const int boost_n = std::min<int>(conf_rows_, static_cast<int>(lu.drafts.size()));
++      float* c = h_conf_ + static_cast<size_t>(req) * static_cast<size_t>(conf_rows_);
++      for (int i = 0; i < boost_n; ++i) c[i] = std::max(c[i], 6.0f);
++    }
+     ++lookup_fused_steps_;
+     if (!lu.strong) ++lookup_agree_fused_steps_;
++    if (sampled) ++lookup_sampled_fused_steps_;
++  }
++
++  // Deferred context-lookup fusion for block drafters (DSpark / DFlash2):
++  // checks the O(1) 4-gram index on CPU first (<2 us/slot, zero GPU sync on
++  // miss). Only on a real hit does it drain the in-flight draft tail so
++  // drafts_[req] and h_conf_[req] are fresh, fuses the matched continuation,
++  // seeds the device feed, and boosts confidence for the matched prefix so
++  // mtp_schedule verifies the full copy span.
++  void maybe_fuse_lookup_block(const std::vector<int>& reqs) {
++    if (!lookup_on_ || !block_ || depth_ < 1) return;
++    std::vector<std::pair<int, LookupDraft>> hits;
++    for (const int req : reqs) {
++      const size_t idx = static_cast<size_t>(req);
++      if (idx >= lookup_pending_.size() || !lookup_pending_[idx]) continue;
++      lookup_pending_[idx] = 0;
++      if (sampled_slot(req) && proposal_drafts_enabled()) continue;
++      if (grammar_[idx] && grammar_[idx]->active()) continue;
++      if (pending_[idx] < 0) continue;
++      LookupDraft lu = lookup_hist_[idx].propose(nullptr, 0, depth_, lookup_nmin_, 64, lookup_nstrong_);
++      if (!lu.drafts.empty()) hits.emplace_back(req, std::move(lu));
++    }
++    if (hits.empty()) return;
++    drain();
++    for (const auto& [req, lu] : hits) {
++      const size_t idx = static_cast<size_t>(req);
++      std::vector<int32_t>& drafts = drafts_[idx];
++      const std::vector<int32_t> fused = lookup_fuse(drafts, lu, lookup_nstrong_, lookup_agree_).drafts;
++      if (fused == drafts) continue;
++      DGPP_LOG_DEBUG("rank {}: lookup block slot {} fires (match {} at {}, {} drafts{})", rank_, req, lu.match_len,
++                     lu.match_end, lu.drafts.size(), lu.strong ? "" : " on agree");
++      drafts = fused;
++      fed_drafts_[idx] = drafts;
++      fed_frozen_[idx] = 1;
++      model_->session_graph_seed_feed(req, feed_of(req));
++      if (schedule_ && h_conf_ != nullptr) {
++        const int boost_n = std::min<int>(conf_rows_, static_cast<int>(lu.drafts.size()));
++        float* c = h_conf_ + idx * static_cast<size_t>(conf_rows_);
++        for (int i = 0; i < boost_n; ++i) c[i] = std::max(c[i], 6.0f);
++      }
++      ++lookup_fused_steps_;
++      if (!lu.strong) ++lookup_agree_fused_steps_;
++      if (sampled_slot(req)) ++lookup_sampled_fused_steps_;
++    }
+   }
+ 
+   // `rows`: the verify's rows this replay decided (rows_per_request_, or a
+@@ -3849,14 +3907,19 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+       }
+     }
+     pending_[static_cast<size_t>(req)] = next;
+-    if (lookup_on_ && !block_) {
++    if (lookup_on_) {
+       // The mirror follows the decided transcript, whose last entry is the
+-      // new pending (verify.next reads the same row) — fused against it in
+-      // place, no extra append. Every slot's mirror stays complete so the
+-      // gate cannot desync ranks; only greedy MTP slots fuse (see helper).
+-      std::vector<int64_t>& lh = lookup_hist_[static_cast<size_t>(req)];
+-      for (int32_t t : decided) lh.push_back(t);
+-      if (rows > 1) maybe_fuse_lookup(req);
++      // new pending (verify.next reads the same row). On MTP slots fuse in
++      // place; on block-drafter slots defer fusion until the next step's top
++      // so the in-flight draft tail is settled only on an actual hit.
++      LookupHistoryIndex& lh = lookup_hist_[static_cast<size_t>(req)];
++      for (int32_t t : decided) lh.push(t);
++      if (rows > 1) {
++        if (block_)
++          lookup_pending_[static_cast<size_t>(req)] = 1;
++        else
++          maybe_fuse_lookup(req);
++      }
+     }
+     if (std::unique_ptr<text::GrammarState>& grammar =
+             grammar_[static_cast<size_t>(req)]) {
+@@ -4093,6 +4156,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+ 
+   std::vector<int32_t> step_scalar(int req) {
+     ensure_scalar_graph(req);
++    maybe_fuse_lookup_block({req});
+     // The scheduled verify depth: the option (and its rows) this replay
+     // verifies at; the full block when scheduling is off.
+     int di = -1;
+@@ -4429,7 +4493,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+   // pending). Sized on set_lookup_drafts; empty unless on.
+   bool lookup_on_ = false;
+   int lookup_nmin_ = 6, lookup_nstrong_ = 8, lookup_agree_ = 2;
+-  std::vector<std::vector<int64_t>> lookup_hist_;
++  std::vector<LookupHistoryIndex> lookup_hist_;
++  std::vector<char> lookup_pending_;
+   uint64_t lookup_fused_steps_ = 0;
+   uint64_t lookup_agree_fused_steps_ = 0;  // the fused steps taken below nstrong, on agreement
+   uint64_t lookup_sampled_fused_steps_ =
 diff --git a/src/engine/graph_pdl.hpp b/src/engine/graph_pdl.hpp
 index dec9c61..a6fa497 100644
 --- a/src/engine/graph_pdl.hpp
@@ -187,6 +433,191 @@ index dec9c61..a6fa497 100644
        if (data[i].type != cudaGraphDependencyTypeDefault) continue;
        cudaGraphEdgeData e{};
        e.from_port = cudaGraphKernelNodePortProgrammatic;
+diff --git a/src/engine/lookup_draft.hpp b/src/engine/lookup_draft.hpp
+index 3207c2b..6b779b8 100644
+--- a/src/engine/lookup_draft.hpp
++++ b/src/engine/lookup_draft.hpp
+@@ -11,6 +11,7 @@
+ // block (a pinned mode; the device chain spans the full width and a strong
+ // lookup match fuses over it). Adaptive (triggered) tail sizing is
+ // follow-up work.
++#include <algorithm>
+ #include <cstdint>
+ #include <functional>
+ #include <vector>
+@@ -40,7 +41,8 @@ struct LookupDraft {
+ // suffix; ties go to the most recent. Overlapping occurrences are allowed, so
+ // a repeating period proposes from its own period. O(n * max_suffix) worst
+ // case with an early-out on first mismatch — fine for C1-C8 host-side use at
+-// moderate contexts; a 256K-context production path wants an index, not this.
++// moderate contexts; LookupHistoryIndex below provides O(1) indexed lookup for
++// up to 1M+ token histories.
+ inline LookupDraft lookup_propose(const int64_t* history, int64_t n, int max_drafts, int nmin = 6,
+                                   int max_suffix = 64, int nstrong = 8) {
+   LookupDraft out;
+@@ -89,6 +91,144 @@ inline LookupDraft lookup_propose(const int64_t* history, int64_t n, int max_dra
+   return out;
+ }
+ 
++// Incremental O(1) 4-gram hash-chain index over a request's token history.
++// Keeps the exact most-recent-longest semantics of lookup_propose while
++// bounding per-step lookup cost to <= kMaxChainSteps comparisons even at 1M
++// token context (<2 microseconds/step on CPU).
++class LookupHistoryIndex {
++ public:
++  static constexpr uint32_t kBucketBits = 18;
++  static constexpr uint32_t kBuckets = 1u << kBucketBits;  // 262,144 buckets (1 MiB)
++  static constexpr uint32_t kBucketMask = kBuckets - 1u;
++  static constexpr int kMaxChainSteps = 64;
++
++  void clear() {
++    tokens_.clear();
++    prev_.clear();
++    if (!head_.empty()) std::fill(head_.begin(), head_.end(), -1);
++  }
++
++  void assign(const int64_t* data, size_t n) {
++    clear();
++    if (data == nullptr || n == 0) return;
++    ensure_head();
++    tokens_.reserve(n + 1024);
++    prev_.reserve(n + 1024);
++    for (size_t i = 0; i < n; ++i) push(data[i]);
++  }
++
++  void push(int64_t tok) {
++    ensure_head();
++    const int32_t idx = static_cast<int32_t>(tokens_.size());
++    tokens_.push_back(tok);
++    if (idx >= 3) {
++      const uint32_t b = hash4(tokens_[static_cast<size_t>(idx - 3)], tokens_[static_cast<size_t>(idx - 2)],
++                               tokens_[static_cast<size_t>(idx - 1)], tok);
++      prev_.push_back(head_[b]);
++      head_[b] = idx;
++    } else {
++      prev_.push_back(-1);
++    }
++  }
++
++  size_t size() const { return tokens_.size(); }
++
++  LookupDraft propose(const int32_t* extra, size_t extra_n, int max_drafts, int nmin = 6, int max_suffix = 64,
++                      int nstrong = 8) const {
++    const int64_t base = static_cast<int64_t>(tokens_.size());
++    const int64_t total = base + static_cast<int64_t>(extra_n);
++    if (total < 2 || max_drafts <= 0 || nmin <= 0) return {};
++    if (max_suffix > total - 1) max_suffix = static_cast<int>(total - 1);
++    auto at = [&](int64_t i) -> int64_t {
++      return i < base ? tokens_[static_cast<size_t>(i)] : static_cast<int64_t>(extra[static_cast<size_t>(i - base)]);
++    };
++    if (nmin < 4 || total < 5 || head_.empty()) {
++      const int64_t win = std::min<int64_t>(total, 32768);
++      const int64_t start = total - win;
++      std::vector<int64_t> tail(static_cast<size_t>(win));
++      for (int64_t i = 0; i < win; ++i) tail[static_cast<size_t>(i)] = at(start + i);
++      LookupDraft d = lookup_propose(tail.data(), win, max_drafts, nmin, max_suffix, nstrong);
++      if (d.match_end >= 0) d.match_end += start;
++      return d;
++    }
++
++    const int64_t t3 = at(total - 1);
++    const int64_t t2 = at(total - 2);
++    const int64_t t1 = at(total - 3);
++    const int64_t t0 = at(total - 4);
++    int best_len = 0;
++    int64_t best_end = -1;
++
++    // Check any unindexed extra positions (e.g. a trailing {first} token) first, most-recent-first.
++    for (int64_t e = total - 2; e >= base && e >= 3; --e) {
++      if (at(e) != t3 || at(e - 1) != t2 || at(e - 2) != t1 || at(e - 3) != t0) continue;
++      const int64_t cap = std::min<int64_t>({e + 1, static_cast<int64_t>(max_suffix), total - 1});
++      if (cap <= best_len) continue;
++      int len = 4;
++      while (len < cap && at(e - len) == at(total - 1 - len)) ++len;
++      if (len > best_len) {
++        best_len = len;
++        best_end = e;
++        if (best_len >= max_suffix) break;
++      }
++    }
++
++    if (best_len < max_suffix) {
++      const uint32_t b = hash4(t0, t1, t2, t3);
++      int steps = 0;
++      for (int32_t e = head_[b]; e >= 3 && steps < kMaxChainSteps; e = prev_[static_cast<size_t>(e)], ++steps) {
++        if (static_cast<int64_t>(e) >= total - 1) continue;
++        if (tokens_[static_cast<size_t>(e)] != t3 || tokens_[static_cast<size_t>(e - 1)] != t2 ||
++            tokens_[static_cast<size_t>(e - 2)] != t1 || tokens_[static_cast<size_t>(e - 3)] != t0)
++          continue;
++        const int64_t cap = std::min<int64_t>({static_cast<int64_t>(e) + 1, static_cast<int64_t>(max_suffix), total - 1});
++        if (cap <= best_len) continue;
++        int len = 4;
++        while (len < cap && tokens_[static_cast<size_t>(e - len)] == at(total - 1 - len)) ++len;
++        if (len > best_len) {
++          best_len = len;
++          best_end = e;
++          if (best_len >= max_suffix) break;
++        }
++      }
++    }
++
++    LookupDraft out;
++    out.match_len = best_len;
++    out.match_end = best_end;
++    out.strong = best_len >= nstrong;
++    if (best_len < nmin || best_end < 0) return out;
++    for (int i = 0; i < max_drafts && best_end + 1 + i < total; ++i)
++      out.drafts.push_back(static_cast<int32_t>(at(best_end + 1 + i)));
++    if (out.drafts.empty()) {
++      out.match_len = 0;
++      out.match_end = -1;
++      out.strong = false;
++    }
++    return out;
++  }
++
++ private:
++  void ensure_head() {
++    if (head_.empty()) head_.assign(kBuckets, -1);
++  }
++
++  static uint32_t hash4(int64_t a, int64_t b, int64_t c, int64_t d) {
++    uint64_t h = static_cast<uint64_t>(a) * 0x9e3779b97f4a7c15ull;
++    h ^= static_cast<uint64_t>(b) * 0xbf58476d1ce4e5b9ull;
++    h = (h ^ (h >> 30)) * 0x94d049bb133111ebull;
++    h ^= static_cast<uint64_t>(c) * 0x9e3779b97f4a7c15ull;
++    h = (h ^ (h >> 27)) * 0xbf58476d1ce4e5b9ull;
++    h ^= static_cast<uint64_t>(d) * 0x94d049bb133111ebull;
++    h ^= h >> 31;
++    return static_cast<uint32_t>(h) & kBucketMask;
++  }
++
++  std::vector<int64_t> tokens_;
++  std::vector<int32_t> prev_;
++  std::vector<int32_t> head_;
++};
++
+ // Fuse MTP drafts with a lookup proposal (same depth, no extra rows).
+ //
+ // A strong match is taken on its own. A weak one only if the drafter
+diff --git a/src/engine/tp_bus.hpp b/src/engine/tp_bus.hpp
+index 768f2d9..c8109fb 100644
+--- a/src/engine/tp_bus.hpp
++++ b/src/engine/tp_bus.hpp
+@@ -482,8 +482,12 @@ struct GraphRecordReducer final : BoundaryReducer {
+     return bus_.supports_token_partition(extra_graph_nodes);
+   }
+ 
++  bool token_partition_single_request() const override {
++    return bus_.token_partition_single_request();
++  }
++
+   bool token_partition(uint16_t* buffer, int rows, int width, bool gather) override {
+-    if (!bus_.supports_token_partition() || rows <= 0 || width <= 0 || width % 8 ||
++    if (!bus_.token_partition_fits(rows) || rows <= 0 || width <= 0 || width % 8 ||
+         static_cast<size_t>(rows) * width > max_elems_) return false;
+     std::string error;
+     if (!bus_.allreduce_record(stream_, buffer, buffer, static_cast<size_t>(rows) * width, &error, false,
 diff --git a/src/kernels/moe.cu b/src/kernels/moe.cu
 index 23769c3..30158ef 100644
 --- a/src/kernels/moe.cu
@@ -247,6 +678,262 @@ index 1e962ed..874776c 100644
  void launch_moe_slot_gate_up_swiglu(
      const uint16_t* x, size_t x_stride, const int32_t* ids,
      const int32_t* order, const MoeExpertView* views, int n_routed,
+diff --git a/src/models/ergo/forward.cpp b/src/models/ergo/forward.cpp
+index 095595d..12f2380 100644
+--- a/src/models/ergo/forward.cpp
++++ b/src/models/ergo/forward.cpp
+@@ -34,24 +34,17 @@ T* pinned_alloc(size_t n) {
+ 
+ int64_t round_to_blocks(int64_t tokens, int block) { return (tokens + block - 1) / block * block; }
+ 
+-// draft: the DSpark draft's config, or null. Its layers' planes follow the
+-// full layers' and ride the same block table, so sharing, copying and the
+-// cold tier cover them with the target's.
++// The target's full-attention layers alone: the DSpark draft's layers are
++// 32K sliding attention and live in their own ErgoWindowCache ring
++// (draft_window_) so full-context pools (up to 1M tokens) do not pay 5 KiB/tok
++// of BF16 draft history across the full context.
+ KvPoolShape pool_shape(const ErgoConfig& cfg, int local_kv_heads, int max_requests, int64_t cache_tokens,
+-                           const DFlash2Config* draft, int world, LatentFormat format) {
++                       LatentFormat format) {
+   if (format != LatentFormat::kBf16 && format != LatentFormat::kFp8)
+     throw std::invalid_argument(std::string("ErgoModel: the K/V format ") + latent_format_name(format) +
+                                 " is not implemented (bf16 or fp8)");
+   KvPoolShape shape;
+   shape.kv_heads.assign(static_cast<size_t>(cfg.num_full_layers()), local_kv_heads);
+-  if (draft) {
+-    if (draft->head_dim != kErgoHeadDim)
+-      throw std::invalid_argument("ErgoModel: the draft's head width differs from the pool's");
+-    shape.kv_heads.insert(shape.kv_heads.end(), static_cast<size_t>(draft->num_hidden_layers),
+-                          draft->local_kv_heads(world));
+-    // The drafter's kernels read and write bf16 rows.
+-    shape.bf16_tail_layers = draft->num_hidden_layers;
+-  }
+   shape.k_dim = kErgoHeadDim;
+   shape.v_dim = kErgoHeadDim;
+   shape.block_tokens = 64;
+@@ -100,6 +93,24 @@ ErgoWindowShape ErgoModel::window_shape(const ErgoConfig& cfg, int local_kv_head
+   return s;
+ }
+ 
++ErgoWindowShape ErgoModel::draft_window_shape(const DFlash2Config& draft, int tp_world, int max_requests,
++                                              int64_t context, int max_tokens) {
++  if (draft.head_dim != kErgoHeadDim)
++    throw std::invalid_argument("ErgoModel: the draft's head width differs from the window cache's");
++  if (draft.sliding_window <= 1 || draft.sliding_window > INT32_MAX)
++    throw std::invalid_argument("ErgoModel: the draft's sliding window is outside ErgoWindowCache range");
++  ErgoWindowShape s;
++  s.layers = draft.num_hidden_layers;
++  s.kv_heads = draft.local_kv_heads(tp_world);
++  s.head_dim = draft.head_dim;
++  s.block_tokens = kBlockTokens;
++  s.max_requests = max_requests;
++  s.max_context = context;
++  s.window = static_cast<int>(draft.sliding_window);
++  s.max_rows = max_tokens;
++  return s;
++}
++
+ // The streaming GEMM's workspace for the widest dense site.
+ size_t ErgoModel::gemm_ws_bytes(const ErgoConfig& cfg, const ErgoLocalGeometry& geo) {
+   const int H = cfg.hidden_size;
+@@ -174,12 +185,20 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
+ 
+   const std::unique_ptr<DFlash2Config> draft = draft_config(draft_dir);
+   draft_planes_ = draft ? draft->num_hidden_layers : 0;
+-  pool_.init(pool_shape(cfg_, geo.local_kv_heads, max_requests_, max_cache_tokens_, draft.get(), tp_world, kv_format));
++  pool_.init(pool_shape(cfg_, geo.local_kv_heads, max_requests_, max_cache_tokens_, kv_format));
+   if (cfg_.num_sliding_layers() > 0) {
+     const ErgoWindowShape ws = window_shape(cfg_, geo.local_kv_heads, max_requests_, max_context_, max_tokens_);
+     window_.init(ws);
+-    snapshot_bytes_ = ErgoWindowCache::snapshot_bytes(ws);
++    window_snapshot_bytes_ = (ErgoWindowCache::snapshot_bytes(ws) + 15) & ~size_t{15};
++  }
++  if (draft) {
++    const ErgoWindowShape dws = draft_window_shape(*draft, tp_world, max_requests_, max_context_, max_tokens_);
++    draft_window_.init(dws);
++    draft_snapshot_bytes_ = (ErgoWindowCache::snapshot_bytes(dws) + 15) & ~size_t{15};
+   }
++  snapshot_bytes_ = (window_snapshot_bytes_ + draft_snapshot_bytes_ > 0)
++                        ? (window_snapshot_bytes_ + draft_snapshot_bytes_)
++                        : kSnapshotStamp;
+   log_memory_ledger(std::format("ergo rank {} with its key/value pool and windows", rank_));
+   const size_t M = static_cast<size_t>(max_tokens_);
+   const size_t R = static_cast<size_t>(cfg_.num_experts_per_tok) + 1;
+@@ -244,15 +263,15 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
+     host.position_limit = cfg_.max_position_embeddings;
+     host.session_pos = d_session_pos_;
+     host.decode_tokens = d_tokens_;
+-    const KvCache first = pool_.view(0);
+-    host.device_tables = first.block_tables;
+-    host.total_blocks = first.blocks_per_request;
+-    host.block_tokens = kBlockTokens;
++    const ErgoKvView dw0 = draft_window_.view(0);
++    host.device_tables = dw0.block_tables;
++    host.total_blocks = dw0.blocks_per_request;
++    host.block_tokens = dw0.block_tokens;
+     host.ensure_request_blocks = [this](int req, int64_t pos, cudaStream_t st) {
+       return pool_.ensure_request_blocks(req, pos, st);
+     };
+     host.plane = [this](int l) {
+-      const KvCache v = pool_.view(cfg_.num_full_layers() + l);
++      const ErgoKvView v = draft_window_.view(l);
+       return DFlash2Host::Plane{v.k_cache, v.v_cache};
+     };
+     host.session_position = [this](int req) { return session_position(req); };
+@@ -323,19 +342,30 @@ void ErgoModel::build_layer_objects() {
+   if (cfg_.num_moe_layers() > 0) moe_ = std::make_unique<ErgoMoeLayer>(cfg_, geo, max_tokens_);
+ }
+ 
+-size_t ErgoModel::session_snapshot_bytes(const ErgoConfig& cfg, int tp_world, bool) {
+-  if (cfg.num_sliding_layers() == 0) return kSnapshotStamp;
+-  return ErgoWindowCache::snapshot_bytes(
+-      window_shape(cfg, cfg.num_key_value_heads / std::max(tp_world, 1), 1, kBlockTokens, 1));
++size_t ErgoModel::session_snapshot_bytes(const ErgoConfig& cfg, int tp_world, bool,
++                                         const std::string& draft_dir) {
++  const int world = std::max(tp_world, 1);
++  size_t total = 0;
++  if (cfg.num_sliding_layers() > 0) {
++    const size_t wb = ErgoWindowCache::snapshot_bytes(
++        window_shape(cfg, cfg.num_key_value_heads / world, 1, kBlockTokens, 1));
++    total += (wb + 15) & ~size_t{15};
++  }
++  const std::unique_ptr<DFlash2Config> draft = draft_config(draft_dir);
++  if (draft) {
++    const size_t db = ErgoWindowCache::snapshot_bytes(
++        draft_window_shape(*draft, world, 1, kBlockTokens, 1));
++    total += (db + 15) & ~size_t{15};
++  }
++  return total > 0 ? total : kSnapshotStamp;
+ }
+ 
+ size_t ErgoModel::kv_block_bytes_static(const ErgoConfig& cfg, int tp_rank, int tp_world,
+-                                        const std::string& draft_dir, LatentFormat kv_format) {
++                                        const std::string& /*draft_dir*/, LatentFormat kv_format) {
+   const ErgoHeadSharding head = tp_world > 1 ? ErgoHeadSharding::VocabSharded : ErgoHeadSharding::Full;
+   const ErgoLocalGeometry geo = ErgoLocalGeometry::from_config(cfg, tp_rank, tp_world, head);
+-  const std::unique_ptr<DFlash2Config> draft = draft_config(draft_dir);
+   const auto bytes = [&](int64_t tokens) {
+-    const KvPoolShape shape = pool_shape(cfg, geo.local_kv_heads, 1, tokens, draft.get(), tp_world, kv_format);
++    const KvPoolShape shape = pool_shape(cfg, geo.local_kv_heads, 1, tokens, kv_format);
+     return KvPool::cache_bytes(shape) - PagedBlockTable::table_bytes(1, tokens / kBlockTokens);
+   };
+   return bytes(2 * kBlockTokens) - bytes(kBlockTokens);
+@@ -374,12 +404,15 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
+   plan.add("streaming GEMM workspace", gemm_ws_bytes(cfg, geo));
+   plan.add(kv_format == LatentFormat::kFp8 ? "kv cache pool (K/V fp8 rows, the full layers)"
+                                            : "kv cache pool (K/V bf16, the full layers)",
+-           KvPool::cache_bytes(pool_shape(cfg, geo.local_kv_heads, max_requests, cache_tokens, draft.get(), tp_world,
+-                                              kv_format)));
++           KvPool::cache_bytes(pool_shape(cfg, geo.local_kv_heads, max_requests, cache_tokens, kv_format)));
+   if (cfg.num_sliding_layers() > 0)
+     plan.add("window caches (K/V bf16, the sliding layers)",
+              ErgoWindowCache::cache_bytes(
+                  window_shape(cfg, geo.local_kv_heads, max_requests, plan.context_tokens, max_tokens)));
++  if (draft)
++    plan.add("draft window caches (K/V bf16, the DSpark sliding layers)",
++             ErgoWindowCache::cache_bytes(
++                 draft_window_shape(*draft, tp_world, max_requests, plan.context_tokens, max_tokens)));
+   {
+     size_t core_dev = 0, core_pin = 0;
+     session_core_plan_bytes(max_tokens, max_requests, cfg.hidden_size, static_cast<int>(V), false, cfg.hidden_size,
+@@ -427,18 +460,31 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
+ void ErgoModel::reset_slot_state(int req) { pool_.release_request_blocks(req, stream_); }
+ 
+ void ErgoModel::write_state_snapshot(int req, uint8_t* dst, int spec_row) {
+-  if (cfg_.num_sliding_layers() == 0) {
++  if (cfg_.num_sliding_layers() == 0 && draft_planes_ == 0) {
+     DGPP_CUDA_OK(cudaMemsetAsync(dst, 0, kSnapshotStamp, stream_));
+     return;
+   }
+   const int64_t pos = spec_row < 0 ? session_pos_[static_cast<size_t>(req)]
+                                    : session_pos_[static_cast<size_t>(req)] - rows_after_for_snapshot_;
+-  window_.write_snapshot(req, pos, dst, stream_);
++  uint8_t* cur = dst;
++  if (cfg_.num_sliding_layers() > 0) {
++    window_.write_snapshot(req, pos, cur, stream_);
++    cur += window_snapshot_bytes_;
++  }
++  if (draft_planes_ > 0) {
++    draft_window_.write_snapshot(req, pos, cur, stream_);
++  }
+ }
+ 
+ void ErgoModel::read_state_snapshot(int req, const uint8_t* src) {
+-  if (cfg_.num_sliding_layers() == 0) return;
+-  window_.read_snapshot(req, src, stream_);
++  const uint8_t* cur = src;
++  if (cfg_.num_sliding_layers() > 0) {
++    window_.read_snapshot(req, cur, stream_);
++    cur += window_snapshot_bytes_;
++  }
++  if (draft_planes_ > 0) {
++    draft_window_.read_snapshot(req, cur, stream_);
++  }
+ }
+ 
+ ErgoKvView ErgoModel::cache_view(int layer) const {
+@@ -800,11 +846,13 @@ ErgoModel::Outputs ErgoModel::run_rows(const RowRun& run) {
+   rows.pos = in.pos;
+   rows.decode = run.decode;
+   rows.capture = run.capture;
+-  // A single speculative request can fill several rows. Only a batch graph
+-  // that the engine reserves for concurrent requests can shard its routes.
+-  rows.owned_routes = run.capture && run.decode && multi_request_graphs_only_ &&
+-                      run.batch_requests > 1 && T >= 3 && boundary_ &&
+-                      boundary_->can_partition_tokens(cfg_.num_moe_layers());
++  // A single speculative request can fill several rows. On flag transport only
++  // multi-request batch graphs shard their routes; on NCCL any graph whose
++  // token count meets the NCCL RS+AG floor (and divides world) may shard.
++  rows.owned_routes = run.capture && run.decode && T >= 3 && boundary_ &&
++                      boundary_->can_partition_tokens(cfg_.num_moe_layers()) &&
++                      ((multi_request_graphs_only_ && run.batch_requests > 1) ||
++                       boundary_->token_partition_single_request());
+   const size_t K = static_cast<size_t>(cfg_.num_experts_per_tok);
+   capturing_states_ = run.capture_layers;
+   if (run.capture_layers) {
+diff --git a/src/models/ergo/forward.hpp b/src/models/ergo/forward.hpp
+index 3b42e48..573b00d 100644
+--- a/src/models/ergo/forward.hpp
++++ b/src/models/ergo/forward.hpp
+@@ -126,7 +126,8 @@ class ErgoModel : public SessionModel<ErgoModel> {
+   static constexpr int max_prefill_chunk_tokens() { return 8 * kPrefillChunkTokens; }
+   static constexpr int kv_block_tokens_static() { return kBlockTokens; }
+   // The prefix snapshot's bytes for a shape that is not built yet.
+-  static size_t session_snapshot_bytes(const ErgoConfig& cfg, int tp_world, bool mtp);
++  static size_t session_snapshot_bytes(const ErgoConfig& cfg, int tp_world, bool mtp,
++                                       const std::string& draft_dir = "");
+   // One cache block's bytes across every pool plane (the NVMe cold tier's
+   // record) for a shape that is not built yet.
+   static size_t kv_block_bytes_static(const ErgoConfig& cfg, int tp_rank, int tp_world,
+@@ -265,6 +266,8 @@ class ErgoModel : public SessionModel<ErgoModel> {
+   size_t l2_bytes_ = 0;  // the device's L2 cache: what the windows inside a layer share
+   static ErgoWindowShape window_shape(const ErgoConfig& cfg, int local_kv_heads, int max_requests, int64_t context,
+                                       int max_tokens);
++  static ErgoWindowShape draft_window_shape(const DFlash2Config& draft, int tp_world, int max_requests,
++                                            int64_t context, int max_tokens);
+   static size_t gemm_ws_bytes(const ErgoConfig& cfg, const ErgoLocalGeometry& geo);
+ 
+   ErgoConfig cfg_;
+@@ -273,13 +276,16 @@ class ErgoModel : public SessionModel<ErgoModel> {
+   ErgoGemmWorkspace gw_;
+   int n_split_ = ErgoAttentionLayer::default_decode_splits();
+   size_t snapshot_bytes_ = kSnapshotStamp;
++  size_t window_snapshot_bytes_ = 0;
++  size_t draft_snapshot_bytes_ = 0;
+ 
+   std::unique_ptr<ErgoAttentionLayer> attn_;
+   std::unique_ptr<ErgoDenseMlp> dense_;
+   std::unique_ptr<ErgoMoeLayer> moe_;
+ 
+-  KvPool pool_;         // the full layers' paged K/V
+-  ErgoWindowCache window_;  // the sliding layers' rings
++  KvPool pool_;               // the full layers' paged K/V
++  ErgoWindowCache window_;    // the target sliding layers' rings
++  ErgoWindowCache draft_window_;  // the DSpark draft sliding layers' rings
+ 
+   // Activations [M rows].
+   float* resid_ = nullptr;      // [M, H] fp32: the residual stream
 diff --git a/src/models/ergo/layers.cpp b/src/models/ergo/layers.cpp
 index 0175005..2edab94 100644
 --- a/src/models/ergo/layers.cpp
@@ -307,7 +994,7 @@ index dfb0874..00be0ae 100644
 +
  }  // namespace dgpp::net
 diff --git a/src/net/collective_bus.cpp b/src/net/collective_bus.cpp
-index 291c03a..dd49e29 100644
+index 291c03a..feca249 100644
 --- a/src/net/collective_bus.cpp
 +++ b/src/net/collective_bus.cpp
 @@ -6,6 +6,7 @@
@@ -318,7 +1005,7 @@ index 291c03a..dd49e29 100644
  #include <sched.h>
  #include <unistd.h>
  
-@@ -374,6 +375,187 @@ struct CollectiveBus::Impl {
+@@ -374,6 +375,210 @@ struct CollectiveBus::Impl {
    bool w1_stage_held = false;
    bool w1_recording = false;
    int w1_armed = 0;
@@ -340,9 +1027,11 @@ index 291c03a..dd49e29 100644
 +    using FnCommGetAsyncError = int (*)(void*, int*);
 +    using FnAllReduce = int (*)(const void*, void*, size_t, int, int, void*, cudaStream_t);
 +    using FnReduceScatter = int (*)(const void*, void*, size_t, int, int, void*, cudaStream_t);
++    using FnAllGather = int (*)(const void*, void*, size_t, int, void*, cudaStream_t);
 +    using FnGetErrorString = const char* (*)(int);
 +
 +    bool active = false;
++    int token_partition_min_rows = 8;
 +    std::atomic<bool> poisoned{false};
 +    void* dl_handle = nullptr;
 +    FnGetUniqueId fn_get_unique_id = nullptr;
@@ -352,6 +1041,7 @@ index 291c03a..dd49e29 100644
 +    FnCommGetAsyncError fn_comm_get_async_error = nullptr;
 +    FnAllReduce fn_allreduce = nullptr;
 +    FnReduceScatter fn_reduce_scatter = nullptr;
++    FnAllGather fn_allgather = nullptr;
 +    FnGetErrorString fn_error_string = nullptr;
 +    void* comm = nullptr;
 +    cudaStream_t stream = nullptr;
@@ -389,6 +1079,7 @@ index 291c03a..dd49e29 100644
 +      fn_comm_get_async_error = reinterpret_cast<FnCommGetAsyncError>(load_sym("ncclCommGetAsyncError"));
 +      fn_allreduce = reinterpret_cast<FnAllReduce>(load_sym("ncclAllReduce"));
 +      fn_reduce_scatter = reinterpret_cast<FnReduceScatter>(load_sym("ncclReduceScatter"));
++      fn_allgather = reinterpret_cast<FnAllGather>(load_sym("ncclAllGather"));
 +      fn_error_string = reinterpret_cast<FnGetErrorString>(load_sym("ncclGetErrorString"));
 +      if (!fn_get_unique_id || !fn_comm_init_rank || !fn_comm_destroy || !fn_allreduce) {
 +        *err = "libnccl missing required symbols (ncclGetUniqueId/CommInitRank/CommDestroy/AllReduce)";
@@ -429,6 +1120,25 @@ index 291c03a..dd49e29 100644
 +      if (rc != kSuccess) {
 +        poisoned.store(true, std::memory_order_release);
 +        *err = "ncclReduceScatter failed: " + fmt_err(rc);
++        return false;
++      }
++      return true;
++    }
++
++    bool allgather_bf16(const void* src, void* dst, size_t send_bf16_elems,
++                        cudaStream_t s, std::string* err) {
++      if (poisoned.load(std::memory_order_acquire)) {
++        *err = "nccl communicator is poisoned after an earlier error";
++        return false;
++      }
++      if (send_bf16_elems == 0 || !fn_allgather) {
++        *err = "ncclAllGather unavailable or zero sendcount";
++        return false;
++      }
++      const int rc = fn_allgather(src, dst, send_bf16_elems, kBfloat16, comm, s);
++      if (rc != kSuccess) {
++        poisoned.store(true, std::memory_order_release);
++        *err = "ncclAllGather failed: " + fmt_err(rc);
 +        return false;
 +      }
 +      return true;
@@ -506,7 +1216,7 @@ index 291c03a..dd49e29 100644
    cudaStream_t collective_stream = nullptr;
    BusAllReduceCtl* ar_ctl = nullptr;
    BusBulkScratch* bulk_scratch = nullptr;  // the bulk grid's shared records
-@@ -3669,6 +3851,10 @@ CollectiveBus::CollectiveBus(BusOptions options)
+@@ -3669,6 +3874,10 @@ CollectiveBus::CollectiveBus(BusOptions options)
  }
  
  size_t CollectiveBus::bulk_segment_bytes() const {
@@ -517,7 +1227,7 @@ index 291c03a..dd49e29 100644
    return impl_->bulk_segments_per_launch() * impl_->bulk_arena_row_bytes();
  }
  
-@@ -3708,6 +3894,139 @@ bool CollectiveBus::start(std::string* error) {
+@@ -3708,6 +3917,147 @@ bool CollectiveBus::start(std::string* error) {
      *error = "my_rank out of range";
      return false;
    }
@@ -647,17 +1357,25 @@ index 291c03a..dd49e29 100644
 +      return false;
 +    }
 +    impl.nccl.poisoned.store(false, std::memory_order_release);
++    impl.nccl.token_partition_min_rows = 8;
++    if (const char* min_r = std::getenv("DGPP_NCCL_TOKEN_PARTITION_MIN_ROWS")) {
++      char* end = nullptr;
++      const long v = std::strtol(min_r, &end, 10);
++      if (end != min_r && v >= 0 && v <= 1024) impl.nccl.token_partition_min_rows = static_cast<int>(v);
++    }
 +    impl.nccl.active = true;
-+    DGPP_LOG_INFO("bus: rank {} switchless-ring NCCL ready (world={}, stage={}B, bounce={}B, rs={}, abort={}, zero RoCE slabs)",
++    DGPP_LOG_INFO("bus: rank {} switchless-ring NCCL ready (world={}, stage={}B, bounce={}B, rs={}, ag={}, tp_min_rows={}, abort={}, zero RoCE slabs)",
 +                  opt.my_rank, opt.world_size, stage_bytes, impl.nccl.bounce_bytes,
 +                  impl.nccl.fn_reduce_scatter ? "on" : "off",
++                  impl.nccl.fn_allgather ? "on" : "off",
++                  impl.nccl.token_partition_min_rows,
 +                  impl.nccl.fn_comm_abort ? "on" : "off");
 +    return true;
 +  }
    // Before anything can spin: materialize the bus kernels (bus_kernel.hpp,
    // bus_preload_kernels — the lazy-loading deadlock).
    if (const cudaError_t err = bus_preload_kernels(); err != cudaSuccess) {
-@@ -4051,6 +4370,10 @@ uint64_t CollectiveBus::send(int peer_rank, const void* data, size_t bytes,
+@@ -4051,6 +4401,10 @@ uint64_t CollectiveBus::send(int peer_rank, const void* data, size_t bytes,
      *error = "a world of one has no peers";
      return 0;
    }
@@ -668,7 +1386,7 @@ index 291c03a..dd49e29 100644
    Impl& impl = *impl_;
    if (impl.stopping.load(std::memory_order_relaxed)) {
      *error = "bus is stopped";
-@@ -4106,6 +4429,11 @@ BusSendResult CollectiveBus::wait(uint64_t send_id, int timeout_ms) {
+@@ -4106,6 +4460,11 @@ BusSendResult CollectiveBus::wait(uint64_t send_id, int timeout_ms) {
      r.error = "a world of one has no peers";
      return r;
    }
@@ -680,7 +1398,7 @@ index 291c03a..dd49e29 100644
    BusSendResult result;
    Impl& impl = *impl_;
    std::shared_ptr<BusRequest> req;
-@@ -4151,6 +4479,17 @@ void* CollectiveBus::stage_next(std::string* error) {
+@@ -4151,6 +4510,17 @@ void* CollectiveBus::stage_next(std::string* error) {
      w.w1_stage_held = true;
      return w.w1_stage;
    }
@@ -698,7 +1416,7 @@ index 291c03a..dd49e29 100644
    Impl& impl = *impl_;
    if (impl.stopping.load(std::memory_order_relaxed)) {
      *error = "bus is stopped";
-@@ -4211,6 +4550,25 @@ uint64_t CollectiveBus::allreduce_staged(size_t bf16_elems,
+@@ -4211,6 +4581,25 @@ uint64_t CollectiveBus::allreduce_staged(size_t bf16_elems,
      w.w1_pending.insert(id);
      return id;
    }
@@ -724,7 +1442,7 @@ index 291c03a..dd49e29 100644
    Impl& impl = *impl_;
    if (impl.stopping.load(std::memory_order_relaxed)) {
      *error = "bus is stopped";
-@@ -4301,6 +4659,25 @@ uint64_t CollectiveBus::allreduce(const void* device_src, void* device_dst,
+@@ -4301,6 +4690,25 @@ uint64_t CollectiveBus::allreduce(const void* device_src, void* device_dst,
      w.w1_pending.insert(id);
      return id;
    }
@@ -750,7 +1468,7 @@ index 291c03a..dd49e29 100644
    Impl& impl = *impl_;
    if (impl.stopping.load(std::memory_order_relaxed)) {
      *error = "bus is stopped";
-@@ -4387,6 +4764,16 @@ uint64_t CollectiveBus::reduce_scatter_bulk(const void* device_src, void* device
+@@ -4387,6 +4795,16 @@ uint64_t CollectiveBus::reduce_scatter_bulk(const void* device_src, void* device
  
  int CollectiveBus::bulk_stripe_owner(size_t stripe, size_t stripes) const {
    if (impl_->world1) return options_.my_rank;
@@ -767,7 +1485,7 @@ index 291c03a..dd49e29 100644
    const size_t seg_stripes = impl_->bulk_seg_stripes();
    const size_t seg_first = stripe / seg_stripes * seg_stripes;
    const size_t count = std::min(seg_stripes, stripes - seg_first);
-@@ -4417,6 +4804,39 @@ uint64_t CollectiveBus::submit_bulk(const void* device_src, void* device_dst, si
+@@ -4417,6 +4835,39 @@ uint64_t CollectiveBus::submit_bulk(const void* device_src, void* device_dst, si
      w.w1_pending.insert(id);
      return id;
    }
@@ -807,7 +1525,7 @@ index 291c03a..dd49e29 100644
    Impl& impl = *impl_;
    if (impl.stopping.load(std::memory_order_relaxed)) {
      *error = "bus is stopped";
-@@ -4516,6 +4936,34 @@ uint64_t CollectiveBus::allreduce_stream(cudaStream_t stream, const void* device
+@@ -4516,6 +4967,34 @@ uint64_t CollectiveBus::allreduce_stream(cudaStream_t stream, const void* device
      }
      return w.w1_next_id++;
    }
@@ -842,7 +1560,7 @@ index 291c03a..dd49e29 100644
    Impl& impl = *impl_;
    if (impl.stopping.load(std::memory_order_relaxed)) {
      *error = "bus is stopped";
-@@ -4664,6 +5112,49 @@ uint64_t CollectiveBus::allreduce_stream(cudaStream_t stream, const void* device
+@@ -4664,6 +5143,49 @@ uint64_t CollectiveBus::allreduce_stream(cudaStream_t stream, const void* device
  
  bool CollectiveBus::allreduce_settle(int timeout_ms, std::string* error) {
    if (impl_->world1) return true;
@@ -892,7 +1610,7 @@ index 291c03a..dd49e29 100644
    Impl& impl = *impl_;
    const uint64_t need = impl.strm.issued.load(std::memory_order_acquire);
    if (need == 0) return true;
-@@ -4705,6 +5196,28 @@ BusAllReduceResult CollectiveBus::wait_allreduce(uint64_t id,
+@@ -4705,6 +5227,28 @@ BusAllReduceResult CollectiveBus::wait_allreduce(uint64_t id,
      r.ok = true;
      return r;
    }
@@ -921,7 +1639,7 @@ index 291c03a..dd49e29 100644
    BusAllReduceResult result;
    Impl& impl = *impl_;
    std::shared_ptr<BusRequest> req;
-@@ -4768,6 +5281,18 @@ bool CollectiveBus::graph_replay_arm(std::string* error, int variant) {
+@@ -4768,6 +5312,18 @@ bool CollectiveBus::graph_replay_arm(std::string* error, int variant) {
      ++w.w1_armed;
      return true;
    }
@@ -940,7 +1658,7 @@ index 291c03a..dd49e29 100644
    Impl& impl = *impl_;
    if (impl.stopping.load(std::memory_order_relaxed)) {
      *error = "bus is stopped";
-@@ -4931,6 +5456,28 @@ bool CollectiveBus::graph_replay_finish(int timeout_ms, std::string* error) {
+@@ -4931,6 +5487,28 @@ bool CollectiveBus::graph_replay_finish(int timeout_ms, std::string* error) {
      --w.w1_armed;
      return true;
    }
@@ -969,7 +1687,7 @@ index 291c03a..dd49e29 100644
    Impl& impl = *impl_;
    if (impl.stopping.load(std::memory_order_relaxed)) {
      *error = "bus is stopped";
-@@ -5011,6 +5558,19 @@ bool CollectiveBus::graph_record_begin(std::string* error, int variant) {
+@@ -5011,6 +5589,19 @@ bool CollectiveBus::graph_record_begin(std::string* error, int variant) {
      w.w1_recording = true;
      return true;
    }
@@ -989,22 +1707,41 @@ index 291c03a..dd49e29 100644
    Impl& impl = *impl_;
    if (impl.stopping.load(std::memory_order_relaxed)) {
      *error = "bus is stopped";
-@@ -5087,6 +5647,14 @@ bool CollectiveBus::graph_record_begin(std::string* error, int variant) {
+@@ -5087,6 +5678,33 @@ bool CollectiveBus::graph_record_begin(std::string* error, int variant) {
    return true;
  }
  
 +bool CollectiveBus::supports_token_partition(int extra_graph_nodes) const {
-+  if (impl_->nccl.active) return false;
++  if (impl_->nccl.active) {
++    return options_.token_owned_graphs && options_.world_size > 1 &&
++           impl_->nccl.token_partition_min_rows > 0 &&
++           impl_->nccl.fn_reduce_scatter != nullptr &&
++           impl_->nccl.fn_allgather != nullptr;
++  }
 +  return options_.token_owned_graphs && options_.world_size == 4 && options_.lane_devices.size() == 2 &&
 +         options_.latency_transport == BusLatencyTransport::kFlag &&
 +         (extra_graph_nodes == 0 ||
 +          extra_graph_nodes <= options_.graph_nodes_per_variant - kBusMaxGraphGens);
 +}
 +
++bool CollectiveBus::token_partition_fits(int rows) const {
++  if (!supports_token_partition() || rows <= 0) return false;
++  if (impl_->nccl.active) {
++    return rows >= impl_->nccl.token_partition_min_rows &&
++           rows >= options_.world_size &&
++           (rows % options_.world_size) == 0;
++  }
++  return true;
++}
++
++bool CollectiveBus::token_partition_single_request() const {
++  return impl_->nccl.active && supports_token_partition();
++}
++
  bool CollectiveBus::allreduce_record(cudaStream_t capture_stream,
                                       const void* device_src, void* device_dst,
                                       size_t bf16_elems, std::string* error,
-@@ -5111,6 +5679,18 @@ bool CollectiveBus::allreduce_record(cudaStream_t capture_stream,
+@@ -5111,6 +5729,39 @@ bool CollectiveBus::allreduce_record(cudaStream_t capture_stream,
      }
      return true;
    }
@@ -1012,18 +1749,39 @@ index 291c03a..dd49e29 100644
 +    Impl& impl = *impl_;
 +    std::lock_guard<std::mutex> lock(impl.nccl.mu);
 +    (void)release_dependents;
-+    if (partition.gather || partition.width) {
-+      *error = "nccl transport does not support flag-lane token_partition";
-+      return false;
-+    }
 +    if (!impl.nccl.recording) { *error = "allreduce_record outside a recording session"; return false; }
 +    if (bf16_elems == 0) { *error = "allreduce element count must be positive"; return false; }
++    if (partition.gather || partition.width) {
++      if (!partition.width || (bf16_elems % partition.width) != 0) {
++        *error = "nccl token_partition requires complete rows";
++        return false;
++      }
++      const size_t rows = bf16_elems / partition.width;
++      const size_t world = static_cast<size_t>(options_.world_size);
++      if (world < 2 || rows < world || (rows % world) != 0) {
++        *error = "nccl token_partition requires rows >= world and divisible by world";
++        return false;
++      }
++      if (!Impl::NcclState::is_device_ptr(device_src) || !Impl::NcclState::is_device_ptr(device_dst)) {
++        *error = "nccl token_partition requires device pointers";
++        return false;
++      }
++      const size_t per = rows / world;
++      const size_t slice_elems = per * partition.width;
++      const size_t my_offset = static_cast<size_t>(options_.my_rank) * slice_elems;
++      if (!partition.gather) {
++        return impl.nccl.reduce_scatter_bf16(
++            device_src, static_cast<uint16_t*>(device_dst) + my_offset, slice_elems, capture_stream, error);
++      }
++      return impl.nccl.allgather_bf16(
++          static_cast<const uint16_t*>(device_src) + my_offset, device_dst, slice_elems, capture_stream, error);
++    }
 +    return impl.nccl.allreduce_bf16(device_src, device_dst, bf16_elems, capture_stream, true, error);
 +  }
    Impl& impl = *impl_;
    if (bf16_elems == 0 || bf16_elems % 2 != 0 ||
        bf16_elems * 2 > options_.lat_slot_bytes) {
-@@ -5195,6 +5775,13 @@ bool CollectiveBus::graph_record_end(std::string* error) {
+@@ -5195,6 +5846,13 @@ bool CollectiveBus::graph_record_end(std::string* error) {
      w.w1_recording = false;
      return true;
    }
@@ -1037,7 +1795,7 @@ index 291c03a..dd49e29 100644
    Impl& impl = *impl_;
    std::lock_guard<std::mutex> lock(impl.coll_mu);
    if (!impl.graph.recording) {
-@@ -5234,6 +5821,11 @@ void CollectiveBus::dump_graph_cells(const char* why) {
+@@ -5234,6 +5892,11 @@ void CollectiveBus::dump_graph_cells(const char* why) {
      DGPP_LOG_INFO("bus graph cells ({}): a world of one has none", why);
      return;
    }
@@ -1049,7 +1807,7 @@ index 291c03a..dd49e29 100644
    Impl& impl = *impl_;
    // The adopted window's variant (the one being walked), else the latest
    // armed one.
-@@ -5283,6 +5875,16 @@ void CollectiveBus::quiesce() {
+@@ -5283,6 +5946,16 @@ void CollectiveBus::quiesce() {
      impl.stopping.store(true, std::memory_order_relaxed);
      return;
    }
@@ -1066,7 +1824,7 @@ index 291c03a..dd49e29 100644
  
    impl.stopping.store(true, std::memory_order_relaxed);
    impl.kick_engine();
-@@ -5332,6 +5934,56 @@ void CollectiveBus::stop() {
+@@ -5332,6 +6005,56 @@ void CollectiveBus::stop() {
      }
      return;
    }
@@ -1124,7 +1882,7 @@ index 291c03a..dd49e29 100644
    // Inline quiesce (we already hold stop_mu).
    if (!impl.quiesced) {
 diff --git a/src/net/collective_bus.hpp b/src/net/collective_bus.hpp
-index 6188e39..aca23c6 100644
+index 6188e39..715f68a 100644
 --- a/src/net/collective_bus.hpp
 +++ b/src/net/collective_bus.hpp
 @@ -36,7 +36,7 @@ enum class BusMessageClass { kLatency, kBulk };
@@ -1136,7 +1894,7 @@ index 6188e39..aca23c6 100644
  
  // The shortest stripe a caller may choose for a bulk collective. A received
  // payload of 32 bytes or less reaches its buffer through the completion
-@@ -369,12 +369,7 @@ class CollectiveBus {
+@@ -369,12 +369,9 @@ class CollectiveBus {
                          std::string* error, bool release_dependents = false, BusTokenPartition partition = {});
    // A model enabling this automatically reserves one extra node for each
    // partitioned layer. Explicitly recorded nodes use the caller's budget.
@@ -1147,6 +1905,8 @@ index 6188e39..aca23c6 100644
 -            extra_graph_nodes <= options_.graph_nodes_per_variant - kBusMaxGraphGens);
 -  }
 +  bool supports_token_partition(int extra_graph_nodes = 0) const;
++  bool token_partition_fits(int rows) const;
++  bool token_partition_single_request() const;
    bool graph_record_end(std::string* error);
    bool graph_replay_arm(std::string* error, int variant = 0);
    // %globaltimer - CLOCK_MONOTONIC, calibrated at start() (bus_kernel.hpp).

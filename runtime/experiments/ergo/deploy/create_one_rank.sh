@@ -4,6 +4,9 @@ rank="$1"
 IMAGE="mirage-glm:py3.12.16-d9817cff8a52"
 STAGE_DIR="/opt/mirage-dgpp"
 MODEL_ROOT="/data/models"
+RESIDENT_CACHE_DIR="/data/dgpp-resident-cache"
+NVME_CACHE_DIR="/data/dgpp-nvme-cache"
+mkdir -p "${RESIDENT_CACHE_DIR}" "${NVME_CACHE_DIR}"
 
 link_hf() {
   local repo_key="$1" target="$2"
@@ -45,11 +48,13 @@ mk_ctr() {
     -v "/home/null/tp4-ring/bin/lib:/opt/tp4-nccl/lib:ro" \
     -v "/usr/local/cuda/targets/sbsa-linux/lib:/opt/cuda-lib:ro" \
     -v "${MODEL_ROOT}:${MODEL_ROOT}:ro" \
+    -v "${RESIDENT_CACHE_DIR}:${RESIDENT_CACHE_DIR}:rw" \
+    -v "${NVME_CACHE_DIR}:${NVME_CACHE_DIR}:rw" \
     -e "LD_PRELOAD=/opt/tp4-nccl/lib/libnccl.so.2" \
     -e "LD_LIBRARY_PATH=/opt/tp4-nccl/lib:/opt/cuda-lib:/usr/local/cuda/targets/sbsa-linux/lib:/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/lib/aarch64-linux-gnu" \
     -e "CUDA_DEVICE_MAX_CONNECTIONS=32" \
-    -e "DGPP_RESIDENT_CACHE=off" \
     -e "DGPP_TRANSPORT=nccl" \
+    -e "DGPP_NCCL_TOKEN_PARTITION_MIN_ROWS=8" \
     -e "DGPP_LOG_LEVEL=info" \
     -e "NCCL_SOCKET_IFNAME=wlP9s9" \
     -e "NCCL_IB_HCA==rocep1s0f0,rocep1s0f1,roceP2p1s0f0,roceP2p1s0f1" \
@@ -58,9 +63,10 @@ mk_ctr() {
     -e "NCCL_SWITCHLESS_RING_ONLY=1" \
     -e "NCCL_ALGO=Ring" \
     -e "NCCL_PROTO=^LL128" \
+    -e "NCCL_LL_THRESHOLD=262144" \
     -e "NCCL_BUFFSIZE=1048576" \
-    -e "NCCL_MIN_NCHANNELS=2" \
-    -e "NCCL_MAX_NCHANNELS=2" \
+    -e "NCCL_MIN_NCHANNELS=4" \
+    -e "NCCL_MAX_NCHANNELS=4" \
     -e "NCCL_NET_PLUGIN=none" \
     -e "NCCL_RUNTIME_CONNECT=0" \
     -e "NCCL_IB_DISABLE=0" \
