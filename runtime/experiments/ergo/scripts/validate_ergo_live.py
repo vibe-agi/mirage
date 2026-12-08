@@ -14,6 +14,7 @@ import concurrent.futures
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -345,8 +346,12 @@ PY
 
     def probe_one(idx: int) -> Tuple[str, Dict[str, Any]]:
         host = HOSTS[idx]
+        if socket.gethostname() == host:
+            cmd = ["bash", "-c", remote_probe]
+        else:
+            cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", f"{ssh_user}@{host}", remote_probe]
         p = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", f"{ssh_user}@{host}", remote_probe],
+            cmd,
             capture_output=True,
             text=True,
             timeout=60,
