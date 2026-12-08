@@ -54,7 +54,7 @@ mk_ctr() {
     -e "LD_LIBRARY_PATH=/opt/tp4-nccl/lib:/opt/cuda-lib:/usr/local/cuda/targets/sbsa-linux/lib:/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/lib/aarch64-linux-gnu" \
     -e "CUDA_DEVICE_MAX_CONNECTIONS=32" \
     -e "DGPP_TRANSPORT=nccl" \
-    -e "DGPP_NCCL_TOKEN_PARTITION_MIN_ROWS=8" \
+    -e "DGPP_NCCL_TOKEN_PARTITION_MIN_ROWS=0" \
     -e "DGPP_LOG_LEVEL=info" \
     -e "NCCL_SOCKET_IFNAME=wlP9s9" \
     -e "NCCL_IB_HCA==rocep1s0f0,rocep1s0f1,roceP2p1s0f0,roceP2p1s0f1" \
