@@ -66,12 +66,13 @@ install_units() {
 [Unit]
 Description=Mirage Control Plane (http://$addr:$PORT)
 After=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 WorkingDirectory=$DEST
 ExecStart=/usr/bin/python3 -m miraged serve --cluster $DEST/cluster.json --db $DATA/miraged.db --log-dir $DATA/logs --listen $addr:$PORT$gw_flags$ro_flag
 Restart=always
-RestartSec=10
+RestartSec=5
 Nice=10
 MemoryMax=300M
 
@@ -84,9 +85,11 @@ EOF
 [Unit]
 Description=Mirage Boot Auto-Restore (via miraged desired_serving)
 After=$UNIT
+StartLimitIntervalSec=0
 
 [Service]
 Type=oneshot
+TimeoutStartSec=1800
 WorkingDirectory=$DEST
 Environment=MIRAGED_HUB=http://$addr:$PORT
 Environment=MIRAGED_CLUSTER=$DEST/cluster.json
