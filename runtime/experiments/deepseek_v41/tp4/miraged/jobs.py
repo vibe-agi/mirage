@@ -173,14 +173,33 @@ class JobEngine:
     def _recover_interrupted(self) -> None:
         now = self._clock()
         rows = self.store.query_all("SELECT job_id FROM jobs WHERE state IN ('running', 'waiting_lease')")
-        if not rows:
-            return
-        with self.store.tx() as conn:
-            for r in rows:
-                conn.execute(
-                    "UPDATE jobs SET state='interrupted', error='hub restarted while job active', finished_ts=? WHERE job_id=?",
-                    (now, r["job_id"]),
-                )
+        interrupted_ids = {r["job_id"] for r in rows}
+        if rows:
+            with self.store.tx() as conn:
+                for r in rows:
+                    conn.execute(
+                        "UPDATE jobs SET state='interrupted', error='hub restarted while job active', finished_ts=? WHERE job_id=?",
+                        (now, r["job_id"]),
+                    )
+        # Release any orphaned GPU lease owned by a job that was just interrupted
+        # (or already in a terminal state from an earlier crash).
+        active_lease = self.leases.current()
+        if active_lease is not None:
+            owner = str(active_lease.get("owner") or "")
+            meta_job = str((active_lease.get("metadata") or {}).get("job_id") or "")
+            candidate_ids = {cid for cid in (owner, meta_job) if cid.startswith("job-")}
+            release_orphan = bool(candidate_ids & interrupted_ids)
+            if not release_orphan and candidate_ids:
+                for cid in candidate_ids:
+                    jrow = self.store.query_one("SELECT state FROM jobs WHERE job_id = ?", (cid,))
+                    if jrow is not None and jrow["state"] in TERMINAL_STATES:
+                        release_orphan = True
+                        break
+            if release_orphan:
+                try:
+                    self.leases.release(active_lease["lease_id"], actor="crash_recovery", force=True)
+                except Exception:
+                    pass
 
     def register_handler(self, kind: str, handler: JobHandler) -> None:
         if kind not in VALID_JOB_KINDS:

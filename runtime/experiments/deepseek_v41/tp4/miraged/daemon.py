@@ -834,8 +834,17 @@ class MirageDaemon:
         active_rcp = self.detect_active_recipe()
         lease = self.leases.current()
         rprof = (active_rcp.get("runtime_profile") or {}) if isinstance(active_rcp, dict) else {}
+        explicit_crit = rprof.get("mem_crit_gib")
+        weights_gib = float(rprof.get("weights_per_rank_gib") or 0.0)
         floor_gib = rprof.get("mem_floor_gib")
-        mem_crit_gib = max(2.0, min(8.0, float(floor_gib) - 2.0)) if floor_gib is not None and float(floor_gib) < 8.0 else 8.0
+        if explicit_crit is not None:
+            mem_crit_gib = max(0.2, float(explicit_crit))
+        elif weights_gib >= 95.0:
+            mem_crit_gib = 0.35
+        elif floor_gib is not None and float(floor_gib) < 8.0:
+            mem_crit_gib = max(2.0, min(8.0, float(floor_gib) - 2.0))
+        else:
+            mem_crit_gib = 8.0
         alerts = evaluate_alerts(hosts, self.health.latest, lease, mem_crit_gib=mem_crit_gib)
         recipes = self.models.list_recipes()
         for r in recipes:

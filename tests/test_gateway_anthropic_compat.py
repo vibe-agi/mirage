@@ -523,5 +523,36 @@ dgpp_spec_decode_num_accepted_tokens_total 650
             gw_srv.server_close()
             up_srv.shutdown()
             up_srv.server_close()
+
+        # 5. Verify overview() uses 0.35 GiB mem_crit threshold for ultra-dense (>=95 GiB/rank) Ergo recipe
+        for drv in daemon.derivers.values():
+            drv.mem = {"available_gib": 0.9, "total_gib": 123.1}
+            drv.last_seen_ts = time.time()
+            drv.online = True
+        ov = daemon.overview()
+        mem_alerts = [a for a in ov["alerts"] if "MemAvailable" in a.get("what", "")]
+        assert mem_alerts == [], f"unexpected false MemAvailable alerts for dense Ergo recipe: {mem_alerts}"
+
+        # 6. Verify crash recovery releases stale GPU lease owned by an interrupted job
+        stale_job_id = "job-crash-orphan"
+        with daemon.store.tx() as conn:
+            conn.execute(
+                "INSERT INTO jobs(job_id, kind, title, state, requires_gpu, priority, payload_json, result_json, "
+                "created_by, created_ts, started_ts) VALUES (?, 'recipe_switch', 'crash test', 'running', 1, 80, '{}', '{}', 'test', ?, ?)",
+                (stale_job_id, time.time(), time.time()),
+            )
+        lease = daemon.leases.acquire(
+            kind="OPERATOR_SWITCH",
+            owner=stale_job_id,
+            reason="simulate crash",
+            ttl_s=600.0,
+            metadata={"job_id": stale_job_id},
+        )
+        assert daemon.leases.current() is not None
+        assert daemon.leases.current()["lease_id"] == lease["lease_id"]
+        daemon.jobs._recover_interrupted()
+        assert daemon.leases.current() is None, "orphaned lease from interrupted job should be released on recovery"
+        jrow = daemon.store.query_one("SELECT state FROM jobs WHERE job_id = ?", (stale_job_id,))
+        assert jrow is not None and jrow["state"] == "interrupted"
     finally:
         daemon.close()
