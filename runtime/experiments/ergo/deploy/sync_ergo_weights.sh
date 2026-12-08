@@ -22,11 +22,11 @@ INCLUDE_DSV41_EXL3="${INCLUDE_DSV41_EXL3:-0}"
 CONCURRENCY="${CONCURRENCY:-4}"
 DRY_RUN="${DRY_RUN:-0}"
 
-# 4-Spark ring: spark-33bb (r1) -> spark-2a59 (r0, 10.10.12.11) & spark-bc70 (r2, 10.10.23.22)
-#               spark-bc70 (r2) -> spark-c4e4 (r3, 10.10.34.32)
-RING_PEERS_FROM_R1=("10.10.12.11" "10.10.23.22")
-RING_HOP_R2="10.10.23.22"
-RING_PEER_R3_FROM_R2="10.10.34.32"
+# 4-Spark ring: spark-33bb (r1) -> spark-2a59 (r0, 10.10.12.11) & spark-bc70 (r2, 10.10.23.31)
+#               spark-bc70 (r2) -> spark-c4e4 (r3, 10.10.34.41)
+RING_PEERS_FROM_R1=("10.10.12.11" "10.10.23.31")
+RING_HOP_R2="10.10.23.31"
+RING_PEER_R3_FROM_R2="10.10.34.41"
 
 usage() {
   cat <<'EOF'
