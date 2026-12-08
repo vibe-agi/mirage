@@ -14,7 +14,6 @@ import urllib.parse
 from typing import Any
 
 from .daemon import MirageDaemon
-from .effort_tiers import EffortTierError
 from .evolution import EvolutionError
 from .exl3 import Exl3Error, estimate_giant_model_fit, inspect_exl3_dir
 from .gates import GateError
@@ -147,7 +146,7 @@ def make_handler(daemon: MirageDaemon):
             try:
                 code, resp = self._route(method, path, query, body)
                 self._send_json(code, resp)
-            except (LeaseError, ModelRegistryError, JobError, GateError, EvolutionError, TenantError, EffortTierError, Exl3Error) as exc:
+            except (LeaseError, ModelRegistryError, JobError, GateError, EvolutionError, TenantError, Exl3Error) as exc:
                 extra = {"holder": exc.holder} if isinstance(exc, LeaseError) and exc.holder else {}
                 self._send_json(exc.status_code, {"error": str(exc), **extra})
             except PermissionError as exc:
@@ -322,40 +321,7 @@ def make_handler(daemon: MirageDaemon):
                 )
                 return 202, {"job": job}
 
-            # --- Effort-Bound Precision Tiering & EXL3 Giant-Model Engine ---
-            if method == "GET" and path == "/api/effort/tiers":
-                fam = (query.get("model_family") or [None])[0]
-                return 200, {"tiers": daemon.effort.list_tiers(model_family=fam)}
-
-            if method == "POST" and path == "/api/effort/tiers":
-                tier = daemon.effort.upsert_tier(
-                    model_family=body.get("model_family", ""),
-                    effort_level=body.get("effort_level", ""),
-                    recipe_id=body.get("recipe_id", ""),
-                    precision_mode=body.get("precision_mode", "exl3"),
-                    bpw_target=float(body.get("bpw_target", 4.0)),
-                    thinking_budget=int(body.get("thinking_budget", 75)),
-                    verify_tau=float(body.get("verify_tau", 0.35)),
-                    switch_policy=body.get("switch_policy", "prefer_active_fallback"),
-                    enabled=bool(body.get("enabled", True)),
-                    metadata=body.get("metadata"),
-                    actor=body.get("actor", "operator"),
-                )
-                return 200, {"tier": tier}
-
-            if method == "POST" and path == "/api/effort/resolve":
-                route = daemon.resolve_effort_request(
-                    model_family=body.get("model_family", "glm53_flash"),
-                    effort=body.get("effort"),
-                    co_resident_recipe_ids=body.get("co_resident_recipe_ids"),
-                    raw_token=body.get("bearer_token") or body.get("raw_token"),
-                    tenant_id=body.get("tenant_id"),
-                    allow_switch=bool(body.get("allow_switch", False)),
-                    force_switch=bool(body.get("force_switch", False)),
-                    actor=body.get("actor", "router"),
-                )
-                return 200, {"route": route}
-
+            # --- EXL3 Giant-Model Engine ---
             if method == "POST" and path == "/api/exl3/inspect":
                 src_dir = body.get("checkpoint_dir") or ""
                 if not src_dir:

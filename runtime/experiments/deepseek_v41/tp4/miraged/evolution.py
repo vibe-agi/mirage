@@ -767,14 +767,21 @@ class EvolutionEngine:
         tau: float,
         decode_tok_s: float,
         tenant_id: str = "shared",
+        recipe_id: str | None = None,
         error_rate: float = 0.0,
         restarts: int = 0,
     ) -> list[dict[str, Any]]:
-        """Feed live serving metrics into all matching soaking watchdogs."""
-        rows = self.store.query_all(
-            "SELECT watchdog_id FROM watchdogs WHERE state = 'soaking' AND model_family = ? AND tenant_id = ?",
-            (model_family, tenant_id),
-        )
+        """Feed live serving metrics into soaking watchdogs matching `(model_family, tenant_id[, recipe_id])`."""
+        if recipe_id:
+            rows = self.store.query_all(
+                "SELECT watchdog_id FROM watchdogs WHERE state = 'soaking' AND model_family = ? AND tenant_id = ? AND recipe_id = ?",
+                (model_family, tenant_id, recipe_id),
+            )
+        else:
+            rows = self.store.query_all(
+                "SELECT watchdog_id FROM watchdogs WHERE state = 'soaking' AND model_family = ? AND tenant_id = ?",
+                (model_family, tenant_id),
+            )
         return [
             self.observe_watchdog(
                 r["watchdog_id"], tau=tau, decode_tok_s=decode_tok_s, error_rate=error_rate, restarts=restarts

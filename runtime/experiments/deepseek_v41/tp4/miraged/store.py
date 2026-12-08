@@ -16,7 +16,7 @@ import time
 import uuid
 from typing import Any, Iterator
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 2
 
 TIER_RETENTION_S = {
     "t0": 24 * 3600,        # raw (~10 s) kept 24 h
@@ -291,22 +291,6 @@ CREATE TABLE IF NOT EXISTS watchdogs (
     reason TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_watchdogs_state ON watchdogs(state, started_ts DESC);
-
-CREATE TABLE IF NOT EXISTS effort_tiers (
-    tier_id TEXT PRIMARY KEY,
-    model_family TEXT NOT NULL,
-    effort_level TEXT NOT NULL,
-    recipe_id TEXT NOT NULL,
-    precision_mode TEXT NOT NULL,     -- full | fp8 | nvfp4 | exl3
-    bpw_target REAL NOT NULL,
-    thinking_budget INTEGER NOT NULL,
-    verify_tau REAL NOT NULL,
-    switch_policy TEXT NOT NULL,      -- prefer_active_fallback | auto_switch | co_resident | strict
-    enabled INTEGER NOT NULL DEFAULT 1,
-    metadata_json TEXT NOT NULL,
-    updated_ts REAL NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_effort_tiers_family ON effort_tiers(model_family, effort_level);
 """
 
 

@@ -2,15 +2,14 @@
 """Standalone zero-dependency operator CLI for `miraged`.
 
 Examples:
-  python3 -m miraged ctl status
-  python3 -m miraged ctl recipes
-  python3 -m miraged ctl activate glm53-fp8
-  python3 -m miraged ctl download hf://org/model --kind base_weights
-  python3 -m miraged ctl lease acquire GATE_WINDOW --owner coolidle --t-ceil 2000
-  python3 -m miraged ctl jobs
-  python3 -m miraged ctl logs job-abc123
-  python3 -m miraged ctl gates
-  python3 -m miraged ctl evolve status
+  mirage-ctl ps                             # concise live cluster status (model, 4 Sparks temp/freq/CPU/RAM/disk)
+  mirage-ctl ls                             # list installed models & Rule-H memory headroom
+  mirage-ctl use glm53-nvfp4-2x1m           # switch serving model (atomic, prompts if busy)
+  mirage-ctl pull hf://org/model            # queue background model download
+  mirage-ctl exl3 plan --params-b 1100 --expert-bpw 3.08
+  mirage-ctl exl3 inspect /home/null/models/my-exl3
+  mirage-ctl tenants list
+  mirage-ctl evolve status
 """
 from __future__ import annotations
 
@@ -52,13 +51,26 @@ def run_cli(argv: list[str] | None = None) -> int:
     ap.add_argument("--json", dest="as_json", action="store_true", help="raw JSON output")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("status", help="Cluster overview")
-    sub.add_parser("recipes", help="List serving recipes + Rule-H admission")
+    sub.add_parser("ps", help="Concise live cluster & 4-Spark status (alias for status)")
+    sub.add_parser("ls", help="List installed models & memory headroom (alias for recipes)")
+    sub.add_parser("status", help="Cluster overview (JSON)")
+    sub.add_parser("recipes", help="List serving recipes + Rule-H admission (JSON)")
     sub.add_parser("artifacts", help="List registered artifacts")
+
+    p_use = sub.add_parser("use", help="Switch active serving model (alias for activate)")
+    p_use.add_argument("recipe_id")
+    p_use.add_argument("--force", action="store_true")
 
     p_act = sub.add_parser("activate", help="Activate a serving recipe")
     p_act.add_argument("recipe_id")
     p_act.add_argument("--force", action="store_true")
+
+    p_pull = sub.add_parser("pull", help="Queue model download job (alias for download)")
+    p_pull.add_argument("source_uri")
+    p_pull.add_argument("--kind", default="base_weights")
+    p_pull.add_argument("--revision", default="main")
+    p_pull.add_argument("--live", action="store_true", help="execute huggingface-cli (default is dry-run)")
+    p_pull.add_argument("--local-path", default="")
 
     p_dl = sub.add_parser("download", help="Queue artifact download job")
     p_dl.add_argument("source_uri")
@@ -125,35 +137,17 @@ def run_cli(argv: list[str] | None = None) -> int:
     er.add_argument("watchdog_id")
     er.add_argument("--reason", default="cli rollback")
 
-    p_eff = sub.add_parser("effort", help="Effort-bound precision tiering & routing")
-    effsub = p_eff.add_subparsers(dest="effort_cmd", required=True)
-    efl = effsub.add_parser("list")
-    efl.add_argument("--family", default="")
-    efs = effsub.add_parser("set")
-    efs.add_argument("--family", required=True)
-    efs.add_argument("--effort", required=True)
-    efs.add_argument("--recipe", required=True)
-    efs.add_argument("--mode", default="exl3", choices=["full", "fp8", "nvfp4", "exl3"])
-    efs.add_argument("--bpw", type=float, default=4.0)
-    efs.add_argument("--budget", type=int, default=75)
-    efs.add_argument("--policy", default="prefer_active_fallback")
-    efr = effsub.add_parser("resolve")
-    efr.add_argument("--family", default="glm53_flash")
-    efr.add_argument("--effort", default="xhigh")
-    efr.add_argument("--token", default="")
-    efr.add_argument("--tenant", default="")
-    efr.add_argument("--allow-switch", action="store_true")
-
-    p_exl = sub.add_parser("exl3", help="EXL3 giant-model inspection, Rule-H estimator, and TP4 packing")
+    p_exl = sub.add_parser("exl3", help="EXL3 giant-model inspection, Rule-H planner, and TP4 packing")
     exsub = p_exl.add_subparsers(dest="exl3_cmd", required=True)
     exi = exsub.add_parser("inspect")
     exi.add_argument("checkpoint_dir")
-    exe = exsub.add_parser("estimate")
-    exe.add_argument("--params-b", type=float, default=1100.0)
-    exe.add_argument("--active-b", type=float, default=55.0)
-    exe.add_argument("--expert-bpw", type=float, default=3.08)
-    exe.add_argument("--dense-bpw", type=float, default=4.0)
-    exe.add_argument("--kv-gib", type=float, default=6.0)
+    for alias in ("plan", "estimate"):
+        exe = exsub.add_parser(alias)
+        exe.add_argument("--params-b", type=float, default=1100.0)
+        exe.add_argument("--active-b", type=float, default=55.0)
+        exe.add_argument("--expert-bpw", type=float, default=3.08)
+        exe.add_argument("--dense-bpw", type=float, default=4.0)
+        exe.add_argument("--kv-gib", type=float, default=6.0)
     exp = exsub.add_parser("pack")
     exp.add_argument("checkpoint_dir")
     exp.add_argument("--out-dir", default="")
@@ -163,15 +157,57 @@ def run_cli(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     hub = args.hub
 
-    if args.cmd == "status":
+    if args.cmd == "ps":
+        out = _req(hub, "GET", "/api/overview")
+        if not args.as_json:
+            h = out.get("health") or {}
+            print(
+                f"ACTIVE: {out.get('active_recipe_id') or 'none'}  "
+                f"HEALTH: {h.get('status')}  IN-FLIGHT: {h.get('active', 0)}/{h.get('queued', 0)}  "
+                f"IDLE: {out.get('idle_minutes', 0)}m  ALERTS: {len(out.get('alerts') or [])}"
+            )
+            print(f"{'HOST':12s} {'STATE':7s} {'GPU/BRD':10s} {'SM/CAP':11s} {'PWR':6s} {'CPU':15s} {'MEM_FREE':10s} {'DISK_FREE':12s}")
+            for n in out.get("hosts") or []:
+                g = n.get("gpu") or {}
+                gov = n.get("governor") or {}
+                c = n.get("cpu") or {}
+                m = n.get("mem") or {}
+                d = n.get("disk") or {}
+                cpu_s = f"{c.get('util_pct', 0) or 0:.1f}%@{int(c.get('freq_avg_mhz') or 0)}"
+                disk_s = f"{(d.get('root_free_gib') or 0)/1024:.2f}/{(d.get('root_total_gib') or 0)/1024:.1f}T" if d.get("root_total_gib") else "-"
+                print(
+                    f"{n['host']:12s} {'online' if n.get('online') else 'off':7s} "
+                    f"{int(g.get('temp_c') or 0):2d}/{int(gov.get('board_c') or 0):2d}C     "
+                    f"{int(g.get('sm_mhz') or 0):4d}/{str(gov.get('cap_mhz') or '-'):4s}   "
+                    f"{int(g.get('power_w') or 0):3d}W   {cpu_s:15s} "
+                    f"{(m.get('available_gib') or 0):5.1f} GiB  {disk_s:12s}"
+                )
+            return 0
+    elif args.cmd == "ls":
+        ov = _req(hub, "GET", "/api/overview")
+        out = {"recipes": ov.get("recipes") or [], "active_recipe_id": ov.get("active_recipe_id")}
+        if not args.as_json:
+            print(f"{'MODEL ID':20s} {'STATUS':11s} {'FORMAT':14s} {'CTX/SLOTS':11s} {'RANK0 RAM':16s} {'LABEL'}")
+            for r in out["recipes"]:
+                if r.get("status") != "active":
+                    continue
+                rp = r.get("runtime_profile") or {}
+                r0 = ((r.get("admission") or {}).get("per_rank_gib") or [{}])[0]
+                st = "ACTIVE 4/4" if r["recipe_id"] == out["active_recipe_id"] else "stopped"
+                ctx = int(rp.get("max_context") or 0)
+                ctx_s = f"{ctx // 1048576}M" if ctx >= 1048576 else f"{ctx // 1024}K"
+                ram_s = f"{r0.get('used_gib', 0):.1f}/{r0.get('host_ram_gib', 128):.0f} GiB"
+                print(f"{r['recipe_id']:20s} {st:11s} {str(rp.get('format') or '-'):14s} {ctx_s + 'x' + str(rp.get('slots', 1)):11s} {ram_s:16s} {r['label']}")
+            return 0
+    elif args.cmd == "status":
         out = _req(hub, "GET", "/api/overview")
     elif args.cmd == "recipes":
         out = _req(hub, "GET", "/api/recipes")
     elif args.cmd == "artifacts":
         out = _req(hub, "GET", "/api/artifacts")
-    elif args.cmd == "activate":
+    elif args.cmd in ("use", "activate"):
         out = _req(hub, "POST", f"/api/recipes/{args.recipe_id}/activate", {"force": args.force, "actor": "cli"})
-    elif args.cmd == "download":
+    elif args.cmd in ("pull", "download"):
         out = _req(hub, "POST", "/api/artifacts/download", {
             "source_uri": args.source_uri,
             "artifact_kind": args.kind,
@@ -236,34 +272,10 @@ def run_cli(argv: list[str] | None = None) -> int:
             out = _req(hub, "POST", f"/api/evolution/runs/{args.run_id}/promote", {"actor": "cli"})
         else:
             out = _req(hub, "POST", f"/api/evolution/watchdogs/{args.watchdog_id}/rollback", {"reason": args.reason, "actor": "cli"})
-    elif args.cmd == "effort":
-        if args.effort_cmd == "list":
-            q = f"?model_family={args.family}" if args.family else ""
-            out = _req(hub, "GET", f"/api/effort/tiers{q}")
-        elif args.effort_cmd == "set":
-            out = _req(hub, "POST", "/api/effort/tiers", {
-                "model_family": args.family,
-                "effort_level": args.effort,
-                "recipe_id": args.recipe,
-                "precision_mode": args.mode,
-                "bpw_target": args.bpw,
-                "thinking_budget": args.budget,
-                "switch_policy": args.policy,
-                "actor": "cli",
-            })
-        else:
-            out = _req(hub, "POST", "/api/effort/resolve", {
-                "model_family": args.family,
-                "effort": args.effort,
-                "bearer_token": args.token or None,
-                "tenant_id": args.tenant or None,
-                "allow_switch": args.allow_switch,
-                "actor": "cli",
-            })
     elif args.cmd == "exl3":
         if args.exl3_cmd == "inspect":
             out = _req(hub, "POST", "/api/exl3/inspect", {"checkpoint_dir": args.checkpoint_dir})
-        elif args.exl3_cmd == "estimate":
+        elif args.exl3_cmd in ("plan", "estimate"):
             out = _req(hub, "POST", "/api/exl3/estimate", {
                 "total_params_b": args.params_b,
                 "active_params_b": args.active_b,

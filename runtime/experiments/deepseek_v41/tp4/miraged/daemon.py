@@ -9,7 +9,6 @@ import threading
 import time
 from typing import Any, Callable
 
-from .effort_tiers import EffortTierRouter
 from .evo_pipeline import IdleEvolutionScheduler, PairedReplayEvaluator, TraceVault, get_adapter
 from .evolution import EvolutionEngine
 from .exl3 import inspect_exl3_dir, pack_exl3_tp4_manifest
@@ -73,7 +72,6 @@ class MirageDaemon:
         self.data_dir = os.path.dirname(os.path.abspath(log_dir))
         self.models = ModelRegistry(self.store, clock=clock, on_event=self.events.publish)
         self.tenants = TenantManager(self.store, clock=clock, on_event=self.events.publish)
-        self.effort = EffortTierRouter(self.store, self.models, self.tenants, clock=clock, on_event=self.events.publish)
         self.gates = GateEngine(self.store, clock=clock, on_event=self.events.publish)
         self.evolution = EvolutionEngine(
             self.store,
@@ -96,7 +94,6 @@ class MirageDaemon:
         )
 
         self.models.seed_defaults(cluster)
-        self.effort.seed_defaults(cluster)
 
         self.derivers: dict[str, HostDeriver] = {
             h["host"]: HostDeriver(h["host"], h["rank"]) for h in cluster["hosts"]
@@ -292,39 +289,6 @@ class MirageDaemon:
         self.jobs.register_handler("evo_train", self._job_evo_train)
         self.jobs.register_handler("evo_cycle", self._job_evo_cycle)
         self.jobs.register_handler("custom_ops", self._job_custom_ops)
-
-    def resolve_effort_request(
-        self,
-        *,
-        model_family: str,
-        effort: str | None = None,
-        co_resident_recipe_ids: list[str] | None = None,
-        raw_token: str | None = None,
-        tenant_id: str | None = None,
-        allow_switch: bool = False,
-        force_switch: bool = False,
-        actor: str = "router",
-    ) -> dict[str, Any]:
-        """Resolve an incoming request's `(model_family, effort, tenant)` against live cluster state."""
-        active = self.detect_active_recipe()
-        active_id = active["recipe_id"] if active else None
-        route = self.effort.resolve_request(
-            model_family=model_family,
-            effort=effort,
-            active_recipe_id=active_id,
-            co_resident_recipe_ids=co_resident_recipe_ids,
-            raw_token=raw_token,
-            tenant_id=tenant_id,
-            allow_switch=allow_switch,
-        )
-        if route["action"] == "trigger_switch" and self.control_enabled:
-            job = self.activate_recipe(
-                route["target_recipe_id"],
-                force=force_switch,
-                actor=actor,
-            )
-            route["switch_job"] = job
-        return route
 
     def activate_recipe(
         self,
@@ -724,7 +688,6 @@ class MirageDaemon:
             "priorities": KIND_PRIORITY,
             "active_jobs": [j for j in self.jobs.list_jobs(limit=25) if j["state"] in ("queued", "waiting_lease", "running")],
             "recent_gates": self.gates.list_gates(limit=10),
-            "effort_tiers": self.effort.list_tiers(),
             "tenants": self.tenants.list_tenants(),
             "evolution": {
                 "policy": self.evolution.get_policy(),

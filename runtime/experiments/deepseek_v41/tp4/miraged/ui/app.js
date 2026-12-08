@@ -17,7 +17,6 @@
     modelSearch: "",
     expandedModelId: null,
     exl3InspectResult: null,
-    effortSimResult: null,
     exl3EstResult: null,
     rangeHours: 1,
     charts: {},
@@ -284,8 +283,7 @@
       <div class="subtabs">
         <div class="subtab-group">
           <button class="subtab ${state.modelsTab === "installed" ? "active" : ""}" data-models-tab="installed">Installed Models (${installedRecipes.length})</button>
-          <button class="subtab ${state.modelsTab === "download" ? "active" : ""}" data-models-tab="download">Download &amp; Import</button>
-          <button class="subtab ${state.modelsTab === "effort" ? "active" : ""}" data-models-tab="effort">Effort Tiers</button>
+          <button class="subtab ${state.modelsTab === "download" ? "active" : ""}" data-models-tab="download">Download &amp; EXL3</button>
           <button class="subtab ${state.modelsTab === "artifacts" ? "active" : ""}" data-models-tab="artifacts">Artifacts (${state.artifacts.length})</button>
         </div>
         <div class="chip-row" style="margin:0">
@@ -451,60 +449,6 @@
               </div>
               <div class="muted" style="margin-top:4px">${esc(est.reason)}</div>` : ""}
           </div>
-        </div>`;
-    } else if (state.modelsTab === "effort") {
-      const tierRows = (ov.effort_tiers || []).map((t) => `
-        <tr>
-          <td class="mono">${esc(t.model_family)}</td>
-          <td><span class="pill ${t.effort_level === "max" ? "ok" : t.effort_level === "xhigh" ? "accent" : ""}">${esc(t.effort_level)}</span></td>
-          <td class="mono">${esc(t.recipe_id)}</td>
-          <td><span class="pill ${t.precision_mode === "full" ? "ok" : t.precision_mode === "exl3" ? "accent" : ""}">${esc(t.precision_mode)}</span></td>
-          <td class="mono">${fmtNum(t.bpw_target, 2)} bpw</td>
-          <td>${esc(t.thinking_budget)}%</td>
-          <td class="mono muted">${esc(t.switch_policy)}</td>
-        </tr>`).join("");
-      const families = Array.from(new Set((ov.effort_tiers || []).map((t) => t.model_family)));
-      const sim = state.effortSimResult;
-      bodyHtml = `
-        <div class="card">
-          <div class="card-head">
-            <h2>Effort-Bound Precision Ladder</h2>
-            <span class="muted">Maps effort (max / xhigh / high / medium / low) to installed serving stacks</span>
-          </div>
-          <table>
-            <thead><tr><th>Model Family</th><th>Effort</th><th>Target Model</th><th>Precision</th><th>Bitrate</th><th>Think Budget</th><th>Switch Policy</th></tr></thead>
-            <tbody>${tierRows || '<tr><td colspan="7" class="muted">No effort tiers configured</td></tr>'}</tbody>
-          </table>
-        </div>
-        <div class="card">
-          <div class="card-head"><h2>Route Simulator</h2></div>
-          <form id="form-effort-sim" class="form-grid">
-            <div class="field"><label>Model Family</label>
-              <select name="model_family">
-                ${(families.length ? families : ["glm53_flash", "deepseek_v41"]).map((f) => `<option value="${esc(f)}">${esc(f)}</option>`).join("")}
-              </select>
-            </div>
-            <div class="field"><label>Effort Level</label>
-              <select name="effort">
-                <option value="max">max</option>
-                <option value="xhigh" selected>xhigh</option>
-                <option value="high">high</option>
-                <option value="medium">medium</option>
-                <option value="low">low</option>
-              </select>
-            </div>
-            <div class="field"><label>Tenant ID (optional)</label><input name="tenant_id" placeholder="shared / zhangsan"></div>
-            <div class="field" style="align-self:end"><button class="btn primary" type="submit">Test Route</button></div>
-          </form>
-          ${sim ? `
-            <div class="chip-row" style="margin-top:8px">
-              <span class="pill ${sim.action === "route_direct" ? "ok" : "warn"}">${esc(sim.action)}</span>
-              <span class="pill accent">${esc(sim.precision_mode)} · ${fmtNum(sim.bpw_target, 2)} bpw</span>
-              <span class="pill">target: ${esc(sim.target_recipe_id)}</span>
-              <span class="pill">served: ${esc(sim.served_recipe_id)}</span>
-              <span class="pill">think: ${esc(sim.thinking_budget)}%</span>
-            </div>
-            <div class="muted" style="margin-top:4px">${esc(sim.reason)}</div>` : ""}
         </div>`;
     } else {
       const artRows = (state.artifacts || []).map((a) => `
@@ -844,22 +788,6 @@
         };
       }
     }
-    const effForm = $("#form-effort-sim");
-    if (effForm) {
-      effForm.onsubmit = async (ev) => {
-        ev.preventDefault();
-        const fd = new FormData(effForm);
-        try {
-          const r = await apiWrite("POST", "/api/effort/resolve", {
-            model_family: fd.get("model_family"),
-            effort: fd.get("effort"),
-            tenant_id: fd.get("tenant_id") || null,
-          });
-          state.effortSimResult = r.route;
-          renderModels();
-        } catch (e) { toast(e.message); }
-      };
-    }
     const exlForm = $("#form-exl3-est");
     if (exlForm) {
       exlForm.onsubmit = async (ev) => {
@@ -1096,7 +1024,7 @@
     es.onopen = () => { dot.className = "dot ok"; };
     es.onerror = () => { dot.className = "dot err"; };
     const onChange = () => refreshAll();
-    ["lease.acquired", "lease.released", "lease.changed", "lease.preempting", "job.queued", "job.started", "job.finished", "gate.recorded", "gate.approved", "recipe.updated", "cluster.active_changed", "effort.tier_updated", "tenant.updated", "tenant.adapter_changed", "evolution.promoted", "evolution.rolled_back"].forEach((t) => es.addEventListener(t, onChange));
+    ["lease.acquired", "lease.released", "lease.changed", "lease.preempting", "job.queued", "job.started", "job.finished", "gate.recorded", "gate.approved", "recipe.updated", "cluster.active_changed", "tenant.updated", "tenant.adapter_changed", "evolution.promoted", "evolution.rolled_back"].forEach((t) => es.addEventListener(t, onChange));
   }
 
   document.querySelectorAll("#nav-tabs .tab").forEach((btn) => {

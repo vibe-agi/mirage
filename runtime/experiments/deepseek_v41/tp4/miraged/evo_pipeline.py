@@ -541,17 +541,23 @@ class IdleEvolutionScheduler:
         family = active_recipe["model_family"]
         recipe_id = active_recipe["recipe_id"]
 
-        # 2. Feed live cluster serving telemetry into soaking global watchdogs
+        # 2. Feed live cluster serving telemetry strictly into soaking watchdogs matching BOTH family AND recipe_id
+        #    (prevents mixing e.g. NVFP4 tok/s & tau baselines into an FP8 soaking watchdog after a model switch)
         if live_spec_tau is not None and live_spec_tau > 0:
             wds = self.evolution.feed_live_metric(
                 model_family=family,
                 tenant_id="shared",
+                recipe_id=recipe_id,
                 tau=live_spec_tau,
                 decode_tok_s=float(live_decode_tok_s or 0.0),
                 restarts=restarts,
             )
             if wds:
                 actions.append({"action": "watchdog_fed", "count": len(wds)})
+
+        # Skip drafter self-evolution if the active recipe has no drafter (e.g. standalone EXL3 giant model)
+        if not active_recipe.get("drafter_artifact_id"):
+            return {"actions": actions}
 
         # 3. Check if any isolated tenant or shared pool is eligible for an idle evolution cycle
         cur_lease = self.leases.current()
