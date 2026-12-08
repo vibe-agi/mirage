@@ -23,7 +23,7 @@ def _cmd_serve(argv: list[str]) -> int:
     ap.add_argument("--db", default="/data/mirage/miraged/miraged.db", help="Unified SQLite WAL path")
     ap.add_argument("--log-dir", default="", help="Job log directory (default: <db_dir>/logs)")
     ap.add_argument("--listen", default="127.0.0.1:18980", help="host:port to bind")
-    ap.add_argument("--gateway-listen", default="", help="Optional multi-tenant LLM API gateway host:port (e.g. 100.64.0.10:18970)")
+    ap.add_argument("--gateway-listen", default="", help="Optional multi-tenant LLM API gateway host:port (e.g. 192.0.2.11:18970)")
     ap.add_argument("--upstream-key-file", default="", help="Optional upstream master API key file for gateway forwarding")
     ap.add_argument("--interval", type=float, default=10.0, help="Probe & health interval seconds")
     ap.add_argument("--min-free-gib", type=float, default=64.0, help="Min MemAvailable GiB after stop")

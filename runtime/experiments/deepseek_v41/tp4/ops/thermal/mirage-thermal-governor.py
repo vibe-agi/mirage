@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Mirage thermal governor: one per DGX Spark. Caps the GPU clock from the board / GPU temperature so the machine never
-reaches its heat limits, and gives the clock back as soon as it has cooled (asked for 2026-11-20, after spark-33bb
+reaches its heat limits, and gives the clock back as soon as it has cooled (asked for 2026-11-20, after node-1
 powered itself off after 13 min at 93-95 C board under a sustained 1M-token prefill).
 
 Why a cap is enough: the four Sparks run TP4 in lockstep, so the slowest rank sets the pace. Capping the hot machine

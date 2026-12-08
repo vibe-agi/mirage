@@ -5,8 +5,8 @@ Production then was the TP2 routed-expert column split (colsplit2), build `7f434
 The subsequent gate/tooling promotion is tagged `v41-prod-20261012-prefill-gate`.
 The Head's `supervisor/config.json` names the current operator; its two build receipts pin the exact source and binaries.
 
-They are deliberately host-specific. Paths are under `/home/null/mirage-nvfp4-20261008` (`B` below); the Head is
-`spark-2a59` (rank 0) and the Worker is reached from it at `10.10.12.21` (rank 1). Python runs from a release source
+They are deliberately host-specific. Paths are under `/home/mirage/mirage-nvfp4-20261008` (`B` below); the Head is
+`node-0` (rank 0) and the Worker is reached from it at `198.51.100.21` (rank 1). Python runs from a release source
 tree: `PYTHONPATH=$B/latest-<tag>-source/src:$B/latest-<tag>-source`.
 
 Design and results:
@@ -48,7 +48,7 @@ Restarts are fine during this; the service is down from step 1 to step 6.
    - `backends/deepseek_v41_ffn/mirage_deepseek_v41_prefill_ffn_test`;
    - `backends/deepseek_v41_ffn/mirage_deepseek_v41_fp8_gemv_test`, which needs `-- --cubins=<tree>/native/resident-aot/cubins`.
 5. **Token A/B**, required before switching production: `ab/genrun.sh <tag> ep2|cs <run> --env ...`.
-   - `ab/prof_launch.py` must be at `/home/null/claude-perf-20261011/prof/` on both hosts.
+   - `ab/prof_launch.py` must be at `/home/mirage/claude-perf-20261011/prof/` on both hosts.
    - The colsplit mode needs the colsplit target manifest:
      `--env MIRAGE_TARGET_MANIFEST=<prof>/colsplit-target.json`. Copy it from any colsplit generation's
      `first-model-perf-owners-v3/<generation>/target.json`.

@@ -44,7 +44,7 @@ from miraged.exl3 import (
 from miraged.http_api import make_server
 from miraged.runtime import FakeCluster
 
-CLUSTER_JSON = str(TP4_DIR / "ops" / "cluster.ours.json")
+CLUSTER_JSON = str(TP4_DIR / "ops" / "cluster.example.json")
 
 
 class FakeClock:
@@ -182,7 +182,7 @@ def test_exl3_inspect_and_tp4_manifest(tmp_path):
             ckpt,
             tmp_path / f"pack_{cb}",
             world_size=4,
-            hosts=["spark-2a59", "spark-33bb", "spark-bc70", "spark-c4e4"],
+            hosts=["node-0", "node-1", "node-2", "node-3"],
         )
         assert manifest["world_size"] == 4
         assert manifest["primary_codebook"] == cb

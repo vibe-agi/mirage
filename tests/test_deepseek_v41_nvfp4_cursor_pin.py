@@ -49,7 +49,7 @@ def pin(path):
 
 def run_ops(name, base, argv, monkeypatch):
     def local_path(*args, **kwargs):
-        if args == ('/home/null/mirage-nvfp4-20261008',):
+        if args == ('/home/mirage/mirage-nvfp4-20261008',):
             return base
         return type(base)(*args, **kwargs)
 

@@ -10,7 +10,7 @@ import time
 
 from build_checks import native_checks, rust_checks
 
-base = Path('/home/null/mirage-nvfp4-20261008')
+base = Path('/home/mirage/mirage-nvfp4-20261008')
 rank, commit = int(sys.argv[1]), sys.argv[2]
 tag = 'latest-' + commit[:12]
 source = base / (tag + '-source')

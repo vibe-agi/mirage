@@ -21,8 +21,8 @@ import uuid
 
 CASE = 'http4-business-service'
 CASES = tuple('http4-cached-' + x for x in ('a1','b1','b2','a2','a3','b3'))
-REMOTE_ROOT = '/home/null/mirage-cached-first-measure-20261005'
-BUSINESS_ROOT = Path('/home/null/mirage-business-ready-20261005')
+REMOTE_ROOT = '/home/mirage/mirage-cached-first-measure-20261005'
+BUSINESS_ROOT = Path('/home/mirage/mirage-business-ready-20261005')
 LOCAL_BUSINESS = Path('/home/developer/.cache/mirage-ops/v41-business-ready-20261005')
 FRONTEND = '157594223c9b24519f7e034670a08954883682c9b22ed9c259967d168e06b6cb'
 LAUNCHER = '7a53f06e6ceb7cdb61def7dc5b23fd7a14667d0ffc8780627195fd48862bb00d'
@@ -324,7 +324,7 @@ class External:
         command = shlex.join(['python3','-c',check])+' && '+shlex.join(argv)
         p = self.run(['ssh','-T','-o','BatchMode=yes','-o','ConnectTimeout=3',
                       '-o','StrictHostKeyChecking=yes','-o','UserKnownHostsFile=/home/developer/.cache/mirage-ops/known_hosts',
-                      'null@100.64.0.'+str(9+rank),command],capture_output=True,text=True,timeout=370 if action=='restore' else 40)
+                      'mirage@192.0.2.'+str(10+rank),command],capture_output=True,text=True,timeout=370 if action=='restore' else 40)
         require(p.returncode == 0, 'rank%d remote %s failed (private remote logs required)' % (rank,action))
         return json.loads(p.stdout)
 

@@ -1,1 +1,0 @@
-{"label": "w9-A", "decode_tok_s": 68.24, "per_prompt": {"bptree": 61.18, "code": 72.81, "prose": 68.24}, "guards": {"output_identity": true, "tool_call": true, "needle_18k": true, "cancel_continue": true, "rank0_mem_available_gib": true}, "mem_gib": 16.52, "needle_ttft_s": 5.942}

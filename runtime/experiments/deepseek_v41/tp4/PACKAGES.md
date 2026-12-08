@@ -183,7 +183,7 @@ comparisons. `packages.literals_dir` remains an override (any copy of the five f
 
 | Rate | Default | Basis |
 | --- | --- | --- |
-| `experts_s` | 330 s | measured: `derive-colsplit4` of all four ranks, 318.2 s (spark-bc70, 2026-10-21) |
+| `experts_s` | 330 s | measured: `derive-colsplit4` of all four ranks, 318.2 s (node-2, 2026-10-21) |
 | `resident_s` | 40 s / rank | measured: `tp4-prepare` + `tp4-resident`, ~35 s per rank |
 | `literals_s` | 100 s | measured: `tp4-literals` incl. the CUDA RoPE table |
 | `ring` | 4.18 GB/s | measured: ringcopy, 443.7 GB in 106 s between ring neighbours |
@@ -232,7 +232,7 @@ host; ring hops run one after another.
 - 8 machines with `packages.dspark: true` (not the default): the last stage's drafter is A1's plain
   copy of the parent's adopted `dspark/`, bound by `tp4-dspark-bind`, which reads only that
   directory. Nothing serves it yet (the serve refuses speculation on pipeline stages).
-- Our cluster file (`ops/cluster.ours.json`) names the live overlay stages as `stage_dir` and
+- Our cluster file (`ops/cluster.example.json`) names the live overlay stages as `stage_dir` and
   `target_stages`: `build-packages` refuses them. Build from a copy with a new `name` and `stage_dir`.
 - The NGC image's torch (2.9.0a0+50eac81, CUDA 13.0) reproduced the pinned CUDA RoPE table
   (`05106ae8…`) and the other four literals (`packages-report.json` PASS, README "Results"). Should a

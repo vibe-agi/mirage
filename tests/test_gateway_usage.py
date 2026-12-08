@@ -26,7 +26,7 @@ from miraged.gateway import make_gateway_server  # noqa: E402
 from miraged.http_api import make_server  # noqa: E402
 from miraged.store import MirageStore  # noqa: E402
 
-CLUSTER_JSON = TP4_DIR / "ops" / "cluster.ours.json"
+CLUSTER_JSON = TP4_DIR / "ops" / "cluster.example.json"
 UPSTREAM_MASTER_KEY = "sk-internal-cluster-master-secret"
 
 
@@ -405,11 +405,11 @@ def test_disk_endurance_levels_ram_buffering_and_incremental_flush(tmp_path: Pat
     try:
         base_ts = time.time() - 1800.0
         for i in range(6):
-            store.put_metrics(base_ts + i * 10.0, {"spark-2a59/gpu/temp_c": 50.0 + i})
+            store.put_metrics(base_ts + i * 10.0, {"node-0/gpu/temp_c": 50.0 + i})
 
         # RAM ring serves live 10s charts with ZERO disk rows written
-        series = store.query_series(["spark-2a59/gpu/temp_c"], base_ts - 60, base_ts + 120)
-        assert len(series["spark-2a59/gpu/temp_c"]) == 6
+        series = store.query_series(["node-0/gpu/temp_c"], base_ts - 60, base_ts + 120)
+        assert len(series["node-0/gpu/temp_c"]) == 6
         assert store.query_one("SELECT COUNT(*) AS c FROM t0")["c"] == 0
         assert store.query_one("SELECT COUNT(*) AS c FROM t1")["c"] == 0
         assert store.query_one("SELECT COUNT(*) AS c FROM t2")["c"] == 0
@@ -429,7 +429,7 @@ def test_disk_endurance_levels_ram_buffering_and_incremental_flush(tmp_path: Pat
         # Switching to 'low' flushes completed t1 + t2 incrementally, still 0 rows to t0
         store.set_disk_write_level("low")
         t_low = time.time()
-        store.put_metrics(t_low + 10.0, {"spark-2a59/gpu/temp_c": 58.0})
+        store.put_metrics(t_low + 10.0, {"node-0/gpu/temp_c": 58.0})
         # Too early (30s later, < 600s interval) -> skips disk flush completely
         assert store.flush_telemetry(now=t_low + 30.0, force=False) == {"t0": 0, "t1": 0, "t2": 0}
         # After 10m interval -> flushes completed t1 & t2 in 1 batched tx, still 0 t0

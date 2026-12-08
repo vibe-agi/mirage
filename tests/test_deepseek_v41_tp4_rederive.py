@@ -150,7 +150,7 @@ def test_check_mode_accepts_the_m6_plan_delta_with_the_m5_rebudget(plans, tmp_pa
 
 
 def test_check_accepts_the_first_builds_pre_exp7_documents_as_reference(plans, tmp_path, monkeypatch):  # noqa: F811
-    """bc70's /home/null/tp4-pkg stages carry demand_slots 1 (pre-exp7) and the pre-M6 Plan."""
+    """bc70's /home/mirage/tp4-pkg stages carry demand_slots 1 (pre-exp7) and the pre-M6 Plan."""
     stage, snap = tmp_path / "rank2", tmp_path / "pre-m5" / "rank2"
     with monkeypatch.context() as m:
         m.setattr(tp, "RESIDENT_STATES", 4)

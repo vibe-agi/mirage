@@ -492,7 +492,8 @@ class ModelRegistry:
         """Idempotently populate Mirage's real 4-Spark artifacts & Recipes on first boot."""
         if self.store.query_one("SELECT 1 FROM recipes LIMIT 1") is not None:
             return 0
-        hosts = list(cluster.get("host_names") or ["spark-2a59", "spark-33bb", "spark-bc70", "spark-c4e4"])
+        hosts = list(cluster.get("host_names") or ["node-0", "node-1", "node-2", "node-3"])
+        work_root = ((cluster.get("paths") or {}).get("work_root") or "/srv/mirage").rstrip("/")
         world = len(hosts)
         overlay_sha = ((cluster.get("overlay") or {}).get("sha256")) or "88324ceaa2c0754a2bdb4ef6bb388a088438e352358343e6c2c882009cdde864"
         ds_prefix = cluster.get("container_prefix") or "mirage-tp4-20261022-v1-r"
@@ -528,7 +529,7 @@ class ModelRegistry:
             artifact_id="art-deepseek-dspark-h8",
             kind="drafter",
             name="DSpark H8 (FP8 Head + MXFP4 Experts)",
-            source_uri="local:///home/null/tp4-dspark-h8",
+            source_uri=f"local://{work_root}/tp4-dspark-h8",
             revision="tp4-dspark-h8",
             sha256="dspark-h8-tp4-20261027",
             size_bytes=2_649_623_144 * world,
@@ -541,7 +542,7 @@ class ModelRegistry:
             artifact_id="art-glm53-fp8-base",
             kind="base_weights",
             name="RED-SNOW GLM-5.3-Flash FP8",
-            source_uri="local:///home/null/glm-native/shards",
+            source_uri=f"local://{work_root}/glm-native/shards",
             revision="red-snow-5.3-flash-fp8",
             sha256="glm53-fp8-verified-native",
             size_bytes=320 * (1024 ** 3),
@@ -554,7 +555,7 @@ class ModelRegistry:
             artifact_id="art-glm53-nvfp4-base",
             kind="base_weights",
             name="RED-SNOW GLM-5.3-Flash NVFP4",
-            source_uri="local:///home/null/glm-native/shards-nvfp4",
+            source_uri=f"local://{work_root}/glm-native/shards-nvfp4",
             revision="red-snow-5.3-flash-nvfp4",
             sha256="glm53-nvfp4-verified-native",
             size_bytes=192 * (1024 ** 3),
@@ -567,7 +568,7 @@ class ModelRegistry:
             artifact_id="art-glm53-dflash2",
             kind="drafter",
             name="GLM-5.3 DFlash2 Block-8 W4A16 Drafter",
-            source_uri="local:///home/null/glm-native/draft",
+            source_uri=f"local://{work_root}/glm-native/draft",
             revision="dflash2-block8",
             sha256="glm53-dflash2-w4a16",
             size_bytes=2 * (1024 ** 3) * world,

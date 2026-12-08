@@ -50,6 +50,9 @@
 
 namespace mirage::tp2_serving {
 
+// coolidle: the rank's idle gate (rdma_idle_gate.hpp, which only rdma_gather.cu and the GLM engine include).
+class RdmaIdleGate;
+
 struct RdmaGatherConfig final {
   std::uint32_t rank{}, world{};
   // The largest per-rank payload of one gather (one slot); larger calls stay on NCCL.
@@ -72,6 +75,17 @@ struct RdmaGatherConfig final {
   // split_relay sends each diagonal half via either neighbour (bulk_routes).
   bool bulk{false};
   bool split_relay{true};
+  // coolidle phase A (docs/plans/glm-coolidle.md sections 3.4-3.6 and 6): idle-aware proxy waiting, a GLM opt-in.
+  // The *_from_env builders (DeepSeek) never set these fields, so DeepSeek's proxies keep today's loop. They are
+  // rank-local and timing-only, so they are excluded from the agreement words below. A ring runs its gated proxy
+  // loop only with a gate and a nonzero park bound: idle_gated(idle_gate, park_bound(idle_nap, progress_timeout)).
+  // The gate belongs to the engine and must outlive the ring.
+  RdmaIdleGate* idle_gate{nullptr};
+  // The park bound: PARK_MS on a host-woken ring (rank 0's decode ring, every bulk ring), NAP_US on a follower's
+  // decode ring; capped at progress_timeout / 8. 0: no gate (today's loop).
+  std::chrono::microseconds idle_nap{0};
+  std::chrono::microseconds idle_linger{2000};  // the quiet time before a gated proxy parks (LINGER_US)
+  bool idle_strict{false};  // a doorbell move across a park under an unchanged idle word is a violation (canary)
   // The word every rank's hello carries (the ranks must agree on the ring).
   [[nodiscard]] std::uint64_t agreement_word() const noexcept {
     return 1ULL | (static_cast<std::uint64_t>(max_bytes >> 10) << 8) |
@@ -191,6 +205,30 @@ class RdmaGather {
   // bytes, as NCCL requires; calls on different streams are serialized in
   // call order. False (nothing enqueued) on a bad call or after a failure.
   [[nodiscard]] virtual bool gather(const void* input, void* output, std::size_t bytes, void* stream) noexcept = 0;
+  // gather() of only the first *rows rows of row_bytes each (read on the device when the gather runs, clamped to
+  // 1 .. bytes / row_bytes; every rank must read the same value): the rest of each origin's part keeps stale bytes.
+  // For a speculative verify step whose rows past the drafter's cutoff are never used. Without a device-sized
+  // implementation (the default, the bulk ring) every byte moves.
+  [[nodiscard]] virtual bool gather_rows(const void* input, void* output, std::size_t bytes, std::size_t row_bytes,
+                                         const int* rows, void* stream) noexcept {
+    static_cast<void>(row_bytes);
+    static_cast<void>(rows);
+    return gather(input, output, bytes, stream);
+  }
+  // gather_rows() of two row ranges of each origin's part: rows [0, *rows0) and [row1_at, row1_at + *rows1) (both read
+  // on the device when the gather runs, each clamped to 1 .. its range: rows0 to row1_at, rows1 to bytes / row_bytes -
+  // row1_at; every rank must read the same values). They move packed and land at their own rows; the rest of each
+  // origin's part keeps stale bytes. For a 2-way joint verify whose two 8-row banks each stop at their own cutoff.
+  // Without a device-sized implementation (the default, the bulk ring) every byte moves.
+  [[nodiscard]] virtual bool gather_rows2(const void* input, void* output, std::size_t bytes, std::size_t row_bytes,
+                                          const int* rows0, const int* rows1, std::size_t row1_at,
+                                          void* stream) noexcept {
+    static_cast<void>(row_bytes);
+    static_cast<void>(rows0);
+    static_cast<void>(rows1);
+    static_cast<void>(row1_at);
+    return gather(input, output, bytes, stream);
+  }
   // Any thread: every GPU wait gives up and gather() fails from now on.
   virtual void abort(const char* why) noexcept = 0;
   [[nodiscard]] virtual std::string failure() const = 0;   // empty while healthy

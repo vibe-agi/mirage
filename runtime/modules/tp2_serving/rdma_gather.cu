@@ -28,6 +28,7 @@
 // slot and R's own send slots from being overwritten early.
 #include "rdma_gather.hpp"
 #include "rdma_bulk_proxy.hpp"
+#include "rdma_idle_gate.hpp"
 
 #include <cuda_runtime_api.h>
 #include <infiniband/verbs.h>
@@ -115,10 +116,28 @@ template <class Unit>
 __global__ void __launch_bounds__(stage_threads) stage_kernel(
     const Unit* __restrict__ src, std::size_t units, std::uint64_t bytes, char* send_ring, std::uint64_t* sizes,
     std::uint64_t* doorbell, const std::uint64_t* sent, std::uint64_t* seq, std::uint32_t slots,
-    std::uint64_t max_bytes, const std::uint64_t* abort_word, unsigned* staged, Unit* __restrict__ own) {
+    std::uint64_t max_bytes, const std::uint64_t* abort_word, unsigned* staged, Unit* __restrict__ own,
+    const int* rows = nullptr, std::uint64_t row_bytes = 0, const int* rows1 = nullptr, std::uint64_t row1_units = 0) {
   __shared__ std::uint64_t s_seq;
   __shared__ int s_last;
   MIRAGE_RDMA_PDL_ENTRY();
+  // u0: the units of the first range (from 0); the second range (gather_rows2) starts at row1_units, packed after it
+  std::size_t u0 = units;
+  if (rows != nullptr && rows1 != nullptr) {  // gather_rows2: rows [0, *rows) and [row1, row1 + *rows1), packed
+    const std::uint64_t ru = row_bytes / sizeof(Unit), full = units;
+    const std::uint64_t r0 = min(static_cast<std::uint64_t>(max(1, *rows)), row1_units / ru);
+    const std::uint64_t r1 = min(static_cast<std::uint64_t>(max(1, *rows1)), (full - row1_units) / ru);
+    u0 = static_cast<std::size_t>(r0 * ru);
+    units = static_cast<std::size_t>((r0 + r1) * ru);
+    bytes = (r0 + r1) * row_bytes;
+  } else if (rows != nullptr) {  // gather_rows: the first *rows rows only (row_bytes a multiple of the unit)
+    const std::uint64_t r = static_cast<std::uint64_t>(max(1, *rows));
+    if (r * row_bytes < bytes) {
+      bytes = r * row_bytes;
+      units = static_cast<std::size_t>(bytes / sizeof(Unit));
+    }
+    u0 = units;
+  }
   if (threadIdx.x == 0) {
     const std::uint64_t q = *seq + 1;
     const auto slot = static_cast<std::uint32_t>(q % slots);
@@ -134,7 +153,7 @@ __global__ void __launch_bounds__(stage_threads) stage_kernel(
   Unit* dst = reinterpret_cast<Unit*>(send_ring + static_cast<std::size_t>(slot) * max_bytes);
   const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
   const std::size_t first = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  for (std::size_t i = first; i < units; i += stride) dst[i] = src[i];
+  for (std::size_t i = first; i < units; i += stride) dst[i] = src[i < u0 ? i : row1_units + (i - u0)];
   __syncthreads();
   if (threadIdx.x == 0) {
     __threadfence_system();
@@ -149,7 +168,10 @@ __global__ void __launch_bounds__(stage_threads) stage_kernel(
   }
   if (own != nullptr) {
     if (s_last) __syncthreads();   // the publishing block lets its doorbell out first (s_last is uniform)
-    for (std::size_t i = first; i < units; i += stride) own[i] = src[i];
+    for (std::size_t i = first; i < units; i += stride) {
+      const std::size_t at = i < u0 ? i : row1_units + (i - u0);
+      own[at] = src[at];
+    }
   }
 }
 
@@ -160,8 +182,24 @@ template <class Unit>
 __global__ void __launch_bounds__(collect_threads) collect_kernel(
     Unit* __restrict__ dst, std::size_t units, const char* recv_ring, const std::uint64_t* flags,
     const std::uint64_t* seq, std::uint32_t rank, std::uint32_t world, std::uint32_t slots, std::uint64_t max_bytes,
-    const std::uint64_t* abort_word) {
+    const std::uint64_t* abort_word, const int* rows = nullptr, std::uint64_t row_units = 0,
+    const int* rows1 = nullptr, std::uint64_t row1_units = 0) {
   MIRAGE_RDMA_PDL_ENTRY();
+  std::size_t n_units = units;  // gather_rows: copy the first *rows rows; origin p's part still starts at p * units
+  std::size_t u0;               // gather_rows2: the first range's units; the second lands from row1_units on
+  if (rows != nullptr && rows1 != nullptr) {  // the stage kernel's packing, the same clamps
+    const std::uint64_t ru = row_units, full = units;
+    const std::uint64_t r0 = min(static_cast<std::uint64_t>(max(1, *rows)), row1_units / ru);
+    const std::uint64_t r1 = min(static_cast<std::uint64_t>(max(1, *rows1)), (full - row1_units) / ru);
+    u0 = static_cast<std::size_t>(r0 * ru);
+    n_units = static_cast<std::size_t>((r0 + r1) * ru);
+  } else {
+    if (rows != nullptr) {
+      const std::size_t want = static_cast<std::size_t>(max(1, *rows)) * static_cast<std::size_t>(row_units);
+      if (want < units) n_units = want;
+    }
+    u0 = n_units;
+  }
   const std::uint64_t q = *seq;
   const auto slot = static_cast<std::uint32_t>(q % slots);
   if (threadIdx.x < world && threadIdx.x != rank)
@@ -175,14 +213,17 @@ __global__ void __launch_bounds__(collect_threads) collect_kernel(
     Unit* out = dst + static_cast<std::size_t>(p) * units;
     const Unit* in =
         reinterpret_cast<const Unit*>(recv_ring + (static_cast<std::size_t>(slot) * world + p) * max_bytes);
-    for (std::size_t b = first; b < units; b += 4 * stride) {
+    for (std::size_t b = first; b < n_units; b += 4 * stride) {
       Unit v[4] = {};
 #pragma unroll
       for (unsigned u = 0; u < 4; ++u)
-        if (b + u * stride < units) v[u] = __ldcv(in + b + u * stride);
+        if (b + u * stride < n_units) v[u] = __ldcv(in + b + u * stride);
 #pragma unroll
       for (unsigned u = 0; u < 4; ++u)
-        if (b + u * stride < units) out[b + u * stride] = v[u];
+        if (b + u * stride < n_units) {
+          const std::size_t i = b + u * stride;
+          out[i < u0 ? i : row1_units + (i - u0)] = v[u];
+        }
     }
   }
 }
@@ -450,6 +491,25 @@ void pin_thread(int cpu) {
   static_cast<void>(pthread_setaffinity_np(pthread_self(), sizeof(set), &set));
 }
 
+// coolidle phase A (docs/plans/glm-coolidle.md sections 3.4-3.6; the decisions are rdma_idle_gate.hpp's): a ring
+// runs its gated proxy loop, proxy_loop<true>, only when its configuration carries a gate and a nonzero park bound,
+// which only the GLM engine sets. Otherwise it runs proxy_loop<false>, today's loop: with its `if constexpr (Gated)`
+// lines and `// gated` lines and blocks stripped, its source equals the loop before coolidle
+// (tests/rdma_gather_gated_diff.py, U8).
+bool idle_ring_gated(const RdmaGatherConfig& config) noexcept {
+  return idle_gated(config.idle_gate, park_bound(config.idle_nap, config.progress_timeout));
+}
+// A loop's park state. Inert (it stores scalars and never parks) unless idle_ring_gated(config).
+ParkPolicy<> idle_park_policy(const RdmaGatherConfig& config, RdmaIdleRing ring) noexcept {
+  return {config.idle_gate, ring, config.idle_strict, config.idle_linger, config.idle_nap, config.progress_timeout};
+}
+// describe()'s suffix on a gated ring, with the effective (capped) bound.
+std::string idle_suffix(const RdmaGatherConfig& config) {
+  return std::string("; idle-gated proxy (") + (config.idle_strict ? "strict" : "not strict") + ", parks <= " +
+         std::to_string(park_bound(config.idle_nap, config.progress_timeout).count()) + " us after " +
+         std::to_string(config.idle_linger.count()) + " us quiet)";
+}
+
 class Ring final : public RdmaGather {
  public:
   explicit Ring(const RdmaGatherConfig& config) : config_(config) {
@@ -490,6 +550,8 @@ class Ring final : public RdmaGather {
     // Any kernel still spinning on the rings gives up before they go away.
     if (abort_word_ != nullptr) __atomic_store_n(abort_word_, std::uint64_t{1}, __ATOMIC_RELEASE);
     running_.store(false);
+    // coolidle: a parked proxy wakes and sees running_ (a wake that races its park is lost; the bound ends that park)
+    if (gated_) config_.idle_gate->wake_all();
     if (proxy_.joinable()) proxy_.join();
     const auto release = [](Nic& nic) {
       if (nic.qp) ibv_destroy_qp(nic.qp);
@@ -591,11 +653,32 @@ class Ring final : public RdmaGather {
   void start() override {
     require(connected_ && !running_.load() && !started_, "connect the ring first, start once");
     running_.store(true);
-    proxy_ = std::thread([this] { proxy_loop(); });
+    proxy_ = std::thread([this] {
+      if (gated_) proxy_loop<true>();
+      else proxy_loop<false>();
+    });
     started_ = true;
   }
 
   [[nodiscard]] bool gather(const void* input, void* output, std::size_t bytes, void* stream) noexcept override {
+    return gather_impl(input, output, bytes, 0, nullptr, stream);
+  }
+  [[nodiscard]] bool gather_rows(const void* input, void* output, std::size_t bytes, std::size_t row_bytes,
+                                 const int* rows, void* stream) noexcept override {
+    if (rows != nullptr && (row_bytes == 0 || row_bytes % 16 != 0 || bytes % row_bytes != 0)) return false;
+    return gather_impl(input, output, bytes, row_bytes, rows, stream);
+  }
+  [[nodiscard]] bool gather_rows2(const void* input, void* output, std::size_t bytes, std::size_t row_bytes,
+                                  const int* rows0, const int* rows1, std::size_t row1_at,
+                                  void* stream) noexcept override {
+    if (rows0 == nullptr || rows1 == nullptr || row_bytes == 0 || row_bytes % 16 != 0 || bytes % row_bytes != 0 ||
+        row1_at == 0 || row1_at >= bytes / row_bytes)
+      return false;
+    return gather_impl(input, output, bytes, row_bytes, rows0, stream, rows1, row1_at);
+  }
+  [[nodiscard]] bool gather_impl(const void* input, void* output, std::size_t bytes, std::size_t row_bytes,
+                                 const int* rows, void* stream, const int* rows1 = nullptr,
+                                 std::size_t row1_at = 0) noexcept {
     if (!started_ || failed_.load() || input == nullptr || output == nullptr || bytes == 0 ||
         bytes > config_.max_bytes || stream == nullptr)
       return false;
@@ -631,9 +714,10 @@ class Ring final : public RdmaGather {
     }
     const auto alignment = reinterpret_cast<std::uintptr_t>(in) | reinterpret_cast<std::uintptr_t>(out) | bytes;
     bool ok = false;
-    if ((alignment & 15U) == 0) ok = launch<uint4>(in, out, bytes / 16, bytes, in_place, s);
-    else if ((alignment & 3U) == 0) ok = launch<unsigned int>(in, out, bytes / 4, bytes, in_place, s);
-    else ok = launch<unsigned char>(in, out, bytes, bytes, in_place, s);
+    if ((alignment & 15U) == 0) ok = launch<uint4>(in, out, bytes / 16, bytes, in_place, s, rows, row_bytes, rows1, row1_at);
+    else if (rows != nullptr) return false;  // gather_rows needs 16-byte units
+    else if ((alignment & 3U) == 0) ok = launch<unsigned int>(in, out, bytes / 4, bytes, in_place, s, nullptr, 0);
+    else ok = launch<unsigned char>(in, out, bytes, bytes, in_place, s, nullptr, 0);
     if (!ok) return false;
     if (lazy) {
       last_stream_ = s;
@@ -644,7 +728,10 @@ class Ring final : public RdmaGather {
            cudaSuccess;
   }
 
-  void abort(const char* why) noexcept override { fail(why != nullptr ? why : "aborted"); }
+  void abort(const char* why) noexcept override {
+    fail(why != nullptr ? why : "aborted");
+    if (gated_) config_.idle_gate->wake_all();  // coolidle: a parked proxy re-checks now
+  }
 
   [[nodiscard]] std::string failure() const override {
     if (!failed_.load()) return {};
@@ -660,6 +747,7 @@ class Ring final : public RdmaGather {
                       ": " + std::to_string(config_.slots) + " slots x " + std::to_string(config_.max_bytes >> 10) +
                       " KiB, " + std::to_string(pinned_bytes() >> 20) + " MiB pinned, proxy cpu " +
                       std::to_string(cpu_);
+    if (gated_ && !opened_) return out + idle_suffix(config_);  // coolidle (an ungated ring's line is unchanged)
     if (!opened_) return out;
     for (std::size_t link = 0; link < nics_.size(); ++link) {
       const auto& mine = plan_.links[config_.rank][link];
@@ -673,13 +761,16 @@ class Ring final : public RdmaGather {
     const auto relayed = plan_.relayed_origin(config_.rank);
     if (relayed < config_.world)
       out += "; relays rank " + std::to_string(relayed) + " to rank " + std::to_string(plan_.relay_target[relayed]);
+    if (gated_) out += idle_suffix(config_);  // coolidle
     return out;
   }
 
  private:
   template <class Unit>
   bool launch(const std::byte* in, std::byte* out, std::size_t units, std::size_t bytes, bool in_place,
-              cudaStream_t s) noexcept {
+              cudaStream_t s, const int* rows, std::size_t row_bytes, const int* rows1 = nullptr,
+              std::size_t row1_at = 0) noexcept {
+    const std::uint64_t rb = row_bytes, ru = row_bytes / sizeof(Unit), r1u = row1_at * ru;
     const auto sblocks = static_cast<unsigned>(std::clamp<std::size_t>((units + 1023) / 1024, 1, stage_max_blocks));
     Unit* own = in_place ? nullptr : reinterpret_cast<Unit*>(out + static_cast<std::size_t>(config_.rank) * bytes);
     const std::size_t total = units * (config_.world - 1);
@@ -699,7 +790,8 @@ class Ring final : public RdmaGather {
                              static_cast<std::uint64_t>(bytes), send_ring_dev_, sizes_dev_, doorbell_dev_,
                              static_cast<const std::uint64_t*>(sent_dev_), seq_,
                              static_cast<std::uint32_t>(config_.slots), static_cast<std::uint64_t>(config_.max_bytes),
-                             static_cast<const std::uint64_t*>(abort_dev_), staged_, own) != cudaSuccess)
+                             static_cast<const std::uint64_t*>(abort_dev_), staged_, own, rows, rb, rows1,
+                             r1u) != cudaSuccess)
         return false;
       cudaLaunchConfig_t collect = stage;
       collect.gridDim = dim3(cblocks);
@@ -709,16 +801,16 @@ class Ring final : public RdmaGather {
                              static_cast<const std::uint64_t*>(seq_), static_cast<std::uint32_t>(config_.rank),
                              static_cast<std::uint32_t>(config_.world), static_cast<std::uint32_t>(config_.slots),
                              static_cast<std::uint64_t>(config_.max_bytes),
-                             static_cast<const std::uint64_t*>(abort_dev_)) != cudaSuccess)
+                             static_cast<const std::uint64_t*>(abort_dev_), rows, ru, rows1, r1u) != cudaSuccess)
         return false;
       return cudaGetLastError() == cudaSuccess;
     }
     stage_kernel<Unit><<<sblocks, stage_threads, 0, s>>>(
         reinterpret_cast<const Unit*>(in), units, bytes, send_ring_dev_, sizes_dev_, doorbell_dev_, sent_dev_, seq_,
-        static_cast<std::uint32_t>(config_.slots), config_.max_bytes, abort_dev_, staged_, own);
+        static_cast<std::uint32_t>(config_.slots), config_.max_bytes, abort_dev_, staged_, own, rows, rb, rows1, r1u);
     collect_kernel<Unit><<<cblocks, collect_threads, 0, s>>>(
         reinterpret_cast<Unit*>(out), units, recv_ring_dev_, flags_dev_, seq_, config_.rank, config_.world,
-        static_cast<std::uint32_t>(config_.slots), config_.max_bytes, abort_dev_);
+        static_cast<std::uint32_t>(config_.slots), config_.max_bytes, abort_dev_, rows, ru, rows1, r1u);
     return cudaGetLastError() == cudaSuccess;
   }
 
@@ -751,7 +843,9 @@ class Ring final : public RdmaGather {
     return ibv_post_send(nic.qp, &wr, &bad) == 0;
   }
 
+  template <bool Gated>  // gated
   void proxy_loop() {
+    if constexpr (Gated) static_cast<void>(set_timer_slack(idle_timer_slack));
     if (cpu_ >= 0) {
       cpu_set_t set;
       CPU_ZERO(&set);
@@ -784,6 +878,7 @@ class Ring final : public RdmaGather {
     std::uint64_t waiting_seq = 0;
     auto waiting_since = std::chrono::steady_clock::now();
     std::uint32_t loops = 0;
+    [[maybe_unused]] auto park = idle_park_policy(config_, RdmaIdleRing::decode);  // gated
     while (running_.load(std::memory_order_relaxed)) {
       const std::uint64_t ring = *doorbell;
       while (posted < ring) {
@@ -806,6 +901,7 @@ class Ring final : public RdmaGather {
           }
         }
         posted = q;
+        if constexpr (Gated) park.work();
       }
       if (relay_origin < world) {
         // The relayed origin's parts go on once every device delivered them and
@@ -837,6 +933,7 @@ class Ring final : public RdmaGather {
             }
           }
           relay_posted = q;
+          if constexpr (Gated) park.work();
         }
       }
       for (std::uint32_t l = 0; l < links; ++l)
@@ -846,6 +943,7 @@ class Ring final : public RdmaGather {
             fail("ibv_poll_cq failed");
             return;
           }
+          if constexpr (Gated) if (k > 0) park.work();
           for (int i = 0; i < k; ++i) {
             if (wc[i].status != IBV_WC_SUCCESS) {
               fail(std::string("RDMA completion: ") + ibv_wc_status_str(wc[i].status) + " on " + nics_[l][d].name);
@@ -911,10 +1009,22 @@ class Ring final : public RdmaGather {
           waiting_seq = 0;
         }
       }
+      if constexpr (Gated) {  // gated
+        // coolidle (design 3.6): park once the rank is idle and the ring has been quiet for the linger (a
+        // follower's decode ring naps). The wake iteration posts, relays, drains and runs the progress check above.
+        if (park.end_iteration()) {
+          const ParkStep step = park.park(doorbell, posted);
+          if (step.parked) loops |= 1023U;
+          if (step.turned_off)
+            std::fprintf(stderr, "RDMA gather rank %u: idle parking turned off: %s; the proxy spins from now on\n",
+                         rank, park.off_reason());
+        }
+      }  // gated
     }
   }
 
   RdmaGatherConfig config_;
+  const bool gated_ = idle_ring_gated(config_);  // coolidle: the proxy runs proxy_loop<true> (start())
   RdmaPlan plan_;
   std::vector<std::vector<RdmaAddress>> addresses_;
   std::vector<std::vector<Nic>> nics_;      // [link][device]
@@ -1002,6 +1112,8 @@ class BulkRing final : public RdmaGather {
   ~BulkRing() override {
     if (abort_word_ != nullptr) __atomic_store_n(abort_word_, std::uint64_t{1}, __ATOMIC_RELEASE);
     running_.store(false);
+    // coolidle: a parked proxy wakes and sees running_ (a wake that races its park is lost; the bound ends that park)
+    if (gated_) config_.idle_gate->wake_all();
     if (proxy_.joinable()) proxy_.join();
     for (auto& link : nics_)
       for (auto& nic : link) release_nic(nic);
@@ -1095,7 +1207,10 @@ class BulkRing final : public RdmaGather {
   void start() override {
     require(connected_ && !running_.load() && !started_, "connect the bulk ring first, start once");
     running_.store(true);
-    proxy_ = std::thread([this] { proxy_loop(); });
+    proxy_ = std::thread([this] {
+      if (gated_) proxy_loop<true>();
+      else proxy_loop<false>();
+    });
     started_ = true;
   }
 
@@ -1122,7 +1237,10 @@ class BulkRing final : public RdmaGather {
            cudaSuccess;
   }
 
-  void abort(const char* why) noexcept override { fail(why != nullptr ? why : "aborted"); }
+  void abort(const char* why) noexcept override {
+    fail(why != nullptr ? why : "aborted");
+    if (gated_) config_.idle_gate->wake_all();  // coolidle: a parked proxy re-checks now
+  }
   [[nodiscard]] std::string failure() const override {
     if (!failed_.load()) return {};
     const std::lock_guard lock(why_mutex_);
@@ -1138,6 +1256,7 @@ class BulkRing final : public RdmaGather {
                       std::to_string(config_.max_bytes >> 10) + " KiB (window " + std::to_string(window_) +
                       "), relay " + (config_.split_relay && config_.world == 4 ? "split" : "single") + ", " +
                       std::to_string(pinned_bytes() >> 20) + " MiB pinned, proxy cpu " + std::to_string(cpu_);
+    if (gated_ && !opened_) return out + idle_suffix(config_);  // coolidle (an ungated ring's line is unchanged)
     if (!opened_) return out;
     for (std::size_t link = 0; link < nics_.size(); ++link) {
       const auto& mine = plan_.links[config_.rank][link];
@@ -1145,6 +1264,7 @@ class BulkRing final : public RdmaGather {
       for (std::size_t device = 0; device < nics_[link].size(); ++device)
         out += " " + nics_[link][device].name + "(gid " + std::to_string(nics_[link][device].gid_index) + ")";
     }
+    if (gated_) out += idle_suffix(config_);  // coolidle
     return out;
   }
 
@@ -1203,7 +1323,9 @@ class BulkRing final : public RdmaGather {
     return true;
   }
 
+  template <bool Gated>  // gated
   void proxy_loop() {
+    if constexpr (Gated) static_cast<void>(set_timer_slack(idle_timer_slack));
     pin_thread(cpu_);
     auto& core = *core_;
     const std::uint32_t world = config_.world;
@@ -1220,6 +1342,7 @@ class BulkRing final : public RdmaGather {
     std::uint64_t waiting_seq = 0;
     auto waiting_since = std::chrono::steady_clock::now();
     std::uint32_t loops = 0;
+    [[maybe_unused]] auto park = idle_park_policy(config_, RdmaIdleRing::bulk);  // gated
     while (running_.load(std::memory_order_relaxed)) {
       const std::uint64_t ring = *doorbell;
       while (core.staged() < ring) {
@@ -1230,11 +1353,13 @@ class BulkRing final : public RdmaGather {
           fail(error);
           return;
         }
+        if constexpr (Gated) park.work();
       }
       if (!core.relays(posts, error)) {
         fail(error);
         return;
       }
+      if constexpr (Gated) if (!posts.empty()) park.work();
       if (!flush(posts)) return;
       for (std::size_t l = 0; l < links; ++l)
         for (std::size_t d = 0; d < nd; ++d) {
@@ -1243,6 +1368,7 @@ class BulkRing final : public RdmaGather {
             fail("ibv_poll_cq failed");
             return;
           }
+          if constexpr (Gated) if (k > 0) park.work();
           for (int i = 0; i < k; ++i) {
             if (wc[i].status != IBV_WC_SUCCESS) {
               fail(std::string("RDMA bulk completion: ") + ibv_wc_status_str(wc[i].status) + " on " +
@@ -1287,10 +1413,22 @@ class BulkRing final : public RdmaGather {
           waiting_seq = 0;
         }
       }
+      if constexpr (Gated) {  // gated
+        // coolidle (design 3.5-3.6): park once the rank is idle and the ring has been quiet for the linger. The
+        // wake iteration stages, relays, flushes, drains and runs the progress check above.
+        if (park.end_iteration()) {
+          const ParkStep step = park.park(doorbell, core.staged());
+          if (step.parked) loops |= 1023U;
+          if (step.turned_off)
+            std::fprintf(stderr, "RDMA bulk gather rank %u: idle parking turned off: %s; the proxy spins from now on\n",
+                         config_.rank, park.off_reason());
+        }
+      }  // gated
     }
   }
 
   RdmaGatherConfig config_;
+  const bool gated_ = idle_ring_gated(config_);  // coolidle: the proxy runs proxy_loop<true> (start())
   std::size_t window_;
   RdmaPlan plan_;
   std::unique_ptr<RdmaBulkProxy> core_;

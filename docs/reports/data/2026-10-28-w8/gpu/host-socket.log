@@ -1,1 +1,0 @@
-socket collective: R4 FP32/BF16 bit-equal to the r4_fold reference (edge cases, in place, multi-chunk), exact all-gathers, side gathers, broadcasts from every root, close proofs, shape disagreement and peer death fail closed: passed

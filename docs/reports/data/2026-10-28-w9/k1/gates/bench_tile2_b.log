@@ -1,4 +1,0 @@
-Indexer ops: V4 long-context Indexer (R-idx; prefill: fused scorer, query split)
-bench-tile2 rows=512 wo_a (world 4, 2 x 1024 x 4096): tile 0.778 ms (11.05 TFLOPS), tile 2 0.810 ms (10.60 TFLOPS), x0.96, equal | compressor gemvx (512 x 5120 fp32 W, one matrix): gemvx_fast 0.432 ms (6.21 TFLOPS), tile 2 0.247 ms (10.87 TFLOPS), x1.75, equal
-bench-tile2 rows=4096 wo_a (world 4, 2 x 1024 x 4096): tile 5.641 ms (12.18 TFLOPS), tile 2 5.745 ms (11.96 TFLOPS), x0.98, equal | compressor gemvx (512 x 5120 fp32 W, one matrix): gemvx_fast 3.368 ms (6.38 TFLOPS), tile 2 1.775 ms (12.10 TFLOPS), x1.90, equal
-v41_prefill_attention_test: 0 passed, 0 failed

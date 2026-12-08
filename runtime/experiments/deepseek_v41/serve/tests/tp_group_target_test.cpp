@@ -46,7 +46,7 @@ J read(const fs::path& path) {
   return J::parse(in);
 }
 
-constexpr std::uint64_t mem_total = 127'598'772ULL * 1024;  // spark-2a59 /proc/meminfo
+constexpr std::uint64_t mem_total = 127'598'772ULL * 1024;  // node-0 /proc/meminfo
 const std::string build_plan_sha(64, 'b'), source_layout(64, 'c'), layout_sha(64, 'd'), release(64, 'e');
 
 // Module A2: a stage of a pipeline ({stages, stage, layer_begin, layer_end});
@@ -449,7 +449,7 @@ int main() {
   rejects_rank(root, 1, [](auto, J&, J&, J&, J&, J& f, J&) { f["profile_sha256"] = std::string(64, '0'); }, "profile self digest");
   rejects_rank(root, 1, [](auto, J&, J&, J&, J&, J& f, J&) { f["rule_h"] = J::object(); }, "profile Rule H");
   rejects_rank(root, 1, [](auto, J&, J&, J&, J&, J&, J& c) { c["build_plan_sha256"] = std::string(64, '7'); }, "other build plan");
-  rejects_rank(root, 2, [](auto, J&, J&, J&, J&, J&, J& c) { c["host"] = "spark-c4e4"; }, "rank on another host");
+  rejects_rank(root, 2, [](auto, J&, J&, J&, J&, J&, J& c) { c["host"] = "node-3"; }, "rank on another host");
 
   // ---- Module A2: the whole model stays P = 1; (4,2) stage groups admit.
   {

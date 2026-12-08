@@ -1,6 +1,6 @@
 """prefill_identity.py OUT: greedy outputs of fixed long prompts (fresh 16K prefills) and a short one."""
 import json, pathlib, sys, urllib.request
-B = pathlib.Path('/home/null/mirage-nvfp4-20261008')
+B = pathlib.Path('/home/mirage/mirage-nvfp4-20261008')
 H = {'x-api-key': (B / 'qualification-inputs-v1/api-token').read_text().strip(),
      'Content-Type': 'application/json', 'anthropic-version': '2023-06-01'}
 FIX = json.loads((B / 'perf-mixed-fixture.json').read_text())

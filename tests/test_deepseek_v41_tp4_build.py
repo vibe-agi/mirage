@@ -37,8 +37,8 @@ def test_tp4_build_plan_ranks_pools_and_sources(native):  # noqa: F811
     inspection, contract = native
     plan = make_tp4_plan(inspection, contract, manifest=_manifest(inspection))
     assert plan["kind"] == TP4_KIND and plan["target"]["tp_world_size"] == 4
-    assert [r["host"] for r in plan["ranks"]] == ["spark-2a59", "spark-33bb", "spark-bc70",
-                                                  "spark-c4e4"]
+    assert [r["host"] for r in plan["ranks"]] == ["node-0", "node-1", "node-2",
+                                                  "node-3"]
     for rank, item in enumerate(plan["ranks"]):
         assert item["graph_variant"] == f"deepseek-v41-flash-1017-text-decode-tp4-rank{rank}"
         assert (item["resident_views"], item["resident_bytes_before_alignment"],

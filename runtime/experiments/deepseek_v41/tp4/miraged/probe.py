@@ -328,7 +328,8 @@ def sample_processes() -> dict[str, dict[str, int]]:
     return out
 
 
-def sample_gpu_lock(path: str = "/home/null/tp4-agents/gpu.lock") -> dict[str, Any]:
+def sample_gpu_lock(path: str | None = None) -> dict[str, Any]:
+    path = path or os.path.expanduser("~/tp4-agents/gpu.lock")
     if not os.path.exists(path):
         return {"present": False, "locked": False}
     try:
@@ -411,7 +412,7 @@ def main() -> int:
     ap.add_argument("--docker-every", type=int, default=3)
     ap.add_argument("--frontend-port", type=int, default=0)
     ap.add_argument("--container-filter", default="mirage-,glm")
-    ap.add_argument("--gpu-lock-path", default="/home/null/tp4-agents/gpu.lock")
+    ap.add_argument("--gpu-lock-path", default=os.path.expanduser("~/tp4-agents/gpu.lock"))
     args = ap.parse_args()
 
     peers = [p for p in args.peers.split(",") if p]

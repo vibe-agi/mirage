@@ -1,17 +1,17 @@
-# DeepSeek-V4.1 on our four Sparks: operations notes (spark-2a59, 33bb, bc70, c4e4)
+# DeepSeek-V4.1 on our four Sparks: operations notes (node-0, 33bb, bc70, c4e4)
 
 One `mirage_deepseek_v41_serve` per host at `MIRAGE_V41_TP_WORLD=4`
-(docs/plans/deepseek-v41-tp4-dspark.md): rank 0 on spark-2a59 serves the
+(docs/plans/deepseek-v41-tp4-dspark.md): rank 0 on node-0 serves the
 existing frontend over stdio, ranks 1-3 follow rank 0's commands over the
 session star. The deployed service starts on boot (see Persistence); day-to-day
 operation is in "Production operations" below.
 
 | Rank | Host | Session-star link (rank 0 side, follower side) |
 | --- | --- | --- |
-| 0 | spark-2a59 | leader: connects to every follower |
-| 1 | spark-33bb | 10.10.12.11 -> 10.10.12.21 (direct cable) |
-| 2 | spark-bc70 | 10.10.12.11 -> 10.10.23.31 (no cable: forwarded by spark-33bb) |
-| 3 | spark-c4e4 | 10.10.14.11 -> 10.10.14.41 (direct cable) |
+| 0 | node-0 | leader: connects to every follower |
+| 1 | node-1 | 198.51.100.11 -> 198.51.100.21 (direct cable) |
+| 2 | node-2 | 198.51.100.11 -> 198.51.101.31 (no cable: forwarded by node-1) |
+| 3 | node-3 | 198.51.103.11 -> 198.51.103.41 (direct cable) |
 
 Port 19610 carries the bootstrap of the NCCL identities, 19611 the session
 link; followers listen. NCCL itself bootstraps over `wlP9s9` and moves data on
@@ -56,31 +56,31 @@ the ring with the patched 2.30.7 (`tp4-ring.env`).
 
 ## Host prerequisites (operator, root; not done by tp4.sh)
 
-1. Patched NCCL on every host: `/home/null/tp4-ring/bin/lib/libnccl.so.2.30.7`
+1. Patched NCCL on every host: `/home/mirage/tp4-ring/bin/lib/libnccl.so.2.30.7`
    (sha256 `4950b7609feb1d9c57247559c1b585fd0b75036e4bd364d97e05e3e962f5a24e`,
    `libnccl.so.2` -> it). Present on all four hosts as of 2026-10-21.
 2. `/dev/infiniband/uverbs0..3` and `rdma_cm` on every host (present); the
    containers get all five (today's get uverbs0/1 only).
-3. Rank 2 reachability through spark-33bb: our instance of CLUSTER.md "Relays" (the generic recipe and how to
+3. Rank 2 reachability through node-1: our instance of CLUSTER.md "Relays" (the generic recipe and how to
    make it persistent; ours is persistent, see Persistence below). By hand:
 
    ```sh
-   # spark-2a59 (rank 0)
-   ip route add 10.10.23.0/24 via 10.10.12.21 dev enp1s0f0np0
-   # spark-bc70 (rank 2)
-   ip route add 10.10.12.0/24 via 10.10.23.21 dev enp1s0f1np1
-   # spark-33bb (forwarder): Docker sets ip_forward=1 and FORWARD policy DROP
+   # node-0 (rank 0)
+   ip route add 198.51.101.0/24 via 198.51.100.21 dev enp1s0f0np0
+   # node-2 (rank 2)
+   ip route add 198.51.100.0/24 via 198.51.101.21 dev enp1s0f1np1
+   # node-1 (forwarder): Docker sets ip_forward=1 and FORWARD policy DROP
    sysctl -w net.ipv4.ip_forward=1
-   iptables -I FORWARD 1 -i enp1s0f0np0 -o enp1s0f1np1 -s 10.10.12.0/24 -d 10.10.23.0/24 -j ACCEPT
-   iptables -I FORWARD 1 -i enp1s0f1np1 -o enp1s0f0np0 -s 10.10.23.0/24 -d 10.10.12.0/24 -j ACCEPT
+   iptables -I FORWARD 1 -i enp1s0f0np0 -o enp1s0f1np1 -s 198.51.100.0/24 -d 198.51.101.0/24 -j ACCEPT
+   iptables -I FORWARD 1 -i enp1s0f1np1 -o enp1s0f0np0 -s 198.51.101.0/24 -d 198.51.100.0/24 -j ACCEPT
    ```
 
    Without sudo, a privileged host-network container can install the same
    rules (`docker run --rm --privileged --network host --user 0:0 --entrypoint /bin/sh IMAGE -c '...'`).
    `tp4.sh preflight` pings both directions and prints `ip route get`.
 4. Rank stages built by M2's `tp4-*` phases from the hash-verified official
-   checkpoint on each rank's host, rank 0's Engram table shards on spark-2a59,
-   and the tokenizer (`c90dfa01...`) of the official checkpoint on spark-2a59.
+   checkpoint on each rank's host, rank 0's Engram table shards on node-0,
+   and the tokenizer (`c90dfa01...`) of the official checkpoint on node-0.
 
 ## Deployment topologies
 
@@ -92,23 +92,23 @@ TP4 groups in pipeline stages); the layouts are in CLUSTER.md "Topology", the pl
 
 ## Production operations (since 2026-10-27)
 
-What runs: the serve copied to `/home/null/mirage-tp4/tp4-20261022-v1` on every host, with the stages in
+What runs: the serve copied to `/home/mirage/mirage-tp4/tp4-20261022-v1` on every host, with the stages in
 `ops/production.conf` and its opt-in switches (`EXTRA_RANK_ENV`: DSpark with the H8 drafter, joint verify of two
 banks, RDMA one-hop gather with PDL launches (`MIRAGE_V41_RDMA_PDL=1`, since 2026-11-04), the drafter's mHC
 projection on its bit-identical 48-CTA twin instead of cuBLAS (`MIRAGE_V41_DSPARK_MHC_SN=1`, since 2026-11-05),
 go-word, multi-token cursor, colsplit4 shared split). `MIRAGE_V41_MHC_SPLIT_TWIN=1` (the Sinkhorn split's PDL
-twin, proven identical) exists and stays off: +0.55 % measured, under the 1 % rule. Since KV6 (2026-11-01) the serve and the frontend are built on spark-bc70 in the
-bootstrap tree `/home/null/mirage-q/work/build/mirage` (`build.sh <targets>`, incremental, under a minute;
+twin, proven identical) exists and stays off: +0.55 % measured, under the 1 % rule. Since KV6 (2026-11-01) the serve and the frontend are built on node-2 in the
+bootstrap tree `/home/mirage/mirage-q/work/build/mirage` (`build.sh <targets>`, incremental, under a minute;
 released with `SERVE_PATH=<its out/native/.../mirage_deepseek_v41_serve> redeploy.sh release`); its `src` is the
 release commit's tree plus nothing else: snapshot it (`source-pre-*.tar`) before applying an experiment patch and
-reverse the patch after a discard. `/home/null/tp4-agents/main` (`redeploy.sh build`) is behind and not the
+reverse the patch after a discard. `/home/mirage/tp4-agents/main` (`redeploy.sh build`) is behind and not the
 production builder. The release record is `docs/reports/2026-11-05-tp4-release.md` (before:
 `docs/reports/2026-11-04-tp4-release.md`, `docs/reports/2026-10-27-tp4-release.md`).
 
 | File | Use |
 | --- | --- |
-| `ops/cluster.ours.json` | our four Sparks as a cluster file: the source of `ops/production.conf` |
-| `ops/production.conf` | the live conf, rendered from `ops/cluster.ours.json` (a test keeps them equal); every start copies it to rank 0's `PERSIST_DIR/tp4.conf` |
+| `ops/cluster.example.json` | our four Sparks as a cluster file: the source of `ops/production.conf` |
+| `ops/production.conf` | the live conf, rendered from `ops/cluster.example.json` (a test keeps them equal); every start copies it to rank 0's `PERSIST_DIR/tp4.conf` |
 | `autoresearch/redeploy.sh` | `build`, `release`, `restart`, `snapshot NAME`, `restore NAME`, `gates`, `tests` |
 | `ops/gate.sh LABEL` | the release gate (harness, joint identity, long context, stream pause, 44 replays, health) |
 | `ops/hold_gpu_locks.sh SECONDS\|release` | keep agents/benches off the GPUs during a window |
@@ -119,7 +119,7 @@ production builder. The release record is `docs/reports/2026-11-05-tp4-release.m
 
 ```sh
 T=runtime/experiments/deepseek_v41/tp4
-python3 $T/mirage_cluster.py render $T/ops/cluster.ours.json --out /tmp/c && cmp /tmp/c/tp4.conf $T/ops/production.conf
+python3 $T/mirage_cluster.py render $T/ops/cluster.example.json --out /tmp/c && cmp /tmp/c/tp4.conf $T/ops/production.conf
 $T/tp4.sh $T/ops/production.conf status       # unit, containers, NCCL, MemAvailable, /healthz
 $T/autoresearch/redeploy.sh restart           # recreate containers from the conf (env change), ~1 min to ready
 $T/autoresearch/redeploy.sh snapshot NAME     # before any release: serve, target, stage files, conf
@@ -129,7 +129,7 @@ $T/ops/gate.sh LABEL                          # ~45 min; exit 0 = PASS
 $T/autoresearch/redeploy.sh restore NAME      # rollback: refuses unless the snapshot's stages are the live ones
 ```
 
-Rules: never build on spark-bc70 or run any container beside a live rank (rank 2's Rule H floor is
+Rules: never build on node-2 or run any container beside a live rank (rank 2's Rule H floor is
 16 GiB); drop caches before timing (every start does); the API key is read from the frontend config's
 `from_file` and never printed; stopped containers are rollback material, never prune them.
 
@@ -142,15 +142,15 @@ Known gaps:
   not applied; it needs a stage re-derive window (`h8r_*.sh` on that branch). Until then the H8 drafter
   is 165,675,008 B over the stages' M12 reserve (the ranks log `within_reserve=0`), so Rule H's
   accounting is short by that much; the measured MemAvailable minimum is in the release record.
-- spark-bc70's `mirage-host-tuning` unit waits behind a hung `plymouth-quit-wait` job since the 2026-10-30
+- node-2's `mirage-host-tuning` unit waits behind a hung `plymouth-quit-wait` job since the 2026-10-30
   boot (getty too): cpuidle 2-3 were applied by hand (2026-11-05) and are lost at the next reboot until that
-  job is cleared. spark-2a59 / 33bb lock GPU clocks at 2418 MHz, bc70 / c4e4 do not (no speed effect, H2).
+  job is cleared. node-0 / 33bb lock GPU clocks at 2418 MHz, bc70 / c4e4 do not (no speed effect, H2).
 - The first unit start after a stop can fail with `cursor backend EOF during readiness`; `Restart=on-failure`
   brings it up 60 s later (~2 min to ready instead of ~1).
 - `redeploy.sh gates` tests the production build since 2026-11-05: `GATE_OUT`, default the `out/native` of
   `SERVE_PATH` (the binary a release copies), else `SERVE_TREE/out/native` (default the bootstrap tree), each
   line in the conf's `IMAGE` with the GPU and `CHECKPOINT`, under `GPU_LOCK`, skipped below 22 GiB (a live
-  rank). Before, it ran bc70's `/home/null/tp4-agents/main/gpu_gate.sh`, which hard-codes the old tree's
+  rank). Before, it ran bc70's `/home/mirage/tp4-agents/main/gpu_gate.sh`, which hard-codes the old tree's
   binaries, and a failing line ended it silently. Checked so far with `DRY_RUN=1` and beside live ranks (every
   line SKIPs, exit 1); its first full run is at the next window. `redeploy.sh tests` still runs the old tree's
   `cpu_test.sh` and stops at its first failing line (not changed: it needs bootstrap.py and a window).
@@ -170,7 +170,7 @@ python3 $T/mirage_cluster.py check cluster.json              # read-only: ssh, G
 python3 $T/mirage_cluster.py render cluster.json --out DIR
 CONF=DIR/tp4.conf                   # one conf per deployment (both stages of a pipeline)
 # Release on every host at RELEASE_DIR: serve, target.json, peer.key (600), seccomp.json
-# (+ mirage-model-server on spark-2a59). The target, from the four stages:
+# (+ mirage-model-server on node-0). The target, from the four stages:
 python3 $T/tp4_target.py --stage S0 --stage S1 --stage S2 --stage S3 --serve RELEASE_DIR/serve --output RELEASE_DIR/target.json
 $T/tp4.sh $CONF preflight            # read-only; prints each rank's Rule H and live MemAvailable
 DRY_RUN=1 $T/tp4.sh $CONF prepare    # review, then without DRY_RUN
@@ -225,9 +225,9 @@ live stage. The copies are about 85 GB per host. Run them in a window and drop t
 
 ```sh
 B=runtime/experiments/deepseek_v41/full_target_build/build_package.py
-R=0                                              # this host's rank (spark-2a59=0, 33bb=1, bc70=2, c4e4=3)
-PARENT=/home/null/tp4-overlay-1017-20261022/rank$R
-OUT=/home/null/tp4-pp2-1017; mkdir -p $OUT/stage0 $OUT/stage1
+R=0                                              # this host's rank (node-0=0, 33bb=1, bc70=2, c4e4=3)
+PARENT=/home/mirage/tp4-overlay-1017-20261022/rank$R
+OUT=/home/mirage/tp4-pp2-1017; mkdir -p $OUT/stage0 $OUT/stage1
 S0="--stages 2 --stage 0 --layer-begin 0 --layer-end 20 --output $OUT/stage0/rank$R"
 S1="--stages 2 --stage 1 --layer-begin 20 --layer-end 40 --output $OUT/stage1/rank$R"
 K="--resident-states 1"                          # two stage processes per Spark (table above)
@@ -282,7 +282,7 @@ flow and its original payload mounts, then generate the target with `tp4_target.
 Expert packs, Engram shards, DSpark packages, kernel arithmetic and memory budgets
 are unchanged. The prior bindings avoid rehashing unchanged large payloads.
 
-Live stages are `/home/null/tp4-overlay-1017-20261022/rank{r}` on their rank hosts;
+Live stages are `/home/mirage/tp4-overlay-1017-20261022/rank{r}` on their rank hosts;
 the existing persistent unit and container names remain in use. The directory's
 `rollback/` contains the previous serve, target, nonce and launch records.
 Stopped original containers have suffix `-official-before-overlay`; restore the
@@ -303,18 +303,18 @@ execution was not repeated for this weight-only overlay.
 
 `mirage_cluster.py persist CLUSTER --out DIR [--install [--apply]]` renders the autostart script and user unit
 from a cluster file (CLUSTER.md). The rendered files are new: they follow the description below but were not
-diffed against the hand-written ones installed on spark-2a59 in 2026-10-22; `--apply` refuses to overwrite a
+diffed against the hand-written ones installed on node-0 in 2026-10-22; `--apply` refuses to overwrite a
 differing installed file, so diff before `--replace`.
 
 The deployment survives a power cycle without operator steps:
 
 - **Routes** for the rank-2 session-star link live in NetworkManager (`nmcli con modify ... +ipv4.routes`):
-  `roce-primary` on spark-2a59 (`10.10.23.0/24 via 10.10.12.21`) and `mirage-ring-20261020-enp1s0f1np1` on
-  spark-bc70 (`10.10.12.0/24 via 10.10.23.21`).
-- **Forwarding** on spark-33bb: `/etc/systemd/system/mirage-ring-forward.service` (runs after Docker, puts two
+  `roce-primary` on node-0 (`198.51.101.0/24 via 198.51.100.21`) and `mirage-ring-20261020-enp1s0f1np1` on
+  node-2 (`198.51.100.0/24 via 198.51.101.21`).
+- **Forwarding** on node-1: `/etc/systemd/system/mirage-ring-forward.service` (runs after Docker, puts two
   ACCEPT rules in Docker's `DOCKER-USER` chain, which Docker never flushes).
 - **Service**: follower containers r1–r3 have `--restart unless-stopped`; rank 0 + frontend is the enabled user
-  unit `mirage-tp4-20261022-v1.service` on spark-2a59 (`~/tp4-persist/tp4-autostart.sh`: waits for the ring
+  unit `mirage-tp4-20261022-v1.service` on node-0 (`~/tp4-persist/tp4-autostart.sh`: waits for the ring
   links and the rank-2 route, drops the page cache, runs `frontend.py`; `Restart=on-failure`). Lingering is on.
   Because that unit file exists, `tp4.sh start` (which uses `systemd-run` under the same name) is replaced by
   `docker start` of r3, r2, r1 and `systemctl --user start mirage-tp4-20261022-v1.service`; `stop`, `status`

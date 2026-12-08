@@ -4,7 +4,7 @@ ordered-pair release from runtime/experiments/deepseek_v41/nvfp4/colsplit.py).""
 import sys
 from pathlib import Path
 import shutil
-base = Path('/home/null/mirage-nvfp4-20261008')
+base = Path('/home/mirage/mirage-nvfp4-20261008')
 new = sys.argv[1]
 assert len(new) == 12 and all(c in '0123456789abcdef' for c in new)
 s = (base / 'llc2-76c5cbd13bf2-operator.py').read_text()

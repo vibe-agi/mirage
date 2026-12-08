@@ -12,9 +12,9 @@ import json
 import os
 import sys
 
-STATE = ("/home/null/mirage-nvfp4-20261008/first-model-perf-owners-v2/"
+STATE = ("/home/mirage/mirage-nvfp4-20261008/first-model-perf-owners-v2/"
          "9beacb98f247573e1ea572d90d667bcd27ce2527b892bb85116b7408fccf4301")
-OUT = "/home/null/claude-perf-20261011/prof"
+OUT = "/home/mirage/claude-perf-20261011/prof"
 NSYS_ROOT = "/opt/nvidia/nsight-systems"
 NSYS = NSYS_ROOT + "/2025.3.2/target-linux-sbsa-armv8/nsys"
 

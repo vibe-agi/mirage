@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Re-derive and check one TP4 rank stage's documents for a profile-only cascade (M5).
 
-The deployed stage (``/home/null/tp4-deploy/rank<r>``: activation.json,
+The deployed stage (``/home/mirage/tp4-deploy/rank<r>``: activation.json,
 tp4-profile.json, memory-budget.json, control.json, mounts.json, binding.json,
 model/) was derived by ``deepseek_v41_tp_profile.derive_tp4_rank_profile`` from the
 ``derivation_inputs`` the profile records. When the profile code changes (exp7:
@@ -196,7 +196,7 @@ def profile_delta(old: dict, new: dict) -> dict:
             old["resident_states"] == new["resident_states"] == RESIDENT_STATES,
             f"resident_states must go 4 -> {RESIDENT_STATES}")
     slots = [old["activation"]["expert_pools"][0]["demand_slots"], new["activation"]["expert_pools"][0]["demand_slots"]]
-    # 1: the first build's documents (pre-exp7, e.g. bc70's /home/null/tp4-pkg); 41: the deployed exp7 stages.
+    # 1: the first build's documents (pre-exp7, e.g. bc70's /home/mirage/tp4-pkg); 41: the deployed exp7 stages.
     require(slots[1] == DEMAND_SLOTS and slots[0] in (1, 41, DEMAND_SLOTS), f"demand_slots must go 1|41 -> {DEMAND_SLOTS}")
     # 0: pre-M5 stages; the M5 pin: the stages deployed by the M5 re-bind (M12 re-pins).
     reserve = [old["derivation_inputs"]["dspark_reserve_bytes"], new["derivation_inputs"]["dspark_reserve_bytes"]]

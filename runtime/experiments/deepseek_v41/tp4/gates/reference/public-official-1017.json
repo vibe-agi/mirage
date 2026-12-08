@@ -117,7 +117,7 @@
   "serve_sha256": "427b6200bae6f53e3f00cd403cbc7f0a5266e309feb548577e07759254e4acc5",
   "target_sha256": "40c4f80967e3ec4f7a42c832160f8b11eda30e823a62ccfac131ff659fdc0c4f",
   "topology": "(4,1)",
-  "weights": "official DeepSeek-V4.1-Flash-1017 (no overlay), TP4 rank stages /home/null/tp4-deploy/rank{r}-m12"
+  "weights": "official DeepSeek-V4.1-Flash-1017 (no overlay), TP4 rank stages /home/mirage/tp4-deploy/rank{r}-m12"
  },
  "suite_version": 1,
  "summary": {

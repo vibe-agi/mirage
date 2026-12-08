@@ -1,5 +1,0 @@
-kill: rank 1 failed after 1.72 s (stream error) TP stream collective: rank 3 ended (its process exited)
-kill: rank 0 failed after 2.59 s (stream error) TP stream collective: rank 3 ended (its process exited)
-kill: rank 2 failed after 2.68 s (stream error) TP stream collective: rank 3 ended (its process exited)
-ok   kill: rank 3's death fails ranks 0..2 within seconds, no output written 
-stream collective GPU test: passed

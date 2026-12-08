@@ -1,5 +1,5 @@
 {
- "_comment": "Payload digests of the 4-Spark reference build from the official checkpoint (no overlay). Stage DOCUMENT digests (model.index.json, binding.json, activation.json) are host-specific by design (the shard receipt records inodes, the bindings record inode identities) and are not compared; these payload bytes are. Read-only discovery on spark-bc70, 2026-10-27, from the central build of 2026-10-21 (/home/null/tp4-pkg: step123.sh = verify-official-shards --all-shards, plan_build --tp-world 4, derive-colsplit4 --rank 0..3; stage.sh = tp4-prepare + tp4-resident; Build plans 78c86726 then b2136cad (M5 re-prepare: the resident packs were resealed, not rebuilt, so their bytes are unchanged; rank 2's M12 stage still holds 0c430586)) and the H8 drafter build (/home/null/tp4-agents/d1/h8: tp4-dspark --dspark-head-numerics fp8). The live service runs the 1017 abliteration overlay: its resident packs (rank 2: e2a3899c...) are NOT this reference.",
+ "_comment": "Payload digests of the 4-Spark reference build from the official checkpoint (no overlay). Stage DOCUMENT digests (model.index.json, binding.json, activation.json) are host-specific by design (the shard receipt records inodes, the bindings record inode identities) and are not compared; these payload bytes are. Read-only discovery on node-2, 2026-10-27, from the central build of 2026-10-21 (/home/mirage/tp4-pkg: step123.sh = verify-official-shards --all-shards, plan_build --tp-world 4, derive-colsplit4 --rank 0..3; stage.sh = tp4-prepare + tp4-resident; Build plans 78c86726 then b2136cad (M5 re-prepare: the resident packs were resealed, not rebuilt, so their bytes are unchanged; rank 2's M12 stage still holds 0c430586)) and the H8 drafter build (/home/mirage/tp4-agents/d1/h8: tp4-dspark --dspark-head-numerics fp8). The live service runs the 1017 abliteration overlay: its resident packs (rank 2: e2a3899c...) are NOT this reference.",
  "schema": "mirage.v41.tp4-reference-payloads.v1",
  "model_id": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
  "revision": "1bae0e1088993b9b82de08f59de5be5a34e42170",
@@ -41,7 +41,7 @@
  ],
  "dspark_fp8_terms": {"bank_bytes": 44686450, "ceiling_bytes": 2815298152, "resident_states": 3},
  "measured": {
-  "_comment": "Timings on spark-bc70 (GB10, 3.7 TB NVMe) used as the dry-run basis; every rate is overridable.",
+  "_comment": "Timings on node-2 (GB10, 3.7 TB NVMe) used as the dry-run basis; every rate is overridable.",
   "derive_colsplit4_all_ranks_seconds": 318.2,
   "tp4_resident_seconds_per_rank": 35,
   "tp4_literals_seconds": 100,

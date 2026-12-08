@@ -98,7 +98,7 @@ def activate_and_wait(hub: str, recipe_id: str, timeout_s: float = 1200.0) -> tu
 
 def main() -> int:
     hub = os.environ.get("MIRAGED_HUB", "http://127.0.0.1:18980")
-    cluster_path = os.environ.get("MIRAGED_CLUSTER", "/home/null/miraged/cluster.json")
+    cluster_path = os.environ.get("MIRAGED_CLUSTER", os.path.expanduser("~/miraged/cluster.json"))
     state_dir = os.environ.get("MIRAGED_AUTORESTORE_STATE", "/data/mirage/miraged/autorestore")
     log_file = os.path.join(state_dir, "autorestore.log")
     dry_run = os.environ.get("AUTORESTORE_DRY_RUN") == "1"

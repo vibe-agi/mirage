@@ -421,7 +421,7 @@
                 <option value="drafter">Speculative Drafter</option>
               </select>
             </div>
-            <div class="field"><label>Local Path (optional)</label><input name="local_path" placeholder="/home/null/models/..."></div>
+            <div class="field"><label>Local Path (optional)</label><input name="local_path" placeholder="/srv/mirage/models/..."></div>
             <div class="field"><label>Display Name</label><input name="name" placeholder="Optional display name"></div>
             <div class="field" style="align-self:end"><button class="btn primary" type="submit">Queue Download</button></div>
           </form>
@@ -434,7 +434,7 @@
               <span class="pill accent">Zero-RAM Header Scan</span>
             </div>
             <form id="form-exl3-local" class="form-grid">
-              <div class="field"><label>Local Checkpoint Dir on Hub</label><input name="checkpoint_dir" placeholder="/home/null/models/my-exl3-model" required></div>
+              <div class="field"><label>Local Checkpoint Dir on Hub</label><input name="checkpoint_dir" placeholder="/srv/mirage/models/my-exl3-model" required></div>
               <div class="field" style="align-self:end;display:flex;gap:6px">
                 <button class="btn" type="submit" data-exl3-act="inspect">Inspect</button>
                 <button class="btn primary" type="button" id="btn-exl3-pack">Pack TP4</button>

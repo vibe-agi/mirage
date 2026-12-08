@@ -1,6 +1,6 @@
 """Speed test of the deployed service with the reports' workloads; timings from the frontend log."""
 import concurrent.futures, json, os, pathlib, re, time, urllib.request
-B = pathlib.Path('/home/null/mirage-nvfp4-20261008')
+B = pathlib.Path('/home/mirage/mirage-nvfp4-20261008')
 cur = json.loads((B / 'first-model-smoke-current.json').read_text())
 LOG = B / 'first-model-perf-owners-v3' / cur['generation_id'] / 'frontend.log'
 H = {'x-api-key': (B / 'qualification-inputs-v1/api-token').read_text().strip(),

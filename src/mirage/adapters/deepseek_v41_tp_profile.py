@@ -55,7 +55,7 @@ from .deepseek_v41_plan import deepseek_v41_rank_graph_variant
 
 PROFILE_KIND = "deepseek-v41-tp4-rank-profile"
 GROUP_KIND = "deepseek-v41-tp4-group-profile"
-TP4_HOSTS = ("spark-2a59", "spark-33bb", "spark-bc70", "spark-c4e4")  # ring order, rank 0..3
+TP4_HOSTS = ("node-0", "node-1", "node-2", "node-3")  # ring order, rank 0..3
 POSITIONS = 1_048_576
 EXPERT_BLOCKS = 40 * colsplit.EXPERTS
 STREAM_SLOTS = TP4_LAYER_BLOCKS  # one-layer ring: keeps the write-combined Arena

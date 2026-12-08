@@ -238,7 +238,7 @@ def validate(raw: Any) -> dict:
                 try:
                     iface_addr = ipaddress.IPv4Interface(addr)
                     if "/" not in addr:
-                        raise ValueError("needs a prefix length, e.g. 10.10.12.11/24")
+                        raise ValueError("needs a prefix length, e.g. 198.51.100.11/24")
                 except ValueError as e:
                     p.add(pw + ".address", "%r is not IPv4 address/prefix: %s" % (addr, e))
                     iface_addr = None

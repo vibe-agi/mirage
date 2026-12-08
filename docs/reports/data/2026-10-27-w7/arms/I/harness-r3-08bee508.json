@@ -1,1 +1,0 @@
-{"label": "w7-I-r3-08bee508", "decode_tok_s": 66.95, "per_prompt": {"bptree": 58.46, "code": 74.35, "prose": 66.95}, "guards": {"output_identity": true, "tool_call": true, "needle_18k": true, "cancel_continue": true, "rank0_mem_available_gib": true}, "mem_gib": 17.17, "needle_ttft_s": 6.665}

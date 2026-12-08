@@ -1,35 +1,35 @@
 #!/bin/bash
 # Four-Spark run of mirage_tp4_rdma_gather_probe (NCCL and the RDMA ring) from the control machine over
-# `ssh null@HOST`, in the serve image with the rank containers' RDMA mounts (tp4.conf IMAGE, NCCL_LIB_DIR).
-#   dist: copy the probe binary and a fresh 32-byte key from spark-bc70's build tree to every host over the
+# `ssh mirage@HOST`, in the serve image with the rank containers' RDMA mounts (tp4.conf IMAGE, NCCL_LIB_DIR).
+#   dist: copy the probe binary and a fresh 32-byte key from node-2's build tree to every host over the
 #         ring links (python3 -m http.server on bc70; 2a59 fetches through 33bb's forwarding, like the TCP star).
 #   run OUT_DIR: take every host's gpu.lock in order 2a59, 33bb, bc70, c4e4, run the probe once per mode
 #         (MODES="nccl rdma", P1a also "bulk ncclwide"; SIZES, OPS, ROUNDS, GRAPH, DEVICES as the probe's
 #         options; ops gather_inplace = the prefill's in-place form), stop the containers
 #         on timeout (TIMEOUT_S, 900), release the locks; rank logs land in OUT_DIR/MODE-rankR.log.
-# Topology per tp4.conf (LEADER_ADDR/FOLLOWER_ADDR): rank 0 reaches rank 2 through spark-33bb's IP forwarding.
+# Topology per tp4.conf (LEADER_ADDR/FOLLOWER_ADDR): rank 0 reaches rank 2 through node-1's IP forwarding.
 set -euo pipefail
 cmd=${1:?dist | run OUT_DIR}
-HOSTS=(spark-2a59 spark-33bb spark-bc70 spark-c4e4)
-LOCALS=("10.10.12.11,10.10.12.11,10.10.14.11" 10.10.12.21 10.10.23.31 10.10.14.41)
-PEERS=("10.10.12.21,10.10.23.31,10.10.14.41" 10.10.12.11 10.10.12.11 10.10.14.11)
+HOSTS=(node-0 node-1 node-2 node-3)
+LOCALS=("198.51.100.11,198.51.100.11,198.51.103.11" 198.51.100.21 198.51.101.31 198.51.103.41)
+PEERS=("198.51.100.21,198.51.101.31,198.51.103.41" 198.51.100.11 198.51.100.11 198.51.103.11)
 PORTS=("19711,19711,19711" 19711 19711 19711)
 IMAGE=${IMAGE:-c5cfdf9f11e4}
-NCCL_LIB_DIR=${NCCL_LIB_DIR:-/home/null/tp4-ring/bin/lib}
-BUILD_BIN=${BUILD_BIN:-/home/null/tp4-agents/c1/out/native/experiments/deepseek_v41/layer0_ffn/mirage_tp4_rdma_gather_probe}
-PROBE_DIR=/home/null/tp4-agents/c1/probe
+NCCL_LIB_DIR=${NCCL_LIB_DIR:-/home/mirage/tp4-ring/bin/lib}
+BUILD_BIN=${BUILD_BIN:-/home/mirage/tp4-agents/c1/out/native/experiments/deepseek_v41/layer0_ffn/mirage_tp4_rdma_gather_probe}
+PROBE_DIR=/home/mirage/tp4-agents/c1/probe
 LIB=/usr/lib/aarch64-linux-gnu
 DEPLOYMENT=$(printf '%064x' 4660); CONNECTION=$(printf '%064x' 8961)
-sshh() { ssh -o BatchMode=yes "null@$1" "${@:2}"; }
+sshh() { ssh -o BatchMode=yes "mirage@$1" "${@:2}"; }
 
 dist() {
-  sshh spark-bc70 "set -e; mkdir -p $PROBE_DIR; cp $BUILD_BIN $PROBE_DIR/probe; chmod 755 $PROBE_DIR/probe; head -c 32 /dev/urandom > $PROBE_DIR/probe.key; chmod 600 $PROBE_DIR/probe.key; sha256sum $PROBE_DIR/probe $PROBE_DIR/probe.key | cut -c1-16"
-  sshh spark-bc70 "cd $PROBE_DIR && for ip in 10.10.23.31 10.10.34.31; do nohup timeout 600 python3 -m http.server 47812 --bind \$ip >/dev/null 2>&1 & done; sleep 1"
-  for spec in spark-33bb:10.10.23.31 spark-c4e4:10.10.34.31 spark-2a59:10.10.23.31; do
+  sshh node-2 "set -e; mkdir -p $PROBE_DIR; cp $BUILD_BIN $PROBE_DIR/probe; chmod 755 $PROBE_DIR/probe; head -c 32 /dev/urandom > $PROBE_DIR/probe.key; chmod 600 $PROBE_DIR/probe.key; sha256sum $PROBE_DIR/probe $PROBE_DIR/probe.key | cut -c1-16"
+  sshh node-2 "cd $PROBE_DIR && for ip in 198.51.101.31 198.51.102.31; do nohup timeout 600 python3 -m http.server 47812 --bind \$ip >/dev/null 2>&1 & done; sleep 1"
+  for spec in node-1:198.51.101.31 node-3:198.51.102.31 node-0:198.51.101.31; do
     local h=${spec%%:*} ip=${spec#*:}
     sshh "$h" "set -e; mkdir -p $PROBE_DIR; cd $PROBE_DIR; curl -sf --noproxy '*' -m 300 -o probe http://$ip:47812/probe; curl -sf --noproxy '*' -m 60 -o probe.key http://$ip:47812/probe.key; chmod 755 probe; chmod 600 probe.key; sha256sum probe probe.key | cut -c1-16"
   done
-  sshh spark-bc70 "pkill -f 'http.server 4781[2]' || true"
+  sshh node-2 "pkill -f 'http.server 4781[2]' || true"
 }
 
 run() {
@@ -41,12 +41,12 @@ run() {
   local devices_env=""; [ -n "${DEVICES:-}" ] && devices_env="-e MIRAGE_V41_RDMA_GATHER_DEVICES=$DEVICES"
   # The locks, in order; each holder writes its pid and keeps the lock until released below.
   for h in "${HOSTS[@]}"; do
-    sshh "$h" "rm -f /home/null/tp4-agents/c1-hold.pid"
-    sshh "$h" "exec flock /home/null/tp4-agents/gpu.lock sh -c 'echo \$\$ > /home/null/tp4-agents/c1-hold.pid; echo held \$(hostname); exec sleep 7200'" &
-    until sshh "$h" "test -f /home/null/tp4-agents/c1-hold.pid && kill -0 \$(cat /home/null/tp4-agents/c1-hold.pid) 2>/dev/null"; do sleep 3; done
+    sshh "$h" "rm -f /home/mirage/tp4-agents/c1-hold.pid"
+    sshh "$h" "exec flock /home/mirage/tp4-agents/gpu.lock sh -c 'echo \$\$ > /home/mirage/tp4-agents/c1-hold.pid; echo held \$(hostname); exec sleep 7200'" &
+    until sshh "$h" "test -f /home/mirage/tp4-agents/c1-hold.pid && kill -0 \$(cat /home/mirage/tp4-agents/c1-hold.pid) 2>/dev/null"; do sleep 3; done
   done
   echo "all four gpu.locks held"
-  release() { for h in "${HOSTS[@]}"; do sshh "$h" "kill \$(cat /home/null/tp4-agents/c1-hold.pid) 2>/dev/null; rm -f /home/null/tp4-agents/c1-hold.pid; docker stop -t 2 c1-probe-r0 c1-probe-r1 c1-probe-r2 c1-probe-r3 >/dev/null 2>&1 || true" || true; done; wait || true; }
+  release() { for h in "${HOSTS[@]}"; do sshh "$h" "kill \$(cat /home/mirage/tp4-agents/c1-hold.pid) 2>/dev/null; rm -f /home/mirage/tp4-agents/c1-hold.pid; docker stop -t 2 c1-probe-r0 c1-probe-r1 c1-probe-r2 c1-probe-r3 >/dev/null 2>&1 || true" || true; done; wait || true; }
   trap release EXIT
   for mode in $modes; do
     # P1a modes: bulk = the decode ring + the bulk ring (MIRAGE_V41_PREFILL_RDMA_GATHER; BULK_CHUNK_KB,

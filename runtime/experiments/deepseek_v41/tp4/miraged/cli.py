@@ -7,7 +7,7 @@ Examples:
   mirage-ctl use glm53-nvfp4-2x1m           # switch serving model (atomic, prompts if busy)
   mirage-ctl pull hf://org/model            # queue background model download
   mirage-ctl exl3 plan --params-b 1100 --expert-bpw 3.08
-  mirage-ctl exl3 inspect /home/null/models/my-exl3
+  mirage-ctl exl3 inspect /srv/mirage/models/my-exl3
   mirage-ctl usage --hours 24               # per-user / per-API-token usage, cache hit %, decode/prefill speed, TTFT/TPOT
   mirage-ctl tenants list
   mirage-ctl evolve status
@@ -22,7 +22,7 @@ import urllib.error
 import urllib.request
 from typing import Any
 
-DEFAULT_HUB = os.environ.get("MIRAGE_HUB", "http://100.64.0.10:18980")
+DEFAULT_HUB = os.environ.get("MIRAGE_HUB", "http://127.0.0.1:18980")
 
 
 def _req(hub: str, method: str, path: str, body: dict[str, Any] | None = None) -> dict[str, Any]:

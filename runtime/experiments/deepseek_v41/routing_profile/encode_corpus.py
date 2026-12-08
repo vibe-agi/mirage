@@ -70,7 +70,7 @@ _USER_PATHS = [
     (re.compile(r"/home/(?:null|developer|ubuntu)\b"), "/home/user"),
     (re.compile(r"/Users/[A-Za-z0-9._-]+"), "/Users/user"),
     (re.compile(r"\b(?:null|developer)@"), "user@"),
-    (re.compile(r"xujinzheng", re.I), "dev"),
+    (re.compile(r"mirage-maintainer", re.I), "dev"),
     (re.compile(r"[A-Za-z0-9._-]*(?:jerrod|klraththh)[A-Za-z0-9._-]*", re.I), "user"),
     (re.compile(r"@gmail\b", re.I), "@example"),
     (re.compile(r"spark-[0-9a-f]{4}(?![0-9a-f])"), "spark-host"),

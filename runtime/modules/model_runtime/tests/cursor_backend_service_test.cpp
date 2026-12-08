@@ -2,6 +2,7 @@
 #include "provenance_emission_cases.hpp"
 
 #include <deque>
+#include <functional>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -42,6 +43,12 @@ struct Slot final : s::SlotModel {
   s::SamplingParams sampling;
   std::size_t runs{};
   bool refuse{}, mutate_fail{};
+  std::function<bool(std::int64_t)> accept;  // media identity tokens (SlotModel::accepts_input_token)
+  std::vector<std::int64_t> asked;
+  bool accepts_input_token(std::int64_t t) override {
+    asked.push_back(t);
+    return accept && accept(t);
+  }
   std::uint64_t max_positions() const override { return 1048576; }
   std::size_t max_run_tokens() const override { return 256; }
   bool supports_sampling() const override { return true; }
@@ -775,6 +782,118 @@ void multi_token_advances() {
   }
 }
 
+// Media input (SessionBackendInfo::media). Off: the capability object is unchanged, media_put fails the lane exactly
+// as any operation without a request ID did, and tokens past the vocabulary are refused. On: capabilities.media,
+// media_ack / media_rejected (the stream continues), malformed commands fail closed, identity tokens admitted only
+// through the model (accepts_input_token), never as EOS ids.
+void media_capability_and_put() {
+  const auto put_doc = [](const char* sha, std::uint64_t tokens) {
+    return J{{"schema_version", 3},
+             {"op", "media_put"},
+             {"media",
+              {{"sha256", sha}, {"format", "embed_bf16"}, {"tokens", tokens}, {"height", 112}, {"width", 112},
+               {"grid_thw", {1, 8, 8}}, {"bytes", tokens * 8192}}}};
+  };
+  const std::string sha(64, 'a');
+  {  // off
+    Fixture off;
+    check(off.run(script({put_doc(sha.c_str(), 16)})), "media_put without the capability must fail the lane");
+    check(off.events.size() == 2 && off.events[0]["capabilities"] == caps() &&
+              !off.events[0]["capabilities"].contains("media") && off.events[1]["event"] == "hello_ack",
+          "media-off capability or events differ");
+    Fixture off2;
+    auto b = begin("x", 0);
+    b["append"] = {10, 11, std::int64_t{1} << 31};
+    check(!off2.run(script({b})), "begin rejection must not fail the lane");
+    check(off2.events.back()["event"] == "rejected" &&
+              off2.events.back()["message"] == "token is outside the vocabulary" && off2.a.asked.size() == 1,
+          "a token past the vocabulary is refused as before (the default model accepts none)");
+  }
+  // on
+  Fixture on;
+  std::vector<s::MediaPut> puts;
+  s::MediaCapability media;
+  media.formats = {"embed_bf16"};
+  media.max_tokens_per_item = 8000;
+  media.identity_base = std::uint64_t{1} << 31;
+  media.epoch = 0x0123456789abcdefULL;
+  media.dir = "/dev/shm/mirage-test-media";
+  media.put = [&](const s::MediaPut& p) {
+    puts.push_back(p);
+    if (p.sha256 == std::string(64, 'b')) throw s::RequestRejected("media sha256 differs");
+    return s::MediaAck{puts.size() == 1 ? 0U : 16U, p.tokens, puts.size() > 2};
+  };
+  on.info.media = media;
+  on.a.accept = [](std::int64_t t) { return t >= (std::int64_t{1} << 31) && t < (std::int64_t{1} << 31) + 16; };
+  auto caps_on = caps();
+  caps_on["media"] = {{"formats", {"embed_bf16"}}, {"max_tokens_per_item", 8000},
+                      {"identity_base", std::uint64_t{1} << 31}, {"epoch", "0123456789abcdef"},
+                      {"dir", "/dev/shm/mirage-test-media"}};
+  const auto script_on = [&](std::vector<J> commands) {
+    J h = hello();
+    h["capabilities"] = caps_on;
+    std::string text = h.dump() + "\n";
+    std::uint64_t seq = 1;
+    for (auto& c : commands) {
+      c["sequence"] = ++seq;
+      text += c.dump() + "\n";
+    }
+    return text;
+  };
+  const std::int64_t id0 = std::int64_t{1} << 31;
+  auto image = begin("img", 0, 3);
+  image["append"] = {10, 154830 % 1024, id0, id0 + 1, id0 + 15, 11};
+  auto unknown = begin("unknown", 1, 3);
+  unknown["append"] = {10, id0 + 16, 11};
+  auto eos = begin("eos", 1, 3);
+  eos["eos_ids"] = {id0};
+  check(!on.run(script_on({put_doc(sha.c_str(), 16), put_doc(std::string(64, 'b').c_str(), 16),
+                           put_doc(std::string(64, 'c').c_str(), 24), put_doc(sha.c_str(), 16), image, op("img"),
+                           op("img"), op("img"), op("img"), unknown, eos})),
+        "media lane failed");
+  check(on.events[0]["capabilities"] == caps_on, "media capability differs");
+  const auto& ack = on.events[2];
+  check(ack["event"] == "media_ack" && ack["sequence"] == 2 && ack["sha256"] == sha && ack["base"] == 0 &&
+            ack["tokens"] == 16 && ack["epoch"] == "0123456789abcdef" && ack["cached"] == false && ack.size() == 8,
+        "media_ack differs");
+  check(on.events[3]["event"] == "media_rejected" && on.events[3]["message"] == "media sha256 differs" &&
+            on.events[3]["sequence"] == 3,
+        "media_rejected differs");
+  check(on.events[4]["event"] == "media_ack" && on.events[4]["base"] == 16 && on.events[5]["cached"] == true,
+        "second ack / cached ack differ");
+  check(puts.size() == 4 && puts[0].format == "embed_bf16" && puts[0].tokens == 16 && puts[0].height == 112 &&
+            puts[0].grid_thw == std::array<std::uint32_t, 3>{1, 8, 8} && puts[0].bytes == 16 * 8192,
+        "media_put fields differ");
+  check(on.events[6]["event"] == "accepted" && !tokens(on.events, "img").empty(), "identity tokens not admitted");
+  check(std::ranges::equal(std::vector<std::int64_t>(on.engine.history(0).begin(), on.engine.history(0).begin() + 6),
+                           std::vector<std::int64_t>{10, 154830 % 1024, id0, id0 + 1, id0 + 15, 11}),
+        "identity tokens are history like any token");
+  J unknown_ev, eos_ev;
+  for (const auto& e : on.events) {
+    if (e.value("request_id", "") == "unknown") unknown_ev = e;
+    if (e.value("request_id", "") == "eos") eos_ev = e;
+  }
+  check(unknown_ev["event"] == "rejected" && unknown_ev["message"] == "token is outside the vocabulary",
+        "an identity token the model does not accept must be rejected");
+  check(eos_ev["event"] == "rejected", "EOS ids stay vocabulary-only");
+  // malformed media commands fail closed
+  for (const auto& mutate : std::vector<std::function<void(J&)>>{
+           [](J& d) { d["media"].erase("bytes"); }, [](J& d) { d["media"]["extra"] = 1; },
+           [](J& d) { d["media"]["grid_thw"] = {1, 8}; }, [](J& d) { d["media"]["tokens"] = -1; },
+           [](J& d) { d["media"]["height"] = std::uint64_t{1} << 33; }, [](J& d) { d["request_id"] = "x"; }}) {
+    Fixture bad;
+    bad.info.media = media;
+    auto d = put_doc(sha.c_str(), 16);
+    mutate(d);
+    check(bad.run(script_on({d})), "malformed media_put accepted");
+  }
+  // an invalid capability refuses to serve
+  Fixture invalid;
+  invalid.info.media = media;
+  invalid.info.media->identity_base = 1000;  // below the vocabulary
+  check(invalid.run(script_on({})) && invalid.events.empty(), "invalid media capability published readiness");
+}
+
 void nvfp4_provenance_emission() {
   Slot slot;
   s::SessionEngine engine({&slot}, 1024);
@@ -808,6 +927,8 @@ int main() {
     std::cout << "watch_target_cleared PASS\n";
     real_pipe_harness();
     std::cout << "real_pipe_harness PASS\n";
+    media_capability_and_put();
+    std::cout << "media_capability_and_put PASS\n";
   } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';
     return 1;

@@ -1,0 +1,273 @@
+// Host logic of the multi-slot GLM engine (roadmap #3 phase 0, concurrency design §3.1, §4.1, §4.4): which TP commands
+// carry a slot, the command header's slot word, the snapshot pool every slot shares, and the per-slot device buffer
+// sizes. engine.cu calls these on every rank; tests/slot_core_test.cpp checks the same code on a CPU (the pool against a
+// verbatim copy of the single-slot rule it replaces, so `--slots 1` takes the same snapshot entries as before).
+#pragma once
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace glm53_slots {
+
+// ------------------------------------------------------------------------------------------------ command header
+// A TP command (engine.cu kCmdHead + kCmdTok words, all-gathered from rank 0): c[0] op, c[1] a, c[2] b, c[3] n (payload
+// words), c[4] the slot of a per-slot op (0 for an engine-wide op), c[5 .. 7] zero. With one slot every header is the
+// one the single-slot engine sent (its c[4 .. 7] were zero).
+constexpr int kHeadWords = 8;
+constexpr int kSlotWord = 4;
+constexpr int kMaxSlots = 8;     // the cursor protocol's max_active (cursor_backend_service.cpp)
+constexpr std::int32_t kNoSlot = -1;  // Serving::issue: an engine-wide op
+
+enum class Scope { invalid, engine, slot, joint };
+// The op codes are engine.cu's enum; static_asserts there tie every op to this table. Per slot: reset 1, prefill 2,
+// draft0 3, verify 4, truncate 5, snapshot 7, restore 8, set sampling 10, sampled verify 12. Engine-wide: quit 6, the
+// idle heartbeat 9, media rows 13. Joint (roadmap #3 phase 1): the joint verify 14, whose slots are its payload's banks
+// (joint_core.h); like an engine-wide op it carries no slot word and binds no slot. 11 stays reserved (the
+// candidate-exchange verify, sampling phase 1b): refused.
+constexpr Scope scope(std::int32_t op) {
+  switch (op) {
+    case 1: case 2: case 3: case 4: case 5: case 7: case 8: case 10: case 12:
+      return Scope::slot;
+    case 6: case 9: case 13:
+      return Scope::engine;
+    case 14:
+      return Scope::joint;
+    default:
+      return Scope::invalid;
+  }
+}
+
+// Rank 0: the header of one command. `slot` is the sequence a per-slot op works on (0 .. slots - 1), kNoSlot for an
+// engine-wide op; anything else is a programming error (std::logic_error before any word reaches another rank).
+inline void fill_header(std::int32_t* c, std::int32_t op, std::int32_t a, std::int32_t b, std::int32_t n,
+                        std::int32_t slot, int slots) {
+  const Scope sc = scope(op);
+  if (sc == Scope::invalid) throw std::logic_error("serving: no such op " + std::to_string(op));
+  if (sc == Scope::slot && (slot < 0 || slot >= slots))
+    throw std::logic_error("serving: op " + std::to_string(op) + " needs a slot in [0, " + std::to_string(slots) +
+                           "), got " + std::to_string(slot));
+  if ((sc == Scope::engine || sc == Scope::joint) && slot != kNoSlot)
+    throw std::logic_error("serving: engine-wide op " + std::to_string(op) + " issued for slot " + std::to_string(slot));
+  c[0] = op;
+  c[1] = a;
+  c[2] = b;
+  c[3] = n;
+  c[kSlotWord] = sc == Scope::slot ? slot : 0;
+  for (int i = kSlotWord + 1; i < kHeadWords; ++i) c[i] = 0;
+}
+
+// Every rank, before it runs a command: the slot to bind, or -1 for an engine-wide op. An unknown op, a slot outside
+// [0, slots), an engine-wide op with a slot word, or a reserved word set throws std::runtime_error: the fail-closed
+// "bad command" path (nothing of the command runs; a follower exits, as for any bad command).
+inline int command_slot(const std::int32_t* c, int slots) {
+  const Scope sc = scope(c[0]);
+  if (sc == Scope::invalid) throw std::runtime_error("serving: bad command " + std::to_string(c[0]));
+  for (int i = kSlotWord + 1; i < kHeadWords; ++i)
+    if (c[i] != 0) throw std::runtime_error("serving: bad command header (word " + std::to_string(i) + " set)");
+  if (sc == Scope::engine || sc == Scope::joint) {  // a joint op's slots: its banks (joint_core.h check_joint)
+    if (c[kSlotWord] != 0)
+      throw std::runtime_error("serving: bad command: engine-wide op " + std::to_string(c[0]) + " with slot word " +
+                               std::to_string(c[kSlotWord]));
+    return -1;
+  }
+  if (c[kSlotWord] < 0 || c[kSlotWord] >= slots)
+    throw std::runtime_error("serving: bad command slot " + std::to_string(c[kSlotWord]) + " (" +
+                             std::to_string(slots) + " slots)");
+  return c[kSlotWord];
+}
+
+// ------------------------------------------------------------------------------------------------ snapshot pool
+// K entries of device memory every slot shares (Serving::snap), each holding one slot's KDA conv / recurrent states
+// and drafter ring at one history length, taken right after a prefill command (nothing pending). An entry restores
+// only into its owner: the owner's position-indexed caches (MLA latents, indexer keys) still hold the prefix.
+// Bookkeeping lives on rank 0 (GlmSlot); the device only sees entry numbers in kOpSnapshot / kOpRestore.
+// Eviction when no entry is free: the least recently used entry that may go -- a turn point, or a shared-prefix point
+// once shared points hold more than half of the pool or more than half of their owner's share K / S -- else the least
+// recently used of all; ties go to the lowest index. With one slot (share = K) this is exactly the rule GlmSlot kept
+// per slot before (free entries first, "shared kept unless they exceed half", LRU; slot_core_test checks it).
+class SnapPool {
+ public:
+  struct Entry {
+    int owner = -1;          // the slot whose state the entry holds (meaningful while pos >= 0)
+    std::int64_t pos = -1;   // the history length it holds; -1: free
+    std::uint64_t used = 0;  // LRU stamp
+    bool shared = false;     // a shared-prefix point (RollbackHint::shared_prefix)
+  };
+  struct Take {
+    int entry = -1;
+    bool copy = false;  // false: the owner's entry at this position already holds it (refreshed, no kOpSnapshot)
+  };
+
+  SnapPool(int entries, int slots) : e_(static_cast<std::size_t>(entries)), slots_(slots) {
+    if (entries < 1 || slots < 1) throw std::invalid_argument("snapshot pool: entries and slots must be positive");
+  }
+  int size() const { return static_cast<int>(e_.size()); }
+  int slots() const { return slots_; }
+  const Entry& entry(int i) const { return e_.at(static_cast<std::size_t>(i)); }
+
+  // The entry for a snapshot of `owner` at `pos` and whether the device copy is needed. Changes nothing: the caller
+  // issues the copy (after release() of a reused entry) and then commit()s.
+  Take plan(int owner, std::int64_t pos, bool shared) const {
+    check_owner(owner);
+    if (pos < 0) throw std::logic_error("snapshot pool: a negative position");
+    static_cast<void>(shared);
+    const int k = size();
+    for (int i = 0; i < k; ++i)
+      if (e_[i].pos == pos && e_[i].owner == owner) return {i, false};
+    int slot = -1, n_shared = 0;
+    std::vector<int> per(static_cast<std::size_t>(slots_), 0);
+    for (int i = 0; i < k; ++i) {
+      if (e_[i].pos < 0 && slot < 0) slot = i;
+      if (e_[i].pos >= 0 && e_[i].shared) {
+        ++n_shared;
+        ++per[static_cast<std::size_t>(e_[i].owner)];
+      }
+    }
+    const int share = std::max(1, k / slots_);
+    for (int pass = 0; slot < 0 && pass < 2; ++pass)
+      for (int i = 0; i < k; ++i) {
+        const bool may_go = pass == 1 || !e_[i].shared || n_shared > k / 2 ||
+                            per[static_cast<std::size_t>(e_[i].owner)] > share / 2;
+        if (may_go && (slot < 0 || e_[i].used < e_[slot].used)) slot = i;
+      }
+    return {slot, true};
+  }
+  // Before the device copy into a planned entry: whatever it held is gone, so a copy that fails half way leaves the
+  // entry free rather than claimed by its previous owner (who may be another slot).
+  void release(int i) { e_.at(static_cast<std::size_t>(i)).pos = -1; }
+  void commit(const Take& t, int owner, std::int64_t pos, bool shared) {
+    check_owner(owner);
+    Entry& x = e_.at(static_cast<std::size_t>(t.entry));
+    if (!t.copy) {
+      if (x.pos != pos || x.owner != owner) throw std::logic_error("snapshot pool: refresh of another entry");
+      x.used = ++clock_;
+      x.shared = x.shared || shared;
+      return;
+    }
+    x.owner = owner;
+    x.pos = pos;
+    x.used = ++clock_;
+    x.shared = shared;
+  }
+  // The owner's latest entry at or below pos (-1: none); the session replays history[entry, pos) after a restore.
+  int best(int owner, std::int64_t pos) const {
+    check_owner(owner);
+    int b = -1;
+    for (int i = 0; i < size(); ++i)
+      if (e_[i].owner == owner && e_[i].pos >= 0 && e_[i].pos <= pos && (b < 0 || e_[i].pos > e_[b].pos)) b = i;
+    return b;
+  }
+  void touch(int i) { e_.at(static_cast<std::size_t>(i)).used = ++clock_; }
+  // The owner's history is about to hold other tokens past n: its entries past n are stale.
+  void drop_after(int owner, std::int64_t n) {
+    check_owner(owner);
+    for (Entry& x : e_)
+      if (x.owner == owner && x.pos > n) x.pos = -1;
+  }
+  // The owner's device state went back to position 0 (kOpReset): none of its entries can be restored any more.
+  void forget(int owner) {
+    check_owner(owner);
+    for (Entry& x : e_)
+      if (x.owner == owner) x.pos = -1;
+  }
+  int count(int owner) const {
+    int n = 0;
+    for (const Entry& x : e_) n += x.pos >= 0 && x.owner == owner;
+    return n;
+  }
+
+ private:
+  void check_owner(int owner) const {
+    if (owner < 0 || owner >= slots_) throw std::logic_error("snapshot pool: no slot " + std::to_string(owner));
+  }
+  std::vector<Entry> e_;
+  int slots_;
+  std::uint64_t clock_ = 0;
+};
+
+// The pool size: 8 entries (the single-slot engine's) or 4 per slot, whichever is more (design §4.4).
+constexpr int pool_entries(int slots) { return std::max(8, 4 * slots); }
+
+// ------------------------------------------------------------------------------------------------ per-slot sizes
+// The per-sequence device buffers of one slot, in bytes (engine.cu Engine::alloc_slots allocates exactly these; the
+// single-slot engine allocated the same sizes in load / alloc / load_draft / alloc_sampling).
+// entry_ring (memory M1, MIRAGE_GLM53_IDX_RING=1, docs/plans/glm-memory.md §2; entry_ring.h): the indexer entries in a
+// ring of entry_ring rows per DSA layer instead of the [T][257] table -- packed = entry_ring x 257 BF16 per layer, then
+// every layer's position tags (entry_ring int32 each) and one 16-B error record per slot (one allocation: entry_ring.h
+// entry_ring_bytes); a snapshot entry also carries every layer's ring rows and tags. 0 (the default): today's sizes,
+// field for field. Otherwise a power of two >= rows + 3 (a pool-key read reaches 3 rows behind a step's first row).
+struct Dims {
+  int kh = 16, kd = 128, kv_lora = 512, n_kda = 34, n_dsa = 11, rows = 16;
+  long long max_tokens = 8192;
+  int ring_layers = 0, ring_slots = 4096, ring_kh = 2;  // ring_layers 0: no drafter
+  std::size_t sampler_bytes = 0;                         // sizeof(SamplerParams): the per-slot sampling template
+  int entry_ring = 0;                                    // M1: indexer-entry ring rows per DSA layer; 0: the table
+};
+struct Layout {
+  std::size_t state = 0, n_pend = 0, vlimit = 0, vstats = 0;  // the step header, the pending count, cutoff, stats
+  std::size_t conv = 0, rec = 0;                              // per KDA layer
+  std::size_t latent = 0, packed = 0, pool_keys = 0;          // per DSA layer
+  std::size_t kda_raw = 0, kda_f = 0, kda_b = 0;              // every KDA layer's pending + new rows
+  std::size_t ring = 0;                                       // the drafter's K ring (and as much again for V)
+  std::size_t outs = 0;                                       // out_argmax, out_lp, out_forced, teacher (each)
+  std::size_t smp_tmpl = 0;
+  std::size_t ering_tags = 0, ering_err = 0;                  // M1: per DSA layer the ring's tags; per slot the record
+  int n_kda = 0, n_dsa = 0;
+  int entry_ring = 0;                                         // M1: the ring rows (0: the [T][257] table)
+
+  std::size_t kda_live() const { return static_cast<std::size_t>(n_kda) * (conv + rec); }
+  std::size_t dsa() const { return static_cast<std::size_t>(n_dsa) * (latent + packed + pool_keys); }
+  std::size_t rows() const { return kda_raw + kda_f + kda_b; }
+  std::size_t total() const {
+    return state + n_pend + vlimit + vstats + kda_live() + dsa() + rows() + 2 * ring + 4 * outs + smp_tmpl +
+           static_cast<std::size_t>(n_dsa) * ering_tags + ering_err;
+  }
+  // One snapshot entry (Serving::snap_bytes): every KDA layer's conv + recurrent state and both drafter rings; with
+  // M1's ring also every DSA layer's ring rows and tags (the error record is not state).
+  std::size_t snapshot() const {
+    return kda_live() + 2 * ring + (entry_ring ? static_cast<std::size_t>(n_dsa) * (packed + ering_tags) : 0);
+  }
+};
+inline Layout layout(const Dims& d) {
+  if (d.entry_ring != 0 && (d.entry_ring < d.rows + 3 || (d.entry_ring & (d.entry_ring - 1)) != 0))
+    throw std::invalid_argument("slot layout: the indexer-entry ring needs a power of two >= rows + 3 rows, got " +
+                                std::to_string(d.entry_ring));
+  Layout l;
+  const std::size_t n = static_cast<std::size_t>(d.kh) * d.kd, R = static_cast<std::size_t>(d.rows);
+  const std::size_t T = static_cast<std::size_t>(d.max_tokens);
+  l.n_kda = d.n_kda;
+  l.n_dsa = d.n_dsa;
+  l.state = 32 * 4;
+  l.n_pend = 4;
+  l.vlimit = 4;
+  l.vstats = 16;
+  l.conv = 3 * n * 4 * 2;
+  l.rec = static_cast<std::size_t>(d.kh) * d.kd * d.kd * 4;
+  l.latent = T * static_cast<std::size_t>(d.kv_lora) * 2;
+  l.packed = (d.entry_ring ? static_cast<std::size_t>(d.entry_ring) : T) * 257 * 2;
+  l.ering_tags = static_cast<std::size_t>(d.entry_ring) * 4;
+  l.ering_err = d.entry_ring ? 16 : 0;
+  l.entry_ring = d.entry_ring;
+  l.pool_keys = (T / 4 + 1) * 128 * 2;
+  l.kda_raw = static_cast<std::size_t>(d.n_kda) * 2 * R * 3 * n * 2;
+  l.kda_f = static_cast<std::size_t>(d.n_kda) * 2 * R * n * 2;
+  l.kda_b = static_cast<std::size_t>(d.n_kda) * 2 * R * static_cast<std::size_t>(d.kh) * 2;
+  l.ring = static_cast<std::size_t>(d.ring_layers) * d.ring_slots * d.ring_kh * 128 * 2;
+  l.outs = T * 4;
+  l.smp_tmpl = d.sampler_bytes;
+  return l;
+}
+
+// Slots that fit beyond those allocated: what `available` leaves after `headroom` and `reserve` (e.g. the vision tower
+// on rank 0), divided by the cost of one more slot (its buffers, its pool share, its graph set). 0 when nothing fits.
+inline int extra_slots_fit(double available, double headroom, double reserve, double per_slot) {
+  if (per_slot <= 0) return 0;
+  const double left = available - headroom - reserve;
+  return left <= 0 ? 0 : static_cast<int>(left / per_slot);
+}
+
+}  // namespace glm53_slots

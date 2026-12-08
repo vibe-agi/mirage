@@ -42,8 +42,8 @@ inline constexpr std::string_view dspark_reserve_term = "dspark_drafter_reserve"
 inline constexpr std::uint64_t dspark_reserve_bytes = 2'649'623'144;
 
 // Ring order (cabling A-B-C-D); rank 2 has no cable to rank 0.
-inline constexpr std::array<std::string_view, world> hosts{"spark-2a59", "spark-33bb", "spark-bc70",
-                                                           "spark-c4e4"};
+inline constexpr std::array<std::string_view, world> hosts{"node-0", "node-1", "node-2",
+                                                           "node-3"};
 
 struct ExpertFormat final {
   std::string_view kernel_id, layout_id, quantization_id;

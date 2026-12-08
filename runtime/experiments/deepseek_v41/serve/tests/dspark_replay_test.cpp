@@ -256,9 +256,9 @@ void test_environment_switch() {
   unsetenv("MIRAGE_V41_DSPARK_REPLAY_OUT");
   // The drafter switch expands {rank} in the activation path.
   setenv("MIRAGE_V41_DSPARK", "1", 1);
-  setenv("MIRAGE_V41_DSPARK_ACTIVATION", "/home/null/tp4-dspark/rank{rank}/dspark/activation.json", 1);
+  setenv("MIRAGE_V41_DSPARK_ACTIVATION", "/home/mirage/tp4-dspark/rank{rank}/dspark/activation.json", 1);
   unsetenv("MIRAGE_V41_DSPARK_BANK_BYTES");
-  check(dspark::drafter_switch_from_environment(2).activation == "/home/null/tp4-dspark/rank2/dspark/activation.json",
+  check(dspark::drafter_switch_from_environment(2).activation == "/home/mirage/tp4-dspark/rank2/dspark/activation.json",
         "{rank} expansion differs");
   rejects([] { static_cast<void>(dspark::drafter_switch_from_environment()); }, "{rank} without a rank accepted");
   check(dspark::expand_rank_placeholder("a{rank}b{rank}", 10) == "a10b10" &&

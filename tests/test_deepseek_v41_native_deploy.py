@@ -18,7 +18,7 @@ def native_manifest(tmp_path, monkeypatch):
     manifest['kind'] = NATIVE_DOMAIN
     manifest['target']['architecture_profile'] = NATIVE_1017_PROFILE
     manifest['scheduling'] = native_scheduling(prefill_overlap=True)
-    manifest['hosts'][0]['server_addr'] = '100.64.0.9:18971'
+    manifest['hosts'][0]['server_addr'] = '192.0.2.10:18971'
     for host in manifest['hosts']:
         host['acceptance']['kind']='mirage.v41.native.destination-acceptance'
         host['finalization'] = {'additional_host_reserve_bytes':8*1024**3,
@@ -42,7 +42,7 @@ def test_native_generation_domain_and_runtime_controls(tmp_path, monkeypatch):
     assert frontend['MIRAGE_CURSOR_QUANTUM'] == '16384'
     assert frontend['MIRAGE_CURSOR_PREFILL_DUTY_PERCENT'] == '75'
     assert frontend['MIRAGE_CURSOR_MAX_ACTIVE'] == env['MIRAGE_SESSION_RESIDENT_STATES'] == '4'
-    assert frontend['SERVER_ADDR'] == '100.64.0.9:18971'
+    assert frontend['SERVER_ADDR'] == '192.0.2.10:18971'
     health = {'status':'ok','model':m['target']['served_model'],'provenance':m['target'],
         'resident':{'slot_count':4,'active_limit':4,'capacity':1048576,'quantum':16384,
             'prefill_duty_percent':75,'prefill_scheduling':'fixed'}}
@@ -138,7 +138,7 @@ def test_native_policy_rejects_conflicts(tmp_path,monkeypatch,fault):
     if fault == 'scheduling': m['hosts'][1]['finalization']['scheduling'] = native_scheduling(prefill_overlap=False)
     if fault == 'kind': m['kind'] = deploy.DOMAIN
     if fault == 'promoted': m['purpose'] = 'promoted'
-    if fault == 'port': m['hosts'][0]['server_addr'] = '100.64.0.9:18972'
+    if fault == 'port': m['hosts'][0]['server_addr'] = '192.0.2.10:18972'
     m.pop('generation_sha256'); m['generation_sha256'] = deploy.digest(m)
     with pytest.raises(deploy.DeployError): deploy._shape(m)
 

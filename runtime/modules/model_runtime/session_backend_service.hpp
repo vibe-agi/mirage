@@ -146,6 +146,44 @@ class SlotModel {
     reset();
     return 0;
   }
+  // Media input (SessionBackendInfo::media): whether a prompt token at or above the vocabulary is an input this
+  // model accepts (an identity token of media it registered). SessionEngine::begin asks it for every such `append`
+  // token; a true answer may also record that the request will use it (the model keeps that media until
+  // end_request()). Never asked for vocabulary tokens, EOS ids or generated tokens, which stay vocabulary-only.
+  // The default accepts none: a request with such a token is rejected exactly as before.
+  [[nodiscard]] virtual bool accepts_input_token(std::int64_t token) {
+    static_cast<void>(token);
+    return false;
+  }
+};
+
+// Optional media input (cursor stdio, schema 3; SessionBackendInfo::media). The frontend writes a payload file
+// MediaCapability::dir/<sha256> and sends `media_put` with its description; the backend reads and verifies it and
+// answers the identity tokens' base (media_ack) or refuses it (media_rejected).
+struct MediaPut final {
+  std::string sha256, format;
+  std::uint32_t tokens{}, height{}, width{};
+  std::array<std::uint32_t, 3> grid_thw{};
+  std::uint64_t bytes{};
+};
+struct MediaAck final {
+  // Row r of the item is the prompt token identity_base + base + r.
+  std::uint64_t base{};
+  std::uint32_t tokens{};
+  // The backend already held this item (no file was read).
+  bool cached{};
+};
+struct MediaCapability final {
+  std::vector<std::string> formats;
+  std::uint64_t max_tokens_per_item{};
+  // Identity tokens are identity_base + base + row (> every vocabulary id, < 2^32).
+  std::uint64_t identity_base{};
+  // Random per backend lifetime; a frontend that sees another epoch drops what it knows of the backend's media.
+  std::uint64_t epoch{};
+  // Where the frontend writes payload files (the backend derives the file name from the sha256, never from a path).
+  std::string dir;
+  // Throws RequestRejected for a refused item (nothing changed: media_rejected); any other exception is fatal.
+  std::function<MediaAck(const MediaPut&)> put;
 };
 
 enum class SessionStopReason { eos, max_new_tokens, cancelled };
@@ -395,6 +433,9 @@ struct SessionBackendInfo final {
   };
   using Provenance = std::variant<PairProvenance,PipelineProvenance>;
   std::optional<Provenance> provenance{};
+  // Optional (cursor stdio, schema 3): advertise capabilities.media and accept `media_put`. Absent (the default),
+  // the capability object, the operations and the token checks are byte-identical to before.
+  std::optional<MediaCapability> media{};
 };
 
 // One typed serializer for both readiness protocols. The pipeline reader is a

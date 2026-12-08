@@ -15,7 +15,7 @@ from mirage_prefill_policy import apply_prefill_policy
 
 from runtime.experiments.deepseek_v41.nvfp4 import build, deploy as d, guard as g
 
-BASE = Path('/home/null/mirage-nvfp4-20261008')
+BASE = Path('/home/mirage/mirage-nvfp4-20261008')
 SCRIPT = BASE/'llc2-7f43478ed55f-operator.py'
 
 
@@ -133,10 +133,10 @@ def start():
     worker['finalization']['reuse_same_path'] = True
     known = BASE/'first-model-smoke-known-hosts'
     line = next(x for x in Path(worker['transport']['known_hosts']).read_text().splitlines()
-                if x.startswith('100.64.0.10 '))
-    known.write_text('10.10.12.21 '+line.split(' ',1)[1]+'\n')
+                if x.startswith('192.0.2.11 '))
+    known.write_text('198.51.100.21 '+line.split(' ',1)[1]+'\n')
     known.chmod(0o600)
-    worker['transport'].update(destination='null@10.10.12.21', known_hosts=str(known))
+    worker['transport'].update(destination='mirage@198.51.100.21', known_hosts=str(known))
     release = diagnostic_rebuild(manifest, release)
     for host in manifest['hosts']:
         print(json.dumps({'phase':'prepare_runtime_metadata','rank':host['rank']}), flush=True)
@@ -250,7 +250,7 @@ if sys.argv[1] == 'perf-initialize':
         rdma = BASE/'perf-rdma-closure-v1'
         env['LD_LIBRARY_PATH'] = str(rdma)+':'+env.get('LD_LIBRARY_PATH','')
         env.update(NCCL_NET='IB', NCCL_IB_HCA='=rocep1s0f0:1', NCCL_IB_ADDR_FAMILY='AF_INET',
-                   NCCL_IB_ADDR_RANGE='10.10.12.0/24', NCCL_DEBUG='INFO',
+                   NCCL_IB_ADDR_RANGE='198.51.100.0/24', NCCL_DEBUG='INFO',
                    NCCL_DEBUG_SUBSYS='INIT,NET', NCCL_DEBUG_FILE='/dev/shm/nccl.%h.%p.log',
                    IBV_DRIVERS='mlx5')
         return argv, env, frontend
@@ -291,7 +291,7 @@ if sys.argv[1] == 'perf-initialize':
         print(json.dumps(d._initialize_local(json.load(sys.stdin))))
     except (d.DeployError, g.GuardError) as exc:  # static messages only; never payload or env
         import traceback
-        Path('/home/null/claude-perf-20261011/init-error.txt').write_text(
+        Path('/home/mirage/claude-perf-20261011/init-error.txt').write_text(
             type(exc).__name__ + ': ' + str(exc) + '\n' + ''.join(traceback.format_tb(exc.__traceback__)[-3:]))
         raise
 elif sys.argv[1] == 'host':

@@ -28,7 +28,7 @@ python3 $T/mirage_cluster.py build-packages cluster.json --dry-run  # checkpoint
 `CONF=DIR/tp4.conf`. Start a new cluster from `ops/cluster.example.json` (four Sparks on a
 ring, generic names). The gate probes take their endpoint from `MIRAGE_TP4_RELEASE` and
 `MIRAGE_TP4_SERVER_ADDR`; `ops/gate.sh` sets them and leaves `GATES_DIR/endpoint.env` for manual runs
-(`. ./endpoint.env`). Our four Sparks are `ops/cluster.ours.json`; `ops/production.conf` is its
+(`. ./endpoint.env`). Our four Sparks are `ops/cluster.example.json`; `ops/production.conf` is its
 rendering, committed, and `tests/test_deepseek_v41_tp4_cluster.py` fails if they differ. Change the cluster file,
 re-render, copy `tp4.conf` over `ops/production.conf`.
 
@@ -154,18 +154,18 @@ Rank r of stage s runs on `machines[s*m + r*m//4]`.
  "ssh_user": "null",               // every host action is ssh SSH_USER@HOST (BatchMode: keys must be set up)
  "image": "sha256:...",            // bootstrap's image id (its manifest's cluster_config); placeholders fail
  "machines": [                     // rank order; the first is rank 0 (frontend + persistent unit)
-  {"host": "spark-2a59",           // ssh host name; also the name others refer to ("name" overrides)
+  {"host": "node-0",           // ssh host name; also the name others refer to ("name" overrides)
    "stage_link": "192.0.2.10",     // optional, 8 machines: this machine's address for its pipeline lane
    "ports": [                      // the ring cables of this machine; one machine: []
-    {"iface": "enp1s0f0np0", "address": "10.10.12.11/24", "peer": "spark-33bb"}]}
+    {"iface": "enp1s0f0np0", "address": "198.51.100.11/24", "peer": "node-1"}]}
  ],
  "network": {
   "session_port": 19610,           // rank 0 <-> follower bootstrap (PORT) and session link (PORT+1)
   "nccl_bootstrap_iface": "wlP9s9",// NCCL_SOCKET_IFNAME (init only): the management interface, same name on
                                    // every host, routed between all of them
   "nccl_ib_hca": ["rocep1s0f0"],   // NCCL_IB_HCA (exact match): the ring ports' RDMA devices ("RDMA devices")
-  "relays": {"spark-bc70": "spark-33bb"},  // optional: follower -> machine forwarding its session link ("Relays")
-  "serve_copy": [["spark-bc70", "spark-33bb"]]  // optional: [FROM, TO] hops copying a new serve
+  "relays": {"node-2": "node-1"},  // optional: follower -> machine forwarding its session link ("Relays")
+  "serve_copy": [["node-2", "node-1"]]  // optional: [FROM, TO] hops copying a new serve
  },
  "paths": {                        // absolute host paths, the same on every host
   "checkpoint": "/models/DeepSeek-V4.1-Flash-1017",  // required: the official checkpoint
@@ -187,7 +187,7 @@ Rank r of stage s runs on `machines[s*m + r*m//4]`.
  },
  "nccl": {"lib_sha256": "..."},    // sha256 of the patched libnccl.so.2.30.7 (bootstrap manifest); placeholders fail
  "frontend": {"listen": "ADDRESS:PORT", "api_key_file": "/abs/path"},  // below; the key is never printed
- "build": {"machine": "spark-bc70"},  // optional, default machines[0]: builds the serve, writes the target
+ "build": {"machine": "node-2"},  // optional, default machines[0]: builds the serve, writes the target
  "serve": {                        // optional
   "resident_states": 3, "cursor_quantum": 32768, "cursor_duty_percent": 100,
   "prefill_scheduling": "adaptive", "prefill_contended_quantum": 4096, "queue_s": 600,

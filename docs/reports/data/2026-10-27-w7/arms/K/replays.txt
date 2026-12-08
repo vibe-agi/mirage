@@ -1,4 +1,0 @@
-identity: 3 equal, 0 differ, 0 missing
-{"id": "edit-00", "ttft_s": 13.2157, "total_s": 15.085, "input_tokens": 38305, "cache_read": 0, "output_tokens": 231, "error": null}
-{"id": "btool-17", "ttft_s": 2.76787, "total_s": 3.296, "input_tokens": 4812, "cache_read": 0, "output_tokens": 82, "error": null}
-{"id": "btool-19", "ttft_s": 9.72441, "total_s": 11.179, "input_tokens": 26996, "cache_read": 0, "output_tokens": 153, "error": null}

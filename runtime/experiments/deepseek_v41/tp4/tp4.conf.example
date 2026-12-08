@@ -14,11 +14,11 @@ SSH_USER=null                               # every host action is ssh SSH_USER@
 # (mirage.v41.tp-group-target), peer.key (32 bytes, mode 600), seccomp.json.
 # Rank 0 also holds mirage-model-server (the frontend binary). tp4.sh prepare
 # writes the rest (operator-nonce, tp4-ring.env, rank env files, frontend files).
-RELEASE_DIR=/home/null/mirage-tp4/$GENERATION
+RELEASE_DIR=/home/mirage/mirage-tp4/$GENERATION
 IMAGE=sha256:c5cfdf9f11e46ee840f309e0642c8726e045edf77671bea3d6f7c25c012b34fe
 
 # Patched NCCL 2.30.7 on every host (mounted at /opt/tp4-nccl/lib).
-NCCL_LIB_DIR=/home/null/tp4-ring/bin/lib
+NCCL_LIB_DIR=/home/mirage/tp4-ring/bin/lib
 NCCL_LIB_SHA256=4950b7609feb1d9c57247559c1b585fd0b75036e4bd364d97e05e3e962f5a24e
 # The cluster lines of tp4-ring.env (prepare writes them into the release's copy):
 # NCCL bootstrap interface, the RDMA devices (leading '=' = exact match), the ring subnet prefix.
@@ -28,22 +28,22 @@ NCCL_IB_SUBNET_PREFIX_LEN=24
 
 # TP rank r runs on HOSTS[r] from its stage STAGES[r] (the directory holding
 # activation.json, tp4-profile.json, memory-budget.json, mounts.json, model/).
-HOSTS=(spark-2a59 spark-33bb spark-bc70 spark-c4e4)
+HOSTS=(node-0 node-1 node-2 node-3)
 STAGES=(FILL/rank0 FILL/rank1 FILL/rank2 FILL/rank3)
 
 # Session star over TCP on the ring (PORT: bootstrap, PORT+1: session link;
-# followers listen). Index r = the link rank 0 <-> rank r. Rank 2 (spark-bc70)
-# has no cable to rank 0: 10.10.23.31 is reached through spark-33bb by IP
+# followers listen). Index r = the link rank 0 <-> rank r. Rank 2 (node-2)
+# has no cable to rank 0: 198.51.101.31 is reached through node-1 by IP
 # forwarding (routes are the operator's; tp4.sh preflight only checks them).
 PORT=19610
-LEADER_ADDR=(- 10.10.12.11 10.10.12.11 10.10.14.11)
-FOLLOWER_ADDR=(- 10.10.12.21 10.10.23.31 10.10.14.41)
+LEADER_ADDR=(- 198.51.100.11 198.51.100.11 198.51.103.11)
+FOLLOWER_ADDR=(- 198.51.100.21 198.51.101.31 198.51.103.41)
 
 # Frontend on rank 0 (today's binary/config shape; the backend wrapper
 # attaches rank 0's container). FRONTEND_RUNTIME_DIR: the dynamic loader and
 # libraries the frontend binary runs with (the directory today's
 # frontend-config.json argv names).
-SERVER_ADDR=100.64.0.9:18971
+SERVER_ADDR=192.0.2.10:18971
 FRONTEND_RUNTIME_DIR=FILL
 TOKENIZER=FILL/tokenizer.json               # sha256 c90dfa01..., from the official checkpoint
 API_KEY_FILE=FILL                           # read by frontend.py at start, never printed
@@ -54,9 +54,9 @@ CURSOR_DUTY_PERCENT=100
 # Today's TP2xPP2 service: stopped by `cutover`, started again by `rollback`;
 # its containers, unit recipe and files are never modified or removed.
 CURRENT_UNIT=mirage-adaptive32k-20261021.service
-CURRENT_FRONTEND=/home/null/mirage-four-spark-20261021/adaptive32k-20261021-v1/frontend.py
-CURRENT_CONTAINERS=(spark-2a59:mirage-adaptive32k-r0 spark-33bb:mirage-adaptive32k-r1
-                    spark-c4e4:mirage-adaptive32k-r2 spark-bc70:mirage-adaptive32k-r3)
+CURRENT_FRONTEND=/home/mirage/mirage-four-spark-20261021/adaptive32k-20261021-v1/frontend.py
+CURRENT_CONTAINERS=(node-0:mirage-adaptive32k-r0 node-1:mirage-adaptive32k-r1
+                    node-3:mirage-adaptive32k-r2 node-2:mirage-adaptive32k-r3)
 
 # autoresearch: extra env for every rank container (empty = none)
 EXTRA_RANK_ENV=()

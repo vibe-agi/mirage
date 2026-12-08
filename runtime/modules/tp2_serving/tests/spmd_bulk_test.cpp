@@ -6,7 +6,8 @@
 // routing by per-rank payload (<= the decode slot: the decode ring; above:
 // the bulk ring; nothing to NCCL), R4 chunks above the slot through the bulk
 // ring, the hello word refusing a rank whose bulk setting differs, the bulk
-// ring refused without the decode ring, and the environment parser.
+// ring refused without the decode ring, and the environment parser. coolidle
+// U6: neither builder sets RdmaGatherConfig's idle fields.
 #include "rdma_gather.hpp"
 #include "spmd_collective.hpp"
 
@@ -16,6 +17,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
@@ -23,6 +25,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -331,6 +334,89 @@ void environment() {
     ::unsetenv(name);
 }
 
+// coolidle U6 (docs/plans/glm-coolidle.md sections 6 and 11; DeepSeek isolation): RdmaGatherConfig's idle fields
+// default to inert values (no gate and no bound, so a ring runs proxy_loop<false>, today's loop), and neither
+// builder sets them, with its own variables at their defaults or all tuned. Extra: the same holds with every coolidle
+// switch of the design's section 5 set as well, and the fields stay out of the agreement words (rank-local and
+// timing-only).
+using Env = std::vector<std::pair<const char*, const char*>>;
+void set_env(const Env& env) {
+  for (const auto& [name, value] : env) ::setenv(name, value, 1);
+}
+void unset_env(const Env& env) {
+  for (const auto& entry : env) ::unsetenv(entry.first);
+}
+bool idle_fields_default(const tp::RdmaGatherConfig& config) {
+  const tp::RdmaGatherConfig fresh{};
+  return config.idle_gate == fresh.idle_gate && config.idle_nap == fresh.idle_nap &&
+         config.idle_linger == fresh.idle_linger && config.idle_strict == fresh.idle_strict;
+}
+
+void idle_fields() {
+  const tp::RdmaGatherConfig fresh{};
+  check(fresh.idle_gate == nullptr && fresh.idle_nap.count() == 0 && !fresh.idle_strict &&
+            fresh.idle_linger == std::chrono::microseconds(2000),
+        "the idle defaults: no gate, no bound (today's loop), not strict, a 2,000 us linger");
+  const Env coolidle = {{"MIRAGE_GLM53_IDLE_PARK", "1"},
+                        {"MIRAGE_GLM53_IDLE_GRACE_MS", "50"},
+                        {"MIRAGE_GLM53_IDLE_NAP_US", "100"},
+                        {"MIRAGE_GLM53_IDLE_PARK_MS", "100"},
+                        {"MIRAGE_GLM53_IDLE_LINGER_US", "2000"},
+                        {"MIRAGE_GLM53_IDLE_FOLLOW_WAIT", "nap"},
+                        {"MIRAGE_GLM53_IDLE_RESERVE_CPUS", "1"},
+                        {"MIRAGE_GLM53_IDLE_BULK_DECODE", "1"},
+                        {"MIRAGE_GLM53_LONG_WAIT", "1"},
+                        {"MIRAGE_GLM53_LONG_WAIT_SPIN_US", "2000"},
+                        {"MIRAGE_GLM53_LONG_WAIT_MIN_TOKENS", "1024"},
+                        {"MIRAGE_GLM53_IDLE_CQ_EVENTS", "1"}};
+  const Env decode_tuned = {{"MIRAGE_V41_RDMA_GATHER_MAX_KB", "512"}, {"MIRAGE_V41_RDMA_GATHER_SLOTS", "16"},
+                            {"MIRAGE_V41_RDMA_GATHER_DEVICES", "1"}, {"MIRAGE_V41_RDMA_GATHER_CPU", "7"},
+                            {"MIRAGE_V41_RDMA_GATHER_TIMEOUT_S", "8"}};
+  const Env bulk_tuned = {{"MIRAGE_V41_PREFILL_RDMA_GATHER_CHUNK_KB", "4096"},
+                          {"MIRAGE_V41_PREFILL_RDMA_GATHER_SLOTS", "16"},
+                          {"MIRAGE_V41_PREFILL_RDMA_GATHER_DEVICES", "1"},
+                          {"MIRAGE_V41_PREFILL_RDMA_GATHER_SPLIT", "0"},
+                          {"MIRAGE_V41_PREFILL_RDMA_GATHER_CPU", "5"},
+                          {"MIRAGE_V41_PREFILL_RDMA_GATHER_TIMEOUT_S", "8"}};
+  const Env on = {{"MIRAGE_V41_RDMA_GATHER", "1"}, {"MIRAGE_V41_PREFILL_RDMA_GATHER", "1"}};
+  for (const bool with_coolidle : {false, true}) {
+    const std::string arm = with_coolidle ? " (every coolidle switch set)" : "";
+    if (with_coolidle) set_env(coolidle);
+    set_env(on);  // the host test has no MIRAGE_HAVE_RDMA_GATHER, so the decode ring is off unless set
+    const auto decode = tp::rdma_gather_config_from_env(1, 4);
+    check(decode.has_value() && !decode->bulk && decode->max_bytes == (1024U << 10) && idle_fields_default(*decode),
+          "the decode builder at its defaults leaves the idle fields at theirs" + arm);
+    const auto bulk = tp::rdma_bulk_config_from_env(1, 4);
+    check(bulk.has_value() && bulk->bulk && bulk->max_bytes == (2048U << 10) && idle_fields_default(*bulk),
+          "the bulk builder at its defaults leaves the idle fields at theirs" + arm);
+    set_env(decode_tuned);
+    set_env(bulk_tuned);
+    const auto decode_set = tp::rdma_gather_config_from_env(1, 4);
+    check(decode_set.has_value() && decode_set->max_bytes == (512U << 10) && decode_set->slots == 16 &&
+              decode_set->devices_per_link == 1 && decode_set->cpu == 7 && decode_set->progress_timeout.count() == 8 &&
+              idle_fields_default(*decode_set),
+          "the decode builder with every variable tuned leaves the idle fields at their defaults" + arm);
+    const auto bulk_set = tp::rdma_bulk_config_from_env(1, 4);
+    check(bulk_set.has_value() && bulk_set->max_bytes == (4096U << 10) && bulk_set->slots == 16 &&
+              bulk_set->devices_per_link == 1 && !bulk_set->split_relay && bulk_set->cpu == 5 &&
+              bulk_set->progress_timeout.count() == 8 && idle_fields_default(*bulk_set),
+          "the bulk builder with every variable tuned leaves the idle fields at their defaults" + arm);
+    unset_env(bulk_tuned);
+    unset_env(decode_tuned);
+    unset_env(on);
+    unset_env(coolidle);
+  }
+  for (const auto& config : {small_config(0), bulk_config(0)}) {
+    auto idle = config;
+    idle.idle_nap = std::chrono::microseconds(100000);
+    idle.idle_linger = std::chrono::microseconds(5000);
+    idle.idle_strict = true;
+    check(idle.agreement_word() == config.agreement_word() &&
+              idle.bulk_agreement_bits() == config.bulk_agreement_bits(),
+          std::string("the idle fields are not in the agreement words (") + (config.bulk ? "bulk" : "decode") + ")");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -338,6 +424,7 @@ int main() {
   disagreement();
   bulk_needs_the_ring();
   environment();
+  idle_fields();
   if (failures != 0) {
     std::fprintf(stderr, "%d check(s) failed\n", failures.load());
     return 1;

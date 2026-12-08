@@ -12,8 +12,8 @@ build=$1 mode=$2 run=$3
 shift 3
 [[ $build =~ ^[0-9a-f]{7,40}$ && $run =~ ^[A-Za-z0-9_-]+$ ]] || exit 2
 [[ $mode == ep2 || $mode == cs ]] || exit 2
-base=/home/null/mirage-nvfp4-20261008
-prof=/home/null/claude-perf-20261011/prof
+base=/home/mirage/mirage-nvfp4-20261008
+prof=/home/mirage/claude-perf-20261011/prof
 
 launch() {
   local rank=$1 host=$2 remote command log
@@ -46,9 +46,9 @@ grep -q 'closed:.*failed_steps=0' '$log' || exit 1"
   timeout 3000 ssh -n -o BatchMode=yes -o ConnectTimeout=10 "$host" "$remote"
 }
 
-launch 1 null@spark-33bb "$@" &
+launch 1 mirage@node-1 "$@" &
 worker=$!
-launch 0 null@spark-2a59 "$@" &
+launch 0 mirage@node-0 "$@" &
 head=$!
 status0=0 status1=0
 wait "$head" || status0=$?

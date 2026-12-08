@@ -548,7 +548,7 @@ Every host record supplies these configuration fields:
 | `build_host` | The same independently verified host record accepted by `build` pair mode: local receipt and exact artifact-bundle inventory, with paths local to this host. |
 | `finalization` | `source_stage`, `reuse_same_path`, independently observed `mem_total_bytes`, `source_verification` file descriptor, and `package={inventory,build_id,package_sha256}`. The package inventory is portable `model/` content. |
 | `transport` | `{kind:"local"}` or `{kind:"ssh",destination:"user@host",known_hosts:"/absolute/pinned-known-hosts"}`. SSH always uses BatchMode and StrictHostKeyChecking=yes. |
-| `python`, `container_python`, `source_root`, `state_root` | Explicit interpreters, public source/import root, and dedicated mode-0700 owned durable state root outside all sealed packages. No `/home/null` assumption. |
+| `python`, `container_python`, `source_root`, `state_root` | Explicit interpreters, public source/import root, and dedicated mode-0700 owned durable state root outside all sealed packages. No `/home/mirage` assumption. |
 | `native`, `frontend`, `image_id` | Exact assigned executable paths and full `sha256:` runtime image identity. |
 | `driver`, `driver_version` | Full real host libcuda descriptor and exact `/proc/driver/nvidia/version` text (trimmed). Never compiler link stubs. |
 | `container_runtime`, `container_runtime_version` | Real NVIDIA container-runtime/toolkit executable descriptor and its exact successful `--version` stdout (trimmed), recorded separately from the driver and compiler image. |
@@ -834,7 +834,7 @@ pass:
 
 The EP2 stages are read only and stay valid; rolling back is starting the EP2 operator again.
 
-Inputs on the Head (`B=/home/null/mirage-nvfp4-20261008`, `S` = the source tree with this code):
+Inputs on the Head (`B=/home/mirage/mirage-nvfp4-20261008`, `S` = the source tree with this code):
 - `$B/full-nvfp4-overlay-ea69a7b/rank0`: the production rank-0 stage.
 - `$B/full-nvfp4-overlay-ea69a7b/rank1`: the Head copy of the Worker's rank-1 stage. Its model index
   `9de740a1…` is the one the Worker's `worker-rank1-portable-ea69a7b` is accepted with.
@@ -873,9 +873,9 @@ python3 -m runtime.experiments.deepseek_v41.nvfp4.colsplit draft \
   --worker-mem-total-bytes 130663165952 --output $B/colsplit2-ea69a7b-inputs/generation-draft-unresolved.json
 # 5. Head -> Worker: the portable rank-1 stage (160 GB) and the finalization input.
 K="-o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$B/first-model-smoke-known-hosts"
-ssh $K null@10.10.12.21 mkdir -p $B/colsplit2-ea69a7b-transfer $B/colsplit2-ea69a7b-inputs
-scp $K -r $B/colsplit2-ea69a7b/rank1 null@10.10.12.21:$B/colsplit2-ea69a7b-transfer/   # or rsync -a -e "ssh $K"
-scp $K $B/colsplit2-ea69a7b-inputs/finalize-rank1.json null@10.10.12.21:$B/colsplit2-ea69a7b-inputs/
+ssh $K mirage@198.51.100.21 mkdir -p $B/colsplit2-ea69a7b-transfer $B/colsplit2-ea69a7b-inputs
+scp $K -r $B/colsplit2-ea69a7b/rank1 mirage@198.51.100.21:$B/colsplit2-ea69a7b-transfer/   # or rsync -a -e "ssh $K"
+scp $K $B/colsplit2-ea69a7b-inputs/finalize-rank1.json mirage@198.51.100.21:$B/colsplit2-ea69a7b-inputs/
 # 6. Worker (the source tree S is present there too): copy into the final stage, bind and profile locally.
 python3 -m runtime.experiments.deepseek_v41.nvfp4.colsplit finalize \
   --config $B/colsplit2-ea69a7b-inputs/finalize-rank1.json

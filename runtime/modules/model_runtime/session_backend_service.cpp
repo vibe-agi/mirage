@@ -219,7 +219,10 @@ RequestCursorId SessionEngine::begin(const GenerateCommand& command) {
   const auto valid = [this](std::int64_t token) {
     return token >= 0 && static_cast<std::uint64_t>(token) < vocab_size_;
   };
-  reject_unless(std::all_of(command.append.begin(), command.append.end(), valid) &&
+  // A prompt token past the vocabulary is valid only as an input the model accepts (media identity tokens,
+  // SlotModel::accepts_input_token; the default accepts none). EOS ids stay vocabulary-only.
+  const auto input = [&](std::int64_t token) { return valid(token) || model.accepts_input_token(token); };
+  reject_unless(std::all_of(command.append.begin(), command.append.end(), input) &&
                     std::all_of(command.eos_ids.begin(), command.eos_ids.end(), valid),
                 "token is outside the vocabulary");
   const auto capacity = model.max_positions();

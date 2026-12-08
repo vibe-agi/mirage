@@ -33,7 +33,7 @@ from miraged.models import ModelRegistryError
 from miraged.runtime import FakeCluster, RuntimeSwitchError
 from miraged.telemetry import HostDeriver, evaluate_alerts, extract_prometheus_serving, parse_prometheus
 
-CLUSTER_JSON = str(TP4_DIR / "ops" / "cluster.ours.json")
+CLUSTER_JSON = str(TP4_DIR / "ops" / "cluster.example.json")
 
 
 class FakeClock:
@@ -387,7 +387,7 @@ def test_evolution_full_lifecycle_and_watchdog_rollback_lockout(env):
     cand = daemon.models.register_artifact(
         kind="drafter",
         name="DSpark H8 Evo-v1",
-        source_uri="local:///home/null/tp4-dspark-evo1",
+        source_uri="local:///home/mirage/tp4-dspark-evo1",
         revision="evo1",
         sha256="e" * 64,
         size_bytes=2_600_000_000,
@@ -539,10 +539,10 @@ def test_telemetry_prometheus_alerts_and_ui_js_syntax():
     assert snap["models"]["red-snow-5.3-flash-fp8"]["generated"] == 9000.0
 
     # Alert evaluator detects hot board & intake stall
-    drv = HostDeriver("spark-2a59", 0)
+    drv = HostDeriver("node-0", 0)
     drv.ingest({
         "ts": 1000.0,
-        "host": "spark-2a59",
+        "host": "node-0",
         "uptime_s": 100.0,
         "gpu": {"temperature.gpu": 70.0},
         "governor": {"cap_mhz": 1800, "board_c": 86.0},
@@ -565,9 +565,9 @@ def test_http_full_route_matrix_and_rollups(env):
     daemon, _fake, clock, cluster = env
     daemon.jobs.start()
     # Add telemetry points & verify rollup + series query
-    daemon.store.put_metrics(clock(), {"spark-2a59/gpu/temp_c": 55.0})
+    daemon.store.put_metrics(clock(), {"node-0/gpu/temp_c": 55.0})
     clock.advance(60.0)
-    daemon.store.put_metrics(clock(), {"spark-2a59/gpu/temp_c": 57.0})
+    daemon.store.put_metrics(clock(), {"node-0/gpu/temp_c": 57.0})
     daemon.store.rollup_and_prune(clock())
     daemon.store.add_request(ts=clock(), recipe_id="deepseek-v41-1017", model="deepseek-v4.1-flash", status="ok", prompt_tokens=100, generated_tokens=50, decode_tok_s=88.0)
 
@@ -590,8 +590,8 @@ def test_http_full_route_matrix_and_rollups(env):
 
     try:
         assert call("GET", "/api/telemetry/names")[1]["names"]
-        ser = call("GET", f"/api/telemetry/series?names=spark-2a59/gpu/temp_c&from={clock()-300}&to={clock()+60}")[1]
-        assert len(ser["series"]["spark-2a59/gpu/temp_c"]) >= 2
+        ser = call("GET", f"/api/telemetry/series?names=node-0/gpu/temp_c&from={clock()-300}&to={clock()+60}")[1]
+        assert len(ser["series"]["node-0/gpu/temp_c"]) >= 2
         assert len(call("GET", "/api/telemetry/requests")[1]["requests"]) == 1
         assert "tokens" in call("GET", "/api/telemetry/tokens?hours=24")[1]
 

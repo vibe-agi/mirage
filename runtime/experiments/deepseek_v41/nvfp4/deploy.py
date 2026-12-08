@@ -163,7 +163,7 @@ def _native_generation_policy(manifest):
                 type(manifest['positions']) is list and len(manifest['positions']) == 4 and
                 all(type(p) is int and p == 1048576 for p in manifest['positions']), 'native physical allocation differs')
     require(manifest['target'].get('served_model') == 'deepseek-v4.1-flash', 'native alias differs')
-    require(manifest['hosts'][0].get('server_addr') == '100.64.0.9:18971', 'native canonical endpoint differs')
+    require(manifest['hosts'][0].get('server_addr') == '192.0.2.10:18971', 'native canonical endpoint differs')
     for rank,host in enumerate(manifest['hosts']):
         require(type(host['rank']) is int and host['rank'] == rank, 'native host rank differs')
         require(type(host['network_env']) is dict and host['network_env'].keys() <=

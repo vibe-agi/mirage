@@ -26,8 +26,8 @@ q_b / index_q TP4 twins are compared with the cubins' columns directly.
 
 ## Generating the K = 2,048 wo_b cubin (main session)
 
-Needs the pinned TileLang 0.1.12 wheel (spark-bc70
-`/home/null/mirage-four-spark-20261021/gpu-build-deps-a15/inputs/tilelang.whl`) installed in a
+Needs the pinned TileLang 0.1.12 wheel (node-2
+`/home/mirage/mirage-four-spark-20261021/gpu-build-deps-a15/inputs/tilelang.whl`) installed in a
 Python with torch, the official `inference/kernel.py` of the checkpoint, and possibly a visible
 sm_121 GPU (TileLang's JIT). Not run by M3 (no GPU code).
 

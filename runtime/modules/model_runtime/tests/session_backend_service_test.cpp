@@ -9,6 +9,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <functional>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
@@ -153,6 +154,9 @@ class FakeSlot final : public service::SlotModel {
   }
 
   bool refuse_sampling{};
+  // Media identity tokens this model accepts as prompt inputs (SlotModel::accepts_input_token); none by default.
+  std::function<bool(std::int64_t)> accept;
+  bool accepts_input_token(std::int64_t token) override { return accept && accept(token); }
   std::string fail_operation;
   void fault(const char* operation) const {
     if (fail_operation == operation) throw std::runtime_error("injected model operation failure");
@@ -1713,6 +1717,59 @@ void nvfp4_provenance_emission() {
       [](const std::string& text) { return mirage::detail::parse_strict_json(text.substr(0, text.find('\n'))).at("provenance"); });
 }
 
+// Media identity tokens (past the vocabulary) enter a request only through the model's accepts_input_token; they are
+// then committed history like any token: the digest folds them, keep reuses a prefix through them, a prefix that
+// differs only in an identity token is a digest mismatch, and EOS ids stay vocabulary-only.
+void identity_tokens_are_admitted_by_the_model() {
+  FakeSlot slot(64, true, 4);
+  slot.eos_at = 1000;
+  service::SessionEngine engine({&slot}, 128);
+  std::atomic_bool cancel{false};
+  const std::int64_t id0 = std::int64_t{1} << 31;
+  bool refused = false;
+  try {
+    Collector ignored;
+    engine.generate(command("a", 0, digest({}, 0), {3, id0, 4}, 2), ignored.observer(), cancel);
+  } catch (const service::RequestRejected& error) {
+    refused = std::string(error.what()) == "token is outside the vocabulary";
+  }
+  require(refused && engine.history(0).empty() && slot.runs == 0, "a model without media accepted an identity token");
+  slot.accept = [&](std::int64_t token) { return token == id0 || token == id0 + 1; };
+  Collector first;
+  auto result = engine.generate(command("b", 0, digest({}, 0), {3, id0, id0 + 1, 4}, 2), first.observer(), cancel);
+  const std::vector<std::int64_t> history(engine.history(0).begin(), engine.history(0).end());
+  require(history.size() == 5 && history[1] == id0 && history[2] == id0 + 1 && history == slot.state &&
+              result.digest == digest(history, history.size()),
+          "identity tokens are not committed history");
+  Collector second;
+  result = engine.generate(command("c", 4, digest(history, 4), {5}, 1), second.observer(), cancel);
+  require(second.prefilled_reused == 4 && result.reused == 4, "keep through identity tokens differs");
+  // the same prefix with the identity tokens swapped (another image of the same size) does not match
+  std::vector<std::int64_t> swapped{3, id0 + 1, id0, 4};
+  require(digest(swapped, 4) != digest(history, 4), "swapped identity tokens share a digest");
+  refused = false;
+  try {
+    Collector ignored;
+    engine.generate(command("d", 4, digest(swapped, 4), {5}, 1), ignored.observer(), cancel);
+  } catch (const service::RequestRejected& error) {
+    refused = std::string(error.what()) == "kept history digest differs";
+  }
+  require(refused, "a kept prefix differing in an identity token was accepted");
+  // an identity token the model does not accept; EOS ids never take identity tokens
+  for (const auto& [append, eos] : std::vector<std::pair<std::vector<std::int64_t>, std::vector<std::int64_t>>>{
+           {{3, id0 + 2}, {1}}, {{3, id0}, {id0}}}) {
+    refused = false;
+    try {
+      Collector ignored;
+      service::GenerateCommand c{"e", 0, 0, digest({}, 0), append, eos, 1};
+      engine.generate(c, ignored.observer(), cancel);
+    } catch (const service::RequestRejected& error) {
+      refused = std::string(error.what()) == "token is outside the vocabulary";
+    }
+    require(refused, "an unaccepted identity token or an identity EOS id was accepted");
+  }
+}
+
 int main(int argc, char** argv) {
   // `--serve-fake`: serve protocol v2 on stdio with a fake model, for the Rust
   // frontend's cross-language interop test (MIRAGE_TEST_CXX_BACKEND).
@@ -1764,6 +1821,7 @@ int main(int argc, char** argv) {
     request_statistics_ride_on_done();
     cancelled_request_statistics_are_balanced();
     fork_starts_a_slot_from_another_slots_state();
+    identity_tokens_are_admitted_by_the_model();
     return 0;
   } catch (const std::exception& error) {
     std::fprintf(stderr, "session backend test failed: %s\n", error.what());

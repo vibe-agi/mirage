@@ -3,7 +3,7 @@ logs in the deployment base, keeping the production (7f43478ed55f) and rollback 
 chains; dry run unless --delete."""
 import re, shutil, sys
 from pathlib import Path
-base = Path('/home/null/mirage-nvfp4-20261008')
+base = Path('/home/mirage/mirage-nvfp4-20261008')
 keep = {'7f43478ed55f', '76c5cbd13bf2'}
 victims = []
 for p in sorted(base.iterdir()):

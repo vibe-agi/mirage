@@ -22,10 +22,10 @@ import sys
 import time
 import urllib.request
 
-BASE = Path(os.environ.get('MIRAGE_SUPERVISOR_BASE', '/home/null/mirage-nvfp4-20261008'))
+BASE = Path(os.environ.get('MIRAGE_SUPERVISOR_BASE', '/home/mirage/mirage-nvfp4-20261008'))
 HOME = BASE / 'supervisor'
 PAUSE = BASE / 'supervisor.pause'
-WORKER = 'null@10.10.12.21'
+WORKER = 'mirage@198.51.100.21'
 KNOWN_HOSTS = BASE / 'first-model-smoke-known-hosts'
 INTERVAL_S = 20
 FAILURES_BEFORE_ACTION = 3

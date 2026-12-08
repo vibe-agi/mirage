@@ -943,15 +943,15 @@ def test_prepare_generation_mount_independent_copy_cpu_fake(tmp_path):
 
 def test_generation_runtime_exact_controls_cpu_fake(tmp_path):
     from runtime.experiments.deepseek_v41.nvfp4 import deploy
-    host = {'rank':0, 'stage':'/rank', 'native':'/build/serve', 'local_address':'10.10.12.11',
-            'peer_address':'10.10.12.21','peer_key_file':'/secret/peer','tokenizer':'/tokenizer',
+    host = {'rank':0, 'stage':'/rank', 'native':'/build/serve', 'local_address':'198.51.100.11',
+            'peer_address':'198.51.100.21','peer_key_file':'/secret/peer','tokenizer':'/tokenizer',
             'frontend':'/build/frontend','server_addr':'127.0.0.1:18972','network_env':{}}
     manifest = {'generation_id':'a'*64,'connection_id':'b'*64,'resident_states':4,
                 'active_limit':3,'tp_port':19000,'scheduling':dict(deploy.prepare.SCHEDULING),'bounds':{'activation_seconds':90,
                 'request_seconds':30,'ready_seconds':90}}
     native, env, frontend = deploy.runtime_commands(manifest, host, Path('/owned'))
     assert native == ['/build/serve','/rank/activation.json','--serve-session','--cluster',
-                      '10.10.12.11','10.10.12.21','19000','/secret/peer','a'*64,'b'*64]
+                      '198.51.100.11','198.51.100.21','19000','/secret/peer','a'*64,'b'*64]
     assert env['MIRAGE_SESSION_SIDE_SLOTS'] == env['MIRAGE_SESSION_AUX_POSITIONS'] == '0'
     assert env['MIRAGE_SESSION_RESIDENT_STATES'] == '4'
     assert env['MIRAGE_SESSION_CHECKPOINTS'] == '8'
@@ -968,8 +968,8 @@ def test_generation_runtime_exact_controls_cpu_fake(tmp_path):
 
 def test_generation_runtime_session_policy_is_immutable_and_bounded_cpu_fake(tmp_path):
     from runtime.experiments.deepseek_v41.nvfp4 import deploy
-    host = {'rank':0, 'stage':'/rank', 'native':'/build/serve', 'local_address':'10.10.12.11',
-            'peer_address':'10.10.12.21','peer_key_file':'/secret/peer','tokenizer':'/tokenizer',
+    host = {'rank':0, 'stage':'/rank', 'native':'/build/serve', 'local_address':'198.51.100.11',
+            'peer_address':'198.51.100.21','peer_key_file':'/secret/peer','tokenizer':'/tokenizer',
             'frontend':'/build/frontend','server_addr':'127.0.0.1:18972','network_env':{}}
     manifest = {'generation_id':'a'*64,'connection_id':'b'*64,'resident_states':4,
                 'active_limit':3,'tp_port':19000,'scheduling':dict(deploy.prepare.SCHEDULING),

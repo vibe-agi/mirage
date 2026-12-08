@@ -531,7 +531,7 @@ void production_endpoint_rejection() {
     return false;
   };
   assert(refused("8.8.8.8", "1.1.1.1", "RFC1918"));
-  assert(refused("10.10.12.11", "127.0.0.2", nullptr));
+  assert(refused("198.51.100.11", "127.0.0.2", nullptr));
 }
 
 void loopback_abort() {

@@ -1,9 +1,0 @@
-pingpong memop  busy=  0 us:     14.2 us per round trip (serial ideal 2 x busy = 0 us; overhead 14.2 us)
-ok   pingpong memop busy=0 completes across two contexts 
-pingpong kernel busy=  0 us:   4349.0 us per round trip (serial ideal 2 x busy = 0 us; overhead 4349.0 us)
-ok   pingpong spin-kernel busy=0 completes across two contexts 
-pingpong memop  busy= 50 us:    273.3 us per round trip (serial ideal 2 x busy = 100 us; overhead 173.3 us)
-ok   pingpong memop busy=50 completes across two contexts 
-pingpong kernel busy= 50 us:   4366.1 us per round trip (serial ideal 2 x busy = 100 us; overhead 4266.1 us)
-ok   pingpong spin-kernel busy=50 completes across two contexts 
-stream collective GPU test: passed

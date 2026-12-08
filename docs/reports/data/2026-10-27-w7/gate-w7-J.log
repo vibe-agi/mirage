@@ -1,8 +1,0 @@
-gate w7-J: private suite
-harness: PASS 67.46 {'bptree': 59.33, 'code': 74.71, 'prose': 67.46}
-joint_identity: PASS 
-long_context: PASS 
-stream_pause: PASS 
-replay44: PASS identity: 44 equal, 0 differ, 0 missing
-health: PASS spark-2a59:restarts=0,running,mem=17G spark-33bb:restarts=0,running,mem=17G spark-bc70:restarts=0,running,mem=17G spark-c4e4:restarts=0,running,mem=17G 
-gate w7-J: PASS

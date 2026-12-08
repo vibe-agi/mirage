@@ -160,7 +160,7 @@ def test_driver_uses_check_lists_and_bounds_full_phase_timeout(tmp_path, monkeyp
 
     class LocalPath(type(tmp_path)):
         def __new__(cls, *args, **kwargs):
-            if args == ('/home/null/mirage-nvfp4-20261008',):
+            if args == ('/home/mirage/mirage-nvfp4-20261008',):
                 return tmp_path
             return super().__new__(cls, *args, **kwargs)
 

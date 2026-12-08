@@ -18,7 +18,7 @@ class PrefillGateRunnerTest(unittest.TestCase):
         # Run the exact remote shell locally, replacing only its working directory.
         ssh = root / "ssh"
         ssh.write_text(f"#!{sys.executable}\n" + '''import os, subprocess, sys
-command = sys.argv[-1].replace("cd '/home/null/claude-perf-20261011/prof'", "cd '" + os.environ['FAKE_ROOT'] + "'")
+command = sys.argv[-1].replace("cd '/home/mirage/claude-perf-20261011/prof'", "cd '" + os.environ['FAKE_ROOT'] + "'")
 sys.exit(subprocess.call(['bash', '-c', command]))
 ''')
         native = root / "python3"

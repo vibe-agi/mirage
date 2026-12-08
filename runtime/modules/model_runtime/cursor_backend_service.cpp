@@ -244,6 +244,19 @@ static void serve(SessionEngine& engine, JointExecutor* executor, const SessionB
                           {"event_count", batch_events}};
   if (multi) capabilities["max_output_tokens"] = multi;
   if (info.provenance) capabilities["provenance"] = provenance_json(*info.provenance);
+  if (info.media) {  // media input (MediaCapability): absent, the capability object is exactly as before
+    const auto& m = *info.media;
+    protocol(!m.formats.empty() && m.max_tokens_per_item > 0 && m.identity_base >= info.vocab_size &&
+                 m.identity_base + m.max_tokens_per_item <= (std::uint64_t{1} << 32) && !m.dir.empty() &&
+                 static_cast<bool>(m.put) &&
+                 std::all_of(m.formats.begin(), m.formats.end(), [](const std::string& f) { return !f.empty(); }),
+             "cursor media capability differs");
+    capabilities["media"] = Json{{"formats", m.formats},
+                                 {"max_tokens_per_item", m.max_tokens_per_item},
+                                 {"identity_base", m.identity_base},
+                                 {"epoch", digest_hex(m.epoch)},
+                                 {"dir", m.dir}};
+  }
   if (executor) {
     capabilities["joint_max_rows"] = executor->max_rows();
     capabilities["joint_inputs_per_row"] = 1;
@@ -380,6 +393,45 @@ static void serve(SessionEngine& engine, JointExecutor* executor, const SessionB
         if (info.after_write) info.after_write();
         for (std::size_t i = 0; i < ids.size(); ++i)
           if (result.rows[i].terminal) live.erase(ids[i]);
+        continue;
+      }
+      if (operation == "media_put" && info.media) {
+        // Register one media item (no request ID, like hello): its payload file is in MediaCapability::dir. A
+        // refused item answers media_rejected and the stream continues; a malformed command is a protocol failure.
+        fields(document, {"schema_version", "op", "sequence", "media"});
+        const auto& m = document.at("media");
+        fields(m, {"sha256", "format", "tokens", "height", "width", "grid_thw", "bytes"});
+        protocol(m.at("sha256").is_string() && m.at("format").is_string() && m.at("grid_thw").is_array() &&
+                     m.at("grid_thw").size() == 3,
+                 "media fields differ");
+        const auto u32 = [](const Json& j, const char* name) {
+          const auto value = unsigned_field(j, name);
+          protocol(value <= std::numeric_limits<std::uint32_t>::max(), "media integer overflow");
+          return static_cast<std::uint32_t>(value);
+        };
+        MediaPut put;
+        put.sha256 = m.at("sha256").get<std::string>();
+        put.format = m.at("format").get<std::string>();
+        protocol(put.sha256.size() <= 64 && put.format.size() <= 32, "media field extent differs");
+        put.tokens = u32(m, "tokens");
+        put.height = u32(m, "height");
+        put.width = u32(m, "width");
+        for (std::size_t i = 0; i < 3; ++i) put.grid_thw[i] = u32(Json{{"g", m.at("grid_thw")[i]}}, "g");
+        put.bytes = unsigned_field(m, "bytes");
+        Json event{{"schema_version", schema}, {"sequence", sequence}, {"sha256", put.sha256}};
+        try {
+          const auto ack = info.media->put(put);
+          event["event"] = "media_ack";
+          event["base"] = ack.base;
+          event["tokens"] = ack.tokens;
+          event["epoch"] = digest_hex(info.media->epoch);
+          event["cached"] = ack.cached;
+        } catch (const RequestRejected& failure) {
+          event["event"] = "media_rejected";
+          event["message"] = message(failure);
+        }
+        write(output, event);
+        if (info.after_write) info.after_write();
         continue;
       }
       protocol(document.contains("request_id") && document.at("request_id").is_string(),

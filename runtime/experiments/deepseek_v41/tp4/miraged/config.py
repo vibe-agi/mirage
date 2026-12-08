@@ -57,7 +57,7 @@ def load_cluster(path: str) -> dict[str, Any]:
 
 
 def load_seed_catalog(path: str | None) -> list[dict[str, Any]]:
-    """Optionally load a legacy `backends.ours.json` or `recipes.json` seed file."""
+    """Optionally load a legacy `backends.example.json` or `recipes.json` seed file."""
     if not path or not os.path.exists(path):
         return []
     with open(path, encoding="utf-8") as f:

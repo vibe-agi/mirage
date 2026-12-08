@@ -206,7 +206,7 @@ struct DrafterActivation {
 // activation.json and MIRAGE_V41_DSPARK_BANK_BYTES the bank payload ceiling.
 // The launcher (tp4.sh EXTRA_RANK_ENV) gives every rank the same environment,
 // so the activation path may hold the placeholder `{rank}`, expanded to the
-// TP rank (`/home/null/tp4-dspark/rank{rank}/dspark/activation.json`); a
+// TP rank (`/home/mirage/tp4-dspark/rank{rank}/dspark/activation.json`); a
 // placeholder without a rank to expand it fails closed.
 struct DrafterSwitch {
   bool on{false};

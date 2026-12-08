@@ -1,7 +1,0 @@
-with events: prod 43 J 43 common 43
-prod rel-abfbb67 (cae30434) median 11.21 p90 15.52 max 16.60 sum 423.8
-J gate (08bee508 + bulk) median 10.48 p90 13.70 max 14.94 sum 380.0
-per-replay ratio J/prod: median 0.903 min 0.856 max 0.957
-btool-17 3.44696 3.16508
-btool-19 10.96213 10.19106
-edit-00 14.96828 13.6971

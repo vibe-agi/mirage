@@ -216,7 +216,7 @@ bool connection_failures() {
   static_assert(noexcept(std::declval<d::PeerConnection&>().close()));
   const std::atomic_bool cancelled{true}, active{false};
   const auto later = [] { return Clock::now() + 2s; };
-  const d::PeerEndpoint valid{"10.10.12.11", "10.10.12.12", 65432};
+  const d::PeerEndpoint valid{"198.51.100.11", "198.51.100.12", 65432};
   for (const auto& ip : {std::string("127.0.0.1"), std::string("8.8.8.8"), std::string("0.0.0.0"),
                         std::string("100.64.1.1"), std::string("172.15.1.1"), std::string("172.32.1.1"),
                         std::string("192.169.1.1"), std::string("localhost"), std::string("::1"),
@@ -338,8 +338,8 @@ void loopback_pairs() {
   const std::atomic_bool active{false};
   const auto later = [] { return Clock::now() + 2s; };
   rejected([&] { d::PeerConnection peer(true, {"127.0.0.1", "127.0.0.1", 65431}, later(), active); }, "differ");
-  rejected([&] { d::PeerConnection peer(true, {"127.0.0.1", "10.10.12.12", 65431}, later(), active); }, "loopback");
-  rejected([&] { d::PeerConnection peer(false, {"10.10.12.11", "127.0.0.2", 65431}, later(), active); }, "loopback");
+  rejected([&] { d::PeerConnection peer(true, {"127.0.0.1", "198.51.100.12", 65431}, later(), active); }, "loopback");
+  rejected([&] { d::PeerConnection peer(false, {"198.51.100.11", "127.0.0.2", 65431}, later(), active); }, "loopback");
   const auto descriptors = fd_count();
   const auto port = unused_port("127.0.0.1");
   std::unique_ptr<d::PeerConnection> server;

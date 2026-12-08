@@ -370,7 +370,7 @@ The native runtime uses backend `mxfp4`, frontend `deepseek-v4.1`, a required
 authenticated target, fixed quantum16384/duty75, joint0/speculation0/lookahead0,
 and paired gathered quantization0. Health must join the same target, served
 alias `deepseek-v4.1-flash`, allocation and scheduling. The configured canonical
-endpoint remains `http://100.64.0.9:18971/v1`. Candidate and diagnostic purposes
+endpoint remains `http://192.0.2.10:18971/v1`. Candidate and diagnostic purposes
 remain explicit; `purpose=promoted` is rejected.
 
 Root owns an exclusive reservation covering both hosts. Before any numerical

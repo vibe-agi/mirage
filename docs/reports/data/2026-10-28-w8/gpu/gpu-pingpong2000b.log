@@ -1,9 +1,0 @@
-pingpong memop  busy=  0 us:     13.0 us per round trip (serial ideal 2 x busy = 0 us; overhead 13.0 us)
-ok   pingpong memop busy=0 completes across two contexts 
-pingpong kernel busy=  0 us:      0.0 us per round trip (serial ideal 2 x busy = 0 us; overhead 0.0 us)
-FAIL pingpong spin-kernel busy=0 completes across two contexts (timed out) (timed out) 
-pingpong memop  busy= 50 us:      0.0 us per round trip (serial ideal 2 x busy = 100 us; overhead -100.0 us)
-FAIL pingpong memop busy=50 completes across two contexts (timed out) (timed out) 
-pingpong kernel busy= 50 us:      0.0 us per round trip (serial ideal 2 x busy = 100 us; overhead -100.0 us)
-FAIL pingpong spin-kernel busy=50 completes across two contexts (timed out) (timed out) 
-stream collective GPU test: FAILED

@@ -36,3 +36,13 @@ run.log
 
 # local scratch (agent notes, experiment logs); never committed
 .superpowers/
+
+# private cluster configs, credentials, and local secrets (never commit!)
+*.ours.json
+*.local.json
+**/ops/production.conf
+**/api-key
+**/*.key
+*.pem
+.env
+.env.*

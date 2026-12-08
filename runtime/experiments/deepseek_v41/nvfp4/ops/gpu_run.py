@@ -3,7 +3,7 @@ latest-TAG-rankRANK in the same locked-down container as the NVFP4 gate (no netw
 read-only, no capabilities, 16 GB), with optional env and arguments; prints the tail."""
 import os, subprocess, sys, time
 from pathlib import Path
-base = Path('/home/null/mirage-nvfp4-20261008')
+base = Path('/home/mirage/mirage-nvfp4-20261008')
 rank, tag, rel = int(sys.argv[1]), sys.argv[2], sys.argv[3]
 rest = sys.argv[4:]
 args = rest[rest.index('--') + 1:] if '--' in rest else []

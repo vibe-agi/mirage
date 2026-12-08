@@ -1,2 +1,0 @@
-V4.1 TP rank 0 RDMA bulk gather rank 0 of 4: 8 slots x 2048 KiB (window 4), relay split, 80 MiB pinned, proxy cpu 18; link to rank 1: rocep1s0f0(gid 3) roceP2p1s0f0(gid 3); link to rank 3: rocep1s0f1(gid 5) roceP2p1s0f1(gid 5)
-V4.1 TP4 rank 0 Rule H collectives: measured=662253568 staging=33554432 rdma_pinned=125837312 declared=2000000000 mem_available_gib=115.732

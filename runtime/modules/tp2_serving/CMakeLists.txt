@@ -160,13 +160,26 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   set_tests_properties(mirage_tp2_n_rank_test PROPERTIES TIMEOUT 60)
 
   # P1a: SpmdCollective with the RDMA bulk ring (recording rings, CPU NCCL):
-  # bootstrap order, routing by payload size, hello disagreement, env parser.
+  # bootstrap order, routing by payload size, hello disagreement, env parser;
+  # coolidle U6: neither builder sets RdmaGatherConfig's idle fields.
   add_executable(mirage_tp2_spmd_bulk_test tests/spmd_bulk_test.cpp)
   target_include_directories(mirage_tp2_spmd_bulk_test BEFORE PRIVATE tests/fake_nccl)
   target_link_libraries(mirage_tp2_spmd_bulk_test PRIVATE mirage_tp2_serving)
   target_compile_options(mirage_tp2_spmd_bulk_test PRIVATE -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
   add_test(NAME mirage_tp2_spmd_bulk_test COMMAND mirage_tp2_spmd_bulk_test)
   set_tests_properties(mirage_tp2_spmd_bulk_test PROPERTIES TIMEOUT 60)
+
+  # coolidle A2 (docs/plans/glm-coolidle.md section 11, U1-U3): the RDMA proxies'
+  # idle gate (rdma_idle_gate.hpp, a private futex, hence Linux only): the word
+  # encoding, EAGAIN, bounded parks, wake_all and a 100k-cycle activate /
+  # set_idle stress against a parker; the park policy over a fake clock (linger,
+  # sampling, the PARK_MS cap, NAP_US = 0, re-park); the canary's classify,
+  # through the policy's own park step.
+  add_executable(mirage_tp2_rdma_idle_gate_test tests/rdma_idle_gate_test.cpp)
+  target_link_libraries(mirage_tp2_rdma_idle_gate_test PRIVATE mirage_tp2_serving)
+  target_compile_options(mirage_tp2_rdma_idle_gate_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  add_test(NAME mirage_tp2_rdma_idle_gate_test COMMAND mirage_tp2_rdma_idle_gate_test)
+  set_tests_properties(mirage_tp2_rdma_idle_gate_test PROPERTIES TIMEOUT 120)
 
   # Module A3: the NCCL-free socket collective (socket_collective.hpp) at
   # world 4 over localhost TCP (loopback ends 127.0.0.1 <-> 127.0.0.2..4):

@@ -1,9 +1,0 @@
-harness: {"label": "w7-K", "decode_tok_s": 65.25, "per_prompt": {"bptree": 59.43, "code": 76.75, "prose": 65.25}, "guards": {"output_identity": true, "tool_call": true, "needle_18k": true, "cancel_continue": true, "rank0_mem_available_gib": true}, "mem_gib": 17.51, "needle_ttft_s": 5.858}
-probe 4000 cold {'ttft_s': 1.768, 'input_tokens': 4240, 'error': None} follow {'ttft_s': 0.721, 'input_tokens': 753, 'error': None}
-probe 16000 cold {'ttft_s': 5.555, 'input_tokens': 16840, 'error': None} follow {'ttft_s': 0.738, 'input_tokens': 753, 'error': None}
-probe 50000 cold {'ttft_s': 17.817, 'input_tokens': 55540, 'error': None} follow {'ttft_s': 0.831, 'input_tokens': 753, 'error': None}
-identity: 3 equal, 0 differ, 0 missing
-{"id": "edit-00", "ttft_s": 13.2157, "total_s": 15.085, "input_tokens": 38305, "cache_read": 0, "output_tokens": 231, "error": null}
-{"id": "btool-17", "ttft_s": 2.76787, "total_s": 3.296, "input_tokens": 4812, "cache_read": 0, "output_tokens": 82, "error": null}
-{"id": "btool-19", "ttft_s": 9.72441, "total_s": 11.179, "input_tokens": 26996, "cache_read": 0, "output_tokens": 153, "error": null}
-rank0 lines: 25

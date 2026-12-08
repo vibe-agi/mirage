@@ -1,7 +1,7 @@
 """pin_receipt.py TAG RANK: add rebuilt test/harness pins to latest-TAG-rankRANK/diagnostic-build.json."""
 import hashlib, json, sys
 from pathlib import Path
-base = Path('/home/null/mirage-nvfp4-20261008')
+base = Path('/home/mirage/mirage-nvfp4-20261008')
 tag, rank = sys.argv[1], int(sys.argv[2])
 out = base / f'latest-{tag}-rank{rank}'
 def pin(p):

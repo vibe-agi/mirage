@@ -34,7 +34,7 @@ def _inputs(plans, **extra):
 def test_group_profiles_hold_every_expert_block_on_every_rank(plans):  # noqa: F811
     group = derive_tp4_group_profiles(_inputs(plans, dspark_reserve_bytes=0))
     assert [p["host"] for p in group["ranks"]] == list(TP4_HOSTS) == [
-        "spark-2a59", "spark-33bb", "spark-bc70", "spark-c4e4"]
+        "node-0", "node-1", "node-2", "node-3"]
     for rank, profile in enumerate(group["ranks"]):
         assert profile["tp_rank"] == rank and profile["tp_world"] == 4
         assert profile["full_expert_residency"] is True

@@ -1,6 +1,0 @@
-{"case": "decode22-0", "client_s": 12.428, "prompt": "22", "cached": "0", "prefill_ms": "1810", "generated": "128", "decode_tok_s": "12.07", "total_ms": "12413"}
-{"case": "decode22-1", "client_s": 6.691, "prompt": "22", "cached": "0", "prefill_ms": "838", "generated": "128", "decode_tok_s": "21.88", "total_ms": "6689"}
-{"case": "decode22-2", "client_s": 6.738, "prompt": "22", "cached": "0", "prefill_ms": "843", "generated": "128", "decode_tok_s": "21.72", "total_ms": "6736"}
-{"case": "prefill16k-0", "client_s": 13.501, "prefill_tok_s": 1234, "prompt": "16392", "cached": "0", "prefill_ms": "13289", "generated": "2", "decode_tok_s": "9.52", "total_ms": "13499"}
-{"case": "long16k-decode128-0", "client_s": 21.217, "prefill_tok_s": 1292, "prompt": "16414", "cached": "0", "prefill_ms": "12708", "generated": "128", "decode_tok_s": "15.05", "total_ms": "21214"}
-{"case": "concurrent4-0", "wall_s": 42.13, "tokens": 512, "aggregate_tok_s": 12.15}
