@@ -90,7 +90,7 @@ ExecStart=/usr/bin/python3 -m miraged.autorestore
 [Install]
 WantedBy=default.target
 EOF
-    on "$HUB" "systemctl --user daemon-reload && systemctl --user enable --now $UNIT && systemctl --user enable $RESTORE_UNIT"
+    on "$HUB" "systemctl --user daemon-reload && systemctl --user enable $UNIT $RESTORE_UNIT && systemctl --user restart $UNIT"
   else
     on "$HUB" "systemctl --user daemon-reload && systemctl --user restart $UNIT"
   fi
