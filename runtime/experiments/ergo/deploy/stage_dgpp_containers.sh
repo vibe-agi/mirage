@@ -76,7 +76,8 @@ create_rank_container() {
   local cmd
   cmd=$(cat <<EOF
 set -euo pipefail
-state=\$(docker inspect -f '{{.State.Status}}' '${cname}' 2>/dev/null || echo missing)
+state=\$(docker inspect -f '{{.State.Status}}' '${cname}' 2>/dev/null | tr -d '\r\n' || true)
+state="\${state:-missing}"
 if [[ "\$state" == "running" ]]; then
   echo "REFUSING to replace running container ${cname} on ${host}" >&2
   exit 1

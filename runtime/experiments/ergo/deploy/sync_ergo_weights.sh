@@ -23,10 +23,10 @@ CONCURRENCY="${CONCURRENCY:-4}"
 DRY_RUN="${DRY_RUN:-0}"
 
 # 4-Spark ring: spark-33bb (r1) -> spark-2a59 (r0, 10.10.12.11) & spark-bc70 (r2, 10.10.23.31)
-#               spark-bc70 (r2) -> spark-c4e4 (r3, 10.10.34.41)
+#               spark-2a59 (r0) -> spark-c4e4 (r3, 10.10.14.41)
 RING_PEERS_FROM_R1=("10.10.12.11" "10.10.23.31")
-RING_HOP_R2="10.10.23.31"
-RING_PEER_R3_FROM_R2="10.10.34.41"
+RING_HOP_R0="10.10.12.11"
+RING_PEER_R3_FROM_R0="10.10.14.41"
 
 usage() {
   cat <<'EOF'
@@ -227,10 +227,10 @@ for d in "${sync_dirs[@]}"; do
   SRC_ARGS+=" '${MODEL_ROOT}/${d}'"
 done
 
-echo "--> Fan-out over 200GbE ring: ${HUB_HOST} -> ${RING_PEERS_FROM_R1[*]} -> ${RING_PEER_R3_FROM_R2}"
+echo "--> Fan-out over 200GbE ring: ${HUB_HOST} -> ${RING_PEERS_FROM_R1[*]} -> ${RING_PEER_R3_FROM_R0}"
 for peer in "${RING_PEERS_FROM_R1[@]}"; do
   run_hub "nice -n 19 ionice -c 3 rsync -aH --info=progress2 --partial -e 'ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new' ${SRC_ARGS} '${SSH_USER}@${peer}:${MODEL_ROOT}/'"
 done
-run_hub "ssh -o BatchMode=yes '${SSH_USER}@${RING_HOP_R2}' \"nice -n 19 ionice -c 3 rsync -aH --info=progress2 --partial -e 'ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new' ${SRC_ARGS} '${SSH_USER}@${RING_PEER_R3_FROM_R2}:${MODEL_ROOT}/'\""
+run_hub "ssh -o BatchMode=yes '${SSH_USER}@${RING_HOP_R0}' \"nice -n 19 ionice -c 3 rsync -aH --info=progress2 --partial -e 'ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new' ${SRC_ARGS} '${SSH_USER}@${RING_PEER_R3_FROM_R0}:${MODEL_ROOT}/'\""
 
 echo "== Weight sync complete! =="
