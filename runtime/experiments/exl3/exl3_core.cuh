@@ -167,10 +167,10 @@ MIRAGE_HD float decode_mcg_f32(uint16_t state16) {
 MIRAGE_HD float decode_mul1_f32(uint16_t state16) {
     uint32_t x = static_cast<uint32_t>(state16) * kMul1Mult;
 #ifdef __CUDA_ARCH__
-    int byte_sum = __dp4a(x, 0x01010101u, 0);
+    uint32_t byte_sum = __dp4a(x, 0x01010101u, 0u);
     __half A = __ushort_as_half(kMul1HalfA);
     __half B = __ushort_as_half(kMul1HalfB);
-    __half base_val = __int2half_rn(1024 + byte_sum);
+    __half base_val = __uint2half_rn(1024u + byte_sum);
     return __half2float(__hfma(A, base_val, B));
 #else
     uint32_t byte_sum =
@@ -711,7 +711,6 @@ __global__ void exl3_fwht128_mul_kernel(
     const int lane = threadIdx.x;  // 0..31
     if (row >= M) return;
 
-    const int base = row * dim + blk * kHadamardBlock;
     float v[4];
     #pragma unroll
     for (int k = 0; k < 4; ++k) {

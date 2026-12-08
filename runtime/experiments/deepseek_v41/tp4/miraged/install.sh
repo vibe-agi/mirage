@@ -30,8 +30,9 @@ copy_files() {
   on "$HUB" "mkdir -p $DEST/miraged/ui/vendor $DATA/logs"
   tar -C "$HERE" -cf - \
     __init__.py __main__.py config.py store.py probe.py telemetry.py leases.py \
-    models.py tenants.py runtime.py jobs.py gates.py evolution.py evo_pipeline.py \
-    daemon.py http_api.py cli.py autorestore.py ui/index.html ui/app.css ui/app.js \
+    models.py exl3.py effort_tiers.py tenants.py runtime.py jobs.py gates.py \
+    evolution.py evo_pipeline.py daemon.py http_api.py cli.py autorestore.py \
+    ui/index.html ui/app.css ui/app.js \
     ui/vendor/uPlot.iife.min.js ui/vendor/uPlot.min.css ui/vendor/uPlot.LICENSE \
     | ssh -o BatchMode=yes "$USER_@$HUB" "tar -C $DEST/miraged -xf -"
   scp -q -o BatchMode=yes "$CLUSTER" "$USER_@$HUB:$DEST/cluster.json"
@@ -54,6 +55,8 @@ trust_ssh() {
 
 install_units() {
   local addr; addr=$(on "$HUB" 'tailscale ip -4 | head -1')
+  local ro_flag=""
+  [ "${READ_ONLY:-0}" = "1" ] && ro_flag=" --read-only"
   ssh -o BatchMode=yes "$USER_@$HUB" "mkdir -p ~/.config/systemd/user && cat > ~/.config/systemd/user/$UNIT" <<EOF
 [Unit]
 Description=Mirage Control Plane (http://$addr:$PORT)
@@ -61,7 +64,7 @@ After=network-online.target
 
 [Service]
 WorkingDirectory=$DEST
-ExecStart=/usr/bin/python3 -m miraged serve --cluster $DEST/cluster.json --db $DATA/miraged.db --log-dir $DATA/logs --listen $addr:$PORT
+ExecStart=/usr/bin/python3 -m miraged serve --cluster $DEST/cluster.json --db $DATA/miraged.db --log-dir $DATA/logs --listen $addr:$PORT$ro_flag
 Restart=always
 RestartSec=10
 Nice=10
@@ -71,7 +74,8 @@ MemoryMax=300M
 WantedBy=default.target
 EOF
 
-  ssh -o BatchMode=yes "$USER_@$HUB" "cat > ~/.config/systemd/user/$RESTORE_UNIT" <<EOF
+  if [ "${READ_ONLY:-0}" != "1" ]; then
+    ssh -o BatchMode=yes "$USER_@$HUB" "cat > ~/.config/systemd/user/$RESTORE_UNIT" <<EOF
 [Unit]
 Description=Mirage Boot Auto-Restore (via miraged desired_serving)
 After=$UNIT
@@ -86,8 +90,10 @@ ExecStart=/usr/bin/python3 -m miraged.autorestore
 [Install]
 WantedBy=default.target
 EOF
-
-  on "$HUB" "systemctl --user daemon-reload && systemctl --user enable --now $UNIT && systemctl --user enable $RESTORE_UNIT"
+    on "$HUB" "systemctl --user daemon-reload && systemctl --user enable --now $UNIT && systemctl --user enable $RESTORE_UNIT"
+  else
+    on "$HUB" "systemctl --user daemon-reload && systemctl --user restart $UNIT"
+  fi
   echo "Mirage Studio: http://$addr:$PORT  (http://$HUB:$PORT)"
 }
 
@@ -98,7 +104,7 @@ status() {
 
 case "$ACTION" in
   install)
-    on "$HUB" 'loginctl show-user $(id -un) -p Linger' | grep -q yes \
+    on "$HUB" 'loginctl show-user $(id -un) -p Linger' | grep -F 'Linger=yes' >/dev/null \
       || { echo "install.sh: enable linger first: sudo loginctl enable-linger $USER_" >&2; exit 1; }
     copy_files; trust_ssh; install_units; sleep 3; status ;;
   update) copy_files; on "$HUB" "systemctl --user restart $UNIT"; sleep 3; status ;;
