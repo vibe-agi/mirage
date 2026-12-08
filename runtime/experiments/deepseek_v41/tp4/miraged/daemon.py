@@ -107,6 +107,7 @@ class MirageDaemon:
         )
 
         self._active_recipe_override: str | None = None
+        self._gateway: Any | None = None
         self._threads: list[threading.Thread] = []
         self._register_handlers()
 
@@ -662,6 +663,157 @@ class MirageDaemon:
         ctx.set_progress(100.0, "done")
         return {"ok": True}
 
+    def attach_gateway(self, gw: Any) -> None:
+        self._gateway = gw
+
+    def active_recipe_id(self) -> str | None:
+        rcp = self.detect_active_recipe()
+        return rcp["recipe_id"] if rcp else self._active_recipe_override
+
+    def gateway_status(self) -> dict[str, Any]:
+        if self._gateway is None:
+            return {
+                "enabled": False,
+                "listen": None,
+                "url": None,
+                "openai_base_url": None,
+                "anthropic_base_url": None,
+                "upstream": f"http://{self.cluster['frontend']}",
+                "upstream_key_configured": False,
+                "in_flight": 0,
+            }
+        info = self._gateway.info()
+        info["in_flight"] = len(self._gateway.list_in_flight())
+        return info
+
+    def usage_analytics(
+        self,
+        *,
+        hours: float = 24.0,
+        tenant_id: str | None = None,
+        recipe_id: str | None = None,
+        recent_limit: int = 50,
+    ) -> dict[str, Any]:
+        now = self._clock()
+        hrs = max(0.05, min(float(hours), 24.0 * 90.0))
+        since_ts = now - hrs * 3600.0
+        if hrs <= 1.5:
+            bucket_s = 60
+        elif hrs <= 8.0:
+            bucket_s = 300
+        elif hrs <= 36.0:
+            bucket_s = 900
+        elif hrs <= 192.0:
+            bucket_s = 3600
+        else:
+            bucket_s = 21600
+
+        raw = self.store.usage_analytics(
+            since_ts=since_ts,
+            tenant_id=tenant_id or None,
+            recipe_id=recipe_id or None,
+            bucket_s=bucket_s,
+            recent_limit=recent_limit,
+        )
+        tenant_meta = {t["tenant_id"]: t for t in self.tenants.list_tenants()}
+        tenant_meta.setdefault("master", {
+            "tenant_id": "master",
+            "label": "Cluster Master Key",
+            "token_fingerprint": "master-key",
+            "learning_mode": "shared",
+            "status": "active",
+        })
+        in_flight = self._gateway.list_in_flight() if self._gateway is not None else []
+        in_flight_by_tenant: dict[str, int] = {}
+        for item in in_flight:
+            tid = str(item.get("tenant_id") or "")
+            in_flight_by_tenant[tid] = in_flight_by_tenant.get(tid, 0) + 1
+
+        models_by_tenant: dict[str, list[dict[str, Any]]] = {}
+        for row in raw["by_tenant_model"]:
+            models_by_tenant.setdefault(row["tenant_id"], []).append(row)
+
+        seen_tids: set[str] = set()
+        enriched_tenants: list[dict[str, Any]] = []
+        for row in raw["by_tenant"]:
+            tid = row["tenant_id"]
+            seen_tids.add(tid)
+            meta = tenant_meta.get(tid) or {}
+            enriched_tenants.append({
+                **row,
+                "label": meta.get("label") or tid,
+                "token_fingerprint": meta.get("token_fingerprint") or "—",
+                "learning_mode": meta.get("learning_mode") or "off",
+                "status": meta.get("status") or "active",
+                "in_flight": in_flight_by_tenant.get(tid, 0),
+                "models": models_by_tenant.get(tid, []),
+            })
+        # Include zero-traffic registered tenants when viewing all tenants so operators see every issued key
+        if not tenant_id:
+            for tid, meta in sorted(tenant_meta.items()):
+                if tid in seen_tids or tid == "master":
+                    continue
+                enriched_tenants.append({
+                    "tenant_id": tid,
+                    "label": meta.get("label") or tid,
+                    "token_fingerprint": meta.get("token_fingerprint") or "—",
+                    "learning_mode": meta.get("learning_mode") or "isolated",
+                    "status": meta.get("status") or "active",
+                    "in_flight": in_flight_by_tenant.get(tid, 0),
+                    "requests": 0,
+                    "error_requests": 0,
+                    "error_rate_pct": 0.0,
+                    "prompt_tokens": 0,
+                    "cached_tokens": 0,
+                    "uncached_prompt_tokens": 0,
+                    "cache_hit_pct": 0.0,
+                    "generated_tokens": 0,
+                    "total_tokens": 0,
+                    "avg_decode_tok_s": None,
+                    "p50_decode_tok_s": None,
+                    "p95_decode_tok_s": None,
+                    "avg_prefill_tok_s": None,
+                    "p50_prefill_tok_s": None,
+                    "avg_ttft_ms": None,
+                    "p50_ttft_ms": None,
+                    "p95_ttft_ms": None,
+                    "avg_tpot_ms": None,
+                    "p50_tpot_ms": None,
+                    "p95_tpot_ms": None,
+                    "avg_total_s": None,
+                    "last_active_ts": None,
+                    "models": [],
+                })
+
+        # Enrich recent requests with tenant label
+        recent = []
+        for req in raw["recent_requests"]:
+            tid = str(req.get("tenant_id") or "cluster")
+            meta = tenant_meta.get(tid) or {}
+            recent.append({**req, "tenant_label": meta.get("label") or tid})
+
+        recipe_labels = {r["recipe_id"]: r["label"] for r in self.models.list_recipes()}
+        by_model = [
+            {**row, "recipe_label": recipe_labels.get(row["recipe_id"], row["recipe_id"])}
+            for row in raw["by_model"]
+        ]
+
+        return {
+            "ts": now,
+            "hours": hrs,
+            "bucket_s": raw["bucket_s"],
+            "filter": {"tenant_id": tenant_id or None, "recipe_id": recipe_id or None},
+            "gateway": self.gateway_status(),
+            "summary": raw["summary"],
+            "by_tenant": enriched_tenants,
+            "by_model": by_model,
+            "by_tenant_model": raw["by_tenant_model"],
+            "timeseries": raw["timeseries"],
+            "in_flight": in_flight,
+            "recent_requests": recent,
+            "cluster_metrics_tokens": self.store.token_summary(since_ts),
+        }
+
     # --- Unified Snapshot ---
 
     def overview(self) -> dict[str, Any]:
@@ -674,6 +826,7 @@ class MirageDaemon:
         recipes = self.models.list_recipes()
         for r in recipes:
             r["live"] = live.get(r["recipe_id"], {"running": 0, "of": 0, "known": False, "full": False})
+        usage_24h = self.store.usage_analytics(since_ts=now - 86400.0, recent_limit=1)
         return {
             "ts": now,
             "cluster": {"name": self.cluster["name"], "frontend": self.cluster["frontend"], "hosts": self.cluster["host_names"]},
@@ -681,6 +834,8 @@ class MirageDaemon:
             "active_recipe_id": active_rcp["recipe_id"] if active_rcp else None,
             "desired_serving": self.leases.get_desired_serving(),
             "health": self.health.latest,
+            "gateway": self.gateway_status(),
+            "usage_24h": usage_24h["summary"],
             "idle_minutes": round(self.health.idle_minutes(now), 2),
             "hosts": hosts,
             "recipes": recipes,

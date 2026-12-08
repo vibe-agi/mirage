@@ -177,12 +177,41 @@ def make_handler(daemon: MirageDaemon):
 
             if method == "GET" and path == "/api/telemetry/requests":
                 limit = int((query.get("limit") or ["50"])[0])
-                return 200, {"requests": daemon.store.recent_requests(limit=limit)}
+                tenant_id = (query.get("tenant_id") or [""])[0] or None
+                recipe_id = (query.get("recipe_id") or [""])[0] or None
+                return 200, {"requests": daemon.store.recent_requests(limit=limit, tenant_id=tenant_id, recipe_id=recipe_id)}
 
             if method == "GET" and path == "/api/telemetry/tokens":
                 hours = float((query.get("hours") or ["24"])[0])
                 since = time.time() - hours * 3600.0
                 return 200, {"hours": hours, "tokens": daemon.store.token_summary(since)}
+
+            if method == "GET" and path == "/api/usage":
+                hours = float((query.get("hours") or ["24"])[0])
+                tenant_id = (query.get("tenant_id") or [""])[0] or None
+                recipe_id = (query.get("recipe_id") or [""])[0] or None
+                limit = int((query.get("limit") or ["50"])[0])
+                return 200, daemon.usage_analytics(
+                    hours=hours,
+                    tenant_id=tenant_id,
+                    recipe_id=recipe_id,
+                    recent_limit=limit,
+                )
+
+            if method == "GET" and path == "/api/usage/requests":
+                hours = float((query.get("hours") or ["24"])[0])
+                tenant_id = (query.get("tenant_id") or [""])[0] or None
+                recipe_id = (query.get("recipe_id") or [""])[0] or None
+                limit = int((query.get("limit") or ["100"])[0])
+                since = time.time() - max(0.05, hours) * 3600.0
+                return 200, {
+                    "requests": daemon.store.recent_requests(
+                        limit=limit,
+                        tenant_id=tenant_id,
+                        recipe_id=recipe_id,
+                        since_ts=since,
+                    )
+                }
 
             # --- Leases & Desired Serving Intent ---
             if method == "GET" and path == "/api/leases":

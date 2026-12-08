@@ -14,6 +14,7 @@ ACTION=${1:?usage: install.sh install|update|status|remove CLUSTER.json HUB [POR
 CLUSTER=${2:?cluster.json path}
 HUB=${3:?hub hostname}
 PORT=${4:-18980}
+GATEWAY_PORT=${GATEWAY_PORT:-18970}
 
 USER_=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['ssh_user'])" "$CLUSTER")
 HOSTS=$(python3 -c "import json,sys; print(' '.join(m['host'] for m in json.load(open(sys.argv[1]))['machines']))" "$CLUSTER")
@@ -30,7 +31,7 @@ copy_files() {
   on "$HUB" "mkdir -p $DEST/miraged/ui/vendor $DATA/logs"
   tar -C "$HERE" -cf - \
     __init__.py __main__.py config.py store.py probe.py telemetry.py leases.py \
-    models.py exl3.py tenants.py runtime.py jobs.py gates.py \
+    models.py exl3.py tenants.py gateway.py runtime.py jobs.py gates.py \
     evolution.py evo_pipeline.py daemon.py http_api.py cli.py autorestore.py \
     ui/index.html ui/app.css ui/app.js \
     ui/vendor/uPlot.iife.min.js ui/vendor/uPlot.min.css ui/vendor/uPlot.LICENSE \
@@ -57,6 +58,10 @@ install_units() {
   local addr; addr=$(on "$HUB" 'tailscale ip -4 | head -1')
   local ro_flag=""
   [ "${READ_ONLY:-0}" = "1" ] && ro_flag=" --read-only"
+  local gw_flags=""
+  if [ "$GATEWAY_PORT" != "0" ]; then
+    gw_flags=" --gateway-listen $addr:$GATEWAY_PORT --upstream-key-file $DATA/upstream.key"
+  fi
   ssh -o BatchMode=yes "$USER_@$HUB" "mkdir -p ~/.config/systemd/user && cat > ~/.config/systemd/user/$UNIT" <<EOF
 [Unit]
 Description=Mirage Control Plane (http://$addr:$PORT)
@@ -64,7 +69,7 @@ After=network-online.target
 
 [Service]
 WorkingDirectory=$DEST
-ExecStart=/usr/bin/python3 -m miraged serve --cluster $DEST/cluster.json --db $DATA/miraged.db --log-dir $DATA/logs --listen $addr:$PORT$ro_flag
+ExecStart=/usr/bin/python3 -m miraged serve --cluster $DEST/cluster.json --db $DATA/miraged.db --log-dir $DATA/logs --listen $addr:$PORT$gw_flags$ro_flag
 Restart=always
 RestartSec=10
 Nice=10

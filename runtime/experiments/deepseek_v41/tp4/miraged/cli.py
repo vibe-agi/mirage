@@ -8,6 +8,7 @@ Examples:
   mirage-ctl pull hf://org/model            # queue background model download
   mirage-ctl exl3 plan --params-b 1100 --expert-bpw 3.08
   mirage-ctl exl3 inspect /home/null/models/my-exl3
+  mirage-ctl usage --hours 24               # per-user / per-API-token usage, cache hit %, decode/prefill speed, TTFT/TPOT
   mirage-ctl tenants list
   mirage-ctl evolve status
 """
@@ -152,6 +153,11 @@ def run_cli(argv: list[str] | None = None) -> int:
     exp.add_argument("checkpoint_dir")
     exp.add_argument("--out-dir", default="")
 
+    p_usg = sub.add_parser("usage", help="Per-user / per-API-token usage, cache hit %, decode/prefill speed & latency")
+    p_usg.add_argument("--hours", type=float, default=24.0)
+    p_usg.add_argument("--tenant", default="")
+    p_usg.add_argument("--recipe", default="")
+
     sub.add_parser("audit", help="Recent audit log")
 
     args = ap.parse_args(argv)
@@ -288,6 +294,61 @@ def run_cli(argv: list[str] | None = None) -> int:
             if args.out_dir:
                 body["out_dir"] = args.out_dir
             out = _req(hub, "POST", "/api/exl3/pack", body)
+    elif args.cmd == "usage":
+        qs = [f"hours={args.hours}"]
+        if args.tenant:
+            qs.append(f"tenant_id={args.tenant}")
+        if args.recipe:
+            qs.append(f"recipe_id={args.recipe}")
+        out = _req(hub, "GET", "/api/usage?" + "&".join(qs))
+        if not args.as_json:
+            def _ftok(n: int | float | None) -> str:
+                v = float(n or 0)
+                if v >= 1e9:
+                    return f"{v/1e9:.2f}B"
+                if v >= 1e6:
+                    return f"{v/1e6:.2f}M"
+                if v >= 1e3:
+                    return f"{v/1e3:.1f}K"
+                return str(int(v))
+
+            def _f(v: float | None, suf: str = "", nd: int = 1) -> str:
+                return "-" if v is None else f"{float(v):.{nd}f}{suf}"
+
+            s = out.get("summary") or {}
+            gw = out.get("gateway") or {}
+            print(
+                f"GATEWAY: {gw.get('openai_base_url') or 'disabled'}  "
+                f"WINDOW: {out.get('hours', 24):.1f}h  "
+                f"IN-FLIGHT: {len(out.get('in_flight') or [])}"
+            )
+            print(
+                f"TOTAL: {s.get('requests', 0)} reqs (err {s.get('error_rate_pct', 0):.1f}%) | "
+                f"tokens {_ftok(s.get('total_tokens'))} (in {_ftok(s.get('prompt_tokens'))}, "
+                f"cached {_ftok(s.get('cached_tokens'))} [{s.get('cache_hit_pct', 0):.1f}%], out {_ftok(s.get('generated_tokens'))})"
+            )
+            print(
+                f"SPEED: decode avg {_f(s.get('avg_decode_tok_s'), ' tok/s')} / p50 {_f(s.get('p50_decode_tok_s'), ' tok/s')} | "
+                f"prefill avg {_f(s.get('avg_prefill_tok_s'), ' tok/s', 0)} | "
+                f"TTFT p50 {_f(s.get('p50_ttft_ms'), 'ms', 0)} / p95 {_f(s.get('p95_ttft_ms'), 'ms', 0)} | "
+                f"TPOT avg {_f(s.get('avg_tpot_ms'), 'ms', 1)}"
+            )
+            print("")
+            print(
+                f"{'TENANT':14s} {'REQS':6s} {'ERR%':6s} {'PROMPT':9s} {'CACHE%':7s} {'OUTPUT':9s} "
+                f"{'DEC(AVG/P50)':14s} {'PREFILL':10s} {'TTFT(P50/95)':14s} {'TPOT':8s}"
+            )
+            for t in out.get("by_tenant") or []:
+                dec_s = f"{_f(t.get('avg_decode_tok_s'))}/{_f(t.get('p50_decode_tok_s'))}"
+                ttft_s = f"{_f(t.get('p50_ttft_ms'), '', 0)}/{_f(t.get('p95_ttft_ms'), 'ms', 0)}"
+                print(
+                    f"{str(t.get('tenant_id') or '-'):14s} {int(t.get('requests') or 0):6d} "
+                    f"{float(t.get('error_rate_pct') or 0):5.1f}% {_ftok(t.get('prompt_tokens')):9s} "
+                    f"{float(t.get('cache_hit_pct') or 0):5.1f}%  {_ftok(t.get('generated_tokens')):9s} "
+                    f"{dec_s:14s} {_f(t.get('avg_prefill_tok_s'), 't/s', 0):10s} "
+                    f"{ttft_s:14s} {_f(t.get('avg_tpot_ms'), 'ms', 1):8s}"
+                )
+            return 0
     elif args.cmd == "audit":
         out = _req(hub, "GET", "/api/audit?limit=40")
     else:

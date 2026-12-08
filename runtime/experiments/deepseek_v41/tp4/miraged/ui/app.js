@@ -19,6 +19,11 @@
     exl3InspectResult: null,
     exl3EstResult: null,
     draftTenant: { tenant_id: "", label: "", raw_token: "", learning_mode: "isolated" },
+    usage: null,
+    usageHours: 24,
+    usageTenant: "",
+    usageRecipe: "",
+    expandedUsageTenant: null,
     rangeHours: 1,
     charts: {},
   };
@@ -28,6 +33,19 @@
   const fmtTs = (ts) => (ts ? new Date(ts * 1000).toISOString().replace("T", " ").slice(5, 19) + "Z" : "—");
   const fmtNum = (v, d = 1) => (v == null || Number.isNaN(Number(v)) ? "—" : Number(v).toFixed(d));
   const fmtGib = (bytes) => (bytes ? (bytes / 1073741824).toFixed(1) + " GiB" : "0 GiB");
+  const fmtTokens = (n) => {
+    if (n == null || Number.isNaN(Number(n))) return "—";
+    const v = Number(n);
+    if (v >= 1e9) return (v / 1e9).toFixed(2) + "B";
+    if (v >= 1e6) return (v / 1e6).toFixed(2) + "M";
+    if (v >= 1e3) return (v / 1e3).toFixed(1) + "K";
+    return String(Math.round(v));
+  };
+  const fmtMs = (ms) => {
+    if (ms == null || Number.isNaN(Number(ms))) return "—";
+    const v = Number(ms);
+    return v >= 1000 ? (v / 1000).toFixed(2) + " s" : v.toFixed(0) + " ms";
+  };
   const fmtDisk = (gib) => {
     if (gib == null || Number.isNaN(Number(gib))) return "—";
     const g = Number(gib);
@@ -167,8 +185,9 @@
         <div class="kpi-row" style="margin-bottom:12px">
           <div class="kpi"><div class="label">Active Model</div><div class="val">${esc(h.model || ov.active_recipe_id || "stopped")}</div></div>
           <div class="kpi"><div class="label">In-Flight / Queue</div><div class="val">${esc(h.active ?? 0)} / ${esc(h.queued ?? 0)}</div></div>
-          <div class="kpi"><div class="label">Decode tok/s</div><div class="val">${fmtNum(h.last_decode_tok_s, 1)}</div></div>
-          <div class="kpi"><div class="label">Spec Tau</div><div class="val">${fmtNum(h.spec_tau, 2)}</div></div>
+          <div class="kpi"><div class="label">Decode tok/s</div><div class="val">${fmtNum((ov.usage_24h && ov.usage_24h.avg_decode_tok_s) ?? h.last_decode_tok_s, 1)}</div></div>
+          <div class="kpi"><div class="label">24h Gateway Tokens</div><div class="val">${fmtTokens((ov.usage_24h && ov.usage_24h.total_tokens) || 0)}</div><div class="sub">${esc((ov.usage_24h && ov.usage_24h.requests) || 0)} reqs · cache ${fmtNum((ov.usage_24h && ov.usage_24h.cache_hit_pct) || 0, 1)}%</div></div>
+          <div class="kpi"><div class="label">API Gateway</div><div class="val">${ov.gateway && ov.gateway.enabled ? esc(ov.gateway.listen) : "off"}</div><div class="sub">${ov.gateway && ov.gateway.enabled ? `${ov.gateway.in_flight || 0} active` : "direct :18971"}</div></div>
           <div class="kpi"><div class="label">Active Jobs</div><div class="val">${ov.active_jobs.length}</div></div>
         </div>
         <div class="chip-row">${quickBtns}</div>
@@ -479,6 +498,295 @@
     bindModelsActions();
   }
 
+  function renderUsage() {
+    const u = state.usage;
+    const ov = state.overview || {};
+    if (!u) {
+      $("#view-usage").innerHTML = `<div class="card"><div class="muted">Loading usage analytics…</div></div>`;
+      return;
+    }
+    const gw = u.gateway || ov.gateway || {};
+    const s = u.summary || {};
+    const tenants = u.by_tenant || [];
+    const models = u.by_model || [];
+    const inFlight = u.in_flight || [];
+    const recent = u.recent_requests || [];
+    const allRecipes = (ov.recipes || []).filter((r) => r.status === "active");
+    const knownTenants = Array.from(new Set([
+      ...(ov.tenants || []).map((t) => t.tenant_id),
+      ...tenants.map((t) => t.tenant_id),
+    ])).sort();
+
+    const okPct = s.requests ? (100 - (s.error_rate_pct || 0)).toFixed(1) + "%" : "—";
+    const inFlightHtml = inFlight.length ? `
+      <div class="card" style="border-color:rgba(76,154,255,.45)">
+        <div class="card-head">
+          <h2>Live In-Flight Requests (${inFlight.length})</h2>
+          <span class="pill accent">streaming now</span>
+        </div>
+        <div class="chip-row">
+          ${inFlight.map((r) => `<span class="pill accent">${esc(r.tenant_label || r.tenant_id)} · ${esc(r.model)} · ${esc(r.endpoint)} · ${fmtNum(r.elapsed_s, 1)}s</span>`).join("")}
+        </div>
+      </div>` : "";
+
+    const tenantRows = tenants.map((t) => {
+      const exp = state.expandedUsageTenant === t.tenant_id;
+      const subRows = (t.models || []).map((m) => `
+        <tr>
+          <td class="mono">${esc(m.recipe_id)} <span class="muted">(${esc(m.model)})</span></td>
+          <td>${esc(m.requests)} <span class="muted">(${fmtNum(m.error_rate_pct, 1)}% err)</span></td>
+          <td>${fmtTokens(m.prompt_tokens)} <span class="muted">/ ${fmtTokens(m.cached_tokens)} (${fmtNum(m.cache_hit_pct, 1)}%)</span></td>
+          <td>${fmtTokens(m.generated_tokens)}</td>
+          <td><strong>${fmtTokens(m.total_tokens)}</strong></td>
+          <td>${fmtNum(m.avg_decode_tok_s, 1)} / ${fmtNum(m.p50_decode_tok_s, 1)} tok/s</td>
+          <td>${fmtNum(m.avg_prefill_tok_s, 0)} tok/s</td>
+          <td>${fmtMs(m.p50_ttft_ms)} / ${fmtMs(m.p95_ttft_ms)}</td>
+          <td>${m.avg_tpot_ms != null ? fmtNum(m.avg_tpot_ms, 1) + " ms" : "—"}</td>
+        </tr>`).join("");
+
+      return `
+        <tr class="clickable-row" data-usage-expand="${esc(t.tenant_id)}">
+          <td>
+            <strong>${esc(t.label)}</strong>
+            <span class="mono muted" style="margin-left:6px">${esc(t.tenant_id)}</span>
+            ${t.in_flight > 0 ? `<span class="pill accent" style="margin-left:6px">${t.in_flight} live</span>` : ""}
+            <div class="mono muted" style="font-size:11px">sha256: ${esc(t.token_fingerprint)} · <span class="pill ${t.status === "active" ? "ok" : "err"}" style="padding:0 5px">${esc(t.status)}</span></div>
+          </td>
+          <td><strong>${esc(t.requests)}</strong>${t.error_requests ? `<div class="muted" style="color:var(--err);font-size:11px">${t.error_requests} err (${fmtNum(t.error_rate_pct, 1)}%)</div>` : `<div class="muted" style="font-size:11px">0 err</div>`}</td>
+          <td>${fmtTokens(t.prompt_tokens)}<div class="muted" style="font-size:11px">cached ${fmtTokens(t.cached_tokens)} (${fmtNum(t.cache_hit_pct, 1)}%)</div></td>
+          <td><strong>${fmtTokens(t.generated_tokens)}</strong></td>
+          <td><strong>${fmtTokens(t.total_tokens)}</strong></td>
+          <td><strong>${fmtNum(t.avg_decode_tok_s, 1)}</strong> <span class="muted">/ ${fmtNum(t.p50_decode_tok_s, 1)} tok/s</span></td>
+          <td>${fmtNum(t.avg_prefill_tok_s, 0)} <span class="muted">tok/s</span></td>
+          <td>${fmtMs(t.p50_ttft_ms)} <span class="muted">/ ${fmtMs(t.p95_ttft_ms)}</span></td>
+          <td>${t.avg_tpot_ms != null ? fmtNum(t.avg_tpot_ms, 1) + " ms" : "—"}</td>
+          <td class="mono muted">${fmtTs(t.last_active_ts)}</td>
+        </tr>
+        ${exp ? `
+        <tr class="usage-subrow">
+          <td colspan="10">
+            <div class="muted" style="margin-bottom:6px">Per-Model Breakdown for <strong>${esc(t.label)}</strong> (${esc(t.tenant_id)})</div>
+            ${subRows ? `
+              <table>
+                <thead><tr><th>Model / Recipe</th><th>Reqs</th><th>Prompt / Cached</th><th>Output</th><th>Total</th><th>Decode (Avg/P50)</th><th>Prefill</th><th>TTFT (P50/P95)</th><th>TPOT</th></tr></thead>
+                <tbody>${subRows}</tbody>
+              </table>` : `<div class="muted">No requests in this time window.</div>`}
+          </td>
+        </tr>` : ""}`;
+    }).join("");
+
+    const modelRows = models.map((m) => `
+      <tr>
+        <td><strong>${esc(m.recipe_label || m.recipe_id)}</strong><div class="mono muted" style="font-size:11px">${esc(m.recipe_id)} · ${esc(m.model)}</div></td>
+        <td>${esc(m.requests)} <span class="muted">(${fmtNum(m.error_rate_pct, 1)}% err)</span></td>
+        <td>${fmtTokens(m.total_tokens)}<div class="muted" style="font-size:11px">in ${fmtTokens(m.prompt_tokens)} · out ${fmtTokens(m.generated_tokens)}</div></td>
+        <td><span class="pill ${m.cache_hit_pct >= 50 ? "ok" : ""}">${fmtNum(m.cache_hit_pct, 1)}%</span></td>
+        <td><strong>${fmtNum(m.avg_decode_tok_s, 1)}</strong> <span class="muted">/ P50 ${fmtNum(m.p50_decode_tok_s, 1)} / P95 ${fmtNum(m.p95_decode_tok_s, 1)} tok/s</span></td>
+        <td>${fmtNum(m.avg_prefill_tok_s, 0)} <span class="muted">tok/s</span></td>
+        <td>${fmtMs(m.p50_ttft_ms)} <span class="muted">/ ${fmtMs(m.p95_ttft_ms)}</span></td>
+        <td>${m.avg_tpot_ms != null ? fmtNum(m.avg_tpot_ms, 1) + " ms" : "—"}</td>
+      </tr>`).join("");
+
+    const reqRows = recent.map((r) => {
+      const hitPct = r.prompt_tokens > 0 ? (100.0 * (r.cached_tokens || 0) / r.prompt_tokens) : 0;
+      const stCls = r.status === "ok" ? "ok" : "err";
+      return `
+        <tr>
+          <td class="mono muted">${fmtTs(r.ts)}</td>
+          <td><strong>${esc(r.tenant_label || r.tenant_id)}</strong><div class="mono muted" style="font-size:11px">${esc(r.tenant_id)}</div></td>
+          <td class="mono">${esc(r.recipe_id)}<div class="muted" style="font-size:11px">${esc(r.endpoint || "—")} ${r.stream ? "· SSE" : "· JSON"}</div></td>
+          <td><span class="pill ${stCls}">${esc(r.status)}</span></td>
+          <td>${fmtTokens(r.prompt_tokens)}<div class="muted" style="font-size:11px">${fmtTokens(r.cached_tokens)} (${hitPct.toFixed(0)}%)</div></td>
+          <td><strong>${fmtTokens(r.generated_tokens)}</strong></td>
+          <td>${r.ttft_s != null ? fmtMs(r.ttft_s * 1000) : "—"}</td>
+          <td>${r.prefill_tok_s != null ? fmtNum(r.prefill_tok_s, 0) + " tok/s" : "—"}</td>
+          <td><strong>${r.decode_tok_s != null ? fmtNum(r.decode_tok_s, 1) + " tok/s" : "—"}</strong></td>
+          <td>${r.tpot_ms != null ? fmtNum(r.tpot_ms, 1) + " ms" : "—"}</td>
+          <td>${r.total_s != null ? fmtNum(r.total_s, 2) + " s" : "—"}</td>
+        </tr>`;
+    }).join("");
+
+    $("#view-usage").innerHTML = `
+      <div class="card">
+        <div class="gw-bar">
+          <div>
+            <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px">
+              <h2 style="margin:0">Multi-Tenant API Gateway &amp; Per-Token Telemetry</h2>
+              <span class="pill ${gw.enabled ? "ok" : "warn"}">${gw.enabled ? "gateway online" : "gateway disabled"}</span>
+            </div>
+            <div class="muted">Point Claude Code / Codex / OpenAI SDK here with each user's <span class="mono">sk-mirage-...</span> Bearer token to track exact per-user tokens, cache hit rate, TTFT, TPOT, and prefill/decode speed across all models.</div>
+          </div>
+          <div class="gw-endpoints">
+            ${gw.enabled ? `
+              <span class="code-pill">OpenAI: <strong>${esc(gw.openai_base_url)}</strong> <button class="btn" type="button" data-copy-url="${esc(gw.openai_base_url)}" style="padding:2px 7px;font-size:11px">Copy</button></span>
+              <span class="code-pill">Anthropic: <strong>${esc(gw.anthropic_base_url)}</strong> <button class="btn" type="button" data-copy-url="${esc(gw.anthropic_base_url)}" style="padding:2px 7px;font-size:11px">Copy</button></span>` : ""}
+            <button class="btn primary" type="button" id="btn-usage-manage-tokens">Manage API Tokens →</button>
+          </div>
+        </div>
+      </div>
+
+      ${inFlightHtml}
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Usage &amp; Speed Overview (${esc(state.usageHours >= 24 ? (state.usageHours / 24) + "d" : state.usageHours + "h")})</h2>
+          <div class="chip-row">
+            ${[1, 6, 24, 168, 720].map((hr) => `<button class="btn ${state.usageHours === hr ? "primary" : ""}" data-usage-hours="${hr}">${hr >= 24 ? (hr / 24) + "d" : hr + "h"}</button>`).join("")}
+            <select id="sel-usage-tenant" class="filter-select">
+              <option value="">All Users / Tokens</option>
+              ${knownTenants.map((tid) => `<option value="${esc(tid)}" ${state.usageTenant === tid ? "selected" : ""}>${esc(tid)}</option>`).join("")}
+            </select>
+            <select id="sel-usage-recipe" class="filter-select">
+              <option value="">All Models</option>
+              ${allRecipes.map((r) => `<option value="${esc(r.recipe_id)}" ${state.usageRecipe === r.recipe_id ? "selected" : ""}>${esc(r.recipe_id)}</option>`).join("")}
+            </select>
+          </div>
+        </div>
+        <div class="kpi-row">
+          <div class="kpi"><div class="label">Total Tokens</div><div class="val">${fmtTokens(s.total_tokens || 0)}</div><div class="sub">in ${fmtTokens(s.prompt_tokens || 0)} · out ${fmtTokens(s.generated_tokens || 0)}</div></div>
+          <div class="kpi"><div class="label">Requests</div><div class="val">${esc(s.requests || 0)}</div><div class="sub">ok ${okPct} · ${esc(s.error_requests || 0)} err</div></div>
+          <div class="kpi"><div class="label">KV Cache Hit</div><div class="val">${fmtNum(s.cache_hit_pct || 0, 1)}%</div><div class="sub">${fmtTokens(s.cached_tokens || 0)} reused</div></div>
+          <div class="kpi"><div class="label">Decode Speed</div><div class="val">${fmtNum(s.avg_decode_tok_s, 1)} <span style="font-size:12px">tok/s</span></div><div class="sub">P50 ${fmtNum(s.p50_decode_tok_s, 1)} · P95 ${fmtNum(s.p95_decode_tok_s, 1)}</div></div>
+          <div class="kpi"><div class="label">Prefill Speed</div><div class="val">${fmtNum(s.avg_prefill_tok_s, 0)} <span style="font-size:12px">tok/s</span></div><div class="sub">P50 ${fmtNum(s.p50_prefill_tok_s, 0)} (uncached)</div></div>
+          <div class="kpi"><div class="label">TTFT / TPOT</div><div class="val">${fmtMs(s.p50_ttft_ms)}</div><div class="sub">P95 ${fmtMs(s.p95_ttft_ms)} · TPOT ${s.avg_tpot_ms != null ? fmtNum(s.avg_tpot_ms, 1) + " ms" : "—"}</div></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Throughput &amp; Latency Trends</h2>
+          <span class="muted">Bucket size: ${u.bucket_s >= 3600 ? (u.bucket_s / 3600) + "h" : (u.bucket_s / 60) + "m"}</span>
+        </div>
+        <div class="grid-2">
+          <div><div class="muted" style="margin-bottom:4px">Token Volume (Prompt / Cached / Output)</div><div id="chart-usage-tokens" class="chart-wrap"></div></div>
+          <div><div class="muted" style="margin-bottom:4px">Decode Throughput (tok/s)</div><div id="chart-usage-decode" class="chart-wrap"></div></div>
+          <div><div class="muted" style="margin-bottom:4px">Time To First Token — TTFT (ms)</div><div id="chart-usage-ttft" class="chart-wrap"></div></div>
+          <div><div class="muted" style="margin-bottom:4px">Effective Prefill Throughput (tok/s)</div><div id="chart-usage-prefill" class="chart-wrap"></div></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Usage &amp; Speed by API Token / User (${tenants.length})</h2>
+          <span class="muted">Click any user row to expand per-model breakdown</span>
+        </div>
+        <table>
+          <thead><tr><th>User / API Token</th><th>Requests</th><th>Prompt / Cached</th><th>Output</th><th>Total</th><th>Decode (Avg/P50)</th><th>Prefill</th><th>TTFT (P50/P95)</th><th>TPOT</th><th>Last Active</th></tr></thead>
+          <tbody>${tenantRows || '<tr><td colspan="10" class="muted">No API gateway traffic recorded in this window yet.</td></tr>'}</tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Observed Performance by Model (${models.length})</h2>
+          <span class="muted">Production speed comparison across serving models</span>
+        </div>
+        <table>
+          <thead><tr><th>Model / Recipe</th><th>Requests</th><th>Tokens</th><th>Cache Hit</th><th>Decode (Avg / P50 / P95)</th><th>Prefill</th><th>TTFT (P50 / P95)</th><th>TPOT</th></tr></thead>
+          <tbody>${modelRows || '<tr><td colspan="8" class="muted">No model traffic recorded in this window yet.</td></tr>'}</tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Recent Gateway Requests (${recent.length})</h2>
+          <span class="muted">Per-request token accounting, TTFT, prefill/decode speed &amp; TPOT</span>
+        </div>
+        <table>
+          <thead><tr><th>Time</th><th>User</th><th>Model / API</th><th>Status</th><th>Prompt (Cache)</th><th>Output</th><th>TTFT</th><th>Prefill</th><th>Decode</th><th>TPOT</th><th>Total</th></tr></thead>
+          <tbody>${reqRows || '<tr><td colspan="11" class="muted">No requests recorded yet.</td></tr>'}</tbody>
+        </table>
+      </div>`;
+
+    bindUsageActions();
+    drawUsageCharts(u.timeseries || []);
+  }
+
+  function drawUsageCharts(tsRows) {
+    if (typeof uPlot === "undefined") return;
+    const renderOne = (sel, seriesDefs, unit) => {
+      const el = $(sel);
+      if (!el) return;
+      if (!tsRows || tsRows.length < 2) {
+        el.innerHTML = `<div class="muted" style="padding:32px 8px">Need ≥2 time buckets with traffic to plot trend…</div>`;
+        return;
+      }
+      const xs = tsRows.map((r) => Number(r.ts));
+      const ys = seriesDefs.map((d) => tsRows.map((r) => (r[d.key] == null ? null : Number(r[d.key]))));
+      if (ys.every((arr) => arr.every((v) => v == null))) {
+        el.innerHTML = `<div class="muted" style="padding:32px 8px">No measured samples yet…</div>`;
+        return;
+      }
+      el.innerHTML = "";
+      new uPlot({
+        width: Math.max(280, el.clientWidth - 4),
+        height: 185,
+        scales: { x: { time: true } },
+        axes: [
+          { stroke: "#8b99b2", grid: { stroke: "#1c2434" } },
+          { stroke: "#8b99b2", grid: { stroke: "#1c2434" }, values: (_, vals) => vals.map((v) => `${v}${unit}`) },
+        ],
+        series: [{ label: "time" }].concat(seriesDefs.map((d) => ({ label: d.label, stroke: d.color, width: 2 }))),
+      }, [xs, ...ys], el);
+    };
+
+    renderOne("#chart-usage-tokens", [
+      { key: "prompt_tokens", label: "Prompt", color: "#4c9aff" },
+      { key: "cached_tokens", label: "Cached", color: "#2ecc71" },
+      { key: "generated_tokens", label: "Output", color: "#f1c40f" },
+    ], "");
+    renderOne("#chart-usage-decode", [
+      { key: "avg_decode_tok_s", label: "Decode", color: "#2ecc71" },
+    ], " t/s");
+    renderOne("#chart-usage-ttft", [
+      { key: "avg_ttft_ms", label: "TTFT", color: "#ff5c6c" },
+    ], " ms");
+    renderOne("#chart-usage-prefill", [
+      { key: "avg_prefill_tok_s", label: "Prefill", color: "#4c9aff" },
+    ], " t/s");
+  }
+
+  function bindUsageActions() {
+    document.querySelectorAll("[data-copy-url]").forEach((btn) => {
+      btn.onclick = async () => {
+        const ok = await copyText(btn.dataset.copyUrl);
+        toast(ok ? `Copied ${btn.dataset.copyUrl}` : "Copy failed");
+      };
+    });
+    const manageBtn = $("#btn-usage-manage-tokens");
+    if (manageBtn) manageBtn.onclick = () => switchView("evolution");
+    document.querySelectorAll("[data-usage-hours]").forEach((btn) => {
+      btn.onclick = async () => {
+        state.usageHours = Number(btn.dataset.usageHours);
+        await loadUsage();
+        renderUsage();
+      };
+    });
+    const selT = $("#sel-usage-tenant");
+    if (selT) {
+      selT.onchange = async () => {
+        state.usageTenant = selT.value;
+        await loadUsage();
+        renderUsage();
+      };
+    }
+    const selR = $("#sel-usage-recipe");
+    if (selR) {
+      selR.onchange = async () => {
+        state.usageRecipe = selR.value;
+        await loadUsage();
+        renderUsage();
+      };
+    }
+    document.querySelectorAll("[data-usage-expand]").forEach((tr) => {
+      tr.onclick = () => {
+        const tid = tr.dataset.usageExpand;
+        state.expandedUsageTenant = state.expandedUsageTenant === tid ? null : tid;
+        renderUsage();
+      };
+    });
+  }
+
   function renderJobs() {
     const jobRows = (state.jobs || []).map((j) => `
       <tr>
@@ -546,6 +854,7 @@
         <td><span class="pill ${t.learning_mode === "isolated" ? "accent" : t.learning_mode === "off" ? "" : "ok"}">${esc(t.learning_mode)}</span></td>
         <td class="mono">${esc(adapters)}</td>
         <td>
+          <button class="btn" data-tenant-usage="${esc(t.tenant_id)}">Usage</button>
           ${t.learning_mode === "isolated" ? `<button class="btn primary" data-tenant-cycle="${esc(t.tenant_id)}">Run Cycle</button>` : ""}
           <button class="btn" data-tenant-mode="${esc(t.tenant_id)}" data-next-mode="${t.learning_mode === "off" ? "isolated" : "off"}">${t.learning_mode === "off" ? "Enable" : "Opt-Out"}</button>
         </td>
@@ -967,6 +1276,14 @@
         } catch (e) { toast(e.message); }
       };
     });
+    document.querySelectorAll("[data-tenant-usage]").forEach((btn) => {
+      btn.onclick = async () => {
+        state.usageTenant = btn.dataset.tenantUsage;
+        state.expandedUsageTenant = btn.dataset.tenantUsage;
+        await loadUsage();
+        switchView("usage");
+      };
+    });
     const form = $("#form-evo-policy");
     if (form) {
       form.onsubmit = async (ev) => {
@@ -1060,10 +1377,27 @@
     } catch (_) {}
   }
 
+  async function loadUsage() {
+    try {
+      const qs = new URLSearchParams({ hours: String(state.usageHours), limit: "50" });
+      if (state.usageTenant) qs.set("tenant_id", state.usageTenant);
+      if (state.usageRecipe) qs.set("recipe_id", state.usageRecipe);
+      state.usage = await apiGet(`/api/usage?${qs.toString()}`);
+    } catch (_) {}
+  }
+
+  function switchView(viewName) {
+    document.querySelectorAll("#nav-tabs .tab").forEach((b) => b.classList.toggle("active", b.dataset.view === viewName));
+    document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${viewName}`));
+    state.view = viewName;
+    renderActiveView();
+  }
+
   function renderActiveView() {
     renderHeader();
     if (state.view === "overview") renderOverview();
     else if (state.view === "models") renderModels();
+    else if (state.view === "usage") renderUsage();
     else if (state.view === "jobs") renderJobs();
     else if (state.view === "evolution") renderEvolution();
     else if (state.view === "ops") renderOps();
@@ -1071,7 +1405,10 @@
 
   async function refreshAll() {
     try {
-      const [ov, arts, jobs, gates, evo, leases, audit] = await Promise.all([
+      const uqs = new URLSearchParams({ hours: String(state.usageHours), limit: "50" });
+      if (state.usageTenant) uqs.set("tenant_id", state.usageTenant);
+      if (state.usageRecipe) uqs.set("recipe_id", state.usageRecipe);
+      const [ov, arts, jobs, gates, evo, leases, audit, usage] = await Promise.all([
         apiGet("/api/overview"),
         apiGet("/api/artifacts"),
         apiGet("/api/jobs?limit=50"),
@@ -1079,6 +1416,7 @@
         apiGet("/api/evolution?model_family=deepseek_v41"),
         apiGet("/api/leases?limit=30"),
         apiGet("/api/audit?limit=60"),
+        apiGet(`/api/usage?${uqs.toString()}`),
       ]);
       state.overview = ov;
       state.artifacts = arts.artifacts || [];
@@ -1087,6 +1425,7 @@
       state.evolution = evo;
       state.leases = leases;
       state.audit = audit.audit || [];
+      state.usage = usage;
       if (state.selectedJobId) await loadJobLog();
       renderActiveView();
     } catch (_) {}
@@ -1102,14 +1441,7 @@
   }
 
   document.querySelectorAll("#nav-tabs .tab").forEach((btn) => {
-    btn.onclick = () => {
-      document.querySelectorAll("#nav-tabs .tab").forEach((b) => b.classList.remove("active"));
-      document.querySelectorAll(".view").forEach((v) => v.classList.remove("active"));
-      btn.classList.add("active");
-      state.view = btn.dataset.view;
-      $(`#view-${state.view}`).classList.add("active");
-      renderActiveView();
-    };
+    btn.onclick = () => switchView(btn.dataset.view);
   });
 
   refreshAll();

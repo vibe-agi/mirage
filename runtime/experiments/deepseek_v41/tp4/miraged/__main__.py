@@ -12,6 +12,7 @@ import threading
 from .cli import run_cli
 from .config import load_cluster
 from .daemon import MirageDaemon
+from .gateway import make_gateway_server
 from .http_api import make_server
 from .runtime import FakeCluster
 
@@ -22,6 +23,8 @@ def _cmd_serve(argv: list[str]) -> int:
     ap.add_argument("--db", default="/data/mirage/miraged/miraged.db", help="Unified SQLite WAL path")
     ap.add_argument("--log-dir", default="", help="Job log directory (default: <db_dir>/logs)")
     ap.add_argument("--listen", default="127.0.0.1:18980", help="host:port to bind")
+    ap.add_argument("--gateway-listen", default="", help="Optional multi-tenant LLM API gateway host:port (e.g. 100.64.0.10:18970)")
+    ap.add_argument("--upstream-key-file", default="", help="Optional upstream master API key file for gateway forwarding")
     ap.add_argument("--interval", type=float, default=10.0, help="Probe & health interval seconds")
     ap.add_argument("--min-free-gib", type=float, default=64.0, help="Min MemAvailable GiB after stop")
     ap.add_argument("--no-collect", action="store_true", help="Serve stored DB without SSH probes")
@@ -41,9 +44,27 @@ def _cmd_serve(argv: list[str]) -> int:
         control_enabled=not args.read_only,
     )
     server = make_server(daemon, host, int(port_str))
+    gw_server = None
+    gw_thread = None
+    if args.gateway_listen:
+        gw_host, gw_port_str = args.gateway_listen.rsplit(":", 1)
+        gw_server, gw_state = make_gateway_server(
+            daemon,
+            gw_host,
+            int(gw_port_str),
+            upstream_key_file=args.upstream_key_file or None,
+        )
+        gw_thread = threading.Thread(target=gw_server.serve_forever, name="miraged-gateway", daemon=True)
+        gw_thread.start()
+        print(
+            f"miraged gateway listening on {gw_state.info()['url']} -> {gw_state.info()['upstream']}",
+            flush=True,
+        )
 
     def _stop(_sig: int, _frame: object) -> None:
         threading.Thread(target=server.shutdown, daemon=True).start()
+        if gw_server is not None:
+            threading.Thread(target=gw_server.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
@@ -51,6 +72,9 @@ def _cmd_serve(argv: list[str]) -> int:
     try:
         server.serve_forever()
     finally:
+        if gw_server is not None:
+            gw_server.shutdown()
+            gw_server.server_close()
         server.server_close()
         daemon.close()
     return 0

@@ -16,7 +16,7 @@ import time
 import uuid
 from typing import Any, Iterator
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 TIER_RETENTION_S = {
     "t0": 24 * 3600,        # raw (~10 s) kept 24 h
@@ -61,8 +61,11 @@ CREATE TABLE IF NOT EXISTS t2 (
 CREATE TABLE IF NOT EXISTS requests (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts REAL NOT NULL,
+    tenant_id TEXT NOT NULL DEFAULT 'cluster',
     recipe_id TEXT NOT NULL,
     model TEXT NOT NULL,
+    endpoint TEXT NOT NULL DEFAULT '',
+    stream INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL,
     prompt_tokens INTEGER NOT NULL DEFAULT 0,
     cached_tokens INTEGER NOT NULL DEFAULT 0,
@@ -70,10 +73,36 @@ CREATE TABLE IF NOT EXISTS requests (
     prefill_tok_s REAL,
     decode_tok_s REAL,
     ttft_s REAL,
+    tpot_ms REAL,
     total_s REAL,
-    spec_tau REAL
+    spec_tau REAL,
+    client_ip TEXT,
+    error_msg TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_requests_ts ON requests(ts DESC);
+
+CREATE TABLE IF NOT EXISTS tenant_usage_buckets (
+    ts INTEGER NOT NULL,
+    tenant_id TEXT NOT NULL,
+    recipe_id TEXT NOT NULL,
+    model TEXT NOT NULL,
+    requests INTEGER NOT NULL DEFAULT 0,
+    error_requests INTEGER NOT NULL DEFAULT 0,
+    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    cached_tokens INTEGER NOT NULL DEFAULT 0,
+    generated_tokens INTEGER NOT NULL DEFAULT 0,
+    ttft_sum_s REAL NOT NULL DEFAULT 0,
+    ttft_count INTEGER NOT NULL DEFAULT 0,
+    decode_tok_s_sum REAL NOT NULL DEFAULT 0,
+    decode_tok_s_count INTEGER NOT NULL DEFAULT 0,
+    prefill_tok_s_sum REAL NOT NULL DEFAULT 0,
+    prefill_tok_s_count INTEGER NOT NULL DEFAULT 0,
+    tpot_ms_sum REAL NOT NULL DEFAULT 0,
+    tpot_ms_count INTEGER NOT NULL DEFAULT 0,
+    total_s_sum REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (ts, tenant_id, recipe_id, model)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_tenant_usage_ts ON tenant_usage_buckets(ts DESC);
 
 CREATE TABLE IF NOT EXISTS token_counts (
     ts INTEGER NOT NULL,
@@ -336,12 +365,29 @@ class MirageStore:
             self._conn.execute("PRAGMA foreign_keys=ON")
             self._conn.execute("PRAGMA busy_timeout=5000")
             self._conn.executescript(_SCHEMA_SQL)
+            self._migrate_schema()
             self._conn.execute(
-                "INSERT OR IGNORE INTO meta(k, v) VALUES (?, ?)",
+                "INSERT INTO meta(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
                 ("schema_version", str(SCHEMA_VERSION)),
             )
             for row in self._conn.execute("SELECT id, name FROM series"):
                 self._series_cache[row["name"]] = int(row["id"])
+
+    def _migrate_schema(self) -> None:
+        """Idempotently migrate existing v2 databases to v3 (per-tenant request & speed columns)."""
+        cols = {row["name"] for row in self._conn.execute("PRAGMA table_info(requests)")}
+        additions = (
+            ("tenant_id", "TEXT NOT NULL DEFAULT 'cluster'"),
+            ("endpoint", "TEXT NOT NULL DEFAULT ''"),
+            ("stream", "INTEGER NOT NULL DEFAULT 0"),
+            ("tpot_ms", "REAL"),
+            ("client_ip", "TEXT"),
+            ("error_msg", "TEXT"),
+        )
+        for name, spec in additions:
+            if name not in cols:
+                self._conn.execute(f"ALTER TABLE requests ADD COLUMN {name} {spec}")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_requests_tenant_ts ON requests(tenant_id, ts DESC)")
 
     def close(self) -> None:
         with self._lock:
@@ -517,27 +563,289 @@ class MirageStore:
         prefill_tok_s: float | None = None,
         decode_tok_s: float | None = None,
         ttft_s: float | None = None,
+        tpot_ms: float | None = None,
         total_s: float | None = None,
         spec_tau: float | None = None,
+        tenant_id: str = "cluster",
+        endpoint: str = "",
+        stream: bool = False,
+        client_ip: str | None = None,
+        error_msg: str | None = None,
     ) -> int:
+        tid = (tenant_id or "cluster").strip() or "cluster"
+        is_err = 0 if status in ("ok", "200") else 1
+        bucket = (int(ts) // 60) * 60
         with self.tx() as conn:
             cur = conn.execute(
                 """INSERT INTO requests(
-                       ts, recipe_id, model, status, prompt_tokens, cached_tokens, generated_tokens,
-                       prefill_tok_s, decode_tok_s, ttft_s, total_s, spec_tau
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                       ts, tenant_id, recipe_id, model, endpoint, stream, status,
+                       prompt_tokens, cached_tokens, generated_tokens,
+                       prefill_tok_s, decode_tok_s, ttft_s, tpot_ms, total_s, spec_tau,
+                       client_ip, error_msg
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
-                    ts, recipe_id, model, status, int(prompt_tokens), int(cached_tokens),
-                    int(generated_tokens), prefill_tok_s, decode_tok_s, ttft_s, total_s, spec_tau,
+                    ts, tid, recipe_id, model, endpoint, 1 if stream else 0, status,
+                    int(prompt_tokens), int(cached_tokens), int(generated_tokens),
+                    prefill_tok_s, decode_tok_s, ttft_s, tpot_ms, total_s, spec_tau,
+                    client_ip, error_msg[:240] if error_msg else None,
+                ),
+            )
+            conn.execute(
+                """INSERT INTO tenant_usage_buckets(
+                       ts, tenant_id, recipe_id, model,
+                       requests, error_requests, prompt_tokens, cached_tokens, generated_tokens,
+                       ttft_sum_s, ttft_count, decode_tok_s_sum, decode_tok_s_count,
+                       prefill_tok_s_sum, prefill_tok_s_count, tpot_ms_sum, tpot_ms_count, total_s_sum
+                   ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(ts, tenant_id, recipe_id, model) DO UPDATE SET
+                       requests = requests + 1,
+                       error_requests = error_requests + excluded.error_requests,
+                       prompt_tokens = prompt_tokens + excluded.prompt_tokens,
+                       cached_tokens = cached_tokens + excluded.cached_tokens,
+                       generated_tokens = generated_tokens + excluded.generated_tokens,
+                       ttft_sum_s = ttft_sum_s + excluded.ttft_sum_s,
+                       ttft_count = ttft_count + excluded.ttft_count,
+                       decode_tok_s_sum = decode_tok_s_sum + excluded.decode_tok_s_sum,
+                       decode_tok_s_count = decode_tok_s_count + excluded.decode_tok_s_count,
+                       prefill_tok_s_sum = prefill_tok_s_sum + excluded.prefill_tok_s_sum,
+                       prefill_tok_s_count = prefill_tok_s_count + excluded.prefill_tok_s_count,
+                       tpot_ms_sum = tpot_ms_sum + excluded.tpot_ms_sum,
+                       tpot_ms_count = tpot_ms_count + excluded.tpot_ms_count,
+                       total_s_sum = total_s_sum + excluded.total_s_sum""",
+                (
+                    bucket, tid, recipe_id, model, is_err,
+                    int(prompt_tokens), int(cached_tokens), int(generated_tokens),
+                    float(ttft_s) if ttft_s is not None else 0.0, 1 if ttft_s is not None else 0,
+                    float(decode_tok_s) if decode_tok_s is not None else 0.0, 1 if decode_tok_s is not None else 0,
+                    float(prefill_tok_s) if prefill_tok_s is not None else 0.0, 1 if prefill_tok_s is not None else 0,
+                    float(tpot_ms) if tpot_ms is not None else 0.0, 1 if tpot_ms is not None else 0,
+                    float(total_s) if total_s is not None else 0.0,
                 ),
             )
             return int(cur.lastrowid)
 
-    def recent_requests(self, limit: int = 50) -> list[dict[str, Any]]:
+    def recent_requests(
+        self,
+        limit: int = 50,
+        *,
+        tenant_id: str | None = None,
+        recipe_id: str | None = None,
+        since_ts: float | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if tenant_id:
+            clauses.append("tenant_id = ?")
+            params.append(tenant_id)
+        if recipe_id:
+            clauses.append("recipe_id = ?")
+            params.append(recipe_id)
+        if since_ts is not None:
+            clauses.append("ts >= ?")
+            params.append(float(since_ts))
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        params.append(max(1, min(limit, 500)))
         return self.query_all(
-            "SELECT * FROM requests ORDER BY ts DESC, id DESC LIMIT ?",
-            (max(1, min(limit, 500)),),
+            f"SELECT * FROM requests{where} ORDER BY ts DESC, id DESC LIMIT ?",
+            tuple(params),
         )
+
+    @staticmethod
+    def _percentile(vals: list[float], pct: float) -> float | None:
+        if not vals:
+            return None
+        s = sorted(vals)
+        if len(s) == 1:
+            return s[0]
+        k = (len(s) - 1) * (pct / 100.0)
+        lo = int(k)
+        hi = min(len(s) - 1, lo + 1)
+        frac = k - lo
+        return s[lo] + (s[hi] - s[lo]) * frac
+
+    @classmethod
+    def _aggregate_request_rows(cls, rows: list[dict[str, Any]]) -> dict[str, Any]:
+        req_count = len(rows)
+        err_count = 0
+        prompt_sum = 0
+        cached_sum = 0
+        gen_sum = 0
+        total_s_vals: list[float] = []
+        ttft_ms_vals: list[float] = []
+        tpot_ms_vals: list[float] = []
+        decode_vals: list[float] = []
+        prefill_vals: list[float] = []
+        last_ts = 0.0
+
+        for r in rows:
+            ts = float(r.get("ts") or 0.0)
+            if ts > last_ts:
+                last_ts = ts
+            st = str(r.get("status") or "")
+            if st not in ("ok", "200"):
+                err_count += 1
+            prompt_sum += int(r.get("prompt_tokens") or 0)
+            cached_sum += int(r.get("cached_tokens") or 0)
+            gen_sum += int(r.get("generated_tokens") or 0)
+            if r.get("total_s") is not None:
+                total_s_vals.append(float(r["total_s"]))
+            if r.get("ttft_s") is not None:
+                ttft_ms_vals.append(float(r["ttft_s"]) * 1000.0)
+            if r.get("tpot_ms") is not None:
+                tpot_ms_vals.append(float(r["tpot_ms"]))
+            if r.get("decode_tok_s") is not None:
+                decode_vals.append(float(r["decode_tok_s"]))
+            if r.get("prefill_tok_s") is not None:
+                prefill_vals.append(float(r["prefill_tok_s"]))
+
+        def _avg(vs: list[float], nd: int = 2) -> float | None:
+            return round(sum(vs) / len(vs), nd) if vs else None
+
+        def _pct(vs: list[float], p: float, nd: int = 2) -> float | None:
+            v = cls._percentile(vs, p)
+            return round(v, nd) if v is not None else None
+
+        cache_hit_pct = round(100.0 * cached_sum / prompt_sum, 2) if prompt_sum > 0 else 0.0
+        err_rate_pct = round(100.0 * err_count / req_count, 2) if req_count > 0 else 0.0
+        return {
+            "requests": req_count,
+            "error_requests": err_count,
+            "error_rate_pct": err_rate_pct,
+            "prompt_tokens": prompt_sum,
+            "cached_tokens": cached_sum,
+            "uncached_prompt_tokens": max(0, prompt_sum - cached_sum),
+            "cache_hit_pct": cache_hit_pct,
+            "generated_tokens": gen_sum,
+            "total_tokens": prompt_sum + gen_sum,
+            "avg_decode_tok_s": _avg(decode_vals, 2),
+            "p50_decode_tok_s": _pct(decode_vals, 50, 2),
+            "p95_decode_tok_s": _pct(decode_vals, 95, 2),
+            "avg_prefill_tok_s": _avg(prefill_vals, 1),
+            "p50_prefill_tok_s": _pct(prefill_vals, 50, 1),
+            "avg_ttft_ms": _avg(ttft_ms_vals, 1),
+            "p50_ttft_ms": _pct(ttft_ms_vals, 50, 1),
+            "p95_ttft_ms": _pct(ttft_ms_vals, 95, 1),
+            "avg_tpot_ms": _avg(tpot_ms_vals, 2),
+            "p50_tpot_ms": _pct(tpot_ms_vals, 50, 2),
+            "p95_tpot_ms": _pct(tpot_ms_vals, 95, 2),
+            "avg_total_s": _avg(total_s_vals, 3),
+            "last_active_ts": last_ts if last_ts > 0 else None,
+        }
+
+    def usage_analytics(
+        self,
+        *,
+        since_ts: float,
+        tenant_id: str | None = None,
+        recipe_id: str | None = None,
+        bucket_s: int = 300,
+        recent_limit: int = 50,
+    ) -> dict[str, Any]:
+        """Compute full per-tenant, per-model, percentile latency/speed, and timeline analytics."""
+        clauses = ["ts >= ?"]
+        params: list[Any] = [float(since_ts)]
+        if tenant_id:
+            clauses.append("tenant_id = ?")
+            params.append(tenant_id)
+        if recipe_id:
+            clauses.append("recipe_id = ?")
+            params.append(recipe_id)
+        where = " WHERE " + " AND ".join(clauses)
+        rows = self.query_all(
+            f"SELECT * FROM requests{where} ORDER BY ts DESC, id DESC LIMIT 50000",
+            tuple(params),
+        )
+
+        summary = self._aggregate_request_rows(rows)
+
+        by_tenant_map: dict[str, list[dict[str, Any]]] = {}
+        by_model_map: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        by_tm_map: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+        for r in rows:
+            tid = str(r.get("tenant_id") or "cluster")
+            rid = str(r.get("recipe_id") or "unknown")
+            mdl = str(r.get("model") or "unknown")
+            by_tenant_map.setdefault(tid, []).append(r)
+            by_model_map.setdefault((rid, mdl), []).append(r)
+            by_tm_map.setdefault((tid, rid, mdl), []).append(r)
+
+        by_tenant = [
+            {"tenant_id": tid, **self._aggregate_request_rows(grp)}
+            for tid, grp in by_tenant_map.items()
+        ]
+        by_tenant.sort(key=lambda x: (x["total_tokens"], x["requests"]), reverse=True)
+
+        by_model = [
+            {"recipe_id": rid, "model": mdl, **self._aggregate_request_rows(grp)}
+            for (rid, mdl), grp in by_model_map.items()
+        ]
+        by_model.sort(key=lambda x: (x["total_tokens"], x["requests"]), reverse=True)
+
+        by_tenant_model = [
+            {"tenant_id": tid, "recipe_id": rid, "model": mdl, **self._aggregate_request_rows(grp)}
+            for (tid, rid, mdl), grp in by_tm_map.items()
+        ]
+        by_tenant_model.sort(key=lambda x: (x["tenant_id"], -x["total_tokens"], -x["requests"]))
+
+        # Bucketed timeseries from tenant_usage_buckets for fast uPlot charts
+        bs = max(60, int(bucket_s))
+        b_clauses = ["ts >= ?"]
+        b_params: list[Any] = [int(since_ts)]
+        if tenant_id:
+            b_clauses.append("tenant_id = ?")
+            b_params.append(tenant_id)
+        if recipe_id:
+            b_clauses.append("recipe_id = ?")
+            b_params.append(recipe_id)
+        b_where = " WHERE " + " AND ".join(b_clauses)
+        b_rows = self.query_all(
+            f"""SELECT (CAST(ts / ? AS INTEGER) * ?) AS bts,
+                       SUM(requests) AS requests,
+                       SUM(error_requests) AS error_requests,
+                       SUM(prompt_tokens) AS prompt_tokens,
+                       SUM(cached_tokens) AS cached_tokens,
+                       SUM(generated_tokens) AS generated_tokens,
+                       SUM(ttft_sum_s) AS ttft_sum_s,
+                       SUM(ttft_count) AS ttft_count,
+                       SUM(decode_tok_s_sum) AS decode_tok_s_sum,
+                       SUM(decode_tok_s_count) AS decode_tok_s_count,
+                       SUM(prefill_tok_s_sum) AS prefill_tok_s_sum,
+                       SUM(prefill_tok_s_count) AS prefill_tok_s_count,
+                       SUM(tpot_ms_sum) AS tpot_ms_sum,
+                       SUM(tpot_ms_count) AS tpot_ms_count
+                FROM tenant_usage_buckets{b_where}
+                GROUP BY bts ORDER BY bts ASC""",
+            tuple([bs, bs] + b_params),
+        )
+        timeseries: list[dict[str, Any]] = []
+        for b in b_rows:
+            ttft_c = int(b["ttft_count"] or 0)
+            dec_c = int(b["decode_tok_s_count"] or 0)
+            pre_c = int(b["prefill_tok_s_count"] or 0)
+            tpot_c = int(b["tpot_ms_count"] or 0)
+            timeseries.append({
+                "ts": int(b["bts"]),
+                "requests": int(b["requests"] or 0),
+                "error_requests": int(b["error_requests"] or 0),
+                "prompt_tokens": int(b["prompt_tokens"] or 0),
+                "cached_tokens": int(b["cached_tokens"] or 0),
+                "generated_tokens": int(b["generated_tokens"] or 0),
+                "avg_ttft_ms": round((float(b["ttft_sum_s"]) / ttft_c) * 1000.0, 1) if ttft_c > 0 else None,
+                "avg_decode_tok_s": round(float(b["decode_tok_s_sum"]) / dec_c, 2) if dec_c > 0 else None,
+                "avg_prefill_tok_s": round(float(b["prefill_tok_s_sum"]) / pre_c, 1) if pre_c > 0 else None,
+                "avg_tpot_ms": round(float(b["tpot_ms_sum"]) / tpot_c, 2) if tpot_c > 0 else None,
+            })
+
+        return {
+            "since_ts": since_ts,
+            "bucket_s": bs,
+            "summary": summary,
+            "by_tenant": by_tenant,
+            "by_model": by_model,
+            "by_tenant_model": by_tenant_model,
+            "timeseries": timeseries,
+            "recent_requests": rows[: max(1, min(recent_limit, 200))],
+        }
 
     def add_token_counts(self, ts: float, recipe_id: str, per_model: dict[str, dict[str, float]]) -> None:
         bucket = (int(ts) // 60) * 60
