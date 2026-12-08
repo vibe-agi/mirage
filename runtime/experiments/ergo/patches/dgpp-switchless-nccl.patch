@@ -1910,6 +1910,19 @@ index 6188e39..715f68a 100644
    bool graph_record_end(std::string* error);
    bool graph_replay_arm(std::string* error, int variant = 0);
    // %globaltimer - CLOCK_MONOTONIC, calibrated at start() (bus_kernel.hpp).
+diff --git a/src/serve/api_name.hpp b/src/serve/api_name.hpp
+index ed4426f..b959394 100644
+--- a/src/serve/api_name.hpp
++++ b/src/serve/api_name.hpp
+@@ -8,7 +8,7 @@ namespace dgpp::serve {
+ inline bool api_name_ok(const minijson::Value* value) {
+   if (!value || !value->is_string()) return false;
+   const auto name = value->as_string();
+-  return !name.empty() && name.size() <= 64 &&
++  return !name.empty() && name.size() <= 128 &&
+          std::all_of(name.begin(), name.end(), [](unsigned char c) {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                   c == '_' || c == '-';
 diff --git a/src/serve/cluster_config.cpp b/src/serve/cluster_config.cpp
 index 3353af1..add5b9c 100644
 --- a/src/serve/cluster_config.cpp
@@ -1947,3 +1960,47 @@ index 75cce78..39b3415 100644
          (s.embed_sharding != "replicated" && s.embed_sharding != "vocab") ||
          (s.mtp_head != "checkpoint" && s.mtp_head != "fp8") ||
          (s.prefill_attention != "bf16" && s.prefill_attention != "fp8") ||
+diff --git a/src/serve/generation_service.cpp b/src/serve/generation_service.cpp
+index 203d1a3..57e7509 100644
+--- a/src/serve/generation_service.cpp
++++ b/src/serve/generation_service.cpp
+@@ -1186,7 +1186,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
+       const auto* custom = tool.find("custom");
+       if (!custom || !custom->is_object()) return refuse("custom must be an object", where);
+       const auto* name = custom->find("name");
+-      if (!api_name_ok(name)) return refuse("custom.name must contain 1-64 letters, digits, underscores or dashes", where + ".name");
++      if (!api_name_ok(name)) return refuse("custom.name must contain 1-128 letters, digits, underscores or dashes", where + ".name");
+       std::string description;
+       if (const auto* d = custom->find("description")) {
+         if (!d->is_string()) return refuse("description must be a string", where + ".description");
+@@ -1239,7 +1239,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
+   std::vector<std::string> tool_names;
+   if (tools != nullptr) {
+     if (!tools->is_array()) return refuse("tools must be an array", "tools");
+-    if (tools->items().size() > 128) return refuse("at most 128 tools are supported", "tools");
++    if (tools->items().size() > 512) return refuse("at most 512 tools are supported", "tools");
+     for (size_t i = 0; i < tools->items().size(); ++i) {
+       const Value& t = tools->items()[i];
+       const std::string where = "tools[" + std::to_string(i) + "]";
+@@ -1256,7 +1256,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
+       const Value* name = def.find("name");
+       if (!api_name_ok(name))
+         return refuse(where + ".function.name is required and must be a "
+-                      "1-64 character string of letters, digits, underscores or dashes",
++                      "1-128 character string of letters, digits, underscores or dashes",
+                       where + ".function.name");
+       const Value* params = def.find("parameters");
+       if (std::find(tool_names.begin(), tool_names.end(), name->as_string()) != tool_names.end())
+diff --git a/src/serve/responses.cpp b/src/serve/responses.cpp
+index 3b3aac1..f829576 100644
+--- a/src/serve/responses.cpp
++++ b/src/serve/responses.cpp
+@@ -82,7 +82,7 @@ void add_tools(const Value& list, std::string_view space, std::string_view ns_de
+     auto [it, inserted] = result.tools.emplace(wire, ResponseToolName{name, std::string(space)});
+     if (!inserted && (it->second.space != space || it->second.name != name))
+       throw std::invalid_argument("tool alias collision");
+-    if (result.tools.size() > 128) throw std::invalid_argument("at most 128 tools are supported");
++    if (result.tools.size() > 512) throw std::invalid_argument("at most 512 tools are supported");
+     Members definition{{"name", Value::make_owned_string(wire)}};
+     if (!space.empty()) {
+       std::string description = std::string(space) + "." + name;
