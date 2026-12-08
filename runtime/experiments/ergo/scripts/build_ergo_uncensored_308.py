@@ -19,15 +19,18 @@ Properties:
 from __future__ import annotations
 
 import argparse
+import email.utils
 import hashlib
 import json
 import os
+import random
 import shutil
 import struct
 import sys
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
 
@@ -68,7 +71,46 @@ def read_local_safetensors_header(path: Path) -> Tuple[int, Dict[str, dict]]:
     return 8 + hdr_len, header
 
 
-def http_range_get(url: str, start: int, end_inclusive: int, *, retries: int = 6, timeout: int = 60) -> bytes:
+def _parse_retry_after(headers) -> Optional[float]:
+    if headers is None:
+        return None
+    raw = headers.get("Retry-After")
+    if not raw:
+        return None
+    raw = str(raw).strip()
+    try:
+        return max(5.0, min(float(raw), 300.0))
+    except ValueError:
+        pass
+    try:
+        dt = email.utils.parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        delta = (dt - datetime.now(timezone.utc)).total_seconds()
+        return max(5.0, min(delta, 300.0))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _retry_delay(exc: Exception, attempt: int) -> float:
+    if isinstance(exc, urllib.error.HTTPError) and exc.code == 429:
+        ra = _parse_retry_after(getattr(exc, "headers", None))
+        base = min(15.0 * (2 ** min(attempt, 4)), 180.0)
+        return max(ra or 0.0, base) + random.uniform(0.5, 3.0)
+    if isinstance(exc, urllib.error.HTTPError) and exc.code in (500, 502, 503, 504):
+        return min(3.0 * (2 ** min(attempt, 5)), 60.0) + random.uniform(0.2, 2.0)
+    return min(2.0 * (2 ** min(attempt, 5)), 45.0) + random.uniform(0.1, 1.5)
+
+
+def _http_range_get_with_url(
+    url: str,
+    start: int,
+    end_inclusive: int,
+    *,
+    fallback_url: Optional[str] = None,
+    retries: int = 15,
+    timeout: int = 90,
+) -> Tuple[bytes, str]:
     expected = end_inclusive - start + 1
     headers = {
         "User-Agent": USER_AGENT,
@@ -78,14 +120,16 @@ def http_range_get(url: str, start: int, end_inclusive: int, *, retries: int = 6
     if hf_token:
         headers["Authorization"] = f"Bearer {hf_token}"
 
+    cur_url = url
     last_err: Optional[Exception] = None
     for attempt in range(retries):
         try:
-            req = urllib.request.Request(url, headers=headers)
+            req = urllib.request.Request(cur_url, headers=headers)
             with urllib.request.urlopen(req, timeout=timeout) as resp:
+                final_url = resp.geturl()
                 status = getattr(resp, "status", 200)
                 if status not in (200, 206):
-                    raise RuntimeError(f"HTTP {status} for {url}")
+                    raise RuntimeError(f"HTTP {status} for {cur_url}")
                 chunks: List[bytes] = []
                 got = 0
                 while True:
@@ -101,16 +145,34 @@ def http_range_get(url: str, start: int, end_inclusive: int, *, retries: int = 6
                     raw = raw[start : end_inclusive + 1]
                 if len(raw) != expected:
                     raise RuntimeError(f"short range read: expected {expected} bytes, got {len(raw)}")
-                return raw
+                return raw, final_url
         except Exception as exc:  # noqa: BLE001
             last_err = exc
+            if fallback_url and cur_url != fallback_url and (
+                (isinstance(exc, urllib.error.HTTPError) and exc.code in (401, 403, 410)) or attempt >= 2
+            ):
+                cur_url = fallback_url
             if attempt + 1 < retries:
-                time.sleep(min(2.0 * (2**attempt), 30.0))
+                delay = _retry_delay(exc, attempt)
+                if (isinstance(exc, urllib.error.HTTPError) and exc.code == 429) or attempt >= 2:
+                    print(
+                        f"[retry] range GET {cur_url.rsplit('/', 1)[-1]} [{start}-{end_inclusive}]: {exc} "
+                        f"-> sleeping {delay:.1f}s (attempt {attempt + 1}/{retries})",
+                        flush=True,
+                    )
+                time.sleep(delay)
     raise RuntimeError(f"failed HTTP range GET {url} [{start}-{end_inclusive}]: {last_err}")
 
 
-def fetch_remote_safetensors_header(url: str, *, retries: int = 6, timeout: int = 60) -> Tuple[int, Dict[str, dict]]:
-    probe = http_range_get(url, 0, 65535, retries=retries, timeout=timeout)
+def http_range_get(url: str, start: int, end_inclusive: int, *, retries: int = 15, timeout: int = 90) -> bytes:
+    raw, _ = _http_range_get_with_url(url, start, end_inclusive, retries=retries, timeout=timeout)
+    return raw
+
+
+def fetch_remote_safetensors_header_with_url(
+    url: str, *, retries: int = 15, timeout: int = 90
+) -> Tuple[str, int, Dict[str, dict]]:
+    probe, final_url = _http_range_get_with_url(url, 0, 65535, retries=retries, timeout=timeout)
     (hdr_len,) = struct.unpack("<Q", probe[:8])
     if hdr_len == 0 or hdr_len > 128 * 1024 * 1024:
         raise ValueError(f"{url}: implausible header length {hdr_len}")
@@ -118,9 +180,16 @@ def fetch_remote_safetensors_header(url: str, *, retries: int = 6, timeout: int 
     if len(probe) >= data_start:
         hdr_raw = probe[8:data_start]
     else:
-        rest = http_range_get(url, len(probe), data_start - 1, retries=retries, timeout=timeout)
+        rest, final_url = _http_range_get_with_url(
+            final_url, len(probe), data_start - 1, fallback_url=url, retries=retries, timeout=timeout
+        )
         hdr_raw = probe[8:] + rest
-    return data_start, json.loads(hdr_raw.decode("utf-8"))
+    return final_url, data_start, json.loads(hdr_raw.decode("utf-8"))
+
+
+def fetch_remote_safetensors_header(url: str, *, retries: int = 15, timeout: int = 90) -> Tuple[int, Dict[str, dict]]:
+    _, data_start, hdr = fetch_remote_safetensors_header_with_url(url, retries=retries, timeout=timeout)
+    return data_start, hdr
 
 
 def sha256_file(path: Path) -> str:
@@ -208,7 +277,7 @@ def load_donor_dense_payloads(
 
     endpoint = hf_endpoint.rstrip("/")
     url = f"{endpoint}/{donor_repo}/resolve/main/{shard_name}"
-    data_start, donor_hdr = fetch_remote_safetensors_header(url)
+    direct_url, data_start, donor_hdr = fetch_remote_safetensors_header_with_url(url)
     validate_donor_dense_entries(layer, donor_hdr, expected_bits=expected_bits)
 
     # Merge contiguous/adjacent byte ranges to minimize HTTP round-trips.
@@ -228,7 +297,9 @@ def load_donor_dense_payloads(
     for grp in groups:
         g_start = grp[0][0]
         g_end = grp[-1][1]
-        raw_group = http_range_get(url, data_start + g_start, data_start + g_end - 1)
+        raw_group, direct_url = _http_range_get_with_url(
+            direct_url, data_start + g_start, data_start + g_end - 1, fallback_url=url
+        )
         for b0, b1, key in grp:
             rel0 = b0 - g_start
             rel1 = b1 - g_start
@@ -240,6 +311,7 @@ def load_donor_dense_payloads(
         cache_file.parent.mkdir(parents=True, exist_ok=True)
         write_small_safetensors(cache_file, metas, blobs)
 
+    time.sleep(1.0)
     return metas, blobs
 
 
