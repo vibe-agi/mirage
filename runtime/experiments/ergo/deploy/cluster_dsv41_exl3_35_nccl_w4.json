@@ -10,7 +10,7 @@
   "http": {
     "bind_host": "100.64.0.9",
     "port": 18971,
-    "stream_flush": "pass",
+    "stream_flush": "wake",
     "sse_ping_interval": 15
   },
   "ports": {
@@ -31,6 +31,7 @@
     "max_connections": 64,
     "decode_graph": true,
     "collective_transport": "nccl",
+    "rendezvous_timeout_ms": 300000,
     "mtp": true,
     "mtp_depth": 5,
     "mtp_schedule": true,
@@ -47,6 +48,6 @@
     "l2_prefetch_window_mib": 18
   },
   "paths": {
-    "resident_cache": ""
+    "resident_cache": "off"
   }
 }

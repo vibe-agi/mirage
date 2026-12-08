@@ -5,8 +5,8 @@
       "kind": "engine_release",
       "name": "dgpp-serve 0.3.4 + Mirage Switchless-Ring NCCL",
       "source_uri": "local:///opt/mirage-dgpp/bin/dgpp-serve",
-      "revision": "8bb8791+mirage-nccl-ring",
-      "sha256": "c6d7b26c7f9c6e5d2595b1a6a4584bac81c17ae45743043f7872b3f92d65332b",
+      "revision": "8bb8791+mirage-nccl-ring-v2-sharedfirst",
+      "sha256": "638dc135581f995b24bc97f6cf5869168a8e6b62ce85b6fee9e79cd78e550c86",
       "size_bytes": 134777032
     },
     {
@@ -58,20 +58,30 @@
       "status": "staging",
       "deploy": {
         "kind": "containers",
-        "hosts": ["spark-2a59", "spark-33bb", "spark-bc70", "spark-c4e4"],
-        "containers": ["ergo-unc-dgpp-r0", "ergo-unc-dgpp-r1", "ergo-unc-dgpp-r2", "ergo-unc-dgpp-r3"],
+        "hosts": [
+          "spark-2a59",
+          "spark-33bb",
+          "spark-bc70",
+          "spark-c4e4"
+        ],
+        "containers": [
+          "ergo-unc-dgpp-r0",
+          "ergo-unc-dgpp-r1",
+          "ergo-unc-dgpp-r2",
+          "ergo-unc-dgpp-r3"
+        ],
         "health_mode": "prometheus",
         "health_path": "/health",
         "metrics_path": "/metrics/prometheus",
-        "start_timeout_s": 600,
+        "start_timeout_s": 900,
         "stop_timeout_s": 30
       },
       "runtime_profile": {
         "world_size": 4,
         "slots": 4,
-        "max_context": 458752,
+        "max_context": 262144,
         "weights_per_rank_gib": 102.55,
-        "kv_gib_override": 7.5,
+        "kv_gib_override": 6.5,
         "drafter_gib": 0.54,
         "adapter_bank_gib": 0.0,
         "workspace_gib": 3.2,
@@ -82,7 +92,7 @@
         "transport": "nccl_switchless_ring",
         "quant": "exl3-3.08bpw-uncensored-6bit-splice",
         "drafter": "HawkBearPig/Ergo-dspark-EXL3-4bit",
-        "kv_dtype": "fp8",
+        "kv_dtype": "bf16",
         "openai_only": true,
         "anthropic_compat": "translate"
       }
@@ -98,20 +108,30 @@
       "status": "staging",
       "deploy": {
         "kind": "containers",
-        "hosts": ["spark-2a59", "spark-33bb", "spark-bc70", "spark-c4e4"],
-        "containers": ["ergo-dgpp-r0", "ergo-dgpp-r1", "ergo-dgpp-r2", "ergo-dgpp-r3"],
+        "hosts": [
+          "spark-2a59",
+          "spark-33bb",
+          "spark-bc70",
+          "spark-c4e4"
+        ],
+        "containers": [
+          "ergo-dgpp-r0",
+          "ergo-dgpp-r1",
+          "ergo-dgpp-r2",
+          "ergo-dgpp-r3"
+        ],
         "health_mode": "prometheus",
         "health_path": "/health",
         "metrics_path": "/metrics/prometheus",
-        "start_timeout_s": 600,
+        "start_timeout_s": 900,
         "stop_timeout_s": 30
       },
       "runtime_profile": {
         "world_size": 4,
         "slots": 4,
-        "max_context": 491520,
+        "max_context": 262144,
         "weights_per_rank_gib": 102.2,
-        "kv_gib_override": 8.0,
+        "kv_gib_override": 6.5,
         "drafter_gib": 0.54,
         "adapter_bank_gib": 0.0,
         "workspace_gib": 3.2,
@@ -122,7 +142,7 @@
         "transport": "nccl_switchless_ring",
         "quant": "exl3-3.08bpw",
         "drafter": "HawkBearPig/Ergo-dspark-EXL3-4bit",
-        "kv_dtype": "fp8",
+        "kv_dtype": "bf16",
         "openai_only": true,
         "anthropic_compat": "translate"
       }
@@ -138,12 +158,22 @@
       "status": "staging",
       "deploy": {
         "kind": "containers",
-        "hosts": ["spark-2a59", "spark-33bb", "spark-bc70", "spark-c4e4"],
-        "containers": ["dsv41-exl3-r0", "dsv41-exl3-r1", "dsv41-exl3-r2", "dsv41-exl3-r3"],
+        "hosts": [
+          "spark-2a59",
+          "spark-33bb",
+          "spark-bc70",
+          "spark-c4e4"
+        ],
+        "containers": [
+          "dsv41-exl3-r0",
+          "dsv41-exl3-r1",
+          "dsv41-exl3-r2",
+          "dsv41-exl3-r3"
+        ],
         "health_mode": "prometheus",
         "health_path": "/health",
         "metrics_path": "/metrics/prometheus",
-        "start_timeout_s": 600,
+        "start_timeout_s": 900,
         "stop_timeout_s": 30
       },
       "runtime_profile": {

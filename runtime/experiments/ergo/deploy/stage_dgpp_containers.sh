@@ -95,12 +95,16 @@ docker create \
   --ulimit stack=67108864:67108864 \
   --device /dev/infiniband:/dev/infiniband \
   --cap-add IPC_LOCK \
+  --tmpfs /var/tmp/dgpp:rw,size=64m \
+  -w /var/tmp/dgpp \
   -v '${STAGE_DIR}:${STAGE_DIR}:ro' \
   -v '/home/null/tp4-ring/bin/lib:/opt/tp4-nccl/lib:ro' \
   -v '/usr/local/cuda/targets/sbsa-linux/lib:/opt/cuda-lib:ro' \
   -v '${MODEL_ROOT}:${MODEL_ROOT}:ro' \
   -e 'LD_PRELOAD=/opt/tp4-nccl/lib/libnccl.so.2' \
-  -e 'LD_LIBRARY_PATH=/opt/tp4-nccl/lib:/opt/cuda-lib:/usr/local/cuda/targets/sbsa-linux/lib:/usr/lib/aarch64-linux-gnu' \
+  -e 'LD_LIBRARY_PATH=/opt/tp4-nccl/lib:/opt/cuda-lib:/usr/local/cuda/targets/sbsa-linux/lib:/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/lib/aarch64-linux-gnu' \
+  -e 'CUDA_DEVICE_MAX_CONNECTIONS=32' \
+  -e 'DGPP_RESIDENT_CACHE=off' \
   -e 'DGPP_TRANSPORT=nccl' \
   -e 'DGPP_LOG_LEVEL=info' \
   -e 'NCCL_SOCKET_IFNAME=wlP9s9' \
@@ -110,6 +114,7 @@ docker create \
   -e 'NCCL_SWITCHLESS_RING_ONLY=1' \
   -e 'NCCL_ALGO=Ring' \
   -e 'NCCL_PROTO=^LL128' \
+  -e 'NCCL_BUFFSIZE=1048576' \
   -e 'NCCL_MIN_NCHANNELS=2' \
   -e 'NCCL_MAX_NCHANNELS=2' \
   -e 'NCCL_NET_PLUGIN=none' \

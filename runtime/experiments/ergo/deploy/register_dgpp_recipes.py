@@ -47,14 +47,16 @@ def main() -> int:
             print(f"[dry-run] POST /api/artifacts {payload['artifact_id']}")
         else:
             res = post_json(args.miraged_url, "/api/artifacts", payload)
-            print(f"artifact {payload['artifact_id']}: {res.get('acceptance_status', 'ok')}")
+            art_obj = res.get("artifact") if isinstance(res.get("artifact"), dict) else res
+            print(f"artifact {payload['artifact_id']}: {art_obj.get('acceptance_status', 'ok')}")
 
     for rcp in cat["recipes"]:
         if args.dry_run:
             print(f"[dry-run] POST /api/recipes {rcp['recipe_id']}")
         else:
             res = post_json(args.miraged_url, "/api/recipes", rcp)
-            adm = (res.get("admission") or {})
+            rcp_obj = res.get("recipe") if isinstance(res.get("recipe"), dict) else res
+            adm = (rcp_obj.get("admission") or {})
             print(f"recipe {rcp['recipe_id']}: admitted={adm.get('admitted')} ({adm.get('reason')})")
     return 0
 

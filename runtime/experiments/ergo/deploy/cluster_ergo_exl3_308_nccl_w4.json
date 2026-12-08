@@ -10,7 +10,7 @@
   "http": {
     "bind_host": "100.64.0.9",
     "port": 18971,
-    "stream_flush": "pass",
+    "stream_flush": "wake",
     "sse_ping_interval": 15
   },
   "ports": {
@@ -21,13 +21,14 @@
   },
   "engine": {
     "max_concurrency": 4,
-    "kv_capacity": 491520,
-    "kv_dtype": "fp8",
+    "kv_capacity": 262144,
+    "kv_dtype": "bf16",
     "default_max_tokens": 32768,
     "queue_limit": 8,
     "max_connections": 64,
     "decode_graph": true,
     "collective_transport": "nccl",
+    "rendezvous_timeout_ms": 300000,
     "mtp": false,
     "dflash_model": "/data/models/ergo-dspark-exl3-4bit",
     "mtp_schedule": true,
@@ -44,6 +45,6 @@
     "stats_interval_s": 10
   },
   "paths": {
-    "resident_cache": ""
+    "resident_cache": "off"
   }
 }
