@@ -74,7 +74,8 @@ def parse_prometheus_metrics(text: str) -> Dict[str, float]:
         if not m:
             continue
         name, labels, val_s = m.groups()
-        if labels:
+        # Skip multi-series histograms/per-position/per-slot metrics, keep model_name-only scalars.
+        if labels and ("," in labels or 'model_name="' not in labels):
             continue
         try:
             out[name] = float(val_s)
@@ -594,7 +595,7 @@ def run_live_suite(
             f"{base}/v1/chat/completions",
             {
                 "model": served_model,
-                "max_tokens": 256,
+                "max_tokens": 1024,
                 "temperature": 0.0,
                 "stream": True,
                 "messages": [{"role": "user", "content": prompt}],
@@ -608,6 +609,7 @@ def run_live_suite(
             "decode_tok_s": res["decode_tok_s"],
             "ttft_ms": res["ttft_ms"],
             "output_tokens": res["output_tokens"],
+            "thinking_preview": res["thinking_preview"],
             "preview": res["text_preview"],
         }
         if not passed:
