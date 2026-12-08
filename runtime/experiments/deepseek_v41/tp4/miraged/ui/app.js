@@ -445,15 +445,15 @@
         </div>
         <div class="card" style="border-color:rgba(76,154,255,.35)">
           <div class="card-head">
-            <h2>Client Base Model Aliases (客户端基础模型映射)</h2>
-            <span class="muted">Clients only configure <span class="mono">ergo-uncensored</span> / <span class="mono">ergo</span> / <span class="mono">glm-5.3</span> / <span class="mono">deepseek-v4.1</span> — switch backend quantization here</span>
+            <h2>Official Base Model Aliases (客户端母体模型路由)</h2>
+            <span class="muted">Clients only configure canonical base names (<span class="mono">ergo</span> / <span class="mono">glm-5.3-flash</span> / <span class="mono">deepseek-v4.1-flash</span>) — switch backend derivative &amp; quantization here</span>
           </div>
           <table>
             <thead><tr><th>Client Model Name (Alias)</th><th>Backend Quantization Recipe</th><th>Live Status</th><th>Action</th></tr></thead>
             <tbody>${aliasRows || '<tr><td colspan="4" class="muted">No aliases configured yet.</td></tr>'}</tbody>
           </table>
           <form id="form-add-alias" class="chip-row" style="margin-top:10px;gap:8px;align-items:center">
-            <input name="alias" class="search-input" style="max-width:200px" placeholder="New alias (e.g. ergo-uncensored)" required>
+            <input name="alias" class="search-input" style="max-width:200px" placeholder="New base alias (e.g. ergo)" required>
             <select name="recipe_id" class="filter-select" style="min-width:260px">${addAliasOpts}</select>
             <input name="description" class="search-input" style="max-width:240px" placeholder="Description (optional)">
             <button class="btn primary" type="submit">+ Add / Update Alias</button>

@@ -595,9 +595,9 @@ def test_model_aliases_and_official_api_pricing_savings(tmp_path: Path):
         )
         daemon.models.save_recipe(
             recipe_id="glm53-fp8",
-            label="GLM 5.3 FP8",
-            model_family="glm53",
-            served_model="glm-5.3-fp8",
+            label="GLM 5.3 Flash FP8",
+            model_family="glm53_flash",
+            served_model="red-snow-5.3-flash-fp8",
             base_artifact_id="art-glm53",
             status="active",
             deploy={"kind": "containers", "hosts": cluster["host_names"], "containers": [f"glm-srv-r{i}" for i in range(4)]},
@@ -614,11 +614,17 @@ def test_model_aliases_and_official_api_pricing_savings(tmp_path: Path):
             runtime_profile={"weights_per_rank_gib": 69.5, "max_context": 1048576, "openai_only": True, "anthropic_compat": "translate"},
         )
 
-        # 1. Verify default logical base aliases are auto-seeded
+        # 1. Verify default canonical official base aliases are auto-seeded
         aliases = {a["alias"]: a for a in daemon.list_model_aliases()}
-        assert aliases["ergo-uncensored"]["recipe_id"] == "ergo-uncensored-308"
-        assert aliases["glm-5.3"]["recipe_id"] == "glm53-fp8"
-        assert aliases["deepseek-v4.1"]["recipe_id"] == "dsv41-exl3-35"
+        assert set(aliases.keys()) == {"ergo", "glm-5.3-flash", "deepseek-v4.1-flash"}
+        assert aliases["ergo"]["recipe_id"] == "ergo-uncensored-308"
+        assert aliases["glm-5.3-flash"]["recipe_id"] == "glm53-fp8"
+        assert aliases["deepseek-v4.1-flash"]["recipe_id"] == "deepseek-v41-1017"
+
+        # Switching a canonical alias target to another backend variant (e.g., EXL3 3.5bpw) works in-place
+        daemon.set_model_alias("deepseek-v4.1-flash", "dsv41-exl3-35")
+        _, rcp_sw = daemon.resolve_model_alias("deepseek-v4.1-flash")
+        assert rcp_sw is not None and rcp_sw["recipe_id"] == "dsv41-exl3-35"
 
         # 2. Custom alias CRUD
         daemon.set_model_alias("my-coder", "ergo-uncensored-308", description="Daily coding alias")
@@ -627,7 +633,7 @@ def test_model_aliases_and_official_api_pricing_savings(tmp_path: Path):
         daemon.delete_model_alias("my-coder")
         assert daemon.resolve_model_alias("my-coder") == (None, None)
 
-        # 3. Verify gateway routes base alias "ergo-uncensored" to active served_model & injects into /v1/models
+        # 3. Verify gateway routes canonical base alias "ergo" to active served_model
         up_srv, seen, up_addr = _start_openai_only_upstream()
         daemon._active_recipe_override = "ergo-uncensored-308"
         gw_srv, gw = make_gateway_server(daemon, "127.0.0.1", 0, upstream=up_addr, upstream_key=UPSTREAM_KEY)
@@ -638,23 +644,23 @@ def test_model_aliases_and_official_api_pricing_savings(tmp_path: Path):
             code, hdrs, _ = _post(
                 gw.listen_port,
                 "/v1/messages",
-                {"model": "ergo-uncensored", "max_tokens": 32, "messages": [{"role": "user", "content": "hi"}]},
+                {"model": "ergo", "max_tokens": 32, "messages": [{"role": "user", "content": "hi"}]},
                 tok,
             )
             assert code == 200
             assert seen[-1][1]["model"] == "ergo-uncensored-exl3-3.08bpw"
-            assert hdrs.get("x-mirage-model-alias") == "ergo-uncensored->ergo-uncensored-308"
+            assert hdrs.get("x-mirage-model-alias") == "ergo->ergo-uncensored-308"
 
-            # OpenAI /v1/chat/completions with base alias "ergo-uncensored"
+            # OpenAI /v1/chat/completions with canonical base alias "ergo"
             code2, hdrs2, _ = _post(
                 gw.listen_port,
                 "/v1/chat/completions",
-                {"model": "ergo-uncensored", "max_tokens": 32, "messages": [{"role": "user", "content": "hi"}]},
+                {"model": "ergo", "max_tokens": 32, "messages": [{"role": "user", "content": "hi"}]},
                 tok,
             )
             assert code2 == 200
             assert seen[-1][1]["model"] == "ergo-uncensored-exl3-3.08bpw"
-            assert hdrs2.get("x-mirage-model-alias") == "ergo-uncensored->ergo-uncensored-308"
+            assert hdrs2.get("x-mirage-model-alias") == "ergo->ergo-uncensored-308"
         finally:
             gw_srv.shutdown()
             gw_srv.server_close()
@@ -669,9 +675,9 @@ def test_model_aliases_and_official_api_pricing_savings(tmp_path: Path):
             endpoint="/v1/messages", stream=True, status="ok",
             prompt_tokens=2_000_000, cached_tokens=1_000_000, generated_tokens=1_000_000,
         )
-        # 1M uncached + 0 cached + 1M output on GLM-5.3 ($1.40 + $4.40 = $5.80)
+        # 1M uncached + 0 cached + 1M output on GLM-5.3-Flash ($0.15 + $0.50 = $0.65)
         daemon.store.add_request(
-            ts=now, tenant_id="dev-user", recipe_id="glm53-fp8", model="glm-5.3-fp8",
+            ts=now, tenant_id="dev-user", recipe_id="glm53-fp8", model="red-snow-5.3-flash-fp8",
             endpoint="/v1/chat/completions", stream=True, status="ok",
             prompt_tokens=1_000_000, cached_tokens=0, generated_tokens=1_000_000,
         )
@@ -679,8 +685,8 @@ def test_model_aliases_and_official_api_pricing_savings(tmp_path: Path):
         by_m = {m["recipe_id"]: m for m in u["by_model"]}
         # Allow tiny extra tokens from the 2 live gateway test calls above
         assert abs(by_m["ergo-uncensored-308"]["saved_usd"] - 4.03) < 0.01
-        assert abs(by_m["glm53-fp8"]["saved_usd"] - 5.80) < 0.01
-        assert abs(u["summary"]["saved_usd"] - 9.83) < 0.01
+        assert abs(by_m["glm53-fp8"]["saved_usd"] - 0.65) < 0.01
+        assert abs(u["summary"]["saved_usd"] - 4.68) < 0.01
         # Equiv Claude Opus 5.5 on 2M uncached + 1M cached + 2M output = 2*4 + 1*0.2 + 2*20 = $48.20
         assert abs(u["summary"]["equiv_claude_opus_usd"] - 48.20) < 0.05
 

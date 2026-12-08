@@ -5,8 +5,9 @@ Provides:
   for Amazon Ergo (Bedrock), Z.ai GLM-5.3, DeepSeek-V4.1-Flash, plus Anthropic Claude
   Sonnet 5.5 & Opus 5.5 reference benchmarks so self-hosted DGX Spark savings are clear.
 - Exact per-model cost & savings calculators (handling cached vs uncached input tokens).
-- Logical base model alias auto-seeding (`ergo-uncensored`, `ergo`, `deepseek-v4.1`, `glm-5.3`)
-  so clients configure a stable base model name while operators switch backend quants in UI.
+- Logical base model alias auto-seeding (`ergo`, `glm-5.3-flash`, `deepseek-v4.1-flash`)
+  so clients configure only the canonical upstream mother-model name while operators
+  switch backend derivatives/quantizations in Mirage Studio.
 """
 from __future__ import annotations
 
@@ -26,15 +27,23 @@ DEFAULT_MODEL_PRICING: dict[str, dict[str, Any]] = {
         "cached_input_usd_per_m": 0.03,
         "output_usd_per_m": 3.00,
     },
-    "glm53": {
-        "label": "Z.ai GLM-5.3 (Official API)",
+    "glm-5.3-flash": {
+        "label": "Z.ai GLM-5.3-Flash (Official API)",
+        "provider": "Z.ai / BigModel",
+        "source": "Z.ai official API pricing (2026)",
+        "input_usd_per_m": 0.15,
+        "cached_input_usd_per_m": 0.03,
+        "output_usd_per_m": 0.50,
+    },
+    "glm-5.3": {
+        "label": "Z.ai GLM-5.3 Flagship (Official API)",
         "provider": "Z.ai / BigModel",
         "source": "Z.ai official API pricing (2026)",
         "input_usd_per_m": 1.40,
         "cached_input_usd_per_m": 0.26,
         "output_usd_per_m": 4.40,
     },
-    "deepseek_v41": {
+    "deepseek-v4.1-flash": {
         "label": "DeepSeek-V4.1-Flash (Official Peak API)",
         "provider": "DeepSeek",
         "source": "DeepSeek official API peak pricing (2026)",
@@ -122,10 +131,12 @@ def resolve_price_entry(
     joined = " ".join(c.lower() for c in candidates if c)
     if "ergo" in joined and "ergo" in pm:
         return "ergo", pm["ergo"]
-    if ("glm53" in joined or "glm-5" in joined or "glm5" in joined or "glm" in joined) and "glm53" in pm:
-        return "glm53", pm["glm53"]
-    if ("deepseek" in joined or "dsv41" in joined or "dsv4" in joined) and "deepseek_v41" in pm:
-        return "deepseek_v41", pm["deepseek_v41"]
+    if ("glm53_flash" in joined or "5.3-flash" in joined or "red-snow-5.3-flash" in joined or ("glm" in joined and "flash" in joined)) and "glm-5.3-flash" in pm:
+        return "glm-5.3-flash", pm["glm-5.3-flash"]
+    if ("glm53" in joined or "glm-5" in joined or "glm5" in joined or "glm" in joined) and "glm-5.3" in pm:
+        return "glm-5.3", pm["glm-5.3"]
+    if ("deepseek" in joined or "dsv41" in joined or "dsv4" in joined) and "deepseek-v4.1-flash" in pm:
+        return "deepseek-v4.1-flash", pm["deepseek-v4.1-flash"]
     if "opus" in joined and "claude-opus" in pm:
         return "claude-opus", pm["claude-opus"]
     if "sonnet" in joined and "claude-sonnet" in pm:
@@ -187,7 +198,12 @@ def compute_cost_usd(
 
 
 def seed_default_aliases(recipes: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    """Derive sensible logical base-model aliases from installed recipes."""
+    """Derive canonical official base-model aliases from installed recipes.
+
+    Clients only ever configure the canonical upstream/official base name
+    (`ergo`, `glm-5.3-flash`, `deepseek-v4.1-flash`); the exact backend
+    variant / quantization / derivative is routed in Mirage Studio.
+    """
     seeded: dict[str, dict[str, Any]] = {}
     by_id = {str(r.get("recipe_id") or ""): r for r in recipes}
 
@@ -199,48 +215,55 @@ def seed_default_aliases(recipes: list[dict[str, Any]]) -> dict[str, dict[str, A
                 return str(r["recipe_id"])
         return None
 
-    # 1. ergo-uncensored -> prefer uncensored Ergo recipe
-    unc = "ergo-uncensored-308" if "ergo-uncensored-308" in by_id else _pick(
-        lambda r: "ergo" in str(r.get("recipe_id", "")).lower() and "uncensored" in str(r.get("recipe_id", "")).lower()
+    # 1. ergo -> prefer uncensored Ergo 3.08bpw if present, else any Ergo recipe
+    ergo_target = (
+        "ergo-uncensored-308"
+        if "ergo-uncensored-308" in by_id
+        else (
+            "ergo-exl3-308"
+            if "ergo-exl3-308" in by_id
+            else _pick(lambda r: str(r.get("model_family", "")).lower() == "ergo" or "ergo" in str(r.get("recipe_id", "")).lower())
+        )
     )
-    if unc:
-        seeded["ergo-uncensored"] = {
-            "alias": "ergo-uncensored",
-            "recipe_id": unc,
-            "description": "Ergo 1.1T Uncensored base alias (map to any EXL3 quant in Studio)",
-        }
-
-    # 2. ergo -> prefer stock Ergo recipe (or uncensored if stock missing)
-    stock = "ergo-exl3-308" if "ergo-exl3-308" in by_id else _pick(
-        lambda r: r.get("model_family") == "ergo" and "uncensored" not in str(r.get("recipe_id", "")).lower()
-    )
-    if stock or unc:
+    if ergo_target:
         seeded["ergo"] = {
             "alias": "ergo",
-            "recipe_id": stock or unc,
-            "description": "Amazon Ergo 1.1T base alias",
+            "recipe_id": ergo_target,
+            "description": "Amazon Ergo (official base name — route to Uncensored/Stock/EXL3 variant in Studio)",
         }
 
-    # 3. deepseek-v4.1 -> DeepSeek-V4.1-Flash recipe
-    dsv = "dsv41-exl3-35" if "dsv41-exl3-35" in by_id else _pick(
-        lambda r: "deepseek" in str(r.get("model_family", "")).lower() or "dsv41" in str(r.get("recipe_id", "")).lower()
+    # 2. glm-5.3-flash -> prefer active glm53-fp8 or any glm53_flash recipe
+    glm_target = (
+        "glm53-fp8"
+        if "glm53-fp8" in by_id
+        else _pick(
+            lambda r: "glm" in str(r.get("model_family", "")).lower()
+            or "glm53" in str(r.get("recipe_id", "")).lower()
+            or "red-snow-5.3" in str(r.get("served_model", "")).lower()
+        )
     )
-    if dsv:
-        seeded["deepseek-v4.1"] = {
-            "alias": "deepseek-v4.1",
-            "recipe_id": dsv,
-            "description": "DeepSeek-V4.1-Flash base alias",
+    if glm_target:
+        seeded["glm-5.3-flash"] = {
+            "alias": "glm-5.3-flash",
+            "recipe_id": glm_target,
+            "description": "Z.ai GLM-5.3-Flash (official base name — route to FP8/NVFP4/Red-Snow variant in Studio)",
         }
 
-    # 4. glm-5.3 -> GLM-5.3 recipe
-    glm = _pick(
-        lambda r: "glm" in str(r.get("model_family", "")).lower() or "glm53" in str(r.get("recipe_id", "")).lower()
+    # 3. deepseek-v4.1-flash -> prefer deepseek-v41-1017 or dsv41-exl3-35
+    dsv_target = (
+        "deepseek-v41-1017"
+        if "deepseek-v41-1017" in by_id
+        else (
+            "dsv41-exl3-35"
+            if "dsv41-exl3-35" in by_id
+            else _pick(lambda r: "deepseek" in str(r.get("model_family", "")).lower() or "dsv41" in str(r.get("recipe_id", "")).lower())
+        )
     )
-    if glm:
-        seeded["glm-5.3"] = {
-            "alias": "glm-5.3",
-            "recipe_id": glm,
-            "description": "Z.ai GLM-5.3 base alias",
+    if dsv_target:
+        seeded["deepseek-v4.1-flash"] = {
+            "alias": "deepseek-v4.1-flash",
+            "recipe_id": dsv_target,
+            "description": "DeepSeek-V4.1-Flash (official base name — route to EXL3/FP8 variant in Studio)",
         }
 
     return seeded
