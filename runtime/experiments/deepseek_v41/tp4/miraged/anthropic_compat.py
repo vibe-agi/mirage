@@ -1,0 +1,451 @@
+"""Anthropic `/v1/messages` <-> OpenAI `/v1/chat/completions` compatibility translator.
+
+Used transparently by `miraged.gateway` when the active serving engine exposes
+OpenAI endpoints only (such as `dgpp-serve` serving Ergo 1.1T EXL3 or
+DeepSeek-V4.1 EXL3) so Anthropic/Claude Code clients continue working with full
+streaming, thinking blocks, tool calling, and exact per-tenant usage accounting.
+"""
+from __future__ import annotations
+
+import json
+import uuid
+from typing import Any
+
+
+def _flatten_text_blocks(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for blk in content:
+            if isinstance(blk, str):
+                parts.append(blk)
+            elif isinstance(blk, dict):
+                btype = blk.get("type")
+                if btype == "text" and isinstance(blk.get("text"), str):
+                    parts.append(blk["text"])
+                elif btype == "thinking" and isinstance(blk.get("thinking"), str):
+                    continue
+        return "\n".join(parts)
+    return ""
+
+
+def _map_finish_reason(finish_reason: str | None, *, saw_tool_use: bool = False) -> str:
+    if finish_reason == "tool_calls" or (saw_tool_use and finish_reason in (None, "stop")):
+        return "tool_use"
+    if finish_reason == "length":
+        return "max_tokens"
+    if finish_reason == "stop":
+        return "end_turn"
+    if finish_reason == "content_filter":
+        return "end_turn"
+    return "end_turn"
+
+
+def anthropic_to_openai_request(req: dict[str, Any], *, default_model: str = "") -> dict[str, Any]:
+    """Translate an Anthropic `/v1/messages` JSON body into OpenAI `/v1/chat/completions`."""
+    messages: list[dict[str, Any]] = []
+
+    sys_prompt = req.get("system")
+    if sys_prompt:
+        sys_text = _flatten_text_blocks(sys_prompt)
+        if sys_text:
+            messages.append({"role": "system", "content": sys_text})
+
+    for msg in req.get("messages") or []:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "user")
+        content = msg.get("content")
+        if isinstance(content, str):
+            messages.append({"role": role, "content": content})
+            continue
+        if not isinstance(content, list):
+            messages.append({"role": role, "content": ""})
+            continue
+
+        if role == "assistant":
+            text_parts: list[str] = []
+            tool_calls: list[dict[str, Any]] = []
+            for blk in content:
+                if not isinstance(blk, dict):
+                    continue
+                btype = blk.get("type")
+                if btype == "text":
+                    text_parts.append(str(blk.get("text") or ""))
+                elif btype == "tool_use":
+                    arg_obj = blk.get("input")
+                    args_str = json.dumps(arg_obj if arg_obj is not None else {}, ensure_ascii=False)
+                    tool_calls.append({
+                        "id": str(blk.get("id") or f"call_{uuid.uuid4().hex[:12]}"),
+                        "type": "function",
+                        "function": {
+                            "name": str(blk.get("name") or ""),
+                            "arguments": args_str,
+                        },
+                    })
+            oai_msg: dict[str, Any] = {"role": "assistant", "content": "".join(text_parts) if text_parts else None}
+            if tool_calls:
+                oai_msg["tool_calls"] = tool_calls
+            elif oai_msg["content"] is None:
+                oai_msg["content"] = ""
+            messages.append(oai_msg)
+        else:
+            # User messages may interleave tool_result blocks and normal text/image blocks.
+            tool_msgs: list[dict[str, Any]] = []
+            user_text_parts: list[str] = []
+            for blk in content:
+                if isinstance(blk, str):
+                    user_text_parts.append(blk)
+                    continue
+                if not isinstance(blk, dict):
+                    continue
+                btype = blk.get("type")
+                if btype == "tool_result":
+                    t_content = blk.get("content")
+                    t_str = _flatten_text_blocks(t_content) if isinstance(t_content, list) else str(t_content or "")
+                    tool_msgs.append({
+                        "role": "tool",
+                        "tool_call_id": str(blk.get("tool_use_id") or ""),
+                        "content": t_str,
+                    })
+                elif btype == "text":
+                    user_text_parts.append(str(blk.get("text") or ""))
+            messages.extend(tool_msgs)
+            if user_text_parts or not tool_msgs:
+                messages.append({"role": role, "content": "\n".join(user_text_parts)})
+
+    out: dict[str, Any] = {
+        "model": str(req.get("model") or default_model),
+        "messages": messages,
+    }
+    if req.get("max_tokens") is not None:
+        out["max_tokens"] = int(req["max_tokens"])
+    if req.get("temperature") is not None:
+        out["temperature"] = float(req["temperature"])
+    if req.get("top_p") is not None:
+        out["top_p"] = float(req["top_p"])
+    if req.get("top_k") is not None:
+        out["top_k"] = int(req["top_k"])
+    if req.get("stop_sequences"):
+        out["stop"] = list(req["stop_sequences"])
+
+    tools = req.get("tools")
+    if isinstance(tools, list) and tools:
+        oai_tools = []
+        for t in tools:
+            if not isinstance(t, dict) or not t.get("name"):
+                continue
+            oai_tools.append({
+                "type": "function",
+                "function": {
+                    "name": str(t["name"]),
+                    "description": str(t.get("description") or ""),
+                    "parameters": t.get("input_schema") or {"type": "object", "properties": {}},
+                },
+            })
+        if oai_tools:
+            out["tools"] = oai_tools
+
+    tc = req.get("tool_choice")
+    if isinstance(tc, dict):
+        tct = tc.get("type")
+        if tct == "auto":
+            out["tool_choice"] = "auto"
+        elif tct == "any":
+            out["tool_choice"] = "required"
+        elif tct == "none":
+            out["tool_choice"] = "none"
+        elif tct == "tool" and tc.get("name"):
+            out["tool_choice"] = {"type": "function", "function": {"name": str(tc["name"])}}
+
+    if req.get("stream"):
+        out["stream"] = True
+        out["stream_options"] = {"include_usage": True}
+
+    return out
+
+
+def _openai_usage_to_anthropic(usage: Any) -> dict[str, int]:
+    if not isinstance(usage, dict):
+        return {
+            "input_tokens": 0,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 0,
+            "output_tokens": 0,
+        }
+    pt = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
+    ct = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
+    details = usage.get("prompt_tokens_details") or usage.get("input_tokens_details") or {}
+    cached = int(details.get("cached_tokens") or 0) if isinstance(details, dict) else 0
+    if not cached and usage.get("cached_tokens"):
+        cached = int(usage["cached_tokens"])
+    return {
+        "input_tokens": max(0, pt - cached),
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": cached,
+        "output_tokens": ct,
+    }
+
+
+def openai_to_anthropic_response(oai: dict[str, Any], *, req_model: str = "") -> dict[str, Any]:
+    """Translate a non-streaming OpenAI chat completion JSON into an Anthropic Message."""
+    choices = oai.get("choices") or []
+    c0 = choices[0] if choices and isinstance(choices[0], dict) else {}
+    msg = c0.get("message") if isinstance(c0.get("message"), dict) else {}
+
+    content: list[dict[str, Any]] = []
+    reasoning = msg.get("reasoning_content") or msg.get("reasoning")
+    if isinstance(reasoning, str) and reasoning:
+        content.append({"type": "thinking", "thinking": reasoning})
+
+    text = msg.get("content")
+    if isinstance(text, str) and text:
+        content.append({"type": "text", "text": text})
+
+    tool_calls = msg.get("tool_calls") or []
+    saw_tool_use = False
+    if isinstance(tool_calls, list):
+        for tc in tool_calls:
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function") or {}
+            raw_args = fn.get("arguments")
+            parsed_args: Any = {}
+            if isinstance(raw_args, str) and raw_args.strip():
+                try:
+                    parsed_args = json.loads(raw_args)
+                except ValueError:
+                    parsed_args = {"raw": raw_args}
+            elif isinstance(raw_args, dict):
+                parsed_args = raw_args
+            content.append({
+                "type": "tool_use",
+                "id": str(tc.get("id") or f"toolu_{uuid.uuid4().hex[:12]}"),
+                "name": str(fn.get("name") or ""),
+                "input": parsed_args if isinstance(parsed_args, dict) else {"value": parsed_args},
+            })
+            saw_tool_use = True
+
+    if not content:
+        content.append({"type": "text", "text": ""})
+
+    raw_id = str(oai.get("id") or uuid.uuid4().hex[:16])
+    msg_id = raw_id if raw_id.startswith("msg_") else f"msg_{raw_id.replace('chatcmpl-', '')}"
+    return {
+        "id": msg_id,
+        "type": "message",
+        "role": "assistant",
+        "model": str(oai.get("model") or req_model),
+        "content": content,
+        "stop_reason": _map_finish_reason(c0.get("finish_reason"), saw_tool_use=saw_tool_use),
+        "stop_sequence": None,
+        "usage": _openai_usage_to_anthropic(oai.get("usage")),
+    }
+
+
+def estimate_anthropic_input_tokens(req: dict[str, Any]) -> int:
+    """Fast local approximation for `/v1/messages/count_tokens` when upstream has no count endpoint."""
+    chars = 0
+    if req.get("system"):
+        chars += len(_flatten_text_blocks(req["system"]))
+    for m in req.get("messages") or []:
+        if isinstance(m, dict):
+            chars += len(json.dumps(m.get("content", ""), ensure_ascii=False))
+    if req.get("tools"):
+        chars += len(json.dumps(req["tools"], ensure_ascii=False))
+    return max(1, (chars + 3) // 4)
+
+
+def _sse_event(ev_type: str, payload: dict[str, Any]) -> bytes:
+    return f"event: {ev_type}\ndata: {json.dumps(payload, separators=(',', ':'), ensure_ascii=False)}\n\n".encode("utf-8")
+
+
+class OpenAIToAnthropicStreamAdapter:
+    """Incrementally converts OpenAI `/v1/chat/completions` SSE chunks to Anthropic SSE events."""
+
+    def __init__(self, *, req_model: str = "") -> None:
+        self._buf = bytearray()
+        self._model = req_model
+        self._msg_id = f"msg_{uuid.uuid4().hex[:16]}"
+        self._started = False
+        self._finished = False
+        self._active_block_type: str | None = None
+        self._active_block_idx: int = -1
+        self._next_block_idx: int = 0
+        self._tool_blocks: dict[int, int] = {}
+        self._saw_tool_use = False
+        self._finish_reason: str | None = None
+        self._usage: dict[str, int] = _openai_usage_to_anthropic(None)
+
+    def _ensure_started(self, out: list[bytes]) -> None:
+        if self._started:
+            return
+        self._started = True
+        out.append(_sse_event("message_start", {
+            "type": "message_start",
+            "message": {
+                "id": self._msg_id,
+                "type": "message",
+                "role": "assistant",
+                "model": self._model,
+                "content": [],
+                "stop_reason": None,
+                "stop_sequence": None,
+                "usage": dict(self._usage),
+            },
+        }))
+
+    def _close_active_block(self, out: list[bytes]) -> None:
+        if self._active_block_type is not None:
+            out.append(_sse_event("content_block_stop", {
+                "type": "content_block_stop",
+                "index": self._active_block_idx,
+            }))
+            self._active_block_type = None
+            self._active_block_idx = -1
+
+    def _ensure_block(self, btype: str, out: list[bytes]) -> int:
+        if self._active_block_type == btype:
+            return self._active_block_idx
+        self._close_active_block(out)
+        idx = self._next_block_idx
+        self._next_block_idx += 1
+        self._active_block_type = btype
+        self._active_block_idx = idx
+        if btype == "thinking":
+            block = {"type": "thinking", "thinking": ""}
+        else:
+            block = {"type": "text", "text": ""}
+        out.append(_sse_event("content_block_start", {
+            "type": "content_block_start",
+            "index": idx,
+            "content_block": block,
+        }))
+        return idx
+
+    def feed(self, chunk: bytes) -> list[bytes]:
+        if not chunk:
+            return []
+        self._buf.extend(chunk)
+        out: list[bytes] = []
+        while True:
+            idx = self._buf.find(b"\n")
+            if idx < 0:
+                break
+            raw_line = bytes(self._buf[:idx])
+            del self._buf[: idx + 1]
+            self._handle_line(raw_line, out)
+        return out
+
+    def finalize(self) -> list[bytes]:
+        out: list[bytes] = []
+        if self._buf:
+            self._handle_line(bytes(self._buf), out)
+            self._buf.clear()
+        if not self._finished:
+            self._emit_finish(out)
+        return out
+
+    def _emit_finish(self, out: list[bytes]) -> None:
+        if self._finished:
+            return
+        self._finished = True
+        self._ensure_started(out)
+        self._close_active_block(out)
+        out.append(_sse_event("message_delta", {
+            "type": "message_delta",
+            "delta": {
+                "stop_reason": _map_finish_reason(self._finish_reason, saw_tool_use=self._saw_tool_use),
+                "stop_sequence": None,
+            },
+            "usage": dict(self._usage),
+        }))
+        out.append(_sse_event("message_stop", {"type": "message_stop"}))
+
+    def _handle_line(self, raw_line: bytes, out: list[bytes]) -> None:
+        line = raw_line.strip()
+        if not line or not line.startswith(b"data:"):
+            return
+        payload = line[5:].strip()
+        if not payload:
+            return
+        if payload == b"[DONE]":
+            self._emit_finish(out)
+            return
+        try:
+            obj = json.loads(payload.decode("utf-8", errors="replace"))
+        except ValueError:
+            return
+        if not isinstance(obj, dict):
+            return
+
+        if obj.get("model"):
+            self._model = str(obj["model"])
+        if obj.get("id") and not self._started:
+            raw_id = str(obj["id"])
+            self._msg_id = raw_id if raw_id.startswith("msg_") else f"msg_{raw_id.replace('chatcmpl-', '')}"
+        if obj.get("usage"):
+            self._usage = _openai_usage_to_anthropic(obj["usage"])
+
+        self._ensure_started(out)
+
+        choices = obj.get("choices")
+        if not isinstance(choices, list) or not choices:
+            return
+        c0 = choices[0] if isinstance(choices[0], dict) else {}
+        if c0.get("finish_reason"):
+            self._finish_reason = str(c0["finish_reason"])
+        delta = c0.get("delta") if isinstance(c0.get("delta"), dict) else {}
+
+        reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+        if isinstance(reasoning, str) and reasoning:
+            idx = self._ensure_block("thinking", out)
+            out.append(_sse_event("content_block_delta", {
+                "type": "content_block_delta",
+                "index": idx,
+                "delta": {"type": "thinking_delta", "thinking": reasoning},
+            }))
+
+        text = delta.get("content")
+        if isinstance(text, str) and text:
+            idx = self._ensure_block("text", out)
+            out.append(_sse_event("content_block_delta", {
+                "type": "content_block_delta",
+                "index": idx,
+                "delta": {"type": "text_delta", "text": text},
+            }))
+
+        tool_calls = delta.get("tool_calls")
+        if isinstance(tool_calls, list) and tool_calls:
+            self._saw_tool_use = True
+            for tc in tool_calls:
+                if not isinstance(tc, dict):
+                    continue
+                t_idx = int(tc.get("index") or 0)
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                if t_idx not in self._tool_blocks:
+                    self._close_active_block(out)
+                    b_idx = self._next_block_idx
+                    self._next_block_idx += 1
+                    self._tool_blocks[t_idx] = b_idx
+                    self._active_block_type = f"tool:{t_idx}"
+                    self._active_block_idx = b_idx
+                    out.append(_sse_event("content_block_start", {
+                        "type": "content_block_start",
+                        "index": b_idx,
+                        "content_block": {
+                            "type": "tool_use",
+                            "id": str(tc.get("id") or f"toolu_{uuid.uuid4().hex[:12]}"),
+                            "name": str(fn.get("name") or ""),
+                            "input": {},
+                        },
+                    }))
+                b_idx = self._tool_blocks[t_idx]
+                partial_args = fn.get("arguments")
+                if isinstance(partial_args, str) and partial_args:
+                    out.append(_sse_event("content_block_delta", {
+                        "type": "content_block_delta",
+                        "index": b_idx,
+                        "delta": {"type": "input_json_delta", "partial_json": partial_args},
+                    }))

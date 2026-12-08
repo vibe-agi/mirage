@@ -28,6 +28,13 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 
+from .anthropic_compat import (
+    OpenAIToAnthropicStreamAdapter,
+    anthropic_to_openai_request,
+    estimate_anthropic_input_tokens,
+    openai_to_anthropic_response,
+)
+
 MAX_REQ_BODY_BYTES = 64 * 1024 * 1024  # 64 MiB (supports base64 images & 1M-context payloads)
 UPSTREAM_TIMEOUT_S = 1800.0            # 30 min (supports deep 1M-context prefills)
 
@@ -526,8 +533,18 @@ def make_gateway_server(
             active_rcp = daemon.detect_active_recipe()
             recipe_id = active_rcp["recipe_id"] if active_rcp else (daemon.active_recipe_id() or "unknown")
             model_family = active_rcp["model_family"] if active_rcp else "generic"
+            rprof = (active_rcp.get("runtime_profile") or {}) if isinstance(active_rcp, dict) else {}
+            prefer_translate = bool(rprof.get("openai_only")) or rprof.get("anthropic_compat") == "translate"
             if not req_model and active_rcp:
                 req_model = str(active_rcp.get("served_model") or recipe_id)
+
+            if method == "POST" and endpoint == "/v1/messages/count_tokens" and prefer_translate and req_json is not None:
+                self._send_json(
+                    200,
+                    {"input_tokens": estimate_anthropic_input_tokens(req_json)},
+                    extra_headers={"X-Mirage-Tenant": tenant["tenant_id"], "X-Mirage-Compat": "anthropic-estimate"},
+                )
+                return
 
             is_inference = method == "POST" and endpoint in (
                 "/v1/chat/completions",
@@ -535,6 +552,18 @@ def make_gateway_server(
                 "/v1/responses",
                 "/v1/messages",
             )
+            translate_anthropic = (
+                method == "POST" and endpoint == "/v1/messages" and req_json is not None and prefer_translate
+            )
+
+            def _build_upstream_payload(do_translate: bool) -> tuple[str, bytes]:
+                if do_translate and req_json is not None:
+                    oai_req = anthropic_to_openai_request(req_json, default_model=req_model)
+                    return (
+                        "/v1/chat/completions",
+                        json.dumps(oai_req, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
+                    )
+                return self.path, body_bytes
 
             fwd_headers: dict[str, str] = {}
             for k, v in self.headers.items():
@@ -546,8 +575,9 @@ def make_gateway_server(
             if up_key:
                 fwd_headers["Authorization"] = f"Bearer {up_key}"
                 fwd_headers["x-api-key"] = up_key
+            up_path, up_body = _build_upstream_payload(translate_anthropic)
             if method == "POST":
-                fwd_headers["Content-Length"] = str(len(body_bytes))
+                fwd_headers["Content-Length"] = str(len(up_body))
 
             t_start = gw._perf()
             wall_ts = gw._wall()
@@ -574,9 +604,41 @@ def make_gateway_server(
 
             try:
                 conn = http.client.HTTPConnection(gw.upstream_host, gw.upstream_port, timeout=UPSTREAM_TIMEOUT_S)
-                conn.request(method, self.path, body=body_bytes if method == "POST" else None, headers=fwd_headers)
+                conn.request(method, up_path, body=up_body if method == "POST" else None, headers=fwd_headers)
                 resp = conn.getresponse()
                 up_status = resp.status
+
+                # Automatic zero-config fallback if upstream (e.g. dgpp-serve) does not expose /v1/messages
+                if (
+                    not translate_anthropic
+                    and method == "POST"
+                    and endpoint == "/v1/messages"
+                    and req_json is not None
+                    and up_status == 404
+                ):
+                    resp.read()
+                    conn.close()
+                    translate_anthropic = True
+                    up_path, up_body = _build_upstream_payload(True)
+                    fwd_headers["Content-Length"] = str(len(up_body))
+                    conn = http.client.HTTPConnection(gw.upstream_host, gw.upstream_port, timeout=UPSTREAM_TIMEOUT_S)
+                    conn.request("POST", up_path, body=up_body, headers=fwd_headers)
+                    resp = conn.getresponse()
+                    up_status = resp.status
+                elif (
+                    method == "POST"
+                    and endpoint == "/v1/messages/count_tokens"
+                    and req_json is not None
+                    and up_status == 404
+                ):
+                    resp.read()
+                    self._send_json(
+                        200,
+                        {"input_tokens": estimate_anthropic_input_tokens(req_json)},
+                        extra_headers={"X-Mirage-Tenant": tenant["tenant_id"], "X-Mirage-Compat": "anthropic-estimate"},
+                    )
+                    return
+
                 up_ctype = resp.getheader("Content-Type") or "application/json"
                 is_sse_resp = "text/event-stream" in up_ctype.lower()
 
@@ -585,14 +647,17 @@ def make_gateway_server(
 
                 if is_sse_resp and up_status < 400:
                     tracker = _StreamMetricsTracker(endpoint, clock=gw._perf)
+                    adapter = OpenAIToAnthropicStreamAdapter(req_model=req_model) if translate_anthropic else None
                     self.send_response(up_status)
-                    self.send_header("Content-Type", up_ctype)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8" if translate_anthropic else up_ctype)
                     self.send_header("Cache-Control", "no-cache")
                     self.send_header("X-Accel-Buffering", "no")
                     self.send_header("Transfer-Encoding", "chunked")
                     self.send_header("Connection", "close")
                     self.send_header("X-Mirage-Tenant", tenant["tenant_id"])
                     self.send_header("X-Mirage-Recipe", recipe_id)
+                    if translate_anthropic:
+                        self.send_header("X-Mirage-Compat", "anthropic-to-openai")
                     for hdr in ("x-request-id", "anthropic-request-id"):
                         hv = resp.getheader(hdr)
                         if hv:
@@ -604,8 +669,19 @@ def make_gateway_server(
                             chunk = resp.read1(4096) if hasattr(resp, "read1") else resp.read(1024)
                             if not chunk:
                                 break
-                            tracker.feed(chunk)
-                            self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                            if adapter is not None:
+                                for ev in adapter.feed(chunk):
+                                    tracker.feed(ev)
+                                    self.wfile.write(f"{len(ev):x}\r\n".encode("ascii") + ev + b"\r\n")
+                                self.wfile.flush()
+                            else:
+                                tracker.feed(chunk)
+                                self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                                self.wfile.flush()
+                        if adapter is not None:
+                            for ev in adapter.finalize():
+                                tracker.feed(ev)
+                                self.wfile.write(f"{len(ev):x}\r\n".encode("ascii") + ev + b"\r\n")
                             self.wfile.flush()
                         self.wfile.write(b"0\r\n\r\n")
                         self.wfile.flush()
@@ -626,6 +702,10 @@ def make_gateway_server(
                         try:
                             jdoc = json.loads(raw_body.decode("utf-8", errors="replace"))
                             if isinstance(jdoc, dict):
+                                if translate_anthropic:
+                                    jdoc = openai_to_anthropic_response(jdoc, req_model=req_model)
+                                    raw_body = json.dumps(jdoc, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                                    up_ctype = "application/json; charset=utf-8"
                                 m_out, pt, ct_cached, gt = _extract_json_usage(endpoint, jdoc)
                                 if m_out:
                                     resp_model = m_out
@@ -641,6 +721,8 @@ def make_gateway_server(
                     self.send_header("Connection", "close")
                     self.send_header("X-Mirage-Tenant", tenant["tenant_id"])
                     self.send_header("X-Mirage-Recipe", recipe_id)
+                    if translate_anthropic:
+                        self.send_header("X-Mirage-Compat", "anthropic-to-openai")
                     self.end_headers()
                     self.wfile.write(raw_body)
                     self.wfile.flush()
