@@ -7,6 +7,7 @@ Single atomic persistence layer holding:
 """
 from __future__ import annotations
 
+import collections
 import contextlib
 import json
 import os
@@ -19,9 +20,50 @@ from typing import Any, Iterator
 SCHEMA_VERSION = 3
 
 TIER_RETENTION_S = {
-    "t0": 24 * 3600,        # raw (~10 s) kept 24 h
+    "t0": 24 * 3600,        # raw (~10 s) kept 24 h (only written in 'standard' mode)
     "t1": 14 * 86400,       # 1 min rollups kept 14 d
     "t2": 180 * 86400,      # 5 min rollups kept 180 d
+}
+
+RAM_T0_MAX_POINTS = 2160    # ~6 hours @ 10 s per series (~5 MB total RAM across 4 Sparks)
+
+DISK_WRITE_LEVELS: dict[str, dict[str, Any]] = {
+    "ram_only": {
+        "flush_s": 0,
+        "persist_t0": False,
+        "persist_t1": False,
+        "persist_t2": False,
+        "label": "RAM Only (Zero Telemetry Writes)",
+        "est_mb_per_day": "< 0.5 MB/day (control-plane & API usage only)",
+        "desc": "All telemetry stays in RAM (6h live 10s + 24h rollups). Zero SSD wear while idle.",
+    },
+    "minimal": {
+        "flush_s": 1800,
+        "persist_t0": False,
+        "persist_t1": False,
+        "persist_t2": True,
+        "label": "Minimal (30m · 5-min Rollups)",
+        "est_mb_per_day": "~1-2 MB/day",
+        "desc": "Live 10s charts served from RAM; only completed 5-min rollups flushed every 30 min.",
+    },
+    "low": {
+        "flush_s": 600,
+        "persist_t0": False,
+        "persist_t1": True,
+        "persist_t2": True,
+        "label": "Low (Recommended · 10m Batched)",
+        "est_mb_per_day": "~5-10 MB/day",
+        "desc": "Live 10s charts served from RAM; only completed 1m/5m rollups flushed once every 10 min.",
+    },
+    "standard": {
+        "flush_s": 60,
+        "persist_t0": True,
+        "persist_t1": True,
+        "persist_t2": True,
+        "label": "Standard (60s Batched Raw + Rollups)",
+        "est_mb_per_day": "~150 MB/day",
+        "desc": "Batches 10s raw samples + incremental rollups into 1 tx per minute (for debugging).",
+    },
 }
 
 _SCHEMA_SQL = """
@@ -349,7 +391,7 @@ def downsample(rows: list[tuple[float, float]], max_points: int) -> list[list[fl
 class MirageStore:
     """Thread-safe unified SQLite WAL store for Mirage telemetry and control plane."""
 
-    def __init__(self, path: str) -> None:
+    def __init__(self, path: str, *, disk_write_level: str | None = None) -> None:
         self.path = path
         if path != ":memory:":
             parent = os.path.dirname(os.path.abspath(path))
@@ -359,11 +401,25 @@ class MirageStore:
         self._conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
         self._series_cache: dict[str, int] = {}
+        self._ram_t0: dict[str, collections.deque[tuple[float, float]]] = {}
+        self._pending_t0: list[tuple[str, float, float]] = []
+        self._t1_acc: dict[tuple[str, int], list[float]] = {}
+        self._t2_acc: dict[tuple[str, int], list[float]] = {}
+        self._disk_stats: dict[str, Any] = {
+            "flushes": 0,
+            "rows_t0": 0,
+            "rows_t1": 0,
+            "rows_t2": 0,
+            "last_flush_ts": None,
+            "last_prune_ts": 0.0,
+        }
         with self._lock:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.execute("PRAGMA foreign_keys=ON")
             self._conn.execute("PRAGMA busy_timeout=5000")
+            self._conn.execute("PRAGMA temp_store=MEMORY")
+            self._conn.execute("PRAGMA wal_autocheckpoint=2000")
             self._conn.executescript(_SCHEMA_SQL)
             self._migrate_schema()
             self._conn.execute(
@@ -372,6 +428,73 @@ class MirageStore:
             )
             for row in self._conn.execute("SELECT id, name FROM series"):
                 self._series_cache[row["name"]] = int(row["id"])
+        stored_level = self.get_meta("disk_write_level")
+        chosen = disk_write_level or (stored_level if stored_level in DISK_WRITE_LEVELS else "low")
+        if chosen not in DISK_WRITE_LEVELS:
+            chosen = "low"
+        self._disk_write_level: str = chosen
+        if disk_write_level is not None and disk_write_level != stored_level:
+            self.set_meta("disk_write_level", chosen)
+
+    def get_disk_write_level(self) -> str:
+        with self._lock:
+            return self._disk_write_level
+
+    def set_disk_write_level(self, level: str) -> dict[str, Any]:
+        lvl = (level or "").strip().lower()
+        if lvl not in DISK_WRITE_LEVELS:
+            raise ValueError(f"invalid disk_write_level '{level}' (expected one of {sorted(DISK_WRITE_LEVELS)})")
+        with self._lock:
+            prev = self._disk_write_level
+            self._disk_write_level = lvl
+            if lvl != "standard":
+                self._pending_t0.clear()
+        self.set_meta("disk_write_level", lvl)
+        if prev != lvl and lvl != "ram_only":
+            self.flush_telemetry(force=True)
+        return self.disk_endurance_status()
+
+    def disk_endurance_status(self) -> dict[str, Any]:
+        db_bytes = 0
+        wal_bytes = 0
+        if self.path != ":memory:":
+            try:
+                db_bytes = os.path.getsize(self.path)
+            except OSError:
+                pass
+            try:
+                wal_bytes = os.path.getsize(self.path + "-wal")
+            except OSError:
+                pass
+        proc_write_bytes: int | None = None
+        try:
+            with open("/proc/self/io", "r", encoding="utf-8") as fh:
+                for line in fh:
+                    if line.startswith("write_bytes:"):
+                        proc_write_bytes = int(line.split(":", 1)[1].strip())
+                        break
+        except OSError:
+            pass
+        with self._lock:
+            lvl = self._disk_write_level
+            ram_pts = sum(len(q) for q in self._ram_t0.values())
+            pending_t1 = len(self._t1_acc)
+            pending_t2 = len(self._t2_acc)
+            pending_t0 = len(self._pending_t0)
+            stats = dict(self._disk_stats)
+        cfg = DISK_WRITE_LEVELS[lvl]
+        return {
+            "level": lvl,
+            "config": cfg,
+            "levels": DISK_WRITE_LEVELS,
+            "db_mb": round(db_bytes / 1e6, 2),
+            "wal_mb": round(wal_bytes / 1e6, 2),
+            "process_write_mb": round(proc_write_bytes / 1e6, 2) if proc_write_bytes is not None else None,
+            "ram_series_count": len(self._ram_t0),
+            "ram_points_buffered": ram_pts,
+            "pending_buckets": {"t0": pending_t0, "t1": pending_t1, "t2": pending_t2},
+            "stats": stats,
+        }
 
     def _migrate_schema(self) -> None:
         """Idempotently migrate existing v2 databases to v3 (per-tenant request & speed columns)."""
@@ -390,6 +513,11 @@ class MirageStore:
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_requests_tenant_ts ON requests(tenant_id, ts DESC)")
 
     def close(self) -> None:
+        try:
+            if self._disk_write_level != "ram_only":
+                self.flush_telemetry(force=True)
+        except Exception:
+            pass
         with self._lock:
             self._conn.close()
 
@@ -481,15 +609,47 @@ class MirageStore:
         return sid
 
     def put_metrics(self, ts: float, values: dict[str, float]) -> None:
+        """Buffer telemetry in RAM (zero immediate disk I/O) and accumulate 1m/5m rollups."""
         if not values:
             return
-        with self.tx() as conn:
-            rows = [(self._sid(conn, k), float(ts), float(v)) for k, v in values.items()]
-            conn.executemany("INSERT OR REPLACE INTO t0(sid, ts, v) VALUES (?, ?, ?)", rows)
+        t = float(ts)
+        b60 = (int(t) // 60) * 60
+        b300 = (int(t) // 300) * 300
+        with self._lock:
+            persist_t0 = DISK_WRITE_LEVELS[self._disk_write_level]["persist_t0"]
+            for name, raw_v in values.items():
+                v = float(raw_v)
+                q = self._ram_t0.get(name)
+                if q is None:
+                    q = collections.deque(maxlen=RAM_T0_MAX_POINTS)
+                    self._ram_t0[name] = q
+                q.append((t, v))
+                acc1 = self._t1_acc.get((name, b60))
+                if acc1 is None:
+                    self._t1_acc[(name, b60)] = [v, v, v, 1.0]
+                else:
+                    acc1[0] += v
+                    if v < acc1[1]:
+                        acc1[1] = v
+                    if v > acc1[2]:
+                        acc1[2] = v
+                    acc1[3] += 1.0
+                acc2 = self._t2_acc.get((name, b300))
+                if acc2 is None:
+                    self._t2_acc[(name, b300)] = [v, v, v, 1.0]
+                else:
+                    acc2[0] += v
+                    if v < acc2[1]:
+                        acc2[1] = v
+                    if v > acc2[2]:
+                        acc2[2] = v
+                    acc2[3] += 1.0
+                if persist_t0:
+                    self._pending_t0.append((name, t, v))
 
     def list_series_names(self, prefix: str = "") -> list[str]:
         with self._lock:
-            names = sorted(self._series_cache.keys())
+            names = sorted(set(self._series_cache.keys()) | set(self._ram_t0.keys()))
         if prefix:
             return [n for n in names if n.startswith(prefix)]
         return names
@@ -507,48 +667,152 @@ class MirageStore:
         out: dict[str, list[list[float]]] = {}
         with self._lock:
             for name in names:
+                merged: dict[float, float] = {}
                 sid = self._series_cache.get(name)
-                if sid is None:
-                    out[name] = []
-                    continue
-                rows = self._conn.execute(
-                    f"SELECT ts, v FROM {table} WHERE sid = ? AND ts >= ? AND ts <= ? ORDER BY ts ASC",
-                    (sid, t_from, t_to),
-                ).fetchall()
-                if not rows and table != "t0":
+                if sid is not None:
                     rows = self._conn.execute(
-                        "SELECT ts, v FROM t0 WHERE sid = ? AND ts >= ? AND ts <= ? ORDER BY ts ASC",
+                        f"SELECT ts, v FROM {table} WHERE sid = ? AND ts >= ? AND ts <= ? ORDER BY ts ASC",
                         (sid, t_from, t_to),
                     ).fetchall()
-                pairs = [(float(r["ts"]), float(r["v"])) for r in rows]
+                    if table == "t0" and not rows:
+                        rows = self._conn.execute(
+                            "SELECT ts, v FROM t1 WHERE sid = ? AND ts >= ? AND ts <= ? ORDER BY ts ASC",
+                            (sid, t_from, t_to),
+                        ).fetchall()
+                        if not rows:
+                            rows = self._conn.execute(
+                                "SELECT ts, v FROM t2 WHERE sid = ? AND ts >= ? AND ts <= ? ORDER BY ts ASC",
+                                (sid, t_from, t_to),
+                            ).fetchall()
+                    elif not rows and table != "t0":
+                        rows = self._conn.execute(
+                            "SELECT ts, v FROM t0 WHERE sid = ? AND ts >= ? AND ts <= ? ORDER BY ts ASC",
+                            (sid, t_from, t_to),
+                        ).fetchall()
+                    for r in rows:
+                        merged[float(r["ts"])] = float(r["v"])
+
+                if table == "t0":
+                    q = self._ram_t0.get(name)
+                    if q:
+                        first_ram_ts = q[0][0]
+                        merged = {k: v for k, v in merged.items() if k < first_ram_ts}
+                        for pt_ts, pt_v in q:
+                            if t_from <= pt_ts <= t_to:
+                                merged[pt_ts] = pt_v
+                elif table == "t1":
+                    for (sname, bts), acc in self._t1_acc.items():
+                        if sname == name and t_from <= bts <= t_to and acc[3] > 0:
+                            merged[float(bts)] = acc[0] / acc[3]
+                else:
+                    for (sname, bts), acc in self._t2_acc.items():
+                        if sname == name and t_from <= bts <= t_to and acc[3] > 0:
+                            merged[float(bts)] = acc[0] / acc[3]
+
+                if not merged and name in self._ram_t0:
+                    for pt_ts, pt_v in self._ram_t0[name]:
+                        if t_from <= pt_ts <= t_to:
+                            merged[pt_ts] = pt_v
+
+                pairs = sorted(merged.items(), key=lambda x: x[0])
                 out[name] = downsample(pairs, max_points)
         return out
 
-    def rollup_and_prune(self, now: float | None = None) -> None:
-        """Roll t0 -> t1 (60s) and t1 -> t2 (300s) and prune expired telemetry."""
-        t = time.time() if now is None else now
+    def flush_telemetry(self, now: float | None = None, *, force: bool = False) -> dict[str, int]:
+        """Incrementally flush completed telemetry rollups per disk_write_level (0 rewrites!)."""
+        t = time.time() if now is None else float(now)
+        with self._lock:
+            lvl = self._disk_write_level
+            cfg = DISK_WRITE_LEVELS[lvl]
+            flush_s = int(cfg["flush_s"])
+
+            if lvl == "ram_only":
+                cutoff = int(t - 86400)
+                for k in [k for k in self._t1_acc if k[1] < cutoff]:
+                    self._t1_acc.pop(k, None)
+                for k in [k for k in self._t2_acc if k[1] < cutoff]:
+                    self._t2_acc.pop(k, None)
+                self._pending_t0.clear()
+                return {"t0": 0, "t1": 0, "t2": 0}
+
+            last_f = self._disk_stats["last_flush_ts"]
+            if not force and last_f is not None and (t - float(last_f)) < flush_s:
+                return {"t0": 0, "t1": 0, "t2": 0}
+
+            cur_b60 = (int(t) // 60) * 60
+            cur_b300 = (int(t) // 300) * 300
+
+            t0_batch = list(self._pending_t0) if cfg["persist_t0"] else []
+            self._pending_t0.clear()
+
+            t1_keys = [k for k in self._t1_acc if force or k[1] < cur_b60]
+            t1_batch = [(k[0], k[1], self._t1_acc.pop(k)) for k in t1_keys] if cfg["persist_t1"] else []
+            if not cfg["persist_t1"]:
+                cutoff1 = int(t - 86400)
+                for k in [k for k in self._t1_acc if k[1] < cutoff1]:
+                    self._t1_acc.pop(k, None)
+
+            t2_keys = [k for k in self._t2_acc if force or k[1] < cur_b300]
+            t2_batch = [(k[0], k[1], self._t2_acc.pop(k)) for k in t2_keys] if cfg["persist_t2"] else []
+
+            need_prune = force or ((t - float(self._disk_stats["last_prune_ts"])) >= 3600.0)
+            if not t0_batch and not t1_batch and not t2_batch and not need_prune:
+                self._disk_stats["last_flush_ts"] = t
+                return {"t0": 0, "t1": 0, "t2": 0}
+
         with self.tx() as conn:
-            conn.execute(
-                """INSERT OR REPLACE INTO t1(sid, ts, v, vmin, vmax, n)
-                   SELECT sid, (CAST(ts AS INTEGER) / 60) * 60 AS b,
-                          AVG(v), MIN(v), MAX(v), COUNT(*)
-                   FROM t0
-                   WHERE ts >= ?
-                   GROUP BY sid, b""",
-                (t - 7200,),
-            )
-            conn.execute(
-                """INSERT OR REPLACE INTO t2(sid, ts, v, vmin, vmax, n)
-                   SELECT sid, (ts / 300) * 300 AS b,
-                          SUM(v * n) / SUM(n), MIN(vmin), MAX(vmax), SUM(n)
-                   FROM t1
-                   WHERE ts >= ?
-                   GROUP BY sid, b""",
-                (int(t - 86400),),
-            )
-            conn.execute("DELETE FROM t0 WHERE ts < ?", (t - TIER_RETENTION_S["t0"],))
-            conn.execute("DELETE FROM t1 WHERE ts < ?", (int(t - TIER_RETENTION_S["t1"]),))
-            conn.execute("DELETE FROM t2 WHERE ts < ?", (int(t - TIER_RETENTION_S["t2"]),))
+            if t0_batch:
+                rows0 = [(self._sid(conn, name), ts_v, val) for name, ts_v, val in t0_batch]
+                conn.executemany("INSERT OR REPLACE INTO t0(sid, ts, v) VALUES (?, ?, ?)", rows0)
+            if t1_batch:
+                rows1 = [
+                    (self._sid(conn, name), bts, acc[0] / acc[3], acc[1], acc[2], int(acc[3]))
+                    for name, bts, acc in t1_batch
+                    if acc[3] > 0
+                ]
+                conn.executemany(
+                    """INSERT INTO t1(sid, ts, v, vmin, vmax, n) VALUES (?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(sid, ts) DO UPDATE SET
+                           v = (t1.v * t1.n + excluded.v * excluded.n) / (t1.n + excluded.n),
+                           vmin = MIN(t1.vmin, excluded.vmin),
+                           vmax = MAX(t1.vmax, excluded.vmax),
+                           n = t1.n + excluded.n""",
+                    rows1,
+                )
+            if t2_batch:
+                rows2 = [
+                    (self._sid(conn, name), bts, acc[0] / acc[3], acc[1], acc[2], int(acc[3]))
+                    for name, bts, acc in t2_batch
+                    if acc[3] > 0
+                ]
+                conn.executemany(
+                    """INSERT INTO t2(sid, ts, v, vmin, vmax, n) VALUES (?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(sid, ts) DO UPDATE SET
+                           v = (t2.v * t2.n + excluded.v * excluded.n) / (t2.n + excluded.n),
+                           vmin = MIN(t2.vmin, excluded.vmin),
+                           vmax = MAX(t2.vmax, excluded.vmax),
+                           n = t2.n + excluded.n""",
+                    rows2,
+                )
+            if need_prune:
+                t0_cutoff = t - (TIER_RETENTION_S["t0"] if cfg["persist_t0"] else 0.0)
+                conn.execute("DELETE FROM t0 WHERE ts < ?", (t0_cutoff,))
+                conn.execute("DELETE FROM t1 WHERE ts < ?", (int(t - TIER_RETENTION_S["t1"]),))
+                conn.execute("DELETE FROM t2 WHERE ts < ?", (int(t - TIER_RETENTION_S["t2"]),))
+
+        with self._lock:
+            self._disk_stats["flushes"] += 1
+            self._disk_stats["rows_t0"] += len(t0_batch)
+            self._disk_stats["rows_t1"] += len(t1_batch)
+            self._disk_stats["rows_t2"] += len(t2_batch)
+            self._disk_stats["last_flush_ts"] = t
+            if need_prune:
+                self._disk_stats["last_prune_ts"] = t
+        return {"t0": len(t0_batch), "t1": len(t1_batch), "t2": len(t2_batch)}
+
+    def rollup_and_prune(self, now: float | None = None) -> None:
+        """Flush buffered telemetry rollups incrementally and prune expired rows."""
+        self.flush_telemetry(now=now, force=True)
 
     def add_request(
         self,

@@ -396,3 +396,51 @@ def test_gateway_auth_streaming_usage_speed_and_cli(tmp_path: Path, capsys):
         up_srv.shutdown()
         up_srv.server_close()
         daemon.close()
+
+
+def test_disk_endurance_levels_ram_buffering_and_incremental_flush(tmp_path: Path):
+    """Telemetry writes are RAM-buffered and flushed incrementally per disk_write_level."""
+    db_path = tmp_path / "endurance.db"
+    store = MirageStore(str(db_path), disk_write_level="ram_only")
+    try:
+        base_ts = time.time() - 1800.0
+        for i in range(6):
+            store.put_metrics(base_ts + i * 10.0, {"spark-2a59/gpu/temp_c": 50.0 + i})
+
+        # RAM ring serves live 10s charts with ZERO disk rows written
+        series = store.query_series(["spark-2a59/gpu/temp_c"], base_ts - 60, base_ts + 120)
+        assert len(series["spark-2a59/gpu/temp_c"]) == 6
+        assert store.query_one("SELECT COUNT(*) AS c FROM t0")["c"] == 0
+        assert store.query_one("SELECT COUNT(*) AS c FROM t1")["c"] == 0
+        assert store.query_one("SELECT COUNT(*) AS c FROM t2")["c"] == 0
+
+        # ram_only never flushes telemetry even when forced
+        flushed = store.flush_telemetry(now=base_ts + 1200, force=True)
+        assert flushed == {"t0": 0, "t1": 0, "t2": 0}
+        assert store.query_one("SELECT COUNT(*) AS c FROM t1")["c"] == 0
+
+        # Switching to 'minimal' flushes only t2 (5-min rollups), 0 rows to t0/t1
+        st = store.set_disk_write_level("minimal")
+        assert st["level"] == "minimal"
+        assert store.query_one("SELECT COUNT(*) AS c FROM t0")["c"] == 0
+        assert store.query_one("SELECT COUNT(*) AS c FROM t1")["c"] == 0
+        assert store.query_one("SELECT COUNT(*) AS c FROM t2")["c"] >= 1
+
+        # Switching to 'low' flushes completed t1 + t2 incrementally, still 0 rows to t0
+        store.set_disk_write_level("low")
+        t_low = time.time()
+        store.put_metrics(t_low + 10.0, {"spark-2a59/gpu/temp_c": 58.0})
+        # Too early (30s later, < 600s interval) -> skips disk flush completely
+        assert store.flush_telemetry(now=t_low + 30.0, force=False) == {"t0": 0, "t1": 0, "t2": 0}
+        # After 10m interval -> flushes completed t1 & t2 in 1 batched tx, still 0 t0
+        res = store.flush_telemetry(now=t_low + 700.0, force=False)
+        assert res["t0"] == 0 and res["t1"] >= 1 and res["t2"] >= 1
+        assert store.query_one("SELECT COUNT(*) AS c FROM t0")["c"] == 0
+
+        # Status telemetry exposes process write MB & DB/WAL size
+        endurance = store.disk_endurance_status()
+        assert endurance["level"] == "low"
+        assert endurance["ram_points_buffered"] == 7
+        assert endurance["stats"]["flushes"] >= 2
+    finally:
+        store.close()

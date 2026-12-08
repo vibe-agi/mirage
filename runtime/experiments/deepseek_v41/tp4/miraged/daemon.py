@@ -35,6 +35,7 @@ class MirageDaemon:
         min_free_gib: float = 64.0,
         collect: bool = True,
         control_enabled: bool = True,
+        disk_write_level: str | None = None,
         remote_fn: RemoteFn | None = None,
         http_fn: HttpFn = http_get,
         sleep_fn: Callable[[float], None] = time.sleep,
@@ -50,7 +51,7 @@ class MirageDaemon:
         self._stop = threading.Event()
         self._lock = threading.RLock()
 
-        self.store = MirageStore(db_path)
+        self.store = MirageStore(db_path, disk_write_level=disk_write_level)
         self.events = EventBus(max_history=500)
         self.runtime = ClusterRuntime(
             cluster=cluster,
@@ -168,11 +169,13 @@ class MirageDaemon:
 
     def _rollup_loop(self) -> None:
         while not self._stop.is_set():
+            self._stop.wait(timeout=60.0)
+            if self._stop.is_set():
+                break
             try:
-                self.store.rollup_and_prune(self._clock())
+                self.store.flush_telemetry(self._clock(), force=False)
             except Exception:
                 pass
-            self._stop.wait(timeout=60.0)
 
     def _evo_loop(self) -> None:
         while not self._stop.is_set():
@@ -835,6 +838,7 @@ class MirageDaemon:
             "desired_serving": self.leases.get_desired_serving(),
             "health": self.health.latest,
             "gateway": self.gateway_status(),
+            "disk_endurance": self.store.disk_endurance_status(),
             "usage_24h": usage_24h["summary"],
             "idle_minutes": round(self.health.idle_minutes(now), 2),
             "hosts": hosts,

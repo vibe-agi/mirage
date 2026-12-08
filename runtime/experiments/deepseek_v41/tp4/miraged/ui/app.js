@@ -961,6 +961,27 @@
 
   function renderOps() {
     const leases = state.leases || { active: null, desired_serving: null, history: [] };
+    const de = (state.overview && state.overview.disk_endurance) || null;
+    const diskCard = de ? `
+      <div class="card">
+        <div class="card-head">
+          <h2>NVMe Endurance &amp; Disk Write Level</h2>
+          <span class="pill ok">level: ${esc(de.level)} (${esc((de.config || {}).est_mb_per_day || "")})</span>
+        </div>
+        <div class="muted" style="margin-bottom:10px">${esc((de.config || {}).desc || "")}</div>
+        <div class="kpi-row" style="margin-bottom:12px">
+          <div class="kpi"><div class="label">Process SSD Writes</div><div class="val">${de.process_write_mb != null ? fmtNum(de.process_write_mb, 2) + " MB" : "—"}</div><div class="sub">since miraged start</div></div>
+          <div class="kpi"><div class="label">DB + WAL Size</div><div class="val">${fmtNum(de.db_mb, 2)} + ${fmtNum(de.wal_mb, 2)} MB</div><div class="sub">SQLite WAL (temp in RAM)</div></div>
+          <div class="kpi"><div class="label">RAM Ring Buffer</div><div class="val">${esc(de.ram_points_buffered || 0)} pts</div><div class="sub">${esc(de.ram_series_count || 0)} series (0 SSD I/O)</div></div>
+          <div class="kpi"><div class="label">Batched Flushes</div><div class="val">${esc((de.stats && de.stats.flushes) || 0)}</div><div class="sub">t1: ${esc((de.stats && de.stats.rows_t1) || 0)} · t2: ${esc((de.stats && de.stats.rows_t2) || 0)}</div></div>
+        </div>
+        <div class="chip-row">
+          ${["ram_only", "minimal", "low", "standard"].map((lvl) => {
+            const info = (de.levels && de.levels[lvl]) || {};
+            return `<button class="btn ${de.level === lvl ? "primary" : ""}" data-disk-level="${esc(lvl)}" title="${esc(info.desc || "")}">${esc(info.label || lvl)}</button>`;
+          }).join("")}
+        </div>
+      </div>` : "";
     const lRows = (leases.history || []).map((l) => `
       <tr>
         <td class="mono">${esc(l.lease_id)}</td>
@@ -981,6 +1002,7 @@
       </tr>`).join("");
 
     $("#view-ops").innerHTML = `
+      ${diskCard}
       <div class="card">
         <div class="card-head"><h2>Cluster GPU Leases &amp; Thermal Ceiling Guard</h2></div>
         <form id="form-lease" class="form-grid" style="margin-bottom:12px">
@@ -1344,6 +1366,15 @@
   }
 
   function bindOpsActions() {
+    document.querySelectorAll("[data-disk-level]").forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          const r = await apiWrite("PUT", "/api/settings/disk", { level: btn.dataset.diskLevel, actor: "studio" });
+          toast(`Disk write level set to ${r.disk_endurance.level}`);
+          await refreshAll();
+        } catch (e) { toast(e.message); }
+      };
+    });
     const form = $("#form-lease");
     if (form) {
       form.onsubmit = async (ev) => {

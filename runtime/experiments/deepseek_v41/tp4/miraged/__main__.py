@@ -29,6 +29,7 @@ def _cmd_serve(argv: list[str]) -> int:
     ap.add_argument("--min-free-gib", type=float, default=64.0, help="Min MemAvailable GiB after stop")
     ap.add_argument("--no-collect", action="store_true", help="Serve stored DB without SSH probes")
     ap.add_argument("--read-only", action="store_true", help="Disable live cluster mutations")
+    ap.add_argument("--disk-write-level", default="", choices=["", "ram_only", "minimal", "low", "standard"], help="NVMe endurance mode (default: low)")
     args = ap.parse_args(argv)
 
     cluster = load_cluster(args.cluster)
@@ -42,6 +43,7 @@ def _cmd_serve(argv: list[str]) -> int:
         min_free_gib=args.min_free_gib,
         collect=not args.no_collect,
         control_enabled=not args.read_only,
+        disk_write_level=args.disk_write_level or None,
     )
     server = make_server(daemon, host, int(port_str))
     gw_server = None

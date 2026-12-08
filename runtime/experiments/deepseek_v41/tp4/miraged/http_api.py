@@ -186,6 +186,21 @@ def make_handler(daemon: MirageDaemon):
                 since = time.time() - hours * 3600.0
                 return 200, {"hours": hours, "tokens": daemon.store.token_summary(since)}
 
+            if method == "GET" and path == "/api/settings/disk":
+                return 200, {"disk_endurance": daemon.store.disk_endurance_status()}
+
+            if method == "PUT" and path == "/api/settings/disk":
+                status = daemon.store.set_disk_write_level(body.get("level", ""))
+                daemon.store.audit(
+                    actor=body.get("actor", "operator"),
+                    action="disk_write_level_set",
+                    resource_kind="settings",
+                    resource_id="disk_write_level",
+                    outcome=status["level"],
+                    detail={"level": status["level"]},
+                )
+                return 200, {"disk_endurance": status}
+
             if method == "GET" and path == "/api/usage":
                 hours = float((query.get("hours") or ["24"])[0])
                 tenant_id = (query.get("tenant_id") or [""])[0] or None
