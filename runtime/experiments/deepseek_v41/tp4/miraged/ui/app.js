@@ -13,6 +13,10 @@
     audit: [],
     selectedJobId: null,
     jobLogText: "",
+    modelsTab: "installed",
+    modelSearch: "",
+    expandedModelId: null,
+    exl3InspectResult: null,
     effortSimResult: null,
     exl3EstResult: null,
     rangeHours: 1,
@@ -24,6 +28,11 @@
   const fmtTs = (ts) => (ts ? new Date(ts * 1000).toISOString().replace("T", " ").slice(5, 19) + "Z" : "—");
   const fmtNum = (v, d = 1) => (v == null || Number.isNaN(Number(v)) ? "—" : Number(v).toFixed(d));
   const fmtGib = (bytes) => (bytes ? (bytes / 1073741824).toFixed(1) + " GiB" : "0 GiB");
+  const fmtDisk = (gib) => {
+    if (gib == null || Number.isNaN(Number(gib))) return "—";
+    const g = Number(gib);
+    return g >= 1024 ? (g / 1024).toFixed(2) + " TiB" : g.toFixed(0) + " GiB";
+  };
 
   function toast(msg) {
     const el = $("#toast");
@@ -104,10 +113,14 @@
     const desired = ov.desired_serving ? ov.desired_serving.recipe_id : "unset";
     const hostCards = (ov.hosts || []).map((node) => {
       const gov = node.governor || {};
+      const cpu = node.cpu || {};
+      const disk = node.disk || {};
       const memUsed = node.mem.used_gib || 0;
       const memTot = node.mem.total_gib || 128;
       const pct = Math.min(100, (memUsed / memTot) * 100);
       const barCls = pct > 90 ? "err" : pct > 80 ? "warn" : "ok";
+      const diskPct = disk.root_used_pct != null ? Math.min(100, disk.root_used_pct) : 0;
+      const diskCls = diskPct > 88 ? "err" : diskPct > 75 ? "warn" : "ok";
       const lockTxt = node.gpu_lock && node.gpu_lock.locked ? "LOCKED" : "free";
       return `
         <div class="card">
@@ -117,20 +130,26 @@
           </div>
           <div class="kpi-row">
             <div class="kpi"><div class="label">GPU / Board</div><div class="val">${fmtNum(node.gpu.temp_c, 0)}° / ${fmtNum(gov.board_c ?? node.temps.board_max_c, 0)}°C</div></div>
-            <div class="kpi"><div class="label">SM / Cap</div><div class="val">${fmtNum(node.gpu.sm_mhz, 0)} / ${esc(gov.cap_mhz ?? "—")}</div></div>
+            <div class="kpi"><div class="label">GPU SM / Cap</div><div class="val">${fmtNum(node.gpu.sm_mhz, 0)} / ${esc(gov.cap_mhz ?? "—")}</div></div>
             <div class="kpi"><div class="label">Power</div><div class="val">${fmtNum(node.gpu.power_w, 0)} W</div></div>
+            <div class="kpi"><div class="label">CPU Util / Freq</div><div class="val">${fmtNum(cpu.util_pct, 1)}% · ${fmtNum(cpu.freq_avg_mhz, 0)}</div></div>
             <div class="kpi"><div class="label">MemAvail</div><div class="val">${fmtNum(node.mem.available_gib, 1)} GiB</div></div>
+            <div class="kpi"><div class="label">Disk Free</div><div class="val">${fmtDisk(disk.root_free_gib)} / ${fmtDisk(disk.root_total_gib)}</div></div>
           </div>
+          <div class="muted" style="font-size:11px;margin-top:4px">RAM ${fmtNum(memUsed, 1)} / ${fmtNum(memTot, 0)} GiB (${pct.toFixed(0)}%)</div>
           <div class="bar-track"><div class="bar-fill ${barCls}" style="width:${pct.toFixed(0)}%"></div></div>
-          <div class="chip-row">
-            <span class="pill">cpu load ${fmtNum(node.cpu.load1, 2)}</span>
+          <div class="muted" style="font-size:11px;margin-top:6px">NVMe Disk ${disk.root_used_pct != null ? `${disk.root_used_pct.toFixed(0)}% used · ${fmtDisk(disk.root_free_gib)} free` : "—"}</div>
+          <div class="bar-track"><div class="bar-fill ${diskCls}" style="width:${diskPct.toFixed(0)}%"></div></div>
+          <div class="chip-row" style="margin-top:8px">
+            <span class="pill">load ${fmtNum(cpu.load1, 2)}</span>
+            <span class="pill">cpu max ${fmtNum(cpu.freq_max_mhz, 0)} MHz</span>
             <span class="pill">gpu.lock ${lockTxt}</span>
             ${gov.reason ? `<span class="pill">${esc(gov.reason)}</span>` : ""}
           </div>
         </div>`;
     }).join("");
 
-    const quickBtns = (ov.recipes || []).map((r) => {
+    const quickBtns = (ov.recipes || []).filter((r) => r.status === "active").map((r) => {
       const active = r.recipe_id === ov.active_recipe_id;
       return `<button class="btn ${active ? "primary" : ""}" data-activate="${esc(r.recipe_id)}" ${!ov.control_enabled ? "disabled" : ""}>${esc(r.label)}</button>`;
     }).join("");
@@ -159,14 +178,20 @@
 
       <div class="card">
         <div class="card-head">
-          <h2>Live Telemetry</h2>
+          <h2>Live Telemetry (4× Spark)</h2>
           <div class="chip-row">
             ${[0.25, 1, 6, 24].map((hr) => `<button class="btn ${state.rangeHours === hr ? "primary" : ""}" data-range="${hr}">${hr < 1 ? "15m" : hr + "h"}</button>`).join("")}
           </div>
         </div>
         <div class="grid-2">
           <div><div class="muted" style="margin-bottom:4px">GPU Temperature (°C)</div><div id="chart-temp" class="chart-wrap"></div></div>
+          <div><div class="muted" style="margin-bottom:4px">Board Temperature (°C)</div><div id="chart-board" class="chart-wrap"></div></div>
+          <div><div class="muted" style="margin-bottom:4px">GPU SM Clock (MHz)</div><div id="chart-sm" class="chart-wrap"></div></div>
+          <div><div class="muted" style="margin-bottom:4px">Thermal Governor Cap (MHz)</div><div id="chart-cap" class="chart-wrap"></div></div>
+          <div><div class="muted" style="margin-bottom:4px">CPU Utilization (%)</div><div id="chart-cpu" class="chart-wrap"></div></div>
+          <div><div class="muted" style="margin-bottom:4px">CPU Frequency Avg (MHz)</div><div id="chart-cpufreq" class="chart-wrap"></div></div>
           <div><div class="muted" style="margin-bottom:4px">MemAvailable (GiB)</div><div id="chart-mem" class="chart-wrap"></div></div>
+          <div><div class="muted" style="margin-bottom:4px">GPU Power Draw (W)</div><div id="chart-power" class="chart-wrap"></div></div>
         </div>
       </div>
     `;
@@ -179,12 +204,23 @@
     const hosts = state.overview.cluster.hosts;
     const now = Date.now() / 1000;
     const from = now - state.rangeHours * 3600;
-    const tempNames = hosts.map((h) => `${h}/gpu/temp_c`);
-    const memNames = hosts.map((h) => `${h}/mem/available_gib`);
+    const chartDefs = [
+      ["#chart-temp", "gpu/temp_c", "°C"],
+      ["#chart-board", "governor/board_c", "°C"],
+      ["#chart-sm", "gpu/sm_mhz", " MHz"],
+      ["#chart-cap", "governor/cap_mhz", " MHz"],
+      ["#chart-cpu", "cpu/util_pct", "%"],
+      ["#chart-cpufreq", "cpu/freq_avg_mhz", " MHz"],
+      ["#chart-mem", "mem/available_gib", " GiB"],
+      ["#chart-power", "gpu/power_w", " W"],
+    ];
+    const allNames = [];
+    for (const [, metric] of chartDefs) for (const h of hosts) allNames.push(`${h}/${metric}`);
     try {
-      const data = await apiGet(`/api/telemetry/series?names=${encodeURIComponent(tempNames.concat(memNames).join(","))}&from=${from}&to=${now}&points=240`);
-      drawChart("#chart-temp", hosts, tempNames, data.series, "°C");
-      drawChart("#chart-mem", hosts, memNames, data.series, "GiB");
+      const data = await apiGet(`/api/telemetry/series?names=${encodeURIComponent(allNames.join(","))}&from=${from}&to=${now}&points=240`);
+      for (const [sel, metric, unit] of chartDefs) {
+        drawChart(sel, hosts, hosts.map((h) => `${h}/${metric}`), data.series, unit);
+      }
     } catch (_) {
       /* ignore transient fetch errors */
     }
@@ -216,110 +252,189 @@
     }, [xs, ...ys], el);
   }
 
+  function fmtCtx(n) {
+    if (!n) return "—";
+    if (n >= 1048576) return Math.round(n / 1048576) + "M";
+    if (n >= 1024) return Math.round(n / 1024) + "K";
+    return String(n);
+  }
+
   function renderModels() {
     const ov = state.overview;
     if (!ov) return;
-    const cards = (ov.recipes || []).map((r) => {
-      const adm = r.admission || {};
-      const live = r.live || {};
-      const r0 = (adm.per_rank_gib && adm.per_rank_gib[0]) || { used_gib: 0, host_ram_gib: 128 };
-      const pct = Math.min(100, (r0.used_gib / (r0.host_ram_gib || 128)) * 100);
-      const isAct = r.recipe_id === ov.active_recipe_id;
+    const allRecipes = ov.recipes || [];
+    const installedRecipes = allRecipes.filter((r) => r.status === "active");
+    const artById = Object.fromEntries((state.artifacts || []).map((a) => [a.artifact_id, a]));
+
+    const freeList = (ov.hosts || []).map((n) => (n.disk || {}).root_free_gib).filter((v) => v != null);
+    const minFree = freeList.length ? Math.min(...freeList) : null;
+    const diskNodes = (ov.hosts || []).map((n) => {
+      const d = n.disk || {};
+      const pct = d.root_used_pct != null ? Math.min(100, d.root_used_pct) : 0;
+      const cls = pct > 88 ? "err" : pct > 75 ? "warn" : "ok";
       return `
-        <div class="card">
-          <div class="card-head">
-            <div>
-              <h3>${esc(r.label)}</h3>
-              <div class="mono muted">${esc(r.recipe_id)} · ${esc(r.served_model)}</div>
-            </div>
-            <div class="chip-row">
-              <span class="pill ${isAct ? "ok" : ""}">${isAct ? "ACTIVE" : `${live.running || 0}/${live.of || 0}`}</span>
-              <span class="pill ${adm.admitted ? "ok" : "err"}">${adm.admitted ? "Rule-H PASS" : "Rule-H BLOCK"}</span>
-              <button class="btn primary" data-activate="${esc(r.recipe_id)}" ${!ov.control_enabled ? "disabled" : ""}>Activate</button>
-            </div>
-          </div>
-          <div class="chip-row">
-            <span class="pill">base: ${esc(r.base_artifact_id)}</span>
-            ${r.overlay_artifact_id ? `<span class="pill accent">overlay: ${esc(r.overlay_artifact_id)}</span>` : ""}
-            ${r.drafter_artifact_id ? `<span class="pill ok">drafter: ${esc(r.drafter_artifact_id)}</span>` : ""}
-            <span class="pill">ctx: ${esc(r.runtime_profile.max_context)} · slots: ${esc(r.runtime_profile.slots)}</span>
-          </div>
-          <div class="muted">${esc(adm.reason || "")}</div>
-          <div class="bar-track"><div class="bar-fill ${adm.admitted ? "ok" : "err"}" style="width:${pct.toFixed(0)}%"></div></div>
+        <div class="kpi" style="min-width:190px;flex:1">
+          <div class="label">${esc(n.host)} (r${n.rank}) NVMe</div>
+          <div class="val" style="font-size:15px">${fmtDisk(d.root_free_gib)} free <span class="muted" style="font-size:12px">/ ${fmtDisk(d.root_total_gib)}</span></div>
+          <div class="bar-track"><div class="bar-fill ${cls}" style="width:${pct.toFixed(0)}%"></div></div>
         </div>`;
     }).join("");
 
-    const artRows = (state.artifacts || []).map((a) => `
-      <tr>
-        <td class="mono">${esc(a.artifact_id)}</td>
-        <td><span class="pill">${esc(a.kind)}</span></td>
-        <td>${esc(a.name)}<div class="mono muted">${esc(a.source_uri)}</div></td>
-        <td class="mono">${esc(a.sha256.slice(0, 14))}…</td>
-        <td>${fmtGib(a.size_bytes)}</td>
-        <td><span class="pill ${pillClass(a.acceptance_status)}">${esc(a.acceptance_status)}</span></td>
-        <td><button class="btn" data-verify-art="${esc(a.artifact_id)}" data-sha="${esc(a.sha256)}">Verify</button></td>
-      </tr>`).join("");
-
-    const tierRows = (ov.effort_tiers || []).map((t) => `
-      <tr>
-        <td class="mono">${esc(t.model_family)}</td>
-        <td><span class="pill ${t.effort_level === "max" ? "ok" : t.effort_level === "xhigh" ? "accent" : ""}">${esc(t.effort_level)}</span></td>
-        <td class="mono">${esc(t.recipe_id)}</td>
-        <td><span class="pill ${t.precision_mode === "full" ? "ok" : t.precision_mode === "exl3" ? "accent" : ""}">${esc(t.precision_mode)}</span></td>
-        <td class="mono">${fmtNum(t.bpw_target, 2)} bpw</td>
-        <td>${esc(t.thinking_budget)}%</td>
-        <td class="mono muted">${esc(t.switch_policy)}</td>
-      </tr>`).join("");
-
-    const sim = state.effortSimResult;
-    const est = state.exl3EstResult;
-
-    $("#view-models").innerHTML = `
-      <div class="grid-2">${cards}</div>
-      <div class="card">
-        <div class="card-head">
-          <h2>Effort-Bound Precision &amp; EXL3 Tiering</h2>
-          <span class="pill accent">max = Full Lossless · xhigh = EXL3 4bpw · Giant 1.1T = EXL3 3.08-3.5bpw</span>
+    const subBar = `
+      <div class="subtabs">
+        <div class="subtab-group">
+          <button class="subtab ${state.modelsTab === "installed" ? "active" : ""}" data-models-tab="installed">Installed Models (${installedRecipes.length})</button>
+          <button class="subtab ${state.modelsTab === "download" ? "active" : ""}" data-models-tab="download">Download &amp; Import</button>
+          <button class="subtab ${state.modelsTab === "effort" ? "active" : ""}" data-models-tab="effort">Effort Tiers</button>
+          <button class="subtab ${state.modelsTab === "artifacts" ? "active" : ""}" data-models-tab="artifacts">Artifacts (${state.artifacts.length})</button>
         </div>
-        <table style="margin-bottom:14px">
-          <thead><tr><th>Model Family</th><th>Effort</th><th>Target Recipe</th><th>Precision</th><th>Bitrate</th><th>Think Budget</th><th>Switch Policy</th></tr></thead>
-          <tbody>${tierRows || '<tr><td colspan="7" class="muted">No effort tiers configured</td></tr>'}</tbody>
-        </table>
-        <div class="grid-2">
-          <div>
-            <h3 style="margin-bottom:8px">Effort Request Router Simulator</h3>
-            <form id="form-effort-sim" class="form-grid">
-              <div class="field"><label>Model Family</label>
-                <select name="model_family">
-                  <option value="glm53_flash">glm53_flash</option>
-                  <option value="ergo_1t">ergo_1t (1.1T Giant)</option>
-                  <option value="deepseek_v41">deepseek_v41</option>
-                </select>
-              </div>
-              <div class="field"><label>Effort Level</label>
-                <select name="effort">
-                  <option value="max">max</option>
-                  <option value="xhigh" selected>xhigh</option>
-                  <option value="high">high</option>
-                  <option value="medium">medium</option>
-                  <option value="low">low</option>
-                </select>
-              </div>
-              <div class="field"><label>Tenant ID (optional)</label><input name="tenant_id" placeholder="shared / zhangsan"></div>
-              <div class="field" style="align-self:end"><button class="btn primary" type="submit">Simulate Route</button></div>
-            </form>
-            ${sim ? `
-              <div class="chip-row" style="margin-top:8px">
-                <span class="pill ${sim.action === "route_direct" ? "ok" : "warn"}">${esc(sim.action)}</span>
-                <span class="pill accent">${esc(sim.precision_mode)} · ${fmtNum(sim.bpw_target, 2)} bpw</span>
-                <span class="pill">target: ${esc(sim.target_recipe_id)}</span>
-                <span class="pill">served: ${esc(sim.served_recipe_id)}</span>
-                <span class="pill">think: ${esc(sim.thinking_budget)}%</span>
-              </div>
-              <div class="muted" style="margin-top:6px">${esc(sim.reason)}</div>` : ""}
+        <div class="chip-row" style="margin:0">
+          <span class="pill ${minFree != null && minFree < 250 ? "warn" : "ok"}">Min Disk Free: ${fmtDisk(minFree)}</span>
+          ${state.modelsTab !== "download" ? `<button class="btn primary" data-models-tab="download">+ Download / Import</button>` : ""}
+        </div>
+      </div>`;
+
+    let bodyHtml = "";
+
+    if (state.modelsTab === "installed") {
+      const q = (state.modelSearch || "").trim().toLowerCase();
+      const filtered = installedRecipes.filter((r) => {
+        if (!q) return true;
+        return (
+          r.label.toLowerCase().includes(q) ||
+          r.recipe_id.toLowerCase().includes(q) ||
+          r.model_family.toLowerCase().includes(q) ||
+          String((r.runtime_profile || {}).format || "").toLowerCase().includes(q)
+        );
+      });
+
+      const rows = filtered.map((r) => {
+        const adm = r.admission || {};
+        const live = r.live || {};
+        const rp = r.runtime_profile || {};
+        const r0 = (adm.per_rank_gib && adm.per_rank_gib[0]) || { used_gib: 0, host_ram_gib: 128 };
+        const pct = Math.min(100, (r0.used_gib / (r0.host_ram_gib || 128)) * 100);
+        const isAct = r.recipe_id === ov.active_recipe_id;
+        const expanded = state.expandedModelId === r.recipe_id;
+        const baseArt = artById[r.base_artifact_id];
+        const ovArt = r.overlay_artifact_id ? artById[r.overlay_artifact_id] : null;
+        const drArt = r.drafter_artifact_id ? artById[r.drafter_artifact_id] : null;
+        return `
+          <tr>
+            <td>
+              <strong>${esc(r.label)}</strong>
+              <div class="mono muted">${esc(r.served_model)} · ${esc(r.recipe_id)}</div>
+            </td>
+            <td>
+              <span class="pill accent">${esc(String(rp.format || "fp8").toUpperCase())}</span>
+              <span class="pill">${fmtCtx(rp.max_context)} ctx · ${esc(rp.slots || 1)} slot</span>
+            </td>
+            <td style="min-width:190px">
+              <div class="mono">${fmtNum(r0.used_gib, 1)} / ${fmtNum(r0.host_ram_gib, 0)} GiB <span class="muted">(+${fmtNum(adm.min_headroom_gib, 1)} free)</span></div>
+              <div class="bar-track"><div class="bar-fill ${adm.admitted ? "ok" : "err"}" style="width:${pct.toFixed(0)}%"></div></div>
+            </td>
+            <td>
+              <span class="pill ${isAct ? "ok" : ""}">${isAct ? "RUNNING 4/4" : `stopped (${live.running || 0}/${live.of || 4})`}</span>
+            </td>
+            <td style="white-space:nowrap">
+              <button class="btn ${isAct ? "" : "primary"}" data-activate="${esc(r.recipe_id)}" ${isAct || !ov.control_enabled ? "disabled" : ""}>${isAct ? "Active" : "Start / Switch"}</button>
+              <button class="btn" data-toggle-model="${esc(r.recipe_id)}">${expanded ? "Hide" : "Details"}</button>
+            </td>
+          </tr>
+          ${expanded ? `
+            <tr class="detail-row">
+              <td colspan="5">
+                <div class="detail-grid">
+                  <div>
+                    <div class="muted">Base Weights</div>
+                    <div class="mono">${esc(baseArt ? baseArt.name : r.base_artifact_id)}</div>
+                    <div class="mono muted">${esc(baseArt ? `${baseArt.source_uri} (${fmtGib(baseArt.size_bytes)})` : "")}</div>
+                  </div>
+                  <div>
+                    <div class="muted">Overlay / Drafter</div>
+                    <div class="mono">${ovArt ? `Overlay: ${esc(ovArt.name)}` : "Overlay: none"}</div>
+                    <div class="mono">${drArt ? `Drafter: ${esc(drArt.name)}` : "Drafter: none"}</div>
+                  </div>
+                  <div>
+                    <div class="muted">Rank-0 Memory Breakdown (Rule-H)</div>
+                    <div class="mono">weights ${fmtNum(r0.weights_gib, 1)} · kv ${fmtNum(r0.kv_gib, 1)} · draft ${fmtNum(r0.drafter_gib, 1)} · ws ${fmtNum(r0.workspace_gib, 1)} · os ${fmtNum(r0.os_baseline_gib, 1)} GiB</div>
+                    <div class="muted">${esc(adm.reason || "")}</div>
+                  </div>
+                </div>
+              </td>
+            </tr>` : ""}`;
+      }).join("");
+
+      bodyHtml = `
+        <div class="card">
+          <div class="card-head">
+            <h2>Cluster NVMe Storage (4× Spark)</h2>
+            <span class="muted">Available space before downloading new weights</span>
           </div>
-          <div>
-            <h3 style="margin-bottom:8px">EXL3 Giant-Model 4× Spark Rule-H Calculator</h3>
+          <div class="kpi-row">${diskNodes}</div>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <h2>Installed Models (${filtered.length})</h2>
+            <input id="input-model-search" class="search-input" type="search" placeholder="Filter models by name or format…" value="${esc(state.modelSearch)}">
+          </div>
+          <table>
+            <thead><tr><th>Model</th><th>Precision &amp; Context</th><th>Cluster Memory (Rank 0)</th><th>Status</th><th>Action</th></tr></thead>
+            <tbody>${rows || '<tr><td colspan="5" class="muted">No matching installed models</td></tr>'}</tbody>
+          </table>
+        </div>`;
+    } else if (state.modelsTab === "download") {
+      const insp = state.exl3InspectResult;
+      const est = state.exl3EstResult;
+      bodyHtml = `
+        <div class="card">
+          <div class="card-head">
+            <h2>Download Model from HuggingFace</h2>
+            <span class="pill ok">Safe Download Budget: ${fmtDisk(minFree)}</span>
+          </div>
+          <form id="form-download" class="form-grid">
+            <div class="field"><label>HuggingFace Repo</label><input name="source_uri" placeholder="hf://org/model-repo" required></div>
+            <div class="field"><label>Revision / Branch</label><input name="revision" value="main"></div>
+            <div class="field"><label>Model Type</label>
+              <select name="artifact_kind">
+                <option value="base_weights">Full Weights (FP8 / BF16 / NVFP4)</option>
+                <option value="exl3_weights">EXL3 Quantized Weights</option>
+                <option value="overlay">Weight Overlay / Patch</option>
+                <option value="drafter">Speculative Drafter</option>
+              </select>
+            </div>
+            <div class="field"><label>Local Path (optional)</label><input name="local_path" placeholder="/home/null/models/..."></div>
+            <div class="field"><label>Display Name</label><input name="name" placeholder="Optional display name"></div>
+            <div class="field" style="align-self:end"><button class="btn primary" type="submit">Queue Download</button></div>
+          </form>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head">
+              <h2>Inspect / Pack Local EXL3 Directory</h2>
+              <span class="pill accent">Zero-RAM Header Scan</span>
+            </div>
+            <form id="form-exl3-local" class="form-grid">
+              <div class="field"><label>Local Checkpoint Dir on Hub</label><input name="checkpoint_dir" placeholder="/home/null/models/my-exl3-model" required></div>
+              <div class="field" style="align-self:end;display:flex;gap:6px">
+                <button class="btn" type="submit" data-exl3-act="inspect">Inspect</button>
+                <button class="btn primary" type="button" id="btn-exl3-pack">Pack TP4</button>
+              </div>
+            </form>
+            ${insp ? `
+              <div class="chip-row" style="margin-top:8px">
+                <span class="pill ${insp.alignment_ok ? "ok" : "err"}">${insp.alignment_ok ? "Hadamard-128 OK" : "Misaligned"}</span>
+                <span class="pill accent">${esc(insp.primary_codebook)} · ${fmtNum(insp.avg_exl3_bpw, 2)} bpw</span>
+                <span class="pill">${esc(insp.exl3_layer_count)} layers · ${fmtNum(insp.total_weight_gib, 1)} GiB</span>
+              </div>` : `<div class="muted" style="margin-top:8px">Reads only safetensors JSON headers; safe on 500+ GB checkpoints.</div>`}
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>EXL3 Giant-Model Capacity Planner</h2>
+              <span class="pill">4× 128 GiB Spark Calculator</span>
+            </div>
             <form id="form-exl3-est" class="form-grid">
               <div class="field"><label>Total Params (B)</label><input type="number" step="10" name="total_params_b" value="1100"></div>
               <div class="field"><label>Active Params (B)</label><input type="number" step="1" name="active_params_b" value="55"></div>
@@ -331,39 +446,91 @@
               <div class="chip-row" style="margin-top:8px">
                 <span class="pill ${est.admitted ? "ok" : "err"}">${est.admitted ? "Rule-H PASS" : "Rule-H REFUSED"}</span>
                 <span class="pill">weights/rank: ${fmtNum(est.weights_per_rank_gib, 1)} GiB</span>
-                <span class="pill">rank0 used: ${fmtNum(est.rank0_used_gib, 1)} / 128 GiB</span>
-                <span class="pill accent">est decode: ~${fmtNum(est.est_decode_tok_s, 1)} tok/s</span>
+                <span class="pill">rank0: ${fmtNum(est.rank0_used_gib, 1)} / 128 GiB</span>
+                <span class="pill accent">~${fmtNum(est.est_decode_tok_s, 1)} tok/s</span>
               </div>
-              <div class="muted" style="margin-top:6px">${esc(est.reason)}</div>` : ""}
+              <div class="muted" style="margin-top:4px">${esc(est.reason)}</div>` : ""}
           </div>
+        </div>`;
+    } else if (state.modelsTab === "effort") {
+      const tierRows = (ov.effort_tiers || []).map((t) => `
+        <tr>
+          <td class="mono">${esc(t.model_family)}</td>
+          <td><span class="pill ${t.effort_level === "max" ? "ok" : t.effort_level === "xhigh" ? "accent" : ""}">${esc(t.effort_level)}</span></td>
+          <td class="mono">${esc(t.recipe_id)}</td>
+          <td><span class="pill ${t.precision_mode === "full" ? "ok" : t.precision_mode === "exl3" ? "accent" : ""}">${esc(t.precision_mode)}</span></td>
+          <td class="mono">${fmtNum(t.bpw_target, 2)} bpw</td>
+          <td>${esc(t.thinking_budget)}%</td>
+          <td class="mono muted">${esc(t.switch_policy)}</td>
+        </tr>`).join("");
+      const families = Array.from(new Set((ov.effort_tiers || []).map((t) => t.model_family)));
+      const sim = state.effortSimResult;
+      bodyHtml = `
+        <div class="card">
+          <div class="card-head">
+            <h2>Effort-Bound Precision Ladder</h2>
+            <span class="muted">Maps effort (max / xhigh / high / medium / low) to installed serving stacks</span>
+          </div>
+          <table>
+            <thead><tr><th>Model Family</th><th>Effort</th><th>Target Model</th><th>Precision</th><th>Bitrate</th><th>Think Budget</th><th>Switch Policy</th></tr></thead>
+            <tbody>${tierRows || '<tr><td colspan="7" class="muted">No effort tiers configured</td></tr>'}</tbody>
+          </table>
         </div>
-      </div>
-      <div class="card">
-        <div class="card-head"><h2>Download / Register Model Artifact</h2></div>
-        <form id="form-download" class="form-grid">
-          <div class="field"><label>Source URI / HF Repo</label><input name="source_uri" placeholder="hf://org/model-repo" required></div>
-          <div class="field"><label>Revision</label><input name="revision" value="main"></div>
-          <div class="field"><label>Artifact Kind</label>
-            <select name="artifact_kind">
-              <option value="base_weights">base_weights</option>
-              <option value="exl3_weights">exl3_weights</option>
-              <option value="overlay">overlay</option>
-              <option value="drafter">drafter</option>
-              <option value="rank_package">rank_package</option>
-              <option value="engine_release">engine_release</option>
-            </select>
+        <div class="card">
+          <div class="card-head"><h2>Route Simulator</h2></div>
+          <form id="form-effort-sim" class="form-grid">
+            <div class="field"><label>Model Family</label>
+              <select name="model_family">
+                ${(families.length ? families : ["glm53_flash", "deepseek_v41"]).map((f) => `<option value="${esc(f)}">${esc(f)}</option>`).join("")}
+              </select>
+            </div>
+            <div class="field"><label>Effort Level</label>
+              <select name="effort">
+                <option value="max">max</option>
+                <option value="xhigh" selected>xhigh</option>
+                <option value="high">high</option>
+                <option value="medium">medium</option>
+                <option value="low">low</option>
+              </select>
+            </div>
+            <div class="field"><label>Tenant ID (optional)</label><input name="tenant_id" placeholder="shared / zhangsan"></div>
+            <div class="field" style="align-self:end"><button class="btn primary" type="submit">Test Route</button></div>
+          </form>
+          ${sim ? `
+            <div class="chip-row" style="margin-top:8px">
+              <span class="pill ${sim.action === "route_direct" ? "ok" : "warn"}">${esc(sim.action)}</span>
+              <span class="pill accent">${esc(sim.precision_mode)} · ${fmtNum(sim.bpw_target, 2)} bpw</span>
+              <span class="pill">target: ${esc(sim.target_recipe_id)}</span>
+              <span class="pill">served: ${esc(sim.served_recipe_id)}</span>
+              <span class="pill">think: ${esc(sim.thinking_budget)}%</span>
+            </div>
+            <div class="muted" style="margin-top:4px">${esc(sim.reason)}</div>` : ""}
+        </div>`;
+    } else {
+      const artRows = (state.artifacts || []).map((a) => `
+        <tr>
+          <td class="mono">${esc(a.artifact_id)}</td>
+          <td><span class="pill">${esc(a.kind)}</span></td>
+          <td>${esc(a.name)}<div class="mono muted">${esc(a.source_uri)}</div></td>
+          <td class="mono">${esc(a.sha256.slice(0, 14))}…</td>
+          <td>${fmtGib(a.size_bytes)}</td>
+          <td><span class="pill ${pillClass(a.acceptance_status)}">${esc(a.acceptance_status)}</span></td>
+          <td><button class="btn" data-verify-art="${esc(a.artifact_id)}" data-sha="${esc(a.sha256)}">Verify</button></td>
+        </tr>`).join("");
+      bodyHtml = `
+        <div class="card">
+          <div class="card-head">
+            <h2>Content-Addressed Artifact Ledger (${state.artifacts.length})</h2>
+            <span class="muted">SHA256 provenance &amp; incremental acceptance records</span>
           </div>
-          <div class="field"><label>Display Name</label><input name="name" placeholder="Optional label"></div>
-          <div class="field" style="align-self:end"><button class="btn primary" type="submit">Submit Download Job</button></div>
-        </form>
-      </div>
-      <div class="card">
-        <div class="card-head"><h2>Content-Addressed Artifact Ledger (${state.artifacts.length})</h2></div>
-        <table>
-          <thead><tr><th>ID</th><th>Kind</th><th>Name / URI</th><th>SHA256</th><th>Size</th><th>Acceptance</th><th>Action</th></tr></thead>
-          <tbody>${artRows || '<tr><td colspan="7" class="muted">No artifacts</td></tr>'}</tbody>
-        </table>
-      </div>`;
+          <table>
+            <thead><tr><th>ID</th><th>Kind</th><th>Name / Source</th><th>SHA256</th><th>Size</th><th>Acceptance</th><th>Action</th></tr></thead>
+            <tbody>${artRows || '<tr><td colspan="7" class="muted">No artifacts</td></tr>'}</tbody>
+          </table>
+        </div>`;
+    }
+
+    $("#view-models").innerHTML = subBar + bodyHtml;
     bindModelsActions();
   }
 
@@ -616,6 +783,31 @@
   }
 
   function bindModelsActions() {
+    document.querySelectorAll("[data-models-tab]").forEach((btn) => {
+      btn.onclick = () => {
+        state.modelsTab = btn.dataset.modelsTab;
+        renderModels();
+      };
+    });
+    const search = $("#input-model-search");
+    if (search) {
+      search.oninput = () => {
+        state.modelSearch = search.value;
+        renderModels();
+        const next = $("#input-model-search");
+        if (next) {
+          next.focus();
+          next.setSelectionRange(next.value.length, next.value.length);
+        }
+      };
+    }
+    document.querySelectorAll("[data-toggle-model]").forEach((btn) => {
+      btn.onclick = () => {
+        const rid = btn.dataset.toggleModel;
+        state.expandedModelId = state.expandedModelId === rid ? null : rid;
+        renderModels();
+      };
+    });
     document.querySelectorAll("[data-activate]").forEach((btn) => {
       btn.onclick = () => activateRecipe(btn.dataset.activate);
     });
@@ -628,6 +820,30 @@
         } catch (e) { toast(e.message); }
       };
     });
+    const exlLocal = $("#form-exl3-local");
+    if (exlLocal) {
+      exlLocal.onsubmit = async (ev) => {
+        ev.preventDefault();
+        const fd = new FormData(exlLocal);
+        try {
+          const r = await apiWrite("POST", "/api/exl3/inspect", { checkpoint_dir: fd.get("checkpoint_dir") });
+          state.exl3InspectResult = r.inspection;
+          renderModels();
+        } catch (e) { toast(e.message); }
+      };
+      const packBtn = $("#btn-exl3-pack");
+      if (packBtn) {
+        packBtn.onclick = async () => {
+          const dir = exlLocal.querySelector("input[name='checkpoint_dir']").value.trim();
+          if (!dir) { toast("Enter checkpoint directory first"); return; }
+          try {
+            const r = await apiWrite("POST", "/api/exl3/pack", { checkpoint_dir: dir, actor: "studio" });
+            toast(`EXL3 TP4 pack job queued: ${r.job.job_id}`);
+            await refreshAll();
+          } catch (e) { toast(e.message); }
+        };
+      }
+    }
     const effForm = $("#form-effort-sim");
     if (effForm) {
       effForm.onsubmit = async (ev) => {
@@ -671,6 +887,7 @@
             source_uri: fd.get("source_uri"),
             revision: fd.get("revision"),
             artifact_kind: fd.get("artifact_kind"),
+            local_path: fd.get("local_path") || null,
             name: fd.get("name") || fd.get("source_uri"),
             dry_run: true,
           });

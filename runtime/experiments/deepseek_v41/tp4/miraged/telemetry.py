@@ -131,6 +131,7 @@ class HostDeriver:
         self.governor: dict[str, Any] | None = None
         self.gpu_lock: dict[str, Any] | None = None
         self.intake: dict[str, Any] | None = None
+        self.last_cpu_util_pct: float | None = None
         self.last_ts: float = 0.0
 
     @staticmethod
@@ -196,7 +197,9 @@ class HostDeriver:
             dtot = self._delta(c.get("jiffies_total"), pc.get("jiffies_total"))
             didle = self._delta(c.get("jiffies_idle"), pc.get("jiffies_idle"))
             if dtot:
-                put("cpu/util_pct", 100.0 * (dtot - (didle or 0.0)) / dtot)
+                util = 100.0 * (dtot - (didle or 0.0)) / dtot
+                self.last_cpu_util_pct = round(util, 1)
+                put("cpu/util_pct", util)
 
         m = sample.get("mem") or {}
         if "MemAvailable" in m and "MemTotal" in m:
@@ -272,6 +275,21 @@ class HostDeriver:
         nvmes = [float(v) for k, v in temps.items() if k.startswith("nvme")]
         mem_tot = float(m.get("MemTotal") or 0) / GIB
         mem_avail = float(m.get("MemAvailable") or 0) / GIB
+        raw_cpu = s.get("cpu") or {}
+        raw_disk = s.get("disk") or {}
+        disk_mounts: dict[str, dict[str, float]] = {}
+        for mnt, d in raw_disk.items():
+            tot_b = float(d.get("total") or 0)
+            free_b = float(d.get("free") or 0)
+            if tot_b > 0:
+                used_b = max(0.0, tot_b - free_b)
+                disk_mounts[mnt] = {
+                    "total_gib": round(tot_b / GIB, 1),
+                    "free_gib": round(free_b / GIB, 1),
+                    "used_gib": round(used_b / GIB, 1),
+                    "used_pct": round(100.0 * used_b / tot_b, 1),
+                }
+        root_disk = disk_mounts.get("/") or (next(iter(disk_mounts.values())) if disk_mounts else {})
         return {
             "host": self.host,
             "rank": self.rank,
@@ -298,8 +316,19 @@ class HostDeriver:
                 "used_gib": round(mem_tot - mem_avail, 2) if mem_tot else None,
             },
             "cpu": {
-                "load1": (s.get("cpu") or {}).get("load1"),
-                "freq_avg_mhz": (s.get("cpu") or {}).get("freq_avg_mhz"),
+                "util_pct": self.last_cpu_util_pct,
+                "load1": raw_cpu.get("load1"),
+                "load5": raw_cpu.get("load5"),
+                "freq_avg_mhz": round(float(raw_cpu["freq_avg_mhz"]), 0) if raw_cpu.get("freq_avg_mhz") is not None else None,
+                "freq_max_mhz": round(float(raw_cpu["freq_max_mhz"]), 0) if raw_cpu.get("freq_max_mhz") is not None else None,
+                "cores": raw_cpu.get("cores"),
+            },
+            "disk": {
+                "mounts": disk_mounts,
+                "root_free_gib": root_disk.get("free_gib"),
+                "root_total_gib": root_disk.get("total_gib"),
+                "root_used_gib": root_disk.get("used_gib"),
+                "root_used_pct": root_disk.get("used_pct"),
             },
             "containers": self.containers,
             "units": self.units,

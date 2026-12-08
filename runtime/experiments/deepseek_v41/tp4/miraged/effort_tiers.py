@@ -203,250 +203,23 @@ class EffortTierRouter:
         return tiers
 
     def seed_defaults(self, cluster: dict[str, Any] | None = None) -> int:
-        """Seed EXL3 recipes (for GLM xhigh/fast + 1.1T Ergo) and default Effort -> Tier ladders."""
+        """Seed default Effort -> Tier ladders bound ONLY to real installed serving recipes.
+
+        Does NOT fabricate non-existent/undownloaded models or EXL3 draft recipes; when the
+        operator downloads or locally quantizes an EXL3 model (via `exl3 pack` / `POST /api/recipes`),
+        tiers can be bound to it immediately via `POST /api/effort/tiers`.
+        """
         if self.store.query_one("SELECT 1 FROM effort_tiers LIMIT 1") is not None:
             return 0
-        hosts = list((cluster or {}).get("host_names") or ["spark-2a59", "spark-33bb", "spark-bc70", "spark-c4e4"])
-        world = len(hosts)
-
-        # Register EXL3 artifacts for (a) GLM-5.3-Flash xhigh/fast tiers and (b) Giant 1.1T Ergo
-        glm_exl3_4 = self.models.register_artifact(
-            artifact_id="art-glm53-exl3-4bpw",
-            kind="exl3_weights",
-            name="RED-SNOW GLM-5.3-Flash EXL3-4.0bpw (MUL1)",
-            source_uri="local:///home/null/glm-native/exl3-4bpw",
-            revision="glm53-exl3-4.0bpw-mul1",
-            sha256="glm53-exl3-4bpw-mul1-spec",
-            size_bytes=168 * (1024 ** 3),
-            hosts=hosts,
-            acceptance_status="unverified",
-            provenance={"format": "exl3", "codebook": "mul1", "bpw": 4.0, "hadamard_block": 128},
-            actor="system",
-        )
-        glm_exl3_3 = self.models.register_artifact(
-            artifact_id="art-glm53-exl3-3bpw",
-            kind="exl3_weights",
-            name="RED-SNOW GLM-5.3-Flash EXL3-3.0bpw (MUL1)",
-            source_uri="local:///home/null/glm-native/exl3-3bpw",
-            revision="glm53-exl3-3.0bpw-mul1",
-            sha256="glm53-exl3-3bpw-mul1-spec",
-            size_bytes=128 * (1024 ** 3),
-            hosts=hosts,
-            acceptance_status="unverified",
-            provenance={"format": "exl3", "codebook": "mul1", "bpw": 3.0, "hadamard_block": 128},
-            actor="system",
-        )
-        ergo_exl3_35 = self.models.register_artifact(
-            artifact_id="art-ergo1t-exl3-3.5bpw",
-            kind="exl3_weights",
-            name="Ergo-1.1T EXL3-3.50bpw (MUL1 · Max Tier)",
-            source_uri="hf://mirage-local/Ergo-1.1T-EXL3-3.50bpw",
-            revision="ergo-1.1t-exl3-3.5bpw",
-            sha256="ergo1t-exl3-3.5bpw-mul1-spec",
-            size_bytes=416 * (1024 ** 3),
-            hosts=hosts,
-            acceptance_status="unverified",
-            provenance={
-                "format": "exl3",
-                "codebook": "mul1",
-                "bpw": 3.5,
-                "total_params_b": 1100.0,
-                "active_params_b": 55.0,
-                "embed_offload_nvme": True,
-                "hadamard_block": 128,
-            },
-            actor="system",
-        )
-        ergo_exl3_30 = self.models.register_artifact(
-            artifact_id="art-ergo1t-exl3-3.08bpw",
-            kind="exl3_weights",
-            name="Ergo-1.1T EXL3-3.08bpw (MUL1 · XHigh Tier)",
-            source_uri="hf://mirage-local/Ergo-1.1T-EXL3-3.08bpw",
-            revision="ergo-1.1t-exl3-3.08bpw",
-            sha256="ergo1t-exl3-3.08bpw-mul1-spec",
-            size_bytes=376 * (1024 ** 3),
-            hosts=hosts,
-            acceptance_status="unverified",
-            provenance={
-                "format": "exl3",
-                "codebook": "mul1",
-                "bpw": 3.08,
-                "total_params_b": 1100.0,
-                "active_params_b": 55.0,
-                "embed_offload_nvme": True,
-                "hadamard_block": 128,
-            },
-            actor="system",
-        )
-
-        glm_drafter_id = "art-glm53-dflash2" if self.models.get_artifact("art-glm53-dflash2") else None
-
-        # Register EXL3 recipes (all verified to satisfy 4-Spark Rule-H!)
-        if self.models.get_recipe("glm53-exl3-xhigh") is None:
-            self.models.save_recipe(
-                recipe_id="glm53-exl3-xhigh",
-                label="RED-SNOW GLM-5.3-Flash · EXL3 4.0bpw (xhigh tier)",
-                model_family="glm53_flash",
-                served_model="red-snow-5.3-flash-exl3-xhigh",
-                base_artifact_id=glm_exl3_4["artifact_id"],
-                drafter_artifact_id=glm_drafter_id,
-                deploy={
-                    "kind": "containers",
-                    "unit": None,
-                    "hosts": hosts,
-                    "containers": [f"glm-exl3-xh-r{r}" for r in range(world)],
-                    "health_mode": "prometheus",
-                    "health_path": "/health",
-                    "metrics_path": "/metrics",
-                    "stop_timeout_s": 30,
-                    "start_timeout_s": 600,
-                    "typical_start_s": 35,
-                },
-                runtime_profile={
-                    "world_size": world,
-                    "format": "exl3",
-                    "codebook": "mul1",
-                    "bpw": 4.0,
-                    "max_context": 1048576,
-                    "slots": 2,
-                    "weights_per_rank_gib": 42.0,
-                    "kv_per_slot_1m_gib": 12.55,  # with M1 IDX_RING=1!
-                    "drafter_gib": 1.8,
-                    "adapter_bank_gib": 0.5,
-                    "workspace_gib": 4.5,
-                    "rank0_extra_gib": 3.0,
-                    "os_baseline_gib": 8.0,
-                    "mem_floor_gib": 8.0,
-                },
-                status="draft",
-                actor="system",
-            )
-        if self.models.get_recipe("glm53-exl3-fast") is None:
-            self.models.save_recipe(
-                recipe_id="glm53-exl3-fast",
-                label="RED-SNOW GLM-5.3-Flash · EXL3 3.0bpw (fast tier)",
-                model_family="glm53_flash",
-                served_model="red-snow-5.3-flash-exl3-fast",
-                base_artifact_id=glm_exl3_3["artifact_id"],
-                drafter_artifact_id=glm_drafter_id,
-                deploy={
-                    "kind": "containers",
-                    "unit": None,
-                    "hosts": hosts,
-                    "containers": [f"glm-exl3-fast-r{r}" for r in range(world)],
-                    "health_mode": "prometheus",
-                    "health_path": "/health",
-                    "metrics_path": "/metrics",
-                    "stop_timeout_s": 30,
-                    "start_timeout_s": 600,
-                    "typical_start_s": 30,
-                },
-                runtime_profile={
-                    "world_size": world,
-                    "format": "exl3",
-                    "codebook": "mul1",
-                    "bpw": 3.0,
-                    "max_context": 1048576,
-                    "slots": 2,
-                    "weights_per_rank_gib": 32.0,
-                    "kv_per_slot_1m_gib": 12.55,
-                    "drafter_gib": 1.8,
-                    "adapter_bank_gib": 0.5,
-                    "workspace_gib": 4.5,
-                    "rank0_extra_gib": 3.0,
-                    "os_baseline_gib": 8.0,
-                    "mem_floor_gib": 8.0,
-                },
-                status="draft",
-                actor="system",
-            )
-        if self.models.get_recipe("ergo-1t-exl3-max") is None:
-            self.models.save_recipe(
-                recipe_id="ergo-1t-exl3-max",
-                label="Ergo 1.1T · EXL3 3.50bpw (4-Spark Max Tier)",
-                model_family="ergo_1t",
-                served_model="ergo-1.1t-exl3-max",
-                base_artifact_id=ergo_exl3_35["artifact_id"],
-                deploy={
-                    "kind": "containers",
-                    "unit": None,
-                    "hosts": hosts,
-                    "containers": [f"ergo-max-r{r}" for r in range(world)],
-                    "health_mode": "prometheus",
-                    "health_path": "/health",
-                    "metrics_path": "/metrics",
-                    "stop_timeout_s": 30,
-                    "start_timeout_s": 900,
-                    "typical_start_s": 75,
-                },
-                runtime_profile={
-                    "world_size": world,
-                    "format": "exl3",
-                    "codebook": "mul1",
-                    "bpw": 3.5,
-                    "max_context": 262144,
-                    "slots": 2,
-                    "weights_per_rank_gib": 96.0,
-                    "disk_offload_gib": 17.0,
-                    "kv_gib_override": 6.0,
-                    "drafter_gib": 0.0,
-                    "adapter_bank_gib": 0.5,
-                    "workspace_gib": 4.5,
-                    "rank0_extra_gib": 2.5,
-                    "os_baseline_gib": 8.0,
-                    "mem_floor_gib": 8.0,
-                },
-                status="draft",
-                actor="system",
-            )
-        if self.models.get_recipe("ergo-1t-exl3-xhigh") is None:
-            self.models.save_recipe(
-                recipe_id="ergo-1t-exl3-xhigh",
-                label="Ergo 1.1T · EXL3 3.08bpw (4-Spark XHigh Tier · 1M Context)",
-                model_family="ergo_1t",
-                served_model="ergo-1.1t-exl3-xhigh",
-                base_artifact_id=ergo_exl3_30["artifact_id"],
-                deploy={
-                    "kind": "containers",
-                    "unit": None,
-                    "hosts": hosts,
-                    "containers": [f"ergo-xh-r{r}" for r in range(world)],
-                    "health_mode": "prometheus",
-                    "health_path": "/health",
-                    "metrics_path": "/metrics",
-                    "stop_timeout_s": 30,
-                    "start_timeout_s": 900,
-                    "typical_start_s": 65,
-                },
-                runtime_profile={
-                    "world_size": world,
-                    "format": "exl3",
-                    "codebook": "mul1",
-                    "bpw": 3.08,
-                    "max_context": 1048576,
-                    "slots": 2,
-                    "weights_per_rank_gib": 86.0,
-                    "disk_offload_gib": 17.0,
-                    "kv_gib_override": 16.0,
-                    "drafter_gib": 0.0,
-                    "adapter_bank_gib": 0.5,
-                    "workspace_gib": 4.5,
-                    "rank0_extra_gib": 2.5,
-                    "os_baseline_gib": 8.0,
-                    "mem_floor_gib": 8.0,
-                },
-                status="draft",
-                actor="system",
-            )
 
         count = 0
-        # Ladder 1: GLM-5.3-Flash — fits full precision -> max=FP8 full, xhigh=EXL3 4bpw, high=NVFP4, med/low=EXL3 3bpw
+        # Ladder 1: GLM-5.3-Flash — bound strictly to real installed FP8 & NVFP4 production stacks
         glm_ladder = [
-            ("max",    "glm53-fp8",         "full",  8.0, 100, 0.35, "prefer_active_fallback", {"note": "满血无损 FP8"}),
-            ("xhigh",  "glm53-exl3-xhigh",  "exl3",  4.0,  85, 0.35, "prefer_active_fallback", {"note": "EXL3 4.0bpw 高精高速"}),
-            ("high",   "glm53-nvfp4-2x1m",  "nvfp4", 4.0,  75, 0.35, "prefer_active_fallback", {"note": "NVFP4 2x1M 平衡"}),
-            ("medium", "glm53-exl3-fast",   "exl3",  3.0,  50, 0.35, "prefer_active_fallback", {"note": "EXL3 3.0bpw 极速"}),
-            ("low",    "glm53-exl3-fast",   "exl3",  3.0,  25, 0.35, "prefer_active_fallback", {"note": "EXL3 3.0bpw 轻量"}),
+            ("max",    "glm53-fp8",         "full",  8.0, 100, 0.35, "prefer_active_fallback", {"note": "满血无损 FP8 (已安装)"}),
+            ("xhigh",  "glm53-nvfp4-2x1m",  "nvfp4", 4.0,  85, 0.25, "prefer_active_fallback", {"note": "高速 NVFP4 2x1M (已安装)"}),
+            ("high",   "glm53-nvfp4-2x1m",  "nvfp4", 4.0,  75, 0.25, "prefer_active_fallback", {"note": "高速 NVFP4 2x1M (已安装)"}),
+            ("medium", "glm53-nvfp4-2x1m",  "nvfp4", 4.0,  50, 0.25, "prefer_active_fallback", {"note": "轻量思考 NVFP4 (已安装)"}),
+            ("low",    "glm53-nvfp4-2x1m",  "nvfp4", 4.0,  25, 0.25, "prefer_active_fallback", {"note": "极速思考 NVFP4 (已安装)"}),
         ]
         for effort, rid, mode, bpw, budget, tau, pol, meta in glm_ladder:
             if self.models.get_recipe(rid) is not None:
@@ -464,7 +237,7 @@ class EffortTierRouter:
                 )
                 count += 1
 
-        # Ladder 2: DeepSeek-V4.1 — full precision on max/xhigh/high
+        # Ladder 2: DeepSeek-V4.1 — real installed production stack
         if self.models.get_recipe("deepseek-v41-1017") is not None:
             for effort, budget in (("max", 100), ("xhigh", 85), ("high", 75), ("medium", 50), ("low", 25)):
                 self.upsert_tier(
@@ -476,31 +249,7 @@ class EffortTierRouter:
                     thinking_budget=budget,
                     verify_tau=0.35,
                     switch_policy="prefer_active_fallback",
-                    metadata={"note": "满血 DeepSeek-V4.1-1017 + Overlay + Engram"},
-                    actor="system",
-                )
-                count += 1
-
-        # Ladder 3: Giant 1.1T Ergo — EXL3 makes 626 GB model fit 4x Spark 512 GB UMA!
-        ergo_ladder = [
-            ("max",    "ergo-1t-exl3-max",   "exl3", 3.50, 100, 0.35, "auto_switch", {"note": "1.1T EXL3 3.50bpw 最高精常驻"}),
-            ("xhigh",  "ergo-1t-exl3-xhigh", "exl3", 3.08,  85, 0.35, "auto_switch", {"note": "1.1T EXL3 3.08bpw · 1M 上下文"}),
-            ("high",   "ergo-1t-exl3-xhigh", "exl3", 3.08,  75, 0.35, "prefer_active_fallback", {"note": "1.1T EXL3 3.08bpw"}),
-            ("medium", "ergo-1t-exl3-xhigh", "exl3", 3.08,  50, 0.35, "prefer_active_fallback", {"note": "1.1T EXL3 3.08bpw"}),
-            ("low",    "ergo-1t-exl3-xhigh", "exl3", 3.08,  25, 0.35, "prefer_active_fallback", {"note": "1.1T EXL3 3.08bpw"}),
-        ]
-        for effort, rid, mode, bpw, budget, tau, pol, meta in ergo_ladder:
-            if self.models.get_recipe(rid) is not None:
-                self.upsert_tier(
-                    model_family="ergo_1t",
-                    effort_level=effort,
-                    recipe_id=rid,
-                    precision_mode=mode,
-                    bpw_target=bpw,
-                    thinking_budget=budget,
-                    verify_tau=tau,
-                    switch_policy=pol,
-                    metadata=meta,
+                    metadata={"note": "满血 DeepSeek-V4.1-1017 + Overlay + Engram (已安装)"},
                     actor="system",
                 )
                 count += 1

@@ -259,16 +259,72 @@ def test_giant_model_4spark_rule_h_fit():
 # ---------------------------------------------------------------------------
 
 def test_effort_tier_routing_and_tenant_overrides(tmp_path):
-    daemon, fake, clock, _cluster = _make_env(tmp_path, active_recipe_id="glm53-fp8")
+    daemon, fake, clock, cluster = _make_env(tmp_path, active_recipe_id="glm53-fp8")
     try:
-        # All seeded GLM-5.3, DeepSeek-V4.1, and Giant 1.1T Ergo tiers exist & pass Rule-H
+        # Verify NO undownloaded/phantom models (ergo_1t / glm53-exl3-*) are seeded by default!
+        seeded_ids = {r["recipe_id"] for r in daemon.models.list_recipes()}
+        assert seeded_ids == {"deepseek-v41-1017", "glm53-fp8", "glm53-nvfp4-2x1m", "glm53-fp8-lc1m"}
+
+        # Default GLM-5.3 tiers bind cleanly to real installed FP8 & NVFP4 recipes
         glm_tiers = daemon.effort.list_tiers(model_family="glm53_flash")
         assert [t["effort_level"] for t in glm_tiers] == ["low", "medium", "high", "xhigh", "max"]
         assert glm_tiers[-1]["recipe_id"] == "glm53-fp8"
         assert glm_tiers[-1]["precision_mode"] == "full"
-        assert glm_tiers[-2]["recipe_id"] == "glm53-exl3-xhigh"
-        assert glm_tiers[-2]["precision_mode"] == "exl3"
-        assert glm_tiers[-2]["bpw_target"] == 4.0
+        assert glm_tiers[-2]["recipe_id"] == "glm53-nvfp4-2x1m"
+        assert glm_tiers[-2]["precision_mode"] == "nvfp4"
+
+        # Dynamically register a real EXL3 artifact + recipe (as operator would after local quant/download)
+        exl3_art = daemon.models.register_artifact(
+            kind="exl3_weights",
+            name="GLM-5.3 EXL3-4.0bpw (MUL1)",
+            source_uri="local:///home/null/glm-native/exl3-4bpw",
+            revision="v1",
+            sha256="e" * 64,
+            size_bytes=168 * (1024 ** 3),
+            hosts=cluster["host_names"],
+            acceptance_status="verified",
+        )
+        daemon.models.save_recipe(
+            recipe_id="glm53-exl3-xhigh",
+            label="GLM-5.3 EXL3 4.0bpw",
+            model_family="glm53_flash",
+            served_model="red-snow-5.3-flash-exl3",
+            base_artifact_id=exl3_art["artifact_id"],
+            deploy={
+                "kind": "containers",
+                "unit": None,
+                "hosts": cluster["host_names"],
+                "containers": [f"glm-exl3-r{r}" for r in range(4)],
+                "health_mode": "prometheus",
+                "health_path": "/health",
+                "metrics_path": "/metrics",
+            },
+            runtime_profile={
+                "world_size": 4,
+                "format": "exl3",
+                "bpw": 4.0,
+                "max_context": 1048576,
+                "slots": 2,
+                "weights_per_rank_gib": 42.0,
+                "kv_per_slot_1m_gib": 12.55,
+                "drafter_gib": 1.8,
+                "adapter_bank_gib": 0.5,
+                "workspace_gib": 4.5,
+                "rank0_extra_gib": 3.0,
+                "os_baseline_gib": 8.0,
+                "mem_floor_gib": 8.0,
+            },
+            status="active",
+        )
+        daemon.effort.upsert_tier(
+            model_family="glm53_flash",
+            effort_level="xhigh",
+            recipe_id="glm53-exl3-xhigh",
+            precision_mode="exl3",
+            bpw_target=4.0,
+            thinking_budget=85,
+            switch_policy="prefer_active_fallback",
+        )
 
         # Active recipe is glm53-fp8: `max` routes direct, `xhigh` falls back zero-downtime
         r_max = daemon.resolve_effort_request(model_family="glm53_flash", effort="max")
@@ -347,34 +403,43 @@ def test_effort_tier_routing_and_tenant_overrides(tmp_path):
         daemon.effort.upsert_tier(
             model_family="glm53_flash",
             effort_level="low",
-            recipe_id="glm53-exl3-fast",
-            precision_mode="exl3",
-            bpw_target=3.0,
+            recipe_id="glm53-nvfp4-2x1m",
+            precision_mode="nvfp4",
+            bpw_target=4.0,
             thinking_budget=20,
             switch_policy="strict",
         )
         r_strict = daemon.resolve_effort_request(model_family="glm53_flash", effort="low")
         assert r_strict["action"] == "rejected_strict"
 
-        # Giant 1.1T Ergo auto_switch queues an atomic recipe_switch job when allow_switch=True
+        # auto_switch queues an atomic recipe_switch job when allow_switch=True (switching to real glm53-nvfp4-2x1m)
+        daemon.effort.upsert_tier(
+            model_family="glm53_flash",
+            effort_level="high",
+            recipe_id="glm53-nvfp4-2x1m",
+            precision_mode="nvfp4",
+            bpw_target=4.0,
+            thinking_budget=75,
+            switch_policy="auto_switch",
+        )
         daemon.jobs.start()
-        r_ergo = daemon.resolve_effort_request(
-            model_family="ergo_1t",
-            effort="xhigh",
+        r_sw = daemon.resolve_effort_request(
+            model_family="glm53_flash",
+            effort="high",
             allow_switch=True,
         )
-        assert r_ergo["action"] == "trigger_switch"
-        assert r_ergo["target_recipe_id"] == "ergo-1t-exl3-xhigh"
-        assert r_ergo["switch_job"]["kind"] == "recipe_switch"
+        assert r_sw["action"] == "trigger_switch"
+        assert r_sw["target_recipe_id"] == "glm53-nvfp4-2x1m"
+        assert r_sw["switch_job"]["kind"] == "recipe_switch"
 
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
-            j = daemon.jobs.get(r_ergo["switch_job"]["job_id"])
+            j = daemon.jobs.get(r_sw["switch_job"]["job_id"])
             if j["state"] in ("succeeded", "failed"):
                 break
             time.sleep(0.02)
-        assert daemon.jobs.get(r_ergo["switch_job"]["job_id"])["state"] == "succeeded"
-        assert daemon.detect_active_recipe()["recipe_id"] == "ergo-1t-exl3-xhigh"
+        assert daemon.jobs.get(r_sw["switch_job"]["job_id"])["state"] == "succeeded"
+        assert daemon.detect_active_recipe()["recipe_id"] == "glm53-nvfp4-2x1m"
 
         # Invalid effort raises EffortTierError
         with pytest.raises(EffortTierError):
@@ -388,7 +453,23 @@ def test_effort_tier_routing_and_tenant_overrides(tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_exl3_and_effort_http_api_and_cli(tmp_path):
-    daemon, _fake, _clock, _cluster = _make_env(tmp_path, active_recipe_id="glm53-fp8")
+    daemon, _fake, clock, cluster = _make_env(tmp_path, active_recipe_id="glm53-fp8")
+    # Ingest a second sample with disk + CPU jiffies delta to verify HostDeriver snapshot fields
+    clock.advance(10.0)
+    daemon.ingest_host_sample(
+        cluster["hosts"][0]["host"],
+        {
+            "ts": clock(),
+            "host": cluster["hosts"][0]["host"],
+            "uptime_s": 7210.0,
+            "gpu": {"temperature.gpu": 53.0, "power.draw": 42.0, "clocks.sm": 2405.0, "utilization.gpu": 12.0},
+            "governor": {"cap_mhz": 2418, "ceil_mhz": 2418, "board_c": 55.0, "reason": "nominal"},
+            "temps": {"zone0": 55.0},
+            "cpu": {"jiffies_total": 1200, "jiffies_idle": 950, "load1": 1.4, "freq_avg_mhz": 2650.0, "freq_max_mhz": 3900.0, "cores": 20},
+            "mem": {"MemTotal": 128 * 1024**3, "MemAvailable": 33 * 1024**3},
+            "disk": {"/": {"total": 3700 * 1024**3, "free": 2400 * 1024**3}},
+        },
+    )
     daemon.jobs.start()
     srv = make_server(daemon, "127.0.0.1", 0)
     port = srv.server_address[1]
@@ -397,13 +478,18 @@ def test_exl3_and_effort_http_api_and_cli(tmp_path):
     th.start()
 
     try:
-        # 1. Overview includes effort_tiers
+        # 1. Overview includes effort_tiers + real CPU util/freq & Disk free/total per Spark
         code, ov = _http_call(base, "GET", "/api/overview")
         assert code == 200
-        assert len(ov["effort_tiers"]) >= 10
+        assert len(ov["effort_tiers"]) == 10  # 5 glm53_flash + 5 deepseek_v41 (zero phantom models)
+        h0 = ov["hosts"][0]
+        assert h0["cpu"]["util_pct"] == 25.0
+        assert h0["cpu"]["freq_avg_mhz"] == 2650.0
+        assert h0["disk"]["root_free_gib"] == 2400.0
+        assert h0["disk"]["root_total_gib"] == 3700.0
 
-        # 2. Effort tiers GET / POST / resolve
-        code, tiers = _http_call(base, "GET", "/api/effort/tiers?model_family=ergo_1t")
+        # 2. Effort tiers GET / resolve
+        code, tiers = _http_call(base, "GET", "/api/effort/tiers?model_family=glm53_flash")
         assert code == 200
         assert len(tiers["tiers"]) == 5
 
