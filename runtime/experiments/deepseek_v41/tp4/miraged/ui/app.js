@@ -406,26 +406,28 @@
       const aliasRows = aliases.map((al) => {
         const opts = installedRecipes.map((r) => {
           const rp = r.runtime_profile || {};
-          const tag = [rp.quant || rp.format || "", fmtCtx(rp.max_context) + " ctx"].filter(Boolean).join(" · ");
-          return `<option value="${esc(r.recipe_id)}" ${r.recipe_id === al.recipe_id ? "selected" : ""}>${esc(r.recipe_id)} — ${esc(r.label)} (${esc(tag)})</option>`;
+          const ctxTag = fmtCtx(rp.max_context) + " ctx";
+          return `<option value="${esc(r.recipe_id)}" ${r.recipe_id === al.recipe_id ? "selected" : ""}>${esc(r.recipe_id)} — ${esc(r.label)} (${esc(ctxTag)})</option>`;
         }).join("");
         return `
           <tr>
-            <td>
-              <strong class="mono">${esc(al.alias)}</strong>
-              <button class="btn" type="button" data-copy-alias="${esc(al.alias)}" style="padding:1px 6px;font-size:11px;margin-left:6px">Copy</button>
-              <div class="muted" style="font-size:11px">${esc(al.description || "Logical client base name")}</div>
+            <td style="min-width:210px">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:nowrap">
+                <strong class="mono" style="white-space:nowrap">${esc(al.alias)}</strong>
+                <button class="btn" type="button" data-copy-alias="${esc(al.alias)}" style="padding:1px 6px;font-size:11px;white-space:nowrap">Copy</button>
+              </div>
+              <div class="muted" style="font-size:11px;margin-top:2px">${esc(al.description || "Logical client base name")}</div>
             </td>
-            <td style="min-width:280px">
-              <select class="filter-select" data-alias-select="${esc(al.alias)}" style="width:100%">
+            <td style="min-width:260px;max-width:460px">
+              <select class="filter-select" data-alias-select="${esc(al.alias)}" style="width:100%;max-width:440px">
                 ${opts}
               </select>
-              <div class="mono muted" style="font-size:11px;margin-top:2px">served_model: ${esc(al.served_model || "—")}</div>
+              <div class="mono muted" style="font-size:11px;margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(al.served_model || "")}">served_model: ${esc(al.served_model || "—")}</div>
             </td>
-            <td>
+            <td style="white-space:nowrap;vertical-align:middle">
               <span class="pill ${al.is_active ? "ok" : ""}">${al.is_active ? "SERVING LIVE" : "mapped"}</span>
             </td>
-            <td style="white-space:nowrap">
+            <td style="white-space:nowrap;vertical-align:middle">
               <button class="btn" type="button" data-alias-save="${esc(al.alias)}">Save</button>
               <button class="btn primary" type="button" data-alias-activate="${esc(al.alias)}" ${!ov.control_enabled ? "disabled" : ""}>Map &amp; Activate</button>
               <button class="btn" type="button" data-alias-del="${esc(al.alias)}" title="Delete alias">×</button>
@@ -448,10 +450,12 @@
             <h2>Official Base Model Aliases (客户端母体模型路由)</h2>
             <span class="muted">Clients only configure canonical base names (<span class="mono">ergo</span> / <span class="mono">glm-5.3-flash</span> / <span class="mono">deepseek-v4.1-flash</span>) — switch backend derivative &amp; quantization here</span>
           </div>
-          <table>
-            <thead><tr><th>Client Model Name (Alias)</th><th>Backend Quantization Recipe</th><th>Live Status</th><th>Action</th></tr></thead>
-            <tbody>${aliasRows || '<tr><td colspan="4" class="muted">No aliases configured yet.</td></tr>'}</tbody>
-          </table>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Client Model Name (Alias)</th><th>Backend Quantization Recipe</th><th style="white-space:nowrap">Live Status</th><th style="white-space:nowrap">Action</th></tr></thead>
+              <tbody>${aliasRows || '<tr><td colspan="4" class="muted">No aliases configured yet.</td></tr>'}</tbody>
+            </table>
+          </div>
           <form id="form-add-alias" class="chip-row" style="margin-top:10px;gap:8px;align-items:center">
             <input name="alias" class="search-input" style="max-width:200px" placeholder="New base alias (e.g. ergo)" required>
             <select name="recipe_id" class="filter-select" style="min-width:260px">${addAliasOpts}</select>
