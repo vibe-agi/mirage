@@ -1115,9 +1115,12 @@ class MirageDaemon:
         rprof = (active_rcp.get("runtime_profile") or {}) if isinstance(active_rcp, dict) else {}
         explicit_crit = rprof.get("mem_crit_gib")
         weights_gib = float(rprof.get("weights_per_rank_gib") or 0.0)
+        max_ctx = int(rprof.get("max_context") or 0)
         floor_gib = rprof.get("mem_floor_gib")
         if explicit_crit is not None:
-            mem_crit_gib = max(0.2, float(explicit_crit))
+            mem_crit_gib = max(0.1, float(explicit_crit))
+        elif weights_gib >= 95.0 and max_ctx >= 1048576:
+            mem_crit_gib = 0.15
         elif weights_gib >= 95.0:
             mem_crit_gib = 0.35
         elif floor_gib is not None and float(floor_gib) < 8.0:
