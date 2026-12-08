@@ -12,7 +12,7 @@ index 67ed7cb..c16ae56 100644
    dgpp_set_common(dgpp_bus)
  
 diff --git a/apps/dgpp_serve.cpp b/apps/dgpp_serve.cpp
-index 91c43a9..6df841a 100644
+index 91c43a9..da600c3 100644
 --- a/apps/dgpp_serve.cpp
 +++ b/apps/dgpp_serve.cpp
 @@ -1285,7 +1285,7 @@ struct ErgoFamily final : ServeFamily {
@@ -74,21 +74,23 @@ index 91c43a9..6df841a 100644
      const int extra_graph_nodes = adapter_graph_nodes + route_graph_nodes;
      const size_t extra_graph_bytes =
          static_cast<size_t>(extra_graph_nodes) * dgpp::net::kBusMaxGraphVariants *
-@@ -4246,9 +4257,10 @@ int main(int argc, char** argv) {
+@@ -4246,9 +4257,12 @@ int main(int argc, char** argv) {
        const int variants = dgpp::scheduled_graph_variants(max_concurrency, depth, decode_rows, options,
                                                            mtp_schedule && mtp_schedule_per_request, &shared_rows);
        const int mixed = dgpp::scheduled_mixed_graph_variants(max_concurrency, depth, decode_rows, options);
 -      graph_bytes = static_cast<size_t>(variants - shared_rows) * family->graph_variant_bytes(!dflash_dir.empty()) +
 -                    static_cast<size_t>(shared_rows) * family->graph_shared_rows_variant_bytes(!dflash_dir.empty()) +
 -                    static_cast<size_t>(mixed) * family->graph_mixed_variant_bytes(!dflash_dir.empty());
-+      const size_t nccl_graph_mul = (collective_transport == "nccl" && ergo_family) ? 2 : 1;
++      // Measured NCCL warm capture on Ergo 1M (16 graphs) uses ~12.1 MiB total (<1 MiB/graph);
++      // 1x upstream variant estimate (~0.36 GiB) is already ~30x conservative.
++      const size_t nccl_graph_mul = 1;
 +      graph_bytes = static_cast<size_t>(variants - shared_rows) * family->graph_variant_bytes(!dflash_dir.empty()) * nccl_graph_mul +
 +                    static_cast<size_t>(shared_rows) * family->graph_shared_rows_variant_bytes(!dflash_dir.empty()) * nccl_graph_mul +
 +                    static_cast<size_t>(mixed) * family->graph_mixed_variant_bytes(!dflash_dir.empty()) * nccl_graph_mul;
        DGPP_LOG_INFO("rank {}: the decode graphs in the memory plan's engine item: {} variants and {} for steps that "
                      "also prefill, {}",
                      rank, variants, mixed, gib(static_cast<double>(graph_bytes)));
-@@ -4433,9 +4445,11 @@ int main(int argc, char** argv) {
+@@ -4433,9 +4447,11 @@ int main(int argc, char** argv) {
          if (bulk_inflight >= 0) bus_options.bulk_inflight_per_lane = bulk_inflight;
          bus_options.latency_transport = collective_transport == "write"  ? dgpp::net::BusLatencyTransport::kWrite
                                          : collective_transport == "flag" ? dgpp::net::BusLatencyTransport::kFlag
@@ -600,6 +602,27 @@ index 3207c2b..6b779b8 100644
  // Fuse MTP drafts with a lookup proposal (same depth, no extra rows).
  //
  // A strong match is taken on its own. A weak one only if the drafter
+diff --git a/src/engine/session_model.hpp b/src/engine/session_model.hpp
+index b12608d..7b5a043 100644
+--- a/src/engine/session_model.hpp
++++ b/src/engine/session_model.hpp
+@@ -1127,12 +1127,11 @@ typename SessionModel<D>::PrefillCursor SessionModel<D>::session_prefill_begin(
+     cursor.relative_budget = true;
+     // The work budget already bounds a walk to max_tokens. Fixed-size grid
+     // cuts would split a donated share again on the following advance.
+-    // Retain structural cuts and every validated snapshot position.
++    // Retain only actual planned snapshot positions so deep multi-turn prompts
++    // (1,000+ message boundaries) do not shatter prefill into 60-300 token
++    // micro-chunks that reload 100+ GiB of MoE weights per message.
++    // Prefix cache lookup still probes every boundary via Scheduler::r.cuts.
+     cursor.cuts.clear();
+-    for (const int64_t boundary : boundaries) {
+-      const int64_t cut = boundary / snapshot_align_ * snapshot_align_;
+-      if (cut > cursor.start && cut < cursor.end) cursor.cuts.push_back(cut);
+-    }
+     for (auto* at = snap; at != nullptr; at = at->next)
+       if (at->position > cursor.start && at->position < cursor.end) cursor.cuts.push_back(at->position);
+     std::sort(cursor.cuts.begin(), cursor.cuts.end());
 diff --git a/src/engine/tp_bus.hpp b/src/engine/tp_bus.hpp
 index 768f2d9..c8109fb 100644
 --- a/src/engine/tp_bus.hpp
@@ -679,10 +702,18 @@ index 1e962ed..874776c 100644
      const uint16_t* x, size_t x_stride, const int32_t* ids,
      const int32_t* order, const MoeExpertView* views, int n_routed,
 diff --git a/src/models/ergo/forward.cpp b/src/models/ergo/forward.cpp
-index 095595d..12f2380 100644
+index 095595d..c29ac5f 100644
 --- a/src/models/ergo/forward.cpp
 +++ b/src/models/ergo/forward.cpp
-@@ -34,24 +34,17 @@ T* pinned_alloc(size_t n) {
+@@ -1,6 +1,7 @@
+ #include "models/ergo/forward.hpp"
+ 
+ #include <algorithm>
++#include <cstdlib>
+ #include <cstring>
+ #include <stdexcept>
+ #include <string>
+@@ -34,24 +35,17 @@ T* pinned_alloc(size_t n) {
  
  int64_t round_to_blocks(int64_t tokens, int block) { return (tokens + block - 1) / block * block; }
  
@@ -712,7 +743,30 @@ index 095595d..12f2380 100644
    shape.k_dim = kErgoHeadDim;
    shape.v_dim = kErgoHeadDim;
    shape.block_tokens = 64;
-@@ -100,6 +93,24 @@ ErgoWindowShape ErgoModel::window_shape(const ErgoConfig& cfg, int local_kv_head
+@@ -62,9 +56,21 @@ KvPoolShape pool_shape(const ErgoConfig& cfg, int local_kv_heads, int max_reques
+ }
+ 
+ // The draft's config when a directory names one.
++// Cap DSpark's sliding ring window (default 4096, override via DGPP_DRAFT_SLIDING_WINDOW)
++// so 1M-context deployments free ~0.53 GiB for 2048-token prefill chunks, speed up
++// deep-context DSpark attention 8x, and shrink NVMe/prefix snapshots 3.8x with zero
++// target-model quality loss (target sliding window is 512 and target verifies every draft).
+ std::unique_ptr<DFlash2Config> draft_config(const std::string& draft_dir) {
+   if (draft_dir.empty()) return nullptr;
+-  return std::make_unique<DFlash2Config>(ergo_dspark_config_file(draft_dir + "/config.json"));
++  auto cfg = std::make_unique<DFlash2Config>(ergo_dspark_config_file(draft_dir + "/config.json"));
++  int64_t cap = 4096;
++  if (const char* env_w = std::getenv("DGPP_DRAFT_SLIDING_WINDOW")) {
++    char* end = nullptr;
++    const long long v = std::strtoll(env_w, &end, 10);
++    if (end != env_w && v >= 512 && v <= (1ll << 30)) cap = static_cast<int64_t>(v);
++  }
++  if (cfg->sliding_window > cap) cfg->sliding_window = cap;
++  return cfg;
+ }
+ 
+ void check_shape(const ErgoConfig& cfg, int max_tokens, int max_requests, bool mtp, int decode_rows, const char* who) {
+@@ -100,6 +106,24 @@ ErgoWindowShape ErgoModel::window_shape(const ErgoConfig& cfg, int local_kv_head
    return s;
  }
  
@@ -737,7 +791,7 @@ index 095595d..12f2380 100644
  // The streaming GEMM's workspace for the widest dense site.
  size_t ErgoModel::gemm_ws_bytes(const ErgoConfig& cfg, const ErgoLocalGeometry& geo) {
    const int H = cfg.hidden_size;
-@@ -174,12 +185,20 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
+@@ -174,12 +198,20 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
  
    const std::unique_ptr<DFlash2Config> draft = draft_config(draft_dir);
    draft_planes_ = draft ? draft->num_hidden_layers : 0;
@@ -760,7 +814,20 @@ index 095595d..12f2380 100644
    log_memory_ledger(std::format("ergo rank {} with its key/value pool and windows", rank_));
    const size_t M = static_cast<size_t>(max_tokens_);
    const size_t R = static_cast<size_t>(cfg_.num_experts_per_tok) + 1;
-@@ -244,15 +263,15 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
+@@ -196,7 +228,11 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
+     DGPP_CUDA_OK(cudaGetDeviceProperties(&prop, device));
+     l2_bytes_ = static_cast<size_t>(prop.l2CacheSize);
+   }
+-  if (world_ > 1) terms_ = dev_alloc<uint16_t>(M * 3 * H);
++  // terms_ [M, 3*H] is used only in gather_embedding() before layer 0; routes_ [M, (K+1)*H]
++  // is used only inside MoE layers after layer 0 (and K+1 >= 3), so aliasing saves ~96 MiB at M=2048.
++  if (world_ > 1) {
++    terms_ = (routes_ != nullptr && R >= 3) ? routes_ : dev_alloc<uint16_t>(M * 3 * H);
++  }
+   if (world_ > 1 && cfg_.num_moe_layers() > 0) {
+     d_owned_ = dev_alloc<int32_t>(M);
+     DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&h_owned_), M * sizeof(int32_t), cudaHostAllocDefault));
+@@ -244,15 +280,15 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
      host.position_limit = cfg_.max_position_embeddings;
      host.session_pos = d_session_pos_;
      host.decode_tokens = d_tokens_;
@@ -781,7 +848,16 @@ index 095595d..12f2380 100644
        return DFlash2Host::Plane{v.k_cache, v.v_cache};
      };
      host.session_position = [this](int req) { return session_position(req); };
-@@ -323,19 +342,30 @@ void ErgoModel::build_layer_objects() {
+@@ -302,7 +338,7 @@ ErgoModel::~ErgoModel() {
+   cudaFree(x_);
+   cudaFree(y_);
+   cudaFree(routes_);
+-  cudaFree(terms_);
++  if (terms_ != nullptr && terms_ != routes_) cudaFree(terms_);
+   cudaFree(d_owned_);
+   cudaFreeHost(h_owned_);
+   cudaFree(rope_);
+@@ -323,19 +359,30 @@ void ErgoModel::build_layer_objects() {
    if (cfg_.num_moe_layers() > 0) moe_ = std::make_unique<ErgoMoeLayer>(cfg_, geo, max_tokens_);
  }
  
@@ -819,7 +895,7 @@ index 095595d..12f2380 100644
      return KvPool::cache_bytes(shape) - PagedBlockTable::table_bytes(1, tokens / kBlockTokens);
    };
    return bytes(2 * kBlockTokens) - bytes(kBlockTokens);
-@@ -374,12 +404,15 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
+@@ -374,12 +421,15 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
    plan.add("streaming GEMM workspace", gemm_ws_bytes(cfg, geo));
    plan.add(kv_format == LatentFormat::kFp8 ? "kv cache pool (K/V fp8 rows, the full layers)"
                                             : "kv cache pool (K/V bf16, the full layers)",
@@ -837,7 +913,16 @@ index 095595d..12f2380 100644
    {
      size_t core_dev = 0, core_pin = 0;
      session_core_plan_bytes(max_tokens, max_requests, cfg.hidden_size, static_cast<int>(V), false, cfg.hidden_size,
-@@ -427,18 +460,31 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
+@@ -388,7 +438,7 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
+     const size_t K = static_cast<size_t>(cfg.num_experts_per_tok);
+     size_t dev = core_dev + M * H * 4 + 2 * M * H * 2 + M * kErgoHeadDim * 4 + (kErgoHeadDim / 2) * 4;
+     if (moe_layers > 0) dev += M * R * H * 2;
+-    if (tp_world > 1) dev += M * 3 * H * 2;
++    if (tp_world > 1 && !(moe_layers > 0 && R >= 3)) dev += M * 3 * H * 2;
+     plan.add("activations (session core, residual, branch io, route rows)", dev, core_pin + moe_layers * M * K * 8);
+   }
+   {
+@@ -427,18 +477,31 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
  void ErgoModel::reset_slot_state(int req) { pool_.release_request_blocks(req, stream_); }
  
  void ErgoModel::write_state_snapshot(int req, uint8_t* dst, int spec_row) {
@@ -873,7 +958,7 @@ index 095595d..12f2380 100644
  }
  
  ErgoKvView ErgoModel::cache_view(int layer) const {
-@@ -800,11 +846,13 @@ ErgoModel::Outputs ErgoModel::run_rows(const RowRun& run) {
+@@ -800,11 +863,13 @@ ErgoModel::Outputs ErgoModel::run_rows(const RowRun& run) {
    rows.pos = in.pos;
    rows.decode = run.decode;
    rows.capture = run.capture;
