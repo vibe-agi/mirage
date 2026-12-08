@@ -79,9 +79,9 @@
       "runtime_profile": {
         "world_size": 4,
         "slots": 4,
-        "max_context": 262144,
+        "max_context": 229376,
         "weights_per_rank_gib": 102.55,
-        "kv_gib_override": 6.5,
+        "kv_gib_override": 5.5,
         "drafter_gib": 0.54,
         "adapter_bank_gib": 0.0,
         "workspace_gib": 3.2,
@@ -129,9 +129,9 @@
       "runtime_profile": {
         "world_size": 4,
         "slots": 4,
-        "max_context": 262144,
+        "max_context": 229376,
         "weights_per_rank_gib": 102.2,
-        "kv_gib_override": 6.5,
+        "kv_gib_override": 5.5,
         "drafter_gib": 0.54,
         "adapter_bank_gib": 0.0,
         "workspace_gib": 3.2,
