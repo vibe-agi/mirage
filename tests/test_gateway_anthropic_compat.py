@@ -556,3 +556,141 @@ dgpp_spec_decode_num_accepted_tokens_total 650
         assert jrow is not None and jrow["state"] == "interrupted"
     finally:
         daemon.close()
+
+
+def test_model_aliases_and_official_api_pricing_savings(tmp_path: Path):
+    cluster = load_cluster(str(CLUSTER_JSON))
+    daemon = MirageDaemon(
+        cluster=cluster,
+        db_path=str(tmp_path / "miraged.db"),
+        log_dir=str(tmp_path / "logs"),
+        collect=False,
+        control_enabled=True,
+        start_background=False,
+    )
+    try:
+        for aid, name in [
+            ("art-ergo-unc", "Ergo Uncensored 3.08bpw"),
+            ("art-glm53", "GLM 5.3 FP8"),
+            ("art-dsv41", "DeepSeek V4.1 Flash"),
+        ]:
+            daemon.models.register_artifact(
+                artifact_id=aid,
+                kind="exl3_weights",
+                name=name,
+                source_uri=f"local:///data/models/{aid}",
+                revision="test",
+                sha256="b" * 64,
+                size_bytes=100_000_000_000,
+            )
+        daemon.models.save_recipe(
+            recipe_id="ergo-uncensored-308",
+            label="Ergo 1.1T Uncensored 3.08bpw",
+            model_family="ergo",
+            served_model="ergo-uncensored-exl3-3.08bpw",
+            base_artifact_id="art-ergo-unc",
+            status="staging",
+            deploy={"kind": "containers", "hosts": cluster["host_names"], "containers": [f"ergo-unc-dgpp-r{i}" for i in range(4)]},
+            runtime_profile={"weights_per_rank_gib": 102.55, "max_context": 1048576, "openai_only": True, "anthropic_compat": "translate"},
+        )
+        daemon.models.save_recipe(
+            recipe_id="glm53-fp8",
+            label="GLM 5.3 FP8",
+            model_family="glm53",
+            served_model="glm-5.3-fp8",
+            base_artifact_id="art-glm53",
+            status="active",
+            deploy={"kind": "containers", "hosts": cluster["host_names"], "containers": [f"glm-srv-r{i}" for i in range(4)]},
+            runtime_profile={"weights_per_rank_gib": 75.0, "max_context": 262144},
+        )
+        daemon.models.save_recipe(
+            recipe_id="dsv41-exl3-35",
+            label="DeepSeek V4.1 Flash 3.5bpw",
+            model_family="deepseek_v41",
+            served_model="deepseek-v41-flash-exl3-3.5bpw",
+            base_artifact_id="art-dsv41",
+            status="staging",
+            deploy={"kind": "containers", "hosts": cluster["host_names"], "containers": [f"dsv41-exl3-r{i}" for i in range(4)]},
+            runtime_profile={"weights_per_rank_gib": 69.5, "max_context": 1048576, "openai_only": True, "anthropic_compat": "translate"},
+        )
+
+        # 1. Verify default logical base aliases are auto-seeded
+        aliases = {a["alias"]: a for a in daemon.list_model_aliases()}
+        assert aliases["ergo-uncensored"]["recipe_id"] == "ergo-uncensored-308"
+        assert aliases["glm-5.3"]["recipe_id"] == "glm53-fp8"
+        assert aliases["deepseek-v4.1"]["recipe_id"] == "dsv41-exl3-35"
+
+        # 2. Custom alias CRUD
+        daemon.set_model_alias("my-coder", "ergo-uncensored-308", description="Daily coding alias")
+        name, rcp = daemon.resolve_model_alias("my-coder")
+        assert name == "my-coder" and rcp is not None and rcp["recipe_id"] == "ergo-uncensored-308"
+        daemon.delete_model_alias("my-coder")
+        assert daemon.resolve_model_alias("my-coder") == (None, None)
+
+        # 3. Verify gateway routes base alias "ergo-uncensored" to active served_model & injects into /v1/models
+        up_srv, seen, up_addr = _start_openai_only_upstream()
+        daemon._active_recipe_override = "ergo-uncensored-308"
+        gw_srv, gw = make_gateway_server(daemon, "127.0.0.1", 0, upstream=up_addr, upstream_key=UPSTREAM_KEY)
+        threading.Thread(target=gw_srv.serve_forever, daemon=True).start()
+        try:
+            tok = "sk-mirage-base-alias-test"
+            daemon.tenants.register_tenant(tenant_id="dev-user", label="Dev User", raw_token=tok)
+            code, hdrs, _ = _post(
+                gw.listen_port,
+                "/v1/messages",
+                {"model": "ergo-uncensored", "max_tokens": 32, "messages": [{"role": "user", "content": "hi"}]},
+                tok,
+            )
+            assert code == 200
+            assert seen[-1][1]["model"] == "ergo-uncensored-exl3-3.08bpw"
+            assert hdrs.get("x-mirage-model-alias") == "ergo-uncensored->ergo-uncensored-308"
+
+            # OpenAI /v1/chat/completions with base alias "ergo-uncensored"
+            code2, hdrs2, _ = _post(
+                gw.listen_port,
+                "/v1/chat/completions",
+                {"model": "ergo-uncensored", "max_tokens": 32, "messages": [{"role": "user", "content": "hi"}]},
+                tok,
+            )
+            assert code2 == 200
+            assert seen[-1][1]["model"] == "ergo-uncensored-exl3-3.08bpw"
+            assert hdrs2.get("x-mirage-model-alias") == "ergo-uncensored->ergo-uncensored-308"
+        finally:
+            gw_srv.shutdown()
+            gw_srv.server_close()
+            up_srv.shutdown()
+            up_srv.server_close()
+
+        # 4. Verify exact official API pricing & dollar savings math across models
+        now = time.time()
+        # 1M uncached + 1M cached + 1M output on Ergo ($1.00 + $0.03 + $3.00 = $4.03)
+        daemon.store.add_request(
+            ts=now, tenant_id="dev-user", recipe_id="ergo-uncensored-308", model="ergo-uncensored-exl3-3.08bpw",
+            endpoint="/v1/messages", stream=True, status="ok",
+            prompt_tokens=2_000_000, cached_tokens=1_000_000, generated_tokens=1_000_000,
+        )
+        # 1M uncached + 0 cached + 1M output on GLM-5.3 ($1.40 + $4.40 = $5.80)
+        daemon.store.add_request(
+            ts=now, tenant_id="dev-user", recipe_id="glm53-fp8", model="glm-5.3-fp8",
+            endpoint="/v1/chat/completions", stream=True, status="ok",
+            prompt_tokens=1_000_000, cached_tokens=0, generated_tokens=1_000_000,
+        )
+        u = daemon.usage_analytics(hours=0, tenant_id="dev-user")
+        by_m = {m["recipe_id"]: m for m in u["by_model"]}
+        # Allow tiny extra tokens from the 2 live gateway test calls above
+        assert abs(by_m["ergo-uncensored-308"]["saved_usd"] - 4.03) < 0.01
+        assert abs(by_m["glm53-fp8"]["saved_usd"] - 5.80) < 0.01
+        assert abs(u["summary"]["saved_usd"] - 9.83) < 0.01
+        # Equiv Claude Opus 5.5 on 2M uncached + 1M cached + 2M output = 2*4 + 1*0.2 + 2*20 = $48.20
+        assert abs(u["summary"]["equiv_claude_opus_usd"] - 48.20) < 0.05
+
+        # Custom pricing override & reset
+        daemon.set_model_pricing(pricing={"ergo": {"input_usd_per_m": 2.0, "cached_input_usd_per_m": 0.1, "output_usd_per_m": 6.0}}, cny_rate=7.30)
+        u2 = daemon.usage_analytics(hours=0, tenant_id="dev-user")
+        by_m2 = {m["recipe_id"]: m for m in u2["by_model"]}
+        assert abs(by_m2["ergo-uncensored-308"]["saved_usd"] - 8.10) < 0.01
+        assert u2["cny_rate"] == 7.30
+        daemon.reset_model_pricing()
+        assert daemon.list_model_pricing()["ergo"]["input_usd_per_m"] == 1.00
+    finally:
+        daemon.close()

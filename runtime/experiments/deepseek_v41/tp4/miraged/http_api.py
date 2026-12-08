@@ -142,6 +142,20 @@ def make_handler(daemon: MirageDaemon):
             assert body is not None
             self._dispatch("PUT", parsed.path, urllib.parse.parse_qs(parsed.query), body)
 
+        def do_DELETE(self) -> None:
+            parsed = urllib.parse.urlsplit(self.path)
+            if self.headers.get(CONTROL_HEADER) != "1":
+                return self._send_json(403, {"error": f"missing {CONTROL_HEADER}: 1 header"})
+            body: dict[str, Any] = {}
+            length = int(self.headers.get("Content-Length") or "0")
+            if length > 0:
+                err, parsed_body = self._read_json()
+                if err is not None:
+                    return self._send_json(err, parsed_body)
+                assert parsed_body is not None
+                body = parsed_body
+            self._dispatch("DELETE", parsed.path, urllib.parse.parse_qs(parsed.query), body)
+
         def _dispatch(self, method: str, path: str, query: dict[str, list[str]], body: dict[str, Any]) -> None:
             try:
                 code, resp = self._route(method, path, query, body)
@@ -200,6 +214,54 @@ def make_handler(daemon: MirageDaemon):
                     detail={"level": status["level"]},
                 )
                 return 200, {"disk_endurance": status}
+
+            if method == "GET" and path == "/api/aliases":
+                return 200, {
+                    "aliases": daemon.list_model_aliases(),
+                    "active_recipe_id": daemon.active_recipe_id(),
+                }
+
+            if method == "POST" and path == "/api/aliases":
+                res = daemon.set_model_alias(
+                    alias=str(body.get("alias") or ""),
+                    recipe_id=str(body.get("recipe_id") or ""),
+                    description=str(body.get("description") or ""),
+                    actor=str(body.get("actor") or "operator"),
+                    activate=bool(body.get("activate", False)),
+                    force=bool(body.get("force", False)),
+                )
+                return 200, {**res, "aliases": daemon.list_model_aliases()}
+
+            if method == "PUT" and path.startswith("/api/aliases/"):
+                alias_name = urllib.parse.unquote(path[len("/api/aliases/"):])
+                res = daemon.set_model_alias(
+                    alias=alias_name,
+                    recipe_id=str(body.get("recipe_id") or ""),
+                    description=str(body.get("description") or ""),
+                    actor=str(body.get("actor") or "operator"),
+                    activate=bool(body.get("activate", False)),
+                    force=bool(body.get("force", False)),
+                )
+                return 200, {**res, "aliases": daemon.list_model_aliases()}
+
+            if method == "DELETE" and path.startswith("/api/aliases/"):
+                alias_name = urllib.parse.unquote(path[len("/api/aliases/"):])
+                res = daemon.delete_model_alias(alias_name, actor=str(body.get("actor") or "operator"))
+                return 200, {**res, "aliases": daemon.list_model_aliases()}
+
+            if method == "GET" and path == "/api/pricing":
+                return 200, {"pricing": daemon.list_model_pricing(), "cny_rate": daemon.get_cny_rate()}
+
+            if method == "PUT" and path == "/api/pricing":
+                res = daemon.set_model_pricing(
+                    pricing=body.get("pricing"),
+                    cny_rate=body.get("cny_rate"),
+                    actor=str(body.get("actor") or "operator"),
+                )
+                return 200, res
+
+            if method == "POST" and path == "/api/pricing/reset":
+                return 200, daemon.reset_model_pricing(actor=str(body.get("actor") or "operator"))
 
             if method == "GET" and path == "/api/usage":
                 hours = float((query.get("hours") or ["24"])[0])

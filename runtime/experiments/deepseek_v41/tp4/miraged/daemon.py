@@ -16,6 +16,14 @@ from .gates import GateEngine
 from .jobs import EventBus, JobContext, JobEngine
 from .leases import KIND_PRIORITY, LeaseManager
 from .models import ModelRegistry
+from .pricing import (
+    ALIAS_NAME_RE,
+    DEFAULT_CNY_PER_USD,
+    compute_cost_usd,
+    normalize_pricing_map,
+    resolve_price_entry,
+    seed_default_aliases,
+)
 from .runtime import ClusterRuntime, HttpFn, RemoteFn, RuntimeSwitchError
 from .store import MirageStore
 from .telemetry import HealthPoller, HostDeriver, HostProbeStream, evaluate_alerts, http_get
@@ -697,6 +705,249 @@ class MirageDaemon:
         info["in_flight"] = len(self._gateway.list_in_flight())
         return info
 
+    # --- Logical Model Aliases & Official API Pricing ---
+
+    def _raw_aliases(self) -> dict[str, dict[str, Any]]:
+        stored = self.store.get_meta("model_aliases_v1", None)
+        recipes = self.models.list_recipes()
+        if isinstance(stored, dict):
+            return {str(k): dict(v) for k, v in stored.items() if isinstance(v, dict)}
+        seeded = seed_default_aliases(recipes)
+        if seeded:
+            now = self._clock()
+            for v in seeded.values():
+                v.setdefault("updated_ts", now)
+            self.store.set_meta("model_aliases_v1", seeded)
+        return seeded
+
+    def list_model_aliases(self) -> list[dict[str, Any]]:
+        raw = self._raw_aliases()
+        recipes = {r["recipe_id"]: r for r in self.models.list_recipes()}
+        active_rcp = self.detect_active_recipe()
+        active_id = active_rcp["recipe_id"] if active_rcp else None
+        out: list[dict[str, Any]] = []
+        for alias_name, entry in sorted(raw.items()):
+            rid = str(entry.get("recipe_id") or "")
+            rcp = recipes.get(rid)
+            rprof = (rcp.get("runtime_profile") or {}) if isinstance(rcp, dict) else {}
+            out.append({
+                "alias": alias_name,
+                "recipe_id": rid,
+                "description": str(entry.get("description") or ""),
+                "updated_ts": entry.get("updated_ts"),
+                "recipe_exists": rcp is not None,
+                "recipe_label": rcp["label"] if rcp else rid,
+                "model_family": rcp["model_family"] if rcp else "unknown",
+                "served_model": rcp["served_model"] if rcp else "",
+                "quant": str(rprof.get("quant") or rprof.get("format") or ""),
+                "max_context": rprof.get("max_context"),
+                "is_active": bool(active_id and rid == active_id),
+            })
+        return out
+
+    def set_model_alias(
+        self,
+        alias: str,
+        recipe_id: str,
+        *,
+        description: str = "",
+        actor: str = "operator",
+        activate: bool = False,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        name = str(alias or "").strip()
+        rid = str(recipe_id or "").strip()
+        if not name or not ALIAS_NAME_RE.match(name):
+            raise ValueError(f"invalid model alias name: {name!r}")
+        rcp = self.models.get_recipe(rid)
+        if rcp is None:
+            raise ValueError(f"unknown target recipe_id: {rid!r}")
+        now = self._clock()
+        with self._lock:
+            raw = self._raw_aliases()
+            prev = raw.get(name) or {}
+            raw[name] = {
+                "alias": name,
+                "recipe_id": rid,
+                "description": str(description if description != "" else prev.get("description") or ""),
+                "updated_ts": now,
+            }
+            self.store.set_meta("model_aliases_v1", raw)
+        self.store.audit(
+            actor=actor,
+            action="model_alias_set",
+            resource_kind="alias",
+            resource_id=name,
+            outcome="ok",
+            detail={"recipe_id": rid, "served_model": rcp.get("served_model"), "activate": activate},
+            ts=now,
+        )
+        self.events.publish("alias.updated", {"alias": name, "recipe_id": rid})
+        job: dict[str, Any] | None = None
+        if activate and self.control_enabled:
+            active_id = self.active_recipe_id()
+            if active_id != rid:
+                job = self.activate_recipe(rid, actor=actor, force=force)
+        item = next((a for a in self.list_model_aliases() if a["alias"] == name), raw[name])
+        return {"alias": item, "job": job}
+
+    def delete_model_alias(self, alias: str, *, actor: str = "operator") -> dict[str, Any]:
+        name = str(alias or "").strip()
+        with self._lock:
+            raw = self._raw_aliases()
+            if name not in raw:
+                raise KeyError(f"model alias not found: {name}")
+            removed = raw.pop(name)
+            self.store.set_meta("model_aliases_v1", raw)
+        self.store.audit(
+            actor=actor,
+            action="model_alias_delete",
+            resource_kind="alias",
+            resource_id=name,
+            outcome="ok",
+            detail={"previous_recipe_id": removed.get("recipe_id")},
+            ts=self._clock(),
+        )
+        self.events.publish("alias.deleted", {"alias": name})
+        return {"deleted": name}
+
+    def resolve_model_alias(self, req_model: str) -> tuple[str | None, dict[str, Any] | None]:
+        """Resolve a client-requested logical model alias to `(alias_name, target_recipe)`."""
+        key = str(req_model or "").strip()
+        if not key:
+            return None, None
+        raw = self._raw_aliases()
+        entry = raw.get(key)
+        if entry is None:
+            kl = key.lower()
+            for k, v in raw.items():
+                if k.lower() == kl:
+                    entry = v
+                    key = k
+                    break
+        if entry is None:
+            return None, None
+        rcp = self.models.get_recipe(str(entry.get("recipe_id") or ""))
+        return key, rcp
+
+    def get_cny_rate(self) -> float:
+        val = self.store.get_meta("pricing_cny_rate", DEFAULT_CNY_PER_USD)
+        try:
+            r = float(val)
+            return r if r > 0 else DEFAULT_CNY_PER_USD
+        except (TypeError, ValueError):
+            return DEFAULT_CNY_PER_USD
+
+    def list_model_pricing(self) -> dict[str, dict[str, Any]]:
+        overrides = self.store.get_meta("model_pricing_v1", None)
+        return normalize_pricing_map(overrides if isinstance(overrides, dict) else None)
+
+    def set_model_pricing(
+        self,
+        *,
+        pricing: dict[str, Any] | None = None,
+        cny_rate: float | None = None,
+        actor: str = "operator",
+    ) -> dict[str, Any]:
+        now = self._clock()
+        with self._lock:
+            if pricing is not None:
+                if not isinstance(pricing, dict):
+                    raise ValueError("pricing must be an object mapping model keys to rate dicts")
+                existing = self.store.get_meta("model_pricing_v1", {})
+                if not isinstance(existing, dict):
+                    existing = {}
+                merged_overrides = {**existing, **pricing}
+                # Validate via normalize_pricing_map before persisting
+                normalized = normalize_pricing_map(merged_overrides)
+                self.store.set_meta("model_pricing_v1", merged_overrides)
+            else:
+                normalized = self.list_model_pricing()
+            if cny_rate is not None:
+                rate = float(cny_rate)
+                if rate <= 0 or rate > 1000:
+                    raise ValueError("cny_rate must be in (0, 1000]")
+                self.store.set_meta("pricing_cny_rate", round(rate, 4))
+        self.store.audit(
+            actor=actor,
+            action="model_pricing_set",
+            resource_kind="pricing",
+            resource_id="model_pricing_v1",
+            outcome="ok",
+            detail={"keys": sorted(pricing.keys()) if isinstance(pricing, dict) else [], "cny_rate": self.get_cny_rate()},
+            ts=now,
+        )
+        return {"pricing": normalized, "cny_rate": self.get_cny_rate()}
+
+    def reset_model_pricing(self, *, actor: str = "operator") -> dict[str, Any]:
+        with self._lock:
+            self.store.set_meta("model_pricing_v1", {})
+            self.store.set_meta("pricing_cny_rate", DEFAULT_CNY_PER_USD)
+        self.store.audit(
+            actor=actor,
+            action="model_pricing_reset",
+            resource_kind="pricing",
+            resource_id="model_pricing_v1",
+            outcome="ok",
+            detail={},
+            ts=self._clock(),
+        )
+        return {"pricing": self.list_model_pricing(), "cny_rate": self.get_cny_rate()}
+
+    def _enrich_cost_fields(
+        self,
+        row: dict[str, Any],
+        *,
+        recipe_families: dict[str, str],
+        pricing_map: dict[str, dict[str, Any]],
+        cny_rate: float,
+    ) -> dict[str, Any]:
+        rid = str(row.get("recipe_id") or "")
+        mdl = str(row.get("model") or "")
+        fam = recipe_families.get(rid, "")
+        pkey, entry = resolve_price_entry(recipe_id=rid, model=mdl, model_family=fam, pricing_map=pricing_map)
+        costs = compute_cost_usd(
+            int(row.get("prompt_tokens") or 0),
+            int(row.get("cached_tokens") or 0),
+            int(row.get("generated_tokens") or 0),
+            entry,
+            cny_rate=cny_rate,
+            pricing_map=pricing_map,
+        )
+        return {
+            **row,
+            **costs,
+            "pricing_key": pkey,
+            "price_ref": {
+                "label": entry.get("label", pkey),
+                "provider": entry.get("provider", ""),
+                "source": entry.get("source", ""),
+                "input_usd_per_m": entry.get("input_usd_per_m", 0.0),
+                "cached_input_usd_per_m": entry.get("cached_input_usd_per_m", 0.0),
+                "output_usd_per_m": entry.get("output_usd_per_m", 0.0),
+            },
+        }
+
+    @staticmethod
+    def _sum_costs(rows: list[dict[str, Any]], cny_rate: float) -> dict[str, Any]:
+        inp = sum(float(r.get("input_usd") or 0.0) for r in rows)
+        cac = sum(float(r.get("cached_usd") or 0.0) for r in rows)
+        out = sum(float(r.get("output_usd") or 0.0) for r in rows)
+        sav = sum(float(r.get("saved_usd") or 0.0) for r in rows)
+        csav = sum(float(r.get("cache_saved_usd") or 0.0) for r in rows)
+        son = sum(float(r.get("equiv_claude_sonnet_usd") or 0.0) for r in rows)
+        opu = sum(float(r.get("equiv_claude_opus_usd") or 0.0) for r in rows)
+        return {
+            "input_usd": round(inp, 6),
+            "cached_usd": round(cac, 6),
+            "output_usd": round(out, 6),
+            "saved_usd": round(sav, 6),
+            "saved_cny": round(sav * cny_rate, 4),
+            "cache_saved_usd": round(csav, 6),
+            "equiv_claude_sonnet_usd": round(son, 6),
+            "equiv_claude_opus_usd": round(opu, 6),
+        }
+
     def usage_analytics(
         self,
         *,
@@ -706,18 +957,24 @@ class MirageDaemon:
         recent_limit: int = 50,
     ) -> dict[str, Any]:
         now = self._clock()
-        hrs = max(0.05, min(float(hours), 24.0 * 90.0))
-        since_ts = now - hrs * 3600.0
-        if hrs <= 1.5:
-            bucket_s = 60
-        elif hrs <= 8.0:
-            bucket_s = 300
-        elif hrs <= 36.0:
-            bucket_s = 900
-        elif hrs <= 192.0:
-            bucket_s = 3600
+        raw_hrs = float(hours)
+        if raw_hrs <= 0:
+            hrs = 0.0
+            since_ts = 0.0
+            bucket_s = 86400
         else:
-            bucket_s = 21600
+            hrs = max(0.05, min(raw_hrs, 24.0 * 365.0))
+            since_ts = now - hrs * 3600.0
+            if hrs <= 1.5:
+                bucket_s = 60
+            elif hrs <= 8.0:
+                bucket_s = 300
+            elif hrs <= 36.0:
+                bucket_s = 900
+            elif hrs <= 192.0:
+                bucket_s = 3600
+            else:
+                bucket_s = 21600
 
         raw = self.store.usage_analytics(
             since_ts=since_ts,
@@ -726,6 +983,12 @@ class MirageDaemon:
             bucket_s=bucket_s,
             recent_limit=recent_limit,
         )
+        all_recipes = self.models.list_recipes()
+        recipe_labels = {r["recipe_id"]: r["label"] for r in all_recipes}
+        recipe_families = {r["recipe_id"]: str(r.get("model_family") or "") for r in all_recipes}
+        pricing_map = self.list_model_pricing()
+        cny_rate = self.get_cny_rate()
+
         tenant_meta = {t["tenant_id"]: t for t in self.tenants.list_tenants()}
         tenant_meta.setdefault("master", {
             "tenant_id": "master",
@@ -740,8 +1003,12 @@ class MirageDaemon:
             tid = str(item.get("tenant_id") or "")
             in_flight_by_tenant[tid] = in_flight_by_tenant.get(tid, 0) + 1
 
+        enriched_tm = [
+            self._enrich_cost_fields(row, recipe_families=recipe_families, pricing_map=pricing_map, cny_rate=cny_rate)
+            for row in raw["by_tenant_model"]
+        ]
         models_by_tenant: dict[str, list[dict[str, Any]]] = {}
-        for row in raw["by_tenant_model"]:
+        for row in enriched_tm:
             models_by_tenant.setdefault(row["tenant_id"], []).append(row)
 
         seen_tids: set[str] = set()
@@ -750,17 +1017,21 @@ class MirageDaemon:
             tid = row["tenant_id"]
             seen_tids.add(tid)
             meta = tenant_meta.get(tid) or {}
+            t_models = models_by_tenant.get(tid, [])
+            t_costs = self._sum_costs(t_models, cny_rate)
             enriched_tenants.append({
                 **row,
+                **t_costs,
                 "label": meta.get("label") or tid,
                 "token_fingerprint": meta.get("token_fingerprint") or "—",
                 "learning_mode": meta.get("learning_mode") or "off",
                 "status": meta.get("status") or "active",
                 "in_flight": in_flight_by_tenant.get(tid, 0),
-                "models": models_by_tenant.get(tid, []),
+                "models": t_models,
             })
         # Include zero-traffic registered tenants when viewing all tenants so operators see every issued key
         if not tenant_id:
+            zero_costs = self._sum_costs([], cny_rate)
             for tid, meta in sorted(tenant_meta.items()):
                 if tid in seen_tids or tid == "master":
                     continue
@@ -793,21 +1064,27 @@ class MirageDaemon:
                     "p95_tpot_ms": None,
                     "avg_total_s": None,
                     "last_active_ts": None,
+                    **zero_costs,
                     "models": [],
                 })
 
-        # Enrich recent requests with tenant label
+        # Enrich recent requests with tenant label and exact USD cost
         recent = []
         for req in raw["recent_requests"]:
             tid = str(req.get("tenant_id") or "cluster")
             meta = tenant_meta.get(tid) or {}
-            recent.append({**req, "tenant_label": meta.get("label") or tid})
+            er = self._enrich_cost_fields(req, recipe_families=recipe_families, pricing_map=pricing_map, cny_rate=cny_rate)
+            recent.append({**er, "tenant_label": meta.get("label") or tid})
 
-        recipe_labels = {r["recipe_id"]: r["label"] for r in self.models.list_recipes()}
         by_model = [
-            {**row, "recipe_label": recipe_labels.get(row["recipe_id"], row["recipe_id"])}
+            {
+                **self._enrich_cost_fields(row, recipe_families=recipe_families, pricing_map=pricing_map, cny_rate=cny_rate),
+                "recipe_label": recipe_labels.get(row["recipe_id"], row["recipe_id"]),
+            }
             for row in raw["by_model"]
         ]
+
+        summary = {**raw["summary"], **self._sum_costs(by_model, cny_rate)}
 
         return {
             "ts": now,
@@ -815,10 +1092,12 @@ class MirageDaemon:
             "bucket_s": raw["bucket_s"],
             "filter": {"tenant_id": tenant_id or None, "recipe_id": recipe_id or None},
             "gateway": self.gateway_status(),
-            "summary": raw["summary"],
+            "pricing": pricing_map,
+            "cny_rate": cny_rate,
+            "summary": summary,
             "by_tenant": enriched_tenants,
             "by_model": by_model,
-            "by_tenant_model": raw["by_tenant_model"],
+            "by_tenant_model": enriched_tm,
             "timeseries": raw["timeseries"],
             "in_flight": in_flight,
             "recent_requests": recent,
@@ -849,7 +1128,20 @@ class MirageDaemon:
         recipes = self.models.list_recipes()
         for r in recipes:
             r["live"] = live.get(r["recipe_id"], {"running": 0, "of": 0, "known": False, "full": False})
-        usage_24h = self.store.usage_analytics(since_ts=now - 86400.0, recent_limit=1)
+        recipe_families = {r["recipe_id"]: str(r.get("model_family") or "") for r in recipes}
+        pricing_map = self.list_model_pricing()
+        cny_rate = self.get_cny_rate()
+
+        def _summary_with_cost(since: float) -> dict[str, Any]:
+            raw_u = self.store.usage_analytics(since_ts=since, recent_limit=1)
+            bm = [
+                self._enrich_cost_fields(row, recipe_families=recipe_families, pricing_map=pricing_map, cny_rate=cny_rate)
+                for row in raw_u["by_model"]
+            ]
+            return {**raw_u["summary"], **self._sum_costs(bm, cny_rate)}
+
+        usage_24h_summary = _summary_with_cost(now - 86400.0)
+        usage_all_summary = _summary_with_cost(0.0)
         return {
             "ts": now,
             "cluster": {"name": self.cluster["name"], "frontend": self.cluster["frontend"], "hosts": self.cluster["host_names"]},
@@ -859,7 +1151,11 @@ class MirageDaemon:
             "health": self.health.latest,
             "gateway": self.gateway_status(),
             "disk_endurance": self.store.disk_endurance_status(),
-            "usage_24h": usage_24h["summary"],
+            "usage_24h": usage_24h_summary,
+            "usage_all_time": usage_all_summary,
+            "model_aliases": self.list_model_aliases(),
+            "pricing": pricing_map,
+            "cny_rate": cny_rate,
             "idle_minutes": round(self.health.idle_minutes(now), 2),
             "hosts": hosts,
             "recipes": recipes,

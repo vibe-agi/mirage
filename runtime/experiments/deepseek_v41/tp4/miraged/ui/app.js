@@ -51,6 +51,22 @@
     const g = Number(gib);
     return g >= 1024 ? (g / 1024).toFixed(2) + " TiB" : g.toFixed(0) + " GiB";
   };
+  const fmtUsd = (v) => {
+    if (v == null || Number.isNaN(Number(v))) return "—";
+    const n = Number(v);
+    if (n === 0) return "$0.00";
+    if (n < 0.01) return "$" + n.toFixed(4);
+    if (n < 100) return "$" + n.toFixed(2);
+    return "$" + n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  };
+  const fmtCny = (v) => {
+    if (v == null || Number.isNaN(Number(v))) return "—";
+    const n = Number(v);
+    if (n === 0) return "¥0.00";
+    if (n < 0.1) return "¥" + n.toFixed(3);
+    return "¥" + n.toFixed(2);
+  };
+  const isInstalledRecipe = (r) => r && r.status !== "archived" && r.status !== "draft";
 
   function toast(msg) {
     const el = $("#toast");
@@ -167,11 +183,13 @@
         </div>`;
     }).join("");
 
-    const quickBtns = (ov.recipes || []).filter((r) => r.status === "active").map((r) => {
+    const quickBtns = (ov.recipes || []).filter(isInstalledRecipe).map((r) => {
       const active = r.recipe_id === ov.active_recipe_id;
       return `<button class="btn ${active ? "primary" : ""}" data-activate="${esc(r.recipe_id)}" ${!ov.control_enabled ? "disabled" : ""}>${esc(r.label)}</button>`;
     }).join("");
 
+    const u24 = ov.usage_24h || {};
+    const uAll = ov.usage_all_time || {};
     $("#view-overview").innerHTML = `
       <div class="card">
         <div class="card-head">
@@ -185,8 +203,9 @@
         <div class="kpi-row" style="margin-bottom:12px">
           <div class="kpi"><div class="label">Active Model</div><div class="val">${esc(h.model || ov.active_recipe_id || "stopped")}</div></div>
           <div class="kpi"><div class="label">In-Flight / Queue</div><div class="val">${esc(h.active ?? 0)} / ${esc(h.queued ?? 0)}</div></div>
-          <div class="kpi"><div class="label">Decode tok/s</div><div class="val">${fmtNum((ov.usage_24h && ov.usage_24h.avg_decode_tok_s) ?? h.last_decode_tok_s, 1)}</div></div>
-          <div class="kpi"><div class="label">24h Gateway Tokens</div><div class="val">${fmtTokens((ov.usage_24h && ov.usage_24h.total_tokens) || 0)}</div><div class="sub">${esc((ov.usage_24h && ov.usage_24h.requests) || 0)} reqs · cache ${fmtNum((ov.usage_24h && ov.usage_24h.cache_hit_pct) || 0, 1)}%</div></div>
+          <div class="kpi"><div class="label">Decode tok/s</div><div class="val">${fmtNum(u24.avg_decode_tok_s ?? h.last_decode_tok_s, 1)}</div></div>
+          <div class="kpi"><div class="label">24h Gateway Tokens</div><div class="val">${fmtTokens(u24.total_tokens || 0)}</div><div class="sub">${esc(u24.requests || 0)} reqs · cache ${fmtNum(u24.cache_hit_pct || 0, 1)}%</div></div>
+          <div class="kpi" style="border-color:rgba(46,204,113,.4)"><div class="label">DGX Spark Saved (Official API)</div><div class="val" style="color:var(--ok)">${fmtUsd(uAll.saved_usd || 0)}</div><div class="sub">≈ ${fmtCny(uAll.saved_cny || 0)} total · 24h ${fmtUsd(u24.saved_usd || 0)} (Opus eq ${fmtUsd(uAll.equiv_claude_opus_usd || 0)})</div></div>
           <div class="kpi"><div class="label">API Gateway</div><div class="val">${ov.gateway && ov.gateway.enabled ? esc(ov.gateway.listen) : "off"}</div><div class="sub">${ov.gateway && ov.gateway.enabled ? `${ov.gateway.in_flight || 0} active` : "direct :18971"}</div></div>
           <div class="kpi"><div class="label">Active Jobs</div><div class="val">${ov.active_jobs.length}</div></div>
         </div>
@@ -282,7 +301,8 @@
     const ov = state.overview;
     if (!ov) return;
     const allRecipes = ov.recipes || [];
-    const installedRecipes = allRecipes.filter((r) => r.status === "active");
+    const installedRecipes = allRecipes.filter(isInstalledRecipe);
+    const aliases = ov.model_aliases || [];
     const artById = Object.fromEntries((state.artifacts || []).map((a) => [a.artifact_id, a]));
 
     const freeList = (ov.hosts || []).map((n) => (n.disk || {}).root_free_gib).filter((v) => v != null);
@@ -383,6 +403,38 @@
             </tr>` : ""}`;
       }).join("");
 
+      const aliasRows = aliases.map((al) => {
+        const opts = installedRecipes.map((r) => {
+          const rp = r.runtime_profile || {};
+          const tag = [rp.quant || rp.format || "", fmtCtx(rp.max_context) + " ctx"].filter(Boolean).join(" · ");
+          return `<option value="${esc(r.recipe_id)}" ${r.recipe_id === al.recipe_id ? "selected" : ""}>${esc(r.recipe_id)} — ${esc(r.label)} (${esc(tag)})</option>`;
+        }).join("");
+        return `
+          <tr>
+            <td>
+              <strong class="mono">${esc(al.alias)}</strong>
+              <button class="btn" type="button" data-copy-alias="${esc(al.alias)}" style="padding:1px 6px;font-size:11px;margin-left:6px">Copy</button>
+              <div class="muted" style="font-size:11px">${esc(al.description || "Logical client base name")}</div>
+            </td>
+            <td style="min-width:280px">
+              <select class="filter-select" data-alias-select="${esc(al.alias)}" style="width:100%">
+                ${opts}
+              </select>
+              <div class="mono muted" style="font-size:11px;margin-top:2px">served_model: ${esc(al.served_model || "—")}</div>
+            </td>
+            <td>
+              <span class="pill ${al.is_active ? "ok" : ""}">${al.is_active ? "SERVING LIVE" : "mapped"}</span>
+            </td>
+            <td style="white-space:nowrap">
+              <button class="btn" type="button" data-alias-save="${esc(al.alias)}">Save</button>
+              <button class="btn primary" type="button" data-alias-activate="${esc(al.alias)}" ${!ov.control_enabled ? "disabled" : ""}>Map &amp; Activate</button>
+              <button class="btn" type="button" data-alias-del="${esc(al.alias)}" title="Delete alias">×</button>
+            </td>
+          </tr>`;
+      }).join("");
+
+      const addAliasOpts = installedRecipes.map((r) => `<option value="${esc(r.recipe_id)}">${esc(r.recipe_id)} — ${esc(r.label)}</option>`).join("");
+
       bodyHtml = `
         <div class="card">
           <div class="card-head">
@@ -390,6 +442,22 @@
             <span class="muted">Available space before downloading new weights</span>
           </div>
           <div class="kpi-row">${diskNodes}</div>
+        </div>
+        <div class="card" style="border-color:rgba(76,154,255,.35)">
+          <div class="card-head">
+            <h2>Client Base Model Aliases (客户端基础模型映射)</h2>
+            <span class="muted">Clients only configure <span class="mono">ergo-uncensored</span> / <span class="mono">ergo</span> / <span class="mono">glm-5.3</span> / <span class="mono">deepseek-v4.1</span> — switch backend quantization here</span>
+          </div>
+          <table>
+            <thead><tr><th>Client Model Name (Alias)</th><th>Backend Quantization Recipe</th><th>Live Status</th><th>Action</th></tr></thead>
+            <tbody>${aliasRows || '<tr><td colspan="4" class="muted">No aliases configured yet.</td></tr>'}</tbody>
+          </table>
+          <form id="form-add-alias" class="chip-row" style="margin-top:10px;gap:8px;align-items:center">
+            <input name="alias" class="search-input" style="max-width:200px" placeholder="New alias (e.g. ergo-uncensored)" required>
+            <select name="recipe_id" class="filter-select" style="min-width:260px">${addAliasOpts}</select>
+            <input name="description" class="search-input" style="max-width:240px" placeholder="Description (optional)">
+            <button class="btn primary" type="submit">+ Add / Update Alias</button>
+          </form>
         </div>
         <div class="card">
           <div class="card-head">
@@ -511,7 +579,9 @@
     const models = u.by_model || [];
     const inFlight = u.in_flight || [];
     const recent = u.recent_requests || [];
-    const allRecipes = (ov.recipes || []).filter((r) => r.status === "active");
+    const allRecipes = (ov.recipes || []).filter(isInstalledRecipe);
+    const pricingMap = u.pricing || ov.pricing || {};
+    const cnyRate = u.cny_rate || ov.cny_rate || 7.25;
     const knownTenants = Array.from(new Set([
       ...(ov.tenants || []).map((t) => t.tenant_id),
       ...tenants.map((t) => t.tenant_id),
@@ -538,6 +608,7 @@
           <td>${fmtTokens(m.prompt_tokens)} <span class="muted">/ ${fmtTokens(m.cached_tokens)} (${fmtNum(m.cache_hit_pct, 1)}%)</span></td>
           <td>${fmtTokens(m.generated_tokens)}</td>
           <td><strong>${fmtTokens(m.total_tokens)}</strong></td>
+          <td><strong style="color:var(--ok)">${fmtUsd(m.saved_usd)}</strong> <span class="muted">(${fmtCny(m.saved_cny)})</span></td>
           <td>${fmtNum(m.avg_decode_tok_s, 1)} / ${fmtNum(m.p50_decode_tok_s, 1)} tok/s</td>
           <td>${fmtNum(m.avg_prefill_tok_s, 0)} tok/s</td>
           <td>${fmtMs(m.p50_ttft_ms)} / ${fmtMs(m.p95_ttft_ms)}</td>
@@ -556,6 +627,7 @@
           <td>${fmtTokens(t.prompt_tokens)}<div class="muted" style="font-size:11px">cached ${fmtTokens(t.cached_tokens)} (${fmtNum(t.cache_hit_pct, 1)}%)</div></td>
           <td><strong>${fmtTokens(t.generated_tokens)}</strong></td>
           <td><strong>${fmtTokens(t.total_tokens)}</strong></td>
+          <td><strong style="color:var(--ok)">${fmtUsd(t.saved_usd)}</strong><div class="muted" style="font-size:11px">≈ ${fmtCny(t.saved_cny)} · Opus ${fmtUsd(t.equiv_claude_opus_usd)}</div></td>
           <td><strong>${fmtNum(t.avg_decode_tok_s, 1)}</strong> <span class="muted">/ ${fmtNum(t.p50_decode_tok_s, 1)} tok/s</span></td>
           <td>${fmtNum(t.avg_prefill_tok_s, 0)} <span class="muted">tok/s</span></td>
           <td>${fmtMs(t.p50_ttft_ms)} <span class="muted">/ ${fmtMs(t.p95_ttft_ms)}</span></td>
@@ -564,28 +636,35 @@
         </tr>
         ${exp ? `
         <tr class="usage-subrow">
-          <td colspan="10">
+          <td colspan="11">
             <div class="muted" style="margin-bottom:6px">Per-Model Breakdown for <strong>${esc(t.label)}</strong> (${esc(t.tenant_id)})</div>
             ${subRows ? `
               <table>
-                <thead><tr><th>Model / Recipe</th><th>Reqs</th><th>Prompt / Cached</th><th>Output</th><th>Total</th><th>Decode (Avg/P50)</th><th>Prefill</th><th>TTFT (P50/P95)</th><th>TPOT</th></tr></thead>
+                <thead><tr><th>Model / Recipe</th><th>Reqs</th><th>Prompt / Cached</th><th>Output</th><th>Total</th><th>API Saved ($)</th><th>Decode (Avg/P50)</th><th>Prefill</th><th>TTFT (P50/P95)</th><th>TPOT</th></tr></thead>
                 <tbody>${subRows}</tbody>
               </table>` : `<div class="muted">No requests in this time window.</div>`}
           </td>
         </tr>` : ""}`;
     }).join("");
 
-    const modelRows = models.map((m) => `
+    const modelRows = models.map((m) => {
+      const pr = m.price_ref || {};
+      return `
       <tr>
         <td><strong>${esc(m.recipe_label || m.recipe_id)}</strong><div class="mono muted" style="font-size:11px">${esc(m.recipe_id)} · ${esc(m.model)}</div></td>
         <td>${esc(m.requests)} <span class="muted">(${fmtNum(m.error_rate_pct, 1)}% err)</span></td>
         <td>${fmtTokens(m.total_tokens)}<div class="muted" style="font-size:11px">in ${fmtTokens(m.prompt_tokens)} · out ${fmtTokens(m.generated_tokens)}</div></td>
         <td><span class="pill ${m.cache_hit_pct >= 50 ? "ok" : ""}">${fmtNum(m.cache_hit_pct, 1)}%</span></td>
+        <td>
+          <strong style="color:var(--ok)">${fmtUsd(m.saved_usd)}</strong> <span class="muted">(${fmtCny(m.saved_cny)})</span>
+          <div class="mono muted" style="font-size:11px">${esc(pr.label || m.pricing_key || "")}: $${fmtNum(pr.input_usd_per_m, 2)} / $${fmtNum(pr.cached_input_usd_per_m, 3)} / $${fmtNum(pr.output_usd_per_m, 2)} per 1M</div>
+        </td>
         <td><strong>${fmtNum(m.avg_decode_tok_s, 1)}</strong> <span class="muted">/ P50 ${fmtNum(m.p50_decode_tok_s, 1)} / P95 ${fmtNum(m.p95_decode_tok_s, 1)} tok/s</span></td>
         <td>${fmtNum(m.avg_prefill_tok_s, 0)} <span class="muted">tok/s</span></td>
         <td>${fmtMs(m.p50_ttft_ms)} <span class="muted">/ ${fmtMs(m.p95_ttft_ms)}</span></td>
         <td>${m.avg_tpot_ms != null ? fmtNum(m.avg_tpot_ms, 1) + " ms" : "—"}</td>
-      </tr>`).join("");
+      </tr>`;
+    }).join("");
 
     const reqRows = recent.map((r) => {
       const hitPct = r.prompt_tokens > 0 ? (100.0 * (r.cached_tokens || 0) / r.prompt_tokens) : 0;
@@ -598,6 +677,7 @@
           <td><span class="pill ${stCls}">${esc(r.status)}</span></td>
           <td>${fmtTokens(r.prompt_tokens)}<div class="muted" style="font-size:11px">${fmtTokens(r.cached_tokens)} (${hitPct.toFixed(0)}%)</div></td>
           <td><strong>${fmtTokens(r.generated_tokens)}</strong></td>
+          <td class="mono" style="color:var(--ok)"><strong>${fmtUsd(r.saved_usd)}</strong></td>
           <td>${r.ttft_s != null ? fmtMs(r.ttft_s * 1000) : "—"}</td>
           <td>${r.prefill_tok_s != null ? fmtNum(r.prefill_tok_s, 0) + " tok/s" : "—"}</td>
           <td><strong>${r.decode_tok_s != null ? fmtNum(r.decode_tok_s, 1) + " tok/s" : "—"}</strong></td>
@@ -605,6 +685,17 @@
           <td>${r.total_s != null ? fmtNum(r.total_s, 2) + " s" : "—"}</td>
         </tr>`;
     }).join("");
+
+    const pricingRows = Object.entries(pricingMap).map(([key, p]) => `
+      <tr>
+        <td class="mono"><strong>${esc(key)}</strong><div class="muted" style="font-size:11px">${esc(p.label || "")}</div></td>
+        <td class="muted">${esc(p.source || p.provider || "")}</td>
+        <td><input type="number" step="0.001" min="0" class="search-input" style="width:92px" data-price-key="${esc(key)}" data-price-field="input_usd_per_m" value="${esc(p.input_usd_per_m)}"></td>
+        <td><input type="number" step="0.001" min="0" class="search-input" style="width:92px" data-price-key="${esc(key)}" data-price-field="cached_input_usd_per_m" value="${esc(p.cached_input_usd_per_m)}"></td>
+        <td><input type="number" step="0.001" min="0" class="search-input" style="width:92px" data-price-key="${esc(key)}" data-price-field="output_usd_per_m" value="${esc(p.output_usd_per_m)}"></td>
+      </tr>`).join("");
+
+    const winLabel = state.usageHours <= 0 ? "All-Time" : (state.usageHours >= 24 ? (state.usageHours / 24) + "d" : state.usageHours + "h");
 
     $("#view-usage").innerHTML = `
       <div class="card">
@@ -629,9 +720,9 @@
 
       <div class="card">
         <div class="card-head">
-          <h2>Usage &amp; Speed Overview (${esc(state.usageHours >= 24 ? (state.usageHours / 24) + "d" : state.usageHours + "h")})</h2>
+          <h2>Usage, API Savings &amp; Speed Overview (${esc(winLabel)})</h2>
           <div class="chip-row">
-            ${[1, 6, 24, 168, 720].map((hr) => `<button class="btn ${state.usageHours === hr ? "primary" : ""}" data-usage-hours="${hr}">${hr >= 24 ? (hr / 24) + "d" : hr + "h"}</button>`).join("")}
+            ${[1, 6, 24, 168, 720, 0].map((hr) => `<button class="btn ${state.usageHours === hr ? "primary" : ""}" data-usage-hours="${hr}">${hr === 0 ? "All" : (hr >= 24 ? (hr / 24) + "d" : hr + "h")}</button>`).join("")}
             <select id="sel-usage-tenant" class="filter-select">
               <option value="">All Users / Tokens</option>
               ${knownTenants.map((tid) => `<option value="${esc(tid)}" ${state.usageTenant === tid ? "selected" : ""}>${esc(tid)}</option>`).join("")}
@@ -643,12 +734,17 @@
           </div>
         </div>
         <div class="kpi-row">
+          <div class="kpi" style="border-color:rgba(46,204,113,.45);min-width:220px">
+            <div class="label">DGX Spark Saved (Official API Rate)</div>
+            <div class="val" style="color:var(--ok)">${fmtUsd(s.saved_usd || 0)} <span style="font-size:13px;color:var(--muted)">≈ ${fmtCny(s.saved_cny || 0)}</span></div>
+            <div class="sub">vs Sonnet 5.5: <strong>${fmtUsd(s.equiv_claude_sonnet_usd || 0)}</strong> · Opus 5.5: <strong>${fmtUsd(s.equiv_claude_opus_usd || 0)}</strong></div>
+            <div class="sub">in ${fmtUsd(s.input_usd || 0)} · cache ${fmtUsd(s.cached_usd || 0)} · out ${fmtUsd(s.output_usd || 0)} (cache saved ${fmtUsd(s.cache_saved_usd || 0)})</div>
+          </div>
           <div class="kpi"><div class="label">Total Tokens</div><div class="val">${fmtTokens(s.total_tokens || 0)}</div><div class="sub">in ${fmtTokens(s.prompt_tokens || 0)} · out ${fmtTokens(s.generated_tokens || 0)}</div></div>
           <div class="kpi"><div class="label">Requests</div><div class="val">${esc(s.requests || 0)}</div><div class="sub">ok ${okPct} · ${esc(s.error_requests || 0)} err</div></div>
           <div class="kpi"><div class="label">KV Cache Hit</div><div class="val">${fmtNum(s.cache_hit_pct || 0, 1)}%</div><div class="sub">${fmtTokens(s.cached_tokens || 0)} reused</div></div>
           <div class="kpi"><div class="label">Decode Speed</div><div class="val">${fmtNum(s.avg_decode_tok_s, 1)} <span style="font-size:12px">tok/s</span></div><div class="sub">P50 ${fmtNum(s.p50_decode_tok_s, 1)} · P95 ${fmtNum(s.p95_decode_tok_s, 1)}</div></div>
-          <div class="kpi"><div class="label">Prefill Speed</div><div class="val">${fmtNum(s.avg_prefill_tok_s, 0)} <span style="font-size:12px">tok/s</span></div><div class="sub">P50 ${fmtNum(s.p50_prefill_tok_s, 0)} (uncached)</div></div>
-          <div class="kpi"><div class="label">TTFT / TPOT</div><div class="val">${fmtMs(s.p50_ttft_ms)}</div><div class="sub">P95 ${fmtMs(s.p95_ttft_ms)} · TPOT ${s.avg_tpot_ms != null ? fmtNum(s.avg_tpot_ms, 1) + " ms" : "—"}</div></div>
+          <div class="kpi"><div class="label">Prefill / TTFT</div><div class="val">${fmtMs(s.p50_ttft_ms)}</div><div class="sub">Prefill ${fmtNum(s.avg_prefill_tok_s, 0)} t/s · TPOT ${s.avg_tpot_ms != null ? fmtNum(s.avg_tpot_ms, 1) + " ms" : "—"}</div></div>
         </div>
       </div>
 
@@ -671,30 +767,45 @@
           <span class="muted">Click any user row to expand per-model breakdown</span>
         </div>
         <table>
-          <thead><tr><th>User / API Token</th><th>Requests</th><th>Prompt / Cached</th><th>Output</th><th>Total</th><th>Decode (Avg/P50)</th><th>Prefill</th><th>TTFT (P50/P95)</th><th>TPOT</th><th>Last Active</th></tr></thead>
-          <tbody>${tenantRows || '<tr><td colspan="10" class="muted">No API gateway traffic recorded in this window yet.</td></tr>'}</tbody>
+          <thead><tr><th>User / API Token</th><th>Requests</th><th>Prompt / Cached</th><th>Output</th><th>Total</th><th>API Saved ($)</th><th>Decode (Avg/P50)</th><th>Prefill</th><th>TTFT (P50/P95)</th><th>TPOT</th><th>Last Active</th></tr></thead>
+          <tbody>${tenantRows || '<tr><td colspan="11" class="muted">No API gateway traffic recorded in this window yet.</td></tr>'}</tbody>
         </table>
       </div>
 
       <div class="card">
         <div class="card-head">
-          <h2>Observed Performance by Model (${models.length})</h2>
-          <span class="muted">Production speed comparison across serving models</span>
+          <h2>Observed Performance &amp; API Savings by Model (${models.length})</h2>
+          <span class="muted">Production speed &amp; official API cost comparison across serving models</span>
         </div>
         <table>
-          <thead><tr><th>Model / Recipe</th><th>Requests</th><th>Tokens</th><th>Cache Hit</th><th>Decode (Avg / P50 / P95)</th><th>Prefill</th><th>TTFT (P50 / P95)</th><th>TPOT</th></tr></thead>
-          <tbody>${modelRows || '<tr><td colspan="8" class="muted">No model traffic recorded in this window yet.</td></tr>'}</tbody>
+          <thead><tr><th>Model / Recipe</th><th>Requests</th><th>Tokens</th><th>Cache Hit</th><th>Official API Value ($)</th><th>Decode (Avg / P50 / P95)</th><th>Prefill</th><th>TTFT (P50 / P95)</th><th>TPOT</th></tr></thead>
+          <tbody>${modelRows || '<tr><td colspan="9" class="muted">No model traffic recorded in this window yet.</td></tr>'}</tbody>
         </table>
       </div>
 
       <div class="card">
         <div class="card-head">
           <h2>Recent Gateway Requests (${recent.length})</h2>
-          <span class="muted">Per-request token accounting, TTFT, prefill/decode speed &amp; TPOT</span>
+          <span class="muted">Per-request token accounting, API value, TTFT, prefill/decode speed &amp; TPOT</span>
         </div>
         <table>
-          <thead><tr><th>Time</th><th>User</th><th>Model / API</th><th>Status</th><th>Prompt (Cache)</th><th>Output</th><th>TTFT</th><th>Prefill</th><th>Decode</th><th>TPOT</th><th>Total</th></tr></thead>
-          <tbody>${reqRows || '<tr><td colspan="11" class="muted">No requests recorded yet.</td></tr>'}</tbody>
+          <thead><tr><th>Time</th><th>User</th><th>Model / API</th><th>Status</th><th>Prompt (Cache)</th><th>Output</th><th>Saved ($)</th><th>TTFT</th><th>Prefill</th><th>Decode</th><th>TPOT</th><th>Total</th></tr></thead>
+          <tbody>${reqRows || '<tr><td colspan="12" class="muted">No requests recorded yet.</td></tr>'}</tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>Official API Reference Pricing ($ / 1M Tokens)</h2>
+          <div class="chip-row">
+            <label class="muted" style="font-size:12px">CNY/USD: <input id="input-cny-rate" type="number" step="0.01" min="0.1" class="search-input" style="width:76px;margin-left:4px" value="${esc(cnyRate)}"></label>
+            <button class="btn primary" type="button" id="btn-save-pricing">Save Pricing</button>
+            <button class="btn" type="button" id="btn-reset-pricing">Reset Official Defaults</button>
+          </div>
+        </div>
+        <table>
+          <thead><tr><th>Model Key</th><th>Official Price Source</th><th>Input ($/1M)</th><th>Cached Input ($/1M)</th><th>Output ($/1M)</th></tr></thead>
+          <tbody>${pricingRows}</tbody>
         </table>
       </div>`;
 
@@ -785,6 +896,35 @@
         renderUsage();
       };
     });
+    const savePriceBtn = $("#btn-save-pricing");
+    if (savePriceBtn) {
+      savePriceBtn.onclick = async () => {
+        const updates = {};
+        document.querySelectorAll("[data-price-key]").forEach((inp) => {
+          const k = inp.dataset.priceKey;
+          const f = inp.dataset.priceField;
+          updates[k] = updates[k] || {};
+          updates[k][f] = Number(inp.value);
+        });
+        const cnyInp = $("#input-cny-rate");
+        const cny = cnyInp ? Number(cnyInp.value) : undefined;
+        try {
+          await apiWrite("PUT", "/api/pricing", { pricing: updates, cny_rate: cny, actor: "studio" });
+          toast("Saved reference API pricing");
+          await refreshAll();
+        } catch (e) { toast(`Pricing save failed: ${e.message}`); }
+      };
+    }
+    const resetPriceBtn = $("#btn-reset-pricing");
+    if (resetPriceBtn) {
+      resetPriceBtn.onclick = async () => {
+        try {
+          await apiWrite("POST", "/api/pricing/reset", { actor: "studio" });
+          toast("Reset pricing to official 2026 provider rates");
+          await refreshAll();
+        } catch (e) { toast(`Reset failed: ${e.message}`); }
+      };
+    }
   }
 
   function renderJobs() {
@@ -1057,6 +1197,74 @@
     document.querySelectorAll("[data-activate]").forEach((btn) => {
       btn.onclick = () => activateRecipe(btn.dataset.activate);
     });
+    document.querySelectorAll("[data-copy-alias]").forEach((btn) => {
+      btn.onclick = async () => {
+        const ok = await copyText(btn.dataset.copyAlias);
+        toast(ok ? `Copied alias: ${btn.dataset.copyAlias}` : "Copy failed");
+      };
+    });
+    document.querySelectorAll("[data-alias-save]").forEach((btn) => {
+      btn.onclick = async () => {
+        const alias = btn.dataset.aliasSave;
+        const sel = document.querySelector(`[data-alias-select="${CSS.escape(alias)}"]`);
+        if (!sel) return;
+        try {
+          await apiWrite("PUT", `/api/aliases/${encodeURIComponent(alias)}`, { recipe_id: sel.value, actor: "studio", activate: false });
+          toast(`Mapped ${alias} → ${sel.value}`);
+          await refreshAll();
+        } catch (e) { toast(`Alias save failed: ${e.message}`); }
+      };
+    });
+    document.querySelectorAll("[data-alias-activate]").forEach((btn) => {
+      btn.onclick = async () => {
+        const alias = btn.dataset.aliasActivate;
+        const sel = document.querySelector(`[data-alias-select="${CSS.escape(alias)}"]`);
+        if (!sel) return;
+        try {
+          const res = await apiWrite("PUT", `/api/aliases/${encodeURIComponent(alias)}`, { recipe_id: sel.value, actor: "studio", activate: true });
+          toast(res.job ? `Mapped ${alias} → ${sel.value} & queued switch (${res.job.job_id})` : `Mapped ${alias} → ${sel.value} (already active)`);
+          await refreshAll();
+        } catch (e) {
+          if (String(e.message).includes("in flight")) {
+            if (confirm(`${e.message}\nForce switch anyway?`)) {
+              const res = await apiWrite("PUT", `/api/aliases/${encodeURIComponent(alias)}`, { recipe_id: sel.value, actor: "studio", activate: true, force: true });
+              toast(res.job ? `Mapped ${alias} → ${sel.value} & forced switch (${res.job.job_id})` : `Mapped ${alias} → ${sel.value}`);
+              await refreshAll();
+            }
+          } else {
+            toast(`Map & activate failed: ${e.message}`);
+          }
+        }
+      };
+    });
+    document.querySelectorAll("[data-alias-del]").forEach((btn) => {
+      btn.onclick = async () => {
+        const alias = btn.dataset.aliasDel;
+        if (!confirm(`Delete model alias "${alias}"?`)) return;
+        try {
+          await apiWrite("DELETE", `/api/aliases/${encodeURIComponent(alias)}`, { actor: "studio" });
+          toast(`Deleted alias ${alias}`);
+          await refreshAll();
+        } catch (e) { toast(`Delete failed: ${e.message}`); }
+      };
+    });
+    const addAliasForm = $("#form-add-alias");
+    if (addAliasForm) {
+      addAliasForm.onsubmit = async (ev) => {
+        ev.preventDefault();
+        const fd = new FormData(addAliasForm);
+        try {
+          await apiWrite("POST", "/api/aliases", {
+            alias: String(fd.get("alias") || "").trim(),
+            recipe_id: String(fd.get("recipe_id") || "").trim(),
+            description: String(fd.get("description") || "").trim(),
+            actor: "studio",
+          });
+          toast(`Saved alias ${fd.get("alias")} → ${fd.get("recipe_id")}`);
+          await refreshAll();
+        } catch (e) { toast(`Alias failed: ${e.message}`); }
+      };
+    }
     document.querySelectorAll("[data-range]").forEach((btn) => {
       btn.onclick = () => {
         state.rangeHours = Number(btn.dataset.range);
@@ -1094,6 +1302,74 @@
     document.querySelectorAll("[data-activate]").forEach((btn) => {
       btn.onclick = () => activateRecipe(btn.dataset.activate);
     });
+    document.querySelectorAll("[data-copy-alias]").forEach((btn) => {
+      btn.onclick = async () => {
+        const ok = await copyText(btn.dataset.copyAlias);
+        toast(ok ? `Copied alias: ${btn.dataset.copyAlias}` : "Copy failed");
+      };
+    });
+    document.querySelectorAll("[data-alias-save]").forEach((btn) => {
+      btn.onclick = async () => {
+        const alias = btn.dataset.aliasSave;
+        const sel = document.querySelector(`[data-alias-select="${CSS.escape(alias)}"]`);
+        if (!sel) return;
+        try {
+          await apiWrite("PUT", `/api/aliases/${encodeURIComponent(alias)}`, { recipe_id: sel.value, actor: "studio", activate: false });
+          toast(`Mapped ${alias} → ${sel.value}`);
+          await refreshAll();
+        } catch (e) { toast(`Alias save failed: ${e.message}`); }
+      };
+    });
+    document.querySelectorAll("[data-alias-activate]").forEach((btn) => {
+      btn.onclick = async () => {
+        const alias = btn.dataset.aliasActivate;
+        const sel = document.querySelector(`[data-alias-select="${CSS.escape(alias)}"]`);
+        if (!sel) return;
+        try {
+          const res = await apiWrite("PUT", `/api/aliases/${encodeURIComponent(alias)}`, { recipe_id: sel.value, actor: "studio", activate: true });
+          toast(res.job ? `Mapped ${alias} → ${sel.value} & queued switch (${res.job.job_id})` : `Mapped ${alias} → ${sel.value} (already active)`);
+          await refreshAll();
+        } catch (e) {
+          if (String(e.message).includes("in flight")) {
+            if (confirm(`${e.message}\nForce switch anyway?`)) {
+              const res = await apiWrite("PUT", `/api/aliases/${encodeURIComponent(alias)}`, { recipe_id: sel.value, actor: "studio", activate: true, force: true });
+              toast(res.job ? `Mapped ${alias} → ${sel.value} & forced switch (${res.job.job_id})` : `Mapped ${alias} → ${sel.value}`);
+              await refreshAll();
+            }
+          } else {
+            toast(`Map & activate failed: ${e.message}`);
+          }
+        }
+      };
+    });
+    document.querySelectorAll("[data-alias-del]").forEach((btn) => {
+      btn.onclick = async () => {
+        const alias = btn.dataset.aliasDel;
+        if (!confirm(`Delete model alias "${alias}"?`)) return;
+        try {
+          await apiWrite("DELETE", `/api/aliases/${encodeURIComponent(alias)}`, { actor: "studio" });
+          toast(`Deleted alias ${alias}`);
+          await refreshAll();
+        } catch (e) { toast(`Delete failed: ${e.message}`); }
+      };
+    });
+    const addAliasForm = $("#form-add-alias");
+    if (addAliasForm) {
+      addAliasForm.onsubmit = async (ev) => {
+        ev.preventDefault();
+        const fd = new FormData(addAliasForm);
+        try {
+          await apiWrite("POST", "/api/aliases", {
+            alias: String(fd.get("alias") || "").trim(),
+            recipe_id: String(fd.get("recipe_id") || "").trim(),
+            description: String(fd.get("description") || "").trim(),
+            actor: "studio",
+          });
+          toast(`Saved alias ${fd.get("alias")} → ${fd.get("recipe_id")}`);
+          await refreshAll();
+        } catch (e) { toast(`Alias failed: ${e.message}`); }
+      };
+    }
     document.querySelectorAll("[data-verify-art]").forEach((btn) => {
       btn.onclick = async () => {
         try {

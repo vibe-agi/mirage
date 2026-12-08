@@ -591,18 +591,26 @@ def make_gateway_server(
             if not req_model and active_rcp:
                 req_model = served_model or recipe_id
 
-            # Strict engines (e.g. dgpp-serve) reject unknown model names with 404.
-            # Rewrite Claude/Anthropic aliases, recipe IDs, or HF repo paths to the active served_model.
+            # Resolve logical base-model aliases (e.g. "ergo-uncensored", "ergo", "glm-5.3", "deepseek-v4.1")
+            # configured in Studio so clients keep a single stable model name while operators swap quants.
+            alias_name, alias_rcp = (
+                daemon.resolve_model_alias(req_model) if hasattr(daemon, "resolve_model_alias") else (None, None)
+            )
             upstream_model = req_model
-            if served_model and prefer_translate:
+            if served_model:
                 lm = req_model.lower()
-                if (
+                if alias_name is not None:
+                    # Route configured base alias seamlessly to the active backend's served_model.
+                    upstream_model = served_model
+                elif prefer_translate and (
                     not req_model
                     or endpoint == "/v1/messages"
                     or lm.startswith("claude-")
                     or req_model == recipe_id
                     or "/" in req_model
                 ):
+                    upstream_model = served_model
+                elif lm.startswith("claude-") or req_model == recipe_id:
                     upstream_model = served_model
 
             if req_json is not None and method == "POST":
@@ -612,7 +620,11 @@ def make_gateway_server(
                     if not isinstance(sopt, dict) or "include_usage" not in sopt:
                         req_json["stream_options"] = {**(sopt if isinstance(sopt, dict) else {}), "include_usage": True}
                         mutated = True
-                if endpoint in ("/v1/chat/completions", "/v1/completions", "/v1/responses") and upstream_model and req_json.get("model") != upstream_model:
+                if (
+                    endpoint in ("/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages")
+                    and upstream_model
+                    and req_json.get("model") != upstream_model
+                ):
                     req_json["model"] = upstream_model
                     mutated = True
                 if mutated:
@@ -741,6 +753,8 @@ def make_gateway_server(
                     self.send_header("Connection", "close")
                     self.send_header("X-Mirage-Tenant", tenant["tenant_id"])
                     self.send_header("X-Mirage-Recipe", recipe_id)
+                    if alias_name:
+                        self.send_header("X-Mirage-Model-Alias", f"{alias_name}->{recipe_id}")
                     if translate_anthropic:
                         self.send_header("X-Mirage-Compat", "anthropic-to-openai")
                     for hdr in ("x-request-id", "anthropic-request-id"):
@@ -811,7 +825,33 @@ def make_gateway_server(
                         t_first_tok = tracker.t_first_token
                 else:
                     raw_body = resp.read()
-                    if is_inference and up_status < 400 and raw_body:
+                    if method == "GET" and endpoint == "/v1/models" and up_status == 200 and raw_body:
+                        try:
+                            jmodels = json.loads(raw_body.decode("utf-8", errors="replace"))
+                            if isinstance(jmodels, dict) and isinstance(jmodels.get("data"), list) and hasattr(daemon, "list_model_aliases"):
+                                seen_ids = {str(m.get("id") or "") for m in jmodels["data"] if isinstance(m, dict)}
+                                alias_entries = []
+                                for al in daemon.list_model_aliases():
+                                    aid = str(al.get("alias") or "")
+                                    if aid and aid not in seen_ids:
+                                        seen_ids.add(aid)
+                                        alias_entries.append({
+                                            "id": aid,
+                                            "object": "model",
+                                            "created": int(al.get("updated_ts") or wall_ts),
+                                            "owned_by": "mirage-alias",
+                                            "mirage_target_recipe": al.get("recipe_id"),
+                                            "mirage_target_served_model": al.get("served_model"),
+                                            "mirage_active": bool(al.get("is_active")),
+                                        })
+                                # Present active aliases first so clients immediately spot logical base names.
+                                alias_entries.sort(key=lambda x: (not x["mirage_active"], x["id"]))
+                                jmodels["data"] = alias_entries + jmodels["data"]
+                                raw_body = json.dumps(jmodels, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                                up_ctype = "application/json; charset=utf-8"
+                        except ValueError:
+                            pass
+                    elif is_inference and up_status < 400 and raw_body:
                         try:
                             jdoc = json.loads(raw_body.decode("utf-8", errors="replace"))
                             if isinstance(jdoc, dict):
@@ -838,6 +878,8 @@ def make_gateway_server(
                     self.send_header("Connection", "close")
                     self.send_header("X-Mirage-Tenant", tenant["tenant_id"])
                     self.send_header("X-Mirage-Recipe", recipe_id)
+                    if alias_name:
+                        self.send_header("X-Mirage-Model-Alias", f"{alias_name}->{recipe_id}")
                     if translate_anthropic:
                         self.send_header("X-Mirage-Compat", "anthropic-to-openai")
                     self.end_headers()
