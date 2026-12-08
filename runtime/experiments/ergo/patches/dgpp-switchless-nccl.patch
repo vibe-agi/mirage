@@ -1,0 +1,915 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 67ed7cb..c16ae56 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -973,7 +973,7 @@ if(DGPP_ENABLE_IBV)
+     src/net/bus_kernel.cu
+     src/net/nic_visibility.cu)
+   target_link_libraries(dgpp_bus
+-    PUBLIC dgpp_net CUDA::cudart ${IBVERBS_LIBRARY})
++    PUBLIC dgpp_net CUDA::cudart ${IBVERBS_LIBRARY} ${CMAKE_DL_LIBS})
+   target_include_directories(dgpp_bus SYSTEM PUBLIC ${IBVERBS_INCLUDE_DIR})
+   dgpp_set_common(dgpp_bus)
+ 
+diff --git a/apps/dgpp_serve.cpp b/apps/dgpp_serve.cpp
+index 91c43a9..f4eb66a 100644
+--- a/apps/dgpp_serve.cpp
++++ b/apps/dgpp_serve.cpp
+@@ -3748,7 +3748,7 @@ int main(int argc, char** argv) {
+        attention_weights != "checkpoint" || !dflash_model.empty() || nvme_cache || lookup_draft ||
+        prefill_bf16_partials || prefill_fold_scales || expert_gemm != "wide" ||
+        expert_gemm_prefetch != 3 || !expert_tile_list || expert_gemm_pair ||
+-       collective_transport != "write")) {
++       (collective_transport != "write" && collective_transport != "nccl"))) {
+     DGPP_LOG_ERROR(
+         "engine.runtime_adapters requires BF16/FP8 KV, checkpoint/BF12 weights, checkpoint "
+         "attention, no external/lookup drafts or NVMe cache, and the default "
+@@ -4433,7 +4433,9 @@ int main(int argc, char** argv) {
+         if (bulk_inflight >= 0) bus_options.bulk_inflight_per_lane = bulk_inflight;
+         bus_options.latency_transport = collective_transport == "write"  ? dgpp::net::BusLatencyTransport::kWrite
+                                         : collective_transport == "flag" ? dgpp::net::BusLatencyTransport::kFlag
++                                        : collective_transport == "nccl" ? dgpp::net::BusLatencyTransport::kNccl
+                                                                          : dgpp::net::BusLatencyTransport::kSend;
++        if (collective_transport == "nccl") dgpp::set_allow_nccl_graph_nodes(true);
+         bus_options.pair_bulk_segments = collective_transport == "flag" && std::string_view(family->name()) == "ergo";
+         bus_options.token_owned_graphs = route_graph_nodes > 0;
+         bus = std::make_unique<dgpp::net::CollectiveBus>(bus_options);
+diff --git a/apps/ergo_forward_check.cpp b/apps/ergo_forward_check.cpp
+index 06bdd19..b46ed35 100644
+--- a/apps/ergo_forward_check.cpp
++++ b/apps/ergo_forward_check.cpp
+@@ -373,11 +373,14 @@ int main(int argc, char** argv) {
+       if (bulk_slots > 0) bus_options.bulk_slots = bulk_slots;
+       if (bulk_pace_gbps >= 0) bus_options.bulk_pace_gbps = bulk_pace_gbps;
+       if (bulk_inflight > 0) bus_options.bulk_inflight_per_lane = bulk_inflight;
+-      if (collective_transport != "write" && collective_transport != "send" && collective_transport != "flag")
+-        throw std::runtime_error("--collective-transport is write, flag or send");
++      if (collective_transport != "write" && collective_transport != "send" &&
++          collective_transport != "flag" && collective_transport != "nccl")
++        throw std::runtime_error("--collective-transport is write, flag, send or nccl");
+       bus_options.latency_transport = collective_transport == "write"  ? dgpp::net::BusLatencyTransport::kWrite
+                                       : collective_transport == "flag" ? dgpp::net::BusLatencyTransport::kFlag
++                                      : collective_transport == "nccl" ? dgpp::net::BusLatencyTransport::kNccl
+                                                                        : dgpp::net::BusLatencyTransport::kSend;
++      if (collective_transport == "nccl") dgpp::set_allow_nccl_graph_nodes(true);
+       if (lanes > 0 && static_cast<size_t>(lanes) < bus_options.lane_devices.size())
+         bus_options.lane_devices.resize(static_cast<size_t>(lanes));
+       bus_options.pair_bulk_segments = collective_transport == "flag";
+diff --git a/src/engine/graph_check.hpp b/src/engine/graph_check.hpp
+index bb6bb09..d087b13 100644
+--- a/src/engine/graph_check.hpp
++++ b/src/engine/graph_check.hpp
+@@ -12,9 +12,12 @@
+ // callbacks must avoid cross-rank waits. See docs/batched_mtp_graph_stall.md
+ // for the trace, reproducer and original failure analysis.
+ #include <algorithm>
++#include <atomic>
+ #include <cstddef>
++#include <cstdlib>
+ #include <stdexcept>
+ #include <string>
++#include <string_view>
+ #include <vector>
+ 
+ #include <cuda_runtime.h>
+@@ -24,6 +27,21 @@
+ 
+ namespace dgpp {
+ 
++inline std::atomic<bool>& nccl_graph_nodes_flag() {
++  static std::atomic<bool> flag{false};
++  return flag;
++}
++
++inline void set_allow_nccl_graph_nodes(bool allow) {
++  nccl_graph_nodes_flag().store(allow, std::memory_order_release);
++}
++
++inline bool allow_nccl_graph_nodes() {
++  if (nccl_graph_nodes_flag().load(std::memory_order_acquire)) return true;
++  const char* env = std::getenv("DGPP_TRANSPORT");
++  return env != nullptr && std::string_view(env) == "nccl";
++}
++
+ // Log the node-type histogram and throw std::runtime_error for unsupported
+ // nodes or more than host_nodes callbacks. The family supplies its host
+ // node allowance through Model::session_graph_host_nodes().
+@@ -35,7 +53,7 @@ inline void check_decode_graph(cudaGraph_t graph, int rank,
+   DGPP_CUDA_OK(cudaGraphGetNodes(graph, nodes.data(), &n));
+   DGPP_CUDA_OK(cudaGraphGetEdges(graph, nullptr, nullptr, nullptr, &e));
+   size_t kernels = 0, empties = 0, memcpys = 0, memsets = 0, hosts = 0,
+-         events = 0, others = 0, max_in = 0;
++         events = 0, child_graphs = 0, others = 0, max_in = 0;
+   for (cudaGraphNode_t node : nodes) {
+     cudaGraphNodeType t;
+     DGPP_CUDA_OK(cudaGraphNodeGetType(node, &t));
+@@ -51,7 +69,9 @@ inline void check_decode_graph(cudaGraph_t graph, int rank,
+       // while its peer spun in the first collective. The pipelined
+       // replay's verdict is published by a kernel node instead
+       // (spec_publish_seq).
+-      case cudaGraphNodeTypeEventRecord: ++events; break;
++      case cudaGraphNodeTypeEventRecord:
++      case cudaGraphNodeTypeWaitEvent: ++events; break;
++      case cudaGraphNodeTypeGraph: ++child_graphs; break;
+       default: ++others; break;
+     }
+     size_t deps = 0;
+@@ -60,15 +80,18 @@ inline void check_decode_graph(cudaGraph_t graph, int rank,
+   }
+   DGPP_LOG_INFO(
+       "rank {}: {} shape: {} nodes, {} edges: kernel {} empty {} memcpy {} "
+-      "memset {} host {} event {} other {}; max in-degree {}",
++      "memset {} host {} event {} child {} other {}; max in-degree {}",
+       rank, what, n, e, kernels, empties, memcpys, memsets, hosts, events,
+-      others, max_in);
+-  if (memcpys != 0 || memsets != 0 || hosts > host_nodes || events != 0 ||
++      child_graphs, others, max_in);
++  const bool nccl_ok = allow_nccl_graph_nodes();
++  if (memcpys != 0 || memsets != 0 ||
++      (!nccl_ok && (hosts > host_nodes || events != 0 || child_graphs != 0)) ||
+       others != 0)
+     throw std::runtime_error(
+         what + " captured " + std::to_string(memcpys) + " memcpy, " +
+         std::to_string(memsets) + " memset, " + std::to_string(hosts) +
+-        " host, " + std::to_string(events) + " event and " +
++        " host, " + std::to_string(events) + " event, " +
++        std::to_string(child_graphs) + " child and " +
+         std::to_string(others) +
+         " other node(s); the decode graph must be kernels-only (" +
+         std::to_string(host_nodes) + " host node(s) declared) — a "
+diff --git a/src/engine/graph_pdl.hpp b/src/engine/graph_pdl.hpp
+index dec9c61..cc74a9f 100644
+--- a/src/engine/graph_pdl.hpp
++++ b/src/engine/graph_pdl.hpp
+@@ -73,6 +73,7 @@ inline EdgeStats programmatic_edges(cudaGraph_t graph) {
+     for (size_t i = 0; i < nd; ++i) {
+       const char* from_name = nullptr;
+       if (!kernel_name(deps[i], &from_name)) continue;  // only kernel -> kernel edges
++      if (from_name != nullptr && std::strstr(from_name, "nccl") != nullptr) continue;
+       if (data[i].type != cudaGraphDependencyTypeDefault) continue;
+       cudaGraphEdgeData e{};
+       e.from_port = cudaGraphKernelNodePortProgrammatic;
+diff --git a/src/net/bus_kernel.cu b/src/net/bus_kernel.cu
+index 92d743a..a114243 100644
+--- a/src/net/bus_kernel.cu
++++ b/src/net/bus_kernel.cu
+@@ -3102,4 +3102,27 @@ uint64_t bus_fold(const void* data, size_t bytes) {
+   return hash;
+ }
+ 
++namespace {
++__global__ void bus_nccl_copy_u16_kernel(uint16_t* __restrict__ dst,
++                                         const uint16_t* __restrict__ src,
++                                         size_t count) {
++  dgpp_pdl_wait();
++  const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
++  const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
++  for (size_t i = idx; i < count; i += stride) {
++    dst[i] = src[i];
++  }
++}
++}  // namespace
++
++cudaError_t launch_bus_nccl_copy(void* dst, const void* src, size_t bytes, cudaStream_t stream) {
++  if (bytes == 0 || dst == src) return cudaSuccess;
++  const size_t n16 = bytes / 2;
++  const int threads = 256;
++  const int blocks = static_cast<int>(std::min<size_t>((n16 + threads - 1) / threads, 1024));
++  bus_nccl_copy_u16_kernel<<<blocks, threads, 0, stream>>>(
++      static_cast<uint16_t*>(dst), static_cast<const uint16_t*>(src), n16);
++  return cudaGetLastError();
++}
++
+ }  // namespace dgpp::net
+diff --git a/src/net/bus_kernel.hpp b/src/net/bus_kernel.hpp
+index dfb0874..00be0ae 100644
+--- a/src/net/bus_kernel.hpp
++++ b/src/net/bus_kernel.hpp
+@@ -551,4 +551,8 @@ inline float bf16_to_f32(uint16_t h) {
+ // FLOPs per thread; the result lands in buf[256].
+ cudaError_t launch_bus_warm_work(cudaStream_t stream, float* buf, int spins);
+ 
++// Kernel-only byte/word copy for switchless-ring NCCL pinned-host bounce inside
++// CUDA graph captures (avoids cudaGraphNodeTypeMemcpy copy-engine serialization).
++cudaError_t launch_bus_nccl_copy(void* dst, const void* src, size_t bytes, cudaStream_t stream);
++
+ }  // namespace dgpp::net
+diff --git a/src/net/collective_bus.cpp b/src/net/collective_bus.cpp
+index 291c03a..8466d54 100644
+--- a/src/net/collective_bus.cpp
++++ b/src/net/collective_bus.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include "net/collective_bus.hpp"
+ 
++#include <dlfcn.h>
+ #include <sched.h>
+ #include <unistd.h>
+ 
+@@ -374,6 +375,150 @@ struct CollectiveBus::Impl {
+   bool w1_stage_held = false;
+   bool w1_recording = false;
+   int w1_armed = 0;
++
++  // Mirage switchless-ring NCCL backend (`collective_transport = "nccl"` or
++  // `DGPP_TRANSPORT=nccl`): dynamically loads libnccl.so.2 (e.g. Mirage's
++  // switchless-ring NCCL via LD_PRELOAD), exchanges ncclUniqueId over the
++  // existing TCP rendezvous port, and executes all collectives natively via
++  // ncclAllReduce(ncclBfloat16, ncclSum) including inside CUDA Graph captures.
++  struct NcclState {
++    struct UniqueId { char internal[128]; };
++    static constexpr int kSuccess = 0;
++    static constexpr int kBfloat16 = 9;
++    static constexpr int kSum = 0;
++    using FnGetUniqueId = int (*)(UniqueId*);
++    using FnCommInitRank = int (*)(void**, int, UniqueId, int);
++    using FnCommDestroy = int (*)(void*);
++    using FnAllReduce = int (*)(const void*, void*, size_t, int, int, void*, cudaStream_t);
++    using FnGetErrorString = const char* (*)(int);
++
++    bool active = false;
++    void* dl_handle = nullptr;
++    FnGetUniqueId fn_get_unique_id = nullptr;
++    FnCommInitRank fn_comm_init_rank = nullptr;
++    FnCommDestroy fn_comm_destroy = nullptr;
++    FnAllReduce fn_allreduce = nullptr;
++    FnGetErrorString fn_error_string = nullptr;
++    void* comm = nullptr;
++    cudaStream_t stream = nullptr;
++    cudaEvent_t stream_ev = nullptr;
++    bool stream_ev_pending = false;
++    void* stage_dev = nullptr;
++    void* bounce_dev = nullptr;
++    size_t bounce_bytes = 0;
++    std::mutex mu;
++    uint64_t next_id = 1;
++    std::unordered_set<uint64_t> pending;
++    bool stage_held = false;
++    bool recording = false;
++    int armed = 0;
++
++    bool resolve_symbols(std::string* err) {
++      auto load_sym = [&](const char* name) -> void* {
++        void* p = dlsym(RTLD_DEFAULT, name);
++        if (!p && dl_handle) p = dlsym(dl_handle, name);
++        return p;
++      };
++      if (!dlsym(RTLD_DEFAULT, "ncclAllReduce")) {
++        dl_handle = dlopen("libnccl.so.2", RTLD_NOW | RTLD_GLOBAL);
++        if (!dl_handle) dl_handle = dlopen("libnccl.so", RTLD_NOW | RTLD_GLOBAL);
++        if (!dl_handle) {
++          const char* d = dlerror();
++          *err = std::string("dlopen(libnccl.so.2) failed: ") + (d ? d : "unknown");
++          return false;
++        }
++      }
++      fn_get_unique_id = reinterpret_cast<FnGetUniqueId>(load_sym("ncclGetUniqueId"));
++      fn_comm_init_rank = reinterpret_cast<FnCommInitRank>(load_sym("ncclCommInitRank"));
++      fn_comm_destroy = reinterpret_cast<FnCommDestroy>(load_sym("ncclCommDestroy"));
++      fn_allreduce = reinterpret_cast<FnAllReduce>(load_sym("ncclAllReduce"));
++      fn_error_string = reinterpret_cast<FnGetErrorString>(load_sym("ncclGetErrorString"));
++      if (!fn_get_unique_id || !fn_comm_init_rank || !fn_comm_destroy || !fn_allreduce) {
++        *err = "libnccl missing required symbols (ncclGetUniqueId/CommInitRank/CommDestroy/AllReduce)";
++        return false;
++      }
++      return true;
++    }
++
++    std::string fmt_err(int rc) const {
++      if (fn_error_string) {
++        const char* s = fn_error_string(rc);
++        if (s) return std::string(s);
++      }
++      return "nccl rc=" + std::to_string(rc);
++    }
++
++    static bool is_device_ptr(const void* ptr) {
++      cudaPointerAttributes attr{};
++      cudaError_t ce = cudaPointerGetAttributes(&attr, ptr);
++      if (ce != cudaSuccess) {
++        (void)cudaGetLastError();
++        return false;
++      }
++      return attr.type == cudaMemoryTypeDevice;
++    }
++
++    bool allreduce_bf16(const void* src, void* dst, size_t bf16_elems,
++                        cudaStream_t s, bool in_graph, std::string* err) {
++      if (bf16_elems == 0) {
++        *err = "nccl allreduce element count must be positive";
++        return false;
++      }
++      if (is_device_ptr(src) && is_device_ptr(dst)) {
++        const int rc = fn_allreduce(src, dst, bf16_elems, kBfloat16, kSum, comm, s);
++        if (rc != kSuccess) {
++          *err = "ncclAllReduce failed: " + fmt_err(rc);
++          return false;
++        }
++        return true;
++      }
++      const size_t total_bytes = bf16_elems * 2;
++      if (in_graph) {
++        if (total_bytes > bounce_bytes) {
++          *err = "nccl graph bounce buffer too small for non-device pointer (" +
++                 std::to_string(total_bytes) + " > " + std::to_string(bounce_bytes) + ")";
++          return false;
++        }
++        cudaError_t ce = launch_bus_nccl_copy(bounce_dev, src, total_bytes, s);
++        if (ce != cudaSuccess) {
++          *err = std::string("nccl graph bounce H2D kernel failed: ") + cudaGetErrorString(ce);
++          return false;
++        }
++        const int rc = fn_allreduce(bounce_dev, bounce_dev, bf16_elems, kBfloat16, kSum, comm, s);
++        if (rc != kSuccess) {
++          *err = "ncclAllReduce (graph bounce) failed: " + fmt_err(rc);
++          return false;
++        }
++        ce = launch_bus_nccl_copy(dst, bounce_dev, total_bytes, s);
++        if (ce != cudaSuccess) {
++          *err = std::string("nccl graph bounce D2H kernel failed: ") + cudaGetErrorString(ce);
++          return false;
++        }
++        return true;
++      }
++      const size_t max_elems = bounce_bytes / 2;
++      for (size_t off = 0; off < bf16_elems; off += max_elems) {
++        const size_t chunk = std::min(max_elems, bf16_elems - off);
++        const size_t cbytes = chunk * 2;
++        const auto* csrc = static_cast<const uint8_t*>(src) + off * 2;
++        auto* cdst = static_cast<uint8_t*>(dst) + off * 2;
++        if (cudaMemcpyAsync(bounce_dev, csrc, cbytes, cudaMemcpyDefault, s) != cudaSuccess) {
++          *err = "nccl bounce cudaMemcpyAsync(H2D) failed";
++          return false;
++        }
++        const int rc = fn_allreduce(bounce_dev, bounce_dev, chunk, kBfloat16, kSum, comm, s);
++        if (rc != kSuccess) {
++          *err = "ncclAllReduce (bounce) failed: " + fmt_err(rc);
++          return false;
++        }
++        if (cudaMemcpyAsync(cdst, bounce_dev, cbytes, cudaMemcpyDefault, s) != cudaSuccess) {
++          *err = "nccl bounce cudaMemcpyAsync(D2H) failed";
++          return false;
++        }
++      }
++      return true;
++    }
++  } nccl;
+   cudaStream_t collective_stream = nullptr;
+   BusAllReduceCtl* ar_ctl = nullptr;
+   BusBulkScratch* bulk_scratch = nullptr;  // the bulk grid's shared records
+@@ -3669,6 +3814,10 @@ CollectiveBus::CollectiveBus(BusOptions options)
+ }
+ 
+ size_t CollectiveBus::bulk_segment_bytes() const {
++  if (impl_->nccl.active) {
++    return std::max<size_t>(options_.bulk_slot_bytes * static_cast<size_t>(std::max(1, options_.bulk_slots)),
++                            options_.bulk_slot_bytes);
++  }
+   return impl_->bulk_segments_per_launch() * impl_->bulk_arena_row_bytes();
+ }
+ 
+@@ -3708,6 +3857,132 @@ bool CollectiveBus::start(std::string* error) {
+     *error = "my_rank out of range";
+     return false;
+   }
++  const char* env_tr = std::getenv("DGPP_TRANSPORT");
++  const bool want_nccl =
++      opt.latency_transport == BusLatencyTransport::kNccl ||
++      (env_tr != nullptr && std::string_view(env_tr) == "nccl");
++  if (want_nccl) {
++    if (opt.my_rank != 0 && opt.rendezvous_host.empty()) {
++      *error = "nccl rendezvous_host is required for non-zero ranks";
++      return false;
++    }
++    if (!impl.nccl.resolve_symbols(error)) return false;
++
++    // Exchange 128-byte ncclUniqueId over dgpp's TCP rendezvous port.
++    Impl::NcclState::UniqueId uid{};
++    const auto deadline = Clock::now() + std::chrono::milliseconds(std::max(5000, opt.rendezvous_timeout_ms));
++    constexpr char kMagic[4] = {'M', 'N', 'C', 'L'};
++    constexpr char kGo[4] = {'G', 'O', '!', '!'};
++    try {
++      if (opt.my_rank == 0) {
++        const int urc = impl.nccl.fn_get_unique_id(&uid);
++        if (urc != Impl::NcclState::kSuccess) {
++          *error = "ncclGetUniqueId failed: " + impl.nccl.fmt_err(urc);
++          return false;
++        }
++        TcpListener listener = TcpListener::bind(opt.rendezvous_port);
++        std::vector<TcpConn> conns;
++        std::vector<bool> seen(static_cast<size_t>(opt.world_size), false);
++        seen[0] = true;
++        int joined = 1;
++        while (joined < opt.world_size) {
++          const int rem_ms = static_cast<int>(
++              std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count());
++          if (rem_ms <= 0) {
++            *error = "nccl rendezvous timeout waiting for peers";
++            return false;
++          }
++          TcpConn c = listener.accept(std::min(rem_ms, 5000));
++          if (!c.valid()) continue;
++          c.set_io_deadline_ms(10000);
++          char hdr[8] = {};
++          if (!c.read_exact(hdr, sizeof(hdr)) || std::memcmp(hdr, kMagic, 4) != 0) {
++            *error = "nccl rendezvous: bad peer hello";
++            return false;
++          }
++          int32_t prank = -1;
++          std::memcpy(&prank, hdr + 4, 4);
++          if (prank <= 0 || prank >= opt.world_size || seen[static_cast<size_t>(prank)]) {
++            *error = "nccl rendezvous: invalid or duplicate peer rank " + std::to_string(prank);
++            return false;
++          }
++          if (!c.write_all(uid.internal, sizeof(uid.internal))) {
++            *error = "nccl rendezvous: failed sending uniqueId to rank " + std::to_string(prank);
++            return false;
++          }
++          seen[static_cast<size_t>(prank)] = true;
++          conns.push_back(std::move(c));
++          ++joined;
++        }
++        for (auto& c : conns) {
++          if (!c.write_all(kGo, sizeof(kGo))) {
++            *error = "nccl rendezvous: failed sending GO barrier";
++            return false;
++          }
++        }
++      } else {
++        TcpConn c;
++        while (!c.valid()) {
++          const int rem_ms = static_cast<int>(
++              std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count());
++          if (rem_ms <= 0) {
++            *error = "nccl rendezvous connect timeout to " + opt.rendezvous_host + ":" +
++                     std::to_string(opt.rendezvous_port);
++            return false;
++          }
++          try {
++            c = TcpConn::connect(opt.rendezvous_host, opt.rendezvous_port, std::min(rem_ms, 3000));
++          } catch (const std::exception&) {
++            std::this_thread::sleep_for(std::chrono::milliseconds(100));
++          }
++        }
++        c.set_io_deadline_ms(std::max(10000, opt.rendezvous_timeout_ms));
++        char hdr[8] = {};
++        std::memcpy(hdr, kMagic, 4);
++        int32_t my_r = opt.my_rank;
++        std::memcpy(hdr + 4, &my_r, 4);
++        char go[4] = {};
++        if (!c.write_all(hdr, sizeof(hdr)) ||
++            !c.read_exact(uid.internal, sizeof(uid.internal)) ||
++            !c.read_exact(go, sizeof(go)) ||
++            std::memcmp(go, kGo, 4) != 0) {
++          *error = "nccl rendezvous handshake failed with rank 0";
++          return false;
++        }
++      }
++    } catch (const std::exception& ex) {
++      *error = std::string("nccl rendezvous exception: ") + ex.what();
++      return false;
++    }
++
++    const int irc = impl.nccl.fn_comm_init_rank(&impl.nccl.comm, opt.world_size, uid, opt.my_rank);
++    if (irc != Impl::NcclState::kSuccess || impl.nccl.comm == nullptr) {
++      *error = "ncclCommInitRank failed: " + impl.nccl.fmt_err(irc);
++      return false;
++    }
++    if (cudaStreamCreateWithFlags(&impl.nccl.stream, cudaStreamNonBlocking) != cudaSuccess) {
++      *error = "nccl stream creation failed";
++      return false;
++    }
++    if (cudaEventCreateWithFlags(&impl.nccl.stream_ev, cudaEventDisableTiming) != cudaSuccess) {
++      *error = "nccl stream event creation failed";
++      return false;
++    }
++    const size_t stage_bytes = std::max<size_t>(opt.lat_slot_bytes, 64);
++    if (cudaMalloc(&impl.nccl.stage_dev, stage_bytes) != cudaSuccess) {
++      *error = "nccl stage_dev cudaMalloc failed";
++      return false;
++    }
++    impl.nccl.bounce_bytes = std::max<size_t>(stage_bytes, 4u * 1024u * 1024u);
++    if (cudaMalloc(&impl.nccl.bounce_dev, impl.nccl.bounce_bytes) != cudaSuccess) {
++      *error = "nccl bounce_dev cudaMalloc failed";
++      return false;
++    }
++    impl.nccl.active = true;
++    DGPP_LOG_INFO("bus: rank {} switchless-ring NCCL ready (world={}, stage={}B, bounce={}B, zero RoCE slabs)",
++                  opt.my_rank, opt.world_size, stage_bytes, impl.nccl.bounce_bytes);
++    return true;
++  }
+   // Before anything can spin: materialize the bus kernels (bus_kernel.hpp,
+   // bus_preload_kernels — the lazy-loading deadlock).
+   if (const cudaError_t err = bus_preload_kernels(); err != cudaSuccess) {
+@@ -4051,6 +4326,10 @@ uint64_t CollectiveBus::send(int peer_rank, const void* data, size_t bytes,
+     *error = "a world of one has no peers";
+     return 0;
+   }
++  if (impl_->nccl.active) {
++    *error = "send() is not supported on nccl transport";
++    return 0;
++  }
+   Impl& impl = *impl_;
+   if (impl.stopping.load(std::memory_order_relaxed)) {
+     *error = "bus is stopped";
+@@ -4106,6 +4385,11 @@ BusSendResult CollectiveBus::wait(uint64_t send_id, int timeout_ms) {
+     r.error = "a world of one has no peers";
+     return r;
+   }
++  if (impl_->nccl.active) {
++    BusSendResult r;
++    r.error = "wait() is not supported on nccl transport";
++    return r;
++  }
+   BusSendResult result;
+   Impl& impl = *impl_;
+   std::shared_ptr<BusRequest> req;
+@@ -4151,6 +4435,15 @@ void* CollectiveBus::stage_next(std::string* error) {
+     w.w1_stage_held = true;
+     return w.w1_stage;
+   }
++  if (impl_->nccl.active) {
++    Impl& impl = *impl_;
++    std::lock_guard<std::mutex> lock(impl.nccl.mu);
++    if (impl.stopping.load(std::memory_order_relaxed)) { *error = "bus is stopped"; return nullptr; }
++    if (impl.nccl.stage_held) { *error = "one pre-stage handout at a time (consume it with allreduce_staged())"; return nullptr; }
++    if (impl.nccl.recording || impl.nccl.armed > 0) { *error = "stage_next() is closed while a graph records or a window is armed"; return nullptr; }
++    impl.nccl.stage_held = true;
++    return impl.nccl.stage_dev;
++  }
+   Impl& impl = *impl_;
+   if (impl.stopping.load(std::memory_order_relaxed)) {
+     *error = "bus is stopped";
+@@ -4211,6 +4504,23 @@ uint64_t CollectiveBus::allreduce_staged(size_t bf16_elems,
+     w.w1_pending.insert(id);
+     return id;
+   }
++  if (impl_->nccl.active) {
++    Impl& impl = *impl_;
++    std::lock_guard<std::mutex> lock(impl.nccl.mu);
++    if (impl.stopping.load(std::memory_order_relaxed)) { *error = "bus is stopped"; return 0; }
++    if (!impl.nccl.stage_held) { *error = "allreduce_staged() without a handout"; return 0; }
++    if (bf16_elems == 0 || bf16_elems * 2 > options_.lat_slot_bytes) {
++      *error = "allreduce element count must be positive and fit a latency slot";
++      return 0;
++    }
++    impl.nccl.stage_held = false;
++    if (!impl.nccl.allreduce_bf16(impl.nccl.stage_dev, impl.nccl.stage_dev, bf16_elems, impl.nccl.stream, false, error)) {
++      return 0;
++    }
++    const uint64_t id = impl.nccl.next_id++;
++    impl.nccl.pending.insert(id);
++    return id;
++  }
+   Impl& impl = *impl_;
+   if (impl.stopping.load(std::memory_order_relaxed)) {
+     *error = "bus is stopped";
+@@ -4301,6 +4611,23 @@ uint64_t CollectiveBus::allreduce(const void* device_src, void* device_dst,
+     w.w1_pending.insert(id);
+     return id;
+   }
++  if (impl_->nccl.active) {
++    Impl& impl = *impl_;
++    std::lock_guard<std::mutex> lock(impl.nccl.mu);
++    if (impl.stopping.load(std::memory_order_relaxed)) { *error = "bus is stopped"; return 0; }
++    if (bf16_elems == 0) { *error = "allreduce element count must be positive"; return 0; }
++    if (impl.nccl.stage_held) { *error = "a pre-stage handout is held"; return 0; }
++    if (impl.nccl.recording || impl.nccl.armed > 0) {
++      *error = "eager allreduce is closed while a graph records or a window is armed";
++      return 0;
++    }
++    if (!impl.nccl.allreduce_bf16(device_src, device_dst, bf16_elems, impl.nccl.stream, false, error)) {
++      return 0;
++    }
++    const uint64_t id = impl.nccl.next_id++;
++    impl.nccl.pending.insert(id);
++    return id;
++  }
+   Impl& impl = *impl_;
+   if (impl.stopping.load(std::memory_order_relaxed)) {
+     *error = "bus is stopped";
+@@ -4387,6 +4714,16 @@ uint64_t CollectiveBus::reduce_scatter_bulk(const void* device_src, void* device
+ 
+ int CollectiveBus::bulk_stripe_owner(size_t stripe, size_t stripes) const {
+   if (impl_->world1) return options_.my_rank;
++  if (impl_->nccl.active) {
++    const size_t world = static_cast<size_t>(std::max(options_.world_size, 1));
++    const size_t per = stripes / world, rem = stripes % world;
++    size_t base = 0;
++    for (size_t r = 0; r < world; ++r) {
++      base += per + (r < rem ? 1 : 0);
++      if (stripe < base) return static_cast<int>(r);
++    }
++    return options_.world_size - 1;
++  }
+   const size_t seg_stripes = impl_->bulk_seg_stripes();
+   const size_t seg_first = stripe / seg_stripes * seg_stripes;
+   const size_t count = std::min(seg_stripes, stripes - seg_first);
+@@ -4417,6 +4754,25 @@ uint64_t CollectiveBus::submit_bulk(const void* device_src, void* device_dst, si
+     w.w1_pending.insert(id);
+     return id;
+   }
++  if (impl_->nccl.active) {
++    Impl& impl = *impl_;
++    std::lock_guard<std::mutex> lock(impl.nccl.mu);
++    (void)stripe_elems;
++    (void)rs_only;
++    if (impl.stopping.load(std::memory_order_relaxed)) { *error = "bus is stopped"; return 0; }
++    if (bf16_elems == 0) { *error = "allreduce element count must be positive"; return 0; }
++    if (impl.nccl.stage_held) { *error = "a pre-stage handout is held"; return 0; }
++    if (impl.nccl.recording || impl.nccl.armed > 0) {
++      *error = "bulk collective is closed while a graph records or a window is armed";
++      return 0;
++    }
++    if (!impl.nccl.allreduce_bf16(device_src, device_dst, bf16_elems, impl.nccl.stream, false, error)) {
++      return 0;
++    }
++    const uint64_t id = impl.nccl.next_id++;
++    impl.nccl.pending.insert(id);
++    return id;
++  }
+   Impl& impl = *impl_;
+   if (impl.stopping.load(std::memory_order_relaxed)) {
+     *error = "bus is stopped";
+@@ -4516,6 +4872,25 @@ uint64_t CollectiveBus::allreduce_stream(cudaStream_t stream, const void* device
+     }
+     return w.w1_next_id++;
+   }
++  if (impl_->nccl.active) {
++    Impl& impl = *impl_;
++    std::lock_guard<std::mutex> lock(impl.nccl.mu);
++    if (impl.stopping.load(std::memory_order_relaxed)) { *error = "bus is stopped"; return 0; }
++    if (bf16_elems == 0) { *error = "allreduce element count must be positive"; return 0; }
++    if (impl.nccl.stage_held) { *error = "a pre-stage handout is held"; return 0; }
++    if (impl.nccl.recording || impl.nccl.armed > 0) {
++      *error = "stream collective is closed while a graph records or a window is armed";
++      return 0;
++    }
++    if (!impl.nccl.allreduce_bf16(device_src, device_dst, bf16_elems, stream, false, error)) {
++      return 0;
++    }
++    if (impl.nccl.stream_ev != nullptr && cudaEventRecord(impl.nccl.stream_ev, stream) == cudaSuccess) {
++      impl.nccl.stream_ev_pending = true;
++    }
++    impl.completion_epoch.fetch_add(1, std::memory_order_release);
++    return impl.nccl.next_id++;
++  }
+   Impl& impl = *impl_;
+   if (impl.stopping.load(std::memory_order_relaxed)) {
+     *error = "bus is stopped";
+@@ -4664,6 +5039,30 @@ uint64_t CollectiveBus::allreduce_stream(cudaStream_t stream, const void* device
+ 
+ bool CollectiveBus::allreduce_settle(int timeout_ms, std::string* error) {
+   if (impl_->world1) return true;
++  if (impl_->nccl.active) {
++    Impl& impl = *impl_;
++    cudaEvent_t ev = nullptr;
++    {
++      std::lock_guard<std::mutex> lock(impl.nccl.mu);
++      if (!impl.nccl.stream_ev_pending || impl.nccl.stream_ev == nullptr) return true;
++      ev = impl.nccl.stream_ev;
++      impl.nccl.stream_ev_pending = false;
++    }
++    const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
++    while (true) {
++      const cudaError_t q = cudaEventQuery(ev);
++      if (q == cudaSuccess) return true;
++      if (q != cudaErrorNotReady) {
++        *error = std::string("nccl stream settle failed: ") + cudaGetErrorString(q);
++        return false;
++      }
++      if (Clock::now() >= deadline) {
++        *error = "nccl stream settle timeout";
++        return false;
++      }
++      std::this_thread::sleep_for(std::chrono::microseconds(20));
++    }
++  }
+   Impl& impl = *impl_;
+   const uint64_t need = impl.strm.issued.load(std::memory_order_acquire);
+   if (need == 0) return true;
+@@ -4705,6 +5104,27 @@ BusAllReduceResult CollectiveBus::wait_allreduce(uint64_t id,
+     r.ok = true;
+     return r;
+   }
++  if (impl_->nccl.active) {
++    Impl& impl = *impl_;
++    BusAllReduceResult r;
++    {
++      std::lock_guard<std::mutex> lock(impl.nccl.mu);
++      if (impl.nccl.pending.erase(id) == 0) {
++        r.error = "unknown or already-waited collective id";
++        return r;
++      }
++    }
++    const cudaError_t sync = dgpp::wait_cuda_stream_until(impl.nccl.stream, deadline);
++    if (sync != cudaSuccess) {
++      r.error = sync == cudaErrorNotReady
++                    ? "nccl collective stream completion timeout"
++                    : std::string("nccl collective stream sync failed: ") + cudaGetErrorString(sync);
++      return r;
++    }
++    impl.completion_epoch.fetch_add(1, std::memory_order_release);
++    r.ok = true;
++    return r;
++  }
+   BusAllReduceResult result;
+   Impl& impl = *impl_;
+   std::shared_ptr<BusRequest> req;
+@@ -4768,6 +5188,16 @@ bool CollectiveBus::graph_replay_arm(std::string* error, int variant) {
+     ++w.w1_armed;
+     return true;
+   }
++  if (impl_->nccl.active) {
++    Impl& impl = *impl_;
++    std::lock_guard<std::mutex> lock(impl.nccl.mu);
++    (void)variant;
++    if (impl.stopping.load(std::memory_order_relaxed)) { *error = "bus is stopped"; return false; }
++    if (impl.nccl.stage_held) { *error = "graph_replay_arm: a staging handout is held"; return false; }
++    if (impl.nccl.recording) { *error = "graph_replay_arm: a session is recording"; return false; }
++    ++impl.nccl.armed;
++    return true;
++  }
+   Impl& impl = *impl_;
+   if (impl.stopping.load(std::memory_order_relaxed)) {
+     *error = "bus is stopped";
+@@ -4931,6 +5361,15 @@ bool CollectiveBus::graph_replay_finish(int timeout_ms, std::string* error) {
+     --w.w1_armed;
+     return true;
+   }
++  if (impl_->nccl.active) {
++    Impl& impl = *impl_;
++    std::lock_guard<std::mutex> lock(impl.nccl.mu);
++    (void)timeout_ms;
++    if (impl.nccl.armed == 0) { *error = "graph_replay_finish: no armed window"; return false; }
++    --impl.nccl.armed;
++    impl.completion_epoch.fetch_add(1, std::memory_order_release);
++    return true;
++  }
+   Impl& impl = *impl_;
+   if (impl.stopping.load(std::memory_order_relaxed)) {
+     *error = "bus is stopped";
+@@ -5011,6 +5450,17 @@ bool CollectiveBus::graph_record_begin(std::string* error, int variant) {
+     w.w1_recording = true;
+     return true;
+   }
++  if (impl_->nccl.active) {
++    Impl& impl = *impl_;
++    std::lock_guard<std::mutex> lock(impl.nccl.mu);
++    (void)variant;
++    if (impl.stopping.load(std::memory_order_relaxed)) { *error = "bus is stopped"; return false; }
++    if (impl.nccl.stage_held) { *error = "graph_record_begin: a staging handout is held"; return false; }
++    if (impl.nccl.recording) { *error = "graph_record_begin: a session is already recording"; return false; }
++    if (impl.nccl.armed > 0) { *error = "graph_record_begin: a replay window is armed"; return false; }
++    impl.nccl.recording = true;
++    return true;
++  }
+   Impl& impl = *impl_;
+   if (impl.stopping.load(std::memory_order_relaxed)) {
+     *error = "bus is stopped";
+@@ -5111,6 +5561,14 @@ bool CollectiveBus::allreduce_record(cudaStream_t capture_stream,
+     }
+     return true;
+   }
++  if (impl_->nccl.active) {
++    Impl& impl = *impl_;
++    std::lock_guard<std::mutex> lock(impl.nccl.mu);
++    (void)release_dependents;
++    if (!impl.nccl.recording) { *error = "allreduce_record outside a recording session"; return false; }
++    if (bf16_elems == 0) { *error = "allreduce element count must be positive"; return false; }
++    return impl.nccl.allreduce_bf16(device_src, device_dst, bf16_elems, capture_stream, true, error);
++  }
+   Impl& impl = *impl_;
+   if (bf16_elems == 0 || bf16_elems % 2 != 0 ||
+       bf16_elems * 2 > options_.lat_slot_bytes) {
+@@ -5195,6 +5653,13 @@ bool CollectiveBus::graph_record_end(std::string* error) {
+     w.w1_recording = false;
+     return true;
+   }
++  if (impl_->nccl.active) {
++    Impl& impl = *impl_;
++    std::lock_guard<std::mutex> lock(impl.nccl.mu);
++    if (!impl.nccl.recording) { *error = "graph_record_end without a session"; return false; }
++    impl.nccl.recording = false;
++    return true;
++  }
+   Impl& impl = *impl_;
+   std::lock_guard<std::mutex> lock(impl.coll_mu);
+   if (!impl.graph.recording) {
+@@ -5234,6 +5699,11 @@ void CollectiveBus::dump_graph_cells(const char* why) {
+     DGPP_LOG_INFO("bus graph cells ({}): a world of one has none", why);
+     return;
+   }
++  if (impl_->nccl.active) {
++    DGPP_LOG_INFO("bus graph cells ({}): nccl transport active (world={}, rank={})",
++                  why, options_.world_size, options_.my_rank);
++    return;
++  }
+   Impl& impl = *impl_;
+   // The adopted window's variant (the one being walked), else the latest
+   // armed one.
+@@ -5283,6 +5753,13 @@ void CollectiveBus::quiesce() {
+     impl.stopping.store(true, std::memory_order_relaxed);
+     return;
+   }
++  if (impl.nccl.active) {
++    impl.stopping.store(true, std::memory_order_relaxed);
++    if (impl.nccl.stream != nullptr) {
++      (void)cudaStreamSynchronize(impl.nccl.stream);
++    }
++    return;
++  }
+ 
+   impl.stopping.store(true, std::memory_order_relaxed);
+   impl.kick_engine();
+@@ -5332,6 +5809,40 @@ void CollectiveBus::stop() {
+     }
+     return;
+   }
++  if (impl.nccl.active || impl.nccl.comm != nullptr || impl.nccl.stream != nullptr ||
++      impl.nccl.stream_ev != nullptr || impl.nccl.stage_dev != nullptr ||
++      impl.nccl.bounce_dev != nullptr || impl.nccl.dl_handle != nullptr) {
++    impl.quiesced = true;
++    impl.stopping.store(true, std::memory_order_relaxed);
++    if (impl.nccl.stream != nullptr) {
++      (void)cudaStreamSynchronize(impl.nccl.stream);
++      (void)cudaStreamDestroy(impl.nccl.stream);
++      impl.nccl.stream = nullptr;
++    }
++    if (impl.nccl.stream_ev != nullptr) {
++      (void)cudaEventDestroy(impl.nccl.stream_ev);
++      impl.nccl.stream_ev = nullptr;
++      impl.nccl.stream_ev_pending = false;
++    }
++    if (impl.nccl.comm != nullptr && impl.nccl.fn_comm_destroy != nullptr) {
++      (void)impl.nccl.fn_comm_destroy(impl.nccl.comm);
++      impl.nccl.comm = nullptr;
++    }
++    if (impl.nccl.stage_dev != nullptr) {
++      (void)cudaFree(impl.nccl.stage_dev);
++      impl.nccl.stage_dev = nullptr;
++    }
++    if (impl.nccl.bounce_dev != nullptr) {
++      (void)cudaFree(impl.nccl.bounce_dev);
++      impl.nccl.bounce_dev = nullptr;
++    }
++    if (impl.nccl.dl_handle != nullptr) {
++      dlclose(impl.nccl.dl_handle);
++      impl.nccl.dl_handle = nullptr;
++    }
++    impl.nccl.active = false;
++    return;
++  }
+ 
+   // Inline quiesce (we already hold stop_mu).
+   if (!impl.quiesced) {
+diff --git a/src/net/collective_bus.hpp b/src/net/collective_bus.hpp
+index 6188e39..35d1d7f 100644
+--- a/src/net/collective_bus.hpp
++++ b/src/net/collective_bus.hpp
+@@ -36,7 +36,7 @@ enum class BusMessageClass { kLatency, kBulk };
+ //            chunks prove themselves (bus_types.hpp, "The write ring").
+ // The eager one-shot (allreduce/allreduce_staged) and the harness keep the
+ // send machinery either way; the bulk class is separate.
+-enum class BusLatencyTransport { kSend, kWrite, kFlag };
++enum class BusLatencyTransport { kSend, kWrite, kFlag, kNccl };
+ 
+ // The shortest stripe a caller may choose for a bulk collective. A received
+ // payload of 32 bytes or less reaches its buffer through the completion
+diff --git a/src/serve/cluster_config.cpp b/src/serve/cluster_config.cpp
+index 3353af1..add5b9c 100644
+--- a/src/serve/cluster_config.cpp
++++ b/src/serve/cluster_config.cpp
+@@ -342,8 +342,8 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
+         } else if (p.key == "collective_transport") {
+           e.collective_transport = text(x, ek, what);
+           if (e.collective_transport != "write" && e.collective_transport != "flag" &&
+-              e.collective_transport != "send")
+-            fail(what, "'" + ek + "' must be \"write\", \"flag\" or \"send\"");
++              e.collective_transport != "send" && e.collective_transport != "nccl")
++            fail(what, "'" + ek + "' must be \"write\", \"flag\", \"send\" or \"nccl\"");
+         } else if (p.key == "rope_scaling") {
+           if (!x.is_object()) fail(what, "'" + ek + "' must be an object");
+           dgpp::RopeScaling rs;
+@@ -625,7 +625,7 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
+       (c.engine.prefill_bf16_partials || c.engine.prefill_fold_scales ||
+        c.engine.expert_gemm != "wide" || c.engine.expert_gemm_prefetch != 3 ||
+        !c.engine.expert_tile_list || c.engine.expert_gemm_pair ||
+-       c.engine.collective_transport != "write"))
++       (c.engine.collective_transport != "write" && c.engine.collective_transport != "nccl")))
+     fail(what, "engine.runtime_adapters requires the default expert/prefill/transport recipe");
+   return c;
+ }
+diff --git a/src/serve/fabric_serve.cpp b/src/serve/fabric_serve.cpp
+index 75cce78..39b3415 100644
+--- a/src/serve/fabric_serve.cpp
++++ b/src/serve/fabric_serve.cpp
+@@ -1065,7 +1065,7 @@ JournalRecord decode_journal_line(std::string_view line) {
+         (s.prefill_window != "flash" && s.prefill_window != "scalar") ||
+         (s.decode_window != "flash" && s.decode_window != "scalar") ||
+         (s.collective_transport != "write" && s.collective_transport != "flag" &&
+-         s.collective_transport != "send") ||
++         s.collective_transport != "send" && s.collective_transport != "nccl") ||
+         (s.embed_sharding != "replicated" && s.embed_sharding != "vocab") ||
+         (s.mtp_head != "checkpoint" && s.mtp_head != "fp8") ||
+         (s.prefill_attention != "bf16" && s.prefill_attention != "fp8") ||

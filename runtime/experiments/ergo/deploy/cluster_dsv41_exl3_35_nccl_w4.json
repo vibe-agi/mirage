@@ -1,0 +1,52 @@
+{
+  "model": "LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw",
+  "nodes": [
+    "100.64.0.9",
+    "100.64.0.10",
+    "100.64.0.15",
+    "100.64.0.16"
+  ],
+  "release": "mirage-dgpp-0.3.4-nccl",
+  "http": {
+    "bind_host": "100.64.0.9",
+    "port": 18971,
+    "stream_flush": "pass",
+    "sse_ping_interval": 15
+  },
+  "ports": {
+    "http": 18971,
+    "fabric": 29600,
+    "journal": 29601,
+    "metrics": 18972
+  },
+  "engine": {
+    "engram_source": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+    "max_concurrency": 16,
+    "kv_capacity": 1048576,
+    "prefill": "bounded",
+    "prefill_initial_tokens": 4096,
+    "index_topk": 512,
+    "default_max_tokens": 32768,
+    "queue_limit": 24,
+    "max_connections": 64,
+    "decode_graph": true,
+    "collective_transport": "nccl",
+    "mtp": true,
+    "mtp_depth": 5,
+    "mtp_schedule": true,
+    "mtp_schedule_row_ms": 2.95,
+    "mtp_schedule_base_ms": 19.9,
+    "mtp_schedule_lambda": 0.045,
+    "mtp_schedule_options": 3,
+    "mtp_verify": "block",
+    "prefix_cache_gib": 14,
+    "admission": "full",
+    "admission_window": 256,
+    "sampling_candidates": 128,
+    "stats_interval_s": 10,
+    "l2_prefetch_window_mib": 18
+  },
+  "paths": {
+    "resident_cache": ""
+  }
+}

@@ -1,0 +1,171 @@
+{
+  "artifacts": [
+    {
+      "artifact_id": "art-dgpp-serve-nccl",
+      "kind": "engine_release",
+      "name": "dgpp-serve 0.3.4 + Mirage Switchless-Ring NCCL",
+      "source_uri": "local:///opt/mirage-dgpp/bin/dgpp-serve",
+      "revision": "8bb8791+mirage-nccl-ring",
+      "sha256": "c6d7b26c7f9c6e5d2595b1a6a4584bac81c17ae45743043f7872b3f92d65332b",
+      "size_bytes": 134777032
+    },
+    {
+      "artifact_id": "art-ergo-exl3-308",
+      "kind": "exl3_weights",
+      "name": "HawkBearPig/Ergo-EXL3-3.08bpw",
+      "source_uri": "hf://HawkBearPig/Ergo-EXL3-3.08bpw",
+      "revision": "main",
+      "sha256": "ergo-exl3-3.08bpw-manifest",
+      "size_bytes": 435070000000
+    },
+    {
+      "artifact_id": "art-ergo-uncensored-308",
+      "kind": "exl3_weights",
+      "name": "Ergo-Uncensored-EXL3-3.08bpw (39L 6-bit Zero-Requant Splice)",
+      "source_uri": "local:///data/models/ergo-uncensored-exl3-3.08bpw",
+      "revision": "3.08bpw+39L-6bit-uncensored",
+      "sha256": "ergo-uncensored-3.08bpw-splice",
+      "size_bytes": 436460000000
+    },
+    {
+      "artifact_id": "art-ergo-dspark-4bit",
+      "kind": "drafter",
+      "name": "HawkBearPig/Ergo-dspark-EXL3-4bit (262K Multilingual)",
+      "source_uri": "hf://HawkBearPig/Ergo-dspark-EXL3-4bit",
+      "revision": "main",
+      "sha256": "ergo-dspark-exl3-4bit-manifest",
+      "size_bytes": 1910000000
+    },
+    {
+      "artifact_id": "art-dsv41-exl3-35",
+      "kind": "exl3_weights",
+      "name": "LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw",
+      "source_uri": "hf://LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw",
+      "revision": "main",
+      "sha256": "dsv41-exl3-3.5bpw-manifest",
+      "size_bytes": 257640000000
+    }
+  ],
+  "recipes": [
+    {
+      "recipe_id": "ergo-uncensored-308",
+      "label": "Ergo 1.1T Uncensored (EXL3 3.08bpw + 39L 6-bit Splice + DSpark 262K)",
+      "model_family": "ergo",
+      "served_model": "ergo-uncensored-exl3-3.08bpw",
+      "base_artifact_id": "art-ergo-uncensored-308",
+      "drafter_artifact_id": "art-ergo-dspark-4bit",
+      "engine_artifact_id": "art-dgpp-serve-nccl",
+      "status": "staging",
+      "deploy": {
+        "kind": "containers",
+        "hosts": ["spark-2a59", "spark-33bb", "spark-bc70", "spark-c4e4"],
+        "containers": ["ergo-unc-dgpp-r0", "ergo-unc-dgpp-r1", "ergo-unc-dgpp-r2", "ergo-unc-dgpp-r3"],
+        "health_mode": "prometheus",
+        "health_path": "/health",
+        "metrics_path": "/metrics/prometheus",
+        "start_timeout_s": 600,
+        "stop_timeout_s": 30
+      },
+      "runtime_profile": {
+        "world_size": 4,
+        "slots": 4,
+        "max_context": 458752,
+        "weights_per_rank_gib": 102.55,
+        "kv_gib_override": 7.5,
+        "drafter_gib": 0.54,
+        "adapter_bank_gib": 0.0,
+        "workspace_gib": 3.2,
+        "os_baseline_gib": 6.0,
+        "rank0_extra_gib": 1.2,
+        "mem_floor_gib": 6.0,
+        "engine": "dgpp-serve-nccl",
+        "transport": "nccl_switchless_ring",
+        "quant": "exl3-3.08bpw-uncensored-6bit-splice",
+        "drafter": "HawkBearPig/Ergo-dspark-EXL3-4bit",
+        "kv_dtype": "fp8",
+        "openai_only": true,
+        "anthropic_compat": "translate"
+      }
+    },
+    {
+      "recipe_id": "ergo-exl3-308",
+      "label": "Amazon Ergo 1.1T Stock (EXL3 3.08bpw + DSpark 262K)",
+      "model_family": "ergo",
+      "served_model": "ergo-exl3-3.08bpw",
+      "base_artifact_id": "art-ergo-exl3-308",
+      "drafter_artifact_id": "art-ergo-dspark-4bit",
+      "engine_artifact_id": "art-dgpp-serve-nccl",
+      "status": "staging",
+      "deploy": {
+        "kind": "containers",
+        "hosts": ["spark-2a59", "spark-33bb", "spark-bc70", "spark-c4e4"],
+        "containers": ["ergo-dgpp-r0", "ergo-dgpp-r1", "ergo-dgpp-r2", "ergo-dgpp-r3"],
+        "health_mode": "prometheus",
+        "health_path": "/health",
+        "metrics_path": "/metrics/prometheus",
+        "start_timeout_s": 600,
+        "stop_timeout_s": 30
+      },
+      "runtime_profile": {
+        "world_size": 4,
+        "slots": 4,
+        "max_context": 491520,
+        "weights_per_rank_gib": 102.2,
+        "kv_gib_override": 8.0,
+        "drafter_gib": 0.54,
+        "adapter_bank_gib": 0.0,
+        "workspace_gib": 3.2,
+        "os_baseline_gib": 6.0,
+        "rank0_extra_gib": 1.2,
+        "mem_floor_gib": 6.0,
+        "engine": "dgpp-serve-nccl",
+        "transport": "nccl_switchless_ring",
+        "quant": "exl3-3.08bpw",
+        "drafter": "HawkBearPig/Ergo-dspark-EXL3-4bit",
+        "kv_dtype": "fp8",
+        "openai_only": true,
+        "anthropic_compat": "translate"
+      }
+    },
+    {
+      "recipe_id": "dsv41-exl3-35",
+      "label": "DeepSeek-V4.1-Flash 1017 (EXL3 3.5bpw + Engram + DSpark H5)",
+      "model_family": "deepseek_v41",
+      "served_model": "deepseek-v41-flash-exl3-3.5bpw",
+      "base_artifact_id": "art-dsv41-exl3-35",
+      "drafter_artifact_id": null,
+      "engine_artifact_id": "art-dgpp-serve-nccl",
+      "status": "staging",
+      "deploy": {
+        "kind": "containers",
+        "hosts": ["spark-2a59", "spark-33bb", "spark-bc70", "spark-c4e4"],
+        "containers": ["dsv41-exl3-r0", "dsv41-exl3-r1", "dsv41-exl3-r2", "dsv41-exl3-r3"],
+        "health_mode": "prometheus",
+        "health_path": "/health",
+        "metrics_path": "/metrics/prometheus",
+        "start_timeout_s": 600,
+        "stop_timeout_s": 30
+      },
+      "runtime_profile": {
+        "world_size": 4,
+        "slots": 16,
+        "max_context": 1048576,
+        "weights_per_rank_gib": 69.5,
+        "kv_gib_override": 24.0,
+        "drafter_gib": 0.0,
+        "adapter_bank_gib": 0.0,
+        "workspace_gib": 4.0,
+        "os_baseline_gib": 6.0,
+        "rank0_extra_gib": 1.5,
+        "mem_floor_gib": 16.0,
+        "engine": "dgpp-serve-nccl",
+        "transport": "nccl_switchless_ring",
+        "quant": "exl3-3.5bpw",
+        "drafter": "dspark-h5-builtin",
+        "kv_dtype": "bf16",
+        "openai_only": true,
+        "anthropic_compat": "translate"
+      }
+    }
+  ]
+}

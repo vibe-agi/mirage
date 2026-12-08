@@ -1,0 +1,27 @@
+FROM --platform=linux/arm64 ubuntu:24.04
+
+# Native Ubuntu 24.04 ARM64 build image matching DGX Spark GB10 (sm_121a, CUDA 13.0) ABI.
+# Builds Mirage-patched dgpp-serve (with switchless-ring NCCL CollectiveBus backend) 100% offline.
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+       ca-certificates curl gnupg cmake ninja-build git python3 file pkg-config \
+       gcc-13 g++-13 \
+       libibverbs-dev libssl-dev libavformat-dev libavcodec-dev libswscale-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/3bf863cc.pub \
+       | gpg --dearmor -o /usr/share/keyrings/cuda.gpg \
+    && printf '%s\n' \
+       'deb [arch=arm64 signed-by=/usr/share/keyrings/cuda.gpg] https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/ /' \
+       > /etc/apt/sources.list.d/cuda-sbsa.list \
+    && apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+       cuda-nvcc-13-0 cuda-cudart-dev-13-0 cuda-driver-dev-13-0 \
+       libcublas-dev-13-0 libcublas-13-0 \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV PATH=/usr/local/cuda-13.0/bin:${PATH}
+ENV LD_LIBRARY_PATH=/usr/local/cuda-13.0/targets/sbsa-linux/lib
+ENV CC=gcc-13
+ENV CXX=g++-13
+WORKDIR /workspace
