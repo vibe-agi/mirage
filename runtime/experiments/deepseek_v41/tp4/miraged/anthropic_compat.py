@@ -203,13 +203,23 @@ def anthropic_to_openai_request(
     tools = req.get("tools")
     if isinstance(tools, list) and tools:
         oai_tools = []
+        seen_tool_names: set[str] = set()
         for t in tools:
             if not isinstance(t, dict) or not t.get("name"):
                 continue
+            # Skip Anthropic server-side built-in tools (e.g. tool_search_tool_bm25_*, web_search_*)
+            # that carry a non-"custom" type and no input_schema.
+            t_type = t.get("type")
+            if t_type and t_type != "custom" and "input_schema" not in t:
+                continue
+            t_name = str(t["name"])
+            if t_name in seen_tool_names:
+                continue
+            seen_tool_names.add(t_name)
             oai_tools.append({
                 "type": "function",
                 "function": {
-                    "name": str(t["name"]),
+                    "name": t_name,
                     "description": str(t.get("description") or ""),
                     "parameters": t.get("input_schema") or {"type": "object", "properties": {}},
                 },

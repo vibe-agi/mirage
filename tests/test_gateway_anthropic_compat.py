@@ -700,3 +700,26 @@ def test_model_aliases_and_official_api_pricing_savings(tmp_path: Path):
         assert daemon.list_model_pricing()["ergo"]["input_usd_per_m"] == 1.00
     finally:
         daemon.close()
+
+
+def test_anthropic_tool_filtering_and_dedup():
+    from miraged.anthropic_compat import anthropic_to_openai_request
+
+    tools = [
+        {"type": "tool_search_tool_bm25_20251119", "name": "tool_search_tool_bm25"},
+        {"type": "web_search_20250305", "name": "web_search"},
+        {"name": "read_file", "description": "Read a file", "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}}},
+        {"name": "read_file", "description": "Duplicate", "input_schema": {"type": "object", "properties": {}}},
+    ] + [
+        {"name": f"mcp__srv__tool_{i:03d}", "description": f"Tool {i}", "input_schema": {"type": "object", "properties": {}}}
+        for i in range(180)
+    ]
+    out = anthropic_to_openai_request(
+        {"model": "ergo", "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}], "tools": tools},
+        override_model="ergo-uncensored-exl3-3.08bpw",
+    )
+    names = [t["function"]["name"] for t in out["tools"]]
+    assert "tool_search_tool_bm25" not in names
+    assert "web_search" not in names
+    assert names.count("read_file") == 1
+    assert len(names) == 181
