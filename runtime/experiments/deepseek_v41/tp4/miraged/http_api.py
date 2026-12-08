@@ -91,8 +91,8 @@ def make_handler(daemon: MirageDaemon):
             try:
                 self.wfile.write(b": connected\n\n")
                 self.wfile.flush()
-                while True:
-                    events = daemon.events.wait_next(last_seq, timeout_s=1.0 if once else 15.0)
+                while not daemon._stop.is_set():
+                    events = daemon.events.wait_next(last_seq, timeout_s=1.0 if once else 2.0)
                     if not events:
                         self.wfile.write(b": heartbeat\n\n")
                         self.wfile.flush()

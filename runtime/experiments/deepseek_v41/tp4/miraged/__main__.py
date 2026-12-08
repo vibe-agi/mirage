@@ -7,6 +7,7 @@ import os
 import signal
 import sys
 import tempfile
+import threading
 
 from .cli import run_cli
 from .config import load_cluster
@@ -42,7 +43,7 @@ def _cmd_serve(argv: list[str]) -> int:
     server = make_server(daemon, host, int(port_str))
 
     def _stop(_sig: int, _frame: object) -> None:
-        server.shutdown()
+        threading.Thread(target=server.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
