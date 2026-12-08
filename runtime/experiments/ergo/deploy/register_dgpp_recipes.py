@@ -16,7 +16,11 @@ def post_json(base_url: str, path: str, payload: dict) -> dict:
         url,
         data=raw,
         method="POST",
-        headers={"Content-Type": "application/json", "Content-Length": str(len(raw))},
+        headers={
+            "Content-Type": "application/json",
+            "Content-Length": str(len(raw)),
+            "X-Mirage-Control": "1",
+        },
     )
     with urllib.request.urlopen(req, timeout=30) as resp:
         return json.loads(resp.read().decode("utf-8"))
@@ -40,16 +44,16 @@ def main() -> int:
             if args.binary_size > 0:
                 payload["size_bytes"] = args.binary_size
         if args.dry_run:
-            print(f"[dry-run] POST /api/v1/artifacts {payload['artifact_id']}")
+            print(f"[dry-run] POST /api/artifacts {payload['artifact_id']}")
         else:
-            res = post_json(args.miraged_url, "/api/v1/artifacts", payload)
+            res = post_json(args.miraged_url, "/api/artifacts", payload)
             print(f"artifact {payload['artifact_id']}: {res.get('acceptance_status', 'ok')}")
 
     for rcp in cat["recipes"]:
         if args.dry_run:
-            print(f"[dry-run] POST /api/v1/recipes {rcp['recipe_id']}")
+            print(f"[dry-run] POST /api/recipes {rcp['recipe_id']}")
         else:
-            res = post_json(args.miraged_url, "/api/v1/recipes", rcp)
+            res = post_json(args.miraged_url, "/api/recipes", rcp)
             adm = (res.get("admission") or {})
             print(f"recipe {rcp['recipe_id']}: admitted={adm.get('admitted')} ({adm.get('reason')})")
     return 0
