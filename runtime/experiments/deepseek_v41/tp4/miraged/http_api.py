@@ -16,6 +16,8 @@ from typing import Any
 from .daemon import MirageDaemon
 from .evolution import EvolutionError
 from .exl3 import Exl3Error, estimate_giant_model_fit, inspect_exl3_dir
+from .exl3_repack import Exl3RepackError
+from .expert_memory import ExpertMemoryError
 from .gates import GateError
 from .jobs import JobError
 from .leases import KIND_PRIORITY, LeaseError
@@ -24,6 +26,8 @@ from .tenants import TenantError
 
 CONTROL_HEADER = "X-Mirage-Control"
 MAX_BODY_BYTES = 65536
+MAX_LARGE_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB cap for 63x256 router-stats ingest & log import
+_LARGE_BODY_PATHS = frozenset({"/api/router-stats/ingest", "/api/router-stats/import-logs"})
 UI_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui")
 
 
@@ -57,7 +61,7 @@ def make_handler(daemon: MirageDaemon):
             self.end_headers()
             self.wfile.write(raw)
 
-        def _read_json(self) -> tuple[int | None, dict[str, Any] | None]:
+        def _read_json(self, *, max_bytes: int = MAX_BODY_BYTES) -> tuple[int | None, dict[str, Any] | None]:
             if self.headers.get(CONTROL_HEADER) != "1":
                 return 403, {"error": f"missing {CONTROL_HEADER}: 1 header"}
             ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
@@ -67,8 +71,8 @@ def make_handler(daemon: MirageDaemon):
                 length = int(self.headers.get("Content-Length") or "0")
             except ValueError:
                 return 400, {"error": "invalid Content-Length"}
-            if length < 0 or length > MAX_BODY_BYTES:
-                return 413, {"error": f"request body exceeds {MAX_BODY_BYTES} bytes"}
+            if length < 0 or length > max_bytes:
+                return 413, {"error": f"request body exceeds {max_bytes} bytes"}
             if length == 0:
                 return None, {}
             try:
@@ -80,7 +84,11 @@ def make_handler(daemon: MirageDaemon):
             return None, data
 
         def _serve_sse(self, query: dict[str, list[str]]) -> None:
-            last_seq = int((query.get("since") or [self.headers.get("Last-Event-ID") or "0"])[0])
+            raw_since = (query.get("since") or [self.headers.get("Last-Event-ID") or "0"])[0]
+            try:
+                last_seq = max(0, int(raw_since))
+            except ValueError:
+                return self._send_json(400, {"error": "invalid since / Last-Event-ID"})
             once = (query.get("once") or ["0"])[0] == "1"
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -128,7 +136,8 @@ def make_handler(daemon: MirageDaemon):
 
         def do_POST(self) -> None:
             parsed = urllib.parse.urlsplit(self.path)
-            err, body = self._read_json()
+            cap = MAX_LARGE_BODY_BYTES if parsed.path in _LARGE_BODY_PATHS else MAX_BODY_BYTES
+            err, body = self._read_json(max_bytes=cap)
             if err is not None:
                 return self._send_json(err, body)
             assert body is not None
@@ -142,18 +151,37 @@ def make_handler(daemon: MirageDaemon):
             assert body is not None
             self._dispatch("PUT", parsed.path, urllib.parse.parse_qs(parsed.query), body)
 
+        def do_DELETE(self) -> None:
+            parsed = urllib.parse.urlsplit(self.path)
+            if self.headers.get(CONTROL_HEADER) != "1":
+                return self._send_json(403, {"error": f"missing {CONTROL_HEADER}: 1 header"})
+            body: dict[str, Any] = {}
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                return self._send_json(400, {"error": "invalid Content-Length"})
+            if length < 0 or length > MAX_BODY_BYTES:
+                return self._send_json(413, {"error": f"request body exceeds {MAX_BODY_BYTES} bytes"})
+            if length > 0:
+                err, parsed_body = self._read_json()
+                if err is not None:
+                    return self._send_json(err, parsed_body)
+                assert parsed_body is not None
+                body = parsed_body
+            self._dispatch("DELETE", parsed.path, urllib.parse.parse_qs(parsed.query), body)
+
         def _dispatch(self, method: str, path: str, query: dict[str, list[str]], body: dict[str, Any]) -> None:
             try:
                 code, resp = self._route(method, path, query, body)
                 self._send_json(code, resp)
-            except (LeaseError, ModelRegistryError, JobError, GateError, EvolutionError, TenantError, Exl3Error) as exc:
+            except (LeaseError, ModelRegistryError, JobError, GateError, EvolutionError, TenantError, Exl3Error, ExpertMemoryError) as exc:
                 extra = {"holder": exc.holder} if isinstance(exc, LeaseError) and exc.holder else {}
                 self._send_json(exc.status_code, {"error": str(exc), **extra})
             except PermissionError as exc:
                 self._send_json(403, {"error": str(exc)})
-            except KeyError as exc:
+            except (KeyError, FileNotFoundError) as exc:
                 self._send_json(404, {"error": str(exc)})
-            except ValueError as exc:
+            except (ValueError, TypeError, OverflowError, Exl3RepackError) as exc:
                 self._send_json(400, {"error": str(exc)})
             except RuntimeError as exc:
                 self._send_json(409, {"error": str(exc)})
@@ -201,6 +229,73 @@ def make_handler(daemon: MirageDaemon):
                 )
                 return 200, {"disk_endurance": status}
 
+            if method == "GET" and path == "/api/kv-cache":
+                refresh = (query.get("refresh") or ["0"])[0] == "1"
+                return 200, {"kv_cache": daemon.kv_cache_status(refresh=refresh)}
+
+            if method == "POST" and path == "/api/kv-cache/maintenance-restart":
+                job = daemon.maintenance_restart_kv(
+                    force=bool(body.get("force", False)),
+                    auto_cleanup=bool(body.get("auto_cleanup", True)),
+                    actor=str(body.get("actor") or "operator"),
+                )
+                return 202, {"job": job}
+
+            if method == "POST" and path == "/api/kv-cache/cleanup":
+                res = daemon.cleanup_kv_cache(
+                    include_active=bool(body.get("include_active", False)),
+                    actor=str(body.get("actor") or "operator"),
+                )
+                return 200, res
+
+            if method == "GET" and path == "/api/aliases":
+                return 200, {
+                    "aliases": daemon.list_model_aliases(),
+                    "active_recipe_id": daemon.active_recipe_id(),
+                }
+
+            if method == "POST" and path == "/api/aliases":
+                res = daemon.set_model_alias(
+                    alias=str(body.get("alias") or ""),
+                    recipe_id=str(body.get("recipe_id") or ""),
+                    description=str(body.get("description") or ""),
+                    actor=str(body.get("actor") or "operator"),
+                    activate=bool(body.get("activate", False)),
+                    force=bool(body.get("force", False)),
+                )
+                return 200, {**res, "aliases": daemon.list_model_aliases()}
+
+            if method == "PUT" and path.startswith("/api/aliases/"):
+                alias_name = urllib.parse.unquote(path[len("/api/aliases/"):])
+                res = daemon.set_model_alias(
+                    alias=alias_name,
+                    recipe_id=str(body.get("recipe_id") or ""),
+                    description=str(body.get("description") or ""),
+                    actor=str(body.get("actor") or "operator"),
+                    activate=bool(body.get("activate", False)),
+                    force=bool(body.get("force", False)),
+                )
+                return 200, {**res, "aliases": daemon.list_model_aliases()}
+
+            if method == "DELETE" and path.startswith("/api/aliases/"):
+                alias_name = urllib.parse.unquote(path[len("/api/aliases/"):])
+                res = daemon.delete_model_alias(alias_name, actor=str(body.get("actor") or "operator"))
+                return 200, {**res, "aliases": daemon.list_model_aliases()}
+
+            if method == "GET" and path == "/api/pricing":
+                return 200, {"pricing": daemon.list_model_pricing(), "cny_rate": daemon.get_cny_rate()}
+
+            if method == "PUT" and path == "/api/pricing":
+                res = daemon.set_model_pricing(
+                    pricing=body.get("pricing"),
+                    cny_rate=body.get("cny_rate"),
+                    actor=str(body.get("actor") or "operator"),
+                )
+                return 200, res
+
+            if method == "POST" and path == "/api/pricing/reset":
+                return 200, daemon.reset_model_pricing(actor=str(body.get("actor") or "operator"))
+
             if method == "GET" and path == "/api/usage":
                 hours = float((query.get("hours") or ["24"])[0])
                 tenant_id = (query.get("tenant_id") or [""])[0] or None
@@ -218,7 +313,7 @@ def make_handler(daemon: MirageDaemon):
                 tenant_id = (query.get("tenant_id") or [""])[0] or None
                 recipe_id = (query.get("recipe_id") or [""])[0] or None
                 limit = int((query.get("limit") or ["100"])[0])
-                since = time.time() - max(0.05, hours) * 3600.0
+                since = 0.0 if hours <= 0 else (time.time() - max(0.05, hours) * 3600.0)
                 return 200, {
                     "requests": daemon.store.recent_requests(
                         limit=limit,
@@ -416,10 +511,18 @@ def make_handler(daemon: MirageDaemon):
                 return 200, {"jobs": daemon.jobs.list_jobs(state=state, limit=limit)}
 
             if method == "POST" and path == "/api/jobs":
+                if not daemon.control_enabled:
+                    raise PermissionError("control mutations are disabled on this daemon")
+                kind = str(body.get("kind") or "").strip()
+                if kind in ("recipe_switch", "kv_maintenance_restart", "evo_cycle", "evo_train"):
+                    raise PermissionError(f"job kind '{kind}' must be submitted via its dedicated endpoint")
+                payload = body.get("payload")
+                if isinstance(payload, dict) and payload.get("live_cmd") is not None:
+                    raise PermissionError("live_cmd is not permitted via API")
                 job = daemon.jobs.submit(
-                    kind=body.get("kind", ""),
+                    kind=kind,
                     title=body.get("title", ""),
-                    payload=body.get("payload"),
+                    payload=payload,
                     requires_gpu=bool(body.get("requires_gpu", False)),
                     priority=body.get("priority"),
                     steps=body.get("steps"),
@@ -527,18 +630,93 @@ def make_handler(daemon: MirageDaemon):
                 )
                 return 200, {"tenant": t}
 
-            # --- Self-Evolving Drafter OS ---
+            # --- Self-Evolving Drafter OS & Per-Tenant Expert Playbook ---
             if method == "GET" and path == "/api/evolution":
-                family = (query.get("model_family") or ["deepseek_v41"])[0]
-                tid = (query.get("tenant_id") or ["shared"])[0]
+                active_rcp = daemon.detect_active_recipe()
+                default_family = active_rcp["model_family"] if active_rcp else "ergo"
+                family = (query.get("model_family") or [default_family])[0] or default_family
+                tid = (query.get("tenant_id") or ["shared"])[0] or "shared"
+                families = sorted({
+                    str(r.get("model_family") or "")
+                    for r in daemon.models.list_recipes()
+                    if r.get("model_family")
+                } | {default_family, family})
                 return 200, {
+                    "model_family": family,
+                    "active_model_family": default_family,
+                    "active_recipe_id": active_rcp["recipe_id"] if active_rcp else None,
+                    "model_families": families,
                     "tenant_id": tid,
                     "policy": daemon.evolution.get_policy(tenant_id=tid),
                     "telemetry": daemon.evolution.telemetry_summary(family, tenant_id=tid),
+                    "memories": daemon.expert_memory.summary(tid),
+                    "runtime_adapters": daemon.dspark_runtime_status() if family == "ergo" else {"supported": False},
+                    "router_stats": daemon.router_telemetry.build_readiness_report(model_family=family),
+                    "rsi_runs": daemon.trajectory_rsi.list_runs(tenant_id=daemon.resolve_effective_rsi_tenant(tid), limit=10),
+                    "stale_memories_count": daemon.count_stale_memories(tenant_id=tid, min_age_days=30.0),
                     "tenants": daemon.tenants.list_tenants(),
                     "runs": daemon.evolution.list_runs(tenant_id=None if (query.get("all_tenants") or ["1"])[0] == "1" else tid, limit=30),
                     "watchdogs": daemon.evolution.list_watchdogs(limit=20),
                 }
+
+            if method == "GET" and path == "/api/memories":
+                tid = (query.get("tenant_id") or ["shared"])[0] or "shared"
+                return 200, daemon.expert_memory.summary(tid)
+
+            if method == "POST" and path == "/api/memories":
+                mem = daemon.expert_memory.add_memory(
+                    tenant_id=str(body.get("tenant_id") or "shared"),
+                    category=str(body.get("category") or "preference"),
+                    title=str(body.get("title") or ""),
+                    content=str(body.get("content") or ""),
+                    confidence=float(body.get("confidence", 0.95)),
+                    status=str(body.get("status") or "active"),
+                    source_session_id=body.get("source_session_id"),
+                    actor=str(body.get("actor") or "operator"),
+                )
+                return 201, {"memory": mem, "summary": daemon.expert_memory.summary(mem["tenant_id"])}
+
+            if method == "PUT" and path == "/api/memories/config":
+                tid = str(body.get("tenant_id") or "shared")
+                patch = {k: v for k, v in body.items() if k not in ("tenant_id", "actor")}
+                cfg = daemon.expert_memory.update_config(tid, patch, actor=str(body.get("actor") or "operator"))
+                return 200, {"tenant_id": tid, "config": cfg, "summary": daemon.expert_memory.summary(tid)}
+
+            if method == "PUT" and path.startswith("/api/memories/") and path.count("/") == 3:
+                mid = urllib.parse.unquote(path.split("/")[3])
+                mem = daemon.expert_memory.update_memory(
+                    mid,
+                    title=body.get("title"),
+                    content=body.get("content"),
+                    category=body.get("category"),
+                    status=body.get("status"),
+                    actor=str(body.get("actor") or "operator"),
+                )
+                return 200, {"memory": mem, "summary": daemon.expert_memory.summary(mem["tenant_id"])}
+
+            if method == "DELETE" and path.startswith("/api/memories/") and path.count("/") == 3:
+                mid = urllib.parse.unquote(path.split("/")[3])
+                res = daemon.expert_memory.delete_memory(mid, actor=str(body.get("actor") or "operator"))
+                return 200, {**res, "summary": daemon.expert_memory.summary(res["tenant_id"])}
+
+            if method == "GET" and path == "/api/evolution/runtime-adapters":
+                refresh = (query.get("refresh") or ["0"])[0] == "1"
+                return 200, {"runtime_adapters": daemon.dspark_runtime_status(refresh=refresh)}
+
+            if method == "POST" and path == "/api/evolution/runtime-adapters/sync":
+                res = daemon.sync_tenant_adapter_now(
+                    tenant_id=str(body.get("tenant_id") or "").strip(),
+                    model_family=str(body.get("model_family") or "ergo").strip(),
+                )
+                code = 200 if res.get("synced") else 502
+                return code, res
+
+            if method == "POST" and path == "/api/evolution/runtime-adapters/unload":
+                res = daemon.unload_runtime_adapter(
+                    tenant_id=str(body.get("tenant_id") or "").strip(),
+                    actor=str(body.get("actor") or "operator"),
+                )
+                return 200, res
 
             if method == "PUT" and path == "/api/evolution/policy":
                 patch = {k: v for k, v in body.items() if k != "actor"}
@@ -588,8 +766,23 @@ def make_handler(daemon: MirageDaemon):
                 return 200, res
 
             if method == "POST" and path in ("/api/evolution/trigger", "/api/evolution/cycle"):
-                family = body.get("model_family", "deepseek_v41")
-                recipe_id = body.get("recipe_id", "deepseek-v41-1017")
+                active_rcp = daemon.detect_active_recipe()
+                family = body.get("model_family") or (active_rcp["model_family"] if active_rcp else "ergo")
+                recipe_id = body.get("recipe_id")
+                if not recipe_id:
+                    if active_rcp and active_rcp.get("model_family") == family:
+                        recipe_id = active_rcp["recipe_id"]
+                    else:
+                        matched = next(
+                            (
+                                r for r in daemon.models.list_recipes()
+                                if r.get("model_family") == family and r.get("status") not in ("archived", "draft")
+                            ),
+                            None,
+                        )
+                        if matched is None:
+                            raise KeyError(f"no active recipe found for model_family: {family}")
+                        recipe_id = matched["recipe_id"]
                 tid = body.get("tenant_id", "shared")
                 rcp = daemon.models.get_recipe(recipe_id)
                 if rcp is None:
@@ -628,7 +821,20 @@ def make_handler(daemon: MirageDaemon):
                     train_tokens=train_tokens,
                     actor=body.get("actor", "operator"),
                 )
+                if daemon.collect and body.get("override_eval") is not None:
+                    raise PermissionError("override_eval is disabled on live production daemons")
                 is_cycle = path == "/api/evolution/cycle" or bool(body.get("full_cycle", False))
+                max_samples = max(1, min(int(body.get("max_samples", 1000)), 2000))
+                job_payload: dict[str, Any] = {
+                    "run_id": run["run_id"],
+                    "tenant_id": tid,
+                    "model_family": family,
+                    "max_samples": max_samples,
+                    "total_steps": max(1, min(int(body.get("total_steps", 20)), 500)),
+                    "override_eval": body.get("override_eval"),
+                }
+                if "require_live_replay" in body:
+                    job_payload["require_live_replay"] = bool(body["require_live_replay"])
                 job = daemon.jobs.submit(
                     kind="evo_cycle" if is_cycle else "evo_train",
                     title=f"Evolution {'cycle' if is_cycle else 'train'} [{tid}] {family} ({run['run_id']})",
@@ -636,14 +842,7 @@ def make_handler(daemon: MirageDaemon):
                     priority=KIND_PRIORITY["IDLE_EVOLUTION"],
                     recipe_id=recipe_id,
                     steps=["extract_signals", "train_resumable", "export_artifact", "paired_replay_gate"] if is_cycle else ["select_mix_and_train"],
-                    payload={
-                        "run_id": run["run_id"],
-                        "tenant_id": tid,
-                        "model_family": family,
-                        "max_samples": int(body.get("max_samples", 1000)),
-                        "total_steps": int(body.get("total_steps", 20)),
-                        "override_eval": body.get("override_eval"),
-                    },
+                    payload=job_payload,
                     actor=body.get("actor", "operator"),
                 )
                 return 202, {"triggered": True, "run": run, "job": job}
@@ -698,6 +897,82 @@ def make_handler(daemon: MirageDaemon):
                     actor=body.get("actor", "operator"),
                 )
                 return 200, {"watchdog": wd}
+
+            # --- S3.1 MoE Router Telemetry & Usage-Aware Readiness ---
+            if method == "GET" and path == "/api/router-stats":
+                fam = (query.get("model_family") or ["ergo"])[0]
+                inc_plan = (query.get("include_plan") or ["0"])[0] in ("1", "true", "yes")
+                return 200, {
+                    "router_stats": daemon.router_telemetry.build_readiness_report(
+                        model_family=fam,
+                        include_bitwidth_plan=inc_plan,
+                    )
+                }
+
+            if method == "GET" and path == "/api/router-stats/plan":
+                fam = (query.get("model_family") or ["ergo"])[0]
+                return 200, {"plan": daemon.export_s32_bitwidth_plan(model_family=fam)}
+
+            if method == "POST" and path == "/api/router-stats/poll":
+                return 200, {"poll": daemon.router_telemetry.poll_runtime()}
+
+            if method == "POST" and path == "/api/router-stats/ingest":
+                pref = body.get("prefill") if isinstance(body.get("prefill"), dict) else {}
+                dec = body.get("decode") if isinstance(body.get("decode"), dict) else {}
+                res = daemon.router_telemetry.ingest_snapshot(
+                    model_family=str(body.get("model_family") or "ergo"),
+                    num_moe_layers=int(body.get("num_moe_layers") or 0),
+                    num_experts=int(body.get("num_experts") or 0),
+                    prefill_counts=pref.get("counts") or body.get("prefill_counts") or [],
+                    prefill_weight_sums=pref.get("weight_sums") or body.get("prefill_weight_sums") or [],
+                    decode_counts=dec.get("counts") if dec.get("counts") is not None else body.get("decode_counts"),
+                    decode_weight_sums=dec.get("weight_sums") if dec.get("weight_sums") is not None else body.get("decode_weight_sums"),
+                    source=str(body.get("source") or "offline_scan"),
+                    topk=int(body.get("topk") or 8),
+                )
+                return 201, {"window": res}
+
+            if method == "POST" and path == "/api/router-stats/import-logs":
+                if not daemon.control_enabled:
+                    raise PermissionError("control mutations disabled (--read-only)")
+                recs = body.get("records")
+                src_path = body.get("source_path")
+                if recs is not None and not isinstance(recs, list):
+                    raise ValueError("records must be a JSON list")
+                res = daemon.router_telemetry.import_historical_agent_logs(
+                    records=recs,
+                    source_path=str(src_path) if src_path else None,
+                    allowed_roots=[daemon.data_dir],
+                    label=str(body.get("label") or "agent_logs"),
+                )
+                return 201, {"import": res}
+
+            # --- S4.1 Trajectory-Level Regularized RSI ---
+            if method == "GET" and path == "/api/evolution/rsi":
+                raw_tid = (query.get("tenant_id") or [None])[0]
+                eff_tid = daemon.resolve_effective_rsi_tenant(raw_tid) if raw_tid else None
+                limit = int((query.get("limit") or ["20"])[0])
+                return 200, {"rsi_runs": daemon.trajectory_rsi.list_runs(tenant_id=eff_tid, limit=limit)}
+
+            if method == "POST" and path == "/api/evolution/rsi/run":
+                tid = str(body.get("tenant_id") or "shared")
+                res = daemon.run_trajectory_rsi(
+                    tenant_id=tid,
+                    dry_run=bool(body.get("dry_run", False)),
+                    max_traces=int(body.get("max_traces", 2000)),
+                    actor=str(body.get("actor") or "operator"),
+                )
+                return 200, {"rsi": res}
+
+            if method == "POST" and path == "/api/evolution/rsi/prune-stale":
+                tid = str(body.get("tenant_id") or "shared")
+                days = float(body.get("min_age_days", 30.0))
+                res = daemon.prune_stale_memories(
+                    tenant_id=tid,
+                    min_age_days=days,
+                    actor=str(body.get("actor") or "operator"),
+                )
+                return 200, {"pruned": res}
 
             # --- Audit ---
             if method == "GET" and path == "/api/audit":

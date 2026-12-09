@@ -11,6 +11,7 @@ Executes safe, idempotent model transitions strictly inside `recipe_switch` jobs
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import threading
 import time
@@ -22,13 +23,33 @@ from .telemetry import http_get
 DROP_CACHES = "sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory"
 LIVE_STATES = ("running", "restarting", "paused")
 UNIT_UP = ("active", "activating", "reloading", "deactivating")
+NVME_CACHE_DIR = "/data/dgpp-nvme-cache"
+NVME_BINDING_RE = re.compile(r"^[0-9a-f]{16}$")
+NVME_OPEN_LOG_RE = re.compile(r"/data/dgpp-nvme-cache/([0-9a-f]{16})/rank0\.slab")
+CONTAINER_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+_NVME_SCAN_PY = (
+    "import json,os,re;"
+    "root='/data/dgpp-nvme-cache';"
+    "pat=re.compile(r'^[0-9a-f]{16}$');"
+    "out={'exists':os.path.isdir(root),'dirs':[],'fs_free_bytes':0};"
+    "os.path.isdir(root) and out.update(fs_free_bytes=(lambda s:s.f_bavail*s.f_frsize)(os.statvfs(root)));"
+    "[out['dirs'].append((lambda p,nm:("
+    "{'binding':nm,'bytes':sum(max(st.st_blocks*512,st.st_size) for f in os.listdir(p) for st in [os.lstat(os.path.join(p,f))] if os.path.isfile(os.path.join(p,f))),"
+    "'has_index':any(f.endswith('.index') for f in os.listdir(p)),"
+    "'mtime':max([os.lstat(p).st_mtime]+[os.lstat(os.path.join(p,f)).st_mtime for f in os.listdir(p)])}"
+    "))(os.path.join(root,nm),nm)) for nm in sorted(os.listdir(root)) if pat.match(nm) and os.path.isdir(os.path.join(root,nm))] if out['exists'] else None;"
+    "print(json.dumps(out))"
+)
 
 RemoteFn = Callable[[str, list[str], int], tuple[int, str, str]]
 HttpFn = Callable[[str, float], tuple[int, bytes]]
 
 
 class RuntimeSwitchError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, rolled_back: bool = False) -> None:
+        super().__init__(message)
+        self.rolled_back = rolled_back
 
 
 def _fmt_s(sec: float) -> str:
@@ -158,8 +179,234 @@ class ClusterRuntime:
             raise RuntimeSwitchError(f"systemd unit {deploy['unit']} not loaded on {self.cluster['frontend_host']}")
         log_fn(f"preflight ok: {recipe['recipe_id']} ({len(deploy['containers'])} containers)")
 
+    def nvme_kv_metrics(self) -> dict[str, Any]:
+        """Query live DGPP NVMe KV cache + prefix cache stats from `/metrics` JSON (non-blocking)."""
+        url = f"http://{self.cluster['frontend']}/metrics"
+        try:
+            code, body = self.http(url, 3.0)
+        except Exception:
+            return {"supported": False, "enabled": False}
+        if code != 200 or not body:
+            return {"supported": False, "enabled": False}
+        try:
+            doc = json.loads(body.decode("utf-8", errors="replace"))
+        except ValueError:
+            return {"supported": False, "enabled": False}
+        if not isinstance(doc, dict) or not isinstance(doc.get("nvme_cache"), dict):
+            return {"supported": False, "enabled": False}
+        nc = doc["nvme_cache"]
+        pc = doc.get("prefix_cache") if isinstance(doc.get("prefix_cache"), dict) else {}
+        return {
+            "supported": True,
+            "enabled": bool(nc.get("enabled", False)),
+            "entries": int(nc.get("entries") or 0),
+            "spilled": int(nc.get("spilled") or 0),
+            "restored": int(nc.get("restored") or 0),
+            "adopted": int(nc.get("adopted") or 0),
+            "pending": int(nc.get("pending") or 0),
+            "worker_pending": int(nc.get("worker_pending") or 0),
+            "bytes_used": int(nc.get("bytes_used") or 0),
+            "bytes_total": int(nc.get("bytes_total") or 0),
+            "spill_failed": int(nc.get("spill_failed") or 0),
+            "restore_failed": int(nc.get("restore_failed") or 0),
+            "prefix_slots": int(pc.get("slots") or 0),
+            "prefix_entries": int(pc.get("entries") or 0),
+            "prefix_hits": int(pc.get("hits") or 0),
+            "tokens_saved": int(pc.get("tokens_saved") or 0),
+            "skipped_no_slot": int(pc.get("skipped_no_slot") or 0),
+        }
+
+    def wait_nvme_kv_flush(self, log_fn: Callable[[str], None], *, timeout_s: float = 20.0) -> dict[str, Any]:
+        """Wait for any in-flight NVMe KV cache spills to finish flushing to disk before stopping."""
+        m = self.nvme_kv_metrics()
+        if not m.get("supported") or not m.get("enabled"):
+            return m
+        deadline = self.clock() + max(1.0, float(timeout_s))
+        while (int(m.get("pending") or 0) > 0 or int(m.get("worker_pending") or 0) > 0) and self.clock() < deadline:
+            log_fn(
+                f"waiting for NVMe KV cache flush (pending={m['pending']}, worker_pending={m['worker_pending']}, "
+                f"entries={m['entries']})"
+            )
+            self.sleep(min(1.0, self.poll_s))
+            m = self.nvme_kv_metrics()
+            if not m.get("supported"):
+                break
+        if m.get("supported") and m.get("enabled"):
+            used_gib = float(m.get("bytes_used") or 0) / float(1024 ** 3)
+            log_fn(
+                f"NVMe KV cache ready on disk: {m.get('entries', 0)} entries ({used_gib:.2f} GiB), "
+                f"pending={m.get('pending', 0)}/{m.get('worker_pending', 0)}"
+            )
+        return m
+
+    def active_nvme_binding(self, recipe: dict[str, Any] | None) -> str | None:
+        """Identify the exact 16-hex NVMe KV cache binding directory currently opened by rank 0."""
+        if not isinstance(recipe, dict):
+            return None
+        deploy = recipe.get("deploy") or {}
+        hosts = deploy.get("hosts") or []
+        containers = deploy.get("containers") or []
+        if not hosts or not containers:
+            return None
+        c0 = str(containers[0])
+        h0 = str(hosts[0])
+        if not CONTAINER_NAME_RE.match(c0):
+            return None
+        rc, out, _ = self.run(
+            h0,
+            ["bash", "-c", f"docker logs {c0} 2>&1 | grep -oE '/data/dgpp-nvme-cache/[0-9a-f]{{16}}/rank0\\.slab' | tail -n 1"],
+            15,
+        )
+        if rc != 0 or not out:
+            return None
+        m = NVME_OPEN_LOG_RE.search(out.strip())
+        if m and NVME_BINDING_RE.match(m.group(1)):
+            return m.group(1)
+        return None
+
+    def inspect_nvme_kv_cache(self, active_recipe: dict[str, Any] | None) -> dict[str, Any]:
+        """Inspect live NVMe KV cache status and classify active vs stale slab directories across all hosts."""
+        metrics = self.nvme_kv_metrics()
+        hosts = list(self.cluster.get("host_names") or [])
+        deploy = (active_recipe.get("deploy") or {}) if isinstance(active_recipe, dict) else {}
+        containers = deploy.get("containers") or []
+        is_dgpp_running = bool(
+            metrics.get("supported")
+            or (
+                isinstance(active_recipe, dict)
+                and any("dgpp" in str(c) or "ergo" in str(c) or "dsv41-exl3" in str(c) for c in containers)
+            )
+        )
+        active_binding = self.active_nvme_binding(active_recipe) if is_dgpp_running else None
+
+        host_scans: dict[str, dict[str, Any]] = {}
+
+        def _scan(h: str) -> None:
+            rc, out, _ = self.run(h, ["python3", "-c", _NVME_SCAN_PY], 15)
+            if rc == 0 and out.strip():
+                try:
+                    doc = json.loads(out.strip().splitlines()[-1])
+                    if isinstance(doc, dict):
+                        host_scans[h] = doc
+                        return
+                except ValueError:
+                    pass
+            host_scans[h] = {"exists": False, "dirs": [], "fs_free_bytes": 0, "error": True}
+
+        if hosts:
+            self._parallel(_scan, hosts)
+
+        all_bindings: dict[str, dict[str, Any]] = {}
+        total_bytes_cluster = 0
+        active_bytes_cluster = 0
+        stale_bytes_cluster = 0
+        scan_errors = 0
+        for h in hosts:
+            sc = host_scans.get(h) or {}
+            if sc.get("error"):
+                scan_errors += 1
+            for entry in sc.get("dirs") or []:
+                b = str(entry.get("binding") or "")
+                if not NVME_BINDING_RE.match(b):
+                    continue
+                sz = int(entry.get("bytes") or 0)
+                total_bytes_cluster += sz
+                is_act = bool(active_binding and b == active_binding)
+                if is_act:
+                    active_bytes_cluster += sz
+                else:
+                    stale_bytes_cluster += sz
+                agg = all_bindings.setdefault(b, {
+                    "binding": b,
+                    "is_active": is_act,
+                    "bytes_cluster": 0,
+                    "hosts": 0,
+                    "has_index": False,
+                    "mtime": 0.0,
+                })
+                agg["bytes_cluster"] += sz
+                agg["hosts"] += 1
+                if entry.get("has_index"):
+                    agg["has_index"] = True
+                mt = float(entry.get("mtime") or 0.0)
+                if mt > agg["mtime"]:
+                    agg["mtime"] = mt
+
+        stale_bindings = sorted(b for b, info in all_bindings.items() if not info["is_active"])
+        gib_div = float(1024 ** 3)
+        n_hosts = max(1, len(hosts))
+        can_cleanup_stale = bool(stale_bindings) and (not is_dgpp_running or active_binding is not None)
+        pending_total = int(metrics.get("pending") or 0) + int(metrics.get("worker_pending") or 0)
+        return {
+            "ts": self.clock(),
+            "cache_dir": NVME_CACHE_DIR,
+            "dgpp_running": is_dgpp_running,
+            "active_recipe_id": active_recipe["recipe_id"] if isinstance(active_recipe, dict) else None,
+            "active_binding": active_binding,
+            "supported": bool(metrics.get("supported")),
+            "enabled": bool(metrics.get("enabled")),
+            "entries": int(metrics.get("entries") or 0),
+            "adopted": int(metrics.get("adopted") or 0),
+            "restored": int(metrics.get("restored") or 0),
+            "spilled": int(metrics.get("spilled") or 0),
+            "pending": pending_total,
+            "used_gib": round(float(metrics.get("bytes_used") or 0) / gib_div, 2),
+            "capacity_gib_per_host": round(float(metrics.get("bytes_total") or 0) / gib_div, 1),
+            "prefix_slots": int(metrics.get("prefix_slots") or 0),
+            "prefix_entries": int(metrics.get("prefix_entries") or 0),
+            "tokens_saved": int(metrics.get("tokens_saved") or 0),
+            "total_disk_gib_cluster": round(total_bytes_cluster / gib_div, 1),
+            "total_disk_gib_per_host": round((total_bytes_cluster / n_hosts) / gib_div, 1),
+            "active_disk_gib_cluster": round(active_bytes_cluster / gib_div, 1),
+            "stale_bindings": stale_bindings,
+            "stale_count": len(stale_bindings),
+            "stale_disk_gib_cluster": round(stale_bytes_cluster / gib_div, 1),
+            "stale_disk_gib_per_host": round((stale_bytes_cluster / n_hosts) / gib_div, 1),
+            "can_cleanup_stale": can_cleanup_stale,
+            "ready_for_restart": bool(metrics.get("enabled")) and pending_total == 0,
+            "scan_errors": scan_errors,
+            "bindings": sorted(all_bindings.values(), key=lambda x: (not x["is_active"], -x["mtime"])),
+        }
+
+    def cleanup_stale_nvme_kv_cache(
+        self,
+        active_recipe: dict[str, Any] | None,
+        *,
+        include_active: bool = False,
+        log_fn: Callable[[str], None] = lambda _m: None,
+    ) -> dict[str, Any]:
+        """Safely delete stale (non-active) NVMe KV cache slab directories across all hosts."""
+        before = self.inspect_nvme_kv_cache(active_recipe)
+        if include_active:
+            if before["dgpp_running"]:
+                raise RuntimeSwitchError("cannot clear active KV cache while serving engine is running")
+            targets = sorted(str(b["binding"]) for b in before["bindings"] if NVME_BINDING_RE.match(str(b["binding"])))
+        else:
+            if not before["stale_bindings"]:
+                return {"removed_bindings": [], "freed_gib": 0.0, "status": before}
+            if not before["can_cleanup_stale"]:
+                raise RuntimeSwitchError(
+                    "refusing KV cache cleanup: active binding could not be verified while engine is running"
+                )
+            act = before["active_binding"]
+            targets = [b for b in before["stale_bindings"] if NVME_BINDING_RE.match(b) and b != act]
+
+        if not targets:
+            return {"removed_bindings": [], "freed_gib": 0.0, "status": before}
+
+        paths = [f"{NVME_CACHE_DIR}/{b}" for b in targets]
+        hosts = list(self.cluster.get("host_names") or [])
+        log_fn(f"cleaning {len(targets)} stale NVMe KV cache dir(s) across {len(hosts)} host(s): {', '.join(targets)}")
+        self._parallel(lambda h: self._must(h, ["sudo", "-n", "rm", "-rf", *paths], 60), hosts)
+        after = self.inspect_nvme_kv_cache(active_recipe)
+        freed_gib = round(max(0.0, before["total_disk_gib_cluster"] - after["total_disk_gib_cluster"]), 1)
+        log_fn(f"cleaned {len(targets)} stale NVMe KV dir(s), freed {freed_gib:.1f} GiB across cluster")
+        return {"removed_bindings": targets, "freed_gib": freed_gib, "status": after}
+
     def stop_all(self, recipes: list[dict[str, Any]], log_fn: Callable[[str], None]) -> None:
         head = self.cluster["frontend_host"]
+        # Automatically wait for any in-flight NVMe KV cache spills to finish before stopping engines
+        self.wait_nvme_kv_flush(log_fn, timeout_s=15.0)
         for rcp in recipes:
             deploy = rcp.get("deploy") or {}
             if not deploy.get("containers"):
@@ -200,8 +447,9 @@ class ClusterRuntime:
         out = self._query(host, ["grep", "MemAvailable", "/proc/meminfo"])
         return int(out.split()[1]) / float(1024 * 1024)
 
-    def reclaim_memory(self, log_fn: Callable[[str], None]) -> None:
+    def reclaim_memory(self, log_fn: Callable[[str], None], *, required_free_gib: float | None = None) -> None:
         hosts = self.cluster["host_names"]
+        target_free = max(self.min_free_gib, float(required_free_gib or 0.0))
 
         def drop(h: str) -> None:
             rc, _, _ = self.run(h, ["sudo", "-n", "sh", "-c", DROP_CACHES], 180)
@@ -220,13 +468,13 @@ class ClusterRuntime:
         deadline = self.clock() + 300.0
         while True:
             mem = {h: self._mem_avail_gib(h) for h in hosts}
-            low = {h: v for h, v in mem.items() if v < self.min_free_gib}
+            low = {h: v for h, v in mem.items() if v < target_free}
             if not low:
                 log_fn("memory reclaimed: " + " / ".join(f"{h}={mem[h]:.1f}GiB" for h in hosts))
                 return
             if self.clock() >= deadline:
                 detail = ", ".join(f"{h}={v:.1f}GiB" for h, v in low.items())
-                raise RuntimeSwitchError(f"memory reclaim timeout (need >= {self.min_free_gib:.0f}GiB; {detail})")
+                raise RuntimeSwitchError(f"memory reclaim timeout (need >= {target_free:.0f}GiB; {detail})")
             self.sleep(min(5.0, self.poll_s))
 
     def start_recipe(self, recipe: dict[str, Any], log_fn: Callable[[str], None]) -> None:
@@ -299,6 +547,19 @@ class ClusterRuntime:
                 raise RuntimeSwitchError(f"not healthy within {_fmt_s(timeout_s)} ({note})")
             self.sleep(self.poll_s)
 
+    @staticmethod
+    def _recipe_reclaim_target_gib(recipe: dict[str, Any]) -> float:
+        rp = recipe.get("runtime_profile") or {}
+        w = float(rp.get("weights_per_rank_gib") or 0.0)
+        if w <= 0.0:
+            return 0.0
+        kv = float(rp.get("kv_gib_override") or 0.0)
+        dr = float(rp.get("drafter_gib") or 0.0)
+        ws = float(rp.get("workspace_gib") or 0.0)
+        # Cap at 112 GiB so dense 100+ GiB recipes wait for full GPU/page-cache release
+        # without deadlocking on a 128 GiB host with ~8-12 GiB OS footprint.
+        return min(112.0, w + kv + dr + ws)
+
     def activate(
         self,
         *,
@@ -309,35 +570,48 @@ class ClusterRuntime:
         step_fn: Callable[[int, str, dict[str, Any] | None], None] = lambda _i, _s, _d=None: None,
     ) -> dict[str, Any]:
         """Full atomic switch with automatic rollback to `previous` on post-preflight failure."""
-        step_fn(0, "running", {"recipe_id": target["recipe_id"]})
-        self.preflight(target, log_fn)
-        step_fn(0, "succeeded", {"recipe_id": target["recipe_id"]})
+        cur_step = 0
+        try:
+            step_fn(0, "running", {"recipe_id": target["recipe_id"]})
+            self.preflight(target, log_fn)
+            step_fn(0, "succeeded", {"recipe_id": target["recipe_id"]})
+        except Exception as exc:
+            step_fn(0, "failed", {"error": str(exc)[:200]})
+            raise
 
         try:
+            cur_step = 1
             step_fn(1, "running", None)
             self.stop_all(all_recipes, log_fn)
             step_fn(1, "succeeded", None)
 
+            cur_step = 2
             step_fn(2, "running", None)
-            self.reclaim_memory(log_fn)
+            self.reclaim_memory(log_fn, required_free_gib=self._recipe_reclaim_target_gib(target))
             step_fn(2, "succeeded", None)
 
+            cur_step = 3
             step_fn(3, "running", None)
             self.start_recipe(target, log_fn)
             step_fn(3, "succeeded", None)
 
+            cur_step = 4
             step_fn(4, "running", None)
             self.wait_healthy(target, log_fn)
             step_fn(4, "succeeded", None)
             return {"outcome": "ok", "active_recipe_id": target["recipe_id"], "rolled_back": False}
         except Exception as exc:
+            step_fn(cur_step, "failed", {"error": str(exc)[:200]})
             log_fn(f"activation failed ({exc}); starting rollback")
             self.stop_all(all_recipes, log_fn)
             if previous is not None and previous["recipe_id"] != target["recipe_id"]:
-                self.reclaim_memory(log_fn)
+                self.reclaim_memory(log_fn, required_free_gib=self._recipe_reclaim_target_gib(previous))
                 self.start_recipe(previous, log_fn)
                 self.wait_healthy(previous, log_fn)
-                raise RuntimeSwitchError(f"activation failed ({exc}); rolled back to {previous['recipe_id']}") from exc
+                raise RuntimeSwitchError(
+                    f"activation failed ({exc}); rolled back to {previous['recipe_id']}",
+                    rolled_back=True,
+                ) from exc
             raise
 
 
@@ -362,6 +636,9 @@ class FakeCluster:
         self.fail_health_for = set(fail_health_for or set())
         self.missing = set(missing_containers or set())
         self.port_bound = False
+        self.nvme_active_binding: str | None = None
+        self.nvme_dirs: dict[str, dict[str, dict[str, Any]]] = {h: {} for h in cluster["host_names"]}
+        self.nvme_metrics: dict[str, Any] | None = None
 
         for r in recipes:
             d = r["deploy"]
@@ -437,6 +714,23 @@ class FakeCluster:
             return 0, "", ""
         if argv[:2] == ["sudo", "-n"] and "mirage-thermal-governor" in " ".join(argv):
             return 0, "", ""
+        if argv[:4] == ["sudo", "-n", "rm", "-rf"]:
+            for p in argv[4:]:
+                if p.startswith(NVME_CACHE_DIR + "/"):
+                    b = p[len(NVME_CACHE_DIR) + 1:].strip("/")
+                    self.nvme_dirs.get(host, {}).pop(b, None)
+            return 0, "", ""
+        if argv[:2] == ["bash", "-c"] and "docker logs" in argv[2] and "/data/dgpp-nvme-cache/" in argv[2]:
+            if self.nvme_active_binding:
+                return 0, f"/data/dgpp-nvme-cache/{self.nvme_active_binding}/rank0.slab\n", ""
+            return 0, "", ""
+        if argv[:2] == ["python3", "-c"] and "/data/dgpp-nvme-cache" in argv[2]:
+            hmap = self.nvme_dirs.get(host) or {}
+            dirs = [
+                {"binding": b, "bytes": int(v.get("bytes", 0)), "has_index": bool(v.get("has_index", True)), "mtime": float(v.get("mtime", 1000.0))}
+                for b, v in sorted(hmap.items())
+            ]
+            return 0, json.dumps({"exists": True, "dirs": dirs, "fs_free_bytes": 1000 * (1024 ** 3)}) + "\n", ""
         if argv[:2] == ["grep", "MemAvailable"]:
             kb = int(self.mem_gib.get(host, 110.0) * 1024 * 1024)
             return 0, f"MemAvailable: {kb} kB\n", ""
@@ -450,6 +744,8 @@ class FakeCluster:
         if act is None or act["recipe_id"] in self.fail_health_for:
             return 503, b'{"status":"starting"}'
         if url.endswith("/metrics"):
+            if self.nvme_metrics is not None:
+                return 200, json.dumps(self.nvme_metrics).encode("utf-8")
             body = (
                 f'mirage_num_running_reqs 0\n'
                 f'mirage_num_queue_reqs 0\n'

@@ -17,7 +17,7 @@ import time
 import uuid
 from typing import Any, Iterator
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 5
 
 TIER_RETENTION_S = {
     "t0": 24 * 3600,        # raw (~10 s) kept 24 h (only written in 'standard' mode)
@@ -316,6 +316,7 @@ CREATE TABLE IF NOT EXISTS evo_samples (
     metadata_json TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_evo_samples_tenant_family_split ON evo_samples(tenant_id, model_family, split, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_evo_samples_tenant_session ON evo_samples(tenant_id, session_id);
 
 CREATE TABLE IF NOT EXISTS evo_runs (
     run_id TEXT PRIMARY KEY,
@@ -362,6 +363,56 @@ CREATE TABLE IF NOT EXISTS watchdogs (
     reason TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_watchdogs_state ON watchdogs(state, started_ts DESC);
+
+CREATE TABLE IF NOT EXISTS tenant_memories (
+    memory_id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    category TEXT NOT NULL,           -- preference | codebase | tool_pattern | pitfall | workflow
+    title TEXT NOT NULL,
+    content TEXT NOT NULL,
+    confidence REAL NOT NULL DEFAULT 0.8,
+    hits INTEGER NOT NULL DEFAULT 0,
+    source_session_id TEXT,
+    status TEXT NOT NULL DEFAULT 'active', -- proposed | active | disabled
+    created_ts REAL NOT NULL,
+    updated_ts REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tenant_memories_tid ON tenant_memories(tenant_id, status, updated_ts DESC);
+
+CREATE TABLE IF NOT EXISTS session_playbook_pins (
+    tenant_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    playbook_text TEXT NOT NULL,
+    memory_ids_json TEXT NOT NULL DEFAULT '[]',
+    updated_ts REAL NOT NULL,
+    PRIMARY KEY (tenant_id, session_id)
+);
+CREATE INDEX IF NOT EXISTS idx_session_playbook_pins_ts ON session_playbook_pins(updated_ts DESC);
+
+CREATE TABLE IF NOT EXISTS router_expert_windows (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    window_id TEXT UNIQUE NOT NULL,
+    ts REAL NOT NULL,
+    model_family TEXT NOT NULL,
+    source TEXT NOT NULL,
+    num_moe_layers INTEGER NOT NULL,
+    num_experts INTEGER NOT NULL,
+    prefill_tokens INTEGER NOT NULL DEFAULT 0,
+    decode_tokens INTEGER NOT NULL DEFAULT 0,
+    payload_zlib BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_router_windows_family_ts ON router_expert_windows(model_family, ts DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS rsi_runs (
+    rsi_run_id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    ts REAL NOT NULL,
+    trajectories_total INTEGER NOT NULL DEFAULT 0,
+    candidates_mined INTEGER NOT NULL DEFAULT 0,
+    proposals_created INTEGER NOT NULL DEFAULT 0,
+    summary_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rsi_runs_tenant_ts ON rsi_runs(tenant_id, ts DESC);
 """
 
 
@@ -839,6 +890,9 @@ class MirageStore:
         tid = (tenant_id or "cluster").strip() or "cluster"
         is_err = 0 if status in ("ok", "200") else 1
         bucket = (int(ts) // 60) * 60
+        pt = max(0, int(prompt_tokens or 0))
+        ct = max(0, min(pt, int(cached_tokens or 0)))
+        gt = max(0, int(generated_tokens or 0))
         with self.tx() as conn:
             cur = conn.execute(
                 """INSERT INTO requests(
@@ -849,7 +903,7 @@ class MirageStore:
                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     ts, tid, recipe_id, model, endpoint, 1 if stream else 0, status,
-                    int(prompt_tokens), int(cached_tokens), int(generated_tokens),
+                    pt, ct, gt,
                     prefill_tok_s, decode_tok_s, ttft_s, tpot_ms, total_s, spec_tau,
                     client_ip, error_msg[:240] if error_msg else None,
                 ),
@@ -878,7 +932,7 @@ class MirageStore:
                        total_s_sum = total_s_sum + excluded.total_s_sum""",
                 (
                     bucket, tid, recipe_id, model, is_err,
-                    int(prompt_tokens), int(cached_tokens), int(generated_tokens),
+                    pt, ct, gt,
                     float(ttft_s) if ttft_s is not None else 0.0, 1 if ttft_s is not None else 0,
                     float(decode_tok_s) if decode_tok_s is not None else 0.0, 1 if decode_tok_s is not None else 0,
                     float(prefill_tok_s) if prefill_tok_s is not None else 0.0, 1 if prefill_tok_s is not None else 0,
@@ -948,9 +1002,12 @@ class MirageStore:
             st = str(r.get("status") or "")
             if st not in ("ok", "200"):
                 err_count += 1
-            prompt_sum += int(r.get("prompt_tokens") or 0)
-            cached_sum += int(r.get("cached_tokens") or 0)
-            gen_sum += int(r.get("generated_tokens") or 0)
+            pt = max(0, int(r.get("prompt_tokens") or 0))
+            ct = max(0, min(pt, int(r.get("cached_tokens") or 0)))
+            gt = max(0, int(r.get("generated_tokens") or 0))
+            prompt_sum += pt
+            cached_sum += ct
+            gen_sum += gt
             if r.get("total_s") is not None:
                 total_s_vals.append(float(r["total_s"]))
             if r.get("ttft_s") is not None:
@@ -1110,6 +1167,134 @@ class MirageStore:
             "timeseries": timeseries,
             "recent_requests": rows[: max(1, min(recent_limit, 200))],
         }
+
+    def usage_totals_by_model(
+        self,
+        *,
+        since_ts: float = 0.0,
+        tenant_id: str | None = None,
+        recipe_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Fast SQL-side aggregation over `requests` (O(models) RAM, no 50k row cap)."""
+        clauses = ["ts >= ?"]
+        params: list[Any] = [float(since_ts)]
+        if tenant_id:
+            clauses.append("tenant_id = ?")
+            params.append(tenant_id)
+        if recipe_id:
+            clauses.append("recipe_id = ?")
+            params.append(recipe_id)
+        where = " WHERE " + " AND ".join(clauses)
+        rows = self.query_all(
+            f"""SELECT recipe_id,
+                       model,
+                       COUNT(*) AS requests,
+                       SUM(CASE WHEN status NOT IN ('ok', '200') THEN 1 ELSE 0 END) AS error_requests,
+                       SUM(MAX(0, prompt_tokens)) AS prompt_tokens,
+                       SUM(MAX(0, MIN(MAX(0, prompt_tokens), cached_tokens))) AS cached_tokens,
+                       SUM(MAX(0, generated_tokens)) AS generated_tokens,
+                       SUM(CASE WHEN decode_tok_s IS NOT NULL THEN decode_tok_s ELSE 0.0 END) AS decode_sum,
+                       COUNT(decode_tok_s) AS decode_cnt,
+                       SUM(CASE WHEN prefill_tok_s IS NOT NULL THEN prefill_tok_s ELSE 0.0 END) AS prefill_sum,
+                       COUNT(prefill_tok_s) AS prefill_cnt,
+                       SUM(CASE WHEN ttft_s IS NOT NULL THEN ttft_s ELSE 0.0 END) AS ttft_sum,
+                       COUNT(ttft_s) AS ttft_cnt,
+                       SUM(CASE WHEN tpot_ms IS NOT NULL THEN tpot_ms ELSE 0.0 END) AS tpot_sum,
+                       COUNT(tpot_ms) AS tpot_cnt,
+                       SUM(CASE WHEN total_s IS NOT NULL THEN total_s ELSE 0.0 END) AS total_s_sum,
+                       COUNT(total_s) AS total_s_cnt,
+                       MAX(ts) AS last_active_ts
+                FROM requests{where}
+                GROUP BY recipe_id, model""",
+            tuple(params),
+        )
+        by_model: list[dict[str, Any]] = []
+        tot_reqs = tot_errs = tot_pt = tot_ct = tot_gt = 0
+        dec_sum = pre_sum = ttft_sum = tpot_sum = total_s_sum = 0.0
+        dec_cnt = pre_cnt = ttft_cnt = tpot_cnt = total_s_cnt = 0
+        last_ts = 0.0
+        for r in rows:
+            reqs = int(r["requests"] or 0)
+            errs = int(r["error_requests"] or 0)
+            pt = int(r["prompt_tokens"] or 0)
+            ct = min(pt, int(r["cached_tokens"] or 0))
+            gt = int(r["generated_tokens"] or 0)
+            d_s, d_c = float(r["decode_sum"] or 0.0), int(r["decode_cnt"] or 0)
+            p_s, p_c = float(r["prefill_sum"] or 0.0), int(r["prefill_cnt"] or 0)
+            t_s, t_c = float(r["ttft_sum"] or 0.0), int(r["ttft_cnt"] or 0)
+            tp_s, tp_c = float(r["tpot_sum"] or 0.0), int(r["tpot_cnt"] or 0)
+            ts_s, ts_c = float(r["total_s_sum"] or 0.0), int(r["total_s_cnt"] or 0)
+            lt = float(r["last_active_ts"] or 0.0)
+            if lt > last_ts:
+                last_ts = lt
+
+            tot_reqs += reqs
+            tot_errs += errs
+            tot_pt += pt
+            tot_ct += ct
+            tot_gt += gt
+            dec_sum += d_s
+            dec_cnt += d_c
+            pre_sum += p_s
+            pre_cnt += p_c
+            ttft_sum += t_s
+            ttft_cnt += t_c
+            tpot_sum += tp_s
+            tpot_cnt += tp_c
+            total_s_sum += ts_s
+            total_s_cnt += ts_c
+
+            by_model.append({
+                "recipe_id": str(r["recipe_id"] or "unknown"),
+                "model": str(r["model"] or "unknown"),
+                "requests": reqs,
+                "error_requests": errs,
+                "error_rate_pct": round(100.0 * errs / reqs, 2) if reqs > 0 else 0.0,
+                "prompt_tokens": pt,
+                "cached_tokens": ct,
+                "uncached_prompt_tokens": max(0, pt - ct),
+                "cache_hit_pct": round(100.0 * ct / pt, 2) if pt > 0 else 0.0,
+                "generated_tokens": gt,
+                "total_tokens": pt + gt,
+                "avg_decode_tok_s": round(d_s / d_c, 2) if d_c > 0 else None,
+                "avg_prefill_tok_s": round(p_s / p_c, 1) if p_c > 0 else None,
+                "avg_ttft_ms": round((t_s / t_c) * 1000.0, 1) if t_c > 0 else None,
+                "avg_tpot_ms": round(tp_s / tp_c, 2) if tp_c > 0 else None,
+                "avg_total_s": round(ts_s / ts_c, 3) if ts_c > 0 else None,
+                "last_active_ts": lt if lt > 0 else None,
+            })
+
+        by_model.sort(key=lambda x: (x["total_tokens"], x["requests"]), reverse=True)
+        summary = {
+            "requests": tot_reqs,
+            "error_requests": tot_errs,
+            "error_rate_pct": round(100.0 * tot_errs / tot_reqs, 2) if tot_reqs > 0 else 0.0,
+            "prompt_tokens": tot_pt,
+            "cached_tokens": tot_ct,
+            "uncached_prompt_tokens": max(0, tot_pt - tot_ct),
+            "cache_hit_pct": round(100.0 * tot_ct / tot_pt, 2) if tot_pt > 0 else 0.0,
+            "generated_tokens": tot_gt,
+            "total_tokens": tot_pt + tot_gt,
+            "avg_decode_tok_s": round(dec_sum / dec_cnt, 2) if dec_cnt > 0 else None,
+            "avg_prefill_tok_s": round(pre_sum / pre_cnt, 1) if pre_cnt > 0 else None,
+            "avg_ttft_ms": round((ttft_sum / ttft_cnt) * 1000.0, 1) if ttft_cnt > 0 else None,
+            "avg_tpot_ms": round(tpot_sum / tpot_cnt, 2) if tpot_cnt > 0 else None,
+            "avg_total_s": round(total_s_sum / total_s_cnt, 3) if total_s_cnt > 0 else None,
+            "last_active_ts": last_ts if last_ts > 0 else None,
+        }
+        return {"summary": summary, "by_model": by_model}
+
+    def list_unrestored_leases(self, limit: int = 10) -> list[dict[str, Any]]:
+        """Return terminated leases whose T_CEIL thermal cap has not been restored."""
+        return self.query_all(
+            """SELECT * FROM leases
+               WHERE t_ceil_mhz IS NOT NULL
+                 AND t_ceil_restored = 0
+                 AND state NOT IN ('active', 'preempting')
+               ORDER BY created_ts DESC
+               LIMIT ?""",
+            (max(1, min(int(limit), 50)),),
+        )
 
     def add_token_counts(self, ts: float, recipe_id: str, per_model: dict[str, dict[str, float]]) -> None:
         bucket = (int(ts) // 60) * 60

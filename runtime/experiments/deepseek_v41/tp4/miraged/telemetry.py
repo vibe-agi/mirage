@@ -77,18 +77,28 @@ def extract_prometheus_serving(metrics: dict[str, list[tuple[dict[str, str], flo
                 return sum(v for _, v in items)
         return None
 
-    running = first_gauge(("mirage_num_running_reqs", "sglang:num_running_reqs"))
-    queued = first_gauge(("mirage_num_queue_reqs", "sglang:num_queue_reqs"))
-    token_usage = first_gauge(("mirage_token_usage", "sglang:token_usage"))
+    running = first_gauge(("mirage_num_running_reqs", "sglang:num_running_reqs", "dgpp_num_requests_running"))
+    queued = first_gauge(("mirage_num_queue_reqs", "sglang:num_queue_reqs", "dgpp_num_requests_waiting"))
+    token_usage = first_gauge(("mirage_token_usage", "sglang:token_usage", "dgpp_kv_cache_usage_perc"))
     spec_accept = first_gauge(("mirage_spec_accept_length", "sglang:spec_accept_length"))
-    ttft_sum = first_gauge(("mirage_time_to_first_token_seconds_sum", "sglang:time_to_first_token_seconds_sum"))
-    ttft_count = first_gauge(("mirage_time_to_first_token_seconds_count", "sglang:time_to_first_token_seconds_count"))
+    spec_accepted_total = first_gauge(("dgpp_spec_decode_num_accepted_tokens_total",))
+    spec_drafts_total = first_gauge(("dgpp_spec_decode_num_drafts_total",))
+    ttft_sum = first_gauge((
+        "mirage_time_to_first_token_seconds_sum",
+        "sglang:time_to_first_token_seconds_sum",
+        "dgpp_time_to_first_token_seconds_sum",
+    ))
+    ttft_count = first_gauge((
+        "mirage_time_to_first_token_seconds_count",
+        "sglang:time_to_first_token_seconds_count",
+        "dgpp_time_to_first_token_seconds_count",
+    ))
 
     counter_map = {
-        "requests": ("mirage_num_requests_total", "sglang:num_requests_total"),
-        "prompt": ("mirage_prompt_tokens_total", "sglang:prompt_tokens_total"),
-        "cached": ("mirage_cached_tokens_total", "sglang:cached_tokens_total"),
-        "generated": ("mirage_generation_tokens_total", "sglang:generation_tokens_total"),
+        "requests": ("mirage_num_requests_total", "sglang:num_requests_total", "dgpp_requests_total"),
+        "prompt": ("mirage_prompt_tokens_total", "sglang:prompt_tokens_total", "dgpp_prompt_tokens_total"),
+        "cached": ("mirage_cached_tokens_total", "sglang:cached_tokens_total", "dgpp_prompt_tokens_cached_total"),
+        "generated": ("mirage_generation_tokens_total", "sglang:generation_tokens_total", "dgpp_generation_tokens_total"),
     }
     models: dict[str, dict[str, float]] = {}
     for key, metric_names in counter_map.items():
@@ -105,6 +115,8 @@ def extract_prometheus_serving(metrics: dict[str, list[tuple[dict[str, str], flo
         "queued": queued,
         "token_usage": token_usage,
         "spec_accept_length": spec_accept,
+        "spec_accepted_total": spec_accepted_total,
+        "spec_drafts_total": spec_drafts_total,
         "ttft_sum": ttft_sum,
         "ttft_count": ttft_count,
         "models": models,
@@ -371,7 +383,7 @@ class HostProbeStream(threading.Thread):
             "--peers", peers,
             "--wifi", self.cluster.get("wifi") or "wlP9s9",
             "--docker-every", "3",
-            "--container-filter", "mirage-,glm",
+            "--container-filter", "mirage-,glm,ergo-,dsv41-",
         ]
         if host == self.cluster.get("frontend_host"):
             argv += ["--frontend-port", str(self.cluster.get("frontend_port", 18971))]
@@ -582,17 +594,40 @@ class HealthPoller:
         }
         if snap["token_usage"] is not None:
             metrics["service/kv_usage_pct"] = 100.0 * float(snap["token_usage"])
-        if snap["spec_accept_length"] is not None:
-            metrics["service/spec_tau"] = float(snap["spec_accept_length"])
 
         rid = rcp["recipe_id"]
+        served_model = rcp.get("served_model") or rid
+        raw_models = snap["models"]
+        if list(raw_models.keys()) == ["default"]:
+            raw_models = {served_model: raw_models["default"]}
+
         prev = self._prev_prom.get(rid)
-        self._prev_prom[rid] = {"ts": t0, "models": snap["models"]}
+        spec_tau = snap["spec_accept_length"]
+        if spec_tau is None and prev is not None:
+            d_acc = counter_delta(snap.get("spec_accepted_total"), prev.get("spec_accepted_total"))
+            d_drf = counter_delta(snap.get("spec_drafts_total"), prev.get("spec_drafts_total"))
+            if d_acc is not None and d_drf is not None and d_drf > 0:
+                spec_tau = 1.0 + (d_acc / d_drf)
+            elif prev.get("spec_tau") is not None:
+                spec_tau = prev.get("spec_tau")
+        elif spec_tau is None and snap.get("spec_accepted_total") is not None and (snap.get("spec_drafts_total") or 0.0) > 0:
+            spec_tau = 1.0 + (float(snap["spec_accepted_total"]) / float(snap["spec_drafts_total"]))
+
+        if spec_tau is not None:
+            metrics["service/spec_tau"] = float(spec_tau)
+
+        self._prev_prom[rid] = {
+            "ts": t0,
+            "models": raw_models,
+            "spec_accepted_total": snap.get("spec_accepted_total"),
+            "spec_drafts_total": snap.get("spec_drafts_total"),
+            "spec_tau": spec_tau,
+        }
         if prev is not None and t0 > prev["ts"]:
             dt = t0 - prev["ts"]
             per_model: dict[str, dict[str, float]] = {}
             tot_gen = tot_prm = tot_cac = tot_req = 0.0
-            for mname, cur_m in snap["models"].items():
+            for mname, cur_m in raw_models.items():
                 pm = (prev["models"] or {}).get(mname) or {}
                 dm = {k: counter_delta(cur_m.get(k), pm.get(k, 0.0)) or 0.0 for k in ("requests", "prompt", "cached", "generated")}
                 per_model[mname] = dm
@@ -614,9 +649,9 @@ class HealthPoller:
             "active": active,
             "queued": queued,
             "busy": busy,
-            "model": ", ".join(sorted(snap["models"])) or rcp["served_model"],
+            "model": ", ".join(sorted(raw_models)) or served_model,
             "slots": [],
-            "spec_tau": snap["spec_accept_length"],
+            "spec_tau": spec_tau,
             "kv_usage_pct": metrics.get("service/kv_usage_pct"),
             "last_decode_tok_s": metrics.get("service/gen_tok_s"),
             "last_prefill_tok_s": None,
@@ -628,8 +663,13 @@ def evaluate_alerts(
     hosts: list[dict[str, Any]],
     health: dict[str, Any],
     lease: dict[str, Any] | None,
+    *,
+    mem_crit_gib: float = 8.0,
+    unrestored_leases: list[dict[str, Any]] | None = None,
+    now: float | None = None,
 ) -> list[dict[str, Any]]:
     """Compute concise, actionable cluster alerts from live host + service + lease state."""
+    t = time.time() if now is None else float(now)
     alerts: list[dict[str, Any]] = []
     for h in hosts:
         name = h["host"]
@@ -637,16 +677,28 @@ def evaluate_alerts(
             alerts.append({"severity": "crit", "what": f"{name} probe offline", "host": name})
             continue
         gov = h.get("governor") or {}
-        board_c = gov.get("board_c") or (h.get("temps") or {}).get("board_max_c")
+        gov_age = gov.get("age_s")
+        if gov_age is None and isinstance(gov.get("ts"), (int, float)):
+            gov_age = max(0.0, t - float(gov["ts"]))
+        gov_stale = gov_age is not None and float(gov_age) > 120.0
+        if gov_stale:
+            alerts.append({
+                "severity": "warn",
+                "what": f"{name} thermal governor stale ({int(float(gov_age))}s)",
+                "host": name,
+            })
+        live_board_c = (h.get("temps") or {}).get("board_max_c")
+        gov_board_c = None if gov_stale else gov.get("board_c")
+        board_c = gov_board_c if gov_board_c is not None else live_board_c
         if board_c is not None and float(board_c) >= 85.0:
             alerts.append({"severity": "crit", "what": f"{name} board temp {float(board_c):.1f}C >= 85C", "host": name})
         elif board_c is not None and float(board_c) >= 80.0:
             alerts.append({"severity": "warn", "what": f"{name} board temp {float(board_c):.1f}C", "host": name})
-        cap = gov.get("cap_mhz")
+        cap = None if gov_stale else gov.get("cap_mhz")
         if cap is not None and int(cap) < 2000:
             alerts.append({"severity": "warn", "what": f"{name} thermal governor throttling ({cap} MHz)", "host": name})
         avail = (h.get("mem") or {}).get("available_gib")
-        if avail is not None and float(avail) < 8.0:
+        if avail is not None and float(avail) < mem_crit_gib:
             alerts.append({"severity": "crit", "what": f"{name} low MemAvailable {float(avail):.1f} GiB", "host": name})
         intake = h.get("intake") or {}
         if int(intake.get("unread") or 0) > 0:
@@ -658,6 +710,23 @@ def evaluate_alerts(
 
     if health.get("recipe_id") and health.get("status") not in ("ok", "starting", "stopped", "unknown"):
         alerts.append({"severity": "crit", "what": f"serving health {health['status']} ({health['recipe_id']})", "host": "cluster"})
-    if lease and lease.get("t_ceil_mhz") is not None and not lease.get("t_ceil_restored") and lease.get("state") not in ("active", "preempting"):
-        alerts.append({"severity": "crit", "what": f"lease {lease['lease_id']} T_CEIL not restored", "host": "cluster"})
+
+    checked_leases: list[dict[str, Any]] = []
+    if lease:
+        checked_leases.append(lease)
+    if unrestored_leases:
+        checked_leases.extend(unrestored_leases)
+    seen_lids: set[str] = set()
+    for lrec in checked_leases:
+        lid = str(lrec.get("lease_id") or "")
+        if lid and lid in seen_lids:
+            continue
+        if (
+            lrec.get("t_ceil_mhz") is not None
+            and not lrec.get("t_ceil_restored")
+            and lrec.get("state") not in ("active", "preempting")
+        ):
+            if lid:
+                seen_lids.add(lid)
+            alerts.append({"severity": "crit", "what": f"lease {lid} T_CEIL not restored", "host": "cluster"})
     return alerts

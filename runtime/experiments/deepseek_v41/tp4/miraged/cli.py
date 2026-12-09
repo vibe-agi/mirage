@@ -195,15 +195,20 @@ def run_cli(argv: list[str] | None = None) -> int:
         if not args.as_json:
             print(f"{'MODEL ID':20s} {'STATUS':11s} {'FORMAT':14s} {'CTX/SLOTS':11s} {'RANK0 RAM':16s} {'LABEL'}")
             for r in out["recipes"]:
-                if r.get("status") != "active":
+                if r.get("status") not in ("active", "staging"):
                     continue
                 rp = r.get("runtime_profile") or {}
                 r0 = ((r.get("admission") or {}).get("per_rank_gib") or [{}])[0]
-                st = "ACTIVE 4/4" if r["recipe_id"] == out["active_recipe_id"] else "stopped"
+                st = (
+                    "ACTIVE 4/4"
+                    if r["recipe_id"] == out["active_recipe_id"]
+                    else ("staging" if r.get("status") == "staging" else "stopped")
+                )
                 ctx = int(rp.get("max_context") or 0)
                 ctx_s = f"{ctx // 1048576}M" if ctx >= 1048576 else f"{ctx // 1024}K"
                 ram_s = f"{r0.get('used_gib', 0):.1f}/{r0.get('host_ram_gib', 128):.0f} GiB"
-                print(f"{r['recipe_id']:20s} {st:11s} {str(rp.get('format') or '-'):14s} {ctx_s + 'x' + str(rp.get('slots', 1)):11s} {ram_s:16s} {r['label']}")
+                fmt_s = str(rp.get("format") or rp.get("quant") or "-")[:14]
+                print(f"{r['recipe_id']:20s} {st:11s} {fmt_s:14s} {ctx_s + 'x' + str(rp.get('slots', 1)):11s} {ram_s:16s} {r['label']}")
             return 0
     elif args.cmd == "status":
         out = _req(hub, "GET", "/api/overview")
