@@ -646,6 +646,7 @@ def make_handler(daemon: MirageDaemon):
                     "policy": daemon.evolution.get_policy(tenant_id=tid),
                     "telemetry": daemon.evolution.telemetry_summary(family, tenant_id=tid),
                     "memories": daemon.expert_memory.summary(tid),
+                    "runtime_adapters": daemon.dspark_runtime_status() if family == "ergo" else {"supported": False},
                     "tenants": daemon.tenants.list_tenants(),
                     "runs": daemon.evolution.list_runs(tenant_id=None if (query.get("all_tenants") or ["1"])[0] == "1" else tid, limit=30),
                     "watchdogs": daemon.evolution.list_watchdogs(limit=20),
@@ -690,6 +691,25 @@ def make_handler(daemon: MirageDaemon):
                 mid = urllib.parse.unquote(path.split("/")[3])
                 res = daemon.expert_memory.delete_memory(mid, actor=str(body.get("actor") or "operator"))
                 return 200, {**res, "summary": daemon.expert_memory.summary(res["tenant_id"])}
+
+            if method == "GET" and path == "/api/evolution/runtime-adapters":
+                refresh = (query.get("refresh") or ["0"])[0] == "1"
+                return 200, {"runtime_adapters": daemon.dspark_runtime_status(refresh=refresh)}
+
+            if method == "POST" and path == "/api/evolution/runtime-adapters/sync":
+                res = daemon.sync_tenant_adapter_now(
+                    tenant_id=str(body.get("tenant_id") or "").strip(),
+                    model_family=str(body.get("model_family") or "ergo").strip(),
+                )
+                code = 200 if res.get("synced") else 502
+                return code, res
+
+            if method == "POST" and path == "/api/evolution/runtime-adapters/unload":
+                res = daemon.unload_runtime_adapter(
+                    tenant_id=str(body.get("tenant_id") or "").strip(),
+                    actor=str(body.get("actor") or "operator"),
+                )
+                return 200, res
 
             if method == "PUT" and path == "/api/evolution/policy":
                 patch = {k: v for k, v in body.items() if k != "actor"}
@@ -794,7 +814,20 @@ def make_handler(daemon: MirageDaemon):
                     train_tokens=train_tokens,
                     actor=body.get("actor", "operator"),
                 )
+                if daemon.collect and body.get("override_eval") is not None:
+                    raise PermissionError("override_eval is disabled on live production daemons")
                 is_cycle = path == "/api/evolution/cycle" or bool(body.get("full_cycle", False))
+                max_samples = max(1, min(int(body.get("max_samples", 1000)), 2000))
+                job_payload: dict[str, Any] = {
+                    "run_id": run["run_id"],
+                    "tenant_id": tid,
+                    "model_family": family,
+                    "max_samples": max_samples,
+                    "total_steps": max(1, min(int(body.get("total_steps", 20)), 500)),
+                    "override_eval": body.get("override_eval"),
+                }
+                if "require_live_replay" in body:
+                    job_payload["require_live_replay"] = bool(body["require_live_replay"])
                 job = daemon.jobs.submit(
                     kind="evo_cycle" if is_cycle else "evo_train",
                     title=f"Evolution {'cycle' if is_cycle else 'train'} [{tid}] {family} ({run['run_id']})",
@@ -802,14 +835,7 @@ def make_handler(daemon: MirageDaemon):
                     priority=KIND_PRIORITY["IDLE_EVOLUTION"],
                     recipe_id=recipe_id,
                     steps=["extract_signals", "train_resumable", "export_artifact", "paired_replay_gate"] if is_cycle else ["select_mix_and_train"],
-                    payload={
-                        "run_id": run["run_id"],
-                        "tenant_id": tid,
-                        "model_family": family,
-                        "max_samples": int(body.get("max_samples", 1000)),
-                        "total_steps": int(body.get("total_steps", 20)),
-                        "override_eval": body.get("override_eval"),
-                    },
+                    payload=job_payload,
                     actor=body.get("actor", "operator"),
                 )
                 return 202, {"triggered": True, "run": run, "job": job}

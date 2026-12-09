@@ -1155,16 +1155,74 @@
         </td>
       </tr>`).join("");
 
-    const runRows = (evo.runs || []).map((r) => `
+    const rtAdapters = evo.runtime_adapters || {};
+    const rtLoadedMap = (rtAdapters.loaded && typeof rtAdapters.loaded === "object") ? rtAdapters.loaded : {};
+    const rtLoadedEntries = Object.entries(rtLoadedMap);
+    const rtAdapterRows = rtLoadedEntries.map(([tid, info]) => {
+      const inf = info || {};
+      const isGpuActive = rtAdapters.active_gpu_tenant === tid;
+      const isEvalTenant = tid === "__evo_eval__";
+      return `
+      <tr>
+        <td class="mono"><strong>${esc(tid)}</strong> ${isGpuActive ? '<span class="pill ok">GPU 生效中</span>' : ""} ${isEvalTenant ? '<span class="pill warn">M4 评测中</span>' : ""}</td>
+        <td class="mono">${esc(inf.adapter_id || "—")}</td>
+        <td class="mono">${fmtNum((inf.bytes || 0) / 1048576, 2)} MiB</td>
+        <td>w1:${esc(inf.w1_rows || 0)} · w2:${esc(inf.w2_rows || 0)}${inf.has_confidence ? " · conf" : ""}</td>
+        <td class="mono muted">${esc(String(inf.sha256 || "").slice(0, 12))}…</td>
+        <td>${isEvalTenant ? '<span class="muted">自动卸载</span>' : `<button class="btn danger" data-rt-unload="${esc(tid)}">一键回滚基座</button>`}</td>
+      </tr>`;
+    }).join("");
+    const rtErrNote = (!rtAdapters.supported && rtAdapters.error)
+      ? `<div class="muted" style="color:var(--warn);font-size:12px;margin-bottom:8px">引擎状态：${esc(rtAdapters.error)}</div>`
+      : "";
+    const rtAdapterCardHtml = activeFamily === "ergo" ? `
+      <div class="card" style="border-color:rgba(163,113,247,.32)">
+        <div class="card-head">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <h2>M3 运行时 DSpark 适配器（零显存热切换 · &lt;0.2 ms 一键回滚）</h2>
+            <span class="pill ${rtAdapters.supported ? "ok" : ""}">${rtAdapters.supported ? "引擎支持热切换" : "等待 M3 引擎上线"}</span>
+            ${rtAdapters.active_gpu_tenant ? `<span class="pill accent">当前 GPU: ${esc(rtAdapters.active_gpu_tenant)}</span>` : `<span class="pill">当前 GPU: 原始基座</span>`}
+          </div>
+          <div class="chip-row" style="margin:0">
+            <span class="pill">切换次数: ${esc(rtAdapters.swap_count || 0)}</span>
+            <span class="pill">平均耗时: ${fmtNum(rtAdapters.swap_avg_us || 0, 1)} μs</span>
+          </div>
+        </div>
+        ${rtErrNote}
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>租户</th><th>适配器 ID</th><th>体积 (0 GPU 显存)</th><th>覆盖范围</th><th>SHA256</th><th>操作</th></tr></thead>
+            <tbody>${rtAdapterRows || '<tr><td colspan="6" class="muted">当前所有租户均运行在冻结原始 DSpark 基座上。完成 M3 闲时微调并批准发布后，将自动热加载到此处。</td></tr>'}</tbody>
+          </table>
+        </div>
+      </div>` : "";
+
+    const runRows = (evo.runs || []).map((r) => {
+      const pe = r.paired_eval || {};
+      const evMode = pe.eval_mode || "";
+      const modePill = evMode === "real_paired_replay"
+        ? '<span class="pill ok">实机配对回放</span>'
+        : evMode === "offline_rehearsal"
+        ? '<span class="pill">离线演练</span>'
+        : "";
+      const gainInfo = pe.recent_heldout_gain && pe.recent_heldout_gain.gain_pct != null
+        ? ` · gain ${fmtNum(pe.recent_heldout_gain.gain_pct, 2)}% (SE ${fmtNum(pe.recent_heldout_gain.se_pct, 2)}%)`
+        : "";
+      const canPromote = r.state === "awaiting_approval" && evMode !== "offline_rehearsal";
+      const promoteCell = canPromote
+        ? `<button class="btn ok" data-evo-promote="${esc(r.run_id)}">Promote</button>`
+        : (r.state === "awaiting_approval" ? '<span class="muted">仅离线演练不可发布</span>' : esc(r.approved_by || "—"));
+      return `
       <tr>
         <td class="mono">${esc(r.run_id)}</td>
         <td><span class="pill ${r.tenant_id === "shared" ? "" : "accent"}">${esc(r.tenant_id)}</span> <span class="muted">${esc(r.adapter_scope)}</span></td>
         <td>${esc(r.recipe_id)}</td>
-        <td><span class="pill ${pillClass(r.state)}">${esc(r.state)}</span></td>
-        <td>${esc(r.trigger_reason)}</td>
+        <td><span class="pill ${pillClass(r.state)}">${esc(r.state)}</span> ${modePill}</td>
+        <td>${esc(r.trigger_reason)}${esc(gainInfo)}</td>
         <td>${fmtTokens(r.train_tokens)} tok / ${esc(r.heldout_anchors)} anchors</td>
-        <td>${r.state === "awaiting_approval" ? `<button class="btn ok" data-evo-promote="${esc(r.run_id)}">Promote</button>` : esc(r.approved_by || "—")}</td>
-      </tr>`).join("");
+        <td>${promoteCell}</td>
+      </tr>`;
+    }).join("");
 
     const wdRows = (evo.watchdogs || []).map((w) => `
       <tr>
@@ -1274,6 +1332,8 @@
           </table>
         </div>
       </div>
+
+      ${rtAdapterCardHtml}
 
       <div class="card">
         <div class="card-head">
@@ -1814,6 +1874,21 @@
         } catch (e) { toast(e.message); }
       };
     });
+    document.querySelectorAll("[data-rt-unload]").forEach((btn) => {
+      btn.onclick = async () => {
+        const tid = btn.dataset.rtUnload;
+        if (!confirm(`确认将租户 ${tid} 的 DSpark 适配器瞬间回滚至冻结原始基座？`)) return;
+        btn.disabled = true;
+        try {
+          await apiWrite("POST", "/api/evolution/runtime-adapters/unload", { tenant_id: tid, actor: "studio" });
+          toast(`已将租户 ${tid} 的 DSpark 适配器瞬间回滚至原始基座`);
+          await refreshAll({ forceRender: true });
+        } catch (e) {
+          toast(e.message);
+          btn.disabled = false;
+        }
+      };
+    });
     document.querySelectorAll("[data-tenant-select]").forEach((btn) => {
       btn.onclick = async () => {
         state.evoTenant = btn.dataset.tenantSelect;
@@ -2091,7 +2166,7 @@
       "recipe.updated", "cluster.active_changed", "kv_cache.updated",
       "alias.updated", "alias.deleted", "pricing.updated",
       "tenant.updated", "tenant.adapter_changed",
-      "evolution.promoted", "evolution.rolled_back", "evolution.memory_updated",
+      "evolution.promoted", "evolution.rolled_back", "evolution.memory_updated", "evolution.adapter_synced",
     ].forEach((t) => es.addEventListener(t, onChange));
   }
 

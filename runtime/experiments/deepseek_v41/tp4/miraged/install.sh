@@ -32,7 +32,7 @@ copy_files() {
   tar -C "$HERE" -cf - \
     __init__.py __main__.py config.py store.py probe.py telemetry.py leases.py \
     models.py exl3.py tenants.py pricing.py anthropic_compat.py gateway.py runtime.py jobs.py gates.py \
-    evolution.py evo_pipeline.py expert_memory.py daemon.py http_api.py cli.py autorestore.py \
+    evolution.py evo_pipeline.py expert_memory.py ergo_dspark_trainer.py daemon.py http_api.py cli.py autorestore.py \
     ui/index.html ui/app.css ui/app.js \
     ui/vendor/uPlot.iife.min.js ui/vendor/uPlot.min.css ui/vendor/uPlot.LICENSE \
     | ssh -o BatchMode=yes "$USER_@$HUB" "tar -C $DEST/miraged -xf -"

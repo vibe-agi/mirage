@@ -90,6 +90,7 @@ class EvolutionEngine:
         clock: Callable[[], float] = time.time,
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
         on_recipe_rollback: Callable[[dict[str, Any]], None] | None = None,
+        on_tenant_adapter_sync: Callable[[str, str, str | None], dict[str, Any] | None] | None = None,
     ) -> None:
         self.store = store
         self.models = models
@@ -98,6 +99,7 @@ class EvolutionEngine:
         self._clock = clock
         self._on_event = on_event
         self._on_recipe_rollback = on_recipe_rollback
+        self._on_tenant_adapter_sync = on_tenant_adapter_sync
 
     def _emit(self, kind: str, payload: dict[str, Any]) -> None:
         if self._on_event is not None:
@@ -518,6 +520,7 @@ class EvolutionEngine:
         heldout_anchors: int,
         general_slice_deltas_pct: dict[str, float],
         evidence_path: str | None = None,
+        eval_mode: str = "direct",
         actor: str = "evolution",
     ) -> dict[str, Any]:
         run = self.get_run(run_id)
@@ -545,6 +548,7 @@ class EvolutionEngine:
         correctness_ok = bool(target_bit_identical) and bool(rank_identical)
 
         sub_gates = {
+            "eval_mode": str(eval_mode or "direct"),
             "target_bit_identity": {"status": "PASS" if target_bit_identical else "FAIL"},
             "rank_identity": {"status": "PASS" if rank_identical else "FAIL"},
             "rule_h_reserve": {"status": "PASS" if reserve_ok else "FAIL", "bytes": drafter_reserve_bytes, "pinned_bytes": pinned_reserve_bytes},
@@ -576,6 +580,7 @@ class EvolutionEngine:
             verdict=verdict,
             sub_gates=sub_gates,
             metrics={
+                "eval_mode": str(eval_mode or "direct"),
                 "tenant_id": run["tenant_id"],
                 "adapter_scope": run["adapter_scope"],
                 "heldout_net_gain_pct": round(heldout_net_gain_pct, 3),
@@ -647,8 +652,17 @@ class EvolutionEngine:
             if t is None:
                 raise EvolutionError(f"tenant not found: {run['tenant_id']}", status_code=404)
             rollback_pointer = t["active_adapters"].get(run["model_family"]) or ""
-            # Zero-restart atomic LoRA pointer swap isolated to this tenant only!
+            # Zero-restart atomic LoRA / M3DA pointer swap isolated to this tenant only!
             self.tenants.set_active_adapter(run["tenant_id"], run["model_family"], run["candidate_drafter_id"], actor=approver)
+            if self._on_tenant_adapter_sync is not None:
+                sync_res = self._on_tenant_adapter_sync(run["tenant_id"], run["model_family"], run["candidate_drafter_id"])
+                if isinstance(sync_res, dict) and sync_res.get("required") and not sync_res.get("synced"):
+                    # Fail-closed: revert DB pointer so DB and GPU runtime NEVER diverge!
+                    self.tenants.set_active_adapter(run["tenant_id"], run["model_family"], rollback_pointer or None, actor=approver)
+                    raise EvolutionError(
+                        f"runtime adapter hot-swap failed: {sync_res.get('error') or sync_res.get('reason') or 'unknown'}",
+                        status_code=502,
+                    )
         else:
             self.models.update_recipe_component(run["recipe_id"], drafter_artifact_id=run["candidate_drafter_id"], actor=approver)
 
@@ -802,10 +816,16 @@ class EvolutionEngine:
             raise EvolutionError(f"watchdog not found: {watchdog_id}", status_code=404)
         now = self._clock() if now_ts is None else now_ts
 
+        runtime_sync: dict[str, Any] | None = None
         if wd["adapter_scope"] == "tenant_adapter" and self.tenants is not None:
-            # Instant <1ms per-tenant LoRA rollback; zero effect on other tenants!
+            # Instant <1ms per-tenant LoRA / M3DA rollback; zero effect on other tenants!
             prev = wd["rollback_drafter_id"] or None
             self.tenants.set_active_adapter(wd["tenant_id"], wd["model_family"], prev, actor=actor)
+            if self._on_tenant_adapter_sync is not None:
+                try:
+                    runtime_sync = self._on_tenant_adapter_sync(wd["tenant_id"], wd["model_family"], prev)
+                except Exception as exc:
+                    runtime_sync = {"synced": False, "error": str(exc)[:200]}
         else:
             self.models.update_recipe_component(wd["recipe_id"], drafter_artifact_id=wd["rollback_drafter_id"], actor=actor)
 
@@ -831,7 +851,14 @@ class EvolutionEngine:
             resource_kind="watchdog",
             resource_id=watchdog_id,
             outcome="rolled_back",
-            detail={"tenant_id": wd["tenant_id"], "adapter_scope": wd["adapter_scope"], "reverted_to": wd["rollback_drafter_id"] or "base", "locked_out": wd["active_drafter_id"], "reason": reason},
+            detail={
+                "tenant_id": wd["tenant_id"],
+                "adapter_scope": wd["adapter_scope"],
+                "reverted_to": wd["rollback_drafter_id"] or "base",
+                "locked_out": wd["active_drafter_id"],
+                "reason": reason,
+                "runtime_sync": runtime_sync,
+            },
             ts=now,
         )
         rolled = self.get_watchdog(watchdog_id)

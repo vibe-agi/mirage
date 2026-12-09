@@ -11,8 +11,11 @@ import time
 from typing import Any, Callable
 
 from .evo_pipeline import (
+    DsparkRuntimeClient,
+    ErgoDSparkAdapter,
     IdleEvolutionScheduler,
     PairedReplayEvaluator,
+    ReplayPreempted,
     TraceVault,
     derive_session_id,
     extract_latest_user_text,
@@ -100,11 +103,23 @@ class MirageDaemon:
             clock=clock,
             on_event=self.events.publish,
             on_recipe_rollback=self._on_watchdog_recipe_rollback,
+            on_tenant_adapter_sync=self._on_tenant_adapter_sync,
         )
         self.jobs = JobEngine(self.store, self.leases, log_dir=log_dir, events=self.events, clock=clock)
         self.traces = TraceVault(os.path.join(self.data_dir, "traces"), self.evolution)
         self.expert_memory = ExpertMemoryStore(self.store, clock=clock, on_event=self.events.publish)
-        self.evaluator = PairedReplayEvaluator(os.path.join(self.data_dir, "evidence"), self.evolution)
+        self.dspark_runtime = DsparkRuntimeClient(
+            str(cluster.get("frontend") or "127.0.0.1:18971"),
+            api_key_fn=self._upstream_api_key,
+        )
+        self.evaluator = PairedReplayEvaluator(
+            os.path.join(self.data_dir, "evidence"),
+            self.evolution,
+            runtime_client=self.dspark_runtime if self.collect else None,
+            traces=self.traces,
+            active_model_fn=self._active_served_model,
+            on_inflight=self._track_replay_inflight,
+        )
         self.evo_scheduler = IdleEvolutionScheduler(
             evolution=self.evolution,
             tenants=self.tenants,
@@ -130,6 +145,11 @@ class MirageDaemon:
         self._gateway: Any | None = None
         self._kv_cache_status: dict[str, Any] | None = None
         self._kv_cache_ts: float = 0.0
+        self._dspark_runtime_custom: bool = False
+        self._dspark_status_cache: dict[str, Any] | None = None
+        self._dspark_status_ts: float = 0.0
+        self._dspark_status_gen: int = 0
+        self._replay_in_flight: int = 0
         self._threads: list[threading.Thread] = []
         self._register_handlers()
 
@@ -168,6 +188,11 @@ class MirageDaemon:
         self.jobs.stop()
         for t in self._threads:
             t.join(timeout=2.0)
+        if self._dspark_runtime_enabled():
+            try:
+                self.dspark_runtime.unload_adapter(tenant_id=DsparkRuntimeClient.EVAL_TENANT_ID)
+            except Exception:
+                pass
         try:
             self.traces.flush_heldout_ngrams()
         except Exception:
@@ -194,6 +219,10 @@ class MirageDaemon:
             if ticks % 6 == 0:
                 try:
                     self.refresh_kv_cache_status()
+                except Exception:
+                    pass
+                try:
+                    self.reconcile_dspark_adapters()
                 except Exception:
                     pass
             ticks += 1
@@ -229,8 +258,15 @@ class MirageDaemon:
         if max_board_c_override is not None:
             max_board = float(max_board_c_override)
         head = self.derivers.get(self.cluster["frontend_host"])
-        intake_conns = int(((head.intake if head else None) or {}).get("connections") or 0)
-        in_flight = int(self.health.latest.get("active") or 0) + int(self.health.latest.get("queued") or 0)
+        with self._lock:
+            own_replay = self._replay_in_flight
+        gw_in_flight = len(self._gateway.list_in_flight()) if self._gateway is not None else 0
+        raw_intake = int(((head.intake if head else None) or {}).get("connections") or 0)
+        raw_in_flight = int(self.health.latest.get("active") or 0) + int(self.health.latest.get("queued") or 0)
+        # Subtract our own M4 paired-replay connections so M4 never self-preempts,
+        # while ANY external gateway request immediately preempts idle evolution!
+        intake_conns = max(gw_in_flight, max(0, raw_intake - own_replay))
+        in_flight = max(gw_in_flight, max(0, raw_in_flight - own_replay))
         idle_m = self.health.idle_minutes(now) if idle_minutes_override is None else float(idle_minutes_override)
         return self.evo_scheduler.tick(
             active_recipe=self.detect_active_recipe(),
@@ -241,6 +277,222 @@ class MirageDaemon:
             live_spec_tau=self.health.latest.get("spec_tau"),
             live_decode_tok_s=self.health.latest.get("last_decode_tok_s"),
         )
+
+    def _upstream_api_key(self) -> str:
+        if self._gateway is not None and hasattr(self._gateway, "upstream_key"):
+            k = str(self._gateway.upstream_key() or "")
+            if k:
+                return k
+        key_path = os.path.join(self.data_dir, "upstream.key")
+        try:
+            if os.path.isfile(key_path):
+                with open(key_path, encoding="utf-8") as fh:
+                    return fh.read().strip()
+        except OSError:
+            pass
+        return ""
+
+    def _active_served_model(self) -> str:
+        rcp = self.detect_active_recipe()
+        if isinstance(rcp, dict):
+            return str(rcp.get("served_model") or rcp.get("recipe_id") or "")
+        return ""
+
+    def _track_replay_inflight(self, delta: int) -> None:
+        with self._lock:
+            self._replay_in_flight = max(0, self._replay_in_flight + int(delta))
+
+    def _invalidate_dspark_status_cache(self) -> None:
+        with self._lock:
+            self._dspark_status_cache = None
+            self._dspark_status_ts = 0.0
+            self._dspark_status_gen += 1
+
+    def set_dspark_runtime(self, client: DsparkRuntimeClient) -> None:
+        """Attach an explicit DsparkRuntimeClient (used in tests or custom frontend topologies)."""
+        self.dspark_runtime = client
+        self.evaluator.runtime_client = client
+        self._dspark_runtime_custom = True
+        self._invalidate_dspark_status_cache()
+
+    def _dspark_runtime_enabled(self) -> bool:
+        return bool(self.collect or self._dspark_runtime_custom)
+
+    def _on_tenant_adapter_sync(self, tenant_id: str, model_family: str, artifact_id: str | None) -> dict[str, Any]:
+        """Push `<0.2 ms` M3DA runtime load/unload to live `dgpp-serve` on promotion or rollback."""
+        if model_family != "ergo" or not self._dspark_runtime_enabled():
+            return {"required": False, "synced": False, "reason": f"runtime hot-swap disabled or unsupported for family {model_family}"}
+        self._invalidate_dspark_status_cache()
+        if not artifact_id:
+            try:
+                res = self.dspark_runtime.unload_adapter(tenant_id=tenant_id)
+                self.store.audit(
+                    actor="evolution",
+                    action="runtime_adapter_unload",
+                    resource_kind="dspark_adapter",
+                    resource_id=tenant_id,
+                    outcome="ok",
+                    detail={"model_family": model_family},
+                    ts=self._clock(),
+                )
+                self.events.publish("evolution.adapter_synced", {"tenant_id": tenant_id, "action": "unload"})
+                return {"required": True, "synced": True, "action": "unload", "runtime": res}
+            except Exception as exc:
+                err = str(exc)[:200]
+                self.store.audit(
+                    actor="evolution",
+                    action="runtime_adapter_unload",
+                    resource_kind="dspark_adapter",
+                    resource_id=tenant_id,
+                    outcome="failed",
+                    detail={"model_family": model_family, "error": err},
+                    ts=self._clock(),
+                )
+                self.events.publish("evolution.adapter_sync_failed", {"tenant_id": tenant_id, "action": "unload", "error": err})
+                return {"required": True, "synced": False, "action": "unload", "error": err}
+
+        art = self.models.get_artifact(artifact_id)
+        if art is None:
+            return {"required": True, "synced": False, "error": f"artifact not found: {artifact_id}"}
+        src = str(art.get("source_uri") or "")
+        m3da_path = src.removeprefix("local://") if src.startswith("local://") else ""
+        if not m3da_path or not m3da_path.endswith(".m3da") or not os.path.isfile(m3da_path):
+            return {"required": False, "synced": False, "reason": "artifact is not a local .m3da bundle"}
+        try:
+            res = self.dspark_runtime.load_adapter(
+                tenant_id=tenant_id,
+                adapter_id=artifact_id,
+                m3da_path=m3da_path,
+                sha256=str(art.get("sha256") or ""),
+            )
+            self.store.audit(
+                actor="evolution",
+                action="runtime_adapter_load",
+                resource_kind="dspark_adapter",
+                resource_id=tenant_id,
+                outcome="ok",
+                detail={"artifact_id": artifact_id, "sha256": str(art.get("sha256") or "")[:16]},
+                ts=self._clock(),
+            )
+            self.events.publish("evolution.adapter_synced", {"tenant_id": tenant_id, "action": "load", "artifact_id": artifact_id})
+            return {"required": True, "synced": True, "action": "load", "artifact_id": artifact_id, "runtime": res}
+        except Exception as exc:
+            err = str(exc)[:200]
+            self.store.audit(
+                actor="evolution",
+                action="runtime_adapter_load",
+                resource_kind="dspark_adapter",
+                resource_id=tenant_id,
+                outcome="failed",
+                detail={"artifact_id": artifact_id, "error": err},
+                ts=self._clock(),
+            )
+            self.events.publish("evolution.adapter_sync_failed", {"tenant_id": tenant_id, "action": "load", "artifact_id": artifact_id, "error": err})
+            return {"required": True, "synced": False, "action": "load", "artifact_id": artifact_id, "error": err}
+
+    def reconcile_dspark_adapters(self) -> dict[str, Any]:
+        """Re-sync promoted tenant `.m3da` adapters after `dgpp-serve` restarts & scrub stale `__evo_eval__`."""
+        if not self._dspark_runtime_enabled() or not self.control_enabled:
+            return {"checked": False}
+        rcp = self.detect_active_recipe()
+        if not isinstance(rcp, dict) or rcp.get("model_family") != "ergo":
+            return {"checked": False}
+        st = self.dspark_runtime_status(refresh=True)
+        if not st.get("reachable") or not st.get("supported"):
+            return {"checked": False, "reachable": bool(st.get("reachable"))}
+        loaded = st.get("loaded") if isinstance(st.get("loaded"), dict) else {}
+        reloaded: list[str] = []
+        cleaned_eval = False
+        # Scrub stale __evo_eval__ only if no replay is currently in flight
+        with self._lock:
+            replay_busy = self._replay_in_flight > 0
+        if not replay_busy and DsparkRuntimeClient.EVAL_TENANT_ID in loaded:
+            try:
+                self.dspark_runtime.unload_adapter(tenant_id=DsparkRuntimeClient.EVAL_TENANT_ID)
+                cleaned_eval = True
+            except Exception:
+                pass
+        for t in self.tenants.list_tenants(active_only=True):
+            tid = str(t["tenant_id"])
+            desired_aid = (t.get("active_adapters") or {}).get("ergo")
+            if not desired_aid:
+                continue
+            cur_info = loaded.get(tid) if isinstance(loaded.get(tid), dict) else None
+            if cur_info and cur_info.get("adapter_id") == desired_aid:
+                continue
+            res = self._on_tenant_adapter_sync(tid, "ergo", desired_aid)
+            if res.get("synced"):
+                reloaded.append(tid)
+        return {"checked": True, "reloaded": reloaded, "cleaned_eval": cleaned_eval}
+
+    def dspark_runtime_status(self, *, refresh: bool = False) -> dict[str, Any]:
+        """Thread-safe cached query of live `dgpp-serve` M3 zero-VRAM adapter state."""
+        if not self._dspark_runtime_enabled():
+            return {"reachable": False, "supported": False, "offline_mode": True, "loaded": {}}
+        now = self._clock()
+        with self._lock:
+            if not refresh and self._dspark_status_cache is not None and (now - self._dspark_status_ts) < 5.0:
+                return self._dspark_status_cache
+            gen = self._dspark_status_gen
+        st = self.dspark_runtime.get_status()
+        with self._lock:
+            if self._dspark_status_gen == gen:
+                self._dspark_status_cache = st
+                self._dspark_status_ts = now
+        return st
+
+    def unload_runtime_adapter(self, tenant_id: str, *, actor: str = "operator") -> dict[str, Any]:
+        """Instant `<0.2 ms` operator rollback to base DSpark weights for a tenant (GPU first, then DB)."""
+        if not self.control_enabled:
+            raise PermissionError("control mutations are disabled on this daemon")
+        tid = str(tenant_id or "").strip()
+        if not tid:
+            raise ValueError("tenant_id is required")
+        if tid == DsparkRuntimeClient.EVAL_TENANT_ID:
+            raise PermissionError("cannot manually unload reserved __evo_eval__ replay tenant")
+        if tid != "shared" and self.tenants.get(tid) is None:
+            raise KeyError(f"tenant not found: {tid}")
+        # Unload GPU runtime FIRST so a failed RPC never leaves DB/GPU split-brain!
+        self._invalidate_dspark_status_cache()
+        res = self.dspark_runtime.unload_adapter(tenant_id=tid) if self._dspark_runtime_enabled() else {"offline": True}
+        if tid != "shared":
+            self.tenants.set_active_adapter(tid, "ergo", None, actor=actor)
+        # Close any soaking watchdog for this tenant on ergo so it doesn't keep watching an unloaded adapter
+        for wd in self.evolution.list_watchdogs(limit=20):
+            if wd["state"] == "soaking" and wd["tenant_id"] == tid and wd["model_family"] == "ergo":
+                try:
+                    self.evolution.rollback_watchdog(wd["watchdog_id"], reason="manual runtime adapter unload", actor=actor)
+                except Exception:
+                    pass
+        self.store.audit(
+            actor=actor,
+            action="runtime_adapter_unload",
+            resource_kind="dspark_adapter",
+            resource_id=tid,
+            outcome="ok",
+            detail={},
+            ts=self._clock(),
+        )
+        self.events.publish("evolution.adapter_synced", {"tenant_id": tid, "action": "unload"})
+        return {"tenant_id": tid, "runtime": res}
+
+    def sync_tenant_adapter_now(self, tenant_id: str, model_family: str = "ergo") -> dict[str, Any]:
+        if not self.control_enabled:
+            raise PermissionError("control mutations are disabled on this daemon")
+        tid = str(tenant_id or "").strip()
+        if not tid:
+            raise ValueError("tenant_id is required")
+        if tid == DsparkRuntimeClient.EVAL_TENANT_ID:
+            raise PermissionError("cannot manually sync reserved __evo_eval__ replay tenant")
+        if model_family != "ergo":
+            raise ValueError(f"runtime hot-swap only supported for model_family='ergo' (got {model_family!r})")
+        aid: str | None = None
+        if tid != "shared":
+            t = self.tenants.get(tid)
+            if t is None:
+                raise KeyError(f"tenant not found: {tid}")
+            aid = (t.get("active_adapters") or {}).get(model_family)
+        return self._on_tenant_adapter_sync(tid, model_family, aid)
 
     def _on_watchdog_recipe_rollback(self, watchdog: dict[str, Any]) -> None:
         """When a shared recipe-level drafter watchdog rolls back, automatically reactivate the recipe."""
@@ -417,6 +669,10 @@ class MirageDaemon:
             self.refresh_kv_cache_status()
         except Exception:
             pass
+        try:
+            self.reconcile_dspark_adapters()
+        except Exception:
+            pass
         self.events.publish("cluster.active_changed", {"recipe_id": recipe_id})
         ctx.set_progress(100.0, "active")
         return {**res, "admission": adm.to_dict()}
@@ -576,6 +832,12 @@ class MirageDaemon:
             except Exception as exc:
                 ctx.log(f"post-restart stale KV cleanup skipped: {exc}")
 
+        try:
+            rec = self.reconcile_dspark_adapters()
+            if rec.get("reloaded"):
+                ctx.log(f"re-synced promoted M3DA adapters after restart: {rec['reloaded']}")
+        except Exception:
+            pass
         ctx.log(
             f"maintenance restart complete: adopted={kv_after.get('adopted', 0)}, "
             f"entries={kv_after.get('entries', 0)} (pre={pre_entries}), freed_stale={cleanup_res.get('freed_gib', 0.0)} GiB"
@@ -817,8 +1079,9 @@ class MirageDaemon:
         # Stage 0: Extract Draft-OPD signals strictly from tenant's train_pool
         ctx.update_step(0, "running", {"tenant_id": tenant_id, "adapter": adapter.name})
         self.evolution.update_run_state(run_id, state="extracting", job_id=job["job_id"])
-        mix = self.evolution.select_training_mix(family, tenant_id=tenant_id, max_samples=int(p.get("max_samples", 1000)))
-        traces = self.traces.read_split(tenant_id, family, "train_pool", limit=int(p.get("max_samples", 1000)))
+        max_samples = max(1, min(int(p.get("max_samples", 1000)), 2000))
+        mix = self.evolution.select_training_mix(family, tenant_id=tenant_id, max_samples=max_samples)
+        traces = self.traces.read_split(tenant_id, family, "train_pool", limit=max_samples)
         heldout_ngrams = self.traces.load_heldout_ngrams(tenant_id, family)
         signals = adapter.extract_signals(
             work_dir=work_dir,
@@ -838,16 +1101,22 @@ class MirageDaemon:
         self.evolution.update_run_state(run_id, state="training", train_tokens=mix["total_tokens"])
         if p.get("live_cmd") is not None:
             raise PermissionError("arbitrary live_cmd in evo_cycle payload is disabled")
-        train_res = adapter.train_resumable(
-            work_dir=work_dir,
-            run=run,
-            signals=signals,
-            total_steps=total_steps,
-            resume_step=resume_step,
-            ctx=ctx,
-            live_cmd=None,
-            step_sleep_s=float(p.get("step_sleep_s", 0.0)),
-        )
+        train_kwargs: dict[str, Any] = {
+            "work_dir": work_dir,
+            "run": run,
+            "signals": signals,
+            "total_steps": total_steps,
+            "resume_step": resume_step,
+            "ctx": ctx,
+            "live_cmd": None,
+            "step_sleep_s": float(p.get("step_sleep_s", 0.0)),
+        }
+        if isinstance(adapter, ErgoDSparkAdapter):
+            train_kwargs["traces"] = traces
+            train_kwargs["runtime_client"] = self.dspark_runtime if self._dspark_runtime_enabled() else None
+            if isinstance(p.get("trainer_cfg"), dict):
+                train_kwargs["trainer_cfg"] = p["trainer_cfg"]
+        train_res = adapter.train_resumable(**train_kwargs)
         if not train_res["completed"]:
             self.evolution.update_run_state(
                 run_id,
@@ -878,21 +1147,37 @@ class MirageDaemon:
         heldout = self.evolution.list_heldout_anchors(family, tenant_id=tenant_id, limit=128)
         base_art = self.models.get_artifact(run["baseline_drafter_id"])
         baseline_sha = base_art["sha256"] if base_art else run["baseline_drafter_id"]
-        gated_run = self.evaluator.evaluate(
-            run=run,
-            candidate_artifact=cand,
-            baseline_sha=baseline_sha,
-            adapter=adapter,
-            heldout_anchors=heldout,
-            override_eval=p.get("override_eval"),
-            actor=job["created_by"],
-        )
+        default_require_live = bool(self._dspark_runtime_enabled() and isinstance(adapter, ErgoDSparkAdapter))
+        require_live = bool(p.get("require_live_replay", default_require_live))
+        try:
+            gated_run = self.evaluator.evaluate(
+                run=run,
+                candidate_artifact=cand,
+                baseline_sha=baseline_sha,
+                adapter=adapter,
+                heldout_anchors=heldout,
+                override_eval=p.get("override_eval"),
+                require_live_replay=require_live,
+                should_stop_fn=lambda: ctx.should_stop,
+                heartbeat_fn=ctx.heartbeat_lease,
+                actor=job["created_by"],
+            )
+        except ReplayPreempted as exc:
+            self.evolution.update_run_state(
+                run_id,
+                state="preempted" if ctx.preempted else "failed",
+                resume_state={"resume_step": total_steps, "candidate_id": cand["artifact_id"], "reason": str(exc)},
+            )
+            ctx.update_step(3, "cancelled", {"preempted": bool(ctx.preempted)})
+            return {"run_id": run_id, "preempted": bool(ctx.preempted), "candidate": cand}
         ctx.update_step(3, "succeeded" if gated_run["state"] == "awaiting_approval" else "failed", {"state": gated_run["state"]})
 
-        # Optional auto-canary promotion if policy explicitly allows auto_policy (require_manual_approval == False)
+        # Optional auto-canary promotion if policy explicitly allows auto_policy (never auto-promote offline rehearsal on live!)
         promoted_res = None
         policy = self.evolution.get_policy(tenant_id=tenant_id)
-        if gated_run["state"] == "awaiting_approval" and not policy["require_manual_approval"]:
+        eval_mode = (gated_run.get("paired_eval") or {}).get("eval_mode")
+        allow_auto_mode = not (self.collect and isinstance(adapter, ErgoDSparkAdapter) and eval_mode == "offline_rehearsal")
+        if gated_run["state"] == "awaiting_approval" and not policy["require_manual_approval"] and allow_auto_mode and not ctx.should_stop:
             summary = self.evolution.telemetry_summary(family, tenant_id=tenant_id)
             promoted_res = self.evolution.promote_run(
                 run_id,
@@ -953,14 +1238,19 @@ class MirageDaemon:
                 if vs_i > 0:
                     verify_steps = vs_i
                     raw_acc = mirage_spec.get("accepted_tokens")
-                    accepted_tokens = max(0, int(raw_acc) if raw_acc is not None else int(generated_tokens))
+                    raw_tau = mirage_spec.get("avg_tau")
+                    if raw_tau is not None and math.isfinite(float(raw_tau)) and float(raw_tau) >= 1.0:
+                        # Standardize evo_samples.accepted_tokens / verify_steps == avg_tau (tokens per verify)
+                        accepted_tokens = max(verify_steps, int(round(float(raw_tau) * verify_steps)))
+                    else:
+                        accepted_tokens = max(0, int(raw_acc) if raw_acc is not None else int(generated_tokens))
                     raw_drf = mirage_spec.get("drafted_tokens")
-                    drafted_tokens = max(accepted_tokens, int(raw_drf) if raw_drf is not None else accepted_tokens)
+                    drafted_tokens = max(0, int(raw_drf)) if raw_drf is not None else max(0, accepted_tokens - verify_steps)
                     raw_rej = mirage_spec.get("rejected_positions")
                     rejected_positions = (
                         max(0, int(raw_rej))
                         if raw_rej is not None
-                        else max(0, drafted_tokens - accepted_tokens)
+                        else max(0, drafted_tokens - (int(raw_acc) if raw_acc is not None else max(0, accepted_tokens - verify_steps)))
                     )
                     raw_lk = mirage_spec.get("lookup_hits")
                     lookup_hits = max(0, int(raw_lk)) if raw_lk is not None else 0
