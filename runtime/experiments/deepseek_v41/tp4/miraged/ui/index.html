@@ -1,39 +1,43 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Mirage Studio · Control Plane</title>
+  <title>Mirage Studio · 控制台</title>
   <link rel="stylesheet" href="/vendor/uPlot.min.css">
   <link rel="stylesheet" href="/app.css">
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
-      <span class="dot" id="sse-dot" title="SSE status"></span>
+      <span class="dot" id="sse-dot" title="实时推送连接状态"></span>
       <span class="brand-name">Mirage Studio</span>
-      <span class="cluster-tag" id="cluster-name">loading…</span>
+      <span class="cluster-tag" id="cluster-name">加载中…</span>
     </div>
-    <nav class="tabs" id="nav-tabs">
-      <button class="tab active" data-view="overview">Overview</button>
-      <button class="tab" data-view="models">Models</button>
-      <button class="tab" data-view="usage">Usage</button>
-      <button class="tab" data-view="jobs">Jobs &amp; Gates</button>
-      <button class="tab" data-view="evolution">Evolution Lab</button>
-      <button class="tab" data-view="ops">Cluster Ops</button>
+    <nav class="tabs" id="nav-tabs" aria-label="主导航">
+      <button class="tab active" type="button" data-view="overview">总览</button>
+      <button class="tab" type="button" data-view="models">模型</button>
+      <button class="tab" type="button" data-view="usage">用量与密钥</button>
+      <button class="tab" type="button" data-view="jobs">任务</button>
+      <button class="tab" type="button" data-view="evolution">自进化</button>
+      <button class="tab" type="button" data-view="ops">运维</button>
     </nav>
     <div class="header-pills">
-      <span class="pill" id="pill-active">active: —</span>
-      <span class="pill" id="pill-lease">lease: idle</span>
-      <span class="pill" id="pill-wd">watchdog: none</span>
+      <span class="pill" id="pill-active">未启动</span>
+      <span class="pill hidden" id="pill-lease"></span>
+      <span class="pill hidden" id="pill-wd"></span>
     </div>
   </header>
 
-  <div id="alert-banner" class="alert-banner hidden"></div>
-  <div id="toast" class="toast hidden"></div>
+  <div id="alert-banner" class="alert-banner hidden" role="alert"></div>
+  <div id="toast" class="toast hidden" role="status" aria-live="polite" title="点击关闭"></div>
 
   <main class="container">
-    <section id="view-overview" class="view active"></section>
+    <section id="view-overview" class="view active">
+      <div class="card loading-card">
+        <span class="muted">正在加载集群状态…</span>
+      </div>
+    </section>
     <section id="view-models" class="view"></section>
     <section id="view-usage" class="view"></section>
     <section id="view-jobs" class="view"></section>
