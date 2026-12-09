@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 67ed7cb..c16ae56 100644
+index 67ed7cb..1e150dc 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -973,7 +973,7 @@ if(DGPP_ENABLE_IBV)
@@ -11,11 +11,40 @@ index 67ed7cb..c16ae56 100644
    target_include_directories(dgpp_bus SYSTEM PUBLIC ${IBVERBS_INCLUDE_DIR})
    dgpp_set_common(dgpp_bus)
  
+@@ -1167,6 +1167,7 @@ add_executable(unit_tests
+   tests/unit/nvfp4_quant_test.cpp
+   tests/unit/verify_schedule_test.cpp
+   tests/unit/lookup_draft_test.cpp
++  tests/unit/suffix_memory_test.cpp
+   src/core/trace.cpp)
+ target_include_directories(unit_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+ target_link_libraries(unit_tests PRIVATE CUDA::cudart dgpp_loaders dgpp_adapters
 diff --git a/apps/dgpp_serve.cpp b/apps/dgpp_serve.cpp
-index 91c43a9..2fd1561 100644
+index 91c43a9..0d4b2d1 100644
 --- a/apps/dgpp_serve.cpp
 +++ b/apps/dgpp_serve.cpp
-@@ -1285,7 +1285,7 @@ struct ErgoFamily final : ServeFamily {
+@@ -291,6 +291,9 @@ struct ServeGraphEngine {
+   // engine.lookup_draft*: fuse strong prompt-history matches into MTP
+   // drafts, before the warm capture.
+   virtual void set_lookup_drafts(bool on, int nmin, int nstrong, int agree) = 0;
++  // Cross-session persistent tenant-isolated suffix draft memory (M2).
++  virtual void configure_suffix_memory(std::string persist_dir, uint64_t vocab_hash,
++                                       bool load_from_disk, bool allow_lazy_disk_load) = 0;
+   // engine.prefill_group: several cold prompts as the spans of one walk.
+   virtual void set_prefill_group(bool on) = 0;
+ };
+@@ -317,6 +320,10 @@ struct ServeGraphEngineOf final : ServeGraphEngine {
+   void set_lookup_drafts(bool on, int nmin, int nstrong, int agree) override {
+     eng.set_lookup_drafts(on, nmin, nstrong, agree);
+   }
++  void configure_suffix_memory(std::string persist_dir, uint64_t vocab_hash,
++                               bool load_from_disk, bool allow_lazy_disk_load) override {
++    eng.configure_suffix_memory(std::move(persist_dir), vocab_hash, load_from_disk, allow_lazy_disk_load);
++  }
+   void set_prefill_group(bool on) override { eng.set_prefill_group(on); }
+ };
+ 
+@@ -1285,7 +1292,7 @@ struct ErgoFamily final : ServeFamily {
    }
    size_t snapshot_bytes(int world_, bool mtp) const override {
      refuse_mtp(mtp);
@@ -24,7 +53,7 @@ index 91c43a9..2fd1561 100644
    }
    size_t cache_block_bytes(int world_, bool mtp) const override {
      refuse_mtp(mtp);
-@@ -2559,7 +2559,9 @@ int main(int argc, char** argv) {
+@@ -2559,7 +2566,9 @@ int main(int argc, char** argv) {
      reasoning_in_content = e.reasoning_in_content;
      model_call_text = e.model_call_text;
      // The resident image cache's directory, unless the environment says.
@@ -35,7 +64,7 @@ index 91c43a9..2fd1561 100644
        setenv("DGPP_RESIDENT_CACHE_DIR",
               dgpp::serve::expand_home(c.paths.resident_cache).c_str(), 0);
      DGPP_LOG_INFO("config {}: model {}, world {}, rank {}, http :{}, fabric :{}, journal :{}",
-@@ -2759,6 +2761,7 @@ int main(int argc, char** argv) {
+@@ -2759,6 +2768,7 @@ int main(int argc, char** argv) {
      else if (a == "--no-prefix-tail-snapshots") prefix_tail_snapshots = false;
      else if (a == "--bulk-pace-gbps") bulk_pace_gbps = std::stod(next());
      else if (a == "--bulk-inflight") bulk_inflight = std::stoi(next());
@@ -43,7 +72,7 @@ index 91c43a9..2fd1561 100644
      else if (a == "--world") world = std::stoi(next());
      else if (a == "--rank") rank = std::stoi(next());
      else if (a == "--peer") peer = next();
-@@ -2942,6 +2945,12 @@ int main(int argc, char** argv) {
+@@ -2942,6 +2952,12 @@ int main(int argc, char** argv) {
    // or file supplied only the bootstrap (rank 0's address, the journal
    // port, this rank) and the local paths. The bus world forms later, after
    // the model build, exactly as before (its connect retries too).
@@ -56,7 +85,7 @@ index 91c43a9..2fd1561 100644
    std::optional<dgpp::serve::JournalWriter> journal;
    std::optional<dgpp::serve::JournalReader> reader;
    const auto canonical = [&] {
-@@ -2949,6 +2958,18 @@ int main(int argc, char** argv) {
+@@ -2949,6 +2965,18 @@ int main(int argc, char** argv) {
      // while rank 0 has already resolved it for the settings record.
      const int effective_batch_min_live =
          graph_batch_min_live == 0 ? std::min(2, max_concurrency) : graph_batch_min_live;
@@ -75,7 +104,7 @@ index 91c43a9..2fd1561 100644
      return std::format(
                 "model={} world={} fabric={} journal={} conc={} kv={} kvdt={} act={} pfattn={} "
                 "dcattn={} ngt={} dw={} mtpef={} bfw={} "
-@@ -3008,7 +3029,11 @@ int main(int argc, char** argv) {
+@@ -3008,7 +3036,11 @@ int main(int argc, char** argv) {
             // Prefill rows computed under the checkpoint's activation recipe
             // are not the BF16 chain's rows: the recipe is part of the
             // world's identity (and of what a cache binding names).
@@ -88,7 +117,7 @@ index 91c43a9..2fd1561 100644
    };
    // Dory1.0-4B is a one-rank family (the reference refuses
    // tensor_parallel_size != 1; docs/dory_plan.md §2): refuse a world > 1
-@@ -3748,7 +3773,7 @@ int main(int argc, char** argv) {
+@@ -3748,7 +3780,7 @@ int main(int argc, char** argv) {
         attention_weights != "checkpoint" || !dflash_model.empty() || nvme_cache || lookup_draft ||
         prefill_bf16_partials || prefill_fold_scales || expert_gemm != "wide" ||
         expert_gemm_prefetch != 3 || !expert_tile_list || expert_gemm_pair ||
@@ -97,7 +126,7 @@ index 91c43a9..2fd1561 100644
      DGPP_LOG_ERROR(
          "engine.runtime_adapters requires BF16/FP8 KV, checkpoint/BF12 weights, checkpoint "
          "attention, no external/lookup drafts or NVMe cache, and the default "
-@@ -4188,6 +4213,8 @@ int main(int argc, char** argv) {
+@@ -4188,6 +4220,8 @@ int main(int argc, char** argv) {
                  dgpp::net::configured_lane_devices().size() == 2
              ? ergo_family->cfg.num_moe_layers()
              : 0;
@@ -106,7 +135,7 @@ index 91c43a9..2fd1561 100644
      const int extra_graph_nodes = adapter_graph_nodes + route_graph_nodes;
      const size_t extra_graph_bytes =
          static_cast<size_t>(extra_graph_nodes) * dgpp::net::kBusMaxGraphVariants *
-@@ -4246,9 +4273,20 @@ int main(int argc, char** argv) {
+@@ -4246,9 +4280,20 @@ int main(int argc, char** argv) {
        const int variants = dgpp::scheduled_graph_variants(max_concurrency, depth, decode_rows, options,
                                                            mtp_schedule && mtp_schedule_per_request, &shared_rows);
        const int mixed = dgpp::scheduled_mixed_graph_variants(max_concurrency, depth, decode_rows, options);
@@ -130,7 +159,19 @@ index 91c43a9..2fd1561 100644
        DGPP_LOG_INFO("rank {}: the decode graphs in the memory plan's engine item: {} variants and {} for steps that "
                      "also prefill, {}",
                      rank, variants, mixed, gib(static_cast<double>(graph_bytes)));
-@@ -4433,9 +4471,11 @@ int main(int argc, char** argv) {
+@@ -4339,9 +4384,11 @@ int main(int argc, char** argv) {
+     // journal record are identical on every rank. Peers keep no tokenizer
+     // otherwise (records carry ids); this table is the one thing of it
+     // they need.
++    uint64_t tokenizer_vocab_hash = 0;
+     const dgpp::text::GrammarVocab grammar_vocab = [&] {
+       const dgpp::text::Tokenizer tok = dgpp::text::Tokenizer::load(
+           (fs::path(ckpt) / "tokenizer.json").string());
++      tokenizer_vocab_hash = tok.revision_hash();
+       // The DSML tag spelling is the family's (the two DeepSeek families
+       // share the tag token; the tokenizer cannot tell them apart).
+       // Ergo's markers are control tokens its format names, not markers a
+@@ -4433,9 +4480,11 @@ int main(int argc, char** argv) {
          if (bulk_inflight >= 0) bus_options.bulk_inflight_per_lane = bulk_inflight;
          bus_options.latency_transport = collective_transport == "write"  ? dgpp::net::BusLatencyTransport::kWrite
                                          : collective_transport == "flag" ? dgpp::net::BusLatencyTransport::kFlag
@@ -143,6 +184,60 @@ index 91c43a9..2fd1561 100644
          bus = std::make_unique<dgpp::net::CollectiveBus>(bus_options);
          std::string err;
          if (!bus->start(&err))
+@@ -4553,17 +4602,22 @@ int main(int argc, char** argv) {
+                                            : "no previous index every rank holds; explicit reuse refused"));
+                 eng->disk_adopt(adopt);
+               }
++              const std::string suffix_snap = eng->export_suffix_memory_snapshot();
+               journal->broadcast(dgpp::serve::encode_journal_warm(
+-                  knobs.admission, prefix_slots, config_digest, adopt));
++                  knobs.admission, prefix_slots, config_digest, adopt, suffix_snap));
+             }
+             return true;
+           }
+           reader->send_ready(persisted ? eng->disk_candidate_digest() : std::string());
+           bool adopt = false;
++          std::string suffix_snap;
+           const bool ok = dgpp::serve::wait_journal_warm(
+               &*reader, [rank] { return peer_should_stop(rank); },
+-              &peer_policy, &peer_prefix_slots, &rank0_config, &adopt);
+-          if (ok && persisted) eng->disk_adopt(adopt);
++              &peer_policy, &peer_prefix_slots, &rank0_config, &adopt, &suffix_snap);
++          if (ok) {
++            if (persisted) eng->disk_adopt(adopt);
++            eng->import_suffix_memory_snapshot(suffix_snap);
++          }
+           return ok;
+         };
+         if (decode_graph) {
+@@ -4598,10 +4652,24 @@ int main(int argc, char** argv) {
+           graph_engine->set_decode_pdl(decode_pdl);
+           graph_engine->set_prefill_group(prefill_group);
+           graph_engine->set_lookup_drafts(lookup_draft, lookup_nmin, lookup_nstrong, lookup_agree);
+-          if (lookup_draft)
++          if (lookup_draft) {
++            std::string suffix_dir;
++            if (const char* env_dir = std::getenv("DGPP_SUFFIX_MEMORY_DIR");
++                env_dir != nullptr && *env_dir != '\0') {
++              suffix_dir = dgpp::serve::expand_home(env_dir);
++            } else if (nvme_cache && !nvme_cache_path.empty()) {
++              suffix_dir = (fs::path(dgpp::serve::expand_home(nvme_cache_path)) / "suffix_mem").string();
++            }
++            graph_engine->configure_suffix_memory(
++                suffix_dir, tokenizer_vocab_hash,
++                /*load_from_disk=*/rank == 0,
++                /*allow_lazy_disk_load=*/world == 1);
+             DGPP_LOG_INFO("rank {}: context-lookup drafting on (nmin {}/nstrong {}/agree {}): strong "
+-                          "prompt-history matches replace MTP drafts within the verify rows",
+-                          rank, lookup_nmin, lookup_nstrong, lookup_agree);
++                          "prompt-history matches replace MTP drafts within the verify rows; "
++                          "cross-session suffix memory dir='{}'",
++                          rank, lookup_nmin, lookup_nstrong, lookup_agree,
++                          suffix_dir.empty() ? "<ram-only>" : suffix_dir);
++          }
+           if (lookup_tail > 0)
+             DGPP_LOG_INFO("rank {}: lookup tail mode: {} extra verify rows past the MTP block (fewer batch "
+                           "slots for a longer block while copying)",
 diff --git a/apps/ergo_forward_check.cpp b/apps/ergo_forward_check.cpp
 index 06bdd19..b46ed35 100644
 --- a/apps/ergo_forward_check.cpp
@@ -188,6 +283,18 @@ index 36d3adf..c57a375 100644
  
    // Measurement interface (2026-09-09, the Qwen plan's Q0): one extra collective
    // of `rows x cols` bf16 over a scratch buffer nobody reads, issued right
+diff --git a/src/engine/eager_engine.hpp b/src/engine/eager_engine.hpp
+index c9ab38d..9138b5a 100644
+--- a/src/engine/eager_engine.hpp
++++ b/src/engine/eager_engine.hpp
+@@ -927,6 +927,7 @@ class EagerEngineAdapter : public sched::SchedulerEngine {
+       const auto& sp = spec_.at(static_cast<size_t>(req));
+       if (sp) {
+         a.depth = model_->dflash2_drafts();
++        a.verify_steps = static_cast<uint64_t>(sp->steps());
+         for (int p = 0; p < 8; ++p) {
+           a.attempts[p] = sp->attempts(p);
+           a.accepts[p] = sp->accepts(p);
 diff --git a/src/engine/graph_check.hpp b/src/engine/graph_check.hpp
 index bb6bb09..d26a852 100644
 --- a/src/engine/graph_check.hpp
@@ -281,10 +388,55 @@ index bb6bb09..d26a852 100644
          " other node(s); the decode graph must be kernels-only (" +
          std::to_string(host_nodes) + " host node(s) declared) — a "
 diff --git a/src/engine/graph_engine.hpp b/src/engine/graph_engine.hpp
-index accab59..c7689f2 100644
+index accab59..7552e64 100644
 --- a/src/engine/graph_engine.hpp
 +++ b/src/engine/graph_engine.hpp
-@@ -821,6 +821,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -32,6 +32,7 @@
+ #include "engine/graph_check.hpp"
+ #include "engine/image_prefill.hpp"
+ #include "engine/lookup_draft.hpp"
++#include "engine/suffix_memory.hpp"
+ #include "engine/mixed_prefill.hpp"
+ #include "engine/nvme_tier.hpp"
+ #include "engine/prefix_arena.hpp"
+@@ -400,6 +401,11 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+     }
+     slot_mtp_attempts_.assign(static_cast<size_t>(slots_), {});
+     slot_mtp_accepts_.assign(static_cast<size_t>(slots_), {});
++    slot_verify_steps_.assign(static_cast<size_t>(slots_), 0);
++    slot_lookup_fused_.assign(static_cast<size_t>(slots_), 0);
++    slot_lookup_hits_.assign(static_cast<size_t>(slots_), 0);
++    slot_lookup_armed_.assign(static_cast<size_t>(slots_), 0);
++    slot_suffix_tenant_.assign(static_cast<size_t>(slots_), {});
+     prefill_pick_ = make_fabric_pick(bus_, rank_, world, pick_scratch, vocab_,
+                                      pick_timeout_ms_);
+     if (sample_prefix_scratch_ != nullptr && sample_gather_scratch_ != nullptr) {
+@@ -730,16 +736,22 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+     a.lookup_fused = lookup_fused_steps_;
+     a.lookup_agree_fused = lookup_agree_fused_steps_;
+     a.lookup_sampled_fused = lookup_sampled_fused_steps_;
++    a.verify_steps = mtp_verify_steps_;
++    a.lookup_hits = lookup_hit_steps_;
+     return a;
+   }
+   MtpAcceptance mtp_acceptance(int req) const override {
+     MtpAcceptance a;
+     if (req < 0 || req >= slots_) return a;
+     a.depth = rows_per_request_ - 1;
++    const size_t idx = static_cast<size_t>(req);
+     for (int p = 0; p < a.depth; ++p) {
+-      a.attempts[p] = slot_mtp_attempts_[static_cast<size_t>(req)][static_cast<size_t>(p)];
+-      a.accepts[p] = slot_mtp_accepts_[static_cast<size_t>(req)][static_cast<size_t>(p)];
++      a.attempts[p] = slot_mtp_attempts_[idx][static_cast<size_t>(p)];
++      a.accepts[p] = slot_mtp_accepts_[idx][static_cast<size_t>(p)];
+     }
++    a.lookup_fused = slot_lookup_fused_[idx];
++    a.verify_steps = slot_verify_steps_[idx];
++    a.lookup_hits = slot_lookup_hits_[idx];
+     return a;
+   }
+   sched::SchedulerEngine::DecodeBatchStats decode_batch_stats() const override {
+@@ -821,11 +833,55 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      lookup_nstrong_ = nstrong;
      lookup_agree_ = agree;
      lookup_hist_.assign(static_cast<size_t>(slots_), {});
@@ -292,15 +444,80 @@ index accab59..c7689f2 100644
      lookup_fused_steps_ = 0;
      lookup_agree_fused_steps_ = 0;
      lookup_sampled_fused_steps_ = 0;
-@@ -1900,6 +1901,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
++    lookup_hit_steps_ = 0;
++    std::fill(slot_lookup_fused_.begin(), slot_lookup_fused_.end(), 0);
++    std::fill(slot_lookup_hits_.begin(), slot_lookup_hits_.end(), 0);
++    std::fill(slot_lookup_armed_.begin(), slot_lookup_armed_.end(), 0);
+   }
+   uint64_t lookup_fused_steps() const { return lookup_fused_steps_; }
++
++  // Cross-session persistent tenant-isolated suffix draft memory (M2).
++  // Configured once at boot before warm sync; zero VRAM allocation.
++  void configure_suffix_memory(std::string persist_dir, uint64_t vocab_hash,
++                               bool load_from_disk = true,
++                               bool allow_lazy_disk_load = true) {
++    drain();
++    suffix_memory_ = std::make_unique<PersistentSuffixMemory>(
++        std::move(persist_dir), vocab_hash, kDefaultSuffixFlushIntervalSeconds,
++        allow_lazy_disk_load);
++    if (load_from_disk) {
++      const size_t loaded = suffix_memory_->load_all();
++      DGPP_LOG_INFO("rank {}: suffix memory ready (dir='{}', vocab_hash={:#x}, loaded {} tenant(s))",
++                    rank_, suffix_memory_->persist_dir(), vocab_hash, loaded);
++    }
++  }
++  void configure_suffix_tenant(int req, const std::string& tenant_ns) override {
++    check_req(req);
++    const size_t idx = static_cast<size_t>(req);
++    slot_suffix_tenant_[idx] = is_valid_tenant_id(tenant_ns) ? tenant_ns : std::string();
++    if (suffix_memory_ && !slot_suffix_tenant_[idx].empty()) {
++      suffix_memory_->ensure_loaded(slot_suffix_tenant_[idx]);
++    }
++  }
++  void record_suffix_memory(const std::string& tenant_ns,
++                            const std::vector<int64_t>& tokens) override {
++    if (!suffix_memory_ || tenant_ns.empty() || tokens.empty()) return;
++    suffix_memory_->record_verified_tokens(tenant_ns, tokens);
++  }
++  std::string export_suffix_memory_snapshot() const override {
++    return suffix_memory_ ? suffix_memory_->export_snapshot() : std::string();
++  }
++  void import_suffix_memory_snapshot(std::string_view snapshot) override {
++    if (!suffix_memory_) return;
++    suffix_memory_->set_allow_lazy_disk_load(false);
++    suffix_memory_->import_snapshot(snapshot);
++    DGPP_LOG_INFO("rank {}: suffix memory synced from rank 0 ({} tenant(s), digest {:#x})",
++                  rank_, suffix_memory_->tenant_count(), suffix_memory_->digest());
++  }
+   // The block drafter's sampled proposals: the model's recorded walk reads
+   // the slots' specs and writes the drawn-from sets to the proposal rows
+   // the next verify tests against (the ratio rule); off, the walk is the
+@@ -1900,7 +1956,13 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      pending_[static_cast<size_t>(req)] = -1;
      drafts_[static_cast<size_t>(req)].assign(static_cast<size_t>(depth_), -1);
      if (!lookup_hist_.empty()) lookup_hist_[static_cast<size_t>(req)].clear();
 +    if (!lookup_pending_.empty()) lookup_pending_[static_cast<size_t>(req)] = 0;
      if (!fed_frozen_.empty()) fed_frozen_[static_cast<size_t>(req)] = 0;
++    slot_verify_steps_[static_cast<size_t>(req)] = 0;
++    slot_lookup_fused_[static_cast<size_t>(req)] = 0;
++    slot_lookup_hits_[static_cast<size_t>(req)] = 0;
++    slot_lookup_armed_[static_cast<size_t>(req)] = 0;
++    slot_suffix_tenant_[static_cast<size_t>(req)].clear();
      live_[static_cast<size_t>(req)] = false;
      reserved_[static_cast<size_t>(req)] = false;
-@@ -1964,6 +1966,14 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+   }
+@@ -1909,6 +1971,10 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+   // and its device count table, the draft block's first proposal; the
+   // slot goes live. The caller reseeds the live feeds after.
+   int32_t open_slot_finish(int req, const std::vector<int64_t>& prompt, const typename Model::Outputs& out) {
++    slot_verify_steps_[static_cast<size_t>(req)] = 0;
++    slot_lookup_fused_[static_cast<size_t>(req)] = 0;
++    slot_lookup_hits_[static_cast<size_t>(req)] = 0;
++    slot_lookup_armed_[static_cast<size_t>(req)] = 0;
+     std::unique_ptr<text::GrammarState>& grammar = grammar_[static_cast<size_t>(req)];
+     const bool sampled = full_path_slot(req);
+     int32_t first = -1;
+@@ -1964,6 +2030,14 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
          block_draft_eagerly(req, first);
          invalidate_proposal(req);
          refresh_confidence_eagerly(req);
@@ -315,7 +532,7 @@ index accab59..c7689f2 100644
        } else if (spec_enabled()) {
          // session_prefill filled the draft cache through the prompt. Advance
          // its one-row lag over the first generated token and pick the initial
-@@ -1977,14 +1987,14 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -1977,14 +2051,14 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
          drafts[0] = picker_->run(model_->stream(), first_draft).next;
          chain_drafts_eagerly(req);
          refresh_confidence_eagerly(req);
@@ -337,7 +554,7 @@ index accab59..c7689f2 100644
          }
        }
        reserved_[static_cast<size_t>(req)] = false;
-@@ -2071,6 +2081,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2071,6 +2145,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      const bool capped = fam.max_rows > 0;
      if (!capped) ensure_batch_graph(family);
      ++family_steps_[static_cast<size_t>(family)];
@@ -345,7 +562,19 @@ index accab59..c7689f2 100644
      // Each request's own depth, when the family and the step allow it.
      if (sched_rows_ && schedule_ && spec_enabled() && !capped && prefill_reqs.empty() && !fam.rows_totals.empty()) {
        std::vector<int> depths;
-@@ -2419,6 +2430,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2411,6 +2486,11 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+     slot_fallbacks_[static_cast<size_t>(req)] = 0;
+     slot_mtp_attempts_[static_cast<size_t>(req)] = {};
+     slot_mtp_accepts_[static_cast<size_t>(req)] = {};
++    slot_verify_steps_[static_cast<size_t>(req)] = 0;
++    slot_lookup_fused_[static_cast<size_t>(req)] = 0;
++    slot_lookup_hits_[static_cast<size_t>(req)] = 0;
++    slot_lookup_armed_[static_cast<size_t>(req)] = 0;
++    slot_suffix_tenant_[static_cast<size_t>(req)].clear();
+     // The model reports its own slot diagnostics on close (GLM: the listed
+     // attention's guarded gather and the select's short fills).
+     model_->session_close(req);
+@@ -2419,6 +2499,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      pending_[static_cast<size_t>(req)] = -1;
      drafts_[static_cast<size_t>(req)].assign(static_cast<size_t>(depth_), -1);
      if (!lookup_hist_.empty()) lookup_hist_[static_cast<size_t>(req)].clear();
@@ -353,9 +582,27 @@ index accab59..c7689f2 100644
      if (!fed_frozen_.empty()) fed_frozen_[static_cast<size_t>(req)] = 0;
      hop_slot_[static_cast<size_t>(req)] = -1;
      hop_results_[static_cast<size_t>(req)] = {};
-@@ -3634,30 +3646,106 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -3633,31 +3714,129 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+   // behind the in-flight tail (stream-ordered, synced inside the seed),
    // and the pipeline's settle cadence is unchanged. Point masses only —
    // the commit rule never sees the draft source.
++  LookupDraft propose_lookup_with_fallback(size_t idx, const int32_t* extra, size_t extra_n) const {
++    LookupDraft lu = lookup_hist_[idx].propose(
++        extra, extra_n, depth_, lookup_nmin_, 64, lookup_nstrong_);
++    if (lu.match_len < lookup_nstrong_ && suffix_memory_ != nullptr &&
++        idx < slot_suffix_tenant_.size() && !slot_suffix_tenant_[idx].empty()) {
++      int32_t recent[64];
++      const size_t recent_n = lookup_hist_[idx].recent_tail(extra, extra_n, recent, 64);
++      const int mem_nmin = std::max(kSuffixMemoryMinMatch, lookup_nmin_);
++      LookupDraft mem_lu = suffix_memory_->propose_from_memory(
++          slot_suffix_tenant_[idx], recent, recent_n, depth_, mem_nmin, 64, lookup_nstrong_);
++      if (!mem_lu.drafts.empty() && (lu.drafts.empty() || mem_lu.match_len > lu.match_len)) {
++        lu = std::move(mem_lu);
++      }
++    }
++    return lu;
++  }
++
    void maybe_fuse_lookup(int req, const std::vector<int32_t>& extra = {}) {
 -    if (!lookup_on_ || block_ || !model_->mtp_enabled() || sampled_slot(req)) return;
 +    if (!lookup_on_ || !spec_enabled()) return;
@@ -371,10 +618,12 @@ index accab59..c7689f2 100644
 -    for (int32_t t : extra) hist.push_back(t);
 -    const LookupDraft lu = lookup_propose(hist.data(), static_cast<int64_t>(hist.size()),
 -                                          depth_, lookup_nmin_, 64, lookup_nstrong_);
-+    const LookupDraft lu = lookup_hist_[static_cast<size_t>(req)].propose(
-+        extra.empty() ? nullptr : extra.data(), extra.size(), depth_, lookup_nmin_, 64, lookup_nstrong_);
++    const size_t idx = static_cast<size_t>(req);
++    const LookupDraft lu = propose_lookup_with_fallback(
++        idx, extra.empty() ? nullptr : extra.data(), extra.size());
      if (lu.drafts.empty()) return;
-     std::vector<int32_t>& drafts = drafts_[static_cast<size_t>(req)];
+-    std::vector<int32_t>& drafts = drafts_[static_cast<size_t>(req)];
++    std::vector<int32_t>& drafts = drafts_[idx];
      const std::vector<int32_t> fused =
          lookup_fuse(drafts, lu, lookup_nstrong_, lookup_agree_).drafts;
 -    if (fused == drafts) return;  // declined: neither strong nor agreeing
@@ -384,12 +633,13 @@ index accab59..c7689f2 100644
 +         drafts.size() >= static_cast<size_t>(lookup_agree_) &&
 +         lu.drafts.size() >= static_cast<size_t>(lookup_agree_) &&
 +         std::equal(lu.drafts.begin(), lu.drafts.begin() + lookup_agree_, drafts.begin()));
++    if (accepted) slot_lookup_armed_[idx] = 1;
 +    if (fused == drafts) {
 +      // Even when the drafter already agreed with an accepted copy match, boost
 +      // confidence so mtp_schedule verifies the full matched copy span.
 +      if (accepted && block_ && schedule_ && h_conf_ != nullptr) {
 +        const int boost_n = std::min<int>(conf_rows_, static_cast<int>(lu.drafts.size()));
-+        float* c = h_conf_ + static_cast<size_t>(req) * static_cast<size_t>(conf_rows_);
++        float* c = h_conf_ + idx * static_cast<size_t>(conf_rows_);
 +        for (int i = 0; i < boost_n; ++i) c[i] = std::max(c[i], 6.0f);
 +      }
 +      return;
@@ -397,15 +647,18 @@ index accab59..c7689f2 100644
      DGPP_LOG_DEBUG("rank {}: lookup slot {} fires (match {} at {}, {} drafts{})", rank_, req, lu.match_len,
                     lu.match_end, lu.drafts.size(), lu.strong ? "" : " on agree");
      drafts = fused;
-     fed_drafts_[static_cast<size_t>(req)] = drafts;
-     fed_frozen_[static_cast<size_t>(req)] = 1;
+-    fed_drafts_[static_cast<size_t>(req)] = drafts;
+-    fed_frozen_[static_cast<size_t>(req)] = 1;
++    fed_drafts_[idx] = drafts;
++    fed_frozen_[idx] = 1;
      model_->session_graph_seed_feed(req, feed_of(req));
 +    if (block_ && schedule_ && h_conf_ != nullptr) {
 +      const int boost_n = std::min<int>(conf_rows_, static_cast<int>(lu.drafts.size()));
-+      float* c = h_conf_ + static_cast<size_t>(req) * static_cast<size_t>(conf_rows_);
++      float* c = h_conf_ + idx * static_cast<size_t>(conf_rows_);
 +      for (int i = 0; i < boost_n; ++i) c[i] = std::max(c[i], 6.0f);
 +    }
      ++lookup_fused_steps_;
++    ++slot_lookup_fused_[idx];
      if (!lu.strong) ++lookup_agree_fused_steps_;
 +    if (sampled) ++lookup_sampled_fused_steps_;
 +  }
@@ -426,7 +679,7 @@ index accab59..c7689f2 100644
 +      if (sampled_slot(req) && proposal_drafts_enabled()) continue;
 +      if (grammar_[idx] && grammar_[idx]->active()) continue;
 +      if (pending_[idx] < 0) continue;
-+      LookupDraft lu = lookup_hist_[idx].propose(nullptr, 0, depth_, lookup_nmin_, 64, lookup_nstrong_);
++      LookupDraft lu = propose_lookup_with_fallback(idx, nullptr, 0);
 +      if (!lu.drafts.empty()) hits.emplace_back(req, std::move(lu));
 +    }
 +    if (hits.empty()) return;
@@ -441,6 +694,7 @@ index accab59..c7689f2 100644
 +           drafts.size() >= static_cast<size_t>(lookup_agree_) &&
 +           lu.drafts.size() >= static_cast<size_t>(lookup_agree_) &&
 +           std::equal(lu.drafts.begin(), lu.drafts.begin() + lookup_agree_, drafts.begin()));
++      if (accepted) slot_lookup_armed_[idx] = 1;
 +      if (fused == drafts) {
 +        // Still boost confidence on an accepted copy match even when DSpark
 +        // already proposed the exact same tokens with low confidence.
@@ -463,15 +717,35 @@ index accab59..c7689f2 100644
 +        for (int i = 0; i < boost_n; ++i) c[i] = std::max(c[i], 6.0f);
 +      }
 +      ++lookup_fused_steps_;
++      ++slot_lookup_fused_[idx];
 +      if (!lu.strong) ++lookup_agree_fused_steps_;
 +      if (sampled_slot(req)) ++lookup_sampled_fused_steps_;
 +    }
    }
  
    // `rows`: the verify's rows this replay decided (rows_per_request_, or a
-@@ -3849,14 +3937,18 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -3839,6 +4018,10 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+     // the device provisionally rejected. The decided block contains one
+     // non-speculative token plus its accepted draft prefix. Attempts still
+     // cover only the positions verified by this scheduled replay.
++    if (spec_enabled()) {
++      ++mtp_verify_steps_;
++      ++slot_verify_steps_[static_cast<size_t>(req)];
++    }
+     for (int p = 0; p + 1 < rows; ++p) {
+       const size_t pi = static_cast<size_t>(p);
+       ++mtp_attempts_[pi];
+@@ -3848,15 +4031,26 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+         ++slot_mtp_accepts_[static_cast<size_t>(req)][pi];
        }
      }
++    if (slot_lookup_armed_[static_cast<size_t>(req)]) {
++      slot_lookup_armed_[static_cast<size_t>(req)] = 0;
++      if (decided.size() > 1) {
++        ++slot_lookup_hits_[static_cast<size_t>(req)];
++        ++lookup_hit_steps_;
++      }
++    }
      pending_[static_cast<size_t>(req)] = next;
 -    if (lookup_on_ && !block_) {
 +    if (lookup_on_) {
@@ -495,7 +769,7 @@ index accab59..c7689f2 100644
      }
      if (std::unique_ptr<text::GrammarState>& grammar =
              grammar_[static_cast<size_t>(req)]) {
-@@ -4093,6 +4185,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -4093,6 +4287,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
  
    std::vector<int32_t> step_scalar(int req) {
      ensure_scalar_graph(req);
@@ -503,7 +777,14 @@ index accab59..c7689f2 100644
      // The scheduled verify depth: the option (and its rows) this replay
      // verifies at; the full block when scheduling is off.
      int di = -1;
-@@ -4429,7 +4522,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -4424,16 +4619,25 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+   // Per-position draft acceptance: engine-wide and per slot.
+   std::array<uint64_t, 8> mtp_attempts_{}, mtp_accepts_{};
+   std::vector<std::array<uint64_t, 8>> slot_mtp_attempts_, slot_mtp_accepts_;
++  uint64_t mtp_verify_steps_ = 0;
++  std::vector<uint64_t> slot_verify_steps_;
+   // Context-lookup drafting (engine.lookup_draft): per-slot token history
+   // (the prefill prompt + every decided token, whose last entry is the new
    // pending). Sized on set_lookup_drafts; empty unless on.
    bool lookup_on_ = false;
    int lookup_nmin_ = 6, lookup_nstrong_ = 8, lookup_agree_ = 2;
@@ -513,6 +794,16 @@ index accab59..c7689f2 100644
    uint64_t lookup_fused_steps_ = 0;
    uint64_t lookup_agree_fused_steps_ = 0;  // the fused steps taken below nstrong, on agreement
    uint64_t lookup_sampled_fused_steps_ =
+       0;  // reserved for sampled lookup support; currently always zero
++  uint64_t lookup_hit_steps_ = 0;
++  std::vector<uint64_t> slot_lookup_fused_;
++  std::vector<uint64_t> slot_lookup_hits_;
++  std::vector<char> slot_lookup_armed_;
++  std::vector<std::string> slot_suffix_tenant_;
++  std::unique_ptr<PersistentSuffixMemory> suffix_memory_;
+   // A fused slot's fed_drafts_ holds its seeded rows until the next
+   // snapshot point, which consumes (clears) the flag instead of copying
+   // the mirror's one-step-stale picks over them.
 diff --git a/src/engine/graph_pdl.hpp b/src/engine/graph_pdl.hpp
 index dec9c61..a6fa497 100644
 --- a/src/engine/graph_pdl.hpp
@@ -528,7 +819,7 @@ index dec9c61..a6fa497 100644
        cudaGraphEdgeData e{};
        e.from_port = cudaGraphKernelNodePortProgrammatic;
 diff --git a/src/engine/lookup_draft.hpp b/src/engine/lookup_draft.hpp
-index 3207c2b..72a2d1b 100644
+index 3207c2b..195b95c 100644
 --- a/src/engine/lookup_draft.hpp
 +++ b/src/engine/lookup_draft.hpp
 @@ -11,6 +11,7 @@
@@ -549,7 +840,7 @@ index 3207c2b..72a2d1b 100644
  inline LookupDraft lookup_propose(const int64_t* history, int64_t n, int max_drafts, int nmin = 6,
                                    int max_suffix = 64, int nstrong = 8) {
    LookupDraft out;
-@@ -89,6 +91,159 @@ inline LookupDraft lookup_propose(const int64_t* history, int64_t n, int max_dra
+@@ -89,6 +91,175 @@ inline LookupDraft lookup_propose(const int64_t* history, int64_t n, int max_dra
    return out;
  }
  
@@ -609,6 +900,22 @@ index 3207c2b..72a2d1b 100644
 +  }
 +
 +  size_t size() const { return tokens_.size(); }
++
++  // Copies up to max_n trailing tokens (from tokens_ followed by optional extra)
++  // in chronological order into dst. Zero heap allocations; used as the query
++  // window for cross-session suffix memory fallback.
++  size_t recent_tail(const int32_t* extra, size_t extra_n, int32_t* dst, size_t max_n) const {
++    if (dst == nullptr || max_n == 0) return 0;
++    const size_t base = tokens_.size();
++    const size_t total = base + extra_n;
++    const size_t take = std::min(total, max_n);
++    const size_t start = total - take;
++    for (size_t i = 0; i < take; ++i) {
++      const size_t pos = start + i;
++      dst[i] = pos < base ? tokens_[pos] : extra[pos - base];
++    }
++    return take;
++  }
 +
 +  LookupDraft propose(const int32_t* extra, size_t extra_n, int max_drafts, int nmin = 6, int max_suffix = 64,
 +                      int nstrong = 8) const {
@@ -810,6 +1117,809 @@ index b12608d..c562fb1 100644
      for (auto* at = snap; at != nullptr; at = at->next)
        if (at->position > cursor.start && at->position < cursor.end) cursor.cuts.push_back(at->position);
      std::sort(cursor.cuts.begin(), cursor.cuts.end());
+diff --git a/src/engine/suffix_memory.hpp b/src/engine/suffix_memory.hpp
+new file mode 100644
+index 0000000..dce188a
+--- /dev/null
++++ b/src/engine/suffix_memory.hpp
+@@ -0,0 +1,797 @@
++#pragma once
++// Cross-session, tenant-isolated persistent suffix draft memory (M2).
++//
++// Host-side bounded LRU cache (<= kMaxTenants = 8 namespaces, <= 131,072
++// int32_t tokens per namespace -> <= 2.5 MiB/tenant, <= 20 MiB total RAM,
++// zero GPU VRAM). Used strictly as a lossless fallback inside lookup_draft
++// when a request's own prompt LookupHistoryIndex does not find a strong match
++// (match_len < nstrong). Every proposed continuation is verified 100% by the
++// frozen target model through standard speculative verification, preserving
++// the exact target distribution bit-for-bit.
++//
++// TP4 determinism invariant:
++//   * On startup (world > 1), rank 0 loads from local NVMe (validating
++//     vocab_hash) and ships export_snapshot() in the journal warm record; all
++//     peers call import_snapshot() and disable lazy local disk reads so every
++//     rank starts tick 0 with bit-identical memory and LRU sequence numbers.
++//   * During serving, every request's sanitized tenant namespace rides in the
++//     admission journal ("st"). propose_from_memory() is strictly const (zero
++//     mutation, zero disk I/O), and record_verified_tokens() runs on every rank
++//     from the identical lockstep Scheduler::retire() stream.
++//   * Disk persistence is atomic (.tmp.<pid> -> rename), rate-limited to at
++//     most once every 30s per tenant plus flush_all() on graceful shutdown.
++#include <algorithm>
++#include <cctype>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <filesystem>
++#include <stdexcept>
++#include <string>
++#include <string_view>
++#include <unistd.h>
++#include <utility>
++#include <vector>
++
++#include "engine/lookup_draft.hpp"
++
++namespace dgpp {
++
++inline constexpr size_t kMaxSuffixTenants = 8;
++inline constexpr size_t kTenantMemoryTokens = 131072;  // 512 KiB of int32_t tokens
++inline constexpr size_t kMaxTenantIdLen = 64;
++inline constexpr int kSuffixMemoryMinMatch = 6;
++inline constexpr int kDefaultSuffixFlushIntervalSeconds = 30;
++
++inline std::string_view trim_ascii_ws(std::string_view s) {
++  while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n'))
++    s.remove_prefix(1);
++  while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n'))
++    s.remove_suffix(1);
++  return s;
++}
++
++inline bool is_valid_tenant_id(std::string_view s) {
++  if (s.empty() || s.size() > kMaxTenantIdLen) return false;
++  for (const char c : s) {
++    const unsigned char uc = static_cast<unsigned char>(c);
++    const bool ok = (uc >= 'a' && uc <= 'z') || (uc >= 'A' && uc <= 'Z') ||
++                    (uc >= '0' && uc <= '9') || c == '-' || c == '_';
++    if (!ok) return false;
++  }
++  return true;
++}
++
++inline bool ascii_iequals(std::string_view a, std::string_view b) {
++  if (a.size() != b.size()) return false;
++  for (size_t i = 0; i < a.size(); ++i) {
++    if (std::tolower(static_cast<unsigned char>(a[i])) !=
++        std::tolower(static_cast<unsigned char>(b[i])))
++      return false;
++  }
++  return true;
++}
++
++// Resolves HTTP headers (X-Mirage-Tenant, X-Mirage-Learning-Mode) into the
++// canonical suffix memory namespace. Returns "" whenever cross-session memory
++// must neither be read nor written (missing/empty/invalid tenant, mode "off",
++// unrecognized mode, or isolated tenant attempting to collide with "shared").
++inline std::string resolve_suffix_tenant(std::string_view tenant_hdr,
++                                         std::string_view mode_hdr) {
++  const std::string_view tenant = trim_ascii_ws(tenant_hdr);
++  if (!is_valid_tenant_id(tenant)) return {};
++  const std::string_view mode = trim_ascii_ws(mode_hdr);
++  if (ascii_iequals(mode, "off")) return {};
++  if (ascii_iequals(mode, "shared")) return "shared";
++  if (mode.empty() || ascii_iequals(mode, "isolated")) {
++    // Prevent an isolated tenant from ever colliding with the shared pool.
++    if (ascii_iequals(tenant, "shared")) return {};
++    return std::string(tenant);
++  }
++  // Fail closed on any unknown learning mode.
++  return {};
++}
++
++// Compact bounded rolling token ring with an O(1) 4-gram hash-chain index.
++// Uses strictly monotonic 64-bit write positions so ring wrap-around never
++// leaves stale pointers or cycles: any chain link e < win_start terminates
++// immediately before touching overwritten slots.
++class TenantSuffixRing {
++ public:
++  static constexpr size_t kCapacity = kTenantMemoryTokens;
++  static constexpr size_t kRingMask = kCapacity - 1u;
++  static constexpr uint32_t kBucketBits = 17;
++  static constexpr uint32_t kBuckets = 1u << kBucketBits;  // 131,072 buckets
++  static constexpr uint32_t kBucketMask = kBuckets - 1u;
++  static constexpr int kMaxChainSteps = 64;
++  static constexpr int32_t kBoundaryToken = -1;
++
++  static_assert((kCapacity & (kCapacity - 1u)) == 0, "kCapacity must be a power of 2");
++
++  void clear() {
++    total_written_ = 0;
++    if (!head_.empty()) std::fill(head_.begin(), head_.end(), -1);
++    if (!prev_.empty()) std::fill(prev_.begin(), prev_.end(), -1);
++  }
++
++  // Appends one verified token sequence, inserting a kBoundaryToken separator
++  // from any preceding sequence so suffix matches and continuations never
++  // bridge across unrelated requests.
++  void append_sequence(const int64_t* data, size_t n) {
++    if (data == nullptr || n == 0) return;
++    ensure_allocated();
++    if (total_written_ > 0 && at(total_written_ - 1) != kBoundaryToken)
++      push_raw(kBoundaryToken);
++    for (size_t i = 0; i < n; ++i) {
++      if (data[i] < 0) continue;
++      push_raw(static_cast<int32_t>(data[i]));
++    }
++  }
++
++  void append_sequence(const int32_t* data, size_t n) {
++    if (data == nullptr || n == 0) return;
++    ensure_allocated();
++    if (total_written_ > 0 && at(total_written_ - 1) != kBoundaryToken)
++      push_raw(kBoundaryToken);
++    for (size_t i = 0; i < n; ++i) {
++      if (data[i] < 0) continue;
++      push_raw(data[i]);
++    }
++  }
++
++  // Rebuilds the ring from a chronological token slice (including -1 request
++  // boundary markers preserved across disk save/load or TP4 snapshot sync).
++  void import_tokens(const int32_t* data, size_t n) {
++    clear();
++    if (data == nullptr || n == 0) return;
++    ensure_allocated();
++    const size_t start = n > kCapacity ? n - kCapacity : 0;
++    for (size_t i = start; i < n; ++i) {
++      push_raw(data[i] < 0 ? kBoundaryToken : data[i]);
++    }
++  }
++
++  // Exports all live tokens [win_start, total_written_) in chronological order.
++  void export_tokens(std::vector<int32_t>* out) const {
++    out->clear();
++    if (total_written_ <= 0 || tokens_.empty()) return;
++    const int64_t win_start = window_start();
++    const size_t count = static_cast<size_t>(total_written_ - win_start);
++    out->resize(count);
++    for (size_t i = 0; i < count; ++i) {
++      (*out)[i] = at(win_start + static_cast<int64_t>(i));
++    }
++  }
++
++  size_t live_tokens() const {
++    return static_cast<size_t>(total_written_ - window_start());
++  }
++
++  int64_t total_written() const { return total_written_; }
++
++  size_t memory_bytes() const {
++    return tokens_.capacity() * sizeof(int32_t) +
++           prev_.capacity() * sizeof(int64_t) +
++           head_.capacity() * sizeof(int64_t);
++  }
++
++  // Pure const O(1)-bounded 4-gram suffix lookup. Never mutates state.
++  LookupDraft propose(const int32_t* recent, size_t recent_n, int max_drafts,
++                      int nmin = kSuffixMemoryMinMatch, int max_suffix = 64,
++                      int nstrong = 8) const {
++    LookupDraft out;
++    const int eff_nmin = std::max(kSuffixMemoryMinMatch, nmin);
++    if (recent == nullptr || recent_n < static_cast<size_t>(eff_nmin) ||
++        max_drafts <= 0 || total_written_ < 5 || head_.empty()) {
++      return out;
++    }
++    if (max_suffix < eff_nmin) max_suffix = eff_nmin;
++    if (static_cast<size_t>(max_suffix) > recent_n) max_suffix = static_cast<int>(recent_n);
++
++    const int32_t t3 = recent[recent_n - 1];
++    const int32_t t2 = recent[recent_n - 2];
++    const int32_t t1 = recent[recent_n - 3];
++    const int32_t t0 = recent[recent_n - 4];
++    if (t0 < 0 || t1 < 0 || t2 < 0 || t3 < 0) return out;
++
++    const int64_t win_start = window_start();
++    const int64_t min_end = win_start + 3;
++    const uint32_t b = hash4(t0, t1, t2, t3);
++
++    int best_len = 0;
++    int64_t best_end = -1;
++    int steps = 0;
++    for (int64_t e = head_[b]; e >= min_end && steps < kMaxChainSteps;
++         e = prev_[static_cast<size_t>(e) & kRingMask], ++steps) {
++      // Must have at least one valid continuation token after e.
++      if (e + 1 >= total_written_ || at(e + 1) < 0) continue;
++      if (at(e) != t3 || at(e - 1) != t2 || at(e - 2) != t1 || at(e - 3) != t0) continue;
++      const int64_t avail = e - win_start + 1;
++      const int64_t cap = std::min<int64_t>(
++          {avail, static_cast<int64_t>(max_suffix), static_cast<int64_t>(recent_n)});
++      if (cap <= best_len) continue;
++      int len = 4;
++      while (len < cap) {
++        const int32_t mt = at(e - len);
++        if (mt < 0 || mt != recent[recent_n - 1 - static_cast<size_t>(len)]) break;
++        ++len;
++      }
++      if (len > best_len) {
++        best_len = len;
++        best_end = e;
++        if (best_len >= max_suffix) break;
++      }
++    }
++
++    out.match_len = best_len;
++    out.match_end = best_end;
++    out.strong = best_len >= nstrong;
++    if (best_len < eff_nmin || best_end < 0) return out;
++    for (int i = 0; i < max_drafts && best_end + 1 + i < total_written_; ++i) {
++      const int32_t tok = at(best_end + 1 + i);
++      if (tok < 0) break;
++      out.drafts.push_back(tok);
++    }
++    if (out.drafts.empty()) {
++      out.match_len = 0;
++      out.match_end = -1;
++      out.strong = false;
++    }
++    return out;
++  }
++
++  uint64_t fold_digest(uint64_t h) const {
++    const int64_t win_start = window_start();
++    const uint64_t count = static_cast<uint64_t>(total_written_ - win_start);
++    h = fnv_mix64(h, count);
++    for (int64_t pos = win_start; pos < total_written_; ++pos) {
++      h = fnv_mix32(h, static_cast<uint32_t>(at(pos)));
++    }
++    return h;
++  }
++
++ private:
++  int64_t window_start() const {
++    return total_written_ > static_cast<int64_t>(kCapacity)
++               ? total_written_ - static_cast<int64_t>(kCapacity)
++               : 0;
++  }
++
++  int32_t at(int64_t pos) const {
++    return tokens_[static_cast<size_t>(pos) & kRingMask];
++  }
++
++  void ensure_allocated() {
++    if (tokens_.empty()) {
++      tokens_.assign(kCapacity, kBoundaryToken);
++      prev_.assign(kCapacity, -1);
++      head_.assign(kBuckets, -1);
++    }
++  }
++
++  void push_raw(int32_t tok) {
++    const int64_t pos = total_written_;
++    const size_t slot = static_cast<size_t>(pos) & kRingMask;
++    tokens_[slot] = tok;
++    total_written_ = pos + 1;
++    const int64_t win_start = window_start();
++    if (tok >= 0 && pos >= win_start + 3) {
++      const int32_t t0 = at(pos - 3);
++      const int32_t t1 = at(pos - 2);
++      const int32_t t2 = at(pos - 1);
++      if (t0 >= 0 && t1 >= 0 && t2 >= 0) {
++        const uint32_t b = hash4(t0, t1, t2, tok);
++        int64_t prev_pos = head_[b];
++        if (prev_pos < win_start) prev_pos = -1;
++        prev_[slot] = prev_pos;
++        head_[b] = pos;
++        return;
++      }
++    }
++    prev_[slot] = -1;
++  }
++
++  static uint32_t hash4(int32_t a, int32_t b, int32_t c, int32_t d) {
++    uint64_t h = static_cast<uint64_t>(static_cast<uint32_t>(a)) * 0x9e3779b97f4a7c15ull;
++    h ^= static_cast<uint64_t>(static_cast<uint32_t>(b)) * 0xbf58476d1ce4e5b9ull;
++    h = (h ^ (h >> 30)) * 0x94d049bb133111ebull;
++    h ^= static_cast<uint64_t>(static_cast<uint32_t>(c)) * 0x9e3779b97f4a7c15ull;
++    h = (h ^ (h >> 27)) * 0xbf58476d1ce4e5b9ull;
++    h ^= static_cast<uint64_t>(static_cast<uint32_t>(d)) * 0x94d049bb133111ebull;
++    h ^= h >> 31;
++    return static_cast<uint32_t>(h) & kBucketMask;
++  }
++
++  static uint64_t fnv_mix32(uint64_t h, uint32_t v) {
++    for (int i = 0; i < 4; ++i) {
++      h ^= static_cast<uint64_t>((v >> (i * 8)) & 0xFFu);
++      h *= 0x100000001b3ull;
++    }
++    return h;
++  }
++
++  static uint64_t fnv_mix64(uint64_t h, uint64_t v) {
++    for (int i = 0; i < 8; ++i) {
++      h ^= static_cast<uint64_t>((v >> (i * 8)) & 0xFFu);
++      h *= 0x100000001b3ull;
++    }
++    return h;
++  }
++
++  int64_t total_written_ = 0;
++  std::vector<int32_t> tokens_;
++  std::vector<int64_t> prev_;
++  std::vector<int64_t> head_;
++};
++
++class PersistentSuffixMemory {
++ public:
++  static constexpr size_t kMaxTenants = kMaxSuffixTenants;
++  static constexpr size_t kTokensPerTenant = kTenantMemoryTokens;
++  static constexpr uint32_t kFileMagic = 0x5846534Du;      // "MSFX"
++  static constexpr uint32_t kFileVersion = 1u;
++  static constexpr uint32_t kSnapshotMagic = 0x504E534Du;  // "MSNP"
++  static constexpr uint32_t kSnapshotVersion = 1u;
++  static constexpr size_t kMaxSnapshotBytes = 8u * 1024u * 1024u;
++
++  struct FileHeader {
++    uint32_t magic = kFileMagic;
++    uint32_t version = kFileVersion;
++    uint64_t vocab_hash = 0;
++    uint32_t count = 0;
++    uint32_t payload_hash = 0;
++  };
++  static_assert(sizeof(FileHeader) == 24, "SuffixMemory FileHeader must be 24 bytes");
++
++  explicit PersistentSuffixMemory(std::string persist_dir = {}, uint64_t vocab_hash = 0,
++                                  int flush_interval_s = kDefaultSuffixFlushIntervalSeconds,
++                                  bool allow_lazy_disk_load = true)
++      : persist_dir_(std::move(persist_dir)),
++        vocab_hash_(vocab_hash),
++        flush_interval_s_(flush_interval_s < 0 ? 0 : flush_interval_s),
++        allow_lazy_disk_load_(allow_lazy_disk_load) {}
++
++  ~PersistentSuffixMemory() {
++    try {
++      flush_all();
++    } catch (...) {
++      // Never throw from destructor during shutdown.
++    }
++  }
++
++  PersistentSuffixMemory(const PersistentSuffixMemory&) = delete;
++  PersistentSuffixMemory& operator=(const PersistentSuffixMemory&) = delete;
++
++  void set_allow_lazy_disk_load(bool on) { allow_lazy_disk_load_ = on; }
++  bool allow_lazy_disk_load() const { return allow_lazy_disk_load_; }
++  uint64_t vocab_hash() const { return vocab_hash_; }
++  const std::string& persist_dir() const { return persist_dir_; }
++  size_t tenant_count() const { return entries_.size(); }
++
++  size_t total_memory_bytes() const {
++    size_t total = 0;
++    for (const TenantEntry& e : entries_) total += e.ring.memory_bytes();
++    return total;
++  }
++
++  bool has_tenant(std::string_view tenant_ns) const {
++    return find_entry(tenant_ns) != nullptr;
++  }
++
++  size_t tenant_live_tokens(std::string_view tenant_ns) const {
++    const TenantEntry* e = find_entry(tenant_ns);
++    return e != nullptr ? e->ring.live_tokens() : 0;
++  }
++
++  // Ensures a tenant persisted on disk is loaded into RAM if not already
++  // resident (only when allow_lazy_disk_load_ is true, e.g. world == 1).
++  // Calling this at request admission keeps propose_from_memory() strictly
++  // const and disk-I/O-free on the hot decode path.
++  bool ensure_loaded(std::string_view tenant_ns) {
++    if (!is_valid_tenant_id(tenant_ns)) return false;
++    if (find_entry(tenant_ns) != nullptr) return true;
++    if (!allow_lazy_disk_load_ || persist_dir_.empty()) return false;
++    return load_tenant_file(tenant_ns);
++  }
++
++  // Lossless fallback proposal from tenant_ns's rolling token ring.
++  // Strictly const (zero LRU mutation, zero disk I/O) for TP4 safety and
++  // deterministic <20 us query latency.
++  LookupDraft propose_from_memory(std::string_view tenant_ns, const int32_t* recent, size_t recent_n,
++                                  int max_drafts, int nmin = kSuffixMemoryMinMatch,
++                                  int max_suffix = 64, int nstrong = 8) const {
++    if (!is_valid_tenant_id(tenant_ns)) return {};
++    const TenantEntry* e = find_entry(tenant_ns);
++    if (e == nullptr) return {};
++    return e->ring.propose(recent, recent_n, max_drafts, nmin, max_suffix, nstrong);
++  }
++
++  LookupDraft propose_from_memory(std::string_view tenant_ns, const std::vector<int32_t>& recent,
++                                  int max_drafts, int nmin = kSuffixMemoryMinMatch,
++                                  int max_suffix = 64, int nstrong = 8) const {
++    return propose_from_memory(tenant_ns, recent.data(), recent.size(), max_drafts, nmin,
++                               max_suffix, nstrong);
++  }
++
++  // Appends verified generated tokens from a completed request into tenant_ns's
++  // ring buffer and atomically persists at most once per flush_interval_s_.
++  void record_verified_tokens(std::string_view tenant_ns, const int64_t* tokens, size_t count) {
++    if (!is_valid_tenant_id(tenant_ns) || tokens == nullptr || count == 0) return;
++    TenantEntry& entry = touch_or_create(tenant_ns);
++    entry.ring.append_sequence(tokens, count);
++    entry.dirty = true;
++    maybe_persist(entry);
++  }
++
++  void record_verified_tokens(std::string_view tenant_ns, const std::vector<int64_t>& tokens) {
++    record_verified_tokens(tenant_ns, tokens.data(), tokens.size());
++  }
++
++  void record_verified_tokens(std::string_view tenant_ns, const int32_t* tokens, size_t count) {
++    if (!is_valid_tenant_id(tenant_ns) || tokens == nullptr || count == 0) return;
++    TenantEntry& entry = touch_or_create(tenant_ns);
++    entry.ring.append_sequence(tokens, count);
++    entry.dirty = true;
++    maybe_persist(entry);
++  }
++
++  void record_verified_tokens(std::string_view tenant_ns, const std::vector<int32_t>& tokens) {
++    record_verified_tokens(tenant_ns, tokens.data(), tokens.size());
++  }
++
++  // Loads up to kMaxTenants valid persisted tenant files from persist_dir_
++  // whose vocab_hash matches vocab_hash_. Returns the number of loaded tenants.
++  size_t load_all() {
++    if (persist_dir_.empty()) return 0;
++    std::error_code ec;
++    const std::filesystem::path dir(persist_dir_);
++    if (!std::filesystem::exists(dir, ec) || !std::filesystem::is_directory(dir, ec)) return 0;
++
++    struct Candidate {
++      std::string tenant;
++      std::filesystem::file_time_type mtime{};
++    };
++    std::vector<Candidate> files;
++    for (const auto& de : std::filesystem::directory_iterator(dir, ec)) {
++      if (ec) break;
++      if (!de.is_regular_file(ec)) continue;
++      const std::filesystem::path p = de.path();
++      if (p.extension() != ".bin") continue;
++      const std::string stem = p.stem().string();
++      if (!is_valid_tenant_id(stem)) continue;
++      const auto mt = de.last_write_time(ec);
++      files.push_back({stem, mt});
++    }
++    // Load oldest-to-newest among the kMaxTenants most-recently-modified files
++    // so LRU recency matches file modification order deterministically.
++    std::sort(files.begin(), files.end(), [](const Candidate& a, const Candidate& b) {
++      if (a.mtime != b.mtime) return a.mtime > b.mtime;
++      return a.tenant < b.tenant;
++    });
++    if (files.size() > kMaxTenants) files.resize(kMaxTenants);
++    std::reverse(files.begin(), files.end());
++
++    size_t loaded = 0;
++    for (const Candidate& c : files) {
++      if (load_tenant_file(c.tenant)) ++loaded;
++    }
++    return loaded;
++  }
++
++  // Atomically persists every dirty tenant ring to persist_dir_.
++  // Returns the number of tenant files written.
++  size_t flush_all() {
++    if (persist_dir_.empty()) return 0;
++    size_t written = 0;
++    for (TenantEntry& e : entries_) {
++      if (!e.dirty) continue;
++      if (persist_entry(e)) {
++        e.dirty = false;
++        e.has_flushed = true;
++        e.last_flush = std::chrono::steady_clock::now();
++        ++written;
++      }
++    }
++    return written;
++  }
++
++  uint64_t persist_writes() const { return persist_writes_; }
++
++  // Exports all resident tenant rings (in ascending LRU sequence order) into a
++  // compact binary snapshot for rank-0 -> peer warm synchronization.
++  std::string export_snapshot() const {
++    if (entries_.empty()) return {};
++    std::vector<const TenantEntry*> ordered;
++    ordered.reserve(entries_.size());
++    for (const TenantEntry& e : entries_) ordered.push_back(&e);
++    std::sort(ordered.begin(), ordered.end(), [](const TenantEntry* a, const TenantEntry* b) {
++      if (a->access_seq != b->access_seq) return a->access_seq < b->access_seq;
++      return a->tenant < b->tenant;
++    });
++
++    std::string out;
++    const uint32_t magic = kSnapshotMagic;
++    const uint32_t version = kSnapshotVersion;
++    const uint32_t count = static_cast<uint32_t>(ordered.size());
++    append_pod(&out, magic);
++    append_pod(&out, version);
++    append_pod(&out, vocab_hash_);
++    append_pod(&out, count);
++
++    std::vector<int32_t> toks;
++    for (const TenantEntry* e : ordered) {
++      e->ring.export_tokens(&toks);
++      const uint16_t name_len = static_cast<uint16_t>(e->tenant.size());
++      const uint32_t tok_count = static_cast<uint32_t>(toks.size());
++      append_pod(&out, name_len);
++      out.append(e->tenant.data(), e->tenant.size());
++      append_pod(&out, tok_count);
++      if (!toks.empty()) {
++        out.append(reinterpret_cast<const char*>(toks.data()),
++                   toks.size() * sizeof(int32_t));
++      }
++    }
++    return out;
++  }
++
++  // Replaces all resident state from rank 0's startup snapshot, guaranteeing
++  // bit-identical rings and LRU sequence order across all TP4 ranks.
++  void import_snapshot(std::string_view bytes) {
++    entries_.clear();
++    seq_ = 0;
++    if (bytes.empty()) return;
++    if (bytes.size() > kMaxSnapshotBytes)
++      throw std::runtime_error("suffix memory: snapshot exceeds size bound");
++    size_t off = 0;
++    const uint32_t magic = read_pod<uint32_t>(bytes, &off);
++    const uint32_t version = read_pod<uint32_t>(bytes, &off);
++    const uint64_t snap_vocab = read_pod<uint64_t>(bytes, &off);
++    const uint32_t count = read_pod<uint32_t>(bytes, &off);
++    if (magic != kSnapshotMagic || version != kSnapshotVersion)
++      throw std::runtime_error("suffix memory: invalid snapshot header");
++    if (snap_vocab != vocab_hash_)
++      throw std::runtime_error("suffix memory: snapshot vocab_hash mismatch");
++    if (count > kMaxTenants)
++      throw std::runtime_error("suffix memory: snapshot tenant count exceeds bound");
++
++    std::vector<int32_t> toks;
++    for (uint32_t i = 0; i < count; ++i) {
++      const uint16_t name_len = read_pod<uint16_t>(bytes, &off);
++      if (name_len == 0 || off + name_len > bytes.size())
++        throw std::runtime_error("suffix memory: truncated tenant name in snapshot");
++      const std::string name(bytes.data() + off, name_len);
++      off += name_len;
++      if (!is_valid_tenant_id(name))
++        throw std::runtime_error("suffix memory: invalid tenant name in snapshot");
++      const uint32_t tok_count = read_pod<uint32_t>(bytes, &off);
++      if (tok_count > kTokensPerTenant)
++        throw std::runtime_error("suffix memory: tenant token count exceeds bound");
++      const size_t tok_bytes = static_cast<size_t>(tok_count) * sizeof(int32_t);
++      if (off + tok_bytes > bytes.size())
++        throw std::runtime_error("suffix memory: truncated token payload in snapshot");
++      toks.resize(tok_count);
++      if (tok_bytes > 0) std::memcpy(toks.data(), bytes.data() + off, tok_bytes);
++      off += tok_bytes;
++
++      TenantEntry& entry = touch_or_create(name);
++      entry.ring.import_tokens(toks.data(), toks.size());
++      entry.dirty = false;
++      entry.has_flushed = true;
++      entry.last_flush = std::chrono::steady_clock::now();
++    }
++    if (off != bytes.size())
++      throw std::runtime_error("suffix memory: trailing bytes in snapshot");
++  }
++
++  // Deterministic content + LRU-order digest across all resident tenants.
++  uint64_t digest() const {
++    uint64_t h = 0xcbf29ce484222325ull;
++    std::vector<const TenantEntry*> ordered;
++    ordered.reserve(entries_.size());
++    for (const TenantEntry& e : entries_) ordered.push_back(&e);
++    std::sort(ordered.begin(), ordered.end(), [](const TenantEntry* a, const TenantEntry* b) {
++      if (a->access_seq != b->access_seq) return a->access_seq < b->access_seq;
++      return a->tenant < b->tenant;
++    });
++    for (const TenantEntry* e : ordered) {
++      for (const char c : e->tenant) {
++        h ^= static_cast<unsigned char>(c);
++        h *= 0x100000001b3ull;
++      }
++      h ^= 0xFFu;
++      h *= 0x100000001b3ull;
++      h = e->ring.fold_digest(h);
++    }
++    return h;
++  }
++
++ private:
++  struct TenantEntry {
++    std::string tenant;
++    TenantSuffixRing ring;
++    uint64_t access_seq = 0;
++    bool dirty = false;
++    bool has_flushed = false;
++    std::chrono::steady_clock::time_point last_flush{};
++  };
++
++  TenantEntry* find_entry(std::string_view tenant_ns) {
++    for (TenantEntry& e : entries_) {
++      if (e.tenant == tenant_ns) return &e;
++    }
++    return nullptr;
++  }
++
++  const TenantEntry* find_entry(std::string_view tenant_ns) const {
++    for (const TenantEntry& e : entries_) {
++      if (e.tenant == tenant_ns) return &e;
++    }
++    return nullptr;
++  }
++
++  TenantEntry& touch_or_create(std::string_view tenant_ns) {
++    if (TenantEntry* existing = find_entry(tenant_ns)) {
++      existing->access_seq = ++seq_;
++      return *existing;
++    }
++    if (entries_.size() < kMaxTenants) {
++      entries_.emplace_back();
++      TenantEntry& e = entries_.back();
++      e.tenant = std::string(tenant_ns);
++      e.access_seq = ++seq_;
++      return e;
++    }
++    // Evict deterministic LRU entry (smallest access_seq, tie-break by name).
++    auto victim = entries_.begin();
++    for (auto it = entries_.begin() + 1; it != entries_.end(); ++it) {
++      if (it->access_seq < victim->access_seq ||
++          (it->access_seq == victim->access_seq && it->tenant < victim->tenant)) {
++        victim = it;
++      }
++    }
++    if (victim->dirty && !persist_dir_.empty()) {
++      (void)persist_entry(*victim);
++    }
++    victim->tenant = std::string(tenant_ns);
++    victim->ring.clear();
++    victim->access_seq = ++seq_;
++    victim->dirty = false;
++    victim->has_flushed = false;
++    victim->last_flush = {};
++    return *victim;
++  }
++
++  void maybe_persist(TenantEntry& entry) {
++    if (persist_dir_.empty() || !entry.dirty) return;
++    const auto now = std::chrono::steady_clock::now();
++    if (entry.has_flushed &&
++        std::chrono::duration_cast<std::chrono::seconds>(now - entry.last_flush).count() <
++            flush_interval_s_) {
++      return;
++    }
++    if (persist_entry(entry)) {
++      entry.dirty = false;
++      entry.has_flushed = true;
++      entry.last_flush = now;
++    }
++  }
++
++  bool persist_entry(const TenantEntry& entry) {
++    if (persist_dir_.empty() || !is_valid_tenant_id(entry.tenant)) return false;
++    std::error_code ec;
++    const std::filesystem::path dir(persist_dir_);
++    std::filesystem::create_directories(dir, ec);
++    if (ec) return false;
++
++    std::vector<int32_t> toks;
++    entry.ring.export_tokens(&toks);
++
++    FileHeader hdr;
++    hdr.magic = kFileMagic;
++    hdr.version = kFileVersion;
++    hdr.vocab_hash = vocab_hash_;
++    hdr.count = static_cast<uint32_t>(toks.size());
++    hdr.payload_hash = hash_payload(toks.data(), toks.size());
++
++    const std::filesystem::path final_path = dir / (entry.tenant + ".bin");
++    const std::filesystem::path tmp_path =
++        dir / (entry.tenant + ".bin.tmp." + std::to_string(static_cast<long long>(::getpid())));
++
++    std::FILE* f = std::fopen(tmp_path.c_str(), "wb");
++    if (f == nullptr) return false;
++    bool ok = std::fwrite(&hdr, sizeof(hdr), 1, f) == 1;
++    if (ok && !toks.empty()) {
++      ok = std::fwrite(toks.data(), sizeof(int32_t), toks.size(), f) == toks.size();
++    }
++    if (ok) ok = std::fflush(f) == 0;
++    const bool closed = std::fclose(f) == 0;
++    ok = ok && closed;
++    if (!ok) {
++      std::filesystem::remove(tmp_path, ec);
++      return false;
++    }
++    std::filesystem::rename(tmp_path, final_path, ec);
++    if (ec) {
++      std::filesystem::remove(tmp_path, ec);
++      return false;
++    }
++    ++persist_writes_;
++    return true;
++  }
++
++  bool load_tenant_file(std::string_view tenant_ns) {
++    if (persist_dir_.empty() || !is_valid_tenant_id(tenant_ns)) return false;
++    const std::filesystem::path path =
++        std::filesystem::path(persist_dir_) / (std::string(tenant_ns) + ".bin");
++    std::error_code ec;
++    if (!std::filesystem::is_regular_file(path, ec)) return false;
++    const uintmax_t file_size = std::filesystem::file_size(path, ec);
++    if (ec || file_size < sizeof(FileHeader)) return false;
++
++    std::FILE* f = std::fopen(path.c_str(), "rb");
++    if (f == nullptr) return false;
++    FileHeader hdr;
++    const bool hdr_ok = std::fread(&hdr, sizeof(hdr), 1, f) == 1;
++    if (!hdr_ok || hdr.magic != kFileMagic || hdr.version != kFileVersion ||
++        hdr.vocab_hash != vocab_hash_ || hdr.count > kTokensPerTenant) {
++      std::fclose(f);
++      return false;
++    }
++    const uintmax_t expected_size =
++        sizeof(FileHeader) + static_cast<uintmax_t>(hdr.count) * sizeof(int32_t);
++    if (file_size != expected_size) {
++      std::fclose(f);
++      return false;
++    }
++    std::vector<int32_t> toks(hdr.count);
++    const bool body_ok =
++        hdr.count == 0 || std::fread(toks.data(), sizeof(int32_t), hdr.count, f) == hdr.count;
++    std::fclose(f);
++    if (!body_ok) return false;
++    if (hash_payload(toks.data(), toks.size()) != hdr.payload_hash) return false;
++
++    TenantEntry& entry = touch_or_create(tenant_ns);
++    entry.ring.import_tokens(toks.data(), toks.size());
++    entry.dirty = false;
++    entry.has_flushed = true;
++    entry.last_flush = std::chrono::steady_clock::now();
++    return true;
++  }
++
++  static uint32_t hash_payload(const int32_t* data, size_t n) {
++    uint32_t h = 0x811c9dc5u;
++    const auto* bytes = reinterpret_cast<const unsigned char*>(data);
++    const size_t len = n * sizeof(int32_t);
++    for (size_t i = 0; i < len; ++i) {
++      h ^= bytes[i];
++      h *= 0x01000193u;
++    }
++    return h;
++  }
++
++  template <class T>
++  static void append_pod(std::string* out, const T& v) {
++    out->append(reinterpret_cast<const char*>(&v), sizeof(T));
++  }
++
++  template <class T>
++  static T read_pod(std::string_view bytes, size_t* off) {
++    if (*off + sizeof(T) > bytes.size())
++      throw std::runtime_error("suffix memory: truncated snapshot");
++    T v{};
++    std::memcpy(&v, bytes.data() + *off, sizeof(T));
++    *off += sizeof(T);
++    return v;
++  }
++
++  std::string persist_dir_;
++  uint64_t vocab_hash_ = 0;
++  int flush_interval_s_ = kDefaultSuffixFlushIntervalSeconds;
++  bool allow_lazy_disk_load_ = true;
++  uint64_t seq_ = 0;
++  uint64_t persist_writes_ = 0;
++  std::vector<TenantEntry> entries_;
++};
++
++}  // namespace dgpp
 diff --git a/src/engine/tp_bus.hpp b/src/engine/tp_bus.hpp
 index 768f2d9..970f2c9 100644
 --- a/src/engine/tp_bus.hpp
@@ -2716,6 +3826,152 @@ index 6188e39..cf28726 100644
    bool graph_record_end(std::string* error);
    bool graph_replay_arm(std::string* error, int variant = 0);
    // %globaltimer - CLOCK_MONOTONIC, calibrated at start() (bus_kernel.hpp).
+diff --git a/src/sched/scheduler.cpp b/src/sched/scheduler.cpp
+index eccc588..e5f6d48 100644
+--- a/src/sched/scheduler.cpp
++++ b/src/sched/scheduler.cpp
+@@ -620,6 +620,7 @@ int Scheduler::admit_prepare(int arrival) {
+   engine_->configure_logprobs(slot, r.spec.logprobs);
+   engine_->configure_constraint(slot, r.spec.grammar);
+   engine_->configure_logit_bias(slot, r.spec.logit_bias);
++  engine_->configure_suffix_tenant(slot, r.spec.suffix_tenant);
+   // The slot is taken for the group's other members' free_slot() scans.
+   slots_[static_cast<size_t>(slot)] = arrival;
+   engine_->prefill_monitor()->begin(slot, r.spec.id, static_cast<int64_t>(r.spec.prompt.size()));
+@@ -1437,6 +1438,11 @@ void Scheduler::retire(int arrival, Result::Status status,
+       emit_prefix(r.spec.id, "drop", position, slot);
+     }
+   }
++  if (!r.spec.suffix_tenant.empty() && status == Result::Status::kDone &&
++      reason != Result::Reason::kCancelled && reason != Result::Reason::kPoolExhausted &&
++      !r.generated.empty()) {
++    engine_->record_suffix_memory(r.spec.suffix_tenant, r.generated);
++  }
+   r.state = State::kTerminal;
+   Result& res = results_[static_cast<size_t>(arrival)];
+   res.status = status;
+@@ -1444,6 +1450,22 @@ void Scheduler::retire(int arrival, Result::Status status,
+   res.slot = r.slot;
+   res.steps_done = r.steps_done;
+   res.generated = std::move(r.generated);
++  {
++    uint64_t drafted = 0;
++    uint64_t accepted = 0;
++    for (int p = 0; p < acceptance.depth && p < 8; ++p) {
++      drafted += acceptance.attempts[p];
++      accepted += acceptance.accepts[p];
++    }
++    res.spec.verify_steps =
++        acceptance.verify_steps > 0
++            ? acceptance.verify_steps
++            : (acceptance.depth > 0 ? static_cast<uint64_t>(r.decode_passes) : 0);
++    res.spec.drafted_tokens = drafted;
++    res.spec.accepted_tokens = accepted;
++    res.spec.rejected_positions = drafted >= accepted ? drafted - accepted : 0;
++    res.spec.lookup_hits = acceptance.lookup_hits;
++  }
+   r.slot = -1;
+   ++retired_;
+   if (observer_) observer_->on_retire(r.spec.id, res);
+@@ -1496,6 +1518,7 @@ void Scheduler::release_retired(Request& r, Result& res) {
+   PrefixCache::Images().swap(r.cache_images);
+   std::vector<int64_t>().swap(r.spec.boundaries);
+   std::vector<LogitBias>().swap(r.spec.logit_bias);
++  std::string().swap(r.spec.suffix_tenant);
+   r.spec.grammar = text::GrammarSpec{};
+   std::vector<int64_t>().swap(r.cuts);
+   std::vector<uint64_t>().swap(r.cut_hashes);
+diff --git a/src/sched/scheduler.hpp b/src/sched/scheduler.hpp
+index f8f216a..bf10ddc 100644
+--- a/src/sched/scheduler.hpp
++++ b/src/sched/scheduler.hpp
+@@ -28,6 +28,7 @@
+ #include <optional>
+ #include <stdexcept>
+ #include <string>
++#include <string_view>
+ #include <vector>
+ 
+ #include "sched/disk_cache.hpp"
+@@ -164,6 +165,11 @@ class SchedulerEngine {
+     uint64_t lookup_fused = 0;
+     uint64_t lookup_agree_fused = 0;
+     uint64_t lookup_sampled_fused = 0;
++    // Per-slot / engine-wide speculative verify telemetry (M1):
++    // verify_steps counts decode verify passes executed; lookup_hits counts
++    // verify steps where a lookup_draft match fused/proposed accepted drafts.
++    uint64_t verify_steps = 0;
++    uint64_t lookup_hits = 0;
+   };
+   // Last launched decode graph, retained while idle; counters since startup.
+   struct DecodeBatchStats {
+@@ -586,6 +592,47 @@ class SchedulerEngine {
+   // the slab fresh.
+   virtual std::string disk_candidate_digest() const { return "0"; }
+   virtual void disk_adopt(bool keep) { (void)keep; }
++
++  // ---- cross-session persistent suffix draft memory (M2) --------------------
++  // Every rank configures the same sanitized tenant namespace (`""` = off) on
++  // the slot at admission, and records verified output tokens at normal
++  // retirement in lockstep. On world > 1 startup, rank 0 exports its loaded
++  // snapshot into the journal warm record and peers import it identically.
++  virtual void configure_suffix_tenant(int req, const std::string& tenant_ns) {
++    (void)req;
++    (void)tenant_ns;
++  }
++  virtual void record_suffix_memory(const std::string& tenant_ns,
++                                    const std::vector<int64_t>& tokens) {
++    (void)tenant_ns;
++    (void)tokens;
++  }
++  virtual std::string export_suffix_memory_snapshot() const { return {}; }
++  virtual void import_suffix_memory_snapshot(std::string_view snapshot) {
++    (void)snapshot;
++  }
++};
++
++// Per-request speculative decoding telemetry reported in usage.mirage_spec (M1).
++struct SpecTelemetry {
++  uint64_t verify_steps = 0;
++  uint64_t accepted_tokens = 0;
++  uint64_t rejected_positions = 0;
++  uint64_t drafted_tokens = 0;
++  uint64_t lookup_hits = 0;
++
++  double avg_tau() const {
++    return verify_steps > 0
++               ? 1.0 + static_cast<double>(accepted_tokens) / static_cast<double>(verify_steps)
++               : 0.0;
++  }
++  void add(const SpecTelemetry& o) {
++    verify_steps += o.verify_steps;
++    accepted_tokens += o.accepted_tokens;
++    rejected_positions += o.rejected_positions;
++    drafted_tokens += o.drafted_tokens;
++    lookup_hits += o.lookup_hits;
++  }
+ };
+ 
+ // One request, in arrival (manifest) order. `prompt` ids are validated by
+@@ -636,6 +683,10 @@ struct SchedulerRequest {
+   // engine on every rank; rides the journal.
+   std::vector<LogitBias> logit_bias;
+   std::vector<ImageInput> images;
++  // Sanitized cross-session suffix draft memory namespace ("" = disabled/off,
++  // "shared" = shared pool, "<tenant_id>" = strictly isolated tenant). Rides
++  // the admission journal so every TP rank sees the exact same namespace.
++  std::string suffix_tenant;
+ };
+ 
+ // The bounded admission queue at capacity (submit() only). A load-shed
+@@ -734,6 +785,7 @@ class Scheduler {
+     int slot = -1;          // engine slot used; -1 while queued
+     int steps_done = 0;     // tokens generated (prefill pick included)
+     std::vector<int64_t> generated;
++    SpecTelemetry spec;
+   };
+ 
+   // The /v1/metrics snapshot.
 diff --git a/src/serve/api_name.hpp b/src/serve/api_name.hpp
 index ed4426f..b959394 100644
 --- a/src/serve/api_name.hpp
@@ -2754,10 +4010,52 @@ index 3353af1..add5b9c 100644
    return c;
  }
 diff --git a/src/serve/fabric_serve.cpp b/src/serve/fabric_serve.cpp
-index 75cce78..39b3415 100644
+index 75cce78..f3d4424 100644
 --- a/src/serve/fabric_serve.cpp
 +++ b/src/serve/fabric_serve.cpp
-@@ -1065,7 +1065,7 @@ JournalRecord decode_journal_line(std::string_view line) {
+@@ -17,6 +17,7 @@
+ #include "common/base64.hpp"
+ #include "common/bf16_residency.hpp"
+ #include "common/log.hpp"
++#include "engine/suffix_memory.hpp"
+ #include "kernels/latent_format.hpp"
+ #include "loaders/minijson.hpp"
+ #include "serve/json_out.hpp"
+@@ -178,6 +179,10 @@ std::string encode_journal_tick(const GenerationService::PassEvents& events) {
+         out += ",\"ck\":";
+         append_json_string(&out, r.cache_key);
+       }
++      if (!r.suffix_tenant.empty()) {
++        out += ",\"st\":";
++        append_json_string(&out, r.suffix_tenant);
++      }
+       if (!r.images.empty()) {
+         validate_image_inputs(r.images, r.prompt.size(), true);
+         out += ",\"images\":[";
+@@ -447,7 +452,8 @@ std::vector<dgpp::sched::Scheduler::DiskCommit> DiskCommitCollector::take_ready(
+ }
+ std::string encode_journal_warm(const dgpp::sched::AdmissionPolicy& policy,
+                                 int prefix_slots,
+-                                const std::string& config_digest, bool disk_adopt) {
++                                const std::string& config_digest, bool disk_adopt,
++                                const std::string& suffix_snapshot) {
+   std::string out = "{\"op\":\"warm\",\"adm\":" +
+                     std::to_string(static_cast<int>(policy.mode)) +
+                     ",\"win\":" + std::to_string(policy.window_tokens) +
+@@ -472,6 +478,12 @@ std::string encode_journal_warm(const dgpp::sched::AdmissionPolicy& policy,
+   }
+   // The NVMe cache's previous index: every rank adopts it, or none does.
+   if (disk_adopt) out += ",\"da\":1";
++  // Cross-session suffix draft memory snapshot (M2): rank 0's authoritative
++  // startup state so all TP ranks begin tick 0 bit-identically.
++  if (!suffix_snapshot.empty()) {
++    out += ",\"sm\":";
++    append_json_string(&out, encode_base64(suffix_snapshot));
++  }
+   out.push_back('}');
+   return out;
+ }
+@@ -1065,7 +1077,7 @@ JournalRecord decode_journal_line(std::string_view line) {
          (s.prefill_window != "flash" && s.prefill_window != "scalar") ||
          (s.decode_window != "flash" && s.decode_window != "scalar") ||
          (s.collective_transport != "write" && s.collective_transport != "flag" &&
@@ -2766,11 +4064,197 @@ index 75cce78..39b3415 100644
          (s.embed_sharding != "replicated" && s.embed_sharding != "vocab") ||
          (s.mtp_head != "checkpoint" && s.mtp_head != "fp8") ||
          (s.prefill_attention != "bf16" && s.prefill_attention != "fp8") ||
+@@ -1144,6 +1156,12 @@ JournalRecord decode_journal_line(std::string_view line) {
+         throw std::runtime_error("journal: warm record with a bad config digest");
+       rec.config_digest = std::string(cfg->as_string());
+     }
++    if (const dgpp::minijson::Value* sm = v.find("sm")) {
++      if (!sm->is_string() || sm->as_string().empty())
++        throw std::runtime_error("journal: warm record with a bad suffix memory snapshot");
++      const auto decoded = decode_base64(sm->as_string(), dgpp::PersistentSuffixMemory::kMaxSnapshotBytes);
++      rec.suffix_snapshot.assign(decoded.begin(), decoded.end());
++    }
+     return rec;
+   }
+   if (op != "tick")
+@@ -1206,6 +1224,11 @@ JournalRecord decode_journal_line(std::string_view line) {
+           throw std::runtime_error("journal: submit '" + r.id + "' has a bad cache key");
+         r.cache_key = std::string(ck->as_string());
+       }
++      if (const dgpp::minijson::Value* st = item.find("st")) {
++        if (!st->is_string() || !dgpp::is_valid_tenant_id(st->as_string()))
++          throw std::runtime_error("journal: submit '" + r.id + "' has a bad suffix tenant");
++        r.suffix_tenant = std::string(st->as_string());
++      }
+ 
+       if (const auto* images = item.find("images")) {
+         if (!images->is_array() || images->items().size() > r.prompt.size())
+@@ -1839,7 +1862,8 @@ bool wait_journal_settings(JournalReader* reader,
+ bool wait_journal_warm(JournalReader* reader,
+                        const std::function<bool()>& should_stop,
+                        dgpp::sched::AdmissionPolicy* policy, int* prefix_slots,
+-                       std::string* config_digest, bool* disk_adopt) {
++                       std::string* config_digest, bool* disk_adopt,
++                       std::string* suffix_snapshot) {
+   std::string line;
+   if (!reader->read_line(should_stop, &line)) {
+     DGPP_LOG_INFO("journal: rank 0's stream ended before the warm record — "
+@@ -1859,6 +1883,7 @@ bool wait_journal_warm(JournalReader* reader,
+   if (prefix_slots != nullptr) *prefix_slots = rec.prefix_slots;
+   if (config_digest != nullptr) *config_digest = rec.config_digest;
+   if (disk_adopt != nullptr) *disk_adopt = rec.disk_adopt;
++  if (suffix_snapshot != nullptr) *suffix_snapshot = rec.suffix_snapshot;
+   return true;
+ }
+ 
+diff --git a/src/serve/fabric_serve.hpp b/src/serve/fabric_serve.hpp
+index d99175f..78b4a43 100644
+--- a/src/serve/fabric_serve.hpp
++++ b/src/serve/fabric_serve.hpp
+@@ -113,7 +113,8 @@ std::string encode_journal_warm(
+     const dgpp::sched::AdmissionPolicy& policy = dgpp::sched::AdmissionPolicy{},
+     int prefix_slots = 0,
+     const std::string& config_digest = "",
+-    bool disk_adopt = false);
++    bool disk_adopt = false,
++    const std::string& suffix_snapshot = "");
+ 
+ // The settings record (2026-09-06, the productionizing pass): what rank 0
+ // pushes to every peer over the journal BEFORE anything builds — the first
+@@ -268,6 +269,7 @@ struct JournalRecord {
+   int prefix_slots = 0;          // warm: rank 0's prefix cache slots
+   std::string config_digest;     // warm: rank 0's effective-config digest ("cfg", 2026-09-06)
+   bool disk_adopt = false;       // warm: the world adopts its previous NVMe cache index ("da")
++  std::string suffix_snapshot;   // warm: rank 0's loaded suffix memory snapshot ("sm", M2)
+   bool has_prefix_digest = false;  // tick: rank 0's digest rode along
+   uint64_t prefix_digest = 0;
+   bool has_op_digest = false;      // tick: rank 0's op-stream fold rode along
+@@ -440,7 +442,8 @@ bool wait_journal_warm(JournalReader* reader,
+                        dgpp::sched::AdmissionPolicy* policy = nullptr,
+                        int* prefix_slots = nullptr,
+                        std::string* config_digest = nullptr,
+-                       bool* disk_adopt = nullptr);
++                       bool* disk_adopt = nullptr,
++                       std::string* suffix_snapshot = nullptr);
+ // The peer's first read (2026-09-06): rank 0's settings record, sent right
+ // after the journal star forms and before either side builds a model.
+ // Returns false when the stream ended or a stop arrived first; throws when
 diff --git a/src/serve/generation_service.cpp b/src/serve/generation_service.cpp
-index 203d1a3..0759cc2 100644
+index 203d1a3..c23c258 100644
 --- a/src/serve/generation_service.cpp
 +++ b/src/serve/generation_service.cpp
-@@ -1186,7 +1186,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
+@@ -20,6 +20,7 @@
+ #include <utility>
+ 
+ #include "common/log.hpp"
++#include "engine/suffix_memory.hpp"
+ #include "serve/json_out.hpp"
+ #include "serve/utf8.hpp"
+ 
+@@ -134,10 +135,12 @@ void append_timings(std::string* out, int prompt_tokens, int cached_tokens,
+ 
+ // The usage object, with the details OpenAI reports:
+ // prompt_tokens_details.cached_tokens — the prompt tokens the prefix cache
+-// served (the attach position) — and completion_tokens_details.
+-// reasoning_tokens — the generated ids that went to reasoning.
++// served (the attach position) — completion_tokens_details.reasoning_tokens —
++// the generated ids that went to reasoning — and mirage_spec (M1) carrying
++// real per-request host-side speculative decode telemetry.
+ void append_usage(std::string* out, int prompt_tokens, int completion_tokens,
+-                  int cached_tokens, int reasoning_tokens) {
++                  int cached_tokens, int reasoning_tokens,
++                  const dgpp::sched::SpecTelemetry& spec) {
+   out->append("\"usage\":{\"prompt_tokens\":");
+   append_json_int(out, prompt_tokens);
+   out->append(",\"completion_tokens\":");
+@@ -148,9 +151,29 @@ void append_usage(std::string* out, int prompt_tokens, int completion_tokens,
+   append_json_int(out, cached_tokens);
+   out->append("},\"completion_tokens_details\":{\"reasoning_tokens\":");
+   append_json_int(out, reasoning_tokens);
++  out->append("},\"mirage_spec\":{\"verify_steps\":");
++  append_json_int(out, static_cast<int64_t>(spec.verify_steps));
++  out->append(",\"accepted_tokens\":");
++  append_json_int(out, static_cast<int64_t>(spec.accepted_tokens));
++  out->append(",\"rejected_positions\":");
++  append_json_int(out, static_cast<int64_t>(spec.rejected_positions));
++  out->append(",\"drafted_tokens\":");
++  append_json_int(out, static_cast<int64_t>(spec.drafted_tokens));
++  out->append(",\"lookup_hits\":");
++  append_json_int(out, static_cast<int64_t>(spec.lookup_hits));
++  out->append(",\"avg_tau\":");
++  append_json_float(out, spec.avg_tau());
+   out->append("}}");
+ }
+ 
++std::string resolve_request_suffix_tenant(const HttpRequest& req) {
++  const std::string* tenant = req.header("X-Mirage-Tenant");
++  if (tenant == nullptr || tenant->empty()) return {};
++  const std::string* mode = req.header("X-Mirage-Learning-Mode");
++  return dgpp::resolve_suffix_tenant(*tenant, mode != nullptr ? std::string_view(*mode)
++                                                              : std::string_view{});
++}
++
+ // The chat.completion.chunk preamble: id/object/created/model.
+ void append_chunk_preamble(std::string* out, const std::string& id,
+                            int64_t created, const std::string& model) {
+@@ -261,7 +284,8 @@ std::string chat_chunk_final(const std::string& id, int64_t created,
+ std::string chat_chunk_usage(const std::string& id, int64_t created,
+                              const std::string& model, int prompt_tokens,
+                              int completion_tokens, int cached_tokens,
+-                             int reasoning_tokens) {
++                             int reasoning_tokens,
++                             const dgpp::sched::SpecTelemetry& spec) {
+   std::string out;
+   out.append("{\"id\":");
+   append_json_string(&out, id);
+@@ -271,7 +295,7 @@ std::string chat_chunk_usage(const std::string& id, int64_t created,
+   append_json_string(&out, model);
+   out.append(",\"system_fingerprint\":null,\"choices\":[],");
+   append_usage(&out, prompt_tokens, completion_tokens, cached_tokens,
+-               reasoning_tokens);
++               reasoning_tokens, spec);
+   out.push_back('}');
+   return out;
+ }
+@@ -298,7 +322,8 @@ std::string chat_completion_body(const std::string& id, int64_t created,
+                                  const std::string& model,
+                                  const std::string& choices_json,
+                                  int prompt_tokens, int completion_tokens,
+-                                 int cached_tokens, int reasoning_tokens) {
++                                 int cached_tokens, int reasoning_tokens,
++                                 const dgpp::sched::SpecTelemetry& spec) {
+   std::string out;
+   out.append("{\"id\":");
+   append_json_string(&out, id);
+@@ -310,7 +335,7 @@ std::string chat_completion_body(const std::string& id, int64_t created,
+   out.append(choices_json);
+   out.append("],");
+   append_usage(&out, prompt_tokens, completion_tokens, cached_tokens,
+-               reasoning_tokens);
++               reasoning_tokens, spec);
+   out.push_back('}');
+   return out;
+ }
+@@ -381,7 +406,8 @@ std::string text_completion_body(const std::string& id, int64_t created,
+                                  const std::string& model,
+                                  const std::string& choices_json,
+                                  int prompt_tokens, int completion_tokens,
+-                                 int cached_tokens) {
++                                 int cached_tokens,
++                                 const dgpp::sched::SpecTelemetry& spec) {
+   std::string out;
+   out.append("{\"id\":");
+   append_json_string(&out, id);
+@@ -392,7 +418,7 @@ std::string text_completion_body(const std::string& id, int64_t created,
+   out.append(",\"system_fingerprint\":null,\"choices\":[");
+   out.append(choices_json);
+   out.append("],");
+-  append_usage(&out, prompt_tokens, completion_tokens, cached_tokens, 0);
++  append_usage(&out, prompt_tokens, completion_tokens, cached_tokens, 0, spec);
+   out.push_back('}');
+   return out;
+ }
+@@ -1186,7 +1212,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
        const auto* custom = tool.find("custom");
        if (!custom || !custom->is_object()) return refuse("custom must be an object", where);
        const auto* name = custom->find("name");
@@ -2779,7 +4263,7 @@ index 203d1a3..0759cc2 100644
        std::string description;
        if (const auto* d = custom->find("description")) {
          if (!d->is_string()) return refuse("description must be a string", where + ".description");
-@@ -1239,7 +1239,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
+@@ -1239,7 +1265,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
    std::vector<std::string> tool_names;
    if (tools != nullptr) {
      if (!tools->is_array()) return refuse("tools must be an array", "tools");
@@ -2788,7 +4272,7 @@ index 203d1a3..0759cc2 100644
      for (size_t i = 0; i < tools->items().size(); ++i) {
        const Value& t = tools->items()[i];
        const std::string where = "tools[" + std::to_string(i) + "]";
-@@ -1256,7 +1256,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
+@@ -1256,7 +1282,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
        const Value* name = def.find("name");
        if (!api_name_ok(name))
          return refuse(where + ".function.name is required and must be a "
@@ -2797,7 +4281,7 @@ index 203d1a3..0759cc2 100644
                        where + ".function.name");
        const Value* params = def.find("parameters");
        if (std::find(tool_names.begin(), tool_names.end(), name->as_string()) != tool_names.end())
-@@ -1523,7 +1523,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
+@@ -1523,7 +1549,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
                          "response_format.json_schema");
          const Value* name = js->find("name");
          if (!api_name_ok(name))
@@ -2806,6 +4290,75 @@ index 203d1a3..0759cc2 100644
                          "letters, digits, underscores or dashes",
                          "response_format.json_schema.name");
          const Value* strict_v = js->find("strict");
+@@ -2526,6 +2552,7 @@ void GenerationService::prepare_chat_completions(const HttpRequest& req,
+   group->n = n;
+   group->choices.resize(static_cast<size_t>(n));
+   const std::vector<int64_t> boundaries = prompt_boundaries(prompt);
++  const std::string suffix_tenant = resolve_request_suffix_tenant(req);
+   const auto arrived = w.arrived;
+   std::vector<std::shared_ptr<StreamRecord>> records;
+   std::vector<SchedulerRequest> requests;
+@@ -2575,6 +2602,7 @@ void GenerationService::prepare_chat_completions(const HttpRequest& req,
+     sr.logprobs = logprobs;
+     sr.grammar = plan.grammar;
+     sr.logit_bias = logit_bias;
++    sr.suffix_tenant = suffix_tenant;
+     records.push_back(std::move(record));
+     requests.push_back(std::move(sr));
+   }
+@@ -2780,6 +2808,7 @@ void GenerationService::prepare_completions(const HttpRequest& req,
+   sr.seed = seed.value_or(0);
+   sr.logprobs = logprobs;
+   sr.logit_bias = logit_bias;
++  sr.suffix_tenant = resolve_request_suffix_tenant(req);
+   record->logprobs = logprobs;
+   record->arrived = w.arrived;
+   w.needs_seed = !seed.has_value();
+@@ -4004,6 +4033,7 @@ void GenerationService::on_retire(const std::string& id,
+       if (r->group) {
+         r->group->completion_tokens += r->completion_tokens;
+         r->group->reasoning_tokens += r->reasoning_tokens;
++        r->group->spec.add(result.spec);
+         if (r->choice == 0)
+           r->group->cached_tokens =
+               r->prefix_hit ? static_cast<int>(r->prefix_position) : 0;
+@@ -4372,7 +4402,7 @@ void GenerationService::pump_records() {
+           if (r->include_usage) {
+             std::string usage = chat_chunk_usage(
+                 r->id, r->created_unix, r->model, r->prompt_tokens,
+-                g.completion_tokens, g.cached_tokens, g.reasoning_tokens);
++                g.completion_tokens, g.cached_tokens, g.reasoning_tokens, g.spec);
+             append_group_timings(*r, &usage);
+             write_stream_event(*r, std::move(usage), true);
+           }
+@@ -4441,11 +4471,13 @@ void GenerationService::pump_records() {
+                                              joined, r->prompt_tokens,
+                                              g.completion_tokens,
+                                              g.cached_tokens,
+-                                             g.reasoning_tokens)
++                                             g.reasoning_tokens,
++                                             g.spec)
+                       : text_completion_body(r->id, r->created_unix, r->model,
+                                              joined, r->prompt_tokens,
+                                              g.completion_tokens,
+-                                             g.cached_tokens);
++                                             g.cached_tokens,
++                                             g.spec);
+           append_group_timings(*r, &response);
+           response.pop_back();
+           if (r->report_service_tier) response.append(",\"service_tier\":\"default\"");
+diff --git a/src/serve/generation_service.hpp b/src/serve/generation_service.hpp
+index 51565cc..0944b5e 100644
+--- a/src/serve/generation_service.hpp
++++ b/src/serve/generation_service.hpp
+@@ -477,6 +477,7 @@ class GenerationService : public HttpHandler,
+     int completion_tokens = 0;   // summed over the choices
+     int reasoning_tokens = 0;
+     int cached_tokens = 0;       // choice 0's prefix-cache attach position
++    dgpp::sched::SpecTelemetry spec;  // aggregated speculative telemetry (M1)
+     // Response-only timings, written on the engine thread under mutex_.
+     // Prompt time is choice 0's admission to first token. Decode spans the
+     // earliest first token to the last token across all choices.
 diff --git a/src/serve/responses.cpp b/src/serve/responses.cpp
 index 3b3aac1..f829576 100644
 --- a/src/serve/responses.cpp
@@ -2819,3 +4372,831 @@ index 3b3aac1..f829576 100644
      Members definition{{"name", Value::make_owned_string(wire)}};
      if (!space.empty()) {
        std::string description = std::string(space) + "." + name;
+diff --git a/tests/host/serve_test.cpp b/tests/host/serve_test.cpp
+index 32011ad..d43f97e 100644
+--- a/tests/host/serve_test.cpp
++++ b/tests/host/serve_test.cpp
+@@ -1139,7 +1139,10 @@ DGPP_TEST(serve_chatStream_chunkLifecycleInOrder) {
+       resp.find("\"choices\":[],\"usage\":{\"prompt_tokens\":5,"
+                 "\"completion_tokens\":3,\"total_tokens\":8,"
+                 "\"prompt_tokens_details\":{\"cached_tokens\":0},"
+-                "\"completion_tokens_details\":{\"reasoning_tokens\":0}},"
++                "\"completion_tokens_details\":{\"reasoning_tokens\":0},"
++                "\"mirage_spec\":{\"verify_steps\":0,\"accepted_tokens\":0,"
++                "\"rejected_positions\":0,\"drafted_tokens\":0,"
++                "\"lookup_hits\":0,\"avg_tau\":0}},"
+                 "\"timings\":{\"prompt_n\":5,\"cache_n\":0,"
+                 "\"predicted_n\":3,");
+   require(usage != std::string::npos &&
+diff --git a/tests/unit/suffix_memory_test.cpp b/tests/unit/suffix_memory_test.cpp
+new file mode 100644
+index 0000000..245c753
+--- /dev/null
++++ b/tests/unit/suffix_memory_test.cpp
+@@ -0,0 +1,806 @@
++// Unit & host-integration tests for:
++//   - M1: Real per-request speculative telemetry (usage.mirage_spec) across
++//         non-streaming /v1/chat/completions, non-streaming /v1/completions,
++//         and streaming include_usage chunks.
++//   - M2: Cross-session tenant-isolated PersistentSuffixMemory (Turn-1 match,
++//         strict tenant isolation, learning modes, bounded ring eviction,
++//         RAM ceiling, atomic persistence + vocab_hash validation, query
++//         latency, and TP4 journal warm+tick determinism across 4 ranks).
++#include <arpa/inet.h>
++#include <netinet/in.h>
++#include <poll.h>
++#include <sys/socket.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <filesystem>
++#include <fstream>
++#include <memory>
++#include <stdexcept>
++#include <string>
++#include <thread>
++#include <utility>
++#include <vector>
++
++#include "common/test.hpp"
++#include "engine/lookup_draft.hpp"
++#include "engine/suffix_memory.hpp"
++#include "loaders/minijson.hpp"
++#include "sched/scheduler.hpp"
++#include "serve/fabric_serve.hpp"
++#include "serve/generation_service.hpp"
++#include "serve/http_server.hpp"
++
++namespace {
++
++void require(bool cond, const std::string& what) {
++  if (!cond) throw std::runtime_error(what);
++}
++
++struct TempDir {
++  std::filesystem::path path;
++  explicit TempDir(const char* tag) {
++    const auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
++    path = std::filesystem::temp_directory_path() /
++           (std::string("dgpp_") + tag + "_" + std::to_string(static_cast<long long>(::getpid())) +
++            "_" + std::to_string(ts));
++    std::filesystem::create_directories(path);
++  }
++  ~TempDir() {
++    std::error_code ec;
++    std::filesystem::remove_all(path, ec);
++  }
++};
++
++// Minimal byte-level frontend for HTTP/GenerationService host tests.
++class ByteFrontend final : public dgpp::serve::ModelFrontend {
++ public:
++  std::vector<int64_t> encode_text(std::string_view text) const override {
++    std::vector<int64_t> ids;
++    ids.reserve(text.size());
++    for (unsigned char c : text) ids.push_back(static_cast<int64_t>(c));
++    return ids;
++  }
++  std::string decode_ids(const std::vector<int64_t>& ids) const override {
++    std::string out;
++    out.reserve(ids.size());
++    for (int64_t id : ids) {
++      if (id >= 32 && id < 127) out.push_back(static_cast<char>(id));
++      else out.push_back('?');
++    }
++    return out;
++  }
++  std::string render_chat(const dgpp::minijson::Value& globals) const override {
++    std::string out;
++    if (const auto* msgs = globals.find("messages"); msgs && msgs->is_array()) {
++      for (const auto& m : msgs->items()) {
++        if (const auto* c = m.find("content"); c && c->is_string())
++          out.append(c->as_string());
++      }
++    }
++    if (out.empty()) out = "A";
++    return out;
++  }
++};
++
++// Deterministic host-only speculative fake engine wired with PersistentSuffixMemory.
++class SpecSuffixFakeEngine final : public dgpp::sched::SchedulerEngine {
++ public:
++  struct SlotState {
++    bool open = false;
++    std::string tenant;
++    std::vector<int64_t> history;
++    uint64_t verify_steps = 0;
++    uint64_t attempts[8] = {};
++    uint64_t accepts[8] = {};
++    uint64_t lookup_hits = 0;
++    int emitted = 0;
++  };
++
++  SpecSuffixFakeEngine(int slots, int depth, std::vector<int32_t> scripted_output,
++                       std::unique_ptr<dgpp::PersistentSuffixMemory> mem = nullptr)
++      : slots_(slots),
++        depth_(depth),
++        scripted_(std::move(scripted_output)),
++        mem_(std::move(mem)),
++        state_(static_cast<size_t>(slots)) {}
++
++  int max_concurrent_requests() const override { return slots_; }
++  int64_t pool_blocks_total() const override { return 4096; }
++  int64_t pool_blocks_in_use() const override { return 0; }
++  int64_t blocks_for_tokens(int64_t tokens) const override { return (tokens + 63) / 64 + 1; }
++  int max_tokens_per_step() const override { return 1 + depth_; }
++
++  void configure_suffix_tenant(int req, const std::string& tenant_ns) override {
++    state_.at(static_cast<size_t>(req)).tenant = tenant_ns;
++    configured_tenants.push_back(tenant_ns);
++    if (mem_ && !tenant_ns.empty()) mem_->ensure_loaded(tenant_ns);
++  }
++
++  void record_suffix_memory(const std::string& tenant_ns,
++                            const std::vector<int64_t>& tokens) override {
++    recorded_events.push_back({tenant_ns, tokens});
++    if (mem_) mem_->record_verified_tokens(tenant_ns, tokens);
++  }
++
++  std::string export_suffix_memory_snapshot() const override {
++    return mem_ ? mem_->export_snapshot() : std::string();
++  }
++
++  void import_suffix_memory_snapshot(std::string_view snapshot) override {
++    if (!mem_) return;
++    mem_->set_allow_lazy_disk_load(false);
++    mem_->import_snapshot(snapshot);
++  }
++
++  int32_t prefill(int req, const std::vector<int64_t>& prompt) override {
++    auto& s = state_.at(static_cast<size_t>(req));
++    s.open = true;
++    s.history = prompt;
++    s.verify_steps = 0;
++    for (int p = 0; p < 8; ++p) {
++      s.attempts[p] = 0;
++      s.accepts[p] = 0;
++    }
++    s.lookup_hits = 0;
++    s.emitted = 0;
++    const int32_t first = next_scripted(s.emitted++);
++    s.history.push_back(first);
++    return first;
++  }
++
++  void reserve(int, int64_t) override {}
++
++  std::vector<int32_t> step(int req) override {
++    auto& s = state_.at(static_cast<size_t>(req));
++    // Check cross-session suffix memory fallback (strictly when prompt history has no strong match).
++    bool lookup_hit = false;
++    int accept_drafts = 0;
++    if (depth_ > 0) {
++      ++s.verify_steps;
++      dgpp::LookupDraft mem_lu;
++      if (mem_ && !s.tenant.empty() && s.history.size() >= 6) {
++        std::vector<int32_t> tail;
++        const size_t n = std::min<size_t>(64, s.history.size());
++        tail.reserve(n);
++        for (size_t i = s.history.size() - n; i < s.history.size(); ++i)
++          tail.push_back(static_cast<int32_t>(s.history[i]));
++        mem_lu = mem_->propose_from_memory(s.tenant, tail, depth_, 6, 64, 8);
++      }
++      if (mem_lu.strong && !mem_lu.drafts.empty()) {
++        // Verify memory drafts against scripted target tokens.
++        for (size_t p = 0; p < static_cast<size_t>(depth_); ++p) ++s.attempts[p];
++        for (size_t p = 0; p < mem_lu.drafts.size() && p < static_cast<size_t>(depth_); ++p) {
++          if (mem_lu.drafts[p] == next_scripted(s.emitted + static_cast<int>(p))) {
++            ++accept_drafts;
++            ++s.accepts[p];
++          } else {
++            break;
++          }
++        }
++        if (accept_drafts > 0) {
++          lookup_hit = true;
++          ++s.lookup_hits;
++        }
++      } else {
++        // Default scripted speculative acceptance: verify depth_ drafts, accept min(2, depth_).
++        const int fixed_acc = std::min(2, depth_);
++        for (int p = 0; p < depth_; ++p) {
++          ++s.attempts[p];
++          if (p < fixed_acc) ++s.accepts[p];
++        }
++        accept_drafts = fixed_acc;
++      }
++    }
++    (void)lookup_hit;
++    const int emit_count = 1 + accept_drafts;
++    std::vector<int32_t> out;
++    out.reserve(static_cast<size_t>(emit_count));
++    for (int i = 0; i < emit_count; ++i) {
++      const int32_t tok = next_scripted(s.emitted++);
++      out.push_back(tok);
++      s.history.push_back(tok);
++    }
++    return out;
++  }
++
++  void close(int req) override {
++    auto& s = state_.at(static_cast<size_t>(req));
++    s.open = false;
++    s.tenant.clear();
++    s.history.clear();
++  }
++
++  MtpAcceptance mtp_acceptance(int req) const override {
++    MtpAcceptance a;
++    if (req < 0 || req >= slots_) return a;
++    const auto& s = state_[static_cast<size_t>(req)];
++    a.depth = depth_;
++    a.verify_steps = s.verify_steps;
++    a.lookup_hits = s.lookup_hits;
++    for (int p = 0; p < depth_ && p < 8; ++p) {
++      a.attempts[p] = s.attempts[p];
++      a.accepts[p] = s.accepts[p];
++    }
++    return a;
++  }
++
++  dgpp::PersistentSuffixMemory* suffix_memory() { return mem_.get(); }
++  const dgpp::PersistentSuffixMemory* suffix_memory() const { return mem_.get(); }
++
++  std::vector<std::string> configured_tenants;
++  std::vector<std::pair<std::string, std::vector<int64_t>>> recorded_events;
++
++ private:
++  int32_t next_scripted(int idx) const {
++    if (scripted_.empty()) return 65 + (idx % 26);
++    return scripted_[static_cast<size_t>(idx) % scripted_.size()];
++  }
++
++  int slots_ = 1;
++  int depth_ = 0;
++  std::vector<int32_t> scripted_;
++  std::unique_ptr<dgpp::PersistentSuffixMemory> mem_;
++  std::vector<SlotState> state_;
++};
++
++std::string http_exchange(uint16_t port, const std::string& raw_request) {
++  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
++  if (fd < 0) throw std::runtime_error("socket failed");
++  sockaddr_in addr{};
++  addr.sin_family = AF_INET;
++  addr.sin_port = htons(port);
++  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++  if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
++    ::close(fd);
++    throw std::runtime_error("connect failed");
++  }
++  size_t sent = 0;
++  while (sent < raw_request.size()) {
++    const ssize_t n = ::send(fd, raw_request.data() + sent, raw_request.size() - sent, 0);
++    if (n <= 0) {
++      ::close(fd);
++      throw std::runtime_error("send failed");
++    }
++    sent += static_cast<size_t>(n);
++  }
++  std::string out;
++  char buf[4096];
++  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
++  while (std::chrono::steady_clock::now() < deadline) {
++    pollfd pfd{};
++    pfd.fd = fd;
++    pfd.events = POLLIN;
++    const int rc = ::poll(&pfd, 1, 100);
++    if (rc < 0) break;
++    if (rc == 0) continue;
++    const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
++    if (n <= 0) break;
++    out.append(buf, static_cast<size_t>(n));
++    if (out.find("data: [DONE]") != std::string::npos) break;
++    const size_t sep = out.find("\r\n\r\n");
++    if (sep != std::string::npos && out.find("Transfer-Encoding: chunked") == std::string::npos) {
++      const size_t cl = out.find("Content-Length:");
++      if (cl != std::string::npos && cl < sep) {
++        const size_t len = static_cast<size_t>(std::stoul(out.substr(cl + 15)));
++        if (out.size() >= sep + 4 + len) break;
++      }
++    }
++  }
++  ::close(fd);
++  return out;
++}
++
++// ---------------------------------------------------------------------------
++// M2 Tests: PersistentSuffixMemory
++// ---------------------------------------------------------------------------
++
++DGPP_TEST(suffix_memory_cross_session_turn1_match) {
++  dgpp::PersistentSuffixMemory mem("", 0x123456789abcdef0ull);
++  // Session 1 completes for tenant "acme_dev" with a realistic sequence.
++  const std::vector<int64_t> session1 = {
++      100, 101, 102, 103, 104, 105, 106, 107,
++      200, 201, 202, 203, 204, 205, 206, 207};
++  mem.record_verified_tokens("acme_dev", session1);
++
++  // Session 2: brand new prompt ending in [100..107] (not repeated in Session 2's prompt).
++  dgpp::LookupHistoryIndex prompt_idx;
++  const std::vector<int64_t> s2_prompt = {1, 2, 3, 100, 101, 102, 103, 104, 105, 106, 107};
++  prompt_idx.assign(s2_prompt.data(), s2_prompt.size());
++  const dgpp::LookupDraft local_lu = prompt_idx.propose(nullptr, 0, 7, 6, 64, 8);
++  require(local_lu.drafts.empty(), "Turn-1 prompt has no self-repeat");
++
++  int32_t recent[64];
++  const size_t recent_n = prompt_idx.recent_tail(nullptr, 0, recent, 64);
++  const dgpp::LookupDraft mem_lu = mem.propose_from_memory("acme_dev", recent, recent_n, 7, 6, 64, 8);
++  require(mem_lu.match_len == 8 && mem_lu.strong, "Turn-1 strong cross-session match");
++  require(mem_lu.drafts == std::vector<int32_t>({200, 201, 202, 203, 204, 205, 206}),
++          "exact 7-token continuation from Session 1");
++
++  // Short match (<6 tokens) must be rejected even if nmin passed smaller.
++  const std::vector<int32_t> short_q = {999, 103, 104, 105, 106, 107};  // 5-token overlap
++  const dgpp::LookupDraft short_lu = mem.propose_from_memory("acme_dev", short_q, 7, 4, 64, 8);
++  require(short_lu.drafts.empty(), "strict >= 6 token floor rejects 5-token match");
++
++  // Request boundary isolation: Session 3 appends [300..307]; continuation from Session 1 stops before boundary.
++  const std::vector<int64_t> session3 = {300, 301, 302, 303, 304, 305, 306, 307};
++  mem.record_verified_tokens("acme_dev", session3);
++  const std::vector<int32_t> end_of_s1 = {200, 201, 202, 203, 204, 205};
++  const dgpp::LookupDraft boundary_lu = mem.propose_from_memory("acme_dev", end_of_s1, 7, 6, 64, 8);
++  require(boundary_lu.drafts == std::vector<int32_t>({206, 207}),
++          "continuation stops cleanly at request boundary without bleeding into session 3");
++}
++
++DGPP_TEST(suffix_memory_strict_tenant_isolation_and_learning_modes) {
++  // Header resolution / sanitization matrix.
++  require(dgpp::resolve_suffix_tenant("", "isolated").empty(), "empty tenant -> off");
++  require(dgpp::resolve_suffix_tenant("   ", "shared").empty(), "whitespace tenant -> off");
++  require(dgpp::resolve_suffix_tenant("tenant_a", "off").empty(), "mode=off -> off");
++  require(dgpp::resolve_suffix_tenant("tenant_a", "OFF").empty(), "mode=OFF -> off");
++  require(dgpp::resolve_suffix_tenant("tenant_a", "unknown_mode").empty(), "unknown mode fails closed");
++  require(dgpp::resolve_suffix_tenant("../tenant_a", "isolated").empty(), "path traversal rejected");
++  require(dgpp::resolve_suffix_tenant("a/b", "isolated").empty(), "slash rejected");
++  require(dgpp::resolve_suffix_tenant("a.b", "isolated").empty(), "dot rejected");
++  require(dgpp::resolve_suffix_tenant(std::string(65, 'x'), "isolated").empty(), ">64 chars rejected");
++  require(dgpp::resolve_suffix_tenant("shared", "isolated").empty(),
++          "isolated tenant named 'shared' cannot collide with shared pool");
++  require(dgpp::resolve_suffix_tenant("tenant_A-1", "isolated") == "tenant_A-1", "isolated keeps sanitized id");
++  require(dgpp::resolve_suffix_tenant("tenant_A-1", "") == "tenant_A-1", "omitted mode defaults to isolated");
++  require(dgpp::resolve_suffix_tenant("tenant_A-1", "shared") == "shared", "shared mode maps to shared namespace");
++  require(dgpp::resolve_suffix_tenant("tenant_B-2", "shared") == "shared", "other shared tenant maps to shared");
++
++  // Physical runtime isolation across Tenant A, Tenant B, Shared, and Off.
++  dgpp::PersistentSuffixMemory mem("", 0xabcdu);
++  const std::vector<int64_t> a_seq = {10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21};
++  const std::vector<int64_t> b_seq = {50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61};
++  const std::vector<int64_t> s_seq = {90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101};
++
++  mem.record_verified_tokens(dgpp::resolve_suffix_tenant("tenant_a", "isolated"), a_seq);
++  mem.record_verified_tokens(dgpp::resolve_suffix_tenant("tenant_b", "isolated"), b_seq);
++  mem.record_verified_tokens(dgpp::resolve_suffix_tenant("tenant_c", "shared"), s_seq);
++  // Learning mode "off" must NEVER write.
++  mem.record_verified_tokens(dgpp::resolve_suffix_tenant("tenant_off", "off"), a_seq);
++  require(!mem.has_tenant("tenant_off") && mem.tenant_count() == 3, "learning_mode=off never writes");
++
++  const std::vector<int32_t> q_a = {10, 11, 12, 13, 14, 15, 16, 17};
++  const std::vector<int32_t> q_b = {50, 51, 52, 53, 54, 55, 56, 57};
++  const std::vector<int32_t> q_s = {90, 91, 92, 93, 94, 95, 96, 97};
++
++  require(mem.propose_from_memory("tenant_a", q_a, 4).drafts == std::vector<int32_t>({18, 19, 20, 21}),
++          "tenant_a reads own memory");
++  require(mem.propose_from_memory("tenant_b", q_a, 4).drafts.empty(),
++          "STRICT ISOLATION: tenant_b NEVER sees tenant_a tokens");
++  require(mem.propose_from_memory("shared", q_a, 4).drafts.empty(),
++          "STRICT ISOLATION: shared NEVER sees tenant_a tokens");
++  require(mem.propose_from_memory("tenant_a", q_b, 4).drafts.empty(),
++          "STRICT ISOLATION: tenant_a NEVER sees tenant_b tokens");
++  require(mem.propose_from_memory("tenant_a", q_s, 4).drafts.empty(),
++          "STRICT ISOLATION: isolated tenant_a NEVER reads shared pool");
++  require(mem.propose_from_memory(dgpp::resolve_suffix_tenant("tenant_a", "off"), q_a, 4).drafts.empty(),
++          "learning_mode=off NEVER reads");
++  require(mem.propose_from_memory("shared", q_s, 4).drafts == std::vector<int32_t>({98, 99, 100, 101}),
++          "shared mode reads shared pool");
++}
++
++DGPP_TEST(suffix_memory_bounded_ring_eviction_and_ram_budget) {
++  dgpp::PersistentSuffixMemory mem("", 0x42u);
++
++  // Fill > 131,072 tokens into a single tenant to exercise wrap-around eviction.
++  std::vector<int64_t> old_marker = {70001, 70002, 70003, 70004, 70005, 70006, 70007, 70008, 70009, 70010};
++  mem.record_verified_tokens("ring_t", old_marker);
++
++  std::vector<int64_t> filler(140000);
++  for (size_t i = 0; i < filler.size(); ++i) filler[i] = 100000 + static_cast<int64_t>(i);
++  mem.record_verified_tokens("ring_t", filler);
++
++  std::vector<int64_t> new_marker = {80001, 80002, 80003, 80004, 80005, 80006, 80007, 80008, 80009, 80010};
++  mem.record_verified_tokens("ring_t", new_marker);
++
++  require(mem.tenant_live_tokens("ring_t") == dgpp::kTenantMemoryTokens,
++          "ring strictly capped at 131,072 live tokens");
++  const std::vector<int32_t> q_old = {70001, 70002, 70003, 70004, 70005, 70006, 70007, 70008};
++  const std::vector<int32_t> q_new = {80001, 80002, 80003, 80004, 80005, 80006, 80007, 80008};
++  require(mem.propose_from_memory("ring_t", q_old, 2).drafts.empty(),
++          "evicted oldest tokens are no longer proposed");
++  require(mem.propose_from_memory("ring_t", q_new, 2).drafts == std::vector<int32_t>({80009, 80010}),
++          "recent tokens after wrap-around propose accurately");
++
++  // Exercise bounded LRU of kMaxTenants = 8 and assert RAM ceiling (< 24 MiB total, < 3 MiB/tenant).
++  dgpp::PersistentSuffixMemory lru("", 0x42u);
++  for (int i = 0; i < 10; ++i) {
++    std::vector<int64_t> seq(32, 1000 + i * 100);
++    lru.record_verified_tokens("t" + std::to_string(i), seq);
++  }
++  require(lru.tenant_count() == dgpp::kMaxSuffixTenants, "LRU bounded at 8 tenants");
++  require(!lru.has_tenant("t0") && !lru.has_tenant("t1"), "oldest two tenants evicted");
++  require(lru.has_tenant("t2") && lru.has_tenant("t9"), "most recent 8 tenants retained");
++
++  // Refresh t2 via write, then insert t10 -> t3 must be evicted while t2 survives.
++  lru.record_verified_tokens("t2", std::vector<int64_t>{1, 2, 3, 4, 5, 6, 7, 8});
++  lru.record_verified_tokens("t10", std::vector<int64_t>{9, 10, 11, 12, 13, 14, 15, 16});
++  require(lru.has_tenant("t2") && !lru.has_tenant("t3") && lru.has_tenant("t10"),
++          "LRU recency update protects touched tenant");
++
++  const size_t total_ram = lru.total_memory_bytes();
++  require(total_ram > 0 && total_ram < 24u * 1024u * 1024u,
++          "8 full tenant rings fit strictly under 24 MiB host RAM");
++  require(total_ram / dgpp::kMaxSuffixTenants < 3u * 1024u * 1024u,
++          "each tenant ring fits strictly under 3 MiB host RAM");
++}
++
++DGPP_TEST(suffix_memory_atomic_persistence_and_vocab_hash) {
++  TempDir tmp("suffix_persist");
++  constexpr uint64_t kVocabHash = 0xfeedfacecafebeefull;
++  const std::vector<int64_t> seq1 = {11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22};
++  const std::vector<int64_t> seq2 = {31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42};
++
++  {
++    dgpp::PersistentSuffixMemory writer(tmp.path.string(), kVocabHash, /*flush_interval_s=*/30);
++    writer.record_verified_tokens("persist_a", seq1);
++    require(writer.persist_writes() == 1, "initial write persists atomically");
++    // Second immediate write must be throttled by the 30s interval.
++    writer.record_verified_tokens("persist_a", seq2);
++    require(writer.persist_writes() == 1, "second write within 30s throttled");
++    // Graceful shutdown destructor flushes dirty ring.
++  }
++
++  // Verify no leftover .tmp files exist.
++  bool found_bin = false;
++  for (const auto& entry : std::filesystem::directory_iterator(tmp.path)) {
++    const std::string name = entry.path().filename().string();
++    require(name.find(".tmp") == std::string::npos, "no leftover temporary files after atomic rename");
++    if (name == "persist_a.bin") found_bin = true;
++  }
++  require(found_bin, "persist_a.bin written");
++
++  // Reload with matching vocab_hash succeeds and restores BOTH seq1 and seq2.
++  {
++    dgpp::PersistentSuffixMemory reader(tmp.path.string(), kVocabHash);
++    require(reader.load_all() == 1, "loaded 1 persisted tenant");
++    const dgpp::LookupDraft d1 =
++        reader.propose_from_memory("persist_a", std::vector<int32_t>{11, 12, 13, 14, 15, 16, 17, 18}, 4);
++    const dgpp::LookupDraft d2 =
++        reader.propose_from_memory("persist_a", std::vector<int32_t>{31, 32, 33, 34, 35, 36, 37, 38}, 4);
++    require(d1.drafts == std::vector<int32_t>({19, 20, 21, 22}), "seq1 restored after reload");
++    require(d2.drafts == std::vector<int32_t>({39, 40, 41, 42}), "seq2 flushed on shutdown and restored");
++  }
++
++  // Reload with mismatched vocab_hash MUST reject.
++  {
++    dgpp::PersistentSuffixMemory bad_vocab(tmp.path.string(), kVocabHash ^ 1ull);
++    require(bad_vocab.load_all() == 0 && !bad_vocab.has_tenant("persist_a"),
++            "vocab_hash mismatch rejects persisted file");
++  }
++
++  // Corrupt payload byte MUST be rejected cleanly.
++  {
++    const auto file_path = tmp.path / "persist_a.bin";
++    std::fstream f(file_path, std::ios::in | std::ios::out | std::ios::binary);
++    f.seekg(-1, std::ios::end);
++    char b = 0;
++    f.read(&b, 1);
++    b ^= 0x55;
++    f.seekp(-1, std::ios::end);
++    f.write(&b, 1);
++    f.close();
++    dgpp::PersistentSuffixMemory corrupt_reader(tmp.path.string(), kVocabHash);
++    require(corrupt_reader.load_all() == 0, "corrupt payload checksum rejected");
++  }
++}
++
++DGPP_TEST(suffix_memory_query_latency) {
++  dgpp::PersistentSuffixMemory mem("", 0x9999u);
++  // Populate full 131,072-token ring with varied tokens plus a known needle.
++  std::vector<int64_t> bulk(dgpp::kTenantMemoryTokens - 32);
++  for (size_t i = 0; i < bulk.size(); ++i)
++    bulk[i] = static_cast<int64_t>((i * 2654435761ull) % 200000ull) + 100;
++  mem.record_verified_tokens("bench_t", bulk);
++  const std::vector<int64_t> needle = {
++      500001, 500002, 500003, 500004, 500005, 500006, 500007, 500008,
++      600001, 600002, 600003, 600004, 600005, 600006, 600007};
++  mem.record_verified_tokens("bench_t", needle);
++
++  const std::vector<int32_t> hit_q = {500001, 500002, 500003, 500004, 500005, 500006, 500007, 500008};
++  const std::vector<int32_t> miss_q = {990001, 990002, 990003, 990004, 990005, 990006, 990007, 990008};
++
++  constexpr int kIters = 2000;
++  size_t hits = 0;
++  const auto t0 = std::chrono::steady_clock::now();
++  for (int i = 0; i < kIters; ++i) {
++    const auto d = mem.propose_from_memory("bench_t", (i & 1) ? hit_q : miss_q, 7, 6, 64, 8);
++    hits += d.drafts.size();
++  }
++  const auto t1 = std::chrono::steady_clock::now();
++  const double avg_us =
++      std::chrono::duration<double, std::micro>(t1 - t0).count() / static_cast<double>(kIters);
++  require(hits == static_cast<size_t>((kIters / 2) * 7), "all hit queries returned 7 drafts");
++  std::printf("  [bench] PersistentSuffixMemory propose_from_memory @ 131K ring: %.2f us/query\n", avg_us);
++  require(avg_us < 20.0, "propose_from_memory average latency must be < 20 us");
++}
++
++// ---------------------------------------------------------------------------
++// M1 + M2 Integration Test: usage.mirage_spec + HTTP headers end-to-end
++// ---------------------------------------------------------------------------
++
++DGPP_TEST(mirage_spec_telemetry_and_headers_end_to_end) {
++  auto mem = std::make_unique<dgpp::PersistentSuffixMemory>("", 0x7777u);
++  // Seed tenant_hit with a sequence matching scripted output so Turn-1 triggers lookup_hits!
++  // Prompt bytes "ABCDEFGH" = {65..72}; scripted output starts at {73,74,75,76,77,78,79,80,81,82}.
++  const std::vector<int64_t> prior = {65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82};
++  mem->record_verified_tokens("tenant_hit", prior);
++
++  std::vector<int32_t> scripted = {73, 74, 75, 76, 77, 78, 79, 80, 81, 82};
++  SpecSuffixFakeEngine engine(/*slots=*/4, /*depth=*/4, scripted, std::move(mem));
++  ByteFrontend frontend;
++  dgpp::serve::ServiceConfig scfg;
++  scfg.model_id = "ergo-test";
++  scfg.default_max_tokens = 16;
++
++  dgpp::serve::GenerationService service(scfg, &engine, &frontend, /*eos=*/{});
++  dgpp::serve::HttpServer server(0, &service, /*max_connections=*/16, "127.0.0.1",
++                                 dgpp::serve::kDefaultHttpMaxBodyBytes, /*wake_on_output=*/true, 10);
++  service.set_wakeup(server.wakeup());
++  service.set_work_wakeup(server.wakeup());
++
++  std::atomic<bool> stop{false};
++  std::thread http_thread([&] { server.serve(); });
++  std::thread engine_thread([&] {
++    while (!stop.load()) {
++      if (!service.engine_pass()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
++    }
++  });
++
++  struct Cleanup {
++    std::atomic<bool>& stop;
++    dgpp::serve::HttpServer& server;
++    std::thread& ht;
++    std::thread& et;
++    ~Cleanup() {
++      stop.store(true);
++      server.stop();
++      if (ht.joinable()) ht.join();
++      if (et.joinable()) et.join();
++    }
++  } cleanup{stop, server, http_thread, engine_thread};
++
++  const uint16_t port = server.port();
++
++  // 1) Non-streaming /v1/chat/completions with X-Mirage-Tenant: tenant_hit (isolated)
++  // Prompt = "ABCDEFGH" (8 tokens). Prefill emits 73 (token 1).
++  // Step 1: history ends in 65..73 (9-token match in tenant_hit -> proposes 74,75,76,77 -> all 4 accepted! 5 tokens emitted: 74..78 -> total 6).
++  // Verify: verify_steps = 1, drafted_tokens = 4, accepted_tokens = 4, rejected_positions = 0, lookup_hits = 1, avg_tau = 5.0!
++  {
++    const std::string body =
++        R"({"model":"ergo-test","max_tokens":6,"messages":[{"role":"user","content":"ABCDEFGH"}]})";
++    const std::string req =
++        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
++        "Content-Type: application/json\r\n"
++        "X-Mirage-Tenant: tenant_hit\r\n"
++        "X-Mirage-Learning-Mode: isolated\r\n"
++        "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
++    const std::string raw = http_exchange(port, req);
++    const size_t sep = raw.find("\r\n\r\n");
++    require(sep != std::string::npos, "HTTP response has body");
++    const auto parsed = dgpp::minijson::parse_document(raw.substr(sep + 4));
++    const auto& spec = parsed.root.at("usage").at("mirage_spec");
++    require(spec.at("verify_steps").as_int() == 1, "chat non-stream verify_steps == 1");
++    require(spec.at("drafted_tokens").as_int() == 4, "chat non-stream drafted_tokens == 4");
++    require(spec.at("accepted_tokens").as_int() == 4, "chat non-stream accepted_tokens == 4");
++    require(spec.at("rejected_positions").as_int() == 0, "chat non-stream rejected_positions == 0");
++    require(spec.at("lookup_hits").as_int() == 1, "chat non-stream lookup_hits == 1 from suffix memory");
++    require(std::fabs(spec.at("avg_tau").as_double() - 5.0) < 1e-9, "chat non-stream avg_tau == 5.0");
++  }
++
++  // 2) Non-streaming /v1/completions with X-Mirage-Tenant: tenant_miss + learning_mode=off
++  // Must NOT read tenant_hit memory and must NOT record to memory!
++  // Prompt = "ABCDEFGH", max_tokens = 7 -> prefill 1 token, step 1 (+3 tokens, 2/4 accepted), step 2 (+3 tokens, 2/4 accepted) = 7 tokens.
++  // verify_steps = 2, drafted = 8, accepted = 4, rejected = 4, lookup_hits = 0, avg_tau = 3.0.
++  {
++    const size_t records_before = engine.recorded_events.size();
++    const std::string body =
++        R"({"model":"ergo-test","max_tokens":7,"prompt":"ABCDEFGH"})";
++    const std::string req =
++        "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
++        "Content-Type: application/json\r\n"
++        "X-Mirage-Tenant: tenant_hit\r\n"
++        "X-Mirage-Learning-Mode: off\r\n"
++        "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
++    const std::string raw = http_exchange(port, req);
++    const size_t sep = raw.find("\r\n\r\n");
++    require(sep != std::string::npos, "completions response has body");
++    const auto parsed = dgpp::minijson::parse_document(raw.substr(sep + 4));
++    const auto& spec = parsed.root.at("usage").at("mirage_spec");
++    require(spec.at("verify_steps").as_int() == 2, "completions verify_steps == 2");
++    require(spec.at("drafted_tokens").as_int() == 8, "completions drafted_tokens == 8");
++    require(spec.at("accepted_tokens").as_int() == 4, "completions accepted_tokens == 4");
++    require(spec.at("rejected_positions").as_int() == 4, "completions rejected_positions == 4");
++    require(spec.at("lookup_hits").as_int() == 0, "learning_mode=off gets 0 lookup_hits from memory");
++    require(std::fabs(spec.at("avg_tau").as_double() - 3.0) < 1e-9, "completions avg_tau == 3.0");
++    require(engine.recorded_events.size() == records_before, "learning_mode=off never records tokens");
++  }
++
++  // 3) Streaming /v1/chat/completions with stream_options.include_usage=true & learning_mode=shared
++  {
++    const std::string body =
++        R"({"model":"ergo-test","max_tokens":4,"stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"XYZ12345"}]})";
++    const std::string req =
++        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
++        "Content-Type: application/json\r\n"
++        "X-Mirage-Tenant: tenant_new\r\n"
++        "X-Mirage-Learning-Mode: shared\r\n"
++        "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
++    const std::string raw = http_exchange(port, req);
++    const size_t upos = raw.find("\"mirage_spec\"");
++    require(upos != std::string::npos, "streaming final usage chunk includes usage.mirage_spec");
++    // Locate the SSE data line containing mirage_spec and parse its JSON cleanly.
++    const size_t data_pos = raw.rfind("data: ", upos);
++    require(data_pos != std::string::npos, "SSE data line found");
++    const size_t eol = raw.find('\n', data_pos);
++    const std::string json_line = raw.substr(data_pos + 6, eol - (data_pos + 6));
++    const auto parsed = dgpp::minijson::parse_document(json_line);
++    const auto& spec = parsed.root.at("usage").at("mirage_spec");
++    require(spec.at("verify_steps").as_int() == 1, "stream verify_steps == 1");
++    require(spec.at("drafted_tokens").as_int() == 4, "stream drafted_tokens == 4");
++    require(spec.at("accepted_tokens").as_int() == 2, "stream accepted_tokens == 2");
++    require(spec.at("rejected_positions").as_int() == 2, "stream rejected_positions == 2");
++    require(spec.at("lookup_hits").as_int() == 0, "stream lookup_hits == 0");
++    require(std::fabs(spec.at("avg_tau").as_double() - 3.0) < 1e-9, "stream avg_tau == 3.0");
++    require(!engine.recorded_events.empty() && engine.recorded_events.back().first == "shared",
++            "shared mode recorded completed request under 'shared' namespace");
++  }
++
++  // 4) Zero verify steps edge case (max_tokens = 1 -> prefill pick only -> avg_tau == 0.0)
++  {
++    const std::string body =
++        R"({"model":"ergo-test","max_tokens":1,"prompt":"HI"})";
++    const std::string req =
++        "POST /v1/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
++        "Content-Type: application/json\r\n"
++        "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
++    const std::string raw = http_exchange(port, req);
++    const size_t sep = raw.find("\r\n\r\n");
++    const auto parsed = dgpp::minijson::parse_document(raw.substr(sep + 4));
++    const auto& spec = parsed.root.at("usage").at("mirage_spec");
++    require(spec.at("verify_steps").as_int() == 0, "1-token completion has 0 verify steps");
++    require(spec.at("avg_tau").as_double() == 0.0, "0 verify steps yields avg_tau == 0.0");
++  }
++}
++
++// ---------------------------------------------------------------------------
++// TP4 Synchronization & Determinism Proof Test (4 Ranks)
++// ---------------------------------------------------------------------------
++
++DGPP_TEST(suffix_memory_tp4_journal_sync_and_determinism) {
++  TempDir dir_r0("tp4_r0");
++  TempDir dir_r1_stale("tp4_r1_stale");
++  constexpr uint64_t kVocabHash = 0x55aa1234567890efull;
++
++  // Pre-populate Rank 0 disk with authoritative persisted memory.
++  {
++    dgpp::PersistentSuffixMemory seed0(dir_r0.path.string(), kVocabHash);
++    seed0.record_verified_tokens("alpha", std::vector<int64_t>{10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20});
++    seed0.record_verified_tokens("shared", std::vector<int64_t>{30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40});
++    seed0.flush_all();
++  }
++  // Pre-populate Rank 1 disk with DIFFERENT stale tokens (simulating crash skew).
++  {
++    dgpp::PersistentSuffixMemory seed1(dir_r1_stale.path.string(), kVocabHash);
++    seed1.record_verified_tokens("alpha", std::vector<int64_t>{99, 98, 97, 96, 95, 94, 93, 92, 91, 90});
++    seed1.record_verified_tokens("ghost_tenant", std::vector<int64_t>{1, 2, 3, 4, 5, 6, 7, 8});
++    seed1.flush_all();
++  }
++
++  // Construct 4 independent rank engines + schedulers (world = 4).
++  const std::vector<int32_t> scripted = {18, 19, 20, 21, 22, 23, 24, 25, 26, 27};
++  std::vector<std::unique_ptr<SpecSuffixFakeEngine>> engines;
++  std::vector<std::unique_ptr<dgpp::sched::Scheduler>> scheds;
++  for (int r = 0; r < 4; ++r) {
++    auto mem = std::make_unique<dgpp::PersistentSuffixMemory>(
++        r == 0 ? dir_r0.path.string() : (r == 1 ? dir_r1_stale.path.string() : ""),
++        kVocabHash, 30, /*allow_lazy_disk_load=*/false);
++    if (r == 0) mem->load_all();  // Only rank 0 loads from disk; peers receive warm snapshot.
++    engines.push_back(std::make_unique<SpecSuffixFakeEngine>(4, 4, scripted, std::move(mem)));
++    scheds.push_back(std::make_unique<dgpp::sched::Scheduler>(engines.back().get(), std::vector<int64_t>{}));
++  }
++
++  // Warm handshake: Rank 0 exports snapshot into journal warm record; Peers 1..3 decode & import.
++  const std::string warm_line = dgpp::serve::encode_journal_warm(
++      dgpp::sched::AdmissionPolicy{}, 0, "cfg-digest-1", false,
++      engines[0]->export_suffix_memory_snapshot());
++  const dgpp::serve::JournalRecord warm_rec = dgpp::serve::decode_journal_line(warm_line);
++  require(warm_rec.warm && !warm_rec.suffix_snapshot.empty(), "warm record carries suffix memory snapshot");
++  for (int r = 1; r < 4; ++r) engines[static_cast<size_t>(r)]->import_suffix_memory_snapshot(warm_rec.suffix_snapshot);
++
++  // Proof 1: After warm sync, ALL 4 ranks have bit-identical digests and zero stale ghost tenants.
++  const uint64_t d0_init = engines[0]->suffix_memory()->digest();
++  for (int r = 1; r < 4; ++r) {
++    require(engines[static_cast<size_t>(r)]->suffix_memory()->digest() == d0_init,
++            "all 4 ranks bit-identical after warm snapshot sync");
++    require(!engines[static_cast<size_t>(r)]->suffix_memory()->has_tenant("ghost_tenant"),
++            "rank 1 stale disk state completely cleared by rank 0 warm snapshot");
++  }
++
++  // Submit 3 requests via journal tick encoding ("st" field) + 1 cancelled request (must NOT write!).
++  dgpp::serve::GenerationService::PassEvents ev;
++  {
++    dgpp::sched::SchedulerRequest r1;
++    r1.id = "req-alpha-1";
++    r1.prompt = {10, 11, 12, 13, 14, 15, 16, 17};
++    r1.max_steps = 6;
++    r1.suffix_tenant = "alpha";
++    ev.submits.push_back(r1);
++
++    dgpp::sched::SchedulerRequest r2;
++    r2.id = "req-beta-1";
++    r2.prompt = {50, 51, 52, 53, 54, 55, 56, 57};
++    r2.max_steps = 5;
++    r2.suffix_tenant = "beta";
++    ev.submits.push_back(r2);
++
++    dgpp::sched::SchedulerRequest r3;
++    r3.id = "req-cancel-1";
++    r3.prompt = {60, 61, 62, 63, 64, 65, 66, 67};
++    r3.max_steps = 5;
++    r3.cancel_after = 2;
++    r3.suffix_tenant = "gamma_cancelled";
++    ev.submits.push_back(r3);
++
++    dgpp::sched::SchedulerRequest r4;
++    r4.id = "req-off-1";
++    r4.prompt = {70, 71, 72, 73, 74, 75, 76, 77};
++    r4.max_steps = 3;
++    // suffix_tenant empty -> "st" must be omitted from JSON!
++    ev.submits.push_back(r4);
++  }
++
++  const std::string tick_line = dgpp::serve::encode_journal_tick(ev);
++  require(tick_line.find("\"st\":\"alpha\"") != std::string::npos, "journal encodes suffix_tenant");
++  require(tick_line.find("\"st\":\"\"") == std::string::npos, "empty suffix_tenant omitted from journal");
++  const dgpp::serve::JournalRecord tick_rec = dgpp::serve::decode_journal_line(tick_line);
++  require(tick_rec.submits.size() == 4 && tick_rec.submits[0].suffix_tenant == "alpha" &&
++              tick_rec.submits[3].suffix_tenant.empty(),
++          "journal tick round-trips suffix_tenant cleanly");
++
++  for (int r = 0; r < 4; ++r) {
++    for (const auto& req : tick_rec.submits) scheds[static_cast<size_t>(r)]->submit(req);
++  }
++
++  // Step all 4 ranks in lockstep until completion.
++  for (;;) {
++    bool any = false;
++    for (int r = 0; r < 4; ++r) {
++      if (scheds[static_cast<size_t>(r)]->tick()) any = true;
++    }
++    const uint64_t ref_digest = engines[0]->suffix_memory()->digest();
++    for (int r = 1; r < 4; ++r) {
++      require(engines[static_cast<size_t>(r)]->suffix_memory()->digest() == ref_digest,
++              "TP4 invariant: all 4 ranks stay bit-identical on every tick");
++    }
++    if (!any) break;
++  }
++
++  // Proof 2: Cancelled request never wrote "gamma_cancelled", completed requests updated identically across all 4 ranks.
++  for (int r = 0; r < 4; ++r) {
++    const auto* sm = engines[static_cast<size_t>(r)]->suffix_memory();
++    require(!sm->has_tenant("gamma_cancelled"), "cancelled request never writes suffix memory");
++    require(sm->has_tenant("beta"), "completed request writes suffix memory on every rank");
++    const auto* res = scheds[static_cast<size_t>(r)]->find("req-alpha-1");
++    require(res != nullptr && res->spec.lookup_hits == 1,
++            "req-alpha-1 got identical cross-session lookup hit on all 4 ranks");
++  }
++  const std::vector<int32_t> q_beta = {18, 19, 20, 21, 22, 23};
++  // Verify every rank proposes identical drafts for beta.
++  const dgpp::LookupDraft ref_prop = engines[0]->suffix_memory()->propose_from_memory("beta", q_beta, 4);
++  for (int r = 1; r < 4; ++r) {
++    const dgpp::LookupDraft p = engines[static_cast<size_t>(r)]->suffix_memory()->propose_from_memory("beta", q_beta, 4);
++    require(p.drafts == ref_prop.drafts && p.match_len == ref_prop.match_len && p.match_end == ref_prop.match_end,
++            "TP4 invariant: all 4 ranks propose identical drafts from suffix memory");
++  }
++}
++
++}  // namespace
