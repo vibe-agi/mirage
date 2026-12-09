@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 67ed7cb..9486c50 100644
+index 67ed7cb..334bcf0 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -973,7 +973,7 @@ if(DGPP_ENABLE_IBV)
@@ -11,16 +11,26 @@ index 67ed7cb..9486c50 100644
    target_include_directories(dgpp_bus SYSTEM PUBLIC ${IBVERBS_INCLUDE_DIR})
    dgpp_set_common(dgpp_bus)
  
-@@ -1167,6 +1167,9 @@ add_executable(unit_tests
+@@ -1167,6 +1167,10 @@ add_executable(unit_tests
    tests/unit/nvfp4_quant_test.cpp
    tests/unit/verify_schedule_test.cpp
    tests/unit/lookup_draft_test.cpp
 +  tests/unit/suffix_memory_test.cpp
 +  tests/unit/dspark_adapter_test.cpp
 +  tests/unit/wave_s12_s2_s31_test.cpp
++  tests/unit/ergo_mixed_bits_test.cpp
    src/core/trace.cpp)
  target_include_directories(unit_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
  target_link_libraries(unit_tests PRIVATE CUDA::cudart dgpp_loaders dgpp_adapters
+@@ -1174,7 +1178,7 @@ target_link_libraries(unit_tests PRIVATE CUDA::cudart dgpp_loaders dgpp_adapters
+                                         dgpp_models_glm4
+                                         dgpp_models_glm_dsa dgpp_models_dsv41 dgpp_models_dsv4 dgpp_models_mimo
+                                         dgpp_models_dory dgpp_models_minimax dgpp_models_inkling2
+-                                        dgpp_models_glm_dsa dgpp_models_dsv41 dgpp_models_dsv4 dgpp_models_mimo dgpp_models_flint dgpp_models_ergo
++                                        dgpp_models_glm_dsa dgpp_models_dsv41 dgpp_models_dsv4 dgpp_models_mimo dgpp_models_flint dgpp_models_ergo dgpp_models_ergo_loader
+                                         dgpp_rope_scaling
+                                         dgpp_net dgpp_serve Threads::Threads)
+ target_compile_definitions(unit_tests PRIVATE DGPP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 diff --git a/apps/dgpp_serve.cpp b/apps/dgpp_serve.cpp
 index 91c43a9..ad32e0f 100644
 --- a/apps/dgpp_serve.cpp
@@ -413,7 +423,7 @@ index 91c43a9..ad32e0f 100644
      const int rc = serve_openai(engine.get(), family->vocab_size(), generation_eos, ckpt,
                                  model_display, knobs, no_eos, boot_s(), /*journal=*/nullptr,
 diff --git a/apps/ergo_forward_check.cpp b/apps/ergo_forward_check.cpp
-index 06bdd19..ecd76e2 100644
+index 06bdd19..4650a43 100644
 --- a/apps/ergo_forward_check.cpp
 +++ b/apps/ergo_forward_check.cpp
 @@ -19,6 +19,10 @@
@@ -452,6 +462,15 @@ index 06bdd19..ecd76e2 100644
      if (ckpt.empty()) {
        if (model_id.empty()) throw std::runtime_error("--model or --checkpoint-dir is required");
        std::string err;
+@@ -315,7 +323,7 @@ int main(int argc, char** argv) {
+     const std::string cfg_path = (std::filesystem::path(ckpt) / "config.json").string();
+     if (dgpp::detect_architecture_file(cfg_path) != dgpp::ModelArchitecture::Ergo)
+       throw std::runtime_error("not an Ergo checkpoint: " + ckpt);
+-    const dgpp::ErgoConfig cfg = dgpp::ErgoConfig::from_json_file(cfg_path);
++    const dgpp::ErgoConfig cfg = dgpp::ErgoConfig::from_checkpoint_dir(ckpt);
+     if (image_dir.empty()) {
+       const char* site = std::getenv("DGPP_RESIDENT_CACHE_DIR");
+       image_dir = site && *site ? site : "off";
 @@ -336,8 +344,14 @@ int main(int argc, char** argv) {
      }
      // --forward-split N: the forward runs each N-token slice of the ids as
@@ -4623,6 +4642,325 @@ index 768f2d9..970f2c9 100644
          static_cast<size_t>(rows) * width > max_elems_) return false;
      std::string error;
      if (!bus_.allreduce_record(stream_, buffer, buffer, static_cast<size_t>(rows) * width, &error, false,
+diff --git a/src/kernels/exl3_moe_rows.cu b/src/kernels/exl3_moe_rows.cu
+index b1c6a8a..008640a 100644
+--- a/src/kernels/exl3_moe_rows.cu
++++ b/src/kernels/exl3_moe_rows.cu
+@@ -50,7 +50,7 @@ __device__ __forceinline__ void run_matrix(uint8_t* smem, const uint16_t* __rest
+ // outputs per row through the core, rotated and scaled, rounded to bf16
+ // (the projection's rounding), then max(u, 0)^2 rounded to bf16 — written
+ // by position.
+-template <int kRBits, int kSBits, int kMT>
++template <int kRBits, int kSBits, int kMT, bool kFilterByBits = false>
+ __global__ __launch_bounds__(kThreads) void exl3_moe_slot_up_relu2_kernel(
+     const uint16_t* __restrict__ xh, size_t xh_stride, const int32_t* __restrict__ ids,
+     const int32_t* __restrict__ order, const int32_t* __restrict__ runs, const MoeExpertView* __restrict__ views,
+@@ -65,6 +65,9 @@ __global__ __launch_bounds__(kThreads) void exl3_moe_slot_up_relu2_kernel(
+   const int vb = view_base_of(ids, slot, top_k, shared_view_base, shared);
+   if (shared && n_shared == 0) return;
+   const MoeExpertView vu = views[vb + 1];
++  if constexpr (kFilterByBits) {
++    if (!shared && vu.exl3_bits != kRBits) return;
++  }
+   const int n0 = static_cast<int>(blockIdx.x) * kExl3Block;
+   if (n0 >= vu.exl3_rows) return;
+   float* sC = reinterpret_cast<float*>(smem);
+@@ -89,7 +92,7 @@ __global__ __launch_bounds__(kThreads) void exl3_moe_slot_up_relu2_kernel(
+ // (by position) against the run's expert's down matrix over that matrix's
+ // own k, rotated and scaled, rounded to bf16 and stored at the rows'
+ // LOGICAL slots.
+-template <int kRBits, int kSBits, int kMT>
++template <int kRBits, int kSBits, int kMT, bool kFilterByBits = false>
+ __global__ __launch_bounds__(kThreads) void exl3_moe_slot_down_rows_kernel(
+     const uint16_t* __restrict__ xh_d, size_t xh_stride, const int32_t* __restrict__ ids,
+     const int32_t* __restrict__ order, const int32_t* __restrict__ runs, const MoeExpertView* __restrict__ views,
+@@ -104,6 +107,9 @@ __global__ __launch_bounds__(kThreads) void exl3_moe_slot_down_rows_kernel(
+   const int vb = view_base_of(ids, slot, top_k, shared_view_base, shared);
+   if (shared && n_shared == 0) return;
+   const MoeExpertView vd = views[vb + 2];
++  if constexpr (kFilterByBits) {
++    if (!shared && vd.exl3_bits != kRBits) return;
++  }
+   const int n0 = static_cast<int>(blockIdx.x) * kExl3Block;
+   if (n0 >= vd.exl3_rows) return;
+   float* sC = reinterpret_cast<float*>(smem);
+@@ -130,41 +136,41 @@ constexpr size_t smem_bytes() {
+                                                              : Core<kS, kMT>::kSmemBytes;
+ }
+ 
+-template <int kR, int kS, int kMT>
++template <int kR, int kS, int kMT, bool kFilterByBits>
+ void launch_up_mt(const uint16_t* xh, size_t xh_stride, const int32_t* ids, const int32_t* order, const int32_t* runs,
+                   const MoeExpertView* views, int n_max, int k, uint16_t* act, int act_stride, int slots, int top_k,
+                   int shared_view_base, int n_shared, cudaStream_t stream) {
+   constexpr size_t kSmem = smem_bytes<kR, kS, kMT>();
+   static bool opted_in = false;
+   if (!opted_in) {
+-    DGPP_CUDA_OK(cudaFuncSetAttribute(exl3_moe_slot_up_relu2_kernel<kR, kS, kMT>,
++    DGPP_CUDA_OK(cudaFuncSetAttribute(exl3_moe_slot_up_relu2_kernel<kR, kS, kMT, kFilterByBits>,
+                                       cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmem)));
+     opted_in = true;
+   }
+   const dim3 grid(n_max / kExl3Block, kMT == 1 ? slots : moe_run_groups_max(slots));
+-  exl3_moe_slot_up_relu2_kernel<kR, kS, kMT><<<grid, kThreads, kSmem, stream>>>(
++  exl3_moe_slot_up_relu2_kernel<kR, kS, kMT, kFilterByBits><<<grid, kThreads, kSmem, stream>>>(
+       xh, xh_stride, ids, order, runs, views, k, act, act_stride, slots, top_k, shared_view_base, n_shared);
+   DGPP_CUDA_OK(cudaGetLastError());
+ }
+ 
+-template <int kR, int kS, int kMT>
++template <int kR, int kS, int kMT, bool kFilterByBits>
+ void launch_down_mt(const uint16_t* xh_d, size_t xh_stride, const int32_t* ids, const int32_t* order,
+                     const int32_t* runs, const MoeExpertView* views, int n, uint16_t* out, int out_stride, int slots,
+                     int top_k, int shared_view_base, int n_shared, cudaStream_t stream) {
+   constexpr size_t kSmem = smem_bytes<kR, kS, kMT>();
+   static bool opted_in = false;
+   if (!opted_in) {
+-    DGPP_CUDA_OK(cudaFuncSetAttribute(exl3_moe_slot_down_rows_kernel<kR, kS, kMT>,
++    DGPP_CUDA_OK(cudaFuncSetAttribute(exl3_moe_slot_down_rows_kernel<kR, kS, kMT, kFilterByBits>,
+                                       cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmem)));
+     opted_in = true;
+   }
+   const dim3 grid(n / kExl3Block, kMT == 1 ? slots : moe_run_groups_max(slots));
+-  exl3_moe_slot_down_rows_kernel<kR, kS, kMT><<<grid, kThreads, kSmem, stream>>>(
++  exl3_moe_slot_down_rows_kernel<kR, kS, kMT, kFilterByBits><<<grid, kThreads, kSmem, stream>>>(
+       xh_d, xh_stride, ids, order, runs, views, out, out_stride, slots, top_k, shared_view_base, n_shared);
+   DGPP_CUDA_OK(cudaGetLastError());
+ }
+ 
+-// The compiled width pairs: routed 2 to 6, shared 5 or 6.
++// The compiled width pairs: routed in {2, 3, 4, 5, 6, 8}, shared 5 or 6.
+ template <class F>
+ void dispatch_widths(int rb, int sb, F&& f) {
+   const auto with_shared = [&](auto r) {
+@@ -178,50 +184,61 @@ void dispatch_widths(int rb, int sb, F&& f) {
+     case 4: return with_shared(std::integral_constant<int, 4>{});
+     case 5: return with_shared(std::integral_constant<int, 5>{});
+     case 6: return with_shared(std::integral_constant<int, 6>{});
++    case 8: return with_shared(std::integral_constant<int, 8>{});
+     default: throw std::invalid_argument("exl3 moe rows: the routed width " + std::to_string(rb) + " is not compiled");
+   }
+ }
+ 
+ }  // namespace
+ 
+-bool exl3_moe_rows_widths_ok(int routed_bits, int shared_bits) {
+-  return routed_bits >= 2 && routed_bits <= 6 && (shared_bits == 5 || shared_bits == 6);
+-}
+-
+ void launch_exl3_moe_slot_up_relu2(const uint16_t* xh_u, size_t xh_stride, const int32_t* ids, const int32_t* order,
+                                    const int32_t* runs, const MoeExpertView* views, int n_max, int k, int routed_bits,
+                                    int shared_bits, uint16_t* act, int act_stride, int slots, int top_k,
+-                                   int shared_view_base, int n_shared, cudaStream_t stream) {
++                                   int shared_view_base, int n_shared, cudaStream_t stream, bool filter_by_bits) {
+   if (slots <= 0) return;
+   if (!xh_u || !ids || !views || !act || n_max <= 0 || n_max % kExl3Block != 0 || k <= 0 || k % kExl3Block != 0 ||
+       (xh_stride * 2) % 16 != 0 || act_stride < n_max || shared_view_base < 0 || (runs && !order) || slots > 1024)
+     throw std::invalid_argument("exl3_moe_slot_up_relu2: arguments outside the contract");
+-  dispatch_widths(routed_bits, shared_bits, [&](auto r, auto s) {
+-    constexpr int kR = decltype(r)::value, kS = decltype(s)::value;
+-    launch_up_mt<kR, kS, 1>(xh_u, xh_stride, ids, order, runs, views, n_max, k, act, act_stride, slots, top_k,
+-                            shared_view_base, n_shared, stream);
+-    if (runs && slots / (top_k + 1) > kMoeRunTileRows)
+-      launch_up_mt<kR, kS, 4>(xh_u, xh_stride, ids, order, runs, views, n_max, k, act, act_stride, slots, top_k,
+-                              shared_view_base, n_shared, stream);
+-  });
++  const auto run = [&](auto filter_tag) {
++    constexpr bool kFilter = decltype(filter_tag)::value;
++    dispatch_widths(routed_bits, shared_bits, [&](auto r, auto s) {
++      constexpr int kR = decltype(r)::value, kS = decltype(s)::value;
++      launch_up_mt<kR, kS, 1, kFilter>(xh_u, xh_stride, ids, order, runs, views, n_max, k, act, act_stride, slots,
++                                       top_k, shared_view_base, n_shared, stream);
++      if (runs && slots / (top_k + 1) > kMoeRunTileRows)
++        launch_up_mt<kR, kS, 4, kFilter>(xh_u, xh_stride, ids, order, runs, views, n_max, k, act, act_stride, slots,
++                                         top_k, shared_view_base, n_shared, stream);
++    });
++  };
++  if (filter_by_bits)
++    run(std::true_type{});
++  else
++    run(std::false_type{});
+ }
+ 
+ void launch_exl3_moe_slot_down_rows(const uint16_t* xh_d, size_t xh_stride, const int32_t* ids, const int32_t* order,
+                                     const int32_t* runs, const MoeExpertView* views, int n, int routed_bits,
+                                     int shared_bits, uint16_t* out, int out_stride, int slots, int top_k,
+-                                    int shared_view_base, int n_shared, cudaStream_t stream) {
++                                    int shared_view_base, int n_shared, cudaStream_t stream, bool filter_by_bits) {
+   if (slots <= 0) return;
+   if (!xh_d || !ids || !views || !out || n <= 0 || n % kExl3Block != 0 || (xh_stride * 2) % 16 != 0 ||
+       out_stride < n || shared_view_base < 0 || (runs && !order) || slots > 1024)
+     throw std::invalid_argument("exl3_moe_slot_down_rows: arguments outside the contract");
+-  dispatch_widths(routed_bits, shared_bits, [&](auto r, auto s) {
+-    constexpr int kR = decltype(r)::value, kS = decltype(s)::value;
+-    launch_down_mt<kR, kS, 1>(xh_d, xh_stride, ids, order, runs, views, n, out, out_stride, slots, top_k,
+-                              shared_view_base, n_shared, stream);
+-    if (runs && slots / (top_k + 1) > kMoeRunTileRows)
+-      launch_down_mt<kR, kS, 4>(xh_d, xh_stride, ids, order, runs, views, n, out, out_stride, slots, top_k,
+-                                shared_view_base, n_shared, stream);
+-  });
++  const auto run = [&](auto filter_tag) {
++    constexpr bool kFilter = decltype(filter_tag)::value;
++    dispatch_widths(routed_bits, shared_bits, [&](auto r, auto s) {
++      constexpr int kR = decltype(r)::value, kS = decltype(s)::value;
++      launch_down_mt<kR, kS, 1, kFilter>(xh_d, xh_stride, ids, order, runs, views, n, out, out_stride, slots, top_k,
++                                         shared_view_base, n_shared, stream);
++      if (runs && slots / (top_k + 1) > kMoeRunTileRows)
++        launch_down_mt<kR, kS, 4, kFilter>(xh_d, xh_stride, ids, order, runs, views, n, out, out_stride, slots, top_k,
++                                           shared_view_base, n_shared, stream);
++    });
++  };
++  if (filter_by_bits)
++    run(std::true_type{});
++  else
++    run(std::false_type{});
+ }
+ 
+ }  // namespace dgpp
+diff --git a/src/kernels/exl3_moe_rows.hpp b/src/kernels/exl3_moe_rows.hpp
+index 389059e..edf7d7c 100644
+--- a/src/kernels/exl3_moe_rows.hpp
++++ b/src/kernels/exl3_moe_rows.hpp
+@@ -22,8 +22,10 @@
+ //   down  out = bf16(rot_out(xh_act . w_down))
+ // act rows are written by POSITION of the order (the down rotation reads
+ // them there), out rows at their LOGICAL slots.
++#include <algorithm>
+ #include <cstddef>
+ #include <cstdint>
++#include <vector>
+ 
+ #include <cuda_runtime.h>
+ 
+@@ -31,24 +33,122 @@
+ 
+ namespace dgpp {
+ 
+-// Whether the (routed, shared) width pair is compiled: routed 2 to 6,
+-// shared 5 or 6.
+-bool exl3_moe_rows_widths_ok(int routed_bits, int shared_bits);
++// Whether the (routed, shared) width pair is compiled: routed in
++// {2, 3, 4, 5, 6, 8}, shared 5 or 6.
++inline bool exl3_moe_rows_widths_ok(int routed_bits, int shared_bits) {
++  const bool r_ok = (routed_bits >= 2 && routed_bits <= 6) || routed_bits == 8;
++  return r_ok && (shared_bits == 5 || shared_bits == 6);
++}
++
++// Whether every active routed width in `routed_mask` is compiled alongside
++// `shared_bits` (and `routed_mask` is non-empty).
++inline bool exl3_moe_rows_mask_ok(uint16_t routed_mask, int shared_bits) {
++  if (routed_mask == 0) return false;
++  for (int b = 0; b < 16; ++b) {
++    if ((routed_mask & static_cast<uint16_t>(1u << b)) != 0 &&
++        !exl3_moe_rows_widths_ok(b, shared_bits))
++      return false;
++  }
++  return true;
++}
++
++// Iterates each active bitwidth in `bits_mask` in ascending order, calling
++// fn(int bits, bool is_mixed, bool include_shared).
++// Uniform fast path ((mask & (mask - 1)) == 0): single call with
++// is_mixed=false, include_shared=true.
++// Mixed path: one call per set bit, with is_mixed=true and include_shared=true
++// ONLY on the first bitwidth (shared expert runs once).
++template <class Fn>
++inline void for_each_exl3_width(uint16_t bits_mask, Fn&& fn) {
++  const bool mixed = (bits_mask & static_cast<uint16_t>(bits_mask - 1u)) != 0;
++  bool first = true;
++  for (int b = 2; b <= 8; ++b) {
++    if ((bits_mask & static_cast<uint16_t>(1u << b)) == 0) continue;
++    fn(b, mixed, first);
++    first = false;
++  }
++}
++
++struct Exl3WidthBucket {
++  int bits = 0;
++  int offset = 0;
++  int count = 0;
++  int max_rows = 0;
++};
++
++// Partitions per-expert `segs[0..num_experts)` into <= `group_rows`-sized
++// sub-segments in `out_sub`, grouped contiguously by each expert's bitwidth
++// (`bits_of(expert)`). When `single_bits > 0` (uniform fast path), emits one
++// single bucket in expert order (exact existing layout).
++template <class BitsFn>
++inline std::vector<Exl3WidthBucket> partition_moe_segments_by_bits(
++    const MoeSegment* segs, int num_experts, int group_rows, int single_bits,
++    BitsFn&& bits_of, MoeSegment* out_sub, int* out_total) {
++  std::vector<Exl3WidthBucket> buckets;
++  int n_sub = 0;
++  if (single_bits > 0) {
++    int max_r = 0;
++    for (int e = 0; e < num_experts; ++e) {
++      const MoeSegment seg = segs[e];
++      for (int r = 0; r < seg.rows; r += group_rows) {
++        MoeSegment sub = seg;
++        sub.row0 = seg.row0 + r;
++        sub.rows = std::min(group_rows, seg.rows - r);
++        if (sub.rows > max_r) max_r = sub.rows;
++        out_sub[n_sub++] = sub;
++      }
++    }
++    if (n_sub > 0) buckets.push_back(Exl3WidthBucket{single_bits, 0, n_sub, max_r});
++    if (out_total) *out_total = n_sub;
++    return buckets;
++  }
++  uint16_t seen_mask = 0;
++  for (int e = 0; e < num_experts; ++e) {
++    if (segs[e].rows <= 0) continue;
++    const int b = bits_of(e);
++    if (b >= 2 && b <= 8) seen_mask = static_cast<uint16_t>(seen_mask | static_cast<uint16_t>(1u << b));
++  }
++  for (int b = 2; b <= 8; ++b) {
++    if ((seen_mask & static_cast<uint16_t>(1u << b)) == 0) continue;
++    const int start = n_sub;
++    int max_r = 0;
++    for (int e = 0; e < num_experts; ++e) {
++      const MoeSegment seg = segs[e];
++      if (seg.rows <= 0 || bits_of(e) != b) continue;
++      for (int r = 0; r < seg.rows; r += group_rows) {
++        MoeSegment sub = seg;
++        sub.row0 = seg.row0 + r;
++        sub.rows = std::min(group_rows, seg.rows - r);
++        if (sub.rows > max_r) max_r = sub.rows;
++        out_sub[n_sub++] = sub;
++      }
++    }
++    if (n_sub > start) buckets.push_back(Exl3WidthBucket{b, start, n_sub - start, max_r});
++  }
++  if (out_total) *out_total = n_sub;
++  return buckets;
++}
+ 
+ // act [slots, act_stride] bf16 by position. n_max: the widest up width
+ // among the views; a run's blocks past its own width return. k: the up
+ // matrices' input width (the hidden size). n_shared: the shared expert's up
+-// width in this launch (0: the shared slots hold nothing).
++// width in this launch (0: the shared slots hold nothing). When
++// `filter_by_bits` is true (mixed-BPW layer), routed runs whose view width
++// differs from `routed_bits` return immediately without touching `act`.
+ void launch_exl3_moe_slot_up_relu2(const uint16_t* xh_u, size_t xh_stride, const int32_t* ids, const int32_t* order,
+                                    const int32_t* runs, const MoeExpertView* views, int n_max, int k, int routed_bits,
+                                    int shared_bits, uint16_t* act, int act_stride, int slots, int top_k,
+-                                   int shared_view_base, int n_shared, cudaStream_t stream);
++                                   int shared_view_base, int n_shared, cudaStream_t stream,
++                                   bool filter_by_bits = false);
+ 
+ // out [slots, out_stride] bf16 at the logical slots. n: the down matrices'
+ // output width (the hidden size); each matrix's input width is its view's.
++// When `filter_by_bits` is true (mixed-BPW layer), routed runs whose view
++// width differs from `routed_bits` return immediately without touching `out`.
+ void launch_exl3_moe_slot_down_rows(const uint16_t* xh_d, size_t xh_stride, const int32_t* ids, const int32_t* order,
+                                     const int32_t* runs, const MoeExpertView* views, int n, int routed_bits,
+                                     int shared_bits, uint16_t* out, int out_stride, int slots, int top_k,
+-                                    int shared_view_base, int n_shared, cudaStream_t stream);
++                                    int shared_view_base, int n_shared, cudaStream_t stream,
++                                    bool filter_by_bits = false);
+ 
+ }  // namespace dgpp
 diff --git a/src/kernels/moe.cu b/src/kernels/moe.cu
 index 23769c3..3edda0c 100644
 --- a/src/kernels/moe.cu
@@ -4863,6 +5201,20 @@ index 1e962ed..e30c9e6 100644
  void launch_moe_slot_gate_up_swiglu(
      const uint16_t* x, size_t x_stride, const int32_t* ids,
      const int32_t* order, const MoeExpertView* views, int n_routed,
+diff --git a/src/loaders/resident_stream.hpp b/src/loaders/resident_stream.hpp
+index 361b331..a12136b 100644
+--- a/src/loaders/resident_stream.hpp
++++ b/src/loaders/resident_stream.hpp
+@@ -560,6 +560,9 @@ uint64_t ResidentLayerStream<F>::resident_image_key() const {
+     h = fnv_mix(h, shard->header_fold());
+     h = fnv_mix(h, shard->map_size());
+   }
++  if constexpr (requires { F::extra_image_key(cfg_); }) {
++    if (const uint64_t extra = F::extra_image_key(cfg_); extra != 0) h = fnv_mix(h, extra);
++  }
+   return h;
+ }
+ 
 diff --git a/src/models/dflash2/drafter.cpp b/src/models/dflash2/drafter.cpp
 index 327db03..8e9609f 100644
 --- a/src/models/dflash2/drafter.cpp
@@ -5148,6 +5500,285 @@ index ea37d6c..961668c 100644
  };
  
  }  // namespace dgpp
+diff --git a/src/models/ergo/binding.cpp b/src/models/ergo/binding.cpp
+index 51b8462..7a15df8 100644
+--- a/src/models/ergo/binding.cpp
++++ b/src/models/ergo/binding.cpp
+@@ -60,8 +60,8 @@ std::vector<ErgoExpectedTensor> ergo_expected_layer_tensors(const ErgoConfig& cf
+   add_exl3(out, f + "shared_down_proj", S, H, cfg.dense_bits(layer), ErgoWeightClass::SharedExpert, layer);
+   for (int e = 0; e < cfg.num_experts; ++e) {
+     const std::string id = "." + std::to_string(e);
+-    add_exl3(out, f + "up_proj" + id, H, I, cfg.up_bits(layer), ErgoWeightClass::RoutedExpert, layer, e);
+-    add_exl3(out, f + "down_proj" + id, I, H, cfg.down_bits(layer), ErgoWeightClass::RoutedExpert, layer, e);
++    add_exl3(out, f + "up_proj" + id, H, I, cfg.up_bits(layer, e), ErgoWeightClass::RoutedExpert, layer, e);
++    add_exl3(out, f + "down_proj" + id, I, H, cfg.down_bits(layer, e), ErgoWeightClass::RoutedExpert, layer, e);
+   }
+   return out;
+ }
+diff --git a/src/models/ergo/config.cpp b/src/models/ergo/config.cpp
+index 9f686e1..d060461 100644
+--- a/src/models/ergo/config.cpp
++++ b/src/models/ergo/config.cpp
+@@ -140,6 +140,72 @@ std::vector<int> width_or_list(const minijson::Value& widths, std::string_view f
+   return std::vector<int>(static_cast<size_t>(layers), width(widths, field));
+ }
+ 
++// Valid per-expert EXL3 trellis widths compiled for Ergo routed MoE.
++bool valid_per_expert_exl3_width(int64_t b) {
++  return b == 2 || b == 3 || b == 4 || b == 5 || b == 6 || b == 8;
++}
++
++// Parse a 2D per-expert bitwidth table (`[num_moe_layers][num_experts]` or
++// `[num_hidden_layers][num_experts]`) into `[num_hidden_layers][num_experts]`
++// with empty rows on dense layers. Every MoE entry is strictly validated
++// against {2, 3, 4, 5, 6, 8}.
++std::vector<std::vector<int>> parse_per_expert_table(const minijson::Value& arr, std::string_view field,
++                                                     const ErgoConfig& c) {
++  if (!arr.is_array()) reject(field, "must be a 2D array of bitwidths");
++  const int moe_layers = c.num_moe_layers();
++  const int total_layers = c.num_hidden_layers;
++  const int rows = static_cast<int>(arr.items().size());
++  if (moe_layers <= 0) reject(field, "per-expert bitwidths require at least one MoE layer");
++  if (rows != moe_layers && rows != total_layers) {
++    reject(field, std::format("expected {} MoE layers (or {} total layers), got {}", moe_layers, total_layers, rows));
++  }
++  const int layer_offset = (rows == moe_layers) ? c.num_dense_blocks : 0;
++  std::vector<std::vector<int>> out(static_cast<size_t>(total_layers));
++  for (int i = 0; i < rows; ++i) {
++    const int layer = layer_offset + i;
++    const minijson::Value& row = arr.items()[static_cast<size_t>(i)];
++    if (!row.is_array()) reject(field, std::format("row {} (layer {}) is not an array", i, layer));
++    if (!c.is_moe_layer(layer)) {
++      // Dense layer row in a full-layer table: allow empty or valid num_experts entries.
++      if (!row.items().empty() && static_cast<int>(row.items().size()) != c.num_experts) {
++        reject(field, std::format("dense layer {} row must be empty or have {} entries, got {}", layer, c.num_experts,
++                                  row.items().size()));
++      }
++      continue;
++    }
++    if (static_cast<int>(row.items().size()) != c.num_experts) {
++      reject(field, std::format("layer {} must list {} expert widths, got {}", layer, c.num_experts,
++                                row.items().size()));
++    }
++    std::vector<int> layer_bits;
++    layer_bits.reserve(static_cast<size_t>(c.num_experts));
++    for (int e = 0; e < c.num_experts; ++e) {
++      const minijson::Value& item = row.items()[static_cast<size_t>(e)];
++      if (!item.is_number())
++        reject(field, std::format("layer {} expert {} is not a number", layer, e));
++      const int64_t b = item.as_int();
++      if (static_cast<double>(b) != item.as_double() || !valid_per_expert_exl3_width(b)) {
++        reject(field, std::format("layer {} expert {} width {} is unsupported (allowed: 2, 3, 4, 5, 6, 8)", layer, e,
++                                  item.as_double()));
++      }
++      layer_bits.push_back(static_cast<int>(b));
++    }
++    out[static_cast<size_t>(layer)] = std::move(layer_bits);
++  }
++  return out;
++}
++
++std::vector<int> max_bits_per_layer(const std::vector<std::vector<int>>& table, int total_layers) {
++  std::vector<int> out(static_cast<size_t>(total_layers), 0);
++  for (int l = 0; l < total_layers; ++l) {
++    int mx = 0;
++    for (int b : table[static_cast<size_t>(l)])
++      if (b > mx) mx = b;
++    out[static_cast<size_t>(l)] = mx;
++  }
++  return out;
++}
++
+ void parse_quantization(const minijson::Value& root, ErgoConfig& c) {
+   const minijson::Value* qc = present(root, "quantization_config");
+   if (!qc)
+@@ -157,8 +223,29 @@ void parse_quantization(const minijson::Value& root, ErgoConfig& c) {
+   if (!widths || !widths->is_object()) reject("quantization_config.widths", "missing");
+   c.dense_layer_bits = width_or_list(*widths, "dense", c.num_hidden_layers);
+   c.head_bits = width(*widths, "head");
+-  c.expert_up_bits = width_list(*widths, "expert_up", c.num_hidden_layers);
+-  c.expert_down_bits = width_list(*widths, "expert_down", c.num_hidden_layers);
++  const minijson::Value* up_pe = present(*widths, "expert_up_per_expert");
++  const minijson::Value* down_pe = present(*widths, "expert_down_per_expert");
++  if (up_pe) {
++    c.expert_up_bits_per_expert =
++        parse_per_expert_table(*up_pe, "quantization_config.widths.expert_up_per_expert", c);
++  }
++  if (down_pe) {
++    c.expert_down_bits_per_expert =
++        parse_per_expert_table(*down_pe, "quantization_config.widths.expert_down_per_expert", c);
++  }
++  if (present(*widths, "expert_up"))
++    c.expert_up_bits = width_list(*widths, "expert_up", c.num_hidden_layers);
++  else if (!c.expert_up_bits_per_expert.empty())
++    c.expert_up_bits = max_bits_per_layer(c.expert_up_bits_per_expert, c.num_hidden_layers);
++  else
++    reject("quantization_config.widths.expert_up", "missing");
++
++  if (present(*widths, "expert_down"))
++    c.expert_down_bits = width_list(*widths, "expert_down", c.num_hidden_layers);
++  else if (!c.expert_down_bits_per_expert.empty())
++    c.expert_down_bits = max_bits_per_layer(c.expert_down_bits_per_expert, c.num_hidden_layers);
++  else
++    reject("quantization_config.widths.expert_down", "missing");
+ }
+ 
+ }  // namespace
+@@ -260,8 +347,103 @@ ErgoConfig ErgoConfig::from_json_file(const std::string& path) {
+   return parse(parsed.root);
+ }
+ 
++void ErgoConfig::apply_expert_bits(const minijson::Value& root, std::string_view source) {
++  const std::string pfx(source);
++  if (!root.is_object()) reject(pfx, "root must be a JSON object");
++  if (const minijson::Value* ver = present(root, "version")) {
++    if (!ver->is_number() || static_cast<double>(ver->as_int()) != ver->as_double() || ver->as_int() != 1)
++      reject(pfx + ".version", "unsupported version (expected integer 1)");
++  }
++  if (const minijson::Value* fam = present(root, "model_family")) {
++    if (!fam->is_string() || fam->as_string() != "ergo")
++      reject(pfx + ".model_family", "expected 'ergo'");
++  }
++  if (const minijson::Value* ml = present(root, "num_moe_layers")) {
++    if (!ml->is_number() || static_cast<double>(ml->as_int()) != ml->as_double() ||
++        ml->as_int() != num_moe_layers()) {
++      reject(pfx + ".num_moe_layers",
++             std::format("expected {}, got {}", num_moe_layers(), ml->is_number() ? ml->as_int() : -1));
++    }
++  }
++  if (const minijson::Value* ne = present(root, "num_experts")) {
++    if (!ne->is_number() || static_cast<double>(ne->as_int()) != ne->as_double() ||
++        ne->as_int() != num_experts) {
++      reject(pfx + ".num_experts",
++             std::format("expected {}, got {}", num_experts, ne->is_number() ? ne->as_int() : -1));
++    }
++  }
++  const minijson::Value* shared = present(root, "per_expert_bits");
++  const minijson::Value* up = present(root, "up_bits");
++  const minijson::Value* down = present(root, "down_bits");
++  if (shared && (up || down))
++    reject(pfx, "cannot specify both 'per_expert_bits' and 'up_bits'/'down_bits'");
++  if (!shared && !up && !down)
++    reject(pfx, "missing 'per_expert_bits' (or 'up_bits'/'down_bits')");
++  if (shared) {
++    auto tbl = parse_per_expert_table(*shared, pfx + ".per_expert_bits", *this);
++    expert_up_bits_per_expert = tbl;
++    expert_down_bits_per_expert = std::move(tbl);
++  } else {
++    if (up) expert_up_bits_per_expert = parse_per_expert_table(*up, pfx + ".up_bits", *this);
++    if (down) expert_down_bits_per_expert = parse_per_expert_table(*down, pfx + ".down_bits", *this);
++  }
++}
++
++void ErgoConfig::load_expert_bits_file(const std::string& path) {
++  const std::string text = read_file(path);
++  const auto parsed = minijson::parse(text);
++  apply_expert_bits(parsed.root, path);
++}
++
+ ErgoConfig ErgoConfig::from_checkpoint_dir(const std::string& dir) {
+-  return from_json_file((std::filesystem::path(dir) / "config.json").string());
++  const std::filesystem::path base(dir);
++  ErgoConfig c = from_json_file((base / "config.json").string());
++  const std::filesystem::path sidecar = base / "expert_bits.json";
++  if (std::filesystem::exists(sidecar)) c.load_expert_bits_file(sidecar.string());
++  return c;
++}
++
++uint16_t ErgoConfig::layer_up_bits_mask(int l) const {
++  if (!is_moe_layer(l)) return 0;
++  const size_t ul = static_cast<size_t>(l);
++  if (ul < expert_up_bits_per_expert.size() && !expert_up_bits_per_expert[ul].empty()) {
++    uint16_t mask = 0;
++    for (int b : expert_up_bits_per_expert[ul]) mask = static_cast<uint16_t>(mask | static_cast<uint16_t>(1u << b));
++    return mask;
++  }
++  return static_cast<uint16_t>(1u << expert_up_bits[ul]);
++}
++
++uint16_t ErgoConfig::layer_down_bits_mask(int l) const {
++  if (!is_moe_layer(l)) return 0;
++  const size_t ul = static_cast<size_t>(l);
++  if (ul < expert_down_bits_per_expert.size() && !expert_down_bits_per_expert[ul].empty()) {
++    uint16_t mask = 0;
++    for (int b : expert_down_bits_per_expert[ul]) mask = static_cast<uint16_t>(mask | static_cast<uint16_t>(1u << b));
++    return mask;
++  }
++  return static_cast<uint16_t>(1u << expert_down_bits[ul]);
++}
++
++uint64_t ErgoConfig::per_expert_bits_hash() const {
++  if (!has_per_expert_bits()) return 0;
++  uint64_t h = 1469598103934665603ull;
++  auto mix_byte = [&](uint8_t b) { h = (h ^ b) * 1099511628211ull; };
++  auto mix_u64 = [&](uint64_t v) {
++    for (int i = 0; i < 8; ++i) mix_byte(static_cast<uint8_t>((v >> (i * 8)) & 0xffu));
++  };
++  constexpr std::string_view kTag = "ergo-per-expert-bits-v1";
++  for (char ch : kTag) mix_byte(static_cast<uint8_t>(ch));
++  mix_u64(static_cast<uint64_t>(num_hidden_layers));
++  mix_u64(static_cast<uint64_t>(num_dense_blocks));
++  mix_u64(static_cast<uint64_t>(num_experts));
++  for (int l = num_dense_blocks; l < num_hidden_layers; ++l) {
++    for (int e = 0; e < num_experts; ++e) {
++      mix_byte(static_cast<uint8_t>(up_bits(l, e)));
++      mix_byte(static_cast<uint8_t>(down_bits(l, e)));
++    }
++  }
++  return h == 0 ? 1ull : h;
+ }
+ 
+ MoeConfig ErgoConfig::router_config(int local_inter) const {
+diff --git a/src/models/ergo/config.hpp b/src/models/ergo/config.hpp
+index 8ae396d..d8e4002 100644
+--- a/src/models/ergo/config.hpp
++++ b/src/models/ergo/config.hpp
+@@ -80,10 +80,17 @@ struct ErgoConfig {
+   int head_bits = 6;
+   std::vector<int> expert_up_bits;     // [num_hidden_layers]; a dense layer's entry is unused
+   std::vector<int> expert_down_bits;   // [num_hidden_layers]
++  // Optional per-expert bitwidth tables [num_hidden_layers][num_experts]
++  // (dense layers hold empty rows). Empty outer vector = uniform per-layer
++  // fast path (100% backward compatible with existing resident caches).
++  std::vector<std::vector<int>> expert_up_bits_per_expert;
++  std::vector<std::vector<int>> expert_down_bits_per_expert;
+ 
+   static ErgoConfig parse(const minijson::Value& root);
+   static ErgoConfig from_json_file(const std::string& path);
+   static ErgoConfig from_checkpoint_dir(const std::string& dir);
++  void apply_expert_bits(const minijson::Value& root, std::string_view source = "expert_bits.json");
++  void load_expert_bits_file(const std::string& path);
+ 
+   bool is_full_layer(int l) const { return (l + 1) % global_attention_every_n_layers == 0; }
+   bool is_sliding_layer(int l) const { return !is_full_layer(l); }
+@@ -98,6 +105,27 @@ struct ErgoConfig {
+   int dense_bits(int l) const { return dense_layer_bits[static_cast<size_t>(l)]; }
+   int up_bits(int l) const { return expert_up_bits[static_cast<size_t>(l)]; }
+   int down_bits(int l) const { return expert_down_bits[static_cast<size_t>(l)]; }
++  int up_bits(int l, int e) const {
++    const size_t ul = static_cast<size_t>(l);
++    if (ul < expert_up_bits_per_expert.size() && !expert_up_bits_per_expert[ul].empty())
++      return expert_up_bits_per_expert[ul][static_cast<size_t>(e)];
++    return expert_up_bits[ul];
++  }
++  int down_bits(int l, int e) const {
++    const size_t ul = static_cast<size_t>(l);
++    if (ul < expert_down_bits_per_expert.size() && !expert_down_bits_per_expert[ul].empty())
++      return expert_down_bits_per_expert[ul][static_cast<size_t>(e)];
++    return expert_down_bits[ul];
++  }
++  bool has_per_expert_bits() const {
++    return !expert_up_bits_per_expert.empty() || !expert_down_bits_per_expert.empty();
++  }
++  uint16_t layer_up_bits_mask(int l) const;
++  uint16_t layer_down_bits_mask(int l) const;
++  // Deterministic FNV-1a64 hash of the per-expert bitwidth table when
++  // has_per_expert_bits() is true; 0 when uniform (keeping existing resident
++  // cache keys bit-identical).
++  uint64_t per_expert_bits_hash() const;
+   // The fused [Q | K | V] projection's rows and the output projection's columns.
+   int64_t qkv_rows() const {
+     return static_cast<int64_t>(num_attention_heads + 2 * num_key_value_heads) * head_dim;
 diff --git a/src/models/ergo/forward.cpp b/src/models/ergo/forward.cpp
 index 095595d..dbd8c5d 100644
 --- a/src/models/ergo/forward.cpp
@@ -5822,7 +6453,7 @@ index 3b42e48..493672c 100644
  
  }  // namespace dgpp
 diff --git a/src/models/ergo/layers.cpp b/src/models/ergo/layers.cpp
-index 0175005..e6b4ba3 100644
+index 0175005..8db6468 100644
 --- a/src/models/ergo/layers.cpp
 +++ b/src/models/ergo/layers.cpp
 @@ -211,18 +211,28 @@ void ErgoAttentionLayer::enqueue(const ErgoAttnResident& w, const uint16_t* x, i
@@ -5869,11 +6500,19 @@ index 0175005..e6b4ba3 100644
      : router_(cfg.router_config(static_cast<int>(geo.local_inter))), hidden_(cfg.hidden_size),
        max_tokens_(max_tokens),
        inter_max_(static_cast<int>(std::max(geo.local_inter, geo.local_shared_inter))), eps_(cfg.rms_norm_eps) {
-@@ -282,7 +293,13 @@ ErgoMoeLayer::ErgoMoeLayer(const ErgoConfig& cfg, const ErgoLocalGeometry& geo,
-     const size_t subs = E + M * K / static_cast<size_t>(kExl3MoeGroupRows) + 1;
-     d_sub_ = dev_alloc<MoeSegment>(subs);
-     DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&h_sub_), subs * sizeof(MoeSegment), cudaHostAllocDefault));
+@@ -279,10 +290,18 @@ ErgoMoeLayer::ErgoMoeLayer(const ErgoConfig& cfg, const ErgoLocalGeometry& geo,
+     d_out_row_ = dev_alloc<int32_t>(rows);
+     d_segs_ = dev_alloc<MoeSegment>(E + 1);
+     DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&h_segs_), (E + 1) * sizeof(MoeSegment), cudaHostAllocDefault));
+-    const size_t subs = E + M * K / static_cast<size_t>(kExl3MoeGroupRows) + 1;
+-    d_sub_ = dev_alloc<MoeSegment>(subs);
+-    DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&h_sub_), subs * sizeof(MoeSegment), cudaHostAllocDefault));
 -    d_gather_ = dev_alloc<uint16_t>(rows * static_cast<size_t>(hidden_));
++    sub_cap_ = E + M * K / static_cast<size_t>(kExl3MoeGroupRows) + 1;
++    sub_down_off_ = cfg.has_per_expert_bits() ? sub_cap_ : 0;
++    const size_t total_subs = sub_cap_ + sub_down_off_;
++    d_sub_ = dev_alloc<MoeSegment>(total_subs);
++    DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&h_sub_), total_subs * sizeof(MoeSegment), cudaHostAllocDefault));
 +    if (shared_gather != nullptr) {
 +      d_gather_ = shared_gather;
 +      owns_gather_ = false;
@@ -5884,7 +6523,7 @@ index 0175005..e6b4ba3 100644
      d_gact_ = dev_alloc<uint16_t>(rows * static_cast<size_t>(inter_max_));
    }
  }
-@@ -307,18 +324,20 @@ ErgoMoeLayer::~ErgoMoeLayer() {
+@@ -307,18 +326,24 @@ ErgoMoeLayer::~ErgoMoeLayer() {
    cudaFreeHost(h_segs_);
    cudaFree(d_sub_);
    cudaFreeHost(h_sub_);
@@ -5901,14 +6540,18 @@ index 0175005..e6b4ba3 100644
    const size_t S = static_cast<size_t>(group_slots(cfg.num_experts_per_tok));
    const size_t I = static_cast<size_t>(std::max(geo.local_inter, geo.local_shared_inter));
 +  const size_t gather_w = aliased_gather ? size_t{0} : static_cast<size_t>(cfg.hidden_size);
++  const size_t sub_extra =
++      (max_tokens > kGroupTokens && cfg.has_per_expert_bits())
++          ? (E + M * K / static_cast<size_t>(kExl3MoeGroupRows) + 1) * sizeof(MoeSegment)
++          : 0;
    const size_t grouped = max_tokens > kGroupTokens
                               ? M * (K + 1) * 4 + M * K * 4 + (E + 1) * sizeof(MoeSegment) +
 -                                   M * (K + 1) * (static_cast<size_t>(cfg.hidden_size) + I) * 2
-+                                   M * (K + 1) * (gather_w + I) * 2
++                                   M * (K + 1) * (gather_w + I) * 2 + sub_extra
                               : 0;
    return M * K * 8 + M * (K + 1) * 4 + M * E * 8 + M * 4 + S * 4 + (S + static_cast<size_t>(moe_run_groups_max(static_cast<int>(S)))) * 4 +
           S * static_cast<size_t>(cfg.hidden_size) * 2 + 2 * S * I * 2 + grouped;
-@@ -339,7 +358,8 @@ void ErgoMoeLayer::fill_views(const ErgoMoeResident& w, int experts, MoeExpertVi
+@@ -339,21 +364,27 @@ void ErgoMoeLayer::fill_views(const ErgoMoeResident& w, int experts, MoeExpertVi
  }
  
  void ErgoMoeLayer::enqueue_routes(const ErgoMoeResident& w, const MoeExpertView* views, const uint16_t* x, int tokens,
@@ -5918,7 +6561,15 @@ index 0175005..e6b4ba3 100644
    if (tokens <= 0) return;
    if (tokens > max_tokens_) throw std::invalid_argument("ErgoMoeLayer: tokens exceed max_tokens");
    if (!x || !routes || !views || !w.router || !w.router_bias) throw std::invalid_argument("ErgoMoeLayer: null pointer");
-@@ -348,12 +368,12 @@ void ErgoMoeLayer::enqueue_routes(const ErgoMoeResident& w, const MoeExpertView*
+-  if (!exl3_moe_rows_widths_ok(w.up_bits, w.shared_bits) || !exl3_moe_rows_widths_ok(w.down_bits, w.shared_bits))
+-    throw std::invalid_argument("ErgoMoeLayer: the layer's EXL3 widths are not compiled (routed 2 to 6, shared 5 or 6)");
++  const uint16_t up_mask =
++      w.up_bits_mask != 0 ? w.up_bits_mask : static_cast<uint16_t>(1u << w.up_bits);
++  const uint16_t down_mask =
++      w.down_bits_mask != 0 ? w.down_bits_mask : static_cast<uint16_t>(1u << w.down_bits);
++  if (!exl3_moe_rows_mask_ok(up_mask, w.shared_bits) || !exl3_moe_rows_mask_ok(down_mask, w.shared_bits))
++    throw std::invalid_argument(
++        "ErgoMoeLayer: the layer's EXL3 widths are not compiled (routed in {2,3,4,5,6,8}, shared 5 or 6)");
    const int H = hidden_, K = router_.top_k, E = router_.n_experts;
    const int I_s = static_cast<int>(w.local_shared_inter);
    launch_moe_router(x, w.router, w.router_bias, d_ids_, d_weights_, d_scores_, d_biased_, router_, tokens, stream,
@@ -5933,7 +6584,7 @@ index 0175005..e6b4ba3 100644
    for (int t0 = 0; t0 < tokens; t0 += kGroupTokens) {
      const int n = std::min(kGroupTokens, tokens - t0);
      const int slots = n * (K + 1);
-@@ -371,7 +391,7 @@ void ErgoMoeLayer::enqueue_routes(const ErgoMoeResident& w, const MoeExpertView*
+@@ -371,19 +402,24 @@ void ErgoMoeLayer::enqueue_routes(const ErgoMoeResident& w, const MoeExpertView*
        order = d_order_;
      } else if (n > 1) {
        launch_moe_slot_order(ids, d_order_, slots, K, E, stream, /*shared_early=*/false, d_runs_,
@@ -5942,19 +6593,124 @@ index 0175005..e6b4ba3 100644
        order = d_order_;
        runs = d_runs_;
      }
-@@ -438,7 +458,9 @@ void ErgoMoeLayer::enqueue_routes_grouped(const ErgoMoeResident& w, const MoeExp
+     launch_exl3_moe_rotate_slots(xg, static_cast<size_t>(H), ids, order, views, slots, K, H, E * 3, I_s, 1, d_xh_up_,
+                                  nullptr, static_cast<size_t>(H), stream);
+-    launch_exl3_moe_slot_up_relu2(d_xh_up_, static_cast<size_t>(H), ids, order, runs, views, inter_max_, H, w.up_bits,
+-                                  w.shared_bits, d_act_, inter_max_, slots, K, E * 3, I_s, stream);
++    for_each_exl3_width(up_mask, [&](int bits, bool mixed, bool include_shared) {
++      launch_exl3_moe_slot_up_relu2(d_xh_up_, static_cast<size_t>(H), ids, order, runs, views, inter_max_, H, bits,
++                                    w.shared_bits, d_act_, inter_max_, slots, K, E * 3, include_shared ? I_s : 0,
++                                    stream, mixed);
++    });
+     launch_exl3_moe_rotate_slots(d_act_, static_cast<size_t>(inter_max_), ids, order, views, slots, K, inter_max_,
+                                  E * 3, I_s, 2, d_xh_down_, nullptr, static_cast<size_t>(inter_max_), stream);
+-    launch_exl3_moe_slot_down_rows(d_xh_down_, static_cast<size_t>(inter_max_), ids, order, runs, views, H,
+-                                   w.down_bits, w.shared_bits, routes + static_cast<size_t>(t0) * (K + 1) * H, H,
+-                                   slots, K, E * 3, I_s, stream);
++    for_each_exl3_width(down_mask, [&](int bits, bool mixed, bool include_shared) {
++      launch_exl3_moe_slot_down_rows(d_xh_down_, static_cast<size_t>(inter_max_), ids, order, runs, views, H,
++                                     bits, w.shared_bits, routes + static_cast<size_t>(t0) * (K + 1) * H, H,
++                                     slots, K, E * 3, include_shared ? I_s : 0, stream, mixed);
++    });
+   }
+ }
+ 
+@@ -410,26 +446,31 @@ void ErgoMoeLayer::enqueue_routes_grouped(const ErgoMoeResident& w, const MoeExp
+   DGPP_CUDA_OK(cudaMemcpyAsync(h_segs_, d_segs_, static_cast<size_t>(E) * sizeof(MoeSegment), cudaMemcpyDeviceToHost,
+                                stream));
+   DGPP_CUDA_OK(cudaStreamSynchronize(stream));
++  const uint16_t up_mask =
++      w.up_bits_mask != 0 ? w.up_bits_mask : static_cast<uint16_t>(1u << w.up_bits);
++  const uint16_t down_mask =
++      w.down_bits_mask != 0 ? w.down_bits_mask : static_cast<uint16_t>(1u << w.down_bits);
++  const bool up_mixed = (up_mask & static_cast<uint16_t>(up_mask - 1u)) != 0;
++  const bool down_mixed = (down_mask & static_cast<uint16_t>(down_mask - 1u)) != 0;
++  const int group = kExl3MoeGroupRows;
+   int n_sub = 0;
+-  for (int e = 0; e < E; ++e) {
+-    const MoeSegment seg = h_segs_[e];
+-    for (int r = 0; r < seg.rows; r += kExl3MoeGroupRows) {
+-      MoeSegment sub = seg;
+-      sub.row0 = seg.row0 + r;
+-      sub.rows = std::min(kExl3MoeGroupRows, seg.rows - r);
+-      h_sub_[n_sub++] = sub;
+-    }
++  const std::vector<Exl3WidthBucket> up_buckets = partition_moe_segments_by_bits(
++      h_segs_, E, group, up_mixed ? 0 : w.up_bits,
++      [&](int e) { return w.experts[static_cast<size_t>(e) * 2].bits; }, h_sub_, &n_sub);
++  if (n_sub > 0) {
++    DGPP_CUDA_OK(cudaMemcpyAsync(d_sub_, h_sub_, static_cast<size_t>(n_sub) * sizeof(MoeSegment),
++                                 cudaMemcpyHostToDevice, stream));
+   }
+-  DGPP_CUDA_OK(cudaMemcpyAsync(d_sub_, h_sub_, static_cast<size_t>(n_sub) * sizeof(MoeSegment), cudaMemcpyHostToDevice,
+-                               stream));
+-  const int group = kExl3MoeGroupRows;
+   const MoeSegment* shared = d_segs_ + E;
+   // Up: each segment's rows rotated by its up matrix, read from the token
+   // rows through the segment order's row map. A pass that gathered the rows
+   // first moved 151 MB a layer for the rotation to read again.
+   launch_exl3_moe_rotate_segments(x, Hs, d_sub_, n_sub, group, views, 1, H, d_gather_, nullptr, Hs, stream, d_rows_);
+   launch_exl3_moe_rotate_segments(x, Hs, shared, 1, tokens, views, 1, H, d_gather_, nullptr, Hs, stream, d_rows_);
+-  launch_exl3_moe_grouped_bf16(d_gather_, Hs, d_sub_, n_sub, group, views, 1, w.up_bits, d_gact_, Is, I, H, stream);
++  for (const Exl3WidthBucket& bk : up_buckets) {
++    launch_exl3_moe_grouped_bf16(d_gather_, Hs, d_sub_ + bk.offset, bk.count, group, views, 1, bk.bits, d_gact_, Is,
++                                 I, H, stream);
++  }
+   launch_exl3_moe_grouped_bf16(d_gather_, Hs, shared, 1, tokens, views, 1, w.shared_bits, d_gact_, Is, I_s, H, stream);
+   ergo_relu2_rows_bf16(d_gact_, Is, routed_rows, I, stream);
+   ergo_relu2_rows_bf16(d_gact_ + static_cast<size_t>(routed_rows) * Is, Is, tokens, I_s, stream);
+@@ -438,9 +479,46 @@ void ErgoMoeLayer::enqueue_routes_grouped(const ErgoMoeResident& w, const MoeExp
    launch_exl3_moe_rotate_segments(d_gact_, Is, shared, 1, tokens, views, 2, I_s, d_gact_, nullptr, Is, stream);
    // The down products write the slot layout, a token's routes and its shared
    // row together, as the decode form does: a fold can then give a rank whole
 -  // tokens.
+-  launch_exl3_moe_grouped_bf16(d_gact_, Is, d_sub_, n_sub, group, views, 2, w.down_bits, routes, Hs, H, I, stream,
+-                               d_out_row_);
 +  // tokens. Zero any padded rows here (after up-proj finishes reading d_gather_,
 +  // which may alias routes_) before down-proj populates active rows.
 +  if (positions && tokens > 1) zero_padding_rows_bf16(routes, positions, tokens, (K + 1) * H, stream);
-   launch_exl3_moe_grouped_bf16(d_gact_, Is, d_sub_, n_sub, group, views, 2, w.down_bits, routes, Hs, H, I, stream,
-                                d_out_row_);
++  if (!down_mixed) {
++    launch_exl3_moe_grouped_bf16(d_gact_, Is, d_sub_, n_sub, group, views, 2, w.down_bits, routes, Hs, H, I, stream,
++                                 d_out_row_);
++  } else {
++    bool down_matches_up = up_mixed;
++    if (down_matches_up) {
++      for (int e = 0; e < E; ++e) {
++        if (h_segs_[e].rows > 0 &&
++            w.experts[static_cast<size_t>(e) * 2 + 1].bits != w.experts[static_cast<size_t>(e) * 2].bits) {
++          down_matches_up = false;
++          break;
++        }
++      }
++    }
++    if (down_matches_up) {
++      for (const Exl3WidthBucket& bk : up_buckets) {
++        launch_exl3_moe_grouped_bf16(d_gact_, Is, d_sub_ + bk.offset, bk.count, group, views, 2, bk.bits, routes, Hs,
++                                     H, I, stream, d_out_row_);
++      }
++    } else {
++      if (sub_down_off_ == 0 && n_sub > 0) DGPP_CUDA_OK(cudaStreamSynchronize(stream));
++      MoeSegment* h_down = h_sub_ + sub_down_off_;
++      MoeSegment* d_down = d_sub_ + sub_down_off_;
++      int n_sub_down = 0;
++      const std::vector<Exl3WidthBucket> down_buckets = partition_moe_segments_by_bits(
++          h_segs_, E, group, 0, [&](int e) { return w.experts[static_cast<size_t>(e) * 2 + 1].bits; }, h_down,
++          &n_sub_down);
++      if (n_sub_down > 0) {
++        DGPP_CUDA_OK(cudaMemcpyAsync(d_down, h_down, static_cast<size_t>(n_sub_down) * sizeof(MoeSegment),
++                                     cudaMemcpyHostToDevice, stream));
++      }
++      for (const Exl3WidthBucket& bk : down_buckets) {
++        launch_exl3_moe_grouped_bf16(d_gact_, Is, d_down + bk.offset, bk.count, group, views, 2, bk.bits, routes, Hs,
++                                     H, I, stream, d_out_row_);
++      }
++    }
++  }
    launch_exl3_moe_grouped_bf16(d_gact_, Is, shared, 1, tokens, views, 2, w.shared_bits, routes, Hs, H, I_s, stream,
+                                d_out_row_);
+ }
 diff --git a/src/models/ergo/layers.hpp b/src/models/ergo/layers.hpp
-index fe168c0..07c2ab8 100644
+index fe168c0..322e894 100644
 --- a/src/models/ergo/layers.hpp
 +++ b/src/models/ergo/layers.hpp
 @@ -120,7 +120,8 @@ class ErgoAttentionLayer {
@@ -6004,9 +6760,18 @@ index fe168c0..07c2ab8 100644
  
   private:
    MoeConfig router_;
-@@ -204,7 +208,8 @@ class ErgoMoeLayer {
-   // on the host from h_segs_: the routed launches' table.
-   MoeSegment* d_sub_ = nullptr;    // [experts + M * top_k / 64 + 1]
+@@ -201,10 +205,15 @@ class ErgoMoeLayer {
+   MoeSegment* d_segs_ = nullptr;   // [experts + 1]
+   MoeSegment* h_segs_ = nullptr;   // pinned: the segment table read back
+   // The routed segments cut into the grouped product's 64-row groups, built
+-  // on the host from h_segs_: the routed launches' table.
+-  MoeSegment* d_sub_ = nullptr;    // [experts + M * top_k / 64 + 1]
++  // on the host from h_segs_: the routed launches' table. When mixed-BPW is
++  // enabled, a second disjoint sub-table at offset `sub_down_off_` avoids any
++  // host DMA hazard if down_bits differs from up_bits.
++  size_t sub_cap_ = 0;
++  size_t sub_down_off_ = 0;
++  MoeSegment* d_sub_ = nullptr;    // [sub_cap_ + sub_down_off_]
    MoeSegment* h_sub_ = nullptr;    // pinned
 -  uint16_t* d_gather_ = nullptr;   // [M * (top_k + 1), hidden]: the gathered rows, rotated in place
 +  uint16_t* d_gather_ = nullptr;   // [M * (top_k + 1), hidden]: the gathered rows, rotated in place (may alias routes_)
@@ -6014,6 +6779,50 @@ index fe168c0..07c2ab8 100644
    uint16_t* d_gact_ = nullptr;     // [M * (top_k + 1), inter_max]: the activations, rotated in place
  };
  
+diff --git a/src/models/ergo/loader.cpp b/src/models/ergo/loader.cpp
+index c45b1d8..8bdc1ac 100644
+--- a/src/models/ergo/loader.cpp
++++ b/src/models/ergo/loader.cpp
+@@ -240,8 +240,15 @@ struct ErgoLoaderFamily::Builder : WeightBuilder<ErgoExpectedTensor> {
+     m.local_shared_inter = S;
+     m.shared_up = exl3_load_rows(*this, p + "shared_up_proj", r * S, S);
+     m.shared_down = exl3_load_cols(*this, p + "shared_down_proj", r * S, S);
+-    m.up_bits = cfg.up_bits(layer);
+-    m.down_bits = cfg.down_bits(layer);
++    m.up_bits_mask = cfg.layer_up_bits_mask(layer);
++    m.down_bits_mask = cfg.layer_down_bits_mask(layer);
++    const auto mask_max_bits = [](uint16_t mask, int fallback) {
++      for (int b = 8; b >= 2; --b)
++        if ((mask & static_cast<uint16_t>(1u << b)) != 0) return b;
++      return fallback;
++    };
++    m.up_bits = mask_max_bits(m.up_bits_mask, cfg.up_bits(layer));
++    m.down_bits = mask_max_bits(m.down_bits_mask, cfg.down_bits(layer));
+     m.shared_bits = cfg.dense_bits(layer);
+     const int E = cfg.num_experts;
+     m.experts.assign(static_cast<size_t>(E) * 2, Exl3Matrix{});
+diff --git a/src/models/ergo/loader.hpp b/src/models/ergo/loader.hpp
+index 9a23b1a..14c2ee9 100644
+--- a/src/models/ergo/loader.hpp
++++ b/src/models/ergo/loader.hpp
+@@ -91,6 +91,7 @@ struct ErgoMoeResident {
+   int64_t local_inter = 0;               // I / W
+   int64_t local_shared_inter = 0;        // S / W
+   int up_bits = 0, down_bits = 0, shared_bits = 0;
++  uint16_t up_bits_mask = 0, down_bits_mask = 0;
+ };
+ 
+ struct ErgoLayerResident {
+@@ -145,6 +146,9 @@ struct ErgoLoaderFamily {
+   struct Builder;  // models/ergo/loader.cpp
+   static const char* who() { return "ergo loader"; }
+   static uint64_t loader_format() { return 1; }
++  // 0 for uniform packs (preserving existing resident cache keys bit-for-bit);
++  // deterministic FNV-1a64 hash of per-expert widths when mixed-BPW is active.
++  static uint64_t extra_image_key(const Config& c) { return c.per_expert_bits_hash(); }
+   static int max_layer(const Config& c) { return c.num_hidden_layers; }
+   static int main_layers(const Config& c) { return c.num_hidden_layers; }
+   static std::vector<Expected> layer_table(const Config& c, int layer) { return ergo_expected_layer_tensors(c, layer); }
 diff --git a/src/net/bus_kernel.cu b/src/net/bus_kernel.cu
 index 92d743a..4f9d2d3 100644
 --- a/src/net/bus_kernel.cu
@@ -11175,6 +11984,492 @@ index 0000000..6789443
 +}
 +
 +}  // namespace
+diff --git a/tests/unit/ergo_mixed_bits_test.cpp b/tests/unit/ergo_mixed_bits_test.cpp
+new file mode 100644
+index 0000000..c11c307
+--- /dev/null
++++ b/tests/unit/ergo_mixed_bits_test.cpp
+@@ -0,0 +1,480 @@
++// S3.2: Per-expert mixed-BPW EXL3 support for Ergo (2/3/4/5/6/8-bit).
++// Verifies sidecar expert_bits.json & inline config parsing + strict
++// validation, exact TP4 VRAM reduction & resident cache key compatibility,
++// decode mask dispatch + prefill segment partitioning, and binding/loader
++// metadata with mixed expert widths on the same MoE layer.
++#include <algorithm>
++#include <cstdint>
++#include <filesystem>
++#include <fstream>
++#include <functional>
++#include <set>
++#include <stdexcept>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++#include "common/test.hpp"
++#include "ergo_config_json.hpp"
++#include "kernels/exl3_moe_rows.hpp"
++#include "loaders/minijson.hpp"
++#include "models/ergo/binding.hpp"
++#include "models/ergo/config.hpp"
++#include "models/ergo/loader.hpp"
++
++namespace fs = std::filesystem;
++
++namespace {
++
++void require(bool cond, const std::string& what) {
++  if (!cond) throw std::runtime_error(what);
++}
++
++dgpp::ErgoConfig base_pack_config() {
++  const std::string text = ergo_test::config_json();
++  const auto parsed = dgpp::minijson::parse(text);
++  return dgpp::ErgoConfig::parse(parsed.root);
++}
++
++std::string json_row(const std::vector<int>& row) {
++  std::string s = "[";
++  for (size_t i = 0; i < row.size(); ++i) {
++    if (i) s.push_back(',');
++    s += std::to_string(row[i]);
++  }
++  s.push_back(']');
++  return s;
++}
++
++std::string json_table(const std::vector<std::vector<int>>& table) {
++  std::string s = "[";
++  for (size_t i = 0; i < table.size(); ++i) {
++    if (i) s.push_back(',');
++    s += json_row(table[i]);
++  }
++  s.push_back(']');
++  return s;
++}
++
++// Builds the 20% 4bpw / 30% 3bpw / 50% 2bpw distribution (51/77/128 = 2.6992 bpw)
++// across all 63 MoE layers.
++std::vector<std::vector<int>> make_270bpw_moe_table(int moe_layers, int num_experts) {
++  std::vector<std::vector<int>> tbl(static_cast<size_t>(moe_layers),
++                                    std::vector<int>(static_cast<size_t>(num_experts), 2));
++  const int n4 = num_experts * 20 / 100;  // 51
++  const int n3 = num_experts * 30 / 100;  // 76 (with 51 -> 77 below for exact 51/77/128)
++  const int n3_adj = (num_experts == 256) ? 77 : n3;
++  for (int i = 0; i < moe_layers; ++i) {
++    for (int e = 0; e < n4; ++e) tbl[static_cast<size_t>(i)][static_cast<size_t>(e)] = 4;
++    for (int e = n4; e < n4 + n3_adj; ++e) tbl[static_cast<size_t>(i)][static_cast<size_t>(e)] = 3;
++  }
++  return tbl;
++}
++
++std::string expect_throw(const std::function<void()>& fn) {
++  try {
++    fn();
++  } catch (const std::exception& e) {
++    return e.what();
++  }
++  return "";
++}
++
++}  // namespace
++
++DGPP_TEST(ergo_mixed_bits_config_sidecar_inline_and_validation) {
++  // 1. Sidecar expert_bits.json via from_checkpoint_dir (per_expert_bits, 63 MoE rows).
++  const fs::path tmp = fs::temp_directory_path() / "dgpp_ergo_mixed_bits_test";
++  std::error_code ec;
++  fs::remove_all(tmp, ec);
++  fs::create_directories(tmp);
++  struct Cleanup {
++    fs::path dir;
++    ~Cleanup() {
++      std::error_code e;
++      fs::remove_all(dir, e);
++    }
++  } cleanup{tmp};
++
++  {
++    std::ofstream f(tmp / "config.json");
++    f << ergo_test::config_json();
++  }
++  // Without expert_bits.json: uniform fast path.
++  {
++    const dgpp::ErgoConfig u = dgpp::ErgoConfig::from_checkpoint_dir(tmp.string());
++    require(!u.has_per_expert_bits(), "uniform checkpoint has_per_expert_bits() == false");
++    require(u.per_expert_bits_hash() == 0, "uniform checkpoint per_expert_bits_hash() == 0");
++    require(u.layer_up_bits_mask(0) == 0, "dense layer mask is 0");
++    require(u.layer_up_bits_mask(1) == static_cast<uint16_t>(1u << u.up_bits(1)), "uniform layer 1 up mask");
++    require(u.up_bits(1, 0) == u.up_bits(1) && u.down_bits(1, 255) == u.down_bits(1),
++            "uniform per-expert accessors fall back to scalar layer width");
++  }
++
++  // Write sidecar expert_bits.json with all 6 supported widths {2, 3, 4, 5, 6, 8} on layer 1.
++  auto tbl = make_270bpw_moe_table(63, 256);
++  tbl[0][0] = 8;
++  tbl[0][1] = 6;
++  tbl[0][2] = 5;
++  tbl[0][3] = 4;
++  tbl[0][4] = 3;
++  tbl[0][5] = 2;
++  // Make layer 2 (row 1) uniform 3-bit to verify per-layer single-bit mask fast path!
++  std::fill(tbl[1].begin(), tbl[1].end(), 3);
++  {
++    std::ofstream f(tmp / "expert_bits.json");
++    f << "{\"version\":1,\"model_family\":\"ergo\",\"num_moe_layers\":63,\"num_experts\":256,"
++         "\"per_expert_bits\":"
++      << json_table(tbl) << "}";
++  }
++  {
++    const dgpp::ErgoConfig c = dgpp::ErgoConfig::from_checkpoint_dir(tmp.string());
++    require(c.has_per_expert_bits(), "sidecar enables per-expert bits");
++    require(c.up_bits(1, 0) == 8 && c.up_bits(1, 1) == 6 && c.up_bits(1, 2) == 5 &&
++                c.up_bits(1, 3) == 4 && c.up_bits(1, 4) == 3 && c.up_bits(1, 5) == 2,
++            "layer 1 parsed all 6 widths");
++    require(c.down_bits(1, 0) == 8 && c.down_bits(1, 5) == 2, "per_expert_bits sets both up and down");
++    const uint16_t expected_l1_mask =
++        static_cast<uint16_t>((1u << 2) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 8));
++    require(c.layer_up_bits_mask(1) == expected_l1_mask && c.layer_down_bits_mask(1) == expected_l1_mask,
++            "layer 1 mask has bits {2,3,4,5,6,8}");
++    require(c.layer_up_bits_mask(2) == static_cast<uint16_t>(1u << 3),
++            "layer 2 single-width row collapses to single-bit mask");
++  }
++
++  // 2. Sidecar with separate up_bits / down_bits + full 64-layer table support (dense row empty []).
++  {
++    std::vector<std::vector<int>> full_up(64), full_down(64);
++    for (int l = 1; l < 64; ++l) {
++      full_up[static_cast<size_t>(l)].assign(256, (l % 2 == 0) ? 2 : 3);
++      full_down[static_cast<size_t>(l)].assign(256, 4);
++    }
++    full_up[1][7] = 5;
++    full_down[1][7] = 2;
++    const std::string sidecar = "{\"version\":1,\"model_family\":\"ergo\",\"num_moe_layers\":63,\"num_experts\":256,"
++                                "\"up_bits\":" +
++                                json_table(full_up) + ",\"down_bits\":" + json_table(full_down) + "}";
++    dgpp::ErgoConfig c = base_pack_config();
++    const auto parsed = dgpp::minijson::parse(sidecar);
++    c.apply_expert_bits(parsed.root, "expert_bits.json");
++    require(c.up_bits(1, 7) == 5 && c.down_bits(1, 7) == 2, "asymmetric up/down widths");
++    require(c.up_bits(1, 0) == 3 && c.down_bits(1, 0) == 4, "other experts independent");
++    require(c.layer_up_bits_mask(1) == static_cast<uint16_t>((1u << 3) | (1u << 5)), "layer 1 up mask");
++    require(c.layer_down_bits_mask(1) == static_cast<uint16_t>((1u << 2) | (1u << 4)), "layer 1 down mask");
++  }
++
++  // 3. Inline quantization_config.widths.expert_up_per_expert / expert_down_per_expert.
++  {
++    auto up_tbl = make_270bpw_moe_table(63, 256);
++    auto dn_tbl = make_270bpw_moe_table(63, 256);
++    up_tbl[0][0] = 6;
++    dn_tbl[0][0] = 8;
++    std::string cfg_text = ergo_test::config_json();
++    const std::string anchor = "\"head\": 6,";
++    const size_t at = cfg_text.find(anchor);
++    require(at != std::string::npos, "anchor present");
++    cfg_text.insert(at + anchor.size(),
++                    "\n      \"expert_up_per_expert\": " + json_table(up_tbl) +
++                        ",\n      \"expert_down_per_expert\": " + json_table(dn_tbl) + ",");
++    const auto parsed = dgpp::minijson::parse(cfg_text);
++    const dgpp::ErgoConfig c = dgpp::ErgoConfig::parse(parsed.root);
++    require(c.has_per_expert_bits() && c.up_bits(1, 0) == 6 && c.down_bits(1, 0) == 8 && c.up_bits(1, 255) == 2,
++            "inline expert_up_per_expert / expert_down_per_expert parsed");
++  }
++
++  // 4. Strict rejections: invalid widths (1, 7, 9, float), bad shapes, wrong version/family/counts, ambiguous keys.
++  for (const int bad : {0, 1, 7, 9}) {
++    auto bad_tbl = make_270bpw_moe_table(63, 256);
++    bad_tbl[5][17] = bad;
++    const std::string txt = "{\"version\":1,\"per_expert_bits\":" + json_table(bad_tbl) + "}";
++    const auto parsed = dgpp::minijson::parse(txt);
++    dgpp::ErgoConfig c = base_pack_config();
++    const std::string err = expect_throw([&] { c.apply_expert_bits(parsed.root); });
++    require(!err.empty(), "width " + std::to_string(bad) + " must be rejected");
++  }
++  {
++    auto bad_rows = make_270bpw_moe_table(62, 256);
++    const std::string txt = "{\"version\":1,\"per_expert_bits\":" + json_table(bad_rows) + "}";
++    const auto parsed = dgpp::minijson::parse(txt);
++    dgpp::ErgoConfig c = base_pack_config();
++    require(!expect_throw([&] { c.apply_expert_bits(parsed.root); }).empty(), "62 rows rejected");
++  }
++  {
++    auto bad_cols = make_270bpw_moe_table(63, 255);
++    const std::string txt = "{\"version\":1,\"per_expert_bits\":" + json_table(bad_cols) + "}";
++    const auto parsed = dgpp::minijson::parse(txt);
++    dgpp::ErgoConfig c = base_pack_config();
++    require(!expect_throw([&] { c.apply_expert_bits(parsed.root); }).empty(), "255 experts rejected");
++  }
++  {
++    const auto parsed = dgpp::minijson::parse("{\"version\":2,\"per_expert_bits\":[]}");
++    dgpp::ErgoConfig c = base_pack_config();
++    require(!expect_throw([&] { c.apply_expert_bits(parsed.root); }).empty(), "version 2 rejected");
++  }
++  {
++    const auto parsed = dgpp::minijson::parse("{\"version\":1,\"model_family\":\"qwen\",\"per_expert_bits\":[]}");
++    dgpp::ErgoConfig c = base_pack_config();
++    require(!expect_throw([&] { c.apply_expert_bits(parsed.root); }).empty(), "wrong model_family rejected");
++  }
++  {
++    const auto parsed = dgpp::minijson::parse("{\"version\":1,\"num_experts\":128,\"per_expert_bits\":[]}");
++    dgpp::ErgoConfig c = base_pack_config();
++    require(!expect_throw([&] { c.apply_expert_bits(parsed.root); }).empty(), "num_experts mismatch rejected");
++  }
++  {
++    auto t = make_270bpw_moe_table(63, 256);
++    const std::string txt = "{\"version\":1,\"per_expert_bits\":" + json_table(t) +
++                            ",\"up_bits\":" + json_table(t) + "}";
++    const auto parsed = dgpp::minijson::parse(txt);
++    dgpp::ErgoConfig c = base_pack_config();
++    require(!expect_throw([&] { c.apply_expert_bits(parsed.root); }).empty(),
++            "ambiguous per_expert_bits + up_bits rejected");
++  }
++}
++
++DGPP_TEST(ergo_mixed_bits_memory_footprint_and_resident_cache_key) {
++  // Build a 3.08bpw-like uniform baseline (first 7 layers 6-bit dense, rest 5-bit;
++  // routed experts ~3.08 bpw average: e.g. 5 layers @ 2/3, rest @ 3/3 or 3/4 -> exact 3.08 avg).
++  // Compare directly against 20% 4bpw + 30% 3bpw + 50% 2bpw (51*4 + 77*3 + 128*2 = 2.6992 bpw)
++  // using ErgoLayerStream::resident_bytes at TP4 VocabSharded!
++  dgpp::ErgoConfig uniform_308 = base_pack_config();
++  for (int l = 0; l < 64; ++l) uniform_308.dense_layer_bits[static_cast<size_t>(l)] = (l < 7) ? 6 : 5;
++  // Set uniform_308 routed experts to an exact ~3.08 bpw profile across 63 MoE layers:
++  // 53 layers at (3, 3) + 10 layers at (3, 4) => mean = (53*6 + 10*7) / (63*2) = 388 / 126 = 3.0794 bpw.
++  for (int l = 1; l < 64; ++l) {
++    uniform_308.expert_up_bits[static_cast<size_t>(l)] = 3;
++    uniform_308.expert_down_bits[static_cast<size_t>(l)] = (l <= 10) ? 4 : 3;
++  }
++
++  dgpp::ErgoConfig mixed_270 = uniform_308;
++  const auto tbl_270 = make_270bpw_moe_table(63, 256);
++  const std::string sidecar = "{\"version\":1,\"per_expert_bits\":" + json_table(tbl_270) + "}";
++  {
++    const auto parsed = dgpp::minijson::parse(sidecar);
++    mixed_270.apply_expert_bits(parsed.root);
++  }
++
++  const size_t bytes_308 =
++      dgpp::ErgoLayerStream::resident_bytes(uniform_308, 0, 4, dgpp::ErgoHeadSharding::VocabSharded, false);
++  const size_t bytes_270 =
++      dgpp::ErgoLayerStream::resident_bytes(mixed_270, 0, 4, dgpp::ErgoHeadSharding::VocabSharded, false);
++
++  // Analytical routed trellis delta per rank at TP4:
++  // Each matrix slice on 1 rank has 8192 * (4096 / 4) = 8,388,608 weights = 1,048,576 bytes per bit!
++  // Wait: 8,388,608 weights * 1 bit / 8 bits = 1,048,576 bytes = exactly 1 MiB per bit per matrix!
++  // uniform_308 total expert matrix bits = 256 * (53 * 6 + 10 * 7) = 99,328 matrix-bits
++  // mixed_270   total expert matrix bits = 63 * 2 * (51 * 4 + 77 * 3 + 128 * 2) = 87,066 matrix-bits
++  // Exact delta = (99,328 - 87,066) * 1 MiB = 12,262 MiB = 11.9746 GiB/rank!
++  constexpr size_t kOneMiB = size_t{1} << 20;
++  const size_t expected_delta = (size_t{99328} - size_t{87066}) * kOneMiB;
++  require(bytes_308 > bytes_270, "mixed 2.70bpw must use strictly less VRAM than uniform 3.08bpw");
++  require(bytes_308 - bytes_270 == expected_delta,
++          "exact TP4 VRAM delta mismatch: got " + std::to_string(bytes_308 - bytes_270) +
++              ", expected " + std::to_string(expected_delta));
++
++  // Verify resident cache key backward compatibility & collision freedom:
++  require(dgpp::ErgoLoaderFamily::extra_image_key(uniform_308) == 0,
++          "uniform pack keeps extra_image_key == 0 (existing resident cache keys bit-identical)");
++  const uint64_t k1 = dgpp::ErgoLoaderFamily::extra_image_key(mixed_270);
++  const uint64_t k2 = dgpp::ErgoLoaderFamily::extra_image_key(mixed_270);
++  require(k1 != 0 && k1 == k2, "mixed pack produces non-zero deterministic extra_image_key");
++
++  // Mutating a SINGLE expert width in a SINGLE layer MUST change the resident cache key!
++  dgpp::ErgoConfig mixed_mut = mixed_270;
++  mixed_mut.expert_down_bits_per_expert[32][199] = 4;
++  const uint64_t k3 = dgpp::ErgoLoaderFamily::extra_image_key(mixed_mut);
++  require(k3 != 0 && k3 != k1, "single expert width change produces distinct resident cache key");
++}
++
++DGPP_TEST(ergo_mixed_bits_dispatch_and_prefill_segment_partitioning) {
++  // 1. Supported widths & mask validation.
++  for (int rb : {2, 3, 4, 5, 6, 8}) {
++    require(dgpp::exl3_moe_rows_widths_ok(rb, 5) && dgpp::exl3_moe_rows_widths_ok(rb, 6),
++            "routed " + std::to_string(rb) + " with shared 5/6 ok");
++  }
++  require(!dgpp::exl3_moe_rows_widths_ok(1, 6) && !dgpp::exl3_moe_rows_widths_ok(7, 6) &&
++              !dgpp::exl3_moe_rows_widths_ok(9, 6) && !dgpp::exl3_moe_rows_widths_ok(4, 4),
++          "unsupported routed/shared widths rejected");
++  require(dgpp::exl3_moe_rows_mask_ok(static_cast<uint16_t>((1u << 2) | (1u << 3) | (1u << 4) | (1u << 8)), 5),
++          "mixed {2,3,4,8} mask valid");
++  require(!dgpp::exl3_moe_rows_mask_ok(0, 5) &&
++              !dgpp::exl3_moe_rows_mask_ok(static_cast<uint16_t>((1u << 3) | (1u << 7)), 5),
++          "empty or 7-bit mask rejected");
++
++  // 2. Decode dispatch helper: uniform fast path vs mixed-width disjoint output slot writes.
++  {
++    int calls = 0;
++    dgpp::for_each_exl3_width(static_cast<uint16_t>(1u << 3), [&](int b, bool mixed, bool inc_shared) {
++      ++calls;
++      require(b == 3 && !mixed && inc_shared, "uniform mask takes single non-filtered launch with shared");
++    });
++    require(calls == 1, "uniform mask invokes exactly 1 launch");
++  }
++  {
++    // Simulate 4 tokens x (top_k=8 + 1 shared) = 36 slots with experts spanning {2, 3, 4}.
++    constexpr int kTokens = 4, kTopK = 8, kSlots = kTokens * (kTopK + 1);
++    std::vector<int> expert_bits(256, 2);
++    for (int e = 0; e < 51; ++e) expert_bits[static_cast<size_t>(e)] = 4;
++    for (int e = 51; e < 128; ++e) expert_bits[static_cast<size_t>(e)] = 3;
++    std::vector<int> slot_expert(kSlots, -1);
++    for (int t = 0; t < kTokens; ++t) {
++      for (int j = 0; j < kTopK; ++j)
++        slot_expert[static_cast<size_t>(t * (kTopK + 1) + j)] = (t * 47 + j * 31) % 256;
++      slot_expert[static_cast<size_t>(t * (kTopK + 1) + kTopK)] = -1;  // shared slot
++    }
++    std::vector<int> write_count(kSlots, 0);
++    std::vector<int> seen_bits;
++    int shared_runs = 0;
++    const uint16_t mask = static_cast<uint16_t>((1u << 2) | (1u << 3) | (1u << 4));
++    dgpp::for_each_exl3_width(mask, [&](int b, bool mixed, bool inc_shared) {
++      require(mixed, "mixed mask sets filter_by_bits=true");
++      seen_bits.push_back(b);
++      if (inc_shared) ++shared_runs;
++      for (int s = 0; s < kSlots; ++s) {
++        const int e = slot_expert[static_cast<size_t>(s)];
++        if (e < 0) {
++          if (inc_shared) ++write_count[static_cast<size_t>(s)];
++        } else if (expert_bits[static_cast<size_t>(e)] == b) {
++          ++write_count[static_cast<size_t>(s)];
++        }
++      }
++    });
++    require(seen_bits == std::vector<int>({2, 3, 4}), "ascending width dispatch {2,3,4}");
++    require(shared_runs == 1, "shared expert runs exactly once across mixed launches");
++    for (int s = 0; s < kSlots; ++s) {
++      require(write_count[static_cast<size_t>(s)] == 1,
++              "slot " + std::to_string(s) + " written exactly once (disjoint writes)");
++    }
++  }
++
++  // 3. Prefill segment partitioning across mixed {2, 3, 4, 8} widths.
++  {
++    constexpr int E = 256;
++    constexpr int kGroup = 64;
++    std::vector<int> bits(E, 2);
++    for (int e = 0; e < 20; ++e) bits[static_cast<size_t>(e)] = 8;
++    for (int e = 20; e < 70; ++e) bits[static_cast<size_t>(e)] = 4;
++    for (int e = 70; e < 140; ++e) bits[static_cast<size_t>(e)] = 3;
++
++    std::vector<dgpp::MoeSegment> segs(E);
++    int cursor = 0;
++    int total_rows = 0;
++    for (int e = 0; e < E; ++e) {
++      const int r = (e % 5 == 0) ? 0 : ((e * 17) % 190 + 1);  // mix of empty, small, and multi-group (>64) segments
++      segs[static_cast<size_t>(e)] = dgpp::MoeSegment{cursor, r, e};
++      cursor += r;
++      total_rows += r;
++    }
++
++    // Uniform fast path (single_bits=3): 1 bucket, preserves expert order.
++    std::vector<dgpp::MoeSegment> out_u(static_cast<size_t>(E + total_rows / kGroup + 4));
++    int n_u = 0;
++    const auto b_u = dgpp::partition_moe_segments_by_bits(
++        segs.data(), E, kGroup, /*single_bits=*/3, [&](int e) { return bits[static_cast<size_t>(e)]; }, out_u.data(),
++        &n_u);
++    require(b_u.size() == 1 && b_u[0].bits == 3 && b_u[0].offset == 0 && b_u[0].count == n_u,
++            "uniform path emits 1 bucket");
++    for (int i = 1; i < n_u; ++i)
++      require(out_u[static_cast<size_t>(i)].expert >= out_u[static_cast<size_t>(i - 1)].expert,
++              "uniform path preserves ascending expert order");
++
++    // Mixed path (single_bits=0): 4 buckets {2, 3, 4, 8}, every active row covered exactly once.
++    std::vector<dgpp::MoeSegment> out_m(static_cast<size_t>(E + total_rows / kGroup + 4));
++    int n_m = 0;
++    const auto b_m = dgpp::partition_moe_segments_by_bits(
++        segs.data(), E, kGroup, /*single_bits=*/0, [&](int e) { return bits[static_cast<size_t>(e)]; }, out_m.data(),
++        &n_m);
++    require(n_m == n_u, "mixed path emits identical total sub-segment count");
++    require(b_m.size() == 4 && b_m[0].bits == 2 && b_m[1].bits == 3 && b_m[2].bits == 4 && b_m[3].bits == 8,
++            "mixed path buckets ordered {2,3,4,8}");
++    std::vector<int> row_hits(static_cast<size_t>(total_rows), 0);
++    int covered_subs = 0;
++    for (const auto& bk : b_m) {
++      require(bk.offset == covered_subs && bk.count > 0 && bk.max_rows <= kGroup, "contiguous valid bucket");
++      for (int i = 0; i < bk.count; ++i) {
++        const dgpp::MoeSegment& s = out_m[static_cast<size_t>(bk.offset + i)];
++        require(bits[static_cast<size_t>(s.expert)] == bk.bits, "sub-segment matches bucket bitwidth");
++        require(s.rows > 0 && s.rows <= kGroup, "sub-segment rows in (0, 64]");
++        for (int r = 0; r < s.rows; ++r) ++row_hits[static_cast<size_t>(s.row0 + r)];
++      }
++      covered_subs += bk.count;
++    }
++    require(covered_subs == n_m, "all sub-segments accounted for");
++    for (int r = 0; r < total_rows; ++r)
++      require(row_hits[static_cast<size_t>(r)] == 1, "every gathered row covered exactly once");
++
++    // All-empty segments edge case.
++    std::vector<dgpp::MoeSegment> empty_segs(E, dgpp::MoeSegment{0, 0, 0});
++    int n_empty = -1;
++    const auto b_empty = dgpp::partition_moe_segments_by_bits(
++        empty_segs.data(), E, kGroup, 0, [&](int e) { return bits[static_cast<size_t>(e)]; }, out_m.data(), &n_empty);
++    require(b_empty.empty() && n_empty == 0, "empty segments produce 0 buckets and n_sub == 0");
++  }
++}
++
++DGPP_TEST(ergo_mixed_bits_binding_and_loader_metadata) {
++  dgpp::ErgoConfig cfg = base_pack_config();
++  std::vector<std::vector<int>> up_tbl(63, std::vector<int>(256, 2));
++  std::vector<std::vector<int>> dn_tbl(63, std::vector<int>(256, 2));
++  // Layer 1 (row 0): assign {2, 3, 4, 5, 6, 8} across experts, plus asymmetric up!=down on expert 5.
++  up_tbl[0][0] = 2;
++  dn_tbl[0][0] = 2;
++  up_tbl[0][1] = 3;
++  dn_tbl[0][1] = 3;
++  up_tbl[0][2] = 4;
++  dn_tbl[0][2] = 4;
++  up_tbl[0][3] = 5;
++  dn_tbl[0][3] = 5;
++  up_tbl[0][4] = 6;
++  dn_tbl[0][4] = 6;
++  up_tbl[0][5] = 4;
++  dn_tbl[0][5] = 8;
++  const std::string sidecar = "{\"version\":1,\"up_bits\":" + json_table(up_tbl) +
++                              ",\"down_bits\":" + json_table(dn_tbl) + "}";
++  {
++    const auto parsed = dgpp::minijson::parse(sidecar);
++    cfg.apply_expert_bits(parsed.root);
++  }
++
++  // 1. Verify ergo_expected_layer_tensors emits exact per-expert trellis shapes!
++  const auto layer1 = dgpp::ergo_expected_layer_tensors(cfg, 1);
++  std::unordered_map<std::string, const dgpp::ErgoExpectedTensor*> by_name;
++  for (const auto& t : layer1) by_name.emplace(t.name, &t);
++  for (int e = 0; e < 6; ++e) {
++    const std::string id = "." + std::to_string(e);
++    const auto& up_t = *by_name.at("layers.1.feed_forward.up_proj" + id + ".trellis");
++    const auto& dn_t = *by_name.at("layers.1.feed_forward.down_proj" + id + ".trellis");
++    require(up_t.shape == std::vector<int64_t>{512, 256, 16 * cfg.up_bits(1, e)},
++            "mixed up_proj." + std::to_string(e) + " trellis shape");
++    require(dn_t.shape == std::vector<int64_t>{256, 512, 16 * cfg.down_bits(1, e)},
++            "mixed down_proj." + std::to_string(e) + " trellis shape");
++  }
++
++  // 2. Binding validator accepts exact mixed table and flags a single wrong expert width.
++  const auto all = dgpp::ergo_expected_tensors(cfg);
++  std::unordered_map<std::string, dgpp::ErgoTensorDesc> present;
++  present.reserve(all.size());
++  for (const auto& e : all) present.emplace(e.name, dgpp::ErgoTensorDesc{e.dtype, e.shape});
++  require(dgpp::ergo_validate_binding(cfg, present).ok(), "mixed binding validates cleanly");
++  present["layers.1.feed_forward.down_proj.5.trellis"].shape = {256, 512, 16 * 4};  // expected 8-bit, gave 4-bit
++  const dgpp::ErgoBindReport rep = dgpp::ergo_validate_binding(cfg, present);
++  require(!rep.ok() && rep.shape_mismatch == 1 && rep.missing == 0 && rep.unexpected == 0,
++          "wrong single expert bitwidth triggers exact 1 shape_mismatch");
++
++  // 3. Loader byte counting (`ErgoLayerStream::layer_bytes`) reflects exact per-expert bits!
++  dgpp::ErgoConfig cfg_all2 = base_pack_config();
++  for (int l = 1; l < 64; ++l) {
++    cfg_all2.expert_up_bits[static_cast<size_t>(l)] = 2;
++    cfg_all2.expert_down_bits[static_cast<size_t>(l)] = 2;
++  }
++  const size_t l1_all2 = dgpp::ErgoLayerStream::layer_bytes(cfg_all2, 1, 0, 4);
++  const size_t l1_mixed = dgpp::ErgoLayerStream::layer_bytes(cfg, 1, 0, 4);
++  // Extra matrix-bits on layer 1 over all-2-bit:
++  // up:   (2-2)+(3-2)+(4-2)+(5-2)+(6-2)+(4-2) = 0+1+2+3+4+2 = 12
++  // down: (2-2)+(3-2)+(4-2)+(5-2)+(6-2)+(8-2) = 0+1+2+3+4+6 = 16
++  // Total = 28 matrix-bits * 1 MiB/bit at TP4 = 28 MiB exact!
++  constexpr size_t kOneMiB = size_t{1} << 20;
++  require(l1_mixed - l1_all2 == 28 * kOneMiB,
++          "loader layer_bytes exact per-expert diff: got " + std::to_string(l1_mixed - l1_all2) +
++              ", expected " + std::to_string(28 * kOneMiB));
++}
 diff --git a/tests/unit/suffix_memory_test.cpp b/tests/unit/suffix_memory_test.cpp
 new file mode 100644
 index 0000000..fd63048
