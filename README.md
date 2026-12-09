@@ -1,158 +1,208 @@
 # Mirage
 
-> **专为多机 NVIDIA DGX Spark（GB10 / Blackwell `sm_121`）打造的原生 MoE 推理引擎、统一控制面与多租户 API 网关。**
->
-> 全内存驻留 · 1M 超长上下文 · 原生 RDMA TP4 · 零依赖 Web 控制台 · 多用户 Token 用量与测速 · NVMe 磁盘寿命保护
+> [English](README.md) | [简体中文](README.zh-CN.md)
+
+**High-efficiency private MoE inference stack, multi-tenant OpenAI/Anthropic gateway, zero-dependency control plane, and lossless self-evolution runtime engineered for multi-node NVIDIA DGX Spark (GB10 / Blackwell `sm_121`, 512 GiB Unified Memory).**
+
+Full-Memory Resident 1.1T MoE · 1M Context Window · Switchless-Ring RDMA/NCCL TP4 · Native EXL3 (`sm_121`) · Lossless Self-Evolution (M1–M4 / S1–S4) · Multi-Tenant Gateway & Cost Ledger · `< 10 MB/day` NVMe Endurance Protection
 
 ---
 
-## 核心特性一览
+## Core Engineering Principles
 
-- **原生多机 MoE 推理引擎（4× DGX Spark 512 GiB 统一内存）**
-  - **GLM-5.3-Flash（FP8 满血 & NVFP4 极速）**：统一原生引擎，支持 **`2×1M` 双槽百万上下文**、原生视觉塔、投机解码（DFlash2）、`coolidle` 空闲降耗（空闲 CPU `1,100% → 0.2%`，整机功耗 `11–17W`）、`M1 IDX_RING` 内存压缩（每槽省 `5.93 GiB`）、`B1` 分片 Prefill 加速、`F2` 长会话防驱逐。
-  - **DeepSeek-V4.1-Flash**：TP4 原生引擎 + NVMe Engram 按行直读 + Overlay 热挂载 + DSpark H8 投机解码。
-  - **原生 EXL3 超大模型引擎（GB10 `sm_121` 已验证）**：自研 C++20/CUDA `sm_121` Hadamard-128 + 16×16 循环网格解量化 kernel（GPU↔CPU 精度误差 `1.5e-8`，12/12 全过），为 1T+ 巨型模型在 4× Spark 全内存驻留铺路。
-- **Mirage Studio 统一控制面（`miraged`，`:18980`）**
-  - 零外部依赖（纯 Python 标准库 + 单 SQLite WAL，常驻内存仅 **~35 MiB**）；
-  - 4 机全量实时监控：GPU 温度 / 主板温度 / SM 频率 / 温控墙 / CPU 利用率与频率 / 可用内存 / NVMe 剩余空间；
-  - 原子级多机模型切换 + 故障自动回滚 + **Rule-H 内存准入红线**（防止 OOM）+ 断电/重启后自动恢复上次服务。
-- **多租户流式 API 网关 & 专业级用量/测速看板（`:18970`）**
-  - 一套网关同时兼容 **OpenAI / Codex**（`/v1/chat/completions`、`/v1/responses`）与 **Anthropic / Claude Code**（`/v1/messages`），跨所有模型统一生效；
-  - Web 页面一键生成个人 `sk-mirage-...` Bearer Token（服务端仅存 SHA256，绝不落盘明文）；
-  - 精确到每个用户、每个模型的 **Prompt / Cached（KV 命中率）/ Output Tokens、Decode tok/s（Avg/P50/P95）、Prefill tok/s、TTFT（P50/P95）、TPOT（ms/tok）、错误率与实时在途请求**。
-- **NVMe 磁盘寿命保护**
-  - 10 秒高频实时指标纯走 **6 小时内存环形缓冲（0 写盘）**，1m/5m 历史桶增量批量落盘；
-  - Web 页面支持 **4 档写盘级别**（`ram_only` / `minimal` / `low` [默认] / `standard`），实测将监控写盘从 `~48 GB/天` 压降至 **`< 10 MB/天`**（降幅 **>4,800 倍**），并配套一键系统级 SSD 保护脚本。
+Mirage is built around three non-negotiable invariants verified across offline unit tests and live 4× DGX Spark hardware:
+
+1. **Zero Intelligence Degradation**: Target model weights stay **100% frozen** during serving and self-evolution. Every speculative draft token (DSpark / DFlash2 / suffix lookup / M3 adapters) is mathematically verified against the frozen target model. Usage-aware mixed-precision EXL3 upgrades hot routed experts (`3 → 4 bpw`) while compressing only cold tail experts (`< 5%` traffic) with zero expert pruning.
+2. **Monotonic Speed (`>= 1.00×`)**: No memory-saving or self-evolution feature ships if it degrades decode or prefill throughput. On resident 4× GB10 models where single-layer decode is `0.57–1.45 ms`, synchronous/async NVMe expert offloading is explicitly kept disabled in favor of resident Mixed-BPW EXL3 and zero-VRAM confidence-adaptive speculation.
+3. **Memory Headroom & Hardware Longevity**: Systematic UMA/VRAM reclamation (`M1 IDX_RING`, FP8 1M KV, S3.2 mixed-BPW EXL3), persistent NVMe KV cache across maintenance restarts, closed-loop GPU thermal governing (`<= 89°C` board ceiling), and RAM-ring telemetry reducing disk writes from `~48 GB/day` to **`< 10 MB/day`**.
 
 ---
 
-## 整体架构
+## Supported Models & Verified Hardware Benchmarks
+
+All numbers below are measured on a **4× NVIDIA DGX Spark (GB10, 128 GiB UMA/node, 512 GiB cluster, 200 GbE RDMA)** cluster or verified in offline unit/CUDA suites.
+
+| Model (Canonical Alias) | Engine & Quantization | Footprint / Rank | Context & Concurrency | Verified Real-Silicon Performance & Capabilities |
+| :--- | :--- | :---: | :---: | :--- |
+| **Amazon Ergo 1.1T** (`ergo`) | Mirage-patched `dgpp-serve` 0.3.4 (Switchless-Ring NCCL) · EXL3 `3.08 bpw` + 39-layer 6-bit splice (`ergo-uncensored-308`) or stock (`ergo-exl3-308`) | `102.55 GiB` weights · `8.6 GiB` FP8 KV · `0.54 GiB` DSpark 4-bit | **1M ctx** (`1,048,576`) · 2 slots (up to `6–8` with S3.2 mixed-BPW) | **39.2 s** warm boot (resident cache) · **`44.2 tok/s`** C1 greedy decode (`4.20 tok/pass`) · **`41.9 tok/s`** C2 aggregate (JSON + CJK prose) · **S4.3-A** zero-VRAM adaptive speculation (online Platt calibration, concurrency-bucketed `lambda`, sublinear MoE row cost) · **M3** zero-VRAM DSpark adapter hot-swap (**`30.3 µs`** live, bit-exact) · **M2** cross-session suffix memory · **NVMe KV persistence** · **512 tools** (Claude Code MCP) · **S3.1/S3.2** 63×256 MoE router telemetry & `2/3/4/5/6/8-bit` per-expert mixed-BPW EXL3 (`-11.97 GiB/rank` at `2.70 bpw`) |
+| **GLM-5.3-Flash** (`glm-5.3-flash`) | Mirage Native TP4 CUDA Engine (`runtime/backends/glm53_flash`) · ModelOpt **FP8** (`glm53-fp8`) & **NVFP4** (`glm53-nvfp4-2x1m`) | `72.0 GiB` (FP8) · `44.0 GiB` (NVFP4) · `1.8 GiB` DFlash2 | **`2×1M` slots** (`12.57 GiB` KV/slot) | **`46.1–72.8 tok/s`** live FP8 decode (`98.9%` FP8 / `97.6%` NVFP4 top-1 vs sglang) · **`3.02×`** Grouped-MoE prefill (`137 → 415 tok/s` at 7K, live TTFT `45.10s → 19.06s`) · **M1 `IDX_RING`** saves **`5.93 GiB/slot/rank`** bitwise-exact · **`coolidle`** cuts idle CPU `1,100% → 0.2%` (`11–17 W`) · native vision tower · thermal governor sustained `<= 89°C` |
+| **DeepSeek-V4.1-Flash** (`deepseek-v4.1-flash`) | **Native TP4** (`deepseek-v41-1017`, unconverted MXFP4 + `197 GiB` NVMe Engram + DSpark H8 + Rust agent frontend) **or** **`dgpp-serve` EXL3 `3.5 bpw`** (`dsv41-exl3-35`) | `69.5 GiB` (EXL3 3.5) · `24 GiB` BF16 KV | **1M ctx** · up to **16 slots** (EXL3) | Native TP4 (`13/13` byte-identical across 1/2/4/8 Sparks): **`65.6 tok/s`** median / **`76.2 tok/s`** code on 4 Sparks (`5.6 tok/s` on 2 Sparks NVMe-paged, `2.75 tok/s` on 1 Spark) · EXL3 `3.5 bpw`: built-in DSpark H5 + `lookup_draft` + `/data/dgpp-nvme-cache/dsv41` + S4.3-A schedule |
+| **Native EXL3 Kernel (`sm_121`)** | Standalone C++20 / Blackwell CUDA (`runtime/experiments/exl3`) | `1.0–8.0 bpw` | — | ExLlamaV3 `16×16` Circular Trellis + `fwht128` + `mul1`/`mcg`/`3inst` codebooks · GB10 CUDA verified **`12/12`** (`max_diff = 1.49e-8 .. 1.86e-8` vs CPU reference) |
+
+---
+
+## System Architecture
 
 ```mermaid
-flowchart LR
-    U1["Claude Code / Codex / OpenAI SDK\n(个人 sk-mirage-... Token)"] --> GW["Mirage API Gateway (:18970)\nSHA256 鉴权 · 流式 SSE 测速 · 按人记账"]
-    OP["浏览器 / mirage-ctl"] --> UI["Mirage Studio 控制面 (:18980)\nOverview · Models · Usage · Jobs · Evolution · Ops"]
-    GW --> DB[("SQLite WAL + RAM Ring\nNVMe 寿命保护 (<10MB/天)")]
-    UI --> DB
-    GW --> FE["Rank 0 推理前端 (:18971)\nOpenAI + Anthropic 协议"]
-    FE --> TP4["4× DGX Spark RDMA TP4 引擎集群\nGLM-5.3 (FP8/NVFP4 2×1M) · DeepSeek V4.1 · EXL3"]
+flowchart TB
+    CLI["Claude Code / Codex / OpenAI & Anthropic SDKs\n(Canonical Aliases: ergo · glm-5.3-flash · deepseek-v4.1-flash)"]
+    OP["Browser / mirage-ctl\n(Mirage Studio Web Console)"]
+
+    subgraph HUB["Hub Node — miraged Control Plane (~35 MiB RSS, Pure Python Stdlib)"]
+        GW["Multi-Tenant Streaming Gateway (:18970)\nSHA-256 Auth · OpenAI & Anthropic Translation\nHead-Prefix KV Keys · Pricing & TTFT/TPOT Telemetry"]
+        STUDIO["Mirage Studio API & SPA (:18980)\nOverview · Models · Usage & Keys · Jobs · Evolution · Ops"]
+        EVO["Self-Evolution & Repack Engine\nM1 TraceVault · KV-Safe Playbook · Trajectory RSI\nM3/M4 Paired Replay · S3.1 Router Stats · S3.2 EXL3 Repacker"]
+        DB[("SQLite WAL + 6h RAM Ring\nNVMe Endurance (<10 MB/day)")]
+    end
+
+    subgraph CLUSTER["4× NVIDIA DGX Spark GB10 Cluster (512 GiB Unified Memory · 200GbE RDMA/NCCL)"]
+        R0["Rank 0 Inference Frontend (:18971)\nOpenAI + Anthropic + Internal Evolution/Router APIs"]
+        DGPP["dgpp-serve 0.3.4 (Switchless-Ring NCCL)\nErgo 1.1T (3.08bpw / Mixed-BPW) · DeepSeek-V4.1 EXL3\nS2 CoW Prefix & NVMe KV · M2 Suffix · M3 Hot-Swap · S4.3-A"]
+        NATIVE["Mirage Native TP4 Engines\nGLM-5.3-Flash (FP8/NVFP4 2×1M + DFlash2 + coolidle)\nDeepSeek-V4.1-Flash (MXFP4 + Engram + Rust Agent)"]
+    end
+
+    CLI --> GW
+    OP --> STUDIO
+    GW --> DB
+    STUDIO --> DB
+    EVO --> DB
+    GW --> R0
+    EVO -.->|"Zero-VRAM Hot-Swap / Router Poll"| R0
+    R0 --> DGPP
+    R0 --> NATIVE
 ```
 
 ---
 
-## 5 分钟极速部署（小白也能直接跑通）
+## Key Subsystems
 
-> 详细图文排障教程见 [docs/QUICKSTART.md](docs/QUICKSTART.md)。
+### 1. Mirage Studio Control Plane (`:18980`) & Multi-Tenant Gateway (`:18970`)
+- **Zero External Dependencies**: Pure Python standard library (`>= 3.9`) + single SQLite WAL, running under `systemd --user` with `MemoryMax=300M` (~35 MiB steady-state RSS).
+- **Canonical Base-Model Routing**: Clients configure a stable base alias once (`ergo`, `glm-5.3-flash`, `deepseek-v4.1-flash`); operators switch underlying quantization recipes from Studio with atomic 4-node orchestration, Rule-H memory admission checks, and automatic rollback.
+- **Unified OpenAI + Anthropic Protocol**: Serves `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/models`, and Anthropic `/v1/messages` + `/v1/messages/count_tokens` across all engines — including transparent Anthropic ↔ OpenAI streaming, thinking-block, and tool-calling translation (`anthropic_compat.py`) for OpenAI-only backends.
+- **Per-Tenant Analytics & Cost Savings Ledger**: SHA-256 hashed `sk-mirage-...` tokens (no plaintext stored), live in-flight request tracking, per-user/per-model KV hit rate, Decode `tok/s` (Avg/P50/P95), Prefill `tok/s`, TTFT, TPOT, and official API cost-savings equivalence (`pricing.py`).
+- **NVMe Endurance Protection & KV Maintenance Restart**: 10 s telemetry stays in an in-memory 6 h ring buffer (`0` disk writes) with 4 configurable write tiers (`ram_only`, `minimal`, `low` [default], `standard`) cutting writes to `< 10 MB/day`, plus one-click KV-preserving maintenance restart and stale-slab cleanup.
 
-### 前置条件
-- 1 / 2 / 4 台 Linux + NVIDIA GPU 节点（推荐 DGX Spark GB10，Ubuntu 24.04 + CUDA 13.0 + Docker + NVIDIA Container Toolkit）
-- Python `>= 3.10`
-- 控制机能免密 SSH 登录各节点（若尚未配置，执行 `ssh-copy-id <user>@<host>`）
-- Hub 节点开启用户级后台常驻（确保重启自动拉起）：
+### 2. Lossless Self-Evolution & Inference Optimization Stack (M1–M4 + S1–S4)
+
+| Layer | Capability | Target Weights | VRAM Cost | Key Guarantee |
+| :--- | :--- | :---: | :---: | :--- |
+| **M1** | `TraceVault` secret-redacted telemetry + KV-safe per-tenant `ExpertMemoryStore` (`session_playbook_pins`) | Frozen | `0 B` | 0% KV cache invalidation mid-session; strict tenant isolation (`off`/`isolated`/`shared`) |
+| **M2** | Cross-session, tenant-isolated `PersistentSuffixMemory` in `dgpp-serve` (`<= 8` tenants, `<= 131K` tok/tenant) | Frozen | `0 B` | 100% target-verified bit-exact; TP4 journal lockstep |
+| **M3 / M4** | Zero-VRAM per-tenant DSpark runtime adapters (`M3DA` v1, `< 0.2 ms` hot-swap, native C++20 offline Draft-OPD trainer) + `PairedReplayEvaluator` & watchdog rollback | Frozen | `0 B` | No CUDA graph recapture; live verified `30.3 µs` swap, bit-exact Arm A == Arm B |
+| **S2** | Gateway head-prefix `prompt_cache_key` + `dgpp-serve` keyed attach, cold-head subagent coalescing & NVMe restore-first wakeup | Frozen | `0 B` | Eliminates redundant subagent cold prefill without mutating prompt tokens |
+| **S3.1 / S3.2** | Zero-overhead 63×256 MoE router telemetry + convergence/drift gating + streaming `O(4 MiB)` RAM Mixed-BPW EXL3 repacker (`exl3_repack.py`) + `2/3/4/5/6/8-bit` mixed kernels | Re-packed (`4/3/2 bpw`) | **`-11.97 GiB/rank`** | Upgrades hot top-20% experts (`3 → 4 bpw`), 0 experts deleted, uniform `resident_image_key` unchanged |
+| **S4.1 / S4.2** | Multi-turn causal `TrajectoryRSIEngine` (EN+ZH correction mining, polarity conflict guard, Dream-RSI holdout gate) + idle auto-RSI & 30-day stale rule pruning | Frozen | `0 B` | Session-pinned rollout; zero empty-DB churn |
+| **S4.3-A** | Online conditional Platt confidence calibration + concurrency-bucketed `lambda` EWMA + sublinear MoE marginal row-cost model + optional DSpark gated `markov_select` stop | Frozen | `0 B` *(core 3)* | 100% deterministic TP4 IEEE-754 double math; bit-exact target output; all knobs opt-in |
+
+---
+
+## 5-Minute Quickstart
+
+> Full deployment & troubleshooting guide: [docs/QUICKSTART.md](docs/QUICKSTART.md)
+
+### Prerequisites
+- 1, 2, or 4 Linux nodes with NVIDIA GPUs (built for DGX Spark GB10, Ubuntu 24.04 + CUDA 13.0 + Docker + NVIDIA Container Toolkit)
+- Python `>= 3.9`
+- Passwordless SSH from your workstation/hub to all cluster nodes (`ssh-copy-id <user>@<host>`)
+- User systemd lingering enabled on the hub node so `miraged` survives reboots:
   ```bash
   sudo loginctl enable-linger "$USER"
   ```
 
-### 第 1 步：克隆仓库 & 运行交互式配置向导
+### Step 1: Configure Cluster & Pre-Flight Check
 ```bash
-git clone <你的仓库地址> mirage
+git clone <your-repo-url> mirage
 cd mirage
 ./scripts/setup-cluster.sh
 ```
-向导会自动引导你填写节点列表、SSH 用户名与端口，检查每台机器的 **SSH / Docker / GPU / Linger / 磁盘余量**，并生成本地私密文件 `runtime/experiments/deepseek_v41/tp4/ops/cluster.local.json`（已被 `.gitignore` 保护，绝不会被误提交）。
+The interactive wizard validates SSH, Docker, GPU, lingering, and disk headroom across nodes, generating a gitignored local manifest at `runtime/experiments/deepseek_v41/tp4/ops/cluster.local.json`.
 
-### 第 2 步：一键安装控制面 + 多租户网关 + 开机自恢复
+### Step 2: Install Control Plane, Gateway & Hardening
 ```bash
-./scripts/deploy.sh install
-```
-安装完成后，脚本会直接打印出你的 **Web 控制台地址（`:18980`）**、**OpenAI/Anthropic 网关地址（`:18970`）** 以及复制即用的客户端配置！
-
-可选的一键加固：
-```bash
-# 安装 4 机 GPU 温控保护守护（防止长时间满载过热断电）
-./scripts/deploy.sh governor
-
-# 开启系统级 NVMe SSD 寿命保护（停用高写入系统服务 + journald 纯内存化）
-./scripts/deploy.sh ssd-protect
-
-# 一键健康检查与网关鉴权冒烟验证
-./scripts/verify.sh http://<你的Hub-IP>:18980
+./scripts/deploy.sh install           # Install miraged (:18980), gateway (:18970), and autorestore
+./scripts/deploy.sh governor          # Optional: closed-loop GPU thermal governor (<= 89°C board)
+./scripts/deploy.sh ssd-protect       # Optional: system-level NVMe endurance protection
+./scripts/verify.sh http://<hub-ip>:18980
 ```
 
-### 第 3 步：30 秒接入 Claude Code / Codex 并查看个人用量与速度
-1. 打开浏览器访问 **`http://<Hub-IP>:18980`** → 点击 **`Evolution Lab`** → 点击 **`Generate`** 生成一个个人 `sk-mirage-...` Token，填写用户名并点击 **`Register Tenant`**。
-2. 在你的开发机终端配置环境变量：
-   - **Claude Code**：
+### Step 3: Connect Claude Code or Codex in 30 Seconds
+1. Open **`http://<hub-ip>:18980`** → **`用量与密钥` (Usage & Keys)** → **`API 密钥与租户`** → generate a personal `sk-mirage-...` token.
+2. Point your CLI at the gateway using a **canonical model alias** (switch underlying quantizations anytime from Studio without editing client config):
+   - **Claude Code**:
      ```bash
-     export ANTHROPIC_BASE_URL="http://<Hub-IP>:18970"
-     export ANTHROPIC_API_KEY="sk-mirage-<你的Token>"
+     export ANTHROPIC_BASE_URL="http://<hub-ip>:18970"
+     export ANTHROPIC_AUTH_TOKEN="sk-mirage-<your-token>"
+     export ANTHROPIC_MODEL="ergo"   # or glm-5.3-flash / deepseek-v4.1-flash
      claude
      ```
-   - **Codex / OpenAI SDK**：
+   - **Codex / OpenAI SDK**:
      ```bash
-     export OPENAI_BASE_URL="http://<Hub-IP>:18970/v1"
-     export OPENAI_API_KEY="sk-mirage-<你的Token>"
+     export OPENAI_BASE_URL="http://<hub-ip>:18970/v1"
+     export OPENAI_API_KEY="sk-mirage-<your-token>"
      ```
-3. 切到 Web 顶部的 **`Usage`** 页签（或在 Hub 上运行 `mirage-ctl usage`），即可实时看到每个人的 **Tokens 用量、KV 缓存命中率、Decode tok/s、Prefill tok/s、TTFT（P50/P95）与 TPOT（ms/tok）**！
 
----
-
-## 常用运维命令（`mirage-ctl`）
-
+### Day-2 CLI Cheat Sheet (`mirage-ctl`)
 ```bash
-mirage-ctl ps                          # 一眼看全集群：当前模型、4机温/频/功耗/CPU/内存/磁盘
-mirage-ctl ls                          # 列出已安装模型与 Rule-H 内存余量
-mirage-ctl use glm53-nvfp4-2x1m        # 一键切换推理模型（原子切换 + 故障自动回滚）
-mirage-ctl use glm53-fp8               # 切回满血 FP8 2×1M
-mirage-ctl usage --hours 24            # 查看近 24 小时按用户拆分的用量与速度排行
-mirage-ctl usage --tenant alice        # 只看指定用户的明细
-mirage-ctl exl3 plan --params-b 1100 --expert-bpw 2.75   # 测算 1T+ 模型能否装进 4×Spark
-```
-
-热更新控制面（仅重启 `miraged` ~1 秒，**零中断正在跑的推理服务**）：
-```bash
-./scripts/deploy.sh update
+mirage-ctl ps                                       # Cluster overview: active model, 4-node temps/clocks/RAM/NVMe
+mirage-ctl ls                                       # Installed models & memory admission headroom
+mirage-ctl use ergo-uncensored-308                  # Atomic 4-node switch with rollback
+mirage-ctl usage --hours 24                         # 24h per-tenant token, KV-hit, speed & cost-savings report
+mirage-ctl exl3 plan --params-b 1100 --expert-bpw 2.75
+./scripts/deploy.sh update                          # Hot-reload miraged (~2 s, 0 s GPU inference interruption)
 ```
 
 ---
 
-## 仓库目录结构（精简生产版）
+## Repository Structure
 
 ```text
 mirage/
-├── scripts/                                      # 小白一键向导、部署、SSD 保护与验证脚本
-│   ├── setup-cluster.sh                          # 交互式集群配置与环境预检向导
-│   ├── deploy.sh                                 # 一键安装 / 热更新 / 温控 / SSD 保护 / CLI
-│   └── verify.sh                                 # 一键部署后健康与鉴权冒烟验证
+├── scripts/                                        # Interactive setup wizard, deploy, SSD protection & smoke verifier
 ├── runtime/
-│   ├── backends/glm53_flash/                     # GLM-5.3-Flash 原生 CUDA Kernels (FP8/NVFP4/M1/B1/coolidle/Vision)
+│   ├── backends/
+│   │   ├── glm53_flash/                            # GLM-5.3-Flash native CUDA kernels (FP8/NVFP4/M1/B1/coolidle/Vision)
+│   │   ├── deepseek_v41_ffn/                       # DeepSeek-V4.1 native TP4 CUDA kernels
+│   │   └── deepseek_v4_ffn/                        # Shared CUDA token sampler & prefill GEMVx primitives
 │   ├── experiments/
-│   │   ├── glm53_flash/engine/                   # GLM-5.3-Flash TP4 引擎、OpenAI+Anthropic 前端与容器脚本
-│   │   ├── deepseek_v41/tp4/
-│   │   │   ├── miraged/                          # 统一控制面 + 多租户流式网关 + Studio SPA + NVMe 保护
-│   │   │   └── ops/                              # 集群配置模板 (cluster.example.json) 与 GPU 温控守护
-│   │   └── exl3/                                 # 原生 GB10 sm_121 EXL3 CUDA/C++20 Kernel 与单测
-│   └── modules/                                  # 共享 C++/CUDA 运行时与 RDMA 通信环 (rdma_idle_gate)
-├── src/mirage/                                   # 模型打包、Rule-H 内存准入与权重审计工具
-├── docs/                                         # 精简生产文档 (QUICKSTART / EXL3 / architecture / operations)
-└── tests/                                        # 自动化测试套件（含脱敏防泄露门禁 test_sanitization.py）
+│   │   ├── ergo/                                   # Ergo 1.1T splice/fetch/validate scripts, deploy configs & dgpp-serve patch
+│   │   ├── exl3/                                   # Native GB10 sm_121 EXL3 C++20/CUDA kernels & parity tests
+│   │   ├── glm53_flash/engine/                     # GLM-5.3-Flash TP4 runtime & OpenAI/Anthropic frontend
+│   │   └── deepseek_v41/tp4/
+│   │       ├── miraged/                            # Zero-dependency control plane, gateway, evolution engine & Studio SPA
+│   │       └── ops/                                # Cluster templates (cluster.example.json) & GPU thermal governor
+│   ├── services/deepseek_v41_agent/                # Rust native OpenAI/Anthropic frontend for DeepSeek-V4.1
+│   ├── host/                                       # Host C++20 runtime & unit tests (CMake)
+│   └── modules/                                    # Shared C++/CUDA model runtime, TP serving & RDMA transport
+├── src/mirage/                                     # Exact EVM simulator, packaging, Rule-H memory admission & adapters
+├── docs/                                           # Architecture, QUICKSTART, EXL3 & operations guides
+├── tests/                                          # Offline pytest suite (2,450+ tests incl. anti-leak sanitization gate)
+├── AGENTS.md                                       # Complete contributor & AI-agent engineering handbook
+├── README.md                                       # English documentation
+└── README.zh-CN.md                                 # 简体中文文档
 ```
 
 ---
 
-## 离线开发与测试
+## Offline Development, Testing & Security Hygiene
 
-无需 GPU 即可在本地完整验证控制面、多租户流式网关、EXL3 位级一致性和仓库脱敏门禁：
+No GPU is required to run the control plane, gateway, self-evolution, EXL3, host C++20, Rust, UI syntax, and anti-leak verification suites locally:
 
 ```bash
+# 1. Anti-leak sanitization gate + core control-plane, gateway, EXL3 & evolution suites
 python3 -m pytest -v \
+  tests/test_sanitization.py \
+  tests/test_cluster_scripts.py \
+  tests/test_exl3.py \
   tests/test_miraged.py \
   tests/test_gateway_usage.py \
-  tests/test_exl3.py \
-  tests/test_sanitization.py
+  tests/test_gateway_anthropic_compat.py \
+  tests/test_self_evolution_v2.py \
+  tests/test_m3_m4_dspark_evolution.py \
+  tests/test_s2_s3_s4_control_plane.py \
+  tests/test_s32_s42_repack_and_warroom.py
+
+# 2. Full Python test suite + Ergo scripts + thermal governor + Studio JS syntax check
+python3 -m pytest tests/ runtime/experiments/ergo/scripts/ runtime/experiments/deepseek_v41/tp4/ops/thermal/test_governor.py
+node --check runtime/experiments/deepseek_v41/tp4/miraged/ui/app.js
+
+# 3. Host C++20 & Rust frontend suites
+cmake -S runtime/host -B build/host -DCMAKE_BUILD_TYPE=Debug && cmake --build build/host -j && ctest --test-dir build/host --output-on-failure
+cargo test --locked --manifest-path runtime/services/deepseek_v41_agent/Cargo.toml
 ```
 
-### 安全与脱敏承诺
-- 仓库内所有配置、脚本与测试均已彻底脱敏（无真实主机名、内网/Tailscale IP、私密用户名或 API Key）；
-- `.gitignore` 默认拦截 `*.local.json`、`*.ours.json`、`production.conf`、`*.key`、`api-key`、`.env`；
-- `tests/test_sanitization.py` 提供自动化防泄露检查，防止私密信息被误提交。
+### Security & Sanitization Guarantees
+- All committed configs, scripts, patches, and tests use placeholder hostnames (`node-0..3`), RFC-1918 example IPs (`10.0.0.1..4` / `127.0.0.1`), and synthetic test tokens — zero real hostnames, Tailscale/RDMA IPs, personal paths, or live keys.
+- `.gitignore` blocks `*.local.json`, `*.ours.json`, `production.conf`, `*.key`, `api-key`, `*.pem`, and `.env*`.
+- `tests/test_sanitization.py` runs as a mandatory CI gate on every push and pull request.
+- Contributors and AI agents should read [AGENTS.md](AGENTS.md) before making changes or proposing deployments.
