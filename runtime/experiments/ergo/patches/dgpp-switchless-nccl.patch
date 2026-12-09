@@ -12,7 +12,7 @@ index 67ed7cb..c16ae56 100644
    dgpp_set_common(dgpp_bus)
  
 diff --git a/apps/dgpp_serve.cpp b/apps/dgpp_serve.cpp
-index 91c43a9..da600c3 100644
+index 91c43a9..2fd1561 100644
 --- a/apps/dgpp_serve.cpp
 +++ b/apps/dgpp_serve.cpp
 @@ -1285,7 +1285,7 @@ struct ErgoFamily final : ServeFamily {
@@ -56,7 +56,39 @@ index 91c43a9..da600c3 100644
    std::optional<dgpp::serve::JournalWriter> journal;
    std::optional<dgpp::serve::JournalReader> reader;
    const auto canonical = [&] {
-@@ -3748,7 +3757,7 @@ int main(int argc, char** argv) {
+@@ -2949,6 +2958,18 @@ int main(int argc, char** argv) {
+     // while rank 0 has already resolved it for the settings record.
+     const int effective_batch_min_live =
+         graph_batch_min_live == 0 ? std::min(2, max_concurrency) : graph_batch_min_live;
++    int64_t draft_sliding_window_cap = 4096;
++    if (const char* env_w = std::getenv("DGPP_DRAFT_SLIDING_WINDOW")) {
++      char* end = nullptr;
++      const long long v = std::strtoll(env_w, &end, 10);
++      if (end != env_w && v >= 512 && v <= (1ll << 30)) draft_sliding_window_cap = static_cast<int64_t>(v);
++    }
++    int nccl_tp_min_rows = 8;
++    if (const char* min_r = std::getenv("DGPP_NCCL_TOKEN_PARTITION_MIN_ROWS")) {
++      char* end = nullptr;
++      const long v = std::strtol(min_r, &end, 10);
++      if (end != min_r && v >= 0 && v <= 1024) nccl_tp_min_rows = static_cast<int>(v);
++    }
+     return std::format(
+                "model={} world={} fabric={} journal={} conc={} kv={} kvdt={} act={} pfattn={} "
+                "dcattn={} ngt={} dw={} mtpef={} bfw={} "
+@@ -3008,7 +3029,11 @@ int main(int argc, char** argv) {
+            // Prefill rows computed under the checkpoint's activation recipe
+            // are not the BF16 chain's rows: the recipe is part of the
+            // world's identity (and of what a cache binding names).
+-           (prefill_activations == "bf16" ? std::string() : " pfact=" + prefill_activations);
++           (prefill_activations == "bf16" ? std::string() : " pfact=" + prefill_activations) +
++           // Include env-overridable DSpark sliding window cap and NCCL token-partition
++           // row floor in the canonical digest so all ranks agree at journal handshake.
++           (dflash_model.empty() ? std::string() : std::format(" dfsw={}", draft_sliding_window_cap)) +
++           (collective_transport == "nccl" ? std::format(" nccl_tpmin={}", nccl_tp_min_rows) : std::string());
+   };
+   // Dory1.0-4B is a one-rank family (the reference refuses
+   // tensor_parallel_size != 1; docs/dory_plan.md §2): refuse a world > 1
+@@ -3748,7 +3773,7 @@ int main(int argc, char** argv) {
         attention_weights != "checkpoint" || !dflash_model.empty() || nvme_cache || lookup_draft ||
         prefill_bf16_partials || prefill_fold_scales || expert_gemm != "wide" ||
         expert_gemm_prefetch != 3 || !expert_tile_list || expert_gemm_pair ||
@@ -65,7 +97,7 @@ index 91c43a9..da600c3 100644
      DGPP_LOG_ERROR(
          "engine.runtime_adapters requires BF16/FP8 KV, checkpoint/BF12 weights, checkpoint "
          "attention, no external/lookup drafts or NVMe cache, and the default "
-@@ -4188,6 +4197,8 @@ int main(int argc, char** argv) {
+@@ -4188,6 +4213,8 @@ int main(int argc, char** argv) {
                  dgpp::net::configured_lane_devices().size() == 2
              ? ergo_family->cfg.num_moe_layers()
              : 0;
@@ -74,23 +106,31 @@ index 91c43a9..da600c3 100644
      const int extra_graph_nodes = adapter_graph_nodes + route_graph_nodes;
      const size_t extra_graph_bytes =
          static_cast<size_t>(extra_graph_nodes) * dgpp::net::kBusMaxGraphVariants *
-@@ -4246,9 +4257,12 @@ int main(int argc, char** argv) {
+@@ -4246,9 +4273,20 @@ int main(int argc, char** argv) {
        const int variants = dgpp::scheduled_graph_variants(max_concurrency, depth, decode_rows, options,
                                                            mtp_schedule && mtp_schedule_per_request, &shared_rows);
        const int mixed = dgpp::scheduled_mixed_graph_variants(max_concurrency, depth, decode_rows, options);
 -      graph_bytes = static_cast<size_t>(variants - shared_rows) * family->graph_variant_bytes(!dflash_dir.empty()) +
 -                    static_cast<size_t>(shared_rows) * family->graph_shared_rows_variant_bytes(!dflash_dir.empty()) +
 -                    static_cast<size_t>(mixed) * family->graph_mixed_variant_bytes(!dflash_dir.empty());
-+      // Measured NCCL warm capture on Ergo 1M (16 graphs) uses ~12.1 MiB total (<1 MiB/graph);
-+      // 1x upstream variant estimate (~0.36 GiB) is already ~30x conservative.
-+      const size_t nccl_graph_mul = 1;
-+      graph_bytes = static_cast<size_t>(variants - shared_rows) * family->graph_variant_bytes(!dflash_dir.empty()) * nccl_graph_mul +
-+                    static_cast<size_t>(shared_rows) * family->graph_shared_rows_variant_bytes(!dflash_dir.empty()) * nccl_graph_mul +
-+                    static_cast<size_t>(mixed) * family->graph_mixed_variant_bytes(!dflash_dir.empty()) * nccl_graph_mul;
++      // Measured NCCL warm capture on Ergo 1M (16 graphs) uses ~12.1 MiB total (<1 MiB/graph).
++      // Cap per-variant NCCL estimate on Ergo to 4 MiB (>4x conservative over measured) so
++      // per-request scheduling and larger prefix caches pass check_memory_plan() honestly.
++      const bool nccl_ergo = (collective_transport == "nccl" && ergo_family != nullptr);
++      const size_t var_bytes = nccl_ergo
++          ? std::min(family->graph_variant_bytes(!dflash_dir.empty()), size_t{4} << 20)
++          : family->graph_variant_bytes(!dflash_dir.empty());
++      const size_t shared_bytes = nccl_ergo
++          ? std::min(family->graph_shared_rows_variant_bytes(!dflash_dir.empty()), size_t{4} << 20)
++          : family->graph_shared_rows_variant_bytes(!dflash_dir.empty());
++      const size_t mixed_bytes = family->graph_mixed_variant_bytes(!dflash_dir.empty());
++      graph_bytes = static_cast<size_t>(variants - shared_rows) * var_bytes +
++                    static_cast<size_t>(shared_rows) * shared_bytes +
++                    static_cast<size_t>(mixed) * mixed_bytes;
        DGPP_LOG_INFO("rank {}: the decode graphs in the memory plan's engine item: {} variants and {} for steps that "
                      "also prefill, {}",
                      rank, variants, mixed, gib(static_cast<double>(graph_bytes)));
-@@ -4433,9 +4447,11 @@ int main(int argc, char** argv) {
+@@ -4433,9 +4471,11 @@ int main(int argc, char** argv) {
          if (bulk_inflight >= 0) bus_options.bulk_inflight_per_lane = bulk_inflight;
          bus_options.latency_transport = collective_transport == "write"  ? dgpp::net::BusLatencyTransport::kWrite
                                          : collective_transport == "flag" ? dgpp::net::BusLatencyTransport::kFlag
@@ -125,7 +165,7 @@ index 06bdd19..b46ed35 100644
          bus_options.lane_devices.resize(static_cast<size_t>(lanes));
        bus_options.pair_bulk_segments = collective_transport == "flag";
 diff --git a/src/engine/boundary_reducer.hpp b/src/engine/boundary_reducer.hpp
-index 36d3adf..9bcab35 100644
+index 36d3adf..c57a375 100644
 --- a/src/engine/boundary_reducer.hpp
 +++ b/src/engine/boundary_reducer.hpp
 @@ -25,6 +25,7 @@ struct BoundaryReducer {
@@ -136,8 +176,20 @@ index 36d3adf..9bcab35 100644
    virtual bool token_partition(uint16_t*, int, int, bool) { return false; }
  
    // A rider: `elems` more bf16 elements folded by the SAME collective as the
+@@ -80,6 +81,11 @@ struct BoundaryReducer {
+   virtual bool reduce_scatter(uint16_t* /*partial*/, int /*units*/, size_t /*unit_elems*/) { return false; }
+   // Whether this rank owns unit `unit` of `units` after reduce_scatter().
+   virtual bool owns_unit(int /*unit*/, int /*units*/, size_t /*unit_elems*/) const { return true; }
++  // In-place all-gather of equal contiguous per-rank slices of buf[rows, hidden]
++  // after reduce_scatter() + local combine (halves wire traffic vs AllReduce(y)).
++  // Producing kernels on the model stream must be quiesced before calling.
++  virtual bool supports_allgather() const { return false; }
++  virtual bool allgather(uint16_t* /*buf*/, int /*rows*/, int /*hidden*/) { return false; }
+ 
+   // Measurement interface (2026-09-09, the Qwen plan's Q0): one extra collective
+   // of `rows x cols` bf16 over a scratch buffer nobody reads, issued right
 diff --git a/src/engine/graph_check.hpp b/src/engine/graph_check.hpp
-index bb6bb09..11dbc73 100644
+index bb6bb09..d26a852 100644
 --- a/src/engine/graph_check.hpp
 +++ b/src/engine/graph_check.hpp
 @@ -12,9 +12,12 @@
@@ -195,7 +247,7 @@ index bb6bb09..11dbc73 100644
        default: ++others; break;
      }
      size_t deps = 0;
-@@ -60,15 +80,22 @@ inline void check_decode_graph(cudaGraph_t graph, int rank,
+@@ -60,15 +80,28 @@ inline void check_decode_graph(cudaGraph_t graph, int rank,
    }
    DGPP_LOG_INFO(
        "rank {}: {} shape: {} nodes, {} edges: kernel {} empty {} memcpy {} "
@@ -208,6 +260,12 @@ index bb6bb09..11dbc73 100644
 +  if (nccl_ok) {
 +    if (kernels == 0)
 +      throw std::runtime_error(what + " captured 0 kernel nodes under nccl transport");
++    if (memcpys != 0 || memsets != 0 || others != 0)
++      throw std::runtime_error(
++          what + " captured " + std::to_string(memcpys) + " memcpy, " +
++          std::to_string(memsets) + " memset and " + std::to_string(others) +
++          " other node(s) under nccl transport — decode graphs must not capture "
++          "copy-engine or unknown nodes");
 +    return;
 +  }
    if (memcpys != 0 || memsets != 0 || hosts > host_nodes || events != 0 ||
@@ -223,7 +281,7 @@ index bb6bb09..11dbc73 100644
          " other node(s); the decode graph must be kernels-only (" +
          std::to_string(host_nodes) + " host node(s) declared) — a "
 diff --git a/src/engine/graph_engine.hpp b/src/engine/graph_engine.hpp
-index accab59..bce904e 100644
+index accab59..c7689f2 100644
 --- a/src/engine/graph_engine.hpp
 +++ b/src/engine/graph_engine.hpp
 @@ -821,6 +821,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
@@ -295,7 +353,7 @@ index accab59..bce904e 100644
      if (!fed_frozen_.empty()) fed_frozen_[static_cast<size_t>(req)] = 0;
      hop_slot_[static_cast<size_t>(req)] = -1;
      hop_results_[static_cast<size_t>(req)] = {};
-@@ -3634,17 +3646,14 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -3634,30 +3646,106 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    // and the pipeline's settle cadence is unchanged. Point masses only —
    // the commit rule never sees the draft source.
    void maybe_fuse_lookup(int req, const std::vector<int32_t>& extra = {}) {
@@ -318,7 +376,27 @@ index accab59..bce904e 100644
      if (lu.drafts.empty()) return;
      std::vector<int32_t>& drafts = drafts_[static_cast<size_t>(req)];
      const std::vector<int32_t> fused =
-@@ -3656,8 +3665,57 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+         lookup_fuse(drafts, lu, lookup_nstrong_, lookup_agree_).drafts;
+-    if (fused == drafts) return;  // declined: neither strong nor agreeing
++    const bool accepted =
++        lu.match_len >= lookup_nstrong_ ||
++        (lu.match_len > 0 && lookup_agree_ > 0 &&
++         drafts.size() >= static_cast<size_t>(lookup_agree_) &&
++         lu.drafts.size() >= static_cast<size_t>(lookup_agree_) &&
++         std::equal(lu.drafts.begin(), lu.drafts.begin() + lookup_agree_, drafts.begin()));
++    if (fused == drafts) {
++      // Even when the drafter already agreed with an accepted copy match, boost
++      // confidence so mtp_schedule verifies the full matched copy span.
++      if (accepted && block_ && schedule_ && h_conf_ != nullptr) {
++        const int boost_n = std::min<int>(conf_rows_, static_cast<int>(lu.drafts.size()));
++        float* c = h_conf_ + static_cast<size_t>(req) * static_cast<size_t>(conf_rows_);
++        for (int i = 0; i < boost_n; ++i) c[i] = std::max(c[i], 6.0f);
++      }
++      return;
++    }
+     DGPP_LOG_DEBUG("rank {}: lookup slot {} fires (match {} at {}, {} drafts{})", rank_, req, lu.match_len,
+                    lu.match_end, lu.drafts.size(), lu.strong ? "" : " on agree");
+     drafts = fused;
      fed_drafts_[static_cast<size_t>(req)] = drafts;
      fed_frozen_[static_cast<size_t>(req)] = 1;
      model_->session_graph_seed_feed(req, feed_of(req));
@@ -357,7 +435,22 @@ index accab59..bce904e 100644
 +      const size_t idx = static_cast<size_t>(req);
 +      std::vector<int32_t>& drafts = drafts_[idx];
 +      const std::vector<int32_t> fused = lookup_fuse(drafts, lu, lookup_nstrong_, lookup_agree_).drafts;
-+      if (fused == drafts) continue;
++      const bool accepted =
++          lu.match_len >= lookup_nstrong_ ||
++          (lu.match_len > 0 && lookup_agree_ > 0 &&
++           drafts.size() >= static_cast<size_t>(lookup_agree_) &&
++           lu.drafts.size() >= static_cast<size_t>(lookup_agree_) &&
++           std::equal(lu.drafts.begin(), lu.drafts.begin() + lookup_agree_, drafts.begin()));
++      if (fused == drafts) {
++        // Still boost confidence on an accepted copy match even when DSpark
++        // already proposed the exact same tokens with low confidence.
++        if (accepted && schedule_ && h_conf_ != nullptr) {
++          const int boost_n = std::min<int>(conf_rows_, static_cast<int>(lu.drafts.size()));
++          float* c = h_conf_ + idx * static_cast<size_t>(conf_rows_);
++          for (int i = 0; i < boost_n; ++i) c[i] = std::max(c[i], 6.0f);
++        }
++        continue;
++      }
 +      DGPP_LOG_DEBUG("rank {}: lookup block slot {} fires (match {} at {}, {} drafts{})", rank_, req, lu.match_len,
 +                     lu.match_end, lu.drafts.size(), lu.strong ? "" : " on agree");
 +      drafts = fused;
@@ -376,7 +469,7 @@ index accab59..bce904e 100644
    }
  
    // `rows`: the verify's rows this replay decided (rows_per_request_, or a
-@@ -3849,14 +3907,19 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -3849,14 +3937,18 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
        }
      }
      pending_[static_cast<size_t>(req)] = next;
@@ -394,16 +487,15 @@ index accab59..bce904e 100644
 +      // so the in-flight draft tail is settled only on an actual hit.
 +      LookupHistoryIndex& lh = lookup_hist_[static_cast<size_t>(req)];
 +      for (int32_t t : decided) lh.push(t);
-+      if (rows > 1) {
-+        if (block_)
-+          lookup_pending_[static_cast<size_t>(req)] = 1;
-+        else
-+          maybe_fuse_lookup(req);
++      if (block_) {
++        if (spec_enabled()) lookup_pending_[static_cast<size_t>(req)] = 1;
++      } else if (rows > 1) {
++        maybe_fuse_lookup(req);
 +      }
      }
      if (std::unique_ptr<text::GrammarState>& grammar =
              grammar_[static_cast<size_t>(req)]) {
-@@ -4093,6 +4156,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -4093,6 +4185,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
  
    std::vector<int32_t> step_scalar(int req) {
      ensure_scalar_graph(req);
@@ -411,7 +503,7 @@ index accab59..bce904e 100644
      // The scheduled verify depth: the option (and its rows) this replay
      // verifies at; the full block when scheduling is off.
      int di = -1;
-@@ -4429,7 +4493,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -4429,7 +4522,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    // pending). Sized on set_lookup_drafts; empty unless on.
    bool lookup_on_ = false;
    int lookup_nmin_ = 6, lookup_nstrong_ = 8, lookup_agree_ = 2;
@@ -436,7 +528,7 @@ index dec9c61..a6fa497 100644
        cudaGraphEdgeData e{};
        e.from_port = cudaGraphKernelNodePortProgrammatic;
 diff --git a/src/engine/lookup_draft.hpp b/src/engine/lookup_draft.hpp
-index 3207c2b..6b779b8 100644
+index 3207c2b..72a2d1b 100644
 --- a/src/engine/lookup_draft.hpp
 +++ b/src/engine/lookup_draft.hpp
 @@ -11,6 +11,7 @@
@@ -457,7 +549,7 @@ index 3207c2b..6b779b8 100644
  inline LookupDraft lookup_propose(const int64_t* history, int64_t n, int max_drafts, int nmin = 6,
                                    int max_suffix = 64, int nstrong = 8) {
    LookupDraft out;
-@@ -89,6 +91,144 @@ inline LookupDraft lookup_propose(const int64_t* history, int64_t n, int max_dra
+@@ -89,6 +91,159 @@ inline LookupDraft lookup_propose(const int64_t* history, int64_t n, int max_dra
    return out;
  }
  
@@ -471,6 +563,7 @@ index 3207c2b..6b779b8 100644
 +  static constexpr uint32_t kBuckets = 1u << kBucketBits;  // 262,144 buckets (1 MiB)
 +  static constexpr uint32_t kBucketMask = kBuckets - 1u;
 +  static constexpr int kMaxChainSteps = 64;
++  static constexpr size_t kAssignIndexWindow = 262144;
 +
 +  void clear() {
 +    tokens_.clear();
@@ -484,16 +577,30 @@ index 3207c2b..6b779b8 100644
 +    ensure_head();
 +    tokens_.reserve(n + 1024);
 +    prev_.reserve(n + 1024);
-+    for (size_t i = 0; i < n; ++i) push(data[i]);
++    tokens_.resize(n);
++    prev_.resize(n);
++    int32_t* t = tokens_.data();
++    int32_t* p = prev_.data();
++    int32_t* h = head_.data();
++    for (size_t i = 0; i < n; ++i) t[i] = static_cast<int32_t>(data[i]);
++    const size_t idx_start = n > kAssignIndexWindow ? std::max<size_t>(3, n - kAssignIndexWindow) : 3;
++    const size_t unindexed = std::min(n, idx_start);
++    std::fill(p, p + unindexed, -1);
++    for (size_t i = idx_start; i < n; ++i) {
++      const uint32_t b = hash4(t[i - 3], t[i - 2], t[i - 1], t[i]);
++      p[i] = h[b];
++      h[b] = static_cast<int32_t>(i);
++    }
 +  }
 +
 +  void push(int64_t tok) {
 +    ensure_head();
 +    const int32_t idx = static_cast<int32_t>(tokens_.size());
-+    tokens_.push_back(tok);
++    const int32_t t = static_cast<int32_t>(tok);
++    tokens_.push_back(t);
 +    if (idx >= 3) {
 +      const uint32_t b = hash4(tokens_[static_cast<size_t>(idx - 3)], tokens_[static_cast<size_t>(idx - 2)],
-+                               tokens_[static_cast<size_t>(idx - 1)], tok);
++                               tokens_[static_cast<size_t>(idx - 1)], t);
 +      prev_.push_back(head_[b]);
 +      head_[b] = idx;
 +    } else {
@@ -509,23 +616,23 @@ index 3207c2b..6b779b8 100644
 +    const int64_t total = base + static_cast<int64_t>(extra_n);
 +    if (total < 2 || max_drafts <= 0 || nmin <= 0) return {};
 +    if (max_suffix > total - 1) max_suffix = static_cast<int>(total - 1);
-+    auto at = [&](int64_t i) -> int64_t {
-+      return i < base ? tokens_[static_cast<size_t>(i)] : static_cast<int64_t>(extra[static_cast<size_t>(i - base)]);
++    auto at = [&](int64_t i) -> int32_t {
++      return i < base ? tokens_[static_cast<size_t>(i)] : extra[static_cast<size_t>(i - base)];
 +    };
 +    if (nmin < 4 || total < 5 || head_.empty()) {
 +      const int64_t win = std::min<int64_t>(total, 32768);
 +      const int64_t start = total - win;
 +      std::vector<int64_t> tail(static_cast<size_t>(win));
-+      for (int64_t i = 0; i < win; ++i) tail[static_cast<size_t>(i)] = at(start + i);
++      for (int64_t i = 0; i < win; ++i) tail[static_cast<size_t>(i)] = static_cast<int64_t>(at(start + i));
 +      LookupDraft d = lookup_propose(tail.data(), win, max_drafts, nmin, max_suffix, nstrong);
 +      if (d.match_end >= 0) d.match_end += start;
 +      return d;
 +    }
 +
-+    const int64_t t3 = at(total - 1);
-+    const int64_t t2 = at(total - 2);
-+    const int64_t t1 = at(total - 3);
-+    const int64_t t0 = at(total - 4);
++    const int32_t t3 = at(total - 1);
++    const int32_t t2 = at(total - 2);
++    const int32_t t1 = at(total - 3);
++    const int32_t t0 = at(total - 4);
 +    int best_len = 0;
 +    int64_t best_end = -1;
 +
@@ -569,7 +676,7 @@ index 3207c2b..6b779b8 100644
 +    out.strong = best_len >= nstrong;
 +    if (best_len < nmin || best_end < 0) return out;
 +    for (int i = 0; i < max_drafts && best_end + 1 + i < total; ++i)
-+      out.drafts.push_back(static_cast<int32_t>(at(best_end + 1 + i)));
++      out.drafts.push_back(at(best_end + 1 + i));
 +    if (out.drafts.empty()) {
 +      out.match_len = 0;
 +      out.match_end = -1;
@@ -583,18 +690,18 @@ index 3207c2b..6b779b8 100644
 +    if (head_.empty()) head_.assign(kBuckets, -1);
 +  }
 +
-+  static uint32_t hash4(int64_t a, int64_t b, int64_t c, int64_t d) {
-+    uint64_t h = static_cast<uint64_t>(a) * 0x9e3779b97f4a7c15ull;
-+    h ^= static_cast<uint64_t>(b) * 0xbf58476d1ce4e5b9ull;
++  static uint32_t hash4(int32_t a, int32_t b, int32_t c, int32_t d) {
++    uint64_t h = static_cast<uint64_t>(static_cast<uint32_t>(a)) * 0x9e3779b97f4a7c15ull;
++    h ^= static_cast<uint64_t>(static_cast<uint32_t>(b)) * 0xbf58476d1ce4e5b9ull;
 +    h = (h ^ (h >> 30)) * 0x94d049bb133111ebull;
-+    h ^= static_cast<uint64_t>(c) * 0x9e3779b97f4a7c15ull;
++    h ^= static_cast<uint64_t>(static_cast<uint32_t>(c)) * 0x9e3779b97f4a7c15ull;
 +    h = (h ^ (h >> 27)) * 0xbf58476d1ce4e5b9ull;
-+    h ^= static_cast<uint64_t>(d) * 0x94d049bb133111ebull;
++    h ^= static_cast<uint64_t>(static_cast<uint32_t>(d)) * 0x94d049bb133111ebull;
 +    h ^= h >> 31;
 +    return static_cast<uint32_t>(h) & kBucketMask;
 +  }
 +
-+  std::vector<int64_t> tokens_;
++  std::vector<int32_t> tokens_;
 +  std::vector<int32_t> prev_;
 +  std::vector<int32_t> head_;
 +};
@@ -602,11 +709,91 @@ index 3207c2b..6b779b8 100644
  // Fuse MTP drafts with a lookup proposal (same depth, no extra rows).
  //
  // A strong match is taken on its own. A weak one only if the drafter
+diff --git a/src/engine/prefill_batch.hpp b/src/engine/prefill_batch.hpp
+index 26ea58c..635a41b 100644
+--- a/src/engine/prefill_batch.hpp
++++ b/src/engine/prefill_batch.hpp
+@@ -137,6 +137,22 @@ struct PrefillBatch {
+     run.decode_spans = static_cast<int>(reqs.size());
+     run.device_decode_outputs = graph_rows > 0;
+     run.snapshots = true;
++    if (reqs.empty()) {
++      if constexpr (requires { core.derived().draft_feature_window(); }) {
++        const int64_t draft_win = core.derived().draft_feature_window();
++        if (draft_win > 0) {
++          bool skip_all = true;
++          for (size_t s = 0; s < cursors.size(); ++s) {
++            const auto& cursor = *cursors[s];
++            if (!cursor.skips_draft_features(cursor.next, cursor.next + counts[s], draft_win)) {
++              skip_all = false;
++              break;
++            }
++          }
++          run.skip_draft_features = skip_all;
++        }
++      }
++    }
+     // A lone prompt's chunk names itself and its successor (2026-10-18; the
+     // families' chunk-ahead table staging under the scheduler, which walks
+     // every prefill through here): its host ids by the prompt's own pointer
+diff --git a/src/engine/prefill_cursor.hpp b/src/engine/prefill_cursor.hpp
+index d6913e8..c341346 100644
+--- a/src/engine/prefill_cursor.hpp
++++ b/src/engine/prefill_cursor.hpp
+@@ -29,6 +29,14 @@ struct PrefillContinuation {
+       if (!at->taken && at->position == position) return true;
+     return false;
+   }
++  // True when every row in [c0, c1) lies strictly outside the stateless draft
++  // sliding window before both `end` and every untaken snapshot at or past c0.
++  bool skips_draft_features(int64_t c0, int64_t c1, int64_t draft_win) const {
++    if (draft_win <= 0 || c1 > end - draft_win) return false;
++    for (auto* at = snap; at; at = at->next)
++      if (!at->taken && at->position > c0 && c1 > at->position - draft_win) return false;
++    return true;
++  }
+   int64_t span_end() const { return cut_index < cuts.size() ? cuts[cut_index] : end; }
+   int64_t next_end(int64_t budget) const {
+     if (budget <= 0) return span_end();
+diff --git a/src/engine/row_batch.hpp b/src/engine/row_batch.hpp
+index acafbc8..f6fadc7 100644
+--- a/src/engine/row_batch.hpp
++++ b/src/engine/row_batch.hpp
+@@ -123,6 +123,10 @@ struct RowRun {
+   }
+ 
+   bool device_decode_outputs = false;  // mixed verify is consumed by a device pick
++  // Non-tail cold prefill chunks strictly outside the drafter's sliding window
++  // (before prompt end and before every untaken snapshot) may skip stateless
++  // draft feature taps/KV writes.
++  bool skip_draft_features = false;
+   // The scalar prefill's following chunk (host ids, rows, first
+   // position; next_T 0 when this is the last), for a family that can
+   // stage the next chunk's inputs while this one runs.
 diff --git a/src/engine/session_model.hpp b/src/engine/session_model.hpp
-index b12608d..7b5a043 100644
+index b12608d..c562fb1 100644
 --- a/src/engine/session_model.hpp
 +++ b/src/engine/session_model.hpp
-@@ -1127,12 +1127,11 @@ typename SessionModel<D>::PrefillCursor SessionModel<D>::session_prefill_begin(
+@@ -168,6 +168,10 @@ class SessionModel : public PrefillReporting {
+   std::vector<Outputs> session_prefill_group(const std::vector<int>& reqs,
+                                              const std::vector<const std::vector<int64_t>*>& prompts);
+   int64_t prefill_group_span_limit() const { return 0; }  // the family widens it
++  // Sliding window of a stateless draft KV ring (0: none or stateful). Chunks
++  // strictly more than this many tokens before `end` and every untaken snapshot
++  // may skip draft feature projection/KV writes.
++  int64_t draft_feature_window() const { return 0; }
+   Outputs session_prefill_resume(int req, const std::vector<int64_t>& suffix_ids,
+                                  const std::vector<int64_t>& boundaries, SnapshotRequest* snap = nullptr);
+   // Resumption is part of the shared session protocol. Layer state that
+@@ -1023,6 +1027,7 @@ void SessionModel<D>::prefill_chunk(PrefillCursor& cursor, int64_t budget) {
+   // snapshot must close the span before its state can be published.
+   run.first_chunk = cursor.span_start;
+   run.last_chunk = cursor.closes_span(c1);
++  run.skip_draft_features = cursor.skips_draft_features(c0, c1, derived().draft_feature_window());
+   cursor.span_start = run.last_chunk;
+   if (c1 < end) {
+     // The chunk after this one on the same grid and cuts.
+@@ -1127,12 +1132,11 @@ typename SessionModel<D>::PrefillCursor SessionModel<D>::session_prefill_begin(
      cursor.relative_budget = true;
      // The work budget already bounds a walk to max_tokens. Fixed-size grid
      // cuts would split a donated share again on the following advance.
@@ -624,10 +811,31 @@ index b12608d..7b5a043 100644
        if (at->position > cursor.start && at->position < cursor.end) cursor.cuts.push_back(at->position);
      std::sort(cursor.cuts.begin(), cursor.cuts.end());
 diff --git a/src/engine/tp_bus.hpp b/src/engine/tp_bus.hpp
-index 768f2d9..c8109fb 100644
+index 768f2d9..970f2c9 100644
 --- a/src/engine/tp_bus.hpp
 +++ b/src/engine/tp_bus.hpp
-@@ -482,8 +482,12 @@ struct GraphRecordReducer final : BoundaryReducer {
+@@ -91,6 +91,20 @@ struct BusBoundaryReducer final : BoundaryReducer {
+     const size_t stripes = (static_cast<size_t>(units) + per - 1) / per;
+     return bus_.bulk_stripe_owner(static_cast<size_t>(unit) / per, stripes) == bus_.my_rank();
+   }
++  bool supports_allgather() const override { return bus_.supports_allgather(); }
++  bool allgather(uint16_t* buf, int rows, int hidden) override {
++    step_timing::Scope tick(step_timing::kFold);
++    if (!bus_.supports_allgather() || staged_ != nullptr || async_id_ != 0 ||
++        rows <= 0 || hidden <= 0 || hidden % 2 != 0)
++      return false;
++    const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(hidden);
++    if (bus_.world_size() < 2 || total % static_cast<size_t>(bus_.world_size()) != 0) return false;
++    std::string err;
++    const uint64_t id = bus_.allgather_bulk(buf, buf, total, &err);
++    if (id == 0) throw std::runtime_error("boundary allgather: rejected: " + err);
++    wait_collective(id, "boundary allgather");
++    return true;
++  }
+ 
+   // The Q0 probe: one eager collective over a device scratch buffer, after
+   // the fold (no handout may be held). Clamped to one latency slot.
+@@ -482,8 +496,12 @@ struct GraphRecordReducer final : BoundaryReducer {
      return bus_.supports_token_partition(extra_graph_nodes);
    }
  
@@ -701,8 +909,37 @@ index 1e962ed..874776c 100644
  void launch_moe_slot_gate_up_swiglu(
      const uint16_t* x, size_t x_stride, const int32_t* ids,
      const int32_t* order, const MoeExpertView* views, int n_routed,
+diff --git a/src/models/dflash2/drafter.cpp b/src/models/dflash2/drafter.cpp
+index 327db03..0526a14 100644
+--- a/src/models/dflash2/drafter.cpp
++++ b/src/models/dflash2/drafter.cpp
+@@ -153,7 +153,8 @@ void DFlash2Drafter::init(const DFlash2Host& h, const DFlash2Config& cfg, DFlash
+     std::fill(df_floor_h_, df_floor_h_ + h.max_requests + 1, 0.0f);
+   } else {
+     DGPP_CUDA_OK(cudaMalloc(&df_acc_, MT * H * 4));
+-    DGPP_CUDA_OK(cudaMalloc(&df_t32_, MT * H * 4));
++    const size_t t32_cols = w_.fc_rows > 0 ? static_cast<size_t>(w_.fc_rows) : static_cast<size_t>(H);
++    DGPP_CUDA_OK(cudaMalloc(&df_t32_, MT * t32_cols * 4));
+   }
+   DGPP_CUDA_OK(cudaMalloc(&df_norm_, static_cast<size_t>(CR) * H * 2));
+   DGPP_CUDA_OK(cudaMalloc(&df_kv_, static_cast<size_t>(CR) * 2 * df_kvr_ * 2));
+@@ -376,9 +377,12 @@ void DFlash2Drafter::plan_entries(const DFlash2Config& cfg, int world, int decod
+   // acc + tap F32 (Inkling 2: the tapped states themselves), norm/kv
+   // scratch, rope table.
+   const bool ink = cfg.backbone == DFlash2Config::Backbone::Inkling2;
++  const bool fc_split = cfg.backbone == DFlash2Config::Backbone::DSparkQwen3 &&
++                        world > 1 && cfg.hidden_size % (world * 128) == 0;
++  const size_t t32_cols = fc_split ? H / static_cast<size_t>(world) : H;
+   out->push_back({"dflash2 feature path",
+-                  (ink ? cfg.target_layer_ids.size() * M * H * 2 : 2 * M * H * 4) + CR * H * 2 + CR * 2 * KV * 2 +
+-                      static_cast<size_t>(cfg.head_dim) / 2 * 4});
++                  (ink ? cfg.target_layer_ids.size() * M * H * 2 : M * (H + t32_cols) * 4) + CR * H * 2 +
++                      CR * 2 * KV * 2 + static_cast<size_t>(cfg.head_dim) / 2 * 4});
+   // resid, x, xc, o, h; mlp, gate, up; qkv; q, attn; the conv deltas; the
+   // block's positions and tokens; the zero requests; the split-key partials.
+   out->push_back({"dflash2 block scratch",
 diff --git a/src/models/ergo/forward.cpp b/src/models/ergo/forward.cpp
-index 095595d..c29ac5f 100644
+index 095595d..f450af9 100644
 --- a/src/models/ergo/forward.cpp
 +++ b/src/models/ergo/forward.cpp
 @@ -1,6 +1,7 @@
@@ -766,10 +1003,12 @@ index 095595d..c29ac5f 100644
  }
  
  void check_shape(const ErgoConfig& cfg, int max_tokens, int max_requests, bool mtp, int decode_rows, const char* who) {
-@@ -100,6 +106,24 @@ ErgoWindowShape ErgoModel::window_shape(const ErgoConfig& cfg, int local_kv_head
+@@ -100,8 +106,28 @@ ErgoWindowShape ErgoModel::window_shape(const ErgoConfig& cfg, int local_kv_head
    return s;
  }
  
+-// The streaming GEMM's workspace for the widest dense site.
+-size_t ErgoModel::gemm_ws_bytes(const ErgoConfig& cfg, const ErgoLocalGeometry& geo) {
 +ErgoWindowShape ErgoModel::draft_window_shape(const DFlash2Config& draft, int tp_world, int max_requests,
 +                                              int64_t context, int max_tokens) {
 +  if (draft.head_dim != kErgoHeadDim)
@@ -788,12 +1027,51 @@ index 095595d..c29ac5f 100644
 +  return s;
 +}
 +
- // The streaming GEMM's workspace for the widest dense site.
- size_t ErgoModel::gemm_ws_bytes(const ErgoConfig& cfg, const ErgoLocalGeometry& geo) {
++// The streaming GEMM's workspace for the widest dense site (and EXL3 draft pack
++// when shared).
++size_t ErgoModel::gemm_ws_bytes(const ErgoConfig& cfg, const ErgoLocalGeometry& geo,
++                                const DFlash2Config* draft, int tp_world) {
    const int H = cfg.hidden_size;
-@@ -174,12 +198,20 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
+   const int Q = geo.local_heads * cfg.head_dim;
+   const int qkv = (geo.local_heads + 2 * geo.local_kv_heads) * cfg.head_dim;
+@@ -111,9 +137,26 @@ size_t ErgoModel::gemm_ws_bytes(const ErgoConfig& cfg, const ErgoLocalGeometry&
+     const int I = static_cast<int>(geo.local_dense_inter);
+     bytes = std::max({bytes, exl3_gemm_ws_bytes_for(I, H), exl3_gemm_ws_bytes_for(H, I)});
+   }
++  if (draft && draft->exl3_pack()) {
++    const int W = std::max(tp_world, 1);
++    const int dQ = draft->local_q_row(W), dKV = draft->local_kv_row(W), dI = draft->local_intermediate(W);
++    size_t need = std::max({exl3_gemm_ws_bytes_for(dQ + 2 * dKV, H), exl3_gemm_ws_bytes_for(2 * dKV, H),
++                            exl3_gemm_ws_bytes_for(H, dQ), exl3_gemm_ws_bytes_for(dI, H), exl3_gemm_ws_bytes_for(H, dI),
++                            exl3_gemm_ws_bytes_for(W > 1 && H % (W * kExl3Block) == 0 ? H / W : H, H)});
++    if (draft->own_head()) need = std::max(need, exl3_gemm_ws_bytes_for(draft->local_head_rows(W), H));
++    bytes = std::max(bytes, need);
++  }
+   return bytes;
+ }
  
-   const std::unique_ptr<DFlash2Config> draft = draft_config(draft_dir);
++bool ErgoModel::dense_uses_routes(const ErgoConfig& cfg, const ErgoLocalGeometry& geo) {
++  if (cfg.num_moe_layers() <= 0 || cfg.num_dense_blocks <= 0) return false;
++  const size_t routes_elems_per_tok =
++      (static_cast<size_t>(cfg.num_experts_per_tok) + 1) * static_cast<size_t>(cfg.hidden_size);
++  const size_t dense_elems_per_tok = 2 * static_cast<size_t>(geo.local_dense_inter);
++  return routes_elems_per_tok >= dense_elems_per_tok;
++}
++
+ void ErgoModel::set_prefill_chunk_tokens(int tokens) {
+   if (tokens < kPrefillChunkTokens || tokens > max_prefill_chunk_tokens() || tokens % kPrefillChunkTokens != 0)
+     throw std::invalid_argument("ErgoModel: the prefill chunk is a multiple of " + std::to_string(kPrefillChunkTokens) +
+@@ -168,23 +211,33 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
+     init_session(sp);
+   }
+   const ErgoLocalGeometry& geo = loader_.geometry();
+-  gw_.bytes = gemm_ws_bytes(cfg_, geo);
++  const std::unique_ptr<DFlash2Config> draft = draft_config(draft_dir);
++  gw_.bytes = gemm_ws_bytes(cfg_, geo, draft.get(), tp_world);
+   gw_.ws = dev_alloc<char>(gw_.bytes);
+   DGPP_CUDA_OK(cudaMemset(gw_.ws, 0, gw_.bytes));
+ 
+-  const std::unique_ptr<DFlash2Config> draft = draft_config(draft_dir);
    draft_planes_ = draft ? draft->num_hidden_layers : 0;
 -  pool_.init(pool_shape(cfg_, geo.local_kv_heads, max_requests_, max_cache_tokens_, draft.get(), tp_world, kv_format));
 +  pool_.init(pool_shape(cfg_, geo.local_kv_heads, max_requests_, max_cache_tokens_, kv_format));
@@ -814,7 +1092,15 @@ index 095595d..c29ac5f 100644
    log_memory_ledger(std::format("ergo rank {} with its key/value pool and windows", rank_));
    const size_t M = static_cast<size_t>(max_tokens_);
    const size_t R = static_cast<size_t>(cfg_.num_experts_per_tok) + 1;
-@@ -196,7 +228,11 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
+   resid_ = dev_alloc<float>(M * H);
+-  x_ = dev_alloc<uint16_t>(M * H);
++  // x_ [M, H] is only live inside layers 0..N-1; SessionModel::h_ [M, H] is only
++  // written/read after the final layer norm, so aliasing saves 32 MiB at M=2048.
++  x_ = h_;
+   y_ = dev_alloc<uint16_t>(M * H);
+   if (cfg_.num_moe_layers() > 0) routes_ = dev_alloc<uint16_t>(M * R * H);
+   // The boundary windows' budget (engine.l2_prefetch_boundary_window_mib).
+@@ -196,7 +249,11 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
      DGPP_CUDA_OK(cudaGetDeviceProperties(&prop, device));
      l2_bytes_ = static_cast<size_t>(prop.l2CacheSize);
    }
@@ -827,7 +1113,18 @@ index 095595d..c29ac5f 100644
    if (world_ > 1 && cfg_.num_moe_layers() > 0) {
      d_owned_ = dev_alloc<int32_t>(M);
      DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&h_owned_), M * sizeof(int32_t), cudaHostAllocDefault));
-@@ -244,15 +280,15 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
+@@ -214,10 +271,6 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
+     d_views_ = dev_alloc<MoeExpertView>(tables * entries);
+     h_views_ = pinned_alloc<MoeExpertView>(tables * entries);
+     views_ready_.assign(tables, 0);
+-    const size_t layers = static_cast<size_t>(cfg_.num_moe_layers());
+-    const size_t K = static_cast<size_t>(cfg_.num_experts_per_tok);
+-    h_route_ids_ = pinned_alloc<int32_t>(layers * M * K);
+-    h_route_weights_ = pinned_alloc<float>(layers * M * K);
+   }
+   build_layer_objects();
+   log_memory_ledger(std::format("ergo rank {} with its activations and layer objects", rank_));
+@@ -244,38 +297,34 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
      host.position_limit = cfg_.max_position_embeddings;
      host.session_pos = d_session_pos_;
      host.decode_tokens = d_tokens_;
@@ -848,8 +1145,47 @@ index 095595d..c29ac5f 100644
        return DFlash2Host::Plane{v.k_cache, v.v_cache};
      };
      host.session_position = [this](int req) { return session_position(req); };
-@@ -302,7 +338,7 @@ ErgoModel::~ErgoModel() {
-   cudaFree(x_);
+     host.embed_rows = [this](const int64_t* tokens, uint16_t* out, int rows, bool capture) {
+       draft_embed(tokens, out, rows, capture);
+     };
+-    draft_ws_ = dev_alloc<char>(kDraftWorkspaceBytes);
+-    DGPP_CUDA_OK(cudaMemset(draft_ws_, 0, kDraftWorkspaceBytes));
+-    host.gemm_ws = draft_ws_;
+-    host.gemm_ws_bytes = kDraftWorkspaceBytes;
+     if (draft->exl3_pack()) {
+-      // An EXL3 pack's products are the workspace's only writers: no other
+-      // product of the draft runs beside them.
+-      const int W = tp_world;
+-      const int Q = draft->local_q_row(W), KV = draft->local_kv_row(W), I = draft->local_intermediate(W);
+-      size_t need = std::max({exl3_gemm_ws_bytes_for(Q + 2 * KV, H), exl3_gemm_ws_bytes_for(2 * KV, H),
+-                              exl3_gemm_ws_bytes_for(H, Q), exl3_gemm_ws_bytes_for(I, H), exl3_gemm_ws_bytes_for(H, I),
+-                              exl3_gemm_ws_bytes_for(W > 1 && H % (W * kExl3Block) == 0 ? H / W : H, H)});
+-      if (draft->own_head()) need = std::max(need, exl3_gemm_ws_bytes_for(draft_rows, H));
+-      if (need > kDraftWorkspaceBytes)
+-        throw std::invalid_argument("ErgoModel: the draft pack's products need a larger draft workspace");
+-      host.exl3_ws = draft_ws_;
+-      host.exl3_ws_bytes = kDraftWorkspaceBytes;
++      // An EXL3 draft pack runs strictly sequentially on stream_ behind the
++      // target's EXL3 sites and uses no non-EXL3 GEMM workspace, so it shares
++      // gw_.ws directly (sized for max(target, draft) above, saving 64 MiB).
++      host.gemm_ws = nullptr;
++      host.gemm_ws_bytes = 0;
++      host.exl3_ws = gw_.ws;
++      host.exl3_ws_bytes = gw_.bytes;
++    } else {
++      draft_ws_ = dev_alloc<char>(kDraftWorkspaceBytes);
++      DGPP_CUDA_OK(cudaMemset(draft_ws_, 0, kDraftWorkspaceBytes));
++      host.gemm_ws = draft_ws_;
++      host.gemm_ws_bytes = kDraftWorkspaceBytes;
+     }
+     host.gemm_rows = [](int, bool) {};
+     host.boundary = [this] { return boundary_; };
+@@ -299,18 +348,18 @@ ErgoModel::~ErgoModel() {
+   cudaFree(gw_.ws);
+   cudaFree(draft_ws_);
+   cudaFree(resid_);
+-  cudaFree(x_);
++  if (x_ != nullptr && x_ != h_) cudaFree(x_);
    cudaFree(y_);
    cudaFree(routes_);
 -  cudaFree(terms_);
@@ -857,14 +1193,33 @@ index 095595d..c29ac5f 100644
    cudaFree(d_owned_);
    cudaFreeHost(h_owned_);
    cudaFree(rope_);
-@@ -323,19 +359,30 @@ void ErgoModel::build_layer_objects() {
-   if (cfg_.num_moe_layers() > 0) moe_ = std::make_unique<ErgoMoeLayer>(cfg_, geo, max_tokens_);
+   cudaFree(d_inv_freq_);
+   cudaFree(d_views_);
+   cudaFreeHost(h_views_);
+-  cudaFreeHost(h_route_ids_);
+-  cudaFreeHost(h_route_weights_);
++  if (h_route_ids_ != nullptr) cudaFreeHost(h_route_ids_);
++  if (h_route_weights_ != nullptr) cudaFreeHost(h_route_weights_);
  }
  
+ void ErgoModel::build_layer_objects() {
+@@ -319,23 +368,35 @@ void ErgoModel::build_layer_objects() {
+                                                max_decode_rows_, n_split_);
+   attn_->set_prefetcher(&prefetch_);
+   if (cfg_.num_dense_blocks > 0)
+-    dense_ = std::make_unique<ErgoDenseMlp>(cfg_, geo.local_dense_inter, gw_, max_tokens_);
+-  if (cfg_.num_moe_layers() > 0) moe_ = std::make_unique<ErgoMoeLayer>(cfg_, geo, max_tokens_);
+-}
+-
 -size_t ErgoModel::session_snapshot_bytes(const ErgoConfig& cfg, int tp_world, bool) {
 -  if (cfg.num_sliding_layers() == 0) return kSnapshotStamp;
 -  return ErgoWindowCache::snapshot_bytes(
 -      window_shape(cfg, cfg.num_key_value_heads / std::max(tp_world, 1), 1, kBlockTokens, 1));
++    dense_ = std::make_unique<ErgoDenseMlp>(cfg_, geo.local_dense_inter, gw_, max_tokens_,
++                                            dense_uses_routes(cfg_, geo) ? routes_ : nullptr);
++  if (cfg_.num_moe_layers() > 0) moe_ = std::make_unique<ErgoMoeLayer>(cfg_, geo, max_tokens_, routes_);
++}
++
 +size_t ErgoModel::session_snapshot_bytes(const ErgoConfig& cfg, int tp_world, bool,
 +                                         const std::string& draft_dir) {
 +  const int world = std::max(tp_world, 1);
@@ -895,8 +1250,12 @@ index 095595d..c29ac5f 100644
      return KvPool::cache_bytes(shape) - PagedBlockTable::table_bytes(1, tokens / kBlockTokens);
    };
    return bytes(2 * kBlockTokens) - bytes(kBlockTokens);
-@@ -374,12 +421,15 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
-   plan.add("streaming GEMM workspace", gemm_ws_bytes(cfg, geo));
+@@ -371,36 +432,39 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
+              largest + ErgoLayerStream::globals_bytes(cfg, tp_rank, tp_world, head));
+   }
+   const size_t before_caches = plan.total_bytes();
+-  plan.add("streaming GEMM workspace", gemm_ws_bytes(cfg, geo));
++  plan.add("streaming GEMM workspace", gemm_ws_bytes(cfg, geo, draft.get(), tp_world));
    plan.add(kv_format == LatentFormat::kFp8 ? "kv cache pool (K/V fp8 rows, the full layers)"
                                             : "kv cache pool (K/V bf16, the full layers)",
 -           KvPool::cache_bytes(pool_shape(cfg, geo.local_kv_heads, max_requests, cache_tokens, draft.get(), tp_world,
@@ -913,16 +1272,43 @@ index 095595d..c29ac5f 100644
    {
      size_t core_dev = 0, core_pin = 0;
      session_core_plan_bytes(max_tokens, max_requests, cfg.hidden_size, static_cast<int>(V), false, cfg.hidden_size,
-@@ -388,7 +438,7 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
-     const size_t K = static_cast<size_t>(cfg.num_experts_per_tok);
-     size_t dev = core_dev + M * H * 4 + 2 * M * H * 2 + M * kErgoHeadDim * 4 + (kErgoHeadDim / 2) * 4;
+                             &core_dev, &core_pin, rows, serving_logits);
+     const size_t moe_layers = static_cast<size_t>(cfg.num_moe_layers());
+-    const size_t K = static_cast<size_t>(cfg.num_experts_per_tok);
+-    size_t dev = core_dev + M * H * 4 + 2 * M * H * 2 + M * kErgoHeadDim * 4 + (kErgoHeadDim / 2) * 4;
++    size_t dev = core_dev + M * H * 4 + M * H * 2 + M * kErgoHeadDim * 4 + (kErgoHeadDim / 2) * 4;
      if (moe_layers > 0) dev += M * R * H * 2;
 -    if (tp_world > 1) dev += M * 3 * H * 2;
+-    plan.add("activations (session core, residual, branch io, route rows)", dev, core_pin + moe_layers * M * K * 8);
 +    if (tp_world > 1 && !(moe_layers > 0 && R >= 3)) dev += M * 3 * H * 2;
-     plan.add("activations (session core, residual, branch io, route rows)", dev, core_pin + moe_layers * M * K * 8);
++    plan.add("activations (session core, residual, branch io, route rows)", dev, core_pin);
    }
    {
-@@ -427,18 +477,31 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
+     size_t layers = ErgoAttentionLayer::scratch_bytes(cfg, geo.local_heads, geo.local_kv_heads, max_tokens, rows,
+                                                       n_split);
+-    if (cfg.num_dense_blocks > 0) layers += ErgoDenseMlp::scratch_bytes(geo.local_dense_inter, max_tokens);
++    if (cfg.num_dense_blocks > 0 && !dense_uses_routes(cfg, geo))
++      layers += ErgoDenseMlp::scratch_bytes(geo.local_dense_inter, max_tokens);
+     plan.add("layer objects (attention, dense MLP)", layers);
+     if (cfg.num_moe_layers() > 0) {
+       const size_t tables = residency == ErgoResidency::Resident ? static_cast<size_t>(cfg.num_moe_layers()) : 1;
+       const size_t views = tables * ErgoMoeLayer::view_entries(cfg.num_experts) * sizeof(MoeExpertView);
+       plan.add("moe scratch (routes, slot rows, expert tables)",
+-               ErgoMoeLayer::scratch_bytes(cfg, geo, max_tokens) + views, views);
++               ErgoMoeLayer::scratch_bytes(cfg, geo, max_tokens, /*aliased_gather=*/true) + views, views);
+     }
+   }
+   if (draft) {
+@@ -409,7 +473,7 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
+                                  draft->own_head() ? int64_t{draft->local_head_rows(tp_world)} : static_cast<int64_t>(V),
+                                  false, &entries, ergo_dspark_weights_bytes(*draft, tp_world, draft_fp8));
+     for (const auto& [name, bytes] : entries) plan.add(name, bytes);
+-    plan.add("draft product workspace", kDraftWorkspaceBytes);
++    if (!draft->exl3_pack()) plan.add("draft product workspace", kDraftWorkspaceBytes);
+   }
+   // The staging mirror is released before the caches are allocated (the
+   // constructor): only what it holds beyond them is a peak of its own.
+@@ -427,18 +491,31 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
  void ErgoModel::reset_slot_state(int req) { pool_.release_request_blocks(req, stream_); }
  
  void ErgoModel::write_state_snapshot(int req, uint8_t* dst, int spec_row) {
@@ -958,7 +1344,52 @@ index 095595d..c29ac5f 100644
  }
  
  ErgoKvView ErgoModel::cache_view(int layer) const {
-@@ -800,11 +863,13 @@ ErgoModel::Outputs ErgoModel::run_rows(const RowRun& run) {
+@@ -504,13 +581,33 @@ bool ErgoModel::fold_routes_owned(const ErgoMoeResident& w, uint16_t* routes, in
+     owned_count_ = 0;
+     for (int t = 0; t < T; ++t)
+       if (boundary_->owns_unit(t, T, unit)) h_owned_[owned_count_++] = t;
++    owned_contiguous_ = (T >= world_ && (T % world_) == 0 && owned_count_ == T / world_);
++    if (owned_contiguous_) {
++      const int first = rank_ * owned_count_;
++      for (int i = 0; i < owned_count_; ++i) {
++        if (h_owned_[i] != first + i) {
++          owned_contiguous_ = false;
++          break;
++        }
++      }
++    }
+     owned_for_ = T;
+-    DGPP_LOG_INFO("ergo rank {}: MoE folds of {} tokens as a reduce-scatter, {} tokens combined here, then one row a token",
+-                  rank_, T, owned_count_);
++    DGPP_LOG_INFO("ergo rank {}: MoE folds of {} tokens as a reduce-scatter, {} tokens combined here, then {}",
++                  rank_, T, owned_count_,
++                  (owned_contiguous_ && boundary_->supports_allgather()) ? "ncclAllGather(y)" : "one row a token");
+     if (owned_count_ > 0)
+       DGPP_CUDA_OK(cudaMemcpyAsync(d_owned_, h_owned_, static_cast<size_t>(owned_count_) * sizeof(int32_t),
+                                    cudaMemcpyHostToDevice, stream_));
+   }
++  if (owned_contiguous_ && boundary_->supports_allgather()) {
++    const int per = T / world_;
++    const int first = rank_ * per;
++    moe_->enqueue_combine(w, routes, per, y_, stream_, nullptr, positions, first);
++    DGPP_CUDA_OK(cudaStreamSynchronize(stream_));
++    if (!boundary_->allgather(y_, T, static_cast<int>(H)))
++      throw std::logic_error("Ergo: allgather failed on contiguous owned routes");
++    return true;
++  }
+   // The other ranks' tokens stay zero here, so the fold of y_ adds zeros to
+   // the owner's row: every rank ends with every token's row.
+   DGPP_CUDA_OK(cudaMemsetAsync(y_, 0, static_cast<size_t>(T) * H * sizeof(uint16_t), stream_));
+@@ -660,7 +757,7 @@ void ErgoModel::accumulate_draft_tap(int completed_layer, int rows, bool capture
+   const size_t fc_elems = static_cast<size_t>(FR) * H;
+   if (!dw.x.fc.empty()) {
+     launch_exl3_gemm_f32(x_, static_cast<size_t>(H), dw.x.fc[static_cast<size_t>(tap)], df_.tap_gemm_out(), rows, FR, H,
+-                         static_cast<size_t>(FR), stream_, draft_ws_, kDraftWorkspaceBytes);
++                         static_cast<size_t>(FR), stream_, gw_.ws, gw_.bytes);
+   } else if (dw.fc_fp8 != nullptr) {
+     const size_t block_scales = static_cast<size_t>(FR / 128) * (H / 128);
+     launch_mma_gemv_fp8_f32(x_, static_cast<size_t>(H), dw.fc_fp8 + static_cast<size_t>(tap) * fc_elems,
+@@ -800,12 +897,20 @@ ErgoModel::Outputs ErgoModel::run_rows(const RowRun& run) {
    rows.pos = in.pos;
    rows.decode = run.decode;
    rows.capture = run.capture;
@@ -975,13 +1406,51 @@ index 095595d..c29ac5f 100644
 +                      ((multi_request_graphs_only_ && run.batch_requests > 1) ||
 +                       boundary_->token_partition_single_request());
    const size_t K = static_cast<size_t>(cfg_.num_experts_per_tok);
++  const bool want_route_traces = !run.capture && (run.capture_layers || trace_routes_) && cfg_.num_moe_layers() > 0;
++  if (want_route_traces && h_route_ids_ == nullptr) {
++    const size_t total = static_cast<size_t>(cfg_.num_moe_layers()) * static_cast<size_t>(max_tokens_) * K;
++    h_route_ids_ = pinned_alloc<int32_t>(total);
++    h_route_weights_ = pinned_alloc<float>(total);
++  }
    capturing_states_ = run.capture_layers;
    if (run.capture_layers) {
+     captured_states_.clear();
+@@ -814,10 +919,12 @@ ErgoModel::Outputs ErgoModel::run_rows(const RowRun& run) {
+     capture_state(embedded, T);
+     captured_embedding_ = std::move(embedded[0]);
+   }
++  const bool run_draft_tap =
++      df_.on() && !(run.skip_draft_features && !run.decode && !run.capture && !run.all_rows && run.decode_spans == 0);
+   for (int layer = 0; layer < cfg_.num_hidden_layers; ++layer) {
+     const ErgoLayerResident& r = loader_.load_layer(layer);
+     enqueue_layer(r, T, rows);
+-    accumulate_draft_tap(layer, T, rows.capture);
++    if (run_draft_tap) accumulate_draft_tap(layer, T, rows.capture);
+     const bool traced = r.moe && !run.capture && (run.capture_layers || trace_routes_);
+     const size_t slot = r.moe ? static_cast<size_t>(cfg_.moe_ordinal(layer)) * static_cast<size_t>(max_tokens_) * K : 0;
+     if (traced) {
+@@ -838,7 +945,7 @@ ErgoModel::Outputs ErgoModel::run_rows(const RowRun& run) {
+                          logits_ + static_cast<size_t>(output_row) * V, n, V, H, static_cast<size_t>(V), stream_,
+                          gw_.ws, gw_.bytes);
+   });
+-  if (df_.on()) df_.store_features(T, in.req_ids, in.pos);
++  if (run_draft_tap) df_.store_features(T, in.req_ids, in.pos);
+   if (run.decode) prefetch_.join(stream_);
+   if (!run.capture && boundary_) boundary_->settle();
+   out = finish_run(run, std::move(out), packed_logits);
 diff --git a/src/models/ergo/forward.hpp b/src/models/ergo/forward.hpp
-index 3b42e48..573b00d 100644
+index 3b42e48..2bb8a4a 100644
 --- a/src/models/ergo/forward.hpp
 +++ b/src/models/ergo/forward.hpp
-@@ -126,7 +126,8 @@ class ErgoModel : public SessionModel<ErgoModel> {
+@@ -66,6 +66,7 @@ class ErgoModel : public SessionModel<ErgoModel> {
+   // Several cold prompts as the spans of one walk: the attention rows
+   // carry their own request ids and positions; every span within max_tokens.
+   int64_t prefill_group_span_limit() const { return max_tokens_; }
++  int64_t draft_feature_window() const { return df_.on() ? static_cast<int64_t>(draft_window_.shape().window) : 0; }
+   using Base = SessionModel<ErgoModel>;
+   static constexpr bool kPrefillChunkGrid = false;
+   using Outputs = Base::Outputs;
+@@ -126,7 +127,8 @@ class ErgoModel : public SessionModel<ErgoModel> {
    static constexpr int max_prefill_chunk_tokens() { return 8 * kPrefillChunkTokens; }
    static constexpr int kv_block_tokens_static() { return kBlockTokens; }
    // The prefix snapshot's bytes for a shape that is not built yet.
@@ -991,16 +1460,20 @@ index 3b42e48..573b00d 100644
    // One cache block's bytes across every pool plane (the NVMe cold tier's
    // record) for a shape that is not built yet.
    static size_t kv_block_bytes_static(const ErgoConfig& cfg, int tp_rank, int tp_world,
-@@ -265,6 +266,8 @@ class ErgoModel : public SessionModel<ErgoModel> {
+@@ -265,7 +267,11 @@ class ErgoModel : public SessionModel<ErgoModel> {
    size_t l2_bytes_ = 0;  // the device's L2 cache: what the windows inside a layer share
    static ErgoWindowShape window_shape(const ErgoConfig& cfg, int local_kv_heads, int max_requests, int64_t context,
                                        int max_tokens);
+-  static size_t gemm_ws_bytes(const ErgoConfig& cfg, const ErgoLocalGeometry& geo);
 +  static ErgoWindowShape draft_window_shape(const DFlash2Config& draft, int tp_world, int max_requests,
 +                                            int64_t context, int max_tokens);
-   static size_t gemm_ws_bytes(const ErgoConfig& cfg, const ErgoLocalGeometry& geo);
++  static size_t gemm_ws_bytes(const ErgoConfig& cfg, const ErgoLocalGeometry& geo,
++                              const DFlash2Config* draft = nullptr, int tp_world = 1);
++  static bool dense_uses_routes(const ErgoConfig& cfg, const ErgoLocalGeometry& geo);
  
    ErgoConfig cfg_;
-@@ -273,13 +276,16 @@ class ErgoModel : public SessionModel<ErgoModel> {
+   ErgoLayerStream loader_;
+@@ -273,13 +279,16 @@ class ErgoModel : public SessionModel<ErgoModel> {
    ErgoGemmWorkspace gw_;
    int n_split_ = ErgoAttentionLayer::default_decode_splits();
    size_t snapshot_bytes_ = kSnapshotStamp;
@@ -1019,11 +1492,114 @@ index 3b42e48..573b00d 100644
  
    // Activations [M rows].
    float* resid_ = nullptr;      // [M, H] fp32: the residual stream
+@@ -295,6 +304,7 @@ class ErgoModel : public SessionModel<ErgoModel> {
+   int32_t* h_owned_ = nullptr;  // pinned [M]
+   int owned_for_ = -1;
+   int owned_count_ = 0;
++  bool owned_contiguous_ = false;
+ 
+   // The MoE layers' expert-view tables: one per MoE layer on a resident
+   // stack (written once), one rewritten per layer on a streaming one.
 diff --git a/src/models/ergo/layers.cpp b/src/models/ergo/layers.cpp
-index 0175005..2edab94 100644
+index 0175005..60aff65 100644
 --- a/src/models/ergo/layers.cpp
 +++ b/src/models/ergo/layers.cpp
-@@ -371,7 +371,7 @@ void ErgoMoeLayer::enqueue_routes(const ErgoMoeResident& w, const MoeExpertView*
+@@ -211,18 +211,28 @@ void ErgoAttentionLayer::enqueue(const ErgoAttnResident& w, const uint16_t* x, i
+ 
+ // ---- ErgoDenseMlp ---------------------------------------------------------------
+ 
+-ErgoDenseMlp::ErgoDenseMlp(const ErgoConfig& cfg, int64_t local_inter, const ErgoGemmWorkspace& gemm, int max_tokens)
++ErgoDenseMlp::ErgoDenseMlp(const ErgoConfig& cfg, int64_t local_inter, const ErgoGemmWorkspace& gemm, int max_tokens,
++                           uint16_t* shared_scratch)
+     : hidden_(cfg.hidden_size), max_tokens_(max_tokens), inter_(local_inter), g_(gemm) {
+   if (!g_.ws) throw std::invalid_argument("ErgoDenseMlp: GEMM workspace required");
+   if (max_tokens_ <= 0 || inter_ <= 0) throw std::invalid_argument("ErgoDenseMlp: max_tokens and the inter slice");
+   const size_t M = static_cast<size_t>(max_tokens_), I = static_cast<size_t>(inter_);
+-  up_ = dev_alloc<uint16_t>(M * I);
+-  act_ = dev_alloc<uint16_t>(M * I);
++  if (shared_scratch != nullptr) {
++    up_ = shared_scratch;
++    act_ = shared_scratch + M * I;
++    owns_scratch_ = false;
++  } else {
++    up_ = dev_alloc<uint16_t>(M * I);
++    act_ = dev_alloc<uint16_t>(M * I);
++    owns_scratch_ = true;
++  }
+ }
+ 
+ ErgoDenseMlp::~ErgoDenseMlp() {
+-  cudaFree(up_);
+-  cudaFree(act_);
++  if (owns_scratch_) {
++    cudaFree(up_);
++    cudaFree(act_);
++  }
+ }
+ 
+ size_t ErgoDenseMlp::scratch_bytes(int64_t local_inter, int max_tokens) {
+@@ -245,7 +255,8 @@ void ErgoDenseMlp::enqueue(const ErgoDenseResident& w, const uint16_t* x, int to
+ 
+ // ---- ErgoMoeLayer ---------------------------------------------------------------
+ 
+-ErgoMoeLayer::ErgoMoeLayer(const ErgoConfig& cfg, const ErgoLocalGeometry& geo, int max_tokens)
++ErgoMoeLayer::ErgoMoeLayer(const ErgoConfig& cfg, const ErgoLocalGeometry& geo, int max_tokens,
++                           uint16_t* shared_gather)
+     : router_(cfg.router_config(static_cast<int>(geo.local_inter))), hidden_(cfg.hidden_size),
+       max_tokens_(max_tokens),
+       inter_max_(static_cast<int>(std::max(geo.local_inter, geo.local_shared_inter))), eps_(cfg.rms_norm_eps) {
+@@ -282,7 +293,13 @@ ErgoMoeLayer::ErgoMoeLayer(const ErgoConfig& cfg, const ErgoLocalGeometry& geo,
+     const size_t subs = E + M * K / static_cast<size_t>(kExl3MoeGroupRows) + 1;
+     d_sub_ = dev_alloc<MoeSegment>(subs);
+     DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&h_sub_), subs * sizeof(MoeSegment), cudaHostAllocDefault));
+-    d_gather_ = dev_alloc<uint16_t>(rows * static_cast<size_t>(hidden_));
++    if (shared_gather != nullptr) {
++      d_gather_ = shared_gather;
++      owns_gather_ = false;
++    } else {
++      d_gather_ = dev_alloc<uint16_t>(rows * static_cast<size_t>(hidden_));
++      owns_gather_ = true;
++    }
+     d_gact_ = dev_alloc<uint16_t>(rows * static_cast<size_t>(inter_max_));
+   }
+ }
+@@ -307,18 +324,20 @@ ErgoMoeLayer::~ErgoMoeLayer() {
+   cudaFreeHost(h_segs_);
+   cudaFree(d_sub_);
+   cudaFreeHost(h_sub_);
+-  cudaFree(d_gather_);
++  if (owns_gather_) cudaFree(d_gather_);
+   cudaFree(d_gact_);
+ }
+ 
+-size_t ErgoMoeLayer::scratch_bytes(const ErgoConfig& cfg, const ErgoLocalGeometry& geo, int max_tokens) {
++size_t ErgoMoeLayer::scratch_bytes(const ErgoConfig& cfg, const ErgoLocalGeometry& geo, int max_tokens,
++                                   bool aliased_gather) {
+   const size_t M = static_cast<size_t>(std::max(max_tokens, 0)), K = static_cast<size_t>(cfg.num_experts_per_tok);
+   const size_t E = static_cast<size_t>(cfg.num_experts);
+   const size_t S = static_cast<size_t>(group_slots(cfg.num_experts_per_tok));
+   const size_t I = static_cast<size_t>(std::max(geo.local_inter, geo.local_shared_inter));
++  const size_t gather_w = aliased_gather ? size_t{0} : static_cast<size_t>(cfg.hidden_size);
+   const size_t grouped = max_tokens > kGroupTokens
+                              ? M * (K + 1) * 4 + M * K * 4 + (E + 1) * sizeof(MoeSegment) +
+-                                   M * (K + 1) * (static_cast<size_t>(cfg.hidden_size) + I) * 2
++                                   M * (K + 1) * (gather_w + I) * 2
+                              : 0;
+   return M * K * 8 + M * (K + 1) * 4 + M * E * 8 + M * 4 + S * 4 + (S + static_cast<size_t>(moe_run_groups_max(static_cast<int>(S)))) * 4 +
+          S * static_cast<size_t>(cfg.hidden_size) * 2 + 2 * S * I * 2 + grouped;
+@@ -350,10 +369,10 @@ void ErgoMoeLayer::enqueue_routes(const ErgoMoeResident& w, const MoeExpertView*
+   launch_moe_router(x, w.router, w.router_bias, d_ids_, d_weights_, d_scores_, d_biased_, router_, tokens, stream,
+                     d_counters_);
+   grouped_ = tokens > kGroupTokens;
++  if (grouped_) return enqueue_routes_grouped(w, views, x, tokens, routes, stream, positions);
+   // The TP fold consumes the entire fixed-size route buffer before combine.
+   // Initialize skipped routes, including the shared slot, before that read.
+   if (positions && tokens > 1) zero_padding_rows_bf16(routes, positions, tokens, (K + 1) * H, stream);
+-  if (grouped_) return enqueue_routes_grouped(w, views, x, tokens, routes, stream, positions);
+   for (int t0 = 0; t0 < tokens; t0 += kGroupTokens) {
+     const int n = std::min(kGroupTokens, tokens - t0);
+     const int slots = n * (K + 1);
+@@ -371,7 +390,7 @@ void ErgoMoeLayer::enqueue_routes(const ErgoMoeResident& w, const MoeExpertView*
        order = d_order_;
      } else if (n > 1) {
        launch_moe_slot_order(ids, d_order_, slots, K, E, stream, /*shared_early=*/false, d_runs_,
@@ -1032,6 +1608,68 @@ index 0175005..2edab94 100644
        order = d_order_;
        runs = d_runs_;
      }
+@@ -438,7 +457,9 @@ void ErgoMoeLayer::enqueue_routes_grouped(const ErgoMoeResident& w, const MoeExp
+   launch_exl3_moe_rotate_segments(d_gact_, Is, shared, 1, tokens, views, 2, I_s, d_gact_, nullptr, Is, stream);
+   // The down products write the slot layout, a token's routes and its shared
+   // row together, as the decode form does: a fold can then give a rank whole
+-  // tokens.
++  // tokens. Zero any padded rows here (after up-proj finishes reading d_gather_,
++  // which may alias routes_) before down-proj populates active rows.
++  if (positions && tokens > 1) zero_padding_rows_bf16(routes, positions, tokens, (K + 1) * H, stream);
+   launch_exl3_moe_grouped_bf16(d_gact_, Is, d_sub_, n_sub, group, views, 2, w.down_bits, routes, Hs, H, I, stream,
+                                d_out_row_);
+   launch_exl3_moe_grouped_bf16(d_gact_, Is, shared, 1, tokens, views, 2, w.shared_bits, routes, Hs, H, I_s, stream,
+diff --git a/src/models/ergo/layers.hpp b/src/models/ergo/layers.hpp
+index fe168c0..77a9ece 100644
+--- a/src/models/ergo/layers.hpp
++++ b/src/models/ergo/layers.hpp
+@@ -120,7 +120,8 @@ class ErgoAttentionLayer {
+ 
+ class ErgoDenseMlp {
+  public:
+-  ErgoDenseMlp(const ErgoConfig& cfg, int64_t local_inter, const ErgoGemmWorkspace& gemm, int max_tokens);
++  ErgoDenseMlp(const ErgoConfig& cfg, int64_t local_inter, const ErgoGemmWorkspace& gemm, int max_tokens,
++               uint16_t* shared_scratch = nullptr);
+   ~ErgoDenseMlp();
+   ErgoDenseMlp(const ErgoDenseMlp&) = delete;
+   ErgoDenseMlp& operator=(const ErgoDenseMlp&) = delete;
+@@ -134,6 +135,7 @@ class ErgoDenseMlp {
+   ErgoGemmWorkspace g_;
+   uint16_t* up_ = nullptr;   // [M, I]
+   uint16_t* act_ = nullptr;  // [M, I]
++  bool owns_scratch_ = true;
+ };
+ 
+ class ErgoMoeLayer {
+@@ -141,7 +143,7 @@ class ErgoMoeLayer {
+   // The slot launches take up to kGroupTokens token rows each (the run
+   // tiles' bound); a longer batch runs group after group.
+   static constexpr int kGroupTokens = 64;
+-  ErgoMoeLayer(const ErgoConfig& cfg, const ErgoLocalGeometry& geo, int max_tokens);
++  ErgoMoeLayer(const ErgoConfig& cfg, const ErgoLocalGeometry& geo, int max_tokens, uint16_t* shared_gather = nullptr);
+   ~ErgoMoeLayer();
+   ErgoMoeLayer(const ErgoMoeLayer&) = delete;
+   ErgoMoeLayer& operator=(const ErgoMoeLayer&) = delete;
+@@ -172,7 +174,8 @@ class ErgoMoeLayer {
+   const float* weights() const { return d_weights_; }
+   int routes_per_token() const { return router_.top_k + 1; }
+ 
+-  static size_t scratch_bytes(const ErgoConfig& cfg, const ErgoLocalGeometry& geo, int max_tokens);
++  static size_t scratch_bytes(const ErgoConfig& cfg, const ErgoLocalGeometry& geo, int max_tokens,
++                              bool aliased_gather = false);
+ 
+  private:
+   MoeConfig router_;
+@@ -204,7 +207,8 @@ class ErgoMoeLayer {
+   // on the host from h_segs_: the routed launches' table.
+   MoeSegment* d_sub_ = nullptr;    // [experts + M * top_k / 64 + 1]
+   MoeSegment* h_sub_ = nullptr;    // pinned
+-  uint16_t* d_gather_ = nullptr;   // [M * (top_k + 1), hidden]: the gathered rows, rotated in place
++  uint16_t* d_gather_ = nullptr;   // [M * (top_k + 1), hidden]: the gathered rows, rotated in place (may alias routes_)
++  bool owns_gather_ = true;
+   uint16_t* d_gact_ = nullptr;     // [M * (top_k + 1), inter_max]: the activations, rotated in place
+ };
+ 
 diff --git a/src/net/bus_kernel.cu b/src/net/bus_kernel.cu
 index 92d743a..4f9d2d3 100644
 --- a/src/net/bus_kernel.cu
@@ -1079,7 +1717,7 @@ index dfb0874..00be0ae 100644
 +
  }  // namespace dgpp::net
 diff --git a/src/net/collective_bus.cpp b/src/net/collective_bus.cpp
-index 291c03a..feca249 100644
+index 291c03a..7123a16 100644
 --- a/src/net/collective_bus.cpp
 +++ b/src/net/collective_bus.cpp
 @@ -6,6 +6,7 @@
@@ -1090,7 +1728,7 @@ index 291c03a..feca249 100644
  #include <sched.h>
  #include <unistd.h>
  
-@@ -374,6 +375,210 @@ struct CollectiveBus::Impl {
+@@ -374,6 +375,213 @@ struct CollectiveBus::Impl {
    bool w1_stage_held = false;
    bool w1_recording = false;
    int w1_armed = 0;
@@ -1282,15 +1920,18 @@ index 291c03a..feca249 100644
 +        const auto* csrc = static_cast<const uint8_t*>(src) + off * 2;
 +        auto* cdst = static_cast<uint8_t*>(dst) + off * 2;
 +        if (cudaMemcpyAsync(bounce_dev, csrc, cbytes, cudaMemcpyDefault, s) != cudaSuccess) {
++          poisoned.store(true, std::memory_order_release);
 +          *err = "nccl bounce cudaMemcpyAsync(H2D) failed";
 +          return false;
 +        }
 +        const int rc = fn_allreduce(bounce_dev, bounce_dev, chunk, kBfloat16, kSum, comm, s);
 +        if (rc != kSuccess) {
++          poisoned.store(true, std::memory_order_release);
 +          *err = "ncclAllReduce (bounce) failed: " + fmt_err(rc);
 +          return false;
 +        }
 +        if (cudaMemcpyAsync(cdst, bounce_dev, cbytes, cudaMemcpyDefault, s) != cudaSuccess) {
++          poisoned.store(true, std::memory_order_release);
 +          *err = "nccl bounce cudaMemcpyAsync(D2H) failed";
 +          return false;
 +        }
@@ -1301,7 +1942,7 @@ index 291c03a..feca249 100644
    cudaStream_t collective_stream = nullptr;
    BusAllReduceCtl* ar_ctl = nullptr;
    BusBulkScratch* bulk_scratch = nullptr;  // the bulk grid's shared records
-@@ -3669,6 +3874,10 @@ CollectiveBus::CollectiveBus(BusOptions options)
+@@ -3669,6 +3877,10 @@ CollectiveBus::CollectiveBus(BusOptions options)
  }
  
  size_t CollectiveBus::bulk_segment_bytes() const {
@@ -1312,7 +1953,7 @@ index 291c03a..feca249 100644
    return impl_->bulk_segments_per_launch() * impl_->bulk_arena_row_bytes();
  }
  
-@@ -3708,6 +3917,147 @@ bool CollectiveBus::start(std::string* error) {
+@@ -3708,6 +3920,147 @@ bool CollectiveBus::start(std::string* error) {
      *error = "my_rank out of range";
      return false;
    }
@@ -1460,7 +2101,7 @@ index 291c03a..feca249 100644
    // Before anything can spin: materialize the bus kernels (bus_kernel.hpp,
    // bus_preload_kernels — the lazy-loading deadlock).
    if (const cudaError_t err = bus_preload_kernels(); err != cudaSuccess) {
-@@ -4051,6 +4401,10 @@ uint64_t CollectiveBus::send(int peer_rank, const void* data, size_t bytes,
+@@ -4051,6 +4404,10 @@ uint64_t CollectiveBus::send(int peer_rank, const void* data, size_t bytes,
      *error = "a world of one has no peers";
      return 0;
    }
@@ -1471,7 +2112,7 @@ index 291c03a..feca249 100644
    Impl& impl = *impl_;
    if (impl.stopping.load(std::memory_order_relaxed)) {
      *error = "bus is stopped";
-@@ -4106,6 +4460,11 @@ BusSendResult CollectiveBus::wait(uint64_t send_id, int timeout_ms) {
+@@ -4106,6 +4463,11 @@ BusSendResult CollectiveBus::wait(uint64_t send_id, int timeout_ms) {
      r.error = "a world of one has no peers";
      return r;
    }
@@ -1483,7 +2124,7 @@ index 291c03a..feca249 100644
    BusSendResult result;
    Impl& impl = *impl_;
    std::shared_ptr<BusRequest> req;
-@@ -4151,6 +4510,17 @@ void* CollectiveBus::stage_next(std::string* error) {
+@@ -4151,6 +4513,17 @@ void* CollectiveBus::stage_next(std::string* error) {
      w.w1_stage_held = true;
      return w.w1_stage;
    }
@@ -1501,7 +2142,7 @@ index 291c03a..feca249 100644
    Impl& impl = *impl_;
    if (impl.stopping.load(std::memory_order_relaxed)) {
      *error = "bus is stopped";
-@@ -4211,6 +4581,25 @@ uint64_t CollectiveBus::allreduce_staged(size_t bf16_elems,
+@@ -4211,6 +4584,25 @@ uint64_t CollectiveBus::allreduce_staged(size_t bf16_elems,
      w.w1_pending.insert(id);
      return id;
    }
@@ -1527,7 +2168,7 @@ index 291c03a..feca249 100644
    Impl& impl = *impl_;
    if (impl.stopping.load(std::memory_order_relaxed)) {
      *error = "bus is stopped";
-@@ -4301,6 +4690,25 @@ uint64_t CollectiveBus::allreduce(const void* device_src, void* device_dst,
+@@ -4301,6 +4693,25 @@ uint64_t CollectiveBus::allreduce(const void* device_src, void* device_dst,
      w.w1_pending.insert(id);
      return id;
    }
@@ -1553,8 +2194,51 @@ index 291c03a..feca249 100644
    Impl& impl = *impl_;
    if (impl.stopping.load(std::memory_order_relaxed)) {
      *error = "bus is stopped";
-@@ -4387,6 +4795,16 @@ uint64_t CollectiveBus::reduce_scatter_bulk(const void* device_src, void* device
+@@ -4385,8 +4796,59 @@ uint64_t CollectiveBus::reduce_scatter_bulk(const void* device_src, void* device
+   return submit_bulk(device_src, device_dst, bf16_elems, stripe_elems, true, error);
+ }
  
++bool CollectiveBus::supports_allgather() const {
++  return impl_->nccl.active && options_.world_size > 1 && impl_->nccl.fn_allgather != nullptr;
++}
++
++uint64_t CollectiveBus::allgather_bulk(const void* device_src, void* device_dst, size_t bf16_elems,
++                                       std::string* error) {
++  if (!impl_->nccl.active) {
++    *error = "allgather_bulk requires active NCCL transport";
++    return 0;
++  }
++  Impl& impl = *impl_;
++  std::lock_guard<std::mutex> lock(impl.nccl.mu);
++  if (impl.stopping.load(std::memory_order_relaxed)) { *error = "bus is stopped"; return 0; }
++  if (impl.nccl.poisoned.load(std::memory_order_acquire)) { *error = "nccl bus is poisoned"; return 0; }
++  if (impl.nccl.stream_ev_pending) { *error = "nccl stream collectives are in flight (allreduce_settle first)"; return 0; }
++  if (bf16_elems == 0) { *error = "allgather element count must be positive"; return 0; }
++  if (impl.nccl.stage_held) { *error = "a pre-stage handout is held"; return 0; }
++  if (impl.nccl.recording || impl.nccl.armed > 0) {
++    *error = "bulk collective is closed while a graph records or a window is armed";
++    return 0;
++  }
++  const size_t world = static_cast<size_t>(std::max(options_.world_size, 1));
++  if (world < 2 || bf16_elems % world != 0 || !impl.nccl.fn_allgather) {
++    *error = "allgather_bulk requires world > 1, ncclAllGather, and element count divisible by world";
++    return 0;
++  }
++  if (!Impl::NcclState::is_device_ptr(device_src) || !Impl::NcclState::is_device_ptr(device_dst)) {
++    *error = "allgather_bulk requires device pointers";
++    return 0;
++  }
++  const size_t send_elems = bf16_elems / world;
++  const uint16_t* rank_src = static_cast<const uint16_t*>(device_src) +
++                             static_cast<size_t>(options_.my_rank) * send_elems;
++  if (!impl.nccl.allgather_bf16(rank_src, device_dst, send_elems, impl.nccl.stream, error)) {
++    return 0;
++  }
++  const uint64_t id = impl.nccl.next_id++;
++  impl.nccl.pending.insert(id);
++  return id;
++}
++
  int CollectiveBus::bulk_stripe_owner(size_t stripe, size_t stripes) const {
    if (impl_->world1) return options_.my_rank;
 +  if (impl_->nccl.active) {
@@ -1570,7 +2254,7 @@ index 291c03a..feca249 100644
    const size_t seg_stripes = impl_->bulk_seg_stripes();
    const size_t seg_first = stripe / seg_stripes * seg_stripes;
    const size_t count = std::min(seg_stripes, stripes - seg_first);
-@@ -4417,6 +4835,39 @@ uint64_t CollectiveBus::submit_bulk(const void* device_src, void* device_dst, si
+@@ -4417,6 +4879,39 @@ uint64_t CollectiveBus::submit_bulk(const void* device_src, void* device_dst, si
      w.w1_pending.insert(id);
      return id;
    }
@@ -1610,7 +2294,7 @@ index 291c03a..feca249 100644
    Impl& impl = *impl_;
    if (impl.stopping.load(std::memory_order_relaxed)) {
      *error = "bus is stopped";
-@@ -4516,6 +4967,34 @@ uint64_t CollectiveBus::allreduce_stream(cudaStream_t stream, const void* device
+@@ -4516,6 +5011,34 @@ uint64_t CollectiveBus::allreduce_stream(cudaStream_t stream, const void* device
      }
      return w.w1_next_id++;
    }
@@ -1645,7 +2329,7 @@ index 291c03a..feca249 100644
    Impl& impl = *impl_;
    if (impl.stopping.load(std::memory_order_relaxed)) {
      *error = "bus is stopped";
-@@ -4664,6 +5143,49 @@ uint64_t CollectiveBus::allreduce_stream(cudaStream_t stream, const void* device
+@@ -4664,6 +5187,49 @@ uint64_t CollectiveBus::allreduce_stream(cudaStream_t stream, const void* device
  
  bool CollectiveBus::allreduce_settle(int timeout_ms, std::string* error) {
    if (impl_->world1) return true;
@@ -1695,7 +2379,7 @@ index 291c03a..feca249 100644
    Impl& impl = *impl_;
    const uint64_t need = impl.strm.issued.load(std::memory_order_acquire);
    if (need == 0) return true;
-@@ -4705,6 +5227,28 @@ BusAllReduceResult CollectiveBus::wait_allreduce(uint64_t id,
+@@ -4705,6 +5271,46 @@ BusAllReduceResult CollectiveBus::wait_allreduce(uint64_t id,
      r.ok = true;
      return r;
    }
@@ -1709,13 +2393,31 @@ index 291c03a..feca249 100644
 +        return r;
 +      }
 +    }
-+    const cudaError_t sync = dgpp::wait_cuda_stream_until(impl.nccl.stream, deadline);
-+    if (sync != cudaSuccess) {
-+      impl.nccl.poisoned.store(true, std::memory_order_release);
-+      r.error = sync == cudaErrorNotReady
-+                    ? "nccl collective stream completion timeout"
-+                    : std::string("nccl collective stream sync failed: ") + cudaGetErrorString(sync);
-+      return r;
++    const auto spin_until = Clock::now() + std::chrono::milliseconds(1);
++    while (true) {
++      const cudaError_t q = cudaStreamQuery(impl.nccl.stream);
++      if (q == cudaSuccess) break;
++      if (q != cudaErrorNotReady) {
++        impl.nccl.poisoned.store(true, std::memory_order_release);
++        r.error = std::string("nccl collective stream sync failed: ") + cudaGetErrorString(q);
++        return r;
++      }
++      if (impl.nccl.fn_comm_get_async_error && impl.nccl.comm != nullptr) {
++        int async_rc = Impl::NcclState::kSuccess;
++        if (impl.nccl.fn_comm_get_async_error(impl.nccl.comm, &async_rc) == Impl::NcclState::kSuccess &&
++            async_rc != Impl::NcclState::kSuccess) {
++          impl.nccl.poisoned.store(true, std::memory_order_release);
++          r.error = "nccl async error during collective wait: " + impl.nccl.fmt_err(async_rc);
++          return r;
++        }
++      }
++      const auto now = Clock::now();
++      if (now >= deadline) {
++        impl.nccl.poisoned.store(true, std::memory_order_release);
++        r.error = "nccl collective stream completion timeout";
++        return r;
++      }
++      if (now >= spin_until) std::this_thread::sleep_for(std::chrono::microseconds(20));
 +    }
 +    impl.completion_epoch.fetch_add(1, std::memory_order_release);
 +    r.ok = true;
@@ -1724,7 +2426,7 @@ index 291c03a..feca249 100644
    BusAllReduceResult result;
    Impl& impl = *impl_;
    std::shared_ptr<BusRequest> req;
-@@ -4768,6 +5312,18 @@ bool CollectiveBus::graph_replay_arm(std::string* error, int variant) {
+@@ -4768,6 +5374,18 @@ bool CollectiveBus::graph_replay_arm(std::string* error, int variant) {
      ++w.w1_armed;
      return true;
    }
@@ -1743,7 +2445,7 @@ index 291c03a..feca249 100644
    Impl& impl = *impl_;
    if (impl.stopping.load(std::memory_order_relaxed)) {
      *error = "bus is stopped";
-@@ -4931,6 +5487,28 @@ bool CollectiveBus::graph_replay_finish(int timeout_ms, std::string* error) {
+@@ -4931,6 +5549,28 @@ bool CollectiveBus::graph_replay_finish(int timeout_ms, std::string* error) {
      --w.w1_armed;
      return true;
    }
@@ -1772,7 +2474,7 @@ index 291c03a..feca249 100644
    Impl& impl = *impl_;
    if (impl.stopping.load(std::memory_order_relaxed)) {
      *error = "bus is stopped";
-@@ -5011,6 +5589,19 @@ bool CollectiveBus::graph_record_begin(std::string* error, int variant) {
+@@ -5011,6 +5651,19 @@ bool CollectiveBus::graph_record_begin(std::string* error, int variant) {
      w.w1_recording = true;
      return true;
    }
@@ -1792,7 +2494,7 @@ index 291c03a..feca249 100644
    Impl& impl = *impl_;
    if (impl.stopping.load(std::memory_order_relaxed)) {
      *error = "bus is stopped";
-@@ -5087,6 +5678,33 @@ bool CollectiveBus::graph_record_begin(std::string* error, int variant) {
+@@ -5087,6 +5740,33 @@ bool CollectiveBus::graph_record_begin(std::string* error, int variant) {
    return true;
  }
  
@@ -1826,7 +2528,7 @@ index 291c03a..feca249 100644
  bool CollectiveBus::allreduce_record(cudaStream_t capture_stream,
                                       const void* device_src, void* device_dst,
                                       size_t bf16_elems, std::string* error,
-@@ -5111,6 +5729,39 @@ bool CollectiveBus::allreduce_record(cudaStream_t capture_stream,
+@@ -5111,6 +5791,39 @@ bool CollectiveBus::allreduce_record(cudaStream_t capture_stream,
      }
      return true;
    }
@@ -1866,7 +2568,7 @@ index 291c03a..feca249 100644
    Impl& impl = *impl_;
    if (bf16_elems == 0 || bf16_elems % 2 != 0 ||
        bf16_elems * 2 > options_.lat_slot_bytes) {
-@@ -5195,6 +5846,13 @@ bool CollectiveBus::graph_record_end(std::string* error) {
+@@ -5195,6 +5908,13 @@ bool CollectiveBus::graph_record_end(std::string* error) {
      w.w1_recording = false;
      return true;
    }
@@ -1880,7 +2582,7 @@ index 291c03a..feca249 100644
    Impl& impl = *impl_;
    std::lock_guard<std::mutex> lock(impl.coll_mu);
    if (!impl.graph.recording) {
-@@ -5234,6 +5892,11 @@ void CollectiveBus::dump_graph_cells(const char* why) {
+@@ -5234,6 +5954,11 @@ void CollectiveBus::dump_graph_cells(const char* why) {
      DGPP_LOG_INFO("bus graph cells ({}): a world of one has none", why);
      return;
    }
@@ -1892,7 +2594,7 @@ index 291c03a..feca249 100644
    Impl& impl = *impl_;
    // The adopted window's variant (the one being walked), else the latest
    // armed one.
-@@ -5283,6 +5946,16 @@ void CollectiveBus::quiesce() {
+@@ -5283,6 +6008,16 @@ void CollectiveBus::quiesce() {
      impl.stopping.store(true, std::memory_order_relaxed);
      return;
    }
@@ -1909,7 +2611,7 @@ index 291c03a..feca249 100644
  
    impl.stopping.store(true, std::memory_order_relaxed);
    impl.kick_engine();
-@@ -5332,6 +6005,56 @@ void CollectiveBus::stop() {
+@@ -5332,6 +6067,56 @@ void CollectiveBus::stop() {
      }
      return;
    }
@@ -1967,7 +2669,7 @@ index 291c03a..feca249 100644
    // Inline quiesce (we already hold stop_mu).
    if (!impl.quiesced) {
 diff --git a/src/net/collective_bus.hpp b/src/net/collective_bus.hpp
-index 6188e39..715f68a 100644
+index 6188e39..cf28726 100644
 --- a/src/net/collective_bus.hpp
 +++ b/src/net/collective_bus.hpp
 @@ -36,7 +36,7 @@ enum class BusMessageClass { kLatency, kBulk };
@@ -1979,7 +2681,26 @@ index 6188e39..715f68a 100644
  
  // The shortest stripe a caller may choose for a bulk collective. A received
  // payload of 32 bytes or less reaches its buffer through the completion
-@@ -369,12 +369,9 @@ class CollectiveBus {
+@@ -273,11 +273,18 @@ class CollectiveBus {
+   // single-outstanding contract; wait via wait_allreduce().
+   uint64_t reduce_scatter_bulk(const void* device_src, void* device_dst, size_t bf16_elems,
+                                size_t stripe_elems, std::string* error);
++  // In-place bulk all-gather of contiguous equal per-rank slices (NCCL only):
++  // rank r supplies device_src + r * (bf16_elems / world) and every rank receives
++  // all bf16_elems in device_dst.
++  bool supports_allgather() const;
++  uint64_t allgather_bulk(const void* device_src, void* device_dst, size_t bf16_elems,
++                          std::string* error);
+   // The rank that owns stripe `stripe` of a bulk collective of `stripes`
+   // stripes: the contiguous split of each segment's stripes, the same on
+   // every rank and for every stripe size.
+   int bulk_stripe_owner(size_t stripe, size_t stripes) const;
+   int my_rank() const { return options_.my_rank; }
++  int world_size() const { return options_.world_size; }
+ 
+   // Blocks for the collective; on success the destination is stream-ordered
+   // for the caller (waits for the stream after the engine's completion).
+@@ -369,12 +376,9 @@ class CollectiveBus {
                          std::string* error, bool release_dependents = false, BusTokenPartition partition = {});
    // A model enabling this automatically reserves one extra node for each
    // partitioned layer. Explicitly recorded nodes use the caller's budget.
@@ -2046,7 +2767,7 @@ index 75cce78..39b3415 100644
          (s.mtp_head != "checkpoint" && s.mtp_head != "fp8") ||
          (s.prefill_attention != "bf16" && s.prefill_attention != "fp8") ||
 diff --git a/src/serve/generation_service.cpp b/src/serve/generation_service.cpp
-index 203d1a3..57e7509 100644
+index 203d1a3..0759cc2 100644
 --- a/src/serve/generation_service.cpp
 +++ b/src/serve/generation_service.cpp
 @@ -1186,7 +1186,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
@@ -2076,6 +2797,15 @@ index 203d1a3..57e7509 100644
                        where + ".function.name");
        const Value* params = def.find("parameters");
        if (std::find(tool_names.begin(), tool_names.end(), name->as_string()) != tool_names.end())
+@@ -1523,7 +1523,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
+                         "response_format.json_schema");
+         const Value* name = js->find("name");
+         if (!api_name_ok(name))
+-          return refuse("response_format.json_schema.name must contain 1-64 "
++          return refuse("response_format.json_schema.name must contain 1-128 "
+                         "letters, digits, underscores or dashes",
+                         "response_format.json_schema.name");
+         const Value* strict_v = js->find("strict");
 diff --git a/src/serve/responses.cpp b/src/serve/responses.cpp
 index 3b3aac1..f829576 100644
 --- a/src/serve/responses.cpp
