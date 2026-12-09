@@ -31,7 +31,7 @@ copy_files() {
   on "$HUB" "mkdir -p $DEST/miraged/ui/vendor $DATA/logs"
   tar -C "$HERE" -cf - \
     __init__.py __main__.py config.py store.py probe.py telemetry.py leases.py \
-    models.py exl3.py tenants.py pricing.py anthropic_compat.py gateway.py runtime.py jobs.py gates.py \
+    models.py exl3.py exl3_repack.py tenants.py pricing.py anthropic_compat.py gateway.py runtime.py jobs.py gates.py \
     evolution.py evo_pipeline.py expert_memory.py ergo_dspark_trainer.py router_telemetry.py trajectory_rsi.py daemon.py http_api.py cli.py autorestore.py \
     ui/index.html ui/app.css ui/app.js \
     ui/vendor/uPlot.iife.min.js ui/vendor/uPlot.min.css ui/vendor/uPlot.LICENSE \

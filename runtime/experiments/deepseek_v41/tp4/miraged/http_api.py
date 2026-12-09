@@ -16,6 +16,7 @@ from typing import Any
 from .daemon import MirageDaemon
 from .evolution import EvolutionError
 from .exl3 import Exl3Error, estimate_giant_model_fit, inspect_exl3_dir
+from .exl3_repack import Exl3RepackError
 from .expert_memory import ExpertMemoryError
 from .gates import GateError
 from .jobs import JobError
@@ -180,7 +181,7 @@ def make_handler(daemon: MirageDaemon):
                 self._send_json(403, {"error": str(exc)})
             except (KeyError, FileNotFoundError) as exc:
                 self._send_json(404, {"error": str(exc)})
-            except (ValueError, TypeError, OverflowError) as exc:
+            except (ValueError, TypeError, OverflowError, Exl3RepackError) as exc:
                 self._send_json(400, {"error": str(exc)})
             except RuntimeError as exc:
                 self._send_json(409, {"error": str(exc)})
@@ -907,6 +908,10 @@ def make_handler(daemon: MirageDaemon):
                     )
                 }
 
+            if method == "GET" and path == "/api/router-stats/plan":
+                fam = (query.get("model_family") or ["ergo"])[0]
+                return 200, {"plan": daemon.export_s32_bitwidth_plan(model_family=fam)}
+
             if method == "POST" and path == "/api/router-stats/poll":
                 return 200, {"poll": daemon.router_telemetry.poll_runtime()}
 
@@ -957,6 +962,16 @@ def make_handler(daemon: MirageDaemon):
                     actor=str(body.get("actor") or "operator"),
                 )
                 return 200, {"rsi": res}
+
+            if method == "POST" and path == "/api/evolution/rsi/prune-stale":
+                tid = str(body.get("tenant_id") or "shared")
+                days = float(body.get("min_age_days", 30.0))
+                res = daemon.prune_stale_memories(
+                    tenant_id=tid,
+                    min_age_days=days,
+                    actor=str(body.get("actor") or "operator"),
+                )
+                return 200, {"pruned": res}
 
             # --- Audit ---
             if method == "GET" and path == "/api/audit":

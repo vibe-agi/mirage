@@ -254,6 +254,28 @@
             : `当前模型未开启 NVMe KV 持久化${kv.stale_disk_gib_cluster > 0 ? `（4 台主机残留 ${fmtDisk(kv.stale_disk_gib_cluster)} 历史废弃缓存，可安全清理）` : ""}。`}
         </div>
       </div>` : "";
+    const ovEvo = ov.evolution || {};
+    const ovRs = ovEvo.router_stats || {};
+    const ovRt = ovEvo.runtime_adapters || {};
+    const ovMemSaved = (ovRs.memory_ledger || {}).est_saved_gib_per_rank;
+    const totalFreeRamGib = (ov.hosts || []).reduce((acc, host) => acc + Number((host.mem || {}).available_gib || 0), 0);
+    const no1WarRoomHtml = `
+      <div class="card" style="border-color:rgba(56,189,248,.34)">
+        <div class="card-head">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <h2>Mirage Top No.1 四维自进化作战大盘（零降智 · 无损提速 · 省内存）</h2>
+            <span class="pill ok">主权重 100% 冻结</span>
+            ${ovRt.supported ? `<span class="pill accent">M3 零显存热切 ${fmtNum(ovRt.swap_avg_us || 0, 1)} μs</span>` : ""}
+          </div>
+          <button class="btn" type="button" id="btn-open-evo-warroom">进入自进化中心 →</button>
+        </div>
+        <div class="kpi-row">
+          <div class="kpi"><div class="label">智能层（Playbook + RSI）</div><div class="val">${esc(ovEvo.memories_total || 0)} 条规则</div><div class="sub">Session Pinning · 0% KV 失效</div></div>
+          <div class="kpi"><div class="label">速度层（Spec τ / 缓存命中）</div><div class="val">${h.spec_tau != null ? `τ ${fmtNum(h.spec_tau, 2)}` : `${fmtNum(u24.cache_hit_pct || 0, 1)}% KV`}</div><div class="sub">${ovRt.supported ? `M3 切换 ${esc(ovRt.swap_count || 0)} 次 · 0 重捕获` : `24h 均速 ${fmtNum(u24.avg_decode_tok_s || 0, 1)} tok/s`}</div></div>
+          <div class="kpi"><div class="label">内存层（4 卡可用 / NVMe KV）</div><div class="val">${fmtNum(totalFreeRamGib, 1)} GiB</div><div class="sub">持久化 KV ${esc(kv.entries || 0)} 条 · 继承 ${esc(kv.adopted || 0)} 条</div></div>
+          <div class="kpi"><div class="label">S3.1 热专家收敛 / 预计减负</div><div class="val" style="color:var(--ok)">${ovMemSaved != null ? `-${fmtNum(ovMemSaved, 1)} GiB/卡` : `${fmtNum(ovRs.token_progress_pct || 0, 1)}%`}</div><div class="sub">${ovRs.ready_for_repack ? "已收敛可生成 S3.2 混合精度包" : `已采 ${fmtTokens(ovRs.observed_tokens || 0)} tok · 进度 ${fmtNum(ovRs.token_progress_pct || 0, 1)}%`}</div></div>
+        </div>
+      </div>`;
     destroyCharts("#chart-");
     $("#view-overview").innerHTML = `
       <div class="card">
@@ -276,6 +298,8 @@
         </div>
         <div class="chip-row">${quickBtns}</div>
       </div>
+
+      ${no1WarRoomHtml}
 
       ${kvCardHtml}
 
@@ -1228,6 +1252,7 @@
             ${rStatusPill}
           </div>
           <div class="chip-row" style="margin:0">
+            <button class="btn" type="button" id="btn-router-plan" ${!(rstats.windows > 0) ? "disabled" : ""}>预览 S3.2 位宽方案</button>
             <button class="btn" type="button" id="btn-router-poll">立即采集一次</button>
           </div>
         </div>
@@ -1249,6 +1274,7 @@
             <span class="pill ok">0% 权重漂移 · 0% KV 失效</span>
           </div>
           <div class="chip-row" style="margin:0">
+            <button class="btn" type="button" id="btn-rsi-prune" ${(lastRsi && (lastRsi.stale_memory_ids || []).length > 0) ? "" : "disabled"}>清理过期规则 (${esc(lastRsi ? (lastRsi.stale_memory_ids || []).length : 0)})</button>
             <button class="btn primary" type="button" id="btn-run-rsi" ${selectedTenantObj && (selectedTenantObj.learning_mode === "off" || selectedTenantObj.status !== "active") ? "disabled" : ""}>立即复盘轨迹 (${esc(activeTenant)})</button>
           </div>
         </div>
@@ -1546,6 +1572,8 @@
     });
     const mapBtn = $("#btn-open-alias-map");
     if (mapBtn) mapBtn.onclick = () => switchView("models");
+    const evoWarBtn = $("#btn-open-evo-warroom");
+    if (evoWarBtn) evoWarBtn.onclick = () => switchView("evolution");
     const kvRestartBtn = $("#btn-kv-maint-restart");
     if (kvRestartBtn) {
       kvRestartBtn.onclick = async () => {
@@ -1955,6 +1983,40 @@
         }
       };
     });
+    const planRouterBtn = $("#btn-router-plan");
+    if (planRouterBtn) {
+      planRouterBtn.onclick = async () => {
+        planRouterBtn.disabled = true;
+        try {
+          const res = await apiGet(`/api/router-stats/plan?model_family=${encodeURIComponent(activeFamily)}`);
+          const pl = res.plan || {};
+          const hist = (pl.expert_bits && pl.expert_bits.bitwidth_histogram) || {};
+          const ml = pl.memory_ledger || {};
+          toast(`S3.2 方案就绪：分布 4b:${hist["4"] || 0} / 3b:${hist["3"] || 0} / 2b:${hist["2"] || 0}，预计省 ${fmtNum(ml.est_saved_gib_per_rank || 0, 1)} GiB/卡（${pl.ready_for_repack ? "已收敛" : "冷启动采集中"}）`);
+        } catch (e) {
+          toast(e.message);
+        } finally {
+          planRouterBtn.disabled = false;
+        }
+      };
+    }
+    const pruneRsiBtn = $("#btn-rsi-prune");
+    if (pruneRsiBtn) {
+      pruneRsiBtn.onclick = async () => {
+        if (!confirm(`确认停用租户 ${activeTenant} 超过 30 天零命中的过期规则？（可随时重新启用）`)) return;
+        pruneRsiBtn.disabled = true;
+        try {
+          const res = await apiWrite("POST", "/api/evolution/rsi/prune-stale", { tenant_id: activeTenant, min_age_days: 30, actor: "studio" });
+          const pr = res.pruned || {};
+          toast(`已停用 ${pr.disabled_count || 0} 条过期零命中规则`);
+          await refreshAll({ forceRender: true });
+        } catch (e) {
+          toast(e.message);
+        } finally {
+          pruneRsiBtn.disabled = false;
+        }
+      };
+    }
     const pollRouterBtn = $("#btn-router-poll");
     if (pollRouterBtn) {
       pollRouterBtn.onclick = async () => {

@@ -24,6 +24,7 @@ from .evo_pipeline import (
 )
 from .evolution import EvolutionEngine
 from .exl3 import inspect_exl3_dir, pack_exl3_tp4_manifest
+from .exl3_repack import Exl3RepackError, build_expert_bits_sidecar
 from .expert_memory import ExpertMemoryStore, redact_secrets
 from .gates import GateEngine
 from .jobs import EventBus, JobContext, JobEngine
@@ -159,6 +160,7 @@ class MirageDaemon:
         self._dspark_status_cache: dict[str, Any] | None = None
         self._dspark_status_ts: float = 0.0
         self._dspark_status_gen: int = 0
+        self._last_auto_rsi_ts: dict[str, float] = {}
         self._replay_in_flight: int = 0
         self._threads: list[threading.Thread] = []
         self._register_handlers()
@@ -284,7 +286,7 @@ class MirageDaemon:
         intake_conns = max(gw_in_flight, max(0, raw_intake - own_replay))
         in_flight = max(gw_in_flight, max(0, raw_in_flight - own_replay))
         idle_m = self.health.idle_minutes(now) if idle_minutes_override is None else float(idle_minutes_override)
-        return self.evo_scheduler.tick(
+        res = self.evo_scheduler.tick(
             active_recipe=self.detect_active_recipe(),
             idle_minutes=idle_m,
             in_flight=in_flight,
@@ -293,6 +295,39 @@ class MirageDaemon:
             live_spec_tau=self.health.latest.get("spec_tau"),
             live_decode_tok_s=self.health.latest.get("last_decode_tok_s"),
         )
+        # S4.2 Automatic Idle Trajectory RSI: lightweight CPU-only (<5 ms), 0 GPU, 0% KV invalidation,
+        # throttled to at most once every 6 hours per active tenant when cluster is idle >= 10m.
+        if in_flight == 0 and idle_m >= 10.0:
+            auto_rsi = self._maybe_run_idle_trajectory_rsi(now)
+            if auto_rsi is not None:
+                res["auto_rsi"] = auto_rsi
+        return res
+
+    def _maybe_run_idle_trajectory_rsi(self, now: float, *, interval_s: float = 21600.0) -> dict[str, Any] | None:
+        """Run at most one throttled idle Trajectory RSI pass across active tenants per tick."""
+        candidate_tids: list[str] = ["shared"]
+        for t in self.tenants.list_tenants():
+            if t.get("status") == "active" and t.get("learning_mode") == "isolated":
+                candidate_tids.append(str(t["tenant_id"]))
+        for tid in candidate_tids:
+            with self._lock:
+                last_ts = self._last_auto_rsi_ts.get(tid, 0.0)
+            if (now - last_ts) < interval_s:
+                continue
+            with self._lock:
+                self._last_auto_rsi_ts[tid] = now
+            try:
+                summary = self.run_trajectory_rsi(tenant_id=tid, dry_run=False, max_traces=1200, actor="auto_rsi")
+                if summary.get("trajectories_total", 0) > 0:
+                    return {
+                        "tenant_id": tid,
+                        "rsi_run_id": summary.get("rsi_run_id"),
+                        "trajectories": summary.get("trajectories_total"),
+                        "proposals_created": summary.get("proposals_created"),
+                    }
+            except Exception:
+                continue
+        return None
 
     def _upstream_api_key(self) -> str:
         if self._gateway is not None and hasattr(self._gateway, "upstream_key"):
@@ -369,6 +404,60 @@ class MirageDaemon:
         for fam in families:
             all_traces.extend(self.traces.read_split(tid, fam, "train_pool", limit=per_bucket))
         return self.trajectory_rsi.run_cycle(tenant_id=tid, traces=all_traces[:capped], dry_run=dry_run, actor=actor)
+
+    def prune_stale_memories(
+        self,
+        *,
+        tenant_id: str = "shared",
+        min_age_days: float = 30.0,
+        actor: str = "operator",
+    ) -> dict[str, Any]:
+        """Disable stale zero-hit active Playbook rules older than `min_age_days` (reversible, audited)."""
+        eff_tid = self.resolve_effective_rsi_tenant(tenant_id)
+        cutoff = self._clock() - max(1.0, float(min_age_days)) * 86400.0
+        disabled_ids: list[str] = []
+        for m in self.expert_memory.list_memories(tenant_id=eff_tid, status="active", limit=500):
+            if int(m.get("hits") or 0) == 0 and float(m.get("created_ts") or 0.0) < cutoff:
+                self.expert_memory.update_memory(m["memory_id"], status="disabled", actor=actor)
+                disabled_ids.append(m["memory_id"])
+        return {
+            "tenant_id": eff_tid,
+            "min_age_days": float(min_age_days),
+            "disabled_count": len(disabled_ids),
+            "disabled_ids": disabled_ids,
+        }
+
+    def export_s32_bitwidth_plan(self, *, model_family: str = "ergo") -> dict[str, Any]:
+        """Export the canonical S3.2 `expert_bits.json` plan from accumulated router telemetry."""
+        rep = self.router_telemetry.build_readiness_report(
+            model_family=model_family,
+            include_bitwidth_plan=True,
+        )
+        bits = rep.get("per_expert_bits")
+        if not bits:
+            raise Exl3RepackError(f"no router telemetry accumulated yet for model_family '{model_family}'")
+        num_moe = int(rep["num_moe_layers"])
+        num_exp = int(rep["num_experts"])
+        num_dense = 1 if model_family == "ergo" else 0
+        num_hidden = num_moe + num_dense
+        up_map = {num_dense + i: row for i, row in enumerate(bits)}
+        sidecar = build_expert_bits_sidecar(
+            up_bits_by_layer=up_map,
+            num_hidden_layers=num_hidden,
+            num_dense_blocks=num_dense,
+            num_experts=num_exp,
+            model_family=model_family,
+        )
+        return {
+            "model_family": model_family,
+            "ready_for_repack": bool(rep.get("ready_for_repack")),
+            "status": rep.get("status"),
+            "observed_tokens": rep.get("observed_tokens"),
+            "top20_jaccard": rep.get("top20_jaccard"),
+            "tiers": rep.get("tiers"),
+            "memory_ledger": rep.get("memory_ledger"),
+            "expert_bits": sidecar,
+        }
 
     def _dspark_runtime_enabled(self) -> bool:
         return bool(self.collect or self._dspark_runtime_custom)
@@ -1906,6 +1995,8 @@ class MirageDaemon:
                 "active_watchdogs": [w for w in self.evolution.list_watchdogs(limit=10) if w["state"] == "soaking"],
                 "recent_runs": self.evolution.list_runs(limit=10),
                 "memories_total": self.expert_memory.count_memories(),
+                "router_stats": self.router_telemetry.build_readiness_report(model_family="ergo"),
+                "runtime_adapters": self.dspark_runtime_status(refresh=False) if (active_rcp and active_rcp.get("model_family") == "ergo") else {"supported": False},
             },
             "alerts": alerts,
         }
