@@ -1156,18 +1156,21 @@
       </tr>`).join("");
 
     const rtAdapters = evo.runtime_adapters || {};
-    const rtLoadedMap = (rtAdapters.loaded && typeof rtAdapters.loaded === "object") ? rtAdapters.loaded : {};
-    const rtLoadedEntries = Object.entries(rtLoadedMap);
+    const rtRawLoaded = rtAdapters.loaded;
+    const rtLoadedEntries = Array.isArray(rtRawLoaded)
+      ? rtRawLoaded.filter((x) => x && x.tenant_id).map((x) => [String(x.tenant_id), x])
+      : ((rtRawLoaded && typeof rtRawLoaded === "object") ? Object.entries(rtRawLoaded) : []);
     const rtAdapterRows = rtLoadedEntries.map(([tid, info]) => {
       const inf = info || {};
       const isGpuActive = rtAdapters.active_gpu_tenant === tid;
       const isEvalTenant = tid === "__evo_eval__";
+      const hasConf = Boolean(inf.has_confidence || (Number(inf.flags || 0) & 1));
       return `
       <tr>
         <td class="mono"><strong>${esc(tid)}</strong> ${isGpuActive ? '<span class="pill ok">GPU 生效中</span>' : ""} ${isEvalTenant ? '<span class="pill warn">M4 评测中</span>' : ""}</td>
         <td class="mono">${esc(inf.adapter_id || "—")}</td>
         <td class="mono">${fmtNum((inf.bytes || 0) / 1048576, 2)} MiB</td>
-        <td>w1:${esc(inf.w1_rows || 0)} · w2:${esc(inf.w2_rows || 0)}${inf.has_confidence ? " · conf" : ""}</td>
+        <td>w1:${esc(inf.w1_rows || 0)} · w2:${esc(inf.w2_rows || 0)}${hasConf ? " · conf" : ""}</td>
         <td class="mono muted">${esc(String(inf.sha256 || "").slice(0, 12))}…</td>
         <td>${isEvalTenant ? '<span class="muted">自动卸载</span>' : `<button class="btn danger" data-rt-unload="${esc(tid)}">一键回滚基座</button>`}</td>
       </tr>`;

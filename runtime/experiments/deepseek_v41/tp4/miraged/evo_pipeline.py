@@ -670,7 +670,23 @@ class DsparkRuntimeClient:
         try:
             code, doc = self._req("GET", "/v1/internal/dspark/adapter", timeout_s=1.5)
             if code == 200:
-                return {"reachable": True, **doc}
+                out = {"reachable": True, **doc}
+                raw_loaded = out.get("loaded")
+                norm_loaded: dict[str, dict[str, Any]] = {}
+                if isinstance(raw_loaded, dict):
+                    for tid, info in raw_loaded.items():
+                        d = dict(info) if isinstance(info, dict) else {}
+                        d.setdefault("has_confidence", bool(int(d.get("flags") or 0) & 1))
+                        norm_loaded[str(tid)] = d
+                elif isinstance(raw_loaded, list):
+                    for item in raw_loaded:
+                        if isinstance(item, dict) and item.get("tenant_id"):
+                            d = dict(item)
+                            tid = str(d.pop("tenant_id"))
+                            d.setdefault("has_confidence", bool(int(d.get("flags") or 0) & 1))
+                            norm_loaded[tid] = d
+                out["loaded"] = norm_loaded
+                return out
             return {"reachable": False, "supported": False, "http_status": code, "error": doc.get("error")}
         except Exception as exc:
             return {"reachable": False, "supported": False, "error": str(exc)[:180]}
@@ -740,6 +756,7 @@ class DsparkRuntimeClient:
                     "max_tokens": int(max_tokens),
                     "temperature": 0.0,
                     "seed": 42,
+                    "prefix_cache": False,
                     "chat_template_kwargs": {"enable_thinking": False},
                     "messages": [{"role": "user", "content": prompt}],
                 },
@@ -854,8 +871,13 @@ class ErgoDSparkAdapter(DrafterAdapter):
                 tok_fn = _safe_tok
 
         base_sf = cfg.get("base_safetensors")
-        if base_sf is None and os.path.isfile(self.DEFAULT_BASE_SAFETENSORS):
-            base_sf = self.DEFAULT_BASE_SAFETENSORS
+        if base_sf is None:
+            if os.path.isfile(self.DEFAULT_BASE_SAFETENSORS):
+                base_sf = self.DEFAULT_BASE_SAFETENSORS
+            elif os.path.isdir(os.path.dirname(self.DEFAULT_BASE_SAFETENSORS)):
+                sf_dir = os.path.dirname(self.DEFAULT_BASE_SAFETENSORS)
+                if os.path.isfile(os.path.join(sf_dir, "model.safetensors.index.json")):
+                    base_sf = sf_dir
         tok_path = cfg.get("tokenizer_path")
         if tok_path is None and os.path.isfile(self.DEFAULT_TOKENIZER_PATH):
             tok_path = self.DEFAULT_TOKENIZER_PATH

@@ -30,6 +30,7 @@ import hashlib
 import json
 import math
 import os
+import shutil
 import signal
 import struct
 import subprocess
@@ -110,6 +111,15 @@ def bf16_bytes_to_f32_array(raw: bytes | memoryview) -> array.array:
     return array.array("f", bf16_bytes_to_floats(raw))
 
 
+def _check_bf16_finite(raw: bytes | memoryview, label: str) -> None:
+    if len(raw) % 2 != 0:
+        raise M3DAError(f"{label} byte length {len(raw)} is not even")
+    n = len(raw) // 2
+    for u in struct.unpack(f"<{n}H", raw):
+        if (u & 0x7F80) == 0x7F80:
+            raise M3DAError(f"non-finite BF16 weight ({u:#06x}) in {label}")
+
+
 def encode_m3da(
     *,
     vocab_hash: int,
@@ -134,6 +144,8 @@ def encode_m3da(
             raise M3DAError(f"conf_weight_bf16 length must be {exp_cw}")
         if conf_bias_bf16 is None or len(conf_bias_bf16) != 2:
             raise M3DAError("conf_bias_bf16 length must be 2")
+        _check_bf16_finite(conf_weight_bf16, "conf_weight_bf16")
+        _check_bf16_finite(conf_bias_bf16, "conf_bias_bf16")
         flags |= FLAG_CONFIDENCE
         payload.extend(conf_weight_bf16)
         payload.extend(conf_bias_bf16)
@@ -142,6 +154,7 @@ def encode_m3da(
         exp_nw = hidden_size * 2
         if len(norm_weight_bf16) != exp_nw:
             raise M3DAError(f"norm_weight_bf16 length must be {exp_nw}")
+        _check_bf16_finite(norm_weight_bf16, "norm_weight_bf16")
         flags |= FLAG_NORM
         payload.extend(norm_weight_bf16)
 
@@ -159,6 +172,7 @@ def encode_m3da(
                 raise M3DAError(f"duplicate w1 token_id {tok}")
             if len(rb) != row_bytes:
                 raise M3DAError(f"w1 row byte length {len(rb)} != {row_bytes}")
+            _check_bf16_finite(rb, f"w1_rows[{tok}]")
             prev_tok = tok
             payload.extend(struct.pack("<I", tok))
             payload.extend(rb)
@@ -178,6 +192,7 @@ def encode_m3da(
                 raise M3DAError(f"duplicate w2 token_id {tok}")
             if len(rb) != row_bytes:
                 raise M3DAError(f"w2 row byte length {len(rb)} != {row_bytes}")
+            _check_bf16_finite(rb, f"w2_rows[{tok}]")
             prev_tok = tok
             payload.extend(struct.pack("<I", tok))
             payload.extend(rb)
@@ -257,6 +272,8 @@ def decode_m3da(raw: bytes) -> dict[str, Any]:
         pos += cw_len
         conf_b = bytes(payload[pos : pos + 2])
         pos += 2
+        _check_bf16_finite(conf_w, "conf_weight_bf16")
+        _check_bf16_finite(conf_b, "conf_bias_bf16")
 
     if flags & FLAG_NORM:
         nw_len = hidden_size * 2
@@ -264,6 +281,7 @@ def decode_m3da(raw: bytes) -> dict[str, Any]:
             raise M3DAError("truncated norm section")
         norm_w = bytes(payload[pos : pos + nw_len])
         pos += nw_len
+        _check_bf16_finite(norm_w, "norm_weight_bf16")
 
     rec_len = 4 + markov_rank * 2
     for flag_bit, count, dest, label in (
@@ -282,6 +300,7 @@ def decode_m3da(raw: bytes) -> dict[str, Any]:
                 prev = tok
                 rb = bytes(payload[pos : pos + markov_rank * 2])
                 pos += markov_rank * 2
+                _check_bf16_finite(rb, f"{label}_rows[{tok}]")
                 dest.append((tok, rb))
 
     if pos != len(payload):
@@ -335,13 +354,41 @@ def inspect_m3da_file(path: str) -> dict[str, Any]:
 
 # ---- Streaming SafeTensors BF16 Reader (Bounded O(K) RAM, Bounds-Validated) ----
 
+def _resolve_safetensors_shard(safetensors_path: str, tensor_name: str) -> str:
+    """Resolve a single `.safetensors` file or sharded directory (`model.safetensors.index.json`)."""
+    real = os.path.realpath(safetensors_path)
+    if os.path.isfile(real):
+        return real
+    if not os.path.isdir(real):
+        raise FileNotFoundError(f"safetensors path not found: {safetensors_path}")
+    single = os.path.join(real, "model.safetensors")
+    if os.path.isfile(single):
+        return single
+    index_path = os.path.join(real, "model.safetensors.index.json")
+    if os.path.isfile(index_path):
+        with open(index_path, "r", encoding="utf-8") as fh:
+            idx = json.load(fh)
+        wmap = idx.get("weight_map") if isinstance(idx, dict) else None
+        if isinstance(wmap, dict) and tensor_name in wmap:
+            shard_rel = str(wmap[tensor_name])
+            shard_real = os.path.realpath(os.path.join(real, shard_rel))
+            if not (shard_real == real or shard_real.startswith(real + os.sep)):
+                raise ValueError(f"safetensors shard escapes checkpoint dir: {shard_rel}")
+            if not os.path.isfile(shard_real):
+                raise FileNotFoundError(f"safetensors shard missing: {shard_real}")
+            return shard_real
+        raise KeyError(f"tensor not found in safetensors index: {tensor_name}")
+    raise FileNotFoundError(f"no model.safetensors or model.safetensors.index.json in {real}")
+
+
 def read_safetensors_bf16_rows(
     safetensors_path: str,
     tensor_name: str,
     row_indices: list[int],
 ) -> tuple[list[int], dict[int, list[float]]]:
-    """Read ONLY requested BF16 rows from a `.safetensors` file with strict bounds & OOM checks."""
-    with open(safetensors_path, "rb") as fh:
+    """Read ONLY requested BF16 rows from a `.safetensors` file or sharded dir with strict bounds & OOM checks."""
+    shard_path = _resolve_safetensors_shard(safetensors_path, tensor_name)
+    with open(shard_path, "rb") as fh:
         file_size = os.fstat(fh.fileno()).st_size
         if file_size < 10:
             raise ValueError("safetensors file too small")
@@ -456,7 +503,13 @@ def _extract_weighted_bigrams(
     return bigrams, acc_rates, False
 
 
-def _validate_real_path(path: str | None, *, must_exec: bool = False, allowed_exact: set[str] | None = None) -> str | None:
+def _validate_real_path(
+    path: str | None,
+    *,
+    must_exec: bool = False,
+    allow_dir: bool = False,
+    allowed_exact: set[str] | None = None,
+) -> str | None:
     if not path:
         return None
     s = str(path).strip()
@@ -465,11 +518,39 @@ def _validate_real_path(path: str | None, *, must_exec: bool = False, allowed_ex
     real = os.path.realpath(s)
     if allowed_exact is not None and real not in allowed_exact:
         raise PermissionError(f"trainer executable not in allowlist: {real}")
-    if not os.path.isfile(real):
+    if allow_dir:
+        if not (os.path.isfile(real) or os.path.isdir(real)):
+            return None
+    elif not os.path.isfile(real):
         return None
     if must_exec and not os.access(real, os.X_OK):
         raise PermissionError(f"trainer executable is not executable: {real}")
     return real
+
+
+def _maybe_wrap_systemd_scope(cmd: list[str], *, memory_max: str = "4G") -> list[str]:
+    """Isolate heavy native C++20 trainer outside miraged.service's MemoryMax=300M cgroup when systemd-run is available."""
+    if os.environ.get("MIRAGE_DISABLE_SYSTEMD_RUN") == "1":
+        return cmd
+    sd_run = shutil.which("systemd-run")
+    xdg = os.environ.get("XDG_RUNTIME_DIR", "")
+    if not sd_run or not xdg:
+        return cmd
+    if not (os.path.exists(os.path.join(xdg, "systemd", "private")) or os.path.exists(os.path.join(xdg, "bus"))):
+        return cmd
+    return [
+        sd_run,
+        "--user",
+        "--scope",
+        "--collect",
+        "--quiet",
+        "-p",
+        f"MemoryMax={memory_max}",
+        "-p",
+        "Nice=15",
+        "--",
+        *cmd,
+    ]
 
 
 def train_ergo_dspark_m3da(
@@ -505,7 +586,8 @@ def train_ergo_dspark_m3da(
 
     os.makedirs(work_dir, exist_ok=True)
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-    ckpt_path = os.path.join(work_dir, "m3da_ckpt.json")
+    native_ckpt_path = os.path.join(work_dir, "m3da_ckpt_native.json")
+    ckpt_path = os.path.join(work_dir, "m3da_ckpt_py.json")
     report_path = os.path.join(work_dir, "m3da_report.json")
 
     def _log(msg: str) -> None:
@@ -513,16 +595,30 @@ def train_ergo_dspark_m3da(
             log_fn(msg)
 
     valid_bin = _validate_real_path(dgpp_serve_bin, must_exec=True, allowed_exact=allowed_bins)
-    valid_sf = _validate_real_path(base_safetensors)
+    valid_sf = _validate_real_path(base_safetensors, allow_dir=True)
+    if base_safetensors and not valid_sf:
+        raise FileNotFoundError(f"configured base_safetensors path does not exist: {base_safetensors}")
     valid_tok = _validate_real_path(tokenizer_path)
 
     # Path A: Native C++20 multi-threaded trainer in `dgpp-serve --train-dspark-adapter`
     if valid_bin and valid_sf and valid_tok:
         traces_jsonl = os.path.join(work_dir, "clean_train_traces.jsonl")
         native_log = os.path.join(work_dir, "native_trainer.log")
+        acc_rates_native: list[float] = []
         with open(traces_jsonl, "w", encoding="utf-8") as fh:
             for rec in traces:
-                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                row_out = dict(rec)
+                tr = rec.get("trace") if isinstance(rec.get("trace"), dict) else {}
+                if not row_out.get("text") and not row_out.get("response") and not row_out.get("prompt"):
+                    txt = str(tr.get("response_text") or "") or str(tr.get("prompt_preview") or "")
+                    if txt:
+                        row_out["text"] = txt
+                fh.write(json.dumps(row_out, ensure_ascii=False) + "\n")
+                vs = int(rec.get("verify_steps") or 0)
+                acc = int(rec.get("accepted_tokens") or 0)
+                if vs > 0 and acc >= 0:
+                    tau = max(1.0, min(8.0, acc / float(vs)))
+                    acc_rates_native.append(min(0.95, max(0.15, (tau - 1.0) / 7.0)))
         cmd = [
             valid_bin,
             "--train-dspark-adapter",
@@ -535,15 +631,20 @@ def train_ergo_dspark_m3da(
             "--lr", f"{lr_f:.6g}",
             "--l2", f"{l2_f:.6g}",
             "--max-rows", str(max(16, min(int(max_rows), M3DA_MAX_ROWS))),
-            "--resume", ckpt_path,
+            "--threads", "2",
+            "--resume", native_ckpt_path,
         ]
+        if acc_rates_native:
+            mean_acc_native = sum(acc_rates_native) / len(acc_rates_native)
+            cmd.extend(["--conf-target-rate", f"{mean_acc_native:.4f}"])
+        launch_cmd = _maybe_wrap_systemd_scope(cmd, memory_max="4G")
         _log(f"[Ergo-M3] launching native C++20 trainer ({len(traces)} traces, steps={total_steps})")
         stopped = False
         t0 = time.monotonic()
         last_hb = t0
         # Redirect stdout/stderr to a file so pipes NEVER deadlock at 64 KiB and RSS stays tiny!
         with open(native_log, "wb") as log_fh:
-            proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT)
+            proc = subprocess.Popen(launch_cmd, stdout=log_fh, stderr=subprocess.STDOUT)
             while proc.poll() is None:
                 now_m = time.monotonic()
                 if should_stop_fn is not None and should_stop_fn():
@@ -565,15 +666,15 @@ def train_ergo_dspark_m3da(
                 time.sleep(0.1)
         if stopped:
             r_step = resume_step
-            if os.path.exists(ckpt_path):
+            if os.path.exists(native_ckpt_path):
                 try:
-                    with open(ckpt_path, encoding="utf-8") as fh:
+                    with open(native_ckpt_path, encoding="utf-8") as fh:
                         raw_ck = json.load(fh)
                     if isinstance(raw_ck, dict):
                         r_step = int(raw_ck.get("step", resume_step))
                 except (OSError, ValueError, TypeError, AttributeError):
                     pass
-            return {"completed": False, "stopped": True, "resume_step": r_step, "ckpt_path": ckpt_path}
+            return {"completed": False, "stopped": True, "resume_step": r_step, "ckpt_path": native_ckpt_path}
         if proc.returncode != 0:
             tail = ""
             try:
@@ -582,20 +683,23 @@ def train_ergo_dspark_m3da(
             except OSError:
                 pass
             raise RuntimeError(f"native --train-dspark-adapter failed rc={proc.returncode}: {tail}")
-        info = inspect_m3da_file(out_path)
         rep: dict[str, Any] = {}
         if os.path.exists(report_path):
             with open(report_path, encoding="utf-8") as fh:
                 loaded_rep = json.load(fh)
                 if isinstance(loaded_rep, dict):
                     rep = loaded_rep
+        if rep.get("interrupted"):
+            r_step = int(rep.get("steps_completed", rep.get("final_step", resume_step)))
+            return {"completed": False, "stopped": True, "resume_step": r_step, "ckpt_path": native_ckpt_path}
+        info = inspect_m3da_file(out_path)
         return {
             "completed": True,
             "stopped": False,
             "trainer_backend": "native_cpp20",
             "m3da_path": out_path,
-            "ckpt_path": ckpt_path,
-            "final_step": int(rep.get("final_step", total_steps)),
+            "ckpt_path": native_ckpt_path,
+            "final_step": int(rep.get("steps_completed", rep.get("final_step", total_steps))),
             "loss_before": float(rep.get("loss_before", 0.0)),
             "loss_after": float(rep.get("loss_after", 0.0)),
             "final_loss": float(rep.get("loss_after", 0.0)),

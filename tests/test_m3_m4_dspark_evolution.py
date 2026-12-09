@@ -570,3 +570,115 @@ def test_m3_m4_end_to_end_real_replay_promote_and_rollback(tmp_path: Path) -> No
         mock_srv.shutdown()
         mock_srv.server_close()
         d.close()
+
+
+def test_m3da_rejects_nan_and_inf_bf16_on_encode_and_decode() -> None:
+    nan_row = struct.pack("<8H", 0x3F80, 0x7FC0, 0, 0, 0, 0, 0, 0)
+    inf_row = struct.pack("<8H", 0x3F80, 0x7F80, 0, 0, 0, 0, 0, 0)
+    ninf_row = struct.pack("<8H", 0x3F80, 0xFF80, 0, 0, 0, 0, 0, 0)
+    for bad in (nan_row, inf_row, ninf_row):
+        with pytest.raises(M3DAError, match="non-finite"):
+            encode_m3da(vocab_hash=1, vocab_size=64, markov_rank=8, hidden_size=16, w1_rows=[(1, bad)])
+
+    # Manually craft a checksum-valid M3DA blob containing a NaN BF16 entry to test decode_m3da rejection
+    from miraged.ergo_dspark_trainer import FLAG_W1_ROWS, M3DA_HEADER_FMT, M3DA_MAGIC, M3DA_VERSION, fnv1a64
+
+    payload = struct.pack("<I", 1) + nan_row
+    hdr = struct.pack(M3DA_HEADER_FMT, M3DA_MAGIC, M3DA_VERSION, 1, 64, 8, 16, FLAG_W1_ROWS, 1, 0, fnv1a64(payload))
+    with pytest.raises(M3DAError, match="non-finite"):
+        decode_m3da(hdr + payload)
+
+
+def test_sharded_safetensors_index_and_missing_explicit_path_fail_closed(tmp_path: Path) -> None:
+    ckpt_dir = tmp_path / "sharded_dspark"
+    ckpt_dir.mkdir()
+    shard1 = ckpt_dir / "model-00001-of-00002.safetensors"
+    _write_synthetic_safetensors(shard1, vocab=64, rank=8, hidden=16)
+    (ckpt_dir / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "markov_head.markov_w1.weight": "model-00001-of-00002.safetensors",
+                    "markov_head.markov_w2.weight": "model-00001-of-00002.safetensors",
+                    "confidence_head.proj.weight": "model-00001-of-00002.safetensors",
+                    "confidence_head.proj.bias": "model-00001-of-00002.safetensors",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    shape, rows = read_safetensors_bf16_rows(str(ckpt_dir), "markov_head.markov_w1.weight", [0, 5])
+    assert shape == [64, 8]
+    assert set(rows.keys()) == {0, 5}
+
+    # Explicit non-existent base_safetensors MUST fail closed rather than silently using synthetic weights
+    with pytest.raises(FileNotFoundError, match="base_safetensors"):
+        train_ergo_dspark_m3da(
+            work_dir=str(tmp_path / "work"),
+            traces=[{"trace": {"response_text": "hello world"}, "generated_tokens": 10}],
+            out_path=str(tmp_path / "out.m3da"),
+            vocab_size=64,
+            markov_rank=8,
+            hidden_size=16,
+            base_safetensors=str(tmp_path / "does_not_exist.safetensors"),
+        )
+
+
+def test_dspark_runtime_client_normalizes_loaded_schema_and_disables_prefix_cache() -> None:
+    captured_chat_bodies: list[dict[str, Any]] = []
+
+    class _CompatHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            body = json.dumps(
+                {
+                    "supported": True,
+                    "vocab_hash": "0x1234",
+                    "loaded": [
+                        {"tenant_id": "t1", "adapter_id": "a1", "flags": 13, "w1_rows": 10, "w2_rows": 10, "bytes": 4096}
+                    ],
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:
+            n = int(self.headers.get("Content-Length") or "0")
+            req = json.loads(self.rfile.read(n).decode("utf-8"))
+            captured_chat_bodies.append(req)
+            body = json.dumps(
+                {
+                    "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+                    "usage": {
+                        "completion_tokens": 8,
+                        "mirage_spec": {"verify_steps": 2, "accepted_tokens": 6, "avg_tau": 4.0},
+                    },
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _CompatHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        client = DsparkRuntimeClient(f"http://127.0.0.1:{port}")
+        st = client.get_status()
+        assert isinstance(st["loaded"], dict)
+        assert "t1" in st["loaded"]
+        assert st["loaded"]["t1"]["has_confidence"] is True
+        res = client.greedy_replay_prompt(model="ergo", prompt="test prompt", max_tokens=16)
+        assert res["avg_tau"] == 4.0
+        assert captured_chat_bodies[-1].get("prefix_cache") is False
+    finally:
+        srv.shutdown()
+        srv.server_close()
