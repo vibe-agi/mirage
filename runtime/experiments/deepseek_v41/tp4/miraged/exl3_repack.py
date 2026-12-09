@@ -737,9 +737,10 @@ def verify_mixed_exl3_pack(pack_dir: str, *, verify_sha256: bool = True) -> dict
         if not isinstance(mf, str) or mf != "ergo":
             raise Exl3RepackError(f"unsupported expert_bits.json model_family {mf!r} (expected 'ergo')")
 
-    has_shared = "per_expert_bits" in eb and eb["per_expert_bits"] is not None
-    has_up = "up_bits" in eb and eb["up_bits"] is not None
-    has_down = "down_bits" in eb and eb["down_bits"] is not None
+    # Match ErgoConfig::apply_expert_bits key-presence check (explicit null also rejected!)
+    has_shared = "per_expert_bits" in eb
+    has_up = "up_bits" in eb
+    has_down = "down_bits" in eb
     if has_shared and (has_up or has_down):
         raise Exl3RepackError("expert_bits.json cannot specify both 'per_expert_bits' and 'up_bits'/'down_bits'")
     if not has_shared and not (has_up and has_down):

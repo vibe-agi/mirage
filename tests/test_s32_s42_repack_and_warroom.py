@@ -136,11 +136,15 @@ def test_s3_2_mixed_exl3_streaming_repack_multishard_and_verify(tmp_path: Path) 
     assert ver["checked_expert_trellises"] == 2 * 4 * 2  # 2 MoE layers * 4 experts * (up+down)
     assert ver["verified_sha256_files"] >= len(manifest["shards"]) + 3
 
-    # Mutual-exclusion violation (both per_expert_bits and up_bits) MUST be rejected!
-    bad_eb = dict(eb_written, up_bits=eb_written["per_expert_bits"], down_bits=eb_written["per_expert_bits"])
-    (out_dir / "expert_bits.json").write_text(json.dumps(bad_eb), encoding="utf-8")
-    with pytest.raises(Exl3RepackError, match="cannot specify both"):
-        verify_mixed_exl3_pack(str(out_dir), verify_sha256=False)
+    # Mutual-exclusion violation (both per_expert_bits and up_bits, even explicit null!) MUST be rejected!
+    for extra in (
+        {"up_bits": eb_written["per_expert_bits"], "down_bits": eb_written["per_expert_bits"]},
+        {"up_bits": None},
+    ):
+        bad_eb = dict(eb_written, **extra)
+        (out_dir / "expert_bits.json").write_text(json.dumps(bad_eb), encoding="utf-8")
+        with pytest.raises(Exl3RepackError, match="cannot specify both"):
+            verify_mixed_exl3_pack(str(out_dir), verify_sha256=False)
     (out_dir / "expert_bits.json").write_text(json.dumps(eb_written), encoding="utf-8")
 
     # Empty SHA256SUMS MUST be rejected (incomplete coverage check)
