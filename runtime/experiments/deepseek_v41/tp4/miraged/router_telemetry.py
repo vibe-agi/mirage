@@ -860,5 +860,5 @@ class RouterTelemetryManager:
             "records_skipped": skipped,
             "approx_tokens": total_chars // 4,
             "sha256": h.hexdigest(),
-            "scan_hint": f"ergo_forward_check --scan-router-stats {out_dir}/scan_result_{stamp}.json",
+            "scan_hint": f"Tokenize corpus JSONL -> comma-separated IDs, then run: ergo_forward_check --model <ergo_dir> --ids-file <ids.txt> --scan-router-stats {out_dir}/scan_result_{stamp}.json",
         }
