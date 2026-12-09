@@ -168,6 +168,80 @@ def test_s3_2_mixed_exl3_streaming_repack_multishard_and_verify(tmp_path: Path) 
         )
 
 
+def test_s3_2_repack_audit_hardening_metadata_hf_blobs_asymmetric_and_stale_shards(tmp_path: Path) -> None:
+    import os
+
+    src2 = tmp_path / "src2"
+    src3 = tmp_path / "src3"
+    src4 = tmp_path / "src4"
+    _write_synth_ergo_exl3_pack(src2, expert_bits=2)
+    _write_synth_ergo_exl3_pack(src3, expert_bits=3)
+    _write_synth_ergo_exl3_pack(src4, expert_bits=4)
+
+    # P1-5: Standard HF Hub cache layout (snapshots/<rev>/* -> ../../blobs/<sha>) must work, while external escape fails
+    hf_root = tmp_path / "models--ergo--3b"
+    blobs = hf_root / "blobs"
+    snap = hf_root / "snapshots" / "rev123"
+    blobs.mkdir(parents=True)
+    snap.mkdir(parents=True)
+    for fn in ("config.json", "tokenizer.json", "model.safetensors"):
+        blob = blobs / f"blob_{fn}"
+        blob.write_bytes((src3 / fn).read_bytes())
+        os.symlink(os.path.join("..", "..", "blobs", blob.name), snap / fn)
+
+    # P2-5 (asymmetric up != down on only 1 of 2 layers -> histogram counts BOTH matrices across ALL layers)
+    # P2-6 (stale non-model-*.safetensors file in reused out_dir MUST be cleaned)
+    out_dir = tmp_path / "out_asym"
+    out_dir.mkdir()
+    stale = out_dir / "top.safetensors"
+    stale.write_bytes(b"stale-garbage")
+    up_plan = [[4, 3, 2, 2], [3, 3, 2, 2]]
+    down_plan = [[3, 3, 2, 2], [3, 3, 2, 2]]  # layer 1 symmetric, layer 0 asymmetric
+    manifest = repack_ergo_mixed_exl3(
+        reference_dir=str(snap),
+        source_dirs_by_bits={2: str(src2), 3: str(snap), 4: str(src4)},
+        per_expert_bits=up_plan,
+        down_per_expert_bits=down_plan,
+        out_dir=str(out_dir),
+    )
+    assert not stale.exists()
+    # 2 layers * 4 experts * 2 matrices = 16 matrices total: 1x4b, 7x3b, 8x2b
+    assert manifest["bitwidth_histogram"] == {"2": 8, "3": 7, "4": 1}
+    eb = json.loads((out_dir / "expert_bits.json").read_text(encoding="utf-8"))
+    assert eb["histogram_unit"] == "matrix"
+    assert "up_bits" in eb and "down_bits" in eb and "per_expert_bits" not in eb
+    assert verify_mixed_exl3_pack(str(out_dir), verify_sha256=True)["valid"] is True
+
+    # P1-4: Strict expert_bits.json metadata validation matching dgpp-serve ErgoConfig::apply_expert_bits
+    for bad_patch, msg in (
+        ({"version": 2}, "version"),
+        ({"version": None}, "version"),
+        ({"model_family": "deepseek"}, "model_family"),
+        ({"model_family": None}, "model_family"),
+        ({"num_moe_layers": 64}, "num_moe_layers"),
+        ({"num_experts": True}, "num_experts"),
+        ({"num_hidden_layers": 3.0}, "num_hidden_layers"),
+    ):
+        bad = dict(eb, **bad_patch)
+        (out_dir / "expert_bits.json").write_text(json.dumps(bad), encoding="utf-8")
+        with pytest.raises(Exl3RepackError, match=msg):
+            verify_mixed_exl3_pack(str(out_dir), verify_sha256=False)
+    (out_dir / "expert_bits.json").write_text(json.dumps(eb), encoding="utf-8")
+
+    # P1-5 negative: symlink inside snapshots/<rev> escaping outside sibling blobs/ MUST be refused
+    secret = tmp_path / "outside.json"
+    secret.write_text("{}", encoding="utf-8")
+    (snap / "tokenizer.json").unlink()
+    os.symlink(str(secret), snap / "tokenizer.json")
+    with pytest.raises(Exl3RepackError, match="symlink refused"):
+        repack_ergo_mixed_exl3(
+            reference_dir=str(snap),
+            source_dirs_by_bits={2: str(src2), 3: str(src3), 4: str(src4)},
+            per_expert_bits=up_plan,
+            out_dir=str(tmp_path / "out_escape"),
+        )
+
+
 def test_s4_2_auto_idle_rsi_stale_prune_and_s4_4_warroom_apis(tmp_path: Path) -> None:
     now_t = [1_800_000_000.0]
     cluster = load_cluster(str(CLUSTER_JSON))

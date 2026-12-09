@@ -57,7 +57,6 @@ _DTYPE_BYTES: dict[str, int] = {
 _ROUTED_EXPERT_RE = re.compile(
     r"^layers\.(\d+)\.feed_forward\.(up_proj|down_proj)\.(\d+)\.(trellis|suh|svh|mul1)$"
 )
-_SHARD_FILE_RE = re.compile(r"^model(?:-\d{5}-of-\d{5})?\.safetensors$")
 _COPY_META_FILES = (
     "config.json",
     "tokenizer.json",
@@ -82,13 +81,37 @@ def parse_routed_expert_tensor(name: str) -> tuple[int, str, int, str] | None:
     return int(m.group(1)), m.group(2), int(m.group(3)), m.group(4)
 
 
-def _ensure_contained_regular_file(root_real: str, path: str, label: str) -> str:
-    """Reject symlinks, non-regular files, and paths escaping `root_real`."""
-    if os.path.islink(path):
-        raise Exl3RepackError(f"symlink refused for {label}: {path}")
-    real = os.path.realpath(path)
-    if not (real == root_real or real.startswith(root_real + os.sep)):
+def _hf_hub_blobs_dir(root_real: str) -> str | None:
+    """If `root_real` is a HuggingFace Hub `.../snapshots/<rev>` dir, return its sibling `blobs/` realpath."""
+    parent = os.path.dirname(root_real)
+    if os.path.basename(parent) != "snapshots":
+        return None
+    cand = os.path.realpath(os.path.join(os.path.dirname(parent), "blobs"))
+    return cand if os.path.isdir(cand) else None
+
+
+def _ensure_contained_regular_file(
+    root_real: str,
+    path: str,
+    label: str,
+    *,
+    allow_hf_blobs: bool = False,
+) -> str:
+    """Reject symlinks (except optional HF Hub sibling blobs), non-regular files, and paths escaping `root_real`."""
+    abs_path = os.path.abspath(path)
+    if not (abs_path == root_real or abs_path.startswith(root_real + os.sep)):
         raise Exl3RepackError(f"{label} escapes directory '{root_real}': {path}")
+    if os.path.islink(abs_path):
+        if not allow_hf_blobs:
+            raise Exl3RepackError(f"symlink refused for {label}: {path}")
+        blobs_dir = _hf_hub_blobs_dir(root_real)
+        real = os.path.realpath(abs_path)
+        if blobs_dir is None or not (real == blobs_dir or real.startswith(blobs_dir + os.sep)):
+            raise Exl3RepackError(f"symlink refused for {label}: {path}")
+    else:
+        real = os.path.realpath(abs_path)
+        if not (real == root_real or real.startswith(root_real + os.sep)):
+            raise Exl3RepackError(f"{label} escapes directory '{root_real}': {path}")
     try:
         st = os.lstat(real)
     except OSError as exc:
@@ -191,6 +214,7 @@ def index_safetensors_dir(
     ckpt_dir: str,
     *,
     filter_fn: Any | None = None,
+    allow_hf_blobs: bool = False,
 ) -> tuple[list[str], dict[str, tuple[int, str, tuple[int, ...], int, int]]]:
     """Index tensors in a single-file or sharded `.safetensors` directory using compact tuples.
 
@@ -205,7 +229,9 @@ def index_safetensors_dir(
     idx_path = os.path.join(real_dir, "model.safetensors.index.json")
     single_path = os.path.join(real_dir, "model.safetensors")
     if os.path.exists(idx_path):
-        idx_real = _ensure_contained_regular_file(real_dir, idx_path, "model.safetensors.index.json")
+        idx_real = _ensure_contained_regular_file(
+            real_dir, idx_path, "model.safetensors.index.json", allow_hf_blobs=allow_hf_blobs
+        )
         try:
             with open(idx_real, "r", encoding="utf-8") as fh:
                 idx = json.load(fh)
@@ -216,16 +242,22 @@ def index_safetensors_dir(
             raise Exl3RepackError(f"invalid weight_map in {idx_real}")
         seen: set[str] = set()
         for rel in sorted(set(str(v) for v in wmap.values())):
-            fp = _ensure_contained_regular_file(real_dir, os.path.join(real_dir, rel), f"shard '{rel}'")
+            fp = _ensure_contained_regular_file(
+                real_dir, os.path.join(real_dir, rel), f"shard '{rel}'", allow_hf_blobs=allow_hf_blobs
+            )
             if fp not in seen:
                 seen.add(fp)
                 shard_files.append(fp)
     elif os.path.exists(single_path):
-        shard_files.append(_ensure_contained_regular_file(real_dir, single_path, "model.safetensors"))
+        shard_files.append(
+            _ensure_contained_regular_file(real_dir, single_path, "model.safetensors", allow_hf_blobs=allow_hf_blobs)
+        )
     else:
         for fn in sorted(os.listdir(real_dir)):
             if fn.endswith(".safetensors"):
-                shard_files.append(_ensure_contained_regular_file(real_dir, os.path.join(real_dir, fn), fn))
+                shard_files.append(
+                    _ensure_contained_regular_file(real_dir, os.path.join(real_dir, fn), fn, allow_hf_blobs=allow_hf_blobs)
+                )
     if not shard_files:
         raise Exl3RepackError(f"no .safetensors shards found in {ckpt_dir}")
 
@@ -299,7 +331,6 @@ def build_expert_bits_sidecar(
     down_map = down_bits_by_layer if down_bits_by_layer is not None else up_bits_by_layer
     up_rows: list[list[int]] = []
     down_rows: list[list[int]] = []
-    hist: dict[str, int] = {}
     for l in range(num_dense_blocks, num_hidden_layers):
         if l not in up_bits_by_layer or l not in down_map:
             raise Exl3RepackError(f"missing MoE layer {l} in bitwidth plan")
@@ -309,11 +340,20 @@ def build_expert_bits_sidecar(
             raise Exl3RepackError(f"layer {l} width count mismatch")
         up_rows.append(ur)
         down_rows.append(dr)
+    is_symmetric = up_rows == down_rows
+    hist: dict[str, int] = {}
+    up_hist: dict[str, int] = {}
+    down_hist: dict[str, int] = {}
+    for ur, dr in zip(up_rows, down_rows):
         for b in ur:
-            hist[str(b)] = hist.get(str(b), 0) + 1
-        if ur != dr:
-            for b in dr:
-                hist[str(b)] = hist.get(str(b), 0) + 1
+            k = str(b)
+            up_hist[k] = up_hist.get(k, 0) + 1
+            hist[k] = hist.get(k, 0) + 1
+        for b in dr:
+            k = str(b)
+            down_hist[k] = down_hist.get(k, 0) + 1
+            if not is_symmetric:
+                hist[k] = hist.get(k, 0) + 1
     doc: dict[str, Any] = {
         "version": 1,
         "model_family": model_family,
@@ -322,12 +362,15 @@ def build_expert_bits_sidecar(
         "num_moe_layers": len(up_rows),
         "num_experts": int(num_experts),
         "bitwidth_histogram": hist,
+        "histogram_unit": "expert" if is_symmetric else "matrix",
     }
-    if up_rows == down_rows:
+    if is_symmetric:
         doc["per_expert_bits"] = up_rows
     else:
         doc["up_bits"] = up_rows
         doc["down_bits"] = down_rows
+        doc["up_bitwidth_histogram"] = up_hist
+        doc["down_bitwidth_histogram"] = down_hist
     return doc
 
 
@@ -461,7 +504,9 @@ def repack_ergo_mixed_exl3(
         if os.path.realpath(sdir) == out_real:
             raise Exl3RepackError(f"out_dir must differ from source_dirs_by_bits[{b}]")
 
-    cfg_path = _ensure_contained_regular_file(ref_real, os.path.join(ref_real, "config.json"), "config.json")
+    cfg_path = _ensure_contained_regular_file(
+        ref_real, os.path.join(ref_real, "config.json"), "config.json", allow_hf_blobs=True
+    )
     try:
         with open(cfg_path, "r", encoding="utf-8") as fh:
             cfg = json.load(fh)
@@ -504,7 +549,7 @@ def repack_ergo_mixed_exl3(
         return parse_routed_expert_tensor(tname) is None
 
     # First index reference non-routed tensors + count reference total bytes cleanly
-    ref_files, ref_full = index_safetensors_dir(ref_real)
+    ref_files, ref_full = index_safetensors_dir(ref_real, allow_hf_blobs=True)
     ref_total_bytes = sum(ent[4] for ent in ref_full.values())
     non_routed: dict[str, tuple[str, str, tuple[int, ...], int, int]] = {}
     for tname, (fidx, dt, sh, off, nb) in ref_full.items():
@@ -529,7 +574,7 @@ def repack_ergo_mixed_exl3(
             assigned = up_map[layer][expert] if proj == "up_proj" else down_map[layer][expert]
             return assigned == target_b
 
-        s_files, s_idx = index_safetensors_dir(source_dirs_by_bits[b], filter_fn=_want_for_b)
+        s_files, s_idx = index_safetensors_dir(source_dirs_by_bits[b], filter_fn=_want_for_b, allow_hf_blobs=True)
         src_shards[b] = s_files
         src_indices[b] = s_idx
 
@@ -582,9 +627,9 @@ def repack_ergo_mixed_exl3(
         shards.append(cur_shard)
 
     os.makedirs(out_real, exist_ok=True)
-    # Remove any stale shard/index files in out_dir so single-shard & multi-shard packs never cross-contaminate
+    # Remove any stale shard/index files in out_dir (including non-model-*.safetensors like top.safetensors)
     for existing in os.listdir(out_real):
-        if existing == "model.safetensors.index.json" or _SHARD_FILE_RE.match(existing):
+        if existing == "model.safetensors.index.json" or existing.endswith(".safetensors"):
             ep = os.path.join(out_real, existing)
             if os.path.isfile(ep) and not os.path.islink(ep):
                 os.unlink(ep)
@@ -613,7 +658,7 @@ def repack_ergo_mixed_exl3(
     for fn in _COPY_META_FILES:
         src_cand = os.path.join(ref_real, fn)
         if os.path.exists(src_cand):
-            src_real = _ensure_contained_regular_file(ref_real, src_cand, fn)
+            src_real = _ensure_contained_regular_file(ref_real, src_cand, fn, allow_hf_blobs=True)
             dst_f = os.path.join(out_real, fn)
             tmp_f = f"{dst_f}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
             try:
@@ -682,7 +727,16 @@ def verify_mixed_exl3_pack(pack_dir: str, *, verify_sha256: bool = True) -> dict
     if not isinstance(cfg, dict) or not isinstance(eb, dict):
         raise Exl3RepackError("config.json and expert_bits.json must be JSON objects")
 
-    # Enforce dgpp-serve's exact mutual-exclusion contract in ErgoConfig::apply_expert_bits
+    # Enforce dgpp-serve's exact metadata & mutual-exclusion contract in ErgoConfig::apply_expert_bits
+    if "version" in eb:
+        ver = _parse_int_strict(eb["version"], "expert_bits.version")
+        if ver != 1:
+            raise Exl3RepackError(f"unsupported expert_bits.json version {ver} (expected 1)")
+    if "model_family" in eb:
+        mf = eb["model_family"]
+        if not isinstance(mf, str) or mf != "ergo":
+            raise Exl3RepackError(f"unsupported expert_bits.json model_family {mf!r} (expected 'ergo')")
+
     has_shared = "per_expert_bits" in eb and eb["per_expert_bits"] is not None
     has_up = "up_bits" in eb and eb["up_bits"] is not None
     has_down = "down_bits" in eb and eb["down_bits"] is not None
@@ -698,12 +752,18 @@ def verify_mixed_exl3_pack(pack_dir: str, *, verify_sha256: bool = True) -> dict
     hidden_size = _parse_int_strict(cfg.get("hidden_size", 8192), "config.hidden_size")
     moe_inter = _parse_int_strict(cfg.get("moe_intermediate_size", 4096), "config.moe_intermediate_size")
 
-    if eb.get("num_hidden_layers") is not None and int(eb["num_hidden_layers"]) != num_layers:
-        raise Exl3RepackError("expert_bits.json num_hidden_layers disagrees with config.json")
-    if eb.get("num_dense_blocks") is not None and int(eb["num_dense_blocks"]) != num_dense:
-        raise Exl3RepackError("expert_bits.json num_dense_blocks disagrees with config.json")
-    if eb.get("num_experts") is not None and int(eb["num_experts"]) != num_experts:
-        raise Exl3RepackError("expert_bits.json num_experts disagrees with config.json")
+    if "num_hidden_layers" in eb:
+        if _parse_int_strict(eb["num_hidden_layers"], "expert_bits.num_hidden_layers") != num_layers:
+            raise Exl3RepackError("expert_bits.json num_hidden_layers disagrees with config.json")
+    if "num_dense_blocks" in eb:
+        if _parse_int_strict(eb["num_dense_blocks"], "expert_bits.num_dense_blocks") != num_dense:
+            raise Exl3RepackError("expert_bits.json num_dense_blocks disagrees with config.json")
+    if "num_moe_layers" in eb:
+        if _parse_int_strict(eb["num_moe_layers"], "expert_bits.num_moe_layers") != (num_layers - num_dense):
+            raise Exl3RepackError("expert_bits.json num_moe_layers disagrees with config.json")
+    if "num_experts" in eb:
+        if _parse_int_strict(eb["num_experts"], "expert_bits.num_experts") != num_experts:
+            raise Exl3RepackError("expert_bits.json num_experts disagrees with config.json")
 
     up_map = normalize_expert_bits_table(
         eb["per_expert_bits"] if has_shared else eb["up_bits"],
