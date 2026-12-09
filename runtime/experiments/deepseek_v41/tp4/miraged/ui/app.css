@@ -232,6 +232,18 @@ th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: upp
   padding: 6px 10px;
   font-size: 12.5px;
   min-width: 220px;
+  max-width: 100%;
+}
+.num-input {
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 5px 8px;
+  font-size: 12px;
+  font-family: var(--mono);
+  min-width: 0;
+  width: 92px;
 }
 .detail-row td {
   background: var(--panel-alt);

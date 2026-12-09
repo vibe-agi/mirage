@@ -11,6 +11,7 @@ Provides:
 """
 from __future__ import annotations
 
+import math
 import re
 from typing import Any
 
@@ -94,8 +95,8 @@ def normalize_pricing_map(overrides: dict[str, Any] | None = None) -> dict[str, 
             for fld in ("input_usd_per_m", "cached_input_usd_per_m", "output_usd_per_m"):
                 if fld in raw and raw[fld] is not None:
                     val = float(raw[fld])
-                    if val < 0:
-                        raise ValueError(f"{fld} must be >= 0")
+                    if not math.isfinite(val) or val < 0:
+                        raise ValueError(f"{fld} must be a finite number >= 0")
                     base[fld] = round(val, 6)
             for fld in ("label", "provider", "source"):
                 if raw.get(fld):
@@ -131,7 +132,15 @@ def resolve_price_entry(
     joined = " ".join(c.lower() for c in candidates if c)
     if "ergo" in joined and "ergo" in pm:
         return "ergo", pm["ergo"]
-    if ("glm53_flash" in joined or "5.3-flash" in joined or "red-snow-5.3-flash" in joined or ("glm" in joined and "flash" in joined)) and "glm-5.3-flash" in pm:
+    if (
+        "glm53_flash" in joined
+        or "5.3-flash" in joined
+        or "red-snow-5.3-flash" in joined
+        or "glm53-fp8" in joined
+        or "glm53-nvfp4" in joined
+        or "glm53-lc" in joined
+        or ("glm" in joined and "flash" in joined)
+    ) and "glm-5.3-flash" in pm:
         return "glm-5.3-flash", pm["glm-5.3-flash"]
     if ("glm53" in joined or "glm-5" in joined or "glm5" in joined or "glm" in joined) and "glm-5.3" in pm:
         return "glm-5.3", pm["glm-5.3"]
@@ -162,6 +171,12 @@ def compute_cost_usd(
     in_rate = float(price_entry.get("input_usd_per_m") or 0.0)
     ca_rate = float(price_entry.get("cached_input_usd_per_m") or 0.0)
     out_rate = float(price_entry.get("output_usd_per_m") or 0.0)
+    if not math.isfinite(in_rate) or in_rate < 0:
+        in_rate = 0.0
+    if not math.isfinite(ca_rate) or ca_rate < 0:
+        ca_rate = 0.0
+    if not math.isfinite(out_rate) or out_rate < 0:
+        out_rate = 0.0
 
     input_usd = (uncached * in_rate) / 1_000_000.0
     cached_usd = (ct * ca_rate) / 1_000_000.0
@@ -185,6 +200,8 @@ def compute_cost_usd(
     ) / 1_000_000.0
 
     rate = float(cny_rate or DEFAULT_CNY_PER_USD)
+    if not math.isfinite(rate) or rate <= 0:
+        rate = DEFAULT_CNY_PER_USD
     return {
         "input_usd": round(input_usd, 6),
         "cached_usd": round(cached_usd, 6),
@@ -207,6 +224,10 @@ def seed_default_aliases(recipes: list[dict[str, Any]]) -> dict[str, dict[str, A
     seeded: dict[str, dict[str, Any]] = {}
     by_id = {str(r.get("recipe_id") or ""): r for r in recipes}
 
+    def _available(rid: str) -> bool:
+        r = by_id.get(rid)
+        return r is not None and r.get("status") != "archived"
+
     def _pick(pred: Any) -> str | None:
         for r in recipes:
             if r.get("status") == "archived":
@@ -218,10 +239,10 @@ def seed_default_aliases(recipes: list[dict[str, Any]]) -> dict[str, dict[str, A
     # 1. ergo -> prefer uncensored Ergo 3.08bpw if present, else any Ergo recipe
     ergo_target = (
         "ergo-uncensored-308"
-        if "ergo-uncensored-308" in by_id
+        if _available("ergo-uncensored-308")
         else (
             "ergo-exl3-308"
-            if "ergo-exl3-308" in by_id
+            if _available("ergo-exl3-308")
             else _pick(lambda r: str(r.get("model_family", "")).lower() == "ergo" or "ergo" in str(r.get("recipe_id", "")).lower())
         )
     )
@@ -235,7 +256,7 @@ def seed_default_aliases(recipes: list[dict[str, Any]]) -> dict[str, dict[str, A
     # 2. glm-5.3-flash -> prefer active glm53-fp8 or any glm53_flash recipe
     glm_target = (
         "glm53-fp8"
-        if "glm53-fp8" in by_id
+        if _available("glm53-fp8")
         else _pick(
             lambda r: "glm" in str(r.get("model_family", "")).lower()
             or "glm53" in str(r.get("recipe_id", "")).lower()
@@ -252,10 +273,10 @@ def seed_default_aliases(recipes: list[dict[str, Any]]) -> dict[str, dict[str, A
     # 3. deepseek-v4.1-flash -> prefer deepseek-v41-1017 or dsv41-exl3-35
     dsv_target = (
         "deepseek-v41-1017"
-        if "deepseek-v41-1017" in by_id
+        if _available("deepseek-v41-1017")
         else (
             "dsv41-exl3-35"
-            if "dsv41-exl3-35" in by_id
+            if _available("dsv41-exl3-35")
             else _pick(lambda r: "deepseek" in str(r.get("model_family", "")).lower() or "dsv41" in str(r.get("recipe_id", "")).lower())
         )
     )

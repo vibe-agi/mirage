@@ -665,8 +665,11 @@ def evaluate_alerts(
     lease: dict[str, Any] | None,
     *,
     mem_crit_gib: float = 8.0,
+    unrestored_leases: list[dict[str, Any]] | None = None,
+    now: float | None = None,
 ) -> list[dict[str, Any]]:
     """Compute concise, actionable cluster alerts from live host + service + lease state."""
+    t = time.time() if now is None else float(now)
     alerts: list[dict[str, Any]] = []
     for h in hosts:
         name = h["host"]
@@ -674,12 +677,24 @@ def evaluate_alerts(
             alerts.append({"severity": "crit", "what": f"{name} probe offline", "host": name})
             continue
         gov = h.get("governor") or {}
-        board_c = gov.get("board_c") or (h.get("temps") or {}).get("board_max_c")
+        gov_age = gov.get("age_s")
+        if gov_age is None and isinstance(gov.get("ts"), (int, float)):
+            gov_age = max(0.0, t - float(gov["ts"]))
+        gov_stale = gov_age is not None and float(gov_age) > 120.0
+        if gov_stale:
+            alerts.append({
+                "severity": "warn",
+                "what": f"{name} thermal governor stale ({int(float(gov_age))}s)",
+                "host": name,
+            })
+        live_board_c = (h.get("temps") or {}).get("board_max_c")
+        gov_board_c = None if gov_stale else gov.get("board_c")
+        board_c = gov_board_c if gov_board_c is not None else live_board_c
         if board_c is not None and float(board_c) >= 85.0:
             alerts.append({"severity": "crit", "what": f"{name} board temp {float(board_c):.1f}C >= 85C", "host": name})
         elif board_c is not None and float(board_c) >= 80.0:
             alerts.append({"severity": "warn", "what": f"{name} board temp {float(board_c):.1f}C", "host": name})
-        cap = gov.get("cap_mhz")
+        cap = None if gov_stale else gov.get("cap_mhz")
         if cap is not None and int(cap) < 2000:
             alerts.append({"severity": "warn", "what": f"{name} thermal governor throttling ({cap} MHz)", "host": name})
         avail = (h.get("mem") or {}).get("available_gib")
@@ -695,6 +710,23 @@ def evaluate_alerts(
 
     if health.get("recipe_id") and health.get("status") not in ("ok", "starting", "stopped", "unknown"):
         alerts.append({"severity": "crit", "what": f"serving health {health['status']} ({health['recipe_id']})", "host": "cluster"})
-    if lease and lease.get("t_ceil_mhz") is not None and not lease.get("t_ceil_restored") and lease.get("state") not in ("active", "preempting"):
-        alerts.append({"severity": "crit", "what": f"lease {lease['lease_id']} T_CEIL not restored", "host": "cluster"})
+
+    checked_leases: list[dict[str, Any]] = []
+    if lease:
+        checked_leases.append(lease)
+    if unrestored_leases:
+        checked_leases.extend(unrestored_leases)
+    seen_lids: set[str] = set()
+    for lrec in checked_leases:
+        lid = str(lrec.get("lease_id") or "")
+        if lid and lid in seen_lids:
+            continue
+        if (
+            lrec.get("t_ceil_mhz") is not None
+            and not lrec.get("t_ceil_restored")
+            and lrec.get("state") not in ("active", "preempting")
+        ):
+            if lid:
+                seen_lids.add(lid)
+            alerts.append({"severity": "crit", "what": f"lease {lid} T_CEIL not restored", "host": "cluster"})
     return alerts

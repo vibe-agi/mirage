@@ -227,26 +227,7 @@ class DrafterAdapter:
         ckpt_path = os.path.join(ckpt_dir, "checkpoint.json")
 
         if live_cmd:
-            ctx.log(f"[{self.name}] launching containerized trainer: {' '.join(live_cmd)}")
-            proc = subprocess.Popen(live_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-            assert proc.stdout is not None
-            while proc.poll() is None:
-                if ctx.should_stop:
-                    ctx.log(f"[{self.name}] stop/preempt signal -> sending SIGTERM to trainer for checkpoint flush")
-                    proc.send_signal(signal.SIGTERM)
-                    try:
-                        proc.wait(timeout=20)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                    return {"completed": False, "preempted": ctx.preempted, "resume_step": resume_step, "ckpt_path": ckpt_path}
-                line = proc.stdout.readline()
-                if line:
-                    ctx.log(line.rstrip())
-                else:
-                    time.sleep(0.1)
-            if proc.returncode != 0:
-                raise RuntimeError(f"trainer exited rc={proc.returncode}")
-            return {"completed": True, "preempted": False, "final_step": total_steps, "ckpt_path": ckpt_path}
+            raise PermissionError("arbitrary live_cmd execution is disabled; configure a trusted trainer hook instead")
 
         # Deterministic offline / rehearsal training loop with real checkpoint persistence
         steps = max(1, int(total_steps))

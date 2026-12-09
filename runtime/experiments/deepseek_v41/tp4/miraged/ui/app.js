@@ -26,7 +26,26 @@
     expandedUsageTenant: null,
     rangeHours: 1,
     charts: {},
+    dirtyPricing: false,
+    dirtyAliases: {},
   };
+
+  function destroyCharts(prefix = "") {
+    for (const key of Object.keys(state.charts)) {
+      if (prefix && !key.startsWith(prefix)) continue;
+      try { state.charts[key].destroy(); } catch (_) {}
+      delete state.charts[key];
+    }
+  }
+
+  function isUserEditingActiveView() {
+    const ae = document.activeElement;
+    if (!ae) return false;
+    const viewEl = $(`#view-${state.view}`);
+    if (!viewEl || !viewEl.contains(ae)) return false;
+    const tag = (ae.tagName || "").toUpperCase();
+    return tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA" || ae.isContentEditable;
+  }
 
   const $ = (sel) => document.querySelector(sel);
   const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -190,6 +209,7 @@
 
     const u24 = ov.usage_24h || {};
     const uAll = ov.usage_all_time || {};
+    destroyCharts("#chart-");
     $("#view-overview").innerHTML = `
       <div class="card">
         <div class="card-head">
@@ -267,6 +287,10 @@
   function drawChart(sel, labels, names, seriesMap, unit) {
     const el = $(sel);
     if (!el) return;
+    if (state.charts[sel]) {
+      try { state.charts[sel].destroy(); } catch (_) {}
+      delete state.charts[sel];
+    }
     const colors = ["#4c9aff", "#2ecc71", "#f1c40f", "#ff5c6c"];
     const tsSet = new Set();
     for (const n of names) for (const pt of seriesMap[n] || []) tsSet.add(Math.round(pt[0]));
@@ -278,7 +302,7 @@
     const maps = names.map((n) => new Map((seriesMap[n] || []).map((pt) => [Math.round(pt[0]), pt[1]])));
     const ys = maps.map((m) => xs.map((t) => (m.has(t) ? m.get(t) : null)));
     el.innerHTML = "";
-    new uPlot({
+    state.charts[sel] = new uPlot({
       width: Math.max(280, el.clientWidth - 4),
       height: 190,
       scales: { x: { time: true } },
@@ -404,10 +428,11 @@
       }).join("");
 
       const aliasRows = aliases.map((al) => {
+        const selectedRid = state.dirtyAliases[al.alias] || al.recipe_id;
         const opts = installedRecipes.map((r) => {
           const rp = r.runtime_profile || {};
           const ctxTag = fmtCtx(rp.max_context) + " ctx";
-          return `<option value="${esc(r.recipe_id)}" ${r.recipe_id === al.recipe_id ? "selected" : ""}>${esc(r.recipe_id)} — ${esc(r.label)} (${esc(ctxTag)})</option>`;
+          return `<option value="${esc(r.recipe_id)}" ${r.recipe_id === selectedRid ? "selected" : ""}>${esc(r.recipe_id)} — ${esc(r.label)} (${esc(ctxTag)})</option>`;
         }).join("");
         return `
           <tr>
@@ -457,9 +482,9 @@
             </table>
           </div>
           <form id="form-add-alias" class="chip-row" style="margin-top:10px;gap:8px;align-items:center">
-            <input name="alias" class="search-input" style="max-width:200px" placeholder="New base alias (e.g. ergo)" required>
-            <select name="recipe_id" class="filter-select" style="min-width:260px">${addAliasOpts}</select>
-            <input name="description" class="search-input" style="max-width:240px" placeholder="Description (optional)">
+            <input name="alias" class="search-input" style="min-width:0;width:190px" placeholder="New base alias (e.g. ergo)" required>
+            <select name="recipe_id" class="filter-select" style="min-width:0;max-width:360px">${addAliasOpts}</select>
+            <input name="description" class="search-input" style="min-width:0;width:220px" placeholder="Description (optional)">
             <button class="btn primary" type="submit">+ Add / Update Alias</button>
           </form>
         </div>
@@ -468,10 +493,12 @@
             <h2>Installed Models (${filtered.length})</h2>
             <input id="input-model-search" class="search-input" type="search" placeholder="Filter models by name or format…" value="${esc(state.modelSearch)}">
           </div>
-          <table>
-            <thead><tr><th>Model</th><th>Precision &amp; Context</th><th>Cluster Memory (Rank 0)</th><th>Status</th><th>Action</th></tr></thead>
-            <tbody>${rows || '<tr><td colspan="5" class="muted">No matching installed models</td></tr>'}</tbody>
-          </table>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Model</th><th>Precision &amp; Context</th><th>Cluster Memory (Rank 0)</th><th>Status</th><th>Action</th></tr></thead>
+              <tbody>${rows || '<tr><td colspan="5" class="muted">No matching installed models</td></tr>'}</tbody>
+            </table>
+          </div>
         </div>`;
     } else if (state.modelsTab === "download") {
       const insp = state.exl3InspectResult;
@@ -559,10 +586,12 @@
             <h2>Content-Addressed Artifact Ledger (${state.artifacts.length})</h2>
             <span class="muted">SHA256 provenance &amp; incremental acceptance records</span>
           </div>
-          <table>
-            <thead><tr><th>ID</th><th>Kind</th><th>Name / Source</th><th>SHA256</th><th>Size</th><th>Acceptance</th><th>Action</th></tr></thead>
-            <tbody>${artRows || '<tr><td colspan="7" class="muted">No artifacts</td></tr>'}</tbody>
-          </table>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>ID</th><th>Kind</th><th>Name / Source</th><th>SHA256</th><th>Size</th><th>Acceptance</th><th>Action</th></tr></thead>
+              <tbody>${artRows || '<tr><td colspan="7" class="muted">No artifacts</td></tr>'}</tbody>
+            </table>
+          </div>
         </div>`;
     }
 
@@ -694,12 +723,13 @@
       <tr>
         <td class="mono"><strong>${esc(key)}</strong><div class="muted" style="font-size:11px">${esc(p.label || "")}</div></td>
         <td class="muted">${esc(p.source || p.provider || "")}</td>
-        <td><input type="number" step="0.001" min="0" class="search-input" style="width:92px" data-price-key="${esc(key)}" data-price-field="input_usd_per_m" value="${esc(p.input_usd_per_m)}"></td>
-        <td><input type="number" step="0.001" min="0" class="search-input" style="width:92px" data-price-key="${esc(key)}" data-price-field="cached_input_usd_per_m" value="${esc(p.cached_input_usd_per_m)}"></td>
-        <td><input type="number" step="0.001" min="0" class="search-input" style="width:92px" data-price-key="${esc(key)}" data-price-field="output_usd_per_m" value="${esc(p.output_usd_per_m)}"></td>
+        <td><input type="number" step="0.001" min="0" class="num-input" data-price-key="${esc(key)}" data-price-field="input_usd_per_m" value="${esc(p.input_usd_per_m)}"></td>
+        <td><input type="number" step="0.001" min="0" class="num-input" data-price-key="${esc(key)}" data-price-field="cached_input_usd_per_m" value="${esc(p.cached_input_usd_per_m)}"></td>
+        <td><input type="number" step="0.001" min="0" class="num-input" data-price-key="${esc(key)}" data-price-field="output_usd_per_m" value="${esc(p.output_usd_per_m)}"></td>
       </tr>`).join("");
 
     const winLabel = state.usageHours <= 0 ? "All-Time" : (state.usageHours >= 24 ? (state.usageHours / 24) + "d" : state.usageHours + "h");
+    destroyCharts("#chart-usage-");
 
     $("#view-usage").innerHTML = `
       <div class="card">
@@ -770,10 +800,12 @@
           <h2>Usage &amp; Speed by API Token / User (${tenants.length})</h2>
           <span class="muted">Click any user row to expand per-model breakdown</span>
         </div>
-        <table>
-          <thead><tr><th>User / API Token</th><th>Requests</th><th>Prompt / Cached</th><th>Output</th><th>Total</th><th>API Saved ($)</th><th>Decode (Avg/P50)</th><th>Prefill</th><th>TTFT (P50/P95)</th><th>TPOT</th><th>Last Active</th></tr></thead>
-          <tbody>${tenantRows || '<tr><td colspan="11" class="muted">No API gateway traffic recorded in this window yet.</td></tr>'}</tbody>
-        </table>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>User / API Token</th><th>Requests</th><th>Prompt / Cached</th><th>Output</th><th>Total</th><th>API Saved ($)</th><th>Decode (Avg/P50)</th><th>Prefill</th><th>TTFT (P50/P95)</th><th>TPOT</th><th>Last Active</th></tr></thead>
+            <tbody>${tenantRows || '<tr><td colspan="11" class="muted">No API gateway traffic recorded in this window yet.</td></tr>'}</tbody>
+          </table>
+        </div>
       </div>
 
       <div class="card">
@@ -781,10 +813,12 @@
           <h2>Observed Performance &amp; API Savings by Model (${models.length})</h2>
           <span class="muted">Production speed &amp; official API cost comparison across serving models</span>
         </div>
-        <table>
-          <thead><tr><th>Model / Recipe</th><th>Requests</th><th>Tokens</th><th>Cache Hit</th><th>Official API Value ($)</th><th>Decode (Avg / P50 / P95)</th><th>Prefill</th><th>TTFT (P50 / P95)</th><th>TPOT</th></tr></thead>
-          <tbody>${modelRows || '<tr><td colspan="9" class="muted">No model traffic recorded in this window yet.</td></tr>'}</tbody>
-        </table>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Model / Recipe</th><th>Requests</th><th>Tokens</th><th>Cache Hit</th><th>Official API Value ($)</th><th>Decode (Avg / P50 / P95)</th><th>Prefill</th><th>TTFT (P50 / P95)</th><th>TPOT</th></tr></thead>
+            <tbody>${modelRows || '<tr><td colspan="9" class="muted">No model traffic recorded in this window yet.</td></tr>'}</tbody>
+          </table>
+        </div>
       </div>
 
       <div class="card">
@@ -792,25 +826,29 @@
           <h2>Recent Gateway Requests (${recent.length})</h2>
           <span class="muted">Per-request token accounting, API value, TTFT, prefill/decode speed &amp; TPOT</span>
         </div>
-        <table>
-          <thead><tr><th>Time</th><th>User</th><th>Model / API</th><th>Status</th><th>Prompt (Cache)</th><th>Output</th><th>Saved ($)</th><th>TTFT</th><th>Prefill</th><th>Decode</th><th>TPOT</th><th>Total</th></tr></thead>
-          <tbody>${reqRows || '<tr><td colspan="12" class="muted">No requests recorded yet.</td></tr>'}</tbody>
-        </table>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Time</th><th>User</th><th>Model / API</th><th>Status</th><th>Prompt (Cache)</th><th>Output</th><th>Saved ($)</th><th>TTFT</th><th>Prefill</th><th>Decode</th><th>TPOT</th><th>Total</th></tr></thead>
+            <tbody>${reqRows || '<tr><td colspan="12" class="muted">No requests recorded yet.</td></tr>'}</tbody>
+          </table>
+        </div>
       </div>
 
       <div class="card">
         <div class="card-head">
           <h2>Official API Reference Pricing ($ / 1M Tokens)</h2>
           <div class="chip-row">
-            <label class="muted" style="font-size:12px">CNY/USD: <input id="input-cny-rate" type="number" step="0.01" min="0.1" class="search-input" style="width:76px;margin-left:4px" value="${esc(cnyRate)}"></label>
+            <label class="muted" style="font-size:12px">CNY/USD: <input id="input-cny-rate" type="number" step="0.01" min="0.1" class="num-input" style="width:76px;margin-left:4px" value="${esc(cnyRate)}"></label>
             <button class="btn primary" type="button" id="btn-save-pricing">Save Pricing</button>
             <button class="btn" type="button" id="btn-reset-pricing">Reset Official Defaults</button>
           </div>
         </div>
-        <table>
-          <thead><tr><th>Model Key</th><th>Official Price Source</th><th>Input ($/1M)</th><th>Cached Input ($/1M)</th><th>Output ($/1M)</th></tr></thead>
-          <tbody>${pricingRows}</tbody>
-        </table>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Model Key</th><th>Official Price Source</th><th>Input ($/1M)</th><th>Cached Input ($/1M)</th><th>Output ($/1M)</th></tr></thead>
+            <tbody>${pricingRows}</tbody>
+          </table>
+        </div>
       </div>`;
 
     bindUsageActions();
@@ -822,6 +860,10 @@
     const renderOne = (sel, seriesDefs, unit) => {
       const el = $(sel);
       if (!el) return;
+      if (state.charts[sel]) {
+        try { state.charts[sel].destroy(); } catch (_) {}
+        delete state.charts[sel];
+      }
       if (!tsRows || tsRows.length < 2) {
         el.innerHTML = `<div class="muted" style="padding:32px 8px">Need ≥2 time buckets with traffic to plot trend…</div>`;
         return;
@@ -833,7 +875,7 @@
         return;
       }
       el.innerHTML = "";
-      new uPlot({
+      state.charts[sel] = new uPlot({
         width: Math.max(280, el.clientWidth - 4),
         height: 185,
         scales: { x: { time: true } },
@@ -900,22 +942,50 @@
         renderUsage();
       };
     });
+    document.querySelectorAll("[data-price-key]").forEach((inp) => {
+      inp.oninput = () => { state.dirtyPricing = true; };
+    });
+    const cnyInput = $("#input-cny-rate");
+    if (cnyInput) {
+      cnyInput.oninput = () => { state.dirtyPricing = true; };
+    }
     const savePriceBtn = $("#btn-save-pricing");
     if (savePriceBtn) {
       savePriceBtn.onclick = async () => {
         const updates = {};
+        let invalidMsg = null;
         document.querySelectorAll("[data-price-key]").forEach((inp) => {
+          if (invalidMsg) return;
           const k = inp.dataset.priceKey;
           const f = inp.dataset.priceField;
+          const raw = String(inp.value == null ? "" : inp.value).trim();
+          const num = Number(raw);
+          if (raw === "" || !Number.isFinite(num) || num < 0) {
+            invalidMsg = `Invalid ${f} for ${k}: enter a number >= 0`;
+            return;
+          }
           updates[k] = updates[k] || {};
-          updates[k][f] = Number(inp.value);
+          updates[k][f] = num;
         });
+        if (invalidMsg) {
+          toast(invalidMsg);
+          return;
+        }
         const cnyInp = $("#input-cny-rate");
-        const cny = cnyInp ? Number(cnyInp.value) : undefined;
+        let cny = undefined;
+        if (cnyInp) {
+          const rawCny = String(cnyInp.value == null ? "" : cnyInp.value).trim();
+          cny = Number(rawCny);
+          if (rawCny === "" || !Number.isFinite(cny) || cny <= 0 || cny > 1000) {
+            toast("Invalid CNY/USD rate: enter a number in (0, 1000]");
+            return;
+          }
+        }
         try {
           await apiWrite("PUT", "/api/pricing", { pricing: updates, cny_rate: cny, actor: "studio" });
+          state.dirtyPricing = false;
           toast("Saved reference API pricing");
-          await refreshAll();
+          await refreshAll({ forceRender: true });
         } catch (e) { toast(`Pricing save failed: ${e.message}`); }
       };
     }
@@ -924,8 +994,9 @@
       resetPriceBtn.onclick = async () => {
         try {
           await apiWrite("POST", "/api/pricing/reset", { actor: "studio" });
+          state.dirtyPricing = false;
           toast("Reset pricing to official 2026 provider rates");
-          await refreshAll();
+          await refreshAll({ forceRender: true });
         } catch (e) { toast(`Reset failed: ${e.message}`); }
       };
     }
@@ -959,10 +1030,12 @@
     $("#view-jobs").innerHTML = `
       <div class="card">
         <div class="card-head"><h2>Unified Job Queue (${state.jobs.length})</h2></div>
-        <table>
-          <thead><tr><th>Job ID</th><th>Kind</th><th>Title</th><th>State</th><th>Resource</th><th>Progress</th><th>Actions</th></tr></thead>
-          <tbody>${jobRows || '<tr><td colspan="7" class="muted">No jobs yet</td></tr>'}</tbody>
-        </table>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Job ID</th><th>Kind</th><th>Title</th><th>State</th><th>Resource</th><th>Progress</th><th>Actions</th></tr></thead>
+            <tbody>${jobRows || '<tr><td colspan="7" class="muted">No jobs yet</td></tr>'}</tbody>
+          </table>
+        </div>
       </div>
       ${state.selectedJobId ? `
         <div class="card">
@@ -974,10 +1047,12 @@
         </div>` : ""}
       <div class="card">
         <div class="card-head"><h2>Fail-Closed Gate Verdicts (${state.gates.length})</h2></div>
-        <table>
-          <thead><tr><th>Gate ID</th><th>Recipe / Suite</th><th>Verdict</th><th>Clock / Twin</th><th>Approval</th><th>Action</th></tr></thead>
-          <tbody>${gateRows || '<tr><td colspan="6" class="muted">No gate verdicts recorded yet</td></tr>'}</tbody>
-        </table>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Gate ID</th><th>Recipe / Suite</th><th>Verdict</th><th>Clock / Twin</th><th>Approval</th><th>Action</th></tr></thead>
+            <tbody>${gateRows || '<tr><td colspan="6" class="muted">No gate verdicts recorded yet</td></tr>'}</tbody>
+          </table>
+        </div>
       </div>`;
     bindJobsActions();
   }
@@ -1053,10 +1128,12 @@
           </div>
           <div class="field" style="align-self:end"><button class="btn primary" type="submit">Register Tenant</button></div>
         </form>
-        <table>
-          <thead><tr><th>Tenant</th><th>Label</th><th>Token SHA</th><th>Mode</th><th>Active LoRA Adapters</th><th>Actions</th></tr></thead>
-          <tbody>${tenantRows || '<tr><td colspan="6" class="muted">No tenants registered yet (all unmapped traffic uses shared base)</td></tr>'}</tbody>
-        </table>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Tenant</th><th>Label</th><th>Token SHA</th><th>Mode</th><th>Active LoRA Adapters</th><th>Actions</th></tr></thead>
+            <tbody>${tenantRows || '<tr><td colspan="6" class="muted">No tenants registered yet (all unmapped traffic uses shared base)</td></tr>'}</tbody>
+          </table>
+        </div>
       </div>
       <div class="card">
         <div class="card-head">
@@ -1088,17 +1165,21 @@
       </div>
       <div class="card">
         <div class="card-head"><h2>Evolution Runs</h2></div>
-        <table>
-          <thead><tr><th>Run ID</th><th>Tenant / Scope</th><th>Recipe</th><th>State</th><th>Trigger</th><th>Data</th><th>Action</th></tr></thead>
-          <tbody>${runRows || '<tr><td colspan="7" class="muted">No evolution runs yet</td></tr>'}</tbody>
-        </table>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Run ID</th><th>Tenant / Scope</th><th>Recipe</th><th>State</th><th>Trigger</th><th>Data</th><th>Action</th></tr></thead>
+            <tbody>${runRows || '<tr><td colspan="7" class="muted">No evolution runs yet</td></tr>'}</tbody>
+          </table>
+        </div>
       </div>
       <div class="card">
         <div class="card-head"><h2>24h Canary Watchdogs</h2></div>
-        <table>
-          <thead><tr><th>Watchdog</th><th>Tenant</th><th>Recipe</th><th>State</th><th>Active -> Rollback</th><th>Soak Stats</th><th>Action</th></tr></thead>
-          <tbody>${wdRows || '<tr><td colspan="7" class="muted">No watchdogs recorded</td></tr>'}</tbody>
-        </table>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Watchdog</th><th>Tenant</th><th>Recipe</th><th>State</th><th>Active -> Rollback</th><th>Soak Stats</th><th>Action</th></tr></thead>
+            <tbody>${wdRows || '<tr><td colspan="7" class="muted">No watchdogs recorded</td></tr>'}</tbody>
+          </table>
+        </div>
       </div>`;
     bindEvolutionActions();
   }
@@ -1163,17 +1244,21 @@
           <div class="field"><label>T_CEIL (optional 2000..2418)</label><input name="t_ceil_mhz" type="number" min="2000" max="2418" placeholder="2418"></div>
           <div class="field" style="align-self:end"><button class="btn primary" type="submit">Acquire Lease</button></div>
         </form>
-        <table>
-          <thead><tr><th>Lease ID</th><th>Kind</th><th>Owner</th><th>State</th><th>T_CEIL</th><th>Action / Ended</th></tr></thead>
-          <tbody>${lRows || '<tr><td colspan="6" class="muted">No leases recorded</td></tr>'}</tbody>
-        </table>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Lease ID</th><th>Kind</th><th>Owner</th><th>State</th><th>T_CEIL</th><th>Action / Ended</th></tr></thead>
+            <tbody>${lRows || '<tr><td colspan="6" class="muted">No leases recorded</td></tr>'}</tbody>
+          </table>
+        </div>
       </div>
       <div class="card">
         <div class="card-head"><h2>Audit Ledger</h2></div>
-        <table>
-          <thead><tr><th>Time</th><th>Actor</th><th>Action</th><th>Resource</th><th>Outcome</th></tr></thead>
-          <tbody>${aRows || '<tr><td colspan="5" class="muted">No audit entries</td></tr>'}</tbody>
-        </table>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Time</th><th>Actor</th><th>Action</th><th>Resource</th><th>Outcome</th></tr></thead>
+            <tbody>${aRows || '<tr><td colspan="5" class="muted">No audit entries</td></tr>'}</tbody>
+          </table>
+        </div>
       </div>`;
     bindOpsActions();
   }
@@ -1198,77 +1283,9 @@
   }
 
   function bindOverviewActions() {
-    document.querySelectorAll("[data-activate]").forEach((btn) => {
+    document.querySelectorAll("#view-overview [data-activate]").forEach((btn) => {
       btn.onclick = () => activateRecipe(btn.dataset.activate);
     });
-    document.querySelectorAll("[data-copy-alias]").forEach((btn) => {
-      btn.onclick = async () => {
-        const ok = await copyText(btn.dataset.copyAlias);
-        toast(ok ? `Copied alias: ${btn.dataset.copyAlias}` : "Copy failed");
-      };
-    });
-    document.querySelectorAll("[data-alias-save]").forEach((btn) => {
-      btn.onclick = async () => {
-        const alias = btn.dataset.aliasSave;
-        const sel = document.querySelector(`[data-alias-select="${CSS.escape(alias)}"]`);
-        if (!sel) return;
-        try {
-          await apiWrite("PUT", `/api/aliases/${encodeURIComponent(alias)}`, { recipe_id: sel.value, actor: "studio", activate: false });
-          toast(`Mapped ${alias} → ${sel.value}`);
-          await refreshAll();
-        } catch (e) { toast(`Alias save failed: ${e.message}`); }
-      };
-    });
-    document.querySelectorAll("[data-alias-activate]").forEach((btn) => {
-      btn.onclick = async () => {
-        const alias = btn.dataset.aliasActivate;
-        const sel = document.querySelector(`[data-alias-select="${CSS.escape(alias)}"]`);
-        if (!sel) return;
-        try {
-          const res = await apiWrite("PUT", `/api/aliases/${encodeURIComponent(alias)}`, { recipe_id: sel.value, actor: "studio", activate: true });
-          toast(res.job ? `Mapped ${alias} → ${sel.value} & queued switch (${res.job.job_id})` : `Mapped ${alias} → ${sel.value} (already active)`);
-          await refreshAll();
-        } catch (e) {
-          if (String(e.message).includes("in flight")) {
-            if (confirm(`${e.message}\nForce switch anyway?`)) {
-              const res = await apiWrite("PUT", `/api/aliases/${encodeURIComponent(alias)}`, { recipe_id: sel.value, actor: "studio", activate: true, force: true });
-              toast(res.job ? `Mapped ${alias} → ${sel.value} & forced switch (${res.job.job_id})` : `Mapped ${alias} → ${sel.value}`);
-              await refreshAll();
-            }
-          } else {
-            toast(`Map & activate failed: ${e.message}`);
-          }
-        }
-      };
-    });
-    document.querySelectorAll("[data-alias-del]").forEach((btn) => {
-      btn.onclick = async () => {
-        const alias = btn.dataset.aliasDel;
-        if (!confirm(`Delete model alias "${alias}"?`)) return;
-        try {
-          await apiWrite("DELETE", `/api/aliases/${encodeURIComponent(alias)}`, { actor: "studio" });
-          toast(`Deleted alias ${alias}`);
-          await refreshAll();
-        } catch (e) { toast(`Delete failed: ${e.message}`); }
-      };
-    });
-    const addAliasForm = $("#form-add-alias");
-    if (addAliasForm) {
-      addAliasForm.onsubmit = async (ev) => {
-        ev.preventDefault();
-        const fd = new FormData(addAliasForm);
-        try {
-          await apiWrite("POST", "/api/aliases", {
-            alias: String(fd.get("alias") || "").trim(),
-            recipe_id: String(fd.get("recipe_id") || "").trim(),
-            description: String(fd.get("description") || "").trim(),
-            actor: "studio",
-          });
-          toast(`Saved alias ${fd.get("alias")} → ${fd.get("recipe_id")}`);
-          await refreshAll();
-        } catch (e) { toast(`Alias failed: ${e.message}`); }
-      };
-    }
     document.querySelectorAll("[data-range]").forEach((btn) => {
       btn.onclick = () => {
         state.rangeHours = Number(btn.dataset.range);
@@ -1303,13 +1320,18 @@
         renderModels();
       };
     });
-    document.querySelectorAll("[data-activate]").forEach((btn) => {
+    document.querySelectorAll("#view-models [data-activate]").forEach((btn) => {
       btn.onclick = () => activateRecipe(btn.dataset.activate);
     });
     document.querySelectorAll("[data-copy-alias]").forEach((btn) => {
       btn.onclick = async () => {
         const ok = await copyText(btn.dataset.copyAlias);
         toast(ok ? `Copied alias: ${btn.dataset.copyAlias}` : "Copy failed");
+      };
+    });
+    document.querySelectorAll("[data-alias-select]").forEach((sel) => {
+      sel.onchange = () => {
+        state.dirtyAliases[sel.dataset.aliasSelect] = sel.value;
       };
     });
     document.querySelectorAll("[data-alias-save]").forEach((btn) => {
@@ -1319,8 +1341,9 @@
         if (!sel) return;
         try {
           await apiWrite("PUT", `/api/aliases/${encodeURIComponent(alias)}`, { recipe_id: sel.value, actor: "studio", activate: false });
+          delete state.dirtyAliases[alias];
           toast(`Mapped ${alias} → ${sel.value}`);
-          await refreshAll();
+          await refreshAll({ forceRender: true });
         } catch (e) { toast(`Alias save failed: ${e.message}`); }
       };
     });
@@ -1331,14 +1354,16 @@
         if (!sel) return;
         try {
           const res = await apiWrite("PUT", `/api/aliases/${encodeURIComponent(alias)}`, { recipe_id: sel.value, actor: "studio", activate: true });
+          delete state.dirtyAliases[alias];
           toast(res.job ? `Mapped ${alias} → ${sel.value} & queued switch (${res.job.job_id})` : `Mapped ${alias} → ${sel.value} (already active)`);
-          await refreshAll();
+          await refreshAll({ forceRender: true });
         } catch (e) {
           if (String(e.message).includes("in flight")) {
             if (confirm(`${e.message}\nForce switch anyway?`)) {
               const res = await apiWrite("PUT", `/api/aliases/${encodeURIComponent(alias)}`, { recipe_id: sel.value, actor: "studio", activate: true, force: true });
+              delete state.dirtyAliases[alias];
               toast(res.job ? `Mapped ${alias} → ${sel.value} & forced switch (${res.job.job_id})` : `Mapped ${alias} → ${sel.value}`);
-              await refreshAll();
+              await refreshAll({ forceRender: true });
             }
           } else {
             toast(`Map & activate failed: ${e.message}`);
@@ -1352,8 +1377,9 @@
         if (!confirm(`Delete model alias "${alias}"?`)) return;
         try {
           await apiWrite("DELETE", `/api/aliases/${encodeURIComponent(alias)}`, { actor: "studio" });
+          delete state.dirtyAliases[alias];
           toast(`Deleted alias ${alias}`);
-          await refreshAll();
+          await refreshAll({ forceRender: true });
         } catch (e) { toast(`Delete failed: ${e.message}`); }
       };
     });
@@ -1363,14 +1389,16 @@
         ev.preventDefault();
         const fd = new FormData(addAliasForm);
         try {
+          const aliasVal = String(fd.get("alias") || "").trim();
           await apiWrite("POST", "/api/aliases", {
-            alias: String(fd.get("alias") || "").trim(),
+            alias: aliasVal,
             recipe_id: String(fd.get("recipe_id") || "").trim(),
             description: String(fd.get("description") || "").trim(),
             actor: "studio",
           });
-          toast(`Saved alias ${fd.get("alias")} → ${fd.get("recipe_id")}`);
-          await refreshAll();
+          delete state.dirtyAliases[aliasVal];
+          toast(`Saved alias ${aliasVal} → ${fd.get("recipe_id")}`);
+          await refreshAll({ forceRender: true });
         } catch (e) { toast(`Alias failed: ${e.message}`); }
       };
     }
@@ -1698,6 +1726,9 @@
   }
 
   function switchView(viewName) {
+    destroyCharts();
+    state.dirtyPricing = false;
+    state.dirtyAliases = {};
     document.querySelectorAll("#nav-tabs .tab").forEach((b) => b.classList.toggle("active", b.dataset.view === viewName));
     document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${viewName}`));
     state.view = viewName;
@@ -1714,7 +1745,8 @@
     else if (state.view === "ops") renderOps();
   }
 
-  async function refreshAll() {
+  async function refreshAll(opts = {}) {
+    const forceRender = Boolean(opts && opts.forceRender);
     try {
       const uqs = new URLSearchParams({ hours: String(state.usageHours), limit: "50" });
       if (state.usageTenant) uqs.set("tenant_id", state.usageTenant);
@@ -1738,7 +1770,15 @@
       state.audit = audit.audit || [];
       state.usage = usage;
       if (state.selectedJobId) await loadJobLog();
-      renderActiveView();
+      renderHeader();
+      const hasDirtyView = (
+        isUserEditingActiveView() ||
+        (state.view === "usage" && state.dirtyPricing) ||
+        (state.view === "models" && Object.keys(state.dirtyAliases).length > 0)
+      );
+      if (forceRender || !hasDirtyView) {
+        renderActiveView();
+      }
     } catch (_) {}
   }
 
@@ -1748,7 +1788,15 @@
     es.onopen = () => { dot.className = "dot ok"; };
     es.onerror = () => { dot.className = "dot err"; };
     const onChange = () => refreshAll();
-    ["lease.acquired", "lease.released", "lease.changed", "lease.preempting", "job.queued", "job.started", "job.finished", "gate.recorded", "gate.approved", "recipe.updated", "cluster.active_changed", "tenant.updated", "tenant.adapter_changed", "evolution.promoted", "evolution.rolled_back"].forEach((t) => es.addEventListener(t, onChange));
+    [
+      "lease.acquired", "lease.released", "lease.changed", "lease.preempting",
+      "job.queued", "job.started", "job.finished",
+      "gate.recorded", "gate.approved",
+      "recipe.updated", "cluster.active_changed",
+      "alias.updated", "alias.deleted", "pricing.updated",
+      "tenant.updated", "tenant.adapter_changed",
+      "evolution.promoted", "evolution.rolled_back",
+    ].forEach((t) => es.addEventListener(t, onChange));
   }
 
   document.querySelectorAll("#nav-tabs .tab").forEach((btn) => {

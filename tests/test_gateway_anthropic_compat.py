@@ -196,7 +196,7 @@ def test_anthropic_translation_helpers():
     })
     assert anth["type"] == "message"
     assert anth["stop_reason"] == "end_turn"
-    assert anth["content"] == [{"type": "thinking", "thinking": "Hmm"}, {"type": "text", "text": "Hi"}]
+    assert anth["content"] == [{"type": "thinking", "thinking": "Hmm", "signature": ""}, {"type": "text", "text": "Hi"}]
     assert anth["usage"]["input_tokens"] == 75
     assert anth["usage"]["cache_read_input_tokens"] == 25
     assert anth["usage"]["output_tokens"] == 10
@@ -252,7 +252,7 @@ def test_gateway_anthropic_fallback_streaming_and_non_streaming(tmp_path: Path):
         doc = json.loads(raw)
         assert doc["type"] == "message"
         assert doc["stop_reason"] == "tool_use"
-        assert doc["content"][0] == {"type": "thinking", "thinking": "Step 1"}
+        assert doc["content"][0] == {"type": "thinking", "thinking": "Step 1", "signature": ""}
         assert doc["content"][1] == {"type": "text", "text": "Done"}
         assert doc["content"][2]["type"] == "tool_use"
         assert doc["content"][2]["input"] == {"city": "Tokyo"}
@@ -525,13 +525,27 @@ dgpp_spec_decode_num_accepted_tokens_total 650
             up_srv.server_close()
 
         # 5. Verify overview() uses 0.35 GiB mem_crit threshold for ultra-dense (>=95 GiB/rank) Ergo recipe
-        for drv in daemon.derivers.values():
-            drv.mem = {"available_gib": 0.9, "total_gib": 123.1}
-            drv.last_seen_ts = time.time()
-            drv.online = True
+        now_ts = time.time()
+        for h_name, drv in daemon.derivers.items():
+            drv.ingest({
+                "ts": now_ts,
+                "host": h_name,
+                "mem": {"MemTotal": int(123.1 * (1024 ** 3)), "MemAvailable": int(0.9 * (1024 ** 3))},
+            })
         ov = daemon.overview()
+        assert all(h["online"] and h["mem"]["available_gib"] is not None for h in ov["hosts"])
         mem_alerts = [a for a in ov["alerts"] if "MemAvailable" in a.get("what", "")]
         assert mem_alerts == [], f"unexpected false MemAvailable alerts for dense Ergo recipe: {mem_alerts}"
+        # Non-vacuous check: dropping below 0.35 GiB MUST fire MemAvailable critical alerts
+        for h_name, drv in daemon.derivers.items():
+            drv.ingest({
+                "ts": now_ts + 1.0,
+                "host": h_name,
+                "mem": {"MemTotal": int(123.1 * (1024 ** 3)), "MemAvailable": int(0.20 * (1024 ** 3))},
+            })
+        ov_low = daemon.overview()
+        mem_alerts_low = [a for a in ov_low["alerts"] if "MemAvailable" in a.get("what", "")]
+        assert len(mem_alerts_low) == len(daemon.derivers)
 
         # 6. Verify crash recovery releases stale GPU lease owned by an interrupted job
         stale_job_id = "job-crash-orphan"
@@ -723,3 +737,364 @@ def test_anthropic_tool_filtering_and_dedup():
     assert "web_search" not in names
     assert names.count("read_file") == 1
     assert len(names) == 181
+
+
+def test_anthropic_parallel_interleaved_tool_calls_eof_and_multimodal():
+    from miraged.anthropic_compat import estimate_anthropic_input_tokens
+
+    # 1. Interleaved parallel tool_use + split function.name + omitted index with distinct id
+    adp = OpenAIToAnthropicStreamAdapter(req_model="ergo")
+    chunks = [
+        {"id": "chatcmpl-p1", "choices": [{"delta": {"reasoning_content": "Thinking..."}}]},
+        {"id": "chatcmpl-p1", "choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_a", "function": {"name": "get_"}}]}}]},
+        {"id": "chatcmpl-p1", "choices": [{"delta": {"tool_calls": [{"index": 1, "id": "call_b", "function": {"name": "read_file", "arguments": '{"path":'}}]}}]},
+        {"id": "chatcmpl-p1", "choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"name": "weather", "arguments": '{"city":"LA"}'}}]}}]},
+        {"id": "chatcmpl-p1", "choices": [{"delta": {"tool_calls": [{"index": 1, "function": {"arguments": '"/tmp/a"}'}}]}}]},
+        # Third call with omitted index and new id
+        {"id": "chatcmpl-p1", "choices": [{"delta": {"tool_calls": [{"id": "call_c", "function": {"name": "ls", "arguments": "{}"}}]}}]},
+        {"id": "chatcmpl-p1", "choices": [{"delta": {}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 50, "completion_tokens": 30, "prompt_tokens_details": {"cached_tokens": 999}}},
+    ]
+    out_bytes = b""
+    for c in chunks:
+        for ev in adp.feed(f"data: {json.dumps(c)}\n\n".encode("utf-8")):
+            out_bytes += ev
+    for ev in adp.feed(b"data: [DONE]\n\n"):
+        out_bytes += ev
+    text = out_bytes.decode("utf-8")
+    assert '"type":"signature_delta","signature":""' in text
+    assert '"id":"call_a","name":"get_weather"' in text
+    assert '"id":"call_b","name":"read_file"' in text
+    assert '"id":"call_c","name":"ls"' in text
+    assert '"stop_reason":"tool_use"' in text
+    assert "event: message_stop" in text
+    # Verify each block index was opened once and never reopened
+    starts = [
+        json.loads(line[6:])["index"]
+        for line in text.splitlines()
+        if line.startswith("data: ") and '"type":"content_block_start"' in line
+    ]
+    assert starts == sorted(set(starts)) and len(starts) == 4  # thinking + 3 tool_use blocks
+
+    # 2. Unexpected EOF without [DONE] or finish_reason -> emits event: error, not message_stop
+    adp_eof = OpenAIToAnthropicStreamAdapter(req_model="ergo")
+    adp_eof.feed(b'data: {"id":"chatcmpl-eof","choices":[{"delta":{"content":"partial"}}]}\n\n')
+    eof_evs = b"".join(adp_eof.finalize()).decode("utf-8")
+    assert "event: error" in eof_evs
+    assert '"type":"api_error"' in eof_evs
+    assert "event: message_stop" not in eof_evs
+    assert adp_eof.stream_error is not None
+
+    # 3. Multimodal blocks (image/document/tool_reference), adaptive thinking, tool_choice validation,
+    #    content_filter refusal, and base64-safe count_tokens estimation
+    big_b64 = "A" * 120_000
+    anth_req = {
+        "model": "ergo",
+        "thinking": {"type": "adaptive"},
+        "tools": [{"name": "bash", "input_schema": {"type": "object"}}],
+        "tool_choice": {"type": "tool", "name": "missing_tool"},
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": big_b64}},
+                    {"type": "document", "title": "Spec", "source": {"type": "text", "data": "Hello world"}},
+                    {"type": "tool_reference", "tool_name": "bash"},
+                ],
+            }
+        ],
+    }
+    oai = anthropic_to_openai_request(anth_req)
+    assert oai["chat_template_kwargs"] == {"enable_thinking": True}
+    assert "tool_choice" not in oai  # invalid missing tool stripped safely
+    user_txt = oai["messages"][0]["content"]
+    assert "image/png" in user_txt and "Spec" in user_txt and "bash" in user_txt
+    est = estimate_anthropic_input_tokens(anth_req)
+    assert 1500 <= est <= 2500, f"base64 payload should not inflate count_tokens: got {est}"
+
+    refused = openai_to_anthropic_response({
+        "id": "chatcmpl-ref",
+        "model": "ergo-uncensored-exl3-3.08bpw",
+        "choices": [{"message": {"role": "assistant", "content": ""}, "finish_reason": "content_filter"}],
+        "usage": {"prompt_tokens": 100, "completion_tokens": 0, "prompt_tokens_details": {"cached_tokens": 250}},
+    }, echo_model="ergo")
+    assert refused["model"] == "ergo"
+    assert refused["stop_reason"] == "refusal"
+    assert refused["usage"]["input_tokens"] == 0
+    assert refused["usage"]["cache_read_input_tokens"] == 100
+
+
+def test_gateway_inactive_model_404_echo_alias_and_sse_keepalive(tmp_path: Path, monkeypatch):
+    import miraged.gateway as gw_mod
+
+    seen: list[tuple[str, dict[str, Any]]] = []
+    block_release = threading.Event()
+
+    class SlowUpstreamHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            raw = self.rfile.read(length) if length else b"{}"
+            body = json.loads(raw.decode("utf-8"))
+            seen.append((self.path, body))
+            if self.path != "/v1/chat/completions":
+                out = json.dumps({"error": {"message": "not found"}}).encode("utf-8")
+                self.send_response(404)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(out)
+                return
+
+            mode = str((body.get("messages") or [{}])[-1].get("content") or "")
+            if body.get("stream"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                if "SLOW_KEEPALIVE" in mode:
+                    time.sleep(0.22)
+                elif "HANG_UNTIL_CLOSE" in mode:
+                    block_release.wait(timeout=5.0)
+                    return
+                ev = {
+                    "id": "chatcmpl-ka",
+                    "model": "ergo-uncensored-exl3-3.08bpw",
+                    "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 2, "prompt_tokens_details": {"cached_tokens": 5}},
+                }
+                self.wfile.write(f"data: {json.dumps(ev)}\n\ndata: [DONE]\n\n".encode("utf-8"))
+                self.wfile.flush()
+                return
+
+            out = json.dumps({
+                "id": "chatcmpl-fast",
+                "model": "ergo-uncensored-exl3-3.08bpw",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 1},
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(out)
+
+    up_srv = ThreadingHTTPServer(("127.0.0.1", 0), SlowUpstreamHandler)
+    threading.Thread(target=up_srv.serve_forever, daemon=True).start()
+    up_addr = f"127.0.0.1:{up_srv.server_address[1]}"
+
+    cluster = load_cluster(str(CLUSTER_JSON))
+    daemon = MirageDaemon(
+        cluster=cluster,
+        db_path=str(tmp_path / "miraged.db"),
+        log_dir=str(tmp_path / "logs"),
+        collect=False,
+        control_enabled=True,
+        start_background=False,
+    )
+    monkeypatch.setattr(gw_mod, "SSE_KEEPALIVE_S", 0.06)
+    gw_srv, gw = make_gateway_server(daemon, "127.0.0.1", 0, upstream=up_addr, upstream_key=UPSTREAM_KEY)
+    threading.Thread(target=gw_srv.serve_forever, daemon=True).start()
+    try:
+        daemon.models.register_artifact(
+            artifact_id="art-ergo-ka",
+            kind="exl3_weights",
+            name="Ergo Uncensored",
+            source_uri="local:///data/models/ergo",
+            revision="test",
+            sha256="c" * 64,
+            size_bytes=100_000_000_000,
+        )
+        daemon.models.save_recipe(
+            recipe_id="ergo-uncensored-308",
+            label="Ergo Uncensored",
+            model_family="ergo",
+            served_model="ergo-uncensored-exl3-3.08bpw",
+            base_artifact_id="art-ergo-ka",
+            status="active",
+            deploy={"kind": "containers", "hosts": cluster["host_names"], "containers": [f"ergo-unc-dgpp-r{i}" for i in range(4)]},
+            runtime_profile={"weights_per_rank_gib": 102.55, "max_context": 1048576, "openai_only": True, "anthropic_compat": "translate"},
+        )
+        daemon._active_recipe_override = "ergo-uncensored-308"
+        tok = "sk-mirage-ka-test"
+        daemon.tenants.register_tenant(tenant_id="ka-user", label="KA", raw_token=tok)
+
+        # 1. Fail-fast HTTP 404 for inactive alias and explicit inactive recipe (does NOT hit upstream)
+        before_seen = len(seen)
+        c1, _, b1 = _post(gw.listen_port, "/v1/messages", {"model": "glm-5.3-flash", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]}, tok)
+        assert c1 == 404
+        assert json.loads(b1)["type"] == "error"
+        assert json.loads(b1)["error"]["type"] == "not_found_error"
+
+        c2, _, b2 = _post(gw.listen_port, "/v1/chat/completions", {"model": "glm53-fp8", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]}, tok)
+        assert c2 == 404
+        assert "inactive recipe" in json.loads(b2)["error"]["message"]
+
+        c3, _, _ = _post(gw.listen_port, "/v1/messages/count_tokens", {"model": "glm-5.3-flash", "messages": [{"role": "user", "content": "hi"}]}, tok)
+        assert c3 == 404
+        assert len(seen) == before_seen, "inactive model requests must fail fast without hitting upstream"
+
+        # 2. Active alias "ergo" echoes "ergo" in Anthropic response but records canonical served_model in store
+        c4, _, b4 = _post(gw.listen_port, "/v1/messages", {"model": "ergo", "max_tokens": 16, "messages": [{"role": "user", "content": "fast"}]}, tok)
+        assert c4 == 200
+        assert json.loads(b4)["model"] == "ergo"
+        recs = daemon.store.recent_requests(limit=5, tenant_id="ka-user")
+        assert recs[0]["model"] == "ergo-uncensored-exl3-3.08bpw"
+
+        # 3. Active SSE keepalive emitted during slow prefill before first byte
+        c5, _, b5 = _post(
+            gw.listen_port,
+            "/v1/messages",
+            {"model": "ergo", "max_tokens": 16, "stream": True, "messages": [{"role": "user", "content": "SLOW_KEEPALIVE"}]},
+            tok,
+        )
+        assert c5 == 200
+        txt5 = b5.decode("utf-8")
+        assert ": keep-alive\n\n" in txt5
+        assert "event: message_start" in txt5 and "event: message_stop" in txt5
+
+        # 4. Early client disconnect cancels upstream and clears in_flight promptly
+        conn = http.client.HTTPConnection("127.0.0.1", gw.listen_port, timeout=5)
+        payload = json.dumps({"model": "ergo", "max_tokens": 16, "stream": True, "messages": [{"role": "user", "content": "HANG_UNTIL_CLOSE"}]}).encode("utf-8")
+        conn.request("POST", "/v1/messages", body=payload, headers={"Content-Type": "application/json", "Content-Length": str(len(payload)), "x-api-key": tok})
+        resp = conn.getresponse()
+        assert resp.status == 200
+        time.sleep(0.08)
+        resp.close()
+        conn.close()
+        deadline = time.time() + 1.5
+        while gw.list_in_flight() and time.time() < deadline:
+            time.sleep(0.03)
+        assert gw.list_in_flight() == [], "disconnected streaming client must release gateway in_flight promptly"
+    finally:
+        block_release.set()
+        gw_srv.shutdown()
+        gw_srv.server_close()
+        up_srv.shutdown()
+        up_srv.server_close()
+        daemon.close()
+
+
+def test_control_plane_security_sql_pricing_and_alerts(tmp_path: Path):
+    import pytest
+    from miraged.http_api import make_server
+    from miraged.pricing import resolve_price_entry, seed_default_aliases
+
+    cluster = load_cluster(str(CLUSTER_JSON))
+    daemon = MirageDaemon(
+        cluster=cluster,
+        db_path=str(tmp_path / "miraged.db"),
+        log_dir=str(tmp_path / "logs"),
+        collect=False,
+        control_enabled=False,  # read-only daemon
+        start_background=False,
+    )
+    srv = make_server(daemon, "127.0.0.1", 0)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    port = srv.server_address[1]
+    try:
+        # 1. Pricing: reject NaN/inf, deep-merge per key, legacy glm53-fp8 fallback, publish event
+        with pytest.raises(ValueError):
+            daemon.set_model_pricing(pricing={"ergo": {"input_usd_per_m": float("nan")}})
+        with pytest.raises(ValueError):
+            daemon.set_model_pricing(pricing={"ergo": {"input_usd_per_m": 2.0}}, cny_rate=float("inf"))
+        assert daemon.list_model_pricing()["ergo"]["input_usd_per_m"] == 1.0  # no partial write
+
+        daemon.set_model_pricing(pricing={"ergo": {"output_usd_per_m": 5.5}})
+        daemon.set_model_pricing(pricing={"ergo": {"input_usd_per_m": 1.25}})
+        pm = daemon.list_model_pricing()
+        assert pm["ergo"]["input_usd_per_m"] == 1.25
+        assert pm["ergo"]["output_usd_per_m"] == 5.5  # preserved by deep merge!
+        k_leg, _ = resolve_price_entry(recipe_id="glm53-fp8", model="unknown", model_family="")
+        assert k_leg == "glm-5.3-flash"
+
+        # 2. seed_default_aliases skips archived preferred recipes
+        seeded = seed_default_aliases([
+            {"recipe_id": "ergo-uncensored-308", "model_family": "ergo", "status": "archived"},
+            {"recipe_id": "ergo-alt-400", "model_family": "ergo", "status": "staging"},
+        ])
+        assert seeded["ergo"]["recipe_id"] == "ergo-alt-400"
+
+        # 3. set_model_alias(activate=True) pre-validates before mutating SQLite
+        before_target = {a["alias"]: a["recipe_id"] for a in daemon.list_model_aliases()}["glm-5.3-flash"]
+        with pytest.raises(PermissionError):
+            daemon.set_model_alias("glm-5.3-flash", "deepseek-v41-1017", activate=True)
+        after_target = {a["alias"]: a["recipe_id"] for a in daemon.list_model_aliases()}["glm-5.3-flash"]
+        assert after_target == before_target
+
+        # 4. SQL usage_totals_by_model & cached_tokens clamping & hours=0 All-Time requests
+        daemon.store.add_request(
+            ts=1000.0, tenant_id="u1", recipe_id="glm53-fp8", model="red-snow-5.3-flash-fp8",
+            status="ok", prompt_tokens=100, cached_tokens=999, generated_tokens=50,
+        )
+        totals = daemon.store.usage_totals_by_model(since_ts=0.0)
+        assert totals["summary"]["prompt_tokens"] == 100
+        assert totals["summary"]["cached_tokens"] == 100  # clamped!
+        assert totals["summary"]["uncached_prompt_tokens"] == 0
+
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        conn.request("GET", "/api/usage/requests?hours=0")
+        resp = conn.getresponse()
+        assert resp.status == 200
+        reqs_all = json.loads(resp.read())["requests"]
+        assert len(reqs_all) == 1 and reqs_all[0]["ts"] == 1000.0
+
+        # 5. HTTP API security & malformed input guards
+        raw_job = json.dumps({"kind": "custom_ops", "title": "blocked in read-only"}).encode("utf-8")
+        conn.request("POST", "/api/jobs", body=raw_job, headers={"Content-Type": "application/json", "Content-Length": str(len(raw_job)), "X-Mirage-Control": "1"})
+        assert conn.getresponse().status == 403
+        conn.close()
+
+        # Enable control and verify privileged kind + live_cmd are still blocked on POST /api/jobs
+        daemon.control_enabled = True
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        for bad_body in (
+            {"kind": "recipe_switch", "title": "bypass", "payload": {"recipe_id": "glm53-fp8"}},
+            {"kind": "evo_cycle", "title": "bypass", "payload": {"run_id": "r1"}},
+            {"kind": "custom_ops", "title": "rce", "payload": {"live_cmd": ["id"]}},
+        ):
+            raw = json.dumps(bad_body).encode("utf-8")
+            conn.request("POST", "/api/jobs", body=raw, headers={"Content-Type": "application/json", "Content-Length": str(len(raw)), "X-Mirage-Control": "1"})
+            r = conn.getresponse()
+            r.read()
+            assert r.status == 403
+
+        # Malformed SSE since -> 400
+        conn.request("GET", "/api/events?since=notanint")
+        r_sse = conn.getresponse()
+        r_sse.read()
+        assert r_sse.status == 400
+        conn.close()
+
+        # 6. Alerts: unrestored terminated lease T_CEIL + stale governor fallback to live board temp
+        now = time.time()
+        with daemon.store.tx() as sconn:
+            sconn.execute(
+                """INSERT INTO leases(lease_id, scope, kind, priority, owner, reason, state,
+                       t_ceil_mhz, t_ceil_restored, created_ts, heartbeat_ts, ttl_s, metadata_json)
+                   VALUES ('lease-unrestored', 'cluster_gpu', 'GATE_WINDOW', 60, 'tester', 'test', 'released',
+                       2200, 0, ?, ?, 60.0, '{}')""",
+                (now - 30, now - 10),
+            )
+        for h_name, drv in daemon.derivers.items():
+            drv.ingest({
+                "ts": now,
+                "host": h_name,
+                "governor": {"board_c": 50.0, "cap_mhz": 2418, "age_s": 240.0},
+                "temps": {"zone0": 86.0},
+                "mem": {"MemTotal": int(128 * (1024 ** 3)), "MemAvailable": int(40 * (1024 ** 3))},
+            })
+        ov = daemon.overview()
+        whats = [a["what"] for a in ov["alerts"]]
+        assert any("T_CEIL not restored" in w for w in whats)
+        assert any("thermal governor stale" in w for w in whats)
+        assert any("86.0C >= 85C" in w for w in whats)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        daemon.close()

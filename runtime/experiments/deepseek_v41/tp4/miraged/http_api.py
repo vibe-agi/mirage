@@ -80,7 +80,11 @@ def make_handler(daemon: MirageDaemon):
             return None, data
 
         def _serve_sse(self, query: dict[str, list[str]]) -> None:
-            last_seq = int((query.get("since") or [self.headers.get("Last-Event-ID") or "0"])[0])
+            raw_since = (query.get("since") or [self.headers.get("Last-Event-ID") or "0"])[0]
+            try:
+                last_seq = max(0, int(raw_since))
+            except ValueError:
+                return self._send_json(400, {"error": "invalid since / Last-Event-ID"})
             once = (query.get("once") or ["0"])[0] == "1"
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -147,7 +151,12 @@ def make_handler(daemon: MirageDaemon):
             if self.headers.get(CONTROL_HEADER) != "1":
                 return self._send_json(403, {"error": f"missing {CONTROL_HEADER}: 1 header"})
             body: dict[str, Any] = {}
-            length = int(self.headers.get("Content-Length") or "0")
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                return self._send_json(400, {"error": "invalid Content-Length"})
+            if length < 0 or length > MAX_BODY_BYTES:
+                return self._send_json(413, {"error": f"request body exceeds {MAX_BODY_BYTES} bytes"})
             if length > 0:
                 err, parsed_body = self._read_json()
                 if err is not None:
@@ -167,7 +176,7 @@ def make_handler(daemon: MirageDaemon):
                 self._send_json(403, {"error": str(exc)})
             except KeyError as exc:
                 self._send_json(404, {"error": str(exc)})
-            except ValueError as exc:
+            except (ValueError, TypeError) as exc:
                 self._send_json(400, {"error": str(exc)})
             except RuntimeError as exc:
                 self._send_json(409, {"error": str(exc)})
@@ -280,7 +289,7 @@ def make_handler(daemon: MirageDaemon):
                 tenant_id = (query.get("tenant_id") or [""])[0] or None
                 recipe_id = (query.get("recipe_id") or [""])[0] or None
                 limit = int((query.get("limit") or ["100"])[0])
-                since = time.time() - max(0.05, hours) * 3600.0
+                since = 0.0 if hours <= 0 else (time.time() - max(0.05, hours) * 3600.0)
                 return 200, {
                     "requests": daemon.store.recent_requests(
                         limit=limit,
@@ -478,10 +487,18 @@ def make_handler(daemon: MirageDaemon):
                 return 200, {"jobs": daemon.jobs.list_jobs(state=state, limit=limit)}
 
             if method == "POST" and path == "/api/jobs":
+                if not daemon.control_enabled:
+                    raise PermissionError("control mutations are disabled on this daemon")
+                kind = str(body.get("kind") or "").strip()
+                if kind in ("recipe_switch", "evo_cycle", "evo_train"):
+                    raise PermissionError(f"job kind '{kind}' must be submitted via its dedicated endpoint")
+                payload = body.get("payload")
+                if isinstance(payload, dict) and payload.get("live_cmd") is not None:
+                    raise PermissionError("live_cmd is not permitted via API")
                 job = daemon.jobs.submit(
-                    kind=body.get("kind", ""),
+                    kind=kind,
                     title=body.get("title", ""),
-                    payload=body.get("payload"),
+                    payload=payload,
                     requires_gpu=bool(body.get("requires_gpu", False)),
                     priority=body.get("priority"),
                     steps=body.get("steps"),

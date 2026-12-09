@@ -21,6 +21,9 @@ import hmac
 import http.client
 import json
 import os
+import queue
+import select
+import socket
 import threading
 import time
 import urllib.parse
@@ -38,6 +41,7 @@ from .anthropic_compat import (
 
 MAX_REQ_BODY_BYTES = 64 * 1024 * 1024  # 64 MiB (supports base64 images & 1M-context payloads)
 UPSTREAM_TIMEOUT_S = 1800.0            # 30 min (supports deep 1M-context prefills)
+SSE_KEEPALIVE_S = 15.0                 # Emit keepalive & check client disconnect every 15s during silence
 
 _HOP_BY_HOP = frozenset({
     "accept-encoding",
@@ -233,17 +237,17 @@ class _StreamMetricsTracker:
         if not isinstance(usage, dict):
             return
         if any(k in usage for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")):
-            inp = int(usage.get("input_tokens") or 0)
-            c_read = int(usage.get("cache_read_input_tokens") or 0)
-            c_create = int(usage.get("cache_creation_input_tokens") or 0)
+            inp = max(0, int(usage.get("input_tokens") or 0))
+            c_read = max(0, int(usage.get("cache_read_input_tokens") or 0))
+            c_create = max(0, int(usage.get("cache_creation_input_tokens") or 0))
             tot_prompt = inp + c_read + c_create
             if tot_prompt >= self.prompt_tokens:
                 self.prompt_tokens = tot_prompt
             if c_read >= self.cached_tokens:
-                self.cached_tokens = c_read
+                self.cached_tokens = min(self.prompt_tokens, c_read)
             self.has_exact_usage = True
         if "output_tokens" in usage and usage["output_tokens"] is not None:
-            out = int(usage["output_tokens"])
+            out = max(0, int(usage["output_tokens"]))
             if out >= self.generated_tokens:
                 self.generated_tokens = out
             self.has_exact_usage = True
@@ -262,12 +266,15 @@ class _StreamMetricsTracker:
         if cached is None:
             cached = usage.get("cached_tokens")
         if pt is not None:
-            self.prompt_tokens = max(self.prompt_tokens, int(pt))
+            self.prompt_tokens = max(self.prompt_tokens, max(0, int(pt)))
             self.has_exact_usage = True
         if cached is not None:
-            self.cached_tokens = max(self.cached_tokens, int(cached))
+            c_val = max(0, int(cached))
+            if self.prompt_tokens > 0:
+                c_val = min(self.prompt_tokens, c_val)
+            self.cached_tokens = max(self.cached_tokens, c_val)
         if ct is not None:
-            self.generated_tokens = max(self.generated_tokens, int(ct))
+            self.generated_tokens = max(self.generated_tokens, max(0, int(ct)))
             self.has_exact_usage = True
 
 
@@ -278,11 +285,12 @@ def _extract_json_usage(endpoint: str, payload: dict[str, Any]) -> tuple[str, in
     if not isinstance(usage, dict):
         return model, 0, 0, 0
     if endpoint.startswith("/v1/messages") or "cache_read_input_tokens" in usage:
-        inp = int(usage.get("input_tokens") or 0)
-        c_read = int(usage.get("cache_read_input_tokens") or 0)
-        c_create = int(usage.get("cache_creation_input_tokens") or 0)
-        out = int(usage.get("output_tokens") or 0)
-        return model, inp + c_read + c_create, c_read, out
+        inp = max(0, int(usage.get("input_tokens") or 0))
+        c_read = max(0, int(usage.get("cache_read_input_tokens") or 0))
+        c_create = max(0, int(usage.get("cache_creation_input_tokens") or 0))
+        out = max(0, int(usage.get("output_tokens") or 0))
+        tot = inp + c_read + c_create
+        return model, tot, min(tot, c_read), out
     pt = usage.get("prompt_tokens")
     if pt is None:
         pt = usage.get("input_tokens") or 0
@@ -293,7 +301,8 @@ def _extract_json_usage(endpoint: str, payload: dict[str, Any]) -> tuple[str, in
     cached = details.get("cached_tokens") if isinstance(details, dict) else None
     if cached is None:
         cached = usage.get("cached_tokens") or 0
-    return model, int(pt), int(cached), int(ct)
+    pt_i = max(0, int(pt))
+    return model, pt_i, max(0, min(pt_i, int(cached))), max(0, int(ct))
 
 
 def compute_speed_metrics(
@@ -571,6 +580,9 @@ def make_gateway_server(
                         return
                     if length > 0:
                         body_bytes = self.rfile.read(length)
+                        if len(body_bytes) < length:
+                            self._send_client_error(endpoint, 400, "Incomplete request body")
+                            return
                 ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
                 if ctype == "application/json" and body_bytes:
                     try:
@@ -591,20 +603,55 @@ def make_gateway_server(
             if not req_model and active_rcp:
                 req_model = served_model or recipe_id
 
-            # Resolve logical base-model aliases (e.g. "ergo-uncensored", "ergo", "glm-5.3", "deepseek-v4.1")
+            # Resolve canonical base-model aliases (e.g. "ergo", "glm-5.3-flash", "deepseek-v4.1-flash")
             # configured in Studio so clients keep a single stable model name while operators swap quants.
             alias_name, alias_rcp = (
                 daemon.resolve_model_alias(req_model) if hasattr(daemon, "resolve_model_alias") else (None, None)
             )
+            is_model_endpoint = method == "POST" and endpoint in (
+                "/v1/chat/completions",
+                "/v1/completions",
+                "/v1/responses",
+                "/v1/messages",
+                "/v1/messages/count_tokens",
+            )
+            # Fail fast with HTTP 404 instead of silently serving the wrong model when a client
+            # requests an alias or explicit registered recipe that is NOT currently active.
+            if is_model_endpoint and active_rcp is not None and recipe_id and recipe_id != "unknown":
+                if alias_name is not None:
+                    target_rid = str(alias_rcp.get("recipe_id") or "") if isinstance(alias_rcp, dict) else ""
+                    if not target_rid or target_rid != recipe_id:
+                        self._send_client_error(
+                            endpoint,
+                            404,
+                            f"Model alias '{alias_name}' targets recipe '{target_rid or 'missing'}' "
+                            f"which is inactive (active: '{recipe_id}'). "
+                            f"Switch in Mirage Studio (Models -> Map & Activate) or run 'mirage-ctl use {target_rid}'.",
+                        )
+                        return
+                elif req_model and req_model != recipe_id and req_model != served_model and not req_model.lower().startswith("claude-"):
+                    for other in daemon.models.list_recipes():
+                        if other.get("status") == "archived":
+                            continue
+                        orid = str(other.get("recipe_id") or "")
+                        osrv = str(other.get("served_model") or "")
+                        if orid != recipe_id and req_model in (orid, osrv) and osrv != served_model:
+                            self._send_client_error(
+                                endpoint,
+                                404,
+                                f"Model '{req_model}' belongs to inactive recipe '{orid}' "
+                                f"(active: '{recipe_id}'). Switch in Mirage Studio or run 'mirage-ctl use {orid}'.",
+                            )
+                            return
+
             upstream_model = req_model
             if served_model:
                 lm = req_model.lower()
                 if alias_name is not None:
-                    # Route configured base alias seamlessly to the active backend's served_model.
                     upstream_model = served_model
                 elif prefer_translate and (
                     not req_model
-                    or endpoint == "/v1/messages"
+                    or endpoint in ("/v1/messages", "/v1/messages/count_tokens")
                     or lm.startswith("claude-")
                     or req_model == recipe_id
                     or "/" in req_model
@@ -621,7 +668,7 @@ def make_gateway_server(
                         req_json["stream_options"] = {**(sopt if isinstance(sopt, dict) else {}), "include_usage": True}
                         mutated = True
                 if (
-                    endpoint in ("/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages")
+                    endpoint in ("/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens")
                     and upstream_model
                     and req_json.get("model") != upstream_model
                 ):
@@ -653,7 +700,7 @@ def make_gateway_server(
                     oai_req = anthropic_to_openai_request(
                         req_json,
                         default_model=served_model or req_model,
-                        override_model=served_model if served_model else "",
+                        override_model=upstream_model or served_model,
                     )
                     return (
                         "/v1/chat/completions",
@@ -690,6 +737,7 @@ def make_gateway_server(
                 )
 
             conn: http.client.HTTPConnection | None = None
+            resp: http.client.HTTPResponse | None = None
             status_str = "ok"
             err_msg: str | None = None
             resp_model = req_model
@@ -744,7 +792,11 @@ def make_gateway_server(
 
                 if is_sse_resp and up_status < 400:
                     tracker = _StreamMetricsTracker(endpoint, clock=gw._perf)
-                    adapter = OpenAIToAnthropicStreamAdapter(req_model=req_model) if translate_anthropic else None
+                    adapter = (
+                        OpenAIToAnthropicStreamAdapter(req_model=req_model, echo_model=alias_name or "")
+                        if translate_anthropic
+                        else None
+                    )
                     self.send_response(up_status)
                     self.send_header("Content-Type", "text/event-stream; charset=utf-8" if translate_anthropic else up_ctype)
                     self.send_header("Cache-Control", "no-cache")
@@ -767,11 +819,90 @@ def make_gateway_server(
                     def _write_chunk(data: bytes) -> None:
                         self.wfile.write(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
 
+                    def _client_disconnected() -> bool:
+                        try:
+                            rlist, _, _ = select.select([self.connection], [], [], 0.0)
+                            if rlist:
+                                peek = self.connection.recv(1, socket.MSG_PEEK)
+                                return peek == b""
+                        except OSError:
+                            return True
+                        return False
+
+                    # Dedicated reader thread avoids Python SocketIO permanent timeout poisoning
+                    # ("cannot read from timed out object") while supporting zero-latency chunk
+                    # forwarding, periodic SSE keepalives, and <=1s client-disconnect cancellation.
+                    up_sock = conn.sock
+                    if up_sock is None:
+                        raw_fp = getattr(resp, "fp", None)
+                        raw_io = getattr(raw_fp, "raw", None)
+                        up_sock = getattr(raw_io, "_sock", None)
+
+                    chunk_q: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=32)
+                    stop_reader = threading.Event()
+
+                    def _put_item(kind: str, val: Any) -> None:
+                        while not stop_reader.is_set():
+                            try:
+                                chunk_q.put((kind, val), timeout=0.2)
+                                return
+                            except queue.Full:
+                                continue
+
+                    def _read_upstream() -> None:
+                        try:
+                            while not stop_reader.is_set():
+                                data = resp.read1(4096) if hasattr(resp, "read1") else resp.read(1024)
+                                if not data:
+                                    _put_item("eof", None)
+                                    return
+                                _put_item("data", data)
+                        except BaseException as exc:
+                            if not stop_reader.is_set():
+                                _put_item("err", exc)
+
+                    reader_t = threading.Thread(target=_read_upstream, name="gw-sse-reader", daemon=True)
+                    reader_t.start()
+                    last_activity = gw._perf()
+                    poll_s = max(0.02, min(SSE_KEEPALIVE_S, 1.0))
+
                     try:
                         while True:
                             try:
-                                chunk = resp.read1(4096) if hasattr(resp, "read1") else resp.read(1024)
-                            except (http.client.HTTPException, OSError) as up_exc:
+                                kind, item = chunk_q.get(timeout=poll_s)
+                            except queue.Empty:
+                                now_p = gw._perf()
+                                if now_p - t_start >= UPSTREAM_TIMEOUT_S:
+                                    status_str = "upstream_error"
+                                    err_msg = f"upstream stream timed out after {int(UPSTREAM_TIMEOUT_S)}s"
+                                    err_ev = (
+                                        f"event: error\ndata: {json.dumps(openai_error_to_anthropic(504, json.dumps({'error': {'message': err_msg}})), separators=(',', ':'))}\n\n".encode("utf-8")
+                                        if translate_anthropic or endpoint.startswith("/v1/messages")
+                                        else f"data: {json.dumps({'error': {'message': err_msg, 'type': 'upstream_timeout'}}, separators=(',', ':'))}\n\n".encode("utf-8")
+                                    )
+                                    try:
+                                        _write_chunk(err_ev)
+                                        self.wfile.write(b"0\r\n\r\n")
+                                        self.wfile.flush()
+                                    except OSError:
+                                        pass
+                                    break
+                                if _client_disconnected():
+                                    raise BrokenPipeError("client closed socket during prefill/wait")
+                                if now_p - last_activity >= SSE_KEEPALIVE_S:
+                                    keepalive = (
+                                        b'event: ping\ndata: {"type":"ping"}\n\n'
+                                        if (adapter is not None and adapter._started)
+                                        else b": keep-alive\n\n"
+                                    )
+                                    _write_chunk(keepalive)
+                                    self.wfile.flush()
+                                    last_activity = now_p
+                                continue
+                            if kind == "eof":
+                                break
+                            if kind == "err":
+                                up_exc = item
                                 status_str = "upstream_error"
                                 err_msg = f"upstream stream broken: {str(up_exc)[:180]}"
                                 err_ev = (
@@ -786,8 +917,8 @@ def make_gateway_server(
                                 except OSError:
                                     pass
                                 break
-                            if not chunk:
-                                break
+                            chunk = item
+                            last_activity = gw._perf()
                             if adapter is not None:
                                 for ev in adapter.feed(chunk):
                                     tracker.feed(ev)
@@ -797,8 +928,6 @@ def make_gateway_server(
                                 tracker.feed(chunk)
                                 _write_chunk(chunk)
                                 self.wfile.flush()
-                        else:
-                            pass
                         if status_str == "ok":
                             if adapter is not None:
                                 for ev in adapter.finalize():
@@ -811,6 +940,17 @@ def make_gateway_server(
                         status_str = "client_abort"
                         err_msg = "client disconnected mid-stream"
                     finally:
+                        stop_reader.set()
+                        if up_sock is not None:
+                            try:
+                                up_sock.shutdown(socket.SHUT_RDWR)
+                            except OSError:
+                                pass
+                        try:
+                            resp.close()
+                        except Exception:
+                            pass
+                        reader_t.join(timeout=0.5)
                         tracker.finalize()
                         if status_str == "ok":
                             s_err = (adapter.stream_error if adapter is not None else None) or tracker.stream_error
@@ -820,7 +960,7 @@ def make_gateway_server(
                         if tracker.model:
                             resp_model = tracker.model
                         prompt_toks = tracker.prompt_tokens
-                        cached_toks = tracker.cached_tokens
+                        cached_toks = min(prompt_toks, tracker.cached_tokens) if prompt_toks > 0 else tracker.cached_tokens
                         gen_toks = tracker.generated_tokens if tracker.has_exact_usage else tracker._delta_chunks
                         t_first_tok = tracker.t_first_token
                 else:
@@ -856,7 +996,11 @@ def make_gateway_server(
                             jdoc = json.loads(raw_body.decode("utf-8", errors="replace"))
                             if isinstance(jdoc, dict):
                                 if translate_anthropic:
-                                    jdoc = openai_to_anthropic_response(jdoc, req_model=req_model)
+                                    jdoc = openai_to_anthropic_response(
+                                        jdoc,
+                                        req_model=req_model,
+                                        echo_model=alias_name or "",
+                                    )
                                     raw_body = json.dumps(jdoc, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                                     up_ctype = "application/json; charset=utf-8"
                                 m_out, pt, ct_cached, gt = _extract_json_usage(endpoint, jdoc)
@@ -898,6 +1042,11 @@ def make_gateway_server(
                     except OSError:
                         pass
             finally:
+                if resp is not None:
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
                 if conn is not None:
                     try:
                         conn.close()
@@ -921,7 +1070,7 @@ def make_gateway_server(
                             ts=wall_ts,
                             tenant_id=tenant["tenant_id"],
                             recipe_id=recipe_id,
-                            model=resp_model or req_model or recipe_id,
+                            model=served_model or resp_model or req_model or recipe_id,
                             endpoint=endpoint,
                             stream=is_stream,
                             status=status_str,

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import socket
 import subprocess
@@ -302,15 +303,14 @@ class MirageDaemon:
         self.jobs.register_handler("evo_cycle", self._job_evo_cycle)
         self.jobs.register_handler("custom_ops", self._job_custom_ops)
 
-    def activate_recipe(
+    def _validate_activate_recipe(
         self,
         recipe_id: str,
         *,
         force: bool = False,
         override_admission: bool = False,
-        actor: str = "operator",
     ) -> dict[str, Any]:
-        """Validate Rule-H admission + in-flight requests and submit an atomic `recipe_switch` GPU job."""
+        """Validate control permission, recipe existence, Rule-H admission, and in-flight requests."""
         if not self.control_enabled:
             raise PermissionError("control mutations are disabled on this daemon")
         rcp = self.models.get_recipe(recipe_id)
@@ -326,6 +326,22 @@ class MirageDaemon:
         )
         if busy > 0 and not force:
             raise RuntimeError(f"{busy} request(s) currently in flight; pass force=true to interrupt")
+        return rcp
+
+    def activate_recipe(
+        self,
+        recipe_id: str,
+        *,
+        force: bool = False,
+        override_admission: bool = False,
+        actor: str = "operator",
+    ) -> dict[str, Any]:
+        """Validate Rule-H admission + in-flight requests and submit an atomic `recipe_switch` GPU job."""
+        rcp = self._validate_activate_recipe(
+            recipe_id,
+            force=force,
+            override_admission=override_admission,
+        )
 
         return self.jobs.submit(
             kind="recipe_switch",
@@ -364,14 +380,14 @@ class MirageDaemon:
         except Exception as exc:
             self._sync_live_states_after_switch(all_recipes)
             if prev is not None and getattr(exc, "rolled_back", False):
-                self._active_recipe_override = prev["recipe_id"]
+                self._active_recipe_override = None if self.collect else prev["recipe_id"]
             else:
                 self._active_recipe_override = None
             raise
 
         # Sync live host container state immediately so Overview reflects the new active Recipe without delay
         self._sync_live_states_after_switch(all_recipes)
-        self._active_recipe_override = recipe_id
+        self._active_recipe_override = None if self.collect else recipe_id
         self.leases.set_desired_serving(recipe_id, actor=job["created_by"], reason=f"activated via {job['job_id']}")
         self.events.publish("cluster.active_changed", {"recipe_id": recipe_id})
         ctx.set_progress(100.0, "active")
@@ -608,6 +624,8 @@ class MirageDaemon:
         total_steps = int(p.get("total_steps", 20))
         ctx.update_step(1, "running", {"resume_step": resume_step, "total_steps": total_steps})
         self.evolution.update_run_state(run_id, state="training", train_tokens=mix["total_tokens"])
+        if p.get("live_cmd") is not None:
+            raise PermissionError("arbitrary live_cmd in evo_cycle payload is disabled")
         train_res = adapter.train_resumable(
             work_dir=work_dir,
             run=run,
@@ -615,7 +633,7 @@ class MirageDaemon:
             total_steps=total_steps,
             resume_step=resume_step,
             ctx=ctx,
-            live_cmd=p.get("live_cmd"),
+            live_cmd=None,
             step_sleep_s=float(p.get("step_sleep_s", 0.0)),
         )
         if not train_res["completed"]:
@@ -710,11 +728,23 @@ class MirageDaemon:
     def _raw_aliases(self) -> dict[str, dict[str, Any]]:
         stored = self.store.get_meta("model_aliases_v1", None)
         recipes = self.models.list_recipes()
-        if isinstance(stored, dict):
-            return {str(k): dict(v) for k, v in stored.items() if isinstance(v, dict)}
         seeded = seed_default_aliases(recipes)
+        now = self._clock()
+        if isinstance(stored, dict):
+            out = {str(k): dict(v) for k, v in stored.items() if isinstance(v, dict)}
+            deleted_raw = self.store.get_meta("model_aliases_deleted_v1", [])
+            deleted = set(str(x) for x in deleted_raw) if isinstance(deleted_raw, list) else set()
+            changed = False
+            for k, v in seeded.items():
+                if k not in out and k not in deleted:
+                    entry = dict(v)
+                    entry.setdefault("updated_ts", now)
+                    out[k] = entry
+                    changed = True
+            if changed:
+                self.store.set_meta("model_aliases_v1", out)
+            return out
         if seeded:
-            now = self._clock()
             for v in seeded.values():
                 v.setdefault("updated_ts", now)
             self.store.set_meta("model_aliases_v1", seeded)
@@ -762,6 +792,14 @@ class MirageDaemon:
         rcp = self.models.get_recipe(rid)
         if rcp is None:
             raise ValueError(f"unknown target recipe_id: {rid!r}")
+        need_switch = False
+        if activate:
+            if not self.control_enabled:
+                raise PermissionError("control mutations are disabled on this daemon")
+            if self.active_recipe_id() != rid:
+                # Pre-validate admission and in-flight requests before persisting alias mutation
+                self._validate_activate_recipe(rid, force=force)
+                need_switch = True
         now = self._clock()
         with self._lock:
             raw = self._raw_aliases()
@@ -773,6 +811,9 @@ class MirageDaemon:
                 "updated_ts": now,
             }
             self.store.set_meta("model_aliases_v1", raw)
+            deleted_raw = self.store.get_meta("model_aliases_deleted_v1", [])
+            if isinstance(deleted_raw, list) and name in deleted_raw:
+                self.store.set_meta("model_aliases_deleted_v1", [x for x in deleted_raw if x != name])
         self.store.audit(
             actor=actor,
             action="model_alias_set",
@@ -784,10 +825,8 @@ class MirageDaemon:
         )
         self.events.publish("alias.updated", {"alias": name, "recipe_id": rid})
         job: dict[str, Any] | None = None
-        if activate and self.control_enabled:
-            active_id = self.active_recipe_id()
-            if active_id != rid:
-                job = self.activate_recipe(rid, actor=actor, force=force)
+        if need_switch:
+            job = self.activate_recipe(rid, actor=actor, force=force)
         item = next((a for a in self.list_model_aliases() if a["alias"] == name), raw[name])
         return {"alias": item, "job": job}
 
@@ -799,6 +838,11 @@ class MirageDaemon:
                 raise KeyError(f"model alias not found: {name}")
             removed = raw.pop(name)
             self.store.set_meta("model_aliases_v1", raw)
+            deleted_raw = self.store.get_meta("model_aliases_deleted_v1", [])
+            deleted = list(deleted_raw) if isinstance(deleted_raw, list) else []
+            if name not in deleted:
+                deleted.append(name)
+                self.store.set_meta("model_aliases_deleted_v1", deleted)
         self.store.audit(
             actor=actor,
             action="model_alias_delete",
@@ -834,7 +878,7 @@ class MirageDaemon:
         val = self.store.get_meta("pricing_cny_rate", DEFAULT_CNY_PER_USD)
         try:
             r = float(val)
-            return r if r > 0 else DEFAULT_CNY_PER_USD
+            return r if (math.isfinite(r) and r > 0) else DEFAULT_CNY_PER_USD
         except (TypeError, ValueError):
             return DEFAULT_CNY_PER_USD
 
@@ -850,6 +894,12 @@ class MirageDaemon:
         actor: str = "operator",
     ) -> dict[str, Any]:
         now = self._clock()
+        validated_rate: float | None = None
+        if cny_rate is not None:
+            rate = float(cny_rate)
+            if not math.isfinite(rate) or rate <= 0 or rate > 1000:
+                raise ValueError("cny_rate must be a finite number in (0, 1000]")
+            validated_rate = round(rate, 4)
         with self._lock:
             if pricing is not None:
                 if not isinstance(pricing, dict):
@@ -857,27 +907,37 @@ class MirageDaemon:
                 existing = self.store.get_meta("model_pricing_v1", {})
                 if not isinstance(existing, dict):
                     existing = {}
-                merged_overrides = {**existing, **pricing}
+                merged_overrides: dict[str, Any] = {
+                    str(k): dict(v) for k, v in existing.items() if isinstance(v, dict)
+                }
+                for raw_k, raw_v in pricing.items():
+                    if not isinstance(raw_v, dict):
+                        raise ValueError(f"pricing[{raw_k!r}] must be an object")
+                    key = str(raw_k).strip()
+                    if not key:
+                        continue
+                    prev_entry = merged_overrides.get(key)
+                    merged_overrides[key] = {**(prev_entry if isinstance(prev_entry, dict) else {}), **raw_v}
                 # Validate via normalize_pricing_map before persisting
                 normalized = normalize_pricing_map(merged_overrides)
                 self.store.set_meta("model_pricing_v1", merged_overrides)
             else:
                 normalized = self.list_model_pricing()
-            if cny_rate is not None:
-                rate = float(cny_rate)
-                if rate <= 0 or rate > 1000:
-                    raise ValueError("cny_rate must be in (0, 1000]")
-                self.store.set_meta("pricing_cny_rate", round(rate, 4))
+            if validated_rate is not None:
+                self.store.set_meta("pricing_cny_rate", validated_rate)
+        cur_rate = self.get_cny_rate()
+        keys = sorted(pricing.keys()) if isinstance(pricing, dict) else []
         self.store.audit(
             actor=actor,
             action="model_pricing_set",
             resource_kind="pricing",
             resource_id="model_pricing_v1",
             outcome="ok",
-            detail={"keys": sorted(pricing.keys()) if isinstance(pricing, dict) else [], "cny_rate": self.get_cny_rate()},
+            detail={"keys": keys, "cny_rate": cur_rate},
             ts=now,
         )
-        return {"pricing": normalized, "cny_rate": self.get_cny_rate()}
+        self.events.publish("pricing.updated", {"keys": keys, "cny_rate": cur_rate})
+        return {"pricing": normalized, "cny_rate": cur_rate}
 
     def reset_model_pricing(self, *, actor: str = "operator") -> dict[str, Any]:
         with self._lock:
@@ -892,6 +952,7 @@ class MirageDaemon:
             detail={},
             ts=self._clock(),
         )
+        self.events.publish("pricing.updated", {"reset": True, "cny_rate": DEFAULT_CNY_PER_USD})
         return {"pricing": self.list_model_pricing(), "cny_rate": self.get_cny_rate()}
 
     def _enrich_cost_fields(
@@ -1127,7 +1188,15 @@ class MirageDaemon:
             mem_crit_gib = max(2.0, min(8.0, float(floor_gib) - 2.0))
         else:
             mem_crit_gib = 8.0
-        alerts = evaluate_alerts(hosts, self.health.latest, lease, mem_crit_gib=mem_crit_gib)
+        unrestored = self.store.list_unrestored_leases()
+        alerts = evaluate_alerts(
+            hosts,
+            self.health.latest,
+            lease,
+            mem_crit_gib=mem_crit_gib,
+            unrestored_leases=unrestored,
+            now=now,
+        )
         recipes = self.models.list_recipes()
         for r in recipes:
             r["live"] = live.get(r["recipe_id"], {"running": 0, "of": 0, "known": False, "full": False})
@@ -1136,7 +1205,7 @@ class MirageDaemon:
         cny_rate = self.get_cny_rate()
 
         def _summary_with_cost(since: float) -> dict[str, Any]:
-            raw_u = self.store.usage_analytics(since_ts=since, recent_limit=1)
+            raw_u = self.store.usage_totals_by_model(since_ts=since)
             bm = [
                 self._enrich_cost_fields(row, recipe_families=recipe_families, pricing_map=pricing_map, cny_rate=cny_rate)
                 for row in raw_u["by_model"]
