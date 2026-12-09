@@ -23,8 +23,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-HOSTS = ("spark-2a59", "spark-33bb", "spark-bc70", "spark-c4e4")
-EXPECTED_TAILSCALE_IPS = ("100.64.0.9", "100.64.0.10", "100.64.0.15", "100.64.0.16")
+HOSTS = ("node-0", "node-1", "node-2", "node-3")
+EXPECTED_TAILSCALE_IPS = ("10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4")
 
 
 def _http_json(
@@ -557,7 +557,7 @@ def run_live_suite(
                 },
             }],
             "tool_choice": {"type": "auto"},
-            "messages": [{"role": "user", "content": "Check the GPU board temperature of spark-33bb using get_cluster_temp."}],
+            "messages": [{"role": "user", "content": "Check the GPU board temperature of node-1 using get_cluster_temp."}],
         },
         timeout=90.0,
     )
@@ -709,11 +709,11 @@ def run_live_suite(
 def main(argv: Optional[List[str]] = None) -> int:
     p = argparse.ArgumentParser(description="Mirage Ergo-Uncensored-3.08bpw Phase B Validator & M1/M2 Benchmark")
     p.add_argument("--mode", choices=("precheck", "live"), required=True)
-    p.add_argument("--ssh-user", default="null")
-    p.add_argument("--miraged-url", default="http://100.64.0.10:18980")
+    p.add_argument("--ssh-user", default="mirage")
+    p.add_argument("--miraged-url", default="http://127.0.0.1:18980")
     p.add_argument("--recipe-id", default="ergo-uncensored-308")
-    p.add_argument("--gateway-url", default="http://100.64.0.10:18970")
-    p.add_argument("--metrics-url", default="http://100.64.0.9:18971/metrics/prometheus")
+    p.add_argument("--gateway-url", default="http://127.0.0.1:18970")
+    p.add_argument("--metrics-url", default="http://127.0.0.1:18971/metrics/prometheus")
     p.add_argument("--served-model", default="ergo-uncensored-exl3-3.08bpw")
     p.add_argument("--api-key-file", default="")
     p.add_argument("--max-tokens", type=int, default=256)

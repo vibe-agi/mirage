@@ -9,7 +9,7 @@
 GENERATION=tp4-20261022-v1                  # names the containers, the unit and the labels
 PIPELINE_STAGES=1                           # tp4.sh runs one TP4 group (pipelines: plan A2)
 PIPELINE_STAGE=0
-SSH_USER=null                               # every host action is ssh SSH_USER@HOSTS[r]
+SSH_USER=mirage                             # every host action is ssh SSH_USER@HOSTS[r]
 # Same path on all four hosts. Holds: serve (the TP4 build), target.json
 # (mirage.v41.tp-group-target), peer.key (32 bytes, mode 600), seccomp.json.
 # Rank 0 also holds mirage-model-server (the frontend binary). tp4.sh prepare

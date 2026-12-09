@@ -157,7 +157,7 @@ class RouterTelemetryManager:
         store: MirageStore,
         *,
         data_dir: str,
-        runtime_base_url: str = "http://100.64.0.9:18971",
+        runtime_base_url: str = "http://127.0.0.1:18971",
         api_key_fn: Callable[[], str] | None = None,
         clock: Callable[[], float] = time.time,
         min_tokens_threshold: int = DEFAULT_MIN_TOKENS_THRESHOLD,
@@ -261,19 +261,19 @@ class RouterTelemetryManager:
             dd_c = _zero_int_matrix(layers, experts)
             dd_w = _zero_float_matrix(layers, experts)
             delta_hits = 0
-            for l in range(layers):
+            for layer_idx in range(layers):
                 for e in range(experts):
                     if p_reset or prev is None:
-                        dp_c[l][e], dp_w[l][e] = cur_pc[l][e], cur_pw[l][e]
+                        dp_c[layer_idx][e], dp_w[layer_idx][e] = cur_pc[layer_idx][e], cur_pw[layer_idx][e]
                     else:
-                        dp_c[l][e] = max(0, cur_pc[l][e] - prev["p_counts"][l][e])
-                        dp_w[l][e] = max(0.0, cur_pw[l][e] - prev["p_wsums"][l][e])
+                        dp_c[layer_idx][e] = max(0, cur_pc[layer_idx][e] - prev["p_counts"][layer_idx][e])
+                        dp_w[layer_idx][e] = max(0.0, cur_pw[layer_idx][e] - prev["p_wsums"][layer_idx][e])
                     if d_reset or prev is None:
-                        dd_c[l][e], dd_w[l][e] = cur_dc[l][e], cur_dw[l][e]
+                        dd_c[layer_idx][e], dd_w[layer_idx][e] = cur_dc[layer_idx][e], cur_dw[layer_idx][e]
                     else:
-                        dd_c[l][e] = max(0, cur_dc[l][e] - prev["d_counts"][l][e])
-                        dd_w[l][e] = max(0.0, cur_dw[l][e] - prev["d_wsums"][l][e])
-                    delta_hits += dp_c[l][e] + dd_c[l][e]
+                        dd_c[layer_idx][e] = max(0, cur_dc[layer_idx][e] - prev["d_counts"][layer_idx][e])
+                        dd_w[layer_idx][e] = max(0.0, cur_dw[layer_idx][e] - prev["d_wsums"][layer_idx][e])
+                    delta_hits += dp_c[layer_idx][e] + dd_c[layer_idx][e]
 
         # Persist BEFORE advancing `_last_live_raw` so a transient SQLite failure never drops telemetry
         if delta_hits > 0:
@@ -354,9 +354,9 @@ class RouterTelemetryManager:
                 continue
             sum_pt += _safe_count(r["prefill_tokens"])
             sum_dt += _safe_count(r["decode_tokens"])
-            for l in range(layers):
-                off = l * experts
-                rpc, rpw, rdc, rdw = pc[l], pw[l], dc[l], dw[l]
+            for layer_idx in range(layers):
+                off = layer_idx * experts
+                rpc, rpw, rdc, rdw = pc[layer_idx], pw[layer_idx], dc[layer_idx], dw[layer_idx]
                 for e in range(experts):
                     idx = off + e
                     acc_pc[idx] = min(MAX_SAFE_INT, acc_pc[idx] + _safe_count(rpc[e]))
@@ -366,10 +366,10 @@ class RouterTelemetryManager:
 
         payload = json.dumps(
             {
-                "pc": [list(acc_pc[l * experts : (l + 1) * experts]) for l in range(layers)],
-                "pw": [[round(x, 5) for x in acc_pw[l * experts : (l + 1) * experts]] for l in range(layers)],
-                "dc": [list(acc_dc[l * experts : (l + 1) * experts]) for l in range(layers)],
-                "dw": [[round(x, 5) for x in acc_dw[l * experts : (l + 1) * experts]] for l in range(layers)],
+                "pc": [list(acc_pc[layer_idx * experts : (layer_idx + 1) * experts]) for layer_idx in range(layers)],
+                "pw": [[round(x, 5) for x in acc_pw[layer_idx * experts : (layer_idx + 1) * experts]] for layer_idx in range(layers)],
+                "dc": [list(acc_dc[layer_idx * experts : (layer_idx + 1) * experts]) for layer_idx in range(layers)],
+                "dw": [[round(x, 5) for x in acc_dw[layer_idx * experts : (layer_idx + 1) * experts]] for layer_idx in range(layers)],
             },
             separators=(",", ":"),
         ).encode("utf-8")
@@ -416,11 +416,11 @@ class RouterTelemetryManager:
         clean_dw: list[list[float]] = []
         p_hits = 0
         d_hits = 0
-        for l in range(layers):
-            rpc = [_safe_count(x) for x in prefill_counts[l]]
-            rpw = [round(_safe_weight(x), 5) for x in prefill_weight_sums[l]]
-            rdc = [_safe_count(x) for x in dc[l]]
-            rdw = [round(_safe_weight(x), 5) for x in dw[l]]
+        for layer_idx in range(layers):
+            rpc = [_safe_count(x) for x in prefill_counts[layer_idx]]
+            rpw = [round(_safe_weight(x), 5) for x in prefill_weight_sums[layer_idx]]
+            rdc = [_safe_count(x) for x in dc[layer_idx]]
+            rdw = [round(_safe_weight(x), 5) for x in dw[layer_idx]]
             p_hits += sum(rpc)
             d_hits += sum(rdc)
             clean_pc.append(rpc)
@@ -622,9 +622,9 @@ class RouterTelemetryManager:
                 baseline_toks += pt + dt
             in_half1 = idx_w < mid
 
-            for l in range(layers):
-                off = l * experts
-                rpc, rpw, rdc, rdw = pc[l], pw[l], dc[l], dw[l]
+            for layer_idx in range(layers):
+                off = layer_idx * experts
+                rpc, rpw, rdc, rdw = pc[layer_idx], pw[layer_idx], dc[layer_idx], dw[layer_idx]
                 for e in range(experts):
                     ci = off + e
                     c_val = _safe_count(rpc[e]) + _safe_count(rdc[e])
@@ -669,8 +669,8 @@ class RouterTelemetryManager:
         r_cold = 0
         r_tot = 0
 
-        for l in range(layers):
-            off = l * experts
+        for layer_idx in range(layers):
+            off = layer_idx * experts
             ranked = self._rank_layer_experts(tot_c, tot_w, off, experts)
             hot_set = {e for e, _ in ranked[:n_hot]}
             warm_set = {e for e, _ in ranked[n_hot : n_hot + n_warm]}

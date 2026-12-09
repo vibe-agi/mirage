@@ -22,16 +22,14 @@ import json
 import math
 import os
 import re
-import signal
 import statistics
-import subprocess
 import threading
 import time
 from typing import Any, Callable
 
 from .ergo_dspark_trainer import M3DA_MAX_BYTES, decode_m3da, inspect_m3da_file, train_ergo_dspark_m3da
 from .evolution import EvolutionEngine
-from .expert_memory import redact_obj, redact_secrets
+from .expert_memory import redact_obj
 from .jobs import JobContext, JobEngine
 from .leases import KIND_PRIORITY, LeaseError, LeaseManager
 from .models import ModelRegistry

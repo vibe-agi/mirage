@@ -19,15 +19,14 @@ if str(TP4_DIR) not in sys.path:
 
 from miraged.config import load_cluster  # noqa: E402
 from miraged.daemon import MirageDaemon  # noqa: E402
-from miraged.evo_pipeline import DsparkRuntimeClient  # noqa: E402
-from miraged.gateway import GatewayState, derive_head_prefix_cache_key, make_gateway_server  # noqa: E402
+from miraged.gateway import derive_head_prefix_cache_key, make_gateway_server  # noqa: E402
 from miraged.http_api import make_server  # noqa: E402
 from miraged.router_telemetry import RouterTelemetryManager  # noqa: E402
 from miraged.store import MirageStore  # noqa: E402
 from miraged.expert_memory import ExpertMemoryStore  # noqa: E402
 from miraged.trajectory_rsi import TrajectoryRSIEngine  # noqa: E402
 
-CLUSTER_JSON = TP4_DIR / "ops" / "cluster.ours.json"
+CLUSTER_JSON = TP4_DIR / "ops" / "cluster.example.json"
 
 
 def _req(port: int, method: str, path: str, body: dict[str, Any] | None = None, headers: dict[str, str] | None = None) -> tuple[int, dict[str, Any]]:
@@ -225,21 +224,21 @@ def test_s3_1_router_telemetry_convergence_drift_and_historical_log_import(tmp_p
         r1 = mgr.poll_runtime()
         assert r1["supported"] is True and r1["delta_hits"] > 0
         # Poll 2: counters increment smoothly (delta only, no double count)
-        for l in range(layers):
+        for layer_idx in range(layers):
             for e in range(experts):
-                live_state["pc"][l][e] *= 2
-                live_state["pw"][l][e] *= 2.0
-                live_state["dc"][l][e] *= 2
-                live_state["dw"][l][e] *= 2.0
+                live_state["pc"][layer_idx][e] *= 2
+                live_state["pw"][layer_idx][e] *= 2.0
+                live_state["dc"][layer_idx][e] *= 2
+                live_state["dw"][layer_idx][e] *= 2.0
         r2 = mgr.poll_runtime()
         assert r2["delta_hits"] == r1["delta_hits"]
         # Poll 3: simulate engine restart (counters reset smaller than prev -> treated as fresh delta!)
-        for l in range(layers):
+        for layer_idx in range(layers):
             for e in range(experts):
-                live_state["pc"][l][e] = 100 if e < 4 else (20 if e < 10 else 1)
-                live_state["pw"][l][e] = 200.0 if e < 4 else (30.0 if e < 10 else 0.5)
-                live_state["dc"][l][e] = 50 if e < 4 else (10 if e < 10 else 0)
-                live_state["dw"][l][e] = 100.0 if e < 4 else (15.0 if e < 10 else 0.0)
+                live_state["pc"][layer_idx][e] = 100 if e < 4 else (20 if e < 10 else 1)
+                live_state["pw"][layer_idx][e] = 200.0 if e < 4 else (30.0 if e < 10 else 0.5)
+                live_state["dc"][layer_idx][e] = 50 if e < 4 else (10 if e < 10 else 0)
+                live_state["dw"][layer_idx][e] = 100.0 if e < 4 else (15.0 if e < 10 else 0.0)
         r3 = mgr.poll_runtime()
         assert r3["delta_hits"] == r1["delta_hits"]
 
@@ -488,7 +487,7 @@ def test_audit_regressions_redos_sanitization_drift_symlink_and_rsi_safety(tmp_p
     assert "router_telemetry.py" in inst and "trajectory_rsi.py" in inst
 
     # 3. P0-4 & P1-1: scheme-less frontend URL normalization + non-ASCII / CRLF cache key sanitization
-    assert _normalize_base_url("100.64.0.9:18971") == "http://100.64.0.9:18971"
+    assert _normalize_base_url("127.0.0.1:18971") == "http://127.0.0.1:18971"
     for nasty in ("缓存键", "abc\r\nX-Injected: 1", "foo\x00bar"):
         clean = _sanitize_cache_key(nasty)
         assert clean.startswith("mirage:key:") and all(0x21 <= ord(c) <= 0x7E for c in clean)

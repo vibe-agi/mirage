@@ -1,1 +1,0 @@
-{"projection":"attention_output","launches":8,"tokens":1024,"capacity":1024,"workspace_bytes":4227072,"bit_exact":true,"complete_input_scale_bytes":32768,"readonly_unchanged":true,"guards_and_exact_allocations":true,"model_numeric_gate_passed":false}

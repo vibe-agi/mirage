@@ -2,8 +2,8 @@
 # Four-Spark run of mirage_tp4_rdma_gather_probe (NCCL and the RDMA ring) from the control machine over
 # `ssh mirage@HOST`, in the serve image with the rank containers' RDMA mounts (tp4.conf IMAGE, NCCL_LIB_DIR).
 #   dist: copy the probe binary and a fresh 32-byte key from node-2's build tree to every host over the
-#         ring links (python3 -m http.server on bc70; 2a59 fetches through 33bb's forwarding, like the TCP star).
-#   run OUT_DIR: take every host's gpu.lock in order 2a59, 33bb, bc70, c4e4, run the probe once per mode
+#         ring links (python3 -m http.server on node-2; node-0 fetches through node-1's forwarding, like the TCP star).
+#   run OUT_DIR: take every host's gpu.lock in order node-0, node-1, node-2, node-3, run the probe once per mode
 #         (MODES="nccl rdma", P1a also "bulk ncclwide"; SIZES, OPS, ROUNDS, GRAPH, DEVICES as the probe's
 #         options; ops gather_inplace = the prefill's in-place form), stop the containers
 #         on timeout (TIMEOUT_S, 900), release the locks; rank logs land in OUT_DIR/MODE-rankR.log.

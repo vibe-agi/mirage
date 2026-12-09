@@ -24,9 +24,8 @@ from miraged.evo_pipeline import ErgoDSparkAdapter, extract_shingle_hashes, get_
 from miraged.expert_memory import ExpertMemoryStore, redact_obj, redact_secrets  # noqa: E402
 from miraged.gateway import make_gateway_server  # noqa: E402
 from miraged.http_api import make_server  # noqa: E402
-from miraged.jobs import JobContext  # noqa: E402
 
-CLUSTER_JSON = TP4_DIR / "ops" / "cluster.ours.json"
+CLUSTER_JSON = TP4_DIR / "ops" / "cluster.example.json"
 UPSTREAM_KEY = "sk-dgpp-internal-evo-test"
 
 
@@ -174,19 +173,22 @@ def _start_spec_upstream() -> tuple[ThreadingHTTPServer, list[dict[str, Any]], s
 
 
 def test_secret_redaction_and_ergo_adapter() -> None:
+    gh_tok = "ghp_" + "x" * 30
+    hf_tok = "hf_" + "x" * 30
+    priv_hdr = "-----BEGIN " + "RSA PRIVATE KEY-----"
     raw = (
-        "Use key sk-mirage-abcdef1234567890abcdef and ghp_abcdefghijklmnopqrstuvwxyz1234 "
-        "and hf_abcdefghijklmnopqrstuvwxyz1234 and github_pat_abcdefghijklmnopqrstuvwxyz123456 "
+        f"Use key sk-mirage-abcdef1234567890abcdef and {gh_tok} "
+        f"and {hf_tok} and github_pat_abcdefghijklmnopqrstuvwxyz123456 "
         "with Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefgh1234 "
         "and Basic dXNlcjpwYXNzMTIzNDU2 and https://alice:topsecret@git.example.com/repo "
         "and DB_PASSWORD=supersecretvalue123 and OPENAI_API_KEY=\"rawkey9876543210\" "
-        "and -----BEGIN RSA PRIVATE KEY-----\nabcdef123456"
+        f"and {priv_hdr}\nabcdef123456"
     )
     cleaned = redact_secrets(raw)
     for leaked in (
         "sk-mirage-abcdef",
-        "ghp_abcdefgh",
-        "hf_abcdefgh",
+        gh_tok[:12],
+        hf_tok[:11],
         "github_pat_abcdefgh",
         "eyJhbGci",
         "dXNlcjpwYXNz",

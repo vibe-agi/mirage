@@ -13,10 +13,13 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 FORBIDDEN_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("private_spark_hostname", re.compile(r"\bspark-(?:2a59|33bb|bc70|c4e4)\b")),
+    ("bare_spark_suffix", re.compile(r"\b(?:2a59|33bb|bc70|c4e4)\b")),
     ("private_tailscale_ip", re.compile(r"\b100\.64\.0\.\d{1,3}\b")),
     ("private_rdma_subnet", re.compile(r"\b10\.10\.(?:12|23|34|14)\.\d{1,3}\b")),
     ("private_home_path", re.compile(r"/home/null\b")),
+    ("private_dev_home_path", re.compile(r"/home/developer\b")),
     ("private_ssh_user", re.compile(r"\bnull@")),
+    ("private_ssh_user_var", re.compile(r"""SSH_USER=["']?(?:\$\{SSH_USER:-)?null\b""")),
     ("personal_email", re.compile(r"zeal8421@gmail\.com", re.IGNORECASE)),
     ("personal_handle", re.compile(r"\bxujinzheng\b", re.IGNORECASE)),
     ("private_cluster_file_ref", re.compile(r"\b(?:cluster|backends)\.ours\.json\b")),

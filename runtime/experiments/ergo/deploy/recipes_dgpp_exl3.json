@@ -59,10 +59,10 @@
       "deploy": {
         "kind": "containers",
         "hosts": [
-          "spark-2a59",
-          "spark-33bb",
-          "spark-bc70",
-          "spark-c4e4"
+          "node-0",
+          "node-1",
+          "node-2",
+          "node-3"
         ],
         "containers": [
           "ergo-unc-dgpp-r0",
@@ -110,10 +110,10 @@
       "deploy": {
         "kind": "containers",
         "hosts": [
-          "spark-2a59",
-          "spark-33bb",
-          "spark-bc70",
-          "spark-c4e4"
+          "node-0",
+          "node-1",
+          "node-2",
+          "node-3"
         ],
         "containers": [
           "ergo-dgpp-r0",
@@ -161,10 +161,10 @@
       "deploy": {
         "kind": "containers",
         "hosts": [
-          "spark-2a59",
-          "spark-33bb",
-          "spark-bc70",
-          "spark-c4e4"
+          "node-0",
+          "node-1",
+          "node-2",
+          "node-3"
         ],
         "containers": [
           "dsv41-exl3-r0",

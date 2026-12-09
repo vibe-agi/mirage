@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.util
 import random
 import subprocess
 import sys
@@ -37,6 +38,8 @@ class Nvfp4ScalePermutationTest(unittest.TestCase):
         cls.layout = load_nvfp4_kernel_layout(LAYOUT)
 
     def test_production_shapes_match_scalar_oracle_for_all_byte_values(self):
+        if importlib.util.find_spec("numpy") is None:
+            self.skipTest("numpy is not installed")
         for rows, columns in ((2304, 5120), (5120, 2304)):
             with self.subTest(rows=rows, columns=columns):
                 logical = random.Random(rows).randbytes(rows * (columns // 16))
@@ -46,6 +49,8 @@ class Nvfp4ScalePermutationTest(unittest.TestCase):
                 self.assertEqual(packed, _scalar_scale_oracle(logical, rows, columns))
 
     def test_small_and_padded_shapes_match_scalar_oracle(self):
+        if importlib.util.find_spec("numpy") is None:
+            self.skipTest("numpy is not installed")
         for rows in (1, 31, 32, 33, 127, 128, 129, 255, 256, 257):
             for groups in (1, 3, 4, 5, 7, 8, 9):
                 with self.subTest(rows=rows, groups=groups):
@@ -54,6 +59,8 @@ class Nvfp4ScalePermutationTest(unittest.TestCase):
                     self.assertEqual(packed, _scalar_scale_oracle(logical, rows, groups * 16))
 
     def test_padding_stays_zero_across_row_and_group_boundaries(self):
+        if importlib.util.find_spec("numpy") is None:
+            self.skipTest("numpy is not installed")
         rows, columns = 130, 144
         groups = columns // 16
         # Nonzero source bytes let the oracle comparison also detect any writes

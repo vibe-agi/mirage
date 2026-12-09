@@ -1,14 +1,14 @@
 {
   "model": "Mirage/Ergo-Uncensored-EXL3-3.08bpw",
   "nodes": [
-    "100.64.0.9",
-    "100.64.0.10",
-    "100.64.0.15",
-    "100.64.0.16"
+    "10.0.0.1",
+    "10.0.0.2",
+    "10.0.0.3",
+    "10.0.0.4"
   ],
   "release": "mirage-dgpp-0.3.4-nccl-1m-m3w1",
   "http": {
-    "bind_host": "100.64.0.9",
+    "bind_host": "10.0.0.1",
     "port": 18971,
     "stream_flush": "wake",
     "sse_ping_interval": 15
@@ -39,6 +39,10 @@
     "mtp_schedule_options": 3,
     "mtp_schedule_per_request": false,
     "mtp_schedule_best_option": true,
+    "mtp_schedule_calibrate": true,
+    "mtp_schedule_lambda_buckets": true,
+    "mtp_schedule_row_decay": 0.96875,
+    "dspark_markov_stop": false,
     "l2_prefetch_boundary_rate": "full",
     "lookup_draft": true,
     "prefill_chunk_tokens": 2048,

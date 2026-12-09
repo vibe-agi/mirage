@@ -27,7 +27,7 @@ from miraged.daemon import MirageDaemon  # noqa: E402
 from miraged.gateway import make_gateway_server  # noqa: E402
 from miraged.telemetry import HealthPoller, evaluate_alerts, extract_prometheus_serving, parse_prometheus  # noqa: E402
 
-CLUSTER_JSON = TP4_DIR / "ops" / "cluster.ours.json"
+CLUSTER_JSON = TP4_DIR / "ops" / "cluster.example.json"
 UPSTREAM_KEY = "sk-dgpp-internal-test"
 
 
@@ -302,16 +302,14 @@ def test_gateway_anthropic_fallback_streaming_and_non_streaming(tmp_path: Path):
 
 def test_dgpp_exl3_recipes_rule_h_admission(tmp_path: Path):
     catalog_path = (
-        Path(__file__).resolve().parents[1].parent
-        / "ergo-phase0"
+        Path(__file__).resolve().parents[1]
         / "runtime"
         / "experiments"
         / "ergo"
         / "deploy"
         / "recipes_dgpp_exl3.json"
     )
-    if not catalog_path.exists():
-        return
+    assert catalog_path.is_file(), f"missing catalog: {catalog_path}"
     cat = json.loads(catalog_path.read_text(encoding="utf-8"))
     cluster = load_cluster(str(CLUSTER_JSON))
     daemon = MirageDaemon(
@@ -480,9 +478,9 @@ dgpp_spec_decode_num_accepted_tokens_total 650
         assert round(h2["last_decode_tok_s"], 1) == 50.0
 
         # 2. Verify alerts respect mem_crit_gib for dense Ergo recipe
-        alerts_default = evaluate_alerts([{"host": "spark-2a59", "online": True, "mem": {"available_gib": 6.5}}], h2, None)
+        alerts_default = evaluate_alerts([{"host": "node-0", "online": True, "mem": {"available_gib": 6.5}}], h2, None)
         assert len(alerts_default) == 1
-        alerts_ergo = evaluate_alerts([{"host": "spark-2a59", "online": True, "mem": {"available_gib": 6.5}}], h2, None, mem_crit_gib=4.0)
+        alerts_ergo = evaluate_alerts([{"host": "node-0", "online": True, "mem": {"available_gib": 6.5}}], h2, None, mem_crit_gib=4.0)
         assert alerts_ergo == []
 
         # 3. Verify install.sh includes anthropic_compat.py and probe.py includes ergo-/dsv41-
@@ -1286,3 +1284,90 @@ def test_kv_cache_inspect_safe_cleanup_and_maintenance_restart(tmp_path: Path):
         srv.shutdown()
         srv.server_close()
         daemon.close()
+
+
+def test_nvme_kv_scanner_detects_direct_and_nested_dsv41_bindings(tmp_path: Path):
+    import subprocess
+
+    from miraged.runtime import (
+        ClusterRuntime,
+        FakeCluster,
+        NVME_BINDING_RE,
+        NVME_OPEN_LOG_RE,
+        _NVME_SCAN_PY,
+    )
+
+    # 1. Regex validation: direct Ergo and nested DeepSeek-V4.1 bindings accepted; traversal rejected
+    m_direct = NVME_OPEN_LOG_RE.search("opened /data/dgpp-nvme-cache/6278cc3389808715/rank0.slab ok")
+    assert m_direct and m_direct.group(1) == "6278cc3389808715"
+    m_nested = NVME_OPEN_LOG_RE.search("opened /data/dgpp-nvme-cache/dsv41/a1b2c3d4e5f60718/rank0.slab ok")
+    assert m_nested and m_nested.group(1) == "dsv41/a1b2c3d4e5f60718"
+    assert NVME_BINDING_RE.match("6278cc3389808715")
+    assert NVME_BINDING_RE.match("dsv41/a1b2c3d4e5f60718")
+    assert not NVME_BINDING_RE.match("../a1b2c3d4e5f60718")
+    assert not NVME_BINDING_RE.match("dsv41/not-a-hex-binding")
+
+    # 2. Execute actual _NVME_SCAN_PY against a real directory tree containing both layouts
+    cache_root = tmp_path / "dgpp-nvme-cache"
+    direct_dir = cache_root / "6278cc3389808715"
+    nested_active = cache_root / "dsv41" / "a1b2c3d4e5f60718"
+    nested_stale = cache_root / "dsv41" / "deadbeef01234567"
+    ignored_dir = cache_root / "dsv41" / "not_hex"
+    for d in (direct_dir, nested_active, nested_stale, ignored_dir):
+        d.mkdir(parents=True)
+    (direct_dir / "rank0.slab").write_bytes(b"\x00" * 4096)
+    (direct_dir / "rank0.index").write_bytes(b"idx")
+    (nested_active / "rank0.slab").write_bytes(b"\x00" * 8192)
+    (nested_active / "rank0.index").write_bytes(b"idx")
+    (nested_stale / "rank0.slab").write_bytes(b"\x00" * 2048)
+
+    scan_code = _NVME_SCAN_PY.replace("root='/data/dgpp-nvme-cache'", f"root={str(cache_root)!r}")
+    res = subprocess.run([sys.executable, "-c", scan_code], capture_output=True, text=True, check=True)
+    scanned = json.loads(res.stdout)
+    assert scanned["exists"] is True
+    by_binding = {d["binding"]: d for d in scanned["dirs"]}
+    assert set(by_binding.keys()) == {
+        "6278cc3389808715",
+        "dsv41/a1b2c3d4e5f60718",
+        "dsv41/deadbeef01234567",
+    }
+    assert by_binding["dsv41/a1b2c3d4e5f60718"]["has_index"] is True
+    assert by_binding["dsv41/a1b2c3d4e5f60718"]["bytes"] >= 8192
+    assert by_binding["dsv41/deadbeef01234567"]["has_index"] is False
+
+    # 3. End-to-end ClusterRuntime inspect & stale cleanup preserves active nested dsv41 binding
+    cluster = load_cluster(str(CLUSTER_JSON))
+    recipe = {
+        "recipe_id": "dsv41-exl3-35",
+        "served_model": "deepseek-v41-flash-exl3-3.5bpw",
+        "deploy": {
+            "kind": "containers",
+            "hosts": cluster["host_names"],
+            "containers": [f"dsv41-exl3-r{i}" for i in range(4)],
+            "health_mode": "prometheus",
+            "health_path": "/health",
+        },
+    }
+    fake = FakeCluster(cluster, [recipe], active_recipe_id="dsv41-exl3-35")
+    gib = 1024 ** 3
+    fake.nvme_active_binding = "dsv41/a1b2c3d4e5f60718"
+    for h in cluster["host_names"]:
+        fake.nvme_dirs[h] = {
+            "dsv41/a1b2c3d4e5f60718": {"bytes": 32 * gib, "has_index": True, "mtime": 2000.0},
+            "dsv41/deadbeef01234567": {"bytes": 32 * gib, "has_index": False, "mtime": 1000.0},
+            "6278cc3389808715": {"bytes": 64 * gib, "has_index": True, "mtime": 1500.0},
+        }
+    fake.nvme_metrics = {
+        "nvme_cache": {"enabled": True, "entries": 5, "pending": 0, "worker_pending": 0, "bytes_used": gib, "bytes_total": 64 * gib},
+        "prefix_cache": {"slots": 4, "entries": 4, "hits": 2, "tokens_saved": 1024},
+    }
+    rt = ClusterRuntime(cluster=cluster, local_host=cluster["host_names"][0], remote_fn=fake.remote, http_fn=fake.http, sleep_fn=lambda _s: None)
+    insp = rt.inspect_nvme_kv_cache(recipe)
+    assert insp["active_binding"] == "dsv41/a1b2c3d4e5f60718"
+    assert set(insp["stale_bindings"]) == {"dsv41/deadbeef01234567", "6278cc3389808715"}
+    assert insp["can_cleanup_stale"] is True
+
+    cleaned = rt.cleanup_stale_nvme_kv_cache(recipe)
+    assert set(cleaned["removed_bindings"]) == {"dsv41/deadbeef01234567", "6278cc3389808715"}
+    for h in cluster["host_names"]:
+        assert list(fake.nvme_dirs[h].keys()) == ["dsv41/a1b2c3d4e5f60718"]

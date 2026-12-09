@@ -9,16 +9,22 @@
 
 set -euo pipefail
 
-SSH_USER="${SSH_USER:-null}"
+SSH_USER="${SSH_USER:-mirage}"
 IMAGE="${IMAGE:-mirage-glm:py3.12.16-d9817cff8a52}"
 STAGE_DIR="${STAGE_DIR:-/opt/mirage-dgpp}"
 MODEL_ROOT="${MODEL_ROOT:-/data/models}"
+NCCL_LIB_DIR="${NCCL_LIB_DIR:-/opt/tp4-nccl/lib}"
+NCCL_SOCKET_IFNAME="${NCCL_SOCKET_IFNAME:-wlP9s9}"
 BINARY_PATH="${BINARY_PATH:-}"
 DEPLOY_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DRY_RUN="${DRY_RUN:-0}"
 
 # Rank order matches the physical switchless dual-rail ring: 0 <-> 1 <-> 2 <-> 3 <-> 0
-HOSTS=("spark-2a59" "spark-33bb" "spark-bc70" "spark-c4e4")
+if [[ -n "${HOSTS_LIST:-}" ]]; then
+  read -r -a HOSTS <<< "${HOSTS_LIST}"
+else
+  HOSTS=("node-0" "node-1" "node-2" "node-3")
+fi
 
 usage() {
   cat <<'EOF'
@@ -98,7 +104,7 @@ docker create \
   --tmpfs /var/tmp/dgpp:rw,size=64m \
   -w /var/tmp/dgpp \
   -v '${STAGE_DIR}:${STAGE_DIR}:ro' \
-  -v '/home/null/tp4-ring/bin/lib:/opt/tp4-nccl/lib:ro' \
+  -v '${NCCL_LIB_DIR}:/opt/tp4-nccl/lib:ro' \
   -v '/usr/local/cuda/targets/sbsa-linux/lib:/opt/cuda-lib:ro' \
   -v '${MODEL_ROOT}:${MODEL_ROOT}:ro' \
   -v '/data/dgpp-resident-cache:/data/dgpp-resident-cache:rw' \
@@ -107,9 +113,10 @@ docker create \
   -e 'LD_LIBRARY_PATH=/opt/tp4-nccl/lib:/opt/cuda-lib:/usr/local/cuda/targets/sbsa-linux/lib:/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/lib/aarch64-linux-gnu' \
   -e 'CUDA_DEVICE_MAX_CONNECTIONS=32' \
   -e 'DGPP_TRANSPORT=nccl' \
-  -e 'DGPP_NCCL_TOKEN_PARTITION_MIN_ROWS=8' \
+  -e 'DGPP_NCCL_TOKEN_PARTITION_MIN_ROWS=12' \
+  -e 'DGPP_DRAFT_SLIDING_WINDOW=4096' \
   -e 'DGPP_LOG_LEVEL=info' \
-  -e 'NCCL_SOCKET_IFNAME=wlP9s9' \
+  -e 'NCCL_SOCKET_IFNAME=${NCCL_SOCKET_IFNAME}' \
   -e 'NCCL_IB_HCA==rocep1s0f0,rocep1s0f1,roceP2p1s0f0,roceP2p1s0f1' \
   -e 'NCCL_IB_SUBNET_PREFIX_LEN=24' \
   -e 'NCCL_IB_SUBNET_AWARE_ROUTING=1' \
@@ -117,7 +124,7 @@ docker create \
   -e 'NCCL_ALGO=Ring' \
   -e 'NCCL_PROTO=^LL128' \
   -e 'NCCL_LL_THRESHOLD=262144' \
-  -e 'NCCL_BUFFSIZE=1048576' \
+  -e 'NCCL_BUFFSIZE=4194304' \
   -e 'NCCL_MIN_NCHANNELS=4' \
   -e 'NCCL_MAX_NCHANNELS=4' \
   -e 'NCCL_NET_PLUGIN=none' \

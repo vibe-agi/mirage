@@ -79,7 +79,7 @@ class FakeGatewayServer:
                             "id": "msg_tool",
                             "type": "message",
                             "stop_reason": "tool_use",
-                            "content": [{"type": "tool_use", "id": "tu_1", "name": "get_cluster_temp", "input": {"host": "spark-33bb"}}],
+                            "content": [{"type": "tool_use", "id": "tu_1", "name": "get_cluster_temp", "input": {"host": "node-1"}}],
                         })
                         return
                     self._json(200, {

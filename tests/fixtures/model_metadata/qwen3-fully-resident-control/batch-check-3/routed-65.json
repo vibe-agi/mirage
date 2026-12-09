@@ -1,1 +1,0 @@
-{"tokens":65,"capacity":1024,"launches":6,"bit_exact":true,"workspace_bytes":45920256,"unique_experts":8,"grouped_gemms_per_forward":16,"guards_and_exact_allocations":true,"inactive_tail_unchanged":true,"readonly_unchanged":true,"full_model_passed":false}

@@ -16407,9 +16407,9 @@ index 0000000..ccec98a
 +  // 2. Verify cluster_dsv41_exl3_35_nccl_w4.json config parses cleanly with lookup_draft + nvme_cache!
 +  const std::string dsv41_json = R"JSON({
 +    "model": "LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw",
-+    "nodes": ["100.64.0.9", "100.64.0.10", "100.64.0.15", "100.64.0.16"],
++    "nodes": ["10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4"],
 +    "release": "mirage-dgpp-0.3.4-nccl",
-+    "http": {"bind_host": "100.64.0.9", "port": 18971, "stream_flush": "wake", "sse_ping_interval": 15},
++    "http": {"bind_host": "10.0.0.1", "port": 18971, "stream_flush": "wake", "sse_ping_interval": 15},
 +    "ports": {"http": 18971, "fabric": 29600, "journal": 29601, "metrics": 18972},
 +    "engine": {
 +      "engram_source": "deepseek-ai/DeepSeek-V4.1-Flash-1017",

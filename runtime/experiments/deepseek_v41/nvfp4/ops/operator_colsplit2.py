@@ -29,7 +29,10 @@ def diagnostic_rebuild(manifest, release):
 from pathlib import Path
 p=Path(sys.argv[1]); old=json.loads(Path(sys.argv[2]).read_text())
 def sha(p):
- with p.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
+ h=hashlib.sha256()
+ with p.open('rb') as f:
+  for c in iter(lambda:f.read(1<<20),b''):h.update(c)
+ return h.hexdigest()
 def pin(p):return {'path':str(p),'bytes':p.stat().st_size,'sha256':sha(p)}
 receipt=json.loads((p/'diagnostic-build.json').read_text()); assert receipt['exit_code']==0
 aot=json.loads((p/'native/resident-aot/artifacts.json').read_text())

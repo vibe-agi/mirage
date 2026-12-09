@@ -31,6 +31,6 @@ Remove: `systemctl disable --now mirage-thermal-governor` (the 2418 MHz lock is 
   72.8 / 71.9 / 71.0 / 69.7 tok/s (two prompts), 7.6K-token prefill 10.56 / 10.96 / 11.44 / 12.11 s. Decode is
   memory-bound (-5 % at -25 % clock); prefill loses about half the clock cut.
 - Live test, governor active, 22.6 min of back-to-back 97K-token prompts: boards <= 89 C on three machines, one 10 s
-  sample at 91 C on node-1, no GPU throttling; caps reached 2068 MHz (node-0), 2318 (bc70, c4e4), none on
-  33bb; throughput 671 -> ~632 tok/s (-6 %); back at 2418 MHz within 4 min of the load ending.
+  sample at 91 C on node-1, no GPU throttling; caps reached 2068 MHz (node-0), 2318 (node-2, node-3), none on
+  node-1; throughput 671 -> ~632 tok/s (-6 %); back at 2418 MHz within 4 min of the load ending.
 - `test_governor.py`: 11 tests on a thermal model fitted to the cluster.

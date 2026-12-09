@@ -750,7 +750,7 @@ class DeepseekV41RankTransformTest(unittest.TestCase):
         record = TensorRecord("h", "s", 0, 8, "BF16", (2, 2), "other", None)
         payload = struct.pack("<4H", 1, 2, 3, 4)
         with self.assertRaisesRegex(MirageError, "unsupported"):
-            self._run("tp2-rank1-rows-bf16-to-fp32", record, payload, "resident.h.rank1")
+            self._run("tp2-rank1-rows-fp16-to-fp32", record, payload, "resident.h.rank1")
         if importlib.util.find_spec("torch") is not None:
             import torch
 

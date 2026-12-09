@@ -103,34 +103,18 @@ add_subdirectory(experiments/deepseek_v41/serve)
 # model, projection shape, or dtype.  Activation code binds a reviewed Plugin
 # implementation explicitly, while this switch only makes that implementation
 # available to the final native runtime image.
-option(MIRAGE_BUILD_QWEN3_RESIDENT_CONTROL
-       "Build the complete resident Qwen control through the existing Runtime" OFF)
-if(MIRAGE_BUILD_QWEN3_RESIDENT_CONTROL)
-  set(MIRAGE_QWEN3_MOE_BASIC_ENABLE_CUDA ON)
-  set(MIRAGE_QWEN3_LINEAR_ENABLE_CUDA ON)
-  set(MIRAGE_QWEN3_MOE_QK_ROPE_ENABLE_CUDA ON)
-  set(MIRAGE_QWEN3_ROUTED_ENABLE_CUDA ON)
-  foreach(role basic linear gqa qk_rope routed)
-    add_subdirectory(backends/qwen3_moe_resident/${role})
-  endforeach()
-  add_subdirectory(experiments/qwen3_moe/resident_control)
-endif()
-
 option(MIRAGE_BUILD_DEEPSEEK_V41_LAYER0_FFN
        "Build the bounded official DeepSeek-V4.1 layer0 FFN acceptance" OFF)
 option(MIRAGE_BUILD_DEEPSEEK_V41_NVFP4
        "Enable the native NVIDIA DeepSeek-V4.1 NVFP4 expert backend" OFF)
-option(MIRAGE_BUILD_DEEPSEEK_V4_ROUTED
-       "Build the bounded official DeepSeek-V4 routed owner Plugin" OFF)
 if(MIRAGE_BUILD_DEEPSEEK_V41_NVFP4 AND NOT MIRAGE_BUILD_DEEPSEEK_V41_LAYER0_FFN)
   message(FATAL_ERROR
     "MIRAGE_BUILD_DEEPSEEK_V41_NVFP4 requires MIRAGE_BUILD_DEEPSEEK_V41_LAYER0_FFN")
 endif()
-if(MIRAGE_BUILD_DEEPSEEK_V41_LAYER0_FFN OR MIRAGE_BUILD_DEEPSEEK_V4_ROUTED)
+if(MIRAGE_BUILD_DEEPSEEK_V41_LAYER0_FFN)
   # Token sampler (M7/M7b: temperature / top-k / top-p, exact definition in
   # backends/deepseek_v4_ffn/include/mirage/backends/deepseek_v4_ffn/sampler.hpp),
-  # shared by the DeepSeek-V4-0731 Plugin and the V4.1 server (its harness side
-  # is experiments/deepseek_v4/v4_sampler.hpp).
+  # shared by the V4.1 server (its harness side is experiments/deepseek_v4/v4_sampler.hpp).
   add_library(mirage_token_sampler STATIC backends/deepseek_v4_ffn/src/sampler.cu)
   target_compile_features(mirage_token_sampler PUBLIC cxx_std_20)
   target_include_directories(mirage_token_sampler
@@ -139,17 +123,11 @@ if(MIRAGE_BUILD_DEEPSEEK_V41_LAYER0_FFN OR MIRAGE_BUILD_DEEPSEEK_V4_ROUTED)
   target_link_libraries(mirage_token_sampler PUBLIC CUDA::cudart)
   target_compile_options(mirage_token_sampler PRIVATE
     "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>")
-endif()
-if(MIRAGE_BUILD_DEEPSEEK_V41_LAYER0_FFN)
   add_subdirectory(backends/deepseek_v41_ffn)
   if(NOT TARGET mirage_cuda_execution_platform)
     add_subdirectory(modules/model_runtime/cuda)
   endif()
   add_subdirectory(experiments/deepseek_v41/layer0_ffn)
-endif()
-
-if(MIRAGE_BUILD_DEEPSEEK_V4_ROUTED)
-  add_subdirectory(backends/deepseek_v4_ffn)
 endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

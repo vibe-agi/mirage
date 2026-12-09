@@ -38,9 +38,11 @@ for p in out.rglob('*'):
         p.chmod(p.stat().st_mode | 0o200 | (0o100 if p.is_dir() else 0))
 
 def pin(p):
+    h = hashlib.sha256()
     with p.open('rb') as f:
-        digest = hashlib.file_digest(f, 'sha256').hexdigest()
-    return {'path': str(p), 'bytes': p.stat().st_size, 'sha256': digest}
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            h.update(chunk)
+    return {'path': str(p), 'bytes': p.stat().st_size, 'sha256': h.hexdigest()}
 
 commands = []
 phases = []

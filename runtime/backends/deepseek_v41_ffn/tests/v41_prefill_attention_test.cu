@@ -4418,7 +4418,7 @@ void bench_span(const MirageV41Prefill* k, int rank, const std::vector<int>& pos
 }
 
 // A1c (--bench-weights[=1,2,4,8]): the span's weight-read kernels of one TP4
-// rank in isolation, against the DRAM read ceiling (238 GB/s measured on bc70
+// rank in isolation, against the DRAM read ceiling (238 GB/s measured on node-2
 // by C1). Each shape rotates over enough weight copies (>= 96 MB) that every
 // call reads DRAM, not L2. "stream": 200 calls back to back (the kernels'
 // launch mode, PDL as configured), time per call; "single": one call queued

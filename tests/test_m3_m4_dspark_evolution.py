@@ -36,7 +36,7 @@ from miraged.ergo_dspark_trainer import (  # noqa: E402
 from miraged.evo_pipeline import DsparkRuntimeClient  # noqa: E402
 from miraged.http_api import make_server  # noqa: E402
 
-CLUSTER_JSON = TP4_DIR / "ops" / "cluster.ours.json"
+CLUSTER_JSON = TP4_DIR / "ops" / "cluster.example.json"
 UPSTREAM_KEY = "sk-dgpp-m3-m4-test"
 
 

@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 rank="$1"
-IMAGE="mirage-glm:py3.12.16-d9817cff8a52"
-STAGE_DIR="/opt/mirage-dgpp"
-MODEL_ROOT="/data/models"
-RESIDENT_CACHE_DIR="/data/dgpp-resident-cache"
-NVME_CACHE_DIR="/data/dgpp-nvme-cache"
+IMAGE="${IMAGE:-mirage-glm:py3.12.16-d9817cff8a52}"
+STAGE_DIR="${STAGE_DIR:-/opt/mirage-dgpp}"
+MODEL_ROOT="${MODEL_ROOT:-/data/models}"
+NCCL_LIB_DIR="${NCCL_LIB_DIR:-/opt/tp4-nccl/lib}"
+NCCL_SOCKET_IFNAME="${NCCL_SOCKET_IFNAME:-wlP9s9}"
+RESIDENT_CACHE_DIR="${RESIDENT_CACHE_DIR:-/data/dgpp-resident-cache}"
+NVME_CACHE_DIR="${NVME_CACHE_DIR:-/data/dgpp-nvme-cache}"
 mkdir -p "${RESIDENT_CACHE_DIR}" "${NVME_CACHE_DIR}"
 
 link_hf() {
@@ -45,7 +47,7 @@ mk_ctr() {
     --tmpfs /var/tmp/dgpp:rw,size=64m \
     -w /var/tmp/dgpp \
     -v "${STAGE_DIR}:${STAGE_DIR}:ro" \
-    -v "/home/null/tp4-ring/bin/lib:/opt/tp4-nccl/lib:ro" \
+    -v "${NCCL_LIB_DIR}:/opt/tp4-nccl/lib:ro" \
     -v "/usr/local/cuda/targets/sbsa-linux/lib:/opt/cuda-lib:ro" \
     -v "${MODEL_ROOT}:${MODEL_ROOT}:ro" \
     -v "${RESIDENT_CACHE_DIR}:${RESIDENT_CACHE_DIR}:rw" \
@@ -57,7 +59,7 @@ mk_ctr() {
     -e "DGPP_NCCL_TOKEN_PARTITION_MIN_ROWS=12" \
     -e "DGPP_DRAFT_SLIDING_WINDOW=4096" \
     -e "DGPP_LOG_LEVEL=info" \
-    -e "NCCL_SOCKET_IFNAME=wlP9s9" \
+    -e "NCCL_SOCKET_IFNAME=${NCCL_SOCKET_IFNAME}" \
     -e "NCCL_IB_HCA==rocep1s0f0,rocep1s0f1,roceP2p1s0f0,roceP2p1s0f1" \
     -e "NCCL_IB_SUBNET_PREFIX_LEN=24" \
     -e "NCCL_IB_SUBNET_AWARE_ROUTING=1" \

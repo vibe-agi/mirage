@@ -1066,7 +1066,7 @@ def _adopt_tp4_dspark_stage(stage: Path, args) -> dict:
     <stage>/model/dspark (tp4-dspark) and M3a's rank Plan, either compiled here against
     the official source (``--source --manifest``: ``compile_deepseek_v41_dspark_rank_plan``,
     ROPE_POSITIONS) or taken from ``--plan <plan.json>`` (M9a: a serving host without the
-    official checkpoint adopts the Plan compiled on bc70 for its rank; the adoption
+    official checkpoint adopts the Plan compiled on node-2 for its rank; the adoption
     verifies the Plan against the local package's stub -- operand order, identity, routed
     domains -- so a Plan of another rank or source is refused)."""
     from mirage.adapters import deepseek_v41_dspark_activation as da

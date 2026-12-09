@@ -29,7 +29,7 @@ def post_json(base_url: str, path: str, payload: dict) -> dict:
 def main() -> int:
     p = argparse.ArgumentParser(description="Register dgpp EXL3 recipes in miraged")
     p.add_argument("--catalog", default=str(Path(__file__).with_name("recipes_dgpp_exl3.json")))
-    p.add_argument("--miraged-url", default="http://100.64.0.10:18980")
+    p.add_argument("--miraged-url", default="http://127.0.0.1:18980")
     p.add_argument("--binary-sha256", default="", help="Override engine_release artifact SHA256")
     p.add_argument("--binary-size", type=int, default=0, help="Override engine_release artifact byte size")
     p.add_argument("--dry-run", action="store_true")

@@ -1426,7 +1426,7 @@ class Model {
   }
 };
 
-// The hosts' RoCE tables (rdma_plan_test.cpp four_sparks(): 2a59, 33bb, bc70, c4e4).
+// The hosts' RoCE tables (rdma_plan_test.cpp four_sparks(): node-0, node-1, node-2, node-3).
 std::uint32_t ip(unsigned a, unsigned b, unsigned c, unsigned d) { return (a << 24) | (b << 16) | (c << 8) | d; }
 tp::RdmaAddress address(const char* device, std::uint8_t gid, std::uint32_t ipv4) {
   tp::RdmaAddress out;

@@ -23,7 +23,7 @@ CASE = 'http4-business-service'
 CASES = tuple('http4-cached-' + x for x in ('a1','b1','b2','a2','a3','b3'))
 REMOTE_ROOT = '/home/mirage/mirage-cached-first-measure-20261005'
 BUSINESS_ROOT = Path('/home/mirage/mirage-business-ready-20261005')
-LOCAL_BUSINESS = Path('/home/developer/.cache/mirage-ops/v41-business-ready-20261005')
+LOCAL_BUSINESS = Path.home() / '.cache/mirage-ops/v41-business-ready-20261005'
 FRONTEND = '157594223c9b24519f7e034670a08954883682c9b22ed9c259967d168e06b6cb'
 LAUNCHER = '7a53f06e6ceb7cdb61def7dc5b23fd7a14667d0ffc8780627195fd48862bb00d'
 HOST_SHA = '17dcc6da742485dc74bb195a49b87120d289e5eda251ccb01349d2552013c01d'
@@ -323,7 +323,7 @@ class External:
         check = 'import hashlib;from pathlib import Path;assert hashlib.sha256(Path('+repr(REMOTE_ROOT+'/handoff.py')+').read_bytes()).hexdigest()=='+repr(digest(__file__))
         command = shlex.join(['python3','-c',check])+' && '+shlex.join(argv)
         p = self.run(['ssh','-T','-o','BatchMode=yes','-o','ConnectTimeout=3',
-                      '-o','StrictHostKeyChecking=yes','-o','UserKnownHostsFile=/home/developer/.cache/mirage-ops/known_hosts',
+                      '-o','StrictHostKeyChecking=yes','-o',f"UserKnownHostsFile={Path.home() / '.cache/mirage-ops/known_hosts'}",
                       'mirage@192.0.2.'+str(10+rank),command],capture_output=True,text=True,timeout=370 if action=='restore' else 40)
         require(p.returncode == 0, 'rank%d remote %s failed (private remote logs required)' % (rank,action))
         return json.loads(p.stdout)

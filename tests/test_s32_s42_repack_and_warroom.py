@@ -27,7 +27,7 @@ from miraged.exl3_repack import (  # noqa: E402
 )
 from miraged.http_api import make_server  # noqa: E402
 
-CLUSTER_JSON = TP4_DIR / "ops" / "cluster.ours.json"
+CLUSTER_JSON = TP4_DIR / "ops" / "cluster.example.json"
 
 
 def _write_synth_ergo_exl3_pack(
@@ -56,8 +56,8 @@ def _write_synth_ergo_exl3_pack(
         ("norm.weight", "F32", [32], b"\x00" * (32 * 4)),
         ("layers.0.feed_forward.up.trellis", "I16", [2, 2, 16 * 5], b"\x01" * (2 * 2 * 16 * 5 * 2)),
     ]
-    for l in range(num_dense, num_layers):
-        p = f"layers.{l}.feed_forward."
+    for layer_idx in range(num_dense, num_layers):
+        p = f"layers.{layer_idx}.feed_forward."
         tensors.append((p + "gate_kernel", "BF16", [32, num_experts], b"\x02" * (32 * num_experts * 2)))
         tensors.append((p + "shared_up_proj.trellis", "I16", [2, 2, 16 * 5], b"\x03" * (2 * 2 * 16 * 5 * 2)))
         for e in range(num_experts):

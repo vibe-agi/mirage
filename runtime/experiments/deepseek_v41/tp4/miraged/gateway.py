@@ -21,7 +21,6 @@ import hashlib
 import hmac
 import http.client
 import json
-import os
 import queue
 import select
 import socket

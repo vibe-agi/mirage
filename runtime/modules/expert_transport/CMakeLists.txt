@@ -34,7 +34,7 @@ add_test(NAME mirage_expert_peer_connection_test COMMAND mirage_expert_peer_conn
 set_tests_properties(mirage_expert_peer_connection_test PROPERTIES TIMEOUT 20)
 
 # Bounded native experiment, deliberately not enabled in the model runtime yet.
-option(MIRAGE_BUILD_RDMA_PEER "Build the Linux RC peer and CPU-only Qwen probe" OFF)
+option(MIRAGE_BUILD_RDMA_PEER "Build the Linux RC RDMA peer library" OFF)
 if(MIRAGE_BUILD_RDMA_PEER)
   if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     message(FATAL_ERROR "The native RDMA experiment requires Linux")
@@ -46,9 +46,4 @@ if(MIRAGE_BUILD_RDMA_PEER)
   target_include_directories(mirage_expert_rdma PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} PRIVATE ${MIRAGE_RDMA_INCLUDE})
   target_link_libraries(mirage_expert_rdma PUBLIC mirage_expert_transport PRIVATE ${MIRAGE_RDMACM_LIBRARY} ${MIRAGE_IBVERBS_LIBRARY})
   target_compile_options(mirage_expert_rdma PRIVATE -Wall -Wextra -Wpedantic -Werror)
-  add_executable(mirage_peer_rdma_probe
-    ../../experiments/qwen3_moe/dual_node/peer_rdma_probe.cpp
-    ../../experiments/qwen3_moe/dual_node/route_wire.cpp)
-  target_link_libraries(mirage_peer_rdma_probe PRIVATE mirage_expert_rdma Threads::Threads)
-  target_compile_options(mirage_peer_rdma_probe PRIVATE -Wall -Wextra -Wpedantic -Werror)
 endif()

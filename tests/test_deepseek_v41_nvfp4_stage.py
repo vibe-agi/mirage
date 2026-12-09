@@ -69,7 +69,7 @@ def test_output_overlap_rejected_before_protected_tree_mutation(tmp_path,monkeyp
 # reads/compiler/package/binding/profile APIs; none of these tiny fixtures can
 # pass load_verified_nvfp4_source or production closure admission.
 import copy
-from dataclasses import asdict, replace
+from dataclasses import replace
 import gzip
 import hashlib
 import json
@@ -86,12 +86,11 @@ from mirage.adapters.deepseek_v41_nvfp4_pack import load_nvfp4_kernel_layout, KE
 from mirage.execution_build import CompiledExpertPayload, ExecutionBuildContract, compile_execution_package
 from mirage.inspection import ModelInspection, TensorRecord
 from mirage.model import ExpertKey
-from mirage.model_binding import bind_model_package
 from mirage.model_package import verify_model_package
 from mirage.package import ExecutionTensorView
 from mirage.physical import build_physical_manifest
 from mirage.ownership import plan_expert_ownership
-from mirage.resident_build import compile_resident_package, ResidentBuildContract, ResidentBuildRecipe
+from mirage.resident_build import compile_resident_package, ResidentBuildContract
 from test_model_package import _plan
 from test_deepseek_v41_native_overlay import synthetic_patch
 from runtime.experiments.deepseek_v41.nvfp4 import prepare
@@ -971,6 +970,7 @@ def test_invalid_source_metadata_uses_domain_error(private_authenticated_files):
 
 @pytest.fixture(scope='module')
 def native_view_fixture(tmp_path_factory):
+    pytest.importorskip('numpy')
     # One real native block, labelled synthetic; no production source admission.
     from test_deepseek_v41_nvfp4_package import _native_block_fixture,_layout_file
     from mirage.adapters.deepseek_v41_nvfp4_pack import DeepseekV41Nvfp4ExpertBlockCompiler

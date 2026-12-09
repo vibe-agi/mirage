@@ -16,8 +16,10 @@ import threading
 import unittest
 from pathlib import Path
 
-import numpy as np
-import torch
+import pytest
+
+np = pytest.importorskip("numpy")
+torch = pytest.importorskip("torch")
 
 REFERENCE = (
     Path(__file__).resolve().parents[1]

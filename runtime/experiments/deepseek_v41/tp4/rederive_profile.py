@@ -196,7 +196,7 @@ def profile_delta(old: dict, new: dict) -> dict:
             old["resident_states"] == new["resident_states"] == RESIDENT_STATES,
             f"resident_states must go 4 -> {RESIDENT_STATES}")
     slots = [old["activation"]["expert_pools"][0]["demand_slots"], new["activation"]["expert_pools"][0]["demand_slots"]]
-    # 1: the first build's documents (pre-exp7, e.g. bc70's /home/mirage/tp4-pkg); 41: the deployed exp7 stages.
+    # 1: the first build's documents (pre-exp7, e.g. node-2's /home/mirage/tp4-pkg); 41: the deployed exp7 stages.
     require(slots[1] == DEMAND_SLOTS and slots[0] in (1, 41, DEMAND_SLOTS), f"demand_slots must go 1|41 -> {DEMAND_SLOTS}")
     # 0: pre-M5 stages; the M5 pin: the stages deployed by the M5 re-bind (M12 re-pins).
     reserve = [old["derivation_inputs"]["dspark_reserve_bytes"], new["derivation_inputs"]["dspark_reserve_bytes"]]

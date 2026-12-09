@@ -27,6 +27,10 @@ RESTORE_UNIT="miraged-autorestore.service"
 
 on() { local h=$1; shift; ssh -n -o BatchMode=yes -o ConnectTimeout=10 "$USER_@$h" "$@"; }
 
+detect_hub_ip() {
+  on "$HUB" 'ip=$(tailscale ip -4 2>/dev/null | head -n 1 || true); if [ -n "$ip" ]; then printf "%s\n" "$ip"; else hostname -I | awk "{print \$1}"; fi'
+}
+
 copy_files() {
   on "$HUB" "mkdir -p $DEST/miraged/ui/vendor $DATA/logs"
   tar -C "$HERE" -cf - \
@@ -55,7 +59,7 @@ trust_ssh() {
 }
 
 install_units() {
-  local addr; addr=$(on "$HUB" 'tailscale ip -4 | head -1')
+  local addr; addr=$(detect_hub_ip)
   local ro_flag=""
   [ "${READ_ONLY:-0}" = "1" ] && ro_flag=" --read-only"
   local gw_flags=""
@@ -106,8 +110,9 @@ EOF
 }
 
 status() {
+  local addr; addr=$(detect_hub_ip)
   on "$HUB" "systemctl --user is-active $UNIT; systemctl --user show $UNIT -p MemoryCurrent; \
-    curl -s -m 5 http://\$(tailscale ip -4 | head -1):$PORT/api/overview | python3 -c 'import json,sys; d=json.load(sys.stdin); print(\"active:\", d[\"active_recipe_id\"], \"desired:\", (d.get(\"desired_serving\") or {}).get(\"recipe_id\"), \"lease:\", (d.get(\"lease\") or {}).get(\"kind\"), \"alerts:\", len(d[\"alerts\"]))'"
+    curl -s -m 5 http://$addr:$PORT/api/overview | python3 -c 'import json,sys; d=json.load(sys.stdin); print(\"active:\", d[\"active_recipe_id\"], \"desired:\", (d.get(\"desired_serving\") or {}).get(\"recipe_id\"), \"lease:\", (d.get(\"lease\") or {}).get(\"kind\"), \"alerts:\", len(d[\"alerts\"]))'"
 }
 
 case "$ACTION" in

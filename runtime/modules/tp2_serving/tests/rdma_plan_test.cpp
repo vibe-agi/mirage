@@ -41,7 +41,7 @@ tp::RdmaAddress address(const char* device, std::uint8_t gid, std::uint32_t ipv4
   return out;
 }
 
-// The hosts' tables (2026-10-26): 2a59 (rank 0), 33bb (1), bc70 (2), c4e4 (3).
+// The hosts' tables (2026-10-26): node-0 (rank 0), node-1 (1), node-2 (2), node-3 (3).
 std::vector<std::vector<tp::RdmaAddress>> four_sparks() {
   return {
       {address("roceP2p1s0f0", 3, ip(10, 10, 13, 11)), address("roceP2p1s0f1", 5, ip(10, 10, 15, 11)),
@@ -129,7 +129,7 @@ void refusals() {
   check(throws([&] { static_cast<void>(tp::plan_ring(broken, 1)); }), "an open ring refused");
   // Only one function on one cable: two devices a link refused, one accepted.
   auto single = table;
-  single[2].erase(single[2].begin());   // bc70's roceP2p1s0f0 (10.10.35)
+  single[2].erase(single[2].begin());   // node-2's roceP2p1s0f0 (10.10.35)
   check(throws([&] { static_cast<void>(tp::plan_ring(single, 2)); }), "a cable short of a device pair refused at two devices");
   check(!throws([&] { static_cast<void>(tp::plan_ring(single, 1)); }), "..but fine at one device a link");
 }

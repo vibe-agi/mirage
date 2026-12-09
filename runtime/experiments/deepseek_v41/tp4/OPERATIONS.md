@@ -1,4 +1,4 @@
-# DeepSeek-V4.1 on our four Sparks: operations notes (node-0, 33bb, bc70, c4e4)
+# DeepSeek-V4.1 on our four Sparks: operations notes (node-0, node-1, node-2, node-3)
 
 One `mirage_deepseek_v41_serve` per host at `MIRAGE_V41_TP_WORLD=4`
 (docs/plans/deepseek-v41-tp4-dspark.md): rank 0 on node-0 serves the
@@ -144,13 +144,13 @@ Known gaps:
   accounting is short by that much; the measured MemAvailable minimum is in the release record.
 - node-2's `mirage-host-tuning` unit waits behind a hung `plymouth-quit-wait` job since the 2026-10-30
   boot (getty too): cpuidle 2-3 were applied by hand (2026-11-05) and are lost at the next reboot until that
-  job is cleared. node-0 / 33bb lock GPU clocks at 2418 MHz, bc70 / c4e4 do not (no speed effect, H2).
+  job is cleared. node-0 / node-1 lock GPU clocks at 2418 MHz, node-2 / node-3 do not (no speed effect, H2).
 - The first unit start after a stop can fail with `cursor backend EOF during readiness`; `Restart=on-failure`
   brings it up 60 s later (~2 min to ready instead of ~1).
 - `redeploy.sh gates` tests the production build since 2026-11-05: `GATE_OUT`, default the `out/native` of
   `SERVE_PATH` (the binary a release copies), else `SERVE_TREE/out/native` (default the bootstrap tree), each
   line in the conf's `IMAGE` with the GPU and `CHECKPOINT`, under `GPU_LOCK`, skipped below 22 GiB (a live
-  rank). Before, it ran bc70's `/home/mirage/tp4-agents/main/gpu_gate.sh`, which hard-codes the old tree's
+  rank). Before, it ran node-2's `/home/mirage/tp4-agents/main/gpu_gate.sh`, which hard-codes the old tree's
   binaries, and a failing line ended it silently. Checked so far with `DRY_RUN=1` and beside live ranks (every
   line SKIPs, exit 1); its first full run is at the next window. `redeploy.sh tests` still runs the old tree's
   `cpu_test.sh` and stops at its first failing line (not changed: it needs bootstrap.py and a window).
@@ -225,7 +225,7 @@ live stage. The copies are about 85 GB per host. Run them in a window and drop t
 
 ```sh
 B=runtime/experiments/deepseek_v41/full_target_build/build_package.py
-R=0                                              # this host's rank (node-0=0, 33bb=1, bc70=2, c4e4=3)
+R=0                                              # this host's rank (node-0=0, node-1=1, node-2=2, node-3=3)
 PARENT=/home/mirage/tp4-overlay-1017-20261022/rank$R
 OUT=/home/mirage/tp4-pp2-1017; mkdir -p $OUT/stage0 $OUT/stage1
 S0="--stages 2 --stage 0 --layer-begin 0 --layer-end 20 --output $OUT/stage0/rank$R"
@@ -321,7 +321,7 @@ The deployment survives a power cycle without operator steps:
   and `rollback` work unchanged.
 - **MemTotal**: profiles pin `TP4_MEM_TOTAL_BYTES` (130,560,000,000), below every host's reading; a host's
   MemTotal moves by a few KB across boots and admission requires host >= profile.
-- **Cabling**: the ring is port0↔port0 / port1↔port1 alternating (2a59p0–33bb p0, 33bb p1–bc70 p1,
-  bc70 p0–c4e4 p0, c4e4 p1–2a59 p1). After any cable work, measure `ib_write_bw` in both directions on every
+- **Cabling**: the ring is port0↔port0 / port1↔port1 alternating (node-0 p0–node-1 p0, node-1 p1–node-2 p1,
+  node-2 p0–node-3 p0, node-3 p1–node-0 p1). After any cable work, measure `ib_write_bw` in both directions on every
   link: a node whose cables were re-seated live can come back with a ~13 Gb/s outbound limit, cleared by
   rebooting that node with the cables attached.

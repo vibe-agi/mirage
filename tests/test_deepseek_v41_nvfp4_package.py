@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import hashlib
-import math
 import struct
 import tempfile
 import unittest
@@ -12,7 +11,7 @@ from pathlib import Path
 from mirage.adapters.deepseek_fp4 import DeepseekFp4ExpertSource
 from mirage.adapters.deepseek_v41_nvfp4 import DeepseekV41Nvfp4ExpertContract
 from mirage.adapters.deepseek_v41_nvfp4_pack import (
-    CODE_ARCH, HARDWARE_SM, KERNEL_ID, MIN_PROJECTION_WORKSPACE_BYTES,
+    HARDWARE_SM, KERNEL_ID, MIN_PROJECTION_WORKSPACE_BYTES,
     MIN_SLOT_BYTES, QUANTIZATION_ID, DeepseekV41Nvfp4ExpertBlockCompiler,
     load_nvfp4_kernel_layout,
 )
@@ -150,6 +149,9 @@ class Nvfp4PackageContractTest(unittest.TestCase):
 
     def test_nvfp4_block_roundtrip_preserves_all_projection_scales(self):
         """Compile one real-sized block and compare every packed source operand."""
+        import importlib.util
+        if importlib.util.find_spec("numpy") is None:
+            self.skipTest("numpy is not installed")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             manifest, contract, block = _native_block_fixture(root)

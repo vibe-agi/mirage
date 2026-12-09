@@ -1,14 +1,14 @@
 {
   "model": "LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw",
   "nodes": [
-    "100.64.0.9",
-    "100.64.0.10",
-    "100.64.0.15",
-    "100.64.0.16"
+    "10.0.0.1",
+    "10.0.0.2",
+    "10.0.0.3",
+    "10.0.0.4"
   ],
   "release": "mirage-dgpp-0.3.4-nccl",
   "http": {
-    "bind_host": "100.64.0.9",
+    "bind_host": "10.0.0.1",
     "port": 18971,
     "stream_flush": "wake",
     "sse_ping_interval": 15
@@ -39,6 +39,9 @@
     "mtp_schedule_base_ms": 19.9,
     "mtp_schedule_lambda": 0.045,
     "mtp_schedule_options": 3,
+    "mtp_schedule_best_option": true,
+    "mtp_schedule_calibrate": true,
+    "mtp_schedule_lambda_buckets": true,
     "mtp_verify": "block",
     "lookup_draft": true,
     "prefix_cache_gib": 14,

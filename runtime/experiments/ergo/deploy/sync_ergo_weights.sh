@@ -7,32 +7,35 @@
 #
 # Safety:
 # - Uses nice -n 19 + ionice -c 3 so background downloads never starve live serving.
-# - Downloads ONCE onto spark-33bb (or --hub-host), verifies SHA256SUMS, then fans out
+# - Downloads ONCE onto node-1 (or --hub-host), verifies SHA256SUMS, then fans out
 #   over the 200GbE direct ring (avoiding 4x WAN downloads and 4x SSD temp writes).
 # - NEVER stops, restarts, or touches any live container.
 
 set -euo pipefail
 
 HF_ENDPOINT="${HF_ENDPOINT:-https://hf-mirror.com}"
-HUB_HOST="${HUB_HOST:-spark-33bb}"
-SSH_USER="${SSH_USER:-null}"
+HUB_HOST="${HUB_HOST:-node-1}"
+SSH_USER="${SSH_USER:-mirage}"
 MODEL_ROOT="${MODEL_ROOT:-/data/models}"
 SPLICE_UNCENSORED="${SPLICE_UNCENSORED:-1}"
 INCLUDE_DSV41_EXL3="${INCLUDE_DSV41_EXL3:-0}"
 CONCURRENCY="${CONCURRENCY:-4}"
 DRY_RUN="${DRY_RUN:-0}"
 
-# 4-Spark ring: spark-33bb (r1) -> spark-2a59 (r0, 10.10.12.11) & spark-bc70 (r2, 10.10.23.31)
-#               spark-2a59 (r0) -> spark-c4e4 (r3, 10.10.14.41)
-RING_PEERS_FROM_R1=("10.10.12.11" "10.10.23.31")
-RING_HOP_R0="10.10.12.11"
-RING_PEER_R3_FROM_R0="10.10.14.41"
+# 4-Spark ring: node-1 (r1) -> node-0 (r0, 10.0.10.1) & node-2 (r2, 10.0.10.3)
+#               node-0 (r0) -> node-3 (r3, 10.0.10.4)
+RING_R0_IP="${RING_R0_IP:-10.0.10.1}"
+RING_R2_IP="${RING_R2_IP:-10.0.10.3}"
+RING_R3_IP="${RING_R3_IP:-10.0.10.4}"
+RING_PEERS_FROM_R1=("${RING_R0_IP}" "${RING_R2_IP}")
+RING_HOP_R0="${RING_R0_IP}"
+RING_PEER_R3_FROM_R0="${RING_R3_IP}"
 
 usage() {
   cat <<'EOF'
 Usage: sync_ergo_weights.sh [options]
   --hf-endpoint URL      HuggingFace endpoint (default: https://hf-mirror.com)
-  --hub-host HOST        Primary download host (default: spark-33bb)
+  --hub-host HOST        Primary download host (default: node-1)
   --model-root DIR       Model root on all Sparks (default: /data/models)
   --no-uncensored        Skip 39-layer uncensored 6-bit dense splice (+8.35 GB)
   --with-dsv41-exl3      Also download & sync DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw (257.6 GB)

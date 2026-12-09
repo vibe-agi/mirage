@@ -331,13 +331,13 @@ def build_expert_bits_sidecar(
     down_map = down_bits_by_layer if down_bits_by_layer is not None else up_bits_by_layer
     up_rows: list[list[int]] = []
     down_rows: list[list[int]] = []
-    for l in range(num_dense_blocks, num_hidden_layers):
-        if l not in up_bits_by_layer or l not in down_map:
-            raise Exl3RepackError(f"missing MoE layer {l} in bitwidth plan")
-        ur = [_parse_int_strict(x, f"up_bits[{l}]") for x in up_bits_by_layer[l]]
-        dr = [_parse_int_strict(x, f"down_bits[{l}]") for x in down_map[l]]
+    for layer_idx in range(num_dense_blocks, num_hidden_layers):
+        if layer_idx not in up_bits_by_layer or layer_idx not in down_map:
+            raise Exl3RepackError(f"missing MoE layer {layer_idx} in bitwidth plan")
+        ur = [_parse_int_strict(x, f"up_bits[{layer_idx}]") for x in up_bits_by_layer[layer_idx]]
+        dr = [_parse_int_strict(x, f"down_bits[{layer_idx}]") for x in down_map[layer_idx]]
         if len(ur) != num_experts or len(dr) != num_experts:
-            raise Exl3RepackError(f"layer {l} width count mismatch")
+            raise Exl3RepackError(f"layer {layer_idx} width count mismatch")
         up_rows.append(ur)
         down_rows.append(dr)
     is_symmetric = up_rows == down_rows
@@ -587,12 +587,12 @@ def repack_ergo_mixed_exl3(
         new_total_bytes += nb
     del non_routed
 
-    for l in range(num_dense, num_layers):
+    for layer_idx in range(num_dense, num_layers):
         for e in range(num_experts):
             for proj in ("up_proj", "down_proj"):
-                want_b = up_map[l][e] if proj == "up_proj" else down_map[l][e]
+                want_b = up_map[layer_idx][e] if proj == "up_proj" else down_map[layer_idx][e]
                 _validate_routed_expert_quad(
-                    layer=l,
+                    layer=layer_idx,
                     proj=proj,
                     expert=e,
                     want_bits=want_b,
@@ -602,7 +602,7 @@ def repack_ergo_mixed_exl3(
                     t_index=src_indices[want_b],
                     check_mul1_value=True,
                 )
-                base = f"layers.{l}.feed_forward.{proj}.{e}"
+                base = f"layers.{layer_idx}.feed_forward.{proj}.{e}"
                 for suffix in ("trellis", "suh", "svh", "mul1"):
                     tname = f"{base}.{suffix}"
                     fidx, dt, sh, off, nb = src_indices[want_b][tname]
@@ -786,12 +786,12 @@ def verify_mixed_exl3_pack(pack_dir: str, *, verify_sha256: bool = True) -> dict
     shard_files, idx = index_safetensors_dir(real)
     # 1. Verify EVERY expected routed expert quad exists with exact dtype, shape, bits, and mul1 marker!
     checked_quads = 0
-    for l in range(num_dense, num_layers):
+    for layer_idx in range(num_dense, num_layers):
         for e in range(num_experts):
             for proj in ("up_proj", "down_proj"):
-                want_b = up_map[l][e] if proj == "up_proj" else down_map[l][e]
+                want_b = up_map[layer_idx][e] if proj == "up_proj" else down_map[layer_idx][e]
                 _validate_routed_expert_quad(
-                    layer=l,
+                    layer=layer_idx,
                     proj=proj,
                     expert=e,
                     want_bits=want_b,
@@ -808,8 +808,8 @@ def verify_mixed_exl3_pack(pack_dir: str, *, verify_sha256: bool = True) -> dict
         parsed = parse_routed_expert_tensor(tname)
         if parsed is None:
             continue
-        l, _, e, _ = parsed
-        if l < num_dense or l >= num_layers or not (0 <= e < num_experts):
+        layer_idx, _, e, _ = parsed
+        if layer_idx < num_dense or layer_idx >= num_layers or not (0 <= e < num_experts):
             raise Exl3RepackError(f"out-of-range routed expert tensor '{tname}' in pack")
 
     # 3. Verify SHA256SUMS covers ALL shards + config.json + expert_bits.json (+ index.json if sharded)

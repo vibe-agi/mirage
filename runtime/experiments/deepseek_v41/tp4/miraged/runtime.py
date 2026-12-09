@@ -24,21 +24,27 @@ DROP_CACHES = "sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/co
 LIVE_STATES = ("running", "restarting", "paused")
 UNIT_UP = ("active", "activating", "reloading", "deactivating")
 NVME_CACHE_DIR = "/data/dgpp-nvme-cache"
-NVME_BINDING_RE = re.compile(r"^[0-9a-f]{16}$")
-NVME_OPEN_LOG_RE = re.compile(r"/data/dgpp-nvme-cache/([0-9a-f]{16})/rank0\.slab")
+NVME_BINDING_RE = re.compile(r"^(?:[A-Za-z0-9_-]+/)?[0-9a-f]{16}$")
+NVME_OPEN_LOG_RE = re.compile(r"/data/dgpp-nvme-cache/((?:[A-Za-z0-9_-]+/)?[0-9a-f]{16})/rank0\.slab")
 CONTAINER_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 
 _NVME_SCAN_PY = (
     "import json,os,re;"
     "root='/data/dgpp-nvme-cache';"
     "pat=re.compile(r'^[0-9a-f]{16}$');"
+    "sub=re.compile(r'^[A-Za-z0-9_-]+$');"
     "out={'exists':os.path.isdir(root),'dirs':[],'fs_free_bytes':0};"
     "os.path.isdir(root) and out.update(fs_free_bytes=(lambda s:s.f_bavail*s.f_frsize)(os.statvfs(root)));"
-    "[out['dirs'].append((lambda p,nm:("
+    "rec=lambda p,nm:("
     "{'binding':nm,'bytes':sum(max(st.st_blocks*512,st.st_size) for f in os.listdir(p) for st in [os.lstat(os.path.join(p,f))] if os.path.isfile(os.path.join(p,f))),"
     "'has_index':any(f.endswith('.index') for f in os.listdir(p)),"
     "'mtime':max([os.lstat(p).st_mtime]+[os.lstat(os.path.join(p,f)).st_mtime for f in os.listdir(p)])}"
-    "))(os.path.join(root,nm),nm)) for nm in sorted(os.listdir(root)) if pat.match(nm) and os.path.isdir(os.path.join(root,nm))] if out['exists'] else None;"
+    ");"
+    "cands=[];"
+    "[(cands.append((os.path.join(root,nm),nm)) if pat.match(nm) else ("
+    "[cands.append((os.path.join(root,nm,cn),nm+'/'+cn)) for cn in sorted(os.listdir(os.path.join(root,nm))) if pat.match(cn) and os.path.isdir(os.path.join(root,nm,cn)) and not os.path.islink(os.path.join(root,nm,cn))]"
+    " if sub.match(nm) else None)) for nm in sorted(os.listdir(root)) if os.path.isdir(os.path.join(root,nm)) and not os.path.islink(os.path.join(root,nm))] if out['exists'] else None;"
+    "[out['dirs'].append(rec(p,nm)) for p,nm in cands];"
     "print(json.dumps(out))"
 )
 
@@ -254,7 +260,7 @@ class ClusterRuntime:
             return None
         rc, out, _ = self.run(
             h0,
-            ["bash", "-c", f"docker logs {c0} 2>&1 | grep -oE '/data/dgpp-nvme-cache/[0-9a-f]{{16}}/rank0\\.slab' | tail -n 1"],
+            ["bash", "-c", f"docker logs {c0} 2>&1 | grep -oE '/data/dgpp-nvme-cache/([A-Za-z0-9_-]+/)?[0-9a-f]{{16}}/rank0\\.slab' | tail -n 1"],
             15,
         )
         if rc != 0 or not out:
