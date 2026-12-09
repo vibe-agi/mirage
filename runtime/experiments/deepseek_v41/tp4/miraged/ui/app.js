@@ -206,10 +206,22 @@
         </div>`;
     }).join("");
 
-    const quickBtns = (ov.recipes || []).filter(isInstalledRecipe).map((r) => {
-      const active = r.recipe_id === ov.active_recipe_id;
-      return `<button class="btn ${active ? "primary" : ""}" data-activate="${esc(r.recipe_id)}" ${!ov.control_enabled ? "disabled" : ""}>${esc(r.label)}</button>`;
-    }).join("");
+    const recipeById = new Map((ov.recipes || []).map((r) => [r.recipe_id, r]));
+    const baseAliases = (ov.model_aliases || []).filter((al) => {
+      const target = recipeById.get(al.recipe_id);
+      return target && isInstalledRecipe(target);
+    });
+    const quickBtns = baseAliases.length
+      ? baseAliases.map((al) => {
+          const target = recipeById.get(al.recipe_id);
+          const active = Boolean(al.is_active || al.recipe_id === ov.active_recipe_id);
+          const targetLabel = (target && target.label) || al.recipe_id;
+          return `<button class="btn ${active ? "primary" : ""}" data-activate="${esc(al.recipe_id)}" data-base-alias="${esc(al.alias)}" title="母体模型 ${esc(al.alias)} → ${esc(al.recipe_id)} (${esc(targetLabel)})" ${active || !ov.control_enabled ? "disabled" : ""}><span class="mono" style="font-weight:600">${esc(al.alias)}</span><span style="opacity:${active ? "0.85" : "0.65"};font-size:11px;margin-left:6px">→ ${esc(al.recipe_id)}</span></button>`;
+        }).join("") + `<button class="btn" type="button" id="btn-open-alias-map" style="margin-left:auto" title="前往 Models 页面调整母体模型背后的具体量化/派系映射">配置映射 →</button>`
+      : (ov.recipes || []).filter(isInstalledRecipe).map((r) => {
+          const active = r.recipe_id === ov.active_recipe_id;
+          return `<button class="btn ${active ? "primary" : ""}" data-activate="${esc(r.recipe_id)}" ${active || !ov.control_enabled ? "disabled" : ""}>${esc(r.label)}</button>`;
+        }).join("");
 
     const u24 = ov.usage_24h || {};
     const uAll = ov.usage_all_time || {};
@@ -1483,6 +1495,8 @@
     document.querySelectorAll("#view-overview [data-activate]").forEach((btn) => {
       btn.onclick = () => activateRecipe(btn.dataset.activate);
     });
+    const mapBtn = $("#btn-open-alias-map");
+    if (mapBtn) mapBtn.onclick = () => switchView("models");
     const kvRestartBtn = $("#btn-kv-maint-restart");
     if (kvRestartBtn) {
       kvRestartBtn.onclick = async () => {
