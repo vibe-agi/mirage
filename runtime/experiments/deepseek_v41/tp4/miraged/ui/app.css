@@ -162,6 +162,7 @@ html, body {
 .btn.primary { background: #1d4ed8; border-color: #3b82f6; color: #fff; }
 .btn.primary:hover { background: #2563eb; }
 .btn.danger { background: rgba(255, 92, 108, 0.16); border-color: rgba(255, 92, 108, 0.55); color: #ffb3bc; }
+.btn.warn { background: rgba(241, 196, 15, 0.15); border-color: rgba(241, 196, 15, 0.55); color: #fde68a; }
 .btn.ok { background: rgba(46, 204, 113, 0.16); border-color: rgba(46, 204, 113, 0.55); color: #a7f3c8; }
 .btn:disabled { opacity: 0.45; cursor: not-allowed; }
 

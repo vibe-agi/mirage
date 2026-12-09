@@ -224,6 +224,25 @@ def make_handler(daemon: MirageDaemon):
                 )
                 return 200, {"disk_endurance": status}
 
+            if method == "GET" and path == "/api/kv-cache":
+                refresh = (query.get("refresh") or ["0"])[0] == "1"
+                return 200, {"kv_cache": daemon.kv_cache_status(refresh=refresh)}
+
+            if method == "POST" and path == "/api/kv-cache/maintenance-restart":
+                job = daemon.maintenance_restart_kv(
+                    force=bool(body.get("force", False)),
+                    auto_cleanup=bool(body.get("auto_cleanup", True)),
+                    actor=str(body.get("actor") or "operator"),
+                )
+                return 202, {"job": job}
+
+            if method == "POST" and path == "/api/kv-cache/cleanup":
+                res = daemon.cleanup_kv_cache(
+                    include_active=bool(body.get("include_active", False)),
+                    actor=str(body.get("actor") or "operator"),
+                )
+                return 200, res
+
             if method == "GET" and path == "/api/aliases":
                 return 200, {
                     "aliases": daemon.list_model_aliases(),
@@ -490,7 +509,7 @@ def make_handler(daemon: MirageDaemon):
                 if not daemon.control_enabled:
                     raise PermissionError("control mutations are disabled on this daemon")
                 kind = str(body.get("kind") or "").strip()
-                if kind in ("recipe_switch", "evo_cycle", "evo_train"):
+                if kind in ("recipe_switch", "kv_maintenance_restart", "evo_cycle", "evo_train"):
                     raise PermissionError(f"job kind '{kind}' must be submitted via its dedicated endpoint")
                 payload = body.get("payload")
                 if isinstance(payload, dict) and payload.get("live_cmd") is not None:

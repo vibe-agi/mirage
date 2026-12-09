@@ -28,6 +28,7 @@ VALID_JOB_KINDS = frozenset({
     "exl3_inspect",
     "exl3_pack",
     "recipe_switch",
+    "kv_maintenance_restart",
     "gate_window",
     "evo_extract",
     "evo_train",
@@ -232,7 +233,7 @@ class JobEngine:
     def _default_priority(self, kind: str) -> int:
         if kind.startswith("evo_"):
             return KIND_PRIORITY["IDLE_EVOLUTION"]
-        if kind == "recipe_switch":
+        if kind in ("recipe_switch", "kv_maintenance_restart"):
             return KIND_PRIORITY["OPERATOR_SWITCH"]
         if kind == "gate_window":
             return KIND_PRIORITY["GATE_WINDOW"]
@@ -242,7 +243,7 @@ class JobEngine:
         k = job["kind"]
         if k.startswith("evo_"):
             return "IDLE_EVOLUTION"
-        if k == "recipe_switch":
+        if k in ("recipe_switch", "kv_maintenance_restart"):
             return "OPERATOR_SWITCH"
         if k == "gate_window":
             return "GATE_WINDOW"

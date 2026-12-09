@@ -209,6 +209,35 @@
 
     const u24 = ov.usage_24h || {};
     const uAll = ov.usage_all_time || {};
+    const kv = ov.kv_cache || {};
+    const kvJobsBusy = (ov.active_jobs || []).some((j) => j.kind === "kv_maintenance_restart" || j.kind === "recipe_switch");
+    const kvStatusPill = kv.enabled
+      ? (kv.pending > 0 ? `<span class="pill warn">正在落盘 (${esc(kv.pending)} 项)…</span>` : `<span class="pill ok">已开启 · 自动落盘</span>`)
+      : `<span class="pill">未启用 / 待检测</span>`;
+    const kvAdoptedPill = kv.adopted > 0 ? `<span class="pill ok">本次启动已自动恢复 ${esc(kv.adopted)} 条上下文</span>` : "";
+    const kvStaleTxt = kv.stale_disk_gib_cluster > 0
+      ? ` · <strong style="color:var(--warn)">含 ${fmtDisk(kv.stale_disk_gib_cluster)} 历史废弃缓存可清理</strong>`
+      : ` · 无废弃缓存堆积`;
+    const kvCardHtml = (kv.enabled || kv.total_disk_gib_cluster > 0 || ov.active_recipe_id) ? `
+      <div class="card" style="border-color:rgba(46,204,113,.28)">
+        <div class="card-head">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <h2>KV 缓存持久化维护（重启免重算 Prefill）</h2>
+            ${kvStatusPill}
+            ${kvAdoptedPill}
+          </div>
+          <div class="chip-row" style="margin:0">
+            <button class="btn primary" type="button" id="btn-kv-maint-restart" ${!ov.control_enabled || !ov.active_recipe_id || kvJobsBusy ? "disabled" : ""}>${kvJobsBusy ? "重启任务进行中…" : "一键维护重启（保留上下文）"}</button>
+            <button class="btn ${kv.stale_disk_gib_cluster > 0 && kv.can_cleanup_stale ? "warn" : ""}" type="button" id="btn-kv-cleanup" ${!ov.control_enabled || !kv.can_cleanup_stale || !kv.stale_count ? "disabled" : ""}>${kv.stale_count > 0 ? `清理废弃缓存（释放 ${fmtDisk(kv.stale_disk_gib_cluster)}）` : "清理废弃缓存"}</button>
+            <button class="btn" type="button" id="btn-kv-refresh" title="刷新 NVMe KV 缓存磁盘占用">刷新</button>
+          </div>
+        </div>
+        <div class="muted" style="font-size:12px">
+          ${kv.enabled
+            ? `已保存上下文：<strong>${esc(kv.entries || 0)} 条</strong>（${fmtNum(kv.used_gib || 0, 2)} GiB） · 热缓存槽位：<strong>${esc(kv.prefix_entries || 0)} / ${esc(kv.prefix_slots || 0)}</strong> · 磁盘占用：<strong>${fmtDisk(kv.total_disk_gib_per_host || 0)} / 台</strong>${kvStaleTxt}`
+            : `当前模型未开启 NVMe KV 持久化${kv.stale_disk_gib_cluster > 0 ? `（4 台主机残留 ${fmtDisk(kv.stale_disk_gib_cluster)} 历史废弃缓存，可安全清理）` : ""}。`}
+        </div>
+      </div>` : "";
     destroyCharts("#chart-");
     $("#view-overview").innerHTML = `
       <div class="card">
@@ -231,6 +260,8 @@
         </div>
         <div class="chip-row">${quickBtns}</div>
       </div>
+
+      ${kvCardHtml}
 
       <div class="grid-4">${hostCards}</div>
 
@@ -1286,6 +1317,59 @@
     document.querySelectorAll("#view-overview [data-activate]").forEach((btn) => {
       btn.onclick = () => activateRecipe(btn.dataset.activate);
     });
+    const kvRestartBtn = $("#btn-kv-maint-restart");
+    if (kvRestartBtn) {
+      kvRestartBtn.onclick = async () => {
+        if (!confirm("确认执行一键维护重启？\n\n系统会自动等待热 KV 缓存写入磁盘 → 平滑重启服务（约 45 秒）→ 重启后自动恢复历史上下文（免重新 Prefill）→ 自动清理废弃缓存。")) return;
+        try {
+          const res = await apiWrite("POST", "/api/kv-cache/maintenance-restart", { actor: "studio", auto_cleanup: true });
+          toast(`已提交维护重启任务 ${res.job.job_id}（完成后自动恢复上下文）`);
+          state.selectedJobId = res.job.job_id;
+          await refreshAll({ forceRender: true });
+        } catch (err) {
+          if (String(err.message).includes("in flight")) {
+            if (confirm(`${err.message}\n\n当前有请求正在运行中，是否强制中断并维护重启？`)) {
+              try {
+                const res = await apiWrite("POST", "/api/kv-cache/maintenance-restart", { actor: "studio", auto_cleanup: true, force: true });
+                toast(`已强制提交维护重启任务 ${res.job.job_id}`);
+                state.selectedJobId = res.job.job_id;
+                await refreshAll({ forceRender: true });
+              } catch (e2) { toast(`维护重启失败: ${e2.message}`); }
+            }
+          } else {
+            toast(`维护重启失败: ${err.message}`);
+          }
+        }
+      };
+    }
+    const kvCleanupBtn = $("#btn-kv-cleanup");
+    if (kvCleanupBtn) {
+      kvCleanupBtn.onclick = async () => {
+        const kv = (state.overview && state.overview.kv_cache) || {};
+        if (!confirm(`确认清理 4 台主机上共 ${fmtDisk(kv.stale_disk_gib_cluster || 0)} 的历史废弃 KV 缓存？\n\n当前正在使用的 KV 缓存会被严格锁定保护，不会中断线上服务。`)) return;
+        kvCleanupBtn.disabled = true;
+        try {
+          const res = await apiWrite("POST", "/api/kv-cache/cleanup", { actor: "studio" });
+          toast(`清理完成：删除 ${res.removed_bindings.length} 个废弃目录，共释放 ${fmtDisk(res.freed_gib || 0)}`);
+          await refreshAll({ forceRender: true });
+        } catch (e) {
+          toast(`清理失败: ${e.message}`);
+        } finally {
+          kvCleanupBtn.disabled = false;
+        }
+      };
+    }
+    const kvRefreshBtn = $("#btn-kv-refresh");
+    if (kvRefreshBtn) {
+      kvRefreshBtn.onclick = async () => {
+        try {
+          const res = await apiGet("/api/kv-cache?refresh=1");
+          if (state.overview) state.overview.kv_cache = res.kv_cache;
+          renderOverview();
+          toast("已刷新 KV 缓存状态");
+        } catch (e) { toast(`刷新失败: ${e.message}`); }
+      };
+    }
     document.querySelectorAll("[data-range]").forEach((btn) => {
       btn.onclick = () => {
         state.rangeHours = Number(btn.dataset.range);
@@ -1792,7 +1876,7 @@
       "lease.acquired", "lease.released", "lease.changed", "lease.preempting",
       "job.queued", "job.started", "job.finished",
       "gate.recorded", "gate.approved",
-      "recipe.updated", "cluster.active_changed",
+      "recipe.updated", "cluster.active_changed", "kv_cache.updated",
       "alias.updated", "alias.deleted", "pricing.updated",
       "tenant.updated", "tenant.adapter_changed",
       "evolution.promoted", "evolution.rolled_back",

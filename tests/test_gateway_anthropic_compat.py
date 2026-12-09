@@ -1098,3 +1098,191 @@ def test_control_plane_security_sql_pricing_and_alerts(tmp_path: Path):
         srv.shutdown()
         srv.server_close()
         daemon.close()
+
+
+def test_kv_cache_inspect_safe_cleanup_and_maintenance_restart(tmp_path: Path):
+    from miraged.http_api import make_server
+    from miraged.runtime import FakeCluster
+
+    cluster = load_cluster(str(CLUSTER_JSON))
+    # Build an active Ergo dgpp recipe inside FakeCluster
+    seed = MirageDaemon(
+        cluster=cluster,
+        db_path=str(tmp_path / "seed.db"),
+        log_dir=str(tmp_path / "seed_logs"),
+        collect=False,
+        control_enabled=False,
+        start_background=False,
+    )
+    seed.models.register_artifact(
+        artifact_id="art-ergo-kv",
+        kind="exl3_weights",
+        name="Ergo KV Test",
+        source_uri="local:///data/models/ergo",
+        revision="test",
+        sha256="d" * 64,
+        size_bytes=100_000_000_000,
+    )
+    seed.models.save_recipe(
+        recipe_id="ergo-uncensored-308",
+        label="Ergo Uncensored 1M",
+        model_family="ergo",
+        served_model="ergo-uncensored-exl3-3.08bpw",
+        base_artifact_id="art-ergo-kv",
+        status="active",
+        deploy={
+            "kind": "containers",
+            "hosts": cluster["host_names"],
+            "containers": [f"ergo-unc-dgpp-r{i}" for i in range(4)],
+            "health_mode": "prometheus",
+            "health_path": "/health",
+            "metrics_path": "/metrics/prometheus",
+        },
+        runtime_profile={"weights_per_rank_gib": 102.55, "max_context": 1048576},
+    )
+    recipes = seed.models.list_recipes()
+    seed.close()
+
+    fake = FakeCluster(cluster, recipes, active_recipe_id="ergo-uncensored-308")
+    gib = 1024 ** 3
+    fake.nvme_active_binding = "6278cc3389808715"
+    for h in cluster["host_names"]:
+        fake.nvme_dirs[h] = {
+            "6278cc3389808715": {"bytes": 64 * gib, "has_index": True, "mtime": 2000.0},
+            "4aee1c4a67746298": {"bytes": 64 * gib, "has_index": True, "mtime": 1500.0},
+            "0385c465d984c512": {"bytes": 64 * gib, "has_index": False, "mtime": 1000.0},
+        }
+    fake.nvme_metrics = {
+        "nvme_cache": {
+            "enabled": True, "entries": 10, "spilled": 10, "restored": 0, "adopted": 4,
+            "pending": 0, "worker_pending": 0, "bytes_used": int(1.9 * gib), "bytes_total": 64 * gib,
+        },
+        "prefix_cache": {"slots": 9, "entries": 9, "hits": 4, "tokens_saved": 211544},
+    }
+
+    daemon = MirageDaemon(
+        cluster=cluster,
+        db_path=str(tmp_path / "miraged.db"),
+        log_dir=str(tmp_path / "logs"),
+        interval_s=0.05,
+        collect=True,
+        control_enabled=True,
+        remote_fn=fake.remote,
+        http_fn=fake.http,
+        sleep_fn=lambda _s: None,
+        start_background=False,
+    )
+    # Register same recipe in daemon DB and seed live container states
+    daemon.models.register_artifact(
+        artifact_id="art-ergo-kv",
+        kind="exl3_weights",
+        name="Ergo KV Test",
+        source_uri="local:///data/models/ergo",
+        revision="test",
+        sha256="d" * 64,
+        size_bytes=100_000_000_000,
+    )
+    daemon.models.save_recipe(
+        recipe_id="ergo-uncensored-308",
+        label="Ergo Uncensored 1M",
+        model_family="ergo",
+        served_model="ergo-uncensored-exl3-3.08bpw",
+        base_artifact_id="art-ergo-kv",
+        status="active",
+        deploy={
+            "kind": "containers",
+            "hosts": cluster["host_names"],
+            "containers": [f"ergo-unc-dgpp-r{i}" for i in range(4)],
+            "health_mode": "prometheus",
+            "health_path": "/health",
+            "metrics_path": "/metrics/prometheus",
+        },
+        runtime_profile={"weights_per_rank_gib": 102.55, "max_context": 1048576},
+    )
+    for i, h in enumerate(cluster["host_names"]):
+        daemon.derivers[h].containers[f"ergo-unc-dgpp-r{i}"] = {"state": "running", "status": "Up"}
+
+    daemon.jobs.start()
+    srv = make_server(daemon, "127.0.0.1", 0)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    port = srv.server_address[1]
+
+    def call(method: str, path: str, body: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        hdrs: dict[str, str] = {}
+        raw = None
+        if method in ("POST", "PUT", "DELETE"):
+            raw = json.dumps(body or {}).encode("utf-8")
+            hdrs = {"Content-Type": "application/json", "Content-Length": str(len(raw)), "X-Mirage-Control": "1"}
+        conn.request(method, path, body=raw, headers=hdrs)
+        resp = conn.getresponse()
+        data = json.loads(resp.read().decode("utf-8"))
+        st = resp.status
+        resp.close()
+        conn.close()
+        return st, data
+
+    try:
+        # 1. Inspect live KV cache status
+        st, d = call("GET", "/api/kv-cache?refresh=1")
+        assert st == 200
+        kv = d["kv_cache"]
+        assert kv["enabled"] is True and kv["entries"] == 10 and kv["adopted"] == 4
+        assert kv["active_binding"] == "6278cc3389808715"
+        assert kv["stale_count"] == 2
+        assert kv["stale_disk_gib_cluster"] == 512.0
+        assert kv["can_cleanup_stale"] is True
+
+        # 2. Fail-closed: if active binding cannot be verified while running, cleanup MUST refuse
+        fake.nvme_active_binding = None
+        st_ref, d_ref = call("POST", "/api/kv-cache/cleanup", {"actor": "test"})
+        assert st_ref == 409 and "refusing" in d_ref["error"]
+        assert all(len(fake.nvme_dirs[h]) == 3 for h in cluster["host_names"])
+
+        # 3. Restore active binding -> safe stale cleanup deletes ONLY the 2 stale dirs, preserves active!
+        fake.nvme_active_binding = "6278cc3389808715"
+        st_cl, d_cl = call("POST", "/api/kv-cache/cleanup", {"actor": "test"})
+        assert st_cl == 200
+        assert set(d_cl["removed_bindings"]) == {"4aee1c4a67746298", "0385c465d984c512"}
+        assert d_cl["freed_gib"] == 512.0
+        for h in cluster["host_names"]:
+            assert list(fake.nvme_dirs[h].keys()) == ["6278cc3389808715"]
+
+        # 4. Fail-closed: include_active=True refused while engine is running
+        st_wipe, _ = call("POST", "/api/kv-cache/cleanup", {"include_active": True, "actor": "test"})
+        assert st_wipe == 409
+
+        # 5. Privileged blocklist on POST /api/jobs blocks kv_maintenance_restart bypass
+        st_blk, _ = call("POST", "/api/jobs", {"kind": "kv_maintenance_restart", "title": "bypass"})
+        assert st_blk == 403
+
+        # 6. One-click maintenance restart: respects in-flight guard, flushes KV, restarts, auto-cleans stale!
+        for h in cluster["host_names"]:
+            fake.nvme_dirs[h]["deadbeef01234567"] = {"bytes": 64 * gib, "has_index": False, "mtime": 900.0}
+        daemon.health.latest["active"] = 1
+        st_busy, d_busy = call("POST", "/api/kv-cache/maintenance-restart", {"actor": "studio"})
+        assert st_busy == 409 and "in flight" in d_busy["error"]
+
+        daemon.health.latest["active"] = 0
+        st_go, d_go = call("POST", "/api/kv-cache/maintenance-restart", {"actor": "studio", "auto_cleanup": True})
+        assert st_go == 202
+        jid = d_go["job"]["job_id"]
+        deadline = time.time() + 10.0
+        final_job = None
+        while time.time() < deadline:
+            _, jresp = call("GET", f"/api/jobs/{jid}")
+            final_job = jresp["job"]
+            if final_job["state"] in ("succeeded", "failed", "cancelled"):
+                break
+            time.sleep(0.05)
+        assert final_job is not None and final_job["state"] == "succeeded", final_job
+        assert final_job["result"]["pre_entries"] == 10
+        assert final_job["result"]["adopted"] == 4
+        assert final_job["result"]["removed_bindings"] == ["deadbeef01234567"]
+        assert final_job["result"]["freed_gib"] == 256.0
+        for h in cluster["host_names"]:
+            assert list(fake.nvme_dirs[h].keys()) == ["6278cc3389808715"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        daemon.close()
