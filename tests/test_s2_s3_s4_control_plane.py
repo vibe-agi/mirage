@@ -457,6 +457,9 @@ def test_http_api_router_stats_and_rsi_endpoints(tmp_path: Path) -> None:
         code, rsi_res = _req(port, "POST", "/api/evolution/rsi/run", {"tenant_id": "shared", "dry_run": False}, headers={"X-Mirage-Control": "1"})
         assert code == 200 and rsi_res["rsi"]["tenant_id"] == "shared"
 
+        code, rsi_list = _req(port, "GET", "/api/evolution/rsi")
+        assert code == 200 and len(rsi_list["rsi_runs"]) == 1
+
         code, evo = _req(port, "GET", "/api/evolution?model_family=ergo")
         assert code == 200
         assert "router_stats" in evo and "rsi_runs" in evo

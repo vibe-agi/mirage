@@ -509,7 +509,7 @@ class TrajectoryRSIEngine:
         else:
             rows = self.store.query_all(
                 "SELECT summary_json FROM rsi_runs ORDER BY ts DESC LIMIT ?",
-                (max(1, min(int(limit), 100))),
+                (max(1, min(int(limit), 100)),),
             )
         out: list[dict[str, Any]] = []
         for r in rows:
