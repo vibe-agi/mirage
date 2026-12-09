@@ -21,7 +21,7 @@ index 67ed7cb..eb14d23 100644
  target_include_directories(unit_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
  target_link_libraries(unit_tests PRIVATE CUDA::cudart dgpp_loaders dgpp_adapters
 diff --git a/apps/dgpp_serve.cpp b/apps/dgpp_serve.cpp
-index 91c43a9..4961aaa 100644
+index 91c43a9..ad32e0f 100644
 --- a/apps/dgpp_serve.cpp
 +++ b/apps/dgpp_serve.cpp
 @@ -69,6 +69,7 @@
@@ -32,7 +32,15 @@ index 91c43a9..4961aaa 100644
  #include "engine/eager_engine.hpp"
  #include "engine/graph_engine.hpp"
  #include "engine/memory_plan.hpp"
-@@ -291,6 +292,9 @@ struct ServeGraphEngine {
+@@ -182,6 +183,7 @@ struct ServeKnobs {
+   int world = 1;  // dgpp_build_info's world_size
+   uint16_t http_port = 8080;
+   std::string http_bind = "0.0.0.0";
++  std::string internal_auth_token;
+   int64_t http_max_body_bytes = dgpp::serve::kDefaultHttpMaxBodyBytes;
+   int sse_ping_interval = dgpp::serve::kDefaultSsePingInterval;
+   std::string stream_flush = "pass";
+@@ -291,6 +293,9 @@ struct ServeGraphEngine {
    // engine.lookup_draft*: fuse strong prompt-history matches into MTP
    // drafts, before the warm capture.
    virtual void set_lookup_drafts(bool on, int nmin, int nstrong, int agree) = 0;
@@ -42,7 +50,7 @@ index 91c43a9..4961aaa 100644
    // engine.prefill_group: several cold prompts as the spans of one walk.
    virtual void set_prefill_group(bool on) = 0;
  };
-@@ -317,6 +321,10 @@ struct ServeGraphEngineOf final : ServeGraphEngine {
+@@ -317,6 +322,10 @@ struct ServeGraphEngineOf final : ServeGraphEngine {
    void set_lookup_drafts(bool on, int nmin, int nstrong, int agree) override {
      eng.set_lookup_drafts(on, nmin, nstrong, agree);
    }
@@ -53,7 +61,7 @@ index 91c43a9..4961aaa 100644
    void set_prefill_group(bool on) override { eng.set_prefill_group(on); }
  };
  
-@@ -1285,7 +1293,7 @@ struct ErgoFamily final : ServeFamily {
+@@ -1285,7 +1294,7 @@ struct ErgoFamily final : ServeFamily {
    }
    size_t snapshot_bytes(int world_, bool mtp) const override {
      refuse_mtp(mtp);
@@ -62,15 +70,25 @@ index 91c43a9..4961aaa 100644
    }
    size_t cache_block_bytes(int world_, bool mtp) const override {
      refuse_mtp(mtp);
-@@ -1856,6 +1864,7 @@ int serve_openai(dgpp::sched::SchedulerEngine* engine, int64_t vocab_size,
+@@ -1856,6 +1865,8 @@ int serve_openai(dgpp::sched::SchedulerEngine* engine, int64_t vocab_size,
    scfg.default_chat_template_kwargs = k.default_chat_template_kwargs;
    scfg.admission = k.admission;
    scfg.vocab_size = vocab_size;  // logit_bias's id bound
 +  scfg.vocab_hash = tok.revision_hash();
++  scfg.internal_auth_token = k.internal_auth_token;
    // The request-context surface (review item 7): what the app computed from
    // the family, the pool and the knob, verbatim onto /v1/models.
    scfg.position_ceiling = k.position_ceiling;
-@@ -2076,6 +2085,9 @@ int main(int argc, char** argv) {
+@@ -1964,7 +1975,7 @@ int serve_openai(dgpp::sched::SchedulerEngine* engine, int64_t vocab_size,
+       try {
+         const bool worked = pass();
+         observe();
+-        if (!worked) std::this_thread::sleep_for(std::chrono::milliseconds(5));
++        if (!worked) service.wait_idle(5);
+       } catch (const std::exception& e) {
+         fail_service(e.what());
+         drained.store(true);
+@@ -2076,6 +2087,9 @@ int main(int argc, char** argv) {
                    CUDART_VERSION / 1000, (CUDART_VERSION % 1000) / 10);
        return 0;
      }
@@ -80,7 +98,29 @@ index 91c43a9..4961aaa 100644
    }
    DGPP_LOG_INFO("dgpp-serve {} (git {})", DGPP_VERSION, DGPP_GIT_SHA);
    DGPP_LOG_INFO("host waits: {}", dgpp::cpu_wait::supported()
-@@ -2559,7 +2571,9 @@ int main(int argc, char** argv) {
+@@ -2093,6 +2107,9 @@ int main(int argc, char** argv) {
+       "    engine knob below; flags given after it override\n"
+       "  [--port N (default 18080; rank 0 only)]\n"
+       "  [--bind-host IPV4 (default 0.0.0.0; rank 0 only)]\n"
++      "  [--internal-auth-token TOKEN (or env DGPP_INTERNAL_AUTH_TOKEN; rank 0 only)]:\n"
++      "    require Authorization: Bearer TOKEN on /v1/internal/* routes\n"
++      "  [--train-dspark-adapter ...]: run the offline native DSpark adapter trainer\n"
+       "  [--metrics-port N (default 0 = off; ranks > 0 only)]: the peer's\n"
+       "    dgpp_rank_* metrics listener (GET /metrics/prometheus); config ports.metrics\n"
+       "  [--metrics-bind HOST (default: this rank's node address; resolves to IPv4; ranks > 0 "
+@@ -2386,6 +2403,11 @@ int main(int argc, char** argv) {
+   // because the flags after it override what it sets.
+   std::string config_path;
+   std::string http_bind = "0.0.0.0";
++  std::string internal_auth_token;
++  if (const char* env_tok = std::getenv("DGPP_INTERNAL_AUTH_TOKEN");
++      env_tok != nullptr && *env_tok != '\0') {
++    internal_auth_token = env_tok;
++  }
+   int config_rank = 0;
+   bool memory_plan_only = false;  // --memory-plan: the check alone, then exit
+   for (int i = 1; i + 1 < argc; ++i) {
+@@ -2559,7 +2581,9 @@ int main(int argc, char** argv) {
      reasoning_in_content = e.reasoning_in_content;
      model_call_text = e.model_call_text;
      // The resident image cache's directory, unless the environment says.
@@ -91,7 +131,15 @@ index 91c43a9..4961aaa 100644
        setenv("DGPP_RESIDENT_CACHE_DIR",
               dgpp::serve::expand_home(c.paths.resident_cache).c_str(), 0);
      DGPP_LOG_INFO("config {}: model {}, world {}, rank {}, http :{}, fabric :{}, journal :{}",
-@@ -2759,6 +2773,7 @@ int main(int argc, char** argv) {
+@@ -2576,6 +2600,7 @@ int main(int argc, char** argv) {
+     else if (a == "--checkpoint-dir") ckpt = next();
+     else if (a == "--port") port = static_cast<uint16_t>(std::stoi(next()));
+     else if (a == "--bind-host") http_bind = next();
++    else if (a == "--internal-auth-token") internal_auth_token = next();
+     else if (a == "--stream-flush") {
+       stream_flush = next();
+       if (!dgpp::serve::valid_stream_flush(stream_flush)) {
+@@ -2759,6 +2784,7 @@ int main(int argc, char** argv) {
      else if (a == "--no-prefix-tail-snapshots") prefix_tail_snapshots = false;
      else if (a == "--bulk-pace-gbps") bulk_pace_gbps = std::stod(next());
      else if (a == "--bulk-inflight") bulk_inflight = std::stoi(next());
@@ -99,7 +147,7 @@ index 91c43a9..4961aaa 100644
      else if (a == "--world") world = std::stoi(next());
      else if (a == "--rank") rank = std::stoi(next());
      else if (a == "--peer") peer = next();
-@@ -2942,6 +2957,12 @@ int main(int argc, char** argv) {
+@@ -2942,13 +2968,50 @@ int main(int argc, char** argv) {
    // or file supplied only the bootstrap (rank 0's address, the journal
    // port, this rank) and the local paths. The bus world forms later, after
    // the model build, exactly as before (its connect retries too).
@@ -111,8 +159,27 @@ index 91c43a9..4961aaa 100644
 +  }
    std::optional<dgpp::serve::JournalWriter> journal;
    std::optional<dgpp::serve::JournalReader> reader;
++  uint64_t settings_tokenizer_vocab_hash = 0;
++  const auto hash_tokenizer_file = [](const std::string& dir) -> uint64_t {
++    if (dir.empty()) return 0;
++    const fs::path p = fs::path(dir) / "tokenizer.json";
++    std::error_code ec;
++    if (!fs::is_regular_file(p, ec)) return 0;
++    std::ifstream in(p, std::ios::binary);
++    if (!in) return 0;
++    uint64_t h = 1469598103934665603ull;
++    char buf[65536];
++    while (in.read(buf, sizeof(buf)) || in.gcount() > 0) {
++      const std::streamsize n = in.gcount();
++      for (std::streamsize i = 0; i < n; ++i) {
++        h ^= static_cast<unsigned char>(buf[i]);
++        h *= 1099511628211ull;
++      }
++    }
++    return h;
++  };
    const auto canonical = [&] {
-@@ -2949,6 +2970,18 @@ int main(int argc, char** argv) {
+     // Compare effective values: peers may still have the automatic sentinel
      // while rank 0 has already resolved it for the settings record.
      const int effective_batch_min_live =
          graph_batch_min_live == 0 ? std::min(2, max_concurrency) : graph_batch_min_live;
@@ -131,7 +198,7 @@ index 91c43a9..4961aaa 100644
      return std::format(
                 "model={} world={} fabric={} journal={} conc={} kv={} kvdt={} act={} pfattn={} "
                 "dcattn={} ngt={} dw={} mtpef={} bfw={} "
-@@ -3008,7 +3041,11 @@ int main(int argc, char** argv) {
+@@ -3008,7 +3071,11 @@ int main(int argc, char** argv) {
             // Prefill rows computed under the checkpoint's activation recipe
             // are not the BF16 chain's rows: the recipe is part of the
             // world's identity (and of what a cache binding names).
@@ -144,7 +211,24 @@ index 91c43a9..4961aaa 100644
    };
    // Dory1.0-4B is a one-rank family (the reference refuses
    // tensor_parallel_size != 1; docs/dory_plan.md §2): refuse a world > 1
-@@ -3748,7 +3785,7 @@ int main(int argc, char** argv) {
+@@ -3172,6 +3239,8 @@ int main(int argc, char** argv) {
+         ws.nvme_cache_persist = nvme_cache_persist;
+         ws.nvme_cache_reuse_binding = nvme_cache_reuse_binding;
+         ws.nvme_cache_op_timeout_s = nvme_cache_op_timeout_s;
++        settings_tokenizer_vocab_hash = hash_tokenizer_file(ckpt);
++        ws.tokenizer_vocab_hash = settings_tokenizer_vocab_hash;
+         journal->broadcast(dgpp::serve::encode_journal_settings(ws));
+         DGPP_LOG_INFO("journal: settings pushed to {} peer(s): {}", world - 1,
+                       canonical());
+@@ -3302,6 +3371,7 @@ int main(int argc, char** argv) {
+         reasoning_in_content = ws.reasoning_in_content;
+         nvme_cache = ws.nvme_cache;
+         nvme_cache_reuse_binding = ws.nvme_cache_reuse_binding;
++        settings_tokenizer_vocab_hash = ws.tokenizer_vocab_hash;
+         if (nvme_cache) {
+           nvme_cache_gib = ws.nvme_cache_capacity_gib;
+           nvme_cache_min_tokens = ws.nvme_cache_min_tokens;
+@@ -3748,7 +3818,7 @@ int main(int argc, char** argv) {
         attention_weights != "checkpoint" || !dflash_model.empty() || nvme_cache || lookup_draft ||
         prefill_bf16_partials || prefill_fold_scales || expert_gemm != "wide" ||
         expert_gemm_prefetch != 3 || !expert_tile_list || expert_gemm_pair ||
@@ -153,7 +237,7 @@ index 91c43a9..4961aaa 100644
      DGPP_LOG_ERROR(
          "engine.runtime_adapters requires BF16/FP8 KV, checkpoint/BF12 weights, checkpoint "
          "attention, no external/lookup drafts or NVMe cache, and the default "
-@@ -4188,6 +4225,8 @@ int main(int argc, char** argv) {
+@@ -4188,6 +4258,8 @@ int main(int argc, char** argv) {
                  dgpp::net::configured_lane_devices().size() == 2
              ? ergo_family->cfg.num_moe_layers()
              : 0;
@@ -162,7 +246,7 @@ index 91c43a9..4961aaa 100644
      const int extra_graph_nodes = adapter_graph_nodes + route_graph_nodes;
      const size_t extra_graph_bytes =
          static_cast<size_t>(extra_graph_nodes) * dgpp::net::kBusMaxGraphVariants *
-@@ -4246,9 +4285,20 @@ int main(int argc, char** argv) {
+@@ -4246,9 +4318,20 @@ int main(int argc, char** argv) {
        const int variants = dgpp::scheduled_graph_variants(max_concurrency, depth, decode_rows, options,
                                                            mtp_schedule && mtp_schedule_per_request, &shared_rows);
        const int mixed = dgpp::scheduled_mixed_graph_variants(max_concurrency, depth, decode_rows, options);
@@ -186,7 +270,7 @@ index 91c43a9..4961aaa 100644
        DGPP_LOG_INFO("rank {}: the decode graphs in the memory plan's engine item: {} variants and {} for steps that "
                      "also prefill, {}",
                      rank, variants, mixed, gib(static_cast<double>(graph_bytes)));
-@@ -4339,9 +4389,11 @@ int main(int argc, char** argv) {
+@@ -4339,9 +4422,11 @@ int main(int argc, char** argv) {
      // journal record are identical on every rank. Peers keep no tokenizer
      // otherwise (records carry ids); this table is the one thing of it
      // they need.
@@ -198,7 +282,32 @@ index 91c43a9..4961aaa 100644
        // The DSML tag spelling is the family's (the two DeepSeek families
        // share the tag token; the tokenizer cannot tell them apart).
        // Ergo's markers are control tokens its format names, not markers a
-@@ -4433,9 +4485,11 @@ int main(int argc, char** argv) {
+@@ -4367,6 +4452,16 @@ int main(int argc, char** argv) {
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+       return v;
+     }();
++    if (rank != 0 && settings_tokenizer_vocab_hash != 0 &&
++        tokenizer_vocab_hash != settings_tokenizer_vocab_hash) {
++      DGPP_LOG_ERROR(
++          "rank {}: tokenizer.json hash ({:#018x}) differs from rank 0's ({:#018x}) — "
++          "refusing to form a mismatched world",
++          rank, tokenizer_vocab_hash, settings_tokenizer_vocab_hash);
++      return 1;
++    }
++    const std::string warm_config_digest = dgpp::serve::config_digest(
++        effective_config + std::format(" tok_vh={:#018x}", tokenizer_vocab_hash));
+     const auto boot_s = [&] {
+       return std::chrono::duration<double>(
+                  std::chrono::steady_clock::now() - t_boot)
+@@ -4377,6 +4472,7 @@ int main(int argc, char** argv) {
+     knobs.http_port = port;
+     knobs.tokenizer_word_cache_entries = tokenizer_word_cache_entries;
+     knobs.http_bind = http_bind;
++    knobs.internal_auth_token = internal_auth_token;
+     knobs.http_max_body_bytes = http_max_body_bytes;
+     knobs.sse_ping_interval = sse_ping_interval;
+     knobs.stream_flush = stream_flush;
+@@ -4433,9 +4529,11 @@ int main(int argc, char** argv) {
          if (bulk_inflight >= 0) bus_options.bulk_inflight_per_lane = bulk_inflight;
          bus_options.latency_transport = collective_transport == "write"  ? dgpp::net::BusLatencyTransport::kWrite
                                          : collective_transport == "flag" ? dgpp::net::BusLatencyTransport::kFlag
@@ -211,14 +320,14 @@ index 91c43a9..4961aaa 100644
          bus = std::make_unique<dgpp::net::CollectiveBus>(bus_options);
          std::string err;
          if (!bus->start(&err))
-@@ -4553,17 +4607,22 @@ int main(int argc, char** argv) {
+@@ -4553,17 +4651,22 @@ int main(int argc, char** argv) {
                                             : "no previous index every rank holds; explicit reuse refused"));
                  eng->disk_adopt(adopt);
                }
 +              const std::string suffix_snap = eng->export_suffix_memory_snapshot();
                journal->broadcast(dgpp::serve::encode_journal_warm(
 -                  knobs.admission, prefix_slots, config_digest, adopt));
-+                  knobs.admission, prefix_slots, config_digest, adopt, suffix_snap));
++                  knobs.admission, prefix_slots, warm_config_digest, adopt, suffix_snap));
              }
              return true;
            }
@@ -237,7 +346,7 @@ index 91c43a9..4961aaa 100644
            return ok;
          };
          if (decode_graph) {
-@@ -4597,11 +4656,27 @@ int main(int argc, char** argv) {
+@@ -4597,11 +4700,27 @@ int main(int argc, char** argv) {
            graph_engine->set_block_verify(mtp_verify == "block");
            graph_engine->set_decode_pdl(decode_pdl);
            graph_engine->set_prefill_group(prefill_group);
@@ -268,7 +377,7 @@ index 91c43a9..4961aaa 100644
            if (lookup_tail > 0)
              DGPP_LOG_INFO("rank {}: lookup tail mode: {} extra verify rows past the MTP block (fewer batch "
                            "slots for a longer block while copying)",
-@@ -4688,6 +4763,7 @@ int main(int argc, char** argv) {
+@@ -4688,6 +4807,7 @@ int main(int argc, char** argv) {
            knobs.admission = dgpp::serve::resolve_prefill_policy(
                knobs.admission, *engine, prefill_early_admission_override);
            peer_policy = knobs.admission;
@@ -276,7 +385,25 @@ index 91c43a9..4961aaa 100644
            enable_nvme_cache(engine.get());
            // The eager fabric path exchanges the warm record too: it
            // carries the admission policy (no capture to start here).
-@@ -4824,6 +4900,7 @@ int main(int argc, char** argv) {
+@@ -4699,7 +4819,7 @@ int main(int argc, char** argv) {
+           }
+         }
+ 
+-        if (rank != 0 && !rank0_config.empty() && rank0_config != config_digest) {
++        if (rank != 0 && !rank0_config.empty() && rank0_config != warm_config_digest) {
+           // The configuration check: this rank would run a
+           // different world than rank 0 — a different model, world size,
+           // fabric port or engine knob. The op streams could never agree;
+@@ -4708,7 +4828,7 @@ int main(int argc, char** argv) {
+           DGPP_LOG_ERROR(
+               "rank {}: configuration differs from rank 0's (digest {} vs {}); "
+               "this rank runs: {} — refusing to serve",
+-              rank, config_digest, rank0_config, effective_config);
++              rank, warm_config_digest, rank0_config, effective_config);
+           return 1;
+         }
+         if (rank != 0) {
+@@ -4824,6 +4944,7 @@ int main(int argc, char** argv) {
          &grammar_vocab, prefix_slots);
      knobs.admission = dgpp::serve::resolve_prefill_policy(
          knobs.admission, *engine, prefill_early_admission_override);
@@ -331,10 +458,10 @@ index 36d3adf..c57a375 100644
    // of `rows x cols` bf16 over a scratch buffer nobody reads, issued right
 diff --git a/src/engine/dspark_adapter.hpp b/src/engine/dspark_adapter.hpp
 new file mode 100644
-index 0000000..26ac020
+index 0000000..04fc1cd
 --- /dev/null
 +++ b/src/engine/dspark_adapter.hpp
-@@ -0,0 +1,647 @@
+@@ -0,0 +1,676 @@
 +#pragma once
 +// Zero-VRAM, zero-recapture, per-tenant Ergo DSpark runtime adapter overlay
 +// (M3DA v1 binary codec, bounded host adapter bank, TP4 sharded w2 slicing,
@@ -344,6 +471,7 @@ index 0000000..26ac020
 +// (dgpp_sched, dgpp_serve, unit/host tests) and GPU code (DFlash2Drafter,
 +// GraphEngineAdapter) share one canonical implementation.
 +#include <algorithm>
++#include <bit>
 +#include <cmath>
 +#include <cstdint>
 +#include <cstring>
@@ -374,6 +502,9 @@ index 0000000..26ac020
 +
 +inline constexpr std::string_view kEvoEvalTenant = "__evo_eval__";
 +
++static_assert(std::endian::native == std::endian::little,
++              "M3DA wire format requires little-endian host");
++
 +struct M3daHeader {
 +  char magic[4] = {'M', '3', 'D', 'A'};
 +  uint32_t version = kM3daVersion;
@@ -396,6 +527,17 @@ index 0000000..26ac020
 +    h *= 0x100000001b3ull;
 +  }
 +  return h;
++}
++
++inline bool m3da_bf16_is_finite(uint16_t b) {
++  return (b & 0x7f80u) != 0x7f80u;
++}
++
++inline void m3da_check_bf16_finite(const uint16_t* data, size_t count, const char* where) {
++  for (size_t i = 0; i < count; ++i) {
++    if (!m3da_bf16_is_finite(data[i]))
++      throw std::invalid_argument(std::string("M3DA: non-finite BF16 (NaN/Inf) in ") + where);
++  }
 +}
 +
 +inline float m3da_bf16_to_f32(uint16_t b) {
@@ -496,9 +638,9 @@ index 0000000..26ac020
 +    throw std::invalid_argument("M3DA: unknown flag bits set");
 +  if (hdr.w1_row_count > kM3daMaxRows || hdr.w2_row_count > kM3daMaxRows)
 +    throw std::invalid_argument("M3DA: sparse row count exceeds 8192 cap");
-+  if (((hdr.flags & kM3daFlagW1Rows) == 0 && hdr.w1_row_count != 0) ||
-+      ((hdr.flags & kM3daFlagW2Rows) == 0 && hdr.w2_row_count != 0))
-+    throw std::invalid_argument("M3DA: nonzero row count without corresponding flag bit");
++  if (((hdr.flags & kM3daFlagW1Rows) != 0) != (hdr.w1_row_count != 0) ||
++      ((hdr.flags & kM3daFlagW2Rows) != 0) != (hdr.w2_row_count != 0))
++    throw std::invalid_argument("M3DA: sparse flag bit must match nonzero row count");
 +
 +  const size_t payload_bytes = bytes.size() - kM3daHeaderBytes;
 +  const uint64_t computed_hash = m3da_fnv1a64(bytes.data() + kM3daHeaderBytes, payload_bytes);
@@ -542,10 +684,13 @@ index 0000000..26ac020
 +    ov.conf_weight.resize(static_cast<size_t>(conf_len));
 +    read_bytes(ov.conf_weight.data(), ov.conf_weight.size() * sizeof(uint16_t));
 +    read_bytes(&ov.conf_bias, sizeof(uint16_t));
++    m3da_check_bf16_finite(ov.conf_weight.data(), ov.conf_weight.size(), "conf_weight");
++    m3da_check_bf16_finite(&ov.conf_bias, 1, "conf_bias");
 +  }
 +  if ((hdr.flags & kM3daFlagNorm) != 0) {
 +    ov.norm_weight.resize(hdr.hidden_size);
 +    read_bytes(ov.norm_weight.data(), ov.norm_weight.size() * sizeof(uint16_t));
++    m3da_check_bf16_finite(ov.norm_weight.data(), ov.norm_weight.size(), "norm_weight");
 +  }
 +
 +  const auto read_sparse_table = [&](uint32_t count, std::vector<uint32_t>* ids,
@@ -565,6 +710,7 @@ index 0000000..26ac020
 +      (*ids)[i] = tok;
 +      read_bytes(rows->data() + static_cast<size_t>(i) * hdr.markov_rank, row_bytes);
 +    }
++    m3da_check_bf16_finite(rows->data(), rows->size(), name);
 +  };
 +
 +  if ((hdr.flags & kM3daFlagW1Rows) != 0)
@@ -590,14 +736,24 @@ index 0000000..26ac020
 +    throw std::invalid_argument("M3DA serialize: conf_weight length mismatch");
 +  if ((ov.flags & kM3daFlagNorm) != 0 && ov.norm_weight.size() != ov.hidden_size)
 +    throw std::invalid_argument("M3DA serialize: norm_weight length mismatch");
-+  if ((ov.flags & kM3daFlagW1Rows) == 0 && !ov.w1_ids.empty())
-+    throw std::invalid_argument("M3DA serialize: w1_ids present without flag");
-+  if ((ov.flags & kM3daFlagW2Rows) == 0 && !ov.w2_ids.empty())
-+    throw std::invalid_argument("M3DA serialize: w2_ids present without flag");
++  if (((ov.flags & kM3daFlagW1Rows) != 0) != (!ov.w1_ids.empty()))
++    throw std::invalid_argument("M3DA serialize: w1 flag must match non-empty w1_ids");
++  if (((ov.flags & kM3daFlagW2Rows) != 0) != (!ov.w2_ids.empty()))
++    throw std::invalid_argument("M3DA serialize: w2 flag must match non-empty w2_ids");
 +  if (ov.w1_rows.size() != ov.w1_ids.size() * ov.markov_rank)
 +    throw std::invalid_argument("M3DA serialize: w1_rows size mismatch");
 +  if (ov.w2_rows.size() != ov.w2_ids.size() * ov.markov_rank)
 +    throw std::invalid_argument("M3DA serialize: w2_rows size mismatch");
++  if ((ov.flags & kM3daFlagConfidence) != 0) {
++    m3da_check_bf16_finite(ov.conf_weight.data(), ov.conf_weight.size(), "conf_weight");
++    m3da_check_bf16_finite(&ov.conf_bias, 1, "conf_bias");
++  }
++  if ((ov.flags & kM3daFlagNorm) != 0)
++    m3da_check_bf16_finite(ov.norm_weight.data(), ov.norm_weight.size(), "norm_weight");
++  if ((ov.flags & kM3daFlagW1Rows) != 0)
++    m3da_check_bf16_finite(ov.w1_rows.data(), ov.w1_rows.size(), "w1");
++  if ((ov.flags & kM3daFlagW2Rows) != 0)
++    m3da_check_bf16_finite(ov.w2_rows.data(), ov.w2_rows.size(), "w2");
 +
 +  const auto check_sorted_ids = [&](const std::vector<uint32_t>& ids, const char* name) {
 +    for (size_t i = 0; i < ids.size(); ++i) {
@@ -984,24 +1140,30 @@ index 0000000..26ac020
 +}  // namespace dgpp
 diff --git a/src/engine/dspark_trainer.hpp b/src/engine/dspark_trainer.hpp
 new file mode 100644
-index 0000000..09d615c
+index 0000000..f249356
 --- /dev/null
 +++ b/src/engine/dspark_trainer.hpp
-@@ -0,0 +1,968 @@
+@@ -0,0 +1,1157 @@
 +#pragma once
 +// Native C++20 multi-threaded offline Draft-OPD trainer for Ergo DSpark
 +// runtime adapters (M3DA v1).
 +//
 +// Zero Python, zero PyTorch, zero GPU dependency:
 +//   - Reads base markov_w1 / markov_w2 / confidence_head / norm tensors directly
-+//     from .safetensors via mmap (dgpp::SafetensorsFile).
++//     from single or sharded (model.safetensors.index.json) .safetensors via
++//     mmap (dgpp::SafetensorsFile), closing mappings and dropping page cache
++//     immediately after extracting active rows.
 +//   - Loads tokenizer.json via dgpp::text::Tokenizer for exact vocab_hash and
-+//     text tokenization.
-+//   - Extracts rejection-weighted bigram transitions from JSONL traces.
++//     text tokenization, releasing the tokenizer before allocating optimizer
++//     state.
++//   - Extracts rejection-weighted bigram transitions from flat or nested
++//     TraceVault JSONL traces (`{"trace": {"prompt_preview":..., "response_text":...}}`).
 +//   - Adapts top <= max_rows active rows of W1 & W2 using multi-threaded
 +//     sampled-softmax cross-entropy + L2 anchor ||W - W_base||^2 with Adam and
-+//     cosine LR decay, plus optional confidence-head bias calibration.
-+//   - Supports SIGTERM graceful checkpointing and --resume continuation.
++//     cosine LR decay, non-finite gradient checks, and optional confidence-head
++//     bias calibration.
++//   - Supports POSIX sigaction SIGTERM fast checkpoint exit and flexible
++//     overlapping-ID --resume continuation.
 +//   - Emits atomically-written, self-verified M3DA v1 binary + JSON report.
 +#include <algorithm>
 +#include <atomic>
@@ -1016,6 +1178,7 @@ index 0000000..09d615c
 +#include <limits>
 +#include <memory>
 +#include <optional>
++#include <set>
 +#include <stdexcept>
 +#include <string>
 +#include <string_view>
@@ -1141,6 +1304,93 @@ index 0000000..09d615c
 +  return out;
 +}
 +
++inline std::vector<std::filesystem::path> resolve_dspark_safetensor_shards(
++    const std::filesystem::path& base_path) {
++  namespace fs = std::filesystem;
++  if (fs::is_regular_file(base_path)) return {base_path};
++  if (!fs::is_directory(base_path))
++    throw std::runtime_error("dspark-trainer: base safetensors path not found: " +
++                             base_path.string());
++
++  static constexpr std::string_view kTargetTensors[] = {
++      "markov_head.markov_w1.weight",
++      "markov_head.markov_w2.weight",
++      "confidence_head.proj.weight",
++      "confidence_head.proj.bias",
++      "norm.weight",
++  };
++
++  const auto try_index = [&](const fs::path& dir) -> std::vector<fs::path> {
++    const fs::path idx = dir / "model.safetensors.index.json";
++    if (!fs::is_regular_file(idx)) return {};
++    std::ifstream in(idx);
++    if (!in) throw std::runtime_error("dspark-trainer: cannot open " + idx.string());
++    const std::string text((std::istreambuf_iterator<char>(in)), {});
++    const auto pr = minijson::parse_document(text);
++    const auto* wm = pr.root.find("weight_map");
++    if (!wm || !wm->is_object())
++      throw std::runtime_error("dspark-trainer: invalid weight_map in " + idx.string());
++    std::set<std::string> shard_names;
++    for (std::string_view name : kTargetTensors) {
++      if (const auto* f = wm->find(name); f && f->is_string() && !f->as_string().empty()) {
++        const std::string s(f->as_string());
++        if (s.find("..") != std::string::npos || s.front() == '/')
++          throw std::runtime_error("dspark-trainer: unsafe shard path in index: " + s);
++        shard_names.insert(s);
++      }
++    }
++    std::vector<fs::path> out;
++    for (const std::string& name : shard_names) out.push_back(dir / name);
++    return out;
++  };
++
++  if (auto indexed = try_index(base_path); !indexed.empty()) return indexed;
++  if (fs::is_directory(base_path / "dspark")) {
++    if (auto indexed = try_index(base_path / "dspark"); !indexed.empty()) return indexed;
++  }
++
++  std::vector<fs::path> paths;
++  const auto collect = [&](const fs::path& dir) {
++    for (const auto& entry : fs::directory_iterator(dir)) {
++      if (entry.is_regular_file() && entry.path().extension() == ".safetensors")
++        paths.push_back(entry.path());
++    }
++  };
++  collect(base_path);
++  if (paths.empty() && fs::is_directory(base_path / "dspark")) collect(base_path / "dspark");
++  std::sort(paths.begin(), paths.end());
++  if (paths.empty())
++    throw std::runtime_error("dspark-trainer: no .safetensors files found under " +
++                             base_path.string());
++  return paths;
++}
++
++inline std::optional<double> find_number_in(const minijson::Value* obj, std::string_view key) {
++  if (!obj || !obj->is_object()) return std::nullopt;
++  if (const auto* v = obj->find(key); v && v->is_number()) return v->as_double();
++  return std::nullopt;
++}
++
++inline std::string extract_trace_text(const minijson::Value* obj) {
++  if (!obj || !obj->is_object()) return {};
++  std::string out;
++  if (const auto* p = obj->find("prompt_preview"); p && p->is_string())
++    out += p->as_string();
++  else if (const auto* p2 = obj->find("prompt"); p2 && p2->is_string())
++    out += p2->as_string();
++
++  if (const auto* r = obj->find("response_text"); r && r->is_string())
++    out += r->as_string();
++  else if (const auto* c = obj->find("completion"); c && c->is_string())
++    out += c->as_string();
++  else if (const auto* r2 = obj->find("response"); r2 && r2->is_string())
++    out += r2->as_string();
++  else if (out.empty()) {
++    if (const auto* t = obj->find("text"); t && t->is_string()) out += t->as_string();
++  }
++  return out;
++}
++
 +}  // namespace detail
 +
 +struct DsparkTrainerConfig {
@@ -1155,7 +1405,7 @@ index 0000000..09d615c
 +  float l2 = 0.01f;
 +  uint32_t max_rows = 4096;
 +  int neg_samples = 64;
-+  int threads = 0;  // 0 = auto
++  int threads = 0;  // 0 = auto (capped at 4)
 +  uint64_t seed = 42;
 +  std::optional<float> conf_target_rate;
 +  bool install_signal_handlers = true;
@@ -1189,6 +1439,8 @@ index 0000000..09d615c
 +  out.append(",\"loss_after\":");
 +  serve::append_json_float(&out, r.loss_after);
 +  out.append(",\"steps_completed\":");
++  serve::append_json_int(&out, r.steps_completed);
++  out.append(",\"final_step\":");
 +  serve::append_json_int(&out, r.steps_completed);
 +  out.append(",\"transitions\":");
 +  serve::append_json_int(&out, static_cast<int64_t>(r.transitions));
@@ -1251,50 +1503,35 @@ index 0000000..09d615c
 +       !std::isfinite(*cfg.conf_target_rate)))
 +    throw std::invalid_argument("dspark-trainer: --conf-target-rate must be in (0, 1)");
 +
-+  // Optional SIGTERM/SIGINT handler for graceful checkpointing.
++  // POSIX sigaction handler (no SA_RESTART) for fast SIGTERM/SIGINT checkpointing.
 +  struct SignalGuard {
 +    bool installed = false;
-+    void (*prev_term)(int) = nullptr;
-+    void (*prev_int)(int) = nullptr;
++    struct sigaction prev_term {};
++    struct sigaction prev_int {};
 +    explicit SignalGuard(bool enable) : installed(enable) {
 +      if (installed) {
 +        detail::g_dspark_trainer_stop = 0;
-+        prev_term = std::signal(SIGTERM, detail::dspark_trainer_signal_handler);
-+        prev_int = std::signal(SIGINT, detail::dspark_trainer_signal_handler);
++        struct sigaction sa {};
++        sa.sa_handler = detail::dspark_trainer_signal_handler;
++        sigemptyset(&sa.sa_mask);
++        sa.sa_flags = 0;
++        sigaction(SIGTERM, &sa, &prev_term);
++        sigaction(SIGINT, &sa, &prev_int);
 +      }
 +    }
 +    ~SignalGuard() {
 +      if (installed) {
-+        std::signal(SIGTERM, prev_term);
-+        std::signal(SIGINT, prev_int);
++        sigaction(SIGTERM, &prev_term, nullptr);
++        sigaction(SIGINT, &prev_int, nullptr);
 +      }
 +    }
 +  } sig_guard(cfg.install_signal_handlers);
 +
-+  // 1. Open base safetensors shard(s).
 +  namespace fs = std::filesystem;
-+  std::vector<fs::path> st_paths;
-+  const fs::path base_path(cfg.base_safetensors);
-+  if (fs::is_regular_file(base_path)) {
-+    st_paths.push_back(base_path);
-+  } else if (fs::is_directory(base_path)) {
-+    const auto collect = [&](const fs::path& dir) {
-+      for (const auto& entry : fs::directory_iterator(dir)) {
-+        if (entry.is_regular_file() && entry.path().extension() == ".safetensors")
-+          st_paths.push_back(entry.path());
-+      }
-+    };
-+    collect(base_path);
-+    if (st_paths.empty() && fs::is_directory(base_path / "dspark")) collect(base_path / "dspark");
-+    std::sort(st_paths.begin(), st_paths.end());
-+  } else {
-+    throw std::runtime_error("dspark-trainer: base safetensors path not found: " +
-+                             cfg.base_safetensors);
-+  }
-+  if (st_paths.empty())
-+    throw std::runtime_error("dspark-trainer: no .safetensors files found under " +
-+                             cfg.base_safetensors);
 +
++  // 1. Open only the required base safetensors shard(s) and validate geometry.
++  const fs::path base_path(cfg.base_safetensors);
++  const std::vector<fs::path> st_paths = detail::resolve_dspark_safetensor_shards(base_path);
 +  std::vector<std::unique_ptr<SafetensorsFile>> shards;
 +  shards.reserve(st_paths.size());
 +  for (const auto& p : st_paths) shards.push_back(SafetensorsFile::open(p.string()));
@@ -1328,10 +1565,12 @@ index 0000000..09d615c
 +    const size_t n = conf_w_t->numel();
 +    if (n <= R) throw std::runtime_error("dspark-trainer: confidence_head.proj.weight too small");
 +    H = static_cast<uint32_t>(n - R);
++    if (norm_t != nullptr && norm_t->numel() != H)
++      throw std::runtime_error(
++          "dspark-trainer: hidden_size mismatch between confidence_head.proj.weight and norm.weight");
 +  } else if (norm_t != nullptr) {
 +    H = static_cast<uint32_t>(norm_t->numel());
 +  } else {
-+    // Fallback: look for sibling config.json.
 +    const fs::path cfg_json =
 +        (fs::is_directory(base_path) ? base_path : base_path.parent_path()) / "config.json";
 +    if (fs::is_regular_file(cfg_json)) {
@@ -1351,108 +1590,164 @@ index 0000000..09d615c
 +        "dspark-trainer: --conf-target-rate requires confidence_head.proj.weight and "
 +        "confidence_head.proj.bias in safetensors");
 +
-+  // 2. Load tokenizer for exact vocab_hash and text tokenization.
-+  fs::path tok_file(cfg.tokenizer_path);
-+  if (fs::is_directory(tok_file)) tok_file /= "tokenizer.json";
-+  const text::Tokenizer tok = text::Tokenizer::load(tok_file.string());
-+  const uint64_t vocab_hash = tok.revision_hash();
-+
-+  // 3. Parse JSONL traces and extract rejection-weighted bigram transitions.
-+  std::ifstream trace_in(cfg.traces_path);
-+  if (!trace_in)
-+    throw std::runtime_error("dspark-trainer: cannot open traces file " + cfg.traces_path);
-+
++  // 2. Load tokenizer + parse JSONL traces in a tightly scoped block so the
++  //    Tokenizer (and its vocab tables) is freed BEFORE allocating optimizer state.
++  uint64_t vocab_hash = 0;
 +  std::unordered_map<uint64_t, double> bigram_weights;
 +  uint64_t total_transitions = 0;
-+  std::string line;
-+  size_t line_no = 0;
-+  const auto add_bigram = [&](int64_t u, int64_t v, double w) {
-+    if (u < 0 || v < 0 || u >= static_cast<int64_t>(V) || v >= static_cast<int64_t>(V)) return;
-+    if (!(w > 0.0) || !std::isfinite(w)) return;
-+    const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(u)) << 32) |
-+                         static_cast<uint64_t>(static_cast<uint32_t>(v));
-+    bigram_weights[key] += w;
-+    ++total_transitions;
-+  };
++  bool interrupted_loading = false;
++  {
++    fs::path tok_file(cfg.tokenizer_path);
++    if (fs::is_directory(tok_file)) tok_file /= "tokenizer.json";
++    const text::Tokenizer tok = text::Tokenizer::load(tok_file.string());
++    vocab_hash = tok.revision_hash();
 +
-+  while (std::getline(trace_in, line)) {
-+    ++line_no;
-+    const size_t first = line.find_first_not_of(" \t\r\n");
-+    if (first == std::string::npos) continue;
-+    minijson::ParseResult pr;
-+    try {
-+      pr = minijson::parse_document(line);
-+    } catch (const std::exception& e) {
-+      throw std::runtime_error("dspark-trainer: invalid JSON in traces line " +
-+                               std::to_string(line_no) + ": " + e.what());
-+    }
-+    const minijson::Value& obj = pr.root;
-+    if (!obj.is_object())
-+      throw std::runtime_error("dspark-trainer: traces line " + std::to_string(line_no) +
-+                               " must be a JSON object");
++    std::ifstream trace_in(cfg.traces_path);
++    if (!trace_in)
++      throw std::runtime_error("dspark-trainer: cannot open traces file " + cfg.traces_path);
 +
-+    double line_weight = 1.0;
-+    if (const auto* wv = obj.find("weight"); wv && wv->is_number() && wv->as_double() > 0.0)
-+      line_weight = wv->as_double();
-+    if (const auto* rj = obj.find("rejected_positions"); rj && rj->is_number() && rj->as_double() > 0.0) {
-+      double steps = 1.0;
-+      if (const auto* vs = obj.find("verify_steps"); vs && vs->is_number() && vs->as_double() > 0.0)
-+        steps = vs->as_double();
-+      line_weight *= 1.0 + std::min(3.0, rj->as_double() / steps);
-+    }
++    const auto add_bigram = [&](int64_t u, int64_t v, double w) {
++      if (u < 0 || v < 0 || u >= static_cast<int64_t>(V) || v >= static_cast<int64_t>(V)) return;
++      if (!(w > 0.0) || !std::isfinite(w)) return;
++      const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(u)) << 32) |
++                           static_cast<uint64_t>(static_cast<uint32_t>(v));
++      bigram_weights[key] += w;
++      ++total_transitions;
++    };
 +
-+    if (const auto* tr = obj.find("transitions"); tr && tr->is_array()) {
-+      for (const auto& item : tr->items()) {
-+        if (!item.is_array() || item.items().size() < 2) continue;
-+        if (!item.items()[0].is_number() || !item.items()[1].is_number()) continue;
-+        double w = line_weight;
-+        if (item.items().size() >= 3 && item.items()[2].is_number() && item.items()[2].as_double() > 0.0)
-+          w *= item.items()[2].as_double();
-+        add_bigram(item.items()[0].as_int(), item.items()[1].as_int(), w);
++    std::string line;
++    size_t line_no = 0;
++    while (std::getline(trace_in, line)) {
++      if (cfg.install_signal_handlers && detail::g_dspark_trainer_stop != 0) {
++        interrupted_loading = true;
++        break;
 +      }
-+    }
-+
-+    std::vector<int64_t> seq;
-+    const minijson::Value* tok_arr = obj.find("tokens");
-+    if (!tok_arr) tok_arr = obj.find("token_ids");
-+    if (tok_arr && tok_arr->is_array()) {
-+      seq.reserve(tok_arr->items().size());
-+      for (const auto& t : tok_arr->items()) {
-+        if (t.is_number()) seq.push_back(t.as_int());
++      ++line_no;
++      const size_t first = line.find_first_not_of(" \t\r\n");
++      if (first == std::string::npos) continue;
++      minijson::ParseResult pr;
++      try {
++        pr = minijson::parse_document(line);
++      } catch (const std::exception& e) {
++        throw std::runtime_error("dspark-trainer: invalid JSON in traces line " +
++                                 std::to_string(line_no) + ": " + e.what());
 +      }
-+    } else {
-+      std::string text_buf;
-+      if (const auto* p = obj.find("prompt"); p && p->is_string()) text_buf += p->as_string();
-+      if (const auto* c = obj.find("completion"); c && c->is_string())
-+        text_buf += c->as_string();
-+      else if (const auto* r = obj.find("response"); r && r->is_string())
-+        text_buf += r->as_string();
-+      else if (const auto* t = obj.find("text"); t && t->is_string())
-+        text_buf += t->as_string();
-+      if (!text_buf.empty()) seq = tok.encode_content(text_buf);
-+    }
++      const minijson::Value& obj = pr.root;
++      if (!obj.is_object())
++        throw std::runtime_error("dspark-trainer: traces line " + std::to_string(line_no) +
++                                 " must be a JSON object");
 +
-+    if (seq.size() >= 2) {
-+      std::unordered_set<size_t> rej_pos;
-+      const auto collect_rej = [&](const minijson::Value* arr) {
-+        if (!arr || !arr->is_array()) return;
-+        for (const auto& idx : arr->items()) {
-+          if (idx.is_number() && idx.as_int() >= 1)
-+            rej_pos.insert(static_cast<size_t>(idx.as_int()));
++      const minijson::Value* trace_obj = obj.find("trace");
++      if (trace_obj && !trace_obj->is_object()) trace_obj = nullptr;
++      const minijson::Value* spec_obj = obj.find("mirage_spec");
++      if (spec_obj && !spec_obj->is_object()) spec_obj = nullptr;
++
++      double line_weight = 1.0;
++      if (auto wv = detail::find_number_in(&obj, "weight"); wv && std::isfinite(*wv) && *wv > 0.0)
++        line_weight = std::clamp(*wv, 0.01, 100.0);
++
++      // Aligned rejection boost: 1.0 + 2.0 * min(1.0, rejected_positions / max(1.0, generated_tokens))
++      // (checking top-level, mirage_spec, and nested trace objects; falling back to verify_steps).
++      auto rej_opt = detail::find_number_in(&obj, "rejected_positions");
++      if (!rej_opt) rej_opt = detail::find_number_in(spec_obj, "rejected_positions");
++      if (!rej_opt) rej_opt = detail::find_number_in(trace_obj, "rejected_positions");
++      if (rej_opt && *rej_opt > 0.0 && std::isfinite(*rej_opt)) {
++        auto denom = detail::find_number_in(&obj, "generated_tokens");
++        if (!denom) denom = detail::find_number_in(spec_obj, "generated_tokens");
++        if (!denom) denom = detail::find_number_in(trace_obj, "generated_tokens");
++        if (!denom) denom = detail::find_number_in(&obj, "completion_tokens");
++        if (!denom) denom = detail::find_number_in(trace_obj, "completion_tokens");
++        if (!denom) denom = detail::find_number_in(&obj, "verify_steps");
++        if (!denom) denom = detail::find_number_in(spec_obj, "verify_steps");
++        if (!denom) denom = detail::find_number_in(trace_obj, "verify_steps");
++        const double d = (denom && *denom > 0.0 && std::isfinite(*denom)) ? *denom : 1.0;
++        line_weight *= 1.0 + 2.0 * std::min(1.0, *rej_opt / std::max(1.0, d));
++      }
++      line_weight = std::clamp(line_weight, 0.01, 100.0);
++
++      const auto ingest_transitions = [&](const minijson::Value* parent) {
++        if (!parent || !parent->is_object()) return;
++        const auto* tr = parent->find("transitions");
++        if (!tr || !tr->is_array()) return;
++        for (const auto& item : tr->items()) {
++          if (!item.is_array() || item.items().size() < 2) continue;
++          if (!item.items()[0].is_number() || !item.items()[1].is_number()) continue;
++          double w = line_weight;
++          if (item.items().size() >= 3 && item.items()[2].is_number() &&
++              std::isfinite(item.items()[2].as_double()) && item.items()[2].as_double() > 0.0) {
++            w *= std::clamp(item.items()[2].as_double(), 0.01, 100.0);
++          }
++          add_bigram(item.items()[0].as_int(), item.items()[1].as_int(), w);
 +        }
 +      };
-+      collect_rej(obj.find("rejection_indices"));
-+      if (const auto* rp = obj.find("rejected_positions"); rp && rp->is_array()) collect_rej(rp);
-+      for (size_t i = 0; i + 1 < seq.size(); ++i) {
-+        const double boost = rej_pos.count(i + 1) ? 4.0 : 1.0;
-+        add_bigram(seq[i], seq[i + 1], line_weight * boost);
++      ingest_transitions(&obj);
++      ingest_transitions(trace_obj);
++
++      std::vector<int64_t> seq;
++      const auto find_tok_arr = [](const minijson::Value* parent) -> const minijson::Value* {
++        if (!parent || !parent->is_object()) return nullptr;
++        if (const auto* a = parent->find("tokens"); a && a->is_array()) return a;
++        if (const auto* a = parent->find("token_ids"); a && a->is_array()) return a;
++        return nullptr;
++      };
++      const minijson::Value* tok_arr = find_tok_arr(&obj);
++      if (!tok_arr) tok_arr = find_tok_arr(trace_obj);
++      if (tok_arr) {
++        seq.reserve(tok_arr->items().size());
++        for (const auto& t : tok_arr->items()) {
++          if (t.is_number()) seq.push_back(t.as_int());
++        }
++      } else {
++        std::string text_buf = detail::extract_trace_text(&obj);
++        if (text_buf.empty()) text_buf = detail::extract_trace_text(trace_obj);
++        if (!text_buf.empty()) seq = tok.encode_content(text_buf);
++      }
++
++      if (seq.size() >= 2) {
++        std::unordered_set<size_t> rej_pos;
++        const auto collect_rej = [&](const minijson::Value* arr) {
++          if (!arr || !arr->is_array()) return;
++          for (const auto& idx : arr->items()) {
++            if (idx.is_number() && idx.as_int() >= 1)
++              rej_pos.insert(static_cast<size_t>(idx.as_int()));
++          }
++        };
++        collect_rej(obj.find("rejection_indices"));
++        if (const auto* rp = obj.find("rejected_positions"); rp && rp->is_array()) collect_rej(rp);
++        if (trace_obj) {
++          collect_rej(trace_obj->find("rejection_indices"));
++          if (const auto* rp = trace_obj->find("rejected_positions"); rp && rp->is_array())
++            collect_rej(rp);
++        }
++        for (size_t i = 0; i + 1 < seq.size(); ++i) {
++          const double boost = rej_pos.count(i + 1) ? 4.0 : 1.0;
++          add_bigram(seq[i], seq[i + 1], line_weight * boost);
++        }
 +      }
 +    }
++  }  // Tokenizer destroyed here, freeing vocab memory before optimizer allocation.
++
++  if (interrupted_loading) {
++    for (auto& s : shards) s->close_mapping(/*drop_page_cache=*/true);
++    shards.clear();
++    DsparkTrainerReport rep;
++    rep.vocab_hash = vocab_hash;
++    rep.vocab_size = V;
++    rep.markov_rank = R;
++    rep.hidden_size = H;
++    rep.interrupted = true;
++    rep.elapsed_ms = std::chrono::duration<double, std::milli>(
++                         std::chrono::steady_clock::now() - t0)
++                         .count();
++    if (!cfg.report_path.empty())
++      detail::atomic_write_file(cfg.report_path, dspark_trainer_report_json(rep) + "\n");
++    return rep;
 +  }
++
 +  if (bigram_weights.empty())
 +    throw std::runtime_error("dspark-trainer: no valid token bigram transitions found in traces");
 +
-+  // 4. Select top <= max_rows predecessor (w1) and successor (w2) tokens.
++  // 3. Select top <= max_rows predecessor (w1) and successor (w2) tokens.
 +  std::unordered_map<uint32_t, double> pred_score;
 +  std::unordered_map<uint32_t, double> succ_score;
 +  for (const auto& [key, w] : bigram_weights) {
@@ -1478,7 +1773,6 @@ index 0000000..09d615c
 +
 +  std::vector<uint32_t> w1_ids = select_top_sorted(pred_score);
 +  std::vector<uint32_t> w2_ids = select_top_sorted(succ_score);
-+  // Ensure at least 2 successor rows so softmax has at least one negative contrast.
 +  if (w2_ids.size() < 2 && V >= 2) {
 +    for (uint32_t cand = 0; cand < V && w2_ids.size() < std::min<uint32_t>(V, 16u); ++cand) {
 +      if (!std::binary_search(w2_ids.begin(), w2_ids.end(), cand)) {
@@ -1521,14 +1815,27 @@ index 0000000..09d615c
 +  if (examples.empty() || !(weight_sum > 0.0))
 +    throw std::runtime_error("dspark-trainer: no active bigrams remained after row capping");
 +  for (auto& ex : examples) ex.weight = static_cast<float>(static_cast<double>(ex.weight) / weight_sum);
++  bigram_weights.clear();
 +
-+  // 5. Materialize active W1 / W2 base rows in FP32.
++  // 4. Copy ONLY active base rows (and optional confidence head) from mmap,
++  //    then IMMEDIATELY unmap shards and drop page cache before allocating
++  //    optimizer/gradient buffers to minimize peak RAM.
 +  const size_t N1 = w1_ids.size();
 +  const size_t N2 = w2_ids.size();
 +  std::vector<float> w1_base(N1 * R);
 +  std::vector<float> w2_base(N2 * R);
 +  for (size_t i = 0; i < N1; ++i) detail::read_tensor_row_f32(*w1_t, w1_ids[i], R, w1_base.data() + i * R);
 +  for (size_t i = 0; i < N2; ++i) detail::read_tensor_row_f32(*w2_t, w2_ids[i], R, w2_base.data() + i * R);
++
++  std::vector<uint16_t> base_conf_weight_bf16;
++  float conf_bias_before = 0.0f;
++  if (cfg.conf_target_rate.has_value()) {
++    detail::read_tensor_all_bf16(*conf_w_t, &base_conf_weight_bf16);
++    conf_bias_before = detail::read_tensor_scalar_f32(*conf_b_t);
++  }
++  w1_t = w2_t = conf_w_t = conf_b_t = norm_t = nullptr;
++  for (auto& s : shards) s->close_mapping(/*drop_page_cache=*/true);
++  shards.clear();
 +
 +  std::vector<float> w1 = w1_base;
 +  std::vector<float> w2 = w2_base;
@@ -1583,7 +1890,8 @@ index 0000000..09d615c
 +  int start_step = 0;
 +  double loss_before = eval_loss(w1_base, w2_base);
 +
-+  // Optional --resume load if checkpoint already exists.
++  // Flexible --resume load: restores all overlapping token rows even when the
++  // active trace vocabulary evolves between runs.
 +  if (!cfg.resume_path.empty() && fs::is_regular_file(cfg.resume_path)) {
 +    std::ifstream in(cfg.resume_path);
 +    if (!in) throw std::runtime_error("dspark-trainer: cannot open resume file " + cfg.resume_path);
@@ -1594,42 +1902,52 @@ index 0000000..09d615c
 +    const auto* vh_v = root.find("vocab_hash");
 +    if (!vh_v || !vh_v->is_string() || vh_v->as_string() != detail::hex_u64(vocab_hash))
 +      throw std::runtime_error("dspark-trainer: resume checkpoint vocab_hash mismatch");
-+    const auto check_ids = [&](const char* key, const std::vector<uint32_t>& expected) {
-+      const auto* arr = root.find(key);
-+      if (!arr || !arr->is_array() || arr->items().size() != expected.size())
-+        throw std::runtime_error(std::string("dspark-trainer: resume checkpoint ") + key + " mismatch");
-+      for (size_t i = 0; i < expected.size(); ++i) {
-+        if (!arr->items()[i].is_number() ||
-+            static_cast<uint32_t>(arr->items()[i].as_int()) != expected[i])
-+          throw std::runtime_error(std::string("dspark-trainer: resume checkpoint ") + key + " mismatch");
-+      }
-+    };
-+    check_ids("w1_ids", w1_ids);
-+    check_ids("w2_ids", w2_ids);
++    if (const auto* r_v = root.find("markov_rank"); r_v && (!r_v->is_number() || r_v->as_int() != R))
++      throw std::runtime_error("dspark-trainer: resume checkpoint markov_rank mismatch");
 +    const auto* st_v = root.find("step");
 +    if (!st_v || !st_v->is_number() || st_v->as_int() < 0)
 +      throw std::runtime_error("dspark-trainer: resume checkpoint invalid step");
 +    start_step = static_cast<int>(st_v->as_int());
 +    if (const auto* lb_v = root.find("loss_before"); lb_v && lb_v->is_number())
 +      loss_before = lb_v->as_double();
-+    const auto load_vec = [&](const char* key, size_t n) {
-+      const auto* v = root.find(key);
-+      if (!v || !v->is_string())
-+        throw std::runtime_error(std::string("dspark-trainer: resume checkpoint missing ") + key);
-+      return detail::decode_f32_vec_b64(v->as_string(), n);
++
++    const auto restore_table = [&](const char* ids_key, const char* w_key, const char* m_key,
++                                   const char* v_key, const std::unordered_map<uint32_t, uint32_t>& cur_map,
++                                   std::vector<float>& dst_w, std::vector<float>& dst_m,
++                                   std::vector<float>& dst_v) {
++      const auto* arr = root.find(ids_key);
++      if (!arr || !arr->is_array())
++        throw std::runtime_error(std::string("dspark-trainer: resume checkpoint missing ") + ids_key);
++      const size_t ckpt_n = arr->items().size();
++      const auto load_vec = [&](const char* key) {
++        const auto* vv = root.find(key);
++        if (!vv || !vv->is_string())
++          throw std::runtime_error(std::string("dspark-trainer: resume checkpoint missing ") + key);
++        return detail::decode_f32_vec_b64(vv->as_string(), ckpt_n * R);
++      };
++      const auto src_w = load_vec(w_key);
++      const auto src_m = load_vec(m_key);
++      const auto src_v = load_vec(v_key);
++      for (size_t i = 0; i < ckpt_n; ++i) {
++        if (!arr->items()[i].is_number()) continue;
++        const uint32_t tok_id = static_cast<uint32_t>(arr->items()[i].as_int());
++        const auto it = cur_map.find(tok_id);
++        if (it == cur_map.end()) continue;
++        const size_t dst_row = it->second;
++        std::memcpy(dst_w.data() + dst_row * R, src_w.data() + i * R, R * sizeof(float));
++        std::memcpy(dst_m.data() + dst_row * R, src_m.data() + i * R, R * sizeof(float));
++        std::memcpy(dst_v.data() + dst_row * R, src_v.data() + i * R, R * sizeof(float));
++      }
 +    };
-+    w1 = load_vec("w1_b64", N1 * R);
-+    w2 = load_vec("w2_b64", N2 * R);
-+    m1 = load_vec("m1_b64", N1 * R);
-+    v1 = load_vec("v1_b64", N1 * R);
-+    m2 = load_vec("m2_b64", N2 * R);
-+    v2 = load_vec("v2_b64", N2 * R);
++    restore_table("w1_ids", "w1_b64", "m1_b64", "v1_b64", w1_to_local, w1, m1, v1);
++    restore_table("w2_ids", "w2_b64", "m2_b64", "v2_b64", w2_to_local, w2, m2, v2);
 +  }
 +
-+  // Helper to atomically write a resume checkpoint.
 +  const auto save_checkpoint = [&](const std::filesystem::path& ckpt_path, int completed_steps) {
 +    std::string out = "{\"vocab_hash\":";
 +    serve::append_json_string(&out, detail::hex_u64(vocab_hash));
++    out.append(",\"markov_rank\":");
++    serve::append_json_int(&out, static_cast<int64_t>(R));
 +    out.append(",\"step\":");
 +    serve::append_json_int(&out, completed_steps);
 +    out.append(",\"loss_before\":");
@@ -1660,10 +1978,12 @@ index 0000000..09d615c
 +    detail::atomic_write_file(ckpt_path, out);
 +  };
 +
-+  // 6. Multi-threaded Adam optimization with sampled-softmax CE + L2 anchor.
++  // 5. Multi-threaded Adam optimization with sampled-softmax CE + L2 anchor.
++  // Default thread cap is min(4, hw_threads) to bound per-thread gradient RAM.
 +  const int hw = static_cast<int>(std::thread::hardware_concurrency());
++  const int default_threads = std::clamp(hw > 0 ? hw : 4, 1, 4);
 +  const int nthreads = std::max(
-+      1, std::min<int>(cfg.threads > 0 ? cfg.threads : std::clamp(hw > 0 ? hw : 4, 1, 8),
++      1, std::min<int>(cfg.threads > 0 ? cfg.threads : default_threads,
 +                       static_cast<int>(examples.size())));
 +
 +  std::vector<std::vector<float>> g1_parts(static_cast<size_t>(nthreads), std::vector<float>(N1 * R, 0.0f));
@@ -1775,7 +2095,6 @@ index 0000000..09d615c
 +    auto& g1 = g1_parts[0];
 +    auto& g2 = g2_parts[0];
 +
-+    // Add L2 anchor gradient toward W_base and compute global gradient norm.
 +    double norm_sq = 0.0;
 +    for (size_t i = 0; i < g1.size(); ++i) {
 +      g1[i] += cfg.l2 * (w1[i] - w1_base[i]);
@@ -1785,6 +2104,9 @@ index 0000000..09d615c
 +      g2[i] += cfg.l2 * (w2[i] - w2_base[i]);
 +      norm_sq += static_cast<double>(g2[i]) * static_cast<double>(g2[i]);
 +    }
++    if (!std::isfinite(norm_sq))
++      throw std::runtime_error("dspark-trainer: non-finite gradient norm encountered at step " +
++                               std::to_string(step));
 +    const double grad_norm = std::sqrt(norm_sq);
 +    const float clip = (grad_norm > kGradClipNorm)
 +                           ? static_cast<float>(kGradClipNorm / grad_norm)
@@ -1804,7 +2126,10 @@ index 0000000..09d615c
 +        v[i] = kBeta2 * v[i] + (1.0f - kBeta2) * gi * gi;
 +        const float m_hat = m[i] / bc1;
 +        const float v_hat = v[i] / bc2;
-+        w[i] -= lr_t * m_hat / (std::sqrt(v_hat) + kEps);
++        const float updated = w[i] - lr_t * m_hat / (std::sqrt(v_hat) + kEps);
++        if (!std::isfinite(updated))
++          throw std::runtime_error("dspark-trainer: non-finite weight update encountered");
++        w[i] = updated;
 +      }
 +    };
 +    adam_update(w1, m1, v1, g1);
@@ -1812,14 +2137,36 @@ index 0000000..09d615c
 +    steps_completed = t_step;
 +  }
 +
-+  // Save checkpoint if --resume was provided (or on SIGTERM interruption).
-+  if (!cfg.resume_path.empty()) {
-+    save_checkpoint(cfg.resume_path, steps_completed);
-+  } else if (interrupted) {
-+    save_checkpoint(cfg.output_path + ".ckpt.json", steps_completed);
++  // On SIGTERM/SIGINT: fast clean exit — save checkpoint and report immediately
++  // WITHOUT running slow post-loop eval_loss or emitting an incomplete .m3da.
++  if (interrupted) {
++    save_checkpoint(cfg.resume_path.empty() ? fs::path(cfg.output_path + ".ckpt.json")
++                                            : fs::path(cfg.resume_path),
++                    steps_completed);
++    DsparkTrainerReport rep;
++    rep.loss_before = loss_before;
++    rep.loss_after = loss_before;
++    rep.steps_completed = steps_completed;
++    rep.transitions = total_transitions;
++    rep.unique_bigrams = static_cast<uint64_t>(examples.size());
++    rep.w1_rows = static_cast<uint32_t>(w1_ids.size());
++    rep.w2_rows = static_cast<uint32_t>(w2_ids.size());
++    rep.vocab_hash = vocab_hash;
++    rep.vocab_size = V;
++    rep.markov_rank = R;
++    rep.hidden_size = H;
++    rep.interrupted = true;
++    rep.elapsed_ms = std::chrono::duration<double, std::milli>(
++                         std::chrono::steady_clock::now() - t0)
++                         .count();
++    if (!cfg.report_path.empty())
++      detail::atomic_write_file(cfg.report_path, dspark_trainer_report_json(rep) + "\n");
++    return rep;
 +  }
 +
-+  // 7. Build M3DA v1 overlay (quantizing adapted rows to BF16).
++  if (!cfg.resume_path.empty()) save_checkpoint(cfg.resume_path, steps_completed);
++
++  // 6. Build M3DA v1 overlay (quantizing adapted rows to BF16).
 +  DsparkAdapterOverlay ov;
 +  ov.vocab_hash = vocab_hash;
 +  ov.vocab_size = V;
@@ -1841,11 +2188,9 @@ index 0000000..09d615c
 +
 +  // Optional confidence-head bias calibration (L2-anchored BCE toward target acceptance rate).
 +  bool conf_calibrated = false;
-+  float conf_bias_before = 0.0f;
 +  float conf_bias_after = 0.0f;
 +  if (cfg.conf_target_rate.has_value()) {
-+    detail::read_tensor_all_bf16(*conf_w_t, &ov.conf_weight);
-+    conf_bias_before = detail::read_tensor_scalar_f32(*conf_b_t);
++    ov.conf_weight = std::move(base_conf_weight_bf16);
 +    const double target_p = std::clamp(static_cast<double>(*cfg.conf_target_rate), 1e-4, 1.0 - 1e-4);
 +    double b = static_cast<double>(conf_bias_before);
 +    const double lam = static_cast<double>(cfg.l2);
@@ -1861,7 +2206,7 @@ index 0000000..09d615c
 +    conf_calibrated = true;
 +  }
 +
-+  // 8. Serialize, self-verify via parse_m3da, hash, and write atomically.
++  // 7. Serialize, self-verify via parse_m3da (including finite BF16 check), hash, atomic write.
 +  const std::string m3da_bytes = serialize_m3da(ov);
 +  (void)parse_m3da(m3da_bytes);
 +  const std::string sha = adapters::sha256(m3da_bytes);
@@ -1885,7 +2230,7 @@ index 0000000..09d615c
 +  rep.hidden_size = H;
 +  rep.bytes = m3da_bytes.size();
 +  rep.sha256 = sha;
-+  rep.interrupted = interrupted;
++  rep.interrupted = false;
 +  rep.elapsed_ms = std::chrono::duration<double, std::milli>(
 +                       std::chrono::steady_clock::now() - t0)
 +                       .count();
@@ -1909,7 +2254,7 @@ index 0000000..09d615c
 +      "  [--l2 FLOAT (default 0.01)]\n"
 +      "  [--max-rows N (default 4096, max 8192)]\n"
 +      "  [--neg-samples N (default 64)]\n"
-+      "  [--threads N (default auto)]\n"
++      "  [--threads N (default min(4, hw_threads))]\n"
 +      "  [--seed N (default 42)]\n"
 +      "  [--conf-target-rate FLOAT (0..1)]\n"
 +      "  [--resume CKPT.json]\n";
@@ -1926,7 +2271,7 @@ index 0000000..09d615c
 +      else if (a == "--help" || a == "-h") {
 +        std::fputs(kUsage, stdout);
 +        return 0;
-+      } else if (a == "--base-safetensors") cfg.base_safetensors = next();
++      } else if (a == "--base-safetensors" || a == "--base-dspark-dir") cfg.base_safetensors = next();
 +      else if (a == "--tokenizer") cfg.tokenizer_path = next();
 +      else if (a == "--traces") cfg.traces_path = next();
 +      else if (a == "--output") cfg.output_path = next();
@@ -2061,7 +2406,7 @@ index bb6bb09..d26a852 100644
          " other node(s); the decode graph must be kernels-only (" +
          std::to_string(host_nodes) + " host node(s) declared) — a "
 diff --git a/src/engine/graph_engine.hpp b/src/engine/graph_engine.hpp
-index accab59..1c5db05 100644
+index accab59..d56527b 100644
 --- a/src/engine/graph_engine.hpp
 +++ b/src/engine/graph_engine.hpp
 @@ -31,7 +31,9 @@
@@ -2192,7 +2537,7 @@ index accab59..1c5db05 100644
 +    if (ov.vocab_size != geom.vocab_size || ov.markov_rank != geom.markov_rank ||
 +        ov.hidden_size != geom.hidden_size)
 +      throw std::invalid_argument("graph engine: M3DA geometry does not match active DSpark drafter");
-+    if (ov.vocab_hash != 0 && geom.vocab_hash != 0 && ov.vocab_hash != geom.vocab_hash)
++    if (geom.vocab_hash != 0 && (ov.vocab_hash == 0 || ov.vocab_hash != geom.vocab_hash))
 +      throw std::invalid_argument("graph engine: M3DA vocab_hash does not match active tokenizer");
 +    const std::string evicted = adapter_bank_.load(tenant_id, adapter_id, sha256, std::move(ov));
 +    // If replacing or evicting the currently active GPU adapter, immediately restore
@@ -2509,7 +2854,15 @@ index accab59..1c5db05 100644
      }
      if (std::unique_ptr<text::GrammarState>& grammar =
              grammar_[static_cast<size_t>(req)]) {
-@@ -4093,6 +4343,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -4062,6 +4312,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+     // picks, the chain included.
+     std::vector<int32_t>& drafts = drafts_[static_cast<size_t>(req)];
+     if (block_) {
++      ensure_dspark_adapter_for_slots(std::vector<int>{req});
+       block_draft_eagerly(req, next);
+     } else {
+       drafts[0] = prefill_pick_(model_->session_draft(
+@@ -4093,6 +4344,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
  
    std::vector<int32_t> step_scalar(int req) {
      ensure_scalar_graph(req);
@@ -2518,7 +2871,7 @@ index accab59..1c5db05 100644
      // The scheduled verify depth: the option (and its rows) this replay
      // verifies at; the full block when scheduling is off.
      int di = -1;
-@@ -4424,16 +4676,102 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -4424,16 +4677,102 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    // Per-position draft acceptance: engine-wide and per slot.
    std::array<uint64_t, 8> mtp_attempts_{}, mtp_accepts_{};
    std::vector<std::array<uint64_t, 8>> slot_mtp_attempts_, slot_mtp_accepts_;
@@ -3938,7 +4291,7 @@ index 1e962ed..874776c 100644
      const uint16_t* x, size_t x_stride, const int32_t* ids,
      const int32_t* order, const MoeExpertView* views, int n_routed,
 diff --git a/src/models/dflash2/drafter.cpp b/src/models/dflash2/drafter.cpp
-index 327db03..b06fd3f 100644
+index 327db03..8e9609f 100644
 --- a/src/models/dflash2/drafter.cpp
 +++ b/src/models/dflash2/drafter.cpp
 @@ -153,7 +153,8 @@ void DFlash2Drafter::init(const DFlash2Host& h, const DFlash2Config& cfg, DFlash
@@ -3959,7 +4312,20 @@ index 327db03..b06fd3f 100644
    cudaFree(df_native_codes_);
    cudaFree(df_native_scales_);
    df_native_codes_ = nullptr;
-@@ -376,9 +378,12 @@ void DFlash2Drafter::plan_entries(const DFlash2Config& cfg, int world, int decod
+@@ -319,6 +321,12 @@ void DFlash2Drafter::free() {
+   df_props_ = nullptr;
+   df_props_h_ = nullptr;
+   df_props_stride_ = 0;
++  dspark_undo_.clear();
++  dspark_conf_w_stage_.clear();
++  dspark_conf_b_stage_ = 0.0f;
++  dspark_norm_stage_.clear();
++  dspark_w1_stage_.clear();
++  dspark_w2_stage_.clear();
+ }
+ 
+ int DFlash2Drafter::tap(int layer) const {
+@@ -376,9 +384,12 @@ void DFlash2Drafter::plan_entries(const DFlash2Config& cfg, int world, int decod
    // acc + tap F32 (Inkling 2: the tapped states themselves), norm/kv
    // scratch, rope table.
    const bool ink = cfg.backbone == DFlash2Config::Backbone::Inkling2;
@@ -3974,13 +4340,14 @@ index 327db03..b06fd3f 100644
    // resid, x, xc, o, h; mlp, gate, up; qkv; q, attn; the conv deltas; the
    // block's positions and tokens; the zero requests; the split-key partials.
    out->push_back({"dflash2 block scratch",
-@@ -1280,4 +1285,144 @@ void DFlash2Drafter::capture_block_draft_batch(const PickVerdict* verdicts, int
+@@ -1280,4 +1291,194 @@ void DFlash2Drafter::capture_block_draft_batch(const PickVerdict* verdicts, int
                            df_cands_h_ + static_cast<size_t>(q) * D * K, D * K, h_.stream);
  }
  
 +DsparkAdapterGeometry DFlash2Drafter::dspark_adapter_geometry() const {
 +  DsparkAdapterGeometry g;
-+  if (!on_ || cfg_.selector_rank <= 0 || cfg_.vocab_size <= 0 || h_.hidden <= 0 || cfg_.own_head())
++  if (!on_ || cfg_.backbone != DFlash2Config::Backbone::DSparkQwen3 ||
++      cfg_.selector_rank <= 0 || cfg_.vocab_size <= 0 || h_.hidden <= 0 || cfg_.own_head())
 +    return g;
 +  if (w_.pred_codebook == nullptr || w_.succ_codebook == nullptr || w_.norm == nullptr ||
 +      w_.confidence_weight == nullptr || w_.confidence_bias == nullptr)
@@ -4043,84 +4410,133 @@ index 327db03..b06fd3f 100644
 +  dspark_undo_.markov_rank = g.markov_rank;
 +  const size_t R = g.markov_rank;
 +
-+  // Keep host staging buffers alive until cudaStreamSynchronize completes.
-+  std::vector<float> conf_w_f32;
-+  float conf_b_f32 = 0.0f;
-+  std::vector<uint16_t> local_w2_ov;
++  // Prepare member host staging buffers (never stack-local DMA pointers).
++  dspark_conf_w_stage_.clear();
++  dspark_conf_b_stage_ = 0.0f;
++  dspark_norm_stage_.clear();
++  dspark_w1_stage_.clear();
++  dspark_w2_stage_.clear();
 +
-+  // Stream-ordered D2H base snapshot followed immediately by H2D overlay write
-+  // onto the exact same CUDA-graph-bound device pointers (0 bytes VRAM, 1 sync).
-+  if (ov.has_confidence()) {
-+    const size_t n = ov.conf_weight.size();
-+    dspark_undo_.has_conf = true;
-+    dspark_undo_.conf_weight_base.resize(n);
-+    conf_w_f32.resize(n);
-+    for (size_t i = 0; i < n; ++i) conf_w_f32[i] = m3da_bf16_to_f32(ov.conf_weight[i]);
-+    conf_b_f32 = m3da_bf16_to_f32(ov.conf_bias);
-+    DGPP_CUDA_OK(cudaMemcpyAsync(dspark_undo_.conf_weight_base.data(), w_.confidence_weight,
-+                                 n * sizeof(float), cudaMemcpyDeviceToHost, h_.stream));
-+    DGPP_CUDA_OK(cudaMemcpyAsync(&dspark_undo_.conf_bias_base, w_.confidence_bias,
-+                                 sizeof(float), cudaMemcpyDeviceToHost, h_.stream));
-+    DGPP_CUDA_OK(cudaMemcpyAsync(const_cast<float*>(w_.confidence_weight), conf_w_f32.data(),
-+                                 n * sizeof(float), cudaMemcpyHostToDevice, h_.stream));
-+    DGPP_CUDA_OK(cudaMemcpyAsync(const_cast<float*>(w_.confidence_bias), &conf_b_f32,
-+                                 sizeof(float), cudaMemcpyHostToDevice, h_.stream));
-+  }
-+  if (ov.has_norm()) {
-+    dspark_undo_.has_norm = true;
-+    dspark_undo_.norm_base.resize(g.hidden_size);
-+    const size_t bytes = static_cast<size_t>(g.hidden_size) * sizeof(uint16_t);
-+    DGPP_CUDA_OK(cudaMemcpyAsync(dspark_undo_.norm_base.data(), w_.norm, bytes,
-+                                 cudaMemcpyDeviceToHost, h_.stream));
-+    DGPP_CUDA_OK(cudaMemcpyAsync(const_cast<uint16_t*>(w_.norm), ov.norm_weight.data(), bytes,
-+                                 cudaMemcpyHostToDevice, h_.stream));
-+  }
-+  if (ov.has_w1()) {
-+    dspark_undo_.w1_ids = ov.w1_ids;
-+    dspark_undo_.w1_base.resize(ov.w1_ids.size() * R);
-+    uint16_t* dst = const_cast<uint16_t*>(w_.pred_codebook);
-+    for (const auto& run : dspark_contiguous_runs(ov.w1_ids)) {
-+      const size_t bytes = run.row_count * R * sizeof(uint16_t);
-+      uint16_t* dev_row = dst + static_cast<size_t>(run.first_row) * R;
-+      DGPP_CUDA_OK(cudaMemcpyAsync(dspark_undo_.w1_base.data() + run.overlay_index * R,
-+                                   dev_row, bytes, cudaMemcpyDeviceToHost, h_.stream));
-+      DGPP_CUDA_OK(cudaMemcpyAsync(dev_row, ov.w1_rows.data() + run.overlay_index * R,
-+                                   bytes, cudaMemcpyHostToDevice, h_.stream));
-+    }
-+  }
++  std::vector<uint32_t> local_w2_ids;
 +  if (ov.has_w2() && h_.vocab_count > 0) {
 +    const int64_t lo = w_.succ_row0;
 +    const int64_t hi = w_.succ_row0 + h_.vocab_count;
-+    std::vector<uint32_t> local_ids;
 +    for (size_t i = 0; i < ov.w2_ids.size(); ++i) {
 +      const int64_t tok = static_cast<int64_t>(ov.w2_ids[i]);
 +      if (tok < lo || tok >= hi) continue;
-+      local_ids.push_back(static_cast<uint32_t>(tok - lo));
++      local_w2_ids.push_back(static_cast<uint32_t>(tok - lo));
 +      const uint16_t* src = ov.w2_rows.data() + i * R;
-+      local_w2_ov.insert(local_w2_ov.end(), src, src + R);
++      dspark_w2_stage_.insert(dspark_w2_stage_.end(), src, src + R);
 +    }
-+    if (!local_ids.empty()) {
-+      dspark_undo_.w2_local_ids = std::move(local_ids);
++  }
++  if (ov.has_confidence()) {
++    const size_t n = ov.conf_weight.size();
++    dspark_conf_w_stage_.resize(n);
++    for (size_t i = 0; i < n; ++i) dspark_conf_w_stage_[i] = m3da_bf16_to_f32(ov.conf_weight[i]);
++    dspark_conf_b_stage_ = m3da_bf16_to_f32(ov.conf_bias);
++  }
++  if (ov.has_norm()) dspark_norm_stage_ = ov.norm_weight;
++  if (ov.has_w1()) dspark_w1_stage_ = ov.w1_rows;
++
++  // Phase 1 (read-only): snapshot ALL base bytes to host undo table and sync
++  // BEFORE mutating a single device byte. Any failure here leaves GPU base untouched.
++  try {
++    if (ov.has_confidence()) {
++      dspark_undo_.has_conf = true;
++      dspark_undo_.conf_weight_base.resize(dspark_conf_w_stage_.size());
++      DGPP_CUDA_OK(cudaMemcpyAsync(dspark_undo_.conf_weight_base.data(), w_.confidence_weight,
++                                   dspark_undo_.conf_weight_base.size() * sizeof(float),
++                                   cudaMemcpyDeviceToHost, h_.stream));
++      DGPP_CUDA_OK(cudaMemcpyAsync(&dspark_undo_.conf_bias_base, w_.confidence_bias,
++                                   sizeof(float), cudaMemcpyDeviceToHost, h_.stream));
++    }
++    if (ov.has_norm()) {
++      dspark_undo_.has_norm = true;
++      dspark_undo_.norm_base.resize(g.hidden_size);
++      DGPP_CUDA_OK(cudaMemcpyAsync(dspark_undo_.norm_base.data(), w_.norm,
++                                   static_cast<size_t>(g.hidden_size) * sizeof(uint16_t),
++                                   cudaMemcpyDeviceToHost, h_.stream));
++    }
++    if (ov.has_w1()) {
++      dspark_undo_.w1_ids = ov.w1_ids;
++      dspark_undo_.w1_base.resize(ov.w1_ids.size() * R);
++      const uint16_t* src_dev = w_.pred_codebook;
++      for (const auto& run : dspark_contiguous_runs(dspark_undo_.w1_ids)) {
++        const size_t bytes = run.row_count * R * sizeof(uint16_t);
++        DGPP_CUDA_OK(cudaMemcpyAsync(dspark_undo_.w1_base.data() + run.overlay_index * R,
++                                     src_dev + static_cast<size_t>(run.first_row) * R,
++                                     bytes, cudaMemcpyDeviceToHost, h_.stream));
++      }
++    }
++    if (!local_w2_ids.empty()) {
++      dspark_undo_.w2_local_ids = std::move(local_w2_ids);
 +      dspark_undo_.w2_base.resize(dspark_undo_.w2_local_ids.size() * R);
-+      uint16_t* dst = const_cast<uint16_t*>(w_.succ_codebook);
++      const uint16_t* src_dev = w_.succ_codebook;
 +      for (const auto& run : dspark_contiguous_runs(dspark_undo_.w2_local_ids)) {
 +        const size_t bytes = run.row_count * R * sizeof(uint16_t);
-+        uint16_t* dev_row = dst + static_cast<size_t>(run.first_row) * R;
 +        DGPP_CUDA_OK(cudaMemcpyAsync(dspark_undo_.w2_base.data() + run.overlay_index * R,
-+                                     dev_row, bytes, cudaMemcpyDeviceToHost, h_.stream));
-+        DGPP_CUDA_OK(cudaMemcpyAsync(dev_row, local_w2_ov.data() + run.overlay_index * R,
++                                     src_dev + static_cast<size_t>(run.first_row) * R,
++                                     bytes, cudaMemcpyDeviceToHost, h_.stream));
++      }
++    }
++    DGPP_CUDA_OK(cudaStreamSynchronize(h_.stream));
++  } catch (...) {
++    (void)cudaStreamSynchronize(h_.stream);
++    dspark_undo_.clear();
++    throw;
++  }
++
++  // Phase 2 (write): undo snapshot is now complete and synchronized; mark active
++  // before issuing any H2D write so any mid-write CUDA failure restores base cleanly.
++  dspark_undo_.active = true;
++  try {
++    if (ov.has_confidence()) {
++      DGPP_CUDA_OK(cudaMemcpyAsync(const_cast<float*>(w_.confidence_weight),
++                                   dspark_conf_w_stage_.data(),
++                                   dspark_conf_w_stage_.size() * sizeof(float),
++                                   cudaMemcpyHostToDevice, h_.stream));
++      DGPP_CUDA_OK(cudaMemcpyAsync(const_cast<float*>(w_.confidence_bias),
++                                   &dspark_conf_b_stage_, sizeof(float),
++                                   cudaMemcpyHostToDevice, h_.stream));
++    }
++    if (ov.has_norm()) {
++      DGPP_CUDA_OK(cudaMemcpyAsync(const_cast<uint16_t*>(w_.norm),
++                                   dspark_norm_stage_.data(),
++                                   dspark_norm_stage_.size() * sizeof(uint16_t),
++                                   cudaMemcpyHostToDevice, h_.stream));
++    }
++    if (!dspark_undo_.w1_ids.empty()) {
++      uint16_t* dst = const_cast<uint16_t*>(w_.pred_codebook);
++      for (const auto& run : dspark_contiguous_runs(dspark_undo_.w1_ids)) {
++        const size_t bytes = run.row_count * R * sizeof(uint16_t);
++        DGPP_CUDA_OK(cudaMemcpyAsync(dst + static_cast<size_t>(run.first_row) * R,
++                                     dspark_w1_stage_.data() + run.overlay_index * R,
 +                                     bytes, cudaMemcpyHostToDevice, h_.stream));
 +      }
 +    }
++    if (!dspark_undo_.w2_local_ids.empty()) {
++      uint16_t* dst = const_cast<uint16_t*>(w_.succ_codebook);
++      for (const auto& run : dspark_contiguous_runs(dspark_undo_.w2_local_ids)) {
++        const size_t bytes = run.row_count * R * sizeof(uint16_t);
++        DGPP_CUDA_OK(cudaMemcpyAsync(dst + static_cast<size_t>(run.first_row) * R,
++                                     dspark_w2_stage_.data() + run.overlay_index * R,
++                                     bytes, cudaMemcpyHostToDevice, h_.stream));
++      }
++    }
++    DGPP_CUDA_OK(cudaStreamSynchronize(h_.stream));
++  } catch (...) {
++    (void)cudaStreamSynchronize(h_.stream);
++    try {
++      restore_dspark_adapter();
++    } catch (...) {}
++    throw;
 +  }
-+  DGPP_CUDA_OK(cudaStreamSynchronize(h_.stream));
-+  dspark_undo_.active = true;
 +  return true;
 +}
 +
  }  // namespace dgpp
 diff --git a/src/models/dflash2/drafter.hpp b/src/models/dflash2/drafter.hpp
-index ea37d6c..71b0f28 100644
+index ea37d6c..961668c 100644
 --- a/src/models/dflash2/drafter.hpp
 +++ b/src/models/dflash2/drafter.hpp
 @@ -25,6 +25,7 @@
@@ -4144,11 +4560,18 @@ index ea37d6c..71b0f28 100644
   private:
    inline static bool causal_runs_ = true;
    // The block forward's layers over `slots` stacked [bonus, mask x D]
-@@ -325,6 +332,7 @@ class DFlash2Drafter {
+@@ -325,6 +332,14 @@ class DFlash2Drafter {
    DraftProposal* df_props_ = nullptr;
    DraftProposal* df_props_h_ = nullptr;
    int df_props_stride_ = 0;
 +  DsparkBaseUndo dspark_undo_;
++  // Persistent host staging buffers for stream-ordered H2D overlay writes
++  // (avoids any stack-local async DMA UAF if a CUDA call throws mid-apply).
++  std::vector<float> dspark_conf_w_stage_;
++  float dspark_conf_b_stage_ = 0.0f;
++  std::vector<uint16_t> dspark_norm_stage_;
++  std::vector<uint16_t> dspark_w1_stage_;
++  std::vector<uint16_t> dspark_w2_stage_;
  };
  
  }  // namespace dgpp
@@ -6158,7 +6581,7 @@ index 3353af1..add5b9c 100644
    return c;
  }
 diff --git a/src/serve/fabric_serve.cpp b/src/serve/fabric_serve.cpp
-index 75cce78..2b54967 100644
+index 75cce78..52960dd 100644
 --- a/src/serve/fabric_serve.cpp
 +++ b/src/serve/fabric_serve.cpp
 @@ -14,9 +14,11 @@
@@ -6237,7 +6660,33 @@ index 75cce78..2b54967 100644
    out.push_back('}');
    return out;
  }
-@@ -1065,7 +1101,7 @@ JournalRecord decode_journal_line(std::string_view line) {
+@@ -636,6 +672,8 @@ std::string encode_journal_settings(const WorldSettings& s) {
+   append_json_string(&out, s.mtp_verify);
+   out += std::format(",\"dbr\":{},\"lk\":{},\"lkn\":{},\"lks\":{},\"lka\":{},\"lkt\":{}", s.dflash_batch_rows,
+                      s.lookup_draft ? 1 : 0, s.lookup_nmin, s.lookup_nstrong, s.lookup_agree, s.lookup_tail);
++  if (s.tokenizer_vocab_hash != 0)
++    out += ",\"tvh\":\"" + std::to_string(s.tokenizer_vocab_hash) + "\"";
+   out.push_back('}');
+   return out;
+ }
+@@ -733,12 +771,10 @@ static sched::PrefillLatencyTuning read_latency_tuning(const dgpp::minijson::Val
+ 
+ JournalRecord decode_journal_line(std::string_view line) {
+   // minijson VIEWS ITS INPUT — ParseResult owns nothing, string
+-  // members are string_views into the parsed buffer. The buffer must
+-  // outlive every read: parse a NAMED local (a temporary std::string
+-  // would dangle every view the moment it dies), and copy the values
+-  // out into the record before returning.
+-  const std::string src(line);
+-  const dgpp::minijson::ParseResult pr = dgpp::minijson::parse(src);
++  // members are string_views into `line`, which outlives every read here
++  // (every extracted field is copied into `rec` before returning). Parsing
++  // `line` directly avoids duplicating multi-MiB adapter/image records.
++  const dgpp::minijson::ParseResult pr = dgpp::minijson::parse(line);
+   const dgpp::minijson::Value& v = pr.root;
+   JournalRecord rec;
+   if (!v.is_object())
+@@ -1065,13 +1101,23 @@ JournalRecord decode_journal_line(std::string_view line) {
          (s.prefill_window != "flash" && s.prefill_window != "scalar") ||
          (s.decode_window != "flash" && s.decode_window != "scalar") ||
          (s.collective_transport != "write" && s.collective_transport != "flag" &&
@@ -6246,7 +6695,23 @@ index 75cce78..2b54967 100644
          (s.embed_sharding != "replicated" && s.embed_sharding != "vocab") ||
          (s.mtp_head != "checkpoint" && s.mtp_head != "fp8") ||
          (s.prefill_attention != "bf16" && s.prefill_attention != "fp8") ||
-@@ -1144,6 +1180,12 @@ JournalRecord decode_journal_line(std::string_view line) {
+         (s.decode_attention != "bf16" && s.decode_attention != "fp8") ||
+         (s.attention_weights != "checkpoint" && s.attention_weights != "int4"))
+       throw std::runtime_error("journal: settings record with impossible values");
++    if (const auto* tvh = v.find("tvh")) {
++      if (!tvh->is_string() || tvh->as_string().empty())
++        throw std::runtime_error("journal: settings record with a bad tokenizer_vocab_hash");
++      const std::string text(tvh->as_string());
++      char* end = nullptr;
++      const unsigned long long val = std::strtoull(text.c_str(), &end, 10);
++      if (end == nullptr || *end != '\0')
++        throw std::runtime_error("journal: settings record with non-decimal tokenizer_vocab_hash");
++      s.tokenizer_vocab_hash = static_cast<uint64_t>(val);
++    }
+     return rec;
+   }
+   if (op == "warm") {
+@@ -1144,6 +1190,12 @@ JournalRecord decode_journal_line(std::string_view line) {
          throw std::runtime_error("journal: warm record with a bad config digest");
        rec.config_digest = std::string(cfg->as_string());
      }
@@ -6259,7 +6724,7 @@ index 75cce78..2b54967 100644
      return rec;
    }
    if (op != "tick")
-@@ -1206,6 +1248,11 @@ JournalRecord decode_journal_line(std::string_view line) {
+@@ -1206,6 +1258,11 @@ JournalRecord decode_journal_line(std::string_view line) {
            throw std::runtime_error("journal: submit '" + r.id + "' has a bad cache key");
          r.cache_key = std::string(ck->as_string());
        }
@@ -6271,7 +6736,7 @@ index 75cce78..2b54967 100644
  
        if (const auto* images = item.find("images")) {
          if (!images->is_array() || images->items().size() > r.prompt.size())
-@@ -1477,6 +1524,38 @@ JournalRecord decode_journal_line(std::string_view line) {
+@@ -1477,6 +1534,38 @@ JournalRecord decode_journal_line(std::string_view line) {
        rec.disk_commits.push_back({static_cast<uint64_t>(op), ok == 1});
      }
    }
@@ -6310,7 +6775,54 @@ index 75cce78..2b54967 100644
    if (const dgpp::minijson::Value* pd = v.find("pd")) {
      if (!pd->is_string() || pd->as_string().empty())
        throw std::runtime_error("journal: 'pd' is not a digest string");
-@@ -1839,7 +1918,8 @@ bool wait_journal_settings(JournalReader* reader,
+@@ -1561,11 +1650,12 @@ void JournalWriter::accept_peers(int world, int accept_timeout_ms) {
+ 
+ void JournalWriter::broadcast(const std::string& line) {
+   const std::string framed = line + "\n";
++  constexpr int kBroadcastTimeoutMs = 30000;
+   for (size_t i = 0; i < peers_.size(); ++i) {
+-    if (!peers_[i].write_all(framed.data(), framed.size()))
++    if (!peers_[i].write_all_bounded(framed.data(), framed.size(), kBroadcastTimeoutMs))
+       throw std::runtime_error(
+           "journal: rank " + std::to_string(peer_ranks_[i]) +
+-          "'s connection stopped reading — the fabric is broken; refusing "
++          "'s connection stopped reading or timed out — the fabric is broken; refusing "
+           "to serve on without it");
+   }
+ }
+@@ -1780,6 +1870,7 @@ void JournalReader::send_ready(const std::string& note) {
+ bool JournalReader::read_line(const std::function<bool()>& should_stop,
+                               std::string* line) {
+   size_t searched = 0;
++  std::vector<char> buf(256u * 1024u);
+   for (;;) {
+     const size_t nl = pending_.find('\n', searched);
+     if (nl != std::string::npos) {
+@@ -1789,7 +1880,7 @@ bool JournalReader::read_line(const std::function<bool()>& should_stop,
+       pending_.erase(0, nl + 1);
+       return true;
+     }
+-    // Pixel-bearing records can be tens of MiB. Re-scanning their full
++    // Pixel/adapter-bearing records can be tens of MiB. Re-scanning their full
+     // prefix after every socket read makes admission quadratic and stalls
+     // every rank before the scheduler can yield to active decodes.
+     searched = pending_.size();
+@@ -1797,12 +1888,11 @@ bool JournalReader::read_line(const std::function<bool()>& should_stop,
+     // 250ms slices keep SIGINT latency bounded while idle blocking
+     // stays cheap; read_some does the one-syscall-per-record work.
+     if (!conn_.wait_readable(250)) continue;
+-    char buf[4096];
+-    const int n = conn_.read_some(buf, sizeof(buf));
++    const int n = conn_.read_some(buf.data(), buf.size());
+     if (n == 0) return false;  // EOF: rank 0's journal is closed
+     if (n < 0)
+       return false;  // readable but recv fails (reset): world's over
+-    pending_.append(buf, static_cast<size_t>(n));
++    pending_.append(buf.data(), static_cast<size_t>(n));
+   }
+ }
+ 
+@@ -1839,7 +1929,8 @@ bool wait_journal_settings(JournalReader* reader,
  bool wait_journal_warm(JournalReader* reader,
                         const std::function<bool()>& should_stop,
                         dgpp::sched::AdmissionPolicy* policy, int* prefix_slots,
@@ -6320,7 +6832,7 @@ index 75cce78..2b54967 100644
    std::string line;
    if (!reader->read_line(should_stop, &line)) {
      DGPP_LOG_INFO("journal: rank 0's stream ended before the warm record — "
-@@ -1859,6 +1939,7 @@ bool wait_journal_warm(JournalReader* reader,
+@@ -1859,6 +1950,7 @@ bool wait_journal_warm(JournalReader* reader,
    if (prefix_slots != nullptr) *prefix_slots = rec.prefix_slots;
    if (config_digest != nullptr) *config_digest = rec.config_digest;
    if (disk_adopt != nullptr) *disk_adopt = rec.disk_adopt;
@@ -6328,7 +6840,7 @@ index 75cce78..2b54967 100644
    return true;
  }
  
-@@ -1942,6 +2023,21 @@ void run_journal_peer(Scheduler* sched, JournalReader* reader,
+@@ -1942,6 +2034,21 @@ void run_journal_peer(Scheduler* sched, JournalReader* reader,
      // The cold tier's commits (issue #26): the world's verdicts, before
      // the tick, as rank 0 applied them.
      if (!rec.disk_commits.empty()) sched->apply_disk_commits(rec.disk_commits);
@@ -6351,7 +6863,7 @@ index 75cce78..2b54967 100644
        TickScope scope(in_tick);
        if (sched->adaptive_prefill() != rec.prefill_budget.has_value())
 diff --git a/src/serve/fabric_serve.hpp b/src/serve/fabric_serve.hpp
-index d99175f..3956b4e 100644
+index d99175f..ae803db 100644
 --- a/src/serve/fabric_serve.hpp
 +++ b/src/serve/fabric_serve.hpp
 @@ -48,6 +48,7 @@
@@ -6372,7 +6884,15 @@ index d99175f..3956b4e 100644
  
  // The settings record (2026-09-06, the productionizing pass): what rank 0
  // pushes to every peer over the journal BEFORE anything builds — the first
-@@ -268,6 +270,7 @@ struct JournalRecord {
+@@ -254,6 +256,7 @@ struct WorldSettings {
+   bool nvme_cache_persist = true;      // the slab outlives the process
+   std::string nvme_cache_reuse_binding;  // explicit existing binding, shared by the world
+   int64_t nvme_cache_op_timeout_s = 120;  // an op without progress this long fails
++  uint64_t tokenizer_vocab_hash = 0;      // FNV-1a64 of tokenizer.json (M3 cross-rank boot check)
+   bool operator==(const WorldSettings&) const = default;
+ };
+ std::string encode_journal_settings(const WorldSettings& s);
+@@ -268,6 +271,7 @@ struct JournalRecord {
    int prefix_slots = 0;          // warm: rank 0's prefix cache slots
    std::string config_digest;     // warm: rank 0's effective-config digest ("cfg", 2026-09-06)
    bool disk_adopt = false;       // warm: the world adopts its previous NVMe cache index ("da")
@@ -6380,7 +6900,7 @@ index d99175f..3956b4e 100644
    bool has_prefix_digest = false;  // tick: rank 0's digest rode along
    uint64_t prefix_digest = 0;
    bool has_op_digest = false;      // tick: rank 0's op-stream fold rode along
-@@ -278,6 +281,7 @@ struct JournalRecord {
+@@ -278,6 +282,7 @@ struct JournalRecord {
    std::vector<std::string> stops;  // the stop-string retires,
                                     // applied like cancels ("sp")
    std::vector<dgpp::sched::Scheduler::DiskCommit> disk_commits;  // "dk"
@@ -6388,7 +6908,7 @@ index d99175f..3956b4e 100644
  };
  // The peer's status line for a finished cold tier op (the return path),
  // and its parse; false when the line is not one.
-@@ -440,7 +444,8 @@ bool wait_journal_warm(JournalReader* reader,
+@@ -440,7 +445,8 @@ bool wait_journal_warm(JournalReader* reader,
                         dgpp::sched::AdmissionPolicy* policy = nullptr,
                         int* prefix_slots = nullptr,
                         std::string* config_digest = nullptr,
@@ -6443,15 +6963,10 @@ index a9ad9ca..ebf7881 100644
      return tok_->decode(ids, /*skip_special_tokens=*/true);
    }
 diff --git a/src/serve/generation_service.cpp b/src/serve/generation_service.cpp
-index 203d1a3..8a2d535 100644
+index 203d1a3..4c066ed 100644
 --- a/src/serve/generation_service.cpp
 +++ b/src/serve/generation_service.cpp
-@@ -16,10 +16,15 @@
- #include <cmath>
- #include <cstdio>
- #include <ctime>
-+#include <filesystem>
-+#include <fstream>
+@@ -19,7 +19,10 @@
  #include <limits>
  #include <utility>
  
@@ -6462,7 +6977,7 @@ index 203d1a3..8a2d535 100644
  #include "serve/json_out.hpp"
  #include "serve/utf8.hpp"
  
-@@ -134,10 +139,12 @@ void append_timings(std::string* out, int prompt_tokens, int cached_tokens,
+@@ -134,10 +137,12 @@ void append_timings(std::string* out, int prompt_tokens, int cached_tokens,
  
  // The usage object, with the details OpenAI reports:
  // prompt_tokens_details.cached_tokens — the prompt tokens the prefix cache
@@ -6478,7 +6993,7 @@ index 203d1a3..8a2d535 100644
    out->append("\"usage\":{\"prompt_tokens\":");
    append_json_int(out, prompt_tokens);
    out->append(",\"completion_tokens\":");
-@@ -148,9 +155,80 @@ void append_usage(std::string* out, int prompt_tokens, int completion_tokens,
+@@ -148,9 +153,94 @@ void append_usage(std::string* out, int prompt_tokens, int completion_tokens,
    append_json_int(out, cached_tokens);
    out->append("},\"completion_tokens_details\":{\"reasoning_tokens\":");
    append_json_int(out, reasoning_tokens);
@@ -6511,6 +7026,17 @@ index 203d1a3..8a2d535 100644
 +  return buf;
 +}
 +
++bool constant_time_equals(std::string_view a, std::string_view b) {
++  const size_t max_len = std::max(a.size(), b.size());
++  unsigned char diff = static_cast<unsigned char>(a.size() != b.size() ? 1 : 0);
++  for (size_t i = 0; i < max_len; ++i) {
++    const unsigned char ca = i < a.size() ? static_cast<unsigned char>(a[i]) : 0u;
++    const unsigned char cb = i < b.size() ? static_cast<unsigned char>(b[i]) : 0u;
++    diff |= static_cast<unsigned char>(ca ^ cb);
++  }
++  return diff == 0;
++}
++
 +std::string dspark_adapter_status_json(const dgpp::DsparkAdapterStatus& st,
 +                                       uint64_t fallback_vocab_hash) {
 +  const uint64_t vh = st.vocab_hash != 0 ? st.vocab_hash : fallback_vocab_hash;
@@ -6532,18 +7058,21 @@ index 203d1a3..8a2d535 100644
 +  append_json_int(&out, static_cast<int64_t>(st.swap_count));
 +  out.append(",\"swap_avg_us\":");
 +  append_json_float(&out, st.swap_avg_us);
-+  out.append(",\"loaded\":[");
++  out.append(",\"loaded\":{");
 +  for (size_t i = 0; i < st.loaded.size(); ++i) {
 +    if (i != 0) out.push_back(',');
 +    const auto& e = st.loaded[i];
-+    out.append("{\"tenant_id\":");
 +    append_json_string(&out, e.tenant_id);
-+    out.append(",\"adapter_id\":");
++    out.append(":{\"adapter_id\":");
 +    append_json_string(&out, e.adapter_id);
 +    out.append(",\"sha256\":");
 +    append_json_string(&out, e.sha256);
 +    out.append(",\"flags\":");
 +    append_json_int(&out, static_cast<int64_t>(e.flags));
++    out.append(",\"has_confidence\":");
++    out.append((e.flags & dgpp::kM3daFlagConfidence) != 0 ? "true" : "false");
++    out.append(",\"has_norm\":");
++    out.append((e.flags & dgpp::kM3daFlagNorm) != 0 ? "true" : "false");
 +    out.append(",\"w1_rows\":");
 +    append_json_int(&out, static_cast<int64_t>(e.w1_rows));
 +    out.append(",\"w2_rows\":");
@@ -6552,14 +7081,14 @@ index 203d1a3..8a2d535 100644
 +    append_json_int(&out, static_cast<int64_t>(e.bytes));
 +    out.push_back('}');
 +  }
-+  out.append("]}");
++  out.append("}}");
 +  return out;
 +}
 +
  // The chat.completion.chunk preamble: id/object/created/model.
  void append_chunk_preamble(std::string* out, const std::string& id,
                             int64_t created, const std::string& model) {
-@@ -261,7 +339,8 @@ std::string chat_chunk_final(const std::string& id, int64_t created,
+@@ -261,7 +351,8 @@ std::string chat_chunk_final(const std::string& id, int64_t created,
  std::string chat_chunk_usage(const std::string& id, int64_t created,
                               const std::string& model, int prompt_tokens,
                               int completion_tokens, int cached_tokens,
@@ -6569,7 +7098,7 @@ index 203d1a3..8a2d535 100644
    std::string out;
    out.append("{\"id\":");
    append_json_string(&out, id);
-@@ -271,7 +350,7 @@ std::string chat_chunk_usage(const std::string& id, int64_t created,
+@@ -271,7 +362,7 @@ std::string chat_chunk_usage(const std::string& id, int64_t created,
    append_json_string(&out, model);
    out.append(",\"system_fingerprint\":null,\"choices\":[],");
    append_usage(&out, prompt_tokens, completion_tokens, cached_tokens,
@@ -6578,7 +7107,7 @@ index 203d1a3..8a2d535 100644
    out.push_back('}');
    return out;
  }
-@@ -298,7 +377,8 @@ std::string chat_completion_body(const std::string& id, int64_t created,
+@@ -298,7 +389,8 @@ std::string chat_completion_body(const std::string& id, int64_t created,
                                   const std::string& model,
                                   const std::string& choices_json,
                                   int prompt_tokens, int completion_tokens,
@@ -6588,7 +7117,7 @@ index 203d1a3..8a2d535 100644
    std::string out;
    out.append("{\"id\":");
    append_json_string(&out, id);
-@@ -310,7 +390,7 @@ std::string chat_completion_body(const std::string& id, int64_t created,
+@@ -310,7 +402,7 @@ std::string chat_completion_body(const std::string& id, int64_t created,
    out.append(choices_json);
    out.append("],");
    append_usage(&out, prompt_tokens, completion_tokens, cached_tokens,
@@ -6597,7 +7126,7 @@ index 203d1a3..8a2d535 100644
    out.push_back('}');
    return out;
  }
-@@ -381,7 +461,8 @@ std::string text_completion_body(const std::string& id, int64_t created,
+@@ -381,7 +473,8 @@ std::string text_completion_body(const std::string& id, int64_t created,
                                   const std::string& model,
                                   const std::string& choices_json,
                                   int prompt_tokens, int completion_tokens,
@@ -6607,7 +7136,7 @@ index 203d1a3..8a2d535 100644
    std::string out;
    out.append("{\"id\":");
    append_json_string(&out, id);
-@@ -392,7 +473,7 @@ std::string text_completion_body(const std::string& id, int64_t created,
+@@ -392,7 +485,7 @@ std::string text_completion_body(const std::string& id, int64_t created,
    out.append(",\"system_fingerprint\":null,\"choices\":[");
    out.append(choices_json);
    out.append("],");
@@ -6616,7 +7145,7 @@ index 203d1a3..8a2d535 100644
    out.push_back('}');
    return out;
  }
-@@ -561,6 +642,7 @@ GenerationService::GenerationService(const ServiceConfig& cfg,
+@@ -561,6 +654,7 @@ GenerationService::GenerationService(const ServiceConfig& cfg,
          "GenerationService: sse_ping_interval must be -1 or positive seconds");
    meters_ = sched_.meters();
    prefix_stats_ = engine_->prefix_engine_stats();
@@ -6624,7 +7153,7 @@ index 203d1a3..8a2d535 100644
    boundary_ids_ = frontend_->boundary_token_ids();
    std::sort(boundary_ids_.begin(), boundary_ids_.end());
    boundary_ids_.erase(std::unique(boundary_ids_.begin(), boundary_ids_.end()),
-@@ -1186,7 +1268,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
+@@ -1186,7 +1280,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
        const auto* custom = tool.find("custom");
        if (!custom || !custom->is_object()) return refuse("custom must be an object", where);
        const auto* name = custom->find("name");
@@ -6633,7 +7162,7 @@ index 203d1a3..8a2d535 100644
        std::string description;
        if (const auto* d = custom->find("description")) {
          if (!d->is_string()) return refuse("description must be a string", where + ".description");
-@@ -1239,7 +1321,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
+@@ -1239,7 +1333,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
    std::vector<std::string> tool_names;
    if (tools != nullptr) {
      if (!tools->is_array()) return refuse("tools must be an array", "tools");
@@ -6642,7 +7171,7 @@ index 203d1a3..8a2d535 100644
      for (size_t i = 0; i < tools->items().size(); ++i) {
        const Value& t = tools->items()[i];
        const std::string where = "tools[" + std::to_string(i) + "]";
-@@ -1256,7 +1338,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
+@@ -1256,7 +1350,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
        const Value* name = def.find("name");
        if (!api_name_ok(name))
          return refuse(where + ".function.name is required and must be a "
@@ -6651,7 +7180,7 @@ index 203d1a3..8a2d535 100644
                        where + ".function.name");
        const Value* params = def.find("parameters");
        if (std::find(tool_names.begin(), tool_names.end(), name->as_string()) != tool_names.end())
-@@ -1523,7 +1605,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
+@@ -1523,7 +1617,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
                          "response_format.json_schema");
          const Value* name = js->find("name");
          if (!api_name_ok(name))
@@ -6660,7 +7189,7 @@ index 203d1a3..8a2d535 100644
                          "letters, digits, underscores or dashes",
                          "response_format.json_schema.name");
          const Value* strict_v = js->find("strict");
-@@ -2100,10 +2182,350 @@ void GenerationService::handle(const HttpRequest& req,
+@@ -2100,10 +2194,366 @@ void GenerationService::handle(const HttpRequest& req,
      route_metrics(w);
      return;
    }
@@ -6669,7 +7198,7 @@ index 203d1a3..8a2d535 100644
 +      respond_error(w, 405, "use GET for /v1/internal/dspark/adapter", "invalid_request_error");
 +      return;
 +    }
-+    route_dspark_adapter_status(w);
++    route_dspark_adapter_status(req, w);
 +    return;
 +  }
 +  if (p == "/v1/internal/dspark/adapter/load") {
@@ -6700,7 +7229,24 @@ index 203d1a3..8a2d535 100644
                  "invalid_request_error");
  }
  
-+void GenerationService::route_dspark_adapter_status(HttpResponseWriter& w) {
++bool GenerationService::check_internal_auth(const HttpRequest& req, HttpResponseWriter& w) {
++  if (cfg_.internal_auth_token.empty()) return true;
++  const std::string* auth = req.header("Authorization");
++  constexpr std::string_view kPrefix = "Bearer ";
++  if (auth == nullptr || auth->size() <= kPrefix.size() ||
++      auth->compare(0, kPrefix.size(), kPrefix.data(), kPrefix.size()) != 0 ||
++      !constant_time_equals(std::string_view(*auth).substr(kPrefix.size()),
++                            cfg_.internal_auth_token)) {
++    respond_error(w, 401, "unauthorized internal request", "authentication_error", "",
++                  "unauthorized");
++    return false;
++  }
++  return true;
++}
++
++void GenerationService::route_dspark_adapter_status(const HttpRequest& req,
++                                                    HttpResponseWriter& w) {
++  if (!check_internal_auth(req, w)) return;
 +  dgpp::DsparkAdapterStatus st;
 +  {
 +    std::lock_guard<std::mutex> lock(mutex_);
@@ -6710,6 +7256,7 @@ index 203d1a3..8a2d535 100644
 +}
 +
 +void GenerationService::route_dspark_adapter_load(const HttpRequest& req, HttpResponseWriter& w) {
++  if (!check_internal_auth(req, w)) return;
 +  bool stopped = false;
 +  dgpp::DsparkAdapterStatus st;
 +  {
@@ -6767,64 +7314,29 @@ index 203d1a3..8a2d535 100644
 +  }
 +  const std::string expected_sha = dgpp::ascii_lower(sha_v->as_string());
 +
++  if (body.find("path") != nullptr && !body.find("path")->is_null()) {
++    respond_error(w, 400, "'path' loading is disabled; provide 'data_b64'",
++                  "invalid_request_error", "path", "unsupported_parameter");
++    return;
++  }
 +  const auto* b64_v = body.find("data_b64");
-+  const auto* path_v = body.find("path");
-+  const bool has_b64 = b64_v != nullptr && !b64_v->is_null();
-+  const bool has_path = path_v != nullptr && !path_v->is_null();
-+  if (has_b64 == has_path) {
-+    respond_error(w, 400, "provide exactly one of 'data_b64' or 'path'",
-+                  "invalid_request_error", has_b64 ? "path" : "data_b64");
++  if (!b64_v || !b64_v->is_string() || b64_v->as_string().empty()) {
++    respond_error(w, 400, "data_b64 is required and must be a non-empty base64 string",
++                  "invalid_request_error", "data_b64");
 +    return;
 +  }
 +  std::string m3da_bytes;
-+  if (has_b64) {
-+    if (!b64_v->is_string() || b64_v->as_string().empty()) {
-+      respond_error(w, 400, "data_b64 must be a non-empty base64 string",
-+                    "invalid_request_error", "data_b64");
-+      return;
-+    }
-+    try {
-+      m3da_bytes = dgpp::decode_base64(b64_v->as_string(), dgpp::kM3daMaxBytes);
-+    } catch (const std::exception& e) {
-+      respond_error(w, 400, std::string("invalid data_b64: ") + e.what(),
-+                    "invalid_request_error", "data_b64");
-+      return;
-+    }
-+  } else {
-+    if (!path_v->is_string() || path_v->as_string().empty()) {
-+      respond_error(w, 400, "path must be a non-empty string",
-+                    "invalid_request_error", "path");
-+      return;
-+    }
-+    const std::filesystem::path file_path(path_v->as_string());
-+    std::error_code ec;
-+    if (!std::filesystem::is_regular_file(file_path, ec)) {
-+      respond_error(w, 400, "adapter path does not exist or is not a regular file",
-+                    "invalid_request_error", "path");
-+      return;
-+    }
-+    const auto fsize = std::filesystem::file_size(file_path, ec);
-+    if (ec || fsize == 0 || fsize > dgpp::kM3daMaxBytes) {
-+      respond_error(w, 400, "adapter file size must be in (0, 16 MiB]",
-+                    "invalid_request_error", "path");
-+      return;
-+    }
-+    std::ifstream in(file_path, std::ios::binary);
-+    if (!in) {
-+      respond_error(w, 400, "cannot open adapter file", "invalid_request_error", "path");
-+      return;
-+    }
-+    m3da_bytes.resize(static_cast<size_t>(fsize));
-+    if (!in.read(m3da_bytes.data(), static_cast<std::streamsize>(m3da_bytes.size()))) {
-+      respond_error(w, 400, "failed to read adapter file", "invalid_request_error", "path");
-+      return;
-+    }
++  try {
++    m3da_bytes = dgpp::decode_base64(b64_v->as_string(), dgpp::kM3daMaxBytes);
++  } catch (const std::exception& e) {
++    respond_error(w, 400, std::string("invalid data_b64: ") + e.what(),
++                  "invalid_request_error", "data_b64");
++    return;
 +  }
 +
 +  const std::string actual_sha = dgpp::adapters::sha256(m3da_bytes);
-+  if (actual_sha != expected_sha) {
-+    respond_error(w, 400, "sha256 mismatch (expected " + expected_sha + ", got " + actual_sha + ")",
-+                  "invalid_request_error", "sha256", "sha256_mismatch");
++  if (!constant_time_equals(actual_sha, expected_sha)) {
++    respond_error(w, 400, "sha256 mismatch", "invalid_request_error", "sha256", "sha256_mismatch");
 +    return;
 +  }
 +
@@ -6848,7 +7360,7 @@ index 203d1a3..8a2d535 100644
 +    return;
 +  }
 +  const uint64_t expected_vh = st.vocab_hash != 0 ? st.vocab_hash : cfg_.vocab_hash;
-+  if (expected_vh != 0 && ov.vocab_hash != expected_vh) {
++  if (expected_vh != 0 && (ov.vocab_hash == 0 || ov.vocab_hash != expected_vh)) {
 +    respond_error(w, 400,
 +                  "adapter vocab_hash mismatch (got " + format_vocab_hash_hex(ov.vocab_hash) +
 +                      ", expected " + format_vocab_hash_hex(expected_vh) + ")",
@@ -6857,26 +7369,38 @@ index 203d1a3..8a2d535 100644
 +  }
 +
 +  auto pending = std::make_shared<PendingAdapterOp>();
-+  pending->tag = next_tag_.fetch_add(1, std::memory_order_relaxed);
-+  pending->writer = &w;
++  const uint64_t tag = next_tag_.fetch_add(1, std::memory_order_relaxed);
++  pending->tag = tag;
 +  pending->op.kind = dgpp::DsparkAdapterOp::Kind::kLoad;
 +  pending->op.tenant_id = tenant_id;
 +  pending->op.adapter_id = adapter_id;
 +  pending->op.sha256 = expected_sha;
 +  pending->op.m3da_bytes = std::move(m3da_bytes);
++  bool queue_full = false;
 +  {
 +    std::lock_guard<std::mutex> lock(mutex_);
 +    if (shutdown_) {
 +      stopped = true;
++    } else if (pending_adapter_ops_.size() >= kMaxPendingAdapterOps) {
++      queue_full = true;
 +    } else {
-+      w.set_stream_tag(pending->tag);
++      w.set_stream_tag(tag);
++      adapter_writers_[tag] = &w;
 +      pending_adapter_ops_.push_back(std::move(pending));
 +    }
 +  }
-+  if (stopped) respond_unavailable(w);
++  if (stopped) {
++    respond_unavailable(w);
++  } else if (queue_full) {
++    respond_error(w, 503, "adapter control queue is busy; retry later", "server_error", "",
++                  "overloaded");
++  } else {
++    engine_cv_.notify_one();
++  }
 +}
 +
 +void GenerationService::route_dspark_adapter_unload(const HttpRequest& req, HttpResponseWriter& w) {
++  if (!check_internal_auth(req, w)) return;
 +  bool stopped = false;
 +  dgpp::DsparkAdapterStatus st;
 +  {
@@ -6919,23 +7443,35 @@ index 203d1a3..8a2d535 100644
 +    return;
 +  }
 +  auto pending = std::make_shared<PendingAdapterOp>();
-+  pending->tag = next_tag_.fetch_add(1, std::memory_order_relaxed);
-+  pending->writer = &w;
++  const uint64_t tag = next_tag_.fetch_add(1, std::memory_order_relaxed);
++  pending->tag = tag;
 +  pending->op.kind = dgpp::DsparkAdapterOp::Kind::kUnload;
 +  pending->op.tenant_id = tenant_id;
++  bool queue_full = false;
 +  {
 +    std::lock_guard<std::mutex> lock(mutex_);
 +    if (shutdown_) {
 +      stopped = true;
++    } else if (pending_adapter_ops_.size() >= kMaxPendingAdapterOps) {
++      queue_full = true;
 +    } else {
-+      w.set_stream_tag(pending->tag);
++      w.set_stream_tag(tag);
++      adapter_writers_[tag] = &w;
 +      pending_adapter_ops_.push_back(std::move(pending));
 +    }
 +  }
-+  if (stopped) respond_unavailable(w);
++  if (stopped) {
++    respond_unavailable(w);
++  } else if (queue_full) {
++    respond_error(w, 503, "adapter control queue is busy; retry later", "server_error", "",
++                  "overloaded");
++  } else {
++    engine_cv_.notify_one();
++  }
 +}
 +
 +void GenerationService::route_tokenize(const HttpRequest& req, HttpResponseWriter& w) {
++  if (!check_internal_auth(req, w)) return;
 +  dgpp::minijson::ParseResult parsed;
 +  try {
 +    parsed = dgpp::minijson::parse_document(req.body);
@@ -6953,6 +7489,11 @@ index 203d1a3..8a2d535 100644
 +  if (!text_v || !text_v->is_string()) {
 +    respond_error(w, 400, "text is required and must be a string",
 +                  "invalid_request_error", "text");
++    return;
++  }
++  constexpr size_t kMaxTokenizeBytes = 1024u * 1024u;
++  if (text_v->as_string().size() > kMaxTokenizeBytes) {
++    respond_error(w, 400, "text exceeds 1 MiB limit", "invalid_request_error", "text");
 +    return;
 +  }
 +  bool add_special = false;
@@ -6996,12 +7537,16 @@ index 203d1a3..8a2d535 100644
 +    done.swap(completed_adapter_ops_);
 +  }
 +  for (auto& op : done) {
-+    if (op->writer == nullptr) continue;
++    auto it = adapter_writers_.find(op->tag);
++    if (it == adapter_writers_.end()) continue;  // client disconnected while op was in-flight
++    HttpResponseWriter* writer = it->second;
++    adapter_writers_.erase(it);
++    if (writer == nullptr) continue;
 +    if (op->status_code == 200) {
-+      op->writer->respond(200, "application/json",
-+                          dspark_adapter_status_json(op->status, cfg_.vocab_hash));
++      writer->respond(200, "application/json",
++                      dspark_adapter_status_json(op->status, cfg_.vocab_hash));
 +    } else {
-+      respond_error(*op->writer, op->status_code, op->error_msg,
++      respond_error(*writer, op->status_code, op->error_msg,
 +                    op->status_code >= 500 ? "server_error" : "invalid_request_error",
 +                    "", op->error_code);
 +    }
@@ -7011,7 +7556,7 @@ index 203d1a3..8a2d535 100644
  void GenerationService::route_health(HttpResponseWriter& w) const {
    std::string failure;
    {
-@@ -2526,6 +2948,7 @@ void GenerationService::prepare_chat_completions(const HttpRequest& req,
+@@ -2526,6 +2976,7 @@ void GenerationService::prepare_chat_completions(const HttpRequest& req,
    group->n = n;
    group->choices.resize(static_cast<size_t>(n));
    const std::vector<int64_t> boundaries = prompt_boundaries(prompt);
@@ -7019,7 +7564,7 @@ index 203d1a3..8a2d535 100644
    const auto arrived = w.arrived;
    std::vector<std::shared_ptr<StreamRecord>> records;
    std::vector<SchedulerRequest> requests;
-@@ -2575,6 +2998,7 @@ void GenerationService::prepare_chat_completions(const HttpRequest& req,
+@@ -2575,6 +3026,7 @@ void GenerationService::prepare_chat_completions(const HttpRequest& req,
      sr.logprobs = logprobs;
      sr.grammar = plan.grammar;
      sr.logit_bias = logit_bias;
@@ -7027,7 +7572,7 @@ index 203d1a3..8a2d535 100644
      records.push_back(std::move(record));
      requests.push_back(std::move(sr));
    }
-@@ -2780,6 +3204,7 @@ void GenerationService::prepare_completions(const HttpRequest& req,
+@@ -2780,6 +3232,7 @@ void GenerationService::prepare_completions(const HttpRequest& req,
    sr.seed = seed.value_or(0);
    sr.logprobs = logprobs;
    sr.logit_bias = logit_bias;
@@ -7035,18 +7580,25 @@ index 203d1a3..8a2d535 100644
    record->logprobs = logprobs;
    record->arrived = w.arrived;
    w.needs_seed = !seed.has_value();
-@@ -3533,6 +3958,10 @@ void GenerationService::on_disconnect(uint64_t tag) {
+@@ -3513,6 +3966,7 @@ void GenerationService::enqueue_group(
+   for (size_t i = 0; i < records.size(); ++i)
+     pending_admissions_.push_back(
+         PendingAdmission{records[i], std::move(requests[i])});
++  engine_cv_.notify_one();
+ }
+ 
+ void GenerationService::on_disconnect(uint64_t tag) {
+@@ -3532,6 +3986,9 @@ void GenerationService::on_disconnect(uint64_t tag) {
+   }
    for (auto& pending : file_work_)
      if (pending.tag == tag) pending.writer = nullptr;
++  // HTTP-thread-only writer map: erase immediately so pump_adapter_ops() never
++  // dereferences a freed HttpResponseWriter*, even if the op is in-flight on the engine thread.
++  adapter_writers_.erase(tag);
    std::lock_guard<std::mutex> lock(mutex_);
-+  for (auto& op : pending_adapter_ops_)
-+    if (op->tag == tag) op->writer = nullptr;
-+  for (auto& op : completed_adapter_ops_)
-+    if (op->tag == tag) op->writer = nullptr;
    // Every record on the connection (a request's n choices share the tag).
    for (auto& r : records_) {
-     if (r->tag != tag) continue;
-@@ -4004,6 +4433,7 @@ void GenerationService::on_retire(const std::string& id,
+@@ -4004,6 +4461,7 @@ void GenerationService::on_retire(const std::string& id,
        if (r->group) {
          r->group->completion_tokens += r->completion_tokens;
          r->group->reasoning_tokens += r->reasoning_tokens;
@@ -7054,7 +7606,7 @@ index 203d1a3..8a2d535 100644
          if (r->choice == 0)
            r->group->cached_tokens =
                r->prefix_hit ? static_cast<int>(r->prefix_position) : 0;
-@@ -4050,7 +4480,7 @@ void GenerationService::enqueue_file_work(const HttpRequest& req, HttpResponseWr
+@@ -4050,7 +4508,7 @@ void GenerationService::enqueue_file_work(const HttpRequest& req, HttpResponseWr
      // returns. Publish through a separate promise before notifying HTTP.
      wakeup();
    });
@@ -7063,7 +7615,7 @@ index 203d1a3..8a2d535 100644
    pending_file_count_.fetch_add(1);
  }
  
-@@ -4066,6 +4496,7 @@ void GenerationService::pump_file_work() {
+@@ -4066,6 +4524,7 @@ void GenerationService::pump_file_work() {
        if (job.chat) {
          HttpRequest request;
          request.method = "POST"; request.path = "/v1/chat/completions"; request.body = std::move(result.body);
@@ -7071,7 +7623,7 @@ index 203d1a3..8a2d535 100644
          enqueue_preparation(request, *job.writer, job.tag, job.arrived, true);
        } else job.writer->respond(result.status, result.content_type, std::move(result.body));
      } catch (const FileInputError& e) {
-@@ -4077,7 +4508,7 @@ void GenerationService::pump_file_work() {
+@@ -4077,7 +4536,7 @@ void GenerationService::pump_file_work() {
    }
  }
  
@@ -7080,7 +7632,7 @@ index 203d1a3..8a2d535 100644
  
  void GenerationService::write_stream_event(StreamRecord& r, std::string event, bool usage) {
    // Delay the preamble until an actual completion chunk is ready. Empty
-@@ -4372,7 +4803,7 @@ void GenerationService::pump_records() {
+@@ -4372,7 +4831,7 @@ void GenerationService::pump_records() {
            if (r->include_usage) {
              std::string usage = chat_chunk_usage(
                  r->id, r->created_unix, r->model, r->prompt_tokens,
@@ -7089,7 +7641,7 @@ index 203d1a3..8a2d535 100644
              append_group_timings(*r, &usage);
              write_stream_event(*r, std::move(usage), true);
            }
-@@ -4441,11 +4872,13 @@ void GenerationService::pump_records() {
+@@ -4441,11 +4900,13 @@ void GenerationService::pump_records() {
                                               joined, r->prompt_tokens,
                                               g.completion_tokens,
                                               g.cached_tokens,
@@ -7105,63 +7657,106 @@ index 203d1a3..8a2d535 100644
            append_group_timings(*r, &response);
            response.pop_back();
            if (r->report_service_tier) response.append(",\"service_tier\":\"default\"");
-@@ -4486,11 +4919,13 @@ bool GenerationService::engine_pass(const PreTickHook& pre_tick) {
+@@ -4482,15 +4943,32 @@ void GenerationService::pump_records() {
+ // engine_pass() — the app's engine loop body
+ // ---------------------------------------------------------------------------
+ 
++void GenerationService::wait_idle(int max_ms) {
++  if (max_ms <= 0) return;
++  std::unique_lock<std::mutex> lock(mutex_);
++  engine_cv_.wait_for(lock, std::chrono::milliseconds(max_ms), [this] {
++    return shutdown_ || failed_ || !pending_admissions_.empty() ||
++           !pending_adapter_ops_.empty() || !pending_cancels_.empty() ||
++           !pending_stops_.empty();
++  });
++}
++
+ bool GenerationService::engine_pass(const PreTickHook& pre_tick) {
    std::vector<PendingAdmission> admissions;
    std::vector<PendingCancel> cancels;
    std::vector<std::string> stops;
-+  std::vector<std::shared_ptr<PendingAdapterOp>> adapter_ops;
++  std::shared_ptr<PendingAdapterOp> active_adapter_op;
    {
      std::lock_guard<std::mutex> lock(mutex_);
      admissions.swap(pending_admissions_);
      cancels.swap(pending_cancels_);
      stops.swap(pending_stops_);
-+    adapter_ops.swap(pending_adapter_ops_);
++    // Process at most 1 adapter op per engine pass to keep journal records bounded.
++    if (!pending_adapter_ops_.empty()) {
++      active_adapter_op = std::move(pending_adapter_ops_.front());
++      pending_adapter_ops_.pop_front();
++      ++inflight_adapter_ops_;
++    }
    }
    // The arrival gather: requests sent together reach the engine a few
    // milliseconds apart (their HTTP parse and tokenization), and the first
-@@ -4511,9 +4946,41 @@ bool GenerationService::engine_pass(const PreTickHook& pre_tick) {
-       stops.insert(stops.end(), std::make_move_iterator(pending_stops_.begin()),
-                    std::make_move_iterator(pending_stops_.end()));
-       pending_stops_.clear();
-+      adapter_ops.insert(adapter_ops.end(), std::make_move_iterator(pending_adapter_ops_.begin()),
-+                         std::make_move_iterator(pending_adapter_ops_.end()));
-+      pending_adapter_ops_.clear();
+@@ -4514,6 +4992,25 @@ bool GenerationService::engine_pass(const PreTickHook& pre_tick) {
      }
    }
    PassEvents events;
-+  if (!adapter_ops.empty()) {
-+    for (auto& op_req : adapter_ops) {
-+      try {
-+        if (op_req->op.kind == dgpp::DsparkAdapterOp::Kind::kLoad) {
-+          engine_->load_dspark_adapter(op_req->op.tenant_id, op_req->op.adapter_id,
-+                                       op_req->op.sha256, op_req->op.m3da_bytes);
-+        } else {
-+          engine_->unload_dspark_adapter(op_req->op.tenant_id);
-+        }
-+        if (pre_tick) events.adapter_ops.push_back(op_req->op);
-+        op_req->status = engine_->dspark_adapter_status();
-+        op_req->status_code = 200;
-+      } catch (const std::exception& e) {
-+        op_req->status_code = 400;
-+        op_req->error_msg = e.what();
-+        op_req->error_code = "adapter_apply_failed";
++  if (active_adapter_op) {
++    try {
++      if (active_adapter_op->op.kind == dgpp::DsparkAdapterOp::Kind::kLoad) {
++        engine_->load_dspark_adapter(active_adapter_op->op.tenant_id,
++                                     active_adapter_op->op.adapter_id,
++                                     active_adapter_op->op.sha256,
++                                     active_adapter_op->op.m3da_bytes);
++      } else {
++        engine_->unload_dspark_adapter(active_adapter_op->op.tenant_id);
 +      }
++      if (pre_tick) events.adapter_ops.push_back(active_adapter_op->op);
++      active_adapter_op->status = engine_->dspark_adapter_status();
++      active_adapter_op->status_code = 200;
++    } catch (const std::exception& e) {
++      active_adapter_op->status_code = 400;
++      active_adapter_op->error_msg = e.what();
++      active_adapter_op->error_code = "adapter_apply_failed";
 +    }
-+    const dgpp::DsparkAdapterStatus latest_status = engine_->dspark_adapter_status();
-+    {
-+      std::lock_guard<std::mutex> lock(mutex_);
-+      adapter_status_ = latest_status;
-+      completed_adapter_ops_.insert(completed_adapter_ops_.end(),
-+                                    std::make_move_iterator(adapter_ops.begin()),
-+                                    std::make_move_iterator(adapter_ops.end()));
-+    }
-+    work_wakeup_();
-+    wakeup_();
 +  }
    bool rejected = false;
    for (auto& a : admissions) {
      bool admitted = false;
-@@ -4608,6 +5075,7 @@ bool GenerationService::engine_pass(const PreTickHook& pre_tick) {
+@@ -4594,7 +5091,38 @@ bool GenerationService::engine_pass(const PreTickHook& pre_tick) {
+     sched_.apply_disk_commits(events.disk_commits);
+   }
+   events.prefill_budget = sched_.next_prefill_budget();
+-  if (pre_tick) pre_tick(events);
++  if (pre_tick) {
++    try {
++      pre_tick(events);
++    } catch (...) {
++      // Deferring HTTP completion until after pre_tick guarantees callers never
++      // observe HTTP 200 when TP4 journal broadcast fails.
++      if (active_adapter_op) {
++        active_adapter_op->status_code = 503;
++        active_adapter_op->error_code = "fabric_broadcast_failed";
++        active_adapter_op->error_msg = "TP4 journal broadcast failed";
++        {
++          std::lock_guard<std::mutex> lock(mutex_);
++          completed_adapter_ops_.push_back(std::move(active_adapter_op));
++          --inflight_adapter_ops_;
++        }
++        work_wakeup_();
++        wakeup_();
++      }
++      throw;
++    }
++  }
++  if (active_adapter_op) {
++    const dgpp::DsparkAdapterStatus latest_status = engine_->dspark_adapter_status();
++    {
++      std::lock_guard<std::mutex> lock(mutex_);
++      adapter_status_ = latest_status;
++      completed_adapter_ops_.push_back(std::move(active_adapter_op));
++      --inflight_adapter_ops_;
++    }
++    work_wakeup_();
++    wakeup_();
++  }
+ 
+   const bool more = sched_.tick(events.prefill_budget);  // may throw on scheduler contract
+                                        // violations — the app treats
+@@ -4608,6 +5136,7 @@ bool GenerationService::engine_pass(const PreTickHook& pre_tick) {
      meters_ = sched_.meters();
      prefix_stats_ = engine_->prefix_engine_stats();
      disk_stats_ = engine_->disk_engine_stats();
@@ -7169,7 +7764,7 @@ index 203d1a3..8a2d535 100644
      meters_published_ = std::chrono::steady_clock::now();
      // The pass's decode steps, each at the pass's mean step time.
      const int64_t steps = meters_.decode_steps - observed_decode_steps_;
-@@ -4619,7 +5087,7 @@ bool GenerationService::engine_pass(const PreTickHook& pre_tick) {
+@@ -4619,7 +5148,7 @@ bool GenerationService::engine_pass(const PreTickHook& pre_tick) {
      observed_step_ms_ = meters_.step_ms;
      // One inter-token gap per request per pass that delivered its tokens.
      for (auto& r : records_) observe_token_pass(*r, meters_published_);
@@ -7178,7 +7773,7 @@ index 203d1a3..8a2d535 100644
    }
  }
  
-@@ -4636,6 +5104,13 @@ int GenerationService::begin_shutdown() {
+@@ -4636,6 +5165,13 @@ int GenerationService::begin_shutdown() {
      }
    }
    pending_admissions_.clear();
@@ -7192,15 +7787,25 @@ index 203d1a3..8a2d535 100644
    int interrupted = 0;
    for (auto& r : records_) {
      if (r->done || r->reject_overloaded || r->shutting_down) continue;
-@@ -4663,6 +5138,7 @@ bool GenerationService::drained() const {
+@@ -4652,6 +5188,7 @@ int GenerationService::begin_shutdown() {
+     ++interrupted;
+   }
+   lock.unlock();
++  engine_cv_.notify_all();
+   stop_preparation();
+   work_wakeup_();
+   wakeup_();
+@@ -4663,6 +5200,9 @@ bool GenerationService::drained() const {
    if (pending_file_count_.load() != 0) return false;
    if (preparation_count_.load() != 0) return false;
    if (!pending_admissions_.empty() || !pending_cancels_.empty()) return false;
-+  if (!pending_adapter_ops_.empty() || !completed_adapter_ops_.empty()) return false;
++  if (!pending_adapter_ops_.empty() || inflight_adapter_ops_ != 0 ||
++      !completed_adapter_ops_.empty())
++    return false;
    for (const auto& r : records_)
      if (r->writer != nullptr && !r->writer_dead) return false;  // an answer owed
    return true;
-@@ -4687,6 +5163,13 @@ int GenerationService::fail_engine(const std::string& what) {
+@@ -4687,6 +5227,13 @@ int GenerationService::fail_engine(const std::string& what) {
    }
    pending_admissions_.clear();
    pending_cancels_.clear();  // no pass will ever apply them
@@ -7214,19 +7819,30 @@ index 203d1a3..8a2d535 100644
    int interrupted = 0;
    for (auto& r : records_) {
      if (r->done || r->reject_overloaded || r->shutting_down || r->engine_failed)
+@@ -4708,6 +5255,7 @@ int GenerationService::fail_engine(const std::string& what) {
+     ++interrupted;
+   }
+   lock.unlock();
++  engine_cv_.notify_all();
+   stop_preparation();
+   work_wakeup_();
+   wakeup_();
 diff --git a/src/serve/generation_service.hpp b/src/serve/generation_service.hpp
-index 51565cc..530b44e 100644
+index 51565cc..875f2e9 100644
 --- a/src/serve/generation_service.hpp
 +++ b/src/serve/generation_service.hpp
-@@ -97,6 +97,7 @@
+@@ -95,8 +95,10 @@
+ #include <random>
+ #include <string>
  #include <thread>
++#include <unordered_map>
  #include <vector>
  
 +#include "engine/dspark_adapter.hpp"
  #include "loaders/minijson.hpp"
  #include "sched/scheduler.hpp"
  #include "text/call_text.hpp"
-@@ -123,6 +124,13 @@ class ModelFrontend {
+@@ -123,6 +125,13 @@ class ModelFrontend {
    virtual ~ModelFrontend() = default;
    // text -> token ids (the exact ByteLevel-BPE encode).
    virtual std::vector<int64_t> encode_text(std::string_view text) const = 0;
@@ -7240,17 +7856,19 @@ index 51565cc..530b44e 100644
    // ids -> bytes with special tokens skipped. Must equal the concatenation
    // of decode_ids({id}) for each id: streaming decodes only the new token.
    // Individual results may split UTF-8; the HTTP layer buffers those bytes.
-@@ -238,6 +246,9 @@ struct ServiceConfig {
+@@ -238,6 +247,11 @@ struct ServiceConfig {
    // The vocabulary bound for logit_bias ids: the model's
    // vocab_size; 0 refuses logit_bias (the bound is unknown).
    int64_t vocab_size = 0;
 +  // Active tokenizer FNV-1a64 revision hash (M3: reported by
 +  // /v1/internal/tokenize and verified against M3DA adapters).
 +  uint64_t vocab_hash = 0;
++  // Optional bearer token protecting /v1/internal/* routes (empty = disabled).
++  std::string internal_auth_token;
    // The request-context surface (review item 7, 2026-09-18): the rope ramp
    // this process serves with (engine.rope_scaling, absent = the
    // checkpoint's plain rope) and the two bounds on one request — the
-@@ -306,6 +317,9 @@ class GenerationService : public HttpHandler,
+@@ -306,6 +320,9 @@ class GenerationService : public HttpHandler,
      // reported, with the world's verdict, applied to the scheduler BEFORE
      // this tick on every rank (rank 0 collects, the record carries them).
      std::vector<dgpp::sched::Scheduler::DiskCommit> disk_commits;
@@ -7260,7 +7878,17 @@ index 51565cc..530b44e 100644
      // The prefix cache's decision digest after the previous tick (M7): the
      // record carries it so every peer compares before applying this one.
      bool has_prefix_digest = false;
-@@ -477,6 +491,7 @@ class GenerationService : public HttpHandler,
+@@ -328,6 +345,9 @@ class GenerationService : public HttpHandler,
+   // sleep when false; the pending-admission queue is drained first, so
+   // arrivals always make the next pass productive).
+   bool engine_pass(const PreTickHook& pre_tick = nullptr);
++  // Waits up to `max_ms` milliseconds for admissions, cancels, adapter ops,
++  // or shutdown to arrive (woken immediately on enqueue).
++  void wait_idle(int max_ms);
+   // The NVMe cold tier's hooks (issue #26), rank 0 of a fabric: `source`
+   // returns the commits ready for this pass (the world's verdicts the
+   // collector has assembled) and `sink` takes this rank's own completions
+@@ -477,6 +497,7 @@ class GenerationService : public HttpHandler,
      int completion_tokens = 0;   // summed over the choices
      int reasoning_tokens = 0;
      int cached_tokens = 0;       // choice 0's prefix-cache attach position
@@ -7268,19 +7896,20 @@ index 51565cc..530b44e 100644
      // Response-only timings, written on the engine thread under mutex_.
      // Prompt time is choice 0's admission to first token. Decode spans the
      // earliest first token to the last token across all choices.
-@@ -607,6 +622,11 @@ class GenerationService : public HttpHandler,
+@@ -607,6 +628,12 @@ class GenerationService : public HttpHandler,
    void route_health(HttpResponseWriter& w) const;
    void route_metrics(HttpResponseWriter& w);
    void route_metrics_prometheus(HttpResponseWriter& w);
-+  void route_dspark_adapter_status(HttpResponseWriter& w);
++  void route_dspark_adapter_status(const HttpRequest& req, HttpResponseWriter& w);
 +  void route_dspark_adapter_load(const HttpRequest& req, HttpResponseWriter& w);
 +  void route_dspark_adapter_unload(const HttpRequest& req, HttpResponseWriter& w);
 +  void route_tokenize(const HttpRequest& req, HttpResponseWriter& w);
++  bool check_internal_auth(const HttpRequest& req, HttpResponseWriter& w);
 +  void pump_adapter_ops();
    // Both metrics routes' live gauges (under mutex_): admissions whose
    // synchronous prefill has not returned count as active, requests still
    // waiting in the HTTP queue as queued.
-@@ -738,6 +758,7 @@ class GenerationService : public HttpHandler,
+@@ -738,6 +765,7 @@ class GenerationService : public HttpHandler,
      HttpResponseWriter* writer;
      bool chat;
      std::chrono::steady_clock::time_point arrived;
@@ -7288,28 +7917,40 @@ index 51565cc..530b44e 100644
      std::future<FileResponse> result;
      std::future<void> worker;  // joins before file_inputs_ is destroyed
    };
-@@ -762,9 +783,21 @@ class GenerationService : public HttpHandler,
+@@ -762,9 +790,25 @@ class GenerationService : public HttpHandler,
    struct PendingCancel {
      std::string scheduler_id;
    };
 +  struct PendingAdapterOp {
 +    uint64_t tag = 0;
-+    HttpResponseWriter* writer = nullptr;  // HTTP thread only; nulled in on_disconnect
 +    dgpp::DsparkAdapterOp op;
 +    int status_code = 200;
 +    std::string error_msg;
 +    std::string error_code;
 +    dgpp::DsparkAdapterStatus status;
 +  };
++  static constexpr size_t kMaxPendingAdapterOps = 4;
    std::vector<PendingAdmission> pending_admissions_;
    std::vector<PendingCancel> pending_cancels_;
    std::vector<std::string> pending_stops_;  // scheduler ids whose stop matched
-+  std::vector<std::shared_ptr<PendingAdapterOp>> pending_adapter_ops_;
++  std::deque<std::shared_ptr<PendingAdapterOp>> pending_adapter_ops_;
 +  std::vector<std::shared_ptr<PendingAdapterOp>> completed_adapter_ops_;
++  size_t inflight_adapter_ops_ = 0;
 +  dgpp::DsparkAdapterStatus adapter_status_;  // engine-published, mutex-guarded
++  // HTTP-thread-only map of active adapter-op connection writers, keyed by tag
++  // (erased immediately in on_disconnect so engine thread never holds a raw writer*).
++  std::unordered_map<uint64_t, HttpResponseWriter*> adapter_writers_;
    std::vector<std::shared_ptr<StreamRecord>> records_;
    dgpp::sched::Scheduler::Meters meters_;  // engine-published, mutex-guarded
    dgpp::sched::SchedulerEngine::PrefixEngineStats prefix_stats_;
+@@ -782,6 +826,7 @@ class GenerationService : public HttpHandler,
+   bool shutdown_ = false;
+   bool failed_ = false;      // fail_engine() happened
+   std::string failure_;      // its reason (the clients' message carries it)
++  std::condition_variable engine_cv_;
+   mutable std::mutex mutex_;
+ 
+   // HTTP-thread-only counters guarded by std::atomic where cross-thread.
 diff --git a/src/serve/responses.cpp b/src/serve/responses.cpp
 index 3b3aac1..f829576 100644
 --- a/src/serve/responses.cpp
@@ -7341,10 +7982,10 @@ index 32011ad..d43f97e 100644
    require(usage != std::string::npos &&
 diff --git a/tests/unit/dspark_adapter_test.cpp b/tests/unit/dspark_adapter_test.cpp
 new file mode 100644
-index 0000000..c42a808
+index 0000000..6789443
 --- /dev/null
 +++ b/tests/unit/dspark_adapter_test.cpp
-@@ -0,0 +1,1081 @@
+@@ -0,0 +1,1361 @@
 +// Unit & host-integration tests for Milestone 3:
 +//   - M3DA v1 binary codec & strict validation/rejection
 +//   - Zero-VRAM CPU-emulated in-place overlay apply + bit-exact base rollback
@@ -7865,6 +8506,57 @@ index 0000000..c42a808
 +    std::memcpy(b.data(), &h, sizeof(h));
 +    expect_reject(b, "w1_row_count > 8192");
 +  }
++  // P2: Flag bit set with zero row count must be rejected by both serialize and parse.
++  {
++    dgpp::DsparkAdapterOverlay empty_w1;
++    empty_w1.vocab_hash = 1;
++    empty_w1.vocab_size = 16;
++    empty_w1.markov_rank = 4;
++    empty_w1.hidden_size = 8;
++    empty_w1.flags = dgpp::kM3daFlagW1Rows;
++    bool ser_threw = false;
++    try {
++      (void)dgpp::serialize_m3da(empty_w1);
++    } catch (const std::invalid_argument&) {
++      ser_threw = true;
++    }
++    require(ser_threw, "serialize_m3da rejects w1 flag set with 0 rows");
++
++    std::string raw(dgpp::kM3daHeaderBytes, '\0');
++    dgpp::M3daHeader h{};
++    h.vocab_hash = 1;
++    h.vocab_size = 16;
++    h.markov_rank = 4;
++    h.hidden_size = 8;
++    h.flags = dgpp::kM3daFlagW2Rows;
++    h.w2_row_count = 0;
++    h.payload_fnv1a64 = dgpp::m3da_fnv1a64(nullptr, 0);
++    std::memcpy(raw.data(), &h, sizeof(h));
++    expect_reject(raw, "parse_m3da rejects w2 flag set with 0 rows");
++  }
++  // P0-6: NaN and +/-Inf BF16 must be rejected by BOTH serialize_m3da and parse_m3da.
++  for (uint16_t bad_bf16 : {uint16_t{0x7fc0u}, uint16_t{0x7f80u}, uint16_t{0xff80u}}) {
++    dgpp::DsparkAdapterOverlay bad_ov = ov;
++    bad_ov.w1_rows[0] = bad_bf16;
++    bool ser_threw = false;
++    try {
++      (void)dgpp::serialize_m3da(bad_ov);
++    } catch (const std::invalid_argument&) {
++      ser_threw = true;
++    }
++    require(ser_threw, "serialize_m3da rejects non-finite BF16");
++
++    // Inject non-finite BF16 directly into valid serialized bytes with recomputed checksum.
++    std::string b = bytes;
++    // conf_weight starts immediately at byte 48.
++    std::memcpy(b.data() + dgpp::kM3daHeaderBytes, &bad_bf16, sizeof(uint16_t));
++    dgpp::M3daHeader h{};
++    std::memcpy(&h, b.data(), sizeof(h));
++    h.payload_fnv1a64 = dgpp::m3da_fnv1a64(b.data() + dgpp::kM3daHeaderBytes,
++                                           b.size() - dgpp::kM3daHeaderBytes);
++    std::memcpy(b.data(), &h, sizeof(h));
++    expect_reject(b, "parse_m3da rejects non-finite BF16");
++  }
 +}
 +
 +// ---------------------------------------------------------------------------
@@ -8190,7 +8882,7 @@ index 0000000..c42a808
 +    return http_exchange(port, "GET " + path + " HTTP/1.1\r\nHost: localhost\r\n\r\n");
 +  };
 +
-+  // Initial GET status
++  // Initial GET status (P0-1: "loaded" is a JSON object keyed by tenant_id)
 +  {
 +    const std::string r = get("/v1/internal/dspark/adapter");
 +    require(http_status(r) == 200, "GET status 200");
@@ -8200,7 +8892,8 @@ index 0000000..c42a808
 +    require(pr.root.find("vocab_size")->as_int() == V, "vocab_size");
 +    require(pr.root.find("markov_rank")->as_int() == R, "markov_rank");
 +    require(pr.root.find("hidden_size")->as_int() == H, "hidden_size");
-+    require(pr.root.find("loaded")->items().empty(), "initially no adapters loaded");
++    require(pr.root.find("loaded")->is_object() && pr.root.find("loaded")->members().empty(),
++            "initially loaded is empty JSON object");
 +  }
 +
 +  // Load via data_b64
@@ -8213,32 +8906,50 @@ index 0000000..c42a808
 +    const std::string r = post("/v1/internal/dspark/adapter/load", body);
 +    require(http_status(r) == 200, "load via data_b64 200: " + r);
 +    const auto pr = dgpp::minijson::parse_document(http_body(r));
-+    require(pr.root.find("loaded")->items().size() == 1, "1 adapter loaded");
-+    require(pr.root.find("loaded")->items()[0].find("tenant_id")->as_string() == "tenant_a", "tenant_a loaded");
++    const auto* loaded = pr.root.find("loaded");
++    require(loaded && loaded->is_object() && loaded->members().size() == 1, "1 adapter loaded in object");
++    const auto* ta = loaded->find("tenant_a");
++    require(ta && ta->is_object(), "loaded['tenant_a'] object present");
++    require(ta->find("adapter_id")->as_string() == "a_v1", "adapter_id matches");
++    require(ta->find("has_confidence")->as_bool() == true, "has_confidence=true");
++    require(ta->find("has_norm")->as_bool() == true, "has_norm=true");
++    require(ta->find("w1_rows")->as_int() == 2 && ta->find("w2_rows")->as_int() == 2, "row counts");
 +  }
 +
-+  // Load __evo_eval__ via path
-+  TempDir tmp("http_adapter_path");
-+  const auto m3da_path = tmp.path / "eval.m3da";
-+  {
-+    std::ofstream out(m3da_path, std::ios::binary);
-+    out.write(bytes1.data(), static_cast<std::streamsize>(bytes1.size()));
-+  }
++  // Load __evo_eval__ via data_b64
 +  {
 +    const std::string body = "{\"tenant_id\":\"__evo_eval__\",\"adapter_id\":\"eval_v1\",\"sha256\":\"" + sha1 +
-+                             "\",\"path\":\"" + m3da_path.string() + "\"}";
++                             "\",\"data_b64\":\"" + dgpp::encode_base64(bytes1) + "\"}";
 +    const std::string r = post("/v1/internal/dspark/adapter/load", body);
-+    require(http_status(r) == 200, "load __evo_eval__ via path 200: " + r);
++    require(http_status(r) == 200, "load __evo_eval__ via data_b64 200: " + r);
 +    const auto pr = dgpp::minijson::parse_document(http_body(r));
-+    require(pr.root.find("loaded")->items().size() == 2, "2 adapters loaded");
++    require(pr.root.find("loaded")->members().size() == 2, "2 adapters loaded");
++    require(pr.root.find("loaded")->find("__evo_eval__") != nullptr, "__evo_eval__ keyed in loaded");
 +  }
 +
-+  // Rejections: bad sha256, wrong vocab_hash, wrong geometry, invalid tenant_id
++  // Rejections: path disabled (P0-4), bad sha256 without oracle leak (P0-4), vocab_hash=0 (P1-8),
++  // wrong vocab_hash, wrong geometry, invalid tenant_id
 +  {
++    const std::string path_req = "{\"tenant_id\":\"t\",\"adapter_id\":\"v1\",\"sha256\":\"" + sha1 +
++                                 "\",\"path\":\"/etc/passwd\"}";
++    require(http_status(post("/v1/internal/dspark/adapter/load", path_req)) == 400,
++            "path loading disabled -> 400");
++
 +    const std::string bad_sha = "{\"tenant_id\":\"t\",\"adapter_id\":\"v1\",\"sha256\":\"" +
 +                                std::string(64, '0') + "\",\"data_b64\":\"" +
 +                                dgpp::encode_base64(bytes1) + "\"}";
-+    require(http_status(post("/v1/internal/dspark/adapter/load", bad_sha)) == 400, "bad sha256 -> 400");
++    const std::string bad_sha_resp = post("/v1/internal/dspark/adapter/load", bad_sha);
++    require(http_status(bad_sha_resp) == 400, "bad sha256 -> 400");
++    require(bad_sha_resp.find(sha1) == std::string::npos,
++            "sha256 mismatch error must NOT echo actual_sha");
++
++    const auto zero_vh_ov = make_sample_overlay(0ull, V, R, H, {1}, {2}, 0.0f, 2);
++    const std::string zero_vh_bytes = dgpp::serialize_m3da(zero_vh_ov);
++    const std::string zero_vh_body = "{\"tenant_id\":\"t\",\"adapter_id\":\"v1\",\"sha256\":\"" +
++                                     dgpp::adapters::sha256(zero_vh_bytes) + "\",\"data_b64\":\"" +
++                                     dgpp::encode_base64(zero_vh_bytes) + "\"}";
++    require(http_status(post("/v1/internal/dspark/adapter/load", zero_vh_body)) == 400,
++            "vocab_hash=0 rejected when engine vocab_hash != 0");
 +
 +    const auto bad_vh_ov = make_sample_overlay(0x9999ull, V, R, H, {1}, {2}, 0.0f, 2);
 +    const std::string bad_vh_bytes = dgpp::serialize_m3da(bad_vh_ov);
@@ -8267,12 +8978,13 @@ index 0000000..c42a808
 +    const std::string r = post("/v1/internal/dspark/adapter/unload", "{\"tenant_id\":\"tenant_a\"}");
 +    require(http_status(r) == 200, "unload 200");
 +    const auto pr = dgpp::minijson::parse_document(http_body(r));
-+    require(pr.root.find("loaded")->items().size() == 1, "1 adapter left after unload");
-+    require(pr.root.find("loaded")->items()[0].find("tenant_id")->as_string() == "__evo_eval__",
++    const auto* loaded = pr.root.find("loaded");
++    require(loaded && loaded->is_object() && loaded->members().size() == 1, "1 adapter left after unload");
++    require(loaded->find("tenant_a") == nullptr && loaded->find("__evo_eval__") != nullptr,
 +            "__evo_eval__ still loaded");
 +  }
 +
-+  // POST /v1/internal/tokenize (with add_special_tokens false and true)
++  // POST /v1/internal/tokenize (with add_special_tokens false/true + 1 MiB cap P1-6)
 +  {
 +    const std::string r1 = post("/v1/internal/tokenize", "{\"text\":\"AB\",\"add_special_tokens\":false}");
 +    require(http_status(r1) == 200, "tokenize false 200");
@@ -8290,12 +9002,165 @@ index 0000000..c42a808
 +    require(p2.root.find("count")->as_int() == 3 &&
 +                p2.root.find("tokens")->items()[0].as_int() == 1,
 +            "add_special_tokens=true prepends BOS");
++
++    const std::string big_body = "{\"text\":\"" + std::string(1024u * 1024u + 1u, 'x') + "\"}";
++    require(http_status(post("/v1/internal/tokenize", big_body)) == 400,
++            "tokenize > 1 MiB rejected with 400");
 +  }
 +
 +  stop_eng.store(true);
 +  eng_t.join();
 +  http.stop();
 +  http_t.join();
++}
++
++// ---------------------------------------------------------------------------
++// 6b. P0-3 Disconnect During In-Flight Adapter Op, P0-4 Internal Bearer Auth,
++//     P0-5 Deferred HTTP 200 Until After pre_tick Broadcast, P1-8 WorldSettings
++// ---------------------------------------------------------------------------
++
++DGPP_TEST(dspark_adapter_auth_disconnect_and_pretick_failure_safety) {
++  constexpr uint32_t V = 64, R = 16, H = 32;
++  constexpr uint64_t kVocabHash = 0x1122334455667788ull;
++
++  // P1-8: WorldSettings tokenizer_vocab_hash journal codec roundtrip.
++  {
++    dgpp::serve::WorldSettings ws;
++    ws.version = "0.3.4";
++    ws.model = "ergo";
++    ws.checkpoint = "/ckpt";
++    ws.world = 4;
++    ws.fabric_port = 29970;
++    ws.max_concurrency = 4;
++    ws.kv_capacity = 8192;
++    ws.default_max_tokens = 256;
++    ws.queue_limit = 64;
++    ws.admission = "full";
++    ws.tokenizer_vocab_hash = kVocabHash;
++    const auto dec = dgpp::serve::decode_journal_line(dgpp::serve::encode_journal_settings(ws));
++    require(dec.settings && dec.world_settings.tokenizer_vocab_hash == kVocabHash,
++            "WorldSettings tokenizer_vocab_hash journal roundtrip");
++  }
++
++  // P0-4: Internal Bearer Auth (401 on missing/wrong token, 200 on valid Bearer token).
++  {
++    FakeDsparkEngine engine(2, V, R, H, 0, 1, kVocabHash);
++    TokenizeTestFrontend frontend;
++    dgpp::serve::ServiceConfig scfg;
++    scfg.model_id = "ergo-auth";
++    scfg.vocab_size = V;
++    scfg.vocab_hash = kVocabHash;
++    scfg.internal_auth_token = "super-secret-m3-token";
++    scfg.admission_gather_ms = 0;
++    dgpp::serve::GenerationService svc(scfg, &engine, &frontend, {});
++    dgpp::serve::HttpServer http(0, &svc, 16, "127.0.0.1");
++    const uint16_t port = http.port();
++    std::thread http_t([&] { http.serve(); });
++    std::atomic<bool> stop_eng{false};
++    std::thread eng_t([&] {
++      while (!stop_eng.load()) {
++        if (!svc.engine_pass()) svc.wait_idle(5);
++      }
++    });
++
++    const auto ov = make_sample_overlay(kVocabHash, V, R, H, {1}, {2}, 0.0f, 1);
++    const std::string m3da = dgpp::serialize_m3da(ov);
++    const std::string load_body = "{\"tenant_id\":\"t1\",\"adapter_id\":\"v1\",\"sha256\":\"" +
++                                  dgpp::adapters::sha256(m3da) + "\",\"data_b64\":\"" +
++                                  dgpp::encode_base64(m3da) + "\"}";
++
++    // Missing Authorization -> 401 on ALL 4 internal endpoints
++    require(http_status(http_exchange(port, "GET /v1/internal/dspark/adapter HTTP/1.1\r\nHost: localhost\r\n\r\n")) == 401,
++            "GET adapter missing auth -> 401");
++    require(http_status(http_exchange(port, "POST /v1/internal/dspark/adapter/load HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
++                                                std::to_string(load_body.size()) + "\r\n\r\n" + load_body)) == 401,
++            "POST load missing auth -> 401");
++    require(http_status(http_exchange(port, "POST /v1/internal/dspark/adapter/unload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 18\r\n\r\n{\"tenant_id\":\"t1\"}")) == 401,
++            "POST unload missing auth -> 401");
++    require(http_status(http_exchange(port, "POST /v1/internal/tokenize HTTP/1.1\r\nHost: localhost\r\nContent-Length: 13\r\n\r\n{\"text\":\"hi\"}")) == 401,
++            "POST tokenize missing auth -> 401");
++    // Wrong Bearer token -> 401
++    require(http_status(http_exchange(port, "GET /v1/internal/dspark/adapter HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong\r\n\r\n")) == 401,
++            "wrong Bearer token -> 401");
++    // Valid Bearer token -> 200
++    require(http_status(http_exchange(port, "GET /v1/internal/dspark/adapter HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer super-secret-m3-token\r\n\r\n")) == 200,
++            "valid Bearer token GET -> 200");
++    require(http_status(http_exchange(port, "POST /v1/internal/tokenize HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer super-secret-m3-token\r\nContent-Length: 13\r\n\r\n{\"text\":\"hi\"}")) == 200,
++            "valid Bearer token tokenize -> 200");
++
++    stop_eng.store(true);
++    svc.begin_shutdown();
++    eng_t.join();
++    http.stop();
++    http_t.join();
++  }
++
++  // P0-3 (client disconnect during in-flight adapter op -> zero UAF) &
++  // P0-5 (pre_tick failure -> HTTP 503, NEVER HTTP 200).
++  {
++    FakeDsparkEngine engine(2, V, R, H, 0, 1, kVocabHash);
++    TokenizeTestFrontend frontend;
++    dgpp::serve::ServiceConfig scfg;
++    scfg.model_id = "ergo-uaf";
++    scfg.vocab_size = V;
++    scfg.vocab_hash = kVocabHash;
++    scfg.admission_gather_ms = 0;
++    dgpp::serve::GenerationService svc(scfg, &engine, &frontend, {});
++    dgpp::serve::HttpServer http(0, &svc, 16, "127.0.0.1");
++    const uint16_t port = http.port();
++    std::thread http_t([&] { http.serve(); });
++
++    const auto ov = make_sample_overlay(kVocabHash, V, R, H, {1}, {2}, 0.0f, 3);
++    const std::string m3da = dgpp::serialize_m3da(ov);
++    const std::string load_body = "{\"tenant_id\":\"disc_t\",\"adapter_id\":\"v1\",\"sha256\":\"" +
++                                  dgpp::adapters::sha256(m3da) + "\",\"data_b64\":\"" +
++                                  dgpp::encode_base64(m3da) + "\"}";
++    const std::string raw_req = "POST /v1/internal/dspark/adapter/load HTTP/1.1\r\nHost: localhost\r\n"
++                                "Content-Length: " + std::to_string(load_body.size()) + "\r\n\r\n" +
++                                load_body;
++
++    // 1. Send load request and immediately close socket BEFORE engine_pass() runs.
++    {
++      const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
++      require(fd >= 0, "socket ok");
++      sockaddr_in addr{};
++      addr.sin_family = AF_INET;
++      addr.sin_port = htons(port);
++      addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++      require(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0, "connect ok");
++      require(::send(fd, raw_req.data(), raw_req.size(), 0) == static_cast<ssize_t>(raw_req.size()),
++              "send ok");
++      std::this_thread::sleep_for(std::chrono::milliseconds(30));
++      ::close(fd);  // disconnect client while op is queued/in-flight!
++    }
++    // Wait so HttpServer handles disconnect & frees Conn, THEN run engine_pass!
++    std::this_thread::sleep_for(std::chrono::milliseconds(40));
++    svc.engine_pass();
++    std::this_thread::sleep_for(std::chrono::milliseconds(40));
++    require(svc.drained(), "service drained cleanly with zero UAF after in-flight disconnect");
++
++    // 2. P0-5: pre_tick throws -> client MUST receive HTTP 503, NEVER HTTP 200.
++    std::string resp_503;
++    std::thread client_t([&] { resp_503 = http_exchange(port, raw_req); });
++    std::this_thread::sleep_for(std::chrono::milliseconds(40));
++    bool pre_tick_threw = false;
++    try {
++      svc.engine_pass([](const dgpp::serve::GenerationService::PassEvents&) {
++        throw std::runtime_error("simulated TP4 peer disconnect during broadcast");
++      });
++    } catch (const std::runtime_error&) {
++      pre_tick_threw = true;
++    }
++    require(pre_tick_threw, "engine_pass propagated pre_tick failure");
++    client_t.join();
++    require(http_status(resp_503) == 503,
++            "P0-5: client got HTTP 503 (never 200) when pre_tick broadcast failed: " + resp_503);
++    require(resp_503.find("fabric_broadcast_failed") != std::string::npos,
++            "error code is fabric_broadcast_failed");
++
++    http.stop();
++    http_t.join();
++  }
 +}
 +
 +// ---------------------------------------------------------------------------
@@ -8402,7 +9267,8 @@ index 0000000..c42a808
 +            "bit-exact restore after trained M3DA");
 +  }
 +
-+  // Verify --resume checkpointing continues cleanly across staged runs.
++  // Verify --resume checkpointing continues cleanly across staged runs AND
++  // handles evolving trace vocabulary (P1-3).
 +  const auto ckpt_path = tmp.path / "resume.ckpt.json";
 +  const auto out_resumed = tmp.path / "resumed.m3da";
 +  dgpp::DsparkTrainerConfig half1 = cfg;
@@ -8415,14 +9281,69 @@ index 0000000..c42a808
 +  require(r1.steps_completed == 5 && std::filesystem::is_regular_file(ckpt_path),
 +          "first stage wrote resume checkpoint");
 +
++  // Append a new trace with previously unseen token IDs to verify flexible --resume!
++  {
++    std::ofstream append_tr(traces_path, std::ios::app);
++    append_tr << "{\"tokens\":[40,41,42,43,40,41]}\n";
++  }
 +  dgpp::DsparkTrainerConfig half2 = half1;
 +  half2.steps = 40;
 +  const auto r2 = dgpp::train_dspark_adapter(half2);
-+  require(r2.steps_completed == 40, "resumed to 40 steps");
++  require(r2.steps_completed == 40, "resumed to 40 steps with evolved vocabulary");
 +  require(r2.loss_after < r1.loss_after,
 +          "resumed stage reduced loss further (r1=" + std::to_string(r1.loss_after) +
 +              " r2=" + std::to_string(r2.loss_after) + ")");
 +  require(r2.loss_after < r1.loss_before * 0.5, "resumed run achieved strong loss reduction");
++
++  // P0-2: Real TraceVault nested JSONL format + final_step report field + sharded index.json (P1-2).
++  {
++    const auto shard_dir = tmp.path / "sharded_dspark";
++    std::filesystem::create_directories(shard_dir);
++    write_synthetic_dspark_safetensors(shard_dir / "model-00001-of-00002.safetensors", V, R, H, -0.5f);
++    {
++      std::ofstream idx(shard_dir / "model.safetensors.index.json");
++      idx << "{\"weight_map\":{"
++          << "\"markov_head.markov_w1.weight\":\"model-00001-of-00002.safetensors\","
++          << "\"markov_head.markov_w2.weight\":\"model-00001-of-00002.safetensors\","
++          << "\"confidence_head.proj.weight\":\"model-00001-of-00002.safetensors\","
++          << "\"confidence_head.proj.bias\":\"model-00001-of-00002.safetensors\","
++          << "\"norm.weight\":\"model-00001-of-00002.safetensors\","
++          << "\"layers.0.self_attn.q_proj.weight\":\"nonexistent-unused-shard.safetensors\""
++          << "}}";
++    }
++    const auto tv_traces = tmp.path / "tracevault.jsonl";
++    {
++      std::ofstream out(tv_traces);
++      for (int i = 0; i < 6; ++i) {
++        out << "{\"trace\":{\"prompt_preview\":\" 東京 12\",\"response_text\":\" a's 東京 12 a's\"},"
++            << "\"mirage_spec\":{\"rejected_positions\":3,\"generated_tokens\":8,\"verify_steps\":4}}\n";
++      }
++    }
++    const auto tv_out = tmp.path / "tv.m3da";
++    const auto tv_rep_path = tmp.path / "tv_report.json";
++    dgpp::DsparkTrainerConfig tv_cfg;
++    tv_cfg.base_safetensors = shard_dir.string();
++    tv_cfg.tokenizer_path = tok_path;
++    tv_cfg.traces_path = tv_traces.string();
++    tv_cfg.output_path = tv_out.string();
++    tv_cfg.report_path = tv_rep_path.string();
++    tv_cfg.steps = 30;
++    tv_cfg.lr = 0.08f;
++    tv_cfg.l2 = 0.005f;
++    tv_cfg.max_rows = 64;
++    tv_cfg.neg_samples = 8;
++    tv_cfg.threads = 2;
++    tv_cfg.install_signal_handlers = false;
++    const auto tv_rep = dgpp::train_dspark_adapter(tv_cfg);
++    require(tv_rep.transitions > 0 && tv_rep.unique_bigrams > 0, "TraceVault nested lines extracted bigrams");
++    require(tv_rep.loss_after < tv_rep.loss_before * 0.5, "TraceVault nested loss dropped significantly");
++    std::ifstream rin(tv_rep_path);
++    const std::string rjson((std::istreambuf_iterator<char>(rin)), {});
++    const auto rdoc = dgpp::minijson::parse_document(rjson);
++    require(rdoc.root.find("final_step")->as_int() == 30 &&
++                rdoc.root.find("steps_completed")->as_int() == 30,
++            "report contains both final_step and steps_completed");
++  }
 +}
 +
 +}  // namespace
