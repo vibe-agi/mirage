@@ -394,6 +394,19 @@ def _is_mid_conversation(req_json: dict[str, Any] | None) -> bool:
     return non_sys >= 3
 
 
+def _sanitize_cache_key(val: Any) -> str:
+    """Return a wire-safe printable-ASCII prompt_cache_key (1..256 chars, no CR/LF/NUL/non-ASCII)."""
+    if not isinstance(val, str):
+        return ""
+    s = val.strip()
+    if not s:
+        return ""
+    if all(0x21 <= ord(ch) <= 0x7E for ch in s):
+        return s[:256]
+    # Non-ASCII or whitespace/control chars: hash deterministically so HTTP headers never fail latin-1/CRLF
+    return f"mirage:key:{hashlib.sha256(s.encode('utf-8', errors='replace')).hexdigest()[:24]}"
+
+
 def derive_head_prefix_cache_key(
     tenant_id: str,
     model_family: str,
@@ -406,23 +419,38 @@ def derive_head_prefix_cache_key(
     """
     if not isinstance(req_json, dict):
         return ""
-    existing = req_json.get("prompt_cache_key")
-    if isinstance(existing, str) and existing.strip():
-        return existing.strip()[:256]
-    parts: list[str] = []
+    existing = _sanitize_cache_key(req_json.get("prompt_cache_key"))
+    if existing:
+        return existing
+    hasher = hashlib.sha256()
+    has_part = False
+
+    def _feed(text: str) -> None:
+        nonlocal has_part
+        s = text.strip()
+        if not s:
+            return
+        if s.lstrip().startswith("x-anthropic-billing-header:"):
+            lines = [ln for ln in s.splitlines() if not ln.lstrip().startswith("x-anthropic-billing-header:")]
+            s = "\n".join(lines).strip()
+            if not s:
+                return
+        if has_part:
+            hasher.update(b"\n\x1f\n")
+        hasher.update(s.encode("utf-8", errors="replace"))
+        has_part = True
+
     # Anthropic `system` or OpenAI /v1/responses `instructions`
     for sk in ("system", "instructions"):
         sv = req_json.get(sk)
-        if isinstance(sv, str) and sv.strip():
-            parts.append(sv.strip())
+        if isinstance(sv, str):
+            _feed(sv)
         elif isinstance(sv, list):
             for blk in sv[:32]:
-                if isinstance(blk, str) and blk.strip():
-                    parts.append(blk.strip())
-                elif isinstance(blk, dict):
-                    txt = blk.get("text")
-                    if isinstance(txt, str) and txt.strip() and not txt.lstrip().startswith("x-anthropic-billing-header:"):
-                        parts.append(txt.strip())
+                if isinstance(blk, str):
+                    _feed(blk)
+                elif isinstance(blk, dict) and isinstance(blk.get("text"), str):
+                    _feed(blk["text"])
     # OpenAI system / developer leading messages
     msgs = req_json.get("messages")
     if isinstance(msgs, list):
@@ -432,23 +460,23 @@ def derive_head_prefix_cache_key(
             if m.get("role") not in ("system", "developer"):
                 break
             mc = m.get("content")
-            if isinstance(mc, str) and mc.strip():
-                parts.append(mc.strip())
+            if isinstance(mc, str):
+                _feed(mc)
             elif isinstance(mc, list):
                 for blk in mc[:32]:
-                    if isinstance(blk, dict) and isinstance(blk.get("text"), str) and blk["text"].strip():
-                        parts.append(blk["text"].strip())
+                    if isinstance(blk, dict) and isinstance(blk.get("text"), str):
+                        _feed(blk["text"])
     # Tool definitions (names + parameter schemas are identical across subagents)
     tools = req_json.get("tools") or req_json.get("functions")
     if isinstance(tools, list) and tools:
         try:
-            parts.append(json.dumps(tools, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
+            _feed(json.dumps(tools, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
         except (TypeError, ValueError):
-            parts.append(f"tools:{len(tools)}")
-    if not parts:
+            _feed(f"tools:{len(tools)}")
+    if not has_part:
         return ""
-    h = hashlib.sha256("\n\x1f\n".join(parts).encode("utf-8")).hexdigest()[:16]
-    safe_tid = "".join(c if c.isalnum() or c in "-_." else "_" for c in (tenant_id or "shared"))[:32] or "shared"
+    h = hasher.hexdigest()[:16]
+    safe_tid = "".join(c if c.isalnum() or c in "-_." else "_" for c in (tenant_id or "shared"))[:48] or "shared"
     safe_fam = "".join(c if c.isalnum() or c in "-_." else "_" for c in (model_family or "generic"))[:24] or "generic"
     return f"mirage:{safe_tid}:{safe_fam}:{h}"
 
@@ -921,11 +949,18 @@ def make_gateway_server(
                 method == "POST" and endpoint == "/v1/messages" and req_json is not None and prefer_translate
             )
 
+            # Only inject JSON prompt_cache_key into `dgpp-serve` recipes (Ergo & dgpp EXL3 DeepSeek);
+            # never pollute vLLM (`glm53_flash`) or Rust `deepseek_v41_agent` slot affinity!
             is_dgpp_engine = bool(
-                model_family in ("ergo", "deepseek_v41")
+                model_family == "ergo"
                 or (isinstance(active_rcp, dict) and (active_rcp.get("deploy") or {}).get("metrics_path") == "/metrics/prometheus")
             )
-            client_hdr_cache_key = (self.headers.get("X-Prompt-Cache-Key") or "").strip()[:256]
+            client_hdr_cache_key = _sanitize_cache_key(self.headers.get("X-Prompt-Cache-Key"))
+            has_valid_json_key = (
+                isinstance(req_json, dict)
+                and isinstance(req_json.get("prompt_cache_key"), str)
+                and bool(req_json["prompt_cache_key"].strip())
+            )
             auto_cache_key = ""
             if is_inference and req_json is not None:
                 auto_cache_key = client_hdr_cache_key or derive_head_prefix_cache_key(eff_tid, model_family, req_json)
@@ -934,7 +969,8 @@ def make_gateway_server(
                     and is_dgpp_engine
                     and not translate_anthropic
                     and endpoint in ("/v1/chat/completions", "/v1/completions", "/v1/responses")
-                    and not req_json.get("prompt_cache_key")
+                    and not has_valid_json_key
+                    and ("prompt_cache_key" not in req_json or req_json.get("prompt_cache_key") is None)
                 ):
                     req_json["prompt_cache_key"] = auto_cache_key
                     body_bytes = json.dumps(req_json, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -946,7 +982,7 @@ def make_gateway_server(
                         default_model=served_model or req_model,
                         override_model=upstream_model or served_model,
                     )
-                    if auto_cache_key and is_dgpp_engine and not oai_req.get("prompt_cache_key"):
+                    if auto_cache_key and is_dgpp_engine and not (isinstance(oai_req.get("prompt_cache_key"), str) and oai_req["prompt_cache_key"].strip()):
                         oai_req["prompt_cache_key"] = auto_cache_key
                     return (
                         "/v1/chat/completions",
@@ -957,13 +993,13 @@ def make_gateway_server(
             fwd_headers: dict[str, str] = {}
             for k, v in self.headers.items():
                 kl = k.lower()
-                if kl in _HOP_BY_HOP or kl in ("authorization", "x-api-key", "x-mirage-tenant", "x-mirage-learning-mode"):
+                if kl in _HOP_BY_HOP or kl in ("authorization", "x-api-key", "x-mirage-tenant", "x-mirage-learning-mode", "x-prompt-cache-key"):
                     continue
                 fwd_headers[k] = v
             fwd_headers["X-Mirage-Learning-Mode"] = learning_mode
             if learning_mode != "off":
                 fwd_headers["X-Mirage-Tenant"] = eff_tid
-            if auto_cache_key and not client_hdr_cache_key:
+            if auto_cache_key:
                 fwd_headers["X-Prompt-Cache-Key"] = auto_cache_key
             up_key = gw.upstream_key()
             if up_key:

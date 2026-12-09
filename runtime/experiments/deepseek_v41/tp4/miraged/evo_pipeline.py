@@ -245,6 +245,7 @@ class TraceVault:
         clean_trace = redact_obj(trace_payload or {})
         entry = {
             "sample_id": res["id"],
+            "ts": float(res.get("ts") or time.time()),
             "tenant_id": eff_tenant,
             "session_id": session_id,
             "model_family": model_family,

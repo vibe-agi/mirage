@@ -25,6 +25,8 @@ from .tenants import TenantError
 
 CONTROL_HEADER = "X-Mirage-Control"
 MAX_BODY_BYTES = 65536
+MAX_LARGE_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB cap for 63x256 router-stats ingest & log import
+_LARGE_BODY_PATHS = frozenset({"/api/router-stats/ingest", "/api/router-stats/import-logs"})
 UI_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui")
 
 
@@ -58,7 +60,7 @@ def make_handler(daemon: MirageDaemon):
             self.end_headers()
             self.wfile.write(raw)
 
-        def _read_json(self) -> tuple[int | None, dict[str, Any] | None]:
+        def _read_json(self, *, max_bytes: int = MAX_BODY_BYTES) -> tuple[int | None, dict[str, Any] | None]:
             if self.headers.get(CONTROL_HEADER) != "1":
                 return 403, {"error": f"missing {CONTROL_HEADER}: 1 header"}
             ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
@@ -68,8 +70,8 @@ def make_handler(daemon: MirageDaemon):
                 length = int(self.headers.get("Content-Length") or "0")
             except ValueError:
                 return 400, {"error": "invalid Content-Length"}
-            if length < 0 or length > MAX_BODY_BYTES:
-                return 413, {"error": f"request body exceeds {MAX_BODY_BYTES} bytes"}
+            if length < 0 or length > max_bytes:
+                return 413, {"error": f"request body exceeds {max_bytes} bytes"}
             if length == 0:
                 return None, {}
             try:
@@ -133,7 +135,8 @@ def make_handler(daemon: MirageDaemon):
 
         def do_POST(self) -> None:
             parsed = urllib.parse.urlsplit(self.path)
-            err, body = self._read_json()
+            cap = MAX_LARGE_BODY_BYTES if parsed.path in _LARGE_BODY_PATHS else MAX_BODY_BYTES
+            err, body = self._read_json(max_bytes=cap)
             if err is not None:
                 return self._send_json(err, body)
             assert body is not None
@@ -175,9 +178,9 @@ def make_handler(daemon: MirageDaemon):
                 self._send_json(exc.status_code, {"error": str(exc), **extra})
             except PermissionError as exc:
                 self._send_json(403, {"error": str(exc)})
-            except KeyError as exc:
+            except (KeyError, FileNotFoundError) as exc:
                 self._send_json(404, {"error": str(exc)})
-            except (ValueError, TypeError) as exc:
+            except (ValueError, TypeError, OverflowError) as exc:
                 self._send_json(400, {"error": str(exc)})
             except RuntimeError as exc:
                 self._send_json(409, {"error": str(exc)})
@@ -648,7 +651,7 @@ def make_handler(daemon: MirageDaemon):
                     "memories": daemon.expert_memory.summary(tid),
                     "runtime_adapters": daemon.dspark_runtime_status() if family == "ergo" else {"supported": False},
                     "router_stats": daemon.router_telemetry.build_readiness_report(model_family=family),
-                    "rsi_runs": daemon.trajectory_rsi.list_runs(tenant_id=tid, limit=10),
+                    "rsi_runs": daemon.trajectory_rsi.list_runs(tenant_id=daemon.resolve_effective_rsi_tenant(tid), limit=10),
                     "tenants": daemon.tenants.list_tenants(),
                     "runs": daemon.evolution.list_runs(tenant_id=None if (query.get("all_tenants") or ["1"])[0] == "1" else tid, limit=30),
                     "watchdogs": daemon.evolution.list_watchdogs(limit=20),
@@ -924,6 +927,8 @@ def make_handler(daemon: MirageDaemon):
                 return 201, {"window": res}
 
             if method == "POST" and path == "/api/router-stats/import-logs":
+                if not daemon.control_enabled:
+                    raise PermissionError("control mutations disabled (--read-only)")
                 recs = body.get("records")
                 src_path = body.get("source_path")
                 if recs is not None and not isinstance(recs, list):
@@ -938,9 +943,10 @@ def make_handler(daemon: MirageDaemon):
 
             # --- S4.1 Trajectory-Level Regularized RSI ---
             if method == "GET" and path == "/api/evolution/rsi":
-                tid = (query.get("tenant_id") or [None])[0]
+                raw_tid = (query.get("tenant_id") or [None])[0]
+                eff_tid = daemon.resolve_effective_rsi_tenant(raw_tid) if raw_tid else None
                 limit = int((query.get("limit") or ["20"])[0])
-                return 200, {"rsi_runs": daemon.trajectory_rsi.list_runs(tenant_id=tid, limit=limit)}
+                return 200, {"rsi_runs": daemon.trajectory_rsi.list_runs(tenant_id=eff_tid, limit=limit)}
 
             if method == "POST" and path == "/api/evolution/rsi/run":
                 tid = str(body.get("tenant_id") or "shared")

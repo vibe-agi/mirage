@@ -53,20 +53,21 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), "[REDACTED_AWS_KEY]"),
     (re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"), "[REDACTED_GCP_KEY]"),
     (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"), "[REDACTED_SLACK_TOKEN]"),
+    (re.compile(r"\bnvapi-[A-Za-z0-9_-]{20,}\b"), "[REDACTED_NVAPI_KEY]"),
     (re.compile(r"\beyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{8,}\b"), "[REDACTED_JWT]"),
-    (re.compile(r"(?i)\b((?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]{12,}"), r"\1[REDACTED_TOKEN]"),
-    (re.compile(r"(https?://[^/\s:@]{1,64}:)[^/\s@]{4,}(@)"), r"\1[REDACTED]\2"),
-    # Quoted value (JSON or shell/env): e.g. "password": "secret123" or DB_PASSWORD="secret123"
+    (re.compile(r"(?i)\b((?:Bearer|Basic|Token)\s+)[A-Za-z0-9._~+/=-]{12,}"), r"\1[REDACTED_TOKEN]"),
+    (re.compile(r"([a-z][a-z0-9+.-]{1,16}://[^/\s:@]{1,64}:)[^/\s@]{4,}(@)"), r"\1[REDACTED]\2"),
+    # Quoted value (JSON or shell/env): anchored with \b + bounded prefix prevents ReDoS on long base64/hex strings
     (
         re.compile(
-            r"(?i)((?:[A-Za-z0-9_]*?(?:api[_-]?key|auth[_-]?token|access[_-]?token|password|passwd|secret))['\"]?\s*[:=]\s*)(['\"])([^\s'\",;}{]{6,})\2"
+            r"(?i)\b([A-Za-z0-9_]{0,32}(?:api[_-]?key|auth[_-]?token|access[_-]?token|password|passwd|secret)['\"]?\s*[:=]\s*)(['\"])([^\s'\",;}{]{6,})\2"
         ),
         r"\1\2[REDACTED]\2",
     ),
-    # Unquoted value: e.g. DB_PASSWORD=secret123 (stops cleanly before quotes/delimiters so enclosing JSON stays valid)
+    # Unquoted value: anchored with \b + bounded prefix prevents ReDoS
     (
         re.compile(
-            r"(?i)((?:[A-Za-z0-9_]*?(?:api[_-]?key|auth[_-]?token|access[_-]?token|password|passwd|secret))\s*[:=]\s*)([^\s'\",;}{]{6,})"
+            r"(?i)\b([A-Za-z0-9_]{0,32}(?:api[_-]?key|auth[_-]?token|access[_-]?token|password|passwd|secret)\s*[:=]\s*)([^\s'\",;}{]{6,})"
         ),
         r"\1[REDACTED]",
     ),

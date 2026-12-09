@@ -329,16 +329,24 @@ class MirageDaemon:
         self.dspark_runtime = client
         self.evaluator.runtime_client = client
         self._dspark_runtime_custom = True
-        if hasattr(client, "base_url"):
-            self.router_telemetry.runtime_base_url = client.base_url
+        if hasattr(client, "host") and hasattr(client, "port"):
+            self.router_telemetry.set_runtime_url(f"http://{client.host}:{client.port}")
         self._invalidate_dspark_status_cache()
+
+    def resolve_effective_rsi_tenant(self, tenant_id: str) -> str:
+        tid = (str(tenant_id) or "shared").strip() or "shared"
+        if tid != "shared":
+            t_rec = self.tenants.get(tid)
+            if t_rec is not None and t_rec.get("learning_mode") == "shared":
+                return "shared"
+        return tid
 
     def run_trajectory_rsi(
         self,
         *,
         tenant_id: str = "shared",
         dry_run: bool = False,
-        max_traces: int = 2000,
+        max_traces: int = 1600,
         actor: str = "operator",
     ) -> dict[str, Any]:
         """Run an offline S4.1 Trajectory RSI cycle over a tenant's TraceVault traces."""
@@ -347,16 +355,20 @@ class MirageDaemon:
             t_rec = self.tenants.get(tid)
             if t_rec is None:
                 raise KeyError(f"tenant not found: {tid}")
+            if t_rec.get("status") != "active":
+                raise PermissionError(f"tenant '{tid}' is disabled")
             if t_rec.get("learning_mode") == "off":
                 raise ValueError(f"tenant '{tid}' has learning_mode=off; enable isolated or shared first")
             if t_rec.get("learning_mode") == "shared":
                 tid = "shared"
-        per_bucket = max(10, min(int(max_traces), 5000) // 4)
+        capped = max(16, min(int(max_traces), 2000))
+        families = ("ergo", "deepseek_v41", "glm53_flash", "generic")
+        per_bucket = max(10, capped // len(families))
         all_traces: list[dict[str, Any]] = []
-        for fam in ("ergo", "deepseek_v41", "glm53_flash", "generic"):
-            for sp in ("train_pool", "recent_heldout"):
-                all_traces.extend(self.traces.read_split(tid, fam, sp, limit=per_bucket))
-        return self.trajectory_rsi.run_cycle(tenant_id=tid, traces=all_traces, dry_run=dry_run, actor=actor)
+        # Read strictly from `train_pool` so M4's `recent_heldout` split stays untouched
+        for fam in families:
+            all_traces.extend(self.traces.read_split(tid, fam, "train_pool", limit=per_bucket))
+        return self.trajectory_rsi.run_cycle(tenant_id=tid, traces=all_traces[:capped], dry_run=dry_run, actor=actor)
 
     def _dspark_runtime_enabled(self) -> bool:
         return bool(self.collect or self._dspark_runtime_custom)

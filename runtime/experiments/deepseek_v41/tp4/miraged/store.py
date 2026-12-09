@@ -401,7 +401,7 @@ CREATE TABLE IF NOT EXISTS router_expert_windows (
     decode_tokens INTEGER NOT NULL DEFAULT 0,
     payload_zlib BLOB NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_router_windows_family_ts ON router_expert_windows(model_family, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_router_windows_family_ts ON router_expert_windows(model_family, ts DESC, id DESC);
 
 CREATE TABLE IF NOT EXISTS rsi_runs (
     rsi_run_id TEXT PRIMARY KEY,

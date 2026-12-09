@@ -1249,7 +1249,7 @@
             <span class="pill ok">0% 权重漂移 · 0% KV 失效</span>
           </div>
           <div class="chip-row" style="margin:0">
-            <button class="btn primary" type="button" id="btn-run-rsi" ${activeTenantObj && activeTenantObj.learning_mode === "off" ? "disabled" : ""}>立即复盘轨迹 (${esc(activeTenant)})</button>
+            <button class="btn primary" type="button" id="btn-run-rsi" ${selectedTenantObj && (selectedTenantObj.learning_mode === "off" || selectedTenantObj.status !== "active") ? "disabled" : ""}>立即复盘轨迹 (${esc(activeTenant)})</button>
           </div>
         </div>
         <div class="muted" style="font-size:12px">
@@ -1966,6 +1966,7 @@
           await refreshAll({ forceRender: true });
         } catch (e) {
           toast(e.message);
+        } finally {
           pollRouterBtn.disabled = false;
         }
       };
@@ -1981,6 +1982,7 @@
           await refreshAll({ forceRender: true });
         } catch (e) {
           toast(e.message);
+        } finally {
           runRsiBtn.disabled = false;
         }
       };

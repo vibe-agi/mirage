@@ -418,6 +418,18 @@ def test_http_api_router_stats_and_rsi_endpoints(tmp_path: Path) -> None:
         )
         assert code == 201 and ing["window"]["window_id"].startswith("rwin-")
 
+        # Read-only daemon must reject filesystem-writing import-logs with 403
+        code_ro, _ = _req(
+            port,
+            "POST",
+            "/api/router-stats/import-logs",
+            {"records": [{"role": "user", "text": "Should fail while read-only"}]},
+            headers={"X-Mirage-Control": "1"},
+        )
+        assert code_ro == 403
+
+        # With control_enabled=True, import-logs succeeds (201) and large Ergo 63x256 ingest (>64 KiB) succeeds!
+        d.control_enabled = True
         code, imp = _req(
             port,
             "POST",
@@ -426,6 +438,21 @@ def test_http_api_router_stats_and_rsi_endpoints(tmp_path: Path) -> None:
             headers={"X-Mirage-Control": "1"},
         )
         assert code == 201 and imp["import"]["records_written"] == 1
+
+        # Verify real Ergo 63x256 matrix (>128 KiB JSON) is accepted under 2 MiB large-body cap
+        code_big, ing_big = _req(
+            port,
+            "POST",
+            "/api/router-stats/ingest",
+            {
+                "model_family": "ergo",
+                "num_moe_layers": 63,
+                "num_experts": 256,
+                "prefill": {"counts": [[10] * 256 for _ in range(63)], "weight_sums": [[20.0] * 256 for _ in range(63)]},
+            },
+            headers={"X-Mirage-Control": "1"},
+        )
+        assert code_big == 201 and ing_big["window"]["window_id"].startswith("rwin-")
 
         code, rsi_res = _req(port, "POST", "/api/evolution/rsi/run", {"tenant_id": "shared", "dry_run": False}, headers={"X-Mirage-Control": "1"})
         assert code == 200 and rsi_res["rsi"]["tenant_id"] == "shared"
@@ -438,3 +465,113 @@ def test_http_api_router_stats_and_rsi_endpoints(tmp_path: Path) -> None:
         srv.shutdown()
         srv.server_close()
         d.close()
+
+
+def test_audit_regressions_redos_sanitization_drift_symlink_and_rsi_safety(tmp_path: Path) -> None:
+    import time as _time
+    from miraged.expert_memory import redact_secrets
+    from miraged.gateway import _sanitize_cache_key
+    from miraged.router_telemetry import _normalize_base_url
+
+    # 1. P0-5: ReDoS dead on 20KB base64/hex payload (<0.1s) + DB URI & nvapi redaction
+    t0 = _time.perf_counter()
+    _ = redact_secrets("a" * 20000)
+    assert (_time.perf_counter() - t0) < 0.25
+    red = redact_secrets("db=postgres://admin:supersecret@10.0.0.5/db key=nvapi-abcdefghijklmnopqrstuvwxyz123456")
+    assert "supersecret" not in red and "nvapi-abcdefghijklmnopqrstuvwxyz" not in red
+
+    # 2. P0-1: install.sh includes new modules
+    inst = (TP4_DIR / "miraged" / "install.sh").read_text(encoding="utf-8")
+    assert "router_telemetry.py" in inst and "trajectory_rsi.py" in inst
+
+    # 3. P0-4 & P1-1: scheme-less frontend URL normalization + non-ASCII / CRLF cache key sanitization
+    assert _normalize_base_url("100.64.0.9:18971") == "http://100.64.0.9:18971"
+    for nasty in ("缓存键", "abc\r\nX-Injected: 1", "foo\x00bar"):
+        clean = _sanitize_cache_key(nasty)
+        assert clean.startswith("mirage:key:") and all(0x21 <= ord(c) <= 0x7E for c in clean)
+
+    # 4. P1-4 & P1-3: Non-self-masking drift on HUGE recent shift + symlink skip in import
+    store = MirageStore(str(tmp_path / "m.db"))
+    mgr = RouterTelemetryManager(store, data_dir=str(tmp_path), min_tokens_threshold=100)
+    layers, experts = 2, 10
+    # 3 historical windows hitting experts 0..1
+    for _ in range(3):
+        mgr.ingest_snapshot(
+            model_family="ergo",
+            num_moe_layers=layers,
+            num_experts=experts,
+            prefill_counts=[[200, 200, 20, 20, 20, 1, 1, 1, 1, 1]] * layers,
+            prefill_weight_sums=[[400.0, 400.0, 30.0, 30.0, 30.0, 1.0, 1.0, 1.0, 1.0, 1.0]] * layers,
+            source="hist",
+        )
+    # Massive 100x recent shift onto cold experts 5..9 MUST still trigger drift_alert (NOT self-mask!)
+    mgr.ingest_snapshot(
+        model_family="ergo",
+        num_moe_layers=layers,
+        num_experts=experts,
+        prefill_counts=[[0, 0, 0, 0, 0, 50000, 50000, 50000, 50000, 50000]] * layers,
+        prefill_weight_sums=[[0.0, 0.0, 0.0, 0.0, 0.0, 1e5, 1e5, 1e5, 1e5, 1e5]] * layers,
+        source="huge_shift",
+    )
+    rep = mgr.build_readiness_report(model_family="ergo")
+    assert rep["drift_alert"] is True
+    assert rep["recent_cold_hit_rate"] == 1.0
+
+    # Symlink inside walked directory must be skipped safely
+    walk_dir = tmp_path / "logs_in"
+    walk_dir.mkdir()
+    outside = tmp_path.parent / f"outside_{tmp_path.name}.jsonl"
+    outside.write_text(json.dumps({"role": "user", "text": "OUTSIDE_SECRET_PAYLOAD_SHOULD_NOT_BE_READ"}) + "\n", encoding="utf-8")
+    try:
+        (walk_dir / "escape.jsonl").symlink_to(outside)
+        (walk_dir / "legit.jsonl").write_text(json.dumps({"role": "user", "text": "Legitimate coding session transcript"}) + "\n", encoding="utf-8")
+        imp = mgr.import_historical_agent_logs(source_path=str(walk_dir), allowed_roots=[str(tmp_path)])
+        assert imp["records_written"] == 1
+        assert "OUTSIDE_SECRET_PAYLOAD" not in Path(imp["corpus_path"]).read_text(encoding="utf-8")
+    finally:
+        outside.unlink(missing_ok=True)
+
+    # 5. P1-6: Plaintext secret never leaks into trigger_sig; "Do NOT use" never flips polarity; EN/ZH conflict detection
+    mem = ExpertMemoryStore(store)
+    rsi = TrajectoryRSIEngine(store, mem)
+    sec_res = rsi.run_cycle(
+        tenant_id="matrix",
+        traces=[
+            {
+                "tenant_id": "matrix",
+                "session_id": "s_sec",
+                "ts": 10.0,
+                "trace": {"prompt_preview": "never use sk-mirage-secret1234567890abcd in prod", "response_text": "ok"},
+            },
+            {
+                "tenant_id": "matrix",
+                "session_id": "s_pol",
+                "ts": 20.0,
+                "trace": {"prompt_preview": "run", "response_text": "ModuleNotFoundError: No module named foo"},
+            },
+            {
+                "tenant_id": "matrix",
+                "session_id": "s_pol",
+                "ts": 21.0,
+                "trace": {"prompt_preview": "retry", "response_text": "Do NOT use sudo pip install foo"},
+            },
+        ],
+        dry_run=False,
+    )
+    dumped = json.dumps(sec_res, ensure_ascii=False)
+    assert "sk-mirage-secret1234567890abcd" not in dumped
+    assert not any("sudo pip install" in ev["content"] for ev in sec_res["evaluated"])
+
+    mem.add_memory(tenant_id="matrix", category="workflow", title="EN rule", content="Always use pytest runner for miraged tests", status="active")
+    mem.add_memory(tenant_id="matrix", category="workflow", title="ZH rule", content="始终使用全局安装", status="active")
+    c_res = rsi.run_cycle(
+        tenant_id="matrix",
+        traces=[
+            {"tenant_id": "matrix", "session_id": "c1", "ts": 30.0, "trace": {"prompt_preview": "stop using pytest runner for miraged tests", "response_text": "ok"}},
+            {"tenant_id": "matrix", "session_id": "c2", "ts": 40.0, "trace": {"prompt_preview": "禁止使用全局安装", "response_text": "ok"}},
+        ],
+        dry_run=True,
+    )
+    verdicts = [ev["gate"]["verdict"] for ev in c_res["evaluated"]]
+    assert len(verdicts) == 2 and all(v == "REJECT_CONFLICT" for v in verdicts)
+    store.close()
