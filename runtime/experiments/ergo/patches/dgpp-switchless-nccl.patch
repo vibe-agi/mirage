@@ -33,7 +33,7 @@ index 67ed7cb..e0039b5 100644
                                          dgpp_net dgpp_serve Threads::Threads)
  target_compile_definitions(unit_tests PRIVATE DGPP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 diff --git a/apps/dgpp_serve.cpp b/apps/dgpp_serve.cpp
-index 91c43a9..1cb7f10 100644
+index 91c43a9..bd83c86 100644
 --- a/apps/dgpp_serve.cpp
 +++ b/apps/dgpp_serve.cpp
 @@ -69,6 +69,7 @@
@@ -143,7 +143,18 @@ index 91c43a9..1cb7f10 100644
        "  [--metrics-port N (default 0 = off; ranks > 0 only)]: the peer's\n"
        "    dgpp_rank_* metrics listener (GET /metrics/prometheus); config ports.metrics\n"
        "  [--metrics-bind HOST (default: this rank's node address; resolves to IPv4; ranks > 0 "
-@@ -2347,6 +2373,11 @@ int main(int argc, char** argv) {
+@@ -2175,6 +2201,10 @@ int main(int argc, char** argv) {
+       "      [--mtp-schedule-sampled-scale X (0.93; 0 = sampled requests verify\n"
+       "        the whole block): a sampled request's acceptance as a fraction of\n"
+       "        the confidence head's, with argmax drafts (--mtp-draft greedy)]\n"
++      "      [--mtp-schedule-calibrate] [--mtp-schedule-cal-alpha X (0.08, in (0, 1])]\n"
++      "      [--mtp-schedule-row-decay X (1.0, in (0, 1]): sublinear MoE row decay]\n"
++      "      [--mtp-schedule-lambda-buckets]  per-concurrency adaptive lambda EWMA\n"
++      "      [--dspark-markov-stop]  DSpark intra-markov_select gated early-exit\n"
+       "    [--sampling-candidates N (default 128, in [1, 256]): the sampled\n"
+       "      pick's per-rank candidate width; narrower falls back more]\n"
+       "  memory plan: [--memory-headroom-gib X (default 3)]: what the plan check keeps free\n"
+@@ -2347,6 +2377,11 @@ int main(int argc, char** argv) {
    int mtp_schedule_max_live = 0;  // engine.mtp_schedule_max_live: past this many live requests a step verifies and drafts the minimum depth only (0: no limit)
    bool mtp_schedule_per_request = false;  // engine.mtp_schedule_per_request: a batched pass verifies each request's own depth
    bool mtp_schedule_best_option = false;  // engine.mtp_schedule_best_option: the recorded depth of the largest expected gain
@@ -155,7 +166,7 @@ index 91c43a9..1cb7f10 100644
    bool mtp_schedule_adapt = true;  // lambda follows the modeled throughput (floored at the configured lambda)
    double mtp_schedule_sampled_scale = 0.93;  // engine.mtp_schedule_sampled_scale
    std::string mtp_draft = "auto";  // engine.mtp_draft: auto | sampled | greedy
-@@ -2386,6 +2417,11 @@ int main(int argc, char** argv) {
+@@ -2386,6 +2421,11 @@ int main(int argc, char** argv) {
    // because the flags after it override what it sets.
    std::string config_path;
    std::string http_bind = "0.0.0.0";
@@ -167,7 +178,7 @@ index 91c43a9..1cb7f10 100644
    int config_rank = 0;
    bool memory_plan_only = false;  // --memory-plan: the check alone, then exit
    for (int i = 1; i + 1 < argc; ++i) {
-@@ -2505,6 +2541,11 @@ int main(int argc, char** argv) {
+@@ -2505,6 +2545,11 @@ int main(int argc, char** argv) {
      mtp_schedule_max_live = e.mtp_schedule_max_live;
      mtp_schedule_per_request = e.mtp_schedule_per_request;
      mtp_schedule_best_option = e.mtp_schedule_best_option;
@@ -179,7 +190,7 @@ index 91c43a9..1cb7f10 100644
      mtp_schedule_adapt = e.mtp_schedule_adapt;
      mtp_schedule_sampled_scale = e.mtp_schedule_sampled_scale;
      mtp_draft = e.mtp_draft;
-@@ -2559,7 +2600,9 @@ int main(int argc, char** argv) {
+@@ -2559,7 +2604,9 @@ int main(int argc, char** argv) {
      reasoning_in_content = e.reasoning_in_content;
      model_call_text = e.model_call_text;
      // The resident image cache's directory, unless the environment says.
@@ -190,7 +201,7 @@ index 91c43a9..1cb7f10 100644
        setenv("DGPP_RESIDENT_CACHE_DIR",
               dgpp::serve::expand_home(c.paths.resident_cache).c_str(), 0);
      DGPP_LOG_INFO("config {}: model {}, world {}, rank {}, http :{}, fabric :{}, journal :{}",
-@@ -2576,6 +2619,7 @@ int main(int argc, char** argv) {
+@@ -2576,6 +2623,7 @@ int main(int argc, char** argv) {
      else if (a == "--checkpoint-dir") ckpt = next();
      else if (a == "--port") port = static_cast<uint16_t>(std::stoi(next()));
      else if (a == "--bind-host") http_bind = next();
@@ -198,7 +209,7 @@ index 91c43a9..1cb7f10 100644
      else if (a == "--stream-flush") {
        stream_flush = next();
        if (!dgpp::serve::valid_stream_flush(stream_flush)) {
-@@ -2697,6 +2741,11 @@ int main(int argc, char** argv) {
+@@ -2697,6 +2745,11 @@ int main(int argc, char** argv) {
      else if (a == "--mtp-schedule-max-live") mtp_schedule_max_live = std::stoi(next());
      else if (a == "--mtp-schedule-per-request") mtp_schedule_per_request = true;
      else if (a == "--mtp-schedule-best-option") mtp_schedule_best_option = true;
@@ -210,7 +221,7 @@ index 91c43a9..1cb7f10 100644
      else if (a == "--mtp-schedule-adapt") mtp_schedule_adapt = true;
      else if (a == "--mtp-schedule-fixed-lambda") mtp_schedule_adapt = false;
      else if (a == "--mtp-schedule-sampled-scale") mtp_schedule_sampled_scale = std::stod(next());
-@@ -2759,6 +2808,7 @@ int main(int argc, char** argv) {
+@@ -2759,6 +2812,7 @@ int main(int argc, char** argv) {
      else if (a == "--no-prefix-tail-snapshots") prefix_tail_snapshots = false;
      else if (a == "--bulk-pace-gbps") bulk_pace_gbps = std::stod(next());
      else if (a == "--bulk-inflight") bulk_inflight = std::stoi(next());
@@ -218,7 +229,7 @@ index 91c43a9..1cb7f10 100644
      else if (a == "--world") world = std::stoi(next());
      else if (a == "--rank") rank = std::stoi(next());
      else if (a == "--peer") peer = next();
-@@ -2855,6 +2905,14 @@ int main(int argc, char** argv) {
+@@ -2855,6 +2909,14 @@ int main(int argc, char** argv) {
      if (!lookup_tail_cli) lookup_tail = 0;
      if (!draft_head_cli) draft_head = "exact";
    }
@@ -233,7 +244,7 @@ index 91c43a9..1cb7f10 100644
    // The DFlash2 block drafter (models/dflash2/drafter.hpp): a standalone
    // checkpoint (a directory or a cached HF id) that replaces the MTP
    // draft. World 1 without the decode graph is the eager engine's drafter
-@@ -2942,13 +3000,50 @@ int main(int argc, char** argv) {
+@@ -2942,13 +3004,50 @@ int main(int argc, char** argv) {
    // or file supplied only the bootstrap (rank 0's address, the journal
    // port, this rank) and the local paths. The bus world forms later, after
    // the model build, exactly as before (its connect retries too).
@@ -284,7 +295,7 @@ index 91c43a9..1cb7f10 100644
      return std::format(
                 "model={} world={} fabric={} journal={} conc={} kv={} kvdt={} act={} pfattn={} "
                 "dcattn={} ngt={} dw={} mtpef={} bfw={} "
-@@ -3008,7 +3103,18 @@ int main(int argc, char** argv) {
+@@ -3008,7 +3107,18 @@ int main(int argc, char** argv) {
             // Prefill rows computed under the checkpoint's activation recipe
             // are not the BF16 chain's rows: the recipe is part of the
             // world's identity (and of what a cache binding names).
@@ -304,7 +315,7 @@ index 91c43a9..1cb7f10 100644
    };
    // Dory1.0-4B is a one-rank family (the reference refuses
    // tensor_parallel_size != 1; docs/dory_plan.md §2): refuse a world > 1
-@@ -3127,6 +3233,11 @@ int main(int argc, char** argv) {
+@@ -3127,6 +3237,11 @@ int main(int argc, char** argv) {
          ws.mtp_schedule_max_live = mtp_schedule_max_live;
          ws.mtp_schedule_per_request = mtp_schedule_per_request;
          ws.mtp_schedule_best_option = mtp_schedule_best_option;
@@ -316,7 +327,7 @@ index 91c43a9..1cb7f10 100644
          ws.mtp_schedule_adapt = mtp_schedule_adapt;
          ws.mtp_schedule_sampled_scale = mtp_schedule_sampled_scale;
          ws.mtp_draft = mtp_draft;
-@@ -3172,6 +3283,8 @@ int main(int argc, char** argv) {
+@@ -3172,6 +3287,8 @@ int main(int argc, char** argv) {
          ws.nvme_cache_persist = nvme_cache_persist;
          ws.nvme_cache_reuse_binding = nvme_cache_reuse_binding;
          ws.nvme_cache_op_timeout_s = nvme_cache_op_timeout_s;
@@ -325,7 +336,7 @@ index 91c43a9..1cb7f10 100644
          journal->broadcast(dgpp::serve::encode_journal_settings(ws));
          DGPP_LOG_INFO("journal: settings pushed to {} peer(s): {}", world - 1,
                        canonical());
-@@ -3264,6 +3377,11 @@ int main(int argc, char** argv) {
+@@ -3264,6 +3381,11 @@ int main(int argc, char** argv) {
          mtp_schedule_max_live = ws.mtp_schedule_max_live;
          mtp_schedule_per_request = ws.mtp_schedule_per_request;
          mtp_schedule_best_option = ws.mtp_schedule_best_option;
@@ -337,7 +348,7 @@ index 91c43a9..1cb7f10 100644
          mtp_schedule_adapt = ws.mtp_schedule_adapt;
          mtp_schedule_sampled_scale = ws.mtp_schedule_sampled_scale;
          mtp_draft = ws.mtp_draft;
-@@ -3302,6 +3420,7 @@ int main(int argc, char** argv) {
+@@ -3302,6 +3424,7 @@ int main(int argc, char** argv) {
          reasoning_in_content = ws.reasoning_in_content;
          nvme_cache = ws.nvme_cache;
          nvme_cache_reuse_binding = ws.nvme_cache_reuse_binding;
@@ -345,7 +356,7 @@ index 91c43a9..1cb7f10 100644
          if (nvme_cache) {
            nvme_cache_gib = ws.nvme_cache_capacity_gib;
            nvme_cache_min_tokens = ws.nvme_cache_min_tokens;
-@@ -3748,7 +3867,7 @@ int main(int argc, char** argv) {
+@@ -3748,7 +3871,7 @@ int main(int argc, char** argv) {
         attention_weights != "checkpoint" || !dflash_model.empty() || nvme_cache || lookup_draft ||
         prefill_bf16_partials || prefill_fold_scales || expert_gemm != "wide" ||
         expert_gemm_prefetch != 3 || !expert_tile_list || expert_gemm_pair ||
@@ -354,7 +365,7 @@ index 91c43a9..1cb7f10 100644
      DGPP_LOG_ERROR(
          "engine.runtime_adapters requires BF16/FP8 KV, checkpoint/BF12 weights, checkpoint "
          "attention, no external/lookup drafts or NVMe cache, and the default "
-@@ -4134,6 +4253,13 @@ int main(int argc, char** argv) {
+@@ -4134,6 +4257,13 @@ int main(int argc, char** argv) {
      const size_t kNvmeChunkBytes = static_cast<size_t>(nvme_cache_chunk_mib) << 20;
      const size_t nvme_staging_bytes = nvme_cache ? dgpp::nvme_tier_staging_bytes(kNvmeChunkBytes) : 0;
      dgpp::serve::NvmeCachePlan nvme_plan;
@@ -368,7 +379,7 @@ index 91c43a9..1cb7f10 100644
      // The binding a slab that outlives the process is kept under: the
      // binary (a release may lay a block's planes out differently at the
      // same byte count, or compute its KV differently), the checkpoint, the
-@@ -4142,7 +4268,7 @@ int main(int argc, char** argv) {
+@@ -4142,7 +4272,7 @@ int main(int argc, char** argv) {
      const std::string nvme_binding =
          nvme_cache && nvme_cache_persist
              ? dgpp::serve::nvme_cache_binding(
@@ -377,7 +388,7 @@ index 91c43a9..1cb7f10 100644
                    snapshot_bytes, nvme_cache_gib, block_tokens, world, nvme_cache_reuse_binding)
              : std::string();
      if (nvme_cache) {
-@@ -4181,13 +4307,14 @@ int main(int argc, char** argv) {
+@@ -4181,13 +4311,14 @@ int main(int argc, char** argv) {
              : 0;
      // Every sharded MoE fold records a gather as well. Preserve the entire
      // ordinary graph budget, including the drafter and sampling collectives.
@@ -393,7 +404,7 @@ index 91c43a9..1cb7f10 100644
      const int extra_graph_nodes = adapter_graph_nodes + route_graph_nodes;
      const size_t extra_graph_bytes =
          static_cast<size_t>(extra_graph_nodes) * dgpp::net::kBusMaxGraphVariants *
-@@ -4246,9 +4373,20 @@ int main(int argc, char** argv) {
+@@ -4246,9 +4377,20 @@ int main(int argc, char** argv) {
        const int variants = dgpp::scheduled_graph_variants(max_concurrency, depth, decode_rows, options,
                                                            mtp_schedule && mtp_schedule_per_request, &shared_rows);
        const int mixed = dgpp::scheduled_mixed_graph_variants(max_concurrency, depth, decode_rows, options);
@@ -417,7 +428,7 @@ index 91c43a9..1cb7f10 100644
        DGPP_LOG_INFO("rank {}: the decode graphs in the memory plan's engine item: {} variants and {} for steps that "
                      "also prefill, {}",
                      rank, variants, mixed, gib(static_cast<double>(graph_bytes)));
-@@ -4339,9 +4477,11 @@ int main(int argc, char** argv) {
+@@ -4339,9 +4481,11 @@ int main(int argc, char** argv) {
      // journal record are identical on every rank. Peers keep no tokenizer
      // otherwise (records carry ids); this table is the one thing of it
      // they need.
@@ -429,7 +440,7 @@ index 91c43a9..1cb7f10 100644
        // The DSML tag spelling is the family's (the two DeepSeek families
        // share the tag token; the tokenizer cannot tell them apart).
        // Ergo's markers are control tokens its format names, not markers a
-@@ -4367,6 +4507,16 @@ int main(int argc, char** argv) {
+@@ -4367,6 +4511,16 @@ int main(int argc, char** argv) {
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
        return v;
      }();
@@ -446,7 +457,7 @@ index 91c43a9..1cb7f10 100644
      const auto boot_s = [&] {
        return std::chrono::duration<double>(
                   std::chrono::steady_clock::now() - t_boot)
-@@ -4377,6 +4527,7 @@ int main(int argc, char** argv) {
+@@ -4377,6 +4531,7 @@ int main(int argc, char** argv) {
      knobs.http_port = port;
      knobs.tokenizer_word_cache_entries = tokenizer_word_cache_entries;
      knobs.http_bind = http_bind;
@@ -454,7 +465,7 @@ index 91c43a9..1cb7f10 100644
      knobs.http_max_body_bytes = http_max_body_bytes;
      knobs.sse_ping_interval = sse_ping_interval;
      knobs.stream_flush = stream_flush;
-@@ -4433,9 +4584,11 @@ int main(int argc, char** argv) {
+@@ -4433,9 +4588,11 @@ int main(int argc, char** argv) {
          if (bulk_inflight >= 0) bus_options.bulk_inflight_per_lane = bulk_inflight;
          bus_options.latency_transport = collective_transport == "write"  ? dgpp::net::BusLatencyTransport::kWrite
                                          : collective_transport == "flag" ? dgpp::net::BusLatencyTransport::kFlag
@@ -467,7 +478,7 @@ index 91c43a9..1cb7f10 100644
          bus = std::make_unique<dgpp::net::CollectiveBus>(bus_options);
          std::string err;
          if (!bus->start(&err))
-@@ -4553,17 +4706,22 @@ int main(int argc, char** argv) {
+@@ -4553,17 +4710,22 @@ int main(int argc, char** argv) {
                                             : "no previous index every rank holds; explicit reuse refused"));
                  eng->disk_adopt(adopt);
                }
@@ -493,7 +504,7 @@ index 91c43a9..1cb7f10 100644
            return ok;
          };
          if (decode_graph) {
-@@ -4597,11 +4755,27 @@ int main(int argc, char** argv) {
+@@ -4597,11 +4759,27 @@ int main(int argc, char** argv) {
            graph_engine->set_block_verify(mtp_verify == "block");
            graph_engine->set_decode_pdl(decode_pdl);
            graph_engine->set_prefill_group(prefill_group);
@@ -524,7 +535,7 @@ index 91c43a9..1cb7f10 100644
            if (lookup_tail > 0)
              DGPP_LOG_INFO("rank {}: lookup tail mode: {} extra verify rows past the MTP block (fewer batch "
                            "slots for a longer block while copying)",
-@@ -4654,6 +4828,25 @@ int main(int argc, char** argv) {
+@@ -4654,6 +4832,32 @@ int main(int argc, char** argv) {
                DGPP_LOG_INFO("rank {}: between the recorded verify depths a step takes the one of the largest expected "
                              "gain (engine.mtp_schedule_best_option)",
                              rank);
@@ -544,13 +555,20 @@ index 91c43a9..1cb7f10 100644
 +            }
 +          }
 +          if (dspark_markov_stop) {
-+            graph_engine->set_dspark_markov_stop(true);
-+            DGPP_LOG_INFO("rank {}: DSpark intra-markov_select gated early-exit on (engine.dspark_markov_stop)",
-+                          rank);
++            if (mtp_schedule && !dflash_dir.empty()) {
++              graph_engine->set_dspark_markov_stop(true);
++              DGPP_LOG_INFO("rank {}: DSpark intra-markov_select gated early-exit on (engine.dspark_markov_stop)",
++                            rank);
++            } else {
++              DGPP_LOG_WARN(
++                  "rank {}: engine.dspark_markov_stop ignored (requires both engine.mtp_schedule=true and a loaded "
++                  "DSpark block drafter)",
++                  rank);
++            }
            }
            // Record every graph variant now, on every rank at this same
            // point, so no capture pauses a live stream later. The warm-up
-@@ -4688,6 +4881,7 @@ int main(int argc, char** argv) {
+@@ -4688,6 +4892,7 @@ int main(int argc, char** argv) {
            knobs.admission = dgpp::serve::resolve_prefill_policy(
                knobs.admission, *engine, prefill_early_admission_override);
            peer_policy = knobs.admission;
@@ -558,7 +576,7 @@ index 91c43a9..1cb7f10 100644
            enable_nvme_cache(engine.get());
            // The eager fabric path exchanges the warm record too: it
            // carries the admission policy (no capture to start here).
-@@ -4699,7 +4893,7 @@ int main(int argc, char** argv) {
+@@ -4699,7 +4904,7 @@ int main(int argc, char** argv) {
            }
          }
  
@@ -567,7 +585,7 @@ index 91c43a9..1cb7f10 100644
            // The configuration check: this rank would run a
            // different world than rank 0 — a different model, world size,
            // fabric port or engine knob. The op streams could never agree;
-@@ -4708,7 +4902,7 @@ int main(int argc, char** argv) {
+@@ -4708,7 +4913,7 @@ int main(int argc, char** argv) {
            DGPP_LOG_ERROR(
                "rank {}: configuration differs from rank 0's (digest {} vs {}); "
                "this rank runs: {} — refusing to serve",
@@ -576,7 +594,7 @@ index 91c43a9..1cb7f10 100644
            return 1;
          }
          if (rank != 0) {
-@@ -4824,6 +5018,7 @@ int main(int argc, char** argv) {
+@@ -4824,6 +5029,7 @@ int main(int argc, char** argv) {
          &grammar_vocab, prefix_slots);
      knobs.admission = dgpp::serve::resolve_prefill_policy(
          knobs.admission, *engine, prefill_early_admission_override);
@@ -2729,10 +2747,18 @@ index bb6bb09..d26a852 100644
          " other node(s); the decode graph must be kernels-only (" +
          std::to_string(host_nodes) + " host node(s) declared) — a "
 diff --git a/src/engine/graph_engine.hpp b/src/engine/graph_engine.hpp
-index accab59..7fbf1f0 100644
+index accab59..423d457 100644
 --- a/src/engine/graph_engine.hpp
 +++ b/src/engine/graph_engine.hpp
-@@ -31,7 +31,9 @@
+@@ -9,6 +9,7 @@
+ #include <algorithm>
+ #include "engine/graph_pdl.hpp"
+ #include <array>
++#include <atomic>
+ #include <deque>
+ #include <thread>
+ #include <chrono>
+@@ -31,7 +32,9 @@
  #include "engine/eager_engine.hpp"
  #include "engine/graph_check.hpp"
  #include "engine/image_prefill.hpp"
@@ -2742,7 +2768,15 @@ index accab59..7fbf1f0 100644
  #include "engine/mixed_prefill.hpp"
  #include "engine/nvme_tier.hpp"
  #include "engine/prefix_arena.hpp"
-@@ -400,6 +402,17 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -251,6 +254,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+     std::vector<int> reqs;    // the live slots the replay decided for
+     std::vector<int> redrafted;  // slots the host re-drafted: skip their draft verdicts
+     uint64_t verdict_seq = 0; // the pinned sequence its verdict node publishes
++    uint64_t floor_conf_seq = 0;  // conf_seq_ published after this replay's draft floor read
+     // The scheduled verify depth (scalar MTP replays only): the option
+     // replayed (-1: the full-depth variant, every replay before 2026-09-14)
+     // and the rows its verify decided (1 + the drafts verified).
+@@ -400,6 +404,17 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      }
      slot_mtp_attempts_.assign(static_cast<size_t>(slots_), {});
      slot_mtp_accepts_.assign(static_cast<size_t>(slots_), {});
@@ -2760,7 +2794,7 @@ index accab59..7fbf1f0 100644
      prefill_pick_ = make_fabric_pick(bus_, rank_, world, pick_scratch, vocab_,
                                       pick_timeout_ms_);
      if (sample_prefix_scratch_ != nullptr && sample_gather_scratch_ != nullptr) {
-@@ -595,6 +608,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -595,6 +610,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    }
  
    ~GraphEngineAdapter() override {
@@ -2770,7 +2804,7 @@ index accab59..7fbf1f0 100644
      if (sampling_)
        DGPP_LOG_INFO(
            "rank {}: graph engine sampling summary — {} sampled decode steps, "
-@@ -730,16 +746,22 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -730,16 +748,22 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      a.lookup_fused = lookup_fused_steps_;
      a.lookup_agree_fused = lookup_agree_fused_steps_;
      a.lookup_sampled_fused = lookup_sampled_fused_steps_;
@@ -2795,7 +2829,7 @@ index accab59..7fbf1f0 100644
      return a;
    }
    sched::SchedulerEngine::DecodeBatchStats decode_batch_stats() const override {
-@@ -821,11 +843,96 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -821,11 +845,96 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      lookup_nstrong_ = nstrong;
      lookup_agree_ = agree;
      lookup_hist_.assign(static_cast<size_t>(slots_), {});
@@ -2892,7 +2926,7 @@ index accab59..7fbf1f0 100644
    // The block drafter's sampled proposals: the model's recorded walk reads
    // the slots' specs and writes the drawn-from sets to the proposal rows
    // the next verify tests against (the ratio rule); off, the walk is the
-@@ -979,6 +1086,41 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -979,6 +1088,51 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    // (verify_schedule.hpp, scheduled_verify_best_option). Throughput only:
    // a slot commits its greedy prefix at any depth.
    void set_schedule_best_option(bool on) { sched_best_option_ = on; }
@@ -2924,7 +2958,17 @@ index accab59..7fbf1f0 100644
 +  }
 +  // S4.3-A: DSpark intra-markov_select gated early-exit (before warm_captures).
 +  void set_dspark_markov_stop(bool on) {
++    drain();
++    for (const std::array<cudaGraphExec_t, 2>& e : scalar_execs_)
++      if (e[0] != nullptr)
++        throw std::logic_error("graph engine: set_dspark_markov_stop after a capture");
++    for (const BatchFamily& f : families_)
++      if (f.execs[0] != nullptr)
++        throw std::logic_error("graph engine: set_dspark_markov_stop after a capture");
 +    if constexpr (requires { model_->set_dspark_markov_stop(on); }) {
++      if (on && !block_)
++        throw std::invalid_argument(
++            "engine.dspark_markov_stop requires a loaded DSpark block drafter");
 +      model_->set_dspark_markov_stop(on);
 +    } else if (on) {
 +      throw std::invalid_argument(
@@ -2934,7 +2978,7 @@ index accab59..7fbf1f0 100644
    void set_sampled_schedule_scale(float scale) {
      drain();
      for (const std::array<cudaGraphExec_t, 2>& e : scalar_execs_)
-@@ -1126,6 +1268,12 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -1126,6 +1280,12 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
        sched_adapt_ = adapt;
        sched_lambda_live_ = lambda_tok_per_ms;
        sched_lambda_steps_ = 0;
@@ -2947,7 +2991,7 @@ index accab59..7fbf1f0 100644
        if (h_conf_ == nullptr) {
          DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&h_conf_),
                                     sizeof(float) * static_cast<size_t>(slots_) * conf_rows_,
-@@ -1401,6 +1549,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -1401,6 +1561,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
          "rank {}: warm capture complete — {} scalar variant{}{} recorded "
          "before the first request",
          rank_, slots_, slots_ == 1 ? "" : "s", batches);
@@ -2955,7 +2999,7 @@ index accab59..7fbf1f0 100644
    }
    int64_t pool_blocks_total() const override {
      return model_->kv_blocks_total();
-@@ -1819,6 +1968,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -1819,6 +1980,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    void disk_pump() override {
      if (tier_) tier_->pump();
    }
@@ -2965,7 +3009,7 @@ index accab59..7fbf1f0 100644
    std::vector<sched::SchedulerEngine::DiskCompletion> disk_poll() override {
      return tier_ ? tier_->poll() : std::vector<sched::SchedulerEngine::DiskCompletion>{};
    }
-@@ -1844,6 +1996,15 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -1844,6 +2008,15 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    void disk_adopt(bool keep) override {
      if (tier_) tier_->adopt(keep);
    }
@@ -2981,7 +3025,7 @@ index accab59..7fbf1f0 100644
  
   private:
    // The prefill's slot-side work around the model call that yields the
-@@ -1900,7 +2061,14 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -1900,7 +2073,14 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      pending_[static_cast<size_t>(req)] = -1;
      drafts_[static_cast<size_t>(req)].assign(static_cast<size_t>(depth_), -1);
      if (!lookup_hist_.empty()) lookup_hist_[static_cast<size_t>(req)].clear();
@@ -2996,7 +3040,7 @@ index accab59..7fbf1f0 100644
      live_[static_cast<size_t>(req)] = false;
      reserved_[static_cast<size_t>(req)] = false;
    }
-@@ -1909,6 +2077,11 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -1909,6 +2089,11 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    // and its device count table, the draft block's first proposal; the
    // slot goes live. The caller reseeds the live feeds after.
    int32_t open_slot_finish(int req, const std::vector<int64_t>& prompt, const typename Model::Outputs& out) {
@@ -3008,7 +3052,7 @@ index accab59..7fbf1f0 100644
      std::unique_ptr<text::GrammarState>& grammar = grammar_[static_cast<size_t>(req)];
      const bool sampled = full_path_slot(req);
      int32_t first = -1;
-@@ -1961,9 +2134,18 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -1961,9 +2146,18 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
          // The first block off the prefill's pick, eagerly (the drafter's
          // planes hold the prompt's features); argmax drafts, so the slot's
          // proposals (a previous occupant's) say "none".
@@ -3027,7 +3071,7 @@ index accab59..7fbf1f0 100644
        } else if (spec_enabled()) {
          // session_prefill filled the draft cache through the prompt. Advance
          // its one-row lag over the first generated token and pick the initial
-@@ -1977,14 +2159,15 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -1977,14 +2171,15 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
          drafts[0] = picker_->run(model_->stream(), first_draft).next;
          chain_drafts_eagerly(req);
          refresh_confidence_eagerly(req);
@@ -3050,7 +3094,7 @@ index accab59..7fbf1f0 100644
          }
        }
        reserved_[static_cast<size_t>(req)] = false;
-@@ -2071,6 +2254,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2071,6 +2266,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      const bool capped = fam.max_rows > 0;
      if (!capped) ensure_batch_graph(family);
      ++family_steps_[static_cast<size_t>(family)];
@@ -3059,16 +3103,32 @@ index accab59..7fbf1f0 100644
      // Each request's own depth, when the family and the step allow it.
      if (sched_rows_ && schedule_ && spec_enabled() && !capped && prefill_reqs.empty() && !fam.rows_totals.empty()) {
        std::vector<int> depths;
-@@ -2092,7 +2277,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2083,6 +2280,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+     // either way); the whole block when any of them is fresh or sampled.
+     int di = -1;
+     int rows = rows_per_request_;
++    bool publish_floor = false;
+     if (schedule_ && spec_enabled()) {
+       di = choose_batch_depth_option(reqs);
+       // A depth-capped family: the deepest option its rows hold.
+@@ -2092,7 +2290,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
        ++fam.sched_hist[static_cast<size_t>(di)];
        if (sched_narrow_)
          for (const int req : reqs) drafts_avail_[static_cast<size_t>(req)] = draft_width(di);
 -      publish_draft_floor(reqs.data(), static_cast<int>(reqs.size()));
-+      publish_draft_floor(reqs.data(), static_cast<int>(reqs.size()), fam.requests);
++      publish_floor = true;
      }
      if (!(schedule_ && spec_enabled()) && block_ && block_rows_budget_ > 0 && !depth_options_.empty()) {
        // The block drafter's rows budget: the family's static depth.
-@@ -2180,7 +2365,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2137,6 +2335,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+         reseed_live_feeds();
+       }
+     }
++    if (publish_floor) publish_draft_floor(reqs.data(), static_cast<int>(reqs.size()), fam.requests);
+     // Launch first (the window armed behind whatever runs), settle the
+     // older replay while this one runs, stage the pick's masks for it,
+     // then wait for its verdict.
+@@ -2180,7 +2379,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
        committed += static_cast<int>(batches.back().size());
      }
      if (schedule_ && spec_enabled())
@@ -3077,7 +3137,7 @@ index accab59..7fbf1f0 100644
      return batches;
    }
  
-@@ -2199,7 +2384,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2199,7 +2398,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      for (size_t i = 0; i < reqs.size(); ++i) rows_of[static_cast<size_t>(reqs[i])] = 1 + depths[i];
      for (int q = 1; q < k; ++q)
        row0_of[static_cast<size_t>(q)] = row0_of[static_cast<size_t>(q) - 1] + rows_of[static_cast<size_t>(q) - 1];
@@ -3086,7 +3146,7 @@ index accab59..7fbf1f0 100644
      if constexpr (requires { model_->session_graph_stage_batch_rows(rows_of.data(), k); }) {
        model_->session_graph_use_batch_rows_contract(total, k, rows_per_request_);
        model_->session_graph_stage_batch_rows(rows_of.data(), k);
-@@ -2248,7 +2433,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2248,7 +2447,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
                                          row0_of[static_cast<size_t>(req)]));
        committed += static_cast<int>(batches.back().size());
      }
@@ -3095,7 +3155,7 @@ index accab59..7fbf1f0 100644
      return batches;
    }
  
-@@ -2267,6 +2452,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2267,6 +2466,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      scales.reserve(reqs.size());
      std::vector<char> whole(reqs.size(), 0);
      bool any_whole = false;
@@ -3104,7 +3164,7 @@ index accab59..7fbf1f0 100644
      for (size_t i = 0; i < reqs.size(); ++i) {
        const int req = reqs[i];
        // No confidence to schedule by (a fresh slot, or a sampled one the
-@@ -2279,16 +2466,25 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2279,16 +2480,25 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
          whole[i] = 1;
          any_whole = true;
        }
@@ -3133,7 +3193,7 @@ index accab59..7fbf1f0 100644
      if (depth_hook_) {
        total = 0;
        for (int i = 0; i < n; ++i) {
-@@ -2411,6 +2607,12 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2411,6 +2621,12 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      slot_fallbacks_[static_cast<size_t>(req)] = 0;
      slot_mtp_attempts_[static_cast<size_t>(req)] = {};
      slot_mtp_accepts_[static_cast<size_t>(req)] = {};
@@ -3146,7 +3206,7 @@ index accab59..7fbf1f0 100644
      // The model reports its own slot diagnostics on close (GLM: the listed
      // attention's guarded gather and the select's short fills).
      model_->session_close(req);
-@@ -2419,6 +2621,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2419,6 +2635,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      pending_[static_cast<size_t>(req)] = -1;
      drafts_[static_cast<size_t>(req)].assign(static_cast<size_t>(depth_), -1);
      if (!lookup_hist_.empty()) lookup_hist_[static_cast<size_t>(req)].clear();
@@ -3154,7 +3214,7 @@ index accab59..7fbf1f0 100644
      if (!fed_frozen_.empty()) fed_frozen_[static_cast<size_t>(req)] = 0;
      hop_slot_[static_cast<size_t>(req)] = -1;
      hop_results_[static_cast<size_t>(req)] = {};
-@@ -3088,50 +3291,126 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -3088,50 +3305,163 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    // never overlap. A depth hook (tests) may verify any depth, so it gets
    // every proposal.
    static constexpr float kDraftFloorMargin = 0.75f;
@@ -3164,51 +3224,90 @@ index accab59..7fbf1f0 100644
        float* floor = model_->dflash2_stop_floor();
 -      if (floor == nullptr) return;
 -      const float value = depth_hook_ ? 0.0f : kDraftFloorMargin * lambda_now() * sched_row_ms_;
+-      for (int i = 0; i < count; ++i) floor[reqs[i]] = value;
 +      if (floor == nullptr || count <= 0) return;
-+      float value = 0.0f;
-+      if (!depth_hook_) {
-+        const int n_live = std::max(1, count);
-+        const double eff_row_ms =
-+            sched_row_decay_ < 1.0
-+                ? verify_marginal_row_ms(static_cast<double>(sched_row_ms_),
-+                                         n_live * rows_per_request_, sched_row_decay_)
-+                : static_cast<double>(sched_row_ms_);
-+        double v = static_cast<double>(kDraftFloorMargin) *
-+                   static_cast<double>(lambda_now(n_live)) * eff_row_ms;
-+        if (sched_cal_) {
-+          double max_pos_bias = 0.0;
-+          for (int i = 0; i < count; ++i) {
-+            const auto& bias = slot_conf_bias_[static_cast<size_t>(reqs[i])];
-+            double pos_sum = 0.0;
-+            for (int p = 0; p < depth_ && p < static_cast<int>(bias.size()); ++p)
-+              if (bias[static_cast<size_t>(p)] > 0.0) pos_sum += bias[static_cast<size_t>(p)];
-+            if (pos_sum > max_pos_bias) max_pos_bias = pos_sum;
-+          }
-+          if (max_pos_bias > 0.0) v *= std::exp(-max_pos_bias);
++      constexpr bool zeros_padding = [] {
++        if constexpr (requires { Model::kDraftStopZerosPadding; }) return Model::kDraftStopZerosPadding;
++        else return false;
++      }();
++      bool any_unscheduled_sampled = false;
++      for (int i = 0; i < count; ++i) {
++        if (sampled_slot(reqs[i]) && !sampled_slots_scheduled()) {
++          any_unscheduled_sampled = true;
++          break;
 +        }
-+        if (family_requests > 1) {
-+          if (sched_rows_) {
-+            v /= static_cast<double>(family_requests);
-+          } else if (count < family_requests) {
-+            v *= static_cast<double>(count) / static_cast<double>(family_requests);
-+          }
-+        }
-+        value = static_cast<float>(v);
 +      }
-       for (int i = 0; i < count; ++i) floor[reqs[i]] = value;
-+      if (family_requests > 0) floor[0] = value;
++      float value = 0.0f;
++      if (!depth_hook_ && !any_unscheduled_sampled) {
++        const int n_live = std::max(1, count);
++        if (!zeros_padding && !sched_cal_ && sched_row_decay_ >= 1.0 && !sched_lambda_buckets_) {
++          // Exact default-OFF Inkling2 formula (unchanged from f08ac476).
++          value = kDraftFloorMargin * lambda_now() * sched_row_ms_;
++        } else {
++          const double eff_row_ms =
++              sched_row_decay_ < 1.0
++                  ? verify_marginal_row_ms(static_cast<double>(sched_row_ms_),
++                                           n_live * rows_per_request_, sched_row_decay_)
++                  : static_cast<double>(sched_row_ms_);
++          double v = static_cast<double>(kDraftFloorMargin) *
++                     static_cast<double>(lambda_now(n_live)) * eff_row_ms;
++          if (sched_cal_) {
++            double max_pos_bias = 0.0;
++            for (int i = 0; i < count; ++i) {
++              const auto& bias = slot_conf_bias_[static_cast<size_t>(reqs[i])];
++              double pos_sum = 0.0;
++              for (int p = 0; p < depth_ && p < static_cast<int>(bias.size()); ++p)
++                if (bias[static_cast<size_t>(p)] > 0.0) pos_sum += bias[static_cast<size_t>(p)];
++              if (pos_sum > max_pos_bias) max_pos_bias = pos_sum;
++            }
++            if (max_pos_bias > 0.0) v *= std::exp(-max_pos_bias);
++          }
++          if (zeros_padding && family_requests > 1) {
++            if (sched_rows_) {
++              v /= static_cast<double>(family_requests);
++            } else if (count < family_requests) {
++              v *= static_cast<double>(count) / static_cast<double>(family_requests);
++            }
++          }
++          value = static_cast<float>(v);
++        }
++      }
++      // Every captured pass reads a single floor cell: cell 0 for batch
++      // captures (`capture_block_draft_batch` uses reqs = {0..k-1}) and cell
++      // `reqs[0]` for scalar captures (`capture_block_draft`).
++      const int target_cell = family_requests > 0 ? 0 : reqs[0];
++      std::atomic_ref<float> floor_cell(floor[target_cell]);
++      const float current = floor_cell.load(std::memory_order_relaxed);
++      if (std::memcmp(&current, &value, sizeof(float)) == 0) return;
++      // Synchronize against any in-flight GPU replay that reads `target_cell`
++      // before overwriting it (P0-1: prevents host-to-GPU race under pipeline_).
++      bool need_drain = false;
++      for (const Replay& r : inflight_) {
++        const int r_cell = r.batched ? 0 : r.req;
++        if (r_cell != target_cell) continue;
++        if (h_conf_seq_ != nullptr && r.floor_conf_seq > 0) {
++          if (__atomic_load_n(h_conf_seq_ + r_cell, __ATOMIC_ACQUIRE) < r.floor_conf_seq) {
++            if (!cpu_wait::wait_until_at_least(h_conf_seq_ + r_cell, r.floor_conf_seq,
++                                               std::chrono::milliseconds(pick_timeout_ms_)))
++              throw std::runtime_error(
++                  "graph engine: timed out waiting for in-flight draft floor consumer");
++          }
++        } else {
++          need_drain = true;
++        }
++      }
++      if (need_drain) drain();
++      floor_cell.store(value, std::memory_order_release);
 +    }
 +  }
 +
 +  void init_lambda_buckets() {
 +    for (int b = 1; b <= kPickMaxRequests; ++b) {
-+      const double floor_b = std::max(
-+          static_cast<double>(sched_lambda_),
-+          verify_reservation_lambda_for_live(b, sched_base_ms_, sched_row_ms_, sched_row_decay_));
-+      sched_lambda_by_live_[static_cast<size_t>(b)] = floor_b;
-+    }
-+  }
-+
++      sched_lambda_by_live_[static_cast<size_t>(b)] =
++          verify_bucket_floor_lambda(b, sched_lambda_, sched_base_ms_, sched_row_ms_, sched_row_decay_);
+     }
+   }
+ 
 +  void reset_slot_conf_cal(int req) {
 +    const size_t r = static_cast<size_t>(req);
 +    if (r < slot_conf_bias_.size()) std::fill(slot_conf_bias_[r].begin(), slot_conf_bias_[r].end(), 0.0);
@@ -3222,12 +3321,12 @@ index accab59..7fbf1f0 100644
 +    if (!eligible || conf == nullptr || avail <= 0 || sampled_slot(req) || slot_lookup_armed_[r] != 0) {
 +      fed_conf_valid_[r] = 0;
 +      return;
-     }
++    }
 +    const int n = std::min(avail, static_cast<int>(fed_conf_[r].size()));
 +    std::copy_n(conf, n, fed_conf_[r].data());
 +    fed_conf_valid_[r] = 1;
-   }
- 
++  }
++
    // The lambda in force: the configured constant, or the adaptive EWMA
 -  // floored at it.
 -  float lambda_now() const {
@@ -3239,9 +3338,8 @@ index accab59..7fbf1f0 100644
 +    if (!sched_lambda_buckets_)
 +      return std::max(sched_lambda_, static_cast<float>(sched_lambda_live_));
 +    const int b = std::clamp(n_live, 1, kPickMaxRequests);
-+    const double floor_b = std::max(
-+        static_cast<double>(sched_lambda_),
-+        verify_reservation_lambda_for_live(b, sched_base_ms_, sched_row_ms_, sched_row_decay_));
++    const double floor_b =
++        verify_bucket_floor_lambda(b, sched_lambda_, sched_base_ms_, sched_row_ms_, sched_row_decay_);
 +    return static_cast<float>(std::max(floor_b, sched_lambda_by_live_[static_cast<size_t>(b)]));
    }
    // After an MTP step (scalar or batched, any depth): fold its committed
@@ -3294,7 +3392,7 @@ index accab59..7fbf1f0 100644
      if (depth_hook_) k = depth_hook_(req, k, conf, depth_);
      return depth_option_for(std::min(k, avail), avail);
    }
-@@ -3148,7 +3427,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -3148,7 +3478,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      bool whole = false;
      for (const int req : reqs) {
        const float* conf = wait_confidence(req);
@@ -3305,7 +3403,7 @@ index accab59..7fbf1f0 100644
        if (conf == nullptr) whole = true;
        confs.push_back(conf);
        scales.push_back(sampled_slot(req) ? static_cast<double>(sched_sampled_scale_) : 1.0);
-@@ -3161,14 +3442,28 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -3161,14 +3493,28 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
        ++sched_full_forced_;
        return depth_option_for(avail, avail);
      }
@@ -3339,7 +3437,19 @@ index accab59..7fbf1f0 100644
      if (depth_hook_) {
        int forced = 0;
        for (size_t i = 0; i < reqs.size(); ++i)
-@@ -3633,31 +3928,146 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -3410,9 +3756,11 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+           ++conf_seq_[static_cast<size_t>(q)];
+           conf_stale_[static_cast<size_t>(q)] = false;
+         }
++        r.floor_conf_seq = conf_seq_[0];
+       } else {
+         ++conf_seq_[static_cast<size_t>(r.req)];
+         conf_stale_[static_cast<size_t>(r.req)] = false;
++        r.floor_conf_seq = conf_seq_[static_cast<size_t>(r.req)];
+       }
+     }
+     std::string err;
+@@ -3633,31 +3981,146 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    // behind the in-flight tail (stream-ordered, synced inside the seed),
    // and the pipeline's settle cadence is unchanged. Point masses only —
    // the commit rule never sees the draft source.
@@ -3498,7 +3608,7 @@ index accab59..7fbf1f0 100644
    }
  
    // `rows`: the verify's rows this replay decided (rows_per_request_, or a
-@@ -3839,6 +4249,10 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -3839,6 +4302,10 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      // the device provisionally rejected. The decided block contains one
      // non-speculative token plus its accepted draft prefix. Attempts still
      // cover only the positions verified by this scheduled replay.
@@ -3509,7 +3619,7 @@ index accab59..7fbf1f0 100644
      for (int p = 0; p + 1 < rows; ++p) {
        const size_t pi = static_cast<size_t>(p);
        ++mtp_attempts_[pi];
-@@ -3848,15 +4262,39 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -3848,15 +4315,39 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
          ++slot_mtp_accepts_[static_cast<size_t>(req)][pi];
        }
      }
@@ -3556,7 +3666,7 @@ index accab59..7fbf1f0 100644
      }
      if (std::unique_ptr<text::GrammarState>& grammar =
              grammar_[static_cast<size_t>(req)]) {
-@@ -4062,6 +4500,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -4062,6 +4553,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      // picks, the chain included.
      std::vector<int32_t>& drafts = drafts_[static_cast<size_t>(req)];
      if (block_) {
@@ -3564,7 +3674,7 @@ index accab59..7fbf1f0 100644
        block_draft_eagerly(req, next);
      } else {
        drafts[0] = prefill_pick_(model_->session_draft(
-@@ -4093,6 +4532,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -4093,6 +4585,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
  
    std::vector<int32_t> step_scalar(int req) {
      ensure_scalar_graph(req);
@@ -3573,7 +3683,7 @@ index accab59..7fbf1f0 100644
      // The scheduled verify depth: the option (and its rows) this replay
      // verifies at; the full block when scheduling is off.
      int di = -1;
-@@ -4140,7 +4581,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -4140,7 +4634,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      wait_verdict(inflight_.back());
      if (!pipeline_) drain();  // after the publish: the replay's gate waits on it
      std::vector<int32_t> out = collect_verdict(req, /*verdict_request=*/0, /*batched=*/false, rows);
@@ -3582,7 +3692,7 @@ index accab59..7fbf1f0 100644
      return out;
    }
  
-@@ -4424,16 +4865,102 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -4424,16 +4918,102 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    // Per-position draft acceptance: engine-wide and per slot.
    std::array<uint64_t, 8> mtp_attempts_{}, mtp_accepts_{};
    std::vector<std::array<uint64_t, 8>> slot_mtp_attempts_, slot_mtp_accepts_;
@@ -3686,7 +3796,7 @@ index accab59..7fbf1f0 100644
    // A fused slot's fed_drafts_ holds its seeded rows until the next
    // snapshot point, which consumes (clears) the flag instead of copying
    // the mirror's one-step-stale picks over them.
-@@ -4541,6 +5068,17 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -4541,6 +5121,17 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    // accept test is per row.
    float sched_sampled_scale_ = 0.f;  // set_sampled_schedule_scale (engine.mtp_schedule_sampled_scale)
    bool sched_best_option_ = false;   // set_schedule_best_option (engine.mtp_schedule_best_option)
@@ -5168,10 +5278,10 @@ index 768f2d9..970f2c9 100644
      std::string error;
      if (!bus_.allreduce_record(stream_, buffer, buffer, static_cast<size_t>(rows) * width, &error, false,
 diff --git a/src/engine/verify_schedule.hpp b/src/engine/verify_schedule.hpp
-index bc38f48..698dc00 100644
+index bc38f48..e5c3f47 100644
 --- a/src/engine/verify_schedule.hpp
 +++ b/src/engine/verify_schedule.hpp
-@@ -51,6 +51,69 @@ inline float verify_reservation_lambda(float base_ms, float row_ms) {
+@@ -51,6 +51,82 @@ inline float verify_reservation_lambda(float base_ms, float row_ms) {
    return t > 0.f ? 1.f / t : 0.f;
  }
  
@@ -5210,6 +5320,19 @@ index bc38f48..698dc00 100644
 +  return t > 0.0 ? static_cast<double>(n) / t : 0.0;
 +}
 +
++// Effective floor for concurrency bucket `n_live`: `configured_lambda`, raised
++// to the plain-step reservation rate for `n_live` ONLY when `base_ms > 0`
++// (when `base_ms == 0`, `n / (n * row_ms) = 1 / row_ms` would push
++// `lambda * row_ms >= 1.0` and collapse verify depth to 0).
++inline double verify_bucket_floor_lambda(int n_live, float configured_lambda, float base_ms,
++                                         float row_ms, double row_decay = 1.0) {
++  double floor_b = static_cast<double>(configured_lambda);
++  if (base_ms > 0.f) {
++    floor_b = std::max(floor_b, verify_reservation_lambda_for_live(n_live, base_ms, row_ms, row_decay));
++  }
++  return floor_b;
++}
++
 +// Online conditional Platt calibration update (S4.3-A / TaH2): updates a
 +// per-slot, per-position additive logit bias `bias[p]` from one greedy verify
 +// outcome. Only positions actually reached by the verify chain
@@ -5241,7 +5364,7 @@ index bc38f48..698dc00 100644
  // conf_logit: [block] the block's per-position confidence logits (replicated
  // across ranks). row_ms: cost of one verify row. lambda_tok_per_ms: the value
  // of decode time (realized throughput EWMA, floored at the reservation rate).
-@@ -65,19 +128,37 @@ inline float verify_reservation_lambda(float base_ms, float row_ms) {
+@@ -65,19 +141,37 @@ inline float verify_reservation_lambda(float base_ms, float row_ms) {
  // 3,140 prose passes and 819 mixed-class ones the rule at 0.93 commits
  // within 0.2 % of the best first-position-only correction and 1.5-4 %
  // ahead of 0.8, which stops the deeper drafts short.)
@@ -5286,7 +5409,7 @@ index bc38f48..698dc00 100644
    }
    return k;
  }
-@@ -106,8 +187,8 @@ inline int scheduled_verify_depth(const float* conf_logit, int block, float row_
+@@ -106,8 +200,8 @@ inline int scheduled_verify_depth(const float* conf_logit, int block, float row_
  // floors it at the configured lambda (a plain step's reservation rate at
  // the least).
  inline double verify_lambda_update(double lambda, int committed, int rows, float base_ms,
@@ -5297,7 +5420,7 @@ index bc38f48..698dc00 100644
    if (!(t > 0.0) || committed < 0) return lambda;
    const double sample = static_cast<double>(committed) / t;
    return lambda + alpha * (sample - lambda);
-@@ -125,10 +206,13 @@ inline double verify_lambda_update(double lambda, int committed, int rows, float
+@@ -125,10 +219,13 @@ inline double verify_lambda_update(double lambda, int committed, int rows, float
  // one depth on the mean survival, as scheduled_verify_depth_batch. Options
  // deeper than `available` do not count. -1: no policy option fits (the
  // caller takes verify_depth_option's).
@@ -5312,7 +5435,7 @@ index bc38f48..698dc00 100644
    const double threshold = static_cast<double>(lambda_tok_per_ms) * row_ms;
    std::vector<double> survival(static_cast<size_t>(slots), 1.0);
    int best = -1;
-@@ -140,12 +224,22 @@ inline int scheduled_verify_best_option(const float* const* conf_logit, int slot
+@@ -140,12 +237,22 @@ inline int scheduled_verify_best_option(const float* const* conf_logit, int slot
      for (; done < d; ++done) {
        double sum = 0.0;
        for (int s = 0; s < slots; ++s) {
@@ -5338,7 +5461,7 @@ index bc38f48..698dc00 100644
      }
      if (best < 0 || gain > best_gain) {
        best = option;
-@@ -156,25 +250,44 @@ inline int scheduled_verify_best_option(const float* const* conf_logit, int slot
+@@ -156,25 +263,44 @@ inline int scheduled_verify_best_option(const float* const* conf_logit, int slot
  }
  
  // accept_scale: per slot (null: 1 for every slot), as the scalar rule's.
@@ -5390,7 +5513,7 @@ index bc38f48..698dc00 100644
    }
    return k;
  }
-@@ -190,13 +303,16 @@ inline int scheduled_verify_depth_batch(const float* const* conf_logit, int slot
+@@ -190,13 +316,16 @@ inline int scheduled_verify_depth_batch(const float* const* conf_logit, int slot
  // takes the one of higher gain, and the rows it adds or drops are the ones
  // nearest the threshold.
  // conf_logit[s]: request s's block of logits. avail[s]: the drafts request s
@@ -5410,7 +5533,7 @@ index bc38f48..698dc00 100644
    const double threshold = static_cast<double>(lambda_tok_per_ms) * row_ms;
    std::vector<double> survival(static_cast<size_t>(slots) * block, 0.0);
    std::vector<int> width(static_cast<size_t>(slots), 0);
-@@ -204,8 +320,10 @@ inline int scheduled_verify_rows_batch(const float* const* conf_logit, int slots
+@@ -204,8 +333,10 @@ inline int scheduled_verify_rows_batch(const float* const* conf_logit, int slots
      width[static_cast<size_t>(s)] = std::min(block, std::max(0, avail[s]));
      double running = 1.0;
      for (int i = 0; i < width[static_cast<size_t>(s)]; ++i) {
@@ -5423,7 +5546,7 @@ index bc38f48..698dc00 100644
        survival[static_cast<size_t>(s) * block + i] = running;
      }
    }
-@@ -233,21 +351,45 @@ inline int scheduled_verify_rows_batch(const float* const* conf_logit, int slots
+@@ -233,21 +364,45 @@ inline int scheduled_verify_rows_batch(const float* const* conf_logit, int slots
      ++next[static_cast<size_t>(best)];
    }
    const int have = static_cast<int>(owner.size());
@@ -6000,7 +6123,7 @@ index 389059e..8d39b1b 100644
  
  }  // namespace dgpp
 diff --git a/src/kernels/minimax.cu b/src/kernels/minimax.cu
-index e142b0c..888ff78 100644
+index e142b0c..68eb601 100644
 --- a/src/kernels/minimax.cu
 +++ b/src/kernels/minimax.cu
 @@ -5,6 +5,7 @@
@@ -6024,7 +6147,7 @@ index e142b0c..888ff78 100644
 +  dgpp_pdl_wait();
 +  const int tid = threadIdx.x;
 +  if (stop != nullptr && *stop != 0) {
-+    if (tid == 0) out[step] = -30.0f;
++    if (tid == 0) out[step] = -INFINITY;
 +    return;
 +  }
 +  __shared__ float sums[8];
@@ -6093,7 +6216,7 @@ index e142b0c..888ff78 100644
                            const int64_t* pos, const int32_t* table, int stride, int rows,
                            cudaStream_t stream) {
 diff --git a/src/kernels/minimax.hpp b/src/kernels/minimax.hpp
-index abb176d..2a6a983 100644
+index abb176d..9476651 100644
 --- a/src/kernels/minimax.hpp
 +++ b/src/kernels/minimax.hpp
 @@ -21,6 +21,7 @@ void minimax_norm_rope(const uint16_t* x, const uint16_t* weight, uint16_t* y, c
@@ -6104,16 +6227,18 @@ index abb176d..2a6a983 100644
  // Learned confidence logits for each proposed token, conditioned on its
  // predecessor. The shared scheduler applies sigmoid; invalid predecessors
  // publish -infinity (zero acceptance probability).
-@@ -28,6 +29,19 @@ void minimax_dspark_confidence(const uint16_t* hidden, const uint16_t* predecess
+@@ -28,6 +29,21 @@ void minimax_dspark_confidence(const uint16_t* hidden, const uint16_t* predecess
                                 const int64_t* anchor, const int32_t* proposals, const float* weight,
                                 const float* bias, float* out, int drafts, int width, int rank,
                                 int vocab, cudaStream_t);
 +// Single-step confidence logit + running survival update for intra-loop DSpark
-+// early-exit (S4.3-A). When `stop != nullptr && *stop != 0`, writes -30.0f to
-+// `out[step]` and returns immediately. Otherwise computes the exact same FP32
-+// logit as `minimax_dspark_confidence` for row `step` and updates `*survival`
-+// (sampled requests with `spec->temperature > 0` pin survival to 1e30f;
-+// inactive padding slots with `pos != nullptr && pos[0] < 0` write 0.0f).
++// early-exit (S4.3-A). When `stop != nullptr && *stop != 0`, writes -INFINITY
++// to `out[step]` (so online Platt calibration ignores stopped steps while
++// schedule survival sees exact 0.0) and returns immediately. Otherwise computes
++// the exact same FP32 logit as `minimax_dspark_confidence` for row `step` and
++// updates `*survival` (sampled requests with `spec->temperature > 0` pin
++// survival to 1e30f; inactive padding slots with `pos != nullptr && pos[0] < 0`
++// write 0.0f).
 +void minimax_dspark_confidence_step(const uint16_t* hidden, const uint16_t* predecessor,
 +                                    const int64_t* anchor, const int32_t* proposals,
 +                                    const float* weight, const float* bias, float* out,
@@ -6843,7 +6968,7 @@ index 51b8462..7a15df8 100644
    return out;
  }
 diff --git a/src/models/ergo/config.cpp b/src/models/ergo/config.cpp
-index 9f686e1..9abdeb9 100644
+index 9f686e1..a34a828 100644
 --- a/src/models/ergo/config.cpp
 +++ b/src/models/ergo/config.cpp
 @@ -114,10 +114,9 @@ std::vector<int> width_list(const minijson::Value& widths, std::string_view fiel
@@ -6971,17 +7096,17 @@ index 9f686e1..9abdeb9 100644
 +  }
 +  if (present(*widths, "expert_up"))
 +    c.expert_up_bits = width_list(*widths, "expert_up", c.num_hidden_layers);
-+  else if (!c.expert_up_bits_per_expert.empty())
-+    c.expert_up_bits = max_bits_per_layer(c.expert_up_bits_per_expert, c.num_hidden_layers);
-+  else
++  else if (c.expert_up_bits_per_expert.empty())
 +    reject("quantization_config.widths.expert_up", "missing");
++  if (!c.expert_up_bits_per_expert.empty())
++    c.expert_up_bits = max_bits_per_layer(c.expert_up_bits_per_expert, c.num_hidden_layers);
 +
 +  if (present(*widths, "expert_down"))
 +    c.expert_down_bits = width_list(*widths, "expert_down", c.num_hidden_layers);
-+  else if (!c.expert_down_bits_per_expert.empty())
-+    c.expert_down_bits = max_bits_per_layer(c.expert_down_bits_per_expert, c.num_hidden_layers);
-+  else
++  else if (c.expert_down_bits_per_expert.empty())
 +    reject("quantization_config.widths.expert_down", "missing");
++  if (!c.expert_down_bits_per_expert.empty())
++    c.expert_down_bits = max_bits_per_layer(c.expert_down_bits_per_expert, c.num_hidden_layers);
  }
  
  }  // namespace
@@ -7742,7 +7867,7 @@ index 095595d..e137dd0 100644
 +
  }  // namespace dgpp
 diff --git a/src/models/ergo/forward.hpp b/src/models/ergo/forward.hpp
-index 3b42e48..9c713bb 100644
+index 3b42e48..f7af09c 100644
 --- a/src/models/ergo/forward.hpp
 +++ b/src/models/ergo/forward.hpp
 @@ -66,6 +66,7 @@ class ErgoModel : public SessionModel<ErgoModel> {
@@ -7763,10 +7888,11 @@ index 3b42e48..9c713bb 100644
    // One cache block's bytes across every pool plane (the NVMe cold tier's
    // record) for a shape that is not built yet.
    static size_t kv_block_bytes_static(const ErgoConfig& cfg, int tp_rank, int tp_world,
-@@ -208,6 +210,17 @@ class ErgoModel : public SessionModel<ErgoModel> {
+@@ -208,6 +210,18 @@ class ErgoModel : public SessionModel<ErgoModel> {
    }
    bool dflash2_proposals_armed() const { return df_.proposals_armed(); }
    const float* dflash2_confidence() const { return df_.confidence(); }
++  static constexpr bool kDraftStopZerosPadding = true;
 +  float* dflash2_stop_floor() { return df_.on() ? df_.stop_floor() : nullptr; }
 +  void set_dspark_markov_stop(bool on) {
 +    if (df_.on()) df_.set_dspark_markov_stop(on);
@@ -7781,7 +7907,7 @@ index 3b42e48..9c713bb 100644
  
   private:
    static constexpr int kBlockTokens = 64;
-@@ -265,7 +278,11 @@ class ErgoModel : public SessionModel<ErgoModel> {
+@@ -265,7 +279,11 @@ class ErgoModel : public SessionModel<ErgoModel> {
    size_t l2_bytes_ = 0;  // the device's L2 cache: what the windows inside a layer share
    static ErgoWindowShape window_shape(const ErgoConfig& cfg, int local_kv_heads, int max_requests, int64_t context,
                                        int max_tokens);
@@ -7794,7 +7920,7 @@ index 3b42e48..9c713bb 100644
  
    ErgoConfig cfg_;
    ErgoLayerStream loader_;
-@@ -273,13 +290,16 @@ class ErgoModel : public SessionModel<ErgoModel> {
+@@ -273,13 +291,16 @@ class ErgoModel : public SessionModel<ErgoModel> {
    ErgoGemmWorkspace gw_;
    int n_split_ = ErgoAttentionLayer::default_decode_splits();
    size_t snapshot_bytes_ = kSnapshotStamp;
@@ -7813,7 +7939,7 @@ index 3b42e48..9c713bb 100644
  
    // Activations [M rows].
    float* resid_ = nullptr;      // [M, H] fp32: the residual stream
-@@ -295,6 +315,7 @@ class ErgoModel : public SessionModel<ErgoModel> {
+@@ -295,6 +316,7 @@ class ErgoModel : public SessionModel<ErgoModel> {
    int32_t* h_owned_ = nullptr;  // pinned [M]
    int owned_for_ = -1;
    int owned_count_ = 0;
@@ -7821,7 +7947,7 @@ index 3b42e48..9c713bb 100644
  
    // The MoE layers' expert-view tables: one per MoE layer on a resident
    // stack (written once), one rewritten per layer on a streaming one.
-@@ -311,6 +332,13 @@ class ErgoModel : public SessionModel<ErgoModel> {
+@@ -311,6 +333,13 @@ class ErgoModel : public SessionModel<ErgoModel> {
    void capture_state(std::vector<std::vector<float>>& into, int T);
    int32_t* h_route_ids_ = nullptr;    // pinned [moe layers][M][top_k] (the diagnostic forward)
    float* h_route_weights_ = nullptr;
@@ -11661,10 +11787,27 @@ index 3b3aac1..f829576 100644
      if (!space.empty()) {
        std::string description = std::string(space) + "." + name;
 diff --git a/tests/cuda/ergo_kernels_test.cu b/tests/cuda/ergo_kernels_test.cu
-index 48c86c8..88a5077 100644
+index 48c86c8..b79cdd1 100644
 --- a/tests/cuda/ergo_kernels_test.cu
 +++ b/tests/cuda/ergo_kernels_test.cu
-@@ -869,6 +869,191 @@ void test_moe_rows() {
+@@ -30,11 +30,16 @@
+ 
+ #include "common/cuda_check.hpp"
+ #include "common/dtypes.hpp"
++#include "kernels/dflash2.hpp"
++#include "kernels/dsv41_dspark.hpp"
+ #include "kernels/ergo.hpp"
++#include "kernels/inkling2_draft.hpp"
+ #include "kernels/latent_format.hpp"
+ #include "kernels/exl3_gemv.hpp"
+ #include "kernels/exl3_moe_rows.hpp"
++#include "kernels/minimax.hpp"
+ #include "kernels/moe_launch.hpp"
++#include "kernels/sample_pick.hpp"
+ #include "models/exl3_matrix.hpp"
+ #include "models/moe.hpp"
+ #include "scale_gemm_test_helpers.hpp"
+@@ -869,10 +874,339 @@ void test_moe_rows() {
      std::printf("  widths up %d down %d shared %d: l2_rel up %.2e down %.2e, grouped == slot\n", mc.up_bits, mc.down_bits,
                  mc.shared_bits, worst_up, worst_down);
    }
@@ -11856,6 +11999,164 @@ index 48c86c8..88a5077 100644
    require(!dgpp::exl3_moe_rows_widths_ok(1, 6) && !dgpp::exl3_moe_rows_widths_ok(7, 6) && !dgpp::exl3_moe_rows_widths_ok(4, 4),
            "uncompiled width pairs are refused");
  }
+ 
++// S4.3-A P1-4: Verify DSpark intra-markov_select gated early-exit kernels:
++//   1. minimax_dspark_confidence_step bit-exact parity vs minimax_dspark_confidence,
++//      -INFINITY output on *stop != 0 (P1-1), sampled 1e30f survival pinning,
++//      and inactive pos[0] < 0 zeroing.
++//   2. Gated dsv41_dspark_markov_bias (both coalesced rank=16 and fallback rank=10)
++//      returns early without mutating outputs when *stop != 0.
++//   3. Gated dflash2_topk_stage / dflash2_topk_merge / dflash2_map_ids zero the
++//      TP wire table and preserve step-0 target IDs without double-mapping d2t.
++void test_s43_dspark_markov_stop() {
++  cudaStream_t stream = nullptr;
++  DGPP_CUDA_OK(cudaStreamCreate(&stream));
++  struct StreamGuard {
++    cudaStream_t s;
++    ~StreamGuard() { cudaStreamDestroy(s); }
++  } sg{stream};
++
++  // --- 1. minimax_dspark_confidence_step ---
++  const int D = 5, W = 32, R = 16, V = 64;
++  std::vector<uint16_t> h_hidden(static_cast<size_t>(D) * W);
++  std::vector<uint16_t> h_pred(static_cast<size_t>(V) * R);
++  std::vector<float> h_weight(static_cast<size_t>(W + R));
++  const float h_bias = -0.15f;
++  for (size_t i = 0; i < h_hidden.size(); ++i)
++    h_hidden[i] = dgpp::float_to_bf16_bits(static_cast<float>((static_cast<int>(i) % 13) - 6) * 0.125f);
++  for (size_t i = 0; i < h_pred.size(); ++i)
++    h_pred[i] = dgpp::float_to_bf16_bits(static_cast<float>((static_cast<int>(i) % 11) - 5) * 0.1f);
++  for (size_t i = 0; i < h_weight.size(); ++i)
++    h_weight[i] = static_cast<float>((static_cast<int>(i) % 7) - 3) * 0.25f;
++  const int64_t h_anchor = 7;
++  const std::vector<int32_t> h_props = {12, 3, 41, 19, 55};
++  const int64_t h_pos_active = 10, h_pos_inactive = -1;
++
++  Dev<uint16_t> d_hidden(h_hidden), d_pred(h_pred);
++  Dev<float> d_weight(h_weight), d_bias(std::vector<float>{h_bias}), d_ref(D), d_step(D), d_surv(1);
++  Dev<int64_t> d_anchor(std::vector<int64_t>{h_anchor});
++  Dev<int64_t> d_pos_act(std::vector<int64_t>{h_pos_active});
++  Dev<int64_t> d_pos_inact(std::vector<int64_t>{h_pos_inactive});
++  Dev<int32_t> d_props(h_props), d_stop(1);
++  dgpp::SampleSpec sp{};
++  sp.temperature = 0.8f;
++  Dev<dgpp::SampleSpec> d_spec_sampled(std::vector<dgpp::SampleSpec>{sp});
++
++  dgpp::minimax_dspark_confidence(d_hidden.p, d_pred.p, d_anchor.p, d_props.p,
++                                  d_weight.p, d_bias.p, d_ref.p, D, W, R, V, stream);
++  dgpp::ink2_draft_stop_reset(d_stop.p, d_surv.p, 1, stream);
++  for (int s = 0; s < D; ++s) {
++    dgpp::minimax_dspark_confidence_step(d_hidden.p, d_pred.p, d_anchor.p, d_props.p,
++                                         d_weight.p, d_bias.p, d_step.p, s, W, R, V,
++                                         d_stop.p, d_surv.p, nullptr, d_pos_act.p, stream);
++  }
++  DGPP_CUDA_OK(cudaStreamSynchronize(stream));
++  const auto ref_out = d_ref.get();
++  const auto step_out = d_step.get();
++  require(std::memcmp(ref_out.data(), step_out.data(), sizeof(float) * static_cast<size_t>(D)) == 0,
++          "minimax_dspark_confidence_step must match minimax_dspark_confidence bit-for-bit when unstopped");
++  float expected_surv = 1.0f;
++  for (int s = 0; s < D; ++s) {
++    const float clamped = std::min<float>(std::max<float>(ref_out[static_cast<size_t>(s)], -60.0f), 60.0f);
++    expected_surv *= 1.0f / (1.0f + std::exp(-clamped));
++  }
++  const float got_surv = d_surv.get()[0];
++  require(std::fabs(got_surv - expected_surv) < 1e-5f,
++          "greedy running survival must equal product of sigmoids");
++
++  // Stopped step writes exact -INFINITY (P1-1) and leaves survival unchanged.
++  d_stop.put({1});
++  d_surv.put({0.42f});
++  dgpp::minimax_dspark_confidence_step(d_hidden.p, d_pred.p, d_anchor.p, d_props.p,
++                                       d_weight.p, d_bias.p, d_step.p, 2, W, R, V,
++                                       d_stop.p, d_surv.p, nullptr, d_pos_act.p, stream);
++  DGPP_CUDA_OK(cudaStreamSynchronize(stream));
++  const auto stopped_out = d_step.get();
++  require(std::isinf(stopped_out[2]) && stopped_out[2] < 0.0f,
++          "stopped confidence_step must write -INFINITY");
++  require(std::memcmp(&stopped_out[0], &ref_out[0], sizeof(float)) == 0 &&
++              std::memcmp(&stopped_out[1], &ref_out[1], sizeof(float)) == 0,
++          "stopped confidence_step must not disturb prior steps");
++  require(d_surv.get()[0] == 0.42f, "stopped confidence_step must not modify survival");
++
++  // Sampled spec pins survival to 1e30f; inactive pos < 0 zeroes survival.
++  d_stop.put({0});
++  d_surv.put({1.0f});
++  dgpp::minimax_dspark_confidence_step(d_hidden.p, d_pred.p, d_anchor.p, d_props.p,
++                                       d_weight.p, d_bias.p, d_step.p, 0, W, R, V,
++                                       d_stop.p, d_surv.p, d_spec_sampled.p, d_pos_act.p, stream);
++  DGPP_CUDA_OK(cudaStreamSynchronize(stream));
++  require(d_surv.get()[0] == 1e30f, "sampled spec pins survival to 1e30f");
++
++  d_surv.put({1.0f});
++  dgpp::minimax_dspark_confidence_step(d_hidden.p, d_pred.p, d_anchor.p, d_props.p,
++                                       d_weight.p, d_bias.p, d_step.p, 0, W, R, V,
++                                       d_stop.p, d_surv.p, d_spec_sampled.p, d_pos_inact.p, stream);
++  DGPP_CUDA_OK(cudaStreamSynchronize(stream));
++  require(d_surv.get()[0] == 0.0f, "inactive padding slot pos < 0 zeroes survival");
++
++  // --- 2. Gated dsv41_dspark_markov_bias (coalesced rank=16 & fallback rank=10) ---
++  for (const int rank : {16, 10}) {
++    const int count = 64;
++    std::vector<float> h_base(count, 1.25f), h_sentinel(count, -999.0f);
++    std::vector<uint16_t> h_emb(static_cast<size_t>(V) * rank, dgpp::float_to_bf16_bits(0.5f));
++    std::vector<uint16_t> h_head(static_cast<size_t>(count) * rank, dgpp::float_to_bf16_bits(0.25f));
++    Dev<float> d_base(h_base), d_out(h_sentinel);
++    Dev<uint16_t> d_emb(h_emb), d_head(h_head);
++    d_stop.put({1});
++    dgpp::dsv41_dspark_markov_bias(d_base.p, count, 0, d_emb.p, d_head.p, rank, 0, count,
++                                   d_anchor.p, 1, 1, d_out.p, count, 1, stream, nullptr, d_stop.p);
++    DGPP_CUDA_OK(cudaStreamSynchronize(stream));
++    const auto out_stopped = d_out.get();
++    require(out_stopped == h_sentinel, "gated dsv41_dspark_markov_bias leaves out untouched when *stop != 0");
++    d_stop.put({0});
++    dgpp::dsv41_dspark_markov_bias(d_base.p, count, 0, d_emb.p, d_head.p, rank, 0, count,
++                                   d_anchor.p, 1, 1, d_out.p, count, 1, stream, nullptr, d_stop.p);
++    DGPP_CUDA_OK(cudaStreamSynchronize(stream));
++    const auto out_live = d_out.get();
++    const float expect = 1.25f + static_cast<float>(rank) * 0.5f * 0.25f;
++    require(std::fabs(out_live[0] - expect) < 1e-4f, "unstopped dsv41_dspark_markov_bias computes expected logit");
++  }
++
++  // --- 3. Gated dflash2_topk_stage / dflash2_topk_merge / dflash2_map_ids ---
++  {
++    const int K = 16, world = 4;
++    // Step-0 target IDs well above a compact draft map size of 16: double-mapping would OOB.
++    std::vector<int32_t> h_ids(K);
++    std::vector<float> h_scores(K);
++    for (int i = 0; i < K; ++i) {
++      h_ids[static_cast<size_t>(i)] = 200000 + i;
++      h_scores[static_cast<size_t>(i)] = 10.0f - static_cast<float>(i);
++    }
++    const size_t table_elems = dgpp::dflash2_topk_table_elems(1, K, world);
++    Dev<int32_t> d_ids(h_ids), d_map(std::vector<int32_t>(K, 77));
++    Dev<float> d_scores(h_scores);
++    Dev<uint16_t> d_table(std::vector<uint16_t>(table_elems, 0x3c00u));
++    d_stop.put({1});
++    dgpp::dflash2_topk_stage(d_ids.p, d_scores.p, 1, K, 196608, 3, world, d_table.p, stream, d_stop.p);
++    dgpp::dflash2_topk_merge(d_table.p, 1, K, world, d_ids.p, d_scores.p, stream, d_map.p, d_stop.p);
++    dgpp::dflash2_map_ids(d_ids.p, K, d_map.p, stream, d_stop.p);
++    DGPP_CUDA_OK(cudaStreamSynchronize(stream));
++    const auto tbl = d_table.get();
++    for (uint16_t v : tbl) require(v == 0u, "gated topk_stage must zero the entire TP wire table");
++    require(d_ids.get() == h_ids, "gated topk_merge and map_ids must preserve step-0 target IDs");
++    require(d_scores.get() == h_scores, "gated topk_merge must preserve step-0 scores");
++  }
++}
++
+ }  // namespace
+ 
+ int main() {
+@@ -896,7 +1230,8 @@ int main() {
+                         {"MoE combine", test_combine},
+                         {"embedding gather, terms and merge", test_embedding},
+                         {"window snapshot and restore", test_window},
+-                        {"EXL3 MoE rows: up, down, row invariance, grouped == slot", test_moe_rows}};
++                        {"EXL3 MoE rows: up, down, row invariance, grouped == slot", test_moe_rows},
++                        {"S4.3-A DSpark markov_stop gated kernels", test_s43_dspark_markov_stop}};
+   int failed = 0;
+   for (const Case& c : cases) {
+     try {
 diff --git a/tests/host/scheduler_test.cpp b/tests/host/scheduler_test.cpp
 index 29fcbc2..bbaecb2 100644
 --- a/tests/host/scheduler_test.cpp
@@ -13677,10 +13978,10 @@ index 0000000..6789443
 +}  // namespace
 diff --git a/tests/unit/ergo_mixed_bits_test.cpp b/tests/unit/ergo_mixed_bits_test.cpp
 new file mode 100644
-index 0000000..30d2a47
+index 0000000..0abb58a
 --- /dev/null
 +++ b/tests/unit/ergo_mixed_bits_test.cpp
-@@ -0,0 +1,612 @@
+@@ -0,0 +1,615 @@
 +// S3.2: Per-expert mixed-BPW EXL3 support for Ergo (2/3/4/5/6/8-bit).
 +// Verifies sidecar expert_bits.json & inline config parsing + strict
 +// validation, exact TP4 VRAM reduction & resident cache key compatibility,
@@ -13892,6 +14193,9 @@ index 0000000..30d2a47
 +    const dgpp::ErgoConfig c = dgpp::ErgoConfig::parse(parsed.root);
 +    require(c.has_per_expert_bits() && c.up_bits(1, 0) == 6 && c.down_bits(1, 0) == 8 && c.up_bits(1, 255) == 2,
 +            "inline expert_up_per_expert / expert_down_per_expert parsed");
++    // P2-4: 1-arg scalar accessors stay synced with max_bits_per_layer even when inline expert_up/down coexist.
++    require(c.up_bits(1) == 6 && c.down_bits(1) == 8,
++            "inline 1-arg up_bits/down_bits synced to max_bits_per_layer");
 +  }
 +
 +  // 4. Strict rejections: invalid widths (1, 7, 9, float), bad shapes, wrong version/family/counts, ambiguous keys.
@@ -14295,10 +14599,10 @@ index 0000000..30d2a47
 +}
 diff --git a/tests/unit/s43_adaptive_spec_test.cpp b/tests/unit/s43_adaptive_spec_test.cpp
 new file mode 100644
-index 0000000..45af2ac
+index 0000000..0bde815
 --- /dev/null
 +++ b/tests/unit/s43_adaptive_spec_test.cpp
-@@ -0,0 +1,398 @@
+@@ -0,0 +1,421 @@
 +// Wave 4 S4.3-A Confidence-Adaptive Speculation unit tests:
 +//   1. Online conditional Platt confidence calibration (convergence on
 +//      over-confident & under-confident streams, conditional masking of
@@ -14452,6 +14756,9 @@ index 0000000..45af2ac
 +
 +  // NaN / Inf and bad argument safety.
 +  {
++    // NaN / Inf (including -INFINITY from early-stopped DSpark steps, P1-1)
++    // leave those bias slots untouched while finite slots update cleanly, and
++    // -INFINITY yields exact 0.0 survival in the verify schedule even with bias.
 +    const float nan_f = std::numeric_limits<float>::quiet_NaN();
 +    const float inf_f = std::numeric_limits<float>::infinity();
 +    std::array<double, 4> bias = {0.2, 0.3, 0.4, 0.5};
@@ -14460,6 +14767,14 @@ index 0000000..45af2ac
 +    require(bias[0] == 0.2 && bias[1] == 0.3 && bias[2] == 0.4,
 +            "non-finite conf logits leave their bias slots untouched");
 +    require(std::isfinite(bias[3]) && bias[3] > 0.5, "finite slot still updates cleanly");
++    const std::array<float, 4> stopped_conf = {logit_f(0.95), -inf_f, -inf_f, -inf_f};
++    const std::array<double, 4> pos_bias = {0.5, 2.0, 2.0, 2.0};
++    require(dgpp::scheduled_verify_depth(stopped_conf.data(), 4, 8.0f, 0.05f, 1.0, pos_bias.data()) == 1,
++            "-INFINITY stopped positions yield 0 survival even under positive Platt bias");
++    std::array<double, 4> stopped_bias = {0.1, 0.2, 0.3, 0.4};
++    dgpp::verify_confidence_bias_update(stopped_bias.data(), stopped_conf.data(), 4, 1, 0.08, 0.02, 2.0);
++    require(stopped_bias[0] > 0.1 && stopped_bias[1] == 0.2 && stopped_bias[2] == 0.3 && stopped_bias[3] == 0.4,
++            "-INFINITY stopped position at rejection index does not poison Platt bias");
 +    const auto snapshot = bias;
 +    dgpp::verify_confidence_bias_update(nullptr, conf.data(), 4, 2, 0.1, 0.02, 2.0);
 +    dgpp::verify_confidence_bias_update(bias.data(), nullptr, 4, 2, 0.1, 0.02, 2.0);
@@ -14591,6 +14906,18 @@ index 0000000..45af2ac
 +  require(global_lam > c1_before * 1.4, "global EWMA drifts strongly up during C4 burst");
 +  require(bucket1 == c1_before, "C1 bucket suffers zero lag when returning from C4 burst");
 +  require(bucket4 > floor4, "C4 bucket converges above C4 reservation floor");
++
++  // P2-2: base_ms == 0 with explicit configured_lambda > 0 must NOT raise the
++  // bucket floor to 1/row_ms (which would drive threshold >= 1.0 and collapse depth to 0).
++  const float explicit_lam = 0.05f;
++  for (int live : {1, 2, 4, 8}) {
++    const double fb = dgpp::verify_bucket_floor_lambda(live, explicit_lam, 0.0f, row_ms, 1.0);
++    require(std::fabs(fb - explicit_lam) < 1e-12,
++            "base_ms == 0 preserves configured lambda floor without collapsing depth");
++    const std::vector<float> hot(5, logit_f(0.95));
++    require(dgpp::scheduled_verify_depth(hot.data(), 5, row_ms, static_cast<float>(fb)) == 5,
++            "base_ms == 0 with explicit lambda still verifies confident drafts");
++  }
 +}
 +
 +DGPP_TEST(s43_cluster_config_and_fabric_wire_roundtrip) {
