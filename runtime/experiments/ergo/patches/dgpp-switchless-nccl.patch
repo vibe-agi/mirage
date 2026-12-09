@@ -413,7 +413,7 @@ index 91c43a9..ad32e0f 100644
      const int rc = serve_openai(engine.get(), family->vocab_size(), generation_eos, ckpt,
                                  model_display, knobs, no_eos, boot_s(), /*journal=*/nullptr,
 diff --git a/apps/ergo_forward_check.cpp b/apps/ergo_forward_check.cpp
-index 06bdd19..0b7c5d8 100644
+index 06bdd19..ecd76e2 100644
 --- a/apps/ergo_forward_check.cpp
 +++ b/apps/ergo_forward_check.cpp
 @@ -19,6 +19,10 @@
@@ -443,7 +443,16 @@ index 06bdd19..0b7c5d8 100644
        else if (a == "--draft-probe") {
          std::stringstream ss(next(i));
          std::string item;
-@@ -336,8 +342,14 @@ int main(int argc, char** argv) {
+@@ -297,6 +303,8 @@ int main(int argc, char** argv) {
+       else if (a == "--schedule-fixed") schedule_adapt = false;
+       else throw std::runtime_error("unknown argument " + a);
+     }
++    if (!scan_router_stats.empty() && graph_steps > 0)
++      throw std::runtime_error("--scan-router-stats cannot be combined with --graph-steps");
+     if (ckpt.empty()) {
+       if (model_id.empty()) throw std::runtime_error("--model or --checkpoint-dir is required");
+       std::string err;
+@@ -336,8 +344,14 @@ int main(int argc, char** argv) {
      }
      // --forward-split N: the forward runs each N-token slice of the ids as
      // its own sequence from position 0, so the model is sized for a slice.
@@ -460,7 +469,7 @@ index 06bdd19..0b7c5d8 100644
      const int H = cfg.hidden_size;
      const int steps = std::max(decode_steps, graph_steps);
      // A walk's rows: the whole prompt for the diagnostic forward, the
-@@ -373,11 +385,14 @@ int main(int argc, char** argv) {
+@@ -373,11 +387,14 @@ int main(int argc, char** argv) {
        if (bulk_slots > 0) bus_options.bulk_slots = bulk_slots;
        if (bulk_pace_gbps >= 0) bus_options.bulk_pace_gbps = bulk_pace_gbps;
        if (bulk_inflight > 0) bus_options.bulk_inflight_per_lane = bulk_inflight;
@@ -477,7 +486,7 @@ index 06bdd19..0b7c5d8 100644
        if (lanes > 0 && static_cast<size_t>(lanes) < bus_options.lane_devices.size())
          bus_options.lane_devices.resize(static_cast<size_t>(lanes));
        bus_options.pair_bulk_segments = collective_transport == "flag";
-@@ -624,29 +639,52 @@ int main(int argc, char** argv) {
+@@ -624,29 +641,52 @@ int main(int argc, char** argv) {
        return 0;
      }
  
@@ -3365,22 +3374,24 @@ index 3207c2b..6e5c50e 100644
  //
  // A strong match is taken on its own. A weak one only if the drafter
 diff --git a/src/engine/nvme_tier.hpp b/src/engine/nvme_tier.hpp
-index fb3f8dd..ab035ed 100644
+index fb3f8dd..969f4d8 100644
 --- a/src/engine/nvme_tier.hpp
 +++ b/src/engine/nvme_tier.hpp
-@@ -536,6 +536,11 @@ class NvmeTier {
+@@ -536,6 +536,13 @@ class NvmeTier {
      return out;
    }
  
 +  void set_wakeup(std::function<void()> cb) {
-+    std::lock_guard<std::mutex> lock(mutex_);
++    // Dedicated wakeup_mutex_ (never acquired under mutex_) acts as a teardown
++    // barrier: set_wakeup(nullptr) blocks until any in-flight worker callback exits.
++    std::lock_guard<std::mutex> lock(wakeup_mutex_);
 +    wakeup_ = std::move(cb);
 +  }
 +
    sched::SchedulerEngine::DiskEngineStats stats() const {
      std::lock_guard<std::mutex> lock(mutex_);
      sched::SchedulerEngine::DiskEngineStats s = stats_;
-@@ -906,8 +911,12 @@ class NvmeTier {
+@@ -906,8 +913,12 @@ class NvmeTier {
      // The job is whole before the worker can see it: a buffer abandoned to
      // the worker by an earlier op keeps the worker reading `active_` under
      // the lock at any time, so the publication is under the lock too.
@@ -3395,7 +3406,7 @@ index fb3f8dd..ab035ed 100644
      job.seq = ++job_seq_;
      job.block_slices = (static_cast<int64_t>(job.blocks.size()) + per_chunk_ - 1) / per_chunk_;
      job.blob_slices = (blob_pages_ + per_chunk_ - 1) / per_chunk_;
-@@ -1113,19 +1122,24 @@ class NvmeTier {
+@@ -1113,19 +1124,27 @@ class NvmeTier {
        // written, so a commit never names a page whose check is not on
        // disk (a crash between leaves the entry unreadable, never wrong).
        if (ok && !restore && crc_fd_ >= 0) ok = write_crc_entries(written, &why);
@@ -3406,7 +3417,7 @@ index fb3f8dd..ab035ed 100644
 -        buf->state = Buffer::kFree;
 -        buf->slice = -1;
 -        continue;
-+      std::function<void()> wakeup_cb;
++      bool notify_wakeup = false;
 +      {
 +        std::lock_guard<std::mutex> lock(mutex_);
 +        // The job may have ended (abandoned) while the I/O ran: its buffer
@@ -3421,21 +3432,25 @@ index fb3f8dd..ab035ed 100644
 +        // the buffer; a failure frees it either way.
 +        buf->state = ok && restore ? Buffer::kReady : Buffer::kFree;
 +        if (!ok || !restore) buf->slice = -1;
-+        wakeup_cb = wakeup_;
++        notify_wakeup = true;
++      }
++      if (notify_wakeup) {
++        std::lock_guard<std::mutex> wlock(wakeup_mutex_);
++        if (wakeup_) wakeup_();
        }
 -      if (!ok && active_->why.empty()) active_->why = why;
 -      // A finished read is the pump's to scatter; a finished write frees
 -      // the buffer; a failure frees it either way.
 -      buf->state = ok && restore ? Buffer::kReady : Buffer::kFree;
 -      if (!ok || !restore) buf->slice = -1;
-+      if (wakeup_cb) wakeup_cb();
      }
    }
  
-@@ -1271,6 +1285,7 @@ class NvmeTier {
+@@ -1271,6 +1290,8 @@ class NvmeTier {
    std::vector<sched::SchedulerEngine::DiskCompletion> completions_;
    mutable std::mutex mutex_;
    std::condition_variable cv_;
++  std::mutex wakeup_mutex_;
 +  std::function<void()> wakeup_;
    sched::SchedulerEngine::DiskEngineStats stats_;
    bool stop_ = false;
@@ -7116,10 +7131,10 @@ index cfa2d97..ce8951d 100644
    // The deepest live entry whose position is one of `cuts` (all < the
    // prompt's length) and whose ids equal the prompt's first `position`
 diff --git a/src/sched/scheduler.cpp b/src/sched/scheduler.cpp
-index eccc588..2be3a22 100644
+index eccc588..ebf84aa 100644
 --- a/src/sched/scheduler.cpp
 +++ b/src/sched/scheduler.cpp
-@@ -428,6 +428,64 @@ bool Scheduler::evict_to_fit(const Request& r, int64_t& free_blocks) {
+@@ -428,6 +428,89 @@ bool Scheduler::evict_to_fit(const Request& r, int64_t& free_blocks) {
    }
  }
  
@@ -7132,7 +7147,9 @@ index eccc588..2be3a22 100644
 +  return true;
 +}
 +
-+bool Scheduler::coalesced_by_cold_head(int arrival, const std::vector<int>& pending_begins) const {
++bool Scheduler::coalesced_by_cold_head(int arrival, const std::vector<int>& pending_begins,
++                                       int* matched_leader,
++                                       int64_t* matched_computed) const {
 +  constexpr int kMaxCoalesceWaitTicks = 256;
 +  const Request& r = requests_[static_cast<size_t>(arrival)];
 +  if (!policy_.prefix_head_snapshots || !prefix_info_.body_snapshots || !cache_on(r)) return false;
@@ -7168,7 +7185,11 @@ index eccc588..2be3a22 100644
 +    const Request& leader = requests_[j];
 +    if (leader.state != State::kPrefilling) continue;
 +    if (leader.prefill_head_slot < 0 || leader.prefill_head_position != head_pos) continue;
-+    if (matches_leader(leader, leader.prefill_head_position)) return true;
++    if (matches_leader(leader, leader.prefill_head_position)) {
++      if (matched_leader) *matched_leader = static_cast<int>(j);
++      if (matched_computed) *matched_computed = leader.prefill_computed;
++      return true;
++    }
 +  }
 +  for (const int b : pending_begins) {
 +    if (b == arrival || b < 0 || static_cast<size_t>(b) >= requests_.size()) continue;
@@ -7176,40 +7197,60 @@ index eccc588..2be3a22 100644
 +    if (!cache_on(leader)) continue;
 +    const PrefixPlan lplan = plan_prefix(leader);
 +    if (lplan.head_snap_position != head_pos || lplan.attach_position >= head_pos) continue;
-+    if (matches_leader(leader, lplan.head_snap_position)) return true;
++    if (matches_leader(leader, lplan.head_snap_position)) {
++      if (matched_leader) *matched_leader = b;
++      if (matched_computed) *matched_computed = leader.prefill_computed;
++      return true;
++    }
 +  }
 +  return false;
++}
++
++void Scheduler::record_coalesce_wait(Request& r, int leader_arrival, int64_t leader_computed) {
++  if (r.coalesce_wait_tick == ticks_) return;
++  r.coalesce_wait_tick = ticks_;
++  // Only count stall ticks where the matched leader made zero prefill progress,
++  // so 100K+ cold heads under small busy-prefill budgets stay coalesced to the cut.
++  if (r.coalesce_leader_arrival != leader_arrival ||
++      leader_computed > r.coalesce_leader_computed) {
++    r.coalesce_leader_arrival = leader_arrival;
++    r.coalesce_leader_computed = leader_computed;
++    r.coalesce_wait_ticks = 0;
++  } else {
++    ++r.coalesce_wait_ticks;
++  }
 +}
 +
  int Scheduler::next_admissible() {
    for (size_t i = 0; i < requests_.size(); ++i) {
      if (requests_[i].state != State::kQueued) continue;
-@@ -435,6 +493,16 @@ int Scheduler::next_admissible() {
+@@ -435,6 +518,15 @@ int Scheduler::next_admissible() {
      // (issue #26) stands aside until the op's commit lands, as does one whose
      // restore an op in flight blocks (start_restores decided at the tick's top).
      if (requests_[i].restore_op != 0 || requests_[i].restore_blocked) continue;
 +    // Cold-head subagent coalescing (S2-3): defer admitting a cold follower
 +    // whose head cut matches an active prefill leader until that leader lands
 +    // its head snapshot (so the follower attaches zero-copy CoW).
-+    if (coalesced_by_cold_head(static_cast<int>(i), {})) {
-+      if (requests_[i].coalesce_wait_tick != ticks_) {
-+        requests_[i].coalesce_wait_tick = ticks_;
-+        ++requests_[i].coalesce_wait_ticks;
-+      }
++    int leader_arrival = -1;
++    int64_t leader_computed = -1;
++    if (coalesced_by_cold_head(static_cast<int>(i), {}, &leader_arrival, &leader_computed)) {
++      record_coalesce_wait(requests_[i], leader_arrival, leader_computed);
 +      continue;
 +    }
      // No head-of-line blocking: the OLDEST request that FITS admits. A
      // large deferred request must not dam the queue behind it — the
      // starvation it could suffer under an unbounded small-request stream
-@@ -611,6 +679,7 @@ const Scheduler::Result* Scheduler::find(const std::string& id) const {
+@@ -611,6 +703,9 @@ const Scheduler::Result* Scheduler::find(const std::string& id) const {
  
  int Scheduler::admit_prepare(int arrival) {
    Request& r = requests_[static_cast<size_t>(arrival)];
 +  r.coalesce_wait_ticks = 0;
++  r.coalesce_leader_arrival = -1;
++  r.coalesce_leader_computed = -1;
    const int slot = free_slot();
    if (slot < 0)
      throw std::logic_error("Scheduler: admit without a free slot");
-@@ -620,6 +689,7 @@ int Scheduler::admit_prepare(int arrival) {
+@@ -620,6 +715,7 @@ int Scheduler::admit_prepare(int arrival) {
    engine_->configure_logprobs(slot, r.spec.logprobs);
    engine_->configure_constraint(slot, r.spec.grammar);
    engine_->configure_logit_bias(slot, r.spec.logit_bias);
@@ -7217,7 +7258,7 @@ index eccc588..2be3a22 100644
    // The slot is taken for the group's other members' free_slot() scans.
    slots_[static_cast<size_t>(slot)] = arrival;
    engine_->prefill_monitor()->begin(slot, r.spec.id, static_cast<int64_t>(r.spec.prompt.size()));
-@@ -738,8 +808,10 @@ void Scheduler::admit(int arrival) {
+@@ -738,8 +834,10 @@ void Scheduler::admit(int arrival) {
        // the arena full, was this very entry (the curve sweep's find of
        // 2026-09-05: "PrefixArena: slot 25 is empty" — the victim's slot came
        // back as the snapshot slot, and the prefill attached to nothing).
@@ -7230,7 +7271,7 @@ index eccc588..2be3a22 100644
        pp.attach_slot = cache_.entry(plan.attach_entry).slot;
        pp.attach_position = plan.attach_position;
        log_prefix_within(r, plan);
-@@ -815,8 +887,10 @@ void Scheduler::begin_prefill(int arrival, int64_t budget) {
+@@ -815,8 +913,10 @@ void Scheduler::begin_prefill(int arrival, int64_t budget) {
      if (cache_on(r)) {
        const PrefixPlan plan = plan_prefix(r);
        if (plan.attach_entry >= 0) {
@@ -7243,16 +7284,17 @@ index eccc588..2be3a22 100644
          r.attach_entry = plan.attach_entry;
          r.attach_position = plan.attach_position;
          pp.attach_slot = cache_.entry(plan.attach_entry).slot;
-@@ -997,14 +1071,24 @@ void Scheduler::apply_prefill_progress(int arrival, const SchedulerEngine::Prefi
+@@ -997,14 +1097,25 @@ void Scheduler::apply_prefill_progress(int arrival, const SchedulerEngine::Prefi
    if (r.prefill_computed > expected || progress.first_token < -1 ||
        (r.prefill_computed == expected && progress.first_token < 0))
      throw std::runtime_error("Scheduler: invalid prefill completion progress");
-+  // Publish the head snapshot immediately once the chunk crosses its cut so
-+  // coalesced cold-head followers can attach zero-copy CoW on the very next
-+  // tick without waiting for the rest of the leader's prompt.
-+  if (r.prefill_head_slot >= 0 && progress.head_snap_taken &&
++  // Publish or release the head snapshot immediately once the chunk crosses
++  // its cut so coalesced cold-head followers attach zero-copy CoW on the very
++  // next tick — or unblock cleanly if pool exhaustion prevented the snapshot.
++  if (r.prefill_head_slot >= 0 &&
 +      r.attached_tokens + r.prefill_computed >= r.prefill_head_position) {
-+    finish_prefill_snapshot(r, r.prefill_head_slot, r.prefill_head_position, true, /*head=*/true);
++    finish_prefill_snapshot(r, r.prefill_head_slot, r.prefill_head_position,
++                            progress.head_snap_taken, /*head=*/true);
 +    r.prefill_head_slot = -1;
 +  }
    if (progress.first_token < 0) return;
@@ -7271,7 +7313,7 @@ index eccc588..2be3a22 100644
    finish_prefill_snapshot(r, r.prefill_body_slot, r.prefill_body_position,
                            progress.body_snap_taken);
    r.prefill_body_slot = -1;
-@@ -1319,6 +1403,7 @@ bool Scheduler::append_token(int arrival, int32_t token,
+@@ -1319,6 +1430,7 @@ bool Scheduler::append_token(int arrival, int32_t token,
  void Scheduler::retire(int arrival, Result::Status status,
                         Result::Reason reason) {
    Request& r = requests_[static_cast<size_t>(arrival)];
@@ -7279,7 +7321,7 @@ index eccc588..2be3a22 100644
    if (r.slot >= 0) engine_->prefill_monitor()->finish(r.slot);
    if (r.state == State::kPrefilling)
      prefill_request_ms_ += std::chrono::duration<double, std::milli>(
-@@ -1363,8 +1448,12 @@ void Scheduler::retire(int arrival, Result::Status status,
+@@ -1363,8 +1475,12 @@ void Scheduler::retire(int arrival, Result::Status status,
    // end right). Without one the rolling entry stands.
    const bool tail_snapshot = r.step_tail > 0 && policy_.prefix_tail_snapshots &&
                               r.step_tail <= prefix_info_.snapshot_behind_rows;
@@ -7294,7 +7336,7 @@ index eccc588..2be3a22 100644
      const int64_t align = std::max<int64_t>(1, prefix_info_.align);
      const int64_t committed =
          static_cast<int64_t>(r.spec.prompt.size()) + r.steps_done - 1;
-@@ -1399,11 +1488,11 @@ void Scheduler::retire(int arrival, Result::Status status,
+@@ -1399,11 +1515,11 @@ void Scheduler::retire(int arrival, Result::Status status,
      engine_->close(r.slot);
      slots_[static_cast<size_t>(r.slot)] = -1;
    }
@@ -7311,7 +7353,7 @@ index eccc588..2be3a22 100644
    if (r.rolling_slot >= 0) {
      const int slot = r.rolling_slot;
      const int64_t position = r.rolling_position;
-@@ -1414,7 +1503,7 @@ void Scheduler::retire(int arrival, Result::Status status,
+@@ -1414,7 +1530,7 @@ void Scheduler::retire(int arrival, Result::Status status,
          reason == Result::Reason::kCancelled && position > 0 &&
          position <= static_cast<int64_t>(r.spec.prompt.size()) + r.steps_done - 1;
      if (reason == Result::Reason::kEos || reason == Result::Reason::kSteps ||
@@ -7320,7 +7362,7 @@ index eccc588..2be3a22 100644
        std::vector<int64_t> ids(r.spec.prompt.begin(), r.spec.prompt.end());
        const int64_t gen = position - static_cast<int64_t>(r.spec.prompt.size());
        if (gen > 0)
-@@ -1437,6 +1526,12 @@ void Scheduler::retire(int arrival, Result::Status status,
+@@ -1437,6 +1553,12 @@ void Scheduler::retire(int arrival, Result::Status status,
        emit_prefix(r.spec.id, "drop", position, slot);
      }
    }
@@ -7333,7 +7375,7 @@ index eccc588..2be3a22 100644
    r.state = State::kTerminal;
    Result& res = results_[static_cast<size_t>(arrival)];
    res.status = status;
-@@ -1444,6 +1539,22 @@ void Scheduler::retire(int arrival, Result::Status status,
+@@ -1444,6 +1566,22 @@ void Scheduler::retire(int arrival, Result::Status status,
    res.slot = r.slot;
    res.steps_done = r.steps_done;
    res.generated = std::move(r.generated);
@@ -7356,7 +7398,7 @@ index eccc588..2be3a22 100644
    r.slot = -1;
    ++retired_;
    if (observer_) observer_->on_retire(r.spec.id, res);
-@@ -1496,6 +1607,7 @@ void Scheduler::release_retired(Request& r, Result& res) {
+@@ -1496,6 +1634,7 @@ void Scheduler::release_retired(Request& r, Result& res) {
    PrefixCache::Images().swap(r.cache_images);
    std::vector<int64_t>().swap(r.spec.boundaries);
    std::vector<LogitBias>().swap(r.spec.logit_bias);
@@ -7364,7 +7406,7 @@ index eccc588..2be3a22 100644
    r.spec.grammar = text::GrammarSpec{};
    std::vector<int64_t>().swap(r.cuts);
    std::vector<uint64_t>().swap(r.cut_hashes);
-@@ -1713,11 +1825,15 @@ bool Scheduler::quantum(std::optional<int64_t> adaptive_budget) {
+@@ -1713,11 +1852,15 @@ bool Scheduler::quantum(std::optional<int64_t> adaptive_budget) {
    if (group_advance) {
      int64_t readers = 0;
      int open_slots = static_cast<int>(std::count(slots_.begin(), slots_.end(), -1));
@@ -7381,21 +7423,20 @@ index eccc588..2be3a22 100644
          ++readers;
          --open_slots;
        }
-@@ -1770,6 +1886,13 @@ bool Scheduler::quantum(std::optional<int64_t> adaptive_budget) {
+@@ -1770,6 +1913,12 @@ bool Scheduler::quantum(std::optional<int64_t> adaptive_budget) {
          // ops that block it, does not begin cold: its deepest state is on
          // its way into memory.
          if (requests_[i].restore_op != 0 || requests_[i].restore_blocked) continue;
-+        if (coalesced_by_cold_head(static_cast<int>(i), begins)) {
-+          if (requests_[i].coalesce_wait_tick != ticks_) {
-+            requests_[i].coalesce_wait_tick = ticks_;
-+            ++requests_[i].coalesce_wait_ticks;
-+          }
++        int leader_arrival = -1;
++        int64_t leader_computed = -1;
++        if (coalesced_by_cold_head(static_cast<int>(i), begins, &leader_arrival, &leader_computed)) {
++          record_coalesce_wait(requests_[i], leader_arrival, leader_computed);
 +          continue;
 +        }
          // Text of any size can join an early-admission walk, including
          // prompts shorter than one alignment unit. Images retain their
          // existing eligibility rules.
-@@ -2088,8 +2211,15 @@ Scheduler::Meters Scheduler::meters() const {
+@@ -2088,8 +2237,15 @@ Scheduler::Meters Scheduler::meters() const {
    return m;
  }
  
@@ -7412,7 +7453,7 @@ index eccc588..2be3a22 100644
    const int64_t align = std::max<int64_t>(1, prefix_info_.align);
    // Blocks the hops armed in this pass will take inside the step, after
    // the snapshots below have taken theirs: each arm reserves its own.
-@@ -2252,6 +2382,13 @@ bool Scheduler::restore_in_flight() const {
+@@ -2252,6 +2408,13 @@ bool Scheduler::restore_in_flight() const {
    return false;
  }
  
@@ -7426,7 +7467,7 @@ index eccc588..2be3a22 100644
  void Scheduler::want_spill(int entry, const std::string& id) {
    if (!disk_.enabled()) return;
    const PrefixCache::Entry& m = cache_.entry(entry);
-@@ -2267,7 +2404,13 @@ void Scheduler::want_spill(int entry, const std::string& id) {
+@@ -2267,7 +2430,13 @@ void Scheduler::want_spill(int entry, const std::string& id) {
  
  void Scheduler::start_spills() {
    if (!disk_.enabled()) return;
@@ -7442,7 +7483,7 @@ index eccc588..2be3a22 100644
      disk_wanted_.erase(disk_wanted_.begin());
      if (want.entry < 0 || want.entry >= cache_.size()) continue;
 diff --git a/src/sched/scheduler.hpp b/src/sched/scheduler.hpp
-index f8f216a..d89c79d 100644
+index f8f216a..b3740dd 100644
 --- a/src/sched/scheduler.hpp
 +++ b/src/sched/scheduler.hpp
 @@ -28,6 +28,7 @@
@@ -7583,16 +7624,18 @@ index f8f216a..d89c79d 100644
    const AdmissionPolicy& admission_policy() const { return policy_; }
    bool adaptive_prefill() const {
      return policy_.prefill_budget_tokens > 0 &&
-@@ -997,6 +1079,8 @@ class Scheduler {
+@@ -997,6 +1079,10 @@ class Scheduler {
      // what it needs (a slot busy spilling, another entry's restore): it
      // waits a tick rather than prefilling cold; re-decided at every tick's top.
      bool restore_blocked = false;
-+    int coalesce_wait_ticks = 0;  // bounded wait ticks while coalesced behind a cold-head leader
++    int coalesce_wait_ticks = 0;            // stall ticks while coalesced behind a cold-head leader
 +    uint64_t coalesce_wait_tick = 0;
++    int coalesce_leader_arrival = -1;       // last matched cold-head leader arrival
++    int64_t coalesce_leader_computed = -1;  // leader's prefill_computed when last observed
      PrefixCache::Images cache_images;
      // The retire line's numbers: the admission clock, the
      // prefill's wall and the prompt tokens an attach skipped, and the
-@@ -1055,9 +1139,19 @@ class Scheduler {
+@@ -1055,9 +1141,22 @@ class Scheduler {
    // The blocks an admission must find FREE: the reservation less the full
    // blocks an attach shares.
    int64_t new_blocks(const Request& r, const PrefixPlan& plan) const;
@@ -7606,13 +7649,16 @@ index f8f216a..d89c79d 100644
 +  // Cold-head subagent coalescing (S2-3): returns true when queued request
 +  // `arrival` has a cold head cut matching an already-active prefill leader
 +  // (or an earlier begin in `pending_begins`) that has not yet published its
-+  // head snapshot, within a bounded safety cap.
-+  bool coalesced_by_cold_head(int arrival, const std::vector<int>& pending_begins) const;
++  // head snapshot, within a bounded stall-only safety cap.
++  bool coalesced_by_cold_head(int arrival, const std::vector<int>& pending_begins,
++                              int* matched_leader = nullptr,
++                              int64_t* matched_computed = nullptr) const;
++  void record_coalesce_wait(Request& r, int leader_arrival, int64_t leader_computed);
 +  bool cut_hash_at(const Request& r, int64_t position, uint64_t* out_hash) const;
    // A free arena slot, or the LRU unattached entry's (released on the
    // engine, an "evict" event under `id`); -1 when neither exists.
    int acquire_arena_slot(const std::string& id);
-@@ -1243,6 +1337,7 @@ class Scheduler {
+@@ -1243,6 +1342,7 @@ class Scheduler {
    };
    std::vector<DiskWant> disk_wanted_;
    bool restore_in_flight() const;
@@ -8040,7 +8086,7 @@ index a9ad9ca..ebf7881 100644
      return tok_->decode(ids, /*skip_special_tokens=*/true);
    }
 diff --git a/src/serve/generation_service.cpp b/src/serve/generation_service.cpp
-index 203d1a3..fea8b14 100644
+index 203d1a3..fad6c22 100644
 --- a/src/serve/generation_service.cpp
 +++ b/src/serve/generation_service.cpp
 @@ -19,7 +19,10 @@
@@ -8054,7 +8100,34 @@ index 203d1a3..fea8b14 100644
  #include "serve/json_out.hpp"
  #include "serve/utf8.hpp"
  
-@@ -134,10 +137,12 @@ void append_timings(std::string* out, int prompt_tokens, int cached_tokens,
+@@ -104,6 +107,26 @@ const char* finish_reason(Scheduler::Result::Reason r, bool tool_calls) {
+ 
+ // Response-only compatibility metrics. Existing usage, scheduler meters,
+ // Prometheus histograms and throughput logs retain their own definitions.
++// Optional X-Prompt-Cache-Key header: trims leading/trailing spaces & tabs
++// and enforces 1..256 printable non-whitespace ASCII bytes (0x21..0x7e),
++// matching miraged's _sanitize_cache_key. Returns true if absent or valid.
++bool parse_prompt_cache_key_header(const HttpRequest& req, std::string* out) {
++  const std::string* hdr_key = req.header("X-Prompt-Cache-Key");
++  if (!hdr_key) return true;
++  size_t b = 0;
++  size_t e = hdr_key->size();
++  while (b < e && ((*hdr_key)[b] == ' ' || (*hdr_key)[b] == '\t')) ++b;
++  while (e > b && ((*hdr_key)[e - 1] == ' ' || (*hdr_key)[e - 1] == '\t')) --e;
++  const size_t n = e - b;
++  if (n == 0 || n > 256) return false;
++  for (size_t i = b; i < e; ++i) {
++    const unsigned char ch = static_cast<unsigned char>((*hdr_key)[i]);
++    if (ch < 0x21u || ch > 0x7eu) return false;
++  }
++  out->assign(hdr_key->data() + b, n);
++  return true;
++}
++
+ // llama.cpp server_slot_stats (9c2e0e491a82): prompt rates count uncached
+ // tokens; decode rates exclude the first token supplied by each prefill.
+ void append_timings(std::string* out, int prompt_tokens, int cached_tokens,
+@@ -134,10 +157,12 @@ void append_timings(std::string* out, int prompt_tokens, int cached_tokens,
  
  // The usage object, with the details OpenAI reports:
  // prompt_tokens_details.cached_tokens — the prompt tokens the prefix cache
@@ -8070,7 +8143,7 @@ index 203d1a3..fea8b14 100644
    out->append("\"usage\":{\"prompt_tokens\":");
    append_json_int(out, prompt_tokens);
    out->append(",\"completion_tokens\":");
-@@ -148,9 +153,94 @@ void append_usage(std::string* out, int prompt_tokens, int completion_tokens,
+@@ -148,9 +173,94 @@ void append_usage(std::string* out, int prompt_tokens, int completion_tokens,
    append_json_int(out, cached_tokens);
    out->append("},\"completion_tokens_details\":{\"reasoning_tokens\":");
    append_json_int(out, reasoning_tokens);
@@ -8165,7 +8238,7 @@ index 203d1a3..fea8b14 100644
  // The chat.completion.chunk preamble: id/object/created/model.
  void append_chunk_preamble(std::string* out, const std::string& id,
                             int64_t created, const std::string& model) {
-@@ -261,7 +351,8 @@ std::string chat_chunk_final(const std::string& id, int64_t created,
+@@ -261,7 +371,8 @@ std::string chat_chunk_final(const std::string& id, int64_t created,
  std::string chat_chunk_usage(const std::string& id, int64_t created,
                               const std::string& model, int prompt_tokens,
                               int completion_tokens, int cached_tokens,
@@ -8175,7 +8248,7 @@ index 203d1a3..fea8b14 100644
    std::string out;
    out.append("{\"id\":");
    append_json_string(&out, id);
-@@ -271,7 +362,7 @@ std::string chat_chunk_usage(const std::string& id, int64_t created,
+@@ -271,7 +382,7 @@ std::string chat_chunk_usage(const std::string& id, int64_t created,
    append_json_string(&out, model);
    out.append(",\"system_fingerprint\":null,\"choices\":[],");
    append_usage(&out, prompt_tokens, completion_tokens, cached_tokens,
@@ -8184,7 +8257,7 @@ index 203d1a3..fea8b14 100644
    out.push_back('}');
    return out;
  }
-@@ -298,7 +389,8 @@ std::string chat_completion_body(const std::string& id, int64_t created,
+@@ -298,7 +409,8 @@ std::string chat_completion_body(const std::string& id, int64_t created,
                                   const std::string& model,
                                   const std::string& choices_json,
                                   int prompt_tokens, int completion_tokens,
@@ -8194,7 +8267,7 @@ index 203d1a3..fea8b14 100644
    std::string out;
    out.append("{\"id\":");
    append_json_string(&out, id);
-@@ -310,7 +402,7 @@ std::string chat_completion_body(const std::string& id, int64_t created,
+@@ -310,7 +422,7 @@ std::string chat_completion_body(const std::string& id, int64_t created,
    out.append(choices_json);
    out.append("],");
    append_usage(&out, prompt_tokens, completion_tokens, cached_tokens,
@@ -8203,7 +8276,7 @@ index 203d1a3..fea8b14 100644
    out.push_back('}');
    return out;
  }
-@@ -381,7 +473,8 @@ std::string text_completion_body(const std::string& id, int64_t created,
+@@ -381,7 +493,8 @@ std::string text_completion_body(const std::string& id, int64_t created,
                                   const std::string& model,
                                   const std::string& choices_json,
                                   int prompt_tokens, int completion_tokens,
@@ -8213,7 +8286,7 @@ index 203d1a3..fea8b14 100644
    std::string out;
    out.append("{\"id\":");
    append_json_string(&out, id);
-@@ -392,7 +485,7 @@ std::string text_completion_body(const std::string& id, int64_t created,
+@@ -392,7 +505,7 @@ std::string text_completion_body(const std::string& id, int64_t created,
    out.append(",\"system_fingerprint\":null,\"choices\":[");
    out.append(choices_json);
    out.append("],");
@@ -8222,7 +8295,7 @@ index 203d1a3..fea8b14 100644
    out.push_back('}');
    return out;
  }
-@@ -561,6 +654,7 @@ GenerationService::GenerationService(const ServiceConfig& cfg,
+@@ -561,6 +674,7 @@ GenerationService::GenerationService(const ServiceConfig& cfg,
          "GenerationService: sse_ping_interval must be -1 or positive seconds");
    meters_ = sched_.meters();
    prefix_stats_ = engine_->prefix_engine_stats();
@@ -8230,7 +8303,7 @@ index 203d1a3..fea8b14 100644
    boundary_ids_ = frontend_->boundary_token_ids();
    std::sort(boundary_ids_.begin(), boundary_ids_.end());
    boundary_ids_.erase(std::unique(boundary_ids_.begin(), boundary_ids_.end()),
-@@ -656,10 +750,12 @@ GenerationService::GenerationService(const ServiceConfig& cfg,
+@@ -656,10 +770,12 @@ GenerationService::GenerationService(const ServiceConfig& cfg,
    sched_.set_keep_retired(false);
    if (cfg_.preparation_max_bytes == 0)
      throw std::invalid_argument("GenerationService: preparation_max_bytes must be positive");
@@ -8243,7 +8316,7 @@ index 203d1a3..fea8b14 100644
      stop_preparation();
      for (auto& worker : preparation_workers_) worker.join();
      throw;
-@@ -670,6 +766,7 @@ GenerationService::GenerationService(const ServiceConfig& cfg,
+@@ -670,6 +786,7 @@ GenerationService::GenerationService(const ServiceConfig& cfg,
  }
  
  GenerationService::~GenerationService() {
@@ -8251,7 +8324,7 @@ index 203d1a3..fea8b14 100644
    file_inputs_.stop();
    stop_preparation();
    for (auto& worker : preparation_workers_) worker.join();
-@@ -1186,7 +1283,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
+@@ -1186,7 +1303,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
        const auto* custom = tool.find("custom");
        if (!custom || !custom->is_object()) return refuse("custom must be an object", where);
        const auto* name = custom->find("name");
@@ -8260,7 +8333,7 @@ index 203d1a3..fea8b14 100644
        std::string description;
        if (const auto* d = custom->find("description")) {
          if (!d->is_string()) return refuse("description must be a string", where + ".description");
-@@ -1239,7 +1336,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
+@@ -1239,7 +1356,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
    std::vector<std::string> tool_names;
    if (tools != nullptr) {
      if (!tools->is_array()) return refuse("tools must be an array", "tools");
@@ -8269,7 +8342,7 @@ index 203d1a3..fea8b14 100644
      for (size_t i = 0; i < tools->items().size(); ++i) {
        const Value& t = tools->items()[i];
        const std::string where = "tools[" + std::to_string(i) + "]";
-@@ -1256,7 +1353,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
+@@ -1256,7 +1373,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
        const Value* name = def.find("name");
        if (!api_name_ok(name))
          return refuse(where + ".function.name is required and must be a "
@@ -8278,7 +8351,7 @@ index 203d1a3..fea8b14 100644
                        where + ".function.name");
        const Value* params = def.find("parameters");
        if (std::find(tool_names.begin(), tool_names.end(), name->as_string()) != tool_names.end())
-@@ -1523,7 +1620,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
+@@ -1523,7 +1640,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
                          "response_format.json_schema");
          const Value* name = js->find("name");
          if (!api_name_ok(name))
@@ -8287,7 +8360,7 @@ index 203d1a3..fea8b14 100644
                          "letters, digits, underscores or dashes",
                          "response_format.json_schema.name");
          const Value* strict_v = js->find("strict");
-@@ -2100,10 +2197,464 @@ void GenerationService::handle(const HttpRequest& req,
+@@ -2100,10 +2217,464 @@ void GenerationService::handle(const HttpRequest& req,
      route_metrics(w);
      return;
    }
@@ -8752,29 +8825,21 @@ index 203d1a3..fea8b14 100644
  void GenerationService::route_health(HttpResponseWriter& w) const {
    std::string failure;
    {
-@@ -2352,6 +2903,21 @@ void GenerationService::prepare_chat_completions(const HttpRequest& req,
+@@ -2352,6 +2923,13 @@ void GenerationService::prepare_chat_completions(const HttpRequest& req,
        prompt_cache_key = std::string(ckv->as_string());
      }
    }
 +  if (prompt_cache_key.empty()) {
-+    if (const std::string* hdr_key = req.header("X-Prompt-Cache-Key")) {
-+      const bool valid_ascii =
-+          !hdr_key->empty() && hdr_key->size() <= 256 &&
-+          std::all_of(hdr_key->begin(), hdr_key->end(), [](unsigned char ch) {
-+            return ch >= 0x20u && ch <= 0x7eu;
-+          });
-+      if (!valid_ascii) {
-+        respond_error(w, 400, "X-Prompt-Cache-Key must be 1 to 256 printable ASCII bytes",
-+                      "invalid_request_error", "X-Prompt-Cache-Key");
-+        return;
-+      }
-+      prompt_cache_key = *hdr_key;
++    if (!parse_prompt_cache_key_header(req, &prompt_cache_key)) {
++      respond_error(w, 400, "X-Prompt-Cache-Key must be 1 to 256 printable non-whitespace ASCII bytes",
++                    "invalid_request_error", "X-Prompt-Cache-Key");
++      return;
 +    }
 +  }
  
    // Sampling: the spec over the model's defaults (M6 6b). temperature 0
    // is the exact greedy path; anything the engine cannot execute is a 400.
-@@ -2526,6 +3092,7 @@ void GenerationService::prepare_chat_completions(const HttpRequest& req,
+@@ -2526,6 +3104,7 @@ void GenerationService::prepare_chat_completions(const HttpRequest& req,
    group->n = n;
    group->choices.resize(static_cast<size_t>(n));
    const std::vector<int64_t> boundaries = prompt_boundaries(prompt);
@@ -8782,7 +8847,7 @@ index 203d1a3..fea8b14 100644
    const auto arrived = w.arrived;
    std::vector<std::shared_ptr<StreamRecord>> records;
    std::vector<SchedulerRequest> requests;
-@@ -2575,6 +3142,7 @@ void GenerationService::prepare_chat_completions(const HttpRequest& req,
+@@ -2575,6 +3154,7 @@ void GenerationService::prepare_chat_completions(const HttpRequest& req,
      sr.logprobs = logprobs;
      sr.grammar = plan.grammar;
      sr.logit_bias = logit_bias;
@@ -8790,29 +8855,21 @@ index 203d1a3..fea8b14 100644
      records.push_back(std::move(record));
      requests.push_back(std::move(sr));
    }
-@@ -2673,6 +3241,21 @@ void GenerationService::prepare_completions(const HttpRequest& req,
+@@ -2673,6 +3253,13 @@ void GenerationService::prepare_completions(const HttpRequest& req,
        prompt_cache_key = std::string(ckv->as_string());
      }
    }
 +  if (prompt_cache_key.empty()) {
-+    if (const std::string* hdr_key = req.header("X-Prompt-Cache-Key")) {
-+      const bool valid_ascii =
-+          !hdr_key->empty() && hdr_key->size() <= 256 &&
-+          std::all_of(hdr_key->begin(), hdr_key->end(), [](unsigned char ch) {
-+            return ch >= 0x20u && ch <= 0x7eu;
-+          });
-+      if (!valid_ascii) {
-+        respond_error(w, 400, "X-Prompt-Cache-Key must be 1 to 256 printable ASCII bytes",
-+                      "invalid_request_error", "X-Prompt-Cache-Key");
-+        return;
-+      }
-+      prompt_cache_key = *hdr_key;
++    if (!parse_prompt_cache_key_header(req, &prompt_cache_key)) {
++      respond_error(w, 400, "X-Prompt-Cache-Key must be 1 to 256 printable non-whitespace ASCII bytes",
++                    "invalid_request_error", "X-Prompt-Cache-Key");
++      return;
 +    }
 +  }
  
    sample::Params sampling;
    std::optional<uint64_t> seed;
-@@ -2780,6 +3363,7 @@ void GenerationService::prepare_completions(const HttpRequest& req,
+@@ -2780,6 +3367,7 @@ void GenerationService::prepare_completions(const HttpRequest& req,
    sr.seed = seed.value_or(0);
    sr.logprobs = logprobs;
    sr.logit_bias = logit_bias;
@@ -8820,7 +8877,7 @@ index 203d1a3..fea8b14 100644
    record->logprobs = logprobs;
    record->arrived = w.arrived;
    w.needs_seed = !seed.has_value();
-@@ -3513,6 +4097,7 @@ void GenerationService::enqueue_group(
+@@ -3513,6 +4101,7 @@ void GenerationService::enqueue_group(
    for (size_t i = 0; i < records.size(); ++i)
      pending_admissions_.push_back(
          PendingAdmission{records[i], std::move(requests[i])});
@@ -8828,7 +8885,7 @@ index 203d1a3..fea8b14 100644
  }
  
  void GenerationService::on_disconnect(uint64_t tag) {
-@@ -3532,6 +4117,10 @@ void GenerationService::on_disconnect(uint64_t tag) {
+@@ -3532,6 +4121,10 @@ void GenerationService::on_disconnect(uint64_t tag) {
    }
    for (auto& pending : file_work_)
      if (pending.tag == tag) pending.writer = nullptr;
@@ -8839,7 +8896,7 @@ index 203d1a3..fea8b14 100644
    std::lock_guard<std::mutex> lock(mutex_);
    // Every record on the connection (a request's n choices share the tag).
    for (auto& r : records_) {
-@@ -4004,6 +4593,7 @@ void GenerationService::on_retire(const std::string& id,
+@@ -4004,6 +4597,7 @@ void GenerationService::on_retire(const std::string& id,
        if (r->group) {
          r->group->completion_tokens += r->completion_tokens;
          r->group->reasoning_tokens += r->reasoning_tokens;
@@ -8847,7 +8904,7 @@ index 203d1a3..fea8b14 100644
          if (r->choice == 0)
            r->group->cached_tokens =
                r->prefix_hit ? static_cast<int>(r->prefix_position) : 0;
-@@ -4050,7 +4640,7 @@ void GenerationService::enqueue_file_work(const HttpRequest& req, HttpResponseWr
+@@ -4050,7 +4644,7 @@ void GenerationService::enqueue_file_work(const HttpRequest& req, HttpResponseWr
      // returns. Publish through a separate promise before notifying HTTP.
      wakeup();
    });
@@ -8856,7 +8913,7 @@ index 203d1a3..fea8b14 100644
    pending_file_count_.fetch_add(1);
  }
  
-@@ -4066,6 +4656,7 @@ void GenerationService::pump_file_work() {
+@@ -4066,6 +4660,7 @@ void GenerationService::pump_file_work() {
        if (job.chat) {
          HttpRequest request;
          request.method = "POST"; request.path = "/v1/chat/completions"; request.body = std::move(result.body);
@@ -8864,7 +8921,7 @@ index 203d1a3..fea8b14 100644
          enqueue_preparation(request, *job.writer, job.tag, job.arrived, true);
        } else job.writer->respond(result.status, result.content_type, std::move(result.body));
      } catch (const FileInputError& e) {
-@@ -4077,7 +4668,13 @@ void GenerationService::pump_file_work() {
+@@ -4077,7 +4672,13 @@ void GenerationService::pump_file_work() {
    }
  }
  
@@ -8879,7 +8936,7 @@ index 203d1a3..fea8b14 100644
  
  void GenerationService::write_stream_event(StreamRecord& r, std::string event, bool usage) {
    // Delay the preamble until an actual completion chunk is ready. Empty
-@@ -4372,7 +4969,7 @@ void GenerationService::pump_records() {
+@@ -4372,7 +4973,7 @@ void GenerationService::pump_records() {
            if (r->include_usage) {
              std::string usage = chat_chunk_usage(
                  r->id, r->created_unix, r->model, r->prompt_tokens,
@@ -8888,7 +8945,7 @@ index 203d1a3..fea8b14 100644
              append_group_timings(*r, &usage);
              write_stream_event(*r, std::move(usage), true);
            }
-@@ -4441,11 +5038,13 @@ void GenerationService::pump_records() {
+@@ -4441,11 +5042,13 @@ void GenerationService::pump_records() {
                                               joined, r->prompt_tokens,
                                               g.completion_tokens,
                                               g.cached_tokens,
@@ -8904,12 +8961,15 @@ index 203d1a3..fea8b14 100644
            append_group_timings(*r, &response);
            response.pop_back();
            if (r->report_service_tier) response.append(",\"service_tier\":\"default\"");
-@@ -4482,15 +5081,79 @@ void GenerationService::pump_records() {
+@@ -4482,15 +5085,82 @@ void GenerationService::pump_records() {
  // engine_pass() — the app's engine loop body
  // ---------------------------------------------------------------------------
  
 +void GenerationService::notify_disk_progress() {
-+  disk_wakeup_.store(true, std::memory_order_release);
++  {
++    std::lock_guard<std::mutex> lock(mutex_);
++    disk_wakeup_.store(true, std::memory_order_release);
++  }
 +  engine_cv_.notify_one();
 +}
 +
@@ -8984,7 +9044,7 @@ index 203d1a3..fea8b14 100644
    }
    // The arrival gather: requests sent together reach the engine a few
    // milliseconds apart (their HTTP parse and tokenization), and the first
-@@ -4514,6 +5177,25 @@ bool GenerationService::engine_pass(const PreTickHook& pre_tick) {
+@@ -4514,6 +5184,25 @@ bool GenerationService::engine_pass(const PreTickHook& pre_tick) {
      }
    }
    PassEvents events;
@@ -9010,7 +9070,7 @@ index 203d1a3..fea8b14 100644
    bool rejected = false;
    for (auto& a : admissions) {
      bool admitted = false;
-@@ -4594,7 +5276,38 @@ bool GenerationService::engine_pass(const PreTickHook& pre_tick) {
+@@ -4594,7 +5283,38 @@ bool GenerationService::engine_pass(const PreTickHook& pre_tick) {
      sched_.apply_disk_commits(events.disk_commits);
    }
    events.prefill_budget = sched_.next_prefill_budget();
@@ -9050,7 +9110,7 @@ index 203d1a3..fea8b14 100644
  
    const bool more = sched_.tick(events.prefill_budget);  // may throw on scheduler contract
                                         // violations — the app treats
-@@ -4608,6 +5321,7 @@ bool GenerationService::engine_pass(const PreTickHook& pre_tick) {
+@@ -4608,6 +5328,7 @@ bool GenerationService::engine_pass(const PreTickHook& pre_tick) {
      meters_ = sched_.meters();
      prefix_stats_ = engine_->prefix_engine_stats();
      disk_stats_ = engine_->disk_engine_stats();
@@ -9058,7 +9118,7 @@ index 203d1a3..fea8b14 100644
      meters_published_ = std::chrono::steady_clock::now();
      // The pass's decode steps, each at the pass's mean step time.
      const int64_t steps = meters_.decode_steps - observed_decode_steps_;
-@@ -4619,7 +5333,8 @@ bool GenerationService::engine_pass(const PreTickHook& pre_tick) {
+@@ -4619,7 +5340,8 @@ bool GenerationService::engine_pass(const PreTickHook& pre_tick) {
      observed_step_ms_ = meters_.step_ms;
      // One inter-token gap per request per pass that delivered its tokens.
      for (auto& r : records_) observe_token_pass(*r, meters_published_);
@@ -9068,7 +9128,7 @@ index 203d1a3..fea8b14 100644
    }
  }
  
-@@ -4636,6 +5351,20 @@ int GenerationService::begin_shutdown() {
+@@ -4636,6 +5358,20 @@ int GenerationService::begin_shutdown() {
      }
    }
    pending_admissions_.clear();
@@ -9089,7 +9149,7 @@ index 203d1a3..fea8b14 100644
    int interrupted = 0;
    for (auto& r : records_) {
      if (r->done || r->reject_overloaded || r->shutting_down) continue;
-@@ -4652,6 +5381,7 @@ int GenerationService::begin_shutdown() {
+@@ -4652,6 +5388,7 @@ int GenerationService::begin_shutdown() {
      ++interrupted;
    }
    lock.unlock();
@@ -9097,7 +9157,7 @@ index 203d1a3..fea8b14 100644
    stop_preparation();
    work_wakeup_();
    wakeup_();
-@@ -4663,6 +5393,12 @@ bool GenerationService::drained() const {
+@@ -4663,6 +5400,12 @@ bool GenerationService::drained() const {
    if (pending_file_count_.load() != 0) return false;
    if (preparation_count_.load() != 0) return false;
    if (!pending_admissions_.empty() || !pending_cancels_.empty()) return false;
@@ -9110,7 +9170,7 @@ index 203d1a3..fea8b14 100644
    for (const auto& r : records_)
      if (r->writer != nullptr && !r->writer_dead) return false;  // an answer owed
    return true;
-@@ -4687,6 +5423,20 @@ int GenerationService::fail_engine(const std::string& what) {
+@@ -4687,6 +5430,20 @@ int GenerationService::fail_engine(const std::string& what) {
    }
    pending_admissions_.clear();
    pending_cancels_.clear();  // no pass will ever apply them
@@ -9131,7 +9191,7 @@ index 203d1a3..fea8b14 100644
    int interrupted = 0;
    for (auto& r : records_) {
      if (r->done || r->reject_overloaded || r->shutting_down || r->engine_failed)
-@@ -4708,6 +5458,7 @@ int GenerationService::fail_engine(const std::string& what) {
+@@ -4708,6 +5465,7 @@ int GenerationService::fail_engine(const std::string& what) {
      ++interrupted;
    }
    lock.unlock();
@@ -9297,7 +9357,7 @@ index 3b3aac1..f829576 100644
      if (!space.empty()) {
        std::string description = std::string(space) + "." + name;
 diff --git a/tests/host/scheduler_test.cpp b/tests/host/scheduler_test.cpp
-index 29fcbc2..afe87e5 100644
+index 29fcbc2..bbaecb2 100644
 --- a/tests/host/scheduler_test.cpp
 +++ b/tests/host/scheduler_test.cpp
 @@ -3261,13 +3261,16 @@ DGPP_TEST(scheduler_prefixCache_anAnswerThatEndsInsideAStepKeepsItsEntryAtItsLas
@@ -9377,7 +9437,7 @@ index 29fcbc2..afe87e5 100644
  }
  
  DGPP_TEST(scheduler_prefixCache_retireAtAnAlignedPositionSnapshotsTheLiveState) {
-@@ -7036,3 +7044,262 @@ DGPP_TEST(scheduler_adaptive_idle_arrival_keeps_the_full_first_token_allowance)
+@@ -7036,3 +7044,354 @@ DGPP_TEST(scheduler_adaptive_idle_arrival_keeps_the_full_first_token_allowance)
    require(!sched.has_pending() && sched.meters().pool_blocks_in_use == 0,
            "calibration and unfinished readers release resources");
  }
@@ -9638,6 +9698,98 @@ index 29fcbc2..afe87e5 100644
 +    require(sched.find("follower")->status == Scheduler::Result::Status::kDone &&
 +                sched.meters().prefix_head_snapshots == 1,
 +            "S2-3c: unblocked follower completed and created its own head snapshot");
++  }
++
++  // (c) P1-1: If the leader crosses head_snap_position with head_snap_taken == false
++  //     (e.g., pool exhaustion), its arena slot is released immediately and coalesced
++  //     followers unblock on the very next tick instead of waiting for leader completion!
++  {
++    struct GroupChunkFakeEngine : ChunkFakeEngine {
++      bool fail_first_head = false;
++      explicit GroupChunkFakeEngine(int64_t total_blocks, int slots)
++          : ChunkFakeEngine(total_blocks, slots) {}
++      bool prefill_group_advance() const override { return true; }
++      void begin_prefill(int req, const std::vector<int64_t>& prompt, int64_t reserved,
++                         int64_t budget, const PrefixPrefill& plan) override {
++        PrefixPrefill mod = plan;
++        if (fail_first_head && mod.head_snap_slot >= 0) {
++          // Simulate engine unable to take the head snapshot: do not pin slot, report taken=false.
++          mod.head_snap_slot = -1;
++          fail_first_head = false;
++        }
++        ChunkFakeEngine::begin_prefill(req, prompt, reserved, budget, mod);
++      }
++      std::vector<PrefillProgress> advance_prefill_group(const std::vector<int>& reqs,
++                                                         const std::vector<int64_t>& budgets) override {
++        std::vector<PrefillProgress> out;
++        for (size_t i = 0; i < reqs.size(); ++i) out.push_back(advance_prefill(reqs[i], budgets[i]));
++        return out;
++      }
++    };
++    GroupChunkFakeEngine engine(/*total_blocks=*/200, /*slots=*/2);
++    engine.fail_first_head = true;
++    engine.set_prefix_arena(/*slots=*/4, /*align=*/2, /*chunk_tokens=*/4);
++    engine.arm(0, {10}, 1);
++    engine.arm(1, {20}, 1);
++    dgpp::sched::AdmissionPolicy policy;
++    policy.prefill_budget_tokens = 4;
++    policy.prefill_early_admission = true;
++    policy.prefix_head_snapshots = true;
++    Scheduler sched(&engine, {}, 0, policy);
++
++    const auto p1 = counted_prompt(40, 200);
++    auto p2 = p1;
++    for (size_t i = 12; i < p2.size(); ++i) p2[i] += 50000;
++    sched.submit(make_cached_request("leader", p1, {12, 36}, 1));
++    sched.submit(make_cached_request("follower", p2, {12, 36}, 1));
++
++    // Ticks 1..2: leader computes 4, 8 tokens (< 12); follower stays coalesced despite group_advance!
++    sched.tick();
++    sched.tick();
++    require(sched.meters().prefilling == 1 && sched.meters().queued == 1,
++            "P1-1: follower coalesced before leader crosses head cut 12");
++    // Tick 3: leader reaches 12 tokens with head_snap_taken == false -> releases slot immediately!
++    sched.tick();
++    require(sched.meters().prefix_head_snapshots == 0, "P1-1: failed head snapshot not published");
++    // Tick 4: follower immediately unblocks and begins prefilling alongside leader (before leader finishes 40 tok)!
++    sched.tick();
++    require(sched.meters().prefilling == 2 && sched.meters().queued == 0,
++            "P1-1: follower unblocked immediately after failed head snapshot while leader still prefilling");
++    sched.run_to_completion();
++    require(sched.find("leader")->status == Scheduler::Result::Status::kDone &&
++                sched.find("follower")->status == Scheduler::Result::Status::kDone,
++            "P1-1: both leader and unblocked follower completed cleanly");
++
++    // (d) P2-1: A long cold head taking > 256 progressing chunks stays coalesced all the way
++    //     to the head cut under group_advance (stall-only cap never fires while leader progresses).
++    GroupChunkFakeEngine long_eng(/*total_blocks=*/2000, /*slots=*/2);
++    long_eng.set_prefix_arena(/*slots=*/4, /*align=*/2, /*chunk_tokens=*/2);
++    long_eng.arm(0, {10}, 1);
++    long_eng.arm(0, {20}, 1);
++    long_eng.arm(1, {20}, 1);
++    dgpp::sched::AdmissionPolicy long_pol;
++    long_pol.prefill_budget_tokens = 2;
++    long_pol.prefill_early_admission = true;
++    long_pol.prefix_head_snapshots = true;
++    Scheduler long_sched(&long_eng, {}, 0, long_pol);
++
++    // 540-token head at 2 tokens/tick = 270 chunks (> kMaxCoalesceWaitTicks = 256).
++    const auto lp1 = counted_prompt(560, 300);
++    auto lp2 = lp1;
++    for (size_t i = 540; i < lp2.size(); ++i) lp2[i] += 50000;
++    long_sched.submit(make_cached_request("leader_long", lp1, {540, 556}, 1));
++    long_sched.submit(make_cached_request("follower_long", lp2, {540, 556}, 1));
++
++    // After 265 ticks (> 256, < 270), leader has made steady progress every tick, so follower MUST still be coalesced!
++    for (int t = 0; t < 265; ++t) long_sched.tick();
++    require(long_sched.meters().prefilling == 1 && long_sched.meters().queued == 1,
++            "P2-1: follower remained coalesced past 256 ticks while leader made steady progress");
++
++    long_sched.run_to_completion();
++    const Scheduler::Meters lm = long_sched.meters();
++    require(lm.prefix_head_snapshots == 1 && lm.prefix_hits >= 1 && lm.prefix_tokens_saved >= 540,
++            "P2-1: long-head follower attached CoW at 540 after >256 chunks (hits=" +
++                std::to_string(lm.prefix_hits) + ", saved=" + std::to_string(lm.prefix_tokens_saved) + ")");
 +  }
 +}
 diff --git a/tests/host/serve_test.cpp b/tests/host/serve_test.cpp
@@ -11936,10 +12088,10 @@ index 0000000..fd63048
 +}  // namespace
 diff --git a/tests/unit/wave_s12_s2_s31_test.cpp b/tests/unit/wave_s12_s2_s31_test.cpp
 new file mode 100644
-index 0000000..4157d4c
+index 0000000..ccec98a
 --- /dev/null
 +++ b/tests/unit/wave_s12_s2_s31_test.cpp
-@@ -0,0 +1,514 @@
+@@ -0,0 +1,522 @@
 +// Unit & host-integration tests for Wave S1.2 + S2 + S3.1:
 +//   - S3.1: Zero-overhead Ergo MoE router telemetry JSON schema, HTTP routes
 +//     (/v1/internal/router-stats, /v1/internal/router-stats/reset), Bearer auth,
@@ -12278,13 +12430,13 @@ index 0000000..4157d4c
 +              "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
 +    require(http_status(resp) == 200, "chat with X-Prompt-Cache-Key -> 200: " + resp);
 +  }
-+  // 2. /v1/completions with X-Prompt-Cache-Key header.
++  // 2. /v1/completions with X-Prompt-Cache-Key header (leading/trailing space+tab trimmed).
 +  {
 +    const std::string body = R"({"model":"ergo-hdr","prompt":"hi","max_tokens":1})";
 +    const std::string resp = http_exchange(
-+        port, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nX-Prompt-Cache-Key: cmpl-hdr-pin\r\n"
++        port, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nX-Prompt-Cache-Key:  \tcmpl-hdr-pin\t \r\n"
 +              "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
-+    require(http_status(resp) == 200, "completions with X-Prompt-Cache-Key -> 200: " + resp);
++    require(http_status(resp) == 200, "completions with trimmed X-Prompt-Cache-Key -> 200: " + resp);
 +  }
 +  // 3. /v1/responses with X-Prompt-Cache-Key header.
 +  {
@@ -12303,7 +12455,7 @@ index 0000000..4157d4c
 +              "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
 +    require(http_status(resp) == 200, "json precedence -> 200: " + resp);
 +  }
-+  // 5. Invalid X-Prompt-Cache-Key (> 256 bytes or non-printable ASCII) -> HTTP 400.
++  // 5. Invalid X-Prompt-Cache-Key (> 256 bytes, non-printable, whitespace-only, or embedded space) -> HTTP 400.
 +  {
 +    const std::string body = R"({"model":"ergo-hdr","prompt":"hi","max_tokens":1})";
 +    const std::string too_long(257, 'a');
@@ -12317,6 +12469,14 @@ index 0000000..4157d4c
 +        port, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nX-Prompt-Cache-Key: " + bad_ctrl +
 +              "\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
 +    require(http_status(r_ctrl) == 400, "non-printable X-Prompt-Cache-Key -> 400");
++    const std::string r_ws = http_exchange(
++        port, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nX-Prompt-Cache-Key:   \t  \r\n"
++              "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
++    require(http_status(r_ws) == 400, "whitespace-only X-Prompt-Cache-Key -> 400");
++    const std::string r_space = http_exchange(
++        port, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nX-Prompt-Cache-Key: bad key\r\n"
++              "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
++    require(http_status(r_space) == 400, "embedded-space X-Prompt-Cache-Key -> 400");
 +  }
 +
 +  stop_eng.store(true);
@@ -12433,7 +12593,7 @@ index 0000000..4157d4c
 +    },
 +    "nvme_cache": {
 +      "enabled": true,
-+      "path": "/data/dgpp-nvme-cache-dsv41",
++      "path": "/data/dgpp-nvme-cache/dsv41",
 +      "capacity_gib": 64,
 +      "min_tokens": 1024,
 +      "chunk_mib": 4,
@@ -12447,7 +12607,7 @@ index 0000000..4157d4c
 +  const auto cfg = dgpp::serve::parse_cluster_config(dsv41_json, "cluster_dsv41_exl3_35_nccl_w4.json");
 +  require(cfg.engine.lookup_draft == true, "dsv41 lookup_draft enabled");
 +  require(cfg.nvme_cache.enabled == true, "dsv41 nvme_cache enabled");
-+  require(cfg.nvme_cache.path == "/data/dgpp-nvme-cache-dsv41", "dsv41 nvme_cache path");
++  require(cfg.nvme_cache.path == "/data/dgpp-nvme-cache/dsv41", "dsv41 nvme_cache path");
 +  require(cfg.nvme_cache.capacity_gib == 64 && cfg.nvme_cache.min_tokens == 1024 &&
 +              cfg.nvme_cache.chunk_mib == 4 && cfg.nvme_cache.max_ops == 4 &&
 +              cfg.nvme_cache.reserve_gib == 32 && cfg.nvme_cache.persist &&

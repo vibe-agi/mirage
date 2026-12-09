@@ -50,7 +50,7 @@
   },
   "nvme_cache": {
     "enabled": true,
-    "path": "/data/dgpp-nvme-cache-dsv41",
+    "path": "/data/dgpp-nvme-cache/dsv41",
     "capacity_gib": 64,
     "min_tokens": 1024,
     "chunk_mib": 4,
