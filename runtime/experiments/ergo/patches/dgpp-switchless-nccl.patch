@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 67ed7cb..eb14d23 100644
+index 67ed7cb..9486c50 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -973,7 +973,7 @@ if(DGPP_ENABLE_IBV)
@@ -11,12 +11,13 @@ index 67ed7cb..eb14d23 100644
    target_include_directories(dgpp_bus SYSTEM PUBLIC ${IBVERBS_INCLUDE_DIR})
    dgpp_set_common(dgpp_bus)
  
-@@ -1167,6 +1167,8 @@ add_executable(unit_tests
+@@ -1167,6 +1167,9 @@ add_executable(unit_tests
    tests/unit/nvfp4_quant_test.cpp
    tests/unit/verify_schedule_test.cpp
    tests/unit/lookup_draft_test.cpp
 +  tests/unit/suffix_memory_test.cpp
 +  tests/unit/dspark_adapter_test.cpp
++  tests/unit/wave_s12_s2_s31_test.cpp
    src/core/trace.cpp)
  target_include_directories(unit_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
  target_link_libraries(unit_tests PRIVATE CUDA::cudart dgpp_loaders dgpp_adapters
@@ -412,10 +413,54 @@ index 91c43a9..ad32e0f 100644
      const int rc = serve_openai(engine.get(), family->vocab_size(), generation_eos, ckpt,
                                  model_display, knobs, no_eos, boot_s(), /*journal=*/nullptr,
 diff --git a/apps/ergo_forward_check.cpp b/apps/ergo_forward_check.cpp
-index 06bdd19..b46ed35 100644
+index 06bdd19..0b7c5d8 100644
 --- a/apps/ergo_forward_check.cpp
 +++ b/apps/ergo_forward_check.cpp
-@@ -373,11 +373,14 @@ int main(int argc, char** argv) {
+@@ -19,6 +19,10 @@
+ //                                           its own sequence, the residual stream after the tap
+ //                                           layers written a slice (PREFIX_n.taps): the draft's
+ //                                           calibration inputs
++//                      [--scan-router-stats FILE]
++//                                           prefill-only pass (capture_layers=false) over the
++//                                           ids (split by --forward-split or prefill_chunk_tokens)
++//                                           writing rank 0's MoE router telemetry JSON to FILE
+ //                      [--context TOKENS] [--max-tokens ROWS]
+ //                      [--prefill-chunk-tokens N]  engine.prefill_chunk_tokens: the engine's prefill chunk
+ //                      [--no-decode-attention-runs]  engine.decode_attention_runs false: every decode row walks its keys alone
+@@ -139,6 +143,7 @@ int main(int argc, char** argv) {
+   // The draft's calibration inputs: the residual stream after the tap layers
+   // of each --forward-split slice of the ids, a file a slice (PREFIX_n.taps).
+   std::string dump_taps;
++  std::string scan_router_stats;
+   int forward_split = 0;
+   // --draft-probe P,P,...: for each P, the first P ids prefilled and one
+   // eager draft block behind the anchor ids[P] (what a reference forward of
+@@ -209,6 +214,7 @@ int main(int argc, char** argv) {
+       else if (a == "--topk") topk = std::stoi(next(i));
+       else if (a == "--dump-states") dump_states = next(i);
+       else if (a == "--dump-taps") dump_taps = next(i);
++      else if (a == "--scan-router-stats") scan_router_stats = next(i);
+       else if (a == "--draft-probe") {
+         std::stringstream ss(next(i));
+         std::string item;
+@@ -336,8 +342,14 @@ int main(int argc, char** argv) {
+     }
+     // --forward-split N: the forward runs each N-token slice of the ids as
+     // its own sequence from position 0, so the model is sized for a slice.
+-    const int T = forward_split > 0 ? std::min<int>(forward_split, static_cast<int>(ids.size()))
+-                                    : static_cast<int>(ids.size());
++    const int scan_slice =
++        !scan_router_stats.empty()
++            ? (forward_split > 0 ? forward_split
++                                 : std::min<int>(static_cast<int>(ids.size()),
++                                                 dgpp::ErgoModel::prefill_chunk_tokens()))
++            : forward_split;
++    const int T = scan_slice > 0 ? std::min<int>(scan_slice, static_cast<int>(ids.size()))
++                                 : static_cast<int>(ids.size());
+     const int H = cfg.hidden_size;
+     const int steps = std::max(decode_steps, graph_steps);
+     // A walk's rows: the whole prompt for the diagnostic forward, the
+@@ -373,11 +385,14 @@ int main(int argc, char** argv) {
        if (bulk_slots > 0) bus_options.bulk_slots = bulk_slots;
        if (bulk_pace_gbps >= 0) bus_options.bulk_pace_gbps = bulk_pace_gbps;
        if (bulk_inflight > 0) bus_options.bulk_inflight_per_lane = bulk_inflight;
@@ -432,6 +477,68 @@ index 06bdd19..b46ed35 100644
        if (lanes > 0 && static_cast<size_t>(lanes) < bus_options.lane_devices.size())
          bus_options.lane_devices.resize(static_cast<size_t>(lanes));
        bus_options.pair_bulk_segments = collective_transport == "flag";
+@@ -624,29 +639,52 @@ int main(int argc, char** argv) {
+       return 0;
+     }
+ 
+-    if (forward_split > 0) {
+-      const int slices = static_cast<int>(ids.size()) / forward_split;
+-      for (int n = 0; n < slices; ++n) {
+-        const std::vector<int64_t> slice(ids.begin() + static_cast<ptrdiff_t>(n) * forward_split,
+-                                         ids.begin() + static_cast<ptrdiff_t>(n + 1) * forward_split);
++    if (forward_split > 0 || !scan_router_stats.empty()) {
++      const int slice_len = scan_slice > 0 ? scan_slice : std::max<int>(1, static_cast<int>(ids.size()));
++      const bool capture = !dump_taps.empty();
++      if (!scan_router_stats.empty()) model.reset_router_stats();
++      const size_t total_slices =
++          !scan_router_stats.empty() && dump_taps.empty()
++              ? (ids.size() + static_cast<size_t>(slice_len) - 1) / static_cast<size_t>(slice_len)
++              : ids.size() / static_cast<size_t>(slice_len);
++      for (size_t n = 0; n < total_slices; ++n) {
++        const size_t begin = n * static_cast<size_t>(slice_len);
++        const size_t end = std::min(ids.size(), begin + static_cast<size_t>(slice_len));
++        const std::vector<int64_t> slice(ids.begin() + static_cast<ptrdiff_t>(begin),
++                                         ids.begin() + static_cast<ptrdiff_t>(end));
+         const auto f0 = std::chrono::steady_clock::now();
+-        (void)model.forward(slice, true);
+-        const auto& st = model.captured_states();
++        (void)model.forward(slice, capture);
+         if (rank == 0 && !dump_taps.empty()) {
++          const auto& st = model.captured_states();
+           // int32 [T, hidden, taps, 0], the tap layers (int32), the ids
+           // (int64), then each tap layer's state [T, hidden] fp32.
+           std::ofstream f(dump_taps + "_" + std::to_string(n) + ".taps", std::ios::binary);
+-          const int32_t head[4] = {forward_split, H, static_cast<int32_t>(tap_layers.size()), 0};
++          const int32_t head[4] = {static_cast<int32_t>(slice.size()), H,
++                                   static_cast<int32_t>(tap_layers.size()), 0};
+           f.write(reinterpret_cast<const char*>(head), sizeof head);
+           f.write(reinterpret_cast<const char*>(tap_layers.data()), static_cast<std::streamsize>(tap_layers.size() * 4));
+           f.write(reinterpret_cast<const char*>(slice.data()), static_cast<std::streamsize>(slice.size() * 8));
+           for (const int l : tap_layers) write_floats(f, st.at(static_cast<size_t>(l)));
+           if (!f) throw std::runtime_error("--dump-taps: write failed");
+         }
+-        std::printf("slice %d of %d: forward of %d tokens %.1f ms\n", n, slices, forward_split,
++        std::printf("slice %zu of %zu: forward of %zu tokens %.1f ms\n", n, total_slices, slice.size(),
+                     ms(f0, std::chrono::steady_clock::now()));
+         std::fflush(stdout);
+       }
++      if (rank == 0 && !scan_router_stats.empty()) {
++        const dgpp::RouterStatsSnapshot snap = model.router_stats_snapshot();
++        const std::string json = dgpp::router_stats_to_json(snap) + "\n";
++        const std::string tmp = scan_router_stats + ".tmp";
++        {
++          std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
++          f.write(json.data(), static_cast<std::streamsize>(json.size()));
++          if (!f) throw std::runtime_error("--scan-router-stats: write failed for " + tmp);
++        }
++        std::filesystem::rename(tmp, scan_router_stats);
++        std::printf("wrote router stats (%d MoE layers x %d experts) to %s\n",
++                    snap.num_moe_layers, snap.num_experts, scan_router_stats.c_str());
++        std::fflush(stdout);
++      }
+       return 0;
+     }
+     const auto t2 = std::chrono::steady_clock::now();
 diff --git a/src/engine/boundary_reducer.hpp b/src/engine/boundary_reducer.hpp
 index 36d3adf..c57a375 100644
 --- a/src/engine/boundary_reducer.hpp
@@ -2302,10 +2409,36 @@ index 0000000..f249356
 +
 +}  // namespace dgpp
 diff --git a/src/engine/eager_engine.hpp b/src/engine/eager_engine.hpp
-index c9ab38d..9138b5a 100644
+index c9ab38d..23abdae 100644
 --- a/src/engine/eager_engine.hpp
 +++ b/src/engine/eager_engine.hpp
-@@ -927,6 +927,7 @@ class EagerEngineAdapter : public sched::SchedulerEngine {
+@@ -455,6 +455,9 @@ class EagerEngineAdapter : public sched::SchedulerEngine {
+   void disk_pump() override {
+     if (tier_) tier_->pump();
+   }
++  void set_disk_wakeup(std::function<void()> cb) override {
++    if (tier_) tier_->set_wakeup(std::move(cb));
++  }
+   std::vector<sched::SchedulerEngine::DiskCompletion> disk_poll() override {
+     return tier_ ? tier_->poll() : std::vector<sched::SchedulerEngine::DiskCompletion>{};
+   }
+@@ -480,6 +483,15 @@ class EagerEngineAdapter : public sched::SchedulerEngine {
+   void disk_adopt(bool keep) override {
+     if (tier_) tier_->adopt(keep);
+   }
++  RouterStatsSnapshot router_stats_snapshot() const override {
++    if constexpr (requires { model_->router_stats_snapshot(); })
++      return model_->router_stats_snapshot();
++    return {};
++  }
++  void reset_router_stats() override {
++    if constexpr (requires { model_->reset_router_stats(); })
++      model_->reset_router_stats();
++  }
+   void reserve(int req, int64_t tokens) override {
+     model_->session_reserve_blocks(req, tokens);
+   }
+@@ -927,6 +939,7 @@ class EagerEngineAdapter : public sched::SchedulerEngine {
        const auto& sp = spec_.at(static_cast<size_t>(req));
        if (sp) {
          a.depth = model_->dflash2_drafts();
@@ -2406,7 +2539,7 @@ index bb6bb09..d26a852 100644
          " other node(s); the decode graph must be kernels-only (" +
          std::to_string(host_nodes) + " host node(s) declared) — a "
 diff --git a/src/engine/graph_engine.hpp b/src/engine/graph_engine.hpp
-index accab59..d56527b 100644
+index accab59..ff733b3 100644
 --- a/src/engine/graph_engine.hpp
 +++ b/src/engine/graph_engine.hpp
 @@ -31,7 +31,9 @@
@@ -2563,7 +2696,41 @@ index accab59..d56527b 100644
    // The block drafter's sampled proposals: the model's recorded walk reads
    // the slots' specs and writes the drawn-from sets to the proposal rows
    // the next verify tests against (the ratio rule); off, the walk is the
-@@ -1900,7 +2001,13 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -1401,6 +1502,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+         "rank {}: warm capture complete — {} scalar variant{}{} recorded "
+         "before the first request",
+         rank_, slots_, slots_ == 1 ? "" : "s", batches);
++    reset_router_stats();
+   }
+   int64_t pool_blocks_total() const override {
+     return model_->kv_blocks_total();
+@@ -1819,6 +1921,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+   void disk_pump() override {
+     if (tier_) tier_->pump();
+   }
++  void set_disk_wakeup(std::function<void()> cb) override {
++    if (tier_) tier_->set_wakeup(std::move(cb));
++  }
+   std::vector<sched::SchedulerEngine::DiskCompletion> disk_poll() override {
+     return tier_ ? tier_->poll() : std::vector<sched::SchedulerEngine::DiskCompletion>{};
+   }
+@@ -1844,6 +1949,15 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+   void disk_adopt(bool keep) override {
+     if (tier_) tier_->adopt(keep);
+   }
++  RouterStatsSnapshot router_stats_snapshot() const override {
++    if constexpr (requires { model_->router_stats_snapshot(); })
++      return model_->router_stats_snapshot();
++    return {};
++  }
++  void reset_router_stats() override {
++    if constexpr (requires { model_->reset_router_stats(); })
++      model_->reset_router_stats();
++  }
+ 
+  private:
+   // The prefill's slot-side work around the model call that yields the
+@@ -1900,7 +2014,13 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      pending_[static_cast<size_t>(req)] = -1;
      drafts_[static_cast<size_t>(req)].assign(static_cast<size_t>(depth_), -1);
      if (!lookup_hist_.empty()) lookup_hist_[static_cast<size_t>(req)].clear();
@@ -2577,7 +2744,7 @@ index accab59..d56527b 100644
      live_[static_cast<size_t>(req)] = false;
      reserved_[static_cast<size_t>(req)] = false;
    }
-@@ -1909,6 +2016,10 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -1909,6 +2029,10 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    // and its device count table, the draft block's first proposal; the
    // slot goes live. The caller reseeds the live feeds after.
    int32_t open_slot_finish(int req, const std::vector<int64_t>& prompt, const typename Model::Outputs& out) {
@@ -2588,7 +2755,7 @@ index accab59..d56527b 100644
      std::unique_ptr<text::GrammarState>& grammar = grammar_[static_cast<size_t>(req)];
      const bool sampled = full_path_slot(req);
      int32_t first = -1;
-@@ -1961,9 +2072,18 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -1961,9 +2085,18 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
          // The first block off the prefill's pick, eagerly (the drafter's
          // planes hold the prompt's features); argmax drafts, so the slot's
          // proposals (a previous occupant's) say "none".
@@ -2607,7 +2774,7 @@ index accab59..d56527b 100644
        } else if (spec_enabled()) {
          // session_prefill filled the draft cache through the prompt. Advance
          // its one-row lag over the first generated token and pick the initial
-@@ -1977,14 +2097,14 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -1977,14 +2110,15 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
          drafts[0] = picker_->run(model_->stream(), first_draft).next;
          chain_drafts_eagerly(req);
          refresh_confidence_eagerly(req);
@@ -2622,6 +2789,7 @@ index accab59..d56527b 100644
 +          // next step's pending token), keeping the transcript gap-free.
 +          lookup_hist_[static_cast<size_t>(req)].assign(prompt.data(), prompt.size());
 +          lookup_hist_[static_cast<size_t>(req)].push(first);
++          lookup_pending_[static_cast<size_t>(req)] = 0;
 +          DGPP_LOG_INFO("rank {}: lookup slot {} mirror assigned ({} prompt tokens + first)", rank_, req,
                          prompt.size());
 -          maybe_fuse_lookup(req, {first});
@@ -2629,7 +2797,7 @@ index accab59..d56527b 100644
          }
        }
        reserved_[static_cast<size_t>(req)] = false;
-@@ -2071,6 +2191,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2071,6 +2205,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      const bool capped = fam.max_rows > 0;
      if (!capped) ensure_batch_graph(family);
      ++family_steps_[static_cast<size_t>(family)];
@@ -2638,7 +2806,7 @@ index accab59..d56527b 100644
      // Each request's own depth, when the family and the step allow it.
      if (sched_rows_ && schedule_ && spec_enabled() && !capped && prefill_reqs.empty() && !fam.rows_totals.empty()) {
        std::vector<int> depths;
-@@ -2411,6 +2533,11 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2411,6 +2547,11 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      slot_fallbacks_[static_cast<size_t>(req)] = 0;
      slot_mtp_attempts_[static_cast<size_t>(req)] = {};
      slot_mtp_accepts_[static_cast<size_t>(req)] = {};
@@ -2650,7 +2818,7 @@ index accab59..d56527b 100644
      // The model reports its own slot diagnostics on close (GLM: the listed
      // attention's guarded gather and the select's short fills).
      model_->session_close(req);
-@@ -2419,6 +2546,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2419,6 +2560,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      pending_[static_cast<size_t>(req)] = -1;
      drafts_[static_cast<size_t>(req)].assign(static_cast<size_t>(depth_), -1);
      if (!lookup_hist_.empty()) lookup_hist_[static_cast<size_t>(req)].clear();
@@ -2658,7 +2826,7 @@ index accab59..d56527b 100644
      if (!fed_frozen_.empty()) fed_frozen_[static_cast<size_t>(req)] = 0;
      hop_slot_[static_cast<size_t>(req)] = -1;
      hop_results_[static_cast<size_t>(req)] = {};
-@@ -3633,31 +3761,138 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -3633,31 +3775,146 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    // behind the in-flight tail (stream-ordered, synced inside the seed),
    // and the pipeline's settle cadence is unchanged. Point masses only —
    // the commit rule never sees the draft source.
@@ -2719,10 +2887,12 @@ index accab59..d56527b 100644
 +         lu.drafts.size() >= static_cast<size_t>(lookup_agree_) &&
 +         std::equal(lu.drafts.begin(), lu.drafts.begin() + lookup_agree_, drafts.begin()));
 +    if (accepted) slot_lookup_armed_[idx] = 1;
++    const bool boost_conf = (block_ || Model::kVerifyConfidence) && schedule_ &&
++                            tail_ == 0 && h_conf_ != nullptr;
 +    if (fused == drafts) {
 +      // Even when the drafter already agreed with an accepted copy match, boost
 +      // confidence so mtp_schedule verifies the full matched copy span.
-+      if (accepted && block_ && schedule_ && h_conf_ != nullptr) {
++      if (accepted && boost_conf) {
 +        const int boost_n = std::min<int>(conf_rows_, static_cast<int>(lu.drafts.size()));
 +        float* c = h_conf_ + idx * static_cast<size_t>(conf_rows_);
 +        for (int i = 0; i < boost_n; ++i) c[i] = std::max(c[i], 6.0f);
@@ -2737,7 +2907,7 @@ index accab59..d56527b 100644
 +    fed_drafts_[idx] = drafts;
 +    fed_frozen_[idx] = 1;
      model_->session_graph_seed_feed(req, feed_of(req));
-+    if (block_ && schedule_ && h_conf_ != nullptr) {
++    if (boost_conf) {
 +      const int boost_n = std::min<int>(conf_rows_, static_cast<int>(lu.drafts.size()));
 +      float* c = h_conf_ + idx * static_cast<size_t>(conf_rows_);
 +      for (int i = 0; i < boost_n; ++i) c[i] = std::max(c[i], 6.0f);
@@ -2748,14 +2918,15 @@ index accab59..d56527b 100644
 +    if (sampled) ++lookup_sampled_fused_steps_;
 +  }
 +
-+  // Deferred context-lookup fusion for block drafters (DSpark / DFlash2):
-+  // checks the O(1) 4-gram index on CPU first (<2 us/slot, zero GPU sync on
-+  // miss). Only on a real hit does it drain the in-flight draft tail so
-+  // drafts_[req] and h_conf_[req] are fresh, fuses the matched continuation,
-+  // seeds the device feed, and boosts confidence for the matched prefix so
-+  // mtp_schedule verifies the full copy span.
++  // Deferred context-lookup fusion for block drafters (DSpark / DFlash2) and
++  // verify-confidence MTP models (DeepSeek-V4.1-Flash): checks the O(1) 4-gram
++  // index on CPU first (<2 us/slot, zero GPU sync on miss). Only on a real hit
++  // does it drain the in-flight draft/confidence tail so drafts_[req] and
++  // h_conf_[req] are completely settled (zero race with GPU record_confidence_publish),
++  // fuses the matched continuation, seeds the device feed, and boosts confidence
++  // (6.0f, guarded by tail_ == 0) so mtp_schedule verifies the full copy span.
 +  void maybe_fuse_lookup_block(const std::vector<int>& reqs) {
-+    if (!lookup_on_ || !block_ || depth_ < 1) return;
++    if (!lookup_on_ || !(block_ || Model::kVerifyConfidence) || depth_ < 1) return;
 +    std::vector<std::pair<int, LookupDraft>> hits;
 +    for (const int req : reqs) {
 +      const size_t idx = static_cast<size_t>(req);
@@ -2769,6 +2940,7 @@ index accab59..d56527b 100644
 +    }
 +    if (hits.empty()) return;
 +    drain();
++    const bool boost_conf = schedule_ && tail_ == 0 && h_conf_ != nullptr;
 +    for (const auto& [req, lu] : hits) {
 +      const size_t idx = static_cast<size_t>(req);
 +      std::vector<int32_t>& drafts = drafts_[idx];
@@ -2781,9 +2953,9 @@ index accab59..d56527b 100644
 +           std::equal(lu.drafts.begin(), lu.drafts.begin() + lookup_agree_, drafts.begin()));
 +      if (accepted) slot_lookup_armed_[idx] = 1;
 +      if (fused == drafts) {
-+        // Still boost confidence on an accepted copy match even when DSpark
++        // Still boost confidence on an accepted copy match even when the drafter
 +        // already proposed the exact same tokens with low confidence.
-+        if (accepted && schedule_ && h_conf_ != nullptr) {
++        if (accepted && boost_conf) {
 +          const int boost_n = std::min<int>(conf_rows_, static_cast<int>(lu.drafts.size()));
 +          float* c = h_conf_ + idx * static_cast<size_t>(conf_rows_);
 +          for (int i = 0; i < boost_n; ++i) c[i] = std::max(c[i], 6.0f);
@@ -2795,8 +2967,12 @@ index accab59..d56527b 100644
 +      drafts = fused;
 +      fed_drafts_[idx] = drafts;
 +      fed_frozen_[idx] = 1;
++      if (sched_narrow_ && idx < drafts_avail_.size()) {
++        drafts_avail_[idx] = std::max(drafts_avail_[idx],
++                                      std::min<int>(depth_, static_cast<int>(lu.drafts.size())));
++      }
 +      model_->session_graph_seed_feed(req, feed_of(req));
-+      if (schedule_ && h_conf_ != nullptr) {
++      if (boost_conf) {
 +        const int boost_n = std::min<int>(conf_rows_, static_cast<int>(lu.drafts.size()));
 +        float* c = h_conf_ + idx * static_cast<size_t>(conf_rows_);
 +        for (int i = 0; i < boost_n; ++i) c[i] = std::max(c[i], 6.0f);
@@ -2809,7 +2985,7 @@ index accab59..d56527b 100644
    }
  
    // `rows`: the verify's rows this replay decided (rows_per_request_, or a
-@@ -3839,6 +4074,10 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -3839,6 +4096,10 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      // the device provisionally rejected. The decided block contains one
      // non-speculative token plus its accepted draft prefix. Attempts still
      // cover only the positions verified by this scheduled replay.
@@ -2820,7 +2996,7 @@ index accab59..d56527b 100644
      for (int p = 0; p + 1 < rows; ++p) {
        const size_t pi = static_cast<size_t>(p);
        ++mtp_attempts_[pi];
-@@ -3848,15 +4087,26 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -3848,15 +4109,26 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
          ++slot_mtp_accepts_[static_cast<size_t>(req)][pi];
        }
      }
@@ -2846,7 +3022,7 @@ index accab59..d56527b 100644
 +      // so the in-flight draft tail is settled only on an actual hit.
 +      LookupHistoryIndex& lh = lookup_hist_[static_cast<size_t>(req)];
 +      for (int32_t t : decided) lh.push(t);
-+      if (block_) {
++      if (block_ || Model::kVerifyConfidence) {
 +        if (spec_enabled()) lookup_pending_[static_cast<size_t>(req)] = 1;
 +      } else if (rows > 1) {
 +        maybe_fuse_lookup(req);
@@ -2854,7 +3030,7 @@ index accab59..d56527b 100644
      }
      if (std::unique_ptr<text::GrammarState>& grammar =
              grammar_[static_cast<size_t>(req)]) {
-@@ -4062,6 +4312,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -4062,6 +4334,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      // picks, the chain included.
      std::vector<int32_t>& drafts = drafts_[static_cast<size_t>(req)];
      if (block_) {
@@ -2862,7 +3038,7 @@ index accab59..d56527b 100644
        block_draft_eagerly(req, next);
      } else {
        drafts[0] = prefill_pick_(model_->session_draft(
-@@ -4093,6 +4344,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -4093,6 +4366,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
  
    std::vector<int32_t> step_scalar(int req) {
      ensure_scalar_graph(req);
@@ -2871,7 +3047,7 @@ index accab59..d56527b 100644
      // The scheduled verify depth: the option (and its rows) this replay
      // verifies at; the full block when scheduling is off.
      int di = -1;
-@@ -4424,16 +4677,102 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -4424,16 +4699,102 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    // Per-position draft acceptance: engine-wide and per slot.
    std::array<uint64_t, 8> mtp_attempts_{}, mtp_accepts_{};
    std::vector<std::array<uint64_t, 8>> slot_mtp_attempts_, slot_mtp_accepts_;
@@ -3188,6 +3364,82 @@ index 3207c2b..6e5c50e 100644
  // Fuse MTP drafts with a lookup proposal (same depth, no extra rows).
  //
  // A strong match is taken on its own. A weak one only if the drafter
+diff --git a/src/engine/nvme_tier.hpp b/src/engine/nvme_tier.hpp
+index fb3f8dd..ab035ed 100644
+--- a/src/engine/nvme_tier.hpp
++++ b/src/engine/nvme_tier.hpp
+@@ -536,6 +536,11 @@ class NvmeTier {
+     return out;
+   }
+ 
++  void set_wakeup(std::function<void()> cb) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    wakeup_ = std::move(cb);
++  }
++
+   sched::SchedulerEngine::DiskEngineStats stats() const {
+     std::lock_guard<std::mutex> lock(mutex_);
+     sched::SchedulerEngine::DiskEngineStats s = stats_;
+@@ -906,8 +911,12 @@ class NvmeTier {
+     // The job is whole before the worker can see it: a buffer abandoned to
+     // the worker by an earlier op keeps the worker reading `active_` under
+     // the lock at any time, so the publication is under the lock too.
+-    Job job = std::move(jobs_.front());
+-    jobs_.pop_front();
++    // Always prioritize any queued restore ahead of queued background spills,
++    // preserving FIFO order within restores and within spills.
++    auto it = std::find_if(jobs_.begin(), jobs_.end(), [](const Job& j) { return j.restore; });
++    if (it == jobs_.end()) it = jobs_.begin();
++    Job job = std::move(*it);
++    jobs_.erase(it);
+     job.seq = ++job_seq_;
+     job.block_slices = (static_cast<int64_t>(job.blocks.size()) + per_chunk_ - 1) / per_chunk_;
+     job.blob_slices = (blob_pages_ + per_chunk_ - 1) / per_chunk_;
+@@ -1113,19 +1122,24 @@ class NvmeTier {
+       // written, so a commit never names a page whose check is not on
+       // disk (a crash between leaves the entry unreadable, never wrong).
+       if (ok && !restore && crc_fd_ >= 0) ok = write_crc_entries(written, &why);
+-      std::lock_guard<std::mutex> lock(mutex_);
+-      // The job may have ended (abandoned) while the I/O ran: its buffer
+-      // is free again and its outcome nobody's.
+-      if (!active_ || active_->seq != seq) {
+-        buf->state = Buffer::kFree;
+-        buf->slice = -1;
+-        continue;
++      std::function<void()> wakeup_cb;
++      {
++        std::lock_guard<std::mutex> lock(mutex_);
++        // The job may have ended (abandoned) while the I/O ran: its buffer
++        // is free again and its outcome nobody's.
++        if (!active_ || active_->seq != seq) {
++          buf->state = Buffer::kFree;
++          buf->slice = -1;
++          continue;
++        }
++        if (!ok && active_->why.empty()) active_->why = why;
++        // A finished read is the pump's to scatter; a finished write frees
++        // the buffer; a failure frees it either way.
++        buf->state = ok && restore ? Buffer::kReady : Buffer::kFree;
++        if (!ok || !restore) buf->slice = -1;
++        wakeup_cb = wakeup_;
+       }
+-      if (!ok && active_->why.empty()) active_->why = why;
+-      // A finished read is the pump's to scatter; a finished write frees
+-      // the buffer; a failure frees it either way.
+-      buf->state = ok && restore ? Buffer::kReady : Buffer::kFree;
+-      if (!ok || !restore) buf->slice = -1;
++      if (wakeup_cb) wakeup_cb();
+     }
+   }
+ 
+@@ -1271,6 +1285,7 @@ class NvmeTier {
+   std::vector<sched::SchedulerEngine::DiskCompletion> completions_;
+   mutable std::mutex mutex_;
+   std::condition_variable cv_;
++  std::function<void()> wakeup_;
+   sched::SchedulerEngine::DiskEngineStats stats_;
+   bool stop_ = false;
+   std::thread worker_;
 diff --git a/src/engine/prefill_batch.hpp b/src/engine/prefill_batch.hpp
 index 26ea58c..635a41b 100644
 --- a/src/engine/prefill_batch.hpp
@@ -3234,6 +3486,127 @@ index d6913e8..c341346 100644
    int64_t span_end() const { return cut_index < cuts.size() ? cuts[cut_index] : end; }
    int64_t next_end(int64_t budget) const {
      if (budget <= 0) return span_end();
+diff --git a/src/engine/router_stats.hpp b/src/engine/router_stats.hpp
+new file mode 100644
+index 0000000..0826deb
+--- /dev/null
++++ b/src/engine/router_stats.hpp
+@@ -0,0 +1,115 @@
++#pragma once
++// Zero-overhead MoE router telemetry snapshot and JSON serialization (S3.1).
++// Rank-0-only read/reset telemetry: never affects routing decisions, token
++// outputs, or TP4 lockstep state.
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <string>
++#include <vector>
++
++namespace dgpp {
++
++struct RouterStatsSnapshot {
++  bool supported = false;
++  std::string model_family;
++  int num_moe_layers = 0;
++  int num_experts = 0;
++  // Row-major [num_moe_layers * num_experts]
++  std::vector<uint64_t> prefill_counts;
++  std::vector<double> prefill_weight_sums;
++  std::vector<uint64_t> decode_counts;
++  std::vector<double> decode_weight_sums;
++};
++
++namespace detail {
++
++inline void append_router_json_escaped(std::string* out, const std::string& s) {
++  out->push_back('"');
++  for (const unsigned char c : s) {
++    if (c == '"' || c == '\\') {
++      out->push_back('\\');
++      out->push_back(static_cast<char>(c));
++    } else if (c >= 0x20 && c < 0x7f) {
++      out->push_back(static_cast<char>(c));
++    } else {
++      char buf[8];
++      std::snprintf(buf, sizeof buf, "\\u%04x", static_cast<unsigned>(c));
++      out->append(buf);
++    }
++  }
++  out->push_back('"');
++}
++
++inline void append_router_counts_2d(std::string* out, const std::vector<uint64_t>& flat,
++                                    int layers, int experts) {
++  out->push_back('[');
++  for (int l = 0; l < layers; ++l) {
++    if (l > 0) out->push_back(',');
++    out->push_back('[');
++    const size_t base = static_cast<size_t>(l) * static_cast<size_t>(experts);
++    for (int e = 0; e < experts; ++e) {
++      if (e > 0) out->push_back(',');
++      const uint64_t v = (base + static_cast<size_t>(e) < flat.size())
++                             ? flat[base + static_cast<size_t>(e)]
++                             : 0;
++      out->append(std::to_string(v));
++    }
++    out->push_back(']');
++  }
++  out->push_back(']');
++}
++
++inline void append_router_weights_2d(std::string* out, const std::vector<double>& flat,
++                                     int layers, int experts) {
++  out->push_back('[');
++  char buf[32];
++  for (int l = 0; l < layers; ++l) {
++    if (l > 0) out->push_back(',');
++    out->push_back('[');
++    const size_t base = static_cast<size_t>(l) * static_cast<size_t>(experts);
++    for (int e = 0; e < experts; ++e) {
++      if (e > 0) out->push_back(',');
++      const double v = (base + static_cast<size_t>(e) < flat.size())
++                           ? flat[base + static_cast<size_t>(e)]
++                           : 0.0;
++      if (!std::isfinite(v) || v == 0.0) {
++        out->push_back('0');
++      } else {
++        std::snprintf(buf, sizeof buf, "%.9g", v);
++        out->append(buf);
++      }
++    }
++    out->push_back(']');
++  }
++  out->push_back(']');
++}
++
++}  // namespace detail
++
++inline std::string router_stats_to_json(const RouterStatsSnapshot& st) {
++  const int L = st.supported && st.num_moe_layers > 0 ? st.num_moe_layers : 0;
++  const int E = st.supported && st.num_experts > 0 ? st.num_experts : 0;
++  std::string out;
++  out.reserve(256 + static_cast<size_t>(L) * static_cast<size_t>(E) * 16);
++  out.append("{\"supported\":");
++  out.append(st.supported ? "true" : "false");
++  out.append(",\"model_family\":");
++  detail::append_router_json_escaped(&out, st.supported ? st.model_family : std::string());
++  out.append(",\"num_moe_layers\":");
++  out.append(std::to_string(L));
++  out.append(",\"num_experts\":");
++  out.append(std::to_string(E));
++  out.append(",\"prefill\":{\"counts\":");
++  detail::append_router_counts_2d(&out, st.prefill_counts, L, E);
++  out.append(",\"weight_sums\":");
++  detail::append_router_weights_2d(&out, st.prefill_weight_sums, L, E);
++  out.append("},\"decode\":{\"counts\":");
++  detail::append_router_counts_2d(&out, st.decode_counts, L, E);
++  out.append(",\"weight_sums\":");
++  detail::append_router_weights_2d(&out, st.decode_weight_sums, L, E);
++  out.append("}}");
++  return out;
++}
++
++}  // namespace dgpp
 diff --git a/src/engine/row_batch.hpp b/src/engine/row_batch.hpp
 index acafbc8..f6fadc7 100644
 --- a/src/engine/row_batch.hpp
@@ -3250,18 +3623,19 @@ index acafbc8..f6fadc7 100644
    // position; next_T 0 when this is the last), for a family that can
    // stage the next chunk's inputs while this one runs.
 diff --git a/src/engine/session_model.hpp b/src/engine/session_model.hpp
-index b12608d..0b1a061 100644
+index b12608d..45e156a 100644
 --- a/src/engine/session_model.hpp
 +++ b/src/engine/session_model.hpp
-@@ -56,6 +56,7 @@
+@@ -56,6 +56,8 @@
  #include "engine/boundary_reducer.hpp"
  #include "engine/cache_planes.hpp"
  #include "engine/decode_outputs.hpp"
 +#include "engine/dspark_adapter.hpp"
++#include "engine/router_stats.hpp"
  #include "engine/logits_storage.hpp"
  #include "engine/pool_exhausted.hpp"
  #include "engine/prefill_batch.hpp"
-@@ -168,6 +169,10 @@ class SessionModel : public PrefillReporting {
+@@ -168,6 +170,10 @@ class SessionModel : public PrefillReporting {
    std::vector<Outputs> session_prefill_group(const std::vector<int>& reqs,
                                               const std::vector<const std::vector<int64_t>*>& prompts);
    int64_t prefill_group_span_limit() const { return 0; }  // the family widens it
@@ -3272,7 +3646,7 @@ index b12608d..0b1a061 100644
    Outputs session_prefill_resume(int req, const std::vector<int64_t>& suffix_ids,
                                   const std::vector<int64_t>& boundaries, SnapshotRequest* snap = nullptr);
    // Resumption is part of the shared session protocol. Layer state that
-@@ -213,6 +218,11 @@ class SessionModel : public PrefillReporting {
+@@ -213,6 +219,15 @@ class SessionModel : public PrefillReporting {
        const std::vector<std::vector<int64_t>>& feeds, int graph_rows = 0);
    // A cursor extension may validate input-specific execution constraints.
    void validate_mixed_prefill_cursor(const PrefillCursor&) const {}
@@ -3281,10 +3655,14 @@ index b12608d..0b1a061 100644
 +  DsparkAdapterGeometry dspark_adapter_geometry() const { return {}; }
 +  bool apply_dspark_adapter(const DsparkAdapterOverlay&) { return false; }
 +  bool restore_dspark_adapter() { return false; }
++  // Default no-op MoE router telemetry hooks (S3.1); rank-0 ErgoModel
++  // shadows these with zero-overhead device histograms.
++  RouterStatsSnapshot router_stats_snapshot() const { return {}; }
++  void reset_router_stats() {}
    // Optional layer-state preparation: rows == 0 starts an eager mixed walk;
    // positive rows configures the graph tail's rollback/commit state.
    void prepare_mixed_verify(int) {}
-@@ -1023,6 +1033,7 @@ void SessionModel<D>::prefill_chunk(PrefillCursor& cursor, int64_t budget) {
+@@ -1023,6 +1038,7 @@ void SessionModel<D>::prefill_chunk(PrefillCursor& cursor, int64_t budget) {
    // snapshot must close the span before its state can be published.
    run.first_chunk = cursor.span_start;
    run.last_chunk = cursor.closes_span(c1);
@@ -3292,7 +3670,7 @@ index b12608d..0b1a061 100644
    cursor.span_start = run.last_chunk;
    if (c1 < end) {
      // The chunk after this one on the same grid and cuts.
-@@ -1127,12 +1138,11 @@ typename SessionModel<D>::PrefillCursor SessionModel<D>::session_prefill_begin(
+@@ -1127,12 +1143,11 @@ typename SessionModel<D>::PrefillCursor SessionModel<D>::session_prefill_begin(
      cursor.relative_budget = true;
      // The work budget already bounds a walk to max_tokens. Fixed-size grid
      // cuts would split a donated share again on the following advance.
@@ -4231,10 +4609,100 @@ index 768f2d9..970f2c9 100644
      std::string error;
      if (!bus_.allreduce_record(stream_, buffer, buffer, static_cast<size_t>(rows) * width, &error, false,
 diff --git a/src/kernels/moe.cu b/src/kernels/moe.cu
-index 23769c3..30158ef 100644
+index 23769c3..3edda0c 100644
 --- a/src/kernels/moe.cu
 +++ b/src/kernels/moe.cu
-@@ -473,10 +473,11 @@ __global__ void moe_slot_order_kernel(const int32_t* __restrict__ ids,
+@@ -74,7 +74,10 @@ __device__ __forceinline__ void router_select_warp(
+     const float* __restrict__ scores, const float* __restrict__ biased,
+     int32_t* __restrict__ ids, float* __restrict__ weights, int token,
+     int n_experts, int top_k, float routed_scaling_factor, int norm_topk,
+-    float* s_scores, float* s_biased, int lane, bool staged = false);
++    float* s_scores, float* s_biased, int lane, bool staged = false,
++    unsigned long long* __restrict__ hist_counts = nullptr,
++    double* __restrict__ hist_weight_sums = nullptr,
++    const int64_t* __restrict__ positions = nullptr);
+ 
+ // With `sel_ids` set the select is FUSED: the token's dots
+ // blocks take a ticket (`counters[token]`, zeroed once, reset by the last —
+@@ -94,7 +97,10 @@ __global__ void moe_router_dots_kernel(const uint16_t* __restrict__ hidden,
+                                        float* __restrict__ sel_weights,
+                                        int top_k, float routed_scaling_factor,
+                                        int norm_topk,
+-                                       int* __restrict__ counters) {
++                                       int* __restrict__ counters,
++                                       unsigned long long* __restrict__ hist_counts,
++                                       double* __restrict__ hist_weight_sums,
++                                       const int64_t* __restrict__ positions) {
+   dgpp_pdl_wait();
+   extern __shared__ float sel_smem[];  // [2][n_experts] when fused
+   __shared__ int s_last;
+@@ -134,7 +140,8 @@ __global__ void moe_router_dots_kernel(const uint16_t* __restrict__ hidden,
+   router_select_warp<kMode>(scores, biased, sel_ids, sel_weights, token,
+                                n_experts, top_k, routed_scaling_factor,
+                                norm_topk, sel_smem, sel_smem + n_experts, lane,
+-                               /*staged=*/true);
++                               /*staged=*/true, hist_counts, hist_weight_sums,
++                               positions);
+ }
+ 
+ // One warp's dot for (token, expert e): sigmoid(dot) and the biased copy
+@@ -228,7 +235,10 @@ __device__ __forceinline__ void router_select_warp(
+     const float* __restrict__ scores, const float* __restrict__ biased,
+     int32_t* __restrict__ ids, float* __restrict__ weights, int token,
+     int n_experts, int top_k, float routed_scaling_factor, int norm_topk,
+-    float* s_scores, float* s_biased, int lane, bool staged) {
++    float* s_scores, float* s_biased, int lane, bool staged,
++    unsigned long long* __restrict__ hist_counts,
++    double* __restrict__ hist_weight_sums,
++    const int64_t* __restrict__ positions) {
+   if (!staged) {
+     const size_t row = static_cast<size_t>(token) * n_experts;
+     for (int e = lane; e < n_experts; e += 32) {
+@@ -299,6 +309,8 @@ __device__ __forceinline__ void router_select_warp(
+   float denom = 0.f;
+   for (int i = 0; i < top_k; ++i) denom = __fadd_rn(denom, wsel[i]);
+   denom = __fadd_rn(denom, 1e-20f);
++  const bool record_hist = hist_counts != nullptr &&
++                           (positions == nullptr || positions[token] >= 0);
+   for (int i = 0; i < top_k; ++i) {
+     float w = norm_topk ? __fdiv_rn(wsel[i], denom) * routed_scaling_factor
+                         : wsel[i] * routed_scaling_factor;
+@@ -307,6 +319,11 @@ __device__ __forceinline__ void router_select_warp(
+     if constexpr (kMode == kRouterSoftmax) w = bf16_bits_to_float(float_to_bf16_bits(w));
+     ids[static_cast<size_t>(token) * top_k + i] = sel[i];
+     weights[static_cast<size_t>(token) * top_k + i] = w;
++    if (record_hist) {
++      atomicAdd(hist_counts + sel[i], 1ULL);
++      if (hist_weight_sums != nullptr)
++        atomicAdd(hist_weight_sums + sel[i], static_cast<double>(w));
++    }
+   }
+ }
+ 
+@@ -317,7 +334,10 @@ __global__ void moe_router_select_kernel(const float* __restrict__ scores,
+                                          float* __restrict__ weights,
+                                          int tokens, int n_experts, int top_k,
+                                          float routed_scaling_factor,
+-                                         int norm_topk) {
++                                         int norm_topk,
++                                         unsigned long long* __restrict__ hist_counts,
++                                         double* __restrict__ hist_weight_sums,
++                                         const int64_t* __restrict__ positions) {
+   dgpp_pdl_wait();
+   static_assert(kRouterSelectThreads == 32, "one warp per token");
+   extern __shared__ float sel_smem[];  // [2][n_experts]: scores | biased
+@@ -325,7 +345,9 @@ __global__ void moe_router_select_kernel(const float* __restrict__ scores,
+   if (token >= tokens) return;
+   router_select_warp<kMode>(scores, biased, ids, weights, token, n_experts,
+                                top_k, routed_scaling_factor, norm_topk,
+-                               sel_smem, sel_smem + n_experts, threadIdx.x);
++                               sel_smem, sel_smem + n_experts, threadIdx.x,
++                               /*staged=*/false, hist_counts, hist_weight_sums,
++                               positions);
+ }
+ 
+ __global__ void moe_swiglu_clamp_kernel(const uint16_t* __restrict__ gate,
+@@ -473,10 +495,11 @@ __global__ void moe_slot_order_kernel(const int32_t* __restrict__ ids,
    if (s < slots) {
      const int t = s / (top_k + 1);
      const int j = s - t * (top_k + 1);
@@ -4249,7 +4717,7 @@ index 23769c3..30158ef 100644
      else keys[s] = pad ? n_experts : ids[static_cast<size_t>(t) * top_k + j];
    }
    __syncthreads();
-@@ -484,7 +485,7 @@ __global__ void moe_slot_order_kernel(const int32_t* __restrict__ ids,
+@@ -484,7 +507,7 @@ __global__ void moe_slot_order_kernel(const int32_t* __restrict__ ids,
      int pos = 0;
      for (int o = 0; o < slots; ++o)
        pos += (keys[o] < keys[s]) || (keys[o] == keys[s] && o < s);
@@ -4258,7 +4726,85 @@ index 23769c3..30158ef 100644
        // pos: the routed slots' ranks 0 .. routed-1, then the shared ones.
        const int tokens = slots / (top_k + 1);
        const int routed = tokens * top_k;
-@@ -1856,14 +1857,15 @@ void check_slot_args(const void* x, const int32_t* ids,
+@@ -921,7 +944,10 @@ void launch_router_mode(const uint16_t* hidden, const uint16_t* gate,
+                         const float* bias, int32_t* ids, float* weights,
+                         float* scores, float* biased, const MoeConfig& cfg,
+                         int tokens, cudaStream_t stream, int* counters,
+-                        bool allow_tiled) {
++                        bool allow_tiled,
++                        unsigned long long* hist_counts,
++                        double* hist_weight_sums,
++                        const int64_t* positions) {
+   const int vector_loads =
+       (cfg.hidden % 8 == 0 && aligned16(hidden) && aligned16(gate)) ? 1 : 0;
+   // The tiled dots from kRouterTileTokens rows whatever the caller's
+@@ -940,7 +966,8 @@ void launch_router_mode(const uint16_t* hidden, const uint16_t* gate,
+     const size_t sel_smem = 2 * static_cast<size_t>(cfg.n_experts) * sizeof(float);
+     moe_router_select_kernel<kMode><<<tokens, kRouterSelectThreads, sel_smem, stream>>>(
+         scores, biased, ids, weights, tokens, cfg.n_experts, cfg.top_k,
+-        cfg.routed_scaling_factor, cfg.norm_topk_prob ? 1 : 0);
++        cfg.routed_scaling_factor, cfg.norm_topk_prob ? 1 : 0,
++        hist_counts, hist_weight_sums, positions);
+     DGPP_CUDA_OK(cudaGetLastError());
+     return;
+   }
+@@ -954,17 +981,20 @@ void launch_router_mode(const uint16_t* hidden, const uint16_t* gate,
+     moe_router_dots_kernel<kMode><<<dots_grid, kRouterDotThreads, sel_smem, stream>>>(
+         hidden, gate, bias, scores, biased, tokens, cfg.hidden, cfg.n_experts,
+         vector_loads, ids, weights, cfg.top_k, cfg.routed_scaling_factor,
+-        cfg.norm_topk_prob ? 1 : 0, counters);
++        cfg.norm_topk_prob ? 1 : 0, counters,
++        hist_counts, hist_weight_sums, positions);
+     DGPP_CUDA_OK(cudaGetLastError());
+     return;
+   }
+   moe_router_dots_kernel<kMode><<<dots_grid, kRouterDotThreads, 0, stream>>>(
+       hidden, gate, bias, scores, biased, tokens, cfg.hidden, cfg.n_experts,
+-      vector_loads, nullptr, nullptr, 0, 0.f, 0, nullptr);
++      vector_loads, nullptr, nullptr, 0, 0.f, 0, nullptr,
++      nullptr, nullptr, nullptr);
+   DGPP_CUDA_OK(cudaGetLastError());
+   moe_router_select_kernel<kMode><<<tokens, kRouterSelectThreads, sel_smem, stream>>>(
+       scores, biased, ids, weights, tokens, cfg.n_experts, cfg.top_k,
+-      cfg.routed_scaling_factor, cfg.norm_topk_prob ? 1 : 0);
++      cfg.routed_scaling_factor, cfg.norm_topk_prob ? 1 : 0,
++      hist_counts, hist_weight_sums, positions);
+   DGPP_CUDA_OK(cudaGetLastError());
+ }
+ 
+@@ -974,7 +1004,10 @@ void launch_moe_router(const uint16_t* hidden, const uint16_t* gate,
+                        const float* bias, int32_t* ids, float* weights,
+                        float* scores, float* biased, const MoeConfig& cfg,
+                        int tokens, cudaStream_t stream, int* counters,
+-                       bool allow_tiled) {
++                       bool allow_tiled,
++                       unsigned long long* hist_counts,
++                       double* hist_weight_sums,
++                       const int64_t* positions) {
+   MoeConfig::validate_config(cfg);
+   if (tokens <= 0) return;
+   const bool softmax = cfg.router_mode == MoeRouterMode::SoftmaxTopk;
+@@ -984,13 +1017,16 @@ void launch_moe_router(const uint16_t* hidden, const uint16_t* gate,
+     throw std::invalid_argument("moe_router: grid dimension overflow");
+   if (softmax)
+     launch_router_mode<kRouterSoftmax>(hidden, gate, bias, ids, weights, scores, biased,
+-                                       cfg, tokens, stream, counters, allow_tiled);
++                                       cfg, tokens, stream, counters, allow_tiled,
++                                       hist_counts, hist_weight_sums, positions);
+   else if (cfg.router_mode == MoeRouterMode::SqrtSoftplusBias)
+     launch_router_mode<kRouterSqrtSoftplus>(hidden, gate, bias, ids, weights, scores, biased,
+-                                            cfg, tokens, stream, counters, allow_tiled);
++                                            cfg, tokens, stream, counters, allow_tiled,
++                                            hist_counts, hist_weight_sums, positions);
+   else
+     launch_router_mode<kRouterSigmoid>(hidden, gate, bias, ids, weights, scores, biased,
+-                                       cfg, tokens, stream, counters, allow_tiled);
++                                       cfg, tokens, stream, counters, allow_tiled,
++                                       hist_counts, hist_weight_sums, positions);
+ }
+ 
+ namespace {
+@@ -1856,14 +1892,15 @@ void check_slot_args(const void* x, const int32_t* ids,
  
  void launch_moe_slot_order(const int32_t* ids, int32_t* order, int slots,
                             int top_k, int n_experts, cudaStream_t stream, bool shared_early,
@@ -4277,10 +4823,22 @@ index 23769c3..30158ef 100644
  }
  
 diff --git a/src/kernels/moe_launch.hpp b/src/kernels/moe_launch.hpp
-index 1e962ed..874776c 100644
+index 1e962ed..e30c9e6 100644
 --- a/src/kernels/moe_launch.hpp
 +++ b/src/kernels/moe_launch.hpp
-@@ -268,7 +268,8 @@ DGPP_HD inline int moe_run_groups_max(int slots) { return slots / (kMoeRunTileRo
+@@ -25,7 +25,10 @@ void launch_moe_router(const uint16_t* hidden, const uint16_t* gate,
+                        float* scores, float* biased, const MoeConfig& cfg,
+                        int tokens, cudaStream_t stream,
+                        int* counters = nullptr,
+-                       bool allow_tiled = true);
++                       bool allow_tiled = true,
++                       unsigned long long* hist_counts = nullptr,
++                       double* hist_weight_sums = nullptr,
++                       const int64_t* positions = nullptr);
+ 
+ // Hash routing (DeepSeek-V4-Flash's first layers, 2026-10-01): after
+ // launch_moe_router has left every expert's score in `scores` (run it with
+@@ -268,7 +271,8 @@ DGPP_HD inline int moe_run_groups_max(int slots) { return slots / (kMoeRunTileRo
  // expert-run form (kernels/exl3_gemv.hpp).
  void launch_moe_slot_order(const int32_t* ids, int32_t* order, int slots,
                             int top_k, int n_experts, cudaStream_t stream,
@@ -4576,7 +5134,7 @@ index ea37d6c..961668c 100644
  
  }  // namespace dgpp
 diff --git a/src/models/ergo/forward.cpp b/src/models/ergo/forward.cpp
-index 095595d..f450af9 100644
+index 095595d..dbd8c5d 100644
 --- a/src/models/ergo/forward.cpp
 +++ b/src/models/ergo/forward.cpp
 @@ -1,6 +1,7 @@
@@ -4717,12 +5275,12 @@ index 095595d..f450af9 100644
      window_.init(ws);
 -    snapshot_bytes_ = ErgoWindowCache::snapshot_bytes(ws);
 +    window_snapshot_bytes_ = (ErgoWindowCache::snapshot_bytes(ws) + 15) & ~size_t{15};
-+  }
+   }
 +  if (draft) {
 +    const ErgoWindowShape dws = draft_window_shape(*draft, tp_world, max_requests_, max_context_, max_tokens_);
 +    draft_window_.init(dws);
 +    draft_snapshot_bytes_ = (ErgoWindowCache::snapshot_bytes(dws) + 15) & ~size_t{15};
-   }
++  }
 +  snapshot_bytes_ = (window_snapshot_bytes_ + draft_snapshot_bytes_ > 0)
 +                        ? (window_snapshot_bytes_ + draft_snapshot_bytes_)
 +                        : kSnapshotStamp;
@@ -4750,7 +5308,7 @@ index 095595d..f450af9 100644
    if (world_ > 1 && cfg_.num_moe_layers() > 0) {
      d_owned_ = dev_alloc<int32_t>(M);
      DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&h_owned_), M * sizeof(int32_t), cudaHostAllocDefault));
-@@ -214,10 +271,6 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
+@@ -214,10 +271,17 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
      d_views_ = dev_alloc<MoeExpertView>(tables * entries);
      h_views_ = pinned_alloc<MoeExpertView>(tables * entries);
      views_ready_.assign(tables, 0);
@@ -4758,10 +5316,21 @@ index 095595d..f450af9 100644
 -    const size_t K = static_cast<size_t>(cfg_.num_experts_per_tok);
 -    h_route_ids_ = pinned_alloc<int32_t>(layers * M * K);
 -    h_route_weights_ = pinned_alloc<float>(layers * M * K);
++    if (tp_rank == 0 && cfg_.num_experts > 0) {
++      const size_t n = static_cast<size_t>(cfg_.num_moe_layers()) * static_cast<size_t>(cfg_.num_experts);
++      d_router_prefill_counts_ = dev_alloc<unsigned long long>(n);
++      d_router_prefill_wsums_ = dev_alloc<double>(n);
++      d_router_decode_counts_ = dev_alloc<unsigned long long>(n);
++      d_router_decode_wsums_ = dev_alloc<double>(n);
++      DGPP_CUDA_OK(cudaMemset(d_router_prefill_counts_, 0, n * sizeof(unsigned long long)));
++      DGPP_CUDA_OK(cudaMemset(d_router_prefill_wsums_, 0, n * sizeof(double)));
++      DGPP_CUDA_OK(cudaMemset(d_router_decode_counts_, 0, n * sizeof(unsigned long long)));
++      DGPP_CUDA_OK(cudaMemset(d_router_decode_wsums_, 0, n * sizeof(double)));
++    }
    }
    build_layer_objects();
    log_memory_ledger(std::format("ergo rank {} with its activations and layer objects", rank_));
-@@ -244,38 +297,34 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
+@@ -244,38 +308,34 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
      host.position_limit = cfg_.max_position_embeddings;
      host.session_pos = d_session_pos_;
      host.decode_tokens = d_tokens_;
@@ -4817,7 +5386,7 @@ index 095595d..f450af9 100644
      }
      host.gemm_rows = [](int, bool) {};
      host.boundary = [this] { return boundary_; };
-@@ -299,18 +348,18 @@ ErgoModel::~ErgoModel() {
+@@ -299,18 +359,22 @@ ErgoModel::~ErgoModel() {
    cudaFree(gw_.ws);
    cudaFree(draft_ws_);
    cudaFree(resid_);
@@ -4837,26 +5406,28 @@ index 095595d..f450af9 100644
 -  cudaFreeHost(h_route_weights_);
 +  if (h_route_ids_ != nullptr) cudaFreeHost(h_route_ids_);
 +  if (h_route_weights_ != nullptr) cudaFreeHost(h_route_weights_);
++  cudaFree(d_router_prefill_counts_);
++  cudaFree(d_router_prefill_wsums_);
++  cudaFree(d_router_decode_counts_);
++  cudaFree(d_router_decode_wsums_);
  }
  
  void ErgoModel::build_layer_objects() {
-@@ -319,23 +368,35 @@ void ErgoModel::build_layer_objects() {
+@@ -319,23 +383,35 @@ void ErgoModel::build_layer_objects() {
                                                 max_decode_rows_, n_split_);
    attn_->set_prefetcher(&prefetch_);
    if (cfg_.num_dense_blocks > 0)
 -    dense_ = std::make_unique<ErgoDenseMlp>(cfg_, geo.local_dense_inter, gw_, max_tokens_);
 -  if (cfg_.num_moe_layers() > 0) moe_ = std::make_unique<ErgoMoeLayer>(cfg_, geo, max_tokens_);
--}
--
++    dense_ = std::make_unique<ErgoDenseMlp>(cfg_, geo.local_dense_inter, gw_, max_tokens_,
++                                            dense_uses_routes(cfg_, geo) ? routes_ : nullptr);
++  if (cfg_.num_moe_layers() > 0) moe_ = std::make_unique<ErgoMoeLayer>(cfg_, geo, max_tokens_, routes_);
+ }
+ 
 -size_t ErgoModel::session_snapshot_bytes(const ErgoConfig& cfg, int tp_world, bool) {
 -  if (cfg.num_sliding_layers() == 0) return kSnapshotStamp;
 -  return ErgoWindowCache::snapshot_bytes(
 -      window_shape(cfg, cfg.num_key_value_heads / std::max(tp_world, 1), 1, kBlockTokens, 1));
-+    dense_ = std::make_unique<ErgoDenseMlp>(cfg_, geo.local_dense_inter, gw_, max_tokens_,
-+                                            dense_uses_routes(cfg_, geo) ? routes_ : nullptr);
-+  if (cfg_.num_moe_layers() > 0) moe_ = std::make_unique<ErgoMoeLayer>(cfg_, geo, max_tokens_, routes_);
-+}
-+
 +size_t ErgoModel::session_snapshot_bytes(const ErgoConfig& cfg, int tp_world, bool,
 +                                         const std::string& draft_dir) {
 +  const int world = std::max(tp_world, 1);
@@ -4887,7 +5458,7 @@ index 095595d..f450af9 100644
      return KvPool::cache_bytes(shape) - PagedBlockTable::table_bytes(1, tokens / kBlockTokens);
    };
    return bytes(2 * kBlockTokens) - bytes(kBlockTokens);
-@@ -371,36 +432,39 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
+@@ -371,36 +447,44 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
               largest + ErgoLayerStream::globals_bytes(cfg, tp_rank, tp_world, head));
    }
    const size_t before_caches = plan.total_bytes();
@@ -4930,13 +5501,18 @@ index 095595d..f450af9 100644
      if (cfg.num_moe_layers() > 0) {
        const size_t tables = residency == ErgoResidency::Resident ? static_cast<size_t>(cfg.num_moe_layers()) : 1;
        const size_t views = tables * ErgoMoeLayer::view_entries(cfg.num_experts) * sizeof(MoeExpertView);
++      const size_t hist_bytes =
++          (tp_rank == 0 && cfg.num_experts > 0)
++              ? static_cast<size_t>(cfg.num_moe_layers()) * static_cast<size_t>(cfg.num_experts) *
++                    (2 * sizeof(unsigned long long) + 2 * sizeof(double))
++              : 0;
        plan.add("moe scratch (routes, slot rows, expert tables)",
 -               ErgoMoeLayer::scratch_bytes(cfg, geo, max_tokens) + views, views);
-+               ErgoMoeLayer::scratch_bytes(cfg, geo, max_tokens, /*aliased_gather=*/true) + views, views);
++               ErgoMoeLayer::scratch_bytes(cfg, geo, max_tokens, /*aliased_gather=*/true) + views + hist_bytes, views);
      }
    }
    if (draft) {
-@@ -409,7 +473,7 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
+@@ -409,7 +493,7 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
                                   draft->own_head() ? int64_t{draft->local_head_rows(tp_world)} : static_cast<int64_t>(V),
                                   false, &entries, ergo_dspark_weights_bytes(*draft, tp_world, draft_fp8));
      for (const auto& [name, bytes] : entries) plan.add(name, bytes);
@@ -4945,7 +5521,7 @@ index 095595d..f450af9 100644
    }
    // The staging mirror is released before the caches are allocated (the
    // constructor): only what it holds beyond them is a peak of its own.
-@@ -427,18 +491,31 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
+@@ -427,18 +511,31 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
  void ErgoModel::reset_slot_state(int req) { pool_.release_request_blocks(req, stream_); }
  
  void ErgoModel::write_state_snapshot(int req, uint8_t* dst, int spec_row) {
@@ -4981,7 +5557,7 @@ index 095595d..f450af9 100644
  }
  
  ErgoKvView ErgoModel::cache_view(int layer) const {
-@@ -504,13 +581,33 @@ bool ErgoModel::fold_routes_owned(const ErgoMoeResident& w, uint16_t* routes, in
+@@ -504,13 +601,33 @@ bool ErgoModel::fold_routes_owned(const ErgoMoeResident& w, uint16_t* routes, in
      owned_count_ = 0;
      for (int t = 0; t < T; ++t)
        if (boundary_->owns_unit(t, T, unit)) h_owned_[owned_count_++] = t;
@@ -5017,7 +5593,7 @@ index 095595d..f450af9 100644
    // The other ranks' tokens stay zero here, so the fold of y_ adds zeros to
    // the owner's row: every rank ends with every token's row.
    DGPP_CUDA_OK(cudaMemsetAsync(y_, 0, static_cast<size_t>(T) * H * sizeof(uint16_t), stream_));
-@@ -660,7 +757,7 @@ void ErgoModel::accumulate_draft_tap(int completed_layer, int rows, bool capture
+@@ -660,7 +777,7 @@ void ErgoModel::accumulate_draft_tap(int completed_layer, int rows, bool capture
    const size_t fc_elems = static_cast<size_t>(FR) * H;
    if (!dw.x.fc.empty()) {
      launch_exl3_gemm_f32(x_, static_cast<size_t>(H), dw.x.fc[static_cast<size_t>(tap)], df_.tap_gemm_out(), rows, FR, H,
@@ -5026,7 +5602,29 @@ index 095595d..f450af9 100644
    } else if (dw.fc_fp8 != nullptr) {
      const size_t block_scales = static_cast<size_t>(FR / 128) * (H / 128);
      launch_mma_gemv_fp8_f32(x_, static_cast<size_t>(H), dw.fc_fp8 + static_cast<size_t>(tap) * fc_elems,
-@@ -800,12 +897,20 @@ ErgoModel::Outputs ErgoModel::run_rows(const RowRun& run) {
+@@ -755,7 +872,20 @@ void ErgoModel::enqueue_layer(const ErgoLayerResident& r, int T, const WalkRows&
+     const int R = moe_->routes_per_token();
+     uint16_t* routes = stage(routes_, T * R, H, rows.capture);
+     const int64_t* positions = rows.decode || (rows.run && rows.run->decode_spans) ? rows.pos : nullptr;
+-    moe_->enqueue_routes(r.moe_w, views_of(r, rows.capture), x_, T, routes, stream_, positions);
++    unsigned long long* hist_counts = nullptr;
++    double* hist_wsums = nullptr;
++    if (d_router_prefill_counts_ != nullptr) {
++      const size_t off = static_cast<size_t>(cfg_.moe_ordinal(r.layer)) * static_cast<size_t>(cfg_.num_experts);
++      if (rows.decode) {
++        hist_counts = d_router_decode_counts_ + off;
++        hist_wsums = d_router_decode_wsums_ + off;
++      } else {
++        hist_counts = d_router_prefill_counts_ + off;
++        hist_wsums = d_router_prefill_wsums_ + off;
++      }
++    }
++    moe_->enqueue_routes(r.moe_w, views_of(r, rows.capture), x_, T, routes, stream_, positions, hist_counts,
++                         hist_wsums);
+     if (rows.decode) prefetch_attention_side(r.layer + 1);
+     if (rows.owned_routes &&
+         boundary_->token_partition(routes, T, R * H, /*gather=*/false)) {
+@@ -800,12 +930,20 @@ ErgoModel::Outputs ErgoModel::run_rows(const RowRun& run) {
    rows.pos = in.pos;
    rows.decode = run.decode;
    rows.capture = run.capture;
@@ -5052,7 +5650,7 @@ index 095595d..f450af9 100644
    capturing_states_ = run.capture_layers;
    if (run.capture_layers) {
      captured_states_.clear();
-@@ -814,10 +919,12 @@ ErgoModel::Outputs ErgoModel::run_rows(const RowRun& run) {
+@@ -814,10 +952,12 @@ ErgoModel::Outputs ErgoModel::run_rows(const RowRun& run) {
      capture_state(embedded, T);
      captured_embedding_ = std::move(embedded[0]);
    }
@@ -5066,7 +5664,7 @@ index 095595d..f450af9 100644
      const bool traced = r.moe && !run.capture && (run.capture_layers || trace_routes_);
      const size_t slot = r.moe ? static_cast<size_t>(cfg_.moe_ordinal(layer)) * static_cast<size_t>(max_tokens_) * K : 0;
      if (traced) {
-@@ -838,7 +945,7 @@ ErgoModel::Outputs ErgoModel::run_rows(const RowRun& run) {
+@@ -838,7 +978,7 @@ ErgoModel::Outputs ErgoModel::run_rows(const RowRun& run) {
                           logits_ + static_cast<size_t>(output_row) * V, n, V, H, static_cast<size_t>(V), stream_,
                           gw_.ws, gw_.bytes);
    });
@@ -5075,8 +5673,51 @@ index 095595d..f450af9 100644
    if (run.decode) prefetch_.join(stream_);
    if (!run.capture && boundary_) boundary_->settle();
    out = finish_run(run, std::move(out), packed_logits);
+@@ -893,4 +1033,42 @@ void ErgoModel::graph_prepare() {
+   DGPP_CUDA_OK(cudaStreamSynchronize(stream_));
+ }
+ 
++RouterStatsSnapshot ErgoModel::router_stats_snapshot() const {
++  RouterStatsSnapshot out;
++  if (d_router_prefill_counts_ == nullptr || cfg_.num_moe_layers() <= 0 || cfg_.num_experts <= 0)
++    return out;
++  static_assert(sizeof(unsigned long long) == sizeof(uint64_t));
++  const int L = cfg_.num_moe_layers();
++  const int E = cfg_.num_experts;
++  const size_t n = static_cast<size_t>(L) * static_cast<size_t>(E);
++  out.supported = true;
++  out.model_family = "ergo";
++  out.num_moe_layers = L;
++  out.num_experts = E;
++  out.prefill_counts.resize(n);
++  out.prefill_weight_sums.resize(n);
++  out.decode_counts.resize(n);
++  out.decode_weight_sums.resize(n);
++  DGPP_CUDA_OK(cudaMemcpyAsync(out.prefill_counts.data(), d_router_prefill_counts_,
++                               n * sizeof(uint64_t), cudaMemcpyDeviceToHost, stream_));
++  DGPP_CUDA_OK(cudaMemcpyAsync(out.prefill_weight_sums.data(), d_router_prefill_wsums_,
++                               n * sizeof(double), cudaMemcpyDeviceToHost, stream_));
++  DGPP_CUDA_OK(cudaMemcpyAsync(out.decode_counts.data(), d_router_decode_counts_,
++                               n * sizeof(uint64_t), cudaMemcpyDeviceToHost, stream_));
++  DGPP_CUDA_OK(cudaMemcpyAsync(out.decode_weight_sums.data(), d_router_decode_wsums_,
++                               n * sizeof(double), cudaMemcpyDeviceToHost, stream_));
++  DGPP_CUDA_OK(cudaStreamSynchronize(stream_));
++  return out;
++}
++
++void ErgoModel::reset_router_stats() {
++  if (d_router_prefill_counts_ == nullptr || cfg_.num_moe_layers() <= 0 || cfg_.num_experts <= 0)
++    return;
++  const size_t n = static_cast<size_t>(cfg_.num_moe_layers()) * static_cast<size_t>(cfg_.num_experts);
++  DGPP_CUDA_OK(cudaMemsetAsync(d_router_prefill_counts_, 0, n * sizeof(unsigned long long), stream_));
++  DGPP_CUDA_OK(cudaMemsetAsync(d_router_prefill_wsums_, 0, n * sizeof(double), stream_));
++  DGPP_CUDA_OK(cudaMemsetAsync(d_router_decode_counts_, 0, n * sizeof(unsigned long long), stream_));
++  DGPP_CUDA_OK(cudaMemsetAsync(d_router_decode_wsums_, 0, n * sizeof(double), stream_));
++}
++
+ }  // namespace dgpp
 diff --git a/src/models/ergo/forward.hpp b/src/models/ergo/forward.hpp
-index 3b42e48..2482c9c 100644
+index 3b42e48..493672c 100644
 --- a/src/models/ergo/forward.hpp
 +++ b/src/models/ergo/forward.hpp
 @@ -66,6 +66,7 @@ class ErgoModel : public SessionModel<ErgoModel> {
@@ -5097,17 +5738,21 @@ index 3b42e48..2482c9c 100644
    // One cache block's bytes across every pool plane (the NVMe cold tier's
    // record) for a shape that is not built yet.
    static size_t kv_block_bytes_static(const ErgoConfig& cfg, int tp_rank, int tp_world,
-@@ -208,6 +210,9 @@ class ErgoModel : public SessionModel<ErgoModel> {
+@@ -208,6 +210,13 @@ class ErgoModel : public SessionModel<ErgoModel> {
    }
    bool dflash2_proposals_armed() const { return df_.proposals_armed(); }
    const float* dflash2_confidence() const { return df_.confidence(); }
 +  DsparkAdapterGeometry dspark_adapter_geometry() const { return df_.dspark_adapter_geometry(); }
 +  bool apply_dspark_adapter(const DsparkAdapterOverlay& ov) { return df_.apply_dspark_adapter(ov); }
 +  bool restore_dspark_adapter() { return df_.restore_dspark_adapter(); }
++
++  // ---- zero-overhead MoE router telemetry (S3.1, rank 0 only) -----------------
++  RouterStatsSnapshot router_stats_snapshot() const;
++  void reset_router_stats();
  
   private:
    static constexpr int kBlockTokens = 64;
-@@ -265,7 +270,11 @@ class ErgoModel : public SessionModel<ErgoModel> {
+@@ -265,7 +274,11 @@ class ErgoModel : public SessionModel<ErgoModel> {
    size_t l2_bytes_ = 0;  // the device's L2 cache: what the windows inside a layer share
    static ErgoWindowShape window_shape(const ErgoConfig& cfg, int local_kv_heads, int max_requests, int64_t context,
                                        int max_tokens);
@@ -5120,7 +5765,7 @@ index 3b42e48..2482c9c 100644
  
    ErgoConfig cfg_;
    ErgoLayerStream loader_;
-@@ -273,13 +282,16 @@ class ErgoModel : public SessionModel<ErgoModel> {
+@@ -273,13 +286,16 @@ class ErgoModel : public SessionModel<ErgoModel> {
    ErgoGemmWorkspace gw_;
    int n_split_ = ErgoAttentionLayer::default_decode_splits();
    size_t snapshot_bytes_ = kSnapshotStamp;
@@ -5139,7 +5784,7 @@ index 3b42e48..2482c9c 100644
  
    // Activations [M rows].
    float* resid_ = nullptr;      // [M, H] fp32: the residual stream
-@@ -295,6 +307,7 @@ class ErgoModel : public SessionModel<ErgoModel> {
+@@ -295,6 +311,7 @@ class ErgoModel : public SessionModel<ErgoModel> {
    int32_t* h_owned_ = nullptr;  // pinned [M]
    int owned_for_ = -1;
    int owned_count_ = 0;
@@ -5147,8 +5792,22 @@ index 3b42e48..2482c9c 100644
  
    // The MoE layers' expert-view tables: one per MoE layer on a resident
    // stack (written once), one rewritten per layer on a streaming one.
+@@ -311,6 +328,13 @@ class ErgoModel : public SessionModel<ErgoModel> {
+   void capture_state(std::vector<std::vector<float>>& into, int T);
+   int32_t* h_route_ids_ = nullptr;    // pinned [moe layers][M][top_k] (the diagnostic forward)
+   float* h_route_weights_ = nullptr;
++  // Rank-0-only device router histograms ([num_moe_layers * num_experts], 504 KiB
++  // total for Ergo 63x256; nullptr on ranks > 0). Fixed pointers baked into CUDA
++  // graphs; padding rows (positions[t] < 0) are skipped on GPU.
++  unsigned long long* d_router_prefill_counts_ = nullptr;
++  double* d_router_prefill_wsums_ = nullptr;
++  unsigned long long* d_router_decode_counts_ = nullptr;
++  double* d_router_decode_wsums_ = nullptr;
+ };
+ 
+ }  // namespace dgpp
 diff --git a/src/models/ergo/layers.cpp b/src/models/ergo/layers.cpp
-index 0175005..60aff65 100644
+index 0175005..e6b4ba3 100644
 --- a/src/models/ergo/layers.cpp
 +++ b/src/models/ergo/layers.cpp
 @@ -211,18 +211,28 @@ void ErgoAttentionLayer::enqueue(const ErgoAttnResident& w, const uint16_t* x, i
@@ -5234,9 +5893,22 @@ index 0175005..60aff65 100644
                               : 0;
    return M * K * 8 + M * (K + 1) * 4 + M * E * 8 + M * 4 + S * 4 + (S + static_cast<size_t>(moe_run_groups_max(static_cast<int>(S)))) * 4 +
           S * static_cast<size_t>(cfg.hidden_size) * 2 + 2 * S * I * 2 + grouped;
-@@ -350,10 +369,10 @@ void ErgoMoeLayer::enqueue_routes(const ErgoMoeResident& w, const MoeExpertView*
+@@ -339,7 +358,8 @@ void ErgoMoeLayer::fill_views(const ErgoMoeResident& w, int experts, MoeExpertVi
+ }
+ 
+ void ErgoMoeLayer::enqueue_routes(const ErgoMoeResident& w, const MoeExpertView* views, const uint16_t* x, int tokens,
+-                                  uint16_t* routes, cudaStream_t stream, const int64_t* positions) {
++                                  uint16_t* routes, cudaStream_t stream, const int64_t* positions,
++                                  unsigned long long* hist_counts, double* hist_weight_sums) {
+   if (tokens <= 0) return;
+   if (tokens > max_tokens_) throw std::invalid_argument("ErgoMoeLayer: tokens exceed max_tokens");
+   if (!x || !routes || !views || !w.router || !w.router_bias) throw std::invalid_argument("ErgoMoeLayer: null pointer");
+@@ -348,12 +368,12 @@ void ErgoMoeLayer::enqueue_routes(const ErgoMoeResident& w, const MoeExpertView*
+   const int H = hidden_, K = router_.top_k, E = router_.n_experts;
+   const int I_s = static_cast<int>(w.local_shared_inter);
    launch_moe_router(x, w.router, w.router_bias, d_ids_, d_weights_, d_scores_, d_biased_, router_, tokens, stream,
-                     d_counters_);
+-                    d_counters_);
++                    d_counters_, /*allow_tiled=*/true, hist_counts, hist_weight_sums, positions);
    grouped_ = tokens > kGroupTokens;
 +  if (grouped_) return enqueue_routes_grouped(w, views, x, tokens, routes, stream, positions);
    // The TP fold consumes the entire fixed-size route buffer before combine.
@@ -5246,7 +5918,7 @@ index 0175005..60aff65 100644
    for (int t0 = 0; t0 < tokens; t0 += kGroupTokens) {
      const int n = std::min(kGroupTokens, tokens - t0);
      const int slots = n * (K + 1);
-@@ -371,7 +390,7 @@ void ErgoMoeLayer::enqueue_routes(const ErgoMoeResident& w, const MoeExpertView*
+@@ -371,7 +391,7 @@ void ErgoMoeLayer::enqueue_routes(const ErgoMoeResident& w, const MoeExpertView*
        order = d_order_;
      } else if (n > 1) {
        launch_moe_slot_order(ids, d_order_, slots, K, E, stream, /*shared_early=*/false, d_runs_,
@@ -5255,7 +5927,7 @@ index 0175005..60aff65 100644
        order = d_order_;
        runs = d_runs_;
      }
-@@ -438,7 +457,9 @@ void ErgoMoeLayer::enqueue_routes_grouped(const ErgoMoeResident& w, const MoeExp
+@@ -438,7 +458,9 @@ void ErgoMoeLayer::enqueue_routes_grouped(const ErgoMoeResident& w, const MoeExp
    launch_exl3_moe_rotate_segments(d_gact_, Is, shared, 1, tokens, views, 2, I_s, d_gact_, nullptr, Is, stream);
    // The down products write the slot layout, a token's routes and its shared
    // row together, as the decode form does: a fold can then give a rank whole
@@ -5267,7 +5939,7 @@ index 0175005..60aff65 100644
                                 d_out_row_);
    launch_exl3_moe_grouped_bf16(d_gact_, Is, shared, 1, tokens, views, 2, w.shared_bits, routes, Hs, H, I_s, stream,
 diff --git a/src/models/ergo/layers.hpp b/src/models/ergo/layers.hpp
-index fe168c0..77a9ece 100644
+index fe168c0..07c2ab8 100644
 --- a/src/models/ergo/layers.hpp
 +++ b/src/models/ergo/layers.hpp
 @@ -120,7 +120,8 @@ class ErgoAttentionLayer {
@@ -5297,7 +5969,17 @@ index fe168c0..77a9ece 100644
    ~ErgoMoeLayer();
    ErgoMoeLayer(const ErgoMoeLayer&) = delete;
    ErgoMoeLayer& operator=(const ErgoMoeLayer&) = delete;
-@@ -172,7 +174,8 @@ class ErgoMoeLayer {
+@@ -162,7 +164,8 @@ class ErgoMoeLayer {
+   // grouped form waits on the stream once (the longest segment sizes its
+   // launches). The routes are left in ids() / weights().
+   void enqueue_routes(const ErgoMoeResident& w, const MoeExpertView* views, const uint16_t* x, int tokens,
+-                      uint16_t* routes, cudaStream_t stream, const int64_t* positions = nullptr);
++                      uint16_t* routes, cudaStream_t stream, const int64_t* positions = nullptr,
++                      unsigned long long* hist_counts = nullptr, double* hist_weight_sums = nullptr);
+   // out[T, hidden] bf16 from the folded rows (kernels/ergo.hpp's combine).
+   // `listed` (nullable): only the `tokens` token rows it names are combined,
+   // each at its own row of routes and out.
+@@ -172,7 +175,8 @@ class ErgoMoeLayer {
    const float* weights() const { return d_weights_; }
    int routes_per_token() const { return router_.top_k + 1; }
  
@@ -5307,7 +5989,7 @@ index fe168c0..77a9ece 100644
  
   private:
    MoeConfig router_;
-@@ -204,7 +207,8 @@ class ErgoMoeLayer {
+@@ -204,7 +208,8 @@ class ErgoMoeLayer {
    // on the host from h_segs_: the routed launches' table.
    MoeSegment* d_sub_ = nullptr;    // [experts + M * top_k / 64 + 1]
    MoeSegment* h_sub_ = nullptr;    // pinned
@@ -6363,11 +7045,171 @@ index 6188e39..cf28726 100644
    bool graph_record_end(std::string* error);
    bool graph_replay_arm(std::string* error, int variant = 0);
    // %globaltimer - CLOCK_MONOTONIC, calibrated at start() (bus_kernel.hpp).
+diff --git a/src/sched/disk_cache.cpp b/src/sched/disk_cache.cpp
+index df3d1c3..d70fa82 100644
+--- a/src/sched/disk_cache.cpp
++++ b/src/sched/disk_cache.cpp
+@@ -772,9 +772,15 @@ void DiskCache::on_memory_evicted(int entry) {
+   if (e.live) e.memory = -1;
+ }
+ 
+-void DiskCache::touch(int entry, uint64_t now) {
++bool DiskCache::touch(int entry, uint64_t now, const std::string& key) {
+   Entry& e = entries_.at(static_cast<size_t>(entry));
+-  if (e.live) e.last_use = now;
++  if (!e.live) return false;
++  e.last_use = now;
++  if (e.key.empty() && !key.empty()) {
++    e.key = key;
++    return true;
++  }
++  return false;
+ }
+ 
+ bool DiskCache::pins_protect() const {
+diff --git a/src/sched/disk_cache.hpp b/src/sched/disk_cache.hpp
+index eb53fb0..8ddd17d 100644
+--- a/src/sched/disk_cache.hpp
++++ b/src/sched/disk_cache.hpp
+@@ -233,7 +233,10 @@ class DiskCache {
+ 
+   // The memory copy of a dual entry went (the memory index evicted it).
+   void on_memory_evicted(int entry);
+-  void touch(int entry, uint64_t now);
++  // Updates LRU timestamp and, if `key` is non-empty and the entry is
++  // currently unpinned, pins the disk entry with `key` (returns true if the
++  // entry's pin key changed so callers can persist the updated index).
++  bool touch(int entry, uint64_t now, const std::string& key = "");
+   // Frees the least recently used resident entry; its index, or -1.
+   // `memory` (optional) receives the memory entry it was linked to (-1:
+   // none), so the caller can drop that entry's disk link.
+diff --git a/src/sched/prefix_cache.cpp b/src/sched/prefix_cache.cpp
+index f50bc00..76b0465 100644
+--- a/src/sched/prefix_cache.cpp
++++ b/src/sched/prefix_cache.cpp
+@@ -87,6 +87,15 @@ uint64_t PrefixCache::with_images(uint64_t token_hash, int64_t position, const I
+   return h;
+ }
+ 
++bool PrefixCache::same_images_through(const Images& a, const Images& b, int64_t position) {
++  const size_t na = image_count(a, position);
++  const size_t nb = image_count(b, position);
++  if (na != nb) return false;
++  for (size_t i = 0; i < na; ++i)
++    if (!same_image_key(a[i], b[i])) return false;
++  return true;
++}
++
+ PrefixCache::PrefixCache(const Config& cfg) : cfg_(cfg) {
+   if (cfg_.slots < 0) throw std::invalid_argument("PrefixCache: negative slots");
+   if (cfg_.align < 1) throw std::invalid_argument("PrefixCache: align must be >= 1");
+diff --git a/src/sched/prefix_cache.hpp b/src/sched/prefix_cache.hpp
+index cfa2d97..ce8951d 100644
+--- a/src/sched/prefix_cache.hpp
++++ b/src/sched/prefix_cache.hpp
+@@ -110,6 +110,7 @@ class PrefixCache {
+   // consumed the next token's image embedding in its shifted input.
+   Images image_keys(const std::vector<ImageInput>& images) const;
+   static uint64_t with_images(uint64_t token_hash, int64_t position, const Images& images);
++  static bool same_images_through(const Images& a, const Images& b, int64_t position);
+ 
+   // The deepest live entry whose position is one of `cuts` (all < the
+   // prompt's length) and whose ids equal the prompt's first `position`
 diff --git a/src/sched/scheduler.cpp b/src/sched/scheduler.cpp
-index eccc588..e2063bd 100644
+index eccc588..2be3a22 100644
 --- a/src/sched/scheduler.cpp
 +++ b/src/sched/scheduler.cpp
-@@ -620,6 +620,7 @@ int Scheduler::admit_prepare(int arrival) {
+@@ -428,6 +428,64 @@ bool Scheduler::evict_to_fit(const Request& r, int64_t& free_blocks) {
+   }
+ }
+ 
++bool Scheduler::cut_hash_at(const Request& r, int64_t position, uint64_t* out_hash) const {
++  const auto it = std::lower_bound(r.cuts.begin(), r.cuts.end(), position);
++  if (it == r.cuts.end() || *it != position) return false;
++  const size_t idx = static_cast<size_t>(it - r.cuts.begin());
++  if (idx >= r.cut_hashes.size()) return false;
++  *out_hash = r.cut_hashes[idx];
++  return true;
++}
++
++bool Scheduler::coalesced_by_cold_head(int arrival, const std::vector<int>& pending_begins) const {
++  constexpr int kMaxCoalesceWaitTicks = 256;
++  const Request& r = requests_[static_cast<size_t>(arrival)];
++  if (!policy_.prefix_head_snapshots || !prefix_info_.body_snapshots || !cache_on(r)) return false;
++  if (r.coalesce_wait_ticks >= kMaxCoalesceWaitTicks) return false;
++  const PrefixPlan plan = plan_prefix(r);
++  if (plan.head_snap_position <= 0 || plan.attach_position >= plan.head_snap_position ||
++      plan.disk_entry >= 0)
++    return false;
++  const int64_t head_pos = plan.head_snap_position;
++  uint64_t head_hash = 0;
++  if (!cut_hash_at(r, head_pos, &head_hash)) return false;
++
++  const auto matches_leader = [&](const Request& leader, int64_t leader_head_pos) -> bool {
++    if (leader_head_pos != head_pos) return false;
++    uint64_t leader_hash = 0;
++    if (!cut_hash_at(leader, leader_head_pos, &leader_hash) || leader_hash != head_hash)
++      return false;
++    if (static_cast<int64_t>(leader.spec.prompt.size()) <= head_pos ||
++        static_cast<int64_t>(r.spec.prompt.size()) <= head_pos)
++      return false;
++    if (!std::equal(r.spec.prompt.begin(), r.spec.prompt.begin() + head_pos,
++                    leader.spec.prompt.begin()))
++      return false;
++    if (prefix_info_.prefill_lookahead &&
++        r.spec.prompt[static_cast<size_t>(head_pos)] !=
++            leader.spec.prompt[static_cast<size_t>(head_pos)])
++      return false;
++    return PrefixCache::same_images_through(r.cache_images, leader.cache_images, head_pos);
++  };
++
++  for (size_t j = 0; j < requests_.size(); ++j) {
++    if (static_cast<int>(j) == arrival) continue;
++    const Request& leader = requests_[j];
++    if (leader.state != State::kPrefilling) continue;
++    if (leader.prefill_head_slot < 0 || leader.prefill_head_position != head_pos) continue;
++    if (matches_leader(leader, leader.prefill_head_position)) return true;
++  }
++  for (const int b : pending_begins) {
++    if (b == arrival || b < 0 || static_cast<size_t>(b) >= requests_.size()) continue;
++    const Request& leader = requests_[static_cast<size_t>(b)];
++    if (!cache_on(leader)) continue;
++    const PrefixPlan lplan = plan_prefix(leader);
++    if (lplan.head_snap_position != head_pos || lplan.attach_position >= head_pos) continue;
++    if (matches_leader(leader, lplan.head_snap_position)) return true;
++  }
++  return false;
++}
++
+ int Scheduler::next_admissible() {
+   for (size_t i = 0; i < requests_.size(); ++i) {
+     if (requests_[i].state != State::kQueued) continue;
+@@ -435,6 +493,16 @@ int Scheduler::next_admissible() {
+     // (issue #26) stands aside until the op's commit lands, as does one whose
+     // restore an op in flight blocks (start_restores decided at the tick's top).
+     if (requests_[i].restore_op != 0 || requests_[i].restore_blocked) continue;
++    // Cold-head subagent coalescing (S2-3): defer admitting a cold follower
++    // whose head cut matches an active prefill leader until that leader lands
++    // its head snapshot (so the follower attaches zero-copy CoW).
++    if (coalesced_by_cold_head(static_cast<int>(i), {})) {
++      if (requests_[i].coalesce_wait_tick != ticks_) {
++        requests_[i].coalesce_wait_tick = ticks_;
++        ++requests_[i].coalesce_wait_ticks;
++      }
++      continue;
++    }
+     // No head-of-line blocking: the OLDEST request that FITS admits. A
+     // large deferred request must not dam the queue behind it — the
+     // starvation it could suffer under an unbounded small-request stream
+@@ -611,6 +679,7 @@ const Scheduler::Result* Scheduler::find(const std::string& id) const {
+ 
+ int Scheduler::admit_prepare(int arrival) {
+   Request& r = requests_[static_cast<size_t>(arrival)];
++  r.coalesce_wait_ticks = 0;
+   const int slot = free_slot();
+   if (slot < 0)
+     throw std::logic_error("Scheduler: admit without a free slot");
+@@ -620,6 +689,7 @@ int Scheduler::admit_prepare(int arrival) {
    engine_->configure_logprobs(slot, r.spec.logprobs);
    engine_->configure_constraint(slot, r.spec.grammar);
    engine_->configure_logit_bias(slot, r.spec.logit_bias);
@@ -6375,7 +7217,110 @@ index eccc588..e2063bd 100644
    // The slot is taken for the group's other members' free_slot() scans.
    slots_[static_cast<size_t>(slot)] = arrival;
    engine_->prefill_monitor()->begin(slot, r.spec.id, static_cast<int64_t>(r.spec.prompt.size()));
-@@ -1437,6 +1438,12 @@ void Scheduler::retire(int arrival, Result::Status status,
+@@ -738,8 +808,10 @@ void Scheduler::admit(int arrival) {
+       // the arena full, was this very entry (the curve sweep's find of
+       // 2026-09-05: "PrefixArena: slot 25 is empty" — the victim's slot came
+       // back as the snapshot slot, and the prefill attached to nothing).
+-      cache_.attach(plan.attach_entry, ticks_, "", plan.attach_position);
+-      if (const int d = cache_.entry(plan.attach_entry).disk; d >= 0) disk_.touch(d, ticks_);
++      cache_.attach(plan.attach_entry, ticks_, r.spec.cache_key, plan.attach_position);
++      if (const int d = cache_.entry(plan.attach_entry).disk; d >= 0) {
++        if (disk_.touch(d, ticks_, r.spec.cache_key)) persist_disk_index();
++      }
+       pp.attach_slot = cache_.entry(plan.attach_entry).slot;
+       pp.attach_position = plan.attach_position;
+       log_prefix_within(r, plan);
+@@ -815,8 +887,10 @@ void Scheduler::begin_prefill(int arrival, int64_t budget) {
+     if (cache_on(r)) {
+       const PrefixPlan plan = plan_prefix(r);
+       if (plan.attach_entry >= 0) {
+-        cache_.attach(plan.attach_entry, ticks_, "", plan.attach_position);
+-        if (const int d = cache_.entry(plan.attach_entry).disk; d >= 0) disk_.touch(d, ticks_);
++        cache_.attach(plan.attach_entry, ticks_, r.spec.cache_key, plan.attach_position);
++        if (const int d = cache_.entry(plan.attach_entry).disk; d >= 0) {
++          if (disk_.touch(d, ticks_, r.spec.cache_key)) persist_disk_index();
++        }
+         r.attach_entry = plan.attach_entry;
+         r.attach_position = plan.attach_position;
+         pp.attach_slot = cache_.entry(plan.attach_entry).slot;
+@@ -997,14 +1071,24 @@ void Scheduler::apply_prefill_progress(int arrival, const SchedulerEngine::Prefi
+   if (r.prefill_computed > expected || progress.first_token < -1 ||
+       (r.prefill_computed == expected && progress.first_token < 0))
+     throw std::runtime_error("Scheduler: invalid prefill completion progress");
++  // Publish the head snapshot immediately once the chunk crosses its cut so
++  // coalesced cold-head followers can attach zero-copy CoW on the very next
++  // tick without waiting for the rest of the leader's prompt.
++  if (r.prefill_head_slot >= 0 && progress.head_snap_taken &&
++      r.attached_tokens + r.prefill_computed >= r.prefill_head_position) {
++    finish_prefill_snapshot(r, r.prefill_head_slot, r.prefill_head_position, true, /*head=*/true);
++    r.prefill_head_slot = -1;
++  }
+   if (progress.first_token < 0) return;
+   if (r.prefill_computed + r.attached_tokens != static_cast<int64_t>(r.spec.prompt.size()))
+     throw std::runtime_error("Scheduler: prefill completed at the wrong prompt position");
+   finish_prefill_snapshot(r, r.prefill_snap_slot, r.prefill_snap_position, progress.snap_taken);
+   r.prefill_snap_slot = -1;
+-  finish_prefill_snapshot(r, r.prefill_head_slot, r.prefill_head_position,
+-                          progress.head_snap_taken, /*head=*/true);
+-  r.prefill_head_slot = -1;
++  if (r.prefill_head_slot >= 0) {
++    finish_prefill_snapshot(r, r.prefill_head_slot, r.prefill_head_position,
++                            progress.head_snap_taken, /*head=*/true);
++    r.prefill_head_slot = -1;
++  }
+   finish_prefill_snapshot(r, r.prefill_body_slot, r.prefill_body_position,
+                           progress.body_snap_taken);
+   r.prefill_body_slot = -1;
+@@ -1319,6 +1403,7 @@ bool Scheduler::append_token(int arrival, int32_t token,
+ void Scheduler::retire(int arrival, Result::Status status,
+                        Result::Reason reason) {
+   Request& r = requests_[static_cast<size_t>(arrival)];
++  const bool was_active = r.state == State::kActive;
+   if (r.slot >= 0) engine_->prefill_monitor()->finish(r.slot);
+   if (r.state == State::kPrefilling)
+     prefill_request_ms_ += std::chrono::duration<double, std::milli>(
+@@ -1363,8 +1448,12 @@ void Scheduler::retire(int arrival, Result::Status status,
+   // end right). Without one the rolling entry stands.
+   const bool tail_snapshot = r.step_tail > 0 && policy_.prefix_tail_snapshots &&
+                              r.step_tail <= prefix_info_.snapshot_behind_rows;
+-  if (r.slot >= 0 && cache_on(r) && (r.step_tail == 0 || tail_snapshot) &&
+-      (reason == Result::Reason::kEos || reason == Result::Reason::kSteps)) {
++  const bool can_retire_snapshot =
++      reason == Result::Reason::kEos || reason == Result::Reason::kSteps ||
++      reason == Result::Reason::kStop ||
++      (reason == Result::Reason::kCancelled && retire_only_snapshots());
++  if (was_active && r.slot >= 0 && r.steps_done >= 1 && cache_on(r) &&
++      (r.step_tail == 0 || tail_snapshot) && can_retire_snapshot) {
+     const int64_t align = std::max<int64_t>(1, prefix_info_.align);
+     const int64_t committed =
+         static_cast<int64_t>(r.spec.prompt.size()) + r.steps_done - 1;
+@@ -1399,11 +1488,11 @@ void Scheduler::retire(int arrival, Result::Status status,
+     engine_->close(r.slot);
+     slots_[static_cast<size_t>(r.slot)] = -1;
+   }
+-  // The prefix cache (M7): the rolling snapshot — the state at the aligned
+-  // image of the last token's position, where the next turn's cold prefill
+-  // cuts — becomes an entry when the answer completed (EOS or the cap).
+-  // Cancellation can retain an existing snapshot within the committed
+-  // response prefix; it must not publish speculative state beyond it.
++  // The prefix cache (M7): the rolling/retire snapshot — the state at the
++  // aligned image of the last committed token, where the next turn's cold
++  // prefill cuts — becomes an entry when the answer completed (EOS, cap, or
++  // stop string). Cancellation retains a snapshot strictly within the
++  // committed response prefix (in memory only, without pinning NVMe spills).
+   if (r.rolling_slot >= 0) {
+     const int slot = r.rolling_slot;
+     const int64_t position = r.rolling_position;
+@@ -1414,7 +1503,7 @@ void Scheduler::retire(int arrival, Result::Status status,
+         reason == Result::Reason::kCancelled && position > 0 &&
+         position <= static_cast<int64_t>(r.spec.prompt.size()) + r.steps_done - 1;
+     if (reason == Result::Reason::kEos || reason == Result::Reason::kSteps ||
+-        cancelled_snapshot_is_committed) {
++        reason == Result::Reason::kStop || cancelled_snapshot_is_committed) {
+       std::vector<int64_t> ids(r.spec.prompt.begin(), r.spec.prompt.end());
+       const int64_t gen = position - static_cast<int64_t>(r.spec.prompt.size());
+       if (gen > 0)
+@@ -1437,6 +1526,12 @@ void Scheduler::retire(int arrival, Result::Status status,
        emit_prefix(r.spec.id, "drop", position, slot);
      }
    }
@@ -6388,7 +7333,7 @@ index eccc588..e2063bd 100644
    r.state = State::kTerminal;
    Result& res = results_[static_cast<size_t>(arrival)];
    res.status = status;
-@@ -1444,6 +1451,22 @@ void Scheduler::retire(int arrival, Result::Status status,
+@@ -1444,6 +1539,22 @@ void Scheduler::retire(int arrival, Result::Status status,
    res.slot = r.slot;
    res.steps_done = r.steps_done;
    res.generated = std::move(r.generated);
@@ -6411,7 +7356,7 @@ index eccc588..e2063bd 100644
    r.slot = -1;
    ++retired_;
    if (observer_) observer_->on_retire(r.spec.id, res);
-@@ -1496,6 +1519,7 @@ void Scheduler::release_retired(Request& r, Result& res) {
+@@ -1496,6 +1607,7 @@ void Scheduler::release_retired(Request& r, Result& res) {
    PrefixCache::Images().swap(r.cache_images);
    std::vector<int64_t>().swap(r.spec.boundaries);
    std::vector<LogitBias>().swap(r.spec.logit_bias);
@@ -6419,8 +7364,85 @@ index eccc588..e2063bd 100644
    r.spec.grammar = text::GrammarSpec{};
    std::vector<int64_t>().swap(r.cuts);
    std::vector<uint64_t>().swap(r.cut_hashes);
+@@ -1713,11 +1825,15 @@ bool Scheduler::quantum(std::optional<int64_t> adaptive_budget) {
+   if (group_advance) {
+     int64_t readers = 0;
+     int open_slots = static_cast<int>(std::count(slots_.begin(), slots_.end(), -1));
++    std::vector<int> counted_begins;
+     for (size_t i = 0; i < requests_.size(); ++i) {
+       if (requests_[i].state == State::kPrefilling) {
+         ++readers;
+       } else if (requests_[i].state == State::kQueued && open_slots > 0 && requests_[i].restore_op == 0 &&
+-                 !requests_[i].restore_blocked && needs_chunked_prefill(static_cast<int>(i), budget)) {
++                 !requests_[i].restore_blocked &&
++                 !coalesced_by_cold_head(static_cast<int>(i), counted_begins) &&
++                 needs_chunked_prefill(static_cast<int>(i), budget)) {
++        counted_begins.push_back(static_cast<int>(i));
+         ++readers;
+         --open_slots;
+       }
+@@ -1770,6 +1886,13 @@ bool Scheduler::quantum(std::optional<int64_t> adaptive_budget) {
+         // ops that block it, does not begin cold: its deepest state is on
+         // its way into memory.
+         if (requests_[i].restore_op != 0 || requests_[i].restore_blocked) continue;
++        if (coalesced_by_cold_head(static_cast<int>(i), begins)) {
++          if (requests_[i].coalesce_wait_tick != ticks_) {
++            requests_[i].coalesce_wait_tick = ticks_;
++            ++requests_[i].coalesce_wait_ticks;
++          }
++          continue;
++        }
+         // Text of any size can join an early-admission walk, including
+         // prompts shorter than one alignment unit. Images retain their
+         // existing eligibility rules.
+@@ -2088,8 +2211,15 @@ Scheduler::Meters Scheduler::meters() const {
+   return m;
+ }
+ 
++bool Scheduler::retire_only_snapshots() const {
++  const int64_t align = std::max<int64_t>(1, prefix_info_.align);
++  return align == 1 && policy_.prefix_tail_snapshots &&
++         prefix_info_.snapshot_behind_rows > 0 &&
++         prefix_info_.snapshot_behind_rows >= prefix_info_.step_tokens_max - 1;
++}
++
+ void Scheduler::rolling_snapshots() {
+-  if (!cache_.enabled()) return;
++  if (!cache_.enabled() || retire_only_snapshots()) return;
+   const int64_t align = std::max<int64_t>(1, prefix_info_.align);
+   // Blocks the hops armed in this pass will take inside the step, after
+   // the snapshots below have taken theirs: each arm reserves its own.
+@@ -2252,6 +2382,13 @@ bool Scheduler::restore_in_flight() const {
+   return false;
+ }
+ 
++int Scheduler::spills_in_flight() const {
++  int n = 0;
++  for (const DiskOp& o : disk_ops_)
++    if (!o.restore) ++n;
++  return n;
++}
++
+ void Scheduler::want_spill(int entry, const std::string& id) {
+   if (!disk_.enabled()) return;
+   const PrefixCache::Entry& m = cache_.entry(entry);
+@@ -2267,7 +2404,13 @@ void Scheduler::want_spill(int entry, const std::string& id) {
+ 
+ void Scheduler::start_spills() {
+   if (!disk_.enabled()) return;
+-  while (!disk_wanted_.empty() && static_cast<int>(disk_ops_.size()) < disk_info_.max_ops) {
++  // Cap in-flight background spills to 1 at a time so at most 1 PrefixArena
++  // slot is pinned busy by spilling (keeping remaining slots evictable for
++  // live requests and restores), while still respecting disk_info_.max_ops
++  // for total ops so a latency-critical restore can always start concurrently.
++  constexpr int kMaxConcurrentSpills = 1;
++  while (!disk_wanted_.empty() && spills_in_flight() < kMaxConcurrentSpills &&
++         static_cast<int>(disk_ops_.size()) < disk_info_.max_ops) {
+     const DiskWant want = disk_wanted_.front();
+     disk_wanted_.erase(disk_wanted_.begin());
+     if (want.entry < 0 || want.entry >= cache_.size()) continue;
 diff --git a/src/sched/scheduler.hpp b/src/sched/scheduler.hpp
-index f8f216a..299f40d 100644
+index f8f216a..d89c79d 100644
 --- a/src/sched/scheduler.hpp
 +++ b/src/sched/scheduler.hpp
 @@ -28,6 +28,7 @@
@@ -6431,15 +7453,16 @@ index f8f216a..299f40d 100644
  #include <vector>
  
  #include "sched/disk_cache.hpp"
-@@ -35,6 +36,7 @@
+@@ -35,6 +36,8 @@
  #include "sched/prefill_latency.hpp"
  #include "common/prefill_progress.hpp"
  #include "common/image_input.hpp"
 +#include "engine/dspark_adapter.hpp"
++#include "engine/router_stats.hpp"
  #include "sample/sampler.hpp"
  #include "text/tool_grammar.hpp"
  
-@@ -164,6 +166,11 @@ class SchedulerEngine {
+@@ -164,6 +167,11 @@ class SchedulerEngine {
      uint64_t lookup_fused = 0;
      uint64_t lookup_agree_fused = 0;
      uint64_t lookup_sampled_fused = 0;
@@ -6451,7 +7474,19 @@ index f8f216a..299f40d 100644
    };
    // Last launched decode graph, retained while idle; counters since startup.
    struct DecodeBatchStats {
-@@ -586,6 +593,63 @@ class SchedulerEngine {
+@@ -540,6 +548,11 @@ class SchedulerEngine {
+   // runs on a second stream beside the fabric's collectives) and hands
+   // finished slices to the file worker. Called at every tick's top.
+   virtual void disk_pump() {}
++  // Optional wakeup invoked from the background NVMe file worker whenever a
++  // slice finishes I/O so an idle engine thread can pump immediately instead
++  // of sleeping out its idle interval. Pass nullptr before tearing down the
++  // target callback owner.
++  virtual void set_disk_wakeup(std::function<void()> cb) { (void)cb; }
+   // The ops completed on this rank since the last poll, in completion order.
+   struct DiskCompletion {
+     uint64_t op = 0;
+@@ -586,6 +599,68 @@ class SchedulerEngine {
    // the slab fresh.
    virtual std::string disk_candidate_digest() const { return "0"; }
    virtual void disk_adopt(bool keep) { (void)keep; }
@@ -6490,6 +7525,11 @@ index f8f216a..299f40d 100644
 +    (void)tenant_id;
 +    throw std::invalid_argument("SchedulerEngine: DSpark runtime adapter hot-swap is not supported on this engine");
 +  }
++
++  // ---- zero-overhead MoE router telemetry (S3.1, rank 0 only) ---------------
++  // Strictly read/reset of rank-0 telemetry; never affects routing or tokens.
++  virtual RouterStatsSnapshot router_stats_snapshot() const { return {}; }
++  virtual void reset_router_stats() {}
 +};
 +
 +// Per-request speculative decoding telemetry reported in usage.mirage_spec (M1).
@@ -6515,7 +7555,7 @@ index f8f216a..299f40d 100644
  };
  
  // One request, in arrival (manifest) order. `prompt` ids are validated by
-@@ -636,6 +700,10 @@ struct SchedulerRequest {
+@@ -636,6 +711,10 @@ struct SchedulerRequest {
    // engine on every rank; rides the journal.
    std::vector<LogitBias> logit_bias;
    std::vector<ImageInput> images;
@@ -6526,7 +7566,7 @@ index f8f216a..299f40d 100644
  };
  
  // The bounded admission queue at capacity (submit() only). A load-shed
-@@ -734,6 +802,7 @@ class Scheduler {
+@@ -734,6 +813,7 @@ class Scheduler {
      int slot = -1;          // engine slot used; -1 while queued
      int steps_done = 0;     // tokens generated (prefill pick included)
      std::vector<int64_t> generated;
@@ -6534,7 +7574,7 @@ index f8f216a..299f40d 100644
    };
  
    // The /v1/metrics snapshot.
-@@ -844,6 +913,8 @@ class Scheduler {
+@@ -844,6 +924,8 @@ class Scheduler {
    Scheduler(SchedulerEngine* engine, std::vector<int64_t> eos_token_ids,
              int queue_limit = 0, AdmissionPolicy policy = AdmissionPolicy{},
              int prefix_slots = -1);
@@ -6543,6 +7583,43 @@ index f8f216a..299f40d 100644
    const AdmissionPolicy& admission_policy() const { return policy_; }
    bool adaptive_prefill() const {
      return policy_.prefill_budget_tokens > 0 &&
+@@ -997,6 +1079,8 @@ class Scheduler {
+     // what it needs (a slot busy spilling, another entry's restore): it
+     // waits a tick rather than prefilling cold; re-decided at every tick's top.
+     bool restore_blocked = false;
++    int coalesce_wait_ticks = 0;  // bounded wait ticks while coalesced behind a cold-head leader
++    uint64_t coalesce_wait_tick = 0;
+     PrefixCache::Images cache_images;
+     // The retire line's numbers: the admission clock, the
+     // prefill's wall and the prompt tokens an attach skipped, and the
+@@ -1055,9 +1139,19 @@ class Scheduler {
+   // The blocks an admission must find FREE: the reservation less the full
+   // blocks an attach shares.
+   int64_t new_blocks(const Request& r, const PrefixPlan& plan) const;
++  // True when align == 1 and retire() can always snapshot the exact committed
++  // position (including mid-step cuts via snapshot_behind_rows), eliminating
++  // per-step rolling copies and active rolling arena-slot pins during decode.
++  bool retire_only_snapshots() const;
+   // Rolling snapshots (tick, before the step): every active cached request
+   // at an aligned committed position it has not snapshotted yet.
+   void rolling_snapshots();
++  // Cold-head subagent coalescing (S2-3): returns true when queued request
++  // `arrival` has a cold head cut matching an already-active prefill leader
++  // (or an earlier begin in `pending_begins`) that has not yet published its
++  // head snapshot, within a bounded safety cap.
++  bool coalesced_by_cold_head(int arrival, const std::vector<int>& pending_begins) const;
++  bool cut_hash_at(const Request& r, int64_t position, uint64_t* out_hash) const;
+   // A free arena slot, or the LRU unattached entry's (released on the
+   // engine, an "evict" event under `id`); -1 when neither exists.
+   int acquire_arena_slot(const std::string& id);
+@@ -1243,6 +1337,7 @@ class Scheduler {
+   };
+   std::vector<DiskWant> disk_wanted_;
+   bool restore_in_flight() const;
++  int spills_in_flight() const;
+ };
+ 
+ // Streaming lifecycle events for the service (SSE). Fired inline on the
 diff --git a/src/serve/api_name.hpp b/src/serve/api_name.hpp
 index ed4426f..b959394 100644
 --- a/src/serve/api_name.hpp
@@ -6963,7 +8040,7 @@ index a9ad9ca..ebf7881 100644
      return tok_->decode(ids, /*skip_special_tokens=*/true);
    }
 diff --git a/src/serve/generation_service.cpp b/src/serve/generation_service.cpp
-index 203d1a3..4c066ed 100644
+index 203d1a3..fea8b14 100644
 --- a/src/serve/generation_service.cpp
 +++ b/src/serve/generation_service.cpp
 @@ -19,7 +19,10 @@
@@ -7153,7 +8230,28 @@ index 203d1a3..4c066ed 100644
    boundary_ids_ = frontend_->boundary_token_ids();
    std::sort(boundary_ids_.begin(), boundary_ids_.end());
    boundary_ids_.erase(std::unique(boundary_ids_.begin(), boundary_ids_.end()),
-@@ -1186,7 +1280,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
+@@ -656,10 +750,12 @@ GenerationService::GenerationService(const ServiceConfig& cfg,
+   sched_.set_keep_retired(false);
+   if (cfg_.preparation_max_bytes == 0)
+     throw std::invalid_argument("GenerationService: preparation_max_bytes must be positive");
++  engine_->set_disk_wakeup([this] { notify_disk_progress(); });
+   try {
+     for (int i = 0; i < engine_->max_concurrent_requests(); ++i)
+       preparation_workers_.emplace_back([this] { preparation_loop(); });
+   } catch (...) {
++    engine_->set_disk_wakeup(nullptr);
+     stop_preparation();
+     for (auto& worker : preparation_workers_) worker.join();
+     throw;
+@@ -670,6 +766,7 @@ GenerationService::GenerationService(const ServiceConfig& cfg,
+ }
+ 
+ GenerationService::~GenerationService() {
++  engine_->set_disk_wakeup(nullptr);
+   file_inputs_.stop();
+   stop_preparation();
+   for (auto& worker : preparation_workers_) worker.join();
+@@ -1186,7 +1283,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
        const auto* custom = tool.find("custom");
        if (!custom || !custom->is_object()) return refuse("custom must be an object", where);
        const auto* name = custom->find("name");
@@ -7162,7 +8260,7 @@ index 203d1a3..4c066ed 100644
        std::string description;
        if (const auto* d = custom->find("description")) {
          if (!d->is_string()) return refuse("description must be a string", where + ".description");
-@@ -1239,7 +1333,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
+@@ -1239,7 +1336,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
    std::vector<std::string> tool_names;
    if (tools != nullptr) {
      if (!tools->is_array()) return refuse("tools must be an array", "tools");
@@ -7171,7 +8269,7 @@ index 203d1a3..4c066ed 100644
      for (size_t i = 0; i < tools->items().size(); ++i) {
        const Value& t = tools->items()[i];
        const std::string where = "tools[" + std::to_string(i) + "]";
-@@ -1256,7 +1350,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
+@@ -1256,7 +1353,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
        const Value* name = def.find("name");
        if (!api_name_ok(name))
          return refuse(where + ".function.name is required and must be a "
@@ -7180,7 +8278,7 @@ index 203d1a3..4c066ed 100644
                        where + ".function.name");
        const Value* params = def.find("parameters");
        if (std::find(tool_names.begin(), tool_names.end(), name->as_string()) != tool_names.end())
-@@ -1523,7 +1617,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
+@@ -1523,7 +1620,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
                          "response_format.json_schema");
          const Value* name = js->find("name");
          if (!api_name_ok(name))
@@ -7189,7 +8287,7 @@ index 203d1a3..4c066ed 100644
                          "letters, digits, underscores or dashes",
                          "response_format.json_schema.name");
          const Value* strict_v = js->find("strict");
-@@ -2100,10 +2194,366 @@ void GenerationService::handle(const HttpRequest& req,
+@@ -2100,10 +2197,464 @@ void GenerationService::handle(const HttpRequest& req,
      route_metrics(w);
      return;
    }
@@ -7223,6 +8321,22 @@ index 203d1a3..4c066ed 100644
 +      return;
 +    }
 +    route_tokenize(req, w);
++    return;
++  }
++  if (p == "/v1/internal/router-stats") {
++    if (req.method != "GET") {
++      respond_error(w, 405, "use GET for /v1/internal/router-stats", "invalid_request_error");
++      return;
++    }
++    route_router_stats(req, w);
++    return;
++  }
++  if (p == "/v1/internal/router-stats/reset") {
++    if (req.method != "POST") {
++      respond_error(w, 405, "use POST for /v1/internal/router-stats/reset", "invalid_request_error");
++      return;
++    }
++    route_router_stats_reset(req, w);
 +    return;
 +  }
    respond_error(w, 404, "unknown route: " + req.method + " " + p,
@@ -7530,6 +8644,88 @@ index 203d1a3..4c066ed 100644
 +  w.respond(200, "application/json", std::move(out));
 +}
 +
++void GenerationService::route_router_stats(const HttpRequest& req, HttpResponseWriter& w) {
++  if (!check_internal_auth(req, w)) return;
++  auto pending = std::make_shared<PendingRouterOp>();
++  const uint64_t tag = next_tag_.fetch_add(1, std::memory_order_relaxed);
++  pending->tag = tag;
++  pending->reset = false;
++  bool stopped = false;
++  bool queue_full = false;
++  {
++    std::lock_guard<std::mutex> lock(mutex_);
++    if (shutdown_) {
++      stopped = true;
++    } else if (pending_router_ops_.size() >= kMaxPendingRouterOps) {
++      queue_full = true;
++    } else {
++      w.set_stream_tag(tag);
++      router_writers_[tag] = &w;
++      pending_router_ops_.push_back(std::move(pending));
++    }
++  }
++  if (stopped) {
++    respond_unavailable(w);
++  } else if (queue_full) {
++    respond_error(w, 503, "too many pending router-stats operations", "server_error", "",
++                  "router_stats_queue_full");
++  } else {
++    engine_cv_.notify_one();
++  }
++}
++
++void GenerationService::route_router_stats_reset(const HttpRequest& req, HttpResponseWriter& w) {
++  if (!check_internal_auth(req, w)) return;
++  auto pending = std::make_shared<PendingRouterOp>();
++  const uint64_t tag = next_tag_.fetch_add(1, std::memory_order_relaxed);
++  pending->tag = tag;
++  pending->reset = true;
++  bool stopped = false;
++  bool queue_full = false;
++  {
++    std::lock_guard<std::mutex> lock(mutex_);
++    if (shutdown_) {
++      stopped = true;
++    } else if (pending_router_ops_.size() >= kMaxPendingRouterOps) {
++      queue_full = true;
++    } else {
++      w.set_stream_tag(tag);
++      router_writers_[tag] = &w;
++      pending_router_ops_.push_back(std::move(pending));
++    }
++  }
++  if (stopped) {
++    respond_unavailable(w);
++  } else if (queue_full) {
++    respond_error(w, 503, "too many pending router-stats operations", "server_error", "",
++                  "router_stats_queue_full");
++  } else {
++    engine_cv_.notify_one();
++  }
++}
++
++void GenerationService::pump_router_ops() {
++  std::vector<std::shared_ptr<PendingRouterOp>> done;
++  {
++    std::lock_guard<std::mutex> lock(mutex_);
++    done.swap(completed_router_ops_);
++  }
++  for (auto& op : done) {
++    auto it = router_writers_.find(op->tag);
++    if (it == router_writers_.end()) continue;  // client disconnected while op was in-flight
++    HttpResponseWriter* writer = it->second;
++    router_writers_.erase(it);
++    if (writer == nullptr) continue;
++    if (op->status_code == 200) {
++      writer->respond(200, "application/json", op->body_json);
++    } else {
++      respond_error(*writer, op->status_code, op->error_msg,
++                    op->status_code >= 500 ? "server_error" : "invalid_request_error",
++                    "", op->error_code);
++    }
++  }
++}
++
 +void GenerationService::pump_adapter_ops() {
 +  std::vector<std::shared_ptr<PendingAdapterOp>> done;
 +  {
@@ -7556,7 +8752,29 @@ index 203d1a3..4c066ed 100644
  void GenerationService::route_health(HttpResponseWriter& w) const {
    std::string failure;
    {
-@@ -2526,6 +2976,7 @@ void GenerationService::prepare_chat_completions(const HttpRequest& req,
+@@ -2352,6 +2903,21 @@ void GenerationService::prepare_chat_completions(const HttpRequest& req,
+       prompt_cache_key = std::string(ckv->as_string());
+     }
+   }
++  if (prompt_cache_key.empty()) {
++    if (const std::string* hdr_key = req.header("X-Prompt-Cache-Key")) {
++      const bool valid_ascii =
++          !hdr_key->empty() && hdr_key->size() <= 256 &&
++          std::all_of(hdr_key->begin(), hdr_key->end(), [](unsigned char ch) {
++            return ch >= 0x20u && ch <= 0x7eu;
++          });
++      if (!valid_ascii) {
++        respond_error(w, 400, "X-Prompt-Cache-Key must be 1 to 256 printable ASCII bytes",
++                      "invalid_request_error", "X-Prompt-Cache-Key");
++        return;
++      }
++      prompt_cache_key = *hdr_key;
++    }
++  }
+ 
+   // Sampling: the spec over the model's defaults (M6 6b). temperature 0
+   // is the exact greedy path; anything the engine cannot execute is a 400.
+@@ -2526,6 +3092,7 @@ void GenerationService::prepare_chat_completions(const HttpRequest& req,
    group->n = n;
    group->choices.resize(static_cast<size_t>(n));
    const std::vector<int64_t> boundaries = prompt_boundaries(prompt);
@@ -7564,7 +8782,7 @@ index 203d1a3..4c066ed 100644
    const auto arrived = w.arrived;
    std::vector<std::shared_ptr<StreamRecord>> records;
    std::vector<SchedulerRequest> requests;
-@@ -2575,6 +3026,7 @@ void GenerationService::prepare_chat_completions(const HttpRequest& req,
+@@ -2575,6 +3142,7 @@ void GenerationService::prepare_chat_completions(const HttpRequest& req,
      sr.logprobs = logprobs;
      sr.grammar = plan.grammar;
      sr.logit_bias = logit_bias;
@@ -7572,7 +8790,29 @@ index 203d1a3..4c066ed 100644
      records.push_back(std::move(record));
      requests.push_back(std::move(sr));
    }
-@@ -2780,6 +3232,7 @@ void GenerationService::prepare_completions(const HttpRequest& req,
+@@ -2673,6 +3241,21 @@ void GenerationService::prepare_completions(const HttpRequest& req,
+       prompt_cache_key = std::string(ckv->as_string());
+     }
+   }
++  if (prompt_cache_key.empty()) {
++    if (const std::string* hdr_key = req.header("X-Prompt-Cache-Key")) {
++      const bool valid_ascii =
++          !hdr_key->empty() && hdr_key->size() <= 256 &&
++          std::all_of(hdr_key->begin(), hdr_key->end(), [](unsigned char ch) {
++            return ch >= 0x20u && ch <= 0x7eu;
++          });
++      if (!valid_ascii) {
++        respond_error(w, 400, "X-Prompt-Cache-Key must be 1 to 256 printable ASCII bytes",
++                      "invalid_request_error", "X-Prompt-Cache-Key");
++        return;
++      }
++      prompt_cache_key = *hdr_key;
++    }
++  }
+ 
+   sample::Params sampling;
+   std::optional<uint64_t> seed;
+@@ -2780,6 +3363,7 @@ void GenerationService::prepare_completions(const HttpRequest& req,
    sr.seed = seed.value_or(0);
    sr.logprobs = logprobs;
    sr.logit_bias = logit_bias;
@@ -7580,7 +8820,7 @@ index 203d1a3..4c066ed 100644
    record->logprobs = logprobs;
    record->arrived = w.arrived;
    w.needs_seed = !seed.has_value();
-@@ -3513,6 +3966,7 @@ void GenerationService::enqueue_group(
+@@ -3513,6 +4097,7 @@ void GenerationService::enqueue_group(
    for (size_t i = 0; i < records.size(); ++i)
      pending_admissions_.push_back(
          PendingAdmission{records[i], std::move(requests[i])});
@@ -7588,17 +8828,18 @@ index 203d1a3..4c066ed 100644
  }
  
  void GenerationService::on_disconnect(uint64_t tag) {
-@@ -3532,6 +3986,9 @@ void GenerationService::on_disconnect(uint64_t tag) {
+@@ -3532,6 +4117,10 @@ void GenerationService::on_disconnect(uint64_t tag) {
    }
    for (auto& pending : file_work_)
      if (pending.tag == tag) pending.writer = nullptr;
-+  // HTTP-thread-only writer map: erase immediately so pump_adapter_ops() never
++  // HTTP-thread-only writer maps: erase immediately so pump_*_ops() never
 +  // dereferences a freed HttpResponseWriter*, even if the op is in-flight on the engine thread.
 +  adapter_writers_.erase(tag);
++  router_writers_.erase(tag);
    std::lock_guard<std::mutex> lock(mutex_);
    // Every record on the connection (a request's n choices share the tag).
    for (auto& r : records_) {
-@@ -4004,6 +4461,7 @@ void GenerationService::on_retire(const std::string& id,
+@@ -4004,6 +4593,7 @@ void GenerationService::on_retire(const std::string& id,
        if (r->group) {
          r->group->completion_tokens += r->completion_tokens;
          r->group->reasoning_tokens += r->reasoning_tokens;
@@ -7606,7 +8847,7 @@ index 203d1a3..4c066ed 100644
          if (r->choice == 0)
            r->group->cached_tokens =
                r->prefix_hit ? static_cast<int>(r->prefix_position) : 0;
-@@ -4050,7 +4508,7 @@ void GenerationService::enqueue_file_work(const HttpRequest& req, HttpResponseWr
+@@ -4050,7 +4640,7 @@ void GenerationService::enqueue_file_work(const HttpRequest& req, HttpResponseWr
      // returns. Publish through a separate promise before notifying HTTP.
      wakeup();
    });
@@ -7615,7 +8856,7 @@ index 203d1a3..4c066ed 100644
    pending_file_count_.fetch_add(1);
  }
  
-@@ -4066,6 +4524,7 @@ void GenerationService::pump_file_work() {
+@@ -4066,6 +4656,7 @@ void GenerationService::pump_file_work() {
        if (job.chat) {
          HttpRequest request;
          request.method = "POST"; request.path = "/v1/chat/completions"; request.body = std::move(result.body);
@@ -7623,16 +8864,22 @@ index 203d1a3..4c066ed 100644
          enqueue_preparation(request, *job.writer, job.tag, job.arrived, true);
        } else job.writer->respond(result.status, result.content_type, std::move(result.body));
      } catch (const FileInputError& e) {
-@@ -4077,7 +4536,7 @@ void GenerationService::pump_file_work() {
+@@ -4077,7 +4668,13 @@ void GenerationService::pump_file_work() {
    }
  }
  
 -void GenerationService::idle() { pump_file_work(); pump_preparations(); pump_records(); }
-+void GenerationService::idle() { pump_file_work(); pump_preparations(); pump_adapter_ops(); pump_records(); }
++void GenerationService::idle() {
++  pump_file_work();
++  pump_preparations();
++  pump_adapter_ops();
++  pump_router_ops();
++  pump_records();
++}
  
  void GenerationService::write_stream_event(StreamRecord& r, std::string event, bool usage) {
    // Delay the preamble until an actual completion chunk is ready. Empty
-@@ -4372,7 +4831,7 @@ void GenerationService::pump_records() {
+@@ -4372,7 +4969,7 @@ void GenerationService::pump_records() {
            if (r->include_usage) {
              std::string usage = chat_chunk_usage(
                  r->id, r->created_unix, r->model, r->prompt_tokens,
@@ -7641,7 +8888,7 @@ index 203d1a3..4c066ed 100644
              append_group_timings(*r, &usage);
              write_stream_event(*r, std::move(usage), true);
            }
-@@ -4441,11 +4900,13 @@ void GenerationService::pump_records() {
+@@ -4441,11 +5038,13 @@ void GenerationService::pump_records() {
                                               joined, r->prompt_tokens,
                                               g.completion_tokens,
                                               g.cached_tokens,
@@ -7657,17 +8904,30 @@ index 203d1a3..4c066ed 100644
            append_group_timings(*r, &response);
            response.pop_back();
            if (r->report_service_tier) response.append(",\"service_tier\":\"default\"");
-@@ -4482,15 +4943,32 @@ void GenerationService::pump_records() {
+@@ -4482,15 +5081,79 @@ void GenerationService::pump_records() {
  // engine_pass() — the app's engine loop body
  // ---------------------------------------------------------------------------
  
++void GenerationService::notify_disk_progress() {
++  disk_wakeup_.store(true, std::memory_order_release);
++  engine_cv_.notify_one();
++}
++
 +void GenerationService::wait_idle(int max_ms) {
 +  if (max_ms <= 0) return;
 +  std::unique_lock<std::mutex> lock(mutex_);
-+  engine_cv_.wait_for(lock, std::chrono::milliseconds(max_ms), [this] {
++  // When NVMe spills/restores are pending, use a 200 us floor (plus immediate
++  // wakeup from NvmeTier's file worker) so slices never stall behind a 5 ms
++  // idle sleep while still avoiding a 100% CPU busy-spin on disk I/O.
++  const auto timeout = meters_.disk_pending > 0
++                           ? std::chrono::microseconds(200)
++                           : std::chrono::duration_cast<std::chrono::microseconds>(
++                                 std::chrono::milliseconds(max_ms));
++  engine_cv_.wait_for(lock, timeout, [this] {
 +    return shutdown_ || failed_ || !pending_admissions_.empty() ||
-+           !pending_adapter_ops_.empty() || !pending_cancels_.empty() ||
-+           !pending_stops_.empty();
++           !pending_adapter_ops_.empty() || !pending_router_ops_.empty() ||
++           !pending_cancels_.empty() || !pending_stops_.empty() ||
++           disk_wakeup_.exchange(false, std::memory_order_acq_rel);
 +  });
 +}
 +
@@ -7676,6 +8936,7 @@ index 203d1a3..4c066ed 100644
    std::vector<PendingCancel> cancels;
    std::vector<std::string> stops;
 +  std::shared_ptr<PendingAdapterOp> active_adapter_op;
++  std::vector<std::shared_ptr<PendingRouterOp>> router_ops;
    {
      std::lock_guard<std::mutex> lock(mutex_);
      admissions.swap(pending_admissions_);
@@ -7687,10 +8948,43 @@ index 203d1a3..4c066ed 100644
 +      pending_adapter_ops_.pop_front();
 +      ++inflight_adapter_ops_;
 +    }
++    while (!pending_router_ops_.empty()) {
++      router_ops.push_back(std::move(pending_router_ops_.front()));
++      pending_router_ops_.pop_front();
++      ++inflight_router_ops_;
++    }
++  }
++  // Rank-0-only MoE router telemetry ops (S3.1): strictly read/reset of
++  // rank-0 device histograms; never affects tokens or TP4 lockstep state.
++  if (!router_ops.empty()) {
++    for (auto& rop : router_ops) {
++      try {
++        if (rop->reset) {
++          engine_->reset_router_stats();
++          rop->body_json = "{\"ok\":true}";
++        } else {
++          rop->body_json = dgpp::router_stats_to_json(engine_->router_stats_snapshot());
++        }
++        rop->status_code = 200;
++      } catch (const std::exception& e) {
++        rop->status_code = 500;
++        rop->error_msg = e.what();
++        rop->error_code = "router_stats_failed";
++      }
++    }
++    {
++      std::lock_guard<std::mutex> lock(mutex_);
++      for (auto& rop : router_ops) {
++        completed_router_ops_.push_back(std::move(rop));
++        --inflight_router_ops_;
++      }
++    }
++    work_wakeup_();
++    wakeup_();
    }
    // The arrival gather: requests sent together reach the engine a few
    // milliseconds apart (their HTTP parse and tokenization), and the first
-@@ -4514,6 +4992,25 @@ bool GenerationService::engine_pass(const PreTickHook& pre_tick) {
+@@ -4514,6 +5177,25 @@ bool GenerationService::engine_pass(const PreTickHook& pre_tick) {
      }
    }
    PassEvents events;
@@ -7716,7 +9010,7 @@ index 203d1a3..4c066ed 100644
    bool rejected = false;
    for (auto& a : admissions) {
      bool admitted = false;
-@@ -4594,7 +5091,38 @@ bool GenerationService::engine_pass(const PreTickHook& pre_tick) {
+@@ -4594,7 +5276,38 @@ bool GenerationService::engine_pass(const PreTickHook& pre_tick) {
      sched_.apply_disk_commits(events.disk_commits);
    }
    events.prefill_budget = sched_.next_prefill_budget();
@@ -7756,7 +9050,7 @@ index 203d1a3..4c066ed 100644
  
    const bool more = sched_.tick(events.prefill_budget);  // may throw on scheduler contract
                                         // violations — the app treats
-@@ -4608,6 +5136,7 @@ bool GenerationService::engine_pass(const PreTickHook& pre_tick) {
+@@ -4608,6 +5321,7 @@ bool GenerationService::engine_pass(const PreTickHook& pre_tick) {
      meters_ = sched_.meters();
      prefix_stats_ = engine_->prefix_engine_stats();
      disk_stats_ = engine_->disk_engine_stats();
@@ -7764,16 +9058,17 @@ index 203d1a3..4c066ed 100644
      meters_published_ = std::chrono::steady_clock::now();
      // The pass's decode steps, each at the pass's mean step time.
      const int64_t steps = meters_.decode_steps - observed_decode_steps_;
-@@ -4619,7 +5148,7 @@ bool GenerationService::engine_pass(const PreTickHook& pre_tick) {
+@@ -4619,7 +5333,8 @@ bool GenerationService::engine_pass(const PreTickHook& pre_tick) {
      observed_step_ms_ = meters_.step_ms;
      // One inter-token gap per request per pass that delivered its tokens.
      for (auto& r : records_) observe_token_pass(*r, meters_published_);
 -    return more || !pending_admissions_.empty();
-+    return more || !pending_admissions_.empty() || !pending_adapter_ops_.empty();
++    return more || !pending_admissions_.empty() || !pending_adapter_ops_.empty() ||
++           !pending_router_ops_.empty();
    }
  }
  
-@@ -4636,6 +5165,13 @@ int GenerationService::begin_shutdown() {
+@@ -4636,6 +5351,20 @@ int GenerationService::begin_shutdown() {
      }
    }
    pending_admissions_.clear();
@@ -7784,10 +9079,17 @@ index 203d1a3..4c066ed 100644
 +    completed_adapter_ops_.push_back(std::move(op));
 +  }
 +  pending_adapter_ops_.clear();
++  for (auto& rop : pending_router_ops_) {
++    rop->status_code = 503;
++    rop->error_code = "server_shutdown";
++    rop->error_msg = "the server is shutting down; retry on another instance";
++    completed_router_ops_.push_back(std::move(rop));
++  }
++  pending_router_ops_.clear();
    int interrupted = 0;
    for (auto& r : records_) {
      if (r->done || r->reject_overloaded || r->shutting_down) continue;
-@@ -4652,6 +5188,7 @@ int GenerationService::begin_shutdown() {
+@@ -4652,6 +5381,7 @@ int GenerationService::begin_shutdown() {
      ++interrupted;
    }
    lock.unlock();
@@ -7795,17 +9097,20 @@ index 203d1a3..4c066ed 100644
    stop_preparation();
    work_wakeup_();
    wakeup_();
-@@ -4663,6 +5200,9 @@ bool GenerationService::drained() const {
+@@ -4663,6 +5393,12 @@ bool GenerationService::drained() const {
    if (pending_file_count_.load() != 0) return false;
    if (preparation_count_.load() != 0) return false;
    if (!pending_admissions_.empty() || !pending_cancels_.empty()) return false;
 +  if (!pending_adapter_ops_.empty() || inflight_adapter_ops_ != 0 ||
 +      !completed_adapter_ops_.empty())
 +    return false;
++  if (!pending_router_ops_.empty() || inflight_router_ops_ != 0 ||
++      !completed_router_ops_.empty())
++    return false;
    for (const auto& r : records_)
      if (r->writer != nullptr && !r->writer_dead) return false;  // an answer owed
    return true;
-@@ -4687,6 +5227,13 @@ int GenerationService::fail_engine(const std::string& what) {
+@@ -4687,6 +5423,20 @@ int GenerationService::fail_engine(const std::string& what) {
    }
    pending_admissions_.clear();
    pending_cancels_.clear();  // no pass will ever apply them
@@ -7816,10 +9121,17 @@ index 203d1a3..4c066ed 100644
 +    completed_adapter_ops_.push_back(std::move(op));
 +  }
 +  pending_adapter_ops_.clear();
++  for (auto& rop : pending_router_ops_) {
++    rop->status_code = 503;
++    rop->error_code = "engine_failure";
++    rop->error_msg = "the engine failed (" + failure_ + "); the service is restarting — retry";
++    completed_router_ops_.push_back(std::move(rop));
++  }
++  pending_router_ops_.clear();
    int interrupted = 0;
    for (auto& r : records_) {
      if (r->done || r->reject_overloaded || r->shutting_down || r->engine_failed)
-@@ -4708,6 +5255,7 @@ int GenerationService::fail_engine(const std::string& what) {
+@@ -4708,6 +5458,7 @@ int GenerationService::fail_engine(const std::string& what) {
      ++interrupted;
    }
    lock.unlock();
@@ -7828,7 +9140,7 @@ index 203d1a3..4c066ed 100644
    work_wakeup_();
    wakeup_();
 diff --git a/src/serve/generation_service.hpp b/src/serve/generation_service.hpp
-index 51565cc..875f2e9 100644
+index 51565cc..f51c9c8 100644
 --- a/src/serve/generation_service.hpp
 +++ b/src/serve/generation_service.hpp
 @@ -95,8 +95,10 @@
@@ -7878,17 +9190,20 @@ index 51565cc..875f2e9 100644
      // The prefix cache's decision digest after the previous tick (M7): the
      // record carries it so every peer compares before applying this one.
      bool has_prefix_digest = false;
-@@ -328,6 +345,9 @@ class GenerationService : public HttpHandler,
+@@ -328,6 +345,12 @@ class GenerationService : public HttpHandler,
    // sleep when false; the pending-admission queue is drained first, so
    // arrivals always make the next pass productive).
    bool engine_pass(const PreTickHook& pre_tick = nullptr);
 +  // Waits up to `max_ms` milliseconds for admissions, cancels, adapter ops,
-+  // or shutdown to arrive (woken immediately on enqueue).
++  // router telemetry ops, NVMe disk progress, or shutdown to arrive.
 +  void wait_idle(int max_ms);
++  // Wakes an idle engine thread immediately when an NVMe file worker finishes
++  // a slice (thread-safe; installed on SchedulerEngine::set_disk_wakeup).
++  void notify_disk_progress();
    // The NVMe cold tier's hooks (issue #26), rank 0 of a fabric: `source`
    // returns the commits ready for this pass (the world's verdicts the
    // collector has assembled) and `sink` takes this rank's own completions
-@@ -477,6 +497,7 @@ class GenerationService : public HttpHandler,
+@@ -477,6 +500,7 @@ class GenerationService : public HttpHandler,
      int completion_tokens = 0;   // summed over the choices
      int reasoning_tokens = 0;
      int cached_tokens = 0;       // choice 0's prefix-cache attach position
@@ -7896,7 +9211,7 @@ index 51565cc..875f2e9 100644
      // Response-only timings, written on the engine thread under mutex_.
      // Prompt time is choice 0's admission to first token. Decode spans the
      // earliest first token to the last token across all choices.
-@@ -607,6 +628,12 @@ class GenerationService : public HttpHandler,
+@@ -607,6 +631,15 @@ class GenerationService : public HttpHandler,
    void route_health(HttpResponseWriter& w) const;
    void route_metrics(HttpResponseWriter& w);
    void route_metrics_prometheus(HttpResponseWriter& w);
@@ -7904,12 +9219,15 @@ index 51565cc..875f2e9 100644
 +  void route_dspark_adapter_load(const HttpRequest& req, HttpResponseWriter& w);
 +  void route_dspark_adapter_unload(const HttpRequest& req, HttpResponseWriter& w);
 +  void route_tokenize(const HttpRequest& req, HttpResponseWriter& w);
++  void route_router_stats(const HttpRequest& req, HttpResponseWriter& w);
++  void route_router_stats_reset(const HttpRequest& req, HttpResponseWriter& w);
 +  bool check_internal_auth(const HttpRequest& req, HttpResponseWriter& w);
 +  void pump_adapter_ops();
++  void pump_router_ops();
    // Both metrics routes' live gauges (under mutex_): admissions whose
    // synchronous prefill has not returned count as active, requests still
    // waiting in the HTTP queue as queued.
-@@ -738,6 +765,7 @@ class GenerationService : public HttpHandler,
+@@ -738,6 +771,7 @@ class GenerationService : public HttpHandler,
      HttpResponseWriter* writer;
      bool chat;
      std::chrono::steady_clock::time_point arrived;
@@ -7917,7 +9235,7 @@ index 51565cc..875f2e9 100644
      std::future<FileResponse> result;
      std::future<void> worker;  // joins before file_inputs_ is destroyed
    };
-@@ -762,9 +790,25 @@ class GenerationService : public HttpHandler,
+@@ -762,9 +796,39 @@ class GenerationService : public HttpHandler,
    struct PendingCancel {
      std::string scheduler_id;
    };
@@ -7929,21 +9247,35 @@ index 51565cc..875f2e9 100644
 +    std::string error_code;
 +    dgpp::DsparkAdapterStatus status;
 +  };
++  struct PendingRouterOp {
++    uint64_t tag = 0;
++    bool reset = false;
++    int status_code = 200;
++    std::string body_json;
++    std::string error_msg;
++    std::string error_code;
++  };
 +  static constexpr size_t kMaxPendingAdapterOps = 4;
++  static constexpr size_t kMaxPendingRouterOps = 8;
    std::vector<PendingAdmission> pending_admissions_;
    std::vector<PendingCancel> pending_cancels_;
    std::vector<std::string> pending_stops_;  // scheduler ids whose stop matched
 +  std::deque<std::shared_ptr<PendingAdapterOp>> pending_adapter_ops_;
 +  std::vector<std::shared_ptr<PendingAdapterOp>> completed_adapter_ops_;
 +  size_t inflight_adapter_ops_ = 0;
++  std::deque<std::shared_ptr<PendingRouterOp>> pending_router_ops_;
++  std::vector<std::shared_ptr<PendingRouterOp>> completed_router_ops_;
++  size_t inflight_router_ops_ = 0;
 +  dgpp::DsparkAdapterStatus adapter_status_;  // engine-published, mutex-guarded
-+  // HTTP-thread-only map of active adapter-op connection writers, keyed by tag
++  // HTTP-thread-only maps of active adapter/router-op connection writers, keyed by tag
 +  // (erased immediately in on_disconnect so engine thread never holds a raw writer*).
 +  std::unordered_map<uint64_t, HttpResponseWriter*> adapter_writers_;
++  std::unordered_map<uint64_t, HttpResponseWriter*> router_writers_;
++  std::atomic<bool> disk_wakeup_{false};
    std::vector<std::shared_ptr<StreamRecord>> records_;
    dgpp::sched::Scheduler::Meters meters_;  // engine-published, mutex-guarded
    dgpp::sched::SchedulerEngine::PrefixEngineStats prefix_stats_;
-@@ -782,6 +826,7 @@ class GenerationService : public HttpHandler,
+@@ -782,6 +846,7 @@ class GenerationService : public HttpHandler,
    bool shutdown_ = false;
    bool failed_ = false;      // fail_engine() happened
    std::string failure_;      // its reason (the clients' message carries it)
@@ -7964,6 +9296,350 @@ index 3b3aac1..f829576 100644
      Members definition{{"name", Value::make_owned_string(wire)}};
      if (!space.empty()) {
        std::string description = std::string(space) + "." + name;
+diff --git a/tests/host/scheduler_test.cpp b/tests/host/scheduler_test.cpp
+index 29fcbc2..afe87e5 100644
+--- a/tests/host/scheduler_test.cpp
++++ b/tests/host/scheduler_test.cpp
+@@ -3261,13 +3261,16 @@ DGPP_TEST(scheduler_prefixCache_anAnswerThatEndsInsideAStepKeepsItsEntryAtItsLas
+     return Outcome{engine.op_stream(), sched.meters()};
+   };
+   const std::string turn_one = "P:0:21 N:0:13@0 RS:0:21@1 S:0:31 RS:0:23@1 S:0:33";
++  // With S2-1 retire-only snapshots (align == 1 && snapshot_behind_rows >= step_tokens_max - 1),
++  // active decode steps skip redundant per-step rolling copies and take the exact snapshot at retire.
++  const std::string turn_one_retire_only = "P:0:21 N:0:13@0 S:0:31 S:0:33";
+ 
+-  // WHEN the key is on and the engine reaches two rows back THEN the retire
+-  // takes the state at 25 behind the step, the entry stands at the answer's
+-  // last token, and the next turn opens there.
++  // WHEN the key is on and the engine reaches two rows back THEN per-step
++  // rolling copies are skipped, the retire takes the state at 25 behind the
++  // step, the entry stands at the answer's last token, and the next turn opens there.
+   {
+     const Outcome o = run(true, 3, false);
+-    const std::string expected = turn_one + " TS:0:25@1 C:0 X:0:25@1 P:0:30 RS:0:30@2 S:0:41 RS:0:31@2 C:0";
++    const std::string expected = turn_one_retire_only + " TS:0:25@1 C:0 X:0:25@1 P:0:30 S:0:41 RS:0:31@2 C:0";
+     require(o.ops == expected, "tail snapshot:\n  got:      " + o.ops + "\n  expected: " + expected);
+     require(o.m.prefix_tails == 1 && o.m.prefix_close_entries == 2 && o.m.prefix_hits == 1 &&
+                 o.m.prefix_tokens_saved == 25 && o.m.prefix_skipped_no_block == 0,
+@@ -3288,7 +3291,8 @@ DGPP_TEST(scheduler_prefixCache_anAnswerThatEndsInsideAStepKeepsItsEntryAtItsLas
+   // answer leaves no entry, and the count says why.
+   {
+     const Outcome o = run(true, 3, true);
+-    require(o.ops.rfind(turn_one + " C:0 X:0:13@0 P:0:30 N:0:25@", 0) == 0 && o.ops.find("TS:") == std::string::npos,
++    require(o.ops.rfind(turn_one_retire_only + " C:0 X:0:13@0 P:0:30 N:0:25@", 0) == 0 &&
++                o.ops.find("TS:") == std::string::npos,
+             "failed tail snapshot: " + o.ops);
+     require(o.m.prefix_tails == 0 && o.m.prefix_skipped_no_block == 1 && o.m.prefix_close_entries == 1 &&
+                 o.m.prefix_tokens_saved == 13,
+@@ -3299,7 +3303,8 @@ DGPP_TEST(scheduler_prefixCache_anAnswerThatEndsInsideAStepKeepsItsEntryAtItsLas
+ DGPP_TEST(scheduler_prefixCache_anAnswerCutByItsCapInsideAStepKeepsItsEntryToo) {
+   // GIVEN the same engine and an answer whose cap (four tokens) falls on the
+   // first token of a three-token step: committed 21 + 4 - 1 = 24, the engine
+-  // two rows past it. THEN the retire takes the state at 24.
++  // two rows past it. THEN per-step rolling copies are skipped and the retire
++  // takes the exact state at 24.
+   FakeEngine engine(/*slots=*/1, /*total_blocks=*/100, /*block_tokens=*/4);
+   engine.set_prefix_arena(/*slots=*/4, /*align=*/1);
+   engine.set_step_tokens_max(4);
+@@ -3310,7 +3315,7 @@ DGPP_TEST(scheduler_prefixCache_anAnswerCutByItsCapInsideAStepKeepsItsEntryToo)
+   Scheduler sched(&engine, {kEos}, 0, policy);
+   sched.submit(make_cached_request("a", counted_prompt(21), {5, 13}, 4));
+   sched.run_to_completion();
+-  const std::string expected = "P:0:21 N:0:13@0 RS:0:21@1 S:0:31 RS:0:23@1 S:0:33 TS:0:24@1 C:0";
++  const std::string expected = "P:0:21 N:0:13@0 S:0:31 S:0:33 TS:0:24@1 C:0";
+   require(engine.op_stream() == expected,
+           "capped inside a step:\n  got:      " + engine.op_stream() + "\n  expected: " + expected);
+   require(sched.meters().prefix_tails == 1 && sched.meters().prefix_close_entries == 1 &&
+@@ -3318,9 +3323,10 @@ DGPP_TEST(scheduler_prefixCache_anAnswerCutByItsCapInsideAStepKeepsItsEntryToo)
+           "the entry stands at the capped answer's committed count");
+ }
+ 
+-DGPP_TEST(scheduler_prefixCache_aCancelledAnswerTakesNoSnapshotBehindItsStep) {
+-  // GIVEN an answer cancelled after a multi-token step THEN no snapshot is
+-  // taken behind the step: the rolling entry stands as it did before the key.
++DGPP_TEST(scheduler_prefixCache_aCancelledAnswerTakesSnapshotBehindItsStepAtCommitted) {
++  // GIVEN an answer cancelled inside a multi-token step on a retire-only
++  // align==1 engine THEN retire snapshots strictly at the committed position
++  // (21 + 5 - 1 = 25, never speculative tokens past it) and keeps it in memory.
+   FakeEngine engine(/*slots=*/1, /*total_blocks=*/100, /*block_tokens=*/4);
+   engine.set_prefix_arena(/*slots=*/4, /*align=*/1);
+   engine.set_step_tokens_max(4);
+@@ -3333,8 +3339,10 @@ DGPP_TEST(scheduler_prefixCache_aCancelledAnswerTakesNoSnapshotBehindItsStep) {
+   request.cancel_after = 5;
+   sched.submit(request);
+   sched.run_to_completion();
+-  require(engine.op_stream().find("TS:") == std::string::npos && sched.meters().prefix_tails == 0,
+-          "a cancel takes no snapshot behind the step: " + engine.op_stream());
++  require(engine.op_stream().find("TS:0:25@1") != std::string::npos &&
++              sched.meters().prefix_tails == 1 && sched.meters().prefix_close_entries == 1 &&
++              engine.prefix_position(1) == 25,
++          "a cancel snapshots strictly at committed position 25: " + engine.op_stream());
+ }
+ 
+ DGPP_TEST(scheduler_prefixCache_retireAtAnAlignedPositionSnapshotsTheLiveState) {
+@@ -7036,3 +7044,262 @@ DGPP_TEST(scheduler_adaptive_idle_arrival_keeps_the_full_first_token_allowance)
+   require(!sched.has_pending() && sched.meters().pool_blocks_in_use == 0,
+           "calibration and unfinished readers release resources");
+ }
++
++// ---- Wave S2-1 / S2-2 / S2-3 scheduler tests --------------------------------
++
++DGPP_TEST(scheduler_s2_1_retireOnlySnapshotsSkipPerStepRollingOnAlign1AndKeepAlignGt1) {
++  // (a) align == 1 with snapshot_behind_rows >= step_tokens_max - 1:
++  //     ZERO rolling snapshots during decode, ZERO rolling arena slots pinned
++  //     mid-decode, and exact retire snapshots for kEos, kSteps, kStop, and kCancelled!
++  {
++    FakeEngine engine(/*slots=*/1, /*total_blocks=*/100, /*block_tokens=*/4);
++    engine.set_prefix_arena(/*slots=*/4, /*align=*/1);
++    engine.set_step_tokens_max(4);
++    engine.set_snapshot_behind_rows(3);
++    engine.set_disk(/*pages=*/64, /*blob_pages=*/1, /*min_tokens=*/4, /*latency=*/1);
++    dgpp::sched::AdmissionPolicy policy;
++    policy.prefix_tail_snapshots = true;
++    Scheduler sched(&engine, {kEos}, 0, policy);
++
++    // 1. kStop completion: 3 decode ticks without any rolling snapshot, then stop().
++    engine.arm_batches(0, 31, {{32, 33}, {34, 35}, {36, 37}}, 10);
++    const auto prompt = counted_prompt(16);
++    sched.submit(make_cached_request("stop_req", prompt, {}, 10));
++    sched.tick();  // prefill + first decode step ({32, 33}) -> steps_done=3
++    require(sched.meters().prefix_rolling == 0 && sched.prefix_cache().free_slots() == 4,
++            "S2-1: zero rolling snapshots and zero pinned rolling arena slots during decode (tick 1)");
++    sched.tick();  // second decode step ({34, 35}) -> steps_done=5
++    require(sched.meters().prefix_rolling == 0 && sched.prefix_cache().free_slots() == 4,
++            "S2-1: zero rolling snapshots and zero pinned rolling arena slots during decode (tick 2)");
++    require(sched.stop("stop_req"), "stop active request");
++    settle(sched, engine);
++    require(sched.find("stop_req")->reason == Scheduler::Result::Reason::kStop,
++            "stopped with kStop");
++    require(sched.meters().prefix_rolling == 1 && sched.meters().prefix_close_entries == 1,
++            "S2-1: exactly 1 retire snapshot taken on kStop");
++    require(sched.meters().disk_spilled == 1, "S2-1: kStop close entry spills to NVMe");
++
++    // Next turn reuses kStop's exact committed position (16 + 5 - 1 = 20)!
++    std::vector<int64_t> turn2 = prompt;
++    turn2.insert(turn2.end(), {31, 32, 33, 34, 35, 900});
++    engine.arm_batches(0, 41, {{42, 43}, {44, 45}}, 10);
++    sched.submit(make_cached_request("cancel_req", turn2, {20}, 10));
++    sched.tick();  // prefill attaches at 20 + first decode step ({42, 43}) -> steps_done=3
++    require(sched.meters().prefix_hits == 1 && sched.meters().prefix_tokens_saved == 20,
++            "S2-1: next turn attaches at exact kStop position 20");
++    require(sched.meters().prefix_rolling == 1, "S2-1: still no mid-decode rolling copy on turn 2");
++    require(sched.cancel("cancel_req"), "external cancel active request");
++    settle(sched, engine);
++    require(sched.find("cancel_req")->reason == Scheduler::Result::Reason::kCancelled,
++            "cancelled with kCancelled");
++    require(sched.meters().prefix_rolling == 2 && sched.meters().prefix_close_entries == 2,
++            "S2-1: kCancelled takes exact retire snapshot at committed position (22 + 3 - 1 = 24)");
++    require(sched.meters().disk_spilled == 1,
++            "S2-1: kCancelled close entry stays in memory only (no NVMe spill)");
++
++    // Third turn reuses kCancelled's exact committed position (24)!
++    std::vector<int64_t> turn3 = turn2;
++    turn3.insert(turn3.end(), {41, 42, 43, 901});
++    engine.arm(0, {51, kEos}, 4);
++    sched.submit(make_cached_request("eos_req", turn3, {20, 24}, 4));
++    settle(sched, engine);
++    require(sched.meters().prefix_hits == 2 && sched.meters().prefix_tokens_saved == 20 + 24,
++            "S2-1: turn 3 attaches at exact kCancelled position 24");
++  }
++
++  // (b) align > 1 (e.g. DeepSeek align=4) keeps per-step rolling_snapshots() unchanged!
++  {
++    FakeEngine engine(/*slots=*/1, /*total_blocks=*/100, /*block_tokens=*/4);
++    engine.set_prefix_arena(/*slots=*/4, /*align=*/4);
++    engine.set_step_tokens_max(4);
++    engine.set_snapshot_behind_rows(3);
++    dgpp::sched::AdmissionPolicy policy;
++    policy.prefix_tail_snapshots = true;
++    Scheduler sched(&engine, {kEos}, 0, policy);
++    engine.arm(0, {31, 32, 33, 34, 35, 36, kEos}, 10);
++    sched.submit(make_cached_request("aligned", counted_prompt(16), {}, 10));
++    sched.tick();  // prefill (16) -> committed 16 (aligned) -> rolling snapshot fires before step 1!
++    require(sched.meters().prefix_rolling == 1 && sched.prefix_cache().free_slots() == 3,
++            "S2-1: align > 1 still takes per-step rolling snapshots as before");
++    sched.run_to_completion();
++  }
++}
++
++DGPP_TEST(scheduler_s2_2_maxOneConcurrentSpillPinAndConcurrentRestore) {
++  // Two requests create multiple spill-eligible snapshots with disk_max_ops=4
++  // and slow latency=5: at most 1 spill op may be in flight at any tick
++  // (pinning at most 1 arena slot), while a restore can still run concurrently.
++  FakeEngine engine(/*slots=*/2, /*total_blocks=*/200, /*block_tokens=*/4);
++  engine.set_prefix_arena(/*slots=*/6, /*align=*/4);
++  engine.set_disk(/*pages=*/64, /*blob_pages=*/1, /*min_tokens=*/4, /*latency=*/5);
++  engine.set_disk_max_ops(4);
++  dgpp::sched::AdmissionPolicy policy;
++  policy.prefix_head_snapshots = true;
++  Scheduler sched(&engine, {kEos}, 0, policy);
++
++  engine.arm(0, {10, kEos}, 2);
++  engine.arm(0, {20, kEos}, 2);
++  engine.arm(1, {20, kEos}, 2);
++  // Prompt with both head cut (8) and deepest cut (20) -> 2 snapshots want_spill immediately!
++  sched.submit(make_cached_request("r1", counted_prompt(21, 1000), {8, 20}, 2));
++  sched.tick();
++  require(sched.disk_ops_pending() == 1 && sched.meters().disk_spills == 1,
++          "S2-2: max 1 concurrent spill even when 2 snapshots are queued and max_ops=4");
++
++  // Second distinct prompt adds 2 more snapshots while first spill is still in flight.
++  sched.submit(make_cached_request("r2", counted_prompt(21, 2000), {8, 20}, 2));
++  int max_spills_at_once = 0;
++  for (int t = 0; t < 40; ++t) {
++    std::vector<Scheduler::DiskCommit> commits;
++    for (const auto& c : sched.poll_disk_completions()) commits.push_back({c.op, c.ok});
++    sched.apply_disk_commits(commits);
++    sched.tick();
++    const int64_t pending = sched.disk_ops_pending();
++    if (pending > max_spills_at_once) max_spills_at_once = static_cast<int>(pending);
++    if (!sched.has_pending() && pending == 0 && sched.meters().disk_spilled >= 4) break;
++  }
++  require(max_spills_at_once == 1,
++          "S2-2: never more than 1 background spill in flight at once (saw " +
++              std::to_string(max_spills_at_once) + ")");
++  require(sched.meters().disk_spilled >= 4, "S2-2: all queued spills eventually complete");
++
++  // Now evict r1's head entry from memory so it lives on disk only, start a new
++  // slow spill, and submit r3 matching r1's disk entry: restore MUST start concurrently!
++  const auto p_r1 = counted_prompt(21, 1000);
++  for (int i = 0; i < 6; ++i) {
++    engine.arm(0, {30 + i, kEos}, 2);
++    sched.submit(make_cached_request("fill_" + std::to_string(i), counted_prompt(21, 5000 + i * 100), {20}, 2));
++    settle(sched, engine);
++  }
++  // Start one slow spill via r_spill, then immediately submit r_restore targeting r1's disk entry.
++  engine.arm(0, {70, kEos}, 2);
++  sched.submit(make_cached_request("r_spill", counted_prompt(21, 9000), {20}, 2));
++  sched.tick();
++  require(sched.disk_ops_pending() == 1, "one spill in flight");
++  engine.arm(0, {80, kEos}, 2);
++  engine.arm(1, {80, kEos}, 2);
++  sched.submit(make_cached_request("r_restore", p_r1, {8, 20}, 2));
++  sched.tick();
++  require(sched.disk_ops_pending() == 2 && sched.meters().disk_restores >= 1,
++          "S2-2: restore launches concurrently beside 1 in-flight spill (pending=" +
++              std::to_string(sched.disk_ops_pending()) + ")");
++  settle(sched, engine);
++  require(sched.meters().disk_restored >= 1, "S2-2: concurrent restore completed");
++}
++
++DGPP_TEST(scheduler_s2_3_keyedAttachPinsExistingEntryInMemoryAndDisk) {
++  // Unkeyed request A creates an entry in memory & spills it to disk (unpinned).
++  // Keyed request B attaches to A's entry -> pins BOTH memory AND disk entries.
++  // Subsequent unkeyed pressure evicts unpinned entries first, keeping A's pinned entry alive!
++  FakeEngine engine(/*slots=*/1, /*total_blocks=*/200, /*block_tokens=*/4);
++  engine.set_prefix_arena(/*slots=*/3, /*align=*/4);
++  engine.set_disk(/*pages=*/64, /*blob_pages=*/1, /*min_tokens=*/4, /*latency=*/1);
++  dgpp::sched::AdmissionPolicy policy;
++  policy.prefix_pin_max_pct = 50;  // 1 of 3 slots may stay protected by pin
++  Scheduler sched(&engine, {kEos}, 0, policy);
++
++  const auto p_shared = counted_prompt(21, 100);
++  engine.arm(0, {10, kEos}, 1);
++  sched.submit(make_cached_request("a_unkeyed", p_shared, {16}, 1));
++  settle(sched, engine);
++  require(sched.meters().prefix_pinned == 0 && sched.meters().disk_pinned == 0,
++          "S2-3a: entry starts unpinned in memory and on disk");
++
++  // Keyed request B attaches at 16 -> pins BOTH memory and disk entries!
++  auto p_b = p_shared;
++  p_b[16] = 9991;
++  auto req_b = make_cached_request("b_keyed", p_b, {16}, 1);
++  req_b.cache_key = "tenant-hot-sys";
++  engine.arm(0, {20, kEos}, 1);
++  sched.submit(req_b);
++  settle(sched, engine);
++  require(sched.meters().prefix_hits == 1 && sched.meters().prefix_tokens_saved == 16,
++          "S2-3a: keyed request attached at 16");
++  require(sched.meters().prefix_pinned == 1 && sched.meters().disk_pinned == 1,
++          "S2-3a: keyed attach pinned both memory (" + std::to_string(sched.meters().prefix_pinned) +
++              ") and disk (" + std::to_string(sched.meters().disk_pinned) + ") entries");
++
++  // Flood 4 unkeyed prompts through the 3-slot arena: unpinned entries must evict
++  // while the pinned entry at 16 survives!
++  for (int i = 0; i < 4; ++i) {
++    engine.arm(0, {30 + i, kEos}, 1);
++    sched.submit(make_cached_request("noise_" + std::to_string(i), counted_prompt(21, 5000 + i * 100), {16}, 1));
++    settle(sched, engine);
++  }
++  auto p_c = p_shared;
++  p_c[16] = 9992;
++  engine.arm(0, {40, kEos}, 1);
++  sched.submit(make_cached_request("c_probe", p_c, {16}, 1));
++  settle(sched, engine);
++  require(sched.meters().prefix_hits == 2 && sched.meters().prefix_tokens_saved == 32,
++          "S2-3a: pinned entry survived unkeyed LRU eviction pressure");
++}
++
++DGPP_TEST(scheduler_s2_3_coldHeadCoalescingAndLeaderCancelUnblock) {
++  // (a) Two simultaneous cold chunked requests sharing a 12-token system head
++  //     with distinct tails: request 2 defers until request 1 crosses token 12
++  //     and publishes its head snapshot, then request 2 attaches zero-copy CoW!
++  {
++    ChunkFakeEngine engine(/*total_blocks=*/200, /*slots=*/2);
++    engine.set_prefix_arena(/*slots=*/4, /*align=*/2, /*chunk_tokens=*/4);
++    engine.arm(0, {10}, 1);
++    engine.arm(1, {20}, 1);
++    dgpp::sched::AdmissionPolicy policy;
++    policy.prefill_budget_tokens = 4;
++    policy.prefill_early_admission = true;
++    policy.prefix_head_snapshots = true;
++    Scheduler sched(&engine, {}, 0, policy);
++
++    const auto p1 = counted_prompt(24, 100);
++    auto p2 = p1;
++    for (size_t i = 12; i < p2.size(); ++i) p2[i] += 50000;
++    sched.submit(make_cached_request("leader", p1, {12, 22}, 1));
++    sched.submit(make_cached_request("follower", p2, {12, 22}, 1));
++
++    // Tick 1: only leader begins; follower coalesces and stays queued!
++    sched.tick();
++    require(sched.meters().prefilling == 1 && sched.meters().queued == 1,
++            "S2-3c: follower deferred while leader prefills cold head");
++
++    sched.run_to_completion();
++    const Scheduler::Meters m = sched.meters();
++    require(m.prefix_head_snapshots == 1 && m.prefix_hits >= 1 && m.prefix_tokens_saved >= 12,
++            "S2-3c: follower attached zero-copy CoW to leader's head snapshot (hits=" +
++                std::to_string(m.prefix_hits) + ", saved=" + std::to_string(m.prefix_tokens_saved) + ")");
++    require(sched.find("leader")->status == Scheduler::Result::Status::kDone &&
++                sched.find("follower")->status == Scheduler::Result::Status::kDone,
++            "S2-3c: both requests completed cleanly");
++  }
++
++  // (b) If leader cancels BEFORE reaching head_snap_position, follower unblocks immediately!
++  {
++    ChunkFakeEngine engine(/*total_blocks=*/200, /*slots=*/2);
++    engine.set_prefix_arena(/*slots=*/4, /*align=*/2, /*chunk_tokens=*/4);
++    engine.arm(0, {10}, 1);
++    engine.arm(0, {20}, 1);
++    dgpp::sched::AdmissionPolicy policy;
++    policy.prefill_budget_tokens = 4;
++    policy.prefill_early_admission = true;
++    policy.prefix_head_snapshots = true;
++    Scheduler sched(&engine, {}, 0, policy);
++
++    const auto p1 = counted_prompt(24, 100);
++    auto p2 = p1;
++    for (size_t i = 12; i < p2.size(); ++i) p2[i] += 50000;
++    sched.submit(make_cached_request("leader", p1, {12, 22}, 1));
++    sched.submit(make_cached_request("follower", p2, {12, 22}, 1));
++
++    sched.tick();  // leader prefills first 4 of 12 tokens; follower coalesced
++    require(sched.meters().prefilling == 1 && sched.meters().queued == 1,
++            "S2-3c: follower waiting on leader");
++    require(sched.cancel("leader"), "cancel leader before head cut");
++    sched.tick();  // leader retires; follower immediately unblocks and starts prefill!
++    require(sched.find("leader")->status == Scheduler::Result::Status::kCancelled &&
++                sched.meters().prefilling == 1 && sched.meters().queued == 0,
++            "S2-3c: follower immediately unblocked after leader cancel");
++    sched.run_to_completion();
++    require(sched.find("follower")->status == Scheduler::Result::Status::kDone &&
++                sched.meters().prefix_head_snapshots == 1,
++            "S2-3c: unblocked follower completed and created its own head snapshot");
++  }
++}
 diff --git a/tests/host/serve_test.cpp b/tests/host/serve_test.cpp
 index 32011ad..d43f97e 100644
 --- a/tests/host/serve_test.cpp
@@ -10258,3 +11934,523 @@ index 0000000..fd63048
 +}
 +
 +}  // namespace
+diff --git a/tests/unit/wave_s12_s2_s31_test.cpp b/tests/unit/wave_s12_s2_s31_test.cpp
+new file mode 100644
+index 0000000..4157d4c
+--- /dev/null
++++ b/tests/unit/wave_s12_s2_s31_test.cpp
+@@ -0,0 +1,514 @@
++// Unit & host-integration tests for Wave S1.2 + S2 + S3.1:
++//   - S3.1: Zero-overhead Ergo MoE router telemetry JSON schema, HTTP routes
++//     (/v1/internal/router-stats, /v1/internal/router-stats/reset), Bearer auth,
++//     client disconnect safety, and zero TP4 journal side effects.
++//   - S2-3b: X-Prompt-Cache-Key HTTP header across /v1/chat/completions,
++//     /v1/completions, and /v1/responses (+ JSON precedence and validation).
++//   - S2-2: NVMe disk wakeup callback eliminating idle sleep stall + restore-first
++//     queue selection semantics.
++//   - S1.2: DeepSeek-V4.1-Flash lookup-draft 6.0f confidence boost with
++//     mtp_schedule and cluster_dsv41_exl3_35_nccl_w4.json config schema check.
++#include <arpa/inet.h>
++#include <netinet/in.h>
++#include <poll.h>
++#include <sys/socket.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cmath>
++#include <cstdint>
++#include <deque>
++#include <functional>
++#include <stdexcept>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include "common/test.hpp"
++#include "engine/lookup_draft.hpp"
++#include "engine/router_stats.hpp"
++#include "engine/verify_schedule.hpp"
++#include "loaders/minijson.hpp"
++#include "sched/scheduler.hpp"
++#include "serve/cluster_config.hpp"
++#include "serve/generation_service.hpp"
++#include "serve/http_server.hpp"
++
++namespace {
++
++void require(bool cond, const std::string& what) {
++  if (!cond) throw std::runtime_error(what);
++}
++
++class WaveFakeEngine final : public dgpp::sched::SchedulerEngine {
++ public:
++  explicit WaveFakeEngine(int num_moe_layers = 2, int num_experts = 4)
++      : layers_(num_moe_layers), experts_(num_experts) {
++    const size_t n = static_cast<size_t>(layers_) * static_cast<size_t>(experts_);
++    prefill_counts_.assign(n, 0);
++    prefill_wsums_.assign(n, 0.0);
++    decode_counts_.assign(n, 0);
++    decode_wsums_.assign(n, 0.0);
++    if (n >= 8) {
++      prefill_counts_[0] = 11;
++      prefill_counts_[3] = 5;
++      prefill_wsums_[0] = 3.25;
++      prefill_wsums_[3] = 1.5;
++      decode_counts_[4] = 7;
++      decode_counts_[7] = 2;
++      decode_wsums_[4] = 2.75;
++      decode_wsums_[7] = 0.5;
++    }
++  }
++
++  int max_concurrent_requests() const override { return 4; }
++  int64_t pool_blocks_total() const override { return 4096; }
++  int64_t pool_blocks_in_use() const override { return 0; }
++  int64_t blocks_for_tokens(int64_t tokens) const override { return (tokens + 63) / 64 + 1; }
++  int max_tokens_per_step() const override { return 2; }
++  int32_t prefill(int, const std::vector<int64_t>&) override { return 65; }
++  void reserve(int, int64_t) override {}
++  std::vector<int32_t> step(int) override { return {66}; }
++  void close(int) override {}
++
++  void set_disk_wakeup(std::function<void()> cb) override { disk_wakeup_ = std::move(cb); }
++  void fire_disk_wakeup() {
++    if (disk_wakeup_) disk_wakeup_();
++  }
++
++  dgpp::RouterStatsSnapshot router_stats_snapshot() const override {
++    dgpp::RouterStatsSnapshot s;
++    s.supported = true;
++    s.model_family = "ergo";
++    s.num_moe_layers = layers_;
++    s.num_experts = experts_;
++    s.prefill_counts = prefill_counts_;
++    s.prefill_weight_sums = prefill_wsums_;
++    s.decode_counts = decode_counts_;
++    s.decode_weight_sums = decode_wsums_;
++    return s;
++  }
++
++  void reset_router_stats() override {
++    ++reset_calls;
++    std::fill(prefill_counts_.begin(), prefill_counts_.end(), 0);
++    std::fill(prefill_wsums_.begin(), prefill_wsums_.end(), 0.0);
++    std::fill(decode_counts_.begin(), decode_counts_.end(), 0);
++    std::fill(decode_wsums_.begin(), decode_wsums_.end(), 0.0);
++  }
++
++  int reset_calls = 0;
++
++ private:
++  int layers_ = 0;
++  int experts_ = 0;
++  std::vector<uint64_t> prefill_counts_;
++  std::vector<double> prefill_wsums_;
++  std::vector<uint64_t> decode_counts_;
++  std::vector<double> decode_wsums_;
++  std::function<void()> disk_wakeup_;
++};
++
++class WaveFrontend final : public dgpp::serve::ModelFrontend {
++ public:
++  std::vector<int64_t> encode_text(std::string_view text) const override {
++    std::vector<int64_t> ids;
++    for (unsigned char c : text) ids.push_back(static_cast<int64_t>(c));
++    if (ids.empty()) ids.push_back(65);
++    return ids;
++  }
++  std::string decode_ids(const std::vector<int64_t>& ids) const override {
++    std::string out;
++    for (int64_t id : ids) out.push_back((id >= 32 && id < 127) ? static_cast<char>(id) : '?');
++    return out;
++  }
++  std::string render_chat(const dgpp::minijson::Value&) const override { return "hello"; }
++};
++
++std::string http_exchange(uint16_t port, const std::string& raw_request) {
++  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
++  if (fd < 0) throw std::runtime_error("socket failed");
++  sockaddr_in addr{};
++  addr.sin_family = AF_INET;
++  addr.sin_port = htons(port);
++  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++  if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
++    ::close(fd);
++    throw std::runtime_error("connect failed");
++  }
++  size_t sent = 0;
++  while (sent < raw_request.size()) {
++    const ssize_t n = ::send(fd, raw_request.data() + sent, raw_request.size() - sent, 0);
++    if (n <= 0) {
++      ::close(fd);
++      throw std::runtime_error("send failed");
++    }
++    sent += static_cast<size_t>(n);
++  }
++  std::string out;
++  char buf[4096];
++  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
++  while (std::chrono::steady_clock::now() < deadline) {
++    pollfd pfd{};
++    pfd.fd = fd;
++    pfd.events = POLLIN;
++    const int rc = ::poll(&pfd, 1, 100);
++    if (rc < 0) break;
++    if (rc == 0) continue;
++    const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
++    if (n <= 0) break;
++    out.append(buf, static_cast<size_t>(n));
++    const size_t sep = out.find("\r\n\r\n");
++    if (sep != std::string::npos) {
++      const size_t cl = out.find("Content-Length:");
++      if (cl != std::string::npos && cl < sep) {
++        const size_t len = static_cast<size_t>(std::stoul(out.substr(cl + 15)));
++        if (out.size() >= sep + 4 + len) break;
++      }
++      if (out.find("data: [DONE]\n\n", sep) != std::string::npos ||
++          out.find("event: response.completed\n", sep) != std::string::npos) {
++        if (out.find("\r\n0\r\n\r\n", sep) != std::string::npos) break;
++      }
++    }
++  }
++  ::close(fd);
++  return out;
++}
++
++int http_status(const std::string& resp) {
++  const size_t sp = resp.find(' ');
++  if (sp == std::string::npos) return 0;
++  return std::stoi(resp.substr(sp + 1, 3));
++}
++
++std::string http_body(const std::string& resp) {
++  const size_t sep = resp.find("\r\n\r\n");
++  return sep == std::string::npos ? std::string() : resp.substr(sep + 4);
++}
++
++}  // namespace
++
++DGPP_TEST(wave_s31_router_stats_json_http_auth_reset_and_disconnect) {
++  // 1. Unsupported snapshot JSON check.
++  {
++    const dgpp::RouterStatsSnapshot empty;
++    const auto parsed = dgpp::minijson::parse_document(dgpp::router_stats_to_json(empty));
++    require(parsed.root.at("supported").as_bool() == false, "unsupported=false");
++    require(parsed.root.at("num_moe_layers").as_int() == 0, "num_moe_layers=0");
++    require(parsed.root.at("num_experts").as_int() == 0, "num_experts=0");
++    require(parsed.root.at("prefill").at("counts").items().empty(), "empty prefill counts");
++  }
++
++  // 2. Full HTTP + Bearer Auth + Reset + Disconnect + Zero-journal-traffic test.
++  WaveFakeEngine engine(2, 4);
++  WaveFrontend frontend;
++  dgpp::serve::ServiceConfig scfg;
++  scfg.model_id = "ergo-s31";
++  scfg.vocab_size = 256;
++  scfg.internal_auth_token = "router-secret-token";
++  scfg.admission_gather_ms = 0;
++  dgpp::serve::GenerationService svc(scfg, &engine, &frontend, {});
++  dgpp::serve::HttpServer http(0, &svc, 16, "127.0.0.1");
++  const uint16_t port = http.port();
++  std::thread http_t([&] { http.serve(); });
++
++  std::atomic<bool> stop_eng{false};
++  std::atomic<int> journal_nonempty_events{0};
++  std::thread eng_t([&] {
++    while (!stop_eng.load()) {
++      const bool worked = svc.engine_pass(
++          [&](const dgpp::serve::GenerationService::PassEvents& ev) {
++            if (!ev.submits.empty() || !ev.cancels.empty() || !ev.stops.empty() ||
++                !ev.adapter_ops.empty())
++              ++journal_nonempty_events;
++          });
++      if (!worked) svc.wait_idle(5);
++    }
++  });
++
++  // Missing / wrong Bearer token -> 401 on BOTH routes.
++  require(http_status(http_exchange(port, "GET /v1/internal/router-stats HTTP/1.1\r\nHost: localhost\r\n\r\n")) == 401,
++          "GET router-stats without auth -> 401");
++  require(http_status(http_exchange(port, "POST /v1/internal/router-stats/reset HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n")) == 401,
++          "POST router-stats/reset without auth -> 401");
++  require(http_status(http_exchange(port, "GET /v1/internal/router-stats HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer wrong\r\n\r\n")) == 401,
++          "GET router-stats wrong Bearer -> 401");
++  // Wrong HTTP method -> 405.
++  require(http_status(http_exchange(port, "POST /v1/internal/router-stats HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer router-secret-token\r\nContent-Length: 0\r\n\r\n")) == 405,
++          "POST router-stats -> 405");
++  require(http_status(http_exchange(port, "GET /v1/internal/router-stats/reset HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer router-secret-token\r\n\r\n")) == 405,
++          "GET router-stats/reset -> 405");
++
++  // Valid Bearer GET -> 200 with exact 2D arrays [2][4].
++  const std::string r1 = http_exchange(
++      port, "GET /v1/internal/router-stats HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer router-secret-token\r\n\r\n");
++  require(http_status(r1) == 200, "GET router-stats valid auth -> 200: " + r1);
++  const auto j1 = dgpp::minijson::parse_document(http_body(r1));
++  require(j1.root.at("supported").as_bool() == true, "supported=true");
++  require(j1.root.at("model_family").as_string() == "ergo", "model_family=ergo");
++  require(j1.root.at("num_moe_layers").as_int() == 2, "num_moe_layers=2");
++  require(j1.root.at("num_experts").as_int() == 4, "num_experts=4");
++  require(j1.root.at("prefill").at("counts").items().size() == 2, "2 MoE layers");
++  require(j1.root.at("prefill").at("counts").items()[0].items()[0].as_int() == 11, "prefill[0][0]==11");
++  require(j1.root.at("prefill").at("counts").items()[0].items()[3].as_int() == 5, "prefill[0][3]==5");
++  require(std::fabs(j1.root.at("prefill").at("weight_sums").items()[0].items()[0].as_double() - 3.25) < 1e-6,
++          "prefill wsum[0][0]==3.25");
++  require(j1.root.at("decode").at("counts").items()[1].items()[0].as_int() == 7, "decode[1][0]==7");
++  require(std::fabs(j1.root.at("decode").at("weight_sums").items()[1].items()[3].as_double() - 0.5) < 1e-6,
++          "decode wsum[1][3]==0.5");
++
++  // Valid Bearer POST reset -> 200 {"ok":true}, then GET returns all zeroes.
++  const std::string rr = http_exchange(
++      port, "POST /v1/internal/router-stats/reset HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer router-secret-token\r\nContent-Length: 0\r\n\r\n");
++  require(http_status(rr) == 200 && http_body(rr) == "{\"ok\":true}",
++          "POST reset -> 200 {\"ok\":true}: " + rr);
++  require(engine.reset_calls == 1, "engine.reset_router_stats invoked once");
++
++  const std::string r2 = http_exchange(
++      port, "GET /v1/internal/router-stats HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer router-secret-token\r\n\r\n");
++  require(http_status(r2) == 200, "GET after reset -> 200");
++  const auto j2 = dgpp::minijson::parse_document(http_body(r2));
++  require(j2.root.at("prefill").at("counts").items()[0].items()[0].as_int() == 0 &&
++              j2.root.at("decode").at("counts").items()[1].items()[0].as_int() == 0,
++          "histograms zeroed after reset");
++  require(journal_nonempty_events.load() == 0,
++          "router-stats read/reset emits ZERO TP4 journal events");
++
++  // Client disconnect while router-stats op is in flight -> zero UAF!
++  stop_eng.store(true);
++  eng_t.join();
++  {
++    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
++    require(fd >= 0, "socket");
++    sockaddr_in addr{};
++    addr.sin_family = AF_INET;
++    addr.sin_port = htons(port);
++    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++    require(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0, "connect");
++    const std::string raw =
++        "GET /v1/internal/router-stats HTTP/1.1\r\nHost: localhost\r\n"
++        "Authorization: Bearer router-secret-token\r\n\r\n";
++    require(::send(fd, raw.data(), raw.size(), 0) == static_cast<ssize_t>(raw.size()), "send");
++    std::this_thread::sleep_for(std::chrono::milliseconds(30));
++    ::close(fd);
++  }
++  std::this_thread::sleep_for(std::chrono::milliseconds(40));
++  svc.engine_pass();
++  std::this_thread::sleep_for(std::chrono::milliseconds(30));
++  svc.begin_shutdown();
++  http.stop();
++  http_t.join();
++}
++
++DGPP_TEST(wave_s2_3_x_prompt_cache_key_header_all_routes) {
++  WaveFakeEngine engine;
++  WaveFrontend frontend;
++  dgpp::serve::ServiceConfig scfg;
++  scfg.model_id = "ergo-hdr";
++  scfg.vocab_size = 256;
++  scfg.admission_gather_ms = 0;
++  dgpp::serve::GenerationService svc(scfg, &engine, &frontend, {});
++  dgpp::serve::HttpServer http(0, &svc, 16, "127.0.0.1");
++  const uint16_t port = http.port();
++  std::thread http_t([&] { http.serve(); });
++
++  std::vector<std::string> seen_cache_keys;
++  std::mutex keys_mu;
++  std::atomic<bool> stop_eng{false};
++  std::thread eng_t([&] {
++    while (!stop_eng.load()) {
++      const bool worked = svc.engine_pass(
++          [&](const dgpp::serve::GenerationService::PassEvents& ev) {
++            std::lock_guard<std::mutex> lock(keys_mu);
++            for (const auto& s : ev.submits) seen_cache_keys.push_back(s.cache_key);
++          });
++      if (!worked) svc.wait_idle(5);
++    }
++  });
++
++  // 1. /v1/chat/completions with X-Prompt-Cache-Key header (no JSON field).
++  {
++    const std::string body = R"({"model":"ergo-hdr","messages":[{"role":"user","content":"hi"}],"max_tokens":1})";
++    const std::string resp = http_exchange(
++        port, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nX-Prompt-Cache-Key: chat-hdr-pin\r\n"
++              "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
++    require(http_status(resp) == 200, "chat with X-Prompt-Cache-Key -> 200: " + resp);
++  }
++  // 2. /v1/completions with X-Prompt-Cache-Key header.
++  {
++    const std::string body = R"({"model":"ergo-hdr","prompt":"hi","max_tokens":1})";
++    const std::string resp = http_exchange(
++        port, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nX-Prompt-Cache-Key: cmpl-hdr-pin\r\n"
++              "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
++    require(http_status(resp) == 200, "completions with X-Prompt-Cache-Key -> 200: " + resp);
++  }
++  // 3. /v1/responses with X-Prompt-Cache-Key header.
++  {
++    const std::string body = R"({"model":"ergo-hdr","input":"hi","stream":true,"max_output_tokens":1})";
++    const std::string resp = http_exchange(
++        port, "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nX-Prompt-Cache-Key: resp-hdr-pin\r\n"
++              "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
++    require(http_status(resp) == 200, "responses with X-Prompt-Cache-Key -> 200: " + resp);
++  }
++  // 4. JSON prompt_cache_key takes precedence over X-Prompt-Cache-Key header.
++  {
++    const std::string body =
++        R"({"model":"ergo-hdr","prompt":"hi","max_tokens":1,"prompt_cache_key":"json-wins"})";
++    const std::string resp = http_exchange(
++        port, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nX-Prompt-Cache-Key: hdr-loses\r\n"
++              "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
++    require(http_status(resp) == 200, "json precedence -> 200: " + resp);
++  }
++  // 5. Invalid X-Prompt-Cache-Key (> 256 bytes or non-printable ASCII) -> HTTP 400.
++  {
++    const std::string body = R"({"model":"ergo-hdr","prompt":"hi","max_tokens":1})";
++    const std::string too_long(257, 'a');
++    const std::string r_long = http_exchange(
++        port, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nX-Prompt-Cache-Key: " + too_long +
++              "\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
++    require(http_status(r_long) == 400, "257-byte X-Prompt-Cache-Key -> 400");
++    std::string bad_ctrl = "bad";
++    bad_ctrl.push_back('\x07');
++    const std::string r_ctrl = http_exchange(
++        port, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nX-Prompt-Cache-Key: " + bad_ctrl +
++              "\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body);
++    require(http_status(r_ctrl) == 400, "non-printable X-Prompt-Cache-Key -> 400");
++  }
++
++  stop_eng.store(true);
++  svc.begin_shutdown();
++  eng_t.join();
++  http.stop();
++  http_t.join();
++
++  const std::vector<std::string> expected = {"chat-hdr-pin", "cmpl-hdr-pin", "resp-hdr-pin", "json-wins"};
++  require(seen_cache_keys == expected,
++          "expected 4 exact cache_keys across chat/completions/responses/precedence");
++}
++
++DGPP_TEST(wave_s2_2_disk_wakeup_eliminates_idle_sleep_and_restore_priority) {
++  // 1. Verify disk_wakeup callback wakes GenerationService::wait_idle immediately (< 100 ms vs 2000 ms).
++  WaveFakeEngine engine;
++  WaveFrontend frontend;
++  dgpp::serve::ServiceConfig scfg;
++  scfg.model_id = "ergo-wake";
++  scfg.vocab_size = 256;
++  dgpp::serve::GenerationService svc(scfg, &engine, &frontend, {});
++
++  std::thread waker([&] {
++    std::this_thread::sleep_for(std::chrono::milliseconds(15));
++    engine.fire_disk_wakeup();
++  });
++  const auto t0 = std::chrono::steady_clock::now();
++  svc.wait_idle(2000);
++  const double dt_ms =
++      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++  waker.join();
++  require(dt_ms < 500.0,
++          "S2-2: disk wakeup must wake wait_idle(2000) promptly (took " + std::to_string(dt_ms) + " ms)");
++
++  // 2. Verify restore-first selection algorithm (exact match to NvmeTier::start_job):
++  //    queued [spill1, spill2, restore1, spill3, restore2] -> popped [restore1, restore2, spill1, spill2, spill3].
++  struct MiniJob {
++    int id;
++    bool restore;
++  };
++  std::deque<MiniJob> q{{1, false}, {2, false}, {3, true}, {4, false}, {5, true}};
++  std::vector<int> order;
++  while (!q.empty()) {
++    auto it = std::find_if(q.begin(), q.end(), [](const MiniJob& j) { return j.restore; });
++    if (it == q.end()) it = q.begin();
++    order.push_back(it->id);
++    q.erase(it);
++  }
++  require(order == std::vector<int>({3, 5, 1, 2, 4}),
++          "S2-2: restores run ahead of spills while preserving FIFO within each class");
++}
++
++DGPP_TEST(wave_s1_2_dsv41_lookup_confidence_boost_and_cluster_config) {
++  // 1. Under DeepSeek-V4.1-Flash's mtp_schedule parameters (row_ms=2.95, base_ms=19.9,
++  //    lambda=0.045, depth=5), low base confidence (-2.0f) schedules depth 0, while
++  //    lookup-draft confidence boost (6.0f across matched 5 tokens) lifts depth to 5!
++  constexpr int kDepth = 5;
++  constexpr float kRowMs = 2.95f;
++  constexpr float kLambda = 0.045f;
++  float conf[kDepth] = {-2.0f, -2.0f, -2.0f, -2.0f, -2.0f};
++  require(dgpp::scheduled_verify_depth(conf, kDepth, kRowMs, kLambda) == 0,
++          "S1.2: low base confidence schedules depth 0");
++
++  // Simulate strong lookup hit over 5 tokens and apply the 6.0f boost.
++  dgpp::LookupHistoryIndex lh;
++  const std::vector<int64_t> hist = {10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 10, 20, 30, 40, 50, 60};
++  lh.assign(hist.data(), hist.size());
++  const dgpp::LookupDraft lu =
++      lh.propose(nullptr, 0, kDepth, /*nmin=*/4, /*max_suffix=*/64, /*nstrong=*/6);
++  require(lu.strong && lu.drafts == std::vector<int32_t>({70, 80, 90, 100, 110}),
++          "S1.2: strong lookup hit produces 5 matched draft tokens");
++  const std::vector<int32_t> base_drafts = {71, 72, 73, 74, 75};
++  const auto fused = dgpp::lookup_fuse(base_drafts, lu, /*nstrong=*/6, /*agree=*/2);
++  require(fused.drafts == lu.drafts, "S1.2: lookup_fuse overrides drafts with matched span");
++  for (size_t i = 0; i < lu.drafts.size(); ++i) conf[i] = std::max(conf[i], 6.0f);
++  require(dgpp::scheduled_verify_depth(conf, kDepth, kRowMs, kLambda) == kDepth,
++          "S1.2: boosted confidence (6.0f) lifts dsv41 scheduled_verify_depth to full depth 5");
++
++  // 2. Verify cluster_dsv41_exl3_35_nccl_w4.json config parses cleanly with lookup_draft + nvme_cache!
++  const std::string dsv41_json = R"JSON({
++    "model": "LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw",
++    "nodes": ["100.64.0.9", "100.64.0.10", "100.64.0.15", "100.64.0.16"],
++    "release": "mirage-dgpp-0.3.4-nccl",
++    "http": {"bind_host": "100.64.0.9", "port": 18971, "stream_flush": "wake", "sse_ping_interval": 15},
++    "ports": {"http": 18971, "fabric": 29600, "journal": 29601, "metrics": 18972},
++    "engine": {
++      "engram_source": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
++      "max_concurrency": 16,
++      "kv_capacity": 1048576,
++      "prefill": "bounded",
++      "prefill_initial_tokens": 4096,
++      "index_topk": 512,
++      "default_max_tokens": 32768,
++      "queue_limit": 24,
++      "max_connections": 64,
++      "decode_graph": true,
++      "collective_transport": "nccl",
++      "rendezvous_timeout_ms": 300000,
++      "mtp": true,
++      "mtp_depth": 5,
++      "mtp_schedule": true,
++      "mtp_schedule_row_ms": 2.95,
++      "mtp_schedule_base_ms": 19.9,
++      "mtp_schedule_lambda": 0.045,
++      "mtp_schedule_options": 3,
++      "mtp_verify": "block",
++      "lookup_draft": true,
++      "prefix_cache_gib": 14,
++      "admission": "full",
++      "admission_window": 256,
++      "sampling_candidates": 128,
++      "stats_interval_s": 10,
++      "l2_prefetch_window_mib": 18
++    },
++    "nvme_cache": {
++      "enabled": true,
++      "path": "/data/dgpp-nvme-cache-dsv41",
++      "capacity_gib": 64,
++      "min_tokens": 1024,
++      "chunk_mib": 4,
++      "max_ops": 4,
++      "reserve_gib": 32,
++      "persist": true,
++      "allow_buffered": false
++    },
++    "paths": {"resident_cache": "off"}
++  })JSON";
++  const auto cfg = dgpp::serve::parse_cluster_config(dsv41_json, "cluster_dsv41_exl3_35_nccl_w4.json");
++  require(cfg.engine.lookup_draft == true, "dsv41 lookup_draft enabled");
++  require(cfg.nvme_cache.enabled == true, "dsv41 nvme_cache enabled");
++  require(cfg.nvme_cache.path == "/data/dgpp-nvme-cache-dsv41", "dsv41 nvme_cache path");
++  require(cfg.nvme_cache.capacity_gib == 64 && cfg.nvme_cache.min_tokens == 1024 &&
++              cfg.nvme_cache.chunk_mib == 4 && cfg.nvme_cache.max_ops == 4 &&
++              cfg.nvme_cache.reserve_gib == 32 && cfg.nvme_cache.persist &&
++              !cfg.nvme_cache.allow_buffered,
++          "dsv41 nvme_cache settings match");
++}

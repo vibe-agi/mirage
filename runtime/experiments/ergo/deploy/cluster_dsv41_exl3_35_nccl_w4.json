@@ -40,12 +40,24 @@
     "mtp_schedule_lambda": 0.045,
     "mtp_schedule_options": 3,
     "mtp_verify": "block",
+    "lookup_draft": true,
     "prefix_cache_gib": 14,
     "admission": "full",
     "admission_window": 256,
     "sampling_candidates": 128,
     "stats_interval_s": 10,
     "l2_prefetch_window_mib": 18
+  },
+  "nvme_cache": {
+    "enabled": true,
+    "path": "/data/dgpp-nvme-cache-dsv41",
+    "capacity_gib": 64,
+    "min_tokens": 1024,
+    "chunk_mib": 4,
+    "max_ops": 4,
+    "reserve_gib": 32,
+    "persist": true,
+    "allow_buffered": false
   },
   "paths": {
     "resident_cache": "off"
