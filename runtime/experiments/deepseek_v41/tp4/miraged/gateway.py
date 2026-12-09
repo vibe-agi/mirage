@@ -17,6 +17,7 @@ inference frontend (GLM FP8 / GLM NVFP4 / DeepSeek V4.1 / EXL3) providing:
 """
 from __future__ import annotations
 
+import hashlib
 import hmac
 import http.client
 import json
@@ -391,6 +392,65 @@ def _is_mid_conversation(req_json: dict[str, Any] | None) -> bool:
         if role not in ("system", "developer"):
             non_sys += 1
     return non_sys >= 3
+
+
+def derive_head_prefix_cache_key(
+    tenant_id: str,
+    model_family: str,
+    req_json: dict[str, Any] | None,
+) -> str:
+    """Derive a stable S2.1 head-prefix cache key shared across main agent & spawned subagents.
+
+    Anchors strictly on stable system/developer instructions + tool definitions (never mutates prompt tokens),
+    so `dgpp-serve`'s `PrefixCache` + `DiskCache` pin and CoW-share the common system+tools prefix.
+    """
+    if not isinstance(req_json, dict):
+        return ""
+    existing = req_json.get("prompt_cache_key")
+    if isinstance(existing, str) and existing.strip():
+        return existing.strip()[:256]
+    parts: list[str] = []
+    # Anthropic `system` or OpenAI /v1/responses `instructions`
+    for sk in ("system", "instructions"):
+        sv = req_json.get(sk)
+        if isinstance(sv, str) and sv.strip():
+            parts.append(sv.strip())
+        elif isinstance(sv, list):
+            for blk in sv[:32]:
+                if isinstance(blk, str) and blk.strip():
+                    parts.append(blk.strip())
+                elif isinstance(blk, dict):
+                    txt = blk.get("text")
+                    if isinstance(txt, str) and txt.strip() and not txt.lstrip().startswith("x-anthropic-billing-header:"):
+                        parts.append(txt.strip())
+    # OpenAI system / developer leading messages
+    msgs = req_json.get("messages")
+    if isinstance(msgs, list):
+        for m in msgs[:4]:
+            if not isinstance(m, dict):
+                continue
+            if m.get("role") not in ("system", "developer"):
+                break
+            mc = m.get("content")
+            if isinstance(mc, str) and mc.strip():
+                parts.append(mc.strip())
+            elif isinstance(mc, list):
+                for blk in mc[:32]:
+                    if isinstance(blk, dict) and isinstance(blk.get("text"), str) and blk["text"].strip():
+                        parts.append(blk["text"].strip())
+    # Tool definitions (names + parameter schemas are identical across subagents)
+    tools = req_json.get("tools") or req_json.get("functions")
+    if isinstance(tools, list) and tools:
+        try:
+            parts.append(json.dumps(tools, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
+        except (TypeError, ValueError):
+            parts.append(f"tools:{len(tools)}")
+    if not parts:
+        return ""
+    h = hashlib.sha256("\n\x1f\n".join(parts).encode("utf-8")).hexdigest()[:16]
+    safe_tid = "".join(c if c.isalnum() or c in "-_." else "_" for c in (tenant_id or "shared"))[:32] or "shared"
+    safe_fam = "".join(c if c.isalnum() or c in "-_." else "_" for c in (model_family or "generic"))[:24] or "generic"
+    return f"mirage:{safe_tid}:{safe_fam}:{h}"
 
 
 def _inject_playbook_into_request(endpoint: str, req_json: dict[str, Any], playbook: str) -> bool:
@@ -861,6 +921,24 @@ def make_gateway_server(
                 method == "POST" and endpoint == "/v1/messages" and req_json is not None and prefer_translate
             )
 
+            is_dgpp_engine = bool(
+                model_family in ("ergo", "deepseek_v41")
+                or (isinstance(active_rcp, dict) and (active_rcp.get("deploy") or {}).get("metrics_path") == "/metrics/prometheus")
+            )
+            client_hdr_cache_key = (self.headers.get("X-Prompt-Cache-Key") or "").strip()[:256]
+            auto_cache_key = ""
+            if is_inference and req_json is not None:
+                auto_cache_key = client_hdr_cache_key or derive_head_prefix_cache_key(eff_tid, model_family, req_json)
+                if (
+                    auto_cache_key
+                    and is_dgpp_engine
+                    and not translate_anthropic
+                    and endpoint in ("/v1/chat/completions", "/v1/completions", "/v1/responses")
+                    and not req_json.get("prompt_cache_key")
+                ):
+                    req_json["prompt_cache_key"] = auto_cache_key
+                    body_bytes = json.dumps(req_json, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
             def _build_upstream_payload(do_translate: bool) -> tuple[str, bytes]:
                 if do_translate and req_json is not None:
                     oai_req = anthropic_to_openai_request(
@@ -868,6 +946,8 @@ def make_gateway_server(
                         default_model=served_model or req_model,
                         override_model=upstream_model or served_model,
                     )
+                    if auto_cache_key and is_dgpp_engine and not oai_req.get("prompt_cache_key"):
+                        oai_req["prompt_cache_key"] = auto_cache_key
                     return (
                         "/v1/chat/completions",
                         json.dumps(oai_req, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
@@ -883,6 +963,8 @@ def make_gateway_server(
             fwd_headers["X-Mirage-Learning-Mode"] = learning_mode
             if learning_mode != "off":
                 fwd_headers["X-Mirage-Tenant"] = eff_tid
+            if auto_cache_key and not client_hdr_cache_key:
+                fwd_headers["X-Prompt-Cache-Key"] = auto_cache_key
             up_key = gw.upstream_key()
             if up_key:
                 fwd_headers["Authorization"] = f"Bearer {up_key}"

@@ -647,6 +647,8 @@ def make_handler(daemon: MirageDaemon):
                     "telemetry": daemon.evolution.telemetry_summary(family, tenant_id=tid),
                     "memories": daemon.expert_memory.summary(tid),
                     "runtime_adapters": daemon.dspark_runtime_status() if family == "ergo" else {"supported": False},
+                    "router_stats": daemon.router_telemetry.build_readiness_report(model_family=family),
+                    "rsi_runs": daemon.trajectory_rsi.list_runs(tenant_id=tid, limit=10),
                     "tenants": daemon.tenants.list_tenants(),
                     "runs": daemon.evolution.list_runs(tenant_id=None if (query.get("all_tenants") or ["1"])[0] == "1" else tid, limit=30),
                     "watchdogs": daemon.evolution.list_watchdogs(limit=20),
@@ -890,6 +892,65 @@ def make_handler(daemon: MirageDaemon):
                     actor=body.get("actor", "operator"),
                 )
                 return 200, {"watchdog": wd}
+
+            # --- S3.1 MoE Router Telemetry & Usage-Aware Readiness ---
+            if method == "GET" and path == "/api/router-stats":
+                fam = (query.get("model_family") or ["ergo"])[0]
+                inc_plan = (query.get("include_plan") or ["0"])[0] in ("1", "true", "yes")
+                return 200, {
+                    "router_stats": daemon.router_telemetry.build_readiness_report(
+                        model_family=fam,
+                        include_bitwidth_plan=inc_plan,
+                    )
+                }
+
+            if method == "POST" and path == "/api/router-stats/poll":
+                return 200, {"poll": daemon.router_telemetry.poll_runtime()}
+
+            if method == "POST" and path == "/api/router-stats/ingest":
+                pref = body.get("prefill") if isinstance(body.get("prefill"), dict) else {}
+                dec = body.get("decode") if isinstance(body.get("decode"), dict) else {}
+                res = daemon.router_telemetry.ingest_snapshot(
+                    model_family=str(body.get("model_family") or "ergo"),
+                    num_moe_layers=int(body.get("num_moe_layers") or 0),
+                    num_experts=int(body.get("num_experts") or 0),
+                    prefill_counts=pref.get("counts") or body.get("prefill_counts") or [],
+                    prefill_weight_sums=pref.get("weight_sums") or body.get("prefill_weight_sums") or [],
+                    decode_counts=dec.get("counts") if dec.get("counts") is not None else body.get("decode_counts"),
+                    decode_weight_sums=dec.get("weight_sums") if dec.get("weight_sums") is not None else body.get("decode_weight_sums"),
+                    source=str(body.get("source") or "offline_scan"),
+                    topk=int(body.get("topk") or 8),
+                )
+                return 201, {"window": res}
+
+            if method == "POST" and path == "/api/router-stats/import-logs":
+                recs = body.get("records")
+                src_path = body.get("source_path")
+                if recs is not None and not isinstance(recs, list):
+                    raise ValueError("records must be a JSON list")
+                res = daemon.router_telemetry.import_historical_agent_logs(
+                    records=recs,
+                    source_path=str(src_path) if src_path else None,
+                    allowed_roots=[daemon.data_dir],
+                    label=str(body.get("label") or "agent_logs"),
+                )
+                return 201, {"import": res}
+
+            # --- S4.1 Trajectory-Level Regularized RSI ---
+            if method == "GET" and path == "/api/evolution/rsi":
+                tid = (query.get("tenant_id") or [None])[0]
+                limit = int((query.get("limit") or ["20"])[0])
+                return 200, {"rsi_runs": daemon.trajectory_rsi.list_runs(tenant_id=tid, limit=limit)}
+
+            if method == "POST" and path == "/api/evolution/rsi/run":
+                tid = str(body.get("tenant_id") or "shared")
+                res = daemon.run_trajectory_rsi(
+                    tenant_id=tid,
+                    dry_run=bool(body.get("dry_run", False)),
+                    max_traces=int(body.get("max_traces", 2000)),
+                    actor=str(body.get("actor") or "operator"),
+                )
+                return 200, {"rsi": res}
 
             # --- Audit ---
             if method == "GET" and path == "/api/audit":

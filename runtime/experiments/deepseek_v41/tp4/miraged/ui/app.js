@@ -1212,6 +1212,53 @@
         </div>
       </div>` : "";
 
+    const rstats = evo.router_stats || {};
+    const rTiers = rstats.tiers || {};
+    const rMem = rstats.memory_ledger || {};
+    const rStatusPill = rstats.drift_alert
+      ? '<span class="pill warn">热专家漂移 · 建议重打包</span>'
+      : rstats.ready_for_repack
+      ? '<span class="pill ok">分布已收敛 · 可生成 S3.2 混合精度包</span>'
+      : `<span class="pill">冷启动采集中 (${fmtNum(rstats.token_progress_pct || 0, 1)}%)</span>`;
+    const routerCardHtml = activeFamily === "ergo" ? `
+      <div class="card" style="border-color:rgba(56,189,248,.32)">
+        <div class="card-head">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <h2>S3.1 MoE 热专家遥测 &amp; Usage-Aware 混合精度就绪度</h2>
+            ${rStatusPill}
+          </div>
+          <div class="chip-row" style="margin:0">
+            <button class="btn" type="button" id="btn-router-poll">立即采集一次</button>
+          </div>
+        </div>
+        <div class="kpi-row" style="margin-bottom:8px">
+          <div class="kpi"><div class="label">已观测 Tokens</div><div class="val">${fmtTokens(rstats.observed_tokens || 0)}</div><div class="sub">门槛 ${fmtTokens(rstats.min_tokens_threshold || 10000000)} · ${esc(rstats.windows || 0)} 窗口</div></div>
+          <div class="kpi"><div class="label">Top-20% 窗口收敛度</div><div class="val">${rstats.top20_jaccard != null ? `${fmtNum(rstats.top20_jaccard * 100, 1)}%` : "待 2 窗口"}</div><div class="sub">目标 ≥ ${fmtNum((rstats.jaccard_threshold || 0.9) * 100, 0)}%</div></div>
+          <div class="kpi"><div class="label">热/温/冷 流量占比</div><div class="val">${rTiers.tier_a_hot ? `${fmtNum(rTiers.tier_a_hot.traffic_share_pct, 1)}% / ${fmtNum(rTiers.tier_b_warm.traffic_share_pct, 1)}% / ${fmtNum(rTiers.tier_c_cold.traffic_share_pct, 1)}%` : "—"}</div><div class="sub">4bpw(20%) · 3bpw(30%) · 2bpw(50%)</div></div>
+          <div class="kpi"><div class="label">预计净省内存</div><div class="val" style="color:var(--ok)">${rMem.est_saved_gib_per_rank != null ? `-${fmtNum(rMem.est_saved_gib_per_rank, 1)} GiB/卡` : "—"}</div><div class="sub">${rMem.est_saved_gib_cluster != null ? `全集群 -${fmtNum(rMem.est_saved_gib_cluster, 1)} GiB · 解锁 ${esc(rMem.est_unlocked_concurrency || 6)}+ 并发` : "冷启动期不动原版 3.08bpw"}</div></div>
+        </div>
+      </div>` : "";
+
+    const rsiRuns = evo.rsi_runs || [];
+    const lastRsi = rsiRuns[0] || null;
+    const rsiCardHtml = `
+      <div class="card" style="border-color:rgba(46,204,113,.30)">
+        <div class="card-head">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <h2>S4.1 轨迹级正则化 RSI（多轮纠错复盘 · Dream-RSI 留出回放门禁）</h2>
+            <span class="pill ok">0% 权重漂移 · 0% KV 失效</span>
+          </div>
+          <div class="chip-row" style="margin:0">
+            <button class="btn primary" type="button" id="btn-run-rsi" ${activeTenantObj && activeTenantObj.learning_mode === "off" ? "disabled" : ""}>立即复盘轨迹 (${esc(activeTenant)})</button>
+          </div>
+        </div>
+        <div class="muted" style="font-size:12px">
+          ${lastRsi
+            ? `最近复盘（${esc(lastRsi.rsi_run_id)}）：分析 <strong>${esc(lastRsi.trajectories_total || 0)} 条会话轨迹</strong>（留出 ${esc(lastRsi.heldout_trajectories || 0)} 条）· 挖掘候选 ${esc(lastRsi.candidates_mined || 0)} 条 · 通过门禁生成提案 <strong>${esc(lastRsi.proposals_created || 0)} 条</strong> · 过期零命中规则 ${esc((lastRsi.stale_memory_ids || []).length)} 条`
+            : "点击右侧按钮离线复盘该租户的多轮 TraceVault 历史轨迹，自动从工具报错→修复闭环与用户纠偏中提炼规则，并经留出集门禁验证后写入上方 Playbook 审核表。"}
+        </div>
+      </div>`;
+
     const runRows = (evo.runs || []).map((r) => {
       const pe = r.paired_eval || {};
       const evMode = pe.eval_mode || "";
@@ -1349,6 +1396,8 @@
       </div>
 
       ${rtAdapterCardHtml}
+      ${routerCardHtml}
+      ${rsiCardHtml}
 
       <div class="card">
         <div class="card-head">
@@ -1906,6 +1955,36 @@
         }
       };
     });
+    const pollRouterBtn = $("#btn-router-poll");
+    if (pollRouterBtn) {
+      pollRouterBtn.onclick = async () => {
+        pollRouterBtn.disabled = true;
+        try {
+          const res = await apiWrite("POST", "/api/router-stats/poll", {});
+          const st = res.poll || {};
+          toast(st.supported ? `热专家遥测采集完成（增量命中 ${st.delta_hits || 0}）` : `引擎暂未返回热专家遥测（${st.error || "非 Ergo 引擎"}）`);
+          await refreshAll({ forceRender: true });
+        } catch (e) {
+          toast(e.message);
+          pollRouterBtn.disabled = false;
+        }
+      };
+    }
+    const runRsiBtn = $("#btn-run-rsi");
+    if (runRsiBtn) {
+      runRsiBtn.onclick = async () => {
+        runRsiBtn.disabled = true;
+        try {
+          const res = await apiWrite("POST", "/api/evolution/rsi/run", { tenant_id: activeTenant, actor: "studio" });
+          const r = res.rsi || {};
+          toast(`轨迹 RSI 复盘完成：分析 ${r.trajectories_total || 0} 条轨迹，新增 ${r.proposals_created || 0} 条门禁通过规则`);
+          await refreshAll({ forceRender: true });
+        } catch (e) {
+          toast(e.message);
+          runRsiBtn.disabled = false;
+        }
+      };
+    }
     document.querySelectorAll("[data-tenant-select]").forEach((btn) => {
       btn.onclick = async () => {
         state.evoTenant = btn.dataset.tenantSelect;

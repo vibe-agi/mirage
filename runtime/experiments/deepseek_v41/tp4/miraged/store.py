@@ -17,7 +17,7 @@ import time
 import uuid
 from typing import Any, Iterator
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 TIER_RETENTION_S = {
     "t0": 24 * 3600,        # raw (~10 s) kept 24 h (only written in 'standard' mode)
@@ -388,6 +388,31 @@ CREATE TABLE IF NOT EXISTS session_playbook_pins (
     PRIMARY KEY (tenant_id, session_id)
 );
 CREATE INDEX IF NOT EXISTS idx_session_playbook_pins_ts ON session_playbook_pins(updated_ts DESC);
+
+CREATE TABLE IF NOT EXISTS router_expert_windows (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    window_id TEXT UNIQUE NOT NULL,
+    ts REAL NOT NULL,
+    model_family TEXT NOT NULL,
+    source TEXT NOT NULL,
+    num_moe_layers INTEGER NOT NULL,
+    num_experts INTEGER NOT NULL,
+    prefill_tokens INTEGER NOT NULL DEFAULT 0,
+    decode_tokens INTEGER NOT NULL DEFAULT 0,
+    payload_zlib BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_router_windows_family_ts ON router_expert_windows(model_family, ts DESC);
+
+CREATE TABLE IF NOT EXISTS rsi_runs (
+    rsi_run_id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    ts REAL NOT NULL,
+    trajectories_total INTEGER NOT NULL DEFAULT 0,
+    candidates_mined INTEGER NOT NULL DEFAULT 0,
+    proposals_created INTEGER NOT NULL DEFAULT 0,
+    summary_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rsi_runs_tenant_ts ON rsi_runs(tenant_id, ts DESC);
 """
 
 

@@ -37,10 +37,12 @@ from .pricing import (
     resolve_price_entry,
     seed_default_aliases,
 )
+from .router_telemetry import RouterTelemetryManager
 from .runtime import ClusterRuntime, HttpFn, RemoteFn, RuntimeSwitchError
 from .store import MirageStore
 from .telemetry import HealthPoller, HostDeriver, HostProbeStream, evaluate_alerts, http_get
 from .tenants import TenantManager
+from .trajectory_rsi import TrajectoryRSIEngine
 
 
 class MirageDaemon:
@@ -108,6 +110,14 @@ class MirageDaemon:
         self.jobs = JobEngine(self.store, self.leases, log_dir=log_dir, events=self.events, clock=clock)
         self.traces = TraceVault(os.path.join(self.data_dir, "traces"), self.evolution)
         self.expert_memory = ExpertMemoryStore(self.store, clock=clock, on_event=self.events.publish)
+        self.router_telemetry = RouterTelemetryManager(
+            self.store,
+            data_dir=self.data_dir,
+            runtime_base_url=str(cluster.get("frontend") or "127.0.0.1:18971"),
+            api_key_fn=self._upstream_api_key,
+            clock=clock,
+        )
+        self.trajectory_rsi = TrajectoryRSIEngine(self.store, self.expert_memory, clock=clock)
         self.dspark_runtime = DsparkRuntimeClient(
             str(cluster.get("frontend") or "127.0.0.1:18971"),
             api_key_fn=self._upstream_api_key,
@@ -225,6 +235,12 @@ class MirageDaemon:
                     self.reconcile_dspark_adapters()
                 except Exception:
                     pass
+                try:
+                    rcp = self.detect_active_recipe()
+                    if rcp and rcp.get("model_family") == "ergo":
+                        self.router_telemetry.poll_runtime()
+                except Exception:
+                    pass
             ticks += 1
             self._stop.wait(timeout=max(1.0, self.interval_s))
 
@@ -313,7 +329,34 @@ class MirageDaemon:
         self.dspark_runtime = client
         self.evaluator.runtime_client = client
         self._dspark_runtime_custom = True
+        if hasattr(client, "base_url"):
+            self.router_telemetry.runtime_base_url = client.base_url
         self._invalidate_dspark_status_cache()
+
+    def run_trajectory_rsi(
+        self,
+        *,
+        tenant_id: str = "shared",
+        dry_run: bool = False,
+        max_traces: int = 2000,
+        actor: str = "operator",
+    ) -> dict[str, Any]:
+        """Run an offline S4.1 Trajectory RSI cycle over a tenant's TraceVault traces."""
+        tid = (str(tenant_id) or "shared").strip() or "shared"
+        if tid != "shared":
+            t_rec = self.tenants.get(tid)
+            if t_rec is None:
+                raise KeyError(f"tenant not found: {tid}")
+            if t_rec.get("learning_mode") == "off":
+                raise ValueError(f"tenant '{tid}' has learning_mode=off; enable isolated or shared first")
+            if t_rec.get("learning_mode") == "shared":
+                tid = "shared"
+        per_bucket = max(10, min(int(max_traces), 5000) // 4)
+        all_traces: list[dict[str, Any]] = []
+        for fam in ("ergo", "deepseek_v41", "glm53_flash", "generic"):
+            for sp in ("train_pool", "recent_heldout"):
+                all_traces.extend(self.traces.read_split(tid, fam, sp, limit=per_bucket))
+        return self.trajectory_rsi.run_cycle(tenant_id=tid, traces=all_traces, dry_run=dry_run, actor=actor)
 
     def _dspark_runtime_enabled(self) -> bool:
         return bool(self.collect or self._dspark_runtime_custom)
