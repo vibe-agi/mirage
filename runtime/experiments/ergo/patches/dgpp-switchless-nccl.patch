@@ -32,7 +32,7 @@ index 67ed7cb..334bcf0 100644
                                          dgpp_net dgpp_serve Threads::Threads)
  target_compile_definitions(unit_tests PRIVATE DGPP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 diff --git a/apps/dgpp_serve.cpp b/apps/dgpp_serve.cpp
-index 91c43a9..ad32e0f 100644
+index 91c43a9..c6cedb9 100644
 --- a/apps/dgpp_serve.cpp
 +++ b/apps/dgpp_serve.cpp
 @@ -69,6 +69,7 @@
@@ -248,7 +248,37 @@ index 91c43a9..ad32e0f 100644
      DGPP_LOG_ERROR(
          "engine.runtime_adapters requires BF16/FP8 KV, checkpoint/BF12 weights, checkpoint "
          "attention, no external/lookup drafts or NVMe cache, and the default "
-@@ -4188,6 +4258,8 @@ int main(int argc, char** argv) {
+@@ -4134,6 +4204,13 @@ int main(int argc, char** argv) {
+     const size_t kNvmeChunkBytes = static_cast<size_t>(nvme_cache_chunk_mib) << 20;
+     const size_t nvme_staging_bytes = nvme_cache ? dgpp::nvme_tier_staging_bytes(kNvmeChunkBytes) : 0;
+     dgpp::serve::NvmeCachePlan nvme_plan;
++    const auto* ergo_family = dynamic_cast<const ErgoFamily*>(family.get());
++    const std::string ergo_bits_tag =
++        (ergo_family && ergo_family->cfg.per_expert_bits_hash() != 0)
++            ? std::format(" ergo_bits={:#018x}", ergo_family->cfg.per_expert_bits_hash())
++            : std::string();
++    const std::string nvme_config_digest =
++        ergo_bits_tag.empty() ? config_digest : dgpp::serve::config_digest(effective_config + ergo_bits_tag);
+     // The binding a slab that outlives the process is kept under: the
+     // binary (a release may lay a block's planes out differently at the
+     // same byte count, or compute its KV differently), the checkpoint, the
+@@ -4142,7 +4219,7 @@ int main(int argc, char** argv) {
+     const std::string nvme_binding =
+         nvme_cache && nvme_cache_persist
+             ? dgpp::serve::nvme_cache_binding(
+-                  DGPP_VERSION, config_digest, ckpt, family->cache_block_bytes(world, mtp && graph_world),
++                  DGPP_VERSION, nvme_config_digest, ckpt, family->cache_block_bytes(world, mtp && graph_world),
+                   snapshot_bytes, nvme_cache_gib, block_tokens, world, nvme_cache_reuse_binding)
+             : std::string();
+     if (nvme_cache) {
+@@ -4181,13 +4258,14 @@ int main(int argc, char** argv) {
+             : 0;
+     // Every sharded MoE fold records a gather as well. Preserve the entire
+     // ordinary graph budget, including the drafter and sampling collectives.
+-    const auto* ergo_family = dynamic_cast<const ErgoFamily*>(family.get());
+     const int route_graph_nodes =
+         ergo_token_owned_decode && ergo_family && decode_graph && graph_batch_min_live > 1 && max_concurrency > 1 &&
+                 decode_rows >= 3 && world == 4 && collective_transport == "flag" &&
                  dgpp::net::configured_lane_devices().size() == 2
              ? ergo_family->cfg.num_moe_layers()
              : 0;
@@ -257,7 +287,7 @@ index 91c43a9..ad32e0f 100644
      const int extra_graph_nodes = adapter_graph_nodes + route_graph_nodes;
      const size_t extra_graph_bytes =
          static_cast<size_t>(extra_graph_nodes) * dgpp::net::kBusMaxGraphVariants *
-@@ -4246,9 +4318,20 @@ int main(int argc, char** argv) {
+@@ -4246,9 +4324,20 @@ int main(int argc, char** argv) {
        const int variants = dgpp::scheduled_graph_variants(max_concurrency, depth, decode_rows, options,
                                                            mtp_schedule && mtp_schedule_per_request, &shared_rows);
        const int mixed = dgpp::scheduled_mixed_graph_variants(max_concurrency, depth, decode_rows, options);
@@ -281,7 +311,7 @@ index 91c43a9..ad32e0f 100644
        DGPP_LOG_INFO("rank {}: the decode graphs in the memory plan's engine item: {} variants and {} for steps that "
                      "also prefill, {}",
                      rank, variants, mixed, gib(static_cast<double>(graph_bytes)));
-@@ -4339,9 +4422,11 @@ int main(int argc, char** argv) {
+@@ -4339,9 +4428,11 @@ int main(int argc, char** argv) {
      // journal record are identical on every rank. Peers keep no tokenizer
      // otherwise (records carry ids); this table is the one thing of it
      // they need.
@@ -293,7 +323,7 @@ index 91c43a9..ad32e0f 100644
        // The DSML tag spelling is the family's (the two DeepSeek families
        // share the tag token; the tokenizer cannot tell them apart).
        // Ergo's markers are control tokens its format names, not markers a
-@@ -4367,6 +4452,16 @@ int main(int argc, char** argv) {
+@@ -4367,6 +4458,16 @@ int main(int argc, char** argv) {
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
        return v;
      }();
@@ -306,11 +336,11 @@ index 91c43a9..ad32e0f 100644
 +      return 1;
 +    }
 +    const std::string warm_config_digest = dgpp::serve::config_digest(
-+        effective_config + std::format(" tok_vh={:#018x}", tokenizer_vocab_hash));
++        effective_config + std::format(" tok_vh={:#018x}", tokenizer_vocab_hash) + ergo_bits_tag);
      const auto boot_s = [&] {
        return std::chrono::duration<double>(
                   std::chrono::steady_clock::now() - t_boot)
-@@ -4377,6 +4472,7 @@ int main(int argc, char** argv) {
+@@ -4377,6 +4478,7 @@ int main(int argc, char** argv) {
      knobs.http_port = port;
      knobs.tokenizer_word_cache_entries = tokenizer_word_cache_entries;
      knobs.http_bind = http_bind;
@@ -318,7 +348,7 @@ index 91c43a9..ad32e0f 100644
      knobs.http_max_body_bytes = http_max_body_bytes;
      knobs.sse_ping_interval = sse_ping_interval;
      knobs.stream_flush = stream_flush;
-@@ -4433,9 +4529,11 @@ int main(int argc, char** argv) {
+@@ -4433,9 +4535,11 @@ int main(int argc, char** argv) {
          if (bulk_inflight >= 0) bus_options.bulk_inflight_per_lane = bulk_inflight;
          bus_options.latency_transport = collective_transport == "write"  ? dgpp::net::BusLatencyTransport::kWrite
                                          : collective_transport == "flag" ? dgpp::net::BusLatencyTransport::kFlag
@@ -331,7 +361,7 @@ index 91c43a9..ad32e0f 100644
          bus = std::make_unique<dgpp::net::CollectiveBus>(bus_options);
          std::string err;
          if (!bus->start(&err))
-@@ -4553,17 +4651,22 @@ int main(int argc, char** argv) {
+@@ -4553,17 +4657,22 @@ int main(int argc, char** argv) {
                                             : "no previous index every rank holds; explicit reuse refused"));
                  eng->disk_adopt(adopt);
                }
@@ -357,7 +387,7 @@ index 91c43a9..ad32e0f 100644
            return ok;
          };
          if (decode_graph) {
-@@ -4597,11 +4700,27 @@ int main(int argc, char** argv) {
+@@ -4597,11 +4706,27 @@ int main(int argc, char** argv) {
            graph_engine->set_block_verify(mtp_verify == "block");
            graph_engine->set_decode_pdl(decode_pdl);
            graph_engine->set_prefill_group(prefill_group);
@@ -388,7 +418,7 @@ index 91c43a9..ad32e0f 100644
            if (lookup_tail > 0)
              DGPP_LOG_INFO("rank {}: lookup tail mode: {} extra verify rows past the MTP block (fewer batch "
                            "slots for a longer block while copying)",
-@@ -4688,6 +4807,7 @@ int main(int argc, char** argv) {
+@@ -4688,6 +4813,7 @@ int main(int argc, char** argv) {
            knobs.admission = dgpp::serve::resolve_prefill_policy(
                knobs.admission, *engine, prefill_early_admission_override);
            peer_policy = knobs.admission;
@@ -396,7 +426,7 @@ index 91c43a9..ad32e0f 100644
            enable_nvme_cache(engine.get());
            // The eager fabric path exchanges the warm record too: it
            // carries the admission policy (no capture to start here).
-@@ -4699,7 +4819,7 @@ int main(int argc, char** argv) {
+@@ -4699,7 +4825,7 @@ int main(int argc, char** argv) {
            }
          }
  
@@ -405,7 +435,7 @@ index 91c43a9..ad32e0f 100644
            // The configuration check: this rank would run a
            // different world than rank 0 — a different model, world size,
            // fabric port or engine knob. The op streams could never agree;
-@@ -4708,7 +4828,7 @@ int main(int argc, char** argv) {
+@@ -4708,7 +4834,7 @@ int main(int argc, char** argv) {
            DGPP_LOG_ERROR(
                "rank {}: configuration differs from rank 0's (digest {} vs {}); "
                "this rank runs: {} — refusing to serve",
@@ -414,7 +444,7 @@ index 91c43a9..ad32e0f 100644
            return 1;
          }
          if (rank != 0) {
-@@ -4824,6 +4944,7 @@ int main(int argc, char** argv) {
+@@ -4824,6 +4950,7 @@ int main(int argc, char** argv) {
          &grammar_vocab, prefix_slots);
      knobs.admission = dgpp::serve::resolve_prefill_policy(
          knobs.admission, *engine, prefill_early_admission_override);
@@ -4818,21 +4848,23 @@ index b1c6a8a..008640a 100644
  
  }  // namespace dgpp
 diff --git a/src/kernels/exl3_moe_rows.hpp b/src/kernels/exl3_moe_rows.hpp
-index 389059e..edf7d7c 100644
+index 389059e..8d39b1b 100644
 --- a/src/kernels/exl3_moe_rows.hpp
 +++ b/src/kernels/exl3_moe_rows.hpp
-@@ -22,8 +22,10 @@
+@@ -22,8 +22,12 @@
  //   down  out = bf16(rot_out(xh_act . w_down))
  // act rows are written by POSITION of the order (the down rotation reads
  // them there), out rows at their LOGICAL slots.
 +#include <algorithm>
  #include <cstddef>
  #include <cstdint>
++#include <stdexcept>
++#include <string>
 +#include <vector>
  
  #include <cuda_runtime.h>
  
-@@ -31,24 +33,122 @@
+@@ -31,24 +35,126 @@
  
  namespace dgpp {
  
@@ -4912,7 +4944,11 @@ index 389059e..edf7d7c 100644
 +  for (int e = 0; e < num_experts; ++e) {
 +    if (segs[e].rows <= 0) continue;
 +    const int b = bits_of(e);
-+    if (b >= 2 && b <= 8) seen_mask = static_cast<uint16_t>(seen_mask | static_cast<uint16_t>(1u << b));
++    if (!((b >= 2 && b <= 6) || b == 8)) {
++      throw std::invalid_argument("partition_moe_segments_by_bits: unsupported expert width " +
++                                  std::to_string(b) + " for expert " + std::to_string(e));
++    }
++    seen_mask = static_cast<uint16_t>(seen_mask | static_cast<uint16_t>(1u << b));
 +  }
 +  for (int b = 2; b <= 8; ++b) {
 +    if ((seen_mask & static_cast<uint16_t>(1u << b)) == 0) continue;
@@ -5516,10 +5552,35 @@ index 51b8462..7a15df8 100644
    return out;
  }
 diff --git a/src/models/ergo/config.cpp b/src/models/ergo/config.cpp
-index 9f686e1..d060461 100644
+index 9f686e1..9abdeb9 100644
 --- a/src/models/ergo/config.cpp
 +++ b/src/models/ergo/config.cpp
-@@ -140,6 +140,72 @@ std::vector<int> width_or_list(const minijson::Value& widths, std::string_view f
+@@ -114,10 +114,9 @@ std::vector<int> width_list(const minijson::Value& widths, std::string_view fiel
+   if (!f->is_array() || static_cast<int>(f->items().size()) != layers) reject(name, "must list one width per layer");
+   std::vector<int> out;
+   for (const auto& item : f->items()) {
+-    if (!item.is_number()) reject(name, "non-numeric element");
++    if (item.kind() != minijson::Value::Kind::Int) reject(name, "an EXL3 width must be an integer from 2 to 8");
+     const int64_t b = item.as_int();
+-    if (static_cast<double>(b) != item.as_double() || b < 2 || b > 8)
+-      reject(name, "an EXL3 width must be an integer from 2 to 8");
++    if (b < 2 || b > 8) reject(name, "an EXL3 width must be an integer from 2 to 8");
+     out.push_back(static_cast<int>(b));
+   }
+   return out;
+@@ -127,9 +126,9 @@ int width(const minijson::Value& widths, std::string_view field) {
+   const minijson::Value* f = present(widths, field);
+   const std::string name = "quantization_config.widths." + std::string(field);
+   if (!f) reject(name, "missing");
+-  if (!f->is_number()) reject(name, "not a number");
++  if (f->kind() != minijson::Value::Kind::Int) reject(name, "an EXL3 width must be an integer from 2 to 8");
+   const int64_t b = f->as_int();
+-  if (static_cast<double>(b) != f->as_double() || b < 2 || b > 8) reject(name, "an EXL3 width must be an integer from 2 to 8");
++  if (b < 2 || b > 8) reject(name, "an EXL3 width must be an integer from 2 to 8");
+   return static_cast<int>(b);
+ }
+ 
+@@ -140,6 +139,81 @@ std::vector<int> width_or_list(const minijson::Value& widths, std::string_view f
    return std::vector<int>(static_cast<size_t>(layers), width(widths, field));
  }
  
@@ -5547,15 +5608,25 @@ index 9f686e1..d060461 100644
 +  for (int i = 0; i < rows; ++i) {
 +    const int layer = layer_offset + i;
 +    const minijson::Value& row = arr.items()[static_cast<size_t>(i)];
-+    if (!row.is_array()) reject(field, std::format("row {} (layer {}) is not an array", i, layer));
 +    if (!c.is_moe_layer(layer)) {
-+      // Dense layer row in a full-layer table: allow empty or valid num_experts entries.
-+      if (!row.items().empty() && static_cast<int>(row.items().size()) != c.num_experts) {
++      // Dense layer row in a full-layer table: allow null, empty array, or valid num_experts widths.
++      if (row.is_null()) continue;
++      if (!row.is_array())
++        reject(field, std::format("dense layer {} row must be null or an array", layer));
++      if (row.items().empty()) continue;
++      if (static_cast<int>(row.items().size()) != c.num_experts) {
 +        reject(field, std::format("dense layer {} row must be empty or have {} entries, got {}", layer, c.num_experts,
 +                                  row.items().size()));
 +      }
++      for (int e = 0; e < c.num_experts; ++e) {
++        const minijson::Value& item = row.items()[static_cast<size_t>(e)];
++        if (item.kind() != minijson::Value::Kind::Int || !valid_per_expert_exl3_width(item.as_int())) {
++          reject(field, std::format("dense layer {} expert {} must be an integer width in {{2,3,4,5,6,8}}", layer, e));
++        }
++      }
 +      continue;
 +    }
++    if (!row.is_array()) reject(field, std::format("row {} (layer {}) is not an array", i, layer));
 +    if (static_cast<int>(row.items().size()) != c.num_experts) {
 +      reject(field, std::format("layer {} must list {} expert widths, got {}", layer, c.num_experts,
 +                                row.items().size()));
@@ -5564,12 +5635,11 @@ index 9f686e1..d060461 100644
 +    layer_bits.reserve(static_cast<size_t>(c.num_experts));
 +    for (int e = 0; e < c.num_experts; ++e) {
 +      const minijson::Value& item = row.items()[static_cast<size_t>(e)];
-+      if (!item.is_number())
-+        reject(field, std::format("layer {} expert {} is not a number", layer, e));
++      if (item.kind() != minijson::Value::Kind::Int)
++        reject(field, std::format("layer {} expert {} must be an integer width in {{2,3,4,5,6,8}}", layer, e));
 +      const int64_t b = item.as_int();
-+      if (static_cast<double>(b) != item.as_double() || !valid_per_expert_exl3_width(b)) {
-+        reject(field, std::format("layer {} expert {} width {} is unsupported (allowed: 2, 3, 4, 5, 6, 8)", layer, e,
-+                                  item.as_double()));
++      if (!valid_per_expert_exl3_width(b)) {
++        reject(field, std::format("layer {} expert {} width {} is unsupported (allowed: 2, 3, 4, 5, 6, 8)", layer, e, b));
 +      }
 +      layer_bits.push_back(static_cast<int>(b));
 +    }
@@ -5592,7 +5662,7 @@ index 9f686e1..d060461 100644
  void parse_quantization(const minijson::Value& root, ErgoConfig& c) {
    const minijson::Value* qc = present(root, "quantization_config");
    if (!qc)
-@@ -157,8 +223,29 @@ void parse_quantization(const minijson::Value& root, ErgoConfig& c) {
+@@ -157,8 +231,29 @@ void parse_quantization(const minijson::Value& root, ErgoConfig& c) {
    if (!widths || !widths->is_object()) reject("quantization_config.widths", "missing");
    c.dense_layer_bits = width_or_list(*widths, "dense", c.num_hidden_layers);
    c.head_bits = width(*widths, "head");
@@ -5624,55 +5694,59 @@ index 9f686e1..d060461 100644
  }
  
  }  // namespace
-@@ -260,8 +347,103 @@ ErgoConfig ErgoConfig::from_json_file(const std::string& path) {
+@@ -260,8 +355,107 @@ ErgoConfig ErgoConfig::from_json_file(const std::string& path) {
    return parse(parsed.root);
  }
  
 +void ErgoConfig::apply_expert_bits(const minijson::Value& root, std::string_view source) {
 +  const std::string pfx(source);
 +  if (!root.is_object()) reject(pfx, "root must be a JSON object");
-+  if (const minijson::Value* ver = present(root, "version")) {
-+    if (!ver->is_number() || static_cast<double>(ver->as_int()) != ver->as_double() || ver->as_int() != 1)
-+      reject(pfx + ".version", "unsupported version (expected integer 1)");
-+  }
-+  if (const minijson::Value* fam = present(root, "model_family")) {
++  const auto check_exact_int = [&](std::string_view key, int64_t expected) {
++    if (const minijson::Value* v = root.find(key)) {
++      if (v->kind() != minijson::Value::Kind::Int || v->as_int() != expected) {
++        reject(pfx + "." + std::string(key),
++               std::format("expected integer {}", expected));
++      }
++    }
++  };
++  check_exact_int("version", 1);
++  if (const minijson::Value* fam = root.find("model_family")) {
 +    if (!fam->is_string() || fam->as_string() != "ergo")
 +      reject(pfx + ".model_family", "expected 'ergo'");
 +  }
-+  if (const minijson::Value* ml = present(root, "num_moe_layers")) {
-+    if (!ml->is_number() || static_cast<double>(ml->as_int()) != ml->as_double() ||
-+        ml->as_int() != num_moe_layers()) {
-+      reject(pfx + ".num_moe_layers",
-+             std::format("expected {}, got {}", num_moe_layers(), ml->is_number() ? ml->as_int() : -1));
-+    }
-+  }
-+  if (const minijson::Value* ne = present(root, "num_experts")) {
-+    if (!ne->is_number() || static_cast<double>(ne->as_int()) != ne->as_double() ||
-+        ne->as_int() != num_experts) {
-+      reject(pfx + ".num_experts",
-+             std::format("expected {}, got {}", num_experts, ne->is_number() ? ne->as_int() : -1));
-+    }
-+  }
-+  const minijson::Value* shared = present(root, "per_expert_bits");
-+  const minijson::Value* up = present(root, "up_bits");
-+  const minijson::Value* down = present(root, "down_bits");
++  check_exact_int("num_moe_layers", num_moe_layers());
++  check_exact_int("num_experts", num_experts);
++  check_exact_int("num_hidden_layers", num_hidden_layers);
++  check_exact_int("num_dense_blocks", num_dense_blocks);
++
++  const minijson::Value* shared = root.find("per_expert_bits");
++  const minijson::Value* up = root.find("up_bits");
++  const minijson::Value* down = root.find("down_bits");
 +  if (shared && (up || down))
 +    reject(pfx, "cannot specify both 'per_expert_bits' and 'up_bits'/'down_bits'");
 +  if (!shared && !up && !down)
 +    reject(pfx, "missing 'per_expert_bits' (or 'up_bits'/'down_bits')");
 +  if (shared) {
 +    auto tbl = parse_per_expert_table(*shared, pfx + ".per_expert_bits", *this);
++    expert_up_bits = max_bits_per_layer(tbl, num_hidden_layers);
++    expert_down_bits = expert_up_bits;
 +    expert_up_bits_per_expert = tbl;
 +    expert_down_bits_per_expert = std::move(tbl);
 +  } else {
-+    if (up) expert_up_bits_per_expert = parse_per_expert_table(*up, pfx + ".up_bits", *this);
-+    if (down) expert_down_bits_per_expert = parse_per_expert_table(*down, pfx + ".down_bits", *this);
++    if (up) {
++      expert_up_bits_per_expert = parse_per_expert_table(*up, pfx + ".up_bits", *this);
++      expert_up_bits = max_bits_per_layer(expert_up_bits_per_expert, num_hidden_layers);
++    }
++    if (down) {
++      expert_down_bits_per_expert = parse_per_expert_table(*down, pfx + ".down_bits", *this);
++      expert_down_bits = max_bits_per_layer(expert_down_bits_per_expert, num_hidden_layers);
++    }
 +  }
 +}
 +
 +void ErgoConfig::load_expert_bits_file(const std::string& path) {
 +  const std::string text = read_file(path);
-+  const auto parsed = minijson::parse(text);
++  const auto parsed = minijson::parse_document(text);
 +  apply_expert_bits(parsed.root, path);
 +}
 +
@@ -5780,7 +5854,7 @@ index 8ae396d..d8e4002 100644
    int64_t qkv_rows() const {
      return static_cast<int64_t>(num_attention_heads + 2 * num_key_value_heads) * head_dim;
 diff --git a/src/models/ergo/forward.cpp b/src/models/ergo/forward.cpp
-index 095595d..dbd8c5d 100644
+index 095595d..e137dd0 100644
 --- a/src/models/ergo/forward.cpp
 +++ b/src/models/ergo/forward.cpp
 @@ -1,6 +1,7 @@
@@ -5844,7 +5918,21 @@ index 095595d..dbd8c5d 100644
  }
  
  void check_shape(const ErgoConfig& cfg, int max_tokens, int max_requests, bool mtp, int decode_rows, const char* who) {
-@@ -100,8 +106,28 @@ ErgoWindowShape ErgoModel::window_shape(const ErgoConfig& cfg, int local_kv_head
+@@ -82,6 +88,13 @@ void check_shape(const ErgoConfig& cfg, int max_tokens, int max_requests, bool m
+     throw std::invalid_argument(w + ": a stack with no full-attention layer is not implemented (the paged pool is "
+                                     "the full layers')");
+   if (cfg.eos_token_ids.empty()) throw std::invalid_argument(w + ": the config names no EOS token");
++  for (int l = cfg.num_dense_blocks; l < cfg.num_hidden_layers; ++l) {
++    if (!exl3_moe_rows_mask_ok(cfg.layer_up_bits_mask(l), cfg.dense_bits(l)) ||
++        !exl3_moe_rows_mask_ok(cfg.layer_down_bits_mask(l), cfg.dense_bits(l))) {
++      throw std::invalid_argument(w + ": layer " + std::to_string(l) +
++                                  " has unsupported EXL3 MoE widths (routed must be in {2,3,4,5,6,8}, shared 5 or 6)");
++    }
++  }
+ }
+ 
+ }  // namespace
+@@ -100,8 +113,28 @@ ErgoWindowShape ErgoModel::window_shape(const ErgoConfig& cfg, int local_kv_head
    return s;
  }
  
@@ -5875,7 +5963,7 @@ index 095595d..dbd8c5d 100644
    const int H = cfg.hidden_size;
    const int Q = geo.local_heads * cfg.head_dim;
    const int qkv = (geo.local_heads + 2 * geo.local_kv_heads) * cfg.head_dim;
-@@ -111,9 +137,26 @@ size_t ErgoModel::gemm_ws_bytes(const ErgoConfig& cfg, const ErgoLocalGeometry&
+@@ -111,9 +144,26 @@ size_t ErgoModel::gemm_ws_bytes(const ErgoConfig& cfg, const ErgoLocalGeometry&
      const int I = static_cast<int>(geo.local_dense_inter);
      bytes = std::max({bytes, exl3_gemm_ws_bytes_for(I, H), exl3_gemm_ws_bytes_for(H, I)});
    }
@@ -5902,7 +5990,7 @@ index 095595d..dbd8c5d 100644
  void ErgoModel::set_prefill_chunk_tokens(int tokens) {
    if (tokens < kPrefillChunkTokens || tokens > max_prefill_chunk_tokens() || tokens % kPrefillChunkTokens != 0)
      throw std::invalid_argument("ErgoModel: the prefill chunk is a multiple of " + std::to_string(kPrefillChunkTokens) +
-@@ -168,23 +211,33 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
+@@ -168,23 +218,33 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
      init_session(sp);
    }
    const ErgoLocalGeometry& geo = loader_.geometry();
@@ -5941,7 +6029,7 @@ index 095595d..dbd8c5d 100644
    y_ = dev_alloc<uint16_t>(M * H);
    if (cfg_.num_moe_layers() > 0) routes_ = dev_alloc<uint16_t>(M * R * H);
    // The boundary windows' budget (engine.l2_prefetch_boundary_window_mib).
-@@ -196,7 +249,11 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
+@@ -196,7 +256,11 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
      DGPP_CUDA_OK(cudaGetDeviceProperties(&prop, device));
      l2_bytes_ = static_cast<size_t>(prop.l2CacheSize);
    }
@@ -5954,7 +6042,7 @@ index 095595d..dbd8c5d 100644
    if (world_ > 1 && cfg_.num_moe_layers() > 0) {
      d_owned_ = dev_alloc<int32_t>(M);
      DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&h_owned_), M * sizeof(int32_t), cudaHostAllocDefault));
-@@ -214,10 +271,17 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
+@@ -214,10 +278,17 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
      d_views_ = dev_alloc<MoeExpertView>(tables * entries);
      h_views_ = pinned_alloc<MoeExpertView>(tables * entries);
      views_ready_.assign(tables, 0);
@@ -5976,7 +6064,7 @@ index 095595d..dbd8c5d 100644
    }
    build_layer_objects();
    log_memory_ledger(std::format("ergo rank {} with its activations and layer objects", rank_));
-@@ -244,38 +308,34 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
+@@ -244,38 +315,34 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
      host.position_limit = cfg_.max_position_embeddings;
      host.session_pos = d_session_pos_;
      host.decode_tokens = d_tokens_;
@@ -6032,7 +6120,7 @@ index 095595d..dbd8c5d 100644
      }
      host.gemm_rows = [](int, bool) {};
      host.boundary = [this] { return boundary_; };
-@@ -299,18 +359,22 @@ ErgoModel::~ErgoModel() {
+@@ -299,18 +366,22 @@ ErgoModel::~ErgoModel() {
    cudaFree(gw_.ws);
    cudaFree(draft_ws_);
    cudaFree(resid_);
@@ -6059,7 +6147,7 @@ index 095595d..dbd8c5d 100644
  }
  
  void ErgoModel::build_layer_objects() {
-@@ -319,23 +383,35 @@ void ErgoModel::build_layer_objects() {
+@@ -319,23 +390,35 @@ void ErgoModel::build_layer_objects() {
                                                 max_decode_rows_, n_split_);
    attn_->set_prefetcher(&prefetch_);
    if (cfg_.num_dense_blocks > 0)
@@ -6104,7 +6192,7 @@ index 095595d..dbd8c5d 100644
      return KvPool::cache_bytes(shape) - PagedBlockTable::table_bytes(1, tokens / kBlockTokens);
    };
    return bytes(2 * kBlockTokens) - bytes(kBlockTokens);
-@@ -371,36 +447,44 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
+@@ -371,36 +454,44 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
               largest + ErgoLayerStream::globals_bytes(cfg, tp_rank, tp_world, head));
    }
    const size_t before_caches = plan.total_bytes();
@@ -6158,7 +6246,7 @@ index 095595d..dbd8c5d 100644
      }
    }
    if (draft) {
-@@ -409,7 +493,7 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
+@@ -409,7 +500,7 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
                                   draft->own_head() ? int64_t{draft->local_head_rows(tp_world)} : static_cast<int64_t>(V),
                                   false, &entries, ergo_dspark_weights_bytes(*draft, tp_world, draft_fp8));
      for (const auto& [name, bytes] : entries) plan.add(name, bytes);
@@ -6167,7 +6255,7 @@ index 095595d..dbd8c5d 100644
    }
    // The staging mirror is released before the caches are allocated (the
    // constructor): only what it holds beyond them is a peak of its own.
-@@ -427,18 +511,31 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
+@@ -427,18 +518,31 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
  void ErgoModel::reset_slot_state(int req) { pool_.release_request_blocks(req, stream_); }
  
  void ErgoModel::write_state_snapshot(int req, uint8_t* dst, int spec_row) {
@@ -6203,7 +6291,7 @@ index 095595d..dbd8c5d 100644
  }
  
  ErgoKvView ErgoModel::cache_view(int layer) const {
-@@ -504,13 +601,33 @@ bool ErgoModel::fold_routes_owned(const ErgoMoeResident& w, uint16_t* routes, in
+@@ -504,13 +608,33 @@ bool ErgoModel::fold_routes_owned(const ErgoMoeResident& w, uint16_t* routes, in
      owned_count_ = 0;
      for (int t = 0; t < T; ++t)
        if (boundary_->owns_unit(t, T, unit)) h_owned_[owned_count_++] = t;
@@ -6239,7 +6327,7 @@ index 095595d..dbd8c5d 100644
    // The other ranks' tokens stay zero here, so the fold of y_ adds zeros to
    // the owner's row: every rank ends with every token's row.
    DGPP_CUDA_OK(cudaMemsetAsync(y_, 0, static_cast<size_t>(T) * H * sizeof(uint16_t), stream_));
-@@ -660,7 +777,7 @@ void ErgoModel::accumulate_draft_tap(int completed_layer, int rows, bool capture
+@@ -660,7 +784,7 @@ void ErgoModel::accumulate_draft_tap(int completed_layer, int rows, bool capture
    const size_t fc_elems = static_cast<size_t>(FR) * H;
    if (!dw.x.fc.empty()) {
      launch_exl3_gemm_f32(x_, static_cast<size_t>(H), dw.x.fc[static_cast<size_t>(tap)], df_.tap_gemm_out(), rows, FR, H,
@@ -6248,7 +6336,7 @@ index 095595d..dbd8c5d 100644
    } else if (dw.fc_fp8 != nullptr) {
      const size_t block_scales = static_cast<size_t>(FR / 128) * (H / 128);
      launch_mma_gemv_fp8_f32(x_, static_cast<size_t>(H), dw.fc_fp8 + static_cast<size_t>(tap) * fc_elems,
-@@ -755,7 +872,20 @@ void ErgoModel::enqueue_layer(const ErgoLayerResident& r, int T, const WalkRows&
+@@ -755,7 +879,20 @@ void ErgoModel::enqueue_layer(const ErgoLayerResident& r, int T, const WalkRows&
      const int R = moe_->routes_per_token();
      uint16_t* routes = stage(routes_, T * R, H, rows.capture);
      const int64_t* positions = rows.decode || (rows.run && rows.run->decode_spans) ? rows.pos : nullptr;
@@ -6270,7 +6358,7 @@ index 095595d..dbd8c5d 100644
      if (rows.decode) prefetch_attention_side(r.layer + 1);
      if (rows.owned_routes &&
          boundary_->token_partition(routes, T, R * H, /*gather=*/false)) {
-@@ -800,12 +930,20 @@ ErgoModel::Outputs ErgoModel::run_rows(const RowRun& run) {
+@@ -800,12 +937,20 @@ ErgoModel::Outputs ErgoModel::run_rows(const RowRun& run) {
    rows.pos = in.pos;
    rows.decode = run.decode;
    rows.capture = run.capture;
@@ -6296,7 +6384,7 @@ index 095595d..dbd8c5d 100644
    capturing_states_ = run.capture_layers;
    if (run.capture_layers) {
      captured_states_.clear();
-@@ -814,10 +952,12 @@ ErgoModel::Outputs ErgoModel::run_rows(const RowRun& run) {
+@@ -814,10 +959,12 @@ ErgoModel::Outputs ErgoModel::run_rows(const RowRun& run) {
      capture_state(embedded, T);
      captured_embedding_ = std::move(embedded[0]);
    }
@@ -6310,7 +6398,7 @@ index 095595d..dbd8c5d 100644
      const bool traced = r.moe && !run.capture && (run.capture_layers || trace_routes_);
      const size_t slot = r.moe ? static_cast<size_t>(cfg_.moe_ordinal(layer)) * static_cast<size_t>(max_tokens_) * K : 0;
      if (traced) {
-@@ -838,7 +978,7 @@ ErgoModel::Outputs ErgoModel::run_rows(const RowRun& run) {
+@@ -838,7 +985,7 @@ ErgoModel::Outputs ErgoModel::run_rows(const RowRun& run) {
                           logits_ + static_cast<size_t>(output_row) * V, n, V, H, static_cast<size_t>(V), stream_,
                           gw_.ws, gw_.bytes);
    });
@@ -6319,7 +6407,7 @@ index 095595d..dbd8c5d 100644
    if (run.decode) prefetch_.join(stream_);
    if (!run.capture && boundary_) boundary_->settle();
    out = finish_run(run, std::move(out), packed_logits);
-@@ -893,4 +1033,42 @@ void ErgoModel::graph_prepare() {
+@@ -893,4 +1040,42 @@ void ErgoModel::graph_prepare() {
    DGPP_CUDA_OK(cudaStreamSynchronize(stream_));
  }
  
@@ -6453,7 +6541,7 @@ index 3b42e48..493672c 100644
  
  }  // namespace dgpp
 diff --git a/src/models/ergo/layers.cpp b/src/models/ergo/layers.cpp
-index 0175005..8db6468 100644
+index 0175005..21d21c2 100644
 --- a/src/models/ergo/layers.cpp
 +++ b/src/models/ergo/layers.cpp
 @@ -211,18 +211,28 @@ void ErgoAttentionLayer::enqueue(const ErgoAttnResident& w, const uint16_t* x, i
@@ -6551,7 +6639,7 @@ index 0175005..8db6468 100644
                               : 0;
    return M * K * 8 + M * (K + 1) * 4 + M * E * 8 + M * 4 + S * 4 + (S + static_cast<size_t>(moe_run_groups_max(static_cast<int>(S)))) * 4 +
           S * static_cast<size_t>(cfg.hidden_size) * 2 + 2 * S * I * 2 + grouped;
-@@ -339,21 +364,27 @@ void ErgoMoeLayer::fill_views(const ErgoMoeResident& w, int experts, MoeExpertVi
+@@ -339,21 +364,28 @@ void ErgoMoeLayer::fill_views(const ErgoMoeResident& w, int experts, MoeExpertVi
  }
  
  void ErgoMoeLayer::enqueue_routes(const ErgoMoeResident& w, const MoeExpertView* views, const uint16_t* x, int tokens,
@@ -6563,10 +6651,11 @@ index 0175005..8db6468 100644
    if (!x || !routes || !views || !w.router || !w.router_bias) throw std::invalid_argument("ErgoMoeLayer: null pointer");
 -  if (!exl3_moe_rows_widths_ok(w.up_bits, w.shared_bits) || !exl3_moe_rows_widths_ok(w.down_bits, w.shared_bits))
 -    throw std::invalid_argument("ErgoMoeLayer: the layer's EXL3 widths are not compiled (routed 2 to 6, shared 5 or 6)");
-+  const uint16_t up_mask =
-+      w.up_bits_mask != 0 ? w.up_bits_mask : static_cast<uint16_t>(1u << w.up_bits);
-+  const uint16_t down_mask =
-+      w.down_bits_mask != 0 ? w.down_bits_mask : static_cast<uint16_t>(1u << w.down_bits);
++  const auto fallback_mask = [](int b) -> uint16_t {
++    return (b >= 0 && b < 16) ? static_cast<uint16_t>(1u << b) : uint16_t{0};
++  };
++  const uint16_t up_mask = w.up_bits_mask != 0 ? w.up_bits_mask : fallback_mask(w.up_bits);
++  const uint16_t down_mask = w.down_bits_mask != 0 ? w.down_bits_mask : fallback_mask(w.down_bits);
 +  if (!exl3_moe_rows_mask_ok(up_mask, w.shared_bits) || !exl3_moe_rows_mask_ok(down_mask, w.shared_bits))
 +    throw std::invalid_argument(
 +        "ErgoMoeLayer: the layer's EXL3 widths are not compiled (routed in {2,3,4,5,6,8}, shared 5 or 6)");
@@ -6584,7 +6673,7 @@ index 0175005..8db6468 100644
    for (int t0 = 0; t0 < tokens; t0 += kGroupTokens) {
      const int n = std::min(kGroupTokens, tokens - t0);
      const int slots = n * (K + 1);
-@@ -371,19 +402,24 @@ void ErgoMoeLayer::enqueue_routes(const ErgoMoeResident& w, const MoeExpertView*
+@@ -371,19 +403,24 @@ void ErgoMoeLayer::enqueue_routes(const ErgoMoeResident& w, const MoeExpertView*
        order = d_order_;
      } else if (n > 1) {
        launch_moe_slot_order(ids, d_order_, slots, K, E, stream, /*shared_early=*/false, d_runs_,
@@ -6615,16 +6704,26 @@ index 0175005..8db6468 100644
    }
  }
  
-@@ -410,26 +446,31 @@ void ErgoMoeLayer::enqueue_routes_grouped(const ErgoMoeResident& w, const MoeExp
+@@ -410,26 +447,41 @@ void ErgoMoeLayer::enqueue_routes_grouped(const ErgoMoeResident& w, const MoeExp
    DGPP_CUDA_OK(cudaMemcpyAsync(h_segs_, d_segs_, static_cast<size_t>(E) * sizeof(MoeSegment), cudaMemcpyDeviceToHost,
                                 stream));
    DGPP_CUDA_OK(cudaStreamSynchronize(stream));
-+  const uint16_t up_mask =
-+      w.up_bits_mask != 0 ? w.up_bits_mask : static_cast<uint16_t>(1u << w.up_bits);
-+  const uint16_t down_mask =
-+      w.down_bits_mask != 0 ? w.down_bits_mask : static_cast<uint16_t>(1u << w.down_bits);
++  const auto fallback_mask = [](int b) -> uint16_t {
++    return (b >= 0 && b < 16) ? static_cast<uint16_t>(1u << b) : uint16_t{0};
++  };
++  const auto single_mask_bits = [](uint16_t mask) -> int {
++    for (int b = 2; b <= 8; ++b)
++      if ((mask & static_cast<uint16_t>(1u << b)) != 0) return b;
++    return 0;
++  };
++  const uint16_t up_mask = w.up_bits_mask != 0 ? w.up_bits_mask : fallback_mask(w.up_bits);
++  const uint16_t down_mask = w.down_bits_mask != 0 ? w.down_bits_mask : fallback_mask(w.down_bits);
 +  const bool up_mixed = (up_mask & static_cast<uint16_t>(up_mask - 1u)) != 0;
 +  const bool down_mixed = (down_mask & static_cast<uint16_t>(down_mask - 1u)) != 0;
++  if ((up_mixed || down_mixed) && static_cast<int>(w.experts.size()) != E * 2)
++    throw std::invalid_argument("ErgoMoeLayer: mixed-BPW grouped path requires bound w.experts[E * 2]");
++  const int up_single_bits = up_mixed ? 0 : single_mask_bits(up_mask);
++  const int down_single_bits = down_mixed ? 0 : single_mask_bits(down_mask);
 +  const int group = kExl3MoeGroupRows;
    int n_sub = 0;
 -  for (int e = 0; e < E; ++e) {
@@ -6636,7 +6735,7 @@ index 0175005..8db6468 100644
 -      h_sub_[n_sub++] = sub;
 -    }
 +  const std::vector<Exl3WidthBucket> up_buckets = partition_moe_segments_by_bits(
-+      h_segs_, E, group, up_mixed ? 0 : w.up_bits,
++      h_segs_, E, group, up_single_bits,
 +      [&](int e) { return w.experts[static_cast<size_t>(e) * 2].bits; }, h_sub_, &n_sub);
 +  if (n_sub > 0) {
 +    DGPP_CUDA_OK(cudaMemcpyAsync(d_sub_, h_sub_, static_cast<size_t>(n_sub) * sizeof(MoeSegment),
@@ -6659,7 +6758,7 @@ index 0175005..8db6468 100644
    launch_exl3_moe_grouped_bf16(d_gather_, Hs, shared, 1, tokens, views, 1, w.shared_bits, d_gact_, Is, I_s, H, stream);
    ergo_relu2_rows_bf16(d_gact_, Is, routed_rows, I, stream);
    ergo_relu2_rows_bf16(d_gact_ + static_cast<size_t>(routed_rows) * Is, Is, tokens, I_s, stream);
-@@ -438,9 +479,46 @@ void ErgoMoeLayer::enqueue_routes_grouped(const ErgoMoeResident& w, const MoeExp
+@@ -438,9 +490,46 @@ void ErgoMoeLayer::enqueue_routes_grouped(const ErgoMoeResident& w, const MoeExp
    launch_exl3_moe_rotate_segments(d_gact_, Is, shared, 1, tokens, views, 2, I_s, d_gact_, nullptr, Is, stream);
    // The down products write the slot layout, a token's routes and its shared
    // row together, as the decode form does: a fold can then give a rank whole
@@ -6670,8 +6769,8 @@ index 0175005..8db6468 100644
 +  // which may alias routes_) before down-proj populates active rows.
 +  if (positions && tokens > 1) zero_padding_rows_bf16(routes, positions, tokens, (K + 1) * H, stream);
 +  if (!down_mixed) {
-+    launch_exl3_moe_grouped_bf16(d_gact_, Is, d_sub_, n_sub, group, views, 2, w.down_bits, routes, Hs, H, I, stream,
-+                                 d_out_row_);
++    launch_exl3_moe_grouped_bf16(d_gact_, Is, d_sub_, n_sub, group, views, 2, down_single_bits, routes, Hs, H, I,
++                                 stream, d_out_row_);
 +  } else {
 +    bool down_matches_up = up_mixed;
 +    if (down_matches_up) {
@@ -10165,6 +10264,202 @@ index 3b3aac1..f829576 100644
      Members definition{{"name", Value::make_owned_string(wire)}};
      if (!space.empty()) {
        std::string description = std::string(space) + "." + name;
+diff --git a/tests/cuda/ergo_kernels_test.cu b/tests/cuda/ergo_kernels_test.cu
+index 48c86c8..88a5077 100644
+--- a/tests/cuda/ergo_kernels_test.cu
++++ b/tests/cuda/ergo_kernels_test.cu
+@@ -869,6 +869,191 @@ void test_moe_rows() {
+     std::printf("  widths up %d down %d shared %d: l2_rel up %.2e down %.2e, grouped == slot\n", mc.up_bits, mc.down_bits,
+                 mc.shared_bits, worst_up, worst_down);
+   }
++  // Mixed-BPW per-expert coverage (S3.2): E=6 experts spanning ALL 6 compiled widths
++  // {2, 3, 4, 5, 6, 8} with asymmetric up_bits != down_bits, testing both kMT=1 and
++  // kMT=4 (n in {1, 2, 20, 64}), n_shared=0 on passes 2+, grouped T=200 with
++  // separate up/down bitwidth partitioning, host oracle, and grouped == slot bit-for-bit.
++  {
++    const int up_b[6] = {2, 3, 4, 5, 6, 8};
++    const int dn_b[6] = {8, 6, 5, 4, 3, 2};
++    const int shared_b = 5;
++    uint16_t up_mask = 0, down_mask = 0;
++    for (int e = 0; e < E; ++e) {
++      up_mask = static_cast<uint16_t>(up_mask | static_cast<uint16_t>(1u << up_b[e]));
++      down_mask = static_cast<uint16_t>(down_mask | static_cast<uint16_t>(1u << dn_b[e]));
++    }
++    require(dgpp::exl3_moe_rows_mask_ok(up_mask, shared_b) && dgpp::exl3_moe_rows_mask_ok(down_mask, shared_b),
++            "mixed {2,3,4,5,6,8} masks are compiled");
++    std::vector<DevMatrix> up, down;
++    up.reserve(E + 1);
++    down.reserve(E + 1);
++    for (int e = 0; e < E; ++e) {
++      up.emplace_back(rng, I, H, up_b[e]);
++      down.emplace_back(rng, H, I, dn_b[e]);
++    }
++    up.emplace_back(rng, I_s, H, shared_b);
++    down.emplace_back(rng, H, I_s, shared_b);
++    std::vector<dgpp::MoeExpertView> views(static_cast<size_t>(E + 1) * 3);
++    for (int e = 0; e <= E; ++e) {
++      views[static_cast<size_t>(e) * 3 + 1] = dgpp::MoeExpertView::of(up[static_cast<size_t>(e)].view());
++      views[static_cast<size_t>(e) * 3 + 2] = dgpp::MoeExpertView::of(down[static_cast<size_t>(e)].view());
++    }
++    Dev<dgpp::MoeExpertView> dviews(views);
++    Dev<int32_t> dorder(static_cast<size_t>(max_slots));
++    Dev<int32_t> druns(static_cast<size_t>(max_slots) + static_cast<size_t>(dgpp::moe_run_groups_max(max_slots)));
++    Dev<uint16_t> dxh_up(static_cast<size_t>(max_slots) * H), dact(static_cast<size_t>(max_slots) * inter_max);
++    Dev<uint16_t> dxh_down(static_cast<size_t>(max_slots) * inter_max), droutes(static_cast<size_t>(max_slots) * H);
++    const std::vector<uint16_t> x = random_bf16(rng, static_cast<size_t>(max_tokens) * H, 1.0f);
++    std::vector<int32_t> ids(static_cast<size_t>(max_tokens) * K);
++    for (int t = 0; t < max_tokens; ++t) {
++      std::vector<int32_t> pick;
++      while (static_cast<int>(pick.size()) < K) {
++        const int32_t e = static_cast<int32_t>(rng.next() % static_cast<uint64_t>(E));
++        if (std::find(pick.begin(), pick.end(), e) == pick.end()) pick.push_back(e);
++      }
++      std::sort(pick.begin(), pick.end());
++      std::copy(pick.begin(), pick.end(), ids.begin() + static_cast<size_t>(t) * K);
++    }
++    Dev<uint16_t> dx(x);
++    Dev<int32_t> dids(ids);
++    const auto run_mixed = [&](int t0, int n, std::vector<int32_t>* order_out, std::vector<uint16_t>* act_out) {
++      const int slots = n * (K + 1);
++      const int32_t* gids = dids.p + static_cast<size_t>(t0) * K;
++      const uint16_t* gx = dx.p + static_cast<size_t>(t0) * H;
++      const int32_t* order = nullptr;
++      const int32_t* runs = nullptr;
++      if (n > 1) {
++        dgpp::launch_moe_slot_order(gids, dorder.p, slots, K, E, 0, false, druns.p);
++        order = dorder.p;
++        runs = druns.p;
++      }
++      dgpp::launch_exl3_moe_rotate_slots(gx, static_cast<size_t>(H), gids, order, dviews.p, slots, K, H, E * 3, I_s, 1,
++                                         dxh_up.p, nullptr, static_cast<size_t>(H), 0);
++      dgpp::for_each_exl3_width(up_mask, [&](int bits, bool mixed, bool inc_shared) {
++        dgpp::launch_exl3_moe_slot_up_relu2(dxh_up.p, static_cast<size_t>(H), gids, order, runs, dviews.p, inter_max,
++                                            H, bits, shared_b, dact.p, inter_max, slots, K, E * 3,
++                                            inc_shared ? I_s : 0, 0, mixed);
++      });
++      dgpp::launch_exl3_moe_rotate_slots(dact.p, static_cast<size_t>(inter_max), gids, order, dviews.p, slots, K,
++                                         inter_max, E * 3, I_s, 2, dxh_down.p, nullptr, static_cast<size_t>(inter_max), 0);
++      dgpp::for_each_exl3_width(down_mask, [&](int bits, bool mixed, bool inc_shared) {
++        dgpp::launch_exl3_moe_slot_down_rows(dxh_down.p, static_cast<size_t>(inter_max), gids, order, runs, dviews.p,
++                                             H, bits, shared_b, droutes.p, H, slots, K, E * 3,
++                                             inc_shared ? I_s : 0, 0, mixed);
++      });
++      std::vector<uint16_t> routes = droutes.get();
++      routes.resize(static_cast<size_t>(slots) * H);
++      if (order_out) {
++        order_out->resize(static_cast<size_t>(slots));
++        if (n > 1) {
++          const std::vector<int32_t> o = dorder.get();
++          std::copy(o.begin(), o.begin() + slots, order_out->begin());
++        } else {
++          for (int s = 0; s < slots; ++s) (*order_out)[static_cast<size_t>(s)] = s;
++        }
++      }
++      if (act_out) {
++        *act_out = dact.get();
++        act_out->resize(static_cast<size_t>(slots) * inter_max);
++      }
++      return routes;
++    };
++    double worst_up = 0, worst_down = 0;
++    std::vector<uint16_t> batch;
++    for (const int n : {64, 20, 2, 1}) {
++      std::vector<int32_t> order;
++      std::vector<uint16_t> act;
++      const std::vector<uint16_t> routes = run_mixed(0, n, &order, &act);
++      if (n == 64) batch = routes;
++      const int slots = n * (K + 1);
++      std::vector<double> u, y;
++      std::vector<uint16_t> act_row(static_cast<size_t>(inter_max));
++      for (int p = 0; p < slots; ++p) {
++        if (n == 64 && p % 7 != 0) continue;
++        const int s = order[static_cast<size_t>(p)];
++        const int t = s / (K + 1), j = s % (K + 1);
++        const int e = j == K ? E : ids[static_cast<size_t>(t) * K + j];
++        const int width = j == K ? I_s : I;
++        dgpp::exl3_oracle_row(up[static_cast<size_t>(e)].host, up[static_cast<size_t>(e)].inner,
++                              x.data() + static_cast<size_t>(t) * H, u);
++        std::vector<double> want_act(static_cast<size_t>(width));
++        for (int c = 0; c < width; ++c)
++          want_act[static_cast<size_t>(c)] = std::max(u[static_cast<size_t>(c)], 0.0) * std::max(u[static_cast<size_t>(c)], 0.0);
++        const uint16_t* got_act = act.data() + static_cast<size_t>(p) * inter_max;
++        const CompareReport ra = compare_bf16_vs_oracle(got_act, want_act, 6.0, 1e-3);
++        require(ra.mismatches == 0 && ra.nan_pattern_errors == 0, "mixed up stage vs oracle");
++        worst_up = std::max(worst_up, ra.l2_rel);
++        std::copy(got_act, got_act + width, act_row.begin());
++        dgpp::exl3_oracle_row(down[static_cast<size_t>(e)].host, down[static_cast<size_t>(e)].inner, act_row.data(), y);
++        const CompareReport rd = compare_bf16_vs_oracle(routes.data() + static_cast<size_t>(s) * H, y, 2.0, 1e-3);
++        require(rd.mismatches == 0 && rd.nan_pattern_errors == 0, "mixed down stage vs oracle");
++        worst_down = std::max(worst_down, rd.l2_rel);
++      }
++    }
++    const std::pair<int, int> windows[] = {{0, 1}, {7, 1}, {63, 1}, {3, 2}, {20, 8}, {32, 32}, {1, 63}};
++    for (const auto& window : windows) {
++      const std::vector<uint16_t> part = run_mixed(window.first, window.second, nullptr, nullptr);
++      require(std::memcmp(part.data(), batch.data() + static_cast<size_t>(window.first) * (K + 1) * H,
++                          part.size() * 2) == 0,
++              "mixed slot rows are batch-size independent");
++    }
++    // Grouped T=200 with bitwidth-partitioned up & separate down sub-segments vs slot form bit-for-bit.
++    {
++      const int T = max_tokens, routed = T * K, total = routed + T;
++      std::vector<uint16_t> slot_rows(static_cast<size_t>(T) * (K + 1) * H);
++      for (int t0 = 0; t0 < T; t0 += 64) {
++        const int n = std::min(64, T - t0);
++        const std::vector<uint16_t> part = run_mixed(t0, n, nullptr, nullptr);
++        std::copy(part.begin(), part.end(), slot_rows.begin() + static_cast<size_t>(t0) * (K + 1) * H);
++      }
++      Dev<int32_t> drows(static_cast<size_t>(total)), dslot_row(static_cast<size_t>(routed));
++      Dev<dgpp::MoeSegment> dsegs(static_cast<size_t>(E) + 1);
++      dgpp::launch_moe_segment(dids.p, T, K, E, drows.p, dslot_row.p, dsegs.p, 0);
++      const std::vector<dgpp::MoeSegment> segs = dsegs.get();
++      const int group = dgpp::kExl3MoeGroupRows;
++      std::vector<dgpp::MoeSegment> hsub_up(static_cast<size_t>(E + routed / group + 4));
++      std::vector<dgpp::MoeSegment> hsub_dn(static_cast<size_t>(E + routed / group + 4));
++      int n_up = 0, n_dn = 0;
++      const auto up_bk = dgpp::partition_moe_segments_by_bits(
++          segs.data(), E, group, 0, [&](int e) { return up_b[e]; }, hsub_up.data(), &n_up);
++      const auto dn_bk = dgpp::partition_moe_segments_by_bits(
++          segs.data(), E, group, 0, [&](int e) { return dn_b[e]; }, hsub_dn.data(), &n_dn);
++      hsub_up.resize(static_cast<size_t>(n_up));
++      hsub_dn.resize(static_cast<size_t>(n_dn));
++      Dev<dgpp::MoeSegment> dsub_up(hsub_up), dsub_dn(hsub_dn);
++      const size_t Hs = static_cast<size_t>(H), Is = static_cast<size_t>(inter_max);
++      Dev<uint16_t> dgather(static_cast<size_t>(total) * Hs), dgact(static_cast<size_t>(total) * Is);
++      Dev<uint16_t> dgroutes(static_cast<size_t>(total) * Hs);
++      const dgpp::MoeSegment* shared = dsegs.p + E;
++      dgpp::launch_exl3_moe_rotate_segments(dx.p, Hs, dsub_up.p, n_up, group, dviews.p, 1, H, dgather.p, nullptr, Hs, 0,
++                                            drows.p);
++      dgpp::launch_exl3_moe_rotate_segments(dx.p, Hs, shared, 1, T, dviews.p, 1, H, dgather.p, nullptr, Hs, 0, drows.p);
++      for (const auto& bk : up_bk)
++        dgpp::launch_exl3_moe_grouped_bf16(dgather.p, Hs, dsub_up.p + bk.offset, bk.count, group, dviews.p, 1, bk.bits,
++                                           dgact.p, Is, I, H, 0);
++      dgpp::launch_exl3_moe_grouped_bf16(dgather.p, Hs, shared, 1, T, dviews.p, 1, shared_b, dgact.p, Is, I_s, H, 0);
++      dgpp::ergo_relu2_rows_bf16(dgact.p, Is, routed, I, 0);
++      dgpp::ergo_relu2_rows_bf16(dgact.p + static_cast<size_t>(routed) * Is, Is, T, I_s, 0);
++      dgpp::launch_exl3_moe_rotate_segments(dgact.p, Is, dsub_up.p, n_up, group, dviews.p, 2, I, dgact.p, nullptr, Is, 0);
++      dgpp::launch_exl3_moe_rotate_segments(dgact.p, Is, shared, 1, T, dviews.p, 2, I_s, dgact.p, nullptr, Is, 0);
++      for (const auto& bk : dn_bk)
++        dgpp::launch_exl3_moe_grouped_bf16(dgact.p, Is, dsub_dn.p + bk.offset, bk.count, group, dviews.p, 2, bk.bits,
++                                           dgroutes.p, Hs, H, I, 0);
++      dgpp::launch_exl3_moe_grouped_bf16(dgact.p, Is, shared, 1, T, dviews.p, 2, shared_b, dgroutes.p, Hs, H, I_s, 0);
++      const std::vector<uint16_t> grouped = dgroutes.get();
++      const std::vector<int32_t> slot_row = dslot_row.get();
++      for (int t = 0; t < T; ++t)
++        for (int j = 0; j <= K; ++j) {
++          const size_t g = j < K ? static_cast<size_t>(slot_row[static_cast<size_t>(t) * K + j])
++                                 : static_cast<size_t>(routed) + t;
++          require(std::memcmp(grouped.data() + g * Hs,
++                              slot_rows.data() + (static_cast<size_t>(t) * (K + 1) + j) * Hs, Hs * 2) == 0,
++                  "mixed grouped == slot bit-for-bit");
++        }
++    }
++    std::printf("  mixed {2,3,4,5,6,8} asymmetric up/down shared %d: l2_rel up %.2e down %.2e, grouped == slot\n",
++                shared_b, worst_up, worst_down);
++  }
+   require(!dgpp::exl3_moe_rows_widths_ok(1, 6) && !dgpp::exl3_moe_rows_widths_ok(7, 6) && !dgpp::exl3_moe_rows_widths_ok(4, 4),
+           "uncompiled width pairs are refused");
+ }
 diff --git a/tests/host/scheduler_test.cpp b/tests/host/scheduler_test.cpp
 index 29fcbc2..bbaecb2 100644
 --- a/tests/host/scheduler_test.cpp
@@ -11986,10 +12281,10 @@ index 0000000..6789443
 +}  // namespace
 diff --git a/tests/unit/ergo_mixed_bits_test.cpp b/tests/unit/ergo_mixed_bits_test.cpp
 new file mode 100644
-index 0000000..c11c307
+index 0000000..30d2a47
 --- /dev/null
 +++ b/tests/unit/ergo_mixed_bits_test.cpp
-@@ -0,0 +1,480 @@
+@@ -0,0 +1,612 @@
 +// S3.2: Per-expert mixed-BPW EXL3 support for Ergo (2/3/4/5/6/8-bit).
 +// Verifies sidecar expert_bits.json & inline config parsing + strict
 +// validation, exact TP4 VRAM reduction & resident cache key compatibility,
@@ -12009,7 +12304,9 @@ index 0000000..c11c307
 +#include "common/test.hpp"
 +#include "ergo_config_json.hpp"
 +#include "kernels/exl3_moe_rows.hpp"
++#include "loaders/exl3_build.hpp"
 +#include "loaders/minijson.hpp"
++#include "loaders/resident_image.hpp"
 +#include "models/ergo/binding.hpp"
 +#include "models/ergo/config.hpp"
 +#include "models/ergo/loader.hpp"
@@ -12151,8 +12448,35 @@ index 0000000..c11c307
 +    c.apply_expert_bits(parsed.root, "expert_bits.json");
 +    require(c.up_bits(1, 7) == 5 && c.down_bits(1, 7) == 2, "asymmetric up/down widths");
 +    require(c.up_bits(1, 0) == 3 && c.down_bits(1, 0) == 4, "other experts independent");
++    // P2-3: 1-arg scalar accessors stay synced with max_bits_per_layer after apply_expert_bits.
++    require(c.up_bits(1) == 5 && c.down_bits(1) == 4, "1-arg up_bits/down_bits synced to layer max");
 +    require(c.layer_up_bits_mask(1) == static_cast<uint16_t>((1u << 3) | (1u << 5)), "layer 1 up mask");
 +    require(c.layer_down_bits_mask(1) == static_cast<uint16_t>((1u << 2) | (1u << 4)), "layer 1 down mask");
++  }
++
++  // 2b. P2-3: 64-layer table with explicit null dense row is accepted; invalid dense element is rejected.
++  {
++    std::string rows64 = "[null";
++    const std::string row3 = json_row(std::vector<int>(256, 3));
++    for (int l = 1; l < 64; ++l) rows64 += "," + row3;
++    rows64 += "]";
++    const auto parsed = dgpp::minijson::parse("{\"version\":1,\"num_hidden_layers\":64,\"num_dense_blocks\":1,"
++                                              "\"per_expert_bits\":" +
++                                              rows64 + "}");
++    dgpp::ErgoConfig c = base_pack_config();
++    c.apply_expert_bits(parsed.root);
++    require(c.has_per_expert_bits() && c.up_bits(1, 0) == 3, "null dense row accepted cleanly");
++
++    // Non-empty dense row with invalid width (7) must be rejected (no silent ignore).
++    std::vector<int> bad_dense(256, 3);
++    bad_dense[10] = 7;
++    std::string bad64 = "[" + json_row(bad_dense);
++    for (int l = 1; l < 64; ++l) bad64 += "," + row3;
++    bad64 += "]";
++    const auto bp = dgpp::minijson::parse("{\"version\":1,\"per_expert_bits\":" + bad64 + "}");
++    dgpp::ErgoConfig c2 = base_pack_config();
++    require(!expect_throw([&] { c2.apply_expert_bits(bp.root); }).empty(),
++            "dense row with invalid width 7 rejected");
 +  }
 +
 +  // 3. Inline quantization_config.widths.expert_up_per_expert / expert_down_per_expert.
@@ -12221,6 +12545,59 @@ index 0000000..c11c307
 +    dgpp::ErgoConfig c = base_pack_config();
 +    require(!expect_throw([&] { c.apply_expert_bits(parsed.root); }).empty(),
 +            "ambiguous per_expert_bits + up_bits rejected");
++  }
++  // 5. P1-3 & P2-3 strict JSON literal checks: reject float literals (3.0, 1.0, 1e30),
++  //    explicit JSON nulls, wrong num_hidden_layers / num_dense_blocks, and trailing garbage.
++  for (const char* bad_lit : {"3.0", "1.0", "1e30", "null"}) {
++    // Reject in expert_bits.json cell:
++    auto t = make_270bpw_moe_table(63, 256);
++    std::string row0 = json_row(t[0]);
++    const size_t pos = row0.find('4');
++    require(pos != std::string::npos, "found 4");
++    row0.replace(pos, 1, bad_lit);
++    std::string tbl_str = "[" + row0;
++    for (size_t r = 1; r < t.size(); ++r) tbl_str += "," + json_row(t[r]);
++    tbl_str += "]";
++    const auto parsed = dgpp::minijson::parse("{\"version\":1,\"per_expert_bits\":" + tbl_str + "}");
++    dgpp::ErgoConfig c = base_pack_config();
++    require(!expect_throw([&] { c.apply_expert_bits(parsed.root); }).empty(),
++            std::string("expert_bits cell literal '") + bad_lit + "' must be rejected");
++  }
++  for (const char* bad_cfg_lit : {"6.0", "1e30"}) {
++    std::string cfg_txt = ergo_test::config_json();
++    const size_t at = cfg_txt.find("\"head\": 6");
++    require(at != std::string::npos, "head anchor");
++    cfg_txt.replace(at, 9, std::string("\"head\": ") + bad_cfg_lit);
++    const auto parsed = dgpp::minijson::parse(cfg_txt);
++    require(!expect_throw([&] { (void)dgpp::ErgoConfig::parse(parsed.root); }).empty(),
++            std::string("config.json head literal '") + bad_cfg_lit + "' must be rejected");
++  }
++  for (const char* bad_hdr : {
++           "{\"version\":null,\"per_expert_bits\":[]}",
++           "{\"version\":1.0,\"per_expert_bits\":[]}",
++           "{\"version\":1e30,\"per_expert_bits\":[]}",
++           "{\"model_family\":null,\"per_expert_bits\":[]}",
++           "{\"num_moe_layers\":null,\"per_expert_bits\":[]}",
++           "{\"num_experts\":null,\"per_expert_bits\":[]}",
++           "{\"num_hidden_layers\":63,\"per_expert_bits\":[]}",
++           "{\"num_dense_blocks\":2,\"per_expert_bits\":[]}",
++           "{\"per_expert_bits\":null}",
++       }) {
++    const auto parsed = dgpp::minijson::parse(bad_hdr);
++    dgpp::ErgoConfig c = base_pack_config();
++    require(!expect_throw([&] { c.apply_expert_bits(parsed.root); }).empty(),
++            std::string("header '") + bad_hdr + "' must be rejected");
++  }
++  // Trailing garbage after '}' in expert_bits.json must be rejected via parse_document.
++  {
++    const fs::path garbage = tmp / "bad_trailing.json";
++    {
++      std::ofstream f(garbage);
++      f << "{\"version\":1,\"per_expert_bits\":" << json_table(tbl) << "} trailing";
++    }
++    dgpp::ErgoConfig c = base_pack_config();
++    require(!expect_throw([&] { c.load_expert_bits_file(garbage.string()); }).empty(),
++            "trailing garbage in expert_bits.json rejected");
 +  }
 +}
 +
@@ -12401,6 +12778,19 @@ index 0000000..c11c307
 +    const auto b_empty = dgpp::partition_moe_segments_by_bits(
 +        empty_segs.data(), E, kGroup, 0, [&](int e) { return bits[static_cast<size_t>(e)]; }, out_m.data(), &n_empty);
 +    require(b_empty.empty() && n_empty == 0, "empty segments produce 0 buckets and n_sub == 0");
++
++    // P2-4 fail-closed: invalid expert width (7 or 1) throws instead of silently dropping segments.
++    for (int bad_w : {1, 7, 9}) {
++      bool threw = false;
++      try {
++        (void)dgpp::partition_moe_segments_by_bits(
++            segs.data(), E, kGroup, 0, [&](int e) { return e == 1 ? bad_w : bits[static_cast<size_t>(e)]; },
++            out_m.data(), &n_m);
++      } catch (const std::invalid_argument&) {
++        threw = true;
++      }
++      require(threw, "partition_moe_segments_by_bits must throw on unsupported width " + std::to_string(bad_w));
++    }
 +  }
 +}
 +
@@ -12469,6 +12859,43 @@ index 0000000..c11c307
 +  require(l1_mixed - l1_all2 == 28 * kOneMiB,
 +          "loader layer_bytes exact per-expert diff: got " + std::to_string(l1_mixed - l1_all2) +
 +              ", expected " + std::to_string(28 * kOneMiB));
++
++  // 4. P1-1 host-side exl3_source_shape -> Exl3Matrix.bits metadata round-trip + ResidentImage key isolation.
++  {
++    struct MiniBuilder {
++      const std::unordered_map<std::string, const dgpp::ErgoExpectedTensor*>& by_name;
++      std::string who = "mixed_test";
++      const dgpp::ErgoExpectedTensor& expected(const std::string& n) const { return *by_name.at(n); }
++      [[noreturn]] void fail(const std::string& w) const { throw std::runtime_error(w); }
++    } mb{by_name};
++    for (int e = 0; e < 6; ++e) {
++      const std::string id = "." + std::to_string(e);
++      const auto su = dgpp::exl3_source_shape(mb, "layers.1.feed_forward.up_proj" + id);
++      const auto sd = dgpp::exl3_source_shape(mb, "layers.1.feed_forward.down_proj" + id);
++      require(su.bits == cfg.up_bits(1, e) && su.K == 8192 && su.N == 4096, "up exl3_source_shape bits");
++      require(sd.bits == cfg.down_bits(1, e) && sd.K == 4096 && sd.N == 8192, "down exl3_source_shape bits");
++    }
++    const fs::path img_dir = fs::temp_directory_path() / "dgpp_ergo_mixed_resimg_test";
++    std::error_code ec;
++    fs::remove_all(img_dir, ec);
++    fs::create_directories(img_dir);
++    struct DirCleanup {
++      fs::path d;
++      ~DirCleanup() {
++        std::error_code e;
++        fs::remove_all(d, e);
++      }
++    } dc{img_dir};
++    const uint64_t base_key = 0x123456789abcdef0ull;
++    const uint64_t uniform_key = base_key;  // extra_image_key == 0 -> unchanged
++    const uint64_t mixed_key =
++        (base_key ^ dgpp::ErgoLoaderFamily::extra_image_key(cfg)) * 1099511628211ull;
++    require(mixed_key != uniform_key, "ResidentImage key diverges for mixed pack");
++    bool rep_u = false, rep_m = false;
++    auto img_u = dgpp::ResidentImage::open_for(img_dir.string(), uniform_key, 2, 0x1111ull, &rep_u);
++    auto img_m = dgpp::ResidentImage::open_for(img_dir.string(), mixed_key, 2, 0x2222ull, &rep_m);
++    require(img_u->path() != img_m->path(), "uniform and mixed packs map to distinct ResidentImage files");
++  }
 +}
 diff --git a/tests/unit/suffix_memory_test.cpp b/tests/unit/suffix_memory_test.cpp
 new file mode 100644
