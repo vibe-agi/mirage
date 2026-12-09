@@ -10,9 +10,18 @@ import threading
 import time
 from typing import Any, Callable
 
-from .evo_pipeline import IdleEvolutionScheduler, PairedReplayEvaluator, TraceVault, get_adapter
+from .evo_pipeline import (
+    IdleEvolutionScheduler,
+    PairedReplayEvaluator,
+    TraceVault,
+    derive_session_id,
+    extract_latest_user_text,
+    get_adapter,
+    infer_domain_tag,
+)
 from .evolution import EvolutionEngine
 from .exl3 import inspect_exl3_dir, pack_exl3_tp4_manifest
+from .expert_memory import ExpertMemoryStore, redact_secrets
 from .gates import GateEngine
 from .jobs import EventBus, JobContext, JobEngine
 from .leases import KIND_PRIORITY, LeaseManager
@@ -94,6 +103,7 @@ class MirageDaemon:
         )
         self.jobs = JobEngine(self.store, self.leases, log_dir=log_dir, events=self.events, clock=clock)
         self.traces = TraceVault(os.path.join(self.data_dir, "traces"), self.evolution)
+        self.expert_memory = ExpertMemoryStore(self.store, clock=clock, on_event=self.events.publish)
         self.evaluator = PairedReplayEvaluator(os.path.join(self.data_dir, "evidence"), self.evolution)
         self.evo_scheduler = IdleEvolutionScheduler(
             evolution=self.evolution,
@@ -158,6 +168,10 @@ class MirageDaemon:
         self.jobs.stop()
         for t in self._threads:
             t.join(timeout=2.0)
+        try:
+            self.traces.flush_heldout_ngrams()
+        except Exception:
+            pass
         self.store.close()
 
     # --- Telemetry Loops & Live Recipe Detection ---
@@ -805,7 +819,15 @@ class MirageDaemon:
         self.evolution.update_run_state(run_id, state="extracting", job_id=job["job_id"])
         mix = self.evolution.select_training_mix(family, tenant_id=tenant_id, max_samples=int(p.get("max_samples", 1000)))
         traces = self.traces.read_split(tenant_id, family, "train_pool", limit=int(p.get("max_samples", 1000)))
-        signals = adapter.extract_signals(work_dir=work_dir, run=run, train_mix=mix, traces=traces, ctx=ctx)
+        heldout_ngrams = self.traces.load_heldout_ngrams(tenant_id, family)
+        signals = adapter.extract_signals(
+            work_dir=work_dir,
+            run=run,
+            train_mix=mix,
+            traces=traces,
+            ctx=ctx,
+            heldout_ngrams=heldout_ngrams,
+        )
         ctx.update_step(0, "succeeded", {"examples": signals["manifest"]["examples_count"], "tokens": mix["total_tokens"]})
         ctx.set_progress(25.0, "extracted")
 
@@ -889,6 +911,112 @@ class MirageDaemon:
         ctx.update_step(0, "succeeded", {})
         ctx.set_progress(100.0, "done")
         return {"ok": True}
+
+    def on_gateway_request_complete(
+        self,
+        *,
+        tenant: dict[str, Any],
+        model_family: str,
+        recipe_id: str,
+        endpoint: str,
+        session_id: str,
+        req_json: dict[str, Any] | None,
+        response_text: str,
+        prompt_tokens: int,
+        cached_tokens: int,
+        generated_tokens: int,
+        decode_tok_s: float | None,
+        mirage_spec: dict[str, Any] | None,
+        playbook_used_ids: list[str] | None = None,
+        status: str,
+    ) -> dict[str, Any] | None:
+        """Online M1 telemetry tap + Pillar-3 preference distillation on completed inference requests."""
+        learning_mode = str(tenant.get("learning_mode") or "off").strip().lower()
+        if learning_mode == "off" or status != "ok" or generated_tokens <= 0:
+            return None
+        eff_tid = "shared" if learning_mode == "shared" else str(tenant.get("tenant_id") or "shared")
+        family = (model_family or "generic").strip() or "generic"
+        sid = session_id or derive_session_id(eff_tid, req_json)
+        domain = infer_domain_tag(req_json, response_text)
+
+        # Prefer exact per-request speculative telemetry (`usage.mirage_spec`) emitted by dgpp-serve;
+        # gracefully fall back to live cluster `/health` `spec_tau` on legacy engines or malformed values.
+        spec_source = "estimated_health_tau"
+        lookup_hits = 0
+        verify_steps = 0
+        accepted_tokens = 0
+        rejected_positions = 0
+        if isinstance(mirage_spec, dict):
+            try:
+                raw_vs = mirage_spec.get("verify_steps")
+                vs_i = int(raw_vs) if raw_vs is not None else 0
+                if vs_i > 0:
+                    verify_steps = vs_i
+                    raw_acc = mirage_spec.get("accepted_tokens")
+                    accepted_tokens = max(0, int(raw_acc) if raw_acc is not None else int(generated_tokens))
+                    raw_drf = mirage_spec.get("drafted_tokens")
+                    drafted_tokens = max(accepted_tokens, int(raw_drf) if raw_drf is not None else accepted_tokens)
+                    raw_rej = mirage_spec.get("rejected_positions")
+                    rejected_positions = (
+                        max(0, int(raw_rej))
+                        if raw_rej is not None
+                        else max(0, drafted_tokens - accepted_tokens)
+                    )
+                    raw_lk = mirage_spec.get("lookup_hits")
+                    lookup_hits = max(0, int(raw_lk)) if raw_lk is not None else 0
+                    spec_source = "exact_mirage_spec"
+            except (TypeError, ValueError):
+                verify_steps = 0
+        if verify_steps <= 0:
+            est_tau = 1.0
+            try:
+                health_tau = self.health.latest.get("spec_tau") if hasattr(self, "health") else None
+                if health_tau is not None and float(health_tau) >= 1.0:
+                    est_tau = float(health_tau)
+            except (TypeError, ValueError):
+                est_tau = 1.0
+            verify_steps = max(1, int(round(generated_tokens / max(1.0, est_tau))))
+            accepted_tokens = max(0, int(generated_tokens))
+            rejected_positions = max(0, verify_steps) if est_tau > 1.05 else 0
+
+        user_text = extract_latest_user_text(req_json)
+        trace_payload = {
+            "endpoint": endpoint,
+            "recipe_id": recipe_id,
+            "cached_tokens": int(cached_tokens),
+            "spec_source": spec_source,
+            "lookup_hits": lookup_hits,
+            "prompt_preview": redact_secrets(user_text)[:4096],
+            "response_text": redact_secrets(response_text)[:8192],
+        }
+        tapped = self.traces.tap_request(
+            session_id=sid,
+            model_family=family,
+            domain_tag=domain,
+            prompt_tokens=prompt_tokens,
+            generated_tokens=generated_tokens,
+            verify_steps=verify_steps,
+            accepted_tokens=accepted_tokens,
+            rejected_positions=rejected_positions,
+            decode_tok_s=float(decode_tok_s or 0.0),
+            tenant_id=eff_tid,
+            error_rate=0.0,
+            trace_payload=trace_payload,
+        )
+        if playbook_used_ids and not tapped.get("dropped"):
+            self.expert_memory.record_hits(playbook_used_ids)
+        extracted_memories: list[dict[str, Any]] = []
+        if user_text and not tapped.get("dropped"):
+            try:
+                extracted_memories = self.expert_memory.observe_turn(
+                    tenant_id=eff_tid,
+                    session_id=sid,
+                    user_text=user_text,
+                    learning_mode=learning_mode,
+                )
+            except Exception:
+                extracted_memories = []
+        return {"tapped": tapped, "extracted_memories": len(extracted_memories), "spec_source": spec_source}
 
     def attach_gateway(self, gw: Any) -> None:
         self._gateway = gw
@@ -1428,9 +1556,11 @@ class MirageDaemon:
             "recent_gates": self.gates.list_gates(limit=10),
             "tenants": self.tenants.list_tenants(),
             "evolution": {
+                "active_model_family": active_rcp["model_family"] if active_rcp else "ergo",
                 "policy": self.evolution.get_policy(),
                 "active_watchdogs": [w for w in self.evolution.list_watchdogs(limit=10) if w["state"] == "soaking"],
                 "recent_runs": self.evolution.list_runs(limit=10),
+                "memories_total": self.expert_memory.count_memories(),
             },
             "alerts": alerts,
         }

@@ -445,6 +445,7 @@ class OpenAIToAnthropicStreamAdapter:
         self._saw_done = False
         self._finish_reason: str | None = None
         self._usage: dict[str, int] = _openai_usage_to_anthropic(None)
+        self.mirage_spec: dict[str, Any] | None = None
         self.stream_error: str | None = None
 
     def _ensure_started(self, out: list[bytes]) -> None:
@@ -678,7 +679,10 @@ class OpenAIToAnthropicStreamAdapter:
             raw_id = str(obj["id"])
             self._msg_id = raw_id if raw_id.startswith("msg_") else f"msg_{raw_id.replace('chatcmpl-', '')}"
         if obj.get("usage"):
-            self._usage = _openai_usage_to_anthropic(obj["usage"])
+            raw_usage = obj["usage"]
+            self._usage = _openai_usage_to_anthropic(raw_usage)
+            if isinstance(raw_usage, dict) and isinstance(raw_usage.get("mirage_spec"), dict):
+                self.mirage_spec = dict(raw_usage["mirage_spec"])
 
         self._ensure_started(out)
 

@@ -14,21 +14,156 @@ Implements all 5 execution modules connecting `MirageDaemon` to real multi-tenan
 """
 from __future__ import annotations
 
+import collections
 import hashlib
 import json
 import math
 import os
+import re
 import signal
 import statistics
 import subprocess
+import threading
 import time
 from typing import Any, Callable
 
 from .evolution import EvolutionEngine
+from .expert_memory import redact_obj, redact_secrets
 from .jobs import JobContext, JobEngine
 from .leases import KIND_PRIORITY, LeaseError, LeaseManager
 from .models import ModelRegistry
 from .tenants import TenantManager
+
+_SHINGLE_TOK_RE = re.compile(r"[A-Za-z0-9_]+|[\u4e00-\u9fff]")
+_BILLING_HDR_RE = re.compile(r"x-anthropic-billing-header:[^\n]*", re.IGNORECASE)
+_SYS_REMINDER_RE = re.compile(r"<system-reminder>[\s\S]*?</system-reminder>", re.IGNORECASE)
+_CLAUDE_SESS_RE = re.compile(r"_session_([A-Za-z0-9_-]{8,})")
+MAX_TRACE_FILE_BYTES = 50 * 1024 * 1024  # 50 MiB rotation cap (prevents MemoryMax=300M OOM)
+
+
+def extract_shingle_hashes(text: str, *, width: int = 32, max_hashes: int = 2048) -> set[str]:
+    """Compute rolling 32-word/char-token SHA256 prefixes (~40-64 BPE tokens) for heldout contamination guard."""
+    if not text:
+        return set()
+    toks = _SHINGLE_TOK_RE.findall(text.lower())
+    if len(toks) < width:
+        return set()
+    out: set[str] = set()
+    step = max(1, (len(toks) - width) // max_hashes) if (len(toks) - width) > max_hashes else 1
+    for i in range(0, len(toks) - width + 1, step):
+        win = " ".join(toks[i : i + width])
+        out.add(hashlib.sha256(win.encode("utf-8")).hexdigest()[:16])
+    return out
+
+
+def _strip_volatile_system(text: str) -> str:
+    if not text:
+        return ""
+    s = _BILLING_HDR_RE.sub("", text)
+    s = _SYS_REMINDER_RE.sub("", s)
+    return s.strip()
+
+
+def _extract_clean_text_blocks(content: Any) -> str:
+    if isinstance(content, str):
+        return _strip_volatile_system(content)
+    if isinstance(content, list):
+        non_rem: list[str] = []
+        all_txt: list[str] = []
+        for blk in content:
+            if isinstance(blk, str):
+                cleaned = _strip_volatile_system(blk)
+                if cleaned:
+                    non_rem.append(cleaned)
+                    all_txt.append(cleaned)
+            elif isinstance(blk, dict) and blk.get("type") == "text" and isinstance(blk.get("text"), str):
+                raw_t = blk["text"]
+                cleaned = _strip_volatile_system(raw_t)
+                if cleaned:
+                    all_txt.append(cleaned)
+                    if "<system-reminder>" not in raw_t.lower():
+                        non_rem.append(cleaned)
+        chosen = non_rem or all_txt
+        return "\n".join(chosen)
+    return ""
+
+
+def derive_session_id(tenant_id: str, req_json: dict[str, Any] | None) -> str:
+    """Derive a stable per-conversation session ID across Anthropic/Claude Code & OpenAI endpoints."""
+    if not isinstance(req_json, dict):
+        return f"sess-{hashlib.sha256(f'{tenant_id}:anon'.encode('utf-8')).hexdigest()[:12]}"
+    meta = req_json.get("metadata") if isinstance(req_json.get("metadata"), dict) else {}
+    for cand in (req_json.get("prompt_cache_key"), meta.get("session_id"), req_json.get("session_id")):
+        if isinstance(cand, str) and cand.strip():
+            return f"sess-{hashlib.sha256(f'{tenant_id}:{cand.strip()}'.encode('utf-8')).hexdigest()[:16]}"
+    # Claude Code embeds stable conversation UUID in metadata.user_id (`user_<h>_account__session_<uuid>`)
+    uid = meta.get("user_id")
+    if isinstance(uid, str) and uid:
+        m = _CLAUDE_SESS_RE.search(uid)
+        if m:
+            return f"sess-{hashlib.sha256(f'{tenant_id}:cc:{m.group(1)}'.encode('utf-8')).hexdigest()[:16]}"
+
+    # Anchor on stripped system + first user message (or OpenAI /v1/responses instructions + input)
+    parts: list[str] = [str(tenant_id or "shared")]
+    sys_val = req_json.get("system") or req_json.get("instructions")
+    sys_clean = _extract_clean_text_blocks(sys_val)
+    if sys_clean:
+        parts.append(sys_clean[:256])
+
+    msgs = req_json.get("messages")
+    found_user = False
+    if isinstance(msgs, list):
+        for m in msgs:
+            if not isinstance(m, dict):
+                continue
+            role = str(m.get("role") or "")
+            if role in ("system", "developer") and len(parts) < 3:
+                sc = _extract_clean_text_blocks(m.get("content"))
+                if sc:
+                    parts.append(sc[:256])
+            elif role == "user":
+                uc = _extract_clean_text_blocks(m.get("content"))
+                if uc:
+                    parts.append(uc[:512])
+                    found_user = True
+                    break
+    if not found_user and req_json.get("input") is not None:
+        inp = req_json.get("input")
+        ic = _extract_clean_text_blocks(inp) if isinstance(inp, (str, list)) else str(inp)[:512]
+        if ic:
+            parts.append(ic[:512])
+    return "sess-" + hashlib.sha256("\n".join(parts).encode("utf-8", errors="replace")).hexdigest()[:16]
+
+
+def extract_latest_user_text(req_json: dict[str, Any] | None) -> str:
+    """Extract plain text ONLY from the newest user turn (ignoring tool-result-only turns and system reminders)."""
+    if not isinstance(req_json, dict):
+        return ""
+    msgs = req_json.get("messages")
+    if not isinstance(msgs, list):
+        return ""
+    for m in reversed(msgs):
+        if not isinstance(m, dict) or m.get("role") != "user":
+            continue
+        # Only inspect the LATEST user message so multi-step tool loops never re-extract Turn 1!
+        return _extract_clean_text_blocks(m.get("content"))
+    return ""
+
+
+def infer_domain_tag(req_json: dict[str, Any] | None, response_text: str = "") -> str:
+    """Classify request domain (`tool`, `code`, `docs`, `chat`) for replay-buffer balancing."""
+    if isinstance(req_json, dict):
+        if req_json.get("tools"):
+            return "tool"
+        msgs = req_json.get("messages") or []
+        if isinstance(msgs, list) and any(isinstance(m, dict) and m.get("role") == "tool" for m in msgs[-6:]):
+            return "tool"
+    sample = (extract_latest_user_text(req_json)[:1000] + "\n" + (response_text or "")[:1000]).lower()
+    if any(tok in sample for tok in ("```", "def ", "class ", "function ", "import ", "#include", "pytest", "traceback", ".py", ".cpp", ".ts")):
+        return "code"
+    if any(tok in sample for tok in ("summary", "report", "文档", "报告", "总结", "分析", "架构")):
+        return "docs"
+    return "chat"
 
 
 def sha256_file(path: str) -> tuple[str, int]:
@@ -53,6 +188,9 @@ class TraceVault:
     def __init__(self, base_dir: str, evolution: EvolutionEngine) -> None:
         self.base_dir = os.path.abspath(base_dir)
         self.evolution = evolution
+        self._lock = threading.RLock()
+        self._ngram_cache: dict[tuple[str, str], list[str]] = {}
+        self._ngram_dirty: dict[tuple[str, str], int] = {}
         os.makedirs(self.base_dir, exist_ok=True)
 
     def _split_path(self, tenant_id: str, model_family: str, split: str) -> str:
@@ -101,6 +239,7 @@ class TraceVault:
         eff_tenant = res["tenant_id"]
         split = res["split"]
         path = self._split_path(eff_tenant, model_family, split)
+        clean_trace = redact_obj(trace_payload or {})
         entry = {
             "sample_id": res["id"],
             "tenant_id": eff_tenant,
@@ -114,10 +253,24 @@ class TraceVault:
             "accepted_tokens": int(accepted_tokens),
             "rejected_positions": int(rejected_positions),
             "decode_tok_s": float(decode_tok_s),
-            "trace": trace_payload or {},
+            "trace": clean_trace,
         }
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(entry, sort_keys=True) + "\n")
+        line_bytes = (json.dumps(entry, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
+        with self._lock:
+            try:
+                if os.path.exists(path) and os.path.getsize(path) >= MAX_TRACE_FILE_BYTES:
+                    rotated = path + ".prev"
+                    os.replace(path, rotated)
+            except OSError:
+                pass
+            with open(path, "ab") as f:
+                f.write(line_bytes)
+
+        # Update heldout n-gram contamination guard whenever a heldout answer is recorded
+        if split == "recent_heldout" and isinstance(clean_trace, dict):
+            resp_txt = str(clean_trace.get("response_text") or "")
+            if resp_txt:
+                self._record_heldout_ngrams(eff_tenant, model_family, resp_txt)
 
         # Live watchdog feeding (Module 5): immediately observe per-request tau & tok/s
         tau = (accepted_tokens / verify_steps) if verify_steps > 0 else 0.0
@@ -130,17 +283,98 @@ class TraceVault:
         )
         return {**res, "trace_path": path, "watchdogs_updated": len(wd_updates)}
 
+    def _heldout_ngram_path(self, tenant_id: str, model_family: str) -> str:
+        safe_t = "".join(c for c in tenant_id if c.isalnum() or c in ("-", "_")) or "shared"
+        safe_m = "".join(c for c in model_family if c.isalnum() or c in ("-", "_")) or "generic"
+        d = os.path.join(self.base_dir, safe_t, safe_m)
+        os.makedirs(d, exist_ok=True)
+        return os.path.join(d, "heldout_ngrams.json")
+
+    def _load_ngram_list_locked(self, tenant_id: str, model_family: str) -> list[str]:
+        key = (tenant_id, model_family)
+        if key in self._ngram_cache:
+            return self._ngram_cache[key]
+        p = self._heldout_ngram_path(tenant_id, model_family)
+        existing: list[str] = []
+        if os.path.exists(p):
+            try:
+                with open(p, encoding="utf-8") as fh:
+                    raw = json.load(fh)
+                if isinstance(raw, list):
+                    existing = [str(x) for x in raw]
+            except (OSError, ValueError):
+                existing = []
+        self._ngram_cache[key] = existing
+        return existing
+
+    def _flush_ngram_key_locked(self, tenant_id: str, model_family: str) -> None:
+        key = (tenant_id, model_family)
+        if not self._ngram_dirty.get(key):
+            return
+        p = self._heldout_ngram_path(tenant_id, model_family)
+        tmp = f"{p}.{os.getpid()}.{threading.get_ident()}.tmp"
+        data = self._ngram_cache.get(key, [])
+        try:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(data, fh)
+            os.replace(tmp, p)
+            self._ngram_dirty[key] = 0
+        except OSError:
+            try:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+            except OSError:
+                pass
+
+    def flush_heldout_ngrams(self) -> None:
+        with self._lock:
+            for tid, fam in list(self._ngram_dirty.keys()):
+                self._flush_ngram_key_locked(tid, fam)
+
+    def _record_heldout_ngrams(self, tenant_id: str, model_family: str, text: str, *, flush_now: bool = False) -> int:
+        new_h = extract_shingle_hashes(text)
+        if not new_h:
+            return 0
+        key = (tenant_id, model_family)
+        with self._lock:
+            existing = self._load_ngram_list_locked(tenant_id, model_family)
+            seen = set(existing)
+            added = [h for h in new_h if h not in seen]
+            if not added:
+                return 0
+            merged = (existing + added)[-50000:]
+            self._ngram_cache[key] = merged
+            dirty = self._ngram_dirty.get(key, 0) + 1
+            self._ngram_dirty[key] = dirty
+            # Flush on first write, explicit request, or every 8 updates to minimize NVMe write amp
+            if flush_now or dirty == 1 or dirty >= 8:
+                self._flush_ngram_key_locked(tenant_id, model_family)
+            return len(added)
+
+    def load_heldout_ngrams(self, tenant_id: str, model_family: str) -> set[str]:
+        with self._lock:
+            self._flush_ngram_key_locked(tenant_id, model_family)
+            return set(self._load_ngram_list_locked(tenant_id, model_family))
+
     def read_split(self, tenant_id: str, model_family: str, split: str, *, limit: int = 500) -> list[dict[str, Any]]:
         path = self._split_path(tenant_id, model_family, split)
         if not os.path.exists(path):
             return []
-        out: list[dict[str, Any]] = []
-        with open(path, encoding="utf-8") as f:
-            for line in f:
-                s = line.strip()
-                if s:
-                    out.append(json.loads(s))
-        return out[-limit:]
+        cap = max(1, int(limit))
+        ring: collections.deque[dict[str, Any]] = collections.deque(maxlen=cap)
+        with self._lock:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    s = line.strip()
+                    if not s:
+                        continue
+                    try:
+                        obj = json.loads(s)
+                        if isinstance(obj, dict):
+                            ring.append(obj)
+                    except ValueError:
+                        continue
+        return list(ring)
 
 
 # ---- 3. Pluggable Drafter Adapters (DSpark for DeepSeek V4.1 / DFlash2 for GLM 5.3) ----
@@ -166,6 +400,7 @@ class DrafterAdapter:
         train_mix: dict[str, Any],
         traces: list[dict[str, Any]],
         ctx: JobContext,
+        heldout_ngrams: set[str] | None = None,
     ) -> dict[str, Any]:
         """Compute Draft-OPD rejection-weighted training manifest strictly from `train_pool`."""
         os.makedirs(work_dir, exist_ok=True)
@@ -178,8 +413,26 @@ class DrafterAdapter:
             if rec.get("tenant_id") != run["tenant_id"]:
                 raise RuntimeError("ISOLATION GUARD: foreign tenant record in training signals")
 
+        # N-gram contamination filter (blocks later turns carrying heldout answers in prompt)
+        dropped_leakage = 0
+        clean_records: list[dict[str, Any]] = []
+        if heldout_ngrams:
+            for rec in filtered:
+                tr = rec.get("trace") if isinstance(rec.get("trace"), dict) else {}
+                combined = str(tr.get("prompt_preview") or "") + "\n" + str(tr.get("response_text") or "")
+                if extract_shingle_hashes(combined) & heldout_ngrams:
+                    dropped_leakage += 1
+                    continue
+                clean_records.append(rec)
+            if filtered and (dropped_leakage / float(len(filtered))) > 0.50:
+                raise RuntimeError(
+                    f"LEAKAGE GUARD: {dropped_leakage}/{len(filtered)} train traces overlapped heldout n-grams (>50%)"
+                )
+        else:
+            clean_records = filtered
+
         weighted_examples: list[dict[str, Any]] = []
-        for rec in filtered:
+        for rec in clean_records:
             gen = max(1, int(rec.get("generated_tokens", 1)))
             rej = int(rec.get("rejected_positions", 0))
             opd_weight = round(1.0 + 2.0 * min(1.0, rej / float(gen)), 4)
@@ -198,6 +451,7 @@ class DrafterAdapter:
             "model_family": self.model_family,
             "adapter": self.name,
             "examples_count": len(weighted_examples),
+            "dropped_leakage": dropped_leakage,
             "total_tokens": int(train_mix.get("total_tokens", 0)),
             "domain_counts": train_mix.get("domain_counts") or {},
             "lora_rank": self.default_lora_rank if run["adapter_scope"] == "tenant_adapter" else 0,
@@ -206,7 +460,10 @@ class DrafterAdapter:
         sig_path = os.path.join(work_dir, "signals.json")
         with open(sig_path, "w", encoding="utf-8") as f:
             json.dump(manifest, f, sort_keys=True, indent=2)
-        ctx.log(f"[{self.name}] extracted {len(weighted_examples)} Draft-OPD signals -> {sig_path}")
+        ctx.log(
+            f"[{self.name}] extracted {len(weighted_examples)} Draft-OPD signals "
+            f"(dropped_leakage={dropped_leakage}) -> {sig_path}"
+        )
         return {"signals_path": sig_path, "manifest": manifest}
 
     def train_resumable(
@@ -345,7 +602,17 @@ class DFlash2Adapter(DrafterAdapter):
     export_format = "dflash2-w4a16-lora"
 
 
+class ErgoDSparkAdapter(DrafterAdapter):
+    model_family = "ergo"
+    name = "Ergo-DSpark-BF16-LoRA"
+    pinned_full_reserve_bytes = 2_147_483_648
+    pinned_lora_reserve_bytes = 33_554_432   # 32 MiB/rank reserved slot for per-tenant BF16 LoRA + Markov/Conf
+    default_lora_rank = 16
+    export_format = "ergo-dspark-bf16-lora"
+
+
 ADAPTERS: dict[str, DrafterAdapter] = {
+    "ergo": ErgoDSparkAdapter(),
     "deepseek_v41": DSparkAdapter(),
     "glm53_flash": DFlash2Adapter(),
 }

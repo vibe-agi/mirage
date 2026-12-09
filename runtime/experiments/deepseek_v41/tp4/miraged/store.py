@@ -17,7 +17,7 @@ import time
 import uuid
 from typing import Any, Iterator
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 TIER_RETENTION_S = {
     "t0": 24 * 3600,        # raw (~10 s) kept 24 h (only written in 'standard' mode)
@@ -316,6 +316,7 @@ CREATE TABLE IF NOT EXISTS evo_samples (
     metadata_json TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_evo_samples_tenant_family_split ON evo_samples(tenant_id, model_family, split, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_evo_samples_tenant_session ON evo_samples(tenant_id, session_id);
 
 CREATE TABLE IF NOT EXISTS evo_runs (
     run_id TEXT PRIMARY KEY,
@@ -362,6 +363,31 @@ CREATE TABLE IF NOT EXISTS watchdogs (
     reason TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_watchdogs_state ON watchdogs(state, started_ts DESC);
+
+CREATE TABLE IF NOT EXISTS tenant_memories (
+    memory_id TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    category TEXT NOT NULL,           -- preference | codebase | tool_pattern | pitfall | workflow
+    title TEXT NOT NULL,
+    content TEXT NOT NULL,
+    confidence REAL NOT NULL DEFAULT 0.8,
+    hits INTEGER NOT NULL DEFAULT 0,
+    source_session_id TEXT,
+    status TEXT NOT NULL DEFAULT 'active', -- proposed | active | disabled
+    created_ts REAL NOT NULL,
+    updated_ts REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tenant_memories_tid ON tenant_memories(tenant_id, status, updated_ts DESC);
+
+CREATE TABLE IF NOT EXISTS session_playbook_pins (
+    tenant_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    playbook_text TEXT NOT NULL,
+    memory_ids_json TEXT NOT NULL DEFAULT '[]',
+    updated_ts REAL NOT NULL,
+    PRIMARY KEY (tenant_id, session_id)
+);
+CREATE INDEX IF NOT EXISTS idx_session_playbook_pins_ts ON session_playbook_pins(updated_ts DESC);
 """
 
 

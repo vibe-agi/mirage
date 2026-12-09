@@ -19,6 +19,9 @@
     exl3InspectResult: null,
     exl3EstResult: null,
     draftTenant: { tenant_id: "", label: "", raw_token: "", learning_mode: "isolated" },
+    evoFamily: "",
+    evoTenant: "",
+    draftMemory: { category: "preference", title: "", content: "" },
     usage: null,
     usageHours: 24,
     usageTenant: "",
@@ -28,6 +31,7 @@
     charts: {},
     dirtyPricing: false,
     dirtyAliases: {},
+    dirtyEvoPolicy: false,
   };
 
   function destroyCharts(prefix = "") {
@@ -1093,7 +1097,32 @@
     if (!evo) return;
     const p = evo.policy || {};
     const tel = evo.telemetry || {};
+    const mems = evo.memories || { config: {}, memories: [], active_count: 0, proposed_count: 0, playbook_tokens: 0, playbook_version: "empty", playbook_preview: "" };
+    const memCfg = mems.config || {};
     const tenants = evo.tenants || [];
+    const activeFamily = evo.model_family || evo.active_model_family || "ergo";
+    const activeTenant = evo.tenant_id || "shared";
+    const selectedTenantObj = tenants.find((t) => t.tenant_id === activeTenant) || null;
+    const selectedTenantMode = selectedTenantObj ? selectedTenantObj.learning_mode : "shared";
+    const playbookModeWarning = (activeTenant !== "shared" && selectedTenantMode === "off")
+      ? `<div class="muted" style="color:var(--warn);font-size:12px;margin-bottom:8px">注意：租户 <strong>${esc(activeTenant)}</strong> 当前处于 <strong>off</strong> 模式，不会采集对话也不会注入 Playbook。如需生效，请在下方租户表中切换为 <code>isolated</code>。</div>`
+      : (activeTenant !== "shared" && selectedTenantMode === "shared")
+      ? `<div class="muted" style="color:var(--warn);font-size:12px;margin-bottom:8px">注意：租户 <strong>${esc(activeTenant)}</strong> 当前处于 <strong>shared</strong> 模式，实际对话会读取 <code>shared</code> 公共 Playbook（不会读取该租户私有规则）。</div>`
+      : "";
+    const families = (evo.model_families && evo.model_families.length) ? evo.model_families : [activeFamily];
+    const tenantOpts = [
+      { id: "shared", label: "shared (共享全局池)" },
+      ...tenants.map((t) => ({ id: t.tenant_id, label: `${t.tenant_id} (${t.label} · ${t.learning_mode})` })),
+    ];
+    const minTokTarget = activeTenant === "shared"
+      ? Math.max(1, Number(p.min_new_train_tokens || 200000))
+      : Math.max(1, Number(p.tenant_lora_min_train_tokens || 60000));
+    const trainTok = Number(tel.train_tokens || 0);
+    const poolPct = Math.min(100, Math.round((trainTok / minTokTarget) * 100));
+    const domainsTxt = Object.entries(tel.by_domain || {})
+      .map(([k, v]) => `${k}:${fmtTokens((v && v.generated_tokens) || 0)}`)
+      .join(" · ") || "暂无样本";
+
     const tenantRows = tenants.map((t) => {
       const adapters = Object.entries(t.active_adapters || {}).map(([mf, aid]) => `${mf}:${aid}`).join(", ") || "base drafter";
       return `
@@ -1104,12 +1133,27 @@
         <td><span class="pill ${t.learning_mode === "isolated" ? "accent" : t.learning_mode === "off" ? "" : "ok"}">${esc(t.learning_mode)}</span></td>
         <td class="mono">${esc(adapters)}</td>
         <td>
+          <button class="btn" data-tenant-select="${esc(t.tenant_id)}">查看进化</button>
           <button class="btn" data-tenant-usage="${esc(t.tenant_id)}">Usage</button>
           ${t.learning_mode === "isolated" ? `<button class="btn primary" data-tenant-cycle="${esc(t.tenant_id)}">Run Cycle</button>` : ""}
-          <button class="btn" data-tenant-mode="${esc(t.tenant_id)}" data-next-mode="${t.learning_mode === "off" ? "isolated" : "off"}">${t.learning_mode === "off" ? "Enable" : "Opt-Out"}</button>
+          <button class="btn" data-tenant-mode="${esc(t.tenant_id)}" data-next-mode="${t.learning_mode === "off" ? "isolated" : t.learning_mode === "isolated" ? "shared" : "off"}">${t.learning_mode === "off" ? "启用隔离" : t.learning_mode === "isolated" ? "切共享" : "停用"}</button>
         </td>
       </tr>`;
     }).join("");
+
+    const memRows = (mems.memories || []).map((m) => `
+      <tr>
+        <td><span class="pill ${m.status === "active" ? "ok" : m.status === "proposed" ? "warn" : ""}">${esc(m.status === "active" ? "已启用" : m.status === "proposed" ? "待审核" : "已停用")}</span></td>
+        <td><span class="pill">${esc(m.category)}</span></td>
+        <td><strong>${esc(m.title)}</strong><div class="muted" style="font-size:12px;margin-top:2px;white-space:pre-wrap">${esc(m.content)}</div></td>
+        <td class="mono">${esc(m.hits || 0)} 次</td>
+        <td>
+          <div class="chip-row" style="margin:0">
+            ${m.status !== "active" ? `<button class="btn ok" data-mem-status="${esc(m.memory_id)}" data-next-status="active">批准启用</button>` : `<button class="btn" data-mem-status="${esc(m.memory_id)}" data-next-status="disabled">暂停</button>`}
+            <button class="btn danger" data-mem-del="${esc(m.memory_id)}">删除</button>
+          </div>
+        </td>
+      </tr>`).join("");
 
     const runRows = (evo.runs || []).map((r) => `
       <tr>
@@ -1118,7 +1162,7 @@
         <td>${esc(r.recipe_id)}</td>
         <td><span class="pill ${pillClass(r.state)}">${esc(r.state)}</span></td>
         <td>${esc(r.trigger_reason)}</td>
-        <td>${esc(r.train_tokens)} tok / ${esc(r.heldout_anchors)} anchors</td>
+        <td>${fmtTokens(r.train_tokens)} tok / ${esc(r.heldout_anchors)} anchors</td>
         <td>${r.state === "awaiting_approval" ? `<button class="btn ok" data-evo-promote="${esc(r.run_id)}">Promote</button>` : esc(r.approved_by || "—")}</td>
       </tr>`).join("");
 
@@ -1134,6 +1178,70 @@
       </tr>`).join("");
 
     $("#view-evolution").innerHTML = `
+      <div class="card" style="border-color:rgba(88,166,255,.32)">
+        <div class="card-head">
+          <div>
+            <h2>自进化中心（零降智 · 无损提速 + 越用越专业）</h2>
+            <div class="muted" style="font-size:12px">1.1T 目标模型权重 100% 冻结（零降智保证）；仅进化无损推测加速 + 会话锁定的专业 Playbook（零 KV 缓存失效）</div>
+          </div>
+          <div class="chip-row" style="margin:0">
+            <select id="sel-evo-family" title="切换模型家族">
+              ${families.map((f) => `<option value="${esc(f)}" ${f === activeFamily ? "selected" : ""}>模型: ${esc(f)}${f === evo.active_model_family ? " (当前在线)" : ""}</option>`).join("")}
+            </select>
+            <select id="sel-evo-tenant" title="切换租户视角">
+              ${tenantOpts.map((o) => `<option value="${esc(o.id)}" ${o.id === activeTenant ? "selected" : ""}>租户: ${esc(o.label)}</option>`).join("")}
+            </select>
+          </div>
+        </div>
+        <div class="kpi-row" style="margin-bottom:10px">
+          <div class="kpi"><div class="label">训练池 (85% · 已脱敏)</div><div class="val">${fmtTokens(trainTok)} / ${fmtTokens(minTokTarget)}</div><div class="sub">${poolPct}% 达标 · ${esc(domainsTxt)}</div></div>
+          <div class="kpi"><div class="label">留出评测锁 (15%)</div><div class="val">${fmtTokens(tel.heldout_tokens || 0)} tok</div><div class="sub">64-gram 防泄漏锁开启</div></div>
+          <div class="kpi"><div class="label">真实推测步长 τ</div><div class="val">${tel.rolling_tau ? fmtNum(tel.rolling_tau, 2) + "x" : "待采集"}</div><div class="sub">无损加速倍率（100% 等价输出）</div></div>
+          <div class="kpi"><div class="label">平均生成速度</div><div class="val">${tel.mean_decode_tok_s ? fmtNum(tel.mean_decode_tok_s, 1) + " tok/s" : "待采集"}</div><div class="sub">样本数: ${esc(tel.total_samples || 0)}</div></div>
+          <div class="kpi"><div class="label">专业 Playbook</div><div class="val">${esc(mems.active_count || 0)} 条生效</div><div class="sub">${esc(mems.proposed_count || 0)} 条待审核 · ~${esc(mems.playbook_tokens || 0)} tok</div></div>
+        </div>
+        <div class="bar-track"><div class="bar-fill ${poolPct >= 100 ? "ok" : "accent"}" style="width:${poolPct}%"></div></div>
+      </div>
+
+      <div class="card" style="border-color:rgba(46,204,113,.28)">
+        <div class="card-head">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <h2>专业经验 Playbook（租户: <span class="mono">${esc(activeTenant)}</span> · 零 KV 缓存失效）</h2>
+            <span class="pill ${memCfg.enabled ? "ok" : ""}">${memCfg.enabled ? "已开启注入" : "已关闭注入"}</span>
+            <span class="pill ${memCfg.auto_extract ? "accent" : ""}">${memCfg.auto_extract ? "自动提炼建议: 开" : "自动提炼建议: 关"}</span>
+            <span class="pill">版本 v=${esc(mems.playbook_version || "empty")}</span>
+          </div>
+          <div class="chip-row" style="margin:0">
+            <button class="btn ${memCfg.enabled ? "" : "primary"}" id="btn-mem-toggle-enabled">${memCfg.enabled ? "暂停 Playbook" : "启用 Playbook"}</button>
+            <button class="btn" id="btn-mem-toggle-extract">${memCfg.auto_extract ? "关闭自动提炼" : "开启自动提炼"}</button>
+          </div>
+        </div>
+        <div class="muted" style="font-size:12px;margin-bottom:10px">
+          工作机制：对话首轮将下方“已启用”规则固化进系统提示并锁定版本（重启不丢失），多轮对话期间即使新增/审核规则也<strong>绝不破坏</strong>当前会话 100K+ KV 前缀缓存，下一场新对话自动生效。从对话自动提炼的建议默认进入“待审核”，点一次“批准启用”即永久生效。
+        </div>
+        ${playbookModeWarning}
+        <form id="form-mem-add" class="form-grid" style="margin-bottom:12px">
+          <div class="field"><label>类型</label>
+            <select name="category">
+              <option value="preference" ${state.draftMemory.category === "preference" ? "selected" : ""}>编码偏好 (preference)</option>
+              <option value="codebase" ${state.draftMemory.category === "codebase" ? "selected" : ""}>仓库约定 (codebase)</option>
+              <option value="workflow" ${state.draftMemory.category === "workflow" ? "selected" : ""}>工作流规范 (workflow)</option>
+              <option value="tool_pattern" ${state.draftMemory.category === "tool_pattern" ? "selected" : ""}>工具用法 (tool_pattern)</option>
+              <option value="pitfall" ${state.draftMemory.category === "pitfall" ? "selected" : ""}>避坑经验 (pitfall)</option>
+            </select>
+          </div>
+          <div class="field"><label>规则标题</label><input name="title" placeholder="例如：默认使用中文回复、禁止强制 git push" value="${esc(state.draftMemory.title)}" required></div>
+          <div class="field span-2"><label>具体规则内容（自动过滤密钥）</label><input name="content" placeholder="例如：所有代码修改后必须运行 pytest，严禁未经批准重启线上服务" value="${esc(state.draftMemory.content)}" required></div>
+          <div class="field" style="align-self:end"><button class="btn primary" type="submit">+ 新增专业规则</button></div>
+        </form>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>状态</th><th>分类</th><th>规则内容</th><th>命中次数</th><th>操作</th></tr></thead>
+            <tbody>${memRows || '<tr><td colspan="5" class="muted">暂无专业规则。你可以在上方手动添加，或在对话中说“记住：以后都用 pytest 验证”，系统会自动提炼到此处供你一键审核。</td></tr>'}</tbody>
+          </table>
+        </div>
+      </div>
+
       <div class="card">
         <div class="card-head">
           <h2>Multi-Tenant API Token Isolation (${tenants.length} tenants)</h2>
@@ -1152,8 +1260,8 @@
           </div>
           <div class="field"><label>Learning Mode</label>
             <select name="learning_mode">
-              <option value="isolated" ${state.draftTenant.learning_mode === "isolated" ? "selected" : ""}>isolated (private LoRA)</option>
-              <option value="off" ${state.draftTenant.learning_mode === "off" ? "selected" : ""}>off (no capture)</option>
+              <option value="isolated" ${state.draftTenant.learning_mode === "isolated" ? "selected" : ""}>isolated (private LoRA &amp; Playbook)</option>
+              <option value="off" ${state.draftTenant.learning_mode === "off" ? "selected" : ""}>off (no capture / no injection)</option>
               <option value="shared" ${state.draftTenant.learning_mode === "shared" ? "selected" : ""}>shared (global pool)</option>
             </select>
           </div>
@@ -1166,19 +1274,14 @@
           </table>
         </div>
       </div>
+
       <div class="card">
         <div class="card-head">
-          <h2>Self-Evolving Drafter Policy &amp; Leakage-Free Telemetry</h2>
+          <h2>全局闲时无损提速进化策略（Global Drafter Policy · ${esc(activeFamily)}）</h2>
           <div class="chip-row">
             <button class="btn" id="btn-evo-tick">Run Scheduler Tick</button>
-            <button class="btn primary" id="btn-evo-trigger">Trigger Full Cycle (shared)</button>
+            <button class="btn primary" id="btn-evo-trigger">Trigger Full Cycle (${esc(activeTenant)})</button>
           </div>
-        </div>
-        <div class="kpi-row" style="margin-bottom:12px">
-          <div class="kpi"><div class="label">Train Pool (85%)</div><div class="val">${esc(tel.train_tokens || 0)} tok</div></div>
-          <div class="kpi"><div class="label">Heldout Lock (15%)</div><div class="val">${esc(tel.heldout_tokens || 0)} tok</div></div>
-          <div class="kpi"><div class="label">Rolling Tau</div><div class="val">${fmtNum(tel.rolling_tau, 3)}</div></div>
-          <div class="kpi"><div class="label">Mean Decode</div><div class="val">${fmtNum(tel.mean_decode_tok_s, 1)} tok/s</div></div>
         </div>
         <form id="form-evo-policy" class="form-grid">
           <div class="field"><label>Auto-Evolution Enabled</label>
@@ -1620,6 +1723,104 @@
   }
 
   function bindEvolutionActions() {
+    const evo = state.evolution || {};
+    const activeFamily = evo.model_family || evo.active_model_family || "ergo";
+    const activeTenant = evo.tenant_id || "shared";
+    const memCfg = (evo.memories && evo.memories.config) || {};
+
+    const famSel = $("#sel-evo-family");
+    if (famSel) {
+      famSel.onchange = async () => {
+        state.evoFamily = famSel.value;
+        await refreshAll({ forceRender: true });
+      };
+    }
+    const tenSel = $("#sel-evo-tenant");
+    if (tenSel) {
+      tenSel.onchange = async () => {
+        state.evoTenant = tenSel.value;
+        await refreshAll({ forceRender: true });
+      };
+    }
+    const btnMemEn = $("#btn-mem-toggle-enabled");
+    if (btnMemEn) {
+      btnMemEn.onclick = async () => {
+        try {
+          await apiWrite("PUT", "/api/memories/config", { tenant_id: activeTenant, enabled: !memCfg.enabled, actor: "studio" });
+          toast(!memCfg.enabled ? "已开启专业 Playbook 注入" : "已暂停专业 Playbook 注入");
+          await refreshAll({ forceRender: true });
+        } catch (e) { toast(e.message); }
+      };
+    }
+    const btnMemEx = $("#btn-mem-toggle-extract");
+    if (btnMemEx) {
+      btnMemEx.onclick = async () => {
+        try {
+          await apiWrite("PUT", "/api/memories/config", { tenant_id: activeTenant, auto_extract: !memCfg.auto_extract, actor: "studio" });
+          toast(!memCfg.auto_extract ? "已开启自动提炼建议" : "已关闭自动提炼建议");
+          await refreshAll({ forceRender: true });
+        } catch (e) { toast(e.message); }
+      };
+    }
+    const mform = $("#form-mem-add");
+    if (mform) {
+      const syncMemDraft = () => {
+        state.draftMemory = {
+          category: mform.querySelector("[name='category']").value,
+          title: mform.querySelector("[name='title']").value,
+          content: mform.querySelector("[name='content']").value,
+        };
+      };
+      mform.querySelectorAll("input, select").forEach((el) => {
+        el.oninput = syncMemDraft;
+        el.onchange = syncMemDraft;
+      });
+      mform.onsubmit = async (ev) => {
+        ev.preventDefault();
+        const fd = new FormData(mform);
+        try {
+          await apiWrite("POST", "/api/memories", {
+            tenant_id: activeTenant,
+            category: fd.get("category"),
+            title: fd.get("title"),
+            content: fd.get("content"),
+            status: "active",
+            actor: "studio",
+          });
+          state.draftMemory = { category: "preference", title: "", content: "" };
+          toast("已添加专业规则（新会话自动生效，不影响当前 KV 缓存）");
+          await refreshAll({ forceRender: true });
+        } catch (e) { toast(e.message); }
+      };
+    }
+    document.querySelectorAll("[data-mem-status]").forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          await apiWrite("PUT", `/api/memories/${encodeURIComponent(btn.dataset.memStatus)}`, {
+            status: btn.dataset.nextStatus,
+            actor: "studio",
+          });
+          toast(btn.dataset.nextStatus === "active" ? "已批准规则并启用" : "已暂停该规则");
+          await refreshAll({ forceRender: true });
+        } catch (e) { toast(e.message); }
+      };
+    });
+    document.querySelectorAll("[data-mem-del]").forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          await apiWrite("DELETE", `/api/memories/${encodeURIComponent(btn.dataset.memDel)}`, { actor: "studio" });
+          toast("已删除规则");
+          await refreshAll({ forceRender: true });
+        } catch (e) { toast(e.message); }
+      };
+    });
+    document.querySelectorAll("[data-tenant-select]").forEach((btn) => {
+      btn.onclick = async () => {
+        state.evoTenant = btn.dataset.tenantSelect;
+        await refreshAll({ forceRender: true });
+      };
+    });
+
     const tform = $("#form-tenant-add");
     if (tform) {
       const syncDraft = () => {
@@ -1667,7 +1868,7 @@
           });
           state.draftTenant = { tenant_id: "", label: "", raw_token: "", learning_mode: "isolated" };
           toast(`Registered tenant ${fd.get("tenant_id")} (only SHA256 saved)`);
-          await refreshAll();
+          await refreshAll({ forceRender: true });
         } catch (e) { toast(e.message); }
       };
     }
@@ -1675,9 +1876,9 @@
       btn.onclick = async () => {
         try {
           const tid = btn.dataset.tenantCycle;
-          const r = await apiWrite("POST", "/api/evolution/cycle", { force: true, tenant_id: tid, model_family: "deepseek_v41", recipe_id: "deepseek-v41-1017" });
-          toast(`Started isolated cycle ${r.run.run_id} for ${tid}`);
-          await refreshAll();
+          const r = await apiWrite("POST", "/api/evolution/cycle", { force: true, tenant_id: tid, model_family: activeFamily });
+          toast(`Started isolated cycle ${r.run.run_id} for ${tid} (${activeFamily})`);
+          await refreshAll({ forceRender: true });
         } catch (e) { toast(e.message); }
       };
     });
@@ -1686,7 +1887,7 @@
         try {
           await apiWrite("PUT", `/api/tenants/${encodeURIComponent(btn.dataset.tenantMode)}`, { learning_mode: btn.dataset.nextMode });
           toast(`Tenant ${btn.dataset.tenantMode} -> ${btn.dataset.nextMode}`);
-          await refreshAll();
+          await refreshAll({ forceRender: true });
         } catch (e) { toast(e.message); }
       };
     });
@@ -1700,6 +1901,10 @@
     });
     const form = $("#form-evo-policy");
     if (form) {
+      form.querySelectorAll("input, select").forEach((el) => {
+        el.oninput = () => { state.dirtyEvoPolicy = true; };
+        el.onchange = () => { state.dirtyEvoPolicy = true; };
+      });
       form.onsubmit = async (ev) => {
         ev.preventDefault();
         const fd = new FormData(form);
@@ -1712,8 +1917,9 @@
             min_net_gain_pct: Number(fd.get("min_net_gain_pct")),
             max_general_drop_pct: Number(fd.get("max_general_drop_pct")),
           });
+          state.dirtyEvoPolicy = false;
           toast("Evolution policy saved");
-          await refreshAll();
+          await refreshAll({ forceRender: true });
         } catch (e) { toast(e.message); }
       };
     }
@@ -1731,9 +1937,9 @@
     if (trig) {
       trig.onclick = async () => {
         try {
-          const r = await apiWrite("POST", "/api/evolution/cycle", { force: true, model_family: "deepseek_v41", recipe_id: "deepseek-v41-1017" });
-          toast(`Started full evolution cycle ${r.run.run_id}`);
-          await refreshAll();
+          const r = await apiWrite("POST", "/api/evolution/cycle", { force: true, tenant_id: activeTenant, model_family: activeFamily });
+          toast(`Started full evolution cycle ${r.run.run_id} (${activeTenant} · ${activeFamily})`);
+          await refreshAll({ forceRender: true });
         } catch (e) { toast(e.message); }
       };
     }
@@ -1813,6 +2019,7 @@
     destroyCharts();
     state.dirtyPricing = false;
     state.dirtyAliases = {};
+    state.dirtyEvoPolicy = false;
     document.querySelectorAll("#nav-tabs .tab").forEach((b) => b.classList.toggle("active", b.dataset.view === viewName));
     document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${viewName}`));
     state.view = viewName;
@@ -1835,12 +2042,16 @@
       const uqs = new URLSearchParams({ hours: String(state.usageHours), limit: "50" });
       if (state.usageTenant) uqs.set("tenant_id", state.usageTenant);
       if (state.usageRecipe) uqs.set("recipe_id", state.usageRecipe);
+      const eqs = new URLSearchParams();
+      if (state.evoFamily) eqs.set("model_family", state.evoFamily);
+      if (state.evoTenant) eqs.set("tenant_id", state.evoTenant);
+      const evoUrl = eqs.toString() ? `/api/evolution?${eqs.toString()}` : "/api/evolution";
       const [ov, arts, jobs, gates, evo, leases, audit, usage] = await Promise.all([
         apiGet("/api/overview"),
         apiGet("/api/artifacts"),
         apiGet("/api/jobs?limit=50"),
         apiGet("/api/gates?limit=50"),
-        apiGet("/api/evolution?model_family=deepseek_v41"),
+        apiGet(evoUrl),
         apiGet("/api/leases?limit=30"),
         apiGet("/api/audit?limit=60"),
         apiGet(`/api/usage?${uqs.toString()}`),
@@ -1858,7 +2069,8 @@
       const hasDirtyView = (
         isUserEditingActiveView() ||
         (state.view === "usage" && state.dirtyPricing) ||
-        (state.view === "models" && Object.keys(state.dirtyAliases).length > 0)
+        (state.view === "models" && Object.keys(state.dirtyAliases).length > 0) ||
+        (state.view === "evolution" && state.dirtyEvoPolicy)
       );
       if (forceRender || !hasDirtyView) {
         renderActiveView();
@@ -1879,7 +2091,7 @@
       "recipe.updated", "cluster.active_changed", "kv_cache.updated",
       "alias.updated", "alias.deleted", "pricing.updated",
       "tenant.updated", "tenant.adapter_changed",
-      "evolution.promoted", "evolution.rolled_back",
+      "evolution.promoted", "evolution.rolled_back", "evolution.memory_updated",
     ].forEach((t) => es.addEventListener(t, onChange));
   }
 

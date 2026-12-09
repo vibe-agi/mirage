@@ -16,6 +16,7 @@ from typing import Any
 from .daemon import MirageDaemon
 from .evolution import EvolutionError
 from .exl3 import Exl3Error, estimate_giant_model_fit, inspect_exl3_dir
+from .expert_memory import ExpertMemoryError
 from .gates import GateError
 from .jobs import JobError
 from .leases import KIND_PRIORITY, LeaseError
@@ -169,7 +170,7 @@ def make_handler(daemon: MirageDaemon):
             try:
                 code, resp = self._route(method, path, query, body)
                 self._send_json(code, resp)
-            except (LeaseError, ModelRegistryError, JobError, GateError, EvolutionError, TenantError, Exl3Error) as exc:
+            except (LeaseError, ModelRegistryError, JobError, GateError, EvolutionError, TenantError, Exl3Error, ExpertMemoryError) as exc:
                 extra = {"holder": exc.holder} if isinstance(exc, LeaseError) and exc.holder else {}
                 self._send_json(exc.status_code, {"error": str(exc), **extra})
             except PermissionError as exc:
@@ -625,18 +626,70 @@ def make_handler(daemon: MirageDaemon):
                 )
                 return 200, {"tenant": t}
 
-            # --- Self-Evolving Drafter OS ---
+            # --- Self-Evolving Drafter OS & Per-Tenant Expert Playbook ---
             if method == "GET" and path == "/api/evolution":
-                family = (query.get("model_family") or ["deepseek_v41"])[0]
-                tid = (query.get("tenant_id") or ["shared"])[0]
+                active_rcp = daemon.detect_active_recipe()
+                default_family = active_rcp["model_family"] if active_rcp else "ergo"
+                family = (query.get("model_family") or [default_family])[0] or default_family
+                tid = (query.get("tenant_id") or ["shared"])[0] or "shared"
+                families = sorted({
+                    str(r.get("model_family") or "")
+                    for r in daemon.models.list_recipes()
+                    if r.get("model_family")
+                } | {default_family, family})
                 return 200, {
+                    "model_family": family,
+                    "active_model_family": default_family,
+                    "active_recipe_id": active_rcp["recipe_id"] if active_rcp else None,
+                    "model_families": families,
                     "tenant_id": tid,
                     "policy": daemon.evolution.get_policy(tenant_id=tid),
                     "telemetry": daemon.evolution.telemetry_summary(family, tenant_id=tid),
+                    "memories": daemon.expert_memory.summary(tid),
                     "tenants": daemon.tenants.list_tenants(),
                     "runs": daemon.evolution.list_runs(tenant_id=None if (query.get("all_tenants") or ["1"])[0] == "1" else tid, limit=30),
                     "watchdogs": daemon.evolution.list_watchdogs(limit=20),
                 }
+
+            if method == "GET" and path == "/api/memories":
+                tid = (query.get("tenant_id") or ["shared"])[0] or "shared"
+                return 200, daemon.expert_memory.summary(tid)
+
+            if method == "POST" and path == "/api/memories":
+                mem = daemon.expert_memory.add_memory(
+                    tenant_id=str(body.get("tenant_id") or "shared"),
+                    category=str(body.get("category") or "preference"),
+                    title=str(body.get("title") or ""),
+                    content=str(body.get("content") or ""),
+                    confidence=float(body.get("confidence", 0.95)),
+                    status=str(body.get("status") or "active"),
+                    source_session_id=body.get("source_session_id"),
+                    actor=str(body.get("actor") or "operator"),
+                )
+                return 201, {"memory": mem, "summary": daemon.expert_memory.summary(mem["tenant_id"])}
+
+            if method == "PUT" and path == "/api/memories/config":
+                tid = str(body.get("tenant_id") or "shared")
+                patch = {k: v for k, v in body.items() if k not in ("tenant_id", "actor")}
+                cfg = daemon.expert_memory.update_config(tid, patch, actor=str(body.get("actor") or "operator"))
+                return 200, {"tenant_id": tid, "config": cfg, "summary": daemon.expert_memory.summary(tid)}
+
+            if method == "PUT" and path.startswith("/api/memories/") and path.count("/") == 3:
+                mid = urllib.parse.unquote(path.split("/")[3])
+                mem = daemon.expert_memory.update_memory(
+                    mid,
+                    title=body.get("title"),
+                    content=body.get("content"),
+                    category=body.get("category"),
+                    status=body.get("status"),
+                    actor=str(body.get("actor") or "operator"),
+                )
+                return 200, {"memory": mem, "summary": daemon.expert_memory.summary(mem["tenant_id"])}
+
+            if method == "DELETE" and path.startswith("/api/memories/") and path.count("/") == 3:
+                mid = urllib.parse.unquote(path.split("/")[3])
+                res = daemon.expert_memory.delete_memory(mid, actor=str(body.get("actor") or "operator"))
+                return 200, {**res, "summary": daemon.expert_memory.summary(res["tenant_id"])}
 
             if method == "PUT" and path == "/api/evolution/policy":
                 patch = {k: v for k, v in body.items() if k != "actor"}
@@ -686,8 +739,23 @@ def make_handler(daemon: MirageDaemon):
                 return 200, res
 
             if method == "POST" and path in ("/api/evolution/trigger", "/api/evolution/cycle"):
-                family = body.get("model_family", "deepseek_v41")
-                recipe_id = body.get("recipe_id", "deepseek-v41-1017")
+                active_rcp = daemon.detect_active_recipe()
+                family = body.get("model_family") or (active_rcp["model_family"] if active_rcp else "ergo")
+                recipe_id = body.get("recipe_id")
+                if not recipe_id:
+                    if active_rcp and active_rcp.get("model_family") == family:
+                        recipe_id = active_rcp["recipe_id"]
+                    else:
+                        matched = next(
+                            (
+                                r for r in daemon.models.list_recipes()
+                                if r.get("model_family") == family and r.get("status") not in ("archived", "draft")
+                            ),
+                            None,
+                        )
+                        if matched is None:
+                            raise KeyError(f"no active recipe found for model_family: {family}")
+                        recipe_id = matched["recipe_id"]
                 tid = body.get("tenant_id", "shared")
                 rcp = daemon.models.get_recipe(recipe_id)
                 if rcp is None:

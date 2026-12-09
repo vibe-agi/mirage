@@ -38,6 +38,8 @@ from .anthropic_compat import (
     openai_error_to_anthropic,
     openai_to_anthropic_response,
 )
+from .evo_pipeline import derive_session_id
+from .expert_memory import ExpertMemoryStore
 
 MAX_REQ_BODY_BYTES = 64 * 1024 * 1024  # 64 MiB (supports base64 images & 1M-context payloads)
 UPSTREAM_TIMEOUT_S = 1800.0            # 30 min (supports deep 1M-context prefills)
@@ -110,11 +112,20 @@ def _read_key_file(path: str | None) -> str:
 
 
 class _StreamMetricsTracker:
-    """Incrementally parses OpenAI & Anthropic SSE chunks to extract exact usage and TTFT."""
+    """Incrementally parses OpenAI & Anthropic SSE chunks to extract exact usage, TTFT, and spec metrics."""
 
-    def __init__(self, endpoint: str, clock: Callable[[], float] = time.perf_counter) -> None:
+    MAX_CAPTURE_CHARS = 16384
+
+    def __init__(
+        self,
+        endpoint: str,
+        clock: Callable[[], float] = time.perf_counter,
+        *,
+        capture_text: bool = False,
+    ) -> None:
         self.endpoint = endpoint
         self._clock = clock
+        self._capture_text = bool(capture_text)
         self._buf = bytearray()
         self.model: str = ""
         self.t_first_token: float | None = None
@@ -123,7 +134,24 @@ class _StreamMetricsTracker:
         self.generated_tokens: int = 0
         self.has_exact_usage: bool = False
         self._delta_chunks: int = 0
+        self.mirage_spec: dict[str, Any] | None = None
+        self._text_parts: list[str] = []
+        self._text_len: int = 0
         self.stream_error: str | None = None
+
+    def _append_text(self, text: Any) -> None:
+        if not self._capture_text or not isinstance(text, str) or not text:
+            return
+        rem = self.MAX_CAPTURE_CHARS - self._text_len
+        if rem <= 0:
+            return
+        frag = text[:rem]
+        self._text_parts.append(frag)
+        self._text_len += len(frag)
+
+    @property
+    def response_text(self) -> str:
+        return "".join(self._text_parts)
 
     def feed(self, chunk: bytes) -> None:
         if not chunk:
@@ -188,6 +216,7 @@ class _StreamMetricsTracker:
             ):
                 self._mark_first_token()
                 self._delta_chunks += 1
+                self._append_text(delta.get("text"))
             return
         if ev_type == "message_delta":
             self._apply_anthropic_usage(obj.get("usage"))
@@ -203,6 +232,8 @@ class _StreamMetricsTracker:
             if obj.get("delta"):
                 self._mark_first_token()
                 self._delta_chunks += 1
+                if ev_type == "response.output_text.delta":
+                    self._append_text(obj.get("delta"))
             return
         if ev_type in ("response.completed", "response.incomplete", "response.done"):
             resp = obj.get("response") or {}
@@ -227,9 +258,11 @@ class _StreamMetricsTracker:
                     ):
                         self._mark_first_token()
                         self._delta_chunks += 1
+                        self._append_text(delta.get("content"))
                 elif c0.get("text"):
                     self._mark_first_token()
                     self._delta_chunks += 1
+                    self._append_text(c0.get("text"))
         if obj.get("usage"):
             self._apply_openai_usage(obj.get("usage"))
 
@@ -251,10 +284,14 @@ class _StreamMetricsTracker:
             if out >= self.generated_tokens:
                 self.generated_tokens = out
             self.has_exact_usage = True
+        if isinstance(usage.get("mirage_spec"), dict):
+            self.mirage_spec = dict(usage["mirage_spec"])
 
     def _apply_openai_usage(self, usage: Any) -> None:
         if not isinstance(usage, dict):
             return
+        if isinstance(usage.get("mirage_spec"), dict):
+            self.mirage_spec = dict(usage["mirage_spec"])
         pt = usage.get("prompt_tokens")
         if pt is None:
             pt = usage.get("input_tokens")
@@ -303,6 +340,108 @@ def _extract_json_usage(endpoint: str, payload: dict[str, Any]) -> tuple[str, in
         cached = usage.get("cached_tokens") or 0
     pt_i = max(0, int(pt))
     return model, pt_i, max(0, min(pt_i, int(cached))), max(0, int(ct))
+
+
+def _extract_mirage_spec(payload: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(payload, dict):
+        return None
+    usage = payload.get("usage")
+    if isinstance(usage, dict) and isinstance(usage.get("mirage_spec"), dict):
+        return dict(usage["mirage_spec"])
+    return None
+
+
+def _extract_json_response_text(endpoint: str, payload: dict[str, Any] | None) -> str:
+    if not isinstance(payload, dict):
+        return ""
+    if endpoint.startswith("/v1/messages") or isinstance(payload.get("content"), list):
+        parts = [
+            str(blk.get("text") or "")
+            for blk in (payload.get("content") or [])
+            if isinstance(blk, dict) and blk.get("type") == "text" and isinstance(blk.get("text"), str)
+        ]
+        if parts:
+            return "\n".join(parts)[:16384]
+    choices = payload.get("choices")
+    if isinstance(choices, list) and choices:
+        c0 = choices[0]
+        if isinstance(c0, dict):
+            msg = c0.get("message")
+            if isinstance(msg, dict) and isinstance(msg.get("content"), str):
+                return msg["content"][:16384]
+            if isinstance(c0.get("text"), str):
+                return c0["text"][:16384]
+    return ""
+
+
+def _is_mid_conversation(req_json: dict[str, Any] | None) -> bool:
+    """Return True if the request already contains assistant/tool turns or >= 3 non-system messages."""
+    if not isinstance(req_json, dict):
+        return False
+    msgs = req_json.get("messages")
+    if not isinstance(msgs, list):
+        return False
+    non_sys = 0
+    for m in msgs:
+        if not isinstance(m, dict):
+            continue
+        role = str(m.get("role") or "")
+        if role in ("assistant", "tool"):
+            return True
+        if role not in ("system", "developer"):
+            non_sys += 1
+    return non_sys >= 3
+
+
+def _inject_playbook_into_request(endpoint: str, req_json: dict[str, Any], playbook: str) -> bool:
+    """Deterministically append a session-pinned Playbook to the system prompt (returns True if mutated)."""
+    if not playbook:
+        return False
+    marker = ExpertMemoryStore.PLAYBOOK_MARKER
+    if endpoint in ("/v1/messages", "/v1/messages/count_tokens"):
+        sys_val = req_json.get("system")
+        if isinstance(sys_val, str):
+            if marker in sys_val:
+                return False
+            req_json["system"] = f"{sys_val}\n\n{playbook}" if sys_val else playbook
+            return True
+        if isinstance(sys_val, list):
+            for blk in sys_val:
+                if isinstance(blk, dict) and marker in str(blk.get("text") or ""):
+                    return False
+                if isinstance(blk, str) and marker in blk:
+                    return False
+            req_json["system"] = list(sys_val) + [{"type": "text", "text": playbook}]
+            return True
+        if not sys_val:
+            req_json["system"] = playbook
+            return True
+        return False
+    if endpoint == "/v1/chat/completions":
+        msgs = req_json.get("messages")
+        if not isinstance(msgs, list):
+            return False
+        if msgs and isinstance(msgs[0], dict) and msgs[0].get("role") in ("system", "developer"):
+            c = msgs[0].get("content")
+            if isinstance(c, str):
+                if marker in c:
+                    return False
+                new_msgs = list(msgs)
+                new_msgs[0] = {**msgs[0], "content": f"{c}\n\n{playbook}" if c else playbook}
+                req_json["messages"] = new_msgs
+                return True
+            if isinstance(c, list):
+                for blk in c:
+                    if isinstance(blk, dict) and marker in str(blk.get("text") or ""):
+                        return False
+                new_msgs = list(msgs)
+                new_msgs[0] = {**msgs[0], "content": list(c) + [{"type": "text", "text": f"\n\n{playbook}"}]}
+                req_json["messages"] = new_msgs
+                return True
+            return False
+        req_json["messages"] = [{"role": "system", "content": playbook}] + list(msgs)
+        return True
+    return False
 
 
 def compute_speed_metrics(
@@ -416,7 +555,7 @@ class GatewayState:
             return {
                 "tenant_id": "master",
                 "label": "Cluster Master Key",
-                "learning_mode": "shared",
+                "learning_mode": "off",
                 "status": "active",
                 "token_fingerprint": "master-key",
             }, 200, ""
@@ -660,8 +799,35 @@ def make_gateway_server(
                 elif lm.startswith("claude-") or req_model == recipe_id:
                     upstream_model = served_model
 
+            learning_mode = str(tenant.get("learning_mode") or "off").strip().lower()
+            eff_tid = "shared" if learning_mode == "shared" else str(tenant.get("tenant_id") or "shared")
+            session_id = (
+                derive_session_id(eff_tid, req_json)
+                if (req_json is not None and method == "POST" and is_model_endpoint)
+                else ""
+            )
+
+            playbook_used_ids: list[str] = []
             if req_json is not None and method == "POST":
                 mutated = False
+                if (
+                    learning_mode != "off"
+                    and endpoint in ("/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens")
+                    and hasattr(daemon, "expert_memory")
+                    and daemon.expert_memory is not None
+                ):
+                    try:
+                        playbook, used_ids = daemon.expert_memory.playbook_for_session(
+                            eff_tid,
+                            session_id,
+                            is_mid_conversation=_is_mid_conversation(req_json),
+                            pin_if_missing=(endpoint != "/v1/messages/count_tokens"),
+                        )
+                        if playbook and _inject_playbook_into_request(endpoint, req_json, playbook):
+                            mutated = True
+                            playbook_used_ids = used_ids
+                    except Exception:
+                        pass
                 if endpoint in ("/v1/chat/completions", "/v1/completions") and is_stream:
                     sopt = req_json.get("stream_options")
                     if not isinstance(sopt, dict) or "include_usage" not in sopt:
@@ -711,9 +877,12 @@ def make_gateway_server(
             fwd_headers: dict[str, str] = {}
             for k, v in self.headers.items():
                 kl = k.lower()
-                if kl in _HOP_BY_HOP or kl in ("authorization", "x-api-key"):
+                if kl in _HOP_BY_HOP or kl in ("authorization", "x-api-key", "x-mirage-tenant", "x-mirage-learning-mode"):
                     continue
                 fwd_headers[k] = v
+            fwd_headers["X-Mirage-Learning-Mode"] = learning_mode
+            if learning_mode != "off":
+                fwd_headers["X-Mirage-Tenant"] = eff_tid
             up_key = gw.upstream_key()
             if up_key:
                 fwd_headers["Authorization"] = f"Bearer {up_key}"
@@ -745,7 +914,50 @@ def make_gateway_server(
             cached_toks = 0
             gen_toks = 0
             t_first_tok: float | None = None
+            mirage_spec: dict[str, Any] | None = None
+            resp_text = ""
             headers_sent = False
+            request_recorded = False
+            recorded_decode_tok_s: float | None = None
+
+            def _record_request_once() -> None:
+                nonlocal request_recorded, recorded_decode_tok_s
+                if request_recorded or not is_inference:
+                    return
+                request_recorded = True
+                t_end = gw._perf()
+                ttft_s, tpot_ms, decode_tok_s, prefill_tok_s, total_s = compute_speed_metrics(
+                    is_stream=is_stream,
+                    prompt_tokens=prompt_toks,
+                    cached_tokens=cached_toks,
+                    generated_tokens=gen_toks,
+                    t_start=t_start,
+                    t_first_token=t_first_tok,
+                    t_end=t_end,
+                )
+                recorded_decode_tok_s = decode_tok_s
+                try:
+                    daemon.store.add_request(
+                        ts=wall_ts,
+                        tenant_id=tenant["tenant_id"],
+                        recipe_id=recipe_id,
+                        model=served_model or resp_model or req_model or recipe_id,
+                        endpoint=endpoint,
+                        stream=is_stream,
+                        status=status_str,
+                        prompt_tokens=prompt_toks,
+                        cached_tokens=cached_toks,
+                        generated_tokens=gen_toks,
+                        prefill_tok_s=prefill_tok_s,
+                        decode_tok_s=decode_tok_s,
+                        ttft_s=ttft_s,
+                        tpot_ms=tpot_ms,
+                        total_s=total_s,
+                        client_ip=self._client_ip(),
+                        error_msg=err_msg,
+                    )
+                except Exception:
+                    pass
 
             try:
                 conn = http.client.HTTPConnection(gw.upstream_host, gw.upstream_port, timeout=UPSTREAM_TIMEOUT_S)
@@ -791,7 +1003,7 @@ def make_gateway_server(
                     status_str = f"http_{up_status}"
 
                 if is_sse_resp and up_status < 400:
-                    tracker = _StreamMetricsTracker(endpoint, clock=gw._perf)
+                    tracker = _StreamMetricsTracker(endpoint, clock=gw._perf, capture_text=(learning_mode != "off"))
                     adapter = (
                         OpenAIToAnthropicStreamAdapter(req_model=req_model, echo_model=alias_name or "")
                         if translate_anthropic
@@ -963,6 +1175,12 @@ def make_gateway_server(
                         cached_toks = min(prompt_toks, tracker.cached_tokens) if prompt_toks > 0 else tracker.cached_tokens
                         gen_toks = tracker.generated_tokens if tracker.has_exact_usage else tracker._delta_chunks
                         t_first_tok = tracker.t_first_token
+                        mirage_spec = (
+                            adapter.mirage_spec
+                            if (adapter is not None and adapter.mirage_spec is not None)
+                            else tracker.mirage_spec
+                        )
+                        resp_text = tracker.response_text
                 else:
                     raw_body = resp.read()
                     if method == "GET" and endpoint == "/v1/models" and up_status == 200 and raw_body:
@@ -995,6 +1213,12 @@ def make_gateway_server(
                         try:
                             jdoc = json.loads(raw_body.decode("utf-8", errors="replace"))
                             if isinstance(jdoc, dict):
+                                mirage_spec = _extract_mirage_spec(jdoc)
+                                if learning_mode != "off":
+                                    resp_text = _extract_json_response_text(
+                                        "/v1/chat/completions" if translate_anthropic else endpoint,
+                                        jdoc,
+                                    )
                                 if translate_anthropic:
                                     jdoc = openai_to_anthropic_response(
                                         jdoc,
@@ -1016,6 +1240,8 @@ def make_gateway_server(
                             raw_body = json.dumps(anth_err, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                             up_ctype = "application/json; charset=utf-8"
 
+                    if is_inference:
+                        _record_request_once()
                     self.send_response(up_status)
                     self.send_header("Content-Type", up_ctype)
                     self.send_header("Content-Length", str(len(raw_body)))
@@ -1055,38 +1281,32 @@ def make_gateway_server(
                 if req_id:
                     gw.track_end(req_id)
                 if is_inference:
-                    t_end = gw._perf()
-                    ttft_s, tpot_ms, decode_tok_s, prefill_tok_s, total_s = compute_speed_metrics(
-                        is_stream=is_stream,
-                        prompt_tokens=prompt_toks,
-                        cached_tokens=cached_toks,
-                        generated_tokens=gen_toks,
-                        t_start=t_start,
-                        t_first_token=t_first_tok,
-                        t_end=t_end,
-                    )
-                    try:
-                        daemon.store.add_request(
-                            ts=wall_ts,
-                            tenant_id=tenant["tenant_id"],
-                            recipe_id=recipe_id,
-                            model=served_model or resp_model or req_model or recipe_id,
-                            endpoint=endpoint,
-                            stream=is_stream,
-                            status=status_str,
-                            prompt_tokens=prompt_toks,
-                            cached_tokens=cached_toks,
-                            generated_tokens=gen_toks,
-                            prefill_tok_s=prefill_tok_s,
-                            decode_tok_s=decode_tok_s,
-                            ttft_s=ttft_s,
-                            tpot_ms=tpot_ms,
-                            total_s=total_s,
-                            client_ip=self._client_ip(),
-                            error_msg=err_msg,
-                        )
-                    except Exception:
-                        pass
+                    _record_request_once()
+                    if (
+                        status_str == "ok"
+                        and gen_toks > 0
+                        and learning_mode != "off"
+                        and hasattr(daemon, "on_gateway_request_complete")
+                    ):
+                        try:
+                            daemon.on_gateway_request_complete(
+                                tenant=tenant,
+                                model_family=model_family,
+                                recipe_id=recipe_id,
+                                endpoint=endpoint,
+                                session_id=session_id,
+                                req_json=req_json,
+                                response_text=resp_text,
+                                prompt_tokens=prompt_toks,
+                                cached_tokens=cached_toks,
+                                generated_tokens=gen_toks,
+                                decode_tok_s=recorded_decode_tok_s,
+                                mirage_spec=mirage_spec,
+                                playbook_used_ids=playbook_used_ids,
+                                status=status_str,
+                            )
+                        except Exception:
+                            pass
 
     class _GatewayHTTPServer(ThreadingHTTPServer):
         daemon_threads = True
