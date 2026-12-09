@@ -271,7 +271,7 @@
         </div>
         <div class="kpi-row">
           <div class="kpi"><div class="label">智能层（Playbook + RSI）</div><div class="val">${esc(ovEvo.memories_total || 0)} 条规则</div><div class="sub">Session Pinning · 0% KV 失效</div></div>
-          <div class="kpi"><div class="label">速度层（Spec τ / 缓存命中）</div><div class="val">${h.spec_tau != null ? `τ ${fmtNum(h.spec_tau, 2)}` : `${fmtNum(u24.cache_hit_pct || 0, 1)}% KV`}</div><div class="sub">${ovRt.supported ? `M3 切换 ${esc(ovRt.swap_count || 0)} 次 · 0 重捕获` : `24h 均速 ${fmtNum(u24.avg_decode_tok_s || 0, 1)} tok/s`}</div></div>
+          <div class="kpi"><div class="label">速度层（Spec τ / 缓存命中）</div><div class="val">${(h.spec_tau && h.spec_tau > 0) ? `τ ${fmtNum(h.spec_tau, 2)}` : `${fmtNum(u24.cache_hit_pct || 0, 1)}% KV`}</div><div class="sub">${ovRt.supported ? `M3 切换 ${esc(ovRt.swap_count || 0)} 次 · 0 重捕获` : `24h 均速 ${fmtNum(u24.avg_decode_tok_s || 0, 1)} tok/s`}</div></div>
           <div class="kpi"><div class="label">内存层（4 卡可用 / NVMe KV）</div><div class="val">${fmtNum(totalFreeRamGib, 1)} GiB</div><div class="sub">持久化 KV ${esc(kv.entries || 0)} 条 · 继承 ${esc(kv.adopted || 0)} 条</div></div>
           <div class="kpi"><div class="label">S3.1 热专家收敛 / 预计减负</div><div class="val" style="color:var(--ok)">${ovMemSaved != null ? `-${fmtNum(ovMemSaved, 1)} GiB/卡` : `${fmtNum(ovRs.token_progress_pct || 0, 1)}%`}</div><div class="sub">${ovRs.ready_for_repack ? "已收敛可生成 S3.2 混合精度包" : `已采 ${fmtTokens(ovRs.observed_tokens || 0)} tok · 进度 ${fmtNum(ovRs.token_progress_pct || 0, 1)}%`}</div></div>
         </div>
@@ -1266,6 +1266,8 @@
 
     const rsiRuns = evo.rsi_runs || [];
     const lastRsi = rsiRuns[0] || null;
+    const liveStaleCount = Number(evo.stale_memories_count || 0);
+    const rsiDisabled = Boolean(selectedTenantObj && (selectedTenantObj.learning_mode === "off" || selectedTenantObj.status !== "active"));
     const rsiCardHtml = `
       <div class="card" style="border-color:rgba(46,204,113,.30)">
         <div class="card-head">
@@ -1274,8 +1276,8 @@
             <span class="pill ok">0% 权重漂移 · 0% KV 失效</span>
           </div>
           <div class="chip-row" style="margin:0">
-            <button class="btn" type="button" id="btn-rsi-prune" ${(lastRsi && (lastRsi.stale_memory_ids || []).length > 0) ? "" : "disabled"}>清理过期规则 (${esc(lastRsi ? (lastRsi.stale_memory_ids || []).length : 0)})</button>
-            <button class="btn primary" type="button" id="btn-run-rsi" ${selectedTenantObj && (selectedTenantObj.learning_mode === "off" || selectedTenantObj.status !== "active") ? "disabled" : ""}>立即复盘轨迹 (${esc(activeTenant)})</button>
+            <button class="btn" type="button" id="btn-rsi-prune" ${(!ov.control_enabled || rsiDisabled || liveStaleCount <= 0) ? "disabled" : ""}>清理过期规则 (${esc(liveStaleCount)})</button>
+            <button class="btn primary" type="button" id="btn-run-rsi" ${rsiDisabled ? "disabled" : ""}>立即复盘轨迹 (${esc(activeTenant)})</button>
           </div>
         </div>
         <div class="muted" style="font-size:12px">
@@ -2003,7 +2005,8 @@
     const pruneRsiBtn = $("#btn-rsi-prune");
     if (pruneRsiBtn) {
       pruneRsiBtn.onclick = async () => {
-        if (!confirm(`确认停用租户 ${activeTenant} 超过 30 天零命中的过期规则？（可随时重新启用）`)) return;
+        const effScope = (selectedTenantObj && selectedTenantObj.learning_mode === "shared") ? "shared（全局共享池）" : activeTenant;
+        if (!confirm(`确认停用 ${effScope} 超过 30 天零命中的过期规则？（可随时重新启用）`)) return;
         pruneRsiBtn.disabled = true;
         try {
           const res = await apiWrite("POST", "/api/evolution/rsi/prune-stale", { tenant_id: activeTenant, min_age_days: 30, actor: "studio" });

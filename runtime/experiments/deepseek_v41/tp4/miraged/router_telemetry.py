@@ -174,6 +174,7 @@ class RouterTelemetryManager:
         self._last_live_raw: dict[str, dict[str, Any]] = {}
         self._last_poll_status: dict[str, Any] = {"reachable": False, "supported": False}
         self._report_cache: dict[tuple[str, int, int, bool], dict[str, Any]] = {}
+        self._build_lock = threading.Lock()
 
     def set_runtime_url(self, url: str) -> None:
         with self._lock:
@@ -522,6 +523,36 @@ class RouterTelemetryManager:
                 out_c = dict(cached)
                 out_c["live_poll"] = poll_info
                 return out_c
+
+        # Single-flight build lock prevents dual-thread GIL stampede when /api/overview & /api/evolution miss simultaneously
+        with self._build_lock:
+            with self._lock:
+                cached = self._report_cache.get(cache_key)
+                if cached is not None:
+                    out_c = dict(cached)
+                    out_c["live_poll"] = poll_info
+                    return out_c
+            return self._build_readiness_uncached(
+                model_family=model_family,
+                meta_rows=meta_rows,
+                cache_key=cache_key,
+                poll_info=poll_info,
+                hot_frac=hot_frac,
+                warm_frac=warm_frac,
+                include_bitwidth_plan=include_bitwidth_plan,
+            )
+
+    def _build_readiness_uncached(
+        self,
+        *,
+        model_family: str,
+        meta_rows: list[dict[str, Any]],
+        cache_key: tuple[str, int, int, bool],
+        poll_info: dict[str, Any],
+        hot_frac: float,
+        warm_frac: float,
+        include_bitwidth_plan: bool,
+    ) -> dict[str, Any]:
 
         layers = int(meta_rows[0]["num_moe_layers"])
         experts = int(meta_rows[0]["num_experts"])

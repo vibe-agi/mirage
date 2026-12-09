@@ -20,6 +20,7 @@ if str(TP4_DIR) not in sys.path:
 from miraged.config import load_cluster  # noqa: E402
 from miraged.daemon import MirageDaemon  # noqa: E402
 from miraged.exl3_repack import (  # noqa: E402
+    EXL3_MUL1_MARKER,
     Exl3RepackError,
     repack_ergo_mixed_exl3,
     verify_mixed_exl3_pack,
@@ -66,7 +67,7 @@ def _write_synth_ergo_exl3_pack(
                 tensors.append((base + ".trellis", "I16", [2, 2, 16 * expert_bits], trellis_bytes))
                 tensors.append((base + ".suh", "F16", [32], b"\x04" * (32 * 2)))
                 tensors.append((base + ".svh", "F16", [32], b"\x05" * (32 * 2)))
-                tensors.append((base + ".mul1", "I32", [], struct.pack("<i", expert_bits)))
+                tensors.append((base + ".mul1", "I32", [], struct.pack("<i", EXL3_MUL1_MARKER)))
 
     hdr: dict[str, Any] = {}
     off = 0
@@ -127,11 +128,27 @@ def test_s3_2_mixed_exl3_streaming_repack_multishard_and_verify(tmp_path: Path) 
     assert (out_dir / "SHA256SUMS").is_file()
     assert (out_dir / "tokenizer.json").is_file()
 
-    # Independent verification must pass
+    # Independent verification must pass & expert_bits.json MUST follow dgpp-serve mutual-exclusion schema!
+    eb_written = json.loads((out_dir / "expert_bits.json").read_text(encoding="utf-8"))
+    assert "per_expert_bits" in eb_written and "up_bits" not in eb_written and "down_bits" not in eb_written
     ver = verify_mixed_exl3_pack(str(out_dir), verify_sha256=True)
     assert ver["valid"] is True
     assert ver["checked_expert_trellises"] == 2 * 4 * 2  # 2 MoE layers * 4 experts * (up+down)
     assert ver["verified_sha256_files"] >= len(manifest["shards"]) + 3
+
+    # Mutual-exclusion violation (both per_expert_bits and up_bits) MUST be rejected!
+    bad_eb = dict(eb_written, up_bits=eb_written["per_expert_bits"], down_bits=eb_written["per_expert_bits"])
+    (out_dir / "expert_bits.json").write_text(json.dumps(bad_eb), encoding="utf-8")
+    with pytest.raises(Exl3RepackError, match="cannot specify both"):
+        verify_mixed_exl3_pack(str(out_dir), verify_sha256=False)
+    (out_dir / "expert_bits.json").write_text(json.dumps(eb_written), encoding="utf-8")
+
+    # Empty SHA256SUMS MUST be rejected (incomplete coverage check)
+    orig_sums = (out_dir / "SHA256SUMS").read_text(encoding="utf-8")
+    (out_dir / "SHA256SUMS").write_text("", encoding="utf-8")
+    with pytest.raises(Exl3RepackError, match="incomplete"):
+        verify_mixed_exl3_pack(str(out_dir), verify_sha256=True)
+    (out_dir / "SHA256SUMS").write_text(orig_sums, encoding="utf-8")
 
     # Corrupting a shard byte MUST be caught by verify_mixed_exl3_pack
     first_shard = out_dir / manifest["shards"][0]["file"]
@@ -183,10 +200,15 @@ def test_s4_2_auto_idle_rsi_stale_prune_and_s4_4_warroom_apis(tmp_path: Path) ->
         cur.execute("UPDATE tenant_memories SET created_ts = ?, updated_ts = ? WHERE memory_id = ?", (old_t, old_t, m_old["memory_id"]))
     m_new = d.expert_memory.add_memory(tenant_id="matrix", category="workflow", title="Fresh rule", content="Always run pytest", status="active")
 
-    # 1. Idle tick triggers auto-RSI once (throttled on second tick immediately after!)
+    # 1. Idle tick does NOT run auto-RSI while read-only (`control_enabled=False`); runs once when enabled
+    tick_ro = d.evolution_tick(idle_minutes_override=15.0)
+    assert "auto_rsi" not in tick_ro
+    d.control_enabled = True
     tick1 = d.evolution_tick(idle_minutes_override=15.0)
     assert "auto_rsi" in tick1 and tick1["auto_rsi"]["tenant_id"] == "matrix"
     assert tick1["auto_rsi"]["proposals_created"] >= 1
+    # Verify "shared" (0 traces) did NOT spam an empty rsi_runs row into SQLite!
+    assert d.trajectory_rsi.list_runs(tenant_id="shared") == []
     tick2 = d.evolution_tick(idle_minutes_override=16.0)
     assert "auto_rsi" not in tick2
 
@@ -219,6 +241,17 @@ def test_s4_2_auto_idle_rsi_stale_prune_and_s4_4_warroom_apis(tmp_path: Path) ->
         assert eb["version"] == 1 and eb["num_moe_layers"] == 2 and eb["num_experts"] == 10
         assert eb["bitwidth_histogram"] == {"4": 4, "3": 6, "2": 10}
 
+        # NaN/negative min_age_days MUST fail with 400 (never silently prune 1-day rules!)
+        for bad_days in ("NaN", -5, 0):
+            code_bad, _ = _req(
+                port,
+                "POST",
+                "/api/evolution/rsi/prune-stale",
+                {"tenant_id": "matrix", "min_age_days": bad_days},
+                headers={"X-Mirage-Control": "1"},
+            )
+            assert code_bad == 400
+
         # Prune stale disables ONLY the 45-day zero-hit rule, keeping fresh rule active
         code_pr, pr = _req(
             port,
@@ -231,6 +264,10 @@ def test_s4_2_auto_idle_rsi_stale_prune_and_s4_4_warroom_apis(tmp_path: Path) ->
         assert pr["pruned"]["disabled_ids"] == [m_old["memory_id"]]
         assert d.expert_memory.get_memory(m_old["memory_id"])["status"] == "disabled"
         assert d.expert_memory.get_memory(m_new["memory_id"])["status"] == "active"
+
+        # Live stale_memories_count in /api/evolution immediately drops to 0 after pruning!
+        code_evo, evo_after = _req(port, "GET", "/api/evolution?model_family=ergo&tenant_id=matrix")
+        assert code_evo == 200 and evo_after["stale_memories_count"] == 0
 
         # Overview includes S4.4 War-Room fields
         code_ov, ov = _req(port, "GET", "/api/overview")

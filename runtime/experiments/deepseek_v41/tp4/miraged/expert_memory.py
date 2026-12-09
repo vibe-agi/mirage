@@ -216,11 +216,17 @@ class ExpertMemoryStore:
         self._emit("evolution.memory_updated", {"tenant_id": tid, "config": cfg})
         return cfg
 
-    def count_memories(self, tenant_id: str | None = None) -> int:
+    def count_memories(self, tenant_id: str | None = None, *, status: str | None = None) -> int:
+        clauses: list[str] = []
+        params: list[Any] = []
         if tenant_id:
-            row = self.store.query_one("SELECT COUNT(*) AS n FROM tenant_memories WHERE tenant_id = ?", (tenant_id,))
-        else:
-            row = self.store.query_one("SELECT COUNT(*) AS n FROM tenant_memories")
+            clauses.append("tenant_id = ?")
+            params.append(tenant_id)
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        row = self.store.query_one(f"SELECT COUNT(*) AS n FROM tenant_memories{where}", tuple(params))
         return int(row["n"]) if row else 0
 
     def list_memories(

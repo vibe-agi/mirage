@@ -653,6 +653,7 @@ def make_handler(daemon: MirageDaemon):
                     "runtime_adapters": daemon.dspark_runtime_status() if family == "ergo" else {"supported": False},
                     "router_stats": daemon.router_telemetry.build_readiness_report(model_family=family),
                     "rsi_runs": daemon.trajectory_rsi.list_runs(tenant_id=daemon.resolve_effective_rsi_tenant(tid), limit=10),
+                    "stale_memories_count": daemon.count_stale_memories(tenant_id=tid, min_age_days=30.0),
                     "tenants": daemon.tenants.list_tenants(),
                     "runs": daemon.evolution.list_runs(tenant_id=None if (query.get("all_tenants") or ["1"])[0] == "1" else tid, limit=30),
                     "watchdogs": daemon.evolution.list_watchdogs(limit=20),

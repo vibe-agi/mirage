@@ -296,15 +296,15 @@ class MirageDaemon:
             live_decode_tok_s=self.health.latest.get("last_decode_tok_s"),
         )
         # S4.2 Automatic Idle Trajectory RSI: lightweight CPU-only (<5 ms), 0 GPU, 0% KV invalidation,
-        # throttled to at most once every 6 hours per active tenant when cluster is idle >= 10m.
-        if in_flight == 0 and idle_m >= 10.0:
+        # gated on control_enabled & zero traffic, throttled to once per 6h per active tenant, zero empty-DB spam.
+        if self.control_enabled and in_flight == 0 and intake_conns == 0 and idle_m >= 10.0:
             auto_rsi = self._maybe_run_idle_trajectory_rsi(now)
             if auto_rsi is not None:
                 res["auto_rsi"] = auto_rsi
         return res
 
     def _maybe_run_idle_trajectory_rsi(self, now: float, *, interval_s: float = 21600.0) -> dict[str, Any] | None:
-        """Run at most one throttled idle Trajectory RSI pass across active tenants per tick."""
+        """Run at most one throttled idle Trajectory RSI pass across active tenants per tick (no 0-trace DB spam)."""
         candidate_tids: list[str] = ["shared"]
         for t in self.tenants.list_tenants():
             if t.get("status") == "active" and t.get("learning_mode") == "isolated":
@@ -317,6 +317,13 @@ class MirageDaemon:
             with self._lock:
                 self._last_auto_rsi_ts[tid] = now
             try:
+                has_any = False
+                for fam in ("ergo", "deepseek_v41", "glm53_flash", "generic"):
+                    if self.traces.read_split(tid, fam, "train_pool", limit=1):
+                        has_any = True
+                        break
+                if not has_any:
+                    continue
                 summary = self.run_trajectory_rsi(tenant_id=tid, dry_run=False, max_traces=1200, actor="auto_rsi")
                 if summary.get("trajectories_total", 0) > 0:
                     return {
@@ -405,6 +412,16 @@ class MirageDaemon:
             all_traces.extend(self.traces.read_split(tid, fam, "train_pool", limit=per_bucket))
         return self.trajectory_rsi.run_cycle(tenant_id=tid, traces=all_traces[:capped], dry_run=dry_run, actor=actor)
 
+    def count_stale_memories(self, *, tenant_id: str = "shared", min_age_days: float = 30.0) -> int:
+        eff_tid = self.resolve_effective_rsi_tenant(tenant_id)
+        now = self._clock()
+        cutoff = now - max(1.0, float(min_age_days)) * 86400.0
+        n = 0
+        for m in self.expert_memory.list_memories(tenant_id=eff_tid, status="active", limit=500):
+            if int(m.get("hits") or 0) == 0 and float(m.get("created_ts") or now) < cutoff:
+                n += 1
+        return n
+
     def prune_stale_memories(
         self,
         *,
@@ -413,16 +430,33 @@ class MirageDaemon:
         actor: str = "operator",
     ) -> dict[str, Any]:
         """Disable stale zero-hit active Playbook rules older than `min_age_days` (reversible, audited)."""
-        eff_tid = self.resolve_effective_rsi_tenant(tenant_id)
-        cutoff = self._clock() - max(1.0, float(min_age_days)) * 86400.0
+        if not self.control_enabled:
+            raise PermissionError("control mutations disabled (--read-only)")
+        if isinstance(min_age_days, bool):
+            raise ValueError("min_age_days must be a finite number in [1, 3650]")
+        days = float(min_age_days)
+        if not math.isfinite(days) or days < 1.0 or days > 3650.0:
+            raise ValueError(f"min_age_days must be finite in [1, 3650], got {min_age_days!r}")
+        tid = (str(tenant_id) or "shared").strip() or "shared"
+        if tid != "shared":
+            t_rec = self.tenants.get(tid)
+            if t_rec is None:
+                raise KeyError(f"tenant not found: {tid}")
+            if t_rec.get("status") != "active":
+                raise PermissionError(f"tenant '{tid}' is disabled")
+            if t_rec.get("learning_mode") == "off":
+                raise ValueError(f"tenant '{tid}' has learning_mode=off")
+        eff_tid = self.resolve_effective_rsi_tenant(tid)
+        now = self._clock()
+        cutoff = now - days * 86400.0
         disabled_ids: list[str] = []
         for m in self.expert_memory.list_memories(tenant_id=eff_tid, status="active", limit=500):
-            if int(m.get("hits") or 0) == 0 and float(m.get("created_ts") or 0.0) < cutoff:
+            if int(m.get("hits") or 0) == 0 and float(m.get("created_ts") or now) < cutoff:
                 self.expert_memory.update_memory(m["memory_id"], status="disabled", actor=actor)
                 disabled_ids.append(m["memory_id"])
         return {
             "tenant_id": eff_tid,
-            "min_age_days": float(min_age_days),
+            "min_age_days": days,
             "disabled_count": len(disabled_ids),
             "disabled_ids": disabled_ids,
         }
@@ -569,14 +603,16 @@ class MirageDaemon:
                 reloaded.append(tid)
         return {"checked": True, "reloaded": reloaded, "cleaned_eval": cleaned_eval}
 
-    def dspark_runtime_status(self, *, refresh: bool = False) -> dict[str, Any]:
+    def dspark_runtime_status(self, *, refresh: bool = False, cached_only: bool = False) -> dict[str, Any]:
         """Thread-safe cached query of live `dgpp-serve` M3 zero-VRAM adapter state."""
         if not self._dspark_runtime_enabled():
             return {"reachable": False, "supported": False, "offline_mode": True, "loaded": {}}
         now = self._clock()
         with self._lock:
-            if not refresh and self._dspark_status_cache is not None and (now - self._dspark_status_ts) < 5.0:
+            if not refresh and self._dspark_status_cache is not None and (cached_only or (now - self._dspark_status_ts) < 5.0):
                 return self._dspark_status_cache
+            if cached_only:
+                return {"reachable": False, "supported": False, "loaded": {}}
             gen = self._dspark_status_gen
         st = self.dspark_runtime.get_status()
         with self._lock:
@@ -1994,9 +2030,15 @@ class MirageDaemon:
                 "policy": self.evolution.get_policy(),
                 "active_watchdogs": [w for w in self.evolution.list_watchdogs(limit=10) if w["state"] == "soaking"],
                 "recent_runs": self.evolution.list_runs(limit=10),
-                "memories_total": self.expert_memory.count_memories(),
-                "router_stats": self.router_telemetry.build_readiness_report(model_family="ergo"),
-                "runtime_adapters": self.dspark_runtime_status(refresh=False) if (active_rcp and active_rcp.get("model_family") == "ergo") else {"supported": False},
+                "memories_total": self.expert_memory.count_memories(status="active"),
+                "router_stats": self.router_telemetry.build_readiness_report(
+                    model_family=active_rcp["model_family"] if active_rcp else "ergo"
+                ),
+                "runtime_adapters": (
+                    self.dspark_runtime_status(refresh=False, cached_only=True)
+                    if (active_rcp and active_rcp.get("model_family") == "ergo")
+                    else {"supported": False}
+                ),
             },
             "alerts": alerts,
         }
