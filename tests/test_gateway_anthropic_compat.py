@@ -323,11 +323,33 @@ def test_dgpp_exl3_recipes_rule_h_admission(tmp_path: Path):
     try:
         for art in cat["artifacts"]:
             daemon.models.register_artifact(**art)
+        seen_ids = set()
         for rcp in cat["recipes"]:
             saved = daemon.models.save_recipe(**rcp)
             adm = saved["admission"]
             assert adm["admitted"] is True, f"{rcp['recipe_id']} refused: {adm['reason']}"
             assert adm["min_headroom_gib"] >= adm["floor_gib"]
+            seen_ids.add(rcp["recipe_id"])
+        assert {"ergo-uncensored-308", "dsv41-exl3-35", "dsv41-mxfp4-uncensored", "dsv41-exl3-35-uncensored"} <= seen_ids
+
+        # Verify both new DeepSeek-V4.1 weight_overlay cluster templates are valid and pin the exact SHA-256
+        deploy_dir = catalog_path.parent
+        pinned_sha = "88324ceaa2c0754a2bdb4ef6bb388a088438e352358343e6c2c882009cdde864"
+        for cfg_name, want_model, want_slots in (
+            ("cluster_dsv41_mxfp4_uncensored_nccl_w4.json", "deepseek-ai/DeepSeek-V4.1-Flash-1017", 6),
+            ("cluster_dsv41_exl3_35_uncensored_nccl_w4.json", "LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw", 16),
+        ):
+            cfg_doc = json.loads((deploy_dir / cfg_name).read_text(encoding="utf-8"))
+            assert cfg_doc["model"] == want_model
+            eng = cfg_doc["engine"]
+            assert eng["max_concurrency"] == want_slots
+            assert eng["weight_overlay"] == "/data/models/overlays/wo_b_l10_35_1017.safetensors"
+            assert eng["weight_overlay_sha256"] == pinned_sha
+            assert eng["lookup_draft"] is True
+            assert eng["mtp_schedule_calibrate"] is True
+            assert eng["mtp_schedule_lambda_buckets"] is True
+            assert cfg_doc["nvme_cache"]["enabled"] is True
+            assert cfg_doc["nvme_cache"]["path"].startswith("/data/dgpp-nvme-cache/")
     finally:
         daemon.close()
 

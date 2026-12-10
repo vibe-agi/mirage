@@ -1,7 +1,16 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 67ed7cb..e0039b5 100644
+index 67ed7cb..c81b46b 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
+@@ -569,7 +569,7 @@ dgpp_set_common(dgpp_models_dsv41)
+ add_library(dgpp_models_dsv41_loader STATIC
+   src/models/dsv41/loader.cpp)
+ target_include_directories(dgpp_models_dsv41_loader PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+-target_link_libraries(dgpp_models_dsv41_loader PUBLIC dgpp_models_dsv41 dgpp_loaders CUDA::cudart dgpp_device_ranges)
++target_link_libraries(dgpp_models_dsv41_loader PUBLIC dgpp_models_dsv41 dgpp_loaders CUDA::cudart dgpp_device_ranges OpenSSL::Crypto)
+ dgpp_set_common(dgpp_models_dsv41_loader)
+ 
+ # The CSA2 attention layer and its caches (plan G4).
 @@ -973,7 +973,7 @@ if(DGPP_ENABLE_IBV)
      src/net/bus_kernel.cu
      src/net/nic_visibility.cu)
@@ -11,7 +20,7 @@ index 67ed7cb..e0039b5 100644
    target_include_directories(dgpp_bus SYSTEM PUBLIC ${IBVERBS_INCLUDE_DIR})
    dgpp_set_common(dgpp_bus)
  
-@@ -1167,6 +1167,11 @@ add_executable(unit_tests
+@@ -1167,6 +1167,12 @@ add_executable(unit_tests
    tests/unit/nvfp4_quant_test.cpp
    tests/unit/verify_schedule_test.cpp
    tests/unit/lookup_draft_test.cpp
@@ -20,20 +29,21 @@ index 67ed7cb..e0039b5 100644
 +  tests/unit/wave_s12_s2_s31_test.cpp
 +  tests/unit/ergo_mixed_bits_test.cpp
 +  tests/unit/s43_adaptive_spec_test.cpp
++  tests/unit/dsv41_weight_overlay_test.cpp
    src/core/trace.cpp)
  target_include_directories(unit_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
  target_link_libraries(unit_tests PRIVATE CUDA::cudart dgpp_loaders dgpp_adapters
-@@ -1174,7 +1179,7 @@ target_link_libraries(unit_tests PRIVATE CUDA::cudart dgpp_loaders dgpp_adapters
+@@ -1174,7 +1180,7 @@ target_link_libraries(unit_tests PRIVATE CUDA::cudart dgpp_loaders dgpp_adapters
                                          dgpp_models_glm4
                                          dgpp_models_glm_dsa dgpp_models_dsv41 dgpp_models_dsv4 dgpp_models_mimo
                                          dgpp_models_dory dgpp_models_minimax dgpp_models_inkling2
 -                                        dgpp_models_glm_dsa dgpp_models_dsv41 dgpp_models_dsv4 dgpp_models_mimo dgpp_models_flint dgpp_models_ergo
-+                                        dgpp_models_glm_dsa dgpp_models_dsv41 dgpp_models_dsv4 dgpp_models_mimo dgpp_models_flint dgpp_models_ergo dgpp_models_ergo_loader
++                                        dgpp_models_glm_dsa dgpp_models_dsv41 dgpp_models_dsv41_loader dgpp_models_dsv4 dgpp_models_mimo dgpp_models_flint dgpp_models_ergo dgpp_models_ergo_loader
                                          dgpp_rope_scaling
                                          dgpp_net dgpp_serve Threads::Threads)
  target_compile_definitions(unit_tests PRIVATE DGPP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 diff --git a/apps/dgpp_serve.cpp b/apps/dgpp_serve.cpp
-index 91c43a9..bd83c86 100644
+index 91c43a9..ab72fdb 100644
 --- a/apps/dgpp_serve.cpp
 +++ b/apps/dgpp_serve.cpp
 @@ -69,6 +69,7 @@
@@ -96,7 +106,32 @@ index 91c43a9..bd83c86 100644
    void set_prefill_group(bool on) override { eng.set_prefill_group(on); }
  };
  
-@@ -1285,7 +1303,7 @@ struct ErgoFamily final : ServeFamily {
+@@ -806,7 +824,8 @@ struct Dsv41Family final : ServeFamily {
+   std::string ckpt;
+   std::vector<int64_t> eos;
+   std::unique_ptr<dgpp::Dsv41Model> model;
+-  Dsv41Family(const std::string& checkpoint, int index_topk, int candidate_topk_blocks, int candidate_block_size)
++  Dsv41Family(const std::string& checkpoint, int index_topk, int candidate_topk_blocks, int candidate_block_size,
++              const std::string& weight_overlay = "", const std::string& weight_overlay_sha256 = "")
+       : cfg(dgpp::Dsv41TextConfig::from_json_file((fs::path(checkpoint) / "config.json").string())),
+         ckpt(checkpoint), eos{cfg.eos_token_id} {
+     // The deployment's index budget (engine.index_topk / candidate_topk_blocks /
+@@ -823,6 +842,14 @@ struct Dsv41Family final : ServeFamily {
+                     "checkpoint's {} from {} x {}; engine.index_topk / candidate_topk_blocks / candidate_block_size)",
+                     cfg.index_topk, cfg.candidate_topk_blocks, cfg.candidate_block_size, shipped_topk,
+                     shipped_blocks, shipped_block);
++    if (!weight_overlay.empty()) {
++      cfg.apply_weight_overlay(weight_overlay, weight_overlay_sha256);
++      size_t fp8_wo_b_layers = 0;
++      for (const uint8_t v : cfg.wo_b_fp8_override)
++        if (v != 0) ++fp8_wo_b_layers;
++      DGPP_LOG_INFO("dsv41: weight overlay {} (sha256 {}) applied ({} EXL3 wo_b layer(s) overridden to FP8)",
++                    weight_overlay, weight_overlay_sha256, fp8_wo_b_layers);
++    }
+   }
+   const char* name() const override { return "deepseek_v41"; }
+   int64_t vocab_size() const override { return cfg.vocab_size; }
+@@ -1285,7 +1312,7 @@ struct ErgoFamily final : ServeFamily {
    }
    size_t snapshot_bytes(int world_, bool mtp) const override {
      refuse_mtp(mtp);
@@ -105,7 +140,31 @@ index 91c43a9..bd83c86 100644
    }
    size_t cache_block_bytes(int world_, bool mtp) const override {
      refuse_mtp(mtp);
-@@ -1856,6 +1874,8 @@ int serve_openai(dgpp::sched::SchedulerEngine* engine, int64_t vocab_size,
+@@ -1634,7 +1661,9 @@ std::unique_ptr<ServeFamily> make_family(const std::string& ckpt, int world,
+                                          const std::optional<dgpp::RopeScaling>& rope_scaling,
+                                          bool fp8_head_mma, int index_topk, int candidate_topk_blocks,
+                                          int candidate_block_size, const std::string& activations,
+-                                         const dgpp::Inkling2LoopOptions& loop) {
++                                         const dgpp::Inkling2LoopOptions& loop,
++                                         const std::string& weight_overlay = "",
++                                         const std::string& weight_overlay_sha256 = "") {
+   const dgpp::ModelArchitecture arch =
+       dgpp::detect_architecture_file((fs::path(ckpt) / "config.json").string());
+   if (activations != "bf16" && activations != "native")
+@@ -1646,7 +1675,11 @@ std::unique_ptr<ServeFamily> make_family(const std::string& ckpt, int world,
+         "engine.loop_guidance* are the looped family's (inkling2_loop); this checkpoint's family runs every layer "
+         "once");
+   if (arch == dgpp::ModelArchitecture::DeepseekV41)
+-    return std::make_unique<Dsv41Family>(ckpt, index_topk, candidate_topk_blocks, candidate_block_size);
++    return std::make_unique<Dsv41Family>(ckpt, index_topk, candidate_topk_blocks, candidate_block_size,
++                                         weight_overlay, weight_overlay_sha256);
++  if (!weight_overlay.empty())
++    throw std::invalid_argument(
++        "engine.weight_overlay is currently supported on the DeepSeek-V4.1 (deepseek_v41) family only");
+   // The index budget is the DeepSeek-V4.1 indexer's: no other family has a
+   // configurable selection, so a key that names one is a misconfiguration.
+   if (index_topk > 0 || candidate_topk_blocks > 0 || candidate_block_size > 0)
+@@ -1856,6 +1889,8 @@ int serve_openai(dgpp::sched::SchedulerEngine* engine, int64_t vocab_size,
    scfg.default_chat_template_kwargs = k.default_chat_template_kwargs;
    scfg.admission = k.admission;
    scfg.vocab_size = vocab_size;  // logit_bias's id bound
@@ -114,7 +173,7 @@ index 91c43a9..bd83c86 100644
    // The request-context surface (review item 7): what the app computed from
    // the family, the pool and the knob, verbatim onto /v1/models.
    scfg.position_ceiling = k.position_ceiling;
-@@ -1964,7 +1984,7 @@ int serve_openai(dgpp::sched::SchedulerEngine* engine, int64_t vocab_size,
+@@ -1964,7 +1999,7 @@ int serve_openai(dgpp::sched::SchedulerEngine* engine, int64_t vocab_size,
        try {
          const bool worked = pass();
          observe();
@@ -123,7 +182,7 @@ index 91c43a9..bd83c86 100644
        } catch (const std::exception& e) {
          fail_service(e.what());
          drained.store(true);
-@@ -2076,6 +2096,9 @@ int main(int argc, char** argv) {
+@@ -2076,6 +2111,9 @@ int main(int argc, char** argv) {
                    CUDART_VERSION / 1000, (CUDART_VERSION % 1000) / 10);
        return 0;
      }
@@ -133,7 +192,7 @@ index 91c43a9..bd83c86 100644
    }
    DGPP_LOG_INFO("dgpp-serve {} (git {})", DGPP_VERSION, DGPP_GIT_SHA);
    DGPP_LOG_INFO("host waits: {}", dgpp::cpu_wait::supported()
-@@ -2093,6 +2116,9 @@ int main(int argc, char** argv) {
+@@ -2093,6 +2131,9 @@ int main(int argc, char** argv) {
        "    engine knob below; flags given after it override\n"
        "  [--port N (default 18080; rank 0 only)]\n"
        "  [--bind-host IPV4 (default 0.0.0.0; rank 0 only)]\n"
@@ -143,7 +202,7 @@ index 91c43a9..bd83c86 100644
        "  [--metrics-port N (default 0 = off; ranks > 0 only)]: the peer's\n"
        "    dgpp_rank_* metrics listener (GET /metrics/prometheus); config ports.metrics\n"
        "  [--metrics-bind HOST (default: this rank's node address; resolves to IPv4; ranks > 0 "
-@@ -2175,6 +2201,10 @@ int main(int argc, char** argv) {
+@@ -2175,6 +2216,14 @@ int main(int argc, char** argv) {
        "      [--mtp-schedule-sampled-scale X (0.93; 0 = sampled requests verify\n"
        "        the whole block): a sampled request's acceptance as a fraction of\n"
        "        the confidence head's, with argmax drafts (--mtp-draft greedy)]\n"
@@ -151,10 +210,24 @@ index 91c43a9..bd83c86 100644
 +      "      [--mtp-schedule-row-decay X (1.0, in (0, 1]): sublinear MoE row decay]\n"
 +      "      [--mtp-schedule-lambda-buckets]  per-concurrency adaptive lambda EWMA\n"
 +      "      [--dspark-markov-stop]  DSpark intra-markov_select gated early-exit\n"
++      "    [--weight-overlay FILE]  safetensors weight overlay injected at load time\n"
++      "      (DeepSeek-V4.1 MXFP4/FP8 & EXL3; engine.weight_overlay)\n"
++      "    [--weight-overlay-sha256 HEX64]  expected lowercase SHA-256 of --weight-overlay\n"
++      "      (engine.weight_overlay_sha256)\n"
        "    [--sampling-candidates N (default 128, in [1, 256]): the sampled\n"
        "      pick's per-rank candidate width; narrower falls back more]\n"
        "  memory plan: [--memory-headroom-gib X (default 3)]: what the plan check keeps free\n"
-@@ -2347,6 +2377,11 @@ int main(int argc, char** argv) {
+@@ -2254,6 +2303,9 @@ int main(int argc, char** argv) {
+   std::string ngram_table = "resident";  // the Qwen n-gram table: resident | mmap
+   std::string ngram_table_model;         // the table's shards from another cached snapshot (engine.ngram_table_model)
+   std::string engram_source;             // the DeepSeek-V4.1 Engram tables' snapshot (engine.engram_source)
++  std::string weight_overlay;            // optional safetensors weight overlay (engine.weight_overlay)
++  std::string weight_overlay_sha256;     // optional configured 64-hex SHA-256 (engine.weight_overlay_sha256)
++  std::string resolved_weight_overlay_sha256;  // computed & TP-agreed 64-hex SHA-256 (empty when off)
+   std::string fp8_head = "gemv";
+   std::string draft_head = "exact";         // the MTP draft head's read: exact | screen (engine.draft_head)
+   int draft_head_blocks = 32;               // the screen's candidate cap (engine.draft_head_blocks)
+@@ -2347,6 +2399,11 @@ int main(int argc, char** argv) {
    int mtp_schedule_max_live = 0;  // engine.mtp_schedule_max_live: past this many live requests a step verifies and drafts the minimum depth only (0: no limit)
    bool mtp_schedule_per_request = false;  // engine.mtp_schedule_per_request: a batched pass verifies each request's own depth
    bool mtp_schedule_best_option = false;  // engine.mtp_schedule_best_option: the recorded depth of the largest expected gain
@@ -166,7 +239,7 @@ index 91c43a9..bd83c86 100644
    bool mtp_schedule_adapt = true;  // lambda follows the modeled throughput (floored at the configured lambda)
    double mtp_schedule_sampled_scale = 0.93;  // engine.mtp_schedule_sampled_scale
    std::string mtp_draft = "auto";  // engine.mtp_draft: auto | sampled | greedy
-@@ -2386,6 +2421,11 @@ int main(int argc, char** argv) {
+@@ -2386,6 +2443,11 @@ int main(int argc, char** argv) {
    // because the flags after it override what it sets.
    std::string config_path;
    std::string http_bind = "0.0.0.0";
@@ -178,7 +251,16 @@ index 91c43a9..bd83c86 100644
    int config_rank = 0;
    bool memory_plan_only = false;  // --memory-plan: the check alone, then exit
    for (int i = 1; i + 1 < argc; ++i) {
-@@ -2505,6 +2545,11 @@ int main(int argc, char** argv) {
+@@ -2433,6 +2495,8 @@ int main(int argc, char** argv) {
+     ngram_table = e.ngram_table;
+     ngram_table_model = e.ngram_table_model;
+     engram_source = e.engram_source;
++    weight_overlay = e.weight_overlay;
++    weight_overlay_sha256 = e.weight_overlay_sha256;
+     dense_weights = e.dense_weights;
+     fp8_head = e.fp8_head;
+     draft_head = e.draft_head;
+@@ -2505,6 +2569,11 @@ int main(int argc, char** argv) {
      mtp_schedule_max_live = e.mtp_schedule_max_live;
      mtp_schedule_per_request = e.mtp_schedule_per_request;
      mtp_schedule_best_option = e.mtp_schedule_best_option;
@@ -190,7 +272,7 @@ index 91c43a9..bd83c86 100644
      mtp_schedule_adapt = e.mtp_schedule_adapt;
      mtp_schedule_sampled_scale = e.mtp_schedule_sampled_scale;
      mtp_draft = e.mtp_draft;
-@@ -2559,7 +2604,9 @@ int main(int argc, char** argv) {
+@@ -2559,7 +2628,9 @@ int main(int argc, char** argv) {
      reasoning_in_content = e.reasoning_in_content;
      model_call_text = e.model_call_text;
      // The resident image cache's directory, unless the environment says.
@@ -201,7 +283,7 @@ index 91c43a9..bd83c86 100644
        setenv("DGPP_RESIDENT_CACHE_DIR",
               dgpp::serve::expand_home(c.paths.resident_cache).c_str(), 0);
      DGPP_LOG_INFO("config {}: model {}, world {}, rank {}, http :{}, fabric :{}, journal :{}",
-@@ -2576,6 +2623,7 @@ int main(int argc, char** argv) {
+@@ -2576,6 +2647,7 @@ int main(int argc, char** argv) {
      else if (a == "--checkpoint-dir") ckpt = next();
      else if (a == "--port") port = static_cast<uint16_t>(std::stoi(next()));
      else if (a == "--bind-host") http_bind = next();
@@ -209,7 +291,16 @@ index 91c43a9..bd83c86 100644
      else if (a == "--stream-flush") {
        stream_flush = next();
        if (!dgpp::serve::valid_stream_flush(stream_flush)) {
-@@ -2697,6 +2745,11 @@ int main(int argc, char** argv) {
+@@ -2605,6 +2677,8 @@ int main(int argc, char** argv) {
+     else if (a == "--ngram-table") ngram_table = next();
+     else if (a == "--ngram-table-model") ngram_table_model = next();
+     else if (a == "--engram-source") engram_source = next();
++    else if (a == "--weight-overlay") weight_overlay = dgpp::serve::expand_home(next());
++    else if (a == "--weight-overlay-sha256") weight_overlay_sha256 = next();
+     else if (a == "--dense-weights") dense_weights = next();
+     else if (a == "--fp8-head")
+       fp8_head = next();
+@@ -2697,6 +2771,11 @@ int main(int argc, char** argv) {
      else if (a == "--mtp-schedule-max-live") mtp_schedule_max_live = std::stoi(next());
      else if (a == "--mtp-schedule-per-request") mtp_schedule_per_request = true;
      else if (a == "--mtp-schedule-best-option") mtp_schedule_best_option = true;
@@ -221,7 +312,7 @@ index 91c43a9..bd83c86 100644
      else if (a == "--mtp-schedule-adapt") mtp_schedule_adapt = true;
      else if (a == "--mtp-schedule-fixed-lambda") mtp_schedule_adapt = false;
      else if (a == "--mtp-schedule-sampled-scale") mtp_schedule_sampled_scale = std::stod(next());
-@@ -2759,6 +2812,7 @@ int main(int argc, char** argv) {
+@@ -2759,6 +2838,7 @@ int main(int argc, char** argv) {
      else if (a == "--no-prefix-tail-snapshots") prefix_tail_snapshots = false;
      else if (a == "--bulk-pace-gbps") bulk_pace_gbps = std::stod(next());
      else if (a == "--bulk-inflight") bulk_inflight = std::stoi(next());
@@ -229,7 +320,7 @@ index 91c43a9..bd83c86 100644
      else if (a == "--world") world = std::stoi(next());
      else if (a == "--rank") rank = std::stoi(next());
      else if (a == "--peer") peer = next();
-@@ -2855,6 +2909,14 @@ int main(int argc, char** argv) {
+@@ -2855,6 +2935,14 @@ int main(int argc, char** argv) {
      if (!lookup_tail_cli) lookup_tail = 0;
      if (!draft_head_cli) draft_head = "exact";
    }
@@ -244,7 +335,50 @@ index 91c43a9..bd83c86 100644
    // The DFlash2 block drafter (models/dflash2/drafter.hpp): a standalone
    // checkpoint (a directory or a cached HF id) that replaces the MTP
    // draft. World 1 without the decode graph is the eager engine's drafter
-@@ -2942,13 +3004,50 @@ int main(int argc, char** argv) {
+@@ -2932,6 +3020,42 @@ int main(int argc, char** argv) {
+       return 2;
+     }
+   }
++  const auto is_valid_sha256_hex = [](std::string_view s) {
++    if (s.size() != 64) return false;
++    for (const unsigned char ch : s)
++      if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) return false;
++    return true;
++  };
++  if (!weight_overlay_sha256.empty()) {
++    if (weight_overlay.empty()) {
++      DGPP_LOG_ERROR("engine.weight_overlay_sha256 (--weight-overlay-sha256) requires engine.weight_overlay");
++      return 2;
++    }
++    if (!is_valid_sha256_hex(weight_overlay_sha256)) {
++      DGPP_LOG_ERROR("engine.weight_overlay_sha256 must be 64 lowercase hexadecimal characters");
++      return 2;
++    }
++  }
++  if (!weight_overlay.empty()) {
++    try {
++      if (!ckpt.empty() && dgpp::detect_architecture_file((fs::path(ckpt) / "config.json").string()) !=
++                               dgpp::ModelArchitecture::DeepseekV41)
++        throw std::runtime_error(
++            "engine.weight_overlay is currently supported on the DeepSeek-V4.1 (deepseek_v41) family only");
++      std::error_code ec;
++      if (!fs::is_regular_file(weight_overlay, ec))
++        throw std::runtime_error("weight_overlay is not a regular file: " + weight_overlay);
++      resolved_weight_overlay_sha256 = dgpp::adapters::file_sha256(weight_overlay);
++      if (!weight_overlay_sha256.empty() && resolved_weight_overlay_sha256 != weight_overlay_sha256)
++        throw std::runtime_error("weight_overlay SHA-256 mismatch (expected " + weight_overlay_sha256 + ", got " +
++                                 resolved_weight_overlay_sha256 + ")");
++      DGPP_LOG_INFO("rank {}: weight overlay {} verified (sha256 {})", rank, weight_overlay,
++                    resolved_weight_overlay_sha256);
++    } catch (const std::exception& e) {
++      DGPP_LOG_ERROR("weight overlay startup: {}", e.what());
++      return 2;
++    }
++  }
+   // Admission remains automatic/on/off through the settings handshake.
+   // Resolve it from the constructed engine before publishing the warm record.
+   // ---- the fabric's first handshake: the head pushes the
+@@ -2942,13 +3066,50 @@ int main(int argc, char** argv) {
    // or file supplied only the bootstrap (rank 0's address, the journal
    // port, this rank) and the local paths. The bus world forms later, after
    // the model build, exactly as before (its connect retries too).
@@ -295,7 +429,7 @@ index 91c43a9..bd83c86 100644
      return std::format(
                 "model={} world={} fabric={} journal={} conc={} kv={} kvdt={} act={} pfattn={} "
                 "dcattn={} ngt={} dw={} mtpef={} bfw={} "
-@@ -3008,7 +3107,18 @@ int main(int argc, char** argv) {
+@@ -3008,7 +3169,19 @@ int main(int argc, char** argv) {
             // Prefill rows computed under the checkpoint's activation recipe
             // are not the BF16 chain's rows: the recipe is part of the
             // world's identity (and of what a cache binding names).
@@ -311,11 +445,12 @@ index 91c43a9..bd83c86 100644
 +                                                  : std::string())) +
 +           (mtp_schedule_row_decay != 1.0 ? std::format(" msdec={:.17g}", mtp_schedule_row_decay) : std::string()) +
 +           (mtp_schedule_lambda_buckets ? std::string(" mslb=1") : std::string()) +
-+           (dspark_markov_stop ? std::string(" dsmst=1") : std::string());
++           (dspark_markov_stop ? std::string(" dsmst=1") : std::string()) +
++           (resolved_weight_overlay_sha256.empty() ? std::string() : " wovh=" + resolved_weight_overlay_sha256);
    };
    // Dory1.0-4B is a one-rank family (the reference refuses
    // tensor_parallel_size != 1; docs/dory_plan.md §2): refuse a world > 1
-@@ -3127,6 +3237,11 @@ int main(int argc, char** argv) {
+@@ -3127,6 +3300,11 @@ int main(int argc, char** argv) {
          ws.mtp_schedule_max_live = mtp_schedule_max_live;
          ws.mtp_schedule_per_request = mtp_schedule_per_request;
          ws.mtp_schedule_best_option = mtp_schedule_best_option;
@@ -327,16 +462,45 @@ index 91c43a9..bd83c86 100644
          ws.mtp_schedule_adapt = mtp_schedule_adapt;
          ws.mtp_schedule_sampled_scale = mtp_schedule_sampled_scale;
          ws.mtp_draft = mtp_draft;
-@@ -3172,6 +3287,8 @@ int main(int argc, char** argv) {
+@@ -3172,6 +3350,10 @@ int main(int argc, char** argv) {
          ws.nvme_cache_persist = nvme_cache_persist;
          ws.nvme_cache_reuse_binding = nvme_cache_reuse_binding;
          ws.nvme_cache_op_timeout_s = nvme_cache_op_timeout_s;
 +        settings_tokenizer_vocab_hash = hash_tokenizer_file(ckpt);
 +        ws.tokenizer_vocab_hash = settings_tokenizer_vocab_hash;
++        ws.weight_overlay = weight_overlay;
++        ws.weight_overlay_sha256 = resolved_weight_overlay_sha256;
          journal->broadcast(dgpp::serve::encode_journal_settings(ws));
          DGPP_LOG_INFO("journal: settings pushed to {} peer(s): {}", world - 1,
                        canonical());
-@@ -3264,6 +3381,11 @@ int main(int argc, char** argv) {
+@@ -3188,6 +3370,26 @@ int main(int argc, char** argv) {
+         const std::string own = canonical();
+         if (ws.runtime_adapter_id != runtime_adapter_id)
+           throw std::runtime_error("runtime adapter opt-in/content differs across ranks");
++        if (ws.weight_overlay.empty()) {
++          if (!weight_overlay.empty() || !resolved_weight_overlay_sha256.empty())
++            throw std::runtime_error("weight_overlay is enabled on this peer but not on rank 0");
++        } else {
++          if (ws.weight_overlay_sha256.empty())
++            throw std::runtime_error("rank 0 sent weight_overlay without resolved SHA-256 (wovh)");
++          if (weight_overlay.empty()) {
++            weight_overlay = ws.weight_overlay;
++            std::error_code ec;
++            if (!fs::is_regular_file(weight_overlay, ec))
++              throw std::runtime_error("weight_overlay file missing on peer: " + weight_overlay);
++            resolved_weight_overlay_sha256 = dgpp::adapters::file_sha256(weight_overlay);
++          }
++          if (!weight_overlay_sha256.empty() && weight_overlay_sha256 != ws.weight_overlay_sha256)
++            throw std::runtime_error("peer configured weight_overlay_sha256 differs from rank 0");
++          if (resolved_weight_overlay_sha256 != ws.weight_overlay_sha256)
++            throw std::runtime_error("weight_overlay SHA-256 mismatch against rank 0 (local " +
++                                     resolved_weight_overlay_sha256 + " != rank 0 " + ws.weight_overlay_sha256 + ")");
++          weight_overlay_sha256 = ws.weight_overlay_sha256;
++        }
+         model_id = ws.model;
+         if (model_id.empty()) ckpt = ws.checkpoint;
+         world = ws.world;
+@@ -3264,6 +3466,11 @@ int main(int argc, char** argv) {
          mtp_schedule_max_live = ws.mtp_schedule_max_live;
          mtp_schedule_per_request = ws.mtp_schedule_per_request;
          mtp_schedule_best_option = ws.mtp_schedule_best_option;
@@ -348,7 +512,7 @@ index 91c43a9..bd83c86 100644
          mtp_schedule_adapt = ws.mtp_schedule_adapt;
          mtp_schedule_sampled_scale = ws.mtp_schedule_sampled_scale;
          mtp_draft = ws.mtp_draft;
-@@ -3302,6 +3424,7 @@ int main(int argc, char** argv) {
+@@ -3302,6 +3509,7 @@ int main(int argc, char** argv) {
          reasoning_in_content = ws.reasoning_in_content;
          nvme_cache = ws.nvme_cache;
          nvme_cache_reuse_binding = ws.nvme_cache_reuse_binding;
@@ -356,7 +520,7 @@ index 91c43a9..bd83c86 100644
          if (nvme_cache) {
            nvme_cache_gib = ws.nvme_cache_capacity_gib;
            nvme_cache_min_tokens = ws.nvme_cache_min_tokens;
-@@ -3748,7 +3871,7 @@ int main(int argc, char** argv) {
+@@ -3748,7 +3956,7 @@ int main(int argc, char** argv) {
         attention_weights != "checkpoint" || !dflash_model.empty() || nvme_cache || lookup_draft ||
         prefill_bf16_partials || prefill_fold_scales || expert_gemm != "wide" ||
         expert_gemm_prefetch != 3 || !expert_tile_list || expert_gemm_pair ||
@@ -365,7 +529,16 @@ index 91c43a9..bd83c86 100644
      DGPP_LOG_ERROR(
          "engine.runtime_adapters requires BF16/FP8 KV, checkpoint/BF12 weights, checkpoint "
          "attention, no external/lookup drafts or NVMe cache, and the default "
-@@ -4134,6 +4257,13 @@ int main(int argc, char** argv) {
+@@ -3786,7 +3994,7 @@ int main(int argc, char** argv) {
+     loop_options.strength = loop_guidance_strength;
+     std::unique_ptr<ServeFamily> family =
+         make_family(ckpt, world, kv_format, rope_scaling, fp8_head == "mma", index_topk, candidate_topk_blocks,
+-                    candidate_block_size, activations, loop_options);
++                    candidate_block_size, activations, loop_options, weight_overlay, resolved_weight_overlay_sha256);
+     if (prefill_chunk_tokens > 0) {
+       family->set_prefill_chunk_tokens(prefill_chunk_tokens);
+       DGPP_LOG_INFO("rank {}: a prefill forward takes up to {} tokens (engine.prefill_chunk_tokens)", rank,
+@@ -4134,6 +4342,13 @@ int main(int argc, char** argv) {
      const size_t kNvmeChunkBytes = static_cast<size_t>(nvme_cache_chunk_mib) << 20;
      const size_t nvme_staging_bytes = nvme_cache ? dgpp::nvme_tier_staging_bytes(kNvmeChunkBytes) : 0;
      dgpp::serve::NvmeCachePlan nvme_plan;
@@ -379,7 +552,7 @@ index 91c43a9..bd83c86 100644
      // The binding a slab that outlives the process is kept under: the
      // binary (a release may lay a block's planes out differently at the
      // same byte count, or compute its KV differently), the checkpoint, the
-@@ -4142,7 +4272,7 @@ int main(int argc, char** argv) {
+@@ -4142,7 +4357,7 @@ int main(int argc, char** argv) {
      const std::string nvme_binding =
          nvme_cache && nvme_cache_persist
              ? dgpp::serve::nvme_cache_binding(
@@ -388,7 +561,7 @@ index 91c43a9..bd83c86 100644
                    snapshot_bytes, nvme_cache_gib, block_tokens, world, nvme_cache_reuse_binding)
              : std::string();
      if (nvme_cache) {
-@@ -4181,13 +4311,14 @@ int main(int argc, char** argv) {
+@@ -4181,13 +4396,14 @@ int main(int argc, char** argv) {
              : 0;
      // Every sharded MoE fold records a gather as well. Preserve the entire
      // ordinary graph budget, including the drafter and sampling collectives.
@@ -404,7 +577,7 @@ index 91c43a9..bd83c86 100644
      const int extra_graph_nodes = adapter_graph_nodes + route_graph_nodes;
      const size_t extra_graph_bytes =
          static_cast<size_t>(extra_graph_nodes) * dgpp::net::kBusMaxGraphVariants *
-@@ -4246,9 +4377,20 @@ int main(int argc, char** argv) {
+@@ -4246,9 +4462,20 @@ int main(int argc, char** argv) {
        const int variants = dgpp::scheduled_graph_variants(max_concurrency, depth, decode_rows, options,
                                                            mtp_schedule && mtp_schedule_per_request, &shared_rows);
        const int mixed = dgpp::scheduled_mixed_graph_variants(max_concurrency, depth, decode_rows, options);
@@ -428,7 +601,7 @@ index 91c43a9..bd83c86 100644
        DGPP_LOG_INFO("rank {}: the decode graphs in the memory plan's engine item: {} variants and {} for steps that "
                      "also prefill, {}",
                      rank, variants, mixed, gib(static_cast<double>(graph_bytes)));
-@@ -4339,9 +4481,11 @@ int main(int argc, char** argv) {
+@@ -4339,9 +4566,11 @@ int main(int argc, char** argv) {
      // journal record are identical on every rank. Peers keep no tokenizer
      // otherwise (records carry ids); this table is the one thing of it
      // they need.
@@ -440,7 +613,7 @@ index 91c43a9..bd83c86 100644
        // The DSML tag spelling is the family's (the two DeepSeek families
        // share the tag token; the tokenizer cannot tell them apart).
        // Ergo's markers are control tokens its format names, not markers a
-@@ -4367,6 +4511,16 @@ int main(int argc, char** argv) {
+@@ -4367,6 +4596,16 @@ int main(int argc, char** argv) {
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
        return v;
      }();
@@ -457,7 +630,7 @@ index 91c43a9..bd83c86 100644
      const auto boot_s = [&] {
        return std::chrono::duration<double>(
                   std::chrono::steady_clock::now() - t_boot)
-@@ -4377,6 +4531,7 @@ int main(int argc, char** argv) {
+@@ -4377,6 +4616,7 @@ int main(int argc, char** argv) {
      knobs.http_port = port;
      knobs.tokenizer_word_cache_entries = tokenizer_word_cache_entries;
      knobs.http_bind = http_bind;
@@ -465,7 +638,7 @@ index 91c43a9..bd83c86 100644
      knobs.http_max_body_bytes = http_max_body_bytes;
      knobs.sse_ping_interval = sse_ping_interval;
      knobs.stream_flush = stream_flush;
-@@ -4433,9 +4588,11 @@ int main(int argc, char** argv) {
+@@ -4433,9 +4673,11 @@ int main(int argc, char** argv) {
          if (bulk_inflight >= 0) bus_options.bulk_inflight_per_lane = bulk_inflight;
          bus_options.latency_transport = collective_transport == "write"  ? dgpp::net::BusLatencyTransport::kWrite
                                          : collective_transport == "flag" ? dgpp::net::BusLatencyTransport::kFlag
@@ -478,7 +651,7 @@ index 91c43a9..bd83c86 100644
          bus = std::make_unique<dgpp::net::CollectiveBus>(bus_options);
          std::string err;
          if (!bus->start(&err))
-@@ -4553,17 +4710,22 @@ int main(int argc, char** argv) {
+@@ -4553,17 +4795,22 @@ int main(int argc, char** argv) {
                                             : "no previous index every rank holds; explicit reuse refused"));
                  eng->disk_adopt(adopt);
                }
@@ -504,7 +677,7 @@ index 91c43a9..bd83c86 100644
            return ok;
          };
          if (decode_graph) {
-@@ -4597,11 +4759,27 @@ int main(int argc, char** argv) {
+@@ -4597,11 +4844,27 @@ int main(int argc, char** argv) {
            graph_engine->set_block_verify(mtp_verify == "block");
            graph_engine->set_decode_pdl(decode_pdl);
            graph_engine->set_prefill_group(prefill_group);
@@ -535,7 +708,7 @@ index 91c43a9..bd83c86 100644
            if (lookup_tail > 0)
              DGPP_LOG_INFO("rank {}: lookup tail mode: {} extra verify rows past the MTP block (fewer batch "
                            "slots for a longer block while copying)",
-@@ -4654,6 +4832,32 @@ int main(int argc, char** argv) {
+@@ -4654,6 +4917,32 @@ int main(int argc, char** argv) {
                DGPP_LOG_INFO("rank {}: between the recorded verify depths a step takes the one of the largest expected "
                              "gain (engine.mtp_schedule_best_option)",
                              rank);
@@ -568,7 +741,7 @@ index 91c43a9..bd83c86 100644
            }
            // Record every graph variant now, on every rank at this same
            // point, so no capture pauses a live stream later. The warm-up
-@@ -4688,6 +4892,7 @@ int main(int argc, char** argv) {
+@@ -4688,6 +4977,7 @@ int main(int argc, char** argv) {
            knobs.admission = dgpp::serve::resolve_prefill_policy(
                knobs.admission, *engine, prefill_early_admission_override);
            peer_policy = knobs.admission;
@@ -576,7 +749,7 @@ index 91c43a9..bd83c86 100644
            enable_nvme_cache(engine.get());
            // The eager fabric path exchanges the warm record too: it
            // carries the admission policy (no capture to start here).
-@@ -4699,7 +4904,7 @@ int main(int argc, char** argv) {
+@@ -4699,7 +4989,7 @@ int main(int argc, char** argv) {
            }
          }
  
@@ -585,7 +758,7 @@ index 91c43a9..bd83c86 100644
            // The configuration check: this rank would run a
            // different world than rank 0 — a different model, world size,
            // fabric port or engine knob. The op streams could never agree;
-@@ -4708,7 +4913,7 @@ int main(int argc, char** argv) {
+@@ -4708,7 +4998,7 @@ int main(int argc, char** argv) {
            DGPP_LOG_ERROR(
                "rank {}: configuration differs from rank 0's (digest {} vs {}); "
                "this rank runs: {} — refusing to serve",
@@ -594,7 +767,7 @@ index 91c43a9..bd83c86 100644
            return 1;
          }
          if (rank != 0) {
-@@ -4824,6 +5029,7 @@ int main(int argc, char** argv) {
+@@ -4824,6 +5114,7 @@ int main(int argc, char** argv) {
          &grammar_vocab, prefix_slots);
      knobs.admission = dgpp::serve::resolve_prefill_policy(
          knobs.admission, *engine, prefill_early_admission_override);
@@ -6122,6 +6295,37 @@ index 389059e..8d39b1b 100644
 +                                    bool filter_by_bits = false);
  
  }  // namespace dgpp
+diff --git a/src/kernels/fp8w_gemm.cu b/src/kernels/fp8w_gemm.cu
+index 3c92285..54b8627 100644
+--- a/src/kernels/fp8w_gemm.cu
++++ b/src/kernels/fp8w_gemm.cu
+@@ -171,9 +171,24 @@ __global__ __launch_bounds__(kThreads, 1) void fp8w_gemm_kernel(const uint16_t*
+           }
+         }
+       } else {
+-        const float sp = w_ok ? w_scales[si] * kTwoPow120 : 0.f;
++        // Guard F32 scales > 128.0 (E8M0 >= 135, i.e. scale >= 256.0): scale * 2^120
++        // would overflow FP32 to +inf, so fall back to direct decode before scaling.
++        const float s = w_ok ? w_scales[si] : 0.f;
++        if (s <= 128.0f && s >= -128.0f) {
++          const float sp = s * kTwoPow120;
+ #pragma unroll
+-        for (int i = 0; i < 4; ++i) p[i] = scale_pair(p[i], sp);
++          for (int i = 0; i < 4; ++i) p[i] = scale_pair(p[i], sp);
++        } else {
++          const uint32_t words[2] = {h ? r.z : r.x, h ? r.w : r.y};
++#pragma unroll
++          for (int i = 0; i < 4; ++i) {
++            const uint32_t pair = words[i / 2] >> ((i % 2) * 16);
++            const float a = fp8_e4m3_bits_to_float(static_cast<uint8_t>(pair)) * s;
++            const float b = fp8_e4m3_bits_to_float(static_cast<uint8_t>(pair >> 8)) * s;
++            const __nv_bfloat162 packed = __floats2bfloat162_rn(a, b);
++            p[i] = *reinterpret_cast<const uint32_t*>(&packed);
++          }
++        }
+       }
+     }
+     uint8_t* dst = sw + (step & 1) * kTileBytes + wrow * kStride + (wk + h * 8) * 2;
 diff --git a/src/kernels/minimax.cu b/src/kernels/minimax.cu
 index e142b0c..68eb601 100644
 --- a/src/kernels/minimax.cu
@@ -6249,6 +6453,93 @@ index abb176d..9476651 100644
  void minimax_index_append(const uint16_t* index_k, uint16_t* cache, const int32_t* req_ids,
                            const int64_t* pos, const int32_t* tables, int table_stride, int rows,
                            cudaStream_t);
+diff --git a/src/kernels/mma_gemv.cu b/src/kernels/mma_gemv.cu
+index 2a47a34..16e0598 100644
+--- a/src/kernels/mma_gemv.cu
++++ b/src/kernels/mma_gemv.cu
+@@ -719,14 +719,8 @@ int split_k_for(int n, int k, const void* ws, size_t ws_bytes) {
+   return s;
+ }
+ 
+-// One decode form at one width: the shared-memory opt-in once per
+-// instantiation (the A windows + the warp weight buffers exceed the default
+-// budget at the wide widths).
+ template <int kTiles, bool kFp8, int kW, typename OutT, typename ScaleT>
+-void launch_decode_form(const uint16_t* a, size_t act_stride, const void* w, const ScaleT* scales, OutT* o,
+-                        int rows, int n, int k, size_t out_stride, int rs, int cs, cudaStream_t stream,
+-                        void* ws, size_t ws_bytes, const uint16_t* act2 = nullptr, float limit = 0.f,
+-                        const int32_t* gate = nullptr) {
++void ensure_decode_form_smem() {
+   using L = WarpLoads<kTiles, kFp8, kW>;
+   static bool opted_in = false;
+   if (!opted_in) {
+@@ -735,6 +729,18 @@ void launch_decode_form(const uint16_t* a, size_t act_stride, const void* w, con
+                                       static_cast<int>(L::kSmemBytes)));
+     opted_in = true;
+   }
++}
++
++// One decode form at one width: the shared-memory opt-in once per
++// instantiation (the A windows + the warp weight buffers exceed the default
++// budget at the wide widths).
++template <int kTiles, bool kFp8, int kW, typename OutT, typename ScaleT>
++void launch_decode_form(const uint16_t* a, size_t act_stride, const void* w, const ScaleT* scales, OutT* o,
++                        int rows, int n, int k, size_t out_stride, int rs, int cs, cudaStream_t stream,
++                        void* ws, size_t ws_bytes, const uint16_t* act2 = nullptr, float limit = 0.f,
++                        const int32_t* gate = nullptr) {
++  using L = WarpLoads<kTiles, kFp8, kW>;
++  ensure_decode_form_smem<kTiles, kFp8, kW, OutT, ScaleT>();
+   const int blocks = (n + kW * kRowsPerWarp - 1) / (kW * kRowsPerWarp);
+   const int splits = split_k_for(n, k, ws, ws_bytes);
+   if (splits > 1) {
+@@ -1091,13 +1097,7 @@ void launch_decode_form_pair(const uint16_t* a0, const void* w0, const ScaleT* s
+                              size_t act_stride, int rows, int k, int rs, int cs, cudaStream_t stream, void* ws,
+                              size_t ws_bytes) {
+   using L = WarpLoads<kTiles, kFp8, kW>;
+-  static bool opted_in = false;
+-  if (!opted_in) {
+-    DGPP_CUDA_OK(cudaFuncSetAttribute(mma_gemv_kernel<kTiles, kFp8, kW, OutT, ScaleT>,
+-                                      cudaFuncAttributeMaxDynamicSharedMemorySize,
+-                                      static_cast<int>(L::kSmemBytes)));
+-    opted_in = true;
+-  }
++  ensure_decode_form_smem<kTiles, kFp8, kW, OutT, ScaleT>();
+   const int per_block = kW * kRowsPerWarp;
+   const int blocks0 = (n0 + per_block - 1) / per_block, blocks1 = (n1 + per_block - 1) / per_block;
+   const int splits = split_k_for(n0, k, ws, ws_bytes);
+@@ -1231,6 +1231,17 @@ void launch_mma_gemv_fp8_bf16(const uint16_t* act, size_t act_stride, const uint
+   launch<true, uint16_t, float>(act, act_stride, w, scales, out, m, n, k, out_stride, rs, cs, stream, ws, ws_bytes);
+ }
+ 
++void mma_gemv_prepare_fp8_bf16() {
++  ensure_decode_form_smem<1, true, 1, uint16_t, float>();
++  ensure_decode_form_smem<1, true, 2, uint16_t, float>();
++  ensure_decode_form_smem<1, true, 4, uint16_t, float>();
++  ensure_decode_form_smem<1, true, 8, uint16_t, float>();
++  ensure_decode_form_smem<2, true, 1, uint16_t, float>();
++  ensure_decode_form_smem<2, true, 2, uint16_t, float>();
++  ensure_decode_form_smem<2, true, 4, uint16_t, float>();
++  ensure_decode_form_smem<2, true, 8, uint16_t, float>();
++}
++
+ bool mma_gemv_bf12_accepts(const Bf12Matrix& w, int m) {
+   return bf12_form_takes(w, m) && (w.k % kBf12Super) == 0;
+ }
+diff --git a/src/kernels/mma_gemv.hpp b/src/kernels/mma_gemv.hpp
+index 3b2bff4..e06520c 100644
+--- a/src/kernels/mma_gemv.hpp
++++ b/src/kernels/mma_gemv.hpp
+@@ -66,6 +66,10 @@ void launch_mma_gemv_fp8_bf16(const uint16_t* act, size_t act_stride, const uint
+                               const float* scales, uint16_t* out, int m, int n, int k,
+                               size_t out_stride, int rs, int cs, cudaStream_t stream,
+                               void* ws = nullptr, size_t ws_bytes = 0);
++// Pre-opts in dynamic shared memory for all FP8 -> BF16 decode forms (m <= 32,
++// all warp widths) outside CUDA Graph capture so first-time graph capture never
++// calls cudaFuncSetAttribute lazily.
++void mma_gemv_prepare_fp8_bf16();
+ void launch_mma_gemv_fp8_f32(const uint16_t* act, size_t act_stride, const uint8_t* w,
+                              const float* scales, float* out, int m, int n, int k,
+                              size_t out_stride, int rs, int cs, cudaStream_t stream,
 diff --git a/src/kernels/moe.cu b/src/kernels/moe.cu
 index 23769c3..3edda0c 100644
 --- a/src/kernels/moe.cu
@@ -6490,10 +6781,25 @@ index 1e962ed..e30c9e6 100644
      const uint16_t* x, size_t x_stride, const int32_t* ids,
      const int32_t* order, const MoeExpertView* views, int n_routed,
 diff --git a/src/loaders/resident_stream.hpp b/src/loaders/resident_stream.hpp
-index 361b331..a12136b 100644
+index 361b331..777be5b 100644
 --- a/src/loaders/resident_stream.hpp
 +++ b/src/loaders/resident_stream.hpp
-@@ -560,6 +560,9 @@ uint64_t ResidentLayerStream<F>::resident_image_key() const {
+@@ -388,6 +388,14 @@ ResidentLayerStream<F>::ResidentLayerStream(const Config& cfg, const std::string
+         throw std::runtime_error(std::string(F::who()) + ": no admissible tensor in the extra shard directory " + extra);
+     }
+   }
++  if constexpr (requires { F::weight_overlay_path(cfg_); F::apply_weight_overlay(cfg_, *shards_.back(), tensors_, present); }) {
++    const std::string ov_path = F::weight_overlay_path(cfg_);
++    if (!ov_path.empty()) {
++      auto ov = SafetensorsFile::open(ov_path);
++      F::apply_weight_overlay(cfg_, *ov, tensors_, present);
++      shards_.push_back(std::move(ov));
++    }
++  }
+   F::validate_binding(cfg_, present);
+   F::check_sources(cfg_, tensors_);
+ 
+@@ -560,6 +568,9 @@ uint64_t ResidentLayerStream<F>::resident_image_key() const {
      h = fnv_mix(h, shard->header_fold());
      h = fnv_mix(h, shard->map_size());
    }
@@ -6502,6 +6808,33 @@ index 361b331..a12136b 100644
 +  }
    return h;
  }
+ 
+diff --git a/src/loaders/safetensors.hpp b/src/loaders/safetensors.hpp
+index 9c6fd01..5c643b5 100644
+--- a/src/loaders/safetensors.hpp
++++ b/src/loaders/safetensors.hpp
+@@ -147,8 +147,8 @@ class SafetensorsFile {
+   }
+ 
+   size_t tensor_count() const { return tensors_.size(); }
+-  const uint8_t* map_base() const { return map_; }
+-  size_t map_size() const { return map_len_; }
++  const uint8_t* map_base() const noexcept { return map_; }
++  size_t map_size() const noexcept { return map_len_; }
+   const std::string& path() const { return path_; }
+   const minijson::Value& header_meta() const { return meta_; }
+   // FNV-1a of the raw header JSON: the shard's identity for cache keys
+@@ -245,7 +245,10 @@ class SafetensorsFile {
+       t->data_end = data_start + end;
+       t->data = map_ + t->data_begin;
+       t->owner = this;
+-      tensors_[t->name] = std::move(t);
++      const std::string tname = t->name;
++      auto [it, inserted] = tensors_.emplace(tname, std::move(t));
++      if (!inserted)
++        throw std::runtime_error(path_ + ": duplicate tensor '" + it->first + "'");
+     }
+   }
  
 diff --git a/src/models/dflash2/drafter.cpp b/src/models/dflash2/drafter.cpp
 index 327db03..cbd4288 100644
@@ -6952,6 +7285,549 @@ index ea37d6c..f4324e8 100644
  };
  
  }  // namespace dgpp
+diff --git a/src/models/dsv41/binding.cpp b/src/models/dsv41/binding.cpp
+index 74c54c4..253c4dd 100644
+--- a/src/models/dsv41/binding.cpp
++++ b/src/models/dsv41/binding.cpp
+@@ -1,5 +1,6 @@
+ #include "models/dsv41/binding.hpp"
+ 
++#include <algorithm>
+ #include <format>
+ #include <stdexcept>
+ 
+@@ -72,7 +73,10 @@ void expect_attention(TensorList& out, const std::string& p, const Dsv41TextConf
+     add_exl3(out, p + "wq_b", ql, heads * hd, ab, c, layer);
+     add_exl3(out, p + "wkv", H, hd, ab, c, layer);
+     for (int g = 0; g < og; ++g) add_exl3(out, p + "wo_a.slice." + std::to_string(g), heads * hd / og, ol, ab, c, layer);
+-    add_exl3(out, p + "wo_b", og * ol, H, ab, c, layer);
++    if (cfg.wo_b_fp8_override_at(layer))
++      add_fp8(out, p + "wo_b", H, og * ol, c, layer, b);
++    else
++      add_exl3(out, p + "wo_b", og * ol, H, ab, c, layer);
+     if (cfg.is_index_source(layer)) {
+       const std::string ip = p + "indexer.";
+       const int64_t ih = cfg.index_n_heads, id = cfg.index_head_dim;
+@@ -386,6 +390,14 @@ void dsv41_tp_validate_geometry(const Dsv41TextConfig& cfg, int rank, int world)
+     if (cfg.vocab_size / 128 < world) fail("vocab_size must hold at least one 128-block per rank (the EXL3 head)");
+     if (((static_cast<int64_t>(cfg.o_groups) * cfg.o_lora_rank) / world) % 128 != 0)
+       fail("the wo_b input slice must be a multiple of 128 (the EXL3 rotation block)");
++    const bool any_wo_b_fp8 =
++        std::any_of(cfg.wo_b_fp8_override.begin(), cfg.wo_b_fp8_override.end(), [](uint8_t v) { return v != 0; });
++    if (any_wo_b_fp8) {
++      if (cfg.hidden_size % cfg.fp8_block_size != 0)
++        fail("hidden_size must be a multiple of the fp8 block for FP8 wo_b overlay");
++      if (((static_cast<int64_t>(cfg.o_groups) * cfg.o_lora_rank) / world) % cfg.fp8_block_size != 0)
++        fail("the wo_b input slice must be a multiple of the fp8 block for FP8 wo_b overlay");
++    }
+     return;
+   }
+   if (cfg.vocab_size % world != 0) fail("vocab_size must divide by world (the head is vocab-sharded)");
+diff --git a/src/models/dsv41/config.cpp b/src/models/dsv41/config.cpp
+index 691e01e..9f5d7ca 100644
+--- a/src/models/dsv41/config.cpp
++++ b/src/models/dsv41/config.cpp
+@@ -8,6 +8,10 @@
+ #include <filesystem>
+ #include <format>
+ #include <stdexcept>
++#include <unordered_map>
++
++#include "loaders/safetensors.hpp"
++#include "models/dsv41/binding.hpp"
+ 
+ namespace dgpp {
+ namespace {
+@@ -557,6 +561,214 @@ void Dsv41TextConfig::apply_index_budget(int index_topk_override, int candidate_
+   check_index_budget("engine.");
+ }
+ 
++namespace {
++
++bool is_lower_sha256_hex(std::string_view s) noexcept {
++  if (s.size() != 64) return false;
++  for (const unsigned char c : s) {
++    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
++  }
++  return true;
++}
++
++int64_t overlay_ceil_div(int64_t a, int64_t b) noexcept { return (a + b - 1) / b; }
++
++std::string format_shape(const std::vector<int64_t>& shape) {
++  std::string out = "[";
++  for (size_t i = 0; i < shape.size(); ++i) {
++    if (i) out += ",";
++    out += std::to_string(shape[i]);
++  }
++  out.push_back(']');
++  return out;
++}
++
++// Parses strictly canonical "layers.<L>.attn.wo_b.weight" or ".scale"
++// where 0 <= L < num_hidden_layers (no leading zeros except "0").
++bool parse_wo_b_fp8_name(std::string_view name, int num_hidden_layers, int* layer_out, bool* is_scale_out) noexcept {
++  constexpr std::string_view kPrefix = "layers.";
++  constexpr std::string_view kWeightSuffix = ".attn.wo_b.weight";
++  constexpr std::string_view kScaleSuffix = ".attn.wo_b.scale";
++  if (name.size() <= kPrefix.size() || name.compare(0, kPrefix.size(), kPrefix) != 0) return false;
++  bool is_scale = false;
++  size_t sfx_len = 0;
++  if (name.size() > kPrefix.size() + kWeightSuffix.size() &&
++      name.compare(name.size() - kWeightSuffix.size(), kWeightSuffix.size(), kWeightSuffix) == 0) {
++    is_scale = false;
++    sfx_len = kWeightSuffix.size();
++  } else if (name.size() > kPrefix.size() + kScaleSuffix.size() &&
++             name.compare(name.size() - kScaleSuffix.size(), kScaleSuffix.size(), kScaleSuffix) == 0) {
++    is_scale = true;
++    sfx_len = kScaleSuffix.size();
++  } else {
++    return false;
++  }
++  const std::string_view digits = name.substr(kPrefix.size(), name.size() - kPrefix.size() - sfx_len);
++  if (digits.empty() || (digits.size() > 1 && digits[0] == '0')) return false;
++  int64_t layer = 0;
++  for (const char c : digits) {
++    if (c < '0' || c > '9') return false;
++    layer = layer * 10 + (c - '0');
++    if (layer >= num_hidden_layers) return false;
++  }
++  *layer_out = static_cast<int>(layer);
++  *is_scale_out = is_scale;
++  return true;
++}
++
++bool strip_suffix(std::string_view s, std::string_view suffix, std::string_view* stem) noexcept {
++  if (s.size() <= suffix.size() || s.compare(s.size() - suffix.size(), suffix.size(), suffix) != 0) return false;
++  *stem = s.substr(0, s.size() - suffix.size());
++  return true;
++}
++
++}  // namespace
++
++uint64_t Dsv41TextConfig::weight_overlay_key() const noexcept {
++  if (!has_weight_overlay()) return 0;
++  uint64_t h = 1469598103934665603ull;
++  for (const unsigned char c : weight_overlay_sha256) h = (h ^ c) * 1099511628211ull;
++  h = (h ^ 0xffu) * 1099511628211ull;
++  for (const uint8_t b : wo_b_fp8_override) h = (h ^ b) * 1099511628211ull;
++  return h == 0 ? 1ull : h;
++}
++
++void Dsv41TextConfig::apply_weight_overlay(const std::string& path, const std::string& resolved_sha256) {
++  if (path.empty()) throw std::invalid_argument("DeepSeek-V4.1 weight_overlay: path must not be empty");
++  std::error_code ec;
++  if (!std::filesystem::is_regular_file(path, ec))
++    throw std::runtime_error("DeepSeek-V4.1 weight_overlay: not a regular file: " + path);
++  if (!is_lower_sha256_hex(resolved_sha256))
++    throw std::invalid_argument("DeepSeek-V4.1 weight_overlay: resolved_sha256 must be 64 lowercase hex characters");
++
++  auto ov = SafetensorsFile::open(path);
++  if (ov->tensor_count() == 0)
++    throw std::runtime_error("DeepSeek-V4.1 weight_overlay: safetensors file contains no tensors: " + path);
++
++  std::unordered_map<std::string, const TensorInfo*> ov_tensors;
++  ov_tensors.reserve(ov->tensor_count());
++  ov->for_each([&](const TensorInfo& t) { ov_tensors.emplace(t.name, &t); });
++
++  // Build expected tensors for the base checkpoint (without any prior override).
++  Dsv41TextConfig base_cfg = *this;
++  base_cfg.weight_overlay_path.clear();
++  base_cfg.weight_overlay_sha256.clear();
++  base_cfg.wo_b_fp8_override.clear();
++  const std::vector<Dsv41ExpectedTensor> expected = dsv41_expected_text_tensors(base_cfg);
++  std::unordered_map<std::string, const Dsv41ExpectedTensor*> by_name;
++  by_name.reserve(expected.size());
++  for (const auto& e : expected) by_name.emplace(e.name, &e);
++
++  std::vector<uint8_t> overrides(static_cast<size_t>(max_layer()), 0);
++
++  if (weights_exl3) {
++    const int64_t wo_b_rows = hidden_size;
++    const int64_t wo_b_cols = static_cast<int64_t>(o_groups) * o_lora_rank;
++    const std::vector<int64_t> want_w_shape = {wo_b_rows, wo_b_cols};
++    const std::vector<int64_t> want_s_shape = {overlay_ceil_div(wo_b_rows, fp8_block_size),
++                                               overlay_ceil_div(wo_b_cols, fp8_block_size)};
++    std::vector<uint8_t> seen_wo_b_w(static_cast<size_t>(num_hidden_layers), 0);
++    std::vector<uint8_t> seen_wo_b_s(static_cast<size_t>(num_hidden_layers), 0);
++
++    for (const auto& [name, info] : ov_tensors) {
++      int wo_b_layer = -1;
++      bool is_scale = false;
++      if (parse_wo_b_fp8_name(name, num_hidden_layers, &wo_b_layer, &is_scale)) {
++        const DType want_dtype = is_scale ? DType::F8_E8M0 : DType::F8_E4M3;
++        const std::vector<int64_t>& want_shape = is_scale ? want_s_shape : want_w_shape;
++        if (info->dtype != want_dtype)
++          throw std::runtime_error(std::format("DeepSeek-V4.1 weight_overlay: '{}' dtype {} != expected {}", name,
++                                               dtype_name(info->dtype), dtype_name(want_dtype)));
++        if (info->shape != want_shape)
++          throw std::runtime_error(std::format("DeepSeek-V4.1 weight_overlay: '{}' shape {} != expected {}", name,
++                                               format_shape(info->shape), format_shape(want_shape)));
++        if (is_scale) seen_wo_b_s[static_cast<size_t>(wo_b_layer)] = 1;
++        else seen_wo_b_w[static_cast<size_t>(wo_b_layer)] = 1;
++        continue;
++      }
++
++      const auto it = by_name.find(name);
++      if (it == by_name.end())
++        throw std::runtime_error("DeepSeek-V4.1 weight_overlay: unrecognized tensor '" + name + "'");
++      const Dsv41ExpectedTensor* e = it->second;
++      if (e->cls == Dsv41WeightClass::Vision || e->cls == Dsv41WeightClass::EngramTable ||
++          name.find("gate.bias_vl") != std::string::npos)
++        throw std::runtime_error("DeepSeek-V4.1 weight_overlay: unsupported tensor '" + name + "'");
++      if (info->dtype != e->dtype)
++        throw std::runtime_error(std::format("DeepSeek-V4.1 weight_overlay: '{}' dtype {} != expected {}", name,
++                                             dtype_name(info->dtype), dtype_name(e->dtype)));
++      if (info->shape != e->shape)
++        throw std::runtime_error(std::format("DeepSeek-V4.1 weight_overlay: '{}' shape {} != expected {}", name,
++                                             format_shape(info->shape), format_shape(e->shape)));
++      // Same-format EXL3 overrides must supply the full 4-tensor quad.
++      if (e->role == Dsv41TensorRole::Exl3Trellis || e->role == Dsv41TensorRole::Exl3Suh ||
++          e->role == Dsv41TensorRole::Exl3Svh || e->role == Dsv41TensorRole::Exl3Marker) {
++        std::string_view stem;
++        const bool ok_stem = strip_suffix(name, ".trellis", &stem) || strip_suffix(name, ".suh", &stem) ||
++                             strip_suffix(name, ".svh", &stem) || strip_suffix(name, ".mul1", &stem);
++        if (!ok_stem)
++          throw std::runtime_error("DeepSeek-V4.1 weight_overlay: malformed EXL3 tensor name '" + name + "'");
++        for (const char* sfx : {".trellis", ".suh", ".svh", ".mul1"}) {
++          if (!ov_tensors.count(std::string(stem) + sfx))
++            throw std::runtime_error("DeepSeek-V4.1 weight_overlay: incomplete EXL3 quad for '" + std::string(stem) +
++                                     "' (missing " + sfx + ")");
++        }
++      }
++    }
++
++    for (int l = 0; l < num_hidden_layers; ++l) {
++      const bool hw = seen_wo_b_w[static_cast<size_t>(l)] != 0;
++      const bool hs = seen_wo_b_s[static_cast<size_t>(l)] != 0;
++      if (hw != hs)
++        throw std::runtime_error(std::format(
++            "DeepSeek-V4.1 weight_overlay: half-paired FP8 wo_b override on layer {} (both .weight and .scale required)",
++            l));
++      if (hw) {
++        const std::string base = "layers." + std::to_string(l) + ".attn.wo_b";
++        for (const char* sfx : {".trellis", ".suh", ".svh", ".mul1"}) {
++          if (ov_tensors.count(base + sfx))
++            throw std::runtime_error("DeepSeek-V4.1 weight_overlay: conflicting FP8 and EXL3 tensors for '" + base +
++                                     "'");
++        }
++        if (hidden_size % fp8_block_size != 0 || wo_b_cols % fp8_block_size != 0)
++          throw std::runtime_error("DeepSeek-V4.1 weight_overlay: wo_b dimensions are not multiples of fp8_block_size");
++        overrides[static_cast<size_t>(l)] = 1;
++      }
++    }
++  } else {
++    for (const auto& [name, info] : ov_tensors) {
++      const auto it = by_name.find(name);
++      if (it == by_name.end())
++        throw std::runtime_error("DeepSeek-V4.1 weight_overlay: unrecognized tensor '" + name + "'");
++      const Dsv41ExpectedTensor* e = it->second;
++      if (e->cls == Dsv41WeightClass::Vision || e->cls == Dsv41WeightClass::EngramTable ||
++          name.find("gate.bias_vl") != std::string::npos)
++        throw std::runtime_error("DeepSeek-V4.1 weight_overlay: unsupported tensor '" + name + "'");
++      if (info->dtype != e->dtype)
++        throw std::runtime_error(std::format("DeepSeek-V4.1 weight_overlay: '{}' dtype {} != expected {}", name,
++                                             dtype_name(info->dtype), dtype_name(e->dtype)));
++      if (info->shape != e->shape)
++        throw std::runtime_error(std::format("DeepSeek-V4.1 weight_overlay: '{}' shape {} != expected {}", name,
++                                             format_shape(info->shape), format_shape(e->shape)));
++      if (e->role == Dsv41TensorRole::Fp8Payload || e->role == Dsv41TensorRole::Fp4Payload) {
++        std::string_view stem;
++        if (!strip_suffix(name, ".weight", &stem) || !ov_tensors.count(std::string(stem) + ".scale"))
++          throw std::runtime_error("DeepSeek-V4.1 weight_overlay: half-paired tensor '" + name +
++                                   "' (missing companion .scale)");
++      } else if (e->role == Dsv41TensorRole::Fp8Scale || e->role == Dsv41TensorRole::Fp4Scale) {
++        std::string_view stem;
++        if (!strip_suffix(name, ".scale", &stem) || !ov_tensors.count(std::string(stem) + ".weight"))
++          throw std::runtime_error("DeepSeek-V4.1 weight_overlay: half-paired tensor '" + name +
++                                   "' (missing companion .weight)");
++      }
++    }
++  }
++
++  weight_overlay_path = path;
++  weight_overlay_sha256 = resolved_sha256;
++  wo_b_fp8_override = std::move(overrides);
++}
++
+ bool Dsv41TextConfig::is_kv_source(int l) const { return contains(kv_source_layer_ids, l); }
+ bool Dsv41TextConfig::is_index_source(int l) const { return contains(index_source_layer_ids, l); }
+ 
+diff --git a/src/models/dsv41/config.hpp b/src/models/dsv41/config.hpp
+index beafa72..d297100 100644
+--- a/src/models/dsv41/config.hpp
++++ b/src/models/dsv41/config.hpp
+@@ -156,6 +156,27 @@ struct Dsv41TextConfig {
+   bool vision_present = false;
+   Dsv41VisionConfig vision;
+ 
++  // --- optional weight overlay (engine.weight_overlay) -------------------
++  // Zero-requantization injection of validated safetensors overrides
++  // (e.g. FP8/E8M0 layers.L.attn.wo_b.{weight,scale} on either MXFP4/FP8
++  // or EXL3 checkpoints). Empty by default: byte-identical to base loading.
++  std::string weight_overlay_path;
++  std::string weight_overlay_sha256;      // resolved 64-char lowercase hex SHA-256
++  std::vector<uint8_t> wo_b_fp8_override; // [max_layer()], 1 where EXL3 wo_b is overridden to FP8
++
++  bool has_weight_overlay() const noexcept { return !weight_overlay_path.empty(); }
++  bool wo_b_fp8_override_at(int layer) const noexcept {
++    return layer >= 0 && static_cast<size_t>(layer) < wo_b_fp8_override.size() &&
++           wo_b_fp8_override[static_cast<size_t>(layer)] != 0;
++  }
++  // 0 when no weight overlay is configured; deterministic non-zero FNV-1a64
++  // over weight_overlay_sha256 and wo_b_fp8_override otherwise.
++  uint64_t weight_overlay_key() const noexcept;
++  // Opens and strictly validates `path` against this config's expected tensors
++  // (plus cross-format FP8/E8M0 layers.<L>.attn.wo_b.{weight,scale} pairs when
++  // weights_exl3 is true). Fail-closed with strong exception safety.
++  void apply_weight_overlay(const std::string& path, const std::string& resolved_sha256);
++
+   // Parses config.json's root object. Throws std::runtime_error naming the
+   // offending field on anything unsupported. `exl3_k_map`: the parsed
+   // exl3_k_map.json an EXL3 pack ships (required for one, ignored for the
+diff --git a/src/models/dsv41/csa2_layer.cu b/src/models/dsv41/csa2_layer.cu
+index b382035..b0abf2a 100644
+--- a/src/models/dsv41/csa2_layer.cu
++++ b/src/models/dsv41/csa2_layer.cu
+@@ -264,17 +264,31 @@ void Csa2Layer::rebind(const Csa2LayerWeights& w, int layer) {
+   if (w.q_norm == nullptr || w.kv_norm == nullptr || w.attn_sink == nullptr || w.inv_freq == nullptr)
+     throw std::invalid_argument("csa2 layer: a null norm, sink or rotary table");
+   if (exl3) {
+-    if (w.wkv_x.tiles == nullptr || w.wq_b_x.tiles == nullptr || w.wo_b_x.tiles == nullptr ||
++    if (w.wkv_x.tiles == nullptr || w.wq_b_x.tiles == nullptr ||
+         w.wo_a_x.size() != size_t(cfg_.local_groups()))
+       throw std::invalid_argument("csa2 layer: a null EXL3 projection (or the wo_a groups are not the rank's)");
++    const bool wo_b_has_x = w.wo_b_x.tiles != nullptr;
++    const bool wo_b_has_fp8 = w.wo_b.payload != nullptr;
++    if (wo_b_has_x == wo_b_has_fp8)
++      throw std::invalid_argument(
++          "csa2 layer: EXL3 layer must supply exactly one of wo_b_x (EXL3) or wo_b (FP8)");
+     for (const Exl3Matrix& g : w.wo_a_x)
+       if (g.tiles == nullptr || g.rows != cfg_.o_lora || g.cols != int64_t(cfg_.heads_per_group()) * kCsa2Latent)
+         throw std::invalid_argument("csa2 layer: an EXL3 wo_a group is null or off the config's geometry");
+     if (w.wq_a_x.rows != cfg_.q_lora || w.wq_a_x.cols != cfg_.hidden || w.wkv_x.rows != kCsa2Latent ||
+         w.wkv_x.cols != cfg_.hidden || w.wq_b_x.rows != int64_t(cfg_.local_heads()) * kCsa2Latent ||
+-        w.wq_b_x.cols != cfg_.q_lora || w.wo_b_x.rows != cfg_.hidden ||
+-        w.wo_b_x.cols != int64_t(cfg_.local_groups()) * cfg_.o_lora)
++        w.wq_b_x.cols != cfg_.q_lora)
+       throw std::invalid_argument("csa2 layer: EXL3 projection geometry disagrees with the config");
++    if (wo_b_has_x) {
++      if (w.wo_b_x.rows != cfg_.hidden || w.wo_b_x.cols != int64_t(cfg_.local_groups()) * cfg_.o_lora)
++        throw std::invalid_argument("csa2 layer: EXL3 wo_b geometry disagrees with the config");
++    } else {
++      if (w.wo_b.scales == nullptr || w.wo_b.scales_e8m0 != nullptr ||
++          (reinterpret_cast<uintptr_t>(w.wo_b.payload) & 15u) != 0 ||
++          w.wo_b.scale_block_rows != 32 || w.wo_b.scale_block_cols != 32 ||
++          w.wo_b.rows != cfg_.hidden || w.wo_b.cols != int64_t(cfg_.local_groups()) * cfg_.o_lora)
++        throw std::invalid_argument("csa2 layer: FP8 wo_b overlay geometry/scales/alignment disagree with the config");
++    }
+     if (w.kv_source && (w.comp_wkv_x.tiles == nullptr || w.comp_wkv_x.rows != kCsa2Latent ||
+                         w.comp_wkv_x.cols != cfg_.hidden || w.idx_wk_x.tiles == nullptr ||
+                         w.idx_wk_x.rows != kCsa2IndexDim || w.idx_wk_x.cols != kCsa2Latent ||
+@@ -284,9 +298,12 @@ void Csa2Layer::rebind(const Csa2LayerWeights& w, int layer) {
+     if (w.index_source && (w.idx_wq_b_x.tiles == nullptr || w.idx_wq_b_x.rows != int64_t(cfg_.index_heads) * kCsa2IndexDim ||
+                            w.idx_wq_b_x.cols != cfg_.q_lora))
+       throw std::invalid_argument("csa2 layer: an index source needs its EXL3 indexer query matrix");
+-  } else if (w.wq_a.payload == nullptr || w.wkv.payload == nullptr || w.wq_b.payload == nullptr ||
+-             w.wo_a.payload == nullptr || w.wo_b.payload == nullptr) {
+-    throw std::invalid_argument("csa2 layer: a null projection");
++  } else {
++    if (w.wo_b_x.tiles != nullptr)
++      throw std::invalid_argument("csa2 layer: non-EXL3 layer must not carry EXL3 wo_b_x");
++    if (w.wq_a.payload == nullptr || w.wkv.payload == nullptr || w.wq_b.payload == nullptr ||
++        w.wo_a.payload == nullptr || w.wo_b.payload == nullptr)
++      throw std::invalid_argument("csa2 layer: a null projection");
+   }
+   if (w.ratio != 0 && w.ratio != 1 && w.ratio != 2) throw std::invalid_argument("csa2 layer: ratio must be 0, 1 or 2");
+   if (w.ratio > 0 && w.cache_ord < 0) throw std::invalid_argument("csa2 layer: a compressing layer needs its cache");
+@@ -317,6 +334,7 @@ bool Csa2Layer::prepare(int tokens) {
+   if (tokens <= 0 || tokens > max_tokens_) throw std::invalid_argument("csa2 layer: prepare rows out of range");
+   dsa_prepare_kernel_smem();
+   csa2_prepare_kernel_smem();
++  mma_gemv_prepare_fp8_bf16();
+   bool ok = true;
+   ok &= gemm_.ensure_plan(tokens, kCsa2Latent, cfg_.hidden, DType::BF16, GemmOut::F32, size_t(cfg_.hidden));
+   ok &= gemm_.ensure_plan(tokens, kCsa2Latent, cfg_.hidden, DType::BF16, GemmOut::BF16, size_t(cfg_.hidden));
+@@ -710,12 +728,18 @@ void Csa2Layer::project_out(int tokens, void* out, cudaStream_t stream) {
+   // k, each group's chain its own launch's); otherwise one launch per group.
+   const size_t act_stride = size_t(lh) * kCsa2Latent;
+   if (w_.exl3()) {
+-    // One EXL3 launch per group (its matrix is its own pack tensor), then wo_b.
++    // One EXL3 launch per group (its matrix is its own pack tensor), then wo_b
++    // (EXL3 by default, or FP8/E8M0 when overridden by engine.weight_overlay).
+     for (int g = 0; g < lg; ++g)
+       launch_exl3_gemm_bf16(o_ + size_t(g) * K, act_stride, w_.wo_a_x[size_t(g)], oa_ + size_t(g) * cfg_.o_lora, tokens,
+                             cfg_.o_lora, K, size_t(lg) * cfg_.o_lora, stream, exl3_ws_, exl3_ws_bytes_);
+-    launch_exl3_gemm_bf16(oa_, size_t(lg) * cfg_.o_lora, w_.wo_b_x, static_cast<uint16_t*>(out), tokens, cfg_.hidden,
+-                          lg * cfg_.o_lora, 0, stream, exl3_ws_, exl3_ws_bytes_);
++    if (w_.wo_b_fp8())
++      launch_scale_gemm_grid_bf16(oa_, size_t(lg) * cfg_.o_lora, w_.wo_b.payload, w_.wo_b.scales,
++                                  static_cast<uint16_t*>(out), tokens, cfg_.hidden, lg * cfg_.o_lora, stream, 0, 5, 5,
++                                  cfg_.dense_mma, nullptr, 0, prefill_tile_);
++    else
++      launch_exl3_gemm_bf16(oa_, size_t(lg) * cfg_.o_lora, w_.wo_b_x, static_cast<uint16_t*>(out), tokens, cfg_.hidden,
++                            lg * cfg_.o_lora, 0, stream, exl3_ws_, exl3_ws_bytes_);
+     return;
+   }
+   if (native_dense(tokens)) {
+@@ -791,7 +815,8 @@ void Csa2Layer::open_output_window(cudaStream_t stream) {
+   prefetch_->open_window(stream, kWindowBudget, prefetch_->layer_rate());
+   if (w_.exl3()) {
+     for (const Exl3Matrix& g : w_.wo_a_x) window_exl3(g);
+-    window_exl3(w_.wo_b_x);
++    if (w_.wo_b_fp8()) window_fp8(w_.wo_b);
++    else window_exl3(w_.wo_b_x);
+     return;
+   }
+   window_fp8(w_.wo_a);
+@@ -830,7 +855,7 @@ void Csa2Layer::enqueue_decode(const void* hidden_in, Csa2StatePool& pool, const
+   // lines when it starts reads them beside it (measured 2026-10-19).
+   if (windows() && !(w_.ratio > 0 && w_.index_source)) {
+     prefetch_->open_window(stream, kWindowBudget, prefetch_->layer_rate());
+-    if (w_.exl3()) window_exl3(w_.wo_b_x);
++    if (w_.exl3() && !w_.wo_b_fp8()) window_exl3(w_.wo_b_x);
+     else window_fp8(w_.wo_b);
+   }
+   // A window-only layer opens no output window (2026-10-19): with the
+diff --git a/src/models/dsv41/csa2_layer.hpp b/src/models/dsv41/csa2_layer.hpp
+index 6f362d3..745cfe6 100644
+--- a/src/models/dsv41/csa2_layer.hpp
++++ b/src/models/dsv41/csa2_layer.hpp
+@@ -77,6 +77,7 @@ struct Csa2LayerWeights {
+   Exl3Matrix wq_a_x, wkv_x, wq_b_x, wo_b_x, idx_wq_b_x, idx_wk_x, comp_wkv_x, comp_wgate_x;
+   std::vector<Exl3Matrix> wo_a_x;
+   bool exl3() const { return wq_a_x.tiles != nullptr; }
++  bool wo_b_fp8() const { return wo_b.payload != nullptr; }
+   const uint16_t* q_norm = nullptr;
+   const uint16_t* kv_norm = nullptr;
+   const float* attn_sink = nullptr;    // f32 [local_heads]
+diff --git a/src/models/dsv41/loader.cpp b/src/models/dsv41/loader.cpp
+index 6bd919a..3e653a1 100644
+--- a/src/models/dsv41/loader.cpp
++++ b/src/models/dsv41/loader.cpp
+@@ -12,7 +12,9 @@
+ #include <filesystem>
+ #include <stdexcept>
+ #include <thread>
++#include <unordered_set>
+ 
++#include "adapters/sha256.hpp"
+ #include "common/cuda_check.hpp"
+ #include "common/log.hpp"
+ 
+@@ -116,7 +118,12 @@ struct Dsv41LoaderFamily::Builder : WeightBuilder<Dsv41ExpectedTensor> {
+   void convert_scales(const TensorInfo& ts, const Fp8Source& f, int64_t src_row, int64_t col0, int64_t count,
+                       float* dst) const {
+     const uint8_t* s = static_cast<const uint8_t*>(ts.data) + static_cast<size_t>(src_row) * f.SC + col0;
+-    for (int64_t i = 0; i < count; ++i) dst[i] = e8m0_to_float(s[i]);
++    for (int64_t i = 0; i < count; ++i) {
++      if (s[i] == 255)
++        fail("fp8 scale '" + f.s->name + "' contains E8M0 NaN (255) at row " + std::to_string(src_row) +
++             " col " + std::to_string(col0 + i));
++      dst[i] = e8m0_to_float(s[i]);
++    }
+   }
+   // Rows [row_start, +rows): row_start on a block boundary (every row's
+   // scale row is then its own block row).
+@@ -515,8 +522,12 @@ struct Dsv41LoaderFamily::Builder : WeightBuilder<Dsv41ExpectedTensor> {
+       a.wo_a_x.clear();
+       for (int g = 0; g < geo.local_groups; ++g)
+         a.wo_a_x.push_back(load_exl3(p + "wo_a.slice." + std::to_string(geo.group_begin + g)));
+-      a.wo_b_x = load_exl3_cols(p + "wo_b", static_cast<int64_t>(geo.group_begin) * ol,
+-                                static_cast<int64_t>(geo.local_groups) * ol);
++      if (cfg.wo_b_fp8_override_at(layer))
++        a.wo_b = load_fp8_cols(p + "wo_b", static_cast<int64_t>(geo.group_begin) * ol,
++                               static_cast<int64_t>(geo.local_groups) * ol);
++      else
++        a.wo_b_x = load_exl3_cols(p + "wo_b", static_cast<int64_t>(geo.group_begin) * ol,
++                                  static_cast<int64_t>(geo.local_groups) * ol);
+       if (cfg.is_index_source(layer)) {
+         const std::string ip = p + "indexer.";
+         a.idx_wq_b_x = load_exl3(ip + "wq_b");
+@@ -812,6 +823,68 @@ bool Dsv41LoaderFamily::admit_extra_tensor(const std::string& name) {
+   return name.rfind("layers.", 0) == 0 && name.find(".engram.embed.") != std::string::npos;
+ }
+ 
++void Dsv41LoaderFamily::apply_weight_overlay(const Config& cfg, const SafetensorsFile& ov, LoaderTensorMap& tensors,
++                                             PresentMap& present) {
++  if (ov.tensor_count() == 0)
++    throw std::runtime_error("dsv41 loader: weight overlay contains no tensors");
++  if (!ov.mapped() || ov.map_base() == nullptr || ov.map_size() == 0)
++    throw std::runtime_error("dsv41 loader: weight overlay is not mapped");
++  if (cfg.weight_overlay_sha256.size() != 64)
++    throw std::runtime_error("dsv41 loader: weight overlay is missing a resolved 64-hex SHA-256");
++  const std::string actual_sha = dgpp::adapters::sha256(ov.map_base(), ov.map_size());
++  if (actual_sha != cfg.weight_overlay_sha256)
++    throw std::runtime_error("dsv41 loader: weight overlay mapped SHA-256 mismatch (expected " +
++                             cfg.weight_overlay_sha256 + ", got " + actual_sha + ")");
++  std::unordered_set<std::string> handled;
++  handled.reserve(ov.tensor_count());
++  size_t applied = 0;
++
++  if (cfg.weights_exl3) {
++    constexpr const char* kExl3Suffixes[4] = {".trellis", ".suh", ".svh", ".mul1"};
++    for (int l = 0; l < cfg.num_hidden_layers; ++l) {
++      if (!cfg.wo_b_fp8_override_at(l)) continue;
++      const std::string base = "layers." + std::to_string(l) + ".attn.wo_b";
++      for (const char* sfx : kExl3Suffixes) {
++        const std::string ex_name = base + sfx;
++        if (!tensors.count(ex_name) || !present.count(ex_name))
++          throw std::runtime_error("dsv41 loader: weight overlay expected base EXL3 tensor '" + ex_name + "'");
++      }
++      const std::string w_name = base + ".weight";
++      const std::string s_name = base + ".scale";
++      const TensorInfo* tw = ov.find(w_name);
++      const TensorInfo* ts = ov.find(s_name);
++      if (!tw || !ts)
++        throw std::runtime_error("dsv41 loader: weight overlay missing FP8 pair for '" + base + "'");
++      for (const char* sfx : kExl3Suffixes) {
++        const std::string ex_name = base + sfx;
++        tensors.erase(ex_name);
++        present.erase(ex_name);
++      }
++      tensors[w_name] = tw;
++      present[w_name] = Dsv41TensorDesc{tw->dtype, tw->shape};
++      tensors[s_name] = ts;
++      present[s_name] = Dsv41TensorDesc{ts->dtype, ts->shape};
++      handled.insert(w_name);
++      handled.insert(s_name);
++      applied += 2;
++    }
++  }
++
++  ov.for_each([&](const TensorInfo& t) {
++    if (handled.count(t.name)) return;
++    if (!tensors.count(t.name) || !present.count(t.name))
++      throw std::runtime_error("dsv41 loader: weight overlay tensor '" + t.name +
++                               "' does not exist in base checkpoint");
++    tensors[t.name] = &t;
++    present[t.name] = Dsv41TensorDesc{t.dtype, t.shape};
++    ++applied;
++  });
++
++  if (applied != ov.tensor_count())
++    throw std::runtime_error("dsv41 loader: weight overlay left unconsumed tensors (" + std::to_string(applied) +
++                             " applied of " + std::to_string(ov.tensor_count()) + ")");
++}
++
+ void Dsv41LoaderFamily::build_globals(const Dsv41TextConfig& cfg, const Dsv41LocalGeometry& geo,
+                                       const LoaderTensorMap& tensors, LayerBump& bump,
+                                       Dsv41GlobalsResident& out, uint64_t& source_bytes,
+diff --git a/src/models/dsv41/loader.hpp b/src/models/dsv41/loader.hpp
+index b1ebab0..f0c00bd 100644
+--- a/src/models/dsv41/loader.hpp
++++ b/src/models/dsv41/loader.hpp
+@@ -277,6 +277,10 @@ struct Dsv41LoaderFamily {
+   // Empty: the checkpoint's own. Set before the stream opens.
+   static std::string extra_shard_dir();
+   static bool admit_extra_tensor(const std::string& name);
++  static std::string weight_overlay_path(const Config& c) { return c.weight_overlay_path; }
++  static void apply_weight_overlay(const Config& c, const SafetensorsFile& ov, LoaderTensorMap& tensors,
++                                   PresentMap& present);
++  static uint64_t extra_image_key(const Config& c) { return c.weight_overlay_key(); }
+   static size_t extra_resident_bytes(const Config&, int, int) { return 0; }
+   static size_t min_staging_bytes() { return 0; }
+   static void after_restore(const Config&, int, const LoaderTensorMap&, LayerResident&) {}
 diff --git a/src/models/ergo/binding.cpp b/src/models/ergo/binding.cpp
 index 51b8462..7a15df8 100644
 --- a/src/models/ergo/binding.cpp
@@ -10009,10 +10885,33 @@ index ed4426f..b959394 100644
             return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
                    c == '_' || c == '-';
 diff --git a/src/serve/cluster_config.cpp b/src/serve/cluster_config.cpp
-index 3353af1..eed6f95 100644
+index 3353af1..63af7c4 100644
 --- a/src/serve/cluster_config.cpp
 +++ b/src/serve/cluster_config.cpp
-@@ -342,8 +342,8 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
+@@ -238,6 +238,22 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
+           if (e.engram_source.empty() || std::count(e.engram_source.begin(), e.engram_source.end(), '/') != 1)
+             fail(what, "'" + ek + "' must be a Hugging Face ORG/NAME repository id");
+         }
++        else if (p.key == "weight_overlay") {
++          e.weight_overlay = expand_home(text(x, ek, what));
++          if (e.weight_overlay.find('\0') != std::string::npos)
++            fail(what, "'" + ek + "' must not contain NUL bytes");
++        }
++        else if (p.key == "weight_overlay_sha256") {
++          e.weight_overlay_sha256 = text(x, ek, what);
++          if (!e.weight_overlay_sha256.empty()) {
++            const bool hex_ok =
++                e.weight_overlay_sha256.size() == 64 &&
++                std::all_of(e.weight_overlay_sha256.begin(), e.weight_overlay_sha256.end(),
++                            [](unsigned char ch) { return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'); });
++            if (!hex_ok)
++              fail(what, "'" + ek + "' must be 64 lowercase hexadecimal characters");
++          }
++        }
+         else if (p.key == "dense_weights") {
+           e.dense_weights = text(x, ek, what);
+           if (e.dense_weights != "checkpoint" && e.dense_weights != "fp8")
+@@ -342,8 +358,8 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
          } else if (p.key == "collective_transport") {
            e.collective_transport = text(x, ek, what);
            if (e.collective_transport != "write" && e.collective_transport != "flag" &&
@@ -10023,7 +10922,7 @@ index 3353af1..eed6f95 100644
          } else if (p.key == "rope_scaling") {
            if (!x.is_object()) fail(what, "'" + ek + "' must be an object");
            dgpp::RopeScaling rs;
-@@ -467,6 +467,18 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
+@@ -467,6 +483,18 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
          else if (p.key == "mtp_schedule_adapt") e.mtp_schedule_adapt = boolean(x, ek, what);
          else if (p.key == "mtp_schedule_per_request") e.mtp_schedule_per_request = boolean(x, ek, what);
          else if (p.key == "mtp_schedule_best_option") e.mtp_schedule_best_option = boolean(x, ek, what);
@@ -10042,7 +10941,16 @@ index 3353af1..eed6f95 100644
          else if (p.key == "mtp_schedule_sampled_scale") {
            e.mtp_schedule_sampled_scale = number(x, ek, what);
            if (!(e.mtp_schedule_sampled_scale >= 0.0 && e.mtp_schedule_sampled_scale <= 1.0))
-@@ -625,7 +637,7 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
+@@ -610,6 +638,8 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
+     fail(what, "'ports.fabric' and 'ports.journal' must differ");
+   if (c.metrics_port != 0 && (c.metrics_port == c.fabric_port || c.metrics_port == c.journal_port))
+     fail(what, "'ports.metrics' must differ from 'ports.fabric' and 'ports.journal'");
++  if (!c.engine.weight_overlay_sha256.empty() && c.engine.weight_overlay.empty())
++    fail(what, "engine.weight_overlay_sha256 requires engine.weight_overlay");
+   if (!c.engine.runtime_adapter_path.empty() && !c.engine.runtime_adapters)
+     fail(what, "engine.runtime_adapter_path requires engine.runtime_adapters=true");
+   if (c.engine.runtime_adapter_verify_weights && !c.engine.runtime_adapters)
+@@ -625,7 +655,7 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
        (c.engine.prefill_bf16_partials || c.engine.prefill_fold_scales ||
         c.engine.expert_gemm != "wide" || c.engine.expert_gemm_prefetch != 3 ||
         !c.engine.expert_tile_list || c.engine.expert_gemm_pair ||
@@ -10052,10 +10960,23 @@ index 3353af1..eed6f95 100644
    return c;
  }
 diff --git a/src/serve/cluster_config.hpp b/src/serve/cluster_config.hpp
-index f713b68..1eacc78 100644
+index f713b68..dda85ac 100644
 --- a/src/serve/cluster_config.hpp
 +++ b/src/serve/cluster_config.hpp
-@@ -352,6 +352,12 @@ struct ClusterConfig {
+@@ -108,6 +108,12 @@ struct ClusterConfig {
+     // taken from it; its Engram sidecar serves when the checkpoint has
+     // none. Empty: the checkpoint's own shards. Refused for any other family.
+     std::string engram_source;
++    // Optional safetensors weight overlay injected at load time with zero
++    // secondary quantization (e.g. FP8/E8M0 layers.L.attn.wo_b.{weight,scale}
++    // onto DeepSeek-V4.1 MXFP4/FP8 or EXL3). Empty: off (byte-identical).
++    std::string weight_overlay;
++    // Optional expected 64-char lowercase hex SHA-256 of weight_overlay.
++    std::string weight_overlay_sha256;
+     // The Qwen dense stack's form: "checkpoint" (the default:
+     // the BF16 the checkpoint ships) or "fp8" (every dense projection
+     // encoded to block FP8 at load — the same recipe as the FP8 releases;
+@@ -352,6 +358,12 @@ struct ClusterConfig {
      // in a family whose pass may hold different rows a request.
      bool mtp_schedule_per_request = false;
      bool mtp_schedule_best_option = false;
@@ -10069,7 +10990,7 @@ index f713b68..1eacc78 100644
      // confidence head's, when its drafts are the draft's argmax
      // (mtp_draft greedy); 0: sampled requests verify the whole block.
 diff --git a/src/serve/fabric_serve.cpp b/src/serve/fabric_serve.cpp
-index 75cce78..d72a756 100644
+index 75cce78..0e87121 100644
 --- a/src/serve/fabric_serve.cpp
 +++ b/src/serve/fabric_serve.cpp
 @@ -14,9 +14,11 @@
@@ -10162,16 +11083,24 @@ index 75cce78..d72a756 100644
    out += ",\"mdr\":";
    append_json_string(&out, s.mtp_draft);
    out += std::format(",\"mdt\":{:.17g}", s.mtp_draft_temperature);
-@@ -636,6 +679,8 @@ std::string encode_journal_settings(const WorldSettings& s) {
+@@ -636,6 +679,16 @@ std::string encode_journal_settings(const WorldSettings& s) {
    append_json_string(&out, s.mtp_verify);
    out += std::format(",\"dbr\":{},\"lk\":{},\"lkn\":{},\"lks\":{},\"lka\":{},\"lkt\":{}", s.dflash_batch_rows,
                       s.lookup_draft ? 1 : 0, s.lookup_nmin, s.lookup_nstrong, s.lookup_agree, s.lookup_tail);
 +  if (s.tokenizer_vocab_hash != 0)
 +    out += ",\"tvh\":\"" + std::to_string(s.tokenizer_vocab_hash) + "\"";
++  if (!s.weight_overlay.empty()) {
++    out += ",\"wov\":";
++    append_json_string(&out, s.weight_overlay);
++  }
++  if (!s.weight_overlay_sha256.empty()) {
++    out += ",\"wovh\":";
++    append_json_string(&out, s.weight_overlay_sha256);
++  }
    out.push_back('}');
    return out;
  }
-@@ -733,12 +778,10 @@ static sched::PrefillLatencyTuning read_latency_tuning(const dgpp::minijson::Val
+@@ -733,12 +786,10 @@ static sched::PrefillLatencyTuning read_latency_tuning(const dgpp::minijson::Val
  
  JournalRecord decode_journal_line(std::string_view line) {
    // minijson VIEWS ITS INPUT — ParseResult owns nothing, string
@@ -10188,7 +11117,7 @@ index 75cce78..d72a756 100644
    const dgpp::minijson::Value& v = pr.root;
    JournalRecord rec;
    if (!v.is_object())
-@@ -1020,6 +1063,28 @@ JournalRecord decode_journal_line(std::string_view line) {
+@@ -1020,6 +1071,28 @@ JournalRecord decode_journal_line(std::string_view line) {
        else s.mtp_schedule_per_request = false;
        if (const dgpp::minijson::Value* msbo = v.find("msbo")) s.mtp_schedule_best_option = msbo->as_int() != 0;
        else s.mtp_schedule_best_option = false;
@@ -10217,7 +11146,7 @@ index 75cce78..d72a756 100644
        // Records before the adaptive lambda (2026-09-14, later) carry no msad: fixed.
        if (const dgpp::minijson::Value* msad = v.find("msad")) s.mtp_schedule_adapt = msad->as_int() != 0;
        else s.mtp_schedule_adapt = false;
-@@ -1044,6 +1109,8 @@ JournalRecord decode_journal_line(std::string_view line) {
+@@ -1044,6 +1117,8 @@ JournalRecord decode_journal_line(std::string_view line) {
        throw std::runtime_error("worker settings: mvf must be token or block");
      if (const dgpp::minijson::Value* dbr = v.find("dbr")) s.dflash_batch_rows = static_cast<int>(dbr->as_int());
      if (s.dflash_batch_rows < 0) throw std::runtime_error("worker settings: dbr must be >= 0");
@@ -10226,7 +11155,7 @@ index 75cce78..d72a756 100644
      // Records before context-lookup drafting carry none: off with defaults.
      if (v.find("lk")) s.lookup_draft = flag("lk");
      if (const dgpp::minijson::Value* lkn = v.find("lkn")) s.lookup_nmin = static_cast<int>(lkn->as_int());
-@@ -1065,13 +1132,23 @@ JournalRecord decode_journal_line(std::string_view line) {
+@@ -1065,13 +1140,47 @@ JournalRecord decode_journal_line(std::string_view line) {
          (s.prefill_window != "flash" && s.prefill_window != "scalar") ||
          (s.decode_window != "flash" && s.decode_window != "scalar") ||
          (s.collective_transport != "write" && s.collective_transport != "flag" &&
@@ -10248,10 +11177,34 @@ index 75cce78..d72a756 100644
 +        throw std::runtime_error("journal: settings record with non-decimal tokenizer_vocab_hash");
 +      s.tokenizer_vocab_hash = static_cast<uint64_t>(val);
 +    }
++    if (const auto* wov = v.find("wov")) {
++      if (!wov->is_string())
++        throw std::runtime_error("journal: settings record with non-string wov");
++      s.weight_overlay = std::string(wov->as_string());
++    } else {
++      s.weight_overlay.clear();
++    }
++    if (const auto* wovh = v.find("wovh")) {
++      if (!wovh->is_string())
++        throw std::runtime_error("journal: settings record with non-string wovh");
++      s.weight_overlay_sha256 = std::string(wovh->as_string());
++    } else {
++      s.weight_overlay_sha256.clear();
++    }
++    if (!s.weight_overlay_sha256.empty()) {
++      if (s.weight_overlay.empty())
++        throw std::runtime_error("journal: settings record wovh requires non-empty wov");
++      const bool hex_ok =
++          s.weight_overlay_sha256.size() == 64 &&
++          std::all_of(s.weight_overlay_sha256.begin(), s.weight_overlay_sha256.end(),
++                      [](unsigned char ch) { return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'); });
++      if (!hex_ok)
++        throw std::runtime_error("journal: settings record wovh must be 64 lowercase hexadecimal characters");
++    }
      return rec;
    }
    if (op == "warm") {
-@@ -1144,6 +1221,12 @@ JournalRecord decode_journal_line(std::string_view line) {
+@@ -1144,6 +1253,12 @@ JournalRecord decode_journal_line(std::string_view line) {
          throw std::runtime_error("journal: warm record with a bad config digest");
        rec.config_digest = std::string(cfg->as_string());
      }
@@ -10264,7 +11217,7 @@ index 75cce78..d72a756 100644
      return rec;
    }
    if (op != "tick")
-@@ -1206,6 +1289,11 @@ JournalRecord decode_journal_line(std::string_view line) {
+@@ -1206,6 +1321,11 @@ JournalRecord decode_journal_line(std::string_view line) {
            throw std::runtime_error("journal: submit '" + r.id + "' has a bad cache key");
          r.cache_key = std::string(ck->as_string());
        }
@@ -10276,7 +11229,7 @@ index 75cce78..d72a756 100644
  
        if (const auto* images = item.find("images")) {
          if (!images->is_array() || images->items().size() > r.prompt.size())
-@@ -1477,6 +1565,38 @@ JournalRecord decode_journal_line(std::string_view line) {
+@@ -1477,6 +1597,38 @@ JournalRecord decode_journal_line(std::string_view line) {
        rec.disk_commits.push_back({static_cast<uint64_t>(op), ok == 1});
      }
    }
@@ -10315,7 +11268,7 @@ index 75cce78..d72a756 100644
    if (const dgpp::minijson::Value* pd = v.find("pd")) {
      if (!pd->is_string() || pd->as_string().empty())
        throw std::runtime_error("journal: 'pd' is not a digest string");
-@@ -1561,11 +1681,12 @@ void JournalWriter::accept_peers(int world, int accept_timeout_ms) {
+@@ -1561,11 +1713,12 @@ void JournalWriter::accept_peers(int world, int accept_timeout_ms) {
  
  void JournalWriter::broadcast(const std::string& line) {
    const std::string framed = line + "\n";
@@ -10330,7 +11283,7 @@ index 75cce78..d72a756 100644
            "to serve on without it");
    }
  }
-@@ -1780,6 +1901,7 @@ void JournalReader::send_ready(const std::string& note) {
+@@ -1780,6 +1933,7 @@ void JournalReader::send_ready(const std::string& note) {
  bool JournalReader::read_line(const std::function<bool()>& should_stop,
                                std::string* line) {
    size_t searched = 0;
@@ -10338,7 +11291,7 @@ index 75cce78..d72a756 100644
    for (;;) {
      const size_t nl = pending_.find('\n', searched);
      if (nl != std::string::npos) {
-@@ -1789,7 +1911,7 @@ bool JournalReader::read_line(const std::function<bool()>& should_stop,
+@@ -1789,7 +1943,7 @@ bool JournalReader::read_line(const std::function<bool()>& should_stop,
        pending_.erase(0, nl + 1);
        return true;
      }
@@ -10347,7 +11300,7 @@ index 75cce78..d72a756 100644
      // prefix after every socket read makes admission quadratic and stalls
      // every rank before the scheduler can yield to active decodes.
      searched = pending_.size();
-@@ -1797,12 +1919,11 @@ bool JournalReader::read_line(const std::function<bool()>& should_stop,
+@@ -1797,12 +1951,11 @@ bool JournalReader::read_line(const std::function<bool()>& should_stop,
      // 250ms slices keep SIGINT latency bounded while idle blocking
      // stays cheap; read_some does the one-syscall-per-record work.
      if (!conn_.wait_readable(250)) continue;
@@ -10362,7 +11315,7 @@ index 75cce78..d72a756 100644
    }
  }
  
-@@ -1839,7 +1960,8 @@ bool wait_journal_settings(JournalReader* reader,
+@@ -1839,7 +1992,8 @@ bool wait_journal_settings(JournalReader* reader,
  bool wait_journal_warm(JournalReader* reader,
                         const std::function<bool()>& should_stop,
                         dgpp::sched::AdmissionPolicy* policy, int* prefix_slots,
@@ -10372,7 +11325,7 @@ index 75cce78..d72a756 100644
    std::string line;
    if (!reader->read_line(should_stop, &line)) {
      DGPP_LOG_INFO("journal: rank 0's stream ended before the warm record — "
-@@ -1859,6 +1981,7 @@ bool wait_journal_warm(JournalReader* reader,
+@@ -1859,6 +2013,7 @@ bool wait_journal_warm(JournalReader* reader,
    if (prefix_slots != nullptr) *prefix_slots = rec.prefix_slots;
    if (config_digest != nullptr) *config_digest = rec.config_digest;
    if (disk_adopt != nullptr) *disk_adopt = rec.disk_adopt;
@@ -10380,7 +11333,7 @@ index 75cce78..d72a756 100644
    return true;
  }
  
-@@ -1942,6 +2065,21 @@ void run_journal_peer(Scheduler* sched, JournalReader* reader,
+@@ -1942,6 +2097,21 @@ void run_journal_peer(Scheduler* sched, JournalReader* reader,
      // The cold tier's commits (issue #26): the world's verdicts, before
      // the tick, as rank 0 applied them.
      if (!rec.disk_commits.empty()) sched->apply_disk_commits(rec.disk_commits);
@@ -10403,7 +11356,7 @@ index 75cce78..d72a756 100644
        TickScope scope(in_tick);
        if (sched->adaptive_prefill() != rec.prefill_budget.has_value())
 diff --git a/src/serve/fabric_serve.hpp b/src/serve/fabric_serve.hpp
-index d99175f..57697d6 100644
+index d99175f..2f09645 100644
 --- a/src/serve/fabric_serve.hpp
 +++ b/src/serve/fabric_serve.hpp
 @@ -48,6 +48,7 @@
@@ -10437,15 +11390,17 @@ index d99175f..57697d6 100644
    double mtp_schedule_sampled_scale = 0.93;  // engine.mtp_schedule_sampled_scale
    std::string mtp_draft = "auto";  // engine.mtp_draft: every rank resolves the same rule
    double mtp_draft_temperature = 1.0;  // engine.mtp_draft_temperature: every rank draws the same chain
-@@ -254,6 +262,7 @@ struct WorldSettings {
+@@ -254,6 +262,9 @@ struct WorldSettings {
    bool nvme_cache_persist = true;      // the slab outlives the process
    std::string nvme_cache_reuse_binding;  // explicit existing binding, shared by the world
    int64_t nvme_cache_op_timeout_s = 120;  // an op without progress this long fails
 +  uint64_t tokenizer_vocab_hash = 0;      // FNV-1a64 of tokenizer.json (M3 cross-rank boot check)
++  std::string weight_overlay;             // engine.weight_overlay (empty = off)
++  std::string weight_overlay_sha256;      // resolved 64-hex SHA-256 of weight_overlay (empty = off)
    bool operator==(const WorldSettings&) const = default;
  };
  std::string encode_journal_settings(const WorldSettings& s);
-@@ -268,6 +277,7 @@ struct JournalRecord {
+@@ -268,6 +279,7 @@ struct JournalRecord {
    int prefix_slots = 0;          // warm: rank 0's prefix cache slots
    std::string config_digest;     // warm: rank 0's effective-config digest ("cfg", 2026-09-06)
    bool disk_adopt = false;       // warm: the world adopts its previous NVMe cache index ("da")
@@ -10453,7 +11408,7 @@ index d99175f..57697d6 100644
    bool has_prefix_digest = false;  // tick: rank 0's digest rode along
    uint64_t prefix_digest = 0;
    bool has_op_digest = false;      // tick: rank 0's op-stream fold rode along
-@@ -278,6 +288,7 @@ struct JournalRecord {
+@@ -278,6 +290,7 @@ struct JournalRecord {
    std::vector<std::string> stops;  // the stop-string retires,
                                     // applied like cancels ("sp")
    std::vector<dgpp::sched::Scheduler::DiskCommit> disk_commits;  // "dk"
@@ -10461,7 +11416,7 @@ index d99175f..57697d6 100644
  };
  // The peer's status line for a finished cold tier op (the return path),
  // and its parse; false when the line is not one.
-@@ -440,7 +451,8 @@ bool wait_journal_warm(JournalReader* reader,
+@@ -440,7 +453,8 @@ bool wait_journal_warm(JournalReader* reader,
                         dgpp::sched::AdmissionPolicy* policy = nullptr,
                         int* prefix_slots = nullptr,
                         std::string* config_digest = nullptr,
@@ -11786,6 +12741,210 @@ index 3b3aac1..f829576 100644
      Members definition{{"name", Value::make_owned_string(wire)}};
      if (!space.empty()) {
        std::string description = std::string(space) + "." + name;
+diff --git a/tests/cuda/csa2_layer_test.cu b/tests/cuda/csa2_layer_test.cu
+index cc2e76d..fb6033f 100644
+--- a/tests/cuda/csa2_layer_test.cu
++++ b/tests/cuda/csa2_layer_test.cu
+@@ -764,4 +764,199 @@ DGPP_TEST(csa2_prefill_staged_tiles_are_the_unstaged_output) {
+   }
+ }
+ 
++DGPP_TEST(csa2_layer_exl3_with_fp8_wo_b_overlay) {
++  dgpp::Csa2Config cfg;
++  cfg.exl3 = true;
++  cfg.hidden = 256;
++  cfg.q_lora = 128;
++  cfg.o_lora = 128;
++  cfg.num_heads = 16;
++  cfg.o_groups = 4;
++  cfg.index_topk = 16;
++  cfg.candidate_block = 8;
++  cfg.candidate_blocks = 4;
++  cfg.window = 32;
++  cfg.ring_slots = 48;
++  cfg.block_tokens = 32;
++  cfg.tp = 4;
++
++  const int lh = cfg.local_heads(), lg = cfg.local_groups(), hpg = cfg.heads_per_group();
++  auto make_exl3_mat = [](int64_t rows, int64_t cols, int bits) {
++    struct Holder {
++      dgpp::Exl3Matrix m;
++      DevBuf tiles, suh, svh;
++    } h;
++    h.m.rows = rows;
++    h.m.cols = cols;
++    h.m.bits = bits;
++    std::vector<uint8_t> tb(h.m.tiles_bytes(), 0x55u);
++    std::vector<uint16_t> u(static_cast<size_t>(cols), 0x3c00u);  // fp16 +1.0
++    std::vector<uint16_t> v(static_cast<size_t>(rows), 0x3c00u);  // fp16 +1.0
++    h.tiles = upload(tb);
++    h.suh = upload(u);
++    h.svh = upload(v);
++    h.m.tiles = static_cast<const uint8_t*>(h.tiles.p);
++    h.m.suh = static_cast<const uint16_t*>(h.suh.p);
++    h.m.svh = static_cast<const uint16_t*>(h.svh.p);
++    return h;
++  };
++
++  auto wq_a = make_exl3_mat(cfg.q_lora, cfg.hidden, 6);
++  auto wkv = make_exl3_mat(512, cfg.hidden, 6);
++  auto wq_b = make_exl3_mat(int64_t(lh) * 512, cfg.q_lora, 6);
++  auto wo_a0 = make_exl3_mat(cfg.o_lora, int64_t(hpg) * 512, 6);
++  auto wo_b_x = make_exl3_mat(cfg.hidden, int64_t(lg) * cfg.o_lora, 6);
++  Fp8Host wo_b_fp8 = make_fp8(cfg.hidden, int64_t(lg) * cfg.o_lora, 0x4141u, 0.1f);
++  Bf16Host q_norm = make_bf16(1, cfg.q_lora, 0x4142u, 0.05f, 1.0f);
++  Bf16Host kv_norm = make_bf16(1, 512, 0x4143u, 0.05f, 1.0f);
++  std::vector<float> sink(size_t(lh), 0.1f), inv_freq(32, 0.0f);
++  dgpp::csa2_rope_inv_freq_host(64, 10000.0, 0, 16.0, 32.0, 1.0, inv_freq.data());
++  DevBuf dsink = upload(sink), dfreq = upload(inv_freq);
++
++  dgpp::Csa2LayerWeights base;
++  base.wq_a_x = wq_a.m;
++  base.wkv_x = wkv.m;
++  base.wq_b_x = wq_b.m;
++  base.wo_a_x = {wo_a0.m};
++  base.q_norm = static_cast<const uint16_t*>(q_norm.d.p);
++  base.kv_norm = static_cast<const uint16_t*>(kv_norm.d.p);
++  base.attn_sink = static_cast<const float*>(dsink.p);
++  base.inv_freq = static_cast<const float*>(dfreq.p);
++  base.ratio = 0;
++
++  dgpp::CublasLtGemm gemm;
++  const size_t sb = dgpp::Csa2Layer::scratch_bytes(cfg, 128, 1024, 96);
++  DevBuf scratch(sb), gemm_ws(16ull << 20);
++  dgpp::Csa2Layer layer(gemm, cfg, 128, 1024, scratch.p, sb, gemm_ws.p, 16ull << 20, 96);
++  require(layer.prepare(32) && layer.prepare(64) && layer.prepare(96), "mixed EXL3+FP8 prepare succeeds");
++
++  auto rebind_refused = [&](const dgpp::Csa2LayerWeights& w) {
++    try {
++      layer.rebind(w, 0);
++      return false;
++    } catch (const std::invalid_argument&) {
++      return true;
++    }
++  };
++  // Neither wo_b_x nor wo_b -> refused.
++  require(rebind_refused(base), "rebind refuses EXL3 layer with neither wo_b_x nor wo_b");
++  // Both wo_b_x and wo_b -> refused (strict XOR).
++  {
++    dgpp::Csa2LayerWeights both = base;
++    both.wo_b_x = wo_b_x.m;
++    both.wo_b = wo_b_fp8.view();
++    require(rebind_refused(both), "rebind refuses EXL3 layer with both wo_b_x and wo_b");
++  }
++  // Bad FP8 wo_b scale block -> refused.
++  {
++    dgpp::Csa2LayerWeights bad = base;
++    bad.wo_b = wo_b_fp8.view();
++    bad.wo_b.scale_block_rows = 64;
++    require(rebind_refused(bad), "rebind refuses FP8 wo_b overlay with non-32 scale block");
++  }
++  // P2-3: misaligned payload and non-null scales_e8m0 -> refused.
++  {
++    dgpp::Csa2LayerWeights bad_align = base;
++    bad_align.wo_b = wo_b_fp8.view();
++    bad_align.wo_b.payload = bad_align.wo_b.payload + 1;
++    require(rebind_refused(bad_align), "rebind refuses misaligned FP8 wo_b payload");
++  }
++  {
++    dgpp::Csa2LayerWeights bad_e8m0 = base;
++    bad_e8m0.wo_b = wo_b_fp8.view();
++    bad_e8m0.wo_b.scales_e8m0 = bad_e8m0.wo_b.payload;
++    require(rebind_refused(bad_e8m0), "rebind refuses FP8 wo_b overlay with non-null scales_e8m0");
++  }
++  // Non-EXL3 Csa2Layer must refuse EXL3 wo_b_x.
++  {
++    dgpp::Csa2Config fp8_cfg = cfg;
++    fp8_cfg.exl3 = false;
++    const size_t sb_fp8 = dgpp::Csa2Layer::scratch_bytes(fp8_cfg, 64, 128, 16);
++    DevBuf scratch_fp8(sb_fp8);
++    dgpp::Csa2Layer fp8_layer(gemm, fp8_cfg, 64, 128, scratch_fp8.p, sb_fp8, gemm_ws.p, 16ull << 20, 16);
++    dgpp::Csa2LayerWeights bad_fp8;
++    bad_fp8.q_norm = base.q_norm;
++    bad_fp8.kv_norm = base.kv_norm;
++    bad_fp8.attn_sink = base.attn_sink;
++    bad_fp8.inv_freq = base.inv_freq;
++    bad_fp8.wo_b_x = wo_b_x.m;
++    bool refused = false;
++    try {
++      fp8_layer.rebind(bad_fp8, 0);
++    } catch (const std::invalid_argument&) {
++      refused = true;
++    }
++    require(refused, "non-EXL3 rebind refuses EXL3 wo_b_x");
++  }
++  // Valid mixed EXL3 + FP8 wo_b -> accepted and executes prefill + decode cleanly.
++  dgpp::Csa2LayerWeights mixed = base;
++  mixed.wo_b = wo_b_fp8.view();
++  require(mixed.exl3() && mixed.wo_b_fp8(), "Csa2LayerWeights flags mixed EXL3 + FP8 wo_b");
++  layer.rebind(mixed, 0);
++
++  dgpp::Csa2StatePool pool;
++  dgpp::Csa2PoolShape ps;
++  ps.layers = 1;
++  ps.max_requests = 16;
++  ps.token_slots = 1024;
++  ps.block_tokens = 32;
++  ps.ring_slots = 48;
++  pool.init(ps);
++  for (int r = 0; r < 16; ++r) require(pool.ensure_request_blocks(r, 64, 0), "mixed EXL3+FP8 blocks");
++
++  std::vector<uint16_t> h_in(size_t(96) * cfg.hidden, float_to_bf16_bits(0.25f));
++  DevBuf dh = upload(h_in), dout(size_t(96) * cfg.hidden * 2);
++  layer.enqueue_prefill(dh.p, pool, 0, 0, 32, dout.p, 0);
++  DGPP_CUDA_OK(cudaDeviceSynchronize());
++  const auto pf_out = download<uint16_t>(dout.p, size_t(32) * cfg.hidden);
++  for (uint16_t b : pf_out) require(std::isfinite(bf16_bits_to_float(b)), "mixed EXL3+FP8 prefill output finite");
++
++  // Exercise T=1 (1-tile decode), T=64 (launch_wide_split<4>), and T=96 (launch_wide_split<8>).
++  for (const int T : {1, 64, 96}) {
++    const int nreq = T == 1 ? 1 : 16;
++    const int per_req = T / nreq;
++    std::vector<int32_t> req_ids(static_cast<size_t>(T));
++    std::vector<int64_t> pos(static_cast<size_t>(T));
++    std::vector<int32_t> req_spans(static_cast<size_t>(nreq + 1), 0);
++    for (int r = 0; r < nreq; ++r) {
++      req_spans[static_cast<size_t>(r)] = r * per_req;
++      for (int k = 0; k < per_req; ++k) {
++        const size_t idx = static_cast<size_t>(r * per_req + k);
++        req_ids[idx] = r;
++        pos[idx] = 32 + k;
++      }
++    }
++    req_spans[static_cast<size_t>(nreq)] = T;
++    DevBuf dri = upload(req_ids), dpos = upload(pos), dsp = upload(req_spans);
++    DevBuf ddout(static_cast<size_t>(T) * cfg.hidden * 2);
++    layer.enqueue_decode(dh.p, pool, static_cast<const int32_t*>(dri.p), static_cast<const int64_t*>(dpos.p),
++                         static_cast<const int32_t*>(dsp.p), nreq, T, ddout.p, 0);
++    DGPP_CUDA_OK(cudaDeviceSynchronize());
++    const auto dc_out = download<uint16_t>(ddout.p, static_cast<size_t>(T) * cfg.hidden);
++    for (uint16_t b : dc_out)
++      require(std::isfinite(bf16_bits_to_float(b)), "mixed EXL3+FP8 decode T=" + std::to_string(T) + " output finite");
++
++    // P2-2: Verify CUDA Graph capture & replay (non-blocking stream) matches eager output!
++    if (T == 1 || T == 64) {
++      cudaStream_t cap_stream = nullptr;
++      DGPP_CUDA_OK(cudaStreamCreateWithFlags(&cap_stream, cudaStreamNonBlocking));
++      DevBuf gdout(static_cast<size_t>(T) * cfg.hidden * 2);
++      DGPP_CUDA_OK(cudaStreamBeginCapture(cap_stream, cudaStreamCaptureModeRelaxed));
++      layer.enqueue_decode(dh.p, pool, static_cast<const int32_t*>(dri.p), static_cast<const int64_t*>(dpos.p),
++                           static_cast<const int32_t*>(dsp.p), nreq, T, gdout.p, cap_stream);
++      cudaGraph_t graph = nullptr;
++      DGPP_CUDA_OK(cudaStreamEndCapture(cap_stream, &graph));
++      cudaGraphExec_t exec = nullptr;
++      DGPP_CUDA_OK(cudaGraphInstantiate(&exec, graph, 0));
++      DGPP_CUDA_OK(cudaGraphLaunch(exec, cap_stream));
++      DGPP_CUDA_OK(cudaStreamSynchronize(cap_stream));
++      const auto gr_out = download<uint16_t>(gdout.p, static_cast<size_t>(T) * cfg.hidden);
++      require(gr_out == dc_out, "mixed EXL3+FP8 captured graph decode T=" + std::to_string(T) + " matches eager");
++      DGPP_CUDA_OK(cudaGraphExecDestroy(exec));
++      DGPP_CUDA_OK(cudaGraphDestroy(graph));
++      DGPP_CUDA_OK(cudaStreamDestroy(cap_stream));
++    }
++  }
++}
++
+ int main() { return dgpp::test::run_all(); }
 diff --git a/tests/cuda/ergo_kernels_test.cu b/tests/cuda/ergo_kernels_test.cu
 index 48c86c8..b79cdd1 100644
 --- a/tests/cuda/ergo_kernels_test.cu
@@ -13976,6 +15135,653 @@ index 0000000..6789443
 +}
 +
 +}  // namespace
+diff --git a/tests/unit/dsv41_weight_overlay_test.cpp b/tests/unit/dsv41_weight_overlay_test.cpp
+new file mode 100644
+index 0000000..99cad88
+--- /dev/null
++++ b/tests/unit/dsv41_weight_overlay_test.cpp
+@@ -0,0 +1,641 @@
++// General, extensible engine.weight_overlay (+ weight_overlay_sha256) tests
++// for DeepSeek-V4.1-Flash (both MXFP4/FP8 and EXL3 checkpoints):
++//   1. Same-format FP8 overlay on MXFP4/FP8 config + binding + loader + TP4
++//      rank 0..3 metadata + extra_image_key isolation vs 0 when OFF.
++//   2. Cross-format FP8 wo_b overlay (layers 10..35, F8_E4M3 [5120, 8192] +
++//      F8_E8M0 [160, 256]) on EXL3-3.5bpw config: exact +2,648,064 B/layer
++//      (+68,849,664 B = +65.66 MiB/rank) layer_bytes & resident_bytes delta,
++//      4 EXL3 tensors retired & 2 FP8 tensors inserted per overlaid layer,
++//      validate_binding PASS, non-overlaid layers stay EXL3, extra_image_key
++//      deterministic & distinct from base.
++//   3. Negative fail-closed validation: half-paired .weight/.scale, wrong dtype,
++//      wrong shape, unrecognized tensor, out-of-range/non-canonical layer name,
++//      Vision/EngramTable tensors, conflicting FP8+EXL3, incomplete EXL3 quad,
++//      empty overlay, bad SHA-256, non-regular path, strong exception safety.
++//   4. ClusterConfig + fabric_serve WorldSettings wire round-trip of wov/wovh
++//      AND 100% byte-identical default-OFF wire omission.
++#include <fcntl.h>
++#include <unistd.h>
++
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <functional>
++#include <stdexcept>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++#include "adapters/sha256.hpp"
++#include "common/dtypes.hpp"
++#include "common/test.hpp"
++#include "dsv41_config_json.hpp"
++#include "loaders/minijson.hpp"
++#include "loaders/safetensors.hpp"
++#include "models/dsv41/binding.hpp"
++#include "models/dsv41/config.hpp"
++#include "models/dsv41/loader.hpp"
++#include "serve/cluster_config.hpp"
++#include "serve/fabric_serve.hpp"
++
++namespace fs = std::filesystem;
++
++namespace {
++
++void require(bool cond, const std::string& what) {
++  if (!cond) throw std::runtime_error(what);
++}
++
++std::string expect_throw(const std::function<void()>& fn) {
++  try {
++    fn();
++  } catch (const std::exception& e) {
++    return e.what();
++  }
++  return "";
++}
++
++dgpp::Dsv41TextConfig release_fp8_config() {
++  const std::string text = dsv41_test::config_json();
++  const auto parsed = dgpp::minijson::parse(text);
++  return dgpp::Dsv41TextConfig::parse(parsed.root);
++}
++
++std::string release_exl3_kmap_json() {
++  std::string routed = "{", shared = "{";
++  for (int l = 0; l < 40; ++l) {
++    if (l) {
++      routed += ",";
++      shared += ",";
++    }
++    routed += "\"" + std::to_string(l) + "\":" + std::to_string(l < 4 ? 4 : 3);
++    shared += "\"" + std::to_string(l) + "\":4";
++  }
++  routed += "}";
++  shared += "}";
++  return "{\"codebook\":\"mul1\",\"num_hidden_layers\":40,\"attn_default\":6,\"indexer_wk_bits\":8,"
++         "\"head_bits\":6,\"mtp_bits\":6,\"routed\":" +
++         routed + ",\"shared\":" + shared + ",\"engram\":{\"1\":4,\"14\":4}}";
++}
++
++dgpp::Dsv41TextConfig release_exl3_config() {
++  const std::string text = dsv41_test::config_json(
++      R"("quantization_config": {
++  "quant_method": "fp8",
++  "activation_scheme": "dynamic",
++  "weight_block_size": [32, 32],
++  "scale_fmt": "ue8m0",
++  "expert_dtype": "fp4"
++ })",
++      R"("quantization_config": {"quant_method": "exl3", "codebook": "mul1"})");
++  const auto parsed = dgpp::minijson::parse(text);
++  const std::string kmap_text = release_exl3_kmap_json();
++  const auto kmap = dgpp::minijson::parse(kmap_text);
++  return dgpp::Dsv41TextConfig::parse(parsed.root, &kmap.root);
++}
++
++struct TensorSpec {
++  std::string name;
++  std::string dtype;
++  std::vector<int64_t> shape;
++  size_t elem_bytes = 0;
++};
++
++// Writes a valid safetensors file (using sparse ftruncate when payload_bytes is large
++// so release-sized [5120, 8192] x 26-layer overlays take <2 ms and ~0 disk blocks).
++void write_safetensors(const fs::path& path, const std::vector<TensorSpec>& specs, bool sparse = true) {
++  std::string header = "{";
++  uint64_t offset = 0;
++  for (size_t i = 0; i < specs.size(); ++i) {
++    const auto& sp = specs[i];
++    if (i) header.push_back(',');
++    uint64_t numel = 1;
++    for (int64_t d : sp.shape) numel *= static_cast<uint64_t>(d);
++    const uint64_t nbytes = numel * sp.elem_bytes;
++    header += "\"" + sp.name + "\":{\"dtype\":\"" + sp.dtype + "\",\"shape\":[";
++    for (size_t j = 0; j < sp.shape.size(); ++j) {
++      if (j) header.push_back(',');
++      header += std::to_string(sp.shape[j]);
++    }
++    header += "],\"data_offsets\":[" + std::to_string(offset) + "," + std::to_string(offset + nbytes) + "]}";
++    offset += nbytes;
++  }
++  header.push_back('}');
++
++  const uint64_t hlen = static_cast<uint64_t>(header.size());
++  const int fd = ::open(path.c_str(), O_CREAT | O_TRUNC | O_RDWR, 0644);
++  require(fd >= 0, "open temp safetensors failed: " + path.string());
++  auto write_exact = [&](const void* buf, size_t n) {
++    const uint8_t* p = static_cast<const uint8_t*>(buf);
++    while (n > 0) {
++      const ssize_t w = ::write(fd, p, n);
++      require(w > 0, "write temp safetensors failed");
++      p += w;
++      n -= static_cast<size_t>(w);
++    }
++  };
++  write_exact(&hlen, 8);
++  write_exact(header.data(), header.size());
++  const off_t total_size = static_cast<off_t>(8 + hlen + offset);
++  if (sparse) {
++    require(::ftruncate(fd, total_size) == 0, "ftruncate sparse safetensors failed");
++  } else if (offset > 0) {
++    std::vector<uint8_t> zeros(static_cast<size_t>(offset), 0x3cu);
++    write_exact(zeros.data(), zeros.size());
++  }
++  ::close(fd);
++}
++
++std::vector<TensorSpec> make_wo_b_fp8_specs(int l_begin, int l_end_inclusive) {
++  std::vector<TensorSpec> specs;
++  for (int l = l_begin; l <= l_end_inclusive; ++l) {
++    const std::string base = "layers." + std::to_string(l) + ".attn.wo_b";
++    specs.push_back({base + ".weight", "F8_E4M3", {5120, 8192}, 1});
++    specs.push_back({base + ".scale", "F8_E8M0", {160, 256}, 1});
++  }
++  return specs;
++}
++
++struct TempDir {
++  fs::path dir;
++  explicit TempDir(const char* name) : dir(fs::temp_directory_path() / name) {
++    std::error_code ec;
++    fs::remove_all(dir, ec);
++    fs::create_directories(dir);
++  }
++  ~TempDir() {
++    std::error_code ec;
++    fs::remove_all(dir, ec);
++  }
++};
++
++std::string cluster_json_with_engine(const std::string& engine_body) {
++  return R"JSON({"model":"deepseek-ai/DeepSeek-V4.1-Flash-1017","nodes":["10.0.0.1","10.0.0.2"],"engine":)JSON" +
++         engine_body + "}";
++}
++
++}  // namespace
++
++DGPP_TEST(dsv41_weight_overlay_same_format_fp8_mxfp4) {
++  TempDir tmp("dgpp_dsv41_overlay_fp8_test");
++  const fs::path ov_path = tmp.dir / "wo_b_l10_35_fp8.safetensors";
++  write_safetensors(ov_path, make_wo_b_fp8_specs(10, 35), /*sparse=*/true);
++
++  const dgpp::Dsv41TextConfig base = release_fp8_config();
++  require(!base.has_weight_overlay(), "base FP8 config has no overlay");
++  require(base.weight_overlay_key() == 0, "base FP8 weight_overlay_key is 0");
++  require(dgpp::Dsv41LoaderFamily::extra_image_key(base) == 0, "base extra_image_key is 0");
++  require(dgpp::Dsv41LoaderFamily::weight_overlay_path(base).empty(), "base weight_overlay_path empty");
++
++  dgpp::Dsv41TextConfig overlaid = base;
++  const std::string sha_a(64, 'a');
++  overlaid.apply_weight_overlay(ov_path.string(), sha_a);
++
++  require(overlaid.has_weight_overlay(), "overlaid FP8 config reports has_weight_overlay");
++  require(overlaid.weight_overlay_path == ov_path.string(), "overlay path recorded");
++  require(overlaid.weight_overlay_sha256 == sha_a, "overlay sha256 recorded");
++  for (int l = 0; l < overlaid.max_layer(); ++l)
++    require(!overlaid.wo_b_fp8_override_at(l), "same-format MXFP4/FP8 overlay does not set EXL3 override bits");
++
++  const uint64_t k_a = dgpp::Dsv41LoaderFamily::extra_image_key(overlaid);
++  require(k_a != 0, "overlaid FP8 extra_image_key is non-zero");
++
++  dgpp::Dsv41TextConfig overlaid_b = base;
++  const std::string sha_b(64, 'b');
++  overlaid_b.apply_weight_overlay(ov_path.string(), sha_b);
++  require(dgpp::Dsv41LoaderFamily::extra_image_key(overlaid_b) != k_a,
++          "different overlay sha256 produces distinct extra_image_key");
++
++  // Same-format FP8 overlay adds 0 bytes on MXFP4/FP8 across all TP4 ranks.
++  for (int rank = 0; rank < 4; ++rank) {
++    dgpp::dsv41_tp_validate_geometry(overlaid, rank, 4);
++    const size_t base_res =
++        dgpp::Dsv41LayerStream::resident_bytes(base, rank, 4, dgpp::Dsv41HeadSharding::VocabSharded, true);
++    const size_t ov_res =
++        dgpp::Dsv41LayerStream::resident_bytes(overlaid, rank, 4, dgpp::Dsv41HeadSharding::VocabSharded, true);
++    require(ov_res == base_res, "MXFP4/FP8 resident_bytes delta must be 0");
++    for (int l = 0; l < base.max_layer(); ++l) {
++      require(dgpp::Dsv41LayerStream::layer_bytes(overlaid, l, rank, 4) ==
++                  dgpp::Dsv41LayerStream::layer_bytes(base, l, rank, 4),
++              "MXFP4/FP8 per-layer bytes unchanged");
++    }
++  }
++
++  // Simulate base checkpoint map & apply Dsv41LoaderFamily::apply_weight_overlay
++  // using real mmap SHA-256 verification (P1-1 TOCTOU protection).
++  const fs::path ov1_path = tmp.dir / "wo_b_l10_fp8.safetensors";
++  write_safetensors(ov1_path, make_wo_b_fp8_specs(10, 10), /*sparse=*/true);
++  const std::string real_sha_fp8 = dgpp::adapters::file_sha256(ov1_path.string());
++  dgpp::Dsv41TextConfig overlaid_l10 = base;
++  overlaid_l10.apply_weight_overlay(ov1_path.string(), real_sha_fp8);
++
++  const auto expected_base = dgpp::dsv41_expected_text_tensors(base);
++  std::vector<dgpp::TensorInfo> dummy_infos(expected_base.size());
++  dgpp::LoaderTensorMap tensors;
++  dgpp::Dsv41LoaderFamily::PresentMap present;
++  tensors.reserve(expected_base.size());
++  present.reserve(expected_base.size());
++  for (size_t i = 0; i < expected_base.size(); ++i) {
++    dummy_infos[i].name = expected_base[i].name;
++    dummy_infos[i].dtype = expected_base[i].dtype;
++    dummy_infos[i].shape = expected_base[i].shape;
++    tensors.emplace(expected_base[i].name, &dummy_infos[i]);
++    present.emplace(expected_base[i].name, dgpp::Dsv41TensorDesc{expected_base[i].dtype, expected_base[i].shape});
++  }
++
++  auto ov_file = dgpp::SafetensorsFile::open(ov1_path.string());
++  dgpp::Dsv41LoaderFamily::apply_weight_overlay(overlaid_l10, *ov_file, tensors, present);
++
++  // Overridden layer 10 points into ov_file; non-overridden layers keep base pointers.
++  for (int l = 0; l < 40; ++l) {
++    const std::string wn = "layers." + std::to_string(l) + ".attn.wo_b.weight";
++    const std::string sn = "layers." + std::to_string(l) + ".attn.wo_b.scale";
++    if (l == 10) {
++      require(tensors.at(wn)->owner == ov_file.get(), "overlaid FP8 wo_b.weight points to overlay shard");
++      require(tensors.at(sn)->owner == ov_file.get(), "overlaid FP8 wo_b.scale points to overlay shard");
++    } else {
++      require(tensors.at(wn)->owner == nullptr, "non-overlaid FP8 wo_b.weight stays on base shard");
++      require(tensors.at(sn)->owner == nullptr, "non-overlaid FP8 wo_b.scale stays on base shard");
++    }
++  }
++  const auto rep = dgpp::dsv41_validate_text_binding(overlaid_l10, present);
++  require(rep.ok(), "same-format FP8 overlay passes dsv41_validate_text_binding");
++}
++
++DGPP_TEST(dsv41_weight_overlay_cross_format_fp8_wo_b_on_exl3) {
++  TempDir tmp("dgpp_dsv41_overlay_exl3_test");
++  const fs::path ov_path = tmp.dir / "wo_b_l10_35_1017.safetensors";
++  write_safetensors(ov_path, make_wo_b_fp8_specs(10, 35), /*sparse=*/true);
++
++  const dgpp::Dsv41TextConfig base = release_exl3_config();
++  require(base.weights_exl3, "base config is EXL3");
++  require(dgpp::Dsv41LoaderFamily::extra_image_key(base) == 0, "base EXL3 extra_image_key is 0");
++
++  dgpp::Dsv41TextConfig overlaid = base;
++  const std::string sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
++  overlaid.apply_weight_overlay(ov_path.string(), sha);
++
++  require(overlaid.has_weight_overlay(), "EXL3 overlaid reports has_weight_overlay");
++  require(dgpp::Dsv41LoaderFamily::extra_image_key(overlaid) != 0, "EXL3 overlaid extra_image_key != 0");
++  // Deterministic across repeated identical applications.
++  dgpp::Dsv41TextConfig overlaid_copy = base;
++  overlaid_copy.apply_weight_overlay(ov_path.string(), sha);
++  require(dgpp::Dsv41LoaderFamily::extra_image_key(overlaid) ==
++              dgpp::Dsv41LoaderFamily::extra_image_key(overlaid_copy),
++          "extra_image_key is deterministic");
++
++  for (int l = 0; l < overlaid.max_layer(); ++l) {
++    const bool want = (l >= 10 && l <= 35);
++    require(overlaid.wo_b_fp8_override_at(l) == want, "wo_b_fp8_override_at mismatch at layer " + std::to_string(l));
++  }
++
++  // Exact TP4 VRAM delta: +2,648,064 B/layer on layers 10..35, 0 B elsewhere,
++  // total +68,849,664 B (+65.66 MiB/rank) across 26 overlaid layers!
++  constexpr size_t kExpectedLayerDelta = 2648064ull;
++  constexpr size_t kExpectedTotalDelta = 26ull * kExpectedLayerDelta;  // 68,849,664 B = 65.660 MiB
++  for (int rank = 0; rank < 4; ++rank) {
++    dgpp::dsv41_tp_validate_geometry(overlaid, rank, 4);
++    for (int l = 0; l < base.max_layer(); ++l) {
++      const size_t b_bytes = dgpp::Dsv41LayerStream::layer_bytes(base, l, rank, 4);
++      const size_t o_bytes = dgpp::Dsv41LayerStream::layer_bytes(overlaid, l, rank, 4);
++      if (l >= 10 && l <= 35) {
++        require(o_bytes - b_bytes == kExpectedLayerDelta,
++                "layer " + std::to_string(l) + " rank " + std::to_string(rank) +
++                    " delta != +2,648,064 B (got " + std::to_string(o_bytes - b_bytes) + ")");
++      } else {
++        require(o_bytes == b_bytes, "non-overlaid layer " + std::to_string(l) + " bytes changed");
++      }
++    }
++    const size_t base_res =
++        dgpp::Dsv41LayerStream::resident_bytes(base, rank, 4, dgpp::Dsv41HeadSharding::VocabSharded, true);
++    const size_t ov_res =
++        dgpp::Dsv41LayerStream::resident_bytes(overlaid, rank, 4, dgpp::Dsv41HeadSharding::VocabSharded, true);
++    require(ov_res - base_res == kExpectedTotalDelta,
++            "EXL3 resident_bytes delta != +68,849,664 B (+65.66 MiB/rank)");
++  }
++
++  // Verify 4 EXL3 tensors retired & 2 FP8 tensors inserted per overlaid layer,
++  // non-overlaid layers stay EXL3, mmap SHA-256 is verified (P1-1), and
++  // validate_binding passes 100%.
++  const fs::path ov1_path = tmp.dir / "wo_b_l10_exl3.safetensors";
++  write_safetensors(ov1_path, make_wo_b_fp8_specs(10, 10), /*sparse=*/true);
++  const std::string real_sha_exl3 = dgpp::adapters::file_sha256(ov1_path.string());
++  dgpp::Dsv41TextConfig overlaid_l10 = base;
++  overlaid_l10.apply_weight_overlay(ov1_path.string(), real_sha_exl3);
++
++  const auto expected_base = dgpp::dsv41_expected_text_tensors(base);
++  std::vector<dgpp::TensorInfo> dummy_infos(expected_base.size());
++  dgpp::LoaderTensorMap tensors;
++  dgpp::Dsv41LoaderFamily::PresentMap present;
++  tensors.reserve(expected_base.size());
++  present.reserve(expected_base.size());
++  for (size_t i = 0; i < expected_base.size(); ++i) {
++    dummy_infos[i].name = expected_base[i].name;
++    dummy_infos[i].dtype = expected_base[i].dtype;
++    dummy_infos[i].shape = expected_base[i].shape;
++    tensors.emplace(expected_base[i].name, &dummy_infos[i]);
++    present.emplace(expected_base[i].name, dgpp::Dsv41TensorDesc{expected_base[i].dtype, expected_base[i].shape});
++  }
++  const size_t count_before = present.size();
++  auto ov_file = dgpp::SafetensorsFile::open(ov1_path.string());
++  dgpp::Dsv41LoaderFamily::apply_weight_overlay(overlaid_l10, *ov_file, tensors, present);
++
++  // 1 layer x (-4 EXL3 + 2 FP8) = -2 tensors net.
++  require(present.size() == count_before - 2, "net tensor count delta == -2");
++  for (int l = 0; l < 40; ++l) {
++    const std::string base_name = "layers." + std::to_string(l) + ".attn.wo_b";
++    if (l == 10) {
++      for (const char* sfx : {".trellis", ".suh", ".svh", ".mul1"}) {
++        require(!tensors.count(base_name + sfx) && !present.count(base_name + sfx),
++                "EXL3 tensor must be retired on overlaid layer 10");
++      }
++      require(tensors.count(base_name + ".weight") && tensors.at(base_name + ".weight")->owner == ov_file.get(),
++              "FP8 wo_b.weight inserted from overlay");
++      require(tensors.count(base_name + ".scale") && tensors.at(base_name + ".scale")->owner == ov_file.get(),
++              "FP8 wo_b.scale inserted from overlay");
++    } else {
++      for (const char* sfx : {".trellis", ".suh", ".svh", ".mul1"}) {
++        require(tensors.count(base_name + sfx) && present.count(base_name + sfx),
++                "non-overlaid layer must retain EXL3 wo_b");
++      }
++      require(!tensors.count(base_name + ".weight") && !tensors.count(base_name + ".scale"),
++              "non-overlaid layer must not gain FP8 wo_b");
++    }
++  }
++  const auto rep = dgpp::dsv41_validate_text_binding(overlaid_l10, present);
++  require(rep.ok(), "cross-format EXL3+FP8 overlay passes dsv41_validate_text_binding");
++  require(rep.fp8_matrices == 1, "exact 1 FP8 matrix bound on single-layer overlaid EXL3 config");
++
++  // Also test real non-sparse file_sha256 round-trip on a BF16 norm overlay
++  // AND verify P1-1 TOCTOU mmap tampering fails closed!
++  const fs::path norm_path = tmp.dir / "norm_overlay.safetensors";
++  write_safetensors(norm_path, {{"layers.10.attn_norm.weight", "BF16", {5120}, 2}}, /*sparse=*/false);
++  const std::string real_sha = dgpp::adapters::file_sha256(norm_path.string());
++  require(real_sha.size() == 64, "file_sha256 returns 64-char hex");
++  dgpp::Dsv41TextConfig norm_cfg = base;
++  norm_cfg.apply_weight_overlay(norm_path.string(), real_sha);
++  require(norm_cfg.has_weight_overlay() && !norm_cfg.wo_b_fp8_override_at(10),
++          "same-format BF16 norm overlay applies cleanly on EXL3 without setting wo_b override");
++  require(norm_cfg.weight_overlay_key() != 0 && norm_cfg.weight_overlay_key() != overlaid.weight_overlay_key(),
++          "different overlay produces distinct key");
++
++  // Tamper one payload byte on disk after cfg.apply_weight_overlay() -> mmap SHA-256 check MUST throw!
++  {
++    std::fstream f(norm_path, std::ios::in | std::ios::out | std::ios::binary);
++    f.seekg(0, std::ios::end);
++    const std::streamoff sz = f.tellg();
++    f.seekg(sz - 1);
++    char last = 0;
++    f.read(&last, 1);
++    last ^= 0x01;
++    f.seekp(sz - 1);
++    f.write(&last, 1);
++    f.flush();
++  }
++  auto tampered_ov = dgpp::SafetensorsFile::open(norm_path.string());
++  const auto* orig_norm_ptr = tensors.at("layers.10.attn_norm.weight");
++  const std::string tamper_err =
++      expect_throw([&] { dgpp::Dsv41LoaderFamily::apply_weight_overlay(norm_cfg, *tampered_ov, tensors, present); });
++  require(tamper_err.find("SHA-256 mismatch") != std::string::npos,
++          "TOCTOU tampered mmap bytes must fail closed with SHA-256 mismatch, got: " + tamper_err);
++  require(tensors.at("layers.10.attn_norm.weight") == orig_norm_ptr,
++          "failed mmap SHA-256 check leaves tensors map untouched");
++}
++
++DGPP_TEST(dsv41_weight_overlay_negative_fail_closed) {
++  TempDir tmp("dgpp_dsv41_overlay_neg_test");
++  const std::string good_sha(64, '0');
++  const dgpp::Dsv41TextConfig fp8_base = release_fp8_config();
++  const dgpp::Dsv41TextConfig exl3_base = release_exl3_config();
++
++  auto check_refused_both = [&](const fs::path& p, const std::string& label) {
++    {
++      dgpp::Dsv41TextConfig c = fp8_base;
++      require(!expect_throw([&] { c.apply_weight_overlay(p.string(), good_sha); }).empty(),
++              "FP8 must refuse: " + label);
++      require(!c.has_weight_overlay() && c.weight_overlay_key() == 0,
++              "FP8 strong exception guarantee on failure: " + label);
++    }
++    {
++      dgpp::Dsv41TextConfig c = exl3_base;
++      require(!expect_throw([&] { c.apply_weight_overlay(p.string(), good_sha); }).empty(),
++              "EXL3 must refuse: " + label);
++      require(!c.has_weight_overlay() && c.weight_overlay_key() == 0 && !c.wo_b_fp8_override_at(10),
++              "EXL3 strong exception guarantee on failure: " + label);
++    }
++  };
++
++  // 1. Half-paired .weight without .scale
++  const fs::path half_w = tmp.dir / "half_w.safetensors";
++  write_safetensors(half_w, {{"layers.10.attn.wo_b.weight", "F8_E4M3", {5120, 8192}, 1}}, true);
++  check_refused_both(half_w, "half-paired .weight without .scale");
++
++  // 2. Half-paired .scale without .weight
++  const fs::path half_s = tmp.dir / "half_s.safetensors";
++  write_safetensors(half_s, {{"layers.10.attn.wo_b.scale", "F8_E8M0", {160, 256}, 1}}, true);
++  check_refused_both(half_s, "half-paired .scale without .weight");
++
++  // 3. Wrong dtype (BF16 weight)
++  const fs::path bad_dtype = tmp.dir / "bad_dtype.safetensors";
++  write_safetensors(bad_dtype,
++                    {{"layers.10.attn.wo_b.weight", "BF16", {5120, 8192}, 2},
++                     {"layers.10.attn.wo_b.scale", "F8_E8M0", {160, 256}, 1}},
++                    true);
++  check_refused_both(bad_dtype, "wrong dtype BF16");
++
++  // 4. Wrong shape
++  const fs::path bad_shape = tmp.dir / "bad_shape.safetensors";
++  write_safetensors(bad_shape,
++                    {{"layers.10.attn.wo_b.weight", "F8_E4M3", {5120, 4096}, 1},
++                     {"layers.10.attn.wo_b.scale", "F8_E8M0", {160, 128}, 1}},
++                    true);
++  check_refused_both(bad_shape, "wrong shape");
++
++  // 5. Unrecognized tensor name
++  const fs::path unknown = tmp.dir / "unknown.safetensors";
++  write_safetensors(unknown, {{"layers.10.attn.not_a_real_tensor.weight", "BF16", {5120}, 2}}, true);
++  check_refused_both(unknown, "unrecognized tensor");
++
++  // 6. Out-of-range layer & non-canonical leading zero
++  const fs::path bad_layer = tmp.dir / "bad_layer.safetensors";
++  write_safetensors(bad_layer,
++                    {{"layers.40.attn.wo_b.weight", "F8_E4M3", {5120, 8192}, 1},
++                     {"layers.40.attn.wo_b.scale", "F8_E8M0", {160, 256}, 1}},
++                    true);
++  check_refused_both(bad_layer, "out-of-range layer 40");
++
++  const fs::path leading_zero = tmp.dir / "leading_zero.safetensors";
++  write_safetensors(leading_zero,
++                    {{"layers.010.attn.wo_b.weight", "F8_E4M3", {5120, 8192}, 1},
++                     {"layers.010.attn.wo_b.scale", "F8_E8M0", {160, 256}, 1}},
++                    true);
++  check_refused_both(leading_zero, "non-canonical leading zero layer 010");
++
++  // 7. Unsupported classes (Vision, EngramTable, and unused gate.bias_vl)
++  const fs::path vision = tmp.dir / "vision.safetensors";
++  write_safetensors(vision, {{"vision.norm.weight", "BF16", {1024}, 2}}, true);
++  check_refused_both(vision, "vision skipped tensor");
++
++  const fs::path engram = tmp.dir / "engram.safetensors";
++  write_safetensors(engram, {{"layers.1.engram.embed.weight", "F8_E4M3", {384006168, 256}, 1}}, true);
++  check_refused_both(engram, "engram mmap table tensor");
++
++  const fs::path bias_vl = tmp.dir / "bias_vl.safetensors";
++  write_safetensors(bias_vl, {{"layers.3.ffn.gate.bias_vl", "F32", {384}, 4}}, true);
++  check_refused_both(bias_vl, "unused vision router bias gate.bias_vl");
++
++  // 7b. Duplicate tensor key inside one safetensors header (P1-2)
++  const fs::path dup_key = tmp.dir / "dup_key.safetensors";
++  {
++    const std::string hdr =
++        R"JSON({"layers.10.attn_norm.weight":{"dtype":"BF16","shape":[5120],"data_offsets":[0,10240]},"layers.10.attn_norm.weight":{"dtype":"BF16","shape":[5120],"data_offsets":[0,10240]}})JSON";
++    const uint64_t hlen = static_cast<uint64_t>(hdr.size());
++    std::ofstream out(dup_key, std::ios::binary | std::ios::trunc);
++    out.write(reinterpret_cast<const char*>(&hlen), 8);
++    out.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
++    std::vector<char> payload(10240, 0);
++    out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
++  }
++  {
++    const std::string err = expect_throw([&] { (void)dgpp::SafetensorsFile::open(dup_key.string()); });
++    require(err.find("duplicate tensor") != std::string::npos,
++            "SafetensorsFile::open must reject duplicate tensor keys, got: " + err);
++  }
++  check_refused_both(dup_key, "duplicate tensor key in safetensors header");
++
++  // 8. Empty overlay (0 tensors)
++  const fs::path empty = tmp.dir / "empty.safetensors";
++  write_safetensors(empty, {}, true);
++  check_refused_both(empty, "empty overlay");
++
++  // 9. Conflicting FP8 + EXL3 for same wo_b on EXL3
++  const fs::path conflict = tmp.dir / "conflict.safetensors";
++  write_safetensors(conflict,
++                    {{"layers.10.attn.wo_b.weight", "F8_E4M3", {5120, 8192}, 1},
++                     {"layers.10.attn.wo_b.scale", "F8_E8M0", {160, 256}, 1},
++                     {"layers.10.attn.wo_b.trellis", "I16", {512, 320, 96}, 2},
++                     {"layers.10.attn.wo_b.suh", "F16", {8192}, 2},
++                     {"layers.10.attn.wo_b.svh", "F16", {5120}, 2},
++                     {"layers.10.attn.wo_b.mul1", "I32", {}, 4}},
++                    true);
++  {
++    dgpp::Dsv41TextConfig c = exl3_base;
++    require(!expect_throw([&] { c.apply_weight_overlay(conflict.string(), good_sha); }).empty(),
++            "EXL3 must refuse conflicting FP8+EXL3 wo_b");
++  }
++
++  // 10. Incomplete EXL3 quad on EXL3
++  const fs::path bad_quad = tmp.dir / "bad_quad.safetensors";
++  write_safetensors(bad_quad, {{"layers.10.attn.wq_a.trellis", "I16", {320, 80, 96}, 2}}, true);
++  {
++    dgpp::Dsv41TextConfig c = exl3_base;
++    require(!expect_throw([&] { c.apply_weight_overlay(bad_quad.string(), good_sha); }).empty(),
++            "EXL3 must refuse incomplete EXL3 quad");
++  }
++
++  // 11. Bad paths & malformed SHA-256
++  const fs::path valid_ov = tmp.dir / "valid.safetensors";
++  write_safetensors(valid_ov, make_wo_b_fp8_specs(10, 10), true);
++  {
++    dgpp::Dsv41TextConfig c = exl3_base;
++    require(!expect_throw([&] { c.apply_weight_overlay("", good_sha); }).empty(), "empty path refused");
++    require(!expect_throw([&] { c.apply_weight_overlay(tmp.dir.string(), good_sha); }).empty(),
++            "directory path refused");
++    require(!expect_throw([&] { c.apply_weight_overlay((tmp.dir / "missing.safetensors").string(), good_sha); }).empty(),
++            "missing file refused");
++    require(!expect_throw([&] { c.apply_weight_overlay(valid_ov.string(), std::string(63, 'a')); }).empty(),
++            "63-char sha refused");
++    require(!expect_throw([&] { c.apply_weight_overlay(valid_ov.string(), std::string(64, 'A')); }).empty(),
++            "uppercase sha refused");
++    require(!expect_throw([&] { c.apply_weight_overlay(valid_ov.string(), std::string(64, 'g')); }).empty(),
++            "non-hex sha refused");
++  }
++}
++
++DGPP_TEST(dsv41_weight_overlay_cluster_config_and_wire_roundtrip) {
++  // 1. Default ClusterConfig has empty weight_overlay / weight_overlay_sha256.
++  {
++    const auto c = dgpp::serve::parse_cluster_config(cluster_json_with_engine("{}"), "defaults");
++    require(c.engine.weight_overlay.empty(), "weight_overlay defaults empty");
++    require(c.engine.weight_overlay_sha256.empty(), "weight_overlay_sha256 defaults empty");
++  }
++
++  // 2. Valid weight_overlay + weight_overlay_sha256 parse cleanly.
++  const std::string sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
++  {
++    const auto c = dgpp::serve::parse_cluster_config(
++        cluster_json_with_engine(R"({"weight_overlay":"/data/overlays/wo_b.safetensors","weight_overlay_sha256":")" +
++                                 sha + "\"}"),
++        "overlay_on");
++    require(c.engine.weight_overlay == "/data/overlays/wo_b.safetensors", "weight_overlay parsed");
++    require(c.engine.weight_overlay_sha256 == sha, "weight_overlay_sha256 parsed");
++  }
++  {
++    const auto c = dgpp::serve::parse_cluster_config(
++        cluster_json_with_engine(R"({"weight_overlay":"/data/overlays/wo_b.safetensors"})"), "overlay_no_sha");
++    require(c.engine.weight_overlay == "/data/overlays/wo_b.safetensors", "weight_overlay without sha parses");
++    require(c.engine.weight_overlay_sha256.empty(), "optional sha stays empty");
++  }
++
++  // 3. Invalid ClusterConfig values refused.
++  auto cfg_refused = [&](const std::string& engine_body) {
++    return !expect_throw([&] { (void)dgpp::serve::parse_cluster_config(cluster_json_with_engine(engine_body), "neg"); })
++                .empty();
++  };
++  require(cfg_refused(R"({"weight_overlay_sha256":")" + sha + "\"}"),
++          "weight_overlay_sha256 without weight_overlay refused");
++  require(cfg_refused(R"({"weight_overlay":"/a.safetensors","weight_overlay_sha256":"deadbeef"})"),
++          "short weight_overlay_sha256 refused");
++  require(cfg_refused(R"({"weight_overlay":"/a.safetensors","weight_overlay_sha256":")" + std::string(64, 'A') + "\"}"),
++          "uppercase weight_overlay_sha256 refused");
++  require(cfg_refused(R"({"weight_overlay":"/a.safetensors","weight_overlay_sha256":")" + std::string(64, 'z') + "\"}"),
++          "non-hex weight_overlay_sha256 refused");
++  require(cfg_refused(R"({"weight_overlay":123})"), "non-string weight_overlay refused");
++  require(cfg_refused(R"({"weight_overlay":"/a.safetensors","weight_overlay_sha256":123})"),
++          "non-string weight_overlay_sha256 refused");
++
++  // 4. WorldSettings wire round-trip & default-OFF byte-identical omission.
++  dgpp::serve::WorldSettings base_ws;
++  base_ws.version = "0.3.4";
++  base_ws.model = "deepseek-ai/DeepSeek-V4.1-Flash-1017";
++  base_ws.world = 4;
++  base_ws.fabric_port = 29970;
++  base_ws.max_concurrency = 4;
++  base_ws.kv_capacity = 65536;
++  base_ws.admission = "full";
++  base_ws.admission_window = 256;
++
++  const std::string off_wire = dgpp::serve::encode_journal_settings(base_ws);
++  require(off_wire.find("\"wov\"") == std::string::npos, "default-OFF wire omits wov");
++  require(off_wire.find("\"wovh\"") == std::string::npos, "default-OFF wire omits wovh");
++  const auto off_dec = dgpp::serve::decode_journal_line(off_wire);
++  require(off_dec.settings && off_dec.world_settings == base_ws, "default-OFF WorldSettings round-trips identically");
++
++  dgpp::serve::WorldSettings on_ws = base_ws;
++  on_ws.weight_overlay = "/data/overlays/wo_b_l10_35_1017.safetensors";
++  on_ws.weight_overlay_sha256 = sha;
++  const std::string on_wire = dgpp::serve::encode_journal_settings(on_ws);
++  require(on_wire.find("\"wov\":\"/data/overlays/wo_b_l10_35_1017.safetensors\"") != std::string::npos,
++          "wire includes wov when enabled");
++  require(on_wire.find("\"wovh\":\"" + sha + "\"") != std::string::npos, "wire includes wovh when enabled");
++  const auto on_dec = dgpp::serve::decode_journal_line(on_wire);
++  require(on_dec.settings && on_dec.world_settings == on_ws, "overlay WorldSettings round-trips identically");
++
++  // Wire decode rejects malformed wovh or wovh without wov.
++  {
++    std::string bad_no_wov = off_wire;
++    bad_no_wov.pop_back();
++    bad_no_wov += ",\"wovh\":\"" + sha + "\"}";
++    require(!expect_throw([&] { (void)dgpp::serve::decode_journal_line(bad_no_wov); }).empty(),
++            "wire decode refuses wovh without wov");
++  }
++  {
++    std::string bad_hex = off_wire;
++    bad_hex.pop_back();
++    bad_hex += ",\"wov\":\"/a.safetensors\",\"wovh\":\"" + std::string(64, 'A') + "\"}";
++    require(!expect_throw([&] { (void)dgpp::serve::decode_journal_line(bad_hex); }).empty(),
++            "wire decode refuses uppercase wovh");
++  }
++}
 diff --git a/tests/unit/ergo_mixed_bits_test.cpp b/tests/unit/ergo_mixed_bits_test.cpp
 new file mode 100644
 index 0000000..0abb58a
@@ -15937,7 +17743,7 @@ index 0000000..fd63048
 +}  // namespace
 diff --git a/tests/unit/wave_s12_s2_s31_test.cpp b/tests/unit/wave_s12_s2_s31_test.cpp
 new file mode 100644
-index 0000000..ccec98a
+index 0000000..84a8f87
 --- /dev/null
 +++ b/tests/unit/wave_s12_s2_s31_test.cpp
 @@ -0,0 +1,522 @@

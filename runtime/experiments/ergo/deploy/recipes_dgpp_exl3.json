@@ -5,9 +5,9 @@
       "kind": "engine_release",
       "name": "dgpp-serve 0.3.4 + Mirage Switchless-Ring NCCL",
       "source_uri": "local:///opt/mirage-dgpp/bin/dgpp-serve",
-      "revision": "8bb8791+mirage-nccl-ring-v3-1m-m3w1",
-      "sha256": "91477f14938e09ab2c29dc7b759dbc51652e9bd747e1efef1180bfc5d4652c73",
-      "size_bytes": 134908104
+      "revision": "8bb8791+mirage-nccl-ring-s43-overlay",
+      "sha256": "fa5fa1d8899b9594e1d2aa363010ebc9da50c0aa81e10a80aefd0c397fe9d55a",
+      "size_bytes": 139105944
     },
     {
       "artifact_id": "art-ergo-exl3-308",
@@ -44,6 +44,24 @@
       "revision": "main",
       "sha256": "dsv41-exl3-3.5bpw-manifest",
       "size_bytes": 257640000000
+    },
+    {
+      "artifact_id": "art-dsv41-mxfp4-1017",
+      "kind": "base_weights",
+      "name": "deepseek-ai/DeepSeek-V4.1-Flash-1017 (Official MXFP4/FP8)",
+      "source_uri": "hf://deepseek-ai/DeepSeek-V4.1-Flash-1017",
+      "revision": "1bae0e1088993b9b82de08f59de5be5a34e42170",
+      "sha256": "dsv41-mxfp4-1017-manifest",
+      "size_bytes": 310400000000
+    },
+    {
+      "artifact_id": "art-dsv41-wo-b-overlay",
+      "kind": "overlay",
+      "name": "drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abliterated (wo_b L10-35 FP8)",
+      "source_uri": "local:///data/models/overlays/wo_b_l10_35_1017.safetensors",
+      "revision": "1aa2ab915d75d7686ce28274877e764769552662",
+      "sha256": "88324ceaa2c0754a2bdb4ef6bb388a088438e352358343e6c2c882009cdde864",
+      "size_bytes": 1091589280
     }
   ],
   "recipes": [
@@ -194,7 +212,111 @@
         "transport": "nccl_switchless_ring",
         "quant": "exl3-3.5bpw",
         "drafter": "dspark-h5-builtin",
-        "kv_dtype": "bf16",
+        "kv_dtype": "compressed",
+        "openai_only": true,
+        "anthropic_compat": "translate"
+      }
+    },
+    {
+      "recipe_id": "dsv41-mxfp4-uncensored",
+      "label": "DeepSeek-V4.1-Flash 1017 满血无审查 (MXFP4/FP8 + wo_b Overlay · 6槽)",
+      "model_family": "deepseek_v41",
+      "served_model": "deepseek-v41-flash-mxfp4-uncensored",
+      "base_artifact_id": "art-dsv41-mxfp4-1017",
+      "overlay_artifact_id": "art-dsv41-wo-b-overlay",
+      "drafter_artifact_id": null,
+      "engine_artifact_id": "art-dgpp-serve-nccl",
+      "status": "staging",
+      "deploy": {
+        "kind": "containers",
+        "hosts": [
+          "node-0",
+          "node-1",
+          "node-2",
+          "node-3"
+        ],
+        "containers": [
+          "dsv41-mxfp4-unc-r0",
+          "dsv41-mxfp4-unc-r1",
+          "dsv41-mxfp4-unc-r2",
+          "dsv41-mxfp4-unc-r3"
+        ],
+        "health_mode": "prometheus",
+        "health_path": "/health",
+        "metrics_path": "/metrics/prometheus",
+        "start_timeout_s": 900,
+        "stop_timeout_s": 30
+      },
+      "runtime_profile": {
+        "world_size": 4,
+        "slots": 6,
+        "max_context": 1048576,
+        "weights_per_rank_gib": 77.6,
+        "kv_gib_override": 20.0,
+        "drafter_gib": 0.0,
+        "adapter_bank_gib": 0.0,
+        "workspace_gib": 4.0,
+        "os_baseline_gib": 6.0,
+        "rank0_extra_gib": 1.5,
+        "mem_floor_gib": 12.0,
+        "engine": "dgpp-serve-nccl",
+        "transport": "nccl_switchless_ring",
+        "quant": "mxfp4-fp8",
+        "overlay": "wo_b-l10-35-fp8",
+        "drafter": "dspark-h4-builtin",
+        "kv_dtype": "compressed",
+        "openai_only": true,
+        "anthropic_compat": "translate"
+      }
+    },
+    {
+      "recipe_id": "dsv41-exl3-35-uncensored",
+      "label": "DeepSeek-V4.1-Flash 1017 极速无审查 (EXL3 3.5bpw + FP8 wo_b Overlay · 16槽)",
+      "model_family": "deepseek_v41",
+      "served_model": "deepseek-v41-flash-exl3-3.5bpw-uncensored",
+      "base_artifact_id": "art-dsv41-exl3-35",
+      "overlay_artifact_id": "art-dsv41-wo-b-overlay",
+      "drafter_artifact_id": null,
+      "engine_artifact_id": "art-dgpp-serve-nccl",
+      "status": "staging",
+      "deploy": {
+        "kind": "containers",
+        "hosts": [
+          "node-0",
+          "node-1",
+          "node-2",
+          "node-3"
+        ],
+        "containers": [
+          "dsv41-exl3-unc-r0",
+          "dsv41-exl3-unc-r1",
+          "dsv41-exl3-unc-r2",
+          "dsv41-exl3-unc-r3"
+        ],
+        "health_mode": "prometheus",
+        "health_path": "/health",
+        "metrics_path": "/metrics/prometheus",
+        "start_timeout_s": 900,
+        "stop_timeout_s": 30
+      },
+      "runtime_profile": {
+        "world_size": 4,
+        "slots": 16,
+        "max_context": 1048576,
+        "weights_per_rank_gib": 69.6,
+        "kv_gib_override": 24.0,
+        "drafter_gib": 0.0,
+        "adapter_bank_gib": 0.0,
+        "workspace_gib": 4.0,
+        "os_baseline_gib": 6.0,
+        "rank0_extra_gib": 1.5,
+        "mem_floor_gib": 16.0,
+        "engine": "dgpp-serve-nccl",
+        "transport": "nccl_switchless_ring",
+        "quant": "exl3-3.5bpw+fp8-wo_b",
+        "overlay": "wo_b-l10-35-fp8",
+        "drafter": "dspark-h5-builtin",
+        "kv_dtype": "compressed",
         "openai_only": true,
         "anthropic_compat": "translate"
       }

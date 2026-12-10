@@ -1,0 +1,70 @@
+{
+  "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+  "nodes": [
+    "10.0.0.1",
+    "10.0.0.2",
+    "10.0.0.3",
+    "10.0.0.4"
+  ],
+  "release": "mirage-dgpp-0.3.4-nccl",
+  "http": {
+    "bind_host": "10.0.0.1",
+    "port": 18971,
+    "stream_flush": "wake",
+    "sse_ping_interval": 15
+  },
+  "ports": {
+    "http": 18971,
+    "fabric": 29600,
+    "journal": 29601,
+    "metrics": 18972
+  },
+  "engine": {
+    "max_concurrency": 6,
+    "kv_capacity": 1048576,
+    "bf16_weights": "bf12",
+    "prefill": "bounded",
+    "prefill_activations": "native",
+    "prefill_bf16_partials": true,
+    "index_topk": 512,
+    "default_max_tokens": 32768,
+    "queue_limit": 8,
+    "max_connections": 64,
+    "decode_graph": true,
+    "collective_transport": "nccl",
+    "rendezvous_timeout_ms": 300000,
+    "mtp": true,
+    "mtp_depth": 4,
+    "mtp_schedule": true,
+    "mtp_schedule_row_ms": 5.2,
+    "mtp_schedule_base_ms": 31.1,
+    "mtp_schedule_lambda": 0.045,
+    "mtp_schedule_best_option": true,
+    "mtp_schedule_calibrate": true,
+    "mtp_schedule_lambda_buckets": true,
+    "mtp_verify": "block",
+    "lookup_draft": true,
+    "weight_overlay": "/data/models/overlays/wo_b_l10_35_1017.safetensors",
+    "weight_overlay_sha256": "88324ceaa2c0754a2bdb4ef6bb388a088438e352358343e6c2c882009cdde864",
+    "prefix_cache_gib": 14,
+    "admission": "full",
+    "admission_window": 256,
+    "sampling_candidates": 128,
+    "stats_interval_s": 10,
+    "l2_prefetch_window_mib": 18
+  },
+  "nvme_cache": {
+    "enabled": true,
+    "path": "/data/dgpp-nvme-cache/dsv41-mxfp4-unc",
+    "capacity_gib": 64,
+    "min_tokens": 1024,
+    "chunk_mib": 4,
+    "max_ops": 4,
+    "reserve_gib": 32,
+    "persist": true,
+    "allow_buffered": false
+  },
+  "paths": {
+    "resident_cache": "off"
+  }
+}
