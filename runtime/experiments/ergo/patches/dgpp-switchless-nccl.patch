@@ -7828,6 +7828,18 @@ index b1ebab0..f0c00bd 100644
    static size_t extra_resident_bytes(const Config&, int, int) { return 0; }
    static size_t min_staging_bytes() { return 0; }
    static void after_restore(const Config&, int, const LoaderTensorMap&, LayerResident&) {}
+diff --git a/src/models/dsv41/model.cpp b/src/models/dsv41/model.cpp
+index a5a6875..536720d 100644
+--- a/src/models/dsv41/model.cpp
++++ b/src/models/dsv41/model.cpp
+@@ -883,6 +883,7 @@ void Dsv41Model::draft_first(int req, const int64_t* tokens, const int64_t* d_po
+                           block, stream_);
+   draft_row_ = 1;
+   prefetch_.join(stream_);
++  if (!capture && boundary_) boundary_->settle();
+   if (decode_row && (!capture || decode_tail_mirrors_) && head_rows <= max_decode_rows_)
+     DGPP_CUDA_OK(cudaMemcpyAsync(h_tail_logits_, logits_, static_cast<size_t>(head_rows) * lm_vocab_count_ * sizeof(float),
+                                  cudaMemcpyDeviceToHost, stream_));
 diff --git a/src/models/ergo/binding.cpp b/src/models/ergo/binding.cpp
 index 51b8462..7a15df8 100644
 --- a/src/models/ergo/binding.cpp
@@ -9266,7 +9278,7 @@ index dfb0874..00be0ae 100644
 +
  }  // namespace dgpp::net
 diff --git a/src/net/collective_bus.cpp b/src/net/collective_bus.cpp
-index 291c03a..7123a16 100644
+index 291c03a..90d66f0 100644
 --- a/src/net/collective_bus.cpp
 +++ b/src/net/collective_bus.cpp
 @@ -6,6 +6,7 @@
@@ -9491,7 +9503,48 @@ index 291c03a..7123a16 100644
    cudaStream_t collective_stream = nullptr;
    BusAllReduceCtl* ar_ctl = nullptr;
    BusBulkScratch* bulk_scratch = nullptr;  // the bulk grid's shared records
-@@ -3669,6 +3877,10 @@ CollectiveBus::CollectiveBus(BusOptions options)
+@@ -767,6 +975,40 @@ struct CollectiveBus::Impl {
+     return strm.active ||
+            strm.issued.load(std::memory_order_acquire) > strm.walked.load(std::memory_order_relaxed);
+   }
++  // NCCL-side equivalent of stream_outstanding() (caller holds nccl.mu):
++  // unlike RoCE, NCCL has no background worker polling stream_ev, so callers
++  // that synchronize the CUDA stream without an explicit allreduce_settle()
++  // (e.g. eager DevicePicker::run after mtp_run_rows) retire completed events
++  // here via a non-blocking cudaEventQuery.
++  bool nccl_stream_outstanding_locked(std::string* error, const char* in_flight_msg) {
++    if (!nccl.stream_ev_pending) return false;
++    if (nccl.stream_ev == nullptr) {
++      nccl.stream_ev_pending = false;
++      return false;
++    }
++    const cudaError_t q = cudaEventQuery(nccl.stream_ev);
++    if (q == cudaSuccess) {
++      if (nccl.fn_comm_get_async_error && nccl.comm != nullptr) {
++        int async_rc = NcclState::kSuccess;
++        if (nccl.fn_comm_get_async_error(nccl.comm, &async_rc) == NcclState::kSuccess &&
++            async_rc != NcclState::kSuccess) {
++          nccl.poisoned.store(true, std::memory_order_release);
++          if (error) *error = "nccl async error on settled stream collective: " + nccl.fmt_err(async_rc);
++          return true;
++        }
++      }
++      nccl.stream_ev_pending = false;
++      completion_epoch.fetch_add(1, std::memory_order_release);
++      return false;
++    }
++    if (q == cudaErrorNotReady) {
++      if (error) *error = in_flight_msg;
++      return true;
++    }
++    nccl.poisoned.store(true, std::memory_order_release);
++    if (error) *error = std::string("nccl stream event query failed: ") + cudaGetErrorString(q);
++    return true;
++  }
+   // Per-generation cells, one configured slab per variant, pinned for
+   // the bus's lifetime (baked into each recorded graph's kernel launches).
+   BusAllReduceCtl* graph_cells = nullptr;
+@@ -3669,6 +3911,10 @@ CollectiveBus::CollectiveBus(BusOptions options)
  }
  
  size_t CollectiveBus::bulk_segment_bytes() const {
@@ -9502,7 +9555,7 @@ index 291c03a..7123a16 100644
    return impl_->bulk_segments_per_launch() * impl_->bulk_arena_row_bytes();
  }
  
-@@ -3708,6 +3920,147 @@ bool CollectiveBus::start(std::string* error) {
+@@ -3708,6 +3954,147 @@ bool CollectiveBus::start(std::string* error) {
      *error = "my_rank out of range";
      return false;
    }
@@ -9650,7 +9703,7 @@ index 291c03a..7123a16 100644
    // Before anything can spin: materialize the bus kernels (bus_kernel.hpp,
    // bus_preload_kernels — the lazy-loading deadlock).
    if (const cudaError_t err = bus_preload_kernels(); err != cudaSuccess) {
-@@ -4051,6 +4404,10 @@ uint64_t CollectiveBus::send(int peer_rank, const void* data, size_t bytes,
+@@ -4051,6 +4438,10 @@ uint64_t CollectiveBus::send(int peer_rank, const void* data, size_t bytes,
      *error = "a world of one has no peers";
      return 0;
    }
@@ -9661,7 +9714,7 @@ index 291c03a..7123a16 100644
    Impl& impl = *impl_;
    if (impl.stopping.load(std::memory_order_relaxed)) {
      *error = "bus is stopped";
-@@ -4106,6 +4463,11 @@ BusSendResult CollectiveBus::wait(uint64_t send_id, int timeout_ms) {
+@@ -4106,6 +4497,11 @@ BusSendResult CollectiveBus::wait(uint64_t send_id, int timeout_ms) {
      r.error = "a world of one has no peers";
      return r;
    }
@@ -9673,7 +9726,7 @@ index 291c03a..7123a16 100644
    BusSendResult result;
    Impl& impl = *impl_;
    std::shared_ptr<BusRequest> req;
-@@ -4151,6 +4513,17 @@ void* CollectiveBus::stage_next(std::string* error) {
+@@ -4151,6 +4547,17 @@ void* CollectiveBus::stage_next(std::string* error) {
      w.w1_stage_held = true;
      return w.w1_stage;
    }
@@ -9682,7 +9735,7 @@ index 291c03a..7123a16 100644
 +    std::lock_guard<std::mutex> lock(impl.nccl.mu);
 +    if (impl.stopping.load(std::memory_order_relaxed)) { *error = "bus is stopped"; return nullptr; }
 +    if (impl.nccl.poisoned.load(std::memory_order_acquire)) { *error = "nccl bus is poisoned"; return nullptr; }
-+    if (impl.nccl.stream_ev_pending) { *error = "nccl stream collectives are in flight (allreduce_settle first)"; return nullptr; }
++    if (impl.nccl_stream_outstanding_locked(error, "nccl stream collectives are in flight (allreduce_settle first)")) return nullptr;
 +    if (impl.nccl.stage_held) { *error = "one pre-stage handout at a time (consume it with allreduce_staged())"; return nullptr; }
 +    if (impl.nccl.recording || impl.nccl.armed > 0) { *error = "stage_next() is closed while a graph records or a window is armed"; return nullptr; }
 +    impl.nccl.stage_held = true;
@@ -9691,7 +9744,7 @@ index 291c03a..7123a16 100644
    Impl& impl = *impl_;
    if (impl.stopping.load(std::memory_order_relaxed)) {
      *error = "bus is stopped";
-@@ -4211,6 +4584,25 @@ uint64_t CollectiveBus::allreduce_staged(size_t bf16_elems,
+@@ -4211,6 +4618,25 @@ uint64_t CollectiveBus::allreduce_staged(size_t bf16_elems,
      w.w1_pending.insert(id);
      return id;
    }
@@ -9700,7 +9753,7 @@ index 291c03a..7123a16 100644
 +    std::lock_guard<std::mutex> lock(impl.nccl.mu);
 +    if (impl.stopping.load(std::memory_order_relaxed)) { *error = "bus is stopped"; return 0; }
 +    if (impl.nccl.poisoned.load(std::memory_order_acquire)) { *error = "nccl bus is poisoned"; return 0; }
-+    if (impl.nccl.stream_ev_pending) { *error = "nccl stream collectives are in flight (allreduce_settle first)"; return 0; }
++    if (impl.nccl_stream_outstanding_locked(error, "nccl stream collectives are in flight (allreduce_settle first)")) return 0;
 +    if (!impl.nccl.stage_held) { *error = "allreduce_staged() without a handout"; return 0; }
 +    if (bf16_elems == 0 || bf16_elems * 2 > options_.lat_slot_bytes) {
 +      *error = "allreduce element count must be positive and fit a latency slot";
@@ -9717,7 +9770,7 @@ index 291c03a..7123a16 100644
    Impl& impl = *impl_;
    if (impl.stopping.load(std::memory_order_relaxed)) {
      *error = "bus is stopped";
-@@ -4301,6 +4693,25 @@ uint64_t CollectiveBus::allreduce(const void* device_src, void* device_dst,
+@@ -4301,6 +4727,25 @@ uint64_t CollectiveBus::allreduce(const void* device_src, void* device_dst,
      w.w1_pending.insert(id);
      return id;
    }
@@ -9726,7 +9779,7 @@ index 291c03a..7123a16 100644
 +    std::lock_guard<std::mutex> lock(impl.nccl.mu);
 +    if (impl.stopping.load(std::memory_order_relaxed)) { *error = "bus is stopped"; return 0; }
 +    if (impl.nccl.poisoned.load(std::memory_order_acquire)) { *error = "nccl bus is poisoned"; return 0; }
-+    if (impl.nccl.stream_ev_pending) { *error = "nccl stream collectives are in flight (allreduce_settle first)"; return 0; }
++    if (impl.nccl_stream_outstanding_locked(error, "nccl stream collectives are in flight (allreduce_settle first)")) return 0;
 +    if (bf16_elems == 0) { *error = "allreduce element count must be positive"; return 0; }
 +    if (impl.nccl.stage_held) { *error = "a pre-stage handout is held"; return 0; }
 +    if (impl.nccl.recording || impl.nccl.armed > 0) {
@@ -9743,7 +9796,7 @@ index 291c03a..7123a16 100644
    Impl& impl = *impl_;
    if (impl.stopping.load(std::memory_order_relaxed)) {
      *error = "bus is stopped";
-@@ -4385,8 +4796,59 @@ uint64_t CollectiveBus::reduce_scatter_bulk(const void* device_src, void* device
+@@ -4385,8 +4830,59 @@ uint64_t CollectiveBus::reduce_scatter_bulk(const void* device_src, void* device
    return submit_bulk(device_src, device_dst, bf16_elems, stripe_elems, true, error);
  }
  
@@ -9761,7 +9814,7 @@ index 291c03a..7123a16 100644
 +  std::lock_guard<std::mutex> lock(impl.nccl.mu);
 +  if (impl.stopping.load(std::memory_order_relaxed)) { *error = "bus is stopped"; return 0; }
 +  if (impl.nccl.poisoned.load(std::memory_order_acquire)) { *error = "nccl bus is poisoned"; return 0; }
-+  if (impl.nccl.stream_ev_pending) { *error = "nccl stream collectives are in flight (allreduce_settle first)"; return 0; }
++  if (impl.nccl_stream_outstanding_locked(error, "nccl stream collectives are in flight (allreduce_settle first)")) return 0;
 +  if (bf16_elems == 0) { *error = "allgather element count must be positive"; return 0; }
 +  if (impl.nccl.stage_held) { *error = "a pre-stage handout is held"; return 0; }
 +  if (impl.nccl.recording || impl.nccl.armed > 0) {
@@ -9803,7 +9856,7 @@ index 291c03a..7123a16 100644
    const size_t seg_stripes = impl_->bulk_seg_stripes();
    const size_t seg_first = stripe / seg_stripes * seg_stripes;
    const size_t count = std::min(seg_stripes, stripes - seg_first);
-@@ -4417,6 +4879,39 @@ uint64_t CollectiveBus::submit_bulk(const void* device_src, void* device_dst, si
+@@ -4417,6 +4913,39 @@ uint64_t CollectiveBus::submit_bulk(const void* device_src, void* device_dst, si
      w.w1_pending.insert(id);
      return id;
    }
@@ -9812,7 +9865,7 @@ index 291c03a..7123a16 100644
 +    std::lock_guard<std::mutex> lock(impl.nccl.mu);
 +    if (impl.stopping.load(std::memory_order_relaxed)) { *error = "bus is stopped"; return 0; }
 +    if (impl.nccl.poisoned.load(std::memory_order_acquire)) { *error = "nccl bus is poisoned"; return 0; }
-+    if (impl.nccl.stream_ev_pending) { *error = "nccl stream collectives are in flight (allreduce_settle first)"; return 0; }
++    if (impl.nccl_stream_outstanding_locked(error, "nccl stream collectives are in flight (allreduce_settle first)")) return 0;
 +    if (bf16_elems == 0) { *error = "allreduce element count must be positive"; return 0; }
 +    if (impl.nccl.stage_held) { *error = "a pre-stage handout is held"; return 0; }
 +    if (impl.nccl.recording || impl.nccl.armed > 0) {
@@ -9843,7 +9896,7 @@ index 291c03a..7123a16 100644
    Impl& impl = *impl_;
    if (impl.stopping.load(std::memory_order_relaxed)) {
      *error = "bus is stopped";
-@@ -4516,6 +5011,34 @@ uint64_t CollectiveBus::allreduce_stream(cudaStream_t stream, const void* device
+@@ -4516,6 +5045,34 @@ uint64_t CollectiveBus::allreduce_stream(cudaStream_t stream, const void* device
      }
      return w.w1_next_id++;
    }
@@ -9878,7 +9931,7 @@ index 291c03a..7123a16 100644
    Impl& impl = *impl_;
    if (impl.stopping.load(std::memory_order_relaxed)) {
      *error = "bus is stopped";
-@@ -4664,6 +5187,49 @@ uint64_t CollectiveBus::allreduce_stream(cudaStream_t stream, const void* device
+@@ -4664,6 +5221,49 @@ uint64_t CollectiveBus::allreduce_stream(cudaStream_t stream, const void* device
  
  bool CollectiveBus::allreduce_settle(int timeout_ms, std::string* error) {
    if (impl_->world1) return true;
@@ -9928,7 +9981,7 @@ index 291c03a..7123a16 100644
    Impl& impl = *impl_;
    const uint64_t need = impl.strm.issued.load(std::memory_order_acquire);
    if (need == 0) return true;
-@@ -4705,6 +5271,46 @@ BusAllReduceResult CollectiveBus::wait_allreduce(uint64_t id,
+@@ -4705,6 +5305,46 @@ BusAllReduceResult CollectiveBus::wait_allreduce(uint64_t id,
      r.ok = true;
      return r;
    }
@@ -9975,7 +10028,7 @@ index 291c03a..7123a16 100644
    BusAllReduceResult result;
    Impl& impl = *impl_;
    std::shared_ptr<BusRequest> req;
-@@ -4768,6 +5374,18 @@ bool CollectiveBus::graph_replay_arm(std::string* error, int variant) {
+@@ -4768,6 +5408,18 @@ bool CollectiveBus::graph_replay_arm(std::string* error, int variant) {
      ++w.w1_armed;
      return true;
    }
@@ -9985,7 +10038,7 @@ index 291c03a..7123a16 100644
 +    (void)variant;
 +    if (impl.stopping.load(std::memory_order_relaxed)) { *error = "bus is stopped"; return false; }
 +    if (impl.nccl.poisoned.load(std::memory_order_acquire)) { *error = "nccl bus is poisoned"; return false; }
-+    if (impl.nccl.stream_ev_pending) { *error = "graph_replay_arm: stream collectives are in flight"; return false; }
++    if (impl.nccl_stream_outstanding_locked(error, "graph_replay_arm: stream collectives are in flight")) return false;
 +    if (impl.nccl.stage_held) { *error = "graph_replay_arm: a staging handout is held"; return false; }
 +    if (impl.nccl.recording) { *error = "graph_replay_arm: a session is recording"; return false; }
 +    ++impl.nccl.armed;
@@ -9994,7 +10047,7 @@ index 291c03a..7123a16 100644
    Impl& impl = *impl_;
    if (impl.stopping.load(std::memory_order_relaxed)) {
      *error = "bus is stopped";
-@@ -4931,6 +5549,28 @@ bool CollectiveBus::graph_replay_finish(int timeout_ms, std::string* error) {
+@@ -4931,6 +5583,28 @@ bool CollectiveBus::graph_replay_finish(int timeout_ms, std::string* error) {
      --w.w1_armed;
      return true;
    }
@@ -10023,7 +10076,7 @@ index 291c03a..7123a16 100644
    Impl& impl = *impl_;
    if (impl.stopping.load(std::memory_order_relaxed)) {
      *error = "bus is stopped";
-@@ -5011,6 +5651,19 @@ bool CollectiveBus::graph_record_begin(std::string* error, int variant) {
+@@ -5011,6 +5685,19 @@ bool CollectiveBus::graph_record_begin(std::string* error, int variant) {
      w.w1_recording = true;
      return true;
    }
@@ -10033,7 +10086,7 @@ index 291c03a..7123a16 100644
 +    (void)variant;
 +    if (impl.stopping.load(std::memory_order_relaxed)) { *error = "bus is stopped"; return false; }
 +    if (impl.nccl.poisoned.load(std::memory_order_acquire)) { *error = "nccl bus is poisoned"; return false; }
-+    if (impl.nccl.stream_ev_pending) { *error = "graph_record_begin: stream collectives are in flight"; return false; }
++    if (impl.nccl_stream_outstanding_locked(error, "graph_record_begin: stream collectives are in flight")) return false;
 +    if (impl.nccl.stage_held) { *error = "graph_record_begin: a staging handout is held"; return false; }
 +    if (impl.nccl.recording) { *error = "graph_record_begin: a session is already recording"; return false; }
 +    if (impl.nccl.armed > 0) { *error = "graph_record_begin: a replay window is armed"; return false; }
@@ -10043,7 +10096,7 @@ index 291c03a..7123a16 100644
    Impl& impl = *impl_;
    if (impl.stopping.load(std::memory_order_relaxed)) {
      *error = "bus is stopped";
-@@ -5087,6 +5740,33 @@ bool CollectiveBus::graph_record_begin(std::string* error, int variant) {
+@@ -5087,6 +5774,33 @@ bool CollectiveBus::graph_record_begin(std::string* error, int variant) {
    return true;
  }
  
@@ -10077,7 +10130,7 @@ index 291c03a..7123a16 100644
  bool CollectiveBus::allreduce_record(cudaStream_t capture_stream,
                                       const void* device_src, void* device_dst,
                                       size_t bf16_elems, std::string* error,
-@@ -5111,6 +5791,39 @@ bool CollectiveBus::allreduce_record(cudaStream_t capture_stream,
+@@ -5111,6 +5825,39 @@ bool CollectiveBus::allreduce_record(cudaStream_t capture_stream,
      }
      return true;
    }
@@ -10117,7 +10170,7 @@ index 291c03a..7123a16 100644
    Impl& impl = *impl_;
    if (bf16_elems == 0 || bf16_elems % 2 != 0 ||
        bf16_elems * 2 > options_.lat_slot_bytes) {
-@@ -5195,6 +5908,13 @@ bool CollectiveBus::graph_record_end(std::string* error) {
+@@ -5195,6 +5942,13 @@ bool CollectiveBus::graph_record_end(std::string* error) {
      w.w1_recording = false;
      return true;
    }
@@ -10131,7 +10184,7 @@ index 291c03a..7123a16 100644
    Impl& impl = *impl_;
    std::lock_guard<std::mutex> lock(impl.coll_mu);
    if (!impl.graph.recording) {
-@@ -5234,6 +5954,11 @@ void CollectiveBus::dump_graph_cells(const char* why) {
+@@ -5234,6 +5988,11 @@ void CollectiveBus::dump_graph_cells(const char* why) {
      DGPP_LOG_INFO("bus graph cells ({}): a world of one has none", why);
      return;
    }
@@ -10143,7 +10196,7 @@ index 291c03a..7123a16 100644
    Impl& impl = *impl_;
    // The adopted window's variant (the one being walked), else the latest
    // armed one.
-@@ -5283,6 +6008,16 @@ void CollectiveBus::quiesce() {
+@@ -5283,6 +6042,16 @@ void CollectiveBus::quiesce() {
      impl.stopping.store(true, std::memory_order_relaxed);
      return;
    }
@@ -10160,7 +10213,7 @@ index 291c03a..7123a16 100644
  
    impl.stopping.store(true, std::memory_order_relaxed);
    impl.kick_engine();
-@@ -5332,6 +6067,56 @@ void CollectiveBus::stop() {
+@@ -5332,6 +6101,56 @@ void CollectiveBus::stop() {
      }
      return;
    }

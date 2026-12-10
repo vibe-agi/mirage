@@ -5,8 +5,8 @@
       "kind": "engine_release",
       "name": "dgpp-serve 0.3.4 + Mirage Switchless-Ring NCCL",
       "source_uri": "local:///opt/mirage-dgpp/bin/dgpp-serve",
-      "revision": "8bb8791+mirage-nccl-ring-s43-overlay",
-      "sha256": "fa5fa1d8899b9594e1d2aa363010ebc9da50c0aa81e10a80aefd0c397fe9d55a",
+      "revision": "8bb8791+mirage-nccl-ring-s43-overlay-settle",
+      "sha256": "88770ce2b30d74f4dc7019d3ee3910aeaa4e9390a49f08f08cb55bafad68e417",
       "size_bytes": 139105944
     },
     {
