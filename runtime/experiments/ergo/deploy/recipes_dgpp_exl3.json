@@ -3,11 +3,11 @@
     {
       "artifact_id": "art-dgpp-serve-nccl",
       "kind": "engine_release",
-      "name": "dgpp-serve 0.3.4 + Mirage Switchless 2-Hop Ring-RoCE + NCCL Hybrid",
+      "name": "dgpp-serve 0.3.4 + Mirage Ring-RoCE RS+AG + Run-Batched MXFP4 + 2b/4b Scales + 48-SM mHC",
       "source_uri": "local:///opt/mirage-dgpp/bin/dgpp-serve",
-      "revision": "8bb8791+mirage-ring-roce-uma-s43-overlay",
-      "sha256": "334a19f7d9ee29314e3455967c87c1c5a8a58552ddd45de9ba977f6d8053024f",
-      "size_bytes": 139171480
+      "revision": "8bb8791+mirage-ring-roce-wave2",
+      "sha256": "8b417c488bffd6522b2a2978fd9e57c702143e435a748b7909c082b0ae7e0d92",
+      "size_bytes": 173780424
     },
     {
       "artifact_id": "art-ergo-exl3-308",
