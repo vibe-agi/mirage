@@ -6,7 +6,7 @@
     "10.0.0.3",
     "10.0.0.4"
   ],
-  "release": "mirage-dgpp-0.3.4-nccl",
+  "release": "mirage-dgpp-0.3.4-ring-roce",
   "http": {
     "bind_host": "10.0.0.1",
     "port": 18971,
@@ -31,14 +31,15 @@
     "queue_limit": 8,
     "max_connections": 64,
     "decode_graph": true,
-    "collective_transport": "nccl",
+    "collective_transport": "ring_roce",
     "rendezvous_timeout_ms": 300000,
     "mtp": true,
-    "mtp_depth": 4,
+    "mtp_depth": 5,
     "mtp_schedule": true,
     "mtp_schedule_row_ms": 5.2,
     "mtp_schedule_base_ms": 31.1,
     "mtp_schedule_lambda": 0.045,
+    "mtp_schedule_options": 3,
     "mtp_schedule_best_option": true,
     "mtp_schedule_calibrate": true,
     "mtp_schedule_lambda_buckets": true,
@@ -65,6 +66,6 @@
     "allow_buffered": false
   },
   "paths": {
-    "resident_cache": "off"
+    "resident_cache": "/data/dgpp-resident-cache"
   }
 }

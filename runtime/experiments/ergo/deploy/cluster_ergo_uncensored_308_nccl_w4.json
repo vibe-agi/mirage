@@ -6,7 +6,7 @@
     "10.0.0.3",
     "10.0.0.4"
   ],
-  "release": "mirage-dgpp-0.3.4-nccl-1m-m3w1",
+  "release": "mirage-dgpp-0.3.4-ring-roce-1m-m3w1",
   "http": {
     "bind_host": "10.0.0.1",
     "port": 18971,
@@ -27,7 +27,7 @@
     "queue_limit": 8,
     "max_connections": 64,
     "decode_graph": true,
-    "collective_transport": "nccl",
+    "collective_transport": "ring_roce",
     "ergo_token_owned_decode": true,
     "rendezvous_timeout_ms": 300000,
     "mtp": false,

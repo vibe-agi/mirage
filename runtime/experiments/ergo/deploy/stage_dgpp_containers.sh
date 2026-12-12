@@ -112,7 +112,10 @@ docker create \
   -e 'LD_PRELOAD=/opt/tp4-nccl/lib/libnccl.so.2' \
   -e 'LD_LIBRARY_PATH=/opt/tp4-nccl/lib:/opt/cuda-lib:/usr/local/cuda/targets/sbsa-linux/lib:/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/lib/aarch64-linux-gnu' \
   -e 'CUDA_DEVICE_MAX_CONNECTIONS=32' \
-  -e 'DGPP_TRANSPORT=nccl' \
+  -e 'DGPP_ROCE_DEVICES=rocep1s0f0,rocep1s0f1,roceP2p1s0f0,roceP2p1s0f1' \
+  -e 'DGPP_BUS_ENGINE_CPU=19' \
+  -e 'MALLOC_ARENA_MAX=2' \
+  -e 'MALLOC_MMAP_THRESHOLD_=1048576' \
   -e 'DGPP_NCCL_TOKEN_PARTITION_MIN_ROWS=12' \
   -e 'DGPP_DRAFT_SLIDING_WINDOW=4096' \
   -e 'DGPP_LOG_LEVEL=info' \

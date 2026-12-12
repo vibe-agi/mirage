@@ -3,11 +3,11 @@
     {
       "artifact_id": "art-dgpp-serve-nccl",
       "kind": "engine_release",
-      "name": "dgpp-serve 0.3.4 + Mirage Switchless-Ring NCCL",
+      "name": "dgpp-serve 0.3.4 + Mirage Switchless 2-Hop Ring-RoCE + NCCL Hybrid",
       "source_uri": "local:///opt/mirage-dgpp/bin/dgpp-serve",
-      "revision": "8bb8791+mirage-nccl-ring-s43-overlay-settle",
-      "sha256": "88770ce2b30d74f4dc7019d3ee3910aeaa4e9390a49f08f08cb55bafad68e417",
-      "size_bytes": 139105944
+      "revision": "8bb8791+mirage-ring-roce-uma-s43-overlay",
+      "sha256": "334a19f7d9ee29314e3455967c87c1c5a8a58552ddd45de9ba977f6d8053024f",
+      "size_bytes": 139171480
     },
     {
       "artifact_id": "art-ergo-exl3-308",
@@ -108,7 +108,7 @@
         "mem_floor_gib": 4.0,
         "mem_crit_gib": 0.15,
         "engine": "dgpp-serve-nccl",
-        "transport": "nccl_switchless_ring",
+        "transport": "ring_roce_2hop_dual_rail",
         "quant": "exl3-3.08bpw-uncensored-6bit-splice",
         "drafter": "HawkBearPig/Ergo-dspark-EXL3-4bit",
         "kv_dtype": "fp8",
@@ -260,10 +260,10 @@
         "rank0_extra_gib": 1.5,
         "mem_floor_gib": 12.0,
         "engine": "dgpp-serve-nccl",
-        "transport": "nccl_switchless_ring",
+        "transport": "ring_roce_2hop_dual_rail",
         "quant": "mxfp4-fp8",
         "overlay": "wo_b-l10-35-fp8",
-        "drafter": "dspark-h4-builtin",
+        "drafter": "dspark-h5-builtin",
         "kv_dtype": "compressed",
         "openai_only": true,
         "anthropic_compat": "translate"
