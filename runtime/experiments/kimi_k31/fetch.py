@@ -53,8 +53,7 @@ def digest(path, lfs):
     return h.hexdigest()
 
 
-def fetch(url, target, entry, workers):
-    target.parent.mkdir(parents=True, exist_ok=True)
+def verified(target, entry):
     size = entry["size"]
     lfs = entry.get("lfs")
     expected = lfs["sha256"] if lfs else entry["blobId"]
@@ -64,10 +63,21 @@ def fetch(url, target, entry, workers):
             receipt.is_file()
             and receipt.read_text() == f"{expected} {target.stat().st_mtime_ns}"
         ):
-            return
+            return True
         if digest(target, lfs) == expected:
             receipt.write_text(f"{expected} {target.stat().st_mtime_ns}")
-            return
+            return True
+    return False
+
+
+def fetch(url, target, entry, workers):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if verified(target, entry):
+        return
+    size = entry["size"]
+    lfs = entry.get("lfs")
+    expected = lfs["sha256"] if lfs else entry["blobId"]
+    receipt = target.with_name(target.name + ".verified")
     part = target.with_name(target.name + ".part")
     resume = part.with_suffix(".ranges")
     if size < (8 << 20):
@@ -147,6 +157,8 @@ def main():
     )
     if manifest["sha"] != REVISION:
         raise ValueError("wrong checkpoint revision")
+    a.dest.mkdir(parents=True, exist_ok=True)
+    (a.dest / "hf-manifest.json").write_text(json.dumps(manifest))
     files = {x["rfilename"]: x for x in manifest["siblings"]}
     todo = plan(a.rank)
     for attempt in range(5):

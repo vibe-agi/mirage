@@ -12,9 +12,6 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ergo" / "scripts"))
-from build_ergo_uncensored_308 import write_small_safetensors
-
 REPO = "dealignai/Kimi-K3.1-Pro-CYBER-JANGT"
 REVISION = "806d2d0c1b9ec5c0fb3e8001f6b20bfe09b911ac"
 SHARD = "model-00002-of-00096.safetensors"
@@ -137,6 +134,9 @@ def partition(name, rank):
 
 
 def main():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ergo" / "scripts"))
+    from build_ergo_uncensored_308 import write_small_safetensors
+
     p = argparse.ArgumentParser(description=__doc__)
     source = p.add_mutually_exclusive_group()
     source.add_argument("--endpoint", default="https://huggingface.co")

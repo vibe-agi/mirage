@@ -1,10 +1,103 @@
-# Kimi K3.1 JANGT 单层 MoE 验证
+# 在四台 DGX Spark 上运行 Kimi K3.1 Pro JANGT
 
-这个程序计算一次解码中一个 token 的 `block_sparse_moe`，输入为注意力之后、进入 MoE 前的 7,168 维向量，输出为加回主干残差之前的 7,168 维向量。它是独立的实验程序。尚未接入注意力、跨层残差、分词、采样和 Mirage 服务。
+Studio 中的配方为 `kimi-k31-jangt`，客户端使用别名 `kimi-k3.1-pro`。服务提供单会话、最多 1,048,576 个位置的上下文。不同请求排队执行。切换模型后内存中的前缀缓存会清空。
 
 使用 [DealignAI 的 Kimi K3.1 Pro JANGT 权重](https://huggingface.co/dealignai/Kimi-K3.1-Pro-CYBER-JANGT/tree/806d2d0c1b9ec5c0fb3e8001f6b20bfe09b911ac)，格式为 `jangt_l12_v2_ragged`。计算参考该版本的 [JANGT 位流和码本](https://huggingface.co/dealignai/Kimi-K3.1-Pro-CYBER-JANGT/blob/806d2d0c1b9ec5c0fb3e8001f6b20bfe09b911ac/runtime/cuda_jangt/jangt_ext.py)、[专家投影与 SiTU](https://huggingface.co/dealignai/Kimi-K3.1-Pro-CYBER-JANGT/blob/806d2d0c1b9ec5c0fb3e8001f6b20bfe09b911ac/runtime/vllm_jangt_plugin.py) 和 [SGLang Kimi K3 的潜空间归一化顺序](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/models/kimi_k3.py)。只读取 safetensors 数据。构建使用本仓库的 C++、CUDA 和 RDMA 源码，无需下载模型仓库的 Python 模块或预编译引擎。
 
-## 本地复现
+## 四机服务
+
+主流程使用连续分层的流水线并行。前端通过 SSH 和容器标准输入输出传递激活，不需要在节点之间开放新的监听端口。下文的单层 EP4 程序独立验证 RDMA。
+
+| Rank | 层号（从 0 开始） | KDA | DSA | 主干与词表分片 | 其他权重 |
+|---|---|---:|---:|---:|---|
+| 0 | 0–23 | 18 | 6 | 94.32 GiB | MoonViT 和投影层 0.83 GiB |
+| 1 | 24–47 | 18 | 6 | 95.55 GiB | |
+| 2 | 48–71 | 18 | 6 | 97.00 GiB | |
+| 3 | 72–92 | 15 | 6 | 90.35 GiB | DFlash2 5.19 GiB |
+
+每张卡的六个 DSA 层各保留 576 个 BF16 潜向量分量和 128 个 BF16 索引分量，满容量共 8.25 GiB。KDA 的递归状态和卷积历史按检查点保存。四个长期检查点保留首个可共享边界和最近请求的末尾，另有四个临时检查点用于草稿回滚。一次回退同时恢复四台机器的 KDA 状态、DSA 有效长度及草稿模型的滑动窗口。
+
+预填充按四行共享投影权重，递归和索引仍按位置顺序推进。贪心生成可由 DFlash2 每轮提出四个候选，主模型逐个验证，在第一个不一致处发出主模型的选择并回退多算的状态。采样请求直接使用主模型分布。检查点保证的是同一份量化权重下的贪心一致性。
+
+### 构建和下载
+
+在四台基于 GB10 的机器上准备相同的仓库路径、CUDA 13、C++20、Python 3.12 和 curl。前端另需 Pillow。以下示例在每台机器的仓库根目录下执行，`RANK` 按 Studio 集群清单取 0、1、2、3。下载总量约 383 GiB。生产部署建议把运行目录放在模型盘，避免把权重放进源代码目录。
+
+```bash
+export ROOT=/data/models/k31-runtime
+mkdir -p "$ROOT"
+rsync -aR --exclude 'k31_*' --exclude '__pycache__' --exclude '*.o' \
+  runtime/./experiments/kimi_k31 runtime/./experiments/ergo/ergo_safetensors.hpp \
+  runtime/./experiments/deepseek_v41/tp4/miraged/anthropic_compat.py \
+  runtime/./backends/glm53_flash "$ROOT/"
+cd "$ROOT"
+make -C experiments/kimi_k31 -B k31_stage
+if [ "$RANK" = 0 ]; then make -C experiments/kimi_k31 -B k31_vision; fi
+python3 experiments/kimi_k31/fetch.py "$RANK" raw
+python3 experiments/kimi_k31/deploy.py check --root "$ROOT" --rank "$RANK"
+```
+
+下载脚本按固定版本取数据，支持分段续传。首次校验 LFS 文件的 SHA-256 和小文件的 Git blob ID。复查时仅对长度、修改时间或校验记录有变化的文件重新计算摘要。想运行单层抽样程序时另需仓库里的 `experiments/ergo/scripts`。
+
+### 接入 Mirage Studio
+
+前端主机和 Hub 需要能通过已验证主机密钥的 SSH 访问其他节点。可选的 `$ROOT/stage_hosts` 使用 OpenSSH known_hosts 格式。以下操作一次性创建四个独立容器和前端服务。容器使用本地已有的 Ubuntu 24.04 ARM64 运行环境，只需系统动态库、Shell 和 NVIDIA 容器支持。挂载本机的 CUDA 库、只读数据和刚编译的程序。二进制激活通过无日志的私有管道传递。
+
+每台执行一次，`IMAGE` 设为该节点已有的运行镜像。
+
+```bash
+cd "$ROOT"
+python3 experiments/kimi_k31/deploy.py worker --root "$ROOT" --rank "$RANK" --image "$IMAGE"
+```
+
+仅在 rank 0 上安装服务。使用和当前 Mirage 上游一致的监听地址与 API 密钥文件。下例中的主机顺序和地址请替换成集群清单中的值。
+
+```bash
+python3 experiments/kimi_k31/deploy.py unit --root "$ROOT" \
+  --hosts node-0 node-1 node-2 node-3 --listen 10.0.0.1:18971 --key-file "$KEY_FILE"
+```
+
+只在 Hub 注册。该命令验证分片，登记权重、草稿模型、配方和别名，保留当前运行的模型。
+
+```bash
+python3 experiments/kimi_k31/deploy.py register --root "$ROOT" \
+  --hosts node-0 node-1 node-2 node-3 --control http://10.0.0.2:18980
+```
+
+在 Studio 的模型列表中激活 `kimi-k31-jangt`。等待四个容器都运行且健康检查通过。需要回退时在同一列表激活之前的配方，例如 `glm53-fp8`。请通过 Studio 切模，避免手动并行启动两套常驻权重。
+
+### 客户端与验收
+
+```bash
+export ANTHROPIC_BASE_URL=http://10.0.0.2:18970
+export ANTHROPIC_MODEL=kimi-k3.1-pro
+export ANTHROPIC_API_KEY="$(cat "$TENANT_KEY_FILE")"
+claude --model "$ANTHROPIC_MODEL"
+python3 experiments/kimi_k31/smoke.py --url "$ANTHROPIC_BASE_URL" --key-file "$TENANT_KEY_FILE"
+```
+
+- `/v1/messages` 与 `/v1/messages/count_tokens` 共用真实分词和图片布局。支持流式文本、思考、工具调用和工具结果。Claude Code 可以传入 base64 静态图片。
+- `/v1/chat/completions` 支持函数工具和 `data:image/…;base64,…` 类型的 `image_url`。默认贪心，设置 `temperature` 可采样。通过 `chat_template_kwargs.enable_thinking` 开启思考。使用 `speculative: false` 可对照普通贪心生成。
+- 视觉塔每 2×2 个 14 像素图块合并为一个视觉向量。历史图片通过完整内容摘要和行号参与前缀比较，换图后不能复用旧图的状态。当前范围为内联静态图片。
+- `smoke.py` 使用固定测试请求比较普通与推测解码、核对缓存命中和 SSE，再分别检查两种颜色及一轮加法工具调用。不会调用外部工具。
+
+### 定向测试
+
+```bash
+# rank 0
+python3 experiments/kimi_k31/frontend_test.py --raw raw
+make -C experiments/kimi_k31 k31_attention
+experiments/kimi_k31/k31_attention raw 3 /tmp/k31-tail.f32 1048576 --tail
+python3 experiments/kimi_k31/stage_test.py 1
+python3 experiments/kimi_k31/verify_vision.py raw /tmp/k31-vision.f32 --generate
+
+# rank 3
+python3 experiments/kimi_k31/verify_draft.py
+```
+
+数值对照程序使用 NumPy。`--tail` 用零初始化历史，执行末尾两个位置、全索引选择和越界拒绝，只测容量边界。
+
+## 单层 MoE 对照
 
 从本目录执行。基础测试只依赖 C++20。下载脚本使用 Python 3、支持 `%header{content-range}` 的 curl 和公网模型文件。数值对照另需 NumPy。
 
@@ -18,7 +111,7 @@ python3 verify.py /tmp/k31-weights/sample.safetensors 1
 
 默认测试向量为 `x[i] = ((73*i+19) % 256 - 128) / 128`。在包含该层所有专家的原始分片上，可用 `verify.py SHARD LAYER --input x.f32` 检查其他输入。输入文件须含 7,168 个小端 FP32 值。紧凑样本只包含指定专家，选择未收录的专家会报错。
 
-## 单台 GB10
+### 单台 GB10
 
 ```bash
 make cuda
@@ -27,7 +120,7 @@ make cuda
 
 CPU 和 CUDA 各自计算 896 路打分，校正偏置只用于排序，混合系数由原始 sigmoid 分数在选中的 16 路内归一化。程序核对专家顺序和系数后，再用选中的压缩权重进行投影。五档专家位宽为 0.75、1、1.25、1.5、2 bpw。共享分支用分组 Q6，路由分支的输入与输出映射用逐行 Q8。计算使用 FP32 激活，CPU 的点积用双精度累加。该路径用于数值检查，包含 CPU 对照和数据装载时间。
 
-## 四机 EP4
+### 四机 EP4
 
 每个逻辑 rank 负责连续的 224 个专家 ID。每台只需对应的 `rankN.safetensors`，其中含该 rank 命中的专家。rank 0 另有共享分支。以下示例要求四台已配好双轨 RoCE 直连环、CUDA 13、libibverbs 开发包和 SSH，已有同一版本仓库。请替换 SSH 目标与仓库绝对路径，选择独立的实验目录。
 
@@ -48,7 +141,7 @@ python3 verify.py /tmp/k31-weights/sample.safetensors 1 --ring /tmp/k31-result
 
 另可用 `./k31_probe_cuda --ep-rank N rankN.safetensors 1 rankN.f32` 单独计算各 rank 的部分和，将四个结果放入同一目录，给 `verify.py` 添加 `--partials 目录`。同时指定 `--ring` 时还会逐位比对离线相加与 RDMA 归并。
 
-## 2026-12-13 结果
+### 2026-12-13 单层结果
 
 四台 GB10，单个固定输入，真实第 1 层权重。相对误差按向量差的 L2 范数除以参考向量的 L2 范数计算，验收上限为 `2e-5`。
 
@@ -59,4 +152,4 @@ python3 verify.py /tmp/k31-weights/sample.safetensors 1 --ring /tmp/k31-result
 | 四机 RDMA 归并向量与 NumPy | 3.62e-7 |
 | 四机最终输出与 NumPy | 3.94e-7 |
 
-两次独立启动得到的归并向量和最终输出逐位一致。对照基准是独立实现的同一量化格式。尚未对照 Moonshot 原始权重或完整模型的生成结果。
+两次独立启动得到的归并向量和最终输出逐位一致。对照基准是独立实现的同一量化格式。该对照没有使用 Moonshot 的未量化原始权重。
