@@ -6,14 +6,17 @@
 |---|---|---|---|
 | 保留逐行 FP32 乘加顺序，默认 | `kimi-k31-jangt` | `kimi-k3.1-pro` | `prefix-cache` |
 | 加速长文本预填充，可选 | `kimi-k31-jangt-tensor` | `kimi-k3.1-pro-fast` | `prefix-cache-tensor` |
+| 代码生成、短输入和频繁续写，可选 | `kimi-k31-jangt-tp4` | `kimi-k3.1-pro-tp4` | `prefix-cache-tp4` |
 
-两种配方共用同一份权重，分别校验和保存缓存。服务提供单会话、最多 1,048,576 个位置的上下文。不同请求排队执行。切模会清空会话内存。启用下文的本地缓存后，可以在再次切入时复用工具定义和用户首条消息之前的系统提示。
+三种配方使用相同版本的 JANGT 权重，分别校验和保存缓存。两种流水线配方支持最多 1,048,576 个位置。TP4 配方使用各节点独立保存的分片，支持 32,768 个位置。每种配方都只有一个会话槽位，输入与输出共用上下文预算。不同请求排队执行。切模会清空会话内存。启用下文的本地缓存后，可以在再次切入时复用工具定义和用户首条消息之前的系统提示。
 
 使用 [DealignAI 的 Kimi K3.1 Pro JANGT 权重](https://huggingface.co/dealignai/Kimi-K3.1-Pro-CYBER-JANGT/tree/806d2d0c1b9ec5c0fb3e8001f6b20bfe09b911ac)，格式为 `jangt_l12_v2_ragged`。计算参考该版本的 [JANGT 位流和码本](https://huggingface.co/dealignai/Kimi-K3.1-Pro-CYBER-JANGT/blob/806d2d0c1b9ec5c0fb3e8001f6b20bfe09b911ac/runtime/cuda_jangt/jangt_ext.py)、[专家投影与 SiTU](https://huggingface.co/dealignai/Kimi-K3.1-Pro-CYBER-JANGT/blob/806d2d0c1b9ec5c0fb3e8001f6b20bfe09b911ac/runtime/vllm_jangt_plugin.py) 和 [SGLang Kimi K3 的潜空间归一化顺序](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/models/kimi_k3.py)。只读取 safetensors 数据。构建使用本仓库的 C++、CUDA 和 RDMA 源码，无需下载模型仓库的 Python 模块或预编译引擎。
 
 ## 四机服务
 
-主流程使用连续分层的流水线并行。默认通过 SSH 和容器标准输入输出传递激活。加速配方可选 RoCE，在启动时通过原有通道交换各机的 RoCE v2 地址和连接信息。引擎根据实际接线识别邻居，直接发送到下一分区，跨对角线时由相邻节点中继。不需要新的监听端口。下文的单层 EP4 程序独立验证专家并行。
+### 流水线并行（PP4）
+
+两种 1M 配方按连续层号组成四级流水线。默认通过 SSH 和容器标准输入输出传递激活。加速配方可选 RoCE，在启动时通过原有通道交换各机的 RoCE v2 地址和连接信息。引擎根据实际接线识别邻居，直接发送到下一分区，跨对角线时由相邻节点中继。不需要新的监听端口。下文的单层 EP4 程序独立验证专家并行。
 
 | Rank | 层号（从 0 开始） | KDA | DSA | 主干与词表分片 | 其他权重 |
 |---|---|---:|---:|---:|---|
@@ -34,6 +37,12 @@
 
 贪心生成可由 DFlash2 每轮提出四个候选，主模型逐个验证，在第一个不一致处发出主模型的选择并回退多算的状态。采样请求直接使用主模型分布。贪心一致性在同一配方、相同的预填充状态下比较。
 
+### 张量并行和专家并行（TP4 + EP4）
+
+第三种配方让四台机器一起计算每一层。每台负责 24 个注意力头和 224 个路由专家。大矩阵按输出行切分，每行的点积仍在同一台机器上完成。路由结果在四机相同，各机只传输自己算出的专家向量，接收后按原始 top-16 顺序做 FP32 加权。小投影、稀疏索引和 24 层 DSA 的 KV 在每台机器上各存一份。第 3 号分区（rank 3）额外持有词嵌入、词表投影和 DFlash2，视觉塔仍在第 0 号分区。
+
+解码时四台通过两条 RoCE 通道交换激活。贪心推测解码一次验证一个已选 token 和四个草稿，复用词表权重。临时回滚点与大批量预填充共用空间，持久检查点单独存放。长提示按 256 或 512 行做补偿计算。原始输入短或命中大部分前缀时，TP4 的解码收益更明显。长输入的首字等待优先使用 PP4 加速版。两者的浮点计算和分批边界存在差异，不能保证任意提示跨配方逐字一致。
+
 ### 工具和系统提示缓存
 
 工具较长时，首次请求仍需计算全部输入。从第二次开始，即使 Claude Code 在用户提问之后追加一条环境信息，前面的工具和系统提示也有独立检查点。只有与新请求逐 token 匹配的前缀才能复用。新问题之后的环境信息依赖前面的计算，需要重新处理。
@@ -41,6 +50,30 @@
 从早期版本升级时，需要为四个工作容器增加缓存挂载，并重新安装前端服务单元。通过 `deploy.py` 创建的配方会启用 `--prefix-cache`，由每台工作机将状态保存到 `$ROOT` 下对应配方的前缀目录，目录权限为 0700。独立运行前端时默认关闭。每台每个配方最多保留两个前缀文件，分别对应工具和前置系统边界。每个边界须有 1,024 到 32,768 个 token。只有完整纯文本前缀能保存，不存用户消息、回复、原文或原始 token ID。KV 和递归状态仍可能包含系统提示信息，按本地模型缓存管理。关闭服务后删除该目录内的 `prefix-0.bin` 与 `prefix-1.bin` 可清除缓存。
 
 每次恢复核对输入 token 序列摘要、模型清单、引擎二进制和各分区的 SHA-256 校验。任一台缺失或校验失败就放弃该长度的缓存，尝试更短的共同边界或重新计算。旧模型或旧程序生成的状态不会复用。前端 `/metrics` 的 `mirage_k31_prefix_disk_*` 计数器分别记录成功恢复次数、恢复的 token 总量、写入次数和失败次数。
+
+### 2026-12-13 TP4 + EP4 验收
+
+版本 `f88acc1a`，同一套四机和温控配置。Studio 从 GLM FP8 切到新配方用时 120.3 秒，计时不含在下表的请求时延里。上下文上限为 32,768 个位置，输入与生成共享，无并发槽位。
+
+| 43 token 的迭代 Fibonacci 函数 | PP4 加速版 | TP4 + EP4 |
+|---|---:|---:|
+| 冷输入 55 token，DFlash2，客户端首字 | 3.98 s | 2.81 s |
+| 热缓存普通贪心解码 | 2.41 tok/s | 6.14 tok/s |
+| 热缓存 DFlash2 解码 | 5.27 tok/s | 12.34 tok/s |
+
+正式网关三次返回相同函数，分别检查了冷请求、热缓存普通贪心和热缓存推测解码。草稿接受率为 34/36，生成速度按首字后剩余的 42 个 token 计。单独的容器中文分析测试取前 128 个 token，接受 79/185 个草稿，DFlash2 为 6.84 tok/s，普通贪心为 6.14 tok/s。两者输出逐字一致。模型切换前保存的 1,287 个前缀 token 经重启后从本地 NVMe 恢复，1,316 token 的测试请求全程 3.14 秒。
+
+同一轮正式网关验收还测了 Mac 上的 Claude Code 2.1.283，空目录、20 个内建工具，无第三方 MCP。三个结果均正确。
+
+| Claude Code 请求 | 输入 / 命中 | 服务端首 token | 客户端全程 |
+|---|---:|---:|---:|
+| 首次请求 | 13,863 / 0 | 139.96 秒，99.05 tok/s | 141.22 秒 |
+| 另起进程重复请求 | 13,863 / 13,862 | 0.22 秒 | 1.49 秒 |
+| 更换问题 | 13,869 / 11,952 | 23.03 秒 | 24.28 秒 |
+
+换题时前缀来自 NVMe。正式网关还通过了截断 JPEG 拒绝、红蓝换图和工具往返检查。整个验收期间最低系统可用内存为 8.93 GiB，最高主板采样 86.7°C，Studio 触发过 85°C 温度告警。吞吐受输入长度、温控和草稿接受率影响。32K 是容量配置，未完整填满 32K 做压力测试。
+
+四机独立服务测试中，16,384 token 库存检索的客户端首字为 154.52 秒，106.03 tok/s，零命中，三处检索都正确。该次测试在接入图像、NVMe 和复用草稿临时空间之前进行。五个代表层（0、1、3、54、92）比较了单 token、五行验证、16 行、256 行和 512 行批次。与对应计算路径的完整层输出逐字节一致。128 行曾观察到小幅舍入差异，长提示实现使用 256 行或 512 行，尾部补齐只用于矩阵计算。
 
 ### 2026-12-13 加速配方与 RoCE
 
@@ -204,11 +237,44 @@ python3 experiments/kimi_k31/deploy.py register --root "$ROOT" \
 
 在 Studio 的模型列表中激活 `kimi-k31-jangt` 或 `kimi-k31-jangt-tensor`。等待四个容器都运行且健康检查通过。需要回退时在同一列表激活之前的配方，例如 `glm53-fp8`。请通过 Studio 切模，避免手动并行启动两套常驻权重。
 
+### 可选的 TP4 + EP4 部署
+
+先按上文准备好四台机器上对应的原始 `raw` 分区。TP4 额外占用每台约 94 GiB 磁盘。保留来源、顺序和全部专家，不重新量化。请在没有模型常驻的维护窗口编译和分片。除常规构建文件外，还需要把 `runtime/./modules/tp2_serving/rdma_gather.cu` 和该目录的 `rdma_*.hpp` 一起同步到每台机器的 `$ROOT/modules/tp2_serving/`。需要支持两条 RoCE 通道及 Arm SHA2 的 GB10 和有 mlx5 驱动的容器镜像。
+
+在第 0 号分区执行以下命令。四台使用相同的绝对路径，主机名顺序与 PP4 配方一致。
+
+```bash
+cd "$ROOT"
+make -C experiments/kimi_k31 k31_tp k31_vision
+for host in node-1 node-2 node-3; do
+    scp experiments/kimi_k31/k31_tp "$host:$ROOT/experiments/kimi_k31/"
+done
+```
+
+在可通过 SSH 访问其他节点的 Hub 上生成四套分片。构建会检查固定版本及原始文件的校验记录，按层传输，在接收端重新读取并比对 SHA-256。重复执行会跳过校验记录与本地文件相符的分片。已存在但记录异常的文件会报错，避免覆盖。使用 `check --full` 可主动重算本节点全部分片的摘要。
+
+```bash
+python3 "$ROOT/experiments/kimi_k31/tp_pack.py" build --root "$ROOT" --hosts node-0 node-1 node-2 node-3
+```
+
+再按上文的顺序创建容器、服务和配方，使用独立的 `--tp4` 参数。每个工作容器只读挂载本机分片，使用独立的缓存目录。首次切换前先停止手工运行的测试进程，避免它和 Studio 同时占用 GPU。
+
+```bash
+# 每台节点
+python3 "$ROOT/experiments/kimi_k31/deploy.py" worker --tp4 --root "$ROOT" --rank "$RANK" --image "$IMAGE"
+# 第 0 号分区
+python3 "$ROOT/experiments/kimi_k31/deploy.py" unit --tp4 --root "$ROOT" \
+  --hosts node-0 node-1 node-2 node-3 --listen 10.0.0.1:18971 --key-file "$KEY_FILE"
+# Hub
+python3 "$ROOT/experiments/kimi_k31/deploy.py" register --tp4 --root "$ROOT" \
+  --hosts node-0 node-1 node-2 node-3 --control http://10.0.0.2:18980
+```
+
 ### 客户端与验收
 
 ```bash
 export ANTHROPIC_BASE_URL=http://10.0.0.2:18970
-export ANTHROPIC_MODEL=kimi-k3.1-pro  # 加速版填 kimi-k3.1-pro-fast
+export ANTHROPIC_MODEL=kimi-k3.1-pro  # PP4 加速版填 kimi-k3.1-pro-fast，TP4 填 kimi-k3.1-pro-tp4
 export KIMI_MODEL="$ANTHROPIC_MODEL"
 export ANTHROPIC_API_KEY="$(cat "$TENANT_KEY_FILE")"
 claude --model "$ANTHROPIC_MODEL"
