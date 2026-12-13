@@ -2,8 +2,10 @@ CXX ?= c++
 NVCC ?= nvcc
 ARCH ?= sm_121a
 RDMA ?= ../../modules/tp2_serving
+GLM ?= ../../backends/glm53_flash
 CXXFLAGS ?= -O3 -std=c++20 -Wall -Wextra -Wpedantic -ffp-contract=off
 HEADERS = jangt.hpp moe.hpp ../ergo/ergo_safetensors.hpp
+GPU_HEADERS = $(HEADERS) moe_gpu.cuh resident.cuh attention.cuh
 
 .PHONY: all cuda ring test clean
 all: k31_probe
@@ -14,9 +16,9 @@ k31_probe: probe.cpp $(HEADERS)
 cuda: k31_probe_cuda
 ring: k31_probe_ring
 K31_FLAGS = -O3 -std=c++20 -arch=$(ARCH) -DK31_CUDA -Werror all-warnings -Xcompiler=-fopenmp,-Wall,-Wextra,-Werror,-ffp-contract=off
-k31_probe_cuda: probe.cpp moe_cuda.cu $(HEADERS)
+k31_probe_cuda: probe.cpp moe_cuda.cu $(HEADERS) moe_gpu.cuh
 	$(NVCC) $(K31_FLAGS) probe.cpp moe_cuda.cu -o $@
-k31_probe_ring: probe.cpp moe_cuda.cu $(HEADERS) $(RDMA)/rdma_gather.cu $(wildcard $(RDMA)/rdma_*.hpp)
+k31_probe_ring: probe.cpp moe_cuda.cu $(HEADERS) moe_gpu.cuh $(RDMA)/rdma_gather.cu $(wildcard $(RDMA)/rdma_*.hpp)
 	$(NVCC) $(K31_FLAGS) -DK31_RING -I$(RDMA) probe.cpp moe_cuda.cu $(RDMA)/rdma_gather.cu -libverbs -lpthread -o $@
 
 test: k31_test
@@ -24,5 +26,12 @@ test: k31_test
 k31_test: test.cpp $(HEADERS)
 	$(CXX) $(CXXFLAGS) -Wno-unknown-pragmas test.cpp -o $@
 
+kda.o: $(GLM)/cuda/kda.cu
+	$(NVCC) $(K31_FLAGS) -I$(GLM)/include -c $< -o $@
+k31_attention: attention_test.cu $(GPU_HEADERS) kda.o
+	$(NVCC) $(K31_FLAGS) -I$(GLM)/include $< kda.o -o $@
+k31_stage: stage.cu block.cuh $(GPU_HEADERS) kda.o
+	$(NVCC) $(K31_FLAGS) -I$(GLM)/include $< kda.o -o $@
+
 clean:
-	rm -f k31_probe k31_probe_cuda k31_probe_ring k31_test
+	rm -f k31_probe k31_probe_cuda k31_probe_ring k31_test kda.o k31_attention k31_stage

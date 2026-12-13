@@ -2,6 +2,12 @@ k31_probe
 k31_probe_cuda
 k31_probe_ring
 k31_test
+k31_attention
+k31_stage
+kda.o
+*.part
+*.ranges
+*.verified
 *.safetensors
 *.f32
 __pycache__/
