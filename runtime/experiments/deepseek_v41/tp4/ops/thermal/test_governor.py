@@ -5,9 +5,6 @@ constant ~5 min. Run: python3 test_governor.py"""
 import importlib.util
 import os
 import unittest
-import tempfile
-from pathlib import Path
-from types import SimpleNamespace
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("gov", os.path.join(HERE, "mirage-thermal-governor.py"))
@@ -32,12 +29,15 @@ class Spark:
         return self.board - 8.0
 
 
-def run(ctl, spark, load_fn, minutes, dt=5.0, t_start=0.0):
+def run(ctl, spark, load_fn, minutes, t_start=0.0):
     t, peak, changes, trace = t_start, 0.0, 0, []
-    for _ in range(int(minutes * 60 / dt)):
+    dt = 5.0
+    while t < t_start + minutes * 60:
         spark.step(dt, ctl.cap, load_fn(t))
         t += dt
-        r = ctl.update(t, round(spark.board, 1), round(spark.gpu, 1))
+        b, g = round(spark.board, 1), round(spark.gpu, 1)
+        dt = ctl.prepare_sample(5.0, b, g)
+        r = ctl.update(t, b, g)
         if r:
             changes += 1
         peak = max(peak, spark.board)
@@ -58,44 +58,40 @@ class Model(unittest.TestCase):
 
 
 class Governor(unittest.TestCase):
-    def test_kimi_profile_switch_preserves_cooldown_and_stricter_limits(self):
+    def test_adaptive_sampling(self):
         ctl = gov.Controller()
-        args = SimpleNamespace(sample_s=5.0, target_board=89.0, emerg_board=93.0)
-        self.assertEqual(gov.workload_profile(ctl, args, True), 1)
-        self.assertEqual((ctl.tb, ctl.eb, ctl.trim_cooldown_s), (86, 88, 0.5))
-        self.assertLessEqual(ctl.update(10, 88, 67)[0], 2000)
-        hold = ctl.hold_until
-        self.assertEqual(gov.workload_profile(ctl, args, False), 5)
-        self.assertEqual((ctl.tb, ctl.eb, ctl.trim_cooldown_s), (89, 93, 4.5))
-        self.assertEqual(ctl.hold_until, hold)
-        args.sample_s, args.target_board, args.emerg_board = 0.7, 84.0, 87.0
-        self.assertEqual(gov.workload_profile(ctl, args, True), 0.7)
-        self.assertEqual((ctl.tb, ctl.eb), (84, 87))
+        ctl.update(0, 71, 61)
+        self.assertEqual(ctl.prepare_sample(5, 72, 61), 5)
+        self.assertEqual(ctl.prepare_sample(5, 74, 61), 1)
+        self.assertEqual(ctl.prepare_sample(5, 72, 81), 1)
+        self.assertEqual(ctl.prepare_sample(5, None, 61), 1)
+        ctl.update(5, 81, 70)
+        self.assertEqual(ctl.prepare_sample(5, 80, 70), 1)
+        self.assertEqual(ctl.prepare_sample(0.7, 81, 70), 0.7)
 
-    def test_kimi_worker_disappears_or_changes(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            f = Path(tmp) / "123" / "comm"
-            f.parent.mkdir()
-            for name in ("k31_stage", "k31_stage_tensor"[:15]):
-                f.write_text(name + "\n")
-                self.assertEqual(gov.kimi_worker(proc=tmp), str(f))
-            f.write_text("glm_engine\n")
-            self.assertIsNone(gov.kimi_worker(str(f), tmp))
-            f.unlink()
-            self.assertIsNone(gov.kimi_worker(str(f), tmp))
-
+    def test_still_heating_at_2000_and_sudden_jump(self):
+        ctl = gov.Controller(trim_cooldown_s=0.5)
+        ctl.cap = 2000
+        self.assertIsNone(ctl.update(0, 86.8, 73))
+        self.assertEqual(ctl.update(1, 87, 73)[0], 1950)
+        self.assertIsNone(ctl.update(2, 87, 73))
+        self.assertEqual(ctl.update(3, 87.6, 73)[0], 1900)
+        self.assertIsNone(ctl.update(4, 87.2, 73))
+        self.assertEqual(ctl.update(5, 88, 73)[0], 1700)
+        self.assertEqual(ctl.hold_until, 65)
 
     def test_long_fill_stays_below_the_limits(self):
         ctl, s = gov.Controller(), Spark(start=75.0)
         t, peak, changes, trace = run(ctl, s, lambda t: 1.0, 60)
         self.assertLessEqual(peak, ctl.tb, "peak %.1f C" % peak)
         self.assertLess(peak, ctl.eb, "never reaches the emergency limit")
-        self.assertTrue(2000 <= ctl.cap <= 2300, "settles at %d MHz" % ctl.cap)
+        # The fitted steady-state clock for 86 C is 1974 MHz.
+        self.assertAlmostEqual(ctl.cap, 1974, delta=ctl.big_step)
         late = [b for (tt, b, c) in trace if tt > 1800]
         self.assertLess(max(late) - min(late), 2.5, "steady within ~2 C in the second half hour")
 
     def test_board_rise_between_decisions(self):
-        ctl = gov.Controller()
+        ctl = gov.Controller(target_board=89, emerg_board=93)
         ctl.update(0, 82.0, 72.0)
         self.assertIsNone(ctl.update(5, 88.0, 77.0))
         self.assertEqual(ctl.update(10, 88.6, 77.0)[0], 2318)
@@ -107,13 +103,13 @@ class Governor(unittest.TestCase):
         self.assertLessEqual(ctl.update(26, 93.0, 80.0)[0], 2000)
 
     def test_early_trim_survives_subsecond_wakeup_jitter_and_board_none(self):
-        ctl = gov.Controller()
+        ctl = gov.Controller(target_board=89, emerg_board=93)
         ctl.update(0.0, 82.0, 72.0)
         self.assertEqual(ctl.update(5.0, 89.1, 77.0)[0], 2318)
         # 4.95 s later (slightly early sleep wakeup): must NOT miss the 5 s trim slot.
         self.assertEqual(ctl.update(9.95, 89.4, 77.5)[0], 2218)
         # Transient None reading must preserve last valid board so falling temp is not marked rising.
-        ctl2 = gov.Controller()
+        ctl2 = gov.Controller(target_board=89, emerg_board=93)
         ctl2.update(0.0, 88.9, 77.0)
         self.assertIsNone(ctl2.update(5.0, None, 77.0))
         self.assertIsNone(ctl2.update(10.0, 88.6, 77.0), "falling board after None glitch must not early-trim")
@@ -176,7 +172,7 @@ class Governor(unittest.TestCase):
         self.assertEqual(ctl.cap, 2418)
 
     def test_no_flapping_in_the_dead_band(self):
-        ctl = gov.Controller()
+        ctl = gov.Controller(target_board=89, emerg_board=93)
         changes = 0
         for i in range(1, 720):                                   # an hour between target - hyst and target
             b = 87.0 + (1.0 if i % 2 else -0.5)

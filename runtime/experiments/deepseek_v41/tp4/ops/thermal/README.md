@@ -1,16 +1,18 @@
 # Mirage thermal governor
 
-One service per DGX Spark (`mirage-thermal-governor.service`). It caps the GPU clock from the board and GPU
-temperature so a machine never sits at its heat limits, and gives the clock back once it has cooled. The four Sparks
-run in lockstep, so a cap on the hottest machine costs only what keeping it safe needs. Outputs never change.
+Each DGX Spark runs the same `mirage-thermal-governor.service`. Each host sets its GPU
+clock from local sensor readings. There is no model or process list. The clock limit
+can affect sustained prefill speed. The board temperature goal is 89°C or lower.
+Brief spikes between samples remain possible.
 
-| | |
+| Setting | Default behavior |
 |---|---|
 | Ceiling / floor | 2418 / 1400 MHz |
-| Early response | When board temperature is rising at 88.5°C or higher, or reaches 89°C, lower the cap by 100 MHz at most once every 5 s. At 2000 MHz and below the normal controller handles sustained heat. |
-| Targets (30 s averages) | board 89 C, GPU 85 C: -50 MHz at the target, -100 MHz at +2 C, +50 MHz when 3 C below |
-| Emergency (any reading) | board 93 C or GPU 90 C: straight to <= 2000 MHz, no raise for 60 s |
-| Fail-safes | no temperature for 30 s -> 2000 MHz; service stopped or dead -> the 2418 MHz lock is restored |
+| Sampling | Every 5 s when cool. Every second at 80°C on either sensor, after a board rise of 2°C per reading, or on a missed board reading. |
+| Early response | Trim 100 MHz per hot sample down to 2000 MHz at 85.5°C and rising, or at 86°C. At or below 2000 MHz trim another 50 MHz if still rising at or above 87°C. |
+| 30 s averages | Targets of 86°C board and 85°C GPU. Trim 50 MHz at the target or 100 MHz at 2°C above it. Raise by 50 MHz when cool by 3°C. |
+| Emergency | At 88°C board or 90°C GPU, cut at least 200 MHz down to the floor and cap at 2000 MHz. Hold off on raises for 60 s. |
+| Sensor failure | After 30 s without either temperature, cap at 2000 MHz. Service exit restores the ceiling. |
 
 ## Operate
 
@@ -24,7 +26,7 @@ manual `nvidia-smi -lgc`, for timing comparisons: the journal then shows whether
 Remove: `systemctl disable --now mirage-thermal-governor` (the 2418 MHz lock is restored), delete the unit,
 `/usr/local/sbin/mirage-thermal-governor.py` and the settings file.
 
-## Evidence (2026-11-20)
+## Earlier measurements with the original governor (2026-11-20)
 
 - Why: node-1 powered itself off after 13 min at 93-95 C board under a sustained 1M-token prefill at 2418 MHz;
   all four ran 90-94 C for 17-37 min in the repeat, with GPU thermal-slowdown flags on every machine.
@@ -34,4 +36,3 @@ Remove: `systemctl disable --now mirage-thermal-governor` (the 2418 MHz lock is 
 - Live test, governor active, 22.6 min of back-to-back 97K-token prompts: boards <= 89 C on three machines, one 10 s
   sample at 91 C on node-1, no GPU throttling; caps reached 2068 MHz (node-0), 2318 (node-2, node-3), none on
   node-1; throughput 671 -> ~632 tok/s (-6 %); back at 2418 MHz within 4 min of the load ending.
-- `test_governor.py`: 12 tests on a thermal model fitted to the cluster.
