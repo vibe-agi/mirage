@@ -245,24 +245,27 @@ class Pipeline:
 
         # A single ordered queue per device. Each row can advance as soon as its
         # previous partition is ready, without reordering KDA or sharing a pipe.
+        stride = 4 if not verify and n >= 16 else 1
+
         def run_row(stage, previous, row):
+            count = min(n - row, stride)
             mode = (
                 "F"
                 if stage.end < LAYERS
-                else ("G" if verify or (logits and row == n - 1) else "P")
+                else ("G" if verify or (logits and row + count == n) else "P")
             )
             buf = (
                 previous.result()
                 if previous is not None
-                else data[row * HIDDEN * 4 : (row + 1) * HIDDEN * 4]
+                else data[row * HIDDEN * 4 : (row + count) * HIDDEN * 4]
             )
-            value = stage.forward(buf, 1, pos + row, mode)
+            value = stage.forward(buf, count, pos + row, mode)
             if verify and row + 1 < n:
                 stage.call(f"S {self.slots + row}")
             return value
 
         results = []
-        for row in range(n):
+        for row in range(0, n, stride):
             prev = None
             for worker, stage in zip(self.workers, self.stages):
                 prev = worker.submit(run_row, stage, prev, row)
@@ -313,7 +316,7 @@ class Pipeline:
                 continue
             while len(self.history) < point:
                 pos = len(self.history)
-                stop = min(point, pos + 16)
+                stop = min(point, pos + 48)
                 logits = self.forward(prompt[pos:stop], stop == end, images)
                 if progress is not None:
                     progress(keep, stop, end)

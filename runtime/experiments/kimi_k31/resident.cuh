@@ -87,6 +87,7 @@ __global__ void gemv(const T* w, const __half* sc, const float* x, U* y, int col
   int r = blockIdx.x * warps + threadIdx.x / 32, lane = threadIdx.x % 32;
   float val = 0;
   size_t start = size_t(r) * cols;
+#pragma unroll 8
   for (int j = lane; j < cols; j += 32)
     val = fmaf(float(w[start + j]), x[j], val);
   val = reduce(val);

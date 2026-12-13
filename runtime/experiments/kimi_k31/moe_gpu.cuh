@@ -72,31 +72,61 @@ __global__ void linear(const T* weights, const float* scale, const float* x, flo
     y[row] = scale ? sum * scale[row] : sum;
 }
 
-// A single short sorted list is sufficient for one token. Keep the bias
-// out of the weights and break ties in ascending expert order.
+// Each lane keeps a short list. Repeated warp maxima select the same
+// 16 IDs as a stable descending sort. Bias only affects rank.
 __global__ void select_top(const float* logits, const float* bias, Route* out) {
-  float ranked[top];
-  for (int e = 0; e < experts; ++e) {
+  static_assert(experts >= threads);
+  __shared__ float keys[experts], probs[experts], winners[warps];
+  __shared__ int ids[warps];
+  int t = threadIdx.x, lane = t % 32;
+  for (int e = t; e < experts; e += threads) {
     float p = 1.f / (1.f + expf(-logits[e]));
-    float key = p + bias[e];
-    int j = e < top ? e : top;
-    while (j > 0 && key > ranked[j - 1]) {
-      if (j < top) {
-        ranked[j] = ranked[j - 1];
-        out[j] = out[j - 1];
-      }
-      --j;
-    }
-    if (j < top) {
-      ranked[j] = key;
-      out[j] = {e, p};
-    }
+    keys[e] = p + bias[e];
+    probs[e] = p;
   }
-  float total = 0;
-  for (int j = 0; j < top; ++j)
-    total += out[j].weight;
-  for (int j = 0; j < top; ++j)
-    out[j].weight /= total;
+  __syncthreads();
+  for (int j = 0; j < top; j++) {
+    int id = t;
+    float high = keys[t];
+    for (int e = t + threads; e < experts; e += threads) {
+      float v = keys[e];
+      if (v > high) {
+        high = v;
+        id = e;
+      }
+    }
+    for (int level = 0; level < 2; level++) {
+      for (int d = 16; d; d /= 2) {
+        float v = __shfl_down_sync(0xffffffffu, high, d);
+        int e = __shfl_down_sync(0xffffffffu, id, d);
+        if (v > high || (v == high && e < id)) {
+          high = v;
+          id = e;
+        }
+      }
+      if (!level) {
+        if (!lane) {
+          winners[t / 32] = high;
+          ids[t / 32] = id;
+        }
+        __syncthreads();
+        high = lane < warps ? winners[lane] : -INFINITY;
+        id = lane < warps ? ids[lane] : experts;
+      }
+    }
+    if (!t) {
+      out[j] = {id, probs[id]};
+      keys[id] = -INFINITY;
+    }
+    __syncthreads();
+  }
+  if (!t) {
+    float total = 0;
+    for (int j = 0; j < top; j++)
+      total += out[j].weight;
+    for (int j = 0; j < top; j++)
+      out[j].weight /= total;
+  }
 }
 
 // One warp owns a complete H128 block. Each lane handles indices

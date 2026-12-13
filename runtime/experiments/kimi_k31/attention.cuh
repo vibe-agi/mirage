@@ -49,6 +49,10 @@ struct Kda {
     fa(x, w.a);
     fb(w.a, w.f);
     g(x, w.gate);
+    advance(w);
+    o(w.a, out);
+  }
+  void advance(Scratch& w) const {
     const BF* conv_weights[] = {cq, ck, cv};
     for (int i = 0; i < 3; ++i)
       checked(mirage_glm53_kda_conv_step(w.raw + i * wide, history + i * wide * 4, conv_weights[i],
@@ -57,7 +61,6 @@ struct Kda {
         mirage_glm53_kda_recurrent_step(w.conv, heads, w.f, w.beta, dt, alog, -5.f, state, w.att, nullptr));
     checked(mirage_glm53_gated_rmsnorm(w.att, w.gate, norm, epsilon, w.post, heads, nullptr));
     cast(w.post, w.a, wide);
-    o(w.a, out);
   }
 };
 
@@ -221,6 +224,11 @@ struct Dsa {
     rms<<<1, threads>>>(w.a, qn, w.a, qrank);
     qb(w.a, w.b);
     kva(x, w.c);
+    g(x, w.g);
+    advance(w, sp, x, pos);
+    o(w.d, y);
+  }
+  void advance(Scratch& w, SparseScratch& sp, const float* x, int pos) const {
     rms<<<1, threads>>>(w.c, kvn, w.c, cdim);
     cast(w.c, kv + size_t(pos) * kv_width, kv_width);
     ik(x, w.d);
@@ -231,14 +239,12 @@ struct Dsa {
     }
     const int* ids = sp.pick(w.tmp, index, w.d, pos + 1);
     const int n = std::min(pos + 1, window);
-    g(x, w.g);
     dim3 grid(cdim / threads, heads);
     absorb_query<<<grid, threads>>>(w.b, kvb.w, kvb.sc, w.a);
     attention_scores<<<dim3((n + warps - 1) / warps, heads), threads>>>(w.b, w.a, kv, ids, n, sp.prob);
     softmax_heads<<<heads, threads>>>(sp.prob, n);
     accumulate_latent<<<grid, threads>>>(sp.prob, kv, ids, n, w.c);
     expand_value<<<wide / warps, threads>>>(w.c, kvb.w, kvb.sc, w.g, w.d);
-    o(w.d, y);
   }
 };
 } // namespace

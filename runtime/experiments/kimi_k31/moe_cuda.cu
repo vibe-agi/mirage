@@ -94,7 +94,7 @@ Vec check_gpu(const Moe& m, const Vec& x, const std::array<Route, top>& expected
   auto* gate = a.upload(m.gate);
   auto* bias = a.upload(m.bias);
   linear<<<experts / warps, threads>>>(gate, nullptr, input, logits, hidden);
-  select_top<<<1, 1>>>(logits, bias, routes);
+  select_top<<<1, threads>>>(logits, bias, routes);
   checked(cudaGetLastError());
   std::array<Route, top> actual{};
   checked(cudaMemcpy(actual.data(), routes, sizeof(Route) * top, cudaMemcpyDeviceToHost));

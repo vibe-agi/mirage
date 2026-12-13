@@ -43,6 +43,21 @@ def test(directory, layer, output):
             raise ValueError(f"layer {layer} invalid checkpoint or reset")
         if output:
             output.write_bytes(y + a)
+        stage.call("R")
+        scalar = [step(i) for i in range(9)]
+        followup = step(9)
+        stage.call("R")
+        mixed = array(
+            "f",
+            (
+                ((i * 73 + 19 + seed * 19) % 256 - 128) / 128
+                for seed in range(9)
+                for i in range(frame_width(layer))
+            ),
+        )
+        vector = stage.forward(mixed.tobytes(), 9, 0, "G" if last else "F")
+        if vector != (scalar[-1] if last else b"".join(scalar)) or step(9) != followup:
+            raise ValueError("batched prefill mismatch")
         print("PASS", layer, "width", len(y) // 4)
     finally:
         stage.close()

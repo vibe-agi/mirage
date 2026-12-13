@@ -58,11 +58,13 @@ class Worker:
         return [anchor + 1, anchor + 2, 2, 1]
 
     def forward(self, data, n, pos, mode):
-        assert self.pos == pos and n == 1
-        self.pos += 1
+        assert self.pos == pos and 1 <= n <= 4
+        self.pos += n
         if mode == "G":
             logits = array("f", [0.0]) * 256
-            logits[(int.from_bytes(data[:4], "little") + 1) % 256] = 1.0
+            logits[
+                (int.from_bytes(data[(n - 1) * 4 * HIDDEN :][:4], "little") + 1) % 256
+            ] = 1.0
             return logits.tobytes()
         return data if mode == "F" else b""
 
@@ -87,6 +89,14 @@ class Checks(unittest.TestCase):
         self.assertEqual(p.prefill([3, 5, 7])[0], 1)
         self.assertEqual(p.prefill([8, 9])[0], 0)
         self.assertEqual(p.verify(10, 2, []), ([11, 12], 1, 1))
+
+    def test_ragged_prefill(self):
+        prompt = list(range(100))
+        got, out = self.model.prefill(prompt, marks=(19,))
+        self.assertEqual(got, 0)
+        self.assertEqual(out.index(max(out)), 100)
+        self.assertEqual([s.pos for s in self.model.stages], [100] * 4)
+        self.assertEqual(self.model.prefill(prompt[:71] + [47])[0], 19)
 
     def test_rollback_each_offset(self):
         p = self.model

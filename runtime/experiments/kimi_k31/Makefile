@@ -30,7 +30,7 @@ kda.o: $(GLM)/cuda/kda.cu
 	$(NVCC) $(K31_FLAGS) -I$(GLM)/include -c $< -o $@
 k31_attention: attention_test.cu $(GPU_HEADERS) kda.o
 	$(NVCC) $(K31_FLAGS) -I$(GLM)/include $< kda.o -o $@
-k31_stage: stage.cu dflash.cuh block.cuh $(GPU_HEADERS) kda.o
+k31_stage: stage.cu batch.cuh dflash.cuh block.cuh $(GPU_HEADERS) kda.o
 	$(NVCC) $(K31_FLAGS) -I$(GLM)/include $< kda.o -lcublas -o $@
 k31_vision: vision.cu resident.cuh moe_gpu.cuh $(HEADERS)
 	$(NVCC) $(K31_FLAGS) $< -lcublas -o $@

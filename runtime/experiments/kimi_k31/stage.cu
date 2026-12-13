@@ -1,6 +1,6 @@
 // Persistent CUDA pipeline stage. The parent sends one command at a time
 // on private pipes. No rank receives checkpoint code or executable payloads.
-#include "dflash.cuh"
+#include "batch.cuh"
 #include <iostream>
 #include <memory>
 
@@ -10,6 +10,7 @@ namespace {
 struct Stage {
   Arena arena;
   Work work;
+  Batch group{arena};
   int begin, end, cap, pos = 0;
   std::vector<Block> stack;
   std::optional<Head> head;
@@ -86,32 +87,48 @@ struct Stage {
     cast(head->embed + size_t(id) * hidden, work.frame, hidden);
     checked(cudaMemcpy(dest, work.frame, hidden * sizeof(float), cudaMemcpyDeviceToHost));
   }
-  void step(const float* input, float* out, bool logits) {
-    if (pos >= cap)
+  void step(const float* input, float* out, bool logits, int count) {
+    if (pos + count > cap)
       throw std::out_of_range("context exhausted");
-    checked(cudaMemcpy(work.frame, input, frame_size(begin) * sizeof(float), cudaMemcpyHostToDevice));
-    if (taps && taps_before(begin))
-      checked(cudaMemcpy(taps, input + frame_size(begin), taps_before(begin) * hidden * sizeof(float),
-                         cudaMemcpyHostToDevice));
-    for (auto& b : stack) {
-      int j = taps_before(b.layer);
-      b.step(work, pos, taps && j < taps_before(b.layer + 1) ? taps + j * hidden : nullptr);
+    auto frame = [&](int b) { return count == 1 ? work.frame : group.frame(b); };
+    auto features = [&](int b) { return count == 1 ? taps : group.taps(b); };
+    for (int b = 0; b < count; b++) {
+      auto* row = input + b * width(begin);
+      checked(cudaMemcpy(frame(b), row, frame_size(begin) * sizeof(float), cudaMemcpyHostToDevice));
+      if (taps && taps_before(begin))
+        checked(cudaMemcpy(features(b), row + frame_size(begin), taps_before(begin) * hidden * sizeof(float),
+                           cudaMemcpyHostToDevice));
+    }
+    for (auto& l : stack) {
+      if (count == batch)
+        group.step(l, work, pos, taps != nullptr);
+      else {
+        int j = taps_before(l.layer);
+        l.step(work, pos, taps && j < taps_before(l.layer + 1) ? taps + j * hidden : nullptr);
+      }
     }
     if (draft)
-      draft->append(taps, pos);
+      for (int b = 0; b < count; b++)
+        draft->append(features(b), pos + b);
     checked(cudaGetLastError());
     if (logits) {
       if (!head || end != layers)
         throw std::invalid_argument("head requested before final layer");
+      if (count == batch)
+        checked(cudaMemcpyAsync(work.frame, frame(count - 1), frame_size(layers) * sizeof(float),
+                                cudaMemcpyDeviceToDevice));
       head->step(work);
       checked(cudaMemcpy(out, head->logits, vocab * sizeof(float), cudaMemcpyDeviceToHost));
     } else if (out) {
-      checked(cudaMemcpy(out, work.frame, frame_size(end) * sizeof(float), cudaMemcpyDeviceToHost));
-      if (taps && taps_before(end))
-        checked(cudaMemcpy(out + frame_size(end), taps, taps_before(end) * hidden * sizeof(float),
-                           cudaMemcpyDeviceToHost));
+      for (int b = 0; b < count; b++) {
+        auto* row = out + b * width(end);
+        checked(cudaMemcpy(row, frame(b), frame_size(end) * sizeof(float), cudaMemcpyDeviceToHost));
+        if (taps && taps_before(end))
+          checked(cudaMemcpy(row + frame_size(end), features(b), taps_before(end) * hidden * sizeof(float),
+                             cudaMemcpyDeviceToHost));
+      }
     }
-    ++pos;
+    pos += count;
   }
 };
 
@@ -173,10 +190,12 @@ int main(int argc, char** argv) try {
       Vec x(n * stage.width(stage.begin));
       read_buffer(x);
       Vec y(op == 'F' ? n * stage.width(stage.end) : op == 'G' ? vocab : 0);
-      for (int i = 0; i < n; ++i) {
-        bool last = op == 'G' && i == n - 1;
+      for (int i = 0; i < n;) {
+        int count = n - i >= batch ? batch : 1;
+        bool last = op == 'G' && i + count == n;
         float* dest = op == 'F' ? y.data() + i * stage.width(stage.end) : (last ? y.data() : nullptr);
-        stage.step(x.data() + i * stage.width(stage.begin), dest, last);
+        stage.step(x.data() + i * stage.width(stage.begin), dest, last, count);
+        i += count;
       }
       if (op == 'P')
         checked(cudaDeviceSynchronize());

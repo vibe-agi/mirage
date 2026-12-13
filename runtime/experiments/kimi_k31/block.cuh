@@ -77,17 +77,23 @@ struct Routed {
   }
   void step(Scratch& w, const Pair* book, Route* routes, ResidentExpert* live, const float* x,
             float* y) const {
-    router(x, w.a);
-    select_top<<<1, 1>>>(w.a, bias, routes);
-    choose_experts<<<1, top>>>(tables, routes, live);
+    router(x, w.b);
     compress(x, w.a);
+    run_experts(w, book, routes, live);
+    expand(w.a, y);
+    shared_branch(w, x, y);
+  }
+  void run_experts(Scratch& w, const Pair* book, Route* routes, ResidentExpert* live) const {
+    select_top<<<1, threads>>>(w.b, bias, routes);
+    choose_experts<<<1, top>>>(tables, routes, live);
     rotate_rows<false><<<dim3(latent / 128, top), 32>>>(live, w.a, w.b);
     expert_rows<false><<<dim3(intermediate / warps, top), threads>>>(live, book, w.b, w.c);
     rotate_rows<true><<<dim3(intermediate / 128, top), 32>>>(live, w.c, w.b);
     expert_rows<true><<<dim3(latent / warps, top), threads>>>(live, book, w.b, w.d);
     weighted_sum<<<1, threads>>>(routes, w.d, -1, w.a);
     normalize<<<1, threads>>>(norm, w.a);
-    expand(w.a, y);
+  }
+  void shared_branch(Scratch& w, const float* x, float* y) const {
     gate(x, w.a);
     up(x, w.b);
     shared_activation<<<shared / threads, threads>>>(w.a, w.b);
