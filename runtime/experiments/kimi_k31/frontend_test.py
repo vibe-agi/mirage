@@ -83,11 +83,13 @@ class Worker:
         assert self.pos == pos and 1 <= n <= 32
         self.modes.append((mode, pos, n))
         self.pos += n
-        if mode == "G":
+        if mode in ("G", "V"):
             logits = array("f", [0.0]) * 256
             logits[
                 (int.from_bytes(data[(n - 1) * 4 * HIDDEN :][:4], "little") + 1) % 256
             ] = 1.0
+            if mode == "V":
+                return array("f", [logits.index(1.0)]).tobytes()
             return logits.tobytes()
         return data if mode.upper() == "F" else b""
 

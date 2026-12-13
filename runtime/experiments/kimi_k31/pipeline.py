@@ -141,7 +141,7 @@ class Stage:
         capture = self.draft and mode.isupper()
         if len(data) != frame_width(self.first, capture) * n * 4:
             raise ValueError("input activation size mismatch")
-        size = {"F": frame_width(self.end, capture) * n, "G": VOCAB, "P": 0}[
+        size = {"F": frame_width(self.end, capture) * n, "G": VOCAB, "V": 1, "P": 0}[
             mode.upper()
         ]
         out = self.call(f"{mode} {pos} {n}", data, size)
@@ -283,10 +283,16 @@ class Pipeline:
         self.all(f"S {slot}", pos)
         self.checkpoints[pos] = slot
 
-    def _submit(self, buf, pos, count, logits, *, snap=None, skip_draft=False):
+    def _submit(
+        self, buf, pos, count, logits, *, snap=None, skip_draft=False, compact=False
+    ):
         # One FIFO per rank preserves KDA order while other ranks run earlier rows.
         def run(stage, previous):
-            mode = "F" if stage.end < LAYERS else ("G" if logits else "P")
+            mode = (
+                "F"
+                if stage.end < LAYERS
+                else ("V" if compact else "G" if logits else "P")
+            )
             data = previous.result() if previous is not None else buf
             out = stage.forward(data, count, pos, mode.lower() if skip_draft else mode)
             if snap is not None:
@@ -331,6 +337,7 @@ class Pipeline:
                         count,
                         verify or (logits and row + count == n),
                         snap=snap,
+                        compact=verify,
                     )
                 )
             return [array("f", f.result()) for f in results]
@@ -430,23 +437,32 @@ class Pipeline:
         self.history.extend(ids)
         return out[-1]
 
+    def _targets(self, inputs):
+        rows = self._run(inputs, verify=True)
+        if not all(
+            len(r) == 1 and r[0].is_integer() and 0 <= r[0] < VOCAB for r in rows
+        ):
+            self.reset()
+            raise FloatingPointError("invalid target logits")
+        return [int(r[0]) for r in rows]
+
+    def greedy_step(self, token):
+        chosen = self._targets([token])[0]
+        self.history.append(token)
+        return chosen
+
     def verify(self, anchor, steps, stop_ids):
         # The input anchor has already been emitted. A rejected row and all its
         # successors are discarded, including their recurrent and draft states.
         if not self.draft or steps < 2 or len(self.history) + DRAFT + 1 > self.capacity:
-            return [greedy(self.forward([anchor]))], 0, 0
+            return [self.greedy_step(anchor)], 0, 0
         with self.transaction():
             guesses = self.stages[-1].propose(anchor)[: steps - 1]
         inputs = [anchor, *guesses]
-        rows = self._run(inputs, verify=True)
+        rows = self._targets(inputs)
         out = []
         matched = 0
-        for j, row in enumerate(rows):
-            try:
-                tok = greedy(row)
-            except FloatingPointError:
-                self.reset()
-                raise
+        for j, tok in enumerate(rows):
             out.append(tok)
             if j == len(guesses) or tok != guesses[j]:
                 break

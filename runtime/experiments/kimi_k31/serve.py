@@ -166,6 +166,8 @@ class Engine:
                         self.accepted += accepted
                         self.proposed += proposed
                         self.rounds += 1
+                elif not sampler.temp:
+                    pending = [self.model.greedy_step(tok)]
                 else:
                     pending = [sampler(self.model.forward([tok]))]
             tok = pending.pop(0)

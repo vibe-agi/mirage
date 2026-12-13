@@ -234,7 +234,10 @@ int main(int argc, char** argv) try {
         stage.embed(ids[i], v.data() + i * hidden);
       reply(stage.pos, v);
       continue;
-    } else if (op == 'F' || op == 'G' || op == 'P' || op == 'f' || op == 'p') {
+    } else if (op == 'F' || op == 'G' || op == 'P' || op == 'f' || op == 'p' || op == 'V') {
+      const bool greedy = op == 'V';
+      if (greedy)
+        op = 'G';
       bool capture = op != 'f' && op != 'p';
       if (op == 'f')
         op = 'F';
@@ -254,7 +257,21 @@ int main(int argc, char** argv) try {
         i += count;
       }
       stage.work.check_routes();
-      reply(stage.pos, y);
+      if (greedy) {
+        // Same first-index tie break as Python. Every vocabulary ID is
+        // exactly representable on the existing float32 response channel.
+        int best = 0;
+        for (int id = 0; id < vocab; id++) {
+          if (!std::isfinite(y[id])) {
+            best = -1;
+            break;
+          }
+          if (y[id] > y[best])
+            best = id;
+        }
+        reply(stage.pos, Vec{float(best)});
+      } else
+        reply(stage.pos, y);
       continue;
     } else
       throw std::runtime_error("unknown command");

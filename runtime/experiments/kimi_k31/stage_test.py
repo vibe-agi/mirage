@@ -41,6 +41,22 @@ def test(directory, layer, output):
         c = step(0)
         if a != b or y != c or not all(map(math.isfinite, array("f", a))) or a == y:
             raise ValueError(f"layer {layer} invalid checkpoint or reset")
+        if last:
+            stage.call("R")
+            for seed, full in enumerate((y, a)):
+                inputs = array(
+                    "f",
+                    (
+                        ((i * 73 + 19 + seed * 19) % 256 - 128) / 128
+                        for i in range(frame_width(layer))
+                    ),
+                )
+                best = array("f", stage.forward(inputs.tobytes(), 1, seed, "V"))
+                logits = array("f", full)
+                if list(best) != [logits.index(max(logits))]:
+                    raise ValueError(
+                        "compact greedy selection disagrees with full logits"
+                    )
         if output:
             output.write_bytes(y + a)
         stage.call("R")
