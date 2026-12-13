@@ -1,0 +1,444 @@
+"""Single-slot Kimi K3.1 server for the Mirage streaming gateway."""
+
+from __future__ import annotations
+
+import argparse
+import hmac
+import json
+import math
+import random
+import select
+import signal
+import socket
+import sys
+import threading
+import time
+import uuid
+from contextlib import ExitStack, closing
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from chat import Prompt, Reply
+from pipeline import Pipeline, greedy
+from tokenizer import END, EOS, Tokenizer
+from vision import Vision
+
+sys.path.insert(
+    0, str(Path(__file__).resolve().parents[1] / "deepseek_v41/tp4/miraged")
+)
+from anthropic_compat import (
+    OpenAIToAnthropicStreamAdapter,
+    anthropic_to_openai_request,
+    openai_error_to_anthropic,
+    openai_to_anthropic_response,
+)
+
+MODEL = "kimi-k3.1-pro-jangt"
+STOPS = (END, EOS)
+
+
+def dump(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
+
+
+class Sampler:
+    def __init__(self, request):
+        self.temp = float(request.get("temperature", 0))
+        self.k = int(request.get("top_k", 0))
+        self.p = float(request.get("top_p", 1))
+        self.rng = random.Random(request.get("seed"))
+        if not (0 <= self.temp <= 10 and 0 < self.p <= 1 and self.k >= 0):
+            raise ValueError("invalid sampling parameters")
+
+    def __call__(self, logits):
+        best = greedy(logits)
+        if not self.temp:
+            return best
+        ranks = sorted(range(len(logits)), key=logits.__getitem__, reverse=True)
+        if self.k:
+            ranks = ranks[: self.k]
+        values = [math.exp((logits[i] - logits[best]) / self.temp) for i in ranks]
+        cutoff = sum(values) * self.p
+        total = 0.0
+        for j, w in enumerate(values, 1):
+            total += w
+            if total >= cutoff:
+                break
+        return self.rng.choices(ranks[:j], values[:j])[0]
+
+
+class Engine:
+    def __init__(self, tokenizer, model, vision):
+        self.tok, self.model, self.vision = tokenizer, model, vision
+        self.lock = threading.Lock()
+        self.prompt_tokens = self.cached = self.generated = 0
+        self.ttft = self.count = self.rounds = self.proposed = self.accepted = 0
+        self.queued = 0
+        self.queue_lock = threading.Lock()
+
+    @property
+    def healthy(self):
+        return (
+            self.model.healthy
+            and all(s.p.poll() is None for s in self.model.stages)
+            and self.vision.proc.poll() is None
+        )
+
+    def metrics(self):
+        status = {
+            "mirage_num_running_reqs": int(self.lock.locked()),
+            "mirage_num_queue_reqs": self.queued,
+            "mirage_token_usage": len(self.model.history) / self.model.capacity,
+            "mirage_time_to_first_token_seconds_sum": self.ttft,
+            "mirage_time_to_first_token_seconds_count": self.count,
+            "mirage_spec_accept_length": (
+                1 + self.accepted / self.rounds if self.rounds else 0
+            ),
+            "mirage_k31_draft_tokens_total": self.proposed,
+            "mirage_k31_accepted_tokens_total": self.accepted,
+        }
+        for what, v in (
+            ("prompt", self.prompt_tokens),
+            ("cached", self.cached),
+            ("generation", self.generated),
+        ):
+            status[f'mirage_{what}_tokens_total{{model_name="{MODEL}"}}'] = v
+        return "".join(f"{k} {v}\n" for k, v in status.items()).encode()
+
+    def generate(self, req, prompt, send, progress):
+        limit = int(req.get("max_completion_tokens", req.get("max_tokens", 1024)))
+        size = len(prompt.ids)
+        if limit <= 0 or size >= self.model.capacity:
+            raise ValueError("empty generation budget or prompt exceeds context")
+        limit = min(limit, self.model.capacity - size)
+        sampler = Sampler(req)
+        stops = req.get("stop") or []
+        if isinstance(stops, str):
+            stops = [stops]
+        if not isinstance(stops, list) or not all(
+            isinstance(s, str) and len(s) <= 1024 for s in stops
+        ):
+            raise ValueError("invalid stop sequence")
+        parser = Reply(self.tok, prompt.thinking, stops)
+        progress("start")
+        start = time.monotonic()
+        cached, logits = self.model.prefill(
+            prompt.ids, prompt.marks, prompt.images, lambda *_: progress("prefill")
+        )
+        usage = {
+            "prompt_tokens": size,
+            "prompt_tokens_details": {"cached_tokens": cached},
+            "completion_tokens": 0,
+            "total_tokens": size,
+        }
+        send({"role": "assistant"}, None, dict(usage))
+        self.prompt_tokens += size
+        self.cached += cached
+        pending = [sampler(logits)]
+        tok = pending[0]
+        self.ttft += time.monotonic() - start
+        self.count += 1
+        speculative = (
+            self.model.draft and not sampler.temp and req.get("speculative", True)
+        )
+        reason = "length"
+        for i in range(limit):
+            if not pending:
+                if speculative:
+                    pending, accepted, proposed = self.model.verify(
+                        tok, limit - i, STOPS
+                    )
+                    if proposed:
+                        self.accepted += accepted
+                        self.proposed += proposed
+                        self.rounds += 1
+                else:
+                    pending = [sampler(self.model.forward([tok]))]
+            tok = pending.pop(0)
+            usage["completion_tokens"] += 1
+            usage["total_tokens"] += 1
+            self.generated += 1
+            if tok in STOPS:
+                reason = "stop"
+                break
+            delta = parser.push(tok)
+            if delta:
+                send(delta, None, None)
+            else:
+                progress("decode")
+            if parser.stopped:
+                reason = "stop"
+                break
+        tail = parser.finish()
+        if tail:
+            send(tail, None, None)
+        if parser.calls and reason == "stop":
+            reason = "tool_calls"
+        send({}, reason, usage)
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "MirageK31"
+
+    def log_message(self, *_):
+        pass
+
+    def reply(self, code, obj):
+        text = isinstance(obj, bytes)
+        body = obj if text else dump(obj)
+        self.send_response(code)
+        self.send_header(
+            "Content-Type", "text/plain; charset=utf-8" if text else "application/json"
+        )
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def error(self, code, msg):
+        error = {
+            "error": {
+                "message": msg,
+                "type": "invalid_request_error" if code < 500 else "server_error",
+            }
+        }
+        if self.path.startswith("/v1/messages"):
+            error = openai_error_to_anthropic(code, dump(error))
+        if getattr(self, "streaming", False):
+            self.wfile.write(
+                (b"event: error\n" if self.path.startswith("/v1/messages") else b"")
+                + b"data: "
+                + dump(error)
+                + b"\n\n"
+            )
+        else:
+            self.reply(code, error)
+
+    def authorized(self):
+        auth = self.headers.get("Authorization", "")
+        scheme, _, token = auth.partition(" ")
+        key = self.headers.get("x-api-key", "")
+        if not (
+            hmac.compare_digest(key.encode(), self.server.key)
+            or (
+                scheme.lower() == "bearer"
+                and hmac.compare_digest(token.encode(), self.server.key)
+            )
+        ):
+            self.error(401, "valid API key required")
+            return False
+        return True
+
+    def do_GET(self):
+        engine = self.server.engine
+        path = self.path.partition("?")[0]
+        if path in ("/health", "/healthz"):
+            ok = engine.healthy
+            self.reply(
+                200 if ok else 503,
+                {
+                    "status": "ok" if ok else "unhealthy",
+                    "model": MODEL,
+                    "context": engine.model.capacity,
+                },
+            )
+        elif path == "/metrics":
+            self.reply(200, engine.metrics())
+        elif path == "/v1/models":
+            if self.authorized():
+                self.reply(
+                    200,
+                    {
+                        "object": "list",
+                        "data": [
+                            {
+                                "object": "model",
+                                "id": MODEL,
+                                "owned_by": "mirage",
+                                "context_length": engine.model.capacity,
+                            }
+                        ],
+                    },
+                )
+        else:
+            self.error(404, "unknown endpoint")
+
+    def check_client(self):
+        if select.select([self.connection], [], [], 0)[0] and not self.connection.recv(
+            1, socket.MSG_PEEK
+        ):
+            raise ConnectionAbortedError("client disconnected")
+
+    def do_POST(self):
+        if not self.authorized():
+            return
+        path = self.path.partition("?")[0]
+        if path not in (
+            "/v1/chat/completions",
+            "/v1/messages",
+            "/v1/messages/count_tokens",
+        ):
+            self.error(404, "unknown endpoint")
+            return
+        engine = self.server.engine
+        try:
+            n = int(self.headers.get("Content-Length", -1))
+            if not 0 < n <= 128 << 20:
+                raise ValueError("invalid request length")
+            req = json.loads(self.rfile.read(n))
+            if not isinstance(req, dict):
+                raise TypeError("expected JSON object")
+            anthropic = path.startswith("/v1/messages")
+            if anthropic:
+                req = anthropic_to_openai_request(
+                    req, override_model=MODEL, preserve_images=True
+                )
+            if req.get("n", 1) != 1:
+                raise ValueError("only n=1 is supported")
+            prompt = Prompt(engine.tok, req, engine.vision)
+            if path.endswith("count_tokens"):
+                self.reply(200, {"input_tokens": len(prompt.ids)})
+                return
+            with engine.queue_lock:
+                engine.queued += 1
+            try:
+                while not engine.lock.acquire(timeout=1):
+                    self.check_client()
+            finally:
+                with engine.queue_lock:
+                    engine.queued -= 1
+            try:
+                self.check_client()
+                if not engine.healthy:
+                    self.error(503, "Kimi worker unavailable")
+                    return
+                self.chat(req, prompt, anthropic)
+            finally:
+                engine.lock.release()
+        except (
+            ValueError,
+            KeyError,
+            TypeError,
+            IndexError,
+            OverflowError,
+            AttributeError,
+        ) as exc:
+            self.error(400, str(exc))
+        except (ConnectionError, TimeoutError):
+            if not engine.healthy:
+                engine.model.healthy = False
+        except (RuntimeError, EOFError, OSError) as exc:
+            engine.model.healthy = False
+            self.error(503, str(exc))
+
+    def chat(self, req, prompt, anthropic):
+        cid = "chatcmpl-" + uuid.uuid4().hex
+        header = {"id": cid, "created": int(time.time()), "model": MODEL}
+        message = {"role": "assistant", "content": ""}
+        adapter = OpenAIToAnthropicStreamAdapter(req_model=MODEL) if anthropic else None
+        last = time.monotonic()
+
+        def write(data):
+            nonlocal last
+            for wire in adapter.feed(data) if adapter else [data]:
+                self.wfile.write(wire)
+            last = time.monotonic()
+
+        def progress(status):
+            if status == "start" and req.get("stream"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.streaming = True
+            if time.monotonic() - last > 4:
+                self.check_client()
+                if self.streaming:
+                    write(b": keep-alive\n\n")
+
+        def send(delta, reason, usage):
+            if self.streaming:
+                chunk = {
+                    **header,
+                    "object": "chat.completion.chunk",
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": reason}],
+                }
+                if usage and (anthropic or reason):
+                    chunk["usage"] = usage
+                write(b"data: " + dump(chunk) + b"\n\n")
+                if reason:
+                    write(b"data: [DONE]\n\n")
+                    if adapter:
+                        for wire in adapter.finalize():
+                            self.wfile.write(wire)
+                return
+            for key, val in delta.items():
+                if key == "tool_calls":
+                    message.setdefault(key, []).extend(
+                        [{k: v for k, v in tc.items() if k != "index"} for tc in val]
+                    )
+                elif key != "role":
+                    message[key] = message.get(key, "") + val
+            if reason:
+                obj = {
+                    **header,
+                    "object": "chat.completion",
+                    "choices": [
+                        {"index": 0, "message": message, "finish_reason": reason}
+                    ],
+                    "usage": usage,
+                }
+                self.reply(
+                    200,
+                    openai_to_anthropic_response(obj, req_model=MODEL)
+                    if anthropic
+                    else obj,
+                )
+
+        self.streaming = False
+        self.server.engine.generate(req, prompt, send, progress)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--root", type=Path, required=True)
+    p.add_argument("--hosts", nargs=4, required=True)
+    p.add_argument("--listen", default="127.0.0.1:18971")
+    p.add_argument("--key-file", type=Path, required=True)
+    p.add_argument("--context", type=int, default=1 << 20)
+    p.add_argument("--snapshots", type=int, default=4)
+    p.add_argument("--dflash", action="store_true")
+    p.add_argument("--containers", nargs=4)
+    args = p.parse_args()
+    key = args.key_file.read_bytes().strip()
+    if not key:
+        p.error("empty API key file")
+    host, port = args.listen.rsplit(":", 1)
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    with ExitStack() as stack:
+        tokenizer = Tokenizer(args.root / "raw")
+        model = stack.enter_context(
+            closing(
+                Pipeline(
+                    args.hosts,
+                    args.root,
+                    args.context,
+                    args.snapshots,
+                    args.dflash,
+                    args.containers,
+                )
+            )
+        )
+        vision = stack.enter_context(closing(Vision(args.root)))
+        server = stack.enter_context(ThreadingHTTPServer((host, int(port)), Handler))
+        server.key = key
+        server.engine = Engine(tokenizer, model, vision)
+        print(f"{MODEL} ready, capacity={args.context} draft={args.dflash}", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+
+
+if __name__ == "__main__":
+    main()

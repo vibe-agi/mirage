@@ -125,6 +125,7 @@ def anthropic_to_openai_request(
     *,
     default_model: str = "",
     override_model: str = "",
+    preserve_images: bool = False,
 ) -> dict[str, Any]:
     """Translate an Anthropic `/v1/messages` JSON body into OpenAI `/v1/chat/completions`."""
     messages: list[dict[str, Any]] = []
@@ -183,7 +184,7 @@ def anthropic_to_openai_request(
         else:
             # User messages may interleave tool_result blocks and normal text/image blocks.
             tool_msgs: list[dict[str, Any]] = []
-            user_text_parts: list[str] = []
+            user_text_parts: list[Any] = []
             for blk in content:
                 if isinstance(blk, str):
                     user_text_parts.append(blk)
@@ -193,6 +194,18 @@ def anthropic_to_openai_request(
                 btype = blk.get("type")
                 if btype == "tool_result":
                     t_content = blk.get("content")
+                    if preserve_images and isinstance(t_content, list) and any(
+                        isinstance(item, dict) and item.get("type") == "image" for item in t_content
+                    ):
+                        blocks = [{"type": "text", "text": "[ERROR]"}] if blk.get("is_error") else []
+                        for item in t_content:
+                            if isinstance(item, dict) and item.get("type") == "image":
+                                blocks.append(item)
+                            else:
+                                blocks.append({"type": "text", "text": _flatten_text_blocks([item])})
+                        tool_msgs.append({"role": "tool", "tool_call_id": str(blk.get("tool_use_id") or ""),
+                                          "content": blocks})
+                        continue
                     if isinstance(t_content, list):
                         t_str = _flatten_text_blocks(t_content)
                     elif t_content is None:
@@ -220,12 +233,21 @@ def anthropic_to_openai_request(
                 elif btype == "tool_reference" and blk.get("tool_name"):
                     user_text_parts.append(f"[tool_reference: {blk['tool_name']}]")
                 elif btype == "image":
+                    if preserve_images:
+                        user_text_parts.append(blk)
+                        continue
                     src = blk.get("source") if isinstance(blk.get("source"), dict) else {}
                     mt = str(src.get("media_type") or "image")
                     user_text_parts.append(f"[image omitted: {mt} — active backend is text-only]")
             messages.extend(tool_msgs)
             if user_text_parts or not tool_msgs:
-                messages.append({"role": role, "content": "\n".join(user_text_parts)})
+                if preserve_images and any(isinstance(part, dict) for part in user_text_parts):
+                    messages.append({"role": role, "content": [
+                        part if isinstance(part, dict) else {"type": "text", "text": part}
+                        for part in user_text_parts
+                    ]})
+                else:
+                    messages.append({"role": role, "content": "\n".join(user_text_parts)})
 
     out: dict[str, Any] = {
         "model": str(override_model or req.get("model") or default_model),

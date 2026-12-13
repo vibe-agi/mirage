@@ -1,0 +1,312 @@
+"""Kimi XTML chat format and incremental response parser."""
+
+from __future__ import annotations
+
+import codecs
+import itertools
+import json
+import re
+import uuid
+
+from tokenizer import BOS, CLOSE, END, OPEN, SEP
+from vision import Images
+
+
+def compact(obj):
+    return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def arg_type(x):
+    return {
+        str: "string",
+        int: "number",
+        float: "number",
+        bool: "boolean",
+        list: "array",
+        dict: "object",
+        type(None): "null",
+    }[type(x)]
+
+
+def escape(value):
+    return str(value).replace("&", "&amp;").replace('"', "&quot;")
+
+
+class Prompt:
+    def __init__(self, tokenizer, request, vision=None):
+        self.tokenizer = tokenizer
+        self.ids = []
+        self.images = Images(vision)
+        self.marks = []
+        self.thinking = bool(
+            (request.get("chat_template_kwargs") or {}).get("enable_thinking", False)
+        )
+        tools = request.get("tools") or []
+        choice = request.get("tool_choice")
+        if isinstance(choice, dict):
+            target = choice["function"]["name"]
+            tools = [t for t in tools if t["function"]["name"] == target]
+            if not tools:
+                raise ValueError("tool_choice names an unavailable function")
+            choice = "required"
+        if tools:
+            self.system(
+                "tool-declare",
+                "# Tools\nHere are the available tools, described in JSONSchema.\n\n"
+                + "```json\n"
+                + compact(tools)
+                + "\n```",
+            )
+        if self.thinking:
+            effort = (request.get("chat_template_kwargs") or {}).get(
+                "thinking_effort", request.get("reasoning_effort", "max")
+            )
+            if effort not in ("low", "medium", "high", "max"):
+                raise ValueError("invalid thinking effort")
+            self.system(
+                "thinking-effort",
+                "`thinking_effort` guides on how much to think in your thinking channel (not including the response channel), "
+                "supported values include `low`, `medium`, `high`, and `max`.\n"
+                f"Now the system is invoked with `thinking_effort={effort}`.",
+            )
+        messages = request["messages"]
+        if not isinstance(messages, list) or not messages:
+            raise ValueError("messages must be a nonempty list")
+        prev = []
+        for role, group in itertools.groupby(messages, key=lambda msg: msg["role"]):
+            if role == "tool":
+                order = {c.get("id"): j for j, c in enumerate(prev) if c.get("id")}
+                group = sorted(
+                    group, key=lambda m: order.get(m.get("tool_call_id"), len(prev))
+                )
+            for idx, msg in enumerate(group, 1):
+                attrs = {"role": role}
+                if role == "tool":
+                    index = order.get(msg.get("tool_call_id"), idx - 1)
+                    name = msg.get("tool") or msg.get("name")
+                    if index < len(prev):
+                        name = prev[index]["function"]["name"]
+                    if not name:
+                        raise ValueError("tool result without a matching function")
+                    attrs.update(tool=name, index=index + 1)
+                elif role not in ("assistant", "system", "user"):
+                    raise ValueError("invalid message role")
+                elif msg.get("name"):
+                    attrs["name"] = msg["name"]
+                self.open("message", **attrs)
+                if role == "assistant":
+                    prev = msg.get("tool_calls") or []
+                    if self.thinking:
+                        self.open("think")
+                        self.text(
+                            msg.get("reasoning_content") or msg.get("reasoning") or ""
+                        )
+                        self.close("think")
+                    self.open("response")
+                    self.content(msg.get("content"))
+                    self.close("response")
+                    if prev:
+                        self.calls(prev)
+                else:
+                    self.content(msg.get("content"))
+                self.end()
+                if role == "system":
+                    self.marks = [len(self.ids)]
+        if choice in ("none", "required"):
+            task = "call tools" if choice == "required" else "NOT call any tools"
+            self.system(
+                "tool-choice",
+                f"The system is invoked with `tool_choice={choice}`.\nYou MUST {task} in the next message.",
+            )
+        fmt = request.get("response_format") or {}
+        if fmt.get("type") in ("json_object", "json_schema"):
+            kind = fmt["type"]
+            body = f"The system is invoked with `response_format={kind}`.\nYour response must be raw JSON data without markdown code blocks ("
+            body += "````json`) or any additional formatting."
+            if kind == "json_schema":
+                schema = fmt["json_schema"]
+                body += (
+                    "\nThe JSON data must match the following schema:\n```json\n"
+                    + compact(schema.get("schema", schema))
+                    + "\n```"
+                )
+            self.system("response-format", body)
+        self.open("message", role="assistant")
+        self.open("think" if self.thinking else "response")
+
+    def text(self, value):
+        self.ids.extend(self.tokenizer.encode(value))
+
+    def open(self, tag, **attrs):
+        self.ids.append(OPEN)
+        self.text(tag)
+        for k, v in attrs.items():
+            for piece in (" " + k, '="', escape(v), '"'):
+                self.text(piece)
+        self.ids.append(SEP)
+
+    def close(self, tag):
+        self.ids.append(CLOSE)
+        self.text(tag)
+        self.ids.append(SEP)
+
+    def end(self):
+        self.close("message")
+        self.ids.append(END)
+
+    def system(self, kind, body):
+        self.open("message", role="system", type=kind)
+        self.text(body)
+        self.end()
+        if kind in ("tool-declare", "thinking-effort"):
+            self.marks = [len(self.ids)]
+
+    def content(self, value):
+        if isinstance(value, str):
+            self.text(value)
+        elif value is not None:
+            for part in value:
+                if part["type"] in ("image", "image_url"):
+                    self.ids.extend(self.images.add(part, self.tokenizer))
+                elif part["type"] in ("text", "input_text"):
+                    self.text(part["text"])
+                else:
+                    raise ValueError("unsupported content block")
+
+    def calls(self, calls):
+        self.open("tools")
+        for j, call in enumerate(calls, 1):
+            fn = call["function"]
+            self.open("call", tool=fn["name"], index=j)
+            args = fn.get("arguments") or {}
+            if isinstance(args, str):
+                args = json.loads(args)
+            if not isinstance(args, dict):
+                raise TypeError("expected object for tool arguments")
+            for name, value in args.items():
+                self.open("argument", key=name, type=arg_type(value))
+                self.text(
+                    value
+                    if isinstance(value, str)
+                    else json.dumps(value, ensure_ascii=False)
+                )
+                self.close("argument")
+            self.close("call")
+        self.close("tools")
+
+
+class Reply:
+    """Only token IDs delimit tags. Quoted text cannot create a tool call."""
+
+    def __init__(self, tokenizer, thinking=False, stops=()):
+        self.tok = tokenizer
+        self.channel = "think" if thinking else "response"
+        self.pending = ""
+        self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self.tag = None
+        self.control = None
+        self.call = None
+        self.argument = None
+        self.raw = []
+        self.stops = [s for s in stops if s]
+        self.stopped = False
+        self.calls = 0
+
+    def _text(self, s, final=False):
+        if self.channel == "think":
+            return {"reasoning_content": s} if s else {}
+        if self.channel == "response":
+            buf = self.pending + s
+            self.pending = ""
+            hit = min(
+                (buf.index(stop) for stop in self.stops if stop in buf), default=None
+            )
+            if hit is not None:
+                self.stopped = True
+                buf = buf[:hit]
+            elif not final and self.stops:
+                keep = max(
+                    (
+                        i
+                        for stop in self.stops
+                        for i in range(1, min(len(stop), len(buf) + 1))
+                        if buf.endswith(stop[:i])
+                    ),
+                    default=0,
+                )
+                if keep:
+                    buf, self.pending = buf[:-keep], buf[-keep:]
+            return {"content": buf} if buf else {}
+        if self.argument is not None:
+            self.raw.append(s)
+        return {}
+
+    def finish(self):
+        return self._text(self.decoder.decode(b"", final=True), True)
+
+    def push(self, tok):
+        if tok in (OPEN, CLOSE):
+            self.control = tok
+            self.tag = bytearray()
+            delta = self.finish()
+            self.decoder.reset()
+            return delta
+        if self.tag is not None:
+            if tok == SEP:
+                body = self.tag.decode("utf-8")
+                self.tag = None
+                name = body.split(" ", 1)[0]
+                attrs = {
+                    k: v.replace("&quot;", '"').replace("&amp;", "&")
+                    for k, v in re.findall(r'(\w+)="([^"]*)"', body)
+                }
+                return self._handle(name, attrs)
+            if 0 <= tok < BOS:
+                self.tag.extend(self.tok.pieces[tok])
+            return {}
+        if 0 <= tok < BOS:
+            return self._text(self.decoder.decode(self.tok.pieces[tok]))
+        return {}
+
+    def _handle(self, name, attrs):
+        if self.control == OPEN:
+            if name in ("response", "think"):
+                self.channel = name
+            elif name == "call":
+                self.call = (attrs["tool"], {})
+            elif name in ("argument", "json") and self.call:
+                self.argument = attrs
+                self.raw = []
+        elif name in ("response", "think"):
+            self.channel = None
+        elif name in ("argument", "json") and self.argument is not None and self.call:
+            raw = "".join(self.raw)
+            if name == "json":
+                value = json.loads(raw)
+                if not isinstance(value, dict):
+                    raise ValueError("expected tool argument object")
+                self.call[1].update(value)
+            else:
+                value = (
+                    raw if self.argument.get("type") == "string" else json.loads(raw)
+                )
+                self.call[1][self.argument["key"]] = value
+            self.argument = None
+        elif name == "call" and self.call:
+            fn, args = self.call
+            self.call = None
+            self.calls += 1
+            return {
+                "tool_calls": [
+                    {
+                        "index": self.calls - 1,
+                        "type": "function",
+                        "id": "call_" + uuid.uuid4().hex[:16],
+                        "function": {
+                            "name": fn,
+                            "arguments": json.dumps(args, ensure_ascii=False),
+                        },
+                    }
+                ]
+            }
+        return {}
