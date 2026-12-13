@@ -37,27 +37,29 @@ struct Kda {
   static constexpr size_t bytes = rec_elems * sizeof(float) + conv_elems * sizeof(BF);
 
   explicit Kda(const Shard& f) {
+    const int channels = f.rows(wide);
     std::string a = "self_attn.";
-    q = Linear(f, a + "q_proj", wide, hidden);
-    k = Linear(f, a + "k_proj", wide, hidden);
-    v = Linear(f, a + "v_proj", wide, hidden);
-    b = Linear(f, a + "b_proj", heads, hidden);
+    q = Linear(f, a + "q_proj", channels, hidden);
+    k = Linear(f, a + "k_proj", channels, hidden);
+    v = Linear(f, a + "v_proj", channels, hidden);
+    b = Linear(f, a + "b_proj", f.rows(heads), hidden);
     fa = Linear(f, a + "f_a_proj", dim, hidden);
-    fb = Linear(f, a + "f_b_proj", wide, dim);
-    g = Linear(f, a + "g_proj", wide, hidden);
-    o = Linear(f, a + "o_proj", hidden, wide);
+    fb = Linear(f, a + "f_b_proj", channels, dim);
+    g = Linear(f, a + "g_proj", channels, hidden);
+    o = Linear(f, a + "o_proj", f.rows(hidden), wide);
     // K3 pads A_log to 128. The first 96 entries index heads.
-    alog = f.get<float>(a + "A_log", {dim});
-    dt = f.get<float>(a + "dt_bias", {wide});
-    cq = f.get<BF>(a + "q_conv1d.weight", {wide, 1, 4});
-    ck = f.get<BF>(a + "k_conv1d.weight", {wide, 1, 4});
-    cv = f.get<BF>(a + "v_conv1d.weight", {wide, 1, 4});
+    alog = f.get<float>(a + "A_log", {dim}) + std::max(0, f.partition) * f.rows(heads);
+    dt = f.get<float>(a + "dt_bias", {channels});
+    cq = f.get<BF>(a + "q_conv1d.weight", {channels, 1, 4});
+    ck = f.get<BF>(a + "k_conv1d.weight", {channels, 1, 4});
+    cv = f.get<BF>(a + "v_conv1d.weight", {channels, 1, 4});
     norm = f.get<float>(a + "o_norm.weight", {dim});
-    state = f.arena.alloc(rec_elems + conv_elems / 2);
-    history = reinterpret_cast<BF*>(state + rec_elems);
+    state = f.arena.alloc(f.rows(rec_elems + conv_elems / 2));
+    history = reinterpret_cast<BF*>(state + f.rows(rec_elems));
     clear();
   }
-  void clear() const { checked(cudaMemsetAsync(state, 0, bytes)); }
+  size_t state_bytes() const { return size_t(q.rows) * (dim * sizeof(float) + 12 * sizeof(BF)); }
+  void clear() const { checked(cudaMemsetAsync(state, 0, state_bytes())); }
   void step(Scratch& w, const float* x, float* out) const {
     q(x, w.raw);
     k(x, w.raw + wide);
@@ -69,17 +71,18 @@ struct Kda {
     advance(w);
     o(w.a, out);
   }
-  void update(const BF* raw, const BF* forget, const BF* beta, Scratch& w) const {
+  void update(const BF* raw, const BF* forget, const BF* beta, Scratch& w, int nheads = heads) const {
+    int channels = nheads * dim;
     const BF* conv_weights[] = {cq, ck, cv};
     for (int i = 0; i < 3; ++i)
-      checked(mirage_glm53_kda_conv_step(raw + i * wide, history + i * wide * 4, conv_weights[i],
-                                         w.conv + i * wide, wide, nullptr));
+      checked(mirage_glm53_kda_conv_step(raw + i * channels, history + i * channels * 4, conv_weights[i],
+                                         w.conv + i * channels, channels, nullptr));
     checked(
-        mirage_glm53_kda_recurrent_step(w.conv, heads, forget, beta, dt, alog, -5.f, state, w.att, nullptr));
+        mirage_glm53_kda_recurrent_step(w.conv, nheads, forget, beta, dt, alog, -5.f, state, w.att, nullptr));
   }
-  void advance(Scratch& w) const {
-    update(w.raw, w.f, w.beta, w);
-    kda_gate<<<heads / warps, threads>>>(w.att, w.gate, norm, w.a);
+  void advance(Scratch& w, int nheads = heads) const {
+    update(w.raw, w.f, w.beta, w, nheads);
+    kda_gate<<<nheads / warps, threads>>>(w.att, w.gate, norm, w.a);
   }
 };
 
@@ -169,9 +172,9 @@ __global__ void attention_scores(const float* q, const float* latent_q, const BF
   if (lane == 0)
     score[h * window + j] = sum * rsqrtf(float(dim + rope));
 }
-__global__ void softmax_heads(float* score, int n, int start = -1) {
+template <int HeadCount = heads> __global__ void softmax_heads(float* score, int n, int start = -1) {
   if (start >= 0)
-    n = min(n, start + int(blockIdx.x) / heads + 1);
+    n = min(n, start + int(blockIdx.x) / HeadCount + 1);
   __shared__ float maximum[threads];
   float* p = score + blockIdx.x * window;
   float mx = -INFINITY;
@@ -220,15 +223,15 @@ struct Dsa {
   Dsa(const Shard& f, int cap) : capacity(cap) {
     std::string a = "self_attn.";
     qa = Linear(f, a + "q_a_proj", qrank, hidden);
-    qb = Linear(f, a + "q_b_proj", heads * (dim + rope), qrank);
+    qb = Linear(f, a + "q_b_proj", f.rows(heads) * (dim + rope), qrank);
     kva = Linear(f, a + "kv_a_proj_with_mqa", kv_width, hidden);
-    kvb = Linear(f, a + "kv_b_proj", heads * 2 * dim, cdim, false);
+    kvb = Linear(f, a + "kv_b_proj", f.rows(heads) * 2 * dim, cdim, false);
     if (!kvb.w)
       throw std::runtime_error("expected Q8 kv_b");
     qn = f.get<BF>(a + "q_a_layernorm.weight", {qrank});
     kvn = f.get<BF>(a + "kv_a_layernorm.weight", {cdim});
-    g = Linear(f, a + "g_proj", wide, hidden);
-    o = Linear(f, a + "o_proj", hidden, wide);
+    g = Linear(f, a + "g_proj", f.rows(wide), hidden);
+    o = Linear(f, a + "o_proj", f.rows(hidden), wide);
     iq = Linear(f, a + "indexer.wq_b", index_dim * index_heads, qrank);
     ik = Linear(f, a + "indexer.wk", index_dim, hidden);
     iw = Linear(f, a + "indexer.weights_proj", index_heads, hidden);
@@ -249,7 +252,7 @@ struct Dsa {
     advance(w, sp, x, pos);
     o(w.d, y);
   }
-  void advance(Scratch& w, SparseScratch& sp, const float* x, int pos) const {
+  void advance(Scratch& w, SparseScratch& sp, const float* x, int pos, int nheads = heads) const {
     rms<<<1, threads>>>(w.c, kvn, w.c, cdim);
     cast(w.c, kv + size_t(pos) * kv_width, kv_width);
     ik(x, w.d);
@@ -260,12 +263,12 @@ struct Dsa {
     }
     const int* ids = sp.pick(w.tmp, index, w.d, pos + 1);
     const int n = std::min(pos + 1, window);
-    dim3 grid(cdim / threads, heads);
+    dim3 grid(cdim / threads, nheads);
     absorb_query<<<grid, threads>>>(w.b, kvb.w, kvb.sc, w.a);
-    attention_scores<<<dim3((n + warps - 1) / warps, heads), threads>>>(w.b, w.a, kv, ids, n, sp.prob);
-    softmax_heads<<<heads, threads>>>(sp.prob, n);
+    attention_scores<<<dim3((n + warps - 1) / warps, nheads), threads>>>(w.b, w.a, kv, ids, n, sp.prob);
+    softmax_heads<<<nheads, threads>>>(sp.prob, n);
     accumulate_latent<<<grid, threads>>>(sp.prob, kv, ids, n, w.c);
-    expand_value<<<wide / warps, threads>>>(w.c, kvb.w, kvb.sc, w.g, w.d);
+    expand_value<<<nheads * dim / warps, threads>>>(w.c, kvb.w, kvb.sc, w.g, w.d);
   }
 };
 } // namespace

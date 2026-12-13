@@ -99,11 +99,14 @@ __device__ __forceinline__ void group_dot(const ResidentExpert& matrix, const Pa
   }
 }
 
-template <bool Down>
+template <bool Down, bool Partitioned = false>
 __global__ void grouped_experts(const ResidentExpert* live, const Pair* book, const ExpertGroup* groups,
                                 const Scratch* rows) {
   const auto& g = groups[blockIdx.y];
   const auto& m = live[blockIdx.y];
+  if constexpr (Partitioned)
+    if (!m.w1.words)
+      return;
   switch (g.count) {
   case 1:
     group_dot<Down, 1>(m, book, g, rows);

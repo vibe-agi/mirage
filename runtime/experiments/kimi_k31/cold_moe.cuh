@@ -14,7 +14,7 @@ struct GroupIndex {
   int* packed;
   int* total;
   int capacity;
-  GroupIndex(Workspace& ar, int n) : capacity((n * top + experts * (reuse - 1)) / reuse) {
+  GroupIndex(Workspace& ar, int n, int owned = experts) : capacity((n * top + owned * (reuse - 1)) / reuse) {
     ids = ar.take<int>(capacity);
     order = ar.take<int>(capacity * reuse);
     packed = ar.take<int>(n * top);
@@ -24,19 +24,22 @@ struct GroupIndex {
 
 // Permutation only. Output slots keep the original top-k order. Padding
 // never contributes to the sum or the recurrent state.
-__global__ void cold_group_index(const Route* routes, int n, GroupIndex index) {
+template <int Owned>
+__global__ void cold_group_index(const Route* routes, int n, GroupIndex index, int first) {
   __shared__ int offsets[experts], count[experts], blocks, pairs;
   __shared__ int second[experts], limits[experts];
   int lane = threadIdx.x;
-  for (int i = lane; i < experts; i += blockDim.x)
+  for (int i = lane; i < Owned; i += blockDim.x)
     count[i] = 0;
   if (!lane)
     blocks = pairs = 0;
   __syncthreads();
-  for (int i = lane; i < n * top; i += blockDim.x)
-    index.packed[i] = atomicAdd(count + routes[i].id, 1);
+  for (int i = lane; i < n * top; i += blockDim.x) {
+    int id = routes[i].id - first;
+    index.packed[i] = id >= 0 && id < Owned ? atomicAdd(count + id, 1) : -1;
+  }
   __syncthreads();
-  for (int e = lane; e < experts; e += blockDim.x) {
+  for (int e = lane; e < Owned; e += blockDim.x) {
     int groups = (count[e] + reuse - 1) / reuse;
     // Preserve the 16-row allocation and combine adjacent groups of
     // one expert. Grow singles from the front and pairs from the back.
@@ -66,7 +69,9 @@ __global__ void cold_group_index(const Route* routes, int n, GroupIndex index) {
     index.total[1] = pairs;
   }
   for (int i = lane; i < n * top; i += blockDim.x) {
-    int e = routes[i].id, ordinal = index.packed[i];
+    int e = routes[i].id - first, ordinal = index.packed[i];
+    if (ordinal < 0)
+      continue;
     int j = ordinal + (ordinal < limits[e] ? offsets[e] * reuse : second[e] * reuse - limits[e]);
     index.packed[i] = j;
     index.order[j] = i;
@@ -77,11 +82,13 @@ __global__ void cold_group_index(const Route* routes, int n, GroupIndex index) {
 // tile shared by all output rows of that expert.
 template <bool Down>
 __global__ void rotate_group(const ResidentExpert* all, const Route* routes, GroupIndex index,
-                             const float* src, float* out) {
+                             const float* src, float* out, int first) {
   constexpr int width = Down ? intermediate : latent;
   int slot = blockIdx.y, row = index.packed[slot];
   int lane = threadIdx.x, off = blockIdx.x * 128 + lane;
-  const auto& e = all[routes[slot].id];
+  if (row < 0)
+    return;
+  const auto& e = all[routes[slot].id - first];
   const auto& matrix = Down ? e.w2 : e.w1;
   const float* x = src + (Down ? slot : slot / top) * width;
   float v[4];
@@ -200,6 +207,37 @@ __global__ void cold_combine(const Route* routes, const float* values, const flo
 struct ColdMoe {
   int n;
   Workspace scratch;
+  template <int Owned>
+  float* project_experts(Workspace ar, const Routed& moe, const Pair* book, const Route* routes,
+                         const float* comp, int first) const {
+    GroupIndex plan(ar, n, Owned);
+    cold_group_index<Owned><<<1, 512>>>(routes, n, plan, first);
+    float* rot = ar.take(size_t(plan.capacity) * reuse * latent);
+    float* vals = ar.take(size_t(n) * top * latent);
+    rotate_group<false><<<dim3(latent / 128, n * top), 32>>>(moe.tables, routes, plan, comp, rot, first);
+#ifdef K31_TENSOR
+    auto* lut = ar.take<uint2>(4096);
+    make_tensor_book<<<4096 / threads, threads>>>(book, lut);
+    tensor_expert<false, false><<<dim3(intermediate / 32, Owned), 64>>>(
+        moe.tables, lut, plan, reinterpret_cast<const unsigned*>(rot), vals);
+    tensor_expert<false, true><<<dim3(intermediate / 64, plan.capacity / 2), 128>>>(
+        moe.tables, lut, plan, reinterpret_cast<const unsigned*>(rot), vals);
+#else
+    cold_expert<false><<<dim3(intermediate / 16, plan.capacity), 128>>>(moe.tables, book, plan,
+                                                                        reinterpret_cast<float2*>(rot), vals);
+#endif
+    rotate_group<true><<<dim3(intermediate / 128, n * top), 32>>>(moe.tables, routes, plan, vals, rot, first);
+#ifdef K31_TENSOR
+    tensor_expert<true, false><<<dim3(latent / 256, Owned), 256>>>(
+        moe.tables, lut, plan, reinterpret_cast<const unsigned*>(rot), vals);
+    tensor_expert<true, true><<<dim3(latent / 128, plan.capacity / 2), 128>>>(
+        moe.tables, lut, plan, reinterpret_cast<const unsigned*>(rot), vals);
+#else
+    cold_expert<true><<<dim3(latent / 32, plan.capacity), 128>>>(moe.tables, book, plan,
+                                                                 reinterpret_cast<float2*>(rot), vals);
+#endif
+    return vals;
+  }
   void run(const Routed& moe, const Pair* book, const float* input, float* output, int* invalid) {
     auto ar = scratch;
     float *logits = ar.take(n * experts), *comp = ar.take(n * latent);
@@ -208,32 +246,7 @@ struct ColdMoe {
     proj(moe.router, input, logits);
     proj(moe.compress, input, comp);
     select_top<<<n, threads>>>(logits, moe.bias, routes, invalid);
-    GroupIndex plan(ar, n);
-    cold_group_index<<<1, 512>>>(routes, n, plan);
-    float* rot = ar.take(size_t(plan.capacity) * reuse * latent);
-    float* vals = ar.take(size_t(n) * top * latent);
-    rotate_group<false><<<dim3(latent / 128, n * top), 32>>>(moe.tables, routes, plan, comp, rot);
-#ifdef K31_TENSOR
-    auto* lut = ar.take<uint2>(4096);
-    make_tensor_book<<<4096 / threads, threads>>>(book, lut);
-    tensor_expert<false, false><<<dim3(intermediate / 32, experts), 64>>>(
-        moe.tables, lut, plan, reinterpret_cast<const unsigned*>(rot), vals);
-    tensor_expert<false, true><<<dim3(intermediate / 64, plan.capacity / 2), 128>>>(
-        moe.tables, lut, plan, reinterpret_cast<const unsigned*>(rot), vals);
-#else
-    cold_expert<false><<<dim3(intermediate / 16, plan.capacity), 128>>>(moe.tables, book, plan,
-                                                                        reinterpret_cast<float2*>(rot), vals);
-#endif
-    rotate_group<true><<<dim3(intermediate / 128, n * top), 32>>>(moe.tables, routes, plan, vals, rot);
-#ifdef K31_TENSOR
-    tensor_expert<true, false><<<dim3(latent / 256, experts), 256>>>(
-        moe.tables, lut, plan, reinterpret_cast<const unsigned*>(rot), vals);
-    tensor_expert<true, true><<<dim3(latent / 128, plan.capacity / 2), 128>>>(
-        moe.tables, lut, plan, reinterpret_cast<const unsigned*>(rot), vals);
-#else
-    cold_expert<true><<<dim3(latent / 32, plan.capacity), 128>>>(moe.tables, book, plan,
-                                                                 reinterpret_cast<float2*>(rot), vals);
-#endif
+    auto* vals = project_experts<experts>(ar, moe, book, routes, comp, 0);
     cold_combine<<<n, threads>>>(routes, vals, moe.norm, comp);
     proj(moe.expand, comp, output);
     ar = scratch;

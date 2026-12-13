@@ -31,6 +31,10 @@ struct Shard {
   uint8_t* gpu;
   size_t bytes;
   std::string root;
+  // PP files contain all rows. A TP file stores one contiguous quarter of
+  // each row-parallel output and the corresponding range of expert IDs.
+  int partition;
+  int rows(int n) const { return partition < 0 ? n : n / 4; }
   static constexpr size_t duplicate_bytes = latent * sizeof(__half);
   std::map<size_t, size_t> rotations;
   size_t resident_offset(size_t original) const {
@@ -54,7 +58,7 @@ struct Shard {
     if (!r.has(prefix + "jt_kbits"))
       return;
     std::array<uint16_t, latent> w1, w3;
-    for (int e = 0; e < experts; e++) {
+    for (int e = 0; e < rows(experts); e++) {
       auto base = prefix + std::to_string(e) + ".";
       auto left = base + "w1.jt_inv_dpre", right = base + "w3.jt_inv_dpre";
       for (auto& name : {left, right})
@@ -72,8 +76,10 @@ struct Shard {
       omitted.push_back(off);
     }
   }
-  Shard(Arena& a, const std::string& path, std::string prefix, bool selective = false)
-      : r(path), arena(a), gpu(nullptr), root(std::move(prefix)) {
+  Shard(Arena& a, const std::string& path, std::string prefix, bool selective = false, int rank = -1)
+      : r(path), arena(a), gpu(nullptr), root(std::move(prefix)), partition(rank) {
+    if (rank < -1 || rank >= 4)
+      throw std::invalid_argument("invalid Kimi partition");
     std::ifstream f(path, std::ios::binary);
     uint64_t n = 0;
     f.read(reinterpret_cast<char*>(&n), 8);
@@ -206,7 +212,8 @@ struct Linear {
       w = f.get<int8_t>(key + ".q8_weight", {rows, cols});
       sc = f.get<__half>(key + ".q8_scale", {rows});
 #ifdef K31_TENSOR
-      if (project && rows * cols > hidden * experts) {
+      if (project &&
+          (rows * cols > hidden * experts || (f.partition >= 0 && rows * cols == hidden * experts))) {
         if (cols % 128 || rows % 8 || reinterpret_cast<uintptr_t>(w) % 4)
           throw std::runtime_error("unaligned Q8 word projection: " + key);
         pack_q8_lanes<<<rows * cols / (4 * threads), threads>>>(const_cast<int8_t*>(w));

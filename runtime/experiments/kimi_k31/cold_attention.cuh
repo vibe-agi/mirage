@@ -4,24 +4,25 @@
 
 namespace mirage::k31 {
 namespace {
+template <int HeadCount>
 __global__ void cold_conv(const BF* raw, const BF* state, const BF* q, const BF* k, const BF* v, BF* y) {
   int c = blockIdx.x * threads + threadIdx.x, t = blockIdx.y;
-  const BF* weight = c < wide ? q : (c < 2 * wide ? k : v);
+  const BF* weight = c < (HeadCount * dim) ? q : (c < 2 * (HeadCount * dim) ? k : v);
   float dot = 0;
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
     int index = t + j - 3;
-    BF b = index < 0 ? state[c * 4 + 4 + index] : raw[index * 3 * wide + c];
-    dot = fmaf(float(weight[(c % wide) * 4 + j]), float(b), dot);
+    BF b = index < 0 ? state[c * 4 + 4 + index] : raw[index * 3 * (HeadCount * dim) + c];
+    dot = fmaf(float(weight[(c % (HeadCount * dim)) * 4 + j]), float(b), dot);
   }
   float z = float(BF(dot));
-  y[t * 3 * wide + c] = BF(z * (1.f / (1.f + expf(-z))));
+  y[t * 3 * (HeadCount * dim) + c] = BF(z * (1.f / (1.f + expf(-z))));
 }
-__global__ void cold_history(const BF* raw, BF* state) {
+template <int HeadCount> __global__ void cold_history(const BF* raw, BF* state) {
   int c = blockIdx.x * threads + threadIdx.x;
 #pragma unroll
   for (int i = 0; i < 4; i++)
-    state[c * 4 + i] = raw[i * (3 * wide) + c];
+    state[c * 4 + i] = raw[i * (3 * (HeadCount * dim)) + c];
 }
 
 __global__ void cold_norm(float* data, const BF* gain, int cols, int ld) {
@@ -42,6 +43,7 @@ __global__ void cold_index_norm(const float* x, const BF* gain, const BF* bias, 
   if (i < index_dim)
     out[b + i] = BF(fmaf(v * inv, float(gain[i]), float(bias[i])));
 }
+template <int HeadCount>
 __global__ void cold_absorb(const float* q, const int8_t* kvb, const __half* sc, float* dest) {
   int h = blockIdx.y, c = blockIdx.x * threads + threadIdx.x;
   int b = blockIdx.z * 4;
@@ -52,10 +54,10 @@ __global__ void cold_absorb(const float* q, const int8_t* kvb, const __half* sc,
     float w = float(kvb[r * cdim + c]), scale = float(sc[r]);
 #pragma unroll
     for (int i = 0; i < 4; i++)
-      vals[i] = fmaf(q[((b + i) * heads + h) * (dim + rope) + k] * scale, w, vals[i]);
+      vals[i] = fmaf(q[((b + i) * HeadCount + h) * (dim + rope) + k] * scale, w, vals[i]);
   }
   for (int i = 0; i < 4; i++)
-    dest[((b + i) * heads + h) * cdim + c] = vals[i];
+    dest[((b + i) * HeadCount + h) * cdim + c] = vals[i];
 }
 constexpr int slice = 16;
 // Use per-query segments so ties retain ascending sequence position.
@@ -145,6 +147,7 @@ struct ColdIndex {
                               slice, cudaMemcpyDeviceToDevice));
   }
 };
+template <int HeadCount>
 __global__ void cold_attention(const float* q, const float* aq, const BF* kv, const int* order, int pos,
                                float* out) {
   constexpr int H = 8, K = 8;
@@ -165,7 +168,7 @@ __global__ void cold_attention(const float* q, const float* aq, const BF* kv, co
     float v[H];
 #pragma unroll
     for (int a = 0; a < H; a++) {
-      int r = row * heads + h + a;
+      int r = row * HeadCount + h + a;
       v[a] = k < cdim ? aq[r * cdim + k] : q[r * (dim + rope) + dim + k - cdim];
     }
 #pragma unroll
@@ -181,10 +184,11 @@ __global__ void cold_attention(const float* q, const float* aq, const BF* kv, co
     for (int b = 0; b < K; b++) {
       float dot = reduce(acc[a][b]);
       if (lane == 0 && j + b < len)
-        out[(row * heads + h + a) * window + j + b] = dot * rsqrtf(float(dim + rope));
+        out[(row * HeadCount + h + a) * window + j + b] = dot * rsqrtf(float(dim + rope));
     }
   }
 }
+template <int HeadCount>
 __global__ void cold_accum(const float* prob, const BF* kv, const int* order, int pos, float* vals) {
   constexpr int H = 8, C = 4;
   int row = blockIdx.z, c = (blockIdx.x * blockDim.x + threadIdx.x) * C, h = blockIdx.y * H;
@@ -198,7 +202,7 @@ __global__ void cold_accum(const float* prob, const BF* kv, const int* order, in
     const auto* v = reinterpret_cast<const BF*>(&raw);
 #pragma unroll
     for (int a = 0; a < H; a++) {
-      float weight = prob[((row * heads + h + a) * window) + j];
+      float weight = prob[((row * HeadCount + h + a) * window) + j];
 #pragma unroll
       for (int b = 0; b < C; b++)
         acc[a][b] = fmaf(weight, float(v[b]), acc[a][b]);
@@ -206,8 +210,9 @@ __global__ void cold_accum(const float* prob, const BF* kv, const int* order, in
   }
   for (int a = 0; a < H; a++)
     for (int b = 0; b < C; b++)
-      vals[(row * heads + h + a) * cdim + c + b] = acc[a][b];
+      vals[(row * HeadCount + h + a) * cdim + c + b] = acc[a][b];
 }
+template <int HeadCount>
 __global__ void cold_expand(const float* vals, const int8_t* w, const __half* scale, const float* g,
                             float* y) {
   int i = blockIdx.x * warps + threadIdx.x / 32, h = i / dim, lane = threadIdx.x % 32;
@@ -217,32 +222,38 @@ __global__ void cold_expand(const float* vals, const int8_t* w, const __half* sc
   for (int k = lane; k < cdim; k += 32) {
     float a = float(w[r * cdim + k]);
     for (int t = 0; t < 4; t++)
-      acc[t] = fmaf(a, vals[((blockIdx.y * 4 + t) * heads + h) * cdim + k], acc[t]);
+      acc[t] = fmaf(a, vals[((blockIdx.y * 4 + t) * HeadCount + h) * cdim + k], acc[t]);
   }
   for (int t = 0; t < 4; t++) {
     float dot = reduce(acc[t]);
-    int j = (blockIdx.y * 4 + t) * wide + i;
+    int j = (blockIdx.y * 4 + t) * (HeadCount * dim) + i;
     if (lane == 0)
       y[j] = dot * float(scale[r]) / (1.f + expf(-g[j]));
   }
 }
+struct LocalContext {
+  const float* operator()(const float* input) const { return input; }
+};
 struct ColdAttention {
   int n;
   Workspace ar;
-  void recurrent(const Kda& a, const float* input, float* output, int valid) {
-    BF* raw = ar.take<BF>(n * 3 * wide);
-    BF* conv = ar.take<BF>(n * 3 * wide);
-    BF* f = ar.take<BF>(n * wide);
-    BF* beta = ar.take<BF>(n * heads);
-    BF* gate = ar.take<BF>(n * wide);
-    BF* att = ar.take<BF>(n * wide);
-    float* tmp = ar.take(n * wide);
+  template <int HeadCount = heads, class Join = LocalContext>
+  void recurrent(const Kda& a, const float* input, float* output, int valid, Join join = {}) {
+    constexpr int channels = HeadCount * dim;
+    BF* raw = ar.take<BF>(n * 3 * channels);
+    BF* conv = ar.take<BF>(n * 3 * channels);
+    BF* f = ar.take<BF>(n * channels);
+    BF* beta = ar.take<BF>(n * HeadCount);
+    BF* gate = ar.take<BF>(n * channels);
+    BF* att = ar.take<BF>(n * channels);
+    float* tmp = ar.take(n * channels);
     ColdProjection mm{n, ar};
-    mm(a.q, input, raw, 3 * wide);
-    mm(a.k, input, raw + wide, 3 * wide);
-    mm(a.v, input, raw + 2 * wide, 3 * wide);
-    cold_conv<<<dim3(3 * wide / threads, n), threads>>>(raw, a.history, a.cq, a.ck, a.cv, conv);
-    cold_history<<<3 * wide / threads, threads>>>(raw + (valid - 4) * 3 * wide, a.history);
+    mm(a.q, input, raw, 3 * channels);
+    mm(a.k, input, raw + channels, 3 * channels);
+    mm(a.v, input, raw + 2 * channels, 3 * channels);
+    cold_conv<HeadCount>
+        <<<dim3(3 * channels / threads, n), threads>>>(raw, a.history, a.cq, a.ck, a.cv, conv);
+    cold_history<HeadCount><<<3 * channels / threads, threads>>>(raw + (valid - 4) * 3 * channels, a.history);
     mm(a.b, input, beta);
     mm(a.fa, input, tmp);
     mm(a.fb, tmp, f);
@@ -250,33 +261,35 @@ struct ColdAttention {
     // Only the real prefix advances the recurrence and convolution history.
     // Zero the remaining outputs so the padded FFN never sees stale data.
     if (valid < n)
-      checked(cudaMemsetAsync(att + valid * wide, 0, (n - valid) * wide * sizeof(BF)));
+      checked(cudaMemsetAsync(att + valid * channels, 0, (n - valid) * channels * sizeof(BF)));
     for (int t = 0; t < valid; t += 16)
-      checked(mirage_glm53_kda_recurrent_span(conv + t * 3 * wide, 3 * wide, heads, nullptr, f + t * wide,
-                                              wide, nullptr, beta + t * heads, heads, a.dt, a.alog, -5.f,
-                                              a.state, att + t * wide, wide, nullptr, std::min(valid - t, 16),
-                                              1, nullptr, nullptr));
-    kda_gate<<<n * heads / warps, threads>>>(att, gate, a.norm, tmp);
+      checked(mirage_glm53_kda_recurrent_span(
+          conv + t * 3 * channels, 3 * channels, HeadCount, nullptr, f + t * channels, channels, nullptr,
+          beta + t * HeadCount, HeadCount, a.dt, a.alog, -5.f, a.state, att + t * channels, channels, nullptr,
+          std::min(valid - t, 16), 1, nullptr, nullptr));
+    kda_gate<<<n * HeadCount / warps, threads>>>(att, gate, a.norm, tmp);
 #ifdef K31_TENSOR
     // kda_gate already rounds every activation to BF16. The correction
     // product would accumulate an entirely zero operand.
-    mm(a.o, tmp, output, 0, true);
+    mm(a.o, join(tmp), output, 0, true);
 #else
-    mm(a.o, tmp, output);
+    mm(a.o, join(tmp), output);
 #endif
   }
 
-  void sparse(const Dsa& a, SparseScratch&, const float* input, float* output, int pos) {
+  template <int HeadCount = heads, class Join = LocalContext>
+  void sparse(const Dsa& a, SparseScratch&, const float* input, float* output, int pos, Join join = {}) {
+    constexpr int channels = HeadCount * dim;
     if (pos + n > a.capacity)
       throw std::out_of_range("DSA context exhausted");
     auto* qa = ar.take(n * qrank);
-    auto* qb = ar.take(n * qwidth);
+    auto* qb = ar.take(n * (HeadCount * (dim + rope)));
     auto* kva = ar.take(n * kv_width);
     auto* key = ar.take(n * index_dim);
     auto* iq = ar.take(n * index_heads * index_dim);
     auto* iw = ar.take(n * index_heads);
-    auto* gate = ar.take(n * wide);
-    auto* context = ar.take(n * wide);
+    auto* gate = ar.take(n * channels);
+    auto* context = ar.take(n * channels);
     ColdProjection mm{n, ar};
     mm(a.qa, input, qa);
     cold_norm<<<n, threads>>>(qa, a.qn, qrank, qrank);
@@ -292,23 +305,24 @@ struct ColdAttention {
     }
     mm(a.g, input, gate);
     auto* order = ar.take<int>(slice * window);
-    auto* latent_q = ar.take(slice * heads * cdim);
-    auto* prob = ar.take(slice * heads * window);
+    auto* latent_q = ar.take(slice * HeadCount * cdim);
+    auto* prob = ar.take(slice * HeadCount * window);
     ColdIndex idx(ar, pos + n);
     for (int t = 0; t < n; t += slice) {
       if (pos + t + slice > window)
         idx.select(iq + t * index_dim * index_heads, a.index, iw + t * index_heads, pos + t, order);
-      auto* q = qb + t * qwidth;
-      cold_absorb<<<dim3(cdim / threads, heads, slice / 4), threads>>>(q, a.kvb.w, a.kvb.sc, latent_q);
+      auto* q = qb + t * (HeadCount * (dim + rope));
+      cold_absorb<HeadCount>
+          <<<dim3(cdim / threads, HeadCount, slice / 4), threads>>>(q, a.kvb.w, a.kvb.sc, latent_q);
       int hi = std::min(pos + t + slice, window);
-      cold_attention<<<dim3((hi + 31) / 32, heads / 8, slice), 128>>>(q, latent_q, a.kv, order, pos + t,
-                                                                      prob);
-      softmax_heads<<<heads * slice, threads>>>(prob, hi, pos + t);
-      cold_accum<<<dim3(1, heads / 8, slice), 128>>>(prob, a.kv, order, pos + t, latent_q);
-      cold_expand<<<dim3(wide / warps, slice / 4), threads>>>(latent_q, a.kvb.w, a.kvb.sc, gate + t * wide,
-                                                              context + t * wide);
+      cold_attention<HeadCount>
+          <<<dim3((hi + 31) / 32, HeadCount / 8, slice), 128>>>(q, latent_q, a.kv, order, pos + t, prob);
+      softmax_heads<HeadCount><<<HeadCount * slice, threads>>>(prob, hi, pos + t);
+      cold_accum<HeadCount><<<dim3(1, HeadCount / 8, slice), 128>>>(prob, a.kv, order, pos + t, latent_q);
+      cold_expand<HeadCount><<<dim3(channels / warps, slice / 4), threads>>>(
+          latent_q, a.kvb.w, a.kvb.sc, gate + t * channels, context + t * channels);
     }
-    mm(a.o, context, output);
+    mm(a.o, join(context), output);
   }
 };
 } // namespace

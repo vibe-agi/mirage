@@ -7,12 +7,15 @@ import importlib.util
 import io
 import json
 import secrets
+import struct
 import sys
+import tempfile
 import threading
 import time
 import unittest
 import urllib.request
 from array import array
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -242,6 +245,104 @@ class Checks(unittest.TestCase):
         self.assertEqual([n for m, pos, n in modes], [512, 384, 145, 512, 361, 1])
         self.assertEqual(p.stages[0].snaps[str(p.checkpoints[1041])], 1041)
         self.assertEqual(p.prefill(text[:1041] + [47])[0], 1041)
+
+    def test_tp_partitions_are_complete_and_unchanged(self):
+        from tp_pack import layout
+
+        prefix = "language_model.model.layers.1."
+        info = {}
+        payload = bytearray()
+
+        def add(key, length):
+            a = len(payload)
+            payload.extend(bytes((a // 4 + j) % 256 for j in range(length)))
+            info[prefix + key] = {
+                "dtype": "I8",
+                "shape": [length],
+                "data_offsets": [a, a + length],
+            }
+
+        add("self_attn.k_proj.q8_weight", 32)
+        add("self_attn.kv_a_proj_with_mqa.q8_weight", 16)
+        add("block_sparse_moe.experts.jt_kbits", 896)
+        for i in range(896):
+            add(f"block_sparse_moe.experts.{i}.w1.jt_packed", 4)
+        restored = bytearray()
+        for rank in range(4):
+            raw, spans, total = layout(info, 1, rank)
+            self.assertEqual(struct.unpack("<Q", raw[:8])[0], len(raw) - 8)
+            meta = json.loads(raw[8:])
+            blob = b"".join(payload[a:b] for a, b in spans)
+            self.assertEqual(len(blob), total)
+
+            def tensor(key, meta=meta, blob=blob):
+                a, b = meta[prefix + key]["data_offsets"]
+                return blob[a:b]
+
+            self.assertEqual(
+                tensor("self_attn.k_proj.q8_weight"), payload[8 * rank : 8 * rank + 8]
+            )
+            self.assertEqual(
+                tensor("self_attn.kv_a_proj_with_mqa.q8_weight"), payload[32:48]
+            )
+            self.assertEqual(
+                tensor("block_sparse_moe.experts.jt_kbits"),
+                payload[48 + 224 * rank : 48 + 224 * (rank + 1)],
+            )
+            for i in range(224):
+                restored.extend(tensor(f"block_sparse_moe.experts.{i}.w1.jt_packed"))
+        self.assertEqual(restored, payload[944:])
+
+    def test_tp_shard_transfer_and_corruption(self):
+        import tp_pack as tp
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            folder = root / "raw"
+            folder.mkdir()
+            f = folder / tp.name(1)
+            meta = {
+                "language_model.model.layers.1.self_attn.v_proj.q8_weight": {
+                    "dtype": "I8",
+                    "shape": [16],
+                    "data_offsets": [0, 16],
+                }
+            }
+            header = json.dumps(meta).encode()
+            f.write_bytes(struct.pack("<Q", len(header)) + header + bytes(range(16)))
+            item = {
+                "size": f.stat().st_size,
+                "lfs": {"sha256": hashlib.sha256(f.read_bytes()).hexdigest()},
+            }
+            with patch("tp_pack.manifest", return_value={f.name: item}):
+                data = io.BytesIO()
+                tp.emit(root, 2, [1], data)
+                bad = data.getvalue()[:-1] + bytes([data.getvalue()[-1] ^ 1])
+                with self.assertRaisesRegex(ValueError, "verification"):
+                    tp.receive(root, 2, [1], io.BytesIO(bad))
+                dst = tp.target(root, 2, 1)
+                self.assertFalse(dst.exists())
+                data.seek(0)
+                tp.receive(root, 2, [1], data)
+                self.assertTrue(tp.ready(dst, 2, 1, item, True))
+                self.assertFalse(tp.ready(dst, 1, 1, item))
+                self.assertEqual(dst.read_bytes()[-4:], bytes(range(8, 12)))
+
+    def test_tp_recipe_has_distinct_state(self):
+        from deploy import recipe, stage_name
+
+        hosts = [f"node-{i}" for i in range(4)]
+        tp = recipe(hosts, tp4=True)
+        self.assertEqual(tp["recipe_id"], "kimi-k31-jangt-tp4")
+        self.assertEqual(tp["runtime_profile"]["max_context"], 32768)
+        self.assertNotIn("pipeline_cuts", tp["runtime_profile"])
+        self.assertEqual(tp["runtime_profile"]["mem_floor_gib"], 8)
+        self.assertEqual(stage_name(False, tp4=True), "k31_tp")
+        for old in (recipe(hosts), recipe(hosts, True, True)):
+            self.assertNotEqual(old["deploy"]["unit"], tp["deploy"]["unit"])
+            self.assertTrue(
+                set(old["deploy"]["containers"]).isdisjoint(tp["deploy"]["containers"])
+            )
 
     def test_variants_do_not_share_workers(self):
         from deploy import recipe, stage_name

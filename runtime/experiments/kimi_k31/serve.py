@@ -441,12 +441,16 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    global MODEL
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--root", type=Path, required=True)
     p.add_argument("--hosts", nargs=4, required=True)
     p.add_argument("--listen", default="127.0.0.1:18971")
     p.add_argument("--key-file", type=Path, required=True)
-    p.add_argument("--context", type=int, default=1 << 20)
+    p.add_argument(
+        "--tp4", action="store_true", help="Use the experimental sharded TP4/EP4 engine"
+    )
+    p.add_argument("--context", type=int)
     p.add_argument("--snapshots", type=int, default=4)
     p.add_argument("--dflash", action="store_true")
     p.add_argument(
@@ -456,6 +460,14 @@ def main():
     )
     p.add_argument("--containers", nargs=4)
     args = p.parse_args()
+    engine = Pipeline
+    if args.tp4:
+        from tp_pipeline import TensorParallel
+
+        engine = TensorParallel
+        MODEL = "kimi-k3.1-pro-jangt-tp4"
+    if args.context is None:
+        args.context = 32768 if args.tp4 else 1 << 20
     key = args.key_file.read_bytes().strip()
     if not key:
         p.error("empty API key file")
@@ -465,7 +477,7 @@ def main():
         tokenizer = Tokenizer(args.root / "raw")
         model = stack.enter_context(
             closing(
-                Pipeline(
+                engine(
                     args.hosts,
                     args.root,
                     args.context,

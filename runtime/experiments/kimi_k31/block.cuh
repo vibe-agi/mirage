@@ -61,26 +61,26 @@ struct Routed {
   std::optional<Six> down;
   Linear down_full;
   explicit Routed(const Shard& f)
-      : router(f, "block_sparse_moe.gate", experts, hidden),
-        compress(f, "block_sparse_moe.routed_expert_down_proj", latent, hidden),
-        expand(f, "block_sparse_moe.routed_expert_up_proj", hidden, latent),
-        gate(f, "block_sparse_moe.shared_experts.gate_proj", shared, hidden),
-        up(f, "block_sparse_moe.shared_experts.up_proj", shared, hidden) {
+      : router(f, "block_sparse_moe.gate", f.rows(experts), hidden),
+        compress(f, "block_sparse_moe.routed_expert_down_proj", f.rows(latent), hidden),
+        expand(f, "block_sparse_moe.routed_expert_up_proj", f.rows(hidden), latent),
+        gate(f, "block_sparse_moe.shared_experts.gate_proj", f.rows(shared), hidden),
+        up(f, "block_sparse_moe.shared_experts.up_proj", f.rows(shared), hidden) {
     std::string base = "block_sparse_moe.";
     // Nine layers in the pinned checkpoint retain a BF16 shared down projection.
     const auto name = base + "shared_experts.down_proj";
     if (f.has(name + ".q6_packed"))
-      down.emplace(f, name, hidden, shared);
+      down.emplace(f, name, f.rows(hidden), shared);
     else
-      down_full = Linear(f, name, hidden, shared);
+      down_full = Linear(f, name, f.rows(hidden), shared);
     bias = f.get<float>(base + "gate.e_score_correction_bias", {experts});
     norm = f.arena.upload(floats(f.r, f.root + base + "routed_expert_norm.weight", {latent}, "BF16"));
     base += "experts.";
-    auto bits = floats(f.r, f.root + base + "jt_kbits", {experts});
+    auto bits = floats(f.r, f.root + base + "jt_kbits", {f.rows(experts)});
     const auto* gu = f.get<int8_t>(base + "jt_su_gu", {latent});
     const auto* dn = f.get<int8_t>(base + "jt_su_dn", {intermediate});
     std::vector<ResidentExpert> host;
-    for (int e = 0; e < experts; ++e) {
+    for (int e = 0; e < f.rows(experts); ++e) {
       Rate k = Rate::from_bits(bits[e]);
       const std::string stem = base + std::to_string(e) + ".";
       auto get = [&](const std::string& proj, int rows, int cols, const int8_t* signs) {
@@ -99,7 +99,7 @@ struct Routed {
     tables = f.arena.upload(host);
     int* invalid = f.arena.alloc<int>(1);
     checked(cudaMemsetAsync(invalid, 0, sizeof(int)));
-    check_rotation<<<experts, threads>>>(tables, invalid);
+    check_rotation<<<f.rows(experts), threads>>>(tables, invalid);
     checked(cudaGetLastError());
     int failed = 0;
     checked(cudaMemcpy(&failed, invalid, sizeof(int), cudaMemcpyDeviceToHost));
@@ -140,8 +140,9 @@ struct Routed {
 struct Dense {
   Linear gate, up, down;
   explicit Dense(const Shard& f)
-      : gate(f, "mlp.gate_proj", dense_width, hidden), up(f, "mlp.up_proj", dense_width, hidden),
-        down(f, "mlp.down_proj", hidden, dense_width) {}
+      : gate(f, "mlp.gate_proj", f.rows(dense_width), hidden),
+        up(f, "mlp.up_proj", f.rows(dense_width), hidden),
+        down(f, "mlp.down_proj", f.rows(hidden), dense_width) {}
   void step(Scratch& w, const float* x, float* y) const {
     gate(x, w.a);
     up(x, w.b);

@@ -76,7 +76,7 @@ struct PrefixFile {
       if (!ok)
         break;
       if (layer.kda)
-        ok = tensor(layer.kda->state, Kda::bytes);
+        ok = tensor(layer.kda->state, layer.kda->state_bytes());
       else
         ok = tensor(layer.dsa->kv, size_t(n) * kv_width * sizeof(BF)) &&
              tensor(layer.dsa->index, size_t(n) * index_dim * sizeof(BF));

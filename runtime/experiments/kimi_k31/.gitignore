@@ -18,3 +18,7 @@ k31_stage_tensor
 k31_stage_roce
 bulk_link.o
 prefix_sha.o
+k31_tp
+tp_kda.o
+tp_gather.o
+tp_span.o

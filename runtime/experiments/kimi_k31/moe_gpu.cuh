@@ -147,13 +147,16 @@ __global__ void select_top(const float* logits, const float* bias, Route* out, i
 
 // One warp owns a complete H128 block. Each lane handles indices
 // lane + 32*k. Five butterfly stages cross lanes and two are local.
-template <bool Down, typename Table>
+template <bool Down, bool Partitioned = false, typename Table>
 __global__ void rotate_rows(const Table* tables, const float* in, float* out) {
   constexpr int width = Down ? intermediate : latent;
   const int e = blockIdx.y;
   const int lane = threadIdx.x;
   const int offset = blockIdx.x * 128 + lane;
   const auto& matrix = Down ? tables[e].w2 : tables[e].w1;
+  if constexpr (Partitioned)
+    if (!matrix.words)
+      return;
   float v[4];
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
@@ -175,13 +178,16 @@ __global__ void rotate_rows(const Table* tables, const float* in, float* out) {
 
 // A warp produces one row. The W1 and W3 streams use the same bit
 // offsets, preconditioner and input. All rates can share the same grid.
-template <bool Down, typename Table>
+template <bool Down, bool Partitioned = false, typename Table>
 __global__ void expert_rows(const Table* tables, const Pair* book, const float* rot, float* out) {
   constexpr int cols = Down ? intermediate : latent;
   constexpr int rows = Down ? latent : intermediate;
   const int e = blockIdx.y;
   const int row = blockIdx.x * warps + threadIdx.x / 32, lane = threadIdx.x & 31;
   const auto& first = Down ? tables[e].w2 : tables[e].w1;
+  if constexpr (Partitioned)
+    if (!first.words)
+      return;
   const auto& second = tables[e].w3;
   const auto* packed = first.words + row * first.stride;
   const auto* x = rot + e * cols;

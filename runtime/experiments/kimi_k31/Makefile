@@ -49,5 +49,18 @@ k31_stage k31_stage_tensor k31_stage_roce: stage.cu cold_tensor.cuh tensor_exper
 k31_vision: vision.cu resident.cuh moe_gpu.cuh $(HEADERS)
 	$(NVCC) $(K31_FLAGS) $< -lcublas -o $@
 
+# The TP worker and its KDA kernels share CUDA's per-thread stream.
+# PP builds retain their own kda.o and stream semantics.
+TP_FLAGS = $(K31_FLAGS) -DK31_TENSOR --default-stream per-thread -I$(GLM)/include -I$(RDMA)
+tp_kda.o: $(GLM)/cuda/kda.cu
+	$(NVCC) $(TP_FLAGS) -c $< -o $@
+tp_span.o: $(GLM)/cuda/span.cu
+	$(NVCC) $(TP_FLAGS) -c $< -o $@
+tp_gather.o: $(RDMA)/rdma_gather.cu $(wildcard $(RDMA)/rdma_*.hpp)
+	$(NVCC) $(TP_FLAGS) -c $< -o $@
+k31_tp: tp_decode.cu prefix.cuh $(GLM)/include/mirage/backends/glm53_flash/media_core.h $(PREFIX_SHA_OBJ) tp_model.cuh tp_prefill.cuh cold_tensor.cuh tensor_expert.cuh cold.cuh cold_moe.cuh cold_projection.cuh cold_attention.cuh batch.cuh grouped.cuh dflash.cuh block.cuh $(GPU_HEADERS) tp_kda.o tp_span.o tp_gather.o
+	$(NVCC) $(TP_FLAGS) $(PREFIX_SHA_FLAG) $< $(PREFIX_SHA_OBJ) tp_kda.o tp_span.o tp_gather.o -lcublas -libverbs -lpthread -o $@
+
 clean:
+	rm -f k31_tp tp_kda.o tp_span.o tp_gather.o
 	rm -f k31_probe k31_probe_cuda k31_probe_ring k31_test kda.o span.o bulk_link.o prefix_sha.o k31_stage_roce k31_attention k31_stage k31_stage_tensor k31_vision

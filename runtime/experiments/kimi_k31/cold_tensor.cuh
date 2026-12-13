@@ -88,7 +88,7 @@ struct ColdProjection {
     if (!ld)
       ld = op.rows;
     // Keep router decisions and small, sensitive projections on the reference path.
-    if (op.rows * op.cols <= hidden * experts) {
+    if (!op.words && op.rows * op.cols <= hidden * experts) {
       Projection{n, tmp}(op, x, y, ld);
       return;
     }

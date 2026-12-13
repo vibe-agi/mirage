@@ -88,34 +88,47 @@ template <int batch> struct Batch {
   float* taps(int row) const { return features + row * tap_width; }
   // The long path shares expert selection across 32 tokens. Keep projection
   // tiles at 16 prompts x 4 output rows so the dot products fit in registers.
-  static constexpr int tile = batch == small_batch ? small_batch : 16;
+  static constexpr int tile = batch <= 16 ? batch : 16;
   static_assert(batch % tile == 0);
   template <class U>
   void project(const Linear& op, float* Scratch::* input, U* Scratch::* output, int off = 0) {
-    constexpr int rows = batch == small_batch ? 1 : 4;
-    for (int first = 0; first < batch; first += tile) {
-      RowPtr<float, tile> x;
-      RowPtr<U, tile> y;
-      for (int b = 0; b < tile; b++) {
-        x.p[b] = w[first + b].*input;
-        y.p[b] = w[first + b].*output + off;
+    if constexpr (batch == 1) {
+      op(w[0].*input, w[0].*output + off);
+    } else {
+      constexpr int rows = batch < 16 ? 1 : 4;
+      const bool narrow = op.rows % (warps * rows);
+      for (int first = 0; first < batch; first += tile) {
+        RowPtr<float, tile> x;
+        RowPtr<U, tile> y;
+        for (int b = 0; b < tile; b++) {
+          x.p[b] = w[first + b].*input;
+          y.p[b] = w[first + b].*output + off;
+        }
+        if (narrow) {
+          if (!op.bf)
+            throw std::logic_error("unaligned batched projection");
+          batched_gemv<1><<<op.rows / warps, threads>>>(op.bf, nullptr, x, y, op.cols);
+        } else if (op.words)
+          batched_gemv<rows><<<op.rows / (warps * rows), threads>>>(op.words, op.sc, x, y, op.cols);
+        else if (op.w)
+          batched_gemv<rows><<<op.rows / (warps * rows), threads>>>(op.w, op.sc, x, y, op.cols);
+        else
+          batched_gemv<rows><<<op.rows / (warps * rows), threads>>>(op.bf, nullptr, x, y, op.cols);
       }
-      if (op.words)
-        batched_gemv<rows><<<op.rows / (warps * rows), threads>>>(op.words, op.sc, x, y, op.cols);
-      else if (op.w)
-        batched_gemv<rows><<<op.rows / (warps * rows), threads>>>(op.w, op.sc, x, y, op.cols);
-      else
-        batched_gemv<rows><<<op.rows / (warps * rows), threads>>>(op.bf, nullptr, x, y, op.cols);
     }
   }
   void project(const Six& op, float* Scratch::* input, float* Scratch::* output, bool add = false) {
-    for (int first = 0; first < batch; first += tile) {
-      RowPtr<float, tile> x, y;
-      for (int b = 0; b < tile; b++) {
-        x.p[b] = w[first + b].*input;
-        y.p[b] = w[first + b].*output;
+    if constexpr (batch == 1) {
+      op(w[0].*input, w[0].*output, add);
+    } else {
+      for (int first = 0; first < batch; first += tile) {
+        RowPtr<float, tile> x, y;
+        for (int b = 0; b < tile; b++) {
+          x.p[b] = w[first + b].*input;
+          y.p[b] = w[first + b].*output;
+        }
+        batched_six<<<op.rows / warps, threads>>>(op, x, y, add);
       }
-      batched_six<<<op.rows / warps, threads>>>(op, x, y, add);
     }
   }
   void linear_attn(const Kda& a) {
