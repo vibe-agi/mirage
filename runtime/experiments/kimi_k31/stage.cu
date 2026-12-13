@@ -1,6 +1,6 @@
 // Persistent CUDA pipeline stage. The parent sends one command at a time
 // on private pipes. No rank receives checkpoint code or executable payloads.
-#include "block.cuh"
+#include "dflash.cuh"
 #include <iostream>
 #include <memory>
 
@@ -13,10 +13,15 @@ struct Stage {
   int begin, end, cap, pos = 0;
   std::vector<Block> stack;
   std::optional<Head> head;
+  std::optional<Draft> draft;
+  float* taps;
+  int width(int layer) const { return frame_size(layer) + (taps ? taps_before(layer) * hidden : 0); }
   std::vector<std::pair<int, uint8_t*>> snaps;
   size_t kda_count = 0;
-  Stage(const std::string& dir, int first, int last, int capacity, int snapshots, bool with_head)
-      : work(arena, capacity), begin(first), end(last), cap(capacity) {
+  Stage(const std::string& dir, int first, int last, int capacity, int snapshots, bool with_head,
+        bool speculate)
+      : work(arena, capacity), begin(first), end(last), cap(capacity),
+        taps(speculate ? arena.alloc(tap_width) : nullptr) {
     if (first < 0 || first > last || last > layers || snapshots < 0 || snapshots > 32)
       throw std::invalid_argument("invalid pipeline geometry");
     stack.reserve(end - begin);
@@ -30,6 +35,10 @@ struct Stage {
     if (with_head) {
       Shard f(arena, shard_path(dir, layers), "language_model.");
       head.emplace(f);
+      if (speculate) {
+        Shard d(arena, dir + "/dflash2/model.safetensors", "");
+        draft.emplace(d, snapshots);
+      }
     }
     for (int i = 0; i < snapshots; ++i)
       snaps.emplace_back(-1, kda_count ? arena.alloc<uint8_t>(kda_count * Kda::bytes) : nullptr);
@@ -59,6 +68,8 @@ struct Stage {
         checked(cudaMemcpyAsync(save ? dst : rec, save ? rec : dst, Kda::bytes, cudaMemcpyDeviceToDevice));
         off += Kda::bytes;
       }
+    if (draft)
+      draft->checkpoint(id, save);
     if (save)
       stamp = pos;
     else {
@@ -79,8 +90,15 @@ struct Stage {
     if (pos >= cap)
       throw std::out_of_range("context exhausted");
     checked(cudaMemcpy(work.frame, input, frame_size(begin) * sizeof(float), cudaMemcpyHostToDevice));
-    for (auto& b : stack)
-      b.step(work, pos);
+    if (taps && taps_before(begin))
+      checked(cudaMemcpy(taps, input + frame_size(begin), taps_before(begin) * hidden * sizeof(float),
+                         cudaMemcpyHostToDevice));
+    for (auto& b : stack) {
+      int j = taps_before(b.layer);
+      b.step(work, pos, taps && j < taps_before(b.layer + 1) ? taps + j * hidden : nullptr);
+    }
+    if (draft)
+      draft->append(taps, pos);
     checked(cudaGetLastError());
     if (logits) {
       if (!head || end != layers)
@@ -89,6 +107,9 @@ struct Stage {
       checked(cudaMemcpy(out, head->logits, vocab * sizeof(float), cudaMemcpyDeviceToHost));
     } else if (out) {
       checked(cudaMemcpy(out, work.frame, frame_size(end) * sizeof(float), cudaMemcpyDeviceToHost));
+      if (taps && taps_before(end))
+        checked(cudaMemcpy(out + frame_size(end), taps, taps_before(end) * hidden * sizeof(float),
+                           cudaMemcpyDeviceToHost));
     }
     ++pos;
   }
@@ -109,11 +130,11 @@ void reply(int pos, const Vec& data = {}) {
 } // namespace
 
 int main(int argc, char** argv) try {
-  if (argc != 7)
-    throw std::runtime_error("usage: k31_stage DIR BEGIN END CAPACITY SNAPSHOTS HEAD");
+  if (argc != 7 && argc != 8)
+    throw std::runtime_error("usage: k31_stage DIR BEGIN END CAPACITY SNAPSHOTS HEAD [DFLASH]");
   std::ios::sync_with_stdio(false);
   Stage stage(argv[1], std::stoi(argv[2]), std::stoi(argv[3]), std::stoi(argv[4]), std::stoi(argv[5]),
-              std::stoi(argv[6]) != 0);
+              std::stoi(argv[6]) != 0, argc == 8 && std::stoi(argv[7]) != 0);
   reply(stage.pos);
   std::string line;
   while (std::getline(std::cin, line)) {
@@ -130,6 +151,12 @@ int main(int argc, char** argv) try {
       if (!(in >> n))
         throw std::runtime_error("missing checkpoint index");
       stage.snapshot(n, op == 'S');
+    } else if (op == 'D') {
+      if (!(in >> n) || !stage.draft || stage.pos + draft_len > stage.cap)
+        throw std::invalid_argument("draft unavailable");
+      auto guesses = stage.draft->propose(*stage.head, n, stage.pos);
+      reply(stage.pos, Vec(guesses.begin(), guesses.end()));
+      continue;
     } else if (op == 'E') {
       if (!(in >> n) || n < 1 || n > 256)
         throw std::invalid_argument("bad embedding count");
@@ -143,13 +170,13 @@ int main(int argc, char** argv) try {
     } else if (op == 'F' || op == 'G' || op == 'P') {
       if (!(in >> p >> n) || p != stage.pos || n < 1 || n > 256 || p + n > stage.cap)
         throw std::runtime_error("invalid forward position or length");
-      Vec x(n * frame_size(stage.begin));
+      Vec x(n * stage.width(stage.begin));
       read_buffer(x);
-      Vec y(op == 'F' ? n * frame_size(stage.end) : op == 'G' ? vocab : 0);
+      Vec y(op == 'F' ? n * stage.width(stage.end) : op == 'G' ? vocab : 0);
       for (int i = 0; i < n; ++i) {
         bool last = op == 'G' && i == n - 1;
-        float* dest = op == 'F' ? y.data() + i * frame_size(stage.end) : (last ? y.data() : nullptr);
-        stage.step(x.data() + i * frame_size(stage.begin), dest, last);
+        float* dest = op == 'F' ? y.data() + i * stage.width(stage.end) : (last ? y.data() : nullptr);
+        stage.step(x.data() + i * stage.width(stage.begin), dest, last);
       }
       if (op == 'P')
         checked(cudaDeviceSynchronize());

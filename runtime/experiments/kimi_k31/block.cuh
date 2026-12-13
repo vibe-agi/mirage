@@ -144,15 +144,16 @@ struct Residual {
   Residual(const Shard& f, std::string name, std::string layer_norm)
       : proj(f.get<BF>(name + "_proj.weight", {1, hidden})), norm(f.get<BF>(name + "_norm.weight", {hidden})),
         gamma(f.get<BF>(layer_norm + ".weight", {hidden})) {}
-  void run(const float* frame, int count, Scratch& w, bool with_norm = true) const {
+  void run(const float* frame, int count, Scratch& w, float* tap = nullptr) const {
     if (count == 1)
       checked(cudaMemcpyAsync(w.input, frame, hidden * sizeof(float), cudaMemcpyDeviceToDevice));
     else {
       residual_scores<<<count, threads>>>(frame, proj, norm, w.tmp);
       residual_mix<<<hidden / threads, threads>>>(frame, w.tmp, count, w.input);
     }
-    if (with_norm)
-      rms<<<1, threads>>>(w.input, gamma, w.input, hidden);
+    if (tap)
+      checked(cudaMemcpyAsync(tap, w.input, hidden * sizeof(float), cudaMemcpyDeviceToDevice));
+    rms<<<1, threads>>>(w.input, gamma, w.input, hidden);
   }
 };
 
@@ -189,7 +190,7 @@ struct Block {
   }
   void step(Work& t, int pos, float* tap = nullptr) const {
     auto& w = t.w;
-    before_attn.run(t.frame, blocks(layer) + 1, w);
+    before_attn.run(t.frame, blocks(layer) + 1, w, tap);
     if (kda)
       kda->step(w, w.input, w.out);
     else
@@ -202,8 +203,6 @@ struct Block {
     else
       dense->step(w, w.input, w.out);
     residual_add<<<hidden / threads, threads>>>(dst, w.out, false);
-    if (tap)
-      checked(cudaMemcpyAsync(tap, dst, hidden * sizeof(float), cudaMemcpyDeviceToDevice));
   }
 };
 struct Head {

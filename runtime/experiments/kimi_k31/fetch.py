@@ -14,7 +14,7 @@ from pathlib import Path
 from sample import REPO, REVISION, read_range
 
 # Files 1..93 hold transformer blocks. File 94 contains the vocabulary head.
-CUTS = (0, 23, 47, 71, 94)
+CUTS = (0, 24, 48, 72, 94)
 CHUNK = 32 << 20
 
 
@@ -27,7 +27,6 @@ def plan(rank):
             "preprocessor_config.json",
             "generation_config.json",
             "tiktoken.model",
-            "dflash2/config.json",
             "LICENSE",
             "LICENSE.upstream",
         ]
@@ -38,7 +37,8 @@ def plan(rank):
         ids = [94] + ids[:-1]
     for i in ids:
         names.append(f"model-{i:05d}-of-00096.safetensors")
-        if i == 96:
+        if i == 94:
+            names.append("dflash2/config.json")
             names.append("dflash2/model.safetensors")
     return names
 

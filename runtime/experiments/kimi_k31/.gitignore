@@ -4,6 +4,7 @@ k31_probe_ring
 k31_test
 k31_attention
 k31_stage
+k31_vision
 kda.o
 *.part
 *.ranges
