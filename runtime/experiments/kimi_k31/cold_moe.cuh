@@ -195,7 +195,7 @@ struct ColdMoe {
 #ifdef K31_TENSOR
     auto* lut = ar.take<uint2>(4096);
     make_tensor_book<<<4096 / threads, threads>>>(book, lut);
-    tensor_expert<false, 2, 4><<<dim3(intermediate / 128, plan.capacity), 256>>>(
+    tensor_expert<false><<<dim3(intermediate / 32, plan.capacity), 64>>>(
         moe.tables, lut, plan, reinterpret_cast<const unsigned*>(rot), vals);
 #else
     cold_expert<false><<<dim3(intermediate / 16, plan.capacity), 128>>>(moe.tables, book, plan,
@@ -203,7 +203,7 @@ struct ColdMoe {
 #endif
     rotate_group<true><<<dim3(intermediate / 128, n * top), 32>>>(moe.tables, routes, plan, vals, rot);
 #ifdef K31_TENSOR
-    tensor_expert<true, 2, 4><<<dim3(latent / 256, plan.capacity), 256>>>(
+    tensor_expert<true><<<dim3(latent / 256, plan.capacity), 256>>>(
         moe.tables, lut, plan, reinterpret_cast<const unsigned*>(rot), vals);
 #else
     cold_expert<true><<<dim3(latent / 32, plan.capacity), 128>>>(moe.tables, book, plan,
