@@ -3,6 +3,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <filesystem>
+#include <map>
 #include <fstream>
 #include <iomanip>
 #include <sstream>
@@ -22,7 +23,7 @@ inline std::string layer_prefix(int layer) {
   return "language_model.model.layers." + std::to_string(layer) + ".";
 }
 
-// Keep packed weights in their on-disk layout. One allocation per shard,
+// Keep matrix encodings unchanged. One allocation per shard,
 // with bounded host staging. Pointers returned by get() belong to the arena.
 struct Shard {
   Reader r;
@@ -30,6 +31,47 @@ struct Shard {
   uint8_t* gpu;
   size_t bytes;
   std::string root;
+  static constexpr size_t duplicate_bytes = latent * sizeof(__half);
+  std::map<size_t, size_t> rotations;
+  size_t resident_offset(size_t original) const {
+    if (rotations.empty())
+      return original;
+    if (auto it = rotations.find(original); it != rotations.end())
+      original = it->second;
+    size_t lo = 0, hi = omitted.size();
+    while (lo < hi) {
+      size_t mid = (lo + hi) / 2;
+      if (omitted[mid] < original)
+        lo = mid + 1;
+      else
+        hi = mid;
+    }
+    return original - lo * duplicate_bytes;
+  }
+  std::vector<size_t> omitted;
+  void share_rotations() {
+    const auto prefix = root + "block_sparse_moe.experts.";
+    if (!r.has(prefix + "jt_kbits"))
+      return;
+    std::array<uint16_t, latent> w1, w3;
+    for (int e = 0; e < experts; e++) {
+      auto base = prefix + std::to_string(e) + ".";
+      auto left = base + "w1.jt_inv_dpre", right = base + "w3.jt_inv_dpre";
+      for (auto& name : {left, right})
+        check(r, name, "F16", {latent}, sizeof(__half));
+      r.read_raw(left, w1.data());
+      r.read_raw(right, w3.data());
+      auto a = r.info(left).data_begin, b = r.info(right).data_begin;
+      if (w1 != w3 || a == b || a + duplicate_bytes > bytes || b + duplicate_bytes > bytes)
+        throw std::runtime_error("invalid JANGT rotation: " + base);
+      rotations.emplace(b, a);
+    }
+    for (auto [off, src] : rotations) {
+      if ((!omitted.empty() && off < omitted.back() + duplicate_bytes) || rotations.count(src))
+        throw std::runtime_error("overlapping JANGT rotation");
+      omitted.push_back(off);
+    }
+  }
   Shard(Arena& a, const std::string& path, std::string prefix, bool selective = false)
       : r(path), arena(a), gpu(nullptr), root(std::move(prefix)) {
     std::ifstream f(path, std::ios::binary);
@@ -42,14 +84,40 @@ struct Shard {
     bytes = len - n - 8;
     if (selective)
       return;
-    gpu = arena.alloc<uint8_t>(bytes);
+    // w1 and w3 use the same rotation. Prove byte identity before
+    // aliasing it. No weights are recoded or removed from the files.
+    share_rotations();
+    const auto size = bytes - omitted.size() * duplicate_bytes;
+    gpu = arena.alloc<uint8_t>(size);
+    size_t written = 0, skip = 0;
     std::vector<char> buf(std::min<size_t>(bytes, 32u << 20));
     for (size_t off = 0; off < bytes; off += buf.size()) {
       size_t take = std::min(bytes - off, buf.size());
       if (!f.read(buf.data(), take))
         throw std::runtime_error("short read " + path);
-      checked(cudaMemcpy(gpu + off, buf.data(), take, cudaMemcpyHostToDevice));
+      size_t cursor = 0, dst = 0;
+      while (skip < omitted.size() && omitted[skip] < off + take) {
+        size_t start = std::max(omitted[skip], off) - off;
+        size_t end = std::min(omitted[skip] + duplicate_bytes, off + take) - off;
+        if (start > cursor)
+          std::memmove(buf.data() + dst, buf.data() + cursor, start - cursor);
+        dst += start - cursor;
+        cursor = end;
+        if (omitted[skip] + duplicate_bytes > off + take)
+          break;
+        ++skip;
+      }
+      if (cursor < take && cursor != dst)
+        std::memmove(buf.data() + dst, buf.data() + cursor, take - cursor);
+      dst += take - cursor;
+      if (dst > size - written)
+        throw std::runtime_error("invalid resident span");
+      if (dst)
+        checked(cudaMemcpy(gpu + written, buf.data(), dst, cudaMemcpyHostToDevice));
+      written += dst;
     }
+    if (written != size)
+      throw std::runtime_error("incomplete resident image");
     const int fd = ::open(path.c_str(), O_RDONLY);
     if (fd >= 0) {
       posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
@@ -68,8 +136,12 @@ struct Shard {
     const auto& entry = r.info(key);
     if (entry.data_end > bytes || entry.data_begin % sizeof(T))
       throw std::runtime_error("out of range: " + key);
-    if (gpu)
-      return reinterpret_cast<const T*>(gpu + entry.data_begin);
+    if (gpu) {
+      size_t off = resident_offset(entry.data_begin);
+      if (off + entry.nbytes() > bytes - omitted.size() * duplicate_bytes)
+        throw std::runtime_error("bad compacted offset: " + key);
+      return reinterpret_cast<const T*>(gpu + off);
+    }
     T* data = arena.alloc<T>(entry.nbytes() / sizeof(T));
     std::vector<char> block(std::min<size_t>(entry.nbytes(), 16u << 20));
     for (size_t pos = 0; pos < entry.nbytes(); pos += block.size()) {

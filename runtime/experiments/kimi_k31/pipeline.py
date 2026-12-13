@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
 import shlex
 import struct
 import time
@@ -15,6 +16,8 @@ from pathlib import Path
 
 from worker_pipe import WorkerError, WorkerPipe
 
+TENSOR_PREFILL = os.environ.get("MIRAGE_K31_TENSOR") == "1"
+STAGE_BINARY = "k31_stage_tensor" if TENSOR_PREFILL else "k31_stage"
 HIDDEN = 7168
 VOCAB = 163840
 LAYERS = 93
@@ -76,7 +79,7 @@ class Stage:
         self.draft = draft
         self.first, self.end, self.pos = first, end, 0
         cmd = [
-            "./experiments/kimi_k31/k31_stage",
+            f"./experiments/kimi_k31/{STAGE_BINARY}",
             "raw",
             str(first),
             str(end),
@@ -183,7 +186,7 @@ class Pipeline:
         if prefix_cache:
             from fetch import MANIFEST_SHA256
 
-            binary = Path(directory) / "experiments/kimi_k31/k31_stage"
+            binary = Path(directory) / "experiments/kimi_k31" / STAGE_BINARY
             identity = hashlib.sha256(binary.read_bytes()).digest()
             self.prefix_key = hashlib.sha256(
                 b"K31-P1" + identity + MANIFEST_SHA256.encode("ascii") + bytes([draft])

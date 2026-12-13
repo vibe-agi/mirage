@@ -210,6 +210,23 @@ class Checks(unittest.TestCase):
         self.assertEqual(p.disk_hits, 1)
         self.assertEqual(p.disk_writes, 2)
 
+    def test_variants_do_not_share_workers(self):
+        from deploy import recipe, stage_name
+
+        hosts = [f"node-{i}" for i in range(4)]
+        exact = recipe(hosts)
+        fast = recipe(hosts, True)
+        self.assertEqual(exact["recipe_id"], "kimi-k31-jangt")
+        self.assertNotEqual(fast["recipe_id"], exact["recipe_id"])
+        self.assertNotEqual(fast["served_model"], exact["served_model"])
+        self.assertNotEqual(fast["deploy"]["unit"], exact["deploy"]["unit"])
+        self.assertFalse(
+            set(exact["deploy"]["containers"]) & set(fast["deploy"]["containers"])
+        )
+        self.assertNotEqual(stage_name(False), stage_name(True))
+        self.assertEqual(exact["base_artifact_id"], fast["base_artifact_id"])
+        self.assertEqual(exact["drafter_artifact_id"], fast["drafter_artifact_id"])
+
     def test_cancel_during_stream(self):
         p = self.model
         p.capacity = 4096

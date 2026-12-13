@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
 import urllib.request
 from pathlib import Path
@@ -35,7 +36,12 @@ def measure(url, key, request):
     before = metrics()
     if before.get("mirage_num_running_reqs") or before.get("mirage_num_queue_reqs"):
         raise RuntimeError("use an idle gateway for this comparison")
-    payload = {**request, "model": "kimi-k3.1-pro", "temperature": 0, "stream": True}
+    payload = {
+        **request,
+        "model": os.environ.get("KIMI_MODEL", "kimi-k3.1-pro"),
+        "temperature": 0,
+        "stream": True,
+    }
     req = urllib.request.Request(
         url + "/v1/messages?beta=true",
         headers=headers,

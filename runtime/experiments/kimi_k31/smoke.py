@@ -4,6 +4,7 @@ import argparse
 import base64
 import io
 import json
+import os
 import time
 import urllib.error
 import urllib.request
@@ -27,7 +28,12 @@ def smoke(url, key, cases):
         req = urllib.request.Request(
             url.rstrip("/") + "/v1/" + path,
             json.dumps(
-                {"model": "kimi-k3.1-pro", "temperature": 0, **data}, ensure_ascii=False
+                {
+                    "model": os.environ.get("KIMI_MODEL", "kimi-k3.1-pro"),
+                    "temperature": 0,
+                    **data,
+                },
+                ensure_ascii=False,
             ).encode(),
             headers={
                 "Authorization": "Bearer " + key,

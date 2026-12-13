@@ -19,7 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from chat import OutputError, Prompt, reject_constant
-from pipeline import Pipeline, greedy
+from pipeline import TENSOR_PREFILL, Pipeline, greedy
 from tokenizer import END, EOS, Tokenizer
 from vision import Vision, VisionError
 from worker_pipe import WorkerError
@@ -34,7 +34,7 @@ from anthropic_compat import (
     openai_to_anthropic_response,
 )
 
-MODEL = "kimi-k3.1-pro-jangt"
+MODEL = "kimi-k3.1-pro-jangt" + ("-tensor" if TENSOR_PREFILL else "")
 STOPS = (END, EOS)
 
 

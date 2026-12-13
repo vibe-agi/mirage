@@ -44,6 +44,7 @@ run.log
 **/api-key
 stage_hosts
 prefix-cache/
+prefix-cache-tensor/
 **/*.key
 *.pem
 .env
