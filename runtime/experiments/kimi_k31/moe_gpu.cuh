@@ -1,6 +1,7 @@
 #pragma once
 #include "moe.hpp"
 #include <cuda_runtime.h>
+#include <cfloat>
 namespace mirage::k31 {
 namespace {
 void checked(cudaError_t err) {
@@ -74,14 +75,20 @@ __global__ void linear(const T* weights, const float* scale, const float* x, flo
 
 // Each lane keeps a short list. Repeated warp maxima select the same
 // 16 IDs as a stable descending sort. Bias only affects rank.
-__global__ void select_top(const float* logits, const float* bias, Route* out) {
+__global__ void select_top(const float* logits, const float* bias, Route* out, int* invalid = nullptr) {
   static_assert(experts >= threads);
   __shared__ float keys[experts], probs[experts], winners[warps];
   __shared__ int ids[warps];
   int t = threadIdx.x, lane = t % 32;
   for (int e = t; e < experts; e += threads) {
     float p = 1.f / (1.f + expf(-logits[e]));
-    keys[e] = p + bias[e];
+    if (!isfinite(logits[e]) || !isfinite(bias[e]) || !isfinite(p + bias[e])) {
+      if (invalid)
+        atomicExch(invalid, 1);
+      p = 0;
+      keys[e] = -FLT_MAX;
+    } else
+      keys[e] = p + bias[e];
     probs[e] = p;
   }
   __syncthreads();
@@ -124,8 +131,15 @@ __global__ void select_top(const float* logits, const float* bias, Route* out) {
     float total = 0;
     for (int j = 0; j < top; j++)
       total += out[j].weight;
-    for (int j = 0; j < top; j++)
-      out[j].weight /= total;
+    if (!(total > 0.f) || !isfinite(total)) {
+      if (invalid)
+        atomicExch(invalid, 1);
+      for (int j = 0; j < top; j++)
+        out[j].weight = 0;
+    } else {
+      for (int j = 0; j < top; j++)
+        out[j].weight /= total;
+    }
   }
 }
 

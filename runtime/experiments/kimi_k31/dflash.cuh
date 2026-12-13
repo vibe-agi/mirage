@@ -46,13 +46,15 @@ __global__ void draft_silu(float* gate, const float* up) {
 // are 1, so the amplitude ratio is one and the attention scale is adjusted.
 __global__ void draft_rope(float* x, int pos, int stride) {
   int j = threadIdx.x;
-  constexpr float theta = 50000.f, factor = 32.f;
-  float fast = floorf(32 * logf(32768.f / (2.f * 3.14159265f * 32.f)) / logf(theta));
-  float slow = ceilf(32 * logf(32768.f / (2.f * 3.14159265f)) / logf(theta));
-  float mix = fminf(1.f, fmaxf(0.f, (j - fast) / (slow - fast)));
-  float angle = (pos + blockIdx.x) * powf(theta, -j / 32.f) * (1.f - mix + mix / factor);
-  float s, c;
-  sincosf(angle, &s, &c);
+  // Compute the phase in double to retain low bits near position 2^20.
+  constexpr double theta = 50000., factor = 32.;
+  const double fast = floor(32. * log(32768. / (2. * 3.141592653589793 * 32.)) / log(theta));
+  const double slow = ceil(32. * log(32768. / (2. * 3.141592653589793)) / log(theta));
+  const double mix = fmin(1., fmax(0., (j - fast) / (slow - fast)));
+  const double angle = (pos + blockIdx.x) * pow(theta, -j / 32.) * (1. - mix + mix / factor);
+  double ds, dc;
+  sincos(angle, &ds, &dc);
+  float s = float(ds), c = float(dc);
   auto* p = x + (blockIdx.x * gridDim.y + blockIdx.y) * stride + stride - rope + 2 * j;
   float u = p[0], v = p[1];
   p[0] = u * c - v * s;
@@ -228,11 +230,18 @@ struct Draft {
   }
   // Only accepted target positions enter the prefix. Speculative block KV
   // stays in separate scratch even when it overlaps the circular buffer.
-  void append(const float* features, int pos) {
-    mm(fc, features, x, 1);
-    draft_norm<<<1, threads>>>(x, hn, hidden, hidden);
-    for (int i = 0; i < drafts; i++)
-      keys(stack[i], x, cache(i) + (pos % draft_window) * kv_width, 1, pos);
+  void append(const float* features, int pos, int count) {
+    while (count) {
+      const int offset = pos % draft_window;
+      const int n = std::min(count, draft_window - offset);
+      mm(fc, features, x, n);
+      draft_norm<<<n, threads>>>(x, hn, hidden, hidden);
+      for (int i = 0; i < drafts; ++i)
+        keys(stack[i], x, cache(i) + offset * kv_width, n, pos);
+      pos += n;
+      count -= n;
+      features += n * tap_width;
+    }
   }
   void prepare(const Conv& cv, const BF* scale) {
     checked(cudaMemcpyAsync(a, x, drows * sizeof(float), cudaMemcpyDeviceToDevice));
@@ -278,6 +287,7 @@ struct Draft {
     draft_norm<<<rows, threads>>>(x, norm, hidden, hidden);
     mm(project, x + hidden, projected, rows - 1);
     mm(head.head.bf, x + hidden, logits, rows - 1, vocab, hidden);
+    checked(cudaGetLastError());
     auto scores = read_back(logits, (rows - 1) * vocab);
     std::array<int, (rows - 1) * candidates> best;
     for (int j = 0; j < rows - 1; ++j) {
@@ -291,6 +301,7 @@ struct Draft {
     }
     checked(cudaMemcpy(ids, best.data(), sizeof(best), cudaMemcpyHostToDevice));
     draft_select<<<1, candidates * 32>>>(logits, ids, projected, pred, succ, anchor, result);
+    checked(cudaGetLastError());
     std::array<int, rows - 1> ids_out;
     checked(cudaMemcpy(ids_out.data(), result, sizeof(ids_out), cudaMemcpyDeviceToHost));
     return ids_out;

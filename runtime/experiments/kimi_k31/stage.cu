@@ -85,6 +85,7 @@ struct Stage {
     if (!head || id < 0 || id >= vocab)
       throw std::invalid_argument("invalid token or missing embedding");
     cast(head->embed + size_t(id) * hidden, work.frame, hidden);
+    checked(cudaGetLastError());
     checked(cudaMemcpy(dest, work.frame, hidden * sizeof(float), cudaMemcpyDeviceToHost));
   }
   void step(const float* input, float* out, bool logits, int count) {
@@ -108,8 +109,7 @@ struct Stage {
       }
     }
     if (draft)
-      for (int b = 0; b < count; b++)
-        draft->append(features(b), pos + b);
+      draft->append(features(0), pos, count);
     checked(cudaGetLastError());
     if (logits) {
       if (!head || end != layers)
@@ -118,6 +118,7 @@ struct Stage {
         checked(cudaMemcpyAsync(work.frame, frame(count - 1), frame_size(layers) * sizeof(float),
                                 cudaMemcpyDeviceToDevice));
       head->step(work);
+      checked(cudaGetLastError());
       checked(cudaMemcpy(out, head->logits, vocab * sizeof(float), cudaMemcpyDeviceToHost));
     } else if (out) {
       for (int b = 0; b < count; b++) {
@@ -197,8 +198,7 @@ int main(int argc, char** argv) try {
         stage.step(x.data() + i * stage.width(stage.begin), dest, last, count);
         i += count;
       }
-      if (op == 'P')
-        checked(cudaDeviceSynchronize());
+      stage.work.check_routes();
       reply(stage.pos, y);
       continue;
     } else

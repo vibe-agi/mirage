@@ -42,6 +42,17 @@ __global__ void residual_add(float* dst, const float* x, bool fresh) {
   dst[i] = fresh ? x[i] : dst[i] + x[i];
 }
 
+__global__ void check_rotation(const ResidentExpert* experts_table, int* invalid) {
+  const auto& e = experts_table[blockIdx.x];
+  for (int i = threadIdx.x; i < latent; i += threads) {
+    if (float(e.w1.inv[i]) != float(e.w3.inv[i]) || abs(int(e.w1.signs[i])) != 1)
+      atomicExch(invalid, 1);
+  }
+  for (int i = threadIdx.x; i < intermediate; i += threads)
+    if (abs(int(e.w2.signs[i])) != 1)
+      atomicExch(invalid, 1);
+}
+
 struct Routed {
   Linear router, compress, expand;
   const float *bias, *norm;
@@ -86,17 +97,25 @@ struct Routed {
       host.push_back({w1, get("w2", latent, intermediate, dn), w3});
     }
     tables = f.arena.upload(host);
+    int* invalid = f.arena.alloc<int>(1);
+    checked(cudaMemsetAsync(invalid, 0, sizeof(int)));
+    check_rotation<<<experts, threads>>>(tables, invalid);
+    checked(cudaGetLastError());
+    int failed = 0;
+    checked(cudaMemcpy(&failed, invalid, sizeof(int), cudaMemcpyDeviceToHost));
+    if (failed)
+      throw std::runtime_error("incompatible JANGT rotation: " + f.root);
   }
-  void step(Scratch& w, const Pair* book, Route* routes, ResidentExpert* live, const float* x,
+  void step(Scratch& w, const Pair* book, Route* routes, ResidentExpert* live, int* invalid, const float* x,
             float* y) const {
     router(x, w.b);
     compress(x, w.a);
-    run_experts(w, book, routes, live);
+    run_experts(w, book, routes, live, invalid);
     expand(w.a, y);
     shared_branch(w, x, y);
   }
-  void run_experts(Scratch& w, const Pair* book, Route* routes, ResidentExpert* live) const {
-    select_top<<<1, threads>>>(w.b, bias, routes);
+  void run_experts(Scratch& w, const Pair* book, Route* routes, ResidentExpert* live, int* invalid) const {
+    select_top<<<1, threads>>>(w.b, bias, routes, invalid);
     choose_experts<<<1, top>>>(tables, routes, live);
     rotate_rows<false><<<dim3(latent / 128, top), 32>>>(live, w.a, w.b);
     expert_rows<false><<<dim3(intermediate / warps, top), threads>>>(live, book, w.b, w.c);
@@ -183,9 +202,18 @@ struct Work {
   const Pair* book;
   Route* routes;
   ResidentExpert* live;
+  int* invalid;
   Work(Arena& ar, int cap)
       : w(ar), sp(ar, cap), frame(ar.alloc(frame_size(layers))), book(ar.upload(make_book())),
-        routes(ar.alloc<Route>(top)), live(ar.alloc<ResidentExpert>(top)) {}
+        routes(ar.alloc<Route>(top)), live(ar.alloc<ResidentExpert>(top)), invalid(ar.alloc<int>(1)) {
+    checked(cudaMemsetAsync(invalid, 0, sizeof(int)));
+  }
+  void check_routes() const {
+    int bad = 0;
+    checked(cudaMemcpy(&bad, invalid, sizeof(int), cudaMemcpyDeviceToHost));
+    if (bad)
+      throw std::runtime_error("invalid router score or zero probability mass");
+  }
 };
 
 struct Block {
@@ -218,7 +246,7 @@ struct Block {
     residual_add<<<hidden / threads, threads>>>(dst, w.out, layer % 12 == 0);
     before_mlp.run(t.frame, blocks(layer + 1) + 1, w);
     if (moe)
-      moe->step(w, t.book, t.routes, t.live, w.input, w.out);
+      moe->step(w, t.book, t.routes, t.live, t.invalid, w.input, w.out);
     else
       dense->step(w, w.input, w.out);
     residual_add<<<hidden / threads, threads>>>(dst, w.out, false);

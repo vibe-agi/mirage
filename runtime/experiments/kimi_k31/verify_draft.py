@@ -29,6 +29,22 @@ def replay(directory):
         s.call("R")
         assert s.propose(SEP) == empty
         print("proposal reset", empty, "with prefix", guesses)
+        while s.pos < 1022:
+            n = min(32, 1022 - s.pos)
+            s.forward(values * n, n, s.pos, "P")
+        before = s.propose(SEP)
+        s.call("S 1")
+        tail = [(features() + i * 0.05).tobytes() for i in range(4)]
+        s.forward(b"".join(tail), 4, 1022, "P")
+        after = s.propose(SEP)
+        s.call("L 1")
+        if s.propose(SEP) != before:
+            raise RuntimeError("draft snapshot across wrap")
+        for row in tail:
+            s.forward(row, 1, s.pos, "P")
+        if s.propose(SEP) != after:
+            raise RuntimeError("draft batch disagreement across ring wrap")
+        print("draft wrap PASS", s.pos)
         return guesses
     finally:
         s.close()

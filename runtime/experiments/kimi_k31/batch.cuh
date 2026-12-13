@@ -126,7 +126,7 @@ struct Batch {
       project(l.moe->router, &Scratch::input, &Scratch::b);
       project(l.moe->compress, &Scratch::input, &Scratch::a);
       for (auto& row : w)
-        l.moe->run_experts(row, work.book, work.routes, work.live);
+        l.moe->run_experts(row, work.book, work.routes, work.live, work.invalid);
       project(l.moe->expand, &Scratch::a, &Scratch::out);
       project(l.moe->gate, &Scratch::input, &Scratch::a);
       project(l.moe->up, &Scratch::input, &Scratch::b);

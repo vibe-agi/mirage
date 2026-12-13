@@ -33,7 +33,14 @@ class Shard:
 
     def tensor(self, key):
         item = self.header[self.prefix + key]
-        typ = {"F32": "<f4", "BF16": "<u2", "F16": "<f2", "I8": "i1"}[item["dtype"]]
+        typ = {
+            "F32": "<f4",
+            "BF16": "<u2",
+            "F16": "<f2",
+            "I8": "i1",
+            "I32": "<u4",
+            "U8": "u1",
+        }[item["dtype"]]
         off = self.start + item["data_offsets"][0]
         a = np.memmap(
             self.path, dtype=typ, mode="r", offset=off, shape=tuple(item["shape"])
@@ -85,8 +92,7 @@ def kda(m, x):
 
 
 def dsa(m, x, positions):
-    # Periodic test input permits a long history without repeating 2048 large projections.
-    hidden = x[positions % 256]
+    hidden = x[positions]
     qa = rms(m.linear(hidden, "q_a_proj")) * m.tensor("q_a_layernorm.weight")
     q = m.linear(qa, "q_b_proj").reshape(-1, 96, 192)
     kv = m.linear(x, "kv_a_proj_with_mqa")
@@ -107,7 +113,7 @@ def dsa(m, x, positions):
     iw = m.linear(hidden, "indexer.weights_proj")
     out = []
     for row, pos in enumerate(positions):
-        use = np.arange(pos + 1) % 256
+        use = np.arange(pos + 1)
         if len(use) > 2048:
             scores = np.maximum(iq[row] @ index.T, 0).T @ iw[row]
             use = use[np.argsort(-scores[use], kind="stable")[:2048]]
@@ -127,12 +133,15 @@ def verify(root, layer, result):
     gpu = np.fromfile(result, "<f4").reshape(-1, 7168)
     n = len(gpu)
     is_kda = m.prefix + "A_log" in m.header
-    t = np.arange(n if is_kda else min(n, 256))[:, None]
-    x = (((np.arange(7168) * 73 + t * 31 + 19) % 256 - 128) / 128.0).astype("f")
     if is_kda:
+        t = np.arange(n)[:, None]
+        x = (((np.arange(7168) * 73 + t * 31 + 19) % 256 - 128) / 128.0).astype("f")
         pos = np.arange(n)
         ref = kda(m, x)
     else:
+        u = np.arange(n * 7168, dtype="<u4").reshape(n, 7168) * np.uint32(2654435761)
+        u = (u ^ (u >> 16)) * np.uint32(2246822519)
+        x = ((u >> 16).astype("f") - 32768) / 32768
         pos = np.unique(np.minimum(np.array([0, 1, 2, 5, 2047, 2048, n - 1]), n - 1))
         ref = dsa(m, x, pos)
     errors = np.linalg.norm((gpu[pos] - ref).astype("d"), axis=1) / np.linalg.norm(

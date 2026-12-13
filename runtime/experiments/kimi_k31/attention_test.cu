@@ -31,7 +31,7 @@ int main(int argc, char** argv) try {
       throw std::invalid_argument("tail check needs long DSA capacity");
     // Exercise the final real slot and a full-length index search without
     // pretending to have evaluated an entire million-token conversation.
-    checked(cudaMemset(dsa->kv, 0, size_t(steps) * kv_width * sizeof(BF)));
+    checked(cudaMemset(dsa->kv, 0x3b, size_t(steps) * kv_width * sizeof(BF)));
     checked(cudaMemset(dsa->index, 0, size_t(steps) * index_dim * sizeof(BF)));
   }
   Vec first;
@@ -39,8 +39,15 @@ int main(int argc, char** argv) try {
     if (kda)
       kda->clear();
     for (int pos = tail ? steps - 2 : 0; pos < steps; ++pos) {
-      for (int i = 0; i < hidden; ++i)
-        x[i] = float(((i * 73 + pos * 31 + 19) & 255) - 128) / 128.f;
+      for (int i = 0; i < hidden; ++i) {
+        if (kda)
+          x[i] = float(((i * 73 + pos * 31 + 19) & 255) - 128) / 128.f;
+        else {
+          unsigned hash = (unsigned(pos) * hidden + unsigned(i)) * 2654435761u;
+          hash = (hash ^ (hash >> 16)) * 2246822519u;
+          x[i] = float(int(hash >> 16) - 32768) / 32768.f;
+        }
+      }
       checked(cudaMemcpy(w.input, x.data(), hidden * sizeof(float), cudaMemcpyHostToDevice));
       if (kda)
         kda->step(w, w.input, w.out);
@@ -56,7 +63,7 @@ int main(int argc, char** argv) try {
         throw std::runtime_error("replay mismatch");
       if (pos == 0 || pos == steps - 1 || tail) {
         double norm = std::inner_product(v.begin(), v.end(), v.begin(), 0.);
-        if (!std::isfinite(norm) || (!tail && norm == 0))
+        if (!std::isfinite(norm) || norm == 0)
           throw std::runtime_error("invalid attention output");
         std::printf("%s layer %d pass %d pos %d L2 %.8f\n", kda ? "KDA" : "DSA", l, pass, pos,
                     std::sqrt(norm));
