@@ -121,6 +121,25 @@ class Checks(unittest.TestCase):
         self.assertEqual([s.pos for s in self.model.stages], [100] * 4)
         self.assertEqual(self.model.prefill(prompt[:71] + [47])[0], 19)
 
+    def test_fused_tip(self):
+        for length in (1, 2, 7, 16, 17, 31, 128, 129, 130, 385, 386, 512, 513, 514):
+            with self.subTest(length=length):
+                p = self.model
+                p.reset()
+                prompt = [i % 190 for i in range(length)]
+                _, logits = p.prefill(prompt)
+                self.assertEqual(logits.index(max(logits)), prompt[-1] + 1)
+                self.assertEqual(p.history, prompt)
+                self.assertEqual([s.pos for s in p.stages], [length] * 4)
+                if length > 1:
+                    slot = p.checkpoints[length - 1]
+                    self.assertEqual(
+                        [s.snaps[str(slot)] for s in p.stages], [length - 1] * 4
+                    )
+                keep, replay = p.prefill(prompt)
+                self.assertEqual(keep, length - 1)
+                self.assertEqual(logits, replay)
+
     def test_preserve_tools_when_environment_is_last(self):
         def build(question):
             return Prompt(
