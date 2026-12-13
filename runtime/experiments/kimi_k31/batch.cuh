@@ -29,6 +29,31 @@ __global__ void batched_gemv(const T* matrix, const __half* scale, RowPtr<float>
   }
 }
 
+__global__ void batched_six(Six op, RowPtr<float> x, RowPtr<float> y, bool add) {
+  int lane = threadIdx.x % 32, row = blockIdx.x * warps + threadIdx.x / 32;
+  float acc[batch] = {};
+  for (int j = lane * 4; j < op.cols; j += 128) {
+    int idx = row * op.cols + j;
+    float scale = float(op.scale[idx / 64]), bias = float(op.bias[idx / 64]);
+    const uint8_t* p = op.words + (idx / 4) * 3;
+    unsigned bits = p[0] | p[1] << 8 | p[2] << 16;
+#pragma unroll
+    for (int b = 0; b < batch; b++) {
+      float4 v = *reinterpret_cast<const float4*>(x.p[b] + j);
+      acc[b] = fmaf(fmaf(float(bits & 63), scale, bias), v.x, acc[b]);
+      acc[b] = fmaf(fmaf(float((bits >> 6) & 63), scale, bias), v.y, acc[b]);
+      acc[b] = fmaf(fmaf(float((bits >> 12) & 63), scale, bias), v.z, acc[b]);
+      acc[b] = fmaf(fmaf(float(bits >> 18), scale, bias), v.w, acc[b]);
+    }
+  }
+#pragma unroll
+  for (int b = 0; b < batch; b++) {
+    float sum = reduce(acc[b]);
+    if (!lane)
+      y.p[b][row] = add ? y.p[b][row] + sum : sum;
+  }
+}
+
 struct Batch {
   Scratch w[batch];
   float *frames, *features;
@@ -49,6 +74,14 @@ struct Batch {
       batched_gemv<<<op.rows / warps, threads>>>(op.w, op.sc, x, y, op.cols);
     else
       batched_gemv<<<op.rows / warps, threads>>>(op.bf, nullptr, x, y, op.cols);
+  }
+  void project(const Six& op, float* Scratch::* input, float* Scratch::* output, bool add = false) {
+    RowPtr<float> x, y;
+    for (int b = 0; b < batch; b++) {
+      x.p[b] = w[b].*input;
+      y.p[b] = w[b].*output;
+    }
+    batched_six<<<op.rows / warps, threads>>>(op, x, y, add);
   }
   void linear_attn(const Kda& a) {
     project(a.q, &Scratch::input, &Scratch::raw);
@@ -95,8 +128,11 @@ struct Batch {
       for (auto& row : w)
         l.moe->run_experts(row, work.book, work.routes, work.live);
       project(l.moe->expand, &Scratch::a, &Scratch::out);
+      project(l.moe->gate, &Scratch::input, &Scratch::a);
+      project(l.moe->up, &Scratch::input, &Scratch::b);
       for (auto& row : w)
-        l.moe->shared_branch(row, row.input, row.out);
+        shared_activation<<<shared / threads, threads>>>(row.a, row.b);
+      project(l.moe->down, &Scratch::a, &Scratch::out, true);
     } else {
       project(l.dense->gate, &Scratch::input, &Scratch::a);
       project(l.dense->up, &Scratch::input, &Scratch::b);

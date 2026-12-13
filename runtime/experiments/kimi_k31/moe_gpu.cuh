@@ -170,14 +170,23 @@ __global__ void expert_rows(const Table* tables, const Pair* book, const float* 
   const auto* packed = first.words + row * first.stride;
   const auto* x = rot + e * cols;
   float a = 0, b = 0;
-  for (int t = lane; t < cols / 2; t += 32) {
-    const Pair p = book[first.rate.state(packed, t)];
-    a = fmaf(p.lo, x[2 * t], a);
-    a = fmaf(p.hi, x[2 * t + 1], a);
+  // The four states at t, t+32, ... have a fixed bit increment
+  // even for quarter-bit rates. Pair loads are naturally 64-bit aligned.
+  unsigned start = first.rate.offset(lane), stride = first.rate.q * 16;
+#pragma unroll 4
+  for (int t = lane; t < cols / 2; t += 32, start += stride) {
+    auto pair = [&](const uint32_t* ptr) {
+      unsigned j = start >> 5;
+      return book[__funnelshift_r(ptr[j], ptr[j + 1], start) & 4095u];
+    };
+    auto v = reinterpret_cast<const float2*>(x)[t];
+    const Pair p = pair(packed);
+    a = fmaf(p.lo, v.x, a);
+    a = fmaf(p.hi, v.y, a);
     if constexpr (!Down) {
-      const Pair q = book[first.rate.state(second.words + row * first.stride, t)];
-      b = fmaf(q.lo, x[2 * t], b);
-      b = fmaf(q.hi, x[2 * t + 1], b);
+      const Pair q = pair(second.words + row * first.stride);
+      b = fmaf(q.lo, v.x, b);
+      b = fmaf(q.hi, v.y, b);
     }
   }
   a = reduce(a);

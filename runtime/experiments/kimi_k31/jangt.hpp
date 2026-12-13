@@ -52,7 +52,7 @@ struct Rate {
 };
 #undef K31_HD
 
-struct Pair {
+struct alignas(8) Pair {
   float lo, hi;
 };
 using Book = std::array<Pair, 4096>;
