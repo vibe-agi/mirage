@@ -1,6 +1,13 @@
 # 在四台 DGX Spark 上运行 Kimi K3.1 Pro JANGT
 
-Studio 中的配方为 `kimi-k31-jangt`，客户端使用别名 `kimi-k3.1-pro`。服务提供单会话、最多 1,048,576 个位置的上下文。不同请求排队执行。切模会清空会话内存。启用下文的本地缓存后，可以在再次切入时复用工具定义和用户首条消息之前的系统提示。
+在 Studio 中选择一个配方，等四台机器就绪后再使用对应的客户端别名。
+
+| 用途 | Studio 配方 | 客户端别名 | 本地前缀目录 |
+|---|---|---|---|
+| 保留逐行 FP32 乘加顺序，默认 | `kimi-k31-jangt` | `kimi-k3.1-pro` | `prefix-cache` |
+| 加速长文本预填充，可选 | `kimi-k31-jangt-tensor` | `kimi-k3.1-pro-fast` | `prefix-cache-tensor` |
+
+两种配方共用同一份权重，分别校验和保存缓存。服务提供单会话、最多 1,048,576 个位置的上下文。不同请求排队执行。切模会清空会话内存。启用下文的本地缓存后，可以在再次切入时复用工具定义和用户首条消息之前的系统提示。
 
 使用 [DealignAI 的 Kimi K3.1 Pro JANGT 权重](https://huggingface.co/dealignai/Kimi-K3.1-Pro-CYBER-JANGT/tree/806d2d0c1b9ec5c0fb3e8001f6b20bfe09b911ac)，格式为 `jangt_l12_v2_ragged`。计算参考该版本的 [JANGT 位流和码本](https://huggingface.co/dealignai/Kimi-K3.1-Pro-CYBER-JANGT/blob/806d2d0c1b9ec5c0fb3e8001f6b20bfe09b911ac/runtime/cuda_jangt/jangt_ext.py)、[专家投影与 SiTU](https://huggingface.co/dealignai/Kimi-K3.1-Pro-CYBER-JANGT/blob/806d2d0c1b9ec5c0fb3e8001f6b20bfe09b911ac/runtime/vllm_jangt_plugin.py) 和 [SGLang Kimi K3 的潜空间归一化顺序](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/models/kimi_k3.py)。只读取 safetensors 数据。构建使用本仓库的 C++、CUDA 和 RDMA 源码，无需下载模型仓库的 Python 模块或预编译引擎。
 
@@ -17,19 +24,42 @@ Studio 中的配方为 `kimi-k31-jangt`，客户端使用别名 `kimi-k3.1-pro`�
 
 共享专家下投影按张量读取。第 54–59 和 68–70 层保留 BF16，其余 MoE 层读取 Q6。
 
-每张卡的六个 DSA 层各保留 576 个 BF16 潜向量分量和 128 个 BF16 索引分量，满容量共 8.25 GiB。KDA 的递归状态和卷积历史按检查点保存。四个长期检查点优先保留工具定义、前置系统提示和最近请求的末尾，另有四个临时检查点用于草稿回滚。一次回退同时恢复四台机器的 KDA 状态、DSA 有效长度及草稿模型的滑动窗口。
+每张卡的六个 DSA 层各保留 576 个 BF16 潜向量分量和 128 个 BF16 索引分量，满容量共 8.25 GiB。KDA 的递归状态和卷积历史按检查点保存。四个长期检查点优先保留工具定义、前置系统提示和最近请求的末尾，另有四个临时检查点用于草稿回滚。临时检查点中只保存一份完整的 KDA 状态，后续位置保留重新执行递归所需的数据。一次回退同时恢复四台机器的 KDA 状态、DSA 有效长度及草稿模型的滑动窗口。
 
-长文本连续预填充，每批最多 32 行。投影按 16 个输入和 4 个输出行分块，共享同一专家的输入可复用解码后的权重。每行保留单步路径的 FP32 乘加顺序及专家归并顺序。递归和索引按位置推进。贪心生成可由 DFlash2 每轮提出四个候选，主模型逐个验证，在第一个不一致处发出主模型的选择并回退多算的状态。采样请求直接使用主模型分布。检查点保证的是同一份量化权重下的贪心一致性。
+长文本连续预填充。纯文本段待处理位置达到 1,024 且结束位置不超过 65,536 时，前端按长度发送 128 到 512 行的批次，跨检查点保持四级流水线工作。引擎复用尚未写入的 DSA 缓存尾部作为临时空间，按专家分组执行投影，逐位置推进递归状态。小批次、空间不足或更长的上下文沿用原路径。草稿模型只需在每个保存点保留最后 1,024 个位置。
+
+加速版对大矩阵使用 BF16 Tensor Core 和 FP32 累加，另算输入的 BF16 舍入残差。Q6 和 JANGT 投影也补偿权重的第一阶舍入误差。小投影和路由计算保留 FP32 路径。所有层和专家均保留，输入和权重的低位残差相乘项省略，累加顺序也有变化。两种配方的路由和最终输出可能不同。
+
+贪心生成可由 DFlash2 每轮提出四个候选，主模型逐个验证，在第一个不一致处发出主模型的选择并回退多算的状态。采样请求直接使用主模型分布。贪心一致性在同一配方、相同的预填充状态下比较。
 
 ### 工具和系统提示缓存
 
 工具较长时，首次请求仍需计算全部输入。从第二次开始，即使 Claude Code 在用户提问之后追加一条环境信息，前面的工具和系统提示也有独立检查点。只有与新请求逐 token 匹配的前缀才能复用。新问题之后的环境信息依赖前面的计算，需要重新处理。
 
-从早期版本升级时，需要为四个工作容器增加缓存挂载，并重新安装前端服务单元。通过 `deploy.py` 创建的配方会启用 `--prefix-cache`，由每台工作机将状态保存到 `$ROOT/prefix-cache/`，目录权限为 0700。独立运行前端时默认关闭。每台最多保留两个前缀文件，分别对应工具和前置系统边界。每个边界须有 1,024 到 32,768 个 token。只有完整纯文本前缀能保存，不存用户消息、回复、原文或原始 token ID。KV 和递归状态仍可能包含系统提示信息，按本地模型缓存管理。关闭服务后删除该目录内的 `prefix-0.bin` 与 `prefix-1.bin` 可清除缓存。
+从早期版本升级时，需要为四个工作容器增加缓存挂载，并重新安装前端服务单元。通过 `deploy.py` 创建的配方会启用 `--prefix-cache`，由每台工作机将状态保存到 `$ROOT` 下对应配方的前缀目录，目录权限为 0700。独立运行前端时默认关闭。每台每个配方最多保留两个前缀文件，分别对应工具和前置系统边界。每个边界须有 1,024 到 32,768 个 token。只有完整纯文本前缀能保存，不存用户消息、回复、原文或原始 token ID。KV 和递归状态仍可能包含系统提示信息，按本地模型缓存管理。关闭服务后删除该目录内的 `prefix-0.bin` 与 `prefix-1.bin` 可清除缓存。
 
 每次恢复核对输入 token 序列摘要、模型清单、引擎二进制和各分区的 SHA-256 校验。任一台缺失或校验失败就放弃该长度的缓存，尝试更短的共同边界或重新计算。旧模型或旧程序生成的状态不会复用。前端 `/metrics` 的 `mirage_k31_prefix_disk_*` 计数器分别记录成功恢复次数、恢复的 token 总量、写入次数和失败次数。
 
-### 2026-12-13 长提示对照
+### 2026-12-13 加速配方实测
+
+四台 GB10，版本 `3bb2be77`，DFlash2 打开，通用温控 `dda71176`。服务就绪后单请求执行，切模用时 117.1 秒，另计。下表的冷速度按输入 token 数除以服务端首 token 时间计算，内存和磁盘命中数都为零。
+
+| 冷请求 | 输入 token | 服务端首 token | 冷速度 | 客户端 |
+|---|---:|---:|---:|---|
+| Claude Code 默认工具集 | 13,861 | 121.75 s | 113.84 tok/s | 全程 124.48 s，正确返回 3 |
+| 三处库存检索 | 16,384 | 123.05 s | 133.15 tok/s | 首字 123.08 s，133.12 tok/s，三个值全对 |
+
+这是 Mac 上 Claude Code 2.1.283 直接发起的请求。空目录、20 个内建工具、无第三方 MCP，工具未实际执行。重复请求命中 13,860 个 token，服务端首 token 0.59 秒，客户端全程 3.28 秒。新进程换一个问题后，13,867 个输入中命中 11,952 个，重算 1,915 个。服务端首 token 36.69 秒，客户端全程 39.29 秒，正确返回 5。
+
+两组冷请求在四机均恢复至满频上限后分别开始。最高主板采样为 87.8°C，最低可用内存 8.08 GiB。最低值离 8 GiB 余量要求很近，测试时没有其他 GPU 任务。Studio 的主板温度告警阈值为 85°C，测试中触发过告警。冷速度随长度、散热和起始温度变化，以上两次测量不能外推到短输入、连续高负载或百万 token。
+
+同一条 43 token 的 Python 代码，热缓存普通贪心为 2.01 tok/s，DFlash2 为 4.41 tok/s，接受了 36 个草稿中的 34 个。输出与冷请求及普通贪心逐字一致。
+
+前一版加速引擎在两轮持续负载下，同一检索题客户端速度为 98.24 和 97.26 tok/s，最高采样分别为 89.2°C 和 88.5°C。新版将相邻四个线程的权重读取合并。来自第 1 层的 84 个专家覆盖全部五种位宽，优化前后两次投影的输出逐字节相同。新旧整机测试时温度和频率也有变化，不能把全部增益归给一个内核。
+
+数值和回答抽查有局限。对上一版加速引擎与 FP32 配方使用相同提问，4,397 token 检索都答对。两版都算出了嵌套函数的结果 64，也都违反了只回一个整数的格式要求。要求找第一个重复元素时，FP32 版生成了对数时间的二分查找，加速版生成的代码在命中后向左扫描。明确指定最坏 O(log n) 后，加速版使用了对数时间算法。有限样本无法证明两种计算方式在所有任务上质量相同。
+
+### 2026-12-13 早期 FP32 长提示对照
 
 同一套四机，逐条通过 Mirage 网关发送 Anthropic 流式请求。首字时间从客户端发送请求开始，到第一个非空文本增量为止。冷速度按未命中的输入 token 数除以服务端计算首 token 的时间。两版的模型权重、上下文容量和工具定义相同。下表为单次测量。
 
@@ -56,12 +86,19 @@ Studio 中的配方为 `kimi-k31-jangt`，客户端使用别名 `kimi-k3.1-pro`�
 
 重启后复用的是本次测试运行留下的同一组工具和系统提示。不同客户端版本、插件、MCP 和项目设置可能改变前缀。第一次使用自己的工具集仍可能要等几分钟。四机此次缓存合计约 1.57 GiB，每台约 382–409 MiB。长提示测试期间可用内存最低采样约 8.46 GiB。温控守护全程开启，持续运行时各机频率不同。第一台主板温度最高采样为 89.6°C，超过 89°C 目标后自动降频并回落。
 
-正式路径保留标量实现的 FP32 累加顺序。8 个真实层通过混合批量与逐行执行的逐字节对照。试验过的 W8A16 路径将输入取整到 BF16，在第 1 层 Q 投影的 196,608 个 BF16 输出中有 83,755 个与原路径不同，因此未启用。
+当时使用的路径保留标量实现的 FP32 累加顺序。8 个真实层通过混合批量与逐行执行的逐字节对照。试验过的 W8A16 路径将输入取整到 BF16，在第 1 层 Q 投影的 196,608 个 BF16 输出中有 83,755 个与原路径不同，因此未启用。
 
-以下命令在网关已有 Kimi 服务时复测源码、重复请求和续聊。加 `--request` 可以提供本地 Anthropic 请求 JSON，并通过 `--follow-up` 指定续聊内容。脚本不执行模型请求的工具，运行时请让网关保持空闲。
+以下命令在网关已有 Kimi 服务时复测源码、重复请求和续聊。环境变量 `KIMI_MODEL` 应与已激活的客户端别名一致，默认使用 `kimi-k3.1-pro`。加 `--request` 可以提供本地 Anthropic 请求 JSON，并通过 `--follow-up` 指定续聊内容。脚本不执行模型请求的工具，运行时请让网关保持空闲。
 
 ```bash
 python3 experiments/kimi_k31/benchmark_prefill.py --url "$ANTHROPIC_BASE_URL" --key-file "$TENANT_KEY_FILE"
+```
+
+单独复测 16K 冷请求时，在前端机器的 `$ROOT` 下运行下列命令。脚本使用本地分词表生成恰好 16,384 个输入 token 的库存表，校验三处检索结果、实际输入数和缓存命中数。网关首字按第一个非空文本增量计时。重复同一请求会命中缓存，脚本将拒绝该次测量，可先发一条无关的短问题再测。
+
+```bash
+KIMI_MODEL=kimi-k3.1-pro-fast python3 experiments/kimi_k31/benchmark_prefill.py \
+  --needle raw --url "$ANTHROPIC_BASE_URL" --key-file "$TENANT_KEY_FILE"
 ```
 
 ### 2026-12-13 首次四机验收
@@ -104,9 +141,9 @@ rsync -aR --exclude 'k31_*' --exclude '__pycache__' --exclude '*.o' \
 cd "$ROOT"
 # 在 rank 0 编译后分发同一份引擎。四台的目录须提前建好。
 if [ "$RANK" = 0 ]; then
-    make -C experiments/kimi_k31 -B k31_stage k31_vision
+    make -C experiments/kimi_k31 -B k31_stage k31_stage_tensor k31_vision
     for host in node-1 node-2 node-3; do
-        scp experiments/kimi_k31/k31_stage "$host:$ROOT/experiments/kimi_k31/"
+        scp experiments/kimi_k31/k31_stage experiments/kimi_k31/k31_stage_tensor "$host:$ROOT/experiments/kimi_k31/"
     done
 fi
 python3 experiments/kimi_k31/fetch.py "$RANK" raw
@@ -118,6 +155,8 @@ python3 experiments/kimi_k31/deploy.py check --root "$ROOT" --rank "$RANK"
 ### 接入 Mirage Studio
 
 前端主机和 Hub 需要能通过已验证主机密钥的 SSH 访问其他节点。可选的 `$ROOT/stage_hosts` 使用 OpenSSH known_hosts 格式。以下操作一次性创建四个独立容器和前端服务。容器使用本地已有的 Ubuntu 24.04 ARM64 运行环境，只需系统动态库、Shell 和 NVIDIA 容器支持。挂载本机的 CUDA 库、只读数据和刚编译的程序。二进制激活通过无日志的私有管道传递。
+
+下文示例安装默认配方。要安装加速版，给 `deploy.py` 的 `check`、`worker`、`unit` 和 `register` 子命令分别加上 `--tensor`。安装两套时共用原有的 `raw` 目录。
 
 每台执行一次，`IMAGE` 设为该节点已有的运行镜像。
 
@@ -140,13 +179,14 @@ python3 experiments/kimi_k31/deploy.py register --root "$ROOT" \
   --hosts node-0 node-1 node-2 node-3 --control http://10.0.0.2:18980
 ```
 
-在 Studio 的模型列表中激活 `kimi-k31-jangt`。等待四个容器都运行且健康检查通过。需要回退时在同一列表激活之前的配方，例如 `glm53-fp8`。请通过 Studio 切模，避免手动并行启动两套常驻权重。
+在 Studio 的模型列表中激活 `kimi-k31-jangt` 或 `kimi-k31-jangt-tensor`。等待四个容器都运行且健康检查通过。需要回退时在同一列表激活之前的配方，例如 `glm53-fp8`。请通过 Studio 切模，避免手动并行启动两套常驻权重。
 
 ### 客户端与验收
 
 ```bash
 export ANTHROPIC_BASE_URL=http://10.0.0.2:18970
-export ANTHROPIC_MODEL=kimi-k3.1-pro
+export ANTHROPIC_MODEL=kimi-k3.1-pro  # 加速版填 kimi-k3.1-pro-fast
+export KIMI_MODEL="$ANTHROPIC_MODEL"
 export ANTHROPIC_API_KEY="$(cat "$TENANT_KEY_FILE")"
 claude --model "$ANTHROPIC_MODEL"
 python3 experiments/kimi_k31/smoke.py --url "$ANTHROPIC_BASE_URL" --key-file "$TENANT_KEY_FILE"
@@ -166,6 +206,8 @@ make -C experiments/kimi_k31 k31_attention
 experiments/kimi_k31/k31_attention raw 3 /tmp/k31-tail.f32 1048576 --tail
 python3 experiments/kimi_k31/stage_test.py 1
 python3 experiments/kimi_k31/prefix_test.py 1
+# 默认 FP32 引擎的批量与逐行一致性
+python3 experiments/kimi_k31/cold_test.py 3 4
 python3 experiments/kimi_k31/verify_stage.py 0 1 3
 python3 experiments/kimi_k31/verify_vision.py raw /tmp/k31-vision.f32 --generate
 

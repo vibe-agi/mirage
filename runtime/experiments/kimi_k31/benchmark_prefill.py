@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import random
 import time
 import urllib.request
 from pathlib import Path
@@ -16,7 +17,56 @@ def fixture():
     return {"messages": [{"role": "user", "content": text}]}
 
 
-def measure(url, key, request):
+def needle(raw):
+    """16,384 tokens with unique records at three depths, including chat formatting."""
+    from chat import Prompt
+    from tokenizer import Tokenizer
+
+    tok = Tokenizer(raw)
+    rng = random.Random(816)
+    rows = [(f"warehouse_{i:04}", rng.randrange(1000000, 9999999)) for i in range(2048)]
+    indices = [47, 16384 // 28, 16384 // 14]
+    wanted = " ".join(str(rows[i][1]) for i in indices)
+    start = (
+        "Read the following inventory records. Return only the numbers for the three IDs "
+        "requested after the records, in the specified order, separated by spaces.\n"
+    )
+    end = (
+        "\nFind "
+        + ", ".join(rows[i][0] for i in indices)
+        + ". No explanation. Output numbers only."
+    )
+
+    def payload(n, extra=""):
+        text = start + "".join(f"{k} -> {v}\n" for k, v in rows[:n]) + extra + end
+        return {"messages": [{"role": "user", "content": text}], "max_tokens": 30}
+
+    def length(body):
+        return len(Prompt(tok, body).ids)
+
+    lo, hi = 1, len(rows)
+    while lo + 1 < hi:
+        mid = (lo + hi) // 2
+        if length(payload(mid)) <= 16384:
+            lo = mid
+        else:
+            hi = mid
+    if lo > max(indices):
+        for size in range(64):
+            extra = "".join(" " + str((j * 7) % 10) for j in range(size // 2)) + (
+                ":" if size % 2 else ""
+            )
+            body = payload(lo, extra)
+            if length(body) == 16384:
+                return body, wanted
+        for size in range(64):
+            body = payload(lo, " note" * size)
+            if length(body) == 16384:
+                return body, wanted
+    raise RuntimeError("unexpected tokenizer for the 16K test")
+
+
+def measure(url, key, request, *, cold_size=None):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     headers = {
         "x-api-key": key,
@@ -78,6 +128,16 @@ def measure(url, key, request):
     count, cached = map(
         int, [delta("prompt_tokens_total"), delta("cached_tokens_total")]
     )
+    if cold_size and (
+        "mirage_cached_tokens_total" not in before
+        or "mirage_cached_tokens_total" not in after
+        or cached
+        or delta("k31_prefix_disk_tokens_total")
+        or count != cold_size
+    ):
+        raise RuntimeError(
+            f"invalid cold measurement: expected {cold_size}, got {count}, cached {cached}"
+        )
     server = delta("time_to_first_token_seconds_sum")
     print(
         json.dumps(
@@ -88,6 +148,10 @@ def measure(url, key, request):
                 "computed": count - cached,
                 "output": int(delta("generation_tokens_total")),
                 "ttft_s": round(first - start, 3),
+                "server_ttft_s": round(server, 3),
+                "cold_client_tps": round(count / (first - start), 2)
+                if not cached
+                else None,
                 "total_s": round(end - start, 3),
                 "effective_prefill_tps": round((count - cached) / server, 2)
                 if server and count - cached > 1
@@ -112,7 +176,27 @@ if __name__ == "__main__":
     )
     ap.add_argument("--follow-up", default="And v1? Just the number.")
     ap.add_argument("--max-tokens", type=int, default=12)
+    ap.add_argument(
+        "--needle",
+        type=Path,
+        metavar="RAW",
+        help="Check a cold 16K retrieval through the gateway",
+    )
     args = ap.parse_args()
+    if args.needle:
+        if args.request:
+            ap.error("--needle does not use an external request")
+        body, wanted = needle(args.needle)
+        answer = measure(
+            args.url.rstrip("/"),
+            args.key_file.read_text().strip(),
+            body,
+            cold_size=16384,
+        )
+        if answer.strip() != wanted:
+            raise RuntimeError(f"retrieval mismatch, expected {wanted}")
+        print("16K retrieval PASS")
+        raise SystemExit(0)
     body = json.loads(args.request.read_text()) if args.request else fixture()
     body["max_tokens"] = args.max_tokens
     origin = args.url.rstrip("/")
