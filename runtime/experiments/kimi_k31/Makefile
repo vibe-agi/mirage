@@ -30,10 +30,12 @@ kda.o: $(GLM)/cuda/kda.cu
 	$(NVCC) $(K31_FLAGS) -I$(GLM)/include -c $< -o $@
 k31_attention: attention_test.cu $(GPU_HEADERS) kda.o
 	$(NVCC) $(K31_FLAGS) -I$(GLM)/include $< kda.o -o $@
-k31_stage: stage.cu prefix.cuh $(GLM)/include/mirage/backends/glm53_flash/media_core.h batch.cuh grouped.cuh dflash.cuh block.cuh $(GPU_HEADERS) kda.o
-	$(NVCC) $(K31_FLAGS) -I$(GLM)/include $< kda.o -lcublas -o $@
+span.o: $(GLM)/cuda/span.cu
+	$(NVCC) $(K31_FLAGS) -I$(GLM)/include -c $< -o $@
+k31_stage: stage.cu cold.cuh cold_moe.cuh cold_projection.cuh cold_attention.cuh span.o prefix.cuh $(GLM)/include/mirage/backends/glm53_flash/media_core.h batch.cuh grouped.cuh dflash.cuh block.cuh $(GPU_HEADERS) kda.o
+	$(NVCC) $(K31_FLAGS) -I$(GLM)/include $< kda.o span.o -lcublas -o $@
 k31_vision: vision.cu resident.cuh moe_gpu.cuh $(HEADERS)
 	$(NVCC) $(K31_FLAGS) $< -lcublas -o $@
 
 clean:
-	rm -f k31_probe k31_probe_cuda k31_probe_ring k31_test kda.o k31_attention k31_stage k31_vision
+	rm -f k31_probe k31_probe_cuda k31_probe_ring k31_test kda.o span.o k31_attention k31_stage k31_vision

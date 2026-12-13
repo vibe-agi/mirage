@@ -80,7 +80,7 @@ class Worker:
         return [anchor + 1, anchor + 2, 2, 1]
 
     def forward(self, data, n, pos, mode):
-        assert self.pos == pos and 1 <= n <= 32
+        assert self.pos == pos and 1 <= n <= 768
         self.modes.append((mode, pos, n))
         self.pos += n
         if mode in ("G", "V"):

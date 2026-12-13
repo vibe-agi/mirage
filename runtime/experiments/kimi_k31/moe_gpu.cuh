@@ -76,6 +76,8 @@ __global__ void linear(const T* weights, const float* scale, const float* x, flo
 // Each lane keeps a short list. Repeated warp maxima select the same
 // 16 IDs as a stable descending sort. Bias only affects rank.
 __global__ void select_top(const float* logits, const float* bias, Route* out, int* invalid = nullptr) {
+  logits += blockIdx.x * experts;
+  out += blockIdx.x * top;
   static_assert(experts >= threads);
   __shared__ float keys[experts], probs[experts], winners[warps];
   __shared__ int ids[warps];

@@ -1,6 +1,7 @@
 // Persistent CUDA pipeline stage. The parent sends one command at a time
 // on private pipes. No rank receives checkpoint code or executable payloads.
 #include "prefix.cuh"
+#include "cold.cuh"
 #include <iostream>
 #include <memory>
 
@@ -96,6 +97,56 @@ struct Stage {
     cast(head->embed + size_t(id) * hidden, work.frame, hidden);
     checked(cudaGetLastError());
     checked(cudaMemcpy(dest, work.frame, hidden * sizeof(float), cudaMemcpyDeviceToHost));
+  }
+  // No persistent scratch reservation. Only address space beyond the end
+  // of this input may be used. Saved checkpoints reference earlier rows.
+  bool bulk(const float* input, float* out, int n, bool capture) {
+    if (n < 64 || n % 32 || n > 768 || pos + n > 65536)
+      return false;
+    BF* unused = nullptr;
+    for (auto& l : stack)
+      if (l.dsa) {
+        unused = l.dsa->kv;
+        break;
+      }
+    if (!unused)
+      return false;
+    capture = capture && taps;
+    int offset = (pos + n + 1) & ~1;
+    if (offset >= cap)
+      return false;
+    size_t bytes = size_t(cap - offset) * kv_width * sizeof(BF);
+    // Bound the peak expert tile and projection buffers before touching state.
+    size_t peak = size_t(n) * (frame_size(end) + (capture ? tap_width : 0) + 2 * hidden) * 4 +
+                  size_t(n) * 520000 + (144ull << 20);
+    if (bytes < peak)
+      return false;
+    Workspace temp{reinterpret_cast<uint8_t*>(unused + size_t(offset) * kv_width), bytes};
+    ColdBlock cb(temp, n, end, capture);
+    checked(cudaMemcpy2D(cb.frames, cb.ld * 4, input, width(begin, capture) * 4, frame_size(begin) * 4, n,
+                         cudaMemcpyHostToDevice));
+    if (capture && taps_before(begin))
+      checked(cudaMemcpy2D(cb.features, tap_width * 4, input + frame_size(begin), width(begin, true) * 4,
+                           taps_before(begin) * hidden * 4, n, cudaMemcpyHostToDevice));
+    for (auto& l : stack)
+      cb.step(l, work, pos);
+    if (draft) {
+      if (capture) {
+        draft->append(cb.features, pos, n);
+        valid_draft = std::min(draft_window, valid_draft + n);
+      } else
+        valid_draft = 0;
+    }
+    checked(cudaGetLastError());
+    if (out) {
+      checked(cudaMemcpy2D(out, width(end, capture) * 4, cb.frames, cb.ld * 4, cb.ld * 4, n,
+                           cudaMemcpyDeviceToHost));
+      if (capture && taps_before(end))
+        checked(cudaMemcpy2D(out + cb.ld, width(end, true) * 4, cb.features, tap_width * 4,
+                             taps_before(end) * hidden * 4, n, cudaMemcpyDeviceToHost));
+    }
+    pos += n;
+    return true;
   }
   void step(const float* input, float* out, bool logits, int count, bool capture) {
     if (pos + count > cap)
@@ -225,7 +276,7 @@ int main(int argc, char** argv) try {
       reply(stage.pos, Vec(guesses.begin(), guesses.end()));
       continue;
     } else if (op == 'E') {
-      if (!(in >> n) || n < 1 || n > 256)
+      if (!(in >> n) || n < 1 || n > 1024)
         throw std::invalid_argument("bad embedding count");
       std::vector<int32_t> ids(n);
       read_buffer(ids);
@@ -243,12 +294,15 @@ int main(int argc, char** argv) try {
         op = 'F';
       if (op == 'p')
         op = 'P';
-      if (!(in >> p >> n) || p != stage.pos || n < 1 || n > 256 || p + n > stage.cap)
+      if (!(in >> p >> n) || p != stage.pos || n < 1 || n > 768 || p + n > stage.cap)
         throw std::runtime_error("invalid forward position or length");
       Vec x(n * stage.width(stage.begin, capture));
       read_buffer(x);
       Vec y(op == 'F' ? n * stage.width(stage.end, capture) : op == 'G' ? vocab : 0);
-      for (int i = 0; i < n;) {
+      int done = 0;
+      if (op != 'G' && stage.bulk(x.data(), op == 'F' ? y.data() : nullptr, n / 32 * 32, capture))
+        done = n / 32 * 32;
+      for (int i = done; i < n;) {
         int count = n - i >= large_batch ? large_batch : n - i >= small_batch ? small_batch : 1;
         bool last = op == 'G' && i + count == n;
         float* dest =

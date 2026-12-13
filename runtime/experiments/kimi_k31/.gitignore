@@ -13,3 +13,4 @@ kda.o
 *.f32
 __pycache__/
 hf-manifest.json
+span.o

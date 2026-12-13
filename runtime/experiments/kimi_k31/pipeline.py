@@ -23,6 +23,7 @@ DRAFT = 4
 DRAFT_WINDOW = 1024
 PREFILL_BATCH = 4
 LONG_BATCH = 32
+BULK_BATCH = 512
 CUTS = (0, 24, 48, 72, LAYERS)
 
 
@@ -347,6 +348,9 @@ class Pipeline:
         start = len(self.history)
         n = point - start
         stride = LONG_BATCH if n >= 384 else (PREFILL_BATCH if n >= 16 else 1)
+        if n >= 1024 and point <= 65536:
+            stride = min(BULK_BATCH, max(128, n // 12 // 32 * 32))
+        blocksize = max(stride, 128)
         tip = None
         logits = None
         queue = deque()
@@ -379,19 +383,28 @@ class Pipeline:
         with self.transaction():
 
             def fetch(first):
-                stop = min(point, first + 128)
+                stop = min(point, first + blocksize)
                 if finish and stop == point:
                     stop += 1
                 return self.workers[-1].submit(
                     self.stages[-1].embed, prompt[first:stop]
                 )
 
-            prefetched = fetch(start)
-            for block in range(start, point, 128):
-                data = memoryview(prefetched.result())
-                if block + 128 < point:
-                    prefetched = fetch(block + 128)
-                stop = min(point, block + 128)
+            blocks = iter(range(start, point, blocksize))
+            ahead = deque()
+
+            def prefetch():
+                first = next(blocks, None)
+                if first is not None:
+                    ahead.append((first, fetch(first)))
+
+            for _ in range(4 if stride > 32 else 2):
+                prefetch()
+            while ahead:
+                block, job = ahead.popleft()
+                data = memoryview(job.result())
+                prefetch()
+                stop = min(point, block + blocksize)
                 for pos in range(block, stop, stride):
                     count = min(stride, stop - pos)
                     offset = (pos - block) * HIDDEN * 4
@@ -411,13 +424,13 @@ class Pipeline:
                     if tip is not None:
                         last = data[(point - block) * HIDDEN * 4 :]
                         queue.append((point + 1, self._submit(last, point, 1, True)))
-                    if len(queue) >= 8:
+                    if len(queue) >= (5 if stride > 32 else 8):
                         consume()
                     if pending_error is not None:
                         break
                 if pending_error is not None:
-                    if block + 128 < point:
-                        prefetched.result()
+                    for _, waiting in ahead:
+                        waiting.result()
                     break
             while queue:
                 consume()

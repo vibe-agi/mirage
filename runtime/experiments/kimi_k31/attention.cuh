@@ -166,7 +166,9 @@ __global__ void attention_scores(const float* q, const float* latent_q, const BF
   if (lane == 0)
     score[h * window + j] = sum * rsqrtf(float(dim + rope));
 }
-__global__ void softmax_heads(float* score, int n) {
+__global__ void softmax_heads(float* score, int n, int start = -1) {
+  if (start >= 0)
+    n = min(n, start + int(blockIdx.x) / heads + 1);
   __shared__ float maximum[threads];
   float* p = score + blockIdx.x * window;
   float mx = -INFINITY;
