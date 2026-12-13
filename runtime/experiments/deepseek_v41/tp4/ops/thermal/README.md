@@ -11,6 +11,7 @@ Brief spikes between samples remain possible.
 | Sampling | Every 5 s when cool. Every second while capped, at 80°C on either sensor, after a board rise of 2°C per reading, or on a missed board reading. |
 | Early response | Trim 100 MHz per hot sample down to 2000 MHz at 85.5°C and rising, or at 86°C. At or below 2000 MHz trim another 50 MHz if still rising at or above 86°C. |
 | 30 s averages | Targets of 86°C board and 85°C GPU. Trim 50 MHz at the target or 100 MHz at 2°C above it. Raise by 50 MHz when cool by 3°C. |
+| Sustained cooling | When both sensors stay at least 6°C below target, raise by 50, 100, 150 then 200 MHz per 10 s. A rebound or a missing sample resets the step. Emergency holds take priority. |
 | Emergency | At 88°C board or 90°C GPU, cut at least 200 MHz down to the floor and cap at 2000 MHz. Hold off on raises for 60 s. |
 | Sensor failure | After 30 s without either temperature, cap at 2000 MHz. Service exit restores the ceiling. |
 

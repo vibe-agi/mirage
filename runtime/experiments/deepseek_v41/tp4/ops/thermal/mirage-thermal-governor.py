@@ -5,7 +5,7 @@ Each host observes its own hottest ACPI zone and GPU sensor. Sample every
 5 s when cool and every second near the target or on a rapid rise. Trim
 early on a rising board, including below 2000 MHz if it keeps heating.
 Use 30 s averages for sustained load and return the clock in 50 MHz steps
-once cool. Emergency readings act immediately and prevent raises for 60 s.
+once cool, up to 200 MHz after sustained cooling. Emergency readings act immediately and prevent raises for 60 s.
 Loss of both sensors for 30 s caps the clock. On exit restore the ceiling.
 --dry-run records decisions without setting clocks.
 """
@@ -42,6 +42,8 @@ class Controller:
         self.hold_until = float("-inf")
         self.last_good = None
         self.next_trim = float("-inf")
+        self.cool_since = None
+        self.raise_step = self.step
         self.last_board = None
 
     def _set(self, new, reason):
@@ -63,6 +65,14 @@ class Controller:
 
     def update(self, t, board, gpu):
         """One reading at time t (seconds); board / gpu in C or None when unreadable."""
+        # Increase the recovery step only on consecutive cool periods on this
+        # host. Hot readings, a missing sample or a long gap cancel the ramp.
+        cold = (self.cap < self.ceil and t >= self.hold_until and board is not None and gpu is not None
+                and board <= self.tb - 6 and gpu <= self.tg - 6)
+        if not cold or self.last_good is None or t - self.last_good > 5.5:
+            self.cool_since, self.raise_step = None, self.step
+        if cold and self.cool_since is None:
+            self.cool_since = t
         previous = self.last_board
         if board is not None:
             self.last_board = board
@@ -92,6 +102,12 @@ class Controller:
                 self.next_trim = t + self.trim_cooldown_s
                 self.samples, self.period_start = [], t
                 return self._set(new, "early trim at board %.1f C (target %.1f C)" % (board, self.tb))
+        if cold and t - self.cool_since >= 10:
+            step = self.raise_step
+            self.raise_step = min(self.emerg_step, step + self.step)
+            self.cool_since = self.period_start = t
+            self.samples = []
+            return self._set(self.cap + step, "cool for 10 s -> +%d MHz" % step)
         if self.period_start is None:
             self.period_start = t
         self.samples.append((board, gpu))
@@ -110,6 +126,7 @@ class Controller:
             return self._set(self.cap - self.step, "%s: >= target -> -%d MHz" % (what, self.step))
         cool = (b is None or b <= self.tb - self.hyst) and (g is None or g <= self.tg - self.hyst)
         if cool and t >= self.hold_until and self.cap < self.ceil:
+            self.cool_since = None
             return self._set(self.cap + self.step, "%s: cool -> +%d MHz" % (what, self.step))
         return None
 

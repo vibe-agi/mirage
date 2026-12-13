@@ -81,6 +81,33 @@ class Governor(unittest.TestCase):
         self.assertEqual(ctl.hold_until, 65)
         self.assertEqual(ctl.prepare_sample(5, 76, 70), 1)
 
+    def test_recovery_learns_only_from_continuous_cooling(self):
+        ctl = gov.Controller()
+        ctl.cap = 1450
+        for t in range(31):
+            ctl.update(t, 70, 61)
+        self.assertEqual(ctl.cap, 1450 + 50 + 100 + 150)
+        ctl.update(31, 86.2, 72)
+        self.assertEqual(ctl.cap, 1700)
+        for t in range(32, 43):
+            ctl.update(t, 72, 64)
+        self.assertEqual(ctl.cap, 1750)
+        ctl.update(49, 72, 64)
+        ctl.update(52, 72, 64)
+        ctl.update(55, None, 64)
+        ctl.update(59, 72, 64)
+        self.assertEqual(ctl.cap, 1750)
+
+    def test_recovery_honors_emergency_hold_and_ceiling(self):
+        ctl = gov.Controller()
+        ctl.update(0, 88, 72)
+        for t in range(1, 60):
+            ctl.update(t, 65, 58)
+        self.assertEqual(ctl.cap, 2000)
+        for t in range(60, 111):
+            ctl.update(t, 65, 58)
+        self.assertEqual(ctl.cap, ctl.ceil)
+
     def test_long_fill_stays_below_the_limits(self):
         ctl, s = gov.Controller(), Spark(start=75.0)
         t, peak, changes, trace = run(ctl, s, lambda t: 1.0, 60)
