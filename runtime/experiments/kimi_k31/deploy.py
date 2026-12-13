@@ -54,6 +54,7 @@ def worker(root, rank, image):
         "--name",
         name,
         "--pull=never",
+        "--init",
         "--gpus",
         "all",
         "-i",

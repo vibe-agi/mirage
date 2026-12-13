@@ -132,7 +132,13 @@ struct Batch {
       project(l.moe->up, &Scratch::input, &Scratch::b);
       for (auto& row : w)
         shared_activation<<<shared / threads, threads>>>(row.a, row.b);
-      project(l.moe->down, &Scratch::a, &Scratch::out, true);
+      if (l.moe->down)
+        project(*l.moe->down, &Scratch::a, &Scratch::out, true);
+      else {
+        project(l.moe->down_full, &Scratch::a, &Scratch::b);
+        for (auto& row : w)
+          residual_add<<<hidden / threads, threads>>>(row.out, row.b, false);
+      }
     } else {
       project(l.dense->gate, &Scratch::input, &Scratch::a);
       project(l.dense->up, &Scratch::input, &Scratch::b);

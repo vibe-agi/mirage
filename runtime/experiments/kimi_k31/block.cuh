@@ -37,19 +37,31 @@ __global__ void choose_experts(const ResidentExpert* all, const Route* routes, R
   int j = threadIdx.x;
   live[j] = all[routes[j].id];
 }
+__global__ void residual_add(float* dst, const float* x, bool fresh) {
+  int i = blockDim.x * blockIdx.x + threadIdx.x;
+  dst[i] = fresh ? x[i] : dst[i] + x[i];
+}
+
 struct Routed {
   Linear router, compress, expand;
   const float *bias, *norm;
   const ResidentExpert* tables;
-  Six gate, up, down;
+  Six gate, up;
+  std::optional<Six> down;
+  Linear down_full;
   explicit Routed(const Shard& f)
       : router(f, "block_sparse_moe.gate", experts, hidden),
         compress(f, "block_sparse_moe.routed_expert_down_proj", latent, hidden),
         expand(f, "block_sparse_moe.routed_expert_up_proj", hidden, latent),
         gate(f, "block_sparse_moe.shared_experts.gate_proj", shared, hidden),
-        up(f, "block_sparse_moe.shared_experts.up_proj", shared, hidden),
-        down(f, "block_sparse_moe.shared_experts.down_proj", hidden, shared) {
+        up(f, "block_sparse_moe.shared_experts.up_proj", shared, hidden) {
     std::string base = "block_sparse_moe.";
+    // Nine layers in the pinned checkpoint retain a BF16 shared down projection.
+    const auto name = base + "shared_experts.down_proj";
+    if (f.has(name + ".q6_packed"))
+      down.emplace(f, name, hidden, shared);
+    else
+      down_full = Linear(f, name, hidden, shared);
     bias = f.get<float>(base + "gate.e_score_correction_bias", {experts});
     norm = f.arena.upload(floats(f.r, f.root + base + "routed_expert_norm.weight", {latent}, "BF16"));
     base += "experts.";
@@ -97,7 +109,12 @@ struct Routed {
     gate(x, w.a);
     up(x, w.b);
     shared_activation<<<shared / threads, threads>>>(w.a, w.b);
-    down(w.a, y, true);
+    if (down)
+      (*down)(w.a, y, true);
+    else {
+      down_full(w.a, w.b);
+      residual_add<<<hidden / threads, threads>>>(y, w.b, false);
+    }
   }
 };
 
@@ -139,10 +156,6 @@ __global__ void residual_mix(const float* frame, const float* scores, int count,
     denom += p;
   }
   out[i] = sum / denom;
-}
-__global__ void residual_add(float* dst, const float* x, bool fresh) {
-  int i = blockDim.x * blockIdx.x + threadIdx.x;
-  dst[i] = fresh ? x[i] : dst[i] + x[i];
 }
 
 struct Residual {
