@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 67ed7cb..1b0057c 100644
+index 67ed7cb..663d4bb 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -569,7 +569,7 @@ dgpp_set_common(dgpp_models_dsv41)
@@ -20,7 +20,15 @@ index 67ed7cb..1b0057c 100644
    target_include_directories(dgpp_bus SYSTEM PUBLIC ${IBVERBS_INCLUDE_DIR})
    dgpp_set_common(dgpp_bus)
  
-@@ -1167,6 +1167,12 @@ add_executable(unit_tests
+@@ -1118,6 +1118,7 @@ add_executable(unit_tests
+   tests/unit/sampler_test.cpp
+   tests/unit/tool_parser_test.cpp
+   tests/unit/ergo_text_test.cpp
++  tests/unit/kv_pool_oom_test.cpp
+   tests/unit/minimax_tool_test.cpp
+   tests/unit/inkling_tool_test.cpp
+   tests/unit/json_call_grammar_test.cpp
+@@ -1167,6 +1168,12 @@ add_executable(unit_tests
    tests/unit/nvfp4_quant_test.cpp
    tests/unit/verify_schedule_test.cpp
    tests/unit/lookup_draft_test.cpp
@@ -33,7 +41,7 @@ index 67ed7cb..1b0057c 100644
    src/core/trace.cpp)
  target_include_directories(unit_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
  target_link_libraries(unit_tests PRIVATE CUDA::cudart dgpp_loaders dgpp_adapters
-@@ -1174,13 +1180,13 @@ target_link_libraries(unit_tests PRIVATE CUDA::cudart dgpp_loaders dgpp_adapters
+@@ -1174,13 +1181,13 @@ target_link_libraries(unit_tests PRIVATE CUDA::cudart dgpp_loaders dgpp_adapters
                                          dgpp_models_glm4
                                          dgpp_models_glm_dsa dgpp_models_dsv41 dgpp_models_dsv4 dgpp_models_mimo
                                          dgpp_models_dory dgpp_models_minimax dgpp_models_inkling2
@@ -49,7 +57,7 @@ index 67ed7cb..1b0057c 100644
  
  # The vLLM YaRN oracle, offline (2026-09-19): tests/python/qwen_yarn_oracle.py
  # --emit records the recipe's rope goldens — the YaRN table, the attention
-@@ -2988,7 +2994,7 @@ add_test(NAME packq_gemv_test COMMAND packq_gemv_test)
+@@ -2988,7 +2995,7 @@ add_test(NAME packq_gemv_test COMMAND packq_gemv_test)
  set_tests_properties(packq_gemv_test PROPERTIES SKIP_RETURN_CODE 2)
  add_executable(ergo_kernels_test tests/cuda/ergo_kernels_test.cu)
  target_include_directories(ergo_kernels_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -1017,7 +1025,7 @@ index 06bdd19..131f5a9 100644
      }
      const auto t2 = std::chrono::steady_clock::now();
 diff --git a/src/engine/boundary_reducer.hpp b/src/engine/boundary_reducer.hpp
-index 36d3adf..c57a375 100644
+index 36d3adf..a4c78a1 100644
 --- a/src/engine/boundary_reducer.hpp
 +++ b/src/engine/boundary_reducer.hpp
 @@ -25,6 +25,7 @@ struct BoundaryReducer {
@@ -1040,6 +1048,18 @@ index 36d3adf..c57a375 100644
  
    // Measurement interface (2026-09-09, the Qwen plan's Q0): one extra collective
    // of `rows x cols` bf16 over a scratch buffer nobody reads, issued right
+@@ -87,6 +93,11 @@ struct BoundaryReducer {
+   // sliced GR gate would add per site. Default: nothing. Implementations
+   // clamp the element count to their latency slot.
+   virtual void probe(int /*rows*/, int /*cols*/) {}
++
++  // Lockstep boolean AND consensus across all TP ranks when the model stream
++  // and collective bus are quiescent (e.g., rare lazy-KV VMM growth boundary).
++  // Returns true iff every rank passed local_ok == true.
++  virtual bool all_ok(bool local_ok) { return local_ok; }
+ };
+ 
+ }  // namespace dgpp
 diff --git a/src/engine/dspark_adapter.hpp b/src/engine/dspark_adapter.hpp
 new file mode 100644
 index 0000000..04fc1cd
@@ -2886,10 +2906,22 @@ index 0000000..f249356
 +
 +}  // namespace dgpp
 diff --git a/src/engine/eager_engine.hpp b/src/engine/eager_engine.hpp
-index c9ab38d..23abdae 100644
+index c9ab38d..1153fd5 100644
 --- a/src/engine/eager_engine.hpp
 +++ b/src/engine/eager_engine.hpp
-@@ -455,6 +455,9 @@ class EagerEngineAdapter : public sched::SchedulerEngine {
+@@ -82,6 +82,11 @@ class EagerEngineAdapter : public sched::SchedulerEngine {
+   int64_t pool_blocks_in_use() const override {
+     return model_->kv_blocks_in_use();
+   }
++  int64_t pool_blocks_backed() const override {
++    if constexpr (requires { model_->kv_blocks_backed(); })
++      return model_->kv_blocks_backed();
++    return model_->kv_blocks_total();
++  }
+   int64_t blocks_for_tokens(int64_t tokens) const override {
+     return model_->kv_blocks_for_tokens(tokens);
+   }
+@@ -455,6 +460,9 @@ class EagerEngineAdapter : public sched::SchedulerEngine {
    void disk_pump() override {
      if (tier_) tier_->pump();
    }
@@ -2899,7 +2931,7 @@ index c9ab38d..23abdae 100644
    std::vector<sched::SchedulerEngine::DiskCompletion> disk_poll() override {
      return tier_ ? tier_->poll() : std::vector<sched::SchedulerEngine::DiskCompletion>{};
    }
-@@ -480,6 +483,15 @@ class EagerEngineAdapter : public sched::SchedulerEngine {
+@@ -480,6 +488,15 @@ class EagerEngineAdapter : public sched::SchedulerEngine {
    void disk_adopt(bool keep) override {
      if (tier_) tier_->adopt(keep);
    }
@@ -2915,7 +2947,7 @@ index c9ab38d..23abdae 100644
    void reserve(int req, int64_t tokens) override {
      model_->session_reserve_blocks(req, tokens);
    }
-@@ -927,6 +939,7 @@ class EagerEngineAdapter : public sched::SchedulerEngine {
+@@ -927,6 +944,7 @@ class EagerEngineAdapter : public sched::SchedulerEngine {
        const auto& sp = spec_.at(static_cast<size_t>(req));
        if (sp) {
          a.depth = model_->dflash2_drafts();
@@ -3016,7 +3048,7 @@ index bb6bb09..d26a852 100644
          " other node(s); the decode graph must be kernels-only (" +
          std::to_string(host_nodes) + " host node(s) declared) — a "
 diff --git a/src/engine/graph_engine.hpp b/src/engine/graph_engine.hpp
-index accab59..465445c 100644
+index accab59..e81e06a 100644
 --- a/src/engine/graph_engine.hpp
 +++ b/src/engine/graph_engine.hpp
 @@ -9,6 +9,7 @@
@@ -3292,7 +3324,19 @@ index accab59..465445c 100644
    }
    int64_t pool_blocks_total() const override {
      return model_->kv_blocks_total();
-@@ -1819,6 +1994,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -1408,6 +1583,11 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+   int64_t pool_blocks_in_use() const override {
+     return model_->kv_blocks_in_use();
+   }
++  int64_t pool_blocks_backed() const override {
++    if constexpr (requires { model_->kv_blocks_backed(); })
++      return model_->kv_blocks_backed();
++    return model_->kv_blocks_total();
++  }
+   int64_t blocks_for_tokens(int64_t tokens) const override {
+     return model_->kv_blocks_for_tokens(tokens);
+   }
+@@ -1819,6 +1999,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    void disk_pump() override {
      if (tier_) tier_->pump();
    }
@@ -3302,7 +3346,7 @@ index accab59..465445c 100644
    std::vector<sched::SchedulerEngine::DiskCompletion> disk_poll() override {
      return tier_ ? tier_->poll() : std::vector<sched::SchedulerEngine::DiskCompletion>{};
    }
-@@ -1844,6 +2022,15 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -1844,6 +2027,15 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    void disk_adopt(bool keep) override {
      if (tier_) tier_->adopt(keep);
    }
@@ -3318,7 +3362,7 @@ index accab59..465445c 100644
  
   private:
    // The prefill's slot-side work around the model call that yields the
-@@ -1900,7 +2087,14 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -1900,7 +2092,14 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      pending_[static_cast<size_t>(req)] = -1;
      drafts_[static_cast<size_t>(req)].assign(static_cast<size_t>(depth_), -1);
      if (!lookup_hist_.empty()) lookup_hist_[static_cast<size_t>(req)].clear();
@@ -3333,7 +3377,7 @@ index accab59..465445c 100644
      live_[static_cast<size_t>(req)] = false;
      reserved_[static_cast<size_t>(req)] = false;
    }
-@@ -1909,6 +2103,11 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -1909,6 +2108,11 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    // and its device count table, the draft block's first proposal; the
    // slot goes live. The caller reseeds the live feeds after.
    int32_t open_slot_finish(int req, const std::vector<int64_t>& prompt, const typename Model::Outputs& out) {
@@ -3345,7 +3389,7 @@ index accab59..465445c 100644
      std::unique_ptr<text::GrammarState>& grammar = grammar_[static_cast<size_t>(req)];
      const bool sampled = full_path_slot(req);
      int32_t first = -1;
-@@ -1961,9 +2160,18 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -1961,9 +2165,18 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
          // The first block off the prefill's pick, eagerly (the drafter's
          // planes hold the prompt's features); argmax drafts, so the slot's
          // proposals (a previous occupant's) say "none".
@@ -3364,7 +3408,7 @@ index accab59..465445c 100644
        } else if (spec_enabled()) {
          // session_prefill filled the draft cache through the prompt. Advance
          // its one-row lag over the first generated token and pick the initial
-@@ -1977,14 +2185,15 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -1977,14 +2190,15 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
          drafts[0] = picker_->run(model_->stream(), first_draft).next;
          chain_drafts_eagerly(req);
          refresh_confidence_eagerly(req);
@@ -3387,7 +3431,7 @@ index accab59..465445c 100644
          }
        }
        reserved_[static_cast<size_t>(req)] = false;
-@@ -2071,6 +2280,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2071,6 +2285,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      const bool capped = fam.max_rows > 0;
      if (!capped) ensure_batch_graph(family);
      ++family_steps_[static_cast<size_t>(family)];
@@ -3396,7 +3440,7 @@ index accab59..465445c 100644
      // Each request's own depth, when the family and the step allow it.
      if (sched_rows_ && schedule_ && spec_enabled() && !capped && prefill_reqs.empty() && !fam.rows_totals.empty()) {
        std::vector<int> depths;
-@@ -2083,6 +2294,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2083,6 +2299,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      // either way); the whole block when any of them is fresh or sampled.
      int di = -1;
      int rows = rows_per_request_;
@@ -3404,7 +3448,7 @@ index accab59..465445c 100644
      if (schedule_ && spec_enabled()) {
        di = choose_batch_depth_option(reqs);
        // A depth-capped family: the deepest option its rows hold.
-@@ -2092,7 +2304,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2092,7 +2309,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
        ++fam.sched_hist[static_cast<size_t>(di)];
        if (sched_narrow_)
          for (const int req : reqs) drafts_avail_[static_cast<size_t>(req)] = draft_width(di);
@@ -3413,7 +3457,7 @@ index accab59..465445c 100644
      }
      if (!(schedule_ && spec_enabled()) && block_ && block_rows_budget_ > 0 && !depth_options_.empty()) {
        // The block drafter's rows budget: the family's static depth.
-@@ -2137,6 +2349,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2137,6 +2354,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
          reseed_live_feeds();
        }
      }
@@ -3421,7 +3465,7 @@ index accab59..465445c 100644
      // Launch first (the window armed behind whatever runs), settle the
      // older replay while this one runs, stage the pick's masks for it,
      // then wait for its verdict.
-@@ -2180,7 +2393,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2180,7 +2398,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
        committed += static_cast<int>(batches.back().size());
      }
      if (schedule_ && spec_enabled())
@@ -3430,7 +3474,7 @@ index accab59..465445c 100644
      return batches;
    }
  
-@@ -2199,7 +2412,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2199,7 +2417,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      for (size_t i = 0; i < reqs.size(); ++i) rows_of[static_cast<size_t>(reqs[i])] = 1 + depths[i];
      for (int q = 1; q < k; ++q)
        row0_of[static_cast<size_t>(q)] = row0_of[static_cast<size_t>(q) - 1] + rows_of[static_cast<size_t>(q) - 1];
@@ -3439,7 +3483,7 @@ index accab59..465445c 100644
      if constexpr (requires { model_->session_graph_stage_batch_rows(rows_of.data(), k); }) {
        model_->session_graph_use_batch_rows_contract(total, k, rows_per_request_);
        model_->session_graph_stage_batch_rows(rows_of.data(), k);
-@@ -2248,7 +2461,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2248,7 +2466,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
                                          row0_of[static_cast<size_t>(req)]));
        committed += static_cast<int>(batches.back().size());
      }
@@ -3448,7 +3492,7 @@ index accab59..465445c 100644
      return batches;
    }
  
-@@ -2267,6 +2480,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2267,6 +2485,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      scales.reserve(reqs.size());
      std::vector<char> whole(reqs.size(), 0);
      bool any_whole = false;
@@ -3457,7 +3501,7 @@ index accab59..465445c 100644
      for (size_t i = 0; i < reqs.size(); ++i) {
        const int req = reqs[i];
        // No confidence to schedule by (a fresh slot, or a sampled one the
-@@ -2279,16 +2494,25 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2279,16 +2499,25 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
          whole[i] = 1;
          any_whole = true;
        }
@@ -3486,7 +3530,7 @@ index accab59..465445c 100644
      if (depth_hook_) {
        total = 0;
        for (int i = 0; i < n; ++i) {
-@@ -2411,6 +2635,12 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2411,6 +2640,12 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      slot_fallbacks_[static_cast<size_t>(req)] = 0;
      slot_mtp_attempts_[static_cast<size_t>(req)] = {};
      slot_mtp_accepts_[static_cast<size_t>(req)] = {};
@@ -3499,7 +3543,7 @@ index accab59..465445c 100644
      // The model reports its own slot diagnostics on close (GLM: the listed
      // attention's guarded gather and the select's short fills).
      model_->session_close(req);
-@@ -2419,6 +2649,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2419,6 +2654,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      pending_[static_cast<size_t>(req)] = -1;
      drafts_[static_cast<size_t>(req)].assign(static_cast<size_t>(depth_), -1);
      if (!lookup_hist_.empty()) lookup_hist_[static_cast<size_t>(req)].clear();
@@ -3507,7 +3551,7 @@ index accab59..465445c 100644
      if (!fed_frozen_.empty()) fed_frozen_[static_cast<size_t>(req)] = 0;
      hop_slot_[static_cast<size_t>(req)] = -1;
      hop_results_[static_cast<size_t>(req)] = {};
-@@ -2578,27 +2809,46 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2578,27 +2814,46 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    }
    void arm_draft_sampling(DevicePicker::Inputs& in, int req,
                            int draft_index) const {
@@ -3570,7 +3614,7 @@ index accab59..465445c 100644
    }
  
    DevicePicker::Inputs draft_pick_inputs(
-@@ -3088,50 +3338,163 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -3088,50 +3343,163 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    // never overlap. A depth hook (tests) may verify any depth, so it gets
    // every proposal.
    static constexpr float kDraftFloorMargin = 0.75f;
@@ -3654,16 +3698,16 @@ index accab59..465445c 100644
 +      }
 +      if (need_drain) drain();
 +      floor_cell.store(value, std::memory_order_release);
-+    }
-+  }
-+
+     }
+   }
+ 
 +  void init_lambda_buckets() {
 +    for (int b = 1; b <= kPickMaxRequests; ++b) {
 +      sched_lambda_by_live_[static_cast<size_t>(b)] =
 +          verify_bucket_floor_lambda(b, sched_lambda_, sched_base_ms_, sched_row_ms_, sched_row_decay_);
-     }
-   }
- 
++    }
++  }
++
 +  void reset_slot_conf_cal(int req) {
 +    const size_t r = static_cast<size_t>(req);
 +    if (r < slot_conf_bias_.size()) std::fill(slot_conf_bias_[r].begin(), slot_conf_bias_[r].end(), 0.0);
@@ -3748,7 +3792,7 @@ index accab59..465445c 100644
      if (depth_hook_) k = depth_hook_(req, k, conf, depth_);
      return depth_option_for(std::min(k, avail), avail);
    }
-@@ -3148,7 +3511,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -3148,7 +3516,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      bool whole = false;
      for (const int req : reqs) {
        const float* conf = wait_confidence(req);
@@ -3759,7 +3803,7 @@ index accab59..465445c 100644
        if (conf == nullptr) whole = true;
        confs.push_back(conf);
        scales.push_back(sampled_slot(req) ? static_cast<double>(sched_sampled_scale_) : 1.0);
-@@ -3161,14 +3526,28 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -3161,14 +3531,28 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
        ++sched_full_forced_;
        return depth_option_for(avail, avail);
      }
@@ -3793,7 +3837,7 @@ index accab59..465445c 100644
      if (depth_hook_) {
        int forced = 0;
        for (size_t i = 0; i < reqs.size(); ++i)
-@@ -3410,9 +3789,11 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -3410,9 +3794,11 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
            ++conf_seq_[static_cast<size_t>(q)];
            conf_stale_[static_cast<size_t>(q)] = false;
          }
@@ -3805,7 +3849,7 @@ index accab59..465445c 100644
        }
      }
      std::string err;
-@@ -3633,31 +4014,151 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -3633,31 +4019,151 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    // behind the in-flight tail (stream-ordered, synced inside the seed),
    // and the pipeline's settle cadence is unchanged. Point masses only —
    // the commit rule never sees the draft source.
@@ -3969,7 +4013,7 @@ index accab59..465445c 100644
    }
  
    // `rows`: the verify's rows this replay decided (rows_per_request_, or a
-@@ -3839,6 +4340,10 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -3839,6 +4345,10 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      // the device provisionally rejected. The decided block contains one
      // non-speculative token plus its accepted draft prefix. Attempts still
      // cover only the positions verified by this scheduled replay.
@@ -3980,7 +4024,7 @@ index accab59..465445c 100644
      for (int p = 0; p + 1 < rows; ++p) {
        const size_t pi = static_cast<size_t>(p);
        ++mtp_attempts_[pi];
-@@ -3848,15 +4353,39 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -3848,15 +4358,39 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
          ++slot_mtp_accepts_[static_cast<size_t>(req)][pi];
        }
      }
@@ -4027,7 +4071,7 @@ index accab59..465445c 100644
      }
      if (std::unique_ptr<text::GrammarState>& grammar =
              grammar_[static_cast<size_t>(req)]) {
-@@ -4062,6 +4591,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -4062,6 +4596,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      // picks, the chain included.
      std::vector<int32_t>& drafts = drafts_[static_cast<size_t>(req)];
      if (block_) {
@@ -4035,7 +4079,7 @@ index accab59..465445c 100644
        block_draft_eagerly(req, next);
      } else {
        drafts[0] = prefill_pick_(model_->session_draft(
-@@ -4093,6 +4623,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -4093,6 +4628,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
  
    std::vector<int32_t> step_scalar(int req) {
      ensure_scalar_graph(req);
@@ -4044,7 +4088,7 @@ index accab59..465445c 100644
      // The scheduled verify depth: the option (and its rows) this replay
      // verifies at; the full block when scheduling is off.
      int di = -1;
-@@ -4140,7 +4672,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -4140,7 +4677,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      wait_verdict(inflight_.back());
      if (!pipeline_) drain();  // after the publish: the replay's gate waits on it
      std::vector<int32_t> out = collect_verdict(req, /*verdict_request=*/0, /*batched=*/false, rows);
@@ -4053,7 +4097,7 @@ index accab59..465445c 100644
      return out;
    }
  
-@@ -4300,9 +4832,13 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -4300,9 +4837,13 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      if (d_draft_specs_ != nullptr) {
        // The draft picks' spec: the slot's, reporting logprobs when the
        // scheduled verify depth reads the draft head's probabilities (the
@@ -4070,7 +4114,7 @@ index accab59..465445c 100644
        DGPP_CUDA_OK(cudaMemcpyAsync(d_draft_specs_ + req, &draft,
                                     sizeof(SampleSpec), cudaMemcpyHostToDevice,
                                     model_->stream()));
-@@ -4424,16 +4960,102 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -4424,16 +4965,102 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    // Per-position draft acceptance: engine-wide and per slot.
    std::array<uint64_t, 8> mtp_attempts_{}, mtp_accepts_{};
    std::vector<std::array<uint64_t, 8>> slot_mtp_attempts_, slot_mtp_accepts_;
@@ -4174,7 +4218,7 @@ index accab59..465445c 100644
    // A fused slot's fed_drafts_ holds its seeded rows until the next
    // snapshot point, which consumes (clears) the flag instead of copying
    // the mirror's one-step-stale picks over them.
-@@ -4541,6 +5163,17 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -4541,6 +5168,17 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    // accept test is per row.
    float sched_sampled_scale_ = 0.f;  // set_sampled_schedule_scale (engine.mtp_schedule_sampled_scale)
    bool sched_best_option_ = false;   // set_schedule_best_option (engine.mtp_schedule_best_option)
@@ -4512,10 +4556,27 @@ index fb3f8dd..969f4d8 100644
    bool stop_ = false;
    std::thread worker_;
 diff --git a/src/engine/prefill_batch.hpp b/src/engine/prefill_batch.hpp
-index 26ea58c..635a41b 100644
+index 26ea58c..7a70402 100644
 --- a/src/engine/prefill_batch.hpp
 +++ b/src/engine/prefill_batch.hpp
-@@ -137,6 +137,22 @@ struct PrefillBatch {
+@@ -9,6 +9,7 @@
+ #include "common/prefill_progress.hpp"
+ #include "engine/decode_outputs.hpp"
+ #include "engine/pool_exhausted.hpp"
++#include "engine/pool_exhausted.hpp"
+ #include "engine/row_batch.hpp"
+ 
+ namespace dgpp {
+@@ -116,7 +117,7 @@ struct PrefillBatch {
+     }
+     for (size_t s = 0; s < reqs.size(); ++s)
+       if (positions[s] >= 0 && core.derived().has_pool() && !core.derived().pool().ensure_request_blocks(reqs[s], positions[s] + lengths[s], core.stream_))
+-        throw std::runtime_error("session_prefill_verify: cache pool exhausted");
++        throw CachePoolExhausted("session_prefill_verify: cache pool exhausted");
+     for (auto* cursor : cursors) {
+       if (!cursor->suspended) continue;
+       core.push_position(cursor->req);
+@@ -137,6 +138,22 @@ struct PrefillBatch {
      run.decode_spans = static_cast<int>(reqs.size());
      run.device_decode_outputs = graph_rows > 0;
      run.snapshots = true;
@@ -4694,7 +4755,7 @@ index acafbc8..f6fadc7 100644
    // position; next_T 0 when this is the last), for a family that can
    // stage the next chunk's inputs while this one runs.
 diff --git a/src/engine/session_model.hpp b/src/engine/session_model.hpp
-index b12608d..45e156a 100644
+index b12608d..d131123 100644
 --- a/src/engine/session_model.hpp
 +++ b/src/engine/session_model.hpp
 @@ -56,6 +56,8 @@
@@ -4733,7 +4794,19 @@ index b12608d..45e156a 100644
    // Optional layer-state preparation: rows == 0 starts an eager mixed walk;
    // positive rows configures the graph tail's rollback/commit state.
    void prepare_mixed_verify(int) {}
-@@ -1023,6 +1038,7 @@ void SessionModel<D>::prefill_chunk(PrefillCursor& cursor, int64_t budget) {
+@@ -261,6 +276,11 @@ class SessionModel : public PrefillReporting {
+   int max_decode_rows() const { return max_decode_rows_; }
+   int64_t kv_blocks_total() const { return derived().has_pool() ? derived().pool().total_blocks() : 0; }
+   int64_t kv_blocks_in_use() const { return derived().has_pool() ? derived().pool().blocks_in_use() : 0; }
++  int64_t kv_blocks_backed() const {
++    if constexpr (requires { derived().pool().backed_blocks(); })
++      return derived().has_pool() ? derived().pool().backed_blocks() : 0;
++    return kv_blocks_total();
++  }
+   int64_t kv_blocks_for_tokens(int64_t tokens) const {
+     return derived().has_pool() ? derived().pool().block_count_for_tokens(tokens) : 0;
+   }
+@@ -1023,6 +1043,7 @@ void SessionModel<D>::prefill_chunk(PrefillCursor& cursor, int64_t budget) {
    // snapshot must close the span before its state can be published.
    run.first_chunk = cursor.span_start;
    run.last_chunk = cursor.closes_span(c1);
@@ -4741,7 +4814,7 @@ index b12608d..45e156a 100644
    cursor.span_start = run.last_chunk;
    if (c1 < end) {
      // The chunk after this one on the same grid and cuts.
-@@ -1127,12 +1143,11 @@ typename SessionModel<D>::PrefillCursor SessionModel<D>::session_prefill_begin(
+@@ -1127,12 +1148,11 @@ typename SessionModel<D>::PrefillCursor SessionModel<D>::session_prefill_begin(
      cursor.relative_budget = true;
      // The work budget already bounds a walk to max_tokens. Fixed-size grid
      // cuts would split a donated share again on the following advance.
@@ -4758,6 +4831,78 @@ index b12608d..45e156a 100644
      for (auto* at = snap; at != nullptr; at = at->next)
        if (at->position > cursor.start && at->position < cursor.end) cursor.cuts.push_back(at->position);
      std::sort(cursor.cuts.begin(), cursor.cuts.end());
+@@ -1230,7 +1250,7 @@ std::vector<typename SessionModel<D>::Outputs> SessionModel<D>::session_prefill_
+   for (int s = 0; s < n; ++s) {
+     open_slot(reqs[s]);
+     if (derived().has_pool() && !derived().pool().ensure_request_blocks(reqs[s], span_lens[s], stream_))
+-      throw std::runtime_error("session_prefill_group: the cache pool cannot cover a prompt (admission budget)");
++      throw CachePoolExhausted("session_prefill_group: the cache pool cannot cover a prompt (admission budget)");
+   }
+   RowRun run;
+   run.req = reqs[0];
+@@ -1294,7 +1314,7 @@ typename SessionModel<D>::Outputs SessionModel<D>::session_prefill(int req, cons
+     if (id < 0 || id >= vocab_size_) throw std::invalid_argument("session_prefill: token id out of range");
+   open_slot(req);
+   if (derived().has_pool() && !derived().pool().ensure_request_blocks(req, P, stream_))
+-    throw std::runtime_error("session_prefill: the cache pool cannot cover the prompt (admission budget)");
++    throw CachePoolExhausted("session_prefill: the cache pool cannot cover the prompt (admission budget)");
+   Outputs out = session_prefill_chunks(req, prompt_ids.data(), 0, P, boundaries, snap);
+   session_pos_[static_cast<size_t>(req)] = P;
+   push_position(req);
+@@ -1321,7 +1341,7 @@ typename SessionModel<D>::Outputs SessionModel<D>::session_prefill_resume(
+   for (int64_t id : suffix_ids)
+     if (id < 0 || id >= vocab_size_) throw std::invalid_argument("session_prefill_resume: token id out of range");
+   if (derived().has_pool() && !derived().pool().ensure_request_blocks(req, P0 + n, stream_))
+-    throw std::runtime_error("session_prefill_resume: the cache pool cannot cover the prompt");
++    throw CachePoolExhausted("session_prefill_resume: the cache pool cannot cover the prompt");
+   // A close-time snapshot leaves the draft block one row behind (row P0-1
+   // wants tok_{P0}, the suffix's first token): catch it up through the
+   // decode-path draft, whose row is exactly that one.
+@@ -1356,7 +1376,7 @@ void SessionModel<D>::decode_host_prep(int req, const std::vector<int64_t>& ids,
+   // driven graph reserved its whole run up front (session_reserve_blocks)
+   // and must not grow the table inside a replay.
+   if (derived().has_pool() && !device_positions && !derived().pool().ensure_request_blocks(req, pos + T, stream_))
+-    throw std::runtime_error("session_decode: cache pool exhausted (admission budget) — grow the pool or shed requests");
++    throw CachePoolExhausted("session_decode: cache pool exhausted (admission budget) — grow the pool or shed requests");
+   for (int r = 0; r < T; ++r) {
+     h_req_ids_[r] = req;
+     h_step_pos_[r] = pos + r;
+@@ -1415,7 +1435,7 @@ std::vector<typename SessionModel<D>::Outputs> SessionModel<D>::session_verify_b
+     if (pos + T > max_context_) throw std::invalid_argument("session_verify_batch: position exceeds the context bound");
+     if (derived().has_pool() &&
+         !derived().pool().ensure_request_blocks(req, pos + T, stream_))
+-      throw std::runtime_error("session_verify_batch: cache pool exhausted (admission budget)");
++      throw CachePoolExhausted("session_verify_batch: cache pool exhausted (admission budget)");
+     total += T;
+   }
+   if (total > max_decode_rows_)
+@@ -1534,7 +1554,7 @@ void SessionModel<D>::session_reserve_blocks(int req, int64_t tokens) {
+     throw std::invalid_argument("session_reserve_blocks: tokens outside [1, max_context]");
+   if (!derived().has_pool()) return;
+   if (!derived().pool().ensure_request_blocks(req, tokens, stream_))
+-    throw std::runtime_error("session_reserve_blocks: the cache pool cannot cover " + std::to_string(tokens) +
++    throw CachePoolExhausted("session_reserve_blocks: the cache pool cannot cover " + std::to_string(tokens) +
+                              " tokens for slot " + std::to_string(req));
+   DGPP_CUDA_OK(cudaStreamSynchronize(stream_));
+ }
+@@ -1687,7 +1707,7 @@ void SessionModel<D>::session_attach(int req, const void* src, const SessionSnap
+     if (meta.position % block_tokens_ != 0) {
+       if (meta.partial_block < 0) throw std::invalid_argument("session_attach: the snapshot lacks its partial block");
+       if (!pool.ensure_request_blocks(req, meta.position, stream_))
+-        throw std::runtime_error("session_attach: cache pool exhausted");
++        throw CachePoolExhausted("session_attach: cache pool exhausted");
+       const int32_t* row = pool.request_table_row(req);
+       pool.copy_block_contents(meta.partial_block, row[n_full], stream_);
+     }
+@@ -1725,7 +1745,7 @@ void SessionModel<D>::session_attach_within(int req, const SessionSnapshotMeta&
+     throw std::runtime_error("session_attach_within: could not share the prefix blocks");
+   if (source >= 0) {
+     if (!pool.ensure_request_blocks(req, position, stream_))
+-      throw std::runtime_error("session_attach_within: cache pool exhausted");
++      throw CachePoolExhausted("session_attach_within: cache pool exhausted");
+     // Rows past the position in the copy are overwritten before any row
+     // reads them, as a fresh block's are.
+     pool.copy_block_contents(source, pool.request_table_row(req)[n_full], stream_);
 diff --git a/src/engine/suffix_memory.hpp b/src/engine/suffix_memory.hpp
 new file mode 100644
 index 0000000..5b6d2fb
@@ -5641,10 +5786,29 @@ index 0000000..5b6d2fb
 +
 +}  // namespace dgpp
 diff --git a/src/engine/tp_bus.hpp b/src/engine/tp_bus.hpp
-index 768f2d9..cc2babc 100644
+index 768f2d9..e95555d 100644
 --- a/src/engine/tp_bus.hpp
 +++ b/src/engine/tp_bus.hpp
-@@ -91,6 +91,20 @@ struct BusBoundaryReducer final : BoundaryReducer {
+@@ -50,8 +50,17 @@ struct BusBoundaryReducer final : BoundaryReducer {
+   explicit BusBoundaryReducer(net::CollectiveBus& bus, int timeout_ms = 60000)
+       : bus_(bus),
+         timeout_ms_(timeout_ms),
+-        max_elems_(bus_latency_slot_elems(bus)) {}
++        max_elems_(bus_latency_slot_elems(bus)) {
++    if (bus_.world_size() > 1) {
++      // Pre-allocate 16 bytes at startup so TP lockstep consensus never calls
++      // cudaMalloc during an OOM rollback path.
++      DGPP_CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&consensus_buf_),
++                              kConsensusElems * sizeof(uint16_t)));
++      DGPP_CUDA_OK(cudaMemset(consensus_buf_, 0, kConsensusElems * sizeof(uint16_t)));
++    }
++  }
+   ~BusBoundaryReducer() override {
++    if (consensus_buf_) cudaFree(consensus_buf_);
+     if (probe_buf_) cudaFree(probe_buf_);
+   }
+   BusBoundaryReducer(const BusBoundaryReducer&) = delete;
+@@ -91,6 +100,20 @@ struct BusBoundaryReducer final : BoundaryReducer {
      const size_t stripes = (static_cast<size_t>(units) + per - 1) / per;
      return bus_.bulk_stripe_owner(static_cast<size_t>(unit) / per, stripes) == bus_.my_rank();
    }
@@ -5665,7 +5829,37 @@ index 768f2d9..cc2babc 100644
  
    // The Q0 probe: one eager collective over a device scratch buffer, after
    // the fold (no handout may be held). Clamped to one latency slot.
-@@ -139,6 +153,12 @@ struct BusBoundaryReducer final : BoundaryReducer {
+@@ -109,6 +132,29 @@ struct BusBoundaryReducer final : BoundaryReducer {
+     wait_collective(id, "boundary probe");
+   }
+ 
++  bool all_ok(bool local_ok) override {
++    if (bus_.world_size() <= 1) return local_ok;
++    if (staged_ != nullptr || async_id_ != 0)
++      throw std::runtime_error("boundary all_ok: collective bus is not quiescent");
++    if (stream_ != nullptr) {
++      std::string err;
++      if (!bus_.allreduce_settle(timeout_ms_, &err))
++        throw std::runtime_error("boundary all_ok (settle): " + err);
++      DGPP_CUDA_OK(cudaStreamSynchronize(stream_));
++    }
++    // 0x0000 = +0.0f (ok), 0x3f80 = +1.0f (failed). BF16 sum is exact for up to
++    // 128 ranks: 0x0000 iff every rank succeeded, >= +1.0f if any rank failed.
++    uint16_t host_vote[kConsensusElems];
++    const uint16_t v = local_ok ? uint16_t{0x0000} : uint16_t{0x3f80};
++    std::fill(std::begin(host_vote), std::end(host_vote), v);
++    DGPP_CUDA_OK(cudaMemcpy(consensus_buf_, host_vote, sizeof(host_vote), cudaMemcpyHostToDevice));
++    const uint64_t id = submit_collective(consensus_buf_, kConsensusElems);
++    wait_collective(id, "boundary all_ok");
++    uint16_t host_sum[kConsensusElems] = {};
++    DGPP_CUDA_OK(cudaMemcpy(host_sum, consensus_buf_, sizeof(host_sum), cudaMemcpyDeviceToHost));
++    return host_sum[0] == uint16_t{0x0000};
++  }
++
+   uint16_t* stage(int rows, int hidden) override {
+     if (hidden <= 0 || rows <= 0 || hidden % 2 != 0 ||
+         static_cast<size_t>(rows) * static_cast<size_t>(hidden) > max_elems_)
+@@ -139,6 +185,12 @@ struct BusBoundaryReducer final : BoundaryReducer {
      if (ready == nullptr || staged_ != nullptr || async_id_ != 0 || hidden <= 0 || hidden % 2 != 0 ||
          static_cast<size_t>(hidden) > max_elems_ || total <= 2 * max_elems_)
        return false;
@@ -5678,7 +5872,63 @@ index 768f2d9..cc2babc 100644
      DGPP_CUDA_OK(cudaEventSynchronize(static_cast<cudaEvent_t>(ready)));
      return begin_async(partial, rows, hidden);
    }
-@@ -281,6 +301,8 @@ class BusStreamReducer final : public BoundaryReducer {
+@@ -234,6 +286,7 @@ struct BusBoundaryReducer final : BoundaryReducer {
+       throw std::runtime_error("boundary reduce (" + what + "): " + res.error);
+   }
+ 
++  static constexpr size_t kConsensusElems = 8;
+   net::CollectiveBus& bus_;
+   int timeout_ms_ = 60000;
+   size_t max_elems_ = 0;        // one latency slot, in bf16
+@@ -241,6 +294,7 @@ struct BusBoundaryReducer final : BoundaryReducer {
+   uint16_t* staged_ = nullptr;  // held pre-stage handout, if any
+   uint64_t async_id_ = 0;       // the outstanding asynchronous fold, if any
+   uint16_t* probe_buf_ = nullptr;  // the Q0 probe's device scratch (lazy)
++  uint16_t* consensus_buf_ = nullptr;  // pre-allocated 16B scratch for TP lockstep all_ok
+ };
+ 
+ // ---------------------------------------------------------------------------
+@@ -256,8 +310,15 @@ struct BusBoundaryReducer final : BoundaryReducer {
+ class BusStreamReducer final : public BoundaryReducer {
+  public:
+   explicit BusStreamReducer(net::CollectiveBus& bus, int timeout_ms = 60000)
+-      : bus_(bus), timeout_ms_(timeout_ms), max_elems_(bus_latency_slot_elems(bus)) {}
++      : bus_(bus), timeout_ms_(timeout_ms), max_elems_(bus_latency_slot_elems(bus)) {
++    if (bus_.world_size() > 1) {
++      DGPP_CUDA_OK(cudaMalloc(reinterpret_cast<void**>(&consensus_buf_),
++                              kConsensusElems * sizeof(uint16_t)));
++      DGPP_CUDA_OK(cudaMemset(consensus_buf_, 0, kConsensusElems * sizeof(uint16_t)));
++    }
++  }
+   ~BusStreamReducer() override {
++    if (consensus_buf_) cudaFree(consensus_buf_);
+     if (probe_buf_) cudaFree(probe_buf_);
+   }
+   BusStreamReducer(const BusStreamReducer&) = delete;
+@@ -276,11 +337,31 @@ class BusStreamReducer final : public BoundaryReducer {
+     issue(probe_buf_, elems);
+   }
+ 
++  bool all_ok(bool local_ok) override {
++    if (bus_.world_size() <= 1) return local_ok;
++    if (async_id_ != 0)
++      throw std::runtime_error("boundary all_ok: collective bus is not quiescent");
++    if (stream_ != nullptr) {
++      settle();
++      DGPP_CUDA_OK(cudaStreamSynchronize(stream_));
++    }
++    uint16_t host_vote[kConsensusElems];
++    const uint16_t v = local_ok ? uint16_t{0x0000} : uint16_t{0x3f80};
++    std::fill(std::begin(host_vote), std::end(host_vote), v);
++    DGPP_CUDA_OK(cudaMemcpy(consensus_buf_, host_vote, sizeof(host_vote), cudaMemcpyHostToDevice));
++    host_driven(consensus_buf_, kConsensusElems);
++    uint16_t host_sum[kConsensusElems] = {};
++    DGPP_CUDA_OK(cudaMemcpy(host_sum, consensus_buf_, sizeof(host_sum), cudaMemcpyDeviceToHost));
++    return host_sum[0] == uint16_t{0x0000};
++  }
++
+   // No pre-stage handout: the fold runs in place on the model's buffer.
+   uint16_t* stage(int /*rows*/, int /*hidden*/) override { return nullptr; }
  
    void reduce(uint16_t* partial, int rows, int hidden) override {
      step_timing::Scope tick(step_timing::kFold);
@@ -5687,7 +5937,7 @@ index 768f2d9..cc2babc 100644
      if (hidden <= 0 || hidden % 2 != 0)
        throw std::invalid_argument("boundary reduce: hidden must be even");
      const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(hidden);
-@@ -344,6 +366,12 @@ class BusStreamReducer final : public BoundaryReducer {
+@@ -344,6 +425,12 @@ class BusStreamReducer final : public BoundaryReducer {
      if (ready == nullptr || stream_ == nullptr || async_id_ != 0 || hidden <= 0 || hidden % 2 != 0 || total <= max_elems_)
        return false;
      settle();
@@ -5700,7 +5950,21 @@ index 768f2d9..cc2babc 100644
      DGPP_CUDA_OK(cudaEventSynchronize(static_cast<cudaEvent_t>(ready)));
      std::string err;
      async_id_ = bus_.allreduce_bulk(partial, partial, total, &err);
-@@ -482,8 +510,12 @@ struct GraphRecordReducer final : BoundaryReducer {
+@@ -385,11 +472,13 @@ class BusStreamReducer final : public BoundaryReducer {
+     if (!res.ok) throw std::runtime_error("boundary reduce (host-driven): " + res.error);
+   }
+ 
++  static constexpr size_t kConsensusElems = 8;
+   net::CollectiveBus& bus_;
+   int timeout_ms_ = 60000;
+   size_t max_elems_ = 0;
+   cudaStream_t stream_ = nullptr;
+   uint16_t* probe_buf_ = nullptr;
++  uint16_t* consensus_buf_ = nullptr;
+ };
+ 
+ // ---------------------------------------------------------------------------
+@@ -482,8 +571,12 @@ struct GraphRecordReducer final : BoundaryReducer {
      return bus_.supports_token_partition(extra_graph_nodes);
    }
  
@@ -5714,7 +5978,7 @@ index 768f2d9..cc2babc 100644
          static_cast<size_t>(rows) * width > max_elems_) return false;
      std::string error;
      if (!bus_.allreduce_record(stream_, buffer, buffer, static_cast<size_t>(rows) * width, &error, false,
-@@ -1362,6 +1394,10 @@ class DevicePicker {
+@@ -1362,6 +1455,10 @@ class DevicePicker {
      // (sample::block_verify, the whole block decided jointly), 0 = the
      // token-by-token test. Baked into the captured verdict node.
      int block_verify = 0;
@@ -5725,7 +5989,7 @@ index 768f2d9..cc2babc 100644
    };
    bool sampling() const { return candidates_ > 0; }
    int sampling_candidates() const { return candidates_; }
-@@ -1378,7 +1414,7 @@ class DevicePicker {
+@@ -1378,7 +1475,7 @@ class DevicePicker {
        sample_local(stream, in);
        if (!bus_.allreduce_record(
                stream, table_, table_,
@@ -5734,7 +5998,7 @@ index 768f2d9..cc2babc 100644
          throw std::runtime_error(
              "device sampling pick: allreduce_record rejected: " + err);
        sample_verdict(stream, in);
-@@ -1417,7 +1453,7 @@ class DevicePicker {
+@@ -1417,7 +1514,7 @@ class DevicePicker {
      DGPP_CUDA_OK(cudaStreamSynchronize(stream));
      std::string err;
      const size_t elems =
@@ -5743,7 +6007,7 @@ index 768f2d9..cc2babc 100644
                   : device_pick_table_elems(in.rows, world_);
      const uint64_t id = bus_.allreduce(table_, table_, elems, &err);
      if (id == 0)
-@@ -1540,13 +1576,20 @@ class DevicePicker {
+@@ -1540,13 +1637,20 @@ class DevicePicker {
            "device pick: row_select needs one candidate per request");
    }
  
@@ -5765,7 +6029,7 @@ index 768f2d9..cc2babc 100644
        throw std::invalid_argument(
            "device pick: sampling needs the count table and the vocabulary "
            "(only a draft pick, which commits no context, may omit the "
-@@ -1559,7 +1602,7 @@ class DevicePicker {
+@@ -1559,7 +1663,7 @@ class DevicePicker {
          (rows_per_request(in) != 1 || in.source_row_stride < 1))
        throw std::invalid_argument(
            "device pick: a selected sampling row is a one-row draft pick");
@@ -5774,7 +6038,7 @@ index 768f2d9..cc2babc 100644
          bus_.slot_bytes(net::BusMessageClass::kLatency))
        throw std::invalid_argument(
            "device pick: the sampling table for these rows exceeds one "
-@@ -1567,15 +1610,15 @@ class DevicePicker {
+@@ -1567,15 +1671,15 @@ class DevicePicker {
    }
    void sample_local(cudaStream_t stream, const Inputs& in) {
      device_sample_local(const_cast<float*>(in.logits), in.rows, in.vocab_count, in.vocab_begin,
@@ -10732,7 +10996,7 @@ index 8ae396d..d8e4002 100644
    int64_t qkv_rows() const {
      return static_cast<int64_t>(num_attention_heads + 2 * num_key_value_heads) * head_dim;
 diff --git a/src/models/ergo/forward.cpp b/src/models/ergo/forward.cpp
-index 095595d..9b6f340 100644
+index 095595d..245d594 100644
 --- a/src/models/ergo/forward.cpp
 +++ b/src/models/ergo/forward.cpp
 @@ -1,6 +1,7 @@
@@ -10868,7 +11132,7 @@ index 095595d..9b6f340 100644
  void ErgoModel::set_prefill_chunk_tokens(int tokens) {
    if (tokens < kPrefillChunkTokens || tokens > max_prefill_chunk_tokens() || tokens % kPrefillChunkTokens != 0)
      throw std::invalid_argument("ErgoModel: the prefill chunk is a multiple of " + std::to_string(kPrefillChunkTokens) +
-@@ -168,23 +218,41 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
+@@ -168,23 +218,46 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
      init_session(sp);
    }
    const ErgoLocalGeometry& geo = loader_.geometry();
@@ -10887,20 +11151,25 @@ index 095595d..9b6f340 100644
 +  const bool defer_tail = lazy && std::strcmp(lazy, "1") == 0 && tp_world == 4 &&
 +                          max_cache_tokens_ == 1048576 && kv_format == LatentFormat::kFp8;
 +  pool_.init(pool_shape(cfg_, geo.local_kv_heads, max_requests_, max_cache_tokens_, kv_format), defer_tail);
-+  if (defer_tail)
++  if (defer_tail) {
++    pool_.set_pre_grow_hook([this]() { DGPP_CUDA_OK(cudaStreamSynchronize(stream_)); });
++    if (boundary_ != nullptr) {
++      pool_.set_grow_consensus_hook([this](bool local_ok) { return boundary_->all_ok(local_ok); });
++    }
 +    DGPP_LOG_INFO("ergo rank {}: deferred KV backing, {} of {} blocks resident", rank_, pool_.backed_blocks(),
 +                  pool_.total_blocks());
++  }
    if (cfg_.num_sliding_layers() > 0) {
      const ErgoWindowShape ws = window_shape(cfg_, geo.local_kv_heads, max_requests_, max_context_, max_tokens_);
      window_.init(ws);
 -    snapshot_bytes_ = ErgoWindowCache::snapshot_bytes(ws);
 +    window_snapshot_bytes_ = (ErgoWindowCache::snapshot_bytes(ws) + 15) & ~size_t{15};
-   }
++  }
 +  if (draft) {
 +    const ErgoWindowShape dws = draft_window_shape(*draft, tp_world, max_requests_, max_context_, max_tokens_);
 +    draft_window_.init(dws);
 +    draft_snapshot_bytes_ = (ErgoWindowCache::snapshot_bytes(dws) + 15) & ~size_t{15};
-+  }
+   }
 +  snapshot_bytes_ = (window_snapshot_bytes_ + draft_snapshot_bytes_ > 0)
 +                        ? (window_snapshot_bytes_ + draft_snapshot_bytes_)
 +                        : kSnapshotStamp;
@@ -10915,7 +11184,7 @@ index 095595d..9b6f340 100644
    y_ = dev_alloc<uint16_t>(M * H);
    if (cfg_.num_moe_layers() > 0) routes_ = dev_alloc<uint16_t>(M * R * H);
    // The boundary windows' budget (engine.l2_prefetch_boundary_window_mib).
-@@ -196,7 +264,11 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
+@@ -196,7 +269,11 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
      DGPP_CUDA_OK(cudaGetDeviceProperties(&prop, device));
      l2_bytes_ = static_cast<size_t>(prop.l2CacheSize);
    }
@@ -10928,7 +11197,7 @@ index 095595d..9b6f340 100644
    if (world_ > 1 && cfg_.num_moe_layers() > 0) {
      d_owned_ = dev_alloc<int32_t>(M);
      DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&h_owned_), M * sizeof(int32_t), cudaHostAllocDefault));
-@@ -214,10 +286,17 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
+@@ -214,10 +291,17 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
      d_views_ = dev_alloc<MoeExpertView>(tables * entries);
      h_views_ = pinned_alloc<MoeExpertView>(tables * entries);
      views_ready_.assign(tables, 0);
@@ -10950,7 +11219,7 @@ index 095595d..9b6f340 100644
    }
    build_layer_objects();
    log_memory_ledger(std::format("ergo rank {} with its activations and layer objects", rank_));
-@@ -244,38 +323,34 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
+@@ -244,38 +328,34 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
      host.position_limit = cfg_.max_position_embeddings;
      host.session_pos = d_session_pos_;
      host.decode_tokens = d_tokens_;
@@ -11006,7 +11275,7 @@ index 095595d..9b6f340 100644
      }
      host.gemm_rows = [](int, bool) {};
      host.boundary = [this] { return boundary_; };
-@@ -299,18 +374,22 @@ ErgoModel::~ErgoModel() {
+@@ -299,18 +379,22 @@ ErgoModel::~ErgoModel() {
    cudaFree(gw_.ws);
    cudaFree(draft_ws_);
    cudaFree(resid_);
@@ -11033,7 +11302,7 @@ index 095595d..9b6f340 100644
  }
  
  void ErgoModel::build_layer_objects() {
-@@ -319,23 +398,35 @@ void ErgoModel::build_layer_objects() {
+@@ -319,23 +403,35 @@ void ErgoModel::build_layer_objects() {
                                                 max_decode_rows_, n_split_);
    attn_->set_prefetcher(&prefetch_);
    if (cfg_.num_dense_blocks > 0)
@@ -11078,7 +11347,7 @@ index 095595d..9b6f340 100644
      return KvPool::cache_bytes(shape) - PagedBlockTable::table_bytes(1, tokens / kBlockTokens);
    };
    return bytes(2 * kBlockTokens) - bytes(kBlockTokens);
-@@ -371,36 +462,44 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
+@@ -371,36 +467,44 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
               largest + ErgoLayerStream::globals_bytes(cfg, tp_rank, tp_world, head));
    }
    const size_t before_caches = plan.total_bytes();
@@ -11132,7 +11401,7 @@ index 095595d..9b6f340 100644
      }
    }
    if (draft) {
-@@ -409,7 +508,7 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
+@@ -409,7 +513,7 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
                                   draft->own_head() ? int64_t{draft->local_head_rows(tp_world)} : static_cast<int64_t>(V),
                                   false, &entries, ergo_dspark_weights_bytes(*draft, tp_world, draft_fp8));
      for (const auto& [name, bytes] : entries) plan.add(name, bytes);
@@ -11141,7 +11410,7 @@ index 095595d..9b6f340 100644
    }
    // The staging mirror is released before the caches are allocated (the
    // constructor): only what it holds beyond them is a peak of its own.
-@@ -427,18 +526,31 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
+@@ -427,18 +531,31 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
  void ErgoModel::reset_slot_state(int req) { pool_.release_request_blocks(req, stream_); }
  
  void ErgoModel::write_state_snapshot(int req, uint8_t* dst, int spec_row) {
@@ -11177,7 +11446,7 @@ index 095595d..9b6f340 100644
  }
  
  ErgoKvView ErgoModel::cache_view(int layer) const {
-@@ -496,6 +608,10 @@ bool ErgoModel::fold_routes_owned(const ErgoMoeResident& w, uint16_t* routes, in
+@@ -496,6 +613,10 @@ bool ErgoModel::fold_routes_owned(const ErgoMoeResident& w, uint16_t* routes, in
    // The host-driven reducer's prefill folds only: a decode step's fold is
    // one latency collective, and a recorded pass stages its rows.
    if (!boundary_ || capture || boundary_->stream_ordered() || d_owned_ == nullptr || routes != routes_) return false;
@@ -11188,7 +11457,7 @@ index 095595d..9b6f340 100644
    const size_t H = static_cast<size_t>(cfg_.hidden_size);
    const size_t unit = static_cast<size_t>(moe_->routes_per_token()) * H;  // a token's rows
    DGPP_CUDA_OK(cudaStreamSynchronize(stream_));
-@@ -504,13 +620,33 @@ bool ErgoModel::fold_routes_owned(const ErgoMoeResident& w, uint16_t* routes, in
+@@ -504,13 +625,33 @@ bool ErgoModel::fold_routes_owned(const ErgoMoeResident& w, uint16_t* routes, in
      owned_count_ = 0;
      for (int t = 0; t < T; ++t)
        if (boundary_->owns_unit(t, T, unit)) h_owned_[owned_count_++] = t;
@@ -11224,7 +11493,7 @@ index 095595d..9b6f340 100644
    // The other ranks' tokens stay zero here, so the fold of y_ adds zeros to
    // the owner's row: every rank ends with every token's row.
    DGPP_CUDA_OK(cudaMemsetAsync(y_, 0, static_cast<size_t>(T) * H * sizeof(uint16_t), stream_));
-@@ -559,6 +695,12 @@ void ErgoModel::fill_layer_windows(const ErgoLayerResident& r, ErgoAttnWindows&
+@@ -559,6 +700,12 @@ void ErgoModel::fill_layer_windows(const ErgoLayerResident& r, ErgoAttnWindows&
      w.beside_output.add(r.moe_w.router_bias, bias_bytes);
      w.beside_output.budget = router_bytes + bias_bytes;
      matrix(w.beside_output, r.moe_w.shared_up);
@@ -11237,7 +11506,7 @@ index 095595d..9b6f340 100644
    } else {
      matrix(w.beside_output, r.dense.up);
    }
-@@ -584,12 +726,19 @@ void ErgoModel::prefetch_ffn_side(const ErgoLayerResident& r) {
+@@ -584,12 +731,19 @@ void ErgoModel::prefetch_ffn_side(const ErgoLayerResident& r) {
    if (r.moe) {
      const ErgoMoeResident& m = r.moe_w;
      const size_t router_bytes = static_cast<size_t>(cfg_.num_experts) * H * 2;
@@ -11260,7 +11529,7 @@ index 095595d..9b6f340 100644
    } else {
      prefetch_.open_window(stream_, prefetch_window_bytes_, prefetch_.boundary_rate());
      prefetch_matrix(r.dense.up);
-@@ -660,7 +809,7 @@ void ErgoModel::accumulate_draft_tap(int completed_layer, int rows, bool capture
+@@ -660,7 +814,7 @@ void ErgoModel::accumulate_draft_tap(int completed_layer, int rows, bool capture
    const size_t fc_elems = static_cast<size_t>(FR) * H;
    if (!dw.x.fc.empty()) {
      launch_exl3_gemm_f32(x_, static_cast<size_t>(H), dw.x.fc[static_cast<size_t>(tap)], df_.tap_gemm_out(), rows, FR, H,
@@ -11269,7 +11538,7 @@ index 095595d..9b6f340 100644
    } else if (dw.fc_fp8 != nullptr) {
      const size_t block_scales = static_cast<size_t>(FR / 128) * (H / 128);
      launch_mma_gemv_fp8_f32(x_, static_cast<size_t>(H), dw.fc_fp8 + static_cast<size_t>(tap) * fc_elems,
-@@ -755,7 +904,20 @@ void ErgoModel::enqueue_layer(const ErgoLayerResident& r, int T, const WalkRows&
+@@ -755,7 +909,20 @@ void ErgoModel::enqueue_layer(const ErgoLayerResident& r, int T, const WalkRows&
      const int R = moe_->routes_per_token();
      uint16_t* routes = stage(routes_, T * R, H, rows.capture);
      const int64_t* positions = rows.decode || (rows.run && rows.run->decode_spans) ? rows.pos : nullptr;
@@ -11291,7 +11560,7 @@ index 095595d..9b6f340 100644
      if (rows.decode) prefetch_attention_side(r.layer + 1);
      if (rows.owned_routes &&
          boundary_->token_partition(routes, T, R * H, /*gather=*/false)) {
-@@ -800,12 +962,20 @@ ErgoModel::Outputs ErgoModel::run_rows(const RowRun& run) {
+@@ -800,12 +967,20 @@ ErgoModel::Outputs ErgoModel::run_rows(const RowRun& run) {
    rows.pos = in.pos;
    rows.decode = run.decode;
    rows.capture = run.capture;
@@ -11317,7 +11586,7 @@ index 095595d..9b6f340 100644
    capturing_states_ = run.capture_layers;
    if (run.capture_layers) {
      captured_states_.clear();
-@@ -814,10 +984,12 @@ ErgoModel::Outputs ErgoModel::run_rows(const RowRun& run) {
+@@ -814,10 +989,12 @@ ErgoModel::Outputs ErgoModel::run_rows(const RowRun& run) {
      capture_state(embedded, T);
      captured_embedding_ = std::move(embedded[0]);
    }
@@ -11331,7 +11600,7 @@ index 095595d..9b6f340 100644
      const bool traced = r.moe && !run.capture && (run.capture_layers || trace_routes_);
      const size_t slot = r.moe ? static_cast<size_t>(cfg_.moe_ordinal(layer)) * static_cast<size_t>(max_tokens_) * K : 0;
      if (traced) {
-@@ -838,7 +1010,7 @@ ErgoModel::Outputs ErgoModel::run_rows(const RowRun& run) {
+@@ -838,7 +1015,7 @@ ErgoModel::Outputs ErgoModel::run_rows(const RowRun& run) {
                           logits_ + static_cast<size_t>(output_row) * V, n, V, H, static_cast<size_t>(V), stream_,
                           gw_.ws, gw_.bytes);
    });
@@ -11340,7 +11609,7 @@ index 095595d..9b6f340 100644
    if (run.decode) prefetch_.join(stream_);
    if (!run.capture && boundary_) boundary_->settle();
    out = finish_run(run, std::move(out), packed_logits);
-@@ -893,4 +1065,42 @@ void ErgoModel::graph_prepare() {
+@@ -893,4 +1070,42 @@ void ErgoModel::graph_prepare() {
    DGPP_CUDA_OK(cudaStreamSynchronize(stream_));
  }
  
@@ -11861,10 +12130,10 @@ index 9a23b1a..14c2ee9 100644
    static int main_layers(const Config& c) { return c.num_hidden_layers; }
    static std::vector<Expected> layer_table(const Config& c, int layer) { return ergo_expected_layer_tensors(c, layer); }
 diff --git a/src/models/kv_pool.cpp b/src/models/kv_pool.cpp
-index 69cdede..904b230 100644
+index 69cdede..2600930 100644
 --- a/src/models/kv_pool.cpp
 +++ b/src/models/kv_pool.cpp
-@@ -3,8 +3,12 @@
+@@ -3,8 +3,13 @@
  #include <algorithm>
  #include <stdexcept>
  #include <string>
@@ -11874,10 +12143,11 @@ index 69cdede..904b230 100644
  
  #include "common/cuda_check.hpp"
 +#include "common/log.hpp"
++#include "models/kv_tail_vmm.hpp"
  
  namespace dgpp {
  
-@@ -24,9 +28,116 @@ void validate(const KvPoolShape& s) {
+@@ -24,9 +29,108 @@ void validate(const KvPoolShape& s) {
  }
  }  // namespace
  
@@ -11887,10 +12157,9 @@ index 69cdede..904b230 100644
 +// including shared prefixes, partial-block copies and pinned disk restores.
 +// Grow only, before publishing an id. No remap or stream work during replay.
 +struct KvPool::Tail {
-+  CUdeviceptr base = 0;
 +  CUmemAllocationProp prop{};
-+  size_t plane = 0, planes = 0, stride = 0, step = 0, backed = 0;
-+  std::vector<std::pair<CUdeviceptr, size_t>> mappings;
++  CUmemAccessDesc access{};
++  KvTailState state;
 +
 +  static void check(CUresult result, const char* operation) {
 +    if (result == CUDA_SUCCESS) return;
@@ -11899,91 +12168,84 @@ index 69cdede..904b230 100644
 +    throw std::runtime_error(std::string("KvPool: ") + operation + ": " + (message ? message : "CUDA failure"));
 +  }
 +
-+  Tail(const KvPoolShape& s, size_t bytes_per_plane) : plane(bytes_per_plane), planes(2 * s.layers()) {
++  Tail(const KvPoolShape& s, size_t bytes_per_plane) {
 +    (void)cudaFree(nullptr);  // ensure primary CUDA context exists before driver VMM calls
 +    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
 +    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
 +    DGPP_CUDA_OK(cudaGetDevice(&prop.location.id));
++    access.location = prop.location;
++    access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
 +    size_t gran = 0;
 +    check(cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM), "granularity");
++    const size_t plane = bytes_per_plane;
++    const size_t planes = 2 * static_cast<size_t>(s.layers());
 +    if (!s.fp8() || s.bf16_tail_layers || s.k_dim != s.v_dim ||
 +        !std::all_of(s.kv_heads.begin(), s.kv_heads.end(), [&](int h) { return h == s.kv_heads.front(); }) ||
 +        !gran || plane % (4 * gran))
 +      throw std::invalid_argument("KvPool: deferred tail needs aligned, uniform FP8 K/V planes");
-+    stride = static_cast<size_t>(s.block_tokens) * s.kv_heads.front() * s.k_dim;
++    static_assert(static_cast<int>(CUDA_SUCCESS) == KvTailVmmOps::kSuccess);
++    static_assert(static_cast<int>(CUDA_ERROR_OUT_OF_MEMORY) == KvTailVmmOps::kOutOfMemory);
++    state.plane = plane;
++    state.planes = planes;
++    state.stride = static_cast<size_t>(s.block_tokens) * s.kv_heads.front() * s.k_dim;
 +    // The 1M TP4 pool adds 32K tokens (256 MiB per rank) at a time.
-+    step = plane % (32 * gran) == 0 ? plane / 32 : gran;
-+    mappings.reserve(planes * (1 + plane / 4 / step));
-+    check(cuMemAddressReserve(&base, plane * planes, 0, 0, 0), "reserve");
-+  }
-+
-+  void rollback(size_t from) noexcept {
-+    while (mappings.size() > from) {
-+      const auto [ptr, bytes] = mappings.back();
-+      cuMemUnmap(ptr, bytes);
-+      mappings.pop_back();
-+    }
-+  }
-+
-+  ~Tail() {
-+    rollback(0);
-+    if (base) cuMemAddressFree(base, plane * planes);
-+  }
-+
-+  bool grow(size_t to, bool throw_on_oom = true) {
-+    to = std::min(to, plane);
-+    if (to <= backed) return true;
-+    const size_t bytes = to - backed;
-+    const size_t initial = mappings.size();
-+    CUmemAccessDesc access{};
-+    access.location = prop.location;
-+    access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-+    auto handle_oom = [&](CUresult rc, const char* op) -> bool {
-+      if (!throw_on_oom && rc == CUDA_ERROR_OUT_OF_MEMORY) {
-+        rollback(initial);
-+        DGPP_LOG_WARN("KvPool: deferred tail {} hit OOM growing {} -> {} MiB/plane ({} planes); rolled back", op,
-+                      backed >> 20, to >> 20, planes);
-+        return true;
-+      }
-+      check(rc, op);
-+      return false;
++    state.step = plane % (32 * gran) == 0 ? plane / 32 : gran;
++    state.mappings.reserve(planes * (1 + plane / 4 / state.step));
++    state.ops.mem_create = [this](uint64_t* handle, size_t bytes) -> int {
++      CUmemGenericAllocationHandle h{};
++      const CUresult rc = cuMemCreate(&h, bytes, &prop, 0);
++      *handle = static_cast<uint64_t>(h);
++      return static_cast<int>(rc);
 +    };
-+    try {
-+      for (size_t i = 0; i < planes; ++i) {
-+        CUmemGenericAllocationHandle handle{};
-+        const CUresult alloc_rc = cuMemCreate(&handle, bytes, &prop, 0);
-+        if (handle_oom(alloc_rc, "allocate")) return false;
-+        const CUdeviceptr ptr = base + i * plane + backed;
-+        const CUresult mapped = cuMemMap(ptr, bytes, 0, handle, 0);
-+        cuMemRelease(handle);  // a successful mapping holds its own reference
-+        if (handle_oom(mapped, "map")) return false;
-+        mappings.emplace_back(ptr, bytes);
-+        const CUresult access_rc = cuMemSetAccess(ptr, bytes, &access, 1);
-+        if (handle_oom(access_rc, "set access")) return false;
-+      }
-+    } catch (...) {
-+      rollback(initial);
-+      throw;
-+    }
-+    backed = to;
-+    return true;
++    state.ops.mem_map = [](uint64_t ptr, size_t bytes, uint64_t handle) -> int {
++      return static_cast<int>(
++          cuMemMap(static_cast<CUdeviceptr>(ptr), bytes, 0,
++                   static_cast<CUmemGenericAllocationHandle>(handle), 0));
++    };
++    state.ops.mem_release = [](uint64_t handle) {
++      cuMemRelease(static_cast<CUmemGenericAllocationHandle>(handle));
++    };
++    state.ops.mem_set_access = [this](uint64_t ptr, size_t bytes) -> int {
++      return static_cast<int>(cuMemSetAccess(static_cast<CUdeviceptr>(ptr), bytes, &access, 1));
++    };
++    state.ops.mem_unmap = [](uint64_t ptr, size_t bytes) {
++      cuMemUnmap(static_cast<CUdeviceptr>(ptr), bytes);
++    };
++    state.ops.address_free = [](uint64_t base, size_t total_bytes) {
++      cuMemAddressFree(static_cast<CUdeviceptr>(base), total_bytes);
++    };
++    state.ops.error_string = [](int rc) -> const char* {
++      const char* msg = nullptr;
++      cuGetErrorString(static_cast<CUresult>(rc), &msg);
++      return msg;
++    };
++    CUdeviceptr base = 0;
++    check(cuMemAddressReserve(&base, plane * planes, 0, 0, 0), "reserve");
++    state.base = static_cast<uint64_t>(base);
++  }
++
++  bool grow(size_t to, bool throw_on_oom = true,
++            const std::function<bool(bool)>& consensus = {},
++            const std::function<int(size_t, size_t)>& fault_injector = {}) {
++    return state.grow(to, throw_on_oom, consensus, fault_injector);
 +  }
 +};
 +
 +KvPool::KvPool() = default;
 +
 +int64_t KvPool::backed_blocks() const {
-+  return tail_ ? static_cast<int64_t>(tail_->backed / tail_->stride) : total_blocks();
++  return tail_ ? static_cast<int64_t>(tail_->state.backed / tail_->state.stride) : total_blocks();
 +}
 +
 +bool KvPool::back_blocks(int64_t count) {
 +  if (!tail_ || count <= backed_blocks()) return true;
 +  if (pre_grow_hook_) pre_grow_hook_();
 +  if (count <= backed_blocks()) return true;
-+  const size_t bytes = static_cast<size_t>(count) * tail_->stride;
-+  const size_t target = std::min(tail_->plane, (bytes + tail_->step - 1) / tail_->step * tail_->step);
-+  if (target <= tail_->backed) return true;
-+  return tail_->grow(target, /*throw_on_oom=*/false);
++  const size_t bytes = static_cast<size_t>(count) * tail_->state.stride;
++  const size_t target =
++      std::min(tail_->state.plane, (bytes + tail_->state.step - 1) / tail_->state.step * tail_->state.step);
++  if (target <= tail_->state.backed) return true;
++  return tail_->grow(target, /*throw_on_oom=*/false, grow_consensus_hook_, grow_fault_injector_);
 +}
 +
  KvPool::~KvPool() {
@@ -11996,7 +12258,7 @@ index 69cdede..904b230 100644
    cudaFree(ks_base_);
    cudaFree(vs_base_);
  }
-@@ -57,14 +168,21 @@ size_t KvPool::cache_bytes(const KvPoolShape& s) {
+@@ -57,14 +161,21 @@ size_t KvPool::cache_bytes(const KvPoolShape& s) {
           PagedBlockTable::table_bytes(s.max_requests, s.token_slots / s.block_tokens);
  }
  
@@ -12011,9 +12273,9 @@ index 69cdede..904b230 100644
 -  alloc(reinterpret_cast<void**>(&v_base_), v_off_.back());
 +  if (defer_tail) {
 +    tail_ = std::make_unique<Tail>(shape_, k_off_[1]);
-+    tail_->grow(tail_->plane / 4 * 3);
-+    k_base_ = reinterpret_cast<uint16_t*>(tail_->base);
-+    v_base_ = reinterpret_cast<uint16_t*>(tail_->base + k_off_.back());
++    tail_->grow(tail_->state.plane / 4 * 3);
++    k_base_ = reinterpret_cast<uint16_t*>(static_cast<CUdeviceptr>(tail_->state.base));
++    v_base_ = reinterpret_cast<uint16_t*>(static_cast<CUdeviceptr>(tail_->state.base) + k_off_.back());
 +  } else {
 +    alloc(reinterpret_cast<void**>(&k_base_), k_off_.back());
 +    alloc(reinterpret_cast<void**>(&v_base_), v_off_.back());
@@ -12021,15 +12283,15 @@ index 69cdede..904b230 100644
    if (shape_.fp8()) {
      alloc(reinterpret_cast<void**>(&ks_base_), s_off_.back() * sizeof(float));
      alloc(reinterpret_cast<void**>(&vs_base_), s_off_.back() * sizeof(float));
-@@ -96,8 +214,13 @@ KvCache KvPool::view(int layer) const {
+@@ -96,8 +207,13 @@ KvCache KvPool::view(int layer) const {
  
  void KvPool::reset_all(cudaStream_t stream) {
    if (!initialized_) throw std::logic_error("KvPool: reset_all before init");
 -  DGPP_CUDA_OK(cudaMemsetAsync(k_base_, 0, k_off_.back(), stream));
 -  DGPP_CUDA_OK(cudaMemsetAsync(v_base_, 0, v_off_.back(), stream));
 +  if (tail_) {
-+    for (const auto& [ptr, bytes] : tail_->mappings)
-+      DGPP_CUDA_OK(cudaMemsetAsync(reinterpret_cast<void*>(ptr), 0, bytes, stream));
++    for (const auto& [ptr, bytes] : tail_->state.mappings)
++      DGPP_CUDA_OK(cudaMemsetAsync(reinterpret_cast<void*>(static_cast<CUdeviceptr>(ptr)), 0, bytes, stream));
 +  } else {
 +    DGPP_CUDA_OK(cudaMemsetAsync(k_base_, 0, k_off_.back(), stream));
 +    DGPP_CUDA_OK(cudaMemsetAsync(v_base_, 0, v_off_.back(), stream));
@@ -12038,7 +12300,7 @@ index 69cdede..904b230 100644
      DGPP_CUDA_OK(cudaMemsetAsync(ks_base_, 0, s_off_.back() * sizeof(float), stream));
      DGPP_CUDA_OK(cudaMemsetAsync(vs_base_, 0, s_off_.back() * sizeof(float), stream));
 diff --git a/src/models/kv_pool.hpp b/src/models/kv_pool.hpp
-index f4adace..6682f39 100644
+index f4adace..d5a6bbe 100644
 --- a/src/models/kv_pool.hpp
 +++ b/src/models/kv_pool.hpp
 @@ -11,6 +11,8 @@
@@ -12050,7 +12312,7 @@ index f4adace..6682f39 100644
  #include <vector>
  
  #include <cuda_runtime.h>
-@@ -55,12 +57,14 @@ struct KvCache {
+@@ -55,12 +57,20 @@ struct KvCache {
  
  class KvPool {
   public:
@@ -12063,11 +12325,17 @@ index f4adace..6682f39 100644
 -  void init(const KvPoolShape& shape);
 +  void init(const KvPoolShape& shape, bool defer_tail = false);
 +  void set_pre_grow_hook(std::function<void()> hook) { pre_grow_hook_ = std::move(hook); }
++  void set_grow_consensus_hook(std::function<bool(bool)> hook) {
++    grow_consensus_hook_ = std::move(hook);
++  }
++  void set_grow_fault_injector(std::function<int(size_t, size_t)> injector) {
++    grow_fault_injector_ = std::move(injector);
++  }
 +  int64_t backed_blocks() const;
    bool initialized() const { return initialized_; }
    static size_t cache_bytes(const KvPoolShape& shape);
  
-@@ -75,6 +79,10 @@ class KvPool {
+@@ -75,6 +85,10 @@ class KvPool {
    KvCache view(int layer) const;
  
    bool ensure_request_blocks(int req, int64_t tokens, cudaStream_t stream) {
@@ -12078,7 +12346,7 @@ index f4adace..6682f39 100644
      return table_.ensure_request_blocks(req, tokens, stream);
    }
    void release_request_blocks(int req, cudaStream_t stream) {
-@@ -89,7 +97,10 @@ class KvPool {
+@@ -89,7 +103,10 @@ class KvPool {
    }
    void pin_blocks(const int32_t* blocks, int64_t n) { table_.pin_blocks(blocks, n); }
    void unpin_blocks(const int32_t* blocks, int64_t n) { table_.unpin_blocks(blocks, n); }
@@ -12090,17 +12358,163 @@ index f4adace..6682f39 100644
    // Every layer's rows of physical block `src` into `dst`, stream-ordered.
    void copy_block_contents(int32_t src, int32_t dst, cudaStream_t stream);
    int32_t block_refcount(int32_t block) const { return table_.block_refcount(block); }
-@@ -100,6 +111,10 @@ class KvPool {
+@@ -100,6 +117,12 @@ class KvPool {
    std::vector<CachePlane> planes() const;
  
   private:
 +  struct Tail;
 +  std::unique_ptr<Tail> tail_;
 +  std::function<void()> pre_grow_hook_;
++  std::function<bool(bool)> grow_consensus_hook_;
++  std::function<int(size_t, size_t)> grow_fault_injector_;
 +  bool back_blocks(int64_t count);
    KvPoolShape shape_;
    bool initialized_ = false;
    PagedBlockTable table_;
+diff --git a/src/models/kv_tail_vmm.hpp b/src/models/kv_tail_vmm.hpp
+new file mode 100644
+index 0000000..924fa6b
+--- /dev/null
++++ b/src/models/kv_tail_vmm.hpp
+@@ -0,0 +1,138 @@
++#pragma once
++// Deferred-tail VMM backing transaction shared by KvPool::Tail (production CUDA
++// driver VMM) and host-side TP4 consensus / single-rank OOM unit tests.
++//
++// Invariant: under TP>1, every rank invokes grow() in strict lockstep (same
++// backed/target bytes, quiescent stream and collective bus). Local plane
++// allocation failures (OOM) roll back local planes immediately without throwing
++// and still enter consensus(local_ok). If ANY rank hit OOM, consensus returns
++// false on every rank, and ranks whose local allocations succeeded unmap every
++// newly added plane so backed bytes stay identical across the world with zero
++// VMM handle or mapping leaks.
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <functional>
++#include <stdexcept>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "common/log.hpp"
++
++namespace dgpp {
++
++struct KvTailVmmOps {
++  static constexpr int kSuccess = 0;
++  static constexpr int kOutOfMemory = 2;  // matches CUDA_ERROR_OUT_OF_MEMORY
++
++  std::function<int(uint64_t* handle, size_t bytes)> mem_create;
++  std::function<int(uint64_t ptr, size_t bytes, uint64_t handle)> mem_map;
++  std::function<void(uint64_t handle)> mem_release;
++  std::function<int(uint64_t ptr, size_t bytes)> mem_set_access;
++  std::function<void(uint64_t ptr, size_t bytes)> mem_unmap;
++  std::function<void(uint64_t base, size_t total_bytes)> address_free;
++  std::function<const char*(int rc)> error_string;
++};
++
++struct KvTailState {
++  uint64_t base = 0;
++  size_t plane = 0;
++  size_t planes = 0;
++  size_t stride = 0;
++  size_t step = 0;
++  size_t backed = 0;
++  std::vector<std::pair<uint64_t, size_t>> mappings;
++  KvTailVmmOps ops;
++
++  ~KvTailState() {
++    rollback(0);
++    if (base && ops.address_free) ops.address_free(base, plane * planes);
++  }
++
++  void check(int rc, const char* operation) const {
++    if (rc == KvTailVmmOps::kSuccess) return;
++    const char* message = ops.error_string ? ops.error_string(rc) : nullptr;
++    throw std::runtime_error(std::string("KvPool: ") + operation + ": " +
++                             (message ? message : "VMM failure"));
++  }
++
++  void rollback(size_t from) noexcept {
++    while (mappings.size() > from) {
++      const auto [ptr, bytes] = mappings.back();
++      if (ops.mem_unmap) ops.mem_unmap(ptr, bytes);
++      mappings.pop_back();
++    }
++  }
++
++  // Grows VMM backing to `to` bytes per plane across all `planes`.
++  // - throw_on_oom == true (startup init): throws on any failure, rolling back.
++  // - throw_on_oom == false (lazy runtime growth): OOM triggers local rollback,
++  //   TP consensus across all ranks, and full peer rollback if any rank failed.
++  // - fault_injector (optional, test-only): returns a 0-based plane index at
++  //   which to inject OOM (< 0 disables injection).
++  bool grow(size_t to, bool throw_on_oom = true,
++            const std::function<bool(bool)>& consensus = {},
++            const std::function<int(size_t, size_t)>& fault_injector = {}) {
++    to = std::min(to, plane);
++    if (to <= backed) return true;
++    const size_t bytes = to - backed;
++    const size_t initial = mappings.size();
++    const int fail_plane = (!throw_on_oom && fault_injector) ? fault_injector(backed, to) : -1;
++    bool local_ok = true;
++    const char* failed_op = nullptr;
++
++    auto handle_failure = [&](int rc, const char* op) -> bool {
++      if (rc == KvTailVmmOps::kSuccess) return false;
++      if (!throw_on_oom && rc == KvTailVmmOps::kOutOfMemory) {
++        rollback(initial);
++        local_ok = false;
++        failed_op = op;
++        return true;
++      }
++      check(rc, op);
++      return false;
++    };
++
++    try {
++      for (size_t i = 0; i < planes; ++i) {
++        if (fail_plane >= 0 && i == static_cast<size_t>(fail_plane)) {
++          (void)handle_failure(KvTailVmmOps::kOutOfMemory, "allocate (injected)");
++          break;
++        }
++        uint64_t handle = 0;
++        const int alloc_rc = ops.mem_create(&handle, bytes);
++        if (handle_failure(alloc_rc, "allocate")) break;
++        const uint64_t ptr = base + i * plane + backed;
++        const int mapped = ops.mem_map(ptr, bytes, handle);
++        ops.mem_release(handle);  // a successful mapping holds its own reference
++        if (handle_failure(mapped, "map")) break;
++        mappings.emplace_back(ptr, bytes);
++        const int access_rc = ops.mem_set_access(ptr, bytes);
++        if (handle_failure(access_rc, "set access")) break;
++      }
++    } catch (...) {
++      rollback(initial);
++      throw;
++    }
++
++    const bool all_ok = (!throw_on_oom && consensus) ? consensus(local_ok) : local_ok;
++    if (!all_ok) {
++      if (local_ok) {
++        rollback(initial);
++        DGPP_LOG_WARN(
++            "KvPool: deferred tail peer hit OOM growing {} -> {} MiB/plane ({} planes); "
++            "rolled back local mappings for TP lockstep",
++            backed >> 20, to >> 20, planes);
++      } else {
++        DGPP_LOG_WARN("KvPool: deferred tail {} hit OOM growing {} -> {} MiB/plane ({} planes); rolled back",
++                      failed_op ? failed_op : "allocate", backed >> 20, to >> 20, planes);
++      }
++      return false;
++    }
++    backed = to;
++    return true;
++  }
++};
++
++}  // namespace dgpp
 diff --git a/src/models/moe_layer.cpp b/src/models/moe_layer.cpp
 index e09181d..b036a91 100644
 --- a/src/models/moe_layer.cpp
@@ -17603,10 +18017,68 @@ index cfa2d97..ce8951d 100644
    // The deepest live entry whose position is one of `cuts` (all < the
    // prompt's length) and whose ids equal the prompt's first `position`
 diff --git a/src/sched/scheduler.cpp b/src/sched/scheduler.cpp
-index eccc588..ebf84aa 100644
+index eccc588..61155d0 100644
 --- a/src/sched/scheduler.cpp
 +++ b/src/sched/scheduler.cpp
-@@ -428,6 +428,89 @@ bool Scheduler::evict_to_fit(const Request& r, int64_t& free_blocks) {
+@@ -256,15 +256,48 @@ void Scheduler::grow_reservations() {
+       if (shed == static_cast<int>(i)) break;
+     }
+     if (r.state != State::kActive) continue;
+-    engine_->reserve(r.slot, target);
+-    r.reserved_tokens = target;
+-    ++grows_;
+-    if (observer_) observer_->on_grow(r.spec.id, target);
+-    DGPP_LOG_INFO(
+-        "sched: request '{}' reservation grown to {} tokens ({} blocks; pool "
+-        "{}/{} blocks in use)",
+-        r.spec.id, target, engine_->reservation_blocks(target),
+-        engine_->pool_blocks_in_use(), engine_->pool_blocks_total());
++    for (;;) {
++      try {
++        engine_->reserve(r.slot, target);
++        r.reserved_tokens = target;
++        ++grows_;
++        if (observer_) observer_->on_grow(r.spec.id, target);
++        DGPP_LOG_INFO(
++            "sched: request '{}' reservation grown to {} tokens ({} blocks; pool "
++            "{}/{} blocks in use)",
++            r.spec.id, target, engine_->reservation_blocks(target),
++            engine_->pool_blocks_in_use(), engine_->pool_blocks_total());
++        break;
++      } catch (const CachePoolExhausted& e) {
++        // 1. Shrink speculative window growth to the minimum next-step need first.
++        if (target > need) {
++          target = need;
++          continue;
++        }
++        // 2. Evict idle unattached prefix cache to reclaim backed blocks.
++        if (cache_.enabled()) {
++          const int evict_slot = evict_memory_entry();
++          if (evict_slot >= 0) {
++            free_arena_slot(evict_slot);
++            emit_prefix(r.spec.id, "evict", 0, evict_slot);
++            continue;
++          }
++        }
++        // 3. No evictable cache remains: shed the youngest live/prefilling
++        //    request so older active sessions survive.
++        const int victim = youngest_active_after(static_cast<int>(i));
++        const int shed = victim >= 0 ? victim : static_cast<int>(i);
++        Request& v = requests_[static_cast<size_t>(shed)];
++        DGPP_LOG_WARN(
++            "sched: KV backing exhausted ({}) — request '{}' shed after {} tokens so "
++            "request '{}' can write its next step ({} in use, {} backed of {})",
++            e.what(), v.spec.id, v.steps_done, r.spec.id, engine_->pool_blocks_in_use(),
++            engine_->pool_blocks_backed(), engine_->pool_blocks_total());
++        ++pool_sheds_;
++        retire(shed, Result::Status::kDone, Result::Reason::kPoolExhausted);
++        if (shed == static_cast<int>(i)) break;
++      }
++    }
+   }
+ }
+ 
+@@ -428,6 +461,89 @@ bool Scheduler::evict_to_fit(const Request& r, int64_t& free_blocks) {
    }
  }
  
@@ -17696,7 +18168,7 @@ index eccc588..ebf84aa 100644
  int Scheduler::next_admissible() {
    for (size_t i = 0; i < requests_.size(); ++i) {
      if (requests_[i].state != State::kQueued) continue;
-@@ -435,6 +518,15 @@ int Scheduler::next_admissible() {
+@@ -435,6 +551,15 @@ int Scheduler::next_admissible() {
      // (issue #26) stands aside until the op's commit lands, as does one whose
      // restore an op in flight blocks (start_restores decided at the tick's top).
      if (requests_[i].restore_op != 0 || requests_[i].restore_blocked) continue;
@@ -17712,7 +18184,7 @@ index eccc588..ebf84aa 100644
      // No head-of-line blocking: the OLDEST request that FITS admits. A
      // large deferred request must not dam the queue behind it — the
      // starvation it could suffer under an unbounded small-request stream
-@@ -611,6 +703,9 @@ const Scheduler::Result* Scheduler::find(const std::string& id) const {
+@@ -611,6 +736,9 @@ const Scheduler::Result* Scheduler::find(const std::string& id) const {
  
  int Scheduler::admit_prepare(int arrival) {
    Request& r = requests_[static_cast<size_t>(arrival)];
@@ -17722,7 +18194,7 @@ index eccc588..ebf84aa 100644
    const int slot = free_slot();
    if (slot < 0)
      throw std::logic_error("Scheduler: admit without a free slot");
-@@ -620,6 +715,7 @@ int Scheduler::admit_prepare(int arrival) {
+@@ -620,6 +748,7 @@ int Scheduler::admit_prepare(int arrival) {
    engine_->configure_logprobs(slot, r.spec.logprobs);
    engine_->configure_constraint(slot, r.spec.grammar);
    engine_->configure_logit_bias(slot, r.spec.logit_bias);
@@ -17730,33 +18202,588 @@ index eccc588..ebf84aa 100644
    // The slot is taken for the group's other members' free_slot() scans.
    slots_[static_cast<size_t>(slot)] = arrival;
    engine_->prefill_monitor()->begin(slot, r.spec.id, static_cast<int64_t>(r.spec.prompt.size()));
-@@ -738,8 +834,10 @@ void Scheduler::admit(int arrival) {
-       // the arena full, was this very entry (the curve sweep's find of
-       // 2026-09-05: "PrefixArena: slot 25 is empty" — the victim's slot came
-       // back as the snapshot slot, and the prefill attached to nothing).
+@@ -666,7 +795,7 @@ std::vector<int> Scheduler::admissible_group(int first, int64_t budget) {
+   return group;
+ }
+ 
+-void Scheduler::admit_group(const std::vector<int>& arrivals) {
++int64_t Scheduler::admit_group(const std::vector<int>& arrivals) {
+   if (arrivals.size() < 2) throw std::logic_error("Scheduler: a group admission of fewer than two");
+   std::vector<int> slots;
+   std::vector<const std::vector<int64_t>*> prompts;
+@@ -678,6 +807,22 @@ void Scheduler::admit_group(const std::vector<int>& arrivals) {
+   std::vector<int32_t> tokens;
+   try {
+     tokens = engine_->prefill_group(slots, prompts);
++  } catch (const CachePoolExhausted& e) {
++    for (const int slot : slots) {
++      slots_[static_cast<size_t>(slot)] = -1;
++      engine_->prefill_monitor()->finish(slot);
++    }
++    DGPP_LOG_WARN(
++        "sched: group prefill of {} requests hit KV backing exhaustion ({}) — "
++        "falling back to individual admission",
++        arrivals.size(), e.what());
++    int64_t consumed = 0;
++    for (const int arrival : arrivals) {
++      const int64_t prompt_size =
++          static_cast<int64_t>(requests_[static_cast<size_t>(arrival)].spec.prompt.size());
++      if (admit(arrival)) consumed += prompt_size;
++    }
++    return consumed;
+   } catch (...) {
+     for (const int slot : slots) {
+       slots_[static_cast<size_t>(slot)] = -1;
+@@ -692,207 +837,307 @@ void Scheduler::admit_group(const std::vector<int>& arrivals) {
+     throw std::runtime_error("Scheduler: the engine's group prefill returned " + std::to_string(tokens.size()) +
+                              " tokens for " + std::to_string(arrivals.size()) + " requests");
+   prefill_ms_ += prefill_ms;  // one physical group, not one execution per member
++  int64_t consumed = 0;
+   for (size_t i = 0; i < arrivals.size(); ++i) {
+     Request& r = requests_[static_cast<size_t>(arrivals[i])];
+-    if (cache_on(r)) {
+-      ++cache_.stats().misses;
+-      log_prefix_miss(r);
++    const int64_t prompt_size = static_cast<int64_t>(r.spec.prompt.size());
++    try {
++      if (tokens[i] >= 0) {
++        try {
++          engine_->reserve(slots[i], initial_reserve_tokens(r.spec));
++        } catch (...) {
++          slots_[static_cast<size_t>(slots[i])] = -1;
++          engine_->close(slots[i]);
++          throw;
++        }
++      }
++      if (cache_on(r)) {
++        ++cache_.stats().misses;
++        log_prefix_miss(r);
++      }
++      admit_finish(arrivals[i], slots[i], tokens[i], prefill_ms, 0,
++                   /*resumed=*/false, /*already_reserved=*/tokens[i] >= 0);
++      consumed += prompt_size;
++    } catch (const CachePoolExhausted& e) {
++      DGPP_LOG_WARN(
++          "sched: KV backing exhausted ({}) — rejecting new request '{}' after group prefill "
++          "({} in use, {} backed of {}) to protect active sessions",
++          e.what(), r.spec.id, engine_->pool_blocks_in_use(),
++          engine_->pool_blocks_backed(), engine_->pool_blocks_total());
++      ++pool_sheds_;
++      retire(arrivals[i], Result::Status::kDone, Result::Reason::kPoolExhausted);
+     }
+-    // The group's wall on every member: each waited for the whole forward.
+-    admit_finish(arrivals[i], slots[i], tokens[i], prefill_ms, 0);
+   }
+   DGPP_LOG_INFO("sched: {} requests admitted together in one prefill ({:.0f} ms)", arrivals.size(), prefill_ms);
++  return consumed;
+ }
+ 
+-void Scheduler::admit(int arrival) {
++bool Scheduler::admit(int arrival) {
+   Request& r = requests_[static_cast<size_t>(arrival)];
+   const int slot = admit_prepare(arrival);
+-  int32_t token = -1;
+-  int64_t attached = 0;  // prompt tokens an attach skipped (meters)
+-  const auto t_prefill = std::chrono::steady_clock::now();
+-  if (!cache_on(r)) {
+-    // No cache for this request: the pre-cache op, exactly.
+-    try {
+-      token = r.spec.images.empty() ? engine_->prefill(slot, r.spec.prompt)
+-                                    : engine_->prefill_images(slot, r.spec.prompt, r.spec.images);
+-    } catch (...) {
+-      engine_->prefill_monitor()->finish(slot);
+-      slots_[static_cast<size_t>(slot)] = -1;
+-      throw;
+-    }
+-  } else {
+-    // The prefix cache's plan (M7): attach to the deepest matching entry at
+-    // one of the prompt's cuts, or deeper inside an entry the prompt shares
+-    // more with, and save the deepest cut plus an earlier document cut for
+-    // long prompts. The deepest cut gets an arena slot first; a full arena
+-    // may skip the extra snapshot.
+-    const PrefixPlan plan = plan_prefix(r);
+-    const std::vector<int64_t> cuts = cut_boundaries(r);
++  for (;;) {
++    int32_t token = -1;
++    int64_t attached = 0;  // prompt tokens an attach skipped (meters)
++    const auto t_prefill = std::chrono::steady_clock::now();
++    PrefixPlan plan;
+     SchedulerEngine::PrefixPrefill pp;
+-    pp.boundaries = &cuts;
+-    pp.images = &r.spec.images;
+     int snap_slot = -1;
+-    if (plan.attach_entry >= 0) {
+-      // Attach first: an attached entry is never evicted, and the snapshot
+-      // slot acquired next may evict the LRU unattached entry — which, with
+-      // the arena full, was this very entry (the curve sweep's find of
+-      // 2026-09-05: "PrefixArena: slot 25 is empty" — the victim's slot came
+-      // back as the snapshot slot, and the prefill attached to nothing).
 -      cache_.attach(plan.attach_entry, ticks_, "", plan.attach_position);
 -      if (const int d = cache_.entry(plan.attach_entry).disk; d >= 0) disk_.touch(d, ticks_);
-+      cache_.attach(plan.attach_entry, ticks_, r.spec.cache_key, plan.attach_position);
-+      if (const int d = cache_.entry(plan.attach_entry).disk; d >= 0) {
-+        if (disk_.touch(d, ticks_, r.spec.cache_key)) persist_disk_index();
+-      pp.attach_slot = cache_.entry(plan.attach_entry).slot;
+-      pp.attach_position = plan.attach_position;
+-      log_prefix_within(r, plan);
+-    }
+-    if (plan.snap_position > 0) {
+-      snap_slot = acquire_arena_slot(r.spec.id);
+-      if (snap_slot >= 0) {
+-        pp.snap_slot = snap_slot;
+-        pp.snap_position = plan.snap_position;
++    bool attached_now = false;
++    try {
++      if (!cache_on(r)) {
++        // No cache for this request: the pre-cache op, exactly.
++        token = r.spec.images.empty() ? engine_->prefill(slot, r.spec.prompt)
++                                      : engine_->prefill_images(slot, r.spec.prompt, r.spec.images);
+       } else {
+-        ++cache_.stats().skipped_no_slot;
++        plan = plan_prefix(r);
++        const std::vector<int64_t> cuts = cut_boundaries(r);
++        pp.boundaries = &cuts;
++        pp.images = &r.spec.images;
++        if (plan.attach_entry >= 0) {
++          cache_.attach(plan.attach_entry, ticks_, r.spec.cache_key, plan.attach_position);
++          attached_now = true;
++          pp.attach_slot = cache_.entry(plan.attach_entry).slot;
++          pp.attach_position = plan.attach_position;
++        }
++        if (plan.snap_position > 0) {
++          snap_slot = acquire_arena_slot(r.spec.id);
++          if (snap_slot >= 0) {
++            pp.snap_slot = snap_slot;
++            pp.snap_position = plan.snap_position;
++          }
++        }
++        if (plan.head_snap_position > 0) {
++          pp.head_snap_slot = acquire_arena_slot(r.spec.id);
++          if (pp.head_snap_slot >= 0) pp.head_snap_position = plan.head_snap_position;
++        }
++        if (plan.body_snap_position > 0) {
++          pp.body_snap_slot = acquire_arena_slot(r.spec.id);
++          if (pp.body_snap_slot >= 0) pp.body_snap_position = plan.body_snap_position;
++        }
++        engine_->prefill_monitor()->begin(slot, r.spec.id, static_cast<int64_t>(r.spec.prompt.size()),
++                                         pp.attach_position);
++        token = engine_->prefill_cached(slot, r.spec.prompt, &pp);
+       }
+-    }
+-    // The head cut before the body cut: shared by every conversation under
+-    // the system prompt, it is the more valuable entry when slots are scarce.
+-    if (plan.head_snap_position > 0) {
+-      pp.head_snap_slot = acquire_arena_slot(r.spec.id);
+-      if (pp.head_snap_slot >= 0)
+-        pp.head_snap_position = plan.head_snap_position;
+-      else
+-        ++cache_.stats().skipped_no_slot;
+-    }
+-    if (plan.body_snap_position > 0) {
+-      pp.body_snap_slot = acquire_arena_slot(r.spec.id);
+-      if (pp.body_snap_slot >= 0)
+-        pp.body_snap_position = plan.body_snap_position;
+-      else
+-        ++cache_.stats().skipped_no_slot;
+-    }
+-    try {
+-      engine_->prefill_monitor()->begin(slot, r.spec.id, static_cast<int64_t>(r.spec.prompt.size()),
+-                                       pp.attach_position);
+-      token = engine_->prefill_cached(slot, r.spec.prompt, &pp);
++      const double prefill_ms = std::chrono::duration<double, std::milli>(
++                                    std::chrono::steady_clock::now() - t_prefill)
++                                    .count();
++      if (token < 0) {
++        slots_[static_cast<size_t>(slot)] = -1;
++        engine_->close(slot);
++        throw std::runtime_error("Scheduler: engine prefill returned token " +
++                                 std::to_string(token) + " for request '" +
++                                 r.spec.id + "'");
 +      }
-       pp.attach_slot = cache_.entry(plan.attach_entry).slot;
-       pp.attach_position = plan.attach_position;
-       log_prefix_within(r, plan);
-@@ -815,8 +913,10 @@ void Scheduler::begin_prefill(int arrival, int64_t budget) {
-     if (cache_on(r)) {
-       const PrefixPlan plan = plan_prefix(r);
-       if (plan.attach_entry >= 0) {
++      // Reserve BEFORE publishing prefix snapshots or calling admit_finish()
++      // (which emits the first token and may immediately retire max_steps==1 / EOS).
++      const int64_t reserved = initial_reserve_tokens(r.spec);
++      try {
++        engine_->reserve(slot, reserved);
++      } catch (...) {
++        engine_->close(slot);
++        throw;
++      }
++      if (cache_on(r)) {
++        if (plan.attach_entry >= 0) {
++          if (const int d = cache_.entry(plan.attach_entry).disk; d >= 0) {
++            if (disk_.touch(d, ticks_, r.spec.cache_key)) persist_disk_index();
++          }
++          r.attach_entry = plan.attach_entry;
++          r.attach_position = plan.attach_position;
++          attached = plan.attach_position;
++          emit_prefix(r.spec.id, "attach", plan.attach_position, pp.attach_slot);
++          log_prefix_within(r, plan);
++        } else {
++          ++cache_.stats().misses;
++          log_prefix_miss(r);
++        }
++        if (plan.snap_position > 0 && snap_slot < 0) ++cache_.stats().skipped_no_slot;
++        if (plan.head_snap_position > 0 && pp.head_snap_slot < 0) ++cache_.stats().skipped_no_slot;
++        if (plan.body_snap_position > 0 && pp.body_snap_slot < 0) ++cache_.stats().skipped_no_slot;
++        finish_prefill_snapshot(r, snap_slot, plan.snap_position, pp.snap_taken);
++        finish_prefill_snapshot(r, pp.head_snap_slot, pp.head_snap_position, pp.head_snap_taken,
++                                /*head=*/true);
++        finish_prefill_snapshot(r, pp.body_snap_slot, pp.body_snap_position, pp.body_snap_taken);
++      }
++      prefill_ms_ += prefill_ms;
++      admit_finish(arrival, slot, token, prefill_ms, attached, /*resumed=*/false,
++                   /*already_reserved=*/true);
++      return true;
++    } catch (const CachePoolExhausted& e) {
++      if (attached_now && plan.attach_entry >= 0) cache_.detach(plan.attach_entry);
++      if (snap_slot >= 0) free_arena_slot(snap_slot);
++      if (pp.head_snap_slot >= 0) free_arena_slot(pp.head_snap_slot);
++      if (pp.body_snap_slot >= 0) free_arena_slot(pp.body_snap_slot);
++      // Reclaim idle unattached prefix-cache entries first to free backed blocks.
++      if (cache_.enabled()) {
++        const int evict_slot = evict_memory_entry();
++        if (evict_slot >= 0) {
++          free_arena_slot(evict_slot);
++          emit_prefix(r.spec.id, "evict", 0, evict_slot);
++          slots_[static_cast<size_t>(slot)] = arrival;
++          continue;
++        }
++      }
++      engine_->prefill_monitor()->finish(slot);
++      slots_[static_cast<size_t>(slot)] = -1;
++      DGPP_LOG_WARN(
++          "sched: KV backing exhausted ({}) — rejecting new request '{}' at admission "
++          "({} in use, {} backed of {}) to protect active sessions",
++          e.what(), r.spec.id, engine_->pool_blocks_in_use(),
++          engine_->pool_blocks_backed(), engine_->pool_blocks_total());
++      ++pool_sheds_;
++      retire(arrival, Result::Status::kDone, Result::Reason::kPoolExhausted);
++      return false;
+     } catch (...) {
+       engine_->prefill_monitor()->finish(slot);
+       slots_[static_cast<size_t>(slot)] = -1;
+-      if (plan.attach_entry >= 0) cache_.detach(plan.attach_entry);
++      if (attached_now && plan.attach_entry >= 0) cache_.detach(plan.attach_entry);
+       if (snap_slot >= 0) free_arena_slot(snap_slot);
+       if (pp.head_snap_slot >= 0) free_arena_slot(pp.head_snap_slot);
+       if (pp.body_snap_slot >= 0) free_arena_slot(pp.body_snap_slot);
+       throw;
+     }
+-    if (plan.attach_entry >= 0) {
+-      r.attach_entry = plan.attach_entry;
+-      r.attach_position = plan.attach_position;
+-      attached = plan.attach_position;
+-      emit_prefix(r.spec.id, "attach", plan.attach_position, pp.attach_slot);
+-    } else {
+-      ++cache_.stats().misses;
+-      log_prefix_miss(r);
+-    }
+-    finish_prefill_snapshot(r, snap_slot, plan.snap_position, pp.snap_taken);
+-    finish_prefill_snapshot(r, pp.head_snap_slot, pp.head_snap_position, pp.head_snap_taken,
+-                            /*head=*/true);
+-    finish_prefill_snapshot(r, pp.body_snap_slot, pp.body_snap_position, pp.body_snap_taken);
+   }
+-  const double prefill_ms = std::chrono::duration<double, std::milli>(
+-                                std::chrono::steady_clock::now() - t_prefill)
+-                                .count();
+-  prefill_ms_ += prefill_ms;
+-  admit_finish(arrival, slot, token, prefill_ms, attached);
+ }
+ 
+-void Scheduler::begin_prefill(int arrival, int64_t budget) {
++bool Scheduler::begin_prefill(int arrival, int64_t budget) {
+   Request& r = requests_[static_cast<size_t>(arrival)];
+   const int slot = admit_prepare(arrival);
+   const std::vector<int64_t> cuts = cut_boundaries(r);
+-  SchedulerEngine::PrefixPrefill pp;
+-  pp.boundaries = &cuts;
+-  pp.images = &r.spec.images;
+   r.admitted_at = std::chrono::steady_clock::now();
+-  try {
+-    if (cache_on(r)) {
+-      const PrefixPlan plan = plan_prefix(r);
+-      if (plan.attach_entry >= 0) {
 -        cache_.attach(plan.attach_entry, ticks_, "", plan.attach_position);
 -        if (const int d = cache_.entry(plan.attach_entry).disk; d >= 0) disk_.touch(d, ticks_);
-+        cache_.attach(plan.attach_entry, ticks_, r.spec.cache_key, plan.attach_position);
-+        if (const int d = cache_.entry(plan.attach_entry).disk; d >= 0) {
-+          if (disk_.touch(d, ticks_, r.spec.cache_key)) persist_disk_index();
+-        r.attach_entry = plan.attach_entry;
+-        r.attach_position = plan.attach_position;
+-        pp.attach_slot = cache_.entry(plan.attach_entry).slot;
+-        pp.attach_position = plan.attach_position;
+-        emit_prefix(r.spec.id, "attach", plan.attach_position, pp.attach_slot);
+-        log_prefix_within(r, plan);
+-      } else {
+-        ++cache_.stats().misses;
+-        log_prefix_miss(r);
++  for (;;) {
++    SchedulerEngine::PrefixPrefill pp;
++    pp.boundaries = &cuts;
++    pp.images = &r.spec.images;
++    PrefixPlan plan;
++    try {
++      if (cache_on(r)) {
++        plan = plan_prefix(r);
++        if (plan.attach_entry >= 0) {
++          cache_.attach(plan.attach_entry, ticks_, r.spec.cache_key, plan.attach_position);
++          r.attach_entry = plan.attach_entry;
++          r.attach_position = plan.attach_position;
++          pp.attach_slot = cache_.entry(plan.attach_entry).slot;
++          pp.attach_position = plan.attach_position;
 +        }
-         r.attach_entry = plan.attach_entry;
-         r.attach_position = plan.attach_position;
-         pp.attach_slot = cache_.entry(plan.attach_entry).slot;
-@@ -997,14 +1097,25 @@ void Scheduler::apply_prefill_progress(int arrival, const SchedulerEngine::Prefi
++        if (plan.snap_position > 0) {
++          r.prefill_snap_slot = acquire_arena_slot(r.spec.id);
++          r.prefill_snap_position = plan.snap_position;
++          if (r.prefill_snap_slot >= 0) {
++            pp.snap_slot = r.prefill_snap_slot;
++            pp.snap_position = plan.snap_position;
++          }
++        }
++        if (plan.head_snap_position > 0) {
++          r.prefill_head_slot = acquire_arena_slot(r.spec.id);
++          r.prefill_head_position = plan.head_snap_position;
++          if (r.prefill_head_slot >= 0) {
++            pp.head_snap_slot = r.prefill_head_slot;
++            pp.head_snap_position = plan.head_snap_position;
++          }
++        }
++        if (plan.body_snap_position > 0) {
++          r.prefill_body_slot = acquire_arena_slot(r.spec.id);
++          r.prefill_body_position = plan.body_snap_position;
++          if (r.prefill_body_slot >= 0) {
++            pp.body_snap_slot = r.prefill_body_slot;
++            pp.body_snap_position = plan.body_snap_position;
++          }
++        }
+       }
+-      if (plan.snap_position > 0) {
+-        r.prefill_snap_slot = acquire_arena_slot(r.spec.id);
+-        r.prefill_snap_position = plan.snap_position;
+-        if (r.prefill_snap_slot >= 0) {
+-          pp.snap_slot = r.prefill_snap_slot;
+-          pp.snap_position = plan.snap_position;
+-        } else ++cache_.stats().skipped_no_slot;
++      const int64_t reserved = initial_reserve_tokens(r.spec);
++      engine_->prefill_monitor()->begin(slot, r.spec.id, static_cast<int64_t>(r.spec.prompt.size()),
++                                       pp.attach_position);
++      engine_->begin_prefill(slot, r.spec.prompt, reserved, budget, pp);
++      r.reserved_tokens = reserved;
++      if (cache_on(r)) {
++        if (plan.attach_entry >= 0) {
++          if (const int d = cache_.entry(plan.attach_entry).disk; d >= 0) {
++            if (disk_.touch(d, ticks_, r.spec.cache_key)) persist_disk_index();
++          }
++          emit_prefix(r.spec.id, "attach", plan.attach_position, pp.attach_slot);
++          log_prefix_within(r, plan);
++        } else {
++          ++cache_.stats().misses;
++          log_prefix_miss(r);
++        }
++        if (plan.snap_position > 0 && r.prefill_snap_slot < 0) ++cache_.stats().skipped_no_slot;
++        if (plan.head_snap_position > 0 && r.prefill_head_slot < 0) ++cache_.stats().skipped_no_slot;
++        if (plan.body_snap_position > 0 && r.prefill_body_slot < 0) ++cache_.stats().skipped_no_slot;
+       }
+-      if (plan.head_snap_position > 0) {
+-        r.prefill_head_slot = acquire_arena_slot(r.spec.id);
+-        r.prefill_head_position = plan.head_snap_position;
+-        if (r.prefill_head_slot >= 0) {
+-          pp.head_snap_slot = r.prefill_head_slot;
+-          pp.head_snap_position = plan.head_snap_position;
+-        } else
+-          ++cache_.stats().skipped_no_slot;
++      r.prefill_ms = std::chrono::duration<double, std::milli>(
++          std::chrono::steady_clock::now() - r.admitted_at).count();
++      prefill_ms_ += r.prefill_ms;
++      r.attached_tokens = pp.attach_position;
++      prompt_tokens_ += r.attached_tokens;
++      r.admitted = true;
++      r.slot = slot;
++      r.state = State::kPrefilling;
++      r.prefill_epoch = ++execution_epoch_;
++      r.prefill_tick = ticks_;
++      slots_[static_cast<size_t>(slot)] = arrival;
++      DGPP_LOG_INFO("sched: request '{}' prefilling in slot {} ({} tokens/tick)",
++                    r.spec.id, slot, budget);
++      return true;
++    } catch (const CachePoolExhausted& e) {
++      if (r.attach_entry >= 0) {
++        cache_.detach(r.attach_entry);
++        r.attach_entry = -1;
++        r.attach_position = 0;
+       }
+-      if (plan.body_snap_position > 0) {
+-        r.prefill_body_slot = acquire_arena_slot(r.spec.id);
+-        r.prefill_body_position = plan.body_snap_position;
+-        if (r.prefill_body_slot >= 0) {
+-          pp.body_snap_slot = r.prefill_body_slot;
+-          pp.body_snap_position = plan.body_snap_position;
+-        } else
+-          ++cache_.stats().skipped_no_slot;
++      if (r.prefill_snap_slot >= 0) {
++        free_arena_slot(r.prefill_snap_slot);
++        r.prefill_snap_slot = -1;
+       }
++      if (r.prefill_body_slot >= 0) {
++        free_arena_slot(r.prefill_body_slot);
++        r.prefill_body_slot = -1;
++      }
++      if (r.prefill_head_slot >= 0) {
++        free_arena_slot(r.prefill_head_slot);
++        r.prefill_head_slot = -1;
++      }
++      if (cache_.enabled()) {
++        const int evict_slot = evict_memory_entry();
++        if (evict_slot >= 0) {
++          free_arena_slot(evict_slot);
++          emit_prefix(r.spec.id, "evict", 0, evict_slot);
++          continue;
++        }
++      }
++      engine_->prefill_monitor()->finish(slot);
++      slots_[static_cast<size_t>(slot)] = -1;
++      DGPP_LOG_WARN(
++          "sched: KV backing exhausted ({}) — rejecting new request '{}' at prefill begin "
++          "({} in use, {} backed of {}) to protect active sessions",
++          e.what(), r.spec.id, engine_->pool_blocks_in_use(),
++          engine_->pool_blocks_backed(), engine_->pool_blocks_total());
++      ++pool_sheds_;
++      retire(arrival, Result::Status::kDone, Result::Reason::kPoolExhausted);
++      return false;
++    } catch (...) {
++      engine_->prefill_monitor()->finish(slot);
++      slots_[static_cast<size_t>(slot)] = -1;
++      if (r.attach_entry >= 0) {
++        cache_.detach(r.attach_entry);
++        r.attach_entry = -1;
++        r.attach_position = 0;
++      }
++      if (r.prefill_snap_slot >= 0) {
++        free_arena_slot(r.prefill_snap_slot);
++        r.prefill_snap_slot = -1;
++      }
++      if (r.prefill_body_slot >= 0) {
++        free_arena_slot(r.prefill_body_slot);
++        r.prefill_body_slot = -1;
++      }
++      if (r.prefill_head_slot >= 0) {
++        free_arena_slot(r.prefill_head_slot);
++        r.prefill_head_slot = -1;
++      }
++      throw;
+     }
+-    const int64_t reserved = initial_reserve_tokens(r.spec);
+-    engine_->prefill_monitor()->begin(slot, r.spec.id, static_cast<int64_t>(r.spec.prompt.size()),
+-                                     pp.attach_position);
+-    engine_->begin_prefill(slot, r.spec.prompt, reserved, budget, pp);
+-    r.reserved_tokens = reserved;
+-  } catch (...) {
+-    engine_->prefill_monitor()->finish(slot);
+-    slots_[static_cast<size_t>(slot)] = -1;
+-    if (r.attach_entry >= 0) {
+-      cache_.detach(r.attach_entry);
+-      r.attach_entry = -1;
+-    }
+-    if (r.prefill_snap_slot >= 0) {
+-      free_arena_slot(r.prefill_snap_slot);
+-      r.prefill_snap_slot = -1;
+-    }
+-    if (r.prefill_body_slot >= 0) {
+-      free_arena_slot(r.prefill_body_slot);
+-      r.prefill_body_slot = -1;
+-    }
+-    if (r.prefill_head_slot >= 0) {
+-      free_arena_slot(r.prefill_head_slot);
+-      r.prefill_head_slot = -1;
+-    }
+-    throw;
+   }
+-  r.prefill_ms = std::chrono::duration<double, std::milli>(
+-      std::chrono::steady_clock::now() - r.admitted_at).count();
+-  prefill_ms_ += r.prefill_ms;
+-  r.attached_tokens = pp.attach_position;
+-  prompt_tokens_ += r.attached_tokens;
+-  r.admitted = true;
+-  r.slot = slot;
+-  r.state = State::kPrefilling;
+-  r.prefill_epoch = ++execution_epoch_;
+-  r.prefill_tick = ticks_;
+-  slots_[static_cast<size_t>(slot)] = arrival;
+-  DGPP_LOG_INFO("sched: request '{}' prefilling in slot {} ({} tokens/tick)",
+-                r.spec.id, slot, budget);
+ }
+ 
+ void Scheduler::advance_prefill(int arrival, int64_t budget) {
+@@ -910,28 +1155,56 @@ void Scheduler::advance_prefill(int arrival, int64_t budget) {
+   if (!decoders.empty() && engine_->can_mix_prefill(r.slot, slots)) {
+     rolling_snapshots();
+     const auto started = std::chrono::steady_clock::now();
+-    const auto result = engine_->advance_prefill_and_step(r.slot, budget, slots);
++    try {
++      const auto result = engine_->advance_prefill_and_step(r.slot, budget, slots);
++      const double ms = std::chrono::duration<double, std::milli>(
++          std::chrono::steady_clock::now() - started).count();
++      // Both logical operations occupied this interval. Expose the overlap
++      // explicitly so phase rates and decode-latency histograms remain honest.
++      ++prefill_chunk_steps_;
++      prefill_ms_ += ms;
++      step_ms_ += ms;
++      mixed_ms_ += ms;
++      ++mixed_steps_;
++      apply_prefill_progress(arrival, result.prefill, budget, ms);
++      apply_step_batch(decoders, result.decoded);
++      mixed_stepped_.insert(mixed_stepped_.end(), decoders.begin(), decoders.end());
++    } catch (const CachePoolExhausted& e) {
++      DGPP_LOG_WARN(
++          "sched: KV backing exhausted ({}) during mixed prefill of '{}' — "
++          "shedding prefill reader to protect active decoders",
++          e.what(), r.spec.id);
++      if (r.slot >= 0) {
++        engine_->prefill_monitor()->finish(r.slot);
++        slots_[static_cast<size_t>(r.slot)] = -1;
++        r.slot = -1;
++      }
++      ++pool_sheds_;
++      retire(arrival, Result::Status::kDone, Result::Reason::kPoolExhausted);
++    }
++    return;
++  }
++  const auto started = std::chrono::steady_clock::now();
++  try {
++    const auto progress = engine_->advance_prefill(r.slot, budget);
+     const double ms = std::chrono::duration<double, std::milli>(
+         std::chrono::steady_clock::now() - started).count();
+-    // Both logical operations occupied this interval. Expose the overlap
+-    // explicitly so phase rates and decode-latency histograms remain honest.
+     ++prefill_chunk_steps_;
+     prefill_ms_ += ms;
+-    step_ms_ += ms;
+-    mixed_ms_ += ms;
+-    ++mixed_steps_;
+-    apply_prefill_progress(arrival, result.prefill, budget, ms);
+-    apply_step_batch(decoders, result.decoded);
+-    mixed_stepped_.insert(mixed_stepped_.end(), decoders.begin(), decoders.end());
+-    return;
++    apply_prefill_progress(arrival, progress, budget, ms);
++  } catch (const CachePoolExhausted& e) {
++    DGPP_LOG_WARN(
++        "sched: KV backing exhausted ({}) during chunked prefill of '{}' — "
++        "shedding prefill reader to protect active sessions",
++        e.what(), r.spec.id);
++    if (r.slot >= 0) {
++      engine_->prefill_monitor()->finish(r.slot);
++      slots_[static_cast<size_t>(r.slot)] = -1;
++      r.slot = -1;
++    }
++    ++pool_sheds_;
++    retire(arrival, Result::Status::kDone, Result::Reason::kPoolExhausted);
+   }
+-  const auto started = std::chrono::steady_clock::now();
+-  const auto progress = engine_->advance_prefill(r.slot, budget);
+-  const double ms = std::chrono::duration<double, std::milli>(
+-      std::chrono::steady_clock::now() - started).count();
+-  ++prefill_chunk_steps_;
+-  prefill_ms_ += ms;
+-  apply_prefill_progress(arrival, progress, budget, ms);
+ }
+ 
+ void Scheduler::advance_prefill_group(const std::vector<int>& arrivals, const std::vector<int64_t>& budgets) {
+@@ -997,14 +1270,25 @@ void Scheduler::apply_prefill_progress(int arrival, const SchedulerEngine::Prefi
    if (r.prefill_computed > expected || progress.first_token < -1 ||
        (r.prefill_computed == expected && progress.first_token < 0))
      throw std::runtime_error("Scheduler: invalid prefill completion progress");
@@ -17785,7 +18812,106 @@ index eccc588..ebf84aa 100644
    finish_prefill_snapshot(r, r.prefill_body_slot, r.prefill_body_position,
                            progress.body_snap_taken);
    r.prefill_body_slot = -1;
-@@ -1319,6 +1430,7 @@ bool Scheduler::append_token(int arrival, int32_t token,
+@@ -1039,9 +1323,10 @@ bool Scheduler::admit_fitting(int64_t& tick_cap, int64_t budget, bool first_pref
+     // chunk) only when the caller allows new chunked starts, and always
+     // ends the admit loop — chunked read-ins stay one at a time.
+     if (!first_prefill) return false;
+-    begin_prefill(first, budget);
+-    advance_prefill(first, budget);
+-    tick_cap = 0;
++    if (begin_prefill(first, budget)) {
++      advance_prefill(first, budget);
++      tick_cap = 0;
++    }
+     return true;
+   }
+   // The prospective fit: a fitting one-shot past the tick's remaining cap
+@@ -1057,15 +1342,11 @@ bool Scheduler::admit_fitting(int64_t& tick_cap, int64_t budget, bool first_pref
+   const std::vector<int> group =
+       admissible_group(first, budget > 0 ? std::min(budget, tick_cap) : budget);
+   if (group.size() >= 2) {
+-    int64_t total = 0;
+-    for (const int a : group)
+-      total += static_cast<int64_t>(requests_[static_cast<size_t>(a)].spec.prompt.size());
+-    admit_group(group);
+-    tick_cap -= total;
++    const int64_t consumed = admit_group(group);
++    tick_cap = std::max<int64_t>(0, tick_cap - consumed);
+     return true;
+   }
+-  admit(first);
+-  tick_cap = std::max<int64_t>(0, tick_cap - P);
++  if (admit(first)) tick_cap = std::max<int64_t>(0, tick_cap - P);
+   return true;
+ }
+ 
+@@ -1094,19 +1375,34 @@ void Scheduler::finish_prefill_snapshot(Request& r, int slot, int64_t position,
+ }
+ 
+ void Scheduler::admit_finish(int arrival, int slot, int32_t token, double prefill_ms, int64_t attached,
+-                              bool resumed) {
++                              bool resumed, bool already_reserved) {
+   engine_->prefill_monitor()->finish(slot);
+   Request& r = requests_[static_cast<size_t>(arrival)];
++  if (token < 0) {
++    slots_[static_cast<size_t>(slot)] = -1;
++    engine_->close(slot);
++    throw std::runtime_error("Scheduler: engine prefill returned token " +
++                             std::to_string(token) + " for request '" +
++                             r.spec.id + "'");
++  }
++  // Capture/device-position decode may not grow the DSA table during a
++  // replay. Reserve BEFORE publishing admission counters so a lazy-KV OOM
++  // unwinds cleanly without skewing prefill/token meters.
++  const int64_t reserved = initial_reserve_tokens(r.spec);
++  if (!already_reserved) {
++    try {
++      engine_->reserve(slot, reserved);
++    } catch (...) {
++      slots_[static_cast<size_t>(slot)] = -1;
++      engine_->close(slot);
++      throw;
++    }
++  }
+   const int64_t reserve = reserve_blocks(r);
+   const auto t_prefill = std::chrono::steady_clock::now();
+   prefill_request_ms_ += resumed
+       ? std::chrono::duration<double, std::milli>(t_prefill - r.admitted_at).count() : prefill_ms;
+   r.admitted = true;
+-  // The admission instant is the prefill's start on both paths (a resumed
+-  // prefill stamped it at its first chunk): the retire line's wall runs from
+-  // it and takes prefill_ms off for the decode share. Stamping the END here
+-  // took the prefill off twice — a 2K-token prompt's decode read 12 ms/pass
+-  // for a 50 ms pass (2026-10-01).
+   if (!resumed)
+     r.admitted_at = t_prefill - std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                     std::chrono::duration<double, std::milli>(prefill_ms));
+@@ -1117,24 +1413,6 @@ void Scheduler::admit_finish(int arrival, int slot, int32_t token, double prefil
+     prompt_tokens_ += static_cast<int64_t>(r.spec.prompt.size());
+     prompt_tokens_computed_ += static_cast<int64_t>(r.spec.prompt.size()) - attached;
+   }
+-  if (token < 0) {
+-    slots_[static_cast<size_t>(slot)] = -1;
+-    engine_->close(slot);
+-    throw std::runtime_error("Scheduler: engine prefill returned token " +
+-                             std::to_string(token) + " for request '" +
+-                             r.spec.id + "'");
+-  }
+-  // Capture/device-position decode may not grow the DSA table during a
+-  // replay. Admission has already proved this reservation fits, and no
+-  // other scheduler mutation can interleave between that proof and here.
+-  const int64_t reserved = initial_reserve_tokens(r.spec);
+-  try {
+-    engine_->reserve(slot, reserved);
+-  } catch (...) {
+-    slots_[static_cast<size_t>(slot)] = -1;
+-    engine_->close(slot);
+-    throw;
+-  }
+   r.reserved_tokens = reserved;
+   r.state = State::kActive;
+   r.decode_epoch = ++execution_epoch_;
+@@ -1319,6 +1597,7 @@ bool Scheduler::append_token(int arrival, int32_t token,
  void Scheduler::retire(int arrival, Result::Status status,
                         Result::Reason reason) {
    Request& r = requests_[static_cast<size_t>(arrival)];
@@ -17793,7 +18919,7 @@ index eccc588..ebf84aa 100644
    if (r.slot >= 0) engine_->prefill_monitor()->finish(r.slot);
    if (r.state == State::kPrefilling)
      prefill_request_ms_ += std::chrono::duration<double, std::milli>(
-@@ -1363,8 +1475,12 @@ void Scheduler::retire(int arrival, Result::Status status,
+@@ -1363,8 +1642,12 @@ void Scheduler::retire(int arrival, Result::Status status,
    // end right). Without one the rolling entry stands.
    const bool tail_snapshot = r.step_tail > 0 && policy_.prefix_tail_snapshots &&
                               r.step_tail <= prefix_info_.snapshot_behind_rows;
@@ -17808,7 +18934,41 @@ index eccc588..ebf84aa 100644
      const int64_t align = std::max<int64_t>(1, prefix_info_.align);
      const int64_t committed =
          static_cast<int64_t>(r.spec.prompt.size()) + r.steps_done - 1;
-@@ -1399,11 +1515,11 @@ void Scheduler::retire(int arrival, Result::Status status,
+@@ -1384,13 +1667,26 @@ void Scheduler::retire(int arrival, Result::Status status,
+         r.rolling_position = -1;
+         ++cache_.stats().skipped_no_block;
+       } else {
+-        if (!tail_snapshot) engine_->prefix_snapshot(r.slot, r.rolling_slot, committed);
+-        r.rolling_position = committed;
+-        ++cache_.stats().rolling;
+-        if (tail_snapshot) ++cache_.stats().tails;
+-        cache_.note(4, static_cast<uint64_t>(committed),
+-                    static_cast<uint64_t>(r.rolling_slot));
+-        emit_prefix(r.spec.id, tail_snapshot ? "tail" : "rolling", committed, r.rolling_slot);
++        bool snapshot_ok = true;
++        if (!tail_snapshot) {
++          try {
++            engine_->prefix_snapshot(r.slot, r.rolling_slot, committed);
++          } catch (const CachePoolExhausted& e) {
++            snapshot_ok = false;
++            r.rolling_position = -1;
++            ++cache_.stats().skipped_no_block;
++            DGPP_LOG_WARN("sched: close-time snapshot at {} skipped for '{}': {}",
++                          committed, r.spec.id, e.what());
++          }
++        }
++        if (snapshot_ok) {
++          r.rolling_position = committed;
++          ++cache_.stats().rolling;
++          if (tail_snapshot) ++cache_.stats().tails;
++          cache_.note(4, static_cast<uint64_t>(committed),
++                      static_cast<uint64_t>(r.rolling_slot));
++          emit_prefix(r.spec.id, tail_snapshot ? "tail" : "rolling", committed, r.rolling_slot);
++        }
+       }
+     }
+   }
+@@ -1399,11 +1695,11 @@ void Scheduler::retire(int arrival, Result::Status status,
      engine_->close(r.slot);
      slots_[static_cast<size_t>(r.slot)] = -1;
    }
@@ -17825,7 +18985,7 @@ index eccc588..ebf84aa 100644
    if (r.rolling_slot >= 0) {
      const int slot = r.rolling_slot;
      const int64_t position = r.rolling_position;
-@@ -1414,7 +1530,7 @@ void Scheduler::retire(int arrival, Result::Status status,
+@@ -1414,7 +1710,7 @@ void Scheduler::retire(int arrival, Result::Status status,
          reason == Result::Reason::kCancelled && position > 0 &&
          position <= static_cast<int64_t>(r.spec.prompt.size()) + r.steps_done - 1;
      if (reason == Result::Reason::kEos || reason == Result::Reason::kSteps ||
@@ -17834,7 +18994,7 @@ index eccc588..ebf84aa 100644
        std::vector<int64_t> ids(r.spec.prompt.begin(), r.spec.prompt.end());
        const int64_t gen = position - static_cast<int64_t>(r.spec.prompt.size());
        if (gen > 0)
-@@ -1437,6 +1553,12 @@ void Scheduler::retire(int arrival, Result::Status status,
+@@ -1437,6 +1733,12 @@ void Scheduler::retire(int arrival, Result::Status status,
        emit_prefix(r.spec.id, "drop", position, slot);
      }
    }
@@ -17847,7 +19007,7 @@ index eccc588..ebf84aa 100644
    r.state = State::kTerminal;
    Result& res = results_[static_cast<size_t>(arrival)];
    res.status = status;
-@@ -1444,6 +1566,22 @@ void Scheduler::retire(int arrival, Result::Status status,
+@@ -1444,6 +1746,22 @@ void Scheduler::retire(int arrival, Result::Status status,
    res.slot = r.slot;
    res.steps_done = r.steps_done;
    res.generated = std::move(r.generated);
@@ -17870,7 +19030,7 @@ index eccc588..ebf84aa 100644
    r.slot = -1;
    ++retired_;
    if (observer_) observer_->on_retire(r.spec.id, res);
-@@ -1496,6 +1634,7 @@ void Scheduler::release_retired(Request& r, Result& res) {
+@@ -1496,6 +1814,7 @@ void Scheduler::release_retired(Request& r, Result& res) {
    PrefixCache::Images().swap(r.cache_images);
    std::vector<int64_t>().swap(r.spec.boundaries);
    std::vector<LogitBias>().swap(r.spec.logit_bias);
@@ -17878,7 +19038,7 @@ index eccc588..ebf84aa 100644
    r.spec.grammar = text::GrammarSpec{};
    std::vector<int64_t>().swap(r.cuts);
    std::vector<uint64_t>().swap(r.cut_hashes);
-@@ -1713,11 +1852,15 @@ bool Scheduler::quantum(std::optional<int64_t> adaptive_budget) {
+@@ -1713,11 +2032,15 @@ bool Scheduler::quantum(std::optional<int64_t> adaptive_budget) {
    if (group_advance) {
      int64_t readers = 0;
      int open_slots = static_cast<int>(std::count(slots_.begin(), slots_.end(), -1));
@@ -17895,7 +19055,7 @@ index eccc588..ebf84aa 100644
          ++readers;
          --open_slots;
        }
-@@ -1770,6 +1913,12 @@ bool Scheduler::quantum(std::optional<int64_t> adaptive_budget) {
+@@ -1770,6 +2093,12 @@ bool Scheduler::quantum(std::optional<int64_t> adaptive_budget) {
          // ops that block it, does not begin cold: its deepest state is on
          // its way into memory.
          if (requests_[i].restore_op != 0 || requests_[i].restore_blocked) continue;
@@ -17908,7 +19068,43 @@ index eccc588..ebf84aa 100644
          // Text of any size can join an early-admission walk, including
          // prompts shorter than one alignment unit. Images retain their
          // existing eligibility rules.
-@@ -2088,8 +2237,15 @@ Scheduler::Meters Scheduler::meters() const {
+@@ -1803,15 +2132,31 @@ bool Scheduler::quantum(std::optional<int64_t> adaptive_budget) {
+     // The constructor guarantees budget >= align > 0, so the slice is
+     // nonempty and every share is a supported chunk within the total cap.
+     const int64_t share = (budget / n / align) * align;
++    std::vector<int> rejected_begins;
+     for (const int b : begins) {
+       // (A rotation may have dropped this tick's begin from the slice.)
+       if (std::find(inflight.begin(), inflight.end(), b) == inflight.end()) continue;
+-      begin_prefill(b, share);
+-      admitted_any = true;
++      if (begin_prefill(b, share)) {
++        admitted_any = true;
++      } else {
++        rejected_begins.push_back(b);
++      }
+     }
+     planned_prefixes.release();  // the begun requests now hold their own refs
+-    int64_t leftover = budget - n * share;
+-    if (group_advance && inflight.size() >= 2) {
++    if (!rejected_begins.empty()) {
++      progressed = true;
++      inflight.erase(
++          std::remove_if(inflight.begin(), inflight.end(),
++                         [&](int a) {
++                           return std::find(rejected_begins.begin(), rejected_begins.end(), a) !=
++                                  rejected_begins.end();
++                         }),
++          inflight.end());
++    }
++    int64_t leftover = budget - static_cast<int64_t>(inflight.size()) * share;
++    if (inflight.empty()) {
++      // Every queued begin in this tick's slice was cleanly rejected on KV OOM.
++    } else if (group_advance && inflight.size() >= 2) {
+       // One walk for all of them: the budget in aligned units, by need.
+       // With more than two ticks of work outstanding the split is max-min
+       // fair (a short prompt finishes and is not held behind a long one;
+@@ -2088,8 +2433,15 @@ Scheduler::Meters Scheduler::meters() const {
    return m;
  }
  
@@ -17925,7 +19121,24 @@ index eccc588..ebf84aa 100644
    const int64_t align = std::max<int64_t>(1, prefix_info_.align);
    // Blocks the hops armed in this pass will take inside the step, after
    // the snapshots below have taken theirs: each arm reserves its own.
-@@ -2252,6 +2408,13 @@ bool Scheduler::restore_in_flight() const {
+@@ -2147,7 +2499,15 @@ void Scheduler::rolling_snapshots() {
+       ++cache_.stats().skipped_no_block;
+       continue;
+     }
+-    engine_->prefix_snapshot(r.slot, r.rolling_slot, committed);
++    try {
++      engine_->prefix_snapshot(r.slot, r.rolling_slot, committed);
++    } catch (const CachePoolExhausted& e) {
++      r.rolling_position = -1;
++      ++cache_.stats().skipped_no_block;
++      DGPP_LOG_WARN("sched: rolling snapshot at {} skipped for '{}': {}",
++                    committed, r.spec.id, e.what());
++      continue;
++    }
+     r.rolling_position = committed;
+     ++cache_.stats().rolling;
+     cache_.note(4, static_cast<uint64_t>(committed),
+@@ -2252,6 +2612,13 @@ bool Scheduler::restore_in_flight() const {
    return false;
  }
  
@@ -17939,7 +19152,7 @@ index eccc588..ebf84aa 100644
  void Scheduler::want_spill(int entry, const std::string& id) {
    if (!disk_.enabled()) return;
    const PrefixCache::Entry& m = cache_.entry(entry);
-@@ -2267,7 +2430,13 @@ void Scheduler::want_spill(int entry, const std::string& id) {
+@@ -2267,7 +2634,13 @@ void Scheduler::want_spill(int entry, const std::string& id) {
  
  void Scheduler::start_spills() {
    if (!disk_.enabled()) return;
@@ -17955,7 +19168,7 @@ index eccc588..ebf84aa 100644
      disk_wanted_.erase(disk_wanted_.begin());
      if (want.entry < 0 || want.entry >= cache_.size()) continue;
 diff --git a/src/sched/scheduler.hpp b/src/sched/scheduler.hpp
-index f8f216a..b3740dd 100644
+index f8f216a..0f8151b 100644
 --- a/src/sched/scheduler.hpp
 +++ b/src/sched/scheduler.hpp
 @@ -28,6 +28,7 @@
@@ -17975,7 +19188,17 @@ index f8f216a..b3740dd 100644
  #include "sample/sampler.hpp"
  #include "text/tool_grammar.hpp"
  
-@@ -164,6 +167,11 @@ class SchedulerEngine {
+@@ -69,6 +72,9 @@ class SchedulerEngine {
+   // DSA pool meters (a no-DSA model reports an unbounded pool).
+   virtual int64_t pool_blocks_total() const = 0;
+   virtual int64_t pool_blocks_in_use() const = 0;
++  // Physically backed blocks (equals pool_blocks_total() unless lazy VMM
++  // backing defers part of the pool). Identical across TP ranks.
++  virtual int64_t pool_blocks_backed() const { return pool_blocks_total(); }
+   // Raw block geometry, without engine-specific reservation headroom.
+   virtual int64_t blocks_for_tokens(int64_t tokens) const = 0;
+   // Physical block footprint of reserve(req, tokens) and begin_prefill's
+@@ -164,6 +170,11 @@ class SchedulerEngine {
      uint64_t lookup_fused = 0;
      uint64_t lookup_agree_fused = 0;
      uint64_t lookup_sampled_fused = 0;
@@ -17987,7 +19210,7 @@ index f8f216a..b3740dd 100644
    };
    // Last launched decode graph, retained while idle; counters since startup.
    struct DecodeBatchStats {
-@@ -540,6 +548,11 @@ class SchedulerEngine {
+@@ -540,6 +551,11 @@ class SchedulerEngine {
    // runs on a second stream beside the fabric's collectives) and hands
    // finished slices to the file worker. Called at every tick's top.
    virtual void disk_pump() {}
@@ -17999,7 +19222,7 @@ index f8f216a..b3740dd 100644
    // The ops completed on this rank since the last poll, in completion order.
    struct DiskCompletion {
      uint64_t op = 0;
-@@ -586,6 +599,68 @@ class SchedulerEngine {
+@@ -586,6 +602,68 @@ class SchedulerEngine {
    // the slab fresh.
    virtual std::string disk_candidate_digest() const { return "0"; }
    virtual void disk_adopt(bool keep) { (void)keep; }
@@ -18068,7 +19291,7 @@ index f8f216a..b3740dd 100644
  };
  
  // One request, in arrival (manifest) order. `prompt` ids are validated by
-@@ -636,6 +711,10 @@ struct SchedulerRequest {
+@@ -636,6 +714,10 @@ struct SchedulerRequest {
    // engine on every rank; rides the journal.
    std::vector<LogitBias> logit_bias;
    std::vector<ImageInput> images;
@@ -18079,7 +19302,7 @@ index f8f216a..b3740dd 100644
  };
  
  // The bounded admission queue at capacity (submit() only). A load-shed
-@@ -734,6 +813,7 @@ class Scheduler {
+@@ -734,6 +816,7 @@ class Scheduler {
      int slot = -1;          // engine slot used; -1 while queued
      int steps_done = 0;     // tokens generated (prefill pick included)
      std::vector<int64_t> generated;
@@ -18087,7 +19310,7 @@ index f8f216a..b3740dd 100644
    };
  
    // The /v1/metrics snapshot.
-@@ -844,6 +924,8 @@ class Scheduler {
+@@ -844,6 +927,8 @@ class Scheduler {
    Scheduler(SchedulerEngine* engine, std::vector<int64_t> eos_token_ids,
              int queue_limit = 0, AdmissionPolicy policy = AdmissionPolicy{},
              int prefix_slots = -1);
@@ -18096,7 +19319,7 @@ index f8f216a..b3740dd 100644
    const AdmissionPolicy& admission_policy() const { return policy_; }
    bool adaptive_prefill() const {
      return policy_.prefill_budget_tokens > 0 &&
-@@ -997,6 +1079,10 @@ class Scheduler {
+@@ -997,6 +1082,10 @@ class Scheduler {
      // what it needs (a slot busy spilling, another entry's restore): it
      // waits a tick rather than prefilling cold; re-decided at every tick's top.
      bool restore_blocked = false;
@@ -18107,7 +19330,7 @@ index f8f216a..b3740dd 100644
      PrefixCache::Images cache_images;
      // The retire line's numbers: the admission clock, the
      // prefill's wall and the prompt tokens an attach skipped, and the
-@@ -1055,9 +1141,22 @@ class Scheduler {
+@@ -1055,9 +1144,22 @@ class Scheduler {
    // The blocks an admission must find FREE: the reservation less the full
    // blocks an attach shares.
    int64_t new_blocks(const Request& r, const PrefixPlan& plan) const;
@@ -18130,7 +19353,29 @@ index f8f216a..b3740dd 100644
    // A free arena slot, or the LRU unattached entry's (released on the
    // engine, an "evict" event under `id`); -1 when neither exists.
    int acquire_arena_slot(const std::string& id);
-@@ -1243,6 +1342,7 @@ class Scheduler {
+@@ -1123,17 +1225,17 @@ class Scheduler {
+   // fitting the free slots and blocks; empty when the engine has no group
+   // prefill or `first` itself takes a cache plan.
+   std::vector<int> admissible_group(int first, int64_t budget);
+-  void admit_group(const std::vector<int>& arrivals);
++  int64_t admit_group(const std::vector<int>& arrivals);
+   // admit()'s slot-side halves: the slot and its configuration before the
+   // engine's prefill, the bookkeeping after it.
+   int admit_prepare(int arrival);
+   void admit_finish(int arrival, int slot, int32_t token, double prefill_ms, int64_t attached,
+-                     bool resumed = false);
++                     bool resumed = false, bool already_reserved = false);
+   // The submit() validations, shared by submit()/try_submit().
+   void validate_new(const SchedulerRequest& request) const;
+   int queued_count() const;
+-  void admit(int arrival);
+-  void begin_prefill(int arrival, int64_t budget);
++  bool admit(int arrival);
++  bool begin_prefill(int arrival, int64_t budget);
+   void advance_prefill(int arrival, int64_t budget);
+   void advance_prefill_group(const std::vector<int>& arrivals, const std::vector<int64_t>& budgets);
+   void apply_prefill_progress(int arrival, const SchedulerEngine::PrefillProgress& progress, int64_t budget, double ms);
+@@ -1243,6 +1345,7 @@ class Scheduler {
    };
    std::vector<DiskWant> disk_wanted_;
    bool restore_in_flight() const;
@@ -18816,7 +20061,7 @@ index a9ad9ca..ebf7881 100644
      return tok_->decode(ids, /*skip_special_tokens=*/true);
    }
 diff --git a/src/serve/generation_service.cpp b/src/serve/generation_service.cpp
-index 203d1a3..fad6c22 100644
+index 203d1a3..5f3c705 100644
 --- a/src/serve/generation_service.cpp
 +++ b/src/serve/generation_service.cpp
 @@ -19,7 +19,10 @@
@@ -19626,7 +20871,7 @@ index 203d1a3..fad6c22 100644
    std::lock_guard<std::mutex> lock(mutex_);
    // Every record on the connection (a request's n choices share the tag).
    for (auto& r : records_) {
-@@ -4004,6 +4597,7 @@ void GenerationService::on_retire(const std::string& id,
+@@ -4004,22 +4597,35 @@ void GenerationService::on_retire(const std::string& id,
        if (r->group) {
          r->group->completion_tokens += r->completion_tokens;
          r->group->reasoning_tokens += r->reasoning_tokens;
@@ -19634,7 +20879,42 @@ index 203d1a3..fad6c22 100644
          if (r->choice == 0)
            r->group->cached_tokens =
                r->prefix_hit ? static_cast<int>(r->prefix_position) : 0;
-@@ -4050,7 +4644,7 @@ void GenerationService::enqueue_file_work(const HttpRequest& req, HttpResponseWr
+       }
+-      if (result.reason == Scheduler::Result::Reason::kPoolExhausted && !r->group->counted_pool) {
+-        r->group->counted_pool = true;
+-        ++stats_.requests_shed_pool;
++      if (result.reason == Scheduler::Result::Reason::kPoolExhausted) {
++        if (!r->group->counted_pool) {
++          r->group->counted_pool = true;
++          ++stats_.requests_shed_pool;
++        }
++        if (result.steps_done == 0) {
++          r->reject_overloaded = true;
++          r->reject_pool_oom = true;
++        }
+       }
+       break;
+     }
+   }
+   wakeup_();  // retirement also makes non-streaming responses ready
+-  if (result.reason == Scheduler::Result::Reason::kPoolExhausted)
+-    DGPP_LOG_WARN("serve: request '{}' cut short at KV pool exhaustion after {} "
+-                  "tokens (finish_reason length; grow-on-demand shed)",
+-                  id, result.steps_done);
++  if (result.reason == Scheduler::Result::Reason::kPoolExhausted) {
++    if (result.steps_done == 0)
++      DGPP_LOG_WARN("serve: request '{}' rejected at admission due to KV pool exhaustion "
++                    "(overloaded; active sessions protected)",
++                    id);
++    else
++      DGPP_LOG_WARN("serve: request '{}' cut short at KV pool exhaustion after {} "
++                    "tokens (finish_reason length; grow-on-demand shed)",
++                    id, result.steps_done);
++  }
+   if (audit_) audit_->on_retire(id, result);
+ }
+ 
+@@ -4050,7 +4656,7 @@ void GenerationService::enqueue_file_work(const HttpRequest& req, HttpResponseWr
      // returns. Publish through a separate promise before notifying HTTP.
      wakeup();
    });
@@ -19643,7 +20923,7 @@ index 203d1a3..fad6c22 100644
    pending_file_count_.fetch_add(1);
  }
  
-@@ -4066,6 +4660,7 @@ void GenerationService::pump_file_work() {
+@@ -4066,6 +4672,7 @@ void GenerationService::pump_file_work() {
        if (job.chat) {
          HttpRequest request;
          request.method = "POST"; request.path = "/v1/chat/completions"; request.body = std::move(result.body);
@@ -19651,7 +20931,7 @@ index 203d1a3..fad6c22 100644
          enqueue_preparation(request, *job.writer, job.tag, job.arrived, true);
        } else job.writer->respond(result.status, result.content_type, std::move(result.body));
      } catch (const FileInputError& e) {
-@@ -4077,7 +4672,13 @@ void GenerationService::pump_file_work() {
+@@ -4077,7 +4684,13 @@ void GenerationService::pump_file_work() {
    }
  }
  
@@ -19666,7 +20946,20 @@ index 203d1a3..fad6c22 100644
  
  void GenerationService::write_stream_event(StreamRecord& r, std::string event, bool usage) {
    // Delay the preamble until an actual completion chunk is ready. Empty
-@@ -4372,7 +4973,7 @@ void GenerationService::pump_records() {
+@@ -4280,8 +4893,10 @@ void GenerationService::pump_records() {
+                           : "the engine failed (" + failure +
+                                 ") — this response is incomplete; the "
+                                 "service is restarting, retry")
+-            : !shutdown ? "the server is overloaded — the admission queue is "
+-                          "full; retry after backing off"
++            : !shutdown ? (r->reject_pool_oom
++                               ? "the KV cache pool is out of memory — retry later or with a shorter prompt"
++                               : "the server is overloaded — the admission queue is "
++                                 "full; retry after backing off")
+             : r->reject_overloaded
+                 ? "the server is shutting down; retry on another instance"
+                 : "the server is shutting down — this response is "
+@@ -4372,7 +4987,7 @@ void GenerationService::pump_records() {
            if (r->include_usage) {
              std::string usage = chat_chunk_usage(
                  r->id, r->created_unix, r->model, r->prompt_tokens,
@@ -19675,7 +20968,7 @@ index 203d1a3..fad6c22 100644
              append_group_timings(*r, &usage);
              write_stream_event(*r, std::move(usage), true);
            }
-@@ -4441,11 +5042,13 @@ void GenerationService::pump_records() {
+@@ -4441,11 +5056,13 @@ void GenerationService::pump_records() {
                                               joined, r->prompt_tokens,
                                               g.completion_tokens,
                                               g.cached_tokens,
@@ -19691,7 +20984,7 @@ index 203d1a3..fad6c22 100644
            append_group_timings(*r, &response);
            response.pop_back();
            if (r->report_service_tier) response.append(",\"service_tier\":\"default\"");
-@@ -4482,15 +5085,82 @@ void GenerationService::pump_records() {
+@@ -4482,15 +5099,82 @@ void GenerationService::pump_records() {
  // engine_pass() — the app's engine loop body
  // ---------------------------------------------------------------------------
  
@@ -19774,7 +21067,7 @@ index 203d1a3..fad6c22 100644
    }
    // The arrival gather: requests sent together reach the engine a few
    // milliseconds apart (their HTTP parse and tokenization), and the first
-@@ -4514,6 +5184,25 @@ bool GenerationService::engine_pass(const PreTickHook& pre_tick) {
+@@ -4514,6 +5198,25 @@ bool GenerationService::engine_pass(const PreTickHook& pre_tick) {
      }
    }
    PassEvents events;
@@ -19800,7 +21093,7 @@ index 203d1a3..fad6c22 100644
    bool rejected = false;
    for (auto& a : admissions) {
      bool admitted = false;
-@@ -4594,7 +5283,38 @@ bool GenerationService::engine_pass(const PreTickHook& pre_tick) {
+@@ -4594,7 +5297,38 @@ bool GenerationService::engine_pass(const PreTickHook& pre_tick) {
      sched_.apply_disk_commits(events.disk_commits);
    }
    events.prefill_budget = sched_.next_prefill_budget();
@@ -19840,7 +21133,7 @@ index 203d1a3..fad6c22 100644
  
    const bool more = sched_.tick(events.prefill_budget);  // may throw on scheduler contract
                                         // violations — the app treats
-@@ -4608,6 +5328,7 @@ bool GenerationService::engine_pass(const PreTickHook& pre_tick) {
+@@ -4608,6 +5342,7 @@ bool GenerationService::engine_pass(const PreTickHook& pre_tick) {
      meters_ = sched_.meters();
      prefix_stats_ = engine_->prefix_engine_stats();
      disk_stats_ = engine_->disk_engine_stats();
@@ -19848,7 +21141,7 @@ index 203d1a3..fad6c22 100644
      meters_published_ = std::chrono::steady_clock::now();
      // The pass's decode steps, each at the pass's mean step time.
      const int64_t steps = meters_.decode_steps - observed_decode_steps_;
-@@ -4619,7 +5340,8 @@ bool GenerationService::engine_pass(const PreTickHook& pre_tick) {
+@@ -4619,7 +5354,8 @@ bool GenerationService::engine_pass(const PreTickHook& pre_tick) {
      observed_step_ms_ = meters_.step_ms;
      // One inter-token gap per request per pass that delivered its tokens.
      for (auto& r : records_) observe_token_pass(*r, meters_published_);
@@ -19858,7 +21151,7 @@ index 203d1a3..fad6c22 100644
    }
  }
  
-@@ -4636,6 +5358,20 @@ int GenerationService::begin_shutdown() {
+@@ -4636,6 +5372,20 @@ int GenerationService::begin_shutdown() {
      }
    }
    pending_admissions_.clear();
@@ -19879,7 +21172,7 @@ index 203d1a3..fad6c22 100644
    int interrupted = 0;
    for (auto& r : records_) {
      if (r->done || r->reject_overloaded || r->shutting_down) continue;
-@@ -4652,6 +5388,7 @@ int GenerationService::begin_shutdown() {
+@@ -4652,6 +5402,7 @@ int GenerationService::begin_shutdown() {
      ++interrupted;
    }
    lock.unlock();
@@ -19887,7 +21180,7 @@ index 203d1a3..fad6c22 100644
    stop_preparation();
    work_wakeup_();
    wakeup_();
-@@ -4663,6 +5400,12 @@ bool GenerationService::drained() const {
+@@ -4663,6 +5414,12 @@ bool GenerationService::drained() const {
    if (pending_file_count_.load() != 0) return false;
    if (preparation_count_.load() != 0) return false;
    if (!pending_admissions_.empty() || !pending_cancels_.empty()) return false;
@@ -19900,7 +21193,7 @@ index 203d1a3..fad6c22 100644
    for (const auto& r : records_)
      if (r->writer != nullptr && !r->writer_dead) return false;  // an answer owed
    return true;
-@@ -4687,6 +5430,20 @@ int GenerationService::fail_engine(const std::string& what) {
+@@ -4687,6 +5444,20 @@ int GenerationService::fail_engine(const std::string& what) {
    }
    pending_admissions_.clear();
    pending_cancels_.clear();  // no pass will ever apply them
@@ -19921,7 +21214,7 @@ index 203d1a3..fad6c22 100644
    int interrupted = 0;
    for (auto& r : records_) {
      if (r->done || r->reject_overloaded || r->shutting_down || r->engine_failed)
-@@ -4708,6 +5465,7 @@ int GenerationService::fail_engine(const std::string& what) {
+@@ -4708,6 +5479,7 @@ int GenerationService::fail_engine(const std::string& what) {
      ++interrupted;
    }
    lock.unlock();
@@ -19930,7 +21223,7 @@ index 203d1a3..fad6c22 100644
    work_wakeup_();
    wakeup_();
 diff --git a/src/serve/generation_service.hpp b/src/serve/generation_service.hpp
-index 51565cc..f51c9c8 100644
+index 51565cc..04255c9 100644
 --- a/src/serve/generation_service.hpp
 +++ b/src/serve/generation_service.hpp
 @@ -95,8 +95,10 @@
@@ -20001,7 +21294,15 @@ index 51565cc..f51c9c8 100644
      // Response-only timings, written on the engine thread under mutex_.
      // Prompt time is choice 0's admission to first token. Decode spans the
      // earliest first token to the last token across all choices.
-@@ -607,6 +631,15 @@ class GenerationService : public HttpHandler,
+@@ -506,6 +530,7 @@ class GenerationService : public HttpHandler,
+     bool first_chunk_sent = false;
+     bool done = false;         // retired or rejected — ready to finish
+     bool reject_overloaded = false;
++    bool reject_pool_oom = false;  // admission rejected due to KV backing OOM
+     bool shutting_down = false;  // interrupted or shed by the stop (M6 6c):
+                                  // answered with the server_shutdown error
+     bool engine_failed = false;  // cut off or refused by an engine failure:
+@@ -607,6 +632,15 @@ class GenerationService : public HttpHandler,
    void route_health(HttpResponseWriter& w) const;
    void route_metrics(HttpResponseWriter& w);
    void route_metrics_prometheus(HttpResponseWriter& w);
@@ -20017,7 +21318,7 @@ index 51565cc..f51c9c8 100644
    // Both metrics routes' live gauges (under mutex_): admissions whose
    // synchronous prefill has not returned count as active, requests still
    // waiting in the HTTP queue as queued.
-@@ -738,6 +771,7 @@ class GenerationService : public HttpHandler,
+@@ -738,6 +772,7 @@ class GenerationService : public HttpHandler,
      HttpResponseWriter* writer;
      bool chat;
      std::chrono::steady_clock::time_point arrived;
@@ -20025,7 +21326,7 @@ index 51565cc..f51c9c8 100644
      std::future<FileResponse> result;
      std::future<void> worker;  // joins before file_inputs_ is destroyed
    };
-@@ -762,9 +796,39 @@ class GenerationService : public HttpHandler,
+@@ -762,9 +797,39 @@ class GenerationService : public HttpHandler,
    struct PendingCancel {
      std::string scheduler_id;
    };
@@ -20065,7 +21366,7 @@ index 51565cc..f51c9c8 100644
    std::vector<std::shared_ptr<StreamRecord>> records_;
    dgpp::sched::Scheduler::Meters meters_;  // engine-published, mutex-guarded
    dgpp::sched::SchedulerEngine::PrefixEngineStats prefix_stats_;
-@@ -782,6 +846,7 @@ class GenerationService : public HttpHandler,
+@@ -782,6 +847,7 @@ class GenerationService : public HttpHandler,
    bool shutdown_ = false;
    bool failed_ = false;      // fail_engine() happened
    std::string failure_;      // its reason (the clients' message carries it)
@@ -20711,11 +22012,205 @@ index 48c86c8..3c4a454 100644
    int failed = 0;
    for (const Case& c : cases) {
      try {
+diff --git a/tests/host/fabric_serve_test.cpp b/tests/host/fabric_serve_test.cpp
+index cf65692..891e29d 100644
+--- a/tests/host/fabric_serve_test.cpp
++++ b/tests/host/fabric_serve_test.cpp
+@@ -41,6 +41,7 @@
+ 
+ #include "common/log.hpp"
+ #include "common/test.hpp"
++#include "engine/pool_exhausted.hpp"
+ #include "sched/scheduler.hpp"
+ #include "serve/fabric_serve.hpp"
+ #include "serve/generation_service.hpp"
+@@ -2764,3 +2765,173 @@ DGPP_TEST(fabric_serve_runtime_adapter_settings_identity) {
+   require(decoded.world_settings.runtime_adapter_id == settings.runtime_adapter_id,
+           "runtime adapter identity survives settings handshake");
+ }
++
++DGPP_TEST(fabric_serve_single_rank_kv_oom_lockstep_recovery) {
++  // 4-rank real TCP journal world (Rank 0 + 3 peers) with a shared TP4 consensus
++  // barrier on lazy-KV growth. ONLY Rank 0 injects OOM when growing past backed=8
++  // blocks (logical total=32). Verify:
++  //   1. All 4 ranks reach lockstep consensus=false and roll back without hanging.
++  //   2. Unsatisfiable new request 'oom_new' is rejected identically on all 4 ranks
++  //      while active session 'active' finishes bit-exact on all 4 ranks.
++  //   3. Prefix & op digests stay 100% identical across all 4 ranks (zero divergence).
++  //   4. After fault clears, 'recovered' grows backed_blocks in lockstep on all 4 ranks.
++  constexpr int kWorld = 4;
++  struct ConsensusState {
++    std::mutex mu;
++    std::condition_variable cv;
++    int arrived = 0;
++    uint64_t gen = 0;
++    uint64_t calls = 0;
++    bool pending_ok = true;
++    bool last_verdict = true;
++    bool vote_exact(bool local_ok) {
++      std::unique_lock<std::mutex> lock(mu);
++      const uint64_t g = gen;
++      if (arrived == 0) pending_ok = true;
++      if (!local_ok) pending_ok = false;
++      if (++arrived == kWorld) {
++        last_verdict = pending_ok;
++        arrived = 0;
++        ++calls;
++        ++gen;
++        cv.notify_all();
++        return last_verdict;
++      }
++      cv.wait(lock, [&] { return gen != g; });
++      return last_verdict;
++    }
++  };
++  ConsensusState consensus;
++  std::atomic<bool> fail_rank0{true};
++
++  struct TpLazyOomEngine final : FakeEngine {
++    TpLazyOomEngine(int rank, ConsensusState* c, std::atomic<bool>* fail0)
++        : FakeEngine(/*slots=*/2, /*total_blocks=*/32, /*block_tokens=*/4),
++          rank_(rank),
++          consensus_(c),
++          fail0_(fail0) {}
++
++    int64_t pool_blocks_backed() const override { return backed_; }
++    int64_t rollback_count() const { return rollbacks_; }
++
++    void reserve(int req, int64_t tokens) override {
++      const int64_t need = blocks_for_tokens(tokens);
++      const int64_t in_use_after = pool_blocks_in_use() + need;
++      if (in_use_after > backed_) {
++        const int64_t prev_backed = backed_;
++        const bool local_ok = !(rank_ == 0 && fail0_->load());
++        if (local_ok) backed_ = std::min(pool_blocks_total(), in_use_after);
++        const bool ok = consensus_->vote_exact(local_ok);
++        if (!ok) {
++          if (local_ok) {
++            backed_ = prev_backed;  // peer rollback
++            ++rollbacks_;
++          }
++          throw dgpp::CachePoolExhausted("tp4 consensus lazy-kv OOM");
++        }
++      }
++      FakeEngine::reserve(req, tokens);
++    }
++
++   private:
++    int rank_;
++    ConsensusState* consensus_;
++    std::atomic<bool>* fail0_;
++    int64_t backed_ = 8;
++    int64_t rollbacks_ = 0;
++  };
++
++  std::vector<std::unique_ptr<TpLazyOomEngine>> engines;
++  std::vector<std::unique_ptr<dgpp::sched::Scheduler>> scheds;
++  for (int r = 0; r < kWorld; ++r) {
++    engines.push_back(std::make_unique<TpLazyOomEngine>(r, &consensus, &fail_rank0));
++    scheds.push_back(std::make_unique<dgpp::sched::Scheduler>(
++        engines.back().get(), std::vector<int64_t>{kFakeEos}));
++  }
++
++  dgpp::serve::JournalWriter writer(0);
++  std::atomic<bool> stop{false};
++  std::vector<std::string> peer_err(kWorld);
++  std::vector<std::thread> peers;
++  for (int r = 1; r < kWorld; ++r) {
++    peers.emplace_back([&, r] {
++      try {
++        dgpp::serve::JournalReader reader("127.0.0.1", writer.port(), 5000, r);
++        dgpp::serve::run_journal_peer(scheds[r].get(), &reader, [&] { return stop.load(); });
++      } catch (const std::exception& e) {
++        peer_err[r] = e.what();
++      }
++    });
++  }
++  writer.accept_peers(kWorld, 5000);
++
++  auto run_tick = [&](dgpp::serve::GenerationService::PassEvents events) {
++    events.prefix_digest = scheds[0]->prefix_digest();
++    writer.broadcast(dgpp::serve::encode_journal_tick(events));
++    for (auto& s : events.submits) require(scheds[0]->try_submit(std::move(s)), "rank0 submit");
++    scheds[0]->tick();
++  };
++
++  // Tick 1: submit active request (prompt 4 + max_steps 12 = 16 tokens = 4 blocks <= backed 8).
++  {
++    dgpp::serve::GenerationService::PassEvents ev;
++    dgpp::sched::SchedulerRequest req;
++    req.id = "active";
++    req.prompt = {1, 2, 3, 4};
++    req.max_steps = 12;
++    ev.submits.push_back(std::move(req));
++    run_tick(std::move(ev));
++  }
++  // Tick 2: submit large request (prompt 4 + max_steps 20 = 24 tokens = 6 blocks; 4 + 6 = 10 > backed 8).
++  // Rank 0 hits OOM -> consensus=false -> Ranks 1..3 roll back -> ALL 4 ranks reject 'oom_new'!
++  {
++    dgpp::serve::GenerationService::PassEvents ev;
++    dgpp::sched::SchedulerRequest req;
++    req.id = "oom_new";
++    req.prompt = {5, 6, 7, 8};
++    req.max_steps = 20;
++    ev.submits.push_back(std::move(req));
++    run_tick(std::move(ev));
++  }
++  // Drive active to completion while keeping all 4 ranks in lockstep.
++  for (int t = 0; t < 20 && scheds[0]->has_pending(); ++t) run_tick({});
++
++  // Clear Rank 0's fault and submit a 10-block request (> initial backed 8) to verify lockstep recovery!
++  fail_rank0.store(false);
++  {
++    dgpp::serve::GenerationService::PassEvents ev;
++    dgpp::sched::SchedulerRequest req;
++    req.id = "recovered";
++    req.prompt = {9, 10, 11, 12};
++    req.max_steps = 36;  // 40 tokens = 10 blocks > backed 8
++    ev.submits.push_back(std::move(req));
++    run_tick(std::move(ev));
++  }
++  for (int t = 0; t < 50 && scheds[0]->has_pending(); ++t) run_tick({});
++
++  writer.broadcast(dgpp::serve::encode_journal_stop());
++  for (auto& t : peers) t.join();
++
++  for (int r = 1; r < kWorld; ++r)
++    require(peer_err[r].empty(), "peer " + std::to_string(r) + " error: " + peer_err[r]);
++  require(consensus.calls == 2, "2 TP4 consensus rounds (1 failed OOM + 1 recovery grow)");
++
++  for (int r = 0; r < kWorld; ++r) {
++    const auto* act = scheds[r]->find("active");
++    const auto* oom = scheds[r]->find("oom_new");
++    const auto* rec = scheds[r]->find("recovered");
++    require(act != nullptr && act->reason == dgpp::sched::Scheduler::Result::Reason::kSteps &&
++                act->generated == scheds[0]->find("active")->generated,
++            "active session completed identically on rank " + std::to_string(r));
++    require(oom != nullptr && oom->reason == dgpp::sched::Scheduler::Result::Reason::kPoolExhausted &&
++                oom->generated.empty(),
++            "oom_new rejected identically on rank " + std::to_string(r));
++    require(rec != nullptr && rec->reason == dgpp::sched::Scheduler::Result::Reason::kSteps &&
++                rec->generated == scheds[0]->find("recovered")->generated,
++            "recovered request completed identically on rank " + std::to_string(r));
++    require(engines[r]->pool_blocks_backed() == 10,
++            "backed_blocks identical (10) on rank " + std::to_string(r));
++    if (r > 0) require(engines[r]->rollback_count() == 1,
++                       "peer rank " + std::to_string(r) + " rolled back its optimistic grow");
++  }
++}
 diff --git a/tests/host/scheduler_test.cpp b/tests/host/scheduler_test.cpp
-index 29fcbc2..bbaecb2 100644
+index 29fcbc2..f6ba555 100644
 --- a/tests/host/scheduler_test.cpp
 +++ b/tests/host/scheduler_test.cpp
-@@ -3261,13 +3261,16 @@ DGPP_TEST(scheduler_prefixCache_anAnswerThatEndsInsideAStepKeepsItsEntryAtItsLas
+@@ -32,6 +32,7 @@
+ #include <vector>
+ 
+ #include "common/log.hpp"
++#include "engine/pool_exhausted.hpp"
+ 
+ #include "common/test.hpp"
+ #include "engine/row_batch.hpp"
+@@ -3261,13 +3262,16 @@ DGPP_TEST(scheduler_prefixCache_anAnswerThatEndsInsideAStepKeepsItsEntryAtItsLas
      return Outcome{engine.op_stream(), sched.meters()};
    };
    const std::string turn_one = "P:0:21 N:0:13@0 RS:0:21@1 S:0:31 RS:0:23@1 S:0:33";
@@ -20736,7 +22231,7 @@ index 29fcbc2..bbaecb2 100644
      require(o.ops == expected, "tail snapshot:\n  got:      " + o.ops + "\n  expected: " + expected);
      require(o.m.prefix_tails == 1 && o.m.prefix_close_entries == 2 && o.m.prefix_hits == 1 &&
                  o.m.prefix_tokens_saved == 25 && o.m.prefix_skipped_no_block == 0,
-@@ -3288,7 +3291,8 @@ DGPP_TEST(scheduler_prefixCache_anAnswerThatEndsInsideAStepKeepsItsEntryAtItsLas
+@@ -3288,7 +3292,8 @@ DGPP_TEST(scheduler_prefixCache_anAnswerThatEndsInsideAStepKeepsItsEntryAtItsLas
    // answer leaves no entry, and the count says why.
    {
      const Outcome o = run(true, 3, true);
@@ -20746,7 +22241,7 @@ index 29fcbc2..bbaecb2 100644
              "failed tail snapshot: " + o.ops);
      require(o.m.prefix_tails == 0 && o.m.prefix_skipped_no_block == 1 && o.m.prefix_close_entries == 1 &&
                  o.m.prefix_tokens_saved == 13,
-@@ -3299,7 +3303,8 @@ DGPP_TEST(scheduler_prefixCache_anAnswerThatEndsInsideAStepKeepsItsEntryAtItsLas
+@@ -3299,7 +3304,8 @@ DGPP_TEST(scheduler_prefixCache_anAnswerThatEndsInsideAStepKeepsItsEntryAtItsLas
  DGPP_TEST(scheduler_prefixCache_anAnswerCutByItsCapInsideAStepKeepsItsEntryToo) {
    // GIVEN the same engine and an answer whose cap (four tokens) falls on the
    // first token of a three-token step: committed 21 + 4 - 1 = 24, the engine
@@ -20756,7 +22251,7 @@ index 29fcbc2..bbaecb2 100644
    FakeEngine engine(/*slots=*/1, /*total_blocks=*/100, /*block_tokens=*/4);
    engine.set_prefix_arena(/*slots=*/4, /*align=*/1);
    engine.set_step_tokens_max(4);
-@@ -3310,7 +3315,7 @@ DGPP_TEST(scheduler_prefixCache_anAnswerCutByItsCapInsideAStepKeepsItsEntryToo)
+@@ -3310,7 +3316,7 @@ DGPP_TEST(scheduler_prefixCache_anAnswerCutByItsCapInsideAStepKeepsItsEntryToo)
    Scheduler sched(&engine, {kEos}, 0, policy);
    sched.submit(make_cached_request("a", counted_prompt(21), {5, 13}, 4));
    sched.run_to_completion();
@@ -20765,7 +22260,7 @@ index 29fcbc2..bbaecb2 100644
    require(engine.op_stream() == expected,
            "capped inside a step:\n  got:      " + engine.op_stream() + "\n  expected: " + expected);
    require(sched.meters().prefix_tails == 1 && sched.meters().prefix_close_entries == 1 &&
-@@ -3318,9 +3323,10 @@ DGPP_TEST(scheduler_prefixCache_anAnswerCutByItsCapInsideAStepKeepsItsEntryToo)
+@@ -3318,9 +3324,10 @@ DGPP_TEST(scheduler_prefixCache_anAnswerCutByItsCapInsideAStepKeepsItsEntryToo)
            "the entry stands at the capped answer's committed count");
  }
  
@@ -20779,7 +22274,7 @@ index 29fcbc2..bbaecb2 100644
    FakeEngine engine(/*slots=*/1, /*total_blocks=*/100, /*block_tokens=*/4);
    engine.set_prefix_arena(/*slots=*/4, /*align=*/1);
    engine.set_step_tokens_max(4);
-@@ -3333,8 +3339,10 @@ DGPP_TEST(scheduler_prefixCache_aCancelledAnswerTakesNoSnapshotBehindItsStep) {
+@@ -3333,8 +3340,10 @@ DGPP_TEST(scheduler_prefixCache_aCancelledAnswerTakesNoSnapshotBehindItsStep) {
    request.cancel_after = 5;
    sched.submit(request);
    sched.run_to_completion();
@@ -20792,7 +22287,7 @@ index 29fcbc2..bbaecb2 100644
  }
  
  DGPP_TEST(scheduler_prefixCache_retireAtAnAlignedPositionSnapshotsTheLiveState) {
-@@ -7036,3 +7044,354 @@ DGPP_TEST(scheduler_adaptive_idle_arrival_keeps_the_full_first_token_allowance)
+@@ -7036,3 +7045,561 @@ DGPP_TEST(scheduler_adaptive_idle_arrival_keeps_the_full_first_token_allowance)
    require(!sched.has_pending() && sched.meters().pool_blocks_in_use == 0,
            "calibration and unfinished readers release resources");
  }
@@ -21147,11 +22642,258 @@ index 29fcbc2..bbaecb2 100644
 +                std::to_string(lm.prefix_hits) + ", saved=" + std::to_string(lm.prefix_tokens_saved) + ")");
 +  }
 +}
++
++namespace {
++
++// Fake engine modeling Ergo lazy-KV VMM backing: logical total_blocks exceeds
++// initially backed_blocks; growing past backed_blocks can fail with
++// CachePoolExhausted (simulating TP4 consensus single-rank OOM rollback).
++class LazyKvOomEngine : public ChunkFakeEngine {
++ public:
++  LazyKvOomEngine(int64_t total_blocks, int64_t backed_blocks, int slots = 2)
++      : ChunkFakeEngine(total_blocks, slots), backed_(backed_blocks) {}
++
++  int64_t pool_blocks_backed() const override { return backed_; }
++
++  bool fail_grow = true;
++  bool fail_snapshot = false;
++  int grow_oom_count = 0;
++
++  bool ensure_backed(int64_t needed_in_use) {
++    if (needed_in_use <= backed_) return true;
++    if (fail_grow) {
++      ++grow_oom_count;
++      return false;
++    }
++    backed_ = std::min(pool_blocks_total(), needed_in_use);
++    return true;
++  }
++
++  int32_t prefill(int req, const std::vector<int64_t>& prompt) override {
++    const int64_t need = blocks_for_tokens(static_cast<int64_t>(prompt.size()));
++    if (!ensure_backed(pool_blocks_in_use() + need))
++      throw dgpp::CachePoolExhausted("lazy kv: simulated TP4 OOM in prefill");
++    return ChunkFakeEngine::prefill(req, prompt);
++  }
++
++  int32_t prefill_cached(int req, const std::vector<int64_t>& prompt, PrefixPrefill* plan) override {
++    int64_t shared = 0;
++    if (plan && plan->attach_slot >= 0) shared = plan->attach_position / 2;
++    const int64_t need = std::max<int64_t>(0, blocks_for_tokens(static_cast<int64_t>(prompt.size())) - shared);
++    if (!ensure_backed(pool_blocks_in_use() + need))
++      throw dgpp::CachePoolExhausted("lazy kv: simulated TP4 OOM in prefill_cached");
++    return ChunkFakeEngine::prefill_cached(req, prompt, plan);
++  }
++
++  void begin_prefill(int req, const std::vector<int64_t>& prompt, int64_t reserve_tokens,
++                     int64_t chunk_tokens, const PrefixPrefill& plan) override {
++    int64_t shared = 0;
++    if (plan.attach_slot >= 0) shared = plan.attach_position / 2;
++    const int64_t need = std::max<int64_t>(0, blocks_for_tokens(reserve_tokens) - shared);
++    if (!ensure_backed(pool_blocks_in_use() + need))
++      throw dgpp::CachePoolExhausted("lazy kv: simulated TP4 OOM in begin_prefill");
++    ChunkFakeEngine::begin_prefill(req, prompt, reserve_tokens, chunk_tokens, plan);
++  }
++
++  void reserve(int req, int64_t tokens) override {
++    const int64_t have = live_.count(req) ? live_.at(req).held_blocks : 0;
++    const int64_t extra = std::max<int64_t>(0, blocks_for_tokens(tokens) - have);
++    if (extra > 0 && !ensure_backed(pool_blocks_in_use() + extra))
++      throw dgpp::CachePoolExhausted("lazy kv: simulated TP4 OOM in reserve");
++    ChunkFakeEngine::reserve(req, tokens);
++  }
++
++  void prefix_snapshot(int req, int slot, int64_t position) override {
++    if (fail_snapshot)
++      throw dgpp::CachePoolExhausted("lazy kv: simulated TP4 OOM in prefix_snapshot");
++    ChunkFakeEngine::prefix_snapshot(req, slot, position);
++  }
++
++ private:
++  int64_t backed_;
++};
++
++}  // namespace
++
++DGPP_TEST(scheduler_lazy_kv_oom_rejects_new_protects_active_and_recovers) {
++  // Verify both chunked (begin_prefill) and one-shot (admit) paths:
++  // Slot 0 runs an active session using 6 blocks inside backed=10 (total=40).
++  // A new request needing 8 blocks (6 + 8 = 14 > backed 10) triggers OOM ->
++  // ONLY the new request is rejected (kPoolExhausted, 0 generated), slot 0
++  // completes bit-exact, a smaller request fitting inside backed=10 succeeds
++  // concurrently, and once the fault clears / slot 0 finishes, large requests recover!
++  for (int prefill_budget : {0, 4}) {
++    LazyKvOomEngine engine(/*total_blocks=*/40, /*backed_blocks=*/10, /*slots=*/2);
++    engine.arm(0, {101, 102, 103, 104, 105, 106}, 6);
++    engine.arm(1, {201, 202}, 2);
++    engine.arm(0, {301, 302, 303}, 3);
++    dgpp::sched::AdmissionPolicy policy;
++    policy.prefill_budget_tokens = prefill_budget;
++    Scheduler sched(&engine, {}, 0, policy);
++
++    // Active session: prompt 6 + max_steps 6 = 12 tokens = 6 blocks (fits backed=10).
++    sched.submit(make_request("active", 6, 6));
++    sched.tick();  // admits active (and finishes prefill if budget==0)
++    if (prefill_budget > 0) sched.tick();  // finish chunked prefill -> active decoding
++    require(sched.meters().active == 1, "active session is running in slot 0");
++
++    // Large new request: prompt 12 + max_steps 4 = 16 tokens = 8 blocks (6+8=14 > backed 10).
++    sched.submit(make_request("oom_new", 12, 4));
++    sched.tick();
++    const auto* rejected = sched.find("oom_new");
++    require(rejected != nullptr && rejected->status == Scheduler::Result::Status::kDone &&
++                rejected->reason == Scheduler::Result::Reason::kPoolExhausted &&
++                rejected->generated.empty(),
++            "unsatisfiable new request rejected cleanly on lazy-KV OOM (budget=" +
++                std::to_string(prefill_budget) + ")");
++    require(engine.grow_oom_count >= 1, "OOM path was exercised");
++
++    // Concurrent smaller request (prompt 4 + max_steps 2 = 6 tokens = 3 blocks; 6+3=9 <= 10) succeeds!
++    sched.submit(make_request("small_ok", 4, 2));
++    sched.run_to_completion();
++    const auto* active = sched.find("active");
++    const auto* small_ok = sched.find("small_ok");
++    require(active != nullptr && active->reason == Scheduler::Result::Reason::kSteps &&
++                active->generated == std::vector<int64_t>({101, 102, 103, 104, 105, 106}),
++            "active session survived OOM rejection bit-exact");
++    require(small_ok != nullptr && small_ok->reason == Scheduler::Result::Reason::kSteps &&
++                small_ok->generated == std::vector<int64_t>({201, 202}),
++            "smaller concurrent request succeeded inside backed blocks");
++    require(sched.meters().pool_blocks_in_use == 0, "all blocks released after completion");
++
++    // Recovery: now that active finished, an 8-block request fits in backed=10 (and with
++    // fault cleared, even a 12-block request grows backed cleanly!).
++    engine.fail_grow = false;
++    sched.submit(make_request("recovered", 20, 3));  // 23 tokens = 12 blocks > initial backed 10
++    sched.run_to_completion();
++    const auto* rec = sched.find("recovered");
++    require(rec != nullptr && rec->reason == Scheduler::Result::Reason::kSteps &&
++                rec->generated == std::vector<int64_t>({301, 302, 303}),
++            "engine recovers and grows backed blocks once OOM clears");
++    require(engine.pool_blocks_backed() >= 12 && sched.meters().pool_blocks_in_use == 0,
++            "backed blocks grew cleanly and zero blocks leaked");
++  }
++}
++
++DGPP_TEST(scheduler_lazy_kv_oom_evicts_idle_cache_before_rejecting) {
++  // Idle prefix cache entry holds 5+ backed blocks; backed=14, total=40.
++  // First request ('warmup', 7 live + 5 snapshot = 12 <= 14) finishes and leaves
++  // idle cached blocks in the pool. A second unrelated request ('needs_evict')
++  // needing 7 blocks pushes in_use + 7 > 14 -> hits OOM on first attempt ->
++  // Scheduler evicts the idle cache entry -> retry succeeds inside backed=14!
++  LazyKvOomEngine engine(/*total_blocks=*/40, /*backed_blocks=*/14, /*slots=*/2);
++  engine.set_prefix_arena(/*slots=*/4, /*align=*/2, /*chunk_tokens=*/4);
++  engine.arm(0, {11, 12}, 2);
++  engine.arm(0, {21, 22}, 2);
++  dgpp::sched::AdmissionPolicy policy;
++  policy.prefill_budget_tokens = 4;
++  Scheduler sched(&engine, {}, 0, policy);
++
++  // First request populates prefix snapshots pinning backed blocks in idle cache.
++  sched.submit(make_cached_request("warmup", counted_prompt(12, 100), {10}, 2));
++  sched.run_to_completion();
++  require(sched.find("warmup")->reason == Scheduler::Result::Reason::kSteps &&
++              sched.meters().prefix_entries >= 1 && sched.meters().pool_blocks_in_use >= 5,
++          "idle prefix cache pins backed blocks");
++
++  // Second unrelated request needs 7 blocks (in_use + 7 > backed 14): OOM triggers
++  // idle cache eviction and retry succeeds without rejecting the request!
++  sched.submit(make_cached_request("needs_evict", counted_prompt(12, 900), {10}, 2));
++  sched.run_to_completion();
++  const auto* r2 = sched.find("needs_evict");
++  require(r2 != nullptr && r2->reason == Scheduler::Result::Reason::kSteps &&
++              r2->generated == std::vector<int64_t>({21, 22}),
++          "evicting idle prefix cache allowed new request to succeed inside backed blocks");
++  require(sched.meters().prefix_evictions >= 1 && sched.meters().requests_shed_pool == 0,
++          "idle cache evicted instead of rejecting request");
++}
++
++DGPP_TEST(scheduler_lazy_kv_oom_grow_shrinks_then_sheds_youngest) {
++  // Under kGrowOnDemand (window=8 tokens = 4 blocks), older slot 0 + younger slot 1
++  // fit in backed=10 (total=40). When older needs to grow by 1 block (need) while
++  // window wants 4 blocks (which exceeds backed=10): first shrinks window -> need
++  // and succeeds; when backed is completely full, sheds younger so older finishes!
++  LazyKvOomEngine engine(/*total_blocks=*/40, /*backed_blocks=*/10, /*slots=*/2);
++  engine.arm(0, {10, 11, 12, 13, 14, 15, 16, 17, 18, 19}, 10);
++  engine.arm(1, {20, 21, 22, 23, 24, 25}, 6);
++  dgpp::sched::AdmissionPolicy policy;
++  policy.mode = dgpp::sched::AdmissionPolicy::Mode::kGrowOnDemand;
++  policy.window_tokens = 8;  // 4 blocks per window jump
++  Scheduler sched(&engine, {}, 0, policy);
++
++  sched.submit(make_request("older", 2, 10));
++  sched.submit(make_request("younger", 2, 6));
++  sched.run_to_completion();
++  const auto* older = sched.find("older");
++  const auto* younger = sched.find("younger");
++  require(older != nullptr && older->reason == Scheduler::Result::Reason::kSteps &&
++              older->generated == std::vector<int64_t>({10, 11, 12, 13, 14, 15, 16, 17, 18, 19}),
++          "older active session completes bit-exact under lazy-KV grow OOM");
++  require(younger != nullptr && younger->status == Scheduler::Result::Status::kDone,
++          "younger request terminated cleanly (completed or shed without engine crash)");
++  require(sched.meters().pool_blocks_in_use == 0, "zero blocks leaked after grow OOM");
++}
++
++DGPP_TEST(scheduler_lazy_kv_oom_prefix_snapshot_skipped_without_crash) {
++  LazyKvOomEngine engine(/*total_blocks=*/40, /*backed_blocks=*/20, /*slots=*/2);
++  engine.set_prefix_arena(/*slots=*/4, /*align=*/2, /*chunk_tokens=*/4);
++  engine.fail_snapshot = true;
++  engine.arm(0, {41, 42, 43, 44}, 4);
++  Scheduler sched(&engine, {}, 0);
++  sched.submit(make_cached_request("snap_oom", counted_prompt(4, 50), {}, 4));
++  sched.run_to_completion();
++  const auto* r = sched.find("snap_oom");
++  require(r != nullptr && r->reason == Scheduler::Result::Reason::kSteps &&
++              r->generated == std::vector<int64_t>({41, 42, 43, 44}),
++          "session completes bit-exact when rolling/close prefix_snapshot hits CachePoolExhausted");
++  require(sched.meters().prefix_skipped_no_block >= 1 && sched.meters().pool_blocks_in_use == 0,
++          "skipped snapshot counted and zero blocks leaked");
++}
 diff --git a/tests/host/serve_test.cpp b/tests/host/serve_test.cpp
-index 32011ad..d43f97e 100644
+index 32011ad..b408747 100644
 --- a/tests/host/serve_test.cpp
 +++ b/tests/host/serve_test.cpp
-@@ -1139,7 +1139,10 @@ DGPP_TEST(serve_chatStream_chunkLifecycleInOrder) {
+@@ -42,6 +42,7 @@
+ #include "common/base64.hpp"
+ #include "common/log.hpp"
+ #include "common/test.hpp"
++#include "engine/pool_exhausted.hpp"
+ #include "sched/scheduler.hpp"
+ #include "serve/cluster_config.hpp"
+ #include "serve/generation_service.hpp"
+@@ -272,6 +273,10 @@ class FakeEngine : public SchedulerEngine {
+ 
+   int max_concurrent_requests() const override { return slots_; }
+   int64_t pool_blocks_total() const override { return total_blocks_; }
++  int64_t pool_blocks_backed() const override {
++    return backed_blocks_ >= 0 ? backed_blocks_ : total_blocks_;
++  }
++  void set_lazy_kv_oom_cap(int64_t backed_blocks) { backed_blocks_ = backed_blocks; }
+   int64_t pool_blocks_in_use() const override {
+     int64_t sum = 0;
+     for (const auto& [slot, live] : live_) sum += live.held_blocks;
+@@ -354,7 +359,11 @@ class FakeEngine : public SchedulerEngine {
+ 
+   void reserve(int req, int64_t tokens) override {
+     Live& live = live_.at(req);
+-    live.held_blocks = blocks_for_tokens(tokens);
++    const int64_t need = blocks_for_tokens(tokens);
++    const int64_t extra = std::max<int64_t>(0, need - live.held_blocks);
++    if (backed_blocks_ >= 0 && pool_blocks_in_use() + extra > backed_blocks_)
++      throw dgpp::CachePoolExhausted("fake: lazy KV backing OOM");
++    live.held_blocks = need;
+   }
+ 
+   std::atomic<int> tokens_per_step{1};  // speculative passes in timing tests
+@@ -383,6 +392,7 @@ class FakeEngine : public SchedulerEngine {
+   std::map<size_t, std::vector<int32_t>> scripts_;
+   int slots_;
+   int64_t total_blocks_;
++  int64_t backed_blocks_ = -1;
+   int64_t block_tokens_;
+   bool can_sample_ = false;
+   int fail_at_step_ = 0, steps_seen_ = 0;
+@@ -1139,7 +1149,10 @@ DGPP_TEST(serve_chatStream_chunkLifecycleInOrder) {
        resp.find("\"choices\":[],\"usage\":{\"prompt_tokens\":5,"
                  "\"completion_tokens\":3,\"total_tokens\":8,"
                  "\"prompt_tokens_details\":{\"cached_tokens\":0},"
@@ -21163,6 +22905,90 @@ index 32011ad..d43f97e 100644
                  "\"timings\":{\"prompt_n\":5,\"cache_n\":0,"
                  "\"predicted_n\":3,");
    require(usage != std::string::npos &&
+@@ -6513,3 +6526,83 @@ DGPP_TEST(serve_preparation_byteReservationSurvivesAdmissionHandoff) {
+   require(third.read_response(2000).find("200 OK") != std::string::npos,
+           "retirement returns the payload reservation");
+ }
++
++DGPP_TEST(serve_lazy_kv_oom_503_protects_active_and_recovers) {
++  // Logical pool has 100 blocks (400 tokens), backed cap is 12 blocks (48 tokens).
++  // Active request uses ~8 blocks (prompt 4 + max_tokens 24 = 28 -> 7 blocks).
++  // A large new request (prompt 4 + max_tokens 40 = 44 -> 11 blocks; 7 + 11 > 12)
++  // triggers lazy-KV OOM at admission:
++  //   - non-streaming gets HTTP 503 with code "overloaded" & KV OOM message,
++  //   - streaming gets SSE error event with code "overloaded" + [DONE],
++  //   - active request still finishes HTTP 200 without engine failure/restart,
++  //   - subsequent request succeeds HTTP 200 once active finishes!
++  ServiceRig rig(/*queue_limit=*/8);
++  rig.engine.set_lazy_kv_oom_cap(12);
++  rig.engine.script(4, script_of(rig, std::string(24, 'a')));
++  rig.engine.hold_prefill = true;
++
++  Client active(rig.port());
++  {
++    const std::string body = chat_body("abcd", 24);
++    active.send_all("POST /v1/chat/completions HTTP/1.1\r\nHost: t\r\n"
++                    "Content-Type: application/json\r\nContent-Length: " +
++                    std::to_string(body.size()) + "\r\n\r\n" + body);
++  }
++  const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
++  while (!rig.engine.prefill_entered.load() && std::chrono::steady_clock::now() < wait_deadline)
++    std::this_thread::sleep_for(std::chrono::milliseconds(1));
++  require(rig.engine.prefill_entered.load(), "active request entered prefill");
++
++  // Enqueue two large requests (one non-streaming, one streaming) that will exceed backed=12
++  // once active holds its 8 blocks, then release hold_prefill.
++  Client oom_oneshot(rig.port()), oom_stream(rig.port());
++  {
++    const std::string body = chat_body("wxyz", 40);
++    oom_oneshot.send_all("POST /v1/chat/completions HTTP/1.1\r\nHost: t\r\n"
++                         "Content-Type: application/json\r\nContent-Length: " +
++                         std::to_string(body.size()) + "\r\n\r\n" + body);
++  }
++  {
++    const std::string body =
++        "{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"mnop\"}],"
++        "\"max_tokens\":40,\"temperature\":0,\"stream\":true}";
++    oom_stream.send_all("POST /v1/chat/completions HTTP/1.1\r\nHost: t\r\n"
++                        "Content-Type: application/json\r\nContent-Length: " +
++                        std::to_string(body.size()) + "\r\n\r\n" + body);
++  }
++  std::this_thread::sleep_for(std::chrono::milliseconds(30));
++  rig.engine.hold_prefill = false;
++
++  const std::string r_active = active.read_until("\"usage\"", 5000);
++  require(r_active.find("200 OK") != std::string::npos &&
++              r_active.find(std::string(24, 'a')) != std::string::npos,
++          "active session completed HTTP 200 bit-exact: " + r_active.substr(0, 300));
++
++  const std::string r_oom = oom_oneshot.read_response(5000);
++  const std::string r_stream = oom_stream.read_until("[DONE]", 5000);
++  // At least one (and typically both while active held 8 blocks) must be rejected cleanly with
++  // 503/overloaded; none may trigger engine_failure!
++  require(r_oom.find("engine_failure") == std::string::npos &&
++              r_stream.find("engine_failure") == std::string::npos,
++          "lazy KV OOM must never poison or fail the engine");
++  const bool oneshot_503 = r_oom.find("503 Service Unavailable") != std::string::npos &&
++                           r_oom.find("\"code\":\"overloaded\"") != std::string::npos &&
++                           r_oom.find("KV cache pool is out of memory") != std::string::npos;
++  const bool stream_err = r_stream.find("\"code\":\"overloaded\"") != std::string::npos &&
++                          r_stream.find("KV cache pool is out of memory") != std::string::npos;
++  require(oneshot_503 || stream_err,
++          "rejected request returns 503/SSE overloaded on KV OOM; got oneshot=" +
++              r_oom.substr(0, 200) + " stream=" + r_stream.substr(0, 200));
++
++  // Verify the engine stays healthy and serves subsequent requests normally!
++  Client after(rig.port());
++  {
++    const std::string body = chat_body("abcd", 8);
++    after.send_all("POST /v1/chat/completions HTTP/1.1\r\nHost: t\r\n"
++                   "Content-Type: application/json\r\nContent-Length: " +
++                   std::to_string(body.size()) + "\r\n\r\n" + body);
++  }
++  const std::string r_after = after.read_until("\"usage\"", 5000);
++  require(r_after.find("200 OK") != std::string::npos,
++          "service recovered cleanly and served subsequent request: " + r_after.substr(0, 200));
++}
 diff --git a/tests/unit/cluster_config_test.cpp b/tests/unit/cluster_config_test.cpp
 index b361977..befb5c8 100644
 --- a/tests/unit/cluster_config_test.cpp
@@ -23856,6 +25682,322 @@ index 0000000..0abb58a
 +    auto img_u = dgpp::ResidentImage::open_for(img_dir.string(), uniform_key, 2, 0x1111ull, &rep_u);
 +    auto img_m = dgpp::ResidentImage::open_for(img_dir.string(), mixed_key, 2, 0x2222ull, &rep_m);
 +    require(img_u->path() != img_m->path(), "uniform and mixed packs map to distinct ResidentImage files");
++  }
++}
+diff --git a/tests/unit/kv_pool_oom_test.cpp b/tests/unit/kv_pool_oom_test.cpp
+new file mode 100644
+index 0000000..6a7e40d
+--- /dev/null
++++ b/tests/unit/kv_pool_oom_test.cpp
+@@ -0,0 +1,310 @@
++#include <algorithm>
++#include <atomic>
++#include <condition_variable>
++#include <cstdint>
++#include <cstring>
++#include <map>
++#include <mutex>
++#include <set>
++#include <stdexcept>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include "common/test.hpp"
++#include "models/kv_tail_vmm.hpp"
++
++namespace {
++
++using dgpp::KvTailState;
++using dgpp::KvTailVmmOps;
++
++void require(bool ok, const std::string& msg) {
++  if (!ok) throw std::runtime_error(msg);
++}
++
++// Exact host model of BusBoundaryReducer::all_ok()'s BF16 sum consensus.
++uint16_t bf16_add_exact_int(uint16_t a, uint16_t b) {
++  auto to_f32 = [](uint16_t h) {
++    uint32_t u = static_cast<uint32_t>(h) << 16;
++    float f = 0.0f;
++    std::memcpy(&f, &u, sizeof(f));
++    return f;
++  };
++  auto to_bf16 = [](float f) {
++    uint32_t u = 0;
++    std::memcpy(&u, &f, sizeof(u));
++    return static_cast<uint16_t>(u >> 16);
++  };
++  return to_bf16(to_f32(a) + to_f32(b));
++}
++
++// Multi-rank barrier simulating TP4 BusBoundaryReducer::all_ok() lockstep.
++class TpConsensusBarrier {
++ public:
++  explicit TpConsensusBarrier(int world) : world_(world) {}
++
++  bool all_ok(bool local_ok) {
++    std::unique_lock<std::mutex> lock(mu_);
++    const uint64_t g = gen_;
++    const uint16_t vote = local_ok ? uint16_t{0x0000} : uint16_t{0x3f80};
++    sum_ = bf16_add_exact_int(sum_, vote);
++    if (++arrived_ == world_) {
++      verdict_ = (sum_ == uint16_t{0x0000});
++      arrived_ = 0;
++      sum_ = 0;
++      ++calls_;
++      ++gen_;
++      cv_.notify_all();
++      return verdict_;
++    }
++    cv_.wait(lock, [&] { return gen_ != g; });
++    return verdict_;
++  }
++
++  uint64_t calls() const {
++    std::lock_guard<std::mutex> lock(mu_);
++    return calls_;
++  }
++
++ private:
++  const int world_;
++  mutable std::mutex mu_;
++  std::condition_variable cv_;
++  int arrived_ = 0;
++  uint16_t sum_ = 0;
++  uint64_t gen_ = 0;
++  uint64_t calls_ = 0;
++  bool verdict_ = true;
++};
++
++// Accounting VMM backend tracking every physical handle, reference count,
++// virtual mapping, and unmap so leaks or double-frees fail loudly.
++struct MockVmm {
++  struct Alloc {
++    size_t bytes = 0;
++    int refcount = 0;
++  };
++  uint64_t next_handle = 1;
++  std::map<uint64_t, Alloc> allocs;
++  std::map<uint64_t, std::pair<uint64_t, size_t>> mapped;  // ptr -> (handle, bytes)
++  bool base_freed = false;
++  int fail_create_on_call = -1;
++  int fail_create_rc = KvTailVmmOps::kOutOfMemory;
++  int fail_map_on_call = -1;
++  int fail_access_on_call = -1;
++  int create_calls = 0;
++  int map_calls = 0;
++  int access_calls = 0;
++
++  void clear_faults() {
++    fail_create_on_call = -1;
++    fail_create_rc = KvTailVmmOps::kOutOfMemory;
++    fail_map_on_call = -1;
++    fail_access_on_call = -1;
++    create_calls = 0;
++    map_calls = 0;
++    access_calls = 0;
++  }
++
++  size_t live_bytes() const {
++    size_t total = 0;
++    for (const auto& [h, a] : allocs) (void)h, total += a.bytes;
++    return total;
++  }
++
++  KvTailVmmOps ops() {
++    KvTailVmmOps o;
++    o.mem_create = [this](uint64_t* handle, size_t bytes) -> int {
++      const int call = create_calls++;
++      if (fail_create_on_call >= 0 && call == fail_create_on_call) return fail_create_rc;
++      const uint64_t h = next_handle++;
++      allocs[h] = {bytes, 1};
++      *handle = h;
++      return KvTailVmmOps::kSuccess;
++    };
++    o.mem_map = [this](uint64_t ptr, size_t bytes, uint64_t handle) -> int {
++      const int call = map_calls++;
++      if (fail_map_on_call >= 0 && call == fail_map_on_call) return KvTailVmmOps::kOutOfMemory;
++      auto it = allocs.find(handle);
++      require(it != allocs.end() && it->second.bytes == bytes, "mock vmm: map unknown handle");
++      require(mapped.count(ptr) == 0, "mock vmm: duplicate map address");
++      ++it->second.refcount;  // mapping holds its own reference
++      mapped[ptr] = {handle, bytes};
++      return KvTailVmmOps::kSuccess;
++    };
++    o.mem_release = [this](uint64_t handle) {
++      auto it = allocs.find(handle);
++      require(it != allocs.end() && it->second.refcount > 0, "mock vmm: release invalid handle");
++      if (--it->second.refcount == 0) allocs.erase(it);
++    };
++    o.mem_set_access = [this](uint64_t ptr, size_t bytes) -> int {
++      const int call = access_calls++;
++      if (fail_access_on_call >= 0 && call == fail_access_on_call) return KvTailVmmOps::kOutOfMemory;
++      auto it = mapped.find(ptr);
++      require(it != mapped.end() && it->second.second == bytes, "mock vmm: access on unmapped ptr");
++      return KvTailVmmOps::kSuccess;
++    };
++    o.mem_unmap = [this](uint64_t ptr, size_t bytes) {
++      auto it = mapped.find(ptr);
++      require(it != mapped.end() && it->second.second == bytes, "mock vmm: unmap unknown ptr");
++      const uint64_t h = it->second.first;
++      mapped.erase(it);
++      auto ait = allocs.find(h);
++      require(ait != allocs.end() && ait->second.refcount > 0, "mock vmm: unmap invalid handle");
++      if (--ait->second.refcount == 0) allocs.erase(ait);
++    };
++    o.address_free = [this](uint64_t, size_t) { base_freed = true; };
++    o.error_string = [](int rc) -> const char* {
++      return rc == KvTailVmmOps::kOutOfMemory ? "out of memory" : "driver error";
++    };
++    return o;
++  }
++};
++
++void init_rank(KvTailState& st, MockVmm& vmm, uint64_t base, size_t plane, size_t planes, size_t stride,
++               size_t step, size_t initial_backed) {
++  st.base = base;
++  st.plane = plane;
++  st.planes = planes;
++  st.stride = stride;
++  st.step = step;
++  st.ops = vmm.ops();
++  require(st.grow(initial_backed, /*throw_on_oom=*/true), "initial startup backing succeeds");
++  require(st.backed == initial_backed && st.mappings.size() == planes, "initial startup mappings match");
++}
++
++}  // namespace
++
++DGPP_TEST(kv_pool_oom_bf16_consensus_exact_across_world_sizes) {
++  for (int world : {1, 2, 4, 8, 16, 64}) {
++    for (int failed = 0; failed <= world; ++failed) {
++      uint16_t sum = 0x0000;
++      for (int r = 0; r < world; ++r) {
++        const uint16_t vote = (r < failed) ? uint16_t{0x3f80} : uint16_t{0x0000};
++        sum = bf16_add_exact_int(sum, vote);
++      }
++      const bool all_ok = (sum == uint16_t{0x0000});
++      require(all_ok == (failed == 0),
++              "bf16 consensus exact for world=" + std::to_string(world) + " failed=" + std::to_string(failed));
++    }
++  }
++}
++
++DGPP_TEST(kv_pool_oom_tp4_single_rank_fault_rolls_back_all_ranks_and_recovers) {
++  constexpr int kWorld = 4;
++  constexpr size_t kPlanes = 24;   // 12 attention layers x (K + V)
++  constexpr size_t kStep = 1 << 20;
++  constexpr size_t kPlane = 32 * kStep;
++  constexpr size_t kInit = 24 * kStep;  // 75% initial backing (mirrors 768K / 1M)
++
++  std::vector<MockVmm> vmms(kWorld);
++  std::vector<KvTailState> ranks(kWorld);
++  for (int r = 0; r < kWorld; ++r) {
++    init_rank(ranks[r], vmms[r], 0x100000000ULL * (r + 1), kPlane, kPlanes, 4096, kStep, kInit);
++  }
++  const size_t init_live = vmms[0].live_bytes();
++  require(init_live == kPlanes * kInit, "initial live VMM bytes match");
++
++  TpConsensusBarrier barrier(kWorld);
++  auto run_tp4_grow = [&](size_t target,
++                          const std::function<int(int, size_t, size_t)>& per_rank_injector) {
++    std::vector<bool> ok(kWorld, false);
++    std::vector<std::thread> threads;
++    for (int r = 0; r < kWorld; ++r) {
++      threads.emplace_back([&, r] {
++        std::function<int(size_t, size_t)> inj;
++        if (per_rank_injector) {
++          inj = [&, r](size_t cur, size_t dst) { return per_rank_injector(r, cur, dst); };
++        }
++        ok[r] = ranks[r].grow(
++            target, /*throw_on_oom=*/false,
++            [&](bool local_ok) { return barrier.all_ok(local_ok); }, inj);
++      });
++    }
++    for (auto& t : threads) t.join();
++    return ok;
++  };
++
++  // 1. Single-rank OOM on Rank 0 at plane 0: Ranks 1..3 map all 24 planes, then
++  //    consensus returns false and Ranks 1..3 roll back every plane with 0 leaks.
++  {
++    const auto ok = run_tp4_grow(kInit + kStep, [](int r, size_t, size_t) { return r == 0 ? 0 : -1; });
++    for (int r = 0; r < kWorld; ++r) {
++      require(!ok[r], "rank " + std::to_string(r) + " agreed on failure (rank 0 OOM @ plane 0)");
++      require(ranks[r].backed == kInit, "backed unchanged on rank " + std::to_string(r));
++      require(ranks[r].mappings.size() == kPlanes, "mappings rolled back on rank " + std::to_string(r));
++      require(vmms[r].live_bytes() == init_live, "zero leaked bytes on rank " + std::to_string(r));
++      require(vmms[r].allocs.size() == kPlanes, "zero leaked handles on rank " + std::to_string(r));
++    }
++  }
++
++  // 2. Single-rank mid-plane OOM on Rank 2 at plane 13 (after 13 planes mapped):
++  //    Rank 2 rolls back its 13 planes; Ranks 0,1,3 roll back all 24 planes.
++  {
++    const auto ok = run_tp4_grow(kInit + kStep, [](int r, size_t, size_t) { return r == 2 ? 13 : -1; });
++    for (int r = 0; r < kWorld; ++r) {
++      require(!ok[r], "rank " + std::to_string(r) + " agreed on failure (rank 2 mid-plane OOM)");
++      require(ranks[r].backed == kInit, "backed unchanged after mid-plane OOM");
++      require(vmms[r].live_bytes() == init_live && vmms[r].allocs.size() == kPlanes,
++              "zero leaked bytes/handles after mid-plane OOM");
++    }
++  }
++
++  // 3. Single-rank OOM during cuMemMap (rank 1) and cuMemSetAccess (rank 3):
++  //    Verify handle release + partial unmap leaves zero leaks everywhere.
++  {
++    for (auto& v : vmms) v.clear_faults();
++    vmms[1].fail_map_on_call = 7;
++    const auto ok_map = run_tp4_grow(kInit + kStep, {});
++    for (int r = 0; r < kWorld; ++r) {
++      require(!ok_map[r] && ranks[r].backed == kInit && vmms[r].live_bytes() == init_live &&
++                  vmms[r].allocs.size() == kPlanes,
++              "cuMemMap OOM rolled back cleanly on all ranks");
++    }
++    for (auto& v : vmms) v.clear_faults();
++    vmms[3].fail_access_on_call = 11;
++    const auto ok_acc = run_tp4_grow(kInit + kStep, {});
++    for (int r = 0; r < kWorld; ++r) {
++      require(!ok_acc[r] && ranks[r].backed == kInit && vmms[r].live_bytes() == init_live &&
++                  vmms[r].allocs.size() == kPlanes,
++              "cuMemSetAccess OOM rolled back cleanly on all ranks");
++    }
++    for (auto& v : vmms) v.clear_faults();
++  }
++
++  // 4. Recovery after faults clear: grow 24 -> 25 -> 32 MiB/plane in lockstep.
++  {
++    const auto ok1 = run_tp4_grow(kInit + kStep, {});
++    for (int r = 0; r < kWorld; ++r) {
++      require(ok1[r] && ranks[r].backed == kInit + kStep && ranks[r].mappings.size() == 2 * kPlanes &&
++                  vmms[r].live_bytes() == kPlanes * (kInit + kStep),
++              "recovery grow +1 step succeeded identically across all 4 ranks");
++    }
++    const auto ok2 = run_tp4_grow(kPlane, {});
++    for (int r = 0; r < kWorld; ++r) {
++      require(ok2[r] && ranks[r].backed == kPlane && vmms[r].live_bytes() == kPlanes * kPlane,
++              "subsequent grow to 100% succeeded across all 4 ranks");
++    }
++  }
++  require(barrier.calls() == 6, "all 6 TP4 grow attempts executed lockstep consensus");
++
++  // 5. Non-OOM fatal driver error still throws and rolls back partial mappings.
++  {
++    MockVmm err_vmm;
++    KvTailState st;
++    init_rank(st, err_vmm, 0x900000000ULL, kPlane, kPlanes, 4096, kStep, kInit);
++    err_vmm.clear_faults();
++    err_vmm.fail_create_on_call = 5;
++    err_vmm.fail_create_rc = 1;  // CUDA_ERROR_INVALID_VALUE (not OOM)
++    bool threw = false;
++    try {
++      (void)st.grow(kInit + kStep, /*throw_on_oom=*/false);
++    } catch (const std::runtime_error&) {
++      threw = true;
++    }
++    require(threw && st.backed == kInit && err_vmm.live_bytes() == init_live &&
++                err_vmm.allocs.size() == kPlanes,
++            "non-OOM driver error throws after clean rollback");
 +  }
 +}
 diff --git a/tests/unit/lookup_draft_test.cpp b/tests/unit/lookup_draft_test.cpp
