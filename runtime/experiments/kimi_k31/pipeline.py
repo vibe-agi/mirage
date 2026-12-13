@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import shlex
 import struct
 import time
 from array import array
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
@@ -18,6 +20,9 @@ VOCAB = 163840
 LAYERS = 93
 TAPS = (8, 24, 52, 68, 84, 92)
 DRAFT = 4
+DRAFT_WINDOW = 1024
+PREFILL_BATCH = 4
+LONG_BATCH = 32
 CUTS = (0, 24, 48, 72, LAYERS)
 
 
@@ -133,9 +138,12 @@ class Stage:
         return list(map(int, ids))
 
     def forward(self, data, n, pos, mode):
-        if len(data) != frame_width(self.first, self.draft) * n * 4:
+        capture = self.draft and mode.isupper()
+        if len(data) != frame_width(self.first, capture) * n * 4:
             raise ValueError("input activation size mismatch")
-        size = {"F": frame_width(self.end, self.draft) * n, "G": VOCAB, "P": 0}[mode]
+        size = {"F": frame_width(self.end, capture) * n, "G": VOCAB, "P": 0}[
+            mode.upper()
+        ]
         out = self.call(f"{mode} {pos} {n}", data, size)
         if self.pos != pos + n:
             raise RuntimeError("stage position diverged")
@@ -159,6 +167,7 @@ class Pipeline:
         snapshots=4,
         draft=False,
         containers=None,
+        prefix_cache=False,
     ):
         if len(hosts) != 4 or not 1 <= capacity <= 1 << 20 or not 2 <= snapshots <= 16:
             raise ValueError("expected four ranks, valid context and 2..16 snapshots")
@@ -167,6 +176,17 @@ class Pipeline:
         self.capacity = capacity
         self.slots = snapshots
         self.checkpoints = {}
+        self.roots = set()
+        self.prefix_key = None
+        self.disk_hits = self.disk_tokens = self.disk_writes = self.disk_failures = 0
+        if prefix_cache:
+            from fetch import MANIFEST_SHA256
+
+            binary = Path(directory) / "experiments/kimi_k31/k31_stage"
+            identity = hashlib.sha256(binary.read_bytes()).digest()
+            self.prefix_key = hashlib.sha256(
+                b"K31-P1" + identity + MANIFEST_SHA256.encode("ascii") + bytes([draft])
+            )
         self.history = []
         self.stages = []
         self.healthy = False
@@ -252,61 +272,138 @@ class Pipeline:
         if not pos or pos in self.checkpoints:
             return
         if len(self.checkpoints) == self.slots:
-            # Retain the first shared boundary and the latest checkpoints.
-            del self.checkpoints[sorted(self.checkpoints)[1]]
+            # Leave space for the generation prompt tip and the completed reply.
+            victim = min(k for k in self.checkpoints if k not in self.roots)
+            del self.checkpoints[victim]
         used = set(self.checkpoints.values())
         slot = next(i for i in range(self.slots) if i not in used)
         self.all(f"S {slot}", pos)
         self.checkpoints[pos] = slot
+
+    def _submit(self, buf, pos, count, logits, *, snap=None, skip_draft=False):
+        # One FIFO per rank preserves KDA order while other ranks run earlier rows.
+        def run(stage, previous):
+            mode = "F" if stage.end < LAYERS else ("G" if logits else "P")
+            data = previous.result() if previous is not None else buf
+            out = stage.forward(data, count, pos, mode.lower() if skip_draft else mode)
+            if snap is not None:
+                stage.call(f"S {snap}")
+            return out
+
+        prev = None
+        for worker, stage in zip(self.workers, self.stages):
+            prev = worker.submit(run, stage, prev)
+        return prev
 
     def _run(self, ids, logits=True, images=None, verify=False):
         n = len(ids)
         pos = len(self.history)
         if not 1 <= n <= 256 or pos + n > self.capacity:
             raise ValueError("context or batch limit exceeded")
-        text_ids = [i if isinstance(i, int) else 0 for i in ids]
+        text = [i if isinstance(i, int) else 0 for i in ids]
         with self.transaction():
-            data = self.stages[-1].embed(text_ids)
-        if images:
+            data = self.stages[-1].embed(text)
+        if not all(isinstance(t, int) for t in ids):
+            if not images:
+                raise ValueError("image embeddings missing")
             data = bytearray(data)
-            for j, tok in enumerate(ids):
-                if not isinstance(tok, int):
-                    row = images[tok]
-                    if len(row) != HIDDEN * 4:
-                        raise ValueError("wrong image row width")
-                    data[j * HIDDEN * 4 : (j + 1) * HIDDEN * 4] = row
-        if not images and len(text_ids) != sum(isinstance(t, int) for t in ids):
-            raise ValueError("image embeddings missing")
-
-        # A single ordered queue per device. Each row can advance as soon as its
-        # previous partition is ready, without reordering KDA or sharing a pipe.
-        stride = 4 if not verify and n >= 16 else 1
-
-        def run_row(stage, previous, row):
-            count = min(n - row, stride)
-            mode = (
-                "F"
-                if stage.end < LAYERS
-                else ("G" if verify or (logits and row + count == n) else "P")
-            )
-            buf = (
-                previous.result()
-                if previous is not None
-                else data[row * HIDDEN * 4 : (row + count) * HIDDEN * 4]
-            )
-            value = stage.forward(buf, count, pos + row, mode)
-            if verify and row + 1 < n:
-                stage.call(f"S {self.slots + row}")
-            return value
-
+            for j, t in enumerate(ids):
+                if isinstance(t, int):
+                    continue
+                row = images[t]
+                if len(row) != HIDDEN * 4:
+                    raise ValueError("wrong image row width")
+                data[j * HIDDEN * 4 : (j + 1) * HIDDEN * 4] = row
+        stride = PREFILL_BATCH if not verify and n >= 16 else 1
         with self.transaction():
             results = []
             for row in range(0, n, stride):
-                prev = None
-                for worker, stage in zip(self.workers, self.stages):
-                    prev = worker.submit(run_row, stage, prev, row)
-                results.append(prev)
-            return [array("f", v.result()) for v in results]
+                count = min(n - row, stride)
+                buf = data[row * HIDDEN * 4 : (row + count) * HIDDEN * 4]
+                snap = self.slots + row if verify and row + 1 < n else None
+                results.append(
+                    self._submit(
+                        buf,
+                        pos + row,
+                        count,
+                        verify or (logits and row + count == n),
+                        snap=snap,
+                    )
+                )
+            return [array("f", f.result()) for f in results]
+
+    def _stream_text(self, prompt, point, progress):
+        """Keep a bounded number of microbatches in flight up to a real checkpoint."""
+        start = len(self.history)
+        stride = LONG_BATCH if point - start >= 384 else PREFILL_BATCH
+        queue = deque()
+        pending_error = None
+        completed = start
+
+        def consume():
+            nonlocal pending_error, completed
+            end, f = queue.popleft()
+            f.result()
+            self.history.extend(prompt[len(self.history) : end])
+            if (
+                progress
+                and pending_error is None
+                and (end - completed >= 32 or end == point)
+            ):
+                completed = end
+                try:
+                    progress(end)
+                except OSError as exc:
+                    # Drain the submitted rows before propagating client cancellation.
+                    pending_error = exc
+
+        # Embeddings share the final worker with the draft and head. Queue
+        # them on its FIFO, never read that pipe from a second thread.
+        with self.transaction():
+
+            def fetch(first):
+                return self.workers[-1].submit(
+                    self.stages[-1].embed, prompt[first : min(point, first + 128)]
+                )
+
+            prefetched = fetch(start)
+            for block in range(start, point, 128):
+                data = memoryview(prefetched.result())
+                if block + 128 < point:
+                    prefetched = fetch(block + 128)
+                stop = min(point, block + 128)
+                for pos in range(block, stop, stride):
+                    count = min(stride, stop - pos)
+                    offset = (pos - block) * HIDDEN * 4
+                    buf = data[offset : offset + count * HIDDEN * 4]
+                    # The draft only sees the last 1024 positions. A checkpoint
+                    # must always have a complete window, even on very long prompts.
+                    skip = self.draft and pos + count <= point - DRAFT_WINDOW
+                    queue.append(
+                        (
+                            pos + count,
+                            self._submit(buf, pos, count, False, skip_draft=skip),
+                        )
+                    )
+                    if len(queue) >= 8:
+                        consume()
+                    if pending_error is not None:
+                        break
+                if pending_error is not None:
+                    if block + 128 < point:
+                        prefetched.result()
+                    break
+            while queue:
+                consume()
+        if pending_error is not None:
+            # A discarded draft window is never made available for generation.
+            if (
+                len(self.history) < point
+                and self.draft
+                and point - start > DRAFT_WINDOW
+            ):
+                self.restore(start)
+            raise pending_error
 
     def forward(self, ids, logits=True, images=None):
         out = self._run(ids, logits, images)
@@ -342,6 +439,50 @@ class Pipeline:
         self.history.extend(inputs[:count])
         return out, matched, len(guesses)
 
+    def _prefix_keys(self, prompt, boundaries):
+        if self.prefix_key is None:
+            return {}
+        keys = {}
+        for slot, point in enumerate(boundaries[:2]):
+            if point < 1024 or point > 32768:
+                continue
+            tokens = prompt[:point]
+            if not all(isinstance(v, int) for v in tokens):
+                continue
+            sha = self.prefix_key.copy()
+            sha.update(struct.pack(f"<{point}I", *tokens))
+            keys[point] = f"{slot} {point} {sha.hexdigest()}"
+        return keys
+
+    def _disk(self, op, key):
+        with self.transaction():
+            jobs = [
+                w.submit(s.call, f"{op} {key}", count=1)
+                for w, s in zip(self.workers, self.stages)
+            ]
+            ok = [job.result() == struct.pack("<f", 1) for job in jobs]
+            return all(ok)
+
+    def _resume(self, prompt, keys, keep):
+        for point, key in sorted(keys.items(), reverse=True):
+            if point <= keep:
+                break
+            if not self._disk("H", key):
+                continue
+            if not self._disk("I", key) or not all(s.pos == point for s in self.stages):
+                # A failed read can have overwritten part or all of a prefix.
+                self.reset()
+                self.disk_failures += 1
+                keep = 0
+                continue
+            self.history = prompt[:point]
+            self.checkpoints.clear()
+            self.save()
+            self.disk_hits += 1
+            self.disk_tokens += point
+            return point
+        return keep
+
     def prefill(self, prompt, marks=(), images=None, progress=None):
         if not prompt or len(prompt) > self.capacity:
             raise ValueError("invalid prompt length")
@@ -352,16 +493,35 @@ class Pipeline:
             common += 1
         end = len(prompt)
         keep = self.restore(min(common, end - 1))
-        for point in sorted({end - 1, end, *marks}):
+        boundaries = sorted({p for p in marks if 0 < p < end})
+        self.roots = set(boundaries[: max(0, self.slots - 2)])
+        keys = self._prefix_keys(prompt, boundaries)
+        keep = self._resume(prompt, keys, keep)
+
+        def report(pos):
+            if progress:
+                progress(keep, pos, end)
+
+        for point in sorted({end - 1, end, *boundaries}):
             if not keep < point <= end:
                 continue
+            start = len(self.history)
+            if (
+                point < end
+                and point - start >= 16
+                and all(isinstance(prompt[j], int) for j in range(start, point))
+            ):
+                self._stream_text(prompt, point, report)
             while len(self.history) < point:
                 pos = len(self.history)
-                # Longer windows reduce pipeline drain bubbles on tool prompts.
                 stop = min(point, pos + 128)
                 logits = self.forward(prompt[pos:stop], stop == end, images)
-                if progress is not None:
-                    progress(keep, stop, end)
+                report(stop)
             if point < end:
                 self.save()
+                if point in keys:
+                    if self._disk("W", keys[point]):
+                        self.disk_writes += 1
+                    else:
+                        self.disk_failures += 1
         return keep, logits

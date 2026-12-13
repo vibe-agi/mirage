@@ -12,7 +12,7 @@ from pipeline import HIDDEN, LAYERS, VOCAB, Stage, frame_width
 
 def test(directory, layer, output):
     last = layer == LAYERS
-    stage = Stage("-", directory, layer, min(layer + 1, LAYERS), 32, 2, last)
+    stage = Stage("-", directory, layer, min(layer + 1, LAYERS), 64, 2, last)
     try:
         stage.response()
 
@@ -44,19 +44,21 @@ def test(directory, layer, output):
         if output:
             output.write_bytes(y + a)
         stage.call("R")
-        scalar = [step(i) for i in range(9)]
-        followup = step(9)
+        # Include a full 32-row group, four-row tail and scalar tail.
+        n = 37
+        scalar = [step(i) for i in range(n)]
+        followup = step(n)
         stage.call("R")
         mixed = array(
             "f",
             (
                 ((i * 73 + 19 + seed * 19) % 256 - 128) / 128
-                for seed in range(9)
+                for seed in range(n)
                 for i in range(frame_width(layer))
             ),
         )
-        vector = stage.forward(mixed.tobytes(), 9, 0, "G" if last else "F")
-        if vector != (scalar[-1] if last else b"".join(scalar)) or step(9) != followup:
+        vector = stage.forward(mixed.tobytes(), n, 0, "G" if last else "F")
+        if vector != (scalar[-1] if last else b"".join(scalar)) or step(n) != followup:
             raise ValueError("batched prefill mismatch")
         print("PASS", layer, "width", len(y) // 4)
     finally:

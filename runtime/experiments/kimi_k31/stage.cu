@@ -1,6 +1,6 @@
 // Persistent CUDA pipeline stage. The parent sends one command at a time
 // on private pipes. No rank receives checkpoint code or executable payloads.
-#include "batch.cuh"
+#include "prefix.cuh"
 #include <iostream>
 #include <memory>
 
@@ -10,13 +10,17 @@ namespace {
 struct Stage {
   Arena arena;
   Work work;
-  Batch group{arena};
+  Batch<small_batch> small{arena};
+  Batch<large_batch> large{arena};
   int begin, end, cap, pos = 0;
   std::vector<Block> stack;
   std::optional<Head> head;
   std::optional<Draft> draft;
   float* taps;
-  int width(int layer) const { return frame_size(layer) + (taps ? taps_before(layer) * hidden : 0); }
+  int valid_draft = 0;
+  int width(int layer, bool capture = true) const {
+    return frame_size(layer) + (taps && capture ? taps_before(layer) * hidden : 0);
+  }
   std::vector<std::pair<int, uint8_t*>> snaps;
   size_t kda_count = 0;
   Stage(const std::string& dir, int first, int last, int capacity, int snapshots, bool with_head,
@@ -56,8 +60,12 @@ struct Stage {
     for (auto& s : snaps)
       s.first = -1;
     pos = 0;
+    valid_draft = 0;
   }
+  bool draft_ready() const { return !draft || valid_draft >= std::min(pos, draft_window); }
   void snapshot(int id, bool save) {
+    if (save && !draft_ready())
+      throw std::runtime_error("incomplete draft checkpoint");
     auto& [stamp, ptr] = snaps.at(id);
     if (!save && (stamp < 0 || stamp > pos))
       throw std::runtime_error("bad snapshot");
@@ -75,6 +83,7 @@ struct Stage {
       stamp = pos;
     else {
       pos = stamp;
+      valid_draft = std::min(pos, draft_window);
       // MLA KV is append-only. Later rows cannot be reused after a branch.
       for (auto& s : snaps)
         if (s.first > pos)
@@ -88,33 +97,45 @@ struct Stage {
     checked(cudaGetLastError());
     checked(cudaMemcpy(dest, work.frame, hidden * sizeof(float), cudaMemcpyDeviceToHost));
   }
-  void step(const float* input, float* out, bool logits, int count) {
+  void step(const float* input, float* out, bool logits, int count, bool capture) {
     if (pos + count > cap)
       throw std::out_of_range("context exhausted");
-    auto frame = [&](int b) { return count == 1 ? work.frame : group.frame(b); };
-    auto features = [&](int b) { return count == 1 ? taps : group.taps(b); };
+    capture = capture && taps;
+    auto frame = [&](int b) {
+      return count == 1 ? work.frame : count == large_batch ? large.frame(b) : small.frame(b);
+    };
+    auto features = [&](int b) {
+      return count == 1 ? taps : count == large_batch ? large.taps(b) : small.taps(b);
+    };
     for (int b = 0; b < count; b++) {
-      auto* row = input + b * width(begin);
+      auto* row = input + b * width(begin, capture);
       checked(cudaMemcpy(frame(b), row, frame_size(begin) * sizeof(float), cudaMemcpyHostToDevice));
-      if (taps && taps_before(begin))
+      if (capture && taps_before(begin))
         checked(cudaMemcpy(features(b), row + frame_size(begin), taps_before(begin) * hidden * sizeof(float),
                            cudaMemcpyHostToDevice));
     }
     for (auto& l : stack) {
-      if (count == batch)
-        group.step(l, work, pos, taps != nullptr);
+      if (count == large_batch)
+        large.step(l, work, pos, capture);
+      else if (count == small_batch)
+        small.step(l, work, pos, capture);
       else {
         int j = taps_before(l.layer);
-        l.step(work, pos, taps && j < taps_before(l.layer + 1) ? taps + j * hidden : nullptr);
+        l.step(work, pos, capture && j < taps_before(l.layer + 1) ? taps + j * hidden : nullptr);
       }
     }
-    if (draft)
-      draft->append(features(0), pos, count);
+    if (draft) {
+      if (capture) {
+        draft->append(features(0), pos, count);
+        valid_draft = std::min(draft_window, valid_draft + count);
+      } else
+        valid_draft = 0;
+    }
     checked(cudaGetLastError());
     if (logits) {
       if (!head || end != layers)
         throw std::invalid_argument("head requested before final layer");
-      if (count == batch)
+      if (count > 1)
         checked(cudaMemcpyAsync(work.frame, frame(count - 1), frame_size(layers) * sizeof(float),
                                 cudaMemcpyDeviceToDevice));
       head->step(work);
@@ -122,9 +143,9 @@ struct Stage {
       checked(cudaMemcpy(out, head->logits, vocab * sizeof(float), cudaMemcpyDeviceToHost));
     } else if (out) {
       for (int b = 0; b < count; b++) {
-        auto* row = out + b * width(end);
+        auto* row = out + b * width(end, capture);
         checked(cudaMemcpy(row, frame(b), frame_size(end) * sizeof(float), cudaMemcpyDeviceToHost));
-        if (taps && taps_before(end))
+        if (capture && taps_before(end))
           checked(cudaMemcpy(row + frame_size(end), features(b), taps_before(end) * hidden * sizeof(float),
                              cudaMemcpyDeviceToHost));
       }
@@ -169,8 +190,36 @@ int main(int argc, char** argv) try {
       if (!(in >> n))
         throw std::runtime_error("missing checkpoint index");
       stage.snapshot(n, op == 'S');
+    } else if (op == 'H' || op == 'I' || op == 'W') {
+      int slot = 0;
+      std::string key;
+      if (!(in >> slot >> n >> key) || n > stage.cap)
+        throw std::invalid_argument("bad prefix metadata");
+      bool ok = false;
+      if (const char* root = std::getenv("MIRAGE_K31_PREFIX_DIR"); root && *root) {
+        PrefixFile cache(root, slot, stage.begin, stage.end, n, stage.taps != nullptr, key);
+        if (op == 'H')
+          ok = cache.match();
+        else {
+          bool save = op == 'W';
+          if (save && (stage.pos != n || !stage.draft_ready()))
+            throw std::runtime_error("bad prefix save position");
+          if (!save)
+            stage.reset();
+          ok = cache.transfer(save, stage.stack, stage.draft ? &*stage.draft : nullptr, n);
+          if (!save) {
+            if (ok) {
+              stage.pos = n;
+              stage.valid_draft = draft_window;
+            } else
+              stage.reset();
+          }
+        }
+      }
+      reply(stage.pos, Vec{ok ? 1.f : 0.f});
+      continue;
     } else if (op == 'D') {
-      if (!(in >> n) || !stage.draft || stage.pos + draft_len > stage.cap)
+      if (!(in >> n) || !stage.draft || !stage.draft_ready() || stage.pos + draft_len > stage.cap)
         throw std::invalid_argument("draft unavailable");
       auto guesses = stage.draft->propose(*stage.head, n, stage.pos);
       reply(stage.pos, Vec(guesses.begin(), guesses.end()));
@@ -185,17 +234,23 @@ int main(int argc, char** argv) try {
         stage.embed(ids[i], v.data() + i * hidden);
       reply(stage.pos, v);
       continue;
-    } else if (op == 'F' || op == 'G' || op == 'P') {
+    } else if (op == 'F' || op == 'G' || op == 'P' || op == 'f' || op == 'p') {
+      bool capture = op != 'f' && op != 'p';
+      if (op == 'f')
+        op = 'F';
+      if (op == 'p')
+        op = 'P';
       if (!(in >> p >> n) || p != stage.pos || n < 1 || n > 256 || p + n > stage.cap)
         throw std::runtime_error("invalid forward position or length");
-      Vec x(n * stage.width(stage.begin));
+      Vec x(n * stage.width(stage.begin, capture));
       read_buffer(x);
-      Vec y(op == 'F' ? n * stage.width(stage.end) : op == 'G' ? vocab : 0);
+      Vec y(op == 'F' ? n * stage.width(stage.end, capture) : op == 'G' ? vocab : 0);
       for (int i = 0; i < n;) {
-        int count = n - i >= batch ? batch : 1;
+        int count = n - i >= large_batch ? large_batch : n - i >= small_batch ? small_batch : 1;
         bool last = op == 'G' && i + count == n;
-        float* dest = op == 'F' ? y.data() + i * stage.width(stage.end) : (last ? y.data() : nullptr);
-        stage.step(x.data() + i * stage.width(stage.begin), dest, last, count);
+        float* dest =
+            op == 'F' ? y.data() + i * stage.width(stage.end, capture) : (last ? y.data() : nullptr);
+        stage.step(x.data() + i * stage.width(stage.begin, capture), dest, last, count, capture);
         i += count;
       }
       stage.work.check_routes();

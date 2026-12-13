@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+import hashlib
 import importlib.util
 import io
 import json
@@ -38,6 +39,8 @@ class Worker:
         self.head = head
         self.pos = 0
         self.snaps = {}
+        self.disk = {}
+        self.modes = []
         self.p = SimpleNamespace(poll=lambda: None)
 
     def abort(self):
@@ -49,8 +52,19 @@ class Worker:
     def response(self):
         pass
 
-    def call(self, command):
+    def call(self, command, count=0):
         opcode, *args = command.split()
+        if opcode in ("H", "I", "W"):
+            assert count == 1
+            slot, n, key = args
+            if opcode == "W":
+                self.disk[slot] = (n, key, True)
+            match = self.disk.get(slot, ())[:2] == (n, key)
+            if opcode == "I":
+                match = match and self.disk[slot][-1]
+                self.pos = int(n) if match else 0
+                self.snaps.clear()
+            return array("f", [float(match)]).tobytes()
         if opcode == "R":
             self.pos = 0
             self.snaps.clear()
@@ -66,7 +80,8 @@ class Worker:
         return [anchor + 1, anchor + 2, 2, 1]
 
     def forward(self, data, n, pos, mode):
-        assert self.pos == pos and 1 <= n <= 4
+        assert self.pos == pos and 1 <= n <= 32
+        self.modes.append((mode, pos, n))
         self.pos += n
         if mode == "G":
             logits = array("f", [0.0]) * 256
@@ -74,7 +89,7 @@ class Worker:
                 (int.from_bytes(data[(n - 1) * 4 * HIDDEN :][:4], "little") + 1) % 256
             ] = 1.0
             return logits.tobytes()
-        return data if mode == "F" else b""
+        return data if mode.upper() == "F" else b""
 
 
 class Checks(unittest.TestCase):
@@ -105,6 +120,70 @@ class Checks(unittest.TestCase):
         self.assertEqual(out.index(max(out)), 100)
         self.assertEqual([s.pos for s in self.model.stages], [100] * 4)
         self.assertEqual(self.model.prefill(prompt[:71] + [47])[0], 19)
+
+    def test_preserve_tools_when_environment_is_last(self):
+        def build(question):
+            return Prompt(
+                self.tok,
+                {
+                    "tools": [{"type": "function", "function": {"name": "add"}}],
+                    "messages": [
+                        {"role": "system", "content": "stable"},
+                        {"role": "user", "content": question},
+                        {"role": "system", "content": "environment"},
+                    ],
+                },
+            )
+
+        first, second = build("1"), build("2")
+        self.assertEqual(first.marks, second.marks)
+        self.assertEqual(len(first.marks), 2)
+        self.assertEqual(first.ids[: first.marks[-1]], second.ids[: second.marks[-1]])
+        self.model.slots = 4
+        self.model.prefill(first.ids, first.marks)
+        for _ in range(6):
+            self.model.forward([5])
+            self.model.save()
+        self.assertEqual(
+            self.model.prefill(second.ids, second.marks)[0], first.marks[-1]
+        )
+
+    def test_persistent_prefix_quorum(self):
+        p = self.model
+        p.capacity = 4096
+        p.prefix_key = hashlib.sha256(b"fixture")
+        prompt = [5] * 1365
+        marks = [1280]
+        p.prefill(prompt, marks)
+        self.assertEqual(p.disk_writes, 1)
+        self.assertEqual(
+            sum(n for mode, pos, n in p.stages[-1].modes if mode == "p"), 256
+        )
+        p.reset()
+        self.assertEqual(p.prefill(prompt, marks)[0], 1280)
+        p.reset()
+        bad = p.stages[1].disk
+        bad["0"] = (*bad["0"][:2], False)
+        self.assertEqual(p.prefill(prompt, marks)[0], 0)
+        self.assertEqual(p.disk_failures, 1)
+        p.reset()
+        bad.clear()
+        self.assertEqual(p.prefill(prompt, marks)[0], 0)
+        self.assertEqual(p.disk_hits, 1)
+        self.assertEqual(p.prefill([3] + prompt[1:], marks)[0], 0)
+
+    def test_cancel_during_stream(self):
+        p = self.model
+        p.capacity = 4096
+
+        def cancel(*_):
+            raise ConnectionAbortedError
+
+        with self.assertRaises(ConnectionAbortedError):
+            p.prefill([42] * 1600, progress=cancel)
+        self.assertEqual([s.pos for s in p.stages], [0] * 4)
+        self.assertTrue(p.healthy)
+        self.assertEqual(p.prefill([2, 3, 4])[0], 0)
 
     def test_rollback_each_offset(self):
         p = self.model

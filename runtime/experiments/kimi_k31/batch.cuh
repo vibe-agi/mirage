@@ -1,35 +1,49 @@
 #pragma once
 #include "dflash.cuh"
+#include "grouped.cuh"
 
 namespace mirage::k31 {
 namespace {
-// Reading a matrix once for four rows amortizes UMA traffic without
-// changing the scalar kernel's lane order, accumulator or reduction.
-constexpr int batch = 4;
-template <class T> struct RowPtr {
-  T* p[batch];
+// Read each weight once for several rows while preserving the scalar
+// kernel's ordered FP32 FMAs and warp reduction for every output.
+constexpr int small_batch = 4, large_batch = 32;
+template <class T, int N> struct RowPtr {
+  T* p[N];
 };
-template <class T, class U>
-__global__ void batched_gemv(const T* matrix, const __half* scale, RowPtr<float> x, RowPtr<U> y, int cols) {
-  int row = blockIdx.x * warps + threadIdx.x / 32, lane = threadIdx.x % 32;
-  const T* w = matrix + size_t(row) * cols;
-  float acc[batch] = {};
-#pragma unroll 4
+
+template <int R, class T, class U, int N>
+__global__ void batched_gemv(const T* matrix, const __half* scale, RowPtr<float, N> x, RowPtr<U, N> y,
+                             int cols) {
+  int base = (blockIdx.x * warps + threadIdx.x / 32) * R, lane = threadIdx.x % 32;
+  float acc[R][N] = {};
+#pragma unroll 2
   for (int j = lane; j < cols; j += 32) {
-    float weight = float(w[j]);
+    float w[R];
 #pragma unroll
-    for (int b = 0; b < batch; b++)
-      acc[b] = fmaf(weight, x.p[b][j], acc[b]);
+    for (int r = 0; r < R; r++)
+      w[r] = float(matrix[size_t(base + r) * cols + j]);
+#pragma unroll
+    for (int b = 0; b < N; b++) {
+      float a = x.p[b][j];
+#pragma unroll
+      for (int r = 0; r < R; r++)
+        acc[r][b] = fmaf(a, w[r], acc[r][b]);
+    }
   }
 #pragma unroll
-  for (int b = 0; b < batch; b++) {
-    float sum = reduce(acc[b]);
-    if (lane == 0)
-      y.p[b][row] = U(scale ? sum * float(scale[row]) : sum);
+  for (int r = 0; r < R; r++) {
+    int row = base + r;
+#pragma unroll
+    for (int b = 0; b < N; b++) {
+      float sum = reduce(acc[r][b]);
+      if (!lane)
+        y.p[b][row] = U(scale ? sum * float(scale[row]) : sum);
+    }
   }
 }
 
-__global__ void batched_six(Six op, RowPtr<float> x, RowPtr<float> y, bool add) {
+template <int batch>
+__global__ void batched_six(Six op, RowPtr<float, batch> x, RowPtr<float, batch> y, bool add) {
   int lane = threadIdx.x % 32, row = blockIdx.x * warps + threadIdx.x / 32;
   float acc[batch] = {};
   for (int j = lane * 4; j < op.cols; j += 128) {
@@ -54,34 +68,48 @@ __global__ void batched_six(Six op, RowPtr<float> x, RowPtr<float> y, bool add) 
   }
 }
 
-struct Batch {
-  Scratch w[batch];
+template <int batch> struct Batch {
+  std::vector<Scratch> w;
   float *frames, *features;
+  Grouped<batch> grouped;
   explicit Batch(Arena& ar)
-      : w{Scratch(ar), Scratch(ar), Scratch(ar), Scratch(ar)}, frames(ar.alloc(batch * frame_size(layers))),
-        features(ar.alloc(batch * tap_width)) {}
+      : frames(ar.alloc(batch * frame_size(layers))), features(ar.alloc(batch * tap_width)), grouped(ar) {
+    w.reserve(batch);
+    for (int i = 0; i < batch; i++)
+      w.emplace_back(ar);
+    checked(cudaMemcpy(grouped.device, w.data(), batch * sizeof(Scratch), cudaMemcpyHostToDevice));
+  }
   float* frame(int row) const { return frames + row * frame_size(layers); }
   float* taps(int row) const { return features + row * tap_width; }
+  // The long path shares expert selection across 32 tokens. Keep projection
+  // tiles at 16 prompts x 4 output rows so the dot products fit in registers.
+  static constexpr int tile = batch == small_batch ? small_batch : 16;
+  static_assert(batch % tile == 0);
   template <class U>
   void project(const Linear& op, float* Scratch::* input, U* Scratch::* output, int off = 0) {
-    RowPtr<float> x;
-    RowPtr<U> y;
-    for (int b = 0; b < batch; b++) {
-      x.p[b] = w[b].*input;
-      y.p[b] = w[b].*output + off;
+    constexpr int rows = batch == small_batch ? 1 : 4;
+    for (int first = 0; first < batch; first += tile) {
+      RowPtr<float, tile> x;
+      RowPtr<U, tile> y;
+      for (int b = 0; b < tile; b++) {
+        x.p[b] = w[first + b].*input;
+        y.p[b] = w[first + b].*output + off;
+      }
+      if (op.w)
+        batched_gemv<rows><<<op.rows / (warps * rows), threads>>>(op.w, op.sc, x, y, op.cols);
+      else
+        batched_gemv<rows><<<op.rows / (warps * rows), threads>>>(op.bf, nullptr, x, y, op.cols);
     }
-    if (op.w)
-      batched_gemv<<<op.rows / warps, threads>>>(op.w, op.sc, x, y, op.cols);
-    else
-      batched_gemv<<<op.rows / warps, threads>>>(op.bf, nullptr, x, y, op.cols);
   }
   void project(const Six& op, float* Scratch::* input, float* Scratch::* output, bool add = false) {
-    RowPtr<float> x, y;
-    for (int b = 0; b < batch; b++) {
-      x.p[b] = w[b].*input;
-      y.p[b] = w[b].*output;
+    for (int first = 0; first < batch; first += tile) {
+      RowPtr<float, tile> x, y;
+      for (int b = 0; b < tile; b++) {
+        x.p[b] = w[first + b].*input;
+        y.p[b] = w[first + b].*output;
+      }
+      batched_six<<<op.rows / warps, threads>>>(op, x, y, add);
     }
-    batched_six<<<op.rows / warps, threads>>>(op, x, y, add);
   }
   void linear_attn(const Kda& a) {
     project(a.q, &Scratch::input, &Scratch::raw);
@@ -125,8 +153,11 @@ struct Batch {
     if (l.moe) {
       project(l.moe->router, &Scratch::input, &Scratch::b);
       project(l.moe->compress, &Scratch::input, &Scratch::a);
-      for (auto& row : w)
-        l.moe->run_experts(row, work.book, work.routes, work.live, work.invalid);
+      if constexpr (batch == small_batch) {
+        for (auto& row : w)
+          l.moe->run_experts(row, work.book, work.routes, work.live, work.invalid);
+      } else
+        grouped.run(*l.moe, work, w.data());
       project(l.moe->expand, &Scratch::a, &Scratch::out);
       project(l.moe->gate, &Scratch::input, &Scratch::a);
       project(l.moe->up, &Scratch::input, &Scratch::b);

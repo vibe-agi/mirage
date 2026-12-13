@@ -89,6 +89,10 @@ class Engine:
 
     def metrics(self):
         status = {
+            "mirage_k31_prefix_disk_hits_total": self.model.disk_hits,
+            "mirage_k31_prefix_disk_tokens_total": self.model.disk_tokens,
+            "mirage_k31_prefix_disk_writes_total": self.model.disk_writes,
+            "mirage_k31_prefix_disk_errors_total": self.model.disk_failures,
             "mirage_num_running_reqs": int(self.lock.locked()),
             "mirage_num_queue_reqs": self.queued,
             "mirage_k31_vision_ready": int(
@@ -439,6 +443,11 @@ def main():
     p.add_argument("--context", type=int, default=1 << 20)
     p.add_argument("--snapshots", type=int, default=4)
     p.add_argument("--dflash", action="store_true")
+    p.add_argument(
+        "--prefix-cache",
+        action="store_true",
+        help="Restore exact tool and leading system prefixes from worker-local NVMe",
+    )
     p.add_argument("--containers", nargs=4)
     args = p.parse_args()
     key = args.key_file.read_bytes().strip()
@@ -457,6 +466,7 @@ def main():
                     args.snapshots,
                     args.dflash,
                     args.containers,
+                    args.prefix_cache,
                 )
             )
         )

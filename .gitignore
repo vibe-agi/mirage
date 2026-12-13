@@ -43,6 +43,7 @@ run.log
 **/ops/production.conf
 **/api-key
 stage_hosts
+prefix-cache/
 **/*.key
 *.pem
 .env

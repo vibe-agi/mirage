@@ -95,6 +95,7 @@ class Prompt:
         if not isinstance(messages, list) or not messages:
             raise ValueError("messages must be a nonempty list")
         prev = []
+        leading = True
         for role, group in itertools.groupby(messages, key=lambda msg: msg["role"]):
             if role == "developer":
                 role = "system"
@@ -132,8 +133,11 @@ class Prompt:
                 else:
                     self.content(msg.get("content"))
                 self.end()
-                if role == "system":
-                    self.marks = [len(self.ids)]
+                # Claude Code also appends an environment message *after*
+                # the user turn. Its boundary cannot serve a different user input.
+                leading = leading and role == "system"
+                if leading:
+                    self.marks = self.marks[: int(bool(tools))] + [len(self.ids)]
         if choice in ("none", "required"):
             task = "call tools" if choice == "required" else "NOT call any tools"
             self.system(
@@ -200,7 +204,7 @@ class Prompt:
         self.text(body)
         self.end()
         if kind in ("tool-declare", "thinking-effort"):
-            self.marks = [len(self.ids)]
+            self.marks.append(len(self.ids))
 
     def content(self, value):
         if isinstance(value, str):

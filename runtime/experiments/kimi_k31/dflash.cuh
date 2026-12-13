@@ -233,7 +233,7 @@ struct Draft {
   void append(const float* features, int pos, int count) {
     while (count) {
       const int offset = pos % draft_window;
-      const int n = std::min(count, draft_window - offset);
+      const int n = std::min({count, draft_window - offset, rows - 1});
       mm(fc, features, x, n);
       draft_norm<<<n, threads>>>(x, hn, hidden, hidden);
       for (int i = 0; i < drafts; ++i)

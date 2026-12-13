@@ -56,6 +56,8 @@ def worker(root, rank, image):
         f"{CUTS[rank]} {CUTS[rank + 1]} {CONTEXT} {SNAPS + DRAFT} {int(rank == 3)} 1"
     )
     name = WORKERS[rank]
+    prefix = root / "prefix-cache"
+    prefix.mkdir(mode=0o700, exist_ok=True)
     cmd = [
         "docker",
         "create",
@@ -75,6 +77,10 @@ def worker(root, rank, image):
         "none",
         "-v",
         f"{root}/raw:/raw:ro",
+        "-v",
+        f"{prefix}:/prefix:rw",
+        "-e",
+        "MIRAGE_K31_PREFIX_DIR=/prefix",
         "-v",
         f"{root}/experiments/kimi_k31:/worker:ro",
         "-v",
@@ -145,6 +151,7 @@ def unit(root, hosts, listen, key):
         "--containers",
         *WORKERS,
         "--dflash",
+        "--prefix-cache",
     ]
     text = (
         "[Unit]\nDescription=Mirage Kimi K3.1 pipeline\nAfter=network-online.target\n"
