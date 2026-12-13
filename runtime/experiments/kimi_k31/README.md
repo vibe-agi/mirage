@@ -21,7 +21,7 @@ Studio 中的配方为 `kimi-k31-jangt`，客户端使用别名 `kimi-k3.1-pro`�
 
 预填充按四行共享投影权重，递归和索引仍按位置顺序推进。贪心生成可由 DFlash2 每轮提出四个候选，主模型逐个验证，在第一个不一致处发出主模型的选择并回退多算的状态。采样请求直接使用主模型分布。检查点保证的是同一份量化权重下的贪心一致性。
 
-### 2026-12-13 四机验收
+### 2026-12-13 首次四机验收
 
 Studio 从 GLM FP8 切换到 Kimi 用时 115.4 秒。四个进程共加载 69 层 KDA 和 24 层 DSA。前端与视觉塔就绪后，四台的 `MemAvailable` 分别为 10.10、10.08、8.64、10.20 GiB。容量测试覆盖全额分配和最后一个缓存位置，尚未完整预填充一百万个真实 token。
 
@@ -33,9 +33,19 @@ Studio 从 GLM FP8 切换到 Kimi 用时 115.4 秒。四个进程共加载 69 �
 | 重放，普通贪心 | 54 | 0.519 s | 21.555 s | 2.00 tok/s |
 | 重放，DFlash2 | 54 | 0.514 s | 10.347 s | 4.27 tok/s |
 
-这段短代码的两次推测解码都接受了 36 个草稿中的 34 个。其他提示的接受率和速度会变。Claude Code 2.1.283 使用 `--bare`、空工具列表和一句系统提示。最终版本连续两次回答相同问题，冷请求 474 个输入 token，客户端用时 37.5 秒。第二次命中 473 个输入 token，用时 2.9 秒。冷预填充仍是主要瓶颈，完整工具集或长项目上下文的等待会更长。
+这段短代码的两次推测解码都接受了 36 个草稿中的 34 个。其他提示的接受率和速度会变。Claude Code 2.1.283 使用 `--bare`、空工具列表和一句系统提示。首轮验收连续两次回答相同问题，冷请求 474 个输入 token，客户端用时 37.5 秒。第二次命中 473 个输入 token，用时 2.9 秒。冷预填充仍是主要瓶颈，完整工具集或长项目上下文的等待会更长。
 
 通过 Anthropic 接口发送两张相同尺寸、内容不同的 56×56 PNG，分别得到 `Red.` 和 `Blue.`。必选工具在关闭思考时以 XTML 工具标签作为生成前缀。流式与非流式请求都返回了带两个整数参数的 `add` 调用。回传工具结果后，模型引用了正确的结果，复用了 82 个输入 token。
+
+### 2026-12-13 稳定性复测
+
+四机运行同一个原生编译的 `k31_stage`。该版本切入用时 115.6 秒。第三台机器（rank 2）就绪后可用约 8.59 GiB。按每台的实际分片和附加模型计算，最低预计余量为 8.38 GiB，仍需要留意同机的其他负载。
+
+- 对真实服务程序的第 0、1、3、24、54、92 层逐层比较新残差，四行批量与逐行调用输出逐字节一致。独立 NumPy 结果与 GPU 输出的最大相对 L2 误差约为 `1.11e-4`。DFlash2 通过位置 1,022 到 1,026 的环形缓存回滚和重放。
+- 通过网关提交截断 JPEG 得到 HTTP 400，随后的红图和蓝图都得到正确的单词回答。单独停止视觉容器后，文本工具往返成功，下一次图片请求可重新启动视觉容器。
+- 对同一组五个视觉输入比较编码向量，使用共享内存分块后与旧版逐字节相同。单个 1080p 网格（10,764 个图块）编码从 11.46 秒降至 8.65 秒，不含语言模型处理 2,691 个视觉向量的耗时。
+- 将流水线一次提交的预填充上限从 48 增至 128，并让草稿模型按四行投影 KV。Claude Code 2.1.283 精简模式同一条 474 token 请求，本轮冷请求用时 33.71 秒，第二次命中 473 个输入 token，用时 2.90 秒。两轮各测一次，未测完整工具集的长会话或持续并发负载。
+- 网关的上游超时配置为 1,800 秒。流式请求在等不到下一个块时也会检查总耗时。按首次验收的冷预填充速率估算，约两万 token 就可能接近超时。可分配的上下文长度不代表单次冷请求的可用长度。
 
 ### 构建和下载
 
@@ -49,13 +59,18 @@ rsync -aR --exclude 'k31_*' --exclude '__pycache__' --exclude '*.o' \
   runtime/./experiments/deepseek_v41/tp4/miraged/anthropic_compat.py \
   runtime/./backends/glm53_flash "$ROOT/"
 cd "$ROOT"
-make -C experiments/kimi_k31 -B k31_stage
-if [ "$RANK" = 0 ]; then make -C experiments/kimi_k31 -B k31_vision; fi
+# 在 rank 0 编译后分发同一份引擎。四台的目录须提前建好。
+if [ "$RANK" = 0 ]; then
+    make -C experiments/kimi_k31 -B k31_stage k31_vision
+    for host in node-1 node-2 node-3; do
+        scp experiments/kimi_k31/k31_stage "$host:$ROOT/experiments/kimi_k31/"
+    done
+fi
 python3 experiments/kimi_k31/fetch.py "$RANK" raw
 python3 experiments/kimi_k31/deploy.py check --root "$ROOT" --rank "$RANK"
 ```
 
-下载脚本按固定版本取数据，支持分段续传。首次校验 LFS 文件的 SHA-256 和小文件的 Git blob ID。复查时仅对长度、修改时间或校验记录有变化的文件重新计算摘要。想运行单层抽样程序时另需仓库里的 `experiments/ergo/scripts`。
+注册前会核对四机的引擎 SHA-256。各节点独立编译的可执行文件摘要可能不同。下载脚本按固定版本和仓库中固定的 106 项规范化文件清单摘要取数据，支持分段续传。首次校验 LFS 文件的 SHA-256 和小文件的 Git blob ID。复查时仅对长度、修改时间或校验记录有变化的文件重新计算摘要。想运行单层抽样程序时另需仓库里的 `experiments/ergo/scripts`。
 
 ### 接入 Mirage Studio
 
@@ -75,7 +90,7 @@ python3 experiments/kimi_k31/deploy.py unit --root "$ROOT" \
   --hosts node-0 node-1 node-2 node-3 --listen 10.0.0.1:18971 --key-file "$KEY_FILE"
 ```
 
-只在 Hub 注册。该命令验证分片，登记权重、草稿模型、配方和别名，保留当前运行的模型。
+只在 Hub 注册。Hub 和前端需使用同版 Mirage。注册命令通过 `POST /api/recipes/register-bundle` 在一个事务里登记权重、草稿模型、配方和别名，并保留当前运行的模型。准入按各节点分别计算，`mem_floor_gib` 和 `mem_crit_gib` 都为 8。
 
 ```bash
 python3 experiments/kimi_k31/deploy.py register --root "$ROOT" \
@@ -96,8 +111,8 @@ python3 experiments/kimi_k31/smoke.py --url "$ANTHROPIC_BASE_URL" --key-file "$T
 
 - `/v1/messages` 与 `/v1/messages/count_tokens` 共用真实分词和图片布局。支持流式文本、思考、工具调用和工具结果。Claude Code 可以传入 base64 静态图片。
 - `/v1/chat/completions` 支持函数工具和 `data:image/…;base64,…` 类型的 `image_url`。默认贪心，设置 `temperature` 可采样。通过 `chat_template_kwargs.enable_thinking` 开启思考。使用 `speculative: false` 可对照普通贪心生成。
-- 视觉塔每 2×2 个 14 像素图块合并为一个视觉向量。历史图片通过完整内容摘要和行号参与前缀比较，换图后不能复用旧图的状态。当前范围为内联静态图片。
-- `smoke.py` 使用固定测试请求比较普通与推测解码、核对缓存命中和 SSE，再分别检查两种颜色及一轮加法工具调用。不会调用外部工具。
+- 视觉塔每 2×2 个 14 像素图块合并为一个视觉向量。历史图片通过完整内容摘要和行号参与前缀比较，换图后不能复用旧图的状态。单张内联静态图片最多 16,777,216 个原始像素和 20,480 个填充后图块，每次请求准备的 RGB 总量最多 128 MiB。超过限制返回 HTTP 400。视觉进程在首次需要时由隔离容器启动。
+- `smoke.py` 通过 `/metrics` 检查草稿计数确实增加，使用固定测试请求比较普通与推测解码、核对缓存命中和 SSE，再分别检查两种颜色及一轮加法工具调用。不会调用外部工具。
 
 ### 定向测试
 
@@ -107,13 +122,16 @@ python3 experiments/kimi_k31/frontend_test.py --raw raw
 make -C experiments/kimi_k31 k31_attention
 experiments/kimi_k31/k31_attention raw 3 /tmp/k31-tail.f32 1048576 --tail
 python3 experiments/kimi_k31/stage_test.py 1
+python3 experiments/kimi_k31/verify_stage.py 0 1 3
 python3 experiments/kimi_k31/verify_vision.py raw /tmp/k31-vision.f32 --generate
 
+# rank 1 和 rank 2 分别选择第 24 层和第 54 层
 # rank 3
+python3 experiments/kimi_k31/verify_stage.py 92
 python3 experiments/kimi_k31/verify_draft.py
 ```
 
-数值对照程序使用 NumPy。`--tail` 用零初始化历史，执行末尾两个位置、全索引选择和越界拒绝，只测容量边界。
+数值对照程序使用 NumPy。`--tail` 用固定非零数据初始化历史 KV，执行末尾两个位置、全索引选择和越界拒绝，只测容量边界。
 
 ## 单层 MoE 对照
 
@@ -127,7 +145,7 @@ python3 verify.py /tmp/k31-weights/sample.safetensors 1
 
 `sample.py` 读取第 2 个分片内的第 1 层（从 0 开始计数）。它只取固定输入会命中的 16 个专家、5 个位宽样本及相应的路由、投影和共享分支。208 个张量约 250 MiB，输出按固定 SHA-256 校验。可用 `--local /path/to/model-00002-of-00096.safetensors` 替代 HTTP，也可用 `--endpoint` 选择已有的模型镜像。权重保留原编码。
 
-默认测试向量为 `x[i] = ((73*i+19) % 256 - 128) / 128`。在包含该层所有专家的原始分片上，可用 `verify.py SHARD LAYER --input x.f32` 检查其他输入。输入文件须含 7,168 个小端 FP32 值。紧凑样本只包含指定专家，选择未收录的专家会报错。
+默认测试向量为 `x[i] = ((73*i+19) % 256 - 128) / 128`。早期单层探针只支持共享投影全部为 Q6 的层，混合 BF16 的层使用上文的 `verify_stage.py`。在包含该层所有专家的原始分片上，可用 `verify.py SHARD LAYER --input x.f32` 检查其他输入。输入文件须含 7,168 个小端 FP32 值。紧凑样本只包含指定专家，选择未收录的专家会报错。
 
 ### 单台 GB10
 
