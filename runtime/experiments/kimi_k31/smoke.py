@@ -147,13 +147,12 @@ def smoke(url, key, cases):
             if color == "blue" and response["usage"]["cache_read_input_tokens"] > 7:
                 raise RuntimeError("reused changed visual rows")
             print("image", color, response["content"], response["usage"], flush=True)
-            if not (
-                color
-                in "".join(b.get("text", "") for b in response["content"]).lower()
+            text = "".join(b.get("text", "") for b in response["content"])
+            if (
+                response["stop_reason"] != "end_turn"
+                or text.strip().rstrip(".").casefold() != color
             ):
-                raise RuntimeError(
-                    "smoke check failed: color in ''.join((b.get('text', '') for b in response['content'])).lower()"
-                )
+                raise RuntimeError("expected a complete one-word color answer")
 
     if "tool" in cases:
         fn = {

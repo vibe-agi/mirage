@@ -72,30 +72,54 @@ __global__ void rotary(float* z, int gw) {
   }
 }
 
-// Tile the queries. cuBLAS reuses K and V across rows without a full N*N
-// score tensor. One contiguous row of logits per (head, query).
-constexpr int tile = 128, max_patches = 20480;
-__global__ void image_softmax(float* p, int n) {
-  p += size_t(blockIdx.x) * n;
-  __shared__ float mx[warps];
-  float value = -INFINITY;
-  for (int i = threadIdx.x; i < n; i += threads)
-    value = fmaxf(value, p[i]);
-  for (int d = 16; d > 0; d /= 2)
-    value = fmaxf(value, __shfl_xor_sync(0xffffffffu, value, d));
-  if (threadIdx.x % 32 == 0)
-    mx[threadIdx.x / 32] = value;
-  __syncthreads();
-  for (int j = 0; j < warps; j++)
-    value = fmaxf(value, mx[j]);
-  float den = 0;
-  for (int i = threadIdx.x; i < n; i += threads) {
-    p[i] = expf(p[i] - value);
-    den += p[i];
+constexpr int max_patches = 20480;
+// Share a K/V tile across 16 queries. Keep each warp's original reduction
+// and online softmax order, including the per-channel FP32 scale on Q.
+__global__ void image_attention(const float* z, int n, float* out) {
+  constexpr int tile = 16, queries = 2;
+  __shared__ float keys[tile][dim], values[tile][dim];
+  int lane = threadIdx.x % 32, warp = threadIdx.x / 32, head = blockIdx.y;
+  int first = (blockIdx.x * warps + warp) * queries;
+  int off = head * dim + lane;
+  float query[queries][4] = {}, sums[queries][4] = {}, mx[queries], den[queries] = {};
+#pragma unroll
+  for (int r = 0; r < queries; r++) {
+    mx[r] = -INFINITY;
+    if (first + r < n)
+      for (int i = 0; i < 4; i++)
+        query[r][i] = z[(first + r) * 3 * qkv + off + i * 32] * rsqrtf(float(dim));
   }
-  den = block_sum(den);
-  for (int i = threadIdx.x; i < n; i += threads)
-    p[i] /= den;
+  for (int base = 0; base < n; base += tile) {
+    for (int j = warp; j < tile; j += warps) {
+      if (base + j < n) {
+        auto* k = z + (base + j) * 3 * qkv + qkv + head * dim;
+        for (int i = lane; i < dim; i += 32) {
+          keys[j][i] = k[i];
+          values[j][i] = k[qkv + i];
+        }
+      }
+    }
+    __syncthreads();
+    for (int j = 0; j < min(tile, n - base); ++j) {
+#pragma unroll
+      for (int r = 0; r < queries; r++) {
+        float dot = 0;
+        for (int i = 0; i < 4; i++)
+          dot = fmaf(query[r][i], keys[j][lane + 32 * i], dot);
+        dot = __shfl_sync(0xffffffff, reduce(dot), 0);
+        float h = fmaxf(mx[r], dot), a = expf(mx[r] - h), b = expf(dot - h);
+        for (int i = 0; i < 4; i++)
+          sums[r][i] = sums[r][i] * a + b * values[j][lane + 32 * i];
+        mx[r] = h;
+        den[r] = den[r] * a + b;
+      }
+    }
+    __syncthreads();
+  }
+  for (int r = 0; r < queries; r++)
+    if (first + r < n)
+      for (int i = 0; i < 4; i++)
+        out[(first + r) * qkv + off + i * 32] = sums[r][i] / den[r];
 }
 __global__ void gelu(const float* src, BF* dst, int n, bool tanh_mode) {
   int p = blockIdx.x * threads + threadIdx.x;
@@ -130,26 +154,10 @@ struct Tower {
     blas_ok(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &alpha, w, CUDA_R_16BF, k, x, CUDA_R_16BF,
                          k, &beta, y, CUDA_R_32F, m, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
   }
-  void attention(const float* z, int n, float* out, float* p) {
-    const float scale = 1.f / std::sqrt(float(dim)), zero = 0, one = 1;
-    for (int start = 0; start < n; start += tile) {
-      int rows = std::min(n - start, tile);
-      blas_ok(cublasGemmStridedBatchedEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, n, rows, dim, &scale, z + qkv,
-                                         CUDA_R_32F, 3 * qkv, dim, z + start * 3 * qkv, CUDA_R_32F, 3 * qkv,
-                                         dim, &zero, p, CUDA_R_32F, n, rows * n, vision_heads,
-                                         CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT));
-      image_softmax<<<vision_heads * rows, threads>>>(p, n);
-      blas_ok(cublasGemmStridedBatchedEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, dim, rows, n, &one, z + 2 * qkv,
-                                         CUDA_R_32F, 3 * qkv, dim, p, CUDA_R_32F, n, rows * n, &zero,
-                                         out + start * qkv, CUDA_R_32F, qkv, dim, vision_heads,
-                                         CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT));
-    }
-  }
   Vec image(int gh, int gw, const std::vector<uint8_t>& data) {
     int n = gh * gw;
     Arena a;
     auto* rgb = a.upload(data);
-    auto* prob = a.alloc(size_t(vision_heads) * std::min(tile, n) * n);
     auto* in = a.alloc<BF>(size_t(n) * ff);
     auto* x = a.alloc(n * width);
     auto* z = a.alloc(size_t(n) * 3 * qkv);
@@ -162,7 +170,7 @@ struct Tower {
       norm_rows<<<n, threads>>>(x, encoder.get<BF>(b + "norm0.weight", {width}), in, width);
       matmul(encoder.get<BF>(b + "wqkv.weight", {3 * qkv, width}), in, z, n, 3 * qkv, width);
       rotary<<<dim3(n, vision_heads), 64>>>(z, gw);
-      attention(z, n, tmp, prob);
+      image_attention<<<dim3((n + 2 * warps - 1) / (2 * warps), vision_heads), threads>>>(z, n, tmp);
       cast(tmp, in, n * qkv);
       matmul(encoder.get<BF>(b + "wo.weight", {width, qkv}), in, x, n, width, qkv, true);
       norm_rows<<<n, threads>>>(x, encoder.get<BF>(b + "norm1.weight", {width}), in, width);
