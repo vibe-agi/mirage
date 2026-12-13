@@ -207,11 +207,13 @@ struct Draft {
       throw std::runtime_error("draft cuBLAS initialization");
   }
   ~Draft() { cublasDestroy(blas); }
-  void mm(const BF* w, const float* src, float* dst, int n, int m, int k) {
-    cast(src, cast_buf, n * k);
+  void mm(const BF* w, const float* src, float* dst, int n, int m, int k, BF* packed = nullptr) {
+    if (!packed)
+      packed = cast_buf;
+    cast(src, packed, n * k);
     float alpha = 1, beta = 0;
-    if (cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &alpha, w, CUDA_R_16BF, k, cast_buf,
-                     CUDA_R_16BF, k, &beta, dst, CUDA_R_32F, m, CUBLAS_COMPUTE_32F,
+    if (cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &alpha, w, CUDA_R_16BF, k, packed, CUDA_R_16BF,
+                     k, &beta, dst, CUDA_R_32F, m, CUBLAS_COMPUTE_32F,
                      CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS)
       throw std::runtime_error("draft projection failed");
   }
@@ -238,6 +240,23 @@ struct Draft {
       draft_norm<<<n, threads>>>(x, hn, hidden, hidden);
       for (int i = 0; i < drafts; ++i)
         keys(stack[i], x, cache(i) + offset * kv_width, n, pos);
+      pos += n;
+      count -= n;
+      features += n * tap_width;
+    }
+  }
+  void append_bulk(const float* features, int pos, int count, BF* packed, float* projected, float* kv) {
+    while (count > 0) {
+      int offset = pos % draft_window, n = std::min({count, 128, draft_window - offset});
+      mm(fc.w, features, projected, n, hidden, tap_width, packed);
+      draft_norm<<<n, threads>>>(projected, hn, hidden, hidden);
+      for (int i = 0; i < drafts; ++i) {
+        auto& layer = stack[i];
+        mm(layer.kva.w, projected, kv, n, kv_width, hidden, packed);
+        draft_norm<<<n, threads>>>(kv, layer.kvn, cdim, kv_width);
+        draft_rope<<<n, 32>>>(kv, pos, kv_width);
+        cast(kv, cache(i) + offset * kv_width, n * kv_width);
+      }
       pos += n;
       count -= n;
       features += n * tap_width;

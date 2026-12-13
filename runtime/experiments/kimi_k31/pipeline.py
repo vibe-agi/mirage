@@ -343,15 +343,33 @@ class Pipeline:
                 )
             return [array("f", f.result()) for f in results]
 
-    def _stream_text(self, prompt, point, progress, finish):
-        """Keep a bounded number of microbatches in flight up to a real checkpoint."""
+    def _stream_text(self, prompt, point, progress, finish, marks=(), keys=None):
+        """Stream across checkpoints. Only the owning FIFO touches a rank's state."""
         start = len(self.history)
         n = point - start
         stride = LONG_BATCH if n >= 384 else (PREFILL_BATCH if n >= 16 else 1)
         if n >= 1024 and point <= 65536:
             stride = min(BULK_BATCH, max(128, n // 12 // 32 * 32))
         blocksize = max(stride, 128)
-        tip = None
+        pending_saves = {}
+
+        def save_here(stage, slot, boundary, key):
+            if stage.pos != boundary:
+                raise WorkerError("prefill checkpoint position diverged")
+            stage.call(f"S {slot}")
+            return key is None or stage.call("W " + key, count=1) == struct.pack(
+                "<f", 1
+            )
+
+        def checkpoint(pos):
+            slot = self._reserve_slot()
+            self.checkpoints[pos] = slot
+            key = keys.get(pos) if keys else None
+            pending_saves[pos] = [
+                w.submit(save_here, s, slot, pos, key)
+                for w, s in zip(self.workers, self.stages)
+            ]
+
         logits = None
         queue = deque()
         pending_error = None
@@ -361,8 +379,13 @@ class Pipeline:
             nonlocal pending_error, completed, logits
             end, f = queue.popleft()
             out = f.result()
-            if end == point and tip is not None:
-                self.checkpoints[point] = tip
+            if end in pending_saves:
+                saved = [job.result() for job in pending_saves.pop(end)]
+                if keys and end in keys:
+                    if all(saved):
+                        self.disk_writes += 1
+                    else:
+                        self.disk_failures += 1
             if end > point:
                 logits = array("f", out)
             self.history.extend(prompt[len(self.history) : end])
@@ -382,29 +405,34 @@ class Pipeline:
         # them on its FIFO, never read that pipe from a second thread.
         with self.transaction():
 
-            def fetch(first):
-                stop = min(point, first + blocksize)
-                if finish and stop == point:
-                    stop += 1
-                return self.workers[-1].submit(
-                    self.stages[-1].embed, prompt[first:stop]
-                )
+            def regions():
+                first = start
+                for target in sorted({point, *marks}):
+                    while first < target:
+                        stop = min(target, first + blocksize)
+                        yield first, stop, target
+                        first = stop
 
-            blocks = iter(range(start, point, blocksize))
+            blocks = regions()
             ahead = deque()
 
             def prefetch():
-                first = next(blocks, None)
-                if first is not None:
-                    ahead.append((first, fetch(first)))
+                section = next(blocks, None)
+                if section is not None:
+                    first, stop, _ = section
+                    if finish and stop == point:
+                        stop += 1
+                    job = self.workers[-1].submit(
+                        self.stages[-1].embed, prompt[first:stop]
+                    )
+                    ahead.append((section, job))
 
-            for _ in range(4 if stride > 32 else 2):
+            for _ in range(5 if stride > 32 else 2):
                 prefetch()
             while ahead:
-                block, job = ahead.popleft()
+                (block, stop, target), job = ahead.popleft()
                 data = memoryview(job.result())
                 prefetch()
-                stop = min(point, block + blocksize)
                 pos = block
                 while pos < stop:
                     count = min(stride, stop - pos)
@@ -414,17 +442,14 @@ class Pipeline:
                     buf = data[offset : offset + count * HIDDEN * 4]
                     # The draft only sees the last 1024 positions. A checkpoint
                     # must always have a complete window, even on very long prompts.
-                    skip = self.draft and pos + count <= point - DRAFT_WINDOW
-                    # Save the pre-logit state on each rank as it passes the
-                    # boundary. Do not drain the pipeline and start a new wave
-                    # for the single final token.
-                    if finish and pos + count == point:
-                        tip = self._reserve_slot()
-                    task = self._submit(
-                        buf, pos, count, False, snap=tip, skip_draft=skip
-                    )
+                    skip = self.draft and pos + count <= target - DRAFT_WINDOW
+                    task = self._submit(buf, pos, count, False, skip_draft=skip)
                     queue.append((pos + count, task))
-                    if tip is not None:
+                    # Finish the forward before saving locally; the next rank
+                    # can start using this result without waiting for NVMe.
+                    if pos + count == target and (finish or target < point):
+                        checkpoint(target)
+                    if finish and pos + count == point:
                         last = data[(point - block) * HIDDEN * 4 :]
                         queue.append((point + 1, self._submit(last, point, 1, True)))
                     pos += count
@@ -445,7 +470,12 @@ class Pipeline:
                 and self.draft
                 and point - start > DRAFT_WINDOW
             ):
-                self.restore(start)
+                self.restore(
+                    max(
+                        [start]
+                        + [p for p in self.checkpoints if p <= len(self.history)]
+                    )
+                )
             raise pending_error
         return logits
 
@@ -555,6 +585,11 @@ class Pipeline:
             if progress:
                 progress(keep, pos, end)
 
+        if end - keep >= 1024 and all(
+            isinstance(prompt[j], int) for j in range(keep, end)
+        ):
+            marks = [p for p in boundaries if keep < p < end - 1]
+            return keep, self._stream_text(prompt, end - 1, report, True, marks, keys)
         for point in sorted({end - 1, end, *boundaries}):
             if not keep < point <= end:
                 continue

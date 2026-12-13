@@ -81,6 +81,43 @@ def test(directory, layer, output):
         stage.close()
 
 
+def verify_draft_boundaries(directory, layer):
+    if layer == LAYERS:
+        raise ValueError("choose a transformer layer")
+    stage = Stage("-", directory, layer, layer + 1, 128, 8, False, True)
+    try:
+        stage.response()
+
+        def step(seed):
+            data = array(
+                "f",
+                (
+                    ((i * 73 + seed * 19) % 256 - 128) / 128
+                    for i in range(frame_width(layer, True))
+                ),
+            )
+            return stage.forward(data.tobytes(), 1, stage.pos, "F")
+
+        ref = [step(i) for i in range(9)]
+        stage.call("R")
+        step(0)
+        stage.call("S 0")
+        for cutoff in (7, 6, 5, 4):
+            stage.call("L 0")
+            for j in range(1, 6):
+                if step(j) != ref[j]:
+                    raise ValueError("prefix replay diverged")
+                if j < 5:
+                    stage.call(f"S {j + 3}")
+            stage.call(f"L {cutoff}")
+            for j in range(cutoff - 2, 9):
+                if step(j) != ref[j]:
+                    raise ValueError("draft rollback diverged")
+        print("PASS all four draft boundaries", layer)
+    finally:
+        stage.close()
+
+
 def check_head(directory, output):
     import numpy as np
     from verify_attention import Shard
@@ -132,8 +169,11 @@ if __name__ == "__main__":
     parser.add_argument("--directory", type=Path, default=Path("."))
     parser.add_argument("--output", type=Path)
     parser.add_argument("--check-head", type=Path)
+    parser.add_argument("--draft-boundaries", action="store_true")
     args = parser.parse_args()
-    if args.check_head:
+    if args.draft_boundaries:
+        verify_draft_boundaries(args.directory, args.layer)
+    elif args.check_head:
         check_head(args.directory, args.check_head)
     else:
         test(args.directory, args.layer, args.output)

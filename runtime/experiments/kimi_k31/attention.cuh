@@ -69,13 +69,16 @@ struct Kda {
     advance(w);
     o(w.a, out);
   }
-  void advance(Scratch& w) const {
+  void update(const BF* raw, const BF* forget, const BF* beta, Scratch& w) const {
     const BF* conv_weights[] = {cq, ck, cv};
     for (int i = 0; i < 3; ++i)
-      checked(mirage_glm53_kda_conv_step(w.raw + i * wide, history + i * wide * 4, conv_weights[i],
+      checked(mirage_glm53_kda_conv_step(raw + i * wide, history + i * wide * 4, conv_weights[i],
                                          w.conv + i * wide, wide, nullptr));
     checked(
-        mirage_glm53_kda_recurrent_step(w.conv, heads, w.f, w.beta, dt, alog, -5.f, state, w.att, nullptr));
+        mirage_glm53_kda_recurrent_step(w.conv, heads, forget, beta, dt, alog, -5.f, state, w.att, nullptr));
+  }
+  void advance(Scratch& w) const {
+    update(w.raw, w.f, w.beta, w);
     kda_gate<<<heads / warps, threads>>>(w.att, w.gate, norm, w.a);
   }
 };

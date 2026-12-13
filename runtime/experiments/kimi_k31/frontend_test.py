@@ -193,6 +193,23 @@ class Checks(unittest.TestCase):
         self.assertEqual(p.disk_hits, 1)
         self.assertEqual(p.prefill([3] + prompt[1:], marks)[0], 0)
 
+    def test_overlapped_prefix_boundaries(self):
+        p = self.model
+        p.capacity = 8192
+        p.prefix_key = hashlib.sha256(b"test").copy()
+        text = [(i * 41) % 181 for i in range(3491)]
+        marks = [1087, 2215]
+        keep, logits = p.prefill(text, marks)
+        self.assertEqual((keep, p.disk_writes), (0, 2))
+        self.assertEqual(logits.index(max(logits)), text[-1] + 1)
+        for cut in marks:
+            for rank in p.stages:
+                self.assertEqual(rank.snaps[str(p.checkpoints[cut])], cut)
+        p.reset()
+        self.assertEqual(p.prefill(text, marks)[0], marks[-1])
+        self.assertEqual(p.disk_hits, 1)
+        self.assertEqual(p.disk_writes, 2)
+
     def test_cancel_during_stream(self):
         p = self.model
         p.capacity = 4096

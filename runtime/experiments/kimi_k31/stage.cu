@@ -24,6 +24,14 @@ struct Stage {
   }
   std::vector<std::pair<int, uint8_t*>> snaps;
   size_t kda_count = 0;
+  // During verification keep one full recurrent checkpoint. Subsequent
+  // speculative boundaries store only the inputs needed to replay the
+  // convolution and recurrence. Long-lived prefix slots remain independent.
+  struct Replay {
+    BF raw[3 * wide], forget[wide], beta[heads];
+  };
+  int verify_first = 0;
+  int captured = -1;
   Stage(const std::string& dir, int first, int last, int capacity, int snapshots, bool with_head,
         bool speculate)
       : work(arena, capacity), begin(first), end(last), cap(capacity),
@@ -46,8 +54,11 @@ struct Stage {
         draft.emplace(d, snapshots);
       }
     }
-    for (int i = 0; i < snapshots; ++i)
-      snaps.emplace_back(-1, kda_count ? arena.alloc<uint8_t>(kda_count * Kda::bytes) : nullptr);
+    verify_first = speculate && snapshots >= draft_len + 1 ? snapshots - (draft_len - 1) : snapshots;
+    for (int i = 0; i < snapshots; i++) {
+      size_t bytes = i > verify_first ? sizeof(Replay) : Kda::bytes;
+      snaps.emplace_back(-1, kda_count ? arena.alloc<uint8_t>(kda_count * bytes) : nullptr);
+    }
     checked(cudaDeviceSynchronize());
     size_t free = 0, total = 0;
     checked(cudaMemGetInfo(&free, &total));
@@ -62,22 +73,36 @@ struct Stage {
       s.first = -1;
     pos = 0;
     valid_draft = 0;
+    captured = -1;
   }
   bool draft_ready() const { return !draft || valid_draft >= std::min(pos, draft_window); }
   void snapshot(int id, bool save) {
     if (save && !draft_ready())
       throw std::runtime_error("incomplete draft checkpoint");
-    auto& [stamp, ptr] = snaps.at(id);
+    int& stamp = snaps.at(id).first;
     if (!save && (stamp < 0 || stamp > pos))
       throw std::runtime_error("bad snapshot");
-    size_t off = 0;
-    for (auto& l : stack)
-      if (l.kda) {
-        void* rec = l.kda->state;
-        void* dst = ptr + off;
-        checked(cudaMemcpyAsync(save ? dst : rec, save ? rec : dst, Kda::bytes, cudaMemcpyDeviceToDevice));
-        off += Kda::bytes;
-      }
+    if (save && id >= verify_first) {
+      if (id > verify_first && (captured != id || snaps[id - 1].first != pos - 1))
+        throw std::runtime_error("nonsequential draft boundary");
+      for (int j = id + 1; j < int(snaps.size()); ++j)
+        snaps[j].first = -1;
+    }
+    if (!save || id <= verify_first) {
+      size_t k = 0;
+      for (auto& l : stack)
+        if (l.kda) {
+          void* rec = l.kda->state;
+          void* dst = snaps[std::min(id, verify_first)].second + k * Kda::bytes;
+          checked(cudaMemcpyAsync(save ? dst : rec, save ? rec : dst, Kda::bytes, cudaMemcpyDeviceToDevice));
+          for (int j = verify_first + 1; j <= id; j++) {
+            const auto& delta = reinterpret_cast<const Replay*>(snaps[j].second)[k];
+            l.kda->update(delta.raw, delta.forget, delta.beta, work.w);
+          }
+          k++;
+        }
+    }
+    captured = -1;
     if (draft)
       draft->checkpoint(id, save);
     if (save)
@@ -141,7 +166,11 @@ struct Stage {
       cb.step(l, work, pos);
     if (draft) {
       if (capture) {
-        draft->append(cb.features, pos, n);
+        auto ar = cb.scratch;
+        auto* packed = ar.take<BF>(128 * tap_width);
+        auto* x = ar.take(128 * hidden);
+        auto* kv = ar.take(128 * kv_width);
+        draft->append_bulk(cb.features, pos, n, packed, x, kv);
         valid_draft = std::min(draft_window, valid_draft + n);
       } else
         valid_draft = 0;
@@ -180,6 +209,15 @@ struct Stage {
         checked(cudaMemcpy(features(b), row + frame_size(begin), taps_before(begin) * hidden * sizeof(float),
                            cudaMemcpyHostToDevice));
     }
+    captured = -1;
+    Replay* replay = nullptr;
+    if (count == 1 && verify_first < int(snaps.size()) && snaps[verify_first].first >= 0) {
+      int next = verify_first + 1 + pos - snaps[verify_first].first;
+      if (next > verify_first && next < int(snaps.size()) && snaps[next - 1].first == pos) {
+        replay = reinterpret_cast<Replay*>(snaps[next].second);
+        captured = next;
+      }
+    }
     for (auto& l : stack) {
       if (count == large_batch)
         large.step(l, work, pos, capture);
@@ -188,6 +226,13 @@ struct Stage {
       else {
         int j = taps_before(l.layer);
         l.step(work, pos, capture && j < taps_before(l.layer + 1) ? taps + j * hidden : nullptr);
+        if (replay && l.kda) {
+          checked(cudaMemcpyAsync(replay->raw, work.w.raw, sizeof(replay->raw), cudaMemcpyDeviceToDevice));
+          checked(
+              cudaMemcpyAsync(replay->forget, work.w.f, sizeof(replay->forget), cudaMemcpyDeviceToDevice));
+          checked(cudaMemcpyAsync(replay->beta, work.w.beta, sizeof(replay->beta), cudaMemcpyDeviceToDevice));
+          ++replay;
+        }
       }
     }
     if (draft) {
