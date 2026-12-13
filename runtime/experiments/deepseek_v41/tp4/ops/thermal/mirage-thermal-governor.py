@@ -54,7 +54,8 @@ class Controller:
     def prepare_sample(self, seconds, board, gpu):
         # Accelerate before the next five-second interval could cross the
         # early trim threshold. A transient sensor miss gets a quick retry.
-        if (board is None or board >= self.tb - 6 or (gpu is not None and gpu >= self.tg - 5)
+        if (self.cap < self.ceil or board is None or board >= self.tb - 6
+                or (gpu is not None and gpu >= self.tg - 5)
                 or (self.last_board is not None and board - self.last_board >= 2)):
             seconds = min(seconds, 1.0)
         self.trim_cooldown_s = max(0.0, seconds - 0.5)
@@ -83,7 +84,7 @@ class Controller:
             new = self.cap
             if self.cap > self.emerg_cap and (board >= self.tb or (rising and board >= self.tb - 0.5)):
                 new = max(self.emerg_cap, self.cap - self.big_step)
-            elif self.cap <= self.emerg_cap and rising and board >= self.tb + 1:
+            elif self.cap <= self.emerg_cap and rising and board >= self.tb:
                 # A hot board can still be climbing at 2000 MHz. Do not
                 # wait for the next average or a hard emergency to react.
                 new = max(self.floor, self.cap - self.step)

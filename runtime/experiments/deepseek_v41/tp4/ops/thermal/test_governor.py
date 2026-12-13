@@ -72,13 +72,14 @@ class Governor(unittest.TestCase):
     def test_still_heating_at_2000_and_sudden_jump(self):
         ctl = gov.Controller(trim_cooldown_s=0.5)
         ctl.cap = 2000
-        self.assertIsNone(ctl.update(0, 86.8, 73))
-        self.assertEqual(ctl.update(1, 87, 73)[0], 1950)
-        self.assertIsNone(ctl.update(2, 87, 73))
+        self.assertIsNone(ctl.update(0, 85.2, 73))
+        self.assertEqual(ctl.update(1, 86.4, 73)[0], 1950)
+        self.assertIsNone(ctl.update(2, 86.4, 73))
         self.assertEqual(ctl.update(3, 87.6, 73)[0], 1900)
         self.assertIsNone(ctl.update(4, 87.2, 73))
         self.assertEqual(ctl.update(5, 88, 73)[0], 1700)
         self.assertEqual(ctl.hold_until, 65)
+        self.assertEqual(ctl.prepare_sample(5, 76, 70), 1)
 
     def test_long_fill_stays_below_the_limits(self):
         ctl, s = gov.Controller(), Spark(start=75.0)
