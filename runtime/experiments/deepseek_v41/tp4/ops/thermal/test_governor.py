@@ -5,6 +5,9 @@ constant ~5 min. Run: python3 test_governor.py"""
 import importlib.util
 import os
 import unittest
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("gov", os.path.join(HERE, "mirage-thermal-governor.py"))
@@ -55,6 +58,33 @@ class Model(unittest.TestCase):
 
 
 class Governor(unittest.TestCase):
+    def test_kimi_profile_switch_preserves_cooldown_and_stricter_limits(self):
+        ctl = gov.Controller()
+        args = SimpleNamespace(sample_s=5.0, target_board=89.0, emerg_board=93.0)
+        self.assertEqual(gov.workload_profile(ctl, args, True), 1)
+        self.assertEqual((ctl.tb, ctl.eb, ctl.trim_cooldown_s), (86, 88, 0.5))
+        self.assertLessEqual(ctl.update(10, 88, 67)[0], 2000)
+        hold = ctl.hold_until
+        self.assertEqual(gov.workload_profile(ctl, args, False), 5)
+        self.assertEqual((ctl.tb, ctl.eb, ctl.trim_cooldown_s), (89, 93, 4.5))
+        self.assertEqual(ctl.hold_until, hold)
+        args.sample_s, args.target_board, args.emerg_board = 0.7, 84.0, 87.0
+        self.assertEqual(gov.workload_profile(ctl, args, True), 0.7)
+        self.assertEqual((ctl.tb, ctl.eb), (84, 87))
+
+    def test_kimi_worker_disappears_or_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / "123" / "comm"
+            f.parent.mkdir()
+            for name in ("k31_stage", "k31_stage_tensor"[:15]):
+                f.write_text(name + "\n")
+                self.assertEqual(gov.kimi_worker(proc=tmp), str(f))
+            f.write_text("glm_engine\n")
+            self.assertIsNone(gov.kimi_worker(str(f), tmp))
+            f.unlink()
+            self.assertIsNone(gov.kimi_worker(str(f), tmp))
+
+
     def test_long_fill_stays_below_the_limits(self):
         ctl, s = gov.Controller(), Spark(start=75.0)
         t, peak, changes, trace = run(ctl, s, lambda t: 1.0, 60)

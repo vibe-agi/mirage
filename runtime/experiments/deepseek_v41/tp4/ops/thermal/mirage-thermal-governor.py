@@ -148,6 +148,30 @@ def log(msg):
     print("%s %s" % (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), msg), flush=True)
 
 
+def kimi_worker(previous=None, proc="/proc"):
+    """Recognize the two K3 workers (Linux comm is at most 15 bytes)."""
+    def active(path):
+        try:
+            with open(path, "rb") as f:
+                return f.read(32).strip() in (b"k31_stage", b"k31_stage_tenso")
+        except OSError:
+            return False
+
+    if previous and active(previous):
+        return previous
+    return next((p for p in glob.iglob(os.path.join(proc, "[0-9]*", "comm")) if active(p)), None)
+
+
+def workload_profile(ctl, args, kimi):
+    # Long, fully occupied Kimi stages crossed the board target between
+    # five-second samples. Retain any stricter operator limits and hold time.
+    period = min(args.sample_s, 1.0) if kimi else args.sample_s
+    ctl.tb = min(args.target_board, 86.0) if kimi else args.target_board
+    ctl.eb = min(args.emerg_board, 88.0) if kimi else args.emerg_board
+    ctl.trim_cooldown_s = max(0.0, period - 0.5)
+    return period
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--ceil", type=int, default=2418)
@@ -181,10 +205,14 @@ def main(argv=None) -> int:
     log("start: ceiling %d, floor %d MHz; targets board %g / GPU %g C, emergency %g / %g C; %s%s" % (
         a.ceil, a.floor, a.target_board, a.target_gpu, a.emerg_board, a.emerg_gpu,
         "DRY RUN" if a.dry_run else "locked %d MHz" % ctl.cap, "" if ok else " (the lock FAILED)"))
-    last_change, reason, n = None, "start", 0
+    last_change, reason = None, "start"
+    worker = None
+    next_log = time.monotonic() + 300
     while True:
         mono = time.monotonic()
         now = time.time()
+        worker = kimi_worker(worker)
+        interval = workload_profile(ctl, a, worker is not None)
         b = board_temp()
         g, c, p = gpu_reading()
         r = ctl.update(mono, b, g)
@@ -194,18 +222,19 @@ def main(argv=None) -> int:
             last_change = now
             log("cap %d MHz%s -- %s (board %s C, GPU %s C, SM %s MHz, %s W)" % (
                 new, "" if ok else " (the lock FAILED)", reason, b, g, c, p))
-        n += 1
-        if n % max(1, int(300 / a.sample_s)) == 0:
+        if mono >= next_log:
+            next_log = mono + 300
             log("status: cap %d MHz, board %s C, GPU %s C, SM %s MHz, %s W" % (ctl.cap, b, g, c, p))
         try:
             tmp = a.state_file + ".tmp"
             with open(tmp, "w") as f:
                 json.dump({"ts": now, "cap_mhz": ctl.cap, "ceil_mhz": a.ceil, "board_c": b, "gpu_c": g, "sm_mhz": c,
+                           "kimi": bool(worker), "target_board": ctl.tb, "emerg_board": ctl.eb, "sample_s": interval,
                            "power_w": p, "last_change": last_change, "reason": reason, "dry_run": a.dry_run}, f)
             os.replace(tmp, a.state_file)
         except OSError:
             pass
-        time.sleep(max(0.5, a.sample_s - (time.monotonic() - mono)))
+        time.sleep(max(0.5, interval - (time.monotonic() - mono)))
 
 
 if __name__ == "__main__":
