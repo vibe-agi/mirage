@@ -133,6 +133,23 @@ class Prompt:
             self.system("response-format", body)
         self.open("message", role="assistant")
         self.open("think" if self.thinking else "response")
+        self.tool_start = len(self.ids)
+        if choice == "required":
+            if not tools:
+                raise ValueError("tool_choice requires a function")
+            if not self.thinking:
+                # Match an assistant turn with an empty response and a tool
+                # call. Only preselect the name if the client left one choice.
+                self.close("response")
+                self.open("tools")
+                if len(tools) == 1:
+                    self.open("call", tool=tools[0]["function"]["name"], index=1)
+
+    def reply(self, stops):
+        parser = Reply(self.tokenizer, self.thinking, stops)
+        for tok in self.ids[self.tool_start :]:
+            parser.push(tok)
+        return parser
 
     def text(self, value):
         self.ids.extend(self.tokenizer.encode(value))

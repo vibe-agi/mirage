@@ -18,7 +18,7 @@ from contextlib import ExitStack, closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from chat import Prompt, Reply
+from chat import Prompt
 from pipeline import Pipeline, greedy
 from tokenizer import END, EOS, Tokenizer
 from vision import Vision
@@ -119,7 +119,7 @@ class Engine:
             isinstance(s, str) and len(s) <= 1024 for s in stops
         ):
             raise ValueError("invalid stop sequence")
-        parser = Reply(self.tok, prompt.thinking, stops)
+        parser = prompt.reply(stops)
         progress("start")
         start = time.monotonic()
         cached, logits = self.model.prefill(

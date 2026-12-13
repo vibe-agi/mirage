@@ -134,6 +134,39 @@ class Checks(unittest.TestCase):
         self.assertEqual(call["name"], "f&n")
         self.assertEqual(json.loads(call["arguments"]), args)
 
+    def test_required_call(self):
+        req = anthropic_to_openai_request(
+            {
+                "messages": [{"role": "user", "content": "add"}],
+                "tools": [{"name": "add", "input_schema": {"type": "object"}}],
+                "tool_choice": {"type": "any"},
+            }
+        )
+        prompt = Prompt(self.tok, req)
+        parser = prompt.reply([])
+        self.assertEqual(parser.calls, 0)
+        self.assertIsNone(parser.channel)
+        for tok in [
+            OPEN,
+            *b'argument key="a" type="number"',
+            SEP,
+            ord("2"),
+            CLOSE,
+            *b"argument",
+            SEP,
+            CLOSE,
+            *b"call",
+            SEP,
+        ]:
+            delta = parser.push(tok)
+        func = delta["tool_calls"][0]["function"]
+        self.assertEqual(func["name"], "add")
+        self.assertEqual(json.loads(func["arguments"]), {"a": 2})
+        req["tools"].append({"type": "function", "function": {"name": "subtract"}})
+        self.assertIsNone(Prompt(self.tok, req).reply([]).call)
+        req["tool_choice"] = {"type": "function", "function": {"name": "subtract"}}
+        self.assertEqual(Prompt(self.tok, req).reply([]).call[0], "subtract")
+
     def test_stream(self):
         r = Reply(self.tok, True, ["abc"])
         tokens = [
