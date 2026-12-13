@@ -1592,6 +1592,28 @@ class MirageDaemon:
             })
         return out
 
+    def register_recipe_bundle(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Publish verified artifacts, their admitted recipe and alias atomically."""
+        artifacts, recipe = body.get("artifacts"), body.get("recipe")
+        alias = str(body.get("alias") or "").strip()
+        if not isinstance(artifacts, list) or not isinstance(recipe, dict) or not ALIAS_NAME_RE.match(alias):
+            raise ValueError("expected artifacts, recipe and a valid alias")
+        rid = str(recipe.get("recipe_id") or "")
+        if not rid or not all(isinstance(a, dict) and a.get("artifact_id") for a in artifacts):
+            raise ValueError("explicit recipe and artifact IDs required")
+        # store.tx joins nested writes. Avoid publishing artifact/recipe
+        # changes for a bundle that subsequently fails admission.
+        registry = ModelRegistry(self.store, clock=self._clock)
+        with self._lock, self.store.tx():
+            for item in artifacts:
+                registry.register_artifact(**item)
+            saved = registry.save_recipe(**recipe)
+            if not saved["admission"]["admitted"]:
+                raise ValueError(saved["admission"]["reason"])
+            self.set_model_alias(alias, rid, description=str(body.get("description") or ""))
+        self.events.publish("recipe.updated", {"recipe": saved})
+        return saved
+
     def set_model_alias(
         self,
         alias: str,

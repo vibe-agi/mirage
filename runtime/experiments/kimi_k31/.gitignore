@@ -12,3 +12,4 @@ kda.o
 *.safetensors
 *.f32
 __pycache__/
+hf-manifest.json

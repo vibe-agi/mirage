@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import time
 from typing import Any, Callable
 
@@ -307,6 +308,9 @@ class ModelRegistry:
             if art["kind"] not in allowed_kinds:
                 raise ModelRegistryError(f"{field} expects kind in {sorted(allowed_kinds)}, got {art['kind']}")
 
+        if "rank_memory_gib" in (runtime_profile or {}):
+            self.evaluate_admission({"runtime_profile": runtime_profile, "base_artifact_id": base_artifact_id,
+                                     "model_family": model_family, "drafter_artifact_id": drafter_artifact_id})
         now = self._clock()
         rid = recipe_id or new_id("rcp")
         existing = self.get_recipe(rid) if recipe_id else None
@@ -448,21 +452,31 @@ class ModelRegistry:
         rank0_extra_gib = float(prof.get("rank0_extra_gib", 4.0))
         os_baseline_gib = float(prof.get("os_baseline_gib", 8.0))
 
+        partitions = prof.get("rank_memory_gib")
+        if partitions is not None and (not isinstance(partitions, list) or len(partitions) != world):
+            raise ModelRegistryError("rank_memory_gib must describe every rank")
         per_rank: list[dict[str, float]] = []
         min_headroom = 1e9
         total_cluster = 0.0
         for r in range(world):
+            parts = partitions[r] if partitions is not None else {}
+            if not isinstance(parts, dict):
+                raise ModelRegistryError("invalid rank memory specification")
+            weights = float(parts.get("weights", weights_per_rank))
+            drafter = float(parts.get("drafter", drafter_gib))
             extra = rank0_extra_gib if r == 0 else 0.0
-            used = weights_per_rank + kv_gib + drafter_gib + adapter_bank_gib + workspace_gib + os_baseline_gib + extra
+            if not all(math.isfinite(v) and v >= 0 for v in (weights, drafter)):
+                raise ModelRegistryError("invalid rank memory sizes")
+            used = weights + kv_gib + drafter + adapter_bank_gib + workspace_gib + os_baseline_gib + extra
             headroom = ram_list[r] - used
             min_headroom = min(min_headroom, headroom)
             total_cluster += used
             per_rank.append({
                 "rank": float(r),
                 "host_ram_gib": round(ram_list[r], 2),
-                "weights_gib": round(weights_per_rank, 2),
+                "weights_gib": round(weights, 2),
                 "kv_gib": round(kv_gib, 2),
-                "drafter_gib": round(drafter_gib, 2),
+                "drafter_gib": round(drafter, 2),
                 "adapter_bank_gib": round(adapter_bank_gib, 2),
                 "workspace_gib": round(workspace_gib, 2),
                 "rank0_extra_gib": round(extra, 2),
@@ -470,12 +484,12 @@ class ModelRegistry:
                 "used_gib": round(used, 2),
                 "headroom_gib": round(headroom, 2),
             })
-
+        worst = min(per_rank, key=lambda row: row["headroom_gib"])
         admitted = min_headroom >= floor_gib
         reason = (
             f"Rule-H PASS: min headroom {min_headroom:.2f} GiB >= floor {floor_gib:.2f} GiB"
             if admitted
-            else f"Rule-H REFUSED: min headroom {min_headroom:.2f} GiB < floor {floor_gib:.2f} GiB (rank 0 uses {per_rank[0]['used_gib']:.2f} / {per_rank[0]['host_ram_gib']:.2f} GiB)"
+            else f"Rule-H REFUSED: min headroom {min_headroom:.2f} GiB < floor {floor_gib:.2f} GiB (rank {int(worst['rank'])} uses {worst['used_gib']:.2f} / {worst['host_ram_gib']:.2f} GiB)"
         )
         return AdmissionResult(
             admitted=admitted,

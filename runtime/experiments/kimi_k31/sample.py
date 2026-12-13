@@ -49,25 +49,43 @@ def read_range(source, start, end):
             f.seek(start)
             data = f.read(length)
     else:
-        response = subprocess.check_output(
-            [
-                "curl",
-                "-fsSL",
-                "--retry",
-                "2",
-                "--max-time",
-                "120",
-                "--range",
-                f"{start}-{end - 1}",
-                "--max-filesize",
-                str(max(65536, length)),
-                "--write-out",
-                r"\n%{response_code} %header{content-range}",
-                source,
-            ]
-        )
-        data, status = response.rsplit(b"\n", 1)
-        if not status.startswith(f"206 bytes {start}-{end - 1}/".encode()):
+        # --dump-header also works with curl 7.81 on Ubuntu 22.04.
+        with tempfile.TemporaryFile() as headers:
+            data = subprocess.check_output(
+                [
+                    "curl",
+                    "-fsSL",
+                    "--retry",
+                    "2",
+                    "--max-time",
+                    "120",
+                    "--range",
+                    f"{start}-{end - 1}",
+                    "--max-filesize",
+                    str(max(65536, length)),
+                    "-D",
+                    "/dev/stderr",
+                    source,
+                ],
+                stderr=headers,
+            )
+            headers.seek(0)
+            last = (
+                headers.read()
+                .replace(b"\r\n", b"\n")
+                .strip()
+                .split(b"\n\n")[-1]
+                .lower()
+                .splitlines()
+            )
+        if (
+            not last
+            or last[0].split()[1:2] != [b"206"]
+            or not any(
+                line.startswith(f"content-range: bytes {start}-{end - 1}/".encode())
+                for line in last
+            )
+        ):
             raise ValueError(f"wrong HTTP range for {start}..{end}")
     if len(data) != length:
         raise ValueError(f"short read at {start}")

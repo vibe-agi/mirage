@@ -899,3 +899,50 @@ def test_tenants_and_evolution_http_cli_end_to_end(env):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_rank_memory_and_atomic_recipe_registration(env):
+    daemon, _, _, cluster = env
+    hosts = cluster["host_names"]
+    artifact = {
+        "kind": "base_weights",
+        "artifact_id": "test-k31",
+        "name": "Kimi",
+        "source_uri": "local://k31",
+        "revision": "test",
+        "size_bytes": 100,
+        "sha256": "c" * 64,
+    }
+    profile = {
+        "world_size": 4,
+        "rank_memory_gib": [{"weights": v, "drafter": 0} for v in (94.32, 95.55, 120.0, 90.35)],
+        "kv_gib_override": 9.30,
+        "workspace_gib": 1.75,
+        "rank0_extra_gib": 3.0,
+        "os_baseline_gib": 11.25,
+        "mem_floor_gib": 8,
+        "mem_crit_gib": 8,
+    }
+    profile["rank_memory_gib"][3]["drafter"] = 5.20
+    bundle = {
+        "artifacts": [artifact],
+        "recipe": {
+            "recipe_id": "k31-test",
+            "label": "Kimi",
+            "served_model": "k31",
+            "model_family": "kimi_k31",
+            "base_artifact_id": "test-k31",
+            "deploy": {"hosts": hosts},
+            "runtime_profile": profile,
+        },
+        "alias": "kimi-k3.1-pro",
+    }
+    with pytest.raises(ValueError, match="rank 2"):
+        daemon.register_recipe_bundle(bundle)
+    assert daemon.models.get_artifact("test-k31") is None
+    assert daemon.models.get_recipe("k31-test") is None
+    profile["rank_memory_gib"][2]["weights"] = 97.01
+    saved = daemon.register_recipe_bundle(bundle)
+    assert saved["admission"]["min_headroom_gib"] == 8.38
+    assert saved["admission"]["per_rank_gib"][3]["drafter_gib"] == 5.20
+    assert daemon.resolve_model_alias("kimi-k3.1-pro")[1]["recipe_id"] == "k31-test"

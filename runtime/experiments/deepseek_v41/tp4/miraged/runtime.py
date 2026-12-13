@@ -503,7 +503,8 @@ class ClusterRuntime:
         if deploy.get("kind") == "systemd_containers":
             for r in range(len(deploy["containers"]) - 1, 0, -1):
                 h, c = deploy["hosts"][r], deploy["containers"][r]
-                self._must(h, ["docker", "update", "--restart=unless-stopped", c], 60)
+                restart = "no" if deploy.get("attached_workers") else "unless-stopped"
+                self._must(h, ["docker", "update", f"--restart={restart}", c], 60)
                 self._must(h, ["docker", "start", c], 120)
                 log_fn(f"started {c} on {h}")
             self.run(head, ["systemctl", "--user", "reset-failed", deploy["unit"]], 30)
@@ -570,6 +571,10 @@ class ClusterRuntime:
     @staticmethod
     def _recipe_reclaim_target_gib(recipe: dict[str, Any]) -> float:
         rp = recipe.get("runtime_profile") or {}
+        if rp.get("rank_memory_gib") and recipe.get("admission", {}).get("per_rank_gib"):
+            # Wait for the allocated bytes plus the requested reserve, using
+            # the actual placement of vision, vocabulary and draft matrices.
+            return max(r["used_gib"] - r["os_baseline_gib"] for r in recipe["admission"]["per_rank_gib"]) + float(rp.get("mem_floor_gib", 8.0))
         w = float(rp.get("weights_per_rank_gib") or 0.0)
         if w <= 0.0:
             return 0.0

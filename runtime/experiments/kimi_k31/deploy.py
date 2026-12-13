@@ -10,10 +10,20 @@ import shlex
 import socket
 import subprocess
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from fetch import REPO, REVISION, digest, plan, verified
-from pipeline import CUTS, DRAFT
+from fetch import (
+    MANIFEST_SHA256,
+    REPO,
+    REVISION,
+    checked_manifest,
+    digest,
+    manifest_hash,
+    plan,
+    verified,
+)
+from pipeline import CUTS, DRAFT, remote_cmd
 
 RID = "kimi-k31-jangt"
 MODEL = "kimi-k3.1-pro-jangt"
@@ -26,9 +36,7 @@ SNAPS = 4
 def weights(root, rank):
     raw = root / "raw"
     info = json.loads((raw / "hf-manifest.json").read_bytes())
-    if info["sha"] != REVISION or info["id"] != REPO:
-        raise ValueError("wrong model or revision")
-    files = {v["rfilename"]: v for v in info["siblings"]}
+    files = checked_manifest(info)
     receipts = {}
     for name in plan(rank):
         meta = files[name]
@@ -84,6 +92,35 @@ def worker(root, rank, image):
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
 
 
+def systemd_args(argv):
+    def quote(s):
+        if any(ord(c) < 32 or ord(c) == 127 for c in s):
+            raise ValueError("control character in systemd argument")
+        return (
+            '"'
+            + s.replace("\\", "\\\\")
+            .replace('"', '\\"')
+            .replace("%", "%%")
+            .replace("$", "$$")
+            + '"'
+        )
+
+    return " ".join(quote(s) for s in argv)
+
+
+def stop_workers(root, hosts):
+    def stop(rank):
+        names = [WORKERS[rank]]
+        if rank == 0:
+            names.append(WORKERS[0] + "-vision")
+        host = "-" if rank == 0 else hosts[rank]
+        cmd = remote_cmd(host, root, ["docker", "stop", "-t", "5", *names])
+        subprocess.run(cmd, timeout=20, check=False, stdout=subprocess.DEVNULL)
+
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(stop, range(4)))
+
+
 def unit(root, hosts, listen, key):
     # Keep service credentials and SSH on the frontend host, outside the workers.
     if not key.is_file() or not key.stat().st_size:
@@ -113,7 +150,20 @@ def unit(root, hosts, listen, key):
         "[Unit]\nDescription=Mirage Kimi K3.1 pipeline\nAfter=network-online.target\n"
         "[Service]\nType=simple\nKillMode=mixed\nTimeoutStopSec=60\n"
         "Environment=PYTHONDONTWRITEBYTECODE=1\n"
-        "ExecStart=" + shlex.join(cmd).replace("%", "%%").replace("$", "$$") + "\n"
+        "ExecStart=" + systemd_args(cmd) + "\n"
+        "ExecStopPost="
+        + systemd_args(
+            [
+                "/usr/bin/python3",
+                str(root / "experiments/kimi_k31/deploy.py"),
+                "stop",
+                "--root",
+                str(root),
+                "--hosts",
+                *hosts,
+            ]
+        )
+        + "\n"
     )
     dest = Path.home() / ".config/systemd/user" / SERVICE
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -139,12 +189,13 @@ def recipe(hosts):
             "health_mode": "prometheus",
             "health_path": "/health",
             "metrics_path": "/metrics",
+            "attached_workers": True,
             "stop_timeout_s": 30,
             "start_timeout_s": 600,
             "typical_start_s": 120,
         },
-        # Rule-H has one scalar per component. Bound each by its
-        # largest partition, even though draft and vision are disjoint.
+        # Per-rank weights include the shared vocabulary on the final rank.
+        # 117 GiB was available on an idle board out of the nominal 128 GiB.
         "runtime_profile": {
             "world_size": 4,
             "format": "jangt_l12_v2_ragged",
@@ -154,10 +205,15 @@ def recipe(hosts):
             "kv_gib_override": 9.30,
             "drafter_gib": 5.20,
             "adapter_bank_gib": 0,
-            "workspace_gib": 1.5,
-            "rank0_extra_gib": 4.3,
-            "os_baseline_gib": 6,
-            "mem_floor_gib": 4,
+            "rank_memory_gib": [
+                {"weights": w, "drafter": d}
+                for w, d in [(94.32, 0), (95.55, 0), (97.01, 0), (90.35, 5.20)]
+            ],
+            "workspace_gib": 1.75,
+            "rank0_extra_gib": 3.0,
+            "os_baseline_gib": 11.25,
+            "mem_floor_gib": 8,
+            "mem_crit_gib": 8,
             "vision": True,
             "anthropic_compat": "native",
             "pipeline_cuts": list(CUTS),
@@ -184,11 +240,19 @@ def register(url, hosts, reports):
             if key in files and entry != files[key]:
                 raise ValueError(f"inconsistent {key}")
             files[key] = entry
+    if (
+        len(reports) != 4
+        or len(hosts) != 4
+        or len({r["k31_stage"] for r in reports}) != 1
+    ):
+        raise ValueError("deploy the same verified k31_stage to all four ranks")
+    if manifest_hash(files) != MANIFEST_SHA256:
+        raise ValueError("inconsistent partition manifest")
+    artifacts = []
     for draft in (False, True):
         entries = {k: v for k, v in files.items() if k.startswith("dflash2/") == draft}
         manifest = json.dumps(entries, sort_keys=True, separators=(",", ":")).encode()
-        post(
-            "artifacts",
+        artifacts.append(
             {
                 "artifact_id": "art-k31-dflash2" if draft else "art-k31-jangt",
                 "kind": "drafter" if draft else "base_weights",
@@ -205,23 +269,27 @@ def register(url, hosts, reports):
                 },
             },
         )
-    result = post("recipes", recipe(hosts))["recipe"]
-    if not result["admission"]["admitted"]:
-        raise RuntimeError(result["admission"]["reason"])
-    post(
-        "aliases",
+    config = recipe(hosts)
+    config["deploy"].update(
+        stage_sha256=reports[0]["k31_stage"], vision_sha256=reports[0]["k31_vision"]
+    )
+    result = post(
+        "recipes/register-bundle",
         {
+            "artifacts": artifacts,
+            "recipe": config,
             "alias": "kimi-k3.1-pro",
-            "recipe_id": RID,
             "description": "Local Kimi K3.1 Pro CYBER-JANGT",
         },
-    )
+    )["recipe"]
     print(result["admission"]["reason"])
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["check", "worker", "unit", "register"])
+    parser.add_argument(
+        "action", choices=["check", "worker", "unit", "register", "stop"]
+    )
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--rank", type=int, choices=range(4))
     parser.add_argument("--image")
@@ -242,6 +310,10 @@ def main():
                 parser.error("supply --image")
             worker(root, args.rank, args.image)
         print(json.dumps(report))
+    elif args.action == "stop":
+        if not args.hosts:
+            parser.error("supply --hosts")
+        stop_workers(root, args.hosts)
     elif args.action == "unit":
         if not args.hosts or not args.listen or not args.key_file:
             parser.error("supply --hosts, --listen and --key-file")

@@ -416,6 +416,9 @@ def make_handler(daemon: MirageDaemon):
                     r["live"] = live.get(r["recipe_id"], {"running": 0, "of": 0, "known": False, "full": False})
                 return 200, {"recipes": recipes}
 
+            if method == "POST" and path == "/api/recipes/register-bundle":
+                return 201, {"recipe": daemon.register_recipe_bundle(body)}
+
             if method == "POST" and path == "/api/recipes":
                 rcp = daemon.models.save_recipe(
                     label=body.get("label", ""),

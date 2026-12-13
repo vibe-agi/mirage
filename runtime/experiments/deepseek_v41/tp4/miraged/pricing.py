@@ -130,6 +130,10 @@ def resolve_price_entry(
             return rk, pm[rk]
 
     joined = " ".join(c.lower() for c in candidates if c)
+    if any(k in joined for k in ("kimi-k3.1-pro", "kimi_k31", "kimi-k31-jangt")):
+        for key in ("kimi-k3.1-pro", "kimi_k31"):
+            if key in pm:
+                return key, pm[key]
     if "ergo" in joined and "ergo" in pm:
         return "ergo", pm["ergo"]
     if (

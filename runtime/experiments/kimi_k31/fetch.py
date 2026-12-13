@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -16,6 +17,41 @@ from sample import REPO, REVISION, read_range
 # Files 1..93 hold transformer blocks. File 94 contains the vocabulary head.
 CUTS = (0, 24, 48, 72, 94)
 CHUNK = 32 << 20
+# Canonical list of the 106 accepted files at REVISION. Exclude volatile
+# Hub metadata and file ordering, while pinning actual content identities.
+MANIFEST_SHA256 = "eedf9c0a90c3f001da8ec98bbc00a8ea903f6cb53e8e4b719042ec7e60158839"
+
+
+def atomic_text(path, text):
+    tmp = path.with_name(path.name + ".tmp")
+    with tmp.open("w") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    tmp.replace(path)
+
+
+def checked_manifest(manifest):
+    if manifest["sha"] != REVISION or manifest["id"] != REPO:
+        raise ValueError("wrong repository or revision")
+    files = {x["rfilename"]: x for x in manifest["siblings"]}
+    entries = {}
+    for rank in range(4):
+        for name in plan(rank):
+            item = files[name]
+            entries[name] = [
+                item["size"],
+                item["lfs"]["sha256"] if item.get("lfs") else item["blobId"],
+            ]
+    if manifest_hash(entries) != MANIFEST_SHA256:
+        raise ValueError("Kimi checkpoint manifest mismatch")
+    return files
+
+
+def manifest_hash(entries):
+    return hashlib.sha256(
+        json.dumps(entries, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
 
 
 def plan(rank):
@@ -65,7 +101,7 @@ def verified(target, entry):
         ):
             return True
         if digest(target, lfs) == expected:
-            receipt.write_text(f"{expected} {target.stat().st_mtime_ns}")
+            atomic_text(receipt, f"{expected} {target.stat().st_mtime_ns}")
             return True
     return False
 
@@ -80,6 +116,9 @@ def fetch(url, target, entry, workers):
     receipt = target.with_name(target.name + ".verified")
     part = target.with_name(target.name + ".part")
     resume = part.with_suffix(".ranges")
+    reserved = part.stat().st_blocks * 512 if part.exists() else 0
+    if shutil.disk_usage(target.parent).free < max(size - reserved, 0):
+        raise OSError("not enough disk space for " + target.name)
     if size < (8 << 20):
         subprocess.run(
             [
@@ -109,8 +148,13 @@ def fetch(url, target, entry, workers):
 
             def get(start):
                 data = read_range(url, start, min(start + CHUNK, size))
-                if os.pwrite(f.fileno(), data, start) != len(data):
-                    raise OSError("short local write")
+                buf = memoryview(data)
+                while buf:
+                    n = os.pwrite(f.fileno(), buf, start)
+                    if n == 0:
+                        raise OSError("short local write")
+                    buf = buf[n:]
+                    start += n
 
             with ThreadPoolExecutor(workers) as pool:
                 futures = {pool.submit(get, r): r for r in ranges if r not in done}
@@ -118,20 +162,22 @@ def fetch(url, target, entry, workers):
                     future.result()
                     done.add(futures[future])
                     if len(done) % 8 == 0 or len(done) == len(ranges):
-                        tmp = resume.with_suffix(".tmp")
-                        tmp.write_text(
+                        os.fsync(f.fileno())
+                        atomic_text(
+                            resume,
                             json.dumps(
                                 {"sha": expected, "chunk": CHUNK, "done": sorted(done)}
-                            )
+                            ),
                         )
-                        tmp.replace(resume)
                         print(f"{target.name} {len(done)}/{len(ranges)}", flush=True)
     if part.stat().st_size != size or digest(part, lfs) != expected:
         resume.unlink(missing_ok=True)
         raise ValueError(f"integrity check failed for {target.name}")
+    with part.open("rb") as f:
+        os.fsync(f.fileno())
     part.replace(target)
     resume.unlink(missing_ok=True)
-    receipt.write_text(f"{expected} {target.stat().st_mtime_ns}")
+    atomic_text(receipt, f"{expected} {target.stat().st_mtime_ns}")
 
 
 def main():
@@ -155,11 +201,9 @@ def main():
             ]
         )
     )
-    if manifest["sha"] != REVISION:
-        raise ValueError("wrong checkpoint revision")
+    files = checked_manifest(manifest)
     a.dest.mkdir(parents=True, exist_ok=True)
-    (a.dest / "hf-manifest.json").write_text(json.dumps(manifest))
-    files = {x["rfilename"]: x for x in manifest["siblings"]}
+    atomic_text(a.dest / "hf-manifest.json", json.dumps(manifest))
     todo = plan(a.rank)
     for attempt in range(5):
         retry = []

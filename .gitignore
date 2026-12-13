@@ -42,6 +42,7 @@ run.log
 *.local.json
 **/ops/production.conf
 **/api-key
+stage_hosts
 **/*.key
 *.pem
 .env
