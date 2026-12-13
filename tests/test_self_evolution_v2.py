@@ -423,6 +423,8 @@ def test_gateway_m1_spec_capture_isolation_and_kv_safe_playbook(tmp_path: Path) 
         st_cc2, _ = _post_messages(alice_tok, cc_turn2)
         assert st_cc2 == 200
         cc_sys2 = seen[-1]["body"]["messages"][0]["content"]
+        assert cc_sys1 == cc_sys2
+        assert cc_sys1.startswith("Core prompt.") and "billing-header" not in cc_sys1
         assert ExpertMemoryStore.PLAYBOOK_MARKER in cc_sys2
         assert "Never force-push main." not in cc_sys2
 

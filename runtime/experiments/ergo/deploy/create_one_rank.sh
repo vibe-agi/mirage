@@ -24,6 +24,10 @@ link_hf "deepseek-ai--DeepSeek-V4.1-Flash-1017" "${MODEL_ROOT}/deepseek-ai/DeepS
 
 mk_ctr() {
   local cname="$1" cfg="$2" alias="$3"
+  local -a extra_env=()
+  if [[ "$alias" == ergo-* ]]; then
+    extra_env=(-e NCCL_NET_MERGE_LEVEL=LOC -e NCCL_IB_EXTENDED_IPV4_GIDS=1 -e NCCL_IB_PRESERVE_PCI_DOMAIN=1)
+  fi
   local st
   st=$(docker inspect -f '{{.State.Status}}' "$cname" 2>/dev/null | tr -d '\r\n' || true)
   st="${st:-missing}"
@@ -55,14 +59,19 @@ mk_ctr() {
     -e "LD_PRELOAD=/opt/tp4-nccl/lib/libnccl.so.2" \
     -e "LD_LIBRARY_PATH=/opt/tp4-nccl/lib:/opt/cuda-lib:/usr/local/cuda/targets/sbsa-linux/lib:/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/lib/aarch64-linux-gnu" \
     -e "CUDA_DEVICE_MAX_CONNECTIONS=32" \
-    -e "DGPP_TRANSPORT=nccl" \
+    -e "DGPP_ROCE_DEVICES=rocep1s0f0,rocep1s0f1,roceP2p1s0f0,roceP2p1s0f1" \
+    -e "DGPP_BUS_ENGINE_CPU=19" \
+    -e "MALLOC_ARENA_MAX=2" \
+    -e "MALLOC_MMAP_THRESHOLD_=1048576" \
     -e "DGPP_NCCL_TOKEN_PARTITION_MIN_ROWS=12" \
     -e "DGPP_DRAFT_SLIDING_WINDOW=4096" \
+    -e "DGPP_ERGO_LAZY_KV=${DGPP_ERGO_LAZY_KV:-0}" \
     -e "DGPP_LOG_LEVEL=info" \
     -e "NCCL_SOCKET_IFNAME=${NCCL_SOCKET_IFNAME}" \
     -e "NCCL_IB_HCA==rocep1s0f0,rocep1s0f1,roceP2p1s0f0,roceP2p1s0f1" \
     -e "NCCL_IB_SUBNET_PREFIX_LEN=24" \
     -e "NCCL_IB_SUBNET_AWARE_ROUTING=1" \
+    "${extra_env[@]}" \
     -e "NCCL_SWITCHLESS_RING_ONLY=1" \
     -e "NCCL_ALGO=Ring" \
     -e "NCCL_PROTO=^LL128" \
@@ -81,8 +90,10 @@ mk_ctr() {
     --model-alias "${alias}" >/dev/null
 }
 
-mk_ctr "ergo-dgpp-r${rank}"     "cluster_ergo_exl3_308_nccl_w4.json"       "ergo-exl3-3.08bpw"
-mk_ctr "ergo-unc-dgpp-r${rank}" "cluster_ergo_uncensored_308_nccl_w4.json" "ergo-uncensored-exl3-3.08bpw"
-mk_ctr "dsv41-exl3-r${rank}"    "cluster_dsv41_exl3_35_nccl_w4.json"       "deepseek-v41-flash-exl3-3.5bpw"
+mk_ctr "ergo-dgpp-r${rank}"      "cluster_ergo_exl3_308_nccl_w4.json"           "ergo-exl3-3.08bpw"
+mk_ctr "ergo-unc-dgpp-r${rank}"  "cluster_ergo_uncensored_308_nccl_w4.json"     "ergo-uncensored-exl3-3.08bpw"
+mk_ctr "dsv41-exl3-r${rank}"     "cluster_dsv41_exl3_35_nccl_w4.json"           "deepseek-v41-flash-exl3-3.5bpw"
+mk_ctr "dsv41-mxfp4-unc-r${rank}" "cluster_dsv41_mxfp4_uncensored_nccl_w4.json" "deepseek-v41-flash-mxfp4-uncensored"
+mk_ctr "dsv41-exl3-unc-r${rank}" "cluster_dsv41_exl3_35_uncensored_nccl_w4.json" "deepseek-v41-flash-exl3-3.5bpw-uncensored"
 echo "=== $(hostname) (rank ${rank}) ==="
-docker ps -a --format '  [{{.Names}}] {{.Status}}' | grep -E 'glm-srv|ergo-|dsv41-exl3'
+docker ps -a --format '  [{{.Names}}] {{.Status}}' | grep -E 'glm-srv|ergo-|dsv41-'

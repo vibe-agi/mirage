@@ -3,11 +3,11 @@
     {
       "artifact_id": "art-dgpp-serve-nccl",
       "kind": "engine_release",
-      "name": "dgpp-serve 0.3.4 + Mirage Ring-RoCE RS+AG + Run-Batched MXFP4 + 2b/4b Scales + 48-SM mHC",
+      "name": "dgpp-serve 0.3.4 + Mirage Ring-RoCE + Ergo window-aware lookup & safe lazy KV",
       "source_uri": "local:///opt/mirage-dgpp/bin/dgpp-serve",
-      "revision": "8bb8791+mirage-ring-roce-wave2",
-      "sha256": "8b417c488bffd6522b2a2978fd9e57c702143e435a748b7909c082b0ae7e0d92",
-      "size_bytes": 173780424
+      "revision": "8bb8791+mirage-ring-roce-ergo-lookup-safekv",
+      "sha256": "a8762e8e8a14ff2703981e0d3e1ce883cb5c1e9a0468d87fba47a79b683aa31e",
+      "size_bytes": 173715032
     },
     {
       "artifact_id": "art-ergo-exl3-308",

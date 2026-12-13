@@ -47,7 +47,7 @@ def load_cluster(path: str) -> dict[str, Any]:
         "frontend_port": frontend_port,
         "frontend_host": hosts[0]["host"],
         "wifi": (raw.get("network") or {}).get("nccl_bootstrap_iface") or "wlP9s9",
-        "unit": f"mirage-tp4-{name}.service",
+        "unit": f"mirage-{name}.service",
         "container_prefix": f"mirage-{name}-r",
         "overlay": raw.get("overlay") or {},
         "paths": raw.get("paths") or {},

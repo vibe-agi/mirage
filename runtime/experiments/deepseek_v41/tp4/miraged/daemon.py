@@ -153,6 +153,8 @@ class MirageDaemon:
         )
 
         self._active_recipe_override: str | None = None
+        self._transition_lock = threading.Lock()
+        self.switching = threading.Event()
         self._gateway: Any | None = None
         self._kv_cache_status: dict[str, Any] | None = None
         self._kv_cache_ts: float = 0.0
@@ -752,8 +754,8 @@ class MirageDaemon:
         self.jobs.register_handler("model_distribute", self._job_model_distribute)
         self.jobs.register_handler("exl3_inspect", self._job_exl3_inspect)
         self.jobs.register_handler("exl3_pack", self._job_exl3_pack)
-        self.jobs.register_handler("recipe_switch", self._job_recipe_switch)
-        self.jobs.register_handler("kv_maintenance_restart", self._job_kv_maintenance_restart)
+        self.jobs.register_handler("recipe_switch", self._run_transition)
+        self.jobs.register_handler("kv_maintenance_restart", self._run_transition)
         self.jobs.register_handler("gate_window", self._job_gate_window)
         self.jobs.register_handler("evo_train", self._job_evo_train)
         self.jobs.register_handler("evo_cycle", self._job_evo_cycle)
@@ -810,21 +812,34 @@ class MirageDaemon:
             actor=actor,
         )
 
-    def _job_recipe_switch(self, job: dict[str, Any], ctx: JobContext) -> dict[str, Any]:
-        p = job["payload"]
-        recipe_id = job.get("recipe_id") or p["recipe_id"]
-        target = self.models.get_recipe(recipe_id)
-        if target is None:
-            raise ValueError(f"recipe not found: {recipe_id}")
-        adm = self.models.evaluate_admission(target)
-        if not adm.admitted and not p.get("override_admission"):
-            raise RuntimeError(adm.reason)
+    def _run_transition(self, job: dict[str, Any], ctx: JobContext) -> dict[str, Any]:
+        # A request can arrive while the operator job waits for its GPU lease.
+        # Close intake before rechecking the gateway's locked in-flight list.
+        with self._transition_lock:
+            self.switching.set()
+            try:
+                p = job["payload"]
+                restart = job["kind"] == "kv_maintenance_restart"
+                target = self._validate_activate_recipe(
+                    job.get("recipe_id") or p["recipe_id"], force=bool(p.get("force")),
+                    override_admission=restart or bool(p.get("override_admission")),
+                )
+                if restart:
+                    if self.active_recipe_id() != target["recipe_id"]:
+                        raise RuntimeSwitchError("active recipe changed while waiting for maintenance")
+                    return self._job_kv_maintenance_restart(job, ctx, target)
+                return self._job_recipe_switch(job, ctx, target)
+            finally:
+                self.switching.clear()
+
+    def _job_recipe_switch(self, job: dict[str, Any], ctx: JobContext, target: dict[str, Any]) -> dict[str, Any]:
+        recipe_id = target["recipe_id"]
+        adm = target["admission"]
 
         all_recipes = self.models.list_recipes()
         prev = self.detect_active_recipe()
-        ctx.log(f"Activating {recipe_id} ({adm.reason}); previous={prev['recipe_id'] if prev else 'none'}")
+        ctx.log(f"Activating {recipe_id} ({adm['reason']}); previous={prev['recipe_id'] if prev else 'none'}")
 
-        self._active_recipe_override = recipe_id
         try:
             res = self.runtime.activate(
                 target=target,
@@ -855,7 +870,7 @@ class MirageDaemon:
             pass
         self.events.publish("cluster.active_changed", {"recipe_id": recipe_id})
         ctx.set_progress(100.0, "active")
-        return {**res, "admission": adm.to_dict()}
+        return {**res, "admission": adm}
 
     def refresh_kv_cache_status(self) -> dict[str, Any]:
         """Refresh and cache live NVMe KV cache status from the active serving cluster."""
@@ -907,8 +922,13 @@ class MirageDaemon:
         """Safely clean stale (non-active) NVMe KV cache directories across all Sparks."""
         if not self.control_enabled:
             raise PermissionError("control mutations are disabled on this daemon")
-        active_rcp = self.detect_active_recipe()
-        res = self.runtime.cleanup_stale_nvme_kv_cache(active_rcp, include_active=include_active)
+        if not self._transition_lock.acquire(blocking=False):
+            raise RuntimeSwitchError("cannot clean KV during a serving transition")
+        try:
+            active_rcp = self.detect_active_recipe()
+            res = self.runtime.cleanup_stale_nvme_kv_cache(active_rcp, include_active=include_active)
+        finally:
+            self._transition_lock.release()
         with self._lock:
             self._kv_cache_status = res["status"]
             self._kv_cache_ts = self._clock()
@@ -932,16 +952,18 @@ class MirageDaemon:
         self,
         *,
         force: bool = False,
-        auto_cleanup: bool = True,
+        auto_cleanup: bool = False,
         actor: str = "operator",
     ) -> dict[str, Any]:
-        """Foolproof one-click maintenance restart: flush KV -> graceful restart -> auto-restore -> clean stale."""
+        """Restart only a running NVMe-backed recipe and verify its cache was adopted."""
         if not self.control_enabled:
             raise PermissionError("control mutations are disabled on this daemon")
         active_rcp = self.detect_active_recipe()
         if active_rcp is None:
             raise RuntimeError("no active serving recipe to restart")
         self._validate_activate_recipe(active_rcp["recipe_id"], force=force, override_admission=True)
+        if not self.runtime.nvme_kv_metrics().get("enabled"):
+            raise RuntimeSwitchError("NVMe KV cache is disabled or metrics unavailable")
         return self.jobs.submit(
             kind="kv_maintenance_restart",
             title=f"Maintenance restart (preserve KV) {active_rcp['label']}",
@@ -957,19 +979,20 @@ class MirageDaemon:
             actor=actor,
         )
 
-    def _job_kv_maintenance_restart(self, job: dict[str, Any], ctx: JobContext) -> dict[str, Any]:
+    def _job_kv_maintenance_restart(
+        self, job: dict[str, Any], ctx: JobContext, target: dict[str, Any],
+    ) -> dict[str, Any]:
         p = job["payload"]
-        recipe_id = job.get("recipe_id") or p["recipe_id"]
-        target = self.models.get_recipe(recipe_id)
-        if target is None:
-            raise ValueError(f"recipe not found: {recipe_id}")
+        recipe_id = target["recipe_id"]
         all_recipes = self.models.list_recipes()
 
         # Step 0: Wait for all hot NVMe KV cache spills to finish flushing to disk
         ctx.update_step(0, "running", {"recipe_id": recipe_id})
-        pre_kv = self.runtime.wait_nvme_kv_flush(ctx.log, timeout_s=20.0)
+        pre_kv = self.runtime.wait_nvme_kv_flush(ctx.log, timeout_s=20.0, required=True)
         pre_entries = int(pre_kv.get("entries") or 0)
         pre_binding = self.runtime.active_nvme_binding(target)
+        if not pre_binding:
+            raise RuntimeSwitchError("cannot verify NVMe KV binding before restart")
         ctx.log(f"pre-restart KV state: entries={pre_entries}, binding={pre_binding or 'none'}")
         ctx.update_step(0, "succeeded", {"entries": pre_entries, "binding": pre_binding})
         ctx.set_progress(15.0, "flushed_kv")
@@ -982,7 +1005,6 @@ class MirageDaemon:
             if st == "succeeded":
                 ctx.set_progress(min(85.0, 15.0 + idx * 17.5), f"step_{idx}")
 
-        self._active_recipe_override = recipe_id
         try:
             res = self.runtime.activate(
                 target=target,
@@ -1001,8 +1023,15 @@ class MirageDaemon:
         self.leases.set_desired_serving(recipe_id, actor=job["created_by"], reason=f"maintenance restart via {job['job_id']}")
 
         kv_after = self.refresh_kv_cache_status()
+        if (not kv_after.get("enabled") or kv_after.get("active_binding") != pre_binding
+                or kv_after.get("adopted", 0) < pre_entries or kv_after.get("entries", 0) < pre_entries):
+            detail = (f"service restarted but KV preservation failed: binding={pre_binding} -> "
+                      f"{kv_after.get('active_binding')}, pre={pre_entries}, adopted={kv_after.get('adopted', 0)}, "
+                      f"post={kv_after.get('entries', 0)}. No cache deleted.")
+            ctx.update_step(4, "failed", {"error": detail})
+            raise RuntimeSwitchError(detail)
         cleanup_res: dict[str, Any] = {"removed_bindings": [], "freed_gib": 0.0}
-        if p.get("auto_cleanup", True) and kv_after.get("can_cleanup_stale"):
+        if p.get("auto_cleanup") and kv_after.get("can_cleanup_stale"):
             try:
                 cleanup_res = self.runtime.cleanup_stale_nvme_kv_cache(target, include_active=False, log_fn=ctx.log)
                 with self._lock:

@@ -4,17 +4,17 @@
 
 **High-efficiency private MoE inference stack, multi-tenant OpenAI/Anthropic gateway, zero-dependency control plane, and lossless self-evolution runtime engineered for multi-node NVIDIA DGX Spark (GB10 / Blackwell `sm_121`, 512 GiB Unified Memory).**
 
-Full-Memory Resident 1.1T MoE · 1M Context Window · Switchless-Ring RDMA/NCCL TP4 · Native EXL3 (`sm_121`) · Lossless Self-Evolution (M1–M4 / S1–S4) · Multi-Tenant Gateway & Cost Ledger · `< 10 MB/day` NVMe Endurance Protection
+Full-Memory Resident 1.1T MoE · 1M Context Window · Dual-rail Ring-RoCE / NCCL TP4 · Native EXL3 (`sm_121`) · Lossless Self-Evolution (M1–M4 / S1–S4) · Multi-Tenant Gateway & Cost Ledger · NVMe write monitoring
 
 ---
 
 ## Core Engineering Principles
 
-Mirage is built around three non-negotiable invariants verified across offline unit tests and live 4× DGX Spark hardware:
+The following targets guide runtime changes. Measurements depend on the recipe, concurrency and workload.
 
 1. **Zero Intelligence Degradation**: Target model weights stay **100% frozen** during serving and self-evolution. Every speculative draft token (DSpark / DFlash2 / suffix lookup / M3 adapters) is mathematically verified against the frozen target model. Usage-aware mixed-precision EXL3 upgrades hot routed experts (`3 → 4 bpw`) while compressing only cold tail experts (`< 5%` traffic) with zero expert pruning.
 2. **Monotonic Speed (`>= 1.00×`)**: No memory-saving or self-evolution feature ships if it degrades decode or prefill throughput. On resident 4× GB10 models where single-layer decode is `0.57–1.45 ms`, synchronous/async NVMe expert offloading is explicitly kept disabled in favor of resident Mixed-BPW EXL3 and zero-VRAM confidence-adaptive speculation.
-3. **Memory Headroom & Hardware Longevity**: Systematic UMA/VRAM reclamation (`M1 IDX_RING`, FP8 1M KV, S3.2 mixed-BPW EXL3), persistent NVMe KV cache across maintenance restarts, closed-loop GPU thermal governing (`<= 89°C` board ceiling), and RAM-ring telemetry reducing disk writes from `~48 GB/day` to **`< 10 MB/day`**.
+3. **Memory headroom and hardware longevity**. Check the memory budget before switching recipes and monitor available memory on each rank. The board temperature target is 89°C. The control plane targets less than 10 MB of writes per day. Check observed temperatures and process writes against both targets.
 
 ---
 
@@ -24,14 +24,65 @@ All numbers below are measured on a **4× NVIDIA DGX Spark (GB10, 128 GiB UMA/no
 
 | Model (Canonical Alias) | Engine & Quantization | Footprint / Rank | Context & Concurrency | Verified Real-Silicon Performance & Capabilities |
 | :--- | :--- | :---: | :---: | :--- |
-| **Amazon Ergo 1.1T** (`ergo`) | Mirage-patched `dgpp-serve` 0.3.4 (Switchless-Ring NCCL) · EXL3 `3.08 bpw` + 39-layer 6-bit splice (`ergo-uncensored-308`) or stock (`ergo-exl3-308`) | `102.55 GiB` weights · `8.6 GiB` FP8 KV · `0.54 GiB` DSpark 4-bit | **1M ctx** (`1,048,576`) · 2 slots (up to `6–8` with S3.2 mixed-BPW) | **39.2 s** warm boot (resident cache) · **`44.2 tok/s`** C1 greedy decode (`4.20 tok/pass`) · **`41.9 tok/s`** C2 aggregate (JSON + CJK prose) · **S4.3-A** zero-VRAM adaptive speculation (online Platt calibration, concurrency-bucketed `lambda`, sublinear MoE row cost) · **M3** zero-VRAM DSpark adapter hot-swap (**`30.3 µs`** live, bit-exact) · **M2** cross-session suffix memory · **NVMe KV persistence** · **512 tools** (Claude Code MCP) · **S3.1/S3.2** 63×256 MoE router telemetry & `2/3/4/5/6/8-bit` per-expert mixed-BPW EXL3 (`-11.97 GiB/rank` at `2.70 bpw`) |
-| **GLM-5.3-Flash** (`glm-5.3-flash`) | Mirage Native TP4 CUDA Engine (`runtime/backends/glm53_flash`) · ModelOpt **FP8** (`glm53-fp8`) & **NVFP4** (`glm53-nvfp4-2x1m`) | `72.0 GiB` (FP8) · `44.0 GiB` (NVFP4) · `1.8 GiB` DFlash2 | **`2×1M` slots** (`12.57 GiB` KV/slot) | **`46.1–72.8 tok/s`** live FP8 decode (`98.9%` FP8 / `97.6%` NVFP4 top-1 vs sglang) · **`3.02×`** Grouped-MoE prefill (`137 → 415 tok/s` at 7K, live TTFT `45.10s → 19.06s`) · **M1 `IDX_RING`** saves **`5.93 GiB/slot/rank`** bitwise-exact · **`coolidle`** cuts idle CPU `1,100% → 0.2%` (`11–17 W`) · native vision tower · thermal governor sustained `<= 89°C` |
-| **DeepSeek-V4.1-Flash** (`deepseek-v4.1-flash`) | **Native TP4** (`deepseek-v41-1017`, unconverted MXFP4 + `197 GiB` NVMe Engram + DSpark H8 + Rust agent frontend) **or** **`dgpp-serve` EXL3 `3.5 bpw`** (`dsv41-exl3-35`) | `69.5 GiB` (EXL3 3.5) · `24 GiB` BF16 KV | **1M ctx** · up to **16 slots** (EXL3) | Native TP4 (`13/13` byte-identical across 1/2/4/8 Sparks): **`65.6 tok/s`** median / **`76.2 tok/s`** code on 4 Sparks (`5.6 tok/s` on 2 Sparks NVMe-paged, `2.75 tok/s` on 1 Spark) · EXL3 `3.5 bpw`: built-in DSpark H5 + `lookup_draft` + `/data/dgpp-nvme-cache/dsv41` + S4.3-A schedule |
+| **Amazon Ergo 1.1T** (`ergo`) | Mirage-patched `dgpp-serve` 0.3.4 (Ring-RoCE / NCCL) · EXL3 `3.08 bpw` + 39-layer 6-bit splice (`ergo-uncensored-308`) or stock (`ergo-exl3-308`) | `102.55 GiB` weights · `8.6 GiB` FP8 KV · `0.54 GiB` DSpark 4-bit | **1M ctx** (`1,048,576`) · 2 slots (up to `6–8` with S3.2 mixed-BPW) | **39.2 s** warm boot (resident cache) · **`44.2 tok/s`** C1 greedy decode (`4.20 tok/pass`) · **`41.9 tok/s`** C2 aggregate (JSON + CJK prose) · **S4.3-A** zero-VRAM adaptive speculation (online Platt calibration, concurrency-bucketed `lambda`, sublinear MoE row cost) · **M3** zero-VRAM DSpark adapter hot-swap (**`30.3 µs`** live, bit-exact) · **M2** cross-session suffix memory · **NVMe KV persistence** · **512 tools** (Claude Code MCP) · **S3.1/S3.2** 63×256 MoE router telemetry & `2/3/4/5/6/8-bit` per-expert mixed-BPW EXL3 (`-11.97 GiB/rank` at `2.70 bpw`) |
+| **GLM-5.3-Flash** (`glm-5.3-flash`) | Mirage Native TP4 CUDA Engine (`runtime/backends/glm53_flash`) · ModelOpt **FP8** (`glm53-fp8`) & **NVFP4** (`glm53-nvfp4-2x1m`) | `72.0 GiB` (FP8) · `44.0 GiB` (NVFP4) · `1.8 GiB` DFlash2 | **`2×1M` slots** (`12.57 GiB` KV/slot) | **`46.1–72.8 tok/s`** live FP8 decode (`98.9%` FP8 / `97.6%` NVFP4 top-1 vs sglang) · **`3.02×`** Grouped-MoE prefill (`137 → 415 tok/s` at 7K, live TTFT `45.10s → 19.06s`) · **M1 `IDX_RING`** saves **`5.93 GiB/slot/rank`** bitwise-exact · **`coolidle`** cuts idle CPU `1,100% → 0.2%` (`11–17 W`) · native vision tower · thermal governor (`89°C` target with 5 s early trim) |
+| **DeepSeek-V4.1-Flash** (`deepseek-v4.1-flash`) | **`dgpp-serve` Ring-RoCE MXFP4** (`dsv41-mxfp4-uncensored`) **or** **EXL3 `3.5 bpw`** (`dsv41-exl3-35`) **or** **Native TP4** (`deepseek-v41-1017` + `197 GiB` NVMe Engram + Rust agent) | `69.5 GiB` (EXL3 3.5) · `24 GiB` BF16 KV | **1M ctx** · up to **16 slots** (EXL3) | Wave-2 `dgpp-serve` Ring-RoCE MXFP4: **`113.86 tok/s`** C1 (`THINK=OFF`) / **`102.94 tok/s`** (`THINK=ON`) / **`149.90 tok/s`** C4 aggregate / **`3,502.6 tok/s`** cold prefill · Native TP4 (`13/13` byte-identical across 1/2/4/8 Sparks): **`65.6 tok/s`** median / **`76.2 tok/s`** code on 4 Sparks · EXL3 `3.5 bpw`: built-in DSpark H5 + `lookup_draft` + `/data/dgpp-nvme-cache/dsv41` + S4.3-A schedule |
 | **Native EXL3 Kernel (`sm_121`)** | Standalone C++20 / Blackwell CUDA (`runtime/experiments/exl3`) | `1.0–8.0 bpw` | — | ExLlamaV3 `16×16` Circular Trellis + `fwht128` + `mul1`/`mcg`/`3inst` codebooks · GB10 CUDA verified **`12/12`** (`max_diff = 1.49e-8 .. 1.86e-8` vs CPU reference) |
 
 ---
 
-## Production Telemetry & Real-World Benchmarks
+## Four-node measurements on 2026-12-12
+
+Four GB10s ran the Ring-RoCE recipes from `2e80477`. Each model received the same synthetic Python code at rank 0 with temperature zero. Their tokenizers differ. Each row covers one cold request with one output token and zero cache hits, then one replay of the same prompt. Prefill uses engine tokens computed divided by engine prefill time. TTFT uses the first nonempty delta at the client.
+
+| Recipe | Cold input | Cold prefill | Cold TTFT | Cached on replay | Replay TTFT |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| Ergo EXL3 3.08 | 34,705 | 553.6 tok/s | 62.721 s | 34,699 | 0.182 s |
+| DeepSeek V4.1 MXFP4 | 26,081 | 3,502.6 tok/s | 7.473 s | 25,984 | 0.234 s |
+
+**Claude Code prefix reuse**. Two synthetic turns on the same four-node service used different `cch` values. With the old translator, turn two recomputed all 7,894 tokens and took 13.793 s to first output. The translator now removes only recognized Claude Code attribution at the start of the system prompt. Turn two reused 7,833 of 7,858 tokens and took 0.356 s. The first cold request still pays for full prefill.
+
+**Experimental two-slot Ergo 1M pool**. Set `DGPP_ERGO_LAZY_KV=1` on test containers to opt in. The default is off. The full virtual range, FP8 format and admission budget stay unchanged. Initially 12,288 of 16,384 blocks have K/V data pages, saving 2 GiB. Both slots and cached prefixes share the pool. Above 786,432 reserved tokens, backing grows in units of 32,768 tokens and stays allocated until teardown. Savings reach zero at full occupancy. An isolated GB10 test grew two slots to 1M total, checked the last block and replayed a CUDA graph. Allocating all remaining 2 GiB at once took about 75 ms.
+
+The four-node comparison returned identical text on all six greedy requests. For the deployed build and native candidate `0d3cfb2eae37`, respectively, the minimum available node memory sampled every five seconds was 0.05 / 1.71 GiB and peak server process swap was about 101 / 0 MiB. Median prefill across three cold 7,594-token prompts was 564.4 / 570.3 tok/s. TTFT on a separate cold 34,702-token prompt was 61.652 / 61.151 s. The candidate run peaked at 90.8°C board temperature. The comparison establishes the memory benefit for this workload. Sustained full-context performance remains unverified.
+
+The candidate adopted 10/10 NVMe entries written by the original build. After restart it reused 34,696 of 34,702 prompt tokens, returned the same greedy output and took 0.383 s to first output. In a separate rank-0 Nsight Systems prefill trace with a 786,432-token diagnostic pool, NCCL accounted for about 47% of summed kernel time and grouped EXL3 MoE products for 29%. Forcing NCCL Simple changed the median from 570.3 to 571.0 tok/s. The default protocol selection is unchanged.
+
+### Recabled cluster check on 2026-12-12 and 2026-12-13
+
+All four `ergo-uncensored-308` containers used build `1718820bde02` with `DGPP_ERGO_LAZY_KV=1` on a dual-rail ring. The staging script keeps the option off by default. The live gateway received two synthetic coding requests with different Claude Code attribution headers.
+
+| Request | Input tokens | Cached | Computed | TTFT |
+| :--- | ---: | ---: | ---: | ---: |
+| First turn | 31,433 | 0 | 31,433 | 55.427 s |
+| Follow-up | 31,457 | 31,434 | 23 | 0.402 s |
+
+All four ranks adopted 11 NVMe entries at startup. A separate short request raised the pool reservation to 13,027 blocks, crossing the initial 12,288-block boundary. Four-second samples showed at least 1.46 GiB available per host and zero server process swap. Greedy output text matched on two fixed inputs before and after changing the allocation policy on the same ring. Full-length 1M prefill under sustained load remains untested.
+
+**Telemetry storage**. Schema 6 appends new one-minute and five-minute summaries to `telemetry_blocks` with lossless column compression. Existing `t1` and `t2` rows follow the original retention rules. Use `/api/telemetry/series` for history spanning both formats. A replay of 365,340 real summaries on a RAM filesystem reduced SQLite writes including WAL and checkpoints from 516.39 MB to 6.31 MB. Reading eight 24-hour series took 22.5 ms versus 5.7 ms previously. Full-day control-plane writes also depend on requests and operations.
+
+### Ergo prefill and editing on 2026-12-13
+
+Four GB10s ran `ergo-uncensored-308` with 1M context, two slots and lazy KV. We compared `1718820bde02` and `ca0fa6d1b93a` on synthetic requests, one at a time, using separate 12 GiB disk caches. The new build avoids a redundant reduction on uneven prefill chunks. Its recipe distributes the bulk transfer across both PCI domains without changing ring order. DSpark handles edits within its 4,096-token window. Lookup still proposes distant copies and full 64-token suffix matches. The target verifies the proposals at depths 1, 4 or 7.
+
+| Measurement | Previous | New |
+|---|---:|---:|
+| Cold prefill, 31,282 tokens | 565.3 tok/s | 659.9 tok/s |
+| First nonempty delta, cold / replay | 55.368 / 0.171 s | 47.438 / 0.181 s |
+| Single-request decode, 11 tasks combined | 42.1 tok/s | 44.9 tok/s |
+| Rename a function / generate a diff | 48.7 / 46.3 tok/s | 65.9 / 63.1 tok/s |
+
+Both replays reused 31,276 tokens. Decode divides 2,773 tokens after the first deltas by total engine step time. Greedy text matched across all 11 tasks and the long request pair. Results varied by workload. Nearby verbatim copying went from 70.7 to 68.4 tok/s. These are single runs under thermal control. [Existing cache settings](docs/QUICKSTART.md) matter when changing depth.
+
+### Incremental builds on a Spark
+
+Use dgpp `8bb8791` with the [Mirage patch](runtime/experiments/ergo/patches/dgpp-switchless-nccl.patch) applied. Run this command locally. The first run transfers source files and subsequent runs reuse the same Spark's CMake build tree. It builds with video decoding disabled and prints the binary path and SHA-256. Deployment is a separate step. Allow memory for the first build. One CUDA compiler process alone reached about 7.5 GiB.
+
+```bash
+runtime/experiments/ergo/scripts/build_dgpp_native.sh mirage@node-3 /path/to/patched-dgpp
+```
+
+## Historical production telemetry (before Wave-2)
 
 Real aggregated telemetry captured by `miraged` on a live **4× NVIDIA DGX Spark (GB10)** cluster running daily multi-turn **Claude Code** long-context engineering workloads (**`849` requests**, **`201.86M` total tokens**, **`~237K` average context per turn**):
 
@@ -44,7 +95,7 @@ Real aggregated telemetry captured by `miraged` on a live **4× NVIDIA DGX Spark
 
 - **KV Prefix Cache & Restart Continuity**: `98.82%` real-world cache hit rate avoided re-prefilling `198.97M` tokens (`$37.08` cached-input savings alone; `$29.66` Claude Sonnet / `$59.32` Claude Opus equivalent across the logged window). On Ergo 1.1T maintenance restarts, resident weight cache reloads in **`39.2 s`** (`1.26 s` warm CUDA graph capture) with **`10/10` NVMe KV entries (`1.77 GiB`)** auto-adopted.
 - **Zero-VRAM Hot-Swap & Bit-Exact Scaling**: Live M3 DSpark adapter hot-swap measured at **`30.3 µs`** (100% bit-exact Arm A == Arm B); DeepSeek-V4.1-Flash native TP4 verified **`13/13` byte-identical** across 1/2/4/8 Sparks (`65.6 tok/s` median / `76.2 tok/s` code on 4 Sparks, `44/44` Claude CLI sessions identical).
-- **Thermal Stability, Idle Power & SSD Longevity**: `22.6 min` continuous back-to-back `97K`-token prompts held board temperature **`<= 89°C`** with **0 thermal shutdowns** (`-6%` prefill clock trade-off); `coolidle` drops idle CPU **`1,100% → 0.2%`** (`11–17 W` board power); `miraged` (`low` write tier) runs at **`~38–40 MiB` RSS** with **`25,480` live 10 s points buffered in RAM** (`0` raw `t0` disk rows, `5.65 MB` cumulative process writes vs `~48 GB/day` unfiltered).
+- **Temperature and writes (pre-upgrade baseline)**. In the 2026-12-12 pre-upgrade audit (prior to the 5 s early-trim governor and Schema 6 `telemetry_blocks` rollout), the highest board sample over 24 hours was 91.5°C under the old 30-second-average-only governor, and after ~57 hours on `low` the control process had written 2.12 GB (~0.89 GB/day including SQLite WAL and checkpoints). Both issues are addressed by the 5 s early-trim governor and Schema 6 compressed `telemetry_blocks` described above.
 
 ---
 
@@ -59,12 +110,12 @@ flowchart TB
         GW["Multi-Tenant Streaming Gateway (:18970)\nSHA-256 Auth · OpenAI & Anthropic Translation\nHead-Prefix KV Keys · Pricing & TTFT/TPOT Telemetry"]
         STUDIO["Mirage Studio API & SPA (:18980)\nOverview · Models · Usage & Keys · Jobs · Evolution · Ops"]
         EVO["Self-Evolution & Repack Engine\nM1 TraceVault · KV-Safe Playbook · Trajectory RSI\nM3/M4 Paired Replay · S3.1 Router Stats · S3.2 EXL3 Repacker"]
-        DB[("SQLite WAL + 6h RAM Ring\nNVMe Endurance (<10 MB/day)")]
+        DB[("SQLite WAL + 6h RAM ring\nProcess write monitoring")]
     end
 
     subgraph CLUSTER["4× NVIDIA DGX Spark GB10 Cluster (512 GiB Unified Memory · 200GbE RDMA/NCCL)"]
         R0["Rank 0 Inference Frontend (:18971)\nOpenAI + Anthropic + Internal Evolution/Router APIs"]
-        DGPP["dgpp-serve 0.3.4 (Switchless-Ring NCCL)\nErgo 1.1T (3.08bpw / Mixed-BPW) · DeepSeek-V4.1 EXL3\nS2 CoW Prefix & NVMe KV · M2 Suffix · M3 Hot-Swap · S4.3-A"]
+        DGPP["dgpp-serve 0.3.4 (Dual-Rail Ring-RoCE / NCCL)\nErgo 1.1T (3.08bpw / Mixed-BPW) · DeepSeek-V4.1 MXFP4 & EXL3\nS2 CoW Prefix & NVMe KV · M2 Suffix · M3 Hot-Swap · S4.3-A"]
         NATIVE["Mirage Native TP4 Engines\nGLM-5.3-Flash (FP8/NVFP4 2×1M + DFlash2 + coolidle)\nDeepSeek-V4.1-Flash (MXFP4 + Engram + Rust Agent)"]
     end
 
@@ -88,7 +139,7 @@ flowchart TB
 - **Canonical Base-Model Routing**: Clients configure a stable base alias once (`ergo`, `glm-5.3-flash`, `deepseek-v4.1-flash`); operators switch underlying quantization recipes from Studio with atomic 4-node orchestration, Rule-H memory admission checks, and automatic rollback.
 - **Unified OpenAI + Anthropic Protocol**: Serves `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/models`, and Anthropic `/v1/messages` + `/v1/messages/count_tokens` across all engines — including transparent Anthropic ↔ OpenAI streaming, thinking-block, and tool-calling translation (`anthropic_compat.py`) for OpenAI-only backends.
 - **Per-Tenant Analytics & Cost Savings Ledger**: SHA-256 hashed `sk-mirage-...` tokens (no plaintext stored), live in-flight request tracking, per-user/per-model KV hit rate, Decode `tok/s` (Avg/P50/P95), Prefill `tok/s`, TTFT, TPOT, and official API cost-savings equivalence (`pricing.py`).
-- **NVMe Endurance Protection & KV Maintenance Restart**: 10 s telemetry stays in an in-memory 6 h ring buffer (`0` disk writes) with 4 configurable write tiers (`ram_only`, `minimal`, `low` [default], `standard`) cutting writes to `< 10 MB/day`, plus one-click KV-preserving maintenance restart and stale-slab cleanup.
+- **Writes and KV maintenance**. A six-hour RAM ring holds ten-second samples. The default `low` tier flushes rollups every ten minutes. Studio shows measured process writes. Maintenance restarts check the cache binding and adopted entry count, leaving other directories intact by default.
 
 ### 2. Lossless Self-Evolution & Inference Optimization Stack (M1–M4 + S1–S4)
 
@@ -97,7 +148,7 @@ flowchart TB
 | **M1** | `TraceVault` secret-redacted telemetry + KV-safe per-tenant `ExpertMemoryStore` (`session_playbook_pins`) | Frozen | `0 B` | 0% KV cache invalidation mid-session; strict tenant isolation (`off`/`isolated`/`shared`) |
 | **M2** | Cross-session, tenant-isolated `PersistentSuffixMemory` in `dgpp-serve` (`<= 8` tenants, `<= 131K` tok/tenant) | Frozen | `0 B` | 100% target-verified bit-exact; TP4 journal lockstep |
 | **M3 / M4** | Zero-VRAM per-tenant DSpark runtime adapters (`M3DA` v1, `< 0.2 ms` hot-swap, native C++20 offline Draft-OPD trainer) + `PairedReplayEvaluator` & watchdog rollback | Frozen | `0 B` | No CUDA graph recapture; live verified `30.3 µs` swap, bit-exact Arm A == Arm B |
-| **S2** | Gateway head-prefix `prompt_cache_key` + `dgpp-serve` keyed attach, cold-head subagent coalescing & NVMe restore-first wakeup | Frozen | `0 B` | Eliminates redundant subagent cold prefill without mutating prompt tokens |
+| **S2** | Gateway head-prefix `prompt_cache_key` + `dgpp-serve` keyed attach, cold-head subagent coalescing & NVMe restore-first wakeup | Frozen | `0 B` | Claude Code attribution is excluded during translation. System instructions and user text are preserved |
 | **S3.1 / S3.2** | Zero-overhead 63×256 MoE router telemetry + convergence/drift gating + streaming `O(4 MiB)` RAM Mixed-BPW EXL3 repacker (`exl3_repack.py`) + `2/3/4/5/6/8-bit` mixed kernels | Re-packed (`4/3/2 bpw`) | **`-11.97 GiB/rank`** | Upgrades hot top-20% experts (`3 → 4 bpw`), 0 experts deleted, uniform `resident_image_key` unchanged |
 | **S4.1 / S4.2** | Multi-turn causal `TrajectoryRSIEngine` (EN+ZH correction mining, polarity conflict guard, Dream-RSI holdout gate) + idle auto-RSI & 30-day stale rule pruning | Frozen | `0 B` | Session-pinned rollout; zero empty-DB churn |
 | **S4.3-A** | Online conditional Platt confidence calibration + concurrency-bucketed `lambda` EWMA + sublinear MoE marginal row-cost model + optional DSpark gated `markov_select` stop | Frozen | `0 B` *(core 3)* | 100% deterministic TP4 IEEE-754 double math; bit-exact target output; all knobs opt-in |

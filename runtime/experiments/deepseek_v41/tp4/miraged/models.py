@@ -490,14 +490,19 @@ class ModelRegistry:
 
     def seed_defaults(self, cluster: dict[str, Any]) -> int:
         """Idempotently populate Mirage's real 4-Spark artifacts & Recipes on first boot."""
+        ds_unit = cluster.get("unit") or "mirage-tp4-20261022-v1.service"
         if self.store.query_one("SELECT 1 FROM recipes LIMIT 1") is not None:
+            # Older seeds prepended tp4- to the name already used by mirage_cluster.py.
+            native = self.get_recipe("deepseek-v41-1017")
+            old_unit = f"mirage-tp4-{cluster.get('name')}.service"
+            if native and native["deploy"].get("unit") == old_unit and ds_unit != old_unit:
+                self.update_recipe_component("deepseek-v41-1017", deploy_patch={"unit": ds_unit}, actor="system")
             return 0
         hosts = list(cluster.get("host_names") or ["node-0", "node-1", "node-2", "node-3"])
         work_root = ((cluster.get("paths") or {}).get("work_root") or "/srv/mirage").rstrip("/")
         world = len(hosts)
         overlay_sha = ((cluster.get("overlay") or {}).get("sha256")) or "88324ceaa2c0754a2bdb4ef6bb388a088438e352358343e6c2c882009cdde864"
         ds_prefix = cluster.get("container_prefix") or "mirage-tp4-20261022-v1-r"
-        ds_unit = cluster.get("unit") or "mirage-tp4-tp4-20261022-v1.service"
 
         ds_base = self.register_artifact(
             artifact_id="art-deepseek-v41-1017-base",

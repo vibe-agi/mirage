@@ -12,6 +12,7 @@ Control (every SAMPLE_S, default 5 s, a reading; every PERIOD_S, default 30 s, a
   board = the hottest ACPI thermal zone, gpu = nvidia-smi temperature.gpu
   emergency (on any single reading): board >= EMERG_BOARD (93) or gpu >= EMERG_GPU (90)
       -> cap = max(FLOOR, min(cap - EMERG_STEP, EMERG_CAP))   (at once), no raise for EMERG_HOLD_S (60 s)
+  board rising within 0.5 C of target or above target: trim BIG_STEP at most once per 5 s, down to EMERG_CAP.
   period averages: board >= TARGET_BOARD + 2 or gpu >= TARGET_GPU + 2 -> cap -= BIG_STEP (100)
                    board >= TARGET_BOARD (89) or gpu >= TARGET_GPU (85) -> cap -= STEP (50)
                    both <= target - HYST (3)                           -> cap += STEP   (back toward CEIL)
@@ -38,7 +39,7 @@ class Controller:
 
     def __init__(self, ceil=2418, floor=1400, target_board=89.0, target_gpu=85.0, hyst=3.0, emerg_board=93.0,
                  emerg_gpu=90.0, period_s=30.0, step=50, big_step=100, emerg_step=200, emerg_cap=2000,
-                 emerg_hold_s=60.0, sensor_fail_s=30.0, failsafe_cap=2000):
+                 emerg_hold_s=60.0, sensor_fail_s=30.0, failsafe_cap=2000, trim_cooldown_s=4.5):
         if not floor <= emerg_cap <= ceil or not floor <= failsafe_cap <= ceil:
             raise ValueError("need floor <= emerg_cap, failsafe_cap <= ceil")
         self.ceil, self.floor = int(ceil), int(floor)
@@ -47,11 +48,14 @@ class Controller:
         self.period_s, self.step, self.big_step = float(period_s), int(step), int(big_step)
         self.emerg_step, self.emerg_cap, self.emerg_hold_s = int(emerg_step), int(emerg_cap), float(emerg_hold_s)
         self.sensor_fail_s, self.failsafe_cap = float(sensor_fail_s), int(failsafe_cap)
+        self.trim_cooldown_s = max(0.0, float(trim_cooldown_s))
         self.cap = self.ceil
         self.samples: list = []
         self.period_start = None
         self.hold_until = float("-inf")
         self.last_good = None
+        self.next_trim = float("-inf")
+        self.last_board = None
 
     def _set(self, new, reason):
         new = max(self.floor, min(self.ceil, int(new)))
@@ -62,6 +66,9 @@ class Controller:
 
     def update(self, t, board, gpu):
         """One reading at time t (seconds); board / gpu in C or None when unreadable."""
+        previous = self.last_board
+        if board is not None:
+            self.last_board = board
         if board is not None or gpu is not None:
             self.last_good = t
         elif self.last_good is None:
@@ -75,6 +82,16 @@ class Controller:
             self.samples, self.period_start = [], t
             return self._set(min(self.cap - self.emerg_step, self.emerg_cap),
                              "EMERGENCY board %s C / GPU %s C (limits %g / %g)" % (board, gpu, self.eb, self.eg))
+        # A long prefill can cross the target before the 30 s average catches
+        # up. Below the emergency cap, leave sustained heat to the normal loop.
+        rising = board is not None and (previous is None or board > previous)
+        if (board is not None and self.cap > self.emerg_cap
+                and (board >= self.tb or (rising and board >= self.tb - 0.5))):
+            if t >= self.next_trim:
+                self.next_trim = t + self.trim_cooldown_s
+                self.samples, self.period_start = [], t
+                return self._set(max(self.emerg_cap, self.cap - self.big_step),
+                                 "early trim at board %.1f C (target %.1f C)" % (board, self.tb))
         if self.period_start is None:
             self.period_start = t
         self.samples.append((board, gpu))
@@ -146,7 +163,8 @@ def main(argv=None) -> int:
     ap.add_argument("--once", action="store_true", help="print one reading and exit")
     a = ap.parse_args(argv)
     ctl = Controller(ceil=a.ceil, floor=a.floor, target_board=a.target_board, target_gpu=a.target_gpu,
-                     emerg_board=a.emerg_board, emerg_gpu=a.emerg_gpu, period_s=a.period_s)
+                     emerg_board=a.emerg_board, emerg_gpu=a.emerg_gpu, period_s=a.period_s,
+                     trim_cooldown_s=max(0.0, a.sample_s - 0.5))
     if a.once:
         g, c, p = gpu_reading()
         print(json.dumps({"board_c": board_temp(), "gpu_c": g, "sm_mhz": c, "power_w": p}))
@@ -165,10 +183,11 @@ def main(argv=None) -> int:
         "DRY RUN" if a.dry_run else "locked %d MHz" % ctl.cap, "" if ok else " (the lock FAILED)"))
     last_change, reason, n = None, "start", 0
     while True:
+        mono = time.monotonic()
         now = time.time()
         b = board_temp()
         g, c, p = gpu_reading()
-        r = ctl.update(now, b, g)
+        r = ctl.update(mono, b, g)
         if r:
             new, reason = r
             ok = lock_clock(new, a.dry_run)
@@ -186,7 +205,7 @@ def main(argv=None) -> int:
             os.replace(tmp, a.state_file)
         except OSError:
             pass
-        time.sleep(max(0.5, a.sample_s - (time.time() - now)))
+        time.sleep(max(0.5, a.sample_s - (time.monotonic() - mono)))
 
 
 if __name__ == "__main__":

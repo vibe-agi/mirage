@@ -55,6 +55,9 @@ def test_synthetic_cluster_validates_and_renders():
         "scripts/verify.sh",
         "runtime/experiments/deepseek_v41/tp4/miraged/install.sh",
         "runtime/experiments/glm53_flash/engine/glm_service.sh",
+        "runtime/experiments/ergo/deploy/create_one_rank.sh",
+        "runtime/experiments/ergo/deploy/stage_dgpp_containers.sh",
+        "runtime/experiments/ergo/scripts/build_dgpp_native.sh",
     ],
 )
 def test_production_shell_scripts_parse(rel_path: str):

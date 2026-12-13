@@ -39,6 +39,18 @@
 > 如需手工微调，也可复制模板：
 > `cp runtime/experiments/deepseek_v41/tp4/ops/cluster.example.json runtime/experiments/deepseek_v41/tp4/ops/cluster.local.json`
 
+### 四机直连换线
+
+保留每台机器的逻辑 rank 和对应权重分片。按实际接线为每条 RoCE 通道分配独立的 IPv4 /24 网段，核对两端的 LLDP 邻居和指定接口的双向连通性。同步修改 `machines[].ports`、`network.relays`、`network.serve_copy` 和原生 TP4 会话的路由与启动地址。
+
+GLM 的 RDMA 通信和新版 `dgpp-serve` 的 `ring_roce` 根据网段识别邻居。NCCL 还需单独设置物理顺序。在已支持 `NCCL_SWITCHLESS_RING_ONLY` 的 NCCL 2.30.7 上应用 [环路顺序补丁](../runtime/experiments/deepseek_v41/ring/nccl-switchless-order.patch) 并重编译。四台的 NCCL 库目录应挂载到容器内的 `/opt/tp4-nccl/lib`，其中的 `ring.order` 内容须一致。例如物理环为 0 → 3 → 1 → 2 → 0 时，按 rank 0 较小的邻居优先，文件写入 `0 2 1 3`。文件缺省时沿用 NCCL 默认顺序。
+
+验证时检查四个 rank 各有两个直连邻居、每个邻居两条轨道，并确认 NCCL 日志中的通道使用 `NET/IB`。换环可能改变浮点归约的加法顺序，需在真实模型上复核输出。
+
+Ergo 使用四个 NCCL 通道。两个容器创建脚本会为 Ergo 设置 `NCCL_NET_MERGE_LEVEL=LOC`、`NCCL_IB_EXTENDED_IPV4_GIDS=1` 和 `NCCL_IB_PRESERVE_PCI_DOMAIN=1`。其中 `NCCL_IB_EXTENDED_IPV4_GIDS` 与 `NCCL_IB_PRESERVE_PCI_DOMAIN` 依赖本机集群的定制双 PCI 域 NCCL 2.30.7 构建（上游标准 NCCL 会安全忽略这两项，仅退回单 PCI 域路由）。可在冷 Prefill 前后对比各接口的 `/sys/class/infiniband/*/ports/1/counters/port_rcv_data`，确认每个节点接收侧两组 PCI 域的增量接近；仅看端口上线状态无法验证分流。
+
+升级已有 Ergo 实例时，验证深度从 `[0,4,7]` 改为 `[1,4,7]` 会改变 NVMe 缓存标识。新安装使用自动标识。旧实例可保留原深度，或在确认模型权重、量化、位置编码、TP 布局和 KV 格式完全相同时，在本地配置的 `nvme_cache.reuse_binding` 指定原标识。显式绑定会跨重启保留，缺少旧索引时启动会失败。更换权重或缓存布局前应移除该字段。
+
 ---
 
 ## 3. 一键部署控制面、多租户网关与温控

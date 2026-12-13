@@ -236,7 +236,7 @@ def make_handler(daemon: MirageDaemon):
             if method == "POST" and path == "/api/kv-cache/maintenance-restart":
                 job = daemon.maintenance_restart_kv(
                     force=bool(body.get("force", False)),
-                    auto_cleanup=bool(body.get("auto_cleanup", True)),
+                    auto_cleanup=bool(body.get("auto_cleanup", False)),
                     actor=str(body.get("actor") or "operator"),
                 )
                 return 202, {"job": job}

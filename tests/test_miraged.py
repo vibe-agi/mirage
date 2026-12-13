@@ -227,6 +227,43 @@ def test_incremental_acceptance_and_rule_h_admission(env):
 
 # ---- 3. Atomic Multi-Spark Recipe Switching & Automatic Rollback ----
 
+def test_native_unit_follows_cluster_name_and_repairs_old_default(env):
+    daemon, _fake, _clock, cluster = env
+    rid = "deepseek-v41-1017"
+    expected = f"mirage-{cluster['name']}.service"
+    assert cluster["unit"] == expected
+    daemon.models.update_recipe_component(rid, deploy_patch={"unit": "mirage-tp4-" + cluster["name"] + ".service"})
+    daemon.models.seed_defaults(cluster)
+    assert daemon.models.get_recipe(rid)["deploy"]["unit"] == expected
+    daemon.models.update_recipe_component(rid, deploy_patch={"unit": "custom.service"})
+    daemon.models.seed_defaults(cluster)
+    assert daemon.models.get_recipe(rid)["deploy"]["unit"] == "custom.service"
+
+
+def test_switch_rechecks_busy_at_dispatch_and_kv_restart_requires_nvme(env):
+    daemon, fake, _clock, _cluster = env
+    job = daemon.activate_recipe("glm53-fp8")
+    daemon.health.latest["active"] = 1
+    assert daemon.jobs.dispatch_once() == 1
+    daemon.jobs._active_threads[job["job_id"]].join(3)
+    cur = daemon.jobs.get(job["job_id"])
+    assert cur["state"] == "failed" and "in flight" in cur["error"]
+    assert fake.active_recipe()["recipe_id"] == "deepseek-v41-1017"
+    daemon.health.latest["active"] = 0
+    with pytest.raises(RuntimeError, match="NVMe"):
+        daemon.maintenance_restart_kv()
+
+
+def test_kv_flush_timeout_does_not_claim_success(env):
+    daemon, fake, clock, _cluster = env
+    daemon.runtime.sleep = clock.advance
+    fake.nvme_metrics = {"nvme_cache": {"enabled": True, "pending": 2, "worker_pending": 1}}
+    logs = []
+    with pytest.raises(RuntimeSwitchError, match="pending"):
+        daemon.runtime.wait_nvme_kv_flush(logs.append, timeout_s=1, required=True)
+    assert not any("ready on disk" in line for line in logs)
+
+
 def test_recipe_activation_and_automatic_rollback(env):
     daemon, fake, _clock, _cluster = env
     daemon.jobs.start()

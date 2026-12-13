@@ -129,6 +129,7 @@ class _StreamMetricsTracker:
         self._buf = bytearray()
         self.model: str = ""
         self.t_first_token: float | None = None
+        self.t_last_token: float | None = None
         self.prompt_tokens: int = 0
         self.cached_tokens: int = 0
         self.generated_tokens: int = 0
@@ -153,41 +154,48 @@ class _StreamMetricsTracker:
     def response_text(self) -> str:
         return "".join(self._text_parts)
 
-    def feed(self, chunk: bytes) -> None:
-        if not chunk:
-            return
+    def feed(self, chunk: bytes) -> bytes:
+        """Observe full SSE lines and forward only their public fields."""
         self._buf.extend(chunk)
+        out = bytearray()
         while True:
             idx = self._buf.find(b"\n")
             if idx < 0:
-                break
-            raw_line = bytes(self._buf[:idx])
+                return bytes(out)
+            raw_line = bytes(self._buf[:idx + 1])
             del self._buf[: idx + 1]
-            self._handle_line(raw_line)
+            out.extend(self._handle_line(raw_line))
 
-    def finalize(self) -> None:
-        if self._buf:
-            self._handle_line(bytes(self._buf))
-            self._buf.clear()
+    def finalize(self) -> bytes:
+        tail = bytes(self._buf)
+        self._buf.clear()
+        return self._handle_line(tail)
 
     def _mark_first_token(self) -> None:
+        self.t_last_token = self._clock()
         if self.t_first_token is None:
-            self.t_first_token = self._clock()
+            self.t_first_token = self.t_last_token
 
-    def _handle_line(self, raw_line: bytes) -> None:
+    def _handle_line(self, raw_line: bytes) -> bytes:
         line = raw_line.strip()
         if not line or not line.startswith(b"data:"):
-            return
+            return raw_line
         payload = line[5:].strip()
         if not payload or payload == b"[DONE]":
-            return
+            return raw_line
         try:
             obj = json.loads(payload.decode("utf-8", errors="replace"))
         except ValueError:
-            return
+            return raw_line
         if not isinstance(obj, dict):
-            return
+            return raw_line
+        self._observe_event(obj)
+        if _strip_spec(obj):
+            ending = raw_line[len(raw_line.rstrip(b"\r\n")):]
+            return b"data: " + json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode() + ending
+        return raw_line
 
+    def _observe_event(self, obj: dict[str, Any]) -> None:
         if obj.get("model") and not self.model:
             self.model = str(obj["model"])
 
@@ -340,6 +348,16 @@ def _extract_json_usage(endpoint: str, payload: dict[str, Any]) -> tuple[str, in
         cached = usage.get("cached_tokens") or 0
     pt_i = max(0, int(pt))
     return model, pt_i, max(0, min(pt_i, int(cached))), max(0, int(ct))
+
+
+def _strip_spec(payload: dict[str, Any]) -> bool:
+    changed = False
+    for obj in (payload, payload.get("message"), payload.get("response")):
+        usage = obj.get("usage") if isinstance(obj, dict) else None
+        if isinstance(usage, dict) and "mirage_spec" in usage:
+            del usage["mirage_spec"]
+            changed = True
+    return changed
 
 
 def _extract_mirage_spec(payload: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -540,6 +558,7 @@ def compute_speed_metrics(
     t_start: float,
     t_first_token: float | None,
     t_end: float,
+    t_last_token: float | None = None,
 ) -> tuple[float | None, float | None, float | None, float | None, float]:
     """Compute `(ttft_s, tpot_ms, decode_tok_s, prefill_tok_s, total_s)` cleanly."""
     total_s = max(1e-6, t_end - t_start)
@@ -551,27 +570,20 @@ def compute_speed_metrics(
     uncached = max(0, prompt_tokens - cached_tokens)
     if is_stream and t_first_token is not None:
         ttft_s = max(1e-4, t_first_token - t_start)
-        decode_s = max(0.0, t_end - t_first_token)
+        # A buffered tool call may deliver every token in one delta. The
+        # interval until EOF measures transport teardown, not generation.
+        decode_s = max(0.0, (t_last_token if t_last_token is not None else t_end) - t_first_token)
         if generated_tokens >= 2 and decode_s >= 0.005:
             decode_tok_s = round((generated_tokens - 1) / decode_s, 3)
             tpot_ms = round((decode_s * 1000.0) / (generated_tokens - 1), 3)
-        elif generated_tokens >= 1 and total_s >= 0.005:
-            decode_tok_s = round(generated_tokens / total_s, 3)
-            tpot_ms = round((total_s * 1000.0) / generated_tokens, 3)
-        if ttft_s >= 0.005:
-            if uncached >= 8:
-                prefill_tok_s = round(uncached / ttft_s, 2)
-            elif prompt_tokens >= 8:
-                prefill_tok_s = round(prompt_tokens / ttft_s, 2)
+        if ttft_s >= 0.005 and uncached >= 8:
+            prefill_tok_s = round(uncached / ttft_s, 2)
         ttft_s = round(ttft_s, 4)
     else:
         if generated_tokens <= 1 and generated_tokens > 0:
             ttft_s = round(total_s, 4)
-            if total_s >= 0.005:
-                if uncached >= 8:
-                    prefill_tok_s = round(uncached / total_s, 2)
-                elif prompt_tokens >= 8:
-                    prefill_tok_s = round(prompt_tokens / total_s, 2)
+            if total_s >= 0.005 and uncached >= 8:
+                prefill_tok_s = round(uncached / total_s, 2)
         if generated_tokens >= 1 and total_s >= 0.005:
             decode_tok_s = round(generated_tokens / total_s, 3)
             tpot_ms = round((total_s * 1000.0) / generated_tokens, 3)
@@ -661,6 +673,8 @@ class GatewayState:
     ) -> str:
         req_id = f"req-{uuid.uuid4().hex[:10]}"
         with self._lock:
+            if self.daemon.switching.is_set():
+                return ""
             self._in_flight[req_id] = {
                 "req_id": req_id,
                 "tenant_id": tenant_id,
@@ -1021,6 +1035,9 @@ def make_gateway_server(
                     stream=is_stream,
                     client_ip=self._client_ip(),
                 )
+                if not req_id:
+                    self._send_client_error(endpoint, 503, "Model switch in progress. Please retry shortly.")
+                    return
 
             conn: http.client.HTTPConnection | None = None
             resp: http.client.HTTPResponse | None = None
@@ -1031,6 +1048,7 @@ def make_gateway_server(
             cached_toks = 0
             gen_toks = 0
             t_first_tok: float | None = None
+            t_last_tok: float | None = None
             mirage_spec: dict[str, Any] | None = None
             resp_text = ""
             headers_sent = False
@@ -1050,6 +1068,7 @@ def make_gateway_server(
                     generated_tokens=gen_toks,
                     t_start=t_start,
                     t_first_token=t_first_tok,
+                    t_last_token=t_last_tok,
                     t_end=t_end,
                 )
                 recorded_decode_tok_s = decode_tok_s
@@ -1146,6 +1165,8 @@ def make_gateway_server(
                     headers_sent = True
 
                     def _write_chunk(data: bytes) -> None:
+                        if not data:
+                            return
                         self.wfile.write(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
 
                     def _client_disconnected() -> bool:
@@ -1250,19 +1271,17 @@ def make_gateway_server(
                             last_activity = gw._perf()
                             if adapter is not None:
                                 for ev in adapter.feed(chunk):
-                                    tracker.feed(ev)
-                                    _write_chunk(ev)
+                                    _write_chunk(tracker.feed(ev))
                                 self.wfile.flush()
                             else:
-                                tracker.feed(chunk)
-                                _write_chunk(chunk)
+                                _write_chunk(tracker.feed(chunk))
                                 self.wfile.flush()
                         if status_str == "ok":
                             if adapter is not None:
                                 for ev in adapter.finalize():
-                                    tracker.feed(ev)
-                                    _write_chunk(ev)
+                                    _write_chunk(tracker.feed(ev))
                                 self.wfile.flush()
+                            _write_chunk(tracker.finalize())
                             self.wfile.write(b"0\r\n\r\n")
                             self.wfile.flush()
                     except (BrokenPipeError, ConnectionResetError, OSError):
@@ -1292,6 +1311,7 @@ def make_gateway_server(
                         cached_toks = min(prompt_toks, tracker.cached_tokens) if prompt_toks > 0 else tracker.cached_tokens
                         gen_toks = tracker.generated_tokens if tracker.has_exact_usage else tracker._delta_chunks
                         t_first_tok = tracker.t_first_token
+                        t_last_tok = tracker.t_last_token
                         mirage_spec = (
                             adapter.mirage_spec
                             if (adapter is not None and adapter.mirage_spec is not None)
@@ -1331,6 +1351,8 @@ def make_gateway_server(
                             jdoc = json.loads(raw_body.decode("utf-8", errors="replace"))
                             if isinstance(jdoc, dict):
                                 mirage_spec = _extract_mirage_spec(jdoc)
+                                if _strip_spec(jdoc) and not translate_anthropic:
+                                    raw_body = json.dumps(jdoc, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                                 if learning_mode != "off":
                                     resp_text = _extract_json_response_text(
                                         "/v1/chat/completions" if translate_anthropic else endpoint,

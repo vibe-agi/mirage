@@ -4,17 +4,17 @@
 
 **专为多机 NVIDIA DGX Spark（GB10 / Blackwell `sm_121`，512 GiB 统一内存）打造的高效私有 MoE 推理引擎、多租户 OpenAI/Anthropic 网关、零依赖统一控制面与无损自进化运行时。**
 
-1.1T 全内存驻留 · 1M 超长上下文 · 无交换机环形 RDMA/NCCL TP4 · 原生 EXL3（`sm_121`） · 无损自进化（M1–M4 / S1–S4） · 多租户用量与省钱账本 · `< 10 MB/天` NVMe 寿命保护
+1.1T 全内存驻留 · 1M 超长上下文 · 双轨 Ring-RoCE / NCCL TP4 · 原生 EXL3（`sm_121`） · 无损自进化（M1–M4 / S1–S4） · 多租户用量与省钱账本 · NVMe 写入监控
 
 ---
 
 ## 三条核心工程铁律
 
-Mirage 的每一项优化均在离线单测与 4× DGX Spark 真机上严格遵守以下三条红线：
+以下目标用于评估运行时优化。实测结果取决于配方、并发和请求内容。
 
 1. **绝不降智（Zero Intelligence Degradation）**：推理与自进化全程保持目标模型主权重 **100% 冻结**；所有投机草稿 token（DSpark / DFlash2 / 后缀记忆 / M3 适配器）均由冻结目标模型严格校验。Usage-Aware 混合精度 EXL3 将高频热专家从 `3 → 4 bpw` 升精，仅对极冷长尾专家（`< 5%` 流量）降位宽压缩，**0 专家硬裁剪**。
 2. **只提速不降速（`>= 1.00×`）**：任何省内存或自进化机制若导致 Decode 或 Prefill 掉速均不予上线。在 4× GB10 已可全内存驻留的场景下（Ergo 1.1T 单层 Decode 仅 `0.57–1.45 ms`），默认禁用会引起掉速的 NVMe 专家换页，优先采用常驻混合精度 EXL3 与零显存自适应投机。
-3. **压降内存与保护硬件寿命**：通过 `M1 IDX_RING`、FP8 1M KV 与 S3.2 混合精度 EXL3 系统性释放内存余量；支持维护重启自动保留 NVMe KV 缓存、闭环 GPU 温控守护（主板 `<= 89°C`），以及纯内存环形监控缓冲将 SSD 日写盘从 `~48 GB/天` 压降至 **`< 10 MB/天`**。
+3. **内存和硬件寿命**。模型切换前检查内存预算，运行时跟踪各节点可用内存。主板目标温度为 89°C，控制面写入目标为每天低于 10 MB。请以实测温度和进程写入量判断是否达标。
 
 ---
 
@@ -24,14 +24,65 @@ Mirage 的每一项优化均在离线单测与 4× DGX Spark 真机上严格遵�
 
 | 模型（客户端母体别名） | 推理引擎与量化配方 | 单卡显存占用 | 上下文与并发 | 真机实测性能与核心特性 |
 | :--- | :--- | :---: | :---: | :--- |
-| **Amazon Ergo 1.1T**（`ergo`） | Mirage 定制 `dgpp-serve` 0.3.4（Switchless-Ring NCCL）· EXL3 `3.08 bpw` + 39 层 6-bit 无重量化拼接（`ergo-uncensored-308`）或原版（`ergo-exl3-308`） | `102.55 GiB` 权重 · `8.6 GiB` FP8 KV · `0.54 GiB` DSpark 4-bit | **1M ctx**（`1,048,576`）· 2 并发（S3.2 混合精度可扩至 `6–8` 并发） | **39.2 s** 驻留缓存热启动 · **`44.2 tok/s`** C1 贪心解码（`4.20 tok/pass`）· **`41.9 tok/s`** C2 聚合吞吐（JSON + 中文混跑）· **S4.3-A** 零显存自适应投机（在线 Platt 校准 + 按并发分桶 `lambda` + MoE 次线性行开销）· **M3** 零显存 DSpark 适配器热切（真机 **`30.3 µs`**，100% Bit-Exact）· **M2** 跨会话后缀记忆 · **NVMe KV 持久化** · 支持 **512 个工具**（适配 Claude Code MCP）· **S3.1/S3.2** 63×256 MoE 路由遥测与 `2/3/4/5/6/8-bit` 每专家混合精度（`2.70 bpw` 单卡净省 **`11.97 GiB`**） |
-| **GLM-5.3-Flash**（`glm-5.3-flash`） | Mirage 原生 TP4 CUDA 引擎（`runtime/backends/glm53_flash`）· ModelOpt **FP8**（`glm53-fp8`）与 **NVFP4**（`glm53-nvfp4-2x1m`） | `72.0 GiB`（FP8）· `44.0 GiB`（NVFP4）· `1.8 GiB` DFlash2 | **`2×1M` 双槽**（每槽 `12.57 GiB` KV） | 线上 FP8 解码 **`46.1–72.8 tok/s`**（Top-1 一致率对比 sglang：FP8 `98.9%` / NVFP4 `97.6%`）· **Grouped-MoE Prefill 加速 `3.02×`**（7K prompt `137 → 415 tok/s`，HTTP 实测 TTFT `45.10s → 19.06s`）· **M1 `IDX_RING`** 每槽每卡位级无损省 **`5.93 GiB`** · **`coolidle`** 空闲降耗（CPU `1,100% → 0.2%`，整机 `11–17 W`）· 原生视觉塔 · 温控守护稳压主板 `<= 89°C` |
-| **DeepSeek-V4.1-Flash**（`deepseek-v4.1-flash`） | **原生 TP4**（`deepseek-v41-1017`，原生 MXFP4 + `197 GiB` NVMe Engram + DSpark H8 + Rust 前端）**或** **`dgpp-serve` EXL3 `3.5 bpw`**（`dsv41-exl3-35`） | `69.5 GiB`（EXL3 3.5）· `24 GiB` BF16 KV | **1M ctx** · 最高 **16 并发**（EXL3） | 原生 TP4（1/2/4/8 台 Spark `13/13` 字节级一致）：4 机中位 **`65.6 tok/s`** / 代码 **`76.2 tok/s`**（2 机 NVMe 换页 `5.6 tok/s`，1 机 `2.75 tok/s`）· EXL3 `3.5 bpw`：内置 DSpark H5 + `lookup_draft` + `/data/dgpp-nvme-cache/dsv41` + S4.3-A 调度 |
+| **Amazon Ergo 1.1T**（`ergo`） | Mirage 定制 `dgpp-serve` 0.3.4（Ring-RoCE / NCCL）· EXL3 `3.08 bpw` + 39 层 6-bit 无重量化拼接（`ergo-uncensored-308`）或原版（`ergo-exl3-308`） | `102.55 GiB` 权重 · `8.6 GiB` FP8 KV · `0.54 GiB` DSpark 4-bit | **1M ctx**（`1,048,576`）· 2 并发（S3.2 混合精度可扩至 `6–8` 并发） | **39.2 s** 驻留缓存热启动 · **`44.2 tok/s`** C1 贪心解码（`4.20 tok/pass`）· **`41.9 tok/s`** C2 聚合吞吐（JSON + 中文混跑）· **S4.3-A** 零显存自适应投机（在线 Platt 校准 + 按并发分桶 `lambda` + MoE 次线性行开销）· **M3** 零显存 DSpark 适配器热切（真机 **`30.3 µs`**，100% Bit-Exact）· **M2** 跨会话后缀记忆 · **NVMe KV 持久化** · 支持 **512 个工具**（适配 Claude Code MCP）· **S3.1/S3.2** 63×256 MoE 路由遥测与 `2/3/4/5/6/8-bit` 每专家混合精度（`2.70 bpw` 单卡净省 **`11.97 GiB`**） |
+| **GLM-5.3-Flash**（`glm-5.3-flash`） | Mirage 原生 TP4 CUDA 引擎（`runtime/backends/glm53_flash`）· ModelOpt **FP8**（`glm53-fp8`）与 **NVFP4**（`glm53-nvfp4-2x1m`） | `72.0 GiB`（FP8）· `44.0 GiB`（NVFP4）· `1.8 GiB` DFlash2 | **`2×1M` 双槽**（每槽 `12.57 GiB` KV） | 线上 FP8 解码 **`46.1–72.8 tok/s`**（Top-1 一致率对比 sglang：FP8 `98.9%` / NVFP4 `97.6%`）· **Grouped-MoE Prefill 加速 `3.02×`**（7K prompt `137 → 415 tok/s`，HTTP 实测 TTFT `45.10s → 19.06s`）· **M1 `IDX_RING`** 每槽每卡位级无损省 **`5.93 GiB`** · **`coolidle`** 空闲降耗（CPU `1,100% → 0.2%`，整机 `11–17 W`）· 原生视觉塔 · 温控守护（`89°C` 目标 + 5 秒早切限频） |
+| **DeepSeek-V4.1-Flash**（`deepseek-v4.1-flash`） | **`dgpp-serve` Ring-RoCE MXFP4**（`dsv41-mxfp4-uncensored`）**或** **EXL3 `3.5 bpw`**（`dsv41-exl3-35`）**或** **原生 TP4**（`deepseek-v41-1017` + `197 GiB` NVMe Engram + Rust 前端） | `69.5 GiB`（EXL3 3.5）· `24 GiB` BF16 KV | **1M ctx** · 最高 **16 并发**（EXL3） | Wave-2 `dgpp-serve` Ring-RoCE MXFP4：**`113.86 tok/s`** C1（`THINK=OFF`）/ **`102.94 tok/s`**（`THINK=ON`）/ **`149.90 tok/s`** C4 聚合 / **`3,502.6 tok/s`** 冷 Prefill · 原生 TP4（1/2/4/8 台 Spark `13/13` 字节级一致）：4 机中位 **`65.6 tok/s`** / 代码 **`76.2 tok/s`** · EXL3 `3.5 bpw`：内置 DSpark H5 + `lookup_draft` + `/data/dgpp-nvme-cache/dsv41` + S4.3-A 调度 |
 | **原生 EXL3 Kernel（`sm_121`）** | 独立 C++20 / Blackwell CUDA（`runtime/experiments/exl3`） | `1.0–8.0 bpw` | — | ExLlamaV3 `16×16` Circular Trellis + `fwht128` + `mul1`/`mcg`/`3inst` 码本 · GB10 CUDA 实测 **`12/12`** 全过（相对 CPU 最大误差 `1.49e-8 .. 1.86e-8`） |
 
 ---
 
-## 真实生产实战数据
+## 2026-12-12 四机复测
+
+在四台 GB10 上使用 `2e80477` 的 Ring-RoCE 配方，向 rank 0 顺序发送同一份合成 Python 代码。两种模型分词不同。每行各测一次冷请求和一次完全相同的重放，温度为 0。冷请求只生成 1 个 token，缓存命中为 0。Prefill 速率按引擎计算的 token 数和耗时计算，首字时间按客户端收到首个非空增量计算。
+
+| 配方 | 冷输入 | 冷 Prefill | 冷首字 | 重放命中 | 重放首字 |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| Ergo EXL3 3.08 | 34,705 | 553.6 tok/s | 62.721 s | 34,699 | 0.182 s |
+| DeepSeek V4.1 MXFP4 | 26,081 | 3,502.6 tok/s | 7.473 s | 25,984 | 0.234 s |
+
+**Claude Code 多轮复用**。在同一组四机服务上，用改动前后的转换器各构造两轮请求。两轮的 `cch` 不同。原先第二轮 7,894 个 token 全需重算，首字 13.793 秒。转换器现在仅从系统提示开头移除匹配 Claude Code 格式的计费元数据。第二轮 7,858 个 token 中命中 7,833 个，首字 0.356 秒。这是前缀复用的收益，首次冷请求仍需完整 Prefill。
+
+**Ergo 1M 双槽实验**。在测试容器上设置 `DGPP_ERGO_LAZY_KV=1` 可启用按需分配，默认关闭。保留完整地址空间、FP8 格式和整池准入预算，先为 12,288 / 16,384 个块分配 K/V 数据页，节约 2 GiB。两槽和前缀共享同一池。超过 786,432 个已预留 token 后，按 32,768 个 token 为单位追加，进程内保留已分配页。满池时不再节省内存。独立 GB10 测试覆盖了双槽扩到 1M、最后一块读写和图重放，一次补足 2 GiB 约耗时 75 ms。
+
+四机对照使用 6 个相同的贪心请求，输出文本逐条一致。每 5 秒采样一次，现有版与候选版的节点最低可用内存分别为 0.05 / 1.71 GiB，推理进程最大 swap 约 101 / 0 MiB。三次 7,594 token 冷请求的 Prefill 中位数为 564.4 / 570.3 tok/s。另一次 34,702 token 冷请求的首字为 61.652 / 61.151 秒。候选为原生构建 `0d3cfb2eae37`，实测主板峰值 90.8°C。该对照用于评估内存压力，未验证持续满上下文时的性能。
+
+候选版重启后接回原版写入的 10/10 条 NVMe 缓存，重放时命中 34,696 / 34,702 个 token，首字 0.383 秒，贪心输出文本相同。另用 786,432 token 的诊断池在 rank 0 采集 Nsight Systems 剖面，Prefill 阶段 NCCL 占内核累计时间约 47%，分组 EXL3 MoE 矩阵乘法占 29%。强制使用 NCCL Simple 后，中位数从 570.3 变为 571.0 tok/s，因此保留默认协议选择。
+
+### 2026-12-12 至 13 日新环路验收
+
+在双轨直连环上使用 `1718820bde02`，四台 `ergo-uncensored-308` 容器均启用 `DGPP_ERGO_LAZY_KV=1`。部署脚本默认保持关闭。通过正式网关发送两轮合成代码请求，两轮的 Claude Code 计费头不同。
+
+| 请求 | 输入 token | KV 命中 | 实际重算 | 首字 |
+| :--- | ---: | ---: | ---: | ---: |
+| 首轮 | 31,433 | 0 | 31,433 | 55.427 s |
+| 追加问题 | 31,457 | 31,434 | 23 | 0.402 s |
+
+启动时四台均恢复 11 条 NVMe 缓存。另一次短请求将全池预留量推到 13,027 块，跨过初始 12,288 块边界。每 4 秒采样，最低可用内存 1.46 GiB，推理进程 swap 为 0。两组固定输入在同一环路上切换分配策略前后的贪心输出文本一致。该测试覆盖预留扩容，完整 1M 输入的持续负载仍待验证。
+
+**监控存储**。从 schema 6 起，新的 1 分钟和 5 分钟汇总按列无损压缩并追加到 `telemetry_blocks`。原 `t1`、`t2` 保留到各自过期。请用 `/api/telemetry/series` 查询跨版本历史。用 365,340 条真实汇总在内存文件系统回放，包含 WAL 和检查点的 SQLite 写入从 516.39 MB 降到 6.31 MB。8 条全天曲线查询由 5.7 ms 增至 22.5 ms。整日控制面写入还取决于请求和运维活动。
+
+### 2026-12-13 Ergo 长提示和代码编辑实测
+
+四台 GB10 运行 `ergo-uncensored-308`，保留 1M 上下文、双槽和按需分配 KV。用隔离的 12 GiB 磁盘缓存，逐个发送合成请求，对比 `1718820bde02` 与 `ca0fa6d1b93a`。新版在 Prefill 尾块不能均分时省去一次重复归约，保持环路顺序，让两个 PCI 域分担大块通信。4,096 token 窗口内的局部修改优先由 DSpark 提议，远处的复制和完整匹配 64 token 后缀的连续复制仍可查历史。目标模型按 1、4 或 7 的深度验证草稿。
+
+| 指标 | 原版 | 新版 |
+|---|---:|---:|
+| 31,282 token 冷 Prefill | 565.3 tok/s | 659.9 tok/s |
+| 冷请求 / 重放首字 | 55.368 / 0.171 秒 | 47.438 / 0.181 秒 |
+| 11 个单并发任务合计 Decode | 42.1 tok/s | 44.9 tok/s |
+| 函数改名 / 生成补丁 | 48.7 / 46.3 tok/s | 65.9 / 63.1 tok/s |
+
+两次重放均命中 31,276 token。Decode 按各请求扣除首个 token 后的 2,773 个 token 除以引擎总步耗时计算。11 个任务及长提示冷、热两次请求的贪心文本均一致。每项在温控开启时各测一次，收益随任务变化，近距离逐字复制从 70.7 降到 68.4 tok/s。改变验证深度时请核对[旧缓存设置](docs/QUICKSTART.md)。
+
+### 在 Spark 上增量编译
+
+使用已应用 [Mirage 补丁](runtime/experiments/ergo/patches/dgpp-switchless-nccl.patch) 的 dgpp `8bb8791` 源码目录。在本机执行下列命令，首次同步源码，后续复用同一台 Spark 上的 CMake 构建目录。脚本只编译，输出二进制路径和 SHA-256，视频解码默认关闭。首次完整构建期间请在编译节点预留内存，单个 CUDA 编译进程实测占用约 7.5 GiB。
+
+```bash
+runtime/experiments/ergo/scripts/build_dgpp_native.sh mirage@node-3 /path/to/patched-dgpp
+```
+
+## 历史生产数据（早于 Wave-2）
 
 以下为 4× NVIDIA DGX Spark（GB10）生产集群上 `miraged` 真实记录的日常多轮 **Claude Code** 长上下文编码流量汇总（累计 **`849` 次请求**、**`201.86M` 总 Tokens**、**平均单次上下文约 `~237K` Tokens**）：
 
@@ -44,7 +95,7 @@ Mirage 的每一项优化均在离线单测与 4× DGX Spark 真机上严格遵�
 
 - **KV 缓存复用与维护重启连续性**：实测 `98.82%` 缓存命中率直接免去近 `1.99 亿` Token 重复计算（仅 KV 缓存复用即省 `$37.08`；该窗口内等效 Claude Sonnet `$29.66` / Claude Opus `$59.32`）。Ergo 1.1T 维护重启借助驻留缓存仅需 **`39.2 s`**（CUDA Graph 捕获 `1.26 s`），NVMe KV 实测 **`10/10` 条（`1.77 GiB`）自动继承**。
 - **零显存热切与多机位级一致**：M3 租户级 DSpark 适配器真机热切耗时 **`30.3 µs`**（Arm A/B 100% Bit-Exact）；DeepSeek-V4.1-Flash 原生 TP4 在 1/2/4/8 台 Spark 实测 **`13/13` 字节级一致**（4 机中位 `65.6 tok/s` / 代码 `76.2 tok/s`，`44/44` 组 Claude CLI 会话完全一致）。
-- **极限热稳定性、低功耗与 SSD 寿命**：连续 `22.6` 分钟不间断 `97K`-token 压测，闭环温控稳压主板 **`<= 89°C`** 且 **0 次过热关机**（仅 `-6%` 频率让步）；`coolidle` 将空闲 CPU 从 **`1,100%` 压至 `0.2%`**（整机 `11–17 W`）；`miraged`（`low` 写盘档）常驻约 **`38–40 MiB`**，内存缓冲 `25,480` 条 10 秒实时点（原始 `t0` 写盘 `0` 行，进程累计写入仅 `5.65 MB`，较未保护前 `~48 GB/天` 降幅超 4,800 倍）。
+- **温控与写盘（升级前基线）**。2026-12-12 升级前复核（早于 5 秒早切限频与 Schema 6 `telemetry_blocks` 上线）时，旧版纯 30 秒均值温控下过去 24 小时主板最高采样为 91.5°C；控制面在 `low` 档运行约 57 小时累计进程写入 2.12 GB（折合约 0.89 GB/天，含 SQLite WAL 与检查点）。上述两项均已通过新版 5 秒早切限频温控与 Schema 6 列压缩块存储解决。
 
 ---
 
@@ -59,12 +110,12 @@ flowchart TB
         GW["多租户流式 API 网关 (:18970)\nSHA-256 鉴权 · OpenAI & Anthropic 透明互转\n前缀 KV 键锚定 · 计费折算与 TTFT/TPOT 测速"]
         STUDIO["Mirage Studio 控制台 (:18980)\n总览 · 模型 · 用量与密钥 · 任务 · 自进化 · 运维"]
         EVO["自进化与混合精度重打包引擎\nM1 TraceVault · KV-Safe 经验库 · 轨迹级 RSI\nM3/M4 配对回放 · S3.1 路由遥测 · S3.2 EXL3 重打包"]
-        DB[("SQLite WAL + 6h 内存环\nNVMe 寿命保护 (<10 MB/天)")]
+        DB[("SQLite WAL + 6h 内存环\n进程写入监控")]
     end
 
     subgraph CLUSTER["4× NVIDIA DGX Spark GB10 集群（512 GiB 统一内存 · 200GbE RDMA/NCCL）"]
         R0["Rank 0 推理前端 (:18971)\nOpenAI + Anthropic + 内部自进化/遥测接口"]
-        DGPP["dgpp-serve 0.3.4（Switchless-Ring NCCL）\nErgo 1.1T（3.08bpw / 混合精度）· DeepSeek-V4.1 EXL3\nS2 前缀共享与 NVMe KV · M2 后缀记忆 · M3 热切 · S4.3-A"]
+        DGPP["dgpp-serve 0.3.4（双轨 Ring-RoCE / NCCL）\nErgo 1.1T（3.08bpw / 混合精度）· DeepSeek-V4.1 MXFP4 & EXL3\nS2 前缀共享与 NVMe KV · M2 后缀记忆 · M3 热切 · S4.3-A"]
         NATIVE["Mirage 原生 TP4 引擎\nGLM-5.3-Flash（FP8/NVFP4 2×1M + DFlash2 + coolidle）\nDeepSeek-V4.1-Flash（MXFP4 + Engram + Rust 前端）"]
     end
 
@@ -88,7 +139,7 @@ flowchart TB
 - **母体模型别名路由**：Claude Code / Codex 等客户端只需固定填写官方基础模型名（`ergo`、`glm-5.3-flash`、`deepseek-v4.1-flash`），底层量化版本与模型切换全部在 Studio 网页完成（4 机原子切换 + 内存准入校验 + 故障自动回滚）。
 - **OpenAI + Anthropic 双协议全兼容**：统一对外提供 `/v1/chat/completions`、`/v1/completions`、`/v1/responses`、`/v1/models` 以及 Anthropic `/v1/messages`、`/v1/messages/count_tokens`，对仅支持 OpenAI 的后端自动完成流式、思考块与工具调用的透明互转（`anthropic_compat.py`）。
 - **多用户用量、测速与省钱账本**：个人 `sk-mirage-...` Token 仅存 SHA-256 摘要，精准统计按用户/按模型的 Prompt / KV 缓存命中率 / Output Tokens、Decode `tok/s`（均/P50/P95）、Prefill `tok/s`、TTFT、TPOT 及按官网定价折算的等效 API 节省金额（`pricing.py`）。
-- **NVMe 寿命保护与一键 KV 维护重启**：10 秒级高频监控走 6 小时内存环（0 写盘），提供 4 档写盘控制（默认 `low`，日写入 `< 10 MB/天`）；控制台一键执行“保留上下文重启”，重启后自动继承热 KV 缓存、免重算长 Prefill。
+- **写入监控与 KV 维护重启**。10 秒遥测保留在 6 小时内存环内，`low` 档每 10 分钟写入聚合数据。Studio 展示实测进程写入量。维护重启会核对缓存绑定和恢复条数，默认保留其他目录。
 
 ### 2. 全栈无损自进化与推理加速体系（M1–M4 + S1–S4）
 
@@ -97,7 +148,7 @@ flowchart TB
 | **M1** | 脱敏 `TraceVault` 轨迹采集 + KV 安全租户经验库（`session_playbook_pins`） | 冻结 | `0 B` | 会话首轮锁定版本，0% KV 缓存失效；租户隔离（`off`/`isolated`/`shared`） |
 | **M2** | `dgpp-serve` 跨会话、按租户隔离的持久化后缀记忆（`<= 8` 租户、`<= 131K` tok/租户） | 冻结 | `0 B` | 100% 目标模型校验位级一致；TP4 日志锁步同步 |
 | **M3 / M4** | 零显存租户级 DSpark 运行时适配器（`M3DA` v1、`< 0.2 ms` 热切、C++20 离线 Draft-OPD 训练器）+ 真实配对回放门禁与自动回滚 | 冻结 | `0 B` | 0 CUDA Graph 重捕获；真机实测 `30.3 µs` 热切，Arm A/B 输出完全一致 |
-| **S2** | 网关自动锚定系统提示 + 工具头 `prompt_cache_key` + `dgpp-serve` 子代理冷头合并与 NVMe 恢复优先唤醒 | 冻结 | `0 B` | 不改动任何提示词 token，大幅压降并发与子代理冷启动 Prefill |
+| **S2** | 网关自动锚定系统提示 + 工具头 `prompt_cache_key` + `dgpp-serve` 子代理冷头合并与 NVMe 恢复优先唤醒 | 冻结 | `0 B` | 协议转换时排除 Claude Code 的请求计费头，保留系统指令和用户正文 |
 | **S3.1 / S3.2** | 零开销 63×256 MoE 路由遥测 + 收敛/漂移门禁 + `O(4 MiB)` 流式混合精度 EXL3 重打包与四元组校验（`exl3_repack.py`）+ `2/3/4/5/6/8-bit` 混合算子 | 重打包（`4/3/2 bpw`） | **净省 `11.97 GiB/卡`** | 热 Top-20% 专家升至 `4 bpw`，0 专家删除，均匀包 `resident_image_key` 字节兼容 |
 | **S4.1 / S4.2** | 多轮因果轨迹复盘 `TrajectoryRSIEngine`（中英纠偏提取、极性冲突检测、Dream-RSI 留出回放门禁）+ 空闲自动 RSI 与 30 天过期规则清理 | 冻结 | `0 B` | 会话锁版本无痛上线，空库零无效轮询 |
 | **S4.3-A** | 在线条件 Platt 置信度校准 + 按并发分桶 `lambda` EWMA + MoE 专家重叠次线性行开销 + 可选 DSpark `markov_select` 帧内早停 | 冻结 | `0 B` *（核心 3 项）* | TP4 确定性 IEEE-754 双精度计算，100% Bit-Exact，全部参数默认关闭按需启用 |

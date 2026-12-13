@@ -1,0 +1,63 @@
+--- a/src/graph/connect.cc
++++ b/src/graph/connect.cc
+@@ -89,17 +89,60 @@
+   }
+   memcpy(comm->nvlsHeads, topoRanks->nvlsHeads, sizeof(int) * topoRanks->nvlsHeadNum);
+
++  return ncclSuccess;
++}
++
++// The Mirage switchless build disables non-ring transports. Each node
++// hosts one TP rank. Cabling can change independently of shard placement.
++extern int64_t ncclParamSwitchlessRingOnly();
++
++static ncclResult_t switchlessOrder(int order[4], bool* active) {
++  *active = false;
++  const char* path = ncclGetEnv("NCCL_SWITCHLESS_RING_FILE");
++  if (!path) path = "/opt/tp4-nccl/lib/ring.order";
++  FILE* file = fopen(path, "r");
++  if (!file) {
++    if (errno == ENOENT) return ncclSuccess;
++    WARN("Cannot open switchless ring order %s", path);
++    return ncclSystemError;
++  }
++  char extra;
++  int count = fscanf(file, "%1d %1d %1d %1d %c", order, order + 1, order + 2, order + 3, &extra);
++  fclose(file);
++  unsigned seen = 0;
++  if (count == 4) {
++    for (int i = 0; i < 4; ++i)
++      if (order[i] >= 0 && order[i] < 4) seen |= 1u << order[i];
++  }
++  if (seen != 15) {
++    WARN("Invalid switchless ring order in %s, expected a permutation of ranks 0..3", path);
++    return ncclInvalidArgument;
++  }
++  *active = true;
++  INFO(NCCL_INIT, "Switchless rank cycle %d %d %d %d", order[0], order[1], order[2], order[3]);
+   return ncclSuccess;
+ }
+
+ static ncclResult_t connectRings(struct ncclComm* comm, int* ringRecv, int* ringSend, int* ringPrev, int* ringNext) {
+   int nChannels = comm->nChannels;
+   int nNodes = comm->nNodes;
++  bool custom = false;
++  int order[4] = {};
++  if (nNodes == 4 && comm->nRanks == 4 && ncclParamSwitchlessRingOnly()) {
++    NCCLCHECK(switchlessOrder(order, &custom));
++  }
+   for (int c = 0; c < nChannels; c++) {
+     int* recv = ringRecv + c * comm->nNodes;
+     int* send = ringSend + c * comm->nNodes;
+     int* prev = ringPrev + c * comm->nRanks;
+     int* next = ringNext + c * comm->nRanks;
++    if (custom) {
++      for (int i = 0; i < 4; ++i) {
++        prev[order[i]] = order[(i + 3) % 4];
++        next[order[i]] = order[(i + 1) % 4];
++      }
++      continue;
++    }
+     for (int n = 0; n < nNodes; n++) {
+       int recvRank = recv[n];
+       int prevSendRank = send[(n - 1 + nNodes) % nNodes];

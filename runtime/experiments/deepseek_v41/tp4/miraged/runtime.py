@@ -222,11 +222,11 @@ class ClusterRuntime:
             "skipped_no_slot": int(pc.get("skipped_no_slot") or 0),
         }
 
-    def wait_nvme_kv_flush(self, log_fn: Callable[[str], None], *, timeout_s: float = 20.0) -> dict[str, Any]:
+    def wait_nvme_kv_flush(
+        self, log_fn: Callable[[str], None], *, timeout_s: float = 20.0, required: bool = False,
+    ) -> dict[str, Any]:
         """Wait for any in-flight NVMe KV cache spills to finish flushing to disk before stopping."""
         m = self.nvme_kv_metrics()
-        if not m.get("supported") or not m.get("enabled"):
-            return m
         deadline = self.clock() + max(1.0, float(timeout_s))
         while (int(m.get("pending") or 0) > 0 or int(m.get("worker_pending") or 0) > 0) and self.clock() < deadline:
             log_fn(
@@ -237,7 +237,15 @@ class ClusterRuntime:
             m = self.nvme_kv_metrics()
             if not m.get("supported"):
                 break
-        if m.get("supported") and m.get("enabled"):
+        if not m.get("enabled"):
+            if required:
+                raise RuntimeSwitchError("NVMe KV cache is disabled or metrics unavailable")
+        elif int(m.get("pending") or 0) or int(m.get("worker_pending") or 0):
+            msg = f"NVMe KV flush timed out: pending={m.get('pending', 0)}/{m.get('worker_pending', 0)}"
+            if required:
+                raise RuntimeSwitchError(msg)
+            log_fn(msg)
+        else:
             used_gib = float(m.get("bytes_used") or 0) / float(1024 ** 3)
             log_fn(
                 f"NVMe KV cache ready on disk: {m.get('entries', 0)} entries ({used_gib:.2f} GiB), "
@@ -260,7 +268,8 @@ class ClusterRuntime:
             return None
         rc, out, _ = self.run(
             h0,
-            ["bash", "-c", f"docker logs {c0} 2>&1 | grep -oE '/data/dgpp-nvme-cache/([A-Za-z0-9_-]+/)?[0-9a-f]{{16}}/rank0\\.slab' | tail -n 1"],
+            ["bash", "-c", f"since=$(docker inspect -f '{{{{.State.StartedAt}}}}' {c0}) && "
+             f"docker logs --since \"$since\" {c0} 2>&1 | grep -oE '/data/dgpp-nvme-cache/([A-Za-z0-9_-]+/)?[0-9a-f]{{16}}/rank0\\.slab' | tail -n 1"],
             15,
         )
         if rc != 0 or not out:
@@ -280,7 +289,8 @@ class ClusterRuntime:
             metrics.get("supported")
             or (
                 isinstance(active_recipe, dict)
-                and any("dgpp" in str(c) or "ergo" in str(c) or "dsv41-exl3" in str(c) for c in containers)
+                and (deploy.get("metrics_path") == "/metrics/prometheus"
+                     or any("dgpp" in str(c) or "ergo" in str(c) or "dsv41-exl3" in str(c) for c in containers))
             )
         )
         active_binding = self.active_nvme_binding(active_recipe) if is_dgpp_running else None
@@ -305,7 +315,6 @@ class ClusterRuntime:
         all_bindings: dict[str, dict[str, Any]] = {}
         total_bytes_cluster = 0
         active_bytes_cluster = 0
-        stale_bytes_cluster = 0
         scan_errors = 0
         for h in hosts:
             sc = host_scans.get(h) or {}
@@ -320,8 +329,6 @@ class ClusterRuntime:
                 is_act = bool(active_binding and b == active_binding)
                 if is_act:
                     active_bytes_cluster += sz
-                else:
-                    stale_bytes_cluster += sz
                 agg = all_bindings.setdefault(b, {
                     "binding": b,
                     "is_active": is_act,
@@ -338,10 +345,17 @@ class ClusterRuntime:
                 if mt > agg["mtime"]:
                     agg["mtime"] = mt
 
-        stale_bindings = sorted(b for b, info in all_bindings.items() if not info["is_active"])
+        # A binding can be inactive but reusable by another recipe or rollback.
+        # Never discard an index seen on ANY rank, even after a partial scan.
+        stale_bindings = sorted(
+            b for b, info in all_bindings.items() if not info["is_active"] and not info["has_index"]
+        )
+        stale_bytes_cluster = sum(all_bindings[b]["bytes_cluster"] for b in stale_bindings)
         gib_div = float(1024 ** 3)
         n_hosts = max(1, len(hosts))
-        can_cleanup_stale = bool(stale_bindings) and (not is_dgpp_running or active_binding is not None)
+        verified = bool(metrics.get("enabled") and active_binding and not scan_errors
+                        and all_bindings.get(active_binding, {}).get("hosts") == n_hosts)
+        can_cleanup_stale = bool(stale_bindings) and verified
         pending_total = int(metrics.get("pending") or 0) + int(metrics.get("worker_pending") or 0)
         return {
             "ts": self.clock(),
@@ -369,7 +383,7 @@ class ClusterRuntime:
             "stale_disk_gib_cluster": round(stale_bytes_cluster / gib_div, 1),
             "stale_disk_gib_per_host": round((stale_bytes_cluster / n_hosts) / gib_div, 1),
             "can_cleanup_stale": can_cleanup_stale,
-            "ready_for_restart": bool(metrics.get("enabled")) and pending_total == 0,
+            "ready_for_restart": verified and pending_total == 0,
             "scan_errors": scan_errors,
             "bindings": sorted(all_bindings.values(), key=lambda x: (not x["is_active"], -x["mtime"])),
         }
@@ -384,7 +398,7 @@ class ClusterRuntime:
         """Safely delete stale (non-active) NVMe KV cache slab directories across all hosts."""
         before = self.inspect_nvme_kv_cache(active_recipe)
         if include_active:
-            if before["dgpp_running"]:
+            if active_recipe or before["dgpp_running"] or before["scan_errors"]:
                 raise RuntimeSwitchError("cannot clear active KV cache while serving engine is running")
             targets = sorted(str(b["binding"]) for b in before["bindings"] if NVME_BINDING_RE.match(str(b["binding"])))
         else:
@@ -392,7 +406,7 @@ class ClusterRuntime:
                 return {"removed_bindings": [], "freed_gib": 0.0, "status": before}
             if not before["can_cleanup_stale"]:
                 raise RuntimeSwitchError(
-                    "refusing KV cache cleanup: active binding could not be verified while engine is running"
+                    "refusing KV cache cleanup: active binding or cluster scan could not be verified"
                 )
             act = before["active_binding"]
             targets = [b for b in before["stale_bindings"] if NVME_BINDING_RE.match(b) and b != act]

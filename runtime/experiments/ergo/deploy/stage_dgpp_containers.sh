@@ -19,7 +19,7 @@ BINARY_PATH="${BINARY_PATH:-}"
 DEPLOY_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DRY_RUN="${DRY_RUN:-0}"
 
-# Rank order matches the physical switchless dual-rail ring: 0 <-> 1 <-> 2 <-> 3 <-> 0
+# List hosts by logical rank. The mounted ring.order gives the physical cycle.
 if [[ -n "${HOSTS_LIST:-}" ]]; then
   read -r -a HOSTS <<< "${HOSTS_LIST}"
 else
@@ -77,6 +77,11 @@ create_rank_container() {
   local cfg_name="$4"
   local alias="$5"
   local extra_env="${6:-}"
+  # Keep all four PFs separate so the Ergo bulk channels see each GID
+  # exactly once and can use both PCI roots on each cable.
+  if [[ "$alias" == ergo-* ]]; then
+    extra_env+=" -e NCCL_NET_MERGE_LEVEL=LOC -e NCCL_IB_EXTENDED_IPV4_GIDS=1 -e NCCL_IB_PRESERVE_PCI_DOMAIN=1"
+  fi
 
   # Safety check: refuse to overwrite an actively running container.
   local cmd
@@ -118,6 +123,7 @@ docker create \
   -e 'MALLOC_MMAP_THRESHOLD_=1048576' \
   -e 'DGPP_NCCL_TOKEN_PARTITION_MIN_ROWS=12' \
   -e 'DGPP_DRAFT_SLIDING_WINDOW=4096' \
+  -e 'DGPP_ERGO_LAZY_KV=${DGPP_ERGO_LAZY_KV:-0}' \
   -e 'DGPP_LOG_LEVEL=info' \
   -e 'NCCL_SOCKET_IFNAME=${NCCL_SOCKET_IFNAME}' \
   -e 'NCCL_IB_HCA==rocep1s0f0,rocep1s0f1,roceP2p1s0f0,roceP2p1s0f1' \

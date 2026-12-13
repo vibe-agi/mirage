@@ -8,8 +8,30 @@ streaming, thinking blocks, tool calling, and exact per-tenant usage accounting.
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from typing import Any
+
+
+_CC_ATTRIBUTION = re.compile(
+    r"^x-anthropic-billing-header:[ \t]*cc_version=[^;\r\n]+"
+    r"(?:;[ \t]*[a-z0-9_-]+=[^;\r\n]*)*;?[ \t]*(?:\r?\n|$)", re.IGNORECASE,
+)
+
+
+def _system_without_attribution(system: Any) -> Any:
+    """Keep Claude Code's request-specific attribution out of the model's prefix."""
+    if isinstance(system, str):
+        return _CC_ATTRIBUTION.sub("", system, count=1)
+    if not isinstance(system, list) or not system:
+        return system
+    first = system[0]
+    if not isinstance(first, dict) or first.get("type") != "text" or not isinstance(first.get("text"), str):
+        return system
+    text = _CC_ATTRIBUTION.sub("", first["text"], count=1)
+    if text == first["text"]:
+        return system
+    return ([{**first, "text": text}] if text else []) + system[1:]
 
 
 def _flatten_text_blocks(content: Any) -> str:
@@ -107,7 +129,7 @@ def anthropic_to_openai_request(
     """Translate an Anthropic `/v1/messages` JSON body into OpenAI `/v1/chat/completions`."""
     messages: list[dict[str, Any]] = []
 
-    sys_prompt = req.get("system")
+    sys_prompt = _system_without_attribution(req.get("system"))
     if sys_prompt:
         sys_text = _flatten_text_blocks(sys_prompt)
         if sys_text:
@@ -411,7 +433,7 @@ def estimate_anthropic_input_tokens(req: dict[str, Any]) -> int:
     """Fast local approximation for `/v1/messages/count_tokens` when upstream has no count endpoint."""
     toks = 0
     if req.get("system"):
-        toks += _approx_content_tokens(req["system"])
+        toks += _approx_content_tokens(_system_without_attribution(req["system"]))
     for m in req.get("messages") or []:
         if isinstance(m, dict):
             toks += 4 + _approx_content_tokens(m.get("content", ""))

@@ -1,23 +1,33 @@
 """Unified SQLite WAL database (`miraged.db`) for Mirage Control Plane & Telemetry.
 
 Single atomic persistence layer holding:
-- Telemetry series & tiered rollups (`series`, `t0`, `t1`, `t2`, `requests`, `token_counts`)
+- Telemetry series & rollups (`series`, `t0`, `telemetry_blocks`, legacy `t1` / `t2`)
 - Control-plane state (`meta`, `audit_log`, `leases`, `artifacts`, `recipes`, `jobs`,
   `job_steps`, `gates`, `evo_samples`, `evo_runs`, `watchdogs`)
 """
 from __future__ import annotations
 
+import bisect
 import collections
 import contextlib
 import json
 import os
 import sqlite3
+import struct
 import threading
 import time
 import uuid
+import zlib
 from typing import Any, Iterator
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
+
+# A block contains up to 4096 rows sorted by (series, timestamp). Store
+# whole columns together so zlib can compress repeated samples and IDs.
+# All numeric fields keep their original SQLite 64-bit precision.
+_BLOCK_ROWS = 4096
+_COLUMNS = "qqdddq"  # sid, timestamp, average, min, max, count
+_ROW_BYTES = struct.calcsize("<" + _COLUMNS)
 
 TIER_RETENTION_S = {
     "t0": 24 * 3600,        # raw (~10 s) kept 24 h (only written in 'standard' mode)
@@ -25,7 +35,7 @@ TIER_RETENTION_S = {
     "t2": 180 * 86400,      # 5 min rollups kept 180 d
 }
 
-RAM_T0_MAX_POINTS = 2160    # ~6 hours @ 10 s per series (~5 MB total RAM across 4 Sparks)
+RAM_T0_MAX_POINTS = 2160    # ~6 hours @ 10 s per series
 
 DISK_WRITE_LEVELS: dict[str, dict[str, Any]] = {
     "ram_only": {
@@ -34,7 +44,6 @@ DISK_WRITE_LEVELS: dict[str, dict[str, Any]] = {
         "persist_t1": False,
         "persist_t2": False,
         "label": "RAM Only (Zero Telemetry Writes)",
-        "est_mb_per_day": "< 0.5 MB/day (control-plane & API usage only)",
         "desc": "All telemetry stays in RAM (6h live 10s + 24h rollups). Zero SSD wear while idle.",
     },
     "minimal": {
@@ -43,7 +52,6 @@ DISK_WRITE_LEVELS: dict[str, dict[str, Any]] = {
         "persist_t1": False,
         "persist_t2": True,
         "label": "Minimal (30m · 5-min Rollups)",
-        "est_mb_per_day": "~1-2 MB/day",
         "desc": "Live 10s charts served from RAM; only completed 5-min rollups flushed every 30 min.",
     },
     "low": {
@@ -52,7 +60,6 @@ DISK_WRITE_LEVELS: dict[str, dict[str, Any]] = {
         "persist_t1": True,
         "persist_t2": True,
         "label": "Low (Recommended · 10m Batched)",
-        "est_mb_per_day": "~5-10 MB/day",
         "desc": "Live 10s charts served from RAM; only completed 1m/5m rollups flushed once every 10 min.",
     },
     "standard": {
@@ -61,7 +68,6 @@ DISK_WRITE_LEVELS: dict[str, dict[str, Any]] = {
         "persist_t1": True,
         "persist_t2": True,
         "label": "Standard (60s Batched Raw + Rollups)",
-        "est_mb_per_day": "~150 MB/day",
         "desc": "Batches 10s raw samples + incremental rollups into 1 tx per minute (for debugging).",
     },
 }
@@ -99,6 +105,16 @@ CREATE TABLE IF NOT EXISTS t2 (
     n INTEGER NOT NULL,
     PRIMARY KEY (sid, ts)
 ) WITHOUT ROWID;
+
+-- Keep existing t1/t2 history readable in place. A flush appends a few
+-- adjacent pages, rather than dirtying a separate leaf for each series.
+CREATE TABLE IF NOT EXISTS telemetry_blocks (
+    tier TEXT NOT NULL,
+    first_ts INTEGER NOT NULL,
+    last_ts INTEGER NOT NULL,
+    payload BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_telemetry_blocks_tier_time ON telemetry_blocks(tier, last_ts);
 
 CREATE TABLE IF NOT EXISTS requests (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -444,6 +460,7 @@ class MirageStore:
 
     def __init__(self, path: str, *, disk_write_level: str | None = None) -> None:
         self.path = path
+        self._started = time.monotonic()
         if path != ":memory:":
             parent = os.path.dirname(os.path.abspath(path))
             if parent:
@@ -534,6 +551,12 @@ class MirageStore:
             pending_t0 = len(self._pending_t0)
             stats = dict(self._disk_stats)
         cfg = DISK_WRITE_LEVELS[lvl]
+        elapsed = time.monotonic() - self._started
+        # Report process writes, including SQLite checkpoints. Avoid extrapolating
+        # a startup burst before the first complete flush interval.
+        daily_mb = None
+        if proc_write_bytes is not None and elapsed >= max(600, cfg["flush_s"]):
+            daily_mb = round(proc_write_bytes / 1e6 * 86400 / elapsed, 2)
         return {
             "level": lvl,
             "config": cfg,
@@ -541,6 +564,7 @@ class MirageStore:
             "db_mb": round(db_bytes / 1e6, 2),
             "wal_mb": round(wal_bytes / 1e6, 2),
             "process_write_mb": round(proc_write_bytes / 1e6, 2) if proc_write_bytes is not None else None,
+            "process_write_mb_per_day": daily_mb,
             "ram_series_count": len(self._ram_t0),
             "ram_points_buffered": ram_pts,
             "pending_buckets": {"t0": pending_t0, "t1": pending_t1, "t2": pending_t2},
@@ -562,6 +586,11 @@ class MirageStore:
             if name not in cols:
                 self._conn.execute(f"ALTER TABLE requests ADD COLUMN {name} {spec}")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_requests_tenant_ts ON requests(tenant_id, ts DESC)")
+        # Replace legacy (last_ts, tier) index with leading-tier (tier, last_ts) for range scans & pruning.
+        self._conn.execute("DROP INDEX IF EXISTS idx_telemetry_blocks_time")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_telemetry_blocks_tier_time ON telemetry_blocks(tier, last_ts)"
+        )
 
     def close(self) -> None:
         try:
@@ -705,6 +734,68 @@ class MirageStore:
             return [n for n in names if n.startswith(prefix)]
         return names
 
+    def _write_rollups(
+        self, conn: sqlite3.Connection, tier: str, acc: dict[tuple[str, int], list[float]],
+        keys: list[tuple[str, int]],
+    ) -> None:
+        for start in range(0, len(keys), _BLOCK_ROWS):
+            rows = []
+            for name, ts in keys[start:start + _BLOCK_ROWS]:
+                total, low, high, n = acc[name, ts]
+                rows.append((self._sid(conn, name), ts, total / n, low, high, int(n)))
+            rows.sort()
+            columns = tuple(zip(*rows))
+            raw = b"".join(struct.pack(f"<{len(rows)}{fmt}", *col) for fmt, col in zip(_COLUMNS, columns))
+            conn.execute(
+                "INSERT INTO telemetry_blocks(tier, first_ts, last_ts, payload) VALUES (?, ?, ?, ?)",
+                (tier, min(columns[1]), max(columns[1]), zlib.compress(raw, 5)),
+            )
+
+    def _read_rollups(
+        self, tier: str, names: list[str], t_from: float, t_to: float, *, pending: bool,
+    ) -> dict[str, dict[float, float]]:
+        # A restart, late sample or tier change can split one bucket across
+        # the legacy table, several blocks and the live accumulator.
+        series = {self._series_cache[name]: name for name in names if name in self._series_cache}
+        values = {name: {} for name in names}
+
+        def add(name: str, ts: float, avg: float, n: float) -> None:
+            prev = values[name].get(ts)
+            if prev:
+                avg = (prev[0] * prev[1] + avg * n) / (prev[1] + n)
+                n += prev[1]
+            values[name][ts] = (avg, n)
+
+        for sid, name in series.items():
+            for ts, avg, n in self._conn.execute(
+                f"SELECT ts, v, n FROM {tier} WHERE sid = ? AND ts BETWEEN ? AND ?", (sid, t_from, t_to)
+            ):
+                add(name, ts, avg, n)
+        if series:
+            blocks = self._conn.execute(
+                "SELECT payload FROM telemetry_blocks WHERE tier=? AND last_ts>=? AND first_ts<=? ORDER BY last_ts",
+                (tier, t_from, t_to),
+            )
+            for (payload,) in blocks:
+                raw = zlib.decompress(payload)
+                count = len(raw) // _ROW_BYTES
+                ids = struct.unpack_from(f"<{count}q", raw)
+                # Skip min/max for charts. Each column has count 8-byte values.
+                stride = 8 * count
+                for sid, name in series.items():
+                    for i in range(bisect.bisect_left(ids, sid), bisect.bisect_right(ids, sid)):
+                        ts = struct.unpack_from("<q", raw, stride + 8 * i)[0]
+                        if t_from <= ts <= t_to:
+                            avg = struct.unpack_from("<d", raw, 2 * stride + 8 * i)[0]
+                            n = struct.unpack_from("<q", raw, 5 * stride + 8 * i)[0]
+                            add(name, ts, avg, n)
+        if pending:
+            acc = self._t1_acc if tier == "t1" else self._t2_acc
+            for (name, ts), (total, _, _, n) in acc.items():
+                if name in values and t_from <= ts <= t_to and n:
+                    add(name, ts, total / n, n)
+        return {name: {t: row[0] for t, row in points.items()} for name, points in values.items()}
+
     def query_series(
         self,
         names: list[str],
@@ -714,63 +805,67 @@ class MirageStore:
         max_points: int = 600,
     ) -> dict[str, list[list[float]]]:
         span = max(1.0, t_to - t_from)
-        table = "t0" if span <= 12 * 3600 else ("t1" if span <= 7 * 86400 else "t2")
+        raw = span <= 12 * 3600
+        tier = "t1" if span <= 7 * 86400 else "t2"
         out: dict[str, list[list[float]]] = {}
-        with self._lock:
-            for name in names:
-                merged: dict[float, float] = {}
-                sid = self._series_cache.get(name)
-                if sid is not None:
-                    rows = self._conn.execute(
-                        f"SELECT ts, v FROM {table} WHERE sid = ? AND ts >= ? AND ts <= ? ORDER BY ts ASC",
-                        (sid, t_from, t_to),
-                    ).fetchall()
-                    if table == "t0" and not rows:
-                        rows = self._conn.execute(
-                            "SELECT ts, v FROM t1 WHERE sid = ? AND ts >= ? AND ts <= ? ORDER BY ts ASC",
-                            (sid, t_from, t_to),
-                        ).fetchall()
-                        if not rows:
-                            rows = self._conn.execute(
-                                "SELECT ts, v FROM t2 WHERE sid = ? AND ts >= ? AND ts <= ? ORDER BY ts ASC",
-                                (sid, t_from, t_to),
-                            ).fetchall()
-                    elif not rows and table != "t0":
-                        rows = self._conn.execute(
-                            "SELECT ts, v FROM t0 WHERE sid = ? AND ts >= ? AND ts <= ? ORDER BY ts ASC",
-                            (sid, t_from, t_to),
-                        ).fetchall()
-                    for r in rows:
-                        merged[float(r["ts"])] = float(r["v"])
-
-                if table == "t0":
+        # Decode the Studio overview together. Limit peak memory for longer ranges.
+        batch_size = 32 if span <= 86400 else 4
+        for offset in range(0, len(names), batch_size):
+            batch = names[offset:offset + batch_size]
+            with self._lock:
+                history = {name: {} for name in batch}
+                need = []
+                for name in batch:
                     q = self._ram_t0.get(name)
-                    if q:
-                        first_ram_ts = q[0][0]
-                        merged = {k: v for k, v in merged.items() if k < first_ram_ts}
-                        for pt_ts, pt_v in q:
-                            if t_from <= pt_ts <= t_to:
-                                merged[pt_ts] = pt_v
-                elif table == "t1":
-                    for (sname, bts), acc in self._t1_acc.items():
-                        if sname == name and t_from <= bts <= t_to and acc[3] > 0:
-                            merged[float(bts)] = acc[0] / acc[3]
-                else:
-                    for (sname, bts), acc in self._t2_acc.items():
-                        if sname == name and t_from <= bts <= t_to and acc[3] > 0:
-                            merged[float(bts)] = acc[0] / acc[3]
-
-                if not merged and name in self._ram_t0:
-                    for pt_ts, pt_v in self._ram_t0[name]:
-                        if t_from <= pt_ts <= t_to:
-                            merged[pt_ts] = pt_v
-
-                pairs = sorted(merged.items(), key=lambda x: x[0])
-                out[name] = downsample(pairs, max_points)
+                    if raw and q and q[0][0] <= t_from:
+                        continue
+                    if raw and name in self._series_cache:
+                        history[name] = dict(self._conn.execute(
+                            "SELECT ts, v FROM t0 WHERE sid = ? AND ts BETWEEN ? AND ?",
+                            (self._series_cache[name], t_from, t_to),
+                        ))
+                    if not history[name]:
+                        need.append(name)
+                if need:
+                    history.update(self._read_rollups(tier, need, t_from, t_to, pending=True))
+                    if tier == "t1":
+                        # In minimal mode (or after switching disk levels), t1 may only cover recent RAM buckets
+                        # while older history lives in t2. Stitch older t2 buckets strictly below earliest t1 point.
+                        need_t2 = [
+                            name for name in need
+                            if not history[name] or min(history[name]) > t_from + 300
+                        ]
+                        if need_t2:
+                            t2_map = self._read_rollups("t2", need_t2, t_from, t_to, pending=True)
+                            for name in need_t2:
+                                t2_pts = t2_map.get(name) or {}
+                                if not t2_pts:
+                                    continue
+                                if not history[name]:
+                                    history[name] = t2_pts
+                                else:
+                                    earliest_t1 = min(history[name])
+                                    for ts_k, val_k in t2_pts.items():
+                                        if ts_k + 300 <= earliest_t1:
+                                            history[name][ts_k] = val_k
+                for name, merged in history.items():
+                    q = self._ram_t0.get(name)
+                    if not raw and not merged and name in self._series_cache:
+                        merged.update(self._conn.execute(
+                            "SELECT ts, v FROM t0 WHERE sid = ? AND ts BETWEEN ? AND ?",
+                            (self._series_cache[name], t_from, t_to),
+                        ))
+                    if q and (raw or not merged):
+                        # Drop rollup buckets whose window overlaps the live _ram_t0 ring buffer.
+                        bucket_s = 60 if tier == "t1" else 300
+                        cutoff = (int(q[0][0]) // bucket_s) * bucket_s if name in need else q[0][0]
+                        merged = {t: v for t, v in merged.items() if t < cutoff}
+                        merged.update((t, v) for t, v in q if t_from <= t <= t_to)
+                    out[name] = downsample(sorted(merged.items()), max_points)
         return out
 
     def flush_telemetry(self, now: float | None = None, *, force: bool = False) -> dict[str, int]:
-        """Incrementally flush completed telemetry rollups per disk_write_level (0 rewrites!)."""
+        """Append completed rollups and prune expired history for the configured level."""
         t = time.time() if now is None else float(now)
         with self._lock:
             lvl = self._disk_write_level
@@ -793,73 +888,55 @@ class MirageStore:
             cur_b60 = (int(t) // 60) * 60
             cur_b300 = (int(t) // 300) * 300
 
-            t0_batch = list(self._pending_t0) if cfg["persist_t0"] else []
-            self._pending_t0.clear()
-
-            t1_keys = [k for k in self._t1_acc if force or k[1] < cur_b60]
-            t1_batch = [(k[0], k[1], self._t1_acc.pop(k)) for k in t1_keys] if cfg["persist_t1"] else []
+            t1_keys = [k for k in self._t1_acc if force or k[1] < cur_b60] if cfg["persist_t1"] else []
             if not cfg["persist_t1"]:
                 cutoff1 = int(t - 86400)
                 for k in [k for k in self._t1_acc if k[1] < cutoff1]:
                     self._t1_acc.pop(k, None)
-
-            t2_keys = [k for k in self._t2_acc if force or k[1] < cur_b300]
-            t2_batch = [(k[0], k[1], self._t2_acc.pop(k)) for k in t2_keys] if cfg["persist_t2"] else []
-
-            need_prune = force or ((t - float(self._disk_stats["last_prune_ts"])) >= 3600.0)
-            if not t0_batch and not t1_batch and not t2_batch and not need_prune:
+            t2_keys = [k for k in self._t2_acc if force or k[1] < cur_b300] if cfg["persist_t2"] else []
+            counts = {
+                "t0": len(self._pending_t0) if cfg["persist_t0"] else 0,
+                "t1": len(t1_keys),
+                "t2": len(t2_keys),
+            }
+            need_prune = force or t - float(self._disk_stats["last_prune_ts"]) >= 3600.0
+            if not any(counts.values()) and not need_prune:
+                if not cfg["persist_t0"]:
+                    self._pending_t0.clear()
                 self._disk_stats["last_flush_ts"] = t
-                return {"t0": 0, "t1": 0, "t2": 0}
+                return counts
 
-        with self.tx() as conn:
-            if t0_batch:
-                rows0 = [(self._sid(conn, name), ts_v, val) for name, ts_v, val in t0_batch]
-                conn.executemany("INSERT OR REPLACE INTO t0(sid, ts, v) VALUES (?, ?, ?)", rows0)
-            if t1_batch:
-                rows1 = [
-                    (self._sid(conn, name), bts, acc[0] / acc[3], acc[1], acc[2], int(acc[3]))
-                    for name, bts, acc in t1_batch
-                    if acc[3] > 0
-                ]
-                conn.executemany(
-                    """INSERT INTO t1(sid, ts, v, vmin, vmax, n) VALUES (?, ?, ?, ?, ?, ?)
-                       ON CONFLICT(sid, ts) DO UPDATE SET
-                           v = (t1.v * t1.n + excluded.v * excluded.n) / (t1.n + excluded.n),
-                           vmin = MIN(t1.vmin, excluded.vmin),
-                           vmax = MAX(t1.vmax, excluded.vmax),
-                           n = t1.n + excluded.n""",
-                    rows1,
-                )
-            if t2_batch:
-                rows2 = [
-                    (self._sid(conn, name), bts, acc[0] / acc[3], acc[1], acc[2], int(acc[3]))
-                    for name, bts, acc in t2_batch
-                    if acc[3] > 0
-                ]
-                conn.executemany(
-                    """INSERT INTO t2(sid, ts, v, vmin, vmax, n) VALUES (?, ?, ?, ?, ?, ?)
-                       ON CONFLICT(sid, ts) DO UPDATE SET
-                           v = (t2.v * t2.n + excluded.v * excluded.n) / (t2.n + excluded.n),
-                           vmin = MIN(t2.vmin, excluded.vmin),
-                           vmax = MAX(t2.vmax, excluded.vmax),
-                           n = t2.n + excluded.n""",
-                    rows2,
-                )
-            if need_prune:
-                t0_cutoff = t - (TIER_RETENTION_S["t0"] if cfg["persist_t0"] else 0.0)
-                conn.execute("DELETE FROM t0 WHERE ts < ?", (t0_cutoff,))
-                conn.execute("DELETE FROM t1 WHERE ts < ?", (int(t - TIER_RETENTION_S["t1"]),))
-                conn.execute("DELETE FROM t2 WHERE ts < ?", (int(t - TIER_RETENTION_S["t2"]),))
-
-        with self._lock:
+            # Do not detach samples until the transaction has committed.
+            try:
+                with self.tx() as conn:
+                    if cfg["persist_t0"] and self._pending_t0:
+                        conn.executemany(
+                            "INSERT OR REPLACE INTO t0(sid, ts, v) VALUES (?, ?, ?)",
+                            ((self._sid(conn, name), stamp, val) for name, stamp, val in self._pending_t0),
+                        )
+                    self._write_rollups(conn, "t1", self._t1_acc, t1_keys)
+                    self._write_rollups(conn, "t2", self._t2_acc, t2_keys)
+                    if need_prune:
+                        conn.execute("DELETE FROM t0 WHERE ts < ?", (t - (TIER_RETENTION_S["t0"] if cfg["persist_t0"] else 0),))
+                        for tier in ("t1", "t2"):
+                            cutoff = int(t - TIER_RETENTION_S[tier])
+                            conn.execute(f"DELETE FROM {tier} WHERE ts < ?", (cutoff,))
+                            conn.execute("DELETE FROM telemetry_blocks WHERE tier=? AND last_ts<?", (tier, cutoff))
+            except Exception:
+                self._series_cache = {row["name"]: row["id"] for row in self._conn.execute("SELECT id,name FROM series")}
+                raise
+            self._pending_t0.clear()
+            for k in t1_keys:
+                del self._t1_acc[k]
+            for k in t2_keys:
+                del self._t2_acc[k]
             self._disk_stats["flushes"] += 1
-            self._disk_stats["rows_t0"] += len(t0_batch)
-            self._disk_stats["rows_t1"] += len(t1_batch)
-            self._disk_stats["rows_t2"] += len(t2_batch)
+            for tier, n in counts.items():
+                self._disk_stats["rows_" + tier] += n
             self._disk_stats["last_flush_ts"] = t
             if need_prune:
                 self._disk_stats["last_prune_ts"] = t
-        return {"t0": len(t0_batch), "t1": len(t1_batch), "t2": len(t2_batch)}
+            return counts
 
     def rollup_and_prune(self, now: float | None = None) -> None:
         """Flush buffered telemetry rollups incrementally and prune expired rows."""

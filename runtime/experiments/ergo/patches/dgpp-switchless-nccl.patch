@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 67ed7cb..285a97d 100644
+index 67ed7cb..1b0057c 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -569,7 +569,7 @@ dgpp_set_common(dgpp_models_dsv41)
@@ -49,6 +49,15 @@ index 67ed7cb..285a97d 100644
  
  # The vLLM YaRN oracle, offline (2026-09-19): tests/python/qwen_yarn_oracle.py
  # --emit records the recipe's rope goldens — the YaRN table, the attention
+@@ -2988,7 +2994,7 @@ add_test(NAME packq_gemv_test COMMAND packq_gemv_test)
+ set_tests_properties(packq_gemv_test PROPERTIES SKIP_RETURN_CODE 2)
+ add_executable(ergo_kernels_test tests/cuda/ergo_kernels_test.cu)
+ target_include_directories(ergo_kernels_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/src)
+-target_link_libraries(ergo_kernels_test PRIVATE dgpp_kernels CUDA::cudart)
++target_link_libraries(ergo_kernels_test PRIVATE dgpp_models_kv_pool dgpp_kernels CUDA::cudart)
+ dgpp_set_common(ergo_kernels_test)
+ add_test(NAME ergo_kernels_test COMMAND ergo_kernels_test)
+ set_tests_properties(ergo_kernels_test PROPERTIES SKIP_RETURN_CODE 2)
 diff --git a/apps/dgpp_serve.cpp b/apps/dgpp_serve.cpp
 index 91c43a9..dba33fe 100644
 --- a/apps/dgpp_serve.cpp
@@ -3007,7 +3016,7 @@ index bb6bb09..d26a852 100644
          " other node(s); the decode graph must be kernels-only (" +
          std::to_string(host_nodes) + " host node(s) declared) — a "
 diff --git a/src/engine/graph_engine.hpp b/src/engine/graph_engine.hpp
-index accab59..a8e1bb8 100644
+index accab59..465445c 100644
 --- a/src/engine/graph_engine.hpp
 +++ b/src/engine/graph_engine.hpp
 @@ -9,6 +9,7 @@
@@ -3054,17 +3063,31 @@ index accab59..a8e1bb8 100644
      prefill_pick_ = make_fabric_pick(bus_, rank_, world, pick_scratch, vocab_,
                                       pick_timeout_ms_);
      if (sample_prefix_scratch_ != nullptr && sample_gather_scratch_ != nullptr) {
-@@ -595,6 +610,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -592,9 +607,23 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+           slots_ == 1 ? "" : "s");
+     if constexpr (requires { model_->set_graph_batch_min_live(batch_min_live_); })
+       model_->set_graph_batch_min_live(batch_min_live_);
++    if constexpr (requires { model_->has_pool(); model_->pool().set_pre_grow_hook(std::function<void()>{}); }) {
++      if (model_->has_pool()) {
++        model_->pool().set_pre_grow_hook([this]() {
++          drain();
++          DGPP_CUDA_OK(cudaStreamSynchronize(model_->stream()));
++        });
++      }
++    }
    }
  
    ~GraphEngineAdapter() override {
++    if constexpr (requires { model_->has_pool(); model_->pool().set_pre_grow_hook(std::function<void()>{}); }) {
++      if (model_->has_pool()) model_->pool().set_pre_grow_hook({});
++    }
 +    if (!active_gpu_tenant_.empty()) {
 +      restore_dspark_base_quiescent();
 +    }
      if (sampling_)
        DGPP_LOG_INFO(
            "rank {}: graph engine sampling summary — {} sampled decode steps, "
-@@ -730,16 +748,22 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -730,16 +759,22 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      a.lookup_fused = lookup_fused_steps_;
      a.lookup_agree_fused = lookup_agree_fused_steps_;
      a.lookup_sampled_fused = lookup_sampled_fused_steps_;
@@ -3089,7 +3112,7 @@ index accab59..a8e1bb8 100644
      return a;
    }
    sched::SchedulerEngine::DecodeBatchStats decode_batch_stats() const override {
-@@ -800,6 +824,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -800,6 +835,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
          throw std::logic_error("graph engine: set_proposal_drafts after a capture");
      proposal_drafts_ = on;
      draft_sampled_ = d_proposals_ != nullptr && !block_ && proposal_drafts_enabled();
@@ -3099,7 +3122,7 @@ index accab59..a8e1bb8 100644
      arm_block_proposals();
    }
    // engine.lookup_draft (context-lookup drafting): fuse a
-@@ -821,11 +848,96 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -821,11 +859,96 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      lookup_nstrong_ = nstrong;
      lookup_agree_ = agree;
      lookup_hist_.assign(static_cast<size_t>(slots_), {});
@@ -3196,7 +3219,7 @@ index accab59..a8e1bb8 100644
    // The block drafter's sampled proposals: the model's recorded walk reads
    // the slots' specs and writes the drawn-from sets to the proposal rows
    // the next verify tests against (the ratio rule); off, the walk is the
-@@ -979,6 +1091,51 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -979,6 +1102,51 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    // (verify_schedule.hpp, scheduled_verify_best_option). Throughput only:
    // a slot commits its greedy prefix at any depth.
    void set_schedule_best_option(bool on) { sched_best_option_ = on; }
@@ -3248,7 +3271,7 @@ index accab59..a8e1bb8 100644
    void set_sampled_schedule_scale(float scale) {
      drain();
      for (const std::array<cudaGraphExec_t, 2>& e : scalar_execs_)
-@@ -1126,6 +1283,12 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -1126,6 +1294,12 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
        sched_adapt_ = adapt;
        sched_lambda_live_ = lambda_tok_per_ms;
        sched_lambda_steps_ = 0;
@@ -3261,7 +3284,7 @@ index accab59..a8e1bb8 100644
        if (h_conf_ == nullptr) {
          DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&h_conf_),
                                     sizeof(float) * static_cast<size_t>(slots_) * conf_rows_,
-@@ -1401,6 +1564,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -1401,6 +1575,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
          "rank {}: warm capture complete — {} scalar variant{}{} recorded "
          "before the first request",
          rank_, slots_, slots_ == 1 ? "" : "s", batches);
@@ -3269,7 +3292,7 @@ index accab59..a8e1bb8 100644
    }
    int64_t pool_blocks_total() const override {
      return model_->kv_blocks_total();
-@@ -1819,6 +1983,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -1819,6 +1994,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    void disk_pump() override {
      if (tier_) tier_->pump();
    }
@@ -3279,7 +3302,7 @@ index accab59..a8e1bb8 100644
    std::vector<sched::SchedulerEngine::DiskCompletion> disk_poll() override {
      return tier_ ? tier_->poll() : std::vector<sched::SchedulerEngine::DiskCompletion>{};
    }
-@@ -1844,6 +2011,15 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -1844,6 +2022,15 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    void disk_adopt(bool keep) override {
      if (tier_) tier_->adopt(keep);
    }
@@ -3295,7 +3318,7 @@ index accab59..a8e1bb8 100644
  
   private:
    // The prefill's slot-side work around the model call that yields the
-@@ -1900,7 +2076,14 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -1900,7 +2087,14 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      pending_[static_cast<size_t>(req)] = -1;
      drafts_[static_cast<size_t>(req)].assign(static_cast<size_t>(depth_), -1);
      if (!lookup_hist_.empty()) lookup_hist_[static_cast<size_t>(req)].clear();
@@ -3310,7 +3333,7 @@ index accab59..a8e1bb8 100644
      live_[static_cast<size_t>(req)] = false;
      reserved_[static_cast<size_t>(req)] = false;
    }
-@@ -1909,6 +2092,11 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -1909,6 +2103,11 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    // and its device count table, the draft block's first proposal; the
    // slot goes live. The caller reseeds the live feeds after.
    int32_t open_slot_finish(int req, const std::vector<int64_t>& prompt, const typename Model::Outputs& out) {
@@ -3322,7 +3345,7 @@ index accab59..a8e1bb8 100644
      std::unique_ptr<text::GrammarState>& grammar = grammar_[static_cast<size_t>(req)];
      const bool sampled = full_path_slot(req);
      int32_t first = -1;
-@@ -1961,9 +2149,18 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -1961,9 +2160,18 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
          // The first block off the prefill's pick, eagerly (the drafter's
          // planes hold the prompt's features); argmax drafts, so the slot's
          // proposals (a previous occupant's) say "none".
@@ -3341,7 +3364,7 @@ index accab59..a8e1bb8 100644
        } else if (spec_enabled()) {
          // session_prefill filled the draft cache through the prompt. Advance
          // its one-row lag over the first generated token and pick the initial
-@@ -1977,14 +2174,15 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -1977,14 +2185,15 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
          drafts[0] = picker_->run(model_->stream(), first_draft).next;
          chain_drafts_eagerly(req);
          refresh_confidence_eagerly(req);
@@ -3364,7 +3387,7 @@ index accab59..a8e1bb8 100644
          }
        }
        reserved_[static_cast<size_t>(req)] = false;
-@@ -2071,6 +2269,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2071,6 +2280,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      const bool capped = fam.max_rows > 0;
      if (!capped) ensure_batch_graph(family);
      ++family_steps_[static_cast<size_t>(family)];
@@ -3373,7 +3396,7 @@ index accab59..a8e1bb8 100644
      // Each request's own depth, when the family and the step allow it.
      if (sched_rows_ && schedule_ && spec_enabled() && !capped && prefill_reqs.empty() && !fam.rows_totals.empty()) {
        std::vector<int> depths;
-@@ -2083,6 +2283,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2083,6 +2294,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      // either way); the whole block when any of them is fresh or sampled.
      int di = -1;
      int rows = rows_per_request_;
@@ -3381,7 +3404,7 @@ index accab59..a8e1bb8 100644
      if (schedule_ && spec_enabled()) {
        di = choose_batch_depth_option(reqs);
        // A depth-capped family: the deepest option its rows hold.
-@@ -2092,7 +2293,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2092,7 +2304,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
        ++fam.sched_hist[static_cast<size_t>(di)];
        if (sched_narrow_)
          for (const int req : reqs) drafts_avail_[static_cast<size_t>(req)] = draft_width(di);
@@ -3390,7 +3413,7 @@ index accab59..a8e1bb8 100644
      }
      if (!(schedule_ && spec_enabled()) && block_ && block_rows_budget_ > 0 && !depth_options_.empty()) {
        // The block drafter's rows budget: the family's static depth.
-@@ -2137,6 +2338,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2137,6 +2349,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
          reseed_live_feeds();
        }
      }
@@ -3398,7 +3421,7 @@ index accab59..a8e1bb8 100644
      // Launch first (the window armed behind whatever runs), settle the
      // older replay while this one runs, stage the pick's masks for it,
      // then wait for its verdict.
-@@ -2180,7 +2382,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2180,7 +2393,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
        committed += static_cast<int>(batches.back().size());
      }
      if (schedule_ && spec_enabled())
@@ -3407,7 +3430,7 @@ index accab59..a8e1bb8 100644
      return batches;
    }
  
-@@ -2199,7 +2401,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2199,7 +2412,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      for (size_t i = 0; i < reqs.size(); ++i) rows_of[static_cast<size_t>(reqs[i])] = 1 + depths[i];
      for (int q = 1; q < k; ++q)
        row0_of[static_cast<size_t>(q)] = row0_of[static_cast<size_t>(q) - 1] + rows_of[static_cast<size_t>(q) - 1];
@@ -3416,7 +3439,7 @@ index accab59..a8e1bb8 100644
      if constexpr (requires { model_->session_graph_stage_batch_rows(rows_of.data(), k); }) {
        model_->session_graph_use_batch_rows_contract(total, k, rows_per_request_);
        model_->session_graph_stage_batch_rows(rows_of.data(), k);
-@@ -2248,7 +2450,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2248,7 +2461,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
                                          row0_of[static_cast<size_t>(req)]));
        committed += static_cast<int>(batches.back().size());
      }
@@ -3425,7 +3448,7 @@ index accab59..a8e1bb8 100644
      return batches;
    }
  
-@@ -2267,6 +2469,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2267,6 +2480,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      scales.reserve(reqs.size());
      std::vector<char> whole(reqs.size(), 0);
      bool any_whole = false;
@@ -3434,7 +3457,7 @@ index accab59..a8e1bb8 100644
      for (size_t i = 0; i < reqs.size(); ++i) {
        const int req = reqs[i];
        // No confidence to schedule by (a fresh slot, or a sampled one the
-@@ -2279,16 +2483,25 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2279,16 +2494,25 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
          whole[i] = 1;
          any_whole = true;
        }
@@ -3463,7 +3486,7 @@ index accab59..a8e1bb8 100644
      if (depth_hook_) {
        total = 0;
        for (int i = 0; i < n; ++i) {
-@@ -2411,6 +2624,12 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2411,6 +2635,12 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      slot_fallbacks_[static_cast<size_t>(req)] = 0;
      slot_mtp_attempts_[static_cast<size_t>(req)] = {};
      slot_mtp_accepts_[static_cast<size_t>(req)] = {};
@@ -3476,7 +3499,7 @@ index accab59..a8e1bb8 100644
      // The model reports its own slot diagnostics on close (GLM: the listed
      // attention's guarded gather and the select's short fills).
      model_->session_close(req);
-@@ -2419,6 +2638,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2419,6 +2649,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      pending_[static_cast<size_t>(req)] = -1;
      drafts_[static_cast<size_t>(req)].assign(static_cast<size_t>(depth_), -1);
      if (!lookup_hist_.empty()) lookup_hist_[static_cast<size_t>(req)].clear();
@@ -3484,7 +3507,7 @@ index accab59..a8e1bb8 100644
      if (!fed_frozen_.empty()) fed_frozen_[static_cast<size_t>(req)] = 0;
      hop_slot_[static_cast<size_t>(req)] = -1;
      hop_results_[static_cast<size_t>(req)] = {};
-@@ -2578,27 +2798,46 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2578,27 +2809,46 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    }
    void arm_draft_sampling(DevicePicker::Inputs& in, int req,
                            int draft_index) const {
@@ -3547,7 +3570,7 @@ index accab59..a8e1bb8 100644
    }
  
    DevicePicker::Inputs draft_pick_inputs(
-@@ -3088,50 +3327,163 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -3088,50 +3338,163 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    // never overlap. A depth hook (tests) may verify any depth, so it gets
    // every proposal.
    static constexpr float kDraftFloorMargin = 0.75f;
@@ -3631,16 +3654,16 @@ index accab59..a8e1bb8 100644
 +      }
 +      if (need_drain) drain();
 +      floor_cell.store(value, std::memory_order_release);
-     }
-   }
- 
++    }
++  }
++
 +  void init_lambda_buckets() {
 +    for (int b = 1; b <= kPickMaxRequests; ++b) {
 +      sched_lambda_by_live_[static_cast<size_t>(b)] =
 +          verify_bucket_floor_lambda(b, sched_lambda_, sched_base_ms_, sched_row_ms_, sched_row_decay_);
-+    }
-+  }
-+
+     }
+   }
+ 
 +  void reset_slot_conf_cal(int req) {
 +    const size_t r = static_cast<size_t>(req);
 +    if (r < slot_conf_bias_.size()) std::fill(slot_conf_bias_[r].begin(), slot_conf_bias_[r].end(), 0.0);
@@ -3725,7 +3748,7 @@ index accab59..a8e1bb8 100644
      if (depth_hook_) k = depth_hook_(req, k, conf, depth_);
      return depth_option_for(std::min(k, avail), avail);
    }
-@@ -3148,7 +3500,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -3148,7 +3511,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      bool whole = false;
      for (const int req : reqs) {
        const float* conf = wait_confidence(req);
@@ -3736,7 +3759,7 @@ index accab59..a8e1bb8 100644
        if (conf == nullptr) whole = true;
        confs.push_back(conf);
        scales.push_back(sampled_slot(req) ? static_cast<double>(sched_sampled_scale_) : 1.0);
-@@ -3161,14 +3515,28 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -3161,14 +3526,28 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
        ++sched_full_forced_;
        return depth_option_for(avail, avail);
      }
@@ -3770,7 +3793,7 @@ index accab59..a8e1bb8 100644
      if (depth_hook_) {
        int forced = 0;
        for (size_t i = 0; i < reqs.size(); ++i)
-@@ -3410,9 +3778,11 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -3410,9 +3789,11 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
            ++conf_seq_[static_cast<size_t>(q)];
            conf_stale_[static_cast<size_t>(q)] = false;
          }
@@ -3782,14 +3805,19 @@ index accab59..a8e1bb8 100644
        }
      }
      std::string err;
-@@ -3633,31 +4003,146 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -3633,31 +4014,151 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    // behind the in-flight tail (stream-ordered, synced inside the seed),
    // and the pipeline's settle cadence is unchanged. Point masses only —
    // the commit rule never sees the draft source.
 +  LookupDraft propose_lookup_with_fallback(size_t idx, const int32_t* extra, size_t extra_n) const {
++    int64_t window = 0;
++    if constexpr (requires { model_->draft_feature_window(); }) {
++      if (block_) window = model_->draft_feature_window();
++    }
++    const int eff_nmin = window > 0 ? std::max(lookup_nmin_, lookup_nstrong_) : lookup_nmin_;
 +    LookupDraft lu = lookup_hist_[idx].propose(
-+        extra, extra_n, depth_, lookup_nmin_, 64, lookup_nstrong_);
-+    if (lu.match_len < lookup_nstrong_ && suffix_memory_ != nullptr &&
++        extra, extra_n, depth_, eff_nmin, 64, lookup_nstrong_, window);
++    if (!lu.suppressed_in_window && lu.match_len < lookup_nstrong_ && suffix_memory_ != nullptr &&
 +        idx < slot_suffix_tenant_.size() && !slot_suffix_tenant_[idx].empty()) {
 +      int32_t recent[64];
 +      const size_t recent_n = lookup_hist_[idx].recent_tail(extra, extra_n, recent, 64);
@@ -3941,7 +3969,7 @@ index accab59..a8e1bb8 100644
    }
  
    // `rows`: the verify's rows this replay decided (rows_per_request_, or a
-@@ -3839,6 +4324,10 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -3839,6 +4340,10 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      // the device provisionally rejected. The decided block contains one
      // non-speculative token plus its accepted draft prefix. Attempts still
      // cover only the positions verified by this scheduled replay.
@@ -3952,7 +3980,7 @@ index accab59..a8e1bb8 100644
      for (int p = 0; p + 1 < rows; ++p) {
        const size_t pi = static_cast<size_t>(p);
        ++mtp_attempts_[pi];
-@@ -3848,15 +4337,39 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -3848,15 +4353,39 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
          ++slot_mtp_accepts_[static_cast<size_t>(req)][pi];
        }
      }
@@ -3999,7 +4027,7 @@ index accab59..a8e1bb8 100644
      }
      if (std::unique_ptr<text::GrammarState>& grammar =
              grammar_[static_cast<size_t>(req)]) {
-@@ -4062,6 +4575,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -4062,6 +4591,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      // picks, the chain included.
      std::vector<int32_t>& drafts = drafts_[static_cast<size_t>(req)];
      if (block_) {
@@ -4007,7 +4035,7 @@ index accab59..a8e1bb8 100644
        block_draft_eagerly(req, next);
      } else {
        drafts[0] = prefill_pick_(model_->session_draft(
-@@ -4093,6 +4607,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -4093,6 +4623,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
  
    std::vector<int32_t> step_scalar(int req) {
      ensure_scalar_graph(req);
@@ -4016,7 +4044,7 @@ index accab59..a8e1bb8 100644
      // The scheduled verify depth: the option (and its rows) this replay
      // verifies at; the full block when scheduling is off.
      int di = -1;
-@@ -4140,7 +4656,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -4140,7 +4672,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      wait_verdict(inflight_.back());
      if (!pipeline_) drain();  // after the publish: the replay's gate waits on it
      std::vector<int32_t> out = collect_verdict(req, /*verdict_request=*/0, /*batched=*/false, rows);
@@ -4025,7 +4053,7 @@ index accab59..a8e1bb8 100644
      return out;
    }
  
-@@ -4300,9 +4816,13 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -4300,9 +4832,13 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      if (d_draft_specs_ != nullptr) {
        // The draft picks' spec: the slot's, reporting logprobs when the
        // scheduled verify depth reads the draft head's probabilities (the
@@ -4042,7 +4070,7 @@ index accab59..a8e1bb8 100644
        DGPP_CUDA_OK(cudaMemcpyAsync(d_draft_specs_ + req, &draft,
                                     sizeof(SampleSpec), cudaMemcpyHostToDevice,
                                     model_->stream()));
-@@ -4424,16 +4944,102 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -4424,16 +4960,102 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    // Per-position draft acceptance: engine-wide and per slot.
    std::array<uint64_t, 8> mtp_attempts_{}, mtp_accepts_{};
    std::vector<std::array<uint64_t, 8>> slot_mtp_attempts_, slot_mtp_accepts_;
@@ -4146,7 +4174,7 @@ index accab59..a8e1bb8 100644
    // A fused slot's fed_drafts_ holds its seeded rows until the next
    // snapshot point, which consumes (clears) the flag instead of copying
    // the mirror's one-step-stale picks over them.
-@@ -4541,6 +5147,17 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -4541,6 +5163,17 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    // accept test is per row.
    float sched_sampled_scale_ = 0.f;  // set_sampled_schedule_scale (engine.mtp_schedule_sampled_scale)
    bool sched_best_option_ = false;   // set_schedule_best_option (engine.mtp_schedule_best_option)
@@ -4179,7 +4207,7 @@ index dec9c61..a6fa497 100644
        cudaGraphEdgeData e{};
        e.from_port = cudaGraphKernelNodePortProgrammatic;
 diff --git a/src/engine/lookup_draft.hpp b/src/engine/lookup_draft.hpp
-index 3207c2b..6e5c50e 100644
+index 3207c2b..d6defb2 100644
 --- a/src/engine/lookup_draft.hpp
 +++ b/src/engine/lookup_draft.hpp
 @@ -11,6 +11,7 @@
@@ -4190,7 +4218,15 @@ index 3207c2b..6e5c50e 100644
  #include <cstdint>
  #include <functional>
  #include <vector>
-@@ -40,7 +41,8 @@ struct LookupDraft {
+@@ -23,6 +24,7 @@ struct LookupDraft {
+   int match_len = 0;            // length of the matched suffix (0: no usable match)
+   int64_t match_end = -1;       // history index where the matched occurrence ends
+   bool strong = false;          // match_len >= nstrong
++  bool suppressed_in_window = false;  // candidate edit match fell inside the block drafter's feature window
+ };
+ 
+ // Propose a continuation from token history.
+@@ -40,7 +42,8 @@ struct LookupDraft {
  // suffix; ties go to the most recent. Overlapping occurrences are allowed, so
  // a repeating period proposes from its own period. O(n * max_suffix) worst
  // case with an early-out on first mismatch — fine for C1-C8 host-side use at
@@ -4200,7 +4236,7 @@ index 3207c2b..6e5c50e 100644
  inline LookupDraft lookup_propose(const int64_t* history, int64_t n, int max_drafts, int nmin = 6,
                                    int max_suffix = 64, int nstrong = 8) {
    LookupDraft out;
-@@ -89,6 +91,176 @@ inline LookupDraft lookup_propose(const int64_t* history, int64_t n, int max_dra
+@@ -89,6 +92,192 @@ inline LookupDraft lookup_propose(const int64_t* history, int64_t n, int max_dra
    return out;
  }
  
@@ -4279,10 +4315,16 @@ index 3207c2b..6e5c50e 100644
 +  }
 +
 +  LookupDraft propose(const int32_t* extra, size_t extra_n, int max_drafts, int nmin = 6, int max_suffix = 64,
-+                      int nstrong = 8) const {
++                      int nstrong = 8, int64_t draft_window = 0) const {
 +    const int64_t base = static_cast<int64_t>(tokens_.size());
 +    const int64_t total = base + static_cast<int64_t>(extra_n);
 +    if (total < 2 || max_drafts <= 0 || nmin <= 0) return {};
++    // The final token is pending. Prefer the block drafter for edits it can
++    // see, except when the *entire* suffix matches (a sustained copy). Keep
++    // ordinary lookup for distant text and for models without a draft window.
++    auto visible_edit = [&](int64_t end, int len) {
++      return draft_window > 0 && len < max_suffix && end + max_drafts >= total - 1 - draft_window;
++    };
 +    if (max_suffix > total - 1) max_suffix = static_cast<int>(total - 1);
 +    auto at = [&](int64_t i) -> int32_t {
 +      return i < base ? tokens_[static_cast<size_t>(i)] : extra[static_cast<size_t>(i - base)];
@@ -4294,6 +4336,11 @@ index 3207c2b..6e5c50e 100644
 +      for (int64_t i = 0; i < win; ++i) tail[static_cast<size_t>(i)] = static_cast<int64_t>(at(start + i));
 +      LookupDraft d = lookup_propose(tail.data(), win, max_drafts, nmin, max_suffix, nstrong);
 +      if (d.match_end >= 0) d.match_end += start;
++      if (visible_edit(d.match_end, d.match_len)) {
++        LookupDraft suppressed;
++        suppressed.suppressed_in_window = !d.drafts.empty();
++        return suppressed;
++      }
 +      return d;
 +    }
 +
@@ -4338,6 +4385,11 @@ index 3207c2b..6e5c50e 100644
 +      }
 +    }
 +
++    if (visible_edit(best_end, best_len)) {
++      LookupDraft suppressed;
++      suppressed.suppressed_in_window = (best_len >= nmin && best_end >= 0);
++      return suppressed;
++    }
 +    LookupDraft out;
 +    out.match_len = best_len;
 +    out.match_end = best_end;
@@ -10680,7 +10732,7 @@ index 8ae396d..d8e4002 100644
    int64_t qkv_rows() const {
      return static_cast<int64_t>(num_attention_heads + 2 * num_key_value_heads) * head_dim;
 diff --git a/src/models/ergo/forward.cpp b/src/models/ergo/forward.cpp
-index 095595d..6da5c3d 100644
+index 095595d..9b6f340 100644
 --- a/src/models/ergo/forward.cpp
 +++ b/src/models/ergo/forward.cpp
 @@ -1,6 +1,7 @@
@@ -10816,7 +10868,7 @@ index 095595d..6da5c3d 100644
  void ErgoModel::set_prefill_chunk_tokens(int tokens) {
    if (tokens < kPrefillChunkTokens || tokens > max_prefill_chunk_tokens() || tokens % kPrefillChunkTokens != 0)
      throw std::invalid_argument("ErgoModel: the prefill chunk is a multiple of " + std::to_string(kPrefillChunkTokens) +
-@@ -168,23 +218,33 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
+@@ -168,23 +218,41 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
      init_session(sp);
    }
    const ErgoLocalGeometry& geo = loader_.geometry();
@@ -10829,7 +10881,15 @@ index 095595d..6da5c3d 100644
 -  const std::unique_ptr<DFlash2Config> draft = draft_config(draft_dir);
    draft_planes_ = draft ? draft->num_hidden_layers : 0;
 -  pool_.init(pool_shape(cfg_, geo.local_kv_heads, max_requests_, max_cache_tokens_, draft.get(), tp_world, kv_format));
-+  pool_.init(pool_shape(cfg_, geo.local_kv_heads, max_requests_, max_cache_tokens_, kv_format));
++  // An allocation policy only. Keep the full memory plan, token limit, cache
++  // format and binding. Opt in for the 1M TP4 FP8 recipe on GB10.
++  const char* lazy = std::getenv("DGPP_ERGO_LAZY_KV");
++  const bool defer_tail = lazy && std::strcmp(lazy, "1") == 0 && tp_world == 4 &&
++                          max_cache_tokens_ == 1048576 && kv_format == LatentFormat::kFp8;
++  pool_.init(pool_shape(cfg_, geo.local_kv_heads, max_requests_, max_cache_tokens_, kv_format), defer_tail);
++  if (defer_tail)
++    DGPP_LOG_INFO("ergo rank {}: deferred KV backing, {} of {} blocks resident", rank_, pool_.backed_blocks(),
++                  pool_.total_blocks());
    if (cfg_.num_sliding_layers() > 0) {
      const ErgoWindowShape ws = window_shape(cfg_, geo.local_kv_heads, max_requests_, max_context_, max_tokens_);
      window_.init(ws);
@@ -10855,7 +10915,7 @@ index 095595d..6da5c3d 100644
    y_ = dev_alloc<uint16_t>(M * H);
    if (cfg_.num_moe_layers() > 0) routes_ = dev_alloc<uint16_t>(M * R * H);
    // The boundary windows' budget (engine.l2_prefetch_boundary_window_mib).
-@@ -196,7 +256,11 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
+@@ -196,7 +264,11 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
      DGPP_CUDA_OK(cudaGetDeviceProperties(&prop, device));
      l2_bytes_ = static_cast<size_t>(prop.l2CacheSize);
    }
@@ -10868,7 +10928,7 @@ index 095595d..6da5c3d 100644
    if (world_ > 1 && cfg_.num_moe_layers() > 0) {
      d_owned_ = dev_alloc<int32_t>(M);
      DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&h_owned_), M * sizeof(int32_t), cudaHostAllocDefault));
-@@ -214,10 +278,17 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
+@@ -214,10 +286,17 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
      d_views_ = dev_alloc<MoeExpertView>(tables * entries);
      h_views_ = pinned_alloc<MoeExpertView>(tables * entries);
      views_ready_.assign(tables, 0);
@@ -10890,7 +10950,7 @@ index 095595d..6da5c3d 100644
    }
    build_layer_objects();
    log_memory_ledger(std::format("ergo rank {} with its activations and layer objects", rank_));
-@@ -244,38 +315,34 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
+@@ -244,38 +323,34 @@ ErgoModel::ErgoModel(const ErgoConfig& cfg, const std::string& checkpoint_dir, i
      host.position_limit = cfg_.max_position_embeddings;
      host.session_pos = d_session_pos_;
      host.decode_tokens = d_tokens_;
@@ -10946,7 +11006,7 @@ index 095595d..6da5c3d 100644
      }
      host.gemm_rows = [](int, bool) {};
      host.boundary = [this] { return boundary_; };
-@@ -299,18 +366,22 @@ ErgoModel::~ErgoModel() {
+@@ -299,18 +374,22 @@ ErgoModel::~ErgoModel() {
    cudaFree(gw_.ws);
    cudaFree(draft_ws_);
    cudaFree(resid_);
@@ -10973,7 +11033,7 @@ index 095595d..6da5c3d 100644
  }
  
  void ErgoModel::build_layer_objects() {
-@@ -319,23 +390,35 @@ void ErgoModel::build_layer_objects() {
+@@ -319,23 +398,35 @@ void ErgoModel::build_layer_objects() {
                                                 max_decode_rows_, n_split_);
    attn_->set_prefetcher(&prefetch_);
    if (cfg_.num_dense_blocks > 0)
@@ -11018,7 +11078,7 @@ index 095595d..6da5c3d 100644
      return KvPool::cache_bytes(shape) - PagedBlockTable::table_bytes(1, tokens / kBlockTokens);
    };
    return bytes(2 * kBlockTokens) - bytes(kBlockTokens);
-@@ -371,36 +454,44 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
+@@ -371,36 +462,44 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
               largest + ErgoLayerStream::globals_bytes(cfg, tp_rank, tp_world, head));
    }
    const size_t before_caches = plan.total_bytes();
@@ -11072,7 +11132,7 @@ index 095595d..6da5c3d 100644
      }
    }
    if (draft) {
-@@ -409,7 +500,7 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
+@@ -409,7 +508,7 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
                                   draft->own_head() ? int64_t{draft->local_head_rows(tp_world)} : static_cast<int64_t>(V),
                                   false, &entries, ergo_dspark_weights_bytes(*draft, tp_world, draft_fp8));
      for (const auto& [name, bytes] : entries) plan.add(name, bytes);
@@ -11081,7 +11141,7 @@ index 095595d..6da5c3d 100644
    }
    // The staging mirror is released before the caches are allocated (the
    // constructor): only what it holds beyond them is a peak of its own.
-@@ -427,18 +518,31 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
+@@ -427,18 +526,31 @@ ErgoModel::MemoryPlan ErgoModel::plan_memory(const ErgoConfig& cfg, int max_toke
  void ErgoModel::reset_slot_state(int req) { pool_.release_request_blocks(req, stream_); }
  
  void ErgoModel::write_state_snapshot(int req, uint8_t* dst, int spec_row) {
@@ -11117,7 +11177,18 @@ index 095595d..6da5c3d 100644
  }
  
  ErgoKvView ErgoModel::cache_view(int layer) const {
-@@ -504,13 +608,33 @@ bool ErgoModel::fold_routes_owned(const ErgoMoeResident& w, uint16_t* routes, in
+@@ -496,6 +608,10 @@ bool ErgoModel::fold_routes_owned(const ErgoMoeResident& w, uint16_t* routes, in
+   // The host-driven reducer's prefill folds only: a decode step's fold is
+   // one latency collective, and a recorded pass stages its rows.
+   if (!boundary_ || capture || boundary_->stream_ordered() || d_owned_ == nullptr || routes != routes_) return false;
++  // An uneven final chunk cannot have equal NCCL receive counts. The bulk
++  // path would already all-reduce the routes on every rank. Combine those
++  // complete rows locally instead of reducing a second, zero-filled buffer.
++  if (T % world_ != 0 && boundary_->supports_allgather()) return false;
+   const size_t H = static_cast<size_t>(cfg_.hidden_size);
+   const size_t unit = static_cast<size_t>(moe_->routes_per_token()) * H;  // a token's rows
+   DGPP_CUDA_OK(cudaStreamSynchronize(stream_));
+@@ -504,13 +620,33 @@ bool ErgoModel::fold_routes_owned(const ErgoMoeResident& w, uint16_t* routes, in
      owned_count_ = 0;
      for (int t = 0; t < T; ++t)
        if (boundary_->owns_unit(t, T, unit)) h_owned_[owned_count_++] = t;
@@ -11153,7 +11224,7 @@ index 095595d..6da5c3d 100644
    // The other ranks' tokens stay zero here, so the fold of y_ adds zeros to
    // the owner's row: every rank ends with every token's row.
    DGPP_CUDA_OK(cudaMemsetAsync(y_, 0, static_cast<size_t>(T) * H * sizeof(uint16_t), stream_));
-@@ -559,6 +683,12 @@ void ErgoModel::fill_layer_windows(const ErgoLayerResident& r, ErgoAttnWindows&
+@@ -559,6 +695,12 @@ void ErgoModel::fill_layer_windows(const ErgoLayerResident& r, ErgoAttnWindows&
      w.beside_output.add(r.moe_w.router_bias, bias_bytes);
      w.beside_output.budget = router_bytes + bias_bytes;
      matrix(w.beside_output, r.moe_w.shared_up);
@@ -11166,7 +11237,7 @@ index 095595d..6da5c3d 100644
    } else {
      matrix(w.beside_output, r.dense.up);
    }
-@@ -584,12 +714,19 @@ void ErgoModel::prefetch_ffn_side(const ErgoLayerResident& r) {
+@@ -584,12 +726,19 @@ void ErgoModel::prefetch_ffn_side(const ErgoLayerResident& r) {
    if (r.moe) {
      const ErgoMoeResident& m = r.moe_w;
      const size_t router_bytes = static_cast<size_t>(cfg_.num_experts) * H * 2;
@@ -11189,7 +11260,7 @@ index 095595d..6da5c3d 100644
    } else {
      prefetch_.open_window(stream_, prefetch_window_bytes_, prefetch_.boundary_rate());
      prefetch_matrix(r.dense.up);
-@@ -660,7 +797,7 @@ void ErgoModel::accumulate_draft_tap(int completed_layer, int rows, bool capture
+@@ -660,7 +809,7 @@ void ErgoModel::accumulate_draft_tap(int completed_layer, int rows, bool capture
    const size_t fc_elems = static_cast<size_t>(FR) * H;
    if (!dw.x.fc.empty()) {
      launch_exl3_gemm_f32(x_, static_cast<size_t>(H), dw.x.fc[static_cast<size_t>(tap)], df_.tap_gemm_out(), rows, FR, H,
@@ -11198,7 +11269,7 @@ index 095595d..6da5c3d 100644
    } else if (dw.fc_fp8 != nullptr) {
      const size_t block_scales = static_cast<size_t>(FR / 128) * (H / 128);
      launch_mma_gemv_fp8_f32(x_, static_cast<size_t>(H), dw.fc_fp8 + static_cast<size_t>(tap) * fc_elems,
-@@ -755,7 +892,20 @@ void ErgoModel::enqueue_layer(const ErgoLayerResident& r, int T, const WalkRows&
+@@ -755,7 +904,20 @@ void ErgoModel::enqueue_layer(const ErgoLayerResident& r, int T, const WalkRows&
      const int R = moe_->routes_per_token();
      uint16_t* routes = stage(routes_, T * R, H, rows.capture);
      const int64_t* positions = rows.decode || (rows.run && rows.run->decode_spans) ? rows.pos : nullptr;
@@ -11220,7 +11291,7 @@ index 095595d..6da5c3d 100644
      if (rows.decode) prefetch_attention_side(r.layer + 1);
      if (rows.owned_routes &&
          boundary_->token_partition(routes, T, R * H, /*gather=*/false)) {
-@@ -800,12 +950,20 @@ ErgoModel::Outputs ErgoModel::run_rows(const RowRun& run) {
+@@ -800,12 +962,20 @@ ErgoModel::Outputs ErgoModel::run_rows(const RowRun& run) {
    rows.pos = in.pos;
    rows.decode = run.decode;
    rows.capture = run.capture;
@@ -11246,7 +11317,7 @@ index 095595d..6da5c3d 100644
    capturing_states_ = run.capture_layers;
    if (run.capture_layers) {
      captured_states_.clear();
-@@ -814,10 +972,12 @@ ErgoModel::Outputs ErgoModel::run_rows(const RowRun& run) {
+@@ -814,10 +984,12 @@ ErgoModel::Outputs ErgoModel::run_rows(const RowRun& run) {
      capture_state(embedded, T);
      captured_embedding_ = std::move(embedded[0]);
    }
@@ -11260,7 +11331,7 @@ index 095595d..6da5c3d 100644
      const bool traced = r.moe && !run.capture && (run.capture_layers || trace_routes_);
      const size_t slot = r.moe ? static_cast<size_t>(cfg_.moe_ordinal(layer)) * static_cast<size_t>(max_tokens_) * K : 0;
      if (traced) {
-@@ -838,7 +998,7 @@ ErgoModel::Outputs ErgoModel::run_rows(const RowRun& run) {
+@@ -838,7 +1010,7 @@ ErgoModel::Outputs ErgoModel::run_rows(const RowRun& run) {
                           logits_ + static_cast<size_t>(output_row) * V, n, V, H, static_cast<size_t>(V), stream_,
                           gw_.ws, gw_.bytes);
    });
@@ -11269,7 +11340,7 @@ index 095595d..6da5c3d 100644
    if (run.decode) prefetch_.join(stream_);
    if (!run.capture && boundary_) boundary_->settle();
    out = finish_run(run, std::move(out), packed_logits);
-@@ -893,4 +1053,42 @@ void ErgoModel::graph_prepare() {
+@@ -893,4 +1065,42 @@ void ErgoModel::graph_prepare() {
    DGPP_CUDA_OK(cudaStreamSynchronize(stream_));
  }
  
@@ -11789,6 +11860,247 @@ index 9a23b1a..14c2ee9 100644
    static int max_layer(const Config& c) { return c.num_hidden_layers; }
    static int main_layers(const Config& c) { return c.num_hidden_layers; }
    static std::vector<Expected> layer_table(const Config& c, int layer) { return ergo_expected_layer_tensors(c, layer); }
+diff --git a/src/models/kv_pool.cpp b/src/models/kv_pool.cpp
+index 69cdede..904b230 100644
+--- a/src/models/kv_pool.cpp
++++ b/src/models/kv_pool.cpp
+@@ -3,8 +3,12 @@
+ #include <algorithm>
+ #include <stdexcept>
+ #include <string>
++#include <utility>
++
++#include <cuda.h>
+ 
+ #include "common/cuda_check.hpp"
++#include "common/log.hpp"
+ 
+ namespace dgpp {
+ 
+@@ -24,9 +28,116 @@ void validate(const KvPoolShape& s) {
+ }
+ }  // namespace
+ 
++// Fixed K/V addresses for the graph and the NVMe gather/scatter descriptors.
++// The LIFO block table hands out 0,1,... and reuses every returned block
++// before the next untouched id. Thus its high-water count covers every id,
++// including shared prefixes, partial-block copies and pinned disk restores.
++// Grow only, before publishing an id. No remap or stream work during replay.
++struct KvPool::Tail {
++  CUdeviceptr base = 0;
++  CUmemAllocationProp prop{};
++  size_t plane = 0, planes = 0, stride = 0, step = 0, backed = 0;
++  std::vector<std::pair<CUdeviceptr, size_t>> mappings;
++
++  static void check(CUresult result, const char* operation) {
++    if (result == CUDA_SUCCESS) return;
++    const char* message = nullptr;
++    cuGetErrorString(result, &message);
++    throw std::runtime_error(std::string("KvPool: ") + operation + ": " + (message ? message : "CUDA failure"));
++  }
++
++  Tail(const KvPoolShape& s, size_t bytes_per_plane) : plane(bytes_per_plane), planes(2 * s.layers()) {
++    (void)cudaFree(nullptr);  // ensure primary CUDA context exists before driver VMM calls
++    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
++    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
++    DGPP_CUDA_OK(cudaGetDevice(&prop.location.id));
++    size_t gran = 0;
++    check(cuMemGetAllocationGranularity(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM), "granularity");
++    if (!s.fp8() || s.bf16_tail_layers || s.k_dim != s.v_dim ||
++        !std::all_of(s.kv_heads.begin(), s.kv_heads.end(), [&](int h) { return h == s.kv_heads.front(); }) ||
++        !gran || plane % (4 * gran))
++      throw std::invalid_argument("KvPool: deferred tail needs aligned, uniform FP8 K/V planes");
++    stride = static_cast<size_t>(s.block_tokens) * s.kv_heads.front() * s.k_dim;
++    // The 1M TP4 pool adds 32K tokens (256 MiB per rank) at a time.
++    step = plane % (32 * gran) == 0 ? plane / 32 : gran;
++    mappings.reserve(planes * (1 + plane / 4 / step));
++    check(cuMemAddressReserve(&base, plane * planes, 0, 0, 0), "reserve");
++  }
++
++  void rollback(size_t from) noexcept {
++    while (mappings.size() > from) {
++      const auto [ptr, bytes] = mappings.back();
++      cuMemUnmap(ptr, bytes);
++      mappings.pop_back();
++    }
++  }
++
++  ~Tail() {
++    rollback(0);
++    if (base) cuMemAddressFree(base, plane * planes);
++  }
++
++  bool grow(size_t to, bool throw_on_oom = true) {
++    to = std::min(to, plane);
++    if (to <= backed) return true;
++    const size_t bytes = to - backed;
++    const size_t initial = mappings.size();
++    CUmemAccessDesc access{};
++    access.location = prop.location;
++    access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
++    auto handle_oom = [&](CUresult rc, const char* op) -> bool {
++      if (!throw_on_oom && rc == CUDA_ERROR_OUT_OF_MEMORY) {
++        rollback(initial);
++        DGPP_LOG_WARN("KvPool: deferred tail {} hit OOM growing {} -> {} MiB/plane ({} planes); rolled back", op,
++                      backed >> 20, to >> 20, planes);
++        return true;
++      }
++      check(rc, op);
++      return false;
++    };
++    try {
++      for (size_t i = 0; i < planes; ++i) {
++        CUmemGenericAllocationHandle handle{};
++        const CUresult alloc_rc = cuMemCreate(&handle, bytes, &prop, 0);
++        if (handle_oom(alloc_rc, "allocate")) return false;
++        const CUdeviceptr ptr = base + i * plane + backed;
++        const CUresult mapped = cuMemMap(ptr, bytes, 0, handle, 0);
++        cuMemRelease(handle);  // a successful mapping holds its own reference
++        if (handle_oom(mapped, "map")) return false;
++        mappings.emplace_back(ptr, bytes);
++        const CUresult access_rc = cuMemSetAccess(ptr, bytes, &access, 1);
++        if (handle_oom(access_rc, "set access")) return false;
++      }
++    } catch (...) {
++      rollback(initial);
++      throw;
++    }
++    backed = to;
++    return true;
++  }
++};
++
++KvPool::KvPool() = default;
++
++int64_t KvPool::backed_blocks() const {
++  return tail_ ? static_cast<int64_t>(tail_->backed / tail_->stride) : total_blocks();
++}
++
++bool KvPool::back_blocks(int64_t count) {
++  if (!tail_ || count <= backed_blocks()) return true;
++  if (pre_grow_hook_) pre_grow_hook_();
++  if (count <= backed_blocks()) return true;
++  const size_t bytes = static_cast<size_t>(count) * tail_->stride;
++  const size_t target = std::min(tail_->plane, (bytes + tail_->step - 1) / tail_->step * tail_->step);
++  if (target <= tail_->backed) return true;
++  return tail_->grow(target, /*throw_on_oom=*/false);
++}
++
+ KvPool::~KvPool() {
+-  cudaFree(k_base_);
+-  cudaFree(v_base_);
++  if (!tail_) {
++    cudaFree(k_base_);
++    cudaFree(v_base_);
++  }
+   cudaFree(ks_base_);
+   cudaFree(vs_base_);
+ }
+@@ -57,14 +168,21 @@ size_t KvPool::cache_bytes(const KvPoolShape& s) {
+          PagedBlockTable::table_bytes(s.max_requests, s.token_slots / s.block_tokens);
+ }
+ 
+-void KvPool::init(const KvPoolShape& shape) {
++void KvPool::init(const KvPoolShape& shape, bool defer_tail) {
+   if (initialized_) throw std::logic_error("KvPool: init twice");
+   validate(shape);
+   shape_ = shape;
+   plane_offsets(shape_, k_off_, v_off_, s_off_);
+   auto alloc = [](void** p, size_t bytes) { DGPP_CUDA_OK(cudaMalloc(p, std::max<size_t>(bytes, 1))); };
+-  alloc(reinterpret_cast<void**>(&k_base_), k_off_.back());
+-  alloc(reinterpret_cast<void**>(&v_base_), v_off_.back());
++  if (defer_tail) {
++    tail_ = std::make_unique<Tail>(shape_, k_off_[1]);
++    tail_->grow(tail_->plane / 4 * 3);
++    k_base_ = reinterpret_cast<uint16_t*>(tail_->base);
++    v_base_ = reinterpret_cast<uint16_t*>(tail_->base + k_off_.back());
++  } else {
++    alloc(reinterpret_cast<void**>(&k_base_), k_off_.back());
++    alloc(reinterpret_cast<void**>(&v_base_), v_off_.back());
++  }
+   if (shape_.fp8()) {
+     alloc(reinterpret_cast<void**>(&ks_base_), s_off_.back() * sizeof(float));
+     alloc(reinterpret_cast<void**>(&vs_base_), s_off_.back() * sizeof(float));
+@@ -96,8 +214,13 @@ KvCache KvPool::view(int layer) const {
+ 
+ void KvPool::reset_all(cudaStream_t stream) {
+   if (!initialized_) throw std::logic_error("KvPool: reset_all before init");
+-  DGPP_CUDA_OK(cudaMemsetAsync(k_base_, 0, k_off_.back(), stream));
+-  DGPP_CUDA_OK(cudaMemsetAsync(v_base_, 0, v_off_.back(), stream));
++  if (tail_) {
++    for (const auto& [ptr, bytes] : tail_->mappings)
++      DGPP_CUDA_OK(cudaMemsetAsync(reinterpret_cast<void*>(ptr), 0, bytes, stream));
++  } else {
++    DGPP_CUDA_OK(cudaMemsetAsync(k_base_, 0, k_off_.back(), stream));
++    DGPP_CUDA_OK(cudaMemsetAsync(v_base_, 0, v_off_.back(), stream));
++  }
+   if (shape_.fp8()) {
+     DGPP_CUDA_OK(cudaMemsetAsync(ks_base_, 0, s_off_.back() * sizeof(float), stream));
+     DGPP_CUDA_OK(cudaMemsetAsync(vs_base_, 0, s_off_.back() * sizeof(float), stream));
+diff --git a/src/models/kv_pool.hpp b/src/models/kv_pool.hpp
+index f4adace..6682f39 100644
+--- a/src/models/kv_pool.hpp
++++ b/src/models/kv_pool.hpp
+@@ -11,6 +11,8 @@
+ // K and V heads each their own.
+ #include <cstddef>
+ #include <cstdint>
++#include <functional>
++#include <memory>
+ #include <vector>
+ 
+ #include <cuda_runtime.h>
+@@ -55,12 +57,14 @@ struct KvCache {
+ 
+ class KvPool {
+  public:
+-  KvPool() = default;
++  KvPool();
+   ~KvPool();
+   KvPool(const KvPool&) = delete;
+   KvPool& operator=(const KvPool&) = delete;
+ 
+-  void init(const KvPoolShape& shape);
++  void init(const KvPoolShape& shape, bool defer_tail = false);
++  void set_pre_grow_hook(std::function<void()> hook) { pre_grow_hook_ = std::move(hook); }
++  int64_t backed_blocks() const;
+   bool initialized() const { return initialized_; }
+   static size_t cache_bytes(const KvPoolShape& shape);
+ 
+@@ -75,6 +79,10 @@ class KvPool {
+   KvCache view(int layer) const;
+ 
+   bool ensure_request_blocks(int req, int64_t tokens, cudaStream_t stream) {
++    if (tail_ && req >= 0 && req < shape_.max_requests && tokens > 0 && tokens <= shape_.token_slots) {
++      const int64_t extra = block_count_for_tokens(tokens) - request_blocks(req);
++      if (extra > 0 && extra <= free_blocks() && !back_blocks(blocks_in_use() + extra)) return false;
++    }
+     return table_.ensure_request_blocks(req, tokens, stream);
+   }
+   void release_request_blocks(int req, cudaStream_t stream) {
+@@ -89,7 +97,10 @@ class KvPool {
+   }
+   void pin_blocks(const int32_t* blocks, int64_t n) { table_.pin_blocks(blocks, n); }
+   void unpin_blocks(const int32_t* blocks, int64_t n) { table_.unpin_blocks(blocks, n); }
+-  int32_t acquire_pinned_block() { return table_.acquire_pinned_block(); }
++  int32_t acquire_pinned_block() {
++    if (tail_ && free_blocks() > 0 && !back_blocks(blocks_in_use() + 1)) return -1;
++    return table_.acquire_pinned_block();
++  }
+   // Every layer's rows of physical block `src` into `dst`, stream-ordered.
+   void copy_block_contents(int32_t src, int32_t dst, cudaStream_t stream);
+   int32_t block_refcount(int32_t block) const { return table_.block_refcount(block); }
+@@ -100,6 +111,10 @@ class KvPool {
+   std::vector<CachePlane> planes() const;
+ 
+  private:
++  struct Tail;
++  std::unique_ptr<Tail> tail_;
++  std::function<void()> pre_grow_hook_;
++  bool back_blocks(int64_t count);
+   KvPoolShape shape_;
+   bool initialized_ = false;
+   PagedBlockTable table_;
 diff --git a/src/models/moe_layer.cpp b/src/models/moe_layer.cpp
 index e09181d..b036a91 100644
 --- a/src/models/moe_layer.cpp
@@ -12177,7 +12489,7 @@ index cdc22fc..b859085 100644
    uint16_t* d_sh_gate_ = nullptr;   // [decode_slots, inter]
    uint16_t* d_sh_up_ = nullptr;
 diff --git a/src/net/bus_kernel.cu b/src/net/bus_kernel.cu
-index 92d743a..420af59 100644
+index 92d743a..3fadd19 100644
 --- a/src/net/bus_kernel.cu
 +++ b/src/net/bus_kernel.cu
 @@ -1838,6 +1838,291 @@ __global__ __launch_bounds__(Threads) void bus_allreduce_flag_kernel(
@@ -12295,9 +12607,9 @@ index 92d743a..420af59 100644
 +  if (!partition.gather) {
 +    // Phase 2A (ReduceScatter): wait per-part flags for my_rank's slice and fold
 +    // in exact ascending global-rank FP32 order (0 -> 1 -> 2 -> 3).
-+    const int left_rank = (my_rank + 3) % kWorld;
-+    const int right_rank = (my_rank + 1) % kWorld;
-+    const int opp_rank = (my_rank + 2) % kWorld;
++    const int left_rank = v.ring_left;
++    const int right_rank = v.ring_right;
++    const int opp_rank = v.ring_opp;
 +    const int p_L = left_rank < my_rank ? left_rank : left_rank - 1;
 +    const int p_R = right_rank < my_rank ? right_rank : right_rank - 1;
 +    const int p_O = opp_rank < my_rank ? opp_rank : opp_rank - 1;
@@ -12548,14 +12860,17 @@ index 92d743a..420af59 100644
 +
  }  // namespace dgpp::net
 diff --git a/src/net/bus_kernel.hpp b/src/net/bus_kernel.hpp
-index dfb0874..d96a544 100644
+index dfb0874..09cf233 100644
 --- a/src/net/bus_kernel.hpp
 +++ b/src/net/bus_kernel.hpp
-@@ -272,8 +272,88 @@ struct BusAllReduceGraphView {
+@@ -272,8 +272,89 @@ struct BusAllReduceGraphView {
  struct BusTokenGraphView : BusAllReduceGraphView {
    BusTokenPartition partition;
    uint32_t (*part_ready)[kBusFlagMaxParts] = nullptr;
-+  int ring_2hop = 0;  // 1 when backed by kFlagRing2Hop (ring_roce)
++  int8_t ring_2hop = 0;
++  int8_t ring_left = -1;
++  int8_t ring_right = -1;
++  int8_t ring_opp = -1;
  };
  
 +// Per-owner chunk slice and flag-part geometry for kFlagRing2Hop native
@@ -12605,16 +12920,14 @@ index dfb0874..d96a544 100644
 +  }
 +}
 +
-+// Expected Hop-2 relay part bitmasks for rank `my_rank` in a 4-rank ring
-+// (L = (r+3)%4, R = (r+1)%4). In ReduceScatter, L sends R's slice Half 0 on
++// Relay masks use physical neighbors, independent of the logical rank.
++// In ReduceScatter, L sends R's slice Half 0 on
 +// L->R and R sends L's slice Half 1 on R->L; in AllGather, L sends L's slice
 +// Half 0 on L->R and R sends R's slice Half 1 on R->L.
 +DGPP_BUS_HD inline void bus_ring_partition_relay_masks(BusTokenPartition partition,
-+                                                       uint32_t elems, int my_rank,
++                                                       uint32_t elems, int left_rank, int right_rank,
 +                                                       int lanes, uint32_t* need_L_to_R,
 +                                                       uint32_t* need_R_to_L) {
-+  const int left_rank = (my_rank + 3) % 4;
-+  const int right_rank = (my_rank + 1) % 4;
 +  const int owner_LR = partition.gather ? left_rank : right_rank;
 +  const int owner_RL = partition.gather ? right_rank : left_rank;
 +  const BusRingSlicePlan plan_LR = bus_ring_slice_plan(partition, elems, 4, owner_LR);
@@ -12640,7 +12953,7 @@ index dfb0874..d96a544 100644
  // Records one collective node onto `stream` (the caller's capturing
  // stream). The same fold as the eager one-shot (canonical rank order),
  // so a graph replay is bitwise the eager result. `cell` is this node's
-@@ -551,4 +631,8 @@ inline float bf16_to_f32(uint16_t h) {
+@@ -551,4 +632,8 @@ inline float bf16_to_f32(uint16_t h) {
  // FLOPs per thread; the result lands in buf[256].
  cudaError_t launch_bus_warm_work(cudaStream_t stream, float* buf, int spins);
  
@@ -12764,7 +13077,7 @@ index 045aba5..1184b79 100644
  // The credit record that travels in the RDMA WRITE. Fields are published in
  // order (hash, slot) with `seq` last, so a reader that acquire-loads `seq`
 diff --git a/src/net/collective_bus.cpp b/src/net/collective_bus.cpp
-index 291c03a..87aabde 100644
+index 291c03a..8ac8fe8 100644
 --- a/src/net/collective_bus.cpp
 +++ b/src/net/collective_bus.cpp
 @@ -6,6 +6,8 @@
@@ -13064,9 +13377,9 @@ index 291c03a..87aabde 100644
 +  struct RingState {
 +    bool active = false;
 +    int lanes_per_dir = 0;  // 1 or 2
-+    int left_rank = -1;     // (my_rank + 3) % 4
-+    int right_rank = -1;    // (my_rank + 1) % 4
-+    int opp_rank = -1;      // (my_rank + 2) % 4
++    int left_rank = -1;     // physical topology
++    int right_rank = -1;    // physical topology
++    int opp_rank = -1;      // physical topology
 +    std::vector<LaneState> left_lanes;   // [lanes_per_dir] <-> L's right_lanes
 +    std::vector<LaneState> right_lanes;  // [lanes_per_dir] <-> R's left_lanes
 +    uint64_t left_peer_opp_ring_off[kRingMaxLanesPerDir] = {};
@@ -13255,7 +13568,7 @@ index 291c03a..87aabde 100644
 +          for (int l = 0; l < lanes; ++l)
 +            v.recv[vi++] = recv_view_of(ring.right_lanes[static_cast<size_t>(l)]);
 +        } else {
-+          // Opposite rank O = (my_rank + 2) % 4:
++          // Opposite rank across the ring:
 +          // Lane 0 arrives via L's right_lanes[0] into my left_lanes[0].opp;
 +          // Lane 1 arrives via R's left_lanes[1] into my right_lanes[1].opp.
 +          v.recv[vi++] = opp_recv_view_of(ring.left_lanes[0]);
@@ -13331,7 +13644,7 @@ index 291c03a..87aabde 100644
 +  void ring_part_masks(uint32_t elems, BusTokenPartition partition,
 +                       uint32_t* need_L_to_R, uint32_t* need_R_to_L) const {
 +    if (partition.width > 0) {
-+      bus_ring_partition_relay_masks(partition, elems, opt.my_rank,
++      bus_ring_partition_relay_masks(partition, elems, ring.left_rank, ring.right_rank,
 +                                     ring.lanes_per_dir, need_L_to_R,
 +                                     need_R_to_L);
 +      return;
@@ -13440,9 +13753,9 @@ index 291c03a..87aabde 100644
 +            if (!post_one(ring.right_lanes[0], pb, pe, s, true, 0u)) return false;
 +          }
 +          const bool trim_tail =
-+              opt.my_rank != 2 && plan_O.parts > 0 && plan_R.hi > 0 && (plan_R.hi - 1u) == plan_O.lo;
++              ring.right_rank < ring.opp_rank && plan_O.parts > 0 && plan_R.hi > 0 && (plan_R.hi - 1u) == plan_O.lo;
 +          const bool trim_head =
-+              opt.my_rank == 2 && plan_O.parts > 0 && plan_O.hi > 0 && (plan_R.lo + 1u) == plan_O.hi;
++              ring.right_rank > ring.opp_rank && plan_O.parts > 0 && plan_O.hi > 0 && (plan_R.lo + 1u) == plan_O.hi;
 +          for (uint32_t s = 0; s < plan_R.parts; ++s) {
 +            uint32_t pb = 0, pmid = 0, pe = 0;
 +            bus_ring_slice_part_bounds(plan_R, s, 1, &pb, &pmid, &pe);
@@ -14297,7 +14610,7 @@ index 291c03a..87aabde 100644
 +      return false;
 +    }
 +
-+    // Deterministically pair local RoCE devices to L=(r+3)%4 and R=(r+1)%4
++    // Deterministically pair local RoCE devices to the two physical neighbors
 +    // using IPv4 /24 subnet prefix matching (sorted ascending).
 +    std::array<std::vector<RingDeviceDesc>, 4> all_devs{};
 +    for (int r = 0; r < 4; ++r) {
@@ -14328,9 +14641,9 @@ index 291c03a..87aabde 100644
 +      if (r != opt.my_rank) peer_ranks.push_back(r);
 +
 +    ring.lanes_per_dir = pairing.lanes_per_dir;
-+    ring.left_rank = (opt.my_rank + 3) % 4;
-+    ring.right_rank = (opt.my_rank + 1) % 4;
-+    ring.opp_rank = (opt.my_rank + 2) % 4;
++    ring.left_rank = pairing.left_rank;
++    ring.right_rank = pairing.right_rank;
++    ring.opp_rank = pairing.opp_rank;
 +
 +    // Allocate staging superblock in HostUmaRegion (2 * kStageRing rows:
 +    // group 0 = kernel staging rows, group 1 = pre-stage handout rows) and
@@ -15672,7 +15985,7 @@ index 291c03a..87aabde 100644
    Impl& impl = *impl_;
    if (bf16_elems == 0 || bf16_elems % 2 != 0 ||
        bf16_elems * 2 > options_.lat_slot_bytes) {
-@@ -5141,13 +7400,9 @@ bool CollectiveBus::allreduce_record(cudaStream_t capture_stream,
+@@ -5141,13 +7400,12 @@ bool CollectiveBus::allreduce_record(cudaStream_t capture_stream,
    // The recv slabs and the staging block are pinned for the bus's
    // lifetime; src/dst are the caller's contract (documented).
    BusTokenGraphView v{};
@@ -15685,11 +15998,14 @@ index 291c03a..87aabde 100644
 -  v.lanes_per_peer = static_cast<int>(impl.lane_count());
 +  v.part_ready = impl.bulk_scratch ? impl.bulk_scratch->part_ready : nullptr;
 +  v.ring_2hop = impl.ring.active ? 1 : 0;
++  v.ring_left = static_cast<int8_t>(impl.ring.left_rank);
++  v.ring_right = static_cast<int8_t>(impl.ring.right_rank);
++  v.ring_opp = static_cast<int8_t>(impl.ring.opp_rank);
 +  impl.fill_graph_recv_views(v);
    v.stage_row_base = reinterpret_cast<uint16_t*>(impl.stage_buf(0, 0));
    v.send_peers = static_cast<int>(impl.peer_ranks.size());
    v.stage_ring = Impl::kStageRing;
-@@ -5195,6 +7450,13 @@ bool CollectiveBus::graph_record_end(std::string* error) {
+@@ -5195,6 +7453,13 @@ bool CollectiveBus::graph_record_end(std::string* error) {
      w.w1_recording = false;
      return true;
    }
@@ -15703,7 +16019,7 @@ index 291c03a..87aabde 100644
    Impl& impl = *impl_;
    std::lock_guard<std::mutex> lock(impl.coll_mu);
    if (!impl.graph.recording) {
-@@ -5234,6 +7496,11 @@ void CollectiveBus::dump_graph_cells(const char* why) {
+@@ -5234,6 +7499,11 @@ void CollectiveBus::dump_graph_cells(const char* why) {
      DGPP_LOG_INFO("bus graph cells ({}): a world of one has none", why);
      return;
    }
@@ -15715,7 +16031,7 @@ index 291c03a..87aabde 100644
    Impl& impl = *impl_;
    // The adopted window's variant (the one being walked), else the latest
    // armed one.
-@@ -5283,6 +7550,16 @@ void CollectiveBus::quiesce() {
+@@ -5283,6 +7553,16 @@ void CollectiveBus::quiesce() {
      impl.stopping.store(true, std::memory_order_relaxed);
      return;
    }
@@ -15732,7 +16048,7 @@ index 291c03a..87aabde 100644
  
    impl.stopping.store(true, std::memory_order_relaxed);
    impl.kick_engine();
-@@ -5295,11 +7572,23 @@ void CollectiveBus::quiesce() {
+@@ -5295,11 +7575,23 @@ void CollectiveBus::quiesce() {
    if (impl.coll.req) impl.poison_collective(*impl.coll.req);
    impl.poison_stream_collectives();
    impl.poison_live_graph_window();
@@ -15756,7 +16072,7 @@ index 291c03a..87aabde 100644
  
    // Orderly consumer stop: reserved sequence in every control cell.
    for (auto& peer_lanes : impl.peers) {
-@@ -5332,7 +7621,6 @@ void CollectiveBus::stop() {
+@@ -5332,7 +7624,6 @@ void CollectiveBus::stop() {
      }
      return;
    }
@@ -15764,7 +16080,7 @@ index 291c03a..87aabde 100644
    // Inline quiesce (we already hold stop_mu).
    if (!impl.quiesced) {
      impl.quiesced = true;
-@@ -5341,7 +7629,13 @@ void CollectiveBus::stop() {
+@@ -5341,7 +7632,13 @@ void CollectiveBus::stop() {
      if (impl.engine.joinable()) impl.engine.join();
  
      if (impl.coll.req) impl.poison_collective(*impl.coll.req);
@@ -15778,7 +16094,7 @@ index 291c03a..87aabde 100644
      if (impl.collective_stream) {
        cudaStreamSynchronize(impl.collective_stream);
        cudaStreamDestroy(impl.collective_stream);
-@@ -5364,6 +7658,56 @@ void CollectiveBus::stop() {
+@@ -5364,6 +7661,56 @@ void CollectiveBus::stop() {
      impl.consumers_launched = false;
    }
  
@@ -15835,7 +16151,7 @@ index 291c03a..87aabde 100644
    // Waiters must never hang: fail and release anything still registered.
    std::vector<std::shared_ptr<BusRequest>> remaining;
    {
-@@ -5374,12 +7718,8 @@ void CollectiveBus::stop() {
+@@ -5374,12 +7721,8 @@ void CollectiveBus::stop() {
    for (auto& req : remaining)
      impl.complete_request(req, false, "bus stopped");
  
@@ -15850,7 +16166,7 @@ index 291c03a..87aabde 100644
    if (impl.ar_ctl) {
      cudaFreeHost(impl.ar_ctl);
      impl.ar_ctl = nullptr;
-@@ -5411,20 +7751,38 @@ void CollectiveBus::stop() {
+@@ -5411,20 +7754,38 @@ void CollectiveBus::stop() {
      cudaFreeHost(impl.write_recs);
      impl.write_recs = nullptr;
    }
@@ -15894,7 +16210,7 @@ index 291c03a..87aabde 100644
  double CollectiveBus::bulk_pace_gbps() const {
    return impl_->opt.bulk_pace_gbps < 0 ? 0.0 : impl_->opt.bulk_pace_gbps;
  }
-@@ -5445,8 +7803,13 @@ BusStats CollectiveBus::stats() const {
+@@ -5445,8 +7806,13 @@ BusStats CollectiveBus::stats() const {
    out.engine_flight_posts = impl.engine_flight_posts.load(std::memory_order_relaxed);
    out.engine_flight_post_wakes = impl.engine_flight_post_wakes.load(std::memory_order_relaxed);
    out.engine_flight_parks_off = impl.flight_parks_off.load(std::memory_order_relaxed);
@@ -15910,7 +16226,7 @@ index 291c03a..87aabde 100644
    return out;
  }
  
-@@ -5457,6 +7820,16 @@ BusRecvView CollectiveBus::recv_view(int peer_rank, int lane) const {
+@@ -5457,6 +7823,16 @@ BusRecvView CollectiveBus::recv_view(int peer_rank, int lane) const {
    if (it == impl.peer_ranks.end() ||
        lane < 0 || lane >= static_cast<int>(impl.lane_count()))
      return {};
@@ -16035,10 +16351,10 @@ index 6188e39..ca23020 100644
  }  // namespace dgpp::net
 diff --git a/src/net/ring_topology.hpp b/src/net/ring_topology.hpp
 new file mode 100644
-index 0000000..7b21428
+index 0000000..ba7c48d
 --- /dev/null
 +++ b/src/net/ring_topology.hpp
-@@ -0,0 +1,312 @@
+@@ -0,0 +1,342 @@
 +#pragma once
 +
 +// Switchless 4-node dual-rail RoCE ring topology helpers (zero ibverbs/CUDA
@@ -16089,6 +16405,9 @@ index 0000000..7b21428
 +};
 +
 +struct RingNeighborPairing {
++  int left_rank = -1;
++  int right_rank = -1;
++  int opp_rank = -1;
 +  int lanes_per_dir = 0;  // 1 or 2
 +  int left_dev_idx[kRingMaxLanesPerDir] = {-1, -1};
 +  int right_dev_idx[kRingMaxLanesPerDir] = {-1, -1};
@@ -16189,9 +16508,7 @@ index 0000000..7b21428
 +
 +inline bool match_single_rank_neighbors(
 +    const std::array<std::vector<RingDeviceDesc>, 4>& all_devs, int rank,
-+    RingNeighborPairing* out, std::string* error) {
-+  const int left_rank = (rank + 3) % 4;
-+  const int right_rank = (rank + 1) % 4;
++    int left_rank, int right_rank, RingNeighborPairing* out, std::string* error) {
 +  const auto& mine = all_devs[static_cast<size_t>(rank)];
 +  const auto& ldevs = all_devs[static_cast<size_t>(left_rank)];
 +  const auto& rdevs = all_devs[static_cast<size_t>(right_rank)];
@@ -16281,6 +16598,9 @@ index 0000000..7b21428
 +  }
 +
 +  RingNeighborPairing p{};
++  p.left_rank = left_rank;
++  p.right_rank = right_rank;
++  p.opp_rank = 6 - rank - left_rank - right_rank;
 +  p.lanes_per_dir = static_cast<int>(left_matches.size());
 +  for (int l = 0; l < p.lanes_per_dir; ++l) {
 +    p.left_dev_idx[l] = left_matches[static_cast<size_t>(l)].local_idx;
@@ -16295,7 +16615,7 @@ index 0000000..7b21428
 +}  // namespace detail
 +
 +// Deterministically pairs each rank's active RoCEv2 IPv4-mapped devices to its
-+// ring neighbors L=(rank+3)%4 and R=(rank+1)%4 by /24 subnet, sorting matched
++// physical ring neighbors by IPv4 /24 subnet, sorting matched
 +// rails by /24 prefix ascending so both endpoints of every physical cable assign
 +// identical lane indices even when f0/f1 are physically swapped on odd/even
 +// nodes. Also validates that all 4 ranks agree on lanes_per_dir (1 or 2) and
@@ -16307,9 +16627,35 @@ index 0000000..7b21428
 +    if (error) *error = "ring_roce: my_rank must be in 0..3";
 +    return false;
 +  }
++  // For four nodes, the two neighbors of rank 0 determine the cycle.
++  // Orient it towards the smaller neighbor, as in the native gather plan.
++  // Only the transport follows the cycle. Rank order still owns the model
++  // slices, cache identities and floating-point reduction order.
++  std::array<int, 4> order{};
++  int neighbors = 0;
++  for (int r = 1; r < 4; ++r) {
++    bool adjacent = false;
++    for (const auto& a : all_devs[0]) {
++      uint32_t subnet = 0;
++      if (!extract_ipv4_subnet24(a.gid, &subnet)) continue;
++      for (const auto& b : all_devs[static_cast<size_t>(r)]) {
++        uint32_t other = 0;
++        if (extract_ipv4_subnet24(b.gid, &other) && subnet == other && a.gid[15] != b.gid[15])
++          adjacent = true;
++      }
++    }
++    if (adjacent) order[++neighbors] = r;
++  }
++  if (neighbors != 2) {
++    if (error) *error = "ring_roce: rank 0 needs exactly two distinct direct neighbors";
++    return false;
++  }
++  order[3] = order[2];
++  order[2] = 6 - order[1] - order[3];
 +  std::array<RingNeighborPairing, 4> pairings{};
-+  for (int r = 0; r < 4; ++r) {
-+    if (!detail::match_single_rank_neighbors(all_devs, r,
++  for (int i = 0; i < 4; ++i) {
++    const int r = order[i];
++    if (!detail::match_single_rank_neighbors(all_devs, r, order[(i + 3) % 4], order[(i + 1) % 4],
 +                                             &pairings[static_cast<size_t>(r)],
 +                                             error))
 +      return false;
@@ -16327,7 +16673,7 @@ index 0000000..7b21428
 +    }
 +  }
 +  for (int r = 0; r < 4; ++r) {
-+    const int rn = (r + 1) % 4;
++    const int rn = pairings[static_cast<size_t>(r)].right_rank;
 +    for (int l = 0; l < expected_lanes; ++l) {
 +      if (pairings[static_cast<size_t>(r)].right_subnet24[l] !=
 +          pairings[static_cast<size_t>(rn)].left_subnet24[l]) {
@@ -19945,10 +20291,10 @@ index cc2e76d..fb6033f 100644
 +
  int main() { return dgpp::test::run_all(); }
 diff --git a/tests/cuda/ergo_kernels_test.cu b/tests/cuda/ergo_kernels_test.cu
-index 48c86c8..b79cdd1 100644
+index 48c86c8..3c4a454 100644
 --- a/tests/cuda/ergo_kernels_test.cu
 +++ b/tests/cuda/ergo_kernels_test.cu
-@@ -30,11 +30,16 @@
+@@ -30,12 +30,18 @@
  
  #include "common/cuda_check.hpp"
  #include "common/dtypes.hpp"
@@ -19963,9 +20309,58 @@ index 48c86c8..b79cdd1 100644
  #include "kernels/moe_launch.hpp"
 +#include "kernels/sample_pick.hpp"
  #include "models/exl3_matrix.hpp"
++#include "models/kv_pool.hpp"
  #include "models/moe.hpp"
  #include "scale_gemm_test_helpers.hpp"
-@@ -869,10 +874,339 @@ void test_moe_rows() {
+ 
+@@ -602,6 +608,46 @@ void test_embedding() {
+   require_same(dh.get(), want, "the sharded embedding after the fold");
+ }
+ 
++void test_deferred_kv() {
++  dgpp::KvPoolShape shape;
++  shape.kv_heads.assign(2, 2);
++  shape.k_dim = shape.v_dim = 128;
++  shape.block_tokens = 64;
++  shape.max_requests = 2;
++  shape.token_slots = 131072;
++  shape.format = dgpp::LatentFormat::kFp8;
++  dgpp::KvPool pool;
++  pool.init(shape, true);
++  const int64_t initial = pool.total_blocks() * 3 / 4;
++  require(pool.backed_blocks() == initial, "initial backing");
++  const auto planes = pool.planes();
++  require(pool.ensure_request_blocks(0, initial * 64, nullptr), "initial reservation");
++  require(!pool.ensure_request_blocks(1, shape.token_slots, nullptr), "refuse overcommit");
++  const int32_t first = pool.request_table_row(0)[0];
++  require(pool.share_blocks_into(1, &first, 1, nullptr), "share prefix");
++  require(pool.backed_blocks() == initial, "sharing did not grow the pool");
++  for (const auto& p : planes)
++    DGPP_CUDA_OK(cudaMemset(p.base, 0x59, p.block_bytes));
++  const int32_t pin = pool.acquire_pinned_block();
++  require(pin == initial && pool.backed_blocks() > initial, "pinned block backed before restore");
++  pool.copy_block_contents(first, pin, nullptr);
++  for (const auto& p : planes) {
++    std::vector<uint8_t> bytes(p.block_bytes);
++    DGPP_CUDA_OK(cudaMemcpy(bytes.data(), p.base + pin * p.block_bytes, p.block_bytes, cudaMemcpyDeviceToHost));
++    require(std::all_of(bytes.begin(), bytes.end(), [](uint8_t x) { return x == 0x59; }), "prefix survived growth");
++  }
++  pool.release_request_blocks(0, nullptr);
++  pool.release_request_blocks(1, nullptr);
++  pool.unpin_blocks(&pin, 1);
++  require(pool.ensure_request_blocks(0, shape.token_slots, nullptr), "reserve the full context");
++  require(pool.backed_blocks() == pool.total_blocks(), "all blocks backed");
++  for (const auto& p : planes)
++    DGPP_CUDA_OK(cudaMemset(p.base + (pool.total_blocks() - 1) * p.block_bytes, 0x79, p.block_bytes));
++  pool.reset_all(nullptr);
++  DGPP_CUDA_OK(cudaDeviceSynchronize());
++  require(pool.blocks_in_use() == 0, "reset");
++}
++
+ void test_window() {
+   Rng rng(0xE465);
+   const int layers = 3, width = 256, requests = 2, ring = 24, rows = 10;
+@@ -869,10 +915,339 @@ void test_moe_rows() {
      std::printf("  widths up %d down %d shared %d: l2_rel up %.2e down %.2e, grouped == slot\n", mc.up_bits, mc.down_bits,
                  mc.shared_bits, worst_up, worst_down);
    }
@@ -20305,11 +20700,12 @@ index 48c86c8..b79cdd1 100644
  }  // namespace
  
  int main() {
-@@ -896,7 +1230,8 @@ int main() {
+@@ -896,7 +1271,9 @@ int main() {
                          {"MoE combine", test_combine},
                          {"embedding gather, terms and merge", test_embedding},
                          {"window snapshot and restore", test_window},
 -                        {"EXL3 MoE rows: up, down, row invariance, grouped == slot", test_moe_rows}};
++                        {"FP8 deferred KV backing, sharing, restore and growth", test_deferred_kv},
 +                        {"EXL3 MoE rows: up, down, row invariance, grouped == slot", test_moe_rows},
 +                        {"S4.3-A DSpark markov_stop gated kernels", test_s43_dspark_markov_stop}};
    int failed = 0;
@@ -23462,12 +23858,52 @@ index 0000000..0abb58a
 +    require(img_u->path() != img_m->path(), "uniform and mixed packs map to distinct ResidentImage files");
 +  }
 +}
+diff --git a/tests/unit/lookup_draft_test.cpp b/tests/unit/lookup_draft_test.cpp
+index 080d7cb..666a8fc 100644
+--- a/tests/unit/lookup_draft_test.cpp
++++ b/tests/unit/lookup_draft_test.cpp
+@@ -57,6 +57,35 @@ DGPP_TEST(lookup_propose_overlapping_period) {
+   require(lu.drafts[0] == 5, "from its own period");
+ }
+ 
++DGPP_TEST(lookup_block_respects_draft_window) {
++  dgpp::LookupHistoryIndex history;
++  const std::vector<int64_t> ids{1, 2, 3, 4, 5, 6, 7, 8, 21, 22, 31, 32, 1, 2, 3, 4, 5, 6, 7, 8};
++  history.assign(ids.data(), ids.size());
++  const auto copy = [&](int64_t window) {
++    return history.propose(nullptr, 0, 2, 6, 64, 8, window).drafts;
++  };
++  // Pending is at 19. The old continuation ends at 9, just before a 9-token window.
++  require(copy(9) == std::vector<int32_t>({21, 22}), "distant continuation still proposed");
++  require(!history.propose(nullptr, 0, 2, 6, 64, 8, 9).suppressed_in_window,
++          "distant continuation is not marked suppressed");
++  require(copy(10).empty(), "one visible row suffices to leave the block to the draft");
++  require(history.propose(nullptr, 0, 2, 6, 64, 8, 10).suppressed_in_window,
++          "suppressed in-window match sets suppressed_in_window to block suffix memory fallback");
++  require(copy(4096).empty(), "the entire prompt is in the draft window");
++  require(history.propose(nullptr, 0, 2, 6, 64, 8, 4096).suppressed_in_window,
++          "full-prompt window suppression sets suppressed_in_window");
++  require(copy(0) == std::vector<int32_t>({21, 22}), "unbounded lookup for chained MTP");
++  require(history.propose(nullptr, 0, 2, 6, 8, 8, 4096).drafts == copy(0),
++          "sustained verbatim copy still uses the full matched suffix");
++  require(!history.propose(nullptr, 0, 2, 6, 8, 8, 4096).suppressed_in_window,
++          "sustained verbatim copy is not marked suppressed");
++  // A match below nmin inside the window must not suppress cross-session fallback.
++  const std::vector<int64_t> short_ids{1, 2, 3, 4, 91, 92, 1, 2, 3, 4};
++  history.assign(short_ids.data(), short_ids.size());
++  require(!history.propose(nullptr, 0, 2, 6, 64, 8, 4096).suppressed_in_window,
++          "below-nmin match does not set suppressed_in_window");
++}
++
+ DGPP_TEST(lookup_fuse_strong_takes_lookup) {
+   const std::vector<int32_t> mtp = {1, 2, 3};
+   dgpp::LookupDraft lu;
 diff --git a/tests/unit/ring_topology_test.cpp b/tests/unit/ring_topology_test.cpp
 new file mode 100644
-index 0000000..69b5148
+index 0000000..fd9f344
 --- /dev/null
 +++ b/tests/unit/ring_topology_test.cpp
-@@ -0,0 +1,834 @@
+@@ -0,0 +1,853 @@
 +// Unit tests for switchless 4-node 2-hop RoCE ring topology pairing, device
 +// list parsing, and collective_transport="ring_roce" config/journal round-trip
 +// + backward compatibility.
@@ -23604,6 +24040,17 @@ index 0000000..69b5148
 +    require(dgpp::net::pair_ring_neighbors(all, r, &p[static_cast<size_t>(r)], &err),
 +            "pairing succeeded for rank " + std::to_string(r) + ": " + err);
 +    require(p[static_cast<size_t>(r)].lanes_per_dir == 2, "dual-rail lanes_per_dir == 2");
++  }
++  // Rewire both rails while keeping ranks and shard identities unchanged.
++  auto moved = all;
++  std::swap(moved[1], moved[2]);
++  const int next[] = {2, 3, 1, 0};
++  for (int r = 0; r < 4; ++r) {
++    dgpp::net::RingNeighborPairing link{};
++    std::string error;
++    require(dgpp::net::pair_ring_neighbors(moved, r, &link, &error), "rewired ring: " + error);
++    require(link.lanes_per_dir == 2 && link.right_rank == next[r] &&
++                link.opp_rank == next[next[r]] && next[link.left_rank] == r, "physical peers after recabling");
 +  }
 +  // Verify exact device indices on rank 0 and rank 1 (swapped f0/f1 + sorted /24)
 +  require(p[0].right_dev_idx[0] == 2 && p[0].right_dev_idx[1] == 0,
@@ -23919,9 +24366,9 @@ index 0000000..69b5148
 +        for (int lanes : {1, 2}) {
 +          for (int r = 0; r < 4; ++r) {
 +            uint32_t need_LR = 0, need_RL = 0;
-+            bus_ring_partition_relay_masks(part, elems, r, lanes, &need_LR, &need_RL);
 +            const int L = (r + 3) % 4;
 +            const int R = (r + 1) % 4;
++            bus_ring_partition_relay_masks(part, elems, L, R, lanes, &need_LR, &need_RL);
 +            const int owner_LR = gather ? L : R;
 +            const int owner_RL = gather ? R : L;
 +            const BusRingSlicePlan pLR = bus_ring_slice_plan(part, elems, 4, owner_LR);
@@ -23935,7 +24382,9 @@ index 0000000..69b5148
 +  }
 +}
 +
-+DGPP_TEST(ring_token_partition_rs_and_ag_4rank_simulation) {
++static void simulate_ring(const std::array<int, 4>& next) {
++  std::array<int, 4> prev{};
++  for (int i = 0; i < 4; ++i) prev[next[i]] = i;
 +  using dgpp::net::BusRingSlicePlan;
 +  using dgpp::net::BusTokenPartition;
 +  using dgpp::net::bf16_from_f32_rne;
@@ -24024,7 +24473,7 @@ index 0000000..69b5148
 +
 +        // Hop 1
 +        for (int r = 0; r < 4; ++r) {
-+          const int L = (r + 3) % 4, R = (r + 1) % 4, O = (r + 2) % 4;
++          const int L = prev[r], R = next[r], O = next[next[r]];
 +          const BusRingSlicePlan pO = bus_ring_slice_plan(part, elems, 4, O);
 +          const BusRingSlicePlan pR = bus_ring_slice_plan(part, elems, 4, R);
 +          const BusRingSlicePlan pL = bus_ring_slice_plan(part, elems, 4, L);
@@ -24059,9 +24508,9 @@ index 0000000..69b5148
 +              nodes[static_cast<size_t>(R)].rx_imm_L |= static_cast<uint8_t>(1u << s);
 +            }
 +            const bool trim_tail =
-+                r != 2 && pO.parts > 0 && pR.hi > 0 && (pR.hi - 1u) == pO.lo;
++                R < O && pO.parts > 0 && pR.hi > 0 && (pR.hi - 1u) == pO.lo;
 +            const bool trim_head =
-+                r == 2 && pO.parts > 0 && pO.hi > 0 && (pR.lo + 1u) == pO.hi;
++                R > O && pO.parts > 0 && pO.hi > 0 && (pR.lo + 1u) == pO.hi;
 +            for (uint32_t s = 0; s < pR.parts; ++s) {
 +              uint32_t pb = 0, pmid = 0, pe = 0;
 +              bus_ring_slice_part_bounds(pR, s, 1, &pb, &pmid, &pe);
@@ -24085,9 +24534,9 @@ index 0000000..69b5148
 +
 +        // Hop 2 Relay: verify rx_imm matches need_LR/need_RL exactly and copy to opp slabs.
 +        for (int r = 0; r < 4; ++r) {
-+          const int L = (r + 3) % 4, R = (r + 1) % 4;
++          const int L = prev[r], R = next[r];
 +          uint32_t need_LR = 0, need_RL = 0;
-+          bus_ring_partition_relay_masks(part, elems, r, lanes, &need_LR, &need_RL);
++          bus_ring_partition_relay_masks(part, elems, L, R, lanes, &need_LR, &need_RL);
 +          require(nodes[static_cast<size_t>(r)].rx_imm_L == need_LR, "RS rx_imm_L == need_LR");
 +          require(nodes[static_cast<size_t>(r)].rx_imm_R == need_RL, "RS rx_imm_R == need_RL");
 +          const BusRingSlicePlan pR = bus_ring_slice_plan(part, elems, 4, R);
@@ -24124,7 +24573,7 @@ index 0000000..69b5148
 +
 +        // GPU ReduceScatter fold verification on all 4 ranks (bit-exact ascending rank sum).
 +        for (int r = 0; r < 4; ++r) {
-+          const int L = (r + 3) % 4, R = (r + 1) % 4, O = (r + 2) % 4;
++          const int L = prev[r], R = next[r], O = next[next[r]];
 +          const BusRingSlicePlan pMe = bus_ring_slice_plan(part, elems, 4, r);
 +          const Slab& slabL = nodes[static_cast<size_t>(r)].left_ring[lanes == 2 ? 1u : 0u];
 +          const Slab& slabR = nodes[static_cast<size_t>(r)].right_ring[0];
@@ -24214,7 +24663,7 @@ index 0000000..69b5148
 +
 +        // Hop 1
 +        for (int r = 0; r < 4; ++r) {
-+          const int L = (r + 3) % 4, R = (r + 1) % 4;
++          const int L = prev[r], R = next[r];
 +          const BusRingSlicePlan pMe = bus_ring_slice_plan(part, elems, 4, r);
 +          for (uint32_t s = 0; s < pMe.parts; ++s) {
 +            uint32_t pb = 0, pmid = 0, pe = 0;
@@ -24234,9 +24683,9 @@ index 0000000..69b5148
 +
 +        // Hop 2 Relay
 +        for (int r = 0; r < 4; ++r) {
-+          const int L = (r + 3) % 4, R = (r + 1) % 4;
++          const int L = prev[r], R = next[r];
 +          uint32_t need_LR = 0, need_RL = 0;
-+          bus_ring_partition_relay_masks(part, elems, r, lanes, &need_LR, &need_RL);
++          bus_ring_partition_relay_masks(part, elems, L, R, lanes, &need_LR, &need_RL);
 +          require(nodes[static_cast<size_t>(r)].rx_imm_L == need_LR, "AG rx_imm_L == need_LR");
 +          require(nodes[static_cast<size_t>(r)].rx_imm_R == need_RL, "AG rx_imm_R == need_RL");
 +          const BusRingSlicePlan pL = bus_ring_slice_plan(part, elems, 4, L);
@@ -24267,7 +24716,7 @@ index 0000000..69b5148
 +
 +        // GPU AllGather landing verification on all 4 ranks.
 +        for (int r = 0; r < 4; ++r) {
-+          const int L = (r + 3) % 4, R = (r + 1) % 4;
++          const int L = prev[r], R = next[r];
 +          std::vector<uint16_t> dst(elems, 0xCAFEu);
 +          for (uint32_t i = 0; i < elems; ++i)
 +            if (i / stride == static_cast<uint32_t>(r)) dst[i] = exact_sum[i];
@@ -24301,6 +24750,12 @@ index 0000000..69b5148
 +      }
 +    }
 +  }
++}
++
++DGPP_TEST(ring_token_partition_rs_and_ag_4rank_simulation) {
++  simulate_ring({1, 2, 3, 0});
++  simulate_ring({2, 3, 1, 0});
++  simulate_ring({1, 3, 0, 2});
 +}
 diff --git a/tests/unit/s43_adaptive_spec_test.cpp b/tests/unit/s43_adaptive_spec_test.cpp
 new file mode 100644

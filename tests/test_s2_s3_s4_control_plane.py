@@ -148,6 +148,14 @@ def test_s2_1_head_prefix_cache_key_shared_across_subagents_and_vllm_safe(tmp_pa
         assert path1 == "/v1/chat/completions"
         assert body1.get("prompt_cache_key", "").startswith("mirage:alice:ergo:")
         assert hdrs1.get("x-prompt-cache-key") == body1["prompt_cache_key"]
+        assert body1["messages"][0]["content"] == "You are Mirage engineering agent."
+        code, _ = _req(
+            gw_port, "POST", "/v1/messages", {"model": "Mirage/Ergo-Test", "max_tokens": 16, **req_subagent},
+            headers={"x-api-key": "sk-mirage-alice-s21-test"},
+        )
+        assert code == 200
+        assert captured[-1][2]["messages"][0] == body1["messages"][0]
+        assert captured[-1][2]["messages"][1]["content"] == "Inspect test failure in module B"
 
         # 2. GLM (vLLM) -> sends X-Prompt-Cache-Key header ONLY, does NOT inject prompt_cache_key into JSON body
         d._active_recipe_override = "glm-test"

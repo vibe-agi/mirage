@@ -385,7 +385,7 @@
       : `<span class="pill">未开启</span>`;
     const kvInfoText = kv.enabled
       ? `已存 <strong>${esc(kv.entries || 0)} 条</strong> · <strong>${fmtNum(kv.used_gib || 0, 2)} GiB</strong>${kv.adopted > 0 ? ` · 已恢复 ${esc(kv.adopted)} 条` : ""}`
-      : (kv.stale_disk_gib_cluster > 0 ? `未启用 · 历史旧缓存 ${fmtDisk(kv.stale_disk_gib_cluster)}` : "未启用");
+      : (kv.total_disk_gib_cluster > 0 ? `未启用 · 其他配方缓存 ${fmtDisk(kv.total_disk_gib_cluster)}` : "未启用");
     const showCleanup = Number(kv.stale_count || 0) > 0 && Number(kv.stale_disk_gib_cluster || 0) > 0;
     const kvStripHtml = (kv.enabled || kv.total_disk_gib_cluster > 0 || ov.active_recipe_id) ? `
       <div class="kv-strip">
@@ -395,8 +395,8 @@
           <span>${kvInfoText}</span>
         </div>
         <div class="kv-strip-actions">
-          <button class="btn btn-sm" type="button" id="btn-kv-maint-restart" ${!ov.control_enabled || !ov.active_recipe_id || kvJobsBusy ? "disabled" : ""}>${kvJobsBusy ? "重启中…" : "保留上下文重启"}</button>
-          ${showCleanup ? `<button class="btn btn-sm warn" type="button" id="btn-kv-cleanup" ${!ov.control_enabled || !kv.can_cleanup_stale ? "disabled" : ""}>清理旧缓存 (${fmtDisk(kv.stale_disk_gib_cluster)})</button>` : ""}
+          <button class="btn btn-sm" type="button" id="btn-kv-maint-restart" ${!ov.control_enabled || !ov.active_recipe_id || !kv.ready_for_restart || kvJobsBusy ? "disabled" : ""}>${kvJobsBusy ? "重启中…" : "保留上下文重启"}</button>
+          ${showCleanup ? `<button class="btn btn-sm warn" type="button" id="btn-kv-cleanup" ${!ov.control_enabled || !kv.can_cleanup_stale || kvJobsBusy ? "disabled" : ""}>清理无索引缓存 (${fmtDisk(kv.stale_disk_gib_cluster)})</button>` : ""}
           <button class="btn btn-sm" type="button" id="btn-kv-refresh">刷新</button>
         </div>
       </div>` : "";
@@ -593,6 +593,7 @@
 
   function buildInstalledModelRows(ov, artById) {
     const installed = (ov.recipes || []).filter(isInstalledRecipe);
+    const available = (ov.hosts || []).filter(h => h.online && h.mem).map(h => h.mem.available_gib).filter(Number.isFinite);
     const q = (state.modelSearch || "").trim().toLowerCase();
     const filtered = installed.filter((r) => {
       if (!q) return true;
@@ -627,11 +628,12 @@
             <span class="pill">${fmtCtx(rp.max_context)} ctx · ${esc(rp.slots || 1)} 槽位</span>
           </td>
           <td style="min-width:190px">
-            <div class="mono">${fmtNum(r0.used_gib, 1)} / ${fmtNum(r0.host_ram_gib, 0)} GiB <span class="muted">(余 ${fmtNum(adm.min_headroom_gib, 1)})</span></div>
+            <div class="mono">预计 ${fmtNum(r0.used_gib, 1)} / ${fmtNum(r0.host_ram_gib, 0)} GiB</div>
+            ${isAct && available.length === live.of && live.of > 0 ? `<div class="sub-text">当前最少可用 ${fmtNum(Math.min(...available), 2)} GiB</div>` : `<div class="sub-text">预计最少可用 ${fmtNum(adm.min_headroom_gib, 1)} GiB</div>`}
             <div class="bar-track"><div class="bar-fill ${adm.admitted ? "ok" : "err"}" style="width:${pct.toFixed(0)}%"></div></div>
           </td>
           <td>
-            <span class="pill ${isAct ? "ok" : ""}">${isAct ? "运行中 4/4" : `已停止 (${live.running || 0}/${live.of || 4})`}</span>
+            <span class="pill ${live.full ? "ok" : ""}">${live.full ? "运行中" : live.running ? "部分运行" : "已停止"} ${Number(live.running || 0)}/${Number(live.of || 0)}</span>
           </td>
           <td style="white-space:nowrap">
             <button class="btn btn-sm" type="button" data-activate="${esc(r.recipe_id)}" ${isAct || !ov.control_enabled ? "disabled" : ""}>${isAct ? "运行中" : "切换上线"}</button>
@@ -1769,7 +1771,7 @@
         <div class="card-head">
           <div class="card-head-left">
             <h2>NVMe 写入策略</h2>
-            <span class="pill ok">${esc(curDiskMeta.label)} · ${esc((de.config || {}).est_mb_per_day || "")}</span>
+            <span class="pill">${esc(curDiskMeta.label)}${de.process_write_mb_per_day != null ? ` · 启动以来折合 ${fmtNum(de.process_write_mb_per_day, 1)} MB/天` : ""}</span>
           </div>
           <div class="chip-row">
             ${["ram_only", "minimal", "low", "standard"].map((lvl) => {
@@ -1903,7 +1905,7 @@
       kvRestartBtn.onclick = () => withBusy(kvRestartBtn, "提交中…", async () => {
         if (!confirm("确认保留上下文重启当前服务？预计中断约 45 秒。")) return;
         try {
-          const res = await apiWrite("POST", "/api/kv-cache/maintenance-restart", { actor: "studio", auto_cleanup: true });
+          const res = await apiWrite("POST", "/api/kv-cache/maintenance-restart", { actor: "studio" });
           toast(`已提交重启任务 ${res.job.job_id}`, "ok");
           state.selectedJobId = res.job.job_id;
           await refreshAll({ forceRender: true });
@@ -1911,7 +1913,7 @@
           if (String(err.message).includes("in flight")) {
             if (confirm("当前有请求正在处理中，是否强制中断并重启？")) {
               try {
-                const res = await apiWrite("POST", "/api/kv-cache/maintenance-restart", { actor: "studio", auto_cleanup: true, force: true });
+                const res = await apiWrite("POST", "/api/kv-cache/maintenance-restart", { actor: "studio", force: true });
                 toast(`已强制提交重启任务 ${res.job.job_id}`, "warn");
                 state.selectedJobId = res.job.job_id;
                 await refreshAll({ forceRender: true });
@@ -1927,7 +1929,7 @@
     if (kvCleanupBtn) {
       kvCleanupBtn.onclick = () => withBusy(kvCleanupBtn, "清理中…", async () => {
         const kv = (state.overview && state.overview.kv_cache) || {};
-        if (!confirm(`确认清理 ${fmtDisk(kv.stale_disk_gib_cluster || 0)} 历史旧缓存？线上缓存不受影响。`)) return;
+        if (!confirm(`确认清理 ${fmtDisk(kv.stale_disk_gib_cluster || 0)} 无索引缓存？当前配方和已有索引的缓存会保留。`)) return;
         try {
           const res = await apiWrite("POST", "/api/kv-cache/cleanup", { actor: "studio" });
           toast(`已清理 ${(res.removed_bindings || []).length} 个旧目录，释放 ${fmtDisk(res.freed_gib || 0)}`, "ok");

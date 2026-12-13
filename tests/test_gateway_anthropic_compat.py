@@ -19,6 +19,7 @@ if str(TP4_DIR) not in sys.path:
 from miraged.anthropic_compat import (  # noqa: E402
     OpenAIToAnthropicStreamAdapter,
     anthropic_to_openai_request,
+    estimate_anthropic_input_tokens,
     openai_error_to_anthropic,
     openai_to_anthropic_response,
 )
@@ -153,6 +154,17 @@ def _post(port: int, path: str, body: dict[str, Any], token: str) -> tuple[int, 
     return resp.status, hdrs, data
 
 
+def test_attribution_only_removed_at_system_start():
+    line = "x-anthropic-billing-header: cc_version=2.1; cc_entrypoint=cli; cch=aaaa;"
+    user = {"role": "user", "content": line}
+    req = {"system": line + "\r\n  Instructions.\n" + line, "messages": [user]}
+    plain = {**req, "system": "  Instructions.\n" + line}
+    assert anthropic_to_openai_request(req) == anthropic_to_openai_request(plain)
+    assert anthropic_to_openai_request(req)["messages"][-1] == user
+    assert estimate_anthropic_input_tokens(req) == estimate_anthropic_input_tokens(plain)
+    assert req["system"].startswith(line)
+
+
 def test_anthropic_translation_helpers():
     oai = anthropic_to_openai_request({
         "model": "ergo-uncensored-exl3-3.08bpw",
@@ -200,6 +212,19 @@ def test_anthropic_translation_helpers():
     assert anth["usage"]["input_tokens"] == 75
     assert anth["usage"]["cache_read_input_tokens"] == 25
     assert anth["usage"]["output_tokens"] == 10
+
+    # Attribution header with optional trailing semicolon and hyphen/digit keys is stripped cleanly.
+    stripped = anthropic_to_openai_request({
+        "model": "ergo",
+        "system": [
+            {
+                "type": "text",
+                "text": "x-anthropic-billing-header: cc_version=2.1.104; cch=abc123; cc-entrypoint=cli2\nBe concise.",
+            }
+        ],
+        "messages": [{"role": "user", "content": "hi"}],
+    })
+    assert stripped["messages"][0] == {"role": "system", "content": "Be concise."}
 
 
 def test_gateway_anthropic_fallback_streaming_and_non_streaming(tmp_path: Path):
@@ -760,7 +785,6 @@ def test_anthropic_tool_filtering_and_dedup():
 
 
 def test_anthropic_parallel_interleaved_tool_calls_eof_and_multimodal():
-    from miraged.anthropic_compat import estimate_anthropic_input_tokens
 
     # 1. Interleaved parallel tool_use + split function.name + omitted index with distinct id
     adp = OpenAIToAnthropicStreamAdapter(req_model="ergo")
@@ -1249,8 +1273,8 @@ def test_kv_cache_inspect_safe_cleanup_and_maintenance_restart(tmp_path: Path):
         kv = d["kv_cache"]
         assert kv["enabled"] is True and kv["entries"] == 10 and kv["adopted"] == 4
         assert kv["active_binding"] == "6278cc3389808715"
-        assert kv["stale_count"] == 2
-        assert kv["stale_disk_gib_cluster"] == 512.0
+        assert kv["stale_count"] == 1
+        assert kv["stale_disk_gib_cluster"] == 256.0
         assert kv["can_cleanup_stale"] is True
 
         # 2. Fail-closed: if active binding cannot be verified while running, cleanup MUST refuse
@@ -1259,14 +1283,14 @@ def test_kv_cache_inspect_safe_cleanup_and_maintenance_restart(tmp_path: Path):
         assert st_ref == 409 and "refusing" in d_ref["error"]
         assert all(len(fake.nvme_dirs[h]) == 3 for h in cluster["host_names"])
 
-        # 3. Restore active binding -> safe stale cleanup deletes ONLY the 2 stale dirs, preserves active!
+        # 3. A different binding with an index is still usable after a switch back.
         fake.nvme_active_binding = "6278cc3389808715"
         st_cl, d_cl = call("POST", "/api/kv-cache/cleanup", {"actor": "test"})
         assert st_cl == 200
-        assert set(d_cl["removed_bindings"]) == {"4aee1c4a67746298", "0385c465d984c512"}
-        assert d_cl["freed_gib"] == 512.0
+        assert d_cl["removed_bindings"] == ["0385c465d984c512"]
+        assert d_cl["freed_gib"] == 256.0
         for h in cluster["host_names"]:
-            assert list(fake.nvme_dirs[h].keys()) == ["6278cc3389808715"]
+            assert set(fake.nvme_dirs[h]) == {"6278cc3389808715", "4aee1c4a67746298"}
 
         # 4. Fail-closed: include_active=True refused while engine is running
         st_wipe, _ = call("POST", "/api/kv-cache/cleanup", {"include_active": True, "actor": "test"})
@@ -1284,6 +1308,7 @@ def test_kv_cache_inspect_safe_cleanup_and_maintenance_restart(tmp_path: Path):
         assert st_busy == 409 and "in flight" in d_busy["error"]
 
         daemon.health.latest["active"] = 0
+        fake.nvme_metrics["nvme_cache"]["adopted"] = 10
         st_go, d_go = call("POST", "/api/kv-cache/maintenance-restart", {"actor": "studio", "auto_cleanup": True})
         assert st_go == 202
         jid = d_go["job"]["job_id"]
@@ -1297,11 +1322,32 @@ def test_kv_cache_inspect_safe_cleanup_and_maintenance_restart(tmp_path: Path):
             time.sleep(0.05)
         assert final_job is not None and final_job["state"] == "succeeded", final_job
         assert final_job["result"]["pre_entries"] == 10
-        assert final_job["result"]["adopted"] == 4
+        assert final_job["result"]["adopted"] == 10
         assert final_job["result"]["removed_bindings"] == ["deadbeef01234567"]
         assert final_job["result"]["freed_gib"] == 256.0
         for h in cluster["host_names"]:
-            assert list(fake.nvme_dirs[h].keys()) == ["6278cc3389808715"]
+            assert set(fake.nvme_dirs[h]) == {"6278cc3389808715", "4aee1c4a67746298"}
+
+        # 7. Health can succeed even though the restarted engine adopted nothing.
+        original_activate = daemon.runtime.activate
+        def changed_binding(**kwargs):
+            result = original_activate(**kwargs)
+            fake.nvme_active_binding = "4aee1c4a67746298"
+            fake.nvme_metrics["nvme_cache"].update(entries=0, adopted=0)
+            return result
+
+        daemon.runtime.activate = changed_binding
+        for h in cluster["host_names"]:
+            fake.nvme_dirs[h]["deadbeef01234567"] = {"bytes": 64 * gib, "has_index": False}
+        job = daemon.maintenance_restart_kv(auto_cleanup=True)
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            final_job = daemon.jobs.get(job["job_id"])
+            if final_job["state"] in ("failed", "succeeded"):
+                break
+            time.sleep(0.02)
+        assert final_job["state"] == "failed" and "adopted=0" in final_job["error"]
+        assert all(len(fake.nvme_dirs[h]) == 3 for h in cluster["host_names"])
     finally:
         srv.shutdown()
         srv.server_close()
@@ -1386,10 +1432,10 @@ def test_nvme_kv_scanner_detects_direct_and_nested_dsv41_bindings(tmp_path: Path
     rt = ClusterRuntime(cluster=cluster, local_host=cluster["host_names"][0], remote_fn=fake.remote, http_fn=fake.http, sleep_fn=lambda _s: None)
     insp = rt.inspect_nvme_kv_cache(recipe)
     assert insp["active_binding"] == "dsv41/a1b2c3d4e5f60718"
-    assert set(insp["stale_bindings"]) == {"dsv41/deadbeef01234567", "6278cc3389808715"}
+    assert insp["stale_bindings"] == ["dsv41/deadbeef01234567"]
     assert insp["can_cleanup_stale"] is True
 
     cleaned = rt.cleanup_stale_nvme_kv_cache(recipe)
-    assert set(cleaned["removed_bindings"]) == {"dsv41/deadbeef01234567", "6278cc3389808715"}
+    assert cleaned["removed_bindings"] == ["dsv41/deadbeef01234567"]
     for h in cluster["host_names"]:
-        assert list(fake.nvme_dirs[h].keys()) == ["dsv41/a1b2c3d4e5f60718"]
+        assert set(fake.nvme_dirs[h]) == {"dsv41/a1b2c3d4e5f60718", "6278cc3389808715"}

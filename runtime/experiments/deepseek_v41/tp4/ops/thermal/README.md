@@ -7,6 +7,7 @@ run in lockstep, so a cap on the hottest machine costs only what keeping it safe
 | | |
 |---|---|
 | Ceiling / floor | 2418 / 1400 MHz |
+| Early response | When board temperature is rising at 88.5°C or higher, or reaches 89°C, lower the cap by 100 MHz at most once every 5 s. At 2000 MHz and below the normal controller handles sustained heat. |
 | Targets (30 s averages) | board 89 C, GPU 85 C: -50 MHz at the target, -100 MHz at +2 C, +50 MHz when 3 C below |
 | Emergency (any reading) | board 93 C or GPU 90 C: straight to <= 2000 MHz, no raise for 60 s |
 | Fail-safes | no temperature for 30 s -> 2000 MHz; service stopped or dead -> the 2418 MHz lock is restored |
@@ -33,4 +34,4 @@ Remove: `systemctl disable --now mirage-thermal-governor` (the 2418 MHz lock is 
 - Live test, governor active, 22.6 min of back-to-back 97K-token prompts: boards <= 89 C on three machines, one 10 s
   sample at 91 C on node-1, no GPU throttling; caps reached 2068 MHz (node-0), 2318 (node-2, node-3), none on
   node-1; throughput 671 -> ~632 tok/s (-6 %); back at 2418 MHz within 4 min of the load ending.
-- `test_governor.py`: 11 tests on a thermal model fitted to the cluster.
+- `test_governor.py`: 12 tests on a thermal model fitted to the cluster.

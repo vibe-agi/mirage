@@ -58,11 +58,35 @@ class Governor(unittest.TestCase):
     def test_long_fill_stays_below_the_limits(self):
         ctl, s = gov.Controller(), Spark(start=75.0)
         t, peak, changes, trace = run(ctl, s, lambda t: 1.0, 60)
-        self.assertLess(peak, 91.0, "peak %.1f C" % peak)          # target 89 + at most ~2 C overshoot
+        self.assertLessEqual(peak, ctl.tb, "peak %.1f C" % peak)
         self.assertLess(peak, ctl.eb, "never reaches the emergency limit")
         self.assertTrue(2000 <= ctl.cap <= 2300, "settles at %d MHz" % ctl.cap)
         late = [b for (tt, b, c) in trace if tt > 1800]
         self.assertLess(max(late) - min(late), 2.5, "steady within ~2 C in the second half hour")
+
+    def test_board_rise_between_decisions(self):
+        ctl = gov.Controller()
+        ctl.update(0, 82.0, 72.0)
+        self.assertIsNone(ctl.update(5, 88.0, 77.0))
+        self.assertEqual(ctl.update(10, 88.6, 77.0)[0], 2318)
+        self.assertIsNone(ctl.update(11, 88.7, 77.0))
+        self.assertEqual(len(ctl.samples), 1, "cooldown still records temperature samples")
+        self.assertIsNone(ctl.update(15, 88.7, 77.0))
+        self.assertIsNone(ctl.update(20, 88.6, 77.0))
+        self.assertEqual(ctl.update(25, 89.0, 78.0)[0], 2218)
+        self.assertLessEqual(ctl.update(26, 93.0, 80.0)[0], 2000)
+
+    def test_early_trim_survives_subsecond_wakeup_jitter_and_board_none(self):
+        ctl = gov.Controller()
+        ctl.update(0.0, 82.0, 72.0)
+        self.assertEqual(ctl.update(5.0, 89.1, 77.0)[0], 2318)
+        # 4.95 s later (slightly early sleep wakeup): must NOT miss the 5 s trim slot.
+        self.assertEqual(ctl.update(9.95, 89.4, 77.5)[0], 2218)
+        # Transient None reading must preserve last valid board so falling temp is not marked rising.
+        ctl2 = gov.Controller()
+        ctl2.update(0.0, 88.9, 77.0)
+        self.assertIsNone(ctl2.update(5.0, None, 77.0))
+        self.assertIsNone(ctl2.update(10.0, 88.6, 77.0), "falling board after None glitch must not early-trim")
 
     def test_gives_the_clock_back_after_the_load(self):
         ctl, s = gov.Controller(), Spark(start=75.0)

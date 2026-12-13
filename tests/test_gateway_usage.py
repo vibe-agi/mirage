@@ -22,7 +22,7 @@ if str(TP4_DIR) not in sys.path:
 from miraged.cli import run_cli  # noqa: E402
 from miraged.config import load_cluster  # noqa: E402
 from miraged.daemon import MirageDaemon  # noqa: E402
-from miraged.gateway import make_gateway_server  # noqa: E402
+from miraged.gateway import _StreamMetricsTracker, compute_speed_metrics, make_gateway_server  # noqa: E402
 from miraged.http_api import make_server  # noqa: E402
 from miraged.store import MirageStore  # noqa: E402
 
@@ -109,6 +109,7 @@ def _start_mock_upstream() -> tuple[ThreadingHTTPServer, _MockUpstreamState, str
                                 "prompt_tokens": 2000,
                                 "completion_tokens": 21,
                                 "total_tokens": 2021,
+                                "mirage_spec": {"verify_steps": 6},
                                 "prompt_tokens_details": {"cached_tokens": 1200},
                             },
                         })
@@ -162,7 +163,7 @@ def _start_mock_upstream() -> tuple[ThreadingHTTPServer, _MockUpstreamState, str
                 "id": "chatcmpl-nonstream",
                 "model": body.get("model", "red-snow-5.3-flash-fp8"),
                 "choices": [{"index": 0, "message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}],
-                "usage": {"prompt_tokens": 300, "completion_tokens": 10, "total_tokens": 310},
+                "usage": {"prompt_tokens": 300, "completion_tokens": 10, "total_tokens": 310, "mirage_spec": {"verify_steps": 4}},
             }).encode("utf-8")
             time.sleep(0.02)
             self.send_response(200)
@@ -188,6 +189,21 @@ def _http_post(host: str, port: int, path: str, body: dict[str, Any], headers: d
     r_hdrs = {k.lower(): v for k, v in resp.getheaders()}
     conn.close()
     return resp.status, r_hdrs, data
+
+
+def test_split_sse_usage_and_single_burst_decode():
+    tracker = _StreamMetricsTracker("/v1/chat/completions", clock=lambda: 9.757)
+    delta = b'data: {"choices":[{"delta":{"content":"mirage_spec"}}]}\r\n\r\n'
+    assert tracker.feed(delta) == delta
+    assert not tracker.feed(b'data: {"usage":{"completion_tokens":332,"mirage_')
+    wire = tracker.feed(b'spec":{"verify_steps":7}}}\r\n\r\ndata: [DONE]\n\n')
+    assert wire == b'data: {"usage":{"completion_tokens":332}}\r\n\r\ndata: [DONE]\n\n'
+    assert tracker.mirage_spec == {"verify_steps": 7}
+    metrics = compute_speed_metrics(
+        is_stream=True, prompt_tokens=432135, cached_tokens=432135, generated_tokens=tracker.generated_tokens,
+        t_start=0, t_first_token=tracker.t_first_token, t_last_token=tracker.t_last_token, t_end=9.7623,
+    )
+    assert metrics == (9.757, None, None, None, 9.7623)
 
 
 def test_store_v2_to_v3_migration(tmp_path: Path):
@@ -295,6 +311,11 @@ def test_gateway_auth_streaming_usage_speed_and_cli(tmp_path: Path, capsys):
         assert code == 403
 
         # 2. Alice: OpenAI streaming SSE (omitting stream_options -> gateway injects include_usage=True!)
+        daemon.switching.set()
+        code, _, _ = _http_post("127.0.0.1", gw_port, "/v1/chat/completions",
+                                {"model": "m"}, {"Authorization": "Bearer sk-mirage-alice-001"})
+        assert code == 503 and not _gw.list_in_flight()
+        daemon.switching.clear()
         code, hdrs, sse_bytes = _http_post(
             "127.0.0.1", gw_port, "/v1/chat/completions",
             {"model": "red-snow-5.3-flash-fp8", "stream": True, "messages": [{"role": "user", "content": "hi"}]},
@@ -303,6 +324,7 @@ def test_gateway_auth_streaming_usage_speed_and_cli(tmp_path: Path, capsys):
         assert code == 200
         assert hdrs.get("x-mirage-tenant") == "alice"
         assert b"Hello" in sse_bytes and b"[DONE]" in sse_bytes
+        assert b"mirage_spec" not in sse_bytes
         # Verify gateway swapped key & injected stream_options.include_usage=True
         assert up_state.received_headers[-1]["authorization"] == f"Bearer {UPSTREAM_MASTER_KEY}"
         assert up_state.received_bodies[-1]["stream_options"]["include_usage"] is True
@@ -326,6 +348,7 @@ def test_gateway_auth_streaming_usage_speed_and_cli(tmp_path: Path, capsys):
         assert code == 200
         assert hdrs.get("x-mirage-tenant") == "master"
         assert json.loads(non_bytes.decode())["usage"]["completion_tokens"] == 10
+        assert b"mirage_spec" not in non_bytes
 
         code, _, _ = _http_post(
             "127.0.0.1", gw_port, "/v1/chat/completions",
@@ -424,7 +447,8 @@ def test_disk_endurance_levels_ram_buffering_and_incremental_flush(tmp_path: Pat
         assert st["level"] == "minimal"
         assert store.query_one("SELECT COUNT(*) AS c FROM t0")["c"] == 0
         assert store.query_one("SELECT COUNT(*) AS c FROM t1")["c"] == 0
-        assert store.query_one("SELECT COUNT(*) AS c FROM t2")["c"] >= 1
+        assert store.query_one("SELECT COUNT(*) AS c FROM telemetry_blocks WHERE tier='t2'")["c"] >= 1
+        assert store.query_one("SELECT COUNT(*) AS c FROM telemetry_blocks WHERE tier='t1'")["c"] == 0
 
         # Switching to 'low' flushes completed t1 + t2 incrementally, still 0 rows to t0
         store.set_disk_write_level("low")
@@ -442,5 +466,92 @@ def test_disk_endurance_levels_ram_buffering_and_incremental_flush(tmp_path: Pat
         assert endurance["level"] == "low"
         assert endurance["ram_points_buffered"] == 7
         assert endurance["stats"]["flushes"] >= 2
+    finally:
+        store.close()
+
+
+def test_rollups_survive_restarts_late_samples_and_legacy_history(tmp_path):
+    path = str(tmp_path / "mix.db")
+    t = int(time.time() // 300) * 300 - 3600
+    s = MirageStore(path)
+    with s.tx() as conn:
+        sid = s._sid(conn, "board")
+        conn.execute("INSERT INTO t1 VALUES (?,?,?,?,?,?)", (sid, t, 52.5, 52, 53, 2))
+    s.put_metrics(t + 15, {"board": 57.0, "power": 12.25})
+    s.close()
+    s = MirageStore(path)
+    try:
+        s.put_metrics(t + 20, {"board": 58.0})
+        names = ["board", "power", "unknown"]
+        expect = {"board": [[t, 55.0]], "power": [[t, 12.25]], "unknown": []}
+        assert s.query_series(names, t - 86400, t + 60) == expect
+        s.flush_telemetry(now=t + 600, force=True)
+        assert s.query_series(names, t - 86400, t + 60) == expect
+        assert s.query_series(["board"], t - 8 * 86400, t + 60)["board"] == [[t, 57.5]]
+        s.flush_telemetry(now=t + 15 * 86400, force=True)
+        assert s.query_one("SELECT COUNT(*) AS n FROM telemetry_blocks WHERE tier='t1'")["n"] == 0
+        assert s.query_series(["board"], t - 8 * 86400, t + 60)["board"] == [[t, 57.5]]
+    finally:
+        s.close()
+
+
+def test_rollup_failed_write_keeps_buffer_for_retry(tmp_path):
+    store = MirageStore(str(tmp_path / "retry.db"))
+    try:
+        t = int(time.time() // 300) * 300
+        store.put_metrics(t, {"new": 3.25})
+        with store.tx() as conn:
+            conn.execute("CREATE TRIGGER block_write BEFORE INSERT ON telemetry_blocks "
+                         "BEGIN SELECT RAISE(ABORT, 'try again'); END")
+        with pytest.raises(sqlite3.IntegrityError, match="try again"):
+            store.flush_telemetry(now=t + 600, force=True)
+        with store.tx() as conn:
+            conn.execute("DROP TRIGGER block_write")
+        assert store.flush_telemetry(now=t + 600, force=True) == {"t0": 0, "t1": 1, "t2": 1}
+        assert store.query_series(["new"], t - 86400, t + 60)["new"] == [[t, 3.25]]
+    finally:
+        store.close()
+
+
+def test_minimal_multiday_t1_t2_stitch_and_ram_only_12h_fallback(tmp_path: Path):
+    """Minimal mode stitches older persisted t2 under recent RAM t1, and ram_only serves 6-12h from _t1_acc."""
+    store = MirageStore(str(tmp_path / "stitch.db"), disk_write_level="minimal")
+    try:
+        # Verify leading-tier index exists and legacy (last_ts, tier) index is absent.
+        idx_names = {
+            row["name"]
+            for row in store.query_all("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='telemetry_blocks'")
+        }
+        assert "idx_telemetry_blocks_tier_time" in idx_names
+        assert "idx_telemetry_blocks_time" not in idx_names
+
+        now = int(time.time() // 300) * 300
+        old_ts = now - 3 * 86400  # 3 days ago -> persisted in t2 only (minimal mode)
+        store.put_metrics(old_ts + 10, {"board": 70.0})
+        res = store.flush_telemetry(now=old_ts + 600, force=True)
+        assert res["t0"] == 0 and res["t1"] == 0 and res["t2"] == 1
+
+        # Add a recent sample (last hour) so RAM _t1_acc is non-empty for "board".
+        recent_ts = now - 600
+        store.put_metrics(recent_ts + 10, {"board": 80.0})
+
+        # 7-day query (tier='t1') must return BOTH the 3-day-old t2 point AND the recent RAM t1 point!
+        pts_7d = store.query_series(["board"], now - 5 * 86400, now + 60)["board"]
+        ts_set = {int(p[0]) for p in pts_7d}
+        assert old_ts in ts_set, f"missing persisted t2 history in minimal 7d query: {pts_7d}"
+        assert recent_ts in ts_set, f"missing recent RAM t1 point: {pts_7d}"
+
+        # In ram_only mode, a 12h query (raw=True) must fall back to RAM _t1_acc when _ram_t0 doesn't cover t_from.
+        store2 = MirageStore(str(tmp_path / "ramonly.db"), disk_write_level="ram_only")
+        try:
+            t_old = now - 8 * 3600
+            store2.put_metrics(t_old + 5, {"temp": 66.0})
+            store2._ram_t0["temp"].clear()  # simulate 6h ring eviction while 24h _t1_acc still holds bucket
+            store2.put_metrics(now - 30, {"temp": 72.0})
+            pts_12h = store2.query_series(["temp"], now - 10 * 3600, now + 60)["temp"]
+            assert any(abs(p[0] - (t_old // 60) * 60) < 1.0 and p[1] == 66.0 for p in pts_12h), pts_12h
+            assert any(p[1] == 72.0 for p in pts_12h), pts_12h
+        finally:
+            store2.close()
     finally:
         store.close()
