@@ -78,7 +78,7 @@ def kda(m, x):
         delta = (v[i] - np.einsum("hij,hi->hj", state, k[i])) * beta[i, :, None]
         state += k[i, :, :, None] * delta[:, None, :]
         y.append(np.einsum("hij,hi->hj", state, q[i]))
-    out = rms(bf(y)) * bf(m.tensor("o_norm.weight"))
+    out = rms(bf(y)) * m.tensor("o_norm.weight")
     return m.linear(
         bf(out.reshape(len(x), -1) * sigmoid(bf(m.linear(x, "g_proj")))), "o_proj"
     )

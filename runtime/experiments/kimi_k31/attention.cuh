@@ -9,10 +9,29 @@ constexpr int rec_elems = heads * dim * dim, conv_elems = 3 * wide * 4;
 constexpr int kv_width = cdim + rope, index_dim = 128, index_heads = 32;
 constexpr int max_context = 1 << 20;
 
+// K3 stores the output RMS gain in F32. Keep it at checkpoint precision
+// through the gate, then round the activation once for the O projection.
+__global__ void kda_gate(const BF* att, const BF* gate, const float* gain, float* out) {
+  int h = blockIdx.x * warps + threadIdx.x / 32, lane = threadIdx.x % 32;
+  float values[4], ss = 0;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    values[i] = float(att[h * dim + lane + 32 * i]);
+    ss = fmaf(values[i], values[i], ss);
+  }
+  ss = __shfl_sync(0xffffffffu, reduce(ss), 0);
+  float r = rsqrtf(ss / dim + epsilon);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    int d = lane + 32 * i, index = h * dim + d;
+    float value = (values[i] * r) * gain[d];
+    out[index] = float(BF(value * (1.f / (1.f + expf(-float(gate[index]))))));
+  }
+}
 struct Kda {
   Linear q, k, v, b, fa, fb, g, o;
-  const float *alog, *dt;
-  const BF *cq, *ck, *cv, *norm;
+  const float *alog, *dt, *norm;
+  const BF *cq, *ck, *cv;
   float* state;
   BF* history;
   static constexpr size_t bytes = rec_elems * sizeof(float) + conv_elems * sizeof(BF);
@@ -33,9 +52,7 @@ struct Kda {
     cq = f.get<BF>(a + "q_conv1d.weight", {wide, 1, 4});
     ck = f.get<BF>(a + "k_conv1d.weight", {wide, 1, 4});
     cv = f.get<BF>(a + "v_conv1d.weight", {wide, 1, 4});
-    BF* n = f.arena.alloc<BF>(dim);
-    cast(f.get<float>(a + "o_norm.weight", {dim}), n, dim);
-    norm = n;
+    norm = f.get<float>(a + "o_norm.weight", {dim});
     state = f.arena.alloc(rec_elems + conv_elems / 2);
     history = reinterpret_cast<BF*>(state + rec_elems);
     clear();
@@ -59,8 +76,7 @@ struct Kda {
                                          w.conv + i * wide, wide, nullptr));
     checked(
         mirage_glm53_kda_recurrent_step(w.conv, heads, w.f, w.beta, dt, alog, -5.f, state, w.att, nullptr));
-    checked(mirage_glm53_gated_rmsnorm(w.att, w.gate, norm, epsilon, w.post, heads, nullptr));
-    cast(w.post, w.a, wide);
+    kda_gate<<<heads / warps, threads>>>(w.att, w.gate, norm, w.a);
   }
 };
 

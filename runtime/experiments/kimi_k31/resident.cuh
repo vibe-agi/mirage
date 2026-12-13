@@ -153,7 +153,7 @@ template <class T, class U> inline void cast(const T* x, U* y, int n) {
 // Scratch is shared by all layers. No cudaMalloc inside a token walk.
 struct Scratch {
   float *a, *b, *c, *d, *g, *tmp, *input, *out;
-  BF *conv, *raw, *f, *beta, *post, *gate, *att;
+  BF *conv, *raw, *f, *beta, *gate, *att;
   Scratch(Arena& ar) {
     a = ar.alloc(65536);
     b = ar.alloc(65536);
@@ -167,7 +167,6 @@ struct Scratch {
     conv = ar.alloc<BF>(3 * wide);
     f = ar.alloc<BF>(wide);
     beta = ar.alloc<BF>(heads);
-    post = ar.alloc<BF>(wide);
     gate = ar.alloc<BF>(wide);
     att = ar.alloc<BF>(wide);
   }
