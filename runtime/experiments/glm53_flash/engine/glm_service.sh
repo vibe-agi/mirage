@@ -108,6 +108,13 @@ for v in IDX_RING; do
     FAST="$FAST -e MIRAGE_GLM53_$v=${!v}"
   fi
 done
+# Tiered per-slot snapshot pool (unset = legacy 8-slot shared baseline): SNAP_POLICY=tiered|legacy, SNAP_STRIDE=32768.
+for v in SNAP_POLICY SNAP_STRIDE; do
+  if [ -n "${!v:-}" ]; then
+    case "${!v}" in *[!A-Za-z0-9_]*) echo "glm_service: $v='${!v}' is not one word" >&2; exit 1;; esac
+    FAST="$FAST -e MIRAGE_GLM53_$v=${!v}"
+  fi
+done
 # TEST_ENV (test stacks only; memory M1's serving gates, glm-memory.md section 11.5): "NAME=VALUE ..." with NAME
 # HASH_SERVE (1 | idle: the live state-hash lines) or IDX_RING_TRIP (n | <class>:n: a synthetic ring error), each passed
 # as -e MIRAGE_GLM53_NAME=VALUE. Refused, before anything is touched: for the production prefixes glm-srv, glm4-srv

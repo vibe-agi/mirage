@@ -151,13 +151,17 @@ struct Slot final : ms::SlotModel {
   void mark_rollback_point(std::uint64_t position, ms::RollbackHint kind) override {
     marks.emplace_back(static_cast<std::int64_t>(position), kind == ms::RollbackHint::shared_prefix);
   }
-  void snapshot_here(bool shared) {
-    const glm53_slots::SnapPool::Take t = pool.plan(id, dev, shared);
+  void snapshot_here(glm53_slots::SnapTier tier) {
+    const glm53_slots::SnapPool::Take t = pool.plan(id, dev, tier);
+    if (t.entry < 0) return;
     if (t.copy) {
       pool.release(t.entry);
       snaps.e[t.entry] = {id, D.d};
     }
-    pool.commit(t, id, dev, shared);
+    pool.commit(t, id, dev, tier);
+  }
+  void snapshot_here(bool shared) {
+    snapshot_here(shared ? glm53_slots::SnapTier::root : glm53_slots::SnapTier::tip);
   }
   std::uint64_t truncate(std::uint64_t n) override {
     ahead.clear();
@@ -247,13 +251,19 @@ struct Slot final : ms::SlotModel {
       std::int64_t n = static_cast<std::int64_t>(std::min<size_t>(kChunk, ts.size() - o));
       for (const auto& m : marks)
         if (m.first > dev && m.first < dev + n) n = m.first - dev;
+      const bool last = o + static_cast<size_t>(n) == ts.size();
       D.prefill(dev, ts.subspan(o, static_cast<size_t>(n)));
       dev += n;
       o += static_cast<size_t>(n);
-      bool at = false, shared = false;
-      for (const auto& m : marks)
+      bool at = false, shared = false, before_root = false;
+      for (const auto& m : marks) {
         if (m.first == dev) { at = true; shared = shared || m.second; }
+        else if (m.second && m.first > dev) before_root = true;
+      }
       if (at) snapshot_here(shared);
+      else if (!(want && last) && !(before_root && pool.count(id, glm53_slots::SnapTier::root) == 0) &&
+               pool.should_mark_chunk(id, dev))
+        snapshot_here(glm53_slots::SnapTier::mark);
     }
     hist = dev;
     anchor = drafts_for = -1;
@@ -283,9 +293,10 @@ struct Outcome {
 // One schedule: two conversations (slot 0, slot 1) of pre-drawn requests (independent of the interleaving: a run that
 // needs another advance somewhere still asks the same requests), advanced in a random interleaving with random input
 // budgets. Outputs are compared per slot.
-Outcome play(std::uint64_t seed, bool joint, bool sloppy, bool between = false) {
+Outcome play(std::uint64_t seed, bool joint, bool sloppy, bool between = false,
+             glm53_slots::SnapConfig snap_cfg = glm53_slots::SnapConfig{}) {
   Snapshots snaps;
-  glm53_slots::SnapPool pool(glm53_slots::pool_entries(2), 2);
+  glm53_slots::SnapPool pool(glm53_slots::pool_entries(2, snap_cfg), 2, snap_cfg);
   Slot s0(0, snaps, pool), s1(1, snaps, pool);
   Slot* slot[2] = {&s0, &s1};
   if (joint) {
@@ -423,6 +434,32 @@ int main() {
               "joint %llu\n", static_cast<unsigned long long>(b_solo_prefill), static_cast<unsigned long long>(b_joint_prefill),
               static_cast<unsigned long long>(b_solo_restores), static_cast<unsigned long long>(b_joint_restores));
   expect(joint_forwards < solo_forwards, "the joint runs take fewer forwards");
+  // Also validate the tiered 20-slot snapshot pool (2R+6M+2T per slot, stride 32) under real SessionEngine
+  // solo / joint / sloppy / between-advance cancel schedules: outputs must equal legacy solo identically.
+  glm53_slots::SnapConfig tiered_cfg;
+  tiered_cfg.policy = glm53_slots::SnapPolicy::tiered;
+  tiered_cfg.mark_stride = 32;
+  std::uint64_t tiered_restores = 0;
+  for (int s = 0; s < 500; ++s) {
+    const std::uint64_t seed = 0x71e70000ULL + static_cast<std::uint64_t>(s);
+    const Outcome leg = play(seed, false, false, false);
+    const Outcome ta = play(seed, false, false, false, tiered_cfg);
+    const Outcome tb = play(seed, true, false, false, tiered_cfg);
+    const Outcome tc = play(seed, true, true, false, tiered_cfg);
+    const std::string tag = "tiered schedule " + std::to_string(s);
+    expect(ta.bad.empty() && tb.bad.empty() && tc.bad.empty(), tag + " no illegal commands");
+    for (int k = 0; k < 2; ++k) {
+      expect(leg.tokens[k] == ta.tokens[k] && leg.stops[k] == ta.stops[k], tag + " tiered solo == legacy solo");
+      expect(ta.tokens[k] == tb.tokens[k] && ta.stops[k] == tb.stops[k], tag + " tiered joint == tiered solo");
+      expect(ta.tokens[k] == tc.tokens[k] && ta.stops[k] == tc.stops[k], tag + " tiered sloppy == tiered solo");
+    }
+    tiered_restores += ta.restores + tb.restores;
+    if (s < 200) {
+      const Outcome td = play(seed ^ 0x1234ULL, true, false, true, tiered_cfg);
+      expect(td.bad.empty(), tag + " tiered cancel: " + td.bad);
+    }
+  }
+  expect(tiered_restores > 100, "tiered schedules exercise snapshot restores");
   std::printf("joint_session_test: %s (%d checks, %d failures; %d schedules, %llu requests; verify forwards solo %llu, "
               "joint %llu with %llu joint steps; prefill tokens solo %llu, joint %llu; restores solo %llu, joint %llu)\n",
               failures == 0 ? "PASS" : "FAIL", checks, failures, schedules, static_cast<unsigned long long>(requests),

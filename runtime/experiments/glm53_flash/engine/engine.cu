@@ -2779,7 +2779,8 @@ struct Serving {
   // State snapshots (multi-turn prefix reuse; GlmSlot::truncate): every KDA layer's conv and recurrent state and the
   // drafter's context K / V ring, taken after a prefill command (all rows committed). The position-indexed caches
   // (MLA latents, indexer keys) need none: they hold every position the history still shares. A pool of `snaps`
-  // entries every slot shares (glm53_slots::SnapPool on rank 0): 8 with one slot, as before; 4 per slot with more.
+  // entries (glm53_slots::SnapPool on rank 0): legacy shares max(8, 4 * slots); tiered partitions 2+6+2 = 10/slot.
+  glm53_slots::SnapConfig snap_cfg;
   int snaps = 8;
   char* snap = nullptr;
   size_t conv_bytes = 0, rec_bytes = 0, ring_bytes = 0, snap_bytes = 0;
@@ -2789,6 +2790,8 @@ struct Serving {
       if (cmd_tok != 1024 && cmd_tok != 2048 && cmd_tok != 4096 && cmd_tok != 8192)
         throw std::runtime_error("MIRAGE_GLM53_CMD_TOKENS must be 1024, 2048, 4096 or 8192");
     }
+    snap_cfg.policy = glm53_slots::parse_snap_policy(std::getenv("MIRAGE_GLM53_SNAP_POLICY"));
+    snap_cfg.mark_stride = glm53_slots::parse_snap_stride(std::getenv("MIRAGE_GLM53_SNAP_STRIDE"));
     prefill_rem_chunk = [] { const char* v = std::getenv("MIRAGE_GLM53_PREFILL_REM"); return v && std::strcmp(v, "chunk") == 0; }();
     prefill_tail_last = [] { const char* v = std::getenv("MIRAGE_GLM53_PREFILL_TAIL"); return v && std::strcmp(v, "last") == 0; }();
     CK(cudaMalloc(&cmd_mine, static_cast<size_t>(cmd_ints()) * 4));
@@ -2801,7 +2804,7 @@ struct Serving {
     if (snap_bytes != glm53_slots::layout(e.slot_dims()).snapshot()) throw std::logic_error("serving: snapshot size");
     sets.resize(static_cast<size_t>(nslots));
     hash_dirty.assign(static_cast<size_t>(nslots), 1);  // M1: every slot's first idle hash
-    snaps = glm53_slots::pool_entries(nslots);
+    snaps = glm53_slots::pool_entries(nslots, snap_cfg);
     CK(cudaMalloc(&snap, snaps * snap_bytes));
     // committed now (an untouched allocation may not count in the start-up memory reading); never read before a write
     CK(cudaMemset(snap, 0, snaps * snap_bytes));
@@ -3484,15 +3487,17 @@ struct GlmSlot final : ms::SlotModel {
   void mark_rollback_point(std::uint64_t position, ms::RollbackHint kind) override {
     marks.emplace_back(static_cast<std::int64_t>(position), kind == ms::RollbackHint::shared_prefix);
   }
-  void snapshot_here(bool shared) {  // right after a prefill command: dev rows, all committed
-    // this slot's entry at dev is refreshed; else a free entry, else the least recently used turn point, else the
-    // least recently used of all (glm53_slots::SnapPool: with one slot the single-slot engine's rule, entry for entry)
-    const glm53_slots::SnapPool::Take t = pool.plan(id, dev, shared);
+  void snapshot_here(glm53_slots::SnapTier tier) {  // right after a prefill command: dev rows, all committed
+    const glm53_slots::SnapPool::Take t = pool.plan(id, dev, tier);
+    if (t.entry < 0) return;
     if (t.copy) {
-      pool.release(t.entry);  // its previous owner (maybe another slot) no longer finds it, even if the copy fails
+      pool.release(t.entry);  // its previous owner (maybe another slot in legacy mode) no longer finds it on failure
       issue(kOpSnapshot, t.entry);
     }
-    pool.commit(t, id, dev, shared);
+    pool.commit(t, id, dev, tier);
+  }
+  void snapshot_here(bool shared) {
+    snapshot_here(shared ? glm53_slots::SnapTier::root : glm53_slots::SnapTier::tip);
   }
   std::uint64_t truncate(std::uint64_t n) override {
     ahead.clear();
@@ -3680,10 +3685,15 @@ struct GlmSlot final : ms::SlotModel {
       }
       dev += n;
       o += static_cast<size_t>(n);
-      bool at = false, shared = false;
-      for (const auto& m : marks)
+      bool at = false, shared = false, before_root = false;
+      for (const auto& m : marks) {
         if (m.first == dev) { at = true; shared = shared || m.second; }
+        else if (m.second && m.first > dev) before_root = true;
+      }
       if (at) snapshot_here(shared);
+      else if (!(want && last) && !(before_root && pool.count(id, glm53_slots::SnapTier::root) == 0) &&
+               pool.should_mark_chunk(id, dev))
+        snapshot_here(glm53_slots::SnapTier::mark);
     }
     hist = dev;
     anchor = drafts_for = -1;
@@ -4095,8 +4105,8 @@ int main(int argc, char** argv) try {
                  sv.snap_bytes / 1e6, need / 1e9, m_pool.best() / 1e9, floor_gb, fits ? "fits" : "DOES NOT FIT");
     {  // Every rank must serve the same configuration: the command stream and the captured graphs' gathers depend on it
        // (a rank with another setting would desync the TP ring at the first command that differs). One all-gather.
-      // + slots, positions, pool entries, the joint mode; then this rank's memory verdict
-      constexpr int kSame = 28, kCfg = kSame + 1;
+      // + slots, positions, pool entries, snapshot policy/stride, the joint mode; then this rank's memory verdict
+      constexpr int kSame = 30, kCfg = kSame + 1;
       const std::int32_t mine[kCfg] = {0x474c4d32, sv.sampling ? 1 : 0, e.smp_check ? 1 : 0, sv.prefill_grouped ? 1 : 0,
                                        vrows, e.nvfp4 ? 1 : 0, static_cast<std::int32_t>(std::lround(e.vtau * 1e6f)),
                                        e.conf_mode, static_cast<std::int32_t>(e.media_rows), e.media_bcast, nslots,
@@ -4105,6 +4115,8 @@ int main(int argc, char** argv) try {
                                        e.idx_exact_decode ? 1 : 0, e.mhc_chunk ? 1 : 0, e.gemm_chunk ? 1 : 0,
                                        e.gather_bulk ? 1 : 0, mirage_glm53_moe_qshare(), e.mla_chunk ? 1 : 0,
                                        e.idx_ring ? 1 : 0, e.idx_owner ? 1 : 0, e.idx_min_rows, mirage_glm53_mhc_tree(),
+                                       static_cast<std::int32_t>(sv.snap_cfg.policy),
+                                       static_cast<std::int32_t>(sv.snap_cfg.mark_stride),
                                        fits ? 1 : 0};
       std::int32_t *dm = nullptr, *da = nullptr;
       CK(cudaMalloc(&dm, sizeof mine));
@@ -4123,7 +4135,8 @@ int main(int argc, char** argv) try {
                                    "slots / positions / snapshot pool / joint / command size / prefill remainder / "
                                    "prefill tail / exact indexer / chunk-wide mHC pre-blocks / chunk-wide projections / "
                                    "bulk-ring gathers / MoE quantization sharing / chunk MLA / indexer entries ring / "
-                                   "row-owner indexer / its minimum rows / mHC tree schedule differ)");
+                                   "row-owner indexer / its minimum rows / mHC tree schedule / snapshot policy / "
+                                   "snapshot stride differ)");
       for (int r = 0; r < e.world; ++r)  // every rank refuses alike: never a partial start
         if (all[static_cast<size_t>(kCfg * r + kSame)] != 1)
           throw std::runtime_error("serving: --slots " + std::to_string(nslots) + " does not fit rank " +
@@ -4198,12 +4211,15 @@ int main(int argc, char** argv) try {
       const MemReading m = mem_now();
       mem_log(e.rank, "ready", m);
       const double per_buf = (m_pool.best() - m_slots.best()) / nslots, per_graph = graph_bytes / nslots;
-      const double per_extra = std::max(per_buf, static_cast<double>(lay.total())) + per_graph + 4.0 * sv.snap_bytes;
+      const int per_slot_snaps = sv.snap_cfg.policy == glm53_slots::SnapPolicy::tiered ? sv.snap_cfg.entries_per_slot() : 4;
+      const double per_extra = std::max(per_buf, static_cast<double>(lay.total())) + per_graph +
+                               static_cast<double>(per_slot_snaps) * sv.snap_bytes;
       const double reserve = e.rank == 0 ? 1.9e9 : 0.0;  // rank 0: the vision tower later (design §3.2)
       std::fprintf(stderr, "[r%d] slot sizing: %d slot(s) at %d positions; per slot %.3f GB buffers measured (layout "
-                   "%.3f GB), graphs %.1f MB (capture %.2f s); one more slot %.3f GB with 4 pool entries; available "
+                   "%.3f GB), graphs %.1f MB (capture %.2f s); one more slot %.3f GB with %d pool entries (%s); available "
                    "%.3f GB -> %d more fit with 8 GB headroom%s\n", e.rank, nslots, e.max_tokens, per_buf / 1e9,
-                   lay.total() / 1e9, per_graph / 1e6, graph_s / nslots, per_extra / 1e9, m.best() / 1e9,
+                   lay.total() / 1e9, per_graph / 1e6, graph_s / nslots, per_extra / 1e9, per_slot_snaps,
+                   sv.snap_cfg.policy == glm53_slots::SnapPolicy::tiered ? "tiered" : "legacy", m.best() / 1e9,
                    glm53_slots::extra_slots_fit(m.best(), 8e9, reserve, per_extra),
                    e.rank == 0 ? " and 1.9 GB for the vision tower (the front not counted)" : "");
     }
@@ -4216,7 +4232,11 @@ int main(int argc, char** argv) try {
     } else {
 #ifdef MIRAGE_HAVE_SERVING
       for (int k = 0; k < nslots; ++k) sv.issue(k, kOpReset);  // every slot at position 0 (one slot: as before)
-      glm53_slots::SnapPool pool(sv.snaps, nslots);
+      glm53_slots::SnapPool pool(sv.snaps, nslots, sv.snap_cfg);
+      std::fprintf(stderr, "[r0] snapshot pool: %d entries (%s, %s, stride %lld)\n", sv.snaps,
+                   sv.snap_cfg.policy == glm53_slots::SnapPolicy::tiered ? "tiered 2R+6M+2T/slot" : "legacy shared",
+                   sv.snap_cfg.policy == glm53_slots::SnapPolicy::tiered ? "per-slot isolated" : "shared LRU",
+                   static_cast<long long>(sv.snap_cfg.mark_stride));
       std::vector<std::unique_ptr<GlmSlot>> gslots;
       std::vector<ms::SlotModel*> models;
       for (int k = 0; k < nslots; ++k) {

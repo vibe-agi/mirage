@@ -789,6 +789,237 @@ void entry_ring_trip() {
   expect(xa == -1 && nxa == 0, "prefill:9 with 8 requests: nothing trips");
 }
 
+// ------------------------------------------------------------------------------------------- 8. tiered 20-slot pool
+void tiered_snapshot_pool() {
+  // 8a. env parsers & pool sizing
+  expect(gs::parse_snap_policy(nullptr) == gs::SnapPolicy::legacy &&
+             gs::parse_snap_policy("") == gs::SnapPolicy::legacy &&
+             gs::parse_snap_policy("legacy") == gs::SnapPolicy::legacy &&
+             gs::parse_snap_policy("tiered") == gs::SnapPolicy::tiered,
+         "parse_snap_policy accepts legacy/tiered/empty");
+  for (const char* bad : {"1", "0", "TIERED", "chunk", "tiered "})
+    expect(throws<std::invalid_argument>([&] { static_cast<void>(gs::parse_snap_policy(bad)); }),
+           std::string("parse_snap_policy refuses ") + bad);
+  expect(gs::parse_snap_stride(nullptr) == 32768 && gs::parse_snap_stride("") == 32768 &&
+             gs::parse_snap_stride("0") == 0 && gs::parse_snap_stride("4096") == 4096 &&
+             gs::parse_snap_stride("32768") == 32768 && gs::parse_snap_stride("1048576") == 1048576,
+         "parse_snap_stride accepts 0 and [4096, 1048576]");
+  for (const char* bad : {"-1", "1024", "4095", "1048577", "32768x", "abc"})
+    expect(throws<std::invalid_argument>([&] { static_cast<void>(gs::parse_snap_stride(bad)); }),
+           std::string("parse_snap_stride refuses ") + bad);
+
+  gs::SnapConfig cfg;
+  cfg.policy = gs::SnapPolicy::tiered;
+  expect(cfg.entries_per_slot() == 10 && gs::pool_entries(2, cfg) == 20 && gs::pool_entries(1, cfg) == 10 &&
+             gs::pool_entries(2) == 8,
+         "tiered sizing: 10/slot (20 for 2 slots), legacy stays 8");
+  expect(throws<std::invalid_argument>([&] { gs::SnapPool bad_pool(8, 2, cfg); }),
+         "tiered pool refuses wrong total entry count");
+
+  // 8b. strict 2-slot isolation + image_end_points never evict the 2 pinned Roots
+  {
+    gs::SnapPool pool(gs::pool_entries(2, cfg), 2, cfg);
+    std::vector<std::pair<int, std::int64_t>> dev(20, {-1, -1});
+    auto take = [&](int o, std::int64_t pos, gs::SnapTier tier) {
+      const auto t = pool.plan(o, pos, tier);
+      if (t.entry >= 0 && t.copy) {
+        pool.release(t.entry);
+        dev[static_cast<std::size_t>(t.entry)] = {o, pos};
+      }
+      pool.commit(t, o, pos, tier);
+      return t;
+    };
+    take(0, 185, gs::SnapTier::root);
+    take(0, 99385, gs::SnapTier::root);
+    // 16 subsequent shared points (e.g. image_end_points) must go to Mark and never evict Roots 185/99385.
+    for (int k = 1; k <= 16; ++k) take(0, 100000 + k * 15000, gs::SnapTier::root);
+    take(0, 370000, gs::SnapTier::tip);
+    take(0, 372000, gs::SnapTier::tip);
+    expect(pool.count(0, gs::SnapTier::root) == 2 && pool.count(0, gs::SnapTier::mark) == 6 &&
+               pool.count(0, gs::SnapTier::tip) == 2,
+           "slot 0 holds exact 2R+6M+2T quotas");
+    expect(pool.entry(pool.best(0, 185)).pos == 185 && pool.entry(pool.best(0, 99385)).pos == 99385,
+           "both pinned Roots survive 16 image_end_points");
+
+    // Capture slot 0's complete partition state [0..9].
+    std::vector<gs::SnapPool::Entry> snap0;
+    for (int i = 0; i < 10; ++i) snap0.push_back(pool.entry(i));
+
+    // Hammer slot 1 with 300 turns, chunk marks, drops and resets.
+    for (int step = 0; step < 300; ++step) {
+      if (step % 60 == 0) pool.forget(1);
+      if (step % 60 == 1) {
+        take(1, 200, gs::SnapTier::root);
+        take(1, 50000, gs::SnapTier::root);
+      }
+      const std::int64_t p = 52000 + (step % 60) * 5000;
+      if (pool.should_mark_chunk(1, p - 1000)) take(1, p - 1000, gs::SnapTier::mark);
+      take(1, p, gs::SnapTier::tip);
+      if (step % 17 == 0) pool.drop_after(1, p - 10000);
+    }
+    bool untouched = true;
+    for (int i = 0; i < 10; ++i) {
+      const auto& a = snap0[static_cast<std::size_t>(i)];
+      const auto& b = pool.entry(i);
+      if (a.owner != b.owner || a.pos != b.pos || a.tier != b.tier || a.used != b.used) untouched = false;
+    }
+    expect(untouched, "slot 1 traffic never alters any entry in slot 0's partition");
+  }
+
+  // 8c. zero-copy Tip -> Mark promotion (free mark slot, full mark tier, and mid-copy exception safety)
+  {
+    gs::SnapPool pool(gs::pool_entries(2, cfg), 2, cfg);
+    std::vector<std::int64_t> dev_pos(20, -1);
+    int copies = 0;
+    auto take = [&](int o, std::int64_t pos, gs::SnapTier tier) {
+      const auto t = pool.plan(o, pos, tier);
+      if (t.entry >= 0 && t.copy) {
+        pool.release(t.entry);
+        dev_pos[static_cast<std::size_t>(t.entry)] = pos;
+        ++copies;
+      }
+      pool.commit(t, o, pos, tier);
+      return t;
+    };
+    take(0, 185, gs::SnapTier::root);
+    take(0, 99385, gs::SnapTier::root);
+    take(0, 101000, gs::SnapTier::tip);
+    const auto t_prom_cand = take(0, 135000, gs::SnapTier::tip);  // >= 99385 + 32768
+    // Turn 3: oldest tip 101000 is within stride of 99385 -> evicted, NOT promoted.
+    const auto t3 = take(0, 138000, gs::SnapTier::tip);
+    expect(t3.promote_entry == -1 && pool.count(0, gs::SnapTier::mark) == 0,
+           "tip within stride of root is evicted rather than promoted");
+    // Turn 4: oldest tip 135000 clears 99385 + 32768 -> promoted in-place with ZERO extra GPU copy!
+    const int copies_before = copies;
+    const auto t4 = take(0, 140000, gs::SnapTier::tip);
+    expect(t4.promote_entry == t_prom_cand.entry && t4.entry != t4.promote_entry && copies == copies_before + 1,
+           "aging tip promotes in-place to Mark with zero extra copy");
+    expect(pool.entry(t_prom_cand.entry).tier == gs::SnapTier::mark &&
+               pool.entry(t_prom_cand.entry).pos == 135000 &&
+               dev_pos[static_cast<std::size_t>(t_prom_cand.entry)] == 135000,
+           "promoted Mark retains original physical entry and device state");
+    expect(pool.count(0, gs::SnapTier::tip) == 2 && pool.entry(pool.best(0, 138000)).pos == 138000 &&
+               pool.entry(pool.best(0, 140000)).pos == 140000,
+           "both recent tips (138000, 140000) stay resident for 1-turn rollback");
+
+    // Fill the remaining 5 Mark slots via zero-copy Tip promotions, then trigger thinning on the 7th Mark!
+    std::int64_t p = 140000;
+    int promotions = 1;
+    for (int k = 0; k < 20; ++k) {
+      p += 20000;
+      const auto tk = take(0, p, gs::SnapTier::tip);
+      if (tk.promote_entry >= 0) ++promotions;
+    }
+    expect(promotions >= 8 && pool.count(0, gs::SnapTier::root) == 2 &&
+               pool.count(0, gs::SnapTier::mark) == 6 && pool.count(0, gs::SnapTier::tip) == 2,
+           "repeated promotions keep 2R+6M+2T bounded while thinning interior marks");
+    // Verify rollback anywhere in [100K .. p] never falls past ~90K (no 270K desert!)
+    std::int64_t worst_gap = 0;
+    for (std::int64_t q = 100000; q <= p; q += 5000) {
+      const int idx = pool.best(0, q);
+      expect(idx >= 0 && dev_pos[static_cast<std::size_t>(idx)] == pool.entry(idx).pos,
+             "restored entry holds matching device position");
+      worst_gap = std::max(worst_gap, q - pool.entry(idx).pos);
+    }
+    expect(worst_gap <= 95000, "bounded max rollback gap across 540K conversation (" + std::to_string(worst_gap) + ")");
+
+    // Mid-copy failure safety: release() without commit() must keep promoted tip intact and counts valid.
+    const auto fail_plan = pool.plan(0, p + 40000, gs::SnapTier::tip);
+    expect(fail_plan.copy && fail_plan.entry >= 0, "planned copy before simulated failure");
+    pool.release(fail_plan.entry);
+    dev_pos[static_cast<std::size_t>(fail_plan.entry)] = -1;
+    expect(pool.count(0, gs::SnapTier::root) == 2 && pool.count(0, gs::SnapTier::mark) <= 6 &&
+               pool.count(0, gs::SnapTier::tip) <= 2,
+           "aborted copy after release() preserves all tier invariants");
+    if (fail_plan.promote_entry >= 0)
+      expect(pool.entry(fail_plan.promote_entry).tier == gs::SnapTier::tip &&
+                 pool.entry(fail_plan.promote_entry).pos >= 0,
+             "aborted copy leaves unpromoted tip intact");
+  }
+
+  // 8d. randomized multi-slot tiered device invariant fuzz (1..4 slots, 1000 trials)
+  {
+    std::mt19937_64 rng(20261213);
+    long long restores = 0, promotions = 0, chunk_marks = 0;
+    for (int trial = 0; trial < 1000; ++trial) {
+      const int S = 1 + static_cast<int>(rng() % 4);
+      gs::SnapConfig tcfg = cfg;
+      tcfg.mark_stride = 64;  // small stride so promotions & thinning fire densely
+      gs::SnapPool pool(gs::pool_entries(S, tcfg), S, tcfg);
+      std::vector<std::vector<int>> hist(static_cast<std::size_t>(S));
+      std::vector<std::pair<int, std::vector<int>>> dev(static_cast<std::size_t>(pool.size()), {-1, {}});
+      bool ok = true;
+      auto check_invariants = [&] {
+        for (int o = 0; o < S; ++o) {
+          if (pool.count(o, gs::SnapTier::root) > tcfg.roots_per_slot ||
+              pool.count(o, gs::SnapTier::mark) > tcfg.marks_per_slot ||
+              pool.count(o, gs::SnapTier::tip) > tcfg.tips_per_slot)
+            return false;
+        }
+        for (int i = 0; i < pool.size(); ++i) {
+          const auto& e = pool.entry(i);
+          if (e.pos < 0) continue;
+          const int expected_owner = i / tcfg.entries_per_slot();
+          if (e.owner != expected_owner) return false;
+          const auto& [owner, held] = dev[static_cast<std::size_t>(i)];
+          const auto& h = hist[static_cast<std::size_t>(e.owner)];
+          if (owner != e.owner || static_cast<std::int64_t>(held.size()) != e.pos ||
+              e.pos > static_cast<std::int64_t>(h.size()) || !std::equal(held.begin(), held.end(), h.begin()))
+            return false;
+        }
+        return true;
+      };
+      for (int s = 0; s < 300 && ok; ++s) {
+        const int o = static_cast<int>(rng() % static_cast<unsigned>(S));
+        auto& h = hist[static_cast<std::size_t>(o)];
+        const int kind = static_cast<int>(rng() % 100);
+        if (kind < 55) {
+          const int n = 1 + static_cast<int>(rng() % 48);
+          for (int k = 0; k < n; ++k) h.push_back(static_cast<int>(rng() % 11));
+          const std::int64_t pos = static_cast<std::int64_t>(h.size());
+          gs::SnapTier req = (rng() % 5 == 0) ? gs::SnapTier::root : gs::SnapTier::tip;
+          if (req == gs::SnapTier::tip && pool.should_mark_chunk(o, pos) && (rng() % 2 == 0)) {
+            req = gs::SnapTier::mark;
+            ++chunk_marks;
+          }
+          const auto t = pool.plan(o, pos, req);
+          if (t.promote_entry >= 0) ++promotions;
+          if (t.entry >= 0 && t.copy) {
+            pool.release(t.entry);
+            dev[static_cast<std::size_t>(t.entry)] = {o, h};
+          } else if (t.entry >= 0) {
+            ok = ok && dev[static_cast<std::size_t>(t.entry)] == std::make_pair(o, h);
+          }
+          pool.commit(t, o, pos, req);
+        } else if (kind < 90) {
+          const std::int64_t q = static_cast<std::int64_t>(rng() % (h.size() + 1));
+          pool.drop_after(o, q);
+          const int b = pool.best(o, q);
+          if (b >= 0) {
+            const auto& e = pool.entry(b);
+            const auto& [owner, held] = dev[static_cast<std::size_t>(b)];
+            ok = ok && owner == o && static_cast<std::int64_t>(held.size()) == e.pos &&
+                 std::equal(held.begin(), held.end(), h.begin());
+            pool.touch(b);
+            ++restores;
+          }
+          h.resize(static_cast<std::size_t>(q));
+        } else {
+          h.clear();
+          pool.forget(o);
+        }
+        ok = ok && check_invariants();
+      }
+      expect(ok, "tiered isolation & device invariants, trial " + std::to_string(trial));
+      if (!ok) break;
+    }
+    std::printf("tiered pool fuzz: %lld restores, %lld zero-copy promotions, %lld chunk marks\n",
+                restores, promotions, chunk_marks);
+    expect(restores > 1000 && promotions > 200 && chunk_marks > 200,
+           "tiered fuzz exercises restores, zero-copy promotions, and chunk marks");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -799,6 +1030,7 @@ int main() {
   sizes();
   entry_ring_sizes();
   entry_ring_trip();
+  tiered_snapshot_pool();
   std::printf("slot_core_test: %d checks, %d failures -> %s\n", checks, failures, failures == 0 ? "PASS" : "FAIL");
   return failures == 0 ? 0 : 1;
 }

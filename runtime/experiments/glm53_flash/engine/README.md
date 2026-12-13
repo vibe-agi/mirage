@@ -113,6 +113,15 @@ The completion log includes the admission sequence (`seq`), the prefix accepted 
 For a completed turn, `prompt - keep` counts the new suffix and `keep - cached` counts prefix
 tokens replayed by the engine. A small `cached` value alone does not establish a snapshot miss.
 
+**Tiered Snapshot Pool (`MIRAGE_GLM53_SNAP_POLICY=tiered`)**: Opt-in per-slot partitioned snapshot pool
+(`2 Root + 6 Mark + 2 Tip = 10 entries/slot`, `20` entries total for `--slots 2`, `+669 MiB/rank` over
+the `legacy` 8-entry default). Each slot owns an isolated slice so heavy prefills on one slot never evict
+another slot's checkpoints. The earliest two shared-prefix boundaries stay pinned in Root; subsequent
+shared points (such as `image_end_points`) and long-prefill chunk marks (stride `MIRAGE_GLM53_SNAP_STRIDE`,
+default `32768`) live in Mark thinned by minimum neighbor span; the latest two turn ends stay in Tip with
+zero-copy in-place `Tip -> Mark` promotion when an aging tip clears the stride. Leave `MIRAGE_GLM53_SNAP_POLICY`
+unset or `legacy` to roll back to the original 8-entry shared pool.
+
 Idle heartbeat (fix 2026-11-17): rank 0 issues a no-op TP command whenever the serve socket is idle (default every
 `min(30 s, timeout/4)`), so idle follower ranks never sit in the next command's all-gather past the RDMA ring's
 `progress_timeout` (`MIRAGE_V41_RDMA_GATHER_TIMEOUT_S`, default 300 s). Without it the followers' gather watchdog aborts

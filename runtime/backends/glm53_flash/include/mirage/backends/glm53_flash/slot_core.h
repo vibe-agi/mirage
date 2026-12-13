@@ -5,10 +5,13 @@
 #pragma once
 
 #include <algorithm>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace glm53_slots {
@@ -81,43 +84,233 @@ inline int command_slot(const std::int32_t* c, int slots) {
 }
 
 // ------------------------------------------------------------------------------------------------ snapshot pool
-// K entries of device memory every slot shares (Serving::snap), each holding one slot's KDA conv / recurrent states
-// and drafter ring at one history length, taken right after a prefill command (nothing pending). An entry restores
-// only into its owner: the owner's position-indexed caches (MLA latents, indexer keys) still hold the prefix.
-// Bookkeeping lives on rank 0 (GlmSlot); the device only sees entry numbers in kOpSnapshot / kOpRestore.
-// Eviction when no entry is free: the least recently used entry that may go -- a turn point, or a shared-prefix point
-// once shared points hold more than half of the pool or more than half of their owner's share K / S -- else the least
-// recently used of all; ties go to the lowest index. With one slot (share = K) this is exactly the rule GlmSlot kept
-// per slot before (free entries first, "shared kept unless they exceed half", LRU; slot_core_test checks it).
+// K entries of device memory (Serving::snap), each holding one slot's KDA conv / recurrent states and drafter ring
+// at one history length, taken right after a prefill command (nothing pending). An entry restores only into its owner:
+// the owner's position-indexed caches (MLA latents, indexer keys) still hold the prefix. Bookkeeping lives on rank 0
+// (GlmSlot); the device only sees entry numbers in kOpSnapshot / kOpRestore.
+//
+// Two selectable policies:
+//   - SnapPolicy::legacy (default / rollback baseline): single shared pool of max(8, 4 * slots) entries with LRU
+//     eviction keeping shared-prefix points within half of the pool and half of their owner's share. With one slot
+//     this matches the original single-slot GlmSlot rule entry for entry.
+//   - SnapPolicy::tiered: strict per-slot partition of (roots + marks + tips) entries (default 2 + 6 + 2 = 10/slot,
+//     20 total for 2 slots) so one slot can never evict another slot's checkpoints. The earliest `roots_per_slot`
+//     shared-prefix points stay pinned in the Root tier; subsequent shared points (e.g. image ends) and long-prefill
+//     stride points live in the Mark tier thinned by minimum neighbor span; the latest `tips_per_slot` turn ends live
+//     in the Tip tier, with zero-copy in-place Tip -> Mark promotion when an aging tip clears `mark_stride`.
+enum class SnapPolicy : std::uint8_t {
+  legacy = 0,
+  tiered = 1,
+};
+
+enum class SnapTier : std::uint8_t {
+  tip = 0,
+  mark = 1,
+  root = 2,
+};
+
+struct SnapConfig {
+  SnapPolicy policy = SnapPolicy::legacy;
+  int roots_per_slot = 2;
+  int marks_per_slot = 6;
+  int tips_per_slot = 2;
+  std::int64_t mark_stride = 32768;
+
+  constexpr int entries_per_slot() const { return roots_per_slot + marks_per_slot + tips_per_slot; }
+};
+
+inline SnapPolicy parse_snap_policy(const char* v) {
+  if (!v || !*v || std::strcmp(v, "legacy") == 0) return SnapPolicy::legacy;
+  if (std::strcmp(v, "tiered") == 0) return SnapPolicy::tiered;
+  throw std::invalid_argument(std::string("MIRAGE_GLM53_SNAP_POLICY must be legacy or tiered, got '") + v + "'");
+}
+
+inline std::int64_t parse_snap_stride(const char* v) {
+  if (!v || !*v) return 32768;
+  std::size_t idx = 0;
+  long long n = -1;
+  try {
+    n = std::stoll(v, &idx, 10);
+  } catch (const std::exception&) {
+    throw std::invalid_argument(std::string("MIRAGE_GLM53_SNAP_STRIDE must be a non-negative integer, got '") + v + "'");
+  }
+  if (idx != std::strlen(v) || (n != 0 && (n < 4096 || n > 1048576)))
+    throw std::invalid_argument(std::string("MIRAGE_GLM53_SNAP_STRIDE must be 0 or in [4096, 1048576], got '") + v + "'");
+  return static_cast<std::int64_t>(n);
+}
+
+// The pool size: legacy = max(8, 4 * slots); tiered = entries_per_slot * slots (default 10 * slots -> 20 for 2 slots).
+constexpr int pool_entries(int slots) { return std::max(8, 4 * slots); }
+constexpr int pool_entries(int slots, const SnapConfig& cfg) {
+  return cfg.policy == SnapPolicy::tiered ? cfg.entries_per_slot() * slots : pool_entries(slots);
+}
+
 class SnapPool {
  public:
   struct Entry {
-    int owner = -1;          // the slot whose state the entry holds (meaningful while pos >= 0)
-    std::int64_t pos = -1;   // the history length it holds; -1: free
-    std::uint64_t used = 0;  // LRU stamp
-    bool shared = false;     // a shared-prefix point (RollbackHint::shared_prefix)
+    int owner = -1;                 // the slot whose state the entry holds (meaningful while pos >= 0)
+    std::int64_t pos = -1;          // the history length it holds; -1: free
+    std::uint64_t used = 0;         // LRU stamp
+    bool shared = false;            // legacy: shared-prefix flag; tiered: true iff tier == root
+    SnapTier tier = SnapTier::tip;  // tiered: root / mark / tip
   };
   struct Take {
-    int entry = -1;
-    bool copy = false;  // false: the owner's entry at this position already holds it (refreshed, no kOpSnapshot)
+    int entry = -1;                 // target physical entry (-1: skip snapshot, no copy)
+    bool copy = false;              // false: already resident (refresh) or skipped (entry < 0)
+    int promote_entry = -1;         // tiered: existing Tip entry promoted in-place to Mark (zero GPU copy)
+    SnapTier target_tier = SnapTier::tip;
   };
 
-  SnapPool(int entries, int slots) : e_(static_cast<std::size_t>(entries)), slots_(slots) {
+  SnapPool(int entries, int slots, const SnapConfig& cfg = SnapConfig{})
+      : e_(static_cast<std::size_t>(entries)), slots_(slots), cfg_(cfg) {
     if (entries < 1 || slots < 1) throw std::invalid_argument("snapshot pool: entries and slots must be positive");
+    if (cfg_.policy == SnapPolicy::tiered) {
+      if (cfg_.roots_per_slot < 1 || cfg_.marks_per_slot < 0 || cfg_.tips_per_slot < 1 || cfg_.mark_stride < 0)
+        throw std::invalid_argument("snapshot pool: invalid tiered quotas or stride");
+      if (entries != slots_ * cfg_.entries_per_slot())
+        throw std::invalid_argument("snapshot pool: tiered pool requires entries == slots * (roots + marks + tips)");
+    }
   }
   int size() const { return static_cast<int>(e_.size()); }
   int slots() const { return slots_; }
+  SnapPolicy policy() const { return cfg_.policy; }
+  const SnapConfig& config() const { return cfg_; }
   const Entry& entry(int i) const { return e_.at(static_cast<std::size_t>(i)); }
 
   // The entry for a snapshot of `owner` at `pos` and whether the device copy is needed. Changes nothing: the caller
   // issues the copy (after release() of a reused entry) and then commit()s.
   Take plan(int owner, std::int64_t pos, bool shared) const {
+    return plan(owner, pos, shared ? SnapTier::root : SnapTier::tip);
+  }
+  Take plan(int owner, std::int64_t pos, SnapTier requested) const {
     check_owner(owner);
     if (pos < 0) throw std::logic_error("snapshot pool: a negative position");
-    static_cast<void>(shared);
+    if (cfg_.policy == SnapPolicy::legacy) return plan_legacy(owner, pos, requested == SnapTier::root);
+    return plan_tiered(owner, pos, requested);
+  }
+  // Before the device copy into a planned entry: whatever it held is gone, so a copy that fails half way leaves the
+  // entry free rather than claimed by its previous owner (who may be another slot).
+  void release(int i) { e_.at(static_cast<std::size_t>(i)).pos = -1; }
+  void commit(const Take& t, int owner, std::int64_t pos, bool shared) {
+    commit(t, owner, pos, shared ? SnapTier::root : SnapTier::tip);
+  }
+  void commit(const Take& t, int owner, std::int64_t pos, SnapTier requested) {
+    check_owner(owner);
+    if (t.entry < 0) {
+      if (t.copy) throw std::logic_error("snapshot pool: copy requested without a target entry");
+      return;
+    }
+    if (cfg_.policy == SnapPolicy::legacy) {
+      const bool shared = requested == SnapTier::root;
+      Entry& x = e_.at(static_cast<std::size_t>(t.entry));
+      if (!t.copy) {
+        if (x.pos != pos || x.owner != owner) throw std::logic_error("snapshot pool: refresh of another entry");
+        x.used = ++clock_;
+        x.shared = x.shared || shared;
+        x.tier = x.shared ? SnapTier::root : SnapTier::tip;
+        return;
+      }
+      x.owner = owner;
+      x.pos = pos;
+      x.used = ++clock_;
+      x.shared = shared;
+      x.tier = shared ? SnapTier::root : SnapTier::tip;
+      return;
+    }
+    const int begin = owner * cfg_.entries_per_slot();
+    const int end = begin + cfg_.entries_per_slot();
+    if (t.entry < begin || t.entry >= end)
+      throw std::logic_error("snapshot pool: tiered entry outside owner's partition");
+    Entry& x = e_.at(static_cast<std::size_t>(t.entry));
+    if (!t.copy) {
+      if (x.pos != pos || x.owner != owner) throw std::logic_error("snapshot pool: refresh of another entry");
+      x.used = ++clock_;
+      x.tier = t.target_tier;
+      x.shared = (t.target_tier == SnapTier::root);
+      return;
+    }
+    if (t.promote_entry >= 0) {
+      if (t.promote_entry < begin || t.promote_entry >= end || t.promote_entry == t.entry)
+        throw std::logic_error("snapshot pool: invalid tiered promotion entry");
+      Entry& p = e_.at(static_cast<std::size_t>(t.promote_entry));
+      if (p.owner != owner || p.pos < 0 || p.tier != SnapTier::tip)
+        throw std::logic_error("snapshot pool: promoted entry is not a live tip of this slot");
+      p.tier = SnapTier::mark;
+      p.shared = false;
+      p.used = ++clock_;
+    }
+    x.owner = owner;
+    x.pos = pos;
+    x.used = ++clock_;
+    x.tier = t.target_tier;
+    x.shared = (t.target_tier == SnapTier::root);
+  }
+  // Tiered mode: whether an intermediate prefill chunk ending at `pos` should record a sparse Mark snapshot.
+  bool should_mark_chunk(int owner, std::int64_t pos) const {
+    check_owner(owner);
+    if (cfg_.policy != SnapPolicy::tiered || cfg_.marks_per_slot <= 0 || cfg_.mark_stride <= 0 || pos <= 0)
+      return false;
+    const int begin = owner * cfg_.entries_per_slot();
+    const int end = begin + cfg_.entries_per_slot();
+    std::int64_t last_anchor = 0;
+    for (int i = begin; i < end; ++i) {
+      const Entry& x = e_[static_cast<std::size_t>(i)];
+      if (x.pos < 0 || x.owner != owner) continue;
+      if (x.pos == pos) return false;
+      if ((x.tier == SnapTier::root || x.tier == SnapTier::mark) && x.pos > last_anchor) last_anchor = x.pos;
+    }
+    return pos >= last_anchor + cfg_.mark_stride;
+  }
+  // The owner's latest entry at or below pos (-1: none); the session replays history[entry, pos) after a restore.
+  int best(int owner, std::int64_t pos) const {
+    check_owner(owner);
+    const int begin = cfg_.policy == SnapPolicy::tiered ? owner * cfg_.entries_per_slot() : 0;
+    const int end = cfg_.policy == SnapPolicy::tiered ? begin + cfg_.entries_per_slot() : size();
+    int b = -1;
+    for (int i = begin; i < end; ++i)
+      if (e_[i].owner == owner && e_[i].pos >= 0 && e_[i].pos <= pos && (b < 0 || e_[i].pos > e_[b].pos)) b = i;
+    return b;
+  }
+  void touch(int i) { e_.at(static_cast<std::size_t>(i)).used = ++clock_; }
+  // The owner's history is about to hold other tokens past n: its entries past n are stale.
+  void drop_after(int owner, std::int64_t n) {
+    check_owner(owner);
+    const int begin = cfg_.policy == SnapPolicy::tiered ? owner * cfg_.entries_per_slot() : 0;
+    const int end = cfg_.policy == SnapPolicy::tiered ? begin + cfg_.entries_per_slot() : size();
+    for (int i = begin; i < end; ++i)
+      if (e_[i].owner == owner && e_[i].pos > n) e_[i].pos = -1;
+  }
+  // The owner's device state went back to position 0 (kOpReset): none of its entries can be restored any more.
+  void forget(int owner) {
+    check_owner(owner);
+    const int begin = cfg_.policy == SnapPolicy::tiered ? owner * cfg_.entries_per_slot() : 0;
+    const int end = cfg_.policy == SnapPolicy::tiered ? begin + cfg_.entries_per_slot() : size();
+    for (int i = begin; i < end; ++i)
+      if (e_[i].owner == owner) e_[i].pos = -1;
+  }
+  int count(int owner) const {
+    check_owner(owner);
+    int n = 0;
+    for (const Entry& x : e_) n += x.pos >= 0 && x.owner == owner;
+    return n;
+  }
+  int count(int owner, SnapTier tier) const {
+    check_owner(owner);
+    int n = 0;
+    for (const Entry& x : e_) n += x.pos >= 0 && x.owner == owner && x.tier == tier;
+    return n;
+  }
+
+ private:
+  void check_owner(int owner) const {
+    if (owner < 0 || owner >= slots_) throw std::logic_error("snapshot pool: no slot " + std::to_string(owner));
+  }
+
+  Take plan_legacy(int owner, std::int64_t pos, bool shared) const {
     const int k = size();
     for (int i = 0; i < k; ++i)
-      if (e_[i].pos == pos && e_[i].owner == owner) return {i, false};
+      if (e_[i].pos == pos && e_[i].owner == owner)
+        return {i, false, -1, (e_[i].shared || shared) ? SnapTier::root : SnapTier::tip};
     int slot = -1, n_shared = 0;
     std::vector<int> per(static_cast<std::size_t>(slots_), 0);
     for (int i = 0; i < k; ++i) {
@@ -134,63 +327,129 @@ class SnapPool {
                             per[static_cast<std::size_t>(e_[i].owner)] > share / 2;
         if (may_go && (slot < 0 || e_[i].used < e_[slot].used)) slot = i;
       }
-    return {slot, true};
-  }
-  // Before the device copy into a planned entry: whatever it held is gone, so a copy that fails half way leaves the
-  // entry free rather than claimed by its previous owner (who may be another slot).
-  void release(int i) { e_.at(static_cast<std::size_t>(i)).pos = -1; }
-  void commit(const Take& t, int owner, std::int64_t pos, bool shared) {
-    check_owner(owner);
-    Entry& x = e_.at(static_cast<std::size_t>(t.entry));
-    if (!t.copy) {
-      if (x.pos != pos || x.owner != owner) throw std::logic_error("snapshot pool: refresh of another entry");
-      x.used = ++clock_;
-      x.shared = x.shared || shared;
-      return;
-    }
-    x.owner = owner;
-    x.pos = pos;
-    x.used = ++clock_;
-    x.shared = shared;
-  }
-  // The owner's latest entry at or below pos (-1: none); the session replays history[entry, pos) after a restore.
-  int best(int owner, std::int64_t pos) const {
-    check_owner(owner);
-    int b = -1;
-    for (int i = 0; i < size(); ++i)
-      if (e_[i].owner == owner && e_[i].pos >= 0 && e_[i].pos <= pos && (b < 0 || e_[i].pos > e_[b].pos)) b = i;
-    return b;
-  }
-  void touch(int i) { e_.at(static_cast<std::size_t>(i)).used = ++clock_; }
-  // The owner's history is about to hold other tokens past n: its entries past n are stale.
-  void drop_after(int owner, std::int64_t n) {
-    check_owner(owner);
-    for (Entry& x : e_)
-      if (x.owner == owner && x.pos > n) x.pos = -1;
-  }
-  // The owner's device state went back to position 0 (kOpReset): none of its entries can be restored any more.
-  void forget(int owner) {
-    check_owner(owner);
-    for (Entry& x : e_)
-      if (x.owner == owner) x.pos = -1;
-  }
-  int count(int owner) const {
-    int n = 0;
-    for (const Entry& x : e_) n += x.pos >= 0 && x.owner == owner;
-    return n;
+    return {slot, true, -1, shared ? SnapTier::root : SnapTier::tip};
   }
 
- private:
-  void check_owner(int owner) const {
-    if (owner < 0 || owner >= slots_) throw std::logic_error("snapshot pool: no slot " + std::to_string(owner));
+  // Pick the interior Mark whose removal leaves the smallest combined neighbor span (hi - lo), never evicting
+  // the rightmost Mark when more than one exists. Returns the physical entry index of the victim, or -1 if the
+  // incoming candidate itself (entry_idx == -1) is strictly the tightest interior point.
+  int pick_mark_victim(int owner, std::int64_t cand_pos, int cand_idx, std::int64_t tip_bound) const {
+    const int begin = owner * cfg_.entries_per_slot();
+    const int end = begin + cfg_.entries_per_slot();
+    std::vector<std::int64_t> roots;
+    std::vector<std::pair<std::int64_t, int>> marks;
+    for (int i = begin; i < end; ++i) {
+      const Entry& x = e_[static_cast<std::size_t>(i)];
+      if (x.pos < 0 || x.owner != owner) continue;
+      if (x.tier == SnapTier::root) roots.push_back(x.pos);
+      else if (x.tier == SnapTier::mark) marks.emplace_back(x.pos, i);
+    }
+    marks.emplace_back(cand_pos, cand_idx);
+    std::sort(roots.begin(), roots.end());
+    std::sort(marks.begin(), marks.end(), [](const auto& a, const auto& b) {
+      return a.first != b.first ? a.first < b.first : a.second < b.second;
+    });
+    std::int64_t best_gap = INT64_MAX;
+    int victim = marks.front().second;
+    for (std::size_t i = 0; i < marks.size(); ++i) {
+      if (i + 1 == marks.size() && marks.size() > 1) break;  // keep the newest interior mark
+      const std::int64_t p = marks[i].first;
+      std::int64_t lo = i == 0 ? 0 : marks[i - 1].first;
+      for (const std::int64_t r : roots)
+        if (r < p && r > lo) lo = r;
+      std::int64_t hi = (i + 1 == marks.size()) ? std::max(tip_bound, p) : marks[i + 1].first;
+      for (const std::int64_t r : roots)
+        if (r > p && r < hi) hi = r;
+      const std::int64_t gap = hi - lo;
+      if (gap < best_gap) {
+        best_gap = gap;
+        victim = marks[i].second;
+      }
+    }
+    return victim;
   }
+
+  Take plan_tiered(int owner, std::int64_t pos, SnapTier requested) const {
+    const int begin = owner * cfg_.entries_per_slot();
+    const int end = begin + cfg_.entries_per_slot();
+    int free_idx = -1;
+    int n_roots = 0, n_marks = 0, n_tips = 0;
+    std::int64_t last_root = 0, last_mark = 0;
+    int oldest_tip = -1;
+    for (int i = begin; i < end; ++i) {
+      const Entry& x = e_[static_cast<std::size_t>(i)];
+      if (x.pos < 0) {
+        if (free_idx < 0) free_idx = i;
+        continue;
+      }
+      if (x.owner != owner) throw std::logic_error("snapshot pool: foreign owner inside tiered partition");
+      if (x.tier == SnapTier::root) {
+        ++n_roots;
+        if (x.pos > last_root) last_root = x.pos;
+      } else if (x.tier == SnapTier::mark) {
+        ++n_marks;
+        if (x.pos > last_mark) last_mark = x.pos;
+      } else {
+        ++n_tips;
+        if (oldest_tip < 0 || x.pos < e_[static_cast<std::size_t>(oldest_tip)].pos ||
+            (x.pos == e_[static_cast<std::size_t>(oldest_tip)].pos &&
+             x.used < e_[static_cast<std::size_t>(oldest_tip)].used))
+          oldest_tip = i;
+      }
+    }
+    // 1. Refresh existing snapshot at `pos` with zero GPU copy.
+    for (int i = begin; i < end; ++i) {
+      const Entry& x = e_[static_cast<std::size_t>(i)];
+      if (x.pos == pos && x.owner == owner) {
+        SnapTier target = x.tier;
+        if (requested == SnapTier::root && x.tier != SnapTier::root && n_roots < cfg_.roots_per_slot)
+          target = SnapTier::root;
+        return {i, false, -1, target};
+      }
+    }
+    // 2. Classify into Root (only up to roots_per_slot), Mark, or Tip.
+    SnapTier eff = requested;
+    if (eff == SnapTier::root && n_roots >= cfg_.roots_per_slot)
+      eff = cfg_.marks_per_slot > 0 ? SnapTier::mark : SnapTier::tip;
+    if (eff == SnapTier::mark && cfg_.marks_per_slot <= 0) eff = SnapTier::tip;
+
+    if (eff == SnapTier::root) {
+      if (free_idx < 0) throw std::logic_error("snapshot pool: tiered root partition unexpectedly full");
+      return {free_idx, true, -1, SnapTier::root};
+    }
+    if (eff == SnapTier::mark) {
+      if (n_marks < cfg_.marks_per_slot) {
+        if (free_idx < 0) throw std::logic_error("snapshot pool: tiered mark partition unexpectedly full");
+        return {free_idx, true, -1, SnapTier::mark};
+      }
+      const int victim = pick_mark_victim(owner, pos, -1, pos + 4096);
+      if (victim < 0) return {-1, false, -1, SnapTier::mark};
+      return {victim, true, -1, SnapTier::mark};
+    }
+    // eff == SnapTier::tip
+    if (n_tips < cfg_.tips_per_slot) {
+      if (free_idx < 0) throw std::logic_error("snapshot pool: tiered tip partition unexpectedly full");
+      return {free_idx, true, -1, SnapTier::tip};
+    }
+    // Promote the oldest Tip in-place to Mark (zero GPU copy) if it clears mark_stride past the latest anchor.
+    const std::int64_t anchor = std::max(last_root, last_mark);
+    const std::int64_t oldest_pos = e_[static_cast<std::size_t>(oldest_tip)].pos;
+    if (cfg_.marks_per_slot > 0 && cfg_.mark_stride > 0 && oldest_pos >= anchor + cfg_.mark_stride) {
+      if (n_marks < cfg_.marks_per_slot) {
+        if (free_idx < 0) throw std::logic_error("snapshot pool: tiered promote partition unexpectedly full");
+        return {free_idx, true, oldest_tip, SnapTier::tip};
+      }
+      const int victim = pick_mark_victim(owner, oldest_pos, oldest_tip, std::max(pos, oldest_pos));
+      if (victim >= 0 && victim != oldest_tip) return {victim, true, oldest_tip, SnapTier::tip};
+    }
+    return {oldest_tip, true, -1, SnapTier::tip};
+  }
+
   std::vector<Entry> e_;
   int slots_;
+  SnapConfig cfg_;
   std::uint64_t clock_ = 0;
 };
-
-// The pool size: 8 entries (the single-slot engine's) or 4 per slot, whichever is more (design §4.4).
-constexpr int pool_entries(int slots) { return std::max(8, 4 * slots); }
 
 // ------------------------------------------------------------------------------------------------ per-slot sizes
 // The per-sequence device buffers of one slot, in bytes (engine.cu Engine::alloc_slots allocates exactly these; the
