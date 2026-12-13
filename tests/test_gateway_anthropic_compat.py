@@ -307,8 +307,14 @@ def test_gateway_anthropic_fallback_streaming_and_non_streaming(tmp_path: Path):
         assert "event: message_delta" in text
         assert "event: message_stop" in text
 
-        # Verify SQLite recorded both requests with accurate token counts & TTFT/tok/s
-        analytics = daemon.store.usage_analytics(since_ts=time.time() - 60)
+        # The last SSE chunk can reach the client before the handler's
+        # finally block records usage. Wait for the write itself.
+        since = time.time() - 60
+        deadline = time.monotonic() + 2
+        analytics = daemon.store.usage_analytics(since_ts=since)
+        while analytics["summary"]["requests"] < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+            analytics = daemon.store.usage_analytics(since_ts=since)
         assert analytics["summary"]["requests"] == 2
         assert analytics["summary"]["prompt_tokens"] == 1250
         assert analytics["summary"]["cached_tokens"] == 450
