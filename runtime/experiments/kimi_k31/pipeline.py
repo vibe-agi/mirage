@@ -17,7 +17,14 @@ from pathlib import Path
 from worker_pipe import WorkerError, WorkerPipe
 
 TENSOR_PREFILL = os.environ.get("MIRAGE_K31_TENSOR") == "1"
-STAGE_BINARY = "k31_stage_tensor" if TENSOR_PREFILL else "k31_stage"
+ROCE_PREFILL = TENSOR_PREFILL and os.environ.get("MIRAGE_K31_ROCE") == "1"
+STAGE_BINARY = (
+    "k31_stage_roce"
+    if ROCE_PREFILL
+    else "k31_stage_tensor"
+    if TENSOR_PREFILL
+    else "k31_stage"
+)
 HIDDEN = 7168
 VOCAB = 163840
 LAYERS = 93
@@ -26,7 +33,7 @@ DRAFT = 4
 DRAFT_WINDOW = 1024
 PREFILL_BATCH = 4
 LONG_BATCH = 32
-BULK_BATCH = 512
+BULK_BATCH = 1024 if TENSOR_PREFILL else 512
 CUTS = (0, 24, 48, 72, LAYERS)
 
 
@@ -143,11 +150,18 @@ class Stage:
 
     def forward(self, data, n, pos, mode):
         capture = self.draft and mode.isupper()
-        if len(data) != frame_width(self.first, capture) * n * 4:
+        incoming = frame_width(self.first, capture) * n * 4
+        if self.first and mode.upper() == "T":
+            incoming = 0
+        if len(data) != incoming:
             raise ValueError("input activation size mismatch")
-        size = {"F": frame_width(self.end, capture) * n, "G": VOCAB, "V": 1, "P": 0}[
-            mode.upper()
-        ]
+        size = {
+            "F": frame_width(self.end, capture) * n,
+            "G": VOCAB,
+            "V": 1,
+            "P": 0,
+            "T": 0,
+        }[mode.upper()]
         out = self.call(f"{mode} {pos} {n}", data, size)
         if self.pos != pos + n:
             raise RuntimeError("stage position diverged")
@@ -177,6 +191,7 @@ class Pipeline:
             raise ValueError("expected four ranks, valid context and 2..16 snapshots")
         self.draft = draft
         self.workers = [ThreadPoolExecutor(max_workers=1) for _ in hosts]
+        self.direct = ROCE_PREFILL and capacity == 1 << 20
         self.capacity = capacity
         self.slots = snapshots
         self.checkpoints = {}
@@ -212,10 +227,36 @@ class Pipeline:
                 )
             for stage in self.stages:
                 stage.response()
+            if self.direct:
+                self._connect()
             self.healthy = True
         except BaseException:
             self.close()
             raise
+
+    def _connect(self):
+        deadline = time.monotonic() + 30
+        for rank, stage in enumerate(self.stages):
+            stage.pipe.send(f"N {rank}\n".encode("ascii"), deadline)
+        # First exchange the active RoCE addresses, then the RC endpoints.
+        for _ in range(2):
+            frames = bytearray()
+            for stage in self.stages:
+                fields = stage.pipe.line(deadline).split()
+                if (
+                    len(fields) != 2
+                    or fields[0] != b"link"
+                    or not fields[1].isdigit()
+                    or not 1 <= int(fields[1]) <= 65536
+                ):
+                    raise WorkerError("invalid RoCE setup response")
+                n = int(fields[1])
+                frames.extend(struct.pack("<I", n))
+                frames.extend(stage.pipe.read(n, deadline))
+            for stage in self.stages:
+                stage.pipe.send(frames, deadline)
+        for stage in self.stages:
+            stage.response(deadline=deadline)
 
     def abort(self):
         self.healthy = False
@@ -291,7 +332,21 @@ class Pipeline:
         self, buf, pos, count, logits, *, snap=None, skip_draft=False, compact=False
     ):
         # One FIFO per rank preserves KDA order while other ranks run earlier rows.
+        direct = self.direct and not logits and count >= 64 and pos + count <= 65536
+
         def run(stage, previous):
+            if direct:
+                # Post receives before waiting on the producer. Each rank's
+                # FIFO still owns every forward and checkpoint in order.
+                result = stage.forward(
+                    buf if previous is None else b"",
+                    count,
+                    pos,
+                    "t" if skip_draft else "T",
+                )
+                if previous is not None:
+                    previous.result()
+                return result
             mode = (
                 "F"
                 if stage.end < LAYERS
@@ -439,7 +494,7 @@ class Pipeline:
                 pos = block
                 while pos < stop:
                     count = min(stride, stop - pos)
-                    if count >= 64:
+                    if count >= 64 and not TENSOR_PREFILL:
                         count -= count % 32
                     offset = (pos - block) * HIDDEN * 4
                     buf = data[offset : offset + count * HIDDEN * 4]

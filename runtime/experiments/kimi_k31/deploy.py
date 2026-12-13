@@ -41,7 +41,9 @@ def service_name(tensor):
     return "mirage-k31-tensor.service" if tensor else SERVICE
 
 
-def stage_name(tensor):
+def stage_name(tensor, roce=False):
+    if roce:
+        return "k31_stage_roce"
     return "k31_stage_tensor" if tensor else "k31_stage"
 
 
@@ -61,7 +63,7 @@ def weights(root, rank):
     return receipts
 
 
-def worker(root, rank, image, tensor=False):
+def worker(root, rank, image, tensor=False, roce=False):
     # The parent opens stdin after Docker starts the followers. Check the
     # geometry before sending binary frames over this log-free private pipe.
     geometry = (
@@ -70,9 +72,18 @@ def worker(root, rank, image, tensor=False):
     name = worker_names(tensor)[rank]
     prefix = root / ("prefix-cache-tensor" if tensor else "prefix-cache")
     prefix.mkdir(mode=0o700, exist_ok=True)
+    options = []
+    if roce:
+        devices = sorted(Path("/dev/infiniband").glob("uverbs*"))
+        if not devices:
+            raise ValueError("missing RoCE userspace devices")
+        options.extend(["--ulimit", "memlock=-1:-1", "--cap-drop", "ALL"])
+        for device in devices:
+            options.extend(["--device", str(device)])
     cmd = [
         "docker",
         "create",
+        *options,
         "--name",
         name,
         "--pull=never",
@@ -105,7 +116,7 @@ def worker(root, rank, image, tensor=False):
         "/bin/sh",
         image,
         "-ec",
-        f'IFS= read -r init; test "$init" = "{geometry}"; exec /worker/{stage_name(tensor)} /raw {geometry}',
+        f'IFS= read -r init; test "$init" = "{geometry}"; exec /worker/{stage_name(tensor, roce)} /raw {geometry}',
     ]
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
 
@@ -141,7 +152,7 @@ def stop_workers(root, hosts, tensor=False):
         list(pool.map(stop, range(4)))
 
 
-def unit(root, hosts, listen, key, tensor=False):
+def unit(root, hosts, listen, key, tensor=False, roce=False):
     # Keep service credentials and SSH on the frontend host, outside the workers.
     if not key.is_file() or not key.stat().st_size:
         raise ValueError("missing frontend API key")
@@ -172,6 +183,7 @@ def unit(root, hosts, listen, key, tensor=False):
         "[Service]\nType=simple\nKillMode=mixed\nTimeoutStopSec=60\n"
         "Environment=PYTHONDONTWRITEBYTECODE=1\n"
         f"Environment=MIRAGE_K31_TENSOR={int(tensor)}\n"
+        f"Environment=MIRAGE_K31_ROCE={int(roce)}\n"
         "ExecStart=" + systemd_args(cmd) + "\n"
         "ExecStopPost="
         + systemd_args(
@@ -195,7 +207,7 @@ def unit(root, hosts, listen, key, tensor=False):
     subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
 
 
-def recipe(hosts, tensor=False):
+def recipe(hosts, tensor=False, roce=False):
     return {
         "recipe_id": RID + "-tensor" if tensor else RID,
         "label": "Kimi K3.1 Pro · CYBER-JANGT "
@@ -242,12 +254,13 @@ def recipe(hosts, tensor=False):
             "vision": True,
             "anthropic_compat": "native",
             "pipeline_cuts": list(CUTS),
+            **({"prefill_transport": "roce"} if roce else {}),
             "prefill_math": "compensated-bf16" if tensor else "ordered-fp32",
         },
     }
 
 
-def register(url, hosts, reports, tensor=False):
+def register(url, hosts, reports, tensor=False, roce=False):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def post(path, data):
@@ -295,7 +308,7 @@ def register(url, hosts, reports, tensor=False):
                 },
             },
         )
-    config = recipe(hosts, tensor)
+    config = recipe(hosts, tensor, roce)
     config["deploy"].update(
         stage_sha256=reports[0]["k31_stage"], vision_sha256=reports[0]["k31_vision"]
     )
@@ -322,6 +335,9 @@ def main():
         action="store_true",
         help="Use the separate compensated Tensor Core worker set",
     )
+    parser.add_argument(
+        "--roce", action="store_true", help="Use RoCE transfers for Tensor Core prefill"
+    )
     parser.add_argument("--rank", type=int, choices=range(4))
     parser.add_argument("--image")
     parser.add_argument("--hosts", nargs=4)
@@ -329,6 +345,8 @@ def main():
     parser.add_argument("--key-file", type=Path)
     parser.add_argument("--control")
     args = parser.parse_args()
+    if args.roce and not args.tensor:
+        parser.error("--roce requires --tensor")
     root = args.root.resolve()
     if args.action in ("check", "worker"):
         if args.rank is None:
@@ -338,13 +356,13 @@ def main():
             report[name] = digest(
                 root
                 / "experiments/kimi_k31"
-                / (stage_name(args.tensor) if name == "k31_stage" else name),
+                / (stage_name(args.tensor, args.roce) if name == "k31_stage" else name),
                 True,
             )
         if args.action == "worker":
             if not args.image:
                 parser.error("supply --image")
-            worker(root, args.rank, args.image, args.tensor)
+            worker(root, args.rank, args.image, args.tensor, args.roce)
         print(json.dumps(report))
     elif args.action == "stop":
         if not args.hosts:
@@ -353,7 +371,14 @@ def main():
     elif args.action == "unit":
         if not args.hosts or not args.listen or not args.key_file:
             parser.error("supply --hosts, --listen and --key-file")
-        unit(root, args.hosts, args.listen, args.key_file.resolve(), args.tensor)
+        unit(
+            root,
+            args.hosts,
+            args.listen,
+            args.key_file.resolve(),
+            args.tensor,
+            args.roce,
+        )
     else:
         if not args.control or not args.hosts:
             parser.error("supply --hosts and --control")
@@ -364,6 +389,7 @@ def main():
                 str(root / "experiments/kimi_k31/deploy.py"),
                 "check",
                 *(["--tensor"] if args.tensor else []),
+                *(["--roce"] if args.roce else []),
                 "--root",
                 str(root),
                 "--rank",
@@ -372,7 +398,7 @@ def main():
             if host != socket.gethostname():
                 cmd = ["ssh", "-T", "-oBatchMode=yes", "--", host, shlex.join(cmd)]
             reports.append(json.loads(subprocess.check_output(cmd)))
-        register(args.control, args.hosts, reports, args.tensor)
+        register(args.control, args.hosts, reports, args.tensor, args.roce)
 
 
 if __name__ == "__main__":

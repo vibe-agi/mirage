@@ -7,7 +7,7 @@ from array import array
 from contextlib import closing
 from pathlib import Path
 
-from pipeline import Stage, frame_width
+from pipeline import TENSOR_PREFILL, Stage, frame_width
 
 
 def check(root, first, last):
@@ -21,7 +21,10 @@ def check(root, first, last):
             worker.call("R")
             h = hashlib.sha256()
             for n in chunks:
-                values = (data * ((n + 31) // 32))[: n * width * 4]
+                row = worker.pos % 32
+                values = (data * ((n + row + 31) // 32))[
+                    row * width * 4 : (n + row) * width * 4
+                ]
                 h.update(worker.forward(values, n, worker.pos, "F"))
             worker.call("S 0")
             suffix = worker.forward(data[: 4 * width], 1, worker.pos, "F")
@@ -30,10 +33,14 @@ def check(root, first, last):
                 raise RuntimeError("inconsistent restored state")
             return h.digest(), suffix
 
-        reference = frames([32] * 72)
+        # Compare the same math profile. Ragged rows cross both an MMA
+        # tile and the switch to indexed sparse attention at position 2048.
+        reference = frames([1024, 1024, 256] if TENSOR_PREFILL else [32] * 72)
         if reference != frames([512, 768, 256, 512, 128, 128]):
             raise RuntimeError(f"prefill mismatch {first}..{last}")
-        print(first, last, "PASS at 2304, including rollback")
+        if reference != frames([65, 447, 753, 271, 512, 129, 127]):
+            raise RuntimeError(f"padded batch corrupted continuation {first}..{last}")
+        print(first, last, "PASS at 2304, including ragged rows and rollback")
 
 
 if __name__ == "__main__":

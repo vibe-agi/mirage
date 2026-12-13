@@ -35,6 +35,7 @@ class Worker:
     def __init__(
         self, host, directory, begin, end, capacity, snapshots, head, draft, container
     ):
+        self.first = begin
         self.end = end
         self.head = head
         self.pos = 0
@@ -80,7 +81,9 @@ class Worker:
         return [anchor + 1, anchor + 2, 2, 1]
 
     def forward(self, data, n, pos, mode):
-        assert self.pos == pos and 1 <= n <= 768
+        assert self.pos == pos and 1 <= n <= 1024
+        if mode.upper() == "T":
+            assert bool(data) == (self.first == 0)
         self.modes.append((mode, pos, n))
         self.pos += n
         if mode in ("G", "V"):
@@ -210,12 +213,36 @@ class Checks(unittest.TestCase):
         self.assertEqual(p.disk_hits, 1)
         self.assertEqual(p.disk_writes, 2)
 
+    def test_direct_batches_and_ssh_tail(self):
+        p = self.model
+        p.capacity = 1 << 20
+        p.direct = True
+        p.slots = 4
+        # Two large batches straddle the 1024-position draft window.
+        with patch("pipeline.BULK_BATCH", 1024):
+            text = [12] * 12288 + [42]
+            cached, logits = p.prefill(text, marks=[4096, 8192])
+        self.assertEqual(cached, 0)
+        self.assertEqual(logits.index(1.0), 43)
+        for stage in p.stages:
+            self.assertEqual(
+                stage.modes[:-1],
+                [(m, t * 1024, 1024) for t, m in enumerate("tttT" * 3)],
+            )
+            self.assertEqual(stage.modes[-1], ("G" if stage.head else "F", 12288, 1))
+        keep, replay = p.prefill(text)
+        self.assertEqual((keep, replay), (12288, logits))
+
     def test_variants_do_not_share_workers(self):
         from deploy import recipe, stage_name
 
         hosts = [f"node-{i}" for i in range(4)]
         exact = recipe(hosts)
         fast = recipe(hosts, True)
+        direct = recipe(hosts, True, True)
+        self.assertEqual(stage_name(True, True), "k31_stage_roce")
+        self.assertEqual(direct["runtime_profile"]["prefill_transport"], "roce")
+        self.assertNotIn("prefill_transport", fast["runtime_profile"])
         self.assertEqual(exact["recipe_id"], "kimi-k31-jangt")
         self.assertNotEqual(fast["recipe_id"], exact["recipe_id"])
         self.assertNotEqual(fast["served_model"], exact["served_model"])

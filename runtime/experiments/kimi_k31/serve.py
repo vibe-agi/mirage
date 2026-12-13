@@ -27,12 +27,16 @@ from worker_pipe import WorkerError
 sys.path.insert(
     0, str(Path(__file__).resolve().parents[1] / "deepseek_v41/tp4/miraged")
 )
-from anthropic_compat import (
-    OpenAIToAnthropicStreamAdapter,
-    anthropic_to_openai_request,
-    openai_error_to_anthropic,
-    openai_to_anthropic_response,
-)
+try:
+    from anthropic_compat import (
+        OpenAIToAnthropicStreamAdapter,
+        anthropic_to_openai_request,
+        openai_error_to_anthropic,
+        openai_to_anthropic_response,
+    )
+finally:
+    # Keep the sibling runtime.py out of the global module search path.
+    sys.path.pop(0)
 
 MODEL = "kimi-k3.1-pro-jangt" + ("-tensor" if TENSOR_PREFILL else "")
 STOPS = (END, EOS)
