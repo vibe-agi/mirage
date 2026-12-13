@@ -14,10 +14,32 @@ cursors over it. Up to min(S, --max-running 8) requests run at once (S: the engi
 at a time, as before) and --max-queue (16) wait; beyond that 429 with Retry-After: 5 (glm_engine --slots 2: the 19th
 request at once, 2 running + 16 queued = 18), and a request that waits --queue-deadline (900 s) for a
 slot gets 503. A request takes the idle slot whose history shares the longest prefix with it (>= 64 tokens), else the
-cheapest slot to lose. A newcomer's prefill runs back to back (--prefill-duty 1.0, the only value implemented), then
+cheapest slot to lose. A short continuation on another idle slot may run between prefill chunks. After prefill,
 the live requests decode round-robin, one 16-token advance each per round. /metrics: sglang:num_running_reqs /
 num_queue_reqs (live / waiting), mirage:slots_total / slots_busy, queue_wait_seconds_sum / _count,
 requests_rejected_total{reason="queue_full|deadline"}.
+
+F2, protecting long idle histories (glm-memory.md section 10.3; each flag off by default, and with all of them off the
+front behaves exactly as before). --protect-tokens N --protect-idle S --protect-share F: an idle slot whose history
+exceeds N tokens is protected for S seconds after its last request, or after the last request of its session that was
+queued or live (the main conversation waits on its subagents; meanwhile its clock stands still). Only its own
+conversation may take it, or a prompt whose common prefix with it covers F of the prompt that wrote it (a fork: an
+auxiliary one too, such as Claude Code's session recap or prompt suggestion). Its own conversation is Claude Code's
+X-Claude-Code-Session-Id with x-claude-code-request-class main or compaction, or the same x-claude-code-agent-id, so F2
+needs CLAUDE_CODE_GATEWAY_HINT_HEADERS=1. Any other auxiliary request (class auxiliary) never takes it. A slot whose
+history a subagent (an agent id) or an auxiliary request wrote is not protected: they never come back. These rules come
+before the 64-token one, and a request no idle slot admits waits in the queue: 429 when the queue is full (the slot's
+own conversation is still admitted), the deadline as before. When every slot is idle and protected, a request of a
+session that one of them belongs to takes that one (it would otherwise wait on another session), unless it is auxiliary.
+S must stay below --queue-deadline, which stays at most 1,800 s (Claude Code's first-byte clamp); a queued request has
+no response headers, and Claude Code 2.1.325 drops it after about 355 s and sends it again. --side-window W: a
+subagent's request (x-claude-code-agent-id, any class but compaction) gets W as its context window and beyond it the 400
+"prompt is too long: N tokens > M maximum", so Claude Code compacts the subagent (below --max-context this needs the
+class header: without it a subagent's compaction is refused too). --floor-gb G: while MemAvailable (/proc/meminfo of
+rank 0's host, where the front runs) is below G x 1e9 bytes, the engine's floor unit, new requests get 529
+overloaded_error (the OpenAI paths 503) with Retry-After: 5, never a length error; a queued request is checked again
+right before its begin. With these flags /metrics adds mirage:slots_protected and the rejection reasons side_window and
+memory_floor.
 
 Decoding (sampling_of): temperature / top_p / top_k (an sglang extra) / seed. temperature 0 (or below 1e-5) decodes
 greedily, exactly as before sampling existed; otherwise the engine draws with the exact M7 sampler, keyed by
@@ -40,13 +62,47 @@ identity tokens, so prefix reuse, digests and snapshots see image identity. Unti
 engine takes precomputed tower rows (format embed_bf16, test-only): --media-oracle-dir DIR holds them as
 DIR/<canvas key>.bf16 (vision_ref.py). Video parts and non-data URLs are refused (400).
 
+Anthropic Messages API (Claude Code; the DeepSeek service's semantics where they apply): POST /v1/messages, non-stream
+and streamed, and /v1/messages/count_tokens; the key from x-api-key or Authorization: Bearer (constant time). A request
+becomes the chat body chat_prompt renders (anthropic_request: system text joined, Claude Code's per-request attribution
+block dropped, cache_control ignored; tool_result -> tool messages, tool_use -> tool_calls with input objects, thinking
+-> reasoning_content; a system-role message, Claude Code's environment and reminders, -> a user message wrapped in
+<system-reminder> tags, as the DeepSeek service; documents and unknown blocks as placeholder text) and then takes the
+chat path: budget, decoding, the EngineDriver, the glm45 and glm47 parsers (MessageBuilder: thinking, text and tool_use
+blocks; a call's input as one input_json_delta of strict JSON once the parser has finished the call). Images degrade
+instead of failing (Claude Code resends the whole history every turn: a refused image would fail every later request):
+the newest --max-images ones that fit MEDIA_ROWS render as images, every other one (no media capability, a url source,
+undecodable, over the byte / pixel caps, older) as '[Unsupported image]' (the DeepSeek service's text), the same in
+count_tokens; /v1/chat/completions still refuses such images (400). thinking enabled / adaptive renders
+enable_thinking true and returns the reasoning as thinking blocks; disabled, or absent (--messages-thinking off),
+renders it false and drops any reasoning. stop_reason: stop_sequence, max_tokens, tool_use, end_turn; usage:
+input_tokens + cache_read_input_tokens (the engine's reused prefix) = the prompt's tokens. A stream sends message_start
+at admission, the blocks, message_delta (the stop and the exact usage) and message_stop; a ping after 5 s without a
+frame, an empty delta after 60 s without any other event (Claude Code's watchdogs), an error event when the request
+fails mid-stream. A non-stream request whose client goes away is cancelled (its client is checked every
+DISCONNECT_POLL seconds, also while tokens flow). Errors are Anthropic's: 400 (a prompt over
+the window: "prompt is too long: N tokens > M maximum"), 401, 404 (--strict-model), 429 rate_limit_error (the queue is
+full, Retry-After: 5), 529 overloaded_error (no engine, the queue deadline), 500. Any model name is served.
+
   glm_front.py --model /model --engine-port 18999 --port 18971 --served-model-name NAME [--api-key-file F]
-               [--sampling-defaults greedy|model] [--strict-sampling]
+               [--sampling-defaults greedy|model] [--strict-sampling] [--strict-model] [--messages-thinking off|on]
                [--max-image-tokens N] [--max-images N] [--media-oracle-dir DIR]
+               [--protect-tokens N --protect-idle S --protect-share F] [--side-window W] [--floor-gb G]
+               (+ the flags of glm_front.args beside this file, when there is one)
+
+glm_front.args (opt-in, ARGS_FILE): flags a deploy turns on without recreating the container whose command line
+passes the others. When a file of that name sits beside this file, main() reads it once at start-up, logs its path,
+sha256[:16] and tokens ("[front] glm_front.args: ..."), and appends its whitespace-separated tokens to the command line
+before parsing. Each flag must be one of the flags above by its full name (--name VALUE or --name=VALUE; no
+abbreviation, no -h / --help), named once, and not already on the command line (the file adds flags and never
+overrides the container's); anything else, or a file that cannot be read as UTF-8, is refused at start-up with the
+usage error (exit 2). Without the file the command line is parsed exactly as before.
 """
 import argparse
 import asyncio
 import collections
+import hashlib
+import hmac
 import json
 import os
 import secrets
@@ -285,8 +341,8 @@ class EngineClient:
 
     def open(self, prompt, history, max_new, eos, points=(), sampling=None, media=None, slot=0):
         """Begin a cursor on `slot`, whose committed history is `history`, for `prompt` (filled), keeping their longest
-        common prefix (the slot no longer holds it: from the start). Returns (request ID, the prompt as begun: an image
-        the engine evicted is uploaded again, same bases, and the begin retried). points: prompt positions other
+        common prefix (the slot no longer holds it: from the start). Returns the request ID, prompt, kept prefix and
+        rollback points of the accepted begin, including any retry after eviction. points: prompt positions other
         requests are likely to share (the engine snapshots its state there). sampling: None (greedy: the request
         carries no sampling field, as before) or the cursor protocol's sampling object (only for an engine that
         advertises capabilities.sampling)."""
@@ -307,7 +363,7 @@ class EngineClient:
             self.send(doc)
             ev = self.recv()
             if ev.get("event") == "accepted":
-                return rid, prompt
+                return rid, prompt, keep, pts
             msg = ev.get("message", "")
             if media and not reuploaded and msg == "token is outside the vocabulary":
                 # the engine no longer holds an image's rows (evicted): upload them again (same bases) and retry
@@ -360,7 +416,7 @@ class EngineClient:
         its EngineDriver; tests and tools). points, sampling: open; media: fill."""
         if sampling is not None and not self.caps.get("sampling"):
             raise RuntimeError("this engine does not sample (MIRAGE_GLM53_SAMPLING=0?)")
-        rid, prompt = self.open(self.fill(prompt, media), self.history, max_new, eos, points, sampling, media)
+        rid, prompt, _, _ = self.open(self.fill(prompt, media), self.history, max_new, eos, points, sampling, media)
         out, done = [], None
         while done is None:
             tokens, done, _ = self.step(rid, None if cancelled.is_set() else PREFILL_TOKENS, on_token)
@@ -370,11 +426,70 @@ class EngineClient:
         return out, done.get("stop", "eos"), done.get("reused", 0), done.get("forward_steps", 0), done.get("sampling")
 
 
-PREFILL_TOKENS = 4096   # an advance's max_input_tokens while its prompt is pending (the engine runs <= 1,024 of them)
+PREFILL_TOKENS = 4096   # an advance's max_input_tokens while its prompt is pending
 DECODE_TOKENS = 16      # a decode advance's (D3 serves min(max_output_tokens, max_input_tokens) tokens per advance)
 MIN_REUSE = 64          # the shortest common prefix with a slot's history that chooses the slot
+# Raising the image count for small screenshots must not multiply the old worst-case payload (16 x 8000
+# BF16 vision rows at 8192 bytes each on GLM FP8). Never rescale an older image as a function of later turns.
+MEDIA_ROWS = 16 * glm_media.MAX_TOKENS
 MAILBOX_EVENTS = 16384  # undelivered tokens a request may hold: past that it is cancelled (its client is not reading)
 DISCONNECT_POLL = 1.0   # seconds between checks of a queued request's client
+BLOCKED_POLL = 1.0      # F2: seconds between the driver's re-checks while queued requests wait for a protected slot
+CLOCK = time.monotonic  # F2's clock, for when a slot went idle (tests substitute a simulated one); the queue deadline
+                        # and the queue wait keep real time
+MEMINFO = "/proc/meminfo"  # the floor guard's MemAvailable: rank 0's host, where the front runs (tests substitute)
+ARGS_FILE = "glm_front.args"  # beside this file: flags main() appends to the command line (args_file)
+Protect = collections.namedtuple("Protect", "tokens idle share")  # F2's flags --protect-tokens, -idle, -share
+
+
+def mem_available(path=None):
+    """MemAvailable of this host in bytes, or None without such a file or line (the DeepSeek service's
+    mem_available)."""
+    try:
+        with open(path or MEMINFO) as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+class Hints:
+    """Claude Code's routing headers on a /v1/messages request (F2). Claude Code 2.1 sends X-Claude-Code-Session-Id on
+    every request of a session, its subagents' and side queries' too. It sends x-claude-code-agent-id on a subagent's
+    requests whatever the hint setting, and x-claude-code-request-class (main, subagent, workflow, compaction,
+    auxiliary, side_reply) only with CLAUDE_CODE_GATEWAY_HINT_HEADERS=1."""
+
+    def __init__(self, session=None, agent=None, klass=None):
+        self.session, self.agent, self.klass = session, agent, klass
+
+    @classmethod
+    def of(cls, headers):
+        def get(name):
+            v = headers.get(name)
+            return v.strip() if isinstance(v, str) and v.strip() else None
+        klass = get("x-claude-code-request-class")
+        return cls(get("x-claude-code-session-id"), get("x-claude-code-agent-id"), klass.lower() if klass else None)
+
+    @property
+    def identity(self):
+        """The conversation the request belongs to, or None. A subagent's is its agent id within its session. A
+        session's main conversation is known only from the class header, because without it a side query carries the
+        same session id and no agent id."""
+        if self.agent:
+            return ("agent", self.session, self.agent)
+        if self.session and self.klass in ("main", "compaction"):
+            return ("main", self.session)
+        return None
+
+    @property
+    def auxiliary(self):  # F2 rule 3: never takes a protected slot
+        return self.klass == "auxiliary"
+
+    @property
+    def side(self):  # F2 rule 2: gets the side window (a subagent's request that is not its compaction)
+        return self.agent is not None and self.klass != "compaction"
 
 
 class EngineError(RuntimeError):
@@ -392,7 +507,7 @@ class Job:
     ends with an error (a terminal is never dropped). cancel(): a stop string or a client that went away; the driver
     drops a queued job, and cancels a live one at its next turn."""
 
-    def __init__(self, loop, prompt, max_new, eos, points=(), sampling=None, media=None):
+    def __init__(self, loop, prompt, max_new, eos, points=(), sampling=None, media=None, hints=None):
         self.loop, self.prompt, self.max_new, self.eos = loop, prompt, max_new, eos
         self.points, self.sampling, self.media = points, sampling, media
         self.t_submit, self.t_queued = time.time(), time.monotonic()
@@ -400,6 +515,14 @@ class Job:
         self.ready = asyncio.Event()
         self.cancelled = self.overflow = False
         self.wake_driver = None
+        self.reused = 0  # the engine's done.reused (prefix tokens not recomputed), set by report() before the terminal
+        self.hints = hints  # F2: Claude Code's routing headers (Hints; None on the OpenAI paths)
+        self.identity = hints.identity if hints is not None else None
+        self.auxiliary = hints is not None and hints.auxiliary
+        self.session = hints.session if hints is not None else None
+        self.transient = hints is not None and (hints.agent is not None or hints.auxiliary)  # never comes back
+        self.counted = False  # F2: counted among its session's queued or live requests (EngineDriver.hold)
+        self.prefixes = {}  # F2, while queued: slot index -> (slot version, uploads known, common prefix)
 
     def _notify(self):
         try:
@@ -440,19 +563,33 @@ class Job:
 
 class SlotMirror:
     """The front's view of one engine slot: the tokens it holds (as of its last done event), its live cursor (or
-    None), when it was last used."""
+    None), when it was last used. F2 keeps six more fields, only while protection is on:
+    - idle_at: when the slot went idle (CLOCK);
+    - base: the length of the prompt that wrote it, within its history (the rest is generated output, which the client
+      re-renders on its next turn);
+    - owners: the identities whose conversation the history extends;
+    - durable: a writer of the history was neither a subagent's request nor an auxiliary one, so its conversation comes
+      back (only such a slot is protected);
+    - sessions: those writers' session ids, whose queued and live requests hold the protection;
+    - version: a counter that changes with the history.
+    Through a begin that keeps --protect-share of the slot's base (a fork), owners, durable and sessions carry over."""
 
     def __init__(self, index):
         self.index, self.history, self.cursor, self.last_use = index, [], None, 0
+        self.idle_at, self.base, self.owners, self.version = 0.0, 0, set(), 0
+        self.durable, self.sessions = False, set()
 
 
 class Cursor:
     """A live request on a slot: its ID, the prompt as begun (identity tokens filled), the tokens emitted so far; it is
     prefilling until its prompt is consumed (again after a decode advance that emitted nothing: the engine replays)."""
 
-    def __init__(self, job, slot, rid, prompt, seq):
+    def __init__(self, job, slot, rid, prompt, seq, keep, points):
         self.job, self.slot, self.rid, self.prompt, self.seq = job, slot, rid, prompt, seq
+        self.keep, self.points = keep, points
         self.out, self.prefilling = [], True
+        self.followup = False  # a warm continuation admitted between chunks of another slot's prefill
+        self.extends = False  # F2: its begin kept >= --protect-share of the slot's base, so the slot's owners stay
 
 
 class EngineDriver:
@@ -463,17 +600,32 @@ class EngineDriver:
       without it: one request at a time, as before; the driver uses slots 0 .. live - 1), plus --max-queue waiting
       ones; beyond that submit answers "full" (HTTP 429, Retry-After 5): with glm_engine --slots 2 at 2 running + 16
       queued = 18. A request that waits --queue-deadline seconds for a slot ends with 503.
-    - A queued request starts when a slot is free and no other prefill is running: its images are uploaded (media_put,
+    - A queued request starts when a slot is free and no other prefill is running, except for a warm continuation
+      that fits one input chunk on another idle slot (warm_followup). Its images are uploaded (media_put,
       over this connection, nothing else sent before its begin), then the slot is chosen by the prompt with identity
       tokens: among idle slots the longest common prefix with a slot's history if >= MIN_REUSE tokens, otherwise an
       empty slot, then the shortest history, then the least recently used. The begin keeps the full common prefix
       with that slot's history (the engine rejects a stale one: then from the start). No fork (phase 2).
     - Each turn advances one cursor: a pending cancel first (no model work; frees the slot), then the oldest prefill
-      with the prefill budget (PREFILL_TOKENS), back to back until its prompt is consumed (--prefill-duty 1.0, the
-      sglang-like default), then decode round-robin over the live cursors, one advance each per round with
+      with the prefill budget (PREFILL_TOKENS). Between chunks a warm continuation gets up to two advances, only
+      one of which can prefill. After prefill, decode round-robin over the live cursors, one advance each per round with
       {max_input_tokens, max_output_tokens} = DECODE_TOKENS (the D3 budget), so the engine's joint verify pairs the
       slots' decode steps. Round-robin is per request, not per session: grouping would give two cursors of one group
       one turn between them and break the pairing.
+    - F2 (protect: a Protect, None when off). An idle slot is protected (protected()) while its history exceeds
+      protect.tokens, a writer of it was not transient (SlotMirror.durable) and it has been idle less than
+      protect.idle seconds (CLOCK). Its idle time counts from when it went idle or when the last queued or live request
+      of one of its sessions ended, whichever is later, and stands still while one is queued or live (hold / unhold).
+      may_take() decides whether a queued request may take it: one whose identity is among the slot's owners, unless
+      it is auxiliary (rule 3), or one whose prompt shares protect.share of the slot's base (rule 1; an auxiliary fork
+      too). admissible() gives the idle slots a request may take: may_take's, else, when every slot is idle and none
+      admits it, those of its own session (the own-session rule; never for an auxiliary request). next_job admits the
+      oldest queued request with an admissible slot, so a later one may pass one that must wait. choose applies its
+      rules over the admissible slots, then prefers the job's own protected slot to an empty one (its conversation
+      moved on, so what the slot holds is stale). While requests wait so, the driver re-checks every BLOCKED_POLL
+      seconds. A request whose identity owns an idle protected slot is queued beyond --max-queue (owner_waits).
+    - The floor guard (floor: a function -> the refusal's message while memory is below the floor, else None; None
+      when off) is checked again right before a begin: a request that waited in the queue gets 503 with Retry-After 5.
     - Each slot's history is mirrored from its done event's position and the tokens sent and emitted.
     - A request's refusal (begin, image, a terminal rejection) fails that request only. Any other failure (the
       connection closed or desynchronised, a bug here) fails every live and queued request with 503 and the driver
@@ -481,9 +633,15 @@ class EngineDriver:
     - With no request the driver sends nothing (the engine's rank 0 waits in its socket read and heartbeats); it
       watches the connection meanwhile, so an engine that went away turns /healthz 503 at once."""
 
-    def __init__(self, port, max_queue=16, queue_deadline=900.0, report=None, tries=1800, max_running=8):
+    def __init__(self, port, max_queue=16, queue_deadline=900.0, report=None, tries=1800, max_running=8, protect=None,
+                 floor=None):
         self.port, self.max_queue, self.deadline, self.report, self.tries = port, max_queue, queue_deadline, report, tries
         self.max_running, self.advertised = max_running, 0
+        self.protect = protect  # F2 (a Protect), None: off
+        self.floor = floor  # the floor guard at the begin (a function), None: off
+        # F2, under the lock: per session id, its queued and live requests, when it last got one with none before
+        # (CLOCK), when its last one ended
+        self.live, self.since, self.quiet = {}, {}, {}
         self.client, self.slots, self.dead = None, [], None
         self.lock = threading.Lock()  # pending, busy, admitting, dead, counts: shared with the HTTP side
         self.pending = collections.deque()  # jobs waiting for a slot, oldest first
@@ -491,6 +649,7 @@ class EngineDriver:
         self.admitting = None  # the job being begun
         self.order = []  # live cursors in round-robin order (this thread only)
         self.seq = self.tick = 0
+        self.followup_turns = 0
         self.decode_tokens = DECODE_TOKENS
         self.counts = {"queue_wait_s": 0.0, "queue_waits": 0, "queue_full": 0, "deadline": 0}
         self.wake_r, self.wake_w = os.pipe()
@@ -515,20 +674,60 @@ class EngineDriver:
         with self.lock:
             if not self.ready():
                 return "unavailable"
-            if self.busy + self.queued() >= len(self.slots) + self.max_queue:
+            if self.busy + self.queued() >= len(self.slots) + self.max_queue and not self.owner_waits(job):
                 self.counts["queue_full"] += 1
                 return "full"
             job.wake_driver = self.wake
             self.pending.append(job)
+            self.hold(job)
         self.wake()
         return "queued"
+
+    def owner_waits(self, job):
+        """F2, under the lock: job's identity owns an idle protected slot (rule 1), so the slot takes it at once and the
+        queue bound does not apply to it (requests that protection blocks may fill the queue)."""
+        if self.protect is None or job.identity is None or job.auxiliary:
+            return False
+        now = CLOCK()
+        return any(s.cursor is None and job.identity in s.owners and self.protected(s, now) for s in self.slots)
+
+    def hold(self, job):
+        """F2, under the lock: a queued job of a session counts among its queued and live requests until unhold."""
+        if self.protect is None or job.session is None or job.counted:
+            return
+        job.counted = True
+        n = self.live.get(job.session, 0)
+        if n == 0:
+            self.since[job.session] = CLOCK()
+        self.live[job.session] = n + 1
+
+    def unhold(self, job):
+        """F2, under the lock: job left the queue or its slot; its session's last one marks when the session went
+        quiet. Sessions quiet longer than --protect-idle are forgotten."""
+        if not job.counted:
+            return
+        job.counted = False
+        x = job.session
+        if self.live[x] > 1:
+            self.live[x] -= 1
+            return
+        del self.live[x]
+        del self.since[x]
+        now = CLOCK()
+        self.quiet[x] = now
+        for k in [k for k, t in self.quiet.items() if now - t >= self.protect.idle and k not in self.live]:
+            del self.quiet[k]
 
     def snapshot(self):
         """The driver's gauges and counters for /metrics."""
         with self.lock:
             c = self.client
-            return dict(self.counts, slots=len(self.slots), busy=self.busy, queued=self.queued(),
-                        uploads=getattr(c, "uploads", 0), upload_hits=getattr(c, "upload_hits", 0))
+            d = dict(self.counts, slots=len(self.slots), busy=self.busy, queued=self.queued(),
+                     uploads=getattr(c, "uploads", 0), upload_hits=getattr(c, "upload_hits", 0))
+            if self.protect is not None:  # the slots read beside the driver thread: a gauge, at worst a moment stale
+                now = CLOCK()
+                d["protected"] = sum(1 for s in list(self.slots) if self.protected(s, now))
+        return d
 
     def start(self):
         threading.Thread(target=self.run, name="engine-driver", daemon=True).start()
@@ -550,6 +749,9 @@ class EngineDriver:
         print("[front] engine connected: %d slot(s), %d used (--max-running %d), queue %d, queue deadline %g s"
               % (self.advertised, len(self.slots), self.max_running, self.max_queue, self.deadline),
               file=sys.stderr, flush=True)
+        if self.protect is not None:
+            print("[front] F2: idle histories over %d tokens protected for %g s (share %g)" % tuple(self.protect),
+                  file=sys.stderr, flush=True)
         try:
             while True:
                 job = self.next_job()
@@ -563,7 +765,7 @@ class EngineDriver:
             self.fail_all("%s: %s" % (type(ex).__name__, ex))
 
     def next_job(self):
-        """Expire and drop queued jobs; the oldest one if it may begin now (a free slot, no prefill running)."""
+        """Drop expired jobs and choose the oldest eligible one. Only warm follow-ups may interrupt a prefill."""
         expired, dropped, job = [], [], None
         with self.lock:
             now = time.monotonic()
@@ -577,39 +779,171 @@ class EngineDriver:
                     keep.append(j)
             self.pending = keep
             self.counts["deadline"] += len(expired)
-            if self.pending and self.busy < len(self.slots) and not any(c.prefilling for c in self.order):
-                job = self.admitting = self.pending.popleft()
-                self.busy += 1
-                self.counts["queue_wait_s"] += now - job.t_queued
-                self.counts["queue_waits"] += 1
+            for j in expired + dropped:
+                self.unhold(j)
+            if self.pending and self.busy < len(self.slots):
+                if any(c.prefilling for c in self.order):
+                    job = self.warm_followup()
+                else:
+                    job = self.pending[0] if self.protect is None else self.placeable()
+                if job is not None:
+                    self.pending.remove(job)
+                    self.admitting = job
+                    self.busy += 1
+                    self.counts["queue_wait_s"] += now - job.t_queued
+                    self.counts["queue_waits"] += 1
         for j in expired:
             j.put(("error", "no engine slot became free within %g s" % self.deadline, 503))
         for j in dropped:
             j.put(("error", "cancelled while queued", 499))
         return job
 
-    def choose(self, prompt):
+    def choose(self, prompt, job=None):
         idle = [s for s in self.slots if s.cursor is None]
-        reuse, best = max(((common_prefix(s.history, prompt, len(prompt) - 1), s.last_use, -s.index), s) for s in idle)
-        if reuse[0] >= MIN_REUSE:
+        if self.protect is None:
+            reuse, best = max(((common_prefix(s.history, prompt, len(prompt) - 1), s.last_use, -s.index), s)
+                              for s in idle)
+            if reuse[0] >= MIN_REUSE:
+                return best
+            return min(idle, key=lambda s: (len(s.history), s.last_use, s.index))
+        # F2: the same rules over the idle slots the job may take (rule 1 before the >= MIN_REUSE rule); then, before
+        # an empty slot, a protected slot of the job's own identity, whose history its conversation no longer extends
+        now = CLOCK()
+        reuse = {s.index: common_prefix(s.history, prompt, len(prompt) - 1) for s in idle}
+        ok = self.admissible(job, now, lambda s: reuse[s.index])
+        if not ok:
+            return None
+        best = max(ok, key=lambda s: (reuse[s.index], s.last_use, -s.index))
+        if reuse[best.index] >= MIN_REUSE:
             return best
-        return min(idle, key=lambda s: (len(s.history), s.last_use, s.index))
+        own = [s for s in ok if job.identity is not None and job.identity in s.owners and self.protected(s, now)]
+        if own:
+            return own[0]
+        return min(ok, key=lambda s: (len(s.history), s.last_use, s.index))
+
+    def protected(self, s, now):
+        """F2 (under the lock, or beside it for the gauge): slot s is idle, its history exceeds --protect-tokens and is
+        durable, and it has been idle less than --protect-idle. The idle time starts when the slot went idle or, if
+        later, when the last queued or live request of one of its sessions ended; it stands still while one is queued
+        or live, so a slot that had expired before that stays expired."""
+        p = self.protect
+        if p is None or s.cursor is not None or len(s.history) <= p.tokens or not s.durable:
+            return False
+        start = max([s.idle_at] + [self.quiet.get(x, s.idle_at) for x in s.sessions])
+        for x in s.sessions:
+            since = self.since.get(x)
+            if since is not None and since - start < p.idle:
+                return True
+        return now - start < p.idle
+
+    def may_take(self, job, s, now, prefix):
+        """F2: whether job may take idle slot s (prefix(): the common prefix of its prompt with s's history). An
+        unprotected slot: yes. A protected one: for one whose identity is among the slot's owners, except an auxiliary
+        request (rule 3), or for one whose prompt shares --protect-share of the prompt that wrote the slot (rule 1),
+        an auxiliary fork of the conversation too: it appends to the history instead of prefilling it elsewhere."""
+        if not self.protected(s, now):
+            return True
+        if not job.auxiliary and job.identity is not None and job.identity in s.owners:
+            return True
+        return prefix() >= self.protect.share * s.base
+
+    def admissible(self, job, now, prefix):
+        """F2: the idle slots job may take (prefix(s): its prompt's common prefix with slot s's history): those
+        may_take admits; else, when every slot is idle (none will free up) and protected, the ones of the job's own
+        session (the own-session rule: its main conversation waits on it, and waiting would end only with another
+        conversation's protection), unless the job is auxiliary (rule 3). Among those, the ones its main identity
+        does not own come first (a stale history of the session before the main's own)."""
+        idle = [s for s in self.slots if s.cursor is None]
+        ok = [s for s in idle if self.may_take(job, s, now, lambda s=s: prefix(s))]
+        if ok or job.auxiliary or job.session is None or len(idle) < len(self.slots):
+            return ok
+        own = [s for s in idle if job.session in s.sessions]
+        return [s for s in own if ("main", job.session) not in s.owners] or own
+
+    def probe(self, job):
+        """A queued job's prompt as its begin will fill it, without uploading anything: an image this connection has
+        not uploaded ends it there (no slot history holds that image's identity tokens, so the common prefix with any
+        slot is the same as with the filled prompt)."""
+        if not job.media:
+            return job.prompt
+        spans, items = job.media
+        bases = []
+        for (start, _), item in zip(spans, items):
+            base = self.client.media_bases.get(item.key)
+            if base is None:
+                return glm_media.fill_identity(job.prompt[:start], spans[:len(bases)], bases)
+            bases.append(base)
+        return glm_media.fill_identity(job.prompt, spans, bases)
+
+    def prefix_of(self, job, s):
+        """The common prefix of a queued job's probe with slot s's history, cached per slot version and per upload
+        count (the probe grows only with this connection's uploads)."""
+        known = len(self.client.media_bases) if job.media else 0
+        hit = job.prefixes.get(s.index)
+        if hit is not None and hit[0] == s.version and hit[1] == known:
+            return hit[2]
+        n = common_prefix(s.history, self.probe(job), len(job.prompt) - 1)
+        job.prefixes[s.index] = (s.version, known, n)
+        return n
+
+    def placeable(self):
+        """F2, under the lock: the oldest queued job that an idle slot admits (may_take), else None. With an
+        unprotected idle slot, the oldest job."""
+        now = CLOCK()
+        idle = [s for s in self.slots if s.cursor is None]
+        if any(not self.protected(s, now) for s in idle):
+            return self.pending[0]
+        for j in self.pending:
+            if self.admissible(j, now, lambda s, j=j: self.prefix_of(j, s)):
+                return j
+        return None
+
+    def warm_followup(self):
+        """Only continue from the last prompt or later. A rollback before its turn snapshot may replay far more
+        than the prompt delta. Probe without uploading queued images or taking a protected slot."""
+        if not self.followup_turns or any(c.followup for c in self.order):
+            return None
+        now = CLOCK()
+        for job in self.pending:
+            idle = [s for s in self.slots if s.cursor is None] if self.protect is None else self.admissible(
+                job, now, lambda s: self.prefix_of(job, s))
+            if not idle:
+                continue
+            keep, _, _, slot = max((self.prefix_of(job, s), s.last_use, -s.index, s) for s in idle)
+            if keep >= max(MIN_REUSE, slot.base - 1) and len(job.prompt) - keep <= PREFILL_TOKENS:
+                return job
+        return None
 
     def admit(self, job):
         c = self.client
+        why = self.floor() if self.floor is not None else None  # the floor guard again: it may have waited
+        if why is not None:
+            with self.lock:
+                self.busy -= 1
+                self.admitting = None
+                self.unhold(job)
+            job.put(("error", why, 503, {"Retry-After": "5"}))
+            return
         try:
             prompt = c.fill(job.prompt, job.media)  # its uploads, right before its begin
-            slot = self.choose(prompt)
-            rid, prompt = c.open(prompt, slot.history, job.max_new, job.eos, job.points, job.sampling, job.media,
-                                 slot.index)
+            slot = self.choose(prompt, job)
+            if slot is None:  # F2: no slot it may take (next_job checked the same rules on the same prefixes)
+                raise RuntimeError("no engine slot admits the request")
+            extends = self.protect is not None and \
+                common_prefix(slot.history, prompt, len(prompt) - 1) >= self.protect.share * slot.base
+            rid, prompt, keep, points = c.open(prompt, slot.history, job.max_new, job.eos, job.points, job.sampling,
+                                               job.media, slot.index)
         except (RuntimeError, glm_media.MediaError) as ex:  # the engine refused the request or one of its images
             with self.lock:
                 self.busy -= 1
                 self.admitting = None
+                self.unhold(job)
             job.put(("error", str(ex), 500))
             return
         self.seq += 1
-        cur = Cursor(job, slot, rid, prompt, self.seq)
+        cur = Cursor(job, slot, rid, prompt, self.seq, keep, points)
+        cur.followup = any(c.prefilling for c in self.order)
+        cur.extends = extends
         slot.cursor = cur
         self.order.append(cur)
         with self.lock:
@@ -623,7 +957,15 @@ class EngineDriver:
                 return c, None
         pre = [c for c in self.order if c.prefilling]
         if pre:
+            if self.followup_turns:
+                for c in self.order:
+                    if c.followup:
+                        self.followup_turns -= 1
+                        return c, PREFILL_TOKENS if c.prefilling else self.decode_tokens
             return min(pre, key=lambda c: c.seq), PREFILL_TOKENS
+        self.followup_turns = 0
+        for c in self.order:
+            c.followup = False
         c = self.order.pop(0)
         self.order.append(c)
         return c, self.decode_tokens
@@ -633,9 +975,24 @@ class EngineDriver:
         c.slot.cursor = None
         self.tick += 1
         c.slot.last_use = self.tick
+        c.slot.version += 1
+        c.slot.base = min(len(c.prompt), len(history))
+        self.followup_turns = 0
+        if self.protect is not None:  # F2's view of the slot (new sets: the gauge reads them beside this thread)
+            s, j = c.slot, c.job
+            mine = {j.identity} if j.identity is not None else set()
+            kept = {j.session} if j.session is not None and not j.transient else set()
+            s.idle_at = CLOCK()
+            if not history:
+                s.owners, s.durable, s.sessions = set(), False, set()
+            elif c.extends:
+                s.owners, s.durable, s.sessions = s.owners | mine, s.durable or not j.transient, s.sessions | kept
+            else:
+                s.owners, s.durable, s.sessions = mine, not j.transient, kept
         self.order.remove(c)
         with self.lock:
             self.busy -= 1
+            self.unhold(c.job)
 
     def advance(self, c, budget):
         try:  # each token goes to its consumer as it arrives, so a stop string can cancel before the next turn
@@ -649,6 +1006,11 @@ class EngineDriver:
             c.prefilling = False
         elif budget is not None and not c.prefilling:
             c.prefilling = True  # a decode advance that emitted nothing: the engine replays history
+        if c.prefilling:
+            # An underestimated replay joins the ordinary prefill queue permanently. The older cursor
+            # can grant fresh turns on its next chunk, but this replay must not take them again.
+            self.followup_turns = 0 if c.followup else 2
+            c.followup = False
         if done is None:
             return
         pos = done.get("position")
@@ -662,7 +1024,8 @@ class EngineDriver:
         """Nothing to do: send nothing until a request arrives (wake); meanwhile the engine's connection must stay
         silent, and its end is the engine's."""
         sock = self.client.sock
-        r, _, _ = select.select([sock, self.wake_r], [], [])
+        wait = BLOCKED_POLL if self.protect is not None and self.pending else None  # F2: requests wait for a slot
+        r, _, _ = select.select([sock, self.wake_r], [], [], wait)
         if self.wake_r in r:
             try:
                 os.read(self.wake_r, 4096)
@@ -680,6 +1043,8 @@ class EngineDriver:
             jobs = list(self.pending) + ([self.admitting] if self.admitting else []) + [c.job for c in self.order]
             self.pending.clear()
             self.admitting, self.busy = None, 0
+            for j in jobs:
+                self.unhold(j)
         self.order = []
         for s in self.slots:
             s.cursor = None
@@ -721,6 +1086,20 @@ def _running(v):
     return v
 
 
+def _share(v):
+    v = float(v)
+    if not 0.0 < v <= 1.0:
+        raise argparse.ArgumentTypeError("must be in (0, 1]")
+    return v
+
+
+def _positive(v):
+    v = float(v)
+    if not v > 0:
+        raise argparse.ArgumentTypeError("must be > 0")
+    return v
+
+
 def add_driver_args(ap):
     """The EngineDriver's flags (roadmap #3 phase 1b)."""
     ap.add_argument("--max-running", type=_running, default=8,
@@ -735,6 +1114,28 @@ def add_driver_args(ap):
                     help="the share of the engine a newcomer's prefill takes while other requests decode: 1.0 (the "
                          "default, sglang-like) runs its prefill advances back to back, then the decode rounds resume; "
                          "only 1.0 is implemented (a lower duty would interleave decode rounds, roadmap #3)")
+    ap.add_argument("--protect-tokens", type=_running, default=None,
+                    help="F2 (default off): an idle slot whose history exceeds this many tokens is protected for "
+                         "--protect-idle seconds. Only its own conversation (Claude Code's session id with request "
+                         "class main or compaction, or its agent id) or a prompt sharing --protect-share of it takes "
+                         "it (an auxiliary request only by that share: a fork). A slot written by a subagent or an "
+                         "auxiliary request is not protected. A request no idle slot admits waits in the queue. The "
+                         "identities need CLAUDE_CODE_GATEWAY_HINT_HEADERS=1: without the class header the main "
+                         "conversation keeps its slot only by the share (a turn that rewinds below it goes elsewhere "
+                         "or waits). Needs --protect-idle and --protect-share; production: 65536")
+    ap.add_argument("--protect-idle", type=_positive, default=None,
+                    help="F2: seconds a protected slot stays protected after its last request and the last queued or "
+                         "live request of its session; must stay below --queue-deadline, which then stays <= 1800 s "
+                         "(Claude Code's first-byte clamp). A request that protection blocks waits until that "
+                         "protection ends (it lasts while the protecting session has requests queued or live) or the "
+                         "deadline, plus the rest of any busy slot's turn ahead of it; it has no response headers "
+                         "meanwhile, and Claude Code 2.1.325 drops such a request after about 355 s and sends it "
+                         "again (whatever its timeout settings), so longer waits cost a resend; production: 600 "
+                         "(S-F2's idle gap is 330 s)")
+    ap.add_argument("--protect-share", type=_share, default=None,
+                    help="F2: the share of the prompt that wrote a protected slot that another request's common prefix "
+                         "must cover to take it (the slot's generated output is not counted: the client re-renders "
+                         "it); production: 0.95, S-F2's reuse bar")
 
 
 class Detok:
@@ -756,21 +1157,24 @@ class Detok:
 
 class StopMatcher:
     """Stop strings over the streamed text: holds back the last (longest stop - 1) characters until they cannot start
-    a match; push -> (text to emit, matched)."""
+    a match; push -> (text to emit, matched). matched: the stop string that matched (the earliest; of the stops that
+    match there, the shortest: it completed first), else None."""
 
     def __init__(self, stops):
         self.stops = [s for s in stops if s]
         self.hold = max((len(s) for s in self.stops), default=1) - 1
         self.buf = ""
+        self.matched = None
 
     def push(self, delta):
         self.buf += delta
         if not self.stops:
             out, self.buf = self.buf, ""
             return out, False
-        hits = [i for i in (self.buf.find(s) for s in self.stops) if i >= 0]
+        hits = [(i, len(s), s) for s, i in ((s, self.buf.find(s)) for s in self.stops) if i >= 0]
         if hits:
-            out, self.buf = self.buf[:min(hits)], ""
+            i, _, self.matched = min(hits)
+            out, self.buf = self.buf[:i], ""
             return out, True
         cut = max(0, len(self.buf) - self.hold)
         out, self.buf = self.buf[:cut], self.buf[cut:]
@@ -779,6 +1183,646 @@ class StopMatcher:
     def flush(self):
         out, self.buf = self.buf, ""
         return out
+
+
+# ---------------------------------------------------------------------------------------------- the Messages API
+MESSAGES_PING_S = 5.0       # a ping after this long without any frame (Claude Code drops a started stream after ~20 s)
+MESSAGES_PROGRESS_S = 60.0  # an empty delta (no block open: a no-op message_delta) after this long without any other
+                            # event (Claude Code's stream watchdog ignores pings, retries after ~10 minutes)
+MESSAGES_IDLE_S = 1.0       # how often a stream wakes while no token arrives (generate_text idle)
+MESSAGES_MAX_TOKENS = 8192  # max_tokens when a request omits it (the DeepSeek service's default)
+BILLING_HEADER = "x-anthropic-billing-header"  # Claude Code's per-request attribution system block: dropped
+UNSUPPORTED_DOCUMENT = "[Unsupported Document]"  # what a document block becomes (the DeepSeek service's text)
+UNSUPPORTED_IMAGE = "[Unsupported image]"  # an image rendered as text (the DeepSeek service's UNSUPPORTED_IMAGE)
+REMINDER_OPEN, REMINDER_CLOSE = "<system-reminder>\n", "\n</system-reminder>"  # a system-role message's user form
+ANTHROPIC_ERRORS = {400: "invalid_request_error", 401: "authentication_error", 403: "permission_error",
+                    404: "not_found_error", 413: "request_too_large", 429: "rate_limit_error", 500: "api_error",
+                    529: "overloaded_error"}
+
+
+class AnthropicError(Exception):
+    """A Messages API error: HTTP status, Anthropic error type, message, response headers (Retry-After)."""
+
+    def __init__(self, status, message, kind=None, headers=None):
+        super().__init__(message)
+        self.status, self.message, self.headers = status, message, dict(headers or {})
+        self.kind = kind or ANTHROPIC_ERRORS.get(status, "api_error" if status >= 500 else "invalid_request_error")
+
+    def body(self):
+        return {"type": "error", "error": {"type": self.kind, "message": self.message}}
+
+
+def anthropic_error_of(status, detail, headers=None):
+    """A shared helper's HTTP error (or an EngineError's status) as a Messages API error: the same status, except 503
+    (no engine, the queue deadline, the engine gone) -> 529 overloaded_error with Retry-After: 5; 429 (every slot and
+    the queue taken) stays 429 rate_limit_error with its Retry-After: 5. Claude Code retries both."""
+    headers = dict(headers or {})
+    if status == 503:
+        status = 529
+        headers.setdefault("Retry-After", "5")
+    return AnthropicError(status, str(detail), headers=headers)
+
+
+def _bad(message):
+    return AnthropicError(400, message)
+
+
+def _a_text(block, where):
+    t = block.get("text")
+    if not isinstance(t, str):
+        raise _bad("%s.text must be a string" % where)
+    return t
+
+
+def _a_image(block, where):
+    """An image block -> the chat endpoint's image part. base64: its data URL; url: the URL as given, which the
+    front then refuses unless it is a data: URL, exactly as on /v1/chat/completions."""
+    src = block.get("source")
+    if not isinstance(src, dict):
+        raise _bad("%s.source must be an object" % where)
+    kind = src.get("type")
+    if kind == "base64":
+        media_type, data = src.get("media_type"), src.get("data")
+        if not isinstance(media_type, str) or not isinstance(data, str):
+            raise _bad("%s.source: media_type and data must be strings" % where)
+        url = "data:%s;base64,%s" % (media_type, data)
+    elif kind == "url":
+        url = src.get("url")
+        if not isinstance(url, str) or not url:
+            raise _bad("%s.source.url must be a non-empty string" % where)
+    else:
+        raise _bad("%s.source.type %r is not supported (base64 or url)" % (where, kind))
+    return {"type": "image_url", "image_url": {"url": url}}
+
+
+class _Images:
+    """A Messages request's image blocks in document order, as anthropic_request converts them: each one's URL is
+    recorded (urls); it renders as its image part when keep is None or holds its ordinal, else as UNSUPPORTED_IMAGE
+    text (anthropic_prompt decides which)."""
+
+    def __init__(self, keep=None):
+        self.keep, self.urls = keep, []
+
+    def part(self, part):
+        k = len(self.urls)
+        self.urls.append(part["image_url"]["url"])
+        return part if self.keep is None or k in self.keep else {"type": "text", "text": UNSUPPORTED_IMAGE}
+
+
+def _a_part(block, where, place, images):
+    """A user-side block (of a user message or a tool result) -> a chat content part: text, an image (or its
+    placeholder: images), a document as its placeholder text, a tool_reference as the tool's name, another type as
+    '[Unsupported <type>]' (the DeepSeek service's rules); assistant-only blocks are refused."""
+    if not isinstance(block, dict):
+        raise _bad("%s must be an object" % where)
+    kind = block.get("type")
+    if kind == "text":
+        return {"type": "text", "text": _a_text(block, where)}
+    if kind == "image":
+        return images.part(_a_image(block, where))
+    if kind == "document":
+        return {"type": "text", "text": UNSUPPORTED_DOCUMENT}
+    if kind == "tool_reference":
+        name = block.get("tool_name")
+        return {"type": "text", "text": name if isinstance(name, str) else ""}
+    if kind in ("tool_use", "tool_result", "thinking", "redacted_thinking", "server_tool_use",
+                "web_search_tool_result"):
+        raise _bad("%s: a %s block is not allowed in %s" % (where, kind, place))
+    return {"type": "text", "text": "[Unsupported %s]" % kind}
+
+
+def _a_content(parts):
+    """A user message's content: one text part as its string, else the part list (the template renders the parts,
+    as for a /v1/chat/completions request)."""
+    if len(parts) == 1 and parts[0]["type"] == "text":
+        return parts[0]["text"]
+    return list(parts)
+
+
+def _a_tool_result(block, where, move_images, images):
+    """A tool_result block -> (its tool message, the images moved out of it). Content: a string, or blocks whose texts
+    are joined with blank lines (an image rendered as its placeholder is text); with images it stays a part list
+    (rendered in the tool message), or with move_images the images leave it (for a user message after the results).
+    is_error is accepted and not rendered: the content says what failed (Claude Code writes the error there), as the
+    DeepSeek service does."""
+    tool_id = block.get("tool_use_id")
+    if not isinstance(tool_id, str):
+        raise _bad("%s.tool_use_id must be a string" % where)
+    c, moved = block.get("content"), []
+    if c is None:
+        content = ""
+    elif isinstance(c, str):
+        content = c
+    elif isinstance(c, list):
+        parts = [_a_part(b, "%s.content.%d" % (where, k), "a tool_result", images) for k, b in enumerate(c)]
+        if move_images:
+            moved = [p for p in parts if p["type"] != "text"]
+            parts = [p for p in parts if p["type"] == "text"]
+        content = "\n\n".join(p["text"] for p in parts) if all(p["type"] == "text" for p in parts) else parts
+    else:
+        raise _bad("%s.content must be a string or a list of blocks" % where)
+    return {"role": "tool", "tool_call_id": tool_id, "content": content}, moved
+
+
+def _a_user(content, where, move_images, images):
+    """A user turn -> chat messages in block order: each tool_result a tool message, each run of other blocks one
+    user message (images moved out of tool results lead the user message after them)."""
+    if isinstance(content, str):
+        return [{"role": "user", "content": content}]
+    if not content:
+        raise _bad("%s.content must not be empty" % where)
+    out, parts, moved = [], [], []
+    for k, b in enumerate(content):
+        w = "%s.content.%d" % (where, k)
+        if isinstance(b, dict) and b.get("type") == "tool_result":
+            if parts:
+                out.append({"role": "user", "content": _a_content(parts)})
+                parts = []
+            msg, taken = _a_tool_result(b, w, move_images, images)
+            out.append(msg)
+            moved += taken
+        else:
+            parts += moved + [_a_part(b, w, "a user message", images)]
+            moved = []
+    parts += moved
+    if parts:
+        out.append({"role": "user", "content": _a_content(parts)})
+    return out
+
+
+def _a_system_turn(content, where, images):
+    """A system-role message in messages (Claude Code sends its environment and reminders so) -> a user message,
+    REMINDER_OPEN + its content + REMINDER_CLOSE (the DeepSeek recipe's rule), or None when it carries nothing (no
+    text and no image: e.g. Claude Code's per-turn effort statement, content []). Never refused, whatever its shape: a
+    400 here would fail every request of a Claude Code session. Its content: a string, or blocks: text, a
+    tool_reference as the tool's name, a document as its placeholder, an image as in a user message (one that is not
+    even well-formed: UNSUPPORTED_IMAGE), any other type '[Unsupported <type>]' (the DeepSeek service's
+    normalize_text_blocks); joined with blank lines (the DeepSeek recipe's), so a string and the same text as one block
+    render alike: Claude Code sends the block, with cache_control, while the message is the last one, and the string
+    on later turns. cache_control, clear_at and output_config are ignored."""
+    if isinstance(content, str):
+        items = [content]
+    elif isinstance(content, list):
+        items = []
+        for k, b in enumerate(content):
+            if not isinstance(b, dict):
+                continue
+            kind = b.get("type")
+            if kind == "text":
+                if isinstance(b.get("text"), str):
+                    items.append(b["text"])
+            elif kind == "tool_reference":
+                name = b.get("tool_name")
+                items.append(name if isinstance(name, str) else "")
+            elif kind == "document":
+                items.append(UNSUPPORTED_DOCUMENT)
+            elif kind == "image":
+                try:
+                    part = images.part(_a_image(b, "%s.content.%d" % (where, k)))
+                except AnthropicError:
+                    part = {"type": "text", "text": UNSUPPORTED_IMAGE}
+                items.append(part["text"] if part["type"] == "text" else part)
+            else:
+                items.append("[Unsupported %s]" % kind)
+    else:
+        return None
+    if all(isinstance(x, str) for x in items) and not "".join(items).strip():
+        return None
+    segments = [REMINDER_OPEN]
+    for k, x in enumerate(items):
+        segments += (["\n\n"] if k else []) + [x]
+    parts = []
+    for x in segments + [REMINDER_CLOSE]:
+        if not isinstance(x, str):
+            parts.append(x)
+        elif parts and parts[-1]["type"] == "text":
+            parts[-1] = {"type": "text", "text": parts[-1]["text"] + x}
+        else:
+            parts.append({"type": "text", "text": x})
+    return {"role": "user", "content": _a_content(parts)}
+
+
+def _a_assistant(content, where):
+    """An assistant turn -> one chat message: its text blocks joined with blank lines (content; "" when there are
+    none, so the template renders only the calls), its thinking the same way (reasoning_content; signatures are not
+    checked), its tool_use blocks as tool_calls (arguments: the input object, the form the template iterates);
+    redacted_thinking and server-tool blocks are dropped."""
+    if isinstance(content, str):
+        return {"role": "assistant", "content": content}
+    texts, thinking, calls = [], [], []
+    for k, b in enumerate(content):
+        w = "%s.content.%d" % (where, k)
+        if not isinstance(b, dict):
+            raise _bad("%s must be an object" % w)
+        kind = b.get("type")
+        if kind == "text":
+            texts.append(_a_text(b, w))
+        elif kind == "thinking":
+            t = b.get("thinking")
+            if isinstance(t, str) and t:
+                thinking.append(t)
+        elif kind == "tool_use":
+            name, args = b.get("name"), b.get("input", {})
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except ValueError:
+                    pass
+            if not isinstance(name, str) or not name or not isinstance(args, dict):
+                raise _bad("%s: a tool_use block needs a name and an input object" % w)
+            calls.append({"id": str(b.get("id") or ""), "type": "function",
+                          "function": {"name": name, "arguments": args}})
+        elif kind in ("tool_result", "image", "document"):
+            raise _bad("%s: a %s block is not allowed in an assistant message" % (w, kind))
+    msg = {"role": "assistant", "content": "\n\n".join(texts)}
+    if thinking:
+        msg["reasoning_content"] = "\n\n".join(thinking)
+    if calls:
+        msg["tool_calls"] = calls
+    return msg
+
+
+def _a_system(system):
+    """The system prompt: a string, or text blocks joined with blank lines (cache_control ignored; Claude Code's
+    attribution block, which changes every request, dropped so prefix reuse starts at the first token)."""
+    if system is None or isinstance(system, str):
+        return system or None
+    if not isinstance(system, list):
+        raise _bad("system must be a string or a list of text blocks")
+    texts = []
+    for k, b in enumerate(system):
+        if not isinstance(b, dict):
+            raise _bad("system.%d must be an object" % k)
+        if b.get("type") != "text":
+            texts.append("[Unsupported %s]" % b.get("type"))
+            continue
+        t = _a_text(b, "system.%d" % k)
+        if not t.startswith(BILLING_HEADER):
+            texts.append(t)
+    return "\n\n".join(texts) or None
+
+
+def _a_tools(tools):
+    """Client tools -> the chat endpoint's function tools, in the client's order: {name, description, parameters:
+    input_schema}. Server and built-in tool types (web_search_*, ...) are dropped, as the DeepSeek service does."""
+    if tools is None:
+        return [], set()
+    if not isinstance(tools, list):
+        raise _bad("tools must be a list")
+    out, dropped = [], set()
+    for k, t in enumerate(tools):
+        if not isinstance(t, dict):
+            raise _bad("tools.%d must be an object" % k)
+        if t.get("type") not in (None, "custom"):
+            dropped.add(t.get("name"))
+            continue
+        name, schema = t.get("name"), t.get("input_schema")
+        if not isinstance(name, str) or not name:
+            raise _bad("tools.%d.name must be a non-empty string" % k)
+        if not isinstance(schema, dict):
+            raise _bad("tools.%d.input_schema must be an object" % k)
+        fn = {"name": name}
+        if isinstance(t.get("description"), str):
+            fn["description"] = t["description"]
+        fn["parameters"] = schema
+        out.append({"type": "function", "function": fn})
+    return out, dropped
+
+
+def _a_tool_choice(choice, names, dropped):
+    """auto -> "auto", any -> "required", tool -> that function, none -> "none" (tools neither rendered nor parsed).
+    As on /v1/chat/completions nothing is grammar-constrained: "required" and a named tool only select what the
+    template renders. A choice naming a dropped server tool falls back to auto (the DeepSeek service's rule)."""
+    if choice is None:
+        return "auto"
+    if not isinstance(choice, dict):
+        raise _bad("tool_choice must be an object")
+    kind = choice.get("type")
+    if kind in ("auto", "none"):
+        return kind
+    if kind == "any":
+        return "required"
+    if kind == "tool":
+        name = choice.get("name")
+        if name in names:
+            return {"type": "function", "function": {"name": name}}
+        if name in dropped:
+            return "auto"
+        raise _bad("tool_choice.name %r is not one of the tools" % (name,))
+    raise _bad("tool_choice.type must be auto, any, tool or none")
+
+
+def anthropic_request(body, default_thinking, move_tool_images=False, count=False, keep_images=None):
+    """A Messages API request -> (the /v1/chat/completions body chat_prompt renders, options). Deterministic: the same
+    history converts to the same chat messages on every turn, so a conversation's next prompt extends its last one.
+    thinking: enabled / adaptive on, disabled off, absent default_thinking; it is the template's enable_thinking and
+    decides whether reasoning is returned. keep_images: the ordinals (in document order) of the image blocks that
+    render as images, every other one as UNSUPPORTED_IMAGE text (None: all of them as images). options: thinking,
+    tool_images (a tool message carries image parts), images (every image block's URL, in document order),
+    max_tokens, stops, sampling (the fields sampling_of reads), stream; count (count_tokens): those last four unread."""
+    msgs = body.get("messages")
+    if not isinstance(msgs, list) or not msgs:
+        raise _bad("messages: at least one message is required")
+    out, images = [], _Images(keep_images)
+    system = _a_system(body.get("system"))
+    if system is not None:
+        out.append({"role": "system", "content": system})
+    for i, m in enumerate(msgs):
+        where = "messages.%d" % i
+        if not isinstance(m, dict):
+            raise _bad("%s must be an object" % where)
+        role, content = m.get("role"), m.get("content")
+        if role == "system":  # Claude Code's context in the conversation (its environment, reminders)
+            turn = _a_system_turn(content, where, images)
+            if turn is not None:
+                out.append(turn)
+            continue
+        if not isinstance(content, (str, list)):
+            raise _bad("%s.content must be a string or a list of blocks" % where)
+        if role == "user":
+            out += _a_user(content, where, move_tool_images, images)
+        elif role == "assistant":
+            out.append(_a_assistant(content, where))
+        else:
+            raise _bad("%s.role must be 'user', 'assistant' or 'system'" % where)
+    tools, dropped = _a_tools(body.get("tools"))
+    choice = _a_tool_choice(body.get("tool_choice"), {t["function"]["name"] for t in tools}, dropped)
+    th = body.get("thinking")
+    kind = th.get("type") if isinstance(th, dict) else None
+    thinking = True if kind in ("enabled", "adaptive") else False if kind == "disabled" else bool(default_thinking)
+    chat = {"messages": out, "tools": tools or None, "tool_choice": choice,
+            "chat_template_kwargs": {"enable_thinking": thinking}}
+    opts = {"thinking": thinking, "stream": bool(body.get("stream", False)),
+            "tool_images": any(m["role"] == "tool" and isinstance(m["content"], list) for m in out),
+            "images": images.urls}
+    if count:
+        return chat, opts
+    mt = body.get("max_tokens")
+    if isinstance(mt, float) and mt.is_integer():
+        mt = int(mt)
+    if mt is None:
+        mt = MESSAGES_MAX_TOKENS
+    elif isinstance(mt, bool) or not isinstance(mt, int) or mt < 1:
+        raise _bad("max_tokens must be a positive integer")
+    stops = body.get("stop_sequences")
+    if stops is None:
+        stops = []
+    elif not isinstance(stops, list) or not all(isinstance(s, str) for s in stops):
+        raise _bad("stop_sequences must be a list of strings")
+    sampling = {k: body[k] for k in ("temperature", "top_p", "top_k", "seed") if body.get(k) is not None}
+    opts.update(max_tokens=mt, stops=[s for s in stops if s], sampling=sampling)
+    return chat, opts
+
+
+def _finite(text):
+    """json.loads' parse_float for strict JSON: a number that overflows to infinity is refused."""
+    v = float(text)
+    if v != v or v in (float("inf"), float("-inf")):
+        raise ValueError("a number out of range")
+    return v
+
+
+def _no_constant(name):
+    raise ValueError("%s is not JSON" % name)
+
+
+def strict_object(text):
+    """text as a JSON object under strict JSON, else None: no NaN / Infinity and no number that overflows to one
+    (Python's json.loads takes them; Go's and Claude Code's parsers refuse them)."""
+    try:
+        value = json.loads(text, parse_constant=_no_constant, parse_float=_finite)
+    except (ValueError, RecursionError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _jsonable(v):
+    """A parsed tool argument as JSON can carry it (the glm47 parser's literal_eval fallback gives tuples, sets, bytes,
+    non-string keys, non-finite floats): containers recursively, keys as JSON coerces them (a number, bool or None as
+    its JSON text, anything else as its str()), every other value without a JSON form as its str()."""
+    if isinstance(v, dict):
+        return {k if isinstance(k, str) else json.dumps(k) if k is None or isinstance(k, (bool, int, float)) else
+                str(k): _jsonable(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [_jsonable(x) for x in v]
+    if v is None or isinstance(v, (str, bool, int)):
+        return v
+    if isinstance(v, float):
+        return v if v == v and v not in (float("inf"), float("-inf")) else str(v)
+    return str(v)
+
+
+def tool_input(joined, calls, index):
+    """A finished tool call's input as strict JSON text (the one input_json_delta; the block's input is its parse):
+    the glm47 parser's streamed pieces, joined, when they make a strict JSON object (byte for byte the chat stream's
+    arguments); else the parser's own parse of the call (calls: its prev_tool_call_arr, the arguments
+    /v1/chat/completions returns without streaming). The streamed pieces pass object, array and boolean values through
+    verbatim, so a Python literal (True, {'k': 1}), an empty or a bare value would make the whole input invalid JSON
+    and every argument would be lost."""
+    if strict_object(joined) is not None:
+        return joined
+    try:
+        args = calls[index].get("arguments")
+    except (IndexError, AttributeError, TypeError):
+        args = None
+    return json.dumps(_jsonable(args if isinstance(args, dict) else {}), ensure_ascii=False, allow_nan=False)
+
+
+class MessageBuilder:
+    """One Messages API response from the model's text deltas: the glm45 reasoning parser, then the glm47 tool-call
+    parser, chained as on the chat stream, into content blocks: thinking (only when the request enabled it; else the
+    reasoning is dropped), text, tool_use. feed(delta) and end() return the stream's events (dicts; "type" is the SSE
+    event name); content holds the same blocks accumulated, the non-stream message, so a stream and its non-stream
+    request agree. A text block opens at its first non-whitespace character (whitespace alone, e.g. between the
+    reasoning and a tool call, is dropped); a tool name closes the open block and opens a tool_use block; its input is
+    held until the parser has finished the call (its tool index passed), then sent as one input_json_delta of strict
+    JSON (tool_input) and the block closed, so the joined input always parses (a call the output cut short, e.g. at
+    max_tokens, keeps input {} and gets no delta); a thinking block closes with its signature (the message id; nothing
+    verifies it)."""
+
+    def __init__(self, signature, thinking, rparser, tparser):
+        self.signature, self.thinking, self.rparser, self.tparser = signature, thinking, rparser, tparser
+        self.content, self.kind, self.ws, self.calls = [], None, "", 0
+        self.call, self.args = None, []  # the open tool_use block's tool index (the parser's) and its held input
+
+    def _start(self, block):
+        evs = self.close()
+        self.content.append(dict(block))
+        self.kind, self.ws = block["type"], ""
+        return evs + [{"type": "content_block_start", "index": len(self.content) - 1, "content_block": block}]
+
+    def _delta(self, delta):
+        return {"type": "content_block_delta", "index": len(self.content) - 1, "delta": delta}
+
+    def close(self):
+        """Close the open block (if any)."""
+        if self.kind is None:
+            return []
+        evs = []
+        if self.kind == "thinking":
+            self.content[-1]["signature"] = self.signature
+            evs.append(self._delta({"type": "signature_delta", "signature": self.signature}))
+        elif self.kind == "tool_use":  # a call the parser has not finished (cut short): its input stays {}
+            self.call, self.args = None, []
+        self.kind = None
+        return evs + [{"type": "content_block_stop", "index": len(self.content) - 1}]
+
+    def reasoning(self, text):
+        if not text or not self.thinking:
+            return []
+        evs = [] if self.kind == "thinking" else self._start({"type": "thinking", "thinking": "", "signature": ""})
+        self.content[-1]["thinking"] += text
+        return evs + [self._delta({"type": "thinking_delta", "thinking": text})]
+
+    def text(self, text):
+        if not text:
+            return []
+        evs = []
+        if self.kind != "text":
+            text, self.ws = self.ws + text, ""
+            if not text.strip():
+                self.ws = text
+                return []
+            evs = self._start({"type": "text", "text": ""})
+        self.content[-1]["text"] += text
+        return evs + [self._delta({"type": "text_delta", "text": text})]
+
+    def tool(self, item):
+        evs = []
+        if item.name:
+            evs = self._start({"type": "tool_use", "id": "toolu_" + uuid.uuid4().hex[:24], "name": item.name,
+                               "input": {}})
+            self.calls += 1
+            self.call, self.args = item.tool_index, []
+        if item.parameters and self.kind == "tool_use":
+            self.args.append(item.parameters)
+        return evs
+
+    def finished(self):
+        """The open tool_use block's input, then its close, once the parser has finished its call (checked after all
+        of a chunk's items: a call's name, last pieces and end can arrive in one chunk)."""
+        det = getattr(self.tparser, "detector", None)
+        if self.kind != "tool_use" or self.call is None or det is None or det.current_tool_id <= self.call:
+            return []
+        raw = tool_input("".join(self.args), det.prev_tool_call_arr, self.call)
+        self.content[-1]["input"] = json.loads(raw)
+        return [self._delta({"type": "input_json_delta", "partial_json": raw})] + self.close()
+
+    def normal(self, text):
+        if not text:
+            return []
+        if self.tparser is None:
+            return self.text(text)
+        rest, items = self.tparser.parse_stream_chunk(text)
+        evs = self.text(rest)
+        for it in items:
+            evs += self.tool(it)
+        return evs + self.finished()
+
+    def feed(self, delta):
+        reasoning, normal = self.rparser.parse_stream_chunk(delta)
+        return self.reasoning(reasoning) + self.normal(normal)
+
+    def end(self):
+        """The parsers' held-back text, then the open block closed."""
+        reasoning, normal = self.rparser.parse_stream_end()
+        evs = self.reasoning(reasoning) + self.normal(normal)
+        if self.tparser is not None:
+            rest, items = self.tparser.parse_stream_end()
+            evs += self.text(rest)
+            for it in items:
+                evs += self.tool(it)
+            evs += self.finished()
+        return evs + self.close()
+
+    def progress(self):
+        """An event that changes nothing (the stream watchdog's): an empty delta of the open block, else a no-op
+        message_delta (the DeepSeek service's progress events)."""
+        if self.kind == "thinking":
+            return self._delta({"type": "thinking_delta", "thinking": ""})
+        if self.kind == "text":
+            return self._delta({"type": "text_delta", "text": ""})
+        if self.kind == "tool_use":
+            return self._delta({"type": "input_json_delta", "partial_json": ""})
+        return {"type": "message_delta", "delta": {"stop_reason": None, "stop_sequence": None},
+                "usage": {"output_tokens": 0}}
+
+
+def anthropic_stop(info, calls):
+    """(stop_reason, stop_sequence) from generate_text's info and the tool calls made: a matched stop sequence first,
+    then the length limit (max_tokens, also after a tool call: its input may be cut), then tool_use, else end_turn
+    (EOS, or a request whose client went away)."""
+    if info.get("matched") is not None:
+        return "stop_sequence", info["matched"]
+    if info.get("stop") == "max_new_tokens":
+        return "max_tokens", None
+    return ("tool_use" if calls else "end_turn"), None
+
+
+def anthropic_usage(prompt_len, reused, n):
+    """input_tokens (prefilled) + cache_read_input_tokens (the engine's reused prefix) = the prompt's tokens, image
+    rows included; output_tokens: the completion tokens (as completion_tokens on the other endpoints)."""
+    reused = max(0, min(int(reused or 0), prompt_len))
+    return {"input_tokens": prompt_len - reused, "cache_creation_input_tokens": 0, "cache_read_input_tokens": reused,
+            "output_tokens": n}
+
+
+def sse_event(ev):
+    """One Messages stream event: 'event: <type>' (the SDKs dispatch on it), its JSON, a blank line."""
+    return "event: %s\ndata: %s\n\n" % (ev["type"], json.dumps(ev, ensure_ascii=False, separators=(",", ":")))
+
+
+def args_file(ap, argv, path):
+    """glm_front.args (ARGS_FILE beside this file): the tokens main() appends to the command line argv before parsing,
+    or None when there is no such file (main() then parses the command line exactly as before). Read once, at
+    start-up, and logged with its sha256[:16]. Each token is a flag of ap by its full registered name (--name VALUE,
+    --name=VALUE, or a flag that takes no value alone; no abbreviation, which argparse would accept, and no -h /
+    --help), named at most once and not on the command line (the file adds flags, it never overrides the
+    container's), with its value when it takes one. Anything else, or a file that cannot be read as UTF-8 (also a
+    dangling link or a directory: it fails closed), ends the front with ap's usage error (exit 2) before it starts;
+    the values themselves are then checked by argparse and main() as on the command line."""
+    if not os.path.lexists(path):
+        return None
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read()
+        tokens = raw.decode("utf-8").split()
+    except (OSError, UnicodeDecodeError) as ex:
+        ap.error("%s cannot be read as UTF-8 text (%s: %s)" % (path, type(ex).__name__, ex))
+    print("[front] %s: %s (sha256/16 %s): %s" % (ARGS_FILE, path, hashlib.sha256(raw).hexdigest()[:16],
+                                                 " ".join(tokens) if tokens else "no tokens"),
+          file=sys.stderr, flush=True)
+    known = ap._option_string_actions  # every option string the parser registered -> its action
+
+    def on_line(tok):  # the action a command-line token names (argparse also takes a unique prefix of a long flag)
+        name = tok.split("=", 1)[0]
+        if name in known:
+            return known[name]
+        hits = {known[o] for o in known if name.startswith("--") and o.startswith(name)}
+        return hits.pop() if len(hits) == 1 else None
+    given = {on_line(t) for t in argv if t.startswith("-")} - {None}
+    seen, k = set(), 0
+    while k < len(tokens):
+        tok = tokens[k]
+        name, eq, _ = tok.partition("=")
+        act = known.get(name) if tok.startswith("-") else None
+        if act is None or act.dest == "help":
+            ap.error("%s: %r is not a flag of this front by its full name (-h / --help are not allowed)" % (path, tok))
+        if act in given:
+            ap.error("%s: %s is already on the command line (the file adds flags, it never overrides one)"
+                     % (path, name))
+        if act in seen:
+            ap.error("%s: %s is named twice" % (path, name))
+        seen.add(act)
+        if act.nargs == 0 and eq:
+            ap.error("%s: %s takes no value" % (path, tok))
+        if act.nargs != 0 and not eq:
+            v = tokens[k + 1] if k + 1 < len(tokens) else None
+            if v is None or (v.startswith("-") and not v[1:2].isdigit()):
+                ap.error("%s: %s needs a value" % (path, name))
+            k += 1
+        k += 1
+    return tokens
 
 
 def main():
@@ -795,18 +1839,51 @@ def main():
                          "the sglang service (chat: generation_config.json's temperature, completions: 1.0)")
     ap.add_argument("--strict-sampling", action="store_true",
                     help="reject min_p and the presence / frequency / repetition penalties instead of ignoring them")
+    ap.add_argument("--strict-model", action="store_true",
+                    help="/v1/messages: 404 not_found_error for a model that is neither the served name nor a Claude "
+                         "model id (claude-*: Claude Code's small / fast and default models, served by this one); "
+                         "default: any name is served (a '[...]' suffix ignored), as the DeepSeek service")
+    ap.add_argument("--messages-thinking", choices=("off", "on"), default="off",
+                    help="/v1/messages: what an omitted thinking means: off (the default, as the Anthropic API: the "
+                         "model reasons only when the request enables thinking) or on")
     ap.add_argument("--max-image-tokens", type=int, default=glm_media.MAX_TOKENS,
                     help="per-image token budget (the processor's and the sglang service's default 8000; an image part's "
                          "max_image_tokens may only lower it)")
-    ap.add_argument("--max-images", type=int, default=16, help="images per request")
+    ap.add_argument("--max-images", type=int, default=16, help="images per request, subject to the shared image token budget")
     ap.add_argument("--max-image-bytes", type=int, default=32 << 20, help="encoded bytes per image")
     ap.add_argument("--max-image-pixels", type=int, default=64_000_000, help="decoded pixels per image (bomb guard)")
     ap.add_argument("--media-oracle-dir", default=None,
                     help="test mode (engine format embed_bf16): precomputed tower rows DIR/<canvas key>.bf16")
+    ap.add_argument("--side-window", type=int, default=None,
+                    help="F2 (default off): the context window of a subagent's /v1/messages request "
+                         "(x-claude-code-agent-id, any request class but compaction), as --max-context is the "
+                         "others'; beyond it the 400 'prompt is too long: N tokens > M maximum' (Claude Code compacts "
+                         "the subagent). At most --max-context; production: --max-context for 2 x 1M. A smaller side "
+                         "window needs CLAUDE_CODE_GATEWAY_HINT_HEADERS=1: without the class header a subagent's "
+                         "compaction request is refused as well, and the subagent ends with an API error")
+    ap.add_argument("--floor-gb", type=_positive, default=None,
+                    help="the floor guard (default off): while MemAvailable (/proc/meminfo) is below this many GB "
+                         "(1e9 bytes, the engine's floor unit), new requests are refused, /v1/messages with 529 "
+                         "overloaded_error, the others with 503, Retry-After: 5")
     add_driver_args(ap)  # --max-running, --max-queue, --queue-deadline, --prefill-duty (EngineDriver, roadmap #3 1b)
-    a = ap.parse_args()
+    extra = args_file(ap, sys.argv[1:], os.path.join(os.path.dirname(os.path.abspath(__file__)), ARGS_FILE))
+    a = ap.parse_args() if extra is None else ap.parse_args(sys.argv[1:] + extra)
     if not glm_media.MIN_TOKENS <= a.max_image_tokens <= 16384:
         ap.error("--max-image-tokens must be in [16, 16384]")
+    protect = None
+    if a.protect_tokens is not None:  # F2 rule 4: a waiting request gets a slot before its deadline
+        if a.protect_idle is None or a.protect_share is None:
+            ap.error("--protect-tokens needs --protect-idle and --protect-share")
+        if not a.protect_idle < a.queue_deadline <= 1800:
+            ap.error("--protect-idle must stay below --queue-deadline, and --queue-deadline at most 1800 s "
+                     "(Claude Code's first-byte clamp)")
+        protect = Protect(a.protect_tokens, a.protect_idle, a.protect_share)
+    elif a.protect_idle is not None or a.protect_share is not None:
+        ap.error("--protect-idle and --protect-share need --protect-tokens")
+    if a.side_window is not None and not 82 < a.side_window <= a.max_context:
+        ap.error("--side-window must be in (82, --max-context]")
+    side_limit = a.side_window - 80 if a.side_window is not None else None  # as limit: GlmSlot's margin
+    floor = int(round(a.floor_gb * 1e9)) if a.floor_gb is not None else None
 
     tok = AutoTokenizer.from_pretrained(a.model)
     with open(a.model + "/chat_template.jinja") as fh:  # launch-node.sh --chat-template /model/chat_template.jinja
@@ -829,7 +1906,9 @@ def main():
              # from what was sent, sampled requests decoded greedily by an engine without sampling
              "sampled": 0, "greedy": 0, "ignored_params": 0, "sampling_mismatches": 0, "greedy_fallbacks": 0,
              # images: requests' images, their tokens, preprocessing seconds (decode + canvas)
-             "images": 0, "image_tokens": 0, "image_prep_s": 0.0}
+             "images": 0, "image_tokens": 0, "image_prep_s": 0.0,
+             # F2's refusals: a subagent over its side window, a request below the memory floor
+             "side_refusals": 0, "floor_refusals": 0}
     stats_lock = threading.Lock()  # the event loop and the driver thread both count
 
     def bump(**kv):
@@ -842,15 +1921,25 @@ def main():
         job = cur.job
         reused, steps, echo = done.get("reused", 0), done.get("forward_steps", 0), done.get("sampling")
         bump(cached=reused, steps=steps)
+        job.reused = reused  # before the terminal is queued: the Messages API's cache_read_input_tokens
         if job.sampling is not None and not sampling_echo_ok(job.sampling, echo):
             bump(sampling_mismatches=1)
             print("[front] sampling echo differs: sent %s, engine %s" % (job.sampling, echo), file=sys.stderr,
                   flush=True)
-        print("[front] request prompt=%d cached=%d generated=%d steps=%d stop=%s sampling=%s%s slot=%d"
-              % (len(job.prompt), reused, len(cur.out), steps, done.get("stop", "eos"), sampling_label(job.sampling),
-                 " images=%d" % len(job.media[1]) if job.media else "", cur.slot.index), file=sys.stderr, flush=True)
+        line = ("[front] request prompt=%d cached=%d generated=%d steps=%d stop=%s sampling=%s%s slot=%d"
+                % (len(job.prompt), reused, len(cur.out), steps, done.get("stop", "eos"), sampling_label(job.sampling),
+                   " images=%d" % len(job.media[1]) if job.media else "", cur.slot.index))
+        if protect is not None:  # F2: the request's class and whether it is a subagent's
+            h = job.hints
+            line += " class=%s%s" % ((h.klass if h else None) or "-", " agent" if h and h.agent else "")
+        # Distinguish a changed prefix from a replay below the accepted keep. No prompt IDs or text.
+        line += " seq=%d keep=%d" % (cur.seq, cur.keep)
+        if cur.points:
+            line += " marks=" + ",".join(map(str, cur.points))
+        print(line, file=sys.stderr, flush=True)
 
-    driver = EngineDriver(a.engine_port, a.max_queue, a.queue_deadline, report, max_running=a.max_running)
+    driver = EngineDriver(a.engine_port, a.max_queue, a.queue_deadline, report, max_running=a.max_running,
+                          protect=protect, floor=(lambda: below_floor()) if floor is not None else None)
 
     def check_auth(req):
         if api_key and req.headers.get("authorization", "") != "Bearer " + api_key:
@@ -858,6 +1947,25 @@ def main():
 
     def ready():
         return driver.ready()
+
+    def below_floor():
+        """The floor guard (--floor-gb; the DeepSeek service's Rule H guard): the refusal's message while MemAvailable
+        is below the floor, else None (also with no reading: never a refusal on a missing value)."""
+        if floor is None:
+            return None
+        avail = mem_available()
+        if avail is None or avail >= floor:
+            return None
+        bump(floor_refusals=1)
+        mb = (avail // 10 ** 6, floor // 10 ** 6)
+        print("[front] request refused: MemAvailable %d MB below the %d MB floor" % mb, file=sys.stderr, flush=True)
+        return "Overloaded: host memory is below the serving floor (%d MB available, %d MB required)" % mb
+
+    def need_memory():
+        """The floor guard on the OpenAI paths: 503 with Retry-After: 5."""
+        why = below_floor()
+        if why is not None:
+            raise HTTPException(status_code=503, headers={"Retry-After": "5"}, detail=why)
 
     @app.get("/health")
     @app.get("/healthz")
@@ -891,10 +1999,19 @@ def main():
                 ("mirage:slots_busy", "gauge", d["busy"]),
                 ("mirage:queue_wait_seconds_sum", "counter", d["queue_wait_s"]),
                 ("mirage:queue_wait_seconds_count", "counter", d["queue_waits"])]
+        reasons = ["queue_full", "deadline"]
+        if protect is not None:  # F2's rows only with its flags: none otherwise
+            rows.append(("mirage:slots_protected", "gauge", d["protected"]))
+        if side_limit is not None:
+            reasons.append("side_window")
+            d["side_window"] = stats["side_refusals"]
+        if floor is not None:
+            reasons.append("memory_floor")
+            d["memory_floor"] = stats["floor_refusals"]
         text = "".join("# TYPE %s %s\n%s%s %s\n" % (n, t, n, lab, v) for n, t, v in rows)
         text += "# TYPE mirage:requests_rejected_total counter\n" + "".join(  # 429 queue full, 503 queue deadline
             'mirage:requests_rejected_total{model_name="%s",reason="%s"} %s\n' % (a.served_model_name, r, d[r])
-            for r in ("queue_full", "deadline"))
+            for r in reasons)
         return PlainTextResponse(text, media_type="text/plain; version=0.0.4")
 
     @app.get("/v1/models")
@@ -939,16 +2056,17 @@ def main():
         except Exception:  # no way to tell: assume it is still there
             return False
 
-    async def start(req, prompt, max_new, eos, points=(), sampling=None, media=None):
+    async def start(req, prompt, max_new, eos, points=(), sampling=None, media=None, hints=None):
         """Submit a request to the EngineDriver and wait for its engine slot: the admitted Job, or HTTPException before
         any response is sent: 429 (Retry-After: 5) when every slot and the queue are taken, 503 at the queue deadline
         or without an engine, 500 when the engine refused the request (as before), 499 when the client went away
-        while it was queued."""
-        job = Job(asyncio.get_running_loop(), prompt, max_new, eos, points, sampling, media)
+        while it was queued. hints: a /v1/messages request's Hints (F2)."""
+        job = Job(asyncio.get_running_loop(), prompt, max_new, eos, points, sampling, media, hints)
         verdict = driver.submit(job)
         if verdict == "full":
             raise HTTPException(status_code=429, headers={"Retry-After": "5"},
-                                detail="every engine slot is busy and %d requests are queued" % a.max_queue)
+                                detail="every engine slot is busy%s and %d requests are queued"
+                                % (" or protected" if protect is not None else "", a.max_queue))
         if verdict != "queued":
             raise HTTPException(status_code=503, detail="the engine is not available")
         bump(requests=1, prompt=len(prompt))
@@ -963,18 +2081,24 @@ def main():
         except asyncio.CancelledError:
             job.cancel()
             raise
-        if ev[0] == "error":
-            raise HTTPException(status_code=ev[2], detail=ev[1])
+        if ev[0] == "error":  # a fourth field: the refusal's headers (the floor guard at the begin)
+            raise HTTPException(status_code=ev[2], detail=ev[1], headers=ev[3] if len(ev) > 3 else None)
         return job
 
-    async def generate_text(job, stops, skip_special, eos):
+    async def generate_text(job, stops, skip_special, eos, *, idle=None, info=None):
         """An admitted job's text deltas (stop strings applied), then ("end", finish_reason, completion_tokens).
-        Raises EngineError (status 503 when the engine connection went away)."""
+        Raises EngineError (status 503 when the engine connection went away). idle: also None after every idle
+        seconds without an event from the engine (the Messages stream's keepalives; the other endpoints pass none);
+        info: a dict that gets the engine's stop ("stop") and the stop string that matched ("matched": None if none)
+        at the end."""
         detok, stopper = Detok(tok, skip_special), StopMatcher(stops)
         eos_set, n, matched = set(eos), 0, False
         try:
             while True:
-                item = await job.next()
+                item = await job.next(idle)
+                if item is None:  # only with idle: nothing arrived within it
+                    yield None
+                    continue
                 if isinstance(item, tuple):
                     if item[0] == "error":
                         raise EngineError(item[1], item[2])
@@ -982,6 +2106,8 @@ def main():
                         rest = stopper.flush()
                         if rest:
                             yield rest
+                    if info is not None:
+                        info.update(stop=item[1], matched=stopper.matched)
                     finish = "stop" if matched else ("length" if item[1] == "max_new_tokens" else "stop")
                     yield ("end", finish, n)
                     return
@@ -1036,12 +2162,16 @@ def main():
         engine_cap = int(e.media.get("max_tokens_per_item") or glm_media.MAX_TOKENS)
         t0 = time.time()
         items = []
+        remaining = MEDIA_ROWS
         try:
             for url, limit in images:
                 cap = min(a.max_image_tokens, engine_cap, limit if limit is not None else a.max_image_tokens)
                 image = glm_media.load_image(glm_media.decode_data_url(url, a.max_image_bytes), a.max_image_pixels)
                 item = glm_media.MediaItem(glm_media.canvas_of(image, cap), a.media_oracle_dir)
                 item.check(formats)
+                if item.tokens > remaining:
+                    raise HTTPException(status_code=400, detail="images exceed the %d-token budget" % MEDIA_ROWS)
+                remaining -= item.tokens
                 items.append(item)
             expanded, spans = glm_media.expand_prompt(ids, [it.tokens for it in items])
         except glm_media.MediaError as ex:
@@ -1049,12 +2179,14 @@ def main():
         bump(images=len(items), image_tokens=sum(it.tokens for it in items), image_prep_s=time.time() - t0)
         return expanded, (spans, items), glm_media.image_end_points(expanded, spans)
 
-    def budget(body, prompt):
-        if len(prompt) + 1 >= limit:
+    def budget(body, prompt, window=None):
+        """max_new_tokens: the request's, clamped to the window (limit; a subagent's side window: F2 rule 2)."""
+        window = limit if window is None else window
+        if len(prompt) + 1 >= window:
             raise HTTPException(status_code=400, detail="the prompt (%d tokens) exceeds the context window (%d)"
-                                % (len(prompt), limit))
+                                % (len(prompt), window))
         asked = body.get("max_completion_tokens") or body.get("max_tokens")
-        return max(1, min(int(asked) if asked else limit, limit - len(prompt)))
+        return max(1, min(int(asked) if asked else window, window - len(prompt)))
 
     def stop_list(body):
         s = body.get("stop") or []
@@ -1070,6 +2202,7 @@ def main():
     @app.post("/v1/chat/completions")
     async def chat(req: Request):
         check_auth(req)
+        need_memory()
         need_engine()
         body = await req.json()
         prompt, tools_raw, kwargs, images = chat_prompt(body)
@@ -1184,6 +2317,7 @@ def main():
     @app.post("/v1/completions")
     async def completions(req: Request):
         check_auth(req)
+        need_memory()
         need_engine()
         body = await req.json()
         if int(body.get("n") or 1) != 1:
@@ -1238,6 +2372,274 @@ def main():
         body_iter = sse()
         weakref.finalize(body_iter, job.cancel)
         return StreamingResponse(body_iter, media_type="text/event-stream", headers=headers)
+
+    # ---------------------------------------------------------------- the Anthropic Messages API (Claude Code)
+    def anthropic_reply(ex):
+        return JSONResponse(ex.body(), status_code=ex.status, headers=ex.headers)
+
+    def anthropic_auth(req):
+        """The key from x-api-key or Authorization: Bearer, compared in constant time (no key file: open, as
+        check_auth); else 401 authentication_error."""
+        if not api_key:
+            return
+        want = api_key.encode()
+        given = [req.headers.get("x-api-key") or ""]
+        scheme, _, token = (req.headers.get("authorization") or "").partition(" ")
+        if scheme.lower() == "bearer":
+            given.append(token.strip())
+        ok = False
+        for g in given:
+            ok |= hmac.compare_digest(g.encode(), want)
+        if not ok:
+            raise AnthropicError(401, "invalid API key")
+
+    async def anthropic_body(req):
+        try:
+            body = await req.json()
+        except Exception:
+            raise _bad("the request body is not valid JSON")
+        if not isinstance(body, dict):
+            raise _bad("the request body must be a JSON object")
+        return body
+
+    def anthropic_model(body):
+        """The name a request is answered under: the served one. Any model name is served (its '[...]' suffix, e.g.
+        '[1m]', cut), as the DeepSeek service does by default; with --strict-model only the served name and Claude
+        model ids (claude-*: Claude Code's small / fast and default models), others 404 not_found_error."""
+        name = body.get("model")
+        if name is None:
+            return a.served_model_name
+        if not isinstance(name, str):
+            raise _bad("model must be a string")
+        base = name.split("[", 1)[0].strip()
+        if a.strict_model and base and base != a.served_model_name and not base.startswith("claude-"):
+            raise AnthropicError(404, "model: %s is not served here; use %s" % (name, a.served_model_name))
+        return a.served_model_name
+
+    def anthropic_media(urls):
+        """The images of a /v1/messages request (its image blocks' URLs in document order; in a worker thread) ->
+        ([MediaItem or None, one per image], preprocessing seconds): from the newest back, the first --max-images ones
+        that fit the total row budget, built as on the chat path (a data: URL within --max-image-bytes that decodes within
+        --max-image-pixels, in a format the engine takes); None for every other one (all of them for an engine without
+        the media capability), which renders as UNSUPPORTED_IMAGE. Each verdict depends on the image, the caps and the
+        engine alone, so a conversation's next request keeps the same images (one more image past the cap turns the
+        oldest kept one into its placeholder: a prefill from there)."""
+        e = driver.client
+        formats = e.media_formats() if e is not None else set()
+        items, t0 = [None] * len(urls), time.time()
+        if not formats:
+            return items, 0.0
+        cap = min(a.max_image_tokens, int(e.media.get("max_tokens_per_item") or glm_media.MAX_TOKENS))
+        kept, remaining = 0, MEDIA_ROWS
+        for k in range(len(urls) - 1, -1, -1):
+            if kept >= a.max_images:
+                break
+            try:
+                image = glm_media.load_image(glm_media.decode_data_url(urls[k], a.max_image_bytes),
+                                             a.max_image_pixels)
+                item = glm_media.MediaItem(glm_media.canvas_of(image, cap), a.media_oracle_dir)
+                item.check(formats)
+            except (glm_media.MediaError, ValueError, OSError):
+                continue
+            if item.tokens > remaining:
+                break  # keep a contiguous suffix of valid images, newest first
+            remaining -= item.tokens
+            items[k], kept = item, kept + 1
+        return items, time.time() - t0
+
+    async def anthropic_prompt(body, count=False):
+        """The prompt of a Messages request -> (prompt with image rows expanded, tools_raw, kwargs, media ((spans,
+        items) or None), rollback points at image ends, options, preprocessing seconds). anthropic_media picks the
+        image blocks that render as images (the others render as UNSUPPORTED_IMAGE), then the first of these renderings
+        whose <|image|> count matches them is taken: as converted; a tool result's images moved to a user message
+        after the results (the template does not render them in the tool message: the count differs, or it refuses
+        that tool message); every image as its placeholder (the count still differs, e.g. a literal '<|image|>' in the
+        text, which the tokenizer gives the image's id: never escaped, as the model must see a file's text as it is).
+        Deterministic: the same history takes the same form every turn."""
+        default = a.messages_thinking == "on"
+
+        def expanded(prompt, items):  # (the prompt with each image's rows, spans), or None: the count differs
+            try:
+                return glm_media.expand_prompt(prompt, [it.tokens for it in items])
+            except glm_media.MediaError:
+                return None
+
+        try:
+            chat, opts = anthropic_request(body, default, count=count)  # every image block recorded (opts["images"])
+            if not opts["images"]:
+                prompt, tools_raw, kwargs, _ = chat_prompt(chat)
+                return prompt, tools_raw, kwargs, None, [], opts, 0.0
+            items, prep_s = await asyncio.to_thread(anthropic_media, opts["images"])
+            keep = frozenset(k for k, it in enumerate(items) if it is not None)
+            kept, plan = [items[k] for k in sorted(keep)], None
+            if kept:
+                chat, opts = anthropic_request(body, default, count=count, keep_images=keep)
+                try:
+                    prompt, tools_raw, kwargs, _ = chat_prompt(chat)
+                    plan = expanded(prompt, kept)
+                except HTTPException:
+                    if not opts["tool_images"]:
+                        raise
+                if plan is None and opts["tool_images"]:
+                    chat, opts = anthropic_request(body, default, move_tool_images=True, count=count,
+                                                   keep_images=keep)
+                    prompt, tools_raw, kwargs, _ = chat_prompt(chat)
+                    plan = expanded(prompt, kept)
+            if plan is None:  # no image the engine takes, or the count still differs: every image as its placeholder
+                chat, opts = anthropic_request(body, default, count=count, keep_images=frozenset())
+                prompt, tools_raw, kwargs, _ = chat_prompt(chat)
+                return prompt, tools_raw, kwargs, None, [], opts, prep_s
+        except HTTPException as ex:
+            raise anthropic_error_of(ex.status_code, ex.detail, getattr(ex, "headers", None))
+        prompt, spans = plan
+        return prompt, tools_raw, kwargs, (spans, kept), glm_media.image_end_points(prompt, spans), opts, prep_s
+
+    async def anthropic_admit(req, body):
+        """The chat path for a Messages request up to its engine slot -> (job, prompt, rparser, tparser, eos,
+        headers, opts). Raises AnthropicError (the shared helpers' HTTP errors translated). F2: Claude Code's hint
+        headers go with the job, and a subagent's request (Hints.side) gets the side window."""
+        prompt, tools_raw, kwargs, media, image_points, opts, prep_s = await anthropic_prompt(body)
+        hints = Hints.of(req.headers)
+        try:
+            need_engine()
+            if media:
+                bump(images=len(media[1]), image_tokens=sum(it.tokens for it in media[1]), image_prep_s=prep_s)
+            window = limit
+            if side_limit is not None and hints.side:  # F2 rule 2, before the main window: its M is the smaller one
+                window = side_limit
+                if len(prompt) + 1 >= side_limit:
+                    bump(side_refusals=1)
+                    print("[front] request refused: a subagent's prompt of %d tokens over its side window %d"
+                          % (len(prompt), a.side_window), file=sys.stderr, flush=True)
+                    raise _bad("prompt is too long: %d tokens > %d maximum" % (len(prompt), side_limit - 2))
+            if len(prompt) + 1 >= limit:  # budget()'s bound, worded as Claude Code's reactive compaction expects
+                raise _bad("prompt is too long: %d tokens > %d maximum" % (len(prompt), limit - 2))
+            max_new = budget({"max_tokens": opts["max_tokens"]}, prompt, window)  # clamped to the window, as on chat
+            sampling, headers = decoding(opts["sampling"], True)
+            try:
+                tools = [Tool.model_validate(t) for t in tools_raw] if tools_raw else None
+                tparser = FunctionCallParser(tools, "glm47") if tools else None
+            except Exception as ex:
+                raise _bad("tools: %s" % ex)
+            rparser = ReasoningParser(model_type="glm45", stream_reasoning=True,
+                                      force_reasoning=kwargs.get("enable_thinking") is True)
+            eos = eos_list({})
+            job = await start(req, prompt, max_new, eos, shared_points(prompt) + image_points, sampling, media, hints)
+        except HTTPException as ex:
+            raise anthropic_error_of(ex.status_code, ex.detail, getattr(ex, "headers", None))
+        return job, prompt, rparser, tparser, eos, headers, opts
+
+    @app.post("/v1/messages")
+    async def anthropic_messages(req: Request):
+        """POST /v1/messages (also ?beta=true): the request converted to the chat body and run on the chat path
+        (module docstring), the answer as Anthropic content blocks (MessageBuilder), non-stream or streamed."""
+        try:
+            anthropic_auth(req)
+            why = below_floor()  # the floor guard first: memory pressure never gives a length error
+            if why is not None:
+                raise AnthropicError(529, why, headers={"Retry-After": "5"})
+            body = await anthropic_body(req)
+            model = anthropic_model(body)
+            job, prompt, rparser, tparser, eos, headers, opts = await anthropic_admit(req, body)
+        except AnthropicError as ex:
+            return anthropic_reply(ex)
+        msg_id = "msg_" + uuid.uuid4().hex[:24]
+        builder = MessageBuilder(msg_id, opts["thinking"], rparser, tparser)
+        info, skip_special = {}, tparser is None  # special tokens stay in the text when tools are offered (chat's rule)
+
+        def final(n):
+            reason, seq = anthropic_stop(info, builder.calls)
+            return {"stop_reason": reason, "stop_sequence": seq}, anthropic_usage(len(prompt), job.reused, n)
+
+        if not opts["stream"]:
+            # nothing else watches a non-stream request's client: it is checked every DISCONNECT_POLL seconds (idle
+            # while the engine is silent, e.g. a long prefill; else as tokens arrive), and a client that went away
+            # cancels the request (Claude Code abandons requests: its slot frees at the driver's next turn)
+            gen = generate_text(job, opts["stops"], skip_special, eos, idle=DISCONNECT_POLL, info=info)
+            n, polled = 0, time.monotonic()
+            try:
+                async for x in gen:
+                    if time.monotonic() - polled >= DISCONNECT_POLL:
+                        polled = time.monotonic()
+                        if await client_gone(req):
+                            job.cancel()
+                            return anthropic_reply(AnthropicError(499, "the client closed the request"))
+                    if x is None:
+                        continue
+                    if isinstance(x, tuple):
+                        n = x[2]
+                    else:
+                        builder.feed(x)
+                builder.end()
+            except RuntimeError as ex:  # EngineError: 503 (the engine is gone) -> 529, else 500
+                return anthropic_reply(anthropic_error_of(getattr(ex, "status", 500), str(ex)))
+            except Exception as ex:  # a failure here: an Anthropic error too
+                print("[front] /v1/messages failed: %s: %s" % (type(ex).__name__, ex), file=sys.stderr, flush=True)
+                return anthropic_reply(AnthropicError(500, "internal error (%s)" % type(ex).__name__))
+            finally:
+                await gen.aclose()
+            stop, usage = final(n)
+            return JSONResponse(dict({"id": msg_id, "type": "message", "role": "assistant", "model": model,
+                                      "content": builder.content}, **stop, usage=usage), headers=headers)
+
+        gen = generate_text(job, opts["stops"], skip_special, eos, idle=MESSAGES_IDLE_S, info=info)
+        opening = {"type": "message_start", "message": {
+            "id": msg_id, "type": "message", "role": "assistant", "model": model, "content": [], "stop_reason": None,
+            "stop_sequence": None, "usage": anthropic_usage(len(prompt), 0, 0)}}  # the exact usage: message_delta
+
+        async def sse():
+            clock = [0.0, 0.0]  # monotonic time of the last frame, of the last frame that was not a ping
+
+            def emit(events):
+                clock[0] = time.monotonic()
+                if any(ev["type"] != "ping" for ev in events):
+                    clock[1] = clock[0]
+                return "".join(sse_event(ev) for ev in events)
+
+            try:
+                yield emit([opening, {"type": "ping"}])
+                async for x in gen:
+                    if isinstance(x, tuple):
+                        stop, usage = final(x[2])
+                        yield emit(builder.end() + [{"type": "message_delta", "delta": stop, "usage": usage},
+                                                    {"type": "message_stop"}])
+                        return
+                    evs = builder.feed(x) if x else []  # x None: no token for MESSAGES_IDLE_S
+                    if not evs:
+                        now = time.monotonic()
+                        if now - clock[1] >= MESSAGES_PROGRESS_S:
+                            evs = [builder.progress()]
+                        elif now - clock[0] >= MESSAGES_PING_S:
+                            evs = [{"type": "ping"}]
+                    if evs:
+                        yield emit(evs)
+            except RuntimeError as ex:  # EngineError mid-stream: an error event (overloaded_error when it is gone)
+                yield sse_event(anthropic_error_of(getattr(ex, "status", 500), str(ex)).body())
+            except Exception as ex:  # a failure here: an error event too, never a bare connection drop
+                print("[front] /v1/messages stream failed: %s: %s" % (type(ex).__name__, ex), file=sys.stderr,
+                      flush=True)
+                yield sse_event(AnthropicError(500, "internal error (%s)" % type(ex).__name__).body())
+            finally:
+                job.cancel()  # the stream closed early (also before gen started): the driver cancels the request
+                await gen.aclose()
+
+        body_iter = sse()
+        weakref.finalize(body_iter, job.cancel)  # a stream never iterated (its client left first) ends its request too
+        return StreamingResponse(body_iter, media_type="text/event-stream",
+                                 headers=dict(headers, **{"Cache-Control": "no-cache"}))
+
+    @app.post("/v1/messages/count_tokens")
+    async def anthropic_count_tokens(req: Request):
+        """The prompt's token count as /v1/messages renders it (anthropic_prompt: the same images, their rows
+        included), with no engine slot and no request counters."""
+        try:
+            anthropic_auth(req)
+            body = await anthropic_body(req)
+            anthropic_model(body)
+            prompt = (await anthropic_prompt(body, count=True))[0]
+        except AnthropicError as ex:
+            return anthropic_reply(ex)
+        return JSONResponse({"input_tokens": len(prompt)})
 
     driver.start()  # connects to the engine (retrying), then serves every request's cursor
     uvicorn.run(app, host=a.host, port=a.port, log_level="warning")

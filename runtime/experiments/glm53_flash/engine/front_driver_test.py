@@ -938,6 +938,77 @@ async def drain(job, timeout=30):
         toks.append(ev)
 
 
+async def warm_followup(*, replay=False):
+    """An underestimated continuation yields its priority after the first unfinished prefill chunk."""
+    mod = load(ARGS.front)
+    eng = Engine("warm-replay" if replay else "warm", FAKE_SLOTS=2, FAKE_RUN_TOKENS=64, FAKE_ADVANCE_DELAY=0.005)
+    accepted = {}
+    d = mod.EngineDriver(eng.port, protect=mod.Protect(128, 60, .95),
+                         report=lambda c, _: accepted.update({c.rid: (c.keep, c.points)}))
+    d.start()
+    try:
+        await until(d.ready, what="warm driver connected")
+        loop = asyncio.get_running_loop()
+        prefix = list(range(2000, 2200))
+        seed = mod.Job(loop, prefix, 1, [EOS])
+        d.submit(seed)
+        _, emitted, _ = await drain(seed)
+        expect(len(emitted) == 1, "warm: seed complete")
+        cold = mod.Job(loop, [7200] * 2048, 1, [EOS], hints=mod.Hints(agent="cold"))
+        d.submit(cold)
+        await until(lambda: rid_by_len(eng, 2048), what="cold admitted")
+        # Both the earlier unrelated request and an early edit must leave the protected slot alone.
+        other = mod.Job(loop, [4300] * 300, 1, [EOS], hints=mod.Hints(agent="other"))
+        early = mod.Job(loop, prefix[:192] + [9600] * 100, 1, [EOS])
+        # Both deltas qualify at the front. Only the shorter one fits the fake engine's 64-row advance.
+        hot = mod.Job(loop, prefix + emitted + [9000] * (128 if replay else 12), 3, [EOS], points=[10, 205])
+        for j in (other, early, hot):
+            d.submit(j)
+        results = await asyncio.gather(*(drain(j) for j in (cold, other, early, hot)))
+        expect(all(r[2][0] == "end" for r in results), "warm: all requests finish")
+        recs = eng.records()
+        a, b = rid_by_len(eng, 2048), rid_by_len(eng, len(hot.prompt))
+        seq = schedule(recs)
+        cold_turns = [i for i, s in enumerate(seq) if s[:2] == ("advance", a)]
+        hot_turns = [i for i, s in enumerate(seq) if s[:2] == ("advance", b)]
+        expect(cold_turns[0] < hot_turns[0] < cold_turns[-1], "warm: continuation gets its first chunk")
+        if replay:
+            expect(len(hot_turns) >= 3 and hot_turns[1] > cold_turns[-1],
+                   f"warm: no second priority chunk during the older prefill (hot {hot_turns}, cold ends {cold_turns[-1]})")
+        else:
+            expect(hot_turns[-1] < cold_turns[-1], "warm: continuation finishes between cold chunks")
+        # The last generated token is pending until the next step. The committed history ends at the prompt.
+        expect(eng.begins()[2]["request_id"] == b and eng.begins()[2]["keep"] == len(prefix),
+               "warm: only the actual continuation takes the idle slot")
+        expect(accepted[b] == (len(prefix), [205]), "warm: report the accepted prefix and only the submitted marks")
+        expect(not eng.protocol_errors(), "warm: no stale history or protocol failure")
+    finally:
+        eng.stop()
+
+
+async def image_history():
+    """The seventeenth small screenshot leaves the previous sixteen intact, within the original row budget."""
+    from unittest.mock import patch
+    eng = Engine("screens", FAKE_MEDIA=1, FAKE_MEDIA_DIR=os.path.join(WORK, "screens"))
+    fr = Front(eng, ["--max-images", "128"])
+    try:
+        expect(await fr.healthy(), "screens: front healthy")
+        image = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AQ=="}}
+        canvas = FakeCanvas(3, 6, 42)
+        async def count(n):
+            body = {"model": "fake", "messages": [{"role": "user", "content": [image] * n}]}
+            status, _, result = await fr.call("POST", "/v1/messages/count_tokens", body)
+            expect(status == 200, "screens: count_tokens succeeds")
+            return result.content["input_tokens"]
+        with patch.object(gm, "load_image", return_value=None), patch.object(gm, "canvas_of", return_value=canvas):
+            n16, n17 = await count(16), await count(17)
+            expect(n17 - n16 == 20, "screens: image 17 adds eighteen rows and two delimiters")
+            fr.mod.MEDIA_ROWS = 16 * 18
+            expect(await count(17) == n16 + len(fr.mod.UNSUPPORTED_IMAGE), "screens: overflow uses a placeholder")
+    finally:
+        eng.stop()
+
+
 async def driver_images():
     tag = "images"
     mod = load(ARGS.front)
@@ -1028,6 +1099,9 @@ def unit():
 
 async def main():
     unit()
+    await warm_followup()
+    await warm_followup(replay=True)
+    await image_history()
     await interleaving(2)
     await interleaving(3)
     await prefill_priority()

@@ -95,6 +95,24 @@ the history of the slot it runs on (the idle slot sharing the longest prefix, >=
 shared-prefix boundaries (end of the system / tools block and of the first user message), so a follow-up turn only
 prefills what changed. Context: 131,072 tokens (`CTX`).
 
+The native front also serves `/v1/messages` and `/v1/messages/count_tokens`. On rank 0, the front reads
+`glm_front.args` beside `glm_front.py` at startup. The file may add flags absent from the container command.
+For screenshot-heavy conversations, append `--max-images 128` to the existing flags. The default is 16.
+The front keeps a total budget of 128,000 image tokens. Messages keeps the newest valid images that fit,
+using the same placeholders for older ones in both endpoints. Crossing either limit can still change
+the historical prefix. Chat Completions rejects oversized requests.
+
+Between long prefill chunks, the front can admit a continuation on another eligible idle slot if it
+matches at least 64 tokens, reaches the last turn checkpoint, and has at most 4,096 tokens left.
+It gets up to two advances before the older prefill resumes. A replay that needs more than a chunk
+yields immediately and loses priority for the rest of that request. Existing slot protection,
+cancellation and queue deadlines still apply.
+
+The completion log includes the admission sequence (`seq`), the prefix accepted by the engine
+(`keep`) and the shared rollback positions sent at admission (`marks`, omitted when empty).
+For a completed turn, `prompt - keep` counts the new suffix and `keep - cached` counts prefix
+tokens replayed by the engine. A small `cached` value alone does not establish a snapshot miss.
+
 Idle heartbeat (fix 2026-11-17): rank 0 issues a no-op TP command whenever the serve socket is idle (default every
 `min(30 s, timeout/4)`), so idle follower ranks never sit in the next command's all-gather past the RDMA ring's
 `progress_timeout` (`MIRAGE_V41_RDMA_GATHER_TIMEOUT_S`, default 300 s). Without it the followers' gather watchdog aborts
