@@ -33,7 +33,8 @@ DRAFT = 4
 DRAFT_WINDOW = 1024
 PREFILL_BATCH = 4
 LONG_BATCH = 32
-BULK_BATCH = 1024 if TENSOR_PREFILL else 512
+BULK_BATCH = 512
+DIRECT_BATCH = 1024
 CUTS = (0, 24, 48, 72, LAYERS)
 
 
@@ -407,7 +408,15 @@ class Pipeline:
         n = point - start
         stride = LONG_BATCH if n >= 384 else (PREFILL_BATCH if n >= 16 else 1)
         if n >= 1024 and point <= 65536:
-            stride = min(BULK_BATCH, max(128, n // 12 // 32 * 32))
+            if self.direct:
+                # Balance the three extra stages needed to fill/drain the
+                # pipeline against the fixed cost of loading each layer.
+                # Round to complete 128-row tiles so small suffixes do not
+                # repeatedly pay for padding (e.g. 160 -> 256 rows).
+                tiles = round(math.sqrt(n / 128))
+                stride = min(DIRECT_BATCH, 128 * tiles)
+            else:
+                stride = min(BULK_BATCH, max(128, n // 12 // 32 * 32))
         blocksize = max(stride, 128)
         pending_saves = {}
 
@@ -468,6 +477,10 @@ class Pipeline:
                 for target in sorted({point, *marks}):
                     while first < target:
                         stop = min(target, first + blocksize)
+                        if self.direct and blocksize >= 256 and 0 < target - stop < 64:
+                            # Keep the last chunk on the bulk path without
+                            # crossing the next checkpoint or its draft window.
+                            stop -= 128
                         yield first, stop, target
                         first = stop
 
@@ -494,7 +507,7 @@ class Pipeline:
                 pos = block
                 while pos < stop:
                     count = min(stride, stop - pos)
-                    if count >= 64 and not TENSOR_PREFILL:
+                    if count >= 64 and not self.direct:
                         count -= count % 32
                     offset = (pos - block) * HIDDEN * 4
                     buf = data[offset : offset + count * HIDDEN * 4]

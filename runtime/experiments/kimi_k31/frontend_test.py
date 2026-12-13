@@ -218,10 +218,8 @@ class Checks(unittest.TestCase):
         p.capacity = 1 << 20
         p.direct = True
         p.slots = 4
-        # Two large batches straddle the 1024-position draft window.
-        with patch("pipeline.BULK_BATCH", 1024):
-            text = [12] * 12288 + [42]
-            cached, logits = p.prefill(text, marks=[4096, 8192])
+        text = [12] * 12288 + [42]
+        cached, logits = p.prefill(text, marks=[4096, 8192])
         self.assertEqual(cached, 0)
         self.assertEqual(logits.index(1.0), 43)
         for stage in p.stages:
@@ -232,6 +230,18 @@ class Checks(unittest.TestCase):
             self.assertEqual(stage.modes[-1], ("G" if stage.head else "F", 12288, 1))
         keep, replay = p.prefill(text)
         self.assertEqual((keep, replay), (12288, logits))
+
+    def test_direct_suffix_and_short_checkpoint_tail(self):
+        p = self.model
+        p.direct = True
+        p.capacity = 1 << 20
+        p.slots = 4
+        text = [3] * 1914 + [18]
+        p.prefill(text, marks=[1041])
+        modes = p.stages[0].modes
+        self.assertEqual([n for m, pos, n in modes], [512, 384, 145, 512, 361, 1])
+        self.assertEqual(p.stages[0].snaps[str(p.checkpoints[1041])], 1041)
+        self.assertEqual(p.prefill(text[:1041] + [47])[0], 1041)
 
     def test_variants_do_not_share_workers(self):
         from deploy import recipe, stage_name

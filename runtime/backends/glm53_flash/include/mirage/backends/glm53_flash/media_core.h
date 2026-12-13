@@ -40,6 +40,10 @@ constexpr std::uint64_t kIdentityBase = 0x80000000ULL;   // identity tokens: kId
 constexpr std::uint64_t kIdentitySpace = 0x80000000ULL;  // rows per engine lifetime (tokens stay below 2^32)
 
 // ------------------------------------------------------------------------------------------------ SHA-256
+#ifdef MIRAGE_ARM_SHA256
+// Optional host object for Arm SHA2. Keep the intrinsics out of nvcc.
+void arm_sha256_block(std::uint32_t* state, const std::uint8_t* p, const std::uint32_t* k);
+#endif
 class Sha256 {
  public:
   Sha256() { reset(); }
@@ -106,6 +110,9 @@ class Sha256 {
         0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
         0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
         0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
+#ifdef MIRAGE_ARM_SHA256
+    arm_sha256_block(h_, p, k);
+#else
     std::uint32_t w[64];
     for (int i = 0; i < 16; ++i)
       w[i] = (std::uint32_t{p[4 * i]} << 24) | (std::uint32_t{p[4 * i + 1]} << 16) |
@@ -122,6 +129,7 @@ class Sha256 {
       h = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
     }
     h_[0] += a; h_[1] += b; h_[2] += c; h_[3] += d; h_[4] += e; h_[5] += f; h_[6] += g; h_[7] += h;
+#endif
   }
   std::uint32_t h_[8];
   std::uint8_t buf_[64];
