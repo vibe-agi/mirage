@@ -7,11 +7,15 @@ namespace {
 // Composite inputs retain the first rounding residual. For integer W8
 // projections the weight conversion to BF16 is exact. Scales stay outside
 // the FP32 sum, including on Q, K, V and gate projections.
-__global__ void project_bytes(const int8_t* in, BF* out) {
+__global__ void project_bytes(const char4* in, BF* out) {
   int i = blockDim.x * blockIdx.x + threadIdx.x;
-  auto w = reinterpret_cast<const char4*>(in)[i];
-  reinterpret_cast<__nv_bfloat162*>(out)[i * 2] = __floats2bfloat162_rn(float(w.x), float(w.y));
-  reinterpret_cast<__nv_bfloat162*>(out)[i * 2 + 1] = __floats2bfloat162_rn(float(w.z), float(w.w));
+  auto w = in[i];
+  // Undo the decode permutation before GEMM to retain its K order.
+  auto* dst = out + (i / 32) * 128 + i % 32;
+  dst[0] = BF(float(w.x));
+  dst[32] = BF(float(w.y));
+  dst[64] = BF(float(w.z));
+  dst[96] = BF(float(w.w));
 }
 __global__ void split_rows(const float* x, BF* hi, BF* lo) {
   int i = blockDim.x * blockIdx.x + threadIdx.x;
@@ -56,12 +60,15 @@ struct ColdProjection {
   Workspace tmp;
   template <class T>
   void matmul(Workspace ar, const BF* weight, const BF* correction, const __half* scale, const float* x, T* y,
-              int m, int k, int ld, bool add) const {
+              int m, int k, int ld, bool add, bool rounded = false) const {
     static thread_local TensorBlas blas;
     auto* high = ar.take<BF>(size_t(n) * k);
-    auto* low = ar.take<BF>(size_t(n) * k);
+    auto* low = rounded ? nullptr : ar.take<BF>(size_t(n) * k);
     auto* dst = ar.take(size_t(n) * m);
-    split_rows<<<n * k / threads, threads>>>(x, high, low);
+    if (rounded)
+      cast(x, high, n * k);
+    else
+      split_rows<<<n * k / threads, threads>>>(x, high, low);
     float one = 1.f, zero = 0.f;
     auto call = [&](const BF* w, const BF* input, bool append) {
       if (cublasGemmEx(blas.handle, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &one, w, CUDA_R_16BF, k, input,
@@ -69,13 +76,15 @@ struct ColdProjection {
                        CUBLAS_GEMM_DEFAULT) != CUBLAS_STATUS_SUCCESS)
         throw std::runtime_error("prefill GEMM failed");
     };
-    call(weight, low, false);
+    if (!rounded)
+      call(weight, low, false);
     if (correction)
       call(correction, high, true);
-    call(weight, high, true);
+    call(weight, high, !rounded);
     project_result<<<dim3((m + threads - 1) / threads, n), threads>>>(dst, scale, y, m, ld, add);
   }
-  template <class T> void operator()(const Linear& op, const float* x, T* y, int ld = 0) const {
+  template <class T>
+  void operator()(const Linear& op, const float* x, T* y, int ld = 0, bool rounded = false) const {
     if (!ld)
       ld = op.rows;
     // Keep router decisions and small, sensitive projections on the reference path.
@@ -85,12 +94,12 @@ struct ColdProjection {
     }
     auto ar = tmp;
     const BF* w = op.bf;
-    if (op.w) {
+    if (op.words) {
       auto* bytes = ar.take<BF>(size_t(op.rows) * op.cols);
-      project_bytes<<<op.rows * op.cols / (threads * 4), threads>>>(op.w, bytes);
+      project_bytes<<<op.rows * op.cols / (threads * 4), threads>>>(op.words, bytes);
       w = bytes;
     }
-    matmul(ar, w, nullptr, op.sc, x, y, op.rows, op.cols, ld, false);
+    matmul(ar, w, nullptr, op.sc, x, y, op.rows, op.cols, ld, false, rounded);
   }
   void operator()(const Six& op, const float* x, float* y, bool add = false) const {
     auto ar = tmp;

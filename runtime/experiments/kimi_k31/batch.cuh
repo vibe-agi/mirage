@@ -20,8 +20,13 @@ __global__ void batched_gemv(const T* matrix, const __half* scale, RowPtr<float,
   for (int j = lane; j < cols; j += 32) {
     float w[R];
 #pragma unroll
-    for (int r = 0; r < R; r++)
-      w[r] = float(matrix[size_t(base + r) * cols + j]);
+    for (int r = 0; r < R; r++) {
+      if constexpr (std::is_same_v<T, char4>) {
+        auto p = matrix[size_t(base + r) * (cols / 4) + (j / 128) * 32 + lane];
+        w[r] = float((j & 64) ? ((j & 32) ? p.w : p.z) : ((j & 32) ? p.y : p.x));
+      } else
+        w[r] = float(matrix[size_t(base + r) * cols + j]);
+    }
 #pragma unroll
     for (int b = 0; b < N; b++) {
       float a = x.p[b][j];
@@ -95,7 +100,9 @@ template <int batch> struct Batch {
         x.p[b] = w[first + b].*input;
         y.p[b] = w[first + b].*output + off;
       }
-      if (op.w)
+      if (op.words)
+        batched_gemv<rows><<<op.rows / (warps * rows), threads>>>(op.words, op.sc, x, y, op.cols);
+      else if (op.w)
         batched_gemv<rows><<<op.rows / (warps * rows), threads>>>(op.w, op.sc, x, y, op.cols);
       else
         batched_gemv<rows><<<op.rows / (warps * rows), threads>>>(op.bf, nullptr, x, y, op.cols);

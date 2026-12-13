@@ -222,7 +222,7 @@ struct Dsa {
     qa = Linear(f, a + "q_a_proj", qrank, hidden);
     qb = Linear(f, a + "q_b_proj", heads * (dim + rope), qrank);
     kva = Linear(f, a + "kv_a_proj_with_mqa", kv_width, hidden);
-    kvb = Linear(f, a + "kv_b_proj", heads * 2 * dim, cdim);
+    kvb = Linear(f, a + "kv_b_proj", heads * 2 * dim, cdim, false);
     if (!kvb.w)
       throw std::runtime_error("expected Q8 kv_b");
     qn = f.get<BF>(a + "q_a_layernorm.weight", {qrank});

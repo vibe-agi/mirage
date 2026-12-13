@@ -33,10 +33,15 @@ k31_attention: attention_test.cu $(GPU_HEADERS) kda.o
 span.o: $(GLM)/cuda/span.cu
 	$(NVCC) $(K31_FLAGS) -I$(GLM)/include -c $< -o $@
 k31_stage_tensor: EXTRA_NVCC = -DK31_TENSOR
-k31_stage k31_stage_tensor: stage.cu cold_tensor.cuh tensor_expert.cuh cold.cuh cold_moe.cuh cold_projection.cuh cold_attention.cuh span.o prefix.cuh $(GLM)/include/mirage/backends/glm53_flash/media_core.h batch.cuh grouped.cuh dflash.cuh block.cuh $(GPU_HEADERS) kda.o
-	$(NVCC) $(K31_FLAGS) $(EXTRA_NVCC) -I$(GLM)/include $< kda.o span.o -lcublas -o $@
+bulk_link.o: bulk_link.cpp bulk_link.hpp $(RDMA)/rdma_gather_plan.hpp
+	$(CXX) $(CXXFLAGS) -Werror -I$(RDMA) -c $< -o $@
+k31_stage_roce: EXTRA_NVCC = -DK31_TENSOR -DK31_ROCE
+k31_stage_roce: EXTRA_LINK = bulk_link.o -libverbs -lpthread
+k31_stage_roce: bulk_link.o bulk_link.hpp
+k31_stage k31_stage_tensor k31_stage_roce: stage.cu cold_tensor.cuh tensor_expert.cuh cold.cuh cold_moe.cuh cold_projection.cuh cold_attention.cuh span.o prefix.cuh $(GLM)/include/mirage/backends/glm53_flash/media_core.h batch.cuh grouped.cuh dflash.cuh block.cuh $(GPU_HEADERS) kda.o
+	$(NVCC) $(K31_FLAGS) $(EXTRA_NVCC) -I$(GLM)/include stage.cu kda.o span.o $(EXTRA_LINK) -lcublas -o $@
 k31_vision: vision.cu resident.cuh moe_gpu.cuh $(HEADERS)
 	$(NVCC) $(K31_FLAGS) $< -lcublas -o $@
 
 clean:
-	rm -f k31_probe k31_probe_cuda k31_probe_ring k31_test kda.o span.o k31_attention k31_stage k31_stage_tensor k31_vision
+	rm -f k31_probe k31_probe_cuda k31_probe_ring k31_test kda.o span.o bulk_link.o k31_stage_roce k31_attention k31_stage k31_stage_tensor k31_vision

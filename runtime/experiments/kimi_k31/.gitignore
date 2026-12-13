@@ -15,3 +15,5 @@ __pycache__/
 hf-manifest.json
 span.o
 k31_stage_tensor
+k31_stage_roce
+bulk_link.o

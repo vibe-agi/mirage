@@ -18,37 +18,56 @@ struct GroupIndex {
     ids = ar.take<int>(capacity);
     order = ar.take<int>(capacity * reuse);
     packed = ar.take<int>(n * top);
-    total = ar.take<int>(1);
+    total = ar.take<int>(2);
   }
 };
 
 // Permutation only. Output slots keep the original top-k order. Padding
 // never contributes to the sum or the recurrent state.
 __global__ void cold_group_index(const Route* routes, int n, GroupIndex index) {
-  __shared__ int offsets[experts], count[experts], blocks;
+  __shared__ int offsets[experts], count[experts], blocks, pairs;
+  __shared__ int second[experts], limits[experts];
   int lane = threadIdx.x;
   for (int i = lane; i < experts; i += blockDim.x)
     count[i] = 0;
   if (!lane)
-    blocks = 0;
+    blocks = pairs = 0;
   __syncthreads();
   for (int i = lane; i < n * top; i += blockDim.x)
     index.packed[i] = atomicAdd(count + routes[i].id, 1);
   __syncthreads();
   for (int e = lane; e < experts; e += blockDim.x) {
     int groups = (count[e] + reuse - 1) / reuse;
-    int offset = atomicAdd(&blocks, groups);
-    offsets[e] = offset * reuse;
-    for (int i = 0; i < groups; i++)
-      index.ids[offset + i] = e;
-    for (int i = count[e]; i < groups * reuse; ++i)
-      index.order[offset * reuse + i] = -1;
+    // Preserve the 16-row allocation and combine adjacent groups of
+    // one expert. Grow singles from the front and pairs from the back.
+#ifdef K31_TENSOR
+    int paired = groups / 2;
+#else
+    int paired = 0;
+#endif
+    int singles = groups - 2 * paired;
+    int front = atomicAdd(&blocks, singles);
+    int back = index.capacity - 2 * (atomicAdd(&pairs, paired) + paired);
+    offsets[e] = front;
+    second[e] = back;
+    limits[e] = singles * reuse;
+    for (int i = 0; i < singles; i++)
+      index.ids[front + i] = e;
+    for (int i = 0; i < paired; i++)
+      index.ids[back + 2 * i] = e;
+    for (int i = count[e]; i < groups * reuse; i++) {
+      int base = i < limits[e] ? front * reuse : back * reuse - limits[e];
+      index.order[base + i] = -1;
+    }
   }
   __syncthreads();
-  if (!lane)
-    *index.total = blocks;
+  if (!lane) {
+    index.total[0] = blocks;
+    index.total[1] = pairs;
+  }
   for (int i = lane; i < n * top; i += blockDim.x) {
-    int j = index.packed[i] + offsets[routes[i].id];
+    int e = routes[i].id, ordinal = index.packed[i];
+    int j = ordinal + (ordinal < limits[e] ? offsets[e] * reuse : second[e] * reuse - limits[e]);
     index.packed[i] = j;
     index.order[j] = i;
   }
@@ -78,14 +97,16 @@ __global__ void rotate_group(const ResidentExpert* all, const Route* routes, Gro
   float a = v[0] + v[1], b = v[0] - v[1], c = v[2] + v[3], d = v[2] - v[3];
   constexpr float s = .08838834764831845f;
 #ifdef K31_TENSOR
+  // One aligned load per MMA lane supplies both BF16 parts for
+  // columns (2p, 2p+1, 2p+8, 2p+9) in one 16-column slice.
   auto* dst = reinterpret_cast<BF*>(out) + (row / reuse) * 2 * width * reuse;
   float vals[4] = {(a + c) * s, (b + d) * s, (a - c) * s, (b - d) * s};
   for (int j = 0; j < 4; j++) {
     int col = off + 32 * j;
-    int i = ((col / 16) * reuse + row % reuse) * 16 + col % 16;
+    int i = ((col / 16) * reuse + row % reuse) * 32 + (col % 8 / 2) * 8 + (col % 16 / 8) * 2 + col % 2;
     BF hi = BF(vals[j]);
     dst[i] = hi;
-    dst[i + width * reuse] = BF(vals[j] - float(hi));
+    dst[i + 4] = BF(vals[j] - float(hi));
   }
 #else
   auto* dst = out + (row / reuse) * reuse * width + blockIdx.x * 128 * reuse + (row % reuse) * 64 + lane;
@@ -195,7 +216,9 @@ struct ColdMoe {
 #ifdef K31_TENSOR
     auto* lut = ar.take<uint2>(4096);
     make_tensor_book<<<4096 / threads, threads>>>(book, lut);
-    tensor_expert<false><<<dim3(intermediate / 32, plan.capacity), 64>>>(
+    tensor_expert<false, false><<<dim3(intermediate / 32, experts), 64>>>(
+        moe.tables, lut, plan, reinterpret_cast<const unsigned*>(rot), vals);
+    tensor_expert<false, true><<<dim3(intermediate / 64, plan.capacity / 2), 128>>>(
         moe.tables, lut, plan, reinterpret_cast<const unsigned*>(rot), vals);
 #else
     cold_expert<false><<<dim3(intermediate / 16, plan.capacity), 128>>>(moe.tables, book, plan,
@@ -203,7 +226,9 @@ struct ColdMoe {
 #endif
     rotate_group<true><<<dim3(intermediate / 128, n * top), 32>>>(moe.tables, routes, plan, vals, rot);
 #ifdef K31_TENSOR
-    tensor_expert<true><<<dim3(latent / 256, plan.capacity), 256>>>(
+    tensor_expert<true, false><<<dim3(latent / 256, experts), 256>>>(
+        moe.tables, lut, plan, reinterpret_cast<const unsigned*>(rot), vals);
+    tensor_expert<true, true><<<dim3(latent / 128, plan.capacity / 2), 128>>>(
         moe.tables, lut, plan, reinterpret_cast<const unsigned*>(rot), vals);
 #else
     cold_expert<true><<<dim3(latent / 32, plan.capacity), 128>>>(moe.tables, book, plan,

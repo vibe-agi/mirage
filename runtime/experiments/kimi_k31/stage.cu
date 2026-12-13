@@ -2,6 +2,9 @@
 // on private pipes. No rank receives checkpoint code or executable payloads.
 #include "prefix.cuh"
 #include "cold.cuh"
+#ifdef K31_ROCE
+#include "bulk_link.hpp"
+#endif
 #include <iostream>
 #include <memory>
 
@@ -10,6 +13,9 @@ using namespace mirage::k31;
 namespace {
 struct Stage {
   Arena arena;
+#ifdef K31_ROCE
+  std::unique_ptr<BulkLink> link;
+#endif
   Work work;
   Batch<small_batch> small{arena};
   Batch<large_batch> large{arena};
@@ -125,67 +131,129 @@ struct Stage {
   }
   // No persistent scratch reservation. Only address space beyond the end
   // of this input may be used. Saved checkpoints reference earlier rows.
-  bool bulk(int n, bool capture, bool send) {
-    if (n < 64 || n % 32 || n > 768 || pos + n > 65536)
+  bool bulk(int n, bool capture, bool send, bool direct = false) {
+#ifndef K31_ROCE
+    if (direct)
+      throw std::runtime_error("RoCE not compiled");
+#endif
+    if (n < 64 || n > 1024 || pos + n > 65536)
       return false;
-    BF* unused = nullptr;
-    for (auto& l : stack)
-      if (l.dsa) {
-        unused = l.dsa->kv;
+    const int valid = n;
+    // Small cuBLAS tiles (notably 96 rows) select a different reduction.
+    // Keep the Tensor Core shape in the same family as full 1024-row slabs.
+#ifdef K31_TENSOR
+    n = (n + 127) & ~127;
+#else
+    n = (n + 31) & ~31;
+#endif
+    BF* unused[2]{};
+    int banks = 0;
+    for (auto& l : stack) {
+      if (l.dsa)
+        unused[banks++] = l.dsa->kv;
+      if (banks == 2)
         break;
-      }
-    if (!unused)
+    }
+    if (!banks)
       return false;
     capture = capture && taps;
     int offset = (pos + n + 1) & ~1;
     if (offset >= cap)
       return false;
     size_t bytes = size_t(cap - offset) * kv_width * sizeof(BF);
-    // Bound the peak expert tile and projection buffers before touching state.
-    size_t peak = size_t(n) * (frame_size(end) + (capture ? tap_width : 0) + 2 * hidden) * 4 +
-                  size_t(n) * 520000 + (144ull << 20);
-    if (bytes < peak)
+    size_t frames = size_t(n) *
+                        (frame_size(end) + (capture ? tap_width : 0) + 2 * hidden + blocks(layers) + 1) *
+                        sizeof(float) +
+                    2048;
+    // Two latent arrays per top-k route, compression, router scores,
+    // indices and the largest padded group allocation. Include the LUT
+    // and alignment in the fixed reserve. These arrays do not coexist
+    // with the attention projections.
+    constexpr size_t per_row = (2 * top * latent + latent + experts + 5 * top) * sizeof(float);
+    constexpr size_t padding = size_t(experts) * (reuse - 1) * latent * sizeof(float);
+    size_t scratch = size_t(n) * per_row + std::max<size_t>(padding + (1u << 20), 180u << 20);
+    if (begin == 0) {
+      // Dense projections can materialize a full BF16 weight matrix
+      // together with the gate, up, input and product buffers.
+      scratch = std::max<size_t>(scratch, size_t(dense_width) * hidden * 2 +
+                                              size_t(n) * (3 * dense_width + hidden) * 4);
+    }
+    if (bytes < frames || bytes < scratch || (banks == 1 && bytes < frames + scratch))
       return false;
-    Workspace temp{reinterpret_cast<uint8_t*>(unused + size_t(offset) * kv_width), bytes};
-    ColdBlock cb(temp, n, end, capture);
+    auto bank = [&](int i) {
+      return Workspace{reinterpret_cast<uint8_t*>(unused[i] + size_t(offset) * kv_width), bytes};
+    };
+    ColdBlock cb(bank(0), n, end, capture);
+    // Frames live throughout the stage. The next DSA slab can supply
+    // independent temporary space without reserving any extra memory.
+    if (banks > 1)
+      cb.scratch = bank(1);
     // Consume complete rows before producing a reply. Do not retain a
     // second full batch of host activations while CUDA owns the frames.
     constexpr int rows = 8;
     int in_width = width(begin, capture), out_width = width(end, capture);
-    Vec host(rows * std::max(in_width, out_width));
-    for (int i = 0; i < n; i += rows) {
-      if (!std::cin.read(reinterpret_cast<char*>(host.data()), rows * in_width * sizeof(float)))
-        throw std::runtime_error("short prefill input");
-      checked(cudaMemcpy2D(cb.frames + i * cb.ld, cb.ld * 4, host.data(), in_width * 4, frame_size(begin) * 4,
-                           rows, cudaMemcpyHostToDevice));
+    Vec slab;
+    float* host;
+#ifdef K31_ROCE
+    if (direct) {
+      if (!link || (send && out_width > 11 * hidden) || in_width > 11 * hidden)
+        throw std::runtime_error("invalid RoCE batch");
+      host = static_cast<float*>(link->buffer());
+    } else
+#endif
+    {
+      slab.resize(rows * std::max(in_width, out_width));
+      host = slab.data();
+    }
+    if (valid < n)
+      checked(cudaMemsetAsync(cb.frames + valid * cb.ld, 0, (n - valid) * cb.ld * sizeof(float)));
+    for (int i = 0; i < valid; i += rows) {
+      int take = std::min(rows, valid - i);
+#ifdef K31_ROCE
+      if (direct && begin)
+        link->receive(pos + i, take * in_width * sizeof(float));
+      else
+#endif
+      {
+        if (!std::cin.read(reinterpret_cast<char*>(host), take * in_width * sizeof(float)))
+          throw std::runtime_error("short prefill input");
+      }
+      checked(cudaMemcpy2D(cb.frames + i * cb.ld, cb.ld * 4, host, in_width * 4, frame_size(begin) * 4, take,
+                           cudaMemcpyHostToDevice));
       if (capture && taps_before(begin))
-        checked(cudaMemcpy2D(cb.features + i * tap_width, tap_width * 4, host.data() + frame_size(begin),
-                             in_width * 4, taps_before(begin) * hidden * 4, rows, cudaMemcpyHostToDevice));
+        checked(cudaMemcpy2D(cb.features + i * tap_width, tap_width * 4, host + frame_size(begin),
+                             in_width * 4, taps_before(begin) * hidden * 4, take, cudaMemcpyHostToDevice));
     }
     for (auto& l : stack)
-      cb.step(l, work, pos);
+      cb.step(l, work, pos, valid);
     if (draft) {
       if (capture) {
         auto ar = cb.scratch;
         auto* packed = ar.take<BF>(128 * tap_width);
         auto* x = ar.take(128 * hidden);
         auto* kv = ar.take(128 * kv_width);
-        draft->append_bulk(cb.features, pos, n, packed, x, kv);
-        valid_draft = std::min(draft_window, valid_draft + n);
+        draft->append_bulk(cb.features, pos, valid, packed, x, kv);
+        valid_draft = std::min(draft_window, valid_draft + valid);
       } else
         valid_draft = 0;
     }
     checked(cudaGetLastError());
     work.check_routes();
-    pos += n;
-    std::cout << "ok " << pos << " " << (send ? n * out_width : 0) << "\n";
-    for (int i = 0; send && i < n; i += rows) {
-      checked(cudaMemcpy2D(host.data(), out_width * 4, cb.frames + i * cb.ld, cb.ld * 4, cb.ld * 4, rows,
+    pos += valid;
+    std::cout << "ok " << pos << " " << (send && !direct ? valid * out_width : 0) << "\n";
+    for (int i = 0; send && i < valid; i += rows) {
+      int take = std::min(rows, valid - i);
+      checked(cudaMemcpy2D(host, out_width * 4, cb.frames + i * cb.ld, cb.ld * 4, cb.ld * 4, take,
                            cudaMemcpyDeviceToHost));
       if (capture && taps_before(end))
-        checked(cudaMemcpy2D(host.data() + cb.ld, out_width * 4, cb.features + i * tap_width, tap_width * 4,
-                             taps_before(end) * hidden * 4, rows, cudaMemcpyDeviceToHost));
-      std::cout.write(reinterpret_cast<const char*>(host.data()), rows * out_width * sizeof(float));
+        checked(cudaMemcpy2D(host + cb.ld, out_width * 4, cb.features + i * tap_width, tap_width * 4,
+                             taps_before(end) * hidden * 4, take, cudaMemcpyDeviceToHost));
+#ifdef K31_ROCE
+      if (direct)
+        link->send(pos - valid + i, take * out_width * sizeof(float));
+      else
+#endif
+        std::cout.write(reinterpret_cast<const char*>(host), take * out_width * sizeof(float));
     }
     std::cout.flush();
     if (!std::cout)
@@ -295,6 +363,22 @@ int main(int argc, char** argv) try {
       throw std::runtime_error("empty stage command");
     if (op == 'Q')
       break;
+#ifdef K31_ROCE
+    if (op == 'N') {
+      int rank;
+      if (!(in >> rank) || stage.link || stage.pos || rank < 0 || rank > 3 || stage.begin != 24 * rank ||
+          stage.end != std::min(24 * (rank + 1), layers) || stage.cap != (1 << 20))
+        throw std::runtime_error("unexpected RoCE setup");
+      stage.link = std::make_unique<BulkLink>(rank);
+      reply(stage.pos);
+      continue;
+    }
+    if (op == 'T' || op == 't') {
+      if (!(in >> p >> n) || p != stage.pos || !stage.bulk(n, op == 'T', stage.end < layers, true))
+        throw std::runtime_error("invalid RoCE prefill command");
+      continue;
+    }
+#endif
     if (op == 'R')
       stage.reset();
     else if (op == 'S' || op == 'L') {
@@ -336,7 +420,7 @@ int main(int argc, char** argv) try {
       reply(stage.pos, Vec(guesses.begin(), guesses.end()));
       continue;
     } else if (op == 'E') {
-      if (!(in >> n) || n < 1 || n > 1024)
+      if (!(in >> n) || n < 1 || n > 1025)
         throw std::invalid_argument("bad embedding count");
       std::vector<int32_t> ids(n);
       read_buffer(ids);
@@ -354,7 +438,7 @@ int main(int argc, char** argv) try {
         op = 'F';
       if (op == 'p')
         op = 'P';
-      if (!(in >> p >> n) || p != stage.pos || n < 1 || n > 768 || p + n > stage.cap)
+      if (!(in >> p >> n) || p != stage.pos || n < 1 || n > 1024 || p + n > stage.cap)
         throw std::runtime_error("invalid forward position or length");
       if (op != 'G' && stage.bulk(n, capture, op == 'F'))
         continue;

@@ -61,12 +61,12 @@ struct ColdBlock {
     cold_mix<<<dim3(hidden / threads, n), threads>>>(frames, ld, scores, count, x, tap);
     cold_norm<<<n, threads>>>(x, r.gamma, hidden, hidden);
   }
-  void step(const Block& layer, Work& work, int pos) {
+  void step(const Block& layer, Work& work, int pos, int valid) {
     int l = layer.layer, t = taps_before(l);
     residual(layer.before_attn, blocks(l) + 1,
              features && t < taps_before(l + 1) ? features + t * hidden : nullptr);
     if (layer.kda)
-      ColdAttention{n, scratch}.recurrent(*layer.kda, x, y);
+      ColdAttention{n, scratch}.recurrent(*layer.kda, x, y, valid);
     else
       ColdAttention{n, scratch}.sparse(*layer.dsa, work.sp, x, y, pos);
     int count = blocks(l + 1);

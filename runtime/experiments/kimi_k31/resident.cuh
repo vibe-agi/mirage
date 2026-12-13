@@ -166,23 +166,64 @@ __global__ void gemv(const T* w, const __half* sc, const float* x, U* y, int col
   if (lane == 0)
     y[r] = U(sc ? val * float(sc[r]) : val);
 }
+// Store the four weights consumed successively by a warp lane in a
+// single aligned word. The source shard stays unchanged on disk.
+__global__ void pack_q8_lanes(int8_t* w) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  int off = (i / 32) * 128 + i % 32;
+  char4 p = make_char4(w[off], w[off + 32], w[off + 64], w[off + 96]);
+  __syncwarp();
+  reinterpret_cast<char4*>(w)[i] = p;
+}
+template <class U>
+__global__ void word_gemv(const char4* w, const __half* sc, const float* x, U* y, int cols) {
+  int r = blockIdx.x * warps + threadIdx.x / 32, lane = threadIdx.x % 32;
+  float val = 0;
+  auto* row = w + size_t(r) * (cols / 4);
+#pragma unroll 4
+  for (int j = lane; j < cols; j += 128) {
+    auto p = row[(j / 128) * 32 + lane];
+    val = fmaf(float(p.x), x[j], val);
+    val = fmaf(float(p.y), x[j + 32], val);
+    val = fmaf(float(p.z), x[j + 64], val);
+    val = fmaf(float(p.w), x[j + 96], val);
+  }
+  val = reduce(val);
+  if (!lane)
+    y[r] = U(val * float(sc[r]));
+}
 struct Linear {
+  const char4* words = nullptr;
   const int8_t* w = nullptr;
   const __half* sc = nullptr;
   const BF* bf = nullptr;
   int rows = 0, cols = 0;
   Linear() = default;
-  Linear(const Shard& f, const std::string& key, int out, int in) : rows(out), cols(in) {
+  Linear(const Shard& f, const std::string& key, int out, int in, bool project = true) : rows(out), cols(in) {
     if (rows % warps)
       throw std::runtime_error("unaligned projection " + key);
     if (f.has(key + ".q8_weight")) {
       w = f.get<int8_t>(key + ".q8_weight", {rows, cols});
       sc = f.get<__half>(key + ".q8_scale", {rows});
+#ifdef K31_TENSOR
+      if (project && rows * cols > hidden * experts) {
+        if (cols % 128 || rows % 8 || reinterpret_cast<uintptr_t>(w) % 4)
+          throw std::runtime_error("unaligned Q8 word projection: " + key);
+        pack_q8_lanes<<<rows * cols / (4 * threads), threads>>>(const_cast<int8_t*>(w));
+        checked(cudaGetLastError());
+        words = reinterpret_cast<const char4*>(w);
+        w = nullptr;
+      }
+#else
+      (void)project;
+#endif
     } else
       bf = f.get<BF>(key + ".weight", {rows, cols});
   }
   template <class T> void operator()(const float* x, T* y) const {
-    if (w)
+    if (words)
+      word_gemv<<<rows / warps, threads>>>(words, sc, x, y, cols);
+    else if (w)
       gemv<<<rows / warps, threads>>>(w, sc, x, y, cols);
     else
       gemv<<<rows / warps, threads>>>(bf, nullptr, x, y, cols);

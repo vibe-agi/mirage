@@ -61,34 +61,48 @@ constexpr int slice = 16;
 // Use per-query segments so ties retain ascending sequence position.
 __global__ void index_batch(const float* query, const BF* keys, const float* weight, int pos, int stride,
                             float* scores, int* ids, int* offsets) {
-  constexpr int J = 4, T = 4;
-  int lane = threadIdx.x % 32, k = (blockIdx.x * warps + threadIdx.x / 32) * J, t = blockIdx.y * T;
+  // Four 8-lane groups score different keys. Each lane owns four of the
+  // original 32 partial sums and folds offsets 16 and 8 locally before
+  // the final three shuffles. Keep key order and FP32 reductions unchanged.
+  constexpr int G = 8, J = 4, T = 2, W = 4, D = 32 / G;
+  int base = (blockIdx.x * W + threadIdx.x / 32) * J * D;
+  int lane = threadIdx.x % G, k = base + threadIdx.x % 32 / G, t = blockIdx.y * T;
   if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x <= slice)
     offsets[threadIdx.x] = threadIdx.x * stride;
-  if (k >= stride)
+  if (base >= stride)
     return;
-  float key[J][4];
+  float key[J][4][D];
 #pragma unroll
   for (int j = 0; j < J; j++)
-    for (int d = 0; d < 4; d++)
-      key[j][d] = float(keys[min(k + j, stride - 1) * index_dim + lane + 32 * d]);
+    for (int f = 0; f < 4; f++)
+      for (int d = 0; d < D; d++)
+        key[j][f][d] = float(keys[min(k + j * D, stride - 1) * index_dim + lane + d * G + f * 32]);
   float sum[T][J] = {};
 #pragma unroll 1
   for (int h = 0; h < index_heads; h++) {
 #pragma unroll
     for (int b = 0; b < T; b++) {
       const float* q = query + ((t + b) * index_heads + h) * index_dim + lane;
-      float dot[J] = {};
+      float dot[J][D] = {};
 #pragma unroll
-      for (int d = 0; d < 4; d++) {
-        float a = q[d * 32];
+      for (int f = 0; f < 4; f++)
+        for (int d = 0; d < D; d++) {
+          float a = q[d * G + f * 32];
 #pragma unroll
-        for (int j = 0; j < J; j++)
-          dot[j] = fmaf(a, key[j][d], dot[j]);
-      }
+          for (int j = 0; j < J; j++)
+            dot[j][d] = fmaf(a, key[j][f][d], dot[j][d]);
+        }
 #pragma unroll
       for (int j = 0; j < J; j++) {
-        float x = reduce(dot[j]);
+#pragma unroll
+        for (int gap = D / 2; gap; gap /= 2)
+#pragma unroll
+          for (int z = 0; z < gap; z++)
+            dot[j][z] += dot[j][z + gap];
+        float x = dot[j][0];
+#pragma unroll
+        for (int gap = G / 2; gap; gap /= 2)
+          x += __shfl_down_sync(0xffffffffu, x, gap, G);
         if (!lane)
           sum[b][j] = fmaf(fmaxf(x, 0.f), weight[(t + b) * index_heads + h], sum[b][j]);
       }
@@ -96,14 +110,15 @@ __global__ void index_batch(const float* query, const BF* keys, const float* wei
   }
   if (!lane)
     for (int b = 0; b < T; b++)
-      for (int j = 0; j < J; j++)
-        if (k + j < stride) {
-          int i = (t + b) * stride + k + j;
-          scores[i] = k + j <= pos + t + b ? sum[b][j] : -INFINITY;
-          ids[i] = k + j;
-        }
+      for (int j = 0; j < J; j++) {
+        int r = k + j * D;
+        if (r >= stride)
+          continue;
+        int i = (t + b) * stride + r;
+        scores[i] = r <= pos + t + b ? sum[b][j] : -INFINITY;
+        ids[i] = r;
+      }
 }
-
 struct ColdIndex {
   float *raw, *sorted;
   int *ids, *picked, *offsets;
@@ -122,8 +137,7 @@ struct ColdIndex {
   }
   void select(const float* q, const BF* keys, const float* w, int pos, int* order) {
     int width = pos + slice;
-    index_batch<<<dim3((width + warps * 4 - 1) / (warps * 4), slice / 4), threads>>>(q, keys, w, pos, width,
-                                                                                     raw, ids, offsets);
+    index_batch<<<dim3((width + 63) / 64, slice / 2), 128>>>(q, keys, w, pos, width, raw, ids, offsets);
     size_t bytes = size;
     checked(cub::DeviceSegmentedRadixSort::SortPairsDescending(scratch, bytes, raw, sorted, ids, picked,
                                                                width * slice, slice, offsets, offsets + 1));
@@ -146,7 +160,7 @@ __global__ void cold_attention(const float* q, const float* aq, const BF* kv, co
     off[b] = (pos + row >= window ? order[row * window + ix] : ix) * kv_width;
   }
   float acc[H][K] = {};
-#pragma unroll 2
+#pragma unroll 3
   for (int k = lane; k < cdim + rope; k += 32) {
     float v[H];
 #pragma unroll
@@ -172,11 +186,11 @@ __global__ void cold_attention(const float* q, const float* aq, const BF* kv, co
   }
 }
 __global__ void cold_accum(const float* prob, const BF* kv, const int* order, int pos, float* vals) {
-  constexpr int H = 16, C = 4;
+  constexpr int H = 8, C = 4;
   int row = blockIdx.z, c = (blockIdx.x * blockDim.x + threadIdx.x) * C, h = blockIdx.y * H;
   int len = min(pos + row + 1, window);
   float acc[H][C] = {};
-#pragma unroll 2
+#pragma unroll 8
   for (int j = 0; j < len; ++j) {
     int k = pos + row >= window ? order[row * window + j] : j;
     const BF* p = kv + size_t(k) * kv_width + c;
@@ -215,7 +229,7 @@ __global__ void cold_expand(const float* vals, const int8_t* w, const __half* sc
 struct ColdAttention {
   int n;
   Workspace ar;
-  void recurrent(const Kda& a, const float* input, float* output) {
+  void recurrent(const Kda& a, const float* input, float* output, int valid) {
     BF* raw = ar.take<BF>(n * 3 * wide);
     BF* conv = ar.take<BF>(n * 3 * wide);
     BF* f = ar.take<BF>(n * wide);
@@ -228,17 +242,28 @@ struct ColdAttention {
     mm(a.k, input, raw + wide, 3 * wide);
     mm(a.v, input, raw + 2 * wide, 3 * wide);
     cold_conv<<<dim3(3 * wide / threads, n), threads>>>(raw, a.history, a.cq, a.ck, a.cv, conv);
-    cold_history<<<3 * wide / threads, threads>>>(raw + (n - 4) * 3 * wide, a.history);
+    cold_history<<<3 * wide / threads, threads>>>(raw + (valid - 4) * 3 * wide, a.history);
     mm(a.b, input, beta);
     mm(a.fa, input, tmp);
     mm(a.fb, tmp, f);
     mm(a.g, input, gate);
-    for (int t = 0; t < n; t += 16)
-      checked(mirage_glm53_kda_recurrent_span(
-          conv + t * 3 * wide, 3 * wide, heads, nullptr, f + t * wide, wide, nullptr, beta + t * heads, heads,
-          a.dt, a.alog, -5.f, a.state, att + t * wide, wide, nullptr, 16, 1, nullptr, nullptr));
+    // Only the real prefix advances the recurrence and convolution history.
+    // Zero the remaining outputs so the padded FFN never sees stale data.
+    if (valid < n)
+      checked(cudaMemsetAsync(att + valid * wide, 0, (n - valid) * wide * sizeof(BF)));
+    for (int t = 0; t < valid; t += 16)
+      checked(mirage_glm53_kda_recurrent_span(conv + t * 3 * wide, 3 * wide, heads, nullptr, f + t * wide,
+                                              wide, nullptr, beta + t * heads, heads, a.dt, a.alog, -5.f,
+                                              a.state, att + t * wide, wide, nullptr, std::min(valid - t, 16),
+                                              1, nullptr, nullptr));
     kda_gate<<<n * heads / warps, threads>>>(att, gate, a.norm, tmp);
+#ifdef K31_TENSOR
+    // kda_gate already rounds every activation to BF16. The correction
+    // product would accumulate an entirely zero operand.
+    mm(a.o, tmp, output, 0, true);
+#else
     mm(a.o, tmp, output);
+#endif
   }
 
   void sparse(const Dsa& a, SparseScratch&, const float* input, float* output, int pos) {
@@ -279,7 +304,7 @@ struct ColdAttention {
       cold_attention<<<dim3((hi + 31) / 32, heads / 8, slice), 128>>>(q, latent_q, a.kv, order, pos + t,
                                                                       prob);
       softmax_heads<<<heads * slice, threads>>>(prob, hi, pos + t);
-      cold_accum<<<dim3(1, heads / 16, slice), 128>>>(prob, a.kv, order, pos + t, latent_q);
+      cold_accum<<<dim3(1, heads / 8, slice), 128>>>(prob, a.kv, order, pos + t, latent_q);
       cold_expand<<<dim3(wide / warps, slice / 4), threads>>>(latent_q, a.kvb.w, a.kvb.sc, gate + t * wide,
                                                               context + t * wide);
     }
