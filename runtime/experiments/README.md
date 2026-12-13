@@ -1,8 +1,10 @@
 # Model adapter experiments
 
-Everything below this directory is model-family-specific validation code (`deepseek_v4`, `deepseek_v41`,
-`qwen3_moe`). It is not part of the Mirage Runtime core; each experiment is built only through its own
-explicit option in `runtime/CMakeLists.txt` (for example `MIRAGE_BUILD_DEEPSEEK_V41_LAYER0_FFN`).
+The [Kimi K3.1 JANGT probe](kimi_k31/README.md) checks one MoE block against real
+weights on CPU, one GB10 or four GB10s connected by a RoCE ring. It builds with a local Makefile.
+
+This directory contains model-specific validation code. See each experiment for its build instructions.
+Some use an explicit option in `runtime/CMakeLists.txt`, such as `MIRAGE_BUILD_DEEPSEEK_V41_LAYER0_FFN`.
 
 The generic Runtime owns Block Store activation, Expert Faults, Arena leases, the
 device Page Table, package validation, and kernel lookup. A model Adapter owns:
