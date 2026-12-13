@@ -79,7 +79,7 @@ struct ColdBlock {
       auto mem = scratch;
       auto* g = mem.take(n * dense_width);
       auto* u = mem.take(n * dense_width);
-      Projection mm{n, mem};
+      ColdProjection mm{n, mem};
       mm(layer.dense->gate, x, g);
       mm(layer.dense->up, x, u);
       shared_activation<<<n * dense_width / threads, threads>>>(g, u);

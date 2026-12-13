@@ -100,7 +100,7 @@ struct Stage {
   }
   // No persistent scratch reservation. Only address space beyond the end
   // of this input may be used. Saved checkpoints reference earlier rows.
-  bool bulk(const float* input, float* out, int n, bool capture) {
+  bool bulk(int n, bool capture, bool send) {
     if (n < 64 || n % 32 || n > 768 || pos + n > 65536)
       return false;
     BF* unused = nullptr;
@@ -123,11 +123,20 @@ struct Stage {
       return false;
     Workspace temp{reinterpret_cast<uint8_t*>(unused + size_t(offset) * kv_width), bytes};
     ColdBlock cb(temp, n, end, capture);
-    checked(cudaMemcpy2D(cb.frames, cb.ld * 4, input, width(begin, capture) * 4, frame_size(begin) * 4, n,
-                         cudaMemcpyHostToDevice));
-    if (capture && taps_before(begin))
-      checked(cudaMemcpy2D(cb.features, tap_width * 4, input + frame_size(begin), width(begin, true) * 4,
-                           taps_before(begin) * hidden * 4, n, cudaMemcpyHostToDevice));
+    // Consume complete rows before producing a reply. Do not retain a
+    // second full batch of host activations while CUDA owns the frames.
+    constexpr int rows = 8;
+    int in_width = width(begin, capture), out_width = width(end, capture);
+    Vec host(rows * std::max(in_width, out_width));
+    for (int i = 0; i < n; i += rows) {
+      if (!std::cin.read(reinterpret_cast<char*>(host.data()), rows * in_width * sizeof(float)))
+        throw std::runtime_error("short prefill input");
+      checked(cudaMemcpy2D(cb.frames + i * cb.ld, cb.ld * 4, host.data(), in_width * 4, frame_size(begin) * 4,
+                           rows, cudaMemcpyHostToDevice));
+      if (capture && taps_before(begin))
+        checked(cudaMemcpy2D(cb.features + i * tap_width, tap_width * 4, host.data() + frame_size(begin),
+                             in_width * 4, taps_before(begin) * hidden * 4, rows, cudaMemcpyHostToDevice));
+    }
     for (auto& l : stack)
       cb.step(l, work, pos);
     if (draft) {
@@ -138,14 +147,20 @@ struct Stage {
         valid_draft = 0;
     }
     checked(cudaGetLastError());
-    if (out) {
-      checked(cudaMemcpy2D(out, width(end, capture) * 4, cb.frames, cb.ld * 4, cb.ld * 4, n,
+    work.check_routes();
+    pos += n;
+    std::cout << "ok " << pos << " " << (send ? n * out_width : 0) << "\n";
+    for (int i = 0; send && i < n; i += rows) {
+      checked(cudaMemcpy2D(host.data(), out_width * 4, cb.frames + i * cb.ld, cb.ld * 4, cb.ld * 4, rows,
                            cudaMemcpyDeviceToHost));
       if (capture && taps_before(end))
-        checked(cudaMemcpy2D(out + cb.ld, width(end, true) * 4, cb.features, tap_width * 4,
-                             taps_before(end) * hidden * 4, n, cudaMemcpyDeviceToHost));
+        checked(cudaMemcpy2D(host.data() + cb.ld, out_width * 4, cb.features + i * tap_width, tap_width * 4,
+                             taps_before(end) * hidden * 4, rows, cudaMemcpyDeviceToHost));
+      std::cout.write(reinterpret_cast<const char*>(host.data()), rows * out_width * sizeof(float));
     }
-    pos += n;
+    std::cout.flush();
+    if (!std::cout)
+      throw std::runtime_error("prefill output closed");
     return true;
   }
   void step(const float* input, float* out, bool logits, int count, bool capture) {
@@ -296,13 +311,12 @@ int main(int argc, char** argv) try {
         op = 'P';
       if (!(in >> p >> n) || p != stage.pos || n < 1 || n > 768 || p + n > stage.cap)
         throw std::runtime_error("invalid forward position or length");
+      if (op != 'G' && stage.bulk(n, capture, op == 'F'))
+        continue;
       Vec x(n * stage.width(stage.begin, capture));
       read_buffer(x);
       Vec y(op == 'F' ? n * stage.width(stage.end, capture) : op == 'G' ? vocab : 0);
-      int done = 0;
-      if (op != 'G' && stage.bulk(x.data(), op == 'F' ? y.data() : nullptr, n / 32 * 32, capture))
-        done = n / 32 * 32;
-      for (int i = done; i < n;) {
+      for (int i = 0; i < n;) {
         int count = n - i >= large_batch ? large_batch : n - i >= small_batch ? small_batch : 1;
         bool last = op == 'G' && i + count == n;
         float* dest =

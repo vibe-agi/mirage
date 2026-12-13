@@ -405,8 +405,11 @@ class Pipeline:
                 data = memoryview(job.result())
                 prefetch()
                 stop = min(point, block + blocksize)
-                for pos in range(block, stop, stride):
+                pos = block
+                while pos < stop:
                     count = min(stride, stop - pos)
+                    if count >= 64:
+                        count -= count % 32
                     offset = (pos - block) * HIDDEN * 4
                     buf = data[offset : offset + count * HIDDEN * 4]
                     # The draft only sees the last 1024 positions. A checkpoint
@@ -424,6 +427,7 @@ class Pipeline:
                     if tip is not None:
                         last = data[(point - block) * HIDDEN * 4 :]
                         queue.append((point + 1, self._submit(last, point, 1, True)))
+                    pos += count
                     if len(queue) >= (5 if stride > 32 else 8):
                         consume()
                     if pending_error is not None:

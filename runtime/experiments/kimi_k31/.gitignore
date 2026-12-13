@@ -14,3 +14,4 @@ kda.o
 __pycache__/
 hf-manifest.json
 span.o
+k31_stage_tensor

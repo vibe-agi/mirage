@@ -1,5 +1,5 @@
 #pragma once
-#include "cold_projection.cuh"
+#include "cold_tensor.cuh"
 #include <cub/device/device_segmented_radix_sort.cuh>
 
 namespace mirage::k31 {
@@ -223,7 +223,7 @@ struct ColdAttention {
     BF* gate = ar.take<BF>(n * wide);
     BF* att = ar.take<BF>(n * wide);
     float* tmp = ar.take(n * wide);
-    Projection mm{n, ar};
+    ColdProjection mm{n, ar};
     mm(a.q, input, raw, 3 * wide);
     mm(a.k, input, raw + wide, 3 * wide);
     mm(a.v, input, raw + 2 * wide, 3 * wide);
@@ -252,7 +252,7 @@ struct ColdAttention {
     auto* iw = ar.take(n * index_heads);
     auto* gate = ar.take(n * wide);
     auto* context = ar.take(n * wide);
-    Projection mm{n, ar};
+    ColdProjection mm{n, ar};
     mm(a.qa, input, qa);
     cold_norm<<<n, threads>>>(qa, a.qn, qrank, qrank);
     mm(a.qb, qa, qb);

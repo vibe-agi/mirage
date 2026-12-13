@@ -1,9 +1,13 @@
 #pragma once
-#include "cold_projection.cuh"
+#include "cold_tensor.cuh"
 
 namespace mirage::k31 {
 namespace {
+#ifdef K31_TENSOR
+constexpr int reuse = 16;
+#else
 constexpr int reuse = 8;
+#endif
 struct GroupIndex {
   int* ids;
   int* order;
@@ -73,12 +77,25 @@ __global__ void rotate_group(const ResidentExpert* all, const Route* routes, Gro
   }
   float a = v[0] + v[1], b = v[0] - v[1], c = v[2] + v[3], d = v[2] - v[3];
   constexpr float s = .08838834764831845f;
+#ifdef K31_TENSOR
+  auto* dst = reinterpret_cast<BF*>(out) + (row / reuse) * 2 * width * reuse;
+  float vals[4] = {(a + c) * s, (b + d) * s, (a - c) * s, (b - d) * s};
+  for (int j = 0; j < 4; j++) {
+    int col = off + 32 * j;
+    int i = ((col / 16) * reuse + row % reuse) * 16 + col % 16;
+    BF hi = BF(vals[j]);
+    dst[i] = hi;
+    dst[i + width * reuse] = BF(vals[j] - float(hi));
+  }
+#else
   auto* dst = out + (row / reuse) * reuse * width + blockIdx.x * 128 * reuse + (row % reuse) * 64 + lane;
   dst[0] = (a + c) * s;
   dst[32] = (b + d) * s;
   dst[64 * reuse] = (a - c) * s;
   dst[64 * reuse + 32] = (b - d) * s;
+#endif
 }
+#include "tensor_expert.cuh"
 
 template <bool Down>
 __global__ void cold_expert(const ResidentExpert* tables, const Pair* book, GroupIndex groups,
@@ -166,7 +183,7 @@ struct ColdMoe {
     auto ar = scratch;
     float *logits = ar.take(n * experts), *comp = ar.take(n * latent);
     auto* routes = ar.take<Route>(n * top);
-    Projection proj{n, ar};
+    ColdProjection proj{n, ar};
     proj(moe.router, input, logits);
     proj(moe.compress, input, comp);
     select_top<<<n, threads>>>(logits, moe.bias, routes, invalid);
@@ -175,16 +192,28 @@ struct ColdMoe {
     float* rot = ar.take(size_t(plan.capacity) * reuse * latent);
     float* vals = ar.take(size_t(n) * top * latent);
     rotate_group<false><<<dim3(latent / 128, n * top), 32>>>(moe.tables, routes, plan, comp, rot);
+#ifdef K31_TENSOR
+    auto* lut = ar.take<uint2>(4096);
+    make_tensor_book<<<4096 / threads, threads>>>(book, lut);
+    tensor_expert<false, 2, 4><<<dim3(intermediate / 128, plan.capacity), 256>>>(
+        moe.tables, lut, plan, reinterpret_cast<const unsigned*>(rot), vals);
+#else
     cold_expert<false><<<dim3(intermediate / 16, plan.capacity), 128>>>(moe.tables, book, plan,
                                                                         reinterpret_cast<float2*>(rot), vals);
+#endif
     rotate_group<true><<<dim3(intermediate / 128, n * top), 32>>>(moe.tables, routes, plan, vals, rot);
+#ifdef K31_TENSOR
+    tensor_expert<true, 2, 4><<<dim3(latent / 256, plan.capacity), 256>>>(
+        moe.tables, lut, plan, reinterpret_cast<const unsigned*>(rot), vals);
+#else
     cold_expert<true><<<dim3(latent / 32, plan.capacity), 128>>>(moe.tables, book, plan,
                                                                  reinterpret_cast<float2*>(rot), vals);
+#endif
     cold_combine<<<n, threads>>>(routes, vals, moe.norm, comp);
     proj(moe.expand, comp, output);
     ar = scratch;
     float *gate = ar.take(n * shared), *up = ar.take(n * shared);
-    Projection sh{n, ar};
+    ColdProjection sh{n, ar};
     sh(moe.gate, input, gate);
     sh(moe.up, input, up);
     shared_activation<<<n * shared / threads, threads>>>(gate, up);
@@ -192,7 +221,7 @@ struct ColdMoe {
       sh(*moe.down, gate, output, true);
     else {
       float* temp = ar.take(n * hidden);
-      Projection{n, ar}(moe.down_full, gate, temp);
+      ColdProjection{n, ar}(moe.down_full, gate, temp);
       residual_add<<<n * hidden / threads, threads>>>(output, temp, false);
     }
   }
