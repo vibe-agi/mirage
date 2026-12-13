@@ -72,29 +72,30 @@ __global__ void rotary(float* z, int gw) {
   }
 }
 
-// Streaming softmax keeps the scratch size linear in the number of patches.
-__global__ void image_attention(const float* z, int n, float* out) {
-  int row = blockIdx.x * warps + threadIdx.x / 32, lane = threadIdx.x & 31, head = blockIdx.y;
-  if (row >= n)
-    return;
-  int off = head * dim + lane;
-  float query[4], sums[4] = {}, mx = -INFINITY, den = 0;
-  for (int i = 0; i < 4; ++i)
-    query[i] = z[row * 3 * qkv + off + i * 32] * rsqrtf(float(dim));
-  for (int j = 0; j < n; ++j) {
-    const float* k = z + j * 3 * qkv + qkv + off;
-    float dot = 0;
-    for (int i = 0; i < 4; ++i)
-      dot = fmaf(query[i], k[i * 32], dot);
-    dot = __shfl_sync(0xffffffff, reduce(dot), 0);
-    float h = fmaxf(mx, dot), a = expf(mx - h), b = expf(dot - h);
-    for (int i = 0; i < 4; ++i)
-      sums[i] = sums[i] * a + b * k[qkv + i * 32];
-    mx = h;
-    den = den * a + b;
+// Tile the queries. cuBLAS reuses K and V across rows without a full N*N
+// score tensor. One contiguous row of logits per (head, query).
+constexpr int tile = 128, max_patches = 20480;
+__global__ void image_softmax(float* p, int n) {
+  p += size_t(blockIdx.x) * n;
+  __shared__ float mx[warps];
+  float value = -INFINITY;
+  for (int i = threadIdx.x; i < n; i += threads)
+    value = fmaxf(value, p[i]);
+  for (int d = 16; d > 0; d /= 2)
+    value = fmaxf(value, __shfl_xor_sync(0xffffffffu, value, d));
+  if (threadIdx.x % 32 == 0)
+    mx[threadIdx.x / 32] = value;
+  __syncthreads();
+  for (int j = 0; j < warps; j++)
+    value = fmaxf(value, mx[j]);
+  float den = 0;
+  for (int i = threadIdx.x; i < n; i += threads) {
+    p[i] = expf(p[i] - value);
+    den += p[i];
   }
-  for (int i = 0; i < 4; ++i)
-    out[row * qkv + off + i * 32] = sums[i] / den;
+  den = block_sum(den);
+  for (int i = threadIdx.x; i < n; i += threads)
+    p[i] /= den;
 }
 __global__ void gelu(const float* src, BF* dst, int n, bool tanh_mode) {
   int p = blockIdx.x * threads + threadIdx.x;
@@ -129,10 +130,26 @@ struct Tower {
     blas_ok(cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &alpha, w, CUDA_R_16BF, k, x, CUDA_R_16BF,
                          k, &beta, y, CUDA_R_32F, m, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
   }
+  void attention(const float* z, int n, float* out, float* p) {
+    const float scale = 1.f / std::sqrt(float(dim)), zero = 0, one = 1;
+    for (int start = 0; start < n; start += tile) {
+      int rows = std::min(n - start, tile);
+      blas_ok(cublasGemmStridedBatchedEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, n, rows, dim, &scale, z + qkv,
+                                         CUDA_R_32F, 3 * qkv, dim, z + start * 3 * qkv, CUDA_R_32F, 3 * qkv,
+                                         dim, &zero, p, CUDA_R_32F, n, rows * n, vision_heads,
+                                         CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT));
+      image_softmax<<<vision_heads * rows, threads>>>(p, n);
+      blas_ok(cublasGemmStridedBatchedEx(handle, CUBLAS_OP_N, CUBLAS_OP_N, dim, rows, n, &one, z + 2 * qkv,
+                                         CUDA_R_32F, 3 * qkv, dim, p, CUDA_R_32F, n, rows * n, &zero,
+                                         out + start * qkv, CUDA_R_32F, qkv, dim, vision_heads,
+                                         CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT));
+    }
+  }
   Vec image(int gh, int gw, const std::vector<uint8_t>& data) {
     int n = gh * gw;
     Arena a;
     auto* rgb = a.upload(data);
+    auto* prob = a.alloc(size_t(vision_heads) * std::min(tile, n) * n);
     auto* in = a.alloc<BF>(size_t(n) * ff);
     auto* x = a.alloc(n * width);
     auto* z = a.alloc(size_t(n) * 3 * qkv);
@@ -145,7 +162,7 @@ struct Tower {
       norm_rows<<<n, threads>>>(x, encoder.get<BF>(b + "norm0.weight", {width}), in, width);
       matmul(encoder.get<BF>(b + "wqkv.weight", {3 * qkv, width}), in, z, n, 3 * qkv, width);
       rotary<<<dim3(n, vision_heads), 64>>>(z, gw);
-      image_attention<<<dim3((n + warps - 1) / warps, vision_heads), threads>>>(z, n, tmp);
+      attention(z, n, tmp, prob);
       cast(tmp, in, n * qkv);
       matmul(encoder.get<BF>(b + "wo.weight", {width, qkv}), in, x, n, width, qkv, true);
       norm_rows<<<n, threads>>>(x, encoder.get<BF>(b + "norm1.weight", {width}), in, width);
@@ -180,13 +197,20 @@ int main(int argc, char** argv) try {
     int gh = 0, gw = 0;
     std::istringstream header(line);
     header >> gh >> gw;
-    if (gh < 2 || gw < 2 || gh > 512 || gw > 512 || gh % 2 || gw % 2 || gh * gw > 67584)
+    if (gh < 2 || gw < 2 || gh > 512 || gw > 512 || gh % 2 || gw % 2 || gh * gw > max_patches)
       throw std::invalid_argument("bad vision grid");
     std::vector<uint8_t> pixels(gh * gw * patch_cols);
     if (!std::cin.read(reinterpret_cast<char*>(pixels.data()), pixels.size()))
       throw std::runtime_error("truncated image");
-    auto out = vit.image(gh, gw, pixels);
-    std::cout.write(reinterpret_cast<const char*>(out.data()), out.size() * sizeof(float));
+    try {
+      auto out = vit.image(gh, gw, pixels);
+      std::cout << "ok\n";
+      std::cout.write(reinterpret_cast<const char*>(out.data()), out.size() * sizeof(float));
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "image rejected: %s\n", e.what());
+      (void)cudaGetLastError();
+      std::cout << "error\n";
+    }
     std::cout.flush();
   }
   return 0;

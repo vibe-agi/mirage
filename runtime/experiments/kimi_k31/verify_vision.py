@@ -37,8 +37,8 @@ def reference(root):
         v = (np.arange(n, dtype="f") + 0.5) * 64 / n - 0.5
         f = (v % 1).reshape((-1, 1, 1) if axis == 0 else (1, -1, 1))
         return (
-            grid.take(v.astype(int), axis) * (1 - f)
-            + grid.take(v.astype(int) + 1, axis) * f
+            grid.take(np.floor(v).astype(int), axis, mode="clip") * (1 - f)
+            + grid.take(np.floor(v).astype(int) + 1, axis, mode="clip") * f
         )
 
     grid = interp(GW, 1)

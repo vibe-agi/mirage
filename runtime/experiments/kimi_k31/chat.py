@@ -12,8 +12,30 @@ from tokenizer import BOS, CLOSE, END, OPEN, SEP
 from vision import Images
 
 
+class OutputError(RuntimeError):
+    """Malformed output from the model, distinct from invalid client data."""
+
+
+def reject_constant(value):
+    raise ValueError(f"invalid JSON constant {value}")
+
+
+def tool_results(group, previous):
+    by_id = {c["id"]: i for i, c in enumerate(previous) if c.get("id")}
+    rows = list(group)
+    indices = [by_id.get(msg.get("tool_call_id")) for msg in rows]
+    used = {i for i in indices if i is not None}
+    if len(used) != sum(i is not None for i in indices):
+        raise ValueError("duplicate tool result")
+    unused = (i for i in range(len(rows) + len(previous)) if i not in used)
+    pairs = [(next(unused) if i is None else i, msg) for i, msg in zip(indices, rows)]
+    return sorted(pairs, key=lambda x: x[0])
+
+
 def compact(obj):
-    return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return json.dumps(
+        obj, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")
+    )
 
 
 def arg_type(x):
@@ -43,10 +65,10 @@ class Prompt:
         )
         tools = request.get("tools") or []
         choice = request.get("tool_choice")
+        target = None
         if isinstance(choice, dict):
             target = choice["function"]["name"]
-            tools = [t for t in tools if t["function"]["name"] == target]
-            if not tools:
+            if not any(t["function"]["name"] == target for t in tools):
                 raise ValueError("tool_choice names an unavailable function")
             choice = "required"
         if tools:
@@ -74,15 +96,15 @@ class Prompt:
             raise ValueError("messages must be a nonempty list")
         prev = []
         for role, group in itertools.groupby(messages, key=lambda msg: msg["role"]):
+            if role == "developer":
+                role = "system"
             if role == "tool":
-                order = {c.get("id"): j for j, c in enumerate(prev) if c.get("id")}
-                group = sorted(
-                    group, key=lambda m: order.get(m.get("tool_call_id"), len(prev))
-                )
-            for idx, msg in enumerate(group, 1):
+                indexed = tool_results(group, prev)
+            else:
+                indexed = enumerate(group)
+            for index, msg in indexed:
                 attrs = {"role": role}
                 if role == "tool":
-                    index = order.get(msg.get("tool_call_id"), idx - 1)
                     name = msg.get("tool") or msg.get("name")
                     if index < len(prev):
                         name = prev[index]["function"]["name"]
@@ -142,8 +164,10 @@ class Prompt:
                 # call. Only preselect the name if the client left one choice.
                 self.close("response")
                 self.open("tools")
-                if len(tools) == 1:
-                    self.open("call", tool=tools[0]["function"]["name"], index=1)
+                if target or len(tools) == 1:
+                    self.open(
+                        "call", tool=target or tools[0]["function"]["name"], index=1
+                    )
 
     def reply(self, stops):
         parser = Reply(self.tokenizer, self.thinking, stops)
@@ -197,7 +221,7 @@ class Prompt:
             self.open("call", tool=fn["name"], index=j)
             args = fn.get("arguments") or {}
             if isinstance(args, str):
-                args = json.loads(args)
+                args = json.loads(args, parse_constant=reject_constant)
             if not isinstance(args, dict):
                 raise TypeError("expected object for tool arguments")
             for name, value in args.items():
@@ -205,7 +229,7 @@ class Prompt:
                 self.text(
                     value
                     if isinstance(value, str)
-                    else json.dumps(value, ensure_ascii=False)
+                    else json.dumps(value, ensure_ascii=False, allow_nan=False)
                 )
                 self.close("argument")
             self.close("call")
@@ -270,14 +294,25 @@ class Reply:
             return delta
         if self.tag is not None:
             if tok == SEP:
-                body = self.tag.decode("utf-8")
+                body = self.tag.decode("utf-8", errors="replace")
                 self.tag = None
                 name = body.split(" ", 1)[0]
                 attrs = {
                     k: v.replace("&quot;", '"').replace("&amp;", "&")
                     for k, v in re.findall(r'(\w+)="([^"]*)"', body)
                 }
-                return self._handle(name, attrs)
+                try:
+                    if "\ufffd" in body and name in ("call", "argument", "json"):
+                        raise ValueError("invalid tool tag")
+                    return self._handle(name, attrs)
+                except (
+                    KeyError,
+                    ValueError,
+                    TypeError,
+                    RecursionError,
+                    OverflowError,
+                ) as e:
+                    raise OutputError("malformed Kimi tool output") from e
             if 0 <= tok < BOS:
                 self.tag.extend(self.tok.pieces[tok])
             return {}
@@ -289,9 +324,20 @@ class Reply:
         if self.control == OPEN:
             if name in ("response", "think"):
                 self.channel = name
+            elif name == "tools":
+                self.channel = None
             elif name == "call":
+                if self.call or not attrs.get("tool"):
+                    raise OutputError("missing or nested tool call")
+                self.channel = None
                 self.call = (attrs["tool"], {})
-            elif name in ("argument", "json") and self.call:
+            elif name in ("argument", "json"):
+                if (
+                    not self.call
+                    or self.argument is not None
+                    or (name == "argument" and "key" not in attrs)
+                ):
+                    raise OutputError("invalid tool argument")
                 self.argument = attrs
                 self.raw = []
         elif name in ("response", "think"):
@@ -299,18 +345,23 @@ class Reply:
         elif name in ("argument", "json") and self.argument is not None and self.call:
             raw = "".join(self.raw)
             if name == "json":
-                value = json.loads(raw)
+                value = json.loads(raw, parse_constant=reject_constant)
                 if not isinstance(value, dict):
                     raise ValueError("expected tool argument object")
                 self.call[1].update(value)
             else:
                 value = (
-                    raw if self.argument.get("type") == "string" else json.loads(raw)
+                    raw
+                    if self.argument.get("type") == "string"
+                    else json.loads(raw, parse_constant=reject_constant)
                 )
                 self.call[1][self.argument["key"]] = value
             self.argument = None
         elif name == "call" and self.call:
+            if self.argument is not None:
+                raise OutputError("unterminated tool argument")
             fn, args = self.call
+            encoded = json.dumps(args, ensure_ascii=False, allow_nan=False)
             self.call = None
             self.calls += 1
             return {
@@ -321,7 +372,7 @@ class Reply:
                         "id": "call_" + uuid.uuid4().hex[:16],
                         "function": {
                             "name": fn,
-                            "arguments": json.dumps(args, ensure_ascii=False),
+                            "arguments": encoded,
                         },
                     }
                 ]

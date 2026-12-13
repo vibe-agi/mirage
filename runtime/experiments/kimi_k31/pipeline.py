@@ -5,10 +5,13 @@ from __future__ import annotations
 import math
 import shlex
 import struct
-import subprocess
+import time
 from array import array
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
+
+from worker_pipe import WorkerError, WorkerPipe
 
 HIDDEN = 7168
 VOCAB = 163840
@@ -27,7 +30,7 @@ def frame_width(layer, draft=False):
 def greedy(logits):
     best = max(logits)
     if not math.isfinite(best) or not all(map(math.isfinite, logits)):
-        raise ValueError("non-finite target logits")
+        raise FloatingPointError("non-finite target logits")
     return logits.index(best)
 
 
@@ -41,6 +44,8 @@ def remote_cmd(host, directory, cmd):
         "-T",
         "-oBatchMode=yes",
         "-oConnectTimeout=10",
+        "-oServerAliveInterval=10",
+        "-oServerAliveCountMax=3",
         "-oStrictHostKeyChecking=yes",
         *keys,
         "--",
@@ -80,38 +85,40 @@ class Stage:
             cmd = (
                 ["docker", "start", "-ai", container]
                 if first == 0
-                else ["docker", "attach", "--sig-proxy=false", container]
+                else ["docker", "attach", container]
             )
         cmd = remote_cmd(host, directory, cmd)
-        self.p = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            cwd=None if remote else directory,
-        )
-
+        self.pipe = WorkerPipe(cmd, cwd=None if remote else directory)
+        self.p = self.pipe.p
         if container:
-            self.p.stdin.write(init.encode("ascii"))
-            self.p.stdin.flush()
+            try:
+                self.pipe.send(init.encode("ascii"), time.monotonic() + 25)
+            except BaseException:
+                self.close()
+                raise
 
-    def response(self, count=0):
-        line = self.p.stdout.readline().split()
-        if len(line) != 3 or line[0] != b"ok" or int(line[2]) != count:
-            raise RuntimeError(
+    def response(self, count=0, deadline=None):
+        if deadline is None:
+            deadline = time.monotonic() + 300
+        line = self.pipe.line(deadline).split()
+        if (
+            len(line) != 3
+            or line[0] != b"ok"
+            or not line[1].isdigit()
+            or line[2] != str(count).encode()
+        ):
+            raise WorkerError(
                 f"stage {self.first}..{self.end} protocol error, header={line!r}"
             )
         self.pos = int(line[1])
-        data = self.p.stdout.read(count * 4)
-        if len(data) != count * 4:
-            raise EOFError(f"stage {self.first} failed during transfer")
-        return data
+        return self.pipe.read(count * 4, deadline)
 
     def call(self, cmd, payload=b"", count=0):
-        self.p.stdin.write((cmd + "\n").encode("ascii"))
+        deadline = time.monotonic() + 90
+        self.pipe.send((cmd + "\n").encode("ascii"), deadline)
         if payload:
-            self.p.stdin.write(payload)
-        self.p.stdin.flush()
-        return self.response(count)
+            self.pipe.send(payload, deadline)
+        return self.response(count, deadline)
 
     def embed(self, ids):
         return self.call(
@@ -120,10 +127,10 @@ class Stage:
 
     def propose(self, anchor):
         raw = self.call(f"D {anchor}", count=DRAFT)
-        ids = [int(v) for v in array("f", raw)]
-        if not all(0 <= i < VOCAB for i in ids):
+        ids = array("f", raw)
+        if not all(0 <= i < VOCAB and i.is_integer() for i in ids):
             raise RuntimeError("invalid draft token")
-        return ids
+        return list(map(int, ids))
 
     def forward(self, data, n, pos, mode):
         if len(data) != frame_width(self.first, self.draft) * n * 4:
@@ -134,16 +141,11 @@ class Stage:
             raise RuntimeError("stage position diverged")
         return out
 
+    def abort(self):
+        self.pipe.abort()
+
     def close(self):
-        if self.p.poll() is None:
-            try:
-                self.p.stdin.write(b"Q\n")
-                self.p.stdin.close()
-                self.p.wait(timeout=15)
-            except (BrokenPipeError, subprocess.TimeoutExpired):
-                self.p.kill()
-                self.p.wait()
-        self.p.stdout.close()
+        self.pipe.close()
 
 
 class Pipeline:
@@ -168,6 +170,7 @@ class Pipeline:
         self.history = []
         self.stages = []
         self.healthy = False
+        self.busy = False
         try:
             for i, host in enumerate(hosts):
                 self.stages.append(
@@ -190,19 +193,50 @@ class Pipeline:
             self.close()
             raise
 
-    def close(self):
+    def abort(self):
         self.healthy = False
+        for stage in self.stages:
+            stage.abort()
         for worker in self.workers:
-            worker.shutdown(wait=True)
+            worker.shutdown(wait=False, cancel_futures=True)
+
+    def close(self):
+        # Terminate subprocesses first. EOF releases any thread in pipe I/O.
+        if self.busy or not self.healthy:
+            self.abort()
+        self.healthy = False
         for stage in self.stages:
             stage.close()
+        for worker in self.workers:
+            worker.shutdown(wait=True, cancel_futures=True)
+
+    @contextmanager
+    def transaction(self):
+        if not self.healthy:
+            raise WorkerError("pipeline unavailable")
+        self.busy = True
+        try:
+            yield
+        except Exception as exc:
+            self.abort()
+            for worker in self.workers:
+                worker.shutdown(wait=True, cancel_futures=True)
+            raise WorkerError(f"pipeline interrupted: {exc}") from exc
+        finally:
+            self.busy = False
 
     def all(self, cmd, pos):
-        tasks = [w.submit(s.call, cmd) for w, s in zip(self.workers, self.stages)]
-        for stage, task in zip(self.stages, tasks):
-            task.result()
-            if stage.pos != pos:
-                raise RuntimeError("inconsistent checkpoint position")
+        with self.transaction():
+            tasks = [w.submit(s.call, cmd) for w, s in zip(self.workers, self.stages)]
+            for stage, task in zip(self.stages, tasks):
+                task.result()
+                if stage.pos != pos:
+                    raise WorkerError("inconsistent checkpoint position")
+
+    def reset(self):
+        self.all("R", 0)
+        self.history.clear()
+        self.checkpoints.clear()
 
     def restore(self, limit):
         if len(self.history) <= limit:
@@ -231,7 +265,8 @@ class Pipeline:
         if not 1 <= n <= 256 or pos + n > self.capacity:
             raise ValueError("context or batch limit exceeded")
         text_ids = [i if isinstance(i, int) else 0 for i in ids]
-        data = self.stages[-1].embed(text_ids)
+        with self.transaction():
+            data = self.stages[-1].embed(text_ids)
         if images:
             data = bytearray(data)
             for j, tok in enumerate(ids):
@@ -264,13 +299,14 @@ class Pipeline:
                 stage.call(f"S {self.slots + row}")
             return value
 
-        results = []
-        for row in range(0, n, stride):
-            prev = None
-            for worker, stage in zip(self.workers, self.stages):
-                prev = worker.submit(run_row, stage, prev, row)
-            results.append(prev)
-        return [array("f", v.result()) for v in results]
+        with self.transaction():
+            results = []
+            for row in range(0, n, stride):
+                prev = None
+                for worker, stage in zip(self.workers, self.stages):
+                    prev = worker.submit(run_row, stage, prev, row)
+                results.append(prev)
+            return [array("f", v.result()) for v in results]
 
     def forward(self, ids, logits=True, images=None):
         out = self._run(ids, logits, images)
@@ -282,13 +318,18 @@ class Pipeline:
         # successors are discarded, including their recurrent and draft states.
         if not self.draft or steps < 2 or len(self.history) + DRAFT + 1 > self.capacity:
             return [greedy(self.forward([anchor]))], 0, 0
-        guesses = self.stages[-1].propose(anchor)[: steps - 1]
+        with self.transaction():
+            guesses = self.stages[-1].propose(anchor)[: steps - 1]
         inputs = [anchor, *guesses]
         rows = self._run(inputs, verify=True)
         out = []
         matched = 0
         for j, row in enumerate(rows):
-            tok = greedy(row)
+            try:
+                tok = greedy(row)
+            except FloatingPointError:
+                self.reset()
+                raise
             out.append(tok)
             if j == len(guesses) or tok != guesses[j]:
                 break
@@ -316,7 +357,8 @@ class Pipeline:
                 continue
             while len(self.history) < point:
                 pos = len(self.history)
-                stop = min(point, pos + 48)
+                # Longer windows reduce pipeline drain bubbles on tool prompts.
+                stop = min(point, pos + 128)
                 logits = self.forward(prompt[pos:stop], stop == end, images)
                 if progress is not None:
                     progress(keep, stop, end)

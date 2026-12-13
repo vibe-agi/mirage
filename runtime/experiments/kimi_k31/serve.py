@@ -18,10 +18,11 @@ from contextlib import ExitStack, closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from chat import Prompt
+from chat import OutputError, Prompt, reject_constant
 from pipeline import Pipeline, greedy
 from tokenizer import END, EOS, Tokenizer
-from vision import Vision
+from vision import Vision, VisionError
+from worker_pipe import WorkerError
 
 sys.path.insert(
     0, str(Path(__file__).resolve().parents[1] / "deepseek_v41/tp4/miraged")
@@ -38,14 +39,20 @@ STOPS = (END, EOS)
 
 
 def dump(value):
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
+    return json.dumps(
+        value, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+    ).encode()
+
+
+def option(request, name, default):
+    return default if request.get(name) is None else request[name]
 
 
 class Sampler:
     def __init__(self, request):
-        self.temp = float(request.get("temperature", 0))
-        self.k = int(request.get("top_k", 0))
-        self.p = float(request.get("top_p", 1))
+        self.temp = float(option(request, "temperature", 0))
+        self.k = int(option(request, "top_k", 0))
+        self.p = float(option(request, "top_p", 1))
         self.rng = random.Random(request.get("seed"))
         if not (0 <= self.temp <= 10 and 0 < self.p <= 1 and self.k >= 0):
             raise ValueError("invalid sampling parameters")
@@ -78,16 +85,16 @@ class Engine:
 
     @property
     def healthy(self):
-        return (
-            self.model.healthy
-            and all(s.p.poll() is None for s in self.model.stages)
-            and self.vision.proc.poll() is None
-        )
+        return self.model.healthy and all(s.p.poll() is None for s in self.model.stages)
 
     def metrics(self):
         status = {
             "mirage_num_running_reqs": int(self.lock.locked()),
             "mirage_num_queue_reqs": self.queued,
+            "mirage_k31_vision_ready": int(
+                getattr(self.vision, "pipe", None) is not None
+                and self.vision.pipe.p.poll() is None
+            ),
             "mirage_token_usage": len(self.model.history) / self.model.capacity,
             "mirage_time_to_first_token_seconds_sum": self.ttft,
             "mirage_time_to_first_token_seconds_count": self.count,
@@ -97,6 +104,7 @@ class Engine:
             "mirage_k31_draft_tokens_total": self.proposed,
             "mirage_k31_accepted_tokens_total": self.accepted,
         }
+        status[f'mirage_num_requests_total{{model_name="{MODEL}"}}'] = self.count
         for what, v in (
             ("prompt", self.prompt_tokens),
             ("cached", self.cached),
@@ -106,7 +114,9 @@ class Engine:
         return "".join(f"{k} {v}\n" for k, v in status.items()).encode()
 
     def generate(self, req, prompt, send, progress):
-        limit = int(req.get("max_completion_tokens", req.get("max_tokens", 1024)))
+        limit = int(
+            option(req, "max_completion_tokens", option(req, "max_tokens", 1024))
+        )
         size = len(prompt.ids)
         if limit <= 0 or size >= self.model.capacity:
             raise ValueError("empty generation budget or prompt exceeds context")
@@ -164,8 +174,7 @@ class Engine:
             delta = parser.push(tok)
             if delta:
                 send(delta, None, None)
-            else:
-                progress("decode")
+            progress("decode")
             if parser.stopped:
                 reason = "stop"
                 break
@@ -174,11 +183,24 @@ class Engine:
             send(tail, None, None)
         if parser.calls and reason == "stop":
             reason = "tool_calls"
+        if parser.call and reason == "stop":
+            raise OutputError("model ended within a tool call")
+        if len(self.model.history) > size:
+            self.model.save()
         send({}, reason, usage)
+
+
+class ServingServer(ThreadingHTTPServer):
+    def service_actions(self):
+        # ExitStack and ExecStopPost release surviving ranks on transport loss.
+        # A separate, restartable image worker is not part of this quorum.
+        if not self.engine.healthy:
+            raise WorkerError("a pipeline stage is unavailable")
 
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "MirageK31"
+    timeout = 30
 
     def log_message(self, *_):
         pass
@@ -284,7 +306,7 @@ class Handler(BaseHTTPRequestHandler):
             n = int(self.headers.get("Content-Length", -1))
             if not 0 < n <= 128 << 20:
                 raise ValueError("invalid request length")
-            req = json.loads(self.rfile.read(n))
+            req = json.loads(self.rfile.read(n), parse_constant=reject_constant)
             if not isinstance(req, dict):
                 raise TypeError("expected JSON object")
             anthropic = path.startswith("/v1/messages")
@@ -292,7 +314,7 @@ class Handler(BaseHTTPRequestHandler):
                 req = anthropic_to_openai_request(
                     req, override_model=MODEL, preserve_images=True
                 )
-            if req.get("n", 1) != 1:
+            if option(req, "n", 1) != 1:
                 raise ValueError("only n=1 is supported")
             prompt = Prompt(engine.tok, req, engine.vision)
             if path.endswith("count_tokens"):
@@ -311,7 +333,12 @@ class Handler(BaseHTTPRequestHandler):
                 if not engine.healthy:
                     self.error(503, "Kimi worker unavailable")
                     return
-                self.chat(req, prompt, anthropic)
+                try:
+                    self.chat(req, prompt, anthropic)
+                except FloatingPointError:
+                    if engine.model.history:
+                        engine.model.reset()
+                    raise
             finally:
                 engine.lock.release()
         except (
@@ -323,12 +350,16 @@ class Handler(BaseHTTPRequestHandler):
             AttributeError,
         ) as exc:
             self.error(400, str(exc))
-        except (ConnectionError, TimeoutError):
-            if not engine.healthy:
-                engine.model.healthy = False
-        except (RuntimeError, EOFError, OSError) as exc:
+        except OutputError as exc:
+            self.error(502, str(exc))
+        except (VisionError, FloatingPointError) as exc:
+            self.error(503, str(exc))
+        except WorkerError as exc:
             engine.model.healthy = False
             self.error(503, str(exc))
+        except OSError:
+            # Worker pipes convert transport failures before they reach here.
+            return
 
     def chat(self, req, prompt, anthropic):
         cid = "chatcmpl-" + uuid.uuid4().hex
@@ -429,8 +460,10 @@ def main():
                 )
             )
         )
-        vision = stack.enter_context(closing(Vision(args.root)))
-        server = stack.enter_context(ThreadingHTTPServer((host, int(port)), Handler))
+        vision = stack.enter_context(
+            closing(Vision(args.root, args.containers[0] if args.containers else None))
+        )
+        server = stack.enter_context(ServingServer((host, int(port)), Handler))
         server.key = key
         server.engine = Engine(tokenizer, model, vision)
         print(f"{MODEL} ready, capacity={args.context} draft={args.dflash}", flush=True)

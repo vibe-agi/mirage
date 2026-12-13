@@ -5,12 +5,23 @@ import base64
 import io
 import json
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
 
 def smoke(url, key, cases):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def drafts():
+        req = urllib.request.Request(
+            url.rstrip("/") + "/metrics", headers={"Authorization": "Bearer " + key}
+        )
+        with opener.open(req, timeout=10) as r:
+            for line in r:
+                if line.startswith(b"mirage_k31_draft_tokens_total "):
+                    return int(line.split()[1])
+        raise RuntimeError("Kimi draft metrics missing")
 
     def post(path, **data):
         req = urllib.request.Request(
@@ -44,6 +55,7 @@ def smoke(url, key, cases):
         msg = messages("What is the capital of France? Answer in one word.")
         count = post("messages/count_tokens", messages=msg)["input_tokens"]
         replies = []
+        before = drafts()
         for spec in (False, False, True):
             res = post(
                 "chat/completions", messages=msg, max_tokens=18, speculative=spec
@@ -51,20 +63,67 @@ def smoke(url, key, cases):
             answer = res["choices"][0]
             usage = res["usage"]
             print("speculation", spec, answer, usage, flush=True)
-            assert usage["prompt_tokens"] == count
+            if not (usage["prompt_tokens"] == count):
+                raise RuntimeError(
+                    "smoke check failed: usage['prompt_tokens'] == count"
+                )
             replies.append(answer)
-        assert replies[0] == replies[1] == replies[2]
-        assert "paris" in answer["message"]["content"].lower()
-        assert usage["prompt_tokens_details"]["cached_tokens"] == count - 1
+        if drafts() <= before:
+            raise RuntimeError("DFlash2 did not propose any tokens")
+        if not (replies[0] == replies[1] == replies[2]):
+            raise RuntimeError(
+                "smoke check failed: replies[0] == replies[1] == replies[2]"
+            )
+        if not ("paris" in answer["message"]["content"].lower()):
+            raise RuntimeError(
+                "smoke check failed: 'paris' in answer['message']['content'].lower()"
+            )
+        if not (usage["prompt_tokens_details"]["cached_tokens"] == count - 1):
+            raise RuntimeError(
+                "smoke check failed: usage['prompt_tokens_details']['cached_tokens'] == count - 1"
+            )
         events = post("messages", messages=msg, max_tokens=18, stream=True)
-        assert events[-1]["type"] == "message_stop"
+        if not (events[-1]["type"] == "message_stop"):
+            raise RuntimeError(
+                "smoke check failed: events[-1]['type'] == 'message_stop'"
+            )
         text = "".join(e.get("delta", {}).get("text", "") for e in events)
         print("Anthropic", text)
-        assert text == answer["message"]["content"]
+        if not (text == answer["message"]["content"]):
+            raise RuntimeError(
+                "smoke check failed: text == answer['message']['content']"
+            )
 
     if "image" in cases:
         from PIL import Image
 
+        damaged = io.BytesIO()
+        Image.new("RGB", (56, 56), "red").save(damaged, format="JPEG")
+        try:
+            post(
+                "messages",
+                messages=messages(
+                    [
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "image/jpeg",
+                                "data": base64.b64encode(
+                                    damaged.getvalue()[:-8]
+                                ).decode(),
+                            },
+                        }
+                    ]
+                ),
+                max_tokens=1,
+            )
+        except urllib.error.HTTPError as exc:
+            if exc.code != 400:
+                raise
+            print("truncated JPEG rejected before generation", flush=True)
+        else:
+            raise RuntimeError("accepted damaged image")
         for color in ("red", "blue"):
             buf = io.BytesIO()
             Image.new("RGB", (56, 56), color).save(buf, format="PNG")
@@ -85,10 +144,16 @@ def smoke(url, key, cases):
                 ]
             )
             response = post("messages", messages=query, max_tokens=20)
+            if color == "blue" and response["usage"]["cache_read_input_tokens"] > 7:
+                raise RuntimeError("reused changed visual rows")
             print("image", color, response["content"], response["usage"], flush=True)
-            assert (
-                color in "".join(b.get("text", "") for b in response["content"]).lower()
-            )
+            if not (
+                color
+                in "".join(b.get("text", "") for b in response["content"]).lower()
+            ):
+                raise RuntimeError(
+                    "smoke check failed: color in ''.join((b.get('text', '') for b in response['content'])).lower()"
+                )
 
     if "tool" in cases:
         fn = {
@@ -110,8 +175,12 @@ def smoke(url, key, cases):
         )
         print("tool", response["content"], response["stop_reason"], flush=True)
         tool = next(b for b in response["content"] if b["type"] == "tool_use")
-        assert response["stop_reason"] == "tool_use" and tool["name"] == "add"
-        assert tool["input"] == {"a": 2, "b": 3}
+        if not (response["stop_reason"] == "tool_use" and tool["name"] == "add"):
+            raise RuntimeError(
+                "smoke check failed: response['stop_reason'] == 'tool_use' and tool['name'] == 'add'"
+            )
+        if not (tool["input"] == {"a": 2, "b": 3}):
+            raise RuntimeError("smoke check failed: tool['input'] == {'a': 2, 'b': 3}")
         dialogue = [
             *query,
             {"role": "assistant", "content": response["content"]},
@@ -124,7 +193,10 @@ def smoke(url, key, cases):
         ]
         response = post("messages", tools=[fn], messages=dialogue, max_tokens=38)
         print("result", response["content"], response["usage"], flush=True)
-        assert any("5" in b.get("text", "") for b in response["content"])
+        if not (any("5" in b.get("text", "") for b in response["content"])):
+            raise RuntimeError(
+                "smoke check failed: any(('5' in b.get('text', '') for b in response['content']))"
+            )
 
 
 if __name__ == "__main__":

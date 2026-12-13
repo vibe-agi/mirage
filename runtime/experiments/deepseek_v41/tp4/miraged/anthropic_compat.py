@@ -120,6 +120,28 @@ def openai_error_to_anthropic(status_code: int, raw_body: bytes | str) -> dict[s
     return {"type": "error", "error": {"type": atype, "message": msg}}
 
 
+def _image_content(parts: list[Any], *, error: bool = False) -> list[dict[str, Any]]:
+    """Preserve image positions and use the same text joins as a plain tool result."""
+    blocks: list[dict[str, Any]] = []
+    for item in parts:
+        if isinstance(item, dict) and item.get("type") == "image":
+            blocks.append(item)
+            continue
+        text = _flatten_text_blocks([item])
+        if not text:
+            continue
+        if blocks and blocks[-1]["type"] == "text":
+            blocks[-1]["text"] += "\n" + text
+        else:
+            blocks.append({"type": "text", "text": text})
+    if error:
+        if not blocks or blocks[0]["type"] != "text":
+            blocks.insert(0, {"type": "text", "text": "[ERROR]"})
+        elif not blocks[0]["text"].startswith("[ERROR]"):
+            blocks[0]["text"] = "[ERROR] " + blocks[0]["text"]
+    return blocks
+
+
 def anthropic_to_openai_request(
     req: dict[str, Any],
     *,
@@ -197,12 +219,7 @@ def anthropic_to_openai_request(
                     if preserve_images and isinstance(t_content, list) and any(
                         isinstance(item, dict) and item.get("type") == "image" for item in t_content
                     ):
-                        blocks = [{"type": "text", "text": "[ERROR]"}] if blk.get("is_error") else []
-                        for item in t_content:
-                            if isinstance(item, dict) and item.get("type") == "image":
-                                blocks.append(item)
-                            else:
-                                blocks.append({"type": "text", "text": _flatten_text_blocks([item])})
+                        blocks = _image_content(t_content, error=bool(blk.get("is_error")))
                         tool_msgs.append({"role": "tool", "tool_call_id": str(blk.get("tool_use_id") or ""),
                                           "content": blocks})
                         continue
@@ -242,10 +259,7 @@ def anthropic_to_openai_request(
             messages.extend(tool_msgs)
             if user_text_parts or not tool_msgs:
                 if preserve_images and any(isinstance(part, dict) for part in user_text_parts):
-                    messages.append({"role": role, "content": [
-                        part if isinstance(part, dict) else {"type": "text", "text": part}
-                        for part in user_text_parts
-                    ]})
+                    messages.append({"role": role, "content": _image_content(user_text_parts)})
                 else:
                     messages.append({"role": role, "content": "\n".join(user_text_parts)})
 

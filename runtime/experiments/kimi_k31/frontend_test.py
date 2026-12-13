@@ -2,20 +2,25 @@
 
 import argparse
 import base64
+import importlib.util
 import io
 import json
 import secrets
+import sys
 import threading
+import time
 import unittest
 import urllib.request
 from array import array
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from chat import Prompt, Reply
+from chat import OutputError, Prompt, Reply
 from pipeline import HIDDEN, Pipeline
 from serve import Engine, Handler, ThreadingHTTPServer, anthropic_to_openai_request
 from tokenizer import CLOSE, END, OPEN, SEP, Tokenizer
+from vision import VisionError
+from worker_pipe import WorkerError, WorkerPipe
 
 
 class Bytes:
@@ -34,6 +39,9 @@ class Worker:
         self.pos = 0
         self.snaps = {}
         self.p = SimpleNamespace(poll=lambda: None)
+
+    def abort(self):
+        pass
 
     def close(self):
         pass
@@ -184,6 +192,106 @@ class Checks(unittest.TestCase):
         self.assertEqual("".join(d.get("content", "") for d in deltas), "xyz")
         self.assertEqual("".join(d.get("reasoning_content", "") for d in deltas), "文")
 
+    def test_pipe_failure_is_not_a_client_disconnect(self):
+        p = self.model
+        failure = patch.object(p.stages[1], "forward", side_effect=BrokenPipeError())
+        with failure, self.assertRaises(WorkerError):
+            p.prefill([1, 2, 3, 4, 5])
+        self.assertFalse(p.healthy)
+        self.assertEqual(p.history, [])
+        with self.assertRaises(WorkerError):
+            p.forward([1])
+
+    def test_no_reply_timeout(self):
+        pipe = WorkerPipe([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            with self.assertRaises(WorkerError):
+                pipe.line(time.monotonic() + 0.05)
+        finally:
+            pipe.abort()
+            pipe.close()
+
+    def test_failed_verify_resets_all_ranks(self):
+        p = self.model
+        p.prefill([3, 4, 5])
+        run = p.stages[-1].forward
+
+        def invalid(*args):
+            run(*args)
+            return array("f", [float("nan")]).tobytes()
+
+        failure = patch.object(p.stages[-1], "forward", side_effect=invalid)
+        with failure, self.assertRaises(FloatingPointError):
+            p.verify(6, 5, [])
+        self.assertTrue(p.healthy)
+        self.assertEqual([s.pos for s in p.stages], [0] * 4)
+        self.assertFalse(p.checkpoints)
+        self.assertFalse(p.history)
+        self.assertEqual(p.prefill([1, 2, 3])[0], 0)
+
+    def test_invalid_generated_calls(self):
+        for raw in (b"{}", b"NaN", b"Infinity", b"1e500", b"{oops"):
+            r = Reply(self.tok)
+            args = [
+                OPEN,
+                *b'call tool="x"',
+                SEP,
+                OPEN,
+                *b'argument key="a" type="number"',
+                SEP,
+                *raw,
+                CLOSE,
+                *b"argument",
+                SEP,
+                CLOSE,
+                *b"call",
+                SEP,
+            ]
+            if raw == b"{}":
+                args = [OPEN, *b"call", SEP]
+            with self.assertRaises(OutputError):
+                for tok in args:
+                    r.push(tok)
+            self.assertEqual(r.calls, 0)
+
+    def test_developer_and_tool_prefix(self):
+        tools = [
+            {"type": "function", "function": {"name": v}} for v in ("first", "other")
+        ]
+        req = {"messages": [{"role": "developer", "content": "hi"}], "tools": tools}
+        ordinary = Prompt(self.tok, req)
+        req["tool_choice"] = tools[1]
+        specific = Prompt(self.tok, req)
+        root = ordinary.marks[0]
+        self.assertEqual(specific.ids[:root], ordinary.ids[:root])
+        self.assertEqual(specific.reply([]).call[0], "other")
+        img = {"type": "image"}
+        request = anthropic_to_openai_request(
+            {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            "one",
+                            "two",
+                            img,
+                            {
+                                "type": "tool_result",
+                                "is_error": True,
+                                "content": ["[ERROR] err", "more", img],
+                            },
+                        ],
+                    }
+                ]
+            },
+            preserve_images=True,
+        )
+        self.assertEqual(
+            request["messages"][0]["content"][0]["text"], "[ERROR] err\nmore"
+        )
+        self.assertEqual(request["messages"][1]["content"][0]["text"], "one\ntwo")
+
+    @unittest.skipUnless(importlib.util.find_spec("PIL"), "image test requires Pillow")
     def test_media(self):
         from PIL import Image
 
@@ -241,11 +349,12 @@ class Checks(unittest.TestCase):
             t = threading.Thread(target=server.serve_forever, daemon=True)
             t.start()
 
-            def request(path, stream=False):
+            def request(path, stream=False, **kw):
                 payload = {
                     "messages": [{"role": "user", "content": "x"}],
                     "max_tokens": 5,
                     "stream": stream,
+                    **kw,
                 }
                 q = urllib.request.Request(
                     f"http://127.0.0.1:{server.server_port}/v1/" + path,
@@ -267,10 +376,49 @@ class Checks(unittest.TestCase):
             self.model.prefill = start
             try:
                 count = json.loads(request("messages/count_tokens"))["input_tokens"]
+                if importlib.util.find_spec("PIL"):
+                    from PIL import Image
+
+                    b = io.BytesIO()
+                    Image.new("RGB", (84, 56), "red").save(b, format="JPEG")
+
+                    def image(data):
+                        return [
+                            {
+                                "role": "user",
+                                "content": [
+                                    {
+                                        "type": "image",
+                                        "source": {
+                                            "type": "base64",
+                                            "data": base64.b64encode(data).decode(),
+                                        },
+                                    }
+                                ],
+                            }
+                        ]
+
+                    with self.assertRaises(urllib.error.HTTPError) as caught:
+                        request("messages", messages=image(b.getvalue()[:-8]))
+                    self.assertEqual(caught.exception.code, 400)
+                    vision.image = lambda *_: (_ for _ in ()).throw(VisionError("OOM"))
+                    with self.assertRaises(urllib.error.HTTPError) as caught:
+                        request("messages", messages=image(b.getvalue()))
+                    self.assertEqual(caught.exception.code, 503)
+                    self.assertTrue(server.engine.healthy)
                 reply = json.loads(request("messages"))
                 self.assertEqual(reply["content"][0]["text"], "ABCDE")
                 self.assertEqual(reply["usage"]["input_tokens"], count)
-                chat = json.loads(request("chat/completions"))
+                chat = json.loads(
+                    request(
+                        "chat/completions",
+                        n=None,
+                        temperature=None,
+                        max_completion_tokens=None,
+                        top_k=None,
+                        top_p=None,
+                    )
+                )
                 self.assertEqual(
                     chat["usage"]["prompt_tokens_details"]["cached_tokens"], count - 1
                 )
