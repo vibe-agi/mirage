@@ -1,0 +1,3223 @@
+// Mirage Kimi K3.1 Pro V2 Native 4-Rank TP4 + EP4 + DCP4 Engine.
+//
+// Highlights:
+//   - Full 1,048,576 (1M) context in TP4+EP4 via DCP=4 zero-duplication FP8 MLA KV + FP8 Indexer (~4.56 GiB/rank).
+//   - Balanced memory across all 4 ranks (vocab-sharded embed/lm_head + TP4 W4A16 DFlash2 -> ~15 GiB free/rank at 1M).
+//   - Megatron column-sharded o_proj / shared_down / expand / mlp_down + local EP4 sum (up to 16x less RDMA).
+//   - Split-K streaming Tensor Core GEMV (Q8, BF16, Q6) + 16 KB SMEM-LUT JANGT experts.
+//   - Zero-copy speculative KDA (kda_conv_span + kda_recurrent_span + kda_stash -> 0 MB KDA state copies).
+//   - Single CUDA Graph capture for 1-token AR decode AND full 5-token DFlash2 verify+stash+append+propose.
+//   - Fast cold prefill: W8A8/BF16 single-pass TC, 1x MMA SMEM-LUT JANGT MoE, Chunk-64 WY KDA,
+//     FlashMLA FP8, and dual-rail split-relay bulk RDMA.
+#include "v2_prefill.cuh"
+#include "v2_dflash.cuh"
+#include "v2_rdma.hpp"
+#include "mirage/backends/glm53_flash/kda.h"
+#include "mirage/backends/glm53_flash/media_core.h"
+#include "rdma_idle_gate.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
+#include <sstream>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+namespace mirage::k31::v2 {
+namespace {
+
+namespace tp = mirage::tp2_serving;
+using Blob = std::vector<std::byte>;
+
+constexpr int blocks_for(int layer) { return (layer + 11) / 12; }
+constexpr int kFullFrame = (blocks_for(kLayers) + 1) * kHidden;  // 9 * 7168
+constexpr int kNumKdaLayers = 69;
+constexpr int kKdaRecElems = kLocalHeads * kDim * kDim;          // 24 * 128 * 128
+constexpr int kKdaConvElems = 3 * kLocalWide * 4;                // 3 * 3072 * 4
+constexpr size_t kKdaStateBytes = kKdaRecElems * sizeof(float) + kKdaConvElems * sizeof(BF);
+constexpr size_t kPrefillWsBytes = 1792ull << 20;                // 1.75 GiB prefill workspace (N=4096!)
+
+inline int tap_index_at(int layer) {
+  for (int i = 0; i < kNumTaps; ++i)
+    if (kTapLayers[i] == layer) return i;
+  return -1;
+}
+
+std::string layer_shard_path(const std::string& dir, int layer) {
+  std::ostringstream os;
+  os << dir << "/model-" << std::setw(5) << std::setfill('0') << (layer + 1) << "-of-00096.safetensors";
+  return os.str();
+}
+
+std::string layer_prefix(int layer) {
+  return "language_model.model.layers." + std::to_string(layer) + ".";
+}
+
+// ---------------------------------------------------------------------------
+// Zero-waste GPU Arena & Shard Loader
+// ---------------------------------------------------------------------------
+struct V2Arena {
+  std::vector<void*> ptrs;
+  V2Arena() = default;
+  V2Arena(const V2Arena&) = delete;
+  ~V2Arena() {
+    for (void* p : ptrs) cudaFree(p);
+  }
+  template <class T = float>
+  T* alloc(size_t n) {
+    void* p = nullptr;
+    ck(cudaMalloc(&p, n * sizeof(T)), "V2Arena::alloc");
+    ptrs.push_back(p);
+    return static_cast<T*>(p);
+  }
+  template <class C>
+  auto upload(const C& host) {
+    using T = typename C::value_type;
+    T* d = alloc<T>(host.size());
+    ck(cudaMemcpy(d, host.data(), host.size() * sizeof(T), cudaMemcpyHostToDevice), "V2Arena::upload");
+    return d;
+  }
+};
+
+struct V2Shard {
+  Reader r;
+  V2Arena& arena;
+  uint8_t* gpu = nullptr;
+  size_t raw_bytes = 0;
+  size_t live_bytes = 0;
+  std::string root;
+
+  struct SkipSpan { size_t start, end; };
+  std::vector<SkipSpan> skips;
+  std::map<size_t, size_t> aliases;
+
+  size_t map_offset(size_t orig) const {
+    if (auto it = aliases.find(orig); it != aliases.end()) orig = it->second;
+    size_t dropped = 0;
+    for (const auto& sp : skips) {
+      if (sp.end <= orig) dropped += (sp.end - sp.start);
+      else if (sp.start <= orig) throw std::runtime_error("accessed skipped tensor offset");
+      else break;
+    }
+    return orig - dropped;
+  }
+
+  V2Shard(V2Arena& a, const std::string& path, std::string prefix,
+          const std::set<std::string>& skip_suffixes = {}, bool skip_ep_experts = false)
+      : r(path), arena(a), root(std::move(prefix)) {
+    std::ifstream f(path, std::ios::binary);
+    uint64_t hlen = 0;
+    f.read(reinterpret_cast<char*>(&hlen), 8);
+    const auto fsize = std::filesystem::file_size(path);
+    if (!f || hlen >= fsize - 8)
+      throw std::runtime_error("bad safetensors header: " + path);
+    f.seekg(static_cast<std::streamoff>(hlen + 8));
+    raw_bytes = fsize - hlen - 8;
+
+    std::vector<SkipSpan> raw_skips;
+    for (const auto& suf : skip_suffixes) {
+      std::string key = root + suf;
+      if (r.has(key)) {
+        const auto& info = r.info(key);
+        raw_skips.push_back({info.data_begin, info.data_end});
+      }
+    }
+    if (skip_ep_experts) {
+      const std::string ep = root + "block_sparse_moe.experts.";
+      auto add_skip = [&](const std::string& k) {
+        if (r.has(k)) {
+          const auto& info = r.info(k);
+          raw_skips.push_back({info.data_begin, info.data_end});
+        }
+      };
+      add_skip(ep + "jt_kbits");
+      for (int e = 0; e < kLocalExperts; ++e) {
+        const std::string stem = ep + std::to_string(e) + ".";
+        for (const char* w : {"w1", "w2", "w3"}) {
+          add_skip(stem + w + ".jt_packed");
+          add_skip(stem + w + ".jt_scale");
+          add_skip(stem + w + ".jt_inv_dpre");
+        }
+      }
+    }
+    std::sort(raw_skips.begin(), raw_skips.end(),
+              [](const SkipSpan& x, const SkipSpan& y) { return x.start < y.start; });
+    size_t dropped = 0;
+    for (const auto& sp : raw_skips) {
+      if (sp.end <= sp.start || sp.end > raw_bytes)
+        throw std::runtime_error("invalid skip span in " + path);
+      if (!skips.empty() && sp.start < skips.back().end)
+        throw std::runtime_error("overlapping skip spans in " + path);
+      skips.push_back(sp);
+      dropped += (sp.end - sp.start);
+    }
+
+    live_bytes = raw_bytes - dropped;
+    gpu = arena.alloc<uint8_t>(live_bytes);
+    size_t written = 0;
+    const size_t data_base = static_cast<size_t>(hlen + 8);
+    // Read ONLY live (non-skipped) contiguous spans via seekg -> 15x faster when skipping EP4 experts!
+    std::vector<char> buf(std::min<size_t>(live_bytes, 32u << 20));
+    size_t pos = 0;
+    auto copy_span = [&](size_t s0, size_t s1) {
+      if (s1 <= s0) return;
+      f.seekg(static_cast<std::streamoff>(data_base + s0));
+      size_t rem = s1 - s0;
+      while (rem > 0) {
+        size_t take = std::min(rem, buf.size());
+        if (!f.read(buf.data(), static_cast<std::streamsize>(take)))
+          throw std::runtime_error("short read: " + path);
+        ck(cudaMemcpy(gpu + written, buf.data(), take, cudaMemcpyHostToDevice), "shard H2D");
+        written += take;
+        rem -= take;
+      }
+    };
+    for (const auto& sp : skips) {
+      copy_span(pos, sp.start);
+      pos = sp.end;
+    }
+    copy_span(pos, raw_bytes);
+    if (written != live_bytes)
+      throw std::runtime_error("incomplete shard copy: " + path);
+    int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd >= 0) {
+      posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+      ::close(fd);
+    }
+  }
+
+  bool has(const std::string& name) const { return r.has(root + name); }
+
+  template <class T>
+  const T* get(const std::string& name, std::vector<int64_t> shape) const {
+    const char* dtype = std::is_same_v<T, BF>         ? "BF16"
+                        : std::is_same_v<T, __half>   ? "F16"
+                        : std::is_same_v<T, float>    ? "F32"
+                        : std::is_same_v<T, uint32_t> ? "I32"
+                        : std::is_same_v<T, int8_t>   ? "I8"
+                                                      : "U8";
+    std::string key = root + name;
+    check(r, key, dtype, std::move(shape), sizeof(T));
+    const auto& entry = r.info(key);
+    size_t off = map_offset(entry.data_begin);
+    if (off + entry.nbytes() > live_bytes)
+      throw std::runtime_error("mapped tensor OOB: " + key);
+    return reinterpret_cast<const T*>(gpu + off);
+  }
+};
+
+struct TpExpertDesc {
+  uint32_t q;
+  uint32_t w1_stride;
+  uint32_t w2_stride;
+  uint32_t pad;
+  uint64_t w1_words_off;
+  uint64_t w1_sc_off;
+  uint64_t w1_inv_off;
+  uint64_t w3_words_off;
+  uint64_t w3_sc_off;
+  uint64_t w2_words_off;
+  uint64_t w2_sc_off;
+  uint64_t w2_inv_off;
+};
+
+struct TpLayerFileHeader {
+  uint64_t magic;
+  uint32_t version;
+  uint32_t layer;
+  uint32_t rank;
+  uint32_t num_experts;
+  uint32_t local_inter;
+  uint32_t latent;
+  uint64_t payload_bytes;
+  uint64_t payload_fnv1a64;
+};
+
+static_assert(sizeof(TpExpertDesc) == 80);
+static_assert(sizeof(TpLayerFileHeader) == 48);
+
+const V2Expert* load_tp4_experts(V2Arena& arena, const std::string& path, int layer, int rank,
+                                 const int8_t* gu, const int8_t* dn_quarter) {
+  std::ifstream f(path, std::ios::binary);
+  if (!f) throw std::runtime_error("failed to open TP4 expert pack: " + path);
+  TpLayerFileHeader hdr{};
+  if (!f.read(reinterpret_cast<char*>(&hdr), sizeof(hdr)))
+    throw std::runtime_error("short TP4 expert header: " + path);
+  constexpr uint64_t kMagic = 0x345054325631334BULL;
+  if (hdr.magic != kMagic || hdr.version != 1 || int(hdr.layer) != layer || int(hdr.rank) != rank ||
+      int(hdr.num_experts) != kExperts || int(hdr.local_inter) != kLocalInter ||
+      int(hdr.latent) != kLatent)
+    throw std::runtime_error("TP4 expert header mismatch: " + path);
+
+  std::array<TpExpertDesc, kExperts> descs{};
+  if (!f.read(reinterpret_cast<char*>(descs.data()),
+              static_cast<std::streamsize>(descs.size() * sizeof(TpExpertDesc))))
+    throw std::runtime_error("short TP4 expert descs: " + path);
+
+  uint8_t* gpu = arena.alloc<uint8_t>(hdr.payload_bytes + 64);
+  ck(cudaMemset(gpu + hdr.payload_bytes, 0, 64), "tp4 exp tail zero");
+  std::vector<char> buf(std::min<size_t>(hdr.payload_bytes, 64u << 20));
+  for (size_t off = 0; off < hdr.payload_bytes; off += buf.size()) {
+    size_t take = std::min<size_t>(hdr.payload_bytes - off, buf.size());
+    if (!f.read(buf.data(), static_cast<std::streamsize>(take)))
+      throw std::runtime_error("short TP4 expert payload: " + path);
+    ck(cudaMemcpy(gpu + off, buf.data(), take, cudaMemcpyHostToDevice), "tp4 exp H2D");
+  }
+  int fd = ::open(path.c_str(), O_RDONLY);
+  if (fd >= 0) { posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED); ::close(fd); }
+
+  std::vector<V2Expert> host;
+  host.reserve(kExperts);
+  for (int e = 0; e < kExperts; ++e) {
+    const auto& d = descs[e];
+    Rate rt{static_cast<int>(d.q)};
+    V2Compressed w1{rt, static_cast<int>(d.w1_stride),
+                    reinterpret_cast<const uint32_t*>(gpu + d.w1_words_off),
+                    reinterpret_cast<const __half*>(gpu + d.w1_sc_off),
+                    reinterpret_cast<const __half*>(gpu + d.w1_inv_off),
+                    gu};
+    V2Compressed w3{rt, static_cast<int>(d.w1_stride),
+                    reinterpret_cast<const uint32_t*>(gpu + d.w3_words_off),
+                    reinterpret_cast<const __half*>(gpu + d.w3_sc_off),
+                    reinterpret_cast<const __half*>(gpu + d.w1_inv_off),
+                    gu};
+    V2Compressed w2{rt, static_cast<int>(d.w2_stride),
+                    reinterpret_cast<const uint32_t*>(gpu + d.w2_words_off),
+                    reinterpret_cast<const __half*>(gpu + d.w2_sc_off),
+                    reinterpret_cast<const __half*>(gpu + d.w2_inv_off),
+                    dn_quarter};
+    host.push_back({w1, w2, w3});
+  }
+  return arena.upload(host);
+}
+
+// ---------------------------------------------------------------------------
+// Weight Structures
+// ---------------------------------------------------------------------------
+struct V2Linear {
+  const int8_t* w8 = nullptr;
+  const __half* sc = nullptr;
+  const BF* bf = nullptr;
+  int rows = 0, cols = 0;
+
+  V2Linear() = default;
+  V2Linear(const V2Shard& f, const std::string& key, int out, int in) : rows(out), cols(in) {
+    if (f.has(key + ".q8_weight")) {
+      w8 = f.get<int8_t>(key + ".q8_weight", {rows, cols});
+      sc = f.get<__half>(key + ".q8_scale", {rows});
+    } else {
+      bf = f.get<BF>(key + ".weight", {rows, cols});
+    }
+  }
+  static V2Linear sliced(const V2Shard& f, const std::string& key, int full_out, int in, int rank) {
+    V2Linear v(f, key, full_out, in);
+    const int loc = full_out / kWorld;
+    const size_t r0 = static_cast<size_t>(rank) * loc;
+    if (v.w8) {
+      v.w8 += r0 * in;
+      v.sc += r0;
+    } else {
+      v.bf += r0 * in;
+    }
+    v.rows = loc;
+    return v;
+  }
+  void gemv_bf(const BF* x_bf, long long ldx, int n, void* y, long long ldy, bool out_f32, bool add,
+               cudaStream_t s) const {
+    bf16_gemv(x_bf, ldx, n, cols, bf, rows, y, ldy, out_f32, add, s);
+  }
+  void gemv(const BF* x_bf, const __half* x_f16, long long ldx, int n, void* y, long long ldy,
+            bool out_f32, bool add, cudaStream_t s) const {
+    if (w8) q8_gemv(x_f16, ldx, n, cols, w8, sc, rows, y, ldy, out_f32, add, s);
+    else bf16_gemv(x_bf, ldx, n, cols, bf, rows, y, ldy, out_f32, add, s);
+  }
+  bool gemv_stage(const BF* x_bf, const __half* x_f16, long long ldx, int n, BF* own_y, long long ldy,
+                  bool add, V2RdmaRing& ring, cudaStream_t s) const {
+    if (w8) return q8_gemv_stage(x_f16, ldx, n, cols, w8, sc, rows, own_y, ldy, add, ring, s);
+    return bf16_gemv_stage(x_bf, ldx, n, cols, bf, rows, own_y, ldy, add, ring, s);
+  }
+  void gemv_slice(const BF* x_bf, const __half* x_f16, long long ldx, int n,
+                  int row_off, int row_cnt, void* y, long long ldy,
+                  bool out_f32, bool add, cudaStream_t s) const {
+    void* y_off = out_f32 ? static_cast<void*>(static_cast<float*>(y) + row_off)
+                          : static_cast<void*>(static_cast<BF*>(y) + row_off);
+    if (w8)
+      q8_gemv(x_f16, ldx, n, cols, w8 + static_cast<size_t>(row_off) * cols, sc + row_off,
+              row_cnt, y_off, ldy, out_f32, add, s);
+    else
+      bf16_gemv(x_bf, ldx, n, cols, bf + static_cast<size_t>(row_off) * cols,
+                row_cnt, y_off, ldy, out_f32, add, s);
+  }
+  void gemm(const PrefillBlas& blas, PrefillWorkspace ar, const BF* x, BF* y,
+            int n, int ld, bool add, cudaStream_t s,
+            const int8_t* pre_xq = nullptr, const float* pre_xsc = nullptr) const {
+    if (w8) blas.q8_mm(ar, w8, sc, x, y, n, rows, cols, ld, add, s, pre_xq, pre_xsc);
+    else blas.bf16_mm(ar, bf, x, y, n, rows, cols, ld, add, s);
+  }
+  const BF* materialize_bf16(PrefillWorkspace& ar, cudaStream_t s) const {
+    if (!w8) return bf;
+    BF* wb = ar.take<BF>(static_cast<size_t>(rows) * cols);
+    k_dequant_q8_bf16<<<dim3((cols / 16 + 255) / 256, rows), 256, 0, s>>>(w8, sc, wb, rows, cols);
+    return wb;
+  }
+};
+
+struct V2Six {
+  const uint8_t* packed = nullptr;
+  const __half* sc = nullptr;
+  const __half* bs = nullptr;
+  int rows = 0, cols = 0;
+
+  V2Six() = default;
+  V2Six(const V2Shard& f, const std::string& key, int out, int in) : rows(out), cols(in) {
+    packed = f.get<uint8_t>(key + ".q6_packed", {out, in / 4 * 3});
+    sc = f.get<__half>(key + ".q6_scale", {out, in / 64});
+    bs = f.get<__half>(key + ".q6_bias", {out, in / 64});
+  }
+  void gemv(const __half* x_f16, long long ldx, int n, void* y, long long ldy, bool out_f32, bool add,
+            cudaStream_t s) const {
+    q6_gemv(x_f16, ldx, n, cols, packed, sc, bs, rows, y, ldy, out_f32, add, s);
+  }
+  void gemm(const PrefillBlas& blas, PrefillWorkspace ar, const BF* x, BF* y,
+            int n, bool add, cudaStream_t s) const {
+    blas.q6_mm(ar, packed, sc, bs, x, y, n, rows, cols, add, s);
+  }
+};
+
+struct V2ResWeights {
+  const BF *proj = nullptr, *norm = nullptr, *gamma = nullptr;
+  V2ResWeights() = default;
+  V2ResWeights(const V2Shard& f, const std::string& res_name, const std::string& ln_name)
+      : proj(f.get<BF>(res_name + "_proj.weight", {1, kHidden})),
+        norm(f.get<BF>(res_name + "_norm.weight", {kHidden})),
+        gamma(f.get<BF>(ln_name + ".weight", {kHidden})) {}
+};
+
+struct V2KdaLayer {
+  V2Linear q, k, v, b, fa, fb, g, o;
+  const float *alog = nullptr, *dt = nullptr, *o_norm = nullptr;
+  const BF *conv_q = nullptr, *conv_k = nullptr, *conv_v = nullptr;
+  BF* conv_w = nullptr;       // Concatenated [3 * kLocalWide][4] BF16 for single-launch kda_conv_span!
+  float* state = nullptr;     // [24][128][128] FP32
+  BF* conv_state = nullptr;   // [3*3072][4] BF16
+  int kda_idx = -1;
+
+  V2KdaLayer(const V2Shard& base, const V2Shard& col, int rank, int idx) : kda_idx(idx) {
+    std::string a = "self_attn.";
+    q = V2Linear(base, a + "q_proj", kLocalWide, kHidden);
+    k = V2Linear(base, a + "k_proj", kLocalWide, kHidden);
+    v = V2Linear(base, a + "v_proj", kLocalWide, kHidden);
+    b = V2Linear(base, a + "b_proj", kLocalHeads, kHidden);
+    fa = V2Linear(base, a + "f_a_proj", kDim, kHidden);
+    fb = V2Linear(base, a + "f_b_proj", kLocalWide, kDim);
+    g = V2Linear(base, a + "g_proj", kLocalWide, kHidden);
+    o = V2Linear(col, a + "o_proj", kHidden, kLocalWide);
+    alog = base.get<float>(a + "A_log", {kDim}) + rank * kLocalHeads;
+    dt = base.get<float>(a + "dt_bias", {kLocalWide});
+    conv_q = base.get<BF>(a + "q_conv1d.weight", {kLocalWide, 1, 4});
+    conv_k = base.get<BF>(a + "k_conv1d.weight", {kLocalWide, 1, 4});
+    conv_v = base.get<BF>(a + "v_conv1d.weight", {kLocalWide, 1, 4});
+    conv_w = base.arena.alloc<BF>(3 * kLocalWide * 4);
+    ck(cudaMemcpy(conv_w, conv_q, kLocalWide * 4 * sizeof(BF), cudaMemcpyDeviceToDevice), "conv_w q");
+    ck(cudaMemcpy(conv_w + kLocalWide * 4, conv_k, kLocalWide * 4 * sizeof(BF), cudaMemcpyDeviceToDevice), "conv_w k");
+    ck(cudaMemcpy(conv_w + 2 * kLocalWide * 4, conv_v, kLocalWide * 4 * sizeof(BF), cudaMemcpyDeviceToDevice), "conv_w v");
+    o_norm = base.get<float>(a + "o_norm.weight", {kDim});
+    state = base.arena.alloc<float>(kKdaRecElems + kKdaConvElems / 2);
+    conv_state = reinterpret_cast<BF*>(state + kKdaRecElems);
+    ck(cudaMemset(state, 0, kKdaStateBytes), "kda zero");
+  }
+};
+
+struct V2DsaLayer {
+  V2Linear qa, qb, kva, kvb, g, o, iq, ik, iw;
+  const BF *qn = nullptr, *kvn = nullptr, *ikn = nullptr, *ikb = nullptr;
+  DsaCacheV2 cache;
+  int dsa_idx = -1;
+
+  V2DsaLayer(const V2Shard& base, const V2Shard& col, int rank, int max_ctx, int idx) : dsa_idx(idx) {
+    std::string a = "self_attn.";
+    // Row-shard replicated DSA projections across 4 TP ranks (0.00 ms RDMA via overlap, -2.2 ms decode!).
+    qa = V2Linear::sliced(base, a + "q_a_proj", kQrank, kHidden, rank);
+    qb = V2Linear(base, a + "q_b_proj", kLocalHeads * (kDim + kRope), kQrank);
+    kva = V2Linear::sliced(base, a + "kv_a_proj_with_mqa", kKvWidth, kHidden, rank);
+    kvb = V2Linear(base, a + "kv_b_proj", kLocalHeads * 2 * kDim, kCdim);
+    qn = base.get<BF>(a + "q_a_layernorm.weight", {kQrank});
+    kvn = base.get<BF>(a + "kv_a_layernorm.weight", {kCdim});
+    g = V2Linear(base, a + "g_proj", kLocalWide, kHidden);
+    o = V2Linear(col, a + "o_proj", kHidden, kLocalWide);
+    iq = V2Linear::sliced(base, a + "indexer.wq_b", kIdxDim * kIdxHeads, kQrank, rank);
+    ik = V2Linear::sliced(base, a + "indexer.wk", kIdxDim, kHidden, rank);
+    iw = V2Linear::sliced(base, a + "indexer.weights_proj", kIdxHeads, kHidden, rank);
+    ikn = base.get<BF>(a + "indexer.k_norm.weight", {kIdxDim});
+    ikb = base.get<BF>(a + "indexer.k_norm.bias", {kIdxDim});
+    cache.alloc(max_ctx);
+  }
+};
+
+struct V2DenseLayer {
+  V2Linear gate, up, down;
+  V2DenseLayer(const V2Shard& base, const V2Shard& col)
+      : gate(base, "mlp.gate_proj", kLocalDense, kHidden),
+        up(base, "mlp.up_proj", kLocalDense, kHidden),
+        down(col, "mlp.down_proj", kHidden, kLocalDense) {}
+};
+
+struct V2MoeLayer {
+  V2Linear router, compress, expand;
+  const float *bias = nullptr, *norm = nullptr;
+  const V2Expert* tables = nullptr;
+  V2Six gate, up;
+  std::optional<V2Six> down_q6;
+  V2Linear down_bf;
+
+  V2MoeLayer(const V2Shard& base, const V2Shard& col, const std::string& exp_path, int layer, int rank)
+      : router(base, "block_sparse_moe.gate", kLocalExperts, kHidden),
+        compress(base, "block_sparse_moe.routed_expert_down_proj", kLocalLatent, kHidden),
+        expand(col, "block_sparse_moe.routed_expert_up_proj", kHidden, kLocalLatent),
+        gate(base, "block_sparse_moe.shared_experts.gate_proj", kLocalShared, kHidden),
+        up(base, "block_sparse_moe.shared_experts.up_proj", kLocalShared, kHidden) {
+    const std::string sdn = "block_sparse_moe.shared_experts.down_proj";
+    if (col.has(sdn + ".q6_packed"))
+      down_q6.emplace(col, sdn, kHidden, kLocalShared);
+    else
+      down_bf = V2Linear(col, sdn, kHidden, kLocalShared);
+    bias = base.get<float>("block_sparse_moe.gate.e_score_correction_bias", {kExperts});
+    norm = base.arena.upload(floats(base.r, base.root + "block_sparse_moe.routed_expert_norm.weight",
+                                    {kLatent}, "BF16"));
+    std::string ep = "block_sparse_moe.experts.";
+    const auto* gu = base.get<int8_t>(ep + "jt_su_gu", {kLatent});
+    const auto* dn = base.get<int8_t>(ep + "jt_su_dn", {kInter}) + static_cast<size_t>(rank) * kLocalInter;
+    tables = load_tp4_experts(base.arena, exp_path, layer, rank, gu, dn);
+  }
+};
+
+struct V2Layer {
+  int layer = 0;
+  V2ResWeights before_attn, before_mlp;
+  std::optional<V2KdaLayer> kda;
+  std::optional<V2DsaLayer> dsa;
+  std::optional<V2MoeLayer> moe;
+  std::optional<V2DenseLayer> dense;
+
+  V2Layer(const V2Shard& base, const V2Shard& col, const std::string& exp_path, int l, int rank, int max_ctx,
+          int& kda_cnt, int& dsa_cnt)
+      : layer(l),
+        before_attn(base, "self_attention_res", "input_layernorm"),
+        before_mlp(base, "mlp_res", "post_attention_layernorm") {
+    if ((l + 1) % 4 == 0 || l == 92)
+      dsa.emplace(base, col, rank, max_ctx, dsa_cnt++);
+    else
+      kda.emplace(base, col, rank, kda_cnt++);
+    if (l == 0)
+      dense.emplace(base, col);
+    else
+      moe.emplace(base, col, exp_path, l, rank);
+  }
+};
+
+// ---------------------------------------------------------------------------
+// Extra Kernels for Decode/Verify & Prefill DSA
+// ---------------------------------------------------------------------------
+// 8-Warp (256-thr) KDA Gate + O-Norm!
+__global__ void __launch_bounds__(256)
+k_kda_gate_rows_bf16(const BF* att, const BF* __restrict__ gate,
+                     const float* __restrict__ gain, BF* out, __half* out_f16, int rows) {
+  glm53_pdl::wait();
+  const int r = blockIdx.y;
+  const int h = blockIdx.x * 8 + (threadIdx.x >> 5);
+  const int lane = threadIdx.x & 31;
+  if (r >= rows || h >= kLocalHeads) return;
+  const size_t base = static_cast<size_t>(r) * kLocalWide + h * kDim;
+  float vals[4], ss = 0.f;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    vals[i] = __bfloat162float(att[base + lane + 32 * i]);
+    ss = fmaf(vals[i], vals[i], ss);
+  }
+  ss = __shfl_sync(0xffffffffu, warp_sum(ss), 0);
+  float inv = rsqrtf(ss / float(kDim) + kEps);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    int col = lane + 32 * i;
+    float v = (vals[i] * inv) * gain[col] / (1.f + expf(-__bfloat162float(gate[base + col])));
+    out[base + col] = __float2bfloat16_rn(v);
+    if (out_f16) out_f16[base + col] = __float2half_rn(v);
+  }
+}
+
+__global__ void __launch_bounds__(32)
+k_advance_ar(const int* __restrict__ pred_ids, int* __restrict__ d_pos,
+             int* __restrict__ d_toks, int* __restrict__ d_n_pend,
+             int* __restrict__ d_step_out) {
+  glm53_pdl::wait();
+  if (threadIdx.x == 0) {
+    int tok = pred_ids[0];
+    d_step_out[0] = 1;
+    d_step_out[1] = tok;
+    d_toks[0] = tok;
+    *d_pos += 1;
+    *d_n_pend = 0;
+  }
+}
+
+// vparams: [max_emit (1..5), stop0 (-1 or id), stop1 (-1 or id), unused]
+__global__ void __launch_bounds__(32)
+k_advance_verify5(const int* __restrict__ pred_ids, int* __restrict__ d_pos,
+                  int* __restrict__ d_old_pos, int* __restrict__ d_toks,
+                  int* __restrict__ d_n_pend, int* __restrict__ d_n_commit,
+                  int* __restrict__ d_anchor, int* __restrict__ d_step_out,
+                  int* __restrict__ d_vstats, const int* __restrict__ d_vparams) {
+  glm53_pdl::wait();
+  if (threadIdx.x == 0) {
+    const int max_emit = d_vparams ? max(1, min(kDraftLen, d_vparams[0])) : kDraftLen;
+    const int stop0 = d_vparams ? d_vparams[1] : -1;
+    const int stop1 = d_vparams ? d_vparams[2] : -1;
+    int accepted = 0;
+    for (int i = 0; i < kDraftSteps; ++i) {
+      if (pred_ids[i] >= 0 && pred_ids[i] == d_toks[i + 1]) ++accepted;
+      else break;
+    }
+    int raw_count = accepted + 1;
+    int emit[kDraftLen];
+    for (int i = 0; i < accepted; ++i) emit[i] = d_toks[i + 1];
+    emit[accepted] = pred_ids[accepted];
+    int n_commit = 0;
+    for (int i = 0; i < raw_count && i < max_emit; ++i) {
+      int t = emit[i];
+      d_step_out[1 + n_commit++] = t;
+      if (t < 0 || (stop0 >= 0 && t == stop0) || (stop1 >= 0 && t == stop1)) break;
+    }
+    if (n_commit < 1) {
+      n_commit = 1;
+      d_step_out[1] = emit[0];
+    }
+    int last_tok = d_step_out[n_commit];
+    *d_old_pos = *d_pos;
+    *d_pos = *d_pos + n_commit;
+    *d_n_pend = n_commit;
+    *d_n_commit = n_commit;
+    *d_anchor = (last_tok >= 0 && last_tok < kVocab) ? last_tok : 0;
+    d_step_out[0] = n_commit;
+    if (d_vstats) {
+      const int acc_emit = min(accepted, n_commit - 1);
+      d_vstats[0] += 1;
+      d_vstats[1] += kDraftSteps;
+      d_vstats[2] += acc_emit;
+      d_vstats[3] += n_commit;
+    }
+  }
+}
+
+__global__ void __launch_bounds__(256)
+k_unpack_kvb_split(const int8_t* __restrict__ kvb_w, const __half* __restrict__ kvb_sc,
+                   BF* __restrict__ wk_out, BF* __restrict__ wv_out) {
+  const int h = blockIdx.z;
+  const int d = blockIdx.y;
+  const int c = (blockIdx.x * 256 + threadIdx.x) * 4;
+  if (c >= kCdim) return;
+  int rk = h * 2 * kDim + d;
+  int rv = rk + kDim;
+  float sk = __half2float(kvb_sc[rk]);
+  float sv = __half2float(kvb_sc[rv]);
+  char4 pk = *reinterpret_cast<const char4*>(kvb_w + static_cast<size_t>(rk) * kCdim + c);
+  char4 pv = *reinterpret_cast<const char4*>(kvb_w + static_cast<size_t>(rv) * kCdim + c);
+  __nv_bfloat162 k0 = __floats2bfloat162_rn(float(pk.x) * sk, float(pk.y) * sk);
+  __nv_bfloat162 k1 = __floats2bfloat162_rn(float(pk.z) * sk, float(pk.w) * sk);
+  __nv_bfloat162 v0 = __floats2bfloat162_rn(float(pv.x) * sv, float(pv.y) * sv);
+  __nv_bfloat162 v1 = __floats2bfloat162_rn(float(pv.z) * sv, float(pv.w) * sv);
+  *reinterpret_cast<uint2*>(wk_out + (static_cast<size_t>(h) * kDim + d) * kCdim + c) =
+      make_uint2(*reinterpret_cast<const unsigned*>(&k0), *reinterpret_cast<const unsigned*>(&k1));
+  *reinterpret_cast<uint2*>(wv_out + (static_cast<size_t>(h) * kDim + d) * kCdim + c) =
+      make_uint2(*reinterpret_cast<const unsigned*>(&v0), *reinterpret_cast<const unsigned*>(&v1));
+}
+
+__global__ void __launch_bounds__(256)
+k_prefill_split_qb(const BF* __restrict__ qb, BF* __restrict__ q_nope_h, BF* __restrict__ q_abs, int n) {
+  const int r = blockIdx.y;
+  const int h = blockIdx.x;
+  const int tid = threadIdx.x;
+  const BF* src = qb + (static_cast<size_t>(r) * kLocalHeads + h) * (kDim + kRope);
+  if (tid < kDim)
+    q_nope_h[(static_cast<size_t>(h) * n + r) * kDim + tid] = src[tid];
+  if (tid < kRope)
+    q_abs[(static_cast<size_t>(r) * kLocalHeads + h) * kKvWidth + kCdim + tid] = src[kDim + tid];
+}
+
+__global__ void __launch_bounds__(256)
+k_prefill_pack_qabs(const BF* __restrict__ q_lat_h, BF* __restrict__ q_abs, int n) {
+  const int r = blockIdx.y;
+  const int h = blockIdx.x;
+  const int c = threadIdx.x * 2;
+  BF* dst = q_abs + (static_cast<size_t>(r) * kLocalHeads + h) * kKvWidth + c;
+  const BF* src = q_lat_h + (static_cast<size_t>(h) * n + r) * kCdim + c;
+  dst[0] = src[0];
+  dst[1] = src[1];
+}
+
+__global__ void __launch_bounds__(256)
+k_prefill_transpose_omerged(const BF* __restrict__ o_merged, BF* __restrict__ o_h, int n) {
+  const int r = blockIdx.y;
+  const int h = blockIdx.x;
+  const int c = threadIdx.x * 2;
+  const BF* src = o_merged + (static_cast<size_t>(r) * kLocalHeads + h) * kCdim + c;
+  BF* dst = o_h + (static_cast<size_t>(h) * n + r) * kCdim + c;
+  dst[0] = src[0];
+  dst[1] = src[1];
+}
+
+__global__ void __launch_bounds__(256)
+k_prefill_expand_gate_pack(const BF* __restrict__ v_h, const BF* __restrict__ gate,
+                           BF* __restrict__ out, int n) {
+  const int r = blockIdx.y;
+  const int h = blockIdx.x;
+  const int d = threadIdx.x;
+  if (d >= kDim) return;
+  float v = __bfloat162float(v_h[(static_cast<size_t>(h) * n + r) * kDim + d]);
+  float g = __bfloat162float(gate[static_cast<size_t>(r) * kLocalWide + h * kDim + d]);
+  out[static_cast<size_t>(r) * kLocalWide + h * kDim + d] = __float2bfloat16_rn(v / (1.f + expf(-g)));
+}
+
+// Direct local slot list [0..n_loc-1] for short-context decode graphs (pos + R <= 2048).
+__global__ void __launch_bounds__(256)
+k_dsa_short_ids(const int* __restrict__ d_pos, int rows, int rank,
+                int* __restrict__ final_ids, int* __restrict__ final_count) {
+  glm53_pdl::wait();
+  const int r = blockIdx.x;
+  if (r >= rows) return;
+  const int n_loc = dcp_local_count(*d_pos + r + 1, rank);
+  int* dst = final_ids + static_cast<size_t>(r) * kWindow;
+  for (int i = threadIdx.x; i < n_loc; i += 256) dst[i] = i;
+  if (threadIdx.x == 0) final_count[r] = n_loc;
+}
+
+__global__ void __launch_bounds__(256)
+k_fill_synthetic_dsa_cache(__nv_fp8_storage_t* kv_fp8, __half* kv_sc, BF* k_pe,
+                           __nv_fp8_storage_t* idx_fp8, __half* idx_sc, int n_loc) {
+  int slot = blockIdx.x;
+  if (slot >= n_loc) return;
+  int tid = threadIdx.x;
+  // Pseudo-random diverse finite E4M3 codes (realistic score distribution across 1M slots!).
+  auto mk = [](uint32_t s, uint32_t t) -> __nv_fp8_storage_t {
+    uint32_t h = (s * 2654435761u) ^ (t * 2246822519u);
+    h ^= h >> 16;
+    uint8_t sign = (h & 1u) ? 0x80u : 0x00u;
+    uint8_t mag = 0x20u + static_cast<uint8_t>((h >> 1) & 0x1fu);  // clean finite E4M3 in [0.125 .. 1.875]
+    return static_cast<__nv_fp8_storage_t>(sign | mag);
+  };
+  kv_fp8[static_cast<size_t>(slot) * kCdim + tid] = mk(slot, tid);
+  kv_fp8[static_cast<size_t>(slot) * kCdim + tid + 256] = mk(slot, tid + 256);
+  if (tid < 4) kv_sc[static_cast<size_t>(slot) * 4 + tid] = __float2half_rn(0.05f);
+  if (tid < kRope) k_pe[static_cast<size_t>(slot) * kRope + tid] = __float2bfloat16_rn((tid & 1) ? 0.02f : -0.02f);
+  if (tid < kIdxDim) idx_fp8[static_cast<size_t>(slot) * kIdxDim + tid] = mk(slot ^ 0x9e3779b9u, tid);
+  if (tid == 0) {
+    uint32_t hs = static_cast<uint32_t>(slot) * 2654435761u;
+    idx_sc[slot] = __float2half_rn(0.02f + 0.06f * float((hs >> 16) & 255u) / 255.f);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// RDMA Handshake Helpers (stdin/stdout)
+// ---------------------------------------------------------------------------
+std::vector<Blob> exchange_stdio(const Blob& local) {
+  std::cout << "link " << local.size() << "\n";
+  if (!local.empty())
+    std::cout.write(reinterpret_cast<const char*>(local.data()), static_cast<std::streamsize>(local.size()));
+  std::cout.flush();
+  std::vector<Blob> all(kWorld);
+  for (auto& b : all) {
+    uint32_t n = 0;
+    if (!std::cin.read(reinterpret_cast<char*>(&n), 4) || n > 65536)
+      throw std::runtime_error("bad v2 RDMA handshake header");
+    b.resize(n);
+    if (n && !std::cin.read(reinterpret_cast<char*>(b.data()), static_cast<std::streamsize>(n)))
+      throw std::runtime_error("short v2 RDMA handshake body");
+  }
+  return all;
+}
+
+std::unique_ptr<V2RdmaRing> open_ring_stdio(int rank, bool bulk, size_t max_bytes,
+                                            int cpu, tp::RdmaIdleGate* gate) {
+  V2RdmaConfig cfg;
+  cfg.world = kWorld;
+  cfg.rank = rank;
+  cfg.bulk = bulk;
+  cfg.single_stream_pdl = !bulk;
+  const char* pdl_env = std::getenv("MIRAGE_GLM53_PDL");
+  cfg.use_pdl_attr = (!bulk && pdl_env && pdl_env[0] == '1');
+  cfg.max_bytes = max_bytes;
+  cfg.slots = 8;
+  cfg.devices_per_link = 2;
+  cfg.cpu = cpu;
+  cfg.progress_timeout = std::chrono::seconds(300);
+  if (gate) {
+    cfg.idle_gate = gate;
+    cfg.idle_nap = std::chrono::milliseconds(50);
+    cfg.idle_linger = std::chrono::milliseconds(20);
+    cfg.idle_strict = false;
+  }
+  auto r = create_v2_rdma_ring(cfg);
+  std::vector<std::vector<tp::RdmaAddress>> addrs;
+  for (auto& b : exchange_stdio(tp::encode_addresses(r->addresses())))
+    addrs.push_back(tp::decode_addresses(b));
+  auto plan = tp::plan_ring(addrs, cfg.devices_per_link);
+  r->connect(exchange_stdio(r->open(plan, addrs)));
+  exchange_stdio({});
+  r->start();
+  return r;
+}
+
+struct EventProf {
+  cudaStream_t s = nullptr;
+  std::vector<cudaEvent_t> evs;
+  std::vector<const char*> labels;
+  int n = 0;
+
+  explicit EventProf(cudaStream_t stream, int cap = 4096) : s(stream), evs(cap), labels(cap, nullptr) {
+    for (int i = 0; i < cap; ++i) ck(cudaEventCreate(&evs[i]), "prof ev create");
+  }
+  ~EventProf() {
+    for (auto e : evs) cudaEventDestroy(e);
+  }
+  void start() {
+    n = 0;
+    ck(cudaEventRecord(evs[0], s), "prof start");
+  }
+  void mark(const char* name) {
+    if (n + 1 >= static_cast<int>(evs.size())) return;
+    labels[n] = name;
+    ck(cudaEventRecord(evs[++n], s), "prof mark");
+  }
+  void dump(const char* title, int rank) {
+    ck(cudaStreamSynchronize(s), "prof sync");
+    if (rank != 0) return;
+    std::map<std::string, std::pair<double, int>> agg;
+    double total = 0.0;
+    for (int i = 0; i < n; ++i) {
+      float ms = 0.f;
+      ck(cudaEventElapsedTime(&ms, evs[i], evs[i + 1]), "prof elapsed");
+      auto& a = agg[labels[i]];
+      a.first += ms;
+      a.second += 1;
+      total += ms;
+    }
+    std::vector<std::pair<double, std::pair<std::string, int>>> sorted;
+    for (auto& [k, v] : agg) sorted.push_back({v.first, {k, v.second}});
+    std::sort(sorted.begin(), sorted.end(), [](auto& a, auto& b) { return a.first > b.first; });
+    std::cerr << "=== PROFILE " << title << " (total=" << std::fixed << std::setprecision(2) << total << " ms) ===\n";
+    for (auto& [ms, kv] : sorted) {
+      std::cerr << "  " << std::left << std::setw(24) << kv.first
+                << std::right << std::setw(8) << std::fixed << std::setprecision(2) << ms << " ms"
+                << " (" << std::setw(5) << std::setprecision(1) << (100.0 * ms / std::max(total, 1e-6)) << "%)"
+                << "  x" << kv.second << "\n";
+    }
+    std::cerr << std::flush;
+  }
+};
+
+// ---------------------------------------------------------------------------
+// Complete 93-Layer V2 Engine
+// ---------------------------------------------------------------------------
+struct EngineV2 {
+  int rank = 0;
+  int max_ctx = kMaxDsaPos;
+  int slots = 3;
+  bool use_draft = true;
+  int host_pos = 0;
+
+  cudaStream_t stream = nullptr;
+  cudaStream_t bulk_stream = nullptr;
+  cudaEvent_t ev_main = nullptr;
+  cudaEvent_t ev_main1 = nullptr;
+  cudaEvent_t ev_bulk = nullptr;
+  cudaEvent_t ev_bulk1 = nullptr;
+  static constexpr int kMaxAgWaves = 8;
+  cudaEvent_t ev_ag[kMaxAgWaves] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+  cudaEvent_t ev_q_ready[2] = {nullptr, nullptr};
+  cudaEvent_t ev_mla_send[2] = {nullptr, nullptr};
+  cudaEvent_t ev_mla_recv[2] = {nullptr, nullptr};
+  PrefillBlas blas;
+  V2Arena arena;
+
+  std::vector<V2Layer> stack;
+  V2ResWeights out_res;
+  const BF* embed_shard = nullptr;
+  const BF* lm_head_shard = nullptr;
+
+  std::optional<DFlash2V2> draft;
+  DsaScratchV2 dsa_sc;
+
+  tp::RdmaIdleGate idle_gate;
+  std::unique_ptr<V2RdmaRing> decode_ring;
+  std::unique_ptr<V2RdmaRing> bulk_ring;
+
+  static constexpr int kMaxDecR = 16;
+  float* dec_frame = nullptr;
+  float* dec_red_f32 = nullptr;
+  float* dec_ar_p1_ss = nullptr;
+  float* dec_ar_p1_dot = nullptr;
+  float* dec_ar_mix = nullptr;
+  float* dec_ar_ss = nullptr;
+  unsigned* dec_ar_bar_cnt = nullptr;
+  unsigned* dec_ar_bar_gen = nullptr;
+  bool use_fused_attnres = true;
+  bool use_1cta_attnres = false;
+  BF* dec_x = nullptr;
+  __half* dec_x_f16 = nullptr;
+  BF* dec_qkv = nullptr;
+  BF* dec_att = nullptr;
+  __half* dec_att_f16 = nullptr;
+  BF* dec_gate = nullptr;
+  BF* dec_fa = nullptr;
+  BF* dec_qa = nullptr;
+  __half* dec_qa_f16 = nullptr;
+  BF* dec_qb = nullptr;
+  BF* dec_kva = nullptr;
+  BF* dec_iq = nullptr;
+  BF* dec_ik = nullptr;
+  float* dec_iw = nullptr;
+  BF* dec_sh_g = nullptr;
+  __half* dec_sh_g_f16 = nullptr;
+  BF* dec_sh_u = nullptr;
+  BF* dec_comp_full = nullptr;
+  __half* dec_comp_full_f16 = nullptr;
+  float* dec_logits_r = nullptr;
+  __half* dec_ep_rot = nullptr;
+  float* dec_ep_xbias = nullptr;
+  BF* dec_ep_mid = nullptr;
+  float* dec_ep_val = nullptr;
+  BF* dec_taps = nullptr;
+  float* dec_vocab_logits = nullptr;
+  BF* dec_send = nullptr;
+  BF* dec_send2 = nullptr;
+  BF* dec_recv = nullptr;
+  ArgmaxPair* dec_arg_send = nullptr;
+  ArgmaxPair* dec_arg_recv = nullptr;
+  EpPlan* d_ep_plan = nullptr;
+  int* dec_tr = nullptr;
+  float* dec_tw = nullptr;
+  int* d_invalid = nullptr;
+
+  BF* kda_raw_buf = nullptr;
+  BF* kda_f_buf = nullptr;
+  BF* kda_b_buf = nullptr;
+
+  std::vector<uint8_t*> kda_ckpts;
+  std::vector<int> ckpt_pos;
+
+  int* d_pos = nullptr;
+  int* d_old_pos = nullptr;
+  int* d_n_pend = nullptr;
+  int* d_n_commit = nullptr;
+  int* d_anchor = nullptr;
+  int* d_toks = nullptr;
+  int* d_pred_ids = nullptr;
+  int* d_step_out = nullptr;
+  int* d_vstats = nullptr;
+  int* d_vparams = nullptr;
+  int* d_sub_pos = nullptr;
+  int* h_step_out = nullptr;
+  bool spec_primed = false;
+  int spec_primed_anchor = -1;
+  int spec_primed_pos = -1;
+
+  uint8_t* prefill_ws_mem = nullptr;
+
+  cudaGraph_t g_ar1_short = nullptr, g_ar1_long = nullptr;
+  cudaGraphExec_t gx_ar1_short = nullptr, gx_ar1_long = nullptr;
+  cudaGraph_t g_ver5_short = nullptr, g_ver5_long = nullptr;
+  cudaGraphExec_t gx_ver5_short = nullptr, gx_ver5_long = nullptr;
+
+  static size_t kda_row_off(int kda_idx, int half, int row_elems) {
+    return (static_cast<size_t>(kda_idx) * 2 + half) * kMaxDecR * row_elems;
+  }
+
+  EngineV2(const std::string& tp4_dir, const std::string& col_dir, const std::string& exp_dir,
+           int r, int cap, int keep, bool speculate)
+      : rank(r), max_ctx(cap), slots(keep), use_draft(speculate) {
+    ck(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create stream");
+    int lo_p = 0, hi_p = 0;
+    ck(cudaDeviceGetStreamPriorityRange(&lo_p, &hi_p), "stream prio range");
+    ck(cudaStreamCreateWithPriority(&bulk_stream, cudaStreamNonBlocking, hi_p), "create bulk_stream");
+    ck(cudaEventCreateWithFlags(&ev_main, cudaEventDisableTiming), "ev_main");
+    ck(cudaEventCreateWithFlags(&ev_main1, cudaEventDisableTiming), "ev_main1");
+    ck(cudaEventCreateWithFlags(&ev_bulk, cudaEventDisableTiming), "ev_bulk");
+    ck(cudaEventCreateWithFlags(&ev_bulk1, cudaEventDisableTiming), "ev_bulk1");
+    for (int i = 0; i < kMaxAgWaves; ++i)
+      ck(cudaEventCreateWithFlags(&ev_ag[i], cudaEventDisableTiming), "ev_ag");
+    for (int i = 0; i < 2; ++i) {
+      ck(cudaEventCreateWithFlags(&ev_q_ready[i], cudaEventDisableTiming), "ev_q_ready");
+      ck(cudaEventCreateWithFlags(&ev_mla_send[i], cudaEventDisableTiming), "ev_mla_send");
+      ck(cudaEventCreateWithFlags(&ev_mla_recv[i], cudaEventDisableTiming), "ev_mla_recv");
+    }
+    blas.init(stream);
+
+    const std::set<std::string> skip_v1 = {
+        "self_attn.o_proj.q8_weight",
+        "self_attn.o_proj.q8_scale",
+        "self_attn.o_proj.weight",
+        "mlp.down_proj.q8_weight",
+        "mlp.down_proj.q8_scale",
+        "block_sparse_moe.routed_expert_up_proj.q8_weight",
+        "block_sparse_moe.routed_expert_up_proj.q8_scale",
+        "block_sparse_moe.shared_experts.down_proj.q6_packed",
+        "block_sparse_moe.shared_experts.down_proj.q6_scale",
+        "block_sparse_moe.shared_experts.down_proj.q6_bias",
+        "block_sparse_moe.shared_experts.down_proj.weight",
+    };
+
+    stack.reserve(kLayers);
+    int kda_cnt = 0, dsa_cnt = 0;
+    for (int l = 0; l < kLayers; ++l) {
+      std::string pfx = layer_prefix(l);
+      V2Shard base(arena, layer_shard_path(tp4_dir, l), pfx, skip_v1, /*skip_ep_experts=*/(l > 0));
+      V2Shard col(arena, col_dir + "/col-l" + std::to_string(l) + ".safetensors", pfx);
+      std::string exp_path = exp_dir + "/exp-l" + std::to_string(l) + ".bin";
+      stack.emplace_back(base, col, exp_path, l, rank, max_ctx, kda_cnt, dsa_cnt);
+      if ((l + 1) % 16 == 0 || l == kLayers - 1)
+        std::cerr << "[v2 r" << rank << "] loaded " << (l + 1) << "/93 layers\n";
+    }
+
+    {
+      V2Shard voc(arena, col_dir + "/vocab.safetensors", "language_model.");
+      out_res = V2ResWeights(voc, "model.output_attn_res", "model.norm");
+      embed_shard = voc.get<BF>("model.embed_tokens.weight", {kLocalVocab, kHidden});
+      lm_head_shard = voc.get<BF>("lm_head.weight", {kLocalVocab, kHidden});
+    }
+
+    if (use_draft) {
+      draft.emplace();
+      draft->rank = rank;
+      draft->alloc_scratch(slots);
+      load_dflash2_w4(col_dir + "/dflash2.safetensors");
+    }
+
+    dsa_sc.alloc(max_ctx, kMaxDecR);
+    dec_frame = arena.alloc<float>(static_cast<size_t>(kMaxDecR) * kFullFrame);
+    dec_red_f32 = arena.alloc<float>(static_cast<size_t>(kMaxDecR) * kHidden);
+    dec_ar_p1_ss = arena.alloc<float>(static_cast<size_t>(kMaxDecR) * kMaxBanks * 7);
+    dec_ar_p1_dot = arena.alloc<float>(static_cast<size_t>(kMaxDecR) * kMaxBanks * 7);
+    dec_ar_mix = arena.alloc<float>(static_cast<size_t>(kMaxDecR) * kHidden);
+    dec_ar_ss = arena.alloc<float>(static_cast<size_t>(kMaxDecR) * 32);
+    dec_ar_bar_cnt = arena.alloc<unsigned>(kMaxDecR);
+    dec_ar_bar_gen = arena.alloc<unsigned>(kMaxDecR);
+    ck(cudaMemsetAsync(dec_ar_bar_cnt, 0, kMaxDecR * sizeof(unsigned), stream), "zero ar bar_cnt");
+    ck(cudaMemsetAsync(dec_ar_bar_gen, 0, kMaxDecR * sizeof(unsigned), stream), "zero ar bar_gen");
+    if (const char* env = std::getenv("MIRAGE_K31_ATTNRES_FUSED"); env && env[0] == '0')
+      use_fused_attnres = false;
+    if (const char* env = std::getenv("MIRAGE_K31_ATTNRES_1CTA"); env && env[0] != '0')
+      use_1cta_attnres = true;
+    dec_x = arena.alloc<BF>(kMaxDecR * kHidden);
+    dec_x_f16 = arena.alloc<__half>(kMaxDecR * kHidden);
+    dec_qkv = arena.alloc<BF>(kMaxDecR * 2 * 3 * kLocalWide);
+    dec_att = arena.alloc<BF>(kMaxDecR * kLocalWide);
+    dec_att_f16 = arena.alloc<__half>(kMaxDecR * kLocalWide);
+    dec_gate = arena.alloc<BF>(kMaxDecR * kLocalWide);
+    dec_fa = arena.alloc<BF>(kMaxDecR * kDim);
+    dec_qa = arena.alloc<BF>(kMaxDecR * kQrank);
+    dec_qa_f16 = arena.alloc<__half>(kMaxDecR * kQrank);
+    dec_qb = arena.alloc<BF>(kMaxDecR * kLocalHeads * (kDim + kRope));
+    dec_kva = arena.alloc<BF>(kMaxDecR * kKvWidth);
+    dec_iq = arena.alloc<BF>(kMaxDecR * kIdxHeads * kIdxDim);
+    dec_ik = arena.alloc<BF>(kMaxDecR * kIdxDim);
+    dec_iw = arena.alloc<float>(kMaxDecR * kIdxHeads);
+    dec_sh_g = arena.alloc<BF>(kMaxDecR * kLocalDense);
+    dec_sh_g_f16 = arena.alloc<__half>(kMaxDecR * kLocalDense);
+    dec_sh_u = arena.alloc<BF>(kMaxDecR * kLocalDense);
+    dec_comp_full = arena.alloc<BF>(kMaxDecR * kLatent);
+    dec_comp_full_f16 = arena.alloc<__half>(kMaxDecR * kLatent);
+    dec_logits_r = arena.alloc<float>(kMaxDecR * kExperts);
+    // Wave-6 compact slot_off: total active expert-token pairs <= kMaxDecR * kTop = 256 (100% L2-resident, -85 MiB/rank!).
+    dec_ep_rot = arena.alloc<__half>(static_cast<size_t>(kMaxDecR) * kTop * kLatent);
+    dec_ep_xbias = arena.alloc<float>(static_cast<size_t>(kMaxDecR) * kTop * 32);
+    dec_ep_mid = arena.alloc<BF>(static_cast<size_t>(kMaxDecR) * kTop * kLocalInter);
+    dec_ep_val = arena.alloc<float>(static_cast<size_t>(kMaxDecR) * kTop * kLatent);
+    dec_taps = arena.alloc<BF>(static_cast<size_t>(kMaxDecR) * kTapWidth);
+    dec_vocab_logits = arena.alloc<float>(static_cast<size_t>(kMaxDecR) * kLocalVocab);
+    dec_send = arena.alloc<BF>(kMaxDecR * kHidden);
+    dec_send2 = arena.alloc<BF>(kMaxDecR * kHidden);
+    dec_recv = arena.alloc<BF>(kWorld * kMaxDecR * kHidden);
+    dec_arg_send = arena.alloc<ArgmaxPair>(kMaxDecR);
+    dec_arg_recv = arena.alloc<ArgmaxPair>(kWorld * kMaxDecR);
+    d_ep_plan = arena.alloc<EpPlan>(1);
+    dec_tr = arena.alloc<int>(kMaxDecR * kTop);
+    dec_tw = arena.alloc<float>(kMaxDecR * kTop);
+    d_invalid = arena.alloc<int>(1);
+    ck(cudaMemsetAsync(d_invalid, 0, sizeof(int), stream), "zero invalid");
+
+    kda_raw_buf = arena.alloc<BF>(static_cast<size_t>(kNumKdaLayers) * 2 * kMaxDecR * 3 * kLocalWide);
+    kda_f_buf = arena.alloc<BF>(static_cast<size_t>(kNumKdaLayers) * 2 * kMaxDecR * kLocalWide);
+    kda_b_buf = arena.alloc<BF>(static_cast<size_t>(kNumKdaLayers) * 2 * kMaxDecR * kLocalHeads);
+
+    kda_ckpts.resize(slots);
+    ckpt_pos.assign(slots, -1);
+    for (int i = 0; i < slots; ++i)
+      kda_ckpts[i] = arena.alloc<uint8_t>(kNumKdaLayers * kKdaStateBytes);
+
+    d_pos = arena.alloc<int>(1);
+    d_old_pos = arena.alloc<int>(1);
+    d_n_pend = arena.alloc<int>(1);
+    d_n_commit = arena.alloc<int>(1);
+    d_anchor = arena.alloc<int>(1);
+    d_toks = arena.alloc<int>(kMaxDecR);
+    d_pred_ids = arena.alloc<int>(kMaxDecR);
+    d_step_out = arena.alloc<int>(kMaxDecR);
+    d_vstats = arena.alloc<int>(4);
+    d_vparams = arena.alloc<int>(4);
+    d_sub_pos = arena.alloc<int>(1);
+    {
+      int vp[4] = {kDraftLen, -1, -1, 0};
+      ck(cudaMemcpyAsync(d_vparams, vp, sizeof(vp), cudaMemcpyHostToDevice, stream), "init vparams");
+    }
+    ck(cudaHostAlloc(&h_step_out, kMaxDecR * sizeof(int), cudaHostAllocDefault), "pinned step_out");
+
+    prefill_ws_mem = arena.alloc<uint8_t>(kPrefillWsBytes);
+    reset_state();
+    ck(cudaStreamSynchronize(stream), "init sync");
+
+    // Open dual V2 Turbo RDMA rings (decode: 2 MiB PDL; bulk: 4 MiB split-relay + A2A + RS+AG)!
+    decode_ring = open_ring_stdio(rank, /*bulk=*/false, 2048u << 10, -1, &idle_gate);
+    bulk_ring = open_ring_stdio(rank, /*bulk=*/true, 4096u << 10, -2, &idle_gate);
+
+    // Precompute constant mask_id embedding once across all 4 ranks!
+    if (draft) {
+      int mid = kDraftMaskId;
+      ck(cudaMemcpyAsync(d_toks, &mid, sizeof(int), cudaMemcpyHostToDevice, stream), "copy mask id");
+      glm53_pdl::launch(k_vocab_embed, dim3((kHidden + 1023) / 1024, 1), 256, 0, stream,
+                        embed_shard, d_toks, dec_send, 1, rank);
+      if (!decode_ring->allreduce_bf16(dec_send, draft->mask_embed, kHidden * sizeof(BF), stream))
+        throw std::runtime_error("mask_id embed allreduce failed");
+      ck(cudaStreamSynchronize(stream), "mask_id sync");
+    }
+
+    // Pre-configure dynamic SMEM attributes BEFORE CUDA Graph capture!
+    ensure_dsa_idx_tc_smem(kMaxDecR);
+    ensure_dsa_idx_pf_smem(64);
+    ensure_dsa_mla_dense2_smem();
+    ensure_wy_smem_attr();
+
+    // Capture short-ctx (<=2048, skips indexer!) & long-ctx (>2048, FP8 TC indexer!) CUDA Graphs!
+    capture_graphs();
+
+    size_t free_b = 0, total_b = 0;
+    ck(cudaMemGetInfo(&free_b, &total_b), "meminfo");
+    std::cerr << "[v2 r" << rank << "] READY (tp4-exp, max_ctx=" << max_ctx
+              << ", w8a8=" << blas.use_w8a8
+              << ", draft=" << use_draft
+              << ", cudaFree=" << std::fixed << std::setprecision(2)
+              << (free_b / double(1ull << 30)) << " GiB)\n";
+  }
+
+  ~EngineV2() {
+    if (gx_ar1_short) cudaGraphExecDestroy(gx_ar1_short);
+    if (g_ar1_short) cudaGraphDestroy(g_ar1_short);
+    if (gx_ar1_long) cudaGraphExecDestroy(gx_ar1_long);
+    if (g_ar1_long) cudaGraphDestroy(g_ar1_long);
+    if (gx_ver5_short) cudaGraphExecDestroy(gx_ver5_short);
+    if (g_ver5_short) cudaGraphDestroy(g_ver5_short);
+    if (gx_ver5_long) cudaGraphExecDestroy(gx_ver5_long);
+    if (g_ver5_long) cudaGraphDestroy(g_ver5_long);
+    if (h_step_out) cudaFreeHost(h_step_out);
+    for (auto& l : stack)
+      if (l.dsa) l.dsa->cache.free_all();
+    if (draft) {
+      draft->fc.free_all();
+      draft->lm_head_w4.free_all();
+      for (auto& dl : draft->layers) dl.free_w4();
+      for (void* p : draft->raw_allocs) cudaFree(p);
+    }
+    dsa_sc.free_all();
+    blas.destroy();
+    for (int i = 0; i < 2; ++i) {
+      if (ev_q_ready[i]) cudaEventDestroy(ev_q_ready[i]);
+      if (ev_mla_send[i]) cudaEventDestroy(ev_mla_send[i]);
+      if (ev_mla_recv[i]) cudaEventDestroy(ev_mla_recv[i]);
+    }
+    for (int i = 0; i < kMaxAgWaves; ++i)
+      if (ev_ag[i]) cudaEventDestroy(ev_ag[i]);
+    if (ev_bulk1) cudaEventDestroy(ev_bulk1);
+    if (ev_bulk) cudaEventDestroy(ev_bulk);
+    if (ev_main1) cudaEventDestroy(ev_main1);
+    if (ev_main) cudaEventDestroy(ev_main);
+    if (bulk_stream) cudaStreamDestroy(bulk_stream);
+    if (stream) cudaStreamDestroy(stream);
+  }
+
+  void load_dflash2_w4(const std::string& path) {
+    Reader r(path);
+    auto load_bf_perm = [&](const std::string& name, std::vector<int64_t> shape) -> const BF* {
+      check(r, name, "BF16", shape, sizeof(BF));
+      size_t nbytes = r.info(name).nbytes();
+      std::vector<char> host(nbytes);
+      r.read_raw(name, host.data());
+      void* d = nullptr;
+      ck(cudaMalloc(&d, nbytes), "df perm alloc");
+      ck(cudaMemcpyAsync(d, host.data(), nbytes, cudaMemcpyHostToDevice, stream), "df perm H2D");
+      draft->raw_allocs.push_back(d);
+      return static_cast<const BF*>(d);
+    };
+    auto load_w4 = [&](W4Linear& dst, const std::string& name, int rows, int cols) {
+      check(r, name, "BF16", {rows, cols}, sizeof(BF));
+      size_t nbytes = static_cast<size_t>(rows) * cols * sizeof(BF);
+      std::vector<char> host(nbytes);
+      r.read_raw(name, host.data());
+      BF* tmp = nullptr;
+      ck(cudaMalloc(&tmp, nbytes), "df tmp alloc");
+      ck(cudaMemcpyAsync(tmp, host.data(), nbytes, cudaMemcpyHostToDevice, stream), "df tmp H2D");
+      dst.build_from_bf16(tmp, rows, cols, stream);
+      ck(cudaStreamSynchronize(stream), "df w4 quant sync");
+      cudaFree(tmp);
+    };
+
+    load_w4(draft->fc, "fc.weight", kHidden, kLocalTapWidth);
+    draft->lm_head_w4.build_from_bf16(lm_head_shard, kLocalVocab, kHidden, stream);
+    draft->sel_proj = load_bf_perm("candidate_selector.hidden_projection.weight", {kDraftSelRank, kHidden});
+    draft->hn = load_bf_perm("hidden_norm.weight", {kHidden});
+    draft->norm = load_bf_perm("norm.weight", {kHidden});
+    draft->pred = load_bf_perm("candidate_selector.predecessor_codebook", {kVocab, kDraftSelRank});
+    draft->succ = load_bf_perm("candidate_selector.successor_codebook", {kVocab, kDraftSelRank});
+
+    draft->layers.resize(kDraftLayers);
+    for (int i = 0; i < kDraftLayers; ++i) {
+      std::string p = "layers." + std::to_string(i) + ".";
+      auto& dl = draft->layers[i];
+      load_w4(dl.att_kp, p + "attention_conv.kernel_projection.weight", kDraftCoefs, kHidden);
+      load_w4(dl.mlp_kp, p + "mlp_conv.kernel_projection.weight", kDraftCoefs, kHidden);
+      load_w4(dl.qa, p + "self_attn.q_a_proj.weight", kQrank, kHidden);
+      load_w4(dl.qb, p + "self_attn.q_b_proj.weight", kLocalHeads * (kDim + kRope), kQrank);
+      load_w4(dl.kva, p + "self_attn.kv_a_proj_with_mqa.weight", kKvWidth, kHidden);
+      load_w4(dl.o, p + "self_attn.o_proj.weight", kHidden, kLocalWide);
+      load_w4(dl.gate, p + "mlp.gate_proj.weight", kDraftLocalFf, kHidden);
+      load_w4(dl.up, p + "mlp.up_proj.weight", kDraftLocalFf, kHidden);
+      load_w4(dl.down, p + "mlp.down_proj.weight", kHidden, kDraftLocalFf);
+      dl.att_base = load_bf_perm(p + "attention_conv.base_kernel", {2, 2, kHidden});
+      dl.mlp_base = load_bf_perm(p + "mlp_conv.base_kernel", {2, 2, kHidden});
+      dl.kvb = load_bf_perm(p + "self_attn.kv_b_proj.weight", {kLocalHeads * 2 * kDim, kCdim});
+      dl.in_ln = load_bf_perm(p + "input_layernorm.weight", {kHidden});
+      dl.post_ln = load_bf_perm(p + "post_attention_layernorm.weight", {kHidden});
+      dl.qn = load_bf_perm(p + "self_attn.q_a_layernorm.weight", {kQrank});
+      dl.kvn = load_bf_perm(p + "self_attn.kv_a_layernorm.weight", {kCdim});
+    }
+    int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd >= 0) { posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED); ::close(fd); }
+  }
+
+  void reset_state() {
+    for (auto& l : stack)
+      if (l.kda) ck(cudaMemsetAsync(l.kda->state, 0, kKdaStateBytes, stream), "kda reset");
+    std::fill(ckpt_pos.begin(), ckpt_pos.end(), -1);
+    host_pos = 0;
+    spec_primed = false;
+    spec_primed_anchor = -1;
+    spec_primed_pos = -1;
+    ck(cudaMemsetAsync(d_pos, 0, sizeof(int), stream), "pos zero");
+    ck(cudaMemsetAsync(d_n_pend, 0, sizeof(int), stream), "npend zero");
+    ck(cudaMemsetAsync(d_vstats, 0, 4 * sizeof(int), stream), "vstats zero");
+    ck(cudaMemsetAsync(d_invalid, 0, sizeof(int), stream), "invalid zero");
+  }
+
+  void flush_kda_pending() {
+    int np = 0;
+    ck(cudaMemcpyAsync(&np, d_n_pend, sizeof(int), cudaMemcpyDeviceToHost, stream), "read npend");
+    ck(cudaStreamSynchronize(stream), "sync npend");
+    if (np <= 0) return;
+    for (auto& l : stack) {
+      if (!l.kda) continue;
+      auto& k = *l.kda;
+      BF* raw_p = kda_raw_buf + kda_row_off(k.kda_idx, 0, 3 * kLocalWide);
+      BF* f_p = kda_f_buf + kda_row_off(k.kda_idx, 0, kLocalWide);
+      BF* b_p = kda_b_buf + kda_row_off(k.kda_idx, 0, kLocalHeads);
+      ck(mirage_glm53_kda_conv_span(nullptr, raw_p, nullptr, np, 3 * kLocalWide,
+                                    k.conv_state, k.conv_w, dec_qkv, 1, nullptr, stream),
+         "flush conv");
+      ck(mirage_glm53_kda_recurrent_span(dec_qkv, 3 * kLocalWide, kLocalHeads,
+                                         nullptr, f_p, kLocalWide, nullptr, b_p, kLocalHeads,
+                                         k.dt, k.alog, -5.f, k.state, dec_att, kLocalWide,
+                                         nullptr, np, 1, nullptr, stream),
+         "flush rec");
+    }
+    ck(cudaMemsetAsync(d_n_pend, 0, sizeof(int), stream), "clear npend");
+  }
+
+  void snapshot(int slot, bool save) {
+    if (slot < 0 || slot >= slots) throw std::invalid_argument("bad snapshot slot");
+    spec_primed = false;
+    flush_kda_pending();
+    if (!save && (ckpt_pos[slot] < 0 || ckpt_pos[slot] > host_pos))
+      throw std::invalid_argument("stale snapshot slot");
+    int kidx = 0;
+    for (auto& l : stack) {
+      if (!l.kda) continue;
+      uint8_t* dst = kda_ckpts[slot] + static_cast<size_t>(kidx++) * kKdaStateBytes;
+      void* src = l.kda->state;
+      ck(cudaMemcpyAsync(save ? dst : src, save ? src : dst, kKdaStateBytes,
+                         cudaMemcpyDeviceToDevice, stream),
+         "kda ckpt");
+    }
+    if (draft) draft->checkpoint(slot, save, stream);
+    if (save) {
+      ckpt_pos[slot] = host_pos;
+    } else {
+      host_pos = ckpt_pos[slot];
+      ck(cudaMemcpyAsync(d_pos, &host_pos, sizeof(int), cudaMemcpyHostToDevice, stream), "restore pos");
+      for (int& p : ckpt_pos)
+        if (p > host_pos) p = -1;
+    }
+  }
+
+  // Wave-6J Single-Launch 7-CTA Fused Decode RDMA Collect + Phase-0 Overlapped AttnRes (optional pre-staged RDMA!)
+  void launch_rdma_attn_res_dec(int R, const BF* send_ptr, int bank, bool fresh, int count,
+                                const V2ResWeights& rw, BF* tap_dst, int tap_stride, bool need_f16,
+                                bool already_staged = false) {
+    auto& ring = *decode_ring;
+    const size_t bytes = static_cast<size_t>(R) * kHidden * sizeof(BF);
+    if (!already_staged && !ring.allreduce_bf16_to_f32_begin(send_ptr, bytes, stream))
+      throw std::runtime_error("rdma attn_res begin failed");
+    if (use_1cta_attnres && R <= kMaxDecR) {
+      glm53_pdl::launch(k_v2_attn_res_1cta, dim3(R), 448, 0, stream,
+                        send_ptr, ring.dev_view(), R, dec_frame, kFullFrame,
+                        bank, fresh, count, rw.proj, rw.norm, rw.gamma,
+                        dec_x, need_f16 ? dec_x_f16 : static_cast<__half*>(nullptr),
+                        tap_dst, tap_stride);
+      if (!ring.end_fused(stream))
+        throw std::runtime_error("rdma attn_res end_fused failed");
+      return;
+    }
+    if (use_fused_attnres && R <= 6) {
+      glm53_pdl::launch(k_v2_attn_res_fused, dim3(7, R), 128, 0, stream,
+                        send_ptr, ring.dev_view(), R, dec_frame, kFullFrame,
+                        bank, fresh, count, rw.proj, rw.norm, rw.gamma,
+                        dec_ar_p1_ss, dec_ar_p1_dot, dec_ar_ss,
+                        dec_ar_bar_cnt, dec_ar_bar_gen,
+                        dec_x, need_f16 ? dec_x_f16 : static_cast<__half*>(nullptr),
+                        tap_dst, tap_stride);
+      if (!ring.end_fused(stream))
+        throw std::runtime_error("rdma attn_res end_fused failed");
+      return;
+    }
+    glm53_pdl::launch(k_v2_collect_attn_res_p1, dim3(7, count, R), 128, 0, stream,
+                      send_ptr, ring.dev_view(), R, dec_frame, kFullFrame,
+                      bank, fresh, count, rw.proj, rw.norm, dec_ar_p1_ss, dec_ar_p1_dot);
+    if (!ring.end_fused(stream))
+      throw std::runtime_error("rdma attn_res end_fused failed");
+    glm53_pdl::launch(k_attn_res_p2, dim3(28, R), 128, 0, stream,
+                      dec_frame, kFullFrame, count, dec_ar_p1_ss, dec_ar_p1_dot, dec_ar_mix, dec_ar_ss,
+                      tap_dst, tap_stride, R);
+    glm53_pdl::launch(k_attn_res_p3, dim3(28, R), 128, 0, stream,
+                      dec_ar_mix, dec_ar_ss, rw.gamma,
+                      dec_x, need_f16 ? dec_x_f16 : static_cast<__half*>(nullptr), R);
+  }
+
+  // -------------------------------------------------------------------------
+  // Core Decode / Verify Step Builder (100% Single-Stream CUDA-Graph-Capturable!)
+  // -------------------------------------------------------------------------
+  void record_step(int R, bool verify, bool short_ctx = false, EventProf* prof = nullptr,
+                   std::vector<std::vector<float>>* dbg_rows = nullptr) {
+    auto PM = [&](const char* lbl) { if (prof) prof->mark(lbl); };
+    auto& ring = *decode_ring;
+    const int commit_all = verify ? 0 : 1;
+    auto capture_dbg = [&](int cur_bank) {
+      if (!dbg_rows) return;
+      ck(cudaStreamSynchronize(stream), "dbg sync");
+      std::vector<float> fv(static_cast<size_t>(R) * kHidden);
+      for (int r = 0; r < R; ++r)
+        ck(cudaMemcpy(fv.data() + static_cast<size_t>(r) * kHidden,
+                      dec_frame + static_cast<size_t>(r) * kFullFrame + static_cast<size_t>(cur_bank) * kHidden,
+                      kHidden * sizeof(float), cudaMemcpyDeviceToHost), "dbg D2H");
+      dbg_rows->push_back(std::move(fv));
+    };
+
+    // 1. Vocab-sharded embed -> Fused RDMA Collect + dec_frame[r][0] + Multi-CTA Layer-0 Pre-Attn Norm!
+    glm53_pdl::launch(k_vocab_embed, dim3((kHidden + 1023) / 1024, R), 256, 0, stream,
+                      embed_shard, d_toks, dec_send, R, rank);
+    launch_rdma_attn_res_dec(R, dec_send, 0, true, 1, stack[0].before_attn, nullptr, 0, true);
+    PM("embed+rdma");
+    capture_dbg(0);
+
+    // 2. All 93 layers
+    for (int li = 0; li < kLayers; ++li) {
+      const auto& ly = stack[li];
+      const int bank = blocks_for(li + 1);
+
+      // 2a. Attention (KDA or DCP=4 FP8 DSA) — `dec_x` & `dec_x_f16` are ALREADY ready!
+      bool attn_staged = false;
+      if (ly.kda) {
+        const auto& k = *ly.kda;
+        BF* raw_pend = kda_raw_buf + kda_row_off(k.kda_idx, 0, 3 * kLocalWide);
+        BF* raw_new = kda_raw_buf + kda_row_off(k.kda_idx, 1, 3 * kLocalWide);
+        BF* f_pend = kda_f_buf + kda_row_off(k.kda_idx, 0, kLocalWide);
+        BF* f_new = kda_f_buf + kda_row_off(k.kda_idx, 1, kLocalWide);
+        BF* b_pend = kda_b_buf + kda_row_off(k.kda_idx, 0, kLocalHeads);
+        BF* b_new = kda_b_buf + kda_row_off(k.kda_idx, 1, kLocalHeads);
+
+        detail::MultiSeg segs[6] = {
+            {k.q.w8, k.q.sc, kLocalWide, raw_new, 3 * kLocalWide, 1, 0, 0},
+            {k.k.w8, k.k.sc, kLocalWide, raw_new + kLocalWide, 3 * kLocalWide, 1, 0, 0},
+            {k.v.w8, k.v.sc, kLocalWide, raw_new + 2 * kLocalWide, 3 * kLocalWide, 1, 0, 0},
+            {k.g.w8, k.g.sc, kLocalWide, dec_gate, kLocalWide, 1, 0, 0},
+            {k.b.bf, nullptr, kLocalHeads, b_new, kLocalHeads, 0, 0, 0},
+            {k.fa.bf, nullptr, kDim, dec_fa, kDim, 0, 0, 0},
+        };
+        gemv_multi(dec_x, dec_x_f16, kHidden, R, kHidden, segs, 6, stream);
+        k.fb.gemv_bf(dec_fa, kDim, R, f_new, kLocalWide, false, false, stream);
+        PM("kda_in_gemv");
+
+        ck(mirage_glm53_kda_conv_span(raw_pend, raw_new, d_n_pend, R, 3 * kLocalWide,
+                                      k.conv_state, k.conv_w, dec_qkv, commit_all, nullptr, stream),
+           "kda_conv_span");
+        ck(mirage_glm53_kda_recurrent_span(dec_qkv, 3 * kLocalWide, kLocalHeads,
+                                           f_pend, f_new, kLocalWide, b_pend, b_new, kLocalHeads,
+                                           k.dt, k.alog, -5.f, k.state, dec_att, kLocalWide,
+                                           d_n_pend, R, commit_all, nullptr, stream),
+           "kda_recurrent_span");
+        glm53_pdl::launch(k_kda_gate_rows_bf16, dim3(kLocalHeads / 8, R), 256, 0, stream,
+                          dec_att, dec_gate, k.o_norm, dec_att, dec_att_f16, R);
+        PM("kda_state");
+        attn_staged = k.o.gemv_stage(dec_att, dec_att_f16, kLocalWide, R, dec_send, kHidden, false, ring, stream);
+        PM("kda_oproj");
+      } else {
+        const auto& d = *ly.dsa;
+        // Wave-6 Zero-Exposed-RDMA DSA Decode: 3-way d.g split + q_abs overlapped with Indexer + a2a overlapped with d.g!
+        // Part 0: Sharded [qa(384), kva(144), ik(32), iw(8)] -> Fused GEMV + 1.14 KB AllGather OVERLAPPED with d.g[0..511]!
+        detail::MultiSeg dsa_sh[4] = {
+            {d.qa.w8, d.qa.sc, kDsaInLocQa, dec_send, kDsaInPackW, 1, 0, 0},
+            {d.kva.w8, d.kva.sc, kDsaInLocKva, dec_send + kDsaInLocQa, kDsaInPackW, 1, 0, 0},
+            {d.ik.bf, nullptr, kDsaInLocIk, dec_send + kDsaInLocQa + kDsaInLocKva, kDsaInPackW, 0, 0, 0},
+            {d.iw.bf, nullptr, kDsaInLocIw, dec_send + kDsaInLocQa + kDsaInLocKva + kDsaInLocIk, kDsaInPackW, 0, 0, 0},
+        };
+        const int n_sh = short_ctx ? 3 : 4;
+        const size_t dsa_in_bytes = static_cast<size_t>(R) * kDsaInPackW * sizeof(BF);
+        if (!gemv_multi_stage(dec_x, dec_x_f16, kHidden, R, kHidden, dsa_sh, n_sh, kDsaInPackW, ring, stream)) {
+          if (!ring.gather_begin_no_own(dec_send, dsa_in_bytes, stream))
+            throw std::runtime_error("DSA in gather_begin failed");
+        }
+        d.g.gemv_slice(dec_x, dec_x_f16, kHidden, R, 0, 512, dec_gate, kLocalWide, false, false, stream);
+        glm53_pdl::launch(k_v2_collect_unpack_dsa_in_norm, dim3(R), 256, 0, stream,
+                          dec_send, ring.dev_view(), d.qn, dec_qa, dec_qa_f16,
+                          dec_kva, dec_ik, short_ctx ? static_cast<float*>(nullptr) : dec_iw, R);
+        if (!ring.end_fused(stream))
+          throw std::runtime_error("DSA in end_fused failed");
+        if (short_ctx) {
+          d.qb.gemv(dec_qa, dec_qa_f16, kQrank, R, dec_qb, kLocalHeads * (kDim + kRope), false, false, stream);
+        } else {
+          // Sharded iq_loc(1024) -> Fused GEMV + 2 KB AllGather OVERLAPPED with d.qb + fused collect-unpack!
+          constexpr int kLocIq = (kIdxHeads * kIdxDim) / kWorld;
+          const size_t iq_bytes = static_cast<size_t>(R) * kLocIq * sizeof(BF);
+          if (!d.iq.gemv_stage(dec_qa, nullptr, kQrank, R, dec_send, kLocIq, false, ring, stream)) {
+            if (!ring.gather_begin_no_own(dec_send, iq_bytes, stream))
+              throw std::runtime_error("DSA iq gather_begin failed");
+          }
+          d.qb.gemv(dec_qa, dec_qa_f16, kQrank, R, dec_qb, kLocalHeads * (kDim + kRope), false, false, stream);
+          glm53_pdl::launch(k_v2_collect_unpack_dsa_iq, dim3(kWorld, R), 128, 0, stream,
+                            dec_send, ring.dev_view(), dec_iq, R);
+          if (!ring.end_fused(stream))
+            throw std::runtime_error("DSA iq end_fused failed");
+        }
+        PM("dsa_in_gemv");
+
+        const size_t qabs_bytes = static_cast<size_t>(R) * kLocalHeads * kKvWidth * sizeof(BF);
+        if (short_ctx) {
+          if (!ring.begin_fused(stream))
+            throw std::runtime_error("DSA q_abs begin_fused failed");
+          glm53_pdl::launch(k_dsa_q_absorb_q8_stage, dim3(2, kLocalHeads, R), 256, 0, stream,
+                            dec_qb, d.kvb.w8, d.kvb.sc, R, dsa_sc.q_abs_all, ring.dev_view());
+          PM("dsa_q_absorb");
+          d.g.gemv_slice(dec_x, dec_x_f16, kHidden, R, 512, 1024, dec_gate, kLocalWide, false, false, stream);
+          glm53_pdl::launch(k_dsa_store_dcp_fp8, dim3(R), 256, 0, stream,
+                            dec_kva, d.kvn, dec_ik, d.ikn, d.ikb, d_pos, R, rank, d.cache.local_cap,
+                            d.cache.kv_fp8, d.cache.kv_sc, d.cache.k_pe,
+                            d.cache.idx_fp8, d.cache.idx_sc);
+          glm53_pdl::launch(k_dsa_short_ids, dim3(R), 256, 0, stream,
+                            d_pos, R, rank, dsa_sc.final_ids, dsa_sc.final_count);
+          if (!ring.gather_end(dsa_sc.q_abs_local, dsa_sc.q_abs_all, qabs_bytes, stream))
+            throw std::runtime_error("DSA q_abs gather_end failed");
+          PM("rdma_dsa_q+dg1");
+        } else {
+          glm53_pdl::launch(k_dsa_store_dcp_fp8, dim3(R), 256, 0, stream,
+                            dec_kva, d.kvn, dec_ik, d.ikn, d.ikb, d_pos, R, rank, d.cache.local_cap,
+                            d.cache.kv_fp8, d.cache.kv_sc, d.cache.k_pe,
+                            d.cache.idx_fp8, d.cache.idx_sc);
+          if (!ring.begin_fused(stream))
+            throw std::runtime_error("DSA q_abs begin_fused failed");
+          glm53_pdl::launch(k_dsa_q_absorb_q8_stage, dim3(2, kLocalHeads, R), 256, 0, stream,
+                            dec_qb, d.kvb.w8, d.kvb.sc, R, dsa_sc.q_abs_all, ring.dev_view());
+          PM("dsa_store+qabs");
+          // OVERLAP q_abs gather (27.6 / 138 KB) across the ENTIRE Indexer + local Top-2048 -> 0 us exposed wait!
+          glm53_pdl::launch(k_dsa_quant_iq_fp8, dim3(kIdxHeads, R), 128, 0, stream,
+                            dec_iq, dec_iw, d_pos, R, dsa_sc.iq_fp8, dsa_sc.iw_sc, dsa_sc.coarse_hist);
+          if (R == 1) {
+            glm53_pdl::launch(k_dsa_idx_v6_r1, dim3(192), 128, 0, stream,
+                              dsa_sc.iq_fp8, dsa_sc.iw_sc, d.cache.idx_fp8, d.cache.idx_sc,
+                              d_pos, rank, dsa_sc.scores, dsa_sc.coarse_hist);
+          } else if (R == 5) {
+            glm53_pdl::launch(k_dsa_idx_v6<5>, dim3(192), 160, 0, stream,
+                              dsa_sc.iq_fp8, dsa_sc.iw_sc, d.cache.idx_fp8, d.cache.idx_sc,
+                              d_pos, rank, dsa_sc.scores, dsa_sc.score_stride, dsa_sc.coarse_hist);
+          } else {
+            glm53_pdl::launch(k_dsa_index_score_fp8_tc, dim3(144), 128, dsa_idx_tc_smem(R), stream,
+                              dsa_sc.iq_fp8, dsa_sc.iw_sc, d.cache.idx_fp8, d.cache.idx_sc,
+                              d_pos, R, rank, dsa_sc.scores, dsa_sc.score_stride, dsa_sc.coarse_hist);
+          }
+          PM("dsa_idx_score");
+          glm53_pdl::launch(k_dsa_top2048_find_cut, dim3(R), 256, 0, stream,
+                            dsa_sc.coarse_hist, d_pos, R, rank, dsa_sc.cut_bin, dsa_sc.gt_cnt,
+                            dsa_sc.cand_count, dsa_sc.eq_cnt);
+          glm53_pdl::launch(k_dsa_top2048_compact, dim3(48, R), 256, 0, stream,
+                            dsa_sc.scores, dsa_sc.score_stride, d_pos, R, rank, dsa_sc.cut_bin,
+                            dsa_sc.send_scores, dsa_sc.cand_ids, dsa_sc.cand_scores, dsa_sc.cand_count,
+                            dsa_sc.eq_ids, dsa_sc.eq_scores, dsa_sc.eq_cnt);
+          glm53_pdl::launch(k_dsa_top2048_finalize, dim3(R), 512, 0, stream,
+                            dsa_sc.scores, dsa_sc.score_stride, d_pos, R, rank, dsa_sc.cut_bin,
+                            dsa_sc.eq_ids, dsa_sc.eq_scores, dsa_sc.eq_cnt,
+                            dsa_sc.send_scores, dsa_sc.cand_ids, dsa_sc.cand_scores, dsa_sc.cand_count);
+          if (!ring.gather_end(dsa_sc.q_abs_local, dsa_sc.q_abs_all, qabs_bytes, stream))
+            throw std::runtime_error("DSA q_abs gather_end failed");
+          PM("dsa_top_loc+qend");
+          // OVERLAP top2048 gather (4 / 20 KB) with d.g[512..1279] + fused collect-merge!
+          const size_t top_bytes = static_cast<size_t>(R) * kWindow * sizeof(__half);
+          if (!ring.gather_begin_no_own(dsa_sc.send_scores, top_bytes, stream))
+            throw std::runtime_error("DSA top2048 gather_begin failed");
+          d.g.gemv_slice(dec_x, dec_x_f16, kHidden, R, 512, 768, dec_gate, kLocalWide, false, false, stream);
+          glm53_pdl::launch(k_dsa_global_top2048_rdma, dim3(R), 512, 0, stream,
+                            dsa_sc.send_scores, ring.dev_view(), dsa_sc.cand_ids, dsa_sc.cand_count,
+                            d_pos, R, dsa_sc.final_ids, dsa_sc.final_count);
+          if (!ring.end_fused(stream))
+            throw std::runtime_error("DSA top2048 end_fused failed");
+          PM("rdma_dsa_top+dg1");
+        }
+
+        // Wave-5 Register-Resident-Q FlashMLA V5 (28.5 KB SMEM -> 2 CTAs/SM, unified 4 splits -> 0.00e+00 parity!)
+        const int mla_splits = kMlaSplit;
+        glm53_pdl::launch(k_dsa_flash_mla_fp8_split2_v5, dim3(mla_splits, kHeads / 32, R), 256, kMlaV5Smem, stream,
+                          dsa_sc.q_abs_all, R, mla_splits, d.cache.kv_fp8, d.cache.kv_sc, d.cache.k_pe,
+                          dsa_sc.final_ids, dsa_sc.final_count,
+                          dsa_sc.part_m, dsa_sc.part_l, dsa_sc.part_o);
+        // Wave-6L Fused split merge + direct A2A RDMA stage + doorbell OVERLAPPED with d.g + fused collect-merge!
+        if (!ring.begin_fused(stream))
+          throw std::runtime_error("DSA DCP O+LSE begin_fused failed");
+        glm53_pdl::launch(k_dsa_merge_local_splits_a2a_stage, dim3(kHeads, R), 256, 0, stream,
+                          dsa_sc.part_m, dsa_sc.part_l, dsa_sc.part_o, R, mla_splits, dsa_sc.dcp_send, ring.dev_view());
+        PM("dsa_flash_mla");
+        if (short_ctx)
+          d.g.gemv_slice(dec_x, dec_x_f16, kHidden, R, 1536, 1536, dec_gate, kLocalWide, false, false, stream);
+        else
+          d.g.gemv_slice(dec_x, dec_x_f16, kHidden, R, 1280, 1792, dec_gate, kLocalWide, false, false, stream);
+        glm53_pdl::launch(k_dsa_dcp_merge_ranks_a2a_rdma, dim3(kLocalHeads, R), 256, 0, stream,
+                          dsa_sc.dcp_send, ring.dev_view(), R, dsa_sc.o_merged);
+        if (!ring.end_fused(stream))
+          throw std::runtime_error("DSA DCP O+LSE end_fused failed");
+        PM("rdma_dsa_o+dg2");
+        glm53_pdl::launch(k_dsa_expand_gate_q8, dim3(kLocalWide / 8, R), 256, 0, stream,
+                          dsa_sc.o_merged, d.kvb.w8, d.kvb.sc, dec_gate, R, dec_att,
+                          d.o.w8 ? dec_att_f16 : static_cast<__half*>(nullptr));
+        PM("dsa_expand");
+        attn_staged = d.o.gemv_stage(dec_att, dec_att_f16, kLocalWide, R, dec_send, kHidden, false, ring, stream);
+        PM("dsa_oproj");
+      }
+
+      // Wave-6J Fused Attention RDMA Collect + Pre-MLP AttnRes + RMSNorm (dual BF16 + FP16!)
+      launch_rdma_attn_res_dec(R, dec_send, bank, (li % 12) == 0, bank + 1, ly.before_mlp, nullptr, 0, true, attn_staged);
+      PM("rdma+mlp_res");
+      capture_dbg(bank);
+
+      // 2b. FFN (Dense L0 or TP=4 MoE L1..92)
+      BF* ffn_send_ptr = dec_send;
+      bool ffn_staged = false;
+      if (ly.dense) {
+        const auto& dm = *ly.dense;
+        detail::MultiSeg dsegs[2] = {
+            {dm.gate.w8, dm.gate.sc, kLocalDense, dec_sh_g, kLocalDense, 1, 0, 0},
+            {dm.up.w8, dm.up.sc, kLocalDense, dec_sh_u, kLocalDense, 1, 0, 0},
+        };
+        gemv_multi(dec_x, dec_x_f16, kHidden, R, kHidden, dsegs, 2, stream);
+        glm53_pdl::launch(k_situ_bf16, dim3((R * kLocalDense + 1023) / 1024), 256, 0, stream,
+                          dec_sh_g, dec_sh_u, R * kLocalDense, dec_sh_g_f16);
+        ffn_staged = dm.down.gemv_stage(dec_sh_g, dec_sh_g_f16, kLocalDense, R, dec_send, kHidden, false, ring, stream);
+        PM("dense_mlp");
+      } else {
+        const auto& m = *ly.moe;
+        constexpr int kCrWidth = kLocalLatent + kLocalExperts;
+        // 1) Fused Compress + Router + RDMA Stage -> OVERLAP rdma_moe_cr with fused q6_gate_up_situ + fused collect+route!
+        detail::MultiSeg cr[2] = {
+            {m.compress.w8, m.compress.sc, kLocalLatent, dec_send, kCrWidth, 1, 0, 0},
+            {m.router.bf, nullptr, kLocalExperts, dec_send + kLocalLatent, kCrWidth, 0, 0, 0},
+        };
+        const size_t cr_bytes = static_cast<size_t>(R) * kCrWidth * sizeof(BF);
+        if (!gemv_multi_stage(dec_x, dec_x_f16, kHidden, R, kHidden, cr, 2, kCrWidth, ring, stream)) {
+          PM("moe_cr_gemv");
+          if (!ring.gather_begin_no_own(dec_send, cr_bytes, stream))
+            throw std::runtime_error("MoE cr gather_begin failed");
+        } else {
+          PM("moe_cr_gemv");
+        }
+        q6_gate_up_situ(dec_x_f16, kHidden, R, kHidden,
+                        m.gate.packed, m.gate.sc, m.gate.bs,
+                        m.up.packed, m.up.sc, m.up.bs,
+                        dec_sh_g, dec_sh_g_f16, dec_sh_u, kLocalShared, stream);
+        if (R == 1) {
+          glm53_pdl::launch(k_v2_collect_cr_route_r1, dim3(1), 256, 0, stream,
+                            dec_send, ring.dev_view(), m.bias, dec_comp_full, d_ep_plan, d_invalid);
+        } else {
+          glm53_pdl::launch(k_v2_collect_cr_route_rows, dim3(R), 256, 0, stream,
+                            dec_send, ring.dev_view(), m.bias, R, dec_comp_full, dec_tr, dec_tw, d_invalid);
+        }
+        if (!ring.end_fused(stream))
+          throw std::runtime_error("MoE cr end_fused failed");
+        PM("moe_sh_gu+rdma_cr");
+
+        // 2) Wave-6R Coalesced 4-Warp Rotate + High-Occupancy GU (`s1_coal` R=1 / `coal_r5` R=5) + DN + EP Stage!
+        const int max_active = std::min(R * kTop, 256);
+        if (R > 1) {
+          glm53_pdl::launch(k_route_pack_plan, dim3(1), 32, 0, stream,
+                            dec_tr, dec_tw, R, d_ep_plan);
+        }
+        glm53_pdl::launch(k_rotate_tp_f16_v6<false>, dim3(kLatent / 512, max_active), 128, 0, stream,
+                          m.tables, d_ep_plan, dec_comp_full, dec_ep_rot, dec_ep_xbias);
+        if (R == 1) {
+          glm53_pdl::launch(k_jangt_gu_s1_coal<2, 2, 8, 4, false>, dim3(kLocalInter / 16, max_active), 256, 0, stream,
+                            m.tables, d_ep_plan, dec_ep_rot, dec_ep_xbias, dec_ep_mid);
+        } else if (R <= 5) {
+          glm53_pdl::launch(k_jangt_gu_coal_r5<5, 4, 2, 4, 6, false>, dim3(kLocalInter / 16, max_active), 128, 0, stream,
+                            m.tables, d_ep_plan, dec_ep_rot, dec_ep_xbias, dec_ep_mid);
+        } else {
+          glm53_pdl::launch(k_jangt_tp4_gate_up_v5, dim3(kLocalInter / 4, max_active), 128, 0, stream,
+                            m.tables, d_ep_plan, dec_ep_rot, dec_ep_xbias, dec_ep_mid);
+        }
+        if (R == 1) {
+          glm53_pdl::launch(k_jangt_dn_v9_frot<1, 4, 2, 8, 4>, dim3(kLatent / 128, max_active), 256, 0, stream,
+                            m.tables, d_ep_plan, dec_ep_mid, dec_ep_val);
+        } else if (R <= 5) {
+          glm53_pdl::launch(k_jangt_dn_v9_frot<5, 8, 2, 8, 4>, dim3(kLatent / 256, max_active), 256, 0, stream,
+                            m.tables, d_ep_plan, dec_ep_mid, dec_ep_val);
+        } else {
+          glm53_pdl::launch(k_rotate_tp_f16_v6<true>, dim3((kLocalInter / 128 + 3) / 4, max_active), 128, 0, stream,
+                            m.tables, d_ep_plan, dec_ep_mid, dec_ep_rot, dec_ep_xbias);
+          glm53_pdl::launch(k_jangt_tp4_down, dim3(kLatent / 16, max_active), 128, 0, stream,
+                            m.tables, d_ep_plan, dec_ep_rot, dec_ep_xbias, dec_ep_val);
+        }
+        if (!ring.begin_fused(stream))
+          throw std::runtime_error("MoE ep begin_fused failed");
+        if (R == 1) {
+          glm53_pdl::launch(k_v2_ep_reduce_and_stage_r1, dim3(1), 448, 0, stream,
+                            d_ep_plan, dec_ep_val, dec_send, ring.dev_view());
+        } else {
+          glm53_pdl::launch(k_v2_ep_reduce_and_stage, dim3(R * 7), 128, 0, stream,
+                            d_ep_plan, dec_ep_val, dec_send, ring.dev_view(), R);
+        }
+        PM("moe_jangt");
+
+        // 3) OVERLAP rdma_moe_ep with shared_down + single-launch 224-thread k_v2_collect_latent_norm!
+        if (m.down_q6)
+          m.down_q6->gemv(dec_sh_g_f16, kLocalShared, R, dec_send2, kHidden, false, false, stream);
+        else
+          m.down_bf.gemv_bf(dec_sh_g, kLocalShared, R, dec_send2, kHidden, false, false, stream);
+        glm53_pdl::launch(k_v2_collect_latent_norm, dim3(R), 224, 0, stream,
+                          dec_send, ring.dev_view(), m.norm, dec_comp_full, dec_comp_full_f16, R);
+        if (!ring.end_fused(stream))
+          throw std::runtime_error("MoE ep end_fused failed");
+        PM("moe_sh_dn+rdma_ep");
+
+        ffn_staged = m.expand.gemv_stage(dec_comp_full, dec_comp_full_f16,
+                                         kLocalLatent, R, dec_send2, kHidden, /*add=*/true, ring, stream);
+        PM("moe_expand");
+        ffn_send_ptr = dec_send2;
+      }
+
+      // Wave-6J Fused FFN RDMA Collect + Next Layer Pre-Attn (or Output!) AttnRes + RMSNorm (+ optional tap!)
+      if (li + 1 < kLayers) {
+        const auto& nxt = stack[li + 1];
+        const int tap_idx = tap_index_at(li + 1);
+        BF* tap_dst = (use_draft && tap_idx >= 0) ? (dec_taps + tap_idx * kHidden) : nullptr;
+        launch_rdma_attn_res_dec(R, ffn_send_ptr, bank, false, bank + 1, nxt.before_attn, tap_dst, kTapWidth, true, ffn_staged);
+        PM("rdma+attn_res");
+      } else {
+        launch_rdma_attn_res_dec(R, ffn_send_ptr, bank, false, bank + 1, out_res, nullptr, 0, false, ffn_staged);
+        PM("rdma+attn_res");
+      }
+      capture_dbg(bank);
+    }
+
+    // 3. Vocab-Sharded LM Head [40960, 7168] -> 8 B/row Argmax AllGather! (dec_x already normed!)
+    bf16_gemv(dec_x, kHidden, R, kHidden, lm_head_shard, kLocalVocab,
+              dec_vocab_logits, kLocalVocab, true, false, stream);
+    glm53_pdl::launch(k_local_argmax, dim3(R), 256, 0, stream, dec_vocab_logits, R, rank, dec_arg_send);
+    if (!ring.gather(dec_arg_send, dec_arg_recv, static_cast<size_t>(R) * sizeof(ArgmaxPair), stream))
+      throw std::runtime_error("argmax gather failed");
+    glm53_pdl::launch(k_global_argmax, dim3(1), 32, 0, stream, dec_arg_recv, R, d_pred_ids);
+    PM("lm_head+argmax");
+
+    // 4. Advance state (+ KDA stash + DFlash2 append + DFlash2 propose inside the SAME graph!)
+    if (!verify) {
+      glm53_pdl::launch(k_advance_ar, dim3(1), 32, 0, stream,
+                        d_pred_ids, d_pos, d_toks, d_n_pend, d_step_out);
+    } else {
+      glm53_pdl::launch(k_advance_verify5, dim3(1), 32, 0, stream,
+                        d_pred_ids, d_pos, d_old_pos, d_toks, d_n_pend, d_n_commit,
+                        d_anchor, d_step_out, d_vstats, d_vparams);
+      ck(mirage_glm53_kda_stash(kda_raw_buf, kNumKdaLayers, kMaxDecR, 3 * kLocalWide, d_n_commit, stream),
+         "stash raw");
+      ck(mirage_glm53_kda_stash(kda_f_buf, kNumKdaLayers, kMaxDecR, kLocalWide, d_n_commit, stream),
+         "stash f");
+      ck(mirage_glm53_kda_stash(kda_b_buf, kNumKdaLayers, kMaxDecR, kLocalHeads, d_n_commit, stream),
+         "stash b");
+      PM("kda_stash");
+      if (draft) {
+        draft->append_rows(dec_taps, R, d_old_pos, 0, ring, stream, d_n_commit);
+        PM("draft_append");
+        draft->propose_graph(embed_shard, d_anchor, d_pos, d_toks, ring, stream);
+        PM("draft_propose");
+      }
+    }
+  }
+
+  void capture_graphs() {
+    auto capture_one = [&](int R, bool verify, bool short_ctx, cudaGraph_t& g, cudaGraphExec_t& gx) {
+      ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed), "begin capture");
+      record_step(R, verify, short_ctx);
+      ck(cudaStreamEndCapture(stream, &g), "end capture");
+      ck(cudaGraphInstantiate(&gx, g, nullptr, nullptr, 0), "graph instantiate");
+    };
+    capture_one(1, false, true, g_ar1_short, gx_ar1_short);
+    capture_one(1, false, false, g_ar1_long, gx_ar1_long);
+    if (use_draft) {
+      capture_one(kDraftLen, true, true, g_ver5_short, gx_ver5_short);
+      capture_one(kDraftLen, true, false, g_ver5_long, gx_ver5_long);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // High-Throughput Wave-5 Cold Prefill (Chunk up to 4096 tokens, 2-half RDMA overlap!)
+  // -------------------------------------------------------------------------
+  void prefill_chunk(const int* ids, int n, bool need_logits, int tap_keep, int* out_next_tok,
+                     EventProf* prof = nullptr, const float* vis_rows = nullptr, int n_vis = 0) {
+    auto PM = [&](const char* lbl) { if (prof) prof->mark(lbl); };
+    if (n <= 0 || n > kPrefillMaxChunk || host_pos + n > max_ctx)
+      throw std::invalid_argument("invalid v2 prefill chunk size or position");
+    spec_primed = false;
+    flush_kda_pending();
+
+    auto& bring = *bulk_ring;
+    auto& dring = *decode_ring;
+    PrefillWorkspace ws{prefill_ws_mem, kPrefillWsBytes};
+
+    // Persistent per-chunk buffers inside 1792 MiB workspace (supports full N = 4096!):
+    int* d_ids = ws.take<int>(n);
+    ck(cudaMemcpyAsync(d_ids, ids, n * sizeof(int), cudaMemcpyHostToDevice, stream), "pf ids H2D");
+    int* d_vis_idx = nullptr;
+    float* d_vis_rows = nullptr;
+    if (n_vis > 0) {
+      std::vector<int> h_vidx(n, -1);
+      int next_v = 0;
+      for (int i = 0; i < n; ++i)
+        if (ids[i] == -1) h_vidx[i] = next_v++;
+      if (next_v != n_vis) throw std::invalid_argument("vision row count mismatch");
+      d_vis_idx = ws.take<int>(n);
+      ck(cudaMemcpyAsync(d_vis_idx, h_vidx.data(), n * sizeof(int), cudaMemcpyHostToDevice, stream), "pf vidx H2D");
+      if (rank == 0) {
+        if (!vis_rows) throw std::invalid_argument("missing rank 0 vision rows");
+        d_vis_rows = ws.take<float>(static_cast<size_t>(n_vis) * kHidden);
+        ck(cudaMemcpyAsync(d_vis_rows, vis_rows, static_cast<size_t>(n_vis) * kHidden * sizeof(float),
+                           cudaMemcpyHostToDevice, stream), "pf vrows H2D");
+      }
+    }
+    BF* frame_sealed = ws.take<BF>(static_cast<size_t>(n) * 8 * kHidden);
+    float* frame_active = ws.take<float>(static_cast<size_t>(n) * kHidden);
+    BF* x = ws.take<BF>(static_cast<size_t>(n) * kHidden);
+    const int n_pad = (n + 3) & ~3;
+    BF* send_h = ws.take<BF>(static_cast<size_t>(n_pad) * kHidden);
+    BF* send_h2 = ws.take<BF>(static_cast<size_t>(n_pad) * kHidden);
+    if (n_pad > n) {
+      const size_t pad_bytes = static_cast<size_t>(n_pad - n) * kHidden * sizeof(BF);
+      ck(cudaMemsetAsync(send_h + static_cast<size_t>(n) * kHidden, 0, pad_bytes, stream), "zero send_h pad");
+      ck(cudaMemsetAsync(send_h2 + static_cast<size_t>(n) * kHidden, 0, pad_bytes, stream), "zero send_h2 pad");
+    }
+    // recv_h only needed for small gathers (DSA in/iq, MoE cr -> max 1120*4 = 4480 < kHidden)!
+    BF* recv_h = ws.take<BF>(static_cast<size_t>(kWorld) * n * (kLocalLatent + kLocalExperts));
+    // Capture ONLY the tail rows that actually survive in DFlash2's 1024-slot ring (<= 84 MiB)!
+    const int tap_r0 = (tap_keep > 0) ? std::max(0, n - std::min(tap_keep, kDraftWindow)) : n;
+    const int tap_cnt = n - tap_r0;
+    BF* taps = (tap_cnt > 0) ? ws.take<BF>(static_cast<size_t>(tap_cnt) * kTapWidth) : nullptr;
+
+    // Wave-6H/6L: 2-Split Streamed RS+AG (PIPE2S, ag_waves=4 optimal!) + Overlap default ON for n >= 1024!
+    const char* env_pipe2s = std::getenv("MIRAGE_K31_PF_PIPE2S");
+    const bool allow_pipe2s = env_pipe2s ? (env_pipe2s[0] != '0') : (n >= 1024);
+    const char* env_pipe2 = std::getenv("MIRAGE_K31_PF_PIPE2");
+    const bool allow_pipe2 = env_pipe2 ? (env_pipe2[0] != '0') : false;
+    const char* env_sres = std::getenv("MIRAGE_K31_PF_STREAM_RES");
+    const bool allow_stream_res = env_sres ? (env_sres[0] != '0') : true;
+    const char* env_pf_ov = std::getenv("MIRAGE_K31_PF_OVERLAP");
+    const bool pf_overlap = env_pf_ov ? (env_pf_ov[0] != '0') : (n >= 1024);
+    const char* env_agw = std::getenv("MIRAGE_K31_AG_WAVES");
+    const int ag_waves = std::max(1, std::min(kMaxAgWaves, env_agw ? std::atoi(env_agw) : 3));
+    const char* env_h0p = std::getenv("MIRAGE_K31_PF_H0_PCT");
+    const int h0_pct_hi = env_h0p ? std::clamp(std::atoi(env_h0p), 10, 60) : 40;
+    const char* env_h0lo = std::getenv("MIRAGE_K31_PF_H0_LO_PCT");
+    const int h0_pct_lo = env_h0lo ? std::clamp(std::atoi(env_h0lo), 10, 60) : 25;
+
+    // Helper: Optimal 2-Split Streamed RS+AG / Monolithic Streamed / Legacy-Pipe2 projection + AllReduce + Mixed AttnRes!
+    auto run_proj_rdma_res = [&](const V2Linear& proj, PrefillWorkspace psub,
+                                 const BF* x_in, int x_cols, BF* out_buf, bool proj_add,
+                                 int bank, bool fresh, int count,
+                                 const V2ResWeights* rw, BF* tap_dst,
+                                 const char* lbl_proj, const char* lbl_rdma, const char* lbl_res) {
+      if (allow_pipe2s && !allow_pipe2 && n >= 512) {
+        const int h0 = (((n * (x_cols <= 1024 ? h0_pct_lo : h0_pct_hi)) / 100) & ~3);
+        const int h1 = n - h0;
+        const int h1_pad = n_pad - h0;
+        if (h0 >= 64 && h1 >= 64 && (h1_pad & 3) == 0) {
+          // Materialize once into BF16 for both halves when full weight <= 48 MB (m.expand 12.8 MB, k.o/d.o 44 MB -> -15 ms!).
+          const BF* wb = (proj.w8 && static_cast<size_t>(kHidden) * x_cols * sizeof(BF) <= (48ULL << 20))
+                             ? proj.materialize_bf16(psub, stream)
+                             : nullptr;
+          // 1) Half 0 GEMM -> Half 0 RS+AG on bulk_stream
+          if (wb) blas.bf16_mm(psub, wb, x_in, out_buf, h0, kHidden, x_cols, kHidden, proj_add, stream);
+          else proj.gemm(blas, psub, x_in, out_buf, h0, kHidden, proj_add, stream);
+          ck(cudaEventRecord(ev_main, stream), "p2s h0 gemm");
+          ck(cudaStreamWaitEvent(bulk_stream, ev_main, 0), "p2s h0 wait");
+          if (!bring.allreduce_bf16(out_buf, out_buf, static_cast<size_t>(h0) * kHidden * sizeof(BF), bulk_stream))
+            throw std::runtime_error("pf pipe2s h0 allreduce failed");
+          ck(cudaEventRecord(ev_bulk, bulk_stream), "p2s h0 rdma");
+
+          // 2) Half 1 GEMM (OVERLAPS 100% with Half 0 RS+AG!) -> Half 1 Streamed RS+AG on bulk_stream
+          if (wb) {
+            blas.bf16_mm(psub, wb, x_in + static_cast<size_t>(h0) * x_cols,
+                         out_buf + static_cast<size_t>(h0) * kHidden, h1, kHidden, x_cols, kHidden, proj_add, stream);
+          } else {
+            proj.gemm(blas, psub, x_in + static_cast<size_t>(h0) * x_cols,
+                      out_buf + static_cast<size_t>(h0) * kHidden, h1, kHidden, proj_add, stream);
+          }
+          PM(lbl_proj);
+          ck(cudaEventRecord(ev_main1, stream), "p2s h1 gemm");
+          ck(cudaStreamWaitEvent(bulk_stream, ev_main1, 0), "p2s h1 wait");
+          void* ag_ev_ptrs[kMaxAgWaves];
+          for (int i = 0; i < ag_waves; ++i) ag_ev_ptrs[i] = ev_ag[i];
+          V2RdmaRing::AgWaveRange ag_ranges[kMaxAgWaves]{};
+          int num_ag = 0;
+          if (!bring.allreduce_bf16_rs_ag_streamed(out_buf + static_cast<size_t>(h0) * kHidden,
+                                                   out_buf + static_cast<size_t>(h0) * kHidden,
+                                                   h1_pad, kHidden * static_cast<int>(sizeof(BF)),
+                                                   bulk_stream, ev_bulk1, ag_ev_ptrs, ag_ranges, ag_waves, &num_ag))
+            throw std::runtime_error("pf pipe2s h1 streamed RS+AG failed");
+
+          // 3) Half 0 AttnRes (OVERLAPS 100% with Half 1 RS+AG!)
+          ck(cudaStreamWaitEvent(stream, ev_bulk, 0), "p2s h0 res wait");
+          if (rw) {
+            k_attn_res_pf_mixed<<<std::min(48, h0), 256, 0, stream>>>(
+                out_buf, 0, h0, frame_sealed, frame_active, bank, fresh, count,
+                rw->proj, rw->norm, rw->gamma, x, tap_dst, kTapWidth, tap_r0, 0, -1, n);
+          } else {
+            k_add_bf16_to_active_bank<<<dim3((kHidden + 1023) / 1024, h0), 256, 0, stream>>>(
+                out_buf, frame_active, 0, h0, 0, -1, n);
+          }
+
+          // 4) Half 1 Streamed AttnRes (Wave 0 own slice overlaps with AG; Waves 1..num_ag follow AG waves!)
+          const int slice1 = h1_pad / kWorld;
+          ck(cudaStreamWaitEvent(stream, ev_bulk1, 0), "p2s h1 wait rs");
+          if (rw) {
+            k_attn_res_pf_mixed<<<std::min(48, slice1), 256, 0, stream>>>(
+                out_buf, h0 + rank * slice1, slice1, frame_sealed, frame_active, bank, fresh, count,
+                rw->proj, rw->norm, rw->gamma, x, tap_dst, kTapWidth, tap_r0, 0, -1, n);
+          } else {
+            k_add_bf16_to_active_bank<<<dim3((kHidden + 1023) / 1024, slice1), 256, 0, stream>>>(
+                out_buf, frame_active, h0 + rank * slice1, slice1, 0, -1, n);
+          }
+          for (int wi = 0; wi < num_ag; ++wi) {
+            ck(cudaStreamWaitEvent(stream, ev_ag[wi], 0), "p2s h1 wait ag");
+            if (wi + 1 == num_ag) PM(lbl_rdma);
+            const int w_cnt = ag_ranges[wi].row_cnt;
+            const int grid_r = std::min(wi + 1 == num_ag ? 96 : 48, 3 * w_cnt);
+            if (rw) {
+              k_attn_res_pf_mixed<<<grid_r, 256, 0, stream>>>(
+                  out_buf, h0 + ag_ranges[wi].row_off, w_cnt, frame_sealed, frame_active, bank, fresh, count,
+                  rw->proj, rw->norm, rw->gamma, x, tap_dst, kTapWidth, tap_r0, slice1, rank, n);
+            } else {
+              k_add_bf16_to_active_bank<<<dim3((kHidden + 1023) / 1024, 3 * w_cnt), 256, 0, stream>>>(
+                  out_buf, frame_active, h0 + ag_ranges[wi].row_off, w_cnt, slice1, rank, n);
+            }
+          }
+          PM(lbl_res);
+          return;
+        }
+      }
+      const bool stream_res = !allow_pipe2 && allow_stream_res && (n >= 256);
+      if (stream_res) {
+        proj.gemm(blas, psub, x_in, out_buf, n, kHidden, proj_add, stream);
+        PM(lbl_proj);
+        ck(cudaEventRecord(ev_main, stream), "sres ev_main");
+        ck(cudaStreamWaitEvent(bulk_stream, ev_main, 0), "sres bulk wait");
+        void* ag_ev_ptrs[kMaxAgWaves];
+        for (int i = 0; i < ag_waves; ++i) ag_ev_ptrs[i] = ev_ag[i];
+        V2RdmaRing::AgWaveRange ag_ranges[kMaxAgWaves]{};
+        int num_ag = 0;
+        if (!bring.allreduce_bf16_rs_ag_streamed(out_buf, out_buf, n_pad, kHidden * static_cast<int>(sizeof(BF)),
+                                                 bulk_stream, ev_bulk, ag_ev_ptrs, ag_ranges, ag_waves, &num_ag))
+          throw std::runtime_error("pf streamed RS+AG failed");
+        const int slice_rows = n_pad / kWorld;
+        // Wave 0: rank's own slice immediately after Phase 1 RS completes (overlaps with Phase 2 AG!)
+        ck(cudaStreamWaitEvent(stream, ev_bulk, 0), "sres wait rs");
+        if (rw) {
+          k_attn_res_pf_mixed<<<std::min(48, slice_rows), 256, 0, stream>>>(
+              out_buf, rank * slice_rows, slice_rows, frame_sealed, frame_active, bank, fresh, count,
+              rw->proj, rw->norm, rw->gamma, x, tap_dst, kTapWidth, tap_r0, 0, -1, n);
+        } else {
+          k_add_bf16_to_active_bank<<<dim3((kHidden + 1023) / 1024, slice_rows), 256, 0, stream>>>(
+              out_buf, frame_active, rank * slice_rows, slice_rows, 0, -1, n);
+        }
+        // Waves 1..num_ag: each AG wave covers 3 peers' ready sub-slices while remaining AG chunks stay in flight!
+        for (int wi = 0; wi < num_ag; ++wi) {
+          ck(cudaStreamWaitEvent(stream, ev_ag[wi], 0), "sres wait ag");
+          if (wi + 1 == num_ag) PM(lbl_rdma);
+          const int w_cnt = ag_ranges[wi].row_cnt;
+          const int grid_r = std::min(wi + 1 == num_ag ? 96 : 48, 3 * w_cnt);
+          if (rw) {
+            k_attn_res_pf_mixed<<<grid_r, 256, 0, stream>>>(
+                out_buf, ag_ranges[wi].row_off, w_cnt, frame_sealed, frame_active, bank, fresh, count,
+                rw->proj, rw->norm, rw->gamma, x, tap_dst, kTapWidth, tap_r0, slice_rows, rank, n);
+          } else {
+            k_add_bf16_to_active_bank<<<dim3((kHidden + 1023) / 1024, 3 * w_cnt), 256, 0, stream>>>(
+                out_buf, frame_active, ag_ranges[wi].row_off, w_cnt, slice_rows, rank, n);
+          }
+        }
+        PM(lbl_res);
+        return;
+      }
+      const bool pipe2 = allow_pipe2 && (n >= 256) && ((n & 1) == 0);
+      if (!pipe2) {
+        proj.gemm(blas, psub, x_in, out_buf, n, kHidden, proj_add, stream);
+        PM(lbl_proj);
+        if (!bring.allreduce_bf16(out_buf, out_buf, static_cast<size_t>(n) * kHidden * sizeof(BF), stream))
+          throw std::runtime_error("pf bulk allreduce failed");
+        PM(lbl_rdma);
+        if (rw) {
+          k_attn_res_pf_mixed<<<std::min(96, n), 256, 0, stream>>>(
+              out_buf, 0, n, frame_sealed, frame_active, bank, fresh, count,
+              rw->proj, rw->norm, rw->gamma, x, tap_dst, kTapWidth, tap_r0);
+        } else {
+          k_add_bf16_to_active_bank<<<dim3((kHidden + 1023) / 1024, n), 256, 0, stream>>>(
+              out_buf, frame_active, 0, n);
+        }
+        PM(lbl_res);
+        return;
+      }
+      const int h0 = n / 2, h1 = n - h0;
+      const BF* wb = proj.materialize_bf16(psub, stream);
+      // Half 0 GEMM -> bulk_stream RS+AG Half 0
+      blas.bf16_mm(psub, wb, x_in, out_buf, h0, kHidden, x_cols, kHidden, proj_add, stream);
+      ck(cudaEventRecord(ev_main, stream), "p2 h0 gemm");
+      ck(cudaStreamWaitEvent(bulk_stream, ev_main, 0), "p2 h0 wait");
+      if (!bring.allreduce_bf16(out_buf, out_buf, static_cast<size_t>(h0) * kHidden * sizeof(BF), bulk_stream))
+        throw std::runtime_error("pf pipe2 h0 allreduce failed");
+      ck(cudaEventRecord(ev_bulk, bulk_stream), "p2 h0 rdma");
+      // Half 1 GEMM (OVERLAPS with Half 0 RS+AG!) -> bulk_stream RS+AG Half 1
+      blas.bf16_mm(psub, wb, x_in + static_cast<size_t>(h0) * x_cols,
+                   out_buf + static_cast<size_t>(h0) * kHidden, h1, kHidden, x_cols, kHidden, proj_add, stream);
+      ck(cudaEventRecord(ev_main, stream), "p2 h1 gemm");
+      ck(cudaStreamWaitEvent(bulk_stream, ev_main, 0), "p2 h1 wait");
+      if (!bring.allreduce_bf16(out_buf + static_cast<size_t>(h0) * kHidden,
+                                out_buf + static_cast<size_t>(h0) * kHidden,
+                                static_cast<size_t>(h1) * kHidden * sizeof(BF), bulk_stream))
+        throw std::runtime_error("pf pipe2 h1 allreduce failed");
+      ck(cudaEventRecord(ev_bulk1, bulk_stream), "p2 h1 rdma");
+      PM(lbl_proj);
+      // Half 0 AttnRes V7 (OVERLAPS with Half 1 RS+AG! 80 CTAs -> high occupancy while leaving headroom for bulk_stream!)
+      ck(cudaStreamWaitEvent(stream, ev_bulk, 0), "p2 h0 res wait");
+      if (rw) {
+        k_attn_res_pf_mixed<<<std::min(80, h0), 256, 0, stream>>>(
+            out_buf, 0, h0, frame_sealed, frame_active, bank, fresh, count,
+            rw->proj, rw->norm, rw->gamma, x, tap_dst, kTapWidth, tap_r0);
+      } else {
+        k_add_bf16_to_active_bank<<<dim3((kHidden + 1023) / 1024, h0), 256, 0, stream>>>(
+            out_buf, frame_active, 0, h0);
+      }
+      ck(cudaStreamWaitEvent(stream, ev_bulk1, 0), "p2 h1 res wait");
+      PM(lbl_rdma);
+      if (rw) {
+        k_attn_res_pf_mixed<<<std::min(96, h1), 256, 0, stream>>>(
+            out_buf, h0, h1, frame_sealed, frame_active, bank, fresh, count,
+            rw->proj, rw->norm, rw->gamma, x, tap_dst, kTapWidth, tap_r0);
+      } else {
+        k_add_bf16_to_active_bank<<<dim3((kHidden + 1023) / 1024, h1), 256, 0, stream>>>(
+            out_buf, frame_active, h0, h1);
+      }
+      PM(lbl_res);
+    };
+
+    // 1. Vocab-sharded embed (+ optional rank-0 vision row injection) -> AllReduce -> Mixed-Precision AttnRes!
+    if (n_vis > 0) {
+      glm53_pdl::launch(k_vocab_embed_vis, dim3((kHidden + 1023) / 1024, n), 256, 0, stream,
+                        embed_shard, d_ids, d_vis_idx, d_vis_rows, send_h, n, rank);
+    } else {
+      glm53_pdl::launch(k_vocab_embed, dim3((kHidden + 1023) / 1024, n), 256, 0, stream,
+                        embed_shard, d_ids, send_h, n, rank);
+    }
+    if (!bring.allreduce_bf16(send_h, send_h, static_cast<size_t>(n) * kHidden * sizeof(BF), stream))
+      throw std::runtime_error("pf embed allreduce failed");
+    k_attn_res_pf_mixed<<<std::min(96, n), 256, 0, stream>>>(
+        send_h, 0, n, frame_sealed, frame_active, 0, true, 1,
+        stack[0].before_attn.proj, stack[0].before_attn.norm, stack[0].before_attn.gamma,
+        x, static_cast<BF*>(nullptr), 0, n);
+    PM("pf_embed");
+
+    for (int li = 0; li < kLayers; ++li) {
+      const auto& ly = stack[li];
+      const int bank = blocks_for(li + 1);
+
+      // Quantize x ONCE per sublayer for optional W8A8 Q8 projections sharing x (default OFF = lossless BF16!)
+      PrefillWorkspace sub = ws;
+      int8_t* xq = nullptr;
+      float* xsc = nullptr;
+      if (blas.use_w8a8 && n >= 32) {
+        xq = sub.take<int8_t>(static_cast<size_t>(n) * kHidden);
+        xsc = sub.take<float>(n);
+        k_quant_act_i8<<<n, 256, 0, stream>>>(x, kHidden, xq, xsc);
+      }
+
+      if (ly.kda) {
+        const auto& k = *ly.kda;
+        BF* raw_q = sub.take<BF>(static_cast<size_t>(n) * kLocalWide);
+        BF* raw_k = sub.take<BF>(static_cast<size_t>(n) * kLocalWide);
+        BF* raw_v = sub.take<BF>(static_cast<size_t>(n) * kLocalWide);
+        BF* conv_q = sub.take<BF>(static_cast<size_t>(n) * kLocalWide);
+        BF* conv_k = sub.take<BF>(static_cast<size_t>(n) * kLocalWide);
+        BF* conv_v = sub.take<BF>(static_cast<size_t>(n) * kLocalWide);
+        BF* gate = sub.take<BF>(static_cast<size_t>(n) * kLocalWide);
+        BF* f_buf = sub.take<BF>(static_cast<size_t>(n) * kLocalWide);
+        BF* b_buf = sub.take<BF>(static_cast<size_t>(n) * kLocalHeads);
+        BF* fa_buf = sub.take<BF>(static_cast<size_t>(n) * kDim);
+        BF* att_out = sub.take<BF>(static_cast<size_t>(n) * kLocalWide);
+
+        k.q.gemm(blas, sub, x, raw_q, n, kLocalWide, false, stream, xq, xsc);
+        k.k.gemm(blas, sub, x, raw_k, n, kLocalWide, false, stream, xq, xsc);
+        k.v.gemm(blas, sub, x, raw_v, n, kLocalWide, false, stream, xq, xsc);
+        k.g.gemm(blas, sub, x, gate, n, kLocalWide, false, stream, xq, xsc);
+        k.b.gemm(blas, sub, x, b_buf, n, kLocalHeads, false, stream);
+        k.fa.gemm(blas, sub, x, fa_buf, n, kDim, false, stream);
+        k.fb.gemm(blas, sub, fa_buf, f_buf, n, kLocalWide, false, stream);
+        PM("pf_kda_in");
+
+        k_prefill_kda_conv_split<<<dim3(3 * kLocalWide / 256, (n + 15) / 16), 256, 0, stream>>>(
+            raw_q, raw_k, raw_v, k.conv_state, k.conv_q, k.conv_k, k.conv_v,
+            conv_q, conv_k, conv_v, n);
+        k_prefill_kda_save_hist_split<<<3 * kLocalWide / 256, 256, 0, stream>>>(
+            raw_q, raw_k, raw_v, k.conv_state, n);
+        PM("pf_kda_conv");
+
+        prefill_kda_wy(sub, conv_q, conv_k, conv_v, f_buf, b_buf, gate, k.dt, k.alog, k.o_norm,
+                       k.state, att_out, n, stream);
+        PM("pf_kda_wy");
+        run_proj_rdma_res(k.o, sub, att_out, kLocalWide, send_h, false,
+                          bank, (li % 12) == 0, bank + 1, &ly.before_mlp, nullptr,
+                          "pf_kda_oproj", "pf_rdma_attn", "pf_mlp_res");
+      } else {
+        const auto& d = *ly.dsa;
+        const bool need_idx = (host_pos + n > kWindow);
+        constexpr int kPfMlaBatch = 256;
+        const int bsz = std::min(n, kPfMlaBatch);
+
+        BF* qa = sub.take<BF>(static_cast<size_t>(n) * kQrank);
+        BF* kva = sub.take<BF>(static_cast<size_t>(n) * kKvWidth);
+        BF* gate = sub.take<BF>(static_cast<size_t>(n) * kLocalWide);
+        BF* ik = sub.take<BF>(static_cast<size_t>(n) * kIdxDim);
+        BF* iq = need_idx ? sub.take<BF>(static_cast<size_t>(n) * kIdxHeads * kIdxDim) : nullptr;
+        float* iw = need_idx ? sub.take<float>(static_cast<size_t>(n) * kIdxHeads) : nullptr;
+        BF* att_out = sub.take<BF>(static_cast<size_t>(n) * kLocalWide);
+        BF* wv = sub.take<BF>(kLocalHeads * kDim * kCdim);
+
+        // Sharded qa(384), kva(144), ik(32), iw(8) -> tiny 1.14 KB/tok bulk gather!
+        {
+          PrefillWorkspace dsub = sub;
+          BF* qa_l = dsub.take<BF>(static_cast<size_t>(n) * kDsaInLocQa);
+          BF* kva_l = dsub.take<BF>(static_cast<size_t>(n) * kDsaInLocKva);
+          BF* ik_l = dsub.take<BF>(static_cast<size_t>(n) * kDsaInLocIk);
+          BF* iw_l = dsub.take<BF>(static_cast<size_t>(n) * kDsaInLocIw);
+          d.qa.gemm(blas, dsub, x, qa_l, n, kDsaInLocQa, false, stream, xq, xsc);
+          d.kva.gemm(blas, dsub, x, kva_l, n, kDsaInLocKva, false, stream, xq, xsc);
+          d.ik.gemm(blas, dsub, x, ik_l, n, kDsaInLocIk, false, stream);
+          d.iw.gemm(blas, dsub, x, iw_l, n, kDsaInLocIw, false, stream);
+          BF* p0 = dsub.take<BF>(static_cast<size_t>(n) * (kDsaInLocQa + kDsaInLocKva));
+          BF* p1 = dsub.take<BF>(static_cast<size_t>(n) * (kDsaInLocIk + kDsaInLocIw));
+          k_pack_two_bf16<<<dim3(((kDsaInLocQa + kDsaInLocKva) + 255) / 256, n), 256, 0, stream>>>(
+              qa_l, kDsaInLocQa, kva_l, kDsaInLocKva, p0, n);
+          k_pack_two_bf16<<<dim3(((kDsaInLocIk + kDsaInLocIw) + 255) / 256, n), 256, 0, stream>>>(
+              ik_l, kDsaInLocIk, iw_l, kDsaInLocIw, p1, n);
+          k_pack_two_bf16<<<dim3((kDsaInPackW + 255) / 256, n), 256, 0, stream>>>(
+              p0, kDsaInLocQa + kDsaInLocKva, p1, kDsaInLocIk + kDsaInLocIw, send_h, n);
+          if (pf_overlap) {
+            ck(cudaEventRecord(ev_main, stream), "dsa_in ev_main");
+            ck(cudaStreamWaitEvent(bulk_stream, ev_main, 0), "dsa_in wait_main");
+            if (!bring.gather(send_h, recv_h, static_cast<size_t>(n) * kDsaInPackW * sizeof(BF), bulk_stream))
+              throw std::runtime_error("pf DSA in gather failed");
+            ck(cudaEventRecord(ev_bulk, bulk_stream), "dsa_in ev_bulk");
+            d.g.gemm(blas, dsub, x, gate, n, kLocalWide, false, stream, xq, xsc);
+            ck(cudaStreamWaitEvent(stream, ev_bulk, 0), "dsa_in join");
+          } else {
+            if (!bring.gather(send_h, recv_h, static_cast<size_t>(n) * kDsaInPackW * sizeof(BF), stream))
+              throw std::runtime_error("pf DSA in gather failed");
+            d.g.gemm(blas, dsub, x, gate, n, kLocalWide, false, stream, xq, xsc);
+          }
+          k_unpack_dsa_in<<<dim3((kWorld * kDsaInPackW + 255) / 256, n), 256, 0, stream>>>(
+              recv_h, qa, kva, ik, iw, n);
+        }
+        k_rmsnorm_bf16<<<n, 256, 0, stream>>>(qa, kQrank, d.qn, qa, kQrank, kQrank);
+        if (need_idx) {
+          constexpr int kLocIq = (kIdxHeads * kIdxDim) / kWorld;
+          d.iq.gemm(blas, sub, qa, send_h, n, kLocIq, false, stream);
+          if (!bring.gather(send_h, recv_h, static_cast<size_t>(n) * kLocIq * sizeof(BF), stream))
+            throw std::runtime_error("pf DSA iq gather failed");
+          k_unpack_dsa_iq<<<dim3(((kIdxHeads * kIdxDim) / 4 + 255) / 256, n), 256, 0, stream>>>(
+              recv_h, iq, n);
+        }
+        PM("pf_dsa_in");
+
+        // Wave-5B Replicated-KV Local-24-Head Prefill for <=64K (0 MB q_abs & 0 MB dcp_a2a RDMA, 4x less MLA/indexer!)
+        // Keeps full 1M DCP=4 path intact for >64K!
+        const bool use_local24 = (host_pos + n <= 65536);
+        BF* q_abs_loc = sub.take<BF>(static_cast<size_t>(n) * kLocalHeads * kKvWidth);
+        BF* o_merged_all = sub.take<BF>(static_cast<size_t>(n) * kLocalHeads * kCdim);
+
+        if (use_local24) {
+          const int tot_ctx = host_pos + n;
+          __nv_fp8_storage_t* g_kv_fp8 = sub.take<__nv_fp8_storage_t>(static_cast<size_t>(tot_ctx) * kCdim);
+          __half* g_kv_sc = sub.take<__half>(static_cast<size_t>(tot_ctx) * 4);
+          BF* g_k_pe = sub.take<BF>(static_cast<size_t>(tot_ctx) * kRope);
+          __nv_fp8_storage_t* g_idx_fp8 = need_idx ? sub.take<__nv_fp8_storage_t>(static_cast<size_t>(tot_ctx) * kIdxDim) : nullptr;
+          __half* g_idx_sc = need_idx ? sub.take<__half>(static_cast<size_t>(tot_ctx)) : nullptr;
+
+          // If past KV exists, pack & gather past slots on bulk_stream OVERLAPPED with qb + q_absorb + d.g!
+          const int m_max = (host_pos > 0) ? dcp_local_count(host_pos, 0) : 0;
+          const int m_mine = (host_pos > 0) ? dcp_local_count(host_pos, rank) : 0;
+          DsaPackedSlot* send_kv = (m_max > 0) ? sub.take<DsaPackedSlot>(m_max) : nullptr;
+          DsaPackedSlot* recv_kv = (m_max > 0) ? sub.take<DsaPackedSlot>(static_cast<size_t>(kWorld) * m_max) : nullptr;
+          if (m_max > 0) {
+            if (m_mine > 0)
+              k_dsa_pack_dcp_slots<<<m_mine, 256, 0, stream>>>(
+                  d.cache.kv_fp8, d.cache.kv_sc, d.cache.k_pe, d.cache.idx_fp8, d.cache.idx_sc, m_mine, send_kv);
+            ck(cudaEventRecord(ev_main, stream), "l24 kv pack");
+            ck(cudaStreamWaitEvent(bulk_stream, ev_main, 0), "l24 kv wait");
+            if (!bring.gather(send_kv, recv_kv, static_cast<size_t>(m_max) * sizeof(DsaPackedSlot), bulk_stream))
+              throw std::runtime_error("pf local24 past KV gather failed");
+            ck(cudaEventRecord(ev_bulk, bulk_stream), "l24 kv gathered");
+          }
+
+          {
+            PrefillWorkspace qsub = sub;
+            BF* qb = qsub.take<BF>(static_cast<size_t>(n) * kLocalHeads * (kDim + kRope));
+            BF* wk = qsub.take<BF>(kLocalHeads * kDim * kCdim);
+            BF* q_nope_h = qsub.take<BF>(static_cast<size_t>(kLocalHeads) * n * kDim);
+            BF* q_lat_h = qsub.take<BF>(static_cast<size_t>(kLocalHeads) * n * kCdim);
+            d.qb.gemm(blas, qsub, qa, qb, n, kLocalHeads * (kDim + kRope), false, stream);
+            k_unpack_kvb_split<<<dim3(kCdim / 1024 + 1, kDim, kLocalHeads), 256, 0, stream>>>(
+                d.kvb.w8, d.kvb.sc, wk, wv);
+            k_prefill_split_qb<<<dim3(kLocalHeads, n), 256, 0, stream>>>(qb, q_nope_h, q_abs_loc, n);
+            {
+              float alpha = 1.f, beta = 0.f;
+              ck_blas(cublasGemmStridedBatchedEx(
+                  blas.handle, CUBLAS_OP_N, CUBLAS_OP_N,
+                  kCdim, n, kDim, &alpha,
+                  wk, CUDA_R_16BF, kCdim, kDim * kCdim,
+                  q_nope_h, CUDA_R_16BF, kDim, static_cast<long long>(n) * kDim, &beta,
+                  q_lat_h, CUDA_R_16BF, kCdim, static_cast<long long>(n) * kCdim,
+                  kLocalHeads, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT), "pf q_absorb");
+            }
+            k_prefill_pack_qabs<<<dim3(kLocalHeads, n), 256, 0, stream>>>(q_lat_h, q_abs_loc, n);
+            PM("pf_dsa_qabs");
+          }
+
+          if (m_max > 0) {
+            ck(cudaStreamWaitEvent(stream, ev_bulk, 0), "l24 kv join");
+            k_dsa_unpack_global_slots<<<host_pos, 256, 0, stream>>>(
+                recv_kv, m_max, host_pos, g_kv_fp8, g_kv_sc, g_k_pe, g_idx_fp8, g_idx_sc);
+          }
+          k_dsa_quant_store_global_and_dcp<<<n, 256, 0, stream>>>(
+              kva, d.kvn, ik, d.ikn, d.ikb, host_pos, n, rank, d.cache.local_cap,
+              g_kv_fp8, g_kv_sc, g_k_pe, g_idx_fp8, g_idx_sc,
+              d.cache.kv_fp8, d.cache.kv_sc, d.cache.k_pe, d.cache.idx_fp8, d.cache.idx_sc);
+          PM("pf_dsa_g+store");
+
+          if (!need_idx) {
+            k_dsa_flash_mla_fp8_prefill_local24_dense_v5<<<dim3(2, (n + 1) / 2), 256, kMlaV5Smem, stream>>>(
+                q_abs_loc, n, host_pos, g_kv_fp8, g_kv_sc, g_k_pe, o_merged_all);
+            PM("pf_dsa_mla_l24");
+          } else {
+            // 4-Way Token-Sharded Exact Global Indexer (4x less compute, 0 score gather, 8 MB final_ids gather!)
+            PrefillWorkspace isub = sub;
+            constexpr int kPfIdxBatch = 8;
+            const int n_shard = (n + kWorld - 1) / kWorld;
+            const int t_start = std::min(n, rank * n_shard);
+            const int n_mine = std::min(n_shard, n - t_start);
+            const int pf_stride = (tot_ctx + 63) & ~63;
+            int* loc_final_ids = isub.take<int>(static_cast<size_t>(n_shard) * kWindow);
+            int* pf_final_ids = isub.take<int>(static_cast<size_t>(kWorld) * n_shard * kWindow);
+            __half* pf_send_sc = isub.take<__half>(static_cast<size_t>(std::max(1, n_mine)) * kWindow);
+            __half* pf_cand_sc = isub.take<__half>(static_cast<size_t>(std::max(1, n_mine)) * kWindow);
+            int* pf_cand_cnt = isub.take<int>(std::max(1, n_mine));
+            __half* pf_scores = isub.take<__half>(static_cast<size_t>(kPfIdxBatch) * pf_stride);
+            __nv_fp8_storage_t* pf_iq_fp8 = isub.take<__nv_fp8_storage_t>(static_cast<size_t>(kPfIdxBatch) * kIdxHeads * kIdxDim);
+            float* pf_iw_sc = isub.take<float>(static_cast<size_t>(kPfIdxBatch) * kIdxHeads);
+            unsigned* pf_chist = isub.take<unsigned>(static_cast<size_t>(kPfIdxBatch) * 256);
+            int* pf_cbin = isub.take<int>(kPfIdxBatch);
+            int* pf_gtc = isub.take<int>(kPfIdxBatch);
+            int* pf_eqc = isub.take<int>(kPfIdxBatch);
+            int* pf_eqi = isub.take<int>(static_cast<size_t>(kPfIdxBatch) * kMaxEqCand);
+            __half* pf_eqs = isub.take<__half>(static_cast<size_t>(kPfIdxBatch) * kMaxEqCand);
+
+            for (int u0 = 0; u0 < n_mine; u0 += kPfIdxBatch) {
+              int S = std::min(kPfIdxBatch, n_mine - u0);
+              int t0 = t_start + u0;
+              int pos_t0 = host_pos + t0;
+              ck(cudaMemcpyAsync(d_sub_pos, &pos_t0, sizeof(int), cudaMemcpyHostToDevice, stream), "l24 sub pos");
+              k_dsa_quant_iq_fp8<<<dim3(kIdxHeads, S), 128, 0, stream>>>(
+                  iq + static_cast<size_t>(t0) * kIdxHeads * kIdxDim,
+                  iw + static_cast<size_t>(t0) * kIdxHeads,
+                  d_sub_pos, S, pf_iq_fp8, pf_iw_sc, pf_chist);
+              k_dsa_idx_v6_pf<kPfIdxBatch><<<96, 256, 0, stream>>>(
+                  pf_iq_fp8, pf_iw_sc, g_idx_fp8, g_idx_sc,
+                  pos_t0, S, /*rank=*/-1, pf_scores, pf_stride, pf_chist);
+              k_dsa_top2048_find_cut<<<S, 256, 0, stream>>>(
+                  pf_chist, d_sub_pos, S, /*rank=*/-1, pf_cbin, pf_gtc, pf_cand_cnt + u0, pf_eqc);
+              k_dsa_top2048_compact<<<dim3(48, S), 256, 0, stream>>>(
+                  pf_scores, pf_stride, d_sub_pos, S, /*rank=*/-1, pf_cbin,
+                  pf_send_sc + static_cast<size_t>(u0) * kWindow,
+                  loc_final_ids + static_cast<size_t>(u0) * kWindow,
+                  pf_cand_sc + static_cast<size_t>(u0) * kWindow,
+                  pf_cand_cnt + u0, pf_eqi, pf_eqs, pf_eqc);
+              k_dsa_top2048_finalize<<<S, 512, 0, stream>>>(
+                  pf_scores, pf_stride, d_sub_pos, S, /*rank=*/-1, pf_cbin, pf_eqi, pf_eqs, pf_eqc,
+                  pf_send_sc + static_cast<size_t>(u0) * kWindow,
+                  loc_final_ids + static_cast<size_t>(u0) * kWindow,
+                  pf_cand_sc + static_cast<size_t>(u0) * kWindow,
+                  pf_cand_cnt + u0);
+            }
+            PM("pf_dsa_idx_l24");
+            if (!bring.gather(loc_final_ids, pf_final_ids,
+                              static_cast<size_t>(n_shard) * kWindow * sizeof(int), stream))
+              throw std::runtime_error("pf local24 final_ids gather failed");
+            PM("pf_dsa_ids_rdma");
+            k_dsa_flash_mla_fp8_prefill_local24_sparse_v5<<<dim3(1, n), 256, kMlaV5Smem, stream>>>(
+                q_abs_loc, n, host_pos, g_kv_fp8, g_kv_sc, g_k_pe, pf_final_ids, o_merged_all);
+            PM("pf_dsa_mla_l24");
+          }
+        } else {
+        // Full 1M DCP=4 Ping-Pong q_abs_batch[2] + FlashMLA V5 + All-to-All O+LSE[2] (for >64K!)
+        BF* q_abs_batch[2] = {
+            sub.take<BF>(static_cast<size_t>(kWorld) * bsz * kLocalHeads * kKvWidth),
+            sub.take<BF>(static_cast<size_t>(kWorld) * bsz * kLocalHeads * kKvWidth),
+        };
+        int* pf_final_ids = need_idx ? sub.take<int>(static_cast<size_t>(n) * kWindow) : nullptr;
+        int* pf_final_cnt = need_idx ? sub.take<int>(n) : nullptr;
+        {
+          PrefillWorkspace qsub = sub;
+          BF* qb = qsub.take<BF>(static_cast<size_t>(n) * kLocalHeads * (kDim + kRope));
+          BF* wk = qsub.take<BF>(kLocalHeads * kDim * kCdim);
+          BF* q_nope_h = qsub.take<BF>(static_cast<size_t>(kLocalHeads) * n * kDim);
+          BF* q_lat_h = qsub.take<BF>(static_cast<size_t>(kLocalHeads) * n * kCdim);
+          d.qb.gemm(blas, qsub, qa, qb, n, kLocalHeads * (kDim + kRope), false, stream);
+          k_unpack_kvb_split<<<dim3(kCdim / 1024 + 1, kDim, kLocalHeads), 256, 0, stream>>>(
+              d.kvb.w8, d.kvb.sc, wk, wv);
+          k_prefill_split_qb<<<dim3(kLocalHeads, n), 256, 0, stream>>>(qb, q_nope_h, q_abs_loc, n);
+          {
+            float alpha = 1.f, beta = 0.f;
+            ck_blas(cublasGemmStridedBatchedEx(
+                blas.handle, CUBLAS_OP_N, CUBLAS_OP_N,
+                kCdim, n, kDim, &alpha,
+                wk, CUDA_R_16BF, kCdim, kDim * kCdim,
+                q_nope_h, CUDA_R_16BF, kDim, static_cast<long long>(n) * kDim, &beta,
+                q_lat_h, CUDA_R_16BF, kCdim, static_cast<long long>(n) * kCdim,
+                kLocalHeads, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT), "pf q_absorb");
+          }
+          k_prefill_pack_qabs<<<dim3(kLocalHeads, n), 256, 0, stream>>>(q_lat_h, q_abs_loc, n);
+          PM("pf_dsa_qabs");
+        }
+
+        if (!need_idx) {
+          ck(cudaEventRecord(ev_main, stream), "qabs0 ev_main");
+          ck(cudaStreamWaitEvent(bulk_stream, ev_main, 0), "qabs0 wait_main");
+          if (!bring.gather(q_abs_loc, q_abs_batch[0],
+                            static_cast<size_t>(bsz) * kLocalHeads * kKvWidth * sizeof(BF), bulk_stream))
+            throw std::runtime_error("pf q_abs batch0 gather failed");
+          ck(cudaEventRecord(ev_q_ready[0], bulk_stream), "qabs0 ev_ready");
+        }
+
+        ck(cudaMemcpyAsync(d_sub_pos, &host_pos, sizeof(int), cudaMemcpyHostToDevice, stream), "pf dsa pos");
+        k_dsa_store_dcp_fp8<<<n, 256, 0, stream>>>(
+            kva, d.kvn, ik, d.ikn, d.ikb, d_sub_pos, n, rank, d.cache.local_cap,
+            d.cache.kv_fp8, d.cache.kv_sc, d.cache.k_pe, d.cache.idx_fp8, d.cache.idx_sc);
+        if (!need_idx) PM("pf_dsa_g+store");
+
+        if (need_idx) {
+          PrefillWorkspace isub = sub;
+          constexpr int kPfIdxBatch = 8;
+          const int pf_stride = (dcp_local_count(host_pos + n, rank) + 63) & ~63;
+          __half* pf_send_sc = isub.take<__half>(static_cast<size_t>(n) * kWindow);
+          __half* pf_recv_sc = isub.take<__half>(static_cast<size_t>(kWorld) * n * kWindow);
+          int* pf_cand_ids = isub.take<int>(static_cast<size_t>(n) * kWindow);
+          __half* pf_cand_sc = isub.take<__half>(static_cast<size_t>(n) * kWindow);
+          int* pf_cand_cnt = isub.take<int>(n);
+          __half* pf_scores = isub.take<__half>(static_cast<size_t>(kPfIdxBatch) * pf_stride);
+          __nv_fp8_storage_t* pf_iq_fp8 = isub.take<__nv_fp8_storage_t>(static_cast<size_t>(kPfIdxBatch) * kIdxHeads * kIdxDim);
+          float* pf_iw_sc = isub.take<float>(static_cast<size_t>(kPfIdxBatch) * kIdxHeads);
+          unsigned* pf_chist = isub.take<unsigned>(static_cast<size_t>(kPfIdxBatch) * 256);
+          int* pf_cbin = isub.take<int>(kPfIdxBatch);
+          int* pf_gtc = isub.take<int>(kPfIdxBatch);
+          int* pf_eqc = isub.take<int>(kPfIdxBatch);
+          int* pf_eqi = isub.take<int>(static_cast<size_t>(kPfIdxBatch) * kMaxEqCand);
+          __half* pf_eqs = isub.take<__half>(static_cast<size_t>(kPfIdxBatch) * kMaxEqCand);
+
+          for (int t0 = 0; t0 < n; t0 += kPfIdxBatch) {
+            int S = std::min(kPfIdxBatch, n - t0);
+            int pos_t0 = host_pos + t0;
+            ck(cudaMemcpyAsync(d_sub_pos, &pos_t0, sizeof(int), cudaMemcpyHostToDevice, stream), "sub pos");
+            k_dsa_quant_iq_fp8<<<dim3(kIdxHeads, S), 128, 0, stream>>>(
+                iq + static_cast<size_t>(t0) * kIdxHeads * kIdxDim,
+                iw + static_cast<size_t>(t0) * kIdxHeads,
+                d_sub_pos, S, pf_iq_fp8, pf_iw_sc, pf_chist);
+            k_dsa_idx_v6_pf<kPfIdxBatch><<<96, 256, 0, stream>>>(
+                pf_iq_fp8, pf_iw_sc, d.cache.idx_fp8, d.cache.idx_sc,
+                pos_t0, S, rank, pf_scores, pf_stride, pf_chist);
+            k_dsa_top2048_find_cut<<<S, 256, 0, stream>>>(
+                pf_chist, d_sub_pos, S, rank, pf_cbin, pf_gtc, pf_cand_cnt + t0, pf_eqc);
+            k_dsa_top2048_compact<<<dim3(48, S), 256, 0, stream>>>(
+                pf_scores, pf_stride, d_sub_pos, S, rank, pf_cbin,
+                pf_send_sc + static_cast<size_t>(t0) * kWindow,
+                pf_cand_ids + static_cast<size_t>(t0) * kWindow,
+                pf_cand_sc + static_cast<size_t>(t0) * kWindow,
+                pf_cand_cnt + t0, pf_eqi, pf_eqs, pf_eqc);
+            k_dsa_top2048_finalize<<<S, 512, 0, stream>>>(
+                pf_scores, pf_stride, d_sub_pos, S, rank, pf_cbin, pf_eqi, pf_eqs, pf_eqc,
+                pf_send_sc + static_cast<size_t>(t0) * kWindow,
+                pf_cand_ids + static_cast<size_t>(t0) * kWindow,
+                pf_cand_sc + static_cast<size_t>(t0) * kWindow,
+                pf_cand_cnt + t0);
+          }
+          PM("pf_dsa_idx_v6");
+          if (!bring.gather(pf_send_sc, pf_recv_sc, static_cast<size_t>(n) * kWindow * sizeof(__half), stream))
+            throw std::runtime_error("pf DSA bulk top2048 gather failed");
+          ck(cudaEventRecord(ev_main, stream), "idx qabs0 ev_main");
+          ck(cudaStreamWaitEvent(bulk_stream, ev_main, 0), "idx qabs0 wait_main");
+          if (!bring.gather(q_abs_loc, q_abs_batch[0],
+                            static_cast<size_t>(bsz) * kLocalHeads * kKvWidth * sizeof(BF), bulk_stream))
+            throw std::runtime_error("pf idx q_abs batch0 gather failed");
+          ck(cudaEventRecord(ev_q_ready[0], bulk_stream), "idx qabs0 ev_ready");
+
+          ck(cudaMemcpyAsync(d_sub_pos, &host_pos, sizeof(int), cudaMemcpyHostToDevice, stream), "pf pos");
+          k_dsa_global_top2048<<<n, 512, 0, stream>>>(
+              pf_recv_sc, pf_cand_ids, pf_cand_sc, pf_cand_cnt,
+              d_sub_pos, n, rank, pf_final_ids, pf_final_cnt);
+          PM("pf_dsa_topglb");
+        }
+
+        {
+          PrefillWorkspace msub = sub;
+          uint8_t* dcp_send_pf[2] = {
+              msub.take<uint8_t>(static_cast<size_t>(kWorld) * bsz * kDcpSliceRowBytes),
+              msub.take<uint8_t>(static_cast<size_t>(kWorld) * bsz * kDcpSliceRowBytes),
+          };
+          uint8_t* dcp_recv_pf[2] = {
+              msub.take<uint8_t>(static_cast<size_t>(kWorld) * bsz * kDcpSliceRowBytes),
+              msub.take<uint8_t>(static_cast<size_t>(kWorld) * bsz * kDcpSliceRowBytes),
+          };
+          int prev_t0 = -1, prev_S = 0, prev_buf = 0;
+          int b_idx = 0;
+          for (int t0 = 0; t0 < n; t0 += kPfMlaBatch, ++b_idx) {
+            const int S = std::min(kPfMlaBatch, n - t0);
+            const int cur = b_idx & 1;
+            const int nxt = cur ^ 1;
+            const int next_t0 = t0 + kPfMlaBatch;
+            if (next_t0 < n) {
+              const int next_S = std::min(kPfMlaBatch, n - next_t0);
+              if (!bring.gather(q_abs_loc + static_cast<size_t>(next_t0) * kLocalHeads * kKvWidth,
+                                q_abs_batch[nxt],
+                                static_cast<size_t>(next_S) * kLocalHeads * kKvWidth * sizeof(BF),
+                                bulk_stream))
+                throw std::runtime_error("pf q_abs next gather failed");
+              ck(cudaEventRecord(ev_q_ready[nxt], bulk_stream), "qabs nxt ready");
+            }
+            ck(cudaStreamWaitEvent(stream, ev_q_ready[cur], 0), "mla wait qabs");
+            if (!need_idx) {
+              k_dsa_flash_mla_fp8_prefill_dense2_v5<<<dim3(kHeads / 16, (S + 1) / 2), 256, kMlaV5Smem, stream>>>(
+                  q_abs_batch[cur], S, 0, S, host_pos + t0, rank,
+                  d.cache.kv_fp8, d.cache.kv_sc, d.cache.k_pe, dcp_send_pf[cur]);
+            } else {
+              k_dsa_flash_mla_fp8_prefill_sparse2_v5<<<dim3(kHeads / 32, S), 256, kMlaV5Smem, stream>>>(
+                  q_abs_batch[cur], S, 0, S, host_pos + t0, rank,
+                  d.cache.kv_fp8, d.cache.kv_sc, d.cache.k_pe,
+                  pf_final_ids + static_cast<size_t>(t0) * kWindow,
+                  pf_final_cnt + t0,
+                  dcp_send_pf[cur]);
+            }
+            ck(cudaEventRecord(ev_mla_send[cur], stream), "mla ev_send");
+            ck(cudaStreamWaitEvent(bulk_stream, ev_mla_send[cur], 0), "mla bulk wait");
+            if (!bring.alltoall(dcp_send_pf[cur], dcp_recv_pf[cur],
+                                static_cast<size_t>(S) * kDcpSliceRowBytes, bulk_stream))
+              throw std::runtime_error("pf DSA bulk O+LSE alltoall failed");
+            ck(cudaEventRecord(ev_mla_recv[cur], bulk_stream), "mla ev_recv");
+
+            if (prev_t0 >= 0) {
+              ck(cudaStreamWaitEvent(stream, ev_mla_recv[prev_buf], 0), "mla merge wait");
+              k_dsa_dcp_merge_ranks_a2a<<<dim3(kLocalHeads, prev_S), 256, 0, stream>>>(
+                  dcp_recv_pf[prev_buf], prev_S,
+                  o_merged_all + static_cast<size_t>(prev_t0) * kLocalHeads * kCdim);
+            }
+            prev_t0 = t0; prev_S = S; prev_buf = cur;
+          }
+          if (prev_t0 >= 0) {
+            ck(cudaStreamWaitEvent(stream, ev_mla_recv[prev_buf], 0), "mla merge tail");
+            k_dsa_dcp_merge_ranks_a2a<<<dim3(kLocalHeads, prev_S), 256, 0, stream>>>(
+                dcp_recv_pf[prev_buf], prev_S,
+                o_merged_all + static_cast<size_t>(prev_t0) * kLocalHeads * kCdim);
+          }
+        }
+        PM("pf_dsa_mla_loop");
+        }
+
+        {
+          PrefillWorkspace osub = sub;
+          BF* q_lat_h = osub.take<BF>(static_cast<size_t>(kLocalHeads) * n * kCdim);
+          BF* q_nope_h = osub.take<BF>(static_cast<size_t>(kLocalHeads) * n * kDim);
+          k_prefill_transpose_omerged<<<dim3(kLocalHeads, n), 256, 0, stream>>>(o_merged_all, q_lat_h, n);
+          float alpha = 1.f, beta = 0.f;
+          ck_blas(cublasGemmStridedBatchedEx(
+              blas.handle, CUBLAS_OP_T, CUBLAS_OP_N,
+              kDim, n, kCdim, &alpha,
+              wv, CUDA_R_16BF, kCdim, kDim * kCdim,
+              q_lat_h, CUDA_R_16BF, kCdim, static_cast<long long>(n) * kCdim, &beta,
+              q_nope_h, CUDA_R_16BF, kDim, static_cast<long long>(n) * kDim,
+              kLocalHeads, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT), "pf v_expand");
+          k_prefill_expand_gate_pack<<<dim3(kLocalHeads, n), 256, 0, stream>>>(q_nope_h, gate, att_out, n);
+        }
+        run_proj_rdma_res(d.o, sub, att_out, kLocalWide, send_h, false,
+                          bank, (li % 12) == 0, bank + 1, &ly.before_mlp, nullptr,
+                          "pf_dsa_out", "pf_rdma_attn", "pf_mlp_res");
+      }
+
+      sub = ws;
+      xq = nullptr; xsc = nullptr;
+      if (blas.use_w8a8 && n >= 32) {
+        xq = sub.take<int8_t>(static_cast<size_t>(n) * kHidden);
+        xsc = sub.take<float>(n);
+        k_quant_act_i8<<<n, 256, 0, stream>>>(x, kHidden, xq, xsc);
+      }
+
+      const V2ResWeights* next_rw = (li + 1 < kLayers) ? &stack[li + 1].before_attn : nullptr;
+      const int tap_idx = (li + 1 < kLayers) ? tap_index_at(li + 1) : -1;
+      BF* tap_dst = (taps && tap_idx >= 0) ? (taps + tap_idx * kHidden) : nullptr;
+
+      if (ly.dense) {
+        const auto& dm = *ly.dense;
+        BF* dg = sub.take<BF>(static_cast<size_t>(n) * kLocalDense);
+        BF* du = sub.take<BF>(static_cast<size_t>(n) * kLocalDense);
+        dm.gate.gemm(blas, sub, x, dg, n, kLocalDense, false, stream, xq, xsc);
+        dm.up.gemm(blas, sub, x, du, n, kLocalDense, false, stream, xq, xsc);
+        k_situ_bf16<<<(static_cast<size_t>(n) * kLocalDense + 1023) / 1024, 256, 0, stream>>>(
+            dg, du, n * kLocalDense);
+        run_proj_rdma_res(dm.down, sub, dg, kLocalDense, send_h, false,
+                          bank, false, bank + 1, next_rw, tap_dst,
+                          "pf_dense_dn", "pf_rdma_ffn", "pf_attn_res");
+      } else {
+        const auto& m = *ly.moe;
+        constexpr int kCrWidth = kLocalLatent + kLocalExperts;
+        BF* comp_full = sub.take<BF>(static_cast<size_t>(n) * kLatent);
+        float* logits_r = sub.take<float>(static_cast<size_t>(n) * kExperts);
+        Route* routes = sub.take<Route>(static_cast<size_t>(n) * kTop);
+        BF* sg = sub.take<BF>(static_cast<size_t>(n) * kLocalShared);
+
+        // 1) Compress + Router -> OVERLAP pf_rdma_cr (bulk_stream) with shared gate+up+SiTU (stream)!
+        {
+          PrefillWorkspace csub = sub;
+          BF* comp_loc = csub.take<BF>(static_cast<size_t>(n) * kLocalLatent);
+          BF* rout_loc = csub.take<BF>(static_cast<size_t>(n) * kLocalExperts);
+          m.compress.gemm(blas, csub, x, comp_loc, n, kLocalLatent, false, stream, xq, xsc);
+          m.router.gemm(blas, csub, x, rout_loc, n, kLocalExperts, false, stream);
+          k_pack_two_bf16<<<dim3((kCrWidth + 255) / 256, n), 256, 0, stream>>>(
+              comp_loc, kLocalLatent, rout_loc, kLocalExperts, send_h, n);
+        }
+        PM("pf_moe_cr");
+        if (pf_overlap) {
+          ck(cudaEventRecord(ev_main, stream), "cr ev_main");
+          ck(cudaStreamWaitEvent(bulk_stream, ev_main, 0), "cr wait_main");
+          if (!bring.gather(send_h, recv_h, static_cast<size_t>(n) * kCrWidth * sizeof(BF), bulk_stream))
+            throw std::runtime_error("pf MoE cr gather failed");
+          ck(cudaEventRecord(ev_bulk, bulk_stream), "cr ev_bulk");
+          {
+            PrefillWorkspace ssub = sub;
+            BF* su = ssub.take<BF>(static_cast<size_t>(n) * kLocalShared);
+            m.gate.gemm(blas, ssub, x, sg, n, false, stream);
+            m.up.gemm(blas, ssub, x, su, n, false, stream);
+            k_situ_bf16<<<(static_cast<size_t>(n) * kLocalShared + 1023) / 1024, 256, 0, stream>>>(
+                sg, su, n * kLocalShared);
+          }
+          ck(cudaStreamWaitEvent(stream, ev_bulk, 0), "cr join");
+          k_unpack_comp_router<<<dim3((kWorld * kCrWidth + 255) / 256, n), 256, 0, stream>>>(
+              recv_h, comp_full, logits_r, n);
+          k_prefill_route<<<n, 256, 0, stream>>>(logits_r, m.bias, routes, d_invalid);
+        } else {
+          if (!bring.gather(send_h, recv_h, static_cast<size_t>(n) * kCrWidth * sizeof(BF), stream))
+            throw std::runtime_error("pf MoE cr gather failed");
+          {
+            PrefillWorkspace ssub = sub;
+            BF* su = ssub.take<BF>(static_cast<size_t>(n) * kLocalShared);
+            m.gate.gemm(blas, ssub, x, sg, n, false, stream);
+            m.up.gemm(blas, ssub, x, su, n, false, stream);
+            k_situ_bf16<<<(static_cast<size_t>(n) * kLocalShared + 1023) / 1024, 256, 0, stream>>>(
+                sg, su, n * kLocalShared);
+          }
+          k_unpack_comp_router<<<dim3((kWorld * kCrWidth + 255) / 256, n), 256, 0, stream>>>(
+              recv_h, comp_full, logits_r, n);
+          k_prefill_route<<<n, 256, 0, stream>>>(logits_r, m.bias, routes, d_invalid);
+        }
+        PM("pf_sh_gu+rdma_cr");
+
+        // 2) Wave-6I Native N=8 MoE writing [4][n][kLocalLatent] directly for 1-phase Column-ReduceScatter!
+        const bool ep_col_rs = (n >= 64);
+        prefill_tp4_experts(sub, m.tables, routes, comp_full, send_h, n, stream, ep_col_rs);
+        PM("pf_moe_jangt");
+
+        // 3) Wave-6I Column-ReduceScatter alltoall + quarter-reduce + bring.gather(ss) ALL overlapped with shared_down!
+        const size_t ep_slice_bytes = static_cast<size_t>(n) * kLocalLatent * sizeof(BF);
+        BF* comp_q = sub.take<BF>(static_cast<size_t>(n) * kLocalLatent);
+        float* ss_loc = ep_col_rs ? sub.take<float>(n_pad) : nullptr;
+        float* ss_all = ep_col_rs ? sub.take<float>(static_cast<size_t>(kWorld) * n_pad) : nullptr;
+        if (pf_overlap) {
+          ck(cudaEventRecord(ev_main, stream), "ep ev_main");
+          ck(cudaStreamWaitEvent(bulk_stream, ev_main, 0), "ep wait_main");
+          if (ep_col_rs) {
+            if (!bring.alltoall(send_h, recv_h, ep_slice_bytes, bulk_stream))
+              throw std::runtime_error("pf MoE TP4 col-RS alltoall failed");
+            k_ep_reduce_quarter_ss<<<n, 128, 0, bulk_stream>>>(recv_h, n, comp_q, ss_loc);
+            if (!bring.gather(ss_loc, ss_all, static_cast<size_t>(n_pad) * sizeof(float), bulk_stream))
+              throw std::runtime_error("pf MoE EP ss gather failed");
+          } else {
+            if (!bring.allreduce_bf16(send_h, send_h, static_cast<size_t>(n) * kLatent * sizeof(BF), bulk_stream))
+              throw std::runtime_error("pf MoE TP4 allreduce failed");
+          }
+          ck(cudaEventRecord(ev_bulk, bulk_stream), "ep ev_bulk");
+          {
+            PrefillWorkspace dsub = sub;
+            if (m.down_q6) m.down_q6->gemm(blas, dsub, sg, send_h2, n, false, stream);
+            else m.down_bf.gemm(blas, dsub, sg, send_h2, n, kHidden, false, stream);
+          }
+          ck(cudaStreamWaitEvent(stream, ev_bulk, 0), "ep join");
+        } else {
+          if (ep_col_rs) {
+            if (!bring.alltoall(send_h, recv_h, ep_slice_bytes, stream))
+              throw std::runtime_error("pf MoE TP4 col-RS alltoall failed");
+            k_ep_reduce_quarter_ss<<<n, 128, 0, stream>>>(recv_h, n, comp_q, ss_loc);
+            if (!bring.gather(ss_loc, ss_all, static_cast<size_t>(n_pad) * sizeof(float), stream))
+              throw std::runtime_error("pf MoE EP ss gather failed");
+          } else {
+            if (!bring.allreduce_bf16(send_h, send_h, static_cast<size_t>(n) * kLatent * sizeof(BF), stream))
+              throw std::runtime_error("pf MoE TP4 allreduce failed");
+          }
+          {
+            PrefillWorkspace dsub = sub;
+            if (m.down_q6) m.down_q6->gemm(blas, dsub, sg, send_h2, n, false, stream);
+            else m.down_bf.gemm(blas, dsub, sg, send_h2, n, kHidden, false, stream);
+          }
+        }
+        PM("pf_sh_dn+rdma_ep");
+
+        if (ep_col_rs) {
+          k_ep_apply_norm_quarter<<<n, 128, 0, stream>>>(comp_q, ss_all, m.norm, rank, n, n_pad);
+        } else {
+          k_latent_norm_bf16_red_local<<<n, 256, 0, stream>>>(send_h, m.norm, rank, comp_q, n);
+        }
+        // 4) Wave-5 2-half pipelined expand + RS+AG FFN RDMA + Mixed AttnRes!
+        run_proj_rdma_res(m.expand, sub, comp_q, kLocalLatent, send_h2, /*proj_add=*/true,
+                          bank, false, bank + 1, next_rw, tap_dst,
+                          "pf_moe_expand", "pf_rdma_ffn", "pf_attn_res");
+      }
+    }
+
+    // Append ONLY the surviving tail taps (<= 1024 rows) to DFlash2's circular ring!
+    if (draft && taps && tap_cnt > 0) {
+      if (tap_cnt > kMaxDecR) {
+        draft->append_rows_bulk(ws, blas, taps, tap_cnt, host_pos + tap_r0, bring, stream);
+      } else {
+        draft->append_rows(taps, tap_cnt, nullptr, host_pos + tap_r0, dring, stream);
+      }
+      PM("pf_draft_taps");
+    }
+
+    // Optional last-token logits & greedy argmax!
+    if (need_logits) {
+      k_attn_res_norm_mixed<<<1, 256, 0, stream>>>(
+          frame_sealed + static_cast<size_t>(n - 1) * 8 * kHidden,
+          frame_active + static_cast<size_t>(n - 1) * kHidden,
+          blocks_for(kLayers) + 1,
+          out_res.proj, out_res.norm, out_res.gamma, dec_x);
+      bf16_gemv(dec_x, kHidden, 1, kHidden, lm_head_shard, kLocalVocab,
+                dec_vocab_logits, kLocalVocab, true, false, stream);
+      glm53_pdl::launch(k_local_argmax, dim3(1), 256, 0, stream, dec_vocab_logits, 1, rank, dec_arg_send);
+      if (!dring.gather(dec_arg_send, dec_arg_recv, sizeof(ArgmaxPair), stream))
+        throw std::runtime_error("pf argmax gather failed");
+      glm53_pdl::launch(k_global_argmax, dim3(1), 32, 0, stream, dec_arg_recv, 1, d_pred_ids);
+      int tok = -1;
+      ck(cudaMemcpyAsync(&tok, d_pred_ids, sizeof(int), cudaMemcpyDeviceToHost, stream), "pf tok D2H");
+      ck(cudaStreamSynchronize(stream), "pf tok sync");
+      if (out_next_tok) *out_next_tok = tok;
+    }
+
+    host_pos += n;
+    ck(cudaMemcpyAsync(d_pos, &host_pos, sizeof(int), cudaMemcpyHostToDevice, stream), "pf pos update");
+    int bad = 0;
+    ck(cudaMemcpyAsync(&bad, d_invalid, sizeof(int), cudaMemcpyDeviceToHost, stream), "check route");
+    ck(cudaStreamSynchronize(stream), "pf end sync");
+    if (bad) throw std::runtime_error("non-finite router score during prefill");
+  }
+
+  // Gather full-vocab 163,840 FP32 logits from dec_vocab_logits (40,960 floats/rank) onto rank 0 host buffer.
+  std::vector<float> gather_full_logits() {
+    float* full_dev = reinterpret_cast<float*>(prefill_ws_mem);
+    if (!decode_ring->gather(dec_vocab_logits, full_dev, static_cast<size_t>(kLocalVocab) * sizeof(float), stream))
+      throw std::runtime_error("full logits gather failed");
+    std::vector<float> out;
+    if (rank == 0) {
+      out.resize(kVocab);
+      ck(cudaMemcpyAsync(out.data(), full_dev, static_cast<size_t>(kVocab) * sizeof(float),
+                         cudaMemcpyDeviceToHost, stream), "full logits D2H");
+    }
+    ck(cudaStreamSynchronize(stream), "full logits sync");
+    return out;
+  }
+
+  // Fast single-token forward returning full-vocab FP32 logits (for serve.py F <pos> 1 and sampled decode).
+  std::pair<std::vector<float>, double> forward_single_logits(int tok) {
+    if (tok < 0 || tok >= kVocab || host_pos >= max_ctx)
+      throw std::invalid_argument("invalid single-token F request");
+    spec_primed = false;
+    flush_kda_pending();
+    const int old_pos = host_pos;
+    auto t0 = std::chrono::steady_clock::now();
+    ck(cudaMemcpyAsync(d_toks, &tok, sizeof(int), cudaMemcpyHostToDevice, stream), "F1 tok H2D");
+    ck(cudaMemcpyAsync(d_pos, &host_pos, sizeof(int), cudaMemcpyHostToDevice, stream), "F1 pos H2D");
+    cudaGraphExec_t gx = (host_pos + 1 <= kWindow) ? gx_ar1_short : gx_ar1_long;
+    ck(cudaGraphLaunch(gx, stream), "F1 launch gx_ar1");
+    host_pos += 1;
+    if (use_draft && draft)
+      draft->append_rows(dec_taps, 1, nullptr, old_pos, *decode_ring, stream);
+    auto logits = gather_full_logits();
+    int bad = 0;
+    ck(cudaMemcpyAsync(&bad, d_invalid, sizeof(int), cudaMemcpyDeviceToHost, stream), "F1 check invalid");
+    ck(cudaStreamSynchronize(stream), "F1 end sync");
+    if (bad) throw std::runtime_error("non-finite router score during F1");
+    auto t1 = std::chrono::steady_clock::now();
+    double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    return {std::move(logits), ms};
+  }
+
+  // Run `steps` pure AR decode steps via captured `gx_ar1` CUDA Graph!
+  std::pair<std::vector<int>, double> run_ar_decode(int first_tok, int steps, int eos_id) {
+    spec_primed = false;
+    flush_kda_pending();
+    ck(cudaMemcpyAsync(d_toks, &first_tok, sizeof(int), cudaMemcpyHostToDevice, stream), "ar init tok");
+    ck(cudaMemcpyAsync(d_pos, &host_pos, sizeof(int), cudaMemcpyHostToDevice, stream), "ar init pos");
+    ck(cudaStreamSynchronize(stream), "ar prep sync");
+    std::vector<int> out;
+    out.reserve(steps);
+    auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < steps && host_pos < max_ctx; ++i) {
+      const int old_pos = host_pos;
+      cudaGraphExec_t gx = (host_pos + 1 <= kWindow) ? gx_ar1_short : gx_ar1_long;
+      ck(cudaGraphLaunch(gx, stream), "launch gx_ar1");
+      if (steps == 1 && use_draft && draft)
+        draft->append_rows(dec_taps, 1, nullptr, old_pos, *decode_ring, stream);
+      ck(cudaMemcpyAsync(h_step_out, d_step_out, 2 * sizeof(int), cudaMemcpyDeviceToHost, stream), "ar D2H");
+      ck(cudaStreamSynchronize(stream), "ar step sync");
+      int tok = h_step_out[1];
+      out.push_back(tok);
+      host_pos += 1;
+      if (eos_id >= 0 && tok == eos_id) break;
+    }
+    auto t1 = std::chrono::steady_clock::now();
+    double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    return {std::move(out), ms};
+  }
+
+  // Run full DFlash2 speculative decode via captured `gx_ver5` CUDA Graph!
+  // Zero Python/SSH roundtrips between tokens!
+  struct SpecResult {
+    std::vector<int> tokens;
+    double ms = 0.0;
+    int rounds = 0, proposed = 0, accepted = 0;
+  };
+  SpecResult run_spec_decode(int first_tok, int max_tokens, int eos_id) {
+    if (!use_draft || !draft) throw std::runtime_error("spec decode requested without draft");
+    spec_primed = false;
+    flush_kda_pending();
+    int vp[4] = {kDraftLen, -1, -1, 0};
+    ck(cudaMemcpyAsync(d_vparams, vp, sizeof(vp), cudaMemcpyHostToDevice, stream), "spec vparams");
+    ck(cudaMemcpyAsync(d_anchor, &first_tok, sizeof(int), cudaMemcpyHostToDevice, stream), "spec anchor");
+    ck(cudaMemcpyAsync(d_pos, &host_pos, sizeof(int), cudaMemcpyHostToDevice, stream), "spec pos");
+    ck(cudaMemsetAsync(d_vstats, 0, 4 * sizeof(int), stream), "spec stats zero");
+    // Propose initial 4 drafts for first_tok (so d_toks[0..4] = [first_tok, d1, d2, d3, d4])!
+    draft->propose_graph(embed_shard, d_anchor, d_pos, d_toks, *decode_ring, stream);
+    ck(cudaStreamSynchronize(stream), "spec init propose sync");
+
+    SpecResult res;
+    res.tokens.reserve(max_tokens + kDraftLen);
+    auto t0 = std::chrono::steady_clock::now();
+    while (static_cast<int>(res.tokens.size()) < max_tokens && host_pos + kDraftLen <= max_ctx) {
+      cudaGraphExec_t gx = (host_pos + kDraftLen <= kWindow) ? gx_ver5_short : gx_ver5_long;
+      ck(cudaGraphLaunch(gx, stream), "launch gx_ver5");
+      ck(cudaMemcpyAsync(h_step_out, d_step_out, (kDraftLen + 1) * sizeof(int), cudaMemcpyDeviceToHost, stream),
+         "spec step D2H");
+      ck(cudaStreamSynchronize(stream), "spec step sync");
+      int n_commit = h_step_out[0];
+      host_pos += n_commit;
+      bool hit_eos = false;
+      for (int i = 0; i < n_commit; ++i) {
+        int tok = h_step_out[1 + i];
+        res.tokens.push_back(tok);
+        if ((eos_id >= 0 && tok == eos_id) || static_cast<int>(res.tokens.size()) >= max_tokens) {
+          hit_eos = true;
+          break;
+        }
+      }
+      if (hit_eos) break;
+    }
+    auto t1 = std::chrono::steady_clock::now();
+    res.ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    int st[4] = {};
+    ck(cudaMemcpyAsync(st, d_vstats, 4 * sizeof(int), cudaMemcpyDeviceToHost, stream), "vstats D2H");
+    ck(cudaStreamSynchronize(stream), "vstats sync");
+    res.rounds = st[0];
+    res.proposed = st[1];
+    res.accepted = st[2];
+    return res;
+  }
+
+  // Single-round primed streaming DFlash2 verify (`U <anchor> <max_emit> <stop0> <stop1>`).
+  SpecResult run_verify_step(int anchor, int max_emit, int stop0, int stop1) {
+    if (!use_draft || !draft) throw std::runtime_error("verify step requested without draft");
+    if (anchor < 0 || anchor >= kVocab || max_emit < 1 || max_emit > kDraftLen || host_pos + kDraftLen > max_ctx)
+      throw std::invalid_argument("invalid U verify request");
+    auto t0 = std::chrono::steady_clock::now();
+    if (!spec_primed || spec_primed_anchor != anchor || spec_primed_pos != host_pos) {
+      flush_kda_pending();
+      ck(cudaMemcpyAsync(d_anchor, &anchor, sizeof(int), cudaMemcpyHostToDevice, stream), "U anchor");
+      ck(cudaMemcpyAsync(d_pos, &host_pos, sizeof(int), cudaMemcpyHostToDevice, stream), "U pos");
+      draft->propose_graph(embed_shard, d_anchor, d_pos, d_toks, *decode_ring, stream);
+    }
+    int vp[4] = {max_emit, stop0, stop1, 0};
+    ck(cudaMemcpyAsync(d_vparams, vp, sizeof(vp), cudaMemcpyHostToDevice, stream), "U vparams");
+    ck(cudaMemsetAsync(d_vstats, 0, 4 * sizeof(int), stream), "U stats zero");
+    cudaGraphExec_t gx = (host_pos + kDraftLen <= kWindow) ? gx_ver5_short : gx_ver5_long;
+    ck(cudaGraphLaunch(gx, stream), "U launch gx_ver5");
+    ck(cudaMemcpyAsync(h_step_out, d_step_out, (kDraftLen + 1) * sizeof(int), cudaMemcpyDeviceToHost, stream),
+       "U step D2H");
+    int st[4] = {};
+    ck(cudaMemcpyAsync(st, d_vstats, sizeof(st), cudaMemcpyDeviceToHost, stream), "U stats D2H");
+    ck(cudaStreamSynchronize(stream), "U step sync");
+    auto t1 = std::chrono::steady_clock::now();
+
+    SpecResult res;
+    res.ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    res.rounds = st[0];
+    res.proposed = st[1];
+    res.accepted = st[2];
+    const int n_commit = std::clamp(h_step_out[0], 1, max_emit);
+    res.tokens.resize(n_commit);
+    bool hit_stop = false;
+    for (int i = 0; i < n_commit; ++i) {
+      int tok = h_step_out[1 + i];
+      res.tokens[i] = tok;
+      if (tok < 0 || (stop0 >= 0 && tok == stop0) || (stop1 >= 0 && tok == stop1)) hit_stop = true;
+    }
+    host_pos += n_commit;
+    const int last_tok = res.tokens.back();
+    if (!hit_stop && last_tok >= 0 && last_tok < kVocab && host_pos + kDraftLen <= max_ctx) {
+      spec_primed = true;
+      spec_primed_anchor = last_tok;
+      spec_primed_pos = host_pos;
+    } else {
+      spec_primed = false;
+      spec_primed_anchor = -1;
+      spec_primed_pos = -1;
+    }
+    return res;
+  }
+
+  // Worker-local DCP=4 NVMe prefix cache (`H`/`I`/`W <slot> <n> <64-hex-sha>`).
+  bool prefix_cache_op(char op, int slot, int n, const std::string& key) {
+    const char* dir = std::getenv("MIRAGE_K31_PREFIX_DIR");
+    if (!dir || !dir[0]) return false;
+    if (slot < 0 || slot > 1 || n < 1024 || n > 32768 || n > max_ctx || key.size() != 64 ||
+        key.find_first_not_of("0123456789abcdef") != std::string::npos)
+      return false;
+    const std::string file = std::string(dir) + "/prefix-" + std::to_string(slot) + ".bin";
+    const std::string header = "K31-V2 " + std::to_string(rank) + " " + std::to_string(n) + " " +
+                               (use_draft ? "1 " : "0 ") + key + "\n";
+    if (op == 'H') {
+      std::ifstream in(file, std::ios::binary);
+      std::string h(header.size(), '\0');
+      return static_cast<bool>(in.read(h.data(), static_cast<std::streamsize>(h.size()))) && h == header;
+    }
+    const bool save = (op == 'W');
+    if (save) {
+      flush_kda_pending();
+      ck(cudaStreamSynchronize(stream), "prefix W sync");
+      if (host_pos != n) return false;
+    } else {
+      reset_state();
+      ck(cudaStreamSynchronize(stream), "prefix I reset sync");
+    }
+    const std::string temp = file + ".tmp";
+    const std::string& path = save ? temp : file;
+    int fd = ::open(path.c_str(), (save ? O_WRONLY | O_CREAT | O_TRUNC : O_RDONLY) | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return false;
+    std::vector<uint8_t> buffer(4u << 20);
+    glm53_media::Sha256 sha;
+    auto io = [&](uint8_t* p, size_t bytes) -> bool {
+      while (bytes > 0) {
+        ssize_t moved = save ? ::write(fd, p, bytes) : ::read(fd, p, bytes);
+        if (moved < 0 && errno == EINTR) continue;
+        if (moved <= 0) return false;
+        p += moved;
+        bytes -= static_cast<size_t>(moved);
+      }
+      return true;
+    };
+    auto tensor = [&](void* base, size_t bytes) -> bool {
+      auto* ptr = static_cast<uint8_t*>(base);
+      while (bytes > 0) {
+        const size_t take = std::min(bytes, buffer.size());
+        if (save) ck(cudaMemcpy(buffer.data(), ptr, take, cudaMemcpyDeviceToHost), "prefix D2H");
+        if (!io(buffer.data(), take)) return false;
+        sha.update(buffer.data(), take);
+        if (!save) ck(cudaMemcpy(ptr, buffer.data(), take, cudaMemcpyHostToDevice), "prefix H2D");
+        bytes -= take;
+        ptr += take;
+      }
+      return true;
+    };
+    std::string h = header;
+    bool ok = io(reinterpret_cast<uint8_t*>(h.data()), h.size()) && h == header;
+    sha.update(header.data(), header.size());
+    const int n_loc = dcp_local_count(n, rank);
+    for (auto& ly : stack) {
+      if (!ok) break;
+      if (ly.kda) {
+        ok = tensor(ly.kda->state, kKdaStateBytes);
+      } else if (n_loc > 0) {
+        auto& c = ly.dsa->cache;
+        ok = tensor(c.kv_fp8, static_cast<size_t>(n_loc) * kCdim) &&
+             tensor(c.kv_sc, static_cast<size_t>(n_loc) * 4 * sizeof(__half)) &&
+             tensor(c.k_pe, static_cast<size_t>(n_loc) * kRope * sizeof(BF)) &&
+             tensor(c.idx_fp8, static_cast<size_t>(n_loc) * kIdxDim) &&
+             tensor(c.idx_sc, static_cast<size_t>(n_loc) * sizeof(__half));
+      }
+    }
+    if (ok && draft)
+      ok = tensor(draft->ring, DFlash2V2::kRingElems * sizeof(BF));
+    auto expected = sha.finish();
+    auto digest = expected;
+    ok = ok && io(digest.data(), digest.size()) && digest == expected;
+    if (ok && save) ok = (::fdatasync(fd) == 0);
+    if (!save && ok) {
+      uint8_t extra = 0;
+      ok = (::read(fd, &extra, 1) == 0);
+    }
+    posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    ok = (::close(fd) == 0) && ok;
+    if (save) {
+      if (ok) ok = (::rename(temp.c_str(), file.c_str()) == 0);
+      if (!ok) ::unlink(temp.c_str());
+    } else {
+      if (ok) {
+        host_pos = n;
+        spec_primed = false;
+        ck(cudaMemcpyAsync(d_pos, &host_pos, sizeof(int), cudaMemcpyHostToDevice, stream), "prefix I pos");
+        ck(cudaStreamSynchronize(stream), "prefix I pos sync");
+      } else {
+        reset_state();
+        ck(cudaStreamSynchronize(stream), "prefix I fail reset sync");
+      }
+    }
+    return ok;
+  }
+
+  void fill_synthetic_1m(int target_pos) {
+    if (target_pos < 0 || target_pos >= max_ctx) throw std::invalid_argument("bad synthetic pos");
+    reset_state();
+    int n_loc = dcp_local_count(target_pos, rank);
+    for (auto& ly : stack) {
+      if (!ly.dsa) continue;
+      auto& c = ly.dsa->cache;
+      if (n_loc > 0)
+        k_fill_synthetic_dsa_cache<<<n_loc, 256, 0, stream>>>(
+            c.kv_fp8, c.kv_sc, c.k_pe, c.idx_fp8, c.idx_sc, n_loc);
+    }
+    host_pos = target_pos;
+    ck(cudaMemcpyAsync(d_pos, &host_pos, sizeof(int), cudaMemcpyHostToDevice, stream), "synth pos");
+    ck(cudaStreamSynchronize(stream), "synth sync");
+  }
+
+  void run_profile(int mode, int pos) {
+    if (mode == 0) {
+      // Bit-exact V2RdmaRing self-test + latency/bandwidth microbenchmark!
+      uint8_t* d_in = prefill_ws_mem;
+      uint8_t* d_out = prefill_ws_mem + (64ull << 20);
+      auto verify_a2a = [&](const char* name, V2RdmaRing& rg, size_t slice_bytes) {
+        std::vector<uint32_t> hin(kWorld * slice_bytes / 4), hout(kWorld * slice_bytes / 4, 0);
+        for (uint32_t d = 0; d < kWorld; ++d)
+          for (size_t i = 0; i < slice_bytes / 4; ++i)
+            hin[d * (slice_bytes / 4) + i] = (static_cast<uint32_t>(rank) << 28) | (d << 24) | static_cast<uint32_t>(i & 0xffffffu);
+        ck(cudaMemcpy(d_in, hin.data(), hin.size() * 4, cudaMemcpyHostToDevice), "a2a H2D");
+        ck(cudaMemset(d_out, 0, hout.size() * 4), "a2a zero");
+        if (!rg.alltoall(d_in, d_out, slice_bytes, stream)) throw std::runtime_error(std::string(name) + " failed");
+        ck(cudaStreamSynchronize(stream), "a2a sync");
+        ck(cudaMemcpy(hout.data(), d_out, hout.size() * 4, cudaMemcpyDeviceToHost), "a2a D2H");
+        int bad = 0;
+        for (uint32_t p = 0; p < kWorld; ++p)
+          for (size_t i = 0; i < slice_bytes / 4; ++i) {
+            uint32_t exp = (p << 28) | (static_cast<uint32_t>(rank) << 24) | static_cast<uint32_t>(i & 0xffffffu);
+            if (hout[p * (slice_bytes / 4) + i] != exp) ++bad;
+          }
+        if (bad) throw std::runtime_error(std::string(name) + " bit mismatch: " + std::to_string(bad));
+      };
+      auto verify_ar_bf16 = [&](const char* name, V2RdmaRing& rg, size_t bytes, bool in_place) {
+        size_t n = bytes / 2;
+        std::vector<BF> hin(n), hout(n);
+        for (size_t i = 0; i < n; ++i)
+          hin[i] = __float2bfloat16_rn(float(rank + 1) * (0.25f + float(i % 7) * 0.125f));
+        ck(cudaMemcpy(d_in, hin.data(), bytes, cudaMemcpyHostToDevice), "ar H2D");
+        uint8_t* dst = in_place ? d_in : d_out;
+        if (!rg.allreduce_bf16(d_in, dst, bytes, stream)) throw std::runtime_error(std::string(name) + " failed");
+        ck(cudaStreamSynchronize(stream), "ar sync");
+        ck(cudaMemcpy(hout.data(), dst, bytes, cudaMemcpyDeviceToHost), "ar D2H");
+        int bad = 0;
+        for (size_t i = 0; i < n; ++i) {
+          float exp = 10.f * (0.25f + float(i % 7) * 0.125f);  // 1+2+3+4 = 10
+          if (fabsf(__bfloat162float(hout[i]) - exp) > 1e-2f) ++bad;
+        }
+        if (bad) throw std::runtime_error(std::string(name) + " value mismatch: " + std::to_string(bad));
+      };
+      verify_a2a("decode a2a 24KB", *decode_ring, kDcpSliceRowBytes);
+      verify_a2a("decode a2a 120KB", *decode_ring, 5 * kDcpSliceRowBytes);
+      verify_a2a("bulk a2a 3.0MB", *bulk_ring, 128 * kDcpSliceRowBytes);
+      verify_ar_bf16("decode ar 14KB (1dev)", *decode_ring, kHidden * 2, false);
+      verify_ar_bf16("decode ar 70KB (2dev)", *decode_ring, 5 * kHidden * 2, false);
+      verify_ar_bf16("bulk ar_rsag 28MB inplace", *bulk_ring, 2048ull * kHidden * 2, true);
+      {
+        const size_t n_rows = 2048, n = n_rows * kHidden, bytes = n * 2;
+        std::vector<BF> hin(n), hout(n);
+        for (size_t i = 0; i < n; ++i)
+          hin[i] = __float2bfloat16_rn(float(rank + 1) * (0.25f + float(i % 7) * 0.125f));
+        ck(cudaMemcpy(d_in, hin.data(), bytes, cudaMemcpyHostToDevice), "ar_s H2D");
+        void* ag_ev[kMaxAgWaves];
+        for (int i = 0; i < kMaxAgWaves; ++i) ag_ev[i] = ev_ag[i];
+        V2RdmaRing::AgWaveRange ranges[kMaxAgWaves]{};
+        int num_ag = 0;
+        if (!bulk_ring->allreduce_bf16_rs_ag_streamed(d_in, d_in, int(n_rows), kHidden * 2, stream,
+                                                      ev_bulk, ag_ev, ranges, kMaxAgWaves, &num_ag))
+          throw std::runtime_error("bulk ar_rsag_streamed 28MB failed");
+        ck(cudaStreamSynchronize(stream), "ar_s sync");
+        ck(cudaMemcpy(hout.data(), d_in, bytes, cudaMemcpyDeviceToHost), "ar_s D2H");
+        int bad = 0;
+        for (size_t i = 0; i < n; ++i) {
+          float exp = 10.f * (0.25f + float(i % 7) * 0.125f);
+          if (fabsf(__bfloat162float(hout[i]) - exp) > 1e-2f) ++bad;
+        }
+        if (bad || num_ag <= 0)
+          throw std::runtime_error("bulk ar_rsag_streamed mismatch: bad=" + std::to_string(bad) +
+                                   " num_ag=" + std::to_string(num_ag));
+      }
+      if (rank == 0) std::cerr << "  [RDMA] ALL SELF-TESTS PASSED BIT-EXACT (decode/bulk A2A + RS+AG + streamed)!\n" << std::flush;
+
+      auto bench_fn = [&](const char* name, int iters, double payload_gb, auto fn) {
+        for (int i = 0; i < 3; ++i)
+          if (!fn()) throw std::runtime_error(std::string(name) + " warm failed");
+        ck(cudaStreamSynchronize(stream), "rdma warm");
+        cudaEvent_t e0, e1;
+        ck(cudaEventCreate(&e0), "e0"); ck(cudaEventCreate(&e1), "e1");
+        ck(cudaEventRecord(e0, stream), "r0");
+        for (int i = 0; i < iters; ++i)
+          if (!fn()) throw std::runtime_error(std::string(name) + " bench failed");
+        ck(cudaEventRecord(e1, stream), "r1");
+        ck(cudaStreamSynchronize(stream), "rdma sync");
+        float ms = 0.f;
+        ck(cudaEventElapsedTime(&ms, e0, e1), "rdma el");
+        cudaEventDestroy(e0); cudaEventDestroy(e1);
+        if (rank == 0) {
+          double us = (ms * 1000.0) / iters;
+          double bw = payload_gb / (us * 1e-6);
+          std::cerr << "  [RDMA] " << std::left << std::setw(24) << name
+                    << std::right << std::setw(8) << std::fixed << std::setprecision(1) << us << " us"
+                    << " (" << std::setprecision(2) << bw << " GB/s eff)\n" << std::flush;
+        }
+      };
+      bench_fn("dec ar_f32 14.3KB", 100, 14336.0 * 3 / 1e9, [&]{ return decode_ring->allreduce_bf16_to_f32(d_in, reinterpret_cast<float*>(d_out), 14336, stream); });
+      bench_fn("dec ar_f32 71.7KB", 100, 71680.0 * 3 / 1e9, [&]{ return decode_ring->allreduce_bf16_to_f32(d_in, reinterpret_cast<float*>(d_out), 71680, stream); });
+      bench_fn("dec a2a 24.7KB (R=1)", 100, kDcpSliceRowBytes * 3.0 / 1e9, [&]{ return decode_ring->alltoall(d_in, d_out, kDcpSliceRowBytes, stream); });
+      bench_fn("dec a2a 123KB (R=5)", 100, 5.0 * kDcpSliceRowBytes * 3.0 / 1e9, [&]{ return decode_ring->alltoall(d_in, d_out, 5 * kDcpSliceRowBytes, stream); });
+      bench_fn("bulk gather 28MB", 5, 2048.0 * kHidden * 2 * 3 / 1e9, [&]{ return bulk_ring->gather(d_in, d_out, 2048ull * kHidden * 2, stream); });
+      bench_fn("bulk rs_ag 28MB", 5, 2048.0 * kHidden * 2 * 3 / 1e9, [&]{ return bulk_ring->allreduce_bf16(d_in, d_in, 2048ull * kHidden * 2, stream); });
+      bench_fn("bulk a2a 3.0MB (S=128)", 10, 128.0 * kDcpSliceRowBytes * 3 / 1e9, [&]{ return bulk_ring->alltoall(d_in, d_out, 128 * kDcpSliceRowBytes, stream); });
+      return;
+    }
+    if (mode == 99) {
+      // Exact 5-step R=1 vs 1-step R=5 layer-by-layer parity debugger!
+      fill_synthetic_1m(pos);
+      const int toks[5] = {100, 200, 300, 400, 500};
+      const bool short_c = (pos + 5 <= kWindow);
+      snapshot(0, true);
+      ck(cudaStreamSynchronize(stream), "p99 snap");
+
+      std::vector<std::vector<std::vector<float>>> r1_dbg(5);
+      int r1_pred[5] = {};
+      for (int step = 0; step < 5; ++step) {
+        ck(cudaMemcpyAsync(d_toks, &toks[step], sizeof(int), cudaMemcpyHostToDevice, stream), "p99 t1");
+        record_step(1, false, short_c, nullptr, &r1_dbg[step]);
+        ck(cudaMemcpyAsync(&r1_pred[step], d_pred_ids, sizeof(int), cudaMemcpyDeviceToHost, stream), "p99 p1");
+        ck(cudaStreamSynchronize(stream), "p99 s1");
+        host_pos += 1;
+      }
+      snapshot(0, false);
+      ck(cudaStreamSynchronize(stream), "p99 rest");
+
+      std::vector<std::vector<float>> r5_dbg;
+      ck(cudaMemcpyAsync(d_toks, toks, sizeof(toks), cudaMemcpyHostToDevice, stream), "p99 t5");
+      record_step(5, true, short_c, nullptr, &r5_dbg);
+      int r5_pred[5] = {};
+      ck(cudaMemcpyAsync(r5_pred, d_pred_ids, sizeof(r5_pred), cudaMemcpyDeviceToHost, stream), "p99 p5");
+      ck(cudaStreamSynchronize(stream), "p99 s5");
+
+      if (rank == 0) {
+        std::cerr << "=== PARITY T99 (pos=" << pos << ", short=" << short_c << ") ===\n";
+        std::cerr << "  R1 preds: " << r1_pred[0] << " " << r1_pred[1] << " " << r1_pred[2] << " " << r1_pred[3] << " " << r1_pred[4] << "\n";
+        std::cerr << "  R5 preds: " << r5_pred[0] << " " << r5_pred[1] << " " << r5_pred[2] << " " << r5_pred[3] << " " << r5_pred[4] << "\n";
+        int shown = 0;
+        for (size_t pt = 0; pt < r5_dbg.size() && shown < 12; ++pt) {
+          float me[5] = {};
+          for (int row = 0; row < 5; ++row) {
+            for (int c = 0; c < kHidden; ++c) {
+              float a = r1_dbg[row][pt][c];
+              float b = r5_dbg[pt][static_cast<size_t>(row) * kHidden + c];
+              me[row] = fmaxf(me[row], fabsf(a - b));
+            }
+          }
+          if (me[0] > 0 || me[1] > 0 || me[2] > 0 || me[3] > 0 || me[4] > 0) {
+            std::cerr << "  pt=" << pt << " (L" << (pt == 0 ? -1 : int((pt - 1) / 2))
+                      << ((pt == 0) ? " embed" : ((pt - 1) % 2 == 0 ? " post-attn" : " post-ffn")) << "): max_err="
+                      << std::scientific << std::setprecision(2)
+                      << me[0] << " " << me[1] << " " << me[2] << " " << me[3] << " " << me[4] << "\n";
+            ++shown;
+          }
+        }
+        if (shown == 0) std::cerr << "  ALL " << r5_dbg.size() << " CHECKPOINTS 100% BIT-EXACT (0.00e+00)!\n";
+        std::cerr << std::flush;
+      }
+      return;
+    }
+    fill_synthetic_1m(pos);
+    EventProf prof(stream, 4096);
+    if (mode == 1 || mode == 5) {
+      int toks[5] = {100, 200, 300, 400, 500};
+      ck(cudaMemcpyAsync(d_toks, toks, sizeof(toks), cudaMemcpyHostToDevice, stream), "p toks");
+      ck(cudaStreamSynchronize(stream), "p pre");
+      prof.start();
+      record_step(mode, mode == 5, pos + mode <= kWindow, &prof);
+      std::string ttl = "DECODE R=" + std::to_string(mode) + " pos=" + std::to_string(pos);
+      prof.dump(ttl.c_str(), rank);
+    } else {
+      std::vector<int> toks(mode, 100);
+      for (int i = 0; i < mode; ++i) toks[i] = 100 + (i % 500);
+      int nxt = -1;
+      prof.start();
+      prefill_chunk(toks.data(), mode, false, 0, &nxt, &prof);
+      std::string ttl = "PREFILL n=" + std::to_string(mode) + " pos=" + std::to_string(pos);
+      prof.dump(ttl.c_str(), rank);
+    }
+  }
+};
+
+void reply(int pos, const std::vector<int>& ids = {}, double ms = 0.0, int r = 0, int prop = 0, int acc = 0) {
+  std::cout << "ok " << pos << " " << ids.size() << " " << std::fixed << std::setprecision(3) << ms
+            << " " << r << " " << prop << " " << acc << "\n";
+  if (!ids.empty())
+    std::cout.write(reinterpret_cast<const char*>(ids.data()),
+                    static_cast<std::streamsize>(ids.size() * sizeof(int)));
+  std::cout.flush();
+}
+
+}  // namespace
+}  // namespace mirage::k31::v2
+
+int main(int argc, char** argv) try {
+  // Wave-6D: Default PDL OFF unless user explicitly sets MIRAGE_GLM53_PDL=1 (-3.2 ms R=1 / -4.9 ms R=5!).
+  setenv("MIRAGE_GLM53_PDL", "0", /*overwrite=*/0);
+  if (argc != 7 && argc != 8)
+    throw std::invalid_argument("usage: k31_v2 TP4_DIR COL_DIR [EXP_DIR] RANK CAPACITY SNAPSHOTS DFLASH");
+  std::ios::sync_with_stdio(false);
+  using namespace mirage::k31::v2;
+  std::string tp4_dir = argv[1];
+  std::string col_dir = argv[2];
+  std::string exp_dir;
+  int aoff = 0;
+  if (argc == 8) {
+    exp_dir = argv[3];
+    aoff = 1;
+  } else {
+    exp_dir = col_dir;
+    auto p = exp_dir.rfind("tp4_v2_col");
+    if (p != std::string::npos) exp_dir.replace(p, 10, "tp4_v2_exp");
+    else exp_dir = "tp4_v2_exp/rank" + std::string(argv[3]);
+  }
+  EngineV2 eng(tp4_dir, col_dir, exp_dir, std::stoi(argv[3 + aoff]), std::stoi(argv[4 + aoff]),
+               std::stoi(argv[5 + aoff]), std::stoi(argv[6 + aoff]) != 0);
+  reply(0);
+
+  std::string line;
+  while (true) {
+    eng.idle_gate.set_idle();
+    if (!std::getline(std::cin, line)) break;
+    eng.idle_gate.activate();
+    std::istringstream in(line);
+    char op = 0;
+    if (!(in >> op)) continue;
+    if (op == 'Q') break;
+    if (op == 'R') {
+      eng.reset_state();
+      reply(eng.host_pos);
+    } else if (op == 'S' || op == 'L') {
+      int slot = 0;
+      if (!(in >> slot)) throw std::invalid_argument("missing slot");
+      eng.snapshot(slot, op == 'S');
+      ck(cudaStreamSynchronize(eng.stream), "snap sync");
+      reply(eng.host_pos);
+    } else if (op == 'Z') {
+      int target_pos = 0;
+      if (!(in >> target_pos)) throw std::invalid_argument("missing target_pos");
+      eng.fill_synthetic_1m(target_pos);
+      reply(eng.host_pos);
+    } else if (op == 'P' || op == 'G' || op == 'F') {
+      int pos = 0, n = 0, chunk_sz = 1024;
+      if (!(in >> pos >> n)) throw std::invalid_argument("bad P/G/F args");
+      in >> chunk_sz;
+      chunk_sz = std::clamp(chunk_sz, 64, kPrefillMaxChunk);
+      std::vector<int> tokens(n);
+      if (!std::cin.read(reinterpret_cast<char*>(tokens.data()), static_cast<std::streamsize>(n * sizeof(int))))
+        throw std::runtime_error("short P/G/F token stream");
+      int total_vis = 0;
+      for (int t : tokens)
+        if (t == -1) ++total_vis;
+      std::vector<float> vis_rows;
+      if (total_vis > 0 && eng.rank == 0) {
+        vis_rows.resize(static_cast<size_t>(total_vis) * kHidden);
+        if (!std::cin.read(reinterpret_cast<char*>(vis_rows.data()),
+                           static_cast<std::streamsize>(vis_rows.size() * sizeof(float))))
+          throw std::runtime_error("short P/G/F vision stream");
+      }
+      if (pos != eng.host_pos) throw std::invalid_argument("prefill pos mismatch");
+      if (op == 'F' && n == 1 && total_vis == 0) {
+        auto [logits, ms] = eng.forward_single_logits(tokens[0]);
+        if (eng.rank == 0) {
+          std::cout << "ok " << eng.host_pos << " " << kVocab << " " << std::fixed << std::setprecision(3) << ms
+                    << " 0 0 0\n";
+          std::cout.write(reinterpret_cast<const char*>(logits.data()),
+                          static_cast<std::streamsize>(logits.size() * sizeof(float)));
+          std::cout.flush();
+        } else {
+          reply(eng.host_pos, {}, ms);
+        }
+      } else {
+        auto t0 = std::chrono::steady_clock::now();
+        int next_tok = -1;
+        int vis_off = 0;
+        for (int off = 0; off < n; ) {
+          int c = std::min(chunk_sz, n - off);
+          // Align first cold chunk to kWindow=2048 when starting at pos==0 so [0..2048) skips DSA indexer!
+          if (eng.host_pos == 0 && c > kWindow && (n - off) > kWindow) c = kWindow;
+          int rem_after = n - (off + c);
+          bool is_last = (rem_after == 0);
+          int tap_keep = eng.use_draft ? std::max(0, kDraftWindow - rem_after) : 0;
+          int c_vis = 0;
+          for (int j = 0; j < c; ++j)
+            if (tokens[off + j] == -1) ++c_vis;
+          const float* vptr = (eng.rank == 0 && c_vis > 0)
+                                  ? (vis_rows.data() + static_cast<size_t>(vis_off) * kHidden)
+                                  : nullptr;
+          eng.prefill_chunk(tokens.data() + off, c, (op == 'G' || op == 'F') && is_last, tap_keep,
+                            &next_tok, nullptr, vptr, c_vis);
+          vis_off += c_vis;
+          off += c;
+        }
+        if (op == 'F') {
+          auto logits = eng.gather_full_logits();
+          auto t1 = std::chrono::steady_clock::now();
+          double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+          if (eng.rank == 0) {
+            std::cout << "ok " << eng.host_pos << " " << kVocab << " " << std::fixed << std::setprecision(3) << ms
+                      << " 0 0 0\n";
+            std::cout.write(reinterpret_cast<const char*>(logits.data()),
+                            static_cast<std::streamsize>(logits.size() * sizeof(float)));
+            std::cout.flush();
+          } else {
+            reply(eng.host_pos, {}, ms);
+          }
+        } else {
+          auto t1 = std::chrono::steady_clock::now();
+          double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+          if (op == 'G') reply(eng.host_pos, {next_tok}, ms);
+          else reply(eng.host_pos, {}, ms);
+        }
+      }
+    } else if (op == 'U') {
+      int anchor = 0, max_emit = kDraftLen, stop0 = -1, stop1 = -1;
+      if (!(in >> anchor >> max_emit >> stop0 >> stop1)) throw std::invalid_argument("bad U args");
+      auto res = eng.run_verify_step(anchor, max_emit, stop0, stop1);
+      reply(eng.host_pos, res.tokens, res.ms, res.rounds, res.proposed, res.accepted);
+    } else if (op == 'H' || op == 'I' || op == 'W') {
+      int slot = 0, n = 0;
+      std::string key;
+      if (!(in >> slot >> n >> key)) throw std::invalid_argument("bad H/I/W args");
+      auto t0 = std::chrono::steady_clock::now();
+      bool ok = eng.prefix_cache_op(op, slot, n, key);
+      auto t1 = std::chrono::steady_clock::now();
+      double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+      reply(eng.host_pos, {ok ? 1 : 0}, ms);
+    } else if (op == 'T') {
+      int mode = 0, pos = 0;
+      if (!(in >> mode >> pos)) throw std::invalid_argument("bad T args");
+      eng.run_profile(mode, pos);
+      reply(eng.host_pos);
+    } else if (op == 'E') {
+      std::string k, v;
+      if (!(in >> k >> v)) throw std::invalid_argument("bad E args");
+      setenv(k.c_str(), v.c_str(), 1);
+      reply(eng.host_pos);
+    } else if (op == 'A') {
+      int first_tok = 0, steps = 0, eos_id = -1;
+      if (!(in >> first_tok >> steps)) throw std::invalid_argument("bad A args");
+      in >> eos_id;
+      auto [toks, ms] = eng.run_ar_decode(first_tok, steps, eos_id);
+      reply(eng.host_pos, toks, ms);
+    } else if (op == 'M') {
+      int first_tok = 0, max_toks = 0, eos_id = -1;
+      if (!(in >> first_tok >> max_toks)) throw std::invalid_argument("bad M args");
+      in >> eos_id;
+      auto res = eng.run_spec_decode(first_tok, max_toks, eos_id);
+      reply(eng.host_pos, res.tokens, res.ms, res.rounds, res.proposed, res.accepted);
+    } else {
+      throw std::invalid_argument(std::string("unknown v2 command: ") + op);
+    }
+  }
+  return 0;
+} catch (const std::exception& e) {
+  std::cerr << "k31_v2 fatal: " << e.what() << "\n";
+  return 1;
+}

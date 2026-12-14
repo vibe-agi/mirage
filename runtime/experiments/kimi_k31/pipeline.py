@@ -267,14 +267,15 @@ class Pipeline:
             worker.shutdown(wait=False, cancel_futures=True)
 
     def close(self):
-        # Terminate subprocesses first. EOF releases any thread in pipe I/O.
+        # Terminate subprocesses before joining worker threads so EOF releases
+        # any blocked pipe I/O, and only close Python pipe FDs after threads exit.
         if self.busy or not self.healthy:
             self.abort()
         self.healthy = False
-        for stage in self.stages:
-            stage.close()
         for worker in self.workers:
             worker.shutdown(wait=True, cancel_futures=True)
+        for stage in self.stages:
+            stage.close()
 
     @contextmanager
     def transaction(self):

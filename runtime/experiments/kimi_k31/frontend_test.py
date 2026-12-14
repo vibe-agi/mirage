@@ -704,6 +704,206 @@ class Checks(unittest.TestCase):
                 t.join()
 
 
+class MockV2Rank:
+    def __init__(
+        self, host, root, rank, capacity, slots, draft, container, prefix_cache
+    ):
+        self.first = self.end = self.rank = rank
+        self.pos = 0
+        self.last_meta = (0, 0, 0)
+        self.snaps = {}
+        self.disk = {}
+        self.seen_vision_bytes = 0
+        self.commands = []
+        self.p = SimpleNamespace(poll=lambda: None)
+        # Dual-ring 6-step handshake buffer: 2 rings x (2 non-empty + 1 empty)
+        self._hand_step = 0
+        self.pipe = self
+
+    def abort(self):
+        pass
+
+    def close(self):
+        pass
+
+    def line(self, deadline=None):
+        step = self._hand_step % 3
+        self._hand_step += 1
+        return b"link 0" if step == 2 else b"link 4"
+
+    def read(self, n, deadline=None):
+        return struct.pack("<I", self.rank) if n == 4 else bytes(n)
+
+    def send(self, data, deadline=None):
+        pass
+
+    def response(self, expect_count=0, deadline=None):
+        return b""
+
+    def call(self, command, payload=b"", count=0, deadline=None):
+        self.commands.append(command)
+        parts = command.split()
+        op = parts[0]
+        if op == "R":
+            self.pos = 0
+            self.snaps.clear()
+            return b""
+        if op == "S":
+            self.snaps[parts[1]] = self.pos
+            return b""
+        if op == "L":
+            self.pos = self.snaps[parts[1]]
+            return b""
+        if op in ("H", "I", "W"):
+            slot, n, key = parts[1], parts[2], parts[3]
+            if op == "W":
+                self.disk[slot] = (n, key, True)
+            match = self.disk.get(slot, ())[:2] == (n, key)
+            if op == "I":
+                match = match and self.disk[slot][-1]
+                self.pos = int(n) if match else 0
+                self.snaps.clear()
+            return struct.pack("<i", int(match))
+        if op in ("P", "F"):
+            pos, n = int(parts[1]), int(parts[2])
+            assert self.pos == pos
+            toks = struct.unpack(f"<{n}i", payload[: n * 4])
+            extra = payload[n * 4 :]
+            n_vis = sum(1 for t in toks if t < 0)
+            if n_vis and self.rank == 0:
+                assert len(extra) == n_vis * HIDDEN * 4
+                self.seen_vision_bytes += len(extra)
+            else:
+                assert extra == b""
+            self.pos += n
+            if op == "F" and self.rank == 0:
+                from pipeline import VOCAB
+
+                logits = array("f", [0.0]) * VOCAB
+                last = toks[-1] if toks[-1] >= 0 else 7
+                logits[(last + 1) % VOCAB] = 1.0
+                return logits.tobytes()
+            return b""
+        if op == "A":
+            tok = int(parts[1])
+            self.pos += 1
+            return struct.pack("<i", (tok + 1) % 256)
+        if op == "U":
+            anchor, max_emit, s0, s1 = map(int, parts[1:5])
+            out = []
+            cur = anchor
+            accepted = 0
+            for j in range(min(max_emit, 3)):
+                nxt = (cur + 1) % 256
+                out.append(nxt)
+                if j < 2 and j + 1 < max_emit and nxt not in (s0, s1):
+                    accepted += 1
+                cur = nxt
+                if nxt in (s0, s1):
+                    break
+            self.pos += len(out)
+            self.last_meta = (1, min(4, max_emit - 1), accepted)
+            return struct.pack(f"<{len(out)}i", *out)
+        raise AssertionError(f"unexpected V2 op {op}")
+
+
+class V2Checks(unittest.TestCase):
+    def setUp(self):
+        import v2_pipeline
+
+        with patch.object(v2_pipeline, "V2Rank", MockV2Rank):
+            self.model = v2_pipeline.V2Pipeline(["-"] * 4, ".", 1 << 20, 3, True)
+        self.addCleanup(self.model.close)
+
+    def test_v2_handshake_and_prefill_vision_rank0_only(self):
+        img = struct.pack(f"<{HIDDEN}f", *([0.25] * HIDDEN))
+        keep, logits = self.model.prefill([10, ("img", 0), 12], images={("img", 0): img})
+        self.assertEqual(keep, 0)
+        self.assertEqual(logits.index(max(logits)), 13)
+        self.assertEqual([s.pos for s in self.model.stages], [3] * 4)
+        self.assertEqual(self.model.stages[0].seen_vision_bytes, HIDDEN * 4)
+        self.assertEqual([s.seen_vision_bytes for s in self.model.stages[1:]], [0, 0, 0])
+
+    def test_v2_verify_and_greedy_step_history(self):
+        self.model.prefill([3, 4, 5], marks=[1])
+        out, accepted, proposed = self.model.verify(6, 8, {99})
+        self.assertEqual(out, [7, 8, 9])
+        self.assertEqual((accepted, proposed), (2, 4))
+        self.assertEqual(self.model.history, [3, 4, 5, 6, 7, 8])
+        self.assertEqual([s.pos for s in self.model.stages], [6] * 4)
+        # Stop token mid-batch halts cleanly
+        out2, _acc2, _prop2 = self.model.verify(9, 8, {10})
+        self.assertEqual(out2, [10])
+        self.assertEqual(self.model.history, [3, 4, 5, 6, 7, 8, 9])
+        # steps < 2 falls back to greedy_step (A command)
+        out3, acc3, prop3 = self.model.verify(10, 1, set())
+        self.assertEqual((out3, acc3, prop3), ([11], 0, 0))
+        self.assertEqual(self.model.history[-1], 10)
+        self.assertTrue(any(c.startswith("A 10 1 -1") for c in self.model.stages[0].commands))
+
+    def test_v2_prefix_cache_disk_hit_and_recovery(self):
+        self.model.prefix_key = hashlib.sha256(b"v2-fixture")
+        prompt = [5] * 1400
+        marks = [1280]
+        self.model.prefill(prompt, marks)
+        self.assertEqual(self.model.disk_writes, 1)
+        self.model.reset()
+        keep, _ = self.model.prefill(prompt, marks)
+        self.assertEqual(keep, 1280)
+        self.assertEqual(self.model.disk_hits, 1)
+        # Corrupt rank 1 disk entry -> clean recovery without crash
+        self.model.reset()
+        self.model.stages[1].disk["0"] = (*self.model.stages[1].disk["0"][:2], False)
+        keep2, _ = self.model.prefill(prompt, marks)
+        self.assertEqual(keep2, 0)
+        self.assertEqual(self.model.disk_failures, 1)
+
+    def test_v2_deploy_recipe_and_alias(self):
+        import deploy
+
+        cfg = deploy.recipe(["node-0", "node-1", "node-2", "node-3"], v2=True)
+        self.assertEqual(cfg["recipe_id"], "kimi-k31-v2")
+        self.assertEqual(cfg["served_model"], "kimi-k3.1-pro-v2")
+        self.assertEqual(cfg["deploy"]["unit"], "mirage-k31-v2.service")
+        self.assertEqual(
+            cfg["deploy"]["containers"],
+            ["mirage-k31-v2-r0", "mirage-k31-v2-r1", "mirage-k31-v2-r2", "mirage-k31-v2-r3"],
+        )
+        rp = cfg["runtime_profile"]
+        self.assertEqual(rp["max_context"], 1 << 20)
+        self.assertEqual(rp["dcp_parallel_size"], 4)
+        self.assertEqual(rp["prefill_math"], "lossless-bf16")
+        self.assertTrue(rp["vision"])
+
+    def test_v2_rank_default_deadline(self):
+        from v2_pipeline import V2Rank
+
+        seen = []
+
+        class FakePipe:
+            def send(self, data, deadline):
+                seen.append(("send", data, deadline))
+
+            def line(self, deadline):
+                seen.append(("line", deadline))
+                return b"ok 7 1 12.345 1 4 3"
+
+            def read(self, size, deadline):
+                seen.append(("read", size, deadline))
+                return struct.pack("<i", 42)
+
+        rank = V2Rank.__new__(V2Rank)
+        rank.rank = 0
+        rank.pos = 0
+        rank.last_meta = (0, 0, 0)
+        rank.pipe = FakePipe()
+        raw = rank.call("A 10 1 -1", count=1)
+        self.assertEqual(raw, struct.pack("<i", 42))
+        self.assertEqual(rank.pos, 7)
+        self.assertEqual(rank.last_meta, (1, 4, 3))
+        self.assertTrue(all(isinstance(item[-1], float) for item in seen))
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--raw")

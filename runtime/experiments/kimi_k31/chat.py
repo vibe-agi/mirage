@@ -55,10 +55,10 @@ def escape(value):
 
 
 class Prompt:
-    def __init__(self, tokenizer, request, vision=None):
+    def __init__(self, tokenizer, request, vision=None, *, prepare_images=True):
         self.tokenizer = tokenizer
         self.ids = []
-        self.images = Images(vision)
+        self.images = Images(vision, prepare=prepare_images)
         self.marks = []
         self.thinking = bool(
             (request.get("chat_template_kwargs") or {}).get("enable_thinking", False)

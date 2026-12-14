@@ -100,8 +100,12 @@ class Engine:
             "mirage_num_running_reqs": int(self.lock.locked()),
             "mirage_num_queue_reqs": self.queued,
             "mirage_k31_vision_ready": int(
-                getattr(self.vision, "pipe", None) is not None
-                and self.vision.pipe.p.poll() is None
+                bool(getattr(self.vision, "ready", False))
+                if hasattr(self.vision, "ready")
+                else (
+                    getattr(self.vision, "pipe", None) is not None
+                    and self.vision.pipe.p.poll() is None
+                )
             ),
             "mirage_token_usage": len(self.model.history) / self.model.capacity,
             "mirage_time_to_first_token_seconds_sum": self.ttft,
@@ -200,7 +204,12 @@ class Engine:
         send({}, reason, usage)
 
 
+MAX_QUEUED = 8
+
+
 class ServingServer(ThreadingHTTPServer):
+    daemon_threads = True
+
     def service_actions(self):
         # ExitStack and ExecStopPost release surviving ranks on transport loss.
         # A separate, restartable image worker is not part of this quorum.
@@ -326,11 +335,17 @@ class Handler(BaseHTTPRequestHandler):
                 )
             if option(req, "n", 1) != 1:
                 raise ValueError("only n=1 is supported")
-            prompt = Prompt(engine.tok, req, engine.vision)
-            if path.endswith("count_tokens"):
+            count_only = path.endswith("count_tokens")
+            prompt = Prompt(
+                engine.tok, req, engine.vision, prepare_images=not count_only
+            )
+            if count_only:
                 self.reply(200, {"input_tokens": len(prompt.ids)})
                 return
             with engine.queue_lock:
+                if engine.queued >= MAX_QUEUED:
+                    self.error(503, "Kimi request queue is full")
+                    return
                 engine.queued += 1
             try:
                 while not engine.lock.acquire(timeout=1):
@@ -365,6 +380,7 @@ class Handler(BaseHTTPRequestHandler):
         except (VisionError, FloatingPointError) as exc:
             self.error(503, str(exc))
         except WorkerError as exc:
+            print(f"WorkerError: {exc}", file=sys.stderr, flush=True)
             engine.model.healthy = False
             self.error(503, str(exc))
         except OSError:
@@ -450,6 +466,9 @@ def main():
     p.add_argument(
         "--tp4", action="store_true", help="Use the experimental sharded TP4/EP4 engine"
     )
+    p.add_argument(
+        "--v2", action="store_true", help="Use the V2 Turbo 1M TP4+DCP4 engine"
+    )
     p.add_argument("--context", type=int)
     p.add_argument("--snapshots", type=int, default=4)
     p.add_argument("--dflash", action="store_true")
@@ -460,8 +479,15 @@ def main():
     )
     p.add_argument("--containers", nargs=4)
     args = p.parse_args()
+    if args.tp4 and args.v2:
+        p.error("--tp4 and --v2 are mutually exclusive")
     engine = Pipeline
-    if args.tp4:
+    if args.v2:
+        from v2_pipeline import V2Pipeline
+
+        engine = V2Pipeline
+        MODEL = "kimi-k3.1-pro-v2"
+    elif args.tp4:
         from tp_pipeline import TensorParallel
 
         engine = TensorParallel

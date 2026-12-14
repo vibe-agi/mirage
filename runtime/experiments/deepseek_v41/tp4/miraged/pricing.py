@@ -52,6 +52,14 @@ DEFAULT_MODEL_PRICING: dict[str, dict[str, Any]] = {
         "cached_input_usd_per_m": 0.006,
         "output_usd_per_m": 1.20,
     },
+    "kimi-k3.1-pro": {
+        "label": "Moonshot Kimi K3.1 Pro (Official API)",
+        "provider": "Moonshot AI",
+        "source": "Moonshot official API pricing (2026)",
+        "input_usd_per_m": 2.00,
+        "cached_input_usd_per_m": 0.20,
+        "output_usd_per_m": 10.00,
+    },
     "claude-sonnet": {
         "label": "Claude Sonnet 5.5 (Anthropic Official)",
         "provider": "Anthropic",
@@ -289,6 +297,22 @@ def seed_default_aliases(recipes: list[dict[str, Any]]) -> dict[str, dict[str, A
             "alias": "deepseek-v4.1-flash",
             "recipe_id": dsv_target,
             "description": "DeepSeek-V4.1-Flash (official base name — route to EXL3/FP8 variant in Studio)",
+        }
+
+    # 4. kimi-k3.1-pro -> prefer unified 1M V2 TP4+EP4+DCP4, then legacy TP4 / Tensor / FP32
+    kimi_target = next(
+        (
+            rid
+            for rid in ("kimi-k31-v2", "kimi-k31-jangt-tp4", "kimi-k31-jangt-tensor", "kimi-k31-jangt")
+            if _available(rid)
+        ),
+        None,
+    ) or _pick(lambda r: str(r.get("model_family", "")).lower() == "kimi_k31" or "kimi-k31" in str(r.get("recipe_id", "")).lower())
+    if kimi_target:
+        seeded["kimi-k3.1-pro"] = {
+            "alias": "kimi-k3.1-pro",
+            "recipe_id": kimi_target,
+            "description": "Moonshot Kimi K3.1 Pro (official base name — route to V2 1M/TP4/PP4 variant in Studio)",
         }
 
     return seeded

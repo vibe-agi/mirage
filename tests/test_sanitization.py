@@ -35,6 +35,7 @@ FORBIDDEN_TRACKED_FILES = {
     "production.conf",
     "api-key",
     "upstream.key",
+    "stage_hosts",
 }
 
 

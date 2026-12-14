@@ -45,6 +45,11 @@ run.log
 stage_hosts
 prefix-cache/
 prefix-cache-tensor/
+prefix-cache-tp4/
+prefix-cache-v2/
+tp4/
+tp4_v2_col/
+tp4_v2_exp/
 **/*.key
 *.pem
 .env

@@ -574,7 +574,11 @@ class ClusterRuntime:
         if rp.get("rank_memory_gib") and recipe.get("admission", {}).get("per_rank_gib"):
             # Wait for the allocated bytes plus the requested reserve, using
             # the actual placement of vision, vocabulary and draft matrices.
-            return max(r["used_gib"] - r["os_baseline_gib"] for r in recipe["admission"]["per_rank_gib"]) + float(rp.get("mem_floor_gib", 8.0))
+            return min(
+                112.0,
+                max(r["used_gib"] - r["os_baseline_gib"] for r in recipe["admission"]["per_rank_gib"])
+                + float(rp.get("mem_floor_gib", 8.0)),
+            )
         w = float(rp.get("weights_per_rank_gib") or 0.0)
         if w <= 0.0:
             return 0.0

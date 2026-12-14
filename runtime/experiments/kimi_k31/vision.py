@@ -6,6 +6,7 @@ import io
 import math
 import os
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -41,6 +42,8 @@ def decode_block(block):
 
 
 def geometry(w, h):
+    if w <= 0 or h <= 0:
+        raise ValueError("image dimensions must be positive")
     scale = min(
         1.0, math.sqrt(65536 / (max(1, w // 14) * max(1, h // 14))), 7168 / w, 7168 / h
     )
@@ -74,6 +77,7 @@ class Vision:
         self.directory = Path(directory).resolve()
         self.cmd = ["./experiments/kimi_k31/k31_vision", "raw"]
         self.container = container
+        self._lock = threading.Lock()
         self.pipe = None
         if container:
             image = subprocess.check_output(
@@ -116,6 +120,11 @@ class Vision:
                 ]
             self.cmd += ["--entrypoint", "/vision", image, "/raw"]
 
+    @property
+    def ready(self):
+        with self._lock:
+            return self.pipe is not None and self.pipe.p.poll() is None
+
     def start(self):
         self.pipe = WorkerPipe(
             self.cmd, cwd=self.directory, env={**os.environ, "CUDA_CACHE_DISABLE": "1"}
@@ -133,26 +142,27 @@ class Vision:
             or len(rgb) != gh * gw * 14 * 14 * 3
         ):
             raise ValueError("bad vision grid")
-        try:
-            if self.pipe is None or self.pipe.p.poll() is not None:
-                self.close()
-                self.start()
-            deadline = time.monotonic() + 120
-            self.pipe.send(f"{gh} {gw}\n".encode("ascii"), deadline)
-            self.pipe.send(rgb, deadline)
-            status = self.pipe.line(deadline)
-            if status == b"error":
-                raise VisionError(
-                    "image encoder could not allocate or process this image"
-                )
-            if status != b"ok":
-                raise WorkerError("invalid image reply")
-            return self.pipe.read(gh * gw // 4 * ROW, deadline)
-        except (WorkerError, OSError) as e:
-            self.close()
-            raise VisionError("vision worker unavailable") from e
+        with self._lock:
+            try:
+                if self.pipe is None or self.pipe.p.poll() is not None:
+                    self._close_locked()
+                    self.start()
+                deadline = time.monotonic() + 120
+                self.pipe.send(f"{gh} {gw}\n".encode("ascii"), deadline)
+                self.pipe.send(rgb, deadline)
+                status = self.pipe.line(deadline)
+                if status == b"error":
+                    raise VisionError(
+                        "image encoder could not allocate or process this image"
+                    )
+                if status != b"ok":
+                    raise WorkerError("invalid image reply")
+                return self.pipe.read(gh * gw // 4 * ROW, deadline)
+            except (WorkerError, OSError) as e:
+                self._close_locked()
+                raise VisionError("vision worker unavailable") from e
 
-    def close(self):
+    def _close_locked(self):
         if self.pipe is not None:
             pipe, self.pipe = self.pipe, None
             try:
@@ -167,12 +177,17 @@ class Vision:
                         stderr=subprocess.DEVNULL,
                     )
 
+    def close(self):
+        with self._lock:
+            self._close_locked()
+
 
 class Images:
     """Use image identity in prefix comparisons. Encode only uncached images."""
 
-    def __init__(self, vision):
+    def __init__(self, vision, *, prepare=True):
         self.vision = vision
+        self.prepare = prepare
         self.sources = {}
         self.prepared_bytes = 0
         self.last = None
@@ -193,8 +208,11 @@ class Images:
                     self.prepared_bytes += gw * gh * 14 * 14 * 3
                     if self.prepared_bytes > 128 << 20:
                         raise ValueError("decoded image batch exceeds 128 MiB")
-                    image.load()
-                    self.sources[digest] = pixels(image)
+                    if self.prepare:
+                        image.load()
+                        self.sources[digest] = pixels(image)
+                    else:
+                        self.sources[digest] = None
         except (OSError, SyntaxError, Image.DecompressionBombError) as exc:
             raise ValueError("invalid image") from exc
         return [

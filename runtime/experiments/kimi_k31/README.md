@@ -4,11 +4,12 @@
 
 | 用途 | Studio 配方 | 客户端别名 | 本地前缀目录 |
 |---|---|---|---|
-| 保留逐行 FP32 乘加顺序，默认 | `kimi-k31-jangt` | `kimi-k3.1-pro` | `prefix-cache` |
-| 加速长文本预填充，可选 | `kimi-k31-jangt-tensor` | `kimi-k3.1-pro-fast` | `prefix-cache-tensor` |
-| 代码生成、短输入和频繁续写，可选 | `kimi-k31-jangt-tp4` | `kimi-k3.1-pro-tp4` | `prefix-cache-tp4` |
+| **V2 Turbo `TP4 + EP4 + DCP4`（1M、无损 BF16、CUDA Graph + 双环 RoCE，推荐默认）** | `kimi-k31-v2` | `kimi-k3.1-pro` | `prefix-cache-v2` |
+| 保留逐行 FP32 乘加顺序（PP4 基线） | `kimi-k31-jangt` | `kimi-k3.1-pro`（可在 Studio 切换） | `prefix-cache` |
+| 加速长文本预填充（PP4 Tensor Core，可选） | `kimi-k31-jangt-tensor` | `kimi-k3.1-pro-fast` | `prefix-cache-tensor` |
+| 早期 32K TP4 + EP4 实验配方（已被 V2 取代） | `kimi-k31-jangt-tp4` | `kimi-k3.1-pro-tp4` | `prefix-cache-tp4` |
 
-三种配方使用相同版本的 JANGT 权重，分别校验和保存缓存。两种流水线配方支持最多 1,048,576 个位置。TP4 配方使用各节点独立保存的分片，支持 32,768 个位置。每种配方都只有一个会话槽位，输入与输出共用上下文预算。不同请求排队执行。切模会清空会话内存。启用下文的本地缓存后，可以在再次切入时复用工具定义和用户首条消息之前的系统提示。
+四种配方使用相同版本的 JANGT 权重（全部 82,432 个路由专家 100% 保留、零裁剪、零目标权重重量化），分别校验和保存缓存。`kimi-k31-v2` 与两种流水线配方支持完整 **1,048,576（1M）** 上下文，早期 TP4 配方支持 32,768 个位置。每种配方均为单会话槽位，输入与输出共用上下文预算。客户端统一使用官方母体别名 `kimi-k3.1-pro`，在 Studio 页面按需切换后端配方。启用 `--prefix-cache` 后，重启或切模可从四机本地 NVMe 恢复工具定义和系统提示前缀。
 
 使用 [DealignAI 的 Kimi K3.1 Pro JANGT 权重](https://huggingface.co/dealignai/Kimi-K3.1-Pro-CYBER-JANGT/tree/806d2d0c1b9ec5c0fb3e8001f6b20bfe09b911ac)，格式为 `jangt_l12_v2_ragged`。计算参考该版本的 [JANGT 位流和码本](https://huggingface.co/dealignai/Kimi-K3.1-Pro-CYBER-JANGT/blob/806d2d0c1b9ec5c0fb3e8001f6b20bfe09b911ac/runtime/cuda_jangt/jangt_ext.py)、[专家投影与 SiTU](https://huggingface.co/dealignai/Kimi-K3.1-Pro-CYBER-JANGT/blob/806d2d0c1b9ec5c0fb3e8001f6b20bfe09b911ac/runtime/vllm_jangt_plugin.py) 和 [SGLang Kimi K3 的潜空间归一化顺序](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/models/kimi_k3.py)。只读取 safetensors 数据。构建使用本仓库的 C++、CUDA 和 RDMA 源码，无需下载模型仓库的 Python 模块或预编译引擎。
 
@@ -51,7 +52,57 @@
 
 每次恢复核对输入 token 序列摘要、模型清单、引擎二进制和各分区的 SHA-256 校验。任一台缺失或校验失败就放弃该长度的缓存，尝试更短的共同边界或重新计算。旧模型或旧程序生成的状态不会复用。前端 `/metrics` 的 `mirage_k31_prefix_disk_*` 计数器分别记录成功恢复次数、恢复的 token 总量、写入次数和失败次数。
 
-### 2026-12-13 TP4 + EP4 验收
+### V2 Turbo 引擎（`TP4 + EP4 + DCP4` · 1M 上下文 · 100% 自研 C++/CUDA）
+
+`kimi-k31-v2`（源码：`k31_v2.cu`、`v2_kernels.cuh`、`v2_prefill.cuh`、`v2_dsa.cuh`、`v2_dflash.cuh`、`v2_rdma.{hpp,cu}`、`v2_pipeline.py`）将 93 层模型（69 层 KDA + 24 层 DSA）全面重构为四机 **TP4 + EP4 + DCP4** 架构，零第三方预编译二进制、零目标权重重量化：
+
+- **显存与 1M 上下文**：采用 **DCP=4（Distributed Context Parallel）FP8 DSA KV 缓存**（每卡仅存 1/4 历史 token，1M 上下文仅占 `4.54 GiB/rank`），叠加词表分片（`embed` / `lm_head` 四卡均分）、NVFP4 W4A16 分片 DFlash2 草稿模型（`0.55 GiB/rank`，目标验证仍 100% 精确）、零码本 SMEM 3-op 寄存器 JANGT 解包，实现 **1M 全量常驻 + 四机实测空闲 `9.36–9.61 GiB`（`Rule-H PASS` 最低余量 `11.16 GiB >= 8.00 GiB`）**。
+- **通信与计算重叠**：双环 RoCE v2（`decode_ring` + `bulk_ring`）支持 Split-Relay AllGather、AllToAll、2-Phase RS+AG 流式重叠以及 GEMV+RDMA 融合 Staging；Decode（`R=1` 纯 AR 与 `R=5` DFlash2 验证）全程捕获为单流 **CUDA Graph**，将验证步、KDA 状态提交、DFlash2 环写入与下一轮 4-token 草稿生成全部收拢到单次图启动内，零 Python/SSH 轮间往返。
+- **无损 BF16 Prefill**：支持 `chunk=4096` 无损 BF16 Tensor Core 预填充（`w8a8=0`）、原生 `N=8` MMA 分组专家 `k_gu8_loop` / `k_dn8_loop`、列向 Reduce-Scatter 重叠共享下投影以及滑动窗口 KDA 卷积与 WY 融合内核。
+
+#### 2026-12-14 V2 Turbo 四机实测与网关全链路验收
+
+同一套四台 DGX Spark（GB10，200 GbE RoCE），原生 `-Werror all-warnings` 编译（0 警告），完整 `1M` 上下文、无损 BF16 Prefill（`w8a8=0`，`chunk=4096`），`v2_bench.py` 与正式网关实测结果如下：
+
+| 指标（4× DGX Spark） | Codex V1 (`82715352`) | 发布方参考（DealignAI） | **Mirage V2 (`kimi-k31-v2`)** | 对比与一致性 |
+|---|---:|---:|---:|---|
+| **21.8K 冷 Prefill** (`21,832` tok) | — | `494.0 tok/s` (`44.19 s`) | **`572.5 tok/s`** (`38.14 s`) | **反超发布方 +15.9%**，`passkey=True` |
+| **2K 冷 Prefill** (`2,042` tok) | `99.1 / 172.3 tok/s` | `598.9 tok/s` (`3.419 s`) | **`592.9 tok/s`** (`3.444 s`) | **提升 3.4–6.0× vs V1**，距发布方 0.7%，`passkey=True` |
+| **短文纯 AR Decode** | `6.14 tok/s` (32K) | `12.13 tok/s` (`82.4 ms`) | **`12.05 tok/s`** (ZH) / **`11.98 tok/s`** (Fib `83.5 ms`) | **提升 2.0× vs V1**，距发布方 0.7% |
+| **DFlash2 代码 Decode** | `12.34 tok/s` (32K) | `34.89 tok/s` (`126.5 ms/rd`) | **`34.37 tok/s`** (**`124.1 ms/rd`**，30 轮，`83.3%` 接受) | **单轮延迟快于发布方 2.4 ms**，**提升 2.79× vs V1**，`exact=True` |
+| **1M 末端 Decode** (`pos=1,048,049`) | 仅 32K (TP4) | 1M | **AR `10.58 tok/s` · DFlash2 `28.61 tok/s`** | **32× 上下文**，`exact=True` |
+| **R=1 vs R=5 逐层一致性 (`T99`)** | — | — | **短文与 1M 全部 187 检查点 `0.00e+00`** | **100% 逐位一致**，无降智 |
+| **四机可用内存 / 峰值主板温度** | `8.93 GiB` / `86.7°C` | — | **`9.36–9.61 GiB`** / **`84.8°C`** | 满足 `>= 8 GiB` 与 `<= 89°C` |
+
+**正式网关全链路 E2E 验收（统一官方别名 `kimi-k3.1-pro` → `kimi-k31-v2`）**：
+- Studio 切换就绪耗时 **`122.8 s`**，`Rule-H PASS`（最低余量 `11.16 GiB`），健康检查 `status=ok`，零告警。
+- OpenAI `/v1/chat/completions`（流式与非流式输出完全一致，流式首字 `1.08 s`）与 Anthropic `/v1/messages` SSE 流式（中文首字 `1.79 s`）均返回 HTTP 200。
+- 视觉验收：64×64 纯红/纯蓝 PNG 正确识别，损坏 JPEG 稳定返回 HTTP 400 且服务保持健康。
+- 工具调用验收：`/v1/messages` `tools` 完整走通 `tool_use` → `tool_result` → 正确汇总回复。
+- 网关长文检索：2K（`1,762` tok，`4.74 s`）与 21.8K（`18,772` tok，`35.19 s`，端到端 `533.5 tok/s`）均精确召回 7 位口令。
+- **DCP=4 NVMe 前缀缓存重启命中**：`2,439` token 系统提示写入四机本地 NVMe（`mirage_k31_prefix_disk_writes_total=1`），经 Studio 完整重启清空显存后重发请求，直接从磁盘恢复 **`2,411` token**（`mirage_k31_prefix_disk_hits_total=1`，`cache_read_input_tokens=2411`，端到端从 `7.45 s` 降至 **`2.68 s`**）。
+
+#### V2 部署步骤
+
+完成基础 `raw` 下载与 TP4 分片后，构建 V2 权重打包与引擎并注册到 Studio：
+
+```bash
+cd "$ROOT"
+# 1. 在 rank 0 原生编译 k31_v2 与 k31_v2_repack 并分发到全部节点
+make -C experiments/kimi_k31 -j2 k31_v2 k31_v2_repack k31_vision
+for host in node-1 node-2 node-3; do
+    scp experiments/kimi_k31/k31_v2 "$host:$ROOT/experiments/kimi_k31/"
+done
+# 2. 在各节点创建只读 V2 容器（使用本地运行镜像 $IMAGE）
+python3 experiments/kimi_k31/deploy.py worker --v2 --root "$ROOT" --rank "$RANK" --image "$IMAGE"
+# 3. 仅在 rank 0 安装 systemd 用户服务并向 Hub 注册到统一别名 kimi-k3.1-pro
+python3 experiments/kimi_k31/deploy.py unit --v2 --root "$ROOT" \
+  --hosts node-0 node-1 node-2 node-3 --listen 10.0.0.1:18971 --key-file "$KEY_FILE"
+python3 experiments/kimi_k31/deploy.py register --v2 --root "$ROOT" \
+  --hosts node-0 node-1 node-2 node-3 --control http://10.0.0.2:18980
+```
+
+### 2026-12-13 TP4 + EP4 验收（历史基线）
 
 版本 `f88acc1a`，同一套四机和温控配置。Studio 从 GLM FP8 切到新配方用时 120.3 秒，计时不含在下表的请求时延里。上下文上限为 32,768 个位置，输入与生成共享，无并发槽位。
 

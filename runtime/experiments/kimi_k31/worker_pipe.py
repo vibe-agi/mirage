@@ -84,12 +84,21 @@ class WorkerPipe:
             self.p.kill()
 
     def close(self):
-        if self.p.poll() is None:
-            try:
-                self.send(b"Q\n", time.monotonic() + 0.25)
-                self.p.wait(timeout=2)
-            except (OSError, WorkerError, subprocess.TimeoutExpired):
-                self.abort()
-                self.p.wait(timeout=2)
-        self.p.stdin.close()
-        self.p.stdout.close()
+        try:
+            if self.p.poll() is None:
+                try:
+                    self.send(b"Q\n", time.monotonic() + 0.25)
+                    self.p.wait(timeout=2)
+                except (OSError, WorkerError, subprocess.TimeoutExpired):
+                    self.abort()
+                    try:
+                        self.p.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        pass
+        finally:
+            for stream in (self.p.stdin, self.p.stdout):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
