@@ -1145,6 +1145,86 @@ class RdmaFabricImpl final : public RdmaFabric {
            sync_after(s, split_capturing_, split_lazy_);
   }
 
+  // ---- Exact FP32 -> BF16 Reduce-Scatter (0.50 * num_elems * 4B per link, deterministic rank order 0,1,2,3) ----
+  [[nodiscard]] bool reduce_scatter_f32_to_bf16(const float* input_f32, void* output_bf16_slice,
+                                                std::size_t num_elems, void* stream) noexcept override {
+    if (!started_ || failed_.load() || !input_f32 || !output_bf16_slice || num_elems == 0 ||
+        (num_elems & 15U) != 0 || !stream)
+      return false;
+    const std::size_t slice_elems = num_elems / kWorld;
+    const std::size_t bytes_f32 = num_elems * sizeof(float);
+    const std::size_t slice_f32_bytes = slice_elems * sizeof(float);
+    const std::size_t slice_bf16_bytes = slice_elems * 2;
+    const auto* in_b = reinterpret_cast<const std::byte*>(input_f32);
+    auto* out_b = static_cast<std::byte*>(output_bf16_slice);
+    if ((reinterpret_cast<std::uintptr_t>(input_f32) & 15U) != 0 ||
+        (reinterpret_cast<std::uintptr_t>(output_bf16_slice) & 7U) != 0)
+      return false;
+    if (in_b < out_b + slice_bf16_bytes && out_b < in_b + bytes_f32) return false;
+    if (!config_.bulk && slice_f32_bytes > config_.max_bytes / kWorld) return false;
+    const auto s = static_cast<cudaStream_t>(stream);
+    bool capturing = false, lazy = false;
+    if (!sync_before(s, capturing, lazy)) return false;
+    const bool ok = config_.bulk ? launch_bulk_rs_f32_to_bf16(input_f32, out_b, num_elems, s)
+                                 : launch_single_rs_f32_to_bf16(input_f32, out_b, num_elems, s);
+    return ok && sync_after(s, capturing, lazy);
+  }
+
+  // ---- BF16 All-Gather (0.375 * 4 * slice_elems * 2B per link, in-place zero-own-copy) ----
+  [[nodiscard]] bool allgather_bf16(const void* input_bf16_slice, void* output_bf16,
+                                    std::size_t slice_elems, void* stream) noexcept override {
+    if (!started_ || failed_.load() || !input_bf16_slice || !output_bf16 || slice_elems == 0 || !stream) return false;
+    if (slice_elems > std::numeric_limits<std::size_t>::max() / (kWorld * 2)) return false;
+    const std::size_t bytes = slice_elems * 2;
+    if (!config_.bulk && bytes > config_.max_bytes) return false;
+    const auto* in = static_cast<const std::byte*>(input_bf16_slice);
+    auto* out = static_cast<std::byte*>(output_bf16);
+    const bool in_place = (in == out + static_cast<std::size_t>(config_.rank) * bytes);
+    if (!in_place && in < out + static_cast<std::size_t>(kWorld) * bytes && out < in + bytes) return false;
+    const auto s = static_cast<cudaStream_t>(stream);
+    bool capturing = false, lazy = false;
+    if (!sync_before(s, capturing, lazy)) return false;
+    bool ok = false;
+    if (!config_.bulk) {
+      ok = launch_single_gather(in, out, bytes, in_place, s);
+    } else {
+      const std::size_t step = allgather_bf16_chunk_bytes(bytes, config_.max_bytes);
+      const auto align =
+          reinterpret_cast<std::uintptr_t>(in) | reinterpret_cast<std::uintptr_t>(out) | bytes | step;
+      if ((align & 15U) == 0) ok = launch_bulk_gather_u<uint4>(in, out, bytes, in_place, s, step);
+      else if ((align & 3U) == 0) ok = launch_bulk_gather_u<unsigned int>(in, out, bytes, in_place, s, step);
+      else ok = launch_bulk_gather_u<unsigned char>(in, out, bytes, in_place, s, step);
+    }
+    return ok && sync_after(s, capturing, lazy);
+  }
+
+  // ---- Token-Aligned Streamed RS(FP32->BF16) + AG(BF16) with Per-Wave CUDA Events ----
+  [[nodiscard]] bool allreduce_f32_to_bf16_rs_ag_streamed(
+      const float* input_f32, void* output_bf16, int num_rows, int row_elems, void* stream,
+      void* ev_rs, void** ev_ag, AgWaveRange* ag_ranges, int max_ag_events, int* out_num_ag) noexcept override {
+    if (!config_.bulk || !started_ || failed_.load() || !input_f32 || !output_bf16 || !stream ||
+        num_rows <= 0 || row_elems <= 0 || (row_elems & 7) != 0)
+      return false;
+    const std::size_t total_elems = static_cast<std::size_t>(num_rows) * static_cast<std::size_t>(row_elems);
+    const std::size_t bytes_f32 = total_elems * sizeof(float);
+    const std::size_t bytes_bf16 = total_elems * 2;
+    const auto* in_b = reinterpret_cast<const std::byte*>(input_f32);
+    auto* out_b = static_cast<std::byte*>(output_bf16);
+    if (((reinterpret_cast<std::uintptr_t>(input_f32) | reinterpret_cast<std::uintptr_t>(output_bf16)) & 15U) != 0)
+      return false;
+    if (in_b < out_b + bytes_bf16 && out_b < in_b + bytes_f32) return false;
+    const int eff_ag_events = (ev_ag != nullptr && ag_ranges != nullptr && max_ag_events > 0) ? max_ag_events : 0;
+    const auto plan = plan_f32_to_bf16_rs_ag_streamed(num_rows, row_elems, config_.max_bytes, eff_ag_events);
+    if (!plan.valid) return false;
+    const auto s = static_cast<cudaStream_t>(stream);
+    bool capturing = false, lazy = false;
+    if (!sync_before(s, capturing, lazy)) return false;
+    const bool ok = launch_bulk_rs_ag_f32_to_bf16_pipelined(
+        input_f32, out_b, row_elems, plan, s, static_cast<cudaEvent_t>(ev_rs),
+        reinterpret_cast<cudaEvent_t*>(ev_ag), ag_ranges, out_num_ag);
+    return ok && sync_after(s, capturing, lazy);
+  }
+
   // ---- Fused Device-Side View & Stream Hooks ----
   [[nodiscard]] RdmaFabricDevView dev_view() const noexcept override {
     return RdmaFabricDevView{static_cast<const char*>(recv_ring_dev_),
@@ -1557,6 +1637,177 @@ class RdmaFabricImpl final : public RdmaFabric {
     });
   }
 
+  // Standalone Exact FP32 -> BF16 Reduce-Scatter (decode ring: single-slot Split-Relay A2A + reduce).
+  bool launch_single_rs_f32_to_bf16(const float* in, std::byte* out_bf16_slice, std::size_t num_elems,
+                                    cudaStream_t s) noexcept {
+    const std::size_t slice_elems = num_elems / kWorld;
+    const std::size_t slice_f32_bytes = slice_elems * sizeof(float);
+    const std::size_t slice_f32_u4 = slice_f32_bytes / 16;
+    const auto sblocks = (slice_f32_bytes <= 32768u)
+                             ? 1U
+                             : static_cast<unsigned>(
+                                   std::clamp<std::size_t>((slice_f32_u4 + 1023) / 1024, 1, kStageMaxBlocks));
+    if (!launch_pdl(k_fabric_stage_a2a, dim3(sblocks), dim3(kStageThreads), s, reinterpret_cast<const uint4*>(in),
+                    slice_f32_u4, slice_f32_u4, std::size_t{0}, static_cast<std::uint64_t>(slice_f32_bytes),
+                    config_.rank, send_ring_dev_, sizes_dev_, doorbell_dev_,
+                    static_cast<const std::uint64_t*>(sent_dev_), seq_, static_cast<std::uint32_t>(config_.slots),
+                    static_cast<std::uint64_t>(config_.max_bytes), static_cast<const std::uint64_t*>(abort_dev_),
+                    staged_, static_cast<uint4*>(nullptr)))
+      return false;
+    return launch_collect_reduce_f32_to_bf16(in + static_cast<std::size_t>(config_.rank) * slice_elems, out_bf16_slice,
+                                             slice_f32_u4, 0, s);
+  }
+
+  // Standalone Exact FP32 -> BF16 Reduce-Scatter (bulk ring: 0.50 * num_elems * 4B per link, 1-warp SM-free wait).
+  bool launch_bulk_rs_f32_to_bf16(const float* in, std::byte* out_bf16_slice, std::size_t num_elems,
+                                  cudaStream_t s) noexcept {
+    const std::size_t slice_elems = num_elems / kWorld;
+    const std::size_t slice_f32_bytes = slice_elems * sizeof(float);
+    const std::size_t slice_f32_u4 = slice_f32_bytes / 16;
+    const std::size_t chunk_elems = f32_to_bf16_rs_chunk_elems(slice_elems, config_.max_bytes);
+    if (chunk_elems == 0) return false;
+    const std::size_t chunks = bulk_chunks(slice_elems, chunk_elems);
+    const std::size_t w = std::min<std::size_t>(window_, chunks);
+    const std::byte* in_b = reinterpret_cast<const std::byte*>(in);
+    const std::byte* own_in_base = in_b + static_cast<std::size_t>(config_.rank) * slice_f32_bytes;
+    return bulk_visit(chunks, w, [&](const RdmaBulkOp& op) {
+      const auto part = bulk_chunk(slice_elems, chunk_elems, op.chunk);
+      const std::size_t off_f32 = part.offset * sizeof(float);
+      const std::size_t len_f32 = part.length * sizeof(float);
+      const std::size_t units_f32_u4 = len_f32 / 16;
+      const std::size_t off_f32_u4 = off_f32 / 16;
+      const std::size_t off_bf16 = part.offset * 2;
+      if (op.stage) {
+        k_fabric_wait_sent_slot<<<1, 32, 0, s>>>(sent_dev_, seq_, static_cast<std::uint32_t>(config_.slots), abort_dev_);
+        const auto sblocks =
+            static_cast<unsigned>(std::clamp<std::size_t>((units_f32_u4 + 1023) / 1024, 1, kStageMaxBlocks));
+        k_fabric_stage_a2a<<<sblocks, kStageThreads, 0, s>>>(
+            reinterpret_cast<const uint4*>(in_b), units_f32_u4, slice_f32_u4, off_f32_u4, len_f32, config_.rank,
+            send_ring_dev_, sizes_dev_, doorbell_dev_, sent_dev_, seq_, static_cast<std::uint32_t>(config_.slots),
+            config_.max_bytes, abort_dev_, staged_, nullptr);
+      } else {
+        k_fabric_wait_recv_flags<<<1, 32, 0, s>>>(flags_dev_, seq_, op.lag, config_.rank,
+                                                  static_cast<std::uint32_t>(config_.slots), abort_dev_);
+        const auto cblocks = static_cast<unsigned>(
+            std::clamp<std::size_t>((units_f32_u4 + kCollectThreads - 1) / kCollectThreads, 1, kCollectMaxBlocks));
+        k_fabric_collect_reduce_f32_to_bf16<<<cblocks, kCollectThreads, 0, s>>>(
+            reinterpret_cast<const float4*>(own_in_base + off_f32),
+            reinterpret_cast<uint2*>(out_bf16_slice + off_bf16), units_f32_u4, recv_ring_dev_, flags_dev_, seq_,
+            op.lag, config_.rank, static_cast<std::uint32_t>(config_.slots), config_.max_bytes, abort_dev_);
+      }
+      return cudaGetLastError() == cudaSuccess;
+    });
+  }
+
+  // Token-aligned zero-bubble 2-phase Ring RS(FP32->BF16) + AG(BF16) with per-wave CUDA events
+  // and uneven-row tail support (1..3 remainder rows reduced before the final AG wave event).
+  bool launch_bulk_rs_ag_f32_to_bf16_pipelined(const float* in, std::byte* out_bf16, int row_elems,
+                                               const StreamedRsAgF32Plan& plan, cudaStream_t s, cudaEvent_t ev_rs,
+                                               cudaEvent_t* ev_ag, AgWaveRange* ag_ranges, int* out_num_ag) noexcept {
+    if (out_num_ag != nullptr) *out_num_ag = plan.num_waves;
+    if (ev_ag != nullptr && ag_ranges != nullptr) {
+      for (int wi = 0; wi < plan.num_waves; ++wi)
+        ag_ranges[wi] = {plan.wave_row_off[static_cast<std::size_t>(wi)],
+                         plan.wave_row_cnt[static_cast<std::size_t>(wi)]};
+    }
+    const std::size_t row_elems_sz = static_cast<std::size_t>(row_elems);
+    if (plan.slice_rows == 0) {
+      const std::size_t tail_elems = static_cast<std::size_t>(plan.tail_rows) * row_elems_sz;
+      if (!launch_bulk_gather_reduce_f32_to_bf16(in, out_bf16, tail_elems, s)) return false;
+      if (ev_rs != nullptr && cudaEventRecord(ev_rs, s) != cudaSuccess) return false;
+      if (plan.num_waves > 0 && ev_ag[0] != nullptr && cudaEventRecord(ev_ag[0], s) != cudaSuccess) return false;
+      return true;
+    }
+
+    const std::size_t slice_elems = static_cast<std::size_t>(plan.slice_rows) * row_elems_sz;
+    const std::size_t slice_f32_bytes = slice_elems * sizeof(float);
+    const std::size_t slice_f32_u4 = slice_f32_bytes / 16;
+    const std::size_t slice_bf16_bytes = slice_elems * 2;
+    const std::size_t slice_bf16_u4 = slice_bf16_bytes / 16;
+    const std::size_t w = std::min<std::size_t>(window_, plan.chunks);
+    const std::byte* in_b = reinterpret_cast<const std::byte*>(in);
+    const std::byte* own_in_base = in_b + static_cast<std::size_t>(config_.rank) * slice_f32_bytes;
+    std::byte* own_out_base = out_bf16 + static_cast<std::size_t>(config_.rank) * slice_bf16_bytes;
+    int next_wave = 0;
+
+    const bool ok = bulk_visit(2 * plan.chunks, w, [&](const RdmaBulkOp& op) {
+      const bool is_ag = (op.chunk >= plan.chunks);
+      const std::size_t c = is_ag ? (op.chunk - plan.chunks) : op.chunk;
+      const int r0 = static_cast<int>(c) * plan.chunk_rows;
+      const int r_cnt = std::min(plan.chunk_rows, plan.slice_rows - r0);
+      const std::size_t off_elems = static_cast<std::size_t>(r0) * row_elems_sz;
+      const std::size_t len_elems = static_cast<std::size_t>(r_cnt) * row_elems_sz;
+      const std::size_t off_f32 = off_elems * sizeof(float);
+      const std::size_t len_f32 = len_elems * sizeof(float);
+      const std::size_t units_f32_u4 = len_f32 / 16;
+      const std::size_t off_f32_u4 = off_f32 / 16;
+      const std::size_t off_bf16 = off_elems * 2;
+      const std::size_t len_bf16 = len_elems * 2;
+      const std::size_t units_bf16_u4 = len_bf16 / 16;
+      if (!is_ag) {
+        if (op.stage) {
+          k_fabric_wait_sent_slot<<<1, 32, 0, s>>>(sent_dev_, seq_, static_cast<std::uint32_t>(config_.slots), abort_dev_);
+          const auto sblocks =
+              static_cast<unsigned>(std::clamp<std::size_t>((units_f32_u4 + 1023) / 1024, 1, kStageMaxBlocks));
+          k_fabric_stage_a2a<<<sblocks, kStageThreads, 0, s>>>(
+              reinterpret_cast<const uint4*>(in_b), units_f32_u4, slice_f32_u4, off_f32_u4, len_f32, config_.rank,
+              send_ring_dev_, sizes_dev_, doorbell_dev_, sent_dev_, seq_, static_cast<std::uint32_t>(config_.slots),
+              config_.max_bytes, abort_dev_, staged_, nullptr);
+        } else {
+          k_fabric_wait_recv_flags<<<1, 32, 0, s>>>(flags_dev_, seq_, op.lag, config_.rank,
+                                                    static_cast<std::uint32_t>(config_.slots), abort_dev_);
+          const auto cblocks = static_cast<unsigned>(
+              std::clamp<std::size_t>((units_f32_u4 + kCollectThreads - 1) / kCollectThreads, 1, kCollectMaxBlocks));
+          k_fabric_collect_reduce_f32_to_bf16<<<cblocks, kCollectThreads, 0, s>>>(
+              reinterpret_cast<const float4*>(own_in_base + off_f32),
+              reinterpret_cast<uint2*>(own_out_base + off_bf16), units_f32_u4, recv_ring_dev_, flags_dev_, seq_,
+              op.lag, config_.rank, static_cast<std::uint32_t>(config_.slots), config_.max_bytes, abort_dev_);
+          if (ev_rs != nullptr && c + 1 == plan.chunks) {
+            if (cudaEventRecord(ev_rs, s) != cudaSuccess) return false;
+          }
+        }
+      } else {
+        if (op.stage) {
+          k_fabric_wait_sent_slot<<<1, 32, 0, s>>>(sent_dev_, seq_, static_cast<std::uint32_t>(config_.slots), abort_dev_);
+          const auto sblocks =
+              static_cast<unsigned>(std::clamp<std::size_t>((units_bf16_u4 + 1023) / 1024, 1, kStageMaxBlocks));
+          k_fabric_stage_gather<uint4, false><<<sblocks, kStageThreads, 0, s>>>(
+              reinterpret_cast<const uint4*>(own_out_base + off_bf16), units_bf16_u4, len_bf16, send_ring_dev_,
+              sizes_dev_, doorbell_dev_, sent_dev_, seq_, static_cast<std::uint32_t>(config_.slots), config_.max_bytes,
+              abort_dev_, staged_, nullptr, nullptr, 0, nullptr, 0);
+        } else {
+          k_fabric_wait_recv_flags<<<1, 32, 0, s>>>(flags_dev_, seq_, op.lag, config_.rank,
+                                                    static_cast<std::uint32_t>(config_.slots), abort_dev_);
+          const std::size_t total = units_bf16_u4 * (kWorld - 1);
+          const auto cblocks = static_cast<unsigned>(
+              std::clamp<std::size_t>((total + kCollectThreads * 4 - 1) / (kCollectThreads * 4), 1, kCollectMaxBlocks));
+          k_fabric_collect_copy<uint4, false><<<cblocks, kCollectThreads, 0, s>>>(
+              reinterpret_cast<uint4*>(out_bf16 + off_bf16), units_bf16_u4, slice_bf16_u4, recv_ring_dev_, flags_dev_,
+              seq_, op.lag, config_.rank, static_cast<std::uint32_t>(config_.slots), config_.max_bytes, abort_dev_,
+              nullptr, 0, nullptr, 0);
+          if (next_wave < plan.num_waves && c == plan.wave_end_chunk[static_cast<std::size_t>(next_wave)]) {
+            const bool defer_for_tail = (plan.tail_rows > 0 && next_wave + 1 == plan.num_waves);
+            if (!defer_for_tail && ev_ag[next_wave] != nullptr && cudaEventRecord(ev_ag[next_wave], s) != cudaSuccess)
+              return false;
+            ++next_wave;
+          }
+        }
+      }
+      return cudaGetLastError() == cudaSuccess;
+    });
+    if (!ok) return false;
+    if (plan.tail_rows > 0) {
+      const std::size_t tail_off_elems = static_cast<std::size_t>(plan.slice_rows) * kWorld * row_elems_sz;
+      const std::size_t tail_elems = static_cast<std::size_t>(plan.tail_rows) * row_elems_sz;
+      if (!launch_bulk_gather_reduce_f32_to_bf16(in + tail_off_elems, out_bf16 + tail_off_elems * 2, tail_elems, s))
+        return false;
+      if (plan.num_waves > 0 && ev_ag[plan.num_waves - 1] != nullptr &&
+          cudaEventRecord(ev_ag[plan.num_waves - 1], s) != cudaSuccess)
+        return false;
+    }
+    return true;
+  }
+
   // Token-aligned zero-bubble 2-phase Ring RS+AG BF16 with per-wave CUDA events.
   bool launch_bulk_rs_ag_pipelined(const std::byte* in, std::byte* out, int num_rows, int row_bytes,
                                    cudaStream_t s, cudaEvent_t ev_rs, cudaEvent_t* ev_ag,
@@ -1576,11 +1827,12 @@ class RdmaFabricImpl final : public RdmaFabric {
     const std::byte* own_in_base = in + static_cast<std::size_t>(config_.rank) * slice;
     std::byte* own_out_base = out + static_cast<std::size_t>(config_.rank) * slice;
 
-    const int n_waves = (ev_ag != nullptr && ag_ranges != nullptr && max_ag_events > 0)
-                            ? std::min<int>(max_ag_events, static_cast<int>(chunks))
+    const int capped_events = std::min(max_ag_events, kMaxStreamedAgWaves);
+    const int n_waves = (ev_ag != nullptr && ag_ranges != nullptr && capped_events > 0)
+                            ? std::min<int>(capped_events, static_cast<int>(chunks))
                             : 0;
     if (out_num_ag != nullptr) *out_num_ag = n_waves;
-    std::array<std::size_t, 16> wave_end_chunk{};
+    std::array<std::size_t, kMaxStreamedAgWaves> wave_end_chunk{};
     for (int wi = 0; wi < n_waves; ++wi) {
       const std::size_t c0 = (static_cast<std::size_t>(wi) * chunks) / static_cast<std::size_t>(n_waves);
       const std::size_t c1 = (static_cast<std::size_t>(wi + 1) * chunks) / static_cast<std::size_t>(n_waves);

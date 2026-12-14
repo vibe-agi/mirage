@@ -7,13 +7,16 @@
 //   1. Split-relay on BOTH decode and bulk rings (1.50 B/link vs 2.00 B/link).
 //   2. Single-stream CUDA-Graph PDL (zero external event nodes inside capture ->
 //      hardware PDL stays active across decode RDMA barriers).
-//   3. Zero-own-copy fused AllReduce:
+//   3. Zero-own-copy fused AllReduce & Sequence-Parallel RS / AG primitives:
 //      - BF16 -> BF16 & BF16 -> FP32 (deterministic rank order 0,1,2,3 in FP32):
 //        decode ring zero own copy; bulk ring (>64 KiB) 2-phase Ring RS+AG (0.875 B/link)
 //        plus token-aligned zero-bubble streamed RS+AG with per-wave CUDA events.
 //      - FP32 -> BF16 (deterministic rank order 0,1,2,3 in FP32 -> rn BF16):
 //        decode ring zero own copy; bulk ring (>=64 KiB) 2-phase Ring RS(FP32)+AG(BF16)
-//        = 0.6875 B/link vs 1.50 B/link (2.18x less wire, 8x less consumer DRAM, bit-exact!).
+//        = 0.6875 B/link vs 1.50 B/link (2.18x less wire, 8x less consumer DRAM, bit-exact!),
+//        standalone `reduce_scatter_f32_to_bf16` (0.50 * 4B/elem per link), standalone
+//        `allgather_bf16` (0.375 * 2B/elem per link), and token-aligned streamed
+//        `allreduce_f32_to_bf16_rs_ag_streamed` with per-wave CUDA events.
 //   4. Split-relay AllToAll (0.50 B/link vs 1.50 B/link -> 3.00x less wire).
 //   5. Dynamic device-sized row-trimmed gathers (`gather_rows`, `gather_rows2`, plus
 //      no-own variants for caller-fused post-block consumers such as GLM `mhc_post_rdma`).
@@ -25,6 +28,7 @@
 
 #include "rdma_gather_plan.hpp"
 
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -128,6 +132,88 @@ struct DecodedImm final {
   return slice_elems < cap ? slice_elems : cap;
 }
 
+// Elements per chunk for standalone bulk Reduce-Scatter FP32 -> BF16 (multiple of 4 so FP32 bytes
+// = 4*E is a multiple of 16 bytes for uint4/float4 and BF16 bytes = 2*E is a multiple of 8 bytes for uint2).
+[[nodiscard]] constexpr std::size_t f32_to_bf16_rs_chunk_elems(std::size_t slice_elems,
+                                                               std::size_t max_bytes) noexcept {
+  const std::size_t max_f32_per_peer = max_bytes / kWorld;
+  const std::size_t cap = (max_f32_per_peer / sizeof(float)) & ~std::size_t{3};
+  if (cap == 0 || slice_elems == 0) return 0;
+  return slice_elems < cap ? slice_elems : cap;
+}
+
+// Per-chunk byte step for standalone bulk AllGather BF16 (pipelined at max_bytes / 4 so 2 MiB
+// payloads fill the 4-deep bulk window cleanly while staying 16-byte aligned).
+[[nodiscard]] constexpr std::size_t allgather_bf16_chunk_bytes(std::size_t slice_bytes,
+                                                               std::size_t max_bytes) noexcept {
+  const std::size_t cap = (max_bytes / kWorld) & ~std::size_t{15};
+  if (cap == 0 || slice_bytes == 0) return 0;
+  return slice_bytes < cap ? slice_bytes : cap;
+}
+
+inline constexpr int kMaxStreamedAgWaves = 16;
+
+// Pure-CPU chunk & wave geometry for token-aligned streamed RS(FP32->BF16) + AG(BF16),
+// supporting both even (num_rows % 4 == 0) and uneven (num_rows % 4 != 0) row counts.
+struct StreamedRsAgF32Plan final {
+  bool valid{};
+  int slice_rows{};      // num_rows / 4 (0 when num_rows < 4)
+  int tail_rows{};       // num_rows % 4 (0..3 rows reduced via bulk gather-reduce before final AG event)
+  int chunk_rows{};      // rows per RS/AG chunk within each rank's slice_rows
+  std::size_t chunks{};  // ceil(slice_rows / chunk_rows)
+  int num_waves{};       // wave events emitted in [0, kMaxStreamedAgWaves]
+  std::array<std::size_t, kMaxStreamedAgWaves> wave_end_chunk{};
+  std::array<int, kMaxStreamedAgWaves> wave_row_off{};
+  std::array<int, kMaxStreamedAgWaves> wave_row_cnt{};
+};
+
+[[nodiscard]] constexpr StreamedRsAgF32Plan plan_f32_to_bf16_rs_ag_streamed(
+    int num_rows, int row_elems, std::size_t max_bytes, int max_ag_events) noexcept {
+  StreamedRsAgF32Plan p{};
+  if (num_rows <= 0 || row_elems <= 0 || (row_elems & 7) != 0 || max_bytes < 256 || (max_bytes % 256) != 0) return p;
+  const std::size_t row_f32_bytes = static_cast<std::size_t>(row_elems) * sizeof(float);
+  p.slice_rows = num_rows / static_cast<int>(kWorld);
+  p.tail_rows = num_rows - p.slice_rows * static_cast<int>(kWorld);
+  const int capped_events = max_ag_events > 0 ? (max_ag_events < kMaxStreamedAgWaves ? max_ag_events : kMaxStreamedAgWaves) : 0;
+  if (p.slice_rows == 0) {
+    // Fewer than 4 rows: all rows handled by bulk gather-reduce; emit 1 wave event if requested so caller drains tail.
+    p.valid = true;
+    if (capped_events > 0) {
+      p.num_waves = 1;
+      p.wave_row_off[0] = 0;
+      p.wave_row_cnt[0] = 0;
+    }
+    return p;
+  }
+  const std::size_t a2a_max = max_bytes / kWorld;
+  if (row_f32_bytes > a2a_max) return p;
+  const int max_chunk_rows = static_cast<int>(a2a_max / row_f32_bytes);
+  int cr = p.slice_rows < max_chunk_rows ? p.slice_rows : max_chunk_rows;
+  if (cr >= 32) {
+    cr = 32;
+  } else if (p.slice_rows >= 4) {
+    const int q = (p.slice_rows + 3) / 4;
+    if (q < cr) cr = q;
+  }
+  if (cr < 1) cr = 1;
+  p.chunk_rows = cr;
+  p.chunks = static_cast<std::size_t>((p.slice_rows + cr - 1) / cr);
+  const int chunks_i = static_cast<int>(p.chunks);
+  p.num_waves = capped_events > 0 ? (capped_events < chunks_i ? capped_events : chunks_i) : 0;
+  for (int wi = 0; wi < p.num_waves; ++wi) {
+    const std::size_t c0 = (static_cast<std::size_t>(wi) * p.chunks) / static_cast<std::size_t>(p.num_waves);
+    const std::size_t c1 = (static_cast<std::size_t>(wi + 1) * p.chunks) / static_cast<std::size_t>(p.num_waves);
+    p.wave_end_chunk[static_cast<std::size_t>(wi)] = c1 - 1;
+    const int r0 = static_cast<int>(c0) * cr;
+    const int r1_raw = static_cast<int>(c1) * cr;
+    const int r1 = r1_raw < p.slice_rows ? r1_raw : p.slice_rows;
+    p.wave_row_off[static_cast<std::size_t>(wi)] = r0;
+    p.wave_row_cnt[static_cast<std::size_t>(wi)] = r1 - r0;
+  }
+  p.valid = true;
+  return p;
+}
+
 inline void validate_config(const RdmaFabricConfig& config) {
   if (config.world != kWorld || config.rank >= kWorld)
     throw std::runtime_error("RdmaFabric: requires world == 4 and rank < 4");
@@ -213,6 +299,33 @@ class RdmaFabric {
                                                          void* stream) noexcept = 0;
   [[nodiscard]] virtual bool allreduce_f32_to_bf16_end(const float* input_f32, void* output_bf16,
                                                        std::size_t num_elems, void* stream) noexcept = 0;
+
+  // Exact FP32 -> BF16 Reduce-Scatter (sums (((p0 + p1) + p2) + p3) in rank order 0,1,2,3, then rn -> BF16
+  // into this rank's owned [num_elems / 4] BF16 slice).
+  //   - input_f32: [num_elems] FP32 (16-byte aligned; num_elems % 16 == 0; disjoint from output_bf16_slice).
+  //   - output_bf16_slice: [num_elems / 4] BF16 (8-byte aligned).
+  //   - Wire traffic: 0.50 * (num_elems * 4B) per link (Split-Relay A2A).
+  [[nodiscard]] virtual bool reduce_scatter_f32_to_bf16(const float* input_f32, void* output_bf16_slice,
+                                                        std::size_t num_elems, void* stream) noexcept = 0;
+
+  // BF16 All-Gather: gathers each rank's `slice_elems` BF16 slice into `output_bf16` ([4 * slice_elems] BF16,
+  // rank p's slice at `output_bf16 + p * slice_elems`). Supports in-place zero-own-copy when
+  // `input_bf16_slice == output_bf16 + rank * slice_elems`.
+  //   - Wire traffic: 0.375 * (4 * slice_elems * 2B) per link (Split-Relay).
+  [[nodiscard]] virtual bool allgather_bf16(const void* input_bf16_slice, void* output_bf16,
+                                            std::size_t slice_elems, void* stream) noexcept = 0;
+
+  // Token-aligned zero-bubble pipelined RS(FP32->BF16) + AG(BF16) with per-wave CUDA events (bulk ring).
+  // Sums (((p0 + p1) + p2) + p3) in FP32 in deterministic rank order 0,1,2,3, then rn -> BF16.
+  //   - input_f32: [num_rows, row_elems] FP32 (16-byte aligned; disjoint from output_bf16).
+  //   - output_bf16: [num_rows, row_elems] BF16 (16-byte aligned; row_elems % 8 == 0).
+  //   - Supports BOTH even (num_rows % 4 == 0) and uneven (num_rows % 4 != 0) row counts:
+  //     * `ev_rs` fires when this rank's owned [rank*slice, (rank+1)*slice) rows are ready (slice = num_rows / 4).
+  //     * `ev_ag[wi]` fires when remote peers' sub-slices [p*slice + r0, +r_cnt) are ready (`ag_ranges[wi]`).
+  //     * Any tail rows [4*slice, num_rows) (1..3 rows) are reduced before the final `ev_ag[*out_num_ag - 1]` fires.
+  [[nodiscard]] virtual bool allreduce_f32_to_bf16_rs_ag_streamed(
+      const float* input_f32, void* output_bf16, int num_rows, int row_elems, void* stream,
+      void* ev_rs, void** ev_ag, AgWaveRange* ag_ranges, int max_ag_events, int* out_num_ag) noexcept = 0;
 
   // Device-side ring view + stream bookkeeping for caller-fused stage/collect kernels.
   [[nodiscard]] virtual RdmaFabricDevView dev_view() const noexcept = 0;

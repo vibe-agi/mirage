@@ -225,6 +225,68 @@ void test_header() {
   (void)partial;
 }
 
+// 5. Track P2: mHC SP & Prefill Overlap group-wave layout (world == 4)
+void test_sp_groups() {
+  const int before = failures;
+  constexpr int kGather = 1024;
+  std::vector<int> sizes = kSizes;
+  for (int extra : {2, 3, 4, 5, 15, 257, 512, 513, 1025, 1029, 2048, 4095, 4097, 65520}) sizes.push_back(extra);
+  for (bool overlap : {false, true}) {
+    for (int C : sizes) {
+      const int chunk = C <= 1024 ? 1024 : (C <= 4096 ? 4096 : (C <= 8192 ? 8192 : 65520));
+      const int s_alloc = o::sp_slice_rows_max(chunk);
+      const int c_pad_alloc = o::sp_pad_rows(chunk);
+      const int mhcpart_alloc = o::sp_mhcpart_rows(chunk, kGather);
+      std::vector<int> owner_of(static_cast<size_t>(C), -1);
+      const auto g0_ref = o::sp_groups(C, 0, kGather, overlap);
+      expect(!g0_ref.empty(), "sp_groups non-empty (C " + std::to_string(C) + ")");
+      if (overlap && (C == 512 || C == 1024 || C == 2048 || C == 4096 || C == 8192))
+        expect(g0_ref.size() >= 2U, "overlap creates >= 2 waves (C " + std::to_string(C) + ")");
+      for (int r = 0; r < 4; ++r) {
+        const auto gs = o::sp_groups(C, r, kGather, overlap);
+        expect(gs.size() == g0_ref.size(), "lockstep group count across ranks");
+        int local_cursor = 0;
+        for (size_t gi = 0; gi < gs.size(); ++gi) {
+          const auto& g = gs[gi];
+          // Lockstep geometry across ranks
+          expect(g.g0 == g0_ref[gi].g0 && g.Rg == g0_ref[gi].Rg && g.Sg == g0_ref[gi].Sg && g.s_off == g0_ref[gi].s_off,
+                 "lockstep group geometry across ranks");
+          // Alignment for gemm_exact (128-row CTA boundaries) and RS/AG (4-row multiple)
+          expect(g.g0 % 128 == 0, "g0 multiple of 128");
+          expect(g.Sg >= 1 && g.Sg <= kGather / 4, "Sg in [1, gather_rows/4]");
+          expect(g.Sg <= mhcpart_alloc, "Sg fits in c_mhcpart");
+          expect(g.s_off == local_cursor, "s_off contiguous");
+          expect(g.s_off + g.Sg <= s_alloc, "owned slice fits in c_streams/c_mid");
+          expect(g.g0 + 4 * g.Sg <= c_pad_alloc, "padded group fits in c_ain/c_f/c_part/c_dX");
+          expect(4 * g.Sg >= g.Rg && 4 * g.Sg - g.Rg < 4, "minimal padding (< 4 rows)");
+          expect(g.r_valid >= 0 && g.r_valid <= g.Sg, "r_valid in [0, Sg]");
+          for (int k = 0; k < g.r_valid; ++k) {
+            const int row = g.r_start + k;
+            expect(row >= g.g0 && row < g.g0 + g.Rg && row < C, "owned global row in range");
+            if (row >= 0 && row < C) {
+              expect(owner_of[static_cast<size_t>(row)] < 0, "row owned by single rank");
+              owner_of[static_cast<size_t>(row)] = r;
+            }
+          }
+          local_cursor += g.Sg;
+        }
+        expect(local_cursor == o::sp_slice_rows_max(C), "sum(Sg) == ceil(C / 4)");
+      }
+      expect(std::count(owner_of.begin(), owner_of.end(), -1) == 0, "SP groups tile [0, C) exactly once");
+    }
+  }
+  // Verify exact VRAM savings at C = 4096 (H = 4096, HC = 4): c_streams + c_mid + c_mhcpart + post/comb + c_gath
+  const size_t full_bytes = 4096ULL * 4 * 4096 * 2 * 2 + 4096ULL * 64 * 25 * 4 + 4096ULL * (4 + 16) * 4 * 2 +
+                            1024ULL * 4096 * 2;
+  const size_t sp_bytes = static_cast<size_t>(o::sp_slice_rows_max(4096)) * 4 * 4096 * 2 * 2 +
+                          static_cast<size_t>(o::sp_mhcpart_rows(4096, kGather)) * 64 * 25 * 4 +
+                          static_cast<size_t>(o::sp_slice_rows_max(4096)) * (4 + 16) * 4 * 2 +
+                          2ULL * (kGather / 4) * 4096 * 2;
+  expect(full_bytes - sp_bytes >= (200ULL << 20), "SP saves >= 200 MiB/rank at C = 4096");
+  std::printf("5 mHC SP & overlap group layout (even & uneven C, 128-row alignment, exact tiling, VRAM savings %.2f MiB @ C=4096): %d failures\n",
+              static_cast<double>(full_bytes - sp_bytes) / (1024.0 * 1024.0), failures - before);
+}
+
 }  // namespace
 
 int main() {
@@ -232,6 +294,7 @@ int main() {
   test_layout();
   test_lockstep();
   test_header();
+  test_sp_groups();
   std::printf("prefill_owner_test: %lld checks, %d failures\n", checks, failures);
   std::printf("prefill_owner_test: %s\n", failures == 0 ? "PASS" : "FAIL");
   return failures == 0 ? 0 : 1;

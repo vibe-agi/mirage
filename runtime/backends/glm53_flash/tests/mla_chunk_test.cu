@@ -101,11 +101,39 @@ int main() {
       std::printf("FAIL rows %d: byte %zu of %zu differs (row %zu)\n", rows, i, ob, i / (static_cast<size_t>(heads) * vdim * 2));
       ++failures;
     }
+    // Also verify mirage_glm53_sparse_mla_chunk_owner with cyclically permuted c_lists [world=4][s4][16][n]
+    const int world = 4, nsub = (rows + 15) / 16, s4 = (nsub + world - 1) / world;
+    std::vector<int> clists(static_cast<size_t>(world) * s4 * 16 * n, -1);
+    for (int ss = 0; ss < nsub; ++ss) {
+      const int R = rows - 16 * ss < 16 ? rows - 16 * ss : 16;
+      const size_t dst_row = static_cast<size_t>((ss % world) * s4 + ss / world) * 16;
+      std::memcpy(clists.data() + dst_row * n, tok.data() + static_cast<size_t>(16 * ss) * n,
+                  static_cast<size_t>(R) * n * sizeof(int));
+    }
+    auto* dclists = dev(clists);
+    CK(cudaMemset(ochk, 0x5a, ob));
+    CK(mirage_glm53_sparse_mla_chunk_owner(dq, rows, heads, dkvb, head0, dlat, dclists, n, 0, world, s4, scratch, qlc,
+                                           olc, ochk, nullptr));
+    CK(cudaDeviceSynchronize());
+    CK(cudaMemcpy(b.data(), ochk, ob, cudaMemcpyDeviceToHost));
+    if (std::memcmp(a.data(), b.data(), ob) != 0) {
+      size_t i = 0;
+      while (a[i] == b[i]) ++i;
+      std::printf("FAIL owner rows %d: byte %zu of %zu differs (row %zu)\n", rows, i, ob,
+                  i / (static_cast<size_t>(heads) * vdim * 2));
+      ++failures;
+    }
+    CK(cudaFree(dclists));
     ++cases;
   }
   if (mirage_glm53_sparse_mla_chunk(dq, 0, heads, dkvb, head0, dlat, dtok, n, scratch, qlc, olc, ochk, nullptr) !=
       cudaErrorInvalidValue) {
     std::printf("FAIL: rows 0 accepted\n");
+    ++failures;
+  }
+  if (mirage_glm53_sparse_mla_chunk_owner(dq, 16, heads, dkvb, head0, dlat, dtok, n, 0, 0, 1, scratch, qlc, olc, ochk,
+                                         nullptr) != cudaErrorInvalidValue) {
+    std::printf("FAIL: owner world 0 accepted\n");
     ++failures;
   }
   (void)cudaGetLastError();

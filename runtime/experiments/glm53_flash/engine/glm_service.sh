@@ -88,10 +88,10 @@ for v in IDX_EXACT_PREFILL IDX_EXACT_DECODE PREFILL_REM PREFILL_TAIL CMD_TOKENS 
 done
 # Fast prefill phase 3, build B1 (engine glm/prefill4; unset = no flag, as above): IDX_OWNER=1 (P3.1, the row-owner
 # indexer: each rank runs the top-k selections of its quarter of a command's 16-row sub-spans and the lists are
-# all-gathered on the bulk ring; needs IDX_EXACT_PREFILL=1, GEMM_CHUNK=1 and GATHER_BULK=1, refuses MLA_CHUNK=1) with
-# IDX_OWNER_MIN_ROWS (the smallest command that engages it, default 64, at least 64), and MHC_TREE=1 (P3.2 "K1":
-# mhc_pre_partial on a transposed butterfly schedule; needs MHC_CHUNK=1). The engine's configuration check compares all
-# three on every rank. An engine before B1 ignores them.
+# all-gathered on the bulk ring; needs IDX_EXACT_PREFILL=1, GEMM_CHUNK=1 and GATHER_BULK=1; composes cleanly with
+# MLA_CHUNK=1) with IDX_OWNER_MIN_ROWS (the smallest command that engages it, default 64, at least 64), and MHC_TREE=1
+# (P3.2 "K1": mhc_pre_partial on a transposed butterfly schedule; needs MHC_CHUNK=1). The engine's configuration check
+# compares all three on every rank. An engine before B1 ignores them.
 for v in IDX_OWNER IDX_OWNER_MIN_ROWS MHC_TREE; do
   if [ -n "${!v:-}" ]; then FAST="$FAST -e MIRAGE_GLM53_$v=${!v}"; fi
 done
@@ -109,7 +109,9 @@ for v in IDX_RING; do
   fi
 done
 # Tiered per-slot snapshot pool (unset = legacy 8-slot shared baseline): SNAP_POLICY=tiered|legacy, SNAP_STRIDE=32768.
-for v in SNAP_POLICY SNAP_STRIDE; do
+# Track P2 prefill rollback toggles (default ON 1 in engine when bulk fabric is active; unset = no flag, 0 = rollback):
+# PF_OVERLAP=0|1, MHC_SP=0|1.
+for v in SNAP_POLICY SNAP_STRIDE PF_OVERLAP MHC_SP; do
   if [ -n "${!v:-}" ]; then
     case "${!v}" in *[!A-Za-z0-9_]*) echo "glm_service: $v='${!v}' is not one word" >&2; exit 1;; esac
     FAST="$FAST -e MIRAGE_GLM53_$v=${!v}"

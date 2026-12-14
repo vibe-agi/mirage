@@ -914,14 +914,27 @@ struct Engine {
   int* c_topk = nullptr;
   float *c_qlat = nullptr, *c_olat = nullptr;
   // Fast prefill phase 3, P3.1 (MIRAGE_GLM53_IDX_OWNER=1, default 0; needs IDX_EXACT_PREFILL=1, GEMM_CHUNK=1 and
-  // GATHER_BULK=1, refuses MLA_CHUNK=1; docs/plans/glm-prefill-phase3.md P3.1): in a command of C >= idx_min_rows rows
-  // (MIRAGE_GLM53_IDX_OWNER_MIN_ROWS, default and floor 64) a DSA layer's top-k selection of sub-span s runs on rank
-  // s % world only (prefill_owner.h), into that rank's part of c_lists [world][s4][16][idx_topk + 3] int32; one
-  // in-place bulk-ring all-gather completes the lists on every rank before the sparse MLA reads them (c_lists sized for
-  // C = chunk; allocated only when on).
+  // GATHER_BULK=1; composes cleanly with MLA_CHUNK=1 via mirage_glm53_sparse_mla_chunk_owner): in a command of
+  // C >= idx_min_rows rows (MIRAGE_GLM53_IDX_OWNER_MIN_ROWS, default and floor 64) a DSA layer's top-k selection of
+  // sub-span s runs on rank s % world only (prefill_owner.h), into that rank's part of c_lists
+  // [world][s4][16][idx_topk + 3] int32; one in-place bulk-ring all-gather completes the lists on every rank before
+  // the sparse MLA reads them (c_lists sized for C = chunk; allocated only when on).
   bool idx_owner = false;
   int idx_min_rows = glm53_owner::kIdxMinRowsFloor;
   int* c_lists = nullptr;
+  // Track P2: Prefill Streaming Overlap (`MIRAGE_GLM53_PF_OVERLAP`, default 1) and mHC Sequence Parallelism
+  // (`MIRAGE_GLM53_MHC_SP`, default 1). Active when `gather_bulk && rdma_fabric_want() && world == 4` (`mhc_sp` also
+  // needs `mhc_chunk && gemm_chunk`). Set either env var to 0 for exact A/B comparison & instant rollback.
+  bool pf_overlap = false;
+  bool mhc_sp = false;
+  static constexpr int kMaxPfAgWaves = 4;
+  cudaStream_t bulk_stream = nullptr;
+  cudaEvent_t ev_pf_comp[4] = {};
+  cudaEvent_t ev_pf_rs[4] = {};
+  cudaEvent_t ev_pf_pre[4] = {};
+  cudaEvent_t ev_pf_gath_free[2] = {};
+  cudaEvent_t ev_pf_ag[4][kMaxPfAgWaves] = {};
+  cudaEvent_t ev_pf_done = nullptr;
   // Sampling (roadmap #2 phase 1a, docs/plans/glm-sampling-design.md): temperature / top_p / top_k / seed draws with
   // the M7 exact sampler on full FP32 rows (variant A: the verifying rows' vocab shards are all-gathered). Separate
   // graphs (step(..., Sampled::full), sample_tail); the greedy graphs are captured from the unchanged code.
@@ -2353,45 +2366,16 @@ struct Engine {
   void alloc_chunk(int C) {
     chunk = C;
     const size_t H = c.H, HC = c.HC, E = c.experts, I = c.i_moe, top = c.top_k;
-    c_streams = zeros(static_cast<size_t>(C) * HC * H * 2);
-    c_mid = zeros(static_cast<size_t>(C) * HC * H * 2);
-    c_f = zeros(static_cast<size_t>(C) * H * 2);
-    c_part = static_cast<float*>(zeros(static_cast<size_t>(C) * H * 4));
-    c_post2 = static_cast<float*>(zeros(static_cast<size_t>(C) * 4 * 4));
-    c_comb2 = static_cast<float*>(zeros(static_cast<size_t>(C) * 16 * 4));
-    c_rlog = static_cast<float*>(zeros(static_cast<size_t>(C) * E * 4));
-    c_idx = static_cast<int*>(zeros(static_cast<size_t>(C) * top * 4));
-    c_wt = static_cast<float*>(zeros(static_cast<size_t>(C) * top * 4));
-    maxg = mirage_glm53_moe_gemm_max_groups(C, static_cast<int>(top), static_cast<int>(E));
-    gg_ge = static_cast<int*>(zeros(static_cast<size_t>(maxg) * 4));
-    gg_pt = static_cast<int*>(zeros(static_cast<size_t>(maxg) * 16 * 4));
-    gg_ng = static_cast<int*>(zeros(2 * 4));
-    gg_cp = static_cast<int*>(zeros(static_cast<size_t>(C) * (top + 1) * 4));
-    gg_cc = static_cast<float*>(zeros(static_cast<size_t>(C) * (top + 1) * 4));
-    gg_scr = static_cast<int*>(zeros(3 * E * 4));
-    gg_hq = zeros(static_cast<size_t>(maxg) * 16 * I * (nvfp4 ? 2 : 1));  // E4M3 hq (FP8) / FP16 h (NVFP4 experts)
-    gg_acc = static_cast<float*>(zeros(static_cast<size_t>(maxg) * 16 * H * 4));
-    if (d.on) c_dX = zeros(static_cast<size_t>(C) * d.target_layers.size() * H * 2);  // drafter aux captures (serving)
+    // Parse and validate prefill switches before allocation so mHC SP sizes its buffers to ceil(C / 4).
     {
       const char* v = std::getenv("MIRAGE_GLM53_MHC_CHUNK");
       mhc_chunk = v && v[0] == '1';
     }
-    if (mhc_chunk) {
-      c_ain = zeros(static_cast<size_t>(C) * H * 2);
-      c_postA = static_cast<float*>(zeros(static_cast<size_t>(C) * 4 * 4));
-      c_combA = static_cast<float*>(zeros(static_cast<size_t>(C) * 16 * 4));
-      c_mhcpart = static_cast<float*>(zeros(static_cast<size_t>(C) * 64 * 25 * 4));
-    }
-    std::fprintf(stderr, "[r%d] prefill-chunk mHC pre-blocks: %s\n", rank,
-                 mhc_chunk ? "chunk-wide (mhc_pre_norm_chunk, phase 2a)" : "per 16-row sub-span");
     // fast prefill phase 3, P3.2 K1 (MIRAGE_GLM53_MHC_TREE=1, read by mhc.cu): the chunk-wide pre-block's partial sums
     // on mhc_pre_partial_t's transposed butterfly schedule (the same bytes)
     if (mirage_glm53_mhc_tree() && !mhc_chunk)
       throw std::runtime_error("MIRAGE_GLM53_MHC_TREE=1 needs MIRAGE_GLM53_MHC_CHUNK=1 (it changes only the chunk-wide "
                                "pre-block's partial kernel)");
-    std::fprintf(stderr, "[r%d] prefill-chunk mHC pre-block partials: %s\n", rank,
-                 mirage_glm53_mhc_tree() ? "transposed butterfly (mhc_pre_partial_t, phase 3.2)"
-                                         : "one butterfly per sum (mhc_pre_partial)");
     {
       const char* v = std::getenv("MIRAGE_GLM53_GEMM_CHUNK");
       gemm_chunk = v && v[0] == '1';
@@ -2399,7 +2383,6 @@ struct Engine {
     if (gemm_chunk && !mhc_chunk)
       throw std::runtime_error("MIRAGE_GLM53_GEMM_CHUNK=1 needs MIRAGE_GLM53_MHC_CHUNK=1 (its input is the chunk-wide "
                                "pre-block's normed rows)");
-    if (gemm_chunk) c_arena = zeros(static_cast<size_t>(C) * arena_row_elems() * 2);
     {
       const char* v = std::getenv("MIRAGE_GLM53_GATHER_BULK");
       gather_bulk = v && v[0] == '1';
@@ -2412,28 +2395,11 @@ struct Engine {
 #else
     if (gather_bulk) throw std::runtime_error("MIRAGE_GLM53_GATHER_BULK=1 needs an RDMA build");
 #endif
-    if (gather_bulk) {
-      size_t gath_bytes = static_cast<size_t>(world) * std::min(C, kGatherRows) * H * 4;
-#ifdef MIRAGE_HAVE_RDMA_FABRIC
-      if (rdma_fabric_want()) gath_bytes = static_cast<size_t>(std::min(C, kGatherRows)) * H * 2;
-#endif
-      c_gath = static_cast<float*>(zeros(gath_bytes));
-    }
-    std::fprintf(stderr, "[r%d] prefill-chunk TP gathers: %s\n", rank,
-                 gather_bulk ? "per <= 1024-row group, bulk ring (phase 2c)" : "per 16-row sub-span");
     {
       const char* v = std::getenv("MIRAGE_GLM53_MLA_CHUNK");
       mla_chunk = v && v[0] == '1';
     }
     if (mla_chunk && !gemm_chunk) throw std::runtime_error("MIRAGE_GLM53_MLA_CHUNK=1 needs MIRAGE_GLM53_GEMM_CHUNK=1");
-    if (mla_chunk) {
-      const size_t G = static_cast<size_t>(std::min(C, kMlaRows));
-      c_topk = static_cast<int*>(zeros(G * (c.idx_topk + 3) * 4));
-      c_qlat = static_cast<float*>(zeros(G * c.mla_h * 512 * 4));
-      c_olat = static_cast<float*>(zeros(G * c.mla_h * 512 * 4));
-    }
-    std::fprintf(stderr, "[r%d] prefill-chunk sparse MLA: %s\n", rank,
-                 mla_chunk ? "absorb / output projections per <= 512-row group (phase 2e)" : "per 16-row sub-span");
     {  // fast prefill phase 3, P3.1: the row-owner indexer (the minimum is parsed and checked even when off)
       const char* v = std::getenv("MIRAGE_GLM53_IDX_OWNER");
       idx_owner = v && v[0] == '1';
@@ -2442,13 +2408,108 @@ struct Engine {
     if (idx_owner && !(idx_exact_prefill && gemm_chunk && gather_bulk))
       throw std::runtime_error("MIRAGE_GLM53_IDX_OWNER=1 needs MIRAGE_GLM53_IDX_EXACT_PREFILL=1, "
                                "MIRAGE_GLM53_GEMM_CHUNK=1 and MIRAGE_GLM53_GATHER_BULK=1");
-    if (idx_owner && mla_chunk)
-      throw std::runtime_error("MIRAGE_GLM53_IDX_OWNER=1 refuses MIRAGE_GLM53_MLA_CHUNK=1 (phase 2e's group path stays "
-                               "as it is)");
+    bool have_bulk_fab = false;
+#if defined(MIRAGE_HAVE_RDMA_GATHER) && defined(MIRAGE_HAVE_RDMA_FABRIC)
+    have_bulk_fab = gather_bulk && rdma_fabric_want();
+#endif
+    {
+      const char* v = std::getenv("MIRAGE_GLM53_PF_OVERLAP");
+      pf_overlap = !(v && v[0] == '0') && have_bulk_fab;
+    }
+    {
+      const char* v = std::getenv("MIRAGE_GLM53_MHC_SP");
+      mhc_sp = !(v && v[0] == '0') && have_bulk_fab && mhc_chunk && gemm_chunk;
+    }
+
+    const size_t c_rows_pad = mhc_sp ? static_cast<size_t>(glm53_owner::sp_pad_rows(C)) : static_cast<size_t>(C);
+    const size_t mhc_rows = mhc_sp ? static_cast<size_t>(glm53_owner::sp_slice_rows_max(C)) : static_cast<size_t>(C);
+    const size_t mhcpart_rows =
+        mhc_sp ? static_cast<size_t>(glm53_owner::sp_mhcpart_rows(C, kGatherRows)) : static_cast<size_t>(C);
+    c_streams = zeros(mhc_rows * HC * H * 2);
+    c_mid = zeros(mhc_rows * HC * H * 2);
+    c_f = zeros(c_rows_pad * H * 2);
+    c_part = static_cast<float*>(zeros(c_rows_pad * H * 4));
+    c_post2 = static_cast<float*>(zeros(mhc_rows * 4 * 4));
+    c_comb2 = static_cast<float*>(zeros(mhc_rows * 16 * 4));
+    c_rlog = static_cast<float*>(zeros(static_cast<size_t>(C) * E * 4));
+    c_idx = static_cast<int*>(zeros(static_cast<size_t>(C) * top * 4));
+    c_wt = static_cast<float*>(zeros(static_cast<size_t>(C) * top * 4));
+    maxg = mirage_glm53_moe_gemm_max_groups(C, static_cast<int>(top), static_cast<int>(E));
+    gg_ge = static_cast<int*>(zeros(static_cast<size_t>(maxg) * 4));
+    gg_pt = static_cast<int*>(zeros(static_cast<size_t>(maxg) * 16 * 4));
+    gg_ng = static_cast<int*>(zeros(2 * 4));
+    gg_cp = static_cast<int*>(zeros(static_cast<size_t>(C) * (top + 1) * 4));
+    gg_cc = static_cast<float*>(zeros(static_cast<size_t>(C) * (top + 1) * 4));
+    gg_scr = static_cast<int*>(zeros(3 * E * 4));
+    gg_hq = zeros(static_cast<size_t>(maxg) * 16 * I * (nvfp4 ? 2 : 1));  // E4M3 hq (FP8) / FP16 h (NVFP4 experts)
+    gg_acc = static_cast<float*>(zeros(static_cast<size_t>(maxg) * 16 * H * 4));
+    if (d.on) c_dX = zeros(c_rows_pad * d.target_layers.size() * H * 2);  // drafter aux captures (serving)
+    if (mhc_chunk) {
+      c_ain = zeros(c_rows_pad * H * 2);
+      c_postA = static_cast<float*>(zeros(mhc_rows * 4 * 4));
+      c_combA = static_cast<float*>(zeros(mhc_rows * 16 * 4));
+      c_mhcpart = static_cast<float*>(zeros(mhcpart_rows * 64 * 25 * 4));
+    }
+    if (gemm_chunk) c_arena = zeros(static_cast<size_t>(C) * arena_row_elems() * 2);
+    size_t gath_bytes = 0;
+    if (gather_bulk) {
+      if (mhc_sp) {
+        const size_t sp_slot_rows = static_cast<size_t>(glm53_owner::sp_mhcpart_rows(C, kGatherRows));
+        gath_bytes = (pf_overlap ? 2ULL : 1ULL) * sp_slot_rows * H * 2;
+      } else if (have_bulk_fab) {
+        gath_bytes = (pf_overlap ? 2ULL : 1ULL) * static_cast<size_t>(std::min(C, kGatherRows)) * H * 2;
+      } else {
+        gath_bytes = static_cast<size_t>(world) * std::min(C, kGatherRows) * H * 4;
+      }
+      c_gath = static_cast<float*>(zeros(gath_bytes));
+    }
+    if (mla_chunk) {
+      const size_t G = static_cast<size_t>(std::min(C, kMlaRows));
+      c_topk = static_cast<int*>(zeros(G * (c.idx_topk + 3) * 4));
+      c_qlat = static_cast<float*>(zeros(G * c.mla_h * 512 * 4));
+      c_olat = static_cast<float*>(zeros(G * c.mla_h * 512 * 4));
+    }
     if (idx_owner) {  // c_lists only when on: the all-off allocation sequence stays as before
       c_lists = static_cast<int*>(zeros(glm53_owner::idx_lists_bytes(C, world, c.idx_topk + 3)));
+    }
+    if (pf_overlap) {
+      CK(cudaStreamCreateWithFlags(&bulk_stream, cudaStreamNonBlocking));
+      for (int i = 0; i < 4; ++i) {
+        CK(cudaEventCreateWithFlags(&ev_pf_comp[i], cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&ev_pf_rs[i], cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&ev_pf_pre[i], cudaEventDisableTiming));
+        for (int w = 0; w < kMaxPfAgWaves; ++w)
+          CK(cudaEventCreateWithFlags(&ev_pf_ag[i][w], cudaEventDisableTiming));
+      }
+      for (int i = 0; i < 2; ++i) CK(cudaEventCreateWithFlags(&ev_pf_gath_free[i], cudaEventDisableTiming));
+      CK(cudaEventCreateWithFlags(&ev_pf_done, cudaEventDisableTiming));
+    }
+    std::fprintf(stderr, "[r%d] prefill-chunk mHC pre-blocks: %s\n", rank,
+                 mhc_chunk ? "chunk-wide (mhc_pre_norm_chunk, phase 2a)" : "per 16-row sub-span");
+    std::fprintf(stderr, "[r%d] prefill-chunk mHC pre-block partials: %s\n", rank,
+                 mirage_glm53_mhc_tree() ? "transposed butterfly (mhc_pre_partial_t, phase 3.2)"
+                                         : "one butterfly per sum (mhc_pre_partial)");
+    std::fprintf(stderr, "[r%d] prefill-chunk TP gathers: %s\n", rank,
+                 gather_bulk ? "per <= 1024-row group, bulk ring (phase 2c)" : "per 16-row sub-span");
+    if (mhc_sp) {
+      const size_t full_b = static_cast<size_t>(C) * (2 * HC * H * 2 + 64 * 25 * 4 + 2 * 20 * 4) +
+                            static_cast<size_t>(std::min(C, kGatherRows)) * H * 2;
+      const size_t sp_b =
+          mhc_rows * (2 * HC * H * 2 + 2 * 20 * 4) + mhcpart_rows * 64 * 25 * 4 + gath_bytes;
+      const double saved_mib = full_b > sp_b ? static_cast<double>(full_b - sp_b) / (1024.0 * 1024.0) : 0.0;
+      std::fprintf(stderr, "[r%d] prefill-chunk mHC sequence parallelism (P2): ON (%zu owned rows, -%.2f MiB/rank)\n",
+                   rank, mhc_rows, saved_mib);
+    } else {
+      std::fprintf(stderr, "[r%d] prefill-chunk mHC sequence parallelism (P2): OFF\n", rank);
+    }
+    std::fprintf(stderr, "[r%d] prefill-chunk streaming overlap (P2): %s\n", rank,
+                 pf_overlap ? "ON (bulk_stream wave overlap)" : "OFF");
+    std::fprintf(stderr, "[r%d] prefill-chunk sparse MLA: %s\n", rank,
+                 mla_chunk ? "absorb / output projections per <= 512-row group (phase 2e)" : "per 16-row sub-span");
+    if (idx_owner) {
       std::fprintf(stderr, "[r%d] prefill-chunk indexer selection: row owners (sub-span s on rank s %% %d, lists "
-                   "all-gathered on the bulk ring, phase 3.1) for commands >= %d rows\n", rank, world, idx_min_rows);
+                   "all-gathered on the bulk ring, phase 3.1%s) for commands >= %d rows\n", rank, world,
+                   mla_chunk ? " + chunk MLA" : "", idx_min_rows);
     } else {
       std::fprintf(stderr, "[r%d] prefill-chunk indexer selection: replicated on every rank\n", rank);
     }
@@ -2639,6 +2700,218 @@ struct Engine {
     CK(cudaMemcpyAsync(state + 8, teacher + pos, static_cast<size_t>(n) * 4, cudaMemcpyDeviceToDevice, s));
   }
 
+#ifdef MIRAGE_HAVE_RDMA_FABRIC
+  // Track P2: consume `allreduce_f32_to_bf16_rs_ag_streamed` outputs on compute stream `s`, overlapping rank's own
+  // slice with Phase 2 AG and remote peers' sub-slices with subsequent AG waves (100% bit-identical to mhc_post).
+  void consume_streamed_mhc_post(const bf16* gath_buf, const bf16* res_base, const float* post_base,
+                                 const float* comb_base, bf16* out_base, int Rg, int ev_slot,
+                                 const mirage::tp2_serving::RdmaFabric::AgWaveRange* ag_ranges, int num_ag) {
+    const int H = c.H;
+    const long long sH = static_cast<long long>(c.HC) * H;
+    const int slice = Rg / world;
+    const int tail = Rg - world * slice;
+    CK(cudaStreamWaitEvent(s, ev_pf_rs[ev_slot], 0));
+    if (slice > 0) {
+      const long long off = static_cast<long long>(rank) * slice;
+      CK(mirage_glm53_mhc_post(gath_buf + off * H, res_base + off * sH, post_base + off * 4, comb_base + off * 16,
+                               slice, H, out_base + off * sH, s));
+    }
+    for (int wi = 0; wi < num_ag; ++wi) {
+      CK(cudaStreamWaitEvent(s, ev_pf_ag[ev_slot][wi], 0));
+      const int r0 = ag_ranges[wi].row_off;
+      const int r_cnt = ag_ranges[wi].row_cnt;
+      if (r_cnt > 0) {
+        for (int p = 0; p < world; ++p) {
+          if (p == rank) continue;
+          const long long off = static_cast<long long>(p) * slice + r0;
+          CK(mirage_glm53_mhc_post(gath_buf + off * H, res_base + off * sH, post_base + off * 4, comb_base + off * 16,
+                                   r_cnt, H, out_base + off * sH, s));
+        }
+      }
+      if (tail > 0 && wi + 1 == num_ag) {
+        const long long off = static_cast<long long>(world) * slice;
+        CK(mirage_glm53_mhc_post(gath_buf + off * H, res_base + off * sH, post_base + off * 4, comb_base + off * 16,
+                                 tail, H, out_base + off * sH, s));
+      }
+    }
+  }
+
+  // Track P2 (`PF_OVERLAP=1, MHC_SP=0`): wave-overlapped `o_proj` on `s` + streamed `RS(FP32)+AG(BF16)` on
+  // `bulk_stream` + streamed `mhc_post` on `s`.
+  void o_proj_gather_post_overlap(const Layer& l, const bf16* o_in, int o_k, const bf16* res, const float* post,
+                                  const float* comb, bf16* out, int C) {
+    if (!brg_fab) throw std::runtime_error("P2 overlap: bulk fabric not started");
+    const int H = c.H;
+    const long long sH = static_cast<long long>(c.HC) * H;
+    const int W = glm53_owner::sp_group_width(C, kGatherRows, true);
+    const size_t slot_elems = static_cast<size_t>(std::min(chunk, kGatherRows)) * H;
+    bf16* gath_base = reinterpret_cast<bf16*>(c_gath);
+    int prev_g0 = 0, prev_Rg = 0, prev_num_ag = 0;
+    mirage::tp2_serving::RdmaFabric::AgWaveRange prev_ranges[kMaxPfAgWaves]{};
+    int gi = 0;
+    for (int g0 = 0; g0 < C; g0 += W, ++gi) {
+      const int Rg = std::min(W, C - g0);
+      const int slot = gi & 3, buf = gi & 1;
+      bf16* gbuf = gath_base + static_cast<size_t>(buf) * slot_elems;
+      CK(mirage_glm53_w8a16_gemm_exact(o_in + static_cast<long long>(g0) * o_k, o_k, Rg, o_k, l.o_proj, nullptr, l.o_s,
+                                       H, c_part + static_cast<long long>(g0) * H, H, 1, s));
+      CK(cudaEventRecord(ev_pf_comp[slot], s));
+      if (gi >= 2) CK(cudaStreamWaitEvent(bulk_stream, ev_pf_gath_free[buf], 0));
+      CK(cudaStreamWaitEvent(bulk_stream, ev_pf_comp[slot], 0));
+      void* ag_ev_ptrs[kMaxPfAgWaves];
+      for (int w = 0; w < kMaxPfAgWaves; ++w) ag_ev_ptrs[w] = ev_pf_ag[slot][w];
+      mirage::tp2_serving::RdmaFabric::AgWaveRange cur_ranges[kMaxPfAgWaves]{};
+      int cur_num_ag = 0;
+      if (!brg_fab->allreduce_f32_to_bf16_rs_ag_streamed(c_part + static_cast<long long>(g0) * H, gbuf, Rg, H,
+                                                         bulk_stream, ev_pf_rs[slot], ag_ev_ptrs, cur_ranges,
+                                                         kMaxPfAgWaves, &cur_num_ag))
+        throw std::runtime_error("rdma fabric bulk streamed rs+ag: " + brg_fab->failure());
+      if (gi >= 1) {
+        const int prev = gi - 1, pslot = prev & 3, pbuf = prev & 1;
+        consume_streamed_mhc_post(gath_base + static_cast<size_t>(pbuf) * slot_elems, res + prev_g0 * sH,
+                                  post + static_cast<long long>(prev_g0) * 4,
+                                  comb + static_cast<long long>(prev_g0) * 16, out + prev_g0 * sH, prev_Rg, pslot,
+                                  prev_ranges, prev_num_ag);
+        CK(cudaEventRecord(ev_pf_gath_free[pbuf], s));
+      }
+      prev_g0 = g0;
+      prev_Rg = Rg;
+      prev_num_ag = cur_num_ag;
+      for (int w = 0; w < cur_num_ag; ++w) prev_ranges[w] = cur_ranges[w];
+    }
+    if (gi > 0) {
+      const int last = gi - 1, lslot = last & 3, lbuf = last & 1;
+      consume_streamed_mhc_post(gath_base + static_cast<size_t>(lbuf) * slot_elems, res + prev_g0 * sH,
+                                post + static_cast<long long>(prev_g0) * 4, comb + static_cast<long long>(prev_g0) * 16,
+                                out + prev_g0 * sH, prev_Rg, lslot, prev_ranges, prev_num_ag);
+    }
+  }
+
+  bf16* sp_gath_slot(int b) const {
+    return reinterpret_cast<bf16*>(c_gath) +
+           static_cast<size_t>(b) * static_cast<size_t>(glm53_owner::sp_mhcpart_rows(chunk, kGatherRows)) * c.H;
+  }
+
+  // Track P2 (`MHC_SP=1`): embed each rank's owned token slices into compact `c_streams` and run layer 0's
+  // pre-attention `mhc_pre_norm_chunk` + in-place `allgather_bf16` into `c_ain` (overlapped across groups when
+  // `pf_overlap == true`).
+  void sp_embed_and_pre0(int cs, int C) {
+    if (!brg_fab) throw std::runtime_error("P2 mHC SP: bulk fabric not started");
+    const int H = c.H;
+    const long long sH = static_cast<long long>(c.HC) * H;
+    const Layer& l0 = L[0];
+    const auto groups = glm53_owner::sp_groups(C, rank, kGatherRows, pf_overlap);
+    for (int gi = 0; gi < static_cast<int>(groups.size()); ++gi) {
+      const auto& g = groups[static_cast<size_t>(gi)];
+      if (g.r_valid > 0) {
+        bf16* cs_g = static_cast<bf16*>(c_streams) + static_cast<long long>(g.s_off) * sH;
+        CK(mirage_glm53_embed_rows_media(embed, media_slab, teacher + cs + g.r_start, g.r_valid, H, c.HC, cs_g, s));
+        CK(mirage_glm53_mhc_pre_norm_chunk(cs_g, g.r_valid, H, l0.hc_attn_fn, l0.hc_attn_base, l0.hc_attn_scale,
+                                           c.rms_eps, c.hc_eps, c.iters, l0.in_ln, c.rms_eps, c_mhcpart,
+                                           c_postA + static_cast<long long>(g.s_off) * 4,
+                                           c_combA + static_cast<long long>(g.s_off) * 16,
+                                           static_cast<bf16*>(c_ain) + static_cast<long long>(g.r_start) * H, s));
+      }
+      bf16* ain_src = static_cast<bf16*>(c_ain) + static_cast<long long>(g.r_start) * H;
+      bf16* ain_dst = static_cast<bf16*>(c_ain) + static_cast<long long>(g.g0) * H;
+      if (pf_overlap) {
+        const int slot = gi & 3;
+        CK(cudaEventRecord(ev_pf_pre[slot], s));
+        CK(cudaStreamWaitEvent(bulk_stream, ev_pf_pre[slot], 0));
+        if (!brg_fab->allgather_bf16(ain_src, ain_dst, static_cast<size_t>(g.Sg) * H, bulk_stream))
+          throw std::runtime_error("rdma fabric SP pre0 allgather: " + brg_fab->failure());
+      } else {
+        if (!brg_fab->allgather_bf16(ain_src, ain_dst, static_cast<size_t>(g.Sg) * H, s))
+          throw std::runtime_error("rdma fabric SP pre0 allgather: " + brg_fab->failure());
+      }
+    }
+    if (pf_overlap) {
+      CK(cudaEventRecord(ev_pf_done, bulk_stream));
+      CK(cudaStreamWaitEvent(s, ev_pf_done, 0));
+    }
+  }
+
+  // Track P2 (`MHC_SP=1`): unified sublayer epilogue:
+  //   [per-group produce c_part] -> RS(FP32->BF16) -> mhc_post (C/4 owned) [+ aux_capture] ->
+  //   next mhc_pre_norm_chunk / final hc_mean_rows (C/4 owned) -> in-place AG(BF16) into `ag_buf`.
+  // Overlaps `produce_group`, `mhc_post`, `mhc_pre_norm_chunk` on `s` with `RS` and `AG` on `bulk_stream` when
+  // `pf_overlap == true`; runs synchronously on `s` when `pf_overlap == false`.
+  template <class ProduceGroupFn, class PostAndNextPreFn>
+  void sp_sublayer_epilogue(const std::vector<glm53_owner::SpGroup>& groups, bool per_group_produce,
+                            ProduceGroupFn&& produce_group, PostAndNextPreFn&& post_and_next_pre, bf16* ag_buf) {
+    if (!brg_fab) throw std::runtime_error("P2 mHC SP: bulk fabric not started");
+    const int H = c.H;
+    const int ng = static_cast<int>(groups.size());
+    if (ng == 0) return;
+    if (!pf_overlap) {
+      bf16* gbuf = sp_gath_slot(0);
+      for (const auto& g : groups) {
+        if (per_group_produce) produce_group(g);
+        if (4 * g.Sg > g.Rg)
+          CK(cudaMemsetAsync(c_part + static_cast<long long>(g.g0 + g.Rg) * H, 0,
+                             static_cast<size_t>(4 * g.Sg - g.Rg) * H * 4, s));
+        if (!brg_fab->reduce_scatter_f32_to_bf16(c_part + static_cast<long long>(g.g0) * H, gbuf,
+                                                 static_cast<size_t>(4 * g.Sg) * H, s))
+          throw std::runtime_error("rdma fabric SP reduce_scatter: " + brg_fab->failure());
+        post_and_next_pre(g, gbuf, nullptr);
+        if (!brg_fab->allgather_bf16(ag_buf + static_cast<long long>(g.r_start) * H,
+                                     ag_buf + static_cast<long long>(g.g0) * H, static_cast<size_t>(g.Sg) * H, s))
+          throw std::runtime_error("rdma fabric SP allgather: " + brg_fab->failure());
+      }
+      return;
+    }
+    if (!per_group_produce) {
+      const auto& gl = groups.back();
+      if (4 * gl.Sg > gl.Rg)
+        CK(cudaMemsetAsync(c_part + static_cast<long long>(gl.g0 + gl.Rg) * H, 0,
+                           static_cast<size_t>(4 * gl.Sg - gl.Rg) * H * 4, s));
+      CK(cudaEventRecord(ev_pf_comp[0], s));
+      CK(cudaStreamWaitEvent(bulk_stream, ev_pf_comp[0], 0));
+    }
+    for (int gi = 0; gi < ng; ++gi) {
+      const auto& g = groups[static_cast<size_t>(gi)];
+      const int slot = gi & 3, buf = gi & 1;
+      if (per_group_produce) {
+        produce_group(g);
+        if (4 * g.Sg > g.Rg)
+          CK(cudaMemsetAsync(c_part + static_cast<long long>(g.g0 + g.Rg) * H, 0,
+                             static_cast<size_t>(4 * g.Sg - g.Rg) * H * 4, s));
+        CK(cudaEventRecord(ev_pf_comp[slot], s));
+      }
+      if (gi >= 2) CK(cudaStreamWaitEvent(bulk_stream, ev_pf_gath_free[buf], 0));
+      if (per_group_produce) CK(cudaStreamWaitEvent(bulk_stream, ev_pf_comp[slot], 0));
+      if (!brg_fab->reduce_scatter_f32_to_bf16(c_part + static_cast<long long>(g.g0) * H, sp_gath_slot(buf),
+                                               static_cast<size_t>(4 * g.Sg) * H, bulk_stream))
+        throw std::runtime_error("rdma fabric SP reduce_scatter: " + brg_fab->failure());
+      CK(cudaEventRecord(ev_pf_rs[slot], bulk_stream));
+      if (gi >= 1) {
+        const int prev = gi - 1, pslot = prev & 3, pbuf = prev & 1;
+        const auto& pg = groups[static_cast<size_t>(prev)];
+        CK(cudaStreamWaitEvent(s, ev_pf_rs[pslot], 0));
+        post_and_next_pre(pg, sp_gath_slot(pbuf), ev_pf_gath_free[pbuf]);
+        CK(cudaEventRecord(ev_pf_pre[pslot], s));
+        CK(cudaStreamWaitEvent(bulk_stream, ev_pf_pre[pslot], 0));
+        if (!brg_fab->allgather_bf16(ag_buf + static_cast<long long>(pg.r_start) * H,
+                                     ag_buf + static_cast<long long>(pg.g0) * H, static_cast<size_t>(pg.Sg) * H,
+                                     bulk_stream))
+          throw std::runtime_error("rdma fabric SP allgather: " + brg_fab->failure());
+      }
+    }
+    const int last = ng - 1, lslot = last & 3, lbuf = last & 1;
+    const auto& lg = groups[static_cast<size_t>(last)];
+    CK(cudaStreamWaitEvent(s, ev_pf_rs[lslot], 0));
+    post_and_next_pre(lg, sp_gath_slot(lbuf), nullptr);
+    CK(cudaEventRecord(ev_pf_pre[lslot], s));
+    CK(cudaStreamWaitEvent(bulk_stream, ev_pf_pre[lslot], 0));
+    if (!brg_fab->allgather_bf16(ag_buf + static_cast<long long>(lg.r_start) * H,
+                                 ag_buf + static_cast<long long>(lg.g0) * H, static_cast<size_t>(lg.Sg) * H,
+                                 bulk_stream))
+      throw std::runtime_error("rdma fabric SP allgather: " + brg_fab->failure());
+    CK(cudaEventRecord(ev_pf_done, bulk_stream));
+    CK(cudaStreamWaitEvent(s, ev_pf_done, 0));
+  }
+#endif
+
   // Fast prefill phase 2c: the TP gather and post-block of C chunk rows in groups of <= kGatherRows through the bulk
   // ring: the gathered bytes are the partials every rank holds (part [C][H] FP32), laid out [world][rows][H] as the
   // decode ring lays out a sub-span's, so mhc_post_gathered over a group's rows sums each element's same values in
@@ -2649,6 +2922,50 @@ struct Engine {
     const long long sH = static_cast<long long>(c.HC) * H;
 #ifdef MIRAGE_HAVE_RDMA_FABRIC
     if (brg_fab) {
+      if (pf_overlap) {
+        const int W = glm53_owner::sp_group_width(C, kGatherRows, true);
+        const size_t slot_elems = static_cast<size_t>(std::min(chunk, kGatherRows)) * H;
+        bf16* gath_base = reinterpret_cast<bf16*>(c_gath);
+        CK(cudaEventRecord(ev_pf_comp[0], s));
+        CK(cudaStreamWaitEvent(bulk_stream, ev_pf_comp[0], 0));
+        int prev_g0 = 0, prev_Rg = 0, prev_num_ag = 0;
+        mirage::tp2_serving::RdmaFabric::AgWaveRange prev_ranges[kMaxPfAgWaves]{};
+        int gi = 0;
+        for (int g0 = 0; g0 < C; g0 += W, ++gi) {
+          const int Rg = std::min(W, C - g0);
+          const int slot = gi & 3, buf = gi & 1;
+          bf16* gbuf = gath_base + static_cast<size_t>(buf) * slot_elems;
+          if (gi >= 2) CK(cudaStreamWaitEvent(bulk_stream, ev_pf_gath_free[buf], 0));
+          void* ag_ev_ptrs[kMaxPfAgWaves];
+          for (int w = 0; w < kMaxPfAgWaves; ++w) ag_ev_ptrs[w] = ev_pf_ag[slot][w];
+          mirage::tp2_serving::RdmaFabric::AgWaveRange cur_ranges[kMaxPfAgWaves]{};
+          int cur_num_ag = 0;
+          if (!brg_fab->allreduce_f32_to_bf16_rs_ag_streamed(part + static_cast<long long>(g0) * H, gbuf, Rg, H,
+                                                             bulk_stream, ev_pf_rs[slot], ag_ev_ptrs, cur_ranges,
+                                                             kMaxPfAgWaves, &cur_num_ag))
+            throw std::runtime_error("rdma fabric bulk streamed rs+ag: " + brg_fab->failure());
+          if (gi >= 1) {
+            const int prev = gi - 1, pslot = prev & 3, pbuf = prev & 1;
+            consume_streamed_mhc_post(gath_base + static_cast<size_t>(pbuf) * slot_elems, res + prev_g0 * sH,
+                                      post + static_cast<long long>(prev_g0) * 4,
+                                      comb + static_cast<long long>(prev_g0) * 16, out + prev_g0 * sH, prev_Rg, pslot,
+                                      prev_ranges, prev_num_ag);
+            CK(cudaEventRecord(ev_pf_gath_free[pbuf], s));
+          }
+          prev_g0 = g0;
+          prev_Rg = Rg;
+          prev_num_ag = cur_num_ag;
+          for (int w = 0; w < cur_num_ag; ++w) prev_ranges[w] = cur_ranges[w];
+        }
+        if (gi > 0) {
+          const int last = gi - 1, lslot = last & 3, lbuf = last & 1;
+          consume_streamed_mhc_post(gath_base + static_cast<size_t>(lbuf) * slot_elems, res + prev_g0 * sH,
+                                    post + static_cast<long long>(prev_g0) * 4,
+                                    comb + static_cast<long long>(prev_g0) * 16, out + prev_g0 * sH, prev_Rg, lslot,
+                                    prev_ranges, prev_num_ag);
+        }
+        return;
+      }
       for (int g0 = 0; g0 < C; g0 += kGatherRows) {
         const int Rg = std::min(kGatherRows, C - g0);
         if (!brg_fab->allreduce_f32_to_bf16(part + static_cast<long long>(g0) * H, c_gath,
@@ -2706,14 +3023,9 @@ struct Engine {
     return static_cast<bf16*>(c_arena) + static_cast<long long>(chunk) * elems_before;
   }
 
-  // Fast prefill phase 2b: one chunk layer's attention over C rows at chunk position cs. Input: c_ain, the chunk-wide
-  // pre-block's normed rows. Output: c_part [C][H] FP32, this rank's share. Every projection runs once over the chunk
-  // through gemm_exact (per element the bytes gemv.cu gives per 16-row slice; slice t = sub-span t). The conv,
-  // recurrence and gated norm (KDA), and the norms, position writes, indexer and sparse MLA (DSA), run per 16-row
-  // sub-span exactly as attention() runs them: the same kernels, the same R, the same inputs (their rows of the
-  // chunk-wide projections), in sub-span order, so the states and position caches see the same sequence of writes
-  // and reads. Nothing changes value.
-  void attention_chunk(const Layer& l, int cs, int C) {
+  // Fast prefill phase 2b: attention compute up to `o_proj` (returns `o_in` and its inner width `o_k` in `c_arena` so
+  // Track P2 overlap can pipeline `o_proj` waves with bulk-ring RS / RS+AG while remaining 100% bit-identical).
+  void attention_chunk_pre_o(const Layer& l, int cs, int C, const bf16*& o_in, int& o_k) {
     const int H = c.H, nsub = (C + 15) / 16;
     const auto* ain = static_cast<const bf16*>(c_ain);
     if (l.kda) {
@@ -2745,7 +3057,8 @@ struct Engine {
                                            l.dt_bias, l.a_log, c.lower, l.rec_state, core, n, n_pend, R, 1, nullptr, s));
         CK(mirage_glm53_gated_rmsnorm_rows(core, x_gb + off * n, l.o_norm, c.rms_eps, x_kn + off * n, c.kh, R, s));
       }
-      CK(mirage_glm53_w8a16_gemm_exact(x_kn, n, C, n, l.o_proj, nullptr, l.o_s, H, c_part, H, 1, s));
+      o_in = x_kn;
+      o_k = n;
       return;
     }
     const long long qh = static_cast<long long>(c.mla_h) * 256;
@@ -2800,12 +3113,21 @@ struct Engine {
                                                   idx_ws, s));
       }
       gather_lists(ip.s4, kw);  // 3. every rank's part, in place
-      for (int ss = 0; ss < nsub; ++ss) {  // 4. every sub-span: today's sparse MLA on its lists (it reads no state)
-        const long long off = static_cast<long long>(ss) * 16;
-        const int R = std::min(16, C - ss * 16);
-        CK(mirage_glm53_sparse_mla_rows(x_qb + off * qh, R, c.mla_h, l.kv_b16, 0, l.latent,
-                                        c_lists + glm53_owner::idx_lists_row(ss, world, ip.s4) * kw, kw, mla_scratch,
-                                        x_att + off * qh, nullptr, s));
+      if (mla_chunk) {  // 4. Track P2: IDX_OWNER=1 + MLA_CHUNK=1 composition (zero-copy direct read from c_lists)
+        for (int g0 = 0; g0 < C; g0 += kMlaRows) {
+          const int G = std::min(kMlaRows, C - g0);
+          CK(mirage_glm53_sparse_mla_chunk_owner(x_qb + static_cast<long long>(g0) * qh, G, c.mla_h, l.kv_b16, 0,
+                                                 l.latent, c_lists, kw, g0 / 16, world, ip.s4, mla_scratch, c_qlat,
+                                                 c_olat, x_att + static_cast<long long>(g0) * qh, s));
+        }
+      } else {
+        for (int ss = 0; ss < nsub; ++ss) {  // 4. every sub-span: today's sparse MLA on its lists (it reads no state)
+          const long long off = static_cast<long long>(ss) * 16;
+          const int R = std::min(16, C - ss * 16);
+          CK(mirage_glm53_sparse_mla_rows(x_qb + off * qh, R, c.mla_h, l.kv_b16, 0, l.latent,
+                                          c_lists + glm53_owner::idx_lists_row(ss, world, ip.s4) * kw, kw, mla_scratch,
+                                          x_att + off * qh, nullptr, s));
+        }
       }
       // 5. the exit re-seed, every rank: the header (8 words, 16 token words) as the loop below leaves it
       for (const glm53_owner::SetState& rs : glm53_owner::idx_reseed(C)) chunk_set_state(cs + rs.off, rs.rows);
@@ -2838,8 +3160,15 @@ struct Engine {
                                          s));
       }
     }
-    CK(mirage_glm53_w8a16_gemm_exact(x_att, c.mla_h * 256, C, c.mla_h * 256, l.o_proj, nullptr, l.o_s, H, c_part, H, 1,
-                                     s));
+    o_in = x_att;
+    o_k = c.mla_h * 256;
+  }
+
+  void attention_chunk(const Layer& l, int cs, int C) {
+    const bf16* o_in = nullptr;
+    int o_k = 0;
+    attention_chunk_pre_o(l, cs, C, o_in, o_k);
+    CK(mirage_glm53_w8a16_gemm_exact(o_in, o_k, C, o_k, l.o_proj, nullptr, l.o_s, c.H, c_part, c.H, 1, s));
   }
 
   // One layer over the whole chunk: attention + both mHC sublayers per 16-row sub-span, the routed MoE batched across
@@ -2849,6 +3178,107 @@ struct Engine {
     const int H = c.H;
     const long long sH = static_cast<long long>(c.HC) * H;  // stride of one row in c_streams / c_mid
     const int nsub = (C + 15) / 16;  // the last sub-span holds C % 16 rows when C is not a multiple of 16
+#ifdef MIRAGE_HAVE_RDMA_FABRIC
+    if (mhc_sp) {
+      // Track P2 (`MIRAGE_GLM53_MHC_SP=1`): each rank owns ceil(C / 4) compact rows of `c_streams`/`c_mid` and
+      // executes `mhc_post`, `mhc_pre_norm_chunk`, `aux_capture`, and final `hc_mean_rows` only on its owned slice
+      // (`4x` less mHC compute & `-220 MiB/rank` scratch at C=4096). `c_ain`, `c_postA`, `c_combA` for this layer are
+      // already prepared by `sp_embed_and_pre0` (li == 0) or layer `li - 1`'s FFN epilogue (li > 0).
+      bf16* CS0 = static_cast<bf16*>(c_streams);
+      bf16* CM0 = static_cast<bf16*>(c_mid);
+      const auto groups = glm53_owner::sp_groups(C, rank, kGatherRows, pf_overlap);
+      const bf16* o_in = nullptr;
+      int o_k = 0;
+      attention_chunk_pre_o(l, cs, C, o_in, o_k);
+      sp_sublayer_epilogue(
+          groups, true,
+          [&](const glm53_owner::SpGroup& g) {
+            CK(mirage_glm53_w8a16_gemm_exact(o_in + static_cast<long long>(g.g0) * o_k, o_k, g.Rg, o_k, l.o_proj,
+                                             nullptr, l.o_s, H, c_part + static_cast<long long>(g.g0) * H, H, 1, s));
+          },
+          [&](const glm53_owner::SpGroup& g, const bf16* gbuf, cudaEvent_t free_ev) {
+            if (g.r_valid > 0)
+              CK(mirage_glm53_mhc_post(gbuf, CS0 + static_cast<long long>(g.s_off) * sH,
+                                       c_postA + static_cast<long long>(g.s_off) * 4,
+                                       c_combA + static_cast<long long>(g.s_off) * 16, g.r_valid, H,
+                                       CM0 + static_cast<long long>(g.s_off) * sH, s));
+            if (free_ev) CK(cudaEventRecord(free_ev, s));
+            if (g.r_valid > 0)
+              CK(mirage_glm53_mhc_pre_norm_chunk(CM0 + static_cast<long long>(g.s_off) * sH, g.r_valid, H, l.hc_ffn_fn,
+                                                 l.hc_ffn_base, l.hc_ffn_scale, c.rms_eps, c.hc_eps, c.iters, l.post_ln,
+                                                 c.rms_eps, c_mhcpart, c_post2 + static_cast<long long>(g.s_off) * 4,
+                                                 c_comb2 + static_cast<long long>(g.s_off) * 16,
+                                                 static_cast<bf16*>(c_f) + static_cast<long long>(g.r_start) * H, s));
+          },
+          static_cast<bf16*>(c_f));
+
+      int aux_slot = -1;
+      const long long nt = static_cast<long long>(d.on ? d.target_layers.size() : 0);
+      if (d.on && c_dX) {
+        for (size_t slot = 0; slot < d.target_layers.size(); ++slot)
+          if (d.target_layers[slot] == li) aux_slot = static_cast<int>(slot);
+      }
+      auto post_and_next_attn = [&](const glm53_owner::SpGroup& g, const bf16* gbuf, cudaEvent_t free_ev) {
+        if (g.r_valid > 0)
+          CK(mirage_glm53_mhc_post(gbuf, CM0 + static_cast<long long>(g.s_off) * sH,
+                                   c_post2 + static_cast<long long>(g.s_off) * 4,
+                                   c_comb2 + static_cast<long long>(g.s_off) * 16, g.r_valid, H,
+                                   CS0 + static_cast<long long>(g.s_off) * sH, s));
+        if (free_ev) CK(cudaEventRecord(free_ev, s));
+        if (g.r_valid > 0) {
+          if (aux_slot >= 0)
+            CK(mirage_glm53_aux_capture(CS0 + static_cast<long long>(g.s_off) * sH, g.r_valid, H,
+                                        static_cast<bf16*>(c_dX) + static_cast<long long>(g.r_start) * nt * H, nt * H,
+                                        aux_slot, s));
+          if (li + 1 < c.layers) {
+            const Layer& nl = L[static_cast<size_t>(li + 1)];
+            CK(mirage_glm53_mhc_pre_norm_chunk(CS0 + static_cast<long long>(g.s_off) * sH, g.r_valid, H, nl.hc_attn_fn,
+                                               nl.hc_attn_base, nl.hc_attn_scale, c.rms_eps, c.hc_eps, c.iters,
+                                               nl.in_ln, c.rms_eps, c_mhcpart,
+                                               c_postA + static_cast<long long>(g.s_off) * 4,
+                                               c_combA + static_cast<long long>(g.s_off) * 16,
+                                               static_cast<bf16*>(c_ain) + static_cast<long long>(g.r_start) * H, s));
+          } else {
+            CK(mirage_glm53_hc_mean_rows(CS0 + static_cast<long long>(g.s_off) * sH, g.r_valid, H, c.HC,
+                                         static_cast<bf16*>(c_ain) + static_cast<long long>(g.r_start) * H, s));
+          }
+        }
+      };
+
+      if (l.dense) {
+        sp_sublayer_epilogue(
+            groups, true,
+            [&](const glm53_owner::SpGroup& g) {
+              for (int off = g.g0; off < g.g0 + g.Rg; off += 16) {
+                const int R = std::min(16, g.g0 + g.Rg - off);
+                CK(mirage_glm53_moe_rows(static_cast<bf16*>(c_f) + static_cast<long long>(off) * H, R, 1,
+                                         dense_slot_expert, dense_slot_w, dense_nslots, nullptr, nullptr, nullptr, 1,
+                                         c.i_dense, H, l.gate_up, l.down, l.sh_scales, 0, c.limit, hq,
+                                         c_part + static_cast<long long>(off) * H, s));
+              }
+            },
+            post_and_next_attn, static_cast<bf16*>(c_ain));
+      } else {
+        CK(mirage_glm53_bf16_gemm_exact(c_f, H, C, H, l.router, c.experts, c_rlog, c.experts, 1, s));
+        CK(mirage_glm53_router(c_rlog, l.router_bias, C, c.experts, c.top_k, c.scale, c_idx, c_wt, s));
+        if (nvfp4) {
+          CK(mirage_glm53_moe_gemm_prep_fp4(c_idx, c_wt, C, c.top_k, c.experts, l.gs4, maxg, gg_scr, gg_ge, gg_pt,
+                                            gg_ng, gg_cp, gg_cc, s));
+          CK(mirage_glm53_moe_gemm_fp4(c_f, C, c.top_k, maxg, gg_ge, gg_pt, gg_ng, gg_cp, gg_cc, l.q_gu, l.s_gu, l.q_dn,
+                                       l.s_dn, l.gs4, c.experts, c.i_moe, H, c.limit, gg_hq, gg_acc, c_part, s));
+        } else {
+          CK(mirage_glm53_moe_gemm_prep(c_idx, c_wt, C, c.top_k, c.experts, collapse ? 1 : 0, l.ex_scales, l.sh_scales,
+                                        maxg, gg_scr, gg_ge, gg_pt, gg_ng, gg_cp, gg_cc, s));
+          CK(mirage_glm53_moe_gemm(c_f, C, c.top_k, maxg, gg_ge, gg_pt, gg_ng, gg_cp, gg_cc, l.ex_gu, l.ex_dn,
+                                   l.ex_scales, c.experts, c.i_moe, H, l.sh_gu, l.sh_dn, l.sh_scales, collapse ? 1 : 0,
+                                   c.limit, gg_hq, gg_acc, c_part, s));
+        }
+        sp_sublayer_epilogue(groups, false, [](const glm53_owner::SpGroup&) {}, post_and_next_attn,
+                             static_cast<bf16*>(c_ain));
+      }
+      return;
+    }
+#endif
     if (mhc_chunk) {
       // Fast prefill phase 2a: each mHC pre-block once over the whole chunk (mhc_pre_norm_chunk: the 16-row path's
       // kernels, the same bytes per row), then the per-sub-span work reading its rows of the chunk-wide outputs. No
@@ -2860,14 +3290,24 @@ struct Engine {
       CK(mirage_glm53_mhc_pre_norm_chunk(CS0, C, H, l.hc_attn_fn, l.hc_attn_base, l.hc_attn_scale, c.rms_eps, c.hc_eps,
                                          c.iters, l.in_ln, c.rms_eps, c_mhcpart, c_postA, c_combA, c_ain, s));
       if (gemm_chunk) {  // phase 2b: the projections chunk-wide (attention_chunk -> c_part), the gathers per sub-span
-        attention_chunk(l, cs, C);
-        if (gather_bulk) gather_post_groups(c_part, CS0, c_postA, c_combA, CM0, C);  // phase 2c
-        else
-        for (int ss = 0; ss < nsub; ++ss) {
-          const int off = ss * 16, R = std::min(16, C - off);
-          allgather_f32(c_part + static_cast<long long>(off) * H, gathered, static_cast<size_t>(R) * H);  // gather_partials' bytes
-          CK(mirage_glm53_mhc_post_gathered(gathered, world, CS0 + off * sH, c_postA + static_cast<long long>(off) * 4,
-                                            c_combA + static_cast<long long>(off) * 16, R, H, CM0 + off * sH, nullptr, s));
+#ifdef MIRAGE_HAVE_RDMA_FABRIC
+        if (gather_bulk && pf_overlap && brg_fab) {
+          const bf16* o_in = nullptr;
+          int o_k = 0;
+          attention_chunk_pre_o(l, cs, C, o_in, o_k);
+          o_proj_gather_post_overlap(l, o_in, o_k, CS0, c_postA, c_combA, CM0, C);
+        } else
+#endif
+        {
+          attention_chunk(l, cs, C);
+          if (gather_bulk) gather_post_groups(c_part, CS0, c_postA, c_combA, CM0, C);  // phase 2c
+          else
+          for (int ss = 0; ss < nsub; ++ss) {
+            const int off = ss * 16, R = std::min(16, C - off);
+            allgather_f32(c_part + static_cast<long long>(off) * H, gathered, static_cast<size_t>(R) * H);  // gather_partials' bytes
+            CK(mirage_glm53_mhc_post_gathered(gathered, world, CS0 + off * sH, c_postA + static_cast<long long>(off) * 4,
+                                              c_combA + static_cast<long long>(off) * 16, R, H, CM0 + off * sH, nullptr, s));
+          }
         }
       } else
       for (int ss = 0; ss < nsub; ++ss) {  // attention (row by row through the KDA / DSA state), its gather and post
@@ -2980,22 +3420,47 @@ struct Engine {
     const int H = c.H, nsub = (C + 15) / 16, vr = c.vocab / world;
     const long long sH = static_cast<long long>(c.HC) * H, nt = static_cast<long long>(d.on ? d.target_layers.size() : 0);
     CK(cudaMemsetAsync(n_pend, 0, 4, s));
-    for (int ss = 0; ss < nsub; ++ss) {  // embed all sub-spans into c_streams
-      const int R = std::min(16, C - ss * 16);
-      chunk_set_state(cs + ss * 16, R);
-      CK(mirage_glm53_embed_rows_media(embed, media_slab, state + 8, R, H, c.HC,
-                                       static_cast<bf16*>(c_streams) + static_cast<long long>(ss) * 16 * sH, s));
+#ifdef MIRAGE_HAVE_RDMA_FABRIC
+    if (mhc_sp) {
+      sp_embed_and_pre0(cs, C);
+    } else
+#endif
+    {
+      for (int ss = 0; ss < nsub; ++ss) {  // embed all sub-spans into c_streams
+        const int R = std::min(16, C - ss * 16);
+        chunk_set_state(cs + ss * 16, R);
+        CK(mirage_glm53_embed_rows_media(embed, media_slab, state + 8, R, H, c.HC,
+                                         static_cast<bf16*>(c_streams) + static_cast<long long>(ss) * 16 * sH, s));
+      }
     }
     for (int li = 0; li < c.layers; ++li) prefill_chunk_layer(L[li], li, cs, C);
+#ifdef MIRAGE_HAVE_RDMA_FABRIC
+    if (mhc_sp && d.on && c_dX) {
+      // Gather each rank's owned drafter aux captures across all target layers in place -> full [C, nt, H] c_dX.
+      const auto groups = glm53_owner::sp_groups(C, rank, kGatherRows, pf_overlap);
+      for (const auto& g : groups) {
+        bf16* dx_src = static_cast<bf16*>(c_dX) + static_cast<long long>(g.r_start) * nt * H;
+        bf16* dx_dst = static_cast<bf16*>(c_dX) + static_cast<long long>(g.g0) * nt * H;
+        if (!brg_fab->allgather_bf16(dx_src, dx_dst, static_cast<size_t>(g.Sg) * nt * H, s))
+          throw std::runtime_error("rdma fabric SP aux allgather: " + brg_fab->failure());
+      }
+    }
+#endif
     for (int ss = 0; ss < nsub; ++ss) {  // tail: logits -> out_argmax / out_lp (teacher-forced), per sub-span
       const int off = ss * 16, R = std::min(16, C - off);
       chunk_set_state(cs + off, R);
-      bf16* CS = static_cast<bf16*>(c_streams) + static_cast<long long>(off) * sH;
       // drafter ring for this sub-span at positions cs+off .. (state[1] == cs+off now, before advance moves it)
       if (d.on && c_dX) draft_ctx_at(static_cast<bf16*>(c_dX) + static_cast<long long>(off) * nt * H, R);
       if (!tail_all && ss + 1 < nsub) continue;
-      CK(mirage_glm53_hc_mean_rows(CS, R, H, c.HC, fm, s));
-      CK(mirage_glm53_rmsnorm(fm, H, final_norm, R, H, c.rms_eps, fin, H, s));
+      if (mhc_sp) {
+        // Last layer's SP epilogue already computed `hc_mean_rows` and all-gathered full [C, H] into `c_ain`.
+        CK(mirage_glm53_rmsnorm(static_cast<bf16*>(c_ain) + static_cast<long long>(off) * H, H, final_norm, R, H,
+                                c.rms_eps, fin, H, s));
+      } else {
+        bf16* CS = static_cast<bf16*>(c_streams) + static_cast<long long>(off) * sH;
+        CK(mirage_glm53_hc_mean_rows(CS, R, H, c.HC, fm, s));
+        CK(mirage_glm53_rmsnorm(fm, H, final_norm, R, H, c.rms_eps, fin, H, s));
+      }
       CK(mirage_glm53_bf16_gemv(fin, H, R, H, lm_head, vr, logits, vr, 1, s));
       CK(mirage_glm53_logits_summary_rows(logits, R, vr, rank * vr, state, teacher, teacher_len, cand, s));
       allgather_f32(cand, cands, static_cast<size_t>(4) * R);
@@ -4355,11 +4820,12 @@ int main(int argc, char** argv) try {
                                          "exact indexer (verify)", "chunk-wide mHC pre-blocks", "chunk-wide projections",
                                          "bulk-ring gathers", "MoE quantization sharing", "chunk MLA",
                                          "indexer entries ring", "row-owner indexer", "row-owner minimum rows",
-                                         "mHC tree schedule"};
+                                         "mHC tree schedule", "prefill overlap", "mHC sequence parallelism"};
     const std::int32_t mine[] = {0x474c4d42, e.nvfp4 ? 1 : 0, e.max_tokens, pchunk, e.idx_exact_prefill ? 1 : 0,
                                  e.idx_exact_decode ? 1 : 0, e.mhc_chunk ? 1 : 0, e.gemm_chunk ? 1 : 0,
                                  e.gather_bulk ? 1 : 0, mirage_glm53_moe_qshare(), e.mla_chunk ? 1 : 0,
-                                 e.idx_ring ? 1 : 0, e.idx_owner ? 1 : 0, e.idx_min_rows, mirage_glm53_mhc_tree()};
+                                 e.idx_ring ? 1 : 0, e.idx_owner ? 1 : 0, e.idx_min_rows, mirage_glm53_mhc_tree(),
+                                 e.pf_overlap ? 1 : 0, e.mhc_sp ? 1 : 0};
     constexpr int kW = static_cast<int>(sizeof mine / sizeof mine[0]);
     static_assert(sizeof kNames / sizeof kNames[0] == sizeof mine / sizeof mine[0], "one name per word");
     std::int32_t *dm = nullptr, *da = nullptr;
@@ -4438,7 +4904,7 @@ int main(int argc, char** argv) try {
     {  // Every rank must serve the same configuration: the command stream and the captured graphs' gathers depend on it
        // (a rank with another setting would desync the TP ring at the first command that differs). One all-gather.
       // + slots, positions, pool entries, snapshot policy/stride, the joint mode; then this rank's memory verdict
-      constexpr int kSame = 30, kCfg = kSame + 1;
+      constexpr int kSame = 32, kCfg = kSame + 1;
       const std::int32_t mine[kCfg] = {0x474c4d32, sv.sampling ? 1 : 0, e.smp_check ? 1 : 0, sv.prefill_grouped ? 1 : 0,
                                        vrows, e.nvfp4 ? 1 : 0, static_cast<std::int32_t>(std::lround(e.vtau * 1e6f)),
                                        e.conf_mode, static_cast<std::int32_t>(e.media_rows), e.media_bcast, nslots,
@@ -4449,6 +4915,7 @@ int main(int argc, char** argv) try {
                                        e.idx_ring ? 1 : 0, e.idx_owner ? 1 : 0, e.idx_min_rows, mirage_glm53_mhc_tree(),
                                        static_cast<std::int32_t>(sv.snap_cfg.policy),
                                        static_cast<std::int32_t>(sv.snap_cfg.mark_stride),
+                                       e.pf_overlap ? 1 : 0, e.mhc_sp ? 1 : 0,
                                        fits ? 1 : 0};
       std::int32_t *dm = nullptr, *da = nullptr;
       CK(cudaMalloc(&dm, sizeof mine));
@@ -4468,7 +4935,7 @@ int main(int argc, char** argv) try {
                                    "prefill tail / exact indexer / chunk-wide mHC pre-blocks / chunk-wide projections / "
                                    "bulk-ring gathers / MoE quantization sharing / chunk MLA / indexer entries ring / "
                                    "row-owner indexer / its minimum rows / mHC tree schedule / snapshot policy / "
-                                   "snapshot stride differ)");
+                                   "snapshot stride / prefill overlap / mHC sequence parallelism differ)");
       for (int r = 0; r < e.world; ++r)  // every rank refuses alike: never a partial start
         if (all[static_cast<size_t>(kCfg * r + kSame)] != 1)
           throw std::runtime_error("serving: --slots " + std::to_string(nslots) + " does not fit rank " +

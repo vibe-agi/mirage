@@ -92,4 +92,50 @@ inline std::vector<SetState> idx_reseed(int C) {
   return v;
 }
 
+// Track P2: mHC Sequence Parallelism (`MIRAGE_GLM53_MHC_SP`) & Prefill Streaming Overlap (`MIRAGE_GLM53_PF_OVERLAP`)
+// group-wave layout (world == 4). Every group covers <= W contiguous global rows (W a multiple of 128 so `gemm_exact`
+// splits at exact 128-row CTA boundaries with zero extra weight reads and 100% bit-identical output). Within each
+// group [g0, g0 + Rg), each rank owns a contiguous slice of Sg = ceil(Rg / 4) rows at global [g0 + rank*Sg, +r_valid),
+// stored compactly at local offset s_off = g0 / 4 inside rank's [ceil(C / 4)] mHC buffers (`c_streams`, `c_mid`,
+// `c_post*`, `c_comb*`). Handles both even (C % 4 == 0) and uneven (C % 4 != 0) row counts with exact lockstep across
+// all 4 ranks and zero buffer overflow for any 1 <= C <= chunk.
+constexpr int sp_pad_rows(int C) noexcept { return C > 0 ? ((C + 3) / 4) * 4 : 0; }
+constexpr int sp_slice_rows_max(int C) noexcept { return C > 0 ? (C + 3) / 4 : 0; }
+constexpr int sp_mhcpart_rows(int C, int gather_rows) noexcept {
+  const int s_max = sp_slice_rows_max(C);
+  const int g_max = gather_rows > 0 ? (gather_rows + 3) / 4 : 0;
+  return s_max < g_max ? s_max : g_max;
+}
+constexpr int sp_group_width(int C, int gather_rows, bool overlap) noexcept {
+  if (C > gather_rows) return gather_rows;
+  if (overlap && C > 512 && gather_rows >= 512) return 512;
+  if (overlap && C > 256 && gather_rows >= 256) return 256;
+  return gather_rows;
+}
+
+struct SpGroup {
+  int g0;       // global start row of this group (multiple of 128 when > 0)
+  int Rg;       // valid global rows in this group (1 .. W)
+  int Sg;       // rows per rank slice: ceil(Rg / 4) (>= 1, 4 * Sg >= Rg)
+  int s_off;    // local row offset inside rank's compact [ceil(C / 4)] mHC buffers (g0 / 4)
+  int r_start;  // global start row owned by `rank`: g0 + rank * Sg
+  int r_valid;  // valid rows owned by `rank` in this group: clamp(g0 + Rg - r_start, 0, Sg)
+};
+
+inline std::vector<SpGroup> sp_groups(int C, int rank, int gather_rows, bool overlap) {
+  std::vector<SpGroup> out;
+  if (C <= 0 || gather_rows <= 0) return out;
+  const int W = sp_group_width(C, gather_rows, overlap);
+  for (int g0 = 0; g0 < C; g0 += W) {
+    const int Rg = (C - g0 < W) ? (C - g0) : W;
+    const int Sg = (Rg + 3) / 4;
+    const int r_start = g0 + rank * Sg;
+    int r_valid = g0 + Rg - r_start;
+    if (r_valid < 0) r_valid = 0;
+    if (r_valid > Sg) r_valid = Sg;
+    out.push_back({g0, Rg, Sg, g0 / 4, r_start, r_valid});
+  }
+  return out;
+}
+
 }  // namespace glm53_owner

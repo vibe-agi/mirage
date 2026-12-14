@@ -30,6 +30,15 @@ cudaError_t mirage_glm53_sparse_mla_chunk(const void* q, int rows, int heads, co
                                           const void* latent, const int* tokens, int n, void* scratch,
                                           float* q_lat_c, float* o_lat_c, void* out, cudaStream_t stream);
 
+// Track P2 compatibility (IDX_OWNER=1 + MLA_CHUNK=1): sparse_mla_chunk reading each 16-row sub-span's token list
+// directly from the row-owner cyclic all-gathered `c_lists` buffer `[world][s4][16][n]`: sub-span `ss = ss0 + gi`
+// reads `c_lists + ((ss % world) * s4 + ss / world) * 16 * n`, with zero extra copies and bit-identical output to
+// calling sparse_mla_rows per sub-span on the same lists.
+cudaError_t mirage_glm53_sparse_mla_chunk_owner(const void* q, int rows, int heads, const void* kv_b, int head0,
+                                                const void* latent, const int* c_lists, int n, int ss0, int world,
+                                                int s4, void* scratch, float* q_lat_c, float* o_lat_c, void* out,
+                                                cudaStream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

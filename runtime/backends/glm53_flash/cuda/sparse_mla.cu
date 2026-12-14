@@ -463,15 +463,12 @@ extern "C" cudaError_t mirage_glm53_sparse_mla(const void* q, int heads, const v
   return mirage_glm53_sparse_mla_rows(q, 1, heads, kv_b, head0, latent, tokens, n, scratch, out, nullptr, stream);
 }
 
-// Fast prefill phase 2e: the sparse MLA of `rows` (any) query rows: q_absorb once over the rows (q_absorb_chunk ->
-// q_lat_c [rows][heads][512] FP32), then per 16-row group the unchanged attend (FMA or MMA, as mla_fma) and combine on
-// the 16-row scratch (sparse_mla_scratch_bytes rows apart; q_lat copied in, o_lat copied out: the same bytes), then
-// uv_proj once over the rows (uv_proj_chunk, o_lat_c -> out [rows][heads][256] BF16). Per row the bytes
-// mirage_glm53_sparse_mla_rows gives when called per 16-row group. tokens [rows][n]; no verify cutoff.
-extern "C" cudaError_t mirage_glm53_sparse_mla_chunk(const void* q, int rows, int heads, const void* kv_b, int head0,
-                                                     const void* latent, const int* tokens, int n, void* scratch,
-                                                     float* q_lat_c, float* o_lat_c, void* out, cudaStream_t stream) {
+namespace {
+cudaError_t sparse_mla_chunk_impl(const void* q, int rows, int heads, const void* kv_b, int head0, const void* latent,
+                                  const int* tokens, int n, int ss0, int world, int s4, void* scratch, float* q_lat_c,
+                                  float* o_lat_c, void* out, cudaStream_t stream) {
   if (rows <= 0 || heads <= 0 || heads > kMaxHeads || n <= 0) return cudaErrorInvalidValue;
+  if (world < 0 || (world > 0 && (ss0 < 0 || s4 <= 0))) return cudaErrorInvalidValue;
   const int fma = mla_fma() ? 1 : 0;
   const int chunks = fma ? (n + kChunk - 1) / kChunk : (n + kCtaTok - 1) / kCtaTok;
   const long long per_row = static_cast<long long>(mirage_glm53_sparse_mla_scratch_bytes(heads, n) / sizeof(float));
@@ -497,7 +494,10 @@ extern "C" cudaError_t mirage_glm53_sparse_mla_chunk(const void* q, int rows, in
     const int R = rows - 16 * gi < 16 ? rows - 16 * gi : 16;
     const float* ql_g = q_lat_c + 16LL * gi * lat_ld;
     float* ol_g = o_lat_c + 16LL * gi * lat_ld;
-    const int* tk = tokens + 16LL * gi * n;
+    const int ss = ss0 + gi;
+    const long long tok_row =
+        (world > 0) ? (static_cast<long long>(ss % world) * s4 + ss / world) * 16LL : 16LL * gi;
+    const int* tk = tokens + tok_row * n;
     if (fma)
       glm53_pdl::launch(attend, dim3(chunks, 1, R), 256, 0, stream, ql_g, heads,
                         static_cast<const __nv_bfloat16*>(latent), tk, n, pm, pl, po, lat_ld, per_row);
@@ -511,4 +511,27 @@ extern "C" cudaError_t mirage_glm53_sparse_mla_chunk(const void* q, int rows, in
   glm53_pdl::launch(uv_proj_chunk, dim3(heads, kV / 32, groups), 256, 0, stream, o_lat_c, kvb, head0,
                     static_cast<__nv_bfloat16*>(out), out_ld, lat_ld, rows);
   return cudaGetLastError();
+}
+}  // namespace
+
+// Fast prefill phase 2e: the sparse MLA of `rows` (any) query rows: q_absorb once over the rows (q_absorb_chunk ->
+// q_lat_c [rows][heads][512] FP32), then per 16-row group the unchanged attend (FMA or MMA, as mla_fma) and combine on
+// the 16-row scratch (sparse_mla_scratch_bytes rows apart; q_lat copied in, o_lat copied out: the same bytes), then
+// uv_proj once over the rows (uv_proj_chunk, o_lat_c -> out [rows][heads][256] BF16). Per row the bytes
+// mirage_glm53_sparse_mla_rows gives when called per 16-row group. tokens [rows][n]; no verify cutoff.
+extern "C" cudaError_t mirage_glm53_sparse_mla_chunk(const void* q, int rows, int heads, const void* kv_b, int head0,
+                                                     const void* latent, const int* tokens, int n, void* scratch,
+                                                     float* q_lat_c, float* o_lat_c, void* out, cudaStream_t stream) {
+  return sparse_mla_chunk_impl(q, rows, heads, kv_b, head0, latent, tokens, n, 0, 0, 0, scratch, q_lat_c, o_lat_c, out,
+                               stream);
+}
+
+// Track P2: IDX_OWNER=1 + MLA_CHUNK=1 composition (reads cyclic `[world][s4][16][n]` c_lists directly, zero copy).
+extern "C" cudaError_t mirage_glm53_sparse_mla_chunk_owner(const void* q, int rows, int heads, const void* kv_b,
+                                                           int head0, const void* latent, const int* c_lists, int n,
+                                                           int ss0, int world, int s4, void* scratch, float* q_lat_c,
+                                                           float* o_lat_c, void* out, cudaStream_t stream) {
+  if (world <= 0 || s4 <= 0 || ss0 < 0) return cudaErrorInvalidValue;
+  return sparse_mla_chunk_impl(q, rows, heads, kv_b, head0, latent, c_lists, n, ss0, world, s4, scratch, q_lat_c,
+                               o_lat_c, out, stream);
 }
