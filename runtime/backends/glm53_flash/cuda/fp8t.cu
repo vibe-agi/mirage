@@ -15,6 +15,7 @@
 // the slots in slot order into an FP32 partial (the rank's share of the tensor-parallel all-reduce).
 #include "mirage/backends/glm53_flash/pdl.cuh"
 #include "mirage/backends/glm53_flash/fp8t.h"
+#include "sm121_ptx.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -27,20 +28,9 @@ namespace {
 
 constexpr int kWarps = 4;
 
-__device__ __forceinline__ uint4 load_stream(const void* p) {  // weights: streamed once, not kept in L1
-  uint4 v;
-  asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];\n"
-               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
-  return v;
-}
-
-__device__ __forceinline__ void mma_e4m3(float (&d)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3,
-                                         unsigned b0, unsigned b1) {
-  asm("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
-      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-}
+using mirage::cuda_core::bf16r;
+using mirage::cuda_core::mma_e4m3;
+__device__ __forceinline__ uint4 load_stream(const void* p) { return mirage::cuda_core::ld_stream_v4<0>(p); }
 
 __device__ __forceinline__ unsigned char e4m3_rn(float v) {
   unsigned short pair;
@@ -54,8 +44,6 @@ __device__ __forceinline__ unsigned pack_e4m3x4(float a, float b, float c, float
   asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(hi) : "f"(d), "f"(c));
   return static_cast<unsigned>(lo) | (static_cast<unsigned>(hi) << 16);
 }
-
-__device__ __forceinline__ float bf16r(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
 
 // ------------------------------------------------------------------------------------------- static act quant
 __global__ void act_quant_static(const __nv_bfloat16* __restrict__ x, long long ldx, int rows, int k, float inv_s,
@@ -446,6 +434,83 @@ __global__ void __launch_bounds__(kWarps * 32) moe_down_rows(
   if (live1) { out[static_cast<long long>(gr + 8) * hidden + col] = total[2]; out[static_cast<long long>(gr + 8) * hidden + col + 1] = total[3]; }
 }
 
+// Phase B fused producer+RDMA-stage MoE down kernel: identical slot order & FMA chain as moe_down_rows, writing
+// simultaneously to `out` (own partial) and RdmaFabric `send_ring[slot]` (active rows) and ringing `doorbell` on
+// the last tile (`gridDim.x = hidden / 32`).
+__global__ void __launch_bounds__(kWarps * 32) moe_down_rows_rdma_stage(
+    const std::uint8_t* __restrict__ hq, int rows, const int* __restrict__ slot_expert, const float* __restrict__ slot_w,
+    const int* __restrict__ nslots, const std::uint8_t* __restrict__ gu_base, const std::uint8_t* __restrict__ dn_base,
+    const float* __restrict__ scales, int experts, int inter, int hidden, const std::uint8_t* __restrict__ sh_gate_up,
+    const std::uint8_t* __restrict__ sh_down, const float* __restrict__ sh_scales, int collapse,
+    float* __restrict__ out, mirage::cuda_core::RdmaStageView rv, const int* __restrict__ active) {
+  glm53_pdl::wait();
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int c0 = (blockIdx.x * kWarps + warp) * 8;
+  const int gr = lane / 4, qd = lane % 4;
+  const bool live0 = gr < rows, live1 = gr + 8 < rows;
+  float total[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  const int ns = *nslots;
+  for (int j = 0; j < ns; ++j) {
+    const SlotView v = slot_view(slot_expert[j], gu_base, dn_base, scales, experts, inter, hidden, sh_gate_up, sh_down,
+                                 sh_scales, collapse);
+    const std::uint8_t* wrow = v.down + static_cast<long long>(c0 + gr) * inter + 32 * qd;
+    const std::uint8_t* a0 = hq + (static_cast<long long>(j) * 16 + (live0 ? gr : 0)) * inter + 32 * qd;
+    const std::uint8_t* a1 = hq + (static_cast<long long>(j) * 16 + (live1 ? gr + 8 : 0)) * inter + 32 * qd;
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const uint4 z = make_uint4(0, 0, 0, 0);
+    auto one = [&](int c, const uint4 lo, const uint4 hi) {
+      const uint4 p = live0 ? __ldg(reinterpret_cast<const uint4*>(a0 + c)) : z;
+      const uint4 pb = live0 ? __ldg(reinterpret_cast<const uint4*>(a0 + c + 16)) : z;
+      const uint4 q = live1 ? __ldg(reinterpret_cast<const uint4*>(a1 + c)) : z;
+      const uint4 qb = live1 ? __ldg(reinterpret_cast<const uint4*>(a1 + c + 16)) : z;
+      mma_e4m3(acc, p.x, q.x, p.y, q.y, lo.x, lo.y);
+      mma_e4m3(acc, p.z, q.z, p.w, q.w, lo.z, lo.w);
+      mma_e4m3(acc, pb.x, qb.x, pb.y, qb.y, hi.x, hi.y);
+      mma_e4m3(acc, pb.z, qb.z, pb.w, qb.w, hi.z, hi.w);
+    };
+    int c = 0;
+    for (; c + 512 <= inter; c += 512) {
+      const uint4 l0 = load_stream(wrow + c), h0 = load_stream(wrow + c + 16);
+      const uint4 l1 = load_stream(wrow + c + 128), h1 = load_stream(wrow + c + 144);
+      const uint4 l2 = load_stream(wrow + c + 256), h2 = load_stream(wrow + c + 272);
+      const uint4 l3 = load_stream(wrow + c + 384), h3 = load_stream(wrow + c + 400);
+      one(c, l0, h0); one(c + 128, l1, h1); one(c + 256, l2, h2); one(c + 384, l3, h3);
+    }
+    for (; c < inter; c += 128) one(c, load_stream(wrow + c), load_stream(wrow + c + 16));
+    const float sd = v.in_down * v.w_down;
+    const float w0 = live0 ? slot_w[j * 16 + gr] : 0.0f, w1 = live1 ? slot_w[j * 16 + gr + 8] : 0.0f;
+    total[0] = fmaf(acc[0], sd * w0, total[0]);
+    total[1] = fmaf(acc[1], sd * w0, total[1]);
+    total[2] = fmaf(acc[2], sd * w1, total[2]);
+    total[3] = fmaf(acc[3], sd * w1, total[3]);
+  }
+  const int send_rows = active ? min(rows, max(1, *active)) : rows;
+  const std::uint64_t send_bytes =
+      static_cast<std::uint64_t>(send_rows) * static_cast<std::uint64_t>(hidden) * sizeof(float);
+  __shared__ std::uint64_t s_seq;
+  const std::uint64_t q = mirage::cuda_core::rdma_stage_acquire_slot(rv, send_bytes, blockIdx.x == 0, s_seq);
+  const auto slot = static_cast<std::uint32_t>(q % rv.slots);
+  float* dst_ring = reinterpret_cast<float*>(rv.send_ring + static_cast<std::size_t>(slot) * rv.max_bytes);
+  const int col = c0 + 2 * qd;
+  if (live0) {
+    out[static_cast<long long>(gr) * hidden + col] = total[0];
+    out[static_cast<long long>(gr) * hidden + col + 1] = total[1];
+    if (gr < send_rows) {
+      dst_ring[static_cast<std::size_t>(gr) * hidden + col] = total[0];
+      dst_ring[static_cast<std::size_t>(gr) * hidden + col + 1] = total[1];
+    }
+  }
+  if (live1) {
+    out[static_cast<long long>(gr + 8) * hidden + col] = total[2];
+    out[static_cast<long long>(gr + 8) * hidden + col + 1] = total[3];
+    if (gr + 8 < send_rows) {
+      dst_ring[static_cast<std::size_t>(gr + 8) * hidden + col] = total[2];
+      dst_ring[static_cast<std::size_t>(gr + 8) * hidden + col + 1] = total[3];
+    }
+  }
+  mirage::cuda_core::rdma_stage_publish_tile(rv, q, gridDim.x);
+}
+
 }  // namespace
 
 namespace {
@@ -530,5 +595,51 @@ extern "C" cudaError_t mirage_glm53_moe_rows(const void* x, int rows, int max_sl
   glm53_pdl::launch(moe_down_rows, hidden / (8 * kWarps), kWarps * 32, 0, stream, hq, rows, slot_expert, slot_w, nslots, gu, dn, scales,
                                                                      experts, inter, hidden, sgu, sdn, shared_scales,
                                                                      collapse, out);
+  return cudaGetLastError();
+}
+
+extern "C" cudaError_t mirage_glm53_moe_rows_rdma_stage(
+    const void* x, int rows, int max_slots, const int* slot_expert, const float* slot_w, const int* nslots,
+    const void* gate_up, const void* down, const float* scales, int experts, int inter, int hidden,
+    const void* shared_gate_up, const void* shared_down, const float* shared_scales, int collapse, float limit,
+    void* hq_scratch, float* out, char* send_ring, unsigned long long* sizes, unsigned long long* doorbell,
+    const unsigned long long* sent, unsigned long long* seq, const unsigned long long* abort_word, unsigned* staged,
+    unsigned slots, unsigned long long max_bytes, const int* active, cudaStream_t stream) {
+  if (rows <= 0 || rows > 16 || max_slots <= 0 || max_slots > kMaxSlots || inter % (8 * kWarps) != 0 ||
+      inter % 128 != 0 || hidden % 128 != 0 || hidden % (8 * kWarps) != 0 || !send_ring || slots == 0 ||
+      static_cast<unsigned long long>(rows) * static_cast<unsigned long long>(hidden) * 4ULL > max_bytes)
+    return cudaErrorInvalidValue;
+  const auto* gu = static_cast<const std::uint8_t*>(gate_up);
+  const auto* dn = static_cast<const std::uint8_t*>(down);
+  const auto* sgu = static_cast<const std::uint8_t*>(shared_gate_up);
+  const auto* sdn = static_cast<const std::uint8_t*>(shared_down);
+  auto* hq = static_cast<std::uint8_t*>(hq_scratch);
+  const dim3 grid(inter / (8 * kWarps), max_slots);
+  const auto* xb = static_cast<const __nv_bfloat16*>(x);
+  if (hidden % 256 == 0 && mirage_glm53_moe_staged()) {
+    if (rows > 8)
+      glm53_pdl::launch(moe_gate_up_rows_staged<true>, grid, kWarps * 32, 0, stream, xb, rows, slot_expert, nslots, gu,
+                        dn, scales, experts, inter, hidden, sgu, sdn, shared_scales, collapse, limit, hq);
+    else
+      glm53_pdl::launch(moe_gate_up_rows_staged<false>, grid, kWarps * 32, 0, stream, xb, rows, slot_expert, nslots, gu,
+                        dn, scales, experts, inter, hidden, sgu, sdn, shared_scales, collapse, limit, hq);
+  } else if (rows > 8)
+    glm53_pdl::launch(moe_gate_up_rows<true>, grid, kWarps * 32, 0, stream, xb, rows, slot_expert, nslots, gu, dn,
+                      scales, experts, inter, hidden, sgu, sdn, shared_scales, collapse, limit, hq);
+  else
+    glm53_pdl::launch(moe_gate_up_rows<false>, grid, kWarps * 32, 0, stream, xb, rows, slot_expert, nslots, gu, dn,
+                      scales, experts, inter, hidden, sgu, sdn, shared_scales, collapse, limit, hq);
+  mirage::cuda_core::RdmaStageView rv{send_ring,
+                                      reinterpret_cast<std::uint64_t*>(sizes),
+                                      reinterpret_cast<std::uint64_t*>(doorbell),
+                                      reinterpret_cast<const std::uint64_t*>(sent),
+                                      reinterpret_cast<std::uint64_t*>(seq),
+                                      reinterpret_cast<const std::uint64_t*>(abort_word),
+                                      staged,
+                                      static_cast<std::uint32_t>(slots),
+                                      static_cast<std::uint64_t>(max_bytes)};
+  glm53_pdl::launch(moe_down_rows_rdma_stage, hidden / (8 * kWarps), kWarps * 32, 0, stream, hq, rows, slot_expert,
+                    slot_w, nslots, gu, dn, scales, experts, inter, hidden, sgu, sdn, shared_scales, collapse, out, rv,
+                    active);
   return cudaGetLastError();
 }

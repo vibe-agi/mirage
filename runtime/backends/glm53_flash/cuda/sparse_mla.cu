@@ -14,6 +14,8 @@
 // head0 = this rank's first head, latent [T][512] BF16, tokens [n] int32 (-1 = unused), out [heads][256] BF16.
 #include "mirage/backends/glm53_flash/pdl.cuh"
 #include "mirage/backends/glm53_flash/sparse_mla.h"
+#include "sm121_ptx.cuh"
+#include "sparse_mla_core.cuh"
 
 #include <cuda_bf16.h>
 
@@ -68,11 +70,12 @@ __global__ void __launch_bounds__(256) q_absorb(const __nv_bfloat16* __restrict_
 __global__ void __launch_bounds__(256) attend(const float* __restrict__ q_lat, int heads,
                                              const __nv_bfloat16* __restrict__ latent,
                                              const int* __restrict__ tokens, int n, float* __restrict__ pm,
-                                             float* __restrict__ pl, float* __restrict__ po, long long scratch_ld) {
+                                             float* __restrict__ pl, float* __restrict__ po, long long q_ld,
+                                             long long part_ld) {
   glm53_pdl::wait();
   __shared__ __nv_bfloat16 lat[kChunk][kLat + 8];  // padded rows
-  q_lat += blockIdx.z * scratch_ld; pm += blockIdx.z * scratch_ld; pl += blockIdx.z * scratch_ld;
-  po += blockIdx.z * scratch_ld; tokens += static_cast<long long>(blockIdx.z) * n;
+  q_lat += blockIdx.z * q_ld; pm += blockIdx.z * part_ld; pl += blockIdx.z * part_ld;
+  po += blockIdx.z * part_ld; tokens += static_cast<long long>(blockIdx.z) * n;
   __shared__ float s[kMaxHeads][kChunk];
   __shared__ int tok[kChunk];
   const int chunk = blockIdx.x, base = chunk * kChunk;
@@ -131,13 +134,7 @@ constexpr int kPadL = kLat + 8;  // BF16 row pitch (conflict-free 32-bit fragmen
 constexpr size_t kMmaSmem = sizeof(__nv_bfloat16) * (16 * kPadL + kSub * kPadL + 16 * (kSub + 8)) +
                             sizeof(float) * (16 * (kSub + 1) + 3 * 16) + sizeof(int) * kSub;
 
-__device__ __forceinline__ void mma_bf16(float (&d)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3,
-                                         unsigned b0, unsigned b1) {
-  asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-}
+using mirage::cuda_core::mma_bf16;
 
 __device__ __forceinline__ unsigned ld32(const __nv_bfloat16* p) { return *reinterpret_cast<const unsigned*>(p); }
 __device__ __forceinline__ unsigned pack2(__nv_bfloat16 lo, __nv_bfloat16 hi) {
@@ -148,7 +145,7 @@ __global__ void __launch_bounds__(128) attend_mma(const float* __restrict__ q_la
                                                  const __nv_bfloat16* __restrict__ latent,
                                                  const int* __restrict__ tokens, int n, float* __restrict__ pm,
                                                  float* __restrict__ pl, float* __restrict__ po,
-                                                 long long scratch_ld, const int* __restrict__ active) {
+                                                 long long q_ld, long long part_ld, const int* __restrict__ active) {
   glm53_pdl::wait();
   if (active && static_cast<int>(blockIdx.z) >= max(1, *active)) return;
   extern __shared__ __align__(16) unsigned char smem[];
@@ -160,8 +157,8 @@ __global__ void __launch_bounds__(128) attend_mma(const float* __restrict__ q_la
   float* l_s = m_s + 16;
   float* al_s = l_s + 16;
   int* tok = reinterpret_cast<int*>(al_s + 16);
-  q_lat += blockIdx.z * scratch_ld; pm += blockIdx.z * scratch_ld; pl += blockIdx.z * scratch_ld;
-  po += blockIdx.z * scratch_ld; tokens += static_cast<long long>(blockIdx.z) * n;
+  q_lat += blockIdx.z * q_ld; pm += blockIdx.z * part_ld; pl += blockIdx.z * part_ld;
+  po += blockIdx.z * part_ld; tokens += static_cast<long long>(blockIdx.z) * n;
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, gr = lane / 4, qd = lane % 4;
   const int chunk = blockIdx.x;
   for (int i = threadIdx.x; i < 16 * kLat; i += blockDim.x) {
@@ -265,12 +262,12 @@ bool mla_fma() {
 
 __global__ void __launch_bounds__(64) combine_lat(const float* __restrict__ pm, const float* __restrict__ pl,
                                                   const float* __restrict__ po, int chunks, int heads,
-                                                  float* __restrict__ o_lat, long long scratch_ld,
+                                                  float* __restrict__ o_lat, long long part_ld, long long o_ld,
                                                   const int* __restrict__ active) {
   glm53_pdl::wait();
   if (active && static_cast<int>(blockIdx.z) >= max(1, *active)) return;
-  pm += blockIdx.z * scratch_ld; pl += blockIdx.z * scratch_ld; po += blockIdx.z * scratch_ld;
-  o_lat += blockIdx.z * scratch_ld;
+  pm += blockIdx.z * part_ld; pl += blockIdx.z * part_ld; po += blockIdx.z * part_ld;
+  o_lat += blockIdx.z * o_ld;
   const int h = blockIdx.x, c = blockIdx.y * 64 + threadIdx.x;
   float m = -INFINITY;
   for (int k = 0; k < chunks; ++k) m = fmaxf(m, pm[k * heads + h]);
@@ -428,7 +425,7 @@ extern "C" cudaError_t mirage_glm53_sparse_mla_rows_impl(const void* q, int rows
                       active);
   if (fma) {
     glm53_pdl::launch(attend, dim3(chunks, 1, rows), 256, 0, stream, q_lat, heads,
-                      static_cast<const __nv_bfloat16*>(latent), tokens, n, pm, pl, po, per_row);
+                      static_cast<const __nv_bfloat16*>(latent), tokens, n, pm, pl, po, per_row, per_row);
   } else {
     static bool attr = [] {
       return cudaFuncSetAttribute(attend_mma, cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -436,10 +433,10 @@ extern "C" cudaError_t mirage_glm53_sparse_mla_rows_impl(const void* q, int rows
     }();
     if (!attr) return cudaErrorInvalidValue;
     glm53_pdl::launch(attend_mma, dim3(chunks, 1, rows), 128, kMmaSmem, stream, q_lat, heads,
-                      static_cast<const __nv_bfloat16*>(latent), tokens, n, pm, pl, po, per_row, active);
+                      static_cast<const __nv_bfloat16*>(latent), tokens, n, pm, pl, po, per_row, per_row, active);
   }
   glm53_pdl::launch(combine_lat, dim3(heads, kLat / 64, rows), 64, 0, stream, pm, pl, po, chunks, heads, o_lat, per_row,
-                    active);
+                    per_row, active);
   auto* ob = static_cast<__nv_bfloat16*>(out);
   const long long out_ld = static_cast<long long>(heads) * kV;
   if (rows <= 4)
@@ -482,7 +479,6 @@ extern "C" cudaError_t mirage_glm53_sparse_mla_chunk(const void* q, int rows, in
   float* pm = q_lat + heads * kLat;
   float* pl = pm + chunks * heads;
   float* po = pl + chunks * heads;
-  float* o_lat = po + static_cast<size_t>(chunks) * heads * kLat;
   const auto* kvb = static_cast<const __nv_bfloat16*>(kv_b);
   const auto* qb = static_cast<const __nv_bfloat16*>(q);
   const long long q_ld = static_cast<long long>(heads) * kNope, lat_ld = static_cast<long long>(heads) * kLat;
@@ -499,22 +495,18 @@ extern "C" cudaError_t mirage_glm53_sparse_mla_chunk(const void* q, int rows, in
                     lat_ld, rows);
   for (int gi = 0; gi < groups; ++gi) {
     const int R = rows - 16 * gi < 16 ? rows - 16 * gi : 16;
-    cudaError_t e = cudaMemcpy2DAsync(q_lat, per_row * sizeof(float), q_lat_c + 16LL * gi * lat_ld, lat_ld * sizeof(float),
-                                      lat_ld * sizeof(float), R, cudaMemcpyDeviceToDevice, stream);
-    if (e != cudaSuccess) return e;
+    const float* ql_g = q_lat_c + 16LL * gi * lat_ld;
+    float* ol_g = o_lat_c + 16LL * gi * lat_ld;
     const int* tk = tokens + 16LL * gi * n;
     if (fma)
-      glm53_pdl::launch(attend, dim3(chunks, 1, R), 256, 0, stream, q_lat, heads,
-                        static_cast<const __nv_bfloat16*>(latent), tk, n, pm, pl, po, per_row);
+      glm53_pdl::launch(attend, dim3(chunks, 1, R), 256, 0, stream, ql_g, heads,
+                        static_cast<const __nv_bfloat16*>(latent), tk, n, pm, pl, po, lat_ld, per_row);
     else
-      glm53_pdl::launch(attend_mma, dim3(chunks, 1, R), 128, kMmaSmem, stream, q_lat, heads,
-                        static_cast<const __nv_bfloat16*>(latent), tk, n, pm, pl, po, per_row,
+      glm53_pdl::launch(attend_mma, dim3(chunks, 1, R), 128, kMmaSmem, stream, ql_g, heads,
+                        static_cast<const __nv_bfloat16*>(latent), tk, n, pm, pl, po, lat_ld, per_row,
                         static_cast<const int*>(nullptr));
-    glm53_pdl::launch(combine_lat, dim3(heads, kLat / 64, R), 64, 0, stream, pm, pl, po, chunks, heads, o_lat, per_row,
-                      static_cast<const int*>(nullptr));
-    e = cudaMemcpy2DAsync(o_lat_c + 16LL * gi * lat_ld, lat_ld * sizeof(float), o_lat, per_row * sizeof(float),
-                          lat_ld * sizeof(float), R, cudaMemcpyDeviceToDevice, stream);
-    if (e != cudaSuccess) return e;
+    glm53_pdl::launch(combine_lat, dim3(heads, kLat / 64, R), 64, 0, stream, pm, pl, po, chunks, heads, ol_g, per_row,
+                      lat_ld, static_cast<const int*>(nullptr));
   }
   glm53_pdl::launch(uv_proj_chunk, dim3(heads, kV / 32, groups), 256, 0, stream, o_lat_c, kvb, head0,
                     static_cast<__nv_bfloat16*>(out), out_ld, lat_ld, rows);

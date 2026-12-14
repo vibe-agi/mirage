@@ -2,6 +2,7 @@ CXX ?= c++
 NVCC ?= nvcc
 ARCH ?= sm_121a
 RDMA ?= ../../modules/tp2_serving
+CUDA_CORE ?= ../../modules/cuda_core
 GLM ?= ../../backends/glm53_flash
 CXXFLAGS ?= -O3 -std=c++20 -Wall -Wextra -Wpedantic -ffp-contract=off
 HEADERS = jangt.hpp moe.hpp ../ergo/ergo_safetensors.hpp
@@ -61,12 +62,12 @@ tp_gather.o: $(RDMA)/rdma_gather.cu $(wildcard $(RDMA)/rdma_*.hpp)
 k31_tp: tp_decode.cu prefix.cuh $(GLM)/include/mirage/backends/glm53_flash/media_core.h $(PREFIX_SHA_OBJ) tp_model.cuh tp_prefill.cuh cold_tensor.cuh tensor_expert.cuh cold.cuh cold_moe.cuh cold_projection.cuh cold_attention.cuh batch.cuh grouped.cuh dflash.cuh block.cuh $(GPU_HEADERS) tp_kda.o tp_span.o tp_gather.o
 	$(NVCC) $(TP_FLAGS) $(PREFIX_SHA_FLAG) $< $(PREFIX_SHA_OBJ) tp_kda.o tp_span.o tp_gather.o -lcublas -libverbs -lpthread -o $@
 
-V2_FLAGS = -O3 -std=c++20 -gencode arch=compute_$(ARCH:sm_%=%),code=$(ARCH) -DK31_CUDA -DK31_TENSOR -Werror all-warnings -Xcompiler=-fopenmp,-Wall,-Wextra,-Werror,-ffp-contract=off --default-stream per-thread -I$(GLM)/include -I$(RDMA)
+V2_FLAGS = -O3 -std=c++20 -gencode arch=compute_$(ARCH:sm_%=%),code=$(ARCH) -DK31_CUDA -DK31_TENSOR -Werror all-warnings -Xcompiler=-fopenmp,-Wall,-Wextra,-Werror,-ffp-contract=off --default-stream per-thread -I$(GLM)/include -I$(RDMA) -I$(CUDA_CORE)
 v2_gemv4.o: $(GLM)/cuda/gemv4.cu $(GLM)/include/mirage/backends/glm53_flash/gemv4.h $(GLM)/include/mirage/backends/glm53_flash/pdl.cuh
 	$(NVCC) $(V2_FLAGS) -c $< -o $@
 rdma_fabric.o: $(RDMA)/rdma_fabric.cu $(RDMA)/rdma_fabric.hpp $(wildcard $(RDMA)/rdma_*.hpp)
 	$(NVCC) $(V2_FLAGS) -c $< -o $@
-k31_v2: k31_v2.cu v2_kernels.cuh v2_dsa.cuh v2_dflash.cuh v2_prefill.cuh $(RDMA)/rdma_fabric.hpp $(HEADERS) $(GLM)/include/mirage/backends/glm53_flash/media_core.h $(GLM)/include/mirage/backends/glm53_flash/pdl.cuh $(GLM)/include/mirage/backends/glm53_flash/kda.h $(GLM)/include/mirage/backends/glm53_flash/gemv4.h $(wildcard $(RDMA)/rdma_*.hpp) $(PREFIX_SHA_OBJ) tp_kda.o tp_span.o v2_gemv4.o rdma_fabric.o
+k31_v2: k31_v2.cu v2_kernels.cuh v2_dsa.cuh v2_dflash.cuh v2_prefill.cuh $(RDMA)/rdma_fabric.hpp $(wildcard $(CUDA_CORE)/*.cuh) $(HEADERS) $(GLM)/include/mirage/backends/glm53_flash/media_core.h $(GLM)/include/mirage/backends/glm53_flash/pdl.cuh $(GLM)/include/mirage/backends/glm53_flash/kda.h $(GLM)/include/mirage/backends/glm53_flash/gemv4.h $(wildcard $(RDMA)/rdma_*.hpp) $(PREFIX_SHA_OBJ) tp_kda.o tp_span.o v2_gemv4.o rdma_fabric.o
 	$(NVCC) $(V2_FLAGS) $(PREFIX_SHA_FLAG) $< $(PREFIX_SHA_OBJ) tp_kda.o tp_span.o v2_gemv4.o rdma_fabric.o -lcublas -libverbs -lpthread -o $@
 k31_v2_repack: k31_v2_repack.cu $(HEADERS) $(wildcard $(RDMA)/rdma_*.hpp) tp_gather.o
 	$(NVCC) $(V2_FLAGS) $< tp_gather.o -libverbs -lpthread -o $@

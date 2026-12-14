@@ -5,7 +5,7 @@
 # failed link must not leave an old bin/glm_engine looking current).
 set -euo pipefail
 JSON=/opt/pytorch/pytorch/third_party/nlohmann/single_include
-FLAGS="-O3 -std=c++20 -gencode arch=compute_121a,code=sm_121a -lineinfo -Ibackend/include -Isampler/include -I$JSON"
+FLAGS="-O3 -std=c++20 -gencode arch=compute_121a,code=sm_121a -lineinfo -Ibackend/include -Icuda_core -Isampler/include -I$JSON"
 BUILD_JOBS="${BUILD_JOBS:-2}"
 mkdir -p bin
 pids=()

@@ -6,6 +6,9 @@
 #include "jangt.hpp"
 #include "moe.hpp"
 #include "rdma_fabric.hpp"
+#include "sm121_ptx.cuh"
+#include "dflash_core.cuh"
+#include "sparse_mla_core.cuh"
 #include "mirage/backends/glm53_flash/pdl.cuh"
 
 #include <cuda_bf16.h>
@@ -72,56 +75,20 @@ inline void ck(cudaError_t err, const char* what = "CUDA") {
 }
 
 // ---------------------------------------------------------------------------
-// Low-level SM121a PTX helpers (streaming L2 loads, BF16 MMA, warp reductions)
+// Low-level SM121a PTX helpers (shared via runtime/modules/cuda_core/sm121_ptx.cuh)
 // ---------------------------------------------------------------------------
 
 template <int Hint = 2>
 __device__ __forceinline__ uint4 ld_stream_v4(const void* p) {
-  uint4 v;
-  if constexpr (Hint == 2)
-    asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                 : "l"(p));
-  else if constexpr (Hint == 1)
-    asm volatile("ld.global.nc.L1::no_allocate.L2::128B.v4.u32 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                 : "l"(p));
-  else
-    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                 : "l"(p));
-  return v;
+  return mirage::cuda_core::ld_stream_v4<Hint>(p);
 }
 
-__device__ __forceinline__ uint32_t ld_stream_u32(const void* p) {
-  uint32_t v;
-  asm volatile("ld.global.nc.L1::no_allocate.u32 %0, [%1];\n" : "=r"(v) : "l"(p));
-  return v;
-}
-
-__device__ __forceinline__ void mma_bf16(float (&d)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3,
-                                         unsigned b0, unsigned b1) {
-  asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-}
-
-__device__ __forceinline__ void mma_f16(float (&d)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3,
-                                        unsigned b0, unsigned b1) {
-  asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-}
-
-__device__ __forceinline__ void mma_e4m3(float (&d)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3,
-                                         unsigned b0, unsigned b1) {
-  asm("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
-      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-}
+using mirage::cuda_core::ld_stream_u32;
+using mirage::cuda_core::mma_bf16;
+using mirage::cuda_core::mma_f16;
+using mirage::cuda_core::mma_e4m3;
+using mirage::cuda_core::ldmatrix_x2;
+using mirage::cuda_core::ldmatrix_x4_trans;
 
 __device__ __forceinline__ void mma_tf32(float (&d)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3,
                                          unsigned b0, unsigned b1) {
@@ -149,12 +116,7 @@ __device__ __forceinline__ __half2 jangt_decode_h2(unsigned state) {
                  *reinterpret_cast<const __half2*>(&b));
 }
 
-__device__ __forceinline__ float warp_sum(float v) {
-#pragma unroll
-  for (int off = 16; off > 0; off >>= 1)
-    v += __shfl_xor_sync(0xffffffffu, v, off);
-  return v;
-}
+__device__ __forceinline__ float warp_sum(float v) { return mirage::cuda_core::warp_sum_f32(v); }
 
 __device__ __forceinline__ float block_sum_128(float v) {
   __shared__ float sm[4];
@@ -629,13 +591,11 @@ k_rdma_reduce_and_attn_res_norm_pf(const BF* __restrict__ gathered, int rows,
 }
 
 __device__ __forceinline__ std::uint64_t v2_load_sys(const std::uint64_t* p) {
-  std::uint64_t v;
-  asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
-  return v;
+  return mirage::cuda_core::load_sys_u64(p);
 }
 
 __device__ __forceinline__ void v2_store_relaxed_sys(std::uint64_t* p, std::uint64_t v) {
-  asm volatile("st.relaxed.sys.global.u64 [%0], %1;" ::"l"(p), "l"(v) : "memory");
+  mirage::cuda_core::store_relaxed_sys_u64(p, v);
 }
 
 // Wave-6 7-CTA/Bank Fused RDMA Collect + Exact FP32 Rank-Order Sum + AttnRes P1!

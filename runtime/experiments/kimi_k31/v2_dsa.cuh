@@ -14,34 +14,15 @@
 
 namespace mirage::k31::v2 {
 
-__device__ __forceinline__ void ldmatrix_x2(unsigned& r0, unsigned& r1, const void* ptr) {
-  unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(ptr));
-  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
-               : "=r"(r0), "=r"(r1) : "r"(addr));
-}
-__device__ __forceinline__ void ldmatrix_x4_trans(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3,
-                                                  const void* ptr) {
-  unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(ptr));
-  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
-               : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(addr));
-}
-
-constexpr int kDcpBlock = 64;
-constexpr int kDcpCycle = kDcpBlock * kWorld;  // 256
+constexpr int kDcpBlock = mirage::cuda_core::kDcp4Block;
+constexpr int kDcpCycle = mirage::cuda_core::kDcp4Cycle;
 constexpr int kMaxDsaPos = 1 << 20;            // 1,048,576
 constexpr int kMaxLocalSlots = (kMaxDsaPos / kWorld);  // 262,144
 
-__host__ __device__ __forceinline__ int dcp_owner(int pos) { return (pos >> 6) & 3; }
-__host__ __device__ __forceinline__ int dcp_local_slot(int pos) {
-  return ((pos >> 8) << 6) | (pos & 63);
-}
+__host__ __device__ __forceinline__ int dcp_owner(int pos) { return mirage::cuda_core::dcp4_owner(pos); }
+__host__ __device__ __forceinline__ int dcp_local_slot(int pos) { return mirage::cuda_core::dcp4_local_slot(pos); }
 __host__ __device__ __forceinline__ int dcp_local_count(int total_tokens, int rank) {
-  int cycles = total_tokens >> 8;
-  int rem = total_tokens & 255;
-  int extra = rem - rank * kDcpBlock;
-  if (extra < 0) extra = 0;
-  if (extra > kDcpBlock) extra = kDcpBlock;
-  return (cycles << 6) + extra;
+  return mirage::cuda_core::dcp4_owned_count(total_tokens, rank);
 }
 __host__ __device__ __forceinline__ int dcp_or_global_count(int total_tokens, int rank) {
   return (rank < 0) ? total_tokens : dcp_local_count(total_tokens, rank);

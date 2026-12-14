@@ -540,6 +540,15 @@ struct Engine {
     return false;
 #endif
   }
+  bool fused_stage_want() const {
+#ifdef MIRAGE_HAVE_RDMA_FABRIC
+    if (!rg_fab) return false;
+    const char* v = std::getenv("MIRAGE_GLM53_FUSED_STAGE");
+    return !(v && v[0] == '0');
+#else
+    return false;
+#endif
+  }
   bool has_rg() const {
 #ifdef MIRAGE_HAVE_RDMA_FABRIC
     if (rg_fab) return true;
@@ -1571,13 +1580,17 @@ struct Engine {
     allgather_f32(partial, gathered, static_cast<size_t>(R) * c.H);
   }
   // Fused decode TP gather + exact rank-order FP32 sum + mHC post-block (eliminates own-copy & gathered bounce).
+  // When `already_staged == true`, the preceding producer (o_proj / moe_down_rows) already wrote `send_ring[slot]`
+  // and rang `doorbell` after `rg_fab->begin_fused(s)` (Phase B fused producer+stage).
   void gather_mhc_post(const void* res, const float* post_p, const float* comb_p, int R, void* out,
-                       const int* active) {
+                       const int* active, bool already_staged = false) {
 #ifdef MIRAGE_HAVE_RDMA_FABRIC
     if (rg_fab) {
-      const size_t row = static_cast<size_t>(c.H) * sizeof(float);
-      if (!rg_fab->gather_rows_begin_no_own(partial, static_cast<size_t>(R) * row, row, active, s))
-        throw std::runtime_error("rdma fabric mhc stage: " + rg_fab->failure());
+      if (!already_staged) {
+        const size_t row = static_cast<size_t>(c.H) * sizeof(float);
+        if (!rg_fab->gather_rows_begin_no_own(partial, static_cast<size_t>(R) * row, row, active, s))
+          throw std::runtime_error("rdma fabric mhc stage: " + rg_fab->failure());
+      }
       const auto v = rg_fab->dev_view();
       CK(mirage_glm53_mhc_post_rdma(
           partial, v.recv_ring, reinterpret_cast<const unsigned long long*>(v.flags),
@@ -1589,6 +1602,7 @@ struct Engine {
       return;
     }
 #endif
+    static_cast<void>(already_staged);
     gather_partials(R, active);
     CK(mirage_glm53_mhc_post_gathered(gathered, world, res, post_p, comb_p, R, c.H, out, active, s));
   }
@@ -1644,10 +1658,27 @@ struct Engine {
   }
 
   // ain (nullable): the R rows' normed input (fast prefill phase 2a's chunk-wide pre-block output); default a_in
-  void attention(const Layer& l, int R, bool verify, const void* ain = nullptr) {
+  void attention(const Layer& l, int R, bool verify, const void* ain = nullptr, bool fuse_rdma = false) {
     const int H = c.H;
     const void* a_in = ain ? ain : this->a_in;  // shadows the member: every read below takes these rows
     const int* active = verify && vtau > 0.0f ? vlimit : nullptr;  // rows past the drafter's cutoff: skipped
+    auto launch_o_proj = [&](const void* in_p, int in_k) {
+#ifdef MIRAGE_HAVE_RDMA_FABRIC
+      if (fuse_rdma && rg_fab) {
+        if (!rg_fab->begin_fused(s)) throw std::runtime_error("rdma fabric o_proj begin: " + rg_fab->failure());
+        const auto v = rg_fab->dev_view();
+        CK(mirage_glm53_w8a16_gemv_rdma_stage(
+            in_p, in_k, R, in_k, l.o_proj, nullptr, l.o_s, H, partial, H, v.send_ring,
+            reinterpret_cast<unsigned long long*>(v.sizes), reinterpret_cast<unsigned long long*>(v.doorbell),
+            reinterpret_cast<const unsigned long long*>(v.sent), reinterpret_cast<unsigned long long*>(v.seq_mut),
+            reinterpret_cast<const unsigned long long*>(v.abort_word), v.staged, v.slots,
+            static_cast<unsigned long long>(v.max_bytes), active, s));
+        return;
+      }
+#endif
+      static_cast<void>(fuse_rdma);
+      CK(mirage_glm53_w8a16_gemv(in_p, in_k, R, in_k, l.o_proj, nullptr, l.o_s, H, partial, H, 1, s));
+    };
     if (l.kda) {
       const int n = c.kh * c.kd;  // 2048 channels per q / k / v
       // this step's inputs go to the layer's "new" rows; the pending rows (accepted, not yet in the states) replay
@@ -1668,7 +1699,7 @@ struct Engine {
                                          c.lower, l.rec_state, core, n, n_pend, R, commit_all, active, s));
       CK(mirage_glm53_w8a16_gemv(tmp3, 128, R, 128, l.g_b, nullptr, l.g_b_s, n, tmp5, n, 0, s));
       CK(mirage_glm53_gated_rmsnorm_rows(core, tmp5, l.o_norm, c.rms_eps, normed, c.kh, R, s));
-      CK(mirage_glm53_w8a16_gemv(normed, n, R, n, l.o_proj, nullptr, l.o_s, H, partial, H, 1, s));
+      launch_o_proj(normed, n);
       return;
     }
     // DSA: q / latent, the replicated indexer, sparse NoPE MLA over each row's selected tokens
@@ -1696,11 +1727,25 @@ struct Engine {
                                           topk, active, s));
     CK(mirage_glm53_sparse_mla_rows(q_bf, R, c.mla_h, l.kv_b16, 0, l.latent, topk, c.idx_topk + 3, mla_scratch, att,
                                     active, s));
-    CK(mirage_glm53_w8a16_gemv(att, c.mla_h * 256, R, c.mla_h * 256, l.o_proj, nullptr, l.o_s, H, partial, H, 1, s));
+    launch_o_proj(att, c.mla_h * 256);
   }
 
-  void ffn(const Layer& l, int R, const int* active) {
+  void ffn(const Layer& l, int R, const int* active, bool fuse_rdma = false) {
     if (l.dense) {  // the dense FFN as the fixed one-slot table (the shared slot, weight 1 for every row)
+#ifdef MIRAGE_HAVE_RDMA_FABRIC
+      if (fuse_rdma && rg_fab) {
+        if (!rg_fab->begin_fused(s)) throw std::runtime_error("rdma fabric dense begin: " + rg_fab->failure());
+        const auto v = rg_fab->dev_view();
+        CK(mirage_glm53_moe_rows_rdma_stage(
+            f_in, R, 1, dense_slot_expert, dense_slot_w, dense_nslots, nullptr, nullptr, nullptr, 1, c.i_dense, c.H,
+            l.gate_up, l.down, l.sh_scales, 0, c.limit, hq, partial, v.send_ring,
+            reinterpret_cast<unsigned long long*>(v.sizes), reinterpret_cast<unsigned long long*>(v.doorbell),
+            reinterpret_cast<const unsigned long long*>(v.sent), reinterpret_cast<unsigned long long*>(v.seq_mut),
+            reinterpret_cast<const unsigned long long*>(v.abort_word), v.staged, v.slots,
+            static_cast<unsigned long long>(v.max_bytes), active, s));
+        return;
+      }
+#endif
       CK(mirage_glm53_moe_rows(f_in, R, 1, dense_slot_expert, dense_slot_w, dense_nslots, nullptr, nullptr, nullptr, 1,
                                c.i_dense, c.H, l.gate_up, l.down, l.sh_scales, 0, c.limit, hq, partial, s));
       return;
@@ -1713,6 +1758,21 @@ struct Engine {
                                    l.s_gu, l.q_dn, l.s_dn, l.gs4, c.experts, c.i_moe, c.H, c.limit, h16, partial, s));
       return;
     }
+#ifdef MIRAGE_HAVE_RDMA_FABRIC
+    if (fuse_rdma && rg_fab) {
+      if (!rg_fab->begin_fused(s)) throw std::runtime_error("rdma fabric moe begin: " + rg_fab->failure());
+      const auto v = rg_fab->dev_view();
+      CK(mirage_glm53_moe_rows_rdma_stage(
+          f_in, R, std::min(R * c.top_k, c.experts) + 1, slot_expert, slot_w, nslots, l.ex_gu, l.ex_dn, l.ex_scales,
+          c.experts, c.i_moe, c.H, l.sh_gu, l.sh_dn, l.sh_scales, collapse ? 1 : 0, c.limit, hq, partial, v.send_ring,
+          reinterpret_cast<unsigned long long*>(v.sizes), reinterpret_cast<unsigned long long*>(v.doorbell),
+          reinterpret_cast<const unsigned long long*>(v.sent), reinterpret_cast<unsigned long long*>(v.seq_mut),
+          reinterpret_cast<const unsigned long long*>(v.abort_word), v.staged, v.slots,
+          static_cast<unsigned long long>(v.max_bytes), active, s));
+      return;
+    }
+#endif
+    static_cast<void>(fuse_rdma);
     CK(mirage_glm53_moe_rows(f_in, R, std::min(R * c.top_k, c.experts) + 1, slot_expert, slot_w, nslots, l.ex_gu,
                              l.ex_dn, l.ex_scales, c.experts, c.i_moe, c.H, l.sh_gu, l.sh_dn, l.sh_scales,
                              collapse ? 1 : 0, c.limit, hq, partial, s));
@@ -1854,19 +1914,21 @@ struct Engine {
     int* tok = R == 1 ? state : state + 8;
     const int* active = verify && vtau > 0.0f ? vlimit : nullptr;  // the drafter's cutoff of this verify's rows
     CK(mirage_glm53_embed_rows_media(embed, media_slab, tok, R, H, c.HC, streams, s));
+    const bool fuse_attn = fused_stage_want();
     for (int li = 0; li < c.layers; ++li) {
       const Layer& l = L[li];
+      const bool fuse_ffn = fuse_attn && (l.dense || !nvfp4);
       CK(mirage_glm53_mhc_pre_norm_rows(streams, R, H, l.hc_attn_fn, l.hc_attn_base, l.hc_attn_scale, c.rms_eps,
                                         c.hc_eps, c.iters, l.in_ln, c.rms_eps, mhc_partials, post, comb, a_in, active,
                                         s));
-      attention(l, R, verify);
+      attention(l, R, verify, nullptr, fuse_attn);
       prefetch_ffn(l);
-      gather_mhc_post(streams, post, comb, R, mid, active);
+      gather_mhc_post(streams, post, comb, R, mid, active, fuse_attn);
       CK(mirage_glm53_mhc_pre_norm_rows(mid, R, H, l.hc_ffn_fn, l.hc_ffn_base, l.hc_ffn_scale, c.rms_eps, c.hc_eps,
                                         c.iters, l.post_ln, c.rms_eps, mhc_partials, post2, comb2, f_in, active, s));
-      ffn(l, R, active);
+      ffn(l, R, active, fuse_ffn);
       if (li + 1 < c.layers) prefetch_attn(L[li + 1]);
-      gather_mhc_post(mid, post2, comb2, R, streams, active);
+      gather_mhc_post(mid, post2, comb2, R, streams, active, fuse_ffn);
       if (dbg_streams)
         CK(cudaMemcpyAsync(boff(dbg_streams, static_cast<size_t>(li) * kRows * c.HC * H * 2), streams,
                            static_cast<size_t>(R) * c.HC * H * 2, cudaMemcpyDeviceToDevice, s));

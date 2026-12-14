@@ -21,6 +21,8 @@
 #include "mirage/backends/glm53_flash/fp4moe.h"
 #include "mirage/backends/glm53_flash/fp8t.h"
 #include "mirage/backends/glm53_flash/moe_gemm.h"
+#include "moe_expert_loop.cuh"
+#include "sm121_ptx.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -34,26 +36,12 @@ namespace {
 constexpr int kWarps = 4;
 constexpr int kMaxSlots = 129;
 
-__device__ __forceinline__ uint4 load_stream(const void* p) {
-  uint4 v;
-  asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];\n"
-               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
-  return v;
-}
-
-__device__ __forceinline__ unsigned load_stream_u32(const void* p) {
-  unsigned v;
-  asm volatile("ld.global.nc.L1::no_allocate.u32 %0, [%1];\n" : "=r"(v) : "l"(p));
-  return v;
-}
-
-__device__ __forceinline__ void mma_f16(float (&d)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3,
-                                        unsigned b0, unsigned b1) {
-  asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-}
+using mirage::cuda_core::bf16r;
+using mirage::cuda_core::ld_l2_u32;
+using mirage::cuda_core::ld_l2_v4;
+using mirage::cuda_core::mma_f16;
+__device__ __forceinline__ uint4 load_stream(const void* p) { return mirage::cuda_core::ld_stream_v4<0>(p); }
+__device__ __forceinline__ unsigned load_stream_u32(const void* p) { return mirage::cuda_core::ld_stream_u32(p); }
 
 // Four E2M1 values (16 bits; byte 0 -> lo, byte 1 -> hi; in each byte the low nibble -> the low half) -> 2 FP16x2.
 __device__ __forceinline__ void e2m1x4_to_f16x2(unsigned short v, unsigned& lo, unsigned& hi) {
@@ -80,8 +68,6 @@ __device__ __forceinline__ unsigned bf16x2_to_f16x2(unsigned v) {
   asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo));
   return r;
 }
-
-__device__ __forceinline__ float bf16r(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
 
 // The lane's 64 activations of one chunk (BF16 at p) -> 32 FP16x2 (a[m] = values 2m, 2m + 1).
 __device__ __forceinline__ void load_act64(const __nv_bfloat16* p, bool live, unsigned (&a)[32]) {
@@ -600,6 +586,241 @@ __global__ void __launch_bounds__(kWarps * 32) fp4_down_groups(
   if (live1) { acc_out[r1 + col] = acc[2]; acc_out[r1 + col + 1] = acc[3]; }
 }
 
+// Phase B L2-resident NVFP4 expert-loop grouped kernels (cuda_core/moe_expert_loop.cuh):
+// Load NVFP4 weights & block scales ONCE per BG=4 groups via L2-cached loads AND dequantize E2M1 -> FP16x2 ONCE
+// per MMA step across all BG groups in registers (0 spills, exact per-(token, expert) MMA order).
+constexpr int kFp4EloopMaxGrp = 16;
+
+template <int BG>
+__global__ void __launch_bounds__(kWarps * 32) fp4_gate_up_eloop(
+    const __nv_bfloat16* __restrict__ x, const int* __restrict__ group_expert, const int* __restrict__ perm_token,
+    const int* __restrict__ ngroups, const std::uint8_t* __restrict__ q_gu, const std::uint8_t* __restrict__ s_gu,
+    const float* __restrict__ gs, int experts, int inter, int hidden, float limit, __half* __restrict__ h_out) {
+  glm53_pdl::wait();
+  mirage::cuda_core::MoeExpertTile tile{};
+  if (!mirage::cuda_core::moe_elect_expert_tile(static_cast<int>(blockIdx.y), group_expert, ngroups, kFp4EloopMaxGrp,
+                                                tile))
+    return;
+  __shared__ uint4 xs[BG][16 * 32];
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int n0 = (blockIdx.x * kWarps + warp) * 8;
+  const bool active = n0 < inter;
+  const int e = tile.expert < 0 ? experts : tile.expert;
+  const int gr = lane / 4, qd = lane % 4;
+  const int nr = active ? n0 : 0;
+  const long long qrow = hidden / 2, srow = hidden / 16;
+  const std::uint8_t* qe = q_gu + static_cast<long long>(e) * 2 * inter * qrow;
+  const std::uint8_t* se = s_gu + static_cast<long long>(e) * 2 * inter * srow;
+  const std::uint8_t* gq = qe + (nr + gr) * qrow + 32 * qd;
+  const std::uint8_t* uq = qe + (inter + nr + gr) * qrow + 32 * qd;
+  const std::uint8_t* gs_p = se + (nr + gr) * srow + 4 * qd;
+  const std::uint8_t* us_p = se + (inter + nr + gr) * srow + 4 * qd;
+  const float gsg = gs[e], gsu = gs[(experts + 1) + e];
+  for (int g0 = tile.g_start; g0 < tile.g_end; g0 += BG) {
+    const int ng = (tile.g_end - g0 < BG) ? (tile.g_end - g0) : BG;
+    unsigned live_mask = 0u;
+#pragma unroll
+    for (int b = 0; b < BG; ++b) {
+      if (b < ng) {
+        const int g = g0 + b;
+        if (perm_token[g * 16 + gr] >= 0) live_mask |= (1u << b);
+        if (perm_token[g * 16 + gr + 8] >= 0) live_mask |= (1u << (BG + b));
+      }
+    }
+    float ag[BG][4], au[BG][4];
+#pragma unroll
+    for (int b = 0; b < BG; ++b) {
+      ag[b][0] = ag[b][1] = ag[b][2] = ag[b][3] = 0.0f;
+      au[b][0] = au[b][1] = au[b][2] = au[b][3] = 0.0f;
+    }
+    for (int c = 0; c < hidden; c += 256) {
+      uint4 g0v = make_uint4(0, 0, 0, 0), g1v = g0v, u0v = g0v, u1v = g0v;
+      unsigned gsc = 0, usc = 0;
+      if (active) {
+        const int nb = c / 2, ns = c / 16;
+        g0v = ld_l2_v4(gq + nb); g1v = ld_l2_v4(gq + nb + 16);
+        u0v = ld_l2_v4(uq + nb); u1v = ld_l2_v4(uq + nb + 16);
+        gsc = ld_l2_u32(gs_p + ns); usc = ld_l2_u32(us_p + ns);
+      }
+#pragma unroll
+      for (int b = 0; b < BG; ++b) {
+        if (b < ng) {
+          const int g = g0 + b;
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            const int k = static_cast<int>(threadIdx.x) + kWarps * 32 * i, r = k >> 5, u = k & 31;
+            const int tok = perm_token[g * 16 + r];
+            uint4 ev = make_uint4(0, 0, 0, 0);
+            if (tok >= 0) {
+              const uint4 raw = __ldg(reinterpret_cast<const uint4*>(
+                  x + static_cast<long long>(tok) * hidden + c + 8 * u));
+              ev.x = bf16x2_to_f16x2(raw.x);
+              ev.y = bf16x2_to_f16x2(raw.y);
+              ev.z = bf16x2_to_f16x2(raw.z);
+              ev.w = bf16x2_to_f16x2(raw.w);
+            }
+            xs[b][fp4_stage_slot(r, u)] = ev;
+          }
+        }
+      }
+      __syncthreads();
+      if (active) {
+        const unsigned gs01 = e4m3x2_to_f16x2(gsc & 0xffffU), gs23 = e4m3x2_to_f16x2(gsc >> 16);
+        const unsigned gsb[4] = {__byte_perm(gs01, 0, 0x1010), __byte_perm(gs01, 0, 0x3232),
+                                 __byte_perm(gs23, 0, 0x1010), __byte_perm(gs23, 0, 0x3232)};
+        const unsigned us01 = e4m3x2_to_f16x2(usc & 0xffffU), us23 = e4m3x2_to_f16x2(usc >> 16);
+        const unsigned usb[4] = {__byte_perm(us01, 0, 0x1010), __byte_perm(us01, 0, 0x3232),
+                                 __byte_perm(us23, 0, 0x1010), __byte_perm(us23, 0, 0x3232)};
+        const unsigned gw[8] = {g0v.x, g0v.y, g0v.z, g0v.w, g1v.x, g1v.y, g1v.z, g1v.w};
+        const unsigned uw[8] = {u0v.x, u0v.y, u0v.z, u0v.w, u1v.x, u1v.y, u1v.z, u1v.w};
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+          unsigned gb0, gb1, gb2, gb3, ub0, ub1, ub2, ub3;
+          e2m1x4_to_f16x2(static_cast<unsigned short>(gw[t] & 0xffffU), gb0, gb1);
+          e2m1x4_to_f16x2(static_cast<unsigned short>(gw[t] >> 16), gb2, gb3);
+          e2m1x4_to_f16x2(static_cast<unsigned short>(uw[t] & 0xffffU), ub0, ub1);
+          e2m1x4_to_f16x2(static_cast<unsigned short>(uw[t] >> 16), ub2, ub3);
+          const unsigned sbg = gsb[t / 2], sbu = usb[t / 2];
+          gb0 = hmul2u(gb0, sbg); gb1 = hmul2u(gb1, sbg);
+          gb2 = hmul2u(gb2, sbg); gb3 = hmul2u(gb3, sbg);
+          ub0 = hmul2u(ub0, sbu); ub1 = hmul2u(ub1, sbu);
+          ub2 = hmul2u(ub2, sbu); ub3 = hmul2u(ub3, sbu);
+          const int sl0 = fp4_stage_slot(gr, 8 * qd + t);
+          const int sl1 = fp4_stage_slot(gr + 8, 8 * qd + t);
+#pragma unroll
+          for (int b = 0; b < BG; ++b) {
+            if (b < ng) {
+              const uint4 v0 = xs[b][sl0];
+              const uint4 v1 = xs[b][sl1];
+              mma_f16(ag[b], v0.x, v1.x, v0.y, v1.y, gb0, gb1);
+              mma_f16(ag[b], v0.z, v1.z, v0.w, v1.w, gb2, gb3);
+              mma_f16(au[b], v0.x, v1.x, v0.y, v1.y, ub0, ub1);
+              mma_f16(au[b], v0.z, v1.z, v0.w, v1.w, ub2, ub3);
+            }
+          }
+        }
+      }
+      __syncthreads();
+    }
+    if (active) {
+#pragma unroll
+      for (int b = 0; b < BG; ++b) {
+        if (b < ng) {
+          const long long g = g0 + b;
+          const bool l0 = (live_mask >> b) & 1u;
+          const bool l1 = (live_mask >> (BG + b)) & 1u;
+#pragma unroll
+          for (int half = 0; half < 2; ++half) {
+            if (!(half ? l1 : l0)) continue;
+            const int r = gr + 8 * half;
+#pragma unroll
+            for (int t = 0; t < 2; ++t) {
+              const float gv = fminf(bf16r(ag[b][2 * half + t] * gsg), limit);
+              const float u = fminf(fmaxf(bf16r(au[b][2 * half + t] * gsu), -limit), limit);
+              const float h = bf16r(bf16r(gv / (1.0f + expf(-gv))) * u);
+              h_out[(g * 16 + r) * inter + n0 + 2 * qd + t] = __float2half_rn(h);
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+template <int BG>
+__global__ void __launch_bounds__(kWarps * 32) fp4_down_eloop(
+    const __half* __restrict__ h, const int* __restrict__ group_expert, const int* __restrict__ perm_token,
+    const int* __restrict__ ngroups, const std::uint8_t* __restrict__ q_dn, const std::uint8_t* __restrict__ s_dn,
+    int experts, int inter, int hidden, float* __restrict__ acc_out) {
+  glm53_pdl::wait();
+  mirage::cuda_core::MoeExpertTile tile{};
+  if (!mirage::cuda_core::moe_elect_expert_tile(static_cast<int>(blockIdx.y), group_expert, ngroups, kFp4EloopMaxGrp,
+                                                tile))
+    return;
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int c0 = (blockIdx.x * kWarps + warp) * 8;
+  if (c0 >= hidden) return;
+  const int e = tile.expert < 0 ? experts : tile.expert;
+  const int gr = lane / 4, qd = lane % 4;
+  const long long qrow = inter / 2, srow = inter / 16;
+  const std::uint8_t* wq = q_dn + (static_cast<long long>(e) * hidden + c0 + gr) * qrow + 32 * qd;
+  const std::uint8_t* ws = s_dn + (static_cast<long long>(e) * hidden + c0 + gr) * srow + 4 * qd;
+  const uint4 z = make_uint4(0, 0, 0, 0);
+  const int col = c0 + 2 * qd;
+  for (int g0 = tile.g_start; g0 < tile.g_end; g0 += BG) {
+    const int ng = (tile.g_end - g0 < BG) ? (tile.g_end - g0) : BG;
+    unsigned live_mask = 0u;
+#pragma unroll
+    for (int b = 0; b < BG; ++b) {
+      if (b < ng) {
+        const int g = g0 + b;
+        if (perm_token[g * 16 + gr] >= 0) live_mask |= (1u << b);
+        if (perm_token[g * 16 + gr + 8] >= 0) live_mask |= (1u << (BG + b));
+      }
+    }
+    float acc[BG][4];
+#pragma unroll
+    for (int b = 0; b < BG; ++b) acc[b][0] = acc[b][1] = acc[b][2] = acc[b][3] = 0.0f;
+    uint4 w0 = ld_l2_v4(wq), w1 = ld_l2_v4(wq + 16);
+    unsigned s0 = ld_l2_u32(ws);
+    for (int c = 0; c < inter; c += 256) {
+      uint4 nw0 = z, nw1 = z;
+      unsigned ns0 = 0;
+      if (c + 256 < inter) {
+        nw0 = ld_l2_v4(wq + (c + 256) / 2);
+        nw1 = ld_l2_v4(wq + (c + 256) / 2 + 16);
+        ns0 = ld_l2_u32(ws + (c + 256) / 16);
+      }
+      const unsigned s01 = e4m3x2_to_f16x2(s0 & 0xffffU), s23 = e4m3x2_to_f16x2(s0 >> 16);
+      const unsigned sb[4] = {__byte_perm(s01, 0, 0x1010), __byte_perm(s01, 0, 0x3232),
+                              __byte_perm(s23, 0, 0x1010), __byte_perm(s23, 0, 0x3232)};
+      const unsigned ww[8] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+#pragma unroll
+      for (int t = 0; t < 8; ++t) {
+        unsigned b0, b1, b2, b3;
+        e2m1x4_to_f16x2(static_cast<unsigned short>(ww[t] & 0xffffU), b0, b1);
+        e2m1x4_to_f16x2(static_cast<unsigned short>(ww[t] >> 16), b2, b3);
+        const unsigned sc = sb[t / 2];
+        b0 = hmul2u(b0, sc); b1 = hmul2u(b1, sc);
+        b2 = hmul2u(b2, sc); b3 = hmul2u(b3, sc);
+#pragma unroll
+        for (int b = 0; b < BG; ++b) {
+          if (b < ng) {
+            const long long g = g0 + b;
+            const bool l0 = (live_mask >> b) & 1u;
+            const bool l1 = (live_mask >> (BG + b)) & 1u;
+            const uint4 v0 = l0 ? __ldg(reinterpret_cast<const uint4*>(
+                                      h + (g * 16 + gr) * inter + 64 * qd + c + 8 * t))
+                                : z;
+            const uint4 v1 = l1 ? __ldg(reinterpret_cast<const uint4*>(
+                                      h + (g * 16 + gr + 8) * inter + 64 * qd + c + 8 * t))
+                                : z;
+            mma_f16(acc[b], v0.x, v1.x, v0.y, v1.y, b0, b1);
+            mma_f16(acc[b], v0.z, v1.z, v0.w, v1.w, b2, b3);
+          }
+        }
+      }
+      w0 = nw0; w1 = nw1; s0 = ns0;
+    }
+#pragma unroll
+    for (int b = 0; b < BG; ++b) {
+      if (b < ng) {
+        const long long g = g0 + b;
+        if ((live_mask >> b) & 1u) {
+          const long long r0 = (g * 16 + gr) * hidden;
+          acc_out[r0 + col] = acc[b][0];
+          acc_out[r0 + col + 1] = acc[b][1];
+        }
+        if ((live_mask >> (BG + b)) & 1u) {
+          const long long r1 = (g * 16 + gr + 8) * hidden;
+          acc_out[r1 + col] = acc[b][2];
+          acc_out[r1 + col + 1] = acc[b][3];
+        }
+      }
+    }
+  }
+}
+
 // ------------------------------------------------------------------------------------------------ quantization
 // |E4M3| order = the order of (byte & 0x7f) (0x7f is NaN, absent from weights): the amax byte, then decoded.
 __device__ __forceinline__ float e4m3_to_f(unsigned b) {
@@ -824,11 +1045,19 @@ cudaError_t mirage_glm53_moe_gemm_fp4(const void* x, int rows, int top_k, int ma
   const auto* qd = static_cast<const std::uint8_t*>(q_dn);
   const auto* sd = static_cast<const std::uint8_t*>(s_dn);
   auto* hs = static_cast<__half*>(h_scratch);
-  glm53_pdl::launch(fp4_gate_up_groups, dim3(inter / (8 * kWarps), max_groups), kWarps * 32, 0, stream, xg,
-                    group_expert, perm_token, ngroups, qg, sg, gs, experts, inter, hidden, limit, hs);
-  glm53_pdl::launch(fp4_down_groups, dim3(hidden / (8 * kWarps), max_groups), kWarps * 32, 0, stream,
-                    static_cast<const __half*>(hs), group_expert, perm_token, ngroups, qd, sd, experts, inter, hidden,
-                    acc_scratch);
+  if (mirage_glm53_moe_eloop()) {
+    glm53_pdl::launch(fp4_gate_up_eloop<4>, dim3(inter / (8 * kWarps), max_groups), kWarps * 32, 0, stream, xg,
+                      group_expert, perm_token, ngroups, qg, sg, gs, experts, inter, hidden, limit, hs);
+    glm53_pdl::launch(fp4_down_eloop<4>, dim3(hidden / (8 * kWarps), max_groups), kWarps * 32, 0, stream,
+                      static_cast<const __half*>(hs), group_expert, perm_token, ngroups, qd, sd, experts, inter, hidden,
+                      acc_scratch);
+  } else {
+    glm53_pdl::launch(fp4_gate_up_groups, dim3(inter / (8 * kWarps), max_groups), kWarps * 32, 0, stream, xg,
+                      group_expert, perm_token, ngroups, qg, sg, gs, experts, inter, hidden, limit, hs);
+    glm53_pdl::launch(fp4_down_groups, dim3(hidden / (8 * kWarps), max_groups), kWarps * 32, 0, stream,
+                      static_cast<const __half*>(hs), group_expert, perm_token, ngroups, qd, sd, experts, inter, hidden,
+                      acc_scratch);
+  }
   const cudaError_t e = cudaGetLastError();
   if (e != cudaSuccess) return e;
   return mirage_glm53_moe_gemm_combine(acc_scratch, rows, top_k, combine_pos, combine_coef, hidden, out, stream);

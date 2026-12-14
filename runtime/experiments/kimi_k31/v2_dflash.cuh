@@ -117,7 +117,7 @@ k_draft_ring_write(const BF* __restrict__ kv_in, BF* __restrict__ ring,
   const int lim = d_limit ? min(count, *d_limit) : count;
   if (r >= lim) return;
   const int pos = (d_pos ? *d_pos : pos_literal) + r;
-  const int slot = pos & (kDraftWindow - 1);
+  const int slot = mirage::cuda_core::dflash_ring_slot(pos, kDraftWindow);
   const BF* src = kv_in + static_cast<size_t>(r) * kKvWidth;
   BF* dst = ring + static_cast<size_t>(slot) * kKvWidth;
   for (int i = threadIdx.x * 8; i < kKvWidth; i += 256 * 8)

@@ -31,4 +31,21 @@ cudaError_t mirage_glm53_moe_rows(const void* x, int rows, int max_slots, const 
                                   int experts, int inter, int hidden, const void* shared_gate_up,
                                   const void* shared_down, const float* shared_scales, int collapse, float limit,
                                   void* hq_scratch, float* out, cudaStream_t stream);
+
+// Phase B fused producer+RDMA-stage variants (cuda_core/sm121_ptx.cuh): write FP32 output directly to BOTH `y`/`out`
+// (own rank partial) AND RdmaFabric `send_ring[slot]` (for active rows) and ring `doorbell` on the last tile,
+// eliminating the standalone `k_fabric_stage_gather` launch & DRAM roundtrip while staying 100% bit-exact.
+cudaError_t mirage_glm53_w8a16_gemv_rdma_stage(
+    const void* x, long long ldx, int rows, int k, const void* w, const float* row_scale, float scale, int n, void* y,
+    long long ldy, char* send_ring, unsigned long long* sizes, unsigned long long* doorbell,
+    const unsigned long long* sent, unsigned long long* seq, const unsigned long long* abort_word, unsigned* staged,
+    unsigned slots, unsigned long long max_bytes, const int* active, cudaStream_t stream);
+
+cudaError_t mirage_glm53_moe_rows_rdma_stage(
+    const void* x, int rows, int max_slots, const int* slot_expert, const float* slot_w, const int* nslots,
+    const void* gate_up, const void* down, const float* scales, int experts, int inter, int hidden,
+    const void* shared_gate_up, const void* shared_down, const float* shared_scales, int collapse, float limit,
+    void* hq_scratch, float* out, char* send_ring, unsigned long long* sizes, unsigned long long* doorbell,
+    const unsigned long long* sent, unsigned long long* seq, const unsigned long long* abort_word, unsigned* staged,
+    unsigned slots, unsigned long long max_bytes, const int* active, cudaStream_t stream);
 }

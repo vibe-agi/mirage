@@ -21,6 +21,7 @@
 //   selector_walk    greedy chain: v = bf16(A[prev] * hp[s]), S[c] = U[s][c] + bf16(v . Bk[cand[s][c]]), first max
 #include "mirage/backends/glm53_flash/dflash.h"
 #include "mirage/backends/glm53_flash/pdl.cuh"
+#include "dflash_core.cuh"
 
 #include <cuda_bf16.h>
 
@@ -235,6 +236,88 @@ __global__ void __launch_bounds__(128) draft_attn_part(const bf16* __restrict__ 
   }
 }
 
+// Phase B shared-KV GQA draft attention (cuda_core/dflash_core.cuh):
+// Grid (kh, max_chunks), 256 threads = 4 parallel sub-groups of 64 threads (one per GQA Q-head for gqa == 4).
+// Loads K/V chunk ONCE into shared memory (4x fewer KV DRAM reads & CTAs), keeps all 256 threads busy during QK,
+// and skips po zero-writes on empty chunks (combine handles mc == -INFINITY with exact sign preservation).
+__global__ void __launch_bounds__(256) draft_attn_part_gqa4(const bf16* __restrict__ q, int rows, int qh, int kh,
+                                                            const int* __restrict__ state, int window, int ring,
+                                                            int layer, const bf16* __restrict__ kring,
+                                                            const bf16* __restrict__ vring, int max_chunks,
+                                                            float* __restrict__ pm, float* __restrict__ pl,
+                                                            float* __restrict__ po) {
+  glm53_pdl::wait();
+  __shared__ bf16 ks[kChunkK][kHd + 8];
+  __shared__ bf16 vs[kChunkK][kHd + 8];
+  __shared__ float qf[4][kHd];
+  __shared__ float p[4][kChunkK];
+  __shared__ float red[4][2];
+  const int e = blockIdx.x, chunk = blockIdx.y;
+  const int h0 = e * 4;
+  const int pos0 = state[1];
+  const int first = pos0 > window ? pos0 - window : 0, last = pos0 + rows;
+  const int k0 = first + chunk * kChunkK;
+  const int nk = min(kChunkK, last - k0);
+  if (nk <= 0) {
+    const int tot = rows * 4;
+    for (int i = threadIdx.x; i < tot; i += blockDim.x) {
+      const int r = i >> 2, h = h0 + (i & 3);
+      const long long idx = (static_cast<long long>(r) * qh + h) * max_chunks + chunk;
+      pm[idx] = -INFINITY;
+      pl[idx] = 0.0f;
+    }
+    return;
+  }
+  for (int i = threadIdx.x; i < nk * (kHd / 8); i += blockDim.x) {
+    const int t = i / (kHd / 8), c8 = i % (kHd / 8);
+    const long long slot =
+        ((static_cast<long long>(layer) * ring + mirage::cuda_core::dflash_ring_slot(k0 + t, ring)) * kh + e) * kHd;
+    *reinterpret_cast<uint4*>(&ks[t][8 * c8]) = *reinterpret_cast<const uint4*>(kring + slot + 8 * c8);
+    *reinterpret_cast<uint4*>(&vs[t][8 * c8]) = *reinterpret_cast<const uint4*>(vring + slot + 8 * c8);
+  }
+  const int sub = threadIdx.x >> 6;        // 0..3 -> GQA head offset
+  const int tid = threadIdx.x & 63;        // 0..63 -> key slot (QK) & dim pair (V)
+  const int w_in_sub = tid >> 5;           // 0..1
+  const int lane = tid & 31;               // 0..31
+  const int h = h0 + sub;
+  constexpr float kScale = 0.08838834764831845f;  // 1 / sqrt(128)
+  for (int r = 0; r < rows; ++r) {
+    __syncthreads();
+    const long long qbase = (static_cast<long long>(r) * qh + h) * kHd;
+    qf[sub][tid] = f(q[qbase + tid]);
+    qf[sub][tid + 64] = f(q[qbase + tid + 64]);
+    __syncthreads();
+    float s = -INFINITY;
+    if (tid < nk) {
+      float acc = 0.0f;
+#pragma unroll 8
+      for (int d = 0; d < kHd; ++d) acc = fmaf(qf[sub][d], f(ks[tid][d]), acc);
+      s = acc * kScale;
+    }
+    float m = mirage::cuda_core::warp_max_f32(s);
+    if (lane == 0) red[sub][w_in_sub] = m;
+    __syncthreads();
+    m = fmaxf(red[sub][0], red[sub][1]);
+    const float ev = tid < nk ? expf(s - m) : 0.0f;
+    p[sub][tid] = ev;
+    float l = mirage::cuda_core::warp_sum_f32(ev);
+    __syncthreads();
+    if (lane == 0) red[sub][w_in_sub] = l;
+    __syncthreads();
+    l = red[sub][0] + red[sub][1];
+    float o0 = 0.0f, o1 = 0.0f;
+    for (int t = 0; t < nk; ++t) {
+      const float pt = p[sub][t];
+      o0 = fmaf(pt, f(vs[t][tid]), o0);
+      o1 = fmaf(pt, f(vs[t][tid + 64]), o1);
+    }
+    const long long idx = (static_cast<long long>(r) * qh + h) * max_chunks + chunk;
+    if (tid == 0) { pm[idx] = m; pl[idx] = l; }
+    po[idx * kHd + tid] = o0;
+    po[idx * kHd + tid + 64] = o1;
+  }
+}
+
 // Grid (rows, q heads), 128 threads: combine the chunk partials -> out [rows][q heads][128] BF16.
 __global__ void draft_attn_combine(const float* __restrict__ pm, const float* __restrict__ pl,
                                    const float* __restrict__ po, int qh, int chunks, int max_chunks,
@@ -247,7 +330,11 @@ __global__ void draft_attn_combine(const float* __restrict__ pm, const float* __
   float l = 0.0f, acc = 0.0f;
   for (int c = 0; c < chunks; ++c) {
     const float mc = pm[base + c];
-    const float sc = mc == -INFINITY ? 0.0f : expf(mc - m);
+    if (mc == -INFINITY) {
+      acc = fmaf(0.0f, 0.0f, acc);  // preserve exact IEEE-754 signed zero without reading po
+      continue;
+    }
+    const float sc = expf(mc - m);
     l = fmaf(sc, pl[base + c], l);
     acc = fmaf(sc, po[(base + c) * kHd + d], acc);
   }
@@ -567,9 +654,15 @@ cudaError_t mirage_glm53_draft_attn(const void* q, int rows, int qh, int kh, con
   float* pm = static_cast<float*>(scratch);
   float* pl = pm + static_cast<size_t>(rows) * qh * max_chunks;
   float* po = pl + static_cast<size_t>(rows) * qh * max_chunks;
-  glm53_pdl::launch(draft_attn_part, dim3(qh, max_chunks), 128, 0, s, static_cast<const bf16*>(q), rows, qh, kh, state,
-                    window, ring, layer, static_cast<const bf16*>(kring), static_cast<const bf16*>(vring), max_chunks,
-                    pm, pl, po);
+  if (qh / kh == 4) {
+    glm53_pdl::launch(draft_attn_part_gqa4, dim3(kh, max_chunks), 256, 0, s, static_cast<const bf16*>(q), rows, qh, kh,
+                      state, window, ring, layer, static_cast<const bf16*>(kring), static_cast<const bf16*>(vring),
+                      max_chunks, pm, pl, po);
+  } else {
+    glm53_pdl::launch(draft_attn_part, dim3(qh, max_chunks), 128, 0, s, static_cast<const bf16*>(q), rows, qh, kh, state,
+                      window, ring, layer, static_cast<const bf16*>(kring), static_cast<const bf16*>(vring), max_chunks,
+                      pm, pl, po);
+  }
   glm53_pdl::launch(draft_attn_combine, dim3(rows, qh), 128, 0, s, pm, pl, po, qh, max_chunks, max_chunks,
                     static_cast<bf16*>(out));
   return cudaGetLastError();

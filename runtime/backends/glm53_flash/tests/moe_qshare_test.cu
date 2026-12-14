@@ -125,6 +125,7 @@ int main(int argc, char** argv) {
   CK(cudaMalloc(&out0, outb)); CK(cudaMalloc(&out1, outb));
   const std::vector<int> rows_list = quick ? std::vector<int>{1, 17, 1024} : std::vector<int>{1, 2, 15, 16, 17, 100, 255, 1024, 4096};
   long long cases = 0;
+  mirage_glm53_set_moe_eloop(0);
   for (int rows : rows_list) {
     if (rows > Cmax) continue;
     for (int collapse = 0; collapse < 2; ++collapse) {
@@ -148,6 +149,29 @@ int main(int argc, char** argv) {
   mirage_glm53_set_moe_qshare(0);
   std::printf("1 moe_gemm QSHARE on == off (hq and out, %d experts x inter %d x hidden %d, top %d): %lld cases, %d "
               "failures\n", E, I, Hd, top, cases, failures);
+  long long eloop_cases = 0;
+  for (int rows : rows_list) {
+    if (rows > Cmax) continue;
+    for (int collapse = 0; collapse < 2; ++collapse) {
+      CK(mirage_glm53_moe_gemm_prep(didx, dwt, rows, top, E, collapse, dsc, dssc, maxg, g_scr, g_ge, g_pt, g_ng, g_cp,
+                                    g_cc, nullptr));
+      for (int el = 0; el < 2; ++el) {
+        mirage_glm53_set_moe_eloop(el);
+        uint8_t* hq = el ? hq1 : hq0;
+        float* out = el ? out1 : out0;
+        CK(cudaMemset(hq, 0x6b, hqb));
+        CK(cudaMemset(out, 0x6b, outb));
+        CK(mirage_glm53_moe_gemm(dx, rows, top, maxg, g_ge, g_pt, g_ng, g_cp, g_cc, dgu, ddn, dsc, E, I, Hd, dsgu, dsdn,
+                                 dssc, collapse, 10.0f, hq, g_acc, out, nullptr));
+        CK(cudaDeviceSynchronize());
+      }
+      same_dev(hq0, hq1, hqb, "hq eloop (the whole scratch)", rows, collapse);
+      same_dev(out0, out1, static_cast<size_t>(rows) * Hd * 4, "out eloop", rows, collapse);
+      ++eloop_cases;
+    }
+  }
+  mirage_glm53_set_moe_eloop(1);
+  std::printf("2 moe_gemm ELOOP on == legacy off (hq and out): %lld cases, %d failures\n", eloop_cases, failures);
   std::printf("moe_qshare_test: %s\n", failures == 0 ? "PASS" : "FAIL");
   return failures == 0 ? 0 : 1;
 }

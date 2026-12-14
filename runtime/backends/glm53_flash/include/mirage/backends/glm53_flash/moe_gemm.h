@@ -60,4 +60,11 @@ cudaError_t mirage_glm53_moe_gemm_combine(const float* acc, int rows, int top_k,
 // (tests) overrides the environment.
 void mirage_glm53_set_moe_qshare(int on);
 int mirage_glm53_moe_qshare();
+
+// Phase B L2-resident MoE expert-loop (cuda_core/moe_expert_loop.cuh): each CTA tiles up to 16 contiguous groups of
+// the same expert in reverse order (shared expert first), loading expert weights once per 4/8 groups via L2-cached
+// loads and preserving exact per-(token, expert) MMA order (hq and out byte-identical). 1 = on (default, unless
+// MIRAGE_GLM53_MOE_ELOOP=0); the setter overrides the environment.
+void mirage_glm53_set_moe_eloop(int on);
+int mirage_glm53_moe_eloop();
 }

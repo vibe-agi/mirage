@@ -13,6 +13,7 @@
 #include "mirage/backends/glm53_flash/pdl.cuh"
 #include "mirage/backends/glm53_flash/bf16_gemv.h"
 #include "mirage/backends/glm53_flash/fp8t.h"
+#include "sm121_ptx.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -36,26 +37,10 @@ __device__ unsigned g_cnt[kTiles];
 // requests for the row streams); MIRAGE_GLM53_L2HINT selects it at launch (default 0).
 template <int Hint>
 __device__ __forceinline__ uint4 load_hint(const void* p) {
-  uint4 v;
-  if constexpr (Hint == 2)
-    asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
-  else if constexpr (Hint == 1)
-    asm volatile("ld.global.nc.L1::no_allocate.L2::128B.v4.u32 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
-  else
-    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
-  return v;
+  return mirage::cuda_core::ld_stream_v4<Hint>(p);
 }
 
-__device__ __forceinline__ void mma_bf16(float (&d)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3,
-                                         unsigned b0, unsigned b1) {
-  asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
-}
+using mirage::cuda_core::mma_bf16;
 
 __device__ __forceinline__ unsigned fp8x2_to_bf16x2_scaled(unsigned short two, float s) {
   __half2_raw h2 = __nv_cvt_fp8x2_to_halfraw2(static_cast<__nv_fp8x2_storage_t>(two), __NV_E4M3);
@@ -198,6 +183,120 @@ __global__ void __launch_bounds__(kWarps * 32) gemv_splitk(const __nv_bfloat16* 
                        g_ws, g_cnt);
 }
 
+// Phase B fused producer+RDMA-stage GEMV (FP32 output): identical math & split-K reduction order as gemv_tile,
+// writing the final reduced output simultaneously to `y` (own partial) and RdmaFabric `send_ring[slot]` (for
+// r < active_rows) and ringing `doorbell` on the last tile.
+template <bool Fp8, int Hint = 0>
+__global__ void __launch_bounds__(kWarps * 32) gemv_splitk_rdma_stage(
+    const __nv_bfloat16* __restrict__ x, long long ldx, int rows, int k, const void* __restrict__ w_,
+    const float* __restrict__ row_scale, float scale, int n, float* __restrict__ y, long long ldy,
+    mirage::cuda_core::RdmaStageView rv, const int* __restrict__ active) {
+  constexpr int CH = Chunk<Fp8>::k;
+  constexpr int EB = Fp8 ? 1 : 2;
+  const int tile = blockIdx.x, s = blockIdx.y, splits = gridDim.y;
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int n0 = (tile * kWarps + warp) * 8;
+  const bool live_cols = n0 < n;
+  const int gr = lane / 4, qd = lane % 4;
+  const int kspan = k / splits, k0 = s * kspan, k1 = k0 + kspan;
+  const std::uint8_t* w = static_cast<const std::uint8_t*>(w_);
+  const std::uint8_t* wrow = w + (static_cast<long long>(live_cols ? n0 + gr : 0) * k) * EB + 16 * qd;
+  const float sc = Fp8 ? (row_scale ? row_scale[live_cols ? n0 + gr : 0] : scale) : 0.0f;
+  const bool live0 = gr < rows, live1 = gr + 8 < rows;
+  const int ae = Fp8 ? 16 : 8;
+  const __nv_bfloat16* a0p = x + (live0 ? gr : 0) * ldx + ae * qd;
+  const __nv_bfloat16* a1p = x + (live1 ? gr + 8 : 0) * ldx + ae * qd;
+  float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  int c = k0;
+  uint4 g0, g1, g2, g3;
+  bool have = live_cols && c + 4 * CH <= k1;
+  if (have) {
+    g0 = load_hint<Hint>(wrow + static_cast<long long>(c) * EB);
+    g1 = load_hint<Hint>(wrow + static_cast<long long>(c + CH) * EB);
+    g2 = load_hint<Hint>(wrow + static_cast<long long>(c + 2 * CH) * EB);
+    g3 = load_hint<Hint>(wrow + static_cast<long long>(c + 3 * CH) * EB);
+  }
+  glm53_pdl::wait();
+  if (live_cols) {
+    while (have) {
+      const int cn = c + 4 * CH;
+      const bool next = cn + 4 * CH <= k1;
+      uint4 h0, h1, h2, h3;
+      if (next) {
+        h0 = load_hint<Hint>(wrow + static_cast<long long>(cn) * EB);
+        h1 = load_hint<Hint>(wrow + static_cast<long long>(cn + CH) * EB);
+        h2 = load_hint<Hint>(wrow + static_cast<long long>(cn + 2 * CH) * EB);
+        h3 = load_hint<Hint>(wrow + static_cast<long long>(cn + 3 * CH) * EB);
+      }
+      chunk_mma<Fp8>(d, g0, a0p + c, a1p + c, live0, live1, sc);
+      chunk_mma<Fp8>(d, g1, a0p + c + CH, a1p + c + CH, live0, live1, sc);
+      chunk_mma<Fp8>(d, g2, a0p + c + 2 * CH, a1p + c + 2 * CH, live0, live1, sc);
+      chunk_mma<Fp8>(d, g3, a0p + c + 3 * CH, a1p + c + 3 * CH, live0, live1, sc);
+      c = cn;
+      if (next) { g0 = h0; g1 = h1; g2 = h2; g3 = h3; }
+      have = next;
+    }
+    for (; c < k1; c += CH)
+      chunk_mma<Fp8>(d, load_hint<Hint>(wrow + static_cast<long long>(c) * EB), a0p + c, a1p + c, live0, live1, sc);
+  }
+  const int col = n0 + 2 * qd;
+  const int send_rows = active ? min(rows, max(1, *active)) : rows;
+  const std::uint64_t send_bytes =
+      static_cast<std::uint64_t>(send_rows) * static_cast<std::uint64_t>(n) * sizeof(float);
+  __shared__ std::uint64_t s_seq;
+  if (splits == 1) {
+    const std::uint64_t q = mirage::cuda_core::rdma_stage_acquire_slot(rv, send_bytes, tile == 0, s_seq);
+    const auto slot = static_cast<std::uint32_t>(q % rv.slots);
+    float* dst_ring = reinterpret_cast<float*>(rv.send_ring + static_cast<std::size_t>(slot) * rv.max_bytes);
+    if (live_cols) {
+      if (live0) {
+        y[gr * ldy + col] = d[0];
+        y[gr * ldy + col + 1] = d[1];
+        if (gr < send_rows) {
+          dst_ring[static_cast<std::size_t>(gr) * n + col] = d[0];
+          dst_ring[static_cast<std::size_t>(gr) * n + col + 1] = d[1];
+        }
+      }
+      if (live1) {
+        y[(gr + 8) * ldy + col] = d[2];
+        y[(gr + 8) * ldy + col + 1] = d[3];
+        if (gr + 8 < send_rows) {
+          dst_ring[static_cast<std::size_t>(gr + 8) * n + col] = d[2];
+          dst_ring[static_cast<std::size_t>(gr + 8) * n + col + 1] = d[3];
+        }
+      }
+    }
+    mirage::cuda_core::rdma_stage_publish_tile(rv, q, gridDim.x);
+    return;
+  }
+  if (live_cols) {
+    float* ws = g_ws + static_cast<long long>(s) * 16 * n;
+    if (live0) { ws[gr * n + col] = d[0]; ws[gr * n + col + 1] = d[1]; }
+    if (live1) { ws[(gr + 8) * n + col] = d[2]; ws[(gr + 8) * n + col + 1] = d[3]; }
+  }
+  __shared__ bool last;
+  __threadfence();
+  __syncthreads();
+  if (threadIdx.x == 0) last = atomicAdd(&g_cnt[tile], 1U) == static_cast<unsigned>(splits - 1);
+  __syncthreads();
+  if (!last) return;
+  __threadfence();
+  const std::uint64_t q = mirage::cuda_core::rdma_stage_acquire_slot(rv, send_bytes, tile == 0, s_seq);
+  const auto slot = static_cast<std::uint32_t>(q % rv.slots);
+  float* dst_ring = reinterpret_cast<float*>(rv.send_ring + static_cast<std::size_t>(slot) * rv.max_bytes);
+  const int c0 = tile * kWarps * 8;
+  for (int i = threadIdx.x; i < rows * kWarps * 8; i += blockDim.x) {
+    const int r = i / (kWarps * 8), cc = c0 + i % (kWarps * 8);
+    if (cc >= n) continue;
+    float t = 0.0f;
+    for (int sp = 0; sp < splits; ++sp) t += __ldcg(g_ws + (static_cast<long long>(sp) * 16 + r) * n + cc);
+    y[r * ldy + cc] = t;
+    if (r < send_rows) dst_ring[static_cast<std::size_t>(r) * n + cc] = t;
+  }
+  if (threadIdx.x == 0) g_cnt[tile] = 0;
+  mirage::cuda_core::rdma_stage_publish_tile(rv, q, gridDim.x);
+}
+
 // Several matrices sharing x / rows / k (one launch): segment i owns CTAs [cta0[i], cta0[i + 1]), its own split
 // count (as a lone launch would pick, so the results are identical), workspace and counters.
 struct MultiSegs {
@@ -296,6 +395,42 @@ extern "C" cudaError_t mirage_glm53_w8a16_gemv(const void* x, long long ldx, int
                                                const float* row_scale, float scale, int n, void* y, long long ldy,
                                                int out_f32, cudaStream_t stream) {
   return launch<true>(x, ldx, rows, k, w, row_scale, scale, n, y, ldy, out_f32, stream);
+}
+
+extern "C" cudaError_t mirage_glm53_w8a16_gemv_rdma_stage(
+    const void* x, long long ldx, int rows, int k, const void* w, const float* row_scale, float scale, int n, void* y,
+    long long ldy, char* send_ring, unsigned long long* sizes, unsigned long long* doorbell,
+    const unsigned long long* sent, unsigned long long* seq, const unsigned long long* abort_word, unsigned* staged,
+    unsigned slots, unsigned long long max_bytes, const int* active, cudaStream_t stream) {
+  constexpr int CH = Chunk<true>::k;
+  if (rows <= 0 || rows > 16 || k <= 0 || k % CH != 0 || n <= 0 || n % 8 != 0 || ldx % 8 != 0 || !send_ring ||
+      slots == 0 || static_cast<unsigned long long>(rows) * static_cast<unsigned long long>(n) * 4ULL > max_bytes)
+    return cudaErrorInvalidValue;
+  const int splits = pick_splits<true>(n, k);
+  const dim3 grid((n + kWarps * 8 - 1) / (kWarps * 8), splits);
+  if (splits > 1 && grid.x > kTiles) return cudaErrorInvalidValue;
+  mirage::cuda_core::RdmaStageView rv{send_ring,
+                                      reinterpret_cast<std::uint64_t*>(sizes),
+                                      reinterpret_cast<std::uint64_t*>(doorbell),
+                                      reinterpret_cast<const std::uint64_t*>(sent),
+                                      reinterpret_cast<std::uint64_t*>(seq),
+                                      reinterpret_cast<const std::uint64_t*>(abort_word),
+                                      staged,
+                                      static_cast<std::uint32_t>(slots),
+                                      static_cast<std::uint64_t>(max_bytes)};
+  const auto* xp = static_cast<const __nv_bfloat16*>(x);
+  auto* yp = static_cast<float*>(y);
+  const int hint = l2_hint();
+  if (hint == 2)
+    glm53_pdl::launch(gemv_splitk_rdma_stage<true, 2>, grid, kWarps * 32, 0, stream, xp, ldx, rows, k, w, row_scale,
+                      scale, n, yp, ldy, rv, active);
+  else if (hint == 1)
+    glm53_pdl::launch(gemv_splitk_rdma_stage<true, 1>, grid, kWarps * 32, 0, stream, xp, ldx, rows, k, w, row_scale,
+                      scale, n, yp, ldy, rv, active);
+  else
+    glm53_pdl::launch(gemv_splitk_rdma_stage<true, 0>, grid, kWarps * 32, 0, stream, xp, ldx, rows, k, w, row_scale,
+                      scale, n, yp, ldy, rv, active);
+  return cudaGetLastError();
 }
 
 extern "C" cudaError_t mirage_glm53_bf16_gemv(const void* x, long long ldx, int rows, int k, const void* w, int n,

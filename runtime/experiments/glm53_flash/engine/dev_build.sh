@@ -11,6 +11,8 @@ tar -C "$ROOT/runtime/backends/glm53_flash" -cf - include cuda tests | \
 tar -C "$ROOT/runtime/modules/tp2_serving" -cf - rdma_gather.cu rdma_gather.hpp rdma_fabric.cu rdma_fabric.hpp \
     rdma_gather_plan.hpp rdma_bulk_proxy.hpp rdma_idle_gate.hpp | \
   ssh -o BatchMode=yes mirage@node-0 "rm -rf $SRC/rdma && mkdir -p $SRC/rdma && tar -C $SRC/rdma -xf -"
+tar -C "$ROOT/runtime/modules/cuda_core" -cf - sm121_ptx.cuh moe_expert_loop.cuh dflash_core.cuh sparse_mla_core.cuh | \
+  ssh -o BatchMode=yes mirage@node-0 "rm -rf $SRC/cuda_core && mkdir -p $SRC/cuda_core && tar -C $SRC/cuda_core -xf -"
 { tar -C "$ROOT/runtime/modules/model_runtime" -cf - session_backend_service.cpp session_backend_service.hpp \
     cursor_backend_service.cpp cursor_backend_service.hpp sampling_params.hpp joint_decode.hpp session_wire_fields.hpp; } | \
   ssh -o BatchMode=yes mirage@node-0 "rm -rf $SRC/serving && mkdir -p $SRC/serving && tar -C $SRC/serving -xf -"
