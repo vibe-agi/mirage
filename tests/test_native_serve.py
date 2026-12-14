@@ -1,0 +1,258 @@
+"""Offline unit tests for Mirage L3 unified native serving shell (runtime/modules/native_serve)."""
+
+from __future__ import annotations
+
+import hashlib
+import struct
+import sys
+import tempfile
+import time
+from pathlib import Path
+from unittest import mock
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+MODULES_DIR = ROOT / "runtime" / "modules"
+if str(MODULES_DIR) not in sys.path:
+    sys.path.insert(0, str(MODULES_DIR))
+
+from native_serve import (  # noqa: E402
+    ManagedVisionWorker,
+    PrefixDiskStats,
+    VerificationGate,
+    VisionWorkerError,
+    WorkerError,
+    WorkerPipe,
+    build_readonly_worker_cmd,
+    build_vision_container_cmd,
+    compute_prefix_key,
+    derive_prefix_namespace,
+    discover_roce_uverbs,
+    remote_cmd,
+    run_disk_protocol,
+    systemd_args,
+    verify_cluster_health,
+    verify_greedy_parity,
+    verify_passkey,
+    verify_speed_monotonic,
+    verify_t99_parity,
+)
+
+
+def test_worker_pipe_roundtrip_and_context_manager():
+    script = (
+        "import sys\n"
+        "sys.stdout.buffer.write(b'ready\\n'); sys.stdout.buffer.flush()\n"
+        "line = sys.stdin.buffer.readline()\n"
+        "if line == b'ping\\n':\n"
+        "    sys.stdout.buffer.write(b'pong\\n' + b'\\x01\\x02\\x03\\x04')\n"
+        "    sys.stdout.buffer.flush()\n"
+        "sys.stdin.buffer.readline()\n"
+    )
+    with WorkerPipe([sys.executable, "-c", script]) as pipe:
+        dl = time.monotonic() + 5.0
+        assert pipe.line(dl) == b"ready"
+        pipe.send(b"ping\n", dl)
+        assert pipe.line(dl) == b"pong"
+        assert bytes(pipe.read(4, dl)) == b"\x01\x02\x03\x04"
+
+
+def test_worker_pipe_timeout_and_oversized_line():
+    with WorkerPipe([sys.executable, "-c", "import time; time.sleep(10)"]) as pipe:
+        with pytest.raises(WorkerError, match="timed out"):
+            pipe.line(time.monotonic() + 0.05)
+
+    with WorkerPipe(
+        [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'x'*300 + b'\\n'); sys.stdout.buffer.flush()"],
+        max_line_bytes=64,
+    ) as pipe:
+        with pytest.raises(WorkerError, match="oversized"):
+            pipe.line(time.monotonic() + 5.0)
+
+
+def test_remote_cmd_local_and_pinned_stage_hosts():
+    assert remote_cmd("-", "/tmp", ["echo", "hi"]) == ["echo", "hi"]
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        cmd_no_hosts = remote_cmd("node-1", root, ["./worker", "arg 1"])
+        assert cmd_no_hosts[0] == "ssh"
+        assert "-oStrictHostKeyChecking=yes" in cmd_no_hosts
+        assert not any(a.startswith("-oUserKnownHostsFile=") for a in cmd_no_hosts)
+        assert cmd_no_hosts[-2:] == ["node-1", f"cd {td} && exec ./worker 'arg 1'"]
+
+        (root / "stage_hosts").write_text("node-1 ssh-ed25519 AAAA\n", encoding="utf-8")
+        cmd_pinned = remote_cmd("node-1", root, ["./worker"])
+        assert f"-oUserKnownHostsFile={root / 'stage_hosts'}" in cmd_pinned
+
+
+def test_systemd_args_escaping_and_control_char_rejection():
+    quoted = systemd_args(["/usr/bin/python3", 'a"b', r"c\d", "100%$HOME"])
+    assert quoted == '"/usr/bin/python3" "a\\"b" "c\\\\d" "100%%$$HOME"'
+    with pytest.raises(ValueError, match="control character"):
+        systemd_args(["ok", "bad\nline"])
+    with pytest.raises(ValueError, match="control character"):
+        systemd_args(["bad\x7f"])
+
+
+def test_build_readonly_worker_and_vision_cmds():
+    cmd = build_readonly_worker_cmd(
+        name="mirage-k31-v2-r0",
+        image="mirage-k31:latest",
+        entrypoint="/bin/sh",
+        args=["-ec", "exec /worker/k31_v2"],
+        mounts=[("/data/raw", "/raw", "ro"), ("/data/prefix", "/prefix", "rw")],
+        env={"CUDA_CACHE_DISABLE": "1"},
+        roce=True,
+        roce_devices=["/dev/infiniband/uverbs0", "/dev/infiniband/uverbs1"],
+        uid=1000,
+        gid=1000,
+    )
+    assert cmd[:2] == ["docker", "create"]
+    assert "--read-only" in cmd
+    assert "--network" in cmd and cmd[cmd.index("--network") + 1] == "none"
+    assert "--cap-drop" in cmd and cmd[cmd.index("--cap-drop") + 1] == "ALL"
+    assert "--device" in cmd
+    assert "/dev/infiniband/uverbs0" in cmd and "/dev/infiniband/uverbs1" in cmd
+    assert "/data/raw:/raw:ro" in cmd and "/data/prefix:/prefix:rw" in cmd
+
+    with pytest.raises(ValueError, match="missing RoCE"):
+        build_readonly_worker_cmd(
+            name="x",
+            image="img",
+            entrypoint="/bin/true",
+            args=[],
+            roce=True,
+            roce_devices=[],
+        )
+
+    vcmd = build_vision_container_cmd(
+        name="mirage-k31-v2-r0-vision",
+        image="mirage-k31:latest",
+        binary_path="/data/k31_vision",
+        weight_mounts=[("/data/w95.safetensors", "/raw/w95.safetensors")],
+        uid=1000,
+        gid=1000,
+    )
+    assert vcmd[:3] == ["docker", "run", "--rm"]
+    assert "--read-only" in vcmd
+    assert "/data/k31_vision:/vision:ro" in vcmd
+    assert "/data/w95.safetensors:/raw/w95.safetensors:ro" in vcmd
+    assert discover_roce_uverbs(Path("/nonexistent/infiniband/dir")) == []
+
+
+def test_managed_vision_worker_self_healing_and_error_isolation():
+    # Subprocess that handles 1 request, returns "error" on a bad grid, and exits on "crash"
+    script = (
+        "import sys\n"
+        "out = sys.stdout.buffer\n"
+        "inp = sys.stdin.buffer\n"
+        "out.write(b'ready\\n'); out.flush()\n"
+        "while True:\n"
+        "    hdr = inp.readline()\n"
+        "    if not hdr or hdr == b'Q\\n': break\n"
+        "    body = inp.read(4)\n"
+        "    if hdr == b'err\\n':\n"
+        "        out.write(b'error\\n'); out.flush()\n"
+        "    elif hdr == b'die\\n':\n"
+        "        sys.exit(2)\n"
+        "    else:\n"
+        "        out.write(b'ok\\n' + body[::-1]); out.flush()\n"
+    )
+    worker = ManagedVisionWorker([sys.executable, "-c", script])
+    try:
+        assert not worker.ready
+        resp = worker.request(b"go\n", b"ABCD", 4)
+        assert bytes(resp) == b"DCBA"
+        assert worker.ready
+
+        # Recoverable encoder error keeps worker alive
+        with pytest.raises(VisionWorkerError, match="could not allocate"):
+            worker.request(b"err\n", b"0000", 4)
+        assert worker.ready
+
+        # Worker crash closes broken pipe and transparently self-heals on next call
+        with pytest.raises(VisionWorkerError, match="unavailable"):
+            worker.request(b"die\n", b"0000", 4)
+        assert not worker.ready
+
+        resp2 = worker.request(b"go\n", b"WXYZ", 4)
+        assert bytes(resp2) == b"ZYXW"
+        assert worker.ready
+    finally:
+        worker.close()
+    assert not worker.ready
+
+
+def test_prefix_cache_namespace_key_and_lockstep_protocol():
+    with tempfile.TemporaryDirectory() as td:
+        bin_path = Path(td) / "engine_bin"
+        bin_path.write_bytes(b"ELF-v1")
+        ns1 = derive_prefix_namespace(b"K31-V2", bin_path, "v2-layout", "abc123", True)
+        ns2 = derive_prefix_namespace(b"K31-V2", bin_path, "v2-layout", "abc123", False)
+        k_text = compute_prefix_key(ns1, [10, 20, 30])
+        k_text_nodraft = compute_prefix_key(ns2, [10, 20, 30])
+        assert len(k_text) == 64
+        assert k_text != k_text_nodraft
+
+        img_digest = hashlib.sha256(b"fake-img").digest()
+        k_img = compute_prefix_key(ns1, [10, (img_digest, 0), (img_digest, 1)])
+        assert k_img != k_text
+
+        bin_path.write_bytes(b"ELF-v2")
+        ns_upgraded = derive_prefix_namespace(b"K31-V2", bin_path, "v2-layout", "abc123", True)
+        assert compute_prefix_key(ns_upgraded, [10, 20, 30]) != k_text
+
+    # Lockstep H/I/W consensus
+    ok_word = struct.pack("<i", 1)
+    no_word = struct.pack("<i", 0)
+    stages = [mock.MagicMock() for _ in range(4)]
+    for st in stages:
+        st.call.return_value = ok_word
+
+    def exec_all(fn):
+        return [fn(i, st) for i, st in enumerate(stages)]
+
+    assert run_disk_protocol(exec_all, "H", f"0 1280 {k_text}") is True
+    stages[2].call.return_value = no_word
+    assert run_disk_protocol(exec_all, "I", f"0 1280 {k_text}") is False
+    with pytest.raises(ValueError, match="unsupported"):
+        run_disk_protocol(exec_all, "X", k_text)
+    with pytest.raises(ValueError, match="invalid prefix-cache key"):
+        run_disk_protocol(exec_all, "H", f"0 1280 {k_text}\nW evil")
+    assert PrefixDiskStats().hits == 0
+
+
+def test_verification_gate_and_iron_invariants():
+    gate = VerificationGate("phase-c-demo")
+    gate.add(verify_t99_parity({"pos64": 0.0, "pos1M": 0.0}, tol=0.0))
+    gate.add(
+        verify_greedy_parity(
+            [1, 2, 3, 4],
+            [1, 2, 3, 4],
+            baseline_logprobs=[-0.1, -0.2, -0.3, -0.4],
+            candidate_logprobs=[-0.1, -0.2, -0.3, -0.4],
+        )
+    )
+    gate.add(verify_passkey("1629938", "answer: 1629938 done"))
+    gate.add(verify_speed_monotonic(778.6, 909.0))
+    gate.add(
+        verify_cluster_health(
+            [
+                {"mem_avail_gib": 9.5, "temp_c": 78.0},
+                {"mem_avail_gib": 9.2, "temp_c": 84.5},
+            ]
+        )
+    )
+    report = gate.to_dict()
+    assert gate.passed is True
+    assert report["passed"] is True
+    assert report["failed"] == 0
+
+    # Verify violations trip cleanly
+    assert verify_t99_parity({"layer0": 1e-4}, tol=0.0).passed is False
+    assert verify_greedy_parity([1, 2], [1, 3]).passed is False
+    assert verify_passkey("1234", "9999").passed is False
+    assert verify_speed_monotonic(100.0, 99.5).passed is False
+    assert verify_cluster_health([{"mem_avail_gib": 7.9, "temp_c": 60.0}]).passed is False
+    assert verify_cluster_health([{"mem_avail_gib": 10.0, "temp_c": 90.0}]).passed is False

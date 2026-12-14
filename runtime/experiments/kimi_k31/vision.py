@@ -13,13 +13,13 @@ from pathlib import Path
 from pipeline import HIDDEN
 from tokenizer import MEDIA_BEGIN, MEDIA_CONTENT, MEDIA_END
 from worker_pipe import WorkerError, WorkerPipe
+from native_serve.deploy_utils import build_vision_container_cmd
+from native_serve.vision_worker import ManagedVisionWorker, VisionWorkerError
 
 ROW = 4 * HIDDEN
 MAX_PATCHES = 20480
 
-
-class VisionError(RuntimeError):
-    pass
+VisionError = VisionWorkerError
 
 
 def decode_block(block):
@@ -77,60 +77,46 @@ class Vision:
         self.directory = Path(directory).resolve()
         self.cmd = ["./experiments/kimi_k31/k31_vision", "raw"]
         self.container = container
-        self._lock = threading.Lock()
-        self.pipe = None
         if container:
             image = subprocess.check_output(
                 ["docker", "inspect", "-f", "{{.Config.Image}}", container],
                 text=True,
                 timeout=10,
             ).strip()
-            self.cmd = [
-                "docker",
-                "run",
-                "--rm",
-                "-i",
-                "--pull=never",
-                "--init",
-                "--gpus",
-                "all",
-                "--network",
-                "none",
-                "--log-driver",
-                "none",
-                "--read-only",
-                "--name",
-                container + "-vision",
-                "--user",
-                f"{os.getuid()}:{os.getgid()}",
-                "-v",
-                f"{self.directory}/experiments/kimi_k31/k31_vision:/vision:ro",
-                "-v",
-                "/usr/local/cuda/targets/sbsa-linux/lib:/cuda:ro",
-                "-e",
-                "LD_LIBRARY_PATH=/cuda",
-                "-e",
-                "CUDA_CACHE_DISABLE=1",
+            weight_mounts = [
+                (
+                    (
+                        self.directory
+                        / "raw"
+                        / f"model-{index:05d}-of-00096.safetensors"
+                    ).resolve(),
+                    f"/raw/model-{index:05d}-of-00096.safetensors",
+                )
+                for index in (95, 96)
             ]
-            for index in (95, 96):
-                name = f"model-{index:05d}-of-00096.safetensors"
-                self.cmd += [
-                    "-v",
-                    f"{(self.directory / 'raw' / name).resolve()}:/raw/{name}:ro",
-                ]
-            self.cmd += ["--entrypoint", "/vision", image, "/raw"]
+            self.cmd = build_vision_container_cmd(
+                name=container + "-vision",
+                image=image,
+                binary_path=self.directory / "experiments/kimi_k31/k31_vision",
+                weight_mounts=weight_mounts,
+            )
+        self._worker = ManagedVisionWorker(
+            self.cmd,
+            cwd=self.directory,
+            env={**os.environ, "CUDA_CACHE_DISABLE": "1"},
+            container_name=(container + "-vision") if container else None,
+        )
+
+    @property
+    def pipe(self):
+        return self._worker.pipe
 
     @property
     def ready(self):
-        with self._lock:
-            return self.pipe is not None and self.pipe.p.poll() is None
+        return self._worker.ready
 
     def start(self):
-        self.pipe = WorkerPipe(
-            self.cmd, cwd=self.directory, env={**os.environ, "CUDA_CACHE_DISABLE": "1"}
-        )
-        if self.pipe.line(time.monotonic() + 60) != b"ready":
-            raise WorkerError("vision initialization failed")
+        self._worker.start()
 
     def image(self, gh, gw, rgb):
         if (
@@ -142,44 +128,14 @@ class Vision:
             or len(rgb) != gh * gw * 14 * 14 * 3
         ):
             raise ValueError("bad vision grid")
-        with self._lock:
-            try:
-                if self.pipe is None or self.pipe.p.poll() is not None:
-                    self._close_locked()
-                    self.start()
-                deadline = time.monotonic() + 120
-                self.pipe.send(f"{gh} {gw}\n".encode("ascii"), deadline)
-                self.pipe.send(rgb, deadline)
-                status = self.pipe.line(deadline)
-                if status == b"error":
-                    raise VisionError(
-                        "image encoder could not allocate or process this image"
-                    )
-                if status != b"ok":
-                    raise WorkerError("invalid image reply")
-                return self.pipe.read(gh * gw // 4 * ROW, deadline)
-            except (WorkerError, OSError) as e:
-                self._close_locked()
-                raise VisionError("vision worker unavailable") from e
-
-    def _close_locked(self):
-        if self.pipe is not None:
-            pipe, self.pipe = self.pipe, None
-            try:
-                pipe.close()
-            finally:
-                if self.container and pipe.p.returncode != 0:
-                    subprocess.run(
-                        ["docker", "stop", "-t", "3", self.container + "-vision"],
-                        timeout=10,
-                        check=False,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
+        return self._worker.request(
+            f"{gh} {gw}\n".encode("ascii"),
+            rgb,
+            gh * gw // 4 * ROW,
+        )
 
     def close(self):
-        with self._lock:
-            self._close_locked()
+        self._worker.close()
 
 
 class Images:

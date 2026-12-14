@@ -1,3 +1,5 @@
+// Mirage L3 Shared Armv8-A Hardware SHA-256 Block Accelerator for Worker-Local NVMe Prefix Caches.
+// Used by Kimi K3.1 (PP4 / TP4 / V2) and future native engines on GB10 (aarch64 +crypto).
 #include <arm_neon.h>
 #include <cstdint>
 
@@ -22,4 +24,4 @@ void arm_sha256_block(std::uint32_t* state, const std::uint8_t* p, const std::ui
   vst1q_u32(state, vaddq_u32(a, first));
   vst1q_u32(state + 4, vaddq_u32(e, second));
 }
-} // namespace glm53_media
+}  // namespace glm53_media

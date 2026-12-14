@@ -12,6 +12,7 @@ from fetch import MANIFEST_SHA256
 from pipeline import DRAFT, HIDDEN, VOCAB, Pipeline, Stage, remote_cmd
 from tp_pack import LAYOUT, WORLD
 from worker_pipe import WorkerError, WorkerPipe
+from native_serve.prefix_cache import derive_prefix_namespace
 
 
 class Rank(Stage):
@@ -72,15 +73,12 @@ class TensorParallel(Pipeline):
         self.direct = False
         self.disk_hits = self.disk_tokens = self.disk_writes = self.disk_failures = 0
         if prefix_cache:
-            binary = hashlib.sha256(
-                (root / "experiments/kimi_k31/k31_tp").read_bytes()
-            ).digest()
-            self.prefix_key = hashlib.sha256(
-                b"K31-TP4"
-                + binary
-                + LAYOUT.encode()
-                + MANIFEST_SHA256.encode()
-                + bytes([draft])
+            self.prefix_key = derive_prefix_namespace(
+                b"K31-TP4",
+                root / "experiments/kimi_k31/k31_tp",
+                LAYOUT,
+                MANIFEST_SHA256,
+                draft,
             )
         if containers and len(containers) != WORLD:
             raise ValueError("expected four TP containers")

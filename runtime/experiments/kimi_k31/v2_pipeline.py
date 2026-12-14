@@ -12,6 +12,7 @@ from pathlib import Path
 from fetch import MANIFEST_SHA256
 from pipeline import DRAFT, HIDDEN, VOCAB, Pipeline, Stage, remote_cmd
 from worker_pipe import WorkerError, WorkerPipe
+from native_serve.prefix_cache import derive_prefix_namespace, run_disk_protocol
 
 WORLD = 4
 V2_CONTEXT = 1 << 20
@@ -106,15 +107,12 @@ class V2Pipeline(Pipeline):
         self.direct = False
         self.disk_hits = self.disk_tokens = self.disk_writes = self.disk_failures = 0
         if prefix_cache:
-            binary = hashlib.sha256(
-                (root / "experiments/kimi_k31/k31_v2").read_bytes()
-            ).digest()
-            self.prefix_key = hashlib.sha256(
-                b"K31-V2"
-                + binary
-                + V2_LAYOUT.encode("ascii")
-                + MANIFEST_SHA256.encode("ascii")
-                + bytes([int(draft)])
+            self.prefix_key = derive_prefix_namespace(
+                b"K31-V2",
+                root / "experiments/kimi_k31/k31_v2",
+                V2_LAYOUT,
+                MANIFEST_SHA256,
+                draft,
             )
         if containers and len(containers) != WORLD:
             raise ValueError("expected four V2 containers")
@@ -178,10 +176,7 @@ class V2Pipeline(Pipeline):
             return [fut.result() for fut in futures]
 
     def _disk(self, op, key):
-        answers = self._exec_all(
-            lambda _i, stage: stage.call(f"{op} {key}", count=1)
-        )
-        return all(raw == struct.pack("<i", 1) for raw in answers)
+        return run_disk_protocol(self._exec_all, op, key)
 
     def _run(self, ids, logits=True, images=None, verify=False):
         if verify:

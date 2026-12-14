@@ -3,6 +3,7 @@ NVCC ?= nvcc
 ARCH ?= sm_121a
 RDMA ?= ../../modules/tp2_serving
 CUDA_CORE ?= ../../modules/cuda_core
+NATIVE_SERVE ?= ../../modules/native_serve
 GLM ?= ../../backends/glm53_flash
 CXXFLAGS ?= -O3 -std=c++20 -Wall -Wextra -Wpedantic -ffp-contract=off
 HEADERS = jangt.hpp moe.hpp ../ergo/ergo_safetensors.hpp
@@ -39,7 +40,7 @@ bulk_link.o: bulk_link.cpp bulk_link.hpp $(RDMA)/rdma_gather_plan.hpp
 ifeq ($(shell uname -m),aarch64)
 PREFIX_SHA_OBJ = prefix_sha.o
 PREFIX_SHA_FLAG = -DMIRAGE_ARM_SHA256
-prefix_sha.o: prefix_sha.cpp
+prefix_sha.o: $(NATIVE_SERVE)/arm_sha256.cpp
 	$(CXX) $(CXXFLAGS) -Werror -march=armv8-a+crypto -c $< -o $@
 endif
 k31_stage_roce: EXTRA_NVCC = -DK31_TENSOR -DK31_ROCE $(PREFIX_SHA_FLAG)

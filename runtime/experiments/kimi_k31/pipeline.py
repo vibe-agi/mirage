@@ -15,6 +15,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from worker_pipe import WorkerError, WorkerPipe
+from native_serve.deploy_utils import remote_cmd
 
 TENSOR_PREFILL = os.environ.get("MIRAGE_K31_TENSOR") == "1"
 ROCE_PREFILL = TENSOR_PREFILL and os.environ.get("MIRAGE_K31_ROCE") == "1"
@@ -49,26 +50,6 @@ def greedy(logits):
     if not math.isfinite(best) or not all(map(math.isfinite, logits)):
         raise FloatingPointError("non-finite target logits")
     return logits.index(best)
-
-
-def remote_cmd(host, directory, cmd):
-    if host == "-":
-        return cmd
-    known = Path(directory) / "stage_hosts"
-    keys = ["-oUserKnownHostsFile=" + str(known)] if known.is_file() else []
-    return [
-        "ssh",
-        "-T",
-        "-oBatchMode=yes",
-        "-oConnectTimeout=10",
-        "-oServerAliveInterval=10",
-        "-oServerAliveCountMax=3",
-        "-oStrictHostKeyChecking=yes",
-        *keys,
-        "--",
-        host,
-        f"cd {shlex.quote(str(directory))} && exec {shlex.join(cmd)}",
-    ]
 
 
 class Stage:

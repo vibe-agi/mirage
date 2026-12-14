@@ -24,6 +24,7 @@ from fetch import (
     verified,
 )
 from pipeline import CUTS, DRAFT, remote_cmd
+from native_serve.deploy_utils import build_readonly_worker_cmd, systemd_args
 
 RID = "kimi-k31-jangt"
 MODEL = "kimi-k3.1-pro-jangt"
@@ -98,83 +99,41 @@ def worker(root, rank, image, tensor=False, roce=False, tp4=False, v2=False):
     elif tp4:
         prefix = root / "prefix-cache-tp4"
     prefix.mkdir(mode=0o700, exist_ok=True)
-    options = []
+    mounts = [
+        (f"{root}/raw", "/raw", "ro"),
+        (str(prefix), "/prefix", "rw"),
+        (f"{root}/experiments/kimi_k31", "/worker", "ro"),
+        ("/usr/local/cuda/targets/sbsa-linux/lib", "/cuda", "ro"),
+    ]
     if v2:
-        options.extend(
+        mounts.extend(
             [
-                "-v",
-                f"{root}/tp4/rank{rank}:/shard:ro",
-                "-v",
-                f"{root}/tp4_v2_col/rank{rank}:/col:ro",
-                "-v",
-                f"{root}/tp4_v2_exp/rank{rank}:/exp:ro",
+                (f"{root}/tp4/rank{rank}", "/shard", "ro"),
+                (f"{root}/tp4_v2_col/rank{rank}", "/col", "ro"),
+                (f"{root}/tp4_v2_exp/rank{rank}", "/exp", "ro"),
             ]
         )
     elif tp4:
-        options.extend(["-v", f"{root}/tp4/rank{rank}:/shard:ro"])
-    if roce or tp4 or v2:
-        devices = sorted(Path("/dev/infiniband").glob("uverbs*"))
-        if not devices:
-            raise ValueError("missing RoCE userspace devices")
-        options.extend(["--ulimit", "memlock=-1:-1", "--cap-drop", "ALL"])
-        for device in devices:
-            options.extend(["--device", str(device)])
+        mounts.append((f"{root}/tp4/rank{rank}", "/shard", "ro"))
     weights_path = "/shard /col /exp" if v2 else "/shard /raw" if tp4 else "/raw"
-    cmd = [
-        "docker",
-        "create",
-        *options,
-        "--name",
-        name,
-        "--pull=never",
-        "--init",
-        "--gpus",
-        "all",
-        "-i",
-        "--read-only",
-        "--user",
-        f"{os.getuid()}:{os.getgid()}",
-        "--network",
-        "none",
-        "--log-driver",
-        "none",
-        "-v",
-        f"{root}/raw:/raw:ro",
-        "-v",
-        f"{prefix}:/prefix:rw",
-        "-e",
-        "MIRAGE_K31_PREFIX_DIR=/prefix",
-        "-v",
-        f"{root}/experiments/kimi_k31:/worker:ro",
-        "-v",
-        "/usr/local/cuda/targets/sbsa-linux/lib:/cuda:ro",
-        "-e",
-        "LD_LIBRARY_PATH=/cuda",
-        "-e",
-        "CUDA_CACHE_DISABLE=1",
-        "--entrypoint",
-        "/bin/sh",
-        image,
-        "-ec",
-        f'IFS= read -r init; test "$init" = "{geometry}"; exec /worker/{stage_name(tensor, roce, tp4, v2)} {weights_path} {geometry}',
-    ]
+    cmd = build_readonly_worker_cmd(
+        name=name,
+        image=image,
+        entrypoint="/bin/sh",
+        args=[
+            "-ec",
+            f'IFS= read -r init; test "$init" = "{geometry}"; exec /worker/{stage_name(tensor, roce, tp4, v2)} {weights_path} {geometry}',
+        ],
+        mounts=mounts,
+        env={
+            "MIRAGE_K31_PREFIX_DIR": "/prefix",
+            "LD_LIBRARY_PATH": "/cuda",
+            "CUDA_CACHE_DISABLE": "1",
+        },
+        roce=bool(roce or tp4 or v2),
+        action="create",
+    )
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
-
-
-def systemd_args(argv):
-    def quote(s):
-        if any(ord(c) < 32 or ord(c) == 127 for c in s):
-            raise ValueError("control character in systemd argument")
-        return (
-            '"'
-            + s.replace("\\", "\\\\")
-            .replace('"', '\\"')
-            .replace("%", "%%")
-            .replace("$", "$$")
-            + '"'
-        )
-
-    return " ".join(quote(s) for s in argv)
 
 
 def stop_workers(root, hosts, tensor=False, tp4=False, v2=False):
