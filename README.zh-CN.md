@@ -24,11 +24,24 @@
 
 | 模型（客户端母体别名） | 推理引擎与量化配方 | 单卡显存占用 | 上下文与并发 | 真机实测性能与核心特性 |
 | :--- | :--- | :---: | :---: | :--- |
-| **Amazon Ergo 1.1T**（`ergo`） | Mirage 定制 `dgpp-serve` 0.3.4（Ring-RoCE / NCCL）· EXL3 `3.08 bpw` + 39 层 6-bit 无重量化拼接（`ergo-uncensored-308`）或原版（`ergo-exl3-308`） | `102.55 GiB` 权重 · `8.6 GiB` FP8 KV · `0.54 GiB` DSpark 4-bit | **1M ctx**（`1,048,576`）· 2 并发（S3.2 混合精度可扩至 `6–8` 并发） | **39.2 s** 驻留缓存热启动 · **`44.2 tok/s`** C1 贪心解码（`4.20 tok/pass`）· **`41.9 tok/s`** C2 聚合吞吐（JSON + 中文混跑）· **S4.3-A** 零显存自适应投机（在线 Platt 校准 + 按并发分桶 `lambda` + MoE 次线性行开销）· **M3** 零显存 DSpark 适配器热切（真机 **`30.3 µs`**，100% Bit-Exact）· **M2** 跨会话后缀记忆 · **NVMe KV 持久化** · 支持 **512 个工具**（适配 Claude Code MCP）· **S3.1/S3.2** 63×256 MoE 路由遥测与 `2/3/4/5/6/8-bit` 每专家混合精度（`2.70 bpw` 单卡净省 **`11.97 GiB`**） |
-| **GLM-5.3-Flash**（`glm-5.3-flash`） | Mirage 原生 TP4 CUDA 引擎（`runtime/backends/glm53_flash`）· ModelOpt **FP8**（`glm53-fp8`）与 **NVFP4**（`glm53-nvfp4-2x1m`） | `72.0 GiB`（FP8）· `44.0 GiB`（NVFP4）· `1.8 GiB` DFlash2 | **`2×1M` 双槽**（每槽 `12.57 GiB` KV） | 线上 FP8 解码 **`46.1–72.8 tok/s`**（Top-1 一致率对比 sglang：FP8 `98.9%` / NVFP4 `97.6%`）· **Grouped-MoE Prefill 加速 `3.02×`**（7K prompt `137 → 415 tok/s`，HTTP 实测 TTFT `45.10s → 19.06s`）· **M1 `IDX_RING`** 每槽每卡位级无损省 **`5.93 GiB`** · **`coolidle`** 空闲降耗（CPU `1,100% → 0.2%`，整机 `11–17 W`）· 原生视觉塔 · [温控守护](runtime/experiments/deepseek_v41/tp4/ops/thermal/README.md)按温度调整采样间隔 |
+| **Amazon Ergo 1.1T**（`ergo`） | Mirage 定制 `dgpp-serve` 0.3.4（Ring-RoCE / NCCL）· EXL3 `3.08 bpw` + 39 层 6-bit 无重量化拼接（`ergo-uncensored-308`）或原版（`ergo-exl3-308`） | `102.55 GiB` 权重 · `8.6 GiB` FP8 KV · `0.54 GiB` DSpark 4-bit | **1M ctx**（`1,048,576`）· 2 并发（S3.2 混合精度可扩至 `6–8` 并发） | **39.2 s** 驻留缓存热启动 · **Phase D 优化**：38.5K 冷 Prefill **`662.7 tok/s`**（`+3.91%`，省 `2.27 s`），短提示 TTFT 提速 **`+4.0%..+11.1%`**（48 KiB 2 CTA/SM + 融合 `up+relu2+rot` + 分档 `kMT∈{1,2,4}` 分组 EXL3 MoE，`0/8` 贪心差异）· **`44.9 tok/s`** C1 解码（代码改名 `65.9` / 补丁 `63.1`）· **S4.3-A** 零显存自适应投机 · **M3** 零显存热切（**`30.3 µs`**）· **M2** 跨会话后缀记忆 · **NVMe KV 持久化** · **512 工具** · **S3.1/S3.2** 混合精度 EXL3（`2.70 bpw` 单卡净省 **`11.97 GiB`**） |
+| **GLM-5.3-Flash**（`glm-5.3-flash`） | Mirage 原生 TP4 CUDA 引擎（`runtime/backends/glm53_flash` + 共享 L1 `rdma_fabric` + L2 `cuda_core`）· ModelOpt **FP8**（`glm53-fp8`）与 **NVFP4**（`glm53-nvfp4-2x1m`） | `72.0 GiB`（FP8）· `44.0 GiB`（NVFP4）· `1.8 GiB` DFlash2 | **`2×1M` 双槽**（每槽 `12.57 GiB` KV） | **Phase A+B 统一底座实测**：16K FP8 Prefill **`909 tok/s`**（`21.02s → 18.00s`，**`+16.8%`**，`16,368/16,368` 位级一致）· 单路 DFlash2 **`74.0 tok/s`**（`71.0 → 74.0`，**`+4.2%`**，`execV` 省 `394` 图节点）· 双路 Joint 采样 **`72.2 tok/s`**（**`+5.1%`**，`0` rank 漂移）· 通信缓冲省 **`56 MiB/卡`**、联合图显存省 `27.2 MiB` · **M1 `IDX_RING`** 每槽每卡省 **`5.93 GiB`** · **`coolidle`** 空闲 CPU `1,100% → 0.2%`（`11–17 W`）· 原生视觉塔 · [温控守护](runtime/experiments/deepseek_v41/tp4/ops/thermal/README.md) |
 | **DeepSeek-V4.1-Flash**（`deepseek-v4.1-flash`） | **`dgpp-serve` Ring-RoCE MXFP4**（`dsv41-mxfp4-uncensored`）**或** **EXL3 `3.5 bpw`**（`dsv41-exl3-35`）**或** **原生 TP4**（`deepseek-v41-1017` + `197 GiB` NVMe Engram + Rust 前端） | `69.5 GiB`（EXL3 3.5）· `24 GiB` BF16 KV | **1M ctx** · 最高 **16 并发**（EXL3） | Wave-2 `dgpp-serve` Ring-RoCE MXFP4：**`113.86 tok/s`** C1（`THINK=OFF`）/ **`102.94 tok/s`**（`THINK=ON`）/ **`149.90 tok/s`** C4 聚合 / **`3,502.6 tok/s`** 冷 Prefill · 原生 TP4（1/2/4/8 台 Spark `13/13` 字节级一致）：4 机中位 **`65.6 tok/s`** / 代码 **`76.2 tok/s`** · EXL3 `3.5 bpw`：内置 DSpark H5 + `lookup_draft` + `/data/dgpp-nvme-cache/dsv41` + S4.3-A 调度 |
-| **[Kimi K3.1 Pro CYBER-JANGT](runtime/experiments/kimi_k31/README.md)**（`kimi-k3.1-pro`） | **Mirage 原生 V2 Turbo CUDA（`kimi-k31-v2`）**：100% 自研 C++/CUDA `TP4 + EP4 + DCP4` + 双环 RoCE + CUDA Graph + W4A16 分片 DFlash2 + 无损 BF16 Prefill（`w8a8=0`）；旧版 PP4 / 32K TP4 配方保留在 Studio 可选回退 | `95.5 GiB` 权重 · `4.54 GiB` DCP4 FP8 DSA KV · `0.55 GiB` DFlash2（每卡实测剩余 `9.36–9.61 GiB`） | **1 × 1M ctx**（`1,048,576`） | **21.8K 冷 Prefill `572.5 tok/s`**（`38.14 s`，**反超发布方 `494 tok/s` +15.9%**）· **2K 冷 Prefill `592.9 tok/s`**（`3.44 s`）· **纯 AR `12.05 tok/s`**（代码 `11.98`）· **DFlash2 代码 `34.37 tok/s`**（单轮 **`124.1 ms/rd`** 快于发布方 `126.5 ms/rd`，`4.27 tok/rd`）· **1M 末端解码（`pos=1,048,049`）**：AR `10.58 tok/s` / DFlash2 `28.61 tok/s` · **100% 零降智（短文与 1M 全部 187 检查点 `T99 = 0.00e+00`，`FIB/ZH/1M exact=True`，`2K/21.8K passkey=True`）** · 支持原生视觉、工具调用与 **DCP=4 NVMe 前缀缓存**（重启后磁盘直命 `2,411` token，端到端 `2.68 s`） |
+| **[Kimi K3.1 Pro CYBER-JANGT](runtime/experiments/kimi_k31/README.md)**（`kimi-k3.1-pro`） | **Mirage 原生 V2 Turbo CUDA（`kimi-k31-v2`）**（构建于共享 L1 `rdma_fabric` + L2 `cuda_core` + L3 `native_serve`）：100% 自研 C++/CUDA `TP4 + EP4 + DCP4` + 双环 RoCE + CUDA Graph + W4A16 分片 DFlash2 + 无损 BF16 Prefill（`w8a8=0`）；旧版 PP4 / 32K TP4 配方保留在 Studio 可选回退 | `95.5 GiB` 权重 · `4.54 GiB` DCP4 FP8 DSA KV · `0.55 GiB` DFlash2（每卡实测剩余 `9.14–9.74 GiB`） | **1 × 1M ctx**（`1,048,576`） | **21.8K 冷 Prefill `576.2–577.4 tok/s`**（**反超发布方 `494 tok/s` +16.6%**）· **2K 冷 Prefill `591.3 tok/s`** · **纯 AR `12.04 tok/s`**（代码 `11.99`）· **DFlash2 代码 `33.99–34.37 tok/s`**（单轮 **`124.1 ms/rd`** 快于发布方 `126.5 ms/rd`）· **1M 末端解码（`pos=1,048,049`）**：AR `10.58 tok/s` / DFlash2 `28.61 tok/s` · **100% 零降智（短文与 1M 全部 187 检查点 `T99 = 0.00e+00`，`FIB/ZH/1M exact=True`，`2K/21.8K passkey=True`）** · 支持原生视觉、工具调用与 **DCP=4 NVMe 前缀缓存**（重启后磁盘直命 `2,411` token，端到端 `2.68 s`） |
 | **原生 EXL3 Kernel（`sm_121`）** | 独立 C++20 / Blackwell CUDA（`runtime/experiments/exl3`） | `1.0–8.0 bpw` | — | ExLlamaV3 `16×16` Circular Trellis + `fwht128` + `mul1`/`mcg`/`3inst` 码本 · GB10 CUDA 实测 **`12/12`** 全过（相对 CPU 最大误差 `1.49e-8 .. 1.86e-8`） |
+
+---
+
+## 2026-12-14 四机统一自研底座重构（Phase A → D 实测）
+
+Mirage 将多机原生推理基础设施系统收敛为三层共享底座——**L1 统一通信底盘**（[runtime/modules/tp2_serving/README.md](runtime/modules/tp2_serving/README.md)）、**L2 共享 `sm_121a` 计算底座**（[runtime/modules/cuda_core/README.md](runtime/modules/cuda_core/README.md)）、**L3 统一原生服务壳**（[runtime/modules/native_serve/README.md](runtime/modules/native_serve/README.md)）——同时保持 Ergo `dgpp-switchless-nccl.patch` 轻量化解耦并定点反哺 GB10 EXL3 MoE 算子。以下全部对比均在同一套 4× DGX Spark 集群、目标权重 100% 冻结、零降智且温控 `<= 89°C` 下实测：
+
+| 阶段与层级 | 共享底座 / 改动核心 | 验收模型 | 优化前 | 优化后 | 收益与零降智门禁 |
+| :--- | :--- | :--- | ---: | ---: | :--- |
+| **Phase A**（L1 通信底盘） | `tp2_serving/rdma_fabric.{hpp,cu}`（双环 RoCE、Split-Relay AG/A2A、2-Phase RS+AG、1-Warp Wait、内建 `coolidle`） | GLM-5.3-Flash FP8（16K / DFlash2）· Kimi K3.1 V2 | `778.6` / `71.0 tok/s` | **`866.2`** / **`72.4 tok/s`**（Kimi 21.8K `577.4`） | Prefill **`+11.3%`**（省 `56 MiB/卡`）、Decode **`+2.0%`**、`16,368/16,368` 逐位一致 · Kimi `T99 = 0.00e+00`（`187/187`），删除重复 `v2_rdma.{hpp,cu}` |
+| **Phase B**（L2 计算底座） | `cuda_core/{sm121_ptx,moe_expert_loop,dflash_core,sparse_mla_core}.cuh`（7 个新核全部 `0 B` 局部内存溢出） | GLM-5.3-Flash FP8（16K / 单路 / 双路 Joint）· Kimi K3.1 V2 | `861` / `73.1` / `68.7 tok/s` | **`909`** / **`74.0`** / **`72.2 tok/s`**（Kimi 21.8K `576.2`） | 16K Prefill 累计 **`+16.8%`**（省 `3.02 s`）、单路累计 **`+4.2%`**（`execV` 省 `394` 图节点）、双路 Joint **`+5.1%`**、`0` rank 漂移、100% 逐位一致 |
+| **Phase C**（L3 原生服务壳） | `native_serve/{worker_pipe,deploy_utils,vision_worker,prefix_cache,verify_harness}.py` + `arm_sha256.cpp` | Kimi K3.1 V2 / PP4 / TP4 + GLM 前端单测 | 各模型各自维护重复壳代码 | 零依赖共享标准库底座 | `45/45` pytest + `29/29` Kimi 前端 + GLM 前端测试全过；删除重复 `prefix_sha.cpp` |
+| **Phase D**（Ergo EXL3 MoE） | `dgpp-switchless-nccl.patch`（满宽 `K=128` 48 KiB 2 CTA/SM + 融合 `up+relu2+rot` + 分档 `kMT∈{1,2,4}` 分组 MoE） | Amazon Ergo 1.1T（`3.08 bpw`，1M 双槽） | `637.8` / `601.9` / `39.12 tok/s` | **`662.7`** / **`614.9`** / **`39.12 tok/s`** | 38.5K 冷 Prefill **`+3.91%`**（省 `2.27 s`）、2.4K 冷 Prefill **`+2.16%`**、8 组短提示 TTFT **`+4.0%..+11.1%`**、`0/8` 贪心差异、`std::memcmp == 0`（`ergo_kernels_test` `14/14`、`pdl_wait_audit` `534/534`） |
 
 ---
 
@@ -116,8 +129,8 @@ flowchart TB
 
     subgraph CLUSTER["4× NVIDIA DGX Spark GB10 集群（512 GiB 统一内存 · 200GbE RDMA/NCCL）"]
         R0["Rank 0 推理前端 (:18971)\nOpenAI + Anthropic + 内部自进化/遥测接口"]
-        DGPP["dgpp-serve 0.3.4（双轨 Ring-RoCE / NCCL）\nErgo 1.1T（3.08bpw / 混合精度）· DeepSeek-V4.1 MXFP4 & EXL3\nS2 前缀共享与 NVMe KV · M2 后缀记忆 · M3 热切 · S4.3-A"]
-        NATIVE["Mirage 原生 TP4 引擎\nGLM-5.3-Flash（FP8/NVFP4 2×1M + DFlash2 + coolidle）\nDeepSeek-V4.1-Flash（MXFP4 + Engram + Rust 前端）"]
+        DGPP["dgpp-serve 0.3.4（双轨 Ring-RoCE / NCCL）\nErgo 1.1T（Phase D 2-CTA + 融合/分档 EXL3 MoE）· DeepSeek-V4.1 MXFP4 & EXL3\nS2 前缀共享与 NVMe KV · M2 后缀记忆 · M3 热切 · S4.3-A"]
+        NATIVE["Mirage 统一原生底座（L1 rdma_fabric · L2 cuda_core · L3 native_serve）\nGLM-5.3-Flash（FP8/NVFP4 2×1M + DFlash2 + coolidle）\nKimi K3.1 Pro V2（TP4+EP4+DCP4 1M + DFlash2 + 视觉）\nDeepSeek-V4.1-Flash（MXFP4 + Engram + Rust 前端）"]
     end
 
     CLI --> GW
@@ -227,12 +240,13 @@ mirage/
 │   │   ├── ergo/                                   # Ergo 1.1T 拼接/拉取/验收脚本、部署模板与 dgpp-serve 补丁
 │   │   ├── exl3/                                   # 原生 GB10 sm_121 EXL3 C++20/CUDA 算子与精度单测
 │   │   ├── glm53_flash/engine/                     # GLM-5.3-Flash TP4 运行时与 OpenAI/Anthropic 前端
+│   │   ├── kimi_k31/                               # Kimi K3.1 Pro V2 Turbo（TP4+EP4+DCP4 1M）引擎、视觉与前端
 │   │   └── deepseek_v41/tp4/
 │   │       ├── miraged/                            # 零依赖控制面、多租户网关、自进化引擎与 Studio SPA
 │   │       └── ops/                                # 集群模板 (cluster.example.json) 与 GPU 温控守护
 │   ├── services/deepseek_v41_agent/                # DeepSeek-V4.1 原生 Rust OpenAI/Anthropic 前端
 │   ├── host/                                       # 主机 C++20 运行时与单元测试 (CMake)
-│   └── modules/                                    # 共享 C++/CUDA 模型运行时、TP 服务与 RDMA 通信层
+│   └── modules/                                    # 共享 L1 tp2_serving (rdma_fabric)、L2 cuda_core (sm_121a)、L3 native_serve
 ├── src/mirage/                                     # Exact EVM 模拟器、打包器、内存准入与模型适配器
 ├── docs/                                           # 架构文档、快速入门、EXL3 与运维手册
 ├── tests/                                          # 离线自动化测试套件（2,450+ 用例，含防泄露脱敏门禁）

@@ -54,7 +54,7 @@
 
 ### V2 Turbo 引擎（`TP4 + EP4 + DCP4` · 1M 上下文 · 100% 自研 C++/CUDA）
 
-`kimi-k31-v2`（源码：`k31_v2.cu`、`v2_kernels.cuh`、`v2_prefill.cuh`、`v2_dsa.cuh`、`v2_dflash.cuh`、`v2_rdma.{hpp,cu}`、`v2_pipeline.py`）将 93 层模型（69 层 KDA + 24 层 DSA）全面重构为四机 **TP4 + EP4 + DCP4** 架构，零第三方预编译二进制、零目标权重重量化：
+`kimi-k31-v2`（源码：`k31_v2.cu`、`v2_kernels.cuh`、`v2_prefill.cuh`、`v2_dsa.cuh`、`v2_dflash.cuh`、`v2_pipeline.py`，底层复用共享三层底座 `runtime/modules/tp2_serving/rdma_fabric.{hpp,cu}`、`runtime/modules/cuda_core/`、`runtime/modules/native_serve/`）将 93 层模型（69 层 KDA + 24 层 DSA）全面重构为四机 **TP4 + EP4 + DCP4** 架构，零第三方预编译二进制、零目标权重重量化：
 
 - **显存与 1M 上下文**：采用 **DCP=4（Distributed Context Parallel）FP8 DSA KV 缓存**（每卡仅存 1/4 历史 token，1M 上下文仅占 `4.54 GiB/rank`），叠加词表分片（`embed` / `lm_head` 四卡均分）、NVFP4 W4A16 分片 DFlash2 草稿模型（`0.55 GiB/rank`，目标验证仍 100% 精确）、零码本 SMEM 3-op 寄存器 JANGT 解包，实现 **1M 全量常驻 + 四机实测空闲 `9.36–9.61 GiB`（`Rule-H PASS` 最低余量 `11.16 GiB >= 8.00 GiB`）**。
 - **通信与计算重叠**：双环 RoCE v2（`decode_ring` + `bulk_ring`）支持 Split-Relay AllGather、AllToAll、2-Phase RS+AG 流式重叠以及 GEMV+RDMA 融合 Staging；Decode（`R=1` 纯 AR 与 `R=5` DFlash2 验证）全程捕获为单流 **CUDA Graph**，将验证步、KDA 状态提交、DFlash2 环写入与下一轮 4-token 草稿生成全部收拢到单次图启动内，零 Python/SSH 轮间往返。

@@ -256,3 +256,21 @@ contract so it can be compared on exactly the same held-out traces.
 - Missing or disabled optional optimization capabilities never replace or remove
   the exact demand path.
 - Optimization failure cannot suppress a required package, I/O or kernel error.
+
+## Unified 4-Node Native Runtime Stack (L1 / L2 / L3)
+
+Multi-node native engines (**GLM-5.3-Flash** and **Kimi K3.1 Pro V2**) share a three-layer substrate under `runtime/modules/` so transport, Blackwell kernel, and serving improvements land once and benefit every model without code duplication:
+
+```text
+  L3 Native Serving Shell   runtime/modules/native_serve/
+     worker_pipe · deploy_utils · vision_worker · prefix_cache · verify_harness · arm_sha256
+              │
+  L2 sm_121a CUDA Core      runtime/modules/cuda_core/
+     sm121_ptx.cuh · moe_expert_loop.cuh · dflash_core.cuh · sparse_mla_core.cuh
+              │
+  L1 Collective Fabric      runtime/modules/tp2_serving/rdma_fabric.{hpp,cu}
+     dual-ring RoCE · Split-Relay AG/A2A · 2-phase RS+AG · 1-warp wait · DevView stage · coolidle
+```
+
+- **Legacy preservation**: `tp2_serving/rdma_gather.{hpp,cu}` remains untouched behind `tests/rdma_gather_gated_diff.py` and `MIRAGE_GLM53_RDMA_FABRIC=0` for instant rollback.
+- **Ergo decoupling**: **Amazon Ergo 1.1T** (`dgpp-serve`) stays cleanly decoupled in `runtime/experiments/ergo/patches/dgpp-switchless-nccl.patch`, absorbing GB10 microarchitecture lessons (48 KiB 2-CTA/SM full-`K=128` `exl3::Core`, fused `up+relu2+down-rotate`, tiered `kMT∈{1,2,4}` grouped MoE; toggle `DGPP_EXL3_OPT=0`).

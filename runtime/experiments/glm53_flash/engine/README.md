@@ -169,5 +169,17 @@ capability, the commands and every token check are as before. Batch: `--media FI
 (8000), `--max-images`, `--media-oracle-dir` (the rows for `embed_bf16`); data URLs only.
 
 Not supported (vs the sglang service): min_p and the presence / frequency / repetition penalties (ignored, see above),
-n > 1, logprobs, grammar-constrained tool calls, more than one request at a time. FP8 prefill runs at ~360 tok/s with the grouped MoE (~150 tok/s on the span
-path), so a 7K first prompt takes ~19 s; later turns reuse the prior prompt's prefix.
+n > 1, logprobs, grammar-constrained tool calls, more than one request at a time.
+
+## Unified L1/L2 Acceleration (Phases A & B, 2026-12-14)
+
+The engine now links the shared **L1 `tp2_serving/rdma_fabric.{hpp,cu}`** (2-phase `RS(FP32)+AG(BF16)` bulk prefill, `mhc_post_rdma`, `cand_topk`/`sel_proj` overlap, built-in `coolidle`) and **L2 `cuda_core/`** primitives (`gg_gate_up_eloop<4>` / `gg_down_eloop<8>` / `fp4_*_eloop<4>` L2-resident MoE loops, `gemv_splitk_rdma_stage` & `moe_down_rows_rdma_stage` fused producer+RDMA staging, `draft_attn_part_gqa4`, zero-copy `sparse_mla_chunk` — all `0 B` local memory spill).
+
+- **4× DGX Spark FP8 A/B (100% bit-exact vs legacy)**:
+  - `16K` prefill (`--prefill-chunk 4096`): `21.022 s (778.6 tok/s) -> 18.002 s (909 tok/s)` (**`+16.8%`**, `-3.02 s`, `16,368/16,368` bit-exact, `-56 MiB/rank` transport buffer).
+  - Solo DFlash2 (`PREFETCH=1`, `verify=8`, `tau=0.35`): `71.0 -> 74.0 tok/s` (**`+4.2%`**, `execV` `1460 -> 1066` graph nodes `-394`).
+  - 2-way joint verify (`--joint-test`, sampled): `68.7 -> 72.2 tok/s` (**`+5.1%`**, `joint == solo`, `0` rank mismatches, `-27.2 MiB` joint graph memory).
+- **Runtime rollback toggles** (all default `1`; set `0` to revert individual paths without rebuilding):
+  - `MIRAGE_GLM53_RDMA_FABRIC=0` (falls back to untouched legacy `rdma_gather`)
+  - `MIRAGE_GLM53_MOE_ELOOP=0` (falls back to previous grouped-MoE kernels)
+  - `MIRAGE_GLM53_FUSED_STAGE=0` (separates GEMV/MoE output write from RDMA staging)
