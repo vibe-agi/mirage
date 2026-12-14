@@ -65,7 +65,7 @@ def env(tmp_path):
     recipes = seed_daemon.models.list_recipes()
     seed_daemon.close()
 
-    fake = FakeCluster(cluster, recipes, active_recipe_id="deepseek-v41-1017")
+    fake = FakeCluster(cluster, recipes, active_recipe_id="dsv41-1214-uncensored")
     daemon = MirageDaemon(
         cluster=cluster,
         db_path=str(tmp_path / "miraged.db"),
@@ -195,7 +195,7 @@ def test_incremental_acceptance_and_rule_h_admission(env):
     assert a2["provenance"]["reused_acceptance_from"] == a1["artifact_id"]
 
     # Seeded real recipes all pass Rule-H
-    for rid in ("deepseek-v41-1017", "glm53-fp8", "glm53-nvfp4-2x1m"):
+    for rid in ("dsv41-1214-uncensored", "glm53-fp8", "glm53-nvfp4-2x1m"):
         rcp = daemon.models.get_recipe(rid)
         assert rcp is not None
         assert rcp["admission"]["admitted"] is True, rid
@@ -232,7 +232,21 @@ def test_native_unit_follows_cluster_name_and_repairs_old_default(env):
     rid = "deepseek-v41-1017"
     expected = f"mirage-{cluster['name']}.service"
     assert cluster["unit"] == expected
-    daemon.models.update_recipe_component(rid, deploy_patch={"unit": "mirage-tp4-" + cluster["name"] + ".service"})
+    daemon.models.save_recipe(
+        recipe_id=rid,
+        label="Legacy DeepSeek V4.1 1017",
+        model_family="deepseek_v41",
+        served_model="deepseek-v4.1-flash",
+        base_artifact_id="art-dsv41-1214-uncensored",
+        deploy={
+            "kind": "systemd_containers",
+            "unit": "mirage-tp4-" + cluster["name"] + ".service",
+            "hosts": cluster["host_names"],
+            "containers": [f"mirage-tp4-r{i}" for i in range(len(cluster["host_names"]))],
+        },
+        runtime_profile={"world_size": len(cluster["host_names"]), "weights_per_rank_gib": 77.6, "kv_gib_override": 9.5},
+        status="active",
+    )
     daemon.models.seed_defaults(cluster)
     assert daemon.models.get_recipe(rid)["deploy"]["unit"] == expected
     daemon.models.update_recipe_component(rid, deploy_patch={"unit": "custom.service"})
@@ -248,7 +262,7 @@ def test_switch_rechecks_busy_at_dispatch_and_kv_restart_requires_nvme(env):
     daemon.jobs._active_threads[job["job_id"]].join(3)
     cur = daemon.jobs.get(job["job_id"])
     assert cur["state"] == "failed" and "in flight" in cur["error"]
-    assert fake.active_recipe()["recipe_id"] == "deepseek-v41-1017"
+    assert fake.active_recipe()["recipe_id"] == "dsv41-1214-uncensored"
     daemon.health.latest["active"] = 0
     with pytest.raises(RuntimeError, match="NVMe"):
         daemon.maintenance_restart_kv()
@@ -268,7 +282,7 @@ def test_recipe_activation_and_automatic_rollback(env):
     daemon, fake, _clock, _cluster = env
     daemon.jobs.start()
 
-    # 3a. Successful switch deepseek-v41-1017 -> glm53-fp8
+    # 3a. Successful switch dsv41-1214-uncensored -> glm53-fp8
     job = daemon.activate_recipe("glm53-fp8", actor="tester")
     deadline = time.time() + 5.0
     while time.time() < deadline:
@@ -435,8 +449,8 @@ def test_evolution_full_lifecycle_and_watchdog_rollback_lockout(env):
     # Create run & fail double-exam if general guardrail regresses > 1%
     run_bad = daemon.evolution.create_run(
         model_family="deepseek_v41",
-        recipe_id="deepseek-v41-1017",
-        baseline_drafter_id="art-deepseek-dspark-h8",
+        recipe_id="dsv41-1214-uncensored",
+        baseline_drafter_id="art-dsv41-1214-dspark-h5",
         trigger_reason="test",
     )
     ev_bad = daemon.evolution.evaluate_paired_replay(
@@ -458,8 +472,8 @@ def test_evolution_full_lifecycle_and_watchdog_rollback_lockout(env):
     # Passing double-exam moves to awaiting_approval -> promote arms 24h watchdog
     run_ok = daemon.evolution.create_run(
         model_family="deepseek_v41",
-        recipe_id="deepseek-v41-1017",
-        baseline_drafter_id="art-deepseek-dspark-h8",
+        recipe_id="dsv41-1214-uncensored",
+        baseline_drafter_id="art-dsv41-1214-dspark-h5",
         trigger_reason="test",
     )
     ev_ok = daemon.evolution.evaluate_paired_replay(
@@ -486,14 +500,14 @@ def test_evolution_full_lifecycle_and_watchdog_rollback_lockout(env):
     promoted = daemon.evolution.promote_run(run_ok["run_id"], baseline_tau=4.5, baseline_tok_s=85.0, actor="operator")
     wd = promoted["watchdog"]
     assert wd["state"] == "soaking"
-    assert daemon.models.get_recipe("deepseek-v41-1017")["drafter_artifact_id"] == cand["artifact_id"]
+    assert daemon.models.get_recipe("dsv41-1214-uncensored")["drafter_artifact_id"] == cand["artifact_id"]
 
     # Live regression triggers automatic watchdog rollback + candidate lockout!
     daemon.evolution.update_policy({"watchdog_min_samples": 3})
     for _ in range(3):
         wd = daemon.evolution.observe_watchdog(wd["watchdog_id"], tau=4.1, decode_tok_s=74.0)
     assert wd["state"] == "rolled_back"
-    assert daemon.models.get_recipe("deepseek-v41-1017")["drafter_artifact_id"] == "art-deepseek-dspark-h8"
+    assert daemon.models.get_recipe("dsv41-1214-uncensored")["drafter_artifact_id"] == "art-dsv41-1214-dspark-h5"
     assert daemon.models.get_artifact(cand["artifact_id"])["acceptance_status"] == "invalidated"
 
 
@@ -606,7 +620,7 @@ def test_http_full_route_matrix_and_rollups(env):
     clock.advance(60.0)
     daemon.store.put_metrics(clock(), {"node-0/gpu/temp_c": 57.0})
     daemon.store.rollup_and_prune(clock())
-    daemon.store.add_request(ts=clock(), recipe_id="deepseek-v41-1017", model="deepseek-v4.1-flash", status="ok", prompt_tokens=100, generated_tokens=50, decode_tok_s=88.0)
+    daemon.store.add_request(ts=clock(), recipe_id="dsv41-1214-uncensored", model="deepseek-v4.1-flash", status="ok", prompt_tokens=100, generated_tokens=50, decode_tok_s=88.0)
 
     srv = make_server(daemon, "127.0.0.1", 0)
     port = srv.server_address[1]
@@ -682,7 +696,7 @@ def test_http_full_route_matrix_and_rollups(env):
             "prompt_tokens": 500, "generated_tokens": 250000, "verify_steps": 50000, "accepted_tokens": 225000,
             "rejected_positions": 1000, "decode_tok_s": 86.0,
         })
-        tr = call("POST", "/api/evolution/trigger", {"force": True, "model_family": "deepseek_v41", "recipe_id": "deepseek-v41-1017"})[1]
+        tr = call("POST", "/api/evolution/trigger", {"force": True, "model_family": "deepseek_v41", "recipe_id": "dsv41-1214-uncensored"})[1]
         run_id = tr["run"]["run_id"]
         ev = call("POST", f"/api/evolution/runs/{run_id}/evaluate", {
             "candidate_drafter_id": aid, "candidate_sha": "c" * 64, "baseline_sha": "base",
@@ -803,12 +817,12 @@ def test_full_4stage_evo_cycle_preemption_resume_and_isolated_rollback(env):
 
     # 9a. Test user-traffic preemption mid-training -> checkpoint flushed -> resume cleanly on next idle tick!
     run_p = daemon.evolution.create_run(
-        model_family="deepseek_v41", recipe_id="deepseek-v41-1017", tenant_id="zhangsan",
-        baseline_drafter_id="art-deepseek-dspark-h8", trigger_reason="preempt_resume_test",
+        model_family="deepseek_v41", recipe_id="dsv41-1214-uncensored", tenant_id="zhangsan",
+        baseline_drafter_id="art-dsv41-1214-dspark-h5", trigger_reason="preempt_resume_test",
     )
     j1 = daemon.jobs.submit(
         kind="evo_cycle", title="Preemptible evo cycle", requires_gpu=True,
-        recipe_id="deepseek-v41-1017",
+        recipe_id="dsv41-1214-uncensored",
         steps=["extract_signals", "train_resumable", "export_artifact", "paired_replay_gate"],
         payload={"run_id": run_p["run_id"], "tenant_id": "zhangsan", "model_family": "deepseek_v41", "total_steps": 40, "step_sleep_s": 0.02},
     )
@@ -849,7 +863,7 @@ def test_full_4stage_evo_cycle_preemption_resume_and_isolated_rollback(env):
     cand_art = daemon.models.get_artifact(cand_id)
     assert cand_art["kind"] == "drafter_adapter" and cand_art["owner_tenant_id"] == "zhangsan"
     assert daemon.tenants.get("zhangsan")["active_adapters"]["deepseek_v41"] == cand_id
-    assert daemon.models.get_recipe("deepseek-v41-1017")["drafter_artifact_id"] == "art-deepseek-dspark-h8"
+    assert daemon.models.get_recipe("dsv41-1214-uncensored")["drafter_artifact_id"] == "art-dsv41-1214-dspark-h5"
 
     # 9b. Live regression via TraceVault.tap_request auto-rolls back ONLY zhangsan; lisi untouched!
     for i in range(3):

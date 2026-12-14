@@ -381,7 +381,7 @@ def test_exl3_http_api_cli_and_telemetry_snapshot(tmp_path):
         assert code == 200
         assert "effort_tiers" not in ov
         assert {r["recipe_id"] for r in ov["recipes"]} == {
-            "deepseek-v41-1017", "glm53-fp8", "glm53-nvfp4-2x1m"
+            "dsv41-1214-uncensored", "glm53-fp8", "glm53-nvfp4-2x1m"
         }
         h0 = ov["hosts"][0]
         assert h0["cpu"]["util_pct"] == 25.0

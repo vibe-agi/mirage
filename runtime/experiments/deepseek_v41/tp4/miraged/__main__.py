@@ -86,7 +86,7 @@ def _cmd_plan(argv: list[str]) -> int:
     """Dry-run a full recipe switch against FakeCluster and print the exact command plan."""
     ap = argparse.ArgumentParser(prog="miraged plan")
     ap.add_argument("--cluster", required=True)
-    ap.add_argument("--from", dest="frm", default="deepseek-v41-1017")
+    ap.add_argument("--from", dest="frm", default="dsv41-1214-uncensored")
     ap.add_argument("--to", dest="to", default="glm53-fp8")
     args = ap.parse_args(argv)
 

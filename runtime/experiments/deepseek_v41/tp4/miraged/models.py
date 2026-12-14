@@ -504,9 +504,9 @@ class ModelRegistry:
 
     def seed_defaults(self, cluster: dict[str, Any]) -> int:
         """Idempotently populate Mirage's real 4-Spark artifacts & Recipes on first boot."""
-        ds_unit = cluster.get("unit") or "mirage-tp4-20261022-v1.service"
         if self.store.query_one("SELECT 1 FROM recipes LIMIT 1") is not None:
             # Older seeds prepended tp4- to the name already used by mirage_cluster.py.
+            ds_unit = cluster.get("unit") or "mirage-tp4-20261022-v1.service"
             native = self.get_recipe("deepseek-v41-1017")
             old_unit = f"mirage-tp4-{cluster.get('name')}.service"
             if native and native["deploy"].get("unit") == old_unit and ds_unit != old_unit:
@@ -515,46 +515,31 @@ class ModelRegistry:
         hosts = list(cluster.get("host_names") or ["node-0", "node-1", "node-2", "node-3"])
         work_root = ((cluster.get("paths") or {}).get("work_root") or "/srv/mirage").rstrip("/")
         world = len(hosts)
-        overlay_sha = ((cluster.get("overlay") or {}).get("sha256")) or "88324ceaa2c0754a2bdb4ef6bb388a088438e352358343e6c2c882009cdde864"
-        ds_prefix = cluster.get("container_prefix") or "mirage-tp4-20261022-v1-r"
 
         ds_base = self.register_artifact(
-            artifact_id="art-deepseek-v41-1017-base",
+            artifact_id="art-dsv41-1214-uncensored",
             kind="base_weights",
-            name="DeepSeek-V4.1-Flash-1017 (FP8+MXFP4 + NVMe Engram)",
-            source_uri="hf://deepseek-ai/DeepSeek-V4.1-Flash-1017",
-            revision="1bae0e1088993b9b82de08f59de5be5a34e42170",
-            sha256="b3d1c275eca63f52afb3c0dbf2088ada3cd9740ca3f896a42df69757a2e83696",
-            size_bytes=510_311_045_295,
+            name="OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored (Native MXFP4/FP8)",
+            source_uri="hf://OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored",
+            revision="d740b78e2845ca50372479d3533139fc94dc1f91",
+            sha256="dsv41-1214-uncensored-d740b78e2845ca50",
+            size_bytes=510_306_536_202,
             hosts=hosts,
             acceptance_status="verified",
-            provenance={"format": "fp8-fp4-mixed", "engram_nvme_gib": 197.0},
-            actor="system",
-        )
-        ds_overlay = self.register_artifact(
-            artifact_id="art-deepseek-1017-overlay-drowzeys",
-            kind="overlay",
-            name="drowzeys wo_b L10-35 Abliterated Overlay",
-            source_uri="hf://drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abliterated/wo_b_l10_35_1017.safetensors",
-            revision="1aa2ab915d75d7686ce28274877e764769552662",
-            sha256=overlay_sha,
-            size_bytes=272_896_000 * world,
-            hosts=hosts,
-            acceptance_status="verified",
-            provenance={"layers": "10..35", "tensor": "attn.wo_b"},
+            provenance={"format": "mxfp4-fp8", "engram_nvme_gib": 197.0, "uncensored": True},
             actor="system",
         )
         ds_drafter = self.register_artifact(
-            artifact_id="art-deepseek-dspark-h8",
+            artifact_id="art-dsv41-1214-dspark-h5",
             kind="drafter",
-            name="DSpark H8 (FP8 Head + MXFP4 Experts)",
-            source_uri=f"local://{work_root}/tp4-dspark-h8",
-            revision="tp4-dspark-h8",
-            sha256="dspark-h8-tp4-20261027",
+            name="DeepSeek-V4.1-Flash-1214 Built-in DSpark H5",
+            source_uri="hf://OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored#dspark",
+            revision="d740b78e2845ca50372479d3533139fc94dc1f91",
+            sha256="dsv41-1214-dspark-h5-builtin",
             size_bytes=2_649_623_144 * world,
             hosts=hosts,
             acceptance_status="verified",
-            provenance={"head_numerics": "fp8", "reserve_bytes": 2_649_623_144},
+            provenance={"block_size": 5, "builtin": True},
             actor="system",
         )
         glm_fp8 = self.register_artifact(
@@ -598,38 +583,46 @@ class ModelRegistry:
         )
 
         self.save_recipe(
-            recipe_id="deepseek-v41-1017",
-            label="DeepSeek V4.1 Flash (1017 + Overlay + DSpark H8)",
+            recipe_id="dsv41-1214-uncensored",
+            label="DeepSeek-V4.1-Flash 1214 原生无审查 (MXFP4/FP8 + Engram + DSpark H5 · 6槽)",
             model_family="deepseek_v41",
-            served_model="deepseek-v4.1-flash",
+            served_model="deepseek-v41-flash-1214-uncensored",
             base_artifact_id=ds_base["artifact_id"],
-            overlay_artifact_id=ds_overlay["artifact_id"],
             drafter_artifact_id=ds_drafter["artifact_id"],
             deploy={
-                "kind": "systemd_containers",
-                "unit": ds_unit,
+                "kind": "containers",
+                "unit": None,
                 "hosts": hosts,
-                "containers": [f"{ds_prefix}{r}" for r in range(world)],
-                "health_mode": "json",
-                "health_path": "/healthz",
-                "metrics_path": None,
+                "containers": [f"dsv41-1214-unc-r{r}" for r in range(world)],
+                "health_mode": "prometheus",
+                "health_path": "/health",
+                "metrics_path": "/metrics/prometheus",
                 "stop_timeout_s": 30,
                 "start_timeout_s": 900,
                 "typical_start_s": 90,
             },
             runtime_profile={
                 "world_size": world,
-                "format": "fp8-mxfp4-mixed",
+                "format": "mxfp4-fp8",
+                "quant": "mxfp4-fp8",
+                "engine": "dgpp-serve-nccl",
+                "transport": "ring_roce_2hop_dual_rail",
+                "drafter": "dspark-h5-builtin",
+                "kv_dtype": "compressed",
+                "nvme_cache": "/data/dgpp-nvme-cache/dsv41-1214-unc",
                 "max_context": 1048576,
-                "slots": 3,
+                "slots": 6,
                 "weights_per_rank_gib": 77.6,
                 "disk_offload_gib": 197.0,
-                "kv_gib_override": 9.5,
-                "drafter_gib": 2.47,
-                "workspace_gib": 5.5,
-                "rank0_extra_gib": 2.0,
-                "os_baseline_gib": 10.8,
-                "mem_floor_gib": 16.0,
+                "kv_gib_override": 20.0,
+                "drafter_gib": 0.0,
+                "adapter_bank_gib": 0.0,
+                "workspace_gib": 4.0,
+                "rank0_extra_gib": 1.5,
+                "os_baseline_gib": 6.0,
+                "mem_floor_gib": 12.0,
+                "openai_only": True,
+                "anthropic_compat": "translate",
             },
             status="active",
             actor="system",

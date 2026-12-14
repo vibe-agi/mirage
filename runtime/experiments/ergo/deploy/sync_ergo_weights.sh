@@ -3,7 +3,7 @@
 #   1) HawkBearPig/Ergo-EXL3-3.08bpw          (435 GB, 65 safetensors)
 #   2) HawkBearPig/Ergo-dspark-EXL3-4bit      (1.91 GB, full 262K multilingual vocab)
 #   3) Optional: Ergo-Uncensored-3.08bpw      (+8.35 GB range fetch from freakyskittle/Ergo-Uncensored-EXL3-3.25bpw)
-#   4) Optional: LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw (257.6 GB; reuses existing Engram shards)
+#   4) Optional: OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored (475.26 GiB, 48 safetensors, native MXFP4/FP8)
 #
 # Safety:
 # - Uses nice -n 19 + ionice -c 3 so background downloads never starve live serving.
@@ -18,7 +18,7 @@ HUB_HOST="${HUB_HOST:-node-1}"
 SSH_USER="${SSH_USER:-mirage}"
 MODEL_ROOT="${MODEL_ROOT:-/data/models}"
 SPLICE_UNCENSORED="${SPLICE_UNCENSORED:-1}"
-INCLUDE_DSV41_EXL3="${INCLUDE_DSV41_EXL3:-0}"
+INCLUDE_DSV41_1214="${INCLUDE_DSV41_1214:-0}"
 CONCURRENCY="${CONCURRENCY:-4}"
 DRY_RUN="${DRY_RUN:-0}"
 
@@ -38,7 +38,7 @@ Usage: sync_ergo_weights.sh [options]
   --hub-host HOST        Primary download host (default: node-1)
   --model-root DIR       Model root on all Sparks (default: /data/models)
   --no-uncensored        Skip 39-layer uncensored 6-bit dense splice (+8.35 GB)
-  --with-dsv41-exl3      Also download & sync DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw (257.6 GB)
+  --with-dsv41-1214      Also download & sync OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored (475.26 GiB)
   --concurrency N        Parallel file streams per download (default: 4)
   --dry-run              Print planned actions without transferring data
 EOF
@@ -50,7 +50,7 @@ while [[ $# -gt 0 ]]; do
     --hub-host) HUB_HOST="$2"; shift 2 ;;
     --model-root) MODEL_ROOT="$2"; shift 2 ;;
     --no-uncensored) SPLICE_UNCENSORED=0; shift ;;
-    --with-dsv41-exl3) INCLUDE_DSV41_EXL3=1; shift ;;
+    --with-dsv41-1214) INCLUDE_DSV41_1214=1; shift ;;
     --concurrency) CONCURRENCY="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -71,7 +71,7 @@ echo "  HF_ENDPOINT       : ${HF_ENDPOINT}"
 echo "  HUB_HOST          : ${HUB_HOST}"
 echo "  MODEL_ROOT        : ${MODEL_ROOT}"
 echo "  SPLICE_UNCENSORED : ${SPLICE_UNCENSORED} (+8.35 GB range fetch, zero requant)"
-echo "  INCLUDE_DSV41_EXL3: ${INCLUDE_DSV41_EXL3}"
+echo "  INCLUDE_DSV41_1214: ${INCLUDE_DSV41_1214}"
 echo "  CONCURRENCY       : ${CONCURRENCY}"
 
 # Remote stdlib-only resumable HF downloader (works even without huggingface-cli/aria2c).
@@ -211,29 +211,29 @@ if [[ "$SPLICE_UNCENSORED" == "1" ]]; then
   fi
 fi
 
-# 3. Optional DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw
-if [[ "$INCLUDE_DSV41_EXL3" == "1" ]]; then
-  download_repo_on_hub "LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw" "deepseek-v41-flash-1017-exl3-3.5bpw" "assets/"
+# 3. Optional OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored (natively uncensored MXFP4/FP8)
+if [[ "$INCLUDE_DSV41_1214" == "1" ]]; then
+  download_repo_on_hub "OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored" "OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored" ""
 fi
 
-# 4. 200GbE direct ring fan-out (preserves hardlinks with -H to save SSD writes & space!)
+# 4. 200GbE direct ring fan-out (preserves hardlinks with -H and nested org/repo dirs with -R)
 sync_dirs=("ergo-exl3-3.08bpw" "ergo-dspark-exl3-4bit")
 if [[ "$SPLICE_UNCENSORED" == "1" ]]; then
   sync_dirs+=("ergo-uncensored-exl3-3.08bpw")
 fi
-if [[ "$INCLUDE_DSV41_EXL3" == "1" ]]; then
-  sync_dirs+=("deepseek-v41-flash-1017-exl3-3.5bpw")
+if [[ "$INCLUDE_DSV41_1214" == "1" ]]; then
+  sync_dirs+=("OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored")
 fi
 
 SRC_ARGS=""
 for d in "${sync_dirs[@]}"; do
-  SRC_ARGS+=" '${MODEL_ROOT}/${d}'"
+  SRC_ARGS+=" '${d}'"
 done
 
 echo "--> Fan-out over 200GbE ring: ${HUB_HOST} -> ${RING_PEERS_FROM_R1[*]} -> ${RING_PEER_R3_FROM_R0}"
 for peer in "${RING_PEERS_FROM_R1[@]}"; do
-  run_hub "nice -n 19 ionice -c 3 rsync -aH --info=progress2 --partial -e 'ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new' ${SRC_ARGS} '${SSH_USER}@${peer}:${MODEL_ROOT}/'"
+  run_hub "cd '${MODEL_ROOT}' && nice -n 19 ionice -c 3 rsync -aHR --info=progress2 --partial -e 'ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new' ${SRC_ARGS} '${SSH_USER}@${peer}:${MODEL_ROOT}/'"
 done
-run_hub "ssh -o BatchMode=yes '${SSH_USER}@${RING_HOP_R0}' \"nice -n 19 ionice -c 3 rsync -aH --info=progress2 --partial -e 'ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new' ${SRC_ARGS} '${SSH_USER}@${RING_PEER_R3_FROM_R0}:${MODEL_ROOT}/'\""
+run_hub "ssh -o BatchMode=yes '${SSH_USER}@${RING_HOP_R0}' \"cd '${MODEL_ROOT}' && nice -n 19 ionice -c 3 rsync -aHR --info=progress2 --partial -e 'ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new' ${SRC_ARGS} '${SSH_USER}@${RING_PEER_R3_FROM_R0}:${MODEL_ROOT}/'\""
 
 echo "== Weight sync complete! =="

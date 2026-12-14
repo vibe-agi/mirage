@@ -19,13 +19,12 @@ link_hf() {
 link_hf "HawkBearPig--Ergo-EXL3-3.08bpw" "${MODEL_ROOT}/ergo-exl3-3.08bpw"
 link_hf "Mirage--Ergo-Uncensored-EXL3-3.08bpw" "${MODEL_ROOT}/ergo-uncensored-exl3-3.08bpw"
 link_hf "HawkBearPig--Ergo-dspark-EXL3-4bit" "${MODEL_ROOT}/ergo-dspark-exl3-4bit"
-link_hf "LibertAIDAI--DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw" "${MODEL_ROOT}/deepseek-v41-flash-1017-exl3-3.5bpw"
-link_hf "deepseek-ai--DeepSeek-V4.1-Flash-1017" "${MODEL_ROOT}/deepseek-ai/DeepSeek-V4.1-Flash-1017"
+link_hf "OpenUncensored--DeepSeek-V4.1-Flash-1214-Uncensored" "${MODEL_ROOT}/OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored"
 
 mk_ctr() {
   local cname="$1" cfg="$2" alias="$3"
   local -a extra_env=()
-  if [[ "$alias" == ergo-* ]]; then
+  if [[ "$cname" == ergo-* || "$cname" == dsv41-* || "$alias" == ergo-* || "$alias" == deepseek-v41-* ]]; then
     extra_env=(-e NCCL_NET_MERGE_LEVEL=LOC -e NCCL_IB_EXTENDED_IPV4_GIDS=1 -e NCCL_IB_PRESERVE_PCI_DOMAIN=1)
   fi
   local st
@@ -92,8 +91,6 @@ mk_ctr() {
 
 mk_ctr "ergo-dgpp-r${rank}"      "cluster_ergo_exl3_308_nccl_w4.json"           "ergo-exl3-3.08bpw"
 mk_ctr "ergo-unc-dgpp-r${rank}"  "cluster_ergo_uncensored_308_nccl_w4.json"     "ergo-uncensored-exl3-3.08bpw"
-mk_ctr "dsv41-exl3-r${rank}"     "cluster_dsv41_exl3_35_nccl_w4.json"           "deepseek-v41-flash-exl3-3.5bpw"
-mk_ctr "dsv41-mxfp4-unc-r${rank}" "cluster_dsv41_mxfp4_uncensored_nccl_w4.json" "deepseek-v41-flash-mxfp4-uncensored"
-mk_ctr "dsv41-exl3-unc-r${rank}" "cluster_dsv41_exl3_35_uncensored_nccl_w4.json" "deepseek-v41-flash-exl3-3.5bpw-uncensored"
+mk_ctr "dsv41-1214-unc-r${rank}" "cluster_dsv41_1214_uncensored_nccl_w4.json"   "deepseek-v41-flash-1214-uncensored"
 echo "=== $(hostname) (rank ${rank}) ==="
 docker ps -a --format '  [{{.Names}}] {{.Status}}' | grep -E 'glm-srv|ergo-|dsv41-'

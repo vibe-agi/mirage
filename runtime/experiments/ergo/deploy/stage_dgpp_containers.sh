@@ -77,9 +77,9 @@ create_rank_container() {
   local cfg_name="$4"
   local alias="$5"
   local extra_env="${6:-}"
-  # Keep all four PFs separate so the Ergo bulk channels see each GID
+  # Keep all four PFs separate so bulk channels see each GID
   # exactly once and can use both PCI roots on each cable.
-  if [[ "$alias" == ergo-* ]]; then
+  if [[ "$cname" == ergo-* || "$cname" == dsv41-* || "$alias" == ergo-* || "$alias" == deepseek-v41-* ]]; then
     extra_env+=" -e NCCL_NET_MERGE_LEVEL=LOC -e NCCL_IB_EXTENDED_IPV4_GIDS=1 -e NCCL_IB_PRESERVE_PCI_DOMAIN=1"
   fi
 
@@ -166,8 +166,7 @@ link_hf() {
 link_hf 'HawkBearPig--Ergo-EXL3-3.08bpw' '${MODEL_ROOT}/ergo-exl3-3.08bpw'
 link_hf 'Mirage--Ergo-Uncensored-EXL3-3.08bpw' '${MODEL_ROOT}/ergo-uncensored-exl3-3.08bpw'
 link_hf 'HawkBearPig--Ergo-dspark-EXL3-4bit' '${MODEL_ROOT}/ergo-dspark-exl3-4bit'
-link_hf 'LibertAIDAI--DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw' '${MODEL_ROOT}/deepseek-v41-flash-1017-exl3-3.5bpw'
-link_hf 'deepseek-ai--DeepSeek-V4.1-Flash-1017' '${MODEL_ROOT}/deepseek-ai/DeepSeek-V4.1-Flash-1017'
+link_hf 'OpenUncensored--DeepSeek-V4.1-Flash-1214-Uncensored' '${MODEL_ROOT}/OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored'
 "
   if [[ "$DRY_RUN" == "1" ]]; then
     echo "[dry-run] scp dgpp-serve + configs -> ${host}:${STAGE_DIR}/"
@@ -178,16 +177,11 @@ link_hf 'deepseek-ai--DeepSeek-V4.1-Flash-1017' '${MODEL_ROOT}/deepseek-ai/DeepS
     scp -q \
       "${DEPLOY_DIR}/cluster_ergo_exl3_308_nccl_w4.json" \
       "${DEPLOY_DIR}/cluster_ergo_uncensored_308_nccl_w4.json" \
-      "${DEPLOY_DIR}/cluster_dsv41_exl3_35_nccl_w4.json" \
-      "${DEPLOY_DIR}/cluster_dsv41_mxfp4_uncensored_nccl_w4.json" \
-      "${DEPLOY_DIR}/cluster_dsv41_exl3_35_uncensored_nccl_w4.json" \
+      "${DEPLOY_DIR}/cluster_dsv41_1214_uncensored_nccl_w4.json" \
       "${SSH_USER}@${host}:${STAGE_DIR}/configs/"
   fi
 
-  # Pre-check overlay file presence when MODEL_ROOT is on the remote host
-  run_host "$host" "if [ ! -f '${MODEL_ROOT}/overlays/wo_b_l10_35_1017.safetensors' ]; then echo 'WARN: ${MODEL_ROOT}/overlays/wo_b_l10_35_1017.safetensors missing on ${host} (required before activating uncensored dsv41 recipes)' >&2; fi"
-
-  # Create STOPPED containers for all 5 dgpp-serve recipes (Ergo EXL3 + DeepSeek-V4.1 MXFP4/EXL3)
+  # Create STOPPED containers for all 3 dgpp-serve recipes (Ergo EXL3 + DeepSeek-V4.1 1214 Uncensored)
   create_rank_container "$host" "$rank" \
     "ergo-dgpp-r${rank}" \
     "cluster_ergo_exl3_308_nccl_w4.json" \
@@ -199,19 +193,9 @@ link_hf 'deepseek-ai--DeepSeek-V4.1-Flash-1017' '${MODEL_ROOT}/deepseek-ai/DeepS
     "ergo-uncensored-exl3-3.08bpw"
 
   create_rank_container "$host" "$rank" \
-    "dsv41-exl3-r${rank}" \
-    "cluster_dsv41_exl3_35_nccl_w4.json" \
-    "deepseek-v41-flash-exl3-3.5bpw"
-
-  create_rank_container "$host" "$rank" \
-    "dsv41-mxfp4-unc-r${rank}" \
-    "cluster_dsv41_mxfp4_uncensored_nccl_w4.json" \
-    "deepseek-v41-flash-mxfp4-uncensored"
-
-  create_rank_container "$host" "$rank" \
-    "dsv41-exl3-unc-r${rank}" \
-    "cluster_dsv41_exl3_35_uncensored_nccl_w4.json" \
-    "deepseek-v41-flash-exl3-3.5bpw-uncensored"
+    "dsv41-1214-unc-r${rank}" \
+    "cluster_dsv41_1214_uncensored_nccl_w4.json" \
+    "deepseek-v41-flash-1214-uncensored"
 done
 
 echo "== All containers staged in CREATED (stopped) state. Zero disruption to live serving. =="

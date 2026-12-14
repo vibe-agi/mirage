@@ -282,21 +282,20 @@ def seed_default_aliases(recipes: list[dict[str, Any]]) -> dict[str, dict[str, A
             "description": "Z.ai GLM-5.3-Flash (official base name — route to FP8/NVFP4/Red-Snow variant in Studio)",
         }
 
-    # 3. deepseek-v4.1-flash -> prefer deepseek-v41-1017 or dsv41-exl3-35
-    dsv_target = (
-        "deepseek-v41-1017"
-        if _available("deepseek-v41-1017")
-        else (
-            "dsv41-exl3-35"
-            if _available("dsv41-exl3-35")
-            else _pick(lambda r: "deepseek" in str(r.get("model_family", "")).lower() or "dsv41" in str(r.get("recipe_id", "")).lower())
-        )
-    )
+    # 3. deepseek-v4.1-flash -> prefer dsv41-1214-uncensored first, then fallback to other dsv41 recipes
+    dsv_target = next(
+        (
+            rid
+            for rid in ("dsv41-1214-uncensored", "deepseek-v41-1017", "dsv41-mxfp4-uncensored", "dsv41-exl3-35")
+            if _available(rid)
+        ),
+        None,
+    ) or _pick(lambda r: "deepseek" in str(r.get("model_family", "")).lower() or "dsv41" in str(r.get("recipe_id", "")).lower())
     if dsv_target:
         seeded["deepseek-v4.1-flash"] = {
             "alias": "deepseek-v4.1-flash",
             "recipe_id": dsv_target,
-            "description": "DeepSeek-V4.1-Flash (official base name — route to EXL3/FP8 variant in Studio)",
+            "description": "DeepSeek-V4.1-Flash (official base name — route to 1214 Uncensored/MXFP4/FP8 variant in Studio)",
         }
 
     # 4. kimi-k3.1-pro -> prefer unified 1M V2 TP4+EP4+DCP4, then legacy TP4 / Tensor / FP32

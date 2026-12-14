@@ -57,6 +57,7 @@ def test_synthetic_cluster_validates_and_renders():
         "runtime/experiments/glm53_flash/engine/glm_service.sh",
         "runtime/experiments/ergo/deploy/create_one_rank.sh",
         "runtime/experiments/ergo/deploy/stage_dgpp_containers.sh",
+        "runtime/experiments/ergo/deploy/sync_ergo_weights.sh",
         "runtime/experiments/ergo/scripts/build_dgpp_native.sh",
     ],
 )
@@ -65,6 +66,25 @@ def test_production_shell_scripts_parse(rel_path: str):
     assert p.is_file(), f"missing script: {rel_path}"
     res = subprocess.run(["bash", "-n", str(p)], capture_output=True, text=True)
     assert res.returncode == 0, res.stderr
+
+
+def test_dsv41_1214_deploy_scripts_dual_pcie_nccl_and_no_1017_overlay():
+    for rel in (
+        "runtime/experiments/ergo/deploy/create_one_rank.sh",
+        "runtime/experiments/ergo/deploy/stage_dgpp_containers.sh",
+    ):
+        text = (ROOT / rel).read_text(encoding="utf-8")
+        assert "OpenUncensored--DeepSeek-V4.1-Flash-1214-Uncensored" in text
+        assert "dsv41-1214-unc-r" in text
+        assert "cluster_dsv41_1214_uncensored_nccl_w4.json" in text
+        assert "dsv41-*" in text
+        assert "NCCL_NET_MERGE_LEVEL=LOC" in text
+        assert "NCCL_IB_EXTENDED_IPV4_GIDS=1" in text
+        assert "NCCL_IB_PRESERVE_PCI_DOMAIN=1" in text
+        assert "wo_b_l10_35_1017.safetensors" not in text
+    sync_text = (ROOT / "runtime/experiments/ergo/deploy/sync_ergo_weights.sh").read_text(encoding="utf-8")
+    assert "OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored" in sync_text
+    assert "DeepSeek-V4.1-Flash-1017" not in sync_text
 
 
 def test_deploy_script_help_runs():

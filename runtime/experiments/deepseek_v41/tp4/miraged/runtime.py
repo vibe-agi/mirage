@@ -290,7 +290,7 @@ class ClusterRuntime:
             or (
                 isinstance(active_recipe, dict)
                 and (deploy.get("metrics_path") == "/metrics/prometheus"
-                     or any("dgpp" in str(c) or "ergo" in str(c) or "dsv41-exl3" in str(c) for c in containers))
+                     or any("dgpp" in str(c) or "ergo" in str(c) or "dsv41-" in str(c) for c in containers))
             )
         )
         active_binding = self.active_nvme_binding(active_recipe) if is_dgpp_running else None
@@ -772,9 +772,9 @@ class FakeCluster:
         act = self.active_recipe()
         if act is None or act["recipe_id"] in self.fail_health_for:
             return 503, b'{"status":"starting"}'
-        if url.endswith("/metrics"):
-            if self.nvme_metrics is not None:
-                return 200, json.dumps(self.nvme_metrics).encode("utf-8")
+        if url.endswith("/metrics") and self.nvme_metrics is not None:
+            return 200, json.dumps(self.nvme_metrics).encode("utf-8")
+        if url.endswith("/metrics") or url.endswith("/metrics/prometheus"):
             body = (
                 f'mirage_num_running_reqs 0\n'
                 f'mirage_num_queue_reqs 0\n'

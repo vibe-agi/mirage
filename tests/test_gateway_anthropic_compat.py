@@ -361,26 +361,33 @@ def test_dgpp_exl3_recipes_rule_h_admission(tmp_path: Path):
             assert adm["admitted"] is True, f"{rcp['recipe_id']} refused: {adm['reason']}"
             assert adm["min_headroom_gib"] >= adm["floor_gib"]
             seen_ids.add(rcp["recipe_id"])
-        assert {"ergo-uncensored-308", "dsv41-exl3-35", "dsv41-mxfp4-uncensored", "dsv41-exl3-35-uncensored"} <= seen_ids
+        assert {"ergo-uncensored-308", "ergo-exl3-308", "dsv41-1214-uncensored"} <= seen_ids
+        assert {"dsv41-exl3-35", "dsv41-mxfp4-uncensored", "dsv41-exl3-35-uncensored"}.isdisjoint(seen_ids)
 
-        # Verify both new DeepSeek-V4.1 weight_overlay cluster templates are valid and pin the exact SHA-256
+        # Verify natively uncensored DeepSeek-V4.1-Flash-1214 cluster template omits 1017 weight_overlay
         deploy_dir = catalog_path.parent
-        pinned_sha = "88324ceaa2c0754a2bdb4ef6bb388a088438e352358343e6c2c882009cdde864"
-        for cfg_name, want_model, want_slots in (
-            ("cluster_dsv41_mxfp4_uncensored_nccl_w4.json", "deepseek-ai/DeepSeek-V4.1-Flash-1017", 6),
-            ("cluster_dsv41_exl3_35_uncensored_nccl_w4.json", "LibertAIDAI/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw", 16),
+        for retired in (
+            "cluster_dsv41_mxfp4_uncensored_nccl_w4.json",
+            "cluster_dsv41_exl3_35_nccl_w4.json",
+            "cluster_dsv41_exl3_35_uncensored_nccl_w4.json",
         ):
-            cfg_doc = json.loads((deploy_dir / cfg_name).read_text(encoding="utf-8"))
-            assert cfg_doc["model"] == want_model
-            eng = cfg_doc["engine"]
-            assert eng["max_concurrency"] == want_slots
-            assert eng["weight_overlay"] == "/data/models/overlays/wo_b_l10_35_1017.safetensors"
-            assert eng["weight_overlay_sha256"] == pinned_sha
-            assert eng["lookup_draft"] is True
-            assert eng["mtp_schedule_calibrate"] is True
-            assert eng["mtp_schedule_lambda_buckets"] is True
-            assert cfg_doc["nvme_cache"]["enabled"] is True
-            assert cfg_doc["nvme_cache"]["path"].startswith("/data/dgpp-nvme-cache/")
+            assert not (deploy_dir / retired).exists(), f"retired 1017 config still present: {retired}"
+
+        cfg_doc = json.loads((deploy_dir / "cluster_dsv41_1214_uncensored_nccl_w4.json").read_text(encoding="utf-8"))
+        assert cfg_doc["model"] == "OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored"
+        eng = cfg_doc["engine"]
+        assert eng["max_concurrency"] == 6
+        assert eng["kv_capacity"] == 1048576
+        assert eng["bf16_weights"] == "bf12"
+        assert eng["prefill"] == "bounded"
+        assert eng["collective_transport"] == "ring_roce"
+        assert eng["mtp"] is True and eng["mtp_depth"] == 5
+        assert "weight_overlay" not in eng and "weight_overlay_sha256" not in eng
+        assert eng["lookup_draft"] is True
+        assert eng["mtp_schedule_calibrate"] is True
+        assert eng["mtp_schedule_lambda_buckets"] is True
+        assert cfg_doc["nvme_cache"]["enabled"] is True
+        assert cfg_doc["nvme_cache"]["path"] == "/data/dgpp-nvme-cache/dsv41-1214-unc"
     finally:
         daemon.close()
 
@@ -684,7 +691,7 @@ def test_model_aliases_and_official_api_pricing_savings(tmp_path: Path):
         assert set(aliases.keys()) == {"ergo", "glm-5.3-flash", "deepseek-v4.1-flash"}
         assert aliases["ergo"]["recipe_id"] == "ergo-uncensored-308"
         assert aliases["glm-5.3-flash"]["recipe_id"] == "glm53-fp8"
-        assert aliases["deepseek-v4.1-flash"]["recipe_id"] == "deepseek-v41-1017"
+        assert aliases["deepseek-v4.1-flash"]["recipe_id"] == "dsv41-1214-uncensored"
 
         # Switching a canonical alias target to another backend variant (e.g., EXL3 3.5bpw) works in-place
         daemon.set_model_alias("deepseek-v4.1-flash", "dsv41-exl3-35")
@@ -1073,7 +1080,7 @@ def test_control_plane_security_sql_pricing_and_alerts(tmp_path: Path):
         # 3. set_model_alias(activate=True) pre-validates before mutating SQLite
         before_target = {a["alias"]: a["recipe_id"] for a in daemon.list_model_aliases()}["glm-5.3-flash"]
         with pytest.raises(PermissionError):
-            daemon.set_model_alias("glm-5.3-flash", "deepseek-v41-1017", activate=True)
+            daemon.set_model_alias("glm-5.3-flash", "dsv41-1214-uncensored", activate=True)
         after_target = {a["alias"]: a["recipe_id"] for a in daemon.list_model_aliases()}["glm-5.3-flash"]
         assert after_target == before_target
 
@@ -1445,3 +1452,28 @@ def test_nvme_kv_scanner_detects_direct_and_nested_dsv41_bindings(tmp_path: Path
     assert cleaned["removed_bindings"] == ["dsv41/deadbeef01234567"]
     for h in cluster["host_names"]:
         assert set(fake.nvme_dirs[h]) == {"dsv41/a1b2c3d4e5f60718", "6278cc3389808715"}
+
+    # 4. Generalized dsv41-* fallback container detection works for dsv41-1214-unc-r0 even without /metrics JSON
+    recipe_1214 = {
+        "recipe_id": "dsv41-1214-uncensored",
+        "served_model": "deepseek-v41-flash-1214-uncensored",
+        "deploy": {
+            "kind": "containers",
+            "hosts": cluster["host_names"],
+            "containers": [f"dsv41-1214-unc-r{i}" for i in range(4)],
+            "health_mode": "prometheus",
+            "health_path": "/health",
+        },
+    }
+    fake_1214 = FakeCluster(cluster, [recipe_1214], active_recipe_id="dsv41-1214-uncensored")
+    fake_1214.nvme_active_binding = "dsv41-1214-unc/a1b2c3d4e5f60718"
+    rt_1214 = ClusterRuntime(
+        cluster=cluster,
+        local_host=cluster["host_names"][0],
+        remote_fn=fake_1214.remote,
+        http_fn=fake_1214.http,
+        sleep_fn=lambda _s: None,
+    )
+    insp_1214 = rt_1214.inspect_nvme_kv_cache(recipe_1214)
+    assert insp_1214["dgpp_running"] is True
+    assert insp_1214["active_binding"] == "dsv41-1214-unc/a1b2c3d4e5f60718"
