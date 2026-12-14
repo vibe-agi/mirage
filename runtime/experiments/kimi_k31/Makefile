@@ -64,13 +64,13 @@ k31_tp: tp_decode.cu prefix.cuh $(GLM)/include/mirage/backends/glm53_flash/media
 V2_FLAGS = -O3 -std=c++20 -gencode arch=compute_$(ARCH:sm_%=%),code=$(ARCH) -DK31_CUDA -DK31_TENSOR -Werror all-warnings -Xcompiler=-fopenmp,-Wall,-Wextra,-Werror,-ffp-contract=off --default-stream per-thread -I$(GLM)/include -I$(RDMA)
 v2_gemv4.o: $(GLM)/cuda/gemv4.cu $(GLM)/include/mirage/backends/glm53_flash/gemv4.h $(GLM)/include/mirage/backends/glm53_flash/pdl.cuh
 	$(NVCC) $(V2_FLAGS) -c $< -o $@
-v2_rdma.o: v2_rdma.cu v2_rdma.hpp $(wildcard $(RDMA)/rdma_*.hpp)
+rdma_fabric.o: $(RDMA)/rdma_fabric.cu $(RDMA)/rdma_fabric.hpp $(wildcard $(RDMA)/rdma_*.hpp)
 	$(NVCC) $(V2_FLAGS) -c $< -o $@
-k31_v2: k31_v2.cu v2_kernels.cuh v2_dsa.cuh v2_dflash.cuh v2_prefill.cuh v2_rdma.hpp $(HEADERS) $(GLM)/include/mirage/backends/glm53_flash/media_core.h $(GLM)/include/mirage/backends/glm53_flash/pdl.cuh $(GLM)/include/mirage/backends/glm53_flash/kda.h $(GLM)/include/mirage/backends/glm53_flash/gemv4.h $(wildcard $(RDMA)/rdma_*.hpp) $(PREFIX_SHA_OBJ) tp_kda.o tp_span.o v2_gemv4.o v2_rdma.o
-	$(NVCC) $(V2_FLAGS) $(PREFIX_SHA_FLAG) $< $(PREFIX_SHA_OBJ) tp_kda.o tp_span.o v2_gemv4.o v2_rdma.o -lcublas -libverbs -lpthread -o $@
+k31_v2: k31_v2.cu v2_kernels.cuh v2_dsa.cuh v2_dflash.cuh v2_prefill.cuh $(RDMA)/rdma_fabric.hpp $(HEADERS) $(GLM)/include/mirage/backends/glm53_flash/media_core.h $(GLM)/include/mirage/backends/glm53_flash/pdl.cuh $(GLM)/include/mirage/backends/glm53_flash/kda.h $(GLM)/include/mirage/backends/glm53_flash/gemv4.h $(wildcard $(RDMA)/rdma_*.hpp) $(PREFIX_SHA_OBJ) tp_kda.o tp_span.o v2_gemv4.o rdma_fabric.o
+	$(NVCC) $(V2_FLAGS) $(PREFIX_SHA_FLAG) $< $(PREFIX_SHA_OBJ) tp_kda.o tp_span.o v2_gemv4.o rdma_fabric.o -lcublas -libverbs -lpthread -o $@
 k31_v2_repack: k31_v2_repack.cu $(HEADERS) $(wildcard $(RDMA)/rdma_*.hpp) tp_gather.o
 	$(NVCC) $(V2_FLAGS) $< tp_gather.o -libverbs -lpthread -o $@
 
 clean:
-	rm -f k31_tp k31_v2 k31_v2_repack tp_kda.o tp_span.o tp_gather.o v2_gemv4.o v2_rdma.o
+	rm -f k31_tp k31_v2 k31_v2_repack tp_kda.o tp_span.o tp_gather.o v2_gemv4.o rdma_fabric.o
 	rm -f k31_probe k31_probe_cuda k31_probe_ring k31_test kda.o span.o bulk_link.o prefix_sha.o k31_stage_roce k31_attention k31_stage k31_stage_tensor k31_vision

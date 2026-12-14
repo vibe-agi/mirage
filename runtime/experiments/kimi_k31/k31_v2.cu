@@ -11,7 +11,7 @@
 //     FlashMLA FP8, and dual-rail split-relay bulk RDMA.
 #include "v2_prefill.cuh"
 #include "v2_dflash.cuh"
-#include "v2_rdma.hpp"
+#include "rdma_fabric.hpp"
 #include "mirage/backends/glm53_flash/kda.h"
 #include "mirage/backends/glm53_flash/media_core.h"
 #include "rdma_idle_gate.hpp"
@@ -347,7 +347,7 @@ struct V2Linear {
     else bf16_gemv(x_bf, ldx, n, cols, bf, rows, y, ldy, out_f32, add, s);
   }
   bool gemv_stage(const BF* x_bf, const __half* x_f16, long long ldx, int n, BF* own_y, long long ldy,
-                  bool add, V2RdmaRing& ring, cudaStream_t s) const {
+                  bool add, RdmaFabric& ring, cudaStream_t s) const {
     if (w8) return q8_gemv_stage(x_f16, ldx, n, cols, w8, sc, rows, own_y, ldy, add, ring, s);
     return bf16_gemv_stage(x_bf, ldx, n, cols, bf, rows, own_y, ldy, add, ring, s);
   }
@@ -750,9 +750,9 @@ std::vector<Blob> exchange_stdio(const Blob& local) {
   return all;
 }
 
-std::unique_ptr<V2RdmaRing> open_ring_stdio(int rank, bool bulk, size_t max_bytes,
+std::unique_ptr<RdmaFabric> open_ring_stdio(int rank, bool bulk, size_t max_bytes,
                                             int cpu, tp::RdmaIdleGate* gate) {
-  V2RdmaConfig cfg;
+  RdmaFabricConfig cfg;
   cfg.world = kWorld;
   cfg.rank = rank;
   cfg.bulk = bulk;
@@ -770,7 +770,7 @@ std::unique_ptr<V2RdmaRing> open_ring_stdio(int rank, bool bulk, size_t max_byte
     cfg.idle_linger = std::chrono::milliseconds(20);
     cfg.idle_strict = false;
   }
-  auto r = create_v2_rdma_ring(cfg);
+  auto r = create_rdma_fabric(cfg);
   std::vector<std::vector<tp::RdmaAddress>> addrs;
   for (auto& b : exchange_stdio(tp::encode_addresses(r->addresses())))
     addrs.push_back(tp::decode_addresses(b));
@@ -862,8 +862,8 @@ struct EngineV2 {
   DsaScratchV2 dsa_sc;
 
   tp::RdmaIdleGate idle_gate;
-  std::unique_ptr<V2RdmaRing> decode_ring;
-  std::unique_ptr<V2RdmaRing> bulk_ring;
+  std::unique_ptr<RdmaFabric> decode_ring;
+  std::unique_ptr<RdmaFabric> bulk_ring;
 
   static constexpr int kMaxDecR = 16;
   float* dec_frame = nullptr;
@@ -1805,7 +1805,7 @@ struct EngineV2 {
           ck(cudaStreamWaitEvent(bulk_stream, ev_main1, 0), "p2s h1 wait");
           void* ag_ev_ptrs[kMaxAgWaves];
           for (int i = 0; i < ag_waves; ++i) ag_ev_ptrs[i] = ev_ag[i];
-          V2RdmaRing::AgWaveRange ag_ranges[kMaxAgWaves]{};
+          RdmaFabric::AgWaveRange ag_ranges[kMaxAgWaves]{};
           int num_ag = 0;
           if (!bring.allreduce_bf16_rs_ag_streamed(out_buf + static_cast<size_t>(h0) * kHidden,
                                                    out_buf + static_cast<size_t>(h0) * kHidden,
@@ -1861,7 +1861,7 @@ struct EngineV2 {
         ck(cudaStreamWaitEvent(bulk_stream, ev_main, 0), "sres bulk wait");
         void* ag_ev_ptrs[kMaxAgWaves];
         for (int i = 0; i < ag_waves; ++i) ag_ev_ptrs[i] = ev_ag[i];
-        V2RdmaRing::AgWaveRange ag_ranges[kMaxAgWaves]{};
+        RdmaFabric::AgWaveRange ag_ranges[kMaxAgWaves]{};
         int num_ag = 0;
         if (!bring.allreduce_bf16_rs_ag_streamed(out_buf, out_buf, n_pad, kHidden * static_cast<int>(sizeof(BF)),
                                                  bulk_stream, ev_bulk, ag_ev_ptrs, ag_ranges, ag_waves, &num_ag))
@@ -2868,10 +2868,10 @@ struct EngineV2 {
 
   void run_profile(int mode, int pos) {
     if (mode == 0) {
-      // Bit-exact V2RdmaRing self-test + latency/bandwidth microbenchmark!
+      // Bit-exact RdmaFabric self-test + latency/bandwidth microbenchmark!
       uint8_t* d_in = prefill_ws_mem;
       uint8_t* d_out = prefill_ws_mem + (64ull << 20);
-      auto verify_a2a = [&](const char* name, V2RdmaRing& rg, size_t slice_bytes) {
+      auto verify_a2a = [&](const char* name, RdmaFabric& rg, size_t slice_bytes) {
         std::vector<uint32_t> hin(kWorld * slice_bytes / 4), hout(kWorld * slice_bytes / 4, 0);
         for (uint32_t d = 0; d < kWorld; ++d)
           for (size_t i = 0; i < slice_bytes / 4; ++i)
@@ -2889,7 +2889,7 @@ struct EngineV2 {
           }
         if (bad) throw std::runtime_error(std::string(name) + " bit mismatch: " + std::to_string(bad));
       };
-      auto verify_ar_bf16 = [&](const char* name, V2RdmaRing& rg, size_t bytes, bool in_place) {
+      auto verify_ar_bf16 = [&](const char* name, RdmaFabric& rg, size_t bytes, bool in_place) {
         size_t n = bytes / 2;
         std::vector<BF> hin(n), hout(n);
         for (size_t i = 0; i < n; ++i)
@@ -2920,7 +2920,7 @@ struct EngineV2 {
         ck(cudaMemcpy(d_in, hin.data(), bytes, cudaMemcpyHostToDevice), "ar_s H2D");
         void* ag_ev[kMaxAgWaves];
         for (int i = 0; i < kMaxAgWaves; ++i) ag_ev[i] = ev_ag[i];
-        V2RdmaRing::AgWaveRange ranges[kMaxAgWaves]{};
+        RdmaFabric::AgWaveRange ranges[kMaxAgWaves]{};
         int num_ag = 0;
         if (!bulk_ring->allreduce_bf16_rs_ag_streamed(d_in, d_in, int(n_rows), kHidden * 2, stream,
                                                       ev_bulk, ag_ev, ranges, kMaxAgWaves, &num_ag))
@@ -2936,7 +2936,71 @@ struct EngineV2 {
           throw std::runtime_error("bulk ar_rsag_streamed mismatch: bad=" + std::to_string(bad) +
                                    " num_ag=" + std::to_string(num_ag));
       }
-      if (rank == 0) std::cerr << "  [RDMA] ALL SELF-TESTS PASSED BIT-EXACT (decode/bulk A2A + RS+AG + streamed)!\n" << std::flush;
+      // Verify exact FP32->BF16 AllReduce (decode + bulk 2-phase RS(FP32)+AG(BF16)) and gather_rows/gather_rows2!
+      auto verify_ar_f32_to_bf16 = [&](const char* name, RdmaFabric& rg, size_t num_elems) {
+        std::vector<float> hin(num_elems);
+        std::vector<uint16_t> hout(num_elems, 0);
+        for (size_t i = 0; i < num_elems; ++i)
+          hin[i] = float(rank + 1) * (0.125f + float(i % 13) * 0.0625f) * ((i & 1) ? -1.0f : 1.0f);
+        ck(cudaMemcpy(d_in, hin.data(), num_elems * sizeof(float), cudaMemcpyHostToDevice), "arf32 H2D");
+        ck(cudaMemset(d_out, 0, num_elems * 2), "arf32 zero");
+        if (!rg.allreduce_f32_to_bf16(reinterpret_cast<const float*>(d_in), d_out, num_elems, stream))
+          throw std::runtime_error(std::string(name) + " failed");
+        ck(cudaStreamSynchronize(stream), "arf32 sync");
+        ck(cudaMemcpy(hout.data(), d_out, num_elems * 2, cudaMemcpyDeviceToHost), "arf32 D2H");
+        int bad = 0;
+        for (size_t i = 0; i < num_elems; ++i) {
+          float base = (0.125f + float(i % 13) * 0.0625f) * ((i & 1) ? -1.0f : 1.0f);
+          float s = (((1.0f * base) + (2.0f * base)) + (3.0f * base)) + (4.0f * base);
+          uint16_t exp = __bfloat16_as_ushort(__float2bfloat16_rn(s));
+          if (hout[i] != exp) ++bad;
+        }
+        if (bad) throw std::runtime_error(std::string(name) + " bit mismatch: " + std::to_string(bad));
+      };
+      verify_ar_f32_to_bf16("decode ar_f32_bf16 32KB", *decode_ring, 8 * 1024);
+      verify_ar_f32_to_bf16("bulk ar_f32_bf16 16MB", *bulk_ring, 1024ull * 4096);
+      {
+        // gather_rows & gather_rows2 bit-exact verification (GLM 8-row / 16-row verify layout)
+        constexpr size_t R = 16, row_elems = 4096, row_bytes = row_elems * sizeof(float);
+        std::vector<uint32_t> hin(R * row_elems), hout(kWorld * R * row_elems, 0);
+        for (size_t r = 0; r < R; ++r)
+          for (size_t i = 0; i < row_elems; ++i)
+            hin[r * row_elems + i] = (static_cast<uint32_t>(rank) << 28) | (static_cast<uint32_t>(r) << 16) | static_cast<uint32_t>(i);
+        int* d_r0 = reinterpret_cast<int*>(prefill_ws_mem + (120ull << 20));
+        int* d_r1 = d_r0 + 1;
+        int h_r[2] = {3, 5};
+        ck(cudaMemcpy(d_r0, h_r, sizeof(h_r), cudaMemcpyHostToDevice), "gr H2D");
+        ck(cudaMemcpy(d_in, hin.data(), R * row_bytes, cudaMemcpyHostToDevice), "gr in");
+        ck(cudaMemset(d_out, 0, kWorld * R * row_bytes), "gr zero");
+        if (!decode_ring->gather_rows(d_in, d_out, R * row_bytes, row_bytes, d_r0, stream))
+          throw std::runtime_error("gather_rows failed");
+        ck(cudaStreamSynchronize(stream), "gr sync");
+        ck(cudaMemcpy(hout.data(), d_out, kWorld * R * row_bytes, cudaMemcpyDeviceToHost), "gr D2H");
+        int bad = 0;
+        for (uint32_t p = 0; p < kWorld; ++p)
+          for (size_t r = 0; r < 3; ++r)
+            for (size_t i = 0; i < row_elems; ++i) {
+              uint32_t exp = (p << 28) | (static_cast<uint32_t>(r) << 16) | static_cast<uint32_t>(i);
+              if (hout[(p * R + r) * row_elems + i] != exp) ++bad;
+            }
+        if (bad) throw std::runtime_error("gather_rows bit mismatch: " + std::to_string(bad));
+
+        ck(cudaMemset(d_out, 0, kWorld * R * row_bytes), "gr2 zero");
+        if (!decode_ring->gather_rows2(d_in, d_out, R * row_bytes, row_bytes, d_r0, d_r1, 8, stream))
+          throw std::runtime_error("gather_rows2 failed");
+        ck(cudaStreamSynchronize(stream), "gr2 sync");
+        ck(cudaMemcpy(hout.data(), d_out, kWorld * R * row_bytes, cudaMemcpyDeviceToHost), "gr2 D2H");
+        for (uint32_t p = 0; p < kWorld; ++p) {
+          for (size_t r = 0; r < 3; ++r)
+            for (size_t i = 0; i < row_elems; ++i)
+              if (hout[(p * R + r) * row_elems + i] != ((p << 28) | (static_cast<uint32_t>(r) << 16) | static_cast<uint32_t>(i))) ++bad;
+          for (size_t r = 8; r < 13; ++r)
+            for (size_t i = 0; i < row_elems; ++i)
+              if (hout[(p * R + r) * row_elems + i] != ((p << 28) | (static_cast<uint32_t>(r) << 16) | static_cast<uint32_t>(i))) ++bad;
+        }
+        if (bad) throw std::runtime_error("gather_rows2 bit mismatch: " + std::to_string(bad));
+      }
+      if (rank == 0) std::cerr << "  [RDMA] ALL SELF-TESTS PASSED BIT-EXACT (A2A + RS+AG + F32->BF16 + gather_rows/2)!\n" << std::flush;
 
       auto bench_fn = [&](const char* name, int iters, double payload_gb, auto fn) {
         for (int i = 0; i < 3; ++i)

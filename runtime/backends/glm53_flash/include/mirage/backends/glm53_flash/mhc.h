@@ -28,6 +28,18 @@ cudaError_t mirage_glm53_mhc_post_gathered(const float* gathered, int world, con
                                            const float* comb, int rows, int h, void* out, const int* active,
                                            cudaStream_t stream);
 
+// Fused RdmaFabric collect + deterministic rank-order FP32 sum (world == 4) + BF16 round + mHC post-block.
+// Reads this rank's `own_partial` directly and peers directly from `recv_ring`, eliminating own-copy and
+// `gathered` DRAM roundtrips. Bit-exact to gather + mirage_glm53_mhc_post_gathered.
+// Supports full rows (`active == nullptr`), solo trimmed rows (`active != nullptr, rows1 == nullptr`),
+// and 2-way joint dual-bank packed rows (`active != nullptr, rows1 != nullptr, row1_at > 0`).
+cudaError_t mirage_glm53_mhc_post_rdma(const float* own_partial, const char* recv_ring,
+                                       const unsigned long long* flags, const unsigned long long* seq,
+                                       const unsigned long long* abort_word, int rank, int slots,
+                                       unsigned long long max_bytes, const void* residual, const float* post,
+                                       const float* comb, int rows, int h, void* out, const int* active,
+                                       const int* rows1, int row1_at, cudaStream_t stream);
+
 // One token row: the pre-block (parallel form, mhc.cu) fused with the block's input RMSNorm of the collapsed row
 // (glue.cu rmsnorm numerics) -> normed [h] BF16. partials_scratch: 64 * 25 floats.
 cudaError_t mirage_glm53_mhc_pre_norm(const void* streams, int h, const void* fn, const float* base,

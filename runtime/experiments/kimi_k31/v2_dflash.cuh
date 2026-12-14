@@ -8,7 +8,7 @@
 // - Fully CUDA-Graph-capturable using device-side `*d_pos` and `*d_anchor` pointers!
 #include "v2_kernels.cuh"
 #include "v2_prefill.cuh"
-#include "v2_rdma.hpp"
+#include "rdma_fabric.hpp"
 #include "mirage/backends/glm53_flash/gemv4.h"
 
 #include <cuda_bf16.h>
@@ -643,7 +643,7 @@ struct DFlash2V2 {
   // Append `count` (1..16) target tap rows [count][kTapWidth] BF16 at position `*d_pos` (or pos_lit).
   // When d_limit != nullptr, commits only the first *d_limit rows into ring (CUDA-Graph-safe!).
   void append_rows(const BF* taps, int count, const int* d_pos, int pos_lit,
-                   V2RdmaRing& ring_comm, cudaStream_t s,
+                   RdmaFabric& ring_comm, cudaStream_t s,
                    const int* d_limit = nullptr) const {
     if (count <= 0) return;
     fc.gemv(taps + static_cast<size_t>(rank) * kLocalTapWidth, kTapWidth, count, send_buf, kHidden, false, s);
@@ -665,7 +665,7 @@ struct DFlash2V2 {
   // Wave-6E Bulk BF16 Tensor-Core Tap Append for Prefill (`count` up to 1024 rows in 1x fc + 1x AR + 5x kva!).
   // Replaces 64x W4A16 GEMV + 64x RDMA + 320x kva GEMV (~50-70 ms) with ~5 ms!
   void append_rows_bulk(PrefillWorkspace ar, const PrefillBlas& blas, const BF* taps,
-                        int count, int pos_lit, V2RdmaRing& bulk_ring, cudaStream_t s) const {
+                        int count, int pos_lit, RdmaFabric& bulk_ring, cudaStream_t s) const {
     if (count <= 0) return;
     BF* h_buf = ar.take<BF>(static_cast<size_t>(count) * kHidden);
     BF* kv_buf = ar.take<BF>(static_cast<size_t>(count) * kKvWidth);
@@ -687,7 +687,7 @@ struct DFlash2V2 {
   // Propose 4 draft tokens anchored on `*d_anchor` at position `*d_pos`.
   // Writes [anchor, d1, d2, d3, d4] to `out_tokens` on ALL 4 RANKS (100% CUDA-Graph-capturable!).
   void propose_graph(const BF* embed_shard, const int* d_anchor, const int* d_pos,
-                     int* out_tokens, V2RdmaRing& ring_comm,
+                     int* out_tokens, RdmaFabric& ring_comm,
                      cudaStream_t s) const {
     // Row 0: vocab-sharded embed(anchor) -> fused BF16 AllReduce straight into x[0]; rows 1..4 = mask_embed!
     glm53_pdl::launch(k_vocab_embed, dim3((kHidden + 1023) / 1024, 1), 256, 0, s,

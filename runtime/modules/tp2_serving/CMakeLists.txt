@@ -72,7 +72,26 @@ if(MIRAGE_BUILD_RDMA_GATHER)
   target_compile_definitions(mirage_tp2_rdma_gather PUBLIC MIRAGE_HAVE_RDMA_GATHER=1)
   target_compile_options(mirage_tp2_rdma_gather PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>)
+
+  # Unified L1 dual-rail RoCE collective fabric (rdma_fabric.hpp / rdma_fabric.cu):
+  # split-relay Gather + AllToAll + RS+AG BF16/FP32->BF16 + single-stream PDL + coolidle.
+  add_library(mirage_tp2_rdma_fabric STATIC rdma_fabric.cu)
+  target_include_directories(mirage_tp2_rdma_fabric PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}
+    PRIVATE ${MIRAGE_IBVERBS_INCLUDE})
+  target_link_libraries(mirage_tp2_rdma_fabric PUBLIC CUDA::cudart Threads::Threads
+    PRIVATE ${MIRAGE_IBVERBS_LIBRARY})
+  target_compile_definitions(mirage_tp2_rdma_fabric PUBLIC MIRAGE_HAVE_RDMA_FABRIC=1)
+  target_compile_options(mirage_tp2_rdma_fabric PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror>)
 endif()
+
+# Host-only: RdmaFabric immediate codec, sequence wrap, RS(FP32)+AG(BF16) chunk
+# alignment, config validation, and rank-order FP32->BF16 bit-exactness.
+add_executable(mirage_tp2_rdma_fabric_test tests/rdma_fabric_test.cpp)
+target_link_libraries(mirage_tp2_rdma_fabric_test PRIVATE mirage_tp2_serving)
+target_compile_options(mirage_tp2_rdma_fabric_test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+add_test(NAME mirage_tp2_rdma_fabric_test COMMAND mirage_tp2_rdma_fabric_test)
+set_tests_properties(mirage_tp2_rdma_fabric_test PROPERTIES TIMEOUT 30)
 
 # Host-only: the RDMA gather's topology plan over the four-Spark ring as the
 # hosts report it, its relay assignment, the frame codecs and the refusals.

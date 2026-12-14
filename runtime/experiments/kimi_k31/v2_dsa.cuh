@@ -6,7 +6,7 @@
 //   262,144 local slots x (512 FP8 + 8B scales + 128B k_pe + 128 FP8 idx + 2B idx_scale) x 24 = 4.56 GiB!
 // Every kernel is CUDA-Graph-capturable using a device-side position pointer `d_pos`.
 #include "v2_kernels.cuh"
-#include "v2_rdma.hpp"
+#include "rdma_fabric.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -1220,7 +1220,7 @@ k_dsa_global_top2048(const __half* __restrict__ gathered_scores,  // [4][R][2048
 // Wave-6C Fused RDMA Collect + Global Top-2048 Merge (kills 24 collect_copy launches + recv_scores roundtrip!).
 __global__ void __launch_bounds__(512)
 k_dsa_global_top2048_rdma(const __half* __restrict__ own_scores,  // [R][2048] F16
-                          V2RingDevView rdma,
+                          RdmaFabricDevView rdma,
                           const int* __restrict__ cand_ids,       // [R][2048]
                           const int* __restrict__ cand_count,     // [R]
                           const int* __restrict__ d_pos, int rows,
@@ -1440,7 +1440,7 @@ k_dsa_q_absorb_q8(const BF* __restrict__ qb, const int8_t* __restrict__ kvb_w,
 __global__ void __launch_bounds__(256, 2)
 k_dsa_q_absorb_q8_stage(const BF* __restrict__ qb, const int8_t* __restrict__ kvb_w,
                         const __half* __restrict__ kvb_sc, int rows,
-                        BF* __restrict__ q_abs_all, V2RingDevView rdma) {
+                        BF* __restrict__ q_abs_all, RdmaFabricDevView rdma) {
   glm53_pdl::wait();
   const int r = blockIdx.z;
   const int h = blockIdx.y;
@@ -2199,7 +2199,7 @@ constexpr size_t kDcpRowBytes = kHeads * kCdim * sizeof(BF) + kHeads * sizeof(fl
 __global__ void __launch_bounds__(256)
 k_dsa_merge_local_splits_a2a_stage(const float* __restrict__ part_m, const float* __restrict__ part_l,
                                    const float* __restrict__ part_o, int rows, int n_splits,
-                                   uint8_t* __restrict__ own_send_buf, V2RingDevView rdma) {
+                                   uint8_t* __restrict__ own_send_buf, RdmaFabricDevView rdma) {
   glm53_pdl::wait();
   const int h = blockIdx.x;
   const int r = blockIdx.y;
@@ -4009,7 +4009,7 @@ k_dsa_dcp_merge_ranks_a2a(const uint8_t* __restrict__ recv_a2a, int rows,
 // Wave-6C Fused RDMA Collect + DCP A2A Merge (eliminates 24 collect_copy launches + 3 MB dcp_recv roundtrip!).
 // Grid: dim3(kLocalHeads, R), 256 threads (each thread merges 2 BF16 cols -> 512 cols in 1 vectorized pass!).
 __global__ void __launch_bounds__(256)
-k_dsa_dcp_merge_ranks_a2a_rdma(const uint8_t* __restrict__ own_a2a, V2RingDevView rdma, int rows,
+k_dsa_dcp_merge_ranks_a2a_rdma(const uint8_t* __restrict__ own_a2a, RdmaFabricDevView rdma, int rows,
                                BF* __restrict__ o_merged) {
   glm53_pdl::wait();
   const int hl = blockIdx.x;  // 0..23

@@ -5,7 +5,7 @@
 // weight materialization.
 #include "jangt.hpp"
 #include "moe.hpp"
-#include "v2_rdma.hpp"
+#include "rdma_fabric.hpp"
 #include "mirage/backends/glm53_flash/pdl.cuh"
 
 #include <cuda_bf16.h>
@@ -18,6 +18,11 @@
 #include <stdexcept>
 
 namespace mirage::k31::v2 {
+
+using mirage::tp2_serving::RdmaFabric;
+using mirage::tp2_serving::RdmaFabricConfig;
+using mirage::tp2_serving::RdmaFabricDevView;
+using mirage::tp2_serving::create_rdma_fabric;
 
 using BF = __nv_bfloat16;
 
@@ -637,7 +642,7 @@ __device__ __forceinline__ void v2_store_relaxed_sys(std::uint64_t* p, std::uint
 // Grid: dim3(7, count, R), 128 threads (1024 floats/CTA = 1 uint4/thread -> 7x parallel uncached RDMA collect!).
 // Writes deterministic partial ss/dot[r][b][0..6] (ZERO atomicAdd, 100% bit-exact R=1 == R=5!).
 __global__ void __launch_bounds__(128)
-k_v2_collect_attn_res_p1(const BF* __restrict__ own_src, V2RingDevView rdma, int rows,
+k_v2_collect_attn_res_p1(const BF* __restrict__ own_src, RdmaFabricDevView rdma, int rows,
                          float* __restrict__ frame, int frame_stride,
                          int bank, bool fresh, int count,
                          const BF* __restrict__ proj, const BF* __restrict__ norm,
@@ -759,7 +764,7 @@ __device__ __forceinline__ unsigned v2_atom_add_acq_rel_u32(unsigned* p, unsigne
 //   - ZERO inter-CTA global spin barriers, ZERO p1_ss/p1_dot/ss_part HBM traffic!
 //   - Identical per-row arithmetic for R=1 and R=5 -> 100% bit-exact T99 == 0.00e+00!
 __global__ void __launch_bounds__(448)
-k_v2_attn_res_1cta(const BF* __restrict__ own_src, V2RingDevView rdma, int rows,
+k_v2_attn_res_1cta(const BF* __restrict__ own_src, RdmaFabricDevView rdma, int rows,
                    float* __restrict__ frame, int frame_stride,
                    int bank, bool fresh, int count,
                    const BF* __restrict__ proj, const BF* __restrict__ norm, const BF* __restrict__ gamma,
@@ -962,7 +967,7 @@ k_v2_attn_res_1cta(const BF* __restrict__ own_src, V2RingDevView rdma, int rows,
 }
 
 __global__ void __launch_bounds__(128)
-k_v2_attn_res_fused(const BF* __restrict__ own_src, V2RingDevView rdma, int rows,
+k_v2_attn_res_fused(const BF* __restrict__ own_src, RdmaFabricDevView rdma, int rows,
                     float* __restrict__ frame, int frame_stride,
                     int bank, bool fresh, int count,
                     const BF* __restrict__ proj, const BF* __restrict__ norm, const BF* __restrict__ gamma,
@@ -2645,7 +2650,7 @@ template <int R>
 __global__ void __launch_bounds__(256, 4)
 k_q8_1row_stage_pers(const __half* __restrict__ x, long long ldx, int k,
                      const int8_t* __restrict__ w, const __half* __restrict__ sc,
-                     int n, BF* __restrict__ own_y, long long ldy, V2RingDevView rdma) {
+                     int n, BF* __restrict__ own_y, long long ldy, RdmaFabricDevView rdma) {
   glm53_pdl::wait();
   __shared__ std::uint64_t s_seq;
   __shared__ __align__(16) BF s_out[6][R][8];
@@ -2762,7 +2767,7 @@ template <int R>
 __global__ void __launch_bounds__(256, 4)
 k_bf16_1row_stage_pers(const BF* __restrict__ x, long long ldx, int k,
                        const BF* __restrict__ w, int n,
-                       BF* __restrict__ own_y, long long ldy, V2RingDevView rdma) {
+                       BF* __restrict__ own_y, long long ldy, RdmaFabricDevView rdma) {
   glm53_pdl::wait();
   __shared__ std::uint64_t s_seq;
   __shared__ __align__(16) BF s_out[6][R][8];
@@ -2857,7 +2862,7 @@ template <int R, bool Add>
 __global__ void __launch_bounds__(256, 4)
 k_q8_16lane_stage(const __half* __restrict__ x, long long ldx, int k,
                   const int8_t* __restrict__ w, const __half* __restrict__ sc,
-                  int n, BF* __restrict__ own_y, long long ldy, V2RingDevView rdma) {
+                  int n, BF* __restrict__ own_y, long long ldy, RdmaFabricDevView rdma) {
   glm53_pdl::wait();
   __shared__ std::uint64_t s_seq;
   __shared__ __align__(16) BF s_out[4][R][16];
@@ -2981,7 +2986,7 @@ template <int R>
 __global__ void __launch_bounds__(256, 4)
 k_gemv_multi_1row_stage(const BF* __restrict__ x_bf, const __half* __restrict__ x_f16,
                         long long ldx, int k, const __grid_constant__ Multi1RowPlan plan,
-                        int row_width, V2RingDevView rdma) {
+                        int row_width, RdmaFabricDevView rdma) {
   glm53_pdl::wait();
   __shared__ std::uint64_t s_seq;
   __shared__ __align__(16) BF s_out[R][8];
@@ -4206,7 +4211,7 @@ inline void gemv_multi(const BF* x_bf, const __half* x_f16, long long ldx, int r
 // Wave-6K Zero-Inner-Sync 192-CTA 8-Warp Fused GEMV + RDMA Stage + Doorbell wrappers!
 inline bool q8_gemv_stage(const __half* x_f16, long long ldx, int rows, int k,
                           const int8_t* w, const __half* sc, int n,
-                          BF* own_y, long long ldy, bool add, V2RdmaRing& ring, cudaStream_t stream) {
+                          BF* own_y, long long ldy, bool add, RdmaFabric& ring, cudaStream_t stream) {
   if ((rows == 1 || rows == 5) && n >= 256 && (k % 16 == 0)) {
     if (add && k <= 1024 && (n % 8 == 0)) {
       if (!ring.begin_fused(stream)) throw std::runtime_error("q8_16lane_stage begin_fused failed");
@@ -4237,7 +4242,7 @@ inline bool q8_gemv_stage(const __half* x_f16, long long ldx, int rows, int k,
 
 inline bool bf16_gemv_stage(const BF* x_bf, long long ldx, int rows, int k,
                             const BF* w, int n, BF* own_y, long long ldy,
-                            bool add, V2RdmaRing& ring, cudaStream_t stream) {
+                            bool add, RdmaFabric& ring, cudaStream_t stream) {
   if ((rows == 1 || rows == 5) && !add && n >= 256 && (k % 8 == 0) && (n % 4 == 0)) {
     if (!ring.begin_fused(stream)) throw std::runtime_error("bf16_1row_stage begin_fused failed");
     const dim3 grid(std::min(192, (n + 7) / 8));
@@ -4255,7 +4260,7 @@ inline bool bf16_gemv_stage(const BF* x_bf, long long ldx, int rows, int k,
 
 inline bool gemv_multi_stage(const BF* x_bf, const __half* x_f16, long long ldx, int rows, int k,
                              const detail::MultiSeg* segs, int count, int row_width,
-                             V2RdmaRing& ring, cudaStream_t stream) {
+                             RdmaFabric& ring, cudaStream_t stream) {
   int total_rows = 0;
   bool all_bf_no_add = true;
   for (int i = 0; i < count; ++i) {
@@ -6806,7 +6811,7 @@ k_ep_local_reduce_bf16(const EpPlan* __restrict__ plan, const float* __restrict_
 // Grid: dim3(1), 448 threads (8 floats/thr = 3584 exact). Exact fmaf order == k_v2_ep_reduce_and_stage!
 __global__ void __launch_bounds__(448)
 k_v2_ep_reduce_and_stage_r1(const EpPlan* __restrict__ plan, const float* __restrict__ vals,
-                            BF* __restrict__ own_out, V2RingDevView rdma) {
+                            BF* __restrict__ own_out, RdmaFabricDevView rdma) {
   glm53_pdl::wait();
   __shared__ std::uint64_t s_seq;
   __shared__ int s_off[kTop];
@@ -6859,7 +6864,7 @@ k_v2_ep_reduce_and_stage_r1(const EpPlan* __restrict__ plan, const float* __rest
 // Uses exact rdma.staged completion barrier (-0.38 ms R=1, -4.1+ ms/rd R=5 vs 1-CTA!).
 __global__ void __launch_bounds__(128)
 k_v2_ep_reduce_and_stage(const EpPlan* __restrict__ plan, const float* __restrict__ vals,
-                         BF* __restrict__ own_out, V2RingDevView rdma, int rows) {
+                         BF* __restrict__ own_out, RdmaFabricDevView rdma, int rows) {
   glm53_pdl::wait();
   __shared__ std::uint64_t s_seq;
   __shared__ int s_last;
@@ -6995,7 +7000,7 @@ k_rdma_reduce_latent_norm(const BF* __restrict__ gathered, const float* __restri
 // Wave-6B 7-CTA Parallel RDMA Collect + Exact Rank-Order FP32 Sum + Latent RMSNorm!
 // Replaces 1-CTA uncached __ldcv bottleneck with 7 parallel CTAs (64 thr/CTA = 1 uint4/thread = 512 elems/CTA!).
 __global__ void __launch_bounds__(64)
-k_v2_collect_latent_norm_p1(const BF* __restrict__ own_src, V2RingDevView rdma,
+k_v2_collect_latent_norm_p1(const BF* __restrict__ own_src, RdmaFabricDevView rdma,
                             float* __restrict__ local_f32, float* __restrict__ ss_part, int rows) {
   glm53_pdl::wait();
   const int blk = blockIdx.x, r = blockIdx.y;
@@ -7087,7 +7092,7 @@ k_v2_collect_latent_norm_p2(const float* __restrict__ local_f32, const float* __
 // Wave-6H 224-Thread Fused RDMA Collect + Exact Rank-Order FP32 Sum + Latent RMSNorm!
 // Grid: (R), 224 threads (7 warps x 2 uint4/thread = 3584 exact -> 0.92 ms faster than 448 thr in full graph!).
 __global__ void __launch_bounds__(224)
-k_v2_collect_latent_norm(const BF* __restrict__ own_src, V2RingDevView rdma,
+k_v2_collect_latent_norm(const BF* __restrict__ own_src, RdmaFabricDevView rdma,
                          const float* __restrict__ norm,
                          BF* __restrict__ out_local, __half* __restrict__ out_local_f16, int rows) {
   glm53_pdl::wait();
@@ -7319,7 +7324,7 @@ k_unpack_comp_router(const BF* __restrict__ gathered, BF* __restrict__ comp,
 // R=1: dim3(1), 256 threads -> writes dec_comp_full & d_ep_plan in ONE launch!
 // R>1: dim3(R), 256 threads -> writes dec_comp_full, dec_tr, dec_tw in ONE launch!
 __global__ void __launch_bounds__(256)
-k_v2_collect_cr_route_r1(const BF* __restrict__ own_src, V2RingDevView rdma,
+k_v2_collect_cr_route_r1(const BF* __restrict__ own_src, RdmaFabricDevView rdma,
                          const float* __restrict__ bias,
                          BF* __restrict__ comp, EpPlan* __restrict__ plan, int* __restrict__ invalid) {
   glm53_pdl::wait();
@@ -7454,7 +7459,7 @@ k_v2_collect_cr_route_r1(const BF* __restrict__ own_src, V2RingDevView rdma,
 }
 
 __global__ void __launch_bounds__(256)
-k_v2_collect_cr_route_rows(const BF* __restrict__ own_src, V2RingDevView rdma,
+k_v2_collect_cr_route_rows(const BF* __restrict__ own_src, RdmaFabricDevView rdma,
                            const float* __restrict__ bias, int rows,
                            BF* __restrict__ comp, int* __restrict__ tok_routes,
                            float* __restrict__ tok_weights, int* __restrict__ invalid) {
@@ -7646,7 +7651,7 @@ k_ep_apply_norm_quarter(BF* __restrict__ local_q, const float* __restrict__ ss_a
 // Wave-6C Fused RDMA Collect + Unpack Comp & Router (eliminates 92 collect_copy launches + dec_recv roundtrip!).
 // Grid: dim3(4, R), 128 threads (`kLocalLatent=896 -> 112 uint4`, `kLocalExperts=224 -> 28 uint4`, total 140 uint4/rank!).
 __global__ void __launch_bounds__(128)
-k_v2_collect_unpack_cr(const BF* __restrict__ own_src, V2RingDevView rdma,
+k_v2_collect_unpack_cr(const BF* __restrict__ own_src, RdmaFabricDevView rdma,
                        BF* __restrict__ comp, float* __restrict__ logits, int rows) {
   glm53_pdl::wait();
   const std::uint32_t p = blockIdx.x;
@@ -7687,7 +7692,7 @@ k_v2_collect_unpack_cr(const BF* __restrict__ own_src, V2RingDevView rdma,
 // Wave-6C Fused RDMA Collect + Unpack DSA Inputs + QA RMSNorm (replaces 3 launches with 1, -48 launches/step!).
 // Grid: dim3(R), 256 threads. 100% bit-exact R=1 == R=5!
 __global__ void __launch_bounds__(256)
-k_v2_collect_unpack_dsa_in_norm(const BF* __restrict__ own_src, V2RingDevView rdma,
+k_v2_collect_unpack_dsa_in_norm(const BF* __restrict__ own_src, RdmaFabricDevView rdma,
                                 const BF* __restrict__ qn,
                                 BF* __restrict__ qa, __half* __restrict__ qa_f16,
                                 BF* __restrict__ kva, BF* __restrict__ ik, float* __restrict__ iw,
@@ -7781,7 +7786,7 @@ k_v2_collect_unpack_dsa_in_norm(const BF* __restrict__ own_src, V2RingDevView rd
 // Wave-6C Fused RDMA Collect + Unpack DSA IQ (eliminates 24 collect_copy launches + dec_recv roundtrip!).
 // Grid: dim3(4, R), 128 threads (1024 BF16/rank == 128 uint4 exact!).
 __global__ void __launch_bounds__(128)
-k_v2_collect_unpack_dsa_iq(const BF* __restrict__ own_src, V2RingDevView rdma,
+k_v2_collect_unpack_dsa_iq(const BF* __restrict__ own_src, RdmaFabricDevView rdma,
                            BF* __restrict__ iq, int rows) {
   glm53_pdl::wait();
   const std::uint32_t p = blockIdx.x;

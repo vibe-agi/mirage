@@ -8,8 +8,8 @@ ROOT=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 SRC=/home/mirage/glm-native/src
 tar -C "$ROOT/runtime/backends/glm53_flash" -cf - include cuda tests | \
   ssh -o BatchMode=yes mirage@node-0 "rm -rf $SRC/backend && mkdir -p $SRC/backend $SRC/engine && tar -C $SRC/backend -xf -"
-tar -C "$ROOT/runtime/modules/tp2_serving" -cf - rdma_gather.cu rdma_gather.hpp rdma_gather_plan.hpp rdma_bulk_proxy.hpp \
-    rdma_idle_gate.hpp | \
+tar -C "$ROOT/runtime/modules/tp2_serving" -cf - rdma_gather.cu rdma_gather.hpp rdma_fabric.cu rdma_fabric.hpp \
+    rdma_gather_plan.hpp rdma_bulk_proxy.hpp rdma_idle_gate.hpp | \
   ssh -o BatchMode=yes mirage@node-0 "rm -rf $SRC/rdma && mkdir -p $SRC/rdma && tar -C $SRC/rdma -xf -"
 { tar -C "$ROOT/runtime/modules/model_runtime" -cf - session_backend_service.cpp session_backend_service.hpp \
     cursor_backend_service.cpp cursor_backend_service.hpp sampling_params.hpp joint_decode.hpp session_wire_fields.hpp; } | \

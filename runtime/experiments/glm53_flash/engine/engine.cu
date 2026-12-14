@@ -106,7 +106,11 @@
 #endif
 #ifdef MIRAGE_HAVE_RDMA_GATHER
 #include "rdma_gather.hpp"  // runtime/modules/tp2_serving: the one-hop RoCE gather (docs/reports/2026-10-26-c1-rdma-gather.md)
+#ifdef MIRAGE_HAVE_RDMA_FABRIC
+#include "rdma_fabric.hpp"  // runtime/modules/tp2_serving: unified L1 dual-rail split-relay collective fabric
+#endif
 #include "rdma_idle_gate.hpp"  // the same module: the proxies' idle gate (coolidle, docs/plans/glm-coolidle.md)
+#include "mirage/backends/glm53_flash/pdl.cuh"
 #endif
 
 using json = nlohmann::json;
@@ -521,9 +525,83 @@ struct Engine {
   // The rank's idle gate (rdma_idle_gate.hpp: one word, written only by this process's main thread). Declared before
   // rg and brg, so it outlives both: their destructors and abort() wake it while they join.
   mirage::tp2_serving::RdmaIdleGate idle_gate;
-  std::unique_ptr<mirage::tp2_serving::RdmaGather> rg;  // the TP reduction's all-gather (NCCL without it)
+  std::unique_ptr<mirage::tp2_serving::RdmaGather> rg;  // legacy one-hop gather (rollback via MIRAGE_GLM53_RDMA_FABRIC=0)
+#ifdef MIRAGE_HAVE_RDMA_FABRIC
+  std::unique_ptr<mirage::tp2_serving::RdmaFabric> rg_fab;  // unified L1 fabric (default on world == 4)
+#endif
+  bool rdma_fabric_want() const {
+#ifdef MIRAGE_HAVE_RDMA_FABRIC
+    if (world != 4) return false;
+    const char* rdma_v = std::getenv("MIRAGE_GLM53_RDMA");
+    if (rdma_v && rdma_v[0] == '0') return false;
+    const char* v = std::getenv("MIRAGE_GLM53_RDMA_FABRIC");
+    return !(v && v[0] == '0');
+#else
+    return false;
+#endif
+  }
+  bool has_rg() const {
+#ifdef MIRAGE_HAVE_RDMA_FABRIC
+    if (rg_fab) return true;
+#endif
+    return rg != nullptr;
+  }
+  std::string rg_failure() const {
+#ifdef MIRAGE_HAVE_RDMA_FABRIC
+    if (rg_fab) return rg_fab->failure();
+#endif
+    return rg ? rg->failure() : std::string{};
+  }
+  long rg_timeout_s() const {
+#ifdef MIRAGE_HAVE_RDMA_FABRIC
+    if (rg_fab) return static_cast<long>(rg_fab->config().progress_timeout.count());
+#endif
+    return rg ? static_cast<long>(rg->config().progress_timeout.count()) : 300L;
+  }
   void start_rdma(const std::string& master) {
     namespace t2 = mirage::tp2_serving;
+    std::chrono::seconds timeout{300};
+    if (const char* v = std::getenv("MIRAGE_V41_RDMA_GATHER_TIMEOUT_S"); v && *v) {
+      const long t = std::strtol(v, nullptr, 10);
+      if (t >= 1 && t <= 3600) timeout = std::chrono::seconds(t);
+    }
+#ifdef MIRAGE_HAVE_RDMA_FABRIC
+    if (rdma_fabric_want()) {
+      t2::RdmaFabricConfig cfg;
+      cfg.rank = static_cast<std::uint32_t>(rank);
+      cfg.world = static_cast<std::uint32_t>(world);
+      cfg.max_bytes = std::size_t{1} << 20;
+      cfg.slots = 8;
+      cfg.devices_per_link = 2;
+      cfg.cpu = -1;
+      cfg.bulk = false;
+      cfg.single_stream_pdl = true;
+      cfg.use_pdl_attr = glm53_pdl::enabled();
+      cfg.progress_timeout = timeout;
+      if (idle_on) {
+        const std::int64_t bound = glm53_idle::decode_bound_us(idle, rank, cfg.progress_timeout.count());
+        if (bound > 0) {
+          cfg.idle_gate = &idle_gate;
+          cfg.idle_nap = std::chrono::microseconds(bound);
+          cfg.idle_linger = std::chrono::microseconds(idle.linger_us);
+          cfg.idle_strict = glm53_idle::decode_strict(rank);
+        }
+      }
+      rg_fab = t2::create_rdma_fabric(cfg);
+      const auto colon = master.rfind(':');
+      Star st(rank, world, master.substr(0, colon), std::stoi(master.substr(colon + 1)) + 1);
+      const auto table = st.allgather(t2::encode_addresses(rg_fab->addresses()));
+      std::vector<std::vector<t2::RdmaAddress>> addresses(world);
+      for (int r = 0; r < world; ++r) addresses[r] = t2::decode_addresses(table[r]);
+      const auto plan = t2::plan_ring(addresses, cfg.devices_per_link);
+      const auto infos = st.allgather(rg_fab->open(plan, addresses));
+      rg_fab->connect(infos);
+      st.allgather({});
+      rg_fab->start();
+      std::fprintf(stderr, "[r%d] rdma gather: %s\n", rank, rg_fab->describe().c_str());
+      return;
+    }
+#endif
     t2::RdmaGatherConfig cfg;
     cfg.rank = static_cast<std::uint32_t>(rank);
     cfg.world = static_cast<std::uint32_t>(world);
@@ -531,15 +609,7 @@ struct Engine {
     cfg.slots = 8;
     cfg.devices_per_link = 2;
     cfg.cpu = -1;
-    // The ring's dead-peer timeout (a staged gather whose peer delivers nothing this long fails). Default 300 s; with
-    // the idle heartbeat a legitimately idle rank 0 keeps delivering, so an operator may lower this to detect a truly
-    // dead rank sooner. The heartbeat interval derives from this value (min 30 s, timeout / 4).
-    if (const char* v = std::getenv("MIRAGE_V41_RDMA_GATHER_TIMEOUT_S"); v && *v) {
-      const long t = std::strtol(v, nullptr, 10);
-      if (t >= 1 && t <= 3600) cfg.progress_timeout = std::chrono::seconds(t);
-    }
-    // coolidle (design 3.4): rank 0's ring parks strict for PARK_MS; a follower's naps, not strict, for NAP_US (0: no
-    // gate, today's loop). Bounds capped at progress_timeout / 8 (idle_core.h).
+    cfg.progress_timeout = timeout;
     if (idle_on) {
       const std::int64_t bound = glm53_idle::decode_bound_us(idle, rank, cfg.progress_timeout.count());
       if (bound > 0) {
@@ -562,14 +632,17 @@ struct Engine {
     rg->start();
     std::fprintf(stderr, "[r%d] rdma gather: %s\n", rank, rg->describe().c_str());
   }
-  // Prefill phase 0 (--gather-probe only): the bulk ring of runtime/modules/tp2_serving (the class DeepSeek V4.1's
-  // prefill runs, through its public API, nothing in the module changed), configured from DeepSeek's variables
-  // (rdma_bulk_config_from_env: MIRAGE_V41_PREFILL_RDMA_GATHER=1 and its _CHUNK_KB / _SLOTS / _DEVICES / _SPLIT), its
-  // own queue pairs and proxy thread, bootstrapped like the decode ring over a second star (the master port + 2).
+  // Bulk ring (master port + 2) for prefill phase 2c / 3.1.
   std::unique_ptr<mirage::tp2_serving::RdmaGather> brg;
-  // glm_defaults (phase 2c, MIRAGE_GLM53_GATHER_BULK=1): without DeepSeek's MIRAGE_V41_PREFILL_RDMA_GATHER=1 the ring
-  // takes the defaults rdma_bulk_config_from_env documents (2 MiB chunks, 8 slots, 2 devices, the split relay, the
-  // second-to-last CPU, 300 s); with it set, DeepSeek's variables win, as for the probe.
+#ifdef MIRAGE_HAVE_RDMA_FABRIC
+  std::unique_ptr<mirage::tp2_serving::RdmaFabric> brg_fab;
+#endif
+  bool has_brg() const {
+#ifdef MIRAGE_HAVE_RDMA_FABRIC
+    if (brg_fab) return true;
+#endif
+    return brg != nullptr;
+  }
   void start_bulk(const std::string& master, bool glm_defaults = false) {
     namespace t2 = mirage::tp2_serving;
     auto cfg = t2::rdma_bulk_config_from_env(static_cast<std::uint32_t>(rank), static_cast<std::uint32_t>(world));
@@ -587,14 +660,44 @@ struct Engine {
       cfg = d;
     }
     if (!cfg) return;
-    // coolidle (design 3.5): the serving bulk ring (either configuration branch) parks strict for PARK_MS on every
-    // rank; the probe's ring (glm_defaults false) never gets the gate.
     if (idle_on && glm_defaults) {
       cfg->idle_gate = &idle_gate;
       cfg->idle_nap = std::chrono::microseconds(glm53_idle::bulk_bound_us(idle, cfg->progress_timeout.count()));
       cfg->idle_linger = std::chrono::microseconds(idle.linger_us);
       cfg->idle_strict = true;
     }
+#ifdef MIRAGE_HAVE_RDMA_FABRIC
+    if (rdma_fabric_want()) {
+      t2::RdmaFabricConfig fc;
+      fc.rank = cfg->rank;
+      fc.world = cfg->world;
+      fc.bulk = true;
+      fc.max_bytes = cfg->max_bytes;
+      fc.slots = std::max<std::size_t>(4, cfg->slots);
+      fc.devices_per_link = cfg->devices_per_link;
+      fc.cpu = cfg->cpu;
+      fc.single_stream_pdl = false;
+      fc.use_pdl_attr = false;
+      fc.progress_timeout = cfg->progress_timeout;
+      fc.idle_gate = cfg->idle_gate;
+      fc.idle_nap = cfg->idle_nap;
+      fc.idle_linger = cfg->idle_linger;
+      fc.idle_strict = cfg->idle_strict;
+      brg_fab = t2::create_rdma_fabric(fc);
+      const auto colon = master.rfind(':');
+      Star st(rank, world, master.substr(0, colon), std::stoi(master.substr(colon + 1)) + 2);
+      const auto table = st.allgather(t2::encode_addresses(brg_fab->addresses()));
+      std::vector<std::vector<t2::RdmaAddress>> addresses(world);
+      for (int r = 0; r < world; ++r) addresses[r] = t2::decode_addresses(table[r]);
+      const auto plan = t2::plan_ring(addresses, fc.devices_per_link);
+      const auto infos = st.allgather(brg_fab->open(plan, addresses));
+      brg_fab->connect(infos);
+      st.allgather({});
+      brg_fab->start();
+      std::fprintf(stderr, "[r%d] rdma bulk ring: %s\n", rank, brg_fab->describe().c_str());
+      return;
+    }
+#endif
     brg = t2::create_rdma_gather(*cfg);
     const auto colon = master.rfind(':');
     Star st(rank, world, master.substr(0, colon), std::stoi(master.substr(colon + 1)) + 2);
@@ -644,33 +747,55 @@ struct Engine {
     CK(cudaEventCreate(&eb));
     std::vector<std::string> modes;
 #ifdef MIRAGE_HAVE_RDMA_GATHER
-    if (rg) { modes.push_back("ring"); modes.push_back("ring-pieces"); }
-    if (brg) modes.push_back("bulk");
+    if (has_rg()) { modes.push_back("ring"); modes.push_back("ring-pieces"); }
+    if (has_brg()) modes.push_back("bulk");
 #endif
     modes.push_back("nccl");
     for (const long long b : sizes) {
       const size_t B = static_cast<size_t>(b);
       for (const std::string& mode : modes) {
 #ifdef MIRAGE_HAVE_RDMA_GATHER
-        const size_t ring_max = rg ? rg->max_bytes() : 0;
+        size_t ring_max = rg ? rg->max_bytes() : 0;
+#ifdef MIRAGE_HAVE_RDMA_FABRIC
+        if (rg_fab) ring_max = rg_fab->max_bytes();
+#endif
         if (mode == "ring" && B > ring_max) continue;
         if (mode == "ring-pieces" && B <= ring_max) continue;
 #endif
         const auto once = [&] {
 #ifdef MIRAGE_HAVE_RDMA_GATHER
           if (mode == "ring") {
+#ifdef MIRAGE_HAVE_RDMA_FABRIC
+            if (rg_fab) {
+              if (!rg_fab->gather(in, out, B, s)) throw std::runtime_error("probe ring: " + rg_fab->failure());
+              return;
+            }
+#endif
             if (!rg->gather(in, out, B, s)) throw std::runtime_error("probe ring: " + rg->failure());
             return;
           }
           if (mode == "ring-pieces") {
             for (size_t o = 0; o < B; o += ring_max) {
               const size_t p = std::min(ring_max, B - o);
-              if (!rg->gather(static_cast<const char*>(in) + o, tmp, p, s)) throw std::runtime_error("probe ring: " + rg->failure());
+#ifdef MIRAGE_HAVE_RDMA_FABRIC
+              if (rg_fab) {
+                if (!rg_fab->gather(static_cast<const char*>(in) + o, tmp, p, s))
+                  throw std::runtime_error("probe ring: " + rg_fab->failure());
+              } else
+#endif
+              if (!rg->gather(static_cast<const char*>(in) + o, tmp, p, s))
+                throw std::runtime_error("probe ring: " + rg->failure());
               CK(cudaMemcpy2DAsync(static_cast<char*>(out) + o, B, tmp, p, p, W, cudaMemcpyDeviceToDevice, s));
             }
             return;
           }
           if (mode == "bulk") {
+#ifdef MIRAGE_HAVE_RDMA_FABRIC
+            if (brg_fab) {
+              if (!brg_fab->gather(in, out, B, s)) throw std::runtime_error("probe bulk: " + brg_fab->failure());
+              return;
+            }
+#endif
             if (!brg->gather(in, out, B, s)) throw std::runtime_error("probe bulk: " + brg->failure());
             return;
           }
@@ -1275,6 +1400,13 @@ struct Engine {
   }
 
   void draft_reduce(void* out, int B) {  // row-parallel output: FP32 partials -> rank-order sum -> BF16
+#ifdef MIRAGE_HAVE_RDMA_FABRIC
+    if (rg_fab) {
+      if (!rg_fab->allreduce_f32_to_bf16(d.part, out, static_cast<size_t>(B) * c.H, s))
+        throw std::runtime_error("rdma fabric draft_reduce: " + rg_fab->failure());
+      return;
+    }
+#endif
     allgather_f32(d.part, d.gath, static_cast<size_t>(B) * c.H);
     CK(mirage_glm53_sum_gathered(d.gath, world, static_cast<long long>(B) * c.H, out, s));
   }
@@ -1318,9 +1450,22 @@ struct Engine {
     else if (d.lm8) CK(mirage_glm53_w8a16_gemv(y1, H, B - 1, H, d.lm8, d.lm8_rs, 0.0f, vr, d.lg, vr, 1, s));
     else CK(mirage_glm53_bf16_gemv(y1, H, B - 1, H, lm_head, vr, d.lg, vr, 1, s));
     CK(mirage_glm53_cand_topk(d.lg, B - 1, vr, rank * vr, d.cl, s));
-    allgather_f32(d.cl, d.cg, static_cast<size_t>(B - 1) * mirage_glm53_cand_record_floats());
-    CK(mirage_glm53_cand_merge(d.cg, world, B - 1, d.U, d.cand, d.lse, s));
-    dgemv(y1, H, B - 1, H, d.sel_proj, d.sel_proj_rs, 256, d.hp, 256, 0);
+#ifdef MIRAGE_HAVE_RDMA_FABRIC
+    if (rg_fab) {
+      const size_t cb = static_cast<size_t>(B - 1) * mirage_glm53_cand_record_floats() * sizeof(float);
+      if (!rg_fab->gather_begin(d.cl, d.cg, cb, s))
+        throw std::runtime_error("rdma fabric cand begin: " + rg_fab->failure());
+      dgemv(y1, H, B - 1, H, d.sel_proj, d.sel_proj_rs, 256, d.hp, 256, 0);
+      if (!rg_fab->gather_end(d.cl, d.cg, cb, s))
+        throw std::runtime_error("rdma fabric cand end: " + rg_fab->failure());
+      CK(mirage_glm53_cand_merge(d.cg, world, B - 1, d.U, d.cand, d.lse, s));
+    } else
+#endif
+    {
+      allgather_f32(d.cl, d.cg, static_cast<size_t>(B - 1) * mirage_glm53_cand_record_floats());
+      CK(mirage_glm53_cand_merge(d.cg, world, B - 1, d.U, d.cand, d.lse, s));
+      dgemv(y1, H, B - 1, H, d.sel_proj, d.sel_proj_rs, 256, d.hp, 256, 0);
+    }
     CK(mirage_glm53_selector_walk(d.hp, d.U, d.cand, d.sel_pred, d.sel_succ, B - 1, tok, d.lse, vtau, conf_mode,
                                   vtau > 0.0f ? vlimit : nullptr, draft_log ? dlog : nullptr, vstats, s));
   }
@@ -1368,6 +1513,13 @@ struct Engine {
   // Every all-gather of the step: the one-hop RDMA gather when it runs, else NCCL (the same bytes either way).
   void allgather_f32(const float* in, float* out, size_t count) {
 #ifdef MIRAGE_HAVE_RDMA_GATHER
+#ifdef MIRAGE_HAVE_RDMA_FABRIC
+    if (rg_fab) {
+      if (!rg_fab->gather(in, out, count * sizeof(float), s))
+        throw std::runtime_error("rdma fabric gather: " + rg_fab->failure());
+      return;
+    }
+#endif
     if (rg) {
       if (!rg->gather(in, out, count * sizeof(float), s)) throw std::runtime_error("rdma gather: " + rg->failure());
       return;
@@ -1375,19 +1527,23 @@ struct Engine {
 #endif
     NK(ncclAllGather(in, out, count, ncclFloat, comm, s));
   }
-  // The TP reduction of R rows; active (a verify's cutoff, nullable): with the RDMA gather only those rows move (the
-  // later rows' partials stay stale: their outputs are never used).
-  // The joint step's sublayer gather: with a cutoff and gather_rows2, each bank's live rows only (bank b's rows
-  // [8 b, 8 b + v_b)); the other rows of `gathered` keep stale bytes, and they are dead rows (past a bank's cutoff:
-  // never read for an output, as solo's rows past its cutoff). Otherwise gather_partials up to `jrows`.
   void gather_partials_joint(const SlotState* const* sl, const int* gather_rows_p) {
     constexpr int R = glm53_joint::kJointRows, W = glm53_joint::kBankRows;
 #ifdef MIRAGE_HAVE_RDMA_GATHER
-    if (rg && joint_gather2 && vtau > 0.0f) {
+    if (joint_gather2 && vtau > 0.0f) {
       const size_t row = static_cast<size_t>(c.H) * sizeof(float);
-      if (!rg->gather_rows2(partial, gathered, R * row, row, sl[0]->vlimit, sl[1]->vlimit, W, s))
-        throw std::runtime_error("rdma gather: " + rg->failure());
-      return;
+#ifdef MIRAGE_HAVE_RDMA_FABRIC
+      if (rg_fab) {
+        if (!rg_fab->gather_rows2(partial, gathered, R * row, row, sl[0]->vlimit, sl[1]->vlimit, W, s))
+          throw std::runtime_error("rdma fabric gather_rows2: " + rg_fab->failure());
+        return;
+      }
+#endif
+      if (rg) {
+        if (!rg->gather_rows2(partial, gathered, R * row, row, sl[0]->vlimit, sl[1]->vlimit, W, s))
+          throw std::runtime_error("rdma gather: " + rg->failure());
+        return;
+      }
     }
 #endif
     static_cast<void>(sl);
@@ -1396,14 +1552,74 @@ struct Engine {
   }
   void gather_partials(int R, const int* active = nullptr) {
 #ifdef MIRAGE_HAVE_RDMA_GATHER
-    if (rg && active) {
+    if (active) {
       const size_t row = static_cast<size_t>(c.H) * sizeof(float);
-      if (!rg->gather_rows(partial, gathered, R * row, row, active, s))
-        throw std::runtime_error("rdma gather: " + rg->failure());
-      return;
+#ifdef MIRAGE_HAVE_RDMA_FABRIC
+      if (rg_fab) {
+        if (!rg_fab->gather_rows(partial, gathered, R * row, row, active, s))
+          throw std::runtime_error("rdma fabric gather_rows: " + rg_fab->failure());
+        return;
+      }
+#endif
+      if (rg) {
+        if (!rg->gather_rows(partial, gathered, R * row, row, active, s))
+          throw std::runtime_error("rdma gather: " + rg->failure());
+        return;
+      }
     }
 #endif
     allgather_f32(partial, gathered, static_cast<size_t>(R) * c.H);
+  }
+  // Fused decode TP gather + exact rank-order FP32 sum + mHC post-block (eliminates own-copy & gathered bounce).
+  void gather_mhc_post(const void* res, const float* post_p, const float* comb_p, int R, void* out,
+                       const int* active) {
+#ifdef MIRAGE_HAVE_RDMA_FABRIC
+    if (rg_fab) {
+      const size_t row = static_cast<size_t>(c.H) * sizeof(float);
+      if (!rg_fab->gather_rows_begin_no_own(partial, static_cast<size_t>(R) * row, row, active, s))
+        throw std::runtime_error("rdma fabric mhc stage: " + rg_fab->failure());
+      const auto v = rg_fab->dev_view();
+      CK(mirage_glm53_mhc_post_rdma(
+          partial, v.recv_ring, reinterpret_cast<const unsigned long long*>(v.flags),
+          reinterpret_cast<const unsigned long long*>(v.seq),
+          reinterpret_cast<const unsigned long long*>(v.abort_word), static_cast<int>(v.rank),
+          static_cast<int>(v.slots), static_cast<unsigned long long>(v.max_bytes), res, post_p, comb_p, R, c.H, out,
+          active, nullptr, 0, s));
+      if (!rg_fab->end_fused(s)) throw std::runtime_error("rdma fabric mhc end: " + rg_fab->failure());
+      return;
+    }
+#endif
+    gather_partials(R, active);
+    CK(mirage_glm53_mhc_post_gathered(gathered, world, res, post_p, comb_p, R, c.H, out, active, s));
+  }
+  void gather_mhc_post_joint(const SlotState* const* sl, const void* res, const float* post_p, const float* comb_p,
+                             int R, void* out, const int* gather_rows_p) {
+    constexpr int W = glm53_joint::kBankRows;
+#ifdef MIRAGE_HAVE_RDMA_FABRIC
+    if (rg_fab) {
+      const size_t row = static_cast<size_t>(c.H) * sizeof(float);
+      const bool use_rows2 = joint_gather2 && vtau > 0.0f;
+      if (use_rows2) {
+        if (!rg_fab->gather_rows2_begin_no_own(partial, static_cast<size_t>(R) * row, row, sl[0]->vlimit,
+                                               sl[1]->vlimit, W, s))
+          throw std::runtime_error("rdma fabric joint mhc stage: " + rg_fab->failure());
+      } else {
+        if (!rg_fab->gather_rows_begin_no_own(partial, static_cast<size_t>(R) * row, row, gather_rows_p, s))
+          throw std::runtime_error("rdma fabric joint mhc stage: " + rg_fab->failure());
+      }
+      const auto v = rg_fab->dev_view();
+      CK(mirage_glm53_mhc_post_rdma(
+          partial, v.recv_ring, reinterpret_cast<const unsigned long long*>(v.flags),
+          reinterpret_cast<const unsigned long long*>(v.seq),
+          reinterpret_cast<const unsigned long long*>(v.abort_word), static_cast<int>(v.rank),
+          static_cast<int>(v.slots), static_cast<unsigned long long>(v.max_bytes), res, post_p, comb_p, R, c.H, out,
+          use_rows2 ? sl[0]->vlimit : gather_rows_p, use_rows2 ? sl[1]->vlimit : nullptr, use_rows2 ? W : 0, s));
+      if (!rg_fab->end_fused(s)) throw std::runtime_error("rdma fabric joint mhc end: " + rg_fab->failure());
+      return;
+    }
+#endif
+    gather_partials_joint(sl, gather_rows_p);
+    CK(mirage_glm53_mhc_post_gathered(gathered, world, res, post_p, comb_p, R, c.H, out, gather_rows_p, s));
   }
 
   // Memory M1 (docs/plans/glm-memory.md section 2.3): a DSA layer's indexer entries of R rows at positions state[1] ..
@@ -1554,10 +1770,19 @@ struct Engine {
       const float* src = logits + static_cast<size_t>(r0) * vr;
       bool sized = false;
 #ifdef MIRAGE_HAVE_RDMA_GATHER
-      if (rg && active) {
-        if (!rg->gather_rows(src, smp_g, rc * row_b, row_b, smp_cnt + ch, s))
-          throw std::runtime_error("rdma gather (sampled rows): " + rg->failure());
-        sized = true;
+      if (active) {
+#ifdef MIRAGE_HAVE_RDMA_FABRIC
+        if (rg_fab) {
+          if (!rg_fab->gather_rows(src, smp_g, rc * row_b, row_b, smp_cnt + ch, s))
+            throw std::runtime_error("rdma fabric gather (sampled rows): " + rg_fab->failure());
+          sized = true;
+        } else
+#endif
+        if (rg) {
+          if (!rg->gather_rows(src, smp_g, rc * row_b, row_b, smp_cnt + ch, s))
+            throw std::runtime_error("rdma gather (sampled rows): " + rg->failure());
+          sized = true;
+        }
       }
 #endif
       if (!sized) allgather_f32(src, smp_g, static_cast<size_t>(rc) * vr);
@@ -1636,14 +1861,12 @@ struct Engine {
                                         s));
       attention(l, R, verify);
       prefetch_ffn(l);
-      gather_partials(R, active);
-      CK(mirage_glm53_mhc_post_gathered(gathered, world, streams, post, comb, R, H, mid, active, s));
+      gather_mhc_post(streams, post, comb, R, mid, active);
       CK(mirage_glm53_mhc_pre_norm_rows(mid, R, H, l.hc_ffn_fn, l.hc_ffn_base, l.hc_ffn_scale, c.rms_eps, c.hc_eps,
                                         c.iters, l.post_ln, c.rms_eps, mhc_partials, post2, comb2, f_in, active, s));
       ffn(l, R, active);
       if (li + 1 < c.layers) prefetch_attn(L[li + 1]);
-      gather_partials(R, active);
-      CK(mirage_glm53_mhc_post_gathered(gathered, world, mid, post2, comb2, R, H, streams, active, s));
+      gather_mhc_post(mid, post2, comb2, R, streams, active);
       if (dbg_streams)
         CK(cudaMemcpyAsync(boff(dbg_streams, static_cast<size_t>(li) * kRows * c.HC * H * 2), streams,
                            static_cast<size_t>(R) * c.HC * H * 2, cudaMemcpyDeviceToDevice, s));
@@ -1908,9 +2131,22 @@ struct Engine {
     else if (d.lm8) CK(mirage_glm53_w8a16_gemv(y1, H, hr, H, d.lm8, d.lm8_rs, 0.0f, vr, d.lg, vr, 1, s));
     else CK(mirage_glm53_bf16_gemv(y1, H, hr, H, lm_head, vr, d.lg, vr, 1, s));
     CK(mirage_glm53_cand_topk(d.lg, hr, vr, rank * vr, d.cl, s));
-    allgather_f32(d.cl, d.cg, static_cast<size_t>(hr) * mirage_glm53_cand_record_floats());
-    CK(mirage_glm53_cand_merge(d.cg, world, hr, d.U, d.cand, d.lse, s));
-    dgemv(y1, H, hr, H, d.sel_proj, d.sel_proj_rs, 256, d.hp, 256, 0);
+#ifdef MIRAGE_HAVE_RDMA_FABRIC
+    if (rg_fab) {
+      const size_t cb = static_cast<size_t>(hr) * mirage_glm53_cand_record_floats() * sizeof(float);
+      if (!rg_fab->gather_begin(d.cl, d.cg, cb, s))
+        throw std::runtime_error("rdma fabric joint cand begin: " + rg_fab->failure());
+      dgemv(y1, H, hr, H, d.sel_proj, d.sel_proj_rs, 256, d.hp, 256, 0);
+      if (!rg_fab->gather_end(d.cl, d.cg, cb, s))
+        throw std::runtime_error("rdma fabric joint cand end: " + rg_fab->failure());
+      CK(mirage_glm53_cand_merge(d.cg, world, hr, d.U, d.cand, d.lse, s));
+    } else
+#endif
+    {
+      allgather_f32(d.cl, d.cg, static_cast<size_t>(hr) * mirage_glm53_cand_record_floats());
+      CK(mirage_glm53_cand_merge(d.cg, world, hr, d.U, d.cand, d.lse, s));
+      dgemv(y1, H, hr, H, d.sel_proj, d.sel_proj_rs, 256, d.hp, 256, 0);
+    }
     for (int b = 0; b < glm53_joint::kBanks; ++b) {
       const SlotState& st = *sl[b];
       const size_t r0 = static_cast<size_t>(b) * W;
@@ -1936,10 +2172,19 @@ struct Engine {
       const float* src = lg + static_cast<size_t>(r0) * vr;
       bool sized = false;
 #ifdef MIRAGE_HAVE_RDMA_GATHER
-      if (rg && active) {
-        if (!rg->gather_rows(src, smp_g, rc * row_b, row_b, smp_cnt + ch, s))
-          throw std::runtime_error("rdma gather (sampled rows): " + rg->failure());
-        sized = true;
+      if (active) {
+#ifdef MIRAGE_HAVE_RDMA_FABRIC
+        if (rg_fab) {
+          if (!rg_fab->gather_rows(src, smp_g, rc * row_b, row_b, smp_cnt + ch, s))
+            throw std::runtime_error("rdma fabric gather (sampled rows): " + rg_fab->failure());
+          sized = true;
+        } else
+#endif
+        if (rg) {
+          if (!rg->gather_rows(src, smp_g, rc * row_b, row_b, smp_cnt + ch, s))
+            throw std::runtime_error("rdma gather (sampled rows): " + rg->failure());
+          sized = true;
+        }
       }
 #endif
       if (!sized) allgather_f32(src, smp_g, static_cast<size_t>(rc) * vr);
@@ -1978,15 +2223,13 @@ struct Engine {
                                         gather_rows_p, s));
       attention_joint(l, sl);
       prefetch_ffn(l);
-      gather_partials_joint(sl, gather_rows_p);
-      CK(mirage_glm53_mhc_post_gathered(gathered, world, streams, post, comb, R, H, mid, gather_rows_p, s));
+      gather_mhc_post_joint(sl, streams, post, comb, R, mid, gather_rows_p);
       CK(mirage_glm53_mhc_pre_norm_rows(mid, R, H, l.hc_ffn_fn, l.hc_ffn_base, l.hc_ffn_scale, c.rms_eps, c.hc_eps,
                                         c.iters, l.post_ln, c.rms_eps, mhc_partials, post2, comb2, f_in, gather_rows_p,
                                         s));
       ffn_joint(l, mask, sl);
       if (li + 1 < c.layers) prefetch_attn(L[li + 1]);
-      gather_partials_joint(sl, gather_rows_p);
-      CK(mirage_glm53_mhc_post_gathered(gathered, world, mid, post2, comb2, R, H, streams, gather_rows_p, s));
+      gather_mhc_post_joint(sl, mid, post2, comb2, R, streams, gather_rows_p);
       if (dbg_streams)
         CK(cudaMemcpyAsync(boff(dbg_streams, static_cast<size_t>(li) * kRows * c.HC * H * 2), streams,
                            static_cast<size_t>(R) * c.HC * H * 2, cudaMemcpyDeviceToDevice, s));
@@ -2107,8 +2350,13 @@ struct Engine {
 #else
     if (gather_bulk) throw std::runtime_error("MIRAGE_GLM53_GATHER_BULK=1 needs an RDMA build");
 #endif
-    if (gather_bulk)
-      c_gath = static_cast<float*>(zeros(static_cast<size_t>(world) * std::min(C, kGatherRows) * H * 4));
+    if (gather_bulk) {
+      size_t gath_bytes = static_cast<size_t>(world) * std::min(C, kGatherRows) * H * 4;
+#ifdef MIRAGE_HAVE_RDMA_FABRIC
+      if (rdma_fabric_want()) gath_bytes = static_cast<size_t>(std::min(C, kGatherRows)) * H * 2;
+#endif
+      c_gath = static_cast<float*>(zeros(gath_bytes));
+    }
     std::fprintf(stderr, "[r%d] prefill-chunk TP gathers: %s\n", rank,
                  gather_bulk ? "per <= 1024-row group, bulk ring (phase 2c)" : "per 16-row sub-span");
     {
@@ -2337,6 +2585,19 @@ struct Engine {
 #ifdef MIRAGE_HAVE_RDMA_GATHER
     const int H = c.H;
     const long long sH = static_cast<long long>(c.HC) * H;
+#ifdef MIRAGE_HAVE_RDMA_FABRIC
+    if (brg_fab) {
+      for (int g0 = 0; g0 < C; g0 += kGatherRows) {
+        const int Rg = std::min(kGatherRows, C - g0);
+        if (!brg_fab->allreduce_f32_to_bf16(part + static_cast<long long>(g0) * H, c_gath,
+                                            static_cast<size_t>(Rg) * H, s))
+          throw std::runtime_error("rdma fabric bulk allreduce: " + brg_fab->failure());
+        CK(mirage_glm53_mhc_post(c_gath, res + g0 * sH, post + static_cast<long long>(g0) * 4,
+                                 comb + static_cast<long long>(g0) * 16, Rg, H, out + g0 * sH, s));
+      }
+      return;
+    }
+#endif
     if (!brg) throw std::runtime_error("phase 2c: no bulk ring (MIRAGE_GLM53_GATHER_BULK=1 starts it with the engine)");
     for (int g0 = 0; g0 < C; g0 += kGatherRows) {
       const int Rg = std::min(kGatherRows, C - g0);
@@ -2351,14 +2612,17 @@ struct Engine {
 #endif
   }
 
-  // Fast prefill phase 3, P3.1: the in-place all-gather of c_lists through the bulk ring. Rank r's part (s4 slots of
-  // 16 rows of kw int32: its sub-spans' selections) is c_lists + idx_part_offset(r, s4, kw), r x part bytes in;
-  // afterwards every part is on every rank. s4 is the command's (its IdxPlan's). Bytes only; every rank calls it with
-  // the same size at the same point of the same DSA layer (the size depends on C).
   void gather_lists(int s4, int kw) {
 #ifdef MIRAGE_HAVE_RDMA_GATHER
-    if (!brg) throw std::runtime_error("phase 3.1: no bulk ring (MIRAGE_GLM53_GATHER_BULK=1 starts it with the engine)");
     const size_t part = glm53_owner::idx_part_bytes(s4, kw);
+#ifdef MIRAGE_HAVE_RDMA_FABRIC
+    if (brg_fab) {
+      if (!brg_fab->gather(c_lists + glm53_owner::idx_part_offset(rank, s4, kw), c_lists, part, s))
+        throw std::runtime_error("rdma fabric bulk gather: " + brg_fab->failure());
+      return;
+    }
+#endif
+    if (!brg) throw std::runtime_error("phase 3.1: no bulk ring (MIRAGE_GLM53_GATHER_BULK=1 starts it with the engine)");
     if (!brg->gather(c_lists + glm53_owner::idx_part_offset(rank, s4, kw), c_lists, part, s))
       throw std::runtime_error("rdma bulk gather: " + brg->failure());
 #else
@@ -2939,22 +3203,28 @@ struct Serving {
   // keep theirs.
   void idle_startup(int hb_ms) {
     namespace t2 = mirage::tp2_serving;
-    const auto ring = [](const t2::RdmaGather* g) {
+    const auto ring = [](const auto* g) {
       glm53_idle::RingState r;
       if (g == nullptr) return r;
-      const t2::RdmaGatherConfig& c = g->config();
+      const auto& c = g->config();
       r.exists = true;
       r.bound_us = t2::park_bound(c.idle_nap, c.progress_timeout).count();
       r.gated = t2::idle_gated(c.idle_gate, t2::park_bound(c.idle_nap, c.progress_timeout));
       r.strict = c.idle_strict;
       return r;
     };
+    glm53_idle::RingState rd = ring(e.rg.get());
+    glm53_idle::RingState rb = ring(e.brg.get());
+#ifdef MIRAGE_HAVE_RDMA_FABRIC
+    if (e.rg_fab) rd = ring(e.rg_fab.get());
+    if (e.brg_fab) rb = ring(e.brg_fab.get());
+#endif
     std::string slack;
     if (e.rank != 0 && e.idle.follow_wait == glm53_idle::FollowWait::nap)
       slack = t2::set_timer_slack(t2::idle_timer_slack)
                   ? "timer slack " + std::to_string(t2::timer_slack().count()) + " ns"
                   : std::string("timer slack NOT set (prctl failed: each nap stretches by the default slack)");
-    std::fprintf(stderr, "%s\n", glm53_idle::startup_line(e.rank, e.idle, hb_ms, ring(e.rg.get()), ring(e.brg.get()),
+    std::fprintf(stderr, "%s\n", glm53_idle::startup_line(e.rank, e.idle, hb_ms, rd, rb,
                                                           e.idle_cpus, slack).c_str());
   }
   [[nodiscard]] bool idle_now() const { return mirage::tp2_serving::RdmaIdleGate::idle(gate->observe()); }
@@ -3237,9 +3507,9 @@ struct Serving {
       // If the TP ring aborted (e.g. a peer's progress_timeout during a long idle), the collect kernel broke its wait
       // and copied a stale slot into `pinned` -- that word is an FP32 reduction partial, not a command. Surface the
       // real reason and exit cleanly instead of throwing "bad command" on the garbage op code.
-      if (e.rg && !e.rg->failure().empty()) {
+      if (const std::string rf = e.rg_failure(); !rf.empty()) {
         std::fprintf(stderr, "[r%d] serving: tp ring failed, discarding stale command word %d: %s\n", e.rank,
-                     static_cast<int>(pinned[0]), e.rg->failure().c_str());
+                     static_cast<int>(pinned[0]), rf.c_str());
         break;
       }
       if (pinned[0] == kOpQuit) {
@@ -4010,9 +4280,9 @@ int main(int argc, char** argv) try {
   }
 #ifdef MIRAGE_HAVE_RDMA_GATHER
   if (const char* v = std::getenv("MIRAGE_GLM53_GATHER_BULK"); v && v[0] == '1') {  // fast prefill phase 2c
-    if (!e.rg) throw std::runtime_error("MIRAGE_GLM53_GATHER_BULK=1 needs the RDMA ring (MIRAGE_GLM53_RDMA unset or 1)");
+    if (!e.has_rg()) throw std::runtime_error("MIRAGE_GLM53_GATHER_BULK=1 needs the RDMA ring (MIRAGE_GLM53_RDMA unset or 1)");
     e.start_bulk(arg(argc, argv, "--master"), true);  // every rank, the same point of the start-up
-    if (!e.brg) throw std::runtime_error("MIRAGE_GLM53_GATHER_BULK=1: the bulk ring did not start");
+    if (!e.has_brg()) throw std::runtime_error("MIRAGE_GLM53_GATHER_BULK=1: the bulk ring did not start");
   }
 #endif
   if (!serving) {  // fast prefill phase 3 (B1; the design's section 13, step 6): every rank runs the same batch
@@ -4350,8 +4620,7 @@ int main(int argc, char** argv) try {
       {
         const char* hv = std::getenv("MIRAGE_GLM53_SERVE_HEARTBEAT");
         if (!(hv && hv[0] == '0')) {
-          long t_s = 300;  // the ring's progress_timeout; the heartbeat must beat well inside it
-          if (e.rg) t_s = static_cast<long>(e.rg->config().progress_timeout.count());
+          long t_s = e.rg_timeout_s();  // the ring's progress_timeout; the heartbeat must beat well inside it
           hb_ms = static_cast<int>(std::min<long>(30000, std::max<long>(1000, std::max<long>(1, t_s) * 1000 / 4)));
           std::fprintf(stderr, "[r0] serving: idle heartbeat every %d ms (ring progress_timeout %ld s)\n", hb_ms, t_s);
         }
@@ -5445,10 +5714,19 @@ int main(int argc, char** argv) try {
           const float* src = e.logits + static_cast<size_t>(r0) * vr;
           bool sized = false;
 #ifdef MIRAGE_HAVE_RDMA_GATHER
-          if (e.rg && active) {
-            if (!e.rg->gather_rows(src, e.smp_g, rc * row_b, row_b, e.smp_cnt + ch, e.s))
-              throw std::runtime_error("rdma gather (bench): " + e.rg->failure());
-            sized = true;
+          if (active) {
+#ifdef MIRAGE_HAVE_RDMA_FABRIC
+            if (e.rg_fab) {
+              if (!e.rg_fab->gather_rows(src, e.smp_g, rc * row_b, row_b, e.smp_cnt + ch, e.s))
+                throw std::runtime_error("rdma fabric gather (bench): " + e.rg_fab->failure());
+              sized = true;
+            } else
+#endif
+            if (e.rg) {
+              if (!e.rg->gather_rows(src, e.smp_g, rc * row_b, row_b, e.smp_cnt + ch, e.s))
+                throw std::runtime_error("rdma gather (bench): " + e.rg->failure());
+              sized = true;
+            }
           }
 #endif
           if (!sized) e.allgather_f32(src, e.smp_g, static_cast<size_t>(rc) * vr);

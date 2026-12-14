@@ -1,8 +1,9 @@
-// Mirage Kimi K3.1 V2 High-Throughput Dual-Rail RoCE Ring (`world == 4`).
-// Supports split-relay AllGather, 3x-less-wire split-relay AllToAll, zero-copy-own
-// decode AllReduce (BF16 & exact FP32), 2-phase Ring RS+AG bulk BF16 AllReduce,
-// and single-stream CUDA-Graph PDL without external event barriers.
-#include "v2_rdma.hpp"
+// Mirage Unified L1 High-Throughput Dual-Rail RoCE Collective Fabric (`world == 4`).
+// Supports split-relay AllGather (including dynamic device-sized gather_rows / gather_rows2),
+// 3.00x-less-wire split-relay AllToAll, zero-own-copy decode AllReduce (BF16->BF16, BF16->FP32,
+// FP32->BF16), 2-phase Ring RS+AG bulk AllReduce (BF16 0.875 B/link, FP32->BF16 0.6875 B/link),
+// 1-warp SM-free bulk wait, single-stream CUDA-Graph PDL, and built-in `RdmaIdleGate` (`coolidle`).
+#include "rdma_fabric.hpp"
 #include "rdma_idle_gate.hpp"
 
 #include <cuda_bf16.h>
@@ -31,37 +32,18 @@
 #include <thread>
 #include <vector>
 
-namespace mirage::k31::v2 {
+namespace mirage::tp2_serving {
 namespace {
 
-namespace tp = mirage::tp2_serving;
-using BF = __nv_bfloat16;
+using namespace rdma_fabric_detail;
 
-constexpr std::uint32_t kWorld = 4;
 constexpr unsigned kStageThreads = 512;
 constexpr unsigned kCollectThreads = 256;
 constexpr unsigned kStageMaxBlocks = 16;
 constexpr unsigned kCollectMaxBlocks = 48;
 constexpr int kRecvDepth = 256;
 
-// Immediate layout (32-bit host order -> htonl on wire):
-//   bits 30..31: kind (0=gather, 1=a2a_final, 2=a2a_relay_h0, 3=a2a_relay_h1)
-//   bits 28..29: origin (0..3)
-//   bit  27:     single_dev (1=sent on device 0 only for tiny decode ops <= 16 KiB, 0=dual-rail)
-//   bits  0..26: seq & 0x07ffffff
-constexpr unsigned kSeqBits = 27;
-constexpr std::uint32_t kSeqMask = (1U << kSeqBits) - 1;
-constexpr std::uint32_t kSingleDevBit = 1U << 27;
-constexpr std::uint64_t kRelayWr = std::uint64_t{1} << 63;
-constexpr std::uint64_t kOpA2ABit = std::uint64_t{1} << 63;
-
-inline std::uint32_t make_imm(std::uint32_t kind, std::uint32_t origin, std::uint64_t seq,
-                              bool single_dev = false) noexcept {
-  return (kind << 30) | (origin << 28) | (single_dev ? kSingleDevBit : 0U) |
-         (static_cast<std::uint32_t>(seq) & kSeqMask);
-}
-
-[[noreturn]] void fail_with(const std::string& why) { throw std::runtime_error("V2 RDMA: " + why); }
+[[noreturn]] void fail_with(const std::string& why) { throw std::runtime_error("RdmaFabric: " + why); }
 void require(bool ok, const std::string& why) {
   if (!ok) fail_with(why);
 }
@@ -83,12 +65,13 @@ __device__ __forceinline__ void store_relaxed_sys(std::uint64_t* p, std::uint64_
   asm volatile("st.relaxed.sys.global.u64 [%0], %1;" ::"l"(p), "l"(v) : "memory");
 }
 
-// Wave-6C 1-Warp SM-Free Bulk RDMA Wait Kernels:
-// Occupy ONLY 1 warp on 1 SM (leaving 47.9/48 = 99.5% of GB10 SMs FREE for concurrent cuBLAS/prefill!)
-// instead of spinning all 48 CTAs of k_v2_collect_* on high-priority bulk_stream!
+// ---------------------------------------------------------------------------
+// 1-Warp SM-Free Bulk RDMA Wait Kernels
+// Occupy only 1 warp on 1 SM (leaving 47.9/48 SMs free for concurrent compute)
+// ---------------------------------------------------------------------------
 __global__ void __launch_bounds__(32)
-k_v2_wait_recv_flags(const std::uint64_t* flags, const std::uint64_t* seq, std::uint64_t lag,
-                     std::uint32_t rank, std::uint32_t slots, const std::uint64_t* abort_word) {
+k_fabric_wait_recv_flags(const std::uint64_t* flags, const std::uint64_t* seq, std::uint64_t lag,
+                         std::uint32_t rank, std::uint32_t slots, const std::uint64_t* abort_word) {
   const std::uint64_t q = *seq - lag;
   const auto slot = static_cast<std::uint32_t>(q % slots);
   if (threadIdx.x < kWorld && threadIdx.x != rank) {
@@ -98,8 +81,8 @@ k_v2_wait_recv_flags(const std::uint64_t* flags, const std::uint64_t* seq, std::
 }
 
 __global__ void __launch_bounds__(32)
-k_v2_wait_sent_slot(const std::uint64_t* sent, const std::uint64_t* seq, std::uint32_t slots,
-                    const std::uint64_t* abort_word) {
+k_fabric_wait_sent_slot(const std::uint64_t* sent, const std::uint64_t* seq, std::uint32_t slots,
+                        const std::uint64_t* abort_word) {
   if (threadIdx.x == 0) {
     const std::uint64_t q = *seq + 1;
     if (q > slots) {
@@ -111,19 +94,42 @@ k_v2_wait_sent_slot(const std::uint64_t* sent, const std::uint64_t* seq, std::ui
 }
 
 // ---------------------------------------------------------------------------
-// Staging Kernels (Gather & AllToAll)
+// Staging Kernels (Gather, Row-Trimmed Gather, AllToAll)
 // ---------------------------------------------------------------------------
-
-template <class Unit>
+template <class Unit, bool RowTrim>
 __global__ void __launch_bounds__(kStageThreads)
-k_v2_stage_gather(const Unit* __restrict__ src, std::size_t units, std::uint64_t bytes,
-                  char* send_ring, std::uint64_t* sizes, std::uint64_t* doorbell,
-                  const std::uint64_t* sent, std::uint64_t* seq, std::uint32_t slots,
-                  std::uint64_t max_bytes, const std::uint64_t* abort_word, unsigned* staged,
-                  Unit* __restrict__ own) {
+k_fabric_stage_gather(const Unit* __restrict__ src, std::size_t units, std::uint64_t bytes,
+                      char* send_ring, std::uint64_t* sizes, std::uint64_t* doorbell,
+                      const std::uint64_t* sent, std::uint64_t* seq, std::uint32_t slots,
+                      std::uint64_t max_bytes, const std::uint64_t* abort_word, unsigned* staged,
+                      Unit* __restrict__ own, const int* rows, std::uint64_t row_bytes,
+                      const int* rows1, std::uint64_t row1_units) {
   pdl_wait();
   __shared__ std::uint64_t s_seq;
   __shared__ int s_last;
+  std::size_t u0 = units;
+  if constexpr (RowTrim) {
+    if (rows != nullptr && rows1 != nullptr) {
+      const std::uint64_t ru = row_bytes / sizeof(Unit), full = units;
+      const std::uint64_t r0 = min(static_cast<std::uint64_t>(max(1, *rows)), row1_units / ru);
+      const std::uint64_t r1 = min(static_cast<std::uint64_t>(max(1, *rows1)), (full - row1_units) / ru);
+      u0 = static_cast<std::size_t>(r0 * ru);
+      units = static_cast<std::size_t>((r0 + r1) * ru);
+      bytes = (r0 + r1) * row_bytes;
+    } else if (rows != nullptr) {
+      const std::uint64_t r = static_cast<std::uint64_t>(max(1, *rows));
+      if (r * row_bytes < bytes) {
+        bytes = r * row_bytes;
+        units = static_cast<std::size_t>(bytes / sizeof(Unit));
+      }
+      u0 = units;
+    }
+  } else {
+    static_cast<void>(rows);
+    static_cast<void>(row_bytes);
+    static_cast<void>(rows1);
+    static_cast<void>(row1_units);
+  }
   if (threadIdx.x == 0) {
     const std::uint64_t q = *seq + 1;
     const auto slot = static_cast<std::uint32_t>(q % slots);
@@ -139,7 +145,12 @@ k_v2_stage_gather(const Unit* __restrict__ src, std::size_t units, std::uint64_t
   Unit* dst = reinterpret_cast<Unit*>(send_ring + static_cast<std::size_t>(slot) * max_bytes);
   const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
   const std::size_t first = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  for (std::size_t i = first; i < units; i += stride) dst[i] = src[i];
+  if constexpr (RowTrim) {
+    for (std::size_t i = first; i < units; i += stride)
+      dst[i] = src[i < u0 ? i : static_cast<std::size_t>(row1_units) + (i - u0)];
+  } else {
+    for (std::size_t i = first; i < units; i += stride) dst[i] = src[i];
+  }
   __syncthreads();
   if (gridDim.x == 1) {
     if (threadIdx.x == 0) {
@@ -149,7 +160,14 @@ k_v2_stage_gather(const Unit* __restrict__ src, std::size_t units, std::uint64_t
     }
     if (own != nullptr) {
       __syncthreads();
-      for (std::size_t i = first; i < units; i += stride) own[i] = src[i];
+      if constexpr (RowTrim) {
+        for (std::size_t i = first; i < units; i += stride) {
+          const std::size_t at = i < u0 ? i : static_cast<std::size_t>(row1_units) + (i - u0);
+          own[at] = src[at];
+        }
+      } else {
+        for (std::size_t i = first; i < units; i += stride) own[i] = src[i];
+      }
     }
   } else {
     if (threadIdx.x == 0) {
@@ -165,21 +183,25 @@ k_v2_stage_gather(const Unit* __restrict__ src, std::size_t units, std::uint64_t
     }
     if (own != nullptr) {
       if (s_last) __syncthreads();
-      for (std::size_t i = first; i < units; i += stride) own[i] = src[i];
+      if constexpr (RowTrim) {
+        for (std::size_t i = first; i < units; i += stride) {
+          const std::size_t at = i < u0 ? i : static_cast<std::size_t>(row1_units) + (i - u0);
+          own[at] = src[at];
+        }
+      } else {
+        for (std::size_t i = first; i < units; i += stride) own[i] = src[i];
+      }
     }
   }
 }
 
-// Stage 3 peer slices [d != rank] of length `chunk_units` (uint4) at `src + d * slice_stride_u + off_u`
-// into `send_ring[slot * max_bytes + d * chunk_bytes]`, ring doorbell with `chunk_bytes | kOpA2ABit`,
-// and optionally copy own slice (`d == rank`) into `own` behind the doorbell.
 __global__ void __launch_bounds__(kStageThreads)
-k_v2_stage_a2a(const uint4* __restrict__ src, std::size_t chunk_units, std::size_t slice_stride_u,
-               std::size_t off_u, std::uint64_t chunk_bytes, std::uint32_t rank,
-               char* send_ring, std::uint64_t* sizes, std::uint64_t* doorbell,
-               const std::uint64_t* sent, std::uint64_t* seq, std::uint32_t slots,
-               std::uint64_t max_bytes, const std::uint64_t* abort_word, unsigned* staged,
-               uint4* __restrict__ own) {
+k_fabric_stage_a2a(const uint4* __restrict__ src, std::size_t chunk_units, std::size_t slice_stride_u,
+                   std::size_t off_u, std::uint64_t chunk_bytes, std::uint32_t rank,
+                   char* send_ring, std::uint64_t* sizes, std::uint64_t* doorbell,
+                   const std::uint64_t* sent, std::uint64_t* seq, std::uint32_t slots,
+                   std::uint64_t max_bytes, const std::uint64_t* abort_word, unsigned* staged,
+                   uint4* __restrict__ own) {
   pdl_wait();
   __shared__ std::uint64_t s_seq;
   __shared__ int s_last;
@@ -237,16 +259,37 @@ k_v2_stage_a2a(const uint4* __restrict__ src, std::size_t chunk_units, std::size
 }
 
 // ---------------------------------------------------------------------------
-// Collecting Kernels (Gather/A2A Copy, Fused BF16 Reduce, Fused Exact FP32 Reduce)
+// Collecting Kernels (Copy, Row-Trimmed Copy, BF16 Reduce, Exact FP32->BF16 Reduce)
 // ---------------------------------------------------------------------------
-
-template <class Unit>
+template <class Unit, bool RowTrim>
 __global__ void __launch_bounds__(kCollectThreads)
-k_v2_collect_copy(Unit* __restrict__ dst, std::size_t units, std::size_t origin_stride,
-                  const char* recv_ring, const std::uint64_t* flags, const std::uint64_t* seq,
-                  std::uint64_t lag, std::uint32_t rank, std::uint32_t slots,
-                  std::uint64_t max_bytes, const std::uint64_t* abort_word) {
+k_fabric_collect_copy(Unit* __restrict__ dst, std::size_t units, std::size_t origin_stride,
+                      const char* recv_ring, const std::uint64_t* flags, const std::uint64_t* seq,
+                      std::uint64_t lag, std::uint32_t rank, std::uint32_t slots,
+                      std::uint64_t max_bytes, const std::uint64_t* abort_word,
+                      const int* rows, std::uint64_t row_units, const int* rows1,
+                      std::uint64_t row1_units) {
   pdl_wait();
+  std::size_t n_units = units;
+  std::size_t u0 = units;
+  if constexpr (RowTrim) {
+    if (rows != nullptr && rows1 != nullptr) {
+      const std::uint64_t ru = row_units, full = units;
+      const std::uint64_t r0 = min(static_cast<std::uint64_t>(max(1, *rows)), row1_units / ru);
+      const std::uint64_t r1 = min(static_cast<std::uint64_t>(max(1, *rows1)), (full - row1_units) / ru);
+      u0 = static_cast<std::size_t>(r0 * ru);
+      n_units = static_cast<std::size_t>((r0 + r1) * ru);
+    } else if (rows != nullptr) {
+      const std::size_t want = static_cast<std::size_t>(max(1, *rows)) * static_cast<std::size_t>(row_units);
+      if (want < units) n_units = want;
+      u0 = n_units;
+    }
+  } else {
+    static_cast<void>(rows);
+    static_cast<void>(row_units);
+    static_cast<void>(rows1);
+    static_cast<void>(row1_units);
+  }
   const std::uint64_t q = *seq - lag;
   const auto slot = static_cast<std::uint32_t>(q % slots);
   if (threadIdx.x < kWorld && threadIdx.x != rank)
@@ -260,28 +303,31 @@ k_v2_collect_copy(Unit* __restrict__ dst, std::size_t units, std::size_t origin_
     Unit* out = dst + static_cast<std::size_t>(p) * origin_stride;
     const Unit* in =
         reinterpret_cast<const Unit*>(recv_ring + (static_cast<std::size_t>(slot) * kWorld + p) * max_bytes);
-    for (std::size_t b = first; b < units; b += 4 * stride) {
+    for (std::size_t b = first; b < n_units; b += 4 * stride) {
       Unit v[4] = {};
 #pragma unroll
       for (unsigned u = 0; u < 4; ++u)
-        if (b + u * stride < units) v[u] = __ldcv(in + b + u * stride);
+        if (b + u * stride < n_units) v[u] = __ldcv(in + b + u * stride);
 #pragma unroll
       for (unsigned u = 0; u < 4; ++u)
-        if (b + u * stride < units) out[b + u * stride] = v[u];
+        if (b + u * stride < n_units) {
+          const std::size_t i = b + u * stride;
+          if constexpr (RowTrim) {
+            out[i < u0 ? i : static_cast<std::size_t>(row1_units) + (i - u0)] = v[u];
+          } else {
+            out[i] = v[u];
+          }
+        }
     }
   }
 }
 
-// Wait for 3 peers and sum `own_src` + 3 peers from `recv_ring` in deterministic rank order 0,1,2,3!
-// Each `uint4` = 8 BF16 elements (16 bytes).
-// OutF32 == false -> writes BF16 (`uint4` -> 8 BF16s) to `dst`.
-// OutF32 == true  -> writes FP32 (`2 x float4` -> 8 floats) to `dst`.
 template <bool OutF32>
 __global__ void __launch_bounds__(kCollectThreads)
-k_v2_collect_reduce_bf16(const uint4* __restrict__ own_src, void* __restrict__ dst,
-                         std::size_t units_u4, const char* recv_ring, const std::uint64_t* flags,
-                         const std::uint64_t* seq, std::uint64_t lag, std::uint32_t rank,
-                         std::uint32_t slots, std::uint64_t max_bytes, const std::uint64_t* abort_word) {
+k_fabric_collect_reduce_bf16(const uint4* __restrict__ own_src, void* __restrict__ dst,
+                             std::size_t units_u4, const char* recv_ring, const std::uint64_t* flags,
+                             const std::uint64_t* seq, std::uint64_t lag, std::uint32_t rank,
+                             std::uint32_t slots, std::uint64_t max_bytes, const std::uint64_t* abort_word) {
   pdl_wait();
   const std::uint64_t q = *seq - lag;
   const auto slot = static_cast<std::uint32_t>(q % slots);
@@ -330,10 +376,48 @@ k_v2_collect_reduce_bf16(const uint4* __restrict__ own_src, void* __restrict__ d
   }
 }
 
+// Exact FP32 -> BF16 reduction in deterministic rank order (((p0 + p1) + p2) + p3).
+// Bit-for-bit identical to GLM `mhc_post_gathered` and `sum_gathered`!
+__global__ void __launch_bounds__(kCollectThreads)
+k_fabric_collect_reduce_f32_to_bf16(const float4* __restrict__ own_src, uint2* __restrict__ dst,
+                                    std::size_t units_f4, const char* recv_ring, const std::uint64_t* flags,
+                                    const std::uint64_t* seq, std::uint64_t lag, std::uint32_t rank,
+                                    std::uint32_t slots, std::uint64_t max_bytes, const std::uint64_t* abort_word) {
+  pdl_wait();
+  const std::uint64_t q = *seq - lag;
+  const auto slot = static_cast<std::uint32_t>(q % slots);
+  if (threadIdx.x < kWorld && threadIdx.x != rank)
+    for (std::uint32_t i = 1; load_sys(flags + static_cast<std::size_t>(slot) * kWorld + threadIdx.x) < q; ++i)
+      if ((i & 1023U) == 0 && load_sys(abort_word)) break;
+  __syncthreads();
+  const float4* ptrs[kWorld];
+#pragma unroll
+  for (std::uint32_t p = 0; p < kWorld; ++p) {
+    ptrs[p] = (p == rank)
+                  ? own_src
+                  : reinterpret_cast<const float4*>(recv_ring +
+                                                    (static_cast<std::size_t>(slot) * kWorld + p) * max_bytes);
+  }
+  const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+  const std::size_t first = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  for (std::size_t i = first; i < units_f4; i += stride) {
+    const float4 v0 = (rank == 0) ? ptrs[0][i] : __ldcv(ptrs[0] + i);
+    const float4 v1 = (rank == 1) ? ptrs[1][i] : __ldcv(ptrs[1] + i);
+    const float4 v2 = (rank == 2) ? ptrs[2][i] : __ldcv(ptrs[2] + i);
+    const float4 v3 = (rank == 3) ? ptrs[3][i] : __ldcv(ptrs[3] + i);
+    const float s0 = ((v0.x + v1.x) + v2.x) + v3.x;
+    const float s1 = ((v0.y + v1.y) + v2.y) + v3.y;
+    const float s2 = ((v0.z + v1.z) + v2.z) + v3.z;
+    const float s3 = ((v0.w + v1.w) + v2.w) + v3.w;
+    const __nv_bfloat162 o0 = __floats2bfloat162_rn(s0, s1);
+    const __nv_bfloat162 o1 = __floats2bfloat162_rn(s2, s3);
+    dst[i] = make_uint2(*reinterpret_cast<const unsigned*>(&o0), *reinterpret_cast<const unsigned*>(&o1));
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Verbs & Host Helpers
 // ---------------------------------------------------------------------------
-
 struct Nic final {
   std::string name;
   ibv_context* ctx{};
@@ -386,11 +470,11 @@ bool post_recvs(ibv_qp* qp, int count) {
   return true;
 }
 
-std::vector<tp::RdmaAddress> enumerate_addresses() {
+std::vector<RdmaAddress> enumerate_addresses() {
   int count = 0;
   ibv_device** list = ibv_get_device_list(&count);
   require(list != nullptr && count > 0, "no RDMA devices");
-  std::vector<tp::RdmaAddress> out;
+  std::vector<RdmaAddress> out;
   for (int i = 0; i < count; ++i) {
     const char* name = ibv_get_device_name(list[i]);
     ibv_context* ctx = ibv_open_device(list[i]);
@@ -406,7 +490,7 @@ std::vector<tp::RdmaAddress> enumerate_addresses() {
         bool mapped = raw[10] == 0xff && raw[11] == 0xff;
         for (int k = 0; k < 10; ++k) mapped = mapped && raw[k] == 0;
         if (!mapped) continue;
-        tp::RdmaAddress address;
+        RdmaAddress address;
         address.device = name;
         address.port = 1;
         address.gid_index = static_cast<std::uint8_t>(g);
@@ -419,7 +503,7 @@ std::vector<tp::RdmaAddress> enumerate_addresses() {
     ibv_close_device(ctx);
   }
   ibv_free_device_list(list);
-  std::sort(out.begin(), out.end(), [](const tp::RdmaAddress& a, const tp::RdmaAddress& b) {
+  std::sort(out.begin(), out.end(), [](const RdmaAddress& a, const RdmaAddress& b) {
     return a.device != b.device ? a.device < b.device : a.gid_index < b.gid_index;
   });
   return out;
@@ -434,7 +518,7 @@ void release_nic(Nic& nic) noexcept {
   if (nic.ctx) ibv_close_device(nic.ctx);
 }
 
-Nic open_nic(const tp::RdmaAddress& address, std::random_device& random, char* send_ring,
+Nic open_nic(const RdmaAddress& address, std::random_device& random, char* send_ring,
              std::size_t send_bytes, char* recv_ring, std::size_t recv_bytes, std::vector<Nic>& partial) {
   int count = 0;
   ibv_device** list = ibv_get_device_list(&count);
@@ -592,19 +676,23 @@ void pin_thread(int cpu) {
   static_cast<void>(pthread_setaffinity_np(pthread_self(), sizeof(set), &set));
 }
 
+std::string idle_suffix(const RdmaFabricConfig& config) {
+  return std::string("; idle-gated proxy (") + (config.idle_strict ? "strict" : "not strict") + ", parks <= " +
+         std::to_string(park_bound(config.idle_nap, config.progress_timeout).count()) + " us after " +
+         std::to_string(config.idle_linger.count()) + " us quiet)";
+}
+
 // ---------------------------------------------------------------------------
-// Unified World-4 Split-Relay Dual-Rail V2 Ring
+// Unified World-4 Split-Relay Dual-Rail Collective Fabric
 // ---------------------------------------------------------------------------
-class V2RingImpl final : public V2RdmaRing {
+class RdmaFabricImpl final : public RdmaFabric {
  public:
-  explicit V2RingImpl(const V2RdmaConfig& config)
-      : config_(config),
-        gated_(tp::idle_gated(config.idle_gate, tp::park_bound(config.idle_nap, config.progress_timeout))),
+  explicit RdmaFabricImpl(const RdmaFabricConfig& config)
+      : sdev_max_bytes_(config.sdev_max_bytes),
+        config_(config),
+        gated_(idle_gated(config.idle_gate, park_bound(config.idle_nap, config.progress_timeout))),
         window_(config.slots / 2) {
-    require(config.world == kWorld && config.rank < kWorld, "V2RdmaRing requires world == 4");
-    require(config.max_bytes >= 256 && config.max_bytes % 256 == 0, "max_bytes must be a multiple of 256");
-    require(config.slots >= 4 && config.slots <= 64, "slots must be 4..64");
-    require(config.devices_per_link >= 1 && config.devices_per_link <= 2, "devices_per_link must be 1 or 2");
+    validate_config(config);
     const auto slots = config.slots;
     send_bytes_ = slots * config.max_bytes;
     recv_bytes_ = slots * kWorld * config.max_bytes;
@@ -631,12 +719,18 @@ class V2RingImpl final : public V2RdmaRing {
     sizes_dev_ = device_alias(sizes_);
     sent_dev_ = device_alias(sent_);
     abort_dev_ = device_alias(abort_word_);
-    if (const char* pdl_env = std::getenv("MIRAGE_K31_RDMA_PDL"); pdl_env && pdl_env[0] != '\0')
+    if (const char* pdl_env = std::getenv("MIRAGE_RDMA_FABRIC_PDL"); pdl_env && pdl_env[0] != '\0')
       config_.use_pdl_attr = (pdl_env[0] != '0');
+    else if (const char* k31_pdl = std::getenv("MIRAGE_K31_RDMA_PDL"); k31_pdl && k31_pdl[0] != '\0')
+      config_.use_pdl_attr = (k31_pdl[0] != '0');
+    if (const char* sdev_env = std::getenv("MIRAGE_RDMA_SDEV_MAX_BYTES"); sdev_env && sdev_env[0] != '\0')
+      sdev_max_bytes_ = std::strtoull(sdev_env, nullptr, 10);
+    else if (const char* k31_sdev = std::getenv("MIRAGE_K31_SDEV_MAX_BYTES"); k31_sdev && k31_sdev[0] != '\0')
+      sdev_max_bytes_ = std::strtoull(k31_sdev, nullptr, 10);
     cpu_ = proxy_cpu(config.cpu);
   }
 
-  ~V2RingImpl() override {
+  ~RdmaFabricImpl() override {
     if (abort_word_ != nullptr) __atomic_store_n(abort_word_, std::uint64_t{1}, __ATOMIC_RELEASE);
     running_.store(false);
     if (gated_) config_.idle_gate->wake_all();
@@ -653,13 +747,13 @@ class V2RingImpl final : public V2RdmaRing {
       std::free(ring);
     }
   }
-  V2RingImpl(const V2RingImpl&) = delete;
-  V2RingImpl& operator=(const V2RingImpl&) = delete;
+  RdmaFabricImpl(const RdmaFabricImpl&) = delete;
+  RdmaFabricImpl& operator=(const RdmaFabricImpl&) = delete;
 
-  [[nodiscard]] std::vector<tp::RdmaAddress> addresses() const override { return enumerate_addresses(); }
+  [[nodiscard]] std::vector<RdmaAddress> addresses() const override { return enumerate_addresses(); }
 
-  [[nodiscard]] std::vector<std::byte> open(const tp::RdmaPlan& plan,
-                                            const std::vector<std::vector<tp::RdmaAddress>>& addresses) override {
+  [[nodiscard]] std::vector<std::byte> open(const RdmaPlan& plan,
+                                            const std::vector<std::vector<RdmaAddress>>& addresses) override {
     require(!opened_, "already open");
     require(plan.world == kWorld && addresses.size() == kWorld && plan.links.size() == kWorld &&
                 plan.devices_per_link == config_.devices_per_link,
@@ -678,7 +772,7 @@ class V2RingImpl final : public V2RdmaRing {
         nics_[link].push_back(
             open_nic(addresses[config_.rank][local], random, send_ring_, send_bytes_, recv_ring_, recv_bytes_, partial_));
       }
-    tp::rdma_plan_detail::Writer w;
+    rdma_plan_detail::Writer w;
     w.u64(reinterpret_cast<std::uint64_t>(recv_ring_));
     for (const auto& link : nics_)
       for (const auto& nic : link) {
@@ -696,7 +790,7 @@ class V2RingImpl final : public V2RdmaRing {
     std::vector<std::uint64_t> recv(kWorld);
     std::vector<std::vector<std::array<std::uint32_t, 3>>> qps(kWorld);
     for (std::uint32_t r = 0; r < kWorld; ++r) {
-      tp::rdma_plan_detail::Reader reader(infos[r]);
+      rdma_plan_detail::Reader reader(infos[r]);
       recv[r] = reader.u64();
       for (std::size_t n = plan_.links[r].size() * plan_.devices_per_link; n > 0; --n) {
         std::array<std::uint32_t, 3> qp{};
@@ -743,8 +837,6 @@ class V2RingImpl final : public V2RdmaRing {
     cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(s, &capture) != cudaSuccess) return false;
     capturing = (capture != cudaStreamCaptureStatusNone);
-    // In single-stream PDL mode, both eager same-stream calls AND captures on the same stream
-    // skip consumed_ event nodes completely so hardware PDL stays active across RDMA barriers!
     lazy = config_.single_stream_pdl && (!capturing || last_stream_ == nullptr || last_stream_ == s);
     if (lazy) {
       if (s != last_stream_) {
@@ -771,7 +863,6 @@ class V2RingImpl final : public V2RdmaRing {
            cudaSuccess;
   }
 
-  // ---- PDL launch wrapper (only sets PDL attr when opt-in; keeps zero-event single_stream_pdl!) ----
   template <class Kernel, class... Args>
   bool launch_pdl(Kernel kernel, dim3 grid, dim3 block, cudaStream_t s, Args... args) noexcept {
     if (config_.use_pdl_attr && config_.single_stream_pdl && !config_.bulk) {
@@ -790,7 +881,7 @@ class V2RingImpl final : public V2RdmaRing {
     return cudaGetLastError() == cudaSuccess;
   }
 
-  // ---- Gather ----
+  // ---- All-Gather ----
   [[nodiscard]] bool gather(const void* input, void* output, std::size_t bytes, void* stream) noexcept override {
     if (!started_ || failed_.load() || !input || !output || bytes == 0 || !stream) return false;
     if (!config_.bulk && bytes > config_.max_bytes) return false;
@@ -821,9 +912,9 @@ class V2RingImpl final : public V2RdmaRing {
     split_capturing_ = capturing;
     split_lazy_ = lazy;
     const auto align = reinterpret_cast<std::uintptr_t>(in) | reinterpret_cast<std::uintptr_t>(out) | bytes;
-    if ((align & 15U) == 0) return launch_stage_u<uint4>(in, out, bytes / 16, bytes, in_place, s);
-    if ((align & 3U) == 0) return launch_stage_u<unsigned int>(in, out, bytes / 4, bytes, in_place, s);
-    return launch_stage_u<unsigned char>(in, out, bytes, bytes, in_place, s);
+    if ((align & 15U) == 0) return launch_stage_u<uint4, false>(in, out, bytes / 16, bytes, in_place, s);
+    if ((align & 3U) == 0) return launch_stage_u<unsigned int, false>(in, out, bytes / 4, bytes, in_place, s);
+    return launch_stage_u<unsigned char, false>(in, out, bytes, bytes, in_place, s);
   }
 
   [[nodiscard]] bool gather_end(const void* input, void* output, std::size_t bytes,
@@ -836,13 +927,68 @@ class V2RingImpl final : public V2RdmaRing {
     const auto s = static_cast<cudaStream_t>(stream);
     const auto align = reinterpret_cast<std::uintptr_t>(in) | reinterpret_cast<std::uintptr_t>(out) | bytes;
     bool ok = false;
-    if ((align & 15U) == 0) ok = launch_collect_u<uint4>(out, bytes / 16, bytes / 16, 0, s);
-    else if ((align & 3U) == 0) ok = launch_collect_u<unsigned int>(out, bytes / 4, bytes / 4, 0, s);
-    else ok = launch_collect_u<unsigned char>(out, bytes, bytes, 0, s);
+    if ((align & 15U) == 0) ok = launch_collect_u<uint4, false>(out, bytes / 16, bytes / 16, 0, s);
+    else if ((align & 3U) == 0) ok = launch_collect_u<unsigned int, false>(out, bytes / 4, bytes / 4, 0, s);
+    else ok = launch_collect_u<unsigned char, false>(out, bytes, bytes, 0, s);
     return ok && sync_after(s, split_capturing_, split_lazy_);
   }
 
-  // ---- BF16 All-Reduce (Zero-Own-Copy Decode OR 2-Phase Ring RS+AG Bulk!) ----
+  // ---- Dynamic Device-Sized Row-Trimmed Gathers (GLM verify / joint verify / sampled rows) ----
+  [[nodiscard]] bool gather_rows(const void* input, void* output, std::size_t bytes, std::size_t row_bytes,
+                                 const int* rows, void* stream) noexcept override {
+    if (rows == nullptr) return gather(input, output, bytes, stream);
+    if (config_.bulk) return gather(input, output, bytes, stream);
+    if (row_bytes == 0 || (row_bytes % 16) != 0 || (bytes % row_bytes) != 0) return false;
+    return gather_rows_impl(input, output, bytes, row_bytes, rows, nullptr, 0, stream);
+  }
+
+  [[nodiscard]] bool gather_rows2(const void* input, void* output, std::size_t bytes, std::size_t row_bytes,
+                                  const int* rows0, const int* rows1, std::size_t row1_at,
+                                  void* stream) noexcept override {
+    if (config_.bulk) return gather(input, output, bytes, stream);
+    if (!rows0 || !rows1 || row_bytes == 0 || (row_bytes % 16) != 0 || (bytes % row_bytes) != 0 ||
+        row1_at == 0 || row1_at >= bytes / row_bytes)
+      return false;
+    return gather_rows_impl(input, output, bytes, row_bytes, rows0, rows1, row1_at, stream);
+  }
+
+  [[nodiscard]] bool gather_rows_begin_no_own(const void* input, std::size_t bytes, std::size_t row_bytes,
+                                              const int* rows, void* stream) noexcept override {
+    if (rows == nullptr) return gather_begin_no_own(input, bytes, stream);
+    if (config_.bulk || !started_ || failed_.load() || !input || bytes == 0 || bytes > config_.max_bytes || !stream)
+      return false;
+    if (row_bytes == 0 || (row_bytes % 16) != 0 || (bytes % row_bytes) != 0) return false;
+    if (((reinterpret_cast<std::uintptr_t>(input) | bytes) & 15U) != 0) return false;
+    const auto s = static_cast<cudaStream_t>(stream);
+    bool capturing = false, lazy = false;
+    if (!sync_before(s, capturing, lazy)) return false;
+    split_capturing_ = capturing;
+    split_lazy_ = lazy;
+    return launch_stage_u<uint4, true>(static_cast<const std::byte*>(input), nullptr, bytes / 16, bytes, true, s,
+                                       rows, row_bytes, nullptr, 0);
+  }
+
+  [[nodiscard]] bool gather_rows2_begin_no_own(const void* input, std::size_t bytes, std::size_t row_bytes,
+                                               const int* rows0, const int* rows1, std::size_t row1_at,
+                                               void* stream) noexcept override {
+    if (config_.bulk || !started_ || failed_.load() || !input || !rows0 || !rows1 || bytes == 0 ||
+        bytes > config_.max_bytes || !stream)
+      return false;
+    if (row_bytes == 0 || (row_bytes % 16) != 0 || (bytes % row_bytes) != 0 ||
+        row1_at == 0 || row1_at >= bytes / row_bytes)
+      return false;
+    if (((reinterpret_cast<std::uintptr_t>(input) | bytes) & 15U) != 0) return false;
+    const auto s = static_cast<cudaStream_t>(stream);
+    bool capturing = false, lazy = false;
+    if (!sync_before(s, capturing, lazy)) return false;
+    split_capturing_ = capturing;
+    split_lazy_ = lazy;
+    const std::uint64_t r1u = static_cast<std::uint64_t>(row1_at) * (row_bytes / 16);
+    return launch_stage_u<uint4, true>(static_cast<const std::byte*>(input), nullptr, bytes / 16, bytes, true, s,
+                                       rows0, row_bytes, rows1, r1u);
+  }
+
+  // ---- BF16 All-Reduce ----
   [[nodiscard]] bool allreduce_bf16(const void* input, void* output_bf16, std::size_t bytes,
                                     void* stream) noexcept override {
     if (!started_ || failed_.load() || !input || !output_bf16 || bytes == 0 || !stream) return false;
@@ -854,7 +1000,7 @@ class V2RingImpl final : public V2RdmaRing {
     bool ok = false;
     if (!config_.bulk) {
       if (bytes > config_.max_bytes) return false;
-      ok = launch_stage_u<uint4>(static_cast<const std::byte*>(input), nullptr, bytes / 16, bytes, true, s) &&
+      ok = launch_stage_u<uint4, false>(static_cast<const std::byte*>(input), nullptr, bytes / 16, bytes, true, s) &&
            launch_collect_reduce<false>(input, output_bf16, bytes / 16, 0, s);
     } else if (bytes >= (64u << 10) && (bytes & 63U) == 0) {
       ok = launch_bulk_rs_ag_bf16(static_cast<const std::byte*>(input), static_cast<std::byte*>(output_bf16), bytes, s);
@@ -874,7 +1020,7 @@ class V2RingImpl final : public V2RdmaRing {
     if (!sync_before(s, capturing, lazy)) return false;
     split_capturing_ = capturing;
     split_lazy_ = lazy;
-    return launch_stage_u<uint4>(static_cast<const std::byte*>(input), nullptr, bytes / 16, bytes, true, s);
+    return launch_stage_u<uint4, false>(static_cast<const std::byte*>(input), nullptr, bytes / 16, bytes, true, s);
   }
 
   [[nodiscard]] bool allreduce_bf16_end(const void* input, void* output_bf16, std::size_t bytes,
@@ -895,7 +1041,8 @@ class V2RingImpl final : public V2RdmaRing {
         num_rows <= 0 || (num_rows & 3) != 0 || row_bytes <= 0 || (row_bytes & 15) != 0)
       return false;
     const std::size_t bytes = static_cast<std::size_t>(num_rows) * static_cast<std::size_t>(row_bytes);
-    if (bytes < (64u << 10) || ((reinterpret_cast<std::uintptr_t>(input) | reinterpret_cast<std::uintptr_t>(output_bf16)) & 15U) != 0)
+    if (bytes < (64u << 10) ||
+        ((reinterpret_cast<std::uintptr_t>(input) | reinterpret_cast<std::uintptr_t>(output_bf16)) & 15U) != 0)
       return false;
     const auto s = static_cast<cudaStream_t>(stream);
     bool capturing = false, lazy = false;
@@ -919,8 +1066,8 @@ class V2RingImpl final : public V2RdmaRing {
     const auto s = static_cast<cudaStream_t>(stream);
     bool capturing = false, lazy = false;
     if (!sync_before(s, capturing, lazy)) return false;
-    bool ok = launch_stage_u<uint4>(static_cast<const std::byte*>(input_bf16), nullptr, bytes_bf16 / 16, bytes_bf16,
-                                    true, s) &&
+    bool ok = launch_stage_u<uint4, false>(static_cast<const std::byte*>(input_bf16), nullptr, bytes_bf16 / 16,
+                                           bytes_bf16, true, s) &&
               launch_collect_reduce<true>(input_bf16, output_f32, bytes_bf16 / 16, 0, s);
     return ok && sync_after(s, capturing, lazy);
   }
@@ -941,20 +1088,78 @@ class V2RingImpl final : public V2RdmaRing {
            sync_after(s, split_capturing_, split_lazy_);
   }
 
-  [[nodiscard]] V2RingDevView dev_view() const noexcept override {
-    return V2RingDevView{static_cast<const char*>(recv_ring_dev_),
-                         static_cast<const std::uint64_t*>(flags_dev_),
-                         static_cast<const std::uint64_t*>(seq_),
-                         static_cast<const std::uint64_t*>(abort_dev_),
-                         config_.rank,
-                         static_cast<std::uint32_t>(config_.slots),
-                         static_cast<std::uint64_t>(config_.max_bytes),
-                         send_ring_dev_,
-                         sizes_dev_,
-                         doorbell_dev_,
-                         static_cast<const std::uint64_t*>(sent_dev_),
-                         seq_,
-                         staged_};
+  // ---- Exact FP32 -> BF16 All-Reduce (Zero-Own-Copy Decode OR 2-Phase RS(FP32)+AG(BF16) Bulk!) ----
+  [[nodiscard]] bool allreduce_f32_to_bf16(const float* input_f32, void* output_bf16,
+                                           std::size_t num_elems, void* stream) noexcept override {
+    if (!started_ || failed_.load() || !input_f32 || !output_bf16 || num_elems == 0 || (num_elems & 3U) != 0 || !stream)
+      return false;
+    const std::size_t bytes_f32 = num_elems * sizeof(float);
+    const std::size_t bytes_bf16 = num_elems * 2;
+    const auto* in_b = reinterpret_cast<const std::byte*>(input_f32);
+    auto* out_b = static_cast<std::byte*>(output_bf16);
+    if ((reinterpret_cast<std::uintptr_t>(input_f32) & 15U) != 0 ||
+        (reinterpret_cast<std::uintptr_t>(output_bf16) & 7U) != 0)
+      return false;
+    if (in_b < out_b + bytes_bf16 && out_b < in_b + bytes_f32) return false;
+    const auto s = static_cast<cudaStream_t>(stream);
+    bool capturing = false, lazy = false;
+    if (!sync_before(s, capturing, lazy)) return false;
+    bool ok = false;
+    if (!config_.bulk) {
+      if (bytes_f32 > config_.max_bytes) return false;
+      ok = launch_stage_u<uint4, false>(in_b, nullptr, bytes_f32 / 16, bytes_f32, true, s) &&
+           launch_collect_reduce_f32_to_bf16(input_f32, output_bf16, num_elems / 4, 0, s);
+    } else if (num_elems >= 16384u && (num_elems & 31U) == 0 &&
+               (reinterpret_cast<std::uintptr_t>(output_bf16) & 15U) == 0) {
+      ok = launch_bulk_rs_ag_f32_to_bf16(input_f32, out_b, num_elems, s);
+    } else {
+      ok = launch_bulk_gather_reduce_f32_to_bf16(input_f32, out_b, num_elems, s);
+    }
+    return ok && sync_after(s, capturing, lazy);
+  }
+
+  [[nodiscard]] bool allreduce_f32_to_bf16_begin(const float* input_f32, std::size_t num_elems,
+                                                 void* stream) noexcept override {
+    if (config_.bulk) return true;
+    if (!started_ || failed_.load() || !input_f32 || num_elems == 0 || (num_elems & 3U) != 0 || !stream) return false;
+    const std::size_t bytes_f32 = num_elems * sizeof(float);
+    if (bytes_f32 > config_.max_bytes || (reinterpret_cast<std::uintptr_t>(input_f32) & 15U) != 0) return false;
+    const auto s = static_cast<cudaStream_t>(stream);
+    bool capturing = false, lazy = false;
+    if (!sync_before(s, capturing, lazy)) return false;
+    split_capturing_ = capturing;
+    split_lazy_ = lazy;
+    return launch_stage_u<uint4, false>(reinterpret_cast<const std::byte*>(input_f32), nullptr,
+                                        bytes_f32 / 16, bytes_f32, true, s);
+  }
+
+  [[nodiscard]] bool allreduce_f32_to_bf16_end(const float* input_f32, void* output_bf16,
+                                               std::size_t num_elems, void* stream) noexcept override {
+    if (config_.bulk) return allreduce_f32_to_bf16(input_f32, output_bf16, num_elems, stream);
+    if (!started_ || failed_.load() || !input_f32 || !output_bf16 || num_elems == 0 || (num_elems & 3U) != 0 || !stream)
+      return false;
+    const std::size_t bytes_f32 = num_elems * sizeof(float);
+    if (bytes_f32 > config_.max_bytes || (reinterpret_cast<std::uintptr_t>(output_bf16) & 7U) != 0) return false;
+    const auto s = static_cast<cudaStream_t>(stream);
+    return launch_collect_reduce_f32_to_bf16(input_f32, output_bf16, num_elems / 4, 0, s) &&
+           sync_after(s, split_capturing_, split_lazy_);
+  }
+
+  // ---- Fused Device-Side View & Stream Hooks ----
+  [[nodiscard]] RdmaFabricDevView dev_view() const noexcept override {
+    return RdmaFabricDevView{static_cast<const char*>(recv_ring_dev_),
+                             static_cast<const std::uint64_t*>(flags_dev_),
+                             static_cast<const std::uint64_t*>(seq_),
+                             static_cast<const std::uint64_t*>(abort_dev_),
+                             config_.rank,
+                             static_cast<std::uint32_t>(config_.slots),
+                             static_cast<std::uint64_t>(config_.max_bytes),
+                             send_ring_dev_,
+                             sizes_dev_,
+                             doorbell_dev_,
+                             static_cast<const std::uint64_t*>(sent_dev_),
+                             seq_,
+                             staged_};
   }
 
   [[nodiscard]] bool begin_fused(void* stream) noexcept override {
@@ -976,9 +1181,9 @@ class V2RingImpl final : public V2RdmaRing {
     split_capturing_ = capturing;
     split_lazy_ = lazy;
     const auto align = reinterpret_cast<std::uintptr_t>(in) | bytes;
-    if ((align & 15U) == 0) return launch_stage_u<uint4>(in, nullptr, bytes / 16, bytes, true, s);
-    if ((align & 3U) == 0) return launch_stage_u<unsigned int>(in, nullptr, bytes / 4, bytes, true, s);
-    return launch_stage_u<unsigned char>(in, nullptr, bytes, bytes, true, s);
+    if ((align & 15U) == 0) return launch_stage_u<uint4, false>(in, nullptr, bytes / 16, bytes, true, s);
+    if ((align & 3U) == 0) return launch_stage_u<unsigned int, false>(in, nullptr, bytes / 4, bytes, true, s);
+    return launch_stage_u<unsigned char, false>(in, nullptr, bytes, bytes, true, s);
   }
 
   [[nodiscard]] bool alltoall_begin_no_own(const void* input, std::size_t slice_bytes, void* stream) noexcept override {
@@ -995,7 +1200,7 @@ class V2RingImpl final : public V2RdmaRing {
     const auto sblocks = (slice_bytes <= 32768u)
                              ? 1U
                              : static_cast<unsigned>(std::clamp<std::size_t>((units + 1023) / 1024, 1, kStageMaxBlocks));
-    return launch_pdl(k_v2_stage_a2a, dim3(sblocks), dim3(kStageThreads), s, reinterpret_cast<const uint4*>(input),
+    return launch_pdl(k_fabric_stage_a2a, dim3(sblocks), dim3(kStageThreads), s, reinterpret_cast<const uint4*>(input),
                       units, units, std::size_t{0}, static_cast<std::uint64_t>(slice_bytes), config_.rank,
                       send_ring_dev_, sizes_dev_, doorbell_dev_, static_cast<const std::uint64_t*>(sent_dev_), seq_,
                       static_cast<std::uint32_t>(config_.slots), static_cast<std::uint64_t>(config_.max_bytes),
@@ -1007,7 +1212,7 @@ class V2RingImpl final : public V2RdmaRing {
     return sync_after(static_cast<cudaStream_t>(stream), split_capturing_, split_lazy_);
   }
 
-  // ---- Split-Relay All-to-All (3.00x less wire traffic than AllGather!) ----
+  // ---- Split-Relay All-to-All ----
   [[nodiscard]] bool alltoall(const void* input, void* output, std::size_t slice_bytes,
                               void* stream) noexcept override {
     if (!started_ || failed_.load() || !input || !output || slice_bytes == 0 || !stream) return false;
@@ -1048,7 +1253,7 @@ class V2RingImpl final : public V2RdmaRing {
                              ? 1U
                              : static_cast<unsigned>(std::clamp<std::size_t>((units + 1023) / 1024, 1, kStageMaxBlocks));
     uint4* own = in_place ? nullptr : reinterpret_cast<uint4*>(out + static_cast<std::size_t>(config_.rank) * slice_bytes);
-    return launch_pdl(k_v2_stage_a2a, dim3(sblocks), dim3(kStageThreads), s, reinterpret_cast<const uint4*>(in), units,
+    return launch_pdl(k_fabric_stage_a2a, dim3(sblocks), dim3(kStageThreads), s, reinterpret_cast<const uint4*>(in), units,
                       units, std::size_t{0}, static_cast<std::uint64_t>(slice_bytes), config_.rank, send_ring_dev_,
                       sizes_dev_, doorbell_dev_, static_cast<const std::uint64_t*>(sent_dev_), seq_,
                       static_cast<std::uint32_t>(config_.slots), static_cast<std::uint64_t>(config_.max_bytes),
@@ -1062,7 +1267,7 @@ class V2RingImpl final : public V2RdmaRing {
     if ((align & 15U) != 0 || slice_bytes > config_.max_bytes / kWorld) return false;
     const auto s = static_cast<cudaStream_t>(stream);
     const std::size_t units = slice_bytes / 16;
-    return launch_collect_u<uint4>(static_cast<std::byte*>(output), units, units, 0, s) &&
+    return launch_collect_u<uint4, false>(static_cast<std::byte*>(output), units, units, 0, s) &&
            sync_after(s, split_capturing_, split_lazy_);
   }
 
@@ -1075,45 +1280,72 @@ class V2RingImpl final : public V2RdmaRing {
     const std::lock_guard lock(why_mutex_);
     return why_;
   }
-  [[nodiscard]] const V2RdmaConfig& config() const noexcept override { return config_; }
+  [[nodiscard]] const RdmaFabricConfig& config() const noexcept override { return config_; }
+  [[nodiscard]] std::size_t max_bytes() const noexcept override { return config_.max_bytes; }
   [[nodiscard]] std::size_t pinned_bytes() const noexcept override { return send_bytes_ + recv_bytes_ + meta_bytes_; }
 
   [[nodiscard]] std::string describe() const override {
-    return std::string("V2 RDMA ") + (config_.bulk ? "bulk" : "decode") + " rank " + std::to_string(config_.rank) +
-           "/4: " + std::to_string(config_.slots) + "x" + std::to_string(config_.max_bytes >> 10) +
-           " KiB (split-relay+A2A+RSAG, " + std::to_string(pinned_bytes() >> 20) + " MiB pinned, cpu " +
-           std::to_string(cpu_) + ")";
+    std::string out = std::string("RdmaFabric ") + (config_.bulk ? "bulk" : "decode") + " rank " +
+                      std::to_string(config_.rank) + "/4: " + std::to_string(config_.slots) + "x" +
+                      std::to_string(config_.max_bytes >> 10) + " KiB (split-relay+A2A+RSAG, " +
+                      std::to_string(pinned_bytes() >> 20) + " MiB pinned, cpu " + std::to_string(cpu_) + ")";
+    if (gated_) out += idle_suffix(config_);
+    return out;
   }
 
  private:
-  template <class Unit>
+  bool gather_rows_impl(const void* input, void* output, std::size_t bytes, std::size_t row_bytes,
+                        const int* rows0, const int* rows1, std::size_t row1_at, void* stream) noexcept {
+    if (!started_ || failed_.load() || !input || !output || bytes == 0 || bytes > config_.max_bytes || !stream)
+      return false;
+    const auto* in = static_cast<const std::byte*>(input);
+    auto* out = static_cast<std::byte*>(output);
+    const bool in_place = (in == out + static_cast<std::size_t>(config_.rank) * bytes);
+    if (!in_place && in < out + static_cast<std::size_t>(kWorld) * bytes && out < in + bytes) return false;
+    const auto align = reinterpret_cast<std::uintptr_t>(in) | reinterpret_cast<std::uintptr_t>(out) | bytes;
+    if ((align & 15U) != 0) return false;
+    const auto s = static_cast<cudaStream_t>(stream);
+    bool capturing = false, lazy = false;
+    if (!sync_before(s, capturing, lazy)) return false;
+    const std::size_t units = bytes / 16;
+    const std::uint64_t ru = row_bytes / 16;
+    const std::uint64_t r1u = static_cast<std::uint64_t>(row1_at) * ru;
+    const bool ok =
+        launch_stage_u<uint4, true>(in, out, units, bytes, in_place, s, rows0, row_bytes, rows1, r1u) &&
+        launch_collect_u<uint4, true>(out, units, units, 0, s, rows0, ru, rows1, r1u);
+    return ok && sync_after(s, capturing, lazy);
+  }
+
+  template <class Unit, bool RowTrim>
   bool launch_stage_u(const std::byte* in, std::byte* out, std::size_t units, std::size_t bytes,
-                      bool in_place, cudaStream_t s) noexcept {
-    // Wave-6D: 1-CTA zero-atomic fast path for all decode-sized transfers (<= 144 KiB)!
+                      bool in_place, cudaStream_t s, const int* rows = nullptr, std::uint64_t row_bytes = 0,
+                      const int* rows1 = nullptr, std::uint64_t row1_units = 0) noexcept {
     const auto sblocks = (!config_.bulk && bytes <= 147456u)
                              ? 1U
                              : static_cast<unsigned>(std::clamp<std::size_t>((units + 1023) / 1024, 1, kStageMaxBlocks));
     Unit* own = (in_place || out == nullptr)
                     ? nullptr
                     : reinterpret_cast<Unit*>(out + static_cast<std::size_t>(config_.rank) * bytes);
-    return launch_pdl(k_v2_stage_gather<Unit>, dim3(sblocks), dim3(kStageThreads), s,
+    return launch_pdl(k_fabric_stage_gather<Unit, RowTrim>, dim3(sblocks), dim3(kStageThreads), s,
                       reinterpret_cast<const Unit*>(in), units, static_cast<std::uint64_t>(bytes), send_ring_dev_,
                       sizes_dev_, doorbell_dev_, static_cast<const std::uint64_t*>(sent_dev_), seq_,
                       static_cast<std::uint32_t>(config_.slots), static_cast<std::uint64_t>(config_.max_bytes),
-                      static_cast<const std::uint64_t*>(abort_dev_), staged_, own);
+                      static_cast<const std::uint64_t*>(abort_dev_), staged_, own, rows, row_bytes, rows1, row1_units);
   }
 
-  template <class Unit>
+  template <class Unit, bool RowTrim>
   bool launch_collect_u(std::byte* out, std::size_t units, std::size_t origin_stride, std::uint64_t lag,
-                        cudaStream_t s) noexcept {
+                        cudaStream_t s, const int* rows = nullptr, std::uint64_t row_units = 0,
+                        const int* rows1 = nullptr, std::uint64_t row1_units = 0) noexcept {
     const std::size_t total = units * (kWorld - 1);
     const auto cblocks = static_cast<unsigned>(
         std::clamp<std::size_t>((total + kCollectThreads * 4 - 1) / (kCollectThreads * 4), 1, kCollectMaxBlocks));
-    return launch_pdl(k_v2_collect_copy<Unit>, dim3(cblocks), dim3(kCollectThreads), s,
+    return launch_pdl(k_fabric_collect_copy<Unit, RowTrim>, dim3(cblocks), dim3(kCollectThreads), s,
                       reinterpret_cast<Unit*>(out), units, origin_stride, static_cast<const char*>(recv_ring_dev_),
                       static_cast<const std::uint64_t*>(flags_dev_), static_cast<const std::uint64_t*>(seq_), lag,
                       config_.rank, static_cast<std::uint32_t>(config_.slots),
-                      static_cast<std::uint64_t>(config_.max_bytes), static_cast<const std::uint64_t*>(abort_dev_));
+                      static_cast<std::uint64_t>(config_.max_bytes), static_cast<const std::uint64_t*>(abort_dev_),
+                      rows, row_units, rows1, row1_units);
   }
 
   template <bool OutF32>
@@ -1121,24 +1353,36 @@ class V2RingImpl final : public V2RdmaRing {
                              cudaStream_t s) noexcept {
     const auto cblocks = static_cast<unsigned>(
         std::clamp<std::size_t>((units_u4 + kCollectThreads - 1) / kCollectThreads, 1, kCollectMaxBlocks));
-    return launch_pdl(k_v2_collect_reduce_bf16<OutF32>, dim3(cblocks), dim3(kCollectThreads), s,
+    return launch_pdl(k_fabric_collect_reduce_bf16<OutF32>, dim3(cblocks), dim3(kCollectThreads), s,
                       static_cast<const uint4*>(own_src), dst, units_u4, static_cast<const char*>(recv_ring_dev_),
                       static_cast<const std::uint64_t*>(flags_dev_), static_cast<const std::uint64_t*>(seq_), lag,
                       config_.rank, static_cast<std::uint32_t>(config_.slots),
                       static_cast<std::uint64_t>(config_.max_bytes), static_cast<const std::uint64_t*>(abort_dev_));
   }
 
+  bool launch_collect_reduce_f32_to_bf16(const float* own_src, void* dst_bf16, std::size_t units_f4,
+                                         std::uint64_t lag, cudaStream_t s) noexcept {
+    const auto cblocks = static_cast<unsigned>(
+        std::clamp<std::size_t>((units_f4 + kCollectThreads - 1) / kCollectThreads, 1, kCollectMaxBlocks));
+    return launch_pdl(k_fabric_collect_reduce_f32_to_bf16, dim3(cblocks), dim3(kCollectThreads), s,
+                      reinterpret_cast<const float4*>(own_src), static_cast<uint2*>(dst_bf16), units_f4,
+                      static_cast<const char*>(recv_ring_dev_), static_cast<const std::uint64_t*>(flags_dev_),
+                      static_cast<const std::uint64_t*>(seq_), lag, config_.rank,
+                      static_cast<std::uint32_t>(config_.slots), static_cast<std::uint64_t>(config_.max_bytes),
+                      static_cast<const std::uint64_t*>(abort_dev_));
+  }
+
   bool launch_single_gather(const std::byte* in, std::byte* out, std::size_t bytes, bool in_place,
                             cudaStream_t s) noexcept {
     const auto align = reinterpret_cast<std::uintptr_t>(in) | reinterpret_cast<std::uintptr_t>(out) | bytes;
     if ((align & 15U) == 0)
-      return launch_stage_u<uint4>(in, out, bytes / 16, bytes, in_place, s) &&
-             launch_collect_u<uint4>(out, bytes / 16, bytes / 16, 0, s);
+      return launch_stage_u<uint4, false>(in, out, bytes / 16, bytes, in_place, s) &&
+             launch_collect_u<uint4, false>(out, bytes / 16, bytes / 16, 0, s);
     if ((align & 3U) == 0)
-      return launch_stage_u<unsigned int>(in, out, bytes / 4, bytes, in_place, s) &&
-             launch_collect_u<unsigned int>(out, bytes / 4, bytes / 4, 0, s);
-    return launch_stage_u<unsigned char>(in, out, bytes, bytes, in_place, s) &&
-           launch_collect_u<unsigned char>(out, bytes, bytes, 0, s);
+      return launch_stage_u<unsigned int, false>(in, out, bytes / 4, bytes, in_place, s) &&
+             launch_collect_u<unsigned int, false>(out, bytes / 4, bytes / 4, 0, s);
+    return launch_stage_u<unsigned char, false>(in, out, bytes, bytes, in_place, s) &&
+           launch_collect_u<unsigned char, false>(out, bytes, bytes, 0, s);
   }
 
   template <class Unit>
@@ -1146,30 +1390,30 @@ class V2RingImpl final : public V2RdmaRing {
                             cudaStream_t s, std::size_t max_step = 0) noexcept {
     const std::size_t slot_stride = config_.max_bytes;
     const std::size_t step = (max_step > 0 && max_step < slot_stride) ? max_step : slot_stride;
-    const std::size_t chunks = tp::bulk_chunks(bytes, step);
+    const std::size_t chunks = bulk_chunks(bytes, step);
     const std::size_t origin_stride = bytes / sizeof(Unit);
-    return tp::bulk_visit(chunks, window_, [&](const tp::RdmaBulkOp& op) {
-      const auto part = tp::bulk_chunk(bytes, step, op.chunk);
+    return bulk_visit(chunks, window_, [&](const RdmaBulkOp& op) {
+      const auto part = bulk_chunk(bytes, step, op.chunk);
       const std::size_t units = part.length / sizeof(Unit);
       if (op.stage) {
-        k_v2_wait_sent_slot<<<1, 32, 0, s>>>(sent_dev_, seq_, static_cast<std::uint32_t>(config_.slots), abort_dev_);
+        k_fabric_wait_sent_slot<<<1, 32, 0, s>>>(sent_dev_, seq_, static_cast<std::uint32_t>(config_.slots), abort_dev_);
         const auto sblocks = static_cast<unsigned>(std::clamp<std::size_t>((units + 1023) / 1024, 1, kStageMaxBlocks));
         Unit* own = in_place ? nullptr
                              : reinterpret_cast<Unit*>(out + static_cast<std::size_t>(config_.rank) * bytes +
                                                        part.offset);
-        k_v2_stage_gather<Unit><<<sblocks, kStageThreads, 0, s>>>(
+        k_fabric_stage_gather<Unit, false><<<sblocks, kStageThreads, 0, s>>>(
             reinterpret_cast<const Unit*>(in + part.offset), units, part.length, send_ring_dev_, sizes_dev_,
             doorbell_dev_, sent_dev_, seq_, static_cast<std::uint32_t>(config_.slots), slot_stride, abort_dev_, staged_,
-            own);
+            own, nullptr, 0, nullptr, 0);
       } else {
-        k_v2_wait_recv_flags<<<1, 32, 0, s>>>(flags_dev_, seq_, op.lag, config_.rank,
-                                              static_cast<std::uint32_t>(config_.slots), abort_dev_);
+        k_fabric_wait_recv_flags<<<1, 32, 0, s>>>(flags_dev_, seq_, op.lag, config_.rank,
+                                                  static_cast<std::uint32_t>(config_.slots), abort_dev_);
         const std::size_t total = units * (kWorld - 1);
         const auto cblocks = static_cast<unsigned>(
             std::clamp<std::size_t>((total + kCollectThreads * 4 - 1) / (kCollectThreads * 4), 1, kCollectMaxBlocks));
-        k_v2_collect_copy<Unit><<<cblocks, kCollectThreads, 0, s>>>(
+        k_fabric_collect_copy<Unit, false><<<cblocks, kCollectThreads, 0, s>>>(
             reinterpret_cast<Unit*>(out + part.offset), units, origin_stride, recv_ring_dev_, flags_dev_, seq_, op.lag,
-            config_.rank, static_cast<std::uint32_t>(config_.slots), slot_stride, abort_dev_);
+            config_.rank, static_cast<std::uint32_t>(config_.slots), slot_stride, abort_dev_, nullptr, 0, nullptr, 0);
       }
       return cudaGetLastError() == cudaSuccess;
     });
@@ -1187,23 +1431,23 @@ class V2RingImpl final : public V2RdmaRing {
   bool launch_bulk_gather_reduce_bf16(const std::byte* in, std::byte* out, std::size_t bytes,
                                       cudaStream_t s) noexcept {
     const std::size_t chunk = config_.max_bytes;
-    const std::size_t chunks = tp::bulk_chunks(bytes, chunk);
-    return tp::bulk_visit(chunks, window_, [&](const tp::RdmaBulkOp& op) {
-      const auto part = tp::bulk_chunk(bytes, chunk, op.chunk);
+    const std::size_t chunks = bulk_chunks(bytes, chunk);
+    return bulk_visit(chunks, window_, [&](const RdmaBulkOp& op) {
+      const auto part = bulk_chunk(bytes, chunk, op.chunk);
       const std::size_t units = part.length / 16;
       if (op.stage) {
-        k_v2_wait_sent_slot<<<1, 32, 0, s>>>(sent_dev_, seq_, static_cast<std::uint32_t>(config_.slots), abort_dev_);
+        k_fabric_wait_sent_slot<<<1, 32, 0, s>>>(sent_dev_, seq_, static_cast<std::uint32_t>(config_.slots), abort_dev_);
         const auto sblocks = static_cast<unsigned>(std::clamp<std::size_t>((units + 1023) / 1024, 1, kStageMaxBlocks));
-        k_v2_stage_gather<uint4><<<sblocks, kStageThreads, 0, s>>>(
+        k_fabric_stage_gather<uint4, false><<<sblocks, kStageThreads, 0, s>>>(
             reinterpret_cast<const uint4*>(in + part.offset), units, part.length, send_ring_dev_, sizes_dev_,
             doorbell_dev_, sent_dev_, seq_, static_cast<std::uint32_t>(config_.slots), chunk, abort_dev_, staged_,
-            nullptr);
+            nullptr, nullptr, 0, nullptr, 0);
       } else {
-        k_v2_wait_recv_flags<<<1, 32, 0, s>>>(flags_dev_, seq_, op.lag, config_.rank,
-                                              static_cast<std::uint32_t>(config_.slots), abort_dev_);
+        k_fabric_wait_recv_flags<<<1, 32, 0, s>>>(flags_dev_, seq_, op.lag, config_.rank,
+                                                  static_cast<std::uint32_t>(config_.slots), abort_dev_);
         const auto cblocks = static_cast<unsigned>(
             std::clamp<std::size_t>((units + kCollectThreads - 1) / kCollectThreads, 1, kCollectMaxBlocks));
-        k_v2_collect_reduce_bf16<false><<<cblocks, kCollectThreads, 0, s>>>(
+        k_fabric_collect_reduce_bf16<false><<<cblocks, kCollectThreads, 0, s>>>(
             reinterpret_cast<const uint4*>(in + part.offset), out + part.offset, units, recv_ring_dev_, flags_dev_,
             seq_, op.lag, config_.rank, static_cast<std::uint32_t>(config_.slots), chunk, abort_dev_);
       }
@@ -1211,8 +1455,109 @@ class V2RingImpl final : public V2RdmaRing {
     });
   }
 
-  // Wave-6D Unified Zero-Bubble 2-Phase Ring RS+AG (0.875 B/link, 0 drain bubble between RS & AG, 100% in-place safe!).
-  // Optionally aligns chunks to `row_bytes` and records `ev_rs` + `ev_ag[0..W-1]` for streaming AttnRes overlap!
+  bool launch_bulk_gather_reduce_f32_to_bf16(const float* in, std::byte* out_bf16, std::size_t num_elems,
+                                             cudaStream_t s) noexcept {
+    const std::size_t chunk_elems = config_.max_bytes / sizeof(float);
+    const std::size_t chunks = bulk_chunks(num_elems, chunk_elems);
+    return bulk_visit(chunks, window_, [&](const RdmaBulkOp& op) {
+      const auto part = bulk_chunk(num_elems, chunk_elems, op.chunk);
+      const std::size_t off_f32 = part.offset * sizeof(float);
+      const std::size_t len_f32 = part.length * sizeof(float);
+      const std::size_t off_bf16 = part.offset * 2;
+      const std::size_t units_f4 = part.length / 4;
+      if (op.stage) {
+        k_fabric_wait_sent_slot<<<1, 32, 0, s>>>(sent_dev_, seq_, static_cast<std::uint32_t>(config_.slots), abort_dev_);
+        const auto sblocks =
+            static_cast<unsigned>(std::clamp<std::size_t>((units_f4 + 1023) / 1024, 1, kStageMaxBlocks));
+        k_fabric_stage_gather<uint4, false><<<sblocks, kStageThreads, 0, s>>>(
+            reinterpret_cast<const uint4*>(reinterpret_cast<const std::byte*>(in) + off_f32), units_f4, len_f32,
+            send_ring_dev_, sizes_dev_, doorbell_dev_, sent_dev_, seq_, static_cast<std::uint32_t>(config_.slots),
+            config_.max_bytes, abort_dev_, staged_, nullptr, nullptr, 0, nullptr, 0);
+      } else {
+        k_fabric_wait_recv_flags<<<1, 32, 0, s>>>(flags_dev_, seq_, op.lag, config_.rank,
+                                                  static_cast<std::uint32_t>(config_.slots), abort_dev_);
+        const auto cblocks = static_cast<unsigned>(
+            std::clamp<std::size_t>((units_f4 + kCollectThreads - 1) / kCollectThreads, 1, kCollectMaxBlocks));
+        k_fabric_collect_reduce_f32_to_bf16<<<cblocks, kCollectThreads, 0, s>>>(
+            reinterpret_cast<const float4*>(reinterpret_cast<const std::byte*>(in) + off_f32),
+            reinterpret_cast<uint2*>(out_bf16 + off_bf16), units_f4, recv_ring_dev_, flags_dev_, seq_, op.lag,
+            config_.rank, static_cast<std::uint32_t>(config_.slots), config_.max_bytes, abort_dev_);
+      }
+      return cudaGetLastError() == cudaSuccess;
+    });
+  }
+
+  // 2-Phase Zero-Bubble Ring RS(FP32) + AG(BF16) (0.6875 B/link vs 1.50 B/link = 2.18x less wire, 100% bit-exact!).
+  bool launch_bulk_rs_ag_f32_to_bf16(const float* in, std::byte* out_bf16, std::size_t num_elems,
+                                     cudaStream_t s) noexcept {
+    const std::size_t slice_elems = num_elems / kWorld;
+    const std::size_t slice_f32_bytes = slice_elems * sizeof(float);
+    const std::size_t slice_f32_u4 = slice_f32_bytes / 16;
+    const std::size_t slice_bf16_bytes = slice_elems * 2;
+    const std::size_t slice_bf16_u4 = slice_bf16_bytes / 16;
+    const std::size_t chunk_elems = f32_to_bf16_rs_ag_chunk_elems(slice_elems, config_.max_bytes);
+    if (chunk_elems == 0) return false;
+    const std::size_t chunks = bulk_chunks(slice_elems, chunk_elems);
+    const std::size_t w = std::min<std::size_t>(window_, chunks);
+    const std::byte* in_b = reinterpret_cast<const std::byte*>(in);
+    const std::byte* own_in_base = in_b + static_cast<std::size_t>(config_.rank) * slice_f32_bytes;
+    std::byte* own_out_base = out_bf16 + static_cast<std::size_t>(config_.rank) * slice_bf16_bytes;
+    return bulk_visit(2 * chunks, w, [&](const RdmaBulkOp& op) {
+      const bool is_ag = (op.chunk >= chunks);
+      const std::size_t c = is_ag ? (op.chunk - chunks) : op.chunk;
+      const auto part = bulk_chunk(slice_elems, chunk_elems, c);
+      const std::size_t off_f32 = part.offset * sizeof(float);
+      const std::size_t len_f32 = part.length * sizeof(float);
+      const std::size_t units_f32_u4 = len_f32 / 16;
+      const std::size_t off_f32_u4 = off_f32 / 16;
+      const std::size_t off_bf16 = part.offset * 2;
+      const std::size_t len_bf16 = part.length * 2;
+      const std::size_t units_bf16_u4 = len_bf16 / 16;
+      if (!is_ag) {
+        if (op.stage) {
+          k_fabric_wait_sent_slot<<<1, 32, 0, s>>>(sent_dev_, seq_, static_cast<std::uint32_t>(config_.slots), abort_dev_);
+          const auto sblocks =
+              static_cast<unsigned>(std::clamp<std::size_t>((units_f32_u4 + 1023) / 1024, 1, kStageMaxBlocks));
+          k_fabric_stage_a2a<<<sblocks, kStageThreads, 0, s>>>(
+              reinterpret_cast<const uint4*>(in_b), units_f32_u4, slice_f32_u4, off_f32_u4, len_f32, config_.rank,
+              send_ring_dev_, sizes_dev_, doorbell_dev_, sent_dev_, seq_, static_cast<std::uint32_t>(config_.slots),
+              config_.max_bytes, abort_dev_, staged_, nullptr);
+        } else {
+          k_fabric_wait_recv_flags<<<1, 32, 0, s>>>(flags_dev_, seq_, op.lag, config_.rank,
+                                                    static_cast<std::uint32_t>(config_.slots), abort_dev_);
+          const auto cblocks = static_cast<unsigned>(
+              std::clamp<std::size_t>((units_f32_u4 + kCollectThreads - 1) / kCollectThreads, 1, kCollectMaxBlocks));
+          k_fabric_collect_reduce_f32_to_bf16<<<cblocks, kCollectThreads, 0, s>>>(
+              reinterpret_cast<const float4*>(own_in_base + off_f32),
+              reinterpret_cast<uint2*>(own_out_base + off_bf16), units_f32_u4, recv_ring_dev_, flags_dev_, seq_,
+              op.lag, config_.rank, static_cast<std::uint32_t>(config_.slots), config_.max_bytes, abort_dev_);
+        }
+      } else {
+        if (op.stage) {
+          k_fabric_wait_sent_slot<<<1, 32, 0, s>>>(sent_dev_, seq_, static_cast<std::uint32_t>(config_.slots), abort_dev_);
+          const auto sblocks =
+              static_cast<unsigned>(std::clamp<std::size_t>((units_bf16_u4 + 1023) / 1024, 1, kStageMaxBlocks));
+          k_fabric_stage_gather<uint4, false><<<sblocks, kStageThreads, 0, s>>>(
+              reinterpret_cast<const uint4*>(own_out_base + off_bf16), units_bf16_u4, len_bf16, send_ring_dev_,
+              sizes_dev_, doorbell_dev_, sent_dev_, seq_, static_cast<std::uint32_t>(config_.slots), config_.max_bytes,
+              abort_dev_, staged_, nullptr, nullptr, 0, nullptr, 0);
+        } else {
+          k_fabric_wait_recv_flags<<<1, 32, 0, s>>>(flags_dev_, seq_, op.lag, config_.rank,
+                                                    static_cast<std::uint32_t>(config_.slots), abort_dev_);
+          const std::size_t total = units_bf16_u4 * (kWorld - 1);
+          const auto cblocks = static_cast<unsigned>(
+              std::clamp<std::size_t>((total + kCollectThreads * 4 - 1) / (kCollectThreads * 4), 1, kCollectMaxBlocks));
+          k_fabric_collect_copy<uint4, false><<<cblocks, kCollectThreads, 0, s>>>(
+              reinterpret_cast<uint4*>(out_bf16 + off_bf16), units_bf16_u4, slice_bf16_u4, recv_ring_dev_, flags_dev_,
+              seq_, op.lag, config_.rank, static_cast<std::uint32_t>(config_.slots), config_.max_bytes, abort_dev_,
+              nullptr, 0, nullptr, 0);
+        }
+      }
+      return cudaGetLastError() == cudaSuccess;
+    });
+  }
+
+  // Token-aligned zero-bubble 2-phase Ring RS+AG BF16 with per-wave CUDA events.
   bool launch_bulk_rs_ag_pipelined(const std::byte* in, std::byte* out, int num_rows, int row_bytes,
                                    cudaStream_t s, cudaEvent_t ev_rs, cudaEvent_t* ev_ag,
                                    AgWaveRange* ag_ranges, int max_ag_events, int* out_num_ag) noexcept {
@@ -1231,7 +1576,6 @@ class V2RingImpl final : public V2RdmaRing {
     const std::byte* own_in_base = in + static_cast<std::size_t>(config_.rank) * slice;
     std::byte* own_out_base = out + static_cast<std::size_t>(config_.rank) * slice;
 
-    // Partition AG chunks [0..chunks-1] into W <= max_ag_events streaming waves
     const int n_waves = (ev_ag != nullptr && ag_ranges != nullptr && max_ag_events > 0)
                             ? std::min<int>(max_ag_events, static_cast<int>(chunks))
                             : 0;
@@ -1247,7 +1591,7 @@ class V2RingImpl final : public V2RdmaRing {
     }
     int next_wave = 0;
 
-    return tp::bulk_visit(2 * chunks, w, [&](const tp::RdmaBulkOp& op) {
+    return bulk_visit(2 * chunks, w, [&](const RdmaBulkOp& op) {
       const bool is_ag = (op.chunk >= chunks);
       const std::size_t c = is_ag ? (op.chunk - chunks) : op.chunk;
       const int r0 = static_cast<int>(c) * chunk_rows;
@@ -1258,18 +1602,18 @@ class V2RingImpl final : public V2RdmaRing {
       const std::size_t off_u = off / 16;
       if (!is_ag) {
         if (op.stage) {
-          k_v2_wait_sent_slot<<<1, 32, 0, s>>>(sent_dev_, seq_, static_cast<std::uint32_t>(config_.slots), abort_dev_);
+          k_fabric_wait_sent_slot<<<1, 32, 0, s>>>(sent_dev_, seq_, static_cast<std::uint32_t>(config_.slots), abort_dev_);
           const auto sblocks = static_cast<unsigned>(std::clamp<std::size_t>((units + 1023) / 1024, 1, kStageMaxBlocks));
-          k_v2_stage_a2a<<<sblocks, kStageThreads, 0, s>>>(
+          k_fabric_stage_a2a<<<sblocks, kStageThreads, 0, s>>>(
               reinterpret_cast<const uint4*>(in), units, slice_u, off_u, len, config_.rank, send_ring_dev_,
               sizes_dev_, doorbell_dev_, sent_dev_, seq_, static_cast<std::uint32_t>(config_.slots), config_.max_bytes,
               abort_dev_, staged_, nullptr);
         } else {
-          k_v2_wait_recv_flags<<<1, 32, 0, s>>>(flags_dev_, seq_, op.lag, config_.rank,
-                                                static_cast<std::uint32_t>(config_.slots), abort_dev_);
+          k_fabric_wait_recv_flags<<<1, 32, 0, s>>>(flags_dev_, seq_, op.lag, config_.rank,
+                                                    static_cast<std::uint32_t>(config_.slots), abort_dev_);
           const auto cblocks = static_cast<unsigned>(
               std::clamp<std::size_t>((units + kCollectThreads - 1) / kCollectThreads, 1, kCollectMaxBlocks));
-          k_v2_collect_reduce_bf16<false><<<cblocks, kCollectThreads, 0, s>>>(
+          k_fabric_collect_reduce_bf16<false><<<cblocks, kCollectThreads, 0, s>>>(
               reinterpret_cast<const uint4*>(own_in_base + off), own_out_base + off, units,
               recv_ring_dev_, flags_dev_, seq_, op.lag, config_.rank, static_cast<std::uint32_t>(config_.slots),
               config_.max_bytes, abort_dev_);
@@ -1279,21 +1623,22 @@ class V2RingImpl final : public V2RdmaRing {
         }
       } else {
         if (op.stage) {
-          k_v2_wait_sent_slot<<<1, 32, 0, s>>>(sent_dev_, seq_, static_cast<std::uint32_t>(config_.slots), abort_dev_);
+          k_fabric_wait_sent_slot<<<1, 32, 0, s>>>(sent_dev_, seq_, static_cast<std::uint32_t>(config_.slots), abort_dev_);
           const auto sblocks = static_cast<unsigned>(std::clamp<std::size_t>((units + 1023) / 1024, 1, kStageMaxBlocks));
-          k_v2_stage_gather<uint4><<<sblocks, kStageThreads, 0, s>>>(
+          k_fabric_stage_gather<uint4, false><<<sblocks, kStageThreads, 0, s>>>(
               reinterpret_cast<const uint4*>(own_out_base + off), units, len, send_ring_dev_, sizes_dev_,
               doorbell_dev_, sent_dev_, seq_, static_cast<std::uint32_t>(config_.slots), config_.max_bytes, abort_dev_,
-              staged_, nullptr);
+              staged_, nullptr, nullptr, 0, nullptr, 0);
         } else {
-          k_v2_wait_recv_flags<<<1, 32, 0, s>>>(flags_dev_, seq_, op.lag, config_.rank,
-                                                static_cast<std::uint32_t>(config_.slots), abort_dev_);
+          k_fabric_wait_recv_flags<<<1, 32, 0, s>>>(flags_dev_, seq_, op.lag, config_.rank,
+                                                    static_cast<std::uint32_t>(config_.slots), abort_dev_);
           const std::size_t total = units * (kWorld - 1);
           const auto cblocks = static_cast<unsigned>(
               std::clamp<std::size_t>((total + kCollectThreads * 4 - 1) / (kCollectThreads * 4), 1, kCollectMaxBlocks));
-          k_v2_collect_copy<uint4><<<cblocks, kCollectThreads, 0, s>>>(
+          k_fabric_collect_copy<uint4, false><<<cblocks, kCollectThreads, 0, s>>>(
               reinterpret_cast<uint4*>(out + off), units, slice_u, recv_ring_dev_, flags_dev_, seq_, op.lag,
-              config_.rank, static_cast<std::uint32_t>(config_.slots), config_.max_bytes, abort_dev_);
+              config_.rank, static_cast<std::uint32_t>(config_.slots), config_.max_bytes, abort_dev_,
+              nullptr, 0, nullptr, 0);
           if (next_wave < n_waves && c == wave_end_chunk[static_cast<std::size_t>(next_wave)]) {
             if (cudaEventRecord(ev_ag[next_wave], s) != cudaSuccess) return false;
             ++next_wave;
@@ -1304,56 +1649,56 @@ class V2RingImpl final : public V2RdmaRing {
     });
   }
 
-  // 2-Phase Ring ReduceScatter + In-Place AllGather (0.875 B/link, zero-bubble unified RS+AG pipeline!).
   bool launch_bulk_rs_ag_bf16(const std::byte* in, std::byte* out, std::size_t bytes, cudaStream_t s) noexcept {
     const std::size_t slice = bytes / kWorld;
     const std::size_t slice_u = slice / 16;
     const std::size_t a2a_chunk = config_.max_bytes / kWorld;
-    const std::size_t chunks = tp::bulk_chunks(slice, a2a_chunk);
+    const std::size_t chunks = bulk_chunks(slice, a2a_chunk);
     const std::size_t w = std::min<std::size_t>(window_, chunks);
     const std::byte* own_in_base = in + static_cast<std::size_t>(config_.rank) * slice;
     std::byte* own_out_base = out + static_cast<std::size_t>(config_.rank) * slice;
-    return tp::bulk_visit(2 * chunks, w, [&](const tp::RdmaBulkOp& op) {
+    return bulk_visit(2 * chunks, w, [&](const RdmaBulkOp& op) {
       const bool is_ag = (op.chunk >= chunks);
       const std::size_t c = is_ag ? (op.chunk - chunks) : op.chunk;
-      const auto part = tp::bulk_chunk(slice, a2a_chunk, c);
+      const auto part = bulk_chunk(slice, a2a_chunk, c);
       const std::size_t units = part.length / 16;
       const std::size_t off_u = part.offset / 16;
       if (!is_ag) {
         if (op.stage) {
-          k_v2_wait_sent_slot<<<1, 32, 0, s>>>(sent_dev_, seq_, static_cast<std::uint32_t>(config_.slots), abort_dev_);
+          k_fabric_wait_sent_slot<<<1, 32, 0, s>>>(sent_dev_, seq_, static_cast<std::uint32_t>(config_.slots), abort_dev_);
           const auto sblocks = static_cast<unsigned>(std::clamp<std::size_t>((units + 1023) / 1024, 1, kStageMaxBlocks));
-          k_v2_stage_a2a<<<sblocks, kStageThreads, 0, s>>>(
+          k_fabric_stage_a2a<<<sblocks, kStageThreads, 0, s>>>(
               reinterpret_cast<const uint4*>(in), units, slice_u, off_u, part.length, config_.rank, send_ring_dev_,
               sizes_dev_, doorbell_dev_, sent_dev_, seq_, static_cast<std::uint32_t>(config_.slots), config_.max_bytes,
               abort_dev_, staged_, nullptr);
         } else {
-          k_v2_wait_recv_flags<<<1, 32, 0, s>>>(flags_dev_, seq_, op.lag, config_.rank,
-                                                static_cast<std::uint32_t>(config_.slots), abort_dev_);
+          k_fabric_wait_recv_flags<<<1, 32, 0, s>>>(flags_dev_, seq_, op.lag, config_.rank,
+                                                    static_cast<std::uint32_t>(config_.slots), abort_dev_);
           const auto cblocks = static_cast<unsigned>(
               std::clamp<std::size_t>((units + kCollectThreads - 1) / kCollectThreads, 1, kCollectMaxBlocks));
-          k_v2_collect_reduce_bf16<false><<<cblocks, kCollectThreads, 0, s>>>(
+          k_fabric_collect_reduce_bf16<false><<<cblocks, kCollectThreads, 0, s>>>(
               reinterpret_cast<const uint4*>(own_in_base + part.offset), own_out_base + part.offset, units,
               recv_ring_dev_, flags_dev_, seq_, op.lag, config_.rank, static_cast<std::uint32_t>(config_.slots),
               config_.max_bytes, abort_dev_);
         }
       } else {
         if (op.stage) {
-          k_v2_wait_sent_slot<<<1, 32, 0, s>>>(sent_dev_, seq_, static_cast<std::uint32_t>(config_.slots), abort_dev_);
+          k_fabric_wait_sent_slot<<<1, 32, 0, s>>>(sent_dev_, seq_, static_cast<std::uint32_t>(config_.slots), abort_dev_);
           const auto sblocks = static_cast<unsigned>(std::clamp<std::size_t>((units + 1023) / 1024, 1, kStageMaxBlocks));
-          k_v2_stage_gather<uint4><<<sblocks, kStageThreads, 0, s>>>(
+          k_fabric_stage_gather<uint4, false><<<sblocks, kStageThreads, 0, s>>>(
               reinterpret_cast<const uint4*>(own_out_base + part.offset), units, part.length, send_ring_dev_, sizes_dev_,
               doorbell_dev_, sent_dev_, seq_, static_cast<std::uint32_t>(config_.slots), config_.max_bytes, abort_dev_,
-              staged_, nullptr);
+              staged_, nullptr, nullptr, 0, nullptr, 0);
         } else {
-          k_v2_wait_recv_flags<<<1, 32, 0, s>>>(flags_dev_, seq_, op.lag, config_.rank,
-                                                static_cast<std::uint32_t>(config_.slots), abort_dev_);
+          k_fabric_wait_recv_flags<<<1, 32, 0, s>>>(flags_dev_, seq_, op.lag, config_.rank,
+                                                    static_cast<std::uint32_t>(config_.slots), abort_dev_);
           const std::size_t total = units * (kWorld - 1);
           const auto cblocks = static_cast<unsigned>(
               std::clamp<std::size_t>((total + kCollectThreads * 4 - 1) / (kCollectThreads * 4), 1, kCollectMaxBlocks));
-          k_v2_collect_copy<uint4><<<cblocks, kCollectThreads, 0, s>>>(
+          k_fabric_collect_copy<uint4, false><<<cblocks, kCollectThreads, 0, s>>>(
               reinterpret_cast<uint4*>(out + part.offset), units, slice_u, recv_ring_dev_, flags_dev_, seq_, op.lag,
-              config_.rank, static_cast<std::uint32_t>(config_.slots), config_.max_bytes, abort_dev_);
+              config_.rank, static_cast<std::uint32_t>(config_.slots), config_.max_bytes, abort_dev_,
+              nullptr, 0, nullptr, 0);
         }
       }
       return cudaGetLastError() == cudaSuccess;
@@ -1367,43 +1712,44 @@ class V2RingImpl final : public V2RdmaRing {
                              ? 1U
                              : static_cast<unsigned>(std::clamp<std::size_t>((units + 1023) / 1024, 1, kStageMaxBlocks));
     uint4* own = in_place ? nullptr : reinterpret_cast<uint4*>(out + static_cast<std::size_t>(config_.rank) * slice_bytes);
-    if (!launch_pdl(k_v2_stage_a2a, dim3(sblocks), dim3(kStageThreads), s, reinterpret_cast<const uint4*>(in), units,
+    if (!launch_pdl(k_fabric_stage_a2a, dim3(sblocks), dim3(kStageThreads), s, reinterpret_cast<const uint4*>(in), units,
                     units, std::size_t{0}, static_cast<std::uint64_t>(slice_bytes), config_.rank, send_ring_dev_,
                     sizes_dev_, doorbell_dev_, static_cast<const std::uint64_t*>(sent_dev_), seq_,
                     static_cast<std::uint32_t>(config_.slots), static_cast<std::uint64_t>(config_.max_bytes),
                     static_cast<const std::uint64_t*>(abort_dev_), staged_, own))
       return false;
-    return launch_collect_u<uint4>(out, units, units, 0, s);
+    return launch_collect_u<uint4, false>(out, units, units, 0, s);
   }
 
   bool launch_bulk_a2a(const std::byte* in, std::byte* out, std::size_t slice_bytes, bool in_place,
                        cudaStream_t s) noexcept {
     const std::size_t a2a_chunk = config_.max_bytes / kWorld;
-    const std::size_t chunks = tp::bulk_chunks(slice_bytes, a2a_chunk);
+    const std::size_t chunks = bulk_chunks(slice_bytes, a2a_chunk);
     const std::size_t slice_u = slice_bytes / 16;
-    return tp::bulk_visit(chunks, window_, [&](const tp::RdmaBulkOp& op) {
-      const auto part = tp::bulk_chunk(slice_bytes, a2a_chunk, op.chunk);
+    return bulk_visit(chunks, window_, [&](const RdmaBulkOp& op) {
+      const auto part = bulk_chunk(slice_bytes, a2a_chunk, op.chunk);
       const std::size_t units = part.length / 16;
       const std::size_t off_u = part.offset / 16;
       if (op.stage) {
-        k_v2_wait_sent_slot<<<1, 32, 0, s>>>(sent_dev_, seq_, static_cast<std::uint32_t>(config_.slots), abort_dev_);
+        k_fabric_wait_sent_slot<<<1, 32, 0, s>>>(sent_dev_, seq_, static_cast<std::uint32_t>(config_.slots), abort_dev_);
         const auto sblocks = static_cast<unsigned>(std::clamp<std::size_t>((units + 1023) / 1024, 1, kStageMaxBlocks));
         uint4* own = in_place ? nullptr
                               : reinterpret_cast<uint4*>(out + static_cast<std::size_t>(config_.rank) * slice_bytes +
                                                          part.offset);
-        k_v2_stage_a2a<<<sblocks, kStageThreads, 0, s>>>(
+        k_fabric_stage_a2a<<<sblocks, kStageThreads, 0, s>>>(
             reinterpret_cast<const uint4*>(in), units, slice_u, off_u, part.length, config_.rank, send_ring_dev_,
             sizes_dev_, doorbell_dev_, sent_dev_, seq_, static_cast<std::uint32_t>(config_.slots), config_.max_bytes,
             abort_dev_, staged_, own);
       } else {
-        k_v2_wait_recv_flags<<<1, 32, 0, s>>>(flags_dev_, seq_, op.lag, config_.rank,
-                                              static_cast<std::uint32_t>(config_.slots), abort_dev_);
+        k_fabric_wait_recv_flags<<<1, 32, 0, s>>>(flags_dev_, seq_, op.lag, config_.rank,
+                                                  static_cast<std::uint32_t>(config_.slots), abort_dev_);
         const std::size_t total = units * (kWorld - 1);
         const auto cblocks = static_cast<unsigned>(
             std::clamp<std::size_t>((total + kCollectThreads * 4 - 1) / (kCollectThreads * 4), 1, kCollectMaxBlocks));
-        k_v2_collect_copy<uint4><<<cblocks, kCollectThreads, 0, s>>>(
+        k_fabric_collect_copy<uint4, false><<<cblocks, kCollectThreads, 0, s>>>(
             reinterpret_cast<uint4*>(out + part.offset), units, slice_u, recv_ring_dev_, flags_dev_, seq_, op.lag,
-            config_.rank, static_cast<std::uint32_t>(config_.slots), config_.max_bytes, abort_dev_);
+            config_.rank, static_cast<std::uint32_t>(config_.slots), config_.max_bytes, abort_dev_,
+            nullptr, 0, nullptr, 0);
       }
       return cudaGetLastError() == cudaSuccess;
     });
@@ -1417,10 +1763,10 @@ class V2RingImpl final : public V2RdmaRing {
     __atomic_store_n(abort_word_, std::uint64_t{1}, __ATOMIC_RELEASE);
   }
 
-  // ---- Unified World-4 Split-Relay Proxy Loop (Gather + AllToAll!) ----
+  // ---- Unified World-4 Split-Relay Proxy Loop (Gather + AllToAll + coolidle) ----
   template <bool Gated>
   void proxy_loop() {
-    if constexpr (Gated) static_cast<void>(tp::set_timer_slack(tp::idle_timer_slack));
+    if constexpr (Gated) static_cast<void>(set_timer_slack(idle_timer_slack));
     pin_thread(cpu_);
 
     const std::uint32_t rank = config_.rank;
@@ -1429,31 +1775,22 @@ class V2RingImpl final : public V2RdmaRing {
     const std::uint64_t max_bytes = config_.max_bytes;
     const std::uint64_t relay_off = max_bytes / 2;
 
-    // Topology roles for world == 4:
-    //   link 0 <-> peer0 = next[rank]
-    //   link 1 <-> peer1 = prev[rank]
-    //   diag   = next[next[rank]]
     const std::uint32_t peer0 = plan_.next[rank];
     const std::uint32_t peer1 = plan_.prev[rank];
     const std::uint32_t diag = plan_.next[peer0];
 
-    // Expected final-receive lane bitmask per origin:
-    //   neighbors (peer0, peer1): nd lanes (bits 0..nd-1)
-    //   diagonal (diag): 2*nd lanes (link 0 -> bits 0..nd-1, link 1 -> bits nd..2*nd-1)
     const std::uint8_t nd_mask = static_cast<std::uint8_t>((1U << nd) - 1U);
     std::uint8_t exp_final[kWorld]{};
     exp_final[peer0] = nd_mask;
     exp_final[peer1] = nd_mask;
     exp_final[diag] = static_cast<std::uint8_t>((1U << (2U * nd)) - 1U);
 
-    // Per-slot send tracking
     std::vector<std::uint64_t> slot_n(slots, 0);
     std::vector<std::uint8_t> slot_a2a(slots, 0);
     std::vector<std::uint64_t> done_seq(slots, 0);
     std::vector<std::uint32_t> done_cnt(slots, 0);
     std::vector<std::uint32_t> done_exp(slots, 0);
 
-    // Per-(slot, origin) receive tracking
     std::vector<std::array<std::uint64_t, kWorld>> rx_fin_seq(slots);
     std::vector<std::array<std::uint8_t, kWorld>> rx_fin_mask(slots);
     std::vector<std::array<std::uint64_t, kWorld>> rx_fin_bytes(slots);
@@ -1474,16 +1811,11 @@ class V2RingImpl final : public V2RdmaRing {
     }
     int recv_used[2][2]{{0, 0}, {0, 0}};
 
-    // Two relay cursors:
-    //   [0]: origin = peer1 (arrives link 1, forwards half 0 on link 0 to peer0 = diag(peer1))
-    //   [1]: origin = peer0 (arrives link 0, forwards half 1 on link 1 to peer1 = diag(peer0))
     const std::uint32_t rel_origin[2] = {peer1, peer0};
     const std::size_t rel_out_link[2] = {0, 1};
     const std::uint32_t rel_half[2] = {0, 1};
     std::uint64_t relay_posted[2] = {0, 0};
 
-    const char* sdev_env = std::getenv("MIRAGE_K31_SDEV_MAX_BYTES");
-    if (sdev_env && sdev_env[0] != '\0') sdev_max_bytes_ = std::strtoull(sdev_env, nullptr, 10);
     std::uint64_t staged = 0;
     std::uint64_t max_rx_q = 0;
     std::array<std::uint64_t, kWorld> published{};
@@ -1495,10 +1827,10 @@ class V2RingImpl final : public V2RdmaRing {
     auto waiting_since = std::chrono::steady_clock::now();
     std::uint32_t loops = 0;
     std::uint32_t bulk_idle_spins = 0;
-    [[maybe_unused]] tp::ParkPolicy<> park{config_.idle_gate,
-                                           config_.bulk ? tp::RdmaIdleRing::bulk : tp::RdmaIdleRing::decode,
-                                           config_.idle_strict, config_.idle_linger, config_.idle_nap,
-                                           config_.progress_timeout};
+    [[maybe_unused]] ParkPolicy<> park{config_.idle_gate,
+                                       config_.bulk ? RdmaIdleRing::bulk : RdmaIdleRing::decode,
+                                       config_.idle_strict, config_.idle_linger, config_.idle_nap,
+                                       config_.progress_timeout};
 
     while (running_.load(std::memory_order_relaxed)) {
       bool did_work = false;
@@ -1524,11 +1856,10 @@ class V2RingImpl final : public V2RdmaRing {
         done_exp[slot] = is_a2a ? (4U * nd) : (use_sdev ? 2U : (2U * nd));
 
         if (!is_a2a) {
-          // Gather: send whole [0, n) to both link 0 (peer0) and link 1 (peer1)
           const std::uint32_t imm = make_imm(0, rank, q, use_sdev);
           const std::uint32_t eff_nd = use_sdev ? 1U : nd;
           for (std::uint32_t d = 0; d < eff_nd; ++d) {
-            const auto part = tp::rdma_device_part(n, d, eff_nd);
+            const auto part = rdma_device_part(n, d, eff_nd);
             for (std::size_t l = 0; l < 2; ++l) {
               auto& nic = nics_[l][d];
               const auto& rem = remote_[l][d];
@@ -1541,21 +1872,17 @@ class V2RingImpl final : public V2RdmaRing {
             }
           }
         } else {
-          // AllToAll:
-          //   link 0 (peer0): direct slice[peer0] (kind=1) + relay half0 of slice[diag] (kind=2 -> +relay_off)
-          //   link 1 (peer1): direct slice[peer1] (kind=1) + relay half1 of slice[diag] (kind=3 -> +relay_off)
-          const auto piece0 = tp::rdma_relay_piece(n, 0);
-          const auto piece1 = tp::rdma_relay_piece(n, 1);
+          const auto piece0 = rdma_relay_piece(n, 0);
+          const auto piece1 = rdma_relay_piece(n, 1);
           const std::uint32_t imm_fin = make_imm(1, rank, q);
           const std::uint32_t imm_h0 = make_imm(2, rank, q);
           const std::uint32_t imm_h1 = make_imm(3, rank, q);
           const char* sbase = send_ring_ + slot * max_bytes;
           const std::uint64_t rbase_off = (slot * kWorld + rank) * max_bytes;
           for (std::uint32_t d = 0; d < nd; ++d) {
-            const auto pdir = tp::rdma_device_part(n, d, nd);
-            const auto ph0 = tp::rdma_device_part(piece0.length, d, nd);
-            const auto ph1 = tp::rdma_device_part(piece1.length, d, nd);
-            // Link 0 -> peer0 (single batched MMIO doorbell!)
+            const auto pdir = rdma_device_part(n, d, nd);
+            const auto ph0 = rdma_device_part(piece0.length, d, nd);
+            const auto ph1 = rdma_device_part(piece1.length, d, nd);
             {
               auto& nic = nics_[0][d];
               const auto& rem = remote_[0][d];
@@ -1569,7 +1896,6 @@ class V2RingImpl final : public V2RdmaRing {
                 return;
               }
             }
-            // Link 1 -> peer1 (single batched MMIO doorbell!)
             {
               auto& nic = nics_[1][d];
               const auto& rem = remote_[1][d];
@@ -1589,7 +1915,7 @@ class V2RingImpl final : public V2RdmaRing {
         if constexpr (Gated) park.work();
       }
 
-      // 2. Forward completed neighbor relays immediately on arrival (helper also invoked inside Step 3!)
+      // 2. Forward completed neighbor relays immediately on arrival
       auto flush_relays = [&]() -> bool {
         const std::uint64_t rel_cap = staged + window_;
         for (int idx = 0; idx < 2; ++idx) {
@@ -1607,13 +1933,13 @@ class V2RingImpl final : public V2RdmaRing {
             const bool is_a2a = a2a_ready;
             const std::uint64_t n = is_a2a ? slot_n[slot] : rx_fin_bytes[slot][orig];
             const bool use_sdev = (!is_a2a && rx_fin_sdev[slot][orig] != 0);
-            const auto piece = tp::rdma_relay_piece(n, half);
+            const auto piece = rdma_relay_piece(n, half);
             const std::uint32_t imm = make_imm(is_a2a ? 1U : 0U, orig, q, use_sdev);
             const std::uint64_t rbase = (slot * kWorld + orig) * max_bytes;
             const std::uint64_t lbase = rbase + (is_a2a ? relay_off : 0ULL);
             const std::uint32_t eff_nd = use_sdev ? 1U : nd;
             for (std::uint32_t d = 0; d < eff_nd; ++d) {
-              const auto part = tp::rdma_device_part(piece.length, d, eff_nd);
+              const auto part = rdma_device_part(piece.length, d, eff_nd);
               auto& nic = nics_[out_l][d];
               const auto& rem = remote_[out_l][d];
               if (!post_write(nic, nic.recv->lkey, recv_ring_ + lbase + piece.offset + part.offset,
@@ -1632,7 +1958,7 @@ class V2RingImpl final : public V2RdmaRing {
       };
       if (!flush_relays()) return;
 
-      // 3. Poll CQs (with immediate relay forwarding on neighbor completion!)
+      // 3. Poll CQs (with immediate relay forwarding on neighbor completion)
       for (std::size_t l = 0; l < 2; ++l)
         for (std::uint32_t d = 0; d < nd; ++d) {
           const int k = ibv_poll_cq(nics_[l][d].cq, 64, wc);
@@ -1650,26 +1976,22 @@ class V2RingImpl final : public V2RdmaRing {
               return;
             }
             if (wc[i].opcode == IBV_WC_RECV_RDMA_WITH_IMM) {
-              const std::uint32_t imm = ntohl(wc[i].imm_data);
-              const std::uint32_t kind = imm >> 30;
-              const std::uint32_t orig = (imm >> 28) & 3U;
-              const bool sdev = (imm & kSingleDevBit) != 0;
-              const std::uint32_t seq_lo = imm & kSeqMask;
-              if (wc[i].qp_num != nics_[l][d].qp->qp_num || orig == rank) {
+              const auto dec = decode_imm(ntohl(wc[i].imm_data));
+              if (wc[i].qp_num != nics_[l][d].qp->qp_num || dec.origin == rank) {
                 fail("unexpected origin or QP");
                 return;
               }
               const std::uint64_t ref = std::max(staged, max_rx_q);
-              const std::int32_t diff =
-                  static_cast<std::int32_t>((seq_lo - (static_cast<std::uint32_t>(ref) & kSeqMask)) << 5) >> 5;
-              const std::int64_t signed_q = static_cast<std::int64_t>(ref) + static_cast<std::int64_t>(diff);
-              if (signed_q <= 0) {
+              const std::uint64_t q = reconstruct_seq(ref, dec.seq_lo);
+              if (q == 0) {
                 fail("invalid reconstructed sequence");
                 return;
               }
-              const std::uint64_t q = static_cast<std::uint64_t>(signed_q);
               if (q > max_rx_q) max_rx_q = q;
               const auto slot = static_cast<std::size_t>(q % slots);
+              const std::uint32_t orig = dec.origin;
+              const std::uint32_t kind = dec.kind;
+              const bool sdev = dec.single_dev;
 
               if (kind == 0 || kind == 1) {
                 std::uint8_t add_mask = static_cast<std::uint8_t>(1U << d);
@@ -1679,7 +2001,7 @@ class V2RingImpl final : public V2RdmaRing {
                 } else if (orig == peer1) {
                   if (l != 1) { fail("peer1 arrived on link 0"); return; }
                   if (sdev) add_mask = nd_mask;
-                } else {  // orig == diag
+                } else {
                   add_mask = sdev ? static_cast<std::uint8_t>(nd_mask << (static_cast<std::uint32_t>(l) * nd))
                                   : static_cast<std::uint8_t>(1U << (static_cast<std::uint32_t>(l) * nd + d));
                 }
@@ -1708,7 +2030,7 @@ class V2RingImpl final : public V2RdmaRing {
                 }
                 rx_rel_mask[slot][orig] |= static_cast<std::uint8_t>(1U << d);
                 if (rx_rel_mask[slot][orig] == nd_mask) maybe_relay = true;
-              } else {  // kind == 3
+              } else {
                 if (orig != peer0 || l != 0) { fail("a2a half1 relay arrived on unexpected link/origin"); return; }
                 if (rx_rel_seq[slot][orig] != q) {
                   rx_rel_seq[slot][orig] = q;
@@ -1728,7 +2050,7 @@ class V2RingImpl final : public V2RdmaRing {
           if (maybe_relay && !flush_relays()) return;
         }
 
-      // 3b. Batched recv-queue refill OUTSIDE the critical CQ-publish path!
+      // 3b. Batched recv-queue refill outside critical CQ-publish path
       for (std::size_t l = 0; l < 2; ++l)
         for (std::uint32_t d = 0; d < nd; ++d) {
           if (recv_used[l][d] >= 32) {
@@ -1766,16 +2088,18 @@ class V2RingImpl final : public V2RdmaRing {
 
       if constexpr (Gated) {
         if (park.end_iteration()) {
-          const tp::ParkStep step = park.park(doorbell, staged);
+          const ParkStep step = park.park(doorbell, staged);
           if (step.parked) loops |= 1023U;
           if (step.turned_off)
-            std::fprintf(stderr, "V2 RDMA rank %u: idle parking turned off: %s\n", rank, park.off_reason());
+            std::fprintf(stderr, "RdmaFabric rank %u: idle parking turned off: %s\n", rank, park.off_reason());
         }
       }
-      // Wave-6C Bulk Auto-Nap: when bulk_ring is completely quiescent (during decode!),
-      // sleep 200 us after 65K empty polls so it burns 0% CPU and 0 UMA LPDDR5X/PCIe snoops!
-      if (config_.bulk) {
-        if (did_work) {
+
+      // Active-phase bulk auto-nap: during decode when bulk ring is quiescent, sleep briefly
+      // so the bulk proxy burns 0% CPU and 0 UMA snoops; defer to ParkPolicy when idle-gated!
+      if (config_.bulk && config_.bulk_auto_nap_us > 0) {
+        const bool defer_to_idle_gate = Gated && RdmaIdleGate::idle(config_.idle_gate->observe());
+        if (did_work || defer_to_idle_gate) {
           bulk_idle_spins = 0;
         } else if (++bulk_idle_spins >= 65536U) {
           bool quiet = (staged == *doorbell && max_rx_q <= staged &&
@@ -1785,7 +2109,7 @@ class V2RingImpl final : public V2RdmaRing {
           for (std::size_t s = 0; quiet && s < slots; ++s)
             if (done_seq[s] > 0 && done_cnt[s] < done_exp[s]) quiet = false;
           if (quiet) {
-            std::this_thread::sleep_for(std::chrono::microseconds(200));
+            std::this_thread::sleep_for(std::chrono::microseconds(config_.bulk_auto_nap_us));
             bulk_idle_spins = 65536U;
           }
         }
@@ -1794,11 +2118,11 @@ class V2RingImpl final : public V2RdmaRing {
   }
 
   std::uint64_t sdev_max_bytes_{4096ULL};
-  V2RdmaConfig config_;
+  RdmaFabricConfig config_;
   const bool gated_;
   std::size_t window_;
-  tp::RdmaPlan plan_;
-  std::vector<std::vector<tp::RdmaAddress>> addresses_;
+  RdmaPlan plan_;
+  std::vector<std::vector<RdmaAddress>> addresses_;
   std::vector<std::vector<Nic>> nics_;
   std::vector<Nic> partial_;
   std::vector<std::vector<Remote>> remote_;
@@ -1834,8 +2158,8 @@ class V2RingImpl final : public V2RdmaRing {
 
 }  // namespace
 
-std::unique_ptr<V2RdmaRing> create_v2_rdma_ring(const V2RdmaConfig& config) {
-  return std::make_unique<V2RingImpl>(config);
+std::unique_ptr<RdmaFabric> create_rdma_fabric(const RdmaFabricConfig& config) {
+  return std::make_unique<RdmaFabricImpl>(config);
 }
 
-}  // namespace mirage::k31::v2
+}  // namespace mirage::tp2_serving

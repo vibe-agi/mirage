@@ -158,6 +158,77 @@ __global__ void mhc_post_kernel(const T hidden, const __nv_bfloat16* __restrict_
   }
 }
 
+__device__ __forceinline__ unsigned long long rdma_load_sys_u64(const unsigned long long* p) {
+  unsigned long long v;
+  asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
+  return v;
+}
+
+__global__ void mhc_post_rdma_kernel(const float* __restrict__ own_partial, const char* __restrict__ recv_ring,
+                                     const unsigned long long* __restrict__ flags,
+                                     const unsigned long long* __restrict__ seq,
+                                     const unsigned long long* __restrict__ abort_word, int rank, int slots,
+                                     unsigned long long max_bytes, const __nv_bfloat16* __restrict__ residual,
+                                     const float* __restrict__ post, const float* __restrict__ comb, int rows, int h,
+                                     __nv_bfloat16* __restrict__ out, const int* __restrict__ active,
+                                     const int* __restrict__ rows1, int row1_at) {
+  glm53_pdl::wait();
+  const int row = blockIdx.y;
+  int peer_row = row;
+  if (active && rows1) {
+    const int r0 = min(max(1, *active), row1_at);
+    const int r1 = min(max(1, *rows1), rows - row1_at);
+    if (row < row1_at) {
+      if (row >= r0) return;
+      peer_row = row;
+    } else {
+      if (row - row1_at >= r1) return;
+      peer_row = r0 + (row - row1_at);
+    }
+  } else if (active) {
+    const int r0 = min(max(1, *active), rows);
+    if (row >= r0) return;
+    peer_row = row;
+  }
+  const unsigned long long q = *seq;
+  const unsigned slot = static_cast<unsigned>(q % static_cast<unsigned>(slots));
+  if (threadIdx.x < 4 && static_cast<int>(threadIdx.x) != rank) {
+    const unsigned long long* fp = flags + static_cast<size_t>(slot) * 4 + threadIdx.x;
+    for (unsigned i = 1; rdma_load_sys_u64(fp) < q; ++i)
+      if ((i & 1023U) == 0 && rdma_load_sys_u64(abort_word)) break;
+  }
+  __syncthreads();
+  const int d = blockIdx.x * blockDim.x + threadIdx.x;
+  if (d >= h) return;
+  const long long own_idx = static_cast<long long>(row) * h + d;
+  const long long peer_idx = static_cast<long long>(peer_row) * h + d;
+  float t = 0.0f;
+#pragma unroll
+  for (int r = 0; r < 4; ++r) {
+    const float val =
+        (r == rank)
+            ? own_partial[own_idx]
+            : __ldcv(reinterpret_cast<const float*>(recv_ring + (static_cast<size_t>(slot) * 4 + r) * max_bytes) +
+                     peer_idx);
+    t = (r == 0) ? val : (t + val);
+  }
+  const float hv = __bfloat162float(__float2bfloat16_rn(t));
+  const __nv_bfloat16* res = residual + static_cast<long long>(row) * 4 * h;
+  float rv[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) rv[i] = __bfloat162float(res[i * h + d]);
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const float p =
+        __bfloat162float(__float2bfloat16_rn(__bfloat162float(__float2bfloat16_rn(post[row * 4 + j])) * hv));
+    float m = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) m = fmaf(__bfloat162float(__float2bfloat16_rn(comb[row * 16 + 4 * i + j])), rv[i], m);
+    const float mb = __bfloat162float(__float2bfloat16_rn(m));
+    out[(static_cast<long long>(row) * 4 + j) * h + d] = __float2bfloat16_rn(p + mb);
+  }
+}
+
 // ---------------------------------------------------------------------------------------- parallel pre-block
 // Same math as mhc_pre_kernel, for one token row, split for decode latency (the single-CTA version is ~83 us):
 //   partial: kPreCtas CTAs, each one 256-element slice of x = streams[4][H]: sum of squares and the 24 dots
@@ -506,6 +577,19 @@ extern "C" cudaError_t mirage_glm53_mhc_post_gathered(const float* gathered, int
   const Gathered g{gathered, world, static_cast<long long>(rows) * h};
   glm53_pdl::launch(mhc_post_kernel<Gathered>, dim3((h + 255) / 256, rows), 256, 0, stream, 
       g, static_cast<const __nv_bfloat16*>(residual), post, comb, h, static_cast<__nv_bfloat16*>(out), active);
+  return cudaGetLastError();
+}
+
+extern "C" cudaError_t mirage_glm53_mhc_post_rdma(const float* own_partial, const char* recv_ring,
+                                                  const unsigned long long* flags, const unsigned long long* seq,
+                                                  const unsigned long long* abort_word, int rank, int slots,
+                                                  unsigned long long max_bytes, const void* residual, const float* post,
+                                                  const float* comb, int rows, int h, void* out, const int* active,
+                                                  const int* rows1, int row1_at, cudaStream_t stream) {
+  if (rows <= 0 || h <= 0 || rank < 0 || rank >= 4 || slots < 4) return cudaErrorInvalidValue;
+  glm53_pdl::launch(mhc_post_rdma_kernel, dim3((h + 255) / 256, rows), 256, 0, stream, own_partial, recv_ring, flags,
+                    seq, abort_word, rank, slots, max_bytes, static_cast<const __nv_bfloat16*>(residual), post, comb,
+                    rows, h, static_cast<__nv_bfloat16*>(out), active, rows1, row1_at);
   return cudaGetLastError();
 }
 
