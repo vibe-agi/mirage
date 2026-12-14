@@ -15269,7 +15269,7 @@ index 045aba5e..1184b791 100644
  // The credit record that travels in the RDMA WRITE. Fields are published in
  // order (hash, slot) with `seq` last, so a reader that acquire-loads `seq`
 diff --git a/src/net/collective_bus.cpp b/src/net/collective_bus.cpp
-index 291c03a8..c006f8fd 100644
+index 291c03a8..b5d32188 100644
 --- a/src/net/collective_bus.cpp
 +++ b/src/net/collective_bus.cpp
 @@ -6,6 +6,8 @@
@@ -16597,7 +16597,7 @@ index 291c03a8..c006f8fd 100644
        if (!graph.recorded.load(std::memory_order_relaxed)) {
          // Before a decode graph exists the engine sleeps.
          if (!graph_window_live() && !stream_outstanding())
-@@ -3655,31 +4620,1998 @@ struct CollectiveBus::Impl {
+@@ -3655,31 +4620,2000 @@ struct CollectiveBus::Impl {
        }
      }
    }
@@ -17263,7 +17263,9 @@ index 291c03a8..c006f8fd 100644
 +        }
 +        if (quiet) {
 +          std::unique_lock<std::mutex> wlock(ring.bulk.wake_mu);
-+          ring.bulk.wake_cv.wait_for(wlock, std::chrono::microseconds(200), [&] {
++          // Park cleanly during decode (20 Hz watchdog fallback; woken immediately
++          // via wake_cv.notify_one() on the next bulk collective submission).
++          ring.bulk.wake_cv.wait_for(wlock, std::chrono::milliseconds(50), [&] {
 +            return !ring.bulk.running.load(std::memory_order_relaxed) ||
 +                   ring.bulk.busy.load(std::memory_order_acquire);
 +          });
@@ -18620,7 +18622,7 @@ index 291c03a8..c006f8fd 100644
  
    if (opt.graph_nodes_per_variant < 1 || opt.graph_nodes_per_variant > 4096) {
      *error = "graph_nodes_per_variant must be in 1..4096";
-@@ -3708,6 +6640,159 @@ bool CollectiveBus::start(std::string* error) {
+@@ -3708,6 +6642,159 @@ bool CollectiveBus::start(std::string* error) {
      *error = "my_rank out of range";
      return false;
    }
@@ -18780,7 +18782,7 @@ index 291c03a8..c006f8fd 100644
    // Before anything can spin: materialize the bus kernels (bus_kernel.hpp,
    // bus_preload_kernels — the lazy-loading deadlock).
    if (const cudaError_t err = bus_preload_kernels(); err != cudaSuccess) {
-@@ -3803,18 +6888,15 @@ bool CollectiveBus::start(std::string* error) {
+@@ -3803,18 +6890,15 @@ bool CollectiveBus::start(std::string* error) {
           static_cast<size_t>(kBusMaxPeersSized) * kBusMaxBulkSegStripes) *
          sizeof(uint64_t);
      const size_t block_bytes = stage_bytes + arena_bytes + counters_bytes;
@@ -18803,7 +18805,7 @@ index 291c03a8..c006f8fd 100644
                                            "collective staging block", error);
        if (mr == nullptr) return false;
        impl.stage_mrs.push_back(mr);
-@@ -4051,6 +7133,10 @@ uint64_t CollectiveBus::send(int peer_rank, const void* data, size_t bytes,
+@@ -4051,6 +7135,10 @@ uint64_t CollectiveBus::send(int peer_rank, const void* data, size_t bytes,
      *error = "a world of one has no peers";
      return 0;
    }
@@ -18814,7 +18816,7 @@ index 291c03a8..c006f8fd 100644
    Impl& impl = *impl_;
    if (impl.stopping.load(std::memory_order_relaxed)) {
      *error = "bus is stopped";
-@@ -4106,6 +7192,11 @@ BusSendResult CollectiveBus::wait(uint64_t send_id, int timeout_ms) {
+@@ -4106,6 +7194,11 @@ BusSendResult CollectiveBus::wait(uint64_t send_id, int timeout_ms) {
      r.error = "a world of one has no peers";
      return r;
    }
@@ -18826,7 +18828,7 @@ index 291c03a8..c006f8fd 100644
    BusSendResult result;
    Impl& impl = *impl_;
    std::shared_ptr<BusRequest> req;
-@@ -4151,11 +7242,23 @@ void* CollectiveBus::stage_next(std::string* error) {
+@@ -4151,11 +7244,23 @@ void* CollectiveBus::stage_next(std::string* error) {
      w.w1_stage_held = true;
      return w.w1_stage;
    }
@@ -18850,7 +18852,7 @@ index 291c03a8..c006f8fd 100644
    {
      std::lock_guard<std::mutex> lock(impl.coll_mu);
      if (impl.coll_poisoned) {
-@@ -4176,7 +7279,7 @@ void* CollectiveBus::stage_next(std::string* error) {
+@@ -4176,7 +7281,7 @@ void* CollectiveBus::stage_next(std::string* error) {
        return nullptr;
      }
      if (impl.coll_active.load(std::memory_order_relaxed) ||
@@ -18859,7 +18861,7 @@ index 291c03a8..c006f8fd 100644
        *error = "no pre-stage handout while a collective is in flight (v1)";
        return nullptr;
      }
-@@ -4189,8 +7292,9 @@ void* CollectiveBus::stage_next(std::string* error) {
+@@ -4189,8 +7294,9 @@ void* CollectiveBus::stage_next(std::string* error) {
                           Impl::kStageRing);
      // The handout lives in the dedicated self row — disjoint from every
      // peer send row, so the kernel's in-place fold can never race a post.
@@ -18871,7 +18873,7 @@ index 291c03a8..c006f8fd 100644
    }
    return impl.stage_held_ptr;
  }
-@@ -4211,6 +7315,73 @@ uint64_t CollectiveBus::allreduce_staged(size_t bf16_elems,
+@@ -4211,6 +7317,73 @@ uint64_t CollectiveBus::allreduce_staged(size_t bf16_elems,
      w.w1_pending.insert(id);
      return id;
    }
@@ -18945,7 +18947,7 @@ index 291c03a8..c006f8fd 100644
    Impl& impl = *impl_;
    if (impl.stopping.load(std::memory_order_relaxed)) {
      *error = "bus is stopped";
-@@ -4297,8 +7468,72 @@ uint64_t CollectiveBus::allreduce(const void* device_src, void* device_dst,
+@@ -4297,8 +7470,72 @@ uint64_t CollectiveBus::allreduce(const void* device_src, void* device_dst,
        *error = "a world of one: the identity copy failed";
        return 0;
      }
@@ -19020,7 +19022,7 @@ index 291c03a8..c006f8fd 100644
      return id;
    }
    Impl& impl = *impl_;
-@@ -4375,6 +7610,58 @@ uint64_t CollectiveBus::allreduce_bulk(const void* device_src, void* device_dst,
+@@ -4375,6 +7612,58 @@ uint64_t CollectiveBus::allreduce_bulk(const void* device_src, void* device_dst,
    return submit_bulk(device_src, device_dst, bf16_elems, options_.bulk_slot_bytes / 2, false, error);
  }
  
@@ -19079,7 +19081,7 @@ index 291c03a8..c006f8fd 100644
  uint64_t CollectiveBus::reduce_scatter_bulk(const void* device_src, void* device_dst, size_t bf16_elems,
                                              size_t stripe_elems, std::string* error) {
    if (stripe_elems * 2 < kBusMinStripeBytes || (stripe_elems * 2) % 64 != 0 ||
-@@ -4385,8 +7672,197 @@ uint64_t CollectiveBus::reduce_scatter_bulk(const void* device_src, void* device
+@@ -4385,8 +7674,197 @@ uint64_t CollectiveBus::reduce_scatter_bulk(const void* device_src, void* device
    return submit_bulk(device_src, device_dst, bf16_elems, stripe_elems, true, error);
  }
  
@@ -19277,7 +19279,7 @@ index 291c03a8..c006f8fd 100644
    const size_t seg_stripes = impl_->bulk_seg_stripes();
    const size_t seg_first = stripe / seg_stripes * seg_stripes;
    const size_t count = std::min(seg_stripes, stripes - seg_first);
-@@ -4417,6 +7893,52 @@ uint64_t CollectiveBus::submit_bulk(const void* device_src, void* device_dst, si
+@@ -4417,6 +7895,52 @@ uint64_t CollectiveBus::submit_bulk(const void* device_src, void* device_dst, si
      w.w1_pending.insert(id);
      return id;
    }
@@ -19330,7 +19332,7 @@ index 291c03a8..c006f8fd 100644
    Impl& impl = *impl_;
    if (impl.stopping.load(std::memory_order_relaxed)) {
      *error = "bus is stopped";
-@@ -4516,11 +8038,40 @@ uint64_t CollectiveBus::allreduce_stream(cudaStream_t stream, const void* device
+@@ -4516,11 +8040,40 @@ uint64_t CollectiveBus::allreduce_stream(cudaStream_t stream, const void* device
      }
      return w.w1_next_id++;
    }
@@ -19371,7 +19373,7 @@ index 291c03a8..c006f8fd 100644
    if (impl.consumers_launched) {
      *error = "allreduce_stream requires launch_consumers=false (persistent harness "
               "consumers would race the per-collective kernel for claims)";
-@@ -4576,7 +8127,8 @@ uint64_t CollectiveBus::allreduce_stream(cudaStream_t stream, const void* device
+@@ -4576,7 +8129,8 @@ uint64_t CollectiveBus::allreduce_stream(cudaStream_t stream, const void* device
        *error = "a pre-stage handout is held; consume it with allreduce_staged() first";
        return 0;
      }
@@ -19381,7 +19383,7 @@ index 291c03a8..c006f8fd 100644
        *error = "a host-driven collective is queued or in flight (wait for it before "
                 "issuing stream collectives)";
        return 0;
-@@ -4627,12 +8179,7 @@ uint64_t CollectiveBus::allreduce_stream(cudaStream_t stream, const void* device
+@@ -4627,12 +8181,7 @@ uint64_t CollectiveBus::allreduce_stream(cudaStream_t stream, const void* device
    }
    impl.kick_engine();
    BusAllReduceGraphView v{};
@@ -19395,7 +19397,7 @@ index 291c03a8..c006f8fd 100644
    v.stage_row_base = reinterpret_cast<uint16_t*>(impl.stage_buf(0, 0));
    v.send_peers = static_cast<int>(impl.peer_ranks.size());
    v.stage_ring = Impl::kStageRing;
-@@ -4664,6 +8211,56 @@ uint64_t CollectiveBus::allreduce_stream(cudaStream_t stream, const void* device
+@@ -4664,6 +8213,56 @@ uint64_t CollectiveBus::allreduce_stream(cudaStream_t stream, const void* device
  
  bool CollectiveBus::allreduce_settle(int timeout_ms, std::string* error) {
    if (impl_->world1) return true;
@@ -19452,7 +19454,7 @@ index 291c03a8..c006f8fd 100644
    Impl& impl = *impl_;
    const uint64_t need = impl.strm.issued.load(std::memory_order_acquire);
    if (need == 0) return true;
-@@ -4705,6 +8302,134 @@ BusAllReduceResult CollectiveBus::wait_allreduce(uint64_t id,
+@@ -4705,6 +8304,134 @@ BusAllReduceResult CollectiveBus::wait_allreduce(uint64_t id,
      r.ok = true;
      return r;
    }
@@ -19587,7 +19589,7 @@ index 291c03a8..c006f8fd 100644
    BusAllReduceResult result;
    Impl& impl = *impl_;
    std::shared_ptr<BusRequest> req;
-@@ -4768,11 +8493,24 @@ bool CollectiveBus::graph_replay_arm(std::string* error, int variant) {
+@@ -4768,11 +8495,24 @@ bool CollectiveBus::graph_replay_arm(std::string* error, int variant) {
      ++w.w1_armed;
      return true;
    }
@@ -19612,7 +19614,7 @@ index 291c03a8..c006f8fd 100644
  
    {
      std::lock_guard<std::mutex> lock(impl.coll_mu);
-@@ -4931,6 +8669,28 @@ bool CollectiveBus::graph_replay_finish(int timeout_ms, std::string* error) {
+@@ -4931,6 +8671,28 @@ bool CollectiveBus::graph_replay_finish(int timeout_ms, std::string* error) {
      --w.w1_armed;
      return true;
    }
@@ -19641,7 +19643,7 @@ index 291c03a8..c006f8fd 100644
    Impl& impl = *impl_;
    if (impl.stopping.load(std::memory_order_relaxed)) {
      *error = "bus is stopped";
-@@ -5011,11 +8771,25 @@ bool CollectiveBus::graph_record_begin(std::string* error, int variant) {
+@@ -5011,11 +8773,25 @@ bool CollectiveBus::graph_record_begin(std::string* error, int variant) {
      w.w1_recording = true;
      return true;
    }
@@ -19667,7 +19669,7 @@ index 291c03a8..c006f8fd 100644
    if (impl.consumers_launched) {
      *error = "graph mode requires launch_consumers=false (persistent "
               "harness consumers would race the collective kernels)";
-@@ -5070,7 +8844,7 @@ bool CollectiveBus::graph_record_begin(std::string* error, int variant) {
+@@ -5070,7 +8846,7 @@ bool CollectiveBus::graph_record_begin(std::string* error, int variant) {
        return false;
      }
      if (impl.coll_active.load(std::memory_order_relaxed) ||
@@ -19676,7 +19678,7 @@ index 291c03a8..c006f8fd 100644
        *error = "no graph session while an eager collective is in flight (v1)";
        return false;
      }
-@@ -5087,6 +8861,48 @@ bool CollectiveBus::graph_record_begin(std::string* error, int variant) {
+@@ -5087,6 +8863,48 @@ bool CollectiveBus::graph_record_begin(std::string* error, int variant) {
    return true;
  }
  
@@ -19725,7 +19727,7 @@ index 291c03a8..c006f8fd 100644
  bool CollectiveBus::allreduce_record(cudaStream_t capture_stream,
                                       const void* device_src, void* device_dst,
                                       size_t bf16_elems, std::string* error,
-@@ -5094,7 +8910,7 @@ bool CollectiveBus::allreduce_record(cudaStream_t capture_stream,
+@@ -5094,7 +8912,7 @@ bool CollectiveBus::allreduce_record(cudaStream_t capture_stream,
    if ((partition.gather || partition.width) &&
        (!supports_token_partition() || !partition.width || partition.width % 8 || !bf16_elems ||
         bf16_elems > UINT32_MAX || bf16_elems % partition.width)) {
@@ -19734,7 +19736,7 @@ index 291c03a8..c006f8fd 100644
      return false;
    }
    if (impl_->world1) {
-@@ -5111,6 +8927,39 @@ bool CollectiveBus::allreduce_record(cudaStream_t capture_stream,
+@@ -5111,6 +8929,39 @@ bool CollectiveBus::allreduce_record(cudaStream_t capture_stream,
      }
      return true;
    }
@@ -19774,7 +19776,7 @@ index 291c03a8..c006f8fd 100644
    Impl& impl = *impl_;
    if (bf16_elems == 0 || bf16_elems % 2 != 0 ||
        bf16_elems * 2 > options_.lat_slot_bytes) {
-@@ -5141,13 +8990,12 @@ bool CollectiveBus::allreduce_record(cudaStream_t capture_stream,
+@@ -5141,13 +8992,12 @@ bool CollectiveBus::allreduce_record(cudaStream_t capture_stream,
    // The recv slabs and the staging block are pinned for the bus's
    // lifetime; src/dst are the caller's contract (documented).
    BusTokenGraphView v{};
@@ -19794,7 +19796,7 @@ index 291c03a8..c006f8fd 100644
    v.stage_row_base = reinterpret_cast<uint16_t*>(impl.stage_buf(0, 0));
    v.send_peers = static_cast<int>(impl.peer_ranks.size());
    v.stage_ring = Impl::kStageRing;
-@@ -5195,6 +9043,13 @@ bool CollectiveBus::graph_record_end(std::string* error) {
+@@ -5195,6 +9045,13 @@ bool CollectiveBus::graph_record_end(std::string* error) {
      w.w1_recording = false;
      return true;
    }
@@ -19808,7 +19810,7 @@ index 291c03a8..c006f8fd 100644
    Impl& impl = *impl_;
    std::lock_guard<std::mutex> lock(impl.coll_mu);
    if (!impl.graph.recording) {
-@@ -5234,6 +9089,11 @@ void CollectiveBus::dump_graph_cells(const char* why) {
+@@ -5234,6 +9091,11 @@ void CollectiveBus::dump_graph_cells(const char* why) {
      DGPP_LOG_INFO("bus graph cells ({}): a world of one has none", why);
      return;
    }
@@ -19820,7 +19822,7 @@ index 291c03a8..c006f8fd 100644
    Impl& impl = *impl_;
    // The adopted window's variant (the one being walked), else the latest
    // armed one.
-@@ -5283,6 +9143,16 @@ void CollectiveBus::quiesce() {
+@@ -5283,6 +9145,16 @@ void CollectiveBus::quiesce() {
      impl.stopping.store(true, std::memory_order_relaxed);
      return;
    }
@@ -19837,7 +19839,7 @@ index 291c03a8..c006f8fd 100644
  
    impl.stopping.store(true, std::memory_order_relaxed);
    impl.kick_engine();
-@@ -5295,11 +9165,27 @@ void CollectiveBus::quiesce() {
+@@ -5295,11 +9167,27 @@ void CollectiveBus::quiesce() {
    if (impl.coll.req) impl.poison_collective(*impl.coll.req);
    impl.poison_stream_collectives();
    impl.poison_live_graph_window();
@@ -19865,7 +19867,7 @@ index 291c03a8..c006f8fd 100644
  
    // Orderly consumer stop: reserved sequence in every control cell.
    for (auto& peer_lanes : impl.peers) {
-@@ -5332,7 +9218,6 @@ void CollectiveBus::stop() {
+@@ -5332,7 +9220,6 @@ void CollectiveBus::stop() {
      }
      return;
    }
@@ -19873,7 +19875,7 @@ index 291c03a8..c006f8fd 100644
    // Inline quiesce (we already hold stop_mu).
    if (!impl.quiesced) {
      impl.quiesced = true;
-@@ -5341,12 +9226,22 @@ void CollectiveBus::stop() {
+@@ -5341,12 +9228,22 @@ void CollectiveBus::stop() {
      if (impl.engine.joinable()) impl.engine.join();
  
      if (impl.coll.req) impl.poison_collective(*impl.coll.req);
@@ -19896,7 +19898,7 @@ index 291c03a8..c006f8fd 100644
  
      for (auto& peer_lanes : impl.peers) {
        for (auto& lane : peer_lanes) {
-@@ -5364,6 +9259,56 @@ void CollectiveBus::stop() {
+@@ -5364,6 +9261,56 @@ void CollectiveBus::stop() {
      impl.consumers_launched = false;
    }
  
@@ -19953,7 +19955,7 @@ index 291c03a8..c006f8fd 100644
    // Waiters must never hang: fail and release anything still registered.
    std::vector<std::shared_ptr<BusRequest>> remaining;
    {
-@@ -5374,12 +9319,8 @@ void CollectiveBus::stop() {
+@@ -5374,12 +9321,8 @@ void CollectiveBus::stop() {
    for (auto& req : remaining)
      impl.complete_request(req, false, "bus stopped");
  
@@ -19968,7 +19970,7 @@ index 291c03a8..c006f8fd 100644
    if (impl.ar_ctl) {
      cudaFreeHost(impl.ar_ctl);
      impl.ar_ctl = nullptr;
-@@ -5411,20 +9352,41 @@ void CollectiveBus::stop() {
+@@ -5411,20 +9354,41 @@ void CollectiveBus::stop() {
      cudaFreeHost(impl.write_recs);
      impl.write_recs = nullptr;
    }
@@ -20015,7 +20017,7 @@ index 291c03a8..c006f8fd 100644
  double CollectiveBus::bulk_pace_gbps() const {
    return impl_->opt.bulk_pace_gbps < 0 ? 0.0 : impl_->opt.bulk_pace_gbps;
  }
-@@ -5445,8 +9407,13 @@ BusStats CollectiveBus::stats() const {
+@@ -5445,8 +9409,13 @@ BusStats CollectiveBus::stats() const {
    out.engine_flight_posts = impl.engine_flight_posts.load(std::memory_order_relaxed);
    out.engine_flight_post_wakes = impl.engine_flight_post_wakes.load(std::memory_order_relaxed);
    out.engine_flight_parks_off = impl.flight_parks_off.load(std::memory_order_relaxed);
@@ -20031,7 +20033,7 @@ index 291c03a8..c006f8fd 100644
    return out;
  }
  
-@@ -5457,6 +9424,16 @@ BusRecvView CollectiveBus::recv_view(int peer_rank, int lane) const {
+@@ -5457,6 +9426,16 @@ BusRecvView CollectiveBus::recv_view(int peer_rank, int lane) const {
    if (it == impl.peer_ranks.end() ||
        lane < 0 || lane >= static_cast<int>(impl.lane_count()))
      return {};

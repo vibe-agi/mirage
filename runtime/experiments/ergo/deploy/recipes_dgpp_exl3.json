@@ -6,7 +6,7 @@
       "name": "dgpp-serve 0.3.4 + Mirage Ring-RoCE Native Dual-Rail Bulk (0.375M Ring RS, Split-Relay AR/AG)",
       "source_uri": "local:///opt/mirage-dgpp/bin/dgpp-serve",
       "revision": "8bb8791+mirage-ring-roce-native-bulk-v3",
-      "sha256": "09e2a92b1814fb6da55e40cf5d2a7078f579ab7e1e013d65d595f728dbb331b6",
+      "sha256": "f735f367f97fdcd363f3bebb27e5cb63ff4c90b2881da0dafa5870683fdb1ec3",
       "size_bytes": 186672608
     },
     {
