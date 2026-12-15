@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import random
 import shlex
 import struct
@@ -202,8 +203,11 @@ class V2Cluster:
         futs = [w.submit(_one, r, wp) for r, (w, wp) in enumerate(zip(self.workers, self.pipes))]
         results = [f.result() for f in futs]
         pos0, ids0, ms0, rd0, pr0, ac0 = results[0]
+        # F returns the full FP32 head on rank 0 only. Keep the raw bits to
+        # compare repeated prefills without tolerance or NaN normalization.
+        expected = [] if cmd.startswith("F ") else ids0
         for r in range(1, WORLD):
-            if results[r][0] != pos0 or results[r][1] != ids0:
+            if results[r][0] != pos0 or results[r][1] != expected:
                 raise WorkerError(
                     f"rank {r} diverged from rank 0: pos={results[r][0]} vs {pos0}, "
                     f"len={len(results[r][1])} vs {len(ids0)}"
@@ -324,6 +328,31 @@ def build_exact_prompt(tok: Tokenizer, target_tokens: int, seed: int = 816) -> t
     raise ValueError(f"cannot construct a {target_tokens}-token retrieval prompt")
 
 
+def check_repeated_prefill(clu, ids, repeats, chunk_sz):
+    """Stress DSA beyond its dense window. Matching the winner alone can hide a race."""
+    from pipeline import VOCAB
+
+    reference = None
+    for attempt in range(repeats):
+        clu.reset()
+        pos = 0
+        while pos < len(ids) - 1:
+            end = min(len(ids) - 1, pos + chunk_sz)
+            pos, _, _, _ = clu.prefill(pos, ids[pos:end], logits=False, chunk_sz=chunk_sz)
+            if pos != end:
+                raise WorkerError("short cold prefill")
+        pos, bits, *_ = clu.call_all(f"F {pos} 1 {chunk_sz}", struct.pack("<i", ids[-1]))
+        if pos != len(ids) or len(bits) != VOCAB:
+            raise WorkerError("bad cold logit reply")
+        raw = struct.pack(f"<{VOCAB}i", *bits)
+        if not all(map(math.isfinite, struct.unpack(f"<{VOCAB}f", raw))):
+            raise FloatingPointError("non-finite cold logits")
+        if reference is not None and raw != reference:
+            raise RuntimeError(f"cold logits changed on repetition {attempt + 1}")
+        reference = raw
+    print(f"[REPEAT] {repeats} cold passes at {len(ids)} tokens matched all {VOCAB} logits", flush=True)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--hosts", nargs=4, required=True, help="4 SSH hosts (or '-' for local rank 0)")
@@ -337,12 +366,18 @@ def main() -> int:
     ap.add_argument("--w8a8", type=int, default=0)
     ap.add_argument("--skip-1m", action="store_true")
     ap.add_argument("--skip-21k", action="store_true")
+    ap.add_argument("--repeat-cold", type=int, default=0, metavar="N",
+                    help="only compare all logits across N cold passes with a non-aligned tail")
     ap.add_argument("--profile-only", action="store_true")
     ap.add_argument("--also-profile", action="store_true")
     ap.add_argument("--decode-steps", type=int, default=128)
     ap.add_argument("--out-json", type=Path, default=None)
     args = ap.parse_args()
 
+    if args.chunk_sz <= 0:
+        ap.error("chunk size must be positive")
+    if args.repeat_cold and (args.repeat_cold < 2 or args.capacity < 10674):
+        ap.error("--repeat-cold requires N >= 2 and capacity >= 10674")
     tok = Tokenizer(args.raw_dir)
     report: dict[str, object] = {
         "capacity": args.capacity,
@@ -371,6 +406,12 @@ def main() -> int:
         stats_ready = [_probe_host_stats(h, args.root) for h in args.hosts]
         report["host_stats_ready"] = stats_ready
         print("Host stats after load:", json.dumps(stats_ready), flush=True)
+
+        if args.repeat_cold:
+            # Two full 4K commands plus 2,481 rows in the sparse-attention path.
+            ids, _ = build_exact_prompt(tok, 10674)
+            check_repeated_prefill(clu, ids, args.repeat_cold, args.chunk_sz)
+            return 0
 
         if args.profile_only:
             # Verify Fib AR vs SPEC exact parity first!

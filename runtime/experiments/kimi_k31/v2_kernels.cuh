@@ -155,12 +155,13 @@ __device__ __forceinline__ float block_sum_256(float v) {
   if ((threadIdx.x & 31) == 0)
     sm[w] = v;
   __syncthreads();
-  float out = (threadIdx.x < 8) ? sm[threadIdx.x] : 0.f;
-  out = warp_sum(out);
-  if (threadIdx.x == 0)
-    sm[0] = out;
+  // Every warp reads the same eight partials into registers. Finish all
+  // reads before a second reduction (e.g. indexer mean then variance) can
+  // overwrite sm[0]. Broadcast lane zero to preserve the original sum order.
+  const int lane = threadIdx.x & 31;
+  const float partial = lane < 8 ? sm[lane] : 0.f;
   __syncthreads();
-  return sm[0];
+  return __shfl_sync(0xffffffffu, warp_sum(partial), 0);
 }
 
 __device__ __forceinline__ float situ_act(float g, float u) {
