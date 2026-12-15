@@ -113,6 +113,13 @@ The completion log includes the admission sequence (`seq`), the prefix accepted 
 For a completed turn, `prompt - keep` counts the new suffix and `keep - cached` counts prefix
 tokens replayed by the engine. A small `cached` value alone does not establish a snapshot miss.
 
+OpenAI usage includes `prompt_tokens_details.cached_tokens`, taken from the engine's actual reuse count.
+For a text suffix of at least 1,024 tokens, the front can add one rollback point at a 16-row span or
+prefill command boundary just before the last prompt token. It preserves explicit boundaries, leaves
+media requests unchanged, and respects the 16-point wire limit. Appending text can retokenize the last
+word of the previous request. A hit at this extra point avoids replay from the first shared role.
+The gain depends on whether the modified tokens fall after the point and the snapshot is still resident.
+
 **Tiered Snapshot Pool (`MIRAGE_GLM53_SNAP_POLICY=tiered`)**: Opt-in per-slot partitioned snapshot pool
 (`2 Root + 6 Mark + 2 Tip = 10 entries/slot`, `20` entries total for `--slots 2`, `+669 MiB/rank` over
 the `legacy` 8-entry default). Each slot owns an isolated slice so heavy prefills on one slot never evict

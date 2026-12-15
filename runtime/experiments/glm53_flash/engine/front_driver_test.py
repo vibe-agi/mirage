@@ -835,7 +835,7 @@ SEQUENCE = [  # (path, body): sequential requests of every kind (the S = 1 basel
 ]
 
 
-async def run_sequence(fr):
+async def run_sequence(fr, check_cache=False):
     outs = []
     for path, body in SEQUENCE:
         st, hdr, p = await fr.call("POST", path, dict(body, model="fake"))
@@ -847,6 +847,9 @@ async def run_sequence(fr):
         else:
             c = p.content["choices"][0]
             usage = dict(p.content["usage"])
+            details = usage.pop("prompt_tokens_details", None)
+            if check_cache and len(outs) == 3:
+                expect(details == {"cached_tokens": 300}, "OpenAI usage includes the engine's 300 reused tokens")
             if body.get("stop"):  # the tokens that arrived before the cancel took effect: timing, in either front
                 del usage["completion_tokens"], usage["total_tokens"]
             outs.append((st, c.get("text") or c["message"].get("content"), c["finish_reason"], usage,
@@ -862,7 +865,7 @@ async def one_slot():
         expect(await fr.healthy(), "%s: front healthy" % tag)
         m, _ = await fr.metrics()
         expect(m.get("mirage:slots_total") == 1, "%s: an engine without max_active: 1 slot" % tag)
-        outs = await run_sequence(fr)
+        outs = await run_sequence(fr, check_cache=True)
         expect(all(o[0] == 200 for o in outs), "%s: every request 200" % tag)
         begins = eng.begins()
         expect(all(b["slot"] == 0 and not b["rejected"] for b in begins), "%s: every begin on slot 0" % tag)
@@ -1065,6 +1068,15 @@ async def driver_images():
 # ---------------------------------------------------------------------------------------------- 9. helpers
 def unit():
     mod = load(ARGS.front)
+    points = mod.rollback_points
+    expect(points([178, 16069], 179, 16070) == [16067, 16069], "tail edit before the assistant marker")
+    expect(points([178, 16069], 16069, 16070) == [16069], "no extra mark on replay")
+    expect(points([178, 16069], 179, 16070, media=True) == [16069], "no mark inside an image")
+    expect(points(range(1, 19), 0, 20000) == list(range(1, 17)), "preserve the point budget")
+    expect(points([], 0, 8193) == [4096], "aligned prompt falls back to the prior full command")
+    expect(points([101], 99, 500) == [101], "no extra split on a short edit")
+    expect(mod.openai_usage(16070, 16067, 4)["prompt_tokens_details"] == {"cached_tokens": 16067},
+           "report restored tokens rather than common prefix length")
     import random
     rng = random.Random(5)
     for _ in range(3000):

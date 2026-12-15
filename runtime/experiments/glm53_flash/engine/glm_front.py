@@ -247,6 +247,35 @@ def common_prefix(a, b, cap):
     return n
 
 
+def rollback_points(points, keep, end, *, media=False):
+    """Keep a replay point before the turn tip for long text append/edit pairs.
+
+    The engine already checkpoints end - 1. Appending to a message can
+    retokenize the last word just before that checkpoint. Use an existing
+    16-row span or command boundary without splitting a media sequence.
+    """
+    pts = sorted({p for p in points if keep <= p < end})[:16]
+    tip = end - 1
+    if media or len(pts) >= 16 or tip - keep < 1024:
+        return pts
+    chunk = keep + (tip - keep - 1) // PREFILL_TOKENS * PREFILL_TOKENS
+    previous = max((p for p in pts if p < tip), default=keep)
+    if tip - previous < 1024:
+        return pts
+    start = max(chunk, previous)
+    aligned = tip - (tip - start) % 16
+    point = aligned if start < aligned < tip else start
+    if point > keep and point not in pts:
+        pts.append(point)
+        pts.sort()
+    return pts
+
+
+def openai_usage(prompt_len, reused, generated):
+    return {"prompt_tokens": prompt_len, "completion_tokens": generated, "total_tokens": prompt_len + generated,
+            "prompt_tokens_details": {"cached_tokens": reused}}
+
+
 class EngineClient:
     """The cursor protocol (schema 3) over loopback TCP; blocking, used by one thread (the front's EngineDriver)."""
 
@@ -357,7 +386,7 @@ class EngineClient:
                    "max_new_tokens": max_new}
             if sampling is not None:
                 doc["sampling"] = sampling
-            pts = sorted({p for p in points if keep <= p < len(prompt)})[:16]
+            pts = rollback_points(points, keep, len(prompt), media=bool(media))
             if pts:
                 doc["rollback_points"] = pts
             self.send(doc)
@@ -1921,7 +1950,7 @@ def main():
         job = cur.job
         reused, steps, echo = done.get("reused", 0), done.get("forward_steps", 0), done.get("sampling")
         bump(cached=reused, steps=steps)
-        job.reused = reused  # before the terminal is queued: the Messages API's cache_read_input_tokens
+        job.reused = reused  # publish actual reuse to both APIs before the terminal is queued
         if job.sampling is not None and not sampling_echo_ok(job.sampling, echo):
             bump(sampling_mismatches=1)
             print("[front] sampling echo differs: sent %s, engine %s" % (job.sampling, echo), file=sys.stderr,
@@ -2226,7 +2255,7 @@ def main():
         gen = generate_text(job, stop_list(body), skip_special, eos)
 
         def usage(n):
-            return {"prompt_tokens": len(prompt), "completion_tokens": n, "total_tokens": len(prompt) + n}
+            return openai_usage(len(prompt), job.reused, n)
 
         if not stream:
             full, end = "", None
@@ -2351,8 +2380,7 @@ def main():
             return JSONResponse({"id": rid, "object": "text_completion", "created": created,
                                  "model": a.served_model_name,
                                  "choices": [{"index": 0, "text": text, "finish_reason": end[1], "logprobs": None}],
-                                 "usage": {"prompt_tokens": len(prompt), "completion_tokens": end[2],
-                                           "total_tokens": len(prompt) + end[2]}}, headers=headers)
+                                 "usage": openai_usage(len(prompt), job.reused, end[2])}, headers=headers)
 
         async def sse():
             try:
