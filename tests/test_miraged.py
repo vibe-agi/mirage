@@ -960,3 +960,53 @@ def test_rank_memory_and_atomic_recipe_registration(env):
     assert saved["admission"]["min_headroom_gib"] == 8.38
     assert saved["admission"]["per_rank_gib"][3]["drafter_gib"] == 5.20
     assert daemon.resolve_model_alias("kimi-k3.1-pro")[1]["recipe_id"] == "k31-test"
+
+
+def test_single_selected_active_alias_across_shared_recipe(env):
+    daemon, fake, _clock, cluster = env
+    daemon.jobs.start()
+    hosts = cluster["host_names"]
+    daemon.set_model_alias("custom-glm", "glm53-fp8", actor="studio")
+    daemon._active_recipe_override = "glm53-fp8"
+    for r, h in enumerate(hosts):
+        daemon.derivers[h].containers[f"glm-srv-r{r}"] = {"state": "running", "status": "running"}
+
+    # Canonical alias wins by default when multiple aliases share the active recipe.
+    ov = daemon.overview()
+    assert ov["active_alias"] == "glm-5.3-flash"
+    by_name = {a["alias"]: a for a in ov["model_aliases"]}
+    assert by_name["glm-5.3-flash"]["is_active"] is True and by_name["glm-5.3-flash"]["is_selected"] is True
+    assert by_name["custom-glm"]["is_active"] is True and by_name["custom-glm"]["is_selected"] is False
+
+    # Selecting the peer alias pointing to the already-running recipe does not launch a restart job.
+    res = daemon.set_model_alias("custom-glm", "glm53-fp8", activate=True, actor="studio")
+    assert res["job"] is None
+    assert daemon.overview()["active_alias"] == "custom-glm"
+    by_name = {a["alias"]: a for a in daemon.list_model_aliases()}
+    assert by_name["custom-glm"]["is_selected"] is True
+    assert by_name["glm-5.3-flash"]["is_selected"] is False
+
+    # Repointing the selected alias away falls back to the remaining active alias.
+    daemon.set_model_alias("custom-glm", "glm53-nvfp4-2x1m", activate=False, actor="studio")
+    assert daemon.overview()["active_alias"] == "glm-5.3-flash"
+
+    # Switching via activate_recipe(alias=...) records the exact chosen alias on completion,
+    # even when another alias targeting the same recipe sorts earlier alphabetically.
+    daemon.set_model_alias("a-nvfp4", "glm53-nvfp4-2x1m", activate=False, actor="studio")
+    daemon.set_model_alias("z-nvfp4", "glm53-nvfp4-2x1m", activate=False, actor="studio")
+    daemon._active_recipe_override = None
+    job = daemon.activate_recipe("glm53-nvfp4-2x1m", alias="z-nvfp4", actor="studio")
+    assert job["payload"]["alias"] == "z-nvfp4"
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        cur = daemon.jobs.get(job["job_id"])
+        if cur["state"] in ("succeeded", "failed"):
+            break
+        time.sleep(0.05)
+    assert daemon.jobs.get(job["job_id"])["state"] == "succeeded"
+    assert daemon.overview()["active_alias"] == "z-nvfp4"
+
+    # Deleting the selected alias falls back cleanly to the remaining alias on the active recipe.
+    daemon.delete_model_alias("z-nvfp4", actor="studio")
+    assert daemon.overview()["active_alias"] == "a-nvfp4"
+

@@ -359,6 +359,16 @@
     }
   }
 
+  const CANONICAL_BASE_ALIASES = new Set(["deepseek-v4.1-flash", "ergo", "glm-5.3-flash", "kimi-k3.1-pro"]);
+
+  function pickSingleAliasForRecipe(aliases, recipeId, preferredAlias) {
+    if (!recipeId) return null;
+    const matches = (aliases || []).filter((al) => al.recipe_id === recipeId).map((al) => al.alias).sort();
+    if (!matches.length) return null;
+    if (preferredAlias && matches.includes(preferredAlias)) return preferredAlias;
+    return matches.find((a) => CANONICAL_BASE_ALIASES.has(a)) || matches[0];
+  }
+
   // ==================== Overview ====================
 
   function renderOverview() {
@@ -385,15 +395,13 @@
         return target && isInstalledRecipe(target);
       })
       .sort((a, b) => a.alias.localeCompare(b.alias));
-    const aliasesByRecipe = new Map();
-    for (const al of baseAliases) {
-      const list = aliasesByRecipe.get(al.recipe_id) || [];
-      list.push(al.alias);
-      aliasesByRecipe.set(al.recipe_id, list);
-    }
-    const renderQuickBtn = ({ rid, titleName, subText, target, peerAliases, activeHint, isAlias }) => {
-      const isActive = Boolean(activeHint || rid === ov.active_recipe_id);
-      const isSwitching = Boolean(switchingRecipeId && rid === switchingRecipeId);
+    const selectedAlias = pickSingleAliasForRecipe(baseAliases, ov.active_recipe_id, ov.active_alias);
+    const switchingAlias = pickSingleAliasForRecipe(
+      baseAliases,
+      switchingRecipeId,
+      switchJob && switchJob.payload ? switchJob.payload.alias : null
+    );
+    const renderQuickBtn = ({ rid, titleName, subText, target, isActive, isSwitching, isSharedRunning, isAlias }) => {
       const admitted = !(target && target.admission && target.admission.admitted === false);
       const cls = [
         "quick-btn",
@@ -403,9 +411,9 @@
       const disabled = isActive || isSwitching || transitionBusy || !ov.control_enabled || !admitted;
       const tipLines = [titleName !== rid ? `${titleName} → ${rid}` : rid];
       if (target && target.label && target.label !== titleName) tipLines.push(target.label);
-      if (peerAliases.length) tipLines.push(`同指向 ${rid}: ${peerAliases.join(", ")}（共用同一运行实例）`);
       if (isSwitching) tipLines.push("状态: 切换中");
-      else if (isActive) tipLines.push(isAlias ? `状态: 已生效（目标 ${rid} 正在运行）` : "状态: 运行中");
+      else if (isActive) tipLines.push("状态: 运行中");
+      else if (isSharedRunning) tipLines.push(`状态: 已映射（与 ${selectedAlias || "当前项"} 共用运行中的 ${rid}，点击仅切换选中，不重启服务）`);
       else if (!admitted) tipLines.push("超出单卡内存上限，暂不可切换");
       else if (transitionBusy) tipLines.push("当前有切换或重启任务进行中");
       else if (!ov.control_enabled) tipLines.push("当前为只读模式");
@@ -417,20 +425,23 @@
       const tagHtml = isSwitching
         ? `<span class="qb-tag warn">切换中…</span>`
         : isActive
-          ? `<span class="qb-tag ok">${isAlias ? "已生效" : "运行中"}</span>`
+          ? `<span class="qb-tag ok">运行中</span>`
           : "";
-      return `<button class="${cls}" type="button" data-activate="${esc(rid)}" data-base-alias="${esc(titleName)}" title="${tipLines.map(esc).join("&#10;")}" ${isActive && !isSwitching ? 'aria-current="true"' : ""} ${disabled ? "disabled" : ""}><span class="qb-head">${dotHtml}<span class="qb-name">${esc(titleName)}</span>${tagHtml}</span><span class="qb-sub">${esc(subText)}</span></button>`;
+      return `<button class="${cls}" type="button" data-activate="${esc(rid)}" data-alias="${isAlias ? esc(titleName) : ""}" data-label="${esc(titleName)}" title="${tipLines.map(esc).join("&#10;")}" ${isActive && !isSwitching ? 'aria-current="true"' : ""} ${disabled ? "disabled" : ""}><span class="qb-head">${dotHtml}<span class="qb-name">${esc(titleName)}</span>${tagHtml}</span><span class="qb-sub">${esc(subText)}</span></button>`;
     };
     const quickListHtml = baseAliases.length
       ? baseAliases.map((al) => {
-          const peerAliases = (aliasesByRecipe.get(al.recipe_id) || []).filter((a) => a !== al.alias);
+          const isSwitching = Boolean(switchingAlias && al.alias === switchingAlias);
+          const isActive = Boolean(selectedAlias && al.alias === selectedAlias);
+          const isSharedRunning = Boolean(!isActive && !isSwitching && (al.is_active || al.recipe_id === ov.active_recipe_id));
           return renderQuickBtn({
             rid: al.recipe_id,
             titleName: al.alias,
             subText: al.recipe_id,
             target: recipeById.get(al.recipe_id),
-            peerAliases,
-            activeHint: al.is_active,
+            isActive,
+            isSwitching,
+            isSharedRunning,
             isAlias: true,
           });
         }).join("")
@@ -439,8 +450,9 @@
           titleName: r.label || r.recipe_id,
           subText: r.recipe_id,
           target: r,
-          peerAliases: [],
-          activeHint: false,
+          isActive: r.recipe_id === ov.active_recipe_id,
+          isSwitching: Boolean(switchingRecipeId && r.recipe_id === switchingRecipeId),
+          isSharedRunning: false,
           isAlias: false,
         })).join("") || `<span class="muted" style="align-self:center;font-size:12px">暂无可用模型</span>`;
     const quickActionsHtml = `
@@ -774,18 +786,16 @@
     let bodyHtml = "";
 
     if (state.modelsTab === "installed") {
-      const aliasPeersByRecipe = new Map();
-      for (const al of aliases) {
-        const list = aliasPeersByRecipe.get(al.recipe_id) || [];
-        list.push(al.alias);
-        aliasPeersByRecipe.set(al.recipe_id, list);
-      }
+      const selectedAlias = pickSingleAliasForRecipe(aliases, ov.active_recipe_id, ov.active_alias);
       const aliasRows = aliases.map((al) => {
         const selectedRid = state.dirtyAliases[al.alias] || al.recipe_id;
-        const peers = (aliasPeersByRecipe.get(al.recipe_id) || []).filter((a) => a !== al.alias);
-        const statusTitle = al.is_active
-          ? `目标版本 ${al.recipe_id} 正在运行，客户端可直接调用${peers.length ? `（与 ${peers.join(", ")} 共用同一实例）` : ""}`
-          : `目标版本 ${al.recipe_id} 当前未运行，调用将返回 404`;
+        const isSelected = Boolean(selectedAlias && al.alias === selectedAlias);
+        const isSharedRunning = Boolean(al.is_active && !isSelected);
+        const statusTitle = isSelected
+          ? `当前选中；目标版本 ${al.recipe_id} 正在运行，客户端可直接调用`
+          : isSharedRunning
+            ? `目标版本 ${al.recipe_id} 正在运行（与 ${selectedAlias || "当前项"} 共用），网关仍可调用；点击「切换上线」仅切换当前选中项，不重启`
+            : `目标版本 ${al.recipe_id} 当前未运行，调用将返回 404`;
         const opts = installedRecipes.map((r) => {
           const rp = r.runtime_profile || {};
           return `<option value="${esc(r.recipe_id)}" ${r.recipe_id === selectedRid ? "selected" : ""}>${esc(r.recipe_id)} — ${esc(r.label)} (${fmtCtx(rp.max_context)} ctx)</option>`;
@@ -804,8 +814,8 @@
               <div class="mono sub-text" title="${esc(al.served_model || "")}">${esc(al.served_model || "—")}</div>
             </td>
             <td style="white-space:nowrap">
-              <span class="pill ${al.is_active ? "ok" : ""}" title="${esc(statusTitle)}">${al.is_active ? "已生效" : "已映射"}</span>
-              ${peers.length ? `<div class="sub-text" title="${esc(`同指向 ${al.recipe_id}: ${peers.join(", ")}`)}">共用同一实例</div>` : ""}
+              <span class="pill ${isSelected ? "ok" : ""}" title="${esc(statusTitle)}">${isSelected ? "运行中" : "已映射"}</span>
+              ${isSharedRunning ? `<div class="sub-text" title="${esc(statusTitle)}">共用当前实例</div>` : ""}
             </td>
             <td style="white-space:nowrap">
               <button class="btn btn-sm" type="button" data-alias-save="${esc(al.alias)}">保存</button>
@@ -1944,22 +1954,26 @@
 
   // ==================== Actions ====================
 
-  async function activateRecipe(rid, btn, displayLabel) {
+  async function activateRecipe(rid, btn, displayLabel, aliasName) {
     if (!rid || state.switchInFlight) return;
     const ov = state.overview || {};
     if ((ov.active_jobs || []).some((j) => j.kind === "recipe_switch" || j.kind === "kv_maintenance_restart")) {
       toast("当前已有模型切换或重启任务进行中", "warn");
       return;
     }
-    const target = (ov.recipes || []).find((r) => r.recipe_id === rid);
-    if (target && target.admission && target.admission.admitted === false) {
-      toast("该配方超出单卡内存上限，暂不可切换", "err");
-      return;
+    const alias = String(aliasName || "").trim();
+    const isSameRunningAlias = Boolean(alias && rid === ov.active_recipe_id);
+    if (!isSameRunningAlias) {
+      const target = (ov.recipes || []).find((r) => r.recipe_id === rid);
+      if (target && target.admission && target.admission.admitted === false) {
+        toast("该配方超出单卡内存上限，暂不可切换", "err");
+        return;
+      }
+      const typical = target && target.deploy && Number(target.deploy.typical_start_s);
+      const eta = Number.isFinite(typical) && typical > 0 ? `约 ${Math.round(typical)} 秒` : "约 45–90 秒";
+      const name = displayLabel && displayLabel !== rid ? `${displayLabel} (${rid})` : rid;
+      if (!confirm(`确认切换到模型 ${name}？切换期间服务预计中断 ${eta}。`)) return;
     }
-    const typical = target && target.deploy && Number(target.deploy.typical_start_s);
-    const eta = Number.isFinite(typical) && typical > 0 ? `约 ${Math.round(typical)} 秒` : "约 45–90 秒";
-    const name = displayLabel && displayLabel !== rid ? `${displayLabel} (${rid})` : rid;
-    if (!confirm(`确认切换到模型 ${name}？切换期间服务预计中断 ${eta}。`)) return;
 
     const isQuick = Boolean(btn && btn.classList.contains("quick-btn"));
     const prevHtml = isQuick ? btn.innerHTML : "";
@@ -1973,14 +1987,22 @@
       if (w > 0) btn.style.minWidth = `${Math.ceil(w)}px`;
       btn.classList.add("is-switching");
       const sub = btn.querySelector(".qb-sub");
-      if (sub) sub.textContent = "正在提交切换…";
+      if (sub) sub.textContent = isSameRunningAlias ? "正在切换选中…" : "正在提交切换…";
       siblings.forEach((b) => { b.disabled = true; });
     }
     state.switchInFlight = true;
     try {
       await withBusy(btn, isQuick ? null : "切换中…", async () => {
         try {
-          const res = await apiWrite("POST", `/api/recipes/${encodeURIComponent(rid)}/activate`, { actor: "studio" });
+          if (isSameRunningAlias) {
+            const res = await apiWrite("PUT", `/api/aliases/${encodeURIComponent(alias)}`, { recipe_id: rid, actor: "studio", activate: true });
+            toast(res.job ? `已提交切换任务 ${res.job.job_id}` : `已切换为 ${alias}（共用当前运行中的 ${rid}，无需重启）`, "ok");
+            if (res.job) state.selectedJobId = res.job.job_id;
+            await refreshAll({ forceRender: true });
+            return;
+          }
+          const body = alias ? { actor: "studio", alias } : { actor: "studio" };
+          const res = await apiWrite("POST", `/api/recipes/${encodeURIComponent(rid)}/activate`, body);
           toast(`已提交切换任务 ${res.job.job_id}`, "ok");
           state.selectedJobId = res.job.job_id;
           await refreshAll({ forceRender: true });
@@ -1988,9 +2010,11 @@
           if (String(err.message).includes("in flight")) {
             if (confirm("当前有请求正在处理中，是否强制切换模型？")) {
               try {
-                const res = await apiWrite("POST", `/api/recipes/${encodeURIComponent(rid)}/activate`, { actor: "studio", force: true });
-                toast(`已强制提交切换任务 ${res.job.job_id}`, "warn");
-                state.selectedJobId = res.job.job_id;
+                const res = isSameRunningAlias
+                  ? await apiWrite("PUT", `/api/aliases/${encodeURIComponent(alias)}`, { recipe_id: rid, actor: "studio", activate: true, force: true })
+                  : await apiWrite("POST", `/api/recipes/${encodeURIComponent(rid)}/activate`, alias ? { actor: "studio", alias, force: true } : { actor: "studio", force: true });
+                toast(res.job ? `已强制提交切换任务 ${res.job.job_id}` : `已切换为 ${alias}（无需重启）`, "warn");
+                if (res.job) state.selectedJobId = res.job.job_id;
                 await refreshAll({ forceRender: true });
               } catch (e2) { toast(`切换失败: ${e2.message}`, "err"); }
             }
@@ -2018,7 +2042,7 @@
     document.querySelectorAll("#view-overview [data-activate]").forEach((btn) => {
       btn.onclick = () => {
         if (btn.disabled || btn.classList.contains("is-active")) return;
-        activateRecipe(btn.dataset.activate, btn, btn.dataset.baseAlias || "");
+        activateRecipe(btn.dataset.activate, btn, btn.dataset.label || "", btn.dataset.alias || "");
       };
     });
     const viewJobBtn = $("#btn-view-transition-job");
@@ -2170,7 +2194,7 @@
         try {
           const res = await apiWrite("PUT", `/api/aliases/${encodeURIComponent(alias)}`, { recipe_id: sel.value, actor: "studio", activate: true });
           delete state.dirtyAliases[alias];
-          toast(res.job ? `已映射并提交切换 (${res.job.job_id})` : `已映射 ${alias} → ${sel.value}（当前已在线）`, "ok");
+          toast(res.job ? `已映射并提交切换 (${res.job.job_id})` : `已切换为 ${alias} → ${sel.value}（目标已在线，无需重启）`, "ok");
           await refreshAll({ forceRender: true });
         } catch (e) {
           if (String(e.message).includes("in flight")) {

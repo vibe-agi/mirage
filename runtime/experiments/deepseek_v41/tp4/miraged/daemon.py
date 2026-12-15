@@ -793,6 +793,7 @@ class MirageDaemon:
         force: bool = False,
         override_admission: bool = False,
         actor: str = "operator",
+        alias: str | None = None,
     ) -> dict[str, Any]:
         """Validate Rule-H admission + in-flight requests and submit an atomic `recipe_switch` GPU job."""
         rcp = self._validate_activate_recipe(
@@ -800,6 +801,14 @@ class MirageDaemon:
             force=force,
             override_admission=override_admission,
         )
+        payload: dict[str, Any] = {
+            "recipe_id": recipe_id,
+            "force": force,
+            "override_admission": override_admission,
+        }
+        alias_name = str(alias or "").strip()
+        if alias_name:
+            payload["alias"] = alias_name
 
         return self.jobs.submit(
             kind="recipe_switch",
@@ -808,7 +817,7 @@ class MirageDaemon:
             requires_gpu=True,
             priority=KIND_PRIORITY["OPERATOR_SWITCH"],
             steps=["preflight", "stop", "reclaim", "start", "wait"],
-            payload={"recipe_id": recipe_id, "force": force, "override_admission": override_admission},
+            payload=payload,
             actor=actor,
         )
 
@@ -860,6 +869,7 @@ class MirageDaemon:
         self._sync_live_states_after_switch(all_recipes)
         self._active_recipe_override = None if self.collect else recipe_id
         self.leases.set_desired_serving(recipe_id, actor=job["created_by"], reason=f"activated via {job['job_id']}")
+        self._set_active_alias(str((job.get("payload") or {}).get("alias") or "").strip() or None, expected_recipe_id=recipe_id)
         try:
             self.refresh_kv_cache_status()
         except Exception:
@@ -1567,11 +1577,46 @@ class MirageDaemon:
             self.store.set_meta("model_aliases_v1", seeded)
         return seeded
 
+    _CANONICAL_BASE_ALIASES = frozenset({"deepseek-v4.1-flash", "ergo", "glm-5.3-flash", "kimi-k3.1-pro"})
+
+    def _set_active_alias(self, alias: str | None, *, expected_recipe_id: str | None = None) -> None:
+        name = str(alias or "").strip() or None
+        with self._lock:
+            if name is not None:
+                entry = self._raw_aliases().get(name)
+                if entry is None or (expected_recipe_id and str(entry.get("recipe_id") or "") != expected_recipe_id):
+                    name = None
+            self.store.set_meta("active_model_alias_v1", name)
+
+    def resolve_active_alias(
+        self,
+        active_id: str | None,
+        *,
+        raw: dict[str, dict[str, Any]] | None = None,
+    ) -> str | None:
+        if not active_id:
+            return None
+        aliases = raw if raw is not None else self._raw_aliases()
+        matches = sorted(
+            name for name, entry in aliases.items()
+            if str(entry.get("recipe_id") or "") == active_id
+        )
+        if not matches:
+            return None
+        stored = self.store.get_meta("active_model_alias_v1", None)
+        if isinstance(stored, str) and stored in matches:
+            return stored
+        for name in matches:
+            if name in self._CANONICAL_BASE_ALIASES:
+                return name
+        return matches[0]
+
     def list_model_aliases(self) -> list[dict[str, Any]]:
         raw = self._raw_aliases()
         recipes = {r["recipe_id"]: r for r in self.models.list_recipes()}
         active_rcp = self.detect_active_recipe()
         active_id = active_rcp["recipe_id"] if active_rcp else None
+        selected_alias = self.resolve_active_alias(active_id, raw=raw)
         out: list[dict[str, Any]] = []
         for alias_name, entry in sorted(raw.items()):
             rid = str(entry.get("recipe_id") or "")
@@ -1589,6 +1634,7 @@ class MirageDaemon:
                 "quant": str(rprof.get("quant") or rprof.get("format") or ""),
                 "max_context": rprof.get("max_context"),
                 "is_active": bool(active_id and rid == active_id),
+                "is_selected": bool(selected_alias and alias_name == selected_alias),
             })
         return out
 
@@ -1653,6 +1699,8 @@ class MirageDaemon:
             deleted_raw = self.store.get_meta("model_aliases_deleted_v1", [])
             if isinstance(deleted_raw, list) and name in deleted_raw:
                 self.store.set_meta("model_aliases_deleted_v1", [x for x in deleted_raw if x != name])
+            if activate and not need_switch:
+                self.store.set_meta("active_model_alias_v1", name)
         self.store.audit(
             actor=actor,
             action="model_alias_set",
@@ -1665,7 +1713,7 @@ class MirageDaemon:
         self.events.publish("alias.updated", {"alias": name, "recipe_id": rid})
         job: dict[str, Any] | None = None
         if need_switch:
-            job = self.activate_recipe(rid, actor=actor, force=force)
+            job = self.activate_recipe(rid, actor=actor, force=force, alias=name)
         item = next((a for a in self.list_model_aliases() if a["alias"] == name), raw[name])
         return {"alias": item, "job": job}
 
@@ -1682,6 +1730,8 @@ class MirageDaemon:
             if name not in deleted:
                 deleted.append(name)
                 self.store.set_meta("model_aliases_deleted_v1", deleted)
+            if self.store.get_meta("active_model_alias_v1", None) == name:
+                self.store.set_meta("active_model_alias_v1", None)
         self.store.audit(
             actor=actor,
             action="model_alias_delete",
@@ -2053,11 +2103,15 @@ class MirageDaemon:
 
         usage_24h_summary = _summary_with_cost(now - 86400.0)
         usage_all_summary = _summary_with_cost(0.0)
+        active_id = active_rcp["recipe_id"] if active_rcp else None
+        model_aliases = self.list_model_aliases()
+        selected_alias = next((a["alias"] for a in model_aliases if a.get("is_selected")), None)
         return {
             "ts": now,
             "cluster": {"name": self.cluster["name"], "frontend": self.cluster["frontend"], "hosts": self.cluster["host_names"]},
             "control_enabled": self.control_enabled,
-            "active_recipe_id": active_rcp["recipe_id"] if active_rcp else None,
+            "active_recipe_id": active_id,
+            "active_alias": selected_alias,
             "desired_serving": self.leases.get_desired_serving(),
             "health": self.health.latest,
             "gateway": self.gateway_status(),
@@ -2065,7 +2119,7 @@ class MirageDaemon:
             "disk_endurance": self.store.disk_endurance_status(),
             "usage_24h": usage_24h_summary,
             "usage_all_time": usage_all_summary,
-            "model_aliases": self.list_model_aliases(),
+            "model_aliases": model_aliases,
             "pricing": pricing_map,
             "cny_rate": cny_rate,
             "idle_minutes": round(self.health.idle_minutes(now), 2),

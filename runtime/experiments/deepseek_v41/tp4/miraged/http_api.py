@@ -460,6 +460,7 @@ def make_handler(daemon: MirageDaemon):
                     force=bool(body.get("force", False)),
                     override_admission=bool(body.get("override_admission", False)),
                     actor=body.get("actor", "operator"),
+                    alias=body.get("alias"),
                 )
                 return 202, {"job": job}
 
