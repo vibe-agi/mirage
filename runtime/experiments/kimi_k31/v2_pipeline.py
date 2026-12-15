@@ -238,6 +238,12 @@ class V2Pipeline(Pipeline):
                 start = len(self.history)
                 end = min(target, start + V2_PREFILL_CHUNK)
                 self.forward(prompt[start:end], False)
+                # A tail edit can invalidate the last few template tokens.
+                # Reuse a natural chunk end only when we can also retain the
+                # prompt tip and completed reply without evicting anything.
+                if (finish and target == point and 0 < point - end <= V2_PREFILL_CHUNK
+                        and len(self.checkpoints) + 3 <= self.slots):
+                    self.save()
                 if progress:
                     progress(end)
             if finish or target < point:

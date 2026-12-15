@@ -841,6 +841,35 @@ class V2Checks(unittest.TestCase):
         self.assertEqual(self.model.history[-1], 10)
         self.assertTrue(any(c.startswith("A 10 1 -1") for c in self.model.stages[0].commands))
 
+    def test_v2_tail_edit_uses_spare_slot_without_splitting_prefill(self):
+        m = self.model
+        prompt = [10] * 16384
+
+        def turn(ids):
+            keep, logits = m.prefill(ids)
+            m.greedy_step(logits.index(max(logits)))
+            m.save()
+            return keep
+
+        self.assertEqual(turn(prompt), 0)
+        self.assertEqual(set(m.checkpoints), {12288, 16383, 16385})
+        self.assertEqual(
+            [c.split()[2] for c in m.stages[0].commands if c.startswith("P ")],
+            ["4096", "4096", "4096", "4095"],
+        )
+        self.assertEqual(turn(prompt), 16383)
+        self.assertEqual(turn(prompt[:-4] + [20] * 10), 12288)
+        self.assertEqual([s.pos for s in m.stages], [16391] * 4)
+        self.assertEqual(m.disk_writes, 0)
+
+    def test_v2_tail_edit_leaves_root_and_turn_slots_alone(self):
+        m = self.model
+        m.prefill([10] * 16384, marks=[2048])
+        m.greedy_step(11)
+        m.save()
+        self.assertEqual(set(m.checkpoints), {2048, 16383, 16385})
+        self.assertEqual(sum(c.startswith("S ") for c in m.stages[0].commands), 3)
+
     def test_v2_prefix_cache_disk_hit_and_recovery(self):
         self.model.prefix_key = hashlib.sha256(b"v2-fixture")
         prompt = [5] * 1400
