@@ -17,6 +17,7 @@
     // Overview
     rangeHours: 1,
     showAllCharts: false,
+    switchInFlight: false,
 
     // Models
     modelsTab: "installed",
@@ -223,12 +224,17 @@
 
   async function withBusy(btn, busyLabel, fn) {
     if (btn && btn.dataset.busy === "1") return;
-    const prevText = btn ? btn.textContent : "";
+    const prevHtml = btn ? btn.innerHTML : "";
     const prevDisabled = btn ? btn.disabled : false;
+    const prevMinWidth = btn ? btn.style.minWidth : "";
     if (btn) {
       btn.dataset.busy = "1";
       btn.disabled = true;
-      if (busyLabel) btn.textContent = busyLabel;
+      if (busyLabel) {
+        const w = btn.getBoundingClientRect().width;
+        if (w > 0) btn.style.minWidth = `${Math.ceil(w)}px`;
+        btn.textContent = busyLabel;
+      }
     }
     try {
       return await fn();
@@ -236,7 +242,8 @@
       if (btn && btn.isConnected) {
         delete btn.dataset.busy;
         btn.disabled = prevDisabled;
-        btn.textContent = prevText;
+        btn.style.minWidth = prevMinWidth;
+        if (busyLabel) btn.innerHTML = prevHtml;
       }
     }
   }
@@ -363,22 +370,88 @@
     const kv = ov.kv_cache || {};
     const activeJobs = ov.active_jobs || [];
     const desired = ov.desired_serving ? ov.desired_serving.recipe_id : null;
-    const kvJobsBusy = activeJobs.some((j) => j.kind === "kv_maintenance_restart" || j.kind === "recipe_switch");
+    const switchJob = activeJobs.find((j) => j.kind === "recipe_switch") || null;
+    const kvRestartJob = activeJobs.find((j) => j.kind === "kv_maintenance_restart") || null;
+    const transitionJob = switchJob || kvRestartJob;
+    const transitionBusy = Boolean(transitionJob);
+    const switchingRecipeId = switchJob
+      ? (switchJob.recipe_id || (switchJob.payload && switchJob.payload.recipe_id) || null)
+      : null;
 
+    const canonicalAliases = new Set(["deepseek-v4.1-flash", "ergo", "glm-5.3-flash", "kimi-k3.1-pro"]);
     const recipeById = new Map((ov.recipes || []).map((r) => [r.recipe_id, r]));
-    const baseAliases = (ov.model_aliases || []).filter((al) => {
+    const quickGroups = new Map();
+    for (const al of (ov.model_aliases || [])) {
       const target = recipeById.get(al.recipe_id);
-      return target && isInstalledRecipe(target);
-    });
-    const quickBtns = baseAliases.length
-      ? baseAliases.map((al) => {
-          const active = Boolean(al.is_active || al.recipe_id === ov.active_recipe_id);
-          return `<button class="btn ${active ? "primary" : ""}" type="button" data-activate="${esc(al.recipe_id)}" title="${esc(al.alias)} → ${esc(al.recipe_id)}" ${active || !ov.control_enabled ? "disabled" : ""}><span class="mono">${esc(al.alias)}</span><span class="muted" style="font-size:11px;margin-left:5px;color:${active ? "rgba(255,255,255,.8)" : "var(--muted)"}">→ ${esc(al.recipe_id)}</span></button>`;
-        }).join("") + `<button class="btn" type="button" id="btn-open-alias-map" style="margin-left:auto">配置映射 →</button>`
-      : (ov.recipes || []).filter(isInstalledRecipe).map((r) => {
-          const active = r.recipe_id === ov.active_recipe_id;
-          return `<button class="btn ${active ? "primary" : ""}" type="button" data-activate="${esc(r.recipe_id)}" ${active || !ov.control_enabled ? "disabled" : ""}>${esc(r.label)}</button>`;
-        }).join("");
+      if (!target || !isInstalledRecipe(target)) continue;
+      let grp = quickGroups.get(al.recipe_id);
+      if (!grp) {
+        grp = { recipe_id: al.recipe_id, target, aliases: [], primary: al };
+        quickGroups.set(al.recipe_id, grp);
+      }
+      grp.aliases.push(al.alias);
+      if (canonicalAliases.has(al.alias) && !canonicalAliases.has(grp.primary.alias)) {
+        grp.primary = al;
+      }
+    }
+    const quickItems = Array.from(quickGroups.values()).sort((a, b) =>
+      a.primary.alias.localeCompare(b.primary.alias)
+    );
+    const renderQuickBtn = ({ rid, titleName, subText, target, extraAliases, activeHint }) => {
+      const isActive = Boolean(activeHint || rid === ov.active_recipe_id);
+      const isSwitching = Boolean(switchingRecipeId && rid === switchingRecipeId);
+      const admitted = !(target && target.admission && target.admission.admitted === false);
+      const cls = [
+        "quick-btn",
+        isSwitching ? "is-switching" : isActive ? "is-active" : "",
+        !admitted ? "is-blocked" : "",
+      ].filter(Boolean).join(" ");
+      const disabled = isActive || isSwitching || transitionBusy || !ov.control_enabled || !admitted;
+      const tipLines = [titleName !== rid ? `${titleName} → ${rid}` : rid];
+      if (target && target.label && target.label !== titleName) tipLines.push(target.label);
+      if (extraAliases.length) tipLines.push(`关联别名: ${[titleName, ...extraAliases].join(", ")}`);
+      if (isSwitching) tipLines.push("状态: 切换中");
+      else if (isActive) tipLines.push("状态: 运行中");
+      else if (!admitted) tipLines.push("超出单卡内存上限，暂不可切换");
+      else if (transitionBusy) tipLines.push("当前有切换或重启任务进行中");
+      else if (!ov.control_enabled) tipLines.push("当前为只读模式");
+      const dotHtml = isSwitching
+        ? `<span class="qb-dot warn" aria-hidden="true"></span>`
+        : isActive
+          ? `<span class="qb-dot ok" aria-hidden="true"></span>`
+          : "";
+      const extraHtml = extraAliases.length ? `<span class="qb-extra">+${extraAliases.length}</span>` : "";
+      const tagHtml = isSwitching
+        ? `<span class="qb-tag warn">切换中…</span>`
+        : isActive
+          ? `<span class="qb-tag ok">运行中</span>`
+          : "";
+      return `<button class="${cls}" type="button" data-activate="${esc(rid)}" data-base-alias="${esc(titleName)}" title="${tipLines.map(esc).join("&#10;")}" ${isActive && !isSwitching ? 'aria-current="true"' : ""} ${disabled ? "disabled" : ""}><span class="qb-head">${dotHtml}<span class="qb-name">${esc(titleName)}</span>${extraHtml}${tagHtml}</span><span class="qb-sub">${esc(subText)}</span></button>`;
+    };
+    const quickListHtml = quickItems.length
+      ? quickItems.map((grp) => {
+          const primaryAlias = grp.primary.alias;
+          const extraAliases = grp.aliases.filter((a) => a !== primaryAlias);
+          return renderQuickBtn({
+            rid: grp.recipe_id,
+            titleName: primaryAlias,
+            subText: grp.recipe_id,
+            target: grp.target,
+            extraAliases,
+            activeHint: grp.primary.is_active,
+          });
+        }).join("")
+      : (ov.recipes || []).filter(isInstalledRecipe).map((r) => renderQuickBtn({
+          rid: r.recipe_id,
+          titleName: r.label || r.recipe_id,
+          subText: r.recipe_id,
+          target: r,
+          extraAliases: [],
+          activeHint: false,
+        })).join("") || `<span class="muted">暂无可用模型</span>`;
+    const quickActionsHtml = `
+      ${transitionJob ? `<button class="btn btn-sm warn" type="button" id="btn-view-transition-job" data-job-id="${esc(transitionJob.job_id)}">查看进度</button>` : ""}
+      <button class="btn btn-sm ghost" type="button" id="btn-open-alias-map">管理映射</button>`;
 
     const kvStatusPill = kv.enabled
       ? (kv.pending > 0 ? `<span class="pill warn">落盘中 (${esc(kv.pending)})</span>` : `<span class="pill ok">已开启</span>`)
@@ -395,8 +468,8 @@
           <span>${kvInfoText}</span>
         </div>
         <div class="kv-strip-actions">
-          <button class="btn btn-sm" type="button" id="btn-kv-maint-restart" ${!ov.control_enabled || !ov.active_recipe_id || !kv.ready_for_restart || kvJobsBusy ? "disabled" : ""}>${kvJobsBusy ? "重启中…" : "保留上下文重启"}</button>
-          ${showCleanup ? `<button class="btn btn-sm warn" type="button" id="btn-kv-cleanup" ${!ov.control_enabled || !kv.can_cleanup_stale || kvJobsBusy ? "disabled" : ""}>清理无索引缓存 (${fmtDisk(kv.stale_disk_gib_cluster)})</button>` : ""}
+          <button class="btn btn-sm" type="button" id="btn-kv-maint-restart" ${!ov.control_enabled || !ov.active_recipe_id || !kv.ready_for_restart || transitionBusy ? "disabled" : ""}>${kvRestartJob ? "重启中…" : "保留上下文重启"}</button>
+          ${showCleanup ? `<button class="btn btn-sm warn" type="button" id="btn-kv-cleanup" ${!ov.control_enabled || !kv.can_cleanup_stale || transitionBusy ? "disabled" : ""}>清理无索引缓存 (${fmtDisk(kv.stale_disk_gib_cluster)})</button>` : ""}
           <button class="btn btn-sm" type="button" id="btn-kv-refresh">刷新</button>
         </div>
       </div>` : "";
@@ -507,7 +580,8 @@
         </div>
         <div class="quick-switch">
           <span class="quick-switch-label">快速切换</span>
-          ${quickBtns}
+          <div class="quick-switch-list">${quickListHtml}</div>
+          <div class="quick-switch-actions">${quickActionsHtml}</div>
         </div>
         ${kvStripHtml}
       </div>
@@ -1865,39 +1939,96 @@
 
   // ==================== Actions ====================
 
-  async function activateRecipe(rid, btn) {
-    await withBusy(btn, "切换中…", async () => {
-      try {
-        const res = await apiWrite("POST", `/api/recipes/${encodeURIComponent(rid)}/activate`, { actor: "studio" });
-        toast(`已提交切换任务 ${res.job.job_id}`, "ok");
-        state.selectedJobId = res.job.job_id;
-        await refreshAll({ forceRender: true });
-      } catch (err) {
-        if (String(err.message).includes("in flight")) {
-          if (confirm("当前有请求正在处理中，是否强制切换模型？")) {
-            try {
-              const res = await apiWrite("POST", `/api/recipes/${encodeURIComponent(rid)}/activate`, { actor: "studio", force: true });
-              toast(`已强制提交切换任务 ${res.job.job_id}`, "warn");
-              state.selectedJobId = res.job.job_id;
-              await refreshAll({ forceRender: true });
-            } catch (e2) { toast(`切换失败: ${e2.message}`, "err"); }
+  async function activateRecipe(rid, btn, displayLabel) {
+    if (!rid || state.switchInFlight) return;
+    const ov = state.overview || {};
+    if ((ov.active_jobs || []).some((j) => j.kind === "recipe_switch" || j.kind === "kv_maintenance_restart")) {
+      toast("当前已有模型切换或重启任务进行中", "warn");
+      return;
+    }
+    const target = (ov.recipes || []).find((r) => r.recipe_id === rid);
+    if (target && target.admission && target.admission.admitted === false) {
+      toast("该配方超出单卡内存上限，暂不可切换", "err");
+      return;
+    }
+    const typical = target && target.deploy && Number(target.deploy.typical_start_s);
+    const eta = Number.isFinite(typical) && typical > 0 ? `约 ${Math.round(typical)} 秒` : "约 45–90 秒";
+    const name = displayLabel && displayLabel !== rid ? `${displayLabel} (${rid})` : rid;
+    if (!confirm(`确认切换到模型 ${name}？切换期间服务预计中断 ${eta}。`)) return;
+
+    const isQuick = Boolean(btn && btn.classList.contains("quick-btn"));
+    const prevHtml = isQuick ? btn.innerHTML : "";
+    const prevMinW = isQuick ? btn.style.minWidth : "";
+    const siblings = isQuick
+      ? Array.from(document.querySelectorAll("#view-overview .quick-btn")).filter((b) => b !== btn)
+      : [];
+    const prevSiblingDisabled = new Map(siblings.map((b) => [b, b.disabled]));
+    if (isQuick) {
+      const w = btn.getBoundingClientRect().width;
+      if (w > 0) btn.style.minWidth = `${Math.ceil(w)}px`;
+      btn.classList.add("is-switching");
+      const sub = btn.querySelector(".qb-sub");
+      if (sub) sub.textContent = "正在提交切换…";
+      siblings.forEach((b) => { b.disabled = true; });
+    }
+    state.switchInFlight = true;
+    try {
+      await withBusy(btn, isQuick ? null : "切换中…", async () => {
+        try {
+          const res = await apiWrite("POST", `/api/recipes/${encodeURIComponent(rid)}/activate`, { actor: "studio" });
+          toast(`已提交切换任务 ${res.job.job_id}`, "ok");
+          state.selectedJobId = res.job.job_id;
+          await refreshAll({ forceRender: true });
+        } catch (err) {
+          if (String(err.message).includes("in flight")) {
+            if (confirm("当前有请求正在处理中，是否强制切换模型？")) {
+              try {
+                const res = await apiWrite("POST", `/api/recipes/${encodeURIComponent(rid)}/activate`, { actor: "studio", force: true });
+                toast(`已强制提交切换任务 ${res.job.job_id}`, "warn");
+                state.selectedJobId = res.job.job_id;
+                await refreshAll({ forceRender: true });
+              } catch (e2) { toast(`切换失败: ${e2.message}`, "err"); }
+            }
+          } else {
+            toast(`切换失败: ${err.message}`, "err");
           }
-        } else {
-          toast(`切换失败: ${err.message}`, "err");
+        }
+      });
+    } finally {
+      state.switchInFlight = false;
+      if (isQuick) {
+        siblings.forEach((b) => {
+          if (b.isConnected) b.disabled = Boolean(prevSiblingDisabled.get(b));
+        });
+        if (btn.isConnected) {
+          btn.classList.remove("is-switching");
+          btn.style.minWidth = prevMinW;
+          btn.innerHTML = prevHtml;
         }
       }
-    });
+    }
   }
 
   function bindOverviewActions() {
     document.querySelectorAll("#view-overview [data-activate]").forEach((btn) => {
-      btn.onclick = () => activateRecipe(btn.dataset.activate, btn);
+      btn.onclick = () => {
+        if (btn.disabled || btn.classList.contains("is-active")) return;
+        activateRecipe(btn.dataset.activate, btn, btn.dataset.baseAlias || "");
+      };
     });
+    const viewJobBtn = $("#btn-view-transition-job");
+    if (viewJobBtn) {
+      viewJobBtn.onclick = () => {
+        if (viewJobBtn.dataset.jobId) state.selectedJobId = viewJobBtn.dataset.jobId;
+        switchView("jobs");
+      };
+    }
     const mapBtn = $("#btn-open-alias-map");
     if (mapBtn) {
       mapBtn.onclick = () => {
         state.modelsTab = "installed";
         switchView("models");
+        window.scrollTo({ top: 0, behavior: "smooth" });
       };
     }
     const kvRestartBtn = $("#btn-kv-maint-restart");
@@ -2832,6 +2963,8 @@
       if (state.view !== activeView) return;
       const hasDirtyView = (
         isUserEditingActiveView() ||
+        Boolean(state.switchInFlight) ||
+        Boolean($(`#view-${state.view} [data-busy="1"]`)) ||
         (state.view === "usage" && state.dirtyPricing) ||
         (state.view === "models" && Object.keys(state.dirtyAliases).length > 0) ||
         (state.view === "evolution" && state.dirtyEvoPolicy)
