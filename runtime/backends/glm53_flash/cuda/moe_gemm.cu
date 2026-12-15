@@ -33,6 +33,16 @@ using mirage::cuda_core::bf16r;
 using mirage::cuda_core::ld_l2_v4;
 using mirage::cuda_core::mma_e4m3;
 __device__ __forceinline__ uint4 load_stream(const void* p) { return mirage::cuda_core::ld_stream_v4<0>(p); }
+__device__ __forceinline__ void st_stream_f2(float* p, float a, float b) {
+  asm volatile("st.global.cs.v2.f32 [%0], {%1, %2};\n" :: "l"(p), "f"(a), "f"(b) : "memory");
+}
+__device__ __forceinline__ float4 ld_stream_f4(const float* p) {
+  float4 r;
+  asm("ld.global.cs.v4.f32 {%0, %1, %2, %3}, [%4];\n"
+      : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w)
+      : "l"(p));
+  return r;
+}
 __device__ __forceinline__ unsigned char e4m3_rn(float v) {
   unsigned short pair;
   asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;\n" : "=h"(pair) : "f"(0.0f), "f"(v));
@@ -551,6 +561,134 @@ __global__ void __launch_bounds__(kQsWarps * 32) gg_gate_up_eloop(
   }
 }
 
+// --------------------------------------------- Prefill #3: Pre-quantized E4M3 activations (collapse != 0, bit-exact)
+// Quantizes x[rows][hidden] BF16 -> xq[rows][hidden] E4M3 ONCE per chunk using scales[6 * experts + 0] (the single
+// layer-wide in_gate == in_up scale when collapse != 0), matching quant_row32's exact BF16->FP32->*inv->E4M3 chain.
+__global__ void gg_prequant_x_single(const __nv_bfloat16* __restrict__ x, long long elems8,
+                                     const float* __restrict__ scales, int experts, std::uint8_t* __restrict__ xq) {
+  glm53_pdl::wait();
+  const long long idx8 = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx8 >= elems8) return;
+  const float inv = 1.0f / scales[6 * experts + 0];
+  const uint4 raw = __ldg(reinterpret_cast<const uint4*>(x + idx8 * 8));
+  const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&raw);
+  const float2 f0 = __bfloat1622float2(p[0]), f1 = __bfloat1622float2(p[1]);
+  const float2 f2 = __bfloat1622float2(p[2]), f3 = __bfloat1622float2(p[3]);
+  *reinterpret_cast<uint2*>(xq + idx8 * 8) =
+      make_uint2(pack_e4m3x4(f0.x * inv, f0.y * inv, f1.x * inv, f1.y * inv),
+                 pack_e4m3x4(f2.x * inv, f2.y * inv, f3.x * inv, f3.y * inv));
+}
+
+// L2-resident expert-loop gate/up reading pre-quantized E4M3 xq[rows][hidden] (half the shared memory, half the smem
+// loads, zero redundant BF16->E4M3 ALU, 100% bit-exact with gg_gate_up_eloop when collapse != 0).
+template <int BG>
+__global__ void __launch_bounds__(kQsWarps * 32) gg_gate_up_eloop_prequant(
+    const std::uint8_t* __restrict__ xq, const int* __restrict__ group_expert,
+    const int* __restrict__ perm_token, const int* __restrict__ ngroups, const std::uint8_t* __restrict__ gu_base,
+    const std::uint8_t* __restrict__ dn_base, const float* __restrict__ scales, int experts, int inter, int hidden,
+    const std::uint8_t* __restrict__ sh_gate_up, const std::uint8_t* __restrict__ sh_down,
+    const float* __restrict__ sh_scales, float limit, std::uint8_t* __restrict__ hq) {
+  glm53_pdl::wait();
+  mirage::cuda_core::MoeExpertTile tile{};
+  if (!mirage::cuda_core::moe_elect_expert_tile(static_cast<int>(blockIdx.y), group_expert, ngroups, kEloopMaxGrp, tile))
+    return;
+  __shared__ __align__(16) std::uint8_t qs[BG][16][kQsPitch];
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int n0 = (blockIdx.x * kQsWarps + warp) * 8;
+  const bool live_cols = n0 < inter;
+  const SlotView v = slot_view(tile.expert, gu_base, dn_base, scales, experts, inter, hidden, sh_gate_up, sh_down,
+                               sh_scales, 1);
+  const int gr = lane / 4, qd = lane % 4;
+  const std::uint8_t* grow = v.gate_up + static_cast<long long>(live_cols ? n0 + gr : 0) * hidden + 32 * qd;
+  const std::uint8_t* urow = v.gate_up + static_cast<long long>(inter + (live_cols ? n0 + gr : 0)) * hidden + 32 * qd;
+  const float sg = v.in_gate * v.w_gate, su = v.in_up * v.w_up, idn = 1.0f / v.in_down;
+  const int qr = threadIdx.x / 16, qe = 8 * (threadIdx.x % 16);
+  for (int g0 = tile.g_start; g0 < tile.g_end; g0 += BG) {
+    const int ng = (tile.g_end - g0 < BG) ? (tile.g_end - g0) : BG;
+    int qtok[BG];
+    unsigned live_mask = 0u;
+#pragma unroll
+    for (int b = 0; b < BG; ++b) {
+      if (b < ng) {
+        const int g = g0 + b;
+        qtok[b] = perm_token[g * 16 + qr];
+        if (perm_token[g * 16 + gr] >= 0) live_mask |= (1u << b);
+        if (perm_token[g * 16 + gr + 8] >= 0) live_mask |= (1u << (BG + b));
+      } else {
+        qtok[b] = -1;
+      }
+    }
+    float ag[BG][4], au[BG][4];
+#pragma unroll
+    for (int b = 0; b < BG; ++b) {
+      ag[b][0] = ag[b][1] = ag[b][2] = ag[b][3] = 0.0f;
+      au[b][0] = au[b][1] = au[b][2] = au[b][3] = 0.0f;
+    }
+    for (int c = 0; c < hidden; c += 128) {
+      uint4 gl = make_uint4(0, 0, 0, 0), gh = gl, ul = gl, uh = gl;
+      if (live_cols) {
+        gl = ld_l2_v4(grow + c);
+        gh = ld_l2_v4(grow + c + 16);
+        ul = ld_l2_v4(urow + c);
+        uh = ld_l2_v4(urow + c + 16);
+      }
+#pragma unroll
+      for (int b = 0; b < BG; ++b) {
+        if (b < ng) {
+          if (qtok[b] >= 0) {
+            *reinterpret_cast<uint2*>(&qs[b][qr][qe]) =
+                __ldg(reinterpret_cast<const uint2*>(xq + static_cast<long long>(qtok[b]) * hidden + qe + c));
+          } else {
+            *reinterpret_cast<uint2*>(&qs[b][qr][qe]) = make_uint2(0u, 0u);
+          }
+        }
+      }
+      __syncthreads();
+      if (live_cols) {
+#pragma unroll
+        for (int b = 0; b < BG; ++b) {
+          if (b < ng) {
+            const uint4* p0 = reinterpret_cast<const uint4*>(&qs[b][gr][32 * qd]);
+            const uint4* p1 = reinterpret_cast<const uint4*>(&qs[b][gr + 8][32 * qd]);
+            const uint4 a = p0[0], bb = p0[1], ee = p1[0], ff = p1[1];
+            mma_e4m3(ag[b], a.x, ee.x, a.y, ee.y, gl.x, gl.y);
+            mma_e4m3(ag[b], a.z, ee.z, a.w, ee.w, gl.z, gl.w);
+            mma_e4m3(ag[b], bb.x, ff.x, bb.y, ff.y, gh.x, gh.y);
+            mma_e4m3(ag[b], bb.z, ff.z, bb.w, ff.w, gh.z, gh.w);
+            mma_e4m3(au[b], a.x, ee.x, a.y, ee.y, ul.x, ul.y);
+            mma_e4m3(au[b], a.z, ee.z, a.w, ee.w, ul.z, ul.w);
+            mma_e4m3(au[b], bb.x, ff.x, bb.y, ff.y, uh.x, uh.y);
+            mma_e4m3(au[b], bb.z, ff.z, bb.w, ff.w, uh.z, uh.w);
+          }
+        }
+      }
+      __syncthreads();
+    }
+    if (live_cols) {
+#pragma unroll
+      for (int b = 0; b < BG; ++b) {
+        if (b < ng) {
+          const long long g = g0 + b;
+          const bool l0 = (live_mask >> b) & 1u;
+          const bool l1 = (live_mask >> (BG + b)) & 1u;
+#pragma unroll
+          for (int half = 0; half < 2; ++half) {
+            if (!(half ? l1 : l0)) continue;
+            const int r = gr + 8 * half;
+#pragma unroll
+            for (int t = 0; t < 2; ++t) {
+              const float gv = fminf(bf16r(ag[b][2 * half + t] * sg), limit);
+              const float u = fminf(fmaxf(bf16r(au[b][2 * half + t] * su), -limit), limit);
+              const float h = bf16r(bf16r(gv / (1.0f + expf(-gv))) * u);
+              hq[(g * 16 + r) * inter + n0 + 2 * qd + t] = e4m3_rn(h * idn);
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
 template <int BG>
 __global__ void __launch_bounds__(kWarps * 32) gg_down_eloop(
     const std::uint8_t* __restrict__ hq, const int* __restrict__ group_expert, const int* __restrict__ perm_token,
@@ -619,13 +757,311 @@ __global__ void __launch_bounds__(kWarps * 32) gg_down_eloop(
         const long long g = g0 + b;
         if ((live_mask >> b) & 1u) {
           const long long r0 = (g * 16 + gr) * hidden;
-          acc_out[r0 + col] = acc[b][0];
-          acc_out[r0 + col + 1] = acc[b][1];
+          st_stream_f2(acc_out + r0 + col, acc[b][0], acc[b][1]);
         }
         if ((live_mask >> (BG + b)) & 1u) {
           const long long r1 = (g * 16 + gr + 8) * hidden;
-          acc_out[r1 + col] = acc[b][2];
-          acc_out[r1 + col + 1] = acc[b][3];
+          st_stream_f2(acc_out + r1 + col, acc[b][2], acc[b][3]);
+        }
+      }
+    }
+  }
+}
+
+// Opt-in Prefill #3 (MIRAGE_GLM53_MOE_ATOMIC_COMBINE=1): invert combine_pos/combine_coef -> perm_coef[perm_row] in the
+// first max_groups*16 floats of acc_scratch, then scatter-add directly into zeroed `out` via atomicAdd (eliminating
+// the ~604 MB acc_out write + ~604 MB read per layer).
+__global__ void gg_build_perm_coef(const int* __restrict__ combine_pos, const float* __restrict__ combine_coef, int n,
+                                   float* __restrict__ perm_coef) {
+  glm53_pdl::wait();
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  perm_coef[combine_pos[i]] = combine_coef[i];
+}
+
+template <int BG>
+__global__ void __launch_bounds__(kWarps * 32) gg_down_eloop_atomic(
+    const std::uint8_t* __restrict__ hq, const int* __restrict__ group_expert, const int* __restrict__ perm_token,
+    const float* __restrict__ perm_coef, const int* __restrict__ ngroups, const std::uint8_t* __restrict__ gu_base,
+    const std::uint8_t* __restrict__ dn_base, const float* __restrict__ scales, int experts, int inter, int hidden,
+    const std::uint8_t* __restrict__ sh_gate_up, const std::uint8_t* __restrict__ sh_down,
+    const float* __restrict__ sh_scales, int collapse, float* __restrict__ out) {
+  glm53_pdl::wait();
+  mirage::cuda_core::MoeExpertTile tile{};
+  if (!mirage::cuda_core::moe_elect_expert_tile(static_cast<int>(blockIdx.y), group_expert, ngroups, kEloopMaxGrp, tile))
+    return;
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int c0 = (blockIdx.x * kWarps + warp) * 8;
+  if (c0 >= hidden) return;
+  const SlotView v = slot_view(tile.expert, gu_base, dn_base, scales, experts, inter, hidden, sh_gate_up, sh_down,
+                               sh_scales, collapse);
+  const int gr = lane / 4, qd = lane % 4;
+  const std::uint8_t* wrow = v.down + static_cast<long long>(c0 + gr) * inter + 32 * qd;
+  const uint4 z = make_uint4(0, 0, 0, 0);
+  const int col = c0 + 2 * qd;
+  for (int g0 = tile.g_start; g0 < tile.g_end; g0 += BG) {
+    const int ng = (tile.g_end - g0 < BG) ? (tile.g_end - g0) : BG;
+    int tok0[BG], tok1[BG];
+    float cf0[BG], cf1[BG];
+#pragma unroll
+    for (int b = 0; b < BG; ++b) {
+      if (b < ng) {
+        const int r0 = (g0 + b) * 16 + gr, r1 = r0 + 8;
+        tok0[b] = perm_token[r0];
+        tok1[b] = perm_token[r1];
+        cf0[b] = tok0[b] >= 0 ? perm_coef[r0] : 0.0f;
+        cf1[b] = tok1[b] >= 0 ? perm_coef[r1] : 0.0f;
+      } else {
+        tok0[b] = tok1[b] = -1;
+        cf0[b] = cf1[b] = 0.0f;
+      }
+    }
+    float acc[BG][4];
+#pragma unroll
+    for (int b = 0; b < BG; ++b) acc[b][0] = acc[b][1] = acc[b][2] = acc[b][3] = 0.0f;
+    uint4 lo = ld_l2_v4(wrow), hi = ld_l2_v4(wrow + 16);
+    for (int c = 0; c < inter; c += 128) {
+      uint4 lo_n = z, hi_n = z;
+      if (c + 128 < inter) {
+        lo_n = ld_l2_v4(wrow + c + 128);
+        hi_n = ld_l2_v4(wrow + c + 144);
+      }
+#pragma unroll
+      for (int b = 0; b < BG; ++b) {
+        if (b < ng) {
+          const long long g = g0 + b;
+          const bool l0 = tok0[b] >= 0, l1 = tok1[b] >= 0;
+          const std::uint8_t* a0 = hq + (g * 16 + gr) * inter + 32 * qd + c;
+          const std::uint8_t* a1 = hq + (g * 16 + gr + 8) * inter + 32 * qd + c;
+          const uint4 p = l0 ? __ldg(reinterpret_cast<const uint4*>(a0)) : z;
+          const uint4 pb = l0 ? __ldg(reinterpret_cast<const uint4*>(a0 + 16)) : z;
+          const uint4 q = l1 ? __ldg(reinterpret_cast<const uint4*>(a1)) : z;
+          const uint4 qb = l1 ? __ldg(reinterpret_cast<const uint4*>(a1 + 16)) : z;
+          mma_e4m3(acc[b], p.x, q.x, p.y, q.y, lo.x, lo.y);
+          mma_e4m3(acc[b], p.z, q.z, p.w, q.w, lo.z, lo.w);
+          mma_e4m3(acc[b], pb.x, qb.x, pb.y, qb.y, hi.x, hi.y);
+          mma_e4m3(acc[b], pb.z, qb.z, pb.w, qb.w, hi.z, hi.w);
+        }
+      }
+      lo = lo_n;
+      hi = hi_n;
+    }
+#pragma unroll
+    for (int b = 0; b < BG; ++b) {
+      if (b < ng) {
+        if (tok0[b] >= 0) {
+          const long long o0 = static_cast<long long>(tok0[b]) * hidden + col;
+          atomicAdd(&out[o0], acc[b][0] * cf0[b]);
+          atomicAdd(&out[o0 + 1], acc[b][1] * cf0[b]);
+        }
+        if (tok1[b] >= 0) {
+          const long long o1 = static_cast<long long>(tok1[b]) * hidden + col;
+          atomicAdd(&out[o1], acc[b][2] * cf1[b]);
+          atomicAdd(&out[o1 + 1], acc[b][3] * cf1[b]);
+        }
+      }
+    }
+  }
+}
+
+// ------------------------------------------------ Prefill #2: Chunk-wide exact ModelOpt FP8 W8A8 Dense FFN
+// Replaces the 16-row moe_rows loop on the 3 dense FFN layers (i_dense = 3072, H = 4096), streaming dense weights
+// once per 256-token CTA tile instead of every 16 rows while staying 100% bit-identical to moe_rows.
+constexpr int kDenseTileGrp = 16;  // up to 16 x 16 = 256 rows per CTA
+
+__global__ void dense_prequant_x(const __nv_bfloat16* __restrict__ x, long long elems8,
+                                 const float* __restrict__ scales, std::uint8_t* __restrict__ xq_g,
+                                 std::uint8_t* __restrict__ xq_u) {
+  glm53_pdl::wait();
+  const long long idx8 = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx8 >= elems8) return;
+  const float in_g = scales[3], in_u = scales[4];
+  const float ig = 1.0f / in_g, iu = 1.0f / in_u;
+  const uint4 raw = __ldg(reinterpret_cast<const uint4*>(x + idx8 * 8));
+  const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&raw);
+  const float2 f0 = __bfloat1622float2(p[0]), f1 = __bfloat1622float2(p[1]);
+  const float2 f2 = __bfloat1622float2(p[2]), f3 = __bfloat1622float2(p[3]);
+  const uint2 qg = make_uint2(pack_e4m3x4(f0.x * ig, f0.y * ig, f1.x * ig, f1.y * ig),
+                              pack_e4m3x4(f2.x * ig, f2.y * ig, f3.x * ig, f3.y * ig));
+  *reinterpret_cast<uint2*>(xq_g + idx8 * 8) = qg;
+  if (in_u != in_g) {
+    *reinterpret_cast<uint2*>(xq_u + idx8 * 8) =
+        make_uint2(pack_e4m3x4(f0.x * iu, f0.y * iu, f1.x * iu, f1.y * iu),
+                   pack_e4m3x4(f2.x * iu, f2.y * iu, f3.x * iu, f3.y * iu));
+  }
+}
+
+template <int BG>
+__global__ void __launch_bounds__(kQsWarps * 32) dense_gate_up_chunk(
+    const std::uint8_t* __restrict__ xq_g, const std::uint8_t* __restrict__ xq_u, int rows,
+    const std::uint8_t* __restrict__ gate_up, const float* __restrict__ scales, int inter, int hidden, float limit,
+    std::uint8_t* __restrict__ hq) {
+  glm53_pdl::wait();
+  const int total_groups = (rows + 15) / 16;
+  const int g_start = static_cast<int>(blockIdx.y) * kDenseTileGrp;
+  if (g_start >= total_groups) return;
+  const int g_end = (total_groups - g_start < kDenseTileGrp) ? total_groups : (g_start + kDenseTileGrp);
+  __shared__ __align__(16) std::uint8_t qsg[BG][16][kQsPitch];
+  __shared__ __align__(16) std::uint8_t qsu[BG][16][kQsPitch];
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int n0 = (blockIdx.x * kQsWarps + warp) * 8;
+  const bool live_cols = n0 < inter;
+  const float w_g = scales[0], w_u = scales[1], in_g = scales[3], in_u = scales[4], in_d = scales[5];
+  const bool same = (in_g == in_u);
+  const float sg = in_g * w_g, su = in_u * w_u, idn = 1.0f / in_d;
+  const int gr = lane / 4, qd = lane % 4;
+  const std::uint8_t* grow = gate_up + static_cast<long long>(live_cols ? n0 + gr : 0) * hidden + 32 * qd;
+  const std::uint8_t* urow = gate_up + static_cast<long long>(inter + (live_cols ? n0 + gr : 0)) * hidden + 32 * qd;
+  const int qr = threadIdx.x / 16, qe = 8 * (threadIdx.x % 16);
+  for (int g0 = g_start; g0 < g_end; g0 += BG) {
+    const int ng = (g_end - g0 < BG) ? (g_end - g0) : BG;
+    float ag[BG][4], au[BG][4];
+#pragma unroll
+    for (int b = 0; b < BG; ++b) {
+      ag[b][0] = ag[b][1] = ag[b][2] = ag[b][3] = 0.0f;
+      au[b][0] = au[b][1] = au[b][2] = au[b][3] = 0.0f;
+    }
+    for (int c = 0; c < hidden; c += 128) {
+      uint4 gl = make_uint4(0, 0, 0, 0), gh = gl, ul = gl, uh = gl;
+      if (live_cols) {
+        gl = ld_l2_v4(grow + c);
+        gh = ld_l2_v4(grow + c + 16);
+        ul = ld_l2_v4(urow + c);
+        uh = ld_l2_v4(urow + c + 16);
+      }
+#pragma unroll
+      for (int b = 0; b < BG; ++b) {
+        if (b < ng) {
+          const int tok = (g0 + b) * 16 + qr;
+          if (tok < rows) {
+            *reinterpret_cast<uint2*>(&qsg[b][qr][qe]) =
+                __ldg(reinterpret_cast<const uint2*>(xq_g + static_cast<long long>(tok) * hidden + qe + c));
+            if (!same) {
+              *reinterpret_cast<uint2*>(&qsu[b][qr][qe]) =
+                  __ldg(reinterpret_cast<const uint2*>(xq_u + static_cast<long long>(tok) * hidden + qe + c));
+            }
+          } else {
+            *reinterpret_cast<uint2*>(&qsg[b][qr][qe]) = make_uint2(0u, 0u);
+            if (!same) *reinterpret_cast<uint2*>(&qsu[b][qr][qe]) = make_uint2(0u, 0u);
+          }
+        }
+      }
+      __syncthreads();
+      if (live_cols) {
+#pragma unroll
+        for (int b = 0; b < BG; ++b) {
+          if (b < ng) {
+            const uint4* pg0 = reinterpret_cast<const uint4*>(&qsg[b][gr][32 * qd]);
+            const uint4* pg1 = reinterpret_cast<const uint4*>(&qsg[b][gr + 8][32 * qd]);
+            const uint4 a = pg0[0], bb = pg0[1], ee = pg1[0], ff = pg1[1];
+            mma_e4m3(ag[b], a.x, ee.x, a.y, ee.y, gl.x, gl.y);
+            mma_e4m3(ag[b], a.z, ee.z, a.w, ee.w, gl.z, gl.w);
+            mma_e4m3(ag[b], bb.x, ff.x, bb.y, ff.y, gh.x, gh.y);
+            mma_e4m3(ag[b], bb.z, ff.z, bb.w, ff.w, gh.z, gh.w);
+            if (same) {
+              mma_e4m3(au[b], a.x, ee.x, a.y, ee.y, ul.x, ul.y);
+              mma_e4m3(au[b], a.z, ee.z, a.w, ee.w, ul.z, ul.w);
+              mma_e4m3(au[b], bb.x, ff.x, bb.y, ff.y, uh.x, uh.y);
+              mma_e4m3(au[b], bb.z, ff.z, bb.w, ff.w, uh.z, uh.w);
+            } else {
+              const uint4* pu0 = reinterpret_cast<const uint4*>(&qsu[b][gr][32 * qd]);
+              const uint4* pu1 = reinterpret_cast<const uint4*>(&qsu[b][gr + 8][32 * qd]);
+              const uint4 cc = pu0[0], dd = pu0[1], hh = pu1[0], ii = pu1[1];
+              mma_e4m3(au[b], cc.x, hh.x, cc.y, hh.y, ul.x, ul.y);
+              mma_e4m3(au[b], cc.z, hh.z, cc.w, hh.w, ul.z, ul.w);
+              mma_e4m3(au[b], dd.x, ii.x, dd.y, ii.y, uh.x, uh.y);
+              mma_e4m3(au[b], dd.z, ii.z, dd.w, ii.w, uh.z, uh.w);
+            }
+          }
+        }
+      }
+      __syncthreads();
+    }
+    if (live_cols) {
+#pragma unroll
+      for (int b = 0; b < BG; ++b) {
+        if (b < ng) {
+          const int r_base = (g0 + b) * 16;
+#pragma unroll
+          for (int half = 0; half < 2; ++half) {
+            const int r = r_base + gr + 8 * half;
+            if (r >= rows) continue;
+#pragma unroll
+            for (int t = 0; t < 2; ++t) {
+              const float gv = fminf(bf16r(ag[b][2 * half + t] * sg), limit);
+              const float u = fminf(fmaxf(bf16r(au[b][2 * half + t] * su), -limit), limit);
+              const float h = bf16r(bf16r(gv / (1.0f + expf(-gv))) * u);
+              hq[static_cast<long long>(r) * inter + n0 + 2 * qd + t] = e4m3_rn(h * idn);
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+template <int BG>
+__global__ void __launch_bounds__(kWarps * 32) dense_down_chunk(
+    const std::uint8_t* __restrict__ hq, int rows, const std::uint8_t* __restrict__ down,
+    const float* __restrict__ scales, int inter, int hidden, float* __restrict__ out) {
+  glm53_pdl::wait();
+  const int total_groups = (rows + 15) / 16;
+  const int g_start = static_cast<int>(blockIdx.y) * kDenseTileGrp;
+  if (g_start >= total_groups) return;
+  const int g_end = (total_groups - g_start < kDenseTileGrp) ? total_groups : (g_start + kDenseTileGrp);
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int c0 = (blockIdx.x * kWarps + warp) * 8;
+  if (c0 >= hidden) return;
+  const int gr = lane / 4, qd = lane % 4;
+  const std::uint8_t* wrow = down + static_cast<long long>(c0 + gr) * inter + 32 * qd;
+  const uint4 z = make_uint4(0, 0, 0, 0);
+  const int col = c0 + 2 * qd;
+  const float sd = (scales[5] * scales[2]) * 1.0f;  // exact moe_down_rows operand: (in_down * w_down) * 1.0f
+  for (int g0 = g_start; g0 < g_end; g0 += BG) {
+    const int ng = (g_end - g0 < BG) ? (g_end - g0) : BG;
+    float acc[BG][4];
+#pragma unroll
+    for (int b = 0; b < BG; ++b) acc[b][0] = acc[b][1] = acc[b][2] = acc[b][3] = 0.0f;
+    uint4 lo = ld_l2_v4(wrow), hi = ld_l2_v4(wrow + 16);
+    for (int c = 0; c < inter; c += 128) {
+      uint4 lo_n = z, hi_n = z;
+      if (c + 128 < inter) {
+        lo_n = ld_l2_v4(wrow + c + 128);
+        hi_n = ld_l2_v4(wrow + c + 144);
+      }
+#pragma unroll
+      for (int b = 0; b < BG; ++b) {
+        if (b < ng) {
+          const int r0 = (g0 + b) * 16 + gr, r1 = r0 + 8;
+          const bool l0 = r0 < rows, l1 = r1 < rows;
+          const std::uint8_t* a0 = hq + static_cast<long long>(l0 ? r0 : 0) * inter + 32 * qd + c;
+          const std::uint8_t* a1 = hq + static_cast<long long>(l1 ? r1 : 0) * inter + 32 * qd + c;
+          const uint4 p = l0 ? __ldg(reinterpret_cast<const uint4*>(a0)) : z;
+          const uint4 pb = l0 ? __ldg(reinterpret_cast<const uint4*>(a0 + 16)) : z;
+          const uint4 q = l1 ? __ldg(reinterpret_cast<const uint4*>(a1)) : z;
+          const uint4 qb = l1 ? __ldg(reinterpret_cast<const uint4*>(a1 + 16)) : z;
+          mma_e4m3(acc[b], p.x, q.x, p.y, q.y, lo.x, lo.y);
+          mma_e4m3(acc[b], p.z, q.z, p.w, q.w, lo.z, lo.w);
+          mma_e4m3(acc[b], pb.x, qb.x, pb.y, qb.y, hi.x, hi.y);
+          mma_e4m3(acc[b], pb.z, qb.z, pb.w, qb.w, hi.z, hi.w);
+        }
+      }
+      lo = lo_n;
+      hi = hi_n;
+    }
+#pragma unroll
+    for (int b = 0; b < BG; ++b) {
+      if (b < ng) {
+        const int r0 = (g0 + b) * 16 + gr, r1 = r0 + 8;
+        if (r0 < rows) {
+          const long long o0 = static_cast<long long>(r0) * hidden + col;
+          out[o0] = fmaf(acc[b][0], sd, 0.0f);
+          out[o0 + 1] = fmaf(acc[b][1], sd, 0.0f);
+        }
+        if (r1 < rows) {
+          const long long o1 = static_cast<long long>(r1) * hidden + col;
+          out[o1] = fmaf(acc[b][2], sd, 0.0f);
+          out[o1 + 1] = fmaf(acc[b][3], sd, 0.0f);
         }
       }
     }
@@ -650,11 +1086,46 @@ __global__ void gg_combine(const float* __restrict__ acc, int rows, int top_k, c
   out[static_cast<long long>(t) * hidden + col] = total;
 }
 
+// Vectorized float4 + streaming-read combine (hidden % 4 == 0, top_k <= 8): caches the token's <= 9 (pos, coef) in
+// shared memory once per CTA and uses ld.global.cs.v4.f32 so acc_scratch reads do not evict L2 weights; bit-exact.
+__global__ void __launch_bounds__(256) gg_combine_v4(
+    const float* __restrict__ acc, int rows, int top_k, const int* __restrict__ combine_pos,
+    const float* __restrict__ combine_coef, int hidden, float* __restrict__ out) {
+  glm53_pdl::wait();
+  const int t = blockIdx.y;
+  if (t >= rows) return;
+  __shared__ int s_pos[9];
+  __shared__ float s_coef[9];
+  const int base = t * (top_k + 1);
+  if (threadIdx.x <= top_k) {
+    s_pos[threadIdx.x] = combine_pos[base + threadIdx.x];
+    s_coef[threadIdx.x] = combine_coef[base + threadIdx.x];
+  }
+  __syncthreads();
+  const int col4 = blockIdx.x * blockDim.x + threadIdx.x;
+  const int h4 = hidden / 4;
+  if (col4 >= h4) return;
+  float4 tot = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  const int col = col4 * 4;
+  for (int j = 0; j <= top_k; ++j) {
+    const long long pos = s_pos[j];
+    const float coef = s_coef[j];
+    const float4 a = ld_stream_f4(acc + pos * hidden + col);
+    tot.x = fmaf(a.x, coef, tot.x);
+    tot.y = fmaf(a.y, coef, tot.y);
+    tot.z = fmaf(a.z, coef, tot.z);
+    tot.w = fmaf(a.w, coef, tot.w);
+  }
+  *reinterpret_cast<float4*>(out + static_cast<long long>(t) * hidden + col) = tot;
+}
+
 }  // namespace
 
 namespace {
-int moe_qshare_flag = -1;  // -1: read MIRAGE_GLM53_MOE_QSHARE once
-int moe_eloop_flag = -1;   // -1: read MIRAGE_GLM53_MOE_ELOOP once (default 1)
+int moe_qshare_flag = -1;          // -1: read MIRAGE_GLM53_MOE_QSHARE once
+int moe_eloop_flag = -1;           // -1: read MIRAGE_GLM53_MOE_ELOOP once (default 1)
+int moe_prequant_flag = -1;        // -1: read MIRAGE_GLM53_MOE_PREQUANT once (default 1)
+int moe_atomic_combine_flag = -1;  // -1: read MIRAGE_GLM53_MOE_ATOMIC_COMBINE once (default 0)
 }  // namespace
 extern "C" void mirage_glm53_set_moe_qshare(int on) { moe_qshare_flag = on ? 1 : 0; }
 extern "C" int mirage_glm53_moe_qshare() {
@@ -671,6 +1142,22 @@ extern "C" int mirage_glm53_moe_eloop() {
     moe_eloop_flag = (v && v[0] == '0') ? 0 : 1;
   }
   return moe_eloop_flag;
+}
+extern "C" void mirage_glm53_set_moe_prequant(int on) { moe_prequant_flag = on ? 1 : 0; }
+extern "C" int mirage_glm53_moe_prequant() {
+  if (moe_prequant_flag < 0) {
+    const char* v = std::getenv("MIRAGE_GLM53_MOE_PREQUANT");
+    moe_prequant_flag = (v && v[0] == '0') ? 0 : 1;
+  }
+  return moe_prequant_flag;
+}
+extern "C" void mirage_glm53_set_moe_atomic_combine(int on) { moe_atomic_combine_flag = on ? 1 : 0; }
+extern "C" int mirage_glm53_moe_atomic_combine() {
+  if (moe_atomic_combine_flag < 0) {
+    const char* v = std::getenv("MIRAGE_GLM53_MOE_ATOMIC_COMBINE");
+    moe_atomic_combine_flag = (v && v[0] == '1') ? 1 : 0;
+  }
+  return moe_atomic_combine_flag;
 }
 
 extern "C" int mirage_glm53_moe_gemm_max_groups(int rows, int top_k, int experts) {
@@ -713,6 +1200,8 @@ extern "C" cudaError_t mirage_glm53_moe_gemm(const void* x, int rows, int top_k,
       hidden % 128 != 0 || hidden % (8 * kWarps) != 0)
     return cudaErrorInvalidValue;
   const bool eloop = mirage_glm53_moe_eloop() != 0;
+  const bool prequant = mirage_glm53_moe_prequant() != 0 && collapse != 0;
+  const bool atomic_cmb = mirage_glm53_moe_atomic_combine() != 0 && eloop;
   const bool qs = mirage_glm53_moe_qshare() != 0;
   if (qs && inter % (8 * kQsWarps) != 0) return cudaErrorInvalidValue;
   const auto* gu = static_cast<const std::uint8_t*>(gate_up);
@@ -721,9 +1210,20 @@ extern "C" cudaError_t mirage_glm53_moe_gemm(const void* x, int rows, int top_k,
   const auto* sdn = static_cast<const std::uint8_t*>(shared_down);
   auto* hq = static_cast<std::uint8_t*>(hq_scratch);
   if (eloop && inter % (8 * kQsWarps) == 0) {
-    glm53_pdl::launch(gg_gate_up_eloop<4>, dim3(inter / (8 * kQsWarps), max_groups), kQsWarps * 32, 0, stream,
-                      static_cast<const __nv_bfloat16*>(x), group_expert, perm_token, ngroups, gu, dn, scales, experts,
-                      inter, hidden, sgu, sdn, shared_scales, collapse, limit, hq);
+    if (prequant) {
+      // Reuse acc_scratch (idle during gate/up; >= 4 * rows * hidden bytes) to hold xq[rows][hidden] E4M3.
+      const long long elems8 = (static_cast<long long>(rows) * hidden) / 8;
+      auto* xq = reinterpret_cast<std::uint8_t*>(acc_scratch);
+      glm53_pdl::launch(gg_prequant_x_single, static_cast<unsigned>((elems8 + 255) / 256), 256, 0, stream,
+                        static_cast<const __nv_bfloat16*>(x), elems8, scales, experts, xq);
+      glm53_pdl::launch(gg_gate_up_eloop_prequant<4>, dim3(inter / (8 * kQsWarps), max_groups), kQsWarps * 32, 0,
+                        stream, xq, group_expert, perm_token, ngroups, gu, dn, scales, experts, inter, hidden, sgu,
+                        sdn, shared_scales, limit, hq);
+    } else {
+      glm53_pdl::launch(gg_gate_up_eloop<4>, dim3(inter / (8 * kQsWarps), max_groups), kQsWarps * 32, 0, stream,
+                        static_cast<const __nv_bfloat16*>(x), group_expert, perm_token, ngroups, gu, dn, scales,
+                        experts, inter, hidden, sgu, sdn, shared_scales, collapse, limit, hq);
+    }
   } else if (qs) {  // fast prefill phase 2d: the group's activations quantized once per CTA (the same hq bytes)
     glm53_pdl::launch(gg_gate_up_qs, dim3(inter / (8 * kQsWarps), max_groups), kQsWarps * 32, 0, stream,
                       static_cast<const __nv_bfloat16*>(x), group_expert, perm_token, ngroups, gu, dn, scales, experts,
@@ -735,6 +1235,17 @@ extern "C" cudaError_t mirage_glm53_moe_gemm(const void* x, int rows, int top_k,
                       shared_scales, collapse, limit, hq);
   }
   const dim3 dn_grid(hidden / (8 * kWarps), max_groups);
+  if (atomic_cmb) {
+    const int n_assign = rows * (top_k + 1);
+    glm53_pdl::launch(gg_build_perm_coef, static_cast<unsigned>((n_assign + 255) / 256), 256, 0, stream, combine_pos,
+                      combine_coef, n_assign, acc_scratch);
+    cudaError_t e = cudaMemsetAsync(out, 0, static_cast<size_t>(rows) * hidden * sizeof(float), stream);
+    if (e != cudaSuccess) return e;
+    glm53_pdl::launch(gg_down_eloop_atomic<8>, dn_grid, kWarps * 32, 0, stream, hq, group_expert, perm_token,
+                      acc_scratch, ngroups, gu, dn, scales, experts, inter, hidden, sgu, sdn, shared_scales, collapse,
+                      out);
+    return cudaGetLastError();
+  }
   if (eloop) {
     glm53_pdl::launch(gg_down_eloop<8>, dn_grid, kWarps * 32, 0, stream, hq, group_expert, perm_token, ngroups, gu, dn,
                       scales, experts, inter, hidden, sgu, sdn, shared_scales, collapse, acc_scratch);
@@ -742,9 +1253,38 @@ extern "C" cudaError_t mirage_glm53_moe_gemm(const void* x, int rows, int top_k,
     glm53_pdl::launch(gg_down, dn_grid, kWarps * 32, 0, stream, hq, group_expert, perm_token, ngroups, gu, dn, scales,
                       experts, inter, hidden, sgu, sdn, shared_scales, collapse, acc_scratch);
   }
-  const dim3 cmb_grid((hidden + 255) / 256, rows);
-  glm53_pdl::launch(gg_combine, cmb_grid, 256, 0, stream, acc_scratch, rows, top_k, combine_pos, combine_coef, hidden,
-                    out);
+  if (hidden % 4 == 0 && top_k <= 8) {
+    const dim3 cmb_grid((hidden / 4 + 255) / 256, rows);
+    glm53_pdl::launch(gg_combine_v4, cmb_grid, 256, 0, stream, acc_scratch, rows, top_k, combine_pos, combine_coef,
+                      hidden, out);
+  } else {
+    const dim3 cmb_grid((hidden + 255) / 256, rows);
+    glm53_pdl::launch(gg_combine, cmb_grid, 256, 0, stream, acc_scratch, rows, top_k, combine_pos, combine_coef,
+                      hidden, out);
+  }
+  return cudaGetLastError();
+}
+
+extern "C" cudaError_t mirage_glm53_dense_ffn_chunk(const void* x, int rows, const void* gate_up, const void* down,
+                                                    const float* scales, int inter, int hidden, float limit,
+                                                    void* xq_scratch, void* hq_scratch, float* out,
+                                                    cudaStream_t stream) {
+  if (rows <= 0 || inter % (8 * kQsWarps) != 0 || inter % 128 != 0 || hidden % 128 != 0 ||
+      hidden % (8 * kWarps) != 0)
+    return cudaErrorInvalidValue;
+  auto* xq_g = static_cast<std::uint8_t*>(xq_scratch);
+  auto* xq_u = xq_g + static_cast<long long>(rows) * hidden;
+  const long long elems8 = (static_cast<long long>(rows) * hidden) / 8;
+  glm53_pdl::launch(dense_prequant_x, static_cast<unsigned>((elems8 + 255) / 256), 256, 0, stream,
+                    static_cast<const __nv_bfloat16*>(x), elems8, scales, xq_g, xq_u);
+  const int total_groups = (rows + 15) / 16;
+  const int y_tiles = (total_groups + kDenseTileGrp - 1) / kDenseTileGrp;
+  glm53_pdl::launch(dense_gate_up_chunk<4>, dim3(inter / (8 * kQsWarps), y_tiles), kQsWarps * 32, 0, stream, xq_g,
+                    xq_u, rows, static_cast<const std::uint8_t*>(gate_up), scales, inter, hidden, limit,
+                    static_cast<std::uint8_t*>(hq_scratch));
+  glm53_pdl::launch(dense_down_chunk<8>, dim3(hidden / (8 * kWarps), y_tiles), kWarps * 32, 0, stream,
+                    static_cast<const std::uint8_t*>(hq_scratch), rows, static_cast<const std::uint8_t*>(down), scales,
+                    inter, hidden, out);
   return cudaGetLastError();
 }
 
@@ -774,7 +1314,13 @@ extern "C" cudaError_t mirage_glm53_moe_gemm_combine(const float* acc, int rows,
                                                      const float* combine_coef, int hidden, float* out,
                                                      cudaStream_t stream) {
   if (rows <= 0 || top_k <= 0 || top_k > 8 || hidden <= 0) return cudaErrorInvalidValue;
-  const dim3 cmb_grid((hidden + 255) / 256, rows);
-  glm53_pdl::launch(gg_combine, cmb_grid, 256, 0, stream, acc, rows, top_k, combine_pos, combine_coef, hidden, out);
+  if (hidden % 4 == 0) {
+    const dim3 cmb_grid((hidden / 4 + 255) / 256, rows);
+    glm53_pdl::launch(gg_combine_v4, cmb_grid, 256, 0, stream, acc, rows, top_k, combine_pos, combine_coef, hidden,
+                      out);
+  } else {
+    const dim3 cmb_grid((hidden + 255) / 256, rows);
+    glm53_pdl::launch(gg_combine, cmb_grid, 256, 0, stream, acc, rows, top_k, combine_pos, combine_coef, hidden, out);
+  }
   return cudaGetLastError();
 }

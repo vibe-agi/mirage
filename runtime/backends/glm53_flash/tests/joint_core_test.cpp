@@ -100,8 +100,9 @@ void test_command() {
     check(throws<std::logic_error>([&] { glm53_joint::fill_joint(c.data(), b, 3, 4); }), "fill_joint: 3 banks");
   }
   check(glm53_slots::scope(14) == glm53_slots::Scope::joint, "scope(14) = joint");
-  check(glm53_slots::scope(11) == glm53_slots::Scope::invalid && glm53_slots::scope(15) == glm53_slots::Scope::invalid,
-        "11 and 15 stay invalid");
+  check(glm53_slots::scope(11) == glm53_slots::Scope::slot && glm53_slots::scope(15) == glm53_slots::Scope::slot &&
+            glm53_slots::scope(16) == glm53_slots::Scope::invalid,
+        "11 and 15 are slot ops; 16 stays invalid");
   check(glm53_joint::tau_word(0.35f) == kTau, "tau word");
 }
 

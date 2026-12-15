@@ -183,7 +183,45 @@ cudaError_t launch_multi(const void* x, long long ldx, int rows, int k, const mi
   return cudaSuccess;
 }
 
+// Vectorized 1D FP8 E4M3 -> BF16 weight dequantization (16 bytes -> 32 bytes per thread, matching fp8x2_to_bf16x2_scaled).
+__global__ void __launch_bounds__(256) deq_fp8_to_bf16_kernel(
+    const std::uint8_t* __restrict__ w, const float* __restrict__ row_scale, float scale, int n, int k16,
+    __nv_bfloat16* __restrict__ out) {
+  glm53_pdl::wait();
+  const long long idx = static_cast<long long>(blockIdx.x) * 256 + threadIdx.x;
+  const long long total16 = static_cast<long long>(n) * k16;
+  if (idx >= total16) return;
+  const int r = static_cast<int>(idx / k16);
+  const float sc = row_scale ? row_scale[r] : scale;
+  const uint4 raw = load_w(w + idx * 16);
+  const unsigned wb[4] = {raw.x, raw.y, raw.z, raw.w};
+  uint4 o0, o1;
+  o0.x = fp8x2_to_bf16x2_scaled(static_cast<unsigned short>(wb[0] & 0xffffU), sc);
+  o0.y = fp8x2_to_bf16x2_scaled(static_cast<unsigned short>(wb[0] >> 16), sc);
+  o0.z = fp8x2_to_bf16x2_scaled(static_cast<unsigned short>(wb[1] & 0xffffU), sc);
+  o0.w = fp8x2_to_bf16x2_scaled(static_cast<unsigned short>(wb[1] >> 16), sc);
+  o1.x = fp8x2_to_bf16x2_scaled(static_cast<unsigned short>(wb[2] & 0xffffU), sc);
+  o1.y = fp8x2_to_bf16x2_scaled(static_cast<unsigned short>(wb[2] >> 16), sc);
+  o1.z = fp8x2_to_bf16x2_scaled(static_cast<unsigned short>(wb[3] & 0xffffU), sc);
+  o1.w = fp8x2_to_bf16x2_scaled(static_cast<unsigned short>(wb[3] >> 16), sc);
+  __nv_bfloat16* dst = out + idx * 16;
+  *reinterpret_cast<uint4*>(dst) = o0;
+  *reinterpret_cast<uint4*>(dst + 8) = o1;
+}
+
 }  // namespace
+
+extern "C" cudaError_t mirage_glm53_deq_fp8_to_bf16(const void* w, const float* row_scale, float scale, int n, int k,
+                                                    void* out, cudaStream_t stream) {
+  if (!w || !out || n <= 0 || k <= 0 || k % 16 != 0) return cudaErrorInvalidValue;
+  const int k16 = k / 16;
+  const long long total16 = static_cast<long long>(n) * k16;
+  const long long ctas = (total16 + 255) / 256;
+  if (ctas > 0x7fffffffLL) return cudaErrorInvalidValue;
+  glm53_pdl::launch(deq_fp8_to_bf16_kernel, static_cast<unsigned>(ctas), 256, 0, stream,
+                    static_cast<const std::uint8_t*>(w), row_scale, scale, n, k16, static_cast<__nv_bfloat16*>(out));
+  return cudaGetLastError();
+}
 
 extern "C" cudaError_t mirage_glm53_w8a16_gemm_exact(const void* x, long long ldx, int rows, int k, const void* w,
                                                      const float* row_scale, float scale, int n, void* y,

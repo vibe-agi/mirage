@@ -27,13 +27,13 @@ constexpr std::int32_t kNoSlot = -1;  // Serving::issue: an engine-wide op
 
 enum class Scope { invalid, engine, slot, joint };
 // The op codes are engine.cu's enum; static_asserts there tie every op to this table. Per slot: reset 1, prefill 2,
-// draft0 3, verify 4, truncate 5, snapshot 7, restore 8, set sampling 10, sampled verify 12. Engine-wide: quit 6, the
+// draft0 3, verify 4, truncate 5, snapshot 7, restore 8, set sampling 10, M7b candidate-exchange sampled verify 11,
+// full-logits sampled verify 12, external-draft / suffix-lookup verify without drafter 15. Engine-wide: quit 6, the
 // idle heartbeat 9, media rows 13. Joint (roadmap #3 phase 1): the joint verify 14, whose slots are its payload's banks
-// (joint_core.h); like an engine-wide op it carries no slot word and binds no slot. 11 stays reserved (the
-// candidate-exchange verify, sampling phase 1b): refused.
+// (joint_core.h); like an engine-wide op it carries no slot word and binds no slot.
 constexpr Scope scope(std::int32_t op) {
   switch (op) {
-    case 1: case 2: case 3: case 4: case 5: case 7: case 8: case 10: case 12:
+    case 1: case 2: case 3: case 4: case 5: case 7: case 8: case 10: case 11: case 12: case 15:
       return Scope::slot;
     case 6: case 9: case 13:
       return Scope::engine;

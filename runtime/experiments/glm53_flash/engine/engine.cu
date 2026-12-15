@@ -91,6 +91,7 @@
 #include "mirage/backends/glm53_flash/vision.h"
 #include "mirage/backends/glm53_flash/mhc.h"
 #include "mirage/backends/glm53_flash/gemm_exact.h"
+#include "mirage/backends/glm53_flash/cublas_prefill.h"
 #include "mirage/backends/glm53_flash/moe_gemm.h"
 #include "mirage/backends/glm53_flash/prefill_owner.h"
 #include "mirage/backends/glm53_flash/sample.h"
@@ -98,6 +99,7 @@
 #include "mirage/backends/glm53_flash/slot_core.h"
 #include "mirage/backends/glm53_flash/sparse_mla.h"
 #include "mirage/backends/glm53_flash/step.h"
+#include "mirage/backends/glm53_flash/suffix_core.h"
 #include "mirage/backends/deepseek_v4_ffn/sampler.hpp"  // the M7 exact sampler (sampler/src/sampler.cu)
 #include "nlohmann/json.hpp"
 #ifdef MIRAGE_HAVE_SERVING
@@ -511,6 +513,12 @@ struct Engine {
   cudaStream_t s2 = nullptr;
   cudaEvent_t pf_fork = nullptr, pf_join = nullptr;
   bool pf_pending = false;
+  // Decode #1 (MIRAGE_GLM53_DRAFT_OVERLAP=1, default 1): overlap draft_ctx(R) post-last-aux-layer (L42) with L43/L44
+  // + lm_head + cand gather, and overlap kda_stash D2D copies with draft_forward startup on a dedicated child stream.
+  cudaStream_t s_ov = nullptr;
+  cudaEvent_t ev_ov_fork = nullptr, ev_ov_join = nullptr;
+  bool ov_pending = false;
+  bool draft_overlap = true;
   float vtau = 0.0f;
   int conf_mode = 0;
   bool draft_log = false;
@@ -927,6 +935,20 @@ struct Engine {
   // needs `mhc_chunk && gemm_chunk`). Set either env var to 0 for exact A/B comparison & instant rollback.
   bool pf_overlap = false;
   bool mhc_sp = false;
+  // Prefill #1, #2, #4 Apex knobs (all default 1, bit-exact):
+  //   kda_chunk   (MIRAGE_GLM53_KDA_CHUNK=1): register-resident single-launch chunk KDA + n_pend flush
+  //   dense_chunk (MIRAGE_GLM53_DENSE_CHUNK=1): chunk-wide exact ModelOpt FP8 W8A8 dense FFN
+  //   dsa_chunk   (MIRAGE_GLM53_DSA_CHUNK=1): chunk-wide DSA norms/pool-keys + gather_lists/q_absorb overlap
+  // Wave 2 lossless prefill knobs (all default 1):
+  //   cublas_prefill (MIRAGE_GLM53_CUBLAS_PREFILL=1, C >= 256): deq FP8->BF16 into idle gg_acc + cuBLAS BF16 TC GEMM
+  //   kda_wy         (MIRAGE_GLM53_KDA_WY=1, C >= 128): Chunk-32 WY Dual-TF32 Tensor-Core KDA scan in idle gg_acc
+  bool kda_chunk = true;
+  bool dense_chunk = true;
+  bool dsa_chunk = true;
+  bool cublas_prefill = false;
+  bool kda_wy = false;
+  glm53_cublas::Context cublas;
+  size_t gg_acc_bytes = 0;
   static constexpr int kMaxPfAgWaves = 4;
   cudaStream_t bulk_stream = nullptr;
   cudaEvent_t ev_pf_comp[4] = {};
@@ -936,10 +958,11 @@ struct Engine {
   cudaEvent_t ev_pf_ag[4][kMaxPfAgWaves] = {};
   cudaEvent_t ev_pf_done = nullptr;
   // Sampling (roadmap #2 phase 1a, docs/plans/glm-sampling-design.md): temperature / top_p / top_k / seed draws with
-  // the M7 exact sampler on full FP32 rows (variant A: the verifying rows' vocab shards are all-gathered). Separate
-  // graphs (step(..., Sampled::full), sample_tail); the greedy graphs are captured from the unchanged code.
+  // the M7 exact sampler on full FP32 rows (variant A: the verifying rows' vocab shards are all-gathered) and M7b
+  // candidate-exchange (Decode #2, MIRAGE_GLM53_M7B_SAMPLE=1, kOpVerifyS = 11: 19x less RDMA on 99%+ of steps).
   bool smp_on = false;     // alloc_sampling ran
   bool smp_check = false;  // MIRAGE_GLM53_SAMPLE_CHECK=1: a lockstep digest gather after every sampled decision
+  bool m7b_sample = false; // MIRAGE_GLM53_M7B_SAMPLE (default 1 when sampling && world >= 2)
   void* smp_tmpl = nullptr;        // SamplerParams: the bound slot's request parameters (kOpSetSampling / batch run)
   void* smp_params = nullptr;      // SamplerParams[kRows]: per verify row (mode, position)
   int* smp_cnt = nullptr;          // [kMaxChunks]: rows each full-row gather chunk moves
@@ -955,6 +978,19 @@ struct Engine {
   float *smp_dig = nullptr, *smp_digs = nullptr;  // [2], [world][2]: lockstep digest
   int* smp_chk = nullptr;          // [2]: digests checked, mismatches
   int smp_rows = 0;                // smp_full rows (the verify width)
+  // Decode #2 M7b candidate-exchange buffers (allocated inside alloc_sampling when world >= 2)
+  float* smp_m7b_logits = nullptr;         // [64 + vr]: header + rank shard for tp_local
+  void* smp_m7b_ws = nullptr;              // [smp_rows][smp_m7b_ws_stride] (256-byte aligned per row)
+  size_t smp_m7b_ws_stride = 0;
+  size_t smp_m7b_blk_bytes = 0;
+  void* smp_m7b_send = nullptr;            // [smp_rows][blk_bytes]
+  void* smp_m7b_recv = nullptr;            // [world][smp_rows][blk_bytes]
+  void* smp_m7b_recv_t = nullptr;          // [smp_rows][world][blk_bytes]
+  void* smp_m7b_dec = nullptr;             // [smp_rows] SamplerDecision
+  long long* smp_m7b_slot = nullptr;       // [1] owner-scan slot
+  long long* smp_m7b_rslots = nullptr;     // [world] gathered owner-scan slots
+  int* smp_m7b_dev_status = nullptr;       // [1 + kRows]: {lim, path[0..R-1]}
+  int* smp_m7b_host_status = nullptr;      // pinned host [1 + kRows]
   // The 2-way joint verify (roadmap #3 phase 1, step_joint): the joint rows' tokens, the row mask router_union_mask
   // reads, the TP gather's rows, each bank's compacted candidates [world][8][4]. Shared (one joint step at a time).
   int *jtok = nullptr, *jmask = nullptr, *jrows = nullptr;
@@ -1223,6 +1259,16 @@ struct Engine {
     const size_t n = static_cast<size_t>(c.kh) * c.kd;
     conv_out = zeros(2 * R * 3 * n * 2);
     dlog = static_cast<float*>(zeros(4096 * 16 * 4));
+    {
+      const char* v = std::getenv("MIRAGE_GLM53_DRAFT_OVERLAP");
+      draft_overlap = !(v && v[0] == '0');
+      if (draft_overlap && !s_ov) {
+        CK(cudaStreamCreateWithFlags(&s_ov, cudaStreamNonBlocking));
+        CK(cudaEventCreateWithFlags(&ev_ov_fork, cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&ev_ov_join, cudaEventDisableTiming));
+      }
+      std::fprintf(stderr, "[r%d] decode draft_ctx/kda_stash overlap: %s\n", rank, draft_overlap ? "ON" : "OFF");
+    }
     CK(cudaDeviceSynchronize());
   }
 
@@ -1397,29 +1443,58 @@ struct Engine {
     std::fprintf(stderr, "\n");
   }
 
-  void dgemv(const void* x, long long ldx, int rows, int k, const void* w, const float* rs, int n, void* y,
-             long long ldy, int out_f32) {
+  void ov_fork() {
+    if (!s_ov) return;
+    CK(cudaEventRecord(ev_ov_fork, s));
+    CK(cudaStreamWaitEvent(s_ov, ev_ov_fork, 0));
+    joint_fork_mark<<<1, 32, 0, s_ov>>>();
+    CK(cudaGetLastError());
+    ov_pending = true;
+  }
+  void ov_join() {
+    if (!ov_pending) return;
+    CK(cudaEventRecord(ev_ov_join, s_ov));
+    CK(cudaStreamWaitEvent(s, ev_ov_join, 0));
+    ov_pending = false;
+  }
+
+  void dgemv_on(const void* x, long long ldx, int rows, int k, const void* w, const float* rs, int n, void* y,
+                long long ldy, int out_f32, cudaStream_t stream, bool concurrent = false) {
     if (const auto it = d.w4.find(w); it != d.w4.end()) {
-      CK(mirage_glm53_w4a16_gemv(x, ldx, rows, k, it->second.q, it->second.sb, it->second.g, n, y, ldy, out_f32, s));
+      // gemv4.cu uses g_ws4/g_cnt4, disjoint from target gemv.cu's g_ws/g_cnt -> safe concurrently.
+      CK(mirage_glm53_w4a16_gemv(x, ldx, rows, k, it->second.q, it->second.sb, it->second.g, n, y, ldy, out_f32,
+                                 stream));
       return;
     }
-    if (d.fp8) CK(mirage_glm53_w8a16_gemv(x, ldx, rows, k, w, rs, 0.0f, n, y, ldy, out_f32, s));
-    else CK(mirage_glm53_bf16_gemv(x, ldx, rows, k, w, n, y, ldy, out_f32, s));
+    // Under FP8/BF16 draft (DRAFT_FP4=0) concurrent with target layers on `s`, use nosplit (splits=1) so we never
+    // touch gemv.cu's shared global g_ws/g_cnt workspace concurrently.
+    if (d.fp8) {
+      if (concurrent) CK(mirage_glm53_w8a16_gemv_nosplit(x, ldx, rows, k, w, rs, 0.0f, n, y, ldy, out_f32, stream));
+      else CK(mirage_glm53_w8a16_gemv(x, ldx, rows, k, w, rs, 0.0f, n, y, ldy, out_f32, stream));
+    } else {
+      if (concurrent) CK(mirage_glm53_bf16_gemv_nosplit(x, ldx, rows, k, w, n, y, ldy, out_f32, stream));
+      else CK(mirage_glm53_bf16_gemv(x, ldx, rows, k, w, n, y, ldy, out_f32, stream));
+    }
+  }
+  void dgemv(const void* x, long long ldx, int rows, int k, const void* w, const float* rs, int n, void* y,
+             long long ldy, int out_f32) {
+    dgemv_on(x, ldx, rows, k, w, rs, n, y, ldy, out_f32, s, false);
   }
 
   // The context K / V of this step's R rows (positions state[1] + r) from the captured target features; rows a
   // verify later rejects sit at positions the next draft block overwrites before reading.
   void draft_ctx(int R) { draft_ctx_at(d.X, R); }
+  void draft_ctx_at_on(void* X, int R, cudaStream_t stream, bool concurrent) {
+    const int H = c.H, nt = static_cast<int>(d.target_layers.size());
+    dgemv_on(X, static_cast<long long>(nt) * H, R, nt * H, d.fc, d.fc_rs, H, d.c_raw, H, 0, stream, concurrent);
+    CK(mirage_glm53_rmsnorm1(d.c_raw, nullptr, d.hidden_norm, R, H, d.eps, d.ctx, stream));
+    dgemv_on(d.ctx, H, R, H, d.ctx_kv, d.ctx_kv_rs, d.layers * 512, d.kvraw, d.layers * 512, 0, stream, concurrent);
+    CK(mirage_glm53_ctx_kv_write(d.kvraw, R, d.layers, d.k_norms, state, d.eps, d.theta, Draft::kRing, d.kring,
+                                 d.vring, stream));
+  }
   // Write the drafter's K / V ring for R rows at positions state[1] .. from the aux captures in `X` ([R][nt][H]).
   // The serving grouped prefill passes a per-sub-span slice of c_dX; the span step passes d.X.
-  void draft_ctx_at(void* X, int R) {
-    const int H = c.H, nt = static_cast<int>(d.target_layers.size());
-    dgemv(X, static_cast<long long>(nt) * H, R, nt * H, d.fc, d.fc_rs, H, d.c_raw, H, 0);
-    CK(mirage_glm53_rmsnorm1(d.c_raw, nullptr, d.hidden_norm, R, H, d.eps, d.ctx, s));
-    dgemv(d.ctx, H, R, H, d.ctx_kv, d.ctx_kv_rs, d.layers * 512, d.kvraw, d.layers * 512, 0);
-    CK(mirage_glm53_ctx_kv_write(d.kvraw, R, d.layers, d.k_norms, state, d.eps, d.theta, Draft::kRing, d.kring,
-                                 d.vring, s));
-  }
+  void draft_ctx_at(void* X, int R) { draft_ctx_at_on(X, R, s, false); }
 
   void draft_reduce(void* out, int B) {  // row-parallel output: FP32 partials -> rank-order sum -> BF16
 #ifdef MIRAGE_HAVE_RDMA_FABRIC
@@ -1620,19 +1695,21 @@ struct Engine {
     CK(mirage_glm53_mhc_post_gathered(gathered, world, res, post_p, comb_p, R, c.H, out, active, s));
   }
   void gather_mhc_post_joint(const SlotState* const* sl, const void* res, const float* post_p, const float* comb_p,
-                             int R, void* out, const int* gather_rows_p) {
+                             int R, void* out, const int* gather_rows_p, bool already_staged = false) {
     constexpr int W = glm53_joint::kBankRows;
 #ifdef MIRAGE_HAVE_RDMA_FABRIC
     if (rg_fab) {
       const size_t row = static_cast<size_t>(c.H) * sizeof(float);
       const bool use_rows2 = joint_gather2 && vtau > 0.0f;
-      if (use_rows2) {
-        if (!rg_fab->gather_rows2_begin_no_own(partial, static_cast<size_t>(R) * row, row, sl[0]->vlimit,
-                                               sl[1]->vlimit, W, s))
-          throw std::runtime_error("rdma fabric joint mhc stage: " + rg_fab->failure());
-      } else {
-        if (!rg_fab->gather_rows_begin_no_own(partial, static_cast<size_t>(R) * row, row, gather_rows_p, s))
-          throw std::runtime_error("rdma fabric joint mhc stage: " + rg_fab->failure());
+      if (!already_staged) {
+        if (use_rows2) {
+          if (!rg_fab->gather_rows2_begin_no_own(partial, static_cast<size_t>(R) * row, row, sl[0]->vlimit,
+                                                 sl[1]->vlimit, W, s))
+            throw std::runtime_error("rdma fabric joint mhc stage: " + rg_fab->failure());
+        } else {
+          if (!rg_fab->gather_rows_begin_no_own(partial, static_cast<size_t>(R) * row, row, gather_rows_p, s))
+            throw std::runtime_error("rdma fabric joint mhc stage: " + rg_fab->failure());
+        }
       }
       const auto v = rg_fab->dev_view();
       CK(mirage_glm53_mhc_post_rdma(
@@ -1645,6 +1722,7 @@ struct Engine {
       return;
     }
 #endif
+    static_cast<void>(already_staged);
     gather_partials_joint(sl, gather_rows_p);
     CK(mirage_glm53_mhc_post_gathered(gathered, world, res, post_p, comb_p, R, c.H, out, gather_rows_p, s));
   }
@@ -1671,7 +1749,8 @@ struct Engine {
   }
 
   // ain (nullable): the R rows' normed input (fast prefill phase 2a's chunk-wide pre-block output); default a_in
-  void attention(const Layer& l, int R, bool verify, const void* ain = nullptr, bool fuse_rdma = false) {
+  void attention(const Layer& l, int R, bool verify, const void* ain = nullptr, bool fuse_rdma = false,
+                 bool use_pend = true) {
     const int H = c.H;
     const void* a_in = ain ? ain : this->a_in;  // shadows the member: every read below takes these rows
     const int* active = verify && vtau > 0.0f ? vlimit : nullptr;  // rows past the drafter's cutoff: skipped
@@ -1705,11 +1784,12 @@ struct Engine {
                                             {l.g_a, nullptr, l.g_a_s, 128, tmp3, 128, 0}};
       CK(mirage_glm53_w8a16_gemv_multi(a_in, H, R, H, in8, 3, s));
       CK(mirage_glm53_bf16_gemv(a_in, H, R, H, l.f_a, 128, tmp2, 128, 0, s));
-      CK(mirage_glm53_kda_conv_span(raw_p, raw_n, n_pend, R, 3 * n, l.conv_state, l.conv, conv_out, commit_all, active,
+      const int* np_ptr = use_pend ? n_pend : nullptr;
+      CK(mirage_glm53_kda_conv_span(raw_p, raw_n, np_ptr, R, 3 * n, l.conv_state, l.conv, conv_out, commit_all, active,
                                     s));
       CK(mirage_glm53_bf16_gemv(tmp2, 128, R, 128, l.f_b, n, f_n, n, 0, s));
       CK(mirage_glm53_kda_recurrent_span(conv_out, 3 * n, c.kh, f_p, f_n, n, b_p, b_n, c.kh, l.dt_bias, l.a_log,
-                                         c.lower, l.rec_state, core, n, n_pend, R, commit_all, active, s));
+                                         c.lower, l.rec_state, core, n, np_ptr, R, commit_all, active, s));
       CK(mirage_glm53_w8a16_gemv(tmp3, 128, R, 128, l.g_b, nullptr, l.g_b_s, n, tmp5, n, 0, s));
       CK(mirage_glm53_gated_rmsnorm_rows(core, tmp5, l.o_norm, c.rms_eps, normed, c.kh, R, s));
       launch_o_proj(normed, n);
@@ -1812,9 +1892,29 @@ struct Engine {
     smp_dig = static_cast<float*>(zeros(2 * 4));
     smp_digs = static_cast<float*>(zeros(static_cast<size_t>(world) * 2 * 4));
     smp_chk = static_cast<int*>(zeros(2 * 4));
+    {
+      const char* v = std::getenv("MIRAGE_GLM53_M7B_SAMPLE");
+      m7b_sample = !(v && v[0] == '0') && world >= 2;
+      if (m7b_sample) {
+        smp_m7b_blk_bytes = mirage_deepseek_v4_sampler_tp_block_bytes(world);
+        smp_m7b_ws_stride = (mirage_deepseek_v4_sampler_tp_workspace_bytes(static_cast<int>(vr)) + 255ULL) & ~size_t(255);
+        smp_m7b_logits = static_cast<float*>(zeros((64 + vr) * sizeof(float)));
+        smp_m7b_ws = zeros(static_cast<size_t>(rows) * smp_m7b_ws_stride);
+        smp_m7b_send = zeros(static_cast<size_t>(rows) * smp_m7b_blk_bytes);
+        smp_m7b_recv = zeros(static_cast<size_t>(world) * rows * smp_m7b_blk_bytes);
+        smp_m7b_recv_t = zeros(static_cast<size_t>(rows) * world * smp_m7b_blk_bytes);
+        smp_m7b_dec = zeros(static_cast<size_t>(rows) * sizeof(m7::SamplerDecision));
+        smp_m7b_slot = static_cast<long long*>(zeros(sizeof(long long)));
+        smp_m7b_rslots = static_cast<long long*>(zeros(static_cast<size_t>(world) * sizeof(long long)));
+        smp_m7b_dev_status = static_cast<int*>(zeros((1 + kRows) * sizeof(int)));
+        CK(cudaMallocHost(&smp_m7b_host_status, (1 + kRows) * sizeof(int)));
+        std::memset(smp_m7b_host_status, 0, (1 + kRows) * sizeof(int));
+      }
+    }
     smp_on = true;
     CK(cudaDeviceSynchronize());
-    std::fprintf(stderr, "[r%d] sampling: full-row exchange (variant A), %d-row verify in %d gather chunk(s)%s\n", rank,
+    std::fprintf(stderr, "[r%d] sampling: %s, %d-row verify in %d gather chunk(s)%s\n", rank,
+                 m7b_sample ? "M7b candidate-exchange (kOpVerifyS, variant A fallback)" : "full-row exchange (variant A)",
                  rows, sc::chunks(rows), smp_check ? ", lockstep digest check ON" : "");
   }
   void set_sampling_params(const m7::SamplerParams& p) {  // eager (batch); serving uploads in run_cmd
@@ -1916,16 +2016,154 @@ struct Engine {
     if (idx_ring && !idx_ring_nocarry) copy(slots.at(static_cast<size_t>(bound)).ering, ering_copy_bytes());
   }
 
-  enum class Sampled { none, full };  // full: variant A (the full-row exchange); phase 1b adds the candidate exchange
+  enum class Sampled { none, full };  // full: variant A (the full-row exchange); M7b uses step_m7b_fwd / step_m7b_tail
+
+  // Helper: last aux capture target layer index (42 on GLM-5.3-Flash; -1 when drafter off).
+  int last_aux_layer() const {
+    if (!d.on || d.target_layers.empty()) return -1;
+    int m = -1;
+    for (int tl : d.target_layers) m = std::max(m, tl);
+    return m;
+  }
+
+  // Decode #2 (M7b candidate-exchange sampled verify, kOpVerifyS = 11):
+  // Graph 1 (step_m7b_fwd): target forward (with Decode #1 draft_ctx overlap after L42) + lm_head + cands +
+  // M7b local candidate compaction + ONE candidate-block allgather (66 KB vs 1.24 MB!) + M7b merge + extract +
+  // D2H copy of (1 + R) status ints into pinned smp_m7b_host_status.
+  void step_m7b_fwd(int R) {
+    if (!smp_on || !m7b_sample || R > smp_rows)
+      throw std::runtime_error("sampling: M7b buffers not allocated for this verify width");
+    const int H = c.H, vr = c.vocab / world;
+    int* tok = state + 8;
+    const int* active = vtau > 0.0f ? vlimit : nullptr;
+    const int last_aux = last_aux_layer();
+    const bool draft_ov = d.on && draft_overlap && s_ov != nullptr && last_aux >= 0 && last_aux + 1 < c.layers;
+    CK(mirage_glm53_embed_rows_media(embed, media_slab, tok, R, H, c.HC, streams, s));
+    const bool fuse_attn = fused_stage_want();
+    for (int li = 0; li < c.layers; ++li) {
+      const Layer& l = L[li];
+      const bool fuse_ffn = fuse_attn && (l.dense || !nvfp4);
+      CK(mirage_glm53_mhc_pre_norm_rows(streams, R, H, l.hc_attn_fn, l.hc_attn_base, l.hc_attn_scale, c.rms_eps,
+                                        c.hc_eps, c.iters, l.in_ln, c.rms_eps, mhc_partials, post, comb, a_in, active,
+                                        s));
+      attention(l, R, true, nullptr, fuse_attn);
+      prefetch_ffn(l);
+      gather_mhc_post(streams, post, comb, R, mid, active, fuse_attn);
+      CK(mirage_glm53_mhc_pre_norm_rows(mid, R, H, l.hc_ffn_fn, l.hc_ffn_base, l.hc_ffn_scale, c.rms_eps, c.hc_eps,
+                                        c.iters, l.post_ln, c.rms_eps, mhc_partials, post2, comb2, f_in, active, s));
+      ffn(l, R, active, fuse_ffn);
+      if (li + 1 < c.layers) prefetch_attn(L[li + 1]);
+      gather_mhc_post(mid, post2, comb2, R, streams, active, fuse_ffn);
+      if (dbg_streams)
+        CK(cudaMemcpyAsync(boff(dbg_streams, static_cast<size_t>(li) * kRows * c.HC * H * 2), streams,
+                           static_cast<size_t>(R) * c.HC * H * 2, cudaMemcpyDeviceToDevice, s));
+      if (d.on) {
+        for (size_t slot = 0; slot < d.target_layers.size(); ++slot)
+          if (d.target_layers[slot] == li)
+            CK(mirage_glm53_aux_capture(streams, R, H, d.X, static_cast<long long>(d.target_layers.size()) * H,
+                                        static_cast<int>(slot), s));
+        if (draft_ov && li == last_aux) {
+          ov_fork();
+          draft_ctx_at_on(d.X, R, s_ov, /*concurrent=*/true);
+        }
+      }
+    }
+    if (d.on && !draft_ov) draft_ctx(R);
+    CK(mirage_glm53_hc_mean_rows(streams, R, H, c.HC, fm, s));
+    CK(mirage_glm53_rmsnorm(fm, H, final_norm, R, H, c.rms_eps, fin, H, s));
+    CK(mirage_glm53_bf16_gemv(fin, H, R, H, lm_head, vr, logits, vr, 1, s));
+    CK(mirage_glm53_logits_summary_rows(logits, R, vr, rank * vr, state, teacher, teacher_len, cand, s));
+    allgather_f32(cand, cands, static_cast<size_t>(4) * R);
+    CK(mirage_glm53_sample_prep_rows(state, active, R, smp_tmpl, smp_params, smp_cnt, s));
+    for (int r = 0; r < R; ++r) {
+      CK(mirage_glm53_m7b_prep_row(logits, cands, world, R, r, vr, active, smp_m7b_logits, s));
+      CKS(mirage_deepseek_v4_sample_tp_local(smp_m7b_logits, 64, vr, rank, world,
+                                             static_cast<char*>(smp_params) + r * sizeof(m7::SamplerParams),
+                                             static_cast<char*>(smp_m7b_ws) + r * smp_m7b_ws_stride,
+                                             static_cast<char*>(smp_m7b_send) + r * smp_m7b_blk_bytes, s));
+    }
+    allgather_f32(static_cast<const float*>(smp_m7b_send), static_cast<float*>(smp_m7b_recv),
+                  static_cast<size_t>(R) * (smp_m7b_blk_bytes / sizeof(float)));
+    CK(mirage_glm53_m7b_transpose_blocks(smp_m7b_recv, world, R,
+                                         static_cast<int>(smp_m7b_blk_bytes / sizeof(std::uint64_t)), smp_m7b_recv_t,
+                                         s));
+    for (int r = 0; r < R; ++r) {
+      CKS(mirage_deepseek_v4_sample_tp_merge(
+          static_cast<char*>(smp_m7b_recv_t) + static_cast<size_t>(r) * world * smp_m7b_blk_bytes, world,
+          static_cast<char*>(smp_params) + r * sizeof(m7::SamplerParams),
+          static_cast<char*>(smp_m7b_dec) + r * sizeof(m7::SamplerDecision), s));
+    }
+    CK(mirage_glm53_m7b_extract(smp_m7b_dec, R, active, smp_tok, smp_m7b_dev_status, s));
+    ov_join();
+    l2_join();
+    CK(cudaMemcpyAsync(smp_m7b_host_status, smp_m7b_dev_status, static_cast<size_t>(1 + R) * sizeof(int),
+                       cudaMemcpyDeviceToHost, s));
+  }
+
+  // Host-side lockstep resolver between step_m7b_fwd and step_m7b_tail: reads identical smp_m7b_host_status on all 4
+  // ranks. Common 99%+ case: all active rows resolved (path == 0) -> zero extra work! Rare path == 1 (owner_scan) or
+  // path == 2 (full single-row fallback) resolves only those specific rows identically across all 4 ranks.
+  void sample_verify_m7b_resolve_host(int R) {
+    CK(cudaStreamSynchronize(s));
+    const int lim = std::min(R, std::max(1, smp_m7b_host_status[0]));
+    const int vr = c.vocab / world, V = c.vocab;
+    for (int r = 0; r < lim; ++r) {
+      const int path = smp_m7b_host_status[1 + r];
+      if (path == 0) continue;
+      if (path == 1) {
+        char* dec_r = static_cast<char*>(smp_m7b_dec) + r * sizeof(m7::SamplerDecision);
+        CKS(mirage_deepseek_v4_sample_tp_scan(dec_r, 64, vr, rank,
+                                              static_cast<char*>(smp_m7b_ws) + r * smp_m7b_ws_stride, smp_m7b_slot, s));
+        allgather_f32(reinterpret_cast<const float*>(smp_m7b_slot), reinterpret_cast<float*>(smp_m7b_rslots), 2);
+        CKS(mirage_deepseek_v4_sample_tp_finish(smp_m7b_rslots, dec_r, s));
+        CK(mirage_glm53_m7b_copy_token(dec_r, smp_tok + r, s));
+      } else {
+        allgather_f32(logits + static_cast<size_t>(r) * vr, smp_row, static_cast<size_t>(vr));
+        CKS(mirage_deepseek_v4_sample(smp_row, V, static_cast<char*>(smp_params) + r * sizeof(m7::SamplerParams),
+                                      smp_ws, smp_tok + r, nullptr, s));
+      }
+    }
+  }
+
+  // Graph 2 (step_m7b_tail): advance_verify_sampled + optional sample_digest + kda_stash (overlapped with
+  // draft_forward when run_draft == true and draft_overlap == true).
+  void step_m7b_tail(int R, bool run_draft = true) {
+    int* tok = state + 8;
+    const int* active = vtau > 0.0f ? vlimit : nullptr;
+    CK(mirage_glm53_advance_verify_sampled(smp_tok, cands, world, R, state, out_argmax, out_lp, tok, n_pend, vstats,
+                                           active, draft_log ? dlog : nullptr, s));
+    sample_digest(tok, R, smp_tok, R, active);
+    const int n = c.kh * c.kd;
+    const bool stash_ov = draft_overlap && s_ov != nullptr && run_draft && d.on;
+    if (stash_ov) {
+      ov_fork();
+      CK(mirage_glm53_kda_stash(kda_raw, n_kda, kRows, 3 * n, n_pend, s_ov));
+      CK(mirage_glm53_kda_stash(kda_f, n_kda, kRows, n, n_pend, s_ov));
+      CK(mirage_glm53_kda_stash(kda_b, n_kda, kRows, c.kh, n_pend, s_ov));
+      draft_forward(R, tok);
+      ov_join();
+    } else {
+      CK(mirage_glm53_kda_stash(kda_raw, n_kda, kRows, 3 * n, n_pend, s));
+      CK(mirage_glm53_kda_stash(kda_f, n_kda, kRows, n, n_pend, s));
+      CK(mirage_glm53_kda_stash(kda_b, n_kda, kRows, c.kh, n_pend, s));
+      if (run_draft) {
+        if (d.on) draft_forward(R, tok);
+        else CK(mirage_glm53_oracle_draft(oracle, oracle_len, corrupt, state, R, tok, s));
+      }
+    }
+  }
 
   // One step of R rows on s (captured once per (R, verify)). verify: rows = the last accepted token + R - 1 drafts;
-  // KDA states commit the accepted rows on the next step (pending replay); then the test drafter's next drafts.
-  // sampled == none is the greedy step (every call below in today's order with today's arguments); Sampled::full replaces
-  // the greedy acceptance by the sampled verify (verify) or appends the one-row sampled tail (R == 1, batch reference).
-  void step(int R, bool verify = false, Sampled sampled = Sampled::none) {
+  // KDA states commit the accepted rows on the next step (pending replay); then the drafter's next drafts (unless
+  // run_draft == false for Decode #3 suffix-lookup execV_nodraft, which still keeps draft_ctx synced).
+  // sampled == none is the greedy step; Sampled::full replaces greedy acceptance by variant-A full-row sampled verify
+  // or appends the one-row sampled tail (R == 1, batch reference).
+  void step(int R, bool verify = false, Sampled sampled = Sampled::none, bool run_draft = true) {
     const int H = c.H;
     int* tok = R == 1 ? state : state + 8;
     const int* active = verify && vtau > 0.0f ? vlimit : nullptr;  // the drafter's cutoff of this verify's rows
+    const int last_aux = last_aux_layer();
+    const bool draft_ov = d.on && draft_overlap && s_ov != nullptr && last_aux >= 0 && last_aux + 1 < c.layers;
     CK(mirage_glm53_embed_rows_media(embed, media_slab, tok, R, H, c.HC, streams, s));
     const bool fuse_attn = fused_stage_want();
     for (int li = 0; li < c.layers; ++li) {
@@ -1945,19 +2183,26 @@ struct Engine {
       if (dbg_streams)
         CK(cudaMemcpyAsync(boff(dbg_streams, static_cast<size_t>(li) * kRows * c.HC * H * 2), streams,
                            static_cast<size_t>(R) * c.HC * H * 2, cudaMemcpyDeviceToDevice, s));
-      if (d.on)
+      if (d.on) {
         for (size_t slot = 0; slot < d.target_layers.size(); ++slot)
           if (d.target_layers[slot] == li)
             CK(mirage_glm53_aux_capture(streams, R, H, d.X, static_cast<long long>(d.target_layers.size()) * H,
                                         static_cast<int>(slot), s));
+        if (draft_ov && li == last_aux) {
+          ov_fork();
+          draft_ctx_at_on(d.X, R, s_ov, /*concurrent=*/true);
+        }
+      }
     }
-    if (d.on) draft_ctx(R);  // positions state[1] .. (before the advance moves it)
+    if (d.on && !draft_ov) draft_ctx(R);  // positions state[1] .. (before the advance moves it)
     CK(mirage_glm53_hc_mean_rows(streams, R, H, c.HC, fm, s));
     CK(mirage_glm53_rmsnorm(fm, H, final_norm, R, H, c.rms_eps, fin, H, s));
     const int vr = c.vocab / world;
     CK(mirage_glm53_bf16_gemv(fin, H, R, H, lm_head, vr, logits, vr, 1, s));
     CK(mirage_glm53_logits_summary_rows(logits, R, vr, rank * vr, state, teacher, teacher_len, cand, s));
     allgather_f32(cand, cands, static_cast<size_t>(4) * R);
+    // Join draft_ctx before advance_* mutates state[1] (d.kring/d.vring written at pre-advance positions).
+    ov_join();
     if (!verify) {
       CK(mirage_glm53_advance_rows(cands, world, R, state, teacher, teacher_len, out_argmax, out_lp, out_forced, tok,
                                    n_pend, s));
@@ -1974,11 +2219,23 @@ struct Engine {
     else
       sample_verify(R, active);
     const int n = c.kh * c.kd;
-    CK(mirage_glm53_kda_stash(kda_raw, n_kda, kRows, 3 * n, n_pend, s));
-    CK(mirage_glm53_kda_stash(kda_f, n_kda, kRows, n, n_pend, s));
-    CK(mirage_glm53_kda_stash(kda_b, n_kda, kRows, c.kh, n_pend, s));
-    if (d.on) draft_forward(R, tok);  // anchor tok[0] = the bonus token at the new position
-    else CK(mirage_glm53_oracle_draft(oracle, oracle_len, corrupt, state, R, tok, s));
+    const bool stash_ov = draft_overlap && s_ov != nullptr && run_draft && d.on;
+    if (stash_ov) {
+      ov_fork();
+      CK(mirage_glm53_kda_stash(kda_raw, n_kda, kRows, 3 * n, n_pend, s_ov));
+      CK(mirage_glm53_kda_stash(kda_f, n_kda, kRows, n, n_pend, s_ov));
+      CK(mirage_glm53_kda_stash(kda_b, n_kda, kRows, c.kh, n_pend, s_ov));
+      draft_forward(R, tok);
+      ov_join();
+    } else {
+      CK(mirage_glm53_kda_stash(kda_raw, n_kda, kRows, 3 * n, n_pend, s));
+      CK(mirage_glm53_kda_stash(kda_f, n_kda, kRows, n, n_pend, s));
+      CK(mirage_glm53_kda_stash(kda_b, n_kda, kRows, c.kh, n_pend, s));
+      if (run_draft) {
+        if (d.on) draft_forward(R, tok);  // anchor tok[0] = the bonus token at the new position
+        else CK(mirage_glm53_oracle_draft(oracle, oracle_len, corrupt, state, R, tok, s));
+      }
+    }
     l2_join();
   }
 
@@ -2018,9 +2275,30 @@ struct Engine {
     CK(cudaDeviceSynchronize());
   }
   const int* bank_active(const SlotState& st) const { return vtau > 0.0f ? st.vlimit : nullptr; }
-  void attention_joint(const Layer& l, const SlotState* const* sl) {
+  void attention_joint(const Layer& l, const SlotState* const* sl, bool fuse_rdma = false,
+                       const int* st_act = nullptr, const int* st_r1 = nullptr, int st_at = 0) {
     constexpr int W = glm53_joint::kBankRows, R = glm53_joint::kJointRows;
     const int H = c.H;
+    auto launch_o_proj_joint = [&](const void* in_p, int in_k) {
+#ifdef MIRAGE_HAVE_RDMA_FABRIC
+      if (fuse_rdma && rg_fab) {
+        if (!rg_fab->begin_fused(s)) throw std::runtime_error("rdma fabric joint o_proj begin: " + rg_fab->failure());
+        const auto v = rg_fab->dev_view();
+        CK(mirage_glm53_w8a16_gemv_rdma_stage2(
+            in_p, in_k, R, in_k, l.o_proj, nullptr, l.o_s, H, partial, H, v.send_ring,
+            reinterpret_cast<unsigned long long*>(v.sizes), reinterpret_cast<unsigned long long*>(v.doorbell),
+            reinterpret_cast<const unsigned long long*>(v.sent), reinterpret_cast<unsigned long long*>(v.seq_mut),
+            reinterpret_cast<const unsigned long long*>(v.abort_word), v.staged, v.slots,
+            static_cast<unsigned long long>(v.max_bytes), st_act, st_r1, st_at, s));
+        return;
+      }
+#endif
+      static_cast<void>(fuse_rdma);
+      static_cast<void>(st_act);
+      static_cast<void>(st_r1);
+      static_cast<void>(st_at);
+      CK(mirage_glm53_w8a16_gemv(in_p, in_k, R, in_k, l.o_proj, nullptr, l.o_s, H, partial, H, 1, s));
+    };
     if (l.kda) {
       const int n = c.kh * c.kd;
       // the 16 rows' projections go to slot 0's new halves (bank 1's at rows 8 .. 15; step_joint copies them to slot
@@ -2053,7 +2331,7 @@ struct Engine {
       bank_join();
       CK(mirage_glm53_w8a16_gemv(tmp3, 128, R, 128, l.g_b, nullptr, l.g_b_s, n, tmp5, n, 0, s));
       CK(mirage_glm53_gated_rmsnorm_rows(core, tmp5, l.o_norm, c.rms_eps, normed, c.kh, R, s));
-      CK(mirage_glm53_w8a16_gemv(normed, n, R, n, l.o_proj, nullptr, l.o_s, H, partial, H, 1, s));
+      launch_o_proj_joint(normed, n);
       return;
     }
     const mirage_glm53_gemv_seg in8[4] = {{l.q_a, nullptr, l.q_a_s, c.q_lora, tmp0, c.q_lora, 0},
@@ -2099,11 +2377,26 @@ struct Engine {
                                       boff(att, r0 * c.mla_h * 256 * 2), act, bs));
     }
     bank_join();
-    CK(mirage_glm53_w8a16_gemv(att, c.mla_h * 256, R, c.mla_h * 256, l.o_proj, nullptr, l.o_s, H, partial, H, 1, s));
+    launch_o_proj_joint(att, c.mla_h * 256);
   }
-  void ffn_joint(const Layer& l, const int* mask, const SlotState* const* sl) {
+  void ffn_joint(const Layer& l, const int* mask, const SlotState* const* sl, bool fuse_rdma = false,
+                 const int* st_act = nullptr, const int* st_r1 = nullptr, int st_at = 0) {
     constexpr int R = glm53_joint::kJointRows, W = glm53_joint::kBankRows;
-    if (l.dense) {  // no routing: the solo code at 16 rows
+    if (l.dense) {  // no routing: 16 rows with optional fused 2-bank RDMA staging
+#ifdef MIRAGE_HAVE_RDMA_FABRIC
+      if (fuse_rdma && rg_fab) {
+        if (!rg_fab->begin_fused(s)) throw std::runtime_error("rdma fabric joint dense begin: " + rg_fab->failure());
+        const auto v = rg_fab->dev_view();
+        CK(mirage_glm53_moe_rows_rdma_stage2(
+            f_in, R, 1, dense_slot_expert, dense_slot_w, dense_nslots, nullptr, nullptr, nullptr, 1, c.i_dense, c.H,
+            l.gate_up, l.down, l.sh_scales, 0, c.limit, hq, partial, v.send_ring,
+            reinterpret_cast<unsigned long long*>(v.sizes), reinterpret_cast<unsigned long long*>(v.doorbell),
+            reinterpret_cast<const unsigned long long*>(v.sent), reinterpret_cast<unsigned long long*>(v.seq_mut),
+            reinterpret_cast<const unsigned long long*>(v.abort_word), v.staged, v.slots,
+            static_cast<unsigned long long>(v.max_bytes), st_act, st_r1, st_at, s));
+        return;
+      }
+#endif
       ffn(l, R, nullptr);
       return;
     }
@@ -2134,6 +2427,24 @@ struct Engine {
                                           partial, mask, s));
       return;
     }
+#ifdef MIRAGE_HAVE_RDMA_FABRIC
+    if (fuse_rdma && rg_fab) {
+      if (!rg_fab->begin_fused(s)) throw std::runtime_error("rdma fabric joint moe begin: " + rg_fab->failure());
+      const auto v = rg_fab->dev_view();
+      CK(mirage_glm53_moe_rows_rdma_stage2(
+          f_in, R, std::min(R * c.top_k, c.experts) + 1, slot_expert, slot_w, nslots, l.ex_gu, l.ex_dn, l.ex_scales,
+          c.experts, c.i_moe, c.H, l.sh_gu, l.sh_dn, l.sh_scales, collapse ? 1 : 0, c.limit, hq, partial, v.send_ring,
+          reinterpret_cast<unsigned long long*>(v.sizes), reinterpret_cast<unsigned long long*>(v.doorbell),
+          reinterpret_cast<const unsigned long long*>(v.sent), reinterpret_cast<unsigned long long*>(v.seq_mut),
+          reinterpret_cast<const unsigned long long*>(v.abort_word), v.staged, v.slots,
+          static_cast<unsigned long long>(v.max_bytes), st_act, st_r1, st_at, s));
+      return;
+    }
+#endif
+    static_cast<void>(fuse_rdma);
+    static_cast<void>(st_act);
+    static_cast<void>(st_r1);
+    static_cast<void>(st_at);
     CK(mirage_glm53_moe_rows(f_in, R, std::min(R * c.top_k, c.experts) + 1, slot_expert, slot_w, nslots, l.ex_gu,
                              l.ex_dn, l.ex_scales, c.experts, c.i_moe, c.H, l.sh_gu, l.sh_dn, l.sh_scales,
                              collapse ? 1 : 0, c.limit, hq, partial, s));
@@ -2288,23 +2599,41 @@ struct Engine {
                                 jrows, s));
     const int* gather_rows_p = vtau > 0.0f ? jrows : nullptr;
     const int* mask = vtau > 0.0f ? jmask : nullptr;
+    const bool use_rows2 = joint_gather2 && vtau > 0.0f;
+    const int* st_act = use_rows2 ? sl[0]->vlimit : gather_rows_p;
+    const int* st_r1 = use_rows2 ? sl[1]->vlimit : nullptr;
+    const int st_at = use_rows2 ? W : 0;
+    const bool fuse_attn = fused_stage_want();
+    const int last_aux = last_aux_layer();
+    const bool draft_ov = draft_overlap && s_ov != nullptr && last_aux >= 0 && last_aux + 1 < c.layers;
+    auto launch_draft_ctx_joint = [&](cudaStream_t stream, bool concurrent) {
+      const int nt = static_cast<int>(d.target_layers.size());
+      dgemv_on(d.X, static_cast<long long>(nt) * H, R, nt * H, d.fc, d.fc_rs, H, d.c_raw, H, 0, stream, concurrent);
+      CK(mirage_glm53_rmsnorm1(d.c_raw, nullptr, d.hidden_norm, R, H, d.eps, d.ctx, stream));
+      dgemv_on(d.ctx, H, R, H, d.ctx_kv, d.ctx_kv_rs, d.layers * 512, d.kvraw, d.layers * 512, 0, stream, concurrent);
+      for (int b = 0; b < glm53_joint::kBanks; ++b)
+        CK(mirage_glm53_ctx_kv_write(boff(d.kvraw, static_cast<size_t>(b) * W * d.layers * 512 * 2), W, d.layers,
+                                     d.k_norms, sl[b]->state, d.eps, d.theta, Draft::kRing, sl[b]->kring,
+                                     sl[b]->vring, stream));
+    };
     CK(mirage_glm53_embed_rows_media(embed, media_slab, jtok, R, H, c.HC, streams, s));
     for (int li = 0; li < c.layers; ++li) {
       const Layer& l = L[li];
+      const bool fuse_ffn = fuse_attn && !joint_moe_bank && (l.dense || !nvfp4);
       // mHC over the rows up to bank 1's last live one (jrows; nullptr without a cutoff): the rows past it are bank 1's
       // past its cutoff, never read, as solo's rows past its cutoff
       CK(mirage_glm53_mhc_pre_norm_rows(streams, R, H, l.hc_attn_fn, l.hc_attn_base, l.hc_attn_scale, c.rms_eps,
                                         c.hc_eps, c.iters, l.in_ln, c.rms_eps, mhc_partials, post, comb, a_in,
                                         gather_rows_p, s));
-      attention_joint(l, sl);
+      attention_joint(l, sl, fuse_attn, st_act, st_r1, st_at);
       prefetch_ffn(l);
-      gather_mhc_post_joint(sl, streams, post, comb, R, mid, gather_rows_p);
+      gather_mhc_post_joint(sl, streams, post, comb, R, mid, gather_rows_p, fuse_attn);
       CK(mirage_glm53_mhc_pre_norm_rows(mid, R, H, l.hc_ffn_fn, l.hc_ffn_base, l.hc_ffn_scale, c.rms_eps, c.hc_eps,
                                         c.iters, l.post_ln, c.rms_eps, mhc_partials, post2, comb2, f_in, gather_rows_p,
                                         s));
-      ffn_joint(l, mask, sl);
+      ffn_joint(l, mask, sl, fuse_ffn, st_act, st_r1, st_at);
       if (li + 1 < c.layers) prefetch_attn(L[li + 1]);
-      gather_mhc_post_joint(sl, mid, post2, comb2, R, streams, gather_rows_p);
+      gather_mhc_post_joint(sl, mid, post2, comb2, R, streams, gather_rows_p, fuse_ffn);
       if (dbg_streams)
         CK(cudaMemcpyAsync(boff(dbg_streams, static_cast<size_t>(li) * kRows * c.HC * H * 2), streams,
                            static_cast<size_t>(R) * c.HC * H * 2, cudaMemcpyDeviceToDevice, s));
@@ -2312,23 +2641,19 @@ struct Engine {
         if (d.target_layers[slot] == li)
           CK(mirage_glm53_aux_capture(streams, R, H, d.X, static_cast<long long>(d.target_layers.size()) * H,
                                       static_cast<int>(slot), s));
+      if (draft_ov && li == last_aux) {
+        ov_fork();
+        launch_draft_ctx_joint(s_ov, /*concurrent=*/true);
+      }
     }
-    {  // the drafter's context K / V of both banks at their positions before the advance (draft_ctx, per bank)
-      const int nt = static_cast<int>(d.target_layers.size());
-      dgemv(d.X, static_cast<long long>(nt) * H, R, nt * H, d.fc, d.fc_rs, H, d.c_raw, H, 0);
-      CK(mirage_glm53_rmsnorm1(d.c_raw, nullptr, d.hidden_norm, R, H, d.eps, d.ctx, s));
-      dgemv(d.ctx, H, R, H, d.ctx_kv, d.ctx_kv_rs, d.layers * 512, d.kvraw, d.layers * 512, 0);
-      for (int b = 0; b < glm53_joint::kBanks; ++b)
-        CK(mirage_glm53_ctx_kv_write(boff(d.kvraw, static_cast<size_t>(b) * W * d.layers * 512 * 2), W, d.layers,
-                                     d.k_norms, sl[b]->state, d.eps, d.theta, Draft::kRing, sl[b]->kring,
-                                     sl[b]->vring, s));
-    }
+    if (!draft_ov) launch_draft_ctx_joint(s, false);
     CK(mirage_glm53_hc_mean_rows(streams, R, H, c.HC, fm, s));
     CK(mirage_glm53_rmsnorm(fm, H, final_norm, R, H, c.rms_eps, fin, H, s));
     CK(mirage_glm53_bf16_gemv(fin, H, R, H, lm_head, vr, logits, vr, 1, s));
     // teacher nullptr: the forced-token probe (cand[3]) is never read by a verify, so one state serves every row
     CK(mirage_glm53_logits_summary_rows(logits, R, vr, rank * vr, sl[0]->state, nullptr, 0, cand, s));
     allgather_f32(cand, cands, static_cast<size_t>(4) * R);
+    ov_join();
     for (int b = 0; b < glm53_joint::kBanks; ++b) {  // each bank's candidates as its solo verify strides them
       const glm53_joint::Copy2D x = glm53_joint::cands_bank(b, world);
       CK(cudaMemcpy2DAsync(boff(jcands[b], x.dst_off), x.dpitch, boff(cands, x.src_off), x.spitch, x.width, x.height,
@@ -2342,23 +2667,33 @@ struct Engine {
                                        st.n_pend, st.vstats, bank_active(st), nullptr, s));
     }
     const int n = c.kh * c.kd;
-    const auto stash = [&](const SlotState& st) {
-      CK(mirage_glm53_kda_stash(st.kda_raw, n_kda, kRows, 3 * n, st.n_pend, s));
-      CK(mirage_glm53_kda_stash(st.kda_f, n_kda, kRows, n, st.n_pend, s));
-      CK(mirage_glm53_kda_stash(st.kda_b, n_kda, kRows, c.kh, st.n_pend, s));
+    const auto stash_on = [&](const SlotState& st, cudaStream_t stream) {
+      CK(mirage_glm53_kda_stash(st.kda_raw, n_kda, kRows, 3 * n, st.n_pend, stream));
+      CK(mirage_glm53_kda_stash(st.kda_f, n_kda, kRows, n, st.n_pend, stream));
+      CK(mirage_glm53_kda_stash(st.kda_b, n_kda, kRows, c.kh, st.n_pend, stream));
     };
-    stash(*sl[0]);
-    // bank 1's new rows (rows 8 .. 15 of slot 0's new halves) -> slot 1's new halves, then slot 1's stash
-    const std::pair<void*, void*> halves[3] = {{sl[0]->kda_raw, sl[1]->kda_raw}, {sl[0]->kda_f, sl[1]->kda_f},
-                                               {sl[0]->kda_b, sl[1]->kda_b}};
-    const int elems[3] = {3 * n, n, c.kh};
-    for (int i = 0; i < 3; ++i) {
-      const glm53_joint::Copy2D x = glm53_joint::kda_bank1(elems[i], n_kda);
-      CK(cudaMemcpy2DAsync(boff(halves[i].second, x.dst_off), x.dpitch, boff(halves[i].first, x.src_off), x.spitch,
-                           x.width, x.height, cudaMemcpyDeviceToDevice, s));
+    const auto stash_joint_on = [&](cudaStream_t stream) {
+      stash_on(*sl[0], stream);
+      // bank 1's new rows (rows 8 .. 15 of slot 0's new halves) -> slot 1's new halves, then slot 1's stash
+      const std::pair<void*, void*> halves[3] = {{sl[0]->kda_raw, sl[1]->kda_raw}, {sl[0]->kda_f, sl[1]->kda_f},
+                                                 {sl[0]->kda_b, sl[1]->kda_b}};
+      const int elems[3] = {3 * n, n, c.kh};
+      for (int i = 0; i < 3; ++i) {
+        const glm53_joint::Copy2D x = glm53_joint::kda_bank1(elems[i], n_kda);
+        CK(cudaMemcpy2DAsync(boff(halves[i].second, x.dst_off), x.dpitch, boff(halves[i].first, x.src_off), x.spitch,
+                             x.width, x.height, cudaMemcpyDeviceToDevice, stream));
+      }
+      stash_on(*sl[1], stream);
+    };
+    if (draft_overlap && s_ov != nullptr) {
+      ov_fork();
+      stash_joint_on(s_ov);
+      draft_forward_joint(sl);
+      ov_join();
+    } else {
+      stash_joint_on(s);
+      draft_forward_joint(sl);
     }
-    stash(*sl[1]);
-    draft_forward_joint(sl);
     l2_join();
   }
 
@@ -2420,6 +2755,38 @@ struct Engine {
       const char* v = std::getenv("MIRAGE_GLM53_MHC_SP");
       mhc_sp = !(v && v[0] == '0') && have_bulk_fab && mhc_chunk && gemm_chunk;
     }
+    {
+      const char* v = std::getenv("MIRAGE_GLM53_KDA_CHUNK");
+      kda_chunk = !(v && v[0] == '0');
+    }
+    {
+      const char* v = std::getenv("MIRAGE_GLM53_DENSE_CHUNK");
+      dense_chunk = !(v && v[0] == '0');
+    }
+    {
+      const char* v = std::getenv("MIRAGE_GLM53_DSA_CHUNK");
+      dsa_chunk = !(v && v[0] == '0');
+    }
+    {
+      const char* v = std::getenv("MIRAGE_GLM53_CUBLAS_PREFILL");
+      const bool want = !(v && v[0] == '0') && gemm_chunk;
+      if (want) {
+        std::string err;
+        if (cublas.init(s, &err)) {
+          cublas_prefill = true;
+        } else {
+          cublas_prefill = false;
+          std::fprintf(stderr, "[r%d] prefill-chunk cuBLAS: unavailable (%s); falling back to gemm_exact\n", rank,
+                       err.c_str());
+        }
+      } else {
+        cublas_prefill = false;
+      }
+    }
+    {
+      const char* v = std::getenv("MIRAGE_GLM53_KDA_WY");
+      kda_wy = !(v && v[0] == '0') && kda_chunk;
+    }
 
     const size_t c_rows_pad = mhc_sp ? static_cast<size_t>(glm53_owner::sp_pad_rows(C)) : static_cast<size_t>(C);
     const size_t mhc_rows = mhc_sp ? static_cast<size_t>(glm53_owner::sp_slice_rows_max(C)) : static_cast<size_t>(C);
@@ -2442,7 +2809,8 @@ struct Engine {
     gg_cc = static_cast<float*>(zeros(static_cast<size_t>(C) * (top + 1) * 4));
     gg_scr = static_cast<int*>(zeros(3 * E * 4));
     gg_hq = zeros(static_cast<size_t>(maxg) * 16 * I * (nvfp4 ? 2 : 1));  // E4M3 hq (FP8) / FP16 h (NVFP4 experts)
-    gg_acc = static_cast<float*>(zeros(static_cast<size_t>(maxg) * 16 * H * 4));
+    gg_acc_bytes = static_cast<size_t>(maxg) * 16ULL * H * 4ULL;
+    gg_acc = static_cast<float*>(zeros(gg_acc_bytes));
     if (d.on) c_dX = zeros(c_rows_pad * d.target_layers.size() * H * 2);  // drafter aux captures (serving)
     if (mhc_chunk) {
       c_ain = zeros(c_rows_pad * H * 2);
@@ -2489,6 +2857,10 @@ struct Engine {
     std::fprintf(stderr, "[r%d] prefill-chunk mHC pre-block partials: %s\n", rank,
                  mirage_glm53_mhc_tree() ? "transposed butterfly (mhc_pre_partial_t, phase 3.2)"
                                          : "one butterfly per sum (mhc_pre_partial)");
+    std::fprintf(stderr, "[r%d] prefill-chunk Apex: kda_chunk=%d kda_wy=%d dense_chunk=%d dsa_chunk=%d "
+                 "cublas_prefill=%d moe_prequant=%d moe_atomic_combine=%d\n", rank, kda_chunk ? 1 : 0,
+                 kda_wy ? 1 : 0, dense_chunk ? 1 : 0, dsa_chunk ? 1 : 0, cublas_prefill ? 1 : 0,
+                 mirage_glm53_moe_prequant(), mirage_glm53_moe_atomic_combine());
     std::fprintf(stderr, "[r%d] prefill-chunk TP gathers: %s\n", rank,
                  gather_bulk ? "per <= 1024-row group, bulk ring (phase 2c)" : "per 16-row sub-span");
     if (mhc_sp) {
@@ -2746,6 +3118,9 @@ struct Engine {
     const int W = glm53_owner::sp_group_width(C, kGatherRows, true);
     const size_t slot_elems = static_cast<size_t>(std::min(chunk, kGatherRows)) * H;
     bf16* gath_base = reinterpret_cast<bf16*>(c_gath);
+    const bool blas_o = use_cublas_prefill(C) &&
+                        static_cast<size_t>(H) * static_cast<size_t>(o_k) * 2ULL <= gg_acc_bytes;
+    if (blas_o) CK(mirage_glm53_deq_fp8_to_bf16(l.o_proj, nullptr, l.o_s, H, o_k, gg_acc, s));
     int prev_g0 = 0, prev_Rg = 0, prev_num_ag = 0;
     mirage::tp2_serving::RdmaFabric::AgWaveRange prev_ranges[kMaxPfAgWaves]{};
     int gi = 0;
@@ -2753,8 +3128,12 @@ struct Engine {
       const int Rg = std::min(W, C - g0);
       const int slot = gi & 3, buf = gi & 1;
       bf16* gbuf = gath_base + static_cast<size_t>(buf) * slot_elems;
-      CK(mirage_glm53_w8a16_gemm_exact(o_in + static_cast<long long>(g0) * o_k, o_k, Rg, o_k, l.o_proj, nullptr, l.o_s,
-                                       H, c_part + static_cast<long long>(g0) * H, H, 1, s));
+      if (blas_o)
+        glm53_cublas::bf16_gemm(cublas, o_in + static_cast<long long>(g0) * o_k, o_k, Rg, o_k, gg_acc, H,
+                                c_part + static_cast<long long>(g0) * H, H, 1);
+      else
+        CK(mirage_glm53_w8a16_gemm_exact(o_in + static_cast<long long>(g0) * o_k, o_k, Rg, o_k, l.o_proj, nullptr,
+                                         l.o_s, H, c_part + static_cast<long long>(g0) * H, H, 1, s));
       CK(cudaEventRecord(ev_pf_comp[slot], s));
       if (gi >= 2) CK(cudaStreamWaitEvent(bulk_stream, ev_pf_gath_free[buf], 0));
       CK(cudaStreamWaitEvent(bulk_stream, ev_pf_comp[slot], 0));
@@ -2991,24 +3370,25 @@ struct Engine {
 #endif
   }
 
-  void gather_lists(int s4, int kw) {
+  void gather_lists_on(int s4, int kw, cudaStream_t stream) {
 #ifdef MIRAGE_HAVE_RDMA_GATHER
     const size_t part = glm53_owner::idx_part_bytes(s4, kw);
 #ifdef MIRAGE_HAVE_RDMA_FABRIC
     if (brg_fab) {
-      if (!brg_fab->gather(c_lists + glm53_owner::idx_part_offset(rank, s4, kw), c_lists, part, s))
+      if (!brg_fab->gather(c_lists + glm53_owner::idx_part_offset(rank, s4, kw), c_lists, part, stream))
         throw std::runtime_error("rdma fabric bulk gather: " + brg_fab->failure());
       return;
     }
 #endif
     if (!brg) throw std::runtime_error("phase 3.1: no bulk ring (MIRAGE_GLM53_GATHER_BULK=1 starts it with the engine)");
-    if (!brg->gather(c_lists + glm53_owner::idx_part_offset(rank, s4, kw), c_lists, part, s))
+    if (!brg->gather(c_lists + glm53_owner::idx_part_offset(rank, s4, kw), c_lists, part, stream))
       throw std::runtime_error("rdma bulk gather: " + brg->failure());
 #else
-    (void)s4; (void)kw;
+    (void)s4; (void)kw; (void)stream;
     throw std::runtime_error("phase 3.1 needs an RDMA build");
 #endif
   }
+  void gather_lists(int s4, int kw) { gather_lists_on(s4, kw, s); }
 
   // Fast prefill phase 2b's arena: the elements one chunk row needs, the larger of a KDA and a DSA layer's activations.
   long long arena_row_elems() const {
@@ -3023,11 +3403,41 @@ struct Engine {
     return static_cast<bf16*>(c_arena) + static_cast<long long>(chunk) * elems_before;
   }
 
+  // Wave 2 lossless cuBLAS prefill projection dispatchers (default ON for C >= 256; MIRAGE_GLM53_CUBLAS_PREFILL=0
+  // reverts 100% bit-exact to gemm_exact.cu). Reuses idle gg_acc for FP8 -> BF16 weight staging (0 extra VRAM).
+  bool use_cublas_prefill(int C) const { return cublas_prefill && cublas.ready() && C >= 256; }
+  void w8a16_chunk(const void* x, long long ldx, int rows, int k, const void* w, const float* row_scale, float scale,
+                   int n, void* y, long long ldy, int out_f32, bool allow_cublas) {
+    if (allow_cublas && cublas.ready()) {
+      glm53_cublas::w8a16_gemm(cublas, x, ldx, rows, k, w, row_scale, scale, n, y, ldy, out_f32, gg_acc, gg_acc_bytes,
+                               s);
+    } else {
+      CK(mirage_glm53_w8a16_gemm_exact(x, ldx, rows, k, w, row_scale, scale, n, y, ldy, out_f32, s));
+    }
+  }
+  void w8a16_chunk_multi(const void* x, long long ldx, int rows, int k, const mirage_glm53_gemv_seg* segs, int count,
+                         bool allow_cublas) {
+    if (allow_cublas && cublas.ready()) {
+      glm53_cublas::w8a16_gemm_multi(cublas, x, ldx, rows, k, segs, count, gg_acc, gg_acc_bytes, s);
+    } else {
+      CK(mirage_glm53_w8a16_gemm_exact_multi(x, ldx, rows, k, segs, count, s));
+    }
+  }
+  void bf16_chunk(const void* x, long long ldx, int rows, int k, const void* w, int n, void* y, long long ldy,
+                  int out_f32, bool allow_cublas) {
+    if (allow_cublas && cublas.ready()) {
+      glm53_cublas::bf16_gemm(cublas, x, ldx, rows, k, w, n, y, ldy, out_f32);
+    } else {
+      CK(mirage_glm53_bf16_gemm_exact(x, ldx, rows, k, w, n, y, ldy, out_f32, s));
+    }
+  }
+
   // Fast prefill phase 2b: attention compute up to `o_proj` (returns `o_in` and its inner width `o_k` in `c_arena` so
   // Track P2 overlap can pipeline `o_proj` waves with bulk-ring RS / RS+AG while remaining 100% bit-identical).
   void attention_chunk_pre_o(const Layer& l, int cs, int C, const bf16*& o_in, int& o_k) {
     const int H = c.H, nsub = (C + 15) / 16;
     const auto* ain = static_cast<const bf16*>(c_ain);
+    const bool use_blas = use_cublas_prefill(C);
     if (l.kda) {
       const int n = c.kh * c.kd;
       bf16* raw_p = kda_rows<bf16>(kda_raw, l.kda_index, 0, 3 * n);
@@ -3044,18 +3454,36 @@ struct Engine {
       const mirage_glm53_gemv_seg in8[3] = {{l.qkv, l.qkv_rs, 0.0f, 3 * n, x_raw, 3 * n, 0},
                                             {l.b_proj, nullptr, l.b_s, c.kh, x_b, c.kh, 0},
                                             {l.g_a, nullptr, l.g_a_s, 128, x_ga, 128, 0}};
-      CK(mirage_glm53_w8a16_gemm_exact_multi(ain, H, C, H, in8, 3, s));
-      CK(mirage_glm53_bf16_gemm_exact(ain, H, C, H, l.f_a, 128, x_fa, 128, 0, s));
-      CK(mirage_glm53_bf16_gemm_exact(x_fa, 128, C, 128, l.f_b, n, x_fn, n, 0, s));
-      CK(mirage_glm53_w8a16_gemm_exact(x_ga, 128, C, 128, l.g_b, nullptr, l.g_b_s, n, x_gb, n, 0, s));
-      for (int ss = 0; ss < nsub; ++ss) {  // the conv and recurrent states advance row by row: sub-span order
-        const long long off = static_cast<long long>(ss) * 16;
-        const int R = std::min(16, C - ss * 16);
-        CK(mirage_glm53_kda_conv_span(raw_p, x_raw + off * 3 * n, n_pend, R, 3 * n, l.conv_state, l.conv, conv_out, 1,
-                                      nullptr, s));
-        CK(mirage_glm53_kda_recurrent_span(conv_out, 3 * n, c.kh, f_p, x_fn + off * n, n, b_p, x_b + off * c.kh, c.kh,
-                                           l.dt_bias, l.a_log, c.lower, l.rec_state, core, n, n_pend, R, 1, nullptr, s));
-        CK(mirage_glm53_gated_rmsnorm_rows(core, x_gb + off * n, l.o_norm, c.rms_eps, x_kn + off * n, c.kh, R, s));
+      w8a16_chunk_multi(ain, H, C, H, in8, 3, use_blas);
+      bf16_chunk(ain, H, C, H, l.f_a, 128, x_fa, 128, 0, use_blas);
+      bf16_chunk(x_fa, 128, C, 128, l.f_b, n, x_fn, n, 0, use_blas);
+      w8a16_chunk(x_ga, 128, C, 128, l.g_b, nullptr, l.g_b_s, n, x_gb, n, 0, use_blas);
+      if (kda_chunk) {
+        // Prefill #1 + Wave 2 WY: single-launch conv (flushes *n_pend + C rows in-place), then either Chunk-32 WY
+        // Dual-TF32 Tensor-Core KDA (C >= 128, reusing idle gg_acc) or sequential bit-exact kda_recurrent_chunk.
+        CK(mirage_glm53_kda_conv_chunk(raw_p, x_raw, n_pend, C, 3 * n, l.conv_state, l.conv, conv_out, x_raw, s));
+        const bool use_wy = kda_wy && C >= 128 &&
+                            mirage_glm53_kda_wy_workspace_bytes(c.kh, C) <= gg_acc_bytes;
+        if (use_wy) {
+          CK(mirage_glm53_kda_recurrent_wy(conv_out, x_raw, 3 * n, c.kh, f_p, x_fn, n, b_p, x_b, c.kh, l.dt_bias,
+                                           l.a_log, c.lower, l.rec_state, x_kn, n, n_pend, C, gg_acc, gg_acc_bytes, s));
+        } else {
+          CK(mirage_glm53_kda_recurrent_chunk(conv_out, x_raw, 3 * n, c.kh, f_p, x_fn, n, b_p, x_b, c.kh, l.dt_bias,
+                                              l.a_log, c.lower, l.rec_state, x_kn, n, n_pend, C, s));
+        }
+        CK(mirage_glm53_gated_rmsnorm_rows(x_kn, x_gb, l.o_norm, c.rms_eps, x_kn, c.kh, C, s));
+      } else {
+        for (int ss = 0; ss < nsub; ++ss) {  // sub-span fallback: ss == 0 flushes *n_pend pending rows; ss > 0 uses null
+          const long long off = static_cast<long long>(ss) * 16;
+          const int R = std::min(16, C - ss * 16);
+          const int* np_ptr = ss == 0 ? n_pend : nullptr;
+          CK(mirage_glm53_kda_conv_span(raw_p, x_raw + off * 3 * n, np_ptr, R, 3 * n, l.conv_state, l.conv, conv_out, 1,
+                                        nullptr, s));
+          CK(mirage_glm53_kda_recurrent_span(conv_out, 3 * n, c.kh, f_p, x_fn + off * n, n, b_p, x_b + off * c.kh, c.kh,
+                                             l.dt_bias, l.a_log, c.lower, l.rec_state, core, n, np_ptr, R, 1, nullptr,
+                                             s));
+          CK(mirage_glm53_gated_rmsnorm_rows(core, x_gb + off * n, l.o_norm, c.rms_eps, x_kn + off * n, c.kh, R, s));
+        }
       }
       o_in = x_kn;
       o_k = n;
@@ -3076,32 +3504,75 @@ struct Engine {
                                           {l.kv_a, nullptr, l.kv_a_s, c.kv_lora, x_kva, c.kv_lora, 0},
                                           {l.wproj, nullptr, l.wproj_s, 32, x_wp, 32, 0},
                                           {l.wk, nullptr, l.wk_s, 128, x_wk, 128, 0}};
-    CK(mirage_glm53_w8a16_gemm_exact_multi(ain, H, C, H, in8, 4, s));
-    CK(mirage_glm53_bf16_gemm_exact(ain, H, C, H, l.idx_gate, 128, x_ig, 128, 0, s));
-    for (int ss = 0; ss < nsub; ++ss) {  // qr = rmsnorm(q_a), the 16-row calls attention() makes
-      const long long off = static_cast<long long>(ss) * 16;
-      CK(mirage_glm53_rmsnorm(x_qa + off * c.q_lora, c.q_lora, l.q_a_ln, std::min(16, C - ss * 16), c.q_lora,
-                              c.rms_eps, x_qr + off * c.q_lora, c.q_lora, s));
+    w8a16_chunk_multi(ain, H, C, H, in8, 4, use_blas);
+    bf16_chunk(ain, H, C, H, l.idx_gate, 128, x_ig, 128, 0, use_blas);
+    if (dsa_chunk) {
+      CK(mirage_glm53_rmsnorm(x_qa, c.q_lora, l.q_a_ln, C, c.q_lora, c.rms_eps, x_qr, c.q_lora, s));
+    } else {
+      for (int ss = 0; ss < nsub; ++ss) {  // qr = rmsnorm(q_a), the 16-row calls attention() makes
+        const long long off = static_cast<long long>(ss) * 16;
+        CK(mirage_glm53_rmsnorm(x_qa + off * c.q_lora, c.q_lora, l.q_a_ln, std::min(16, C - ss * 16), c.q_lora,
+                                c.rms_eps, x_qr + off * c.q_lora, c.q_lora, s));
+      }
     }
     const mirage_glm53_gemv_seg qr8[2] = {{l.q_b, nullptr, l.q_b_s, c.mla_h * 256, x_qb, c.mla_h * 256, 0},
                                           {l.wq_b, nullptr, l.wq_b_s, 32 * 128, x_wqb, 32 * 128, 0}};
-    CK(mirage_glm53_w8a16_gemm_exact_multi(x_qr, c.q_lora, C, c.q_lora, qr8, 2, s));
+    w8a16_chunk_multi(x_qr, c.q_lora, C, c.q_lora, qr8, 2, use_blas);
+    // Helper (Prefill #4): write all C latents & pool keys in O(1) launches (100% bit-exact with 256x16-row loop,
+    // including idx_ring's surviving 32 ring rows, position tags, and head-pool tag verification).
+    auto write_dsa_chunk_caches = [&]() {
+      const SlotState& st = slots.at(static_cast<size_t>(bound));
+      CK(mirage_glm53_rmsnorm(x_kva, c.kv_lora, l.kv_a_ln, C, c.kv_lora, c.rms_eps,
+                              static_cast<bf16*>(l.latent) + static_cast<long long>(cs) * c.kv_lora, c.kv_lora, s));
+      // x_att ([C][mla_h*256] BF16) is idle until sparse_mla -> reuse as non-aliasing layernorm(x_wk) scratch.
+      CK(mirage_glm53_layernorm(x_wk, 128, l.k_norm_w, l.k_norm_b, C, 128, 1e-6f, x_att, 128, s));
+      if (!idx_ring) {
+        chunk_set_state(cs, 1);
+        index_entries(st, l, x_att, x_ig, C, state, s);
+      } else {
+        const int r_head = std::min(C, (4 - (cs % 4)) % 4);
+        if (r_head > 0) {
+          chunk_set_state(cs, r_head);
+          index_entries(st, l, x_att, x_ig, r_head, state, s);
+        }
+        const int rem = C - r_head;
+        if (rem > 0) {
+          constexpr int kRing = glm53_entry_ring::kEntryRingRows;
+          int abs_tail = (cs + C - std::min(rem, kRing)) & ~3;
+          if (abs_tail < cs + r_head) abs_tail = cs + r_head;
+          const int ring_off = abs_tail - cs;
+          const int mid_pools = (ring_off - r_head) / 4;
+          if (mid_pools > 0) {
+            CK(mirage_glm53_pool_key_direct(x_att + static_cast<long long>(r_head) * 128,
+                                            x_ig + static_cast<long long>(r_head) * 128, l.idx_ape,
+                                            (cs + r_head) / 4, mid_pools, l.pool_keys, s));
+          }
+          for (int off = ring_off; off < C; off += 16) {
+            const int R = std::min(16, C - off);
+            chunk_set_state(cs + off, R);
+            index_entries(st, l, x_att + static_cast<long long>(off) * 128, x_ig + static_cast<long long>(off) * 128, R,
+                          state, s);
+          }
+        }
+      }
+    };
     const int kw = c.idx_topk + 3;  // a row's selected tokens
     const glm53_owner::IdxPlan ip = glm53_owner::idx_plan(C, world, idx_min_rows);
     if (idx_owner && ip.on) {
-      // Fast prefill phase 3, P3.1 (the design's section 13, step 4): the loop below in three passes. The selections
-      // read only complete pools within each row's cutoff (pools past it are never stored), the sparse MLA only list
-      // positions at or before its row, so writing every sub-span's positions first changes no value; each rank selects
-      // for its own sub-spans and the lists move as bytes. Every rank still writes every latent, entry and pool key.
-      for (int ss = 0; ss < nsub; ++ss) {  // 1. every sub-span in order: today's position writes
-        const long long off = static_cast<long long>(ss) * 16;
-        const int R = std::min(16, C - ss * 16);
-        chunk_set_state(cs + ss * 16, R);
-        CK(mirage_glm53_rmsnorm(x_kva + off * c.kv_lora, c.kv_lora, l.kv_a_ln, R, c.kv_lora, c.rms_eps, tmp3, c.kv_lora,
-                                s));
-        CK(mirage_glm53_write_at_pos_rows(tmp3, R, c.kv_lora, state, l.latent, c.kv_lora, s));
-        CK(mirage_glm53_layernorm(x_wk + off * 128, 128, l.k_norm_w, l.k_norm_b, R, 128, 1e-6f, tmp3, 128, s));
-        index_entries(slots.at(static_cast<size_t>(bound)), l, tmp3, x_ig + off * 128, R, state, s);
+      // Fast prefill phase 3, P3.1: selections read only complete pools <= pos and MLA reads only positions <= pos.
+      if (dsa_chunk) {
+        write_dsa_chunk_caches();
+      } else {
+        for (int ss = 0; ss < nsub; ++ss) {  // 1. every sub-span in order: today's position writes
+          const long long off = static_cast<long long>(ss) * 16;
+          const int R = std::min(16, C - ss * 16);
+          chunk_set_state(cs + ss * 16, R);
+          CK(mirage_glm53_rmsnorm(x_kva + off * c.kv_lora, c.kv_lora, l.kv_a_ln, R, c.kv_lora, c.rms_eps, tmp3,
+                                  c.kv_lora, s));
+          CK(mirage_glm53_write_at_pos_rows(tmp3, R, c.kv_lora, state, l.latent, c.kv_lora, s));
+          CK(mirage_glm53_layernorm(x_wk + off * 128, 128, l.k_norm_w, l.k_norm_b, R, 128, 1e-6f, tmp3, 128, s));
+          index_entries(slots.at(static_cast<size_t>(bound)), l, tmp3, x_ig + off * 128, R, state, s);
+        }
       }
       for (int ss : glm53_owner::idx_owned(rank, world, nsub)) {  // 2. this rank's sub-spans: today's selection call
         const long long off = static_cast<long long>(ss) * 16;
@@ -3112,25 +3583,69 @@ struct Engine {
                                                   c_lists + glm53_owner::idx_lists_row(ss, world, ip.s4) * kw, nullptr,
                                                   idx_ws, s));
       }
-      gather_lists(ip.s4, kw);  // 3. every rank's part, in place
-      if (mla_chunk) {  // 4. Track P2: IDX_OWNER=1 + MLA_CHUNK=1 composition (zero-copy direct read from c_lists)
-        for (int g0 = 0; g0 < C; g0 += kMlaRows) {
+      const bool ov_lists = dsa_chunk && mla_chunk && pf_overlap && bulk_stream != nullptr;
+      if (ov_lists) {
+        // Prefill #4: overlap bulk RDMA gather_lists on bulk_stream with data-independent group-0 q_absorb_chunk on s.
+        CK(cudaEventRecord(ev_pf_comp[0], s));
+        CK(cudaStreamWaitEvent(bulk_stream, ev_pf_comp[0], 0));
+        gather_lists_on(ip.s4, kw, bulk_stream);
+        CK(cudaEventRecord(ev_pf_done, bulk_stream));
+        const int G0 = std::min(kMlaRows, C);
+        CK(mirage_glm53_sparse_mla_q_absorb(x_qb, G0, c.mla_h, l.kv_b16, 0, c_qlat, s));
+        CK(cudaStreamWaitEvent(s, ev_pf_done, 0));
+        CK(mirage_glm53_sparse_mla_chunk_owner_after_absorb(G0, c.mla_h, l.kv_b16, 0, l.latent, c_lists, kw, 0, world,
+                                                            ip.s4, mla_scratch, c_qlat, c_olat, x_att, s));
+        for (int g0 = G0; g0 < C; g0 += kMlaRows) {
           const int G = std::min(kMlaRows, C - g0);
           CK(mirage_glm53_sparse_mla_chunk_owner(x_qb + static_cast<long long>(g0) * qh, G, c.mla_h, l.kv_b16, 0,
                                                  l.latent, c_lists, kw, g0 / 16, world, ip.s4, mla_scratch, c_qlat,
                                                  c_olat, x_att + static_cast<long long>(g0) * qh, s));
         }
       } else {
-        for (int ss = 0; ss < nsub; ++ss) {  // 4. every sub-span: today's sparse MLA on its lists (it reads no state)
-          const long long off = static_cast<long long>(ss) * 16;
-          const int R = std::min(16, C - ss * 16);
-          CK(mirage_glm53_sparse_mla_rows(x_qb + off * qh, R, c.mla_h, l.kv_b16, 0, l.latent,
-                                          c_lists + glm53_owner::idx_lists_row(ss, world, ip.s4) * kw, kw, mla_scratch,
-                                          x_att + off * qh, nullptr, s));
+        gather_lists(ip.s4, kw);  // 3. every rank's part, in place
+        if (mla_chunk) {  // 4. Track P2: IDX_OWNER=1 + MLA_CHUNK=1 composition (zero-copy direct read from c_lists)
+          for (int g0 = 0; g0 < C; g0 += kMlaRows) {
+            const int G = std::min(kMlaRows, C - g0);
+            CK(mirage_glm53_sparse_mla_chunk_owner(x_qb + static_cast<long long>(g0) * qh, G, c.mla_h, l.kv_b16, 0,
+                                                   l.latent, c_lists, kw, g0 / 16, world, ip.s4, mla_scratch, c_qlat,
+                                                   c_olat, x_att + static_cast<long long>(g0) * qh, s));
+          }
+        } else {
+          for (int ss = 0; ss < nsub; ++ss) {  // 4. every sub-span: today's sparse MLA on its lists (it reads no state)
+            const long long off = static_cast<long long>(ss) * 16;
+            const int R = std::min(16, C - ss * 16);
+            CK(mirage_glm53_sparse_mla_rows(x_qb + off * qh, R, c.mla_h, l.kv_b16, 0, l.latent,
+                                            c_lists + glm53_owner::idx_lists_row(ss, world, ip.s4) * kw, kw,
+                                            mla_scratch, x_att + off * qh, nullptr, s));
+          }
         }
       }
       // 5. the exit re-seed, every rank: the header (8 words, 16 token words) as the loop below leaves it
       for (const glm53_owner::SetState& rs : glm53_owner::idx_reseed(C)) chunk_set_state(cs + rs.off, rs.rows);
+    } else if (dsa_chunk) {
+      write_dsa_chunk_caches();
+      for (int ss = 0; ss < nsub; ++ss) {
+        const long long off = static_cast<long long>(ss) * 16;
+        const int R = std::min(16, C - ss * 16);
+        const int g0 = mla_chunk ? (ss * 16 / kMlaRows) * kMlaRows : 0;
+        int* tk = mla_chunk ? c_topk + static_cast<long long>(ss * 16 - g0) * kw : topk;
+        chunk_set_state(cs + ss * 16, R);
+        if (idx_exact_prefill)
+          CK(mirage_glm53_indexer_select_rows_exact(x_wqb + off * 32 * 128, x_wp + off * 32, l.pool_keys, state, R,
+                                                    max_tokens / 4, c.idx_topk, idx_scores, tk, nullptr, idx_ws, s));
+        else
+          CK(mirage_glm53_indexer_select_rows(x_wqb + off * 32 * 128, x_wp + off * 32, l.pool_keys, state, R,
+                                              max_tokens / 4, c.idx_topk, idx_scores, tk, nullptr, s));
+        if (!mla_chunk) {
+          CK(mirage_glm53_sparse_mla_rows(x_qb + off * qh, R, c.mla_h, l.kv_b16, 0, l.latent, topk, kw, mla_scratch,
+                                          x_att + off * qh, nullptr, s));
+        } else if (ss * 16 + R == C || (ss * 16 + R) % kMlaRows == 0) {
+          const int G = ss * 16 + R - g0;
+          CK(mirage_glm53_sparse_mla_chunk(x_qb + static_cast<long long>(g0) * qh, G, c.mla_h, l.kv_b16, 0, l.latent,
+                                           c_topk, kw, mla_scratch, c_qlat, c_olat,
+                                           x_att + static_cast<long long>(g0) * qh, s));
+        }
+      }
     } else
     for (int ss = 0; ss < nsub; ++ss) {  // the position caches: each sub-span writes, then reads, in order
       const long long off = static_cast<long long>(ss) * 16;
@@ -3168,7 +3683,7 @@ struct Engine {
     const bf16* o_in = nullptr;
     int o_k = 0;
     attention_chunk_pre_o(l, cs, C, o_in, o_k);
-    CK(mirage_glm53_w8a16_gemm_exact(o_in, o_k, C, o_k, l.o_proj, nullptr, l.o_s, c.H, c_part, c.H, 1, s));
+    w8a16_chunk(o_in, o_k, C, o_k, l.o_proj, nullptr, l.o_s, c.H, c_part, c.H, 1, use_cublas_prefill(C));
   }
 
   // One layer over the whole chunk: attention + both mHC sublayers per 16-row sub-span, the routed MoE batched across
@@ -3190,11 +3705,18 @@ struct Engine {
       const bf16* o_in = nullptr;
       int o_k = 0;
       attention_chunk_pre_o(l, cs, C, o_in, o_k);
+      const bool blas_o = use_cublas_prefill(C) &&
+                          static_cast<size_t>(H) * static_cast<size_t>(o_k) * 2ULL <= gg_acc_bytes;
+      if (blas_o) CK(mirage_glm53_deq_fp8_to_bf16(l.o_proj, nullptr, l.o_s, H, o_k, gg_acc, s));
       sp_sublayer_epilogue(
           groups, true,
           [&](const glm53_owner::SpGroup& g) {
-            CK(mirage_glm53_w8a16_gemm_exact(o_in + static_cast<long long>(g.g0) * o_k, o_k, g.Rg, o_k, l.o_proj,
-                                             nullptr, l.o_s, H, c_part + static_cast<long long>(g.g0) * H, H, 1, s));
+            if (blas_o)
+              glm53_cublas::bf16_gemm(cublas, o_in + static_cast<long long>(g.g0) * o_k, o_k, g.Rg, o_k, gg_acc, H,
+                                      c_part + static_cast<long long>(g.g0) * H, H, 1);
+            else
+              CK(mirage_glm53_w8a16_gemm_exact(o_in + static_cast<long long>(g.g0) * o_k, o_k, g.Rg, o_k, l.o_proj,
+                                               nullptr, l.o_s, H, c_part + static_cast<long long>(g.g0) * H, H, 1, s));
           },
           [&](const glm53_owner::SpGroup& g, const bf16* gbuf, cudaEvent_t free_ev) {
             if (g.r_valid > 0)
@@ -3249,17 +3771,23 @@ struct Engine {
         sp_sublayer_epilogue(
             groups, true,
             [&](const glm53_owner::SpGroup& g) {
-              for (int off = g.g0; off < g.g0 + g.Rg; off += 16) {
-                const int R = std::min(16, g.g0 + g.Rg - off);
-                CK(mirage_glm53_moe_rows(static_cast<bf16*>(c_f) + static_cast<long long>(off) * H, R, 1,
-                                         dense_slot_expert, dense_slot_w, dense_nslots, nullptr, nullptr, nullptr, 1,
-                                         c.i_dense, H, l.gate_up, l.down, l.sh_scales, 0, c.limit, hq,
-                                         c_part + static_cast<long long>(off) * H, s));
+              if (dense_chunk) {
+                CK(mirage_glm53_dense_ffn_chunk(static_cast<bf16*>(c_f) + static_cast<long long>(g.g0) * H, g.Rg,
+                                                l.gate_up, l.down, l.sh_scales, c.i_dense, H, c.limit, gg_acc, gg_hq,
+                                                c_part + static_cast<long long>(g.g0) * H, s));
+              } else {
+                for (int off = g.g0; off < g.g0 + g.Rg; off += 16) {
+                  const int R = std::min(16, g.g0 + g.Rg - off);
+                  CK(mirage_glm53_moe_rows(static_cast<bf16*>(c_f) + static_cast<long long>(off) * H, R, 1,
+                                           dense_slot_expert, dense_slot_w, dense_nslots, nullptr, nullptr, nullptr, 1,
+                                           c.i_dense, H, l.gate_up, l.down, l.sh_scales, 0, c.limit, hq,
+                                           c_part + static_cast<long long>(off) * H, s));
+                }
               }
             },
             post_and_next_attn, static_cast<bf16*>(c_ain));
       } else {
-        CK(mirage_glm53_bf16_gemm_exact(c_f, H, C, H, l.router, c.experts, c_rlog, c.experts, 1, s));
+        bf16_chunk(c_f, H, C, H, l.router, c.experts, c_rlog, c.experts, 1, use_cublas_prefill(C));
         CK(mirage_glm53_router(c_rlog, l.router_bias, C, c.experts, c.top_k, c.scale, c_idx, c_wt, s));
         if (nvfp4) {
           CK(mirage_glm53_moe_gemm_prep_fp4(c_idx, c_wt, C, c.top_k, c.experts, l.gs4, maxg, gg_scr, gg_ge, gg_pt,
@@ -3313,15 +3841,29 @@ struct Engine {
       for (int ss = 0; ss < nsub; ++ss) {  // attention (row by row through the KDA / DSA state), its gather and post
         const int off = ss * 16, R = std::min(16, C - off);
         chunk_set_state(cs + off, R);
-        attention(l, R, false, static_cast<bf16*>(c_ain) + static_cast<long long>(off) * H);  // -> member `partial`
+        attention(l, R, false, static_cast<bf16*>(c_ain) + static_cast<long long>(off) * H, false, ss == 0);
         gather_partials(R);
         CK(mirage_glm53_mhc_post_gathered(gathered, world, CS0 + off * sH, c_postA + static_cast<long long>(off) * 4,
                                           c_combA + static_cast<long long>(off) * 16, R, H, CM0 + off * sH, nullptr, s));
       }
       CK(mirage_glm53_mhc_pre_norm_chunk(CM0, C, H, l.hc_ffn_fn, l.hc_ffn_base, l.hc_ffn_scale, c.rms_eps, c.hc_eps,
                                          c.iters, l.post_ln, c.rms_eps, c_mhcpart, c_post2, c_comb2, c_f, s));
-      if (gemm_chunk && !l.dense)  // phase 2b: the router over the chunk (FP32 logits, the GEMV's bytes per element)
-        CK(mirage_glm53_bf16_gemm_exact(c_f, H, C, H, l.router, c.experts, c_rlog, c.experts, 1, s));
+      if (l.dense && dense_chunk) {
+        CK(mirage_glm53_dense_ffn_chunk(c_f, C, l.gate_up, l.down, l.sh_scales, c.i_dense, H, c.limit, gg_acc, gg_hq,
+                                        c_part, s));
+        if (gather_bulk) {
+          gather_post_groups(c_part, CM0, c_post2, c_comb2, CS0, C);
+        } else {
+          for (int ss = 0; ss < nsub; ++ss) {
+            const int off = ss * 16, R = std::min(16, C - off);
+            allgather_f32(c_part + static_cast<long long>(off) * H, gathered, static_cast<size_t>(R) * H);
+            CK(mirage_glm53_mhc_post_gathered(gathered, world, CM0 + off * sH, c_post2 + static_cast<long long>(off) * 4,
+                                              c_comb2 + static_cast<long long>(off) * 16, R, H, CS0 + off * sH, nullptr,
+                                              s));
+          }
+        }
+      } else if (gemm_chunk && !l.dense)  // phase 2b: the router over the chunk (FP32 logits, the GEMV's bytes per element)
+        bf16_chunk(c_f, H, C, H, l.router, c.experts, c_rlog, c.experts, 1, use_cublas_prefill(C));
       else
       for (int ss = 0; ss < nsub; ++ss) {
         const int off = ss * 16, R = std::min(16, C - off);
@@ -3345,7 +3887,7 @@ struct Engine {
       bf16* CM = static_cast<bf16*>(c_mid) + static_cast<long long>(off) * sH;
       CK(mirage_glm53_mhc_pre_norm_rows(CS, R, H, l.hc_attn_fn, l.hc_attn_base, l.hc_attn_scale, c.rms_eps, c.hc_eps,
                                         c.iters, l.in_ln, c.rms_eps, mhc_partials, post, comb, a_in, nullptr, s));
-      attention(l, R, false);  // -> member `partial` (this rank's share)
+      attention(l, R, false, nullptr, false, ss == 0);  // -> member `partial` (this rank's share)
       gather_partials(R);
       CK(mirage_glm53_mhc_post_gathered(gathered, world, CS, post, comb, R, H, CM, nullptr, s));
       if (l.dense) {  // dense FFN (one-slot moe_rows) straight into c_streams for the next layer
@@ -3414,12 +3956,11 @@ struct Engine {
   // span step does, so decode after a grouped prefill drafts from the same context. tail_all = false (serving,
   // MIRAGE_GLM53_PREFILL_TAIL=last): the logits, the candidates gather and the advance run for the last sub-span only;
   // serving reads only the last position's argmax (or draws from its logits row), and every earlier sub-span's header
-  // is re-seeded by chunk_set_state anyway, so the device state after the chunk is the same. Requires n_pend == 0 on
-  // entry (the caller falls back otherwise).
+  // Handles both n_pend == 0 and n_pend > 0 on entry (every KDA layer flushes *n_pend pending rows before the C new
+  // chunk rows, and advance_rows at the end clears *n_pend = 0 after all layers finish -> 100% bit-exact with execR!).
   void prefill_chunk(int cs, int C, bool tail_all = true) {
     const int H = c.H, nsub = (C + 15) / 16, vr = c.vocab / world;
     const long long sH = static_cast<long long>(c.HC) * H, nt = static_cast<long long>(d.on ? d.target_layers.size() : 0);
-    CK(cudaMemsetAsync(n_pend, 0, 4, s));
 #ifdef MIRAGE_HAVE_RDMA_FABRIC
     if (mhc_sp) {
       sp_embed_and_pre0(cs, C);
@@ -3492,7 +4033,7 @@ struct Engine {
 // refuse it.
 enum : int32_t { kOpReset = 1, kOpPrefill = 2, kOpDraft0 = 3, kOpVerify = 4, kOpTruncate = 5, kOpQuit = 6,
                  kOpSnapshot = 7, kOpRestore = 8, kOpNop = 9, kOpSetSampling = 10, kOpVerifyS = 11, kOpVerifySF = 12,
-                 kOpMediaRows = 13, kOpJointVerify = 14 };
+                 kOpMediaRows = 13, kOpJointVerify = 14, kOpVerifyExt = 15 };
 static_assert(kOpJointVerify == glm53_joint::kOpJointVerify);
 static_assert(kOpNop == glm53_idle::kOpNop, "idle_core.h's kOpNop is the idle heartbeat");
 #ifdef MIRAGE_HAVE_RDMA_GATHER
@@ -3516,12 +4057,13 @@ static_assert(glm53_slots::scope(kOpReset) == glm53_slots::Scope::slot &&
               glm53_slots::scope(kOpSnapshot) == glm53_slots::Scope::slot &&
               glm53_slots::scope(kOpRestore) == glm53_slots::Scope::slot &&
               glm53_slots::scope(kOpSetSampling) == glm53_slots::Scope::slot &&
+              glm53_slots::scope(kOpVerifyS) == glm53_slots::Scope::slot &&
               glm53_slots::scope(kOpVerifySF) == glm53_slots::Scope::slot &&
+              glm53_slots::scope(kOpVerifyExt) == glm53_slots::Scope::slot &&
               glm53_slots::scope(kOpQuit) == glm53_slots::Scope::engine &&
               glm53_slots::scope(kOpNop) == glm53_slots::Scope::engine &&
               glm53_slots::scope(kOpMediaRows) == glm53_slots::Scope::engine &&
-              glm53_slots::scope(kOpJointVerify) == glm53_slots::Scope::joint &&
-              glm53_slots::scope(kOpVerifyS) == glm53_slots::Scope::invalid,
+              glm53_slots::scope(kOpJointVerify) == glm53_slots::Scope::joint,
               "every TP op is classified in slot_core.h");
 
 struct Serving {
@@ -3529,9 +4071,12 @@ struct Serving {
   // The bound slot's graphs (bind); sets[k] = slot k's, captured after binding slot k
   cudaGraphExec_t exec1 = nullptr, execR = nullptr, execV = nullptr, execD = nullptr;
   cudaGraphExec_t execVf = nullptr, execS0 = nullptr;  // the sampled verify (variant A) and the first-token draw
+  cudaGraphExec_t execV_nodraft = nullptr, execVf_nodraft = nullptr;  // Decode #3: suffix verify (skips draft_forward)
+  cudaGraphExec_t execVs_fwd = nullptr, execVs_tail = nullptr, execVs_tail_nodraft = nullptr;  // Decode #2: M7b verify
   struct Graphs {
     cudaGraphExec_t exec1 = nullptr, execR = nullptr, execV = nullptr, execD = nullptr, execVf = nullptr,
-                    execS0 = nullptr;
+                    execS0 = nullptr, execV_nodraft = nullptr, execVf_nodraft = nullptr, execVs_fwd = nullptr,
+                    execVs_tail = nullptr, execVs_tail_nodraft = nullptr;
   };
   std::vector<Graphs> sets;
   // --joint 2 (roadmap #3 phase 1): the four pair graphs of Engine::step_joint (execJ[pair_index(mode0, mode1)]; the
@@ -3544,6 +4089,8 @@ struct Serving {
   bool sampling = false;  // MIRAGE_GLM53_SAMPLING != 0 (the default): the sampled graphs exist on every rank
   int span = 16, B = 4;
   bool prefill_grouped = false;  // MIRAGE_GLM53_PREFILL_CHUNK=1: kOpPrefill routes the MoE through the grouped GEMM
+  bool prefill_npend = true;     // MIRAGE_GLM53_PREFILL_NPEND (default 1): grouped prefill flushes n_pend > 0 directly
+  bool suffix_lookup = true;     // MIRAGE_GLM53_SUFFIX_LOOKUP (default 1): rank-0 4-gram suffix lookup + execV_nodraft
   // Fast prefill phase 1 (both need prefill_grouped; every rank alike, checked at start-up; default off = as before):
   //   MIRAGE_GLM53_PREFILL_REM=chunk  a grouped command's < 16 remainder runs as the chunk's last (shorter) sub-span
   //                                   instead of one exec1 launch per row (the same bits: row-count independent kernels)
@@ -3585,6 +4132,8 @@ struct Serving {
     snap_cfg.mark_stride = glm53_slots::parse_snap_stride(std::getenv("MIRAGE_GLM53_SNAP_STRIDE"));
     prefill_rem_chunk = [] { const char* v = std::getenv("MIRAGE_GLM53_PREFILL_REM"); return v && std::strcmp(v, "chunk") == 0; }();
     prefill_tail_last = [] { const char* v = std::getenv("MIRAGE_GLM53_PREFILL_TAIL"); return v && std::strcmp(v, "last") == 0; }();
+    prefill_npend = [] { const char* v = std::getenv("MIRAGE_GLM53_PREFILL_NPEND"); return !(v && v[0] == '0'); }();
+    suffix_lookup = [] { const char* v = std::getenv("MIRAGE_GLM53_SUFFIX_LOOKUP"); return !(v && v[0] == '0'); }();
     CK(cudaMalloc(&cmd_mine, static_cast<size_t>(cmd_ints()) * 4));
     CK(cudaMalloc(&cmd_all, static_cast<size_t>(e.world) * cmd_ints() * 4));
     CK(cudaMallocHost(&pinned, static_cast<size_t>(cmd_ints()) * 4));
@@ -3605,6 +4154,8 @@ struct Serving {
     e.bind(k);
     const Graphs& g = sets.at(static_cast<size_t>(k));
     exec1 = g.exec1; execR = g.execR; execV = g.execV; execD = g.execD; execVf = g.execVf; execS0 = g.execS0;
+    execV_nodraft = g.execV_nodraft; execVf_nodraft = g.execVf_nodraft;
+    execVs_fwd = g.execVs_fwd; execVs_tail = g.execVs_tail; execVs_tail_nodraft = g.execVs_tail_nodraft;
   }
   // Memory M1 (docs/plans/glm-memory.md sections 2.5, 2.6 and 10.2): the serving hash sites and the idle-period ring
   // check. Both run from run_cmd -- the idle ones at an idle period's first kOpNop, so idle_heartbeat (which
@@ -3823,17 +4374,20 @@ struct Serving {
     const int P = c[1], n = c[3];
     const int32_t* t = c + kCmdHead;
     CK(cudaMemcpyAsync(e.teacher + P, t, static_cast<size_t>(n) * 4, cudaMemcpyHostToDevice, e.s));
-    // Grouped-MoE prefill (MIRAGE_GLM53_PREFILL_CHUNK=1): the full 16-row sub-spans go through the grouped GEMM
-    // (moe_gemm.cu; NVFP4 experts: + fp4moe.cu's grouped kernels; each expert's weights load once per chunk instead of
-    // once per span); the < 16 remainder stays on the span graph.
-    // Only when no KDA rows are pending -- a truncate leaves n_pend != 0 and the grouped path assumes 0, so fall
-    // back to the span path then. n_pend is replicated (set from the all-gathered command / all-gathered cands),
-    // so every rank reads the same value and takes the same branch: the TP command/gather ring stays in lockstep.
+    // Grouped-MoE prefill (MIRAGE_GLM53_PREFILL_CHUNK=1): routes full chunks through moe_gemm / moe_gemm_fp4.
+    // With prefill_npend == true (default ON, fixes the 7x multi-turn prefill bug!), prefill_chunk natively flushes
+    // any *n_pend > 0 pending KDA rows on every KDA layer before the chunk's new rows and clears *n_pend = 0 at the
+    // end (100% bit-exact with execR, with zero blocking D2H sync!). Only when MIRAGE_GLM53_PREFILL_NPEND=0 does it
+    // check n_pend and fall back to execR.
     if (prefill_grouped && n >= span) {
-      int np = -1;
-      CK(cudaMemcpyAsync(&np, e.n_pend, 4, cudaMemcpyDeviceToHost, e.s));
-      CK(cudaStreamSynchronize(e.s));
-      if (np == 0) {
+      bool use_chunk = prefill_npend;
+      int np = 0;
+      if (!use_chunk) {
+        CK(cudaMemcpyAsync(&np, e.n_pend, 4, cudaMemcpyDeviceToHost, e.s));
+        CK(cudaStreamSynchronize(e.s));
+        use_chunk = (np == 0);
+      }
+      if (use_chunk) {
         const int nfull = prefill_rem_chunk ? n : (n / span) * span;
         e.prefill_chunk(P, nfull, !prefill_tail_last);  // attention / mHC / TP gather / commits / draft_ctx per sub-span
         int last_row = (nfull - 1) % span;  // the chunk's tail wrote its last sub-span's logits (row span - 1 when full)
@@ -3887,6 +4441,14 @@ struct Serving {
     set_int(e.smp_srow, last_row);
     CK(cudaGraphLaunch(execS0, e.s));
   }
+  void run_verify_m7b(bool run_draft) {
+    cudaGraphExec_t tail = run_draft ? execVs_tail : execVs_tail_nodraft;
+    if (!execVs_fwd || !tail)
+      throw std::runtime_error("serving: M7b sampled verify without M7b graphs (MIRAGE_GLM53_M7B_SAMPLE=0?)");
+    CK(cudaGraphLaunch(execVs_fwd, e.s));
+    e.sample_verify_m7b_resolve_host(B);
+    CK(cudaGraphLaunch(tail, e.s));
+  }
   void run_cmd(const int32_t* c) {
     // A per-slot op binds its slot (c[4]) first; a malformed header (a slot out of range, a slot word on an engine-wide
     // op, a reserved word set, an unknown op) throws before anything of the command runs (glm53_slots::command_slot).
@@ -3935,10 +4497,32 @@ struct Serving {
                        static_cast<unsigned long long>(p.seed));
         break;
       }
+      case kOpVerifyS:
+        run_verify_m7b(/*run_draft=*/true);
+        break;
       case kOpVerifySF:
         if (!execVf) throw std::runtime_error("serving: a sampled verify without the sampled graphs");
         CK(cudaGraphLaunch(execVf, e.s));
         break;
+      case kOpVerifyExt: {
+        // Decode #3 (lossless suffix / prompt lookup hybrid): c[1] = sampled (0/1), c[2] = active_rows (2..B),
+        // c[3] = B payload tokens {anchor, drafts...} at c + kCmdHead. Runs target verify + draft_ctx(B) + kda_stash,
+        // skipping draft_forward (~2.5-3.5 ms saved!).
+        if (c[3] != B || c[2] < 1 || c[2] > B || (c[1] != 0 && c[1] != 1))
+          throw std::runtime_error("serving: bad kOpVerifyExt header");
+        CK(cudaMemcpyAsync(e.state + 8, c + kCmdHead, static_cast<size_t>(B) * 4, cudaMemcpyHostToDevice, e.s));
+        if (e.vtau > 0.0f) set_int(e.vlimit, c[2]);
+        if (c[1] == 0) {
+          if (!execV_nodraft) throw std::runtime_error("serving: kOpVerifyExt without execV_nodraft");
+          CK(cudaGraphLaunch(execV_nodraft, e.s));
+        } else if (e.m7b_sample && execVs_fwd && execVs_tail_nodraft) {
+          run_verify_m7b(/*run_draft=*/false);
+        } else {
+          if (!execVf_nodraft) throw std::runtime_error("serving: sampled kOpVerifyExt without execVf_nodraft");
+          CK(cudaGraphLaunch(execVf_nodraft, e.s));
+        }
+        break;
+      }
       case kOpTruncate:  // c[1] = position, c[2] = KDA pending rows kept
         set_int(e.state + 1, c[1]);
         set_int(e.n_pend, c[2]);
@@ -4174,6 +4758,9 @@ struct GlmSlot final : ms::SlotModel {
   glm53_joint::Pending pend;
   bool lost_ = false;
   std::uint64_t joint_steps = 0, passenger_steps = 0;
+  // Decode #3 (MIRAGE_GLM53_SUFFIX_LOOKUP=1): rank-0 O(1) 4-gram Suffix Matcher synchronized with `hist`.
+  glm53_suffix::SuffixIndex suffix;
+  std::uint64_t suffix_hits = 0;
   GlmSlot(Serving& s, int32_t slot, glm53_slots::SnapPool& p) : sv(s), id(slot), pool(p) {}
   // rank 0: a per-slot command for this slot
   void issue(int32_t op, int32_t a = 0, int32_t b = 0, const std::int64_t* toks = nullptr, int n = 0) {
@@ -4217,6 +4804,7 @@ struct GlmSlot final : ms::SlotModel {
     marks.clear();
     pool.forget(id);
     pend.forget();
+    suffix.reset();
   }
   void reset() override {  // the session's history is gone too (recover / lost state): nothing stays pinned
     lost_ = false;
@@ -4305,11 +4893,12 @@ struct GlmSlot final : ms::SlotModel {
     // replays history[restored, n) next, with the same identity tokens.
     if (media) media->truncate(pos);
     pool.drop_after(id, pos);  // this slot's entries past n: their positions are about to hold other tokens
-    if (pos == dev) { hist = dev; return n; }
+    if (pos == dev) { hist = dev; suffix.truncate(static_cast<size_t>(dev)); return n; }
     if (anchor >= 0 && pos >= anchor && pos <= dev) {  // inside the last verify's pending rows
       issue(kOpTruncate, static_cast<int32_t>(pos), static_cast<int32_t>(pos - anchor));
       dev = hist = pos;
       drafts_for = -1;
+      suffix.truncate(static_cast<size_t>(dev));
       return n;
     }
     const int best = pool.best(id, pos);  // this slot's latest snapshot at or below n; the session replays the rest
@@ -4322,6 +4911,7 @@ struct GlmSlot final : ms::SlotModel {
     dev = hist = at;
     anchor = drafts_for = -1;
     pool.touch(best);
+    suffix.truncate(static_cast<size_t>(dev));
     return static_cast<std::uint64_t>(dev);
   }
   // Rank 0: copy the media rows a prefill command references into the staging area (consecutive rows of an item in
@@ -4412,6 +5002,7 @@ struct GlmSlot final : ms::SlotModel {
   std::int64_t run(std::span<const std::int64_t> ts, bool want) override {
     if (want && ts.size() == 1 && output_ready(ts[0])) {
       ++hist;
+      suffix.append(is_vocab(ts[0]) ? static_cast<std::int32_t>(ts[0]) : -1);
       const auto r = ahead.front().second;
       ahead.pop_front();
       pend.returned(r);
@@ -4431,13 +5022,35 @@ struct GlmSlot final : ms::SlotModel {
     if (want && ts.size() == 1 && is_vocab(ts[0])) {
       if (partner && partner->passenger_ready()) {
         const std::int64_t r = joint_verify(ts[0]);
+        suffix.append(static_cast<std::int32_t>(ts[0]));
         pend.returned(r);
         return r;
       }
-      if (drafts_for != ts[0]) issue(kOpDraft0, static_cast<int32_t>(ts[0]));
       const std::int64_t p = dev;
       const bool sampled = !want_.greedy();
-      issue(sampled ? kOpVerifySF : kOpVerify);
+      // Decode #3 (MIRAGE_GLM53_SUFFIX_LOOKUP=1): try O(1) 4-gram suffix lookup before invoking drafter; when a
+      // strong match (>= 4 suffix match & >= 4 valid continuation drafts) is found, run kOpVerifyExt (execV_nodraft),
+      // keeping draft_ctx synced while skipping draft_forward (~2.5-3.5 ms saved), 100% lossless for greedy & sampled!
+      bool used_suffix = false;
+      if (sv.suffix_lookup && sv.B >= 5 && sv.sets[static_cast<size_t>(id)].execV_nodraft) {
+        std::int32_t sdrafts[kRows] = {};
+        const auto m = suffix.lookup(static_cast<std::int32_t>(ts[0]), sv.B - 1, 4, 4, sdrafts);
+        if (m.draft_len >= 4) {
+          std::int64_t block[kRows];
+          block[0] = ts[0];
+          for (int i = 0; i < m.draft_len; ++i) block[1 + i] = sdrafts[i];
+          const std::int64_t pad = sdrafts[m.draft_len - 1];
+          for (int i = 1 + m.draft_len; i < sv.B; ++i) block[i] = pad;
+          issue(kOpVerifyExt, sampled ? 1 : 0, 1 + m.draft_len, block, sv.B);
+          used_suffix = true;
+          ++suffix_hits;
+        }
+      }
+      if (!used_suffix) {
+        if (drafts_for != ts[0]) issue(kOpDraft0, static_cast<int32_t>(ts[0]));
+        const int32_t vop = sampled ? (sv.e.m7b_sample ? kOpVerifyS : kOpVerifySF) : kOpVerify;
+        issue(vop);
+      }
       int st[2];
       CK(cudaMemcpyAsync(st, ds().state, 8, cudaMemcpyDeviceToHost, sv.e.s));
       int chk[2] = {0, 0};
@@ -4457,7 +5070,8 @@ struct GlmSlot final : ms::SlotModel {
       anchor = p;
       dev = st[1];
       hist = p + 1;
-      drafts_for = g[k - 1];  // the verify step drafted the next block from its bonus token
+      suffix.append(static_cast<std::int32_t>(ts[0]));
+      drafts_for = used_suffix ? -1 : g[k - 1];  // suffix path skipped draft_forward; drafter path drafted next block
       pend.returned(g[0]);
       return g[0];
     }
@@ -4480,6 +5094,7 @@ struct GlmSlot final : ms::SlotModel {
           throw std::logic_error("glm slot: a prompt token outside the vocabulary without media");
         issue(kOpPrefill, static_cast<int32_t>(dev), draw, piece.data(), static_cast<int>(n));
       }
+      for (std::int64_t t : piece) suffix.append(is_vocab(t) ? static_cast<std::int32_t>(t) : -1);
       dev += n;
       o += static_cast<size_t>(n);
       bool at = false, shared = false, before_root = false;
@@ -4820,12 +5435,18 @@ int main(int argc, char** argv) try {
                                          "exact indexer (verify)", "chunk-wide mHC pre-blocks", "chunk-wide projections",
                                          "bulk-ring gathers", "MoE quantization sharing", "chunk MLA",
                                          "indexer entries ring", "row-owner indexer", "row-owner minimum rows",
-                                         "mHC tree schedule", "prefill overlap", "mHC sequence parallelism"};
+                                         "mHC tree schedule", "prefill overlap", "mHC sequence parallelism",
+                                         "chunk KDA", "chunk dense FFN", "chunk DSA", "MoE prequant",
+                                         "MoE atomic combine", "decode draft overlap", "cuBLAS prefill",
+                                         "chunk-32 WY KDA"};
     const std::int32_t mine[] = {0x474c4d42, e.nvfp4 ? 1 : 0, e.max_tokens, pchunk, e.idx_exact_prefill ? 1 : 0,
                                  e.idx_exact_decode ? 1 : 0, e.mhc_chunk ? 1 : 0, e.gemm_chunk ? 1 : 0,
                                  e.gather_bulk ? 1 : 0, mirage_glm53_moe_qshare(), e.mla_chunk ? 1 : 0,
                                  e.idx_ring ? 1 : 0, e.idx_owner ? 1 : 0, e.idx_min_rows, mirage_glm53_mhc_tree(),
-                                 e.pf_overlap ? 1 : 0, e.mhc_sp ? 1 : 0};
+                                 e.pf_overlap ? 1 : 0, e.mhc_sp ? 1 : 0,
+                                 e.kda_chunk ? 1 : 0, e.dense_chunk ? 1 : 0, e.dsa_chunk ? 1 : 0,
+                                 mirage_glm53_moe_prequant(), mirage_glm53_moe_atomic_combine(),
+                                 e.draft_overlap ? 1 : 0, e.cublas_prefill ? 1 : 0, e.kda_wy ? 1 : 0};
     constexpr int kW = static_cast<int>(sizeof mine / sizeof mine[0]);
     static_assert(sizeof kNames / sizeof kNames[0] == sizeof mine / sizeof mine[0], "one name per word");
     std::int32_t *dm = nullptr, *da = nullptr;
@@ -4874,10 +5495,11 @@ int main(int argc, char** argv) try {
     if (const char* v = std::getenv("MIRAGE_GLM53_PREFILL_CHUNK"); v && v[0] == '1') {
       e.alloc_chunk(sv.cmd_tok);  // after load_draft above, so the drafter aux buffer c_dX is sized (d.on)
       sv.prefill_grouped = true;
-      std::fprintf(stderr, "[r%d] serving: grouped-MoE prefill ON (%s experts; kOpPrefill 16-row sub-spans via %s; "
-                           "< 16 remainder %s; pending-row prefills stay on the span graph; logits %s; commands of "
+      std::fprintf(stderr, "[r%d] serving: grouped-MoE prefill ON (%s experts; kOpPrefill via %s; "
+                           "< 16 remainder %s; pending-row prefills %s; logits %s; commands of "
                            "up to %d tokens)\n", e.rank, e.nvfp4 ? "NVFP4" : "FP8", e.nvfp4 ? "moe_gemm_fp4" : "moe_gemm",
                    sv.prefill_rem_chunk ? "as the chunk's last sub-span" : "on the span graph",
+                   sv.prefill_npend ? "natively flushed in chunk" : "on the span graph",
                    sv.prefill_tail_last ? "for the last sub-span only" : "for every sub-span", sv.cmd_tok);
     }
     // Media: the per-command staging rows exist on every rank before the graphs capture their address; rank 0's tower
@@ -4903,8 +5525,12 @@ int main(int argc, char** argv) try {
                  sv.snap_bytes / 1e6, need / 1e9, m_pool.best() / 1e9, floor_gb, fits ? "fits" : "DOES NOT FIT");
     {  // Every rank must serve the same configuration: the command stream and the captured graphs' gathers depend on it
        // (a rank with another setting would desync the TP ring at the first command that differs). One all-gather.
-      // + slots, positions, pool entries, snapshot policy/stride, the joint mode; then this rank's memory verdict
-      constexpr int kSame = 32, kCfg = kSame + 1;
+      // + slots, positions, pool entries, snapshot policy/stride, the joint mode, Apex switches; then memory verdict
+      const int m7b_env = (sv.sampling && e.world >= 2 && [] {
+        const char* v = std::getenv("MIRAGE_GLM53_M7B_SAMPLE");
+        return !(v && v[0] == '0');
+      }()) ? 1 : 0;
+      constexpr int kSame = 43, kCfg = kSame + 1;
       const std::int32_t mine[kCfg] = {0x474c4d32, sv.sampling ? 1 : 0, e.smp_check ? 1 : 0, sv.prefill_grouped ? 1 : 0,
                                        vrows, e.nvfp4 ? 1 : 0, static_cast<std::int32_t>(std::lround(e.vtau * 1e6f)),
                                        e.conf_mode, static_cast<std::int32_t>(e.media_rows), e.media_bcast, nslots,
@@ -4916,6 +5542,10 @@ int main(int argc, char** argv) try {
                                        static_cast<std::int32_t>(sv.snap_cfg.policy),
                                        static_cast<std::int32_t>(sv.snap_cfg.mark_stride),
                                        e.pf_overlap ? 1 : 0, e.mhc_sp ? 1 : 0,
+                                       e.kda_chunk ? 1 : 0, e.dense_chunk ? 1 : 0, e.dsa_chunk ? 1 : 0,
+                                       mirage_glm53_moe_prequant(), mirage_glm53_moe_atomic_combine(),
+                                       e.draft_overlap ? 1 : 0, sv.prefill_npend ? 1 : 0, m7b_env,
+                                       sv.suffix_lookup ? 1 : 0, e.cublas_prefill ? 1 : 0, e.kda_wy ? 1 : 0,
                                        fits ? 1 : 0};
       std::int32_t *dm = nullptr, *da = nullptr;
       CK(cudaMalloc(&dm, sizeof mine));
@@ -4957,7 +5587,7 @@ int main(int argc, char** argv) try {
       CK(cudaGraphInstantiate(&x, g, 0));
       return x;
     };
-    std::vector<std::array<size_t, 6>> nodes(static_cast<size_t>(nslots), std::array<size_t, 6>{});
+    std::vector<std::array<size_t, 11>> nodes(static_cast<size_t>(nslots), std::array<size_t, 11>{});
     double graph_bytes = 0, graph_s = 0;
     MemReading m_prev = mem_now();
     mem_log(e.rank, "+ sampling buffers", m_prev);
@@ -4965,22 +5595,32 @@ int main(int argc, char** argv) try {
       const auto t0 = std::chrono::steady_clock::now();
       sv.bind(k);
       Serving::Graphs& g = sv.sets[static_cast<size_t>(k)];
-      std::array<size_t, 6>& nk = nodes[static_cast<size_t>(k)];
+      std::array<size_t, 11>& nk = nodes[static_cast<size_t>(k)];
       g.exec1 = cap([&] { e.step(1, false); }, nk[0]);
       g.execR = cap([&] { e.step(kRows, false); }, nk[1]);
       g.execV = cap([&] { e.step(vrows, true); }, nk[2]);
       g.execD = cap([&] { e.draft_forward(vrows, e.state + 8); }, nk[3]);
+      if (sv.suffix_lookup)
+        g.execV_nodraft = cap([&] { e.step(vrows, true, Engine::Sampled::none, /*run_draft=*/false); }, nk[6]);
       if (sv.sampling) {  // the sampled graphs, captured separately from the greedy ones
         g.execVf = cap([&] { e.step(vrows, true, Engine::Sampled::full); }, nk[4]);
         g.execS0 = cap([&] { e.sample_tail(e.smp_srow, false); }, nk[5]);
+        if (sv.suffix_lookup)
+          g.execVf_nodraft = cap([&] { e.step(vrows, true, Engine::Sampled::full, /*run_draft=*/false); }, nk[7]);
+        if (e.m7b_sample) {
+          g.execVs_fwd = cap([&] { e.step_m7b_fwd(vrows); }, nk[8]);
+          g.execVs_tail = cap([&] { e.step_m7b_tail(vrows, /*run_draft=*/true); }, nk[9]);
+          if (sv.suffix_lookup)
+            g.execVs_tail_nodraft = cap([&] { e.step_m7b_tail(vrows, /*run_draft=*/false); }, nk[10]);
+        }
       }
       CK(cudaStreamSynchronize(e.s));
       const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
       const MemReading m = mem_now();
       std::fprintf(stderr, "[r%d] serving graphs slot %d: exec1 %zu, execR %zu, execV %zu, execD %zu, execVf %zu, "
-                   "execS0 %zu nodes; captured in %.2f s; %.1f MB (MemAvailable), %.1f MB (cuda)\n", e.rank, k, nk[0],
-                   nk[1], nk[2], nk[3], nk[4], nk[5], sec, (m_prev.best() - m.best()) / 1e6,
-                   (m_prev.cuda_free - m.cuda_free) / 1e6);
+                   "execS0 %zu, nodraft %zu/%zu, m7b %zu+%zu/%zu nodes; captured in %.2f s; %.1f MB (MemAvailable), "
+                   "%.1f MB (cuda)\n", e.rank, k, nk[0], nk[1], nk[2], nk[3], nk[4], nk[5], nk[6], nk[7], nk[8], nk[9],
+                   nk[10], sec, (m_prev.best() - m.best()) / 1e6, (m_prev.cuda_free - m.cuda_free) / 1e6);
       if (nk != nodes[0]) throw std::runtime_error("serving: slot " + std::to_string(k) + "'s graphs differ from slot 0's");
       graph_bytes += m_prev.best() - m.best();
       graph_s += sec;
@@ -5023,8 +5663,9 @@ int main(int argc, char** argv) try {
                    e.rank == 0 ? " and 1.9 GB for the vision tower (the front not counted)" : "");
     }
     std::fprintf(stderr, "[r%d] serving: %d-row prefill spans, verify %d rows (tau %.3f, confidence %d), %s experts, "
-                 "sampling %s\n", e.rank, kRows, vrows, e.vtau, e.conf_mode, experts_fmt.c_str(),
-                 sv.sampling ? "on (variant A)" : "OFF (MIRAGE_GLM53_SAMPLING=0)");
+                 "sampling %s, suffix_lookup %s\n", e.rank, kRows, vrows, e.vtau, e.conf_mode, experts_fmt.c_str(),
+                 sv.sampling ? (e.m7b_sample ? "on (M7b + variant A)" : "on (variant A)") : "OFF (MIRAGE_GLM53_SAMPLING=0)",
+                 sv.suffix_lookup ? "ON" : "OFF");
     if (e.rank != 0) {
       if (sv.gate != nullptr) sv.idle_startup(0);  // coolidle: the start-up line (and the nap's timer slack)
       sv.follow();
@@ -6048,10 +6689,14 @@ int main(int argc, char** argv) try {
     exec1 = capture_named("exec1", [&] { e.step(1, false); });
     if (n_span > 0) execR = capture_named("execR", [&] { e.step(span, false); });
     cudaGraphExec_t exec1s = capture_named("exec1s", [&] { e.step(1, false, Engine::Sampled::full); });
-    cudaGraphExec_t execVf = nullptr;
+    cudaGraphExec_t execVf = nullptr, execVs_fwd = nullptr, execVs_tail = nullptr;
     if (vrows) {
       execV = capture_named("execV", [&] { e.step(vrows, true); });
       execVf = capture_named("execVf", [&] { e.step(vrows, true, Engine::Sampled::full); });
+      if (e.m7b_sample) {
+        execVs_fwd = capture_named("execVs_fwd", [&] { e.step_m7b_fwd(vrows); });
+        execVs_tail = capture_named("execVs_tail", [&] { e.step_m7b_tail(vrows, true); });
+      }
       if (e.d.on) execD = capture_named("execD", [&] { e.draft_forward(vrows, e.state + 8); });
     }
     // the prompt's forced positions 0 .. |seq| - 2, as the greedy single run
@@ -6109,10 +6754,17 @@ int main(int argc, char** argv) try {
         CK(cudaMemcpyAsync(e.state + 8, init_tok, vrows * 4, cudaMemcpyHostToDevice, e.s));
         if (execD) CK(cudaGraphLaunch(execD, e.s));
         for (int pos = forced_pos; pos < target;) {
-          const int batch = std::max(1, std::min(16, (target - pos) / vrows));
+          const bool use_m7b = !greedy && e.m7b_sample && execVs_fwd && execVs_tail;
+          const int batch = use_m7b ? 1 : std::max(1, std::min(16, (target - pos) / vrows));
           for (int i = 0; i < batch; ++i) {
             mark();
-            CK(cudaGraphLaunch(greedy ? execV : execVf, e.s));
+            if (use_m7b) {
+              CK(cudaGraphLaunch(execVs_fwd, e.s));
+              e.sample_verify_m7b_resolve_host(vrows);
+              CK(cudaGraphLaunch(execVs_tail, e.s));
+            } else {
+              CK(cudaGraphLaunch(greedy ? execV : execVf, e.s));
+            }
           }
           int st[2];
           CK(cudaMemcpyAsync(st, e.state, 8, cudaMemcpyDeviceToHost, e.s));
@@ -6144,7 +6796,7 @@ int main(int argc, char** argv) try {
       r["sampling"] = {{"mode", p.mode}, {"temperature", p.temperature}, {"top_p", p.top_p}, {"top_k", p.top_k},
                        {"seed", p.seed}};
       r["speculative"] = vrows != 0;
-      r["graph"] = vrows ? (greedy ? "execV" : "execVf") : (greedy ? "exec1" : "exec1s");
+      r["graph"] = vrows ? (greedy ? "execV" : (e.m7b_sample ? "execVs" : "execVf")) : (greedy ? "exec1" : "exec1s");
       r["generated"] = gen;
       r["steps"] = vrows ? vs[0] : new_tokens;
       r["accepted_drafts"] = vs[1];

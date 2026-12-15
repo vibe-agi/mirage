@@ -62,8 +62,8 @@ bool throws(F&& f) {
 namespace gs = glm53_slots;
 
 // ------------------------------------------------------------------------------------------- 1. command header
-// engine.cu's ops (kOpReset .. kOpMediaRows); the engine static_asserts the same table
-constexpr int kSlotOps[] = {1, 2, 3, 4, 5, 7, 8, 10, 12};
+// engine.cu's ops (kOpReset .. kOpVerifyExt); the engine static_asserts the same table
+constexpr int kSlotOps[] = {1, 2, 3, 4, 5, 7, 8, 10, 11, 12, 15};
 constexpr int kEngineOps[] = {6, 9, 13};
 constexpr int kJointOps[] = {14};  // roadmap #3 phase 1: the joint verify (no slot word; its banks name the slots)
 
@@ -75,7 +75,8 @@ void header_tests() {
     const gs::Scope want = s ? gs::Scope::slot : g ? gs::Scope::engine : j ? gs::Scope::joint : gs::Scope::invalid;
     expect(gs::scope(op) == want, "scope of op " + std::to_string(op));
   }
-  expect(gs::scope(11) == gs::Scope::invalid, "op 11 stays reserved (refused)");
+  expect(gs::scope(11) == gs::Scope::slot && gs::scope(15) == gs::Scope::slot,
+         "op 11 (M7b verify) and op 15 (external/suffix verify) are per-slot");
   for (int slots = 1; slots <= gs::kMaxSlots; ++slots) {
     for (int op : kSlotOps)
       for (int k = 0; k < slots; ++k) {
@@ -110,7 +111,7 @@ void header_tests() {
              "per-slot op past the last slot refused");
       expect(throws<std::logic_error>([&] { gs::fill_header(c, op, 0, 0, 0, -2, slots); }), "negative slot refused");
     }
-    for (int op : {0, 11, 15, 16, 17, 99, -1})
+    for (int op : {0, 16, 17, 18, 99, -1})
       expect(throws<std::logic_error>([&] { gs::fill_header(c, op, 0, 0, 0, 0, slots); }) &&
                  throws<std::logic_error>([&] { gs::fill_header(c, op, 0, 0, 0, gs::kNoSlot, slots); }),
              "unknown op refused on rank 0: " + std::to_string(op));
@@ -140,7 +141,7 @@ void header_tests() {
       h[gs::kSlotWord] = 1;
       expect(throws<std::runtime_error>([&] { gs::command_slot(h, slots); }), "joint op with a slot word refused");
     }
-    for (int op : {0, 11, 15, 99, -5}) {
+    for (int op : {0, 16, 17, 99, -5}) {
       std::int32_t h[gs::kHeadWords] = {op, 0, 0, 0, 0, 0, 0, 0};
       expect(throws<std::runtime_error>([&] { gs::command_slot(h, slots); }), "unknown op refused on receipt");
     }

@@ -21,7 +21,7 @@ run_job nvcc $FLAGS backend/cuda/fp8t.cu backend/cuda/moe_gemm.cu backend/cuda/g
 run_job nvcc $FLAGS backend/cuda/fp4moe.cu backend/cuda/moe_gemm.cu backend/cuda/fp8t.cu backend/cuda/gemv4.cu backend/tests/fp4_test.cu -o bin/fp4_test
 run_job nvcc $FLAGS -DMIRAGE_HAVE_RDMA_GATHER -DMIRAGE_HAVE_RDMA_FABRIC -DMIRAGE_HAVE_SERVING -Irdma -Iserving backend/cuda/*.cu sampler/src/sampler.cu \
   rdma/rdma_gather.cu rdma/rdma_fabric.cu serving/session_backend_service.cpp serving/cursor_backend_service.cpp engine/engine.cu -lnccl \
-  -l:libibverbs.so.1 -lpthread -o bin/glm_engine
+  -l:libibverbs.so.1 -ldl -lpthread -o bin/glm_engine
 # sampling unit tests on one GPU (U0-U3 of docs/plans/glm-sampling-design.md) and the host M7 reference (gates 0 / 4);
 # the reference's fp32 sequence must not be contracted into FMAs (sampler_math.cuh)
 run_job nvcc $FLAGS -Isampler/src -Xcompiler -ffp-contract=off backend/cuda/sample.cu sampler/src/sampler.cu backend/tests/sample_test.cu \
@@ -65,13 +65,21 @@ run_job nvcc $FLAGS -Xcompiler -ffp-contract=off backend/cuda/indexer.cu backend
 run_job nvcc $FLAGS backend/cuda/mhc.cu backend/tests/mhc_chunk_test.cu -o bin/mhc_chunk_test
 # fast prefill phase 2b (gate K2b): the exact-order chunk GEMMs == gemv.cu's GEMVs per 16-row slice, byte for byte
 run_job nvcc $FLAGS backend/cuda/gemv.cu backend/cuda/gemm_exact.cu backend/tests/gemm_exact_test.cu -o bin/gemm_exact_test
+# Wave 2: vectorized FP8->BF16 dequant + cuBLAS BF16 TC GEMM parity vs gemm_exact (dlopen libcublas.so.13)
+run_job nvcc $FLAGS backend/cuda/gemv.cu backend/cuda/gemm_exact.cu backend/tests/cublas_prefill_test.cu -ldl -o bin/cublas_prefill_test
 # fast prefill phase 2 (phase 0's D4 follow-up, report only): the KDA recurrence's per-launch / per-row cost split
 run_job nvcc $FLAGS backend/cuda/span.cu backend/cuda/kda.cu backend/tests/kda_bench.cu -o bin/kda_bench
 # memory M1 (gate K-M1, docs/plans/glm-memory.md section 2.11): the indexer entries' ring pair (entry_ring.cu) ==
 # step.cu's pair on a full table, bit for bit, one GPU; entry_ring_sass_guard.py (run below) checks its FP mix
 run_job nvcc $FLAGS backend/cuda/step.cu backend/cuda/entry_ring.cu backend/tests/entry_ring_test.cu -o bin/entry_ring_test
-# fast prefill phase 2d (gate K2d): the grouped MoE with the shared-quantization gate / up == without, byte for byte
-run_job nvcc $FLAGS backend/cuda/moe_gemm.cu backend/tests/moe_qshare_test.cu -o bin/moe_qshare_test
+# fast prefill phase 2d + Apex Prefill #2/#3: QSHARE, ELOOP, PREQUANT, dense_ffn_chunk == moe_rows, ATOMIC_COMBINE diff
+run_job nvcc $FLAGS backend/cuda/moe_gemm.cu backend/cuda/fp8t.cu backend/tests/moe_qshare_test.cu -o bin/moe_qshare_test
+# Apex Prefill #1 + Wave 2 WY: register-resident chunk KDA & Chunk-32 WY Dual-TF32 KDA + n_pend > 0 flush gates
+run_job nvcc $FLAGS backend/cuda/span.cu backend/tests/kda_chunk_test.cu -o bin/kda_chunk_test
+run_job nvcc $FLAGS backend/cuda/span.cu backend/tests/kda_wy_test.cu -o bin/kda_wy_test
+run_job g++ -O2 -std=c++20 -ffp-contract=off backend/tests/kda_chunk_host_test.cpp -lm -o bin/kda_chunk_host_test
+# Apex Decode #3: O(1) 4-gram lossless Suffix / Prompt Lookup matcher (CPU only)
+run_job g++ -O2 -std=c++20 -Ibackend/include backend/tests/suffix_core_test.cpp -o bin/suffix_core_test
 # fast prefill phase 2e (gate K2e): the sparse MLA with its projections over a whole group == per 16 rows, byte for
 # byte (run once with MIRAGE_GLM53_MLA_FMA=1 and once without: both attend kernels)
 run_job nvcc $FLAGS backend/cuda/sparse_mla.cu backend/tests/mla_chunk_test.cu -o bin/mla_chunk_test

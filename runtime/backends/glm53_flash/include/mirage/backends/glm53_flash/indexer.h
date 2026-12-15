@@ -11,6 +11,11 @@ extern "C" {
 // pool APE [4][128] BF16, into pool_keys_out [P][128] BF16 (row p at p * 128).
 cudaError_t mirage_glm53_indexer_pool_keys(const void* packed, const void* ape, int first_pool, int pools,
                                            void* pool_keys_out, cudaStream_t stream);
+// Prefill #4: direct pool keys of `pools` complete contiguous pools starting at output index `first_pool`, reading
+// directly from prefill chunk buffers key [4*pools][128] BF16 and gate [4*pools][128] BF16 (avoiding the 256x16-row
+// entry-ring loop on interior complete pools). Bitwise identical FP chain to pool_key_step / pool_key_ring.
+cudaError_t mirage_glm53_pool_key_direct(const void* key, const void* gate, const void* ape, int first_pool, int pools,
+                                         void* pool_keys_out, cudaStream_t stream);
 // Scores of the tokens / 4 complete pools for q [32][128] / w [32] BF16, the top index_topk / 4 (ties: lower pool
 // first), their tokens then the tail tokens, -1 padded to index_topk + 3 entries in topk_out. scores_scratch:
 // tokens / 4 floats.

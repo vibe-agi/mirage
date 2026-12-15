@@ -8,6 +8,11 @@ extern "C" {
 cudaError_t mirage_glm53_w8a16_gemv(const void* x, long long ldx, int rows, int k, const void* w,
                                     const float* row_scale, float scale, int n, void* y, long long ldy, int out_f32,
                                     cudaStream_t stream);
+// Concurrent-stream-safe variant (Decode #1 draft_ctx overlap): forces splits = 1 so it never touches gemv.cu's
+// global split-K workspace/counters while target GEMVs execute concurrently on the main stream.
+cudaError_t mirage_glm53_w8a16_gemv_nosplit(const void* x, long long ldx, int rows, int k, const void* w,
+                                            const float* row_scale, float scale, int n, void* y, long long ldy,
+                                            int out_f32, cudaStream_t stream);
 // q = e4m3_rn_satfinite(x * (1 / input_scale)) (the ModelOpt static activation quantization).
 cudaError_t mirage_glm53_act_quant_static(const void* x, long long ldx, int rows, int k, float input_scale, void* q,
                                           long long ldq, cudaStream_t stream);
@@ -48,4 +53,23 @@ cudaError_t mirage_glm53_moe_rows_rdma_stage(
     void* hq_scratch, float* out, char* send_ring, unsigned long long* sizes, unsigned long long* doorbell,
     const unsigned long long* sent, unsigned long long* seq, const unsigned long long* abort_word, unsigned* staged,
     unsigned slots, unsigned long long max_bytes, const int* active, cudaStream_t stream);
+
+// Decode #2: 2-bank joint fused producer+RDMA-stage variants (matching RdmaFabric::gather_rows2 & mhc_post_rdma).
+// When rows1 != nullptr (and active != nullptr), packs bank-0 rows [0, *active) and bank-1 rows [row1_at, row1_at + *rows1)
+// contiguously into send_ring[slot]; when rows1 == nullptr, matches single-range active prefix staging.
+cudaError_t mirage_glm53_w8a16_gemv_rdma_stage2(
+    const void* x, long long ldx, int rows, int k, const void* w, const float* row_scale, float scale, int n, void* y,
+    long long ldy, char* send_ring, unsigned long long* sizes, unsigned long long* doorbell,
+    const unsigned long long* sent, unsigned long long* seq, const unsigned long long* abort_word, unsigned* staged,
+    unsigned slots, unsigned long long max_bytes, const int* active, const int* rows1, int row1_at,
+    cudaStream_t stream);
+
+cudaError_t mirage_glm53_moe_rows_rdma_stage2(
+    const void* x, int rows, int max_slots, const int* slot_expert, const float* slot_w, const int* nslots,
+    const void* gate_up, const void* down, const float* scales, int experts, int inter, int hidden,
+    const void* shared_gate_up, const void* shared_down, const float* shared_scales, int collapse, float limit,
+    void* hq_scratch, float* out, char* send_ring, unsigned long long* sizes, unsigned long long* doorbell,
+    const unsigned long long* sent, unsigned long long* seq, const unsigned long long* abort_word, unsigned* staged,
+    unsigned slots, unsigned long long max_bytes, const int* active, const int* rows1, int row1_at,
+    cudaStream_t stream);
 }

@@ -28,6 +28,12 @@ cudaError_t mirage_glm53_w8a16_gemm_exact_multi(const void* x, long long ldx, in
 cudaError_t mirage_glm53_bf16_gemm_exact_multi(const void* x, long long ldx, int rows, int k,
                                                const mirage_glm53_gemv_seg* segs, int count, cudaStream_t stream);
 
+// Wave 2 (MIRAGE_GLM53_CUBLAS_PREFILL=1): vectorized E4M3 -> BF16 weight dequantization matching gemm_exact.cu's
+// exact fp8x2_to_bf16x2_scaled conversion (E4M3 -> half -> float * scale -> bf16 rn). w [n][k] E4M3 (k % 16 == 0),
+// row_scale [n] FP32 (nullable -> scalar `scale`), out [n][k] BF16.
+cudaError_t mirage_glm53_deq_fp8_to_bf16(const void* w, const float* row_scale, float scale, int n, int k, void* out,
+                                         cudaStream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

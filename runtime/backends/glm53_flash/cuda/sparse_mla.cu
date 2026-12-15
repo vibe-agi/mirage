@@ -255,6 +255,128 @@ __global__ void __launch_bounds__(128) attend_mma(const float* __restrict__ q_la
   }
 }
 
+// Prefill #4: batched MMA attend across up to `max_batch` rows (<= 63 in existing 16-row FMA scratch, zero extra
+// VRAM) supporting both contiguous tokens (`world == 0`) and cyclic row-owner c_lists (`world > 0`). Every row's
+// BF16 MMA and online-softmax arithmetic is verbatim attend_mma -> 100% bit-exact.
+__global__ void __launch_bounds__(128) attend_mma_batched(
+    const float* __restrict__ q_lat, int heads, const __nv_bfloat16* __restrict__ latent,
+    const int* __restrict__ tokens, int n, int r0, int ss0, int world, int s4, float* __restrict__ pm,
+    float* __restrict__ pl, float* __restrict__ po, long long q_ld, long long part_ld) {
+  glm53_pdl::wait();
+  extern __shared__ __align__(16) unsigned char smem[];
+  auto* ql = reinterpret_cast<__nv_bfloat16*>(smem);                // [16][kPadL]
+  auto* lat = ql + 16 * kPadL;                                      // [kSub][kPadL]
+  auto* pb = lat + kSub * kPadL;                                    // [16][kSub + 8]
+  auto* sc = reinterpret_cast<float*>(pb + 16 * (kSub + 8));        // [16][kSub + 1]
+  float* m_s = sc + 16 * (kSub + 1);
+  float* l_s = m_s + 16;
+  float* al_s = l_s + 16;
+  int* tok = reinterpret_cast<int*>(al_s + 16);
+  const int z = static_cast<int>(blockIdx.z);
+  const int r = r0 + z;
+  long long tok_row = r;
+  if (world > 0) {
+    const int ss = ss0 + (r >> 4);
+    tok_row = (static_cast<long long>(ss % world) * s4 + (ss / world)) * 16LL + (r & 15);
+  }
+  q_lat += static_cast<long long>(r) * q_ld;
+  pm += static_cast<long long>(z) * part_ld;
+  pl += static_cast<long long>(z) * part_ld;
+  po += static_cast<long long>(z) * part_ld;
+  tokens += tok_row * n;
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, gr = lane / 4, qd = lane % 4;
+  const int chunk = blockIdx.x;
+  for (int i = threadIdx.x; i < 16 * kLat; i += blockDim.x) {
+    const int h = i / kLat, c = i % kLat;
+    ql[h * kPadL + c] = __float2bfloat16_rn(h < heads ? q_lat[h * kLat + c] : 0.0f);
+  }
+  if (threadIdx.x < 16) { m_s[threadIdx.x] = -INFINITY; l_s[threadIdx.x] = 0.0f; }
+  float o[16][4];
+#pragma unroll
+  for (int t = 0; t < 16; ++t) o[t][0] = o[t][1] = o[t][2] = o[t][3] = 0.0f;
+  for (int sub = 0; sub < kCtaTok / kSub; ++sub) {
+    const int base = chunk * kCtaTok + sub * kSub;
+    __syncthreads();
+    if (threadIdx.x < kSub) tok[threadIdx.x] = base + threadIdx.x < n ? tokens[base + threadIdx.x] : -1;
+    __syncthreads();
+    for (int i = threadIdx.x; i < kSub * (kLat / 8); i += blockDim.x) {
+      const int rr = i / (kLat / 8), c8 = i % (kLat / 8);
+      uint4 v = make_uint4(0, 0, 0, 0);
+      if (tok[rr] >= 0) v = __ldg(reinterpret_cast<const uint4*>(latent + static_cast<long long>(tok[rr]) * kLat) + c8);
+      *reinterpret_cast<uint4*>(&lat[rr * kPadL + 8 * c8]) = v;
+    }
+    __syncthreads();
+    {
+      float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      const __nv_bfloat16* brow = lat + (8 * warp + gr) * kPadL + 2 * qd;
+#pragma unroll 8
+      for (int k0 = 0; k0 < kLat; k0 += 16) {
+        const unsigned a0 = ld32(ql + gr * kPadL + k0 + 2 * qd), a1 = ld32(ql + (gr + 8) * kPadL + k0 + 2 * qd);
+        const unsigned a2 = ld32(ql + gr * kPadL + k0 + 8 + 2 * qd), a3 = ld32(ql + (gr + 8) * kPadL + k0 + 8 + 2 * qd);
+        mma_bf16(d, a0, a1, a2, a3, ld32(brow + k0), ld32(brow + k0 + 8));
+      }
+      const int t0 = 8 * warp + 2 * qd;
+      sc[gr * (kSub + 1) + t0] = tok[t0] >= 0 ? d[0] * 0.0625f : -INFINITY;
+      sc[gr * (kSub + 1) + t0 + 1] = tok[t0 + 1] >= 0 ? d[1] * 0.0625f : -INFINITY;
+      sc[(gr + 8) * (kSub + 1) + t0] = tok[t0] >= 0 ? d[2] * 0.0625f : -INFINITY;
+      sc[(gr + 8) * (kSub + 1) + t0 + 1] = tok[t0 + 1] >= 0 ? d[3] * 0.0625f : -INFINITY;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int h = 4 * warp + j;
+      const float v = sc[h * (kSub + 1) + lane];
+      float mx = v;
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffU, mx, off));
+      const float m_old = m_s[h], m_new = fmaxf(m_old, mx);
+      const float p = m_new == -INFINITY ? 0.0f : expf(v - m_new);
+      float sum = p;
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor_sync(0xffffffffU, sum, off);
+      pb[h * (kSub + 8) + lane] = __float2bfloat16_rn(p);
+      if (lane == 0) {
+        const float alpha = m_old == -INFINITY ? 0.0f : expf(m_old - m_new);
+        al_s[h] = alpha;
+        l_s[h] = l_s[h] * alpha + sum;
+        m_s[h] = m_new;
+      }
+    }
+    __syncthreads();
+    const float a_lo = al_s[gr], a_hi = al_s[gr + 8];
+#pragma unroll
+    for (int t = 0; t < 16; ++t) { o[t][0] *= a_lo; o[t][1] *= a_lo; o[t][2] *= a_hi; o[t][3] *= a_hi; }
+#pragma unroll
+    for (int ks = 0; ks < kSub; ks += 16) {
+      const unsigned a0 = ld32(pb + gr * (kSub + 8) + ks + 2 * qd), a1 = ld32(pb + (gr + 8) * (kSub + 8) + ks + 2 * qd);
+      const unsigned a2 = ld32(pb + gr * (kSub + 8) + ks + 8 + 2 * qd);
+      const unsigned a3 = ld32(pb + (gr + 8) * (kSub + 8) + ks + 8 + 2 * qd);
+      const __nv_bfloat16* r0_lat = lat + (ks + 2 * qd) * kPadL;
+#pragma unroll
+      for (int t = 0; t < 16; ++t) {
+        const int dcol = 128 * warp + 8 * t + gr;
+        const unsigned b0 = pack2(r0_lat[dcol], r0_lat[kPadL + dcol]);
+        const unsigned b1 = pack2(r0_lat[8 * kPadL + dcol], r0_lat[9 * kPadL + dcol]);
+        mma_bf16(o[t], a0, a1, a2, a3, b0, b1);
+      }
+    }
+  }
+  __syncthreads();
+  if (threadIdx.x < heads) { pm[chunk * heads + threadIdx.x] = m_s[threadIdx.x]; pl[chunk * heads + threadIdx.x] = l_s[threadIdx.x]; }
+#pragma unroll
+  for (int t = 0; t < 16; ++t) {
+    const int dcol = 128 * warp + 8 * t + 2 * qd;
+    if (gr < heads) {
+      po[(static_cast<long long>(chunk) * heads + gr) * kLat + dcol] = o[t][0];
+      po[(static_cast<long long>(chunk) * heads + gr) * kLat + dcol + 1] = o[t][1];
+    }
+    if (gr + 8 < heads) {
+      po[(static_cast<long long>(chunk) * heads + gr + 8) * kLat + dcol] = o[t][2];
+      po[(static_cast<long long>(chunk) * heads + gr + 8) * kLat + dcol + 1] = o[t][3];
+    }
+  }
+}
+
 bool mla_fma() {
   static const bool on = [] { const char* e = std::getenv("MIRAGE_GLM53_MLA_FMA"); return e && e[0] == '1'; }();
   return on;
@@ -464,55 +586,97 @@ extern "C" cudaError_t mirage_glm53_sparse_mla(const void* q, int heads, const v
 }
 
 namespace {
-cudaError_t sparse_mla_chunk_impl(const void* q, int rows, int heads, const void* kv_b, int head0, const void* latent,
-                                  const int* tokens, int n, int ss0, int world, int s4, void* scratch, float* q_lat_c,
-                                  float* o_lat_c, void* out, cudaStream_t stream) {
+cudaError_t sparse_mla_chunk_after_absorb_impl(int rows, int heads, const void* kv_b, int head0, const void* latent,
+                                               const int* tokens, int n, int ss0, int world, int s4, void* scratch,
+                                               const float* q_lat_c, float* o_lat_c, void* out, cudaStream_t stream) {
   if (rows <= 0 || heads <= 0 || heads > kMaxHeads || n <= 0) return cudaErrorInvalidValue;
   if (world < 0 || (world > 0 && (ss0 < 0 || s4 <= 0))) return cudaErrorInvalidValue;
   const int fma = mla_fma() ? 1 : 0;
   const int chunks = fma ? (n + kChunk - 1) / kChunk : (n + kCtaTok - 1) / kCtaTok;
   const long long per_row = static_cast<long long>(mirage_glm53_sparse_mla_scratch_bytes(heads, n) / sizeof(float));
-  float* q_lat = static_cast<float*>(scratch);
-  float* pm = q_lat + heads * kLat;
-  float* pl = pm + chunks * heads;
-  float* po = pl + chunks * heads;
   const auto* kvb = static_cast<const __nv_bfloat16*>(kv_b);
-  const auto* qb = static_cast<const __nv_bfloat16*>(q);
-  const long long q_ld = static_cast<long long>(heads) * kNope, lat_ld = static_cast<long long>(heads) * kLat;
+  const long long lat_ld = static_cast<long long>(heads) * kLat;
   const long long out_ld = static_cast<long long>(heads) * kV;
   const int groups = (rows + 15) / 16;
   if (!fma) {
-    static bool attr = [] {
-      return cudaFuncSetAttribute(attend_mma, cudaFuncAttributeMaxDynamicSharedMemorySize,
+    static bool attr_b = [] {
+      return cudaFuncSetAttribute(attend_mma_batched, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                   static_cast<int>(kMmaSmem)) == cudaSuccess;
     }();
-    if (!attr) return cudaErrorInvalidValue;
-  }
-  glm53_pdl::launch(q_absorb_chunk, dim3(heads, kLat / 64, groups), 256, 0, stream, qb, kvb, head0, q_lat_c, q_ld,
-                    lat_ld, rows);
-  for (int gi = 0; gi < groups; ++gi) {
-    const int R = rows - 16 * gi < 16 ? rows - 16 * gi : 16;
-    const float* ql_g = q_lat_c + 16LL * gi * lat_ld;
-    float* ol_g = o_lat_c + 16LL * gi * lat_ld;
-    const int ss = ss0 + gi;
-    const long long tok_row =
-        (world > 0) ? (static_cast<long long>(ss % world) * s4 + ss / world) * 16LL : 16LL * gi;
-    const int* tk = tokens + tok_row * n;
-    if (fma)
+    if (!attr_b) return cudaErrorInvalidValue;
+    // Existing 16-row FMA scratch holds 16 * per_row floats; MMA attend only needs (pm, pl, po) per row
+    // (= chunks * heads * (2 + kLat) floats), so up to ~63 rows fit per batched launch with zero extra VRAM.
+    const long long per_row_mma = static_cast<long long>(chunks) * heads * (2 + kLat);
+    const long long total_floats = 16LL * per_row;
+    const int max_batch = static_cast<int>(total_floats / per_row_mma);
+    const int batch_cap = max_batch >= 1 ? max_batch : 1;
+    float* pm_b = static_cast<float*>(scratch);
+    float* pl_b = pm_b + static_cast<long long>(chunks) * heads;
+    float* po_b = pl_b + static_cast<long long>(chunks) * heads;
+    for (int r0 = 0; r0 < rows; r0 += batch_cap) {
+      const int B = rows - r0 < batch_cap ? rows - r0 : batch_cap;
+      glm53_pdl::launch(attend_mma_batched, dim3(chunks, 1, B), 128, kMmaSmem, stream, q_lat_c, heads,
+                        static_cast<const __nv_bfloat16*>(latent), tokens, n, r0, ss0, world, s4, pm_b, pl_b, po_b,
+                        lat_ld, per_row_mma);
+      glm53_pdl::launch(combine_lat, dim3(heads, kLat / 64, B), 64, 0, stream, pm_b, pl_b, po_b, chunks, heads,
+                        o_lat_c + static_cast<long long>(r0) * lat_ld, per_row_mma, lat_ld,
+                        static_cast<const int*>(nullptr));
+    }
+  } else {
+    float* q_lat = static_cast<float*>(scratch);
+    float* pm = q_lat + heads * kLat;
+    float* pl = pm + chunks * heads;
+    float* po = pl + chunks * heads;
+    for (int gi = 0; gi < groups; ++gi) {
+      const int R = rows - 16 * gi < 16 ? rows - 16 * gi : 16;
+      const float* ql_g = q_lat_c + 16LL * gi * lat_ld;
+      float* ol_g = o_lat_c + 16LL * gi * lat_ld;
+      const int ss = ss0 + gi;
+      const long long tok_row =
+          (world > 0) ? (static_cast<long long>(ss % world) * s4 + ss / world) * 16LL : 16LL * gi;
+      const int* tk = tokens + tok_row * n;
       glm53_pdl::launch(attend, dim3(chunks, 1, R), 256, 0, stream, ql_g, heads,
                         static_cast<const __nv_bfloat16*>(latent), tk, n, pm, pl, po, lat_ld, per_row);
-    else
-      glm53_pdl::launch(attend_mma, dim3(chunks, 1, R), 128, kMmaSmem, stream, ql_g, heads,
-                        static_cast<const __nv_bfloat16*>(latent), tk, n, pm, pl, po, lat_ld, per_row,
-                        static_cast<const int*>(nullptr));
-    glm53_pdl::launch(combine_lat, dim3(heads, kLat / 64, R), 64, 0, stream, pm, pl, po, chunks, heads, ol_g, per_row,
-                      lat_ld, static_cast<const int*>(nullptr));
+      glm53_pdl::launch(combine_lat, dim3(heads, kLat / 64, R), 64, 0, stream, pm, pl, po, chunks, heads, ol_g, per_row,
+                        lat_ld, static_cast<const int*>(nullptr));
+    }
   }
   glm53_pdl::launch(uv_proj_chunk, dim3(heads, kV / 32, groups), 256, 0, stream, o_lat_c, kvb, head0,
                     static_cast<__nv_bfloat16*>(out), out_ld, lat_ld, rows);
   return cudaGetLastError();
 }
+
+cudaError_t sparse_mla_chunk_impl(const void* q, int rows, int heads, const void* kv_b, int head0, const void* latent,
+                                  const int* tokens, int n, int ss0, int world, int s4, void* scratch, float* q_lat_c,
+                                  float* o_lat_c, void* out, cudaStream_t stream) {
+  cudaError_t e = mirage_glm53_sparse_mla_q_absorb(q, rows, heads, kv_b, head0, q_lat_c, stream);
+  if (e != cudaSuccess) return e;
+  return sparse_mla_chunk_after_absorb_impl(rows, heads, kv_b, head0, latent, tokens, n, ss0, world, s4, scratch,
+                                            q_lat_c, o_lat_c, out, stream);
+}
 }  // namespace
+
+extern "C" cudaError_t mirage_glm53_sparse_mla_q_absorb(const void* q, int rows, int heads, const void* kv_b,
+                                                        int head0, float* q_lat_c, cudaStream_t stream) {
+  if (rows <= 0 || heads <= 0 || heads > kMaxHeads) return cudaErrorInvalidValue;
+  const long long q_ld = static_cast<long long>(heads) * kNope, lat_ld = static_cast<long long>(heads) * kLat;
+  const int groups = (rows + 15) / 16;
+  glm53_pdl::launch(q_absorb_chunk, dim3(heads, kLat / 64, groups), 256, 0, stream,
+                    static_cast<const __nv_bfloat16*>(q), static_cast<const __nv_bfloat16*>(kv_b), head0, q_lat_c,
+                    q_ld, lat_ld, rows);
+  return cudaGetLastError();
+}
+
+extern "C" cudaError_t mirage_glm53_sparse_mla_chunk_owner_after_absorb(int rows, int heads, const void* kv_b,
+                                                                        int head0, const void* latent,
+                                                                        const int* c_lists, int n, int ss0, int world,
+                                                                        int s4, void* scratch, const float* q_lat_c,
+                                                                        float* o_lat_c, void* out,
+                                                                        cudaStream_t stream) {
+  if (world <= 0 || s4 <= 0 || ss0 < 0) return cudaErrorInvalidValue;
+  return sparse_mla_chunk_after_absorb_impl(rows, heads, kv_b, head0, latent, c_lists, n, ss0, world, s4, scratch,
+                                            q_lat_c, o_lat_c, out, stream);
+}
 
 // Fast prefill phase 2e: the sparse MLA of `rows` (any) query rows: q_absorb once over the rows (q_absorb_chunk ->
 // q_lat_c [rows][heads][512] FP32), then per 16-row group the unchanged attend (FMA or MMA, as mla_fma) and combine on

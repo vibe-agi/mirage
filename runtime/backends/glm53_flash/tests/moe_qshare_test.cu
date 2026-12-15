@@ -17,6 +17,7 @@
 #include <random>
 #include <vector>
 
+#include "mirage/backends/glm53_flash/fp8t.h"
 #include "mirage/backends/glm53_flash/moe_gemm.h"
 
 #define CK(x)                                                                                    \
@@ -172,6 +173,95 @@ int main(int argc, char** argv) {
   }
   mirage_glm53_set_moe_eloop(1);
   std::printf("2 moe_gemm ELOOP on == legacy off (hq and out): %lld cases, %d failures\n", eloop_cases, failures);
+
+  // 3: Prefill #3 MOE_PREQUANT=1 == MOE_PREQUANT=0 (collapse=1, eloop=1), byte for byte
+  long long pq_cases = 0;
+  mirage_glm53_set_moe_atomic_combine(0);
+  for (int rows : rows_list) {
+    if (rows > Cmax) continue;
+    CK(mirage_glm53_moe_gemm_prep(didx, dwt, rows, top, E, 1, dsc, dssc, maxg, g_scr, g_ge, g_pt, g_ng, g_cp, g_cc,
+                                  nullptr));
+    for (int pq = 0; pq < 2; ++pq) {
+      mirage_glm53_set_moe_prequant(pq);
+      uint8_t* hq = pq ? hq1 : hq0;
+      float* out = pq ? out1 : out0;
+      CK(cudaMemset(hq, 0x6b, hqb));
+      CK(cudaMemset(out, 0x6b, outb));
+      CK(mirage_glm53_moe_gemm(dx, rows, top, maxg, g_ge, g_pt, g_ng, g_cp, g_cc, dgu, ddn, dsc, E, I, Hd, dsgu, dsdn,
+                               dssc, 1, 10.0f, hq, g_acc, out, nullptr));
+      CK(cudaDeviceSynchronize());
+    }
+    same_dev(hq0, hq1, hqb, "hq prequant (the whole scratch)", rows, 1);
+    same_dev(out0, out1, static_cast<size_t>(rows) * Hd * 4, "out prequant", rows, 1);
+    ++pq_cases;
+  }
+  mirage_glm53_set_moe_prequant(1);
+  std::printf("3 moe_gemm PREQUANT on == off (hq and out, collapse=1): %lld cases, %d failures\n", pq_cases, failures);
+
+  // 4: Prefill #2 dense_ffn_chunk == 16-row moe_rows (both in_gate == in_up and in_gate != in_up), byte for byte
+  long long dense_cases = 0;
+  int *d_se = nullptr, *d_ns = nullptr;
+  float* d_sw = nullptr;
+  uint8_t* d_hq16 = nullptr;
+  CK(cudaMalloc(&d_se, 4));
+  CK(cudaMalloc(&d_ns, 4));
+  CK(cudaMalloc(&d_sw, 16 * 4));
+  CK(cudaMalloc(&d_hq16, static_cast<size_t>(16) * I));
+  {
+    const int se = -1, ns = 1;
+    std::vector<float> sw(16, 1.0f);
+    CK(cudaMemcpy(d_se, &se, 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_ns, &ns, 4, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_sw, sw.data(), 16 * 4, cudaMemcpyHostToDevice));
+  }
+  for (int same_in = 0; same_in < 2; ++same_in) {
+    std::vector<float> dsc_vec = ssc;
+    if (same_in) dsc_vec[4] = dsc_vec[3];
+    float* d_dsc = dev(dsc_vec);
+    for (int rows : rows_list) {
+      if (rows > Cmax) continue;
+      CK(cudaMemset(out0, 0x6b, outb));
+      CK(cudaMemset(out1, 0x6b, outb));
+      for (int off = 0; off < rows; off += 16) {
+        const int R = std::min(16, rows - off);
+        CK(mirage_glm53_moe_rows(dx + static_cast<size_t>(off) * Hd, R, 1, d_se, d_sw, d_ns, nullptr, nullptr, nullptr,
+                                 1, I, Hd, dsgu, dsdn, d_dsc, 0, 10.0f, d_hq16, out0 + static_cast<size_t>(off) * Hd,
+                                 nullptr));
+      }
+      CK(mirage_glm53_dense_ffn_chunk(dx, rows, dsgu, dsdn, d_dsc, I, Hd, 10.0f, g_acc, hq1, out1, nullptr));
+      CK(cudaDeviceSynchronize());
+      same_dev(out0, out1, static_cast<size_t>(rows) * Hd * 4, "out dense_ffn_chunk", rows, same_in);
+      ++dense_cases;
+    }
+    cudaFree(d_dsc);
+  }
+  std::printf("4 dense_ffn_chunk == 16-row moe_rows (same/diff in_scales): %lld cases, %d failures\n", dense_cases,
+              failures);
+
+  // 5: Prefill #3 opt-in MOE_ATOMIC_COMBINE=1 vs deterministic combine (document max-abs FP32 diff)
+  float atomic_max_abs = 0.0f;
+  {
+    const int rows = std::min(Cmax, 1024);
+    CK(mirage_glm53_moe_gemm_prep(didx, dwt, rows, top, E, 1, dsc, dssc, maxg, g_scr, g_ge, g_pt, g_ng, g_cp, g_cc,
+                                  nullptr));
+    mirage_glm53_set_moe_atomic_combine(0);
+    CK(mirage_glm53_moe_gemm(dx, rows, top, maxg, g_ge, g_pt, g_ng, g_cp, g_cc, dgu, ddn, dsc, E, I, Hd, dsgu, dsdn,
+                             dssc, 1, 10.0f, hq0, g_acc, out0, nullptr));
+    mirage_glm53_set_moe_atomic_combine(1);
+    CK(mirage_glm53_moe_gemm(dx, rows, top, maxg, g_ge, g_pt, g_ng, g_cp, g_cc, dgu, ddn, dsc, E, I, Hd, dsgu, dsdn,
+                             dssc, 1, 10.0f, hq1, g_acc, out1, nullptr));
+    mirage_glm53_set_moe_atomic_combine(0);
+    CK(cudaDeviceSynchronize());
+    std::vector<float> a(static_cast<size_t>(rows) * Hd), b(static_cast<size_t>(rows) * Hd);
+    CK(cudaMemcpy(a.data(), out0, a.size() * 4, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(b.data(), out1, b.size() * 4, cudaMemcpyDeviceToHost));
+    for (size_t i = 0; i < a.size(); ++i) atomic_max_abs = std::max(atomic_max_abs, std::fabs(a[i] - b[i]));
+    if (!(atomic_max_abs < 1e-3f)) {
+      std::printf("FAIL atomic_combine max_abs=%.6e >= 1e-3\n", atomic_max_abs);
+      ++failures;
+    }
+    std::printf("5 moe_gemm ATOMIC_COMBINE=1 vs deterministic (rows=%d): max_abs_diff=%.6e\n", rows, atomic_max_abs);
+  }
   std::printf("moe_qshare_test: %s\n", failures == 0 ? "PASS" : "FAIL");
   return failures == 0 ? 0 : 1;
 }

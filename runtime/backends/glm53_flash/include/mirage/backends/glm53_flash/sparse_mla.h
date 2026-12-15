@@ -39,6 +39,15 @@ cudaError_t mirage_glm53_sparse_mla_chunk_owner(const void* q, int rows, int hea
                                                 int s4, void* scratch, float* q_lat_c, float* o_lat_c, void* out,
                                                 cudaStream_t stream);
 
+// Prefill #4: split q_absorb from attend+combine+uv_proj so q_absorb for group 0 can overlap with bulk RDMA
+// `gather_lists` on bulk_stream (q_absorb reads only q and kv_b, completely data-independent of c_lists).
+cudaError_t mirage_glm53_sparse_mla_q_absorb(const void* q, int rows, int heads, const void* kv_b, int head0,
+                                             float* q_lat_c, cudaStream_t stream);
+cudaError_t mirage_glm53_sparse_mla_chunk_owner_after_absorb(int rows, int heads, const void* kv_b, int head0,
+                                                             const void* latent, const int* c_lists, int n, int ss0,
+                                                             int world, int s4, void* scratch, const float* q_lat_c,
+                                                             float* o_lat_c, void* out, cudaStream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

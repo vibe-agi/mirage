@@ -58,6 +58,37 @@ __global__ void pool_keys(const __nv_bfloat16* __restrict__ packed, const __nv_b
   }
 }
 
+// Prefill #4: one warp per complete pool, computing pool_keys directly from contiguous chunk (key, gate) [4*pools][128]
+// BF16 using the exact FP32/BF16 arithmetic chain of pool_key_step / pool_key_ring.
+__global__ void pool_keys_direct(const __nv_bfloat16* __restrict__ key, const __nv_bfloat16* __restrict__ gate,
+                                 const __nv_bfloat16* __restrict__ ape, int first_pool, int pools,
+                                 __nv_bfloat16* __restrict__ out) {
+  glm53_pdl::wait();
+  const int lp = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+  const int lane = threadIdx.x % 32;
+  if (lp >= pools) return;
+  const int p = first_pool + lp;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int c = lane + 32 * i;
+    float logit[kPool], mx = -INFINITY;
+#pragma unroll
+    for (int j = 0; j < kPool; ++j) {
+      logit[j] = __bfloat162float(gate[(4LL * lp + j) * kDim + c]) + __bfloat162float(ape[j * kDim + c]);
+      mx = fmaxf(mx, logit[j]);
+    }
+    float e[kPool], s = 0.0f;
+#pragma unroll
+    for (int j = 0; j < kPool; ++j) { e[j] = expf(logit[j] - mx); s += e[j]; }
+    float acc = 0.0f;
+#pragma unroll
+    for (int j = 0; j < kPool; ++j) {
+      acc += bf16r(bf16r(e[j] / s) * __bfloat162float(key[(4LL * lp + j) * kDim + c]));
+    }
+    out[static_cast<long long>(p) * kDim + c] = __float2bfloat16_rn(acc);
+  }
+}
+
 // One warp per pool, lane h = head h. q is staged transposed ([dim][head]) so lanes read consecutive words.
 __global__ void __launch_bounds__(256) pool_scores(const __nv_bfloat16* __restrict__ q,
                                                    const __nv_bfloat16* __restrict__ w,
@@ -211,6 +242,15 @@ extern "C" cudaError_t mirage_glm53_indexer_pool_keys(const void* packed, const 
   glm53_pdl::launch(pool_keys, (pools * 32 + 255) / 256, 256, 0, stream, static_cast<const __nv_bfloat16*>(packed),
                                                           static_cast<const __nv_bfloat16*>(ape), first_pool, pools,
                                                           static_cast<__nv_bfloat16*>(pool_keys_out));
+  return cudaGetLastError();
+}
+
+extern "C" cudaError_t mirage_glm53_pool_key_direct(const void* key, const void* gate, const void* ape, int first_pool,
+                                                    int pools, void* pool_keys_out, cudaStream_t stream) {
+  if (pools <= 0) return cudaSuccess;
+  glm53_pdl::launch(pool_keys_direct, (pools * 32 + 255) / 256, 256, 0, stream, static_cast<const __nv_bfloat16*>(key),
+                    static_cast<const __nv_bfloat16*>(gate), static_cast<const __nv_bfloat16*>(ape), first_pool, pools,
+                    static_cast<__nv_bfloat16*>(pool_keys_out));
   return cudaGetLastError();
 }
 

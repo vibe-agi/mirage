@@ -11,6 +11,10 @@ extern "C" {
 // k % 32 == 0, n % 8 == 0, ldx % 8 == 0 (16-byte aligned rows).
 cudaError_t mirage_glm53_bf16_gemv(const void* x, long long ldx, int rows, int k, const void* w, int n, void* y,
                                    long long ldy, int out_f32, cudaStream_t stream);
+// Concurrent-stream-safe variant (Decode #1 draft_ctx overlap): forces splits = 1 so it never touches gemv.cu's
+// global split-K workspace/counters when executing on a child stream alongside target GEMVs on the main stream.
+cudaError_t mirage_glm53_bf16_gemv_nosplit(const void* x, long long ldx, int rows, int k, const void* w, int n,
+                                           void* y, long long ldy, int out_f32, cudaStream_t stream);
 
 // One matrix of a multi-matrix launch (gemv.cu): every segment shares x / rows / k; its results equal a lone
 // mirage_glm53_{w8a16,bf16}_gemv call's (same split-K choice and order). Up to 8 segments.

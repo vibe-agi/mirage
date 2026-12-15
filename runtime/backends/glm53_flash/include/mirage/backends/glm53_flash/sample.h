@@ -40,4 +40,19 @@ cudaError_t mirage_glm53_sample_digest(const int* state, const int* n_pend, cons
                                        const long long* row_tok, int nrow_max, const int* active, float* digest,
                                        cudaStream_t s);
 cudaError_t mirage_glm53_sample_digest_check(const float* digests, int world, int* check, cudaStream_t s);
+
+// Decode #2 (M7b candidate-exchange sampled verify, kOpVerifyS = 11):
+// Stages row `row` of `logits[rows][vr]` into `m7b_logits[64 + vr]` with the 2*world argmax header populated from
+// `cands[world][rows][4]` (value + float(id) as expected by mirage_deepseek_v4_sample_tp_local). Skips if row >= lim.
+cudaError_t mirage_glm53_m7b_prep_row(const float* logits, const float* cands, int world, int rows, int row, int vr,
+                                      const int* active, float* m7b_logits, cudaStream_t s);
+// Transposes all-gathered M7b candidate blocks from [world][rows][block_u64s] to [rows][world][block_u64s].
+cudaError_t mirage_glm53_m7b_transpose_blocks(const void* recv_wr, int world, int rows, int block_u64s, void* recv_rw,
+                                              cudaStream_t s);
+// Extracts per-row tokens into row_tok[0..rows) and writes dev_status[0] = active_rows, dev_status[1+r] = decision[r].path
+// (0 = resolved, 1 = owner_scan, 2 = full; 0 for inactive rows r >= lim) for lockstep host fallback check.
+cudaError_t mirage_glm53_m7b_extract(const void* decisions, int rows, const int* active, long long* row_tok,
+                                     int* dev_status, cudaStream_t s);
+// Copies decision->token -> *tok_out after owner-scan tp_finish.
+cudaError_t mirage_glm53_m7b_copy_token(const void* decision, long long* tok_out, cudaStream_t s);
 }

@@ -350,6 +350,134 @@ void t1(Dev& d) {
   std::printf("T1 one-row tail (rows 0 / 15, set_next on / off): %d draws, %d mismatches\n", n, bad);
 }
 
+// ---- U4: M7b candidate-exchange TP4 verify (Decode #2) ----
+void u4(Dev& d) {
+  using Decision = m7::v4::SamplerDecision;
+  std::mt19937_64 rng(0x5534);
+  const std::size_t blk_bytes = mirage_deepseek_v4_sampler_tp_block_bytes(kWorld);
+  const int blk_u64 = static_cast<int>(blk_bytes / sizeof(std::uint64_t));
+  const std::size_t ws_stride = (mirage_deepseek_v4_sampler_tp_workspace_bytes(kSlice) + 255U) & ~std::size_t(255);
+  constexpr int R = 8;
+  float *rank_logits{}, *cands{}, *m7b_logits{};
+  int *state{}, *active{}, *cnt{}, *dev_status{};
+  Params *tmpl{};
+  std::uint8_t *tp_ws{}, *recv_wr{}, *recv_rw{};
+  Decision *dec{};
+  long long *slots{}, *rslots{};
+  check(cudaMalloc(&rank_logits, sizeof(float) * kWorld * R * kSlice), "malloc");
+  check(cudaMalloc(&cands, sizeof(float) * kWorld * R * 4), "malloc");
+  check(cudaMalloc(&m7b_logits, sizeof(float) * (64 + kSlice)), "malloc");
+  check(cudaMalloc(&state, 32 * 4), "malloc");
+  check(cudaMalloc(&active, 4), "malloc");
+  check(cudaMalloc(&cnt, sc::kMaxChunks * 4), "malloc");
+  check(cudaMalloc(&dev_status, (1 + R) * 4), "malloc");
+  check(cudaMalloc(&tmpl, sizeof(Params)), "malloc");
+  check(cudaMalloc(&tp_ws, static_cast<std::size_t>(kWorld) * R * ws_stride), "malloc");
+  check(cudaMalloc(&recv_wr, static_cast<std::size_t>(kWorld) * R * blk_bytes), "malloc");
+  check(cudaMalloc(&recv_rw, static_cast<std::size_t>(R) * kWorld * blk_bytes), "malloc");
+  check(cudaMalloc(&dec, sizeof(Decision) * R), "malloc");
+  check(cudaMalloc(&slots, sizeof(long long) * kWorld), "malloc");
+  check(cudaMalloc(&rslots, sizeof(long long) * kWorld), "malloc");
+
+  struct Case { float temp; float top_p; std::uint32_t top_k; bool flat; int lim; };
+  const Case cases[] = {
+      {0.7F, 0.95F, 0U, false, 8},
+      {1.0F, 0.90F, 40U, false, 5},
+      {0.6F, 1.0F, 0U, false, 8},   // exercises owner_scan when tail exceeds 4096 candidates
+      {1.0F, 0.95F, 0U, true, 4},   // exercises full fallback on flat logits
+      {1.2F, 0.98F, 0U, false, 1},  // active cutoff = 1
+  };
+  int bad = 0, total_rows = 0, n_resolved = 0, n_scan = 0, n_full = 0;
+  for (const Case& cs : cases) {
+    std::vector<std::vector<float>> rows(R);
+    for (int r = 0; r < R; ++r)
+      rows[r] = cs.flat ? std::vector<float>(kVocab, 0.25F)
+                        : llm_logits(rng, kVocab, 2.0F, static_cast<int>(rng() % 20));
+    std::vector<float> hrl(static_cast<std::size_t>(kWorld) * R * kSlice);
+    std::vector<float> hc(static_cast<std::size_t>(kWorld) * R * 4, 0.0F);
+    for (int w = 0; w < kWorld; ++w) {
+      for (int r = 0; r < R; ++r) {
+        float mx = -m7::kInf;
+        int mid = w * kSlice;
+        for (int i = 0; i < kSlice; ++i) {
+          const float v = rows[r][w * kSlice + i];
+          hrl[(static_cast<std::size_t>(w) * R + r) * kSlice + i] = v;
+          if (v > mx) { mx = v; mid = w * kSlice + i; }
+        }
+        float* cp = &hc[4 * (static_cast<std::size_t>(w) * R + r)];
+        cp[0] = mx;
+        std::memcpy(&cp[1], &mid, 4);
+      }
+    }
+    const int p0 = static_cast<int>(rng() % 50000);
+    int hs[32] = {};
+    hs[1] = p0;
+    const Params tp = params(cs.temp, cs.top_p, cs.top_k, rng(), 0);
+    check(cudaMemcpy(rank_logits, hrl.data(), hrl.size() * 4, cudaMemcpyHostToDevice), "rl");
+    check(cudaMemcpy(cands, hc.data(), hc.size() * 4, cudaMemcpyHostToDevice), "cands");
+    check(cudaMemcpy(state, hs, sizeof hs, cudaMemcpyHostToDevice), "state");
+    check(cudaMemcpy(active, &cs.lim, 4, cudaMemcpyHostToDevice), "active");
+    check(cudaMemcpy(tmpl, &tp, sizeof tp, cudaMemcpyHostToDevice), "tmpl");
+    check(mirage_glm53_sample_prep_rows(state, active, R, tmpl, d.params, cnt, nullptr), "prep");
+    for (int w = 0; w < kWorld; ++w) {
+      const float* wl = rank_logits + static_cast<std::size_t>(w) * R * kSlice;
+      for (int r = 0; r < R; ++r) {
+        check(mirage_glm53_m7b_prep_row(wl, cands, kWorld, R, r, kSlice, active, m7b_logits, nullptr), "m7b_prep");
+        check(mirage_deepseek_v4_sample_tp_local(
+                  m7b_logits, 64, kSlice, w, kWorld, d.params + r,
+                  tp_ws + (static_cast<std::size_t>(w) * R + r) * ws_stride,
+                  recv_wr + (static_cast<std::size_t>(w) * R + r) * blk_bytes, nullptr),
+              "tp_local");
+      }
+    }
+    check(mirage_glm53_m7b_transpose_blocks(recv_wr, kWorld, R, blk_u64, recv_rw, nullptr), "transpose");
+    for (int r = 0; r < R; ++r)
+      check(mirage_deepseek_v4_sample_tp_merge(recv_rw + static_cast<std::size_t>(r) * kWorld * blk_bytes, kWorld,
+                                               d.params + r, dec + r, nullptr),
+            "tp_merge");
+    check(mirage_glm53_m7b_extract(dec, R, active, d.token, dev_status, nullptr), "extract");
+    int hstat[1 + R] = {};
+    check(cudaMemcpy(hstat, dev_status, sizeof hstat, cudaMemcpyDeviceToHost), "stat");
+    for (int r = 0; r < hstat[0]; ++r) {
+      if (hstat[1 + r] == 0) {
+        ++n_resolved;
+      } else if (hstat[1 + r] == 1) {
+        ++n_scan;
+        for (int w = 0; w < kWorld; ++w)
+          check(mirage_deepseek_v4_sample_tp_scan(dec + r, 64, kSlice, w,
+                                                  tp_ws + (static_cast<std::size_t>(w) * R + r) * ws_stride, slots + w,
+                                                  nullptr),
+                "tp_scan");
+        check(cudaMemcpy(rslots, slots, sizeof(long long) * kWorld, cudaMemcpyDeviceToDevice), "slots");
+        check(mirage_deepseek_v4_sample_tp_finish(rslots, dec + r, nullptr), "tp_finish");
+        check(mirage_glm53_m7b_copy_token(dec + r, d.token + r, nullptr), "copy_tok");
+      } else {
+        ++n_full;
+        check(cudaMemcpy(d.logits, rows[r].data(), sizeof(float) * kVocab, cudaMemcpyHostToDevice), "full_up");
+        check(mirage_deepseek_v4_sample(d.logits, kVocab, d.params + r, d.ws, d.token + r, nullptr, nullptr), "full");
+      }
+    }
+    long long got[R];
+    check(cudaMemcpy(got, d.token, sizeof got, cudaMemcpyDeviceToHost), "got");
+    for (int r = 0; r < cs.lim; ++r) {
+      Params q = tp;
+      q.position = sc::row_position(p0, r);
+      const auto want = m7::reference(rows[r], q).token;
+      ++total_rows;
+      if (got[r] != want) {
+        ++bad;
+        expect(false, "U4 row " + std::to_string(r) + " path " + std::to_string(hstat[1 + r]));
+      }
+    }
+  }
+  std::printf("U4 M7b candidate-exchange verify: %d rows (resolved %d, scan %d, full %d), %d mismatches\n", total_rows,
+              n_resolved, n_scan, n_full, bad);
+  cudaFree(rank_logits); cudaFree(cands); cudaFree(m7b_logits);
+  cudaFree(state); cudaFree(active); cudaFree(cnt); cudaFree(dev_status);
+  cudaFree(tmpl); cudaFree(tp_ws); cudaFree(recv_wr); cudaFree(recv_rw);
+  cudaFree(dec); cudaFree(slots); cudaFree(rslots);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -359,6 +487,7 @@ int main(int argc, char** argv) {
   u1(d);
   u2();
   t1(d);
+  u4(d);
   std::printf("%s (%d failures)\n", failures == 0 ? "sample_test: ALL PASS" : "sample_test: FAILED", failures);
   return failures == 0 ? 0 : 1;
 }

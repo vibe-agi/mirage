@@ -67,4 +67,24 @@ int mirage_glm53_moe_qshare();
 // MIRAGE_GLM53_MOE_ELOOP=0); the setter overrides the environment.
 void mirage_glm53_set_moe_eloop(int on);
 int mirage_glm53_moe_eloop();
+
+// Prefill #3 (MIRAGE_GLM53_MOE_PREQUANT=1, default 1): when collapse != 0 (shared layer-wide in_gate == in_up scale),
+// pre-quantize x BF16 -> E4M3 ONCE per chunk into acc_scratch (idle during gate/up; zero extra VRAM) instead of
+// re-quantizing BF16 -> E4M3 8x per token per expert inside gg_gate_up_eloop. Bitwise identical hq and out.
+void mirage_glm53_set_moe_prequant(int on);
+int mirage_glm53_moe_prequant();
+
+// Prefill #3 opt-in (MIRAGE_GLM53_MOE_ATOMIC_COMBINE=1, default 0): fuse gg_down + gg_combine via FP32 atomicAdd into
+// `out`, eliminating the ~604 MB acc_scratch write + 604 MB read per layer (~1.2 GB/layer). Default 0 (OFF) to keep
+// prefill 100% bit-exact (deterministic expert combine order); opt-in 1 for A/B benchmarking.
+void mirage_glm53_set_moe_atomic_combine(int on);
+int mirage_glm53_moe_atomic_combine();
+
+// Prefill #2 (MIRAGE_GLM53_DENSE_CHUNK=1): chunk-wide exact ModelOpt FP8 W8A8 dense FFN (replaces 16-row moe_rows
+// loops on the 3 dense FFN layers). Bitwise identical to calling moe_rows per 16-row sub-span with shared_scales[0..5]
+// = {w_gate, w_up, w_down, in_gate, in_up, in_down}.
+// Scratch: xq_scratch >= 2 * rows * hidden bytes (e.g. gg_acc), hq_scratch >= rows * inter bytes (e.g. gg_hq).
+cudaError_t mirage_glm53_dense_ffn_chunk(const void* x, int rows, const void* gate_up, const void* down,
+                                         const float* scales, int inter, int hidden, float limit, void* xq_scratch,
+                                         void* hq_scratch, float* out, cudaStream_t stream);
 }
