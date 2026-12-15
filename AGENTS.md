@@ -44,13 +44,14 @@ Every runtime, quantization, or self-evolution feature must satisfy all three in
 
 | Path | Ownership & Responsibility |
 | :--- | :--- |
-| `runtime/experiments/deepseek_v41/tp4/miraged/` | **Unified Control Plane (`:18980`) & Multi-Tenant Streaming Gateway (`:18970`)**. Pure Python stdlib (`>= 3.9`), SQLite WAL, Anthropic ↔ OpenAI translation (`anthropic_compat.py`), canonical model alias routing, API pricing ledger (`pricing.py`), M1–M4 evolution (`evolution.py`, `evo_pipeline.py`, `expert_memory.py`, `ergo_dspark_trainer.py`), S3.1 router telemetry (`router_telemetry.py`), S3.2 streaming mixed-BPW EXL3 repacker (`exl3_repack.py`), S4.1/S4.2 causal trajectory RSI (`trajectory_rsi.py`), and Studio SPA (`ui/{index.html,app.css,app.js}`). |
-| `runtime/experiments/ergo/` | **Ergo 1.1T & `dgpp-serve` integration**: unified engine patch (`patches/dgpp-switchless-nccl.patch` covering Switchless-Ring NCCL, 512 tools, M1–M3, S1.2/S2/S3.1/S3.2/S4.3-A), 39-layer 6-bit zero-requantization splicer (`scripts/build_ergo_uncensored_308.py`), parallel Range fetcher, live validator, and sanitized deployment configs/scripts (`deploy/`). |
+| `runtime/experiments/deepseek_v41/tp4/miraged/` | **Unified Control Plane (`:18980`) & Multi-Tenant Streaming Gateway (`:18970`)**. Pure Python stdlib (`>= 3.9`), SQLite WAL (Schema 6 `telemetry_blocks`), Anthropic ↔ OpenAI translation (`anthropic_compat.py`), canonical model alias routing (`ergo`, `glm-5.3-flash`, `deepseek-v4.1-flash`, `kimi-k3.1-pro`) with persisted single selected `active_alias`, API pricing ledger (`pricing.py`), M1–M4 evolution (`evolution.py`, `evo_pipeline.py`, `expert_memory.py`, `ergo_dspark_trainer.py`), S3.1 router telemetry (`router_telemetry.py`), S3.2 streaming mixed-BPW EXL3 repacker (`exl3_repack.py`), S4.1/S4.2 causal trajectory RSI (`trajectory_rsi.py`), and Studio SPA (`ui/{index.html,app.css,app.js}`). |
+| `runtime/experiments/ergo/` | **Ergo 1.1T & `dgpp-serve` integration** (also hosts `dsv41-1214-uncensored` MXFP4/FP8): unified engine patch (`patches/dgpp-switchless-nccl.patch` covering native dual-rail Ring-RoCE bulk, Switchless-Ring NCCL, 512 tools, M1–M3, S1.2/S2/S3.1/S3.2/S4.3-A), 39-layer 6-bit zero-requantization splicer (`scripts/build_ergo_uncensored_308.py`), parallel Range fetcher, live validator, and sanitized deployment configs/scripts (`deploy/`). |
 | `runtime/experiments/exl3/` | **Native GB10 (`sm_121`) EXL3 kernels** (`16×16` Circular Trellis, `fwht128`, `1.0–8.0 bpw`) + CPU/CUDA parity tests. |
-| `runtime/backends/glm53_flash/` & `runtime/experiments/glm53_flash/engine/` | **GLM-5.3-Flash Native TP4 CUDA Engine** (ModelOpt FP8 & NVFP4 `2×1M`, DFlash2 Block-8, Grouped-MoE prefill, `M1 IDX_RING`, `coolidle`, native vision). |
-| `runtime/backends/deepseek_v41_ffn/`, `runtime/services/deepseek_v41_agent/`, `runtime/experiments/deepseek_v41/` | **DeepSeek-V4.1-Flash Native TP4 Engine** (MXFP4 + NVMe Engram + DSpark H8 + Rust OpenAI/Anthropic frontend). |
+| `runtime/backends/glm53_flash/` & `runtime/experiments/glm53_flash/engine/` | **GLM-5.3-Flash Native TP4 CUDA Engine** (ModelOpt FP8 & NVFP4 `2×1M`, 20-slot tiered snapshot pool, DFlash2 Block-8, Grouped-MoE prefill, `M1 IDX_RING`, `coolidle`, native vision). |
+| `runtime/experiments/kimi_k31/` | **Kimi K3.1 Pro CYBER-JANGT Native V2 Turbo CUDA Engine** (`kimi-k31-v2`: `TP4 + EP4 + DCP4`, `1×1M`, dual-rail RoCE, CUDA Graph, W4A16 DFlash2, lossless BF16 prefill, MoonViT vision, plus optional legacy PP4/32K TP4 recipes). |
+| `runtime/backends/deepseek_v41_ffn/`, `runtime/services/deepseek_v41_agent/`, `runtime/experiments/deepseek_v41/` | **DeepSeek-V4.1-Flash Native TP4 Engine & cluster ops** (MXFP4 + NVMe Engram + DSpark H8 + Rust OpenAI/Anthropic frontend; production `dsv41-1214-uncensored` defaults to `dgpp-serve`). |
 | `runtime/backends/deepseek_v4_ffn/` & `runtime/experiments/deepseek_v4/` | **Minimal shared primitives ONLY** (`sampler.{hpp,cu}`, `sampler_math.cuh`, `prefill_gemvx.{cu,cuh}`, `v4_session_state.hpp`, `v4_sampler.hpp`) actively `#include`d by V4.1 and GLM-5.3. Do **not** delete these shared files without migrating callers first. |
-| `runtime/host/` & `runtime/modules/` | Host C++20 runtime (`CMake`), shared model runtime, TP serving, and RDMA transport (`rdma_idle_gate`). |
+| `runtime/host/` & `runtime/modules/` | Host C++20 runtime (`CMake`) and unified L1/L2/L3 serving layers: `tp2_serving/` (`rdma_fabric.{hpp,cu}`, `rdma_idle_gate`), `cuda_core/` (`sm121_ptx`, `moe_expert_loop`, `dflash_core`, `sparse_mla_core`), `native_serve/` (shared worker pipe, deploy, vision, prefix cache, verify harness), and `model_runtime/`. |
 | `src/mirage/` | Exact EVM simulator, packaging, memory admission, and CLI (`mirage`). |
 | `scripts/` | Cluster setup wizard (`setup-cluster.sh`), one-command deploy/update/governor/ssd-protect (`deploy.sh`), and post-deploy smoke verifier (`verify.sh`). |
 | `tests/` | Offline pytest suite (2,450+ tests) including mandatory anti-leak gate `tests/test_sanitization.py`. |
@@ -71,6 +72,7 @@ Every runtime, quantization, or self-evolution feature must satisfy all three in
 5. **Mirage Studio Console (`miraged/ui/{index.html,app.css,app.js}`)**:
    - Keep UI copy crisp, natural Simplified Chinese + standard technical abbreviations (`KV`, `TTFT`, `TPOT`, `tok/s`, `GiB`, `BPW`, `EXL3`). Avoid marketing slogans, milestone codenames (`M3`, `S3.1`, `Rule-H`), and multi-sentence lectures.
    - Preserve `"Mirage Studio"` in `<title>` and `.brand-name`, keep view-scoped polling (`refreshAll()`), keep `state.openDetails` across refreshes, and verify `node --check .../ui/app.js` + `pytest tests/test_miraged.py` on every UI edit.
+   - When multiple aliases target the same active recipe, keep `is_active` reflecting gateway routability for all matching aliases and highlight only the single persisted `active_alias` (`active_model_alias_v1` in SQLite, `is_selected` on alias entries).
 
 ### B. `dgpp-serve` Patch & C++20/CUDA Engine (`runtime/experiments/ergo/patches/dgpp-switchless-nccl.patch`)
 1. **Patch integrity**: All engine customizations to `dgpp-serve` live in `runtime/experiments/ergo/patches/dgpp-switchless-nccl.patch`. Always verify `git apply --check -R` against the patched source tree and compile with `-Wall -Wextra -Wpedantic` (0 warnings, 0 errors) for `sm_121a`.
@@ -123,8 +125,10 @@ python3 -m pytest -v \
   tests/test_s2_s3_s4_control_plane.py \
   tests/test_s32_s42_repack_and_warroom.py
 
-# Full Python suite + Ergo scripts + thermal governor
+# Full Python suite + Ergo scripts + thermal governor + standalone engine frontend tests
 python3 -m pytest tests/ runtime/experiments/ergo/scripts/ runtime/experiments/deepseek_v41/tp4/ops/thermal/test_governor.py
+python3 -m unittest runtime/experiments/kimi_k31/frontend_test.py
+python3 runtime/experiments/glm53_flash/engine/front_driver_test.py --front runtime/experiments/glm53_flash/engine/glm_front.py  # uses top-level argparse; run directly, not via pytest
 
 # Lint & formatting (when ruff is installed)
 ruff check . && ruff format --check .
@@ -155,6 +159,6 @@ cargo test --locked --manifest-path runtime/services/deepseek_v41_agent/Cargo.to
 ## 8. Git & Branch Hygiene
 
 - **`master`** is the single converged source of truth. Avoid accumulating parallel long-lived feature branches or orphaned worktrees; merge verified work cleanly and delete merged branches/worktrees promptly.
-- Keep commits small, focused, and strictly scoped; never commit build outputs, downloaded weights, or local cluster configs.
+- Keep commits small, focused, and strictly scoped; never commit build outputs, downloaded weights, or local cluster configs. Note: `runtime/experiments/deepseek_v41/tp4` is matched by `.gitignore`, so stage edits to tracked files under `miraged/` with `git add -u <path>`.
 - **Never `git push` or force-push to any remote without explicit user confirmation**, and always re-run `tests/test_sanitization.py` before pushing.
 - Prevent repository bloat: when superseding a bringup probe or model experiment, remove orphaned backends, adapters, fixtures, and CMake entries in the same cleanup while preserving any shared runtime headers/kernels verified via cross-repo search.

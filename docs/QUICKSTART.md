@@ -103,7 +103,7 @@ SSH_USER=<user> HOSTS="node-0 node-1 node-2 node-3" \
   IDX_OWNER=1 MHC_TREE=1 IDX_RING=1 \
   bash glm_service.sh create fp8
 
-# 在 Mirage Studio Web 页面 (Models) 或命令行一键启动：
+# 在 Mirage Studio 网页（模型 / 总览快速切换）或命令行一键启动：
 mirage-ctl use glm53-fp8
 ```
 
@@ -111,21 +111,22 @@ mirage-ctl use glm53-fp8
 
 ## 5. 给团队成员发 API Key & 接入 Agent CLI
 
-1. 打开 `http://<Hub-IP>:18980` → **`Evolution Lab`**；
-2. 填入 `Tenant ID`（例如 `alice`）和显示名 → 点击 Token 栏右侧 **`Generate`**（自动生成并复制 `sk-mirage-...`）→ 点击 **`Register Tenant`**；
-   > 注意：服务端只存 SHA256 哈希，不保存明文，请立即把复制的 Token 发给对应成员。
-3. 成员本地配置：
+1. 打开 `http://<Hub-IP>:18980` → **`用量与密钥`** → **`API 密钥与租户`**；
+2. 填入租户 ID（例如 `alice`）和显示名 → 点击 **`生成密钥`**（自动生成并复制 `sk-mirage-...`）→ 点击 **`创建租户`**；
+   > 注意：服务端只存 SHA-256 哈希，不保存明文，请立即把复制的 Token 发给对应成员。
+3. 成员本地配置（建议填写官方母体别名，后续在网页切换底层版本无需改客户端）：
    - **Claude Code**：
      ```bash
      export ANTHROPIC_BASE_URL="http://<Hub-IP>:18970"
-     export ANTHROPIC_API_KEY="sk-mirage-..."
+     export ANTHROPIC_AUTH_TOKEN="sk-mirage-..."
+     export ANTHROPIC_MODEL="glm-5.3-flash"   # 或 ergo / deepseek-v4.1-flash / kimi-k3.1-pro
      ```
    - **Codex / OpenAI SDK / Curl**：
      ```bash
      export OPENAI_BASE_URL="http://<Hub-IP>:18970/v1"
      export OPENAI_API_KEY="sk-mirage-..."
      ```
-4. 打开 Web 顶部 **`Usage`** 页面即可实时查看每人用量、KV 缓存命中率、Decode/Prefill 速度、TTFT（P50/P95）与 TPOT。
+4. 打开 Web 顶部 **`用量与密钥`** 页面即可实时查看每人用量、KV 缓存命中率、Decode/Prefill 速度、TTFT（P50/P95）与 TPOT。
 
 ---
 
@@ -134,7 +135,7 @@ mirage-ctl use glm53-fp8
 | 现象 | 排查与解决 |
 | :--- | :--- |
 | **Web 页面打不开** | 在 Hub 执行 `systemctl --user status miraged.service` 和 `journalctl --user -u miraged -n 50`。 |
-| **网关返回 `HTTP 401`** | 检查客户端 Token 是否已在 `Evolution Lab` 注册，且状态为 `active`（注意是否复制漏了 `sk-mirage-` 前缀）。 |
-| **网关返回 `HTTP 502`** | 检查后端活跃推理服务是否在线：`mirage-ctl ps`；若处于 stopped，点 Web 页面 `Activate` 或运行 `mirage-ctl use glm53-fp8`。 |
-| **想进一步减少 SSD 写入** | 打开 Web **`Cluster Ops`** → **NVMe Endurance & Disk Write Level**，一键切换到 `minimal`（~1-2 MB/天）或 `ram_only`（空闲 0 写入）。 |
+| **网关返回 `HTTP 401`** | 检查客户端 Token 是否已在 **`用量与密钥`** → **`API 密钥与租户`** 注册，且状态为启用（注意是否漏掉 `sk-mirage-` 前缀）。 |
+| **网关返回 `HTTP 502`** | 检查后端活跃推理服务是否在线：`mirage-ctl ps`；若处于停止状态，在总览 **`快速切换`** 或 **`模型`** 页点击 **`切换上线`**，或运行 `mirage-ctl use glm53-fp8`。 |
+| **想进一步减少 SSD 写入** | 打开 Web **`运维`** → **NVMe 写入策略**，一键切换到 `极简`（`minimal`）或 `仅内存`（`ram_only`）。 |
 | **断电/重启后未自动恢复** | 确认 Hub 已开 Linger (`loginctl show-user $USER -p Linger`)，并检查 `/data/mirage/miraged/autorestore/autorestore.log`。 |

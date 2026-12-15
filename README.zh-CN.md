@@ -46,6 +46,12 @@ Mirage 将多机原生推理基础设施系统收敛为三层共享底座——*
 | **Track P2**（流式 RS+AG 与 mHC SP） | `tp2_serving/rdma_fabric.{hpp,cu}` + `glm53_flash`（`MIRAGE_GLM53_PF_OVERLAP=1`、`MHC_SP=1`、`IDX_OWNER+MLA_CHUNK`） | GLM-5.3-Flash FP8（16K / 单路 / 双路 Joint） | `792` / `73.9 tok/s`（Phase B） | **`955`** / **`74.2`** / **`124.0`（贪心）`110.8`（采样）** | 较 Phase B **`+20.6%`**（较旧版 **`+22.7%`**，省 `3.53 s`）、mHC SP 每卡省 **`219.91 MiB`**、**`16,368/16,368` 逐位一致（`max\|dlp\|=0.000e+00`）**、`0` rank 漂移、`0` idx-ring 错误 |
 | **Apex 2026-12-15**（全模型硬件撞墙压榨） | GLM Wave 1+2（`dlopen` `deq+cuBLAS` BF16 TC + Chunk-32 WY Dual-TF32 KDA + `n_pend>0` 块内直刷 + 20 槽分层快照 + M7b + 后缀查表）· Ergo（`ergo_activation_gather` 稀疏 `ReLU²` + `dspark_markov_stop` + 零 `drain()` 查找 + PR #225）· Kimi V2（图内 GPU 采样 DFlash2 + 后缀查表 + AttnRes SP）· DSV4.1-1214（6 GiB 三级 Engram 内存层级 + 零同步 Prefill + `2×2560` 列分块 AR） | 全线 4 个生产模型（4× DGX Spark，全常驻） | GLM `968` / 多轮 `~150` · Ergo `660` / 复制 `47.0` · Kimi 采样 `~9` / 4K `572.6` · DSV4.1 热重放 `191 ms` | **GLM `1,210–1,252` / 多轮 `611–681` · Ergo `762–783` / 复制 `67.6–69.0` / 工具 `56.2` · Kimi 采样 `32.94` / 复制 `38.56` / 4K `580.2` · DSV4.1 峰值 `3,571` / 代码 `123.3` / 重放 `137 ms`** | GLM 冷 Prefill **`+25–28%`**、多轮热 Prefill **`~4.2–4.5×`**；Ergo Prefill **`+15.5–20.6%`**、复制 **`+44–47%`**、工具 **`~4.9×`**（58/58 NVMe 保留）；Kimi GPU 采样 **`2.92×` vs AR1（`~3.5–4×` vs Python）**；DSV4.1 重放 **`+39.4%`**、6/6 SHA-256 逐位一致；全线 `<= 85°C`、零降智 |
 
+### 2026-12-15 后续修复与调优
+
+- **GLM-5.3-Flash**（[engine/README.md](runtime/experiments/glm53_flash/engine/README.md)）：对长度 `>= 1,024` token 的纯文本后缀补充近末尾回退点（不改动显式边界与多模态请求），避免尾部追加触发全量重算；OpenAI `usage.prompt_tokens_details.cached_tokens` 改为上报引擎真实命中数。
+- **Ergo 与 DeepSeek-V4.1**（[docs/QUICKSTART.md](docs/QUICKSTART.md)）：Ergo 稀疏激活传输按 8 KiB 分段裁剪并在有空槽时保留文档最后一个完整分块（`16,296` token 冷输入 `787 → 810 tok/s`，尾部追加首字 `6.06 → 3.34 s`，代码解码中位数 `55.3 → 56.4 tok/s`）；DeepSeek-V4.1 对未命中的 Engram 行批量异步读取并支持可选 `lookup_tail=2`（`21,994` token 检索 `2,761 → 2,951 tok/s`，复制解码中位数 `139.6 → 157.1 tok/s`，单机最低可用内存 `12.4 GiB`）。
+- **Kimi K3.1 V2**（[kimi_k31/README.md](runtime/experiments/kimi_k31/README.md)）：并行化验证阶段专家路由规划（`14.5 → 4.1 µs`，`400` 组规划逐字节一致）并收紧短预填充网格上界；修复 DSA 索引器中 `block_sum_256` 共享内存归约竞争（Compute Sanitizer racecheck `2 → 0`，`--repeat-cold 5` 全部 `163,840` 个 FP32 logit 逐位一致）；在 `V2Pipeline` 增加尾部编辑备用检查点（`0ac2ee9d`，已通过离线 `frontend_test.py`，待上线部署）。
+
 ---
 
 ## 2026-12-12 四机复测
@@ -120,7 +126,7 @@ runtime/experiments/ergo/scripts/build_dgpp_native.sh mirage@node-3 /path/to/pat
 
 ```mermaid
 flowchart TB
-    CLI["Claude Code / Codex / OpenAI & Anthropic SDK\n(客户端固定母体别名：ergo · glm-5.3-flash · deepseek-v4.1-flash)"]
+    CLI["Claude Code / Codex / OpenAI & Anthropic SDK\n(客户端固定母体别名：ergo · glm-5.3-flash · deepseek-v4.1-flash · kimi-k3.1-pro)"]
     OP["浏览器 / mirage-ctl\n(Mirage Studio Web 控制台)"]
 
     subgraph HUB["Hub 节点 — miraged 控制面（~35 MiB 内存，纯 Python 标准库）"]
@@ -153,7 +159,7 @@ flowchart TB
 
 ### 1. Mirage Studio 统一控制面（`:18980`）与多租户网关（`:18970`）
 - **零外部依赖、极低内存**：纯 Python 标准库（`>= 3.9`）+ 单 SQLite WAL，以 `systemd --user` 托管并硬限 `MemoryMax=300M`（常驻仅约 35 MiB）。
-- **母体模型别名路由**：Claude Code / Codex 等客户端只需固定填写官方基础模型名（`ergo`、`glm-5.3-flash`、`deepseek-v4.1-flash`），底层量化版本与模型切换全部在 Studio 网页完成（4 机原子切换 + 内存准入校验 + 故障自动回滚）。
+- **母体模型别名路由**：Claude Code / Codex 等客户端只需固定填写官方基础模型名（`ergo`、`glm-5.3-flash`、`deepseek-v4.1-flash`、`kimi-k3.1-pro`），底层量化版本与模型切换全部在 Studio 网页完成——支持主副两行**快速切换**（二次确认、切换态锁定与进度跳转）、4 机原子切换、内存准入校验与故障自动回滚。当多个别名指向同一运行配方时，`miraged` 会在 SQLite 中持久化唯一选中的 `active_alias`（页面仅高亮当前选中项，同实例切换选中不重启推理容器），网关仍对所有匹配别名保持可路由。
 - **OpenAI + Anthropic 双协议全兼容**：统一对外提供 `/v1/chat/completions`、`/v1/completions`、`/v1/responses`、`/v1/models` 以及 Anthropic `/v1/messages`、`/v1/messages/count_tokens`，对仅支持 OpenAI 的后端自动完成流式、思考块与工具调用的透明互转（`anthropic_compat.py`）。
 - **多用户用量、测速与省钱账本**：个人 `sk-mirage-...` Token 仅存 SHA-256 摘要，精准统计按用户/按模型的 Prompt / KV 缓存命中率 / Output Tokens、Decode `tok/s`（均/P50/P95）、Prefill `tok/s`、TTFT、TPOT 及按官网定价折算的等效 API 节省金额（`pricing.py`）。
 - **写入监控与 KV 维护重启**。10 秒遥测保留在 6 小时内存环内，`low` 档每 10 分钟写入聚合数据。Studio 展示实测进程写入量。维护重启会核对缓存绑定和恢复条数，默认保留其他目录。
@@ -208,7 +214,7 @@ cd mirage
      ```bash
      export ANTHROPIC_BASE_URL="http://<Hub-IP>:18970"
      export ANTHROPIC_AUTH_TOKEN="sk-mirage-<你的Token>"
-     export ANTHROPIC_MODEL="ergo"   # 或 glm-5.3-flash / deepseek-v4.1-flash
+     export ANTHROPIC_MODEL="ergo"   # 或 glm-5.3-flash / deepseek-v4.1-flash / kimi-k3.1-pro
      claude
      ```
    - **Codex / OpenAI SDK**：

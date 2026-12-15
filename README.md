@@ -46,6 +46,12 @@ Mirage converges its native multi-node inference infrastructure into three share
 | **Track P2** (Streaming RS+AG & mHC SP) | `tp2_serving/rdma_fabric.{hpp,cu}` + `glm53_flash` (`MIRAGE_GLM53_PF_OVERLAP=1`, `MHC_SP=1`, `IDX_OWNER+MLA_CHUNK`) | GLM-5.3-Flash FP8 (`16K` prefill / solo / 2-way joint) | `792` / `73.9 tok/s` (Phase B) | **`955`** / **`74.2`** / **`124.0` (greedy) `110.8` (sampled)** | **`+20.6%`** over Phase B (**`+22.7%`** over legacy, `-3.53 s`), **`-219.91 MiB/rank`** mHC SP, **`16,368/16,368` bit-exact (`max\|dlp\|=0.000e+00`)**, `0` rank mismatches, `0` idx-ring errors |
 | **Apex 2026-12-15** (4-Model Hardware Wall) | GLM Wave 1+2 (`dlopen` `deq+cuBLAS` BF16 TC + Chunk-32 WY Dual-TF32 KDA + `n_pend>0` chunk flush + 20-slot tiered snapshots + M7b + Suffix Lookup) · Ergo (`ergo_activation_gather` sparse `ReLU²` + `dspark_markov_stop` + zero-drain lookup + PR #225) · Kimi V2 (in-graph GPU sampled DFlash2 + Suffix Lookup + AttnRes SP) · DSV4.1-1214 (6 GiB 3-tier Engram RAM cache + zero-sync prefill + `2×2560` column-tiled AR) | All 4 production models (4× DGX Spark, fully resident) | GLM `968` / warm `~150` · Ergo `660` / copy `47.0` · Kimi samp `~9` / 4K `572.6` · DSV4.1 replay `191 ms` | **GLM `1,210–1,252` / warm `611–681` · Ergo `762–783` / copy `67.6–69.0` / tool `56.2` · Kimi samp `32.94` / copy `38.56` / 4K `580.2` · DSV4.1 peak `3,571` / code `123.3` / replay `137 ms`** | GLM cold **`+25–28%`**, multi-turn warm **`~4.2–4.5×`**; Ergo prefill **`+15.5–20.6%`**, copy **`+44–47%`**, PR #225 tools **`~4.9×`** (58/58 NVMe kept); Kimi GPU sampled **`2.92×` vs AR1 (`~3.5–4×` vs Python)**; DSV4.1 replay **`+39.4%`**, 6/6 bit-exact SHA; all `<= 85°C`, zero intelligence loss |
 
+### 2026-12-15 Follow-Up Fixes & Tuning
+
+- **GLM-5.3-Flash** ([engine/README.md](runtime/experiments/glm53_flash/engine/README.md)): added an extra near-tip rollback point for text suffixes `>= 1,024` tokens (preserving explicit marks and media behavior) so late text appends avoid full replay, and exposed actual engine reuse counts in OpenAI `prompt_tokens_details.cached_tokens`.
+- **Ergo & DeepSeek-V4.1** ([docs/QUICKSTART.md](docs/QUICKSTART.md)): trimmed Ergo sparse activation transfers to 8 KiB segments and retained the last full prefill chunk for late text edits (`16,296` tok cold `787 → 810 tok/s`, tail append TTFT `6.06 → 3.34 s`, code decode median `55.3 → 56.4 tok/s`); batched DeepSeek-V4.1 Engram miss reads and added optional `lookup_tail=2` (`21,994` tok retrieval `2,761 → 2,951 tok/s`, copy decode median `139.6 → 157.1 tok/s`, min node free `12.4 GiB`).
+- **Kimi K3.1 V2** ([kimi_k31/README.md](runtime/experiments/kimi_k31/README.md)): parallelized verify routing (`14.5 → 4.1 µs`, `400` byte-identical plans) and bounded short prefill grids; fixed a `block_sum_256` shared-memory reduction race in the DSA indexer (Compute Sanitizer racecheck `2 → 0`, `--repeat-cold 5` bitwise-identical across all `163,840` FP32 logits); added a spare last-full-chunk checkpoint in `V2Pipeline` for tail edits (`0ac2ee9d`, verified offline in `frontend_test.py`, pending live deployment).
+
 ---
 
 ## Four-node measurements on 2026-12-12
@@ -120,7 +126,7 @@ Real aggregated telemetry captured by `miraged` on a live **4× NVIDIA DGX Spark
 
 ```mermaid
 flowchart TB
-    CLI["Claude Code / Codex / OpenAI & Anthropic SDKs\n(Canonical Aliases: ergo · glm-5.3-flash · deepseek-v4.1-flash)"]
+    CLI["Claude Code / Codex / OpenAI & Anthropic SDKs\n(Canonical Aliases: ergo · glm-5.3-flash · deepseek-v4.1-flash · kimi-k3.1-pro)"]
     OP["Browser / mirage-ctl\n(Mirage Studio Web Console)"]
 
     subgraph HUB["Hub Node — miraged Control Plane (~35 MiB RSS, Pure Python Stdlib)"]
@@ -153,7 +159,7 @@ flowchart TB
 
 ### 1. Mirage Studio Control Plane (`:18980`) & Multi-Tenant Gateway (`:18970`)
 - **Zero External Dependencies**: Pure Python standard library (`>= 3.9`) + single SQLite WAL, running under `systemd --user` with `MemoryMax=300M` (~35 MiB steady-state RSS).
-- **Canonical Base-Model Routing**: Clients configure a stable base alias once (`ergo`, `glm-5.3-flash`, `deepseek-v4.1-flash`); operators switch underlying quantization recipes from Studio with atomic 4-node orchestration, Rule-H memory admission checks, and automatic rollback.
+- **Canonical Base-Model Routing**: Clients configure a stable base alias once (`ergo`, `glm-5.3-flash`, `deepseek-v4.1-flash`, `kimi-k3.1-pro`); operators switch underlying quantization recipes from Studio's two-line Quick Switch (with confirmation, in-progress lock, and job tracking) or alias table via atomic 4-node orchestration, Rule-H memory admission checks, and automatic rollback. When multiple aliases share one running recipe, `miraged` persists a single selected `active_alias` in SQLite (switching selection without restarting the serving containers) while keeping all matching aliases routable at the gateway.
 - **Unified OpenAI + Anthropic Protocol**: Serves `/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/models`, and Anthropic `/v1/messages` + `/v1/messages/count_tokens` across all engines — including transparent Anthropic ↔ OpenAI streaming, thinking-block, and tool-calling translation (`anthropic_compat.py`) for OpenAI-only backends.
 - **Per-Tenant Analytics & Cost Savings Ledger**: SHA-256 hashed `sk-mirage-...` tokens (no plaintext stored), live in-flight request tracking, per-user/per-model KV hit rate, Decode `tok/s` (Avg/P50/P95), Prefill `tok/s`, TTFT, TPOT, and official API cost-savings equivalence (`pricing.py`).
 - **Writes and KV maintenance**. A six-hour RAM ring holds ten-second samples. The default `low` tier flushes rollups every ten minutes. Studio shows measured process writes. Maintenance restarts check the cache binding and adopted entry count, leaving other directories intact by default.
@@ -208,7 +214,7 @@ The interactive wizard validates SSH, Docker, GPU, lingering, and disk headroom 
      ```bash
      export ANTHROPIC_BASE_URL="http://<hub-ip>:18970"
      export ANTHROPIC_AUTH_TOKEN="sk-mirage-<your-token>"
-     export ANTHROPIC_MODEL="ergo"   # or glm-5.3-flash / deepseek-v4.1-flash
+     export ANTHROPIC_MODEL="ergo"   # or glm-5.3-flash / deepseek-v4.1-flash / kimi-k3.1-pro
      claude
      ```
    - **Codex / OpenAI SDK**:
