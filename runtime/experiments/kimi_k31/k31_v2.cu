@@ -1689,7 +1689,7 @@ struct EngineV2 {
         // 2) Wave-6R Coalesced 4-Warp Rotate + High-Occupancy GU (`s1_coal` R=1 / `coal_r5` R=5) + DN + EP Stage!
         const int max_active = std::min(R * kTop, 256);
         if (R > 1) {
-          glm53_pdl::launch(k_route_pack_plan, dim3(1), 32, 0, stream,
+          glm53_pdl::launch(k_route_pack_plan, dim3(1), 256, 0, stream,
                             dec_tr, dec_tw, R, d_ep_plan);
         }
         glm53_pdl::launch(k_rotate_tp_f16_v6<false>, dim3(kLatent / 512, max_active), 128, 0, stream,
@@ -3668,6 +3668,10 @@ struct EngineV2 {
         std::cerr << "=== PARITY T99 (pos=" << pos << ", short=" << short_c << ") ===\n";
         std::cerr << "  R1 preds: " << r1_pred[0] << " " << r1_pred[1] << " " << r1_pred[2] << " " << r1_pred[3] << " " << r1_pred[4] << "\n";
         std::cerr << "  R5 preds: " << r5_pred[0] << " " << r5_pred[1] << " " << r5_pred[2] << " " << r5_pred[3] << " " << r5_pred[4] << "\n";
+        for (int row = 0; row < 5; ++row)
+          if (r5_pred[row] != r1_pred[row] || r5_dbg.size() != 2 * kLayers + 1 ||
+              r1_dbg[row].size() != r5_dbg.size())
+            throw std::runtime_error("T99 token or checkpoint count mismatch");
         int shown = 0;
         for (size_t pt = 0; pt < r5_dbg.size() && shown < 12; ++pt) {
           float me[5] = {};
@@ -3675,6 +3679,10 @@ struct EngineV2 {
             for (int c = 0; c < kHidden; ++c) {
               float a = r1_dbg[row][pt][c];
               float b = r5_dbg[pt][static_cast<size_t>(row) * kHidden + c];
+              if (!std::isfinite(a) || !std::isfinite(b))
+                throw std::runtime_error("T99 non-finite checkpoint");
+              if (a == b && std::signbit(a) != std::signbit(b))
+                throw std::runtime_error("T99 signed-zero mismatch");
               me[row] = fmaxf(me[row], fabsf(a - b));
             }
           }
@@ -3686,7 +3694,8 @@ struct EngineV2 {
             ++shown;
           }
         }
-        if (shown == 0) std::cerr << "  ALL " << r5_dbg.size() << " CHECKPOINTS 100% BIT-EXACT (0.00e+00)!\n";
+        if (shown) throw std::runtime_error("T99 checkpoint mismatch");
+        std::cerr << "  ALL " << r5_dbg.size() << " CHECKPOINTS 100% BIT-EXACT (0.00e+00)!\n";
         std::cerr << std::flush;
       }
       return;

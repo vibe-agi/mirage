@@ -3108,7 +3108,7 @@ k_dn_loop_v8(const V2Expert* __restrict__ tables, PrefillMoePlanV4 plan,
 struct Plan8 {
   int *ids, *packed, *glist, *gcnt, *exp_eid, *exp_g0, *exp_ng;
   int cap;
-  Plan8(PrefillWorkspace& ar, int n) : cap((n * kTop + kExperts * 7) / 8 + 4) {
+  Plan8(PrefillWorkspace& ar, int n) : cap((n * kTop + std::min(n * kTop, kExperts) * 7) / 8 + 4) {
     ids = ar.take<int>(cap);
     packed = ar.take<int>(static_cast<size_t>(n) * kTop);
     glist = ar.take<int>(static_cast<size_t>(8) * cap);  // bundles T=1..8
@@ -4157,6 +4157,8 @@ inline void prefill_tp4_experts(PrefillWorkspace ar, const V2Expert* tables,
     return e && e[0] != '0';
   }();
   if (!force_t16) {
+    // A short continuation can activate at most n * top-k experts.
+    const int active_bound = std::min(n * kTop, kExperts);
     Plan8 plan(ar, n);
     k_plan8<<<1, 512, 0, s>>>(routes, n, plan);
     const size_t cap_rows = static_cast<size_t>(plan.cap) * 8;
@@ -4181,10 +4183,10 @@ inline void prefill_tp4_experts(PrefillWorkspace ar, const V2Expert* tables,
       if (!split_gu) {
         if (use_gu8_smem) {
           ensure_gu8_smem_attr();
-          k_gu8_loop_smem<<<dim3(kLocalInter / 64, kExperts), 256, kGu8SmemBytes, s>>>(
+          k_gu8_loop_smem<<<dim3(kLocalInter / 64, active_bound), 256, kGu8SmemBytes, s>>>(
               tables, plan, reinterpret_cast<const uint2*>(rot_gu), xbias1_gu, mid_packed);
         } else {
-          k_gu8_loop<<<dim3(kLocalInter / 64, kExperts), 128, 0, s>>>(
+          k_gu8_loop<<<dim3(kLocalInter / 64, active_bound), 128, 0, s>>>(
               tables, plan, reinterpret_cast<const uint2*>(rot_gu), xbias1_gu, mid_packed);
         }
       } else {
@@ -4208,7 +4210,7 @@ inline void prefill_tp4_experts(PrefillWorkspace ar, const V2Expert* tables,
       k_rot8<true><<<dim3(plan.cap, kLocalInter / 128), 128, 0, s>>>(
           tables, plan.ids, row_src_id, plan.gcnt + 8, mid_packed, rot_dn, xbias_dn);
       k_reduce_xbias<6, 8><<<(cap_rows + 7) / 8, 256, 0, s>>>(xbias_dn, xbias1_dn, static_cast<int>(cap_rows));
-      k_dn8_loop<<<dim3(kLatent / 64, kExperts), 128, 0, s>>>(
+      k_dn8_loop<<<dim3(kLatent / 64, active_bound), 128, 0, s>>>(
           tables, plan, reinterpret_cast<const uint2*>(rot_dn), xbias1_dn, vals_packed);
       if (sliced_out)
         k_prefill_tp4_reduce_u4_sliced<<<n, 224, 0, s>>>(vals_packed, routes, plan.packed, local_sum_out, n);

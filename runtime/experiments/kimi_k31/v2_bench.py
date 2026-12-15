@@ -312,15 +312,16 @@ def build_exact_prompt(tok: Tokenizer, target_tokens: int, seed: int = 816) -> t
         else:
             hi = mid
 
-    for extra_n in range(96):
-        extra = "".join(f" x{j}" for j in range(extra_n))
-        ids, wanted = _make(lo, extra)
-        if len(ids) == target_tokens:
-            return ids, wanted
-        if len(ids) > target_tokens:
-            break
-    ids, wanted = _make(lo)
-    return ids, wanted
+    # Numeric suffixes can add two tokens at a time. Never silently report a
+    # shorter measurement as the target size.
+    for pad in (" note", " x", " 0"):
+        for extra_n in range(96):
+            ids, wanted = _make(lo, pad * extra_n)
+            if len(ids) == target_tokens:
+                return ids, wanted
+            if len(ids) > target_tokens:
+                break
+    raise ValueError(f"cannot construct a {target_tokens}-token retrieval prompt")
 
 
 def main() -> int:
@@ -384,15 +385,15 @@ def main() -> int:
             clu.reset()
             _, f_sp, _, _ = clu.prefill(0, fib_ids, logits=True, chunk_sz=args.chunk_sz)
             sp_t, sp_ms, _, rd, pr, ac = clu.decode_spec(f_sp, 128)
-            nc = min(len(ar_t), len(sp_t))
+            exact = f_ar == f_sp and ar_t == sp_t
             print(
                 f"[PARITY] fib AR={len(ar_t)/(ar_ms/1e3):.2f} SPEC={len(sp_t)/(sp_ms/1e3):.2f} "
-                f"({ac}/{pr}) exact={ar_t[:nc] == sp_t[:nc]}",
+                f"({ac}/{pr}) exact={exact}",
                 flush=True,
             )
             for m, p in [(0, 0), (99, 64), (99, 1048000), (1, 64), (1, 1048000), (5, 64), (5, 1048000), (args.chunk_sz, 0), (args.chunk_sz, 16384)]:
                 clu.call_all(f"T {m} {p}", timeout=180.0)
-            return 0
+            return int(not exact)
 
         # Warmup 1 tiny request
         warm_ids = Prompt(tok, {"messages": [{"role": "user", "content": "Say OK."}]}).ids
@@ -421,7 +422,7 @@ def main() -> int:
         sp_full = [first_ar] + sp_toks
         sp_tps = len(sp_toks) / (sp_ms / 1000.0) if sp_ms > 0 else 0.0
         n_cmp = min(len(ar_full), len(sp_full))
-        fib_exact = ar_full[:n_cmp] == sp_full[:n_cmp]
+        fib_exact = ar_full == sp_full
         fib_text = decode_tokens(tok, ar_full)
         report["fib"] = {
             "prompt_tokens": len(fib_ids),
@@ -472,8 +473,7 @@ def main() -> int:
         z_sp_tps = len(z_sp) / (z_sp_ms / 1000.0) if z_sp_ms > 0 else 0.0
         z_ar_full = [z_first_ar] + z_ar
         z_sp_full = [z_first_sp] + z_sp
-        z_cmp = min(len(z_ar_full), len(z_sp_full))
-        zh_exact = z_ar_full[:z_cmp] == z_sp_full[:z_cmp]
+        zh_exact = z_ar_full == z_sp_full
         report["zh"] = {
             "prompt_tokens": len(zh_ids),
             "ar_tok_s": round(z_ar_tps, 2),
@@ -489,7 +489,7 @@ def main() -> int:
             flush=True,
         )
 
-        # 3. Cold 2,048-token Prefill (Target >= 600 tok/s, Publisher 598.9)
+        # 3. Cold 2,048-token prefill
         p2k_ids, p2k_wanted = build_exact_prompt(tok, 2048, seed=2048)
         clu.reset()
         _, p2k_first, p2k_ms, p2k_wall = clu.prefill(
@@ -514,7 +514,7 @@ def main() -> int:
             flush=True,
         )
 
-        # 4. Cold 21,832-token NiH Prefill (Target >= 500 tok/s, Publisher 494.0)
+        # 4. Cold 21,832-token retrieval prefill
         if not args.skip_21k and args.capacity >= 22000:
             p21k_ids, p21k_wanted = build_exact_prompt(tok, 21832, seed=21832)
             clu.reset()
@@ -549,14 +549,13 @@ def main() -> int:
                 target_1m, fib_ids, logits=True, chunk_sz=args.chunk_sz
             )
             clu.save_snap(0)
-            ar1m_toks, ar1m_ms, _ = clu.decode_ar(f1m_tok, 64)
+            ar1m_toks, ar1m_ms, _ = clu.decode_ar(f1m_tok, 128)
             ar1m_tps = len(ar1m_toks) / (ar1m_ms / 1000.0) if ar1m_ms > 0 else 0.0
 
             clu.load_snap(0)
             sp1m_toks, sp1m_ms, _, rd1m, pr1m, ac1m = clu.decode_spec(f1m_tok, 128)
             sp1m_tps = len(sp1m_toks) / (sp1m_ms / 1000.0) if sp1m_ms > 0 else 0.0
-            n1m_cmp = min(len(ar1m_toks), len(sp1m_toks))
-            exact_1m = ar1m_toks[:n1m_cmp] == sp1m_toks[:n1m_cmp]
+            exact_1m = ar1m_toks == sp1m_toks
             report["decode_1m"] = {
                 "context_pos": target_1m + len(fib_ids),
                 "prefill_tail_ms": round(pf1m_ms, 2),
@@ -594,7 +593,10 @@ def main() -> int:
         args.out_json.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
     print("\n=== SUMMARY JSON ===")
     print(json.dumps(report, indent=2, ensure_ascii=False))
-    return 0
+    return int(any(
+        not case.get("exact_match", True) or not case.get("passkey_ok", True)
+        for case in report.values() if isinstance(case, dict)
+    ))
 
 
 if __name__ == "__main__":

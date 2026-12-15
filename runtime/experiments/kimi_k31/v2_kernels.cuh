@@ -5065,60 +5065,77 @@ k_route_top16_rows(const float* __restrict__ logits, const float* __restrict__ b
   }
 }
 
-// Stage 2: 1-Warp Pack into identical Two-Bucket EpPlan!
-__global__ void __launch_bounds__(32)
+// One thread per (token, top-k) pair. Each row selects distinct experts, so
+// the membership mask gives both the multiplicity and the token's ordinal.
+// Prefix scans preserve first-occurrence order in each bucket and the exact
+// per-token reduction order, independently of CTA and warp scheduling.
+__global__ void __launch_bounds__(256)
 k_route_pack_plan(const int* __restrict__ tok_routes, const float* __restrict__ tok_weights,
                   int rows, EpPlan* __restrict__ plan) {
   glm53_pdl::wait();
-  __shared__ int16_t map_idx[kExperts];
-  __shared__ uint8_t hit_cnt[kExperts];
-  const int lane = threadIdx.x;
-  for (int e = lane; e < kExperts; e += 32) { map_idx[e] = -1; hit_cnt[e] = 0; }
-  __syncwarp();
-  if (lane == 0) {
-    for (int r = 0; r < rows; ++r)
-      for (int j = 0; j < kTop; ++j)
-        hit_cnt[tok_routes[r * kTop + j]]++;
-    int n1 = 0;
-    for (int r = 0; r < rows; ++r) {
-      for (int j = 0; j < kTop; ++j) {
-        int eid = tok_routes[r * kTop + j];
-        if (map_idx[eid] == -1) {
-          if (hit_cnt[eid] == 1) map_idx[eid] = static_cast<int16_t>(n1++);
-          else map_idx[eid] = -2;
-        }
-      }
-    }
-    int na = n1;
-    for (int r = 0; r < rows; ++r) {
-      for (int j = 0; j < kTop; ++j) {
-        int eid = tok_routes[r * kTop + j];
-        if (map_idx[eid] == -2) map_idx[eid] = static_cast<int16_t>(na++);
-      }
-    }
-    for (int s = 0; s < na; ++s) plan->count[s] = 0;
-    for (int r = 0; r < rows; ++r) {
-      for (int j = 0; j < kTop; ++j) {
-        int eid = tok_routes[r * kTop + j];
-        int slot = map_idx[eid];
-        int c = plan->count[slot]++;
-        if (c == 0) plan->expert_id[slot] = eid;
-        plan->tokens[slot][c] = r;
-        plan->weights[slot][c] = tok_weights[r * kTop + j];
-        plan->row_slot[r][j] = slot;
-        plan->row_ti[r][j] = c;
-        plan->row_w[r][j] = tok_weights[r * kTop + j];
-      }
-      plan->row_n[r] = kTop;
-    }
-    int off = 0;
-    for (int s = 0; s < na; ++s) {
-      plan->slot_off[s] = off;
-      off += plan->count[s];
-    }
-    plan->n_single = n1;
-    plan->num_active = na;
+  constexpr unsigned full = 0xffffffffu;
+  constexpr int warps = 8;
+  static_assert(kTop == 16);
+  __shared__ unsigned members[kExperts];
+  __shared__ int slot_of[kExperts], singles[warps], multis[warps], counts[warps];
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int r = tid / kTop, j = tid % kTop;
+  const bool valid = r < rows;
+  const int e = valid ? tok_routes[tid] : 0;
+  for (int i = tid; i < kExperts; i += 256) members[i] = 0;
+  __syncthreads();
+  if (valid) atomicOr(&members[e], 1u << r);
+  __syncthreads();
+  const unsigned mask = valid ? members[e] : 0u;
+  const int cnt = __popc(mask);
+  const int ti = __popc(mask & ((1u << r) - 1));
+  const unsigned s = __ballot_sync(full, cnt == 1);
+  const unsigned m = __ballot_sync(full, cnt > 1 && ti == 0);
+  int packed = (cnt > 1 && ti == 0) ? cnt : 0;
+#pragma unroll
+  for (int d = 1; d < 32; d *= 2) {
+    const int prev = __shfl_up_sync(full, packed, d);
+    if (lane >= d) packed += prev;
   }
+  if (lane == 31) {
+    singles[warp] = __popc(s);
+    multis[warp] = __popc(m);
+    counts[warp] = packed;
+  }
+  __syncthreads();
+  const unsigned prior = (1u << lane) - 1;
+  int n1 = 0, nm = 0, si = __popc(prior & s), mi = __popc(prior & m);
+#pragma unroll
+  for (int w = 0; w < warps; ++w) {
+    n1 += singles[w];
+    nm += multis[w];
+    if (w < warp) {
+      si += singles[w];
+      mi += multis[w];
+      packed += counts[w];
+    }
+  }
+  if (tid == 0) {
+    plan->n_single = n1;
+    plan->num_active = n1 + nm;
+  }
+  if (valid && ti == 0) {
+    const int slot = cnt == 1 ? si : n1 + mi;
+    slot_of[e] = slot;
+    plan->count[slot] = cnt;
+    plan->expert_id[slot] = e;
+    plan->slot_off[slot] = cnt == 1 ? si : n1 + packed - cnt;
+  }
+  __syncthreads();
+  if (!valid) return;
+  const int slot = slot_of[e];
+  const float weight = tok_weights[tid];
+  plan->tokens[slot][ti] = r;
+  plan->weights[slot][ti] = weight;
+  plan->row_slot[r][j] = slot;
+  plan->row_ti[r][j] = ti;
+  plan->row_w[r][j] = weight;
+  if (!j) plan->row_n[r] = kTop;
 }
 
 // H128 rotation for TP=4 active expert-token pairs -> writes affine-scaled FP16 (kJangtALo/Hi folded!)
