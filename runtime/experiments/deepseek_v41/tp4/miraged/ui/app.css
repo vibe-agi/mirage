@@ -406,22 +406,6 @@ html, body {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.qb-extra {
-  flex-shrink: 0;
-  font-family: var(--mono);
-  font-size: 10px;
-  line-height: 1.2;
-  padding: 1px 5px;
-  border-radius: 999px;
-  color: var(--muted);
-  background: rgba(255, 255, 255, 0.06);
-  border: 1px solid var(--border);
-}
-.quick-btn.is-active .qb-extra {
-  color: rgba(230, 237, 247, 0.85);
-  border-color: rgba(46, 204, 113, 0.35);
-  background: rgba(46, 204, 113, 0.14);
-}
 .qb-tag {
   flex-shrink: 0;
   font-size: 10.5px;

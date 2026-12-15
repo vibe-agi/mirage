@@ -378,26 +378,20 @@
       ? (switchJob.recipe_id || (switchJob.payload && switchJob.payload.recipe_id) || null)
       : null;
 
-    const canonicalAliases = new Set(["deepseek-v4.1-flash", "ergo", "glm-5.3-flash", "kimi-k3.1-pro"]);
     const recipeById = new Map((ov.recipes || []).map((r) => [r.recipe_id, r]));
-    const quickGroups = new Map();
-    for (const al of (ov.model_aliases || [])) {
-      const target = recipeById.get(al.recipe_id);
-      if (!target || !isInstalledRecipe(target)) continue;
-      let grp = quickGroups.get(al.recipe_id);
-      if (!grp) {
-        grp = { recipe_id: al.recipe_id, target, aliases: [], primary: al };
-        quickGroups.set(al.recipe_id, grp);
-      }
-      grp.aliases.push(al.alias);
-      if (canonicalAliases.has(al.alias) && !canonicalAliases.has(grp.primary.alias)) {
-        grp.primary = al;
-      }
+    const baseAliases = (ov.model_aliases || [])
+      .filter((al) => {
+        const target = recipeById.get(al.recipe_id);
+        return target && isInstalledRecipe(target);
+      })
+      .sort((a, b) => a.alias.localeCompare(b.alias));
+    const aliasesByRecipe = new Map();
+    for (const al of baseAliases) {
+      const list = aliasesByRecipe.get(al.recipe_id) || [];
+      list.push(al.alias);
+      aliasesByRecipe.set(al.recipe_id, list);
     }
-    const quickItems = Array.from(quickGroups.values()).sort((a, b) =>
-      a.primary.alias.localeCompare(b.primary.alias)
-    );
-    const renderQuickBtn = ({ rid, titleName, subText, target, extraAliases, activeHint }) => {
+    const renderQuickBtn = ({ rid, titleName, subText, target, peerAliases, activeHint, isAlias }) => {
       const isActive = Boolean(activeHint || rid === ov.active_recipe_id);
       const isSwitching = Boolean(switchingRecipeId && rid === switchingRecipeId);
       const admitted = !(target && target.admission && target.admission.admitted === false);
@@ -409,9 +403,9 @@
       const disabled = isActive || isSwitching || transitionBusy || !ov.control_enabled || !admitted;
       const tipLines = [titleName !== rid ? `${titleName} → ${rid}` : rid];
       if (target && target.label && target.label !== titleName) tipLines.push(target.label);
-      if (extraAliases.length) tipLines.push(`关联别名: ${[titleName, ...extraAliases].join(", ")}`);
+      if (peerAliases.length) tipLines.push(`同指向 ${rid}: ${peerAliases.join(", ")}（共用同一运行实例）`);
       if (isSwitching) tipLines.push("状态: 切换中");
-      else if (isActive) tipLines.push("状态: 运行中");
+      else if (isActive) tipLines.push(isAlias ? `状态: 已生效（目标 ${rid} 正在运行）` : "状态: 运行中");
       else if (!admitted) tipLines.push("超出单卡内存上限，暂不可切换");
       else if (transitionBusy) tipLines.push("当前有切换或重启任务进行中");
       else if (!ov.control_enabled) tipLines.push("当前为只读模式");
@@ -420,25 +414,24 @@
         : isActive
           ? `<span class="qb-dot ok" aria-hidden="true"></span>`
           : "";
-      const extraHtml = extraAliases.length ? `<span class="qb-extra">+${extraAliases.length}</span>` : "";
       const tagHtml = isSwitching
         ? `<span class="qb-tag warn">切换中…</span>`
         : isActive
-          ? `<span class="qb-tag ok">运行中</span>`
+          ? `<span class="qb-tag ok">${isAlias ? "已生效" : "运行中"}</span>`
           : "";
-      return `<button class="${cls}" type="button" data-activate="${esc(rid)}" data-base-alias="${esc(titleName)}" title="${tipLines.map(esc).join("&#10;")}" ${isActive && !isSwitching ? 'aria-current="true"' : ""} ${disabled ? "disabled" : ""}><span class="qb-head">${dotHtml}<span class="qb-name">${esc(titleName)}</span>${extraHtml}${tagHtml}</span><span class="qb-sub">${esc(subText)}</span></button>`;
+      return `<button class="${cls}" type="button" data-activate="${esc(rid)}" data-base-alias="${esc(titleName)}" title="${tipLines.map(esc).join("&#10;")}" ${isActive && !isSwitching ? 'aria-current="true"' : ""} ${disabled ? "disabled" : ""}><span class="qb-head">${dotHtml}<span class="qb-name">${esc(titleName)}</span>${tagHtml}</span><span class="qb-sub">${esc(subText)}</span></button>`;
     };
-    const quickListHtml = quickItems.length
-      ? quickItems.map((grp) => {
-          const primaryAlias = grp.primary.alias;
-          const extraAliases = grp.aliases.filter((a) => a !== primaryAlias);
+    const quickListHtml = baseAliases.length
+      ? baseAliases.map((al) => {
+          const peerAliases = (aliasesByRecipe.get(al.recipe_id) || []).filter((a) => a !== al.alias);
           return renderQuickBtn({
-            rid: grp.recipe_id,
-            titleName: primaryAlias,
-            subText: grp.recipe_id,
-            target: grp.target,
-            extraAliases,
-            activeHint: grp.primary.is_active,
+            rid: al.recipe_id,
+            titleName: al.alias,
+            subText: al.recipe_id,
+            target: recipeById.get(al.recipe_id),
+            peerAliases,
+            activeHint: al.is_active,
+            isAlias: true,
           });
         }).join("")
       : (ov.recipes || []).filter(isInstalledRecipe).map((r) => renderQuickBtn({
@@ -446,9 +439,10 @@
           titleName: r.label || r.recipe_id,
           subText: r.recipe_id,
           target: r,
-          extraAliases: [],
+          peerAliases: [],
           activeHint: false,
-        })).join("") || `<span class="muted">暂无可用模型</span>`;
+          isAlias: false,
+        })).join("") || `<span class="muted" style="align-self:center;font-size:12px">暂无可用模型</span>`;
     const quickActionsHtml = `
       ${transitionJob ? `<button class="btn btn-sm warn" type="button" id="btn-view-transition-job" data-job-id="${esc(transitionJob.job_id)}">查看进度</button>` : ""}
       <button class="btn btn-sm ghost" type="button" id="btn-open-alias-map">管理映射</button>`;
@@ -780,8 +774,18 @@
     let bodyHtml = "";
 
     if (state.modelsTab === "installed") {
+      const aliasPeersByRecipe = new Map();
+      for (const al of aliases) {
+        const list = aliasPeersByRecipe.get(al.recipe_id) || [];
+        list.push(al.alias);
+        aliasPeersByRecipe.set(al.recipe_id, list);
+      }
       const aliasRows = aliases.map((al) => {
         const selectedRid = state.dirtyAliases[al.alias] || al.recipe_id;
+        const peers = (aliasPeersByRecipe.get(al.recipe_id) || []).filter((a) => a !== al.alias);
+        const statusTitle = al.is_active
+          ? `目标版本 ${al.recipe_id} 正在运行，客户端可直接调用${peers.length ? `（与 ${peers.join(", ")} 共用同一实例）` : ""}`
+          : `目标版本 ${al.recipe_id} 当前未运行，调用将返回 404`;
         const opts = installedRecipes.map((r) => {
           const rp = r.runtime_profile || {};
           return `<option value="${esc(r.recipe_id)}" ${r.recipe_id === selectedRid ? "selected" : ""}>${esc(r.recipe_id)} — ${esc(r.label)} (${fmtCtx(rp.max_context)} ctx)</option>`;
@@ -800,7 +804,8 @@
               <div class="mono sub-text" title="${esc(al.served_model || "")}">${esc(al.served_model || "—")}</div>
             </td>
             <td style="white-space:nowrap">
-              <span class="pill ${al.is_active ? "ok" : ""}">${al.is_active ? "运行中" : "已映射"}</span>
+              <span class="pill ${al.is_active ? "ok" : ""}" title="${esc(statusTitle)}">${al.is_active ? "已生效" : "已映射"}</span>
+              ${peers.length ? `<div class="sub-text" title="${esc(`同指向 ${al.recipe_id}: ${peers.join(", ")}`)}">共用同一实例</div>` : ""}
             </td>
             <td style="white-space:nowrap">
               <button class="btn btn-sm" type="button" data-alias-save="${esc(al.alias)}">保存</button>
