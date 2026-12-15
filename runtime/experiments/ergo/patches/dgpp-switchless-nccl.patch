@@ -3273,7 +3273,7 @@ index bb6bb097..d26a852a 100644
          " other node(s); the decode graph must be kernels-only (" +
          std::to_string(host_nodes) + " host node(s) declared) — a "
 diff --git a/src/engine/graph_engine.hpp b/src/engine/graph_engine.hpp
-index accab593..b032494d 100644
+index accab593..dfc46097 100644
 --- a/src/engine/graph_engine.hpp
 +++ b/src/engine/graph_engine.hpp
 @@ -9,6 +9,7 @@
@@ -3308,7 +3308,47 @@ index accab593..b032494d 100644
      // The scheduled verify depth (scalar MTP replays only): the option
      // replayed (-1: the full-depth variant, every replay before 2026-09-14)
      // and the rows its verify decided (1 + the drafts verified).
-@@ -400,6 +405,19 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -295,24 +300,13 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+     // (2026-09-06; depth 1 is the two-row step as built), plus the
+     // context-lookup tail (engine.lookup_tail): extra verify rows past the
+     // MTP block (a pinned serving mode — fewer batch slots for a longer
+-    // block while copying). The device chain spans the full width as
+-    // deeper MTP drafts; a strong lookup match fuses over it instead. Capped
+-    // by the device picker's kSlots (one slot per draft).
++    // block while copying). The verify width is bounded by kSpecRows.
+     if (mtp_depth < 1 || 1 + mtp_depth > kSpecRows)
+       throw std::invalid_argument("graph engine: mtp depth must be in [1, " +
+                                   std::to_string(kSpecRows - 1) + "]");
+     if (lookup_tail < 0 || 1 + mtp_depth + lookup_tail > kSpecRows)
+       throw std::invalid_argument("graph engine: lookup tail must satisfy 1 + mtp_depth + tail <= " +
+                                   std::to_string(kSpecRows));
+-    // The device picker arms one slot per chain row (slot 0 = the main verdict,
+-    // 1..depth_ = each draft); DevicePicker::kSlots caps the chain at kSlots-1.
+-    // The tail positions ride the host feed (lookup history), so only mtp_depth
+-    // device picks are needed when lookup is on — but the capture loop still
+-    // arms one slot per draft. Cap the total to keep both paths safe.
+-    if (!block_ && model_->mtp_enabled() &&
+-        1 + mtp_depth + lookup_tail > DevicePicker::kSlots)
+-      throw std::invalid_argument("graph engine: the verify block (1 + mtp_depth + lookup_tail) must fit the " +
+-                                  std::to_string(DevicePicker::kSlots) + "-slot device picker");
+     // The DFlash2 block drafter (2026-10-04): every step verifies the
+     // pending token plus the block's drafts, one recorded block forward
+     // proposing them all (no draft picks); mtp_depth does not apply.
+@@ -332,6 +326,13 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+       throw std::invalid_argument("graph engine: the lookup tail needs MTP speculation");
+     rows_per_request_ = block_ ? 1 + block_drafts : (model_->mtp_enabled() ? 1 + mtp_depth + tail_ : 1);
+     depth_ = rows_per_request_ - 1;  // every verify draft: the MTP block, then the lookup tail
++    // Slot zero holds the verdict. Both graph captures and the host mirror
++    // use max_device_draft_chain() picks. With DSpark the remaining verify
++    // rows come exclusively from a matched history suffix.
++    if (!block_ && model_->mtp_enabled() &&
++        1 + std::max(mtp_depth, max_device_draft_chain()) > DevicePicker::kSlots)
++      throw std::invalid_argument("graph engine: the draft chain and verdict must fit the " +
++                                  std::to_string(DevicePicker::kSlots) + "-slot device picker");
+     if constexpr (requires { model_->block_candidates(); }) {
+       if (block_) block_cands_ = model_->block_candidates();
+     }
+@@ -400,6 +401,19 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      }
      slot_mtp_attempts_.assign(static_cast<size_t>(slots_), {});
      slot_mtp_accepts_.assign(static_cast<size_t>(slots_), {});
@@ -3328,7 +3368,7 @@ index accab593..b032494d 100644
      prefill_pick_ = make_fabric_pick(bus_, rank_, world, pick_scratch, vocab_,
                                       pick_timeout_ms_);
      if (sample_prefix_scratch_ != nullptr && sample_gather_scratch_ != nullptr) {
-@@ -592,9 +610,23 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -592,9 +606,23 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
            slots_ == 1 ? "" : "s");
      if constexpr (requires { model_->set_graph_batch_min_live(batch_min_live_); })
        model_->set_graph_batch_min_live(batch_min_live_);
@@ -3352,7 +3392,7 @@ index accab593..b032494d 100644
      if (sampling_)
        DGPP_LOG_INFO(
            "rank {}: graph engine sampling summary — {} sampled decode steps, "
-@@ -655,6 +687,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -655,6 +683,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
            sched_adapt_ ? std::format("; lambda ended at {:.4f} tok/ms after {} steps (floor {:.4f})",
                                       lambda_now(), sched_lambda_steps_, sched_lambda_)
                         : std::string());
@@ -3362,7 +3402,7 @@ index accab593..b032494d 100644
      }
      for (std::array<cudaGraphExec_t, 2>& execs : scalar_execs_)
        for (cudaGraphExec_t exec : execs)
-@@ -730,16 +765,22 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -730,16 +761,22 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      a.lookup_fused = lookup_fused_steps_;
      a.lookup_agree_fused = lookup_agree_fused_steps_;
      a.lookup_sampled_fused = lookup_sampled_fused_steps_;
@@ -3387,7 +3427,7 @@ index accab593..b032494d 100644
      return a;
    }
    sched::SchedulerEngine::DecodeBatchStats decode_batch_stats() const override {
-@@ -800,6 +841,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -800,6 +837,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
          throw std::logic_error("graph engine: set_proposal_drafts after a capture");
      proposal_drafts_ = on;
      draft_sampled_ = d_proposals_ != nullptr && !block_ && proposal_drafts_enabled();
@@ -3397,7 +3437,7 @@ index accab593..b032494d 100644
      arm_block_proposals();
    }
    // engine.lookup_draft (context-lookup drafting): fuse a
-@@ -821,11 +865,98 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -821,11 +861,98 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      lookup_nstrong_ = nstrong;
      lookup_agree_ = agree;
      lookup_hist_.assign(static_cast<size_t>(slots_), {});
@@ -3496,7 +3536,7 @@ index accab593..b032494d 100644
    // The block drafter's sampled proposals: the model's recorded walk reads
    // the slots' specs and writes the drawn-from sets to the proposal rows
    // the next verify tests against (the ratio rule); off, the walk is the
-@@ -917,8 +1048,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -917,8 +1044,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    // engine.mtp_schedule_sampled_scale: a sampled slot follows the schedule
    // too, its acceptance per position this fraction of the confidence
    // head's (0, the engine's default: it verifies the whole block). Takes
@@ -3507,7 +3547,7 @@ index accab593..b032494d 100644
    // engine.mtp_schedule_per_request: a batched step verifies each request's
    // own depth in the one pass (verify_schedule.hpp,
    // scheduled_verify_rows_batch) on a graph captured for the pass's total
-@@ -930,12 +1061,17 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -930,12 +1057,17 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    // cover, verifies its whole block beside the others' own depths. A step
    // with a prefill group or on a depth-capped family keeps the one-depth
    // replay.
@@ -3526,7 +3566,7 @@ index accab593..b032494d 100644
      for (BatchFamily& f : families_) {
        f.rows_totals.clear();
        f.rows_execs.clear();
-@@ -947,9 +1083,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -947,9 +1079,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
                                    "engine.mtp_schedule_min_depth 0");
      if (!ragged_verify())
        throw std::invalid_argument("engine.mtp_schedule_per_request: this family keeps equal rows a request in a pass");
@@ -3538,7 +3578,7 @@ index accab593..b032494d 100644
      const int depths = std::max(1, static_cast<int>(depth_options_.size()));
      const int family_count = static_cast<int>(families_.size());
      int variant = 2 * (slots_ + family_count) * depths + 2 * family_count * depths;
-@@ -970,8 +1105,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -970,8 +1101,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
            variant, net::kBusMaxGraphVariants));
      sched_certain_.assign(static_cast<size_t>(std::max(1, depth_)), 30.0f);  // a logit of 30: survival 1
      sched_rows_ = true;
@@ -3550,7 +3590,7 @@ index accab593..b032494d 100644
    }
  
    // engine.mtp_schedule_best_option: between the recorded depths, the one
-@@ -979,6 +1115,51 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -979,6 +1111,51 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    // (verify_schedule.hpp, scheduled_verify_best_option). Throughput only:
    // a slot commits its greedy prefix at any depth.
    void set_schedule_best_option(bool on) { sched_best_option_ = on; }
@@ -3602,7 +3642,7 @@ index accab593..b032494d 100644
    void set_sampled_schedule_scale(float scale) {
      drain();
      for (const std::array<cudaGraphExec_t, 2>& e : scalar_execs_)
-@@ -988,6 +1169,19 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -988,6 +1165,19 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
        throw std::invalid_argument("graph engine: the sampled schedule scale must be in [0, 1]");
      sched_sampled_scale_ = scale;
    }
@@ -3622,7 +3662,7 @@ index accab593..b032494d 100644
    void configure_verify_schedule(bool on, float row_ms, float lambda_tok_per_ms,
                                   int min_depth = 1, float base_ms = 0.f, bool adapt = false,
                                   int max_options = 0, int max_live = 0) {
-@@ -1011,7 +1205,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -1011,7 +1201,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
        throw std::invalid_argument(
            "engine.mtp_schedule_max_live is for a chained drafter: a block drafter writes its block in one "
            "forward, so a step that verifies fewer drafts saves no drafting");
@@ -3631,7 +3671,7 @@ index accab593..b032494d 100644
        throw std::invalid_argument(
            "graph engine: the scheduled verify depth needs the MTP block alone (confidence covers no lookup tail); "
            "run the tail pinned or the schedule without it");
-@@ -1084,29 +1278,18 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -1084,29 +1274,18 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
          // The draft picks' spec table: every slot's spec reporting logprobs.
          for (int req = 0; req < slots_; ++req) push_spec(req, h_specs_[req]);
        }
@@ -3671,7 +3711,7 @@ index accab593..b032494d 100644
        depth_options_ = std::move(set.depths);
        sched_refill_ = set.refill();
        if (max_live > 0) {
-@@ -1126,6 +1309,12 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -1126,6 +1305,12 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
        sched_adapt_ = adapt;
        sched_lambda_live_ = lambda_tok_per_ms;
        sched_lambda_steps_ = 0;
@@ -3684,7 +3724,7 @@ index accab593..b032494d 100644
        if (h_conf_ == nullptr) {
          DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&h_conf_),
                                     sizeof(float) * static_cast<size_t>(slots_) * conf_rows_,
-@@ -1171,7 +1360,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -1171,7 +1356,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
                                       sched_base_ms_)
                         : std::string(),
            sampled_slots_scheduled()
@@ -3694,7 +3734,7 @@ index accab593..b032494d 100644
                : std::string("greedy slots only"),
            draft_full_path_ ? "the draft head's own probabilities"
                             : "the model's confidence head");
-@@ -1356,12 +1546,17 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -1356,12 +1542,17 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
              const int cap = families_[f].max_rows;  // > 0: no full-block variant, the options that fit
              if (cap > 0 && !family_usable(f)) continue;
              if (cap == 0) ensure_batch_graph(static_cast<int>(f));
@@ -3718,7 +3758,7 @@ index accab593..b032494d 100644
                for (size_t di = 0; di + 1 < depth_options_.size(); ++di)
                  if (cap == 0 || 1 + depth_options_[di] <= cap)
                    ensure_sched_batch_graph(static_cast<int>(f), static_cast<int>(di));
-@@ -1401,13 +1596,27 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -1401,13 +1592,27 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
          "rank {}: warm capture complete — {} scalar variant{}{} recorded "
          "before the first request",
          rank_, slots_, slots_ == 1 ? "" : "s", batches);
@@ -3747,7 +3787,7 @@ index accab593..b032494d 100644
    int64_t blocks_for_tokens(int64_t tokens) const override {
      return model_->kv_blocks_for_tokens(tokens);
    }
-@@ -1819,6 +2028,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -1819,6 +2024,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    void disk_pump() override {
      if (tier_) tier_->pump();
    }
@@ -3757,7 +3797,7 @@ index accab593..b032494d 100644
    std::vector<sched::SchedulerEngine::DiskCompletion> disk_poll() override {
      return tier_ ? tier_->poll() : std::vector<sched::SchedulerEngine::DiskCompletion>{};
    }
-@@ -1844,6 +2056,15 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -1844,6 +2052,15 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    void disk_adopt(bool keep) override {
      if (tier_) tier_->adopt(keep);
    }
@@ -3773,7 +3813,7 @@ index accab593..b032494d 100644
  
   private:
    // The prefill's slot-side work around the model call that yields the
-@@ -1900,7 +2121,16 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -1900,7 +2117,16 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      pending_[static_cast<size_t>(req)] = -1;
      drafts_[static_cast<size_t>(req)].assign(static_cast<size_t>(depth_), -1);
      if (!lookup_hist_.empty()) lookup_hist_[static_cast<size_t>(req)].clear();
@@ -3790,7 +3830,7 @@ index accab593..b032494d 100644
      live_[static_cast<size_t>(req)] = false;
      reserved_[static_cast<size_t>(req)] = false;
    }
-@@ -1909,6 +2139,11 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -1909,6 +2135,11 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    // and its device count table, the draft block's first proposal; the
    // slot goes live. The caller reseeds the live feeds after.
    int32_t open_slot_finish(int req, const std::vector<int64_t>& prompt, const typename Model::Outputs& out) {
@@ -3802,7 +3842,7 @@ index accab593..b032494d 100644
      std::unique_ptr<text::GrammarState>& grammar = grammar_[static_cast<size_t>(req)];
      const bool sampled = full_path_slot(req);
      int32_t first = -1;
-@@ -1957,13 +2192,23 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -1957,13 +2188,23 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
          push_counter(req);
        }
        pending_[static_cast<size_t>(req)] = first;
@@ -3826,7 +3866,7 @@ index accab593..b032494d 100644
        } else if (spec_enabled()) {
          // session_prefill filled the draft cache through the prompt. Advance
          // its one-row lag over the first generated token and pick the initial
-@@ -1977,18 +2222,20 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -1977,18 +2218,20 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
          drafts[0] = picker_->run(model_->stream(), first_draft).next;
          chain_drafts_eagerly(req);
          refresh_confidence_eagerly(req);
@@ -3854,7 +3894,7 @@ index accab593..b032494d 100644
        return first;
      }
    }
-@@ -2071,6 +2318,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2071,6 +2314,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      const bool capped = fam.max_rows > 0;
      if (!capped) ensure_batch_graph(family);
      ++family_steps_[static_cast<size_t>(family)];
@@ -3863,7 +3903,7 @@ index accab593..b032494d 100644
      // Each request's own depth, when the family and the step allow it.
      if (sched_rows_ && schedule_ && spec_enabled() && !capped && prefill_reqs.empty() && !fam.rows_totals.empty()) {
        std::vector<int> depths;
-@@ -2083,16 +2332,20 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2083,16 +2328,20 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      // either way); the whole block when any of them is fresh or sampled.
      int di = -1;
      int rows = rows_per_request_;
@@ -3886,7 +3926,7 @@ index accab593..b032494d 100644
      }
      if (!(schedule_ && spec_enabled()) && block_ && block_rows_budget_ > 0 && !depth_options_.empty()) {
        // The block drafter's rows budget: the family's static depth.
-@@ -2137,6 +2390,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2137,6 +2386,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
          reseed_live_feeds();
        }
      }
@@ -3894,7 +3934,7 @@ index accab593..b032494d 100644
      // Launch first (the window armed behind whatever runs), settle the
      // older replay while this one runs, stage the pick's masks for it,
      // then wait for its verdict.
-@@ -2180,7 +2434,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2180,7 +2430,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
        committed += static_cast<int>(batches.back().size());
      }
      if (schedule_ && spec_enabled())
@@ -3903,7 +3943,7 @@ index accab593..b032494d 100644
      return batches;
    }
  
-@@ -2199,7 +2453,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2199,7 +2449,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      for (size_t i = 0; i < reqs.size(); ++i) rows_of[static_cast<size_t>(reqs[i])] = 1 + depths[i];
      for (int q = 1; q < k; ++q)
        row0_of[static_cast<size_t>(q)] = row0_of[static_cast<size_t>(q) - 1] + rows_of[static_cast<size_t>(q) - 1];
@@ -3912,7 +3952,7 @@ index accab593..b032494d 100644
      if constexpr (requires { model_->session_graph_stage_batch_rows(rows_of.data(), k); }) {
        model_->session_graph_use_batch_rows_contract(total, k, rows_per_request_);
        model_->session_graph_stage_batch_rows(rows_of.data(), k);
-@@ -2248,7 +2502,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2248,7 +2498,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
                                          row0_of[static_cast<size_t>(req)]));
        committed += static_cast<int>(batches.back().size());
      }
@@ -3921,7 +3961,7 @@ index accab593..b032494d 100644
      return batches;
    }
  
-@@ -2267,28 +2521,36 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2267,28 +2517,36 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      scales.reserve(reqs.size());
      std::vector<char> whole(reqs.size(), 0);
      bool any_whole = false;
@@ -3966,7 +4006,7 @@ index accab593..b032494d 100644
      if (depth_hook_) {
        total = 0;
        for (int i = 0; i < n; ++i) {
-@@ -2376,7 +2638,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2376,7 +2634,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
        const int k = fam.requests;
        const int total = k + fam.rows_totals[static_cast<size_t>(ti)];
        const int index = batch_index(family);
@@ -3975,7 +4015,7 @@ index accab593..b032494d 100644
          execs[static_cast<size_t>(parity)] = capture_variant(rows_variant(family, ti, parity), [&] {
            model_->session_graph_capture_batch_rows(total, k, rows_per_request_);
            record_stage_gate(index, 0, total);
-@@ -2387,9 +2649,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2387,9 +2645,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
            model_->session_graph_capture_block_draft_batch(picker_->device_verdict(0), k);
            for (int q = 0; q < k; ++q) record_confidence_publish(q, q);
          });
@@ -3987,7 +4027,7 @@ index accab593..b032494d 100644
      } else {
        throw std::logic_error("graph engine: this family has no ragged batch capture");
      }
-@@ -2411,6 +2673,14 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2411,6 +2669,14 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      slot_fallbacks_[static_cast<size_t>(req)] = 0;
      slot_mtp_attempts_[static_cast<size_t>(req)] = {};
      slot_mtp_accepts_[static_cast<size_t>(req)] = {};
@@ -4002,7 +4042,7 @@ index accab593..b032494d 100644
      // The model reports its own slot diagnostics on close (GLM: the listed
      // attention's guarded gather and the select's short fills).
      model_->session_close(req);
-@@ -2419,6 +2689,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2419,6 +2685,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      pending_[static_cast<size_t>(req)] = -1;
      drafts_[static_cast<size_t>(req)].assign(static_cast<size_t>(depth_), -1);
      if (!lookup_hist_.empty()) lookup_hist_[static_cast<size_t>(req)].clear();
@@ -4010,7 +4050,7 @@ index accab593..b032494d 100644
      if (!fed_frozen_.empty()) fed_frozen_[static_cast<size_t>(req)] = 0;
      hop_slot_[static_cast<size_t>(req)] = -1;
      hop_results_[static_cast<size_t>(req)] = {};
-@@ -2578,27 +2849,46 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2578,27 +2845,46 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    }
    void arm_draft_sampling(DevicePicker::Inputs& in, int req,
                            int draft_index) const {
@@ -4073,7 +4113,7 @@ index accab593..b032494d 100644
    }
  
    DevicePicker::Inputs draft_pick_inputs(
-@@ -2673,6 +2963,14 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2673,6 +2959,14 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    cudaGraphExec_t capture_variant(int variant, Build&& build) {
      drain();  // recording needs a quiet bus: no window live
      ensure_capture_resources();
@@ -4088,7 +4128,7 @@ index accab593..b032494d 100644
      BoundaryReducer* eager = model_->set_boundary(recorder_.get());
      bool record_open = false;
      bool capture_open = false;
-@@ -2739,6 +3037,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2739,6 +3033,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      }
    }
  
@@ -4098,7 +4138,7 @@ index accab593..b032494d 100644
    int scalar_variant(int req, int parity) const { return 2 * req + parity; }
    int batch_variant(int family, int parity) const {
      return 2 * slots_ + 2 * family + parity;
-@@ -2872,16 +3173,16 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2872,16 +3169,16 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
              req, picker_->device_verdict(0), /*rows=*/1);
        }
      };
@@ -4118,7 +4158,7 @@ index accab593..b032494d 100644
          rows_per_request_, mtp ? ", MTP" : "");
    }
  
-@@ -2923,7 +3224,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2923,7 +3220,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      arm_draft_sampling(draft, req, /*draft_index=*/0);
      picker_->record(model_->stream(), draft);
      std::vector<const PickVerdict*> drafts{picker_->device_verdict(1)};
@@ -4127,7 +4167,7 @@ index accab593..b032494d 100644
      for (int c = 1; c < width; ++c) {
        model_->session_graph_capture_draft_chain(
            req, picker_->device_verdict(0), picker_->device_verdict(c),
-@@ -2946,7 +3247,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2946,7 +3243,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      if (execs[0] != nullptr) return;
      const int rows = 1 + depth_options_.at(static_cast<size_t>(di));
      record_drafts_ = draft_width(di);
@@ -4136,7 +4176,7 @@ index accab593..b032494d 100644
        execs[static_cast<size_t>(parity)] = capture_variant(
            sched_variant(req, di, parity), [&] { record_scalar_mtp(req, rows); });
      record_drafts_ = 0;
-@@ -2954,9 +3255,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -2954,9 +3251,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
        model_->session_graph_use_batch_contract(rows_per_request_,
                                                 families_[static_cast<size_t>(full_family())].requests);
      DGPP_LOG_INFO(
@@ -4148,7 +4188,7 @@ index accab593..b032494d 100644
          rows, rows - 1, depth_);
    }
  
-@@ -3065,17 +3366,70 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -3065,17 +3362,70 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    // replay drafts what it verifies; every other option drafts the whole
    // block. The refill option follows it when the policy has no option at the
    // minimum depth, and the policy's options come last.
@@ -4221,7 +4261,7 @@ index accab593..b032494d 100644
    }
  
    // A block drafter that can stop drafting early (Inkling 2's recurrent
-@@ -3088,50 +3442,164 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -3088,50 +3438,164 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    // never overlap. A depth hook (tests) may verify any depth, so it gets
    // every proposal.
    static constexpr float kDraftFloorMargin = 0.75f;
@@ -4401,7 +4441,7 @@ index accab593..b032494d 100644
      if (depth_hook_) k = depth_hook_(req, k, conf, depth_);
      return depth_option_for(std::min(k, avail), avail);
    }
-@@ -3140,15 +3608,19 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -3140,15 +3604,19 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    // the live slots): the whole block when any slot must verify it; a test
    // hook forces per slot, the batch taking the deepest.
    int choose_batch_depth_option(const std::vector<int>& reqs) {
@@ -4424,7 +4464,7 @@ index accab593..b032494d 100644
        if (conf == nullptr) whole = true;
        confs.push_back(conf);
        scales.push_back(sampled_slot(req) ? static_cast<double>(sched_sampled_scale_) : 1.0);
-@@ -3161,14 +3633,28 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -3161,14 +3629,28 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
        ++sched_full_forced_;
        return depth_option_for(avail, avail);
      }
@@ -4458,7 +4498,7 @@ index accab593..b032494d 100644
      if (depth_hook_) {
        int forced = 0;
        for (size_t i = 0; i < reqs.size(); ++i)
-@@ -3215,7 +3701,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -3215,7 +3697,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
        // Depth >= 2: every slot's chain rows, one pick each, and the
        // feed of every draft per request.
        std::vector<const PickVerdict*> drafts{picker_->device_verdict(1)};
@@ -4467,7 +4507,7 @@ index accab593..b032494d 100644
        for (int c = 1; c < width; ++c) {
          model_->session_graph_capture_draft_chain_batch(
              picker_->device_verdict(0), picker_->device_verdict(c),
-@@ -3247,7 +3733,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -3247,7 +3729,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
        if (execs[0] != nullptr) return;
        model_->prepare_mixed_verify(rows);
        record_drafts_ = schedule_ && di >= 0 ? draft_width(di) : 0;
@@ -4476,7 +4516,7 @@ index accab593..b032494d 100644
          set_batch_map_source(compact_batches() ? fam.request_maps[parity] : nullptr);
          execs[parity] = capture_variant(mixed_variant(family, std::max(0, di), parity),
              [&] {
-@@ -3272,15 +3758,15 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -3272,15 +3754,15 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
          // A step with a prefill group takes one depth for the batch, any of the options.
          for (int di = first_sched_option(); di <= full_depth_option(); ++di) {
            ensure_mixed_batch_graph(family, di, 1 + depth_options_[static_cast<size_t>(di)]);
@@ -4495,7 +4535,7 @@ index accab593..b032494d 100644
        }
        model_->session_graph_use_batch_contract(rows_per_request_, fam.requests);
      }
-@@ -3293,16 +3779,16 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -3293,16 +3775,16 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      const int rows = 1 + depth_options_.at(static_cast<size_t>(di));
      if (fam.max_rows > 0) set_batch_map_source(nullptr);  // no full-block capture ran before this one
      record_drafts_ = draft_width(di);
@@ -4515,7 +4555,7 @@ index accab593..b032494d 100644
          fam.requests, rows, rows - 1, depth_);
    }
  
-@@ -3343,15 +3829,15 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -3343,15 +3825,15 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
        }
        record_batch_plain(family);
      };
@@ -4534,7 +4574,7 @@ index accab593..b032494d 100644
          rows_per_request_, rows, mtp ? ", MTP" : "", batch_min_live_);
    }
  
-@@ -3381,24 +3867,37 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -3381,24 +3863,37 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      while (inflight_.size() >= 2) settle_front();
      const bool reduced =
          r.depth_option >= 0 && r.depth_option < full_depth_option();
@@ -4590,7 +4630,7 @@ index accab593..b032494d 100644
      r.verdict_seq = ++verdict_seq_[static_cast<size_t>(
          r.batched ? batch_index(r.family) : r.req)];
      if (schedule_ && spec_enabled()) {
-@@ -3410,18 +3909,20 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -3410,18 +3905,20 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
            ++conf_seq_[static_cast<size_t>(q)];
            conf_stale_[static_cast<size_t>(q)] = false;
          }
@@ -4613,7 +4653,7 @@ index accab593..b032494d 100644
      DGPP_CUDA_OK(cudaGraphLaunch(exec, model_->stream()));
      DGPP_CUDA_OK(cudaEventRecord(end_event(r), model_->stream()));
      const int slots = r.batched ? families_.at(static_cast<size_t>(r.family)).requests : 1;
-@@ -3511,8 +4012,10 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -3511,8 +4008,10 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
          // A narrow replay drafted its width: the mirror past it follows the
          // device feed (a batch zeroes those rows, a scalar replay leaves the
          // older step's), and the next step does not verify them.
@@ -4626,7 +4666,7 @@ index accab593..b032494d 100644
            for (int c = width; c < depth_; ++c) drafts[static_cast<size_t>(c)] = 0;
          for (int c = 0; c < width; ++c) {
            const PickVerdict draft = picker_->verdict(
-@@ -3524,6 +4027,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -3524,6 +4023,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
                  " for slot " + std::to_string(req));
            drafts[static_cast<size_t>(c)] = draft.next;
          }
@@ -4634,7 +4674,7 @@ index accab593..b032494d 100644
        }
      }
    }
-@@ -3584,8 +4088,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -3584,8 +4084,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    void chain_drafts_eagerly(int req) {
      if (block_) return;  // the block is proposed whole
      std::vector<int32_t>& drafts = drafts_[static_cast<size_t>(req)];
@@ -4645,7 +4685,7 @@ index accab593..b032494d 100644
        if (model_->session_draft_chain_fits(req, c - 1)) runs = c;
      for (int c = 1; c < depth_; ++c) {
        if (c > runs) {
-@@ -3633,31 +4138,179 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -3633,31 +4134,179 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    // behind the in-flight tail (stream-ordered, synced inside the seed),
    // and the pipeline's settle cadence is unchanged. Point masses only —
    // the commit rule never sees the draft source.
@@ -4837,7 +4877,7 @@ index accab593..b032494d 100644
    }
  
    // `rows`: the verify's rows this replay decided (rows_per_request_, or a
-@@ -3839,6 +4492,10 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -3839,6 +4488,10 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      // the device provisionally rejected. The decided block contains one
      // non-speculative token plus its accepted draft prefix. Attempts still
      // cover only the positions verified by this scheduled replay.
@@ -4848,7 +4888,7 @@ index accab593..b032494d 100644
      for (int p = 0; p + 1 < rows; ++p) {
        const size_t pi = static_cast<size_t>(p);
        ++mtp_attempts_[pi];
-@@ -3848,15 +4505,44 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -3848,15 +4501,44 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
          ++slot_mtp_accepts_[static_cast<size_t>(req)][pi];
        }
      }
@@ -4900,7 +4940,7 @@ index accab593..b032494d 100644
      }
      if (std::unique_ptr<text::GrammarState>& grammar =
              grammar_[static_cast<size_t>(req)]) {
-@@ -3871,7 +4557,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -3871,7 +4553,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
              rank_, req, grammar->state_name());
      }
      // The block's new drafts land when the replay's tail settles
@@ -4910,7 +4950,7 @@ index accab593..b032494d 100644
      mtp_redrafted_ = false;
      return decided;
    }
-@@ -4062,6 +4749,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -4062,6 +4745,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      // picks, the chain included.
      std::vector<int32_t>& drafts = drafts_[static_cast<size_t>(req)];
      if (block_) {
@@ -4918,7 +4958,7 @@ index accab593..b032494d 100644
        block_draft_eagerly(req, next);
      } else {
        drafts[0] = prefill_pick_(model_->session_draft(
-@@ -4093,6 +4781,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -4093,6 +4777,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
  
    std::vector<int32_t> step_scalar(int req) {
      ensure_scalar_graph(req);
@@ -4927,7 +4967,7 @@ index accab593..b032494d 100644
      // The scheduled verify depth: the option (and its rows) this replay
      // verifies at; the full block when scheduling is off.
      int di = -1;
-@@ -4135,12 +4825,12 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -4135,12 +4821,12 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      else
        fed_drafts_[static_cast<size_t>(req)] = drafts_[static_cast<size_t>(req)];
      if (block_cands_ > 0) fed_cands_[static_cast<size_t>(req)] = drafts_cands_[static_cast<size_t>(req)];
@@ -4942,7 +4982,7 @@ index accab593..b032494d 100644
      return out;
    }
  
-@@ -4151,8 +4841,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -4151,8 +4837,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    // and leaves row 1 unconstrained — it is discarded either way). Written
    // to the device table on the model stream ahead of the graph launch; an
    // unconstrained position writes a zero header.
@@ -4953,7 +4993,7 @@ index accab593..b032494d 100644
      std::unique_ptr<text::GrammarState>& grammar = grammar_[static_cast<size_t>(req)];
      uint32_t* h = h_masks_ + static_cast<size_t>(req) * rows_per_request_ * mask_stride_;
      if (!grammar) {
-@@ -4160,10 +4851,10 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -4160,10 +4847,10 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
        // batch stages its masks by position (stage_masks_compact), so the
        // rows of this slot may hold the mask of whichever request last sat
        // at that position, and that request may have retired since.
@@ -4966,7 +5006,7 @@ index accab593..b032494d 100644
      // The device table takes the rows through the replay's upload node,
      // behind the stage handshake (record_stage_gate).
    }
-@@ -4300,9 +4991,13 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -4300,9 +4987,13 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
      if (d_draft_specs_ != nullptr) {
        // The draft picks' spec: the slot's, reporting logprobs when the
        // scheduled verify depth reads the draft head's probabilities (the
@@ -4983,7 +5023,7 @@ index accab593..b032494d 100644
        DGPP_CUDA_OK(cudaMemcpyAsync(d_draft_specs_ + req, &draft,
                                     sizeof(SampleSpec), cudaMemcpyHostToDevice,
                                     model_->stream()));
-@@ -4424,16 +5119,149 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -4424,16 +5115,149 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    // Per-position draft acceptance: engine-wide and per slot.
    std::array<uint64_t, 8> mtp_attempts_{}, mtp_accepts_{};
    std::vector<std::array<uint64_t, 8>> slot_mtp_attempts_, slot_mtp_accepts_;
@@ -5134,7 +5174,7 @@ index accab593..b032494d 100644
    // A fused slot's fed_drafts_ holds its seeded rows until the next
    // snapshot point, which consumes (clears) the flag instead of copying
    // the mirror's one-step-stale picks over them.
-@@ -4540,14 +5368,33 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
+@@ -4540,14 +5364,33 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
    // The rows left unverified change the pace, never the distribution: the
    // accept test is per row.
    float sched_sampled_scale_ = 0.f;  // set_sampled_schedule_scale (engine.mtp_schedule_sampled_scale)
@@ -7946,10 +7986,10 @@ index 9be27715..d325acf9 100644
  // The screened draft head's exact pass (2026-10-02, DeepSeek-V4-Flash). The
  // draft rows' base logits come from a block-FP8 copy of the lm head (half
 diff --git a/src/kernels/ergo.cu b/src/kernels/ergo.cu
-index cb12282e..5a5b5fdc 100644
+index cb12282e..579507a1 100644
 --- a/src/kernels/ergo.cu
 +++ b/src/kernels/ergo.cu
-@@ -404,6 +404,350 @@ __global__ void ergo_window_restore_kernel(const uint8_t* __restrict__ blob, uin
+@@ -404,6 +404,366 @@ __global__ void ergo_window_restore_kernel(const uint8_t* __restrict__ blob, uin
    }
  }
  
@@ -8216,6 +8256,13 @@ index cb12282e..5a5b5fdc 100644
 +constexpr int kPayloadCapacity = kErgoPacketElems - kPayloadStart;
 +static_assert(kActWindows % kRowWarps == 0 && kPayloadCapacity > 0 && kPayloadCapacity < 65536);
 +
++// Keep the first stripe of every packet together, then every second
++// stripe, etc. A rank can send any complete prefix without a second pack.
++static_assert(kPayloadStart > kErgoStripeElems && kPayloadStart < 2 * kErgoStripeElems);
++__device__ __forceinline__ int stripe_offset(int i, int skip) {
++  return i + (i / kErgoStripeElems) * skip;
++}
++
 +__global__ void ergo_sparse_pack_kernel(const uint16_t* wire, const int32_t* units, uint16_t* packets,
 +                                        const int32_t* packet_units, uint32_t* counters, int stride,
 +                                        int rows, int groups, int rank) {
@@ -8225,7 +8272,9 @@ index cb12282e..5a5b5fdc 100644
 +  const int t = w / kActWindows, g = t / kErgoPacketRows;
 +  const int j = w % kPacketWindows;
 +  const uint16_t* src = wire + gather_unit(units, stride, rows, rank, t) * kErgoActWidth + w % kActWindows * 128;
-+  uint16_t* pkt = packets + gather_unit(packet_units, stride, groups, rank, g) * kErgoPacketElems;
++  const int skip = packet_units ? 0 : (groups - 1) * kErgoStripeElems;
++  uint16_t* pkt = packets + (packet_units ? gather_unit(packet_units, stride, groups, rank, g) * kErgoPacketElems
++                                          : rank * groups * kErgoPacketElems + g * kErgoStripeElems);
 +  uint16_t v[4];
 +  uint32_t mask[4];
 +  int count = 0, index[4];
@@ -8239,35 +8288,42 @@ index cb12282e..5a5b5fdc 100644
 +  unsigned base = lane == 0 ? atomicAdd(counters + 4 + g, static_cast<unsigned>(count)) : 0;
 +  base = __shfl_sync(0xffffffffu, base, 0);
 +  if (base + count > kPayloadCapacity) {
-+    if (lane == 0) atomicExch(counters, 0x00003f80u);
++    if (lane == 0) atomicOr(counters, 0x00003f80u);
 +    return;
 +  }
 +  if (lane == 0) {
-+    reinterpret_cast<uint4*>(pkt)[j] = make_uint4(mask[0], mask[1], mask[2], mask[3]);
-+    pkt[8 * kPacketWindows + j] = static_cast<uint16_t>(base);
++    // A warp reserves <= 128 values, so at most one boundary is crossed.
++    const unsigned end = kPayloadStart + base + count;
++    const unsigned band = (end - 1) / kErgoStripeElems;
++    if (!packet_units && kPayloadStart + base <= band * kErgoStripeElems)
++      atomicOr(counters + band / 2, 0x3f80u << (16 * (band & 1u)));
++    *reinterpret_cast<uint4*>(pkt + stripe_offset(8 * j, skip)) = make_uint4(mask[0], mask[1], mask[2], mask[3]);
++    pkt[stripe_offset(8 * kPacketWindows + j, skip)] = static_cast<uint16_t>(base);
 +  }
 +#pragma unroll
 +  for (int i = 0; i < 4; ++i)
-+    if (v[i]) pkt[kPayloadStart + base + index[i]] = v[i];
++    if (v[i]) pkt[stripe_offset(kPayloadStart + base + index[i], skip)] = v[i];
 +}
 +
 +__global__ void ergo_sparse_unpack_kernel(const uint16_t* packets, const int32_t* packet_units, uint16_t* wire,
-+                                          const int32_t* units, int stride, int rows, int groups, int rank) {
++                                          const int32_t* units, int stride, int rows, int groups, int rank, int packet_width) {
 +  dgpp_pdl_wait();
 +  const int owner = blockIdx.y < static_cast<unsigned>(rank) ? blockIdx.y : blockIdx.y + 1;
 +  const int lane = threadIdx.x % 32;
 +  const int w = blockIdx.x * kRowWarps + threadIdx.x / 32;
 +  const int t = w / kActWindows, g = t / kErgoPacketRows;
 +  const int j = w % kPacketWindows;
-+  const uint16_t* pkt = packets + gather_unit(packet_units, stride, groups, owner, g) * kErgoPacketElems;
++  const int skip = packet_units ? 0 : (groups - 1) * kErgoStripeElems;
++  const uint16_t* pkt = packets + (packet_units ? gather_unit(packet_units, stride, groups, owner, g) * kErgoPacketElems
++                                                : owner * groups * packet_width + g * kErgoStripeElems);
 +  uint16_t* dst = wire + gather_unit(units, stride, rows, owner, t) * kErgoActWidth + w % kActWindows * 128;
-+  const uint4 m = reinterpret_cast<const uint4*>(pkt)[j];
++  const uint4 m = *reinterpret_cast<const uint4*>(pkt + stripe_offset(8 * j, skip));
 +  const uint32_t mask[4] = {m.x, m.y, m.z, m.w};
-+  int base = kPayloadStart + pkt[8 * kPacketWindows + j];
++  int base = kPayloadStart + pkt[stripe_offset(8 * kPacketWindows + j, skip)];
 +#pragma unroll
 +  for (int i = 0; i < 4; ++i) {
 +    const int index = base + __popc(mask[i] & ((1u << lane) - 1));
-+    dst[i * 32 + lane] = mask[i] & (1u << lane) ? pkt[index] : 0;
++    dst[i * 32 + lane] = mask[i] & (1u << lane) ? pkt[stripe_offset(index, skip)] : 0;
 +    base += __popc(mask[i]);
 +  }
 +}
@@ -8300,7 +8356,7 @@ index cb12282e..5a5b5fdc 100644
  void require(bool ok, const char* what) {
    if (!ok) throw std::invalid_argument(what);
  }
-@@ -414,18 +758,39 @@ void ergo_norm_bf16(const float* h, const float* weight, uint16_t* x, int rows,
+@@ -414,18 +774,39 @@ void ergo_norm_bf16(const float* h, const float* weight, uint16_t* x, int rows,
                      cudaStream_t stream) {
    if (rows <= 0) return;
    require(h && weight && x && hidden > 0, "ergo_norm_bf16: arguments outside the contract");
@@ -8345,7 +8401,7 @@ index cb12282e..5a5b5fdc 100644
    DGPP_CUDA_OK(cudaGetLastError());
  }
  
-@@ -513,6 +878,144 @@ void ergo_moe_combine(const uint16_t* y, const int32_t* ids, const float* weight
+@@ -513,6 +894,147 @@ void ergo_moe_combine(const uint16_t* y, const int32_t* ids, const float* weight
    DGPP_CUDA_OK(cudaGetLastError());
  }
  
@@ -8459,20 +8515,23 @@ index cb12282e..5a5b5fdc 100644
 +  require(wire && packets && scratch && rank >= 0 && rank < 4 && stride >= rows && packet_count >= 4 * groups,
 +          "ergo_sparse_pack: invalid geometry");
 +  DGPP_CUDA_OK(cudaMemsetAsync(scratch, 0, (groups + 4) * sizeof(uint32_t), stream));
-+  DGPP_CUDA_OK(cudaMemsetAsync(packets, 0, static_cast<size_t>(packet_count) * kErgoPacketElems * 2, stream));
++  // In the rank-major layout the other three ranks overwrite their own regions.
++  const size_t start = packet_units ? 0 : static_cast<size_t>(rank) * groups * kErgoPacketElems;
++  const size_t slots = packet_units ? packet_count : groups;
++  DGPP_CUDA_OK(cudaMemsetAsync(packets + start, 0, slots * kErgoPacketElems * sizeof(uint16_t), stream));
 +  ergo_sparse_pack_kernel<<<rows * (kActWindows / kRowWarps), kRowThreads, 0, stream>>>(
 +      wire, units, packets, packet_units, reinterpret_cast<uint32_t*>(scratch), stride, rows, groups, rank);
 +  DGPP_CUDA_OK(cudaGetLastError());
 +}
 +
 +void ergo_sparse_unpack(const uint16_t* packets, const int32_t* packet_units, uint16_t* wire, const int32_t* units,
-+                        int stride, int rows, int rank, cudaStream_t stream) {
++                        int stride, int rows, int rank, int packet_width, cudaStream_t stream) {
 +  if (rows <= 0) return;
 +  require(wire && packets && rank >= 0 && rank < 4 && stride >= rows, "ergo_sparse_unpack: invalid geometry");
 +  const int groups = (rows + kErgoPacketRows - 1) / kErgoPacketRows;
 +  const dim3 grid(rows * (kActWindows / kRowWarps), 3);
 +  ergo_sparse_unpack_kernel<<<grid, kRowThreads, 0, stream>>>(packets, packet_units, wire, units, stride, rows, groups,
-+                                                              rank);
++                                                              rank, packet_width);
 +  DGPP_CUDA_OK(cudaGetLastError());
 +}
 +
@@ -8491,7 +8550,7 @@ index cb12282e..5a5b5fdc 100644
                         cudaStream_t stream) {
    if (rows <= 0) return;
 diff --git a/src/kernels/ergo.hpp b/src/kernels/ergo.hpp
-index 6437f366..ac51aec9 100644
+index 6437f366..51c3ac5b 100644
 --- a/src/kernels/ergo.hpp
 +++ b/src/kernels/ergo.hpp
 @@ -34,13 +34,24 @@
@@ -8520,7 +8579,7 @@ index 6437f366..ac51aec9 100644
  
  // inv_freq: fp32 [64], the reference's table (ergo_rope_inv_freq). out:
  // fp32 [rows, 128], pair i of a row at [2 i] (cos) and [2 i + 1] (sin).
-@@ -103,6 +114,58 @@ void ergo_moe_combine(const uint16_t* y, const int32_t* ids, const float* weight
+@@ -103,6 +114,66 @@ void ergo_moe_combine(const uint16_t* y, const int32_t* ids, const float* weight
                        float eps, cudaStream_t stream, const int32_t* slot_row = nullptr, int shared_row0 = 0,
                        const int32_t* tokens = nullptr, const int64_t* positions = nullptr);
  
@@ -8552,10 +8611,18 @@ index 6437f366..ac51aec9 100644
 +constexpr int kErgoActWidth = 10240;
 +constexpr int kErgoPacketRows = 8;
 +constexpr int kErgoPacketElems = 32768;
++// Rank-major all-gather sends only the common prefix of eight 8 KiB stripes.
++// scratch[0] signals dense fallback. scratch[2..7] signal used payload stripes.
++constexpr int kErgoStripeElems = kErgoPacketElems / 8;
++inline int ergo_packet_width(const uint16_t* flags) {
++  for (int i = 7; i >= 2; --i)
++    if (flags[i]) return (i + 1) * kErgoStripeElems;
++  return 2 * kErgoStripeElems;
++}
 +void ergo_sparse_pack(const uint16_t* wire, const int32_t* units, uint16_t* packets, const int32_t* packet_units,
 +                      int packet_count, uint16_t* scratch, int stride, int rows, int rank, cudaStream_t stream);
 +void ergo_sparse_unpack(const uint16_t* packets, const int32_t* packet_units, uint16_t* wire, const int32_t* units,
-+                        int stride, int rows, int rank, cudaStream_t stream);
++                        int stride, int rows, int rank, int packet_width, cudaStream_t stream);
 +
 +void ergo_act_pack(const uint16_t* act, size_t act_stride, const int32_t* order, int slots, int top_k,
 +                   int routed_piece, int shared_piece, uint16_t* wire, const int32_t* units, int unit_stride,
@@ -14368,10 +14435,10 @@ index 6f362d3d..745cfe6c 100644
    const float* attn_sink = nullptr;    // f32 [local_heads]
 diff --git a/src/models/dsv41/engram_cache.hpp b/src/models/dsv41/engram_cache.hpp
 new file mode 100644
-index 00000000..b5d383f2
+index 00000000..e602e552
 --- /dev/null
 +++ b/src/models/dsv41/engram_cache.hpp
-@@ -0,0 +1,651 @@
+@@ -0,0 +1,754 @@
 +#pragma once
 +// DeepSeek-V4.1-Flash Engram 3-Tier Memory Hierarchy (2026-12):
 +//   Tier 1 (Pinned Scales in RAM, ~1.43 GiB/rank on TP4): copies 100% of this
@@ -14401,6 +14468,7 @@ index 00000000..b5d383f2
 +#include <exception>
 +#include <fstream>
 +#include <memory>
++#include <new>
 +#include <mutex>
 +#include <stdexcept>
 +#include <string>
@@ -14409,7 +14477,12 @@ index 00000000..b5d383f2
 +#include <vector>
 +
 +#include <fcntl.h>
++#ifdef __linux__
++#include <linux/aio_abi.h>
++#include <sys/syscall.h>
++#endif
 +#include <sys/mman.h>
++#include <sys/stat.h>
 +#include <unistd.h>
 +
 +namespace dgpp {
@@ -14500,18 +14573,115 @@ index 00000000..b5d383f2
 +  return true;
 +}
 +
-+// Small read (<= 4096 B) using O_DIRECT with a 4 KiB-aligned stack bounce
-+// buffer to keep Linux page cache at 0 B on UMA; falls back cleanly to normal
-+// pread when O_DIRECT is disabled or unsupported by the filesystem.
-+inline bool engram_pread_small(int direct_fd, int fallback_fd, size_t file_len, void* dst, size_t n, uint64_t off) {
++// Per-thread queue, shared by the two read-only tables. A successful
++// submission must be drained before reusing any of the bounce buffers.
++// If the kernel/filesystem cannot batch a request, the caller repeats the
++// entire batch through the checked single-row path.
++constexpr int kEngramBatch = 32;
++struct EngramRead {
++  uint64_t off;
++  uint8_t* dst;
++};
++
++#if defined(__linux__) && defined(SYS_io_setup) && defined(SYS_io_submit) && defined(SYS_io_getevents) && defined(SYS_io_destroy)
++class EngramReadQueue {
++ public:
++  EngramReadQueue() {
++    if (::syscall(SYS_io_setup, kEngramBatch, &ctx_) != 0) ctx_ = 0;
++  }
++  EngramReadQueue(const EngramReadQueue&) = delete;
++  EngramReadQueue& operator=(const EngramReadQueue&) = delete;
++  ~EngramReadQueue() { close_queue(); }
++
++  bool read(int fd, const EngramRead* rows, int count, size_t bytes, size_t align) {
++    if (!ctx_) return false;
++    iocb cmds[kEngramBatch]{};
++    iocb* ptrs[kEngramBatch];
++    for (int i = 0; i < count; ++i) {
++      const auto off = rows[i].off;
++      const size_t delta = off & (align - 1);
++      auto& cmd = cmds[i];
++      cmd.aio_data = i;
++      cmd.aio_lio_opcode = IOCB_CMD_PREAD;
++      cmd.aio_fildes = fd;
++      cmd.aio_buf = reinterpret_cast<uintptr_t>(buf_[i]);
++      cmd.aio_nbytes = (delta + bytes + align - 1) & ~(align - 1);
++      cmd.aio_offset = off - delta;
++      ptrs[i] = &cmd;
++    }
++    const long sent = ::syscall(SYS_io_submit, ctx_, count, ptrs);
++    if (sent < 1) return false;
++    io_event events[kEngramBatch];
++    long done = 0;
++    while (done < sent) {
++      const long got = ::syscall(SYS_io_getevents, ctx_, sent - done, sent - done, events + done, nullptr);
++      if (got < 0 && errno == EINTR) continue;
++      if (got <= 0) {
++        close_queue();
++        return false;
++      }
++      done += got;
++    }
++    if (done != count) return false;
++    for (int i = 0; i < count; ++i) {
++      const auto j = events[i].data;
++      if (j >= static_cast<unsigned>(count)) return false;
++      const size_t delta = rows[j].off & (align - 1);
++      if (events[i].res < static_cast<int64_t>(delta + bytes)) return false;
++      std::memcpy(rows[j].dst, buf_[j] + delta, bytes);
++    }
++    return true;
++  }
++
++ private:
++  void close_queue() {
++    if (ctx_) ::syscall(SYS_io_destroy, ctx_);
++    ctx_ = 0;
++  }
++  aio_context_t ctx_ = 0;
++  alignas(4096) uint8_t buf_[kEngramBatch][8192];
++};
++#endif
++
++inline bool engram_batch_read(int fd, const EngramRead* rows, int count, size_t bytes, size_t align) {
++  if (fd < 0 || count < 2 || count > kEngramBatch || bytes > 4096 || !align || align > 4096 ||
++      (align & (align - 1)) != 0) return false;
++#if defined(__linux__) && defined(SYS_io_setup) && defined(SYS_io_submit) && defined(SYS_io_getevents) && defined(SYS_io_destroy)
++  static thread_local std::unique_ptr<EngramReadQueue> queue(new (std::nothrow) EngramReadQueue);
++  return queue && queue->read(fd, rows, count, bytes, align);
++#else
++  (void)rows;
++  return false;
++#endif
++}
++
++// Ask the mounted filesystem once per table. A 256-byte payload often
++// needs just one sector. Retain the old 4 KiB reads on unknown filesystems.
++inline size_t engram_io_alignment(int fd) {
++#if defined(__linux__) && defined(STATX_DIOALIGN) && defined(AT_EMPTY_PATH)
++  struct statx info {};
++  if (fd >= 0 && ::statx(fd, "", AT_EMPTY_PATH, STATX_DIOALIGN, &info) == 0 &&
++      (info.stx_mask & STATX_DIOALIGN) != 0 && info.stx_dio_mem_align <= 4096) {
++    const auto a = info.stx_dio_offset_align;
++    if (a >= 512 && a <= 4096 && (a & (a - 1)) == 0) return a;
++  }
++#else
++  (void)fd;
++#endif
++  return 4096;
++}
++
++inline bool engram_pread_small(int direct_fd, int fallback_fd, size_t file_len, void* dst, size_t n,
++                               uint64_t off, size_t alignment = 4096) {
++  if (off > file_len || n > file_len - off) return false;
 +  if (direct_fd >= 0 && n <= 4096) {
-+    constexpr uint64_t kAlign = 4096;
++    const uint64_t kAlign = alignment;
 +    const uint64_t aligned_off = off & ~(kAlign - 1);
 +    const uint64_t delta = off - aligned_off;
 +    const uint64_t aligned_end = (off + n + kAlign - 1) & ~(kAlign - 1);
 +    const size_t aligned_len = static_cast<size_t>(aligned_end - aligned_off);
-+    if (aligned_len <= 2 * kAlign && off + n <= file_len) {
-+      alignas(4096) uint8_t bounce[2 * kAlign];
++    if (aligned_len <= 8192) {
++      alignas(4096) uint8_t bounce[8192];
 +      ssize_t r = -1;
 +      do {
 +        r = ::pread(direct_fd, bounce, aligned_len, static_cast<off_t>(aligned_off));
@@ -15294,7 +15464,7 @@ index 7800c127..c1fb31bb 100644
    uint16_t* e_ = nullptr;         // device [max_tokens, rows_local * head_dim]
    uint16_t* kv_ = nullptr;        // device [max_tokens, (hc + 1) * hidden]
 diff --git a/src/models/dsv41/loader.cpp b/src/models/dsv41/loader.cpp
-index 6bd919a6..7bc1e9b4 100644
+index 6bd919a6..e5592546 100644
 --- a/src/models/dsv41/loader.cpp
 +++ b/src/models/dsv41/loader.cpp
 @@ -12,7 +12,9 @@
@@ -15413,7 +15583,7 @@ index 6bd919a6..7bc1e9b4 100644
      throw std::runtime_error("Dsv41EngramTableMmap: fstat " + path);
    }
    len_ = static_cast<size_t>(st.st_size);
-@@ -912,11 +986,20 @@ Dsv41EngramTableMmap::Dsv41EngramTableMmap(const std::string& path, uint64_t pay
+@@ -912,11 +986,21 @@ Dsv41EngramTableMmap::Dsv41EngramTableMmap(const std::string& path, uint64_t pay
    const uint64_t send = scale_begin + static_cast<uint64_t>(rows) * (head_dim / 32);
    if (pend > len_ || send > len_) {
      ::close(fd_);
@@ -15422,6 +15592,7 @@ index 6bd919a6..7bc1e9b4 100644
    }
 +#ifdef O_DIRECT
 +  direct_fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
++  io_alignment_ = engram_io_alignment(direct_fd_);
 +#endif
    void* map = mmap(nullptr, len_, PROT_READ, MAP_SHARED, fd_, 0);
    if (map == MAP_FAILED) {
@@ -15434,7 +15605,7 @@ index 6bd919a6..7bc1e9b4 100644
      throw std::runtime_error("Dsv41EngramTableMmap: mmap " + path);
    }
    base_ = static_cast<uint8_t*>(map);
-@@ -925,7 +1008,9 @@ Dsv41EngramTableMmap::Dsv41EngramTableMmap(const std::string& path, uint64_t pay
+@@ -925,7 +1009,9 @@ Dsv41EngramTableMmap::Dsv41EngramTableMmap(const std::string& path, uint64_t pay
  }
  
  Dsv41EngramTableMmap::~Dsv41EngramTableMmap() {
@@ -15444,7 +15615,7 @@ index 6bd919a6..7bc1e9b4 100644
    if (fd_ >= 0) ::close(fd_);
  }
  
-@@ -941,45 +1026,216 @@ const uint8_t* Dsv41EngramTableMmap::scale_row(int64_t row) const {
+@@ -941,45 +1027,186 @@ const uint8_t* Dsv41EngramTableMmap::scale_row(int64_t row) const {
    return base_ + scale_begin_ + static_cast<size_t>(row) * (head_dim_ / 32);
  }
  
@@ -15470,7 +15641,7 @@ index 6bd919a6..7bc1e9b4 100644
 +void Dsv41EngramTableMmap::read_payload_io(int64_t row, uint8_t* dst) const {
 +  const uint64_t off = payload_begin_ + static_cast<uint64_t>(row) * static_cast<uint64_t>(head_dim_);
 +  const int dfd = use_direct_io_ ? direct_fd_ : -1;
-+  if (!engram_pread_small(dfd, fd_, len_, dst, static_cast<size_t>(head_dim_), off))
++  if (!engram_pread_small(dfd, fd_, len_, dst, static_cast<size_t>(head_dim_), off, io_alignment_))
 +    throw std::runtime_error("Dsv41EngramTableMmap: pread payload failed for row " + std::to_string(row));
 +}
 +
@@ -15478,31 +15649,8 @@ index 6bd919a6..7bc1e9b4 100644
 +  const size_t sb = static_cast<size_t>(head_dim_ / 32);
 +  const uint64_t off = scale_begin_ + static_cast<uint64_t>(row) * static_cast<uint64_t>(sb);
 +  const int dfd = use_direct_io_ ? direct_fd_ : -1;
-+  if (!engram_pread_small(dfd, fd_, len_, dst, sb, off))
++  if (!engram_pread_small(dfd, fd_, len_, dst, sb, off, io_alignment_))
 +    throw std::runtime_error("Dsv41EngramTableMmap: pread scale failed for row " + std::to_string(row));
-+}
-+
-+void Dsv41EngramTableMmap::gather_row_uncached(int64_t row, uint8_t* dst, uint64_t& hits, uint64_t& misses) const {
-+  if (row < 0 || row >= rows_)
-+    throw std::out_of_range("Dsv41EngramTableMmap: row " + std::to_string(row) + " outside the table");
-+  const EngramHotRowCache* cache = payload_cache_.get();
-+  if (cache != nullptr && cache->enabled()) {
-+    const uint64_t key = EngramHotRowCache::make_key(table_id_, row);
-+    if (cache->lookup(key, dst)) {
-+      ++hits;
-+    } else {
-+      read_payload_io(row, dst);
-+      cache->insert(key, dst);
-+      ++misses;
-+    }
-+  } else {
-+    read_payload_io(row, dst);
-+    ++misses;
-+  }
-+  uint8_t* scale_dst = dst + head_dim_;
-+  if (!pinned_scales_.lookup(row, scale_dst)) {
-+    read_scale_io(row, scale_dst);
-+  }
 +}
 +
 +void Dsv41EngramTableMmap::prefetch_single_row(int64_t row) const {
@@ -15513,7 +15661,7 @@ index 6bd919a6..7bc1e9b4 100644
 +  uint8_t buf[EngramHotRowCache::kMaxPayloadBytes];
 +  const uint64_t off = payload_begin_ + static_cast<uint64_t>(row) * static_cast<uint64_t>(head_dim_);
 +  const int dfd = use_direct_io_ ? direct_fd_ : -1;
-+  if (engram_pread_small(dfd, fd_, len_, buf, static_cast<size_t>(head_dim_), off)) {
++  if (engram_pread_small(dfd, fd_, len_, buf, static_cast<size_t>(head_dim_), off, io_alignment_)) {
 +    cache->insert(key, buf);
 +  }
 +}
@@ -15532,76 +15680,67 @@ index 6bd919a6..7bc1e9b4 100644
 +  const EngramHotRowCache* cache = payload_cache_.get();
 +  const bool cache_on = cache != nullptr && cache->enabled();
 +
-+  // Decode fast path (small batches, <= 128 rows): probe Tier 2 RAM cache and
-+  // Tier 1 pinned scales inline on the calling thread first (~1 us when hot),
-+  // then dispatch ONLY actual misses concurrently across the persistent pool.
-+  constexpr int64_t kDecodeInlineLimit = 128;
-+  if (total <= kDecodeInlineLimit) {
-+    struct MissItem {
-+      int64_t pair;
-+      int64_t row;
-+      uint8_t flags;  // bit 0: need payload, bit 1: need scale
-+    };
-+    MissItem misses[kDecodeInlineLimit];
-+    int n_misses = 0;
-+    uint64_t local_hits = 0;
-+    for (int64_t pair = 0; pair < total; ++pair) {
-+      const int64_t t = pair / rows_local, j = pair - t * rows_local;
-+      const int64_t id = static_cast<int64_t>(ids[t * ids_stride + sel[j]]);
-+      if (id < 0 || id >= rows_)
-+        throw std::out_of_range("Dsv41EngramTableMmap: row " + std::to_string(id) + " outside the table");
-+      uint8_t* d = dst + static_cast<size_t>(pair) * rb;
-+      uint8_t flags = 0;
-+      if (cache_on && cache->lookup(EngramHotRowCache::make_key(table_id_, id), d)) {
-+        ++local_hits;
-+      } else {
-+        flags |= 1u;
-+      }
-+      if (!pinned_scales_.lookup(id, d + head_dim_)) {
-+        flags |= 2u;
-+      }
-+      if (flags != 0) misses[n_misses++] = {pair, id, flags};
-+    }
-+    if (local_hits > 0) cache_hits_.fetch_add(local_hits, std::memory_order_relaxed);
-+    if (n_misses == 0) return;
-+    cache_misses_.fetch_add(static_cast<uint64_t>(n_misses), std::memory_order_relaxed);
-+    auto resolve_miss = [&](int64_t lo, int64_t hi) {
-+      for (int64_t m = lo; m < hi; ++m) {
-+        const MissItem& it = misses[m];
-+        uint8_t* d = dst + static_cast<size_t>(it.pair) * rb;
-+        if (it.flags & 1u) {
-+          read_payload_io(it.row, d);
-+          if (cache_on) cache->insert(EngramHotRowCache::make_key(table_id_, it.row), d);
-+        }
-+        if (it.flags & 2u) {
-+          read_scale_io(it.row, d + head_dim_);
-+        }
-+      }
-+    };
-+    if (n_misses >= 2 && runtime_ != nullptr) {
-+      runtime_->parallel_for(n_misses, 1, n_misses, resolve_miss);
-+    } else {
-+      resolve_miss(0, n_misses);
-+    }
-+    return;
-+  }
-+
-+  // Prefill path (> 128 rows): zero madvise() syscalls, dynamic-chunked
-+  // parallel Tier 1/2 lookup + O_DIRECT pread across the persistent 16-thread
-+  // worker pool (prevents stragglers when cache misses are non-uniform).
++  // Preserve destination order even when the NVMe completions arrive out
++  // of order. Look up hot rows inline, then batch just the missing payloads.
++  constexpr int kInline = 128;
 +  auto copy_chunk = [&](int64_t lo, int64_t hi) {
-+    uint64_t local_hits = 0, local_misses = 0;
++    struct Miss {
++      int64_t row;
++      uint8_t* dst;
++      bool payload, scale;
++    };
++    Miss misses[kInline];
++    int pending = 0;
++    uint64_t hits = 0;
      for (int64_t pair = lo; pair < hi; ++pair) {
        const int64_t t = pair / rows_local, j = pair - t * rows_local;
 -      const int32_t id = ids[t * ids_stride + sel[j]];
-+      const int64_t id = static_cast<int64_t>(ids[t * ids_stride + sel[j]]);
++      const int64_t id = ids[t * ids_stride + sel[j]];
++      if (id < 0 || id >= rows_)
++        throw std::out_of_range("Dsv41EngramTableMmap: row " + std::to_string(id) + " outside the table");
        uint8_t* d = dst + static_cast<size_t>(pair) * rb;
 -      std::memcpy(d, payload_row(id), static_cast<size_t>(head_dim_));
 -      std::memcpy(d + head_dim_, scale_row(id), sb);
-+      gather_row_uncached(id, d, local_hits, local_misses);
++      const bool hit = cache_on && cache->lookup(EngramHotRowCache::make_key(table_id_, id), d);
++      const bool scale = !pinned_scales_.lookup(id, d + head_dim_);
++      hits += hit;
++      if (!hit || scale) misses[pending++] = {id, d, !hit, scale};
++    }
++    if (hits) cache_hits_.fetch_add(hits, std::memory_order_relaxed);
++    if (!pending) return;
++    cache_misses_.fetch_add(pending, std::memory_order_relaxed);
++    auto resolve = [&](int64_t first, int64_t last) {
++      for (int64_t i = first; i < last; ++i) {
++        const Miss& m = misses[i];
++        if (m.payload) {
++          read_payload_io(m.row, m.dst);
++          if (cache_on) cache->insert(EngramHotRowCache::make_key(table_id_, m.row), m.dst);
++        }
++        if (m.scale) read_scale_io(m.row, m.dst + head_dim_);
++      }
++    };
++    for (int start = 0; start < pending; start += kEngramBatch) {
++      const int end = std::min(start + kEngramBatch, pending);
++      EngramRead jobs[kEngramBatch];
++      int count = 0;
++      for (int i = start; i < end; ++i) {
++        const Miss& m = misses[i];
++        if (m.payload) jobs[count++] = {payload_begin_ + static_cast<uint64_t>(m.row) * head_dim_, m.dst};
++      }
++      if (use_direct_io_ && engram_batch_read(direct_fd_, jobs, count, head_dim_, io_alignment_)) {
++        for (int i = start; i < end; ++i) {
++          const Miss& m = misses[i];
++          if (cache_on && m.payload) cache->insert(EngramHotRowCache::make_key(table_id_, m.row), m.dst);
++          if (m.scale) read_scale_io(m.row, m.dst + head_dim_);
++        }
++      } else if (total <= kInline && runtime_ && end - start > 1) {
++        // Only the inline caller can dispatch work to the existing pool.
++        runtime_->parallel_for(end - start, 1, end - start,
++                               [&](int64_t a, int64_t b) { resolve(start + a, start + b); });
++      } else {
++        resolve(start, end);
++      }
      }
-+    if (local_hits > 0) cache_hits_.fetch_add(local_hits, std::memory_order_relaxed);
-+    if (local_misses > 0) cache_misses_.fetch_add(local_misses, std::memory_order_relaxed);
    };
 -  // Every row's pages asked for up front (the faults in flight together),
 -  // then the copies: a decode step's few dozen rows in one thread, a
@@ -15612,10 +15751,12 @@ index 6bd919a6..7bc1e9b4 100644
 -    for (const uint8_t* p : {payload_row(id), scale_row(id)}) {
 -      const uintptr_t page = reinterpret_cast<uintptr_t>(p) & ~uintptr_t{4095};
 -      madvise(reinterpret_cast<void*>(page), 4096 + static_cast<size_t>(head_dim_), MADV_WILLNEED);
-+  if (runtime_ != nullptr) {
-+    runtime_->parallel_for(total, 32, runtime_->num_workers(), copy_chunk);
-+  } else {
++  if (total <= kInline) {
 +    copy_chunk(0, total);
++  } else if (runtime_ && runtime_->num_workers() > 1) {
++    runtime_->parallel_for(total, kEngramBatch, runtime_->num_workers(), copy_chunk);
++  } else {
++    for (int64_t i = 0; i < total; i += kEngramBatch) copy_chunk(i, std::min(total, i + kEngramBatch));
 +  }
 +}
 +
@@ -15686,7 +15827,7 @@ index 6bd919a6..7bc1e9b4 100644
  }
  
  // ---------------------------------------------------------------------------
-@@ -1014,6 +1270,7 @@ const Dsv41EngramTables& Dsv41LayerStream::load_engram_tables() {
+@@ -1014,6 +1241,7 @@ const Dsv41EngramTables& Dsv41LayerStream::load_engram_tables() {
      for (int hl = 0; hl < engram_.heads_local; ++hl)
        engram_.sel.push_back(n * engram_.heads + engram_.head_begin + hl);
    engram_.tables.clear();
@@ -15694,7 +15835,7 @@ index 6bd919a6..7bc1e9b4 100644
    for (size_t i = 0; i < cfg_.engram_layer_ids.size(); ++i) {
      const std::string p = dsv41_layer_prefix(cfg_, cfg_.engram_layer_ids[i]) + "engram.embed.";
      auto it_w = tensors_.find(p + "weight");
-@@ -1027,8 +1284,10 @@ const Dsv41EngramTables& Dsv41LayerStream::load_engram_tables() {
+@@ -1027,8 +1255,10 @@ const Dsv41EngramTables& Dsv41LayerStream::load_engram_tables() {
        throw std::runtime_error("dsv41 loader: an Engram table's payload and scales must share a shard");
      if (tw.shape.size() != 2 || tw.shape[1] != cfg_.engram_head_dim || tw.shape[0] != cfg_.engram_num_embeddings[i])
        throw std::runtime_error("dsv41 loader: Engram table geometry mismatch on " + tw.name);
@@ -15707,7 +15848,7 @@ index 6bd919a6..7bc1e9b4 100644
    }
    engram_loaded_ = true;
    DGPP_LOG_INFO("dsv41 loader: rank {} Engram tables mmap'ed from the checkpoint ({} tables, {:.2f} GiB mapped, "
-@@ -1038,4 +1297,10 @@ const Dsv41EngramTables& Dsv41LayerStream::load_engram_tables() {
+@@ -1038,4 +1268,10 @@ const Dsv41EngramTables& Dsv41LayerStream::load_engram_tables() {
    return engram_;
  }
  
@@ -15719,7 +15860,7 @@ index 6bd919a6..7bc1e9b4 100644
 +
  }  // namespace dgpp
 diff --git a/src/models/dsv41/loader.hpp b/src/models/dsv41/loader.hpp
-index b1ebab05..eab770e8 100644
+index b1ebab05..9f8cedce 100644
 --- a/src/models/dsv41/loader.hpp
 +++ b/src/models/dsv41/loader.hpp
 @@ -43,6 +43,8 @@
@@ -15765,10 +15906,10 @@ index b1ebab05..eab770e8 100644
   private:
 +  void read_payload_io(int64_t row, uint8_t* dst) const;
 +  void read_scale_io(int64_t row, uint8_t* dst) const;
-+  void gather_row_uncached(int64_t row, uint8_t* dst, uint64_t& hits, uint64_t& misses) const;
 +
    int fd_ = -1;
 +  int direct_fd_ = -1;
++  size_t io_alignment_ = 4096;
    uint8_t* base_ = nullptr;
    size_t len_ = 0;
    uint64_t payload_begin_ = 0;
@@ -16499,7 +16640,7 @@ index 8ae396d9..1be52b81 100644
 +
  }  // namespace dgpp
 diff --git a/src/models/ergo/forward.cpp b/src/models/ergo/forward.cpp
-index 095595de..c8929555 100644
+index 095595de..38ae7d70 100644
 --- a/src/models/ergo/forward.cpp
 +++ b/src/models/ergo/forward.cpp
 @@ -1,6 +1,7 @@
@@ -17141,7 +17282,7 @@ index 095595de..c8929555 100644
    // The other ranks' tokens stay zero here, so the fold of y_ adds zeros to
    // the owner's row: every rank ends with every token's row.
    DGPP_CUDA_OK(cudaMemsetAsync(y_, 0, static_cast<size_t>(T) * H * sizeof(uint16_t), stream_));
-@@ -519,6 +786,197 @@ bool ErgoModel::fold_routes_owned(const ErgoMoeResident& w, uint16_t* routes, in
+@@ -519,6 +786,202 @@ bool ErgoModel::fold_routes_owned(const ErgoMoeResident& w, uint16_t* routes, in
    return true;
  }
  
@@ -17300,12 +17441,17 @@ index 095595de..c8929555 100644
 +  ergo_sparse_pack(act_wire_, act_units, routes_, packet_units, packet_map_.units, squares_, max_tokens_, tokens,
 +                   rank_, stream_);
 +  fold(squares_, 1, 8, false);
-+  uint16_t overflow = 0;
-+  DGPP_CUDA_OK(cudaMemcpyAsync(&overflow, squares_, sizeof(overflow), cudaMemcpyDeviceToHost, stream_));
++  uint16_t flags[8] = {};
++  DGPP_CUDA_OK(cudaMemcpyAsync(flags, squares_, sizeof(flags), cudaMemcpyDeviceToHost, stream_));
 +  DGPP_CUDA_OK(cudaStreamSynchronize(stream_));
-+  if (overflow != 0) return false;
-+  gather(routes_, packet_map_, kErgoPacketElems, groups, false);
-+  ergo_sparse_unpack(routes_, packet_units, act_wire_, act_units, max_tokens_, tokens, rank_, stream_);
++  if (flags[0] != 0) return false;
++  // The existing overflow reduction is also the width consensus. Move
++  // the base so our already-packed local prefix stays at rank * width.
++  // rank * (full - width) + world * width never exceeds world * full.
++  const int width = packet_units ? kErgoPacketElems : ergo_packet_width(flags);
++  uint16_t* buf = routes_ + static_cast<size_t>(rank_) * groups * (kErgoPacketElems - width);
++  gather(buf, packet_map_, width, groups, false);
++  ergo_sparse_unpack(buf, packet_units, act_wire_, act_units, max_tokens_, tokens, rank_, width, stream_);
 +  return true;
 +}
 +
@@ -17339,7 +17485,7 @@ index 095595de..c8929555 100644
  // ---------------------------------------------------------------------------
  // The boundary prefetch windows (bit-identical on or off).
  // ---------------------------------------------------------------------------
-@@ -551,7 +1009,7 @@ void ErgoModel::fill_layer_windows(const ErgoLayerResident& r, ErgoAttnWindows&
+@@ -551,7 +1014,7 @@ void ErgoModel::fill_layer_windows(const ErgoLayerResident& r, ErgoAttnWindows&
    w.beside_attention.add(o.suh, o.suh_bytes());
    w.beside_attention.add(o.svh, o.svh_bytes());
    w.beside_attention.budget = o.tiles_bytes() - first + o.suh_bytes() + o.svh_bytes();
@@ -17348,7 +17494,7 @@ index 095595de..c8929555 100644
    if (r.moe) {
      const size_t router_bytes = static_cast<size_t>(cfg_.num_experts) * H * 2;
      const size_t bias_bytes = static_cast<size_t>(cfg_.num_experts) * 4;
-@@ -559,6 +1017,12 @@ void ErgoModel::fill_layer_windows(const ErgoLayerResident& r, ErgoAttnWindows&
+@@ -559,6 +1022,12 @@ void ErgoModel::fill_layer_windows(const ErgoLayerResident& r, ErgoAttnWindows&
      w.beside_output.add(r.moe_w.router_bias, bias_bytes);
      w.beside_output.budget = router_bytes + bias_bytes;
      matrix(w.beside_output, r.moe_w.shared_up);
@@ -17361,7 +17507,7 @@ index 095595de..c8929555 100644
    } else {
      matrix(w.beside_output, r.dense.up);
    }
-@@ -584,14 +1048,21 @@ void ErgoModel::prefetch_ffn_side(const ErgoLayerResident& r) {
+@@ -584,14 +1053,21 @@ void ErgoModel::prefetch_ffn_side(const ErgoLayerResident& r) {
    if (r.moe) {
      const ErgoMoeResident& m = r.moe_w;
      const size_t router_bytes = static_cast<size_t>(cfg_.num_experts) * H * 2;
@@ -17388,7 +17534,7 @@ index 095595de..c8929555 100644
      prefetch_matrix(r.dense.up);
    }
  }
-@@ -603,7 +1074,7 @@ void ErgoModel::prefetch_attention_side(int layer) {
+@@ -603,7 +1079,7 @@ void ErgoModel::prefetch_attention_side(int layer) {
    if (!prefetch_.enabled()) return;
    const size_t H = static_cast<size_t>(cfg_.hidden_size);
    if (layer >= cfg_.num_hidden_layers) {
@@ -17397,7 +17543,7 @@ index 095595de..c8929555 100644
      prefetch_.add(globals_.final_norm, H * 4);
      prefetch_matrix(globals_.lm_head);
      return;
-@@ -614,7 +1085,7 @@ void ErgoModel::prefetch_attention_side(int layer) {
+@@ -614,7 +1090,7 @@ void ErgoModel::prefetch_attention_side(int layer) {
    // the output projection has a window beside that projection.
    const size_t through_qkv = 8 * H * 4 + r.attn.qkv.tiles_bytes() + r.attn.qkv.suh_bytes() + r.attn.qkv.svh_bytes();
    prefetch_.open_window(stream_, layer_windows_ ? std::min(prefetch_window_bytes_, through_qkv) : prefetch_window_bytes_,
@@ -17406,7 +17552,7 @@ index 095595de..c8929555 100644
    prefetch_.add(r.attention_norm, H * 4);
    prefetch_.add(r.post_attention_norm, H * 4);
    prefetch_.add(r.ffn_norm, H * 4);
-@@ -660,7 +1131,7 @@ void ErgoModel::accumulate_draft_tap(int completed_layer, int rows, bool capture
+@@ -660,7 +1136,7 @@ void ErgoModel::accumulate_draft_tap(int completed_layer, int rows, bool capture
    const size_t fc_elems = static_cast<size_t>(FR) * H;
    if (!dw.x.fc.empty()) {
      launch_exl3_gemm_f32(x_, static_cast<size_t>(H), dw.x.fc[static_cast<size_t>(tap)], df_.tap_gemm_out(), rows, FR, H,
@@ -17415,7 +17561,7 @@ index 095595de..c8929555 100644
    } else if (dw.fc_fp8 != nullptr) {
      const size_t block_scales = static_cast<size_t>(FR / 128) * (H / 128);
      launch_mma_gemv_fp8_f32(x_, static_cast<size_t>(H), dw.fc_fp8 + static_cast<size_t>(tap) * fc_elems,
-@@ -733,17 +1204,79 @@ void ErgoModel::enqueue_layer(const ErgoLayerResident& r, int T, const WalkRows&
+@@ -733,17 +1209,79 @@ void ErgoModel::enqueue_layer(const ErgoLayerResident& r, int T, const WalkRows&
      attn_->enqueue(r.attn, x_ + offset, count, arows, cache, rope_ + static_cast<size_t>(row0) * kErgoHeadDim,
                     attn_out + offset, stream_, windowed ? &windows : nullptr);
    };
@@ -17506,7 +17652,7 @@ index 095595de..c8929555 100644
    const uint16_t* branch = nullptr;
    if (!r.moe) {
      uint16_t* ffn_out = stage(y_, T, H, rows.capture);
-@@ -752,24 +1285,45 @@ void ErgoModel::enqueue_layer(const ErgoLayerResident& r, int T, const WalkRows&
+@@ -752,24 +1290,45 @@ void ErgoModel::enqueue_layer(const ErgoLayerResident& r, int T, const WalkRows&
      fold(ffn_out, T, H, rows.capture);  // the down projection's partial
      branch = ffn_out;
    } else {
@@ -17566,7 +17712,7 @@ index 095595de..c8929555 100644
    }
    ergo_branch_merge(branch, static_cast<size_t>(H), r.post_ffn_norm, r.ffn_gate.branch, r.ffn_gate.residual, resid_,
                      T, H, eps, stream_);
-@@ -800,12 +1354,20 @@ ErgoModel::Outputs ErgoModel::run_rows(const RowRun& run) {
+@@ -800,12 +1359,20 @@ ErgoModel::Outputs ErgoModel::run_rows(const RowRun& run) {
    rows.pos = in.pos;
    rows.decode = run.decode;
    rows.capture = run.capture;
@@ -17592,7 +17738,7 @@ index 095595de..c8929555 100644
    capturing_states_ = run.capture_layers;
    if (run.capture_layers) {
      captured_states_.clear();
-@@ -814,10 +1376,12 @@ ErgoModel::Outputs ErgoModel::run_rows(const RowRun& run) {
+@@ -814,10 +1381,12 @@ ErgoModel::Outputs ErgoModel::run_rows(const RowRun& run) {
      capture_state(embedded, T);
      captured_embedding_ = std::move(embedded[0]);
    }
@@ -17606,7 +17752,7 @@ index 095595de..c8929555 100644
      const bool traced = r.moe && !run.capture && (run.capture_layers || trace_routes_);
      const size_t slot = r.moe ? static_cast<size_t>(cfg_.moe_ordinal(layer)) * static_cast<size_t>(max_tokens_) * K : 0;
      if (traced) {
-@@ -838,7 +1402,7 @@ ErgoModel::Outputs ErgoModel::run_rows(const RowRun& run) {
+@@ -838,7 +1407,7 @@ ErgoModel::Outputs ErgoModel::run_rows(const RowRun& run) {
                           logits_ + static_cast<size_t>(output_row) * V, n, V, H, static_cast<size_t>(V), stream_,
                           gw_.ws, gw_.bytes);
    });
@@ -17615,7 +17761,7 @@ index 095595de..c8929555 100644
    if (run.decode) prefetch_.join(stream_);
    if (!run.capture && boundary_) boundary_->settle();
    out = finish_run(run, std::move(out), packed_logits);
-@@ -893,4 +1457,42 @@ void ErgoModel::graph_prepare() {
+@@ -893,4 +1462,42 @@ void ErgoModel::graph_prepare() {
    DGPP_CUDA_OK(cudaStreamSynchronize(stream_));
  }
  
@@ -27799,7 +27945,7 @@ index cfa2d978..ce8951d8 100644
    // The deepest live entry whose position is one of `cuts` (all < the
    // prompt's length) and whose ids equal the prompt's first `position`
 diff --git a/src/sched/scheduler.cpp b/src/sched/scheduler.cpp
-index eccc5885..61155d04 100644
+index eccc5885..a4edcf0b 100644
 --- a/src/sched/scheduler.cpp
 +++ b/src/sched/scheduler.cpp
 @@ -256,15 +256,48 @@ void Scheduler::grow_reservations() {
@@ -27860,7 +28006,29 @@ index eccc5885..61155d04 100644
    }
  }
  
-@@ -428,6 +461,89 @@ bool Scheduler::evict_to_fit(const Request& r, int64_t& free_blocks) {
+@@ -339,6 +372,21 @@ Scheduler::PrefixPlan Scheduler::plan_prefix(const Request& r) const {
+       break;
+     }
+   }
++  // A short system message leaves the head slot unused. For a long
++  // speculative prefill whose next turn may edit the last word, retain the
++  // document cut as the shared head and also keep the final complete chunk.
++  // Both are existing chunk boundaries. Never evict to make room for this.
++  if (policy_.prefix_head_snapshots && plan.head_snap_position == 0 &&
++      plan.body_snap_position > 0 && plan.attach_position == 0 && cache_.free_slots() >= 3 &&
++      prefix_info_.prefill_lookahead && !prefix_info_.attach_within && r.spec.images.empty()) {
++    const int64_t last = n / chunk * chunk;
++    const int64_t block = prefix_info_.block_tokens;
++    if (last > plan.body_snap_position && last < plan.snap_position && block > 0 &&
++        last % block == 0 && last % align == 0 && plan.snap_position - last >= chunk / 2) {
++      plan.head_snap_position = plan.body_snap_position;
++      plan.body_snap_position = last;
++    }
++  }
+   // The cold tier (issue #26): a disk entry deeper than what memory offers
+   // is worth a restore first; one at the same cut is the memory entry's
+   // own copy (or a duplicate the memory index would refuse).
+@@ -428,6 +476,89 @@ bool Scheduler::evict_to_fit(const Request& r, int64_t& free_blocks) {
    }
  }
  
@@ -27950,7 +28118,7 @@ index eccc5885..61155d04 100644
  int Scheduler::next_admissible() {
    for (size_t i = 0; i < requests_.size(); ++i) {
      if (requests_[i].state != State::kQueued) continue;
-@@ -435,6 +551,15 @@ int Scheduler::next_admissible() {
+@@ -435,6 +566,15 @@ int Scheduler::next_admissible() {
      // (issue #26) stands aside until the op's commit lands, as does one whose
      // restore an op in flight blocks (start_restores decided at the tick's top).
      if (requests_[i].restore_op != 0 || requests_[i].restore_blocked) continue;
@@ -27966,7 +28134,7 @@ index eccc5885..61155d04 100644
      // No head-of-line blocking: the OLDEST request that FITS admits. A
      // large deferred request must not dam the queue behind it — the
      // starvation it could suffer under an unbounded small-request stream
-@@ -611,6 +736,9 @@ const Scheduler::Result* Scheduler::find(const std::string& id) const {
+@@ -611,6 +751,9 @@ const Scheduler::Result* Scheduler::find(const std::string& id) const {
  
  int Scheduler::admit_prepare(int arrival) {
    Request& r = requests_[static_cast<size_t>(arrival)];
@@ -27976,7 +28144,7 @@ index eccc5885..61155d04 100644
    const int slot = free_slot();
    if (slot < 0)
      throw std::logic_error("Scheduler: admit without a free slot");
-@@ -620,6 +748,7 @@ int Scheduler::admit_prepare(int arrival) {
+@@ -620,6 +763,7 @@ int Scheduler::admit_prepare(int arrival) {
    engine_->configure_logprobs(slot, r.spec.logprobs);
    engine_->configure_constraint(slot, r.spec.grammar);
    engine_->configure_logit_bias(slot, r.spec.logit_bias);
@@ -27984,7 +28152,7 @@ index eccc5885..61155d04 100644
    // The slot is taken for the group's other members' free_slot() scans.
    slots_[static_cast<size_t>(slot)] = arrival;
    engine_->prefill_monitor()->begin(slot, r.spec.id, static_cast<int64_t>(r.spec.prompt.size()));
-@@ -666,7 +795,7 @@ std::vector<int> Scheduler::admissible_group(int first, int64_t budget) {
+@@ -666,7 +810,7 @@ std::vector<int> Scheduler::admissible_group(int first, int64_t budget) {
    return group;
  }
  
@@ -27993,7 +28161,7 @@ index eccc5885..61155d04 100644
    if (arrivals.size() < 2) throw std::logic_error("Scheduler: a group admission of fewer than two");
    std::vector<int> slots;
    std::vector<const std::vector<int64_t>*> prompts;
-@@ -678,6 +807,22 @@ void Scheduler::admit_group(const std::vector<int>& arrivals) {
+@@ -678,6 +822,22 @@ void Scheduler::admit_group(const std::vector<int>& arrivals) {
    std::vector<int32_t> tokens;
    try {
      tokens = engine_->prefill_group(slots, prompts);
@@ -28016,7 +28184,7 @@ index eccc5885..61155d04 100644
    } catch (...) {
      for (const int slot : slots) {
        slots_[static_cast<size_t>(slot)] = -1;
-@@ -692,207 +837,307 @@ void Scheduler::admit_group(const std::vector<int>& arrivals) {
+@@ -692,207 +852,307 @@ void Scheduler::admit_group(const std::vector<int>& arrivals) {
      throw std::runtime_error("Scheduler: the engine's group prefill returned " + std::to_string(tokens.size()) +
                               " tokens for " + std::to_string(arrivals.size()) + " requests");
    prefill_ms_ += prefill_ms;  // one physical group, not one execution per member
@@ -28491,7 +28659,7 @@ index eccc5885..61155d04 100644
  }
  
  void Scheduler::advance_prefill(int arrival, int64_t budget) {
-@@ -910,28 +1155,56 @@ void Scheduler::advance_prefill(int arrival, int64_t budget) {
+@@ -910,28 +1170,56 @@ void Scheduler::advance_prefill(int arrival, int64_t budget) {
    if (!decoders.empty() && engine_->can_mix_prefill(r.slot, slots)) {
      rolling_snapshots();
      const auto started = std::chrono::steady_clock::now();
@@ -28565,7 +28733,7 @@ index eccc5885..61155d04 100644
  }
  
  void Scheduler::advance_prefill_group(const std::vector<int>& arrivals, const std::vector<int64_t>& budgets) {
-@@ -997,14 +1270,25 @@ void Scheduler::apply_prefill_progress(int arrival, const SchedulerEngine::Prefi
+@@ -997,14 +1285,25 @@ void Scheduler::apply_prefill_progress(int arrival, const SchedulerEngine::Prefi
    if (r.prefill_computed > expected || progress.first_token < -1 ||
        (r.prefill_computed == expected && progress.first_token < 0))
      throw std::runtime_error("Scheduler: invalid prefill completion progress");
@@ -28594,7 +28762,7 @@ index eccc5885..61155d04 100644
    finish_prefill_snapshot(r, r.prefill_body_slot, r.prefill_body_position,
                            progress.body_snap_taken);
    r.prefill_body_slot = -1;
-@@ -1039,9 +1323,10 @@ bool Scheduler::admit_fitting(int64_t& tick_cap, int64_t budget, bool first_pref
+@@ -1039,9 +1338,10 @@ bool Scheduler::admit_fitting(int64_t& tick_cap, int64_t budget, bool first_pref
      // chunk) only when the caller allows new chunked starts, and always
      // ends the admit loop — chunked read-ins stay one at a time.
      if (!first_prefill) return false;
@@ -28608,7 +28776,7 @@ index eccc5885..61155d04 100644
      return true;
    }
    // The prospective fit: a fitting one-shot past the tick's remaining cap
-@@ -1057,15 +1342,11 @@ bool Scheduler::admit_fitting(int64_t& tick_cap, int64_t budget, bool first_pref
+@@ -1057,15 +1357,11 @@ bool Scheduler::admit_fitting(int64_t& tick_cap, int64_t budget, bool first_pref
    const std::vector<int> group =
        admissible_group(first, budget > 0 ? std::min(budget, tick_cap) : budget);
    if (group.size() >= 2) {
@@ -28627,7 +28795,7 @@ index eccc5885..61155d04 100644
    return true;
  }
  
-@@ -1094,19 +1375,34 @@ void Scheduler::finish_prefill_snapshot(Request& r, int slot, int64_t position,
+@@ -1094,19 +1390,34 @@ void Scheduler::finish_prefill_snapshot(Request& r, int slot, int64_t position,
  }
  
  void Scheduler::admit_finish(int arrival, int slot, int32_t token, double prefill_ms, int64_t attached,
@@ -28668,7 +28836,7 @@ index eccc5885..61155d04 100644
    if (!resumed)
      r.admitted_at = t_prefill - std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                                      std::chrono::duration<double, std::milli>(prefill_ms));
-@@ -1117,24 +1413,6 @@ void Scheduler::admit_finish(int arrival, int slot, int32_t token, double prefil
+@@ -1117,24 +1428,6 @@ void Scheduler::admit_finish(int arrival, int slot, int32_t token, double prefil
      prompt_tokens_ += static_cast<int64_t>(r.spec.prompt.size());
      prompt_tokens_computed_ += static_cast<int64_t>(r.spec.prompt.size()) - attached;
    }
@@ -28693,7 +28861,7 @@ index eccc5885..61155d04 100644
    r.reserved_tokens = reserved;
    r.state = State::kActive;
    r.decode_epoch = ++execution_epoch_;
-@@ -1319,6 +1597,7 @@ bool Scheduler::append_token(int arrival, int32_t token,
+@@ -1319,6 +1612,7 @@ bool Scheduler::append_token(int arrival, int32_t token,
  void Scheduler::retire(int arrival, Result::Status status,
                         Result::Reason reason) {
    Request& r = requests_[static_cast<size_t>(arrival)];
@@ -28701,7 +28869,7 @@ index eccc5885..61155d04 100644
    if (r.slot >= 0) engine_->prefill_monitor()->finish(r.slot);
    if (r.state == State::kPrefilling)
      prefill_request_ms_ += std::chrono::duration<double, std::milli>(
-@@ -1363,8 +1642,12 @@ void Scheduler::retire(int arrival, Result::Status status,
+@@ -1363,8 +1657,12 @@ void Scheduler::retire(int arrival, Result::Status status,
    // end right). Without one the rolling entry stands.
    const bool tail_snapshot = r.step_tail > 0 && policy_.prefix_tail_snapshots &&
                               r.step_tail <= prefix_info_.snapshot_behind_rows;
@@ -28716,7 +28884,7 @@ index eccc5885..61155d04 100644
      const int64_t align = std::max<int64_t>(1, prefix_info_.align);
      const int64_t committed =
          static_cast<int64_t>(r.spec.prompt.size()) + r.steps_done - 1;
-@@ -1384,13 +1667,26 @@ void Scheduler::retire(int arrival, Result::Status status,
+@@ -1384,13 +1682,26 @@ void Scheduler::retire(int arrival, Result::Status status,
          r.rolling_position = -1;
          ++cache_.stats().skipped_no_block;
        } else {
@@ -28750,7 +28918,7 @@ index eccc5885..61155d04 100644
        }
      }
    }
-@@ -1399,11 +1695,11 @@ void Scheduler::retire(int arrival, Result::Status status,
+@@ -1399,11 +1710,11 @@ void Scheduler::retire(int arrival, Result::Status status,
      engine_->close(r.slot);
      slots_[static_cast<size_t>(r.slot)] = -1;
    }
@@ -28767,7 +28935,7 @@ index eccc5885..61155d04 100644
    if (r.rolling_slot >= 0) {
      const int slot = r.rolling_slot;
      const int64_t position = r.rolling_position;
-@@ -1414,7 +1710,7 @@ void Scheduler::retire(int arrival, Result::Status status,
+@@ -1414,7 +1725,7 @@ void Scheduler::retire(int arrival, Result::Status status,
          reason == Result::Reason::kCancelled && position > 0 &&
          position <= static_cast<int64_t>(r.spec.prompt.size()) + r.steps_done - 1;
      if (reason == Result::Reason::kEos || reason == Result::Reason::kSteps ||
@@ -28776,7 +28944,7 @@ index eccc5885..61155d04 100644
        std::vector<int64_t> ids(r.spec.prompt.begin(), r.spec.prompt.end());
        const int64_t gen = position - static_cast<int64_t>(r.spec.prompt.size());
        if (gen > 0)
-@@ -1437,6 +1733,12 @@ void Scheduler::retire(int arrival, Result::Status status,
+@@ -1437,6 +1748,12 @@ void Scheduler::retire(int arrival, Result::Status status,
        emit_prefix(r.spec.id, "drop", position, slot);
      }
    }
@@ -28789,7 +28957,7 @@ index eccc5885..61155d04 100644
    r.state = State::kTerminal;
    Result& res = results_[static_cast<size_t>(arrival)];
    res.status = status;
-@@ -1444,6 +1746,22 @@ void Scheduler::retire(int arrival, Result::Status status,
+@@ -1444,6 +1761,22 @@ void Scheduler::retire(int arrival, Result::Status status,
    res.slot = r.slot;
    res.steps_done = r.steps_done;
    res.generated = std::move(r.generated);
@@ -28812,7 +28980,7 @@ index eccc5885..61155d04 100644
    r.slot = -1;
    ++retired_;
    if (observer_) observer_->on_retire(r.spec.id, res);
-@@ -1496,6 +1814,7 @@ void Scheduler::release_retired(Request& r, Result& res) {
+@@ -1496,6 +1829,7 @@ void Scheduler::release_retired(Request& r, Result& res) {
    PrefixCache::Images().swap(r.cache_images);
    std::vector<int64_t>().swap(r.spec.boundaries);
    std::vector<LogitBias>().swap(r.spec.logit_bias);
@@ -28820,7 +28988,7 @@ index eccc5885..61155d04 100644
    r.spec.grammar = text::GrammarSpec{};
    std::vector<int64_t>().swap(r.cuts);
    std::vector<uint64_t>().swap(r.cut_hashes);
-@@ -1713,11 +2032,15 @@ bool Scheduler::quantum(std::optional<int64_t> adaptive_budget) {
+@@ -1713,11 +2047,15 @@ bool Scheduler::quantum(std::optional<int64_t> adaptive_budget) {
    if (group_advance) {
      int64_t readers = 0;
      int open_slots = static_cast<int>(std::count(slots_.begin(), slots_.end(), -1));
@@ -28837,7 +29005,7 @@ index eccc5885..61155d04 100644
          ++readers;
          --open_slots;
        }
-@@ -1770,6 +2093,12 @@ bool Scheduler::quantum(std::optional<int64_t> adaptive_budget) {
+@@ -1770,6 +2108,12 @@ bool Scheduler::quantum(std::optional<int64_t> adaptive_budget) {
          // ops that block it, does not begin cold: its deepest state is on
          // its way into memory.
          if (requests_[i].restore_op != 0 || requests_[i].restore_blocked) continue;
@@ -28850,7 +29018,7 @@ index eccc5885..61155d04 100644
          // Text of any size can join an early-admission walk, including
          // prompts shorter than one alignment unit. Images retain their
          // existing eligibility rules.
-@@ -1803,15 +2132,31 @@ bool Scheduler::quantum(std::optional<int64_t> adaptive_budget) {
+@@ -1803,15 +2147,31 @@ bool Scheduler::quantum(std::optional<int64_t> adaptive_budget) {
      // The constructor guarantees budget >= align > 0, so the slice is
      // nonempty and every share is a supported chunk within the total cap.
      const int64_t share = (budget / n / align) * align;
@@ -28886,7 +29054,7 @@ index eccc5885..61155d04 100644
        // One walk for all of them: the budget in aligned units, by need.
        // With more than two ticks of work outstanding the split is max-min
        // fair (a short prompt finishes and is not held behind a long one;
-@@ -2088,8 +2433,15 @@ Scheduler::Meters Scheduler::meters() const {
+@@ -2088,8 +2448,15 @@ Scheduler::Meters Scheduler::meters() const {
    return m;
  }
  
@@ -28903,7 +29071,7 @@ index eccc5885..61155d04 100644
    const int64_t align = std::max<int64_t>(1, prefix_info_.align);
    // Blocks the hops armed in this pass will take inside the step, after
    // the snapshots below have taken theirs: each arm reserves its own.
-@@ -2147,7 +2499,15 @@ void Scheduler::rolling_snapshots() {
+@@ -2147,7 +2514,15 @@ void Scheduler::rolling_snapshots() {
        ++cache_.stats().skipped_no_block;
        continue;
      }
@@ -28920,7 +29088,7 @@ index eccc5885..61155d04 100644
      r.rolling_position = committed;
      ++cache_.stats().rolling;
      cache_.note(4, static_cast<uint64_t>(committed),
-@@ -2252,6 +2612,13 @@ bool Scheduler::restore_in_flight() const {
+@@ -2252,6 +2627,13 @@ bool Scheduler::restore_in_flight() const {
    return false;
  }
  
@@ -28934,7 +29102,7 @@ index eccc5885..61155d04 100644
  void Scheduler::want_spill(int entry, const std::string& id) {
    if (!disk_.enabled()) return;
    const PrefixCache::Entry& m = cache_.entry(entry);
-@@ -2267,7 +2634,13 @@ void Scheduler::want_spill(int entry, const std::string& id) {
+@@ -2267,7 +2649,13 @@ void Scheduler::want_spill(int entry, const std::string& id) {
  
  void Scheduler::start_spills() {
    if (!disk_.enabled()) return;
@@ -32004,7 +32172,7 @@ index d41948b3..4d249c2c 100644
  DGPP_TEST(inkling2_draft_sampled_graph_tp) { check_graph<dgpp::Inkling2Model>(inkling_factory(), 29980, true); }
  DGPP_TEST(inkling2_draft_four_slot_graph_tp) {
 diff --git a/tests/cuda/ergo_kernels_test.cu b/tests/cuda/ergo_kernels_test.cu
-index 48c86c84..e93c0e28 100644
+index 48c86c84..90c99e36 100644
 --- a/tests/cuda/ergo_kernels_test.cu
 +++ b/tests/cuda/ergo_kernels_test.cu
 @@ -30,12 +30,18 @@
@@ -32073,7 +32241,7 @@ index 48c86c84..e93c0e28 100644
  void test_window() {
    Rng rng(0xE465);
    const int layers = 3, width = 256, requests = 2, ring = 24, rows = 10;
-@@ -869,10 +915,404 @@ void test_moe_rows() {
+@@ -869,10 +915,445 @@ void test_moe_rows() {
      std::printf("  widths up %d down %d shared %d: l2_rel up %.2e down %.2e, grouped == slot\n", mc.up_bits, mc.down_bits,
                  mc.shared_bits, worst_up, worst_down);
    }
@@ -32475,10 +32643,57 @@ index 48c86c84..e93c0e28 100644
 +  }
 +}
 +
++// Exercise every packet prefix, exact boundaries, a partial final group,
++// and the case where only the last rank forces a wider gather or overflow.
++void test_sparse_wire() {
++  constexpr int rows = 19, groups = 3;
++  constexpr int full = dgpp::kErgoPacketElems, stripe = dgpp::kErgoStripeElems;
++  constexpr int row_elems = dgpp::kErgoActWidth, header = 8 * (row_elems / 128) * 9;
++  constexpr int rank_elems = rows * row_elems;
++  Dev<uint16_t> packets(4 * groups * full), flags(2 * (groups + 4)), recv(4 * groups * full);
++  for (int used : {0, 2 * stripe, 2 * stripe + 1, 4 * stripe, 5 * stripe - 1,
++                   6 * stripe, 7 * stripe, full, full + 1}) {
++    std::vector<uint16_t> src(4 * rank_elems);
++    int width = 0;
++    bool overflow = false;
++    for (int r = 0; r < 4; ++r) {
++      for (int i = 0; i < (r == 3 ? used - header : r * 7); ++i)
++        src[r * rank_elems + 8 * row_elems + (i * 3) % (8 * row_elems)] = static_cast<uint16_t>(i % 65535 + 1);
++      src[r * rank_elems + rank_elems - 1] = 0x8000;
++      Dev<uint16_t> input(src);
++      dgpp::ergo_sparse_pack(input.p, nullptr, packets.p, nullptr, 4 * groups, flags.p, rows, rows, r, nullptr);
++      const auto f = flags.get();
++      width = std::max(width, dgpp::ergo_packet_width(f.data()));
++      overflow |= f[0] != 0;
++    }
++    if (overflow != (used > full)) throw std::runtime_error("sparse overflow flag");
++    if (overflow) continue;
++    if (width != std::max(2, (used + stripe - 1) / stripe) * stripe) throw std::runtime_error("sparse wire width");
++    for (int r = 0; r < 4; ++r) {
++      uint16_t* base = recv.p + r * groups * (full - width);
++      for (int peer = 0; peer < 4; ++peer)
++        DGPP_CUDA_OK(cudaMemcpy(base + peer * groups * width, packets.p + peer * groups * full,
++                                groups * width * sizeof(uint16_t), cudaMemcpyDeviceToDevice));
++      auto local = src;
++      for (int peer = 0; peer < 4; ++peer)
++        if (peer != r) std::fill_n(local.data() + peer * rank_elems, rank_elems, uint16_t{0x5555});
++      Dev<uint16_t> out(local);
++      dgpp::ergo_sparse_unpack(base, nullptr, out.p, nullptr, rows, rows, r, width, nullptr);
++      require_same(out.get(), src, "sparse wire");
++    }
++  }
++}
++
  }  // namespace
  
  int main() {
-@@ -896,7 +1336,9 @@ int main() {
+@@ -891,12 +1372,15 @@ int main() {
+                         {"qkv finish", test_qkv_finish},
+                         {"fp8 codes as bf16 values", test_fp8_code_values},
+                         {"relu squared", test_relu2},
++                        {"sparse activation wire", test_sparse_wire},
+                         {"a rank's columns placed and widened", test_place_cols},
+                         {"shared-first singleton route order", test_single_route_order},
                          {"MoE combine", test_combine},
                          {"embedding gather, terms and merge", test_embedding},
                          {"window snapshot and restore", test_window},
@@ -32696,7 +32911,7 @@ index cf656929..fc0ce946 100644
 +  }
 +}
 diff --git a/tests/host/scheduler_test.cpp b/tests/host/scheduler_test.cpp
-index 29fcbc2e..f6ba5557 100644
+index 29fcbc2e..19673545 100644
 --- a/tests/host/scheduler_test.cpp
 +++ b/tests/host/scheduler_test.cpp
 @@ -32,6 +32,7 @@
@@ -32707,7 +32922,38 @@ index 29fcbc2e..f6ba5557 100644
  
  #include "common/test.hpp"
  #include "engine/row_batch.hpp"
-@@ -3261,13 +3262,16 @@ DGPP_TEST(scheduler_prefixCache_anAnswerThatEndsInsideAStepKeepsItsEntryAtItsLas
+@@ -2607,6 +2608,30 @@ DGPP_TEST(scheduler_prefixCache_reusesLongDocumentWithChangedTail) {
+           "identical repeats still use the deepest cut");
+ }
+
++DGPP_TEST(scheduler_prefixCache_lastFullChunkWithShortHead) {
++  for (int slots : {2, 6}) {
++    for (int edit : {12287, 14336, 16288}) {
++      FakeEngine engine(1, 50000, 64);
++      engine.set_prefix_arena(slots, 1, 2048);
++      engine.prefill_lookahead_ = true;
++      dgpp::sched::AdmissionPolicy policy;
++      policy.prefix_min_tokens = 1024;
++      policy.prefix_head_snapshots = true;
++      Scheduler sched(&engine, {}, 0, policy);
++      for (int i = 0; i < 2; ++i) {
++        auto ids = counted_prompt(16296 + i * 326);
++        if (i) ids[edit] += 100000;
++        engine.arm(0, {10}, 1);
++        sched.submit(make_cached_request(std::to_string(i), ids, {43, 16290 + i * 326}, 1));
++        sched.run_to_completion();
++      }
++      const int saved = edit < 12288 ? 0 : (slots >= 3 && edit > 14336 ? 14336 : 12288);
++      require(sched.meters().prefix_tokens_saved == saved,
++              "retain the document cut, check the lookahead and avoid pressure on a two-slot arena");
++    }
++  }
++}
++
+ DGPP_TEST(scheduler_prefixCache_documentPolicyUnderArenaPressure) {
+   for (int slots : {1, 2, 6, 27}) {
+     FakeEngine engine(1, 10000, 4);
+@@ -3261,13 +3286,16 @@ DGPP_TEST(scheduler_prefixCache_anAnswerThatEndsInsideAStepKeepsItsEntryAtItsLas
      return Outcome{engine.op_stream(), sched.meters()};
    };
    const std::string turn_one = "P:0:21 N:0:13@0 RS:0:21@1 S:0:31 RS:0:23@1 S:0:33";
@@ -32728,7 +32974,7 @@ index 29fcbc2e..f6ba5557 100644
      require(o.ops == expected, "tail snapshot:\n  got:      " + o.ops + "\n  expected: " + expected);
      require(o.m.prefix_tails == 1 && o.m.prefix_close_entries == 2 && o.m.prefix_hits == 1 &&
                  o.m.prefix_tokens_saved == 25 && o.m.prefix_skipped_no_block == 0,
-@@ -3288,7 +3292,8 @@ DGPP_TEST(scheduler_prefixCache_anAnswerThatEndsInsideAStepKeepsItsEntryAtItsLas
+@@ -3288,7 +3316,8 @@ DGPP_TEST(scheduler_prefixCache_anAnswerThatEndsInsideAStepKeepsItsEntryAtItsLas
    // answer leaves no entry, and the count says why.
    {
      const Outcome o = run(true, 3, true);
@@ -32738,7 +32984,7 @@ index 29fcbc2e..f6ba5557 100644
              "failed tail snapshot: " + o.ops);
      require(o.m.prefix_tails == 0 && o.m.prefix_skipped_no_block == 1 && o.m.prefix_close_entries == 1 &&
                  o.m.prefix_tokens_saved == 13,
-@@ -3299,7 +3304,8 @@ DGPP_TEST(scheduler_prefixCache_anAnswerThatEndsInsideAStepKeepsItsEntryAtItsLas
+@@ -3299,7 +3328,8 @@ DGPP_TEST(scheduler_prefixCache_anAnswerThatEndsInsideAStepKeepsItsEntryAtItsLas
  DGPP_TEST(scheduler_prefixCache_anAnswerCutByItsCapInsideAStepKeepsItsEntryToo) {
    // GIVEN the same engine and an answer whose cap (four tokens) falls on the
    // first token of a three-token step: committed 21 + 4 - 1 = 24, the engine
@@ -32748,7 +32994,7 @@ index 29fcbc2e..f6ba5557 100644
    FakeEngine engine(/*slots=*/1, /*total_blocks=*/100, /*block_tokens=*/4);
    engine.set_prefix_arena(/*slots=*/4, /*align=*/1);
    engine.set_step_tokens_max(4);
-@@ -3310,7 +3316,7 @@ DGPP_TEST(scheduler_prefixCache_anAnswerCutByItsCapInsideAStepKeepsItsEntryToo)
+@@ -3310,7 +3340,7 @@ DGPP_TEST(scheduler_prefixCache_anAnswerCutByItsCapInsideAStepKeepsItsEntryToo)
    Scheduler sched(&engine, {kEos}, 0, policy);
    sched.submit(make_cached_request("a", counted_prompt(21), {5, 13}, 4));
    sched.run_to_completion();
@@ -32757,7 +33003,7 @@ index 29fcbc2e..f6ba5557 100644
    require(engine.op_stream() == expected,
            "capped inside a step:\n  got:      " + engine.op_stream() + "\n  expected: " + expected);
    require(sched.meters().prefix_tails == 1 && sched.meters().prefix_close_entries == 1 &&
-@@ -3318,9 +3324,10 @@ DGPP_TEST(scheduler_prefixCache_anAnswerCutByItsCapInsideAStepKeepsItsEntryToo)
+@@ -3318,9 +3348,10 @@ DGPP_TEST(scheduler_prefixCache_anAnswerCutByItsCapInsideAStepKeepsItsEntryToo)
            "the entry stands at the capped answer's committed count");
  }
  
@@ -32771,7 +33017,7 @@ index 29fcbc2e..f6ba5557 100644
    FakeEngine engine(/*slots=*/1, /*total_blocks=*/100, /*block_tokens=*/4);
    engine.set_prefix_arena(/*slots=*/4, /*align=*/1);
    engine.set_step_tokens_max(4);
-@@ -3333,8 +3340,10 @@ DGPP_TEST(scheduler_prefixCache_aCancelledAnswerTakesNoSnapshotBehindItsStep) {
+@@ -3333,8 +3364,10 @@ DGPP_TEST(scheduler_prefixCache_aCancelledAnswerTakesNoSnapshotBehindItsStep) {
    request.cancel_after = 5;
    sched.submit(request);
    sched.run_to_completion();
@@ -32784,7 +33030,7 @@ index 29fcbc2e..f6ba5557 100644
  }
  
  DGPP_TEST(scheduler_prefixCache_retireAtAnAlignedPositionSnapshotsTheLiveState) {
-@@ -7036,3 +7045,561 @@ DGPP_TEST(scheduler_adaptive_idle_arrival_keeps_the_full_first_token_allowance)
+@@ -7036,3 +7069,561 @@ DGPP_TEST(scheduler_adaptive_idle_arrival_keeps_the_full_first_token_allowance)
    require(!sched.has_pending() && sched.meters().pool_blocks_in_use == 0,
            "calibration and unfinished readers release resources");
  }
@@ -34948,10 +35194,10 @@ index 00000000..6789443a
 +}  // namespace
 diff --git a/tests/unit/dsv41_engram_cache_test.cpp b/tests/unit/dsv41_engram_cache_test.cpp
 new file mode 100644
-index 00000000..a5764447
+index 00000000..97d55ba4
 --- /dev/null
 +++ b/tests/unit/dsv41_engram_cache_test.cpp
-@@ -0,0 +1,289 @@
+@@ -0,0 +1,312 @@
 +// Unit tests for the DeepSeek-V4.1-Flash 3-tier Engram memory hierarchy
 +// (models/dsv41/engram_cache.hpp): Tier 1 pinned owned scale sub-ranges,
 +// Tier 2 lock-free 2-way set-associative hot-row payload cache (including
@@ -35100,16 +35346,39 @@ index 00000000..a5764447
 +  ENGRAM_CHECK(disabled.range_count() == 0);
 +
 +  // Verify unaligned + page-straddling engram_pread_small (both with O_DIRECT if supported and fallback).
++  ENGRAM_CHECK(dgpp::engram_io_alignment(-1) == 4096);
++  const size_t align = dgpp::engram_io_alignment(dfd);
++  ENGRAM_CHECK(align >= 512 && align <= 4096 && (align & (align - 1)) == 0);
 +  uint8_t pgot[kHeadDim], pwant[kHeadDim];
 +  for (int64_t r = 0; r < kRows; r += 7) {
 +    const uint64_t off = kPayloadBegin + static_cast<uint64_t>(r) * kHeadDim;
 +    make_expected_payload(0, r, pwant, kHeadDim);
 +    ENGRAM_CHECK(dgpp::engram_pread_small(dfd, fd, total_len, pgot, kHeadDim, off));
 +    ENGRAM_CHECK(std::memcmp(pgot, pwant, kHeadDim) == 0);
++    ENGRAM_CHECK(dgpp::engram_pread_small(dfd, fd, total_len, pgot, kHeadDim, off, align));
++    ENGRAM_CHECK(std::memcmp(pgot, pwant, kHeadDim) == 0);
++    ENGRAM_CHECK(!dgpp::engram_pread_small(dfd, fd, total_len, pgot, kHeadDim, total_len - 1, align));
 +    ENGRAM_CHECK(dgpp::engram_pread_small(-1, fd, total_len, pgot, kHeadDim, off));
 +    ENGRAM_CHECK(std::memcmp(pgot, pwant, kHeadDim) == 0);
 +  }
 +
++  // Repeated and non-monotone file offsets, different destination rows.
++  // Linux AIO may be unavailable, in which case the caller rereads all rows.
++  dgpp::EngramRead batch[dgpp::kEngramBatch];
++  uint8_t data[dgpp::kEngramBatch][kHeadDim]{};
++  for (int n : {2, 17, dgpp::kEngramBatch}) {
++    for (int i = 0; i < n; ++i) {
++      const uint64_t row = (i * 37) % 19;
++      batch[i] = {kPayloadBegin + row * kHeadDim, data[i]};
++    }
++    ENGRAM_CHECK(!dgpp::engram_batch_read(-1, batch, n, kHeadDim, align));
++    const bool ok = dgpp::engram_batch_read(dfd, batch, n, kHeadDim, align);
++    for (int i = 0; i < n; ++i) {
++      if (!ok) ENGRAM_CHECK(dgpp::engram_pread_small(dfd, fd, total_len, data[i], kHeadDim, batch[i].off, align));
++      make_expected_payload(0, (i * 37) % 19, pwant, kHeadDim);
++      ENGRAM_CHECK(std::memcmp(data[i], pwant, kHeadDim) == 0);
++    }
++  }
 +  if (dfd >= 0) ::close(dfd);
 +  ::close(fd);
 +}
