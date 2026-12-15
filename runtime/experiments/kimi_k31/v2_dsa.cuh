@@ -41,10 +41,11 @@ k_dsa_store_dcp_fp8(const BF* __restrict__ kva, const BF* __restrict__ kv_ln_w,
                     int rows, int rank, int local_cap,
                     __nv_fp8_storage_t* __restrict__ kv_fp8, __half* __restrict__ kv_sc,
                     BF* __restrict__ k_pe,
-                    __nv_fp8_storage_t* __restrict__ idx_fp8, __half* __restrict__ idx_sc) {
+                    __nv_fp8_storage_t* __restrict__ idx_fp8, __half* __restrict__ idx_sc,
+                    int pos0_lit = 0) {
   glm53_pdl::wait();
   const int r = blockIdx.x;
-  const int pos = *d_pos + r;
+  const int pos = (d_pos ? *d_pos : pos0_lit) + r;
   if (r >= rows || dcp_owner(pos) != rank) return;
   const int slot = dcp_local_slot(pos);
   if (slot >= local_cap) return;
@@ -142,7 +143,7 @@ __global__ void __launch_bounds__(128)
 k_dsa_quant_iq_fp8(const BF* __restrict__ iq, const float* __restrict__ iw,
                    const int* __restrict__ d_pos, int rows,
                    __nv_fp8_storage_t* __restrict__ iq_fp8, float* __restrict__ iw_sc,
-                   unsigned* __restrict__ coarse_hist) {
+                   unsigned* __restrict__ coarse_hist, int pos0_lit = 0) {
   glm53_pdl::wait();
   const int h = blockIdx.x;   // 0..31
   const int r = blockIdx.y;   // 0..rows-1
@@ -152,7 +153,7 @@ k_dsa_quant_iq_fp8(const BF* __restrict__ iq, const float* __restrict__ iw,
     coarse_hist[r * 256 + d] = 0u;
     coarse_hist[r * 256 + d + 128] = 0u;
   }
-  if (*d_pos + r + 1 <= kWindow) return;
+  if ((d_pos ? *d_pos : pos0_lit) + r + 1 <= kWindow) return;
   const size_t base = (static_cast<size_t>(r) * kIdxHeads + h) * kIdxDim;
   float v = __bfloat162float(iq[base + d]);
   float mx = fabsf(v);
@@ -598,13 +599,18 @@ k_dsa_idx_v6_pf(const __nv_fp8_storage_t* __restrict__ iq_fp8, const float* __re
                 const __nv_fp8_storage_t* __restrict__ idx_fp8, const __half* __restrict__ idx_sc,
                 int pos0, int rows, int rank,
                 __half* __restrict__ scores, int score_stride, unsigned* __restrict__ coarse_hist) {
-  const int max_tot = pos0 + rows;
+  const int grp_r0 = static_cast<int>(blockIdx.y) * SMax;
+  const int grp_rows = min(SMax, rows - grp_r0);
+  if (grp_rows <= 0) return;
+  const int grp_pos0 = pos0 + grp_r0;
+  const int max_tot = grp_pos0 + grp_rows;
   if (max_tot <= kWindow) return;
   const int max_n_loc = dcp_or_global_count(max_tot, rank);
-  const int tid = threadIdx.x, r = tid >> 5, lane = tid & 31;
+  const int tid = threadIdx.x, lr = tid >> 5, lane = tid & 31;
+  const int r = grp_r0 + lr;
   const int gr = lane >> 2, qd = lane & 3;
-  const bool valid_r = (r < rows);
-  const int tot_r = pos0 + r + 1;
+  const bool valid_r = (lr < grp_rows);
+  const int tot_r = grp_pos0 + lr + 1;
   const int nloc_r = (valid_r && tot_r > kWindow) ? dcp_or_global_count(tot_r, rank) : 0;
 
   unsigned qb0[4][4], qb1[4][4];
@@ -625,7 +631,7 @@ k_dsa_idx_v6_pf(const __nv_fp8_storage_t* __restrict__ iq_fp8, const float* __re
   __shared__ __align__(16) uint8_t s_k[32 * kIdxDim];
   __shared__ float s_sc[32];
   __shared__ unsigned s_hist[SMax][256];
-  for (int i = tid; i < rows * 256; i += SMax * 32) s_hist[i >> 8][i & 255] = 0u;
+  for (int i = tid; i < grp_rows * 256; i += SMax * 32) s_hist[i >> 8][i & 255] = 0u;
   __syncthreads();
 
   constexpr int kTileKeys = 32, kTileV4 = (kTileKeys * kIdxDim) / 16;
@@ -675,15 +681,15 @@ k_dsa_idx_v6_pf(const __nv_fp8_storage_t* __restrict__ iq_fp8, const float* __re
           asm volatile("st.global.cs.u16 [%0], %1;\n" :: "l"(scores + static_cast<size_t>(r) * score_stride + kb + lane), "h"(__half_as_ushort(h)));
           int bin = static_cast<int>(orderable_f16(h) >> 8);
           unsigned peers = __match_any_sync(__activemask(), bin);
-          if (lane == (__ffs(peers) - 1)) atomicAdd(&s_hist[r][bin], static_cast<unsigned>(__popc(peers)));
+          if (lane == (__ffs(peers) - 1)) atomicAdd(&s_hist[lr][bin], static_cast<unsigned>(__popc(peers)));
         }
       }
     }
     __syncthreads();
   }
-  for (int i = tid; i < rows * 256; i += SMax * 32) {
+  for (int i = tid; i < grp_rows * 256; i += SMax * 32) {
     unsigned c = s_hist[i >> 8][i & 255];
-    if (c) atomicAdd(&coarse_hist[i], c);
+    if (c) atomicAdd(&coarse_hist[grp_r0 * 256 + i], c);
   }
 }
 
@@ -693,11 +699,12 @@ k_dsa_idx_v6_pf(const __nv_fp8_storage_t* __restrict__ iq_fp8, const float* __re
 __global__ void __launch_bounds__(256)
 k_dsa_top2048_find_cut(const unsigned* __restrict__ coarse_hist, const int* __restrict__ d_pos,
                        int rows, int rank, int* __restrict__ cut_bin, int* __restrict__ gt_cnt,
-                       int* __restrict__ cand_count, int* __restrict__ eq_cnt) {
+                       int* __restrict__ cand_count, int* __restrict__ eq_cnt,
+                       int pos0_lit = 0) {
   glm53_pdl::wait();
   const int r = blockIdx.x;
   if (r >= rows || threadIdx.x != 0) return;
-  const int tot = *d_pos + r + 1;
+  const int tot = (d_pos ? *d_pos : pos0_lit) + r + 1;
   const int n_loc = dcp_or_global_count(tot, rank);
   cand_count[r] = 0;
   eq_cnt[r] = 0;
@@ -728,13 +735,13 @@ k_dsa_top2048_compact(const __half* __restrict__ scores, int score_stride,
                       __half* __restrict__ send_scores, int* __restrict__ cand_ids,
                       __half* __restrict__ cand_scores, int* __restrict__ cand_count,
                       int* __restrict__ eq_ids, __half* __restrict__ eq_scores,
-                      int* __restrict__ eq_cnt) {
+                      int* __restrict__ eq_cnt, int pos0_lit = 0) {
   glm53_pdl::wait();
   const int r = blockIdx.y;
   if (r >= rows) return;
   const int cb = cut_bin[r];
   if (cb < 0) return;
-  const int n_loc = dcp_or_global_count(*d_pos + r + 1, rank);
+  const int n_loc = dcp_or_global_count((d_pos ? *d_pos : pos0_lit) + r + 1, rank);
   const __half* sc = scores + static_cast<size_t>(r) * score_stride;
   __half* s_out = send_scores + static_cast<size_t>(r) * kWindow;
   int* id_out = cand_ids + static_cast<size_t>(r) * kWindow;
@@ -818,12 +825,13 @@ k_dsa_top2048_finalize(const __half* __restrict__ scores, int score_stride,
                        const int* __restrict__ eq_ids, const __half* __restrict__ eq_scores,
                        const int* __restrict__ eq_cnt,
                        __half* __restrict__ send_scores, int* __restrict__ cand_ids,
-                       __half* __restrict__ cand_scores, int* __restrict__ cand_count) {
+                       __half* __restrict__ cand_scores, int* __restrict__ cand_count,
+                       int pos0_lit = 0) {
   glm53_pdl::wait();
   const int r = blockIdx.x;
   if (r >= rows) return;
   const int tid = threadIdx.x;
-  const int tot = *d_pos + r + 1;
+  const int tot = (d_pos ? *d_pos : pos0_lit) + r + 1;
   const int n_loc = dcp_or_global_count(tot, rank);
   __half* s_out = send_scores + static_cast<size_t>(r) * kWindow;
   int* id_out = cand_ids + static_cast<size_t>(r) * kWindow;
@@ -1030,12 +1038,13 @@ k_dsa_global_top2048(const __half* __restrict__ gathered_scores,  // [4][R][2048
                      const int* __restrict__ cand_count,          // [R]
                      const int* __restrict__ d_pos, int rows, int rank,
                      int* __restrict__ final_ids,                 // [R][2048]
-                     int* __restrict__ final_count) {             // [R]
+                     int* __restrict__ final_count,               // [R]
+                     int pos0_lit = 0) {
   glm53_pdl::wait();
   const int r = blockIdx.x;
   if (r >= rows) return;
   const int tid = threadIdx.x;
-  const int total_toks = *d_pos + r + 1;
+  const int total_toks = (d_pos ? *d_pos : pos0_lit) + r + 1;
   const int* c_ids = cand_ids + static_cast<size_t>(r) * kWindow;
   int* out_ids = final_ids + static_cast<size_t>(r) * kWindow;
 

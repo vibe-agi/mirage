@@ -57,7 +57,13 @@ class Sampler:
         self.temp = float(option(request, "temperature", 0))
         self.k = int(option(request, "top_k", 0))
         self.p = float(option(request, "top_p", 1))
-        self.rng = random.Random(request.get("seed"))
+        raw_seed = request.get("seed")
+        self.rng = random.Random(raw_seed)
+        self.seed = (
+            random.Random(raw_seed).getrandbits(64)
+            if raw_seed is not None
+            else random.SystemRandom().getrandbits(64)
+        )
         if not (0 <= self.temp <= 10 and 0 < self.p <= 1 and self.k >= 0):
             raise ValueError("invalid sampling parameters")
 
@@ -160,22 +166,32 @@ class Engine:
         tok = pending[0]
         self.ttft += time.monotonic() - start
         self.count += 1
+        supports_sampled_spec = getattr(self.model, "supports_sampled_spec", False)
         speculative = (
-            self.model.draft and not sampler.temp and req.get("speculative", True)
+            self.model.draft
+            and (not sampler.temp or supports_sampled_spec)
+            and req.get("speculative", True)
         )
         reason = "length"
         for i in range(limit):
             if not pending:
                 if speculative:
-                    pending, accepted, proposed = self.model.verify(
-                        tok, limit - i, STOPS
-                    )
+                    if sampler.temp:
+                        pending, accepted, proposed = self.model.verify_sampled(
+                            tok, limit - i, STOPS, sampler
+                        )
+                    else:
+                        pending, accepted, proposed = self.model.verify(
+                            tok, limit - i, STOPS
+                        )
                     if proposed:
                         self.accepted += accepted
                         self.proposed += proposed
                         self.rounds += 1
                 elif not sampler.temp:
                     pending = [self.model.greedy_step(tok)]
+                elif supports_sampled_spec and hasattr(self.model, "sampled_step"):
+                    pending = [self.model.sampled_step(tok, sampler)]
                 else:
                     pending = [sampler(self.model.forward([tok]))]
             tok = pending.pop(0)

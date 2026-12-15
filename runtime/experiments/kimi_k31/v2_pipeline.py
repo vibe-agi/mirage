@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import struct
 import time
 from array import array
@@ -11,6 +12,7 @@ from pathlib import Path
 
 from fetch import MANIFEST_SHA256
 from pipeline import DRAFT, HIDDEN, VOCAB, Pipeline, Stage, remote_cmd
+from suffix_matcher import SuffixMatcher
 from worker_pipe import WorkerError, WorkerPipe
 from native_serve.prefix_cache import derive_prefix_namespace, run_disk_protocol
 
@@ -18,6 +20,16 @@ WORLD = 4
 V2_CONTEXT = 1 << 20
 V2_PREFILL_CHUNK = 4096
 V2_LAYOUT = "v2-tp4-dcp4-bf16-1"
+_V2_FORWARD_ENVS = (
+    "MIRAGE_K31_PREFILL_W8A8",
+    "MIRAGE_K31_SUFFIX_LOOKUP",
+    "MIRAGE_K31_ATTNRES_SP",
+    "MIRAGE_K31_GU8_SMEM",
+    "MIRAGE_K31_PF_PIPE4",
+    "MIRAGE_K31_PF_OVERLAP",
+    "MIRAGE_K31_PF_STREAM_RES",
+    "MIRAGE_K31_ATTNRES_FUSED",
+)
 
 
 class V2Rank(Stage):
@@ -39,6 +51,10 @@ class V2Rank(Stage):
             args = ["env", "CUDA_CACHE_DISABLE=1"]
             if prefix_cache:
                 args.append(f"MIRAGE_K31_PREFIX_DIR={root}/prefix-cache-v2")
+            for key in _V2_FORWARD_ENVS:
+                val = os.environ.get(key)
+                if val is not None and "\n" not in val and "\r" not in val:
+                    args.append(f"{key}={val}")
             args += [
                 "./experiments/kimi_k31/k31_v2",
                 f"tp4/rank{rank}",
@@ -105,6 +121,9 @@ class V2Pipeline(Pipeline):
         self.roots = set()
         self.prefix_key = None
         self.direct = False
+        self.supports_sampled_spec = os.environ.get("MIRAGE_K31_SAMPLED_SPEC", "1") != "0"
+        self.suffix_lookup = os.environ.get("MIRAGE_K31_SUFFIX_LOOKUP", "1") != "0"
+        self.suffix = SuffixMatcher()
         self.disk_hits = self.disk_tokens = self.disk_writes = self.disk_failures = 0
         if prefix_cache:
             self.prefix_key = derive_prefix_namespace(
@@ -230,6 +249,22 @@ class V2Pipeline(Pipeline):
                         self.disk_failures += 1
         return self.forward(prompt[point : point + 1]) if finish else None
 
+    def reset(self):
+        super().reset()
+        self.suffix.reset()
+
+    def restore(self, limit):
+        pos = super().restore(limit)
+        self.suffix.truncate(pos)
+        return pos
+
+    def _resume(self, prompt, keys, keep):
+        pos = super()._resume(prompt, keys, keep)
+        if pos != keep:
+            self.suffix.reset()
+            self.suffix.extend(self.history)
+        return pos
+
     def greedy_step(self, token):
         if not isinstance(token, int) or not 0 <= token < VOCAB:
             raise ValueError("invalid V2 token")
@@ -246,7 +281,74 @@ class V2Pipeline(Pipeline):
             self.reset()
             raise FloatingPointError("invalid V2 target token")
         self.history.append(token)
+        if self.suffix_lookup:
+            self.suffix.sync(self.history)
         return chosen
+
+    def sampled_step(self, token, sampler):
+        if not sampler.temp:
+            return self.greedy_step(token)
+        if not isinstance(token, int) or not 0 <= token < VOCAB:
+            raise ValueError("invalid V2 token")
+        if len(self.history) >= self.capacity:
+            raise ValueError("V2 context limit exceeded")
+        target_pos = len(self.history) + 1
+        seed = int(sampler.seed) & 0xFFFFFFFFFFFFFFFF
+        cmd = f"AS {token} {sampler.temp:.9g} {sampler.p:.9g} {int(sampler.k)} {seed}"
+        answers = self._exec_all(lambda _i, stage: stage.call(cmd, count=1))
+        if any(stage.pos != target_pos for stage in self.stages):
+            raise WorkerError("V2 ranks diverged on sampled_step")
+        chosen = struct.unpack("<i", answers[0])[0]
+        if not 0 <= chosen < VOCAB:
+            self.reset()
+            raise FloatingPointError("invalid V2 sampled target token")
+        self.history.append(token)
+        if self.suffix_lookup:
+            self.suffix.sync(self.history)
+        return chosen
+
+    def _unpack_verify(self, raw0, old_pos, max_emit, label):
+        count = len(raw0) // 4
+        if not 1 <= count <= max_emit or len(raw0) != count * 4:
+            raise WorkerError(f"invalid V2 {label} output length: {len(raw0)}")
+        out = list(struct.unpack(f"<{count}i", raw0))
+        if not all(0 <= t < VOCAB for t in out):
+            self.reset()
+            raise FloatingPointError(f"invalid V2 {label} target token")
+        if any(stage.pos != old_pos + count for stage in self.stages):
+            raise WorkerError(f"V2 ranks diverged on {label}")
+        _rounds, proposed, accepted = self.stages[0].last_meta
+        return out, accepted, proposed
+
+    def _ext_verify(self, anchor, drafts, r_size, steps, stop_ids, sampler=None):
+        stops = [int(s) for s in sorted(stop_ids)] if stop_ids else []
+        s0 = stops[0] if len(stops) >= 1 else -1
+        s1 = stops[1] if len(stops) >= 2 else -1
+        max_emit = min(int(steps), 1 + len(drafts), r_size)
+        toks = [anchor, *drafts[: r_size - 1]]
+        if len(toks) < r_size:
+            toks.extend([0] * (r_size - len(toks)))
+        tok_str = " ".join(str(t) for t in toks)
+        if sampler is not None and sampler.temp:
+            seed = int(sampler.seed) & 0xFFFFFFFFFFFFFFFF
+            cmd = (
+                f"UXS {r_size} {max_emit} {s0} {s1} "
+                f"{sampler.temp:.9g} {sampler.p:.9g} {int(sampler.k)} {seed} {tok_str}"
+            )
+            label = "ext verify sampled"
+        else:
+            cmd = f"UX {r_size} {max_emit} {s0} {s1} {tok_str}"
+            label = "ext verify"
+        old_pos = len(self.history)
+        answers = self._exec_all(lambda _i, stage: stage.call(cmd, count=None))
+        out, accepted, proposed = self._unpack_verify(
+            answers[0], old_pos, max_emit, label
+        )
+        self.suffix.record_result(accepted)
+        committed = [anchor, *out[:-1]]
+        self.history.extend(committed)
+        self.suffix.extend(committed)
+        return out, accepted, proposed
 
     def verify(self, anchor, steps, stop_ids):
         if (
@@ -257,6 +359,15 @@ class V2Pipeline(Pipeline):
             return [self.greedy_step(anchor)], 0, 0
         if not isinstance(anchor, int) or not 0 <= anchor < VOCAB:
             raise ValueError("invalid V2 anchor token")
+        if self.suffix_lookup:
+            self.suffix.sync(self.history)
+            r_size, drafts, _mlen = self.suffix.propose(
+                anchor, steps, self.capacity - len(self.history), temp=0.0
+            )
+            if r_size:
+                return self._ext_verify(
+                    anchor, drafts, r_size, steps, stop_ids, sampler=None
+                )
         stops = [int(s) for s in sorted(stop_ids)] if stop_ids else []
         s0 = stops[0] if len(stops) >= 1 else -1
         s1 = stops[1] if len(stops) >= 2 else -1
@@ -267,16 +378,51 @@ class V2Pipeline(Pipeline):
                 f"U {anchor} {max_emit} {s0} {s1}", count=None
             )
         )
-        raw0 = answers[0]
-        count = len(raw0) // 4
-        if not 1 <= count <= max_emit or len(raw0) != count * 4:
-            raise WorkerError(f"invalid V2 verify output length: {len(raw0)}")
-        out = list(struct.unpack(f"<{count}i", raw0))
-        if not all(0 <= t < VOCAB for t in out):
-            self.reset()
-            raise FloatingPointError("invalid V2 verify target token")
-        if any(stage.pos != old_pos + count for stage in self.stages):
-            raise WorkerError("V2 ranks diverged on verify")
-        _rounds, proposed, accepted = self.stages[0].last_meta
-        self.history.extend([anchor, *out[:-1]])
+        out, accepted, proposed = self._unpack_verify(
+            answers[0], old_pos, max_emit, "verify"
+        )
+        committed = [anchor, *out[:-1]]
+        self.history.extend(committed)
+        if self.suffix_lookup:
+            self.suffix.extend(committed)
+        return out, accepted, proposed
+
+    def verify_sampled(self, anchor, steps, stop_ids, sampler):
+        if not sampler.temp:
+            return self.verify(anchor, steps, stop_ids)
+        if (
+            not self.draft
+            or steps < 2
+            or len(self.history) + DRAFT + 1 > self.capacity
+        ):
+            return [self.sampled_step(anchor, sampler)], 0, 0
+        if not isinstance(anchor, int) or not 0 <= anchor < VOCAB:
+            raise ValueError("invalid V2 anchor token")
+        if self.suffix_lookup:
+            self.suffix.sync(self.history)
+            r_size, drafts, _mlen = self.suffix.propose(
+                anchor, steps, self.capacity - len(self.history), temp=sampler.temp
+            )
+            if r_size:
+                return self._ext_verify(
+                    anchor, drafts, r_size, steps, stop_ids, sampler=sampler
+                )
+        stops = [int(s) for s in sorted(stop_ids)] if stop_ids else []
+        s0 = stops[0] if len(stops) >= 1 else -1
+        s1 = stops[1] if len(stops) >= 2 else -1
+        max_emit = min(int(steps), DRAFT + 1)
+        seed = int(sampler.seed) & 0xFFFFFFFFFFFFFFFF
+        cmd = (
+            f"US {anchor} {max_emit} {s0} {s1} "
+            f"{sampler.temp:.9g} {sampler.p:.9g} {int(sampler.k)} {seed}"
+        )
+        old_pos = len(self.history)
+        answers = self._exec_all(lambda _i, stage: stage.call(cmd, count=None))
+        out, accepted, proposed = self._unpack_verify(
+            answers[0], old_pos, max_emit, "verify sampled"
+        )
+        committed = [anchor, *out[:-1]]
+        self.history.extend(committed)
+        if self.suffix_lookup:
+            self.suffix.extend(committed)
         return out, accepted, proposed

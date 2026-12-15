@@ -5,6 +5,7 @@
 // weight materialization.
 #include "jangt.hpp"
 #include "moe.hpp"
+#include "v2_sampling.hpp"
 #include "rdma_fabric.hpp"
 #include "sm121_ptx.cuh"
 #include "dflash_core.cuh"
@@ -1731,6 +1732,205 @@ k_attn_res_norm_mixed(const BF* __restrict__ sealed_row, const float* __restrict
     *reinterpret_cast<uint2*>(out + idx) =
         make_uint2(*reinterpret_cast<const unsigned*>(&o0), *reinterpret_cast<const unsigned*>(&o1));
   }
+}
+
+// Sequence-Parallel Mixed-Precision Prefill AttnRes: sums 4 alltoall slices in exact rank order (0,1,2,3)
+// with BF16 rounding (0.00e+00 bit-exact vs allreduce_bf16 + k_attn_res_pf_mixed!), updates ONLY this rank's
+// sharded sealed_banks/active_bank (75% less AttnRes DRAM traffic, ~420 MiB workspace saved!), and writes
+// this rank's normalized x slice directly in place for allgather_bf16!
+__global__ void __launch_bounds__(256)
+k_attn_res_pf_mixed_sp(const BF* __restrict__ a2a_in,  // [4][sub_rows][kHidden] BF16
+                       int sub_rows, int local_r0, int global_r0, int n_valid,
+                       BF* __restrict__ sealed_banks,  // [slice][8][kHidden] BF16
+                       float* __restrict__ active_bank,// [slice][kHidden] FP32
+                       int bank, bool fresh, int count,
+                       const BF* __restrict__ proj, const BF* __restrict__ norm,
+                       const BF* __restrict__ gamma,
+                       BF* __restrict__ out_slice,     // [sub_rows][kHidden] BF16
+                       BF* __restrict__ tap_slice) {   // optional [sub_rows][kHidden] BF16
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  __shared__ float w_bank[kMaxBanks], sc[kMaxBanks];
+  __shared__ float s_red[2][8];
+  for (int ri = static_cast<int>(blockIdx.x); ri < sub_rows; ri += static_cast<int>(gridDim.x)) {
+    const int g_row = global_r0 + ri;
+    if (n_valid > 0 && g_row >= n_valid) {
+      BF* obase = out_slice + static_cast<size_t>(ri) * kHidden;
+      BF* tbase = tap_slice ? (tap_slice + static_cast<size_t>(ri) * kHidden) : nullptr;
+#pragma unroll
+      for (int u = 0; u < 7; ++u) {
+        const int idx = (u * 256 + tid) * 4;
+        *reinterpret_cast<uint2*>(obase + idx) = make_uint2(0u, 0u);
+        if (tbase) *reinterpret_cast<uint2*>(tbase + idx) = make_uint2(0u, 0u);
+      }
+      continue;
+    }
+    const int lr = local_r0 + ri;
+    BF* sbase = sealed_banks + static_cast<size_t>(lr) * 8 * kHidden;
+    float* aptr = active_bank + static_cast<size_t>(lr) * kHidden;
+    float4 cur[7];
+    float cur_ss = 0.f, cur_dot = 0.f;
+#pragma unroll
+    for (int u = 0; u < 7; ++u) {
+      const int idx = (u * 256 + tid) * 4;
+      if (fresh && bank > 0) {
+        float4 prev = *reinterpret_cast<const float4*>(aptr + idx);
+        __nv_bfloat162 s0 = __floats2bfloat162_rn(prev.x, prev.y);
+        __nv_bfloat162 s1 = __floats2bfloat162_rn(prev.z, prev.w);
+        *reinterpret_cast<uint2*>(sbase + static_cast<size_t>(bank - 1) * kHidden + idx) =
+            make_uint2(*reinterpret_cast<const unsigned*>(&s0), *reinterpret_cast<const unsigned*>(&s1));
+      }
+      float r0 = 0.f, r1 = 0.f, r2 = 0.f, r3 = 0.f;
+#pragma unroll
+      for (int p = 0; p < kWorld; ++p) {
+        uint2 v = *reinterpret_cast<const uint2*>(
+            a2a_in + (static_cast<size_t>(p) * sub_rows + ri) * kHidden + idx);
+        const __nv_bfloat162* bv = reinterpret_cast<const __nv_bfloat162*>(&v);
+        float2 f0 = __bfloat1622float2(bv[0]), f1 = __bfloat1622float2(bv[1]);
+        r0 += f0.x; r1 += f0.y; r2 += f1.x; r3 += f1.y;
+      }
+      float2 b0 = __bfloat1622float2(__floats2bfloat162_rn(r0, r1));
+      float2 b1 = __bfloat1622float2(__floats2bfloat162_rn(r2, r3));
+      float4 acc = make_float4(b0.x, b0.y, b1.x, b1.y);
+      if (!fresh) {
+        float4 prev = *reinterpret_cast<const float4*>(aptr + idx);
+        acc.x += prev.x; acc.y += prev.y; acc.z += prev.z; acc.w += prev.w;
+      }
+      *reinterpret_cast<float4*>(aptr + idx) = acc;
+      cur[u] = acc;
+      if (count > 1) {
+        uint2 pv = __ldg(reinterpret_cast<const uint2*>(proj + idx));
+        uint2 nv = __ldg(reinterpret_cast<const uint2*>(norm + idx));
+        const __nv_bfloat162* pb = reinterpret_cast<const __nv_bfloat162*>(&pv);
+        const __nv_bfloat162* nb = reinterpret_cast<const __nv_bfloat162*>(&nv);
+        float2 p0 = __bfloat1622float2(pb[0]), p1 = __bfloat1622float2(pb[1]);
+        float2 n0 = __bfloat1622float2(nb[0]), n1 = __bfloat1622float2(nb[1]);
+        cur_ss = fmaf(acc.x, acc.x, fmaf(acc.y, acc.y, fmaf(acc.z, acc.z, fmaf(acc.w, acc.w, cur_ss))));
+        cur_dot = fmaf(acc.x, p0.x * n0.x, fmaf(acc.y, p0.y * n0.y,
+                  fmaf(acc.z, p1.x * n1.x, fmaf(acc.w, p1.y * n1.y, cur_dot))));
+      }
+    }
+    if (count == 1) {
+      if (tid == 0) w_bank[0] = 1.f;
+      __syncthreads();
+    } else {
+      float ws = warp_sum(cur_ss), wd = warp_sum(cur_dot);
+      if (lane == 0) { s_red[0][warp] = ws; s_red[1][warp] = wd; }
+      __syncthreads();
+      if (warp == 0) {
+        float ts = warp_sum((lane < 8) ? s_red[0][lane] : 0.f);
+        float td = warp_sum((lane < 8) ? s_red[1][lane] : 0.f);
+        if (lane == 0) sc[bank] = td * rsqrtf(ts / float(kHidden) + kEps);
+      }
+      for (int b = warp; b < count; b += 8) {
+        if (b == bank) continue;
+        const BF* vb = sbase + static_cast<size_t>(b) * kHidden;
+        float ss = 0.f, dot = 0.f;
+        for (int i = lane * 8; i < kHidden; i += 256) {
+          uint4 bv = *reinterpret_cast<const uint4*>(vb + i);
+          uint4 pv = __ldg(reinterpret_cast<const uint4*>(proj + i));
+          uint4 nv = __ldg(reinterpret_cast<const uint4*>(norm + i));
+          const __nv_bfloat162* bb = reinterpret_cast<const __nv_bfloat162*>(&bv);
+          const __nv_bfloat162* pb = reinterpret_cast<const __nv_bfloat162*>(&pv);
+          const __nv_bfloat162* nb = reinterpret_cast<const __nv_bfloat162*>(&nv);
+#pragma unroll
+          for (int q = 0; q < 4; ++q) {
+            float2 f = __bfloat1622float2(bb[q]), p = __bfloat1622float2(pb[q]), n = __bfloat1622float2(nb[q]);
+            ss = fmaf(f.x, f.x, fmaf(f.y, f.y, ss));
+            dot = fmaf(f.x, p.x * n.x, fmaf(f.y, p.y * n.y, dot));
+          }
+        }
+        float ts = warp_sum(ss), td = warp_sum(dot);
+        if (lane == 0) sc[b] = td * rsqrtf(ts / float(kHidden) + kEps);
+      }
+      __syncthreads();
+      if (tid == 0) {
+        float mx = sc[0];
+        for (int b = 1; b < count; ++b) mx = fmaxf(mx, sc[b]);
+        float den = 0.f;
+        for (int b = 0; b < count; ++b) { w_bank[b] = expf(sc[b] - mx); den += w_bank[b]; }
+        float inv_d = 1.f / den;
+        for (int b = 0; b < count; ++b) w_bank[b] *= inv_d;
+      }
+      __syncthreads();
+    }
+    float4 mix[7];
+    float ss = 0.f;
+    const float w_cur = w_bank[bank];
+#pragma unroll
+    for (int u = 0; u < 7; ++u) {
+      const int idx = (u * 256 + tid) * 4;
+      float4 m = make_float4(w_cur * cur[u].x, w_cur * cur[u].y, w_cur * cur[u].z, w_cur * cur[u].w);
+      if (count > 1) {
+        for (int b = 0; b < count; ++b) {
+          if (b == bank) continue;
+          float wb = w_bank[b];
+          uint2 bv = *reinterpret_cast<const uint2*>(sbase + static_cast<size_t>(b) * kHidden + idx);
+          const __nv_bfloat162* bb = reinterpret_cast<const __nv_bfloat162*>(&bv);
+          float2 f0 = __bfloat1622float2(bb[0]), f1 = __bfloat1622float2(bb[1]);
+          m.x = fmaf(wb, f0.x, m.x); m.y = fmaf(wb, f0.y, m.y);
+          m.z = fmaf(wb, f1.x, m.z); m.w = fmaf(wb, f1.y, m.w);
+        }
+      }
+      mix[u] = m;
+      ss = fmaf(m.x, m.x, fmaf(m.y, m.y, fmaf(m.z, m.z, fmaf(m.w, m.w, ss))));
+    }
+    const float inv = rsqrtf(block_sum_256(ss) / float(kHidden) + kEps);
+    BF* obase = out_slice + static_cast<size_t>(ri) * kHidden;
+    BF* tbase = tap_slice ? (tap_slice + static_cast<size_t>(ri) * kHidden) : nullptr;
+#pragma unroll
+    for (int u = 0; u < 7; ++u) {
+      const int idx = (u * 256 + tid) * 4;
+      float4 m = mix[u];
+      if (tbase) {
+        __nv_bfloat162 t0 = __floats2bfloat162_rn(m.x, m.y);
+        __nv_bfloat162 t1 = __floats2bfloat162_rn(m.z, m.w);
+        *reinterpret_cast<uint2*>(tbase + idx) =
+            make_uint2(*reinterpret_cast<const unsigned*>(&t0), *reinterpret_cast<const unsigned*>(&t1));
+      }
+      uint2 gv = __ldg(reinterpret_cast<const uint2*>(gamma + idx));
+      const __nv_bfloat162* gb = reinterpret_cast<const __nv_bfloat162*>(&gv);
+      float2 g0 = __bfloat1622float2(gb[0]), g1 = __bfloat1622float2(gb[1]);
+      __nv_bfloat162 o0 = __floats2bfloat162_rn(m.x * inv * g0.x, m.y * inv * g0.y);
+      __nv_bfloat162 o1 = __floats2bfloat162_rn(m.z * inv * g1.x, m.w * inv * g1.y);
+      *reinterpret_cast<uint2*>(obase + idx) =
+          make_uint2(*reinterpret_cast<const unsigned*>(&o0), *reinterpret_cast<const unsigned*>(&o1));
+    }
+    __syncthreads();
+  }
+}
+
+__global__ void __launch_bounds__(256)
+k_add_bf16_to_active_bank_sp(const BF* __restrict__ a2a_in, int sub_rows,
+                             int local_r0, int global_r0, int n_valid,
+                             float* __restrict__ active_bank) {
+  const int ri = static_cast<int>(blockIdx.y);
+  const int idx = (static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x)) * 4;
+  if (idx >= kHidden || ri >= sub_rows) return;
+  if (n_valid > 0 && global_r0 + ri >= n_valid) return;
+  float r0 = 0.f, r1 = 0.f, r2 = 0.f, r3 = 0.f;
+#pragma unroll
+  for (int p = 0; p < kWorld; ++p) {
+    uint2 v = *reinterpret_cast<const uint2*>(
+        a2a_in + (static_cast<size_t>(p) * sub_rows + ri) * kHidden + idx);
+    const __nv_bfloat162* bv = reinterpret_cast<const __nv_bfloat162*>(&v);
+    float2 f0 = __bfloat1622float2(bv[0]), f1 = __bfloat1622float2(bv[1]);
+    r0 += f0.x; r1 += f0.y; r2 += f1.x; r3 += f1.y;
+  }
+  float2 b0 = __bfloat1622float2(__floats2bfloat162_rn(r0, r1));
+  float2 b1 = __bfloat1622float2(__floats2bfloat162_rn(r2, r3));
+  float4* dst = reinterpret_cast<float4*>(active_bank + static_cast<size_t>(local_r0 + ri) * kHidden + idx);
+  float4 prev = *dst;
+  *dst = make_float4(prev.x + b0.x, prev.y + b0.y, prev.z + b1.x, prev.w + b1.y);
+}
+
+__global__ void __launch_bounds__(256)
+k_copy_tap_tail(const BF* __restrict__ src_all, int tap_r0, int tap_cnt,
+                BF* __restrict__ tap_dst, int tap_stride) {
+  const int tr = static_cast<int>(blockIdx.y);
+  const int idx = (static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x)) * 4;
+  if (tr >= tap_cnt || idx >= kHidden) return;
+  *reinterpret_cast<uint2*>(tap_dst + static_cast<size_t>(tr) * tap_stride + idx) =
+      *reinterpret_cast<const uint2*>(src_all + static_cast<size_t>(tap_r0 + tr) * kHidden + idx);
 }
 
 __global__ void __launch_bounds__(256)
@@ -4017,7 +4217,7 @@ k_cr_2w(const BF* __restrict__ x_bf, const __half* __restrict__ x_f16, long long
 inline void q8_gemv(const __half* x_f16, long long ldx, int rows, int k,
                     const int8_t* w, const __half* sc, int n,
                     void* y, long long ldy, bool out_f32, bool add, cudaStream_t stream) {
-  if ((rows == 1 || rows == 5) && n >= 256 && (k % 16 == 0)) {
+  if ((rows == 1 || rows == 5 || rows == 9) && n >= 256 && (k % 16 == 0)) {
     if (k <= 1024) {
       const dim3 grid((n + 15) / 16);
       auto disp16 = [&]<int R>() {
@@ -4030,7 +4230,8 @@ inline void q8_gemv(const __half* x_f16, long long ldx, int rows, int k,
         }
       };
       if (rows == 1) disp16.template operator()<1>();
-      else disp16.template operator()<5>();
+      else if (rows == 5) disp16.template operator()<5>();
+      else disp16.template operator()<9>();
       return;
     }
     const dim3 grid((n + 7) / 8);
@@ -4044,7 +4245,8 @@ inline void q8_gemv(const __half* x_f16, long long ldx, int rows, int k,
       }
     };
     if (rows == 1) disp.template operator()<1>();
-    else disp.template operator()<5>();
+    else if (rows == 5) disp.template operator()<5>();
+    else disp.template operator()<9>();
     return;
   }
   const int splits = detail::pick_splits_for(n, k, 64);
@@ -4065,7 +4267,7 @@ inline void q8_gemv(const __half* x_f16, long long ldx, int rows, int k,
 inline void bf16_gemv(const BF* x_bf, long long ldx, int rows, int k,
                       const BF* w, int n, void* y, long long ldy,
                       bool out_f32, bool add, cudaStream_t stream) {
-  if ((rows == 1 || rows == 4 || rows == 5) && n >= 256 && (k % 8 == 0)) {
+  if ((rows == 1 || rows == 4 || rows == 5 || rows == 9) && n >= 256 && (k % 8 == 0)) {
     if (k <= 128) {
       const dim3 grid((n + 15) / 16);
       auto disp16 = [&]<int R>() {
@@ -4079,7 +4281,8 @@ inline void bf16_gemv(const BF* x_bf, long long ldx, int rows, int k,
       };
       if (rows == 1) disp16.template operator()<1>();
       else if (rows == 4) disp16.template operator()<4>();
-      else disp16.template operator()<5>();
+      else if (rows == 5) disp16.template operator()<5>();
+      else disp16.template operator()<9>();
       return;
     }
     const dim3 grid((n + 7) / 8);
@@ -4094,7 +4297,8 @@ inline void bf16_gemv(const BF* x_bf, long long ldx, int rows, int k,
     };
     if (rows == 1) disp.template operator()<1>();
     else if (rows == 4) disp.template operator()<4>();
-    else disp.template operator()<5>();
+    else if (rows == 5) disp.template operator()<5>();
+    else disp.template operator()<9>();
     return;
   }
   const int splits = detail::pick_splits_for(n, k, 32);
@@ -4116,7 +4320,7 @@ inline void gemv_multi(const BF* x_bf, const __half* x_f16, long long ldx, int r
                        const detail::MultiSeg* segs, int count, cudaStream_t stream) {
   int total_rows = 0;
   for (int i = 0; i < count; ++i) total_rows += segs[i].n;
-  if ((rows == 1 || rows == 5) && total_rows >= 256 && (k % 16 == 0)) {
+  if ((rows == 1 || rows == 5 || rows == 9) && total_rows >= 256 && (k % 16 == 0)) {
     detail::Multi1RowPlan p1{};
     p1.count = count;
     int r0 = 0;
@@ -4132,12 +4336,16 @@ inline void gemv_multi(const BF* x_bf, const __half* x_f16, long long ldx, int r
     if (all_bf_no_add) {
       if (rows == 1)
         glm53_pdl::launch(detail::k_gemv_multi_1row_fast<1>, grid, 256, 0, stream, x_bf, x_f16, ldx, k, p1);
-      else
+      else if (rows == 5)
         glm53_pdl::launch(detail::k_gemv_multi_1row_fast<5>, grid, 256, 0, stream, x_bf, x_f16, ldx, k, p1);
+      else
+        glm53_pdl::launch(detail::k_gemv_multi_1row_fast<9>, grid, 256, 0, stream, x_bf, x_f16, ldx, k, p1);
     } else if (rows == 1) {
       glm53_pdl::launch(detail::k_gemv_multi_1row<1>, grid, 256, 0, stream, x_bf, x_f16, ldx, k, p1);
-    } else {
+    } else if (rows == 5) {
       glm53_pdl::launch(detail::k_gemv_multi_1row<5>, grid, 256, 0, stream, x_bf, x_f16, ldx, k, p1);
+    } else {
+      glm53_pdl::launch(detail::k_gemv_multi_1row<9>, grid, 256, 0, stream, x_bf, x_f16, ldx, k, p1);
     }
     return;
   }
@@ -4172,15 +4380,18 @@ inline void gemv_multi(const BF* x_bf, const __half* x_f16, long long ldx, int r
 inline bool q8_gemv_stage(const __half* x_f16, long long ldx, int rows, int k,
                           const int8_t* w, const __half* sc, int n,
                           BF* own_y, long long ldy, bool add, RdmaFabric& ring, cudaStream_t stream) {
-  if ((rows == 1 || rows == 5) && n >= 256 && (k % 16 == 0)) {
+  if ((rows == 1 || rows == 5 || rows == 9) && n >= 256 && (k % 16 == 0)) {
     if (add && k <= 1024 && (n % 8 == 0)) {
       if (!ring.begin_fused(stream)) throw std::runtime_error("q8_16lane_stage begin_fused failed");
       const dim3 grid(std::min(160, (n + 15) / 16));
       if (rows == 1)
         glm53_pdl::launch(detail::k_q8_16lane_stage<1, true>, grid, 256, 0, stream,
                           x_f16, ldx, k, w, sc, n, own_y, ldy, ring.dev_view());
-      else
+      else if (rows == 5)
         glm53_pdl::launch(detail::k_q8_16lane_stage<5, true>, grid, 256, 0, stream,
+                          x_f16, ldx, k, w, sc, n, own_y, ldy, ring.dev_view());
+      else
+        glm53_pdl::launch(detail::k_q8_16lane_stage<9, true>, grid, 256, 0, stream,
                           x_f16, ldx, k, w, sc, n, own_y, ldy, ring.dev_view());
       return true;
     }
@@ -4190,8 +4401,11 @@ inline bool q8_gemv_stage(const __half* x_f16, long long ldx, int rows, int k,
       if (rows == 1)
         glm53_pdl::launch(detail::k_q8_1row_stage_pers<1>, grid, 256, 0, stream,
                           x_f16, ldx, k, w, sc, n, own_y, ldy, ring.dev_view());
-      else
+      else if (rows == 5)
         glm53_pdl::launch(detail::k_q8_1row_stage_pers<5>, grid, 256, 0, stream,
+                          x_f16, ldx, k, w, sc, n, own_y, ldy, ring.dev_view());
+      else
+        glm53_pdl::launch(detail::k_q8_1row_stage_pers<9>, grid, 256, 0, stream,
                           x_f16, ldx, k, w, sc, n, own_y, ldy, ring.dev_view());
       return true;
     }
@@ -4203,14 +4417,17 @@ inline bool q8_gemv_stage(const __half* x_f16, long long ldx, int rows, int k,
 inline bool bf16_gemv_stage(const BF* x_bf, long long ldx, int rows, int k,
                             const BF* w, int n, BF* own_y, long long ldy,
                             bool add, RdmaFabric& ring, cudaStream_t stream) {
-  if ((rows == 1 || rows == 5) && !add && n >= 256 && (k % 8 == 0) && (n % 4 == 0)) {
+  if ((rows == 1 || rows == 5 || rows == 9) && !add && n >= 256 && (k % 8 == 0) && (n % 4 == 0)) {
     if (!ring.begin_fused(stream)) throw std::runtime_error("bf16_1row_stage begin_fused failed");
     const dim3 grid(std::min(192, (n + 7) / 8));
     if (rows == 1)
       glm53_pdl::launch(detail::k_bf16_1row_stage_pers<1>, grid, 256, 0, stream,
                         x_bf, ldx, k, w, n, own_y, ldy, ring.dev_view());
-    else
+    else if (rows == 5)
       glm53_pdl::launch(detail::k_bf16_1row_stage_pers<5>, grid, 256, 0, stream,
+                        x_bf, ldx, k, w, n, own_y, ldy, ring.dev_view());
+    else
+      glm53_pdl::launch(detail::k_bf16_1row_stage_pers<9>, grid, 256, 0, stream,
                         x_bf, ldx, k, w, n, own_y, ldy, ring.dev_view());
     return true;
   }
@@ -4227,7 +4444,7 @@ inline bool gemv_multi_stage(const BF* x_bf, const __half* x_f16, long long ldx,
     total_rows += segs[i].n;
     if (segs[i].out_f32 || segs[i].add) all_bf_no_add = false;
   }
-  if ((rows == 1 || rows == 5) && all_bf_no_add && total_rows >= 256 &&
+  if ((rows == 1 || rows == 5 || rows == 9) && all_bf_no_add && total_rows >= 256 &&
       (k % 16 == 0) && (total_rows % 4 == 0) && (row_width % 4 == 0)) {
     detail::Multi1RowPlan p1{};
     p1.count = count;
@@ -4243,8 +4460,11 @@ inline bool gemv_multi_stage(const BF* x_bf, const __half* x_f16, long long ldx,
     if (rows == 1)
       glm53_pdl::launch(detail::k_gemv_multi_1row_stage<1>, grid, 256, 0, stream,
                         x_bf, x_f16, ldx, k, p1, row_width, ring.dev_view());
-    else
+    else if (rows == 5)
       glm53_pdl::launch(detail::k_gemv_multi_1row_stage<5>, grid, 256, 0, stream,
+                        x_bf, x_f16, ldx, k, p1, row_width, ring.dev_view());
+    else
+      glm53_pdl::launch(detail::k_gemv_multi_1row_stage<9>, grid, 256, 0, stream,
                         x_bf, x_f16, ldx, k, p1, row_width, ring.dev_view());
     return true;
   }
@@ -4255,28 +4475,23 @@ inline bool gemv_multi_stage(const BF* x_bf, const __half* x_f16, long long ldx,
 inline void q6_gemv(const __half* x_f16, long long ldx, int rows, int k,
                     const uint8_t* packed, const __half* sc, const __half* bs,
                     int n, void* y, long long ldy, bool out_f32, bool add, cudaStream_t stream) {
-  if ((rows == 1 || rows == 5) && k == 1536 && n >= 256 && (n % 2 == 0)) {
+  if ((rows == 1 || rows == 5 || rows == 9) && k == 1536 && n >= 256 && (n % 2 == 0)) {
     const dim3 grid((n + 7) / 8);
-    if (rows == 1) {
+    auto disp_dn = [&]<int R, int MinBlks>() {
       if (out_f32) {
-        if (add) glm53_pdl::launch(detail::k_q6_dn_light<1, true, true, 2>, grid, 128, 0, stream, x_f16, ldx, packed, sc, bs, n, y, ldy);
-        else glm53_pdl::launch(detail::k_q6_dn_light<1, true, false, 2>, grid, 128, 0, stream, x_f16, ldx, packed, sc, bs, n, y, ldy);
+        if (add) glm53_pdl::launch(detail::k_q6_dn_light<R, true, true, 2, MinBlks>, grid, 128, 0, stream, x_f16, ldx, packed, sc, bs, n, y, ldy);
+        else glm53_pdl::launch(detail::k_q6_dn_light<R, true, false, 2, MinBlks>, grid, 128, 0, stream, x_f16, ldx, packed, sc, bs, n, y, ldy);
       } else {
-        if (add) glm53_pdl::launch(detail::k_q6_dn_light<1, false, true, 2>, grid, 128, 0, stream, x_f16, ldx, packed, sc, bs, n, y, ldy);
-        else glm53_pdl::launch(detail::k_q6_dn_light<1, false, false, 2>, grid, 128, 0, stream, x_f16, ldx, packed, sc, bs, n, y, ldy);
+        if (add) glm53_pdl::launch(detail::k_q6_dn_light<R, false, true, 2, MinBlks>, grid, 128, 0, stream, x_f16, ldx, packed, sc, bs, n, y, ldy);
+        else glm53_pdl::launch(detail::k_q6_dn_light<R, false, false, 2, MinBlks>, grid, 128, 0, stream, x_f16, ldx, packed, sc, bs, n, y, ldy);
       }
-      return;
-    }
-    if (out_f32) {
-      if (add) glm53_pdl::launch(detail::k_q6_dn_light<5, true, true, 2, 4>, grid, 128, 0, stream, x_f16, ldx, packed, sc, bs, n, y, ldy);
-      else glm53_pdl::launch(detail::k_q6_dn_light<5, true, false, 2, 4>, grid, 128, 0, stream, x_f16, ldx, packed, sc, bs, n, y, ldy);
-    } else {
-      if (add) glm53_pdl::launch(detail::k_q6_dn_light<5, false, true, 2, 4>, grid, 128, 0, stream, x_f16, ldx, packed, sc, bs, n, y, ldy);
-      else glm53_pdl::launch(detail::k_q6_dn_light<5, false, false, 2, 4>, grid, 128, 0, stream, x_f16, ldx, packed, sc, bs, n, y, ldy);
-    }
+    };
+    if (rows == 1) disp_dn.template operator()<1, 6>();
+    else if (rows == 5) disp_dn.template operator()<5, 4>();
+    else disp_dn.template operator()<9, 3>();
     return;
   }
-  if ((rows == 1 || rows == 5) && n >= 256 && (k % 64 == 0)) {
+  if ((rows == 1 || rows == 5 || rows == 9) && n >= 256 && (k % 64 == 0)) {
     const dim3 grid((n + 3) / 4);
     auto disp = [&]<int R, int Hint>() {
       if (out_f32) {
@@ -4289,10 +4504,12 @@ inline void q6_gemv(const __half* x_f16, long long ldx, int rows, int k,
     };
     if (k < 4096) {
       if (rows == 1) disp.template operator()<1, 2>();
-      else disp.template operator()<5, 2>();
+      else if (rows == 5) disp.template operator()<5, 2>();
+      else disp.template operator()<9, 2>();
     } else {
       if (rows == 1) disp.template operator()<1, 0>();
-      else disp.template operator()<5, 0>();
+      else if (rows == 5) disp.template operator()<5, 0>();
+      else disp.template operator()<9, 0>();
     }
     return;
   }
@@ -4315,12 +4532,14 @@ inline void q6_gemv_pair(const __half* x_f16, long long ldx, int rows, int k,
                          const uint8_t* p0, const __half* s0, const __half* b0, BF* y0,
                          const uint8_t* p1, const __half* s1, const __half* b1, BF* y1,
                          int n, cudaStream_t stream) {
-  if ((rows == 1 || rows == 5) && (k % 64 == 0)) {
+  if ((rows == 1 || rows == 5 || rows == 9) && (k % 64 == 0)) {
     const dim3 grid((2 * n + 3) / 4);
     if (rows == 1)
       glm53_pdl::launch(detail::k_q6_1row_pair<1, 0>, grid, 128, 0, stream, x_f16, ldx, k, p0, s0, b0, y0, p1, s1, b1, y1, n);
-    else
+    else if (rows == 5)
       glm53_pdl::launch(detail::k_q6_1row_pair<5, 0>, grid, 128, 0, stream, x_f16, ldx, k, p0, s0, b0, y0, p1, s1, b1, y1, n);
+    else
+      glm53_pdl::launch(detail::k_q6_1row_pair<9, 0>, grid, 128, 0, stream, x_f16, ldx, k, p0, s0, b0, y0, p1, s1, b1, y1, n);
     return;
   }
   const int tiles = (n + 31) / 32;
@@ -4360,12 +4579,15 @@ inline void q6_gate_up_situ(const __half* x_f16, long long ldx, int rows, int k,
                             const uint8_t* pg, const __half* sg, const __half* bg,
                             const uint8_t* pu, const __half* su, const __half* bu,
                             BF* out_bf, __half* out_f16, BF* tmp_up, int n, cudaStream_t stream) {
-  if ((rows == 1 || rows == 5) && (k % 64 == 0)) {
+  if ((rows == 1 || rows == 5 || rows == 9) && (k % 64 == 0)) {
     if (rows == 1)
       glm53_pdl::launch(detail::k_q6_gu_split16<1, 2, 8, 4>, dim3((n + 7) / 8), 256, 0, stream,
                         x_f16, ldx, k, pg, sg, bg, pu, su, bu, n, out_bf, out_f16);
-    else
+    else if (rows == 5)
       glm53_pdl::launch(detail::k_q6_gu_split16<5, 2, 4, 4>, dim3((n + 3) / 4), 128, 0, stream,
+                        x_f16, ldx, k, pg, sg, bg, pu, su, bu, n, out_bf, out_f16);
+    else
+      glm53_pdl::launch(detail::k_q6_gu_split16<9, 2, 4, 3>, dim3((n + 3) / 4), 128, 0, stream,
                         x_f16, ldx, k, pg, sg, bg, pu, su, bu, n, out_bf, out_f16);
     return;
   }
@@ -6251,7 +6473,12 @@ __device__ __forceinline__ void jangt_gu_coal_r5_q(
     };
     if (cnt == 1) comp.template operator()<1>();
     else if (cnt == 2) comp.template operator()<2>();
-    else comp.template operator()<MaxR>();
+    else if constexpr (MaxR > 5) {
+      if (cnt <= 4) comp.template operator()<4>();
+      else comp.template operator()<MaxR>();
+    } else {
+      comp.template operator()<MaxR>();
+    }
     __syncwarp();
   }
 }
@@ -8009,11 +8236,19 @@ k_local_top32(const float* __restrict__ logits, int rows, int rank, ArgmaxPair* 
 
 // Merge 4 x 32 gathered ArgmaxPair -> exact global Top-32 per row + run DFlash2 candidate_selector
 // ALL ON GPU in ONE launch! Zero D2H!
+// When samp_params != nullptr && samp_params->temp > 0.f: computes exact reranked Top-32 softmax q_i(x),
+// samples d_i ~ q_i deterministically across all 4 TP ranks via Philox(seed, *d_pos + i, kRngTagDraft),
+// and stores (out_q_ids[i][32], out_q_probs[i][32]) for exact Leviathan verification!
+// When samp_params == nullptr || samp_params->temp <= 0.f: 100% bit-identical legacy greedy path!
 __global__ void __launch_bounds__(1024)
 k_global_draft_select(const ArgmaxPair* __restrict__ gathered, int draft_steps,
                       const float* __restrict__ projected, const BF* __restrict__ pred,
                       const BF* __restrict__ succ, const int* __restrict__ anchor_ptr,
-                      int* __restrict__ out_tokens) {
+                      int* __restrict__ out_tokens,
+                      const SampleParams* __restrict__ samp_params = nullptr,
+                      const int* __restrict__ d_pos = nullptr,
+                      int* __restrict__ out_q_ids = nullptr,
+                      float* __restrict__ out_q_probs = nullptr) {
   glm53_pdl::wait();
   __shared__ float top_v[4][32];
   __shared__ int top_id[4][32];
@@ -8081,13 +8316,660 @@ k_global_draft_select(const ArgmaxPair* __restrict__ gathered, int draft_steps,
       scores[c] = top_v[i][c] + s;
     __syncthreads();
     if (threadIdx.x == 0) {
-      int best = 0;
-      for (int j = 1; j < 32; ++j)
-        if (scores[j] > scores[best]) best = j;
-      prev = top_id[i][best];
-      out_tokens[i + 1] = prev;
+      if (!samp_params || samp_params->temp <= 0.f) {
+        int best = 0;
+        for (int j = 1; j < 32; ++j)
+          if (scores[j] > scores[best]) best = j;
+        prev = top_id[i][best];
+        out_tokens[i + 1] = prev;
+      } else {
+        int ord[kDraftTopK];
+        int n_fin = 0;
+        for (int j = 0; j < kDraftTopK; ++j) {
+          if (isfinite(scores[j]) && top_id[i][j] >= 0 && top_id[i][j] < kVocab)
+            ord[n_fin++] = j;
+        }
+        if (n_fin == 0) {
+          prev = 0;
+          out_tokens[i + 1] = 0;
+          if (out_q_ids && out_q_probs) {
+            for (int j = 0; j < kDraftTopK; ++j) {
+              out_q_ids[i * kDraftTopK + j] = -1;
+              out_q_probs[i * kDraftTopK + j] = 0.f;
+            }
+          }
+        } else {
+          // Sort finite candidates descending by (score, -token_id)
+          for (int a = 1; a < n_fin; ++a) {
+            const int key_idx = ord[a];
+            const float kv = scores[key_idx];
+            const int kid = top_id[i][key_idx];
+            int b = a - 1;
+            while (b >= 0 && (scores[ord[b]] < kv ||
+                              (scores[ord[b]] == kv && top_id[i][ord[b]] > kid))) {
+              ord[b + 1] = ord[b];
+              --b;
+            }
+            ord[b + 1] = key_idx;
+          }
+          const int k_lim = (samp_params->top_k > 0 && samp_params->top_k < n_fin)
+                                ? samp_params->top_k
+                                : n_fin;
+          const double inv_t = 1.0 / static_cast<double>(samp_params->temp);
+          const double mx = static_cast<double>(scores[ord[0]]);
+          double w[kDraftTopK];
+          double sum_w = 0.0;
+          for (int j = 0; j < k_lim; ++j) {
+            w[j] = exp((static_cast<double>(scores[ord[j]]) - mx) * inv_t);
+            sum_w += w[j];
+          }
+          int m = k_lim;
+          double kept_sum = sum_w;
+          if (samp_params->top_p < 1.0f && k_lim > 1) {
+            const double cut = sum_w * static_cast<double>(samp_params->top_p);
+            double acc = 0.0;
+            m = 0;
+            for (int j = 0; j < k_lim; ++j) {
+              acc += w[j];
+              ++m;
+              if (acc >= cut) break;
+            }
+            kept_sum = acc;
+          }
+          const double inv_sum = (kept_sum > 0.0) ? (1.0 / kept_sum) : 0.0;
+          float qf[kDraftTopK];
+          double pf_sum = 0.0;
+          for (int j = 0; j < m; ++j) {
+            qf[j] = static_cast<float>(w[j] * inv_sum);
+            pf_sum += static_cast<double>(qf[j]);
+          }
+          if (pf_sum <= 0.0) {
+            qf[0] = 1.0f;
+            pf_sum = 1.0;
+            m = 1;
+          }
+          if (out_q_ids && out_q_probs) {
+            for (int j = 0; j < m; ++j) {
+              out_q_ids[i * kDraftTopK + j] = top_id[i][ord[j]];
+              out_q_probs[i * kDraftTopK + j] = qf[j];
+            }
+            for (int j = m; j < kDraftTopK; ++j) {
+              out_q_ids[i * kDraftTopK + j] = -1;
+              out_q_probs[i * kDraftTopK + j] = 0.f;
+            }
+          }
+          const uint32_t pos_i = static_cast<uint32_t>((d_pos ? *d_pos : 0) + i);
+          const double u = philox_uniform_f64(samp_params->seed, pos_i, kRngTagDraft, 0u);
+          const double tgt = u * pf_sum;
+          double cdf = 0.0;
+          int chosen = m - 1;
+          for (int j = 0; j < m; ++j) {
+            cdf += static_cast<double>(qf[j]);
+            if (cdf > tgt) {
+              chosen = j;
+              break;
+            }
+          }
+          prev = top_id[i][ord[chosen]];
+          out_tokens[i + 1] = prev;
+        }
+      }
     }
     __syncthreads();
+  }
+}
+
+// Populate Dirac proposal q_i(d_toks[i+1]) = 1.0 for external/suffix drafts (i = 0 .. draft_steps-1).
+__global__ void __launch_bounds__(256)
+k_fill_dirac_draft_q(const int* __restrict__ d_toks, int draft_steps,
+                     int* __restrict__ q_ids, float* __restrict__ q_probs) {
+  glm53_pdl::wait();
+  const int idx = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+  if (idx >= draft_steps * kDraftTopK) return;
+  const int i = idx / kDraftTopK;
+  const int j = idx - i * kDraftTopK;
+  q_ids[idx] = (j == 0) ? d_toks[i + 1] : -1;
+  q_probs[idx] = (j == 0) ? 1.0f : 0.0f;
+}
+
+// Exact GPU Full-Vocab (163,840) Target Distribution + Leviathan Rejection & Residual Sampler!
+// Grid: dim3(R), Block: 512 threads (100% deterministic across all 4 TP ranks, ~28.6 KiB static SMEM!).
+// - Input layout: full_dev[(rank * R + i) * kLocalVocab + local_x] (rank-major gathered from decode_ring->gather!)
+// - R == 1: single-token exact temperature + top_k + top_p sampling (kills Python sort!)
+// - R == 5 or R == 9: parallel per-row exact Leviathan accept/reject + residual sampling on i < R-1,
+//   exact bonus token sampling on i == R-1!
+template <int R>
+__global__ void __launch_bounds__(512)
+k_leviathan_row_sample(const float* __restrict__ full_dev,
+                       const int* __restrict__ d_toks,
+                       const int* __restrict__ d_pos,
+                       const SampleParams* __restrict__ sp,
+                       const int* __restrict__ draft_q_ids,
+                       const float* __restrict__ draft_q_probs,
+                       int* __restrict__ out_samples,
+                       int* __restrict__ out_accepted) {
+  glm53_pdl::wait();
+  const int i = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int p = tid >> 7;        // 0..3 rank shard
+  const int lt = tid & 127;      // 0..127 coalesced thread within shard
+  constexpr int kPerThr = kLocalVocab / 128;  // 320 exact (512 * 320 == 163,840)
+  const float* rank_row = full_dev + static_cast<size_t>(p * R + i) * kLocalVocab;
+
+  __shared__ unsigned s_cnt[2048];
+  __shared__ unsigned long long s_mass[2048];
+  __shared__ double s_sum[512];
+  __shared__ float s_wmax[16];
+  __shared__ int s_wid[16];
+  __shared__ int s_bad;
+  __shared__ float s_gmax;
+  __shared__ int s_gbest;
+  __shared__ uint32_t s_prefix;
+  __shared__ unsigned s_rem_k, s_bin_cnt, s_need_eq;
+  __shared__ unsigned long long s_rem_mass, s_bin_mass;
+  __shared__ int s_chosen_tid;
+  __shared__ double s_chosen_lo, s_target;
+  __shared__ int s_accept_flag;
+  __shared__ int s_q_ids[kDraftTopK];
+  __shared__ double s_q_probs[kDraftTopK];
+  __shared__ int s_q_n;
+
+  // Phase 1: Global max + NaN/Inf detection
+  if (tid == 0) s_bad = 0;
+  __syncthreads();
+  float best_v = -INFINITY;
+  int best_id = -1;
+  int local_bad = 0;
+  for (int k = 0; k < kPerThr; ++k) {
+    const int lx = k * 128 + lt;
+    const int gx = p * kLocalVocab + lx;
+    const float v = rank_row[lx];
+    if (!isfinite(v)) {
+      local_bad = 1;
+    } else if (v > best_v || (v == best_v && (best_id < 0 || gx < best_id))) {
+      best_v = v;
+      best_id = gx;
+    }
+  }
+  if (local_bad) atomicExch(&s_bad, 1);
+#pragma unroll
+  for (int d = 16; d; d >>= 1) {
+    const float ov = __shfl_down_sync(0xffffffffu, best_v, d);
+    const int oi = __shfl_down_sync(0xffffffffu, best_id, d);
+    if (ov > best_v || (ov == best_v && oi >= 0 && (best_id < 0 || oi < best_id))) {
+      best_v = ov;
+      best_id = oi;
+    }
+  }
+  if (lane == 0) { s_wmax[warp] = best_v; s_wid[warp] = best_id; }
+  __syncthreads();
+  if (tid == 0) {
+    float gm = -INFINITY;
+    int gi = -1;
+    for (int w = 0; w < 16; ++w) {
+      if (s_wmax[w] > gm || (s_wmax[w] == gm && s_wid[w] >= 0 && (gi < 0 || s_wid[w] < gi))) {
+        gm = s_wmax[w];
+        gi = s_wid[w];
+      }
+    }
+    s_gmax = gm;
+    s_gbest = gi;
+  }
+  __syncthreads();
+
+  if (s_bad != 0 || s_gbest < 0) {
+    if (tid == 0) {
+      out_samples[i] = -1;
+      if (out_accepted) out_accepted[i] = 0;
+    }
+    return;
+  }
+
+  const float temp = sp->temp;
+  const float top_p = sp->top_p;
+  const int top_k = sp->top_k;
+  const uint64_t seed = sp->seed;
+  const uint32_t pos_i = static_cast<uint32_t>(*d_pos + i);
+  const float g_max = s_gmax;
+  const int g_best = s_gbest;
+  const bool verify_draft = (i < R - 1) && (draft_q_ids != nullptr) && (draft_q_probs != nullptr);
+
+  if (verify_draft) {
+    if (tid == 0) {
+      int cnt = 0;
+      double qsum = 0.0;
+      const int* qid_row = draft_q_ids + i * kDraftTopK;
+      const float* qp_row = draft_q_probs + i * kDraftTopK;
+      for (int j = 0; j < kDraftTopK; ++j) {
+        const int qid = qid_row[j];
+        const float qp = qp_row[j];
+        if (qid >= 0 && qid < kVocab && isfinite(qp) && qp > 0.f) {
+          s_q_ids[cnt] = qid;
+          s_q_probs[cnt] = static_cast<double>(qp);
+          qsum += static_cast<double>(qp);
+          ++cnt;
+        }
+      }
+      if (qsum > 0.0) {
+        const double inv_q = 1.0 / qsum;
+        for (int j = 0; j < cnt; ++j) s_q_probs[j] *= inv_q;
+      }
+      s_q_n = cnt;
+    }
+    __syncthreads();
+  }
+
+  auto lookup_q_smem = [&](int tok) -> double {
+    double q = 0.0;
+    const int qn = s_q_n;
+    for (int j = 0; j < qn; ++j)
+      if (s_q_ids[j] == tok) q += s_q_probs[j];
+    return q;
+  };
+
+  // Fast exact path for temp <= 0 or top_k == 1 (p(g_best) = 1.0)
+  if (temp <= 0.f || top_k == 1) {
+    if (tid == 0) {
+      if (verify_draft) {
+        const int d_i = d_toks[i + 1];
+        const double p_d = (d_i == g_best) ? 1.0 : 0.0;
+        const double q_d = lookup_q_smem(d_i);
+        const double u_acc = philox_uniform_f64(seed, pos_i, kRngTagAccept, 0u);
+        const bool acc = leviathan_should_accept(p_d, q_d, u_acc);
+        if (out_accepted) out_accepted[i] = acc ? 1 : 0;
+        out_samples[i] = acc ? d_i : g_best;
+      } else {
+        if (out_accepted) out_accepted[i] = 0;
+        out_samples[i] = g_best;
+      }
+    }
+    return;
+  }
+
+  const double inv_temp = 1.0 / static_cast<double>(temp);
+  uint32_t tk_key = 0u;
+  int tk_id_lim = kVocab;
+
+  // Helper: 2-pass ascending global_x radix tie-break for exact need_eq-th smallest ID at target_key.
+  auto find_tie_id_limit = [&](uint32_t target_key, unsigned need_eq,
+                               uint32_t bound_key, int bound_id_lim) -> int {
+    // Pass 0: bits 17..9 (512 bins, since kVocab = 163840 < 2^18)
+    s_cnt[tid] = 0u;
+    __syncthreads();
+    for (int k = 0; k < kPerThr; ++k) {
+      const int lx = k * 128 + lt;
+      const int gx = p * kLocalVocab + lx;
+      const uint32_t key = samp_orderable_f32(rank_row[lx]);
+      const bool in_b = (key > bound_key) || (key == bound_key && gx < bound_id_lim);
+      if (in_b && key == target_key) atomicAdd(&s_cnt[gx >> 9], 1u);
+    }
+    __syncthreads();
+    if (tid == 0) {
+      unsigned acc = 0u;
+      uint32_t chosen_b = 0u;
+      for (int b = 0; b < 512; ++b) {
+        if (acc + s_cnt[b] >= need_eq) {
+          chosen_b = static_cast<uint32_t>(b);
+          break;
+        }
+        acc += s_cnt[b];
+      }
+      s_prefix = chosen_b << 9;
+      s_rem_k = need_eq - acc;
+    }
+    __syncthreads();
+    const uint32_t hi_pfx = s_prefix;
+    // Pass 1: bits 8..0 (512 bins)
+    s_cnt[tid] = 0u;
+    __syncthreads();
+    for (int k = 0; k < kPerThr; ++k) {
+      const int lx = k * 128 + lt;
+      const int gx = p * kLocalVocab + lx;
+      if ((static_cast<uint32_t>(gx) & ~511u) == hi_pfx) {
+        const uint32_t key = samp_orderable_f32(rank_row[lx]);
+        const bool in_b = (key > bound_key) || (key == bound_key && gx < bound_id_lim);
+        if (in_b && key == target_key) atomicAdd(&s_cnt[gx & 511], 1u);
+      }
+    }
+    __syncthreads();
+    if (tid == 0) {
+      unsigned acc = 0u;
+      uint32_t chosen_b = 0u;
+      const unsigned target_rem = s_rem_k;
+      for (int b = 0; b < 512; ++b) {
+        if (acc + s_cnt[b] >= target_rem) {
+          chosen_b = static_cast<uint32_t>(b);
+          break;
+        }
+        acc += s_cnt[b];
+      }
+      s_prefix = (hi_pfx | chosen_b) + 1u;
+    }
+    __syncthreads();
+    return static_cast<int>(s_prefix);
+  };
+
+  // Phase 2a: Exact top_k cutoff via 3-pass (11+11+10-bit) deterministic radix select
+  if (top_k > 0 && top_k < kVocab) {
+    if (tid == 0) { s_prefix = 0u; s_rem_k = static_cast<unsigned>(top_k); s_bin_cnt = 0u; }
+    __syncthreads();
+    constexpr int kShifts[3] = {21, 10, 0};
+    constexpr uint32_t kMasks[3] = {2047u, 2047u, 1023u};
+    constexpr int kBins[3] = {2048, 2048, 1024};
+    constexpr uint32_t kMatchMasks[3] = {0u, 0xFFE00000u, 0xFFFFFC00u};
+    for (int pass = 0; pass < 3; ++pass) {
+      const int nbins = kBins[pass];
+      const int sh = kShifts[pass];
+      const uint32_t msk = kMasks[pass];
+      const uint32_t mm = kMatchMasks[pass];
+      const uint32_t cur_pfx = s_prefix;
+      for (int b = tid; b < nbins; b += 512) s_cnt[b] = 0u;
+      __syncthreads();
+      for (int k = 0; k < kPerThr; ++k) {
+        const uint32_t key = samp_orderable_f32(rank_row[k * 128 + lt]);
+        if ((key & mm) == cur_pfx) atomicAdd(&s_cnt[(key >> sh) & msk], 1u);
+      }
+      __syncthreads();
+      if (tid == 0) {
+        unsigned acc = 0u;
+        const unsigned rem = s_rem_k;
+        int chosen_b = 0;
+        for (int b = nbins - 1; b >= 0; --b) {
+          if (acc + s_cnt[b] >= rem) {
+            chosen_b = b;
+            break;
+          }
+          acc += s_cnt[b];
+        }
+        s_prefix = cur_pfx | (static_cast<uint32_t>(chosen_b) << sh);
+        s_rem_k = rem - acc;
+        s_bin_cnt = s_cnt[chosen_b];
+      }
+      __syncthreads();
+    }
+    tk_key = s_prefix;
+    if (s_rem_k < s_bin_cnt)
+      tk_id_lim = find_tie_id_limit(tk_key, s_rem_k, 0u, kVocab);
+    else
+      tk_id_lim = kVocab;
+  }
+
+  uint32_t cut_key = tk_key;
+  int cut_id_lim = tk_id_lim;
+
+  // Phase 2b: Exact top_p cutoff via 3-pass (11+11+10-bit) associative uint64_t (2^44 fixed-point) radix!
+  if (top_p < 1.0f) {
+    if (tid == 0) { s_prefix = 0u; s_rem_mass = 0ULL; s_bin_cnt = 0u; s_bin_mass = 0ULL; }
+    __syncthreads();
+    constexpr int kShifts[3] = {21, 10, 0};
+    constexpr uint32_t kMasks[3] = {2047u, 2047u, 1023u};
+    constexpr int kBins[3] = {2048, 2048, 1024};
+    constexpr uint32_t kMatchMasks[3] = {0u, 0xFFE00000u, 0xFFFFFC00u};
+    for (int pass = 0; pass < 3; ++pass) {
+      const int nbins = kBins[pass];
+      const int sh = kShifts[pass];
+      const uint32_t msk = kMasks[pass];
+      const uint32_t mm = kMatchMasks[pass];
+      const uint32_t cur_pfx = s_prefix;
+      for (int b = tid; b < nbins; b += 512) { s_cnt[b] = 0u; s_mass[b] = 0ULL; }
+      __syncthreads();
+      for (int k = 0; k < kPerThr; ++k) {
+        const int lx = k * 128 + lt;
+        const int gx = p * kLocalVocab + lx;
+        const float v = rank_row[lx];
+        const uint32_t key = samp_orderable_f32(v);
+        const bool in_tk = (key > tk_key) || (key == tk_key && gx < tk_id_lim);
+        if (in_tk && ((key & mm) == cur_pfx)) {
+          const uint32_t b = (key >> sh) & msk;
+          const unsigned long long wq = samp_weight_u64(v, g_max, inv_temp);
+          atomicAdd(&s_cnt[b], 1u);
+          if (wq != 0ULL) atomicAdd(&s_mass[b], wq);
+        }
+      }
+      __syncthreads();
+      if (tid == 0) {
+        unsigned long long rem = s_rem_mass;
+        if (pass == 0) {
+          unsigned long long tot = 0ULL;
+          for (int b = 0; b < nbins; ++b) tot += s_mass[b];
+          const double scaled_cut = ceil(static_cast<double>(top_p) * static_cast<double>(tot));
+          unsigned long long tgt = static_cast<unsigned long long>(scaled_cut);
+          if (tgt < 1ULL) tgt = 1ULL;
+          if (tgt > tot) tgt = tot;
+          rem = tgt;
+        }
+        unsigned long long acc = 0ULL;
+        int chosen_b = 0;
+        for (int b = nbins - 1; b >= 0; --b) {
+          if (s_mass[b] > 0ULL && acc + s_mass[b] >= rem) {
+            chosen_b = b;
+            break;
+          }
+          acc += s_mass[b];
+        }
+        s_prefix = cur_pfx | (static_cast<uint32_t>(chosen_b) << sh);
+        s_rem_mass = (rem > acc) ? (rem - acc) : 1ULL;
+        s_bin_cnt = s_cnt[chosen_b];
+        s_bin_mass = s_mass[chosen_b];
+      }
+      __syncthreads();
+    }
+    const uint32_t tp_key = s_prefix;
+    if (tid == 0) {
+      const unsigned bc = s_bin_cnt;
+      unsigned long long w_tp = (bc > 0u) ? (s_bin_mass / static_cast<unsigned long long>(bc)) : 1ULL;
+      if (w_tp == 0ULL) w_tp = 1ULL;
+      unsigned long long need = (s_rem_mass + w_tp - 1ULL) / w_tp;
+      if (need < 1ULL) need = 1ULL;
+      if (need > static_cast<unsigned long long>(bc)) need = static_cast<unsigned long long>(bc);
+      s_need_eq = static_cast<unsigned>(need);
+    }
+    __syncthreads();
+    cut_key = tp_key;
+    if (s_need_eq < s_bin_cnt)
+      cut_id_lim = find_tie_id_limit(tp_key, s_need_eq, tk_key, tk_id_lim);
+    else
+      cut_id_lim = (tp_key == tk_key) ? tk_id_lim : kVocab;
+  }
+
+  // Phase 3: Exact deterministic FP64 normalization Z_p + Leviathan accept test
+  double my_p_sum = 0.0;
+  for (int k = 0; k < kPerThr; ++k) {
+    const int lx = k * 128 + lt;
+    const int gx = p * kLocalVocab + lx;
+    const float v = rank_row[lx];
+    const uint32_t key = samp_orderable_f32(v);
+    if (key > cut_key || (key == cut_key && gx < cut_id_lim))
+      my_p_sum += exp(static_cast<double>(v - g_max) * inv_temp);
+  }
+  s_sum[tid] = my_p_sum;
+  __syncthreads();
+
+  if (tid == 0) {
+    double z_p = 0.0;
+    for (int t = 0; t < 512; ++t) z_p += s_sum[t];
+    s_target = z_p;
+    if (verify_draft) {
+      const int d_i = d_toks[i + 1];
+      double p_d = 0.0;
+      if (d_i >= 0 && d_i < kVocab && z_p > 0.0) {
+        const int rp = d_i / kLocalVocab;
+        const int lx = d_i - rp * kLocalVocab;
+        const float vd = full_dev[static_cast<size_t>(rp * R + i) * kLocalVocab + lx];
+        const uint32_t kd = samp_orderable_f32(vd);
+        if (kd > cut_key || (kd == cut_key && d_i < cut_id_lim))
+          p_d = exp(static_cast<double>(vd - g_max) * inv_temp) / z_p;
+      }
+      const double q_d = lookup_q_smem(d_i);
+      const double u_acc = philox_uniform_f64(seed, pos_i, kRngTagAccept, 0u);
+      const bool acc = leviathan_should_accept(p_d, q_d, u_acc);
+      s_accept_flag = acc ? 1 : 0;
+      if (acc) {
+        out_samples[i] = d_i;
+        if (out_accepted) out_accepted[i] = 1;
+      }
+    } else {
+      s_accept_flag = 0;
+    }
+  }
+  __syncthreads();
+  if (s_accept_flag != 0) return;
+
+  // Phase 4: Exact deterministic sampling from p(x) (bonus/AR1) or r(x) = max(0, p(x) - q(x)) (rejected draft)
+  const double z_p = s_target;
+  const double inv_zp = (z_p > 0.0) ? (1.0 / z_p) : 0.0;
+
+  if (!verify_draft) {
+    if (tid == 0) {
+      const double u_res = philox_uniform_f64(seed, pos_i, kRngTagResid, 0u);
+      const double tgt = u_res * z_p;
+      double pref = 0.0;
+      int ct = -1;
+      double clo = 0.0;
+      int last_pos = -1;
+      double last_lo = 0.0;
+      for (int t = 0; t < 512; ++t) {
+        const double st = s_sum[t];
+        if (st > 0.0) { last_pos = t; last_lo = pref; }
+        if (ct < 0 && pref + st > tgt) { ct = t; clo = pref; break; }
+        pref += st;
+      }
+      if (ct < 0) { ct = last_pos; clo = last_lo; }
+      s_chosen_tid = ct;
+      s_chosen_lo = clo;
+      s_target = tgt;
+    }
+    __syncthreads();
+    if (s_chosen_tid < 0) {
+      if (tid == 0) { out_samples[i] = g_best; if (out_accepted) out_accepted[i] = 0; }
+      return;
+    }
+    if (tid == s_chosen_tid) {
+      double acc = s_chosen_lo;
+      const double tgt = s_target;
+      int chosen = g_best;
+      for (int k = 0; k < kPerThr; ++k) {
+        const int lx = k * 128 + lt;
+        const int gx = p * kLocalVocab + lx;
+        const float v = rank_row[lx];
+        const uint32_t key = samp_orderable_f32(v);
+        if (key > cut_key || (key == cut_key && gx < cut_id_lim)) {
+          const double w = exp(static_cast<double>(v - g_max) * inv_temp);
+          if (w > 0.0) chosen = gx;
+          acc += w;
+          if (acc > tgt) break;
+        }
+      }
+      out_samples[i] = chosen;
+      if (out_accepted) out_accepted[i] = 0;
+    }
+    return;
+  }
+
+  // Rejected draft: only the <= 32 threads whose slice intersects S_i rescan for max(0, p(x) - q(x))!
+  int my_qid[4];
+  double my_qp[4];
+  int my_qn = 0;
+  bool my_ovf = false;
+  const int qn = s_q_n;
+  for (int j = 0; j < qn; ++j) {
+    const int qid = s_q_ids[j];
+    const int qp_rank = qid / kLocalVocab;
+    const int q_lx = qid - qp_rank * kLocalVocab;
+    if (qp_rank == p && (q_lx & 127) == lt) {
+      if (my_qn < 4) {
+        my_qid[my_qn] = qid;
+        my_qp[my_qn] = s_q_probs[j];
+      } else {
+        my_ovf = true;
+      }
+      ++my_qn;
+    }
+  }
+  auto my_q_at = [&](int gx) -> double {
+    if (my_qn == 0) return 0.0;
+    if (!my_ovf) {
+      double q = 0.0;
+      for (int j = 0; j < my_qn; ++j)
+        if (my_qid[j] == gx) q += my_qp[j];
+      return q;
+    }
+    return lookup_q_smem(gx);
+  };
+
+  if (my_qn == 0) {
+    s_sum[tid] = my_p_sum * inv_zp;
+  } else {
+    double my_r_sum = 0.0;
+    for (int k = 0; k < kPerThr; ++k) {
+      const int lx = k * 128 + lt;
+      const int gx = p * kLocalVocab + lx;
+      const float v = rank_row[lx];
+      const uint32_t key = samp_orderable_f32(v);
+      double px = 0.0;
+      if (key > cut_key || (key == cut_key && gx < cut_id_lim))
+        px = exp(static_cast<double>(v - g_max) * inv_temp) * inv_zp;
+      const double rx = px - my_q_at(gx);
+      if (rx > 0.0) my_r_sum += rx;
+    }
+    s_sum[tid] = my_r_sum;
+  }
+  __syncthreads();
+
+  if (tid == 0) {
+    double z_res = 0.0;
+    for (int t = 0; t < 512; ++t) z_res += s_sum[t];
+    if (z_res <= 0.0) {
+      s_chosen_tid = -1;
+    } else {
+      const double u_res = philox_uniform_f64(seed, pos_i, kRngTagResid, 0u);
+      const double tgt = u_res * z_res;
+      double pref = 0.0;
+      int ct = -1;
+      double clo = 0.0;
+      int last_pos = -1;
+      double last_lo = 0.0;
+      for (int t = 0; t < 512; ++t) {
+        const double st = s_sum[t];
+        if (st > 0.0) { last_pos = t; last_lo = pref; }
+        if (ct < 0 && pref + st > tgt) { ct = t; clo = pref; break; }
+        pref += st;
+      }
+      if (ct < 0) { ct = last_pos; clo = last_lo; }
+      s_chosen_tid = ct;
+      s_chosen_lo = clo;
+      s_target = tgt;
+    }
+  }
+  __syncthreads();
+
+  if (s_chosen_tid < 0) {
+    if (tid == 0) { out_samples[i] = g_best; if (out_accepted) out_accepted[i] = 0; }
+    return;
+  }
+  if (tid == s_chosen_tid) {
+    double acc = s_chosen_lo;
+    const double tgt = s_target;
+    int chosen = g_best;
+    for (int k = 0; k < kPerThr; ++k) {
+      const int lx = k * 128 + lt;
+      const int gx = p * kLocalVocab + lx;
+      const float v = rank_row[lx];
+      const uint32_t key = samp_orderable_f32(v);
+      double px = 0.0;
+      if (key > cut_key || (key == cut_key && gx < cut_id_lim))
+        px = exp(static_cast<double>(v - g_max) * inv_temp) * inv_zp;
+      const double rx = px - my_q_at(gx);
+      if (rx > 0.0) {
+        chosen = gx;
+        acc += rx;
+        if (acc > tgt) break;
+      }
+    }
+    out_samples[i] = chosen;
+    if (out_accepted) out_accepted[i] = 0;
   }
 }
 

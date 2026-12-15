@@ -686,9 +686,13 @@ struct DFlash2V2 {
 
   // Propose 4 draft tokens anchored on `*d_anchor` at position `*d_pos`.
   // Writes [anchor, d1, d2, d3, d4] to `out_tokens` on ALL 4 RANKS (100% CUDA-Graph-capturable!).
+  // When `samp_params != nullptr`, samples d_i ~ Top-32 reranked softmax q_i and writes (out_q_ids, out_q_probs).
   void propose_graph(const BF* embed_shard, const int* d_anchor, const int* d_pos,
                      int* out_tokens, RdmaFabric& ring_comm,
-                     cudaStream_t s) const {
+                     cudaStream_t s,
+                     const SampleParams* samp_params = nullptr,
+                     int* out_q_ids = nullptr,
+                     float* out_q_probs = nullptr) const {
     // Row 0: vocab-sharded embed(anchor) -> fused BF16 AllReduce straight into x[0]; rows 1..4 = mask_embed!
     glm53_pdl::launch(k_vocab_embed, dim3((kHidden + 1023) / 1024, 1), 256, 0, s,
                       embed_shard, d_anchor, send_buf, 1, rank);
@@ -764,7 +768,8 @@ struct DFlash2V2 {
     if (!ring_comm.gather_end(top32_send, top32_recv, kDraftSteps * 32 * sizeof(ArgmaxPair), s))
       throw std::runtime_error("DFlash2 top32 gather_end failed: " + ring_comm.failure());
     glm53_pdl::launch(k_global_draft_select, dim3(1), 1024, 0, s,
-                      top32_recv, kDraftSteps, projected, pred, succ, d_anchor, out_tokens);
+                      top32_recv, kDraftSteps, projected, pred, succ, d_anchor, out_tokens,
+                      samp_params, d_pos, out_q_ids, out_q_probs);
   }
 };
 

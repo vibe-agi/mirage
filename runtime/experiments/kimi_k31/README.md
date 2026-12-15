@@ -82,6 +82,13 @@
 - 网关长文检索：2K（`1,762` tok，`4.74 s`）与 21.8K（`18,772` tok，`35.19 s`，端到端 `533.5 tok/s`）均精确召回 7 位口令。
 - **DCP=4 NVMe 前缀缓存重启命中**：`2,439` token 系统提示写入四机本地 NVMe（`mirage_k31_prefix_disk_writes_total=1`），经 Studio 完整重启清空显存后重发请求，直接从磁盘恢复 **`2,411` token**（`mirage_k31_prefix_disk_hits_total=1`，`cache_read_input_tokens=2411`，端到端从 `7.45 s` 降至 **`2.68 s`**）。
 
+#### 2026-12-15 V2 Apex 硬件撞墙优化实测（GPU 采样 DFlash2 + 后缀查表 + AttnRes SP）
+
+在 V2 Turbo 基础上新增四项无损硬件压榨，并在 4× DGX Spark 实机完成 A/B 验收（零目标权重改动、`MemAvail = 9.25–9.44 GiB`、主板 `<= 85°C`）：
+- **图内无损 GPU 采样 DFlash2（`temperature > 0`）**：将 163,840 词表纯 Python 排序替换为 CUDA Graph 内 Top-32 重排 Softmax + 确定性 Philox-4x32-10 Leviathan 拒绝采样（仅单次 `800 KiB` `decode_ring->gather`），`temp=0.7, top_p=0.95` 实测 **`32.94 tok/s`**（较 GPU AR1 `11.30 tok/s` 提速 **`2.92×`**，较旧版 Python 采样 `~8–10 tok/s` 提速 **`~3.5–4×`**，同种子 100% 确定性复现）。
+- **后缀查表 + DFlash2 混合验证（`R=5/9`）**：O(1) 4-gram 提示后缀匹配跳过草稿模型直入外部草稿图 `gx_ver5_ext` / `gx_ver9_ext`，逐字代码复制实测 **`36.67 tok/s`**（贪心）/ **`38.56 tok/s`**（采样 `T=0.7`，同 SHA 精确一致）。
+- **AttnRes 序列并行（`MIRAGE_K31_ATTNRES_SP=1`）+ DSA 索引重叠 + 4-Warp 块三角 WY**：4K 冷 Prefill 从 `572.6` 提升至 **`580.2 tok/s`**（`-134 ms/4K`，**反超发布方 `494 tok/s` +17.4%**，临时显存净省 `420 MiB`，36.5K 3/3 口令全中）。经实机消融，`k_gu8_loop_smem` 与 `q8_mm_pipe4` 因 DRAM 竞争回退已默认关闭（严守 `>= 1.00×` 铁律）。
+
 #### V2 部署步骤
 
 完成基础 `raw` 下载与 TP4 分片后，构建 V2 权重打包与引擎并注册到 Studio：

@@ -575,25 +575,27 @@ k_advance_ar(const int* __restrict__ pred_ids, int* __restrict__ d_pos,
   }
 }
 
-// vparams: [max_emit (1..5), stop0 (-1 or id), stop1 (-1 or id), unused]
+// vparams: [max_emit (1..R), stop0 (-1 or id), stop1 (-1 or id), unused]
+template <int R>
 __global__ void __launch_bounds__(32)
-k_advance_verify5(const int* __restrict__ pred_ids, int* __restrict__ d_pos,
-                  int* __restrict__ d_old_pos, int* __restrict__ d_toks,
-                  int* __restrict__ d_n_pend, int* __restrict__ d_n_commit,
-                  int* __restrict__ d_anchor, int* __restrict__ d_step_out,
-                  int* __restrict__ d_vstats, const int* __restrict__ d_vparams) {
+k_advance_verify(const int* __restrict__ pred_ids, int* __restrict__ d_pos,
+                 int* __restrict__ d_old_pos, int* __restrict__ d_toks,
+                 int* __restrict__ d_n_pend, int* __restrict__ d_n_commit,
+                 int* __restrict__ d_anchor, int* __restrict__ d_step_out,
+                 int* __restrict__ d_vstats, const int* __restrict__ d_vparams) {
   glm53_pdl::wait();
   if (threadIdx.x == 0) {
-    const int max_emit = d_vparams ? max(1, min(kDraftLen, d_vparams[0])) : kDraftLen;
+    constexpr int kDrafts = R - 1;
+    const int max_emit = d_vparams ? max(1, min(R, d_vparams[0])) : R;
     const int stop0 = d_vparams ? d_vparams[1] : -1;
     const int stop1 = d_vparams ? d_vparams[2] : -1;
     int accepted = 0;
-    for (int i = 0; i < kDraftSteps; ++i) {
+    for (int i = 0; i < kDrafts; ++i) {
       if (pred_ids[i] >= 0 && pred_ids[i] == d_toks[i + 1]) ++accepted;
       else break;
     }
     int raw_count = accepted + 1;
-    int emit[kDraftLen];
+    int emit[R];
     for (int i = 0; i < accepted; ++i) emit[i] = d_toks[i + 1];
     emit[accepted] = pred_ids[accepted];
     int n_commit = 0;
@@ -616,7 +618,57 @@ k_advance_verify5(const int* __restrict__ pred_ids, int* __restrict__ d_pos,
     if (d_vstats) {
       const int acc_emit = min(accepted, n_commit - 1);
       d_vstats[0] += 1;
-      d_vstats[1] += kDraftSteps;
+      d_vstats[1] += max(0, min(kDrafts, max_emit - 1));
+      d_vstats[2] += acc_emit;
+      d_vstats[3] += n_commit;
+    }
+  }
+}
+
+// Exact Leviathan sampled advance (supports R=5 DFlash2/external & R=9 external suffix lookup!).
+template <int R>
+__global__ void __launch_bounds__(32)
+k_advance_sampled(const int* __restrict__ sample_ids, const int* __restrict__ accepted_flags,
+                  int* __restrict__ d_pos, int* __restrict__ d_old_pos, int* __restrict__ d_toks,
+                  int* __restrict__ d_n_pend, int* __restrict__ d_n_commit,
+                  int* __restrict__ d_anchor, int* __restrict__ d_step_out,
+                  int* __restrict__ d_vstats, const int* __restrict__ d_vparams) {
+  glm53_pdl::wait();
+  if (threadIdx.x == 0) {
+    constexpr int kDrafts = R - 1;
+    const int max_emit = d_vparams ? max(1, min(R, d_vparams[0])) : R;
+    const int stop0 = d_vparams ? d_vparams[1] : -1;
+    const int stop1 = d_vparams ? d_vparams[2] : -1;
+    int accepted = 0;
+    for (int i = 0; i < kDrafts; ++i) {
+      if (accepted_flags[i] != 0 && sample_ids[i] >= 0) ++accepted;
+      else break;
+    }
+    int raw_count = accepted + 1;
+    int emit[R];
+    for (int i = 0; i < accepted; ++i) emit[i] = d_toks[i + 1];
+    emit[accepted] = sample_ids[accepted];
+    int n_commit = 0;
+    for (int i = 0; i < raw_count && i < max_emit; ++i) {
+      int t = emit[i];
+      d_step_out[1 + n_commit++] = t;
+      if (t < 0 || (stop0 >= 0 && t == stop0) || (stop1 >= 0 && t == stop1)) break;
+    }
+    if (n_commit < 1) {
+      n_commit = 1;
+      d_step_out[1] = emit[0];
+    }
+    int last_tok = d_step_out[n_commit];
+    *d_old_pos = *d_pos;
+    *d_pos = *d_pos + n_commit;
+    *d_n_pend = n_commit;
+    *d_n_commit = n_commit;
+    *d_anchor = (last_tok >= 0 && last_tok < kVocab) ? last_tok : 0;
+    d_step_out[0] = n_commit;
+    if (d_vstats) {
+      const int acc_emit = min(accepted, n_commit - 1);
+      d_vstats[0] += 1;
+      d_vstats[1] += max(0, min(kDrafts, max_emit - 1));
       d_vstats[2] += acc_emit;
       d_vstats[3] += n_commit;
     }
@@ -850,6 +902,8 @@ struct EngineV2 {
   cudaEvent_t ev_q_ready[2] = {nullptr, nullptr};
   cudaEvent_t ev_mla_send[2] = {nullptr, nullptr};
   cudaEvent_t ev_mla_recv[2] = {nullptr, nullptr};
+  cudaEvent_t ev_dq[2] = {nullptr, nullptr};
+  cudaEvent_t ev_gm[2] = {nullptr, nullptr};
   PrefillBlas blas;
   V2Arena arena;
 
@@ -930,8 +984,14 @@ struct EngineV2 {
   int* d_vstats = nullptr;
   int* d_vparams = nullptr;
   int* d_sub_pos = nullptr;
+  SampleParams* d_samp_params = nullptr;
+  int* d_draft_q_ids = nullptr;     // [kMaxDecR * kDraftTopK]
+  float* d_draft_q_probs = nullptr; // [kMaxDecR * kDraftTopK]
+  int* d_acc_flags = nullptr;       // [kMaxDecR]
   int* h_step_out = nullptr;
   bool spec_primed = false;
+  bool spec_primed_sampled = false;
+  SampleParams spec_primed_sp{0.f, 1.f, 0, 0, 0ULL, 0ULL};
   int spec_primed_anchor = -1;
   int spec_primed_pos = -1;
 
@@ -939,8 +999,20 @@ struct EngineV2 {
 
   cudaGraph_t g_ar1_short = nullptr, g_ar1_long = nullptr;
   cudaGraphExec_t gx_ar1_short = nullptr, gx_ar1_long = nullptr;
+  cudaGraph_t g_ar1_samp_short = nullptr, g_ar1_samp_long = nullptr;
+  cudaGraphExec_t gx_ar1_samp_short = nullptr, gx_ar1_samp_long = nullptr;
   cudaGraph_t g_ver5_short = nullptr, g_ver5_long = nullptr;
   cudaGraphExec_t gx_ver5_short = nullptr, gx_ver5_long = nullptr;
+  cudaGraph_t g_ver5_samp_short = nullptr, g_ver5_samp_long = nullptr;
+  cudaGraphExec_t gx_ver5_samp_short = nullptr, gx_ver5_samp_long = nullptr;
+  cudaGraph_t g_ver5_ext_short = nullptr, g_ver5_ext_long = nullptr;
+  cudaGraphExec_t gx_ver5_ext_short = nullptr, gx_ver5_ext_long = nullptr;
+  cudaGraph_t g_ver5_ext_samp_short = nullptr, g_ver5_ext_samp_long = nullptr;
+  cudaGraphExec_t gx_ver5_ext_samp_short = nullptr, gx_ver5_ext_samp_long = nullptr;
+  cudaGraph_t g_ver9_ext_short = nullptr, g_ver9_ext_long = nullptr;
+  cudaGraphExec_t gx_ver9_ext_short = nullptr, gx_ver9_ext_long = nullptr;
+  cudaGraph_t g_ver9_ext_samp_short = nullptr, g_ver9_ext_samp_long = nullptr;
+  cudaGraphExec_t gx_ver9_ext_samp_short = nullptr, gx_ver9_ext_samp_long = nullptr;
 
   static size_t kda_row_off(int kda_idx, int half, int row_elems) {
     return (static_cast<size_t>(kda_idx) * 2 + half) * kMaxDecR * row_elems;
@@ -963,6 +1035,8 @@ struct EngineV2 {
       ck(cudaEventCreateWithFlags(&ev_q_ready[i], cudaEventDisableTiming), "ev_q_ready");
       ck(cudaEventCreateWithFlags(&ev_mla_send[i], cudaEventDisableTiming), "ev_mla_send");
       ck(cudaEventCreateWithFlags(&ev_mla_recv[i], cudaEventDisableTiming), "ev_mla_recv");
+      ck(cudaEventCreateWithFlags(&ev_dq[i], cudaEventDisableTiming), "ev_dq");
+      ck(cudaEventCreateWithFlags(&ev_gm[i], cudaEventDisableTiming), "ev_gm");
     }
     blas.init(stream);
 
@@ -1079,9 +1153,18 @@ struct EngineV2 {
     d_vstats = arena.alloc<int>(4);
     d_vparams = arena.alloc<int>(4);
     d_sub_pos = arena.alloc<int>(1);
+    d_samp_params = arena.alloc<SampleParams>(1);
+    d_draft_q_ids = arena.alloc<int>(kMaxDecR * kDraftTopK);
+    d_draft_q_probs = arena.alloc<float>(kMaxDecR * kDraftTopK);
+    d_acc_flags = arena.alloc<int>(kMaxDecR);
     {
       int vp[4] = {kDraftLen, -1, -1, 0};
       ck(cudaMemcpyAsync(d_vparams, vp, sizeof(vp), cudaMemcpyHostToDevice, stream), "init vparams");
+      SampleParams sp0{0.f, 1.f, 0, 0, 0ULL, 0ULL};
+      ck(cudaMemcpyAsync(d_samp_params, &sp0, sizeof(sp0), cudaMemcpyHostToDevice, stream), "init samp_params");
+      ck(cudaMemsetAsync(d_draft_q_ids, 0xff, kMaxDecR * kDraftTopK * sizeof(int), stream), "init q_ids");
+      ck(cudaMemsetAsync(d_draft_q_probs, 0, kMaxDecR * kDraftTopK * sizeof(float), stream), "init q_probs");
+      ck(cudaMemsetAsync(d_acc_flags, 0, kMaxDecR * sizeof(int), stream), "init acc_flags");
     }
     ck(cudaHostAlloc(&h_step_out, kMaxDecR * sizeof(int), cudaHostAllocDefault), "pinned step_out");
 
@@ -1109,6 +1192,7 @@ struct EngineV2 {
     ensure_dsa_idx_pf_smem(64);
     ensure_dsa_mla_dense2_smem();
     ensure_wy_smem_attr();
+    ensure_gu8_smem_attr();
 
     // Capture short-ctx (<=2048, skips indexer!) & long-ctx (>2048, FP8 TC indexer!) CUDA Graphs!
     capture_graphs();
@@ -1123,14 +1207,26 @@ struct EngineV2 {
   }
 
   ~EngineV2() {
-    if (gx_ar1_short) cudaGraphExecDestroy(gx_ar1_short);
-    if (g_ar1_short) cudaGraphDestroy(g_ar1_short);
-    if (gx_ar1_long) cudaGraphExecDestroy(gx_ar1_long);
-    if (g_ar1_long) cudaGraphDestroy(g_ar1_long);
-    if (gx_ver5_short) cudaGraphExecDestroy(gx_ver5_short);
-    if (g_ver5_short) cudaGraphDestroy(g_ver5_short);
-    if (gx_ver5_long) cudaGraphExecDestroy(gx_ver5_long);
-    if (g_ver5_long) cudaGraphDestroy(g_ver5_long);
+    auto free_g = [](cudaGraphExec_t& gx, cudaGraph_t& g) {
+      if (gx) { cudaGraphExecDestroy(gx); gx = nullptr; }
+      if (g) { cudaGraphDestroy(g); g = nullptr; }
+    };
+    free_g(gx_ar1_short, g_ar1_short);
+    free_g(gx_ar1_long, g_ar1_long);
+    free_g(gx_ar1_samp_short, g_ar1_samp_short);
+    free_g(gx_ar1_samp_long, g_ar1_samp_long);
+    free_g(gx_ver5_short, g_ver5_short);
+    free_g(gx_ver5_long, g_ver5_long);
+    free_g(gx_ver5_samp_short, g_ver5_samp_short);
+    free_g(gx_ver5_samp_long, g_ver5_samp_long);
+    free_g(gx_ver5_ext_short, g_ver5_ext_short);
+    free_g(gx_ver5_ext_long, g_ver5_ext_long);
+    free_g(gx_ver5_ext_samp_short, g_ver5_ext_samp_short);
+    free_g(gx_ver5_ext_samp_long, g_ver5_ext_samp_long);
+    free_g(gx_ver9_ext_short, g_ver9_ext_short);
+    free_g(gx_ver9_ext_long, g_ver9_ext_long);
+    free_g(gx_ver9_ext_samp_short, g_ver9_ext_samp_short);
+    free_g(gx_ver9_ext_samp_long, g_ver9_ext_samp_long);
     if (h_step_out) cudaFreeHost(h_step_out);
     for (auto& l : stack)
       if (l.dsa) l.dsa->cache.free_all();
@@ -1146,6 +1242,8 @@ struct EngineV2 {
       if (ev_q_ready[i]) cudaEventDestroy(ev_q_ready[i]);
       if (ev_mla_send[i]) cudaEventDestroy(ev_mla_send[i]);
       if (ev_mla_recv[i]) cudaEventDestroy(ev_mla_recv[i]);
+      if (ev_dq[i]) cudaEventDestroy(ev_dq[i]);
+      if (ev_gm[i]) cudaEventDestroy(ev_gm[i]);
     }
     for (int i = 0; i < kMaxAgWaves; ++i)
       if (ev_ag[i]) cudaEventDestroy(ev_ag[i]);
@@ -1222,6 +1320,7 @@ struct EngineV2 {
     std::fill(ckpt_pos.begin(), ckpt_pos.end(), -1);
     host_pos = 0;
     spec_primed = false;
+    spec_primed_sampled = false;
     spec_primed_anchor = -1;
     spec_primed_pos = -1;
     ck(cudaMemsetAsync(d_pos, 0, sizeof(int), stream), "pos zero");
@@ -1256,6 +1355,9 @@ struct EngineV2 {
   void snapshot(int slot, bool save) {
     if (slot < 0 || slot >= slots) throw std::invalid_argument("bad snapshot slot");
     spec_primed = false;
+    spec_primed_sampled = false;
+    spec_primed_anchor = -1;
+    spec_primed_pos = -1;
     flush_kda_pending();
     if (!save && (ckpt_pos[slot] < 0 || ckpt_pos[slot] > host_pos))
       throw std::invalid_argument("stale snapshot slot");
@@ -1297,7 +1399,7 @@ struct EngineV2 {
         throw std::runtime_error("rdma attn_res end_fused failed");
       return;
     }
-    if (use_fused_attnres && R <= 6) {
+    if (use_fused_attnres && R <= 9) {
       glm53_pdl::launch(k_v2_attn_res_fused, dim3(7, R), 128, 0, stream,
                         send_ptr, ring.dev_view(), R, dec_frame, kFullFrame,
                         bank, fresh, count, rw.proj, rw.norm, rw.gamma,
@@ -1326,7 +1428,8 @@ struct EngineV2 {
   // Core Decode / Verify Step Builder (100% Single-Stream CUDA-Graph-Capturable!)
   // -------------------------------------------------------------------------
   void record_step(int R, bool verify, bool short_ctx = false, EventProf* prof = nullptr,
-                   std::vector<std::vector<float>>* dbg_rows = nullptr) {
+                   std::vector<std::vector<float>>* dbg_rows = nullptr,
+                   bool sampled = false, bool ext_draft = false) {
     auto PM = [&](const char* lbl) { if (prof) prof->mark(lbl); };
     auto& ring = *decode_ring;
     const int commit_all = verify ? 0 : 1;
@@ -1440,7 +1543,7 @@ struct EngineV2 {
           glm53_pdl::launch(k_dsa_store_dcp_fp8, dim3(R), 256, 0, stream,
                             dec_kva, d.kvn, dec_ik, d.ikn, d.ikb, d_pos, R, rank, d.cache.local_cap,
                             d.cache.kv_fp8, d.cache.kv_sc, d.cache.k_pe,
-                            d.cache.idx_fp8, d.cache.idx_sc);
+                            d.cache.idx_fp8, d.cache.idx_sc, 0);
           glm53_pdl::launch(k_dsa_short_ids, dim3(R), 256, 0, stream,
                             d_pos, R, rank, dsa_sc.final_ids, dsa_sc.final_count);
           if (!ring.gather_end(dsa_sc.q_abs_local, dsa_sc.q_abs_all, qabs_bytes, stream))
@@ -1450,7 +1553,7 @@ struct EngineV2 {
           glm53_pdl::launch(k_dsa_store_dcp_fp8, dim3(R), 256, 0, stream,
                             dec_kva, d.kvn, dec_ik, d.ikn, d.ikb, d_pos, R, rank, d.cache.local_cap,
                             d.cache.kv_fp8, d.cache.kv_sc, d.cache.k_pe,
-                            d.cache.idx_fp8, d.cache.idx_sc);
+                            d.cache.idx_fp8, d.cache.idx_sc, 0);
           if (!ring.begin_fused(stream))
             throw std::runtime_error("DSA q_abs begin_fused failed");
           glm53_pdl::launch(k_dsa_q_absorb_q8_stage, dim3(2, kLocalHeads, R), 256, 0, stream,
@@ -1458,13 +1561,17 @@ struct EngineV2 {
           PM("dsa_store+qabs");
           // OVERLAP q_abs gather (27.6 / 138 KB) across the ENTIRE Indexer + local Top-2048 -> 0 us exposed wait!
           glm53_pdl::launch(k_dsa_quant_iq_fp8, dim3(kIdxHeads, R), 128, 0, stream,
-                            dec_iq, dec_iw, d_pos, R, dsa_sc.iq_fp8, dsa_sc.iw_sc, dsa_sc.coarse_hist);
+                            dec_iq, dec_iw, d_pos, R, dsa_sc.iq_fp8, dsa_sc.iw_sc, dsa_sc.coarse_hist, 0);
           if (R == 1) {
             glm53_pdl::launch(k_dsa_idx_v6_r1, dim3(192), 128, 0, stream,
                               dsa_sc.iq_fp8, dsa_sc.iw_sc, d.cache.idx_fp8, d.cache.idx_sc,
                               d_pos, rank, dsa_sc.scores, dsa_sc.coarse_hist);
           } else if (R == 5) {
             glm53_pdl::launch(k_dsa_idx_v6<5>, dim3(192), 160, 0, stream,
+                              dsa_sc.iq_fp8, dsa_sc.iw_sc, d.cache.idx_fp8, d.cache.idx_sc,
+                              d_pos, rank, dsa_sc.scores, dsa_sc.score_stride, dsa_sc.coarse_hist);
+          } else if (R == 9) {
+            glm53_pdl::launch(k_dsa_idx_v6<9>, dim3(192), 9 * 32, 0, stream,
                               dsa_sc.iq_fp8, dsa_sc.iw_sc, d.cache.idx_fp8, d.cache.idx_sc,
                               d_pos, rank, dsa_sc.scores, dsa_sc.score_stride, dsa_sc.coarse_hist);
           } else {
@@ -1475,15 +1582,15 @@ struct EngineV2 {
           PM("dsa_idx_score");
           glm53_pdl::launch(k_dsa_top2048_find_cut, dim3(R), 256, 0, stream,
                             dsa_sc.coarse_hist, d_pos, R, rank, dsa_sc.cut_bin, dsa_sc.gt_cnt,
-                            dsa_sc.cand_count, dsa_sc.eq_cnt);
+                            dsa_sc.cand_count, dsa_sc.eq_cnt, 0);
           glm53_pdl::launch(k_dsa_top2048_compact, dim3(48, R), 256, 0, stream,
                             dsa_sc.scores, dsa_sc.score_stride, d_pos, R, rank, dsa_sc.cut_bin,
                             dsa_sc.send_scores, dsa_sc.cand_ids, dsa_sc.cand_scores, dsa_sc.cand_count,
-                            dsa_sc.eq_ids, dsa_sc.eq_scores, dsa_sc.eq_cnt);
+                            dsa_sc.eq_ids, dsa_sc.eq_scores, dsa_sc.eq_cnt, 0);
           glm53_pdl::launch(k_dsa_top2048_finalize, dim3(R), 512, 0, stream,
                             dsa_sc.scores, dsa_sc.score_stride, d_pos, R, rank, dsa_sc.cut_bin,
                             dsa_sc.eq_ids, dsa_sc.eq_scores, dsa_sc.eq_cnt,
-                            dsa_sc.send_scores, dsa_sc.cand_ids, dsa_sc.cand_scores, dsa_sc.cand_count);
+                            dsa_sc.send_scores, dsa_sc.cand_ids, dsa_sc.cand_scores, dsa_sc.cand_count, 0);
           if (!ring.gather_end(dsa_sc.q_abs_local, dsa_sc.q_abs_all, qabs_bytes, stream))
             throw std::runtime_error("DSA q_abs gather_end failed");
           PM("dsa_top_loc+qend");
@@ -1593,6 +1700,9 @@ struct EngineV2 {
         } else if (R <= 5) {
           glm53_pdl::launch(k_jangt_gu_coal_r5<5, 4, 2, 4, 6, false>, dim3(kLocalInter / 16, max_active), 128, 0, stream,
                             m.tables, d_ep_plan, dec_ep_rot, dec_ep_xbias, dec_ep_mid);
+        } else if (R <= 9) {
+          glm53_pdl::launch(k_jangt_gu_coal_r5<9, 4, 2, 4, 4, false>, dim3(kLocalInter / 16, max_active), 128, 0, stream,
+                            m.tables, d_ep_plan, dec_ep_rot, dec_ep_xbias, dec_ep_mid);
         } else {
           glm53_pdl::launch(k_jangt_tp4_gate_up_v5, dim3(kLocalInter / 4, max_active), 128, 0, stream,
                             m.tables, d_ep_plan, dec_ep_rot, dec_ep_xbias, dec_ep_mid);
@@ -1602,6 +1712,9 @@ struct EngineV2 {
                             m.tables, d_ep_plan, dec_ep_mid, dec_ep_val);
         } else if (R <= 5) {
           glm53_pdl::launch(k_jangt_dn_v9_frot<5, 8, 2, 8, 4>, dim3(kLatent / 256, max_active), 256, 0, stream,
+                            m.tables, d_ep_plan, dec_ep_mid, dec_ep_val);
+        } else if (R <= 9) {
+          glm53_pdl::launch(k_jangt_dn_v9_frot<9, 8, 2, 8, 2>, dim3(kLatent / 256, max_active), 256, 0, stream,
                             m.tables, d_ep_plan, dec_ep_mid, dec_ep_val);
         } else {
           glm53_pdl::launch(k_rotate_tp_f16_v6<true>, dim3((kLocalInter / 128 + 3) / 4, max_active), 128, 0, stream,
@@ -1651,23 +1764,69 @@ struct EngineV2 {
       capture_dbg(bank);
     }
 
-    // 3. Vocab-Sharded LM Head [40960, 7168] -> 8 B/row Argmax AllGather! (dec_x already normed!)
+    // 3. Vocab-Sharded LM Head [40960, 7168] -> Greedy Argmax OR Full-Vocab GPU Leviathan Sampling!
     bf16_gemv(dec_x, kHidden, R, kHidden, lm_head_shard, kLocalVocab,
               dec_vocab_logits, kLocalVocab, true, false, stream);
-    glm53_pdl::launch(k_local_argmax, dim3(R), 256, 0, stream, dec_vocab_logits, R, rank, dec_arg_send);
-    if (!ring.gather(dec_arg_send, dec_arg_recv, static_cast<size_t>(R) * sizeof(ArgmaxPair), stream))
-      throw std::runtime_error("argmax gather failed");
-    glm53_pdl::launch(k_global_argmax, dim3(1), 32, 0, stream, dec_arg_recv, R, d_pred_ids);
-    PM("lm_head+argmax");
+    if (!sampled) {
+      glm53_pdl::launch(k_local_argmax, dim3(R), 256, 0, stream, dec_vocab_logits, R, rank, dec_arg_send);
+      if (!ring.gather(dec_arg_send, dec_arg_recv, static_cast<size_t>(R) * sizeof(ArgmaxPair), stream))
+        throw std::runtime_error("argmax gather failed");
+      glm53_pdl::launch(k_global_argmax, dim3(1), 32, 0, stream, dec_arg_recv, R, d_pred_ids);
+      PM("lm_head+argmax");
+    } else {
+      float* full_dev = reinterpret_cast<float*>(prefill_ws_mem);
+      if (!ring.gather(dec_vocab_logits, full_dev,
+                       static_cast<size_t>(R) * kLocalVocab * sizeof(float), stream))
+        throw std::runtime_error("sampled logits gather failed");
+      if (!verify) {
+        glm53_pdl::launch(k_leviathan_row_sample<1>, dim3(1), 512, 0, stream,
+                          full_dev, d_toks, d_pos, d_samp_params,
+                          static_cast<const int*>(nullptr), static_cast<const float*>(nullptr),
+                          d_pred_ids, d_acc_flags);
+      } else if (R == 5) {
+        glm53_pdl::launch(k_leviathan_row_sample<5>, dim3(5), 512, 0, stream,
+                          full_dev, d_toks, d_pos, d_samp_params,
+                          d_draft_q_ids, d_draft_q_probs, d_pred_ids, d_acc_flags);
+      } else if (R == 9) {
+        glm53_pdl::launch(k_leviathan_row_sample<9>, dim3(9), 512, 0, stream,
+                          full_dev, d_toks, d_pos, d_samp_params,
+                          d_draft_q_ids, d_draft_q_probs, d_pred_ids, d_acc_flags);
+      } else {
+        throw std::invalid_argument("unsupported sampled verify R");
+      }
+      PM("lm_head+leviathan");
+    }
 
-    // 4. Advance state (+ KDA stash + DFlash2 append + DFlash2 propose inside the SAME graph!)
+    // 4. Advance state (+ KDA stash + DFlash2 append + optional DFlash2 propose inside the SAME graph!)
     if (!verify) {
       glm53_pdl::launch(k_advance_ar, dim3(1), 32, 0, stream,
                         d_pred_ids, d_pos, d_toks, d_n_pend, d_step_out);
     } else {
-      glm53_pdl::launch(k_advance_verify5, dim3(1), 32, 0, stream,
-                        d_pred_ids, d_pos, d_old_pos, d_toks, d_n_pend, d_n_commit,
-                        d_anchor, d_step_out, d_vstats, d_vparams);
+      if (!sampled) {
+        if (R == 5) {
+          glm53_pdl::launch(k_advance_verify<5>, dim3(1), 32, 0, stream,
+                            d_pred_ids, d_pos, d_old_pos, d_toks, d_n_pend, d_n_commit,
+                            d_anchor, d_step_out, d_vstats, d_vparams);
+        } else if (R == 9) {
+          glm53_pdl::launch(k_advance_verify<9>, dim3(1), 32, 0, stream,
+                            d_pred_ids, d_pos, d_old_pos, d_toks, d_n_pend, d_n_commit,
+                            d_anchor, d_step_out, d_vstats, d_vparams);
+        } else {
+          throw std::invalid_argument("unsupported greedy verify R");
+        }
+      } else {
+        if (R == 5) {
+          glm53_pdl::launch(k_advance_sampled<5>, dim3(1), 32, 0, stream,
+                            d_pred_ids, d_acc_flags, d_pos, d_old_pos, d_toks, d_n_pend, d_n_commit,
+                            d_anchor, d_step_out, d_vstats, d_vparams);
+        } else if (R == 9) {
+          glm53_pdl::launch(k_advance_sampled<9>, dim3(1), 32, 0, stream,
+                            d_pred_ids, d_acc_flags, d_pos, d_old_pos, d_toks, d_n_pend, d_n_commit,
+                            d_anchor, d_step_out, d_vstats, d_vparams);
+        } else {
+          throw std::invalid_argument("unsupported sampled advance R");
+        }
+      }
       ck(mirage_glm53_kda_stash(kda_raw_buf, kNumKdaLayers, kMaxDecR, 3 * kLocalWide, d_n_commit, stream),
          "stash raw");
       ck(mirage_glm53_kda_stash(kda_f_buf, kNumKdaLayers, kMaxDecR, kLocalWide, d_n_commit, stream),
@@ -1678,24 +1837,47 @@ struct EngineV2 {
       if (draft) {
         draft->append_rows(dec_taps, R, d_old_pos, 0, ring, stream, d_n_commit);
         PM("draft_append");
-        draft->propose_graph(embed_shard, d_anchor, d_pos, d_toks, ring, stream);
-        PM("draft_propose");
+        if (!ext_draft) {
+          if (!sampled) {
+            draft->propose_graph(embed_shard, d_anchor, d_pos, d_toks, ring, stream);
+          } else {
+            draft->propose_graph(embed_shard, d_anchor, d_pos, d_toks, ring, stream,
+                                 d_samp_params, d_draft_q_ids, d_draft_q_probs);
+          }
+          PM("draft_propose");
+        }
       }
     }
   }
 
   void capture_graphs() {
-    auto capture_one = [&](int R, bool verify, bool short_ctx, cudaGraph_t& g, cudaGraphExec_t& gx) {
+    auto capture_one = [&](int R, bool verify, bool short_ctx, bool sampled, bool ext_draft,
+                           cudaGraph_t& g, cudaGraphExec_t& gx) {
       ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed), "begin capture");
-      record_step(R, verify, short_ctx);
+      record_step(R, verify, short_ctx, nullptr, nullptr, sampled, ext_draft);
       ck(cudaStreamEndCapture(stream, &g), "end capture");
       ck(cudaGraphInstantiate(&gx, g, nullptr, nullptr, 0), "graph instantiate");
     };
-    capture_one(1, false, true, g_ar1_short, gx_ar1_short);
-    capture_one(1, false, false, g_ar1_long, gx_ar1_long);
+    capture_one(1, false, true, false, false, g_ar1_short, gx_ar1_short);
+    capture_one(1, false, false, false, false, g_ar1_long, gx_ar1_long);
+    capture_one(1, false, true, true, false, g_ar1_samp_short, gx_ar1_samp_short);
+    capture_one(1, false, false, true, false, g_ar1_samp_long, gx_ar1_samp_long);
     if (use_draft) {
-      capture_one(kDraftLen, true, true, g_ver5_short, gx_ver5_short);
-      capture_one(kDraftLen, true, false, g_ver5_long, gx_ver5_long);
+      capture_one(kDraftLen, true, true, false, false, g_ver5_short, gx_ver5_short);
+      capture_one(kDraftLen, true, false, false, false, g_ver5_long, gx_ver5_long);
+      capture_one(kDraftLen, true, true, true, false, g_ver5_samp_short, gx_ver5_samp_short);
+      capture_one(kDraftLen, true, false, true, false, g_ver5_samp_long, gx_ver5_samp_long);
+      const char* env_suf = std::getenv("MIRAGE_K31_SUFFIX_LOOKUP");
+      if (!env_suf || env_suf[0] != '0') {
+        capture_one(kDraftLen, true, true, false, true, g_ver5_ext_short, gx_ver5_ext_short);
+        capture_one(kDraftLen, true, false, false, true, g_ver5_ext_long, gx_ver5_ext_long);
+        capture_one(kDraftLen, true, true, true, true, g_ver5_ext_samp_short, gx_ver5_ext_samp_short);
+        capture_one(kDraftLen, true, false, true, true, g_ver5_ext_samp_long, gx_ver5_ext_samp_long);
+        capture_one(9, true, true, false, true, g_ver9_ext_short, gx_ver9_ext_short);
+        capture_one(9, true, false, false, true, g_ver9_ext_long, gx_ver9_ext_long);
+        capture_one(9, true, true, true, true, g_ver9_ext_samp_short, gx_ver9_ext_samp_short);
+        capture_one(9, true, false, true, true, g_ver9_ext_samp_long, gx_ver9_ext_samp_long);
+      }
     }
   }
 
@@ -1708,6 +1890,9 @@ struct EngineV2 {
     if (n <= 0 || n > kPrefillMaxChunk || host_pos + n > max_ctx)
       throw std::invalid_argument("invalid v2 prefill chunk size or position");
     spec_primed = false;
+    spec_primed_sampled = false;
+    spec_primed_anchor = -1;
+    spec_primed_pos = -1;
     flush_kda_pending();
 
     auto& bring = *bulk_ring;
@@ -1734,16 +1919,26 @@ struct EngineV2 {
                            cudaMemcpyHostToDevice, stream), "pf vrows H2D");
       }
     }
-    BF* frame_sealed = ws.take<BF>(static_cast<size_t>(n) * 8 * kHidden);
-    float* frame_active = ws.take<float>(static_cast<size_t>(n) * kHidden);
-    BF* x = ws.take<BF>(static_cast<size_t>(n) * kHidden);
     const int n_pad = (n + 3) & ~3;
+    const char* env_ar_sp = std::getenv("MIRAGE_K31_ATTNRES_SP");
+    const bool use_attnres_sp = (n >= 256) && (env_ar_sp ? (env_ar_sp[0] != '0') : true);
+    const int sp_slice = n_pad / kWorld;
+    const int sp_s0 = use_attnres_sp ? std::clamp((sp_slice * 35) / 100, 16, sp_slice - 16) : 0;
+    const int sp_s1 = use_attnres_sp ? (sp_slice - sp_s0) : 0;
+    const int sp_h0 = kWorld * sp_s0;
+    const int sp_h1 = n - sp_h0;
+    const int frame_rows = use_attnres_sp ? sp_slice : n;
+    BF* frame_sealed = ws.take<BF>(static_cast<size_t>(frame_rows) * 8 * kHidden);
+    float* frame_active = ws.take<float>(static_cast<size_t>(frame_rows) * kHidden);
+    BF* x = ws.take<BF>(static_cast<size_t>(use_attnres_sp ? n_pad : n) * kHidden);
     BF* send_h = ws.take<BF>(static_cast<size_t>(n_pad) * kHidden);
     BF* send_h2 = ws.take<BF>(static_cast<size_t>(n_pad) * kHidden);
     if (n_pad > n) {
       const size_t pad_bytes = static_cast<size_t>(n_pad - n) * kHidden * sizeof(BF);
       ck(cudaMemsetAsync(send_h + static_cast<size_t>(n) * kHidden, 0, pad_bytes, stream), "zero send_h pad");
       ck(cudaMemsetAsync(send_h2 + static_cast<size_t>(n) * kHidden, 0, pad_bytes, stream), "zero send_h2 pad");
+      if (use_attnres_sp)
+        ck(cudaMemsetAsync(x + static_cast<size_t>(n) * kHidden, 0, pad_bytes, stream), "zero x pad");
     }
     // recv_h only needed for small gathers (DSA in/iq, MoE cr -> max 1120*4 = 4480 < kHidden)!
     BF* recv_h = ws.take<BF>(static_cast<size_t>(kWorld) * n * (kLocalLatent + kLocalExperts));
@@ -1752,7 +1947,7 @@ struct EngineV2 {
     const int tap_cnt = n - tap_r0;
     BF* taps = (tap_cnt > 0) ? ws.take<BF>(static_cast<size_t>(tap_cnt) * kTapWidth) : nullptr;
 
-    // Wave-6H/6L: 2-Split Streamed RS+AG (PIPE2S, ag_waves=4 optimal!) + Overlap default ON for n >= 1024!
+    // Wave-6H/6L + Apex: AttnRes SP (default ON), 2-Split Streamed RS+AG, KDA pipe4, DSA overlap!
     const char* env_pipe2s = std::getenv("MIRAGE_K31_PF_PIPE2S");
     const bool allow_pipe2s = env_pipe2s ? (env_pipe2s[0] != '0') : (n >= 1024);
     const char* env_pipe2 = std::getenv("MIRAGE_K31_PF_PIPE2");
@@ -1761,6 +1956,8 @@ struct EngineV2 {
     const bool allow_stream_res = env_sres ? (env_sres[0] != '0') : true;
     const char* env_pf_ov = std::getenv("MIRAGE_K31_PF_OVERLAP");
     const bool pf_overlap = env_pf_ov ? (env_pf_ov[0] != '0') : (n >= 1024);
+    const char* env_pipe4 = std::getenv("MIRAGE_K31_PF_PIPE4");
+    const bool use_pipe4 = env_pipe4 ? (env_pipe4[0] != '0') : false;
     const char* env_agw = std::getenv("MIRAGE_K31_AG_WAVES");
     const int ag_waves = std::max(1, std::min(kMaxAgWaves, env_agw ? std::atoi(env_agw) : 3));
     const char* env_h0p = std::getenv("MIRAGE_K31_PF_H0_PCT");
@@ -1768,12 +1965,103 @@ struct EngineV2 {
     const char* env_h0lo = std::getenv("MIRAGE_K31_PF_H0_LO_PCT");
     const int h0_pct_lo = env_h0lo ? std::clamp(std::atoi(env_h0lo), 10, 60) : 25;
 
-    // Helper: Optimal 2-Split Streamed RS+AG / Monolithic Streamed / Legacy-Pipe2 projection + AllReduce + Mixed AttnRes!
+    // Helper: AttnRes SP (75% less AttnRes DRAM, 2-split RS+AG overlapped!) OR Legacy Replicated RS+AG!
     auto run_proj_rdma_res = [&](const V2Linear& proj, PrefillWorkspace psub,
                                  const BF* x_in, int x_cols, BF* out_buf, bool proj_add,
                                  int bank, bool fresh, int count,
                                  const V2ResWeights* rw, BF* tap_dst,
                                  const char* lbl_proj, const char* lbl_rdma, const char* lbl_res) {
+      if (use_attnres_sp) {
+        BF* tap_buf = (out_buf == send_h) ? send_h2 : send_h;
+        const BF* wb = (proj.w8 && static_cast<size_t>(kHidden) * x_cols * sizeof(BF) <= (48ULL << 20))
+                           ? proj.materialize_bf16(psub, stream)
+                           : nullptr;
+        // 1) Half 0 GEMM -> Half 0 Reduce-Scatter (alltoall) on bulk_stream
+        if (wb) blas.bf16_mm(psub, wb, x_in, out_buf, sp_h0, kHidden, x_cols, kHidden, proj_add, stream);
+        else proj.gemm(blas, psub, x_in, out_buf, sp_h0, kHidden, proj_add, stream);
+        ck(cudaEventRecord(ev_main, stream), "sp h0 gemm");
+        ck(cudaStreamWaitEvent(bulk_stream, ev_main, 0), "sp h0 wait");
+        if (!bring.alltoall(out_buf, out_buf, static_cast<size_t>(sp_s0) * kHidden * sizeof(BF), bulk_stream))
+          throw std::runtime_error("pf SP h0 alltoall failed");
+        ck(cudaEventRecord(ev_bulk, bulk_stream), "sp h0 rs");
+
+        // 2) Half 1 GEMM (OVERLAPS 100% with Half 0 RS!) -> Half 1 Reduce-Scatter on bulk_stream
+        if (wb) {
+          blas.bf16_mm(psub, wb, x_in + static_cast<size_t>(sp_h0) * x_cols,
+                       out_buf + static_cast<size_t>(sp_h0) * kHidden, sp_h1, kHidden, x_cols, kHidden, proj_add, stream);
+        } else {
+          proj.gemm(blas, psub, x_in + static_cast<size_t>(sp_h0) * x_cols,
+                    out_buf + static_cast<size_t>(sp_h0) * kHidden, sp_h1, kHidden, proj_add, stream);
+        }
+        PM(lbl_proj);
+        ck(cudaEventRecord(ev_main1, stream), "sp h1 gemm");
+        ck(cudaStreamWaitEvent(bulk_stream, ev_main1, 0), "sp h1 wait");
+        if (!bring.alltoall(out_buf + static_cast<size_t>(sp_h0) * kHidden,
+                            out_buf + static_cast<size_t>(sp_h0) * kHidden,
+                            static_cast<size_t>(sp_s1) * kHidden * sizeof(BF), bulk_stream))
+          throw std::runtime_error("pf SP h1 alltoall failed");
+        ck(cudaEventRecord(ev_bulk1, bulk_stream), "sp h1 rs");
+
+        // 3) Half 0 Local AttnRes SP (ONLY sp_s0 rows! OVERLAPS with Half 1 RS!) -> Half 0 AG on bulk_stream
+        const int g0_own = rank * sp_s0;
+        const int g1_own = sp_h0 + rank * sp_s1;
+        ck(cudaStreamWaitEvent(stream, ev_bulk, 0), "sp h0 res wait");
+        if (rw) {
+          BF* t0_slice = (tap_dst && tap_r0 < sp_h0) ? (tap_buf + static_cast<size_t>(g0_own) * kHidden) : nullptr;
+          k_attn_res_pf_mixed_sp<<<std::min(48, sp_s0), 256, 0, stream>>>(
+              out_buf, sp_s0, 0, g0_own, n, frame_sealed, frame_active, bank, fresh, count,
+              rw->proj, rw->norm, rw->gamma,
+              x + static_cast<size_t>(g0_own) * kHidden, t0_slice);
+          ck(cudaEventRecord(ev_ag[0], stream), "sp h0 res done");
+          ck(cudaStreamWaitEvent(bulk_stream, ev_ag[0], 0), "sp h0 ag wait");
+          if (!bring.allgather_bf16(x + static_cast<size_t>(g0_own) * kHidden, x,
+                                    static_cast<size_t>(sp_s0) * kHidden, bulk_stream))
+            throw std::runtime_error("pf SP h0 allgather failed");
+          if (t0_slice) {
+            if (!bring.allgather_bf16(t0_slice, tap_buf,
+                                      static_cast<size_t>(sp_s0) * kHidden, bulk_stream))
+              throw std::runtime_error("pf SP h0 tap allgather failed");
+          }
+        } else {
+          k_add_bf16_to_active_bank_sp<<<dim3((kHidden + 1023) / 1024, sp_s0), 256, 0, stream>>>(
+              out_buf, sp_s0, 0, g0_own, n, frame_active);
+        }
+
+        // 4) Half 1 Local AttnRes SP (ONLY sp_s1 rows! OVERLAPS with Half 0 AG!) -> Half 1 AG on bulk_stream
+        ck(cudaStreamWaitEvent(stream, ev_bulk1, 0), "sp h1 res wait");
+        if (rw) {
+          BF* t1_slice = tap_dst ? (tap_buf + static_cast<size_t>(g1_own) * kHidden) : nullptr;
+          k_attn_res_pf_mixed_sp<<<std::min(48, sp_s1), 256, 0, stream>>>(
+              out_buf + static_cast<size_t>(sp_h0) * kHidden, sp_s1, sp_s0, g1_own, n,
+              frame_sealed, frame_active, bank, fresh, count,
+              rw->proj, rw->norm, rw->gamma,
+              x + static_cast<size_t>(g1_own) * kHidden, t1_slice);
+          PM(lbl_res);
+          ck(cudaEventRecord(ev_ag[1], stream), "sp h1 res done");
+          ck(cudaStreamWaitEvent(bulk_stream, ev_ag[1], 0), "sp h1 ag wait");
+          if (!bring.allgather_bf16(x + static_cast<size_t>(g1_own) * kHidden,
+                                    x + static_cast<size_t>(sp_h0) * kHidden,
+                                    static_cast<size_t>(sp_s1) * kHidden, bulk_stream))
+            throw std::runtime_error("pf SP h1 allgather failed");
+          if (t1_slice) {
+            if (!bring.allgather_bf16(t1_slice, tap_buf + static_cast<size_t>(sp_h0) * kHidden,
+                                      static_cast<size_t>(sp_s1) * kHidden, bulk_stream))
+              throw std::runtime_error("pf SP h1 tap allgather failed");
+          }
+          ck(cudaEventRecord(ev_ag[2], bulk_stream), "sp ag all done");
+          ck(cudaStreamWaitEvent(stream, ev_ag[2], 0), "sp ag join");
+          if (tap_dst && tap_cnt > 0) {
+            k_copy_tap_tail<<<dim3((kHidden + 1023) / 1024, tap_cnt), 256, 0, stream>>>(
+                tap_buf, tap_r0, tap_cnt, tap_dst, kTapWidth);
+          }
+          PM(lbl_rdma);
+        } else {
+          k_add_bf16_to_active_bank_sp<<<dim3((kHidden + 1023) / 1024, sp_s1), 256, 0, stream>>>(
+              out_buf + static_cast<size_t>(sp_h0) * kHidden, sp_s1, sp_s0, g1_own, n, frame_active);
+          PM(lbl_res);
+        }
+        return;
+      }
       if (allow_pipe2s && !allow_pipe2 && n >= 512) {
         const int h0 = (((n * (x_cols <= 1024 ? h0_pct_lo : h0_pct_hi)) / 100) & ~3);
         const int h1 = n - h0;
@@ -1964,12 +2252,39 @@ struct EngineV2 {
       glm53_pdl::launch(k_vocab_embed, dim3((kHidden + 1023) / 1024, n), 256, 0, stream,
                         embed_shard, d_ids, send_h, n, rank);
     }
-    if (!bring.allreduce_bf16(send_h, send_h, static_cast<size_t>(n) * kHidden * sizeof(BF), stream))
-      throw std::runtime_error("pf embed allreduce failed");
-    k_attn_res_pf_mixed<<<std::min(96, n), 256, 0, stream>>>(
-        send_h, 0, n, frame_sealed, frame_active, 0, true, 1,
-        stack[0].before_attn.proj, stack[0].before_attn.norm, stack[0].before_attn.gamma,
-        x, static_cast<BF*>(nullptr), 0, n);
+    if (use_attnres_sp) {
+      if (!bring.alltoall(send_h, send_h, static_cast<size_t>(sp_s0) * kHidden * sizeof(BF), stream))
+        throw std::runtime_error("pf SP embed h0 alltoall failed");
+      if (!bring.alltoall(send_h + static_cast<size_t>(sp_h0) * kHidden,
+                          send_h + static_cast<size_t>(sp_h0) * kHidden,
+                          static_cast<size_t>(sp_s1) * kHidden * sizeof(BF), stream))
+        throw std::runtime_error("pf SP embed h1 alltoall failed");
+      const int g0_own = rank * sp_s0;
+      const int g1_own = sp_h0 + rank * sp_s1;
+      k_attn_res_pf_mixed_sp<<<std::min(48, sp_s0), 256, 0, stream>>>(
+          send_h, sp_s0, 0, g0_own, n, frame_sealed, frame_active, 0, true, 1,
+          stack[0].before_attn.proj, stack[0].before_attn.norm, stack[0].before_attn.gamma,
+          x + static_cast<size_t>(g0_own) * kHidden, static_cast<BF*>(nullptr));
+      k_attn_res_pf_mixed_sp<<<std::min(48, sp_s1), 256, 0, stream>>>(
+          send_h + static_cast<size_t>(sp_h0) * kHidden, sp_s1, sp_s0, g1_own, n,
+          frame_sealed, frame_active, 0, true, 1,
+          stack[0].before_attn.proj, stack[0].before_attn.norm, stack[0].before_attn.gamma,
+          x + static_cast<size_t>(g1_own) * kHidden, static_cast<BF*>(nullptr));
+      if (!bring.allgather_bf16(x + static_cast<size_t>(g0_own) * kHidden, x,
+                                static_cast<size_t>(sp_s0) * kHidden, stream))
+        throw std::runtime_error("pf SP embed h0 allgather failed");
+      if (!bring.allgather_bf16(x + static_cast<size_t>(g1_own) * kHidden,
+                                x + static_cast<size_t>(sp_h0) * kHidden,
+                                static_cast<size_t>(sp_s1) * kHidden, stream))
+        throw std::runtime_error("pf SP embed h1 allgather failed");
+    } else {
+      if (!bring.allreduce_bf16(send_h, send_h, static_cast<size_t>(n) * kHidden * sizeof(BF), stream))
+        throw std::runtime_error("pf embed allreduce failed");
+      k_attn_res_pf_mixed<<<std::min(96, n), 256, 0, stream>>>(
+          send_h, 0, n, frame_sealed, frame_active, 0, true, 1,
+          stack[0].before_attn.proj, stack[0].before_attn.norm, stack[0].before_attn.gamma,
+          x, static_cast<BF*>(nullptr), 0, n);
+    }
     PM("pf_embed");
 
     for (int li = 0; li < kLayers; ++li) {
@@ -2000,10 +2315,18 @@ struct EngineV2 {
         BF* fa_buf = sub.take<BF>(static_cast<size_t>(n) * kDim);
         BF* att_out = sub.take<BF>(static_cast<size_t>(n) * kLocalWide);
 
-        k.q.gemm(blas, sub, x, raw_q, n, kLocalWide, false, stream, xq, xsc);
-        k.k.gemm(blas, sub, x, raw_k, n, kLocalWide, false, stream, xq, xsc);
-        k.v.gemm(blas, sub, x, raw_v, n, kLocalWide, false, stream, xq, xsc);
-        k.g.gemm(blas, sub, x, gate, n, kLocalWide, false, stream, xq, xsc);
+        if (use_pipe4 && !blas.use_w8a8 && n >= 256 && k.q.w8 && k.k.w8 && k.v.w8 && k.g.w8) {
+          const int8_t* ws4[4] = {k.q.w8, k.k.w8, k.v.w8, k.g.w8};
+          const __half* scs4[4] = {k.q.sc, k.k.sc, k.v.sc, k.g.sc};
+          BF* ys4[4] = {raw_q, raw_k, raw_v, gate};
+          blas.q8_mm_pipe4(sub, ws4, scs4, x, ys4, n, kLocalWide, kHidden,
+                           stream, bulk_stream, ev_dq, ev_gm);
+        } else {
+          k.q.gemm(blas, sub, x, raw_q, n, kLocalWide, false, stream, xq, xsc);
+          k.k.gemm(blas, sub, x, raw_k, n, kLocalWide, false, stream, xq, xsc);
+          k.v.gemm(blas, sub, x, raw_v, n, kLocalWide, false, stream, xq, xsc);
+          k.g.gemm(blas, sub, x, gate, n, kLocalWide, false, stream, xq, xsc);
+        }
         k.b.gemm(blas, sub, x, b_buf, n, kLocalHeads, false, stream);
         k.fa.gemm(blas, sub, x, fa_buf, n, kDim, false, stream);
         k.fb.gemm(blas, sub, fa_buf, f_buf, n, kLocalWide, false, stream);
@@ -2073,13 +2396,24 @@ struct EngineV2 {
               recv_h, qa, kva, ik, iw, n);
         }
         k_rmsnorm_bf16<<<n, 256, 0, stream>>>(qa, kQrank, d.qn, qa, kQrank, kQrank);
+        bool iq_in_flight = false;
         if (need_idx) {
           constexpr int kLocIq = (kIdxHeads * kIdxDim) / kWorld;
           d.iq.gemm(blas, sub, qa, send_h, n, kLocIq, false, stream);
-          if (!bring.gather(send_h, recv_h, static_cast<size_t>(n) * kLocIq * sizeof(BF), stream))
-            throw std::runtime_error("pf DSA iq gather failed");
-          k_unpack_dsa_iq<<<dim3(((kIdxHeads * kIdxDim) / 4 + 255) / 256, n), 256, 0, stream>>>(
-              recv_h, iq, n);
+          if (pf_overlap) {
+            // P-B: Overlap 8 MiB/rank iq gather on bulk_stream with independent d.qb + kvb unpack + q_absorb!
+            ck(cudaEventRecord(ev_main, stream), "dsa_iq ev_main");
+            ck(cudaStreamWaitEvent(bulk_stream, ev_main, 0), "dsa_iq wait_main");
+            if (!bring.gather(send_h, recv_h, static_cast<size_t>(n) * kLocIq * sizeof(BF), bulk_stream))
+              throw std::runtime_error("pf DSA iq gather failed");
+            ck(cudaEventRecord(ev_bulk1, bulk_stream), "dsa_iq ev_bulk1");
+            iq_in_flight = true;
+          } else {
+            if (!bring.gather(send_h, recv_h, static_cast<size_t>(n) * kLocIq * sizeof(BF), stream))
+              throw std::runtime_error("pf DSA iq gather failed");
+            k_unpack_dsa_iq<<<dim3(((kIdxHeads * kIdxDim) / 4 + 255) / 256, n), 256, 0, stream>>>(
+                recv_h, iq, n);
+          }
         }
         PM("pf_dsa_in");
 
@@ -2097,7 +2431,7 @@ struct EngineV2 {
           __nv_fp8_storage_t* g_idx_fp8 = need_idx ? sub.take<__nv_fp8_storage_t>(static_cast<size_t>(tot_ctx) * kIdxDim) : nullptr;
           __half* g_idx_sc = need_idx ? sub.take<__half>(static_cast<size_t>(tot_ctx)) : nullptr;
 
-          // If past KV exists, pack & gather past slots on bulk_stream OVERLAPPED with qb + q_absorb + d.g!
+          // If past KV exists, pack & gather past slots on bulk_stream OVERLAPPED with qb + q_absorb!
           const int m_max = (host_pos > 0) ? dcp_local_count(host_pos, 0) : 0;
           const int m_mine = (host_pos > 0) ? dcp_local_count(host_pos, rank) : 0;
           DsaPackedSlot* send_kv = (m_max > 0) ? sub.take<DsaPackedSlot>(m_max) : nullptr;
@@ -2106,8 +2440,8 @@ struct EngineV2 {
             if (m_mine > 0)
               k_dsa_pack_dcp_slots<<<m_mine, 256, 0, stream>>>(
                   d.cache.kv_fp8, d.cache.kv_sc, d.cache.k_pe, d.cache.idx_fp8, d.cache.idx_sc, m_mine, send_kv);
-            ck(cudaEventRecord(ev_main, stream), "l24 kv pack");
-            ck(cudaStreamWaitEvent(bulk_stream, ev_main, 0), "l24 kv wait");
+            ck(cudaEventRecord(ev_main1, stream), "l24 kv pack");
+            ck(cudaStreamWaitEvent(bulk_stream, ev_main1, 0), "l24 kv wait");
             if (!bring.gather(send_kv, recv_kv, static_cast<size_t>(m_max) * sizeof(DsaPackedSlot), bulk_stream))
               throw std::runtime_error("pf local24 past KV gather failed");
             ck(cudaEventRecord(ev_bulk, bulk_stream), "l24 kv gathered");
@@ -2137,6 +2471,11 @@ struct EngineV2 {
             PM("pf_dsa_qabs");
           }
 
+          if (iq_in_flight) {
+            ck(cudaStreamWaitEvent(stream, ev_bulk1, 0), "dsa_iq join");
+            k_unpack_dsa_iq<<<dim3(((kIdxHeads * kIdxDim) / 4 + 255) / 256, n), 256, 0, stream>>>(
+                recv_h, iq, n);
+          }
           if (m_max > 0) {
             ck(cudaStreamWaitEvent(stream, ev_bulk, 0), "l24 kv join");
             k_dsa_unpack_global_slots<<<host_pos, 256, 0, stream>>>(
@@ -2153,9 +2492,10 @@ struct EngineV2 {
                 q_abs_loc, n, host_pos, g_kv_fp8, g_kv_sc, g_k_pe, o_merged_all);
             PM("pf_dsa_mla_l24");
           } else {
-            // 4-Way Token-Sharded Exact Global Indexer (4x less compute, 0 score gather, 8 MB final_ids gather!)
+            // P-B: 4-Way Token-Sharded Exact Global Indexer (kPfIdxBatch=64, SMax=16, 0 H2D copies, overlapped final_ids!)
             PrefillWorkspace isub = sub;
-            constexpr int kPfIdxBatch = 8;
+            constexpr int kPfIdxBatch = 64;
+            constexpr int kPfIdxSMax = 16;
             const int n_shard = (n + kWorld - 1) / kWorld;
             const int t_start = std::min(n, rank * n_shard);
             const int n_mine = std::min(n_shard, n - t_start);
@@ -2176,40 +2516,71 @@ struct EngineV2 {
             __half* pf_eqs = isub.take<__half>(static_cast<size_t>(kPfIdxBatch) * kMaxEqCand);
 
             for (int u0 = 0; u0 < n_mine; u0 += kPfIdxBatch) {
-              int S = std::min(kPfIdxBatch, n_mine - u0);
-              int t0 = t_start + u0;
-              int pos_t0 = host_pos + t0;
-              ck(cudaMemcpyAsync(d_sub_pos, &pos_t0, sizeof(int), cudaMemcpyHostToDevice, stream), "l24 sub pos");
+              const int S = std::min(kPfIdxBatch, n_mine - u0);
+              const int t0 = t_start + u0;
+              const int pos_t0 = host_pos + t0;
+              const int gy = (S + kPfIdxSMax - 1) / kPfIdxSMax;
+              const int gx = std::max(24, 96 / gy);
               k_dsa_quant_iq_fp8<<<dim3(kIdxHeads, S), 128, 0, stream>>>(
                   iq + static_cast<size_t>(t0) * kIdxHeads * kIdxDim,
                   iw + static_cast<size_t>(t0) * kIdxHeads,
-                  d_sub_pos, S, pf_iq_fp8, pf_iw_sc, pf_chist);
-              k_dsa_idx_v6_pf<kPfIdxBatch><<<96, 256, 0, stream>>>(
+                  static_cast<const int*>(nullptr), S, pf_iq_fp8, pf_iw_sc, pf_chist, pos_t0);
+              k_dsa_idx_v6_pf<kPfIdxSMax><<<dim3(gx, gy), kPfIdxSMax * 32, 0, stream>>>(
                   pf_iq_fp8, pf_iw_sc, g_idx_fp8, g_idx_sc,
                   pos_t0, S, /*rank=*/-1, pf_scores, pf_stride, pf_chist);
               k_dsa_top2048_find_cut<<<S, 256, 0, stream>>>(
-                  pf_chist, d_sub_pos, S, /*rank=*/-1, pf_cbin, pf_gtc, pf_cand_cnt + u0, pf_eqc);
+                  pf_chist, static_cast<const int*>(nullptr), S, /*rank=*/-1, pf_cbin, pf_gtc, pf_cand_cnt + u0, pf_eqc, pos_t0);
               k_dsa_top2048_compact<<<dim3(48, S), 256, 0, stream>>>(
-                  pf_scores, pf_stride, d_sub_pos, S, /*rank=*/-1, pf_cbin,
+                  pf_scores, pf_stride, static_cast<const int*>(nullptr), S, /*rank=*/-1, pf_cbin,
                   pf_send_sc + static_cast<size_t>(u0) * kWindow,
                   loc_final_ids + static_cast<size_t>(u0) * kWindow,
                   pf_cand_sc + static_cast<size_t>(u0) * kWindow,
-                  pf_cand_cnt + u0, pf_eqi, pf_eqs, pf_eqc);
+                  pf_cand_cnt + u0, pf_eqi, pf_eqs, pf_eqc, pos_t0);
               k_dsa_top2048_finalize<<<S, 512, 0, stream>>>(
-                  pf_scores, pf_stride, d_sub_pos, S, /*rank=*/-1, pf_cbin, pf_eqi, pf_eqs, pf_eqc,
+                  pf_scores, pf_stride, static_cast<const int*>(nullptr), S, /*rank=*/-1, pf_cbin, pf_eqi, pf_eqs, pf_eqc,
                   pf_send_sc + static_cast<size_t>(u0) * kWindow,
                   loc_final_ids + static_cast<size_t>(u0) * kWindow,
                   pf_cand_sc + static_cast<size_t>(u0) * kWindow,
-                  pf_cand_cnt + u0);
+                  pf_cand_cnt + u0, pos_t0);
             }
             PM("pf_dsa_idx_l24");
-            if (!bring.gather(loc_final_ids, pf_final_ids,
-                              static_cast<size_t>(n_shard) * kWindow * sizeof(int), stream))
-              throw std::runtime_error("pf local24 final_ids gather failed");
-            PM("pf_dsa_ids_rdma");
-            k_dsa_flash_mla_fp8_prefill_local24_sparse_v5<<<dim3(1, n), 256, kMlaV5Smem, stream>>>(
-                q_abs_loc, n, host_pos, g_kv_fp8, g_kv_sc, g_k_pe, pf_final_ids, o_merged_all);
-            PM("pf_dsa_mla_l24");
+            if (pf_overlap && n_mine > 0) {
+              ck(cudaEventRecord(ev_main, stream), "l24 ids ev_main");
+              ck(cudaStreamWaitEvent(bulk_stream, ev_main, 0), "l24 ids wait_main");
+              if (!bring.gather(loc_final_ids, pf_final_ids,
+                                static_cast<size_t>(n_shard) * kWindow * sizeof(int), bulk_stream))
+                throw std::runtime_error("pf local24 final_ids gather failed");
+              ck(cudaEventRecord(ev_bulk, bulk_stream), "l24 ids ev_bulk");
+              // Overlap 8 MiB/rank final_ids gather with this rank's own n_mine FlashMLA shard!
+              k_dsa_flash_mla_fp8_prefill_local24_sparse_v5<<<dim3(1, n_mine), 256, kMlaV5Smem, stream>>>(
+                  q_abs_loc + static_cast<size_t>(t_start) * kLocalHeads * kKvWidth,
+                  n_mine, host_pos + t_start, g_kv_fp8, g_kv_sc, g_k_pe,
+                  loc_final_ids,
+                  o_merged_all + static_cast<size_t>(t_start) * kLocalHeads * kCdim);
+              ck(cudaStreamWaitEvent(stream, ev_bulk, 0), "l24 ids join");
+              PM("pf_dsa_ids_rdma");
+              if (t_start > 0) {
+                k_dsa_flash_mla_fp8_prefill_local24_sparse_v5<<<dim3(1, t_start), 256, kMlaV5Smem, stream>>>(
+                    q_abs_loc, t_start, host_pos, g_kv_fp8, g_kv_sc, g_k_pe, pf_final_ids, o_merged_all);
+              }
+              const int t_after = t_start + n_mine;
+              if (t_after < n) {
+                k_dsa_flash_mla_fp8_prefill_local24_sparse_v5<<<dim3(1, n - t_after), 256, kMlaV5Smem, stream>>>(
+                    q_abs_loc + static_cast<size_t>(t_after) * kLocalHeads * kKvWidth,
+                    n - t_after, host_pos + t_after, g_kv_fp8, g_kv_sc, g_k_pe,
+                    pf_final_ids + static_cast<size_t>(t_after) * kWindow,
+                    o_merged_all + static_cast<size_t>(t_after) * kLocalHeads * kCdim);
+              }
+              PM("pf_dsa_mla_l24");
+            } else {
+              if (!bring.gather(loc_final_ids, pf_final_ids,
+                                static_cast<size_t>(n_shard) * kWindow * sizeof(int), stream))
+                throw std::runtime_error("pf local24 final_ids gather failed");
+              PM("pf_dsa_ids_rdma");
+              k_dsa_flash_mla_fp8_prefill_local24_sparse_v5<<<dim3(1, n), 256, kMlaV5Smem, stream>>>(
+                  q_abs_loc, n, host_pos, g_kv_fp8, g_kv_sc, g_k_pe, pf_final_ids, o_merged_all);
+              PM("pf_dsa_mla_l24");
+            }
           }
         } else {
         // Full 1M DCP=4 Ping-Pong q_abs_batch[2] + FlashMLA V5 + All-to-All O+LSE[2] (for >64K!)
@@ -2252,15 +2623,20 @@ struct EngineV2 {
           ck(cudaEventRecord(ev_q_ready[0], bulk_stream), "qabs0 ev_ready");
         }
 
-        ck(cudaMemcpyAsync(d_sub_pos, &host_pos, sizeof(int), cudaMemcpyHostToDevice, stream), "pf dsa pos");
         k_dsa_store_dcp_fp8<<<n, 256, 0, stream>>>(
-            kva, d.kvn, ik, d.ikn, d.ikb, d_sub_pos, n, rank, d.cache.local_cap,
-            d.cache.kv_fp8, d.cache.kv_sc, d.cache.k_pe, d.cache.idx_fp8, d.cache.idx_sc);
+            kva, d.kvn, ik, d.ikn, d.ikb, static_cast<const int*>(nullptr), n, rank, d.cache.local_cap,
+            d.cache.kv_fp8, d.cache.kv_sc, d.cache.k_pe, d.cache.idx_fp8, d.cache.idx_sc, host_pos);
         if (!need_idx) PM("pf_dsa_g+store");
 
         if (need_idx) {
+          if (iq_in_flight) {
+            ck(cudaStreamWaitEvent(stream, ev_bulk1, 0), "dsa_iq join_1m");
+            k_unpack_dsa_iq<<<dim3(((kIdxHeads * kIdxDim) / 4 + 255) / 256, n), 256, 0, stream>>>(
+                recv_h, iq, n);
+          }
           PrefillWorkspace isub = sub;
-          constexpr int kPfIdxBatch = 8;
+          constexpr int kPfIdxBatch = 64;
+          constexpr int kPfIdxSMax = 16;
           const int pf_stride = (dcp_local_count(host_pos + n, rank) + 63) & ~63;
           __half* pf_send_sc = isub.take<__half>(static_cast<size_t>(n) * kWindow);
           __half* pf_recv_sc = isub.take<__half>(static_cast<size_t>(kWorld) * n * kWindow);
@@ -2278,30 +2654,31 @@ struct EngineV2 {
           __half* pf_eqs = isub.take<__half>(static_cast<size_t>(kPfIdxBatch) * kMaxEqCand);
 
           for (int t0 = 0; t0 < n; t0 += kPfIdxBatch) {
-            int S = std::min(kPfIdxBatch, n - t0);
-            int pos_t0 = host_pos + t0;
-            ck(cudaMemcpyAsync(d_sub_pos, &pos_t0, sizeof(int), cudaMemcpyHostToDevice, stream), "sub pos");
+            const int S = std::min(kPfIdxBatch, n - t0);
+            const int pos_t0 = host_pos + t0;
+            const int gy = (S + kPfIdxSMax - 1) / kPfIdxSMax;
+            const int gx = std::max(24, 96 / gy);
             k_dsa_quant_iq_fp8<<<dim3(kIdxHeads, S), 128, 0, stream>>>(
                 iq + static_cast<size_t>(t0) * kIdxHeads * kIdxDim,
                 iw + static_cast<size_t>(t0) * kIdxHeads,
-                d_sub_pos, S, pf_iq_fp8, pf_iw_sc, pf_chist);
-            k_dsa_idx_v6_pf<kPfIdxBatch><<<96, 256, 0, stream>>>(
+                static_cast<const int*>(nullptr), S, pf_iq_fp8, pf_iw_sc, pf_chist, pos_t0);
+            k_dsa_idx_v6_pf<kPfIdxSMax><<<dim3(gx, gy), kPfIdxSMax * 32, 0, stream>>>(
                 pf_iq_fp8, pf_iw_sc, d.cache.idx_fp8, d.cache.idx_sc,
                 pos_t0, S, rank, pf_scores, pf_stride, pf_chist);
             k_dsa_top2048_find_cut<<<S, 256, 0, stream>>>(
-                pf_chist, d_sub_pos, S, rank, pf_cbin, pf_gtc, pf_cand_cnt + t0, pf_eqc);
+                pf_chist, static_cast<const int*>(nullptr), S, rank, pf_cbin, pf_gtc, pf_cand_cnt + t0, pf_eqc, pos_t0);
             k_dsa_top2048_compact<<<dim3(48, S), 256, 0, stream>>>(
-                pf_scores, pf_stride, d_sub_pos, S, rank, pf_cbin,
+                pf_scores, pf_stride, static_cast<const int*>(nullptr), S, rank, pf_cbin,
                 pf_send_sc + static_cast<size_t>(t0) * kWindow,
                 pf_cand_ids + static_cast<size_t>(t0) * kWindow,
                 pf_cand_sc + static_cast<size_t>(t0) * kWindow,
-                pf_cand_cnt + t0, pf_eqi, pf_eqs, pf_eqc);
+                pf_cand_cnt + t0, pf_eqi, pf_eqs, pf_eqc, pos_t0);
             k_dsa_top2048_finalize<<<S, 512, 0, stream>>>(
-                pf_scores, pf_stride, d_sub_pos, S, rank, pf_cbin, pf_eqi, pf_eqs, pf_eqc,
+                pf_scores, pf_stride, static_cast<const int*>(nullptr), S, rank, pf_cbin, pf_eqi, pf_eqs, pf_eqc,
                 pf_send_sc + static_cast<size_t>(t0) * kWindow,
                 pf_cand_ids + static_cast<size_t>(t0) * kWindow,
                 pf_cand_sc + static_cast<size_t>(t0) * kWindow,
-                pf_cand_cnt + t0);
+                pf_cand_cnt + t0, pos_t0);
           }
           PM("pf_dsa_idx_v6");
           if (!bring.gather(pf_send_sc, pf_recv_sc, static_cast<size_t>(n) * kWindow * sizeof(__half), stream))
@@ -2313,10 +2690,9 @@ struct EngineV2 {
             throw std::runtime_error("pf idx q_abs batch0 gather failed");
           ck(cudaEventRecord(ev_q_ready[0], bulk_stream), "idx qabs0 ev_ready");
 
-          ck(cudaMemcpyAsync(d_sub_pos, &host_pos, sizeof(int), cudaMemcpyHostToDevice, stream), "pf pos");
           k_dsa_global_top2048<<<n, 512, 0, stream>>>(
               pf_recv_sc, pf_cand_ids, pf_cand_sc, pf_cand_cnt,
-              d_sub_pos, n, rank, pf_final_ids, pf_final_cnt);
+              static_cast<const int*>(nullptr), n, rank, pf_final_ids, pf_final_cnt, host_pos);
           PM("pf_dsa_topglb");
         }
 
@@ -2554,11 +2930,30 @@ struct EngineV2 {
 
     // Optional last-token logits & greedy argmax!
     if (need_logits) {
-      k_attn_res_norm_mixed<<<1, 256, 0, stream>>>(
-          frame_sealed + static_cast<size_t>(n - 1) * 8 * kHidden,
-          frame_active + static_cast<size_t>(n - 1) * kHidden,
-          blocks_for(kLayers) + 1,
-          out_res.proj, out_res.norm, out_res.gamma, dec_x);
+      if (use_attnres_sp) {
+        const int last_g = n - 1;
+        const int last_owner = (last_g < sp_h0) ? (last_g / sp_s0) : ((last_g - sp_h0) / sp_s1);
+        const int last_lr = (last_g < sp_h0)
+                                ? (last_g - last_owner * sp_s0)
+                                : (sp_s0 + (last_g - sp_h0) - last_owner * sp_s1);
+        if (rank == last_owner) {
+          k_attn_res_norm_mixed<<<1, 256, 0, stream>>>(
+              frame_sealed + static_cast<size_t>(last_lr) * 8 * kHidden,
+              frame_active + static_cast<size_t>(last_lr) * kHidden,
+              blocks_for(kLayers) + 1,
+              out_res.proj, out_res.norm, out_res.gamma, dec_x);
+        } else {
+          ck(cudaMemsetAsync(dec_x, 0, kHidden * sizeof(BF), stream), "sp zero dec_x");
+        }
+        if (!dring.allreduce_bf16(dec_x, dec_x, kHidden * sizeof(BF), stream))
+          throw std::runtime_error("pf SP last-row dec_x allreduce failed");
+      } else {
+        k_attn_res_norm_mixed<<<1, 256, 0, stream>>>(
+            frame_sealed + static_cast<size_t>(n - 1) * 8 * kHidden,
+            frame_active + static_cast<size_t>(n - 1) * kHidden,
+            blocks_for(kLayers) + 1,
+            out_res.proj, out_res.norm, out_res.gamma, dec_x);
+      }
       bf16_gemv(dec_x, kHidden, 1, kHidden, lm_head_shard, kLocalVocab,
                 dec_vocab_logits, kLocalVocab, true, false, stream);
       glm53_pdl::launch(k_local_argmax, dim3(1), 256, 0, stream, dec_vocab_logits, 1, rank, dec_arg_send);
@@ -2599,6 +2994,9 @@ struct EngineV2 {
     if (tok < 0 || tok >= kVocab || host_pos >= max_ctx)
       throw std::invalid_argument("invalid single-token F request");
     spec_primed = false;
+    spec_primed_sampled = false;
+    spec_primed_anchor = -1;
+    spec_primed_pos = -1;
     flush_kda_pending();
     const int old_pos = host_pos;
     auto t0 = std::chrono::steady_clock::now();
@@ -2622,6 +3020,9 @@ struct EngineV2 {
   // Run `steps` pure AR decode steps via captured `gx_ar1` CUDA Graph!
   std::pair<std::vector<int>, double> run_ar_decode(int first_tok, int steps, int eos_id) {
     spec_primed = false;
+    spec_primed_sampled = false;
+    spec_primed_anchor = -1;
+    spec_primed_pos = -1;
     flush_kda_pending();
     ck(cudaMemcpyAsync(d_toks, &first_tok, sizeof(int), cudaMemcpyHostToDevice, stream), "ar init tok");
     ck(cudaMemcpyAsync(d_pos, &host_pos, sizeof(int), cudaMemcpyHostToDevice, stream), "ar init pos");
@@ -2657,6 +3058,9 @@ struct EngineV2 {
   SpecResult run_spec_decode(int first_tok, int max_tokens, int eos_id) {
     if (!use_draft || !draft) throw std::runtime_error("spec decode requested without draft");
     spec_primed = false;
+    spec_primed_sampled = false;
+    spec_primed_anchor = -1;
+    spec_primed_pos = -1;
     flush_kda_pending();
     int vp[4] = {kDraftLen, -1, -1, 0};
     ck(cudaMemcpyAsync(d_vparams, vp, sizeof(vp), cudaMemcpyHostToDevice, stream), "spec vparams");
@@ -2706,7 +3110,7 @@ struct EngineV2 {
     if (anchor < 0 || anchor >= kVocab || max_emit < 1 || max_emit > kDraftLen || host_pos + kDraftLen > max_ctx)
       throw std::invalid_argument("invalid U verify request");
     auto t0 = std::chrono::steady_clock::now();
-    if (!spec_primed || spec_primed_anchor != anchor || spec_primed_pos != host_pos) {
+    if (!spec_primed || spec_primed_sampled || spec_primed_anchor != anchor || spec_primed_pos != host_pos) {
       flush_kda_pending();
       ck(cudaMemcpyAsync(d_anchor, &anchor, sizeof(int), cudaMemcpyHostToDevice, stream), "U anchor");
       ck(cudaMemcpyAsync(d_pos, &host_pos, sizeof(int), cudaMemcpyHostToDevice, stream), "U pos");
@@ -2741,13 +3145,210 @@ struct EngineV2 {
     const int last_tok = res.tokens.back();
     if (!hit_stop && last_tok >= 0 && last_tok < kVocab && host_pos + kDraftLen <= max_ctx) {
       spec_primed = true;
+      spec_primed_sampled = false;
       spec_primed_anchor = last_tok;
       spec_primed_pos = host_pos;
     } else {
       spec_primed = false;
+      spec_primed_sampled = false;
       spec_primed_anchor = -1;
       spec_primed_pos = -1;
     }
+    return res;
+  }
+
+  static bool same_sp(const SampleParams& a, const SampleParams& b) {
+    return a.temp == b.temp && a.top_p == b.top_p && a.top_k == b.top_k && a.seed == b.seed;
+  }
+
+  // Single-token GPU sampled AR decode (`AS <tok> <temp> <top_p> <top_k> <seed>`) -> kills 640 KiB pipe + Python sort!
+  std::pair<int, double> run_ar_sampled_step(int tok, const SampleParams& sp) {
+    if (tok < 0 || tok >= kVocab || host_pos >= max_ctx)
+      throw std::invalid_argument("invalid AS sampled step request");
+    spec_primed = false;
+    spec_primed_sampled = false;
+    flush_kda_pending();
+    const int old_pos = host_pos;
+    auto t0 = std::chrono::steady_clock::now();
+    ck(cudaMemcpyAsync(d_samp_params, &sp, sizeof(sp), cudaMemcpyHostToDevice, stream), "AS sp H2D");
+    ck(cudaMemcpyAsync(d_toks, &tok, sizeof(int), cudaMemcpyHostToDevice, stream), "AS tok H2D");
+    ck(cudaMemcpyAsync(d_pos, &host_pos, sizeof(int), cudaMemcpyHostToDevice, stream), "AS pos H2D");
+    cudaGraphExec_t gx = (host_pos + 1 <= kWindow) ? gx_ar1_samp_short : gx_ar1_samp_long;
+    ck(cudaGraphLaunch(gx, stream), "AS launch gx_ar1_samp");
+    if (use_draft && draft)
+      draft->append_rows(dec_taps, 1, nullptr, old_pos, *decode_ring, stream);
+    ck(cudaMemcpyAsync(h_step_out, d_step_out, 2 * sizeof(int), cudaMemcpyDeviceToHost, stream), "AS D2H");
+    int bad = 0;
+    ck(cudaMemcpyAsync(&bad, d_invalid, sizeof(int), cudaMemcpyDeviceToHost, stream), "AS check invalid");
+    ck(cudaStreamSynchronize(stream), "AS sync");
+    if (bad) throw std::runtime_error("non-finite router score during AS");
+    host_pos += 1;
+    auto t1 = std::chrono::steady_clock::now();
+    double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    return {h_step_out[1], ms};
+  }
+
+  // Single-round primed GPU sampled DFlash2 verify (`US <anchor> <max_emit> <stop0> <stop1> <temp> <top_p> <top_k> <seed>`).
+  SpecResult run_verify_sampled_step(int anchor, int max_emit, int stop0, int stop1, const SampleParams& sp) {
+    if (!use_draft || !draft) throw std::runtime_error("sampled verify requested without draft");
+    if (anchor < 0 || anchor >= kVocab || max_emit < 1 || max_emit > kDraftLen || host_pos + kDraftLen > max_ctx)
+      throw std::invalid_argument("invalid US verify request");
+    auto t0 = std::chrono::steady_clock::now();
+    if (!spec_primed || !spec_primed_sampled || spec_primed_anchor != anchor ||
+        spec_primed_pos != host_pos || !same_sp(spec_primed_sp, sp)) {
+      flush_kda_pending();
+      ck(cudaMemcpyAsync(d_samp_params, &sp, sizeof(sp), cudaMemcpyHostToDevice, stream), "US sp");
+      ck(cudaMemcpyAsync(d_anchor, &anchor, sizeof(int), cudaMemcpyHostToDevice, stream), "US anchor");
+      ck(cudaMemcpyAsync(d_pos, &host_pos, sizeof(int), cudaMemcpyHostToDevice, stream), "US pos");
+      draft->propose_graph(embed_shard, d_anchor, d_pos, d_toks, *decode_ring, stream,
+                           d_samp_params, d_draft_q_ids, d_draft_q_probs);
+    } else {
+      ck(cudaMemcpyAsync(d_samp_params, &sp, sizeof(sp), cudaMemcpyHostToDevice, stream), "US sp2");
+    }
+    int vp[4] = {max_emit, stop0, stop1, 0};
+    ck(cudaMemcpyAsync(d_vparams, vp, sizeof(vp), cudaMemcpyHostToDevice, stream), "US vparams");
+    ck(cudaMemsetAsync(d_vstats, 0, 4 * sizeof(int), stream), "US stats zero");
+    cudaGraphExec_t gx = (host_pos + kDraftLen <= kWindow) ? gx_ver5_samp_short : gx_ver5_samp_long;
+    ck(cudaGraphLaunch(gx, stream), "US launch gx_ver5_samp");
+    ck(cudaMemcpyAsync(h_step_out, d_step_out, (kDraftLen + 1) * sizeof(int), cudaMemcpyDeviceToHost, stream),
+       "US step D2H");
+    int st[4] = {};
+    ck(cudaMemcpyAsync(st, d_vstats, sizeof(st), cudaMemcpyDeviceToHost, stream), "US stats D2H");
+    ck(cudaStreamSynchronize(stream), "US step sync");
+    auto t1 = std::chrono::steady_clock::now();
+
+    SpecResult res;
+    res.ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    res.rounds = st[0];
+    res.proposed = st[1];
+    res.accepted = st[2];
+    const int n_commit = std::clamp(h_step_out[0], 1, max_emit);
+    res.tokens.resize(n_commit);
+    bool hit_stop = false;
+    for (int i = 0; i < n_commit; ++i) {
+      int tok = h_step_out[1 + i];
+      res.tokens[i] = tok;
+      if (tok < 0 || (stop0 >= 0 && tok == stop0) || (stop1 >= 0 && tok == stop1)) hit_stop = true;
+    }
+    host_pos += n_commit;
+    const int last_tok = res.tokens.back();
+    if (!hit_stop && last_tok >= 0 && last_tok < kVocab && host_pos + kDraftLen <= max_ctx) {
+      spec_primed = true;
+      spec_primed_sampled = true;
+      spec_primed_sp = sp;
+      spec_primed_anchor = last_tok;
+      spec_primed_pos = host_pos;
+    } else {
+      spec_primed = false;
+      spec_primed_sampled = false;
+      spec_primed_anchor = -1;
+      spec_primed_pos = -1;
+    }
+    return res;
+  }
+
+  // Multi-round GPU sampled DFlash2 bench (`MS <first_tok> <max_toks> <eos_id> <temp> <top_p> <top_k> <seed>`).
+  SpecResult run_spec_decode_sampled(int first_tok, int max_tokens, int eos_id, const SampleParams& sp) {
+    if (!use_draft || !draft) throw std::runtime_error("sampled spec decode requested without draft");
+    spec_primed = false;
+    spec_primed_sampled = false;
+    flush_kda_pending();
+    int vp[4] = {kDraftLen, eos_id, -1, 0};
+    ck(cudaMemcpyAsync(d_vparams, vp, sizeof(vp), cudaMemcpyHostToDevice, stream), "MS vparams");
+    ck(cudaMemcpyAsync(d_samp_params, &sp, sizeof(sp), cudaMemcpyHostToDevice, stream), "MS sp");
+    ck(cudaMemcpyAsync(d_anchor, &first_tok, sizeof(int), cudaMemcpyHostToDevice, stream), "MS anchor");
+    ck(cudaMemcpyAsync(d_pos, &host_pos, sizeof(int), cudaMemcpyHostToDevice, stream), "MS pos");
+    ck(cudaMemsetAsync(d_vstats, 0, 4 * sizeof(int), stream), "MS stats zero");
+    draft->propose_graph(embed_shard, d_anchor, d_pos, d_toks, *decode_ring, stream,
+                         d_samp_params, d_draft_q_ids, d_draft_q_probs);
+    ck(cudaStreamSynchronize(stream), "MS init propose sync");
+
+    SpecResult res;
+    res.tokens.reserve(max_tokens + kDraftLen);
+    auto t0 = std::chrono::steady_clock::now();
+    while (static_cast<int>(res.tokens.size()) < max_tokens && host_pos + kDraftLen <= max_ctx) {
+      cudaGraphExec_t gx = (host_pos + kDraftLen <= kWindow) ? gx_ver5_samp_short : gx_ver5_samp_long;
+      ck(cudaGraphLaunch(gx, stream), "MS launch gx_ver5_samp");
+      ck(cudaMemcpyAsync(h_step_out, d_step_out, (kDraftLen + 1) * sizeof(int), cudaMemcpyDeviceToHost, stream),
+         "MS step D2H");
+      ck(cudaStreamSynchronize(stream), "MS step sync");
+      int n_commit = h_step_out[0];
+      host_pos += n_commit;
+      bool hit_eos = false;
+      for (int i = 0; i < n_commit; ++i) {
+        int tok = h_step_out[1 + i];
+        res.tokens.push_back(tok);
+        if (tok < 0 || (eos_id >= 0 && tok == eos_id) || static_cast<int>(res.tokens.size()) >= max_tokens) {
+          hit_eos = true;
+          break;
+        }
+      }
+      if (hit_eos) break;
+    }
+    auto t1 = std::chrono::steady_clock::now();
+    res.ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    int st[4] = {};
+    ck(cudaMemcpyAsync(st, d_vstats, 4 * sizeof(int), cudaMemcpyDeviceToHost, stream), "MS vstats D2H");
+    ck(cudaStreamSynchronize(stream), "MS vstats sync");
+    res.rounds = st[0];
+    res.proposed = st[1];
+    res.accepted = st[2];
+    return res;
+  }
+
+  // External-draft verify (R=5 or R=9, greedy `UX` or exact Leviathan sampled `UXS`, skips draft propose_graph!).
+  SpecResult run_ext_verify_step(const std::vector<int>& toks, int max_emit, int stop0, int stop1,
+                                 const SampleParams* sp) {
+    const int R = static_cast<int>(toks.size());
+    if ((R != 5 && R != 9) || max_emit < 1 || max_emit > R || host_pos + R > max_ctx)
+      throw std::invalid_argument("invalid UX/UXS ext verify request");
+    for (int t : toks)
+      if (t < 0 || t >= kVocab) throw std::invalid_argument("invalid UX/UXS token id");
+    const bool sampled = (sp != nullptr && sp->temp > 0.f);
+    const bool short_c = (host_pos + R <= kWindow);
+    cudaGraphExec_t gx = nullptr;
+    if (R == 5) {
+      gx = sampled ? (short_c ? gx_ver5_ext_samp_short : gx_ver5_ext_samp_long)
+                   : (short_c ? gx_ver5_ext_short : gx_ver5_ext_long);
+    } else {
+      gx = sampled ? (short_c ? gx_ver9_ext_samp_short : gx_ver9_ext_samp_long)
+                   : (short_c ? gx_ver9_ext_short : gx_ver9_ext_long);
+    }
+    if (!gx) throw std::runtime_error("UX/UXS external verify graph not captured");
+
+    auto t0 = std::chrono::steady_clock::now();
+    ck(cudaMemcpyAsync(d_toks, toks.data(), static_cast<size_t>(R) * sizeof(int), cudaMemcpyHostToDevice, stream),
+       "UX toks");
+    ck(cudaMemcpyAsync(d_pos, &host_pos, sizeof(int), cudaMemcpyHostToDevice, stream), "UX pos");
+    if (sampled) {
+      ck(cudaMemcpyAsync(d_samp_params, sp, sizeof(*sp), cudaMemcpyHostToDevice, stream), "UXS sp");
+      glm53_pdl::launch(k_fill_dirac_draft_q, dim3(1), 256, 0, stream,
+                        d_toks, R - 1, d_draft_q_ids, d_draft_q_probs);
+    }
+    int vp[4] = {max_emit, stop0, stop1, 0};
+    ck(cudaMemcpyAsync(d_vparams, vp, sizeof(vp), cudaMemcpyHostToDevice, stream), "UX vparams");
+    ck(cudaMemsetAsync(d_vstats, 0, 4 * sizeof(int), stream), "UX stats zero");
+    ck(cudaGraphLaunch(gx, stream), "UX launch graph");
+    ck(cudaMemcpyAsync(h_step_out, d_step_out, static_cast<size_t>(R + 1) * sizeof(int), cudaMemcpyDeviceToHost, stream),
+       "UX step D2H");
+    int st[4] = {};
+    ck(cudaMemcpyAsync(st, d_vstats, sizeof(st), cudaMemcpyDeviceToHost, stream), "UX stats D2H");
+    ck(cudaStreamSynchronize(stream), "UX step sync");
+    auto t1 = std::chrono::steady_clock::now();
+
+    SpecResult res;
+    res.ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    res.rounds = st[0];
+    res.proposed = st[1];
+    res.accepted = st[2];
+    const int n_commit = std::clamp(h_step_out[0], 1, max_emit);
+    res.tokens.resize(n_commit);
+    for (int i = 0; i < n_commit; ++i) res.tokens[i] = h_step_out[1 + i];
+    host_pos += n_commit;
+    spec_primed = false;
+    spec_primed_sampled = false;
+    spec_primed_anchor = -1;
+    spec_primed_pos = -1;
     return res;
   }
 
@@ -2840,6 +3441,9 @@ struct EngineV2 {
       if (ok) {
         host_pos = n;
         spec_primed = false;
+        spec_primed_sampled = false;
+        spec_primed_anchor = -1;
+        spec_primed_pos = -1;
         ck(cudaMemcpyAsync(d_pos, &host_pos, sizeof(int), cudaMemcpyHostToDevice, stream), "prefix I pos");
         ck(cudaStreamSynchronize(stream), "prefix I pos sync");
       } else {
@@ -3089,12 +3693,12 @@ struct EngineV2 {
     }
     fill_synthetic_1m(pos);
     EventProf prof(stream, 4096);
-    if (mode == 1 || mode == 5) {
-      int toks[5] = {100, 200, 300, 400, 500};
-      ck(cudaMemcpyAsync(d_toks, toks, sizeof(toks), cudaMemcpyHostToDevice, stream), "p toks");
+    if (mode == 1 || mode == 5 || mode == 9) {
+      int toks[9] = {100, 200, 300, 400, 500, 600, 700, 800, 900};
+      ck(cudaMemcpyAsync(d_toks, toks, static_cast<size_t>(mode) * sizeof(int), cudaMemcpyHostToDevice, stream), "p toks");
       ck(cudaStreamSynchronize(stream), "p pre");
       prof.start();
-      record_step(mode, mode == 5, pos + mode <= kWindow, &prof);
+      record_step(mode, mode > 1, pos + mode <= kWindow, &prof, nullptr, false, mode == 9);
       std::string ttl = "DECODE R=" + std::to_string(mode) + " pos=" + std::to_string(pos);
       prof.dump(ttl.c_str(), rank);
     } else {
@@ -3151,24 +3755,24 @@ int main(int argc, char** argv) try {
     if (!std::getline(std::cin, line)) break;
     eng.idle_gate.activate();
     std::istringstream in(line);
-    char op = 0;
+    std::string op;
     if (!(in >> op)) continue;
-    if (op == 'Q') break;
-    if (op == 'R') {
+    if (op == "Q") break;
+    if (op == "R") {
       eng.reset_state();
       reply(eng.host_pos);
-    } else if (op == 'S' || op == 'L') {
+    } else if (op == "S" || op == "L") {
       int slot = 0;
       if (!(in >> slot)) throw std::invalid_argument("missing slot");
-      eng.snapshot(slot, op == 'S');
+      eng.snapshot(slot, op == "S");
       ck(cudaStreamSynchronize(eng.stream), "snap sync");
       reply(eng.host_pos);
-    } else if (op == 'Z') {
+    } else if (op == "Z") {
       int target_pos = 0;
       if (!(in >> target_pos)) throw std::invalid_argument("missing target_pos");
       eng.fill_synthetic_1m(target_pos);
       reply(eng.host_pos);
-    } else if (op == 'P' || op == 'G' || op == 'F') {
+    } else if (op == "P" || op == "G" || op == "F") {
       int pos = 0, n = 0, chunk_sz = 1024;
       if (!(in >> pos >> n)) throw std::invalid_argument("bad P/G/F args");
       in >> chunk_sz;
@@ -3187,7 +3791,7 @@ int main(int argc, char** argv) try {
           throw std::runtime_error("short P/G/F vision stream");
       }
       if (pos != eng.host_pos) throw std::invalid_argument("prefill pos mismatch");
-      if (op == 'F' && n == 1 && total_vis == 0) {
+      if (op == "F" && n == 1 && total_vis == 0) {
         auto [logits, ms] = eng.forward_single_logits(tokens[0]);
         if (eng.rank == 0) {
           std::cout << "ok " << eng.host_pos << " " << kVocab << " " << std::fixed << std::setprecision(3) << ms
@@ -3215,12 +3819,12 @@ int main(int argc, char** argv) try {
           const float* vptr = (eng.rank == 0 && c_vis > 0)
                                   ? (vis_rows.data() + static_cast<size_t>(vis_off) * kHidden)
                                   : nullptr;
-          eng.prefill_chunk(tokens.data() + off, c, (op == 'G' || op == 'F') && is_last, tap_keep,
+          eng.prefill_chunk(tokens.data() + off, c, (op == "G" || op == "F") && is_last, tap_keep,
                             &next_tok, nullptr, vptr, c_vis);
           vis_off += c_vis;
           off += c;
         }
-        if (op == 'F') {
+        if (op == "F") {
           auto logits = eng.gather_full_logits();
           auto t1 = std::chrono::steady_clock::now();
           double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -3236,48 +3840,95 @@ int main(int argc, char** argv) try {
         } else {
           auto t1 = std::chrono::steady_clock::now();
           double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-          if (op == 'G') reply(eng.host_pos, {next_tok}, ms);
+          if (op == "G") reply(eng.host_pos, {next_tok}, ms);
           else reply(eng.host_pos, {}, ms);
         }
       }
-    } else if (op == 'U') {
+    } else if (op == "U") {
       int anchor = 0, max_emit = kDraftLen, stop0 = -1, stop1 = -1;
       if (!(in >> anchor >> max_emit >> stop0 >> stop1)) throw std::invalid_argument("bad U args");
       auto res = eng.run_verify_step(anchor, max_emit, stop0, stop1);
       reply(eng.host_pos, res.tokens, res.ms, res.rounds, res.proposed, res.accepted);
-    } else if (op == 'H' || op == 'I' || op == 'W') {
+    } else if (op == "US") {
+      int anchor = 0, max_emit = kDraftLen, stop0 = -1, stop1 = -1, top_k = 0;
+      float temp = 0.f, top_p = 1.f;
+      uint64_t seed = 0;
+      if (!(in >> anchor >> max_emit >> stop0 >> stop1 >> temp >> top_p >> top_k >> seed))
+        throw std::invalid_argument("bad US args");
+      SampleParams sp{temp, top_p, top_k, 0, seed, 0ULL};
+      auto res = eng.run_verify_sampled_step(anchor, max_emit, stop0, stop1, sp);
+      reply(eng.host_pos, res.tokens, res.ms, res.rounds, res.proposed, res.accepted);
+    } else if (op == "UX") {
+      int R = 0, max_emit = 0, stop0 = -1, stop1 = -1;
+      if (!(in >> R >> max_emit >> stop0 >> stop1) || (R != 5 && R != 9))
+        throw std::invalid_argument("bad UX args");
+      std::vector<int> toks(R);
+      for (int i = 0; i < R; ++i)
+        if (!(in >> toks[i])) throw std::invalid_argument("short UX token list");
+      auto res = eng.run_ext_verify_step(toks, max_emit, stop0, stop1, nullptr);
+      reply(eng.host_pos, res.tokens, res.ms, res.rounds, res.proposed, res.accepted);
+    } else if (op == "UXS") {
+      int R = 0, max_emit = 0, stop0 = -1, stop1 = -1, top_k = 0;
+      float temp = 0.f, top_p = 1.f;
+      uint64_t seed = 0;
+      if (!(in >> R >> max_emit >> stop0 >> stop1 >> temp >> top_p >> top_k >> seed) || (R != 5 && R != 9))
+        throw std::invalid_argument("bad UXS args");
+      std::vector<int> toks(R);
+      for (int i = 0; i < R; ++i)
+        if (!(in >> toks[i])) throw std::invalid_argument("short UXS token list");
+      SampleParams sp{temp, top_p, top_k, 0, seed, 0ULL};
+      auto res = eng.run_ext_verify_step(toks, max_emit, stop0, stop1, &sp);
+      reply(eng.host_pos, res.tokens, res.ms, res.rounds, res.proposed, res.accepted);
+    } else if (op == "AS") {
+      int tok = 0, top_k = 0;
+      float temp = 0.f, top_p = 1.f;
+      uint64_t seed = 0;
+      if (!(in >> tok >> temp >> top_p >> top_k >> seed)) throw std::invalid_argument("bad AS args");
+      SampleParams sp{temp, top_p, top_k, 0, seed, 0ULL};
+      auto [chosen, ms] = eng.run_ar_sampled_step(tok, sp);
+      reply(eng.host_pos, {chosen}, ms);
+    } else if (op == "H" || op == "I" || op == "W") {
       int slot = 0, n = 0;
       std::string key;
       if (!(in >> slot >> n >> key)) throw std::invalid_argument("bad H/I/W args");
       auto t0 = std::chrono::steady_clock::now();
-      bool ok = eng.prefix_cache_op(op, slot, n, key);
+      bool ok = eng.prefix_cache_op(op[0], slot, n, key);
       auto t1 = std::chrono::steady_clock::now();
       double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
       reply(eng.host_pos, {ok ? 1 : 0}, ms);
-    } else if (op == 'T') {
+    } else if (op == "T") {
       int mode = 0, pos = 0;
       if (!(in >> mode >> pos)) throw std::invalid_argument("bad T args");
       eng.run_profile(mode, pos);
       reply(eng.host_pos);
-    } else if (op == 'E') {
+    } else if (op == "E") {
       std::string k, v;
       if (!(in >> k >> v)) throw std::invalid_argument("bad E args");
       setenv(k.c_str(), v.c_str(), 1);
       reply(eng.host_pos);
-    } else if (op == 'A') {
+    } else if (op == "A") {
       int first_tok = 0, steps = 0, eos_id = -1;
       if (!(in >> first_tok >> steps)) throw std::invalid_argument("bad A args");
       in >> eos_id;
       auto [toks, ms] = eng.run_ar_decode(first_tok, steps, eos_id);
       reply(eng.host_pos, toks, ms);
-    } else if (op == 'M') {
+    } else if (op == "M") {
       int first_tok = 0, max_toks = 0, eos_id = -1;
       if (!(in >> first_tok >> max_toks)) throw std::invalid_argument("bad M args");
       in >> eos_id;
       auto res = eng.run_spec_decode(first_tok, max_toks, eos_id);
       reply(eng.host_pos, res.tokens, res.ms, res.rounds, res.proposed, res.accepted);
+    } else if (op == "MS") {
+      int first_tok = 0, max_toks = 0, eos_id = -1, top_k = 0;
+      float temp = 0.f, top_p = 1.f;
+      uint64_t seed = 0;
+      if (!(in >> first_tok >> max_toks >> eos_id >> temp >> top_p >> top_k >> seed))
+        throw std::invalid_argument("bad MS args");
+      SampleParams sp{temp, top_p, top_k, 0, seed, 0ULL};
+      auto res = eng.run_spec_decode_sampled(first_tok, max_toks, eos_id, sp);
+      reply(eng.host_pos, res.tokens, res.ms, res.rounds, res.proposed, res.accepted);
     } else {
-      throw std::invalid_argument(std::string("unknown v2 command: ") + op);
+      throw std::invalid_argument("unknown v2 command: " + op);
     }
   }
   return 0;

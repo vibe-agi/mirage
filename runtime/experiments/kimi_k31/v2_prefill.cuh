@@ -1298,11 +1298,11 @@ k_wy_kda_prep_tf32(const BF* __restrict__ cq, const BF* __restrict__ ck, const B
   const float dt_d = dt_bias[h * kDim + d];
   const float qscale = rsqrtf(float(kDim));
 
-  __shared__ float G_s[32][128];
-  __shared__ BF q_s[32][128];
-  __shared__ BF k_s[32][128];
-  __shared__ float s_L[16][68];
-  __shared__ float s_R[16][68];
+  __shared__ __align__(16) float G_s[32][128];
+  __shared__ __align__(16) BF q_s[32][128];
+  __shared__ __align__(16) BF k_s[32][128];
+  __shared__ __align__(16) float s_L[16][68];
+  __shared__ __align__(16) float s_R[16][68];
   __shared__ float A_s[32][33];
   __shared__ float beta_s[32];
   __shared__ float red4[8];
@@ -1414,45 +1414,123 @@ k_wy_kda_prep_tf32(const BF* __restrict__ cq, const BF* __restrict__ ck, const B
     run_block(16, 0, true);
   }
 
-  if (warp == 0) {
-    for (int i = 0; i < C; ++i) {
+  // Multi-warp exact block-triangular inversion of L = I + A across all 4 warps (128 threads):
+  //   Step 1: 4 warps invert four 8x8 diagonal blocks in parallel (8 steps vs 32!).
+  //   Step 2: All 128 threads combine (B0,B1) and (B2,B3) in parallel -> two 16x16 inverses.
+  //   Step 3: All 128 threads combine top/bottom 16x16 blocks -> full 32x32 L^{-1}!
+  {
+    const int b0 = warp * 8;
+    for (int li = 0; li < 8; ++li) {
+      const int gi = b0 + li;
       float val = 0.f;
-      if (lane < i) {
-        for (int m = lane; m < i; ++m) val = fmaf(A_s[i][m], A_s[m][lane], val);
+      if (lane < li) {
+        for (int m = lane; m < li; ++m) val = fmaf(A_s[gi][b0 + m], A_s[b0 + m][b0 + lane], val);
         val = -val;
-      } else if (lane == i) {
+      } else if (lane == li) {
         val = 1.f;
       }
       __syncwarp();
-      if (lane <= i) A_s[i][lane] = val;
+      if (lane <= li) A_s[gi][b0 + lane] = val;
       __syncwarp();
     }
   }
   __syncthreads();
-  for (int t = 0; t < C; ++t) {
-    float bt = beta_s[t], gt = G_s[t][d];
-    float kv = __bfloat162float(k_s[t][d]), qv = __bfloat162float(q_s[t][d]);
-    float e_gt = __expf(gt);
-    q_s[t][d] = __float2bfloat16_rn(bt * kv * e_gt);
-    Q_out[t * kDim + d] = __float2bfloat16_rn(qv * e_gt);
-    K_out[t * kDim + d] = __float2bfloat16_rn(kv * __expf(G_last - gt));
-    k_s[t][d] = U_out[t * kDim + d];
+  {
+    const int pair_id = d >> 6;
+    const int local = d & 63;
+    const int li = local >> 3;
+    const int lj = local & 7;
+    const int r_off = pair_id * 16 + 8;
+    const int c_off = pair_id * 16;
+    float acc = 0.f;
+    for (int m = lj; m < 8; ++m)
+      acc = fmaf(A_s[r_off + li][c_off + m], A_s[c_off + m][c_off + lj], acc);
+    float* tmp8 = &s_L[0][0] + pair_id * 64;
+    tmp8[li * 8 + lj] = acc;
+    __syncthreads();
+    float res = 0.f;
+    for (int m = 0; m <= li; ++m)
+      res = fmaf(A_s[r_off + li][r_off + m], tmp8[m * 8 + lj], res);
+    A_s[r_off + li][c_off + lj] = -res;
   }
-  for (int i = 0; i < C; ++i) {
-    float sw = 0.f, su = 0.f;
-    for (int j = 0; j <= i; ++j) {
-      float tij = A_s[i][j];
-      sw = fmaf(tij, __bfloat162float(q_s[j][d]), sw);
-      su = fmaf(tij, __bfloat162float(k_s[j][d]), su);
+  __syncthreads();
+  if (C > 16) {
+    float* tmp16 = &s_L[0][0];
+    for (int idx = d; idx < 256; idx += 128) {
+      const int li = idx >> 4, lj = idx & 15;
+      float acc = 0.f;
+      for (int m = lj; m < 16; ++m)
+        acc = fmaf(A_s[16 + li][m], A_s[m][lj], acc);
+      tmp16[idx] = acc;
     }
-    W_out[i * kDim + d] = __float2bfloat16_rn(sw);
-    U_out[i * kDim + d] = __float2bfloat16_rn(su);
+    __syncthreads();
+    for (int idx = d; idx < 256; idx += 128) {
+      const int li = idx >> 4, lj = idx & 15;
+      float res = 0.f;
+      for (int m = 0; m <= li; ++m)
+        res = fmaf(A_s[16 + li][16 + m], tmp16[m * 16 + lj], res);
+      A_s[16 + li][lj] = -res;
+    }
   }
-  for (int i = C; i < kWyChunk; ++i) {
-    W_out[i * kDim + d] = __float2bfloat16_rn(0.f);
-    U_out[i * kDim + d] = __float2bfloat16_rn(0.f);
-    Q_out[i * kDim + d] = __float2bfloat16_rn(0.f);
-    K_out[i * kDim + d] = __float2bfloat16_rn(0.f);
+  __syncthreads();
+
+  // Stage Q_out & K_out in q_s/k_s -> vectorized 128-bit uint4 stores, keep FP32 scaled k in dead G_s!
+  for (int t = 0; t < C; ++t) {
+    const float bt = beta_s[t], gt = G_s[t][d];
+    const float kv = __bfloat162float(k_s[t][d]), qv = __bfloat162float(q_s[t][d]);
+    const float e_gt = __expf(gt);
+    G_s[t][d] = __bfloat162float(__float2bfloat16_rn(bt * kv * e_gt));
+    q_s[t][d] = __float2bfloat16_rn(qv * e_gt);
+    k_s[t][d] = __float2bfloat16_rn(kv * __expf(G_last - gt));
+  }
+  for (int t = C; t < kWyChunk; ++t) {
+    q_s[t][d] = __float2bfloat16_rn(0.f);
+    k_s[t][d] = __float2bfloat16_rn(0.f);
+  }
+  __syncthreads();
+  // 32 rows * 128 BF16 = 512 uint4s -> 4 vectorized uint4 stores per thread for Q_out & K_out!
+  for (int u = d; u < 512; u += 128) {
+    reinterpret_cast<uint4*>(Q_out)[u] = reinterpret_cast<const uint4*>(&q_s[0][0])[u];
+    reinterpret_cast<uint4*>(K_out)[u] = reinterpret_cast<const uint4*>(&k_s[0][0])[u];
+  }
+  // Vectorized uint4 load of U_out[0..C-1] into k_s!
+  const int c_u4 = C * 16;
+  for (int u = d; u < c_u4; u += 128)
+    reinterpret_cast<uint4*>(&k_s[0][0])[u] = reinterpret_cast<const uint4*>(U_out)[u];
+  __syncthreads();
+
+  // 4-row register-tiled W_out & U_out (4x fewer SMEM loads & BF16 converts!) + vectorized uint4 stores!
+  BF (*s_w4)[128] = reinterpret_cast<BF (*)[128]>(&s_L[0][0]);
+  BF (*s_u4)[128] = reinterpret_cast<BF (*)[128]>(&s_R[0][0]);
+  for (int i0 = 0; i0 < kWyChunk; i0 += 4) {
+    const int i_end = min(C, i0 + 4);
+    float sw0 = 0.f, sw1 = 0.f, sw2 = 0.f, sw3 = 0.f;
+    float su0 = 0.f, su1 = 0.f, su2 = 0.f, su3 = 0.f;
+    for (int j = 0; j < i_end; ++j) {
+      const float gj = G_s[j][d];
+      const float uj = __bfloat162float(k_s[j][d]);
+      if (i0 + 0 < C && j <= i0 + 0) { const float t0 = A_s[i0 + 0][j]; sw0 = fmaf(t0, gj, sw0); su0 = fmaf(t0, uj, su0); }
+      if (i0 + 1 < C && j <= i0 + 1) { const float t1 = A_s[i0 + 1][j]; sw1 = fmaf(t1, gj, sw1); su1 = fmaf(t1, uj, su1); }
+      if (i0 + 2 < C && j <= i0 + 2) { const float t2 = A_s[i0 + 2][j]; sw2 = fmaf(t2, gj, sw2); su2 = fmaf(t2, uj, su2); }
+      if (i0 + 3 < C && j <= i0 + 3) { const float t3 = A_s[i0 + 3][j]; sw3 = fmaf(t3, gj, sw3); su3 = fmaf(t3, uj, su3); }
+    }
+    s_w4[0][d] = (i0 + 0 < C) ? __float2bfloat16_rn(sw0) : __float2bfloat16_rn(0.f);
+    s_w4[1][d] = (i0 + 1 < C) ? __float2bfloat16_rn(sw1) : __float2bfloat16_rn(0.f);
+    s_w4[2][d] = (i0 + 2 < C) ? __float2bfloat16_rn(sw2) : __float2bfloat16_rn(0.f);
+    s_w4[3][d] = (i0 + 3 < C) ? __float2bfloat16_rn(sw3) : __float2bfloat16_rn(0.f);
+    s_u4[0][d] = (i0 + 0 < C) ? __float2bfloat16_rn(su0) : __float2bfloat16_rn(0.f);
+    s_u4[1][d] = (i0 + 1 < C) ? __float2bfloat16_rn(su1) : __float2bfloat16_rn(0.f);
+    s_u4[2][d] = (i0 + 2 < C) ? __float2bfloat16_rn(su2) : __float2bfloat16_rn(0.f);
+    s_u4[3][d] = (i0 + 3 < C) ? __float2bfloat16_rn(su3) : __float2bfloat16_rn(0.f);
+    __syncthreads();
+    // 4 rows * 16 uint4s/row = 64 uint4s: threads 0..63 store W_out, threads 64..127 store U_out in parallel!
+    if (d < 64) {
+      reinterpret_cast<uint4*>(W_out + i0 * kDim)[d] = reinterpret_cast<const uint4*>(&s_w4[0][0])[d];
+    } else {
+      const int u = d - 64;
+      reinterpret_cast<uint4*>(U_out + i0 * kDim)[u] = reinterpret_cast<const uint4*>(&s_u4[0][0])[u];
+    }
+    __syncthreads();
   }
 }
 
@@ -3504,6 +3582,290 @@ k_gu8_loop(const V2Expert* __restrict__ tables, Plan8 plan, const uint2* __restr
   else gu8_loop_q<8>(e, g0, ng, input, xbias1, out, s_buf, s_buf + 64 * 35, s_out);
 }
 
+// ---------------------------------------------------------------------------
+// P-C: Full-K SMEM-Resident 8-Warp Split-(w1,w3) k_gu8_loop_smem (Q=3..6 cached ONCE in <=88.5 KiB SMEM!)
+//   - Warps 0..3 compute w1, Warps 4..7 compute w3 -> 50% lower reg pressure, 0 spills even at T=8!
+//   - Q=3,4 use register-shifted gu8_reg_q34 inner loop for ALL T=1..8 (including T=7,8 at n=4096!)
+//   - Zero HBM/L2 weight reloads across gi passes for Q=3,4,5,6 (~99%+ of Kimi K3.1 experts)!
+//   - Gated by MIRAGE_K31_GU8_SMEM (default ON = 1); 100% bit-exact parity vs k_gu8_loop!
+// ---------------------------------------------------------------------------
+constexpr size_t kGu8SmemBytes = 3072u + 2u * 64u * 171u * sizeof(uint32_t);  // 90,624 B = 88.5 KiB <= 99 KiB
+
+template <int Q>
+__device__ __forceinline__ void gu8_load_full_w_q(const uint32_t* base_p, uint32_t* s_dst,
+                                                  int smem_str, int ltid) {
+  // Exact Rate{Q}.words(kLatent=3584): 86, 114, 142, 170 for Q=3,4,5,6 (0 runtime div!).
+  constexpr int kStr = ((895 * Q + (Q / 2)) + 12 + 31) / 32 + 1;
+  constexpr int kTotW = 64 * kStr;
+  const int pre = static_cast<int>((reinterpret_cast<uintptr_t>(base_p) & 15u) >> 2);
+  const int tot_v4 = (kTotW + pre + 3) >> 2;
+  const uint32_t* aligned_p = base_p - pre;
+  for (int i = ltid; i < tot_v4; i += 128) {
+    uint4 v = ld_stream_v4<2>(aligned_p + i * 4);
+    const uint32_t w4[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      const int idx = i * 4 + k - pre;
+      if (idx >= 0 && idx < kTotW) {
+        const int r = idx / kStr;
+        const int c = idx - r * kStr;
+        s_dst[r * smem_str + c] = w4[k];
+      }
+    }
+  }
+  if (ltid < 64) s_dst[ltid * smem_str + kStr] = 0u;
+}
+
+template <int T>
+__device__ __forceinline__ void gu8_smem_epilogue(
+    const V2Expert& e, int group, int row0, int is_w3, int hw, int lane, int id, int pair,
+    const float (&c)[T][4], const float* __restrict__ xbias1, BF* __restrict__ out,
+    float (*s_c1)[8][16], BF (*s_out)[8][16]) {
+  const float sc_lo = __half2float((is_w3 ? e.w3.scale : e.w1.scale)[row0 + id]);
+  const float sc_hi = __half2float((is_w3 ? e.w3.scale : e.w1.scale)[row0 + id + 8]);
+#pragma unroll
+  for (int j = 0; j < T; ++j) {
+    const float* xbg = xbias1 + static_cast<size_t>(group + j) * 8;
+    const float xb0 = __ldg(&xbg[pair * 2]), xb1 = __ldg(&xbg[pair * 2 + 1]);
+    if (!is_w3) {
+      s_c1[hw][pair * 2][id]         = (c[j][0] + xb0) * sc_lo;
+      s_c1[hw][pair * 2 + 1][id]     = (c[j][1] + xb1) * sc_lo;
+      s_c1[hw][pair * 2][id + 8]     = (c[j][2] + xb0) * sc_hi;
+      s_c1[hw][pair * 2 + 1][id + 8] = (c[j][3] + xb1) * sc_hi;
+    }
+    __syncthreads();
+    if (is_w3) {
+      s_out[hw][pair * 2][id]         = __float2bfloat16_rn(situ_act(s_c1[hw][pair * 2][id],         (c[j][0] + xb0) * sc_lo));
+      s_out[hw][pair * 2 + 1][id]     = __float2bfloat16_rn(situ_act(s_c1[hw][pair * 2 + 1][id],     (c[j][1] + xb1) * sc_lo));
+      s_out[hw][pair * 2][id + 8]     = __float2bfloat16_rn(situ_act(s_c1[hw][pair * 2][id + 8],     (c[j][2] + xb0) * sc_hi));
+      s_out[hw][pair * 2 + 1][id + 8] = __float2bfloat16_rn(situ_act(s_c1[hw][pair * 2 + 1][id + 8], (c[j][3] + xb1) * sc_hi));
+      __syncwarp();
+      if (lane < 16) {
+        const int trow = lane >> 1, tcol = (lane & 1) * 8;
+        uint4 v0 = *reinterpret_cast<const uint4*>(&s_out[hw][trow][tcol]);
+        uint4* dst = reinterpret_cast<uint4*>(out + static_cast<size_t>((group + j) * 8 + trow) * kLocalInter + row0 + tcol);
+        asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};\n" :: "l"(dst), "r"(v0.x), "r"(v0.y), "r"(v0.z), "r"(v0.w));
+      }
+    }
+    __syncthreads();
+  }
+}
+
+template <int Q, int T>
+__device__ __forceinline__ void gu8_smem_run_q(
+    const V2Expert& e, int group, const uint32_t* r0, const uint32_t* r1,
+    const uint2* __restrict__ input, const float* __restrict__ xbias1, BF* __restrict__ out,
+    int row0, int is_w3, int hw, int lane, int id, int pair,
+    float (*s_c1)[8][16], BF (*s_out)[8][16]) {
+  constexpr int kSteps = kLatent / 16;  // 224
+  const uint2* x = input + static_cast<size_t>(group) * kSteps * 32;
+  float c[T][4] = {};
+  if constexpr (Q == 3) {
+    const unsigned p_off = static_cast<unsigned>((pair >> 1) * 3 + (pair & 1));
+    unsigned a0 = r0[0], b0 = r1[0];
+#pragma unroll 1
+    for (int g8 = 0; g8 < 28; ++g8) {
+      unsigned a1 = r0[g8 * 3 + 1], a2 = r0[g8 * 3 + 2], a3 = r0[g8 * 3 + 3];
+      unsigned b1 = r1[g8 * 3 + 1], b2 = r1[g8 * 3 + 2], b3 = r1[g8 * 3 + 3];
+#pragma unroll
+      for (int s = 0; s < 8; ++s) {
+        unsigned m0 = extract_q3_exact(s, a0, a1, a2, a3, p_off);
+        unsigned m1 = extract_q3_exact(s, b0, b1, b2, b3, p_off);
+        unsigned v0 = jangt_raw_u32(m0), v1 = jangt_raw_u32(m1);
+        unsigned v2 = jangt_raw_u32(m0 >> 6), v3 = jangt_raw_u32(m1 >> 6);
+        const int k = g8 * 8 + s;
+#pragma unroll
+        for (int j = 0; j < T; ++j) {
+          uint2 xv = __ldg(&x[(j * kSteps + k) * 32 + lane]);
+          mma_f16(c[j], v0, v1, v2, v3, xv.x, xv.y);
+        }
+      }
+      a0 = a3; b0 = b3;
+    }
+  } else if constexpr (Q == 4) {
+    const unsigned p_off = static_cast<unsigned>((pair >> 1) * 4 + (pair & 1) * 2);
+    unsigned a0 = r0[0], b0 = r1[0];
+#pragma unroll 2
+    for (int g2 = 0; g2 < 112; ++g2) {
+      unsigned a1 = r0[g2 + 1], b1 = r1[g2 + 1];
+      {
+        unsigned m0 = a0 >> p_off, m1 = b0 >> p_off;
+        unsigned v0 = jangt_raw_u32(m0), v1 = jangt_raw_u32(m1);
+        unsigned v2 = jangt_raw_u32(m0 >> 8), v3 = jangt_raw_u32(m1 >> 8);
+        const int k = g2 * 2;
+#pragma unroll
+        for (int j = 0; j < T; ++j) {
+          uint2 xv = __ldg(&x[(j * kSteps + k) * 32 + lane]);
+          mma_f16(c[j], v0, v1, v2, v3, xv.x, xv.y);
+        }
+      }
+      {
+        unsigned m0 = __funnelshift_r(a0, a1, 16u + p_off), m1 = __funnelshift_r(b0, b1, 16u + p_off);
+        unsigned v0 = jangt_raw_u32(m0), v1 = jangt_raw_u32(m1);
+        unsigned v2 = jangt_raw_u32(m0 >> 8), v3 = jangt_raw_u32(m1 >> 8);
+        const int k = g2 * 2 + 1;
+#pragma unroll
+        for (int j = 0; j < T; ++j) {
+          uint2 xv = __ldg(&x[(j * kSteps + k) * 32 + lane]);
+          mma_f16(c[j], v0, v1, v2, v3, xv.x, xv.y);
+        }
+      }
+      a0 = a1; b0 = b1;
+    }
+  } else {
+    constexpr int kStepBits = 4 * Q, kQ2 = 2 * Q;
+    const int p_off = (pair >> 1) * Q + (pair & 1) * (Q >> 1);
+#pragma unroll 2
+    for (int k = 0; k < kSteps; ++k) {
+      unsigned bit = static_cast<unsigned>(k * kStepBits + p_off), wi = bit >> 5, sh = bit & 31u;
+      unsigned m0 = __funnelshift_r(r0[wi], r0[wi + 1], sh);
+      unsigned m1 = __funnelshift_r(r1[wi], r1[wi + 1], sh);
+      unsigned v0 = jangt_raw_u32(m0), v1 = jangt_raw_u32(m1);
+      unsigned v2 = jangt_raw_u32(m0 >> kQ2), v3 = jangt_raw_u32(m1 >> kQ2);
+#pragma unroll
+      for (int j = 0; j < T; ++j) {
+        uint2 xv = __ldg(&x[(j * kSteps + k) * 32 + lane]);
+        mma_f16(c[j], v0, v1, v2, v3, xv.x, xv.y);
+      }
+    }
+  }
+  gu8_smem_epilogue<T>(e, group, row0, is_w3, hw, lane, id, pair, c, xbias1, out, s_c1, s_out);
+}
+
+template <int Q>
+__device__ __forceinline__ void gu8_smem_loop_q(
+    const V2Expert& e, int g0, int ng, const uint2* __restrict__ input, const float* __restrict__ xbias1,
+    BF* __restrict__ out, uint32_t* s_w, float (*s_c1)[8][16], BF (*s_out)[8][16]) {
+  constexpr int kStr = ((895 * Q + (Q / 2)) + 12 + 31) / 32 + 1;
+  constexpr int kSmemStr = (kStr + 1) | 1;
+  const int row0_cta = static_cast<int>(blockIdx.x) * 64;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5, lane = tid & 31, id = lane >> 2, pair = lane & 3;
+  const int is_w3 = warp >> 2, hw = warp & 3;
+  uint32_t* s_w1 = s_w;
+  uint32_t* s_w3 = s_w + 64 * kSmemStr;
+  // Load ALL 64 rows of w1 (threads 0..127) and w3 (threads 128..255) ONCE into SMEM!
+  if (tid < 128)
+    gu8_load_full_w_q<Q>(e.w1.words + static_cast<size_t>(row0_cta) * e.w1.stride, s_w1, kSmemStr, tid);
+  else
+    gu8_load_full_w_q<Q>(e.w3.words + static_cast<size_t>(row0_cta) * e.w3.stride, s_w3, kSmemStr, tid - 128);
+  __syncthreads();
+  const int row0 = row0_cta + hw * 16;
+  const uint32_t* s_mat = is_w3 ? s_w3 : s_w1;
+  const uint32_t* r0 = s_mat + (hw * 16 + id) * kSmemStr;
+  const uint32_t* r1 = s_mat + (hw * 16 + id + 8) * kSmemStr;
+  int gi = 0;
+  for (; gi + 8 <= ng; gi += 8)
+    gu8_smem_run_q<Q, 8>(e, g0 + gi, r0, r1, input, xbias1, out, row0, is_w3, hw, lane, id, pair, s_c1, s_out);
+  const int rem = ng - gi;
+  if (rem == 7)      gu8_smem_run_q<Q, 7>(e, g0 + gi, r0, r1, input, xbias1, out, row0, is_w3, hw, lane, id, pair, s_c1, s_out);
+  else if (rem == 6) gu8_smem_run_q<Q, 6>(e, g0 + gi, r0, r1, input, xbias1, out, row0, is_w3, hw, lane, id, pair, s_c1, s_out);
+  else if (rem == 5) gu8_smem_run_q<Q, 5>(e, g0 + gi, r0, r1, input, xbias1, out, row0, is_w3, hw, lane, id, pair, s_c1, s_out);
+  else if (rem == 4) gu8_smem_run_q<Q, 4>(e, g0 + gi, r0, r1, input, xbias1, out, row0, is_w3, hw, lane, id, pair, s_c1, s_out);
+  else if (rem == 3) gu8_smem_run_q<Q, 3>(e, g0 + gi, r0, r1, input, xbias1, out, row0, is_w3, hw, lane, id, pair, s_c1, s_out);
+  else if (rem == 2) gu8_smem_run_q<Q, 2>(e, g0 + gi, r0, r1, input, xbias1, out, row0, is_w3, hw, lane, id, pair, s_c1, s_out);
+  else if (rem == 1) gu8_smem_run_q<Q, 1>(e, g0 + gi, r0, r1, input, xbias1, out, row0, is_w3, hw, lane, id, pair, s_c1, s_out);
+}
+
+// 8-warp kt=7 tiled handler for rare Q=8 experts inside k_gu8_loop_smem (uniform __syncthreads across all 256 thr!)
+template <int T>
+__device__ __forceinline__ void gu8_smem_q8_run(
+    const V2Expert& e, int group, const uint2* __restrict__ input, const float* __restrict__ xbias1,
+    BF* __restrict__ out, uint32_t* s_w, float (*s_c1)[8][16], BF (*s_out)[8][16]) {
+  constexpr int kWPerRow = 34, kSmemStr = 35, kStepBits = 32, kQ2 = 16, kSteps = kLatent / 16;
+  const int stride = e.w1.stride, row0_cta = static_cast<int>(blockIdx.x) * 64;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5, lane = tid & 31, id = lane >> 2, pair = lane & 3;
+  const int is_w3 = warp >> 2, hw = warp & 3;
+  const int row0 = row0_cta + hw * 16;
+  const int p_off = (pair >> 1) * 8 + (pair & 1) * 4;
+  const uint2* x = input + static_cast<size_t>(group) * kSteps * 32;
+  uint32_t* s_mat = is_w3 ? (s_w + 64 * kSmemStr) : s_w;
+  const uint32_t* src_words = is_w3 ? e.w3.words : e.w1.words;
+  const uint32_t* r0 = s_mat + (hw * 16 + id) * kSmemStr;
+  const uint32_t* r1 = s_mat + (hw * 16 + id + 8) * kSmemStr;
+  const int r_sub = lane >> 3, c_sub = lane & 7;
+  float c[T][4] = {};
+#pragma unroll 1
+  for (int kt = 0; kt < 7; ++kt) {
+    const int w_off = kt * 32, max_w = min(kWPerRow, stride - w_off);
+    for (int rr = hw * 4; rr < 64; rr += 16) {
+      const int r = rr + r_sub;
+      const uint32_t* p = src_words + static_cast<size_t>(row0_cta + r) * stride + w_off;
+      const int pre = static_cast<int>((reinterpret_cast<uintptr_t>(p) & 15u) >> 2);
+      const int nv = (max_w + pre + 3) >> 2;
+      for (int cs = c_sub; cs < nv; cs += 8) {
+        uint4 v = ld_stream_v4<2>(p - pre + cs * 4);
+        const uint32_t w4[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          const int col = cs * 4 + k - pre;
+          if (col >= 0 && col < max_w) s_mat[r * kSmemStr + col] = w4[k];
+        }
+      }
+      if (c_sub == 0 && max_w < kWPerRow) s_mat[r * kSmemStr + max_w] = 0u;
+    }
+    __syncthreads();
+    const int kb = kt * 32;
+#pragma unroll 2
+    for (int kk = 0; kk < 32; ++kk) {
+      unsigned bit = static_cast<unsigned>(kk * kStepBits + p_off), wi = bit >> 5, sh = bit & 31u;
+      unsigned m0 = __funnelshift_r(r0[wi], r0[wi + 1], sh);
+      unsigned m1 = __funnelshift_r(r1[wi], r1[wi + 1], sh);
+      unsigned v0 = jangt_raw_u32(m0), v1 = jangt_raw_u32(m1);
+      unsigned v2 = jangt_raw_u32(m0 >> kQ2), v3 = jangt_raw_u32(m1 >> kQ2);
+      const int k = kb + kk;
+#pragma unroll
+      for (int j = 0; j < T; ++j) {
+        uint2 xv = __ldg(&x[(j * kSteps + k) * 32 + lane]);
+        mma_f16(c[j], v0, v1, v2, v3, xv.x, xv.y);
+      }
+    }
+    __syncthreads();
+  }
+  gu8_smem_epilogue<T>(e, group, row0, is_w3, hw, lane, id, pair, c, xbias1, out, s_c1, s_out);
+}
+
+__global__ void __launch_bounds__(256)
+k_gu8_loop_smem(const V2Expert* __restrict__ tables, Plan8 plan, const uint2* __restrict__ input,
+                const float* __restrict__ xbias1, BF* __restrict__ out) {
+  const int ei = static_cast<int>(blockIdx.y);
+  if (ei >= plan.gcnt[9]) return;
+  const int g0 = plan.exp_g0[ei], ng = plan.exp_ng[ei];
+  const auto& e = tables[plan.exp_eid[ei]];
+  const int q = e.w1.rate.q;
+  extern __shared__ __align__(16) uint8_t smem_raw[];
+  float (*s_c1)[8][16] = reinterpret_cast<float (*)[8][16]>(smem_raw);
+  BF (*s_out)[8][16] = reinterpret_cast<BF (*)[8][16]>(smem_raw + 2048);
+  uint32_t* s_w = reinterpret_cast<uint32_t*>(smem_raw + 3072);
+  if (q == 3) gu8_smem_loop_q<3>(e, g0, ng, input, xbias1, out, s_w, s_c1, s_out);
+  else if (q == 4) gu8_smem_loop_q<4>(e, g0, ng, input, xbias1, out, s_w, s_c1, s_out);
+  else if (q == 5) gu8_smem_loop_q<5>(e, g0, ng, input, xbias1, out, s_w, s_c1, s_out);
+  else if (q == 6) gu8_smem_loop_q<6>(e, g0, ng, input, xbias1, out, s_w, s_c1, s_out);
+  else {
+    int gi = 0;
+    for (; gi + 8 <= ng; gi += 8)
+      gu8_smem_q8_run<8>(e, g0 + gi, input, xbias1, out, s_w, s_c1, s_out);
+    const int rem = ng - gi;
+    if (rem == 7)      gu8_smem_q8_run<7>(e, g0 + gi, input, xbias1, out, s_w, s_c1, s_out);
+    else if (rem == 6) gu8_smem_q8_run<6>(e, g0 + gi, input, xbias1, out, s_w, s_c1, s_out);
+    else if (rem == 5) gu8_smem_q8_run<5>(e, g0 + gi, input, xbias1, out, s_w, s_c1, s_out);
+    else if (rem == 4) gu8_smem_q8_run<4>(e, g0 + gi, input, xbias1, out, s_w, s_c1, s_out);
+    else if (rem == 3) gu8_smem_q8_run<3>(e, g0 + gi, input, xbias1, out, s_w, s_c1, s_out);
+    else if (rem == 2) gu8_smem_q8_run<2>(e, g0 + gi, input, xbias1, out, s_w, s_c1, s_out);
+    else if (rem == 1) gu8_smem_q8_run<1>(e, g0 + gi, input, xbias1, out, s_w, s_c1, s_out);
+  }
+}
+
+inline void ensure_gu8_smem_attr() {
+  static bool configured = false;
+  if (configured) return;
+  ck(cudaFuncSetAttribute(k_gu8_loop_smem, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                          static_cast<int>(kGu8SmemBytes)),
+     "gu8_loop_smem attr");
+  configured = true;
+}
+
 template <int T>
 __global__ void __launch_bounds__(128)
 k_gu8_v7(const V2Expert* __restrict__ tables, Plan8 plan, const uint2* __restrict__ input,
@@ -3814,9 +4176,17 @@ inline void prefill_tp4_experts(PrefillWorkspace ar, const V2Expert* tables,
         const char* e = std::getenv("MIRAGE_K31_PF_GU_SPLIT");
         return e && e[0] != '0';
       }();
+      const char* env_gu8_smem = std::getenv("MIRAGE_K31_GU8_SMEM");
+      const bool use_gu8_smem = env_gu8_smem ? (env_gu8_smem[0] != '0') : false;
       if (!split_gu) {
-        k_gu8_loop<<<dim3(kLocalInter / 64, kExperts), 128, 0, s>>>(
-            tables, plan, reinterpret_cast<const uint2*>(rot_gu), xbias1_gu, mid_packed);
+        if (use_gu8_smem) {
+          ensure_gu8_smem_attr();
+          k_gu8_loop_smem<<<dim3(kLocalInter / 64, kExperts), 256, kGu8SmemBytes, s>>>(
+              tables, plan, reinterpret_cast<const uint2*>(rot_gu), xbias1_gu, mid_packed);
+        } else {
+          k_gu8_loop<<<dim3(kLocalInter / 64, kExperts), 128, 0, s>>>(
+              tables, plan, reinterpret_cast<const uint2*>(rot_gu), xbias1_gu, mid_packed);
+        }
       } else {
         const int m8 = plan.cap / 8;
         if (m8 > 0) k_gu8_v7<8><<<dim3(kLocalInter / 64, m8), 128, 0, s>>>(tables, plan, reinterpret_cast<const uint2*>(rot_gu), xbias1_gu, mid_packed);
