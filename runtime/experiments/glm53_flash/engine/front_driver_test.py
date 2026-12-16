@@ -471,10 +471,10 @@ async def interleaving(nslots):
 
 
 # ---------------------------------------------------------------------------------------------- 2. prefill priority
-async def prefill_priority():
-    tag = "prefill-priority"
+async def prefill_priority(interleave=False):
+    tag = "prefill-interleaved" if interleave else "prefill-priority"
     eng = Engine(tag, FAKE_SLOTS=3, FAKE_RUN_TOKENS=32, FAKE_ADVANCE_DELAY=0.004)
-    fr = Front(eng)
+    fr = Front(eng, args=("--prefill-duty", "0.5") if interleave else ())
     try:
         expect(await fr.healthy(), "%s: front healthy" % tag)
         incumbents = []
@@ -494,6 +494,11 @@ async def prefill_priority():
         i = next(k for k, s in enumerate(seq) if s[0] == "begin" and s[1] == r3)
         j = next(k for k, s in enumerate(seq) if s[1] == r3 and s[0] == "advance" and s[3])
         between = seq[i + 1:j + 1]
+        if interleave:
+            turns = [s[1] for s in between[1::2]]
+            expect(len(turns) == 12 and set(turns[:2]) == {r1, r2} and turns == turns[:2] * 6,
+                   "%s: incumbents alternate between full chunks (%s)" % (tag, turns))
+            between = between[::2]
         expect(len(between) == 13 and all(s[1] == r3 and s[2] == 4096 for s in between),
                "%s: from the newcomer's begin to its first token only its 13 prefill advances run (%d)" %
                (tag, len(between)))
@@ -1095,7 +1100,7 @@ def unit():
             expect(False, "common_prefix(%d, %d, cap %d) = %d, naive %d" % (len(a), len(b), cap,
                                                                              mod.common_prefix(a, b, cap), naive))
             break
-    for bad in (["--prefill-duty", "0.75"], ["--max-queue", "-1"], ["--queue-deadline", "0"], ["--max-running", "0"]):
+    for bad in (["--prefill-duty", "0.25"], ["--max-queue", "-1"], ["--queue-deadline", "0"], ["--max-running", "0"]):
         ok = True
         sys_argv = sys.argv
         try:
@@ -1117,6 +1122,7 @@ async def main():
     await interleaving(2)
     await interleaving(3)
     await prefill_priority()
+    await prefill_priority(interleave=True)
     await admission()
     await cancels()
     await death()

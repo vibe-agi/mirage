@@ -663,7 +663,7 @@ class EngineDriver:
       watches the connection meanwhile, so an engine that went away turns /healthz 503 at once."""
 
     def __init__(self, port, max_queue=16, queue_deadline=900.0, report=None, tries=1800, max_running=8, protect=None,
-                 floor=None):
+                 floor=None, prefill_duty=1.0):
         self.port, self.max_queue, self.deadline, self.report, self.tries = port, max_queue, queue_deadline, report, tries
         self.max_running, self.advertised = max_running, 0
         self.protect = protect  # F2 (a Protect), None: off
@@ -679,6 +679,8 @@ class EngineDriver:
         self.order = []  # live cursors in round-robin order (this thread only)
         self.seq = self.tick = 0
         self.followup_turns = 0
+        self.prefill_duty = prefill_duty
+        self.decode_credit = 0.0
         self.decode_tokens = DECODE_TOKENS
         self.counts = {"queue_wait_s": 0.0, "queue_waits": 0, "queue_full": 0, "deadline": 0}
         self.wake_r, self.wake_w = os.pipe()
@@ -991,7 +993,21 @@ class EngineDriver:
                     if c.followup:
                         self.followup_turns -= 1
                         return c, PREFILL_TOKENS if c.prefilling else self.decode_tokens
+            # Charge advances, never wall time. When another slot is already
+            # decoding, allow it a bounded turn between full prefill chunks.
+            # A lone reader keeps the original grouped-MoE chunk size.
+            if self.prefill_duty < 1 and len(pre) < len(self.order):
+                if self.decode_credit >= self.prefill_duty:
+                    c = next(c for c in self.order if not c.prefilling)
+                    self.order.remove(c)
+                    self.order.append(c)
+                    self.decode_credit -= self.prefill_duty
+                    return c, self.decode_tokens
+                self.decode_credit += 1 - self.prefill_duty
+            else:
+                self.decode_credit = 0.0
             return min(pre, key=lambda c: c.seq), PREFILL_TOKENS
+        self.decode_credit = 0.0
         self.followup_turns = 0
         for c in self.order:
             c.followup = False
@@ -1089,8 +1105,8 @@ class EngineDriver:
 
 def _prefill_duty(v):
     v = float(v)
-    if v != 1.0:
-        raise argparse.ArgumentTypeError("only 1.0 is implemented (a newcomer's prefill runs back to back)")
+    if not 0.5 <= v <= 1.0:
+        raise argparse.ArgumentTypeError("prefill duty must be in [0.5, 1]")
     return v
 
 
@@ -1140,9 +1156,8 @@ def add_driver_args(ap):
     ap.add_argument("--queue-deadline", type=_deadline, default=900.0,
                     help="seconds a request may wait for an engine slot before it fails with 503")
     ap.add_argument("--prefill-duty", type=_prefill_duty, default=1.0,
-                    help="the share of the engine a newcomer's prefill takes while other requests decode: 1.0 (the "
-                         "default, sglang-like) runs its prefill advances back to back, then the decode rounds resume; "
-                         "only 1.0 is implemented (a lower duty would interleave decode rounds, roadmap #3)")
+                    help="share of advances for prefill when another slot decodes. 1.0 (default) keeps prefill "
+                         "priority, 0.5 alternates one prefill chunk with one decode turn")
     ap.add_argument("--protect-tokens", type=_running, default=None,
                     help="F2 (default off): an idle slot whose history exceeds this many tokens is protected for "
                          "--protect-idle seconds. Only its own conversation (Claude Code's session id with request "
@@ -1968,7 +1983,8 @@ def main():
         print(line, file=sys.stderr, flush=True)
 
     driver = EngineDriver(a.engine_port, a.max_queue, a.queue_deadline, report, max_running=a.max_running,
-                          protect=protect, floor=(lambda: below_floor()) if floor is not None else None)
+                          protect=protect, floor=(lambda: below_floor()) if floor is not None else None,
+                          prefill_duty=a.prefill_duty)
 
     def check_auth(req):
         if api_key and req.headers.get("authorization", "") != "Bearer " + api_key:
