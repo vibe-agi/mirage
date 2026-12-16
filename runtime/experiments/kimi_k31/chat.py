@@ -169,9 +169,21 @@ class Prompt:
                 self.close("response")
                 self.open("tools")
                 if target or len(tools) == 1:
-                    self.open(
-                        "call", tool=target or tools[0]["function"]["name"], index=1
-                    )
+                    fn = next(t["function"] for t in tools if not target or t["function"]["name"] == target)
+                    self.open("call", tool=fn["name"], index=1)
+                    # A forced call can close immediately, producing {}. With
+                    # exactly one mandatory scalar, its tag is already known.
+                    # Leave the entire value and optional arguments to the model.
+                    schema = fn.get("parameters")
+                    if isinstance(schema, dict):
+                        required = schema.get("required")
+                        props = schema.get("properties")
+                        if isinstance(required, list) and len(required) == 1 and isinstance(props, dict):
+                            key = required[0]
+                            spec = props.get(key) if isinstance(key, str) else None
+                            kind = spec.get("type") if isinstance(spec, dict) else None
+                            if kind in ("integer", "number", "string", "boolean"):
+                                self.open("argument", key=key, type="number" if kind == "integer" else kind)
 
     def reply(self, stops):
         parser = Reply(self.tokenizer, self.thinking, stops)

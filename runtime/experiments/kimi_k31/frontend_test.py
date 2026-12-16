@@ -447,6 +447,23 @@ class Checks(unittest.TestCase):
         req["tool_choice"] = {"type": "function", "function": {"name": "subtract"}}
         self.assertEqual(Prompt(self.tok, req).reply([]).call[0], "subtract")
 
+    def test_forced_scalar_argument(self):
+        params = {"type": "object", "required": ["row"], "properties": {"row": {"type": "integer"}}}
+        fn = {"name": "read_row", "parameters": params}
+        req = {"messages": [{"role": "user", "content": "read row 804"}],
+               "tools": [{"type": "function", "function": fn}], "tool_choice": "required"}
+        parser = Prompt(self.tok, req).reply([])
+        self.assertEqual(parser.argument, {"key": "row", "type": "number"})
+        for tok in [*b"804", CLOSE, *b"argument", SEP, CLOSE, *b"call", SEP]:
+            delta = parser.push(tok)
+        call = delta["tool_calls"][0]["function"]
+        self.assertEqual(json.loads(call["arguments"]), {"row": 804})
+        req["tool_choice"] = "auto"
+        self.assertIsNone(Prompt(self.tok, req).reply([]).call)
+        req["tool_choice"] = "required"
+        params["required"].append("column")
+        self.assertIsNone(Prompt(self.tok, req).reply([]).argument)
+
     def test_stream(self):
         r = Reply(self.tok, True, ["abc"])
         tokens = [
