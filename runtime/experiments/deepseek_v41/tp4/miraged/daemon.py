@@ -2089,9 +2089,12 @@ class MirageDaemon:
         else:
             mem_crit_gib = 8.0
         unrestored = self.store.list_unrestored_leases()
+        health = self.health.latest
+        if self.switching.is_set():
+            health = {"ts": now, "status": "starting", "recipe_id": None, "active": 0, "queued": 0}
         alerts = evaluate_alerts(
             hosts,
-            self.health.latest,
+            health,
             lease,
             mem_crit_gib=mem_crit_gib,
             unrestored_leases=unrestored,
@@ -2124,7 +2127,7 @@ class MirageDaemon:
             "active_recipe_id": active_id,
             "active_alias": selected_alias,
             "desired_serving": self.leases.get_desired_serving(),
-            "health": self.health.latest,
+            "health": health,
             "gateway": self.gateway_status(),
             "kv_cache": self.kv_cache_status(refresh=False),
             "disk_endurance": self.store.disk_endurance_status(),

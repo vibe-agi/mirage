@@ -500,9 +500,21 @@ class HealthPoller:
         deploy = rcp.get("deploy") or {}
         mode = deploy.get("health_mode", "json")
         base = f"http://{self.cluster['frontend']}"
-        if mode == "prometheus":
-            return self._poll_prometheus(t0, rcp, base, deploy)
-        return self._poll_json(t0, rcp, base, deploy)
+        try:
+            if mode == "prometheus":
+                return self._poll_prometheus(t0, rcp, base, deploy)
+            return self._poll_json(t0, rcp, base, deploy)
+        except (OSError, RuntimeError, ValueError) as exc:
+            # A failed connection must not keep the previous model's "ok".
+            # Preserve outstanding work on this recipe until a poll clears it.
+            prev = self.latest if self.latest.get("recipe_id") == rid else {}
+            self.latest = {
+                "ts": t0, "recipe_id": rid, "status": "down", "model": rcp.get("served_model"),
+                "active": prev.get("active", 0), "queued": prev.get("queued", 0),
+                "busy": prev.get("busy", False), "error": str(exc),
+            }
+            self.store.put_metrics(t0, {"service/health_ok": 0.0})
+            return self.latest
 
     def _poll_json(self, t0: float, rcp: dict[str, Any], base: str, deploy: dict[str, Any]) -> dict[str, Any]:
         path = deploy.get("health_path") or "/healthz"

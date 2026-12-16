@@ -254,6 +254,20 @@ def test_native_unit_follows_cluster_name_and_repairs_old_default(env):
     assert daemon.models.get_recipe(rid)["deploy"]["unit"] == "custom.service"
 
 
+def test_switch_reports_starting_and_does_not_reuse_stale_health(env):
+    daemon, fake, _clock, _cluster = env
+    assert daemon.health.latest["status"] == "ok"
+    daemon.switching.set()
+    assert daemon.overview()["health"]["status"] == "starting"
+    daemon.health.http = lambda *_: (503, b"")
+    assert daemon.health.poll_once()["status"] == "down"
+    assert daemon.overview()["health"]["status"] == "starting"
+    daemon.switching.clear()
+    assert daemon.overview()["health"]["status"] == "down"
+    daemon.health.http = fake.http
+    assert daemon.health.poll_once()["status"] == "ok"
+
+
 def test_switch_rechecks_busy_at_dispatch_and_kv_restart_requires_nvme(env):
     daemon, fake, _clock, _cluster = env
     job = daemon.activate_recipe("glm53-fp8")
