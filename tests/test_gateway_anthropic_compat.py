@@ -1502,7 +1502,15 @@ def test_dsv41_generation_config_and_repetition_guard(tmp_path: Path):
         hit = g_think.observe("thinking", "Hmm — ")
         if hit:
             break
-    assert hit is not None and hit.startswith("thinking:p=6:")
+    assert hit == "thinking:filler"
+    assert g_think.observe("thinking", "more") == hit
+    variants = "HUMM, humm... Hmm! hum humMm，Humm？"
+    g_varied = _RepetitionGuard()
+    for ch in variants * 2:
+        hit = g_varied.observe("thinking", ch)
+    assert hit == "thinking:filler"
+    assert _RepetitionGuard().observe("content", variants * 2) is None
+    assert _RepetitionGuard().observe("content", variants * 6) == "content:filler"
 
     g_phrase = _RepetitionGuard()
     phrase = "Wait, let me double check that carefully. "
@@ -1516,6 +1524,7 @@ def test_dsv41_generation_config_and_repetition_guard(tmp_path: Path):
         ("thinking", "| --- " * 600),
         ("thinking", "\n" * 4000),
         ("thinking", "Wait, let me check. " * 10),
+        ("thinking", "human hummingbird hummus hmm, a good question. " * 8),
         ("content", "hello " * 100),
         ("content", " ".join(f"item_{i}" for i in range(600))),
     ):
@@ -1561,7 +1570,11 @@ def test_dsv41_generation_config_and_repetition_guard(tmp_path: Path):
                     self.wfile.write(f"{len(line):x}\r\n".encode("ascii") + line + b"\r\n")
                     self.wfile.flush()
 
-                if "LOOP_THINK" in prompt_txt:
+                if prompt_txt == "BATCHED":
+                    emit(b'data: {"choices":[{"delta":{"reasoning_content":"humm humm humm humm humm humm humm humm humm humm humm humm"}}]}\n\ndata: [DONE]\n\n')
+                elif prompt_txt == "ONLY_REASONING":
+                    emit(b'data: {"choices":[{"delta":{"reasoning_content":"processing"},"finish_reason":"length"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}\n\ndata: [DONE]\n\n')
+                elif "LOOP_THINK" in prompt_txt:
                     tag = "oai" if "OAI" in prompt_txt else "anth"
                     try:
                         for i in range(1200):
@@ -1581,7 +1594,7 @@ def test_dsv41_generation_config_and_repetition_guard(tmp_path: Path):
                     emit(b"data: [DONE]\n\n")
                 else:
                     p1 = b'data: {"id":"c-ok","model":"m","choices":[{"index":0,"delta":{"reasoning_content":"Let me inspect."},"finish_reason":null}]}\n\n'
-                    p2 = b'data: {"id":"c-ok","model":"m","choices":[{"index":0,"delta":{"content":"Done."},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}\n\n'
+                    p2 = b'data: {"id":"c-ok","model":"m","choices":[{"index":0,"delta":{"content":"Done."},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"completion_tokens_details":{"reasoning_tokens":3}},"timings":{"predicted_n":5,"predicted_per_second":62.5}}\n\n'
                     emit(p1)
                     emit(p2)
                     emit(b"data: [DONE]\n\n")
@@ -1661,6 +1674,14 @@ def test_dsv41_generation_config_and_repetition_guard(tmp_path: Path):
         c, _, _ = _post(gw_srv.server_address[1], "/v1/chat/completions", {"model": "deepseek-v41-flash-1214-uncensored", "presence_penalty": 0, "messages": [{"role": "user", "content": "hi"}]}, tok)
         assert c == 200
         assert seen_bodies[-1][1].get("presence_penalty") == 0
+        c, _, _ = _post(gw_srv.server_address[1], "/v1/messages", {
+            "model": "deepseek-v41-flash-1214-uncensored", "messages": [{"role": "user", "content": "hi"}],
+            "presence_penalty": 0.25, "thinking": {"type": "enabled", "budget_tokens": 4096},
+            "output_config": {"effort": "medium"}, "max_tokens": 8192,
+        }, tok)
+        sent = seen_bodies[-1][1]
+        assert c == 200 and sent["presence_penalty"] == 0.25
+        assert sent["reasoning_effort"] == "medium" and sent["max_tokens"] == 8192
 
         # 4. Normal streaming records sampling & reasoning_chars.
         c, _, raw_ok = _post(gw_srv.server_address[1], "/v1/messages", {"model": "deepseek-v41-flash-1214-uncensored", "temperature": 0.8, "stream": True, "messages": [{"role": "user", "content": "ok-trace-check"}]}, tok)
@@ -1678,6 +1699,7 @@ def test_dsv41_generation_config_and_repetition_guard(tmp_path: Path):
             time.sleep(0.02)
         assert matched is not None, f"expected sampling=0.8 call, got {completed_calls!r} reqs={daemon.store.recent_requests(limit=5)!r}"
         assert matched["reasoning_chars"] == len("Let me inspect.")
+        assert matched["reasoning_tokens"] == 3 and matched["decode_tok_s"] == 62.5
         # Wait briefly for orig_complete to finish writing the trace file.
         deadline = time.monotonic() + 2.0
         found_trace = False
@@ -1710,7 +1732,23 @@ def test_dsv41_generation_config_and_repetition_guard(tmp_path: Path):
                 break
             time.sleep(0.02)
         assert recent and (recent[0].get("error_msg") or "").startswith("loop_guard:thinking:")
+        assert recent[0]["status"] == "loop_guard" and recent[0]["decode_tok_s"] is None
+        assert recent[0]["generated_tokens"] > 0 and "estimated_tokens" in recent[0]["error_msg"]
         assert all("LOOP_THINK" not in str(call.get("req_json") or "") for call in list(completed_calls))
+
+        for prompt, status in (("BATCHED", "loop_guard"), ("ONLY_REASONING", "reasoning_limit")):
+            before = recent[0]["id"]
+            c, _, raw = _post(gw_srv.server_address[1], "/v1/messages", {"model": "deepseek-v41-flash-1214-uncensored", "stream": True, "messages": [{"role": "user", "content": prompt}]}, tok)
+            assert c == 200 and raw.count(b"event: message_stop") == 1
+            assert raw.count(b"event: content_block_stop") == 1
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                recent = daemon.store.recent_requests(limit=1)
+                if recent[0]["id"] != before:
+                    break
+                time.sleep(0.01)
+            assert recent[0]["id"] != before and recent[0]["status"] == status
+            assert all(prompt not in str(call.get("req_json") or "") for call in list(completed_calls))
 
         # 6. Streaming OpenAI loop terminates early with finish_reason=length and [DONE].
         c, _, raw_oai = _post(gw_srv.server_address[1], "/v1/chat/completions", {"model": "deepseek-v41-flash-1214-uncensored", "stream": True, "messages": [{"role": "user", "content": "LOOP_THINK OAI"}]}, tok)

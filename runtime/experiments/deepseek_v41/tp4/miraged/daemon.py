@@ -1427,6 +1427,7 @@ class MirageDaemon:
         req_json: dict[str, Any] | None,
         response_text: str,
         reasoning_chars: int = 0,
+        reasoning_tokens: int | None = None,
         sampling: dict[str, Any] | None = None,
         prompt_tokens: int,
         cached_tokens: int,
@@ -1503,6 +1504,11 @@ class MirageDaemon:
         }
         if sampling:
             trace_payload["sampling"] = dict(sampling)
+        if reasoning_tokens is not None:
+            trace_payload["reasoning_tokens"] = reasoning_tokens
+        thinking = (req_json or {}).get("thinking")
+        if isinstance(thinking, dict) and type(thinking.get("budget_tokens")) is int:
+            trace_payload["thinking_budget_tokens"] = thinking["budget_tokens"]
         tapped = self.traces.tap_request(
             session_id=sid,
             model_family=family,

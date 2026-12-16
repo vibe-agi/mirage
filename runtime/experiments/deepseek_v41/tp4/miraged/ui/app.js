@@ -1110,13 +1110,15 @@
 
         const reqRows = recent.map((r) => {
           const hitPct = r.prompt_tokens > 0 ? (100.0 * (r.cached_tokens || 0) / r.prompt_tokens) : 0;
+          const status = r.status === "loop_guard" ? "重复已中止" : r.status === "reasoning_limit" ? "思考耗尽额度" : r.status;
+          const estimated = r.status === "loop_guard" && r.error_msg?.includes("estimated_tokens");
           return `
             <tr>
               <td class="mono muted">${fmtTs(r.ts)}</td>
               <td><strong>${esc(r.tenant_label || r.tenant_id)}</strong><div class="mono sub-text">${esc(r.recipe_id)} · ${r.stream ? "SSE" : "JSON"}</div></td>
-              <td><span class="pill ${r.status === "ok" ? "ok" : "err"}">${r.status === "ok" ? "成功" : esc(r.status)}</span></td>
-              <td class="num">${fmtTokens(r.prompt_tokens)}<div class="sub-text">命中 ${fmtTokens(r.cached_tokens)} (${hitPct.toFixed(0)}%)</div></td>
-              <td class="num"><strong>${fmtTokens(r.generated_tokens)}</strong></td>
+              <td><span class="pill ${r.status === "ok" ? "ok" : "err"}">${r.status === "ok" ? "成功" : esc(status)}</span></td>
+              <td class="num">${fmtTokens(r.prompt_tokens)}<div class="sub-text">命中 ${fmtTokens(r.cached_tokens)} (${hitPct.toFixed(1)}%) · 重算 ${fmtTokens(r.prompt_tokens - r.cached_tokens)}</div></td>
+              <td class="num"><strong>${estimated ? "约 " : ""}${fmtTokens(r.generated_tokens)}</strong></td>
               <td class="num val-ok"><strong>${fmtUsd(r.saved_usd)}</strong></td>
               <td class="num">${r.decode_tok_s != null ? `<strong>${fmtNum(r.decode_tok_s, 1)}</strong> t/s` : "—"}<div class="sub-text">TTFT ${r.ttft_s != null ? fmtMs(r.ttft_s * 1000) : "—"} · ${r.total_s != null ? fmtNum(r.total_s, 2) + "s" : "—"}</div></td>
             </tr>`;
@@ -1161,14 +1163,14 @@
                 <div class="sub">复用 ${fmtTokens(s.cached_tokens || 0)}</div>
               </div>
               <div class="kpi">
-                <div class="label">解码速度</div>
-                <div class="val">${fmtNum(s.avg_decode_tok_s, 1)} <span style="font-size:12px">tok/s</span></div>
-                <div class="sub">P50 ${fmtNum(s.p50_decode_tok_s, 1)} · P95 ${fmtNum(s.p95_decode_tok_s, 1)}</div>
+                <div class="label">解码速度 P50</div>
+                <div class="val">${fmtNum(s.p50_decode_tok_s, 1)} <span style="font-size:12px">tok/s</span></div>
+                <div class="sub" title="按成功请求的输出 token 数除以总耗时，取中位数">含首字等待 ${fmtNum(s.p50_end_to_end_tok_s, 1)} tok/s</div>
               </div>
               <div class="kpi">
-                <div class="label">首字延迟 TTFT</div>
+                <div class="label">首字延迟 P50</div>
                 <div class="val">${fmtMs(s.p50_ttft_ms)}</div>
-                <div class="sub">Prefill ${fmtNum(s.avg_prefill_tok_s, 0)} t/s · TPOT ${s.avg_tpot_ms != null ? fmtNum(s.avg_tpot_ms, 1) + " ms" : "—"}</div>
+                <div class="sub">P95 ${fmtMs(s.p95_ttft_ms)} · TPOT ${s.avg_tpot_ms != null ? fmtNum(s.avg_tpot_ms, 1) + " ms" : "—"}</div>
               </div>
             </div>
           </div>

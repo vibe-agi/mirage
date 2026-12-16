@@ -205,6 +205,14 @@ def test_split_sse_usage_and_single_burst_decode():
     )
     assert metrics == (9.757, None, None, None, 9.7623)
 
+    # Two buffered tool events can pass the old 5 ms threshold with 332 tokens.
+    args = dict(is_stream=True, prompt_tokens=432135, cached_tokens=431628, generated_tokens=332,
+                t_start=0, t_first_token=9.757, t_last_token=9.762277, t_end=9.7623, delta_count=2)
+    assert compute_speed_metrics(**args)[1:3] == (None, None)
+    timing = {"predicted_n": 332, "predicted_per_second": 62.5}
+    assert compute_speed_metrics(**args, engine_timings=timing)[1:3] == (16.0, 62.5)
+    assert compute_speed_metrics(**args, engine_timings={**timing, "predicted_n": 10})[1:3] == (None, None)
+
 
 def test_store_v2_to_v3_migration(tmp_path: Path):
     """Existing v2 miraged.db files migrate cleanly to v3 preserving all prior requests."""
@@ -260,6 +268,7 @@ def test_store_v2_to_v3_migration(tmp_path: Path):
         assert analytics["by_tenant"][0]["tenant_id"] == "alice"
         assert analytics["by_tenant"][0]["cache_hit_pct"] == 60.0
         assert analytics["by_tenant"][0]["avg_decode_tok_s"] == 62.5
+        assert analytics["by_tenant"][0]["p50_end_to_end_tok_s"] == 50.0
     finally:
         store.close()
 

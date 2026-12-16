@@ -21,8 +21,10 @@ import hashlib
 import hmac
 import http.client
 import json
+import math
 import os
 import queue
+import re
 import select
 import socket
 import sys
@@ -142,6 +144,12 @@ class _RepetitionGuard:
 
     WINDOW_CHARS = 4096
     CHECK_STRIDE_CHARS = 256
+    # A short run of filler words can vary in case, punctuation and length.
+    # Keep the general periodicity test strict for code, tables and quotes.
+    _FILLER = {
+        channel: re.compile(r"(?<!\w)(?:h(?:u+m+|m{2,})[\s.,!?…，。！？、—-]{0,16}){" + str(count) + "}", re.I)
+        for channel, count in (("thinking", 12), ("content", 32))
+    }
     # (min_span_chars, min_repeats, max_period_chars)
     _RULES: dict[str, tuple[int, int, int]] = {
         "thinking": (1024, 20, 160),
@@ -161,6 +169,9 @@ class _RepetitionGuard:
             return None
         min_span, min_repeats, max_period = rule
         tail = self._tails.get(channel, "") + text
+        if ("m" in text or "M" in text) and self._FILLER[channel].search(tail, max(0, len(tail) - len(text) - 1024)):
+            self.triggered_reason = f"{channel}:filler"
+            return self.triggered_reason
         if len(tail) > self.WINDOW_CHARS:
             tail = tail[-self.WINDOW_CHARS :]
         self._tails[channel] = tail
@@ -219,12 +230,17 @@ class _StreamMetricsTracker:
         self._text_parts: list[str] = []
         self._text_len: int = 0
         self.reasoning_chars: int = 0
+        self.has_answer = False
+        self.hit_length_limit = False
+        self.timings: dict[str, Any] | None = None
         self.loop_guard_reason: str | None = None
         self.saw_done: bool = False
         self._ended_with_blank: bool = True
         self.stream_error: str | None = None
 
     def _append_text(self, text: Any) -> None:
+        if isinstance(text, str) and text.strip():
+            self.has_answer = True
         if isinstance(text, str) and text and self._guard is not None and not self.loop_guard_reason:
             hit = self._guard.observe("content", text)
             if hit:
@@ -299,6 +315,8 @@ class _StreamMetricsTracker:
         return raw_line
 
     def _observe_event(self, obj: dict[str, Any]) -> None:
+        if isinstance(obj.get("timings"), dict):
+            self.timings = obj["timings"]
         if obj.get("model") and not self.model:
             self.model = str(obj["model"])
 
@@ -320,6 +338,11 @@ class _StreamMetricsTracker:
                     self.model = str(msg["model"])
                 self._apply_anthropic_usage(msg.get("usage"))
             return
+        if ev_type == "content_block_start":
+            block = obj.get("content_block")
+            if isinstance(block, dict) and block.get("type") == "tool_use":
+                self.has_answer = True
+            return
         if ev_type == "content_block_delta":
             delta = obj.get("delta") or {}
             if isinstance(delta, dict) and any(
@@ -329,8 +352,13 @@ class _StreamMetricsTracker:
                 self._delta_chunks += 1
                 self._append_text(delta.get("text"))
                 self._observe_reasoning(delta.get("thinking"))
+                if delta.get("partial_json"):
+                    self.has_answer = True
             return
         if ev_type == "message_delta":
+            delta = obj.get("delta")
+            if isinstance(delta, dict) and delta.get("stop_reason") == "max_tokens":
+                self.hit_length_limit = True
             self._apply_anthropic_usage(obj.get("usage"))
             return
 
@@ -362,6 +390,8 @@ class _StreamMetricsTracker:
         if isinstance(choices, list) and choices:
             c0 = choices[0] or {}
             if isinstance(c0, dict):
+                if c0.get("finish_reason") == "length":
+                    self.hit_length_limit = True
                 delta = c0.get("delta")
                 if isinstance(delta, dict):
                     if (
@@ -373,6 +403,8 @@ class _StreamMetricsTracker:
                         self._mark_first_token()
                         self._delta_chunks += 1
                         self._append_text(delta.get("content"))
+                        if delta.get("tool_calls"):
+                            self.has_answer = True
                         self._observe_reasoning(delta.get("reasoning_content") or delta.get("reasoning"))
                 elif c0.get("text"):
                     self._mark_first_token()
@@ -666,6 +698,8 @@ def compute_speed_metrics(
     t_first_token: float | None,
     t_end: float,
     t_last_token: float | None = None,
+    engine_timings: dict[str, Any] | None = None,
+    delta_count: int | None = None,
 ) -> tuple[float | None, float | None, float | None, float | None, float]:
     """Compute `(ttft_s, tpot_ms, decode_tok_s, prefill_tok_s, total_s)` cleanly."""
     total_s = max(1e-6, t_end - t_start)
@@ -680,7 +714,8 @@ def compute_speed_metrics(
         # A buffered tool call may deliver every token in one delta. The
         # interval until EOF measures transport teardown, not generation.
         decode_s = max(0.0, (t_last_token if t_last_token is not None else t_end) - t_first_token)
-        if generated_tokens >= 2 and decode_s >= 0.005:
+        buffered = delta_count is not None and delta_count <= 2 and generated_tokens > delta_count
+        if generated_tokens >= 2 and decode_s >= 0.005 and not buffered:
             decode_tok_s = round((generated_tokens - 1) / decode_s, 3)
             tpot_ms = round((decode_s * 1000.0) / (generated_tokens - 1), 3)
         if ttft_s >= 0.005 and uncached >= 8:
@@ -695,6 +730,13 @@ def compute_speed_metrics(
             decode_tok_s = round(generated_tokens / total_s, 3)
             tpot_ms = round((total_s * 1000.0) / generated_tokens, 3)
 
+    # dgpp's final usage event carries the time between generated tokens,
+    # independent of how tool arguments or other SSE deltas were buffered.
+    if engine_timings and engine_timings.get("predicted_n") == generated_tokens and generated_tokens > 1:
+        rate = engine_timings.get("predicted_per_second")
+        if type(rate) in (float, int) and 0 < rate < math.inf:
+            decode_tok_s = round(rate, 3)
+            tpot_ms = round(1000.0 / rate, 3)
     return ttft_s, tpot_ms, decode_tok_s, prefill_tok_s, round(total_s, 4)
 
 
@@ -893,6 +935,8 @@ def make_gateway_server(
             self._proxy_request("POST")
 
         def _proxy_request(self, method: str) -> None:
+            t_start = gw._perf()
+            wall_ts = gw._wall()
             parsed = urllib.parse.urlsplit(self.path)
             endpoint = parsed.path
             raw_token = _extract_client_token(self.headers)
@@ -1123,7 +1167,17 @@ def make_gateway_server(
                     )
                     if auto_cache_key and is_dgpp_engine and not (isinstance(oai_req.get("prompt_cache_key"), str) and oai_req["prompt_cache_key"].strip()):
                         oai_req["prompt_cache_key"] = auto_cache_key
-                    if inject_dsv41_presence and oai_req.get("presence_penalty") is None:
+                    if is_dgpp_engine and model_family == "deepseek_v41":
+                        output_config = req_json.get("output_config")
+                        effort = output_config.get("effort") if isinstance(output_config, dict) else None
+                        if effort in ("low", "medium", "high", "xhigh", "max") and (
+                            oai_req.get("chat_template_kwargs", {}).get("enable_thinking") is not False
+                        ):
+                            oai_req["reasoning_effort"] = effort
+                        for key in ("presence_penalty", "frequency_penalty", "repetition_penalty", "min_p"):
+                            if key in client_sampling:
+                                oai_req[key] = client_sampling[key]
+                    if inject_dsv41_presence:
                         oai_req["presence_penalty"] = _DSV41_DEFAULT_PRESENCE_PENALTY
                     return (
                         "/v1/chat/completions",
@@ -1150,8 +1204,6 @@ def make_gateway_server(
             if method == "POST":
                 fwd_headers["Content-Length"] = str(len(up_body))
 
-            t_start = gw._perf()
-            wall_ts = gw._wall()
             req_id = ""
             if is_inference:
                 req_id = gw.track_start(
@@ -1177,6 +1229,9 @@ def make_gateway_server(
             gen_toks = 0
             t_first_tok: float | None = None
             t_last_tok: float | None = None
+            engine_timings: dict[str, Any] | None = None
+            delta_count: int | None = None
+            reasoning_tokens: int | None = None
             mirage_spec: dict[str, Any] | None = None
             resp_text = ""
             reasoning_chars = 0
@@ -1200,7 +1255,11 @@ def make_gateway_server(
                     t_first_token=t_first_tok,
                     t_last_token=t_last_tok,
                     t_end=t_end,
+                    engine_timings=engine_timings,
+                    delta_count=delta_count,
                 )
+                if status_str != "ok":
+                    decode_tok_s = tpot_ms = prefill_tok_s = None
                 recorded_decode_tok_s = decode_tok_s
                 try:
                     daemon.store.add_request(
@@ -1408,13 +1467,12 @@ def make_gateway_server(
                             chunk = item
                             last_activity = gw._perf()
                             if adapter is not None:
-                                for ev in adapter.feed(chunk):
+                                for ev in adapter.iter_feed(chunk):
                                     _write_chunk(tracker.feed(ev))
                                     if tracker.loop_guard_reason:
                                         break
                                 if tracker.loop_guard_reason:
                                     loop_guard_reason = tracker.loop_guard_reason
-                                    err_msg = f"loop_guard:{loop_guard_reason}"
                                     for fev in adapter.force_finish("length"):
                                         _write_chunk(tracker.feed(fev))
                                     _write_chunk(tracker.finalize())
@@ -1426,7 +1484,6 @@ def make_gateway_server(
                                 _write_chunk(tracker.feed(chunk))
                                 if tracker.loop_guard_reason:
                                     loop_guard_reason = tracker.loop_guard_reason
-                                    err_msg = f"loop_guard:{loop_guard_reason}"
                                     if not tracker.saw_done:
                                         if not tracker._ended_with_blank:
                                             _write_chunk(b"\n")
@@ -1483,6 +1540,9 @@ def make_gateway_server(
                                 status_str = "upstream_error"
                                 err_msg = s_err[:200]
                         if loop_guard_reason:
+                            status_str = "loop_guard"
+                            err_msg = (f"loop_guard:{loop_guard_reason} chunks={tracker._delta_chunks} "
+                                       f"reasoning_chars={tracker.reasoning_chars}")
                             sys.stderr.write(
                                 f"[miraged.gateway] loop_guard triggered recipe={recipe_id} "
                                 f"endpoint={endpoint} reason={loop_guard_reason} "
@@ -1493,7 +1553,20 @@ def make_gateway_server(
                             resp_model = tracker.model
                         prompt_toks = tracker.prompt_tokens
                         cached_toks = min(prompt_toks, tracker.cached_tokens) if prompt_toks > 0 else tracker.cached_tokens
-                        gen_toks = tracker.generated_tokens if tracker.has_exact_usage else tracker._delta_chunks
+                        delta_count = tracker._delta_chunks
+                        gen_toks = tracker.generated_tokens if tracker.has_exact_usage else delta_count
+                        if loop_guard_reason and not tracker.generated_tokens:
+                            # The upstream never got to its usage event. Count delivered
+                            # deltas as an estimate, never as a measured decode speed.
+                            gen_toks = delta_count
+                            err_msg = f"{err_msg} estimated_tokens"
+                        if status_str == "ok" and tracker.hit_length_limit and tracker.reasoning_chars and not tracker.has_answer:
+                            status_str = "reasoning_limit"
+                            err_msg = f"reasoning reached output limit without text or tools ({tracker.reasoning_chars} chars)"
+                        if is_dgpp_engine:
+                            engine_timings = adapter.timings if adapter is not None else tracker.timings
+                        if adapter is not None:
+                            reasoning_tokens = adapter.reasoning_tokens
                         t_first_tok = tracker.t_first_token
                         t_last_tok = tracker.t_last_token
                         mirage_spec = (
@@ -1535,6 +1608,8 @@ def make_gateway_server(
                         try:
                             jdoc = json.loads(raw_body.decode("utf-8", errors="replace"))
                             if isinstance(jdoc, dict):
+                                if is_dgpp_engine and isinstance(jdoc.get("timings"), dict):
+                                    engine_timings = jdoc["timings"]
                                 mirage_spec = _extract_mirage_spec(jdoc)
                                 if _strip_spec(jdoc) and not translate_anthropic:
                                     raw_body = json.dumps(jdoc, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -1623,6 +1698,7 @@ def make_gateway_server(
                                 req_json=req_json,
                                 response_text=resp_text,
                                 reasoning_chars=reasoning_chars,
+                                reasoning_tokens=reasoning_tokens,
                                 sampling=client_sampling,
                                 prompt_tokens=prompt_toks,
                                 cached_tokens=cached_toks,

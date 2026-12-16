@@ -1069,6 +1069,7 @@ class MirageStore:
         ttft_ms_vals: list[float] = []
         tpot_ms_vals: list[float] = []
         decode_vals: list[float] = []
+        end_to_end_vals: list[float] = []
         prefill_vals: list[float] = []
         last_ts = 0.0
 
@@ -1086,7 +1087,10 @@ class MirageStore:
             cached_sum += ct
             gen_sum += gt
             if r.get("total_s") is not None:
-                total_s_vals.append(float(r["total_s"]))
+                duration = float(r["total_s"])
+                total_s_vals.append(duration)
+                if st in ("ok", "200") and duration > 0 and gt:
+                    end_to_end_vals.append(gt / duration)
             if r.get("ttft_s") is not None:
                 ttft_ms_vals.append(float(r["ttft_s"]) * 1000.0)
             if r.get("tpot_ms") is not None:
@@ -1117,6 +1121,7 @@ class MirageStore:
             "total_tokens": prompt_sum + gen_sum,
             "avg_decode_tok_s": _avg(decode_vals, 2),
             "p50_decode_tok_s": _pct(decode_vals, 50, 2),
+            "p50_end_to_end_tok_s": _pct(end_to_end_vals, 50, 2),
             "p95_decode_tok_s": _pct(decode_vals, 95, 2),
             "avg_prefill_tok_s": _avg(prefill_vals, 1),
             "p50_prefill_tok_s": _pct(prefill_vals, 50, 1),

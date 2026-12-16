@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import re
 import uuid
-from typing import Any
+from typing import Any, Iterator
 
 
 _CC_ATTRIBUTION = re.compile(
@@ -503,6 +503,8 @@ class OpenAIToAnthropicStreamAdapter:
         self._saw_done = False
         self._finish_reason: str | None = None
         self._usage: dict[str, int] = _openai_usage_to_anthropic(None)
+        self.timings: dict[str, Any] | None = None
+        self.reasoning_tokens: int | None = None
         self.mirage_spec: dict[str, Any] | None = None
         self.stream_error: str | None = None
 
@@ -599,18 +601,23 @@ class OpenAIToAnthropicStreamAdapter:
         return idx
 
     def feed(self, chunk: bytes) -> list[bytes]:
+        return list(self.iter_feed(chunk))
+
+    def iter_feed(self, chunk: bytes) -> Iterator[bytes]:
+        # The caller can stop at any delta. Don't consume a later [DONE] or tool
+        # call in the same read before it decides whether to close this block.
         if not chunk:
-            return []
+            return
         self._buf.extend(chunk)
-        out: list[bytes] = []
         while True:
             idx = self._buf.find(b"\n")
             if idx < 0:
                 break
             raw_line = bytes(self._buf[:idx])
             del self._buf[: idx + 1]
+            out: list[bytes] = []
             self._handle_line(raw_line, out)
-        return out
+            yield from out
 
     def force_finish(self, finish_reason: str = "length") -> list[bytes]:
         """Force-close the stream with an explicit stop reason (e.g. loop guard)."""
@@ -747,9 +754,14 @@ class OpenAIToAnthropicStreamAdapter:
         if obj.get("id") and not self._started:
             raw_id = str(obj["id"])
             self._msg_id = raw_id if raw_id.startswith("msg_") else f"msg_{raw_id.replace('chatcmpl-', '')}"
+        if isinstance(obj.get("timings"), dict):
+            self.timings = obj["timings"]
         if obj.get("usage"):
             raw_usage = obj["usage"]
             self._usage = _openai_usage_to_anthropic(raw_usage)
+            details = raw_usage.get("completion_tokens_details") if isinstance(raw_usage, dict) else None
+            if isinstance(details, dict) and type(details.get("reasoning_tokens")) is int:
+                self.reasoning_tokens = details["reasoning_tokens"]
             if isinstance(raw_usage, dict) and isinstance(raw_usage.get("mirage_spec"), dict):
                 self.mirage_spec = dict(raw_usage["mirage_spec"])
 
