@@ -1511,6 +1511,10 @@ def test_dsv41_generation_config_and_repetition_guard(tmp_path: Path):
     assert hit == "thinking:filler"
     assert _RepetitionGuard().observe("content", variants * 2) is None
     assert _RepetitionGuard().observe("content", variants * 6) == "content:filler"
+    mixed = "Hmm abc Hmm xyz " * 6
+    assert _RepetitionGuard().observe("thinking", mixed) == "thinking:filler"
+    assert _RepetitionGuard().observe("content", mixed) is None
+    assert _RepetitionGuard().observe("thinking", "hmm, this could work. " * 12) is None
 
     g_phrase = _RepetitionGuard()
     phrase = "Wait, let me double check that carefully. "

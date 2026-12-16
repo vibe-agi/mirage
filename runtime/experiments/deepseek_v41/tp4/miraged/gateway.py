@@ -150,6 +150,7 @@ class _RepetitionGuard:
         channel: re.compile(r"(?<!\w)(?:h(?:u+m+|m{2,})[\s.,!?…，。！？、—-]{0,16}){" + str(count) + "}", re.I)
         for channel, count in (("thinking", 12), ("content", 32))
     }
+    _HESITATION = re.compile(r"\bhu?m{2,}\b", re.I)
     # (min_span_chars, min_repeats, max_period_chars)
     _RULES: dict[str, tuple[int, int, int]] = {
         "thinking": (1024, 20, 160),
@@ -169,9 +170,13 @@ class _RepetitionGuard:
             return None
         min_span, min_repeats, max_period = rule
         tail = self._tails.get(channel, "") + text
-        if ("m" in text or "M" in text) and self._FILLER[channel].search(tail, max(0, len(tail) - len(text) - 1024)):
-            self.triggered_reason = f"{channel}:filler"
-            return self.triggered_reason
+        if "m" in text or "M" in text:
+            # Short words can interrupt an otherwise continuous thinking loop.
+            # This density rule never examines answers or tool arguments.
+            dense = channel == "thinking" and len(self._HESITATION.findall(tail[-128:])) >= 12
+            if dense or self._FILLER[channel].search(tail, max(0, len(tail) - len(text) - 1024)):
+                self.triggered_reason = f"{channel}:filler"
+                return self.triggered_reason
         if len(tail) > self.WINDOW_CHARS:
             tail = tail[-self.WINDOW_CHARS :]
         self._tails[channel] = tail
