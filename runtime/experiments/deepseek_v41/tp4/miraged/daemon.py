@@ -1426,6 +1426,8 @@ class MirageDaemon:
         session_id: str,
         req_json: dict[str, Any] | None,
         response_text: str,
+        reasoning_chars: int = 0,
+        sampling: dict[str, Any] | None = None,
         prompt_tokens: int,
         cached_tokens: int,
         generated_tokens: int,
@@ -1489,15 +1491,18 @@ class MirageDaemon:
             rejected_positions = max(0, verify_steps) if est_tau > 1.05 else 0
 
         user_text = extract_latest_user_text(req_json)
-        trace_payload = {
+        trace_payload: dict[str, Any] = {
             "endpoint": endpoint,
             "recipe_id": recipe_id,
             "cached_tokens": int(cached_tokens),
             "spec_source": spec_source,
             "lookup_hits": lookup_hits,
+            "reasoning_chars": max(0, int(reasoning_chars or 0)),
             "prompt_preview": redact_secrets(user_text)[:4096],
             "response_text": redact_secrets(response_text)[:8192],
         }
+        if sampling:
+            trace_payload["sampling"] = dict(sampling)
         tapped = self.traces.tap_request(
             session_id=sid,
             model_family=family,

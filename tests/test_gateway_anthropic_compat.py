@@ -1477,3 +1477,263 @@ def test_nvme_kv_scanner_detects_direct_and_nested_dsv41_bindings(tmp_path: Path
     insp_1214 = rt_1214.inspect_nvme_kv_cache(recipe_1214)
     assert insp_1214["dgpp_running"] is True
     assert insp_1214["active_binding"] == "dsv41-1214-unc/a1b2c3d4e5f60718"
+
+
+def test_dsv41_generation_config_and_repetition_guard(tmp_path: Path):
+    from miraged.gateway import _DSV41_DEFAULT_PRESENCE_PENALTY, _RepetitionGuard
+
+    deploy_dir = Path(__file__).resolve().parents[1] / "runtime" / "experiments" / "ergo" / "deploy"
+    gen_cfg = json.loads((deploy_dir / "dsv41_1214_uncensored_generation_config.json").read_text(encoding="utf-8"))
+    assert gen_cfg["bos_token_id"] == 0
+    assert gen_cfg["eos_token_id"] == 1
+    assert gen_cfg["pad_token_id"] == 2
+    assert gen_cfg["do_sample"] is True
+    assert gen_cfg["temperature"] == 1.0
+    assert gen_cfg["top_p"] == 0.95
+    assert gen_cfg["repetition_penalty"] == 1.0
+
+    cfg_doc = json.loads((deploy_dir / "cluster_dsv41_1214_uncensored_nccl_w4.json").read_text(encoding="utf-8"))
+    assert cfg_doc["engine"]["prefix_cache_gib"] == 10
+
+    # Unit checks for _RepetitionGuard true positives & negatives.
+    g_think = _RepetitionGuard()
+    hit = None
+    for _ in range(250):
+        hit = g_think.observe("thinking", "Hmm — ")
+        if hit:
+            break
+    assert hit is not None and hit.startswith("thinking:p=6:")
+
+    g_phrase = _RepetitionGuard()
+    phrase = "Wait, let me double check that carefully. "
+    assert g_phrase.observe("thinking", phrase * 40) is not None
+
+    g_content = _RepetitionGuard()
+    assert g_content.observe("content", "Hmm — " * 600) is not None
+
+    for ch, sample in (
+        ("thinking", "-" * 4000),
+        ("thinking", "| --- " * 600),
+        ("thinking", "\n" * 4000),
+        ("thinking", "Wait, let me check. " * 10),
+        ("content", "hello " * 100),
+        ("content", " ".join(f"item_{i}" for i in range(600))),
+    ):
+        g_ok = _RepetitionGuard()
+        assert g_ok.observe(ch, sample) is None, f"unexpected false positive for {ch}"
+
+    # Adapter force_finish closes an open thinking block once and is idempotent.
+    ad = OpenAIToAnthropicStreamAdapter(req_model="deepseek-v4.1-flash")
+    _ = ad.feed(
+        b'data: {"id":"c1","model":"deepseek-v41-flash-1214-uncensored","choices":[{"index":0,"delta":{"reasoning_content":"Hmm"},"finish_reason":null}]}\n\n'
+    )
+    closed = b"".join(ad.force_finish("length")).decode("utf-8")
+    assert '"signature_delta"' in closed
+    assert '"content_block_stop"' in closed
+    assert '"stop_reason":"max_tokens"' in closed
+    assert "event: message_stop" in closed
+    assert ad.force_finish("length") == []
+
+    # End-to-end gateway test: presence_penalty injection + streaming loop guard + trace metadata.
+    seen_bodies: list[tuple[str, dict[str, Any]]] = []
+    sent_chunks: dict[str, int] = {"anth": 0, "oai": 0}
+    upstream_aborted = {"anth": False, "oai": False}
+
+    class LoopUpstreamHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            n = int(self.headers.get("Content-Length") or "0")
+            body = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
+            seen_bodies.append((self.path, body))
+            prompt_txt = str((body.get("messages") or [{}])[-1].get("content") or "")
+            if body.get("stream"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.send_header("Connection", "close")
+                self.end_headers()
+
+                def emit(line: bytes) -> None:
+                    self.wfile.write(f"{len(line):x}\r\n".encode("ascii") + line + b"\r\n")
+                    self.wfile.flush()
+
+                if "LOOP_THINK" in prompt_txt:
+                    tag = "oai" if "OAI" in prompt_txt else "anth"
+                    try:
+                        for i in range(1200):
+                            sent_chunks[tag] = i + 1
+                            payload = json.dumps({
+                                "id": "c-loop",
+                                "model": body.get("model", "m"),
+                                "choices": [{"index": 0, "delta": {"reasoning_content": "Hmm — "}, "finish_reason": None}],
+                            }, ensure_ascii=False).encode("utf-8")
+                            emit(b"data: " + payload + b"\n\n")
+                            if i % 50 == 49:
+                                time.sleep(0.01)
+                    except OSError:
+                        upstream_aborted[tag] = True
+                        return
+                    emit(b'data: {"id":"c-loop","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n')
+                    emit(b"data: [DONE]\n\n")
+                else:
+                    p1 = b'data: {"id":"c-ok","model":"m","choices":[{"index":0,"delta":{"reasoning_content":"Let me inspect."},"finish_reason":null}]}\n\n'
+                    p2 = b'data: {"id":"c-ok","model":"m","choices":[{"index":0,"delta":{"content":"Done."},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}\n\n'
+                    emit(p1)
+                    emit(p2)
+                    emit(b"data: [DONE]\n\n")
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+                return
+            out = json.dumps({
+                "id": "c-ns",
+                "model": body.get("model", "m"),
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 1},
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(out)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(out)
+
+    up_srv = ThreadingHTTPServer(("127.0.0.1", 0), LoopUpstreamHandler)
+    up_srv.daemon_threads = True
+    threading.Thread(target=up_srv.serve_forever, daemon=True).start()
+    up_addr = f"127.0.0.1:{up_srv.server_address[1]}"
+
+    cluster = load_cluster(str(CLUSTER_JSON))
+    daemon = MirageDaemon(
+        cluster=cluster,
+        db_path=str(tmp_path / "miraged.db"),
+        log_dir=str(tmp_path / "logs"),
+        collect=False,
+        control_enabled=True,
+        start_background=False,
+    )
+    active_state = {
+        "recipe": {
+            "recipe_id": "dsv41-1214-uncensored",
+            "model_family": "deepseek_v41",
+            "served_model": "deepseek-v41-flash-1214-uncensored",
+            "runtime_profile": {"openai_only": True, "anthropic_compat": "translate"},
+            "deploy": {"metrics_path": "/metrics/prometheus"},
+        }
+    }
+    daemon.detect_active_recipe = lambda: active_state["recipe"]  # type: ignore[method-assign]
+    daemon.resolve_model_alias = lambda _m: (None, None)  # type: ignore[method-assign]
+    completed_calls: list[dict[str, Any]] = []
+    orig_complete = daemon.on_gateway_request_complete
+
+    def spy_complete(**kwargs: Any) -> Any:
+        completed_calls.append(dict(kwargs))
+        return orig_complete(**kwargs)
+
+    daemon.on_gateway_request_complete = spy_complete  # type: ignore[method-assign]
+
+    gw_srv, _gw = make_gateway_server(
+        daemon,
+        "127.0.0.1",
+        0,
+        upstream=up_addr,
+        upstream_key=UPSTREAM_KEY,
+    )
+    threading.Thread(target=gw_srv.serve_forever, daemon=True).start()
+    try:
+        tok = "sk-mirage-loopguard-test"
+        daemon.tenants.register_tenant(tenant_id="t-loop", label="Loop User", raw_token=tok, learning_mode="shared")
+
+        # 1. Omitted temperature -> presence_penalty injected for dsv41-1214-uncensored.
+        c, _, _ = _post(gw_srv.server_address[1], "/v1/messages", {"model": "deepseek-v41-flash-1214-uncensored", "messages": [{"role": "user", "content": "hi"}]}, tok)
+        assert c == 200
+        assert seen_bodies[-1][1].get("presence_penalty") == _DSV41_DEFAULT_PRESENCE_PENALTY
+
+        # 2. Explicit temperature=0 -> presence_penalty NOT injected (greedy preserved).
+        c, _, _ = _post(gw_srv.server_address[1], "/v1/messages", {"model": "deepseek-v41-flash-1214-uncensored", "temperature": 0, "messages": [{"role": "user", "content": "hi"}]}, tok)
+        assert c == 200
+        assert "presence_penalty" not in seen_bodies[-1][1]
+
+        # 3. Explicit presence_penalty=0 -> caller value preserved.
+        c, _, _ = _post(gw_srv.server_address[1], "/v1/chat/completions", {"model": "deepseek-v41-flash-1214-uncensored", "presence_penalty": 0, "messages": [{"role": "user", "content": "hi"}]}, tok)
+        assert c == 200
+        assert seen_bodies[-1][1].get("presence_penalty") == 0
+
+        # 4. Normal streaming records sampling & reasoning_chars.
+        c, _, raw_ok = _post(gw_srv.server_address[1], "/v1/messages", {"model": "deepseek-v41-flash-1214-uncensored", "temperature": 0.8, "stream": True, "messages": [{"role": "user", "content": "ok-trace-check"}]}, tok)
+        assert c == 200
+        assert b"Done." in raw_ok
+        deadline = time.monotonic() + 2.0
+        matched: dict[str, Any] | None = None
+        while time.monotonic() < deadline:
+            for call in list(completed_calls):
+                if call.get("sampling") == {"temperature": 0.8}:
+                    matched = call
+                    break
+            if matched is not None:
+                break
+            time.sleep(0.02)
+        assert matched is not None, f"expected sampling=0.8 call, got {completed_calls!r} reqs={daemon.store.recent_requests(limit=5)!r}"
+        assert matched["reasoning_chars"] == len("Let me inspect.")
+        # Wait briefly for orig_complete to finish writing the trace file.
+        deadline = time.monotonic() + 2.0
+        found_trace = False
+        while time.monotonic() < deadline and not found_trace:
+            for fp in (tmp_path / "traces").rglob("*.jsonl") if (tmp_path / "traces").exists() else ():
+                for ln in fp.read_text(encoding="utf-8").splitlines():
+                    if not ln.strip():
+                        continue
+                    obj = json.loads(ln)
+                    tr = obj.get("trace") or obj
+                    if tr.get("sampling") == {"temperature": 0.8} and tr.get("reasoning_chars") == len("Let me inspect."):
+                        found_trace = True
+                        break
+            if not found_trace:
+                time.sleep(0.02)
+        assert found_trace
+
+        # 5. Streaming Anthropic loop terminates early with max_tokens and skips evo tap.
+        c, _, raw_anth = _post(gw_srv.server_address[1], "/v1/messages", {"model": "deepseek-v41-flash-1214-uncensored", "stream": True, "messages": [{"role": "user", "content": "LOOP_THINK"}]}, tok)
+        assert c == 200
+        txt_anth = raw_anth.decode("utf-8")
+        assert '"stop_reason":"max_tokens"' in txt_anth
+        assert "event: message_stop" in txt_anth
+        assert sent_chunks["anth"] < 600
+        deadline = time.monotonic() + 2.0
+        recent: list[dict[str, Any]] = []
+        while time.monotonic() < deadline:
+            recent = daemon.store.recent_requests(limit=1)
+            if recent and (recent[0].get("error_msg") or "").startswith("loop_guard:thinking:"):
+                break
+            time.sleep(0.02)
+        assert recent and (recent[0].get("error_msg") or "").startswith("loop_guard:thinking:")
+        assert all("LOOP_THINK" not in str(call.get("req_json") or "") for call in list(completed_calls))
+
+        # 6. Streaming OpenAI loop terminates early with finish_reason=length and [DONE].
+        c, _, raw_oai = _post(gw_srv.server_address[1], "/v1/chat/completions", {"model": "deepseek-v41-flash-1214-uncensored", "stream": True, "messages": [{"role": "user", "content": "LOOP_THINK OAI"}]}, tok)
+        assert c == 200
+        txt_oai = raw_oai.decode("utf-8")
+        assert '"finish_reason":"length"' in txt_oai
+        assert "data: [DONE]" in txt_oai
+        assert sent_chunks["oai"] < 600
+
+        # 7. Other recipes do not receive dsv41 presence_penalty injection.
+        active_state["recipe"] = {
+            "recipe_id": "ergo-uncensored-308",
+            "model_family": "ergo",
+            "served_model": "ergo-uncensored-exl3-3.08bpw",
+            "runtime_profile": {"openai_only": True, "anthropic_compat": "translate"},
+            "deploy": {"metrics_path": "/metrics/prometheus"},
+        }
+        c, _, _ = _post(gw_srv.server_address[1], "/v1/chat/completions", {"model": "ergo-uncensored-exl3-3.08bpw", "messages": [{"role": "user", "content": "hi"}]}, tok)
+        assert c == 200
+        assert "presence_penalty" not in seen_bodies[-1][1]
+    finally:
+        gw_srv.shutdown()
+        gw_srv.server_close()
+        up_srv.shutdown()
+        up_srv.server_close()
+        daemon.close()

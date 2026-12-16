@@ -45,7 +45,7 @@
     "mtp_schedule_lambda_buckets": true,
     "mtp_verify": "block",
     "lookup_draft": true,
-    "prefix_cache_gib": 14,
+    "prefix_cache_gib": 10,
     "admission": "full",
     "admission_window": 256,
     "sampling_candidates": 128,

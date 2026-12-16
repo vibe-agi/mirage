@@ -21,9 +21,11 @@ import hashlib
 import hmac
 import http.client
 import json
+import os
 import queue
 import select
 import socket
+import sys
 import threading
 import time
 import urllib.parse
@@ -44,6 +46,8 @@ from .expert_memory import ExpertMemoryStore
 MAX_REQ_BODY_BYTES = 64 * 1024 * 1024  # 64 MiB (supports base64 images & 1M-context payloads)
 UPSTREAM_TIMEOUT_S = 1800.0            # 30 min (supports deep 1M-context prefills)
 SSE_KEEPALIVE_S = 15.0                 # Emit keepalive & check client disconnect every 15s during silence
+_LOOP_GUARD_ENABLED = os.environ.get("MIRAGE_LOOP_GUARD", "1").strip().lower() not in ("0", "false", "off", "no")
+_DSV41_DEFAULT_PRESENCE_PENALTY = 0.1  # Mild nudge for abliterated dsv41-1214 when sampling & omitted
 
 _HOP_BY_HOP = frozenset({
     "accept-encoding",
@@ -111,6 +115,80 @@ def _read_key_file(path: str | None) -> str:
         return ""
 
 
+_SAMPLING_TRACE_KEYS = (
+    "temperature",
+    "top_p",
+    "top_k",
+    "min_p",
+    "repetition_penalty",
+    "presence_penalty",
+    "frequency_penalty",
+)
+
+
+def _extract_sampling_params(req_json: dict[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(req_json, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for key in _SAMPLING_TRACE_KEYS:
+        val = req_json.get(key)
+        if val is not None:
+            out[key] = val
+    return out
+
+
+class _RepetitionGuard:
+    """Bounded-memory detector for consecutive degenerate suffix loops in SSE text streams."""
+
+    WINDOW_CHARS = 4096
+    CHECK_STRIDE_CHARS = 256
+    # (min_span_chars, min_repeats, max_period_chars)
+    _RULES: dict[str, tuple[int, int, int]] = {
+        "thinking": (1024, 20, 160),
+        "content": (3072, 32, 120),
+    }
+
+    def __init__(self) -> None:
+        self._tails: dict[str, str] = {}
+        self._since_check: dict[str, int] = {}
+        self.triggered_reason: str | None = None
+
+    def observe(self, channel: str, text: Any) -> str | None:
+        if self.triggered_reason or not isinstance(text, str) or not text:
+            return self.triggered_reason
+        rule = self._RULES.get(channel)
+        if rule is None:
+            return None
+        min_span, min_repeats, max_period = rule
+        tail = self._tails.get(channel, "") + text
+        if len(tail) > self.WINDOW_CHARS:
+            tail = tail[-self.WINDOW_CHARS :]
+        self._tails[channel] = tail
+        since = self._since_check.get(channel, 0) + len(text)
+        if since < self.CHECK_STRIDE_CHARS or len(tail) < min_span:
+            self._since_check[channel] = since
+            return None
+        self._since_check[channel] = 0
+        n = len(tail)
+        last_ch = tail[-1]
+        upper = min(max_period, n // min_repeats)
+        for period in range(2, upper + 1):
+            if tail[n - 1 - period] != last_ch:
+                continue
+            unit = tail[n - period :]
+            if not tail.endswith(unit + unit):
+                continue
+            if not any(ch.isalnum() for ch in unit):
+                continue
+            need_reps = max(min_repeats, (min_span + period - 1) // period)
+            if need_reps * period > n:
+                continue
+            if tail.endswith(unit * need_reps):
+                self.triggered_reason = f"{channel}:p={period}:r={need_reps}"
+                return self.triggered_reason
+        return None
+
+
 class _StreamMetricsTracker:
     """Incrementally parses OpenAI & Anthropic SSE chunks to extract exact usage, TTFT, and spec metrics."""
 
@@ -122,10 +200,12 @@ class _StreamMetricsTracker:
         clock: Callable[[], float] = time.perf_counter,
         *,
         capture_text: bool = False,
+        enable_loop_guard: bool = False,
     ) -> None:
         self.endpoint = endpoint
         self._clock = clock
         self._capture_text = bool(capture_text)
+        self._guard: _RepetitionGuard | None = _RepetitionGuard() if enable_loop_guard else None
         self._buf = bytearray()
         self.model: str = ""
         self.t_first_token: float | None = None
@@ -138,9 +218,17 @@ class _StreamMetricsTracker:
         self.mirage_spec: dict[str, Any] | None = None
         self._text_parts: list[str] = []
         self._text_len: int = 0
+        self.reasoning_chars: int = 0
+        self.loop_guard_reason: str | None = None
+        self.saw_done: bool = False
+        self._ended_with_blank: bool = True
         self.stream_error: str | None = None
 
     def _append_text(self, text: Any) -> None:
+        if isinstance(text, str) and text and self._guard is not None and not self.loop_guard_reason:
+            hit = self._guard.observe("content", text)
+            if hit:
+                self.loop_guard_reason = hit
         if not self._capture_text or not isinstance(text, str) or not text:
             return
         rem = self.MAX_CAPTURE_CHARS - self._text_len
@@ -149,6 +237,15 @@ class _StreamMetricsTracker:
         frag = text[:rem]
         self._text_parts.append(frag)
         self._text_len += len(frag)
+
+    def _observe_reasoning(self, text: Any) -> None:
+        if not isinstance(text, str) or not text:
+            return
+        self.reasoning_chars += len(text)
+        if self._guard is not None and not self.loop_guard_reason:
+            hit = self._guard.observe("thinking", text)
+            if hit:
+                self.loop_guard_reason = hit
 
     @property
     def response_text(self) -> str:
@@ -164,7 +261,11 @@ class _StreamMetricsTracker:
                 return bytes(out)
             raw_line = bytes(self._buf[:idx + 1])
             del self._buf[: idx + 1]
+            self._ended_with_blank = not raw_line.strip()
             out.extend(self._handle_line(raw_line))
+            if self.loop_guard_reason and self._ended_with_blank:
+                self._buf.clear()
+                return bytes(out)
 
     def finalize(self) -> bytes:
         tail = bytes(self._buf)
@@ -182,6 +283,8 @@ class _StreamMetricsTracker:
             return raw_line
         payload = line[5:].strip()
         if not payload or payload == b"[DONE]":
+            if payload == b"[DONE]":
+                self.saw_done = True
             return raw_line
         try:
             obj = json.loads(payload.decode("utf-8", errors="replace"))
@@ -225,6 +328,7 @@ class _StreamMetricsTracker:
                 self._mark_first_token()
                 self._delta_chunks += 1
                 self._append_text(delta.get("text"))
+                self._observe_reasoning(delta.get("thinking"))
             return
         if ev_type == "message_delta":
             self._apply_anthropic_usage(obj.get("usage"))
@@ -242,6 +346,8 @@ class _StreamMetricsTracker:
                 self._delta_chunks += 1
                 if ev_type == "response.output_text.delta":
                     self._append_text(obj.get("delta"))
+                elif ev_type in ("response.reasoning_summary_text.delta", "response.reasoning_text.delta"):
+                    self._observe_reasoning(obj.get("delta"))
             return
         if ev_type in ("response.completed", "response.incomplete", "response.done"):
             resp = obj.get("response") or {}
@@ -267,6 +373,7 @@ class _StreamMetricsTracker:
                         self._mark_first_token()
                         self._delta_chunks += 1
                         self._append_text(delta.get("content"))
+                        self._observe_reasoning(delta.get("reasoning_content") or delta.get("reasoning"))
                 elif c0.get("text"):
                     self._mark_first_token()
                     self._delta_chunks += 1
@@ -975,18 +1082,37 @@ def make_gateway_server(
                 and bool(req_json["prompt_cache_key"].strip())
             )
             auto_cache_key = ""
+            client_sampling = _extract_sampling_params(req_json) if is_inference else {}
+            raw_temp = client_sampling.get("temperature")
+            is_explicit_greedy = (
+                isinstance(raw_temp, (int, float))
+                and not isinstance(raw_temp, bool)
+                and float(raw_temp) == 0.0
+            )
+            inject_dsv41_presence = bool(
+                is_dgpp_engine
+                and recipe_id == "dsv41-1214-uncensored"
+                and not is_explicit_greedy
+                and "presence_penalty" not in client_sampling
+                and _DSV41_DEFAULT_PRESENCE_PENALTY != 0.0
+            )
             if is_inference and req_json is not None:
                 auto_cache_key = client_hdr_cache_key or derive_head_prefix_cache_key(eff_tid, model_family, req_json)
-                if (
-                    auto_cache_key
-                    and is_dgpp_engine
-                    and not translate_anthropic
-                    and endpoint in ("/v1/chat/completions", "/v1/completions", "/v1/responses")
-                    and not has_valid_json_key
-                    and ("prompt_cache_key" not in req_json or req_json.get("prompt_cache_key") is None)
-                ):
-                    req_json["prompt_cache_key"] = auto_cache_key
-                    body_bytes = json.dumps(req_json, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                if not translate_anthropic and endpoint in ("/v1/chat/completions", "/v1/completions", "/v1/responses"):
+                    extra_mutated = False
+                    if (
+                        auto_cache_key
+                        and is_dgpp_engine
+                        and not has_valid_json_key
+                        and ("prompt_cache_key" not in req_json or req_json.get("prompt_cache_key") is None)
+                    ):
+                        req_json["prompt_cache_key"] = auto_cache_key
+                        extra_mutated = True
+                    if inject_dsv41_presence and endpoint in ("/v1/chat/completions", "/v1/completions"):
+                        req_json["presence_penalty"] = _DSV41_DEFAULT_PRESENCE_PENALTY
+                        extra_mutated = True
+                    if extra_mutated:
+                        body_bytes = json.dumps(req_json, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
             def _build_upstream_payload(do_translate: bool) -> tuple[str, bytes]:
                 if do_translate and req_json is not None:
@@ -997,6 +1123,8 @@ def make_gateway_server(
                     )
                     if auto_cache_key and is_dgpp_engine and not (isinstance(oai_req.get("prompt_cache_key"), str) and oai_req["prompt_cache_key"].strip()):
                         oai_req["prompt_cache_key"] = auto_cache_key
+                    if inject_dsv41_presence and oai_req.get("presence_penalty") is None:
+                        oai_req["presence_penalty"] = _DSV41_DEFAULT_PRESENCE_PENALTY
                     return (
                         "/v1/chat/completions",
                         json.dumps(oai_req, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
@@ -1051,6 +1179,8 @@ def make_gateway_server(
             t_last_tok: float | None = None
             mirage_spec: dict[str, Any] | None = None
             resp_text = ""
+            reasoning_chars = 0
+            loop_guard_reason: str | None = None
             headers_sent = False
             request_recorded = False
             recorded_decode_tok_s: float | None = None
@@ -1139,7 +1269,15 @@ def make_gateway_server(
                     status_str = f"http_{up_status}"
 
                 if is_sse_resp and up_status < 400:
-                    tracker = _StreamMetricsTracker(endpoint, clock=gw._perf, capture_text=(learning_mode != "off"))
+                    guard_on = _LOOP_GUARD_ENABLED and (
+                        translate_anthropic or endpoint in ("/v1/chat/completions", "/v1/completions")
+                    )
+                    tracker = _StreamMetricsTracker(
+                        endpoint,
+                        clock=gw._perf,
+                        capture_text=(learning_mode != "off"),
+                        enable_loop_guard=guard_on,
+                    )
                     adapter = (
                         OpenAIToAnthropicStreamAdapter(req_model=req_model, echo_model=alias_name or "")
                         if translate_anthropic
@@ -1272,11 +1410,50 @@ def make_gateway_server(
                             if adapter is not None:
                                 for ev in adapter.feed(chunk):
                                     _write_chunk(tracker.feed(ev))
+                                    if tracker.loop_guard_reason:
+                                        break
+                                if tracker.loop_guard_reason:
+                                    loop_guard_reason = tracker.loop_guard_reason
+                                    err_msg = f"loop_guard:{loop_guard_reason}"
+                                    for fev in adapter.force_finish("length"):
+                                        _write_chunk(tracker.feed(fev))
+                                    _write_chunk(tracker.finalize())
+                                    self.wfile.write(b"0\r\n\r\n")
+                                    self.wfile.flush()
+                                    break
                                 self.wfile.flush()
                             else:
                                 _write_chunk(tracker.feed(chunk))
+                                if tracker.loop_guard_reason:
+                                    loop_guard_reason = tracker.loop_guard_reason
+                                    err_msg = f"loop_guard:{loop_guard_reason}"
+                                    if not tracker.saw_done:
+                                        if not tracker._ended_with_blank:
+                                            _write_chunk(b"\n")
+                                        cid = f"chatcmpl-guard-{uuid.uuid4().hex[:12]}"
+                                        mdl = tracker.model or served_model or req_model
+                                        if endpoint == "/v1/completions":
+                                            fin_obj: dict[str, Any] = {
+                                                "id": cid,
+                                                "object": "text_completion",
+                                                "model": mdl,
+                                                "choices": [{"index": 0, "text": "", "finish_reason": "length"}],
+                                            }
+                                        else:
+                                            fin_obj = {
+                                                "id": cid,
+                                                "object": "chat.completion.chunk",
+                                                "model": mdl,
+                                                "choices": [{"index": 0, "delta": {}, "finish_reason": "length"}],
+                                            }
+                                        _write_chunk(
+                                            f"data: {json.dumps(fin_obj, ensure_ascii=False, separators=(',', ':'))}\n\ndata: [DONE]\n\n".encode("utf-8")
+                                        )
+                                    self.wfile.write(b"0\r\n\r\n")
+                                    self.wfile.flush()
+                                    break
                                 self.wfile.flush()
-                        if status_str == "ok":
+                        if status_str == "ok" and not loop_guard_reason:
                             if adapter is not None:
                                 for ev in adapter.finalize():
                                     _write_chunk(tracker.feed(ev))
@@ -1300,11 +1477,18 @@ def make_gateway_server(
                             pass
                         reader_t.join(timeout=0.5)
                         tracker.finalize()
-                        if status_str == "ok":
+                        if status_str == "ok" and not loop_guard_reason:
                             s_err = (adapter.stream_error if adapter is not None else None) or tracker.stream_error
                             if s_err:
                                 status_str = "upstream_error"
                                 err_msg = s_err[:200]
+                        if loop_guard_reason:
+                            sys.stderr.write(
+                                f"[miraged.gateway] loop_guard triggered recipe={recipe_id} "
+                                f"endpoint={endpoint} reason={loop_guard_reason} "
+                                f"chunks={tracker._delta_chunks} reasoning_chars={tracker.reasoning_chars}\n"
+                            )
+                            sys.stderr.flush()
                         if tracker.model:
                             resp_model = tracker.model
                         prompt_toks = tracker.prompt_tokens
@@ -1318,6 +1502,7 @@ def make_gateway_server(
                             else tracker.mirage_spec
                         )
                         resp_text = tracker.response_text
+                        reasoning_chars = tracker.reasoning_chars
                 else:
                     raw_body = resp.read()
                     if method == "GET" and endpoint == "/v1/models" and up_status == 200 and raw_body:
@@ -1423,6 +1608,7 @@ def make_gateway_server(
                     _record_request_once()
                     if (
                         status_str == "ok"
+                        and not loop_guard_reason
                         and gen_toks > 0
                         and learning_mode != "off"
                         and hasattr(daemon, "on_gateway_request_complete")
@@ -1436,6 +1622,8 @@ def make_gateway_server(
                                 session_id=session_id,
                                 req_json=req_json,
                                 response_text=resp_text,
+                                reasoning_chars=reasoning_chars,
+                                sampling=client_sampling,
                                 prompt_tokens=prompt_toks,
                                 cached_tokens=cached_toks,
                                 generated_tokens=gen_toks,

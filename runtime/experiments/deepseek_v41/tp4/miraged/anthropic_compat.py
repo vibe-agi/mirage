@@ -612,6 +612,17 @@ class OpenAIToAnthropicStreamAdapter:
             self._handle_line(raw_line, out)
         return out
 
+    def force_finish(self, finish_reason: str = "length") -> list[bytes]:
+        """Force-close the stream with an explicit stop reason (e.g. loop guard)."""
+        out: list[bytes] = []
+        if self._finished:
+            return out
+        self._buf.clear()
+        self._finish_reason = finish_reason
+        self._saw_done = True
+        self._emit_finish(out)
+        return out
+
     def finalize(self) -> list[bytes]:
         out: list[bytes] = []
         if self._buf:

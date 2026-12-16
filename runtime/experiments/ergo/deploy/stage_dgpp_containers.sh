@@ -179,6 +179,13 @@ link_hf 'OpenUncensored--DeepSeek-V4.1-Flash-1214-Uncensored' '${MODEL_ROOT}/Ope
       "${DEPLOY_DIR}/cluster_ergo_uncensored_308_nccl_w4.json" \
       "${DEPLOY_DIR}/cluster_dsv41_1214_uncensored_nccl_w4.json" \
       "${SSH_USER}@${host}:${STAGE_DIR}/configs/"
+    if [[ -f "${DEPLOY_DIR}/dsv41_1214_uncensored_generation_config.json" ]]; then
+      dsv41_dir="${MODEL_ROOT}/OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored"
+      if ssh -o BatchMode=yes "${SSH_USER}@${host}" "test -d '${dsv41_dir}' && test ! -f '${dsv41_dir}/generation_config.json'"; then
+        scp -q "${DEPLOY_DIR}/dsv41_1214_uncensored_generation_config.json" \
+          "${SSH_USER}@${host}:${dsv41_dir}/generation_config.json"
+      fi
+    fi
   fi
 
   # Create STOPPED containers for all 3 dgpp-serve recipes (Ergo EXL3 + DeepSeek-V4.1 1214 Uncensored)
