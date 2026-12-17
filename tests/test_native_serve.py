@@ -312,6 +312,18 @@ def test_inference_comparison_requires_task_and_distribution_evidence():
         other["sampled"][0]["scores"] = [top5, bad]
         with pytest.raises(ValueError):
             compare(base, other)  # incomplete after divergence is still missing evidence
+    def stop_once(req):
+        if req["seed"] == 41 and req["prompt"] == "One two three":
+            return {"choices": [{"finish_reason": "stop", "text": "",
+                                 "logprobs": {"tokens": [], "top_logprobs": []}}],
+                    "usage": {"completion_tokens": 1}}
+        return {"choices": [{"logprobs": {"tokens": ["a", "b"], "top_logprobs": [top5, top5]}}]}
+
+    other = dict(base, sampled=probe["sampled_prefixes"](stop_once, "fixture"))
+    result = compare(base, other)
+    assert not result["passed"] and result["sampled_positions"] == 30 and result["changed_top5"] == 0
+    assert result["unscored"] == [{"prefix": "One two three", "seed": 41}]
+    assert not compare(other, other)["passed"]
     for key, value in (("logprobs", [-0.3]), ("logprobs", []), ("finish", "length"), ("passed", False)):
         candidate = copy.deepcopy(base)
         candidate["rows"][0][key] = value

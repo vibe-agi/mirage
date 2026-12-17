@@ -121,8 +121,15 @@ def sampled_prefixes(post, model):
         for seed in SAMPLE_SEEDS:
             doc = post(dict(model=model, prompt=prefix, max_tokens=4, temperature=0.9,
                             top_p=1.0, logprobs=5, seed=seed, prefix_cache=False))
-            lp = doc["choices"][0]["logprobs"]
+            choice = doc["choices"][0]
+            lp = choice["logprobs"]
             scores, tokens = lp["top_logprobs"], lp["tokens"]
+            # A first-token stop is hidden by the completions API. Keep the
+            # other observations, but never count the missing scores as a match.
+            if (tokens == scores == [] and choice.get("text") == "" and choice.get("finish_reason") == "stop"
+                    and doc.get("usage", {}).get("completion_tokens") == 1):
+                result.append(dict(prefix=prefix, seed=seed, tokens=[], scores=[], finish="stop"))
+                continue
             check_sampled_scores(tokens, scores)
             result.append(dict(prefix=prefix, seed=seed, tokens=tokens, scores=scores))
     return result
@@ -156,20 +163,26 @@ def compare(a, b):
     if "sampled" in a or "sampled" in b:
         left, right = a.get("sampled", []), b.get("sampled", [])
         inputs = [(p, s) for p in SAMPLE_PREFIXES for s in SAMPLE_SEEDS]
+        unscored = []
         for arm in (left, right):
             if [(row["prefix"], row["seed"]) for row in arm] != inputs:
                 raise ValueError("missing or unpaired sampled inputs")
             for row in arm:
+                if row.get("finish") == "stop" and row["tokens"] == row["scores"] == []:
+                    continue
                 check_sampled_scores(row["tokens"], row["scores"])
         positions = changed = 0
         for x, y in zip(left, right):
+            if not x["scores"] or not y["scores"]:
+                unscored.append(dict(prefix=x["prefix"], seed=x["seed"]))
+                continue
             for i, (p, q) in enumerate(zip(x["scores"], y["scores"])):
                 positions += 1
                 changed += p != q
                 if x["tokens"][i] != y["tokens"][i]:
                     break
-        report.update(sampled_positions=positions, changed_top5=changed)
-        report["passed"] &= changed == 0
+        report.update(sampled_positions=positions, changed_top5=changed, unscored=unscored)
+        report["passed"] &= changed == 0 and not unscored
     return report
 
 
@@ -218,7 +231,8 @@ def main():
             ap.error("--sample requires a dgpp engine")
         result["sampled"] = sampled_prefixes(lambda req: post(req, "/v1/completions"), args.model)
     print(json.dumps(result, allow_nan=False))
-    return 0 if all(r["passed"] for r in result["rows"]) else 1
+    passed = all(r["passed"] for r in result["rows"]) and all(r["scores"] for r in result.get("sampled", []))
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":
