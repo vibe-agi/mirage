@@ -25,7 +25,7 @@
     "bf16_weights": "bf12",
     "prefill": "exact",
     "prefill_activations": "native",
-    "prefill_bf16_partials": true,
+    "prefill_bf16_partials": false,
     "index_topk": 512,
     "default_max_tokens": 32768,
     "queue_limit": 8,

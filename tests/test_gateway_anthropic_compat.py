@@ -1498,11 +1498,13 @@ def test_dsv41_generation_config_and_repetition_guard(tmp_path: Path):
     assert gen_cfg["pad_token_id"] == 2
     assert gen_cfg["do_sample"] is True
     assert gen_cfg["temperature"] == 1.0
-    assert gen_cfg["top_p"] == 0.95
+    assert gen_cfg["top_p"] == 1.0 and gen_cfg["top_k"] == 0
     assert gen_cfg["repetition_penalty"] == 1.0
 
     cfg_doc = json.loads((deploy_dir / "cluster_dsv41_1214_uncensored_nccl_w4.json").read_text(encoding="utf-8"))
     assert cfg_doc["engine"]["prefix_cache_gib"] == 3.25
+    assert cfg_doc["engine"]["prefill"] == "exact"
+    assert cfg_doc["engine"]["prefill_bf16_partials"] is False
 
     # Unit checks for _RepetitionGuard true positives & negatives.
     g_think = _RepetitionGuard()
