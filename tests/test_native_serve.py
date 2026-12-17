@@ -291,6 +291,28 @@ def test_inference_comparison_requires_task_and_distribution_evidence():
 
     base = probe["record"](post, "fixture", "deepseek")
     assert compare(base, base)["passed"]
+    assert base["tasks"] == {"passed": 5, "checked": 5, "unverified": ["code"]}
+    assert base["rows"][-1]["task_ok"] is None
+
+    def wrong_algorithm(req):
+        response = post(req)
+        if gold[req["messages"][0]["content"]] is None:
+            code = "def fib(n):\n for _ in range(n): pass\n return 0"
+            choice = response["choices"][0]
+            choice["message"]["content"] = code
+            choice["logprobs"]["content"][0]["bytes"] = list(code.encode())
+        return response
+
+    wrong = probe["record"](wrong_algorithm, "fixture", "deepseek")
+    report = compare(wrong, wrong)
+    assert report["tasks"] == base["tasks"]
+    assert report["cases"][-1]["task_ok"] is None
+    assert report["cases"][-1]["check"] == "structure"
+    assert not compare(base, wrong)["passed"]  # observable output still matters
+    stale = copy.deepcopy(base)
+    stale["rows"][0]["text"] = "0"
+    assert not compare(stale, stale)["passed"]  # identical, stale pass flags
+
     def sampled(scores):
         return probe["sampled_prefixes"](
             lambda _: {"choices": [{"logprobs": {"tokens": ["a", "b"], "top_logprobs": copy.deepcopy(scores)}}]},
@@ -302,16 +324,21 @@ def test_inference_comparison_requires_task_and_distribution_evidence():
     other = copy.deepcopy(base)
     other["sampled"][0]["tokens"][0] = "c"
     other["sampled"][0]["scores"][1] = {**top5, "d": -2}
-    assert compare(base, other)["sampled_positions"] == 31
-    assert compare(base, other)["passed"]
+    result = compare(base, other)
+    assert result["sampled_positions"] == 31
+    assert result["distinct_prefixes"] == 8
+    assert result["passed"]
     other["sampled"][0]["scores"][0] = {**top5, "a": -2}
-    assert not compare(base, other)["passed"]
+    other["sampled"][1]["scores"][0] = {**top5, "a": -2}
+    result = compare(base, other)
+    assert not result["passed"] and result["changed_top5"] == 2 and result["changed_prefixes"] == 1
     for bad in ({"a": -1}, {**top5, "b": float("nan")}):
         with pytest.raises(ValueError):
             sampled([top5, bad])
         other["sampled"][0]["scores"] = [top5, bad]
         with pytest.raises(ValueError):
             compare(base, other)  # incomplete after divergence is still missing evidence
+
     def stop_once(req):
         if req["seed"] == 41 and req["prompt"] == "One two three":
             return {"choices": [{"finish_reason": "stop", "text": "",

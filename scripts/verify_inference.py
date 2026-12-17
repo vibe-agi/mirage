@@ -37,7 +37,7 @@ def canonical_call(msg):
     return result
 
 
-def valid_code(text):
+def matches_code_structure(text):
     # Check structure without running model output.
     code = text.strip()
     if code.startswith("```") and code.endswith("```"):
@@ -49,6 +49,21 @@ def valid_code(text):
     return any(isinstance(f, ast.FunctionDef) and f.name == "fib" and
                any(isinstance(n, (ast.For, ast.While)) for n in ast.walk(f)) and
                any(isinstance(n, ast.Return) for n in ast.walk(f)) for f in tree.body)
+
+
+def check_output(expected, text, calls, finish):
+    if isinstance(expected, dict):
+        return (finish == "tool_calls" and not text.strip() and calls == [["read_row", expected]]
+                and type(calls[0][1]["row"]) is int)
+    if finish != "stop" or calls or not text.strip():
+        return False
+    return matches_code_structure(text) if expected is None else text.strip() == expected
+
+
+def task_summary(rows):
+    checked = [r["task_ok"] for r in rows if r["task_ok"] is not None]
+    return dict(passed=sum(checked), checked=len(checked),
+                unverified=[r["name"] for r in rows if r["task_ok"] is None])
 
 
 def record(post, model, family, *, draft=None, cached=False):
@@ -81,12 +96,7 @@ def record(post, model, family, *, draft=None, cached=False):
         finish = choice.get("finish_reason")
         tokens = (choice.get("logprobs") or {}).get("content") or []
         hit = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
-        if name == "tool":
-            ok = (finish == "tool_calls" and calls == [["read_row", expected]]
-                  and type(calls[0][1]["row"]) is int)
-        else:
-            ok = finish == "stop" and not calls and bool(text.strip())
-            ok &= valid_code(text) if expected is None else text.strip() == expected
+        ok = check_output(expected, text, calls, finish)
         ok &= usage["completion_tokens"] > 0 and usage["prompt_tokens"] > 0
         if dgpp:
             ok &= type(hit) is int and 0 <= hit <= usage["prompt_tokens"]
@@ -95,11 +105,13 @@ def record(post, model, family, *, draft=None, cached=False):
             ok &= bool(tokens) and all(math.isfinite(t["logprob"]) for t in tokens)
             ok &= b"".join(bytes(t["bytes"]) for t in tokens) == text.encode()
         rows.append(dict(name=name, passed=ok, text=text, calls=calls, finish=finish,
+                         check="structure" if expected is None else "answer",
+                         task_ok=None if expected is None else ok,
                          answer_key=expected, prompt=prompt,
                          prompt_tokens=usage["prompt_tokens"], cached_tokens=hit,
                          generated_tokens=usage["completion_tokens"],
                          pieces=[t["bytes"] for t in tokens], logprobs=[t["logprob"] for t in tokens]))
-    return dict(model=model, family=family, draft=draft, cached=cached, rows=rows)
+    return dict(model=model, family=family, draft=draft, cached=cached, rows=rows, tasks=task_summary(rows))
 
 
 SAMPLE_PREFIXES = ("One two three", "The first item is", "Hmm. Hmm. Hmm.", "结果是")
@@ -143,7 +155,7 @@ def compare(a, b):
     if (a["family"], a["model"]) != (b["family"], b["model"]):
         raise ValueError("compare two launches of the same model and family")
     results = []
-    for left, right in zip(a["rows"], b["rows"]):
+    for left, right, (_, prompt, expected) in zip(a["rows"], b["rows"], cases()):
         differences = [k for k in ("prompt", "answer_key", "prompt_tokens", "generated_tokens", "text", "calls", "finish", "pieces")
                        if left[k] != right[k]]
         lp, rp = left["logprobs"], right["logprobs"]
@@ -155,10 +167,14 @@ def compare(a, b):
         first = next((i for i, (x, y) in enumerate(zip(left["pieces"], right["pieces"])) if x != y), None)
         if first is None and len(left["pieces"]) != len(right["pieces"]):
             first = min(len(left["pieces"]), len(right["pieces"]))
-        results.append(dict(name=left["name"], task_ok=left["passed"] is True and right["passed"] is True,
+        # Recheck the actual responses, including reports that predate the scope fields.
+        ok = all(r["passed"] is True and r["prompt"] == prompt and r["answer_key"] == expected
+                 and check_output(expected, r["text"], r["calls"], r["finish"]) for r in (left, right))
+        results.append(dict(name=left["name"], check="structure" if expected is None else "answer",
+                            check_passed=ok, task_ok=None if expected is None else ok,
                             differences=differences, first_piece_difference=first))
-    passed = all(r["task_ok"] and not r["differences"] for r in results)
-    report = {"passed": passed, "cases": results,
+    passed = all(r["check_passed"] and not r["differences"] for r in results)
+    report = {"passed": passed, "cases": results, "tasks": task_summary(results),
               "scope": "public_token_bytes_and_scores" if a["family"] in ("deepseek", "ergo") else "response_only"}
     if "sampled" in a or "sampled" in b:
         left, right = a.get("sampled", []), b.get("sampled", [])
@@ -172,16 +188,23 @@ def compare(a, b):
                     continue
                 check_sampled_scores(row["tokens"], row["scores"])
         positions = changed = 0
+        prefixes, differing = set(), set()
         for x, y in zip(left, right):
             if not x["scores"] or not y["scores"]:
                 unscored.append(dict(prefix=x["prefix"], seed=x["seed"]))
                 continue
             for i, (p, q) in enumerate(zip(x["scores"], y["scores"])):
+                # A seed changes the draw, not the input to the next-token distribution.
+                key = (x["prefix"], tuple(x["tokens"][:i]))
+                prefixes.add(key)
                 positions += 1
-                changed += p != q
+                if p != q:
+                    differing.add(key)
+                    changed += 1
                 if x["tokens"][i] != y["tokens"][i]:
                     break
-        report.update(sampled_positions=positions, changed_top5=changed, unscored=unscored)
+        report.update(sampled_positions=positions, distinct_prefixes=len(prefixes),
+                      changed_top5=changed, changed_prefixes=len(differing), unscored=unscored)
         report["passed"] &= changed == 0 and not unscored
     return report
 
