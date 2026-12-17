@@ -82,6 +82,9 @@ create_rank_container() {
   if [[ "$cname" == ergo-* || "$cname" == dsv41-* || "$alias" == ergo-* || "$alias" == deepseek-v41-* ]]; then
     extra_env+=" -e NCCL_NET_MERGE_LEVEL=LOC -e NCCL_IB_EXTENDED_IPV4_GIDS=1 -e NCCL_IB_PRESERVE_PCI_DOMAIN=1"
   fi
+  if [[ "$cname" == dsv41-* && "${DGPP_ENGRAM_RAM_CACHE_MIB:-}" == auto ]]; then
+    extra_env+=" -e DGPP_ENGRAM_RAM_CACHE_MIB=auto"
+  fi
 
   # Safety check: refuse to overwrite an actively running container.
   local cmd
