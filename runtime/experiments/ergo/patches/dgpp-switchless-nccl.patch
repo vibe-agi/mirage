@@ -27874,6 +27874,94 @@ index b6412033..f5f58a22 100644
    uint8_t* slab_ = nullptr;
    BusSlabLayout layout_{};
  };
+diff --git a/src/sample/sampler.hpp b/src/sample/sampler.hpp
+index 2580c87c..22b8f2ce 100644
+--- a/src/sample/sampler.hpp
++++ b/src/sample/sampler.hpp
+@@ -861,6 +861,22 @@ inline PrefixSupport resolve_support(const std::vector<Candidate>& sorted_prefix
+   return out;
+ }
+
++// A fallback changes how the token is drawn, not the distribution reported
++// to the caller. Score both the selected token and alternatives under P.
++inline Result pure_result(const std::vector<Candidate>& sorted, size_t chosen,
++                          const Params& p, double normalizer) {
++  const float lse = static_cast<float>(normalizer);
++  Result out;
++  out.token = sorted[chosen].id;
++  out.logprob = sorted[chosen].logit / p.temperature - lse;
++  const int n = std::min<int>(p.logprobs, static_cast<int>(sorted.size()));
++  for (int i = 0; i < n; ++i) {
++    const auto& c = sorted[static_cast<size_t>(i)];
++    out.top_logprobs.emplace_back(c.id, c.logit / p.temperature - lse);
++  }
++  return out;
++}
++
+ // Attempts an EXACT stochastic decision from the canonical global top-k
+ // prefix plus the fold normalizer of the complete temperature-scaled
+ // distribution (merge_logsumexp over the per-slice values in rank order).
+@@ -952,15 +968,7 @@ inline PrefixDecision sample_from_prefix(
+     chosen = last_positive;          // the selector's rounding guard
+   }
+   ++rng.counter;
+-  const float lse = static_cast<float>(global_scaled_logsumexp);
+-  decision.result.token = sorted_prefix[chosen].id;
+-  decision.result.logprob = scaled_at(chosen) - lse;
+-  const int n = std::min<int>(p.logprobs, static_cast<int>(held));
+-  for (int j = 0; j < n; ++j) {
+-    decision.result.top_logprobs.emplace_back(
+-        sorted_prefix[static_cast<size_t>(j)].id,
+-        scaled_at(static_cast<size_t>(j)) - lse);
+-  }
++  decision.result = pure_result(sorted_prefix, chosen, p, global_scaled_logsumexp);
+   decision.resolved = true;
+   return decision;
+ }
+@@ -1018,6 +1026,7 @@ inline SpecPrefixDecision spec_accept_from_prefix(
+   // Pure temperature sampling.
+   const size_t held = sorted_prefix.size();
+   const bool complete = held == static_cast<size_t>(vocab_size);
++  if (!complete && p.logprobs > static_cast<int>(held)) return decision;
+   const auto scaled_at = [&](size_t i) {
+     return sorted_prefix[i].logit / p.temperature;
+   };
+@@ -1057,12 +1066,10 @@ inline SpecPrefixDecision spec_accept_from_prefix(
+   const Rng entry = rng;
+   const double u1 = uniform01(rng);
+   ++rng.counter;
+-  const float lse = static_cast<float>(global_scaled_logsumexp);
+   if (ratio ? (p_draft > u1 * q_draft) : (p_draft > u1)) {
+     decision.resolved = true;
+     decision.accepted = true;
+-    decision.result.token = draft;
+-    decision.result.logprob = scaled_at(j) - lse;
++    decision.result = pure_result(sorted_prefix, j, p, global_scaled_logsumexp);
+     return decision;
+   }
+   const double u2 = uniform01(rng);
+@@ -1095,8 +1102,7 @@ inline SpecPrefixDecision spec_accept_from_prefix(
+   if (chosen == held)
+     throw std::logic_error("glm_sample: the residual has no candidate");
+   decision.resolved = true;
+-  decision.result.token = sorted_prefix[chosen].id;
+-  decision.result.logprob = scaled_at(chosen) - lse;
++  decision.result = pure_result(sorted_prefix, chosen, p, global_scaled_logsumexp);
+   return decision;
+ }
+
+@@ -1612,10 +1618,7 @@ inline Result block_residual_complete(const float* adjusted, int vocab, double n
+   if (chosen == held) chosen = last;
+   if (chosen == held) throw std::logic_error("block_residual: the residual has no candidate");
+   ++rng.counter;
+-  Result out;
+-  out.token = sorted[chosen].id;
+-  out.logprob = sorted[chosen].logit / p.temperature - static_cast<float>(normalizer);
+-  return out;
++  return pure_result(sorted, chosen, p, normalizer);
+ }
+
+ }  // namespace dgpp::sample
 diff --git a/src/sched/disk_cache.cpp b/src/sched/disk_cache.cpp
 index df3d1c3d..d70fa823 100644
 --- a/src/sched/disk_cache.cpp
@@ -39535,6 +39623,47 @@ index 00000000..0bde8151
 +    require(!wire_refusal(dgpp::serve::encode_journal_settings(bad_d)).empty(),
 +            "wire decode rejects msdec > 1");
 +  }
++}
+diff --git a/tests/unit/sampler_test.cpp b/tests/unit/sampler_test.cpp
+index f58408e0..5e0e5355 100644
+--- a/tests/unit/sampler_test.cpp
++++ b/tests/unit/sampler_test.cpp
+@@ -1475,3 +1475,36 @@ DGPP_TEST(spec_accept_without_a_proposal_is_the_deterministic_rule) {
+     require(a.counter == b.counter && a.counter == c.counter, "the same draws");
+   }
+ }
++
++DGPP_TEST(spec_fallback_reports_target_scores_without_changing_the_draw) {
++  const std::vector<float> logits{1.0f, 3.25f, 2.5f, 1.25f, -0.5f, 0.5f};
++  const int n = static_cast<int>(logits.size());
++  Params p;
++  p.temperature = 0.9f;
++  p.top_p = 1.0f;
++  p.logprobs = 5;
++  Params quiet = p;
++  quiet.logprobs = 0;
++  const double lse = sharded_scaled_logsumexp(logits.data(), vocab_layout(n, 2), p.temperature);
++  bool accepted = false, rejected = false;
++  for (uint64_t seed = 0; seed < 64; ++seed) {
++    Rng a{seed, 0}, b = a, ref = a;
++    const Result oracle = dgpp::sample::sample_complete_logits(logits.data(), n, lse, p, ref);
++    const auto x = dgpp::sample::spec_accept_complete(logits.data(), n, lse, 1, p, a);
++    const auto y = dgpp::sample::spec_accept_complete(logits.data(), n, lse, 1, quiet, b);
++    accepted |= x.accepted;
++    rejected |= !x.accepted;
++    require(x.accepted == y.accepted && x.result.token == y.result.token &&
++                x.result.logprob == y.result.logprob && a.counter == b.counter,
++            "ordinary fallback changed the draw");
++    require(x.result.top_logprobs == oracle.top_logprobs && y.result.top_logprobs.empty(),
++            "ordinary fallback must report target scores");
++    const auto r = dgpp::sample::block_residual_complete(logits.data(), n, lse, 0.75, 1, nullptr, p, a);
++    const auto s = dgpp::sample::block_residual_complete(logits.data(), n, lse, 0.75, 1, nullptr, quiet, b);
++    require(r.token == s.token && r.logprob == s.logprob && a.counter == b.counter,
++            "block fallback changed the draw");
++    require(r.top_logprobs == oracle.top_logprobs && s.top_logprobs.empty(),
++            "report the target, including the rejected draft, not residual scores");
++  }
++  require(accepted && rejected, "exercise acceptance and rejection");
 +}
 diff --git a/tests/unit/suffix_memory_test.cpp b/tests/unit/suffix_memory_test.cpp
 new file mode 100644
