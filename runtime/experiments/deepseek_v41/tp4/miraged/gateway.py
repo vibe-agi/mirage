@@ -47,6 +47,7 @@ from .expert_memory import ExpertMemoryStore
 MAX_REQ_BODY_BYTES = 64 * 1024 * 1024  # 64 MiB (supports base64 images & 1M-context payloads)
 UPSTREAM_TIMEOUT_S = 1800.0            # 30 min (supports deep 1M-context prefills)
 SSE_KEEPALIVE_S = 15.0                 # Emit keepalive & check client disconnect every 15s during silence
+STREAM_PROGRESS_S = 60.0              # Parsed Anthropic events during long translated prefills
 _LOOP_GUARD_ENABLED = os.environ.get("MIRAGE_LOOP_GUARD", "1").strip().lower() not in ("0", "false", "off", "no")
 
 _HOP_BY_HOP = frozenset({
@@ -135,6 +136,56 @@ def _extract_sampling_params(req_json: dict[str, Any] | None) -> dict[str, Any]:
         if val is not None:
             out[key] = val
     return out
+
+
+class _ClientDisconnected(Exception):
+    """Downstream has gone away while the inference server is still working."""
+
+
+def _client_disconnected(client: socket.socket) -> bool:
+    try:
+        readable, _, _ = select.select([client], [], [], 0)
+        return bool(readable) and client.recv(1, socket.MSG_PEEK) == b""
+    except OSError:
+        return True
+
+
+def _inference_response(conn: http.client.HTTPConnection, client: socket.socket):
+    """Cancel an upstream blocked in getresponse() or a buffered body read.
+
+    Keep the original socket since HTTPConnection detaches it for Connection:
+    close. A timeout on the response's buffered reader would poison later reads.
+    """
+    upstream = conn.sock
+    done = threading.Event()
+    aborted = threading.Event()
+
+    def watch() -> None:
+        while not done.wait(0.25):
+            if _client_disconnected(client):
+                aborted.set()
+                if upstream is not None:
+                    try:
+                        upstream.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                return
+
+    watcher = threading.Thread(target=watch, name="gw-client-watch", daemon=True)
+    watcher.start()
+    resp = None
+    try:
+        resp = conn.getresponse()
+        if resp.status < 400 and "text/event-stream" in (resp.getheader("Content-Type") or "").lower():
+            return resp, None  # The streaming reader takes over disconnect detection.
+        return resp, resp.read()
+    finally:
+        done.set()
+        watcher.join()
+        if aborted.is_set():
+            if resp is not None:
+                resp.close()
+            raise _ClientDisconnected("client disconnected while waiting for inference")
 
 
 class _RepetitionGuard:
@@ -1256,7 +1307,10 @@ def make_gateway_server(
             try:
                 conn = http.client.HTTPConnection(gw.upstream_host, gw.upstream_port, timeout=UPSTREAM_TIMEOUT_S)
                 conn.request(method, up_path, body=up_body if method == "POST" else None, headers=fwd_headers)
-                resp = conn.getresponse()
+                if is_inference:
+                    resp, buffered_body = _inference_response(conn, self.connection)
+                else:
+                    resp, buffered_body = conn.getresponse(), None
                 up_status = resp.status
 
                 # Automatic zero-config fallback if upstream (e.g. dgpp-serve) does not expose /v1/messages
@@ -1267,14 +1321,13 @@ def make_gateway_server(
                     and req_json is not None
                     and up_status == 404
                 ):
-                    resp.read()
                     conn.close()
                     translate_anthropic = True
                     up_path, up_body = _build_upstream_payload(True)
                     fwd_headers["Content-Length"] = str(len(up_body))
                     conn = http.client.HTTPConnection(gw.upstream_host, gw.upstream_port, timeout=UPSTREAM_TIMEOUT_S)
                     conn.request("POST", up_path, body=up_body, headers=fwd_headers)
-                    resp = conn.getresponse()
+                    resp, buffered_body = _inference_response(conn, self.connection)
                     up_status = resp.status
                 elif (
                     method == "POST"
@@ -1335,16 +1388,6 @@ def make_gateway_server(
                             return
                         self.wfile.write(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
 
-                    def _client_disconnected() -> bool:
-                        try:
-                            rlist, _, _ = select.select([self.connection], [], [], 0.0)
-                            if rlist:
-                                peek = self.connection.recv(1, socket.MSG_PEEK)
-                                return peek == b""
-                        except OSError:
-                            return True
-                        return False
-
                     # Dedicated reader thread avoids Python SocketIO permanent timeout poisoning
                     # ("cannot read from timed out object") while supporting zero-latency chunk
                     # forwarding, periodic SSE keepalives, and <=1s client-disconnect cancellation.
@@ -1380,10 +1423,18 @@ def make_gateway_server(
                     reader_t = threading.Thread(target=_read_upstream, name="gw-sse-reader", daemon=True)
                     reader_t.start()
                     last_activity = gw._perf()
+                    next_progress = last_activity + STREAM_PROGRESS_S
                     poll_s = max(0.02, min(SSE_KEEPALIVE_S, 1.0))
 
                     try:
                         while True:
+                            # Upstream comments can arrive continuously. Schedule
+                            # protocol progress independently of socket activity.
+                            if adapter is not None and tracker.t_first_token is None and gw._perf() >= next_progress:
+                                for event in adapter.prefill_progress():
+                                    _write_chunk(event)  # Never charge progress as model output.
+                                self.wfile.flush()
+                                next_progress = gw._perf() + STREAM_PROGRESS_S
                             try:
                                 kind, item = chunk_q.get(timeout=poll_s)
                             except queue.Empty:
@@ -1403,7 +1454,7 @@ def make_gateway_server(
                                     except OSError:
                                         pass
                                     break
-                                if _client_disconnected():
+                                if _client_disconnected(self.connection):
                                     raise BrokenPipeError("client closed socket during prefill/wait")
                                 if now_p - last_activity >= SSE_KEEPALIVE_S:
                                     keepalive = (
@@ -1527,7 +1578,7 @@ def make_gateway_server(
                         resp_text = tracker.response_text
                         reasoning_chars = tracker.reasoning_chars
                 else:
-                    raw_body = resp.read()
+                    raw_body = buffered_body if buffered_body is not None else resp.read()
                     if method == "GET" and endpoint == "/v1/models" and up_status == 200 and raw_body:
                         try:
                             jmodels = json.loads(raw_body.decode("utf-8", errors="replace"))
@@ -1589,6 +1640,8 @@ def make_gateway_server(
                             raw_body = json.dumps(anth_err, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                             up_ctype = "application/json; charset=utf-8"
 
+                    if is_inference and _client_disconnected(self.connection):
+                        raise _ClientDisconnected("client disconnected before response delivery")
                     if is_inference:
                         _record_request_once()
                     self.send_response(up_status)
@@ -1605,6 +1658,10 @@ def make_gateway_server(
                     headers_sent = True
                     self.wfile.write(raw_body)
                     self.wfile.flush()
+            except _ClientDisconnected as exc:
+                self.close_connection = True
+                status_str = "client_abort"
+                err_msg = str(exc)
             except Exception as exc:
                 status_str = "upstream_error"
                 err_msg = str(exc)[:200]

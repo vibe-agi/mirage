@@ -894,6 +894,8 @@ def test_gateway_inactive_model_404_echo_alias_and_sse_keepalive(tmp_path: Path,
 
     seen: list[tuple[str, dict[str, Any]]] = []
     block_release = threading.Event()
+    waiting = threading.Event()
+    upstream_closed = threading.Event()
 
     class SlowUpstreamHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -917,6 +919,23 @@ def test_gateway_inactive_model_404_echo_alias_and_sse_keepalive(tmp_path: Path,
                 return
 
             mode = str((body.get("messages") or [{}])[-1].get("content") or "")
+            if mode in ("WAIT_HEADERS", "WAIT_BODY"):
+                if mode == "WAIT_BODY":
+                    self.send_response(200)
+                    self.send_header("Content-Length", "100")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(b"{")
+                waiting.set()
+                self.connection.settimeout(4)
+                try:
+                    if self.connection.recv(1) == b"":
+                        upstream_closed.set()
+                except ConnectionResetError:
+                    upstream_closed.set()
+                except TimeoutError:
+                    pass
+                return
             if body.get("stream"):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -924,6 +943,11 @@ def test_gateway_inactive_model_404_echo_alias_and_sse_keepalive(tmp_path: Path,
                 self.end_headers()
                 if "SLOW_KEEPALIVE" in mode:
                     time.sleep(0.22)
+                elif mode == "PING_ONLY":
+                    for _ in range(12):
+                        self.wfile.write(b": keep-alive\n\n")
+                        self.wfile.flush()
+                        time.sleep(0.02)
                 elif "HANG_UNTIL_CLOSE" in mode:
                     block_release.wait(timeout=5.0)
                     return
@@ -1037,6 +1061,43 @@ def test_gateway_inactive_model_404_echo_alias_and_sse_keepalive(tmp_path: Path,
         while gw.list_in_flight() and time.time() < deadline:
             time.sleep(0.03)
         assert gw.list_in_flight() == [], "disconnected streaming client must release gateway in_flight promptly"
+
+        # Native JSON fallbacks can spend the full prefill waiting for HTTP headers.
+        for mode, stream in (("WAIT_HEADERS", False), ("WAIT_BODY", False), ("WAIT_HEADERS", True)):
+            waiting.clear()
+            upstream_closed.clear()
+            conn = http.client.HTTPConnection("127.0.0.1", gw.listen_port, timeout=5)
+            body = {"model": "ergo", "stream": stream, "messages": [{"role": "user", "content": mode}]}
+            conn.request("POST", "/v1/messages", json.dumps(body),
+                         {"Content-Type": "application/json", "x-api-key": tok})
+            assert waiting.wait(2) and gw.list_in_flight()
+            conn.close()
+            assert upstream_closed.wait(2), (mode, stream)
+            deadline = time.monotonic() + 1
+            while time.monotonic() < deadline:
+                row = daemon.store.recent_requests(limit=1, tenant_id="ka-user")[0]
+                if not gw.list_in_flight() and row["status"] == "client_abort":
+                    break
+                time.sleep(0.01)
+            assert not gw.list_in_flight()
+            assert row["status"] == "client_abort" and row["decode_tok_s"] is None
+
+        # Upstream comments must not postpone protocol-level progress indefinitely.
+        monkeypatch.setattr(gw_mod, "STREAM_PROGRESS_S", 0.06)
+        for mode in ("SLOW_KEEPALIVE", "PING_ONLY"):
+            status, _, data = _post(gw.listen_port, "/v1/messages", {
+                "model": "ergo", "stream": True, "messages": [{"role": "user", "content": mode}],
+            }, tok)
+            events = [json.loads(s[6:]) for s in data.splitlines() if s.startswith(b"data: ")]
+            assert status == 200 and events[0]["type"] == "message_start"
+            assert sum(e["type"] == "message_start" for e in events) == 1
+            assert events[-1]["type"] == "message_stop"
+            deltas = [e for e in events if e["type"] == "message_delta"]
+            assert len(deltas) >= 3 and deltas[-1]["delta"]["stop_reason"] == "end_turn"
+            assert all(e["delta"]["stop_reason"] is None and e["usage"]["output_tokens"] == 0
+                       for e in deltas[:-1])
+            assert deltas[-1]["usage"]["output_tokens"] == 2
+            assert [e["delta"]["text"] for e in events if e["type"] == "content_block_delta"] == ["ok"]
     finally:
         block_release.set()
         gw_srv.shutdown()

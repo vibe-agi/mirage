@@ -526,6 +526,23 @@ class OpenAIToAnthropicStreamAdapter:
             },
         }))
 
+    def prefill_progress(self) -> list[bytes]:
+        """Keep one Anthropic message alive until actual content starts."""
+        if self._finished or self._finish_reason or self._next_block_idx or self._tool_slots:
+            return []
+        out: list[bytes] = []
+        if not self._started:
+            self._ensure_started(out)
+        else:
+            # Same empty progress update as the native frontend. No text,
+            # reasoning, tool block, stop reason or generated token.
+            out.append(_sse_event("message_delta", {
+                "type": "message_delta",
+                "delta": {"stop_reason": None, "stop_sequence": None},
+                "usage": {"output_tokens": 0},
+            }))
+        return out
+
     def _close_active_block(self, out: list[bytes]) -> None:
         if self._active_block_type is not None:
             if self._active_block_type == "thinking":
