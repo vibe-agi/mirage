@@ -13262,11 +13262,11 @@ index 1e962ed5..4277d529 100644
  // D2): the two projections in different formats — one fp8 (`payload` /
  // `scales`, a 128-row block grid or the re-blocked slice grid), one NVFP4
 diff --git a/src/kernels/sample_pick.cu b/src/kernels/sample_pick.cu
-index bbf8f27f..830390c1 100644
+index bbf8f27f..b9cd42ed 100644
 --- a/src/kernels/sample_pick.cu
 +++ b/src/kernels/sample_pick.cu
 @@ -632,6 +632,49 @@ __global__ void __launch_bounds__(kLocalThreads) sample_local_kernel(
- 
+
      // 2. The exact local top-k (sample::local_topk) over the PRESENT
      //    ids (a masked id's key is 0 and it is never listed).
 +    //    Fast path for candidates == 1 (e.g. K=1+lse draft pick): single-pass
@@ -13323,10 +13323,36 @@ index bbf8f27f..830390c1 100644
    }
    if (row == 0 && tid == 0)
      encode_digits(table + static_cast<size_t>(rows) * row_slots +
-@@ -1396,6 +1440,72 @@ __global__ void __launch_bounds__(kVerdictThreads) sample_verdict_kernel(
+@@ -1190,6 +1234,7 @@ __device__ inline Decision spec_decide_prefix(
+     return d;
+   }
+   const bool complete = held == vocab_size;
++  if (!complete && top != nullptr && top->N > held) return d;
+   int j = held;
+   if (!draft_excluded)
+     for (int i = 0; i < held; ++i)
+@@ -1223,6 +1268,8 @@ __device__ inline Decision spec_decide_prefix(
+     d.accepted = true;
+     d.token = draft;
+     d.logprob = __fsub_rn(__fdiv_rn(logit[j], T), lse);
++    if (top != nullptr)
++      report_top(logit, id, held, T, lse, top->N, top->ids, top->lps, top->count);
+     return d;
+   }
+   const double u2 = uniform01(s.seed, *counter);
+@@ -1255,6 +1302,8 @@ __device__ inline Decision spec_decide_prefix(
+   d.resolved = true;
+   d.token = id[chosen];
+   d.logprob = __fsub_rn(__fdiv_rn(logit[chosen], T), lse);
++  if (top != nullptr)
++    report_top(logit, id, held, T, lse, top->N, top->ids, top->lps, top->count);
+   return d;
+ }
+
+@@ -1396,6 +1445,72 @@ __global__ void __launch_bounds__(kVerdictThreads) sample_verdict_kernel(
      }
    }
- 
+
 +  // Fast path for plain greedy requests (temperature <= 0, no logprobs, no
 +  // penalties, no bias, unconstrained): sample_local_kernel placed each rank's
 +  // canonical argmax in slot j == 0 and empties in j >= 1, and normalizer LSE
