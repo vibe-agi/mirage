@@ -511,8 +511,8 @@ class EvolutionEngine:
         candidate_drafter_id: str,
         candidate_sha: str,
         baseline_sha: str,
-        target_bit_identical: bool,
-        rank_identical: bool,
+        target_bit_identical: bool | None,
+        rank_identical: bool | None,
         drafter_reserve_bytes: int,
         pinned_reserve_bytes: int,
         heldout_net_gain_pct: float,
@@ -527,9 +527,11 @@ class EvolutionEngine:
         if run is None:
             raise EvolutionError(f"evolution run not found: {run_id}", status_code=404)
         cand = self.models.get_artifact(candidate_drafter_id)
-        if cand is not None and cand["acceptance_status"] == "invalidated":
+        if not cand or not candidate_sha or cand.get("sha256") != candidate_sha:
+            raise EvolutionError("candidate artifact does not match the replay evidence", status_code=409)
+        if cand["acceptance_status"] == "invalidated":
             raise EvolutionError(f"candidate drafter {candidate_drafter_id} is invalidated/locked out", status_code=409)
-        if cand is not None and run["adapter_scope"] == "tenant_adapter":
+        if run["adapter_scope"] == "tenant_adapter":
             if cand.get("owner_tenant_id") and cand["owner_tenant_id"] != run["tenant_id"]:
                 raise EvolutionError(
                     f"tenant isolation violation: artifact owned by {cand['owner_tenant_id']}, run belongs to {run['tenant_id']}",
@@ -540,17 +542,32 @@ class EvolutionEngine:
         min_gain = float(policy["min_net_gain_pct"])
         max_drop = float(policy["max_general_drop_pct"])
 
+        if not all(math.isfinite(v) for v in (heldout_net_gain_pct, heldout_se_pct, *general_slice_deltas_pct.values())):
+            raise EvolutionError("non-finite replay metrics")
+        if heldout_se_pct < 0 or min(drafter_reserve_bytes, pinned_reserve_bytes) < 0:
+            raise EvolutionError("negative standard error or reserve")
         lower_bound = float(heldout_net_gain_pct) - 2.0 * float(heldout_se_pct)
         worst_slice = min(general_slice_deltas_pct.items(), key=lambda kv: kv[1]) if general_slice_deltas_pct else ("none", 0.0)
         reserve_ok = int(drafter_reserve_bytes) <= int(pinned_reserve_bytes)
         gain_ok = float(heldout_net_gain_pct) >= min_gain and lower_bound > 0.0
         general_ok = bool(general_slice_deltas_pct) and all(v >= -max_drop for v in general_slice_deltas_pct.values())
-        correctness_ok = bool(target_bit_identical) and bool(rank_identical)
+
+        def identity(value: bool | None) -> str:
+            if value is True:
+                return "PASS"
+            return "FAIL" if value is False else "INCONCLUSIVE"
+
+        measured = (
+            eval_mode not in ("offline_rehearsal", "override")
+            and bool(baseline_sha) and heldout_anchors >= 2
+            and type(target_bit_identical) is bool and type(rank_identical) is bool
+        )
+        correctness_ok = target_bit_identical is True and rank_identical is True
 
         sub_gates = {
             "eval_mode": str(eval_mode or "direct"),
-            "target_bit_identity": {"status": "PASS" if target_bit_identical else "FAIL"},
-            "rank_identity": {"status": "PASS" if rank_identical else "FAIL"},
+            "target_bit_identity": {"status": identity(target_bit_identical)},
+            "rank_identity": {"status": identity(rank_identical)},
             "rule_h_reserve": {"status": "PASS" if reserve_ok else "FAIL", "bytes": drafter_reserve_bytes, "pinned_bytes": pinned_reserve_bytes},
             "recent_heldout_gain": {
                 "status": "PASS" if gain_ok else "FAIL",
@@ -568,8 +585,13 @@ class EvolutionEngine:
                 "bar_max_drop_pct": max_drop,
             },
         }
-        all_pass = correctness_ok and reserve_ok and gain_ok and general_ok
-        verdict = "KEEP" if all_pass else ("FAILED" if not (correctness_ok and reserve_ok) else "NOTHING")
+        all_pass = measured and correctness_ok and reserve_ok and gain_ok and general_ok
+        if target_bit_identical is False or rank_identical is False or not reserve_ok:
+            verdict = "FAILED"
+        elif not measured:
+            verdict = "INCONCLUSIVE"
+        else:
+            verdict = "KEEP" if all_pass else "NOTHING"
 
         gate = self.gates.record_verdict(
             recipe_id=run["recipe_id"],
@@ -588,14 +610,15 @@ class EvolutionEngine:
                 "worst_general_delta_pct": round(worst_slice[1], 3),
             },
             clock_valid=True,
-            twin_verified=True,
+            twin_verified=measured and correctness_ok,
             evidence_path=evidence_path,
             job_id=run.get("job_id"),
             actor=actor,
         )
 
         now = self._clock()
-        next_state = "awaiting_approval" if all_pass else "rejected"
+        promotable = all_pass and gate["verdict"] == "KEEP"
+        next_state = "awaiting_approval" if promotable else "rejected"
         with self.store.tx() as conn:
             conn.execute(
                 """UPDATE evo_runs
@@ -605,7 +628,7 @@ class EvolutionEngine:
                 (
                     candidate_drafter_id, next_state, int(heldout_anchors),
                     json.dumps(sub_gates, sort_keys=True), gate["gate_id"],
-                    now, None if all_pass else now, run_id,
+                    now, None if promotable else now, run_id,
                 ),
             )
         updated = self.get_run(run_id)
@@ -633,6 +656,10 @@ class EvolutionEngine:
         cand = self.models.get_artifact(run["candidate_drafter_id"])
         if cand is None or cand["acceptance_status"] == "invalidated":
             raise EvolutionError(f"candidate drafter {run['candidate_drafter_id']} is missing or invalidated", status_code=409)
+        gate = self.gates.get(run["gate_id"])
+        if (not gate or gate["candidate_sha"] != cand.get("sha256")
+                or gate["recipe_id"] != run["recipe_id"] or gate["tenant_id"] != run["tenant_id"]):
+            raise EvolutionError("candidate no longer matches the replay evidence", status_code=409)
 
         policy = self.get_policy(tenant_id=run["tenant_id"])
         if auto_policy and policy["require_manual_approval"]:

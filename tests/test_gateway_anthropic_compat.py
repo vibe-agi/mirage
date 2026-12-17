@@ -1480,7 +1480,7 @@ def test_nvme_kv_scanner_detects_direct_and_nested_dsv41_bindings(tmp_path: Path
 
 
 def test_dsv41_generation_config_and_repetition_guard(tmp_path: Path):
-    from miraged.gateway import _DSV41_DEFAULT_PRESENCE_PENALTY, _RepetitionGuard
+    from miraged.gateway import _RepetitionGuard
 
     deploy_dir = Path(__file__).resolve().parents[1] / "runtime" / "experiments" / "ergo" / "deploy"
     gen_cfg = json.loads((deploy_dir / "dsv41_1214_uncensored_generation_config.json").read_text(encoding="utf-8"))
@@ -1547,7 +1547,7 @@ def test_dsv41_generation_config_and_repetition_guard(tmp_path: Path):
     assert "event: message_stop" in closed
     assert ad.force_finish("length") == []
 
-    # End-to-end gateway test: presence_penalty injection + streaming loop guard + trace metadata.
+    # End-to-end gateway test: sampling preservation + streaming loop guard + trace metadata.
     seen_bodies: list[tuple[str, dict[str, Any]]] = []
     sent_chunks: dict[str, int] = {"anth": 0, "oai": 0}
     upstream_aborted = {"anth": False, "oai": False}
@@ -1664,10 +1664,15 @@ def test_dsv41_generation_config_and_repetition_guard(tmp_path: Path):
         tok = "sk-mirage-loopguard-test"
         daemon.tenants.register_tenant(tenant_id="t-loop", label="Loop User", raw_token=tok, learning_mode="shared")
 
-        # 1. Omitted temperature -> presence_penalty injected for dsv41-1214-uncensored.
+        # 1. Both wire protocols must preserve the model's sampling defaults.
         c, _, _ = _post(gw_srv.server_address[1], "/v1/messages", {"model": "deepseek-v41-flash-1214-uncensored", "messages": [{"role": "user", "content": "hi"}]}, tok)
         assert c == 200
-        assert seen_bodies[-1][1].get("presence_penalty") == _DSV41_DEFAULT_PRESENCE_PENALTY
+        assert "presence_penalty" not in seen_bodies[-1][1]
+        c, _, _ = _post(gw_srv.server_address[1], "/v1/chat/completions", {
+            "model": "deepseek-v41-flash-1214-uncensored", "temperature": 0.9,
+            "messages": [{"role": "user", "content": "hi"}],
+        }, tok)
+        assert c == 200 and "presence_penalty" not in seen_bodies[-1][1]
 
         # 2. Explicit temperature=0 -> presence_penalty NOT injected (greedy preserved).
         c, _, _ = _post(gw_srv.server_address[1], "/v1/messages", {"model": "deepseek-v41-flash-1214-uncensored", "temperature": 0, "messages": [{"role": "user", "content": "hi"}]}, tok)

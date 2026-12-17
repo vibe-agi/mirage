@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
+import runpy
 import struct
 import sys
 import tempfile
@@ -256,3 +258,44 @@ def test_verification_gate_and_iron_invariants():
     assert verify_speed_monotonic(100.0, 99.5).passed is False
     assert verify_cluster_health([{"mem_avail_gib": 7.9, "temp_c": 60.0}]).passed is False
     assert verify_cluster_health([{"mem_avail_gib": 10.0, "temp_c": 90.0}]).passed is False
+
+
+def test_unusable_results_never_establish_equal_outputs():
+    assert not verify_greedy_parity([], []).passed
+    assert not verify_greedy_parity([7], [7], baseline_logprobs=[], candidate_logprobs=[]).passed
+    assert not verify_passkey("123", "The answer is 1234").passed
+    assert not verify_t99_parity({"bad": -1.0}).passed
+    for bad in (float("nan"), float("inf"), -float("inf")):
+        assert not verify_t99_parity({"a": 0, "b": bad}).passed
+        assert not verify_greedy_parity([7], [7], baseline_logprobs=[bad], candidate_logprobs=[bad]).passed
+        assert not verify_speed_monotonic(1, bad).passed
+        assert not verify_cluster_health([{"mem_avail_gib": 12, "temp_c": 60},
+                                          {"mem_avail_gib": 12, "temp_c": bad}]).passed
+
+
+def test_inference_comparison_requires_task_and_distribution_evidence():
+    probe = runpy.run_path(str(ROOT / "scripts/verify_inference.py"))
+    compare = probe["compare"]
+    gold = {prompt: value for _, prompt, value in probe["cases"]()}
+
+    def post(req):
+        assert req["prefix_cache"] is False
+        expected = gold[req["messages"][0]["content"]]
+        tool = isinstance(expected, dict)
+        text = "" if tool else expected or "def fib(n):\n a,b=0,1\n for _ in range(n): a,b=b,a+b\n return a"
+        calls = [{"function": {"name": "read_row", "arguments": '{"row":804}'}}] if tool else []
+        pieces = [{"bytes": list(text.encode()), "logprob": -0.2}] if text else []
+        return {"usage": {"completion_tokens": 3, "prompt_tokens": 20, "prompt_tokens_details": {"cached_tokens": 0}},
+                "choices": [{"message": {"content": text, "tool_calls": calls},
+                             "finish_reason": "tool_calls" if tool else "stop", "logprobs": {"content": pieces}}]}
+
+    base = probe["record"](post, "fixture", "deepseek")
+    assert compare(base, base)["passed"]
+    for key, value in (("logprobs", [-0.3]), ("logprobs", []), ("finish", "length"), ("passed", False)):
+        candidate = copy.deepcopy(base)
+        candidate["rows"][0][key] = value
+        assert not compare(base, candidate)["passed"]
+    base["rows"][0]["passed"] = False
+    assert not compare(base, base)["passed"]  # identical wrong answers
+    with pytest.raises(ValueError):
+        compare(base, {**base, "rows": []})

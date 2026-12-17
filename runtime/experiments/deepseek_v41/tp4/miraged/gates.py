@@ -25,6 +25,27 @@ class GateError(ValueError):
         self.status_code = status_code
 
 
+def _evidence_error(suite: str, checks: dict[str, Any]) -> str:
+    if not isinstance(checks, dict) or not (checks.keys() - {"eval_mode"}):
+        return "no measured sub-gates"
+    if checks.get("eval_mode") in ("offline_rehearsal", "override"):
+        return "rehearsal or override is not promotion evidence"
+    if suite == "drafter_paired_replay":
+        needed = {"target_bit_identity", "rank_identity", "rule_h_reserve",
+                  "recent_heldout_gain", "general_guardrail"}
+        if not needed.issubset(checks):
+            return "incomplete paired replay"
+    elif not {"target_bit_identity", "greedy_parity", "t99_parity"}.intersection(checks):
+        return "missing target correctness result"
+    for name, value in checks.items():
+        if name == "eval_mode":
+            continue
+        status = value.get("status") if isinstance(value, dict) else value
+        if status not in ("PASS", "KEEP"):
+            return f"sub-gate '{name}' is {status}"
+    return ""
+
+
 def _decode_gate(row: dict[str, Any]) -> dict[str, Any]:
     out = dict(row)
     out["clock_valid"] = bool(out["clock_valid"])
@@ -66,8 +87,8 @@ class GateEngine:
         sub_gates: dict[str, Any],
         metrics: dict[str, Any] | None = None,
         t_ceil_mhz: int | None = None,
-        clock_valid: bool = True,
-        twin_verified: bool = True,
+        clock_valid: bool = False,
+        twin_verified: bool = False,
         evidence_path: str | None = None,
         job_id: str | None = None,
         gate_id: str | None = None,
@@ -81,7 +102,15 @@ class GateEngine:
         if t_ceil_mhz is not None and not (T_CEIL_MIN_MHZ <= int(t_ceil_mhz) <= T_CEIL_MAX_MHZ):
             raise GateError(f"t_ceil_mhz {t_ceil_mhz} out of valid range [{T_CEIL_MIN_MHZ}, {T_CEIL_MAX_MHZ}]")
 
-        effective_verdict = "INCONCLUSIVE" if (not clock_valid and verdict in PROMOTABLE_VERDICTS) else verdict
+        clock_valid = clock_valid is True
+        twin_verified = twin_verified is True
+        effective_verdict = verdict
+        if verdict in PROMOTABLE_VERDICTS and (
+            not clock_valid or not twin_verified or not recipe_id or
+            any(not s or s == "unknown" for s in (candidate_sha, baseline_sha)) or
+            _evidence_error(gate_suite, sub_gates)
+        ):
+            effective_verdict = "INCONCLUSIVE"
         gid = gate_id or new_id("gate")
         now = self._clock()
         with self.store.tx() as conn:
@@ -153,10 +182,9 @@ class GateEngine:
             return False, "clock validity failed"
         if require_twin and not rec["twin_verified"]:
             return False, "local twin re-analysis equality not verified"
-        for name, val in (rec.get("sub_gates") or {}).items():
-            status = val.get("status") if isinstance(val, dict) else str(val)
-            if status in ("FAIL", "INCONCLUSIVE", "ABORTED"):
-                return False, f"sub-gate '{name}' is {status}"
+        reason = _evidence_error(rec["gate_suite"], rec.get("sub_gates") or {})
+        if reason:
+            return False, reason
         if require_approval and not rec.get("approved_by"):
             return False, "explicit operator approval required before promotion"
         return True, "promotable"

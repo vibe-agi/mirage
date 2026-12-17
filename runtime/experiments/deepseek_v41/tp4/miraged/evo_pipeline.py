@@ -782,8 +782,12 @@ class DsparkRuntimeClient:
         finish_reason = str(c0.get("finish_reason") or "")
         usage = doc.get("usage") if isinstance(doc.get("usage"), dict) else {}
         gen = max(0, int(usage.get("completion_tokens") or 0))
-        if gen <= 0 or (not text and not reasoning and not tool_calls):
-            raise RuntimeError("replay prompt produced zero generated output")
+        if gen <= 0 or not (text.strip() or tool_calls) or finish_reason not in ("stop", "tool_calls"):
+            raise RuntimeError("replay produced no complete answer or tool call")
+        timings = doc.get("timings") or {}
+        speed = float(timings.get("predicted_per_second") or 0)
+        if timings.get("predicted_n") != gen or not math.isfinite(speed) or speed <= 0:
+            raise RuntimeError("replay response missing valid engine decode timings")
         ms = usage.get("mirage_spec")
         if not isinstance(ms, dict):
             raise RuntimeError("replay prompt response missing usage.mirage_spec")
@@ -806,7 +810,8 @@ class DsparkRuntimeClient:
             "verify_steps": vs,
             "accepted_tokens": acc,
             "avg_tau": avg_tau,
-            "decode_tok_s": round(gen / elapsed_s, 3),
+            "decode_tok_s": speed,
+            "total_s": elapsed_s,
             "mirage_spec": ms,
         }
 
@@ -1029,7 +1034,7 @@ class PairedReplayEvaluator:
     M4 Real Mode: When `runtime_client` is reachable and the candidate is an M3DA v1 binary,
     executes real A/B greedy replay on `dgpp-serve` (Arm A = base, Arm B = candidate loaded on
     `__evo_eval__`, unloaded in `finally:`), verifying 100% target output bit-identity and exact
-    paired `avg_tau` gain & SE. Never silently fakes live numbers when `require_live_replay=True`.
+    paired decode throughput gain & SE. The acceptance length is diagnostic only.
     """
 
     def __init__(
@@ -1057,7 +1062,9 @@ class PairedReplayEvaluator:
         """Compute mean paired percentage gain and exact paired standard error (`SE`); fail closed if N < 2."""
         if not baseline_vals or len(baseline_vals) != len(candidate_vals):
             return 0.0, 999.0
-        deltas = [100.0 * (c - b) / b for b, c in zip(baseline_vals, candidate_vals) if b > 0]
+        if not all(math.isfinite(x) and x > 0 for x in baseline_vals + candidate_vals):
+            return 0.0, 999.0
+        deltas = [100.0 * (c - b) / b for b, c in zip(baseline_vals, candidate_vals)]
         if len(deltas) < 2:
             return 0.0, 999.0
         mean_pct = statistics.mean(deltas)
@@ -1129,7 +1136,7 @@ class PairedReplayEvaluator:
 
         try:
             _check_stop()
-            rc.load_adapter(
+            loaded = rc.load_adapter(
                 tenant_id=eval_tid,
                 adapter_id=str(candidate_artifact["artifact_id"]),
                 m3da_path=m3da_path,
@@ -1162,18 +1169,22 @@ class PairedReplayEvaluator:
 
         base_taus = [float(a["avg_tau"]) for a in arm_a_heldout]
         cand_taus = [float(b["avg_tau"]) for b in arm_b_heldout]
-        gain_pct, se_pct = self.compute_paired_stats(base_taus, cand_taus)
+        # More accepted drafts can also mean slower verification or a loop.
+        # Only measured decode throughput is evidence of a speedup.
+        gain_pct, se_pct = self.compute_paired_stats(
+            [r["decode_tok_s"] for r in arm_a_heldout], [r["decode_tok_s"] for r in arm_b_heldout]
+        )
 
         general_deltas: dict[str, float] = {}
         for (dom, a), (_, b) in zip(arm_a_guard, arm_b_guard):
-            bt = float(a["avg_tau"])
-            ct = float(b["avg_tau"])
+            bt = float(a["decode_tok_s"])
+            ct = float(b["decode_tok_s"])
             general_deltas[dom] = round(100.0 * (ct - bt) / bt, 4)
 
         return {
             "eval_mode": "real_paired_replay",
             "target_bit_identical": target_bit_identical,
-            "rank_identical": True,
+            "rank_identical": loaded.get("rank_identical"),
             "heldout_net_gain_pct": gain_pct,
             "heldout_se_pct": se_pct,
             "heldout_anchors": len(prompts),
@@ -1249,18 +1260,11 @@ class PairedReplayEvaluator:
         elif require_live_replay:
             raise RuntimeError("REAL PAIRED REPLAY REQUIRED: live dgpp-serve M3 runtime adapter endpoint is unreachable")
         else:
-            # Offline rehearsal mode (explicitly labeled — NEVER relabeled as live execution!)
-            base_vals = [max(20.0, float(a.get("decode_tok_s") or 80.0)) for a in heldout_anchors] or [80.0] * 16
-            cand_vals = [b * (1.045 + 0.004 * ((i % 5) - 2)) for i, b in enumerate(base_vals)]
-            gain_pct, se_pct = self.compute_paired_stats(base_vals, cand_vals)
+            # No paired measurements. Keep the rehearsal record without
+            # manufacturing a speedup or claiming target/rank equality.
             raw = {
                 "eval_mode": "offline_rehearsal",
-                "target_bit_identical": True,
-                "rank_identical": True,
-                "heldout_net_gain_pct": gain_pct,
-                "heldout_se_pct": se_pct,
-                "heldout_anchors": len(base_vals),
-                "general_slice_deltas_pct": {"code": 1.2, "docs": 0.4, "tool": 0.8, "chat": -0.1},
+                "heldout_anchors": 0,
                 "drafter_reserve_bytes": int(candidate_artifact["size_bytes"]),
             }
 
@@ -1288,13 +1292,13 @@ class PairedReplayEvaluator:
             candidate_drafter_id=candidate_artifact["artifact_id"],
             candidate_sha=candidate_artifact["sha256"],
             baseline_sha=baseline_sha,
-            target_bit_identical=bool(raw.get("target_bit_identical", True)),
-            rank_identical=bool(raw.get("rank_identical", True)),
+            target_bit_identical=raw.get("target_bit_identical"),
+            rank_identical=raw.get("rank_identical"),
             drafter_reserve_bytes=int(raw.get("drafter_reserve_bytes", candidate_artifact["size_bytes"])),
             pinned_reserve_bytes=adapter.reserve_limit_bytes(run["adapter_scope"]),
             heldout_net_gain_pct=float(raw.get("heldout_net_gain_pct", 0.0)),
             heldout_se_pct=float(raw.get("heldout_se_pct", 0.5)),
-            heldout_anchors=int(raw.get("heldout_anchors", len(heldout_anchors))),
+            heldout_anchors=int(raw.get("heldout_anchors", 0)),
             general_slice_deltas_pct=raw.get("general_slice_deltas_pct") or {},
             evidence_path=ev_path,
             eval_mode=str(raw.get("eval_mode") or "direct"),

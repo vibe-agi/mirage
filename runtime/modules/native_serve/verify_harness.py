@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+import math
+import re
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
 
@@ -21,12 +23,16 @@ def verify_t99_parity(
     name: str = "t99_parity",
 ) -> GateCheck:
     """Verify per-checkpoint max absolute error against tolerance (0.0 = bit-exact)."""
+    if not math.isfinite(tol) or tol < 0:
+        return GateCheck(name, False, "invalid error tolerance")
     if not checkpoints:
         return GateCheck(name, False, "no checkpoints recorded")
     worst_name = ""
     worst_err = -1.0
     for ckpt, err in checkpoints.items():
         val = float(err)
+        if not math.isfinite(val) or val < 0:
+            return GateCheck(name, False, f"invalid absolute error at {ckpt}")
         if val > worst_err:
             worst_err = val
             worst_name = ckpt
@@ -54,6 +60,8 @@ def verify_greedy_parity(
     name: str = "greedy_parity",
 ) -> GateCheck:
     """Verify exact token parity (and optional logprob parity) between baseline and candidate outputs."""
+    if not len(baseline_tokens) or not len(candidate_tokens):
+        return GateCheck(name, False, "missing token evidence")
     if len(baseline_tokens) != len(candidate_tokens):
         return GateCheck(
             name,
@@ -73,10 +81,14 @@ def verify_greedy_parity(
     if baseline_logprobs is not None or candidate_logprobs is not None:
         if baseline_logprobs is None or candidate_logprobs is None:
             return GateCheck(name, False, "logprob sequence missing on one side")
-        if len(baseline_logprobs) != len(candidate_logprobs):
+        if not math.isfinite(logprob_tol) or logprob_tol < 0:
+            return GateCheck(name, False, "invalid logprob tolerance")
+        if len(baseline_logprobs) != len(baseline_tokens) or len(candidate_logprobs) != len(candidate_tokens):
             return GateCheck(name, False, "logprob length mismatch")
         for idx, (la, lb) in enumerate(zip(baseline_logprobs, candidate_logprobs)):
             diff = abs(float(la) - float(lb))
+            if not math.isfinite(diff):
+                return GateCheck(name, False, f"non-finite logprob at index {idx}")
             if diff > max_lp_diff:
                 max_lp_diff = diff
             if diff > logprob_tol:
@@ -96,7 +108,7 @@ def verify_greedy_parity(
 
 def verify_passkey(expected: str, output: str, *, name: str = "passkey_nih") -> GateCheck:
     """Verify Needle-in-a-Haystack passkey extraction."""
-    ok = bool(expected) and expected in output
+    ok = bool(expected.strip()) and re.search(r"(?<![a-zA-Z0-9_])" + re.escape(expected) + r"(?![a-zA-Z0-9_])", output) is not None
     return GateCheck(
         name=name,
         passed=ok,
@@ -113,8 +125,8 @@ def verify_speed_monotonic(
     name: str = "monotonic_speed",
 ) -> GateCheck:
     """Enforce Mirage Iron Invariant #2: candidate throughput >= min_ratio * baseline."""
-    if baseline_tps <= 0.0:
-        return GateCheck(name, False, f"invalid baseline_tps={baseline_tps}")
+    if not all(math.isfinite(x) and x > 0 for x in (baseline_tps, candidate_tps, min_ratio)):
+        return GateCheck(name, False, "invalid throughput or ratio")
     ratio = float(candidate_tps) / float(baseline_tps)
     passed = ratio >= min_ratio
     pct = (ratio - 1.0) * 100.0
@@ -137,6 +149,8 @@ def verify_cluster_health(
     stats = list(host_stats)
     if not stats:
         return GateCheck(name, False, "empty host_stats")
+    if not all(s.get(k) is not None and math.isfinite(float(s[k])) for s in stats for k in ("mem_avail_gib", "temp_c")):
+        return GateCheck(name, False, "missing or non-finite host readings")
     min_mem = min(float(s["mem_avail_gib"]) for s in stats)
     max_temp = max(float(s["temp_c"]) for s in stats)
     passed = (min_mem >= min_mem_gib) and (max_temp <= max_temp_c)

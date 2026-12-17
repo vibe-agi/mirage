@@ -399,7 +399,7 @@ def test_gate_engine_fail_closed_guards(env):
         candidate_sha="abc",
         baseline_sha="def",
         verdict="KEEP",
-        sub_gates={"E": {"status": "PASS"}, "L": {"status": "PASS"}},
+        sub_gates={"greedy_parity": {"status": "PASS"}, "L": {"status": "PASS"}},
         t_ceil_mhz=2000,
         clock_valid=True,
         twin_verified=True,
@@ -409,6 +409,48 @@ def test_gate_engine_fail_closed_guards(env):
     daemon.gates.approve(g_ok["gate_id"], actor="operator")
     ok, _ = daemon.gates.check_promotable(g_ok["gate_id"], require_approval=True)
     assert ok is True
+
+
+@pytest.mark.parametrize("checks", [
+    {}, {"speed": "PASS"}, {"greedy_parity": {}}, {"greedy_parity": False},
+    {"greedy_parity": {"status": "FAILED"}}, {"greedy_parity": "unmeasured"},
+    {"eval_mode": "offline_rehearsal", "greedy_parity": "PASS"},
+    {"eval_mode": "override", "greedy_parity": "PASS"},
+])
+def test_gate_rejects_absent_or_unmeasured_evidence(env, checks):
+    daemon, *_ = env
+    g = daemon.gates.record_verdict(recipe_id="glm53-fp8", gate_suite="glm_coolidle", candidate_sha="new",
+                                    baseline_sha="old", verdict="KEEP", sub_gates=checks,
+                                    clock_valid=True, twin_verified=True)
+    assert g["verdict"] == "INCONCLUSIVE"
+    with pytest.raises(GateError):
+        daemon.gates.approve(g["gate_id"], actor="operator")
+
+
+def test_offline_or_unproven_candidate_cannot_be_promoted(env):
+    from miraged.evo_pipeline import DSparkAdapter
+
+    d, _, _, cluster = env
+    cand = d.models.register_artifact(
+        kind="drafter", name="quality-test", source_uri="local:///tmp/quality-test",
+        revision="test", sha256="d" * 64, size_bytes=1024, hosts=cluster["host_names"],
+        acceptance_status="verified",
+    )
+    measured = dict(target_bit_identical=True, rank_identical=True, heldout_anchors=4,
+                    heldout_net_gain_pct=99.0, heldout_se_pct=0.1, general_slice_deltas_pct={"code": 4.0})
+    for evidence in (None, {**measured, "rank_identical": None},
+                     {**measured, "target_bit_identical": "false"}, {**measured, "heldout_anchors": 0}):
+        run = d.evolution.create_run(
+            model_family="deepseek_v41", recipe_id="dsv41-1214-uncensored",
+            baseline_drafter_id="art-dsv41-1214-dspark-h5", trigger_reason="test",
+        )
+        d.evaluator._replay_fn = (lambda *_: evidence) if evidence else None
+        result = d.evaluator.evaluate(run=run, candidate_artifact=cand, baseline_sha="base",
+                                      adapter=DSparkAdapter(), heldout_anchors=[])
+        assert result["state"] == "rejected"
+        assert d.gates.get(result["gate_id"])["verdict"] == "INCONCLUSIVE"
+        with pytest.raises(EvolutionError):
+            d.evolution.promote_run(run["run_id"], baseline_tau=4.0, baseline_tok_s=31.0)
 
 
 # ---- 6. Self-Evolving Drafter OS: 85/15 Split, Replay Buffer, Double-Exam, Watchdog & Lockout ----
@@ -695,7 +737,7 @@ def test_http_full_route_matrix_and_rollups(env):
             "candidate_sha": "111",
             "baseline_sha": "000",
             "verdict": "KEEP",
-            "sub_gates": {"L": {"status": "PASS"}},
+            "sub_gates": {"greedy_parity": {"status": "PASS"}, "L": {"status": "PASS"}},
             "clock_valid": True,
             "twin_verified": True,
         })[1]["gate"]
@@ -860,6 +902,13 @@ def test_full_4stage_evo_cycle_preemption_resume_and_isolated_rollback(env):
     cur_l = daemon.leases.current()
     if cur_l:
         daemon.leases.release(cur_l["lease_id"], actor="serving-frontend", force=True)
+    # Supply the two-arm measurements explicitly. Running the training
+    # rehearsal alone must never qualify an artifact for this canary.
+    daemon.evaluator._replay_fn = lambda *_: {
+        "target_bit_identical": True, "rank_identical": True, "heldout_anchors": 8,
+        "heldout_net_gain_pct": 5.0, "heldout_se_pct": 0.25,
+        "general_slice_deltas_pct": {"code": 1.5, "chat": 1.0},
+    }
     tick_res = daemon.evolution_tick(idle_minutes_override=45.0, max_board_c_override=60.0)
     assert tick_res["actions"] and tick_res["actions"][0]["action"] == "triggered_evo_cycle"
     j2_id = tick_res["actions"][0]["job_id"]

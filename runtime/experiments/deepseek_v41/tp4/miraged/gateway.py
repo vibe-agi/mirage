@@ -49,7 +49,6 @@ MAX_REQ_BODY_BYTES = 64 * 1024 * 1024  # 64 MiB (supports base64 images & 1M-con
 UPSTREAM_TIMEOUT_S = 1800.0            # 30 min (supports deep 1M-context prefills)
 SSE_KEEPALIVE_S = 15.0                 # Emit keepalive & check client disconnect every 15s during silence
 _LOOP_GUARD_ENABLED = os.environ.get("MIRAGE_LOOP_GUARD", "1").strip().lower() not in ("0", "false", "off", "no")
-_DSV41_DEFAULT_PRESENCE_PENALTY = 0.1  # Mild nudge for abliterated dsv41-1214 when sampling & omitted
 
 _HOP_BY_HOP = frozenset({
     "accept-encoding",
@@ -1132,23 +1131,10 @@ def make_gateway_server(
             )
             auto_cache_key = ""
             client_sampling = _extract_sampling_params(req_json) if is_inference else {}
-            raw_temp = client_sampling.get("temperature")
-            is_explicit_greedy = (
-                isinstance(raw_temp, (int, float))
-                and not isinstance(raw_temp, bool)
-                and float(raw_temp) == 0.0
-            )
-            inject_dsv41_presence = bool(
-                is_dgpp_engine
-                and recipe_id == "dsv41-1214-uncensored"
-                and not is_explicit_greedy
-                and "presence_penalty" not in client_sampling
-                and _DSV41_DEFAULT_PRESENCE_PENALTY != 0.0
-            )
+            # Omitted sampling fields inherit the active model's own defaults.
             if is_inference and req_json is not None:
                 auto_cache_key = client_hdr_cache_key or derive_head_prefix_cache_key(eff_tid, model_family, req_json)
                 if not translate_anthropic and endpoint in ("/v1/chat/completions", "/v1/completions", "/v1/responses"):
-                    extra_mutated = False
                     if (
                         auto_cache_key
                         and is_dgpp_engine
@@ -1156,11 +1142,6 @@ def make_gateway_server(
                         and ("prompt_cache_key" not in req_json or req_json.get("prompt_cache_key") is None)
                     ):
                         req_json["prompt_cache_key"] = auto_cache_key
-                        extra_mutated = True
-                    if inject_dsv41_presence and endpoint in ("/v1/chat/completions", "/v1/completions"):
-                        req_json["presence_penalty"] = _DSV41_DEFAULT_PRESENCE_PENALTY
-                        extra_mutated = True
-                    if extra_mutated:
                         body_bytes = json.dumps(req_json, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
             def _build_upstream_payload(do_translate: bool) -> tuple[str, bytes]:
@@ -1182,8 +1163,6 @@ def make_gateway_server(
                         for key in ("presence_penalty", "frequency_penalty", "repetition_penalty", "min_p"):
                             if key in client_sampling:
                                 oai_req[key] = client_sampling[key]
-                    if inject_dsv41_presence:
-                        oai_req["presence_penalty"] = _DSV41_DEFAULT_PRESENCE_PENALTY
                     return (
                         "/v1/chat/completions",
                         json.dumps(oai_req, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),

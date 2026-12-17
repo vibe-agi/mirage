@@ -281,7 +281,7 @@ def _start_mock_dgpp_m3_server(*, break_bit_identity: bool = False) -> tuple[Thr
                     "has_confidence": doc["has_confidence"],
                 }
                 state["load_calls"].append((tid, body["adapter_id"]))
-                self._send(200, {"ok": True, "tenant_id": tid, "loaded": state["loaded"]})
+                self._send(200, {"ok": True, "tenant_id": tid, "loaded": state["loaded"], "rank_identical": True})
                 return
             if self.path == "/v1/internal/dspark/adapter/unload":
                 tid = str(body["tenant_id"])
@@ -315,6 +315,7 @@ def _start_mock_dgpp_m3_server(*, break_bit_identity: bool = False) -> tuple[Thr
                 tau = cand_tau if has_adapter else base_tau
                 self._send(200, {
                     "id": "chatcmpl-m4",
+                    "timings": {"predicted_n": 40, "predicted_per_second": 43.0 if has_adapter else 40.0},
                     "model": body.get("model", "ergo"),
                     "choices": [{"index": 0, "message": {"role": "assistant", "content": reply}, "finish_reason": "stop"}],
                     "usage": {
@@ -457,7 +458,8 @@ def test_m3_m4_end_to_end_real_replay_promote_and_rollback(tmp_path: Path) -> No
         assert gated_run["state"] == "awaiting_approval"
         assert gated_run["paired_eval"]["eval_mode"] == "real_paired_replay"
         assert gated_run["paired_eval"]["target_bit_identity"]["status"] == "PASS"
-        assert gated_run["paired_eval"]["recent_heldout_gain"]["gain_pct"] >= 5.0
+        # 7.5% measured throughput gain, independently of the 8.5% tau gain.
+        assert gated_run["paired_eval"]["recent_heldout_gain"]["gain_pct"] == 7.5
         # Eval tenant MUST be cleaned up after Arm B!
         assert DsparkRuntimeClient.EVAL_TENANT_ID not in mock_state["loaded"]
         assert DsparkRuntimeClient.EVAL_TENANT_ID in mock_state["unload_calls"]
@@ -654,6 +656,7 @@ def test_dspark_runtime_client_normalizes_loaded_schema_and_disables_prefix_cach
             body = json.dumps(
                 {
                     "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+                    "timings": {"predicted_n": 8, "predicted_per_second": 35.0},
                     "usage": {
                         "completion_tokens": 8,
                         "mirage_spec": {"verify_steps": 2, "accepted_tokens": 6, "avg_tau": 4.0},
