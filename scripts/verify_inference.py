@@ -106,6 +106,14 @@ SAMPLE_PREFIXES = ("One two three", "The first item is", "Hmm. Hmm. Hmm.", "ç»“æ
 SAMPLE_SEEDS = (7, 41, 137, 991)
 
 
+def check_sampled_scores(tokens, scores):
+    if (not scores or len(scores) != len(tokens)
+            or not all(isinstance(s, dict) and len(s) == 5 and
+                       all(type(v) in (int, float) and math.isfinite(v) for v in s.values())
+                       for s in scores)):
+        raise ValueError("missing or invalid top-5 logprobs")
+
+
 def sampled_prefixes(post, model):
     """Compare conditional scores only while the actual prefixes match."""
     result = []
@@ -115,9 +123,7 @@ def sampled_prefixes(post, model):
                             top_p=1.0, logprobs=5, seed=seed, prefix_cache=False))
             lp = doc["choices"][0]["logprobs"]
             scores, tokens = lp["top_logprobs"], lp["tokens"]
-            if (not scores or len(scores) != len(tokens)
-                    or not all(s and all(math.isfinite(v) for v in s.values()) for s in scores)):
-                raise ValueError("missing or invalid top logprobs")
+            check_sampled_scores(tokens, scores)
             result.append(dict(prefix=prefix, seed=seed, tokens=tokens, scores=scores))
     return result
 
@@ -153,13 +159,13 @@ def compare(a, b):
         for arm in (left, right):
             if [(row["prefix"], row["seed"]) for row in arm] != inputs:
                 raise ValueError("missing or unpaired sampled inputs")
-            if any(not row["scores"] or len(row["scores"]) != len(row["tokens"]) for row in arm):
-                raise ValueError("missing sampled scores")
+            for row in arm:
+                check_sampled_scores(row["tokens"], row["scores"])
         positions = changed = 0
         for x, y in zip(left, right):
             for i, (p, q) in enumerate(zip(x["scores"], y["scores"])):
                 positions += 1
-                changed += p != q or not p or not all(math.isfinite(v) for v in p.values())
+                changed += p != q
                 if x["tokens"][i] != y["tokens"][i]:
                     break
         report.update(sampled_positions=positions, changed_top5=changed)

@@ -291,17 +291,27 @@ def test_inference_comparison_requires_task_and_distribution_evidence():
 
     base = probe["record"](post, "fixture", "deepseek")
     assert compare(base, base)["passed"]
-    base["sampled"] = probe["sampled_prefixes"](
-        lambda _: {"choices": [{"logprobs": {"tokens": ["a", "b"], "top_logprobs": [{"a": -1}, {"b": -2}]}}]},
-        "fixture",
-    )
+    def sampled(scores):
+        return probe["sampled_prefixes"](
+            lambda _: {"choices": [{"logprobs": {"tokens": ["a", "b"], "top_logprobs": copy.deepcopy(scores)}}]},
+            "fixture",
+        )
+
+    top5 = dict(zip("abcde", [-1, -2, -3, -4, -5]))
+    base["sampled"] = sampled([top5, top5])
     other = copy.deepcopy(base)
     other["sampled"][0]["tokens"][0] = "c"
-    other["sampled"][0]["scores"][1] = {"d": -2}
+    other["sampled"][0]["scores"][1] = {**top5, "d": -2}
     assert compare(base, other)["sampled_positions"] == 31
     assert compare(base, other)["passed"]
-    other["sampled"][0]["scores"][0] = {"a": -2}
+    other["sampled"][0]["scores"][0] = {**top5, "a": -2}
     assert not compare(base, other)["passed"]
+    for bad in ({"a": -1}, {**top5, "b": float("nan")}):
+        with pytest.raises(ValueError):
+            sampled([top5, bad])
+        other["sampled"][0]["scores"] = [top5, bad]
+        with pytest.raises(ValueError):
+            compare(base, other)  # incomplete after divergence is still missing evidence
     for key, value in (("logprobs", [-0.3]), ("logprobs", []), ("finish", "length"), ("passed", False)):
         candidate = copy.deepcopy(base)
         candidate["rows"][0][key] = value
