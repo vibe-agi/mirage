@@ -1440,45 +1440,26 @@ def make_gateway_server(
                                     _write_chunk(tracker.feed(ev))
                                     if tracker.loop_guard_reason:
                                         break
-                                if tracker.loop_guard_reason:
-                                    loop_guard_reason = tracker.loop_guard_reason
-                                    for fev in adapter.force_finish("length"):
-                                        _write_chunk(tracker.feed(fev))
-                                    _write_chunk(tracker.finalize())
-                                    self.wfile.write(b"0\r\n\r\n")
-                                    self.wfile.flush()
-                                    break
-                                self.wfile.flush()
                             else:
                                 _write_chunk(tracker.feed(chunk))
-                                if tracker.loop_guard_reason:
-                                    loop_guard_reason = tracker.loop_guard_reason
-                                    if not tracker.saw_done:
-                                        if not tracker._ended_with_blank:
-                                            _write_chunk(b"\n")
-                                        cid = f"chatcmpl-guard-{uuid.uuid4().hex[:12]}"
-                                        mdl = tracker.model or served_model or req_model
-                                        if endpoint == "/v1/completions":
-                                            fin_obj: dict[str, Any] = {
-                                                "id": cid,
-                                                "object": "text_completion",
-                                                "model": mdl,
-                                                "choices": [{"index": 0, "text": "", "finish_reason": "length"}],
-                                            }
-                                        else:
-                                            fin_obj = {
-                                                "id": cid,
-                                                "object": "chat.completion.chunk",
-                                                "model": mdl,
-                                                "choices": [{"index": 0, "delta": {}, "finish_reason": "length"}],
-                                            }
-                                        _write_chunk(
-                                            f"data: {json.dumps(fin_obj, ensure_ascii=False, separators=(',', ':'))}\n\ndata: [DONE]\n\n".encode("utf-8")
-                                        )
-                                    self.wfile.write(b"0\r\n\r\n")
-                                    self.wfile.flush()
-                                    break
+                            if tracker.loop_guard_reason:
+                                # A guard trip is not a token limit. A normal finish can cause
+                                # clients to replay or continue the interrupted reasoning.
+                                loop_guard_reason = tracker.loop_guard_reason
+                                msg = ("reasoning_loop: Mirage interrupted repetitive model reasoning. "
+                                       "Discard this partial response and retry from a clean turn.")
+                                if adapter is not None:
+                                    envelope = {"type": "error", "error": {"type": "api_error", "message": msg}}
+                                    _write_chunk(b"event: error\n")
+                                else:
+                                    if not tracker._ended_with_blank:
+                                        _write_chunk(b"\n")
+                                    envelope = {"error": {"message": msg, "type": "server_error", "code": "reasoning_loop"}}
+                                _write_chunk(b"data: " + json.dumps(envelope, separators=(",", ":")).encode() + b"\n\n")
+                                self.wfile.write(b"0\r\n\r\n")
                                 self.wfile.flush()
+                                break
+                            self.wfile.flush()
                         if status_str == "ok" and not loop_guard_reason:
                             if adapter is not None:
                                 for ev in adapter.finalize():

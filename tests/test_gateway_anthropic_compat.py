@@ -1735,12 +1735,14 @@ def test_dsv41_generation_config_and_repetition_guard(tmp_path: Path):
                 time.sleep(0.02)
         assert found_trace
 
-        # 5. Streaming Anthropic loop terminates early with max_tokens and skips evo tap.
+        # 5. A loop is a failed stream. Reporting a length limit invites resuming it.
         c, _, raw_anth = _post(gw_srv.server_address[1], "/v1/messages", {"model": "deepseek-v41-flash-1214-uncensored", "stream": True, "messages": [{"role": "user", "content": "LOOP_THINK"}]}, tok)
         assert c == 200
         txt_anth = raw_anth.decode("utf-8")
-        assert '"stop_reason":"max_tokens"' in txt_anth
-        assert "event: message_stop" in txt_anth
+        assert txt_anth.count("event: error") == 1
+        assert "reasoning_loop" in txt_anth and '"type":"api_error"' in txt_anth
+        assert '"stop_reason":"max_tokens"' not in txt_anth
+        assert "event: message_stop" not in txt_anth
         assert sent_chunks["anth"] < 600
         deadline = time.monotonic() + 2.0
         recent: list[dict[str, Any]] = []
@@ -1757,8 +1759,13 @@ def test_dsv41_generation_config_and_repetition_guard(tmp_path: Path):
         for prompt, status in (("BATCHED", "loop_guard"), ("ONLY_REASONING", "reasoning_limit")):
             before = recent[0]["id"]
             c, _, raw = _post(gw_srv.server_address[1], "/v1/messages", {"model": "deepseek-v41-flash-1214-uncensored", "stream": True, "messages": [{"role": "user", "content": prompt}]}, tok)
-            assert c == 200 and raw.count(b"event: message_stop") == 1
-            assert raw.count(b"event: content_block_stop") == 1
+            assert c == 200
+            if status == "loop_guard":
+                assert raw.count(b"event: error") == 1 and b"reasoning_loop" in raw
+                assert b"message_stop" not in raw and b"max_tokens" not in raw
+            else:
+                assert b"event: error" not in raw and b'"stop_reason":"max_tokens"' in raw
+                assert raw.count(b"event: message_stop") == raw.count(b"event: content_block_stop") == 1
             deadline = time.monotonic() + 2
             while time.monotonic() < deadline:
                 recent = daemon.store.recent_requests(limit=1)
@@ -1768,12 +1775,13 @@ def test_dsv41_generation_config_and_repetition_guard(tmp_path: Path):
             assert recent[0]["id"] != before and recent[0]["status"] == status
             assert all(prompt not in str(call.get("req_json") or "") for call in list(completed_calls))
 
-        # 6. Streaming OpenAI loop terminates early with finish_reason=length and [DONE].
+        # 6. OpenAI also receives a terminal error, with no successful completion.
         c, _, raw_oai = _post(gw_srv.server_address[1], "/v1/chat/completions", {"model": "deepseek-v41-flash-1214-uncensored", "stream": True, "messages": [{"role": "user", "content": "LOOP_THINK OAI"}]}, tok)
         assert c == 200
         txt_oai = raw_oai.decode("utf-8")
-        assert '"finish_reason":"length"' in txt_oai
-        assert "data: [DONE]" in txt_oai
+        err = json.loads(txt_oai.strip().splitlines()[-1].removeprefix("data: "))["error"]
+        assert err["code"] == "reasoning_loop" and err["type"] == "server_error"
+        assert '"finish_reason":"length"' not in txt_oai and "[DONE]" not in txt_oai
         assert sent_chunks["oai"] < 600
 
         # 7. Other recipes do not receive dsv41 presence_penalty injection.
