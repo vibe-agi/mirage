@@ -139,51 +139,40 @@ def _extract_sampling_params(req_json: dict[str, Any] | None) -> dict[str, Any]:
 
 
 class _RepetitionGuard:
-    """Bounded-memory detector for consecutive degenerate suffix loops in SSE text streams."""
+    """Detect loops only on explicit reasoning channels. Visible repetitions may be requested."""
 
     WINDOW_CHARS = 4096
     CHECK_STRIDE_CHARS = 256
     # A short run of filler words can vary in case, punctuation and length.
-    # Keep the general periodicity test strict for code, tables and quotes.
-    _FILLER = {
-        channel: re.compile(r"(?<!\w)(?:h(?:u+m+|m{2,})[\s.,!?…，。！？、—-]{0,16}){" + str(count) + "}", re.I)
-        for channel, count in (("thinking", 12), ("content", 32))
-    }
+    _FILLER = re.compile(r"(?<!\w)(?:h(?:u+m+|m{2,})[\s.,!?…，。！？、—-]{0,16}){12}", re.I)
     _HESITATION = re.compile(r"\bhu?m{2,}\b", re.I)
-    # (min_span_chars, min_repeats, max_period_chars)
-    _RULES: dict[str, tuple[int, int, int]] = {
-        "thinking": (1024, 20, 160),
-        "content": (3072, 32, 120),
-    }
 
     def __init__(self) -> None:
-        self._tails: dict[str, str] = {}
-        self._since_check: dict[str, int] = {}
+        self._tail = ""
+        self._since_check = 0
         self.triggered_reason: str | None = None
 
     def observe(self, channel: str, text: Any) -> str | None:
+        if channel != "thinking":
+            return None
         if self.triggered_reason or not isinstance(text, str) or not text:
             return self.triggered_reason
-        rule = self._RULES.get(channel)
-        if rule is None:
-            return None
-        min_span, min_repeats, max_period = rule
-        tail = self._tails.get(channel, "") + text
+        min_span, min_repeats, max_period = 1024, 20, 160
+        tail = self._tail + text
         if "m" in text or "M" in text:
             # Short words can interrupt an otherwise continuous thinking loop.
             # This density rule never examines answers or tool arguments.
-            dense = channel == "thinking" and len(self._HESITATION.findall(tail[-128:])) >= 12
-            if dense or self._FILLER[channel].search(tail, max(0, len(tail) - len(text) - 1024)):
+            dense = len(self._HESITATION.findall(tail[-128:])) >= 12
+            if dense or self._FILLER.search(tail, max(0, len(tail) - len(text) - 1024)):
                 self.triggered_reason = f"{channel}:filler"
                 return self.triggered_reason
         if len(tail) > self.WINDOW_CHARS:
             tail = tail[-self.WINDOW_CHARS :]
-        self._tails[channel] = tail
-        since = self._since_check.get(channel, 0) + len(text)
-        if since < self.CHECK_STRIDE_CHARS or len(tail) < min_span:
-            self._since_check[channel] = since
+        self._tail = tail
+        self._since_check += len(text)
+        if self._since_check < self.CHECK_STRIDE_CHARS or len(tail) < min_span:
             return None
-        self._since_check[channel] = 0
+        self._since_check = 0
         n = len(tail)
         last_ch = tail[-1]
         upper = min(max_period, n // min_repeats)
@@ -245,10 +234,6 @@ class _StreamMetricsTracker:
     def _append_text(self, text: Any) -> None:
         if isinstance(text, str) and text.strip():
             self.has_answer = True
-        if isinstance(text, str) and text and self._guard is not None and not self.loop_guard_reason:
-            hit = self._guard.observe("content", text)
-            if hit:
-                self.loop_guard_reason = hit
         if not self._capture_text or not isinstance(text, str) or not text:
             return
         rem = self.MAX_CAPTURE_CHARS - self._text_len

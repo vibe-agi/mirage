@@ -366,6 +366,11 @@ def test_dgpp_exl3_recipes_rule_h_admission(tmp_path: Path):
 
         # Verify natively uncensored DeepSeek-V4.1-Flash-1214 cluster template omits 1017 weight_overlay
         deploy_dir = catalog_path.parent
+        original = daemon.models.get_recipe("ergo-exl3-308")
+        stock_engine = json.loads((deploy_dir / "cluster_ergo_exl3_308_nccl_w4.json").read_text())["engine"]
+        assert original["drafter_artifact_id"] is None and not original["runtime_profile"].get("drafter")
+        assert not stock_engine.get("dflash_model") and not stock_engine.get("lookup_draft")
+        assert daemon.models.get_recipe("ergo-uncensored-308")["drafter_artifact_id"] == "art-ergo-dspark-4bit"
         for retired in (
             "cluster_dsv41_mxfp4_uncensored_nccl_w4.json",
             "cluster_dsv41_exl3_35_nccl_w4.json",
@@ -379,7 +384,8 @@ def test_dgpp_exl3_recipes_rule_h_admission(tmp_path: Path):
         assert eng["max_concurrency"] == 6
         assert eng["kv_capacity"] == 1048576
         assert eng["bf16_weights"] == "bf12"
-        assert eng["prefill"] == "bounded"
+        assert eng["prefill"] == "exact"
+        assert eng["lookup_tail"] == 2 and eng["mtp_schedule_options"] == 4
         assert eng["collective_transport"] == "ring_roce"
         assert eng["mtp"] is True and eng["mtp_depth"] == 5
         assert "weight_overlay" not in eng and "weight_overlay_sha256" not in eng
@@ -387,7 +393,10 @@ def test_dgpp_exl3_recipes_rule_h_admission(tmp_path: Path):
         assert eng["mtp_schedule_calibrate"] is True
         assert eng["mtp_schedule_lambda_buckets"] is True
         assert cfg_doc["nvme_cache"]["enabled"] is True
-        assert cfg_doc["nvme_cache"]["path"] == "/data/dgpp-nvme-cache/dsv41-1214-unc"
+        assert cfg_doc["nvme_cache"]["path"] == "/data/dgpp-nvme-cache/dsv41-1214-unc-exact"
+        assert "reuse_binding" not in cfg_doc["nvme_cache"]
+        profile = daemon.models.get_recipe("dsv41-1214-uncensored")["runtime_profile"]
+        assert (profile["prefill"], profile["nvme_cache"]) == (eng["prefill"], cfg_doc["nvme_cache"]["path"])
     finally:
         daemon.close()
 
@@ -1493,7 +1502,7 @@ def test_dsv41_generation_config_and_repetition_guard(tmp_path: Path):
     assert gen_cfg["repetition_penalty"] == 1.0
 
     cfg_doc = json.loads((deploy_dir / "cluster_dsv41_1214_uncensored_nccl_w4.json").read_text(encoding="utf-8"))
-    assert cfg_doc["engine"]["prefix_cache_gib"] == 10
+    assert cfg_doc["engine"]["prefix_cache_gib"] == 3.25
 
     # Unit checks for _RepetitionGuard true positives & negatives.
     g_think = _RepetitionGuard()
@@ -1510,7 +1519,7 @@ def test_dsv41_generation_config_and_repetition_guard(tmp_path: Path):
         hit = g_varied.observe("thinking", ch)
     assert hit == "thinking:filler"
     assert _RepetitionGuard().observe("content", variants * 2) is None
-    assert _RepetitionGuard().observe("content", variants * 6) == "content:filler"
+    assert _RepetitionGuard().observe("content", variants * 6) is None
     mixed = "Hmm abc Hmm xyz " * 6
     assert _RepetitionGuard().observe("thinking", mixed) == "thinking:filler"
     assert _RepetitionGuard().observe("content", mixed) is None
@@ -1521,7 +1530,7 @@ def test_dsv41_generation_config_and_repetition_guard(tmp_path: Path):
     assert g_phrase.observe("thinking", phrase * 40) is not None
 
     g_content = _RepetitionGuard()
-    assert g_content.observe("content", "Hmm — " * 600) is not None
+    assert g_content.observe("content", "Hmm — " * 600) is None
 
     for ch, sample in (
         ("thinking", "-" * 4000),

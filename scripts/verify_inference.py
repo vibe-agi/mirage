@@ -102,17 +102,23 @@ def record(post, model, family, *, draft=None, cached=False):
     return dict(model=model, family=family, draft=draft, cached=cached, rows=rows)
 
 
+SAMPLE_PREFIXES = ("One two three", "The first item is", "Hmm. Hmm. Hmm.", "结果是")
+SAMPLE_SEEDS = (7, 41, 137, 991)
+
+
 def sampled_prefixes(post, model):
-    """Observe top-5 scores at identical input prefixes, without comparing independent random answers."""
+    """Compare conditional scores only while the actual prefixes match."""
     result = []
-    for prefix in ("One two three", "The first item is", "Hmm. Hmm. Hmm.", "结果是"):
-        for seed in (7, 41, 137, 991):
+    for prefix in SAMPLE_PREFIXES:
+        for seed in SAMPLE_SEEDS:
             doc = post(dict(model=model, prompt=prefix, max_tokens=4, temperature=0.9,
                             top_p=1.0, logprobs=5, seed=seed, prefix_cache=False))
-            scores = doc["choices"][0]["logprobs"]["top_logprobs"][0]
-            if not scores or not all(math.isfinite(v) for v in scores.values()):
+            lp = doc["choices"][0]["logprobs"]
+            scores, tokens = lp["top_logprobs"], lp["tokens"]
+            if (not scores or len(scores) != len(tokens)
+                    or not all(s and all(math.isfinite(v) for v in s.values()) for s in scores)):
                 raise ValueError("missing or invalid top logprobs")
-            result.append(dict(prefix=prefix, seed=seed, scores=scores))
+            result.append(dict(prefix=prefix, seed=seed, tokens=tokens, scores=scores))
     return result
 
 
@@ -142,8 +148,22 @@ def compare(a, b):
     report = {"passed": passed, "cases": results,
               "scope": "public_token_bytes_and_scores" if a["family"] in ("deepseek", "ergo") else "response_only"}
     if "sampled" in a or "sampled" in b:
-        report["same_sampled_top5"] = bool(a.get("sampled")) and a.get("sampled") == b.get("sampled")
-        report["passed"] &= report["same_sampled_top5"]
+        left, right = a.get("sampled", []), b.get("sampled", [])
+        inputs = [(p, s) for p in SAMPLE_PREFIXES for s in SAMPLE_SEEDS]
+        for arm in (left, right):
+            if [(row["prefix"], row["seed"]) for row in arm] != inputs:
+                raise ValueError("missing or unpaired sampled inputs")
+            if any(not row["scores"] or len(row["scores"]) != len(row["tokens"]) for row in arm):
+                raise ValueError("missing sampled scores")
+        positions = changed = 0
+        for x, y in zip(left, right):
+            for i, (p, q) in enumerate(zip(x["scores"], y["scores"])):
+                positions += 1
+                changed += p != q or not p or not all(math.isfinite(v) for v in p.values())
+                if x["tokens"][i] != y["tokens"][i]:
+                    break
+        report.update(sampled_positions=positions, changed_top5=changed)
+        report["passed"] &= changed == 0
     return report
 
 

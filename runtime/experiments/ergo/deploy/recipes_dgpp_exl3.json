@@ -100,11 +100,11 @@
     },
     {
       "recipe_id": "ergo-exl3-308",
-      "label": "Amazon Ergo 1.1T Stock (EXL3 3.08bpw + DSpark 262K)",
+      "label": "Amazon Ergo 1.1T 原版 (EXL3 3.08 bpw · 普通解码)",
       "model_family": "ergo",
       "served_model": "ergo-exl3-3.08bpw",
       "base_artifact_id": "art-ergo-exl3-308",
-      "drafter_artifact_id": "art-ergo-dspark-4bit",
+      "drafter_artifact_id": null,
       "engine_artifact_id": "art-dgpp-serve-nccl",
       "status": "staging",
       "deploy": {
@@ -133,7 +133,7 @@
         "max_context": 1048576,
         "weights_per_rank_gib": 102.2,
         "kv_gib_override": 8.6,
-        "drafter_gib": 0.54,
+        "drafter_gib": 0.0,
         "adapter_bank_gib": 0.0,
         "workspace_gib": 1.5,
         "os_baseline_gib": 6.0,
@@ -143,7 +143,6 @@
         "engine": "dgpp-serve-nccl",
         "transport": "nccl_switchless_ring",
         "quant": "exl3-3.08bpw",
-        "drafter": "HawkBearPig/Ergo-dspark-EXL3-4bit",
         "kv_dtype": "fp8",
         "openai_only": true,
         "anthropic_compat": "translate"
@@ -196,7 +195,8 @@
         "quant": "mxfp4-fp8",
         "drafter": "dspark-h5-builtin",
         "kv_dtype": "compressed",
-        "nvme_cache": "/data/dgpp-nvme-cache/dsv41-1214-unc",
+        "prefill": "exact",
+        "nvme_cache": "/data/dgpp-nvme-cache/dsv41-1214-unc-exact",
         "openai_only": true,
         "anthropic_compat": "translate"
       }

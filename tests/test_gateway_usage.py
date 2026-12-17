@@ -191,6 +191,20 @@ def _http_post(host: str, port: int, path: str, body: dict[str, Any], headers: d
     return resp.status, r_hdrs, data
 
 
+def test_repetition_guard_never_truncates_answer_or_tool_bytes():
+    tracker = _StreamMetricsTracker("/v1/chat/completions", enable_loop_guard=True)
+    deltas = [
+        {"content": "hello " * 600},
+        {"content": "humm " * 80},
+        {"tool_calls": [{"index": 0, "function": {"arguments": json.dumps({"lines": "hmm " * 100})}}]},
+        {"content": "last line"},
+    ]
+    wire = b"".join(b"data: " + json.dumps({"choices": [{"delta": d}]}).encode() + b"\n\n" for d in deltas)
+    wire += b"data: [DONE]\n\n"
+    assert tracker.feed(wire[:400]) + tracker.feed(wire[400:]) == wire
+    assert tracker.saw_done and tracker.loop_guard_reason is None
+
+
 def test_split_sse_usage_and_single_burst_decode():
     tracker = _StreamMetricsTracker("/v1/chat/completions", clock=lambda: 9.757)
     delta = b'data: {"choices":[{"delta":{"content":"mirage_spec"}}]}\r\n\r\n'
