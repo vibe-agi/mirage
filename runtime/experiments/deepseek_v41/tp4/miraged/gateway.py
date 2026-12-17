@@ -24,7 +24,6 @@ import json
 import math
 import os
 import queue
-import re
 import select
 import socket
 import sys
@@ -139,57 +138,54 @@ def _extract_sampling_params(req_json: dict[str, Any] | None) -> dict[str, Any]:
 
 
 class _RepetitionGuard:
-    """Detect loops only on explicit reasoning channels. Visible repetitions may be requested."""
+    """Stop only a sustained exact cycle within one contiguous reasoning block."""
 
-    WINDOW_CHARS = 4096
+    MIN_SPAN = 1024
+    MIN_REPEATS = 20
+    MAX_PERIOD = 160
     CHECK_STRIDE_CHARS = 256
-    # A short run of filler words can vary in case, punctuation and length.
-    _FILLER = re.compile(r"(?<!\w)(?:h(?:u+m+|m{2,})[\s.,!?…，。！？、—-]{0,16}){12}", re.I)
-    _HESITATION = re.compile(r"\bhu?m{2,}\b", re.I)
+    WINDOW_CHARS = max(MIN_SPAN + MAX_PERIOD, MIN_REPEATS * MAX_PERIOD)
 
     def __init__(self) -> None:
-        self._tail = ""
-        self._since_check = 0
         self.triggered_reason: str | None = None
+        self.reset_block()
+
+    def reset_block(self) -> None:
+        self._tail = ""
+        self._until_check = self.CHECK_STRIDE_CHARS
 
     def observe(self, channel: str, text: Any) -> str | None:
         if channel != "thinking":
+            self.reset_block()
             return None
         if self.triggered_reason or not isinstance(text, str) or not text:
             return self.triggered_reason
-        min_span, min_repeats, max_period = 1024, 20, 160
-        tail = self._tail + text
-        if "m" in text or "M" in text:
-            # Short words can interrupt an otherwise continuous thinking loop.
-            # This density rule never examines answers or tool arguments.
-            dense = len(self._HESITATION.findall(tail[-128:])) >= 12
-            if dense or self._FILLER.search(tail, max(0, len(tail) - len(text) - 1024)):
-                self.triggered_reason = f"{channel}:filler"
-                return self.triggered_reason
-        if len(tail) > self.WINDOW_CHARS:
-            tail = tail[-self.WINDOW_CHARS :]
-        self._tail = tail
-        self._since_check += len(text)
-        if self._since_check < self.CHECK_STRIDE_CHARS or len(tail) < min_span:
+        # Anchor checks to character offsets. A single large delta may contain
+        # both a whole loop and a nonrepeating suffix.
+        pos = 0
+        while pos < len(text):
+            size = min(self._until_check, len(text) - pos)
+            self._tail = (self._tail + text[pos:pos + size])[-self.WINDOW_CHARS:]
+            pos += size
+            self._until_check -= size
+            if not self._until_check:
+                self._until_check = self.CHECK_STRIDE_CHARS
+                self.triggered_reason = self._cycle()
+                if self.triggered_reason:
+                    break
+        return self.triggered_reason
+
+    def _cycle(self) -> str | None:
+        tail = self._tail
+        if len(tail) < self.MIN_SPAN:
             return None
-        self._since_check = 0
-        n = len(tail)
-        last_ch = tail[-1]
-        upper = min(max_period, n // min_repeats)
-        for period in range(2, upper + 1):
-            if tail[n - 1 - period] != last_ch:
+        for period in range(1, min(self.MAX_PERIOD, len(tail) // self.MIN_REPEATS) + 1):
+            if tail[-period - 1] != tail[-1]:
                 continue
-            unit = tail[n - period :]
-            if not tail.endswith(unit + unit):
-                continue
-            if not any(ch.isalnum() for ch in unit):
-                continue
-            need_reps = max(min_repeats, (min_span + period - 1) // period)
-            if need_reps * period > n:
-                continue
-            if tail.endswith(unit * need_reps):
-                self.triggered_reason = f"{channel}:p={period}:r={need_reps}"
-                return self.triggered_reason
+            unit = tail[-period:]
+            repeats = max(self.MIN_REPEATS, (self.MIN_SPAN + period - 1) // period)
+            if tail.endswith(unit * repeats) and any(ch.isalnum() for ch in unit):
+                return f"thinking:p={period}:r={repeats}"
         return None
 
 
@@ -328,6 +324,8 @@ class _StreamMetricsTracker:
                 self._apply_anthropic_usage(msg.get("usage"))
             return
         if ev_type == "content_block_start":
+            if self._guard is not None:
+                self._guard.reset_block()
             block = obj.get("content_block")
             if isinstance(block, dict) and block.get("type") == "tool_use":
                 self.has_answer = True
@@ -391,10 +389,12 @@ class _StreamMetricsTracker:
                     ):
                         self._mark_first_token()
                         self._delta_chunks += 1
+                        self._observe_reasoning(delta.get("reasoning_content") or delta.get("reasoning"))
                         self._append_text(delta.get("content"))
                         if delta.get("tool_calls"):
                             self.has_answer = True
-                        self._observe_reasoning(delta.get("reasoning_content") or delta.get("reasoning"))
+                        if self._guard is not None and (delta.get("content") or delta.get("tool_calls")):
+                            self._guard.reset_block()
                 elif c0.get("text"):
                     self._mark_first_token()
                     self._delta_chunks += 1

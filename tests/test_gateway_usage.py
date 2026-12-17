@@ -22,7 +22,7 @@ if str(TP4_DIR) not in sys.path:
 from miraged.cli import run_cli  # noqa: E402
 from miraged.config import load_cluster  # noqa: E402
 from miraged.daemon import MirageDaemon  # noqa: E402
-from miraged.gateway import _StreamMetricsTracker, compute_speed_metrics, make_gateway_server  # noqa: E402
+from miraged.gateway import _RepetitionGuard, _StreamMetricsTracker, compute_speed_metrics, make_gateway_server  # noqa: E402
 from miraged.http_api import make_server  # noqa: E402
 from miraged.store import MirageStore  # noqa: E402
 
@@ -189,6 +189,49 @@ def _http_post(host: str, port: int, path: str, body: dict[str, Any], headers: d
     r_hdrs = {k.lower(): v for k, v in resp.getheaders()}
     conn.close()
     return resp.status, r_hdrs, data
+
+
+@pytest.mark.parametrize("unit", ["A", "Hmm — ", "Wait. ", "再计算一下。", "نراجع ", "x" * 159 + "y"])
+def test_reasoning_loop_verdict_independent_of_delta_boundaries(unit):
+    text = "先看上下文。" + unit * (3600 // len(unit)) + "后续内容" * 1200
+    verdicts = []
+    for step in (1, 7, 256, 401, len(text)):
+        guard = _RepetitionGuard()
+        for i in range(0, len(text), step):
+            hit = guard.observe("thinking", text[i:i + step])
+            if hit:
+                break
+        assert hit and hit.startswith(f"thinking:p={len(unit)}:")
+        assert guard.observe("thinking", "end") == hit
+        verdicts.append(hit)
+    assert len(set(verdicts)) == 1
+
+
+def test_short_numbered_quotes_survive_any_stream_framing():
+    for word in ("Hmm", "Aha", "嗯"):
+        quote = "".join(f"{word} {i:02d} " for i in range(12)) + "继续检查原始输入和表格。" * 16
+        for step in (1, 8, len(quote)):
+            tracker = _StreamMetricsTracker("/v1/chat/completions", enable_loop_guard=True)
+            parts = [{"choices": [{"delta": {"reasoning_content": quote[i:i + step]}}]}
+                     for i in range(0, len(quote), step)]
+            wire = b"".join(b"data: " + json.dumps(p, ensure_ascii=False).encode() + b"\n\n" for p in parts)
+            wire += b"data: [DONE]\n\n"
+            assert b"".join(tracker.feed(wire[i:i + 19]) for i in range(0, len(wire), 19)) == wire
+            assert tracker.saw_done and not tracker.loop_guard_reason
+
+
+def test_distinct_thinking_blocks_do_not_form_a_loop():
+    reasoning = {"reasoning_content": "abc " * 180}
+    for separator in ({"content": "answer"}, {"tool_calls": [{"index": 0}]}):
+        tracker = _StreamMetricsTracker("/v1/chat/completions", enable_loop_guard=True)
+        for delta in (reasoning, separator, reasoning):
+            tracker.feed(b"data: " + json.dumps({"choices": [{"delta": delta}]}).encode() + b"\n\n")
+        assert tracker.loop_guard_reason is None
+    tracker = _StreamMetricsTracker("/v1/messages", enable_loop_guard=True)
+    for index in range(2):
+        tracker._observe_event({"type": "content_block_start", "index": index, "content_block": {"type": "thinking"}})
+        tracker._observe_event({"type": "content_block_delta", "index": index, "delta": {"thinking": "abc " * 180}})
+    assert tracker.loop_guard_reason is None
 
 
 def test_repetition_guard_never_truncates_answer_or_tool_bytes():

@@ -1506,35 +1506,12 @@ def test_dsv41_generation_config_and_repetition_guard(tmp_path: Path):
     assert cfg_doc["engine"]["prefill"] == "exact"
     assert cfg_doc["engine"]["prefill_bf16_partials"] is False
 
-    # Unit checks for _RepetitionGuard true positives & negatives.
-    g_think = _RepetitionGuard()
-    hit = None
-    for _ in range(250):
-        hit = g_think.observe("thinking", "Hmm — ")
-        if hit:
-            break
-    assert hit == "thinking:filler"
-    assert g_think.observe("thinking", "more") == hit
-    variants = "HUMM, humm... Hmm! hum humMm，Humm？"
-    g_varied = _RepetitionGuard()
-    for ch in variants * 2:
-        hit = g_varied.observe("thinking", ch)
-    assert hit == "thinking:filler"
-    assert _RepetitionGuard().observe("content", variants * 2) is None
-    assert _RepetitionGuard().observe("content", variants * 6) is None
-    mixed = "Hmm abc Hmm xyz " * 6
-    assert _RepetitionGuard().observe("thinking", mixed) == "thinking:filler"
-    assert _RepetitionGuard().observe("content", mixed) is None
-    assert _RepetitionGuard().observe("thinking", "hmm, this could work. " * 12) is None
-
-    g_phrase = _RepetitionGuard()
-    phrase = "Wait, let me double check that carefully. "
-    assert g_phrase.observe("thinking", phrase * 40) is not None
-
-    g_content = _RepetitionGuard()
-    assert g_content.observe("content", "Hmm — " * 600) is None
-
+    # Short quotes, variable lists, and visible repetitions are not sustained loops.
     for ch, sample in (
+        ("thinking", "Quoted text: " + "Hmm " * 12),
+        ("thinking", "HUMM, humm... Hmm! hum humMm，Humm？" * 2),
+        ("thinking", " ".join(f"Hmm {i}" for i in range(500))),
+        ("content", "Hmm — " * 600),
         ("thinking", "-" * 4000),
         ("thinking", "| --- " * 600),
         ("thinking", "\n" * 4000),
@@ -1586,7 +1563,8 @@ def test_dsv41_generation_config_and_repetition_guard(tmp_path: Path):
                     self.wfile.flush()
 
                 if prompt_txt == "BATCHED":
-                    emit(b'data: {"choices":[{"delta":{"reasoning_content":"humm humm humm humm humm humm humm humm humm humm humm humm"}}]}\n\ndata: [DONE]\n\n')
+                    payload = {"choices": [{"delta": {"reasoning_content": "一二三" * 600}}]}
+                    emit(b"data: " + json.dumps(payload, ensure_ascii=False).encode() + b"\n\ndata: [DONE]\n\n")
                 elif prompt_txt == "ONLY_REASONING":
                     emit(b'data: {"choices":[{"delta":{"reasoning_content":"processing"},"finish_reason":"length"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}\n\ndata: [DONE]\n\n')
                 elif "LOOP_THINK" in prompt_txt:
