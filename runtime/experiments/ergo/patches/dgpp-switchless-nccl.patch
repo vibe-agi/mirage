@@ -81,7 +81,7 @@ index 67ed7cbd..3499527f 100644
  add_test(NAME ergo_kernels_test COMMAND ergo_kernels_test)
  set_tests_properties(ergo_kernels_test PROPERTIES SKIP_RETURN_CODE 2)
 diff --git a/apps/dgpp_serve.cpp b/apps/dgpp_serve.cpp
-index 91c43a91..e7a0a50e 100644
+index 91c43a91..c186fb56 100644
 --- a/apps/dgpp_serve.cpp
 +++ b/apps/dgpp_serve.cpp
 @@ -69,6 +69,7 @@
@@ -220,19 +220,38 @@ index 91c43a91..e7a0a50e 100644
    // The index budget is the DeepSeek-V4.1 indexer's: no other family has a
    // configurable selection, so a key that names one is a misconfiguration.
    if (index_topk > 0 || candidate_topk_blocks > 0 || candidate_block_size > 0)
+@@ -1767,7 +1805,7 @@ int prefix_arena_slots(size_t bytes, double gib) {
+
+ int serve_openai(dgpp::sched::SchedulerEngine* engine, int64_t vocab_size,
+                  const std::vector<int64_t>& eos_ids, const std::string& ckpt,
+-                 const std::string& model_display, const ServeKnobs& k,
++                 const std::string& model_id, const std::string& model_alias, const ServeKnobs& k,
+                  bool no_eos, double boot_s,
+                  dgpp::serve::JournalWriter* journal,
+                  dgpp::serve::OpStreamObserver* oplog, const std::string& family_name,
 @@ -1784,8 +1822,9 @@ int serve_openai(dgpp::sched::SchedulerEngine* engine, int64_t vocab_size,
    std::unique_ptr<dgpp::serve::ModelFrontend> frontend;
    uint64_t template_hash = 0;
    if (family_name == "deepseek_v41") {
 -    frontend = std::make_unique<dgpp::serve::Dsv41Frontend>(&tok);
 -    template_hash = dgpp::text::Dsv41Prompt::source_hash();
-+    const auto encoding = dgpp::text::Dsv41Prompt::encoding_for_checkpoint(ckpt, model_display);
++    const auto encoding = dgpp::text::Dsv41Prompt::encoding_for_checkpoint(ckpt, model_id);
 +    frontend = std::make_unique<dgpp::serve::Dsv41Frontend>(&tok, encoding);
 +    template_hash = dgpp::text::Dsv41Prompt::source_hash(encoding);
      DGPP_LOG_INFO("serve: tokenizer {:#x}, the DeepSeek-V4.1 prompt renderer {:#x}", tok.revision_hash(),
                    template_hash);
    } else if (family_name == "deepseek_v4") {
-@@ -1856,6 +1895,8 @@ int serve_openai(dgpp::sched::SchedulerEngine* engine, int64_t vocab_size,
+@@ -1844,6 +1883,9 @@ int serve_openai(dgpp::sched::SchedulerEngine* engine, int64_t vocab_size,
+
+   dgpp::serve::ServiceConfig scfg;
+   scfg.file_inputs = k.file_inputs;
++  const std::string model_display = model_alias.empty()
++      ? (model_id.empty() ? fs::path(ckpt).filename().string() : model_id)
++      : model_alias;
+   scfg.model_id = model_display;
+   scfg.default_max_tokens = k.default_max_tokens;
+   scfg.queue_limit = k.queue_limit;
+@@ -1856,6 +1898,8 @@ int serve_openai(dgpp::sched::SchedulerEngine* engine, int64_t vocab_size,
    scfg.default_chat_template_kwargs = k.default_chat_template_kwargs;
    scfg.admission = k.admission;
    scfg.vocab_size = vocab_size;  // logit_bias's id bound
@@ -241,7 +260,7 @@ index 91c43a91..e7a0a50e 100644
    // The request-context surface (review item 7): what the app computed from
    // the family, the pool and the knob, verbatim onto /v1/models.
    scfg.position_ceiling = k.position_ceiling;
-@@ -1964,7 +2005,7 @@ int serve_openai(dgpp::sched::SchedulerEngine* engine, int64_t vocab_size,
+@@ -1964,7 +2008,7 @@ int serve_openai(dgpp::sched::SchedulerEngine* engine, int64_t vocab_size,
        try {
          const bool worked = pass();
          observe();
@@ -250,7 +269,7 @@ index 91c43a91..e7a0a50e 100644
        } catch (const std::exception& e) {
          fail_service(e.what());
          drained.store(true);
-@@ -2076,6 +2117,9 @@ int main(int argc, char** argv) {
+@@ -2076,6 +2120,9 @@ int main(int argc, char** argv) {
                    CUDART_VERSION / 1000, (CUDART_VERSION % 1000) / 10);
        return 0;
      }
@@ -260,7 +279,7 @@ index 91c43a91..e7a0a50e 100644
    }
    DGPP_LOG_INFO("dgpp-serve {} (git {})", DGPP_VERSION, DGPP_GIT_SHA);
    DGPP_LOG_INFO("host waits: {}", dgpp::cpu_wait::supported()
-@@ -2093,6 +2137,9 @@ int main(int argc, char** argv) {
+@@ -2093,6 +2140,9 @@ int main(int argc, char** argv) {
        "    engine knob below; flags given after it override\n"
        "  [--port N (default 18080; rank 0 only)]\n"
        "  [--bind-host IPV4 (default 0.0.0.0; rank 0 only)]\n"
@@ -270,7 +289,7 @@ index 91c43a91..e7a0a50e 100644
        "  [--metrics-port N (default 0 = off; ranks > 0 only)]: the peer's\n"
        "    dgpp_rank_* metrics listener (GET /metrics/prometheus); config ports.metrics\n"
        "  [--metrics-bind HOST (default: this rank's node address; resolves to IPv4; ranks > 0 "
-@@ -2175,6 +2222,14 @@ int main(int argc, char** argv) {
+@@ -2175,6 +2225,14 @@ int main(int argc, char** argv) {
        "      [--mtp-schedule-sampled-scale X (0.93; 0 = sampled requests verify\n"
        "        the whole block): a sampled request's acceptance as a fraction of\n"
        "        the confidence head's, with argmax drafts (--mtp-draft greedy)]\n"
@@ -285,7 +304,7 @@ index 91c43a91..e7a0a50e 100644
        "    [--sampling-candidates N (default 128, in [1, 256]): the sampled\n"
        "      pick's per-rank candidate width; narrower falls back more]\n"
        "  memory plan: [--memory-headroom-gib X (default 3)]: what the plan check keeps free\n"
-@@ -2231,12 +2286,12 @@ int main(int argc, char** argv) {
+@@ -2231,12 +2289,12 @@ int main(int argc, char** argv) {
        "    per-token, per-window and per-cache-decision lines sit at DEBUG\n"
        "    (DGPP_LOG_LEVEL=debug)\n";
 
@@ -300,7 +319,7 @@ index 91c43a91..e7a0a50e 100644
    int l2_prefetch_window_mib = 12, l2_prefetch_boundary_window_mib = 20;
    int dflash_depth = 0;
    std::string dflash_weights = "checkpoint";  // engine.dflash_weights: checkpoint | fp8
-@@ -2254,6 +2309,9 @@ int main(int argc, char** argv) {
+@@ -2254,6 +2312,9 @@ int main(int argc, char** argv) {
    std::string ngram_table = "resident";  // the Qwen n-gram table: resident | mmap
    std::string ngram_table_model;         // the table's shards from another cached snapshot (engine.ngram_table_model)
    std::string engram_source;             // the DeepSeek-V4.1 Engram tables' snapshot (engine.engram_source)
@@ -310,7 +329,7 @@ index 91c43a91..e7a0a50e 100644
    std::string fp8_head = "gemv";
    std::string draft_head = "exact";         // the MTP draft head's read: exact | screen (engine.draft_head)
    int draft_head_blocks = 32;               // the screen's candidate cap (engine.draft_head_blocks)
-@@ -2285,8 +2343,9 @@ int main(int argc, char** argv) {
+@@ -2285,8 +2346,9 @@ int main(int argc, char** argv) {
    bool decode_pdl = true;              // the decode graph's kernel edges programmatic (engine/graph_pdl.hpp)
    std::string prefill_window = "flash";  // the DeepSeek-V4.1 prefill's window attention: flash | scalar
    std::string decode_window = "flash";   // the DeepSeek-V4.1 decode's window attention: flash | scalar
@@ -321,7 +340,7 @@ index 91c43a91..e7a0a50e 100644
    // The opt-in YaRN rope ramp (engine.rope_scaling): absent = the plain
    // table, the default and the behaviour every earlier build had.
    std::optional<dgpp::RopeScaling> rope_scaling;
-@@ -2320,6 +2379,7 @@ int main(int argc, char** argv) {
+@@ -2320,6 +2382,7 @@ int main(int argc, char** argv) {
    bool prefix_head_snapshots = true;
    bool prefix_partial_hits = true;
    bool prefix_tail_snapshots = true;
@@ -329,7 +348,7 @@ index 91c43a91..e7a0a50e 100644
    int prefix_pin_max_pct = 50;
    // The bulk collective's sender pacing (prefill all-reduces): negative
    // derives the per-QP rate from the port at bus start.
-@@ -2347,6 +2407,12 @@ int main(int argc, char** argv) {
+@@ -2347,6 +2410,12 @@ int main(int argc, char** argv) {
    int mtp_schedule_max_live = 0;  // engine.mtp_schedule_max_live: past this many live requests a step verifies and drafts the minimum depth only (0: no limit)
    bool mtp_schedule_per_request = false;  // engine.mtp_schedule_per_request: a batched pass verifies each request's own depth
    bool mtp_schedule_best_option = false;  // engine.mtp_schedule_best_option: the recorded depth of the largest expected gain
@@ -342,7 +361,7 @@ index 91c43a91..e7a0a50e 100644
    bool mtp_schedule_adapt = true;  // lambda follows the modeled throughput (floored at the configured lambda)
    double mtp_schedule_sampled_scale = 0.93;  // engine.mtp_schedule_sampled_scale
    std::string mtp_draft = "auto";  // engine.mtp_draft: auto | sampled | greedy
-@@ -2386,6 +2452,11 @@ int main(int argc, char** argv) {
+@@ -2386,6 +2455,11 @@ int main(int argc, char** argv) {
    // because the flags after it override what it sets.
    std::string config_path;
    std::string http_bind = "0.0.0.0";
@@ -354,7 +373,7 @@ index 91c43a91..e7a0a50e 100644
    int config_rank = 0;
    bool memory_plan_only = false;  // --memory-plan: the check alone, then exit
    for (int i = 1; i + 1 < argc; ++i) {
-@@ -2403,7 +2474,10 @@ int main(int argc, char** argv) {
+@@ -2403,7 +2477,10 @@ int main(int argc, char** argv) {
      model_id = c.model;
      world = c.world();
      rank = config_rank;
@@ -366,7 +385,7 @@ index 91c43a91..e7a0a50e 100644
      port = static_cast<uint16_t>(c.http_port);
      http_bind = c.http_bind;
      tokenizer_word_cache_entries = c.tokenizer_word_cache_entries;
-@@ -2433,6 +2507,8 @@ int main(int argc, char** argv) {
+@@ -2433,6 +2510,8 @@ int main(int argc, char** argv) {
      ngram_table = e.ngram_table;
      ngram_table_model = e.ngram_table_model;
      engram_source = e.engram_source;
@@ -375,7 +394,7 @@ index 91c43a91..e7a0a50e 100644
      dense_weights = e.dense_weights;
      fp8_head = e.fp8_head;
      draft_head = e.draft_head;
-@@ -2465,6 +2541,7 @@ int main(int argc, char** argv) {
+@@ -2465,6 +2544,7 @@ int main(int argc, char** argv) {
      decode_window = e.decode_window;
      collective_transport = e.collective_transport;
      ergo_token_owned_decode = e.ergo_token_owned_decode;
@@ -383,7 +402,7 @@ index 91c43a91..e7a0a50e 100644
      rope_scaling = e.rope_scaling;
      embed_sharding = e.embed_sharding;
      mtp_head = e.mtp_head;
-@@ -2489,6 +2566,7 @@ int main(int argc, char** argv) {
+@@ -2489,6 +2569,7 @@ int main(int argc, char** argv) {
      l2_prefetch_window_mib = e.l2_prefetch_window_mib;
      l2_prefetch_boundary_window_mib = e.l2_prefetch_boundary_window_mib;
      l2_prefetch_boundary_rate = e.l2_prefetch_boundary_rate;
@@ -391,7 +410,7 @@ index 91c43a91..e7a0a50e 100644
      l2_prefetch_layer_rate = e.l2_prefetch_layer_rate;
      l2_prefetch_merge = e.l2_prefetch_merge;
      dflash_draft_batch = e.dflash_draft_batch;
-@@ -2505,6 +2583,12 @@ int main(int argc, char** argv) {
+@@ -2505,6 +2586,12 @@ int main(int argc, char** argv) {
      mtp_schedule_max_live = e.mtp_schedule_max_live;
      mtp_schedule_per_request = e.mtp_schedule_per_request;
      mtp_schedule_best_option = e.mtp_schedule_best_option;
@@ -404,7 +423,7 @@ index 91c43a91..e7a0a50e 100644
      mtp_schedule_adapt = e.mtp_schedule_adapt;
      mtp_schedule_sampled_scale = e.mtp_schedule_sampled_scale;
      mtp_draft = e.mtp_draft;
-@@ -2551,6 +2635,7 @@ int main(int argc, char** argv) {
+@@ -2551,6 +2638,7 @@ int main(int argc, char** argv) {
      prefix_head_snapshots = e.prefix_head_snapshots;
      prefix_partial_hits = e.prefix_partial_hits;
      prefix_tail_snapshots = e.prefix_tail_snapshots;
@@ -412,7 +431,7 @@ index 91c43a91..e7a0a50e 100644
      prefix_pin_max_pct = e.prefix_pin_max_pct;
      bulk_pace_gbps = e.bulk_pace_gbps;
      bulk_inflight = e.bulk_inflight;
-@@ -2559,7 +2644,9 @@ int main(int argc, char** argv) {
+@@ -2559,7 +2647,9 @@ int main(int argc, char** argv) {
      reasoning_in_content = e.reasoning_in_content;
      model_call_text = e.model_call_text;
      // The resident image cache's directory, unless the environment says.
@@ -423,7 +442,7 @@ index 91c43a91..e7a0a50e 100644
        setenv("DGPP_RESIDENT_CACHE_DIR",
               dgpp::serve::expand_home(c.paths.resident_cache).c_str(), 0);
      DGPP_LOG_INFO("config {}: model {}, world {}, rank {}, http :{}, fabric :{}, journal :{}",
-@@ -2576,6 +2663,7 @@ int main(int argc, char** argv) {
+@@ -2576,6 +2666,7 @@ int main(int argc, char** argv) {
      else if (a == "--checkpoint-dir") ckpt = next();
      else if (a == "--port") port = static_cast<uint16_t>(std::stoi(next()));
      else if (a == "--bind-host") http_bind = next();
@@ -431,7 +450,7 @@ index 91c43a91..e7a0a50e 100644
      else if (a == "--stream-flush") {
        stream_flush = next();
        if (!dgpp::serve::valid_stream_flush(stream_flush)) {
-@@ -2605,6 +2693,8 @@ int main(int argc, char** argv) {
+@@ -2605,6 +2696,8 @@ int main(int argc, char** argv) {
      else if (a == "--ngram-table") ngram_table = next();
      else if (a == "--ngram-table-model") ngram_table_model = next();
      else if (a == "--engram-source") engram_source = next();
@@ -440,7 +459,7 @@ index 91c43a91..e7a0a50e 100644
      else if (a == "--dense-weights") dense_weights = next();
      else if (a == "--fp8-head")
        fp8_head = next();
-@@ -2640,6 +2730,8 @@ int main(int argc, char** argv) {
+@@ -2640,6 +2733,8 @@ int main(int argc, char** argv) {
      else if (a == "--decode-graph") decode_graph = true;
      else if (a == "--ergo-token-owned-decode") ergo_token_owned_decode = true;
      else if (a == "--no-ergo-token-owned-decode") ergo_token_owned_decode = false;
@@ -449,7 +468,7 @@ index 91c43a91..e7a0a50e 100644
      else if (a == "--graph-batch-min-live")
        graph_batch_min_live = std::stoi(next());
      else if (a == "--mtp") {
-@@ -2667,6 +2759,7 @@ int main(int argc, char** argv) {
+@@ -2667,6 +2762,7 @@ int main(int argc, char** argv) {
      else if (a == "--l2-prefetch-window-mib") l2_prefetch_window_mib = std::stoi(next());
      else if (a == "--l2-prefetch-boundary-window-mib") l2_prefetch_boundary_window_mib = std::stoi(next());
      else if (a == "--l2-prefetch-boundary-rate") l2_prefetch_boundary_rate = next();
@@ -457,7 +476,7 @@ index 91c43a91..e7a0a50e 100644
      else if (a == "--l2-prefetch-layer-rate") l2_prefetch_layer_rate = next();
      else if (a == "--no-l2-prefetch-merge") l2_prefetch_merge = false;
      else if (a == "--no-dflash-draft-batch") dflash_draft_batch = false;
-@@ -2697,6 +2790,12 @@ int main(int argc, char** argv) {
+@@ -2697,6 +2793,12 @@ int main(int argc, char** argv) {
      else if (a == "--mtp-schedule-max-live") mtp_schedule_max_live = std::stoi(next());
      else if (a == "--mtp-schedule-per-request") mtp_schedule_per_request = true;
      else if (a == "--mtp-schedule-best-option") mtp_schedule_best_option = true;
@@ -470,7 +489,7 @@ index 91c43a91..e7a0a50e 100644
      else if (a == "--mtp-schedule-adapt") mtp_schedule_adapt = true;
      else if (a == "--mtp-schedule-fixed-lambda") mtp_schedule_adapt = false;
      else if (a == "--mtp-schedule-sampled-scale") mtp_schedule_sampled_scale = std::stod(next());
-@@ -2759,9 +2858,13 @@ int main(int argc, char** argv) {
+@@ -2759,9 +2861,13 @@ int main(int argc, char** argv) {
      else if (a == "--no-prefix-tail-snapshots") prefix_tail_snapshots = false;
      else if (a == "--bulk-pace-gbps") bulk_pace_gbps = std::stod(next());
      else if (a == "--bulk-inflight") bulk_inflight = std::stoi(next());
@@ -485,7 +504,7 @@ index 91c43a91..e7a0a50e 100644
      else if (a == "--fabric-port")
        fabric_port = static_cast<uint16_t>(std::stoi(next()));
      else if (a == "--journal-port")
-@@ -2855,6 +2958,14 @@ int main(int argc, char** argv) {
+@@ -2855,6 +2961,14 @@ int main(int argc, char** argv) {
      if (!lookup_tail_cli) lookup_tail = 0;
      if (!draft_head_cli) draft_head = "exact";
    }
@@ -500,7 +519,7 @@ index 91c43a91..e7a0a50e 100644
    // The DFlash2 block drafter (models/dflash2/drafter.hpp): a standalone
    // checkpoint (a directory or a cached HF id) that replaces the MTP
    // draft. World 1 without the decode graph is the eager engine's drafter
-@@ -2932,6 +3043,42 @@ int main(int argc, char** argv) {
+@@ -2932,6 +3046,42 @@ int main(int argc, char** argv) {
        return 2;
      }
    }
@@ -543,7 +562,7 @@ index 91c43a91..e7a0a50e 100644
    // Admission remains automatic/on/off through the settings handshake.
    // Resolve it from the constructed engine before publishing the warm record.
    // ---- the fabric's first handshake: the head pushes the
-@@ -2942,13 +3089,51 @@ int main(int argc, char** argv) {
+@@ -2942,13 +3092,51 @@ int main(int argc, char** argv) {
    // or file supplied only the bootstrap (rank 0's address, the journal
    // port, this rank) and the local paths. The bus world forms later, after
    // the model build, exactly as before (its connect retries too).
@@ -595,7 +614,7 @@ index 91c43a91..e7a0a50e 100644
      return std::format(
                 "model={} world={} fabric={} journal={} conc={} kv={} kvdt={} act={} pfattn={} "
                 "dcattn={} ngt={} dw={} mtpef={} bfw={} "
-@@ -3005,10 +3190,23 @@ int main(int argc, char** argv) {
+@@ -3005,10 +3193,23 @@ int main(int argc, char** argv) {
             // On by default and absent from the line then, so a world that
             // leaves it alone keeps the identity it had before the key.
             (prefix_tail_snapshots ? "" : " ptail=0") +
@@ -623,7 +642,7 @@ index 91c43a91..e7a0a50e 100644
    };
    // Dory1.0-4B is a one-rank family (the reference refuses
    // tensor_parallel_size != 1; docs/dory_plan.md §2): refuse a world > 1
-@@ -3085,6 +3283,7 @@ int main(int argc, char** argv) {
+@@ -3085,6 +3286,7 @@ int main(int argc, char** argv) {
          ws.l2_prefetch_window_mib = l2_prefetch_window_mib;
          ws.l2_prefetch_boundary_window_mib = l2_prefetch_boundary_window_mib;
          ws.l2_prefetch_boundary_rate = l2_prefetch_boundary_rate;
@@ -631,7 +650,7 @@ index 91c43a91..e7a0a50e 100644
          ws.l2_prefetch_layer_rate = l2_prefetch_layer_rate;
          ws.l2_prefetch_merge = l2_prefetch_merge;
          ws.dflash_draft_batch = dflash_draft_batch;
-@@ -3105,6 +3304,7 @@ int main(int argc, char** argv) {
+@@ -3105,6 +3307,7 @@ int main(int argc, char** argv) {
          ws.decode_window = decode_window;
          ws.collective_transport = collective_transport;
          ws.ergo_token_owned_decode = ergo_token_owned_decode;
@@ -639,7 +658,7 @@ index 91c43a91..e7a0a50e 100644
          ws.rope_scaling = rope_scaling;
          ws.embed_sharding = embed_sharding;
          ws.mtp_head = mtp_head;
-@@ -3127,6 +3327,12 @@ int main(int argc, char** argv) {
+@@ -3127,6 +3330,12 @@ int main(int argc, char** argv) {
          ws.mtp_schedule_max_live = mtp_schedule_max_live;
          ws.mtp_schedule_per_request = mtp_schedule_per_request;
          ws.mtp_schedule_best_option = mtp_schedule_best_option;
@@ -652,7 +671,7 @@ index 91c43a91..e7a0a50e 100644
          ws.mtp_schedule_adapt = mtp_schedule_adapt;
          ws.mtp_schedule_sampled_scale = mtp_schedule_sampled_scale;
          ws.mtp_draft = mtp_draft;
-@@ -3157,6 +3363,7 @@ int main(int argc, char** argv) {
+@@ -3157,6 +3366,7 @@ int main(int argc, char** argv) {
          ws.prefix_head_snapshots = prefix_head_snapshots;
          ws.prefix_partial_hits = prefix_partial_hits;
          ws.prefix_tail_snapshots = prefix_tail_snapshots;
@@ -660,7 +679,7 @@ index 91c43a91..e7a0a50e 100644
          ws.prefix_pin_max_pct = prefix_pin_max_pct;
          ws.bulk_pace_gbps = bulk_pace_gbps;
          ws.bulk_inflight = bulk_inflight;
-@@ -3172,12 +3379,17 @@ int main(int argc, char** argv) {
+@@ -3172,12 +3382,17 @@ int main(int argc, char** argv) {
          ws.nvme_cache_persist = nvme_cache_persist;
          ws.nvme_cache_reuse_binding = nvme_cache_reuse_binding;
          ws.nvme_cache_op_timeout_s = nvme_cache_op_timeout_s;
@@ -680,7 +699,7 @@ index 91c43a91..e7a0a50e 100644
          dgpp::serve::WorldSettings ws;
          if (!dgpp::serve::wait_journal_settings(
                  &*reader, [rank] { return peer_should_stop(rank); }, &ws,
-@@ -3188,6 +3400,26 @@ int main(int argc, char** argv) {
+@@ -3188,6 +3403,26 @@ int main(int argc, char** argv) {
          const std::string own = canonical();
          if (ws.runtime_adapter_id != runtime_adapter_id)
            throw std::runtime_error("runtime adapter opt-in/content differs across ranks");
@@ -707,7 +726,7 @@ index 91c43a91..e7a0a50e 100644
          model_id = ws.model;
          if (model_id.empty()) ckpt = ws.checkpoint;
          world = ws.world;
-@@ -3222,6 +3454,7 @@ int main(int argc, char** argv) {
+@@ -3222,6 +3457,7 @@ int main(int argc, char** argv) {
          l2_prefetch_window_mib = ws.l2_prefetch_window_mib;
          l2_prefetch_boundary_window_mib = ws.l2_prefetch_boundary_window_mib;
          l2_prefetch_boundary_rate = ws.l2_prefetch_boundary_rate;
@@ -715,7 +734,7 @@ index 91c43a91..e7a0a50e 100644
          l2_prefetch_layer_rate = ws.l2_prefetch_layer_rate;
          l2_prefetch_merge = ws.l2_prefetch_merge;
          dflash_draft_batch = ws.dflash_draft_batch;
-@@ -3242,6 +3475,7 @@ int main(int argc, char** argv) {
+@@ -3242,6 +3478,7 @@ int main(int argc, char** argv) {
          decode_window = ws.decode_window;
          collective_transport = ws.collective_transport;
          ergo_token_owned_decode = ws.ergo_token_owned_decode;
@@ -723,7 +742,7 @@ index 91c43a91..e7a0a50e 100644
          rope_scaling = ws.rope_scaling;
          embed_sharding = ws.embed_sharding;
          mtp_head = ws.mtp_head;
-@@ -3264,6 +3498,12 @@ int main(int argc, char** argv) {
+@@ -3264,6 +3501,12 @@ int main(int argc, char** argv) {
          mtp_schedule_max_live = ws.mtp_schedule_max_live;
          mtp_schedule_per_request = ws.mtp_schedule_per_request;
          mtp_schedule_best_option = ws.mtp_schedule_best_option;
@@ -736,7 +755,7 @@ index 91c43a91..e7a0a50e 100644
          mtp_schedule_adapt = ws.mtp_schedule_adapt;
          mtp_schedule_sampled_scale = ws.mtp_schedule_sampled_scale;
          mtp_draft = ws.mtp_draft;
-@@ -3294,6 +3534,7 @@ int main(int argc, char** argv) {
+@@ -3294,6 +3537,7 @@ int main(int argc, char** argv) {
          prefix_head_snapshots = ws.prefix_head_snapshots;
          prefix_partial_hits = ws.prefix_partial_hits;
          prefix_tail_snapshots = ws.prefix_tail_snapshots;
@@ -744,7 +763,7 @@ index 91c43a91..e7a0a50e 100644
          prefix_pin_max_pct = ws.prefix_pin_max_pct;
          bulk_pace_gbps = ws.bulk_pace_gbps;
          bulk_inflight = ws.bulk_inflight;
-@@ -3302,6 +3543,7 @@ int main(int argc, char** argv) {
+@@ -3302,6 +3546,7 @@ int main(int argc, char** argv) {
          reasoning_in_content = ws.reasoning_in_content;
          nvme_cache = ws.nvme_cache;
          nvme_cache_reuse_binding = ws.nvme_cache_reuse_binding;
@@ -752,7 +771,7 @@ index 91c43a91..e7a0a50e 100644
          if (nvme_cache) {
            nvme_cache_gib = ws.nvme_cache_capacity_gib;
            nvme_cache_min_tokens = ws.nvme_cache_min_tokens;
-@@ -3465,6 +3707,7 @@ int main(int argc, char** argv) {
+@@ -3465,6 +3710,7 @@ int main(int argc, char** argv) {
        l2.form = dgpp::l2_prefetch_form(l2_prefetch_form);
        l2.full_form = dgpp::l2_prefetch_full_form(l2_prefetch_full_form);
        l2.boundary_rate = dgpp::l2_prefetch_rate(l2_prefetch_boundary_rate);
@@ -760,7 +779,7 @@ index 91c43a91..e7a0a50e 100644
        l2.layer_rate = dgpp::l2_prefetch_rate(l2_prefetch_layer_rate);
        dgpp::l2_prefetch_configure(l2);
      } catch (const std::exception& e) {
-@@ -3748,7 +3991,8 @@ int main(int argc, char** argv) {
+@@ -3748,7 +3994,8 @@ int main(int argc, char** argv) {
         attention_weights != "checkpoint" || !dflash_model.empty() || nvme_cache || lookup_draft ||
         prefill_bf16_partials || prefill_fold_scales || expert_gemm != "wide" ||
         expert_gemm_prefetch != 3 || !expert_tile_list || expert_gemm_pair ||
@@ -770,7 +789,7 @@ index 91c43a91..e7a0a50e 100644
      DGPP_LOG_ERROR(
          "engine.runtime_adapters requires BF16/FP8 KV, checkpoint/BF12 weights, checkpoint "
          "attention, no external/lookup drafts or NVMe cache, and the default "
-@@ -3786,7 +4030,18 @@ int main(int argc, char** argv) {
+@@ -3786,7 +4033,18 @@ int main(int argc, char** argv) {
      loop_options.strength = loop_guidance_strength;
      std::unique_ptr<ServeFamily> family =
          make_family(ckpt, world, kv_format, rope_scaling, fp8_head == "mma", index_topk, candidate_topk_blocks,
@@ -790,7 +809,7 @@ index 91c43a91..e7a0a50e 100644
      if (prefill_chunk_tokens > 0) {
        family->set_prefill_chunk_tokens(prefill_chunk_tokens);
        DGPP_LOG_INFO("rank {}: a prefill forward takes up to {} tokens (engine.prefill_chunk_tokens)", rank,
-@@ -4134,6 +4389,13 @@ int main(int argc, char** argv) {
+@@ -4134,6 +4392,13 @@ int main(int argc, char** argv) {
      const size_t kNvmeChunkBytes = static_cast<size_t>(nvme_cache_chunk_mib) << 20;
      const size_t nvme_staging_bytes = nvme_cache ? dgpp::nvme_tier_staging_bytes(kNvmeChunkBytes) : 0;
      dgpp::serve::NvmeCachePlan nvme_plan;
@@ -804,7 +823,7 @@ index 91c43a91..e7a0a50e 100644
      // The binding a slab that outlives the process is kept under: the
      // binary (a release may lay a block's planes out differently at the
      // same byte count, or compute its KV differently), the checkpoint, the
-@@ -4142,7 +4404,7 @@ int main(int argc, char** argv) {
+@@ -4142,7 +4407,7 @@ int main(int argc, char** argv) {
      const std::string nvme_binding =
          nvme_cache && nvme_cache_persist
              ? dgpp::serve::nvme_cache_binding(
@@ -813,7 +832,7 @@ index 91c43a91..e7a0a50e 100644
                    snapshot_bytes, nvme_cache_gib, block_tokens, world, nvme_cache_reuse_binding)
              : std::string();
      if (nvme_cache) {
-@@ -4181,14 +4443,26 @@ int main(int argc, char** argv) {
+@@ -4181,14 +4446,26 @@ int main(int argc, char** argv) {
              : 0;
      // Every sharded MoE fold records a gather as well. Preserve the entire
      // ordinary graph budget, including the drafter and sampling collectives.
@@ -847,7 +866,7 @@ index 91c43a91..e7a0a50e 100644
      const size_t extra_graph_bytes =
          static_cast<size_t>(extra_graph_nodes) * dgpp::net::kBusMaxGraphVariants *
          (sizeof(dgpp::net::BusAllReduceCtl) +
-@@ -4228,6 +4502,16 @@ int main(int argc, char** argv) {
+@@ -4228,6 +4505,16 @@ int main(int argc, char** argv) {
      // The recorded decode graphs, for a family that says what one holds:
      // the variants a warm-up records, counted as the engine counts its
      // scheduled depth options (configure_verify_schedule).
@@ -864,7 +883,7 @@ index 91c43a91..e7a0a50e 100644
      size_t graph_bytes = 0;
      if (decode_graph && family->graph_variant_bytes(!dflash_dir.empty()) > 0) {
        const int depth = graph_rows_per_request - 1;
-@@ -4244,11 +4528,24 @@ int main(int argc, char** argv) {
+@@ -4244,11 +4531,24 @@ int main(int argc, char** argv) {
        }
        int shared_rows = 0;
        const int variants = dgpp::scheduled_graph_variants(max_concurrency, depth, decode_rows, options,
@@ -894,7 +913,17 @@ index 91c43a91..e7a0a50e 100644
        DGPP_LOG_INFO("rank {}: the decode graphs in the memory plan's engine item: {} variants and {} for steps that "
                      "also prefill, {}",
                      rank, variants, mixed, gib(static_cast<double>(graph_bytes)));
-@@ -4339,9 +4636,11 @@ int main(int argc, char** argv) {
+@@ -4329,19 +4629,16 @@ int main(int argc, char** argv) {
+     }
+     std::vector<int64_t> eos =
+         no_eos ? std::vector<int64_t>{} : generation_eos;
+-    const std::string model_display = model_alias.empty()
+-                                            ? (model_id.empty()
+-                                                   ? fs::path(ckpt).filename().string()
+-                                                   : model_id)
+-                                            : model_alias;
+     // Constrained decoding (M6 6g): every rank builds the grammar's token
+     // table from the same tokenizer.json, so the masks it derives from a
      // journal record are identical on every rank. Peers keep no tokenizer
      // otherwise (records carry ids); this table is the one thing of it
      // they need.
@@ -906,7 +935,7 @@ index 91c43a91..e7a0a50e 100644
        // The DSML tag spelling is the family's (the two DeepSeek families
        // share the tag token; the tokenizer cannot tell them apart).
        // Ergo's markers are control tokens its format names, not markers a
-@@ -4367,6 +4666,16 @@ int main(int argc, char** argv) {
+@@ -4367,6 +4664,16 @@ int main(int argc, char** argv) {
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
        return v;
      }();
@@ -923,7 +952,7 @@ index 91c43a91..e7a0a50e 100644
      const auto boot_s = [&] {
        return std::chrono::duration<double>(
                   std::chrono::steady_clock::now() - t_boot)
-@@ -4377,6 +4686,7 @@ int main(int argc, char** argv) {
+@@ -4377,6 +4684,7 @@ int main(int argc, char** argv) {
      knobs.http_port = port;
      knobs.tokenizer_word_cache_entries = tokenizer_word_cache_entries;
      knobs.http_bind = http_bind;
@@ -931,7 +960,7 @@ index 91c43a91..e7a0a50e 100644
      knobs.http_max_body_bytes = http_max_body_bytes;
      knobs.sse_ping_interval = sse_ping_interval;
      knobs.stream_flush = stream_flush;
-@@ -4396,6 +4706,7 @@ int main(int argc, char** argv) {
+@@ -4396,6 +4704,7 @@ int main(int argc, char** argv) {
      knobs.admission.prefix_head_snapshots = prefix_head_snapshots;
      knobs.admission.prefix_partial_hits = prefix_partial_hits;
      knobs.admission.prefix_tail_snapshots = prefix_tail_snapshots;
@@ -939,7 +968,7 @@ index 91c43a91..e7a0a50e 100644
      knobs.admission.prefix_pin_max_pct = prefix_pin_max_pct;
      knobs.default_max_tokens = default_max_tokens;
      knobs.file_inputs = file_inputs;
-@@ -4426,16 +4737,25 @@ int main(int argc, char** argv) {
+@@ -4426,16 +4735,25 @@ int main(int argc, char** argv) {
        PinnedWords sample_gather(dgpp::sampling_gather_scratch_elems(family->vocab_size()));
        std::unique_ptr<dgpp::net::CollectiveBus> bus;
        try {
@@ -970,7 +999,7 @@ index 91c43a91..e7a0a50e 100644
          bus = std::make_unique<dgpp::net::CollectiveBus>(bus_options);
          std::string err;
          if (!bus->start(&err))
-@@ -4553,17 +4873,22 @@ int main(int argc, char** argv) {
+@@ -4553,17 +4871,22 @@ int main(int argc, char** argv) {
                                             : "no previous index every rank holds; explicit reuse refused"));
                  eng->disk_adopt(adopt);
                }
@@ -996,7 +1025,7 @@ index 91c43a91..e7a0a50e 100644
            return ok;
          };
          if (decode_graph) {
-@@ -4597,11 +4922,27 @@ int main(int argc, char** argv) {
+@@ -4597,11 +4920,27 @@ int main(int argc, char** argv) {
            graph_engine->set_block_verify(mtp_verify == "block");
            graph_engine->set_decode_pdl(decode_pdl);
            graph_engine->set_prefill_group(prefill_group);
@@ -1027,7 +1056,7 @@ index 91c43a91..e7a0a50e 100644
            if (lookup_tail > 0)
              DGPP_LOG_INFO("rank {}: lookup tail mode: {} extra verify rows past the MTP block (fewer batch "
                            "slots for a longer block while copying)",
-@@ -4644,16 +4985,43 @@ int main(int argc, char** argv) {
+@@ -4644,16 +4983,43 @@ int main(int argc, char** argv) {
                                       : dgpp::verify_reservation_lambda(static_cast<float>(mtp_schedule_base_ms),
                                                                         static_cast<float>(mtp_schedule_row_ms));
              graph_engine->set_sampled_schedule_scale(static_cast<float>(mtp_schedule_sampled_scale));
@@ -1072,7 +1101,7 @@ index 91c43a91..e7a0a50e 100644
            }
            // Record every graph variant now, on every rank at this same
            // point, so no capture pauses a live stream later. The warm-up
-@@ -4688,6 +5056,7 @@ int main(int argc, char** argv) {
+@@ -4688,6 +5054,7 @@ int main(int argc, char** argv) {
            knobs.admission = dgpp::serve::resolve_prefill_policy(
                knobs.admission, *engine, prefill_early_admission_override);
            peer_policy = knobs.admission;
@@ -1080,7 +1109,7 @@ index 91c43a91..e7a0a50e 100644
            enable_nvme_cache(engine.get());
            // The eager fabric path exchanges the warm record too: it
            // carries the admission policy (no capture to start here).
-@@ -4699,7 +5068,7 @@ int main(int argc, char** argv) {
+@@ -4699,7 +5066,7 @@ int main(int argc, char** argv) {
            }
          }
 
@@ -1089,7 +1118,7 @@ index 91c43a91..e7a0a50e 100644
            // The configuration check: this rank would run a
            // different world than rank 0 — a different model, world size,
            // fabric port or engine knob. The op streams could never agree;
-@@ -4708,7 +5077,7 @@ int main(int argc, char** argv) {
+@@ -4708,7 +5075,7 @@ int main(int argc, char** argv) {
            DGPP_LOG_ERROR(
                "rank {}: configuration differs from rank 0's (digest {} vs {}); "
                "this rank runs: {} — refusing to serve",
@@ -1098,14 +1127,27 @@ index 91c43a91..e7a0a50e 100644
            return 1;
          }
          if (rank != 0) {
-@@ -4824,6 +5193,7 @@ int main(int argc, char** argv) {
+@@ -4779,7 +5146,7 @@ int main(int argc, char** argv) {
+         dgpp::serve::OpStreamObserver oplog;  // rank 0's audit leg
+         open_ops_file(&oplog, "serve_rank0.ops");
+         const int rc = serve_openai(engine_ptr(), family->vocab_size(), generation_eos, ckpt,
+-                                    model_display, knobs, no_eos, boot_s(), journal ? &*journal : nullptr, &oplog,
++                                    model_id, model_alias, knobs, no_eos, boot_s(), journal ? &*journal : nullptr, &oplog,
+                                     family->name(), family->model_opens_thinking(), &bus->completion_epoch());
+         engine_release();
+         cudaFreeHost(pick_scratch);
+@@ -4824,9 +5191,10 @@ int main(int argc, char** argv) {
          &grammar_vocab, prefix_slots);
      knobs.admission = dgpp::serve::resolve_prefill_policy(
          knobs.admission, *engine, prefill_early_admission_override);
 +    engine->set_dspark_vocab_hash(tokenizer_vocab_hash);
      enable_nvme_cache(engine.get());
      const int rc = serve_openai(engine.get(), family->vocab_size(), generation_eos, ckpt,
-                                 model_display, knobs, no_eos, boot_s(), /*journal=*/nullptr,
+-                                model_display, knobs, no_eos, boot_s(), /*journal=*/nullptr,
++                                model_id, model_alias, knobs, no_eos, boot_s(), /*journal=*/nullptr,
+                                 /*oplog=*/nullptr, family->name(), family->model_opens_thinking());
+     engine.reset();
+     family->destroy_model();
 diff --git a/apps/ergo_forward_check.cpp b/apps/ergo_forward_check.cpp
 index 06bdd193..131f5a9a 100644
 --- a/apps/ergo_forward_check.cpp
@@ -30787,7 +30829,7 @@ index a9ad9ca6..9142f663 100644
      return tok_->decode(ids, /*skip_special_tokens=*/true);
    }
 diff --git a/src/serve/generation_service.cpp b/src/serve/generation_service.cpp
-index 203d1a34..99040938 100644
+index 203d1a34..0e6777b7 100644
 --- a/src/serve/generation_service.cpp
 +++ b/src/serve/generation_service.cpp
 @@ -19,7 +19,10 @@
@@ -31025,7 +31067,27 @@ index 203d1a34..99040938 100644
    file_inputs_.stop();
    stop_preparation();
    for (auto& worker : preparation_workers_) worker.join();
-@@ -853,16 +970,16 @@ void GenerationService::pump_preparations() {
+@@ -757,6 +874,10 @@ void GenerationService::enqueue_preparation(const HttpRequest& request, HttpResp
+   preparation_cv_.notify_one();
+ }
+
++static bool chat_path(std::string_view path) {
++  return path == "/v1/chat/completions" || path == "/v1/chat/completions/count_tokens";
++}
++
+ void GenerationService::preparation_loop() {
+   for (;;) {
+     std::shared_ptr<PreparationJob> job;
+@@ -777,7 +898,7 @@ void GenerationService::preparation_loop() {
+       try {
+         if (job->request.path == "/v1/completions")
+           prepare_completions(job->request, result);
+-        else if (job->request.path == "/v1/chat/completions" &&
++        else if (chat_path(job->request.path) &&
+                  !job->file_processed && FileInputs::needed(job->request))
+           result.needs_file = true;
+         else
+@@ -853,16 +974,16 @@ void GenerationService::pump_preparations() {
            std::chrono::duration<double>(result.started - result.queued).count());
        stats_.preparation_work_s.observe(
            std::chrono::duration<double>(result.finished - result.started).count());
@@ -31048,7 +31110,7 @@ index 203d1a34..99040938 100644
      } else if (result.needs_file) {
        try {
          enqueue_file_work(job->request, *job->writer, true, result.tag, result.arrived);
-@@ -1186,7 +1303,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
+@@ -1186,7 +1307,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
        const auto* custom = tool.find("custom");
        if (!custom || !custom->is_object()) return refuse("custom must be an object", where);
        const auto* name = custom->find("name");
@@ -31057,7 +31119,7 @@ index 203d1a34..99040938 100644
        std::string description;
        if (const auto* d = custom->find("description")) {
          if (!d->is_string()) return refuse("description must be a string", where + ".description");
-@@ -1239,7 +1356,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
+@@ -1239,7 +1360,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
    std::vector<std::string> tool_names;
    if (tools != nullptr) {
      if (!tools->is_array()) return refuse("tools must be an array", "tools");
@@ -31066,7 +31128,7 @@ index 203d1a34..99040938 100644
      for (size_t i = 0; i < tools->items().size(); ++i) {
        const Value& t = tools->items()[i];
        const std::string where = "tools[" + std::to_string(i) + "]";
-@@ -1256,7 +1373,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
+@@ -1256,7 +1377,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
        const Value* name = def.find("name");
        if (!api_name_ok(name))
          return refuse(where + ".function.name is required and must be a "
@@ -31075,7 +31137,7 @@ index 203d1a34..99040938 100644
                        where + ".function.name");
        const Value* params = def.find("parameters");
        if (std::find(tool_names.begin(), tool_names.end(), name->as_string()) != tool_names.end())
-@@ -1523,7 +1640,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
+@@ -1523,7 +1644,7 @@ bool GenerationService::parse_chat(const dgpp::minijson::Value& body, PreparedRe
                          "response_format.json_schema");
          const Value* name = js->find("name");
          if (!api_name_ok(name))
@@ -31084,7 +31146,7 @@ index 203d1a34..99040938 100644
                          "letters, digits, underscores or dashes",
                          "response_format.json_schema.name");
          const Value* strict_v = js->find("strict");
-@@ -2023,7 +2140,7 @@ void GenerationService::respond_error(HttpResponseWriter& w, int status,
+@@ -2023,7 +2144,7 @@ void GenerationService::respond_error(HttpResponseWriter& w, int status,
    }
    PreparedRequest result;
    respond_error(result, status, message, type, param, code);
@@ -31093,7 +31155,7 @@ index 203d1a34..99040938 100644
  }
 
  void GenerationService::respond_error(PreparedRequest& w, int status, const std::string& message,
-@@ -2044,7 +2161,7 @@ void GenerationService::respond_error(PreparedRequest& w, int status, const std:
+@@ -2044,7 +2165,7 @@ void GenerationService::respond_error(PreparedRequest& w, int status, const std:
    else
      append_json_string(&body, code);
    body.append("}}");
@@ -31102,17 +31164,16 @@ index 203d1a34..99040938 100644
  }
 
  // ---------------------------------------------------------------------------
-@@ -2058,7 +2175,8 @@ void GenerationService::handle(const HttpRequest& req,
+@@ -2058,7 +2179,7 @@ void GenerationService::handle(const HttpRequest& req,
      enqueue_file_work(req, w, false);
      return;
    }
 -  if (p == "/v1/chat/completions" || p == "/v1/completions" || p == "/v1/responses") {
-+  if (p == "/v1/chat/completions" || p == "/v1/chat/completions/count_tokens" ||
-+      p == "/v1/completions" || p == "/v1/responses") {
++  if (chat_path(p) || p == "/v1/completions" || p == "/v1/responses") {
      if (req.method != "POST") {
        respond_error(w, 405, req.method + " is not allowed here; use POST",
                      "invalid_request_error");
-@@ -2100,10 +2218,464 @@ void GenerationService::handle(const HttpRequest& req,
+@@ -2100,10 +2221,464 @@ void GenerationService::handle(const HttpRequest& req,
      route_metrics(w);
      return;
    }
@@ -31577,7 +31638,7 @@ index 203d1a34..99040938 100644
  void GenerationService::route_health(HttpResponseWriter& w) const {
    std::string failure;
    {
-@@ -2352,6 +2924,13 @@ void GenerationService::prepare_chat_completions(const HttpRequest& req,
+@@ -2352,6 +2927,13 @@ void GenerationService::prepare_chat_completions(const HttpRequest& req,
        prompt_cache_key = std::string(ckv->as_string());
      }
    }
@@ -31591,7 +31652,7 @@ index 203d1a34..99040938 100644
 
    // Sampling: the spec over the model's defaults (M6 6b). temperature 0
    // is the exact greedy path; anything the engine cannot execute is a 400.
-@@ -2436,6 +3015,13 @@ void GenerationService::prepare_chat_completions(const HttpRequest& req,
+@@ -2436,6 +3018,13 @@ void GenerationService::prepare_chat_completions(const HttpRequest& req,
                    "invalid_request_error", "messages");
      return;
    }
@@ -31605,7 +31666,7 @@ index 203d1a34..99040938 100644
    const bool opens_thinking = markers_.prompt_opens_thinking(prompt);
    ToolCallParser::Options popts;
    popts.track_tokens = logprobs >= 0;
-@@ -2502,7 +3088,7 @@ void GenerationService::prepare_chat_completions(const HttpRequest& req,
+@@ -2502,7 +3091,7 @@ void GenerationService::prepare_chat_completions(const HttpRequest& req,
    for (const auto& image : images) payload += image.rgb.size();
    if (payload > cfg_.preparation_max_bytes / static_cast<size_t>(n) ||
        !reserve_prepared_payload(w, payload * static_cast<size_t>(n))) {
@@ -31614,7 +31675,7 @@ index 203d1a34..99040938 100644
        respond_error(w, 503, "prepared request exceeds the preparation byte budget", "server_error",
                      "", "preparation_busy");
      return;
-@@ -2526,6 +3112,7 @@ void GenerationService::prepare_chat_completions(const HttpRequest& req,
+@@ -2526,6 +3115,7 @@ void GenerationService::prepare_chat_completions(const HttpRequest& req,
    group->n = n;
    group->choices.resize(static_cast<size_t>(n));
    const std::vector<int64_t> boundaries = prompt_boundaries(prompt);
@@ -31622,7 +31683,7 @@ index 203d1a34..99040938 100644
    const auto arrived = w.arrived;
    std::vector<std::shared_ptr<StreamRecord>> records;
    std::vector<SchedulerRequest> requests;
-@@ -2575,6 +3162,7 @@ void GenerationService::prepare_chat_completions(const HttpRequest& req,
+@@ -2575,6 +3165,7 @@ void GenerationService::prepare_chat_completions(const HttpRequest& req,
      sr.logprobs = logprobs;
      sr.grammar = plan.grammar;
      sr.logit_bias = logit_bias;
@@ -31630,7 +31691,7 @@ index 203d1a34..99040938 100644
      records.push_back(std::move(record));
      requests.push_back(std::move(sr));
    }
-@@ -2673,6 +3261,13 @@ void GenerationService::prepare_completions(const HttpRequest& req,
+@@ -2673,6 +3264,13 @@ void GenerationService::prepare_completions(const HttpRequest& req,
        prompt_cache_key = std::string(ckv->as_string());
      }
    }
@@ -31644,7 +31705,7 @@ index 203d1a34..99040938 100644
 
    sample::Params sampling;
    std::optional<uint64_t> seed;
-@@ -2780,6 +3375,7 @@ void GenerationService::prepare_completions(const HttpRequest& req,
+@@ -2780,6 +3378,7 @@ void GenerationService::prepare_completions(const HttpRequest& req,
    sr.seed = seed.value_or(0);
    sr.logprobs = logprobs;
    sr.logit_bias = logit_bias;
@@ -31652,7 +31713,7 @@ index 203d1a34..99040938 100644
    record->logprobs = logprobs;
    record->arrived = w.arrived;
    w.needs_seed = !seed.has_value();
-@@ -2957,6 +3553,7 @@ void GenerationService::route_metrics_prometheus(HttpResponseWriter& w) {
+@@ -2957,6 +3556,7 @@ void GenerationService::route_metrics_prometheus(HttpResponseWriter& w) {
    out.gauge("dgpp_num_requests_prefilling", "Requests in prefill now.", int64_t{m.prefilling});
    out.gauge("dgpp_pending_admissions", "Admissions the engine thread has not applied yet.", pending_admissions);
    out.gauge("dgpp_pending_cancellations", "Cancellations the engine thread has not applied yet.", pending_cancellations);
@@ -31660,7 +31721,7 @@ index 203d1a34..99040938 100644
    out.gauge("dgpp_kv_pool_blocks_total", "K/V pool blocks.", m.pool_blocks_total);
    out.gauge("dgpp_kv_pool_blocks_in_use", "K/V pool blocks reserved by live requests and cache entries.",
              m.pool_blocks_in_use);
-@@ -3146,6 +3743,8 @@ void GenerationService::route_metrics(HttpResponseWriter& w) {  Scheduler::Meter
+@@ -3146,6 +3746,8 @@ void GenerationService::route_metrics(HttpResponseWriter& w) {  Scheduler::Meter
    append_json_int(&out, m.records);
    out.append(",\"record_tokens\":");
    append_json_int(&out, m.record_tokens);
@@ -31669,7 +31730,7 @@ index 203d1a34..99040938 100644
    out.append(",\"pool_blocks_total\":");
    append_json_int(&out, m.pool_blocks_total);
    out.append(",\"pool_blocks_in_use\":");
-@@ -3513,6 +4112,7 @@ void GenerationService::enqueue_group(
+@@ -3513,6 +4115,7 @@ void GenerationService::enqueue_group(
    for (size_t i = 0; i < records.size(); ++i)
      pending_admissions_.push_back(
          PendingAdmission{records[i], std::move(requests[i])});
@@ -31677,7 +31738,7 @@ index 203d1a34..99040938 100644
  }
 
  void GenerationService::on_disconnect(uint64_t tag) {
-@@ -3532,6 +4132,10 @@ void GenerationService::on_disconnect(uint64_t tag) {
+@@ -3532,6 +4135,10 @@ void GenerationService::on_disconnect(uint64_t tag) {
    }
    for (auto& pending : file_work_)
      if (pending.tag == tag) pending.writer = nullptr;
@@ -31688,7 +31749,7 @@ index 203d1a34..99040938 100644
    std::lock_guard<std::mutex> lock(mutex_);
    // Every record on the connection (a request's n choices share the tag).
    for (auto& r : records_) {
-@@ -4004,22 +4608,35 @@ void GenerationService::on_retire(const std::string& id,
+@@ -4004,22 +4611,35 @@ void GenerationService::on_retire(const std::string& id,
        if (r->group) {
          r->group->completion_tokens += r->completion_tokens;
          r->group->reasoning_tokens += r->reasoning_tokens;
@@ -31731,24 +31792,29 @@ index 203d1a34..99040938 100644
    if (audit_) audit_->on_retire(id, result);
  }
 
-@@ -4050,7 +4667,7 @@ void GenerationService::enqueue_file_work(const HttpRequest& req, HttpResponseWr
+@@ -4050,7 +4670,7 @@ void GenerationService::enqueue_file_work(const HttpRequest& req, HttpResponseWr
      // returns. Publish through a separate promise before notifying HTTP.
      wakeup();
    });
 -  file_work_.push_back({tag, &writer, chat, arrived, std::move(future), std::move(worker)});
-+  file_work_.push_back({tag, &writer, chat, arrived, req.headers, std::move(future), std::move(worker)});
++  file_work_.push_back({tag, &writer, chat ? req.path : "", arrived, req.headers, std::move(future), std::move(worker)});
    pending_file_count_.fetch_add(1);
  }
 
-@@ -4066,6 +4683,7 @@ void GenerationService::pump_file_work() {
-       if (job.chat) {
+@@ -4063,9 +4683,10 @@ void GenerationService::pump_file_work() {
+     if (!job.writer) { pending_file_count_.fetch_sub(1); continue; }
+     try {
+       auto result = job.result.get();
+-      if (job.chat) {
++      if (!job.resume_path.empty()) {
          HttpRequest request;
-         request.method = "POST"; request.path = "/v1/chat/completions"; request.body = std::move(result.body);
+-        request.method = "POST"; request.path = "/v1/chat/completions"; request.body = std::move(result.body);
++        request.method = "POST"; request.path = std::move(job.resume_path); request.body = std::move(result.body);
 +        request.headers = std::move(job.headers);
          enqueue_preparation(request, *job.writer, job.tag, job.arrived, true);
        } else job.writer->respond(result.status, result.content_type, std::move(result.body));
      } catch (const FileInputError& e) {
-@@ -4077,7 +4695,13 @@ void GenerationService::pump_file_work() {
+@@ -4077,7 +4698,13 @@ void GenerationService::pump_file_work() {
    }
  }
 
@@ -31763,7 +31829,7 @@ index 203d1a34..99040938 100644
 
  void GenerationService::write_stream_event(StreamRecord& r, std::string event, bool usage) {
    // Delay the preamble until an actual completion chunk is ready. Empty
-@@ -4280,8 +4904,10 @@ void GenerationService::pump_records() {
+@@ -4280,8 +4907,10 @@ void GenerationService::pump_records() {
                            : "the engine failed (" + failure +
                                  ") — this response is incomplete; the "
                                  "service is restarting, retry")
@@ -31776,7 +31842,7 @@ index 203d1a34..99040938 100644
              : r->reject_overloaded
                  ? "the server is shutting down; retry on another instance"
                  : "the server is shutting down — this response is "
-@@ -4372,7 +4998,7 @@ void GenerationService::pump_records() {
+@@ -4372,7 +5001,7 @@ void GenerationService::pump_records() {
            if (r->include_usage) {
              std::string usage = chat_chunk_usage(
                  r->id, r->created_unix, r->model, r->prompt_tokens,
@@ -31785,7 +31851,7 @@ index 203d1a34..99040938 100644
              append_group_timings(*r, &usage);
              write_stream_event(*r, std::move(usage), true);
            }
-@@ -4441,11 +5067,13 @@ void GenerationService::pump_records() {
+@@ -4441,11 +5070,13 @@ void GenerationService::pump_records() {
                                               joined, r->prompt_tokens,
                                               g.completion_tokens,
                                               g.cached_tokens,
@@ -31801,7 +31867,7 @@ index 203d1a34..99040938 100644
            append_group_timings(*r, &response);
            response.pop_back();
            if (r->report_service_tier) response.append(",\"service_tier\":\"default\"");
-@@ -4482,15 +5110,82 @@ void GenerationService::pump_records() {
+@@ -4482,15 +5113,82 @@ void GenerationService::pump_records() {
  // engine_pass() — the app's engine loop body
  // ---------------------------------------------------------------------------
 
@@ -31884,7 +31950,7 @@ index 203d1a34..99040938 100644
    }
    // The arrival gather: requests sent together reach the engine a few
    // milliseconds apart (their HTTP parse and tokenization), and the first
-@@ -4514,6 +5209,25 @@ bool GenerationService::engine_pass(const PreTickHook& pre_tick) {
+@@ -4514,6 +5212,25 @@ bool GenerationService::engine_pass(const PreTickHook& pre_tick) {
      }
    }
    PassEvents events;
@@ -31910,7 +31976,7 @@ index 203d1a34..99040938 100644
    bool rejected = false;
    for (auto& a : admissions) {
      bool admitted = false;
-@@ -4594,7 +5308,38 @@ bool GenerationService::engine_pass(const PreTickHook& pre_tick) {
+@@ -4594,7 +5311,38 @@ bool GenerationService::engine_pass(const PreTickHook& pre_tick) {
      sched_.apply_disk_commits(events.disk_commits);
    }
    events.prefill_budget = sched_.next_prefill_budget();
@@ -31950,7 +32016,7 @@ index 203d1a34..99040938 100644
 
    const bool more = sched_.tick(events.prefill_budget);  // may throw on scheduler contract
                                         // violations — the app treats
-@@ -4608,6 +5353,7 @@ bool GenerationService::engine_pass(const PreTickHook& pre_tick) {
+@@ -4608,6 +5356,7 @@ bool GenerationService::engine_pass(const PreTickHook& pre_tick) {
      meters_ = sched_.meters();
      prefix_stats_ = engine_->prefix_engine_stats();
      disk_stats_ = engine_->disk_engine_stats();
@@ -31958,7 +32024,7 @@ index 203d1a34..99040938 100644
      meters_published_ = std::chrono::steady_clock::now();
      // The pass's decode steps, each at the pass's mean step time.
      const int64_t steps = meters_.decode_steps - observed_decode_steps_;
-@@ -4619,7 +5365,8 @@ bool GenerationService::engine_pass(const PreTickHook& pre_tick) {
+@@ -4619,7 +5368,8 @@ bool GenerationService::engine_pass(const PreTickHook& pre_tick) {
      observed_step_ms_ = meters_.step_ms;
      // One inter-token gap per request per pass that delivered its tokens.
      for (auto& r : records_) observe_token_pass(*r, meters_published_);
@@ -31968,7 +32034,7 @@ index 203d1a34..99040938 100644
    }
  }
 
-@@ -4636,6 +5383,20 @@ int GenerationService::begin_shutdown() {
+@@ -4636,6 +5386,20 @@ int GenerationService::begin_shutdown() {
      }
    }
    pending_admissions_.clear();
@@ -31989,7 +32055,7 @@ index 203d1a34..99040938 100644
    int interrupted = 0;
    for (auto& r : records_) {
      if (r->done || r->reject_overloaded || r->shutting_down) continue;
-@@ -4652,6 +5413,7 @@ int GenerationService::begin_shutdown() {
+@@ -4652,6 +5416,7 @@ int GenerationService::begin_shutdown() {
      ++interrupted;
    }
    lock.unlock();
@@ -31997,7 +32063,7 @@ index 203d1a34..99040938 100644
    stop_preparation();
    work_wakeup_();
    wakeup_();
-@@ -4663,6 +5425,12 @@ bool GenerationService::drained() const {
+@@ -4663,6 +5428,12 @@ bool GenerationService::drained() const {
    if (pending_file_count_.load() != 0) return false;
    if (preparation_count_.load() != 0) return false;
    if (!pending_admissions_.empty() || !pending_cancels_.empty()) return false;
@@ -32010,7 +32076,7 @@ index 203d1a34..99040938 100644
    for (const auto& r : records_)
      if (r->writer != nullptr && !r->writer_dead) return false;  // an answer owed
    return true;
-@@ -4687,6 +5455,20 @@ int GenerationService::fail_engine(const std::string& what) {
+@@ -4687,6 +5458,20 @@ int GenerationService::fail_engine(const std::string& what) {
    }
    pending_admissions_.clear();
    pending_cancels_.clear();  // no pass will ever apply them
@@ -32031,7 +32097,7 @@ index 203d1a34..99040938 100644
    int interrupted = 0;
    for (auto& r : records_) {
      if (r->done || r->reject_overloaded || r->shutting_down || r->engine_failed)
-@@ -4708,6 +5490,7 @@ int GenerationService::fail_engine(const std::string& what) {
+@@ -4708,6 +5493,7 @@ int GenerationService::fail_engine(const std::string& what) {
      ++interrupted;
    }
    lock.unlock();
@@ -32040,7 +32106,7 @@ index 203d1a34..99040938 100644
    work_wakeup_();
    wakeup_();
 diff --git a/src/serve/generation_service.hpp b/src/serve/generation_service.hpp
-index 51565cc9..83843fd0 100644
+index 51565cc9..865cef34 100644
 --- a/src/serve/generation_service.hpp
 +++ b/src/serve/generation_service.hpp
 @@ -95,8 +95,10 @@
@@ -32144,9 +32210,12 @@ index 51565cc9..83843fd0 100644
    // Both metrics routes' live gauges (under mutex_): admissions whose
    // synchronous prefill has not returned count as active, requests still
    // waiting in the HTTP queue as queued.
-@@ -738,6 +772,7 @@ class GenerationService : public HttpHandler,
+@@ -736,8 +770,9 @@ class GenerationService : public HttpHandler,
+   struct PendingFileWork {
+     uint64_t tag;
      HttpResponseWriter* writer;
-     bool chat;
+-    bool chat;
++    std::string resume_path;  // empty for standalone /v1/files operations
      std::chrono::steady_clock::time_point arrived;
 +    std::vector<std::pair<std::string, std::string>> headers;
      std::future<FileResponse> result;
@@ -34050,7 +34119,7 @@ index 00000000..7888efb4
 +  DGPP_CUDA_OK(cudaStreamDestroy(stream));
 +}
 diff --git a/tests/host/dsv41_prompt_test.cpp b/tests/host/dsv41_prompt_test.cpp
-index 17685bae..deb261be 100644
+index 17685bae..1c171025 100644
 --- a/tests/host/dsv41_prompt_test.cpp
 +++ b/tests/host/dsv41_prompt_test.cpp
 @@ -5,6 +5,7 @@
@@ -34061,13 +34130,17 @@ index 17685bae..deb261be 100644
  #include <cstdio>
  #include <cstdlib>
  #include <filesystem>
-@@ -80,6 +81,22 @@ DGPP_TEST(dsv41_prompt_differential_goldens) {
+@@ -80,6 +81,26 @@ DGPP_TEST(dsv41_prompt_differential_goldens) {
    const dgpp::text::Tokenizer tok =
        dgpp::text::Tokenizer::load((std::filesystem::path(snap) / "tokenizer.json").string());
    const dgpp::serve::Dsv41Frontend frontend(&tok);
 +  {
 +    using P = dgpp::text::Dsv41Prompt;
 +    const auto literal = P::Encoding::kLiteral;
++    require(P::encoding_for_checkpoint("", "deepseek-ai/DeepSeek-V4.1-Flash-1214") == literal,
++            "1214 model ID selects the literal protocol even without an encoding script");
++    require(P::encoding_for_checkpoint("", "deepseek-ai/DeepSeek-V4.1-Flash") == P::Encoding::kLegacy,
++            "older checkpoint identity retains its protocol");
 +    require(P::source_hash(literal) != P::source_hash(), "prompt versions must isolate cached prefixes");
 +    const dgpp::serve::Dsv41Frontend release(&tok, literal);
 +    const auto quoted = dgpp::minijson::parse(
@@ -35138,7 +35211,7 @@ index 29fcbc2e..6289e7ee 100644
 +  }
 +}
 diff --git a/tests/host/serve_test.cpp b/tests/host/serve_test.cpp
-index 32011ad7..d78c60b2 100644
+index 32011ad7..a1483179 100644
 --- a/tests/host/serve_test.cpp
 +++ b/tests/host/serve_test.cpp
 @@ -42,6 +42,7 @@
@@ -35212,7 +35285,34 @@ index 32011ad7..d78c60b2 100644
  DGPP_TEST(serve_eosMidAnswer_finishReasonStop) {
    // GIVEN a prompt of 3 bytes (len % 4 == 3 → the fake answers EOS as
    // its second token),
-@@ -6513,3 +6538,83 @@ DGPP_TEST(serve_preparation_byteReservationSurvivesAdmissionHandoff) {
+@@ -5094,8 +5119,18 @@ DGPP_TEST(serve_extensions_fileUploadsInlineReferencesAndDeletion) {
+     return c.read_available(800);
+   };
+   const std::string inline_body = "{\"model\":\"" + kModel + R"(","messages":[{"role":"user","content":[{"type":"text","text":"Read this"},{"type":"file","file":{"filename":"input.txt","file_data":"aGVsbG8="}}]}],"max_tokens":2})";
++  const auto check_count = [&](const std::string& body, const std::string& response) {
++    const auto counted = http("POST", "/v1/chat/completions/count_tokens", body);
++    require(counted.find("200 OK") != std::string::npos, "file count failed: " + counted);
++    const auto a = dgpp::minijson::parse(std::string_view(response).substr(response.find("\r\n\r\n") + 4));
++    const auto b = dgpp::minijson::parse(std::string_view(counted).substr(counted.find("\r\n\r\n") + 4));
++    const auto expected = a.root.at("usage").at("prompt_tokens").as_int();
++    require(expected > 0 && b.root.at("input_tokens").as_int() == expected && !b.root.find("choices"),
++            "count must stop after preparing the same file input as generation");
++  };
+   auto answer = post_until_usage(rig, inline_body);
+   require(answer.find("200 OK") != std::string::npos, "inline file accepted: " + answer);
++  check_count(inline_body, answer);
+   require(rig.frontend.last_globals().find("hello") != std::string::npos &&
+           rig.frontend.last_globals().find("aGVsbG8=") == std::string::npos, "decoded text reaches prompt");
+   const std::string upload = "--BOUND\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\nuser_data\r\n--BOUND\r\nContent-Disposition: form-data; name=\"file\"; filename=\"data.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--BOUND--\r\n";
+@@ -5106,6 +5141,7 @@ DGPP_TEST(serve_extensions_fileUploadsInlineReferencesAndDeletion) {
+   const auto reference = "{\"model\":\"" + kModel + "\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"file\",\"file\":{\"file_id\":\"" + id + "\"}}]}],\"max_tokens\":2}";
+   const auto referenced = post_until_usage(rig, reference);
+   require(referenced.find("200 OK") != std::string::npos, "file_id input accepted: " + referenced);
++  check_count(reference, referenced);
+   require(http("GET", "/v1/files/"+id+"/content").ends_with("hello"), "download returns original file");
+   require(http("GET", "/v1/files").find(id) != std::string::npos, "list includes upload");
+   const auto deleted = http("DELETE", "/v1/files/"+id);
+@@ -6513,3 +6549,83 @@ DGPP_TEST(serve_preparation_byteReservationSurvivesAdmissionHandoff) {
    require(third.read_response(2000).find("200 OK") != std::string::npos,
            "retirement returns the payload reservation");
  }
