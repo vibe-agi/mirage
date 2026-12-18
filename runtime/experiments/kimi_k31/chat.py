@@ -60,9 +60,11 @@ class Prompt:
         self.ids = []
         self.images = Images(vision, prepare=prepare_images)
         self.marks = []
-        self.thinking = bool(
-            (request.get("chat_template_kwargs") or {}).get("enable_thinking", False)
-        )
+        kwargs = request.get("chat_template_kwargs") or {}
+        effort = kwargs.get("thinking_effort", request.get("reasoning_effort"))
+        self.thinking = bool(kwargs.get("enable_thinking", effort is not None))
+        if not isinstance(request.get("parallel_tool_calls", True), bool):
+            raise ValueError("parallel_tool_calls must be a boolean")
         tools = request.get("tools") or []
         choice = request.get("tool_choice")
         target = None
@@ -80,11 +82,10 @@ class Prompt:
                 + "\n```",
             )
         if self.thinking:
-            effort = (request.get("chat_template_kwargs") or {}).get(
-                "thinking_effort", request.get("reasoning_effort", "max")
-            )
-            if effort not in ("low", "medium", "high", "max"):
-                raise ValueError("invalid thinking effort")
+            if effort is None:
+                effort = "max"
+            if effort not in ("low", "high", "max"):
+                raise ValueError("Kimi reasoning_effort must be low, high or max")
             self.system(
                 "thinking-effort",
                 "`thinking_effort` guides on how much to think in your thinking channel (not including the response channel), "

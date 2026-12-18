@@ -101,6 +101,21 @@ class Worker:
 
 
 class Checks(unittest.TestCase):
+    def test_effort_round_trip(self):
+        import serve
+        messages = [{"role": "user", "content": "read"}]
+        low = Prompt(Bytes(), {"messages": messages, "reasoning_effort": "low"})
+        self.assertTrue(low.thinking)
+        converted = serve.messages_request({"messages": messages, "thinking": {"type": "adaptive"},
+                                            "output_config": {"effort": "low"}})
+        self.assertEqual(Prompt(Bytes(), converted).ids, low.ids)
+        self.assertNotEqual(Prompt(Bytes(), dict(converted, reasoning_effort="max")).ids, low.ids)
+        disabled = serve.messages_request({"messages": messages, "thinking": {"type": "disabled"},
+                                           "output_config": {"effort": "max"}})
+        self.assertFalse(Prompt(Bytes(), disabled).thinking)
+        with self.assertRaises(ValueError):
+            Prompt(Bytes(), {"messages": messages, "reasoning_effort": "invalid"})
+
     def setUp(self):
         with patch("pipeline.Stage", Worker):
             self.model = Pipeline(["-"] * 4, ".", 1024, 3, True)
@@ -413,6 +428,31 @@ class Checks(unittest.TestCase):
         call = next(d["tool_calls"][0]["function"] for d in events if "tool_calls" in d)
         self.assertEqual(call["name"], "f&n")
         self.assertEqual(json.loads(call["arguments"]), args)
+
+    def test_serial_tool_dispatch_is_atomic(self):
+        call = {"function": {"name": "read", "arguments": {"n": 1}}}
+
+        def run(n, serial, output):
+            message = {"role": "assistant", "content": "", "tool_calls": [call] * n}
+            ids = Prompt(self.tok, {"messages": [message]}).ids
+            start = ids.index(SEP, ids.index(SEP) + 1) + 1
+            stream = iter(ids[start:])
+            self.model.draft = False
+            self.model.prefill = lambda *_: (0, [])
+            self.model.greedy_step = lambda _: next(stream)
+            req = {"messages": [{"role": "user", "content": "read"}], "parallel_tool_calls": not serial}
+            with patch("serve.Sampler.__call__", lambda *_: next(stream)):
+                Engine(self.tok, self.model, None).generate(
+                    req, Prompt(self.tok, req), lambda d, *_: output.extend(d.get("tool_calls", [])), lambda *_: None)
+
+        out = []
+        with self.assertRaises(OutputError):
+            run(2, True, out)
+        self.assertEqual(out, [])
+        run(1, True, out)
+        self.assertEqual(len(out), 1)
+        run(2, False, out)
+        self.assertEqual(len(out), 3)
 
     def test_required_call(self):
         req = anthropic_to_openai_request(

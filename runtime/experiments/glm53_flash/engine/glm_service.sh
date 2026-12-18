@@ -4,7 +4,9 @@
 # image_build.sh: Python + the front's packages, verbs; the engine binary runs there with the ring NCCL; no sglang).
 # Override SSH_USER, HOSTS="node-0 node-1 node-2 node-3", W, MODEL, KEY, NCCL_LIB as needed.
 # before roadmap #6 (the rollback; the old image runs either front, the new image only the front with glm_parsers.py).
-# The defaults are today's production settings: a plain `create` reproduces production (SAMPLING_DEFAULTS=model,
+# New releases pair the derivative weights with the neutral upstream chat protocol. GLM_TEMPLATE_FILE supplies
+# the pinned file offline. GLM_CHECKPOINT_TEMPLATE=1 restores the checkpoint template for an older release.
+# A plain `create` uses SAMPLING_DEFAULTS=model,
 # MEDIA=1, PREFILL_CHUNK=1, SAMPLING=1, SLOTS=2). A rollback to an OLDER build passes that build's values explicitly:
 # SAMPLING_DEFAULTS= (empty: no flag) for a front before 275c418f, MEDIA=0 for an engine before vision P2 (725326e0),
 # PREFILL_CHUNK=0 for nvfp4 on an engine before 2b (f649a6e0), IMAGE / KEY as above for a front before roadmap #6,
@@ -154,11 +156,29 @@ common() {
 }
 case "$OP" in
   release)
+    if [ "${GLM_CHECKPOINT_TEMPLATE:-0}" != 1 ]; then
+      template_dir=$(mktemp -d)
+      trap 'rm -f "$template_dir/glm53.jinja"; rmdir "$template_dir"' EXIT
+      if [ -n "${GLM_TEMPLATE_FILE:-}" ]; then
+        cp "$GLM_TEMPLATE_FILE" "$template_dir/glm53.jinja"
+      else
+        curl -fsSL --max-time 60 https://huggingface.co/zai-org/GLM-5.3-Flash/resolve/46a050bec13002ad29ee795c16e61cf4fa3c4a9c/chat_template.jinja -o "$template_dir/glm53.jinja"
+      fi
+      python3 - "$template_dir/glm53.jinja" <<'PY'
+import hashlib, pathlib, sys
+if hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest() != "2614a3c896d53e265f564c23701173c0049f985dacfbae79fc4bcd9f5ba083f4":
+    sys.exit("GLM chat template does not match the pinned upstream version")
+PY
+    fi
     for r in 0 1 2 3; do
       ssh -o BatchMode=yes ${SSH_USER}@${HOSTS[$r]} "mkdir -p $REL && cp $W/src/bin/glm_engine $REL/glm_engine.new && mv $REL/glm_engine.new $REL/glm_engine"
     done
     # glm_front.py imports glm_media.py (image preprocessing) and glm_parsers.py (the vendored sglang parsers) from its
     # own directory: they ship together
+    if [ "${GLM_CHECKPOINT_TEMPLATE:-0}" != 1 ]; then
+      scp -q "$template_dir/glm53.jinja" ${SSH_USER}@${HOSTS[0]}:$REL/glm53.jinja.new
+      ssh -o BatchMode=yes ${SSH_USER}@${HOSTS[0]} "mv $REL/glm53.jinja.new $REL/glm53.jinja"
+    fi
     scp -q "$(dirname "$0")/glm_front.py" "$(dirname "$0")/glm_media.py" "$(dirname "$0")/glm_parsers.py" ${SSH_USER}@${HOSTS[0]}:$REL/
     ssh -o BatchMode=yes ${SSH_USER}@${HOSTS[0]} "sha256sum $REL/glm_engine $REL/glm_front.py $REL/glm_media.py $REL/glm_parsers.py | cut -c1-16"
     ;;
@@ -170,6 +190,10 @@ case "$OP" in
     # any deploy).
     FOPT=""
     if [ -n "$SDEF" ]; then FOPT="--sampling-defaults $SDEF"; fi
+    if [ "${GLM_CHECKPOINT_TEMPLATE:-0}" != 1 ]; then
+      ssh -o BatchMode=yes ${SSH_USER}@${HOSTS[0]} "test -s $REL/glm53.jinja"
+      FOPT="$FOPT --chat-template /rel/glm53.jinja --messages-thinking on"
+    fi
     if [ "${STRICT_SAMPLING:-0}" = 1 ]; then FOPT="$FOPT --strict-sampling"; fi
     FRONT="env -u LD_PRELOAD CUDA_VISIBLE_DEVICES= HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 python3 /rel/glm_front.py --model /model --engine-port 18999 --port $FRONT_PORT --served-model-name red-snow-5.3-flash-fp8 --api-key-file /run/api-key --max-context $CTX $FOPT"
     # Checked before any container is removed: the image on every host (docker create would try to pull it), the key a

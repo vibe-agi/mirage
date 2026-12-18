@@ -52,6 +52,15 @@ def option(request, name, default):
     return default if request.get(name) is None else request[name]
 
 
+def messages_request(body):
+    """Use one K3 request for token counts and actual generation."""
+    req = anthropic_to_openai_request(body, override_model=MODEL, preserve_images=True)
+    effort = (body.get("output_config") or {}).get("effort")
+    if effort is not None and req.get("chat_template_kwargs", {}).get("enable_thinking") is not False:
+        req["reasoning_effort"] = effort
+    return req
+
+
 class Sampler:
     def __init__(self, request):
         self.temp = float(option(request, "temperature", 0))
@@ -148,6 +157,8 @@ class Engine:
         ):
             raise ValueError("invalid stop sequence")
         parser = prompt.reply(stops)
+        serial = req.get("parallel_tool_calls") is False
+        held_call = None
         progress("start")
         start = time.monotonic()
         cached, logits = self.model.prefill(
@@ -202,7 +213,13 @@ class Engine:
                 reason = "stop"
                 break
             delta = parser.push(tok)
-            if delta:
+            if serial and delta.get("tool_calls"):
+                # K3 emits one complete call per delta. Don't dispatch a prefix
+                # of a batch that would violate the client's single-call limit.
+                if held_call is not None:
+                    raise OutputError("multiple tool calls with parallel_tool_calls=false")
+                held_call = delta
+            elif delta:
                 send(delta, None, None)
             progress("decode")
             if parser.stopped:
@@ -215,6 +232,10 @@ class Engine:
             reason = "tool_calls"
         if parser.call and reason == "stop":
             raise OutputError("model ended within a tool call")
+        if held_call is not None:
+            if reason != "tool_calls":
+                raise OutputError("incomplete serial tool response")
+            send(held_call, None, None)
         if len(self.model.history) > size:
             self.model.save()
         send({}, reason, usage)
@@ -346,9 +367,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise TypeError("expected JSON object")
             anthropic = path.startswith("/v1/messages")
             if anthropic:
-                req = anthropic_to_openai_request(
-                    req, override_model=MODEL, preserve_images=True
-                )
+                req = messages_request(req)
             if option(req, "n", 1) != 1:
                 raise ValueError("only n=1 is supported")
             count_only = path.endswith("count_tokens")

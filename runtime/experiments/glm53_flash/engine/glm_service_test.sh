@@ -56,7 +56,7 @@ creates_with() {  # LABEL WORDS: how many docker create calls hold WORDS
 
 # 1. TEST_ENV on a test prefix
 run t1 "$SVC" fp8 PFX=glmx IDX_RING=1 "TEST_ENV=HASH_SERVE=1 IDX_RING_TRIP=prefill:2"
-check "$([ "$(rc t1)" = 0 ] && [ "$(creates t1 | wc -l)" = 4 ] &&
+check "$([ "$(rc t1)" = 0 ] && [ "$(creates t1 | wc -l)" -eq 4 ] &&
          [ "$(creates_with t1 ' -e MIRAGE_GLM53_IDX_RING=1 -e MIRAGE_GLM53_HASH_SERVE=1 -e MIRAGE_GLM53_IDX_RING_TRIP=prefill:2 ')" = 4 ] &&
          echo 1)" "PFX=glmx IDX_RING=1 TEST_ENV='HASH_SERVE=1 IDX_RING_TRIP=prefill:2': all 4 creates carry the three -e words"
 run t1b "$SVC" fp8 PFX=glmx IDX_RING=1 "TEST_ENV=HASH_SERVE=idle IDX_RING_TRIP=idle:3"
@@ -91,7 +91,7 @@ check "$([ "$(rc i1)" != 0 ] && [ "$(calls i1)" = 0 ] && echo 1)" \
 
 # 3b. SNAP_POLICY / SNAP_STRIDE (opt-in tiered snapshot pool)
 run s1 "$SVC" fp8 SNAP_POLICY=tiered SNAP_STRIDE=32768
-check "$([ "$(rc s1)" = 0 ] && [ "$(creates s1 | wc -l)" = 4 ] &&
+check "$([ "$(rc s1)" = 0 ] && [ "$(creates s1 | wc -l)" -eq 4 ] &&
          [ "$(creates_with s1 ' -e MIRAGE_GLM53_SNAP_POLICY=tiered -e MIRAGE_GLM53_SNAP_STRIDE=32768 ')" = 4 ] && echo 1)" \
       "SNAP_POLICY=tiered SNAP_STRIDE=32768 (production glm-srv): all 4 creates carry both -e words"
 run s2 "$SVC" fp8 "SNAP_POLICY=tiered -e MIRAGE_GLM53_HASH_SERVE=1"
@@ -104,7 +104,7 @@ check "$([ "$(rc s3)" != 0 ] && [ "$(calls s3)" = 0 ] && echo 1)" \
 # 4. TEST_ENV unset
 run u0 "$SVC" fp8
 run u1 "$SVC" fp8 IDX_RING=1
-check "$([ "$(rc u0)" = 0 ] && [ "$(rc u1)" = 0 ] && [ "$(creates u0 | wc -l)" = 4 ] &&
+check "$([ "$(rc u0)" = 0 ] && [ "$(rc u1)" = 0 ] && [ "$(creates u0 | wc -l)" -eq 4 ] &&
          [ "$(creates_with u0 IDX_RING)" = 0 ] && [ "$(creates_with u1 ' -e MIRAGE_GLM53_IDX_RING=1 ')" = 4 ] &&
          [ "$( (creates u0; creates u1) | \grep -a -c -e HASH_SERVE -e IDX_RING_TRIP -e SNAP_POLICY -e SNAP_STRIDE)" = 0 ] && echo 1)" \
       "TEST_ENV unset (production glm-srv): 4 creates, IDX_RING=1 only when set, never HASH_SERVE, IDX_RING_TRIP, SNAP_POLICY or SNAP_STRIDE"

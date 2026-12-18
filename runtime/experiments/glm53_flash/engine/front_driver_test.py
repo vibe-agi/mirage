@@ -195,6 +195,8 @@ def load(path):
     _loaded[0] += 1
     spec = importlib.util.spec_from_file_location("front_%d" % _loaded[0], path)
     m = importlib.util.module_from_spec(spec)
+    if os.path.basename(path) == "glm_parsers.py":
+        sys.modules[spec.name] = m  # Pydantic resolves deferred annotations by module.
     spec.loader.exec_module(m)
     return m
 
@@ -1073,6 +1075,42 @@ async def driver_images():
 # ---------------------------------------------------------------------------------------------- 9. helpers
 def unit():
     mod = load(ARGS.front)
+    result = {"type": "tool_result", "tool_use_id": "tool1", "content": "status_a"}
+    request = {"messages": [{"role": "user", "content": [result]}],
+               "thinking": {"type": "adaptive"}, "output_config": {"effort": "low"},
+               "tool_choice": {"type": "auto", "disable_parallel_tool_use": True}}
+    chat, _ = mod.anthropic_request(request, False)
+    expect(chat["messages"][0]["content"] == "status_a", "leave successful observations unchanged")
+    expect(chat["chat_template_kwargs"].get("reasoning_effort") == "low", "keep requested effort")
+    expect(chat.get("parallel_tool_calls") is False, "keep serial tool choice")
+    result["is_error"] = True
+    failed, _ = mod.anthropic_request(request, False)
+    expect(failed["messages"][0]["content"] == "[ERROR] status_a", "feedback preserves failure state")
+    expect(mod.anthropic_request(request, False, count=True)[0] == failed, "counts see the same tool error")
+    # The lightweight driver normally stubs the model's parser dependencies.
+    # Also exercise the release parser when the serving dependency is installed.
+    if importlib.util.find_spec("pydantic"):
+        import pydantic
+        if hasattr(pydantic, "model_validator"):
+            real = load(os.path.join(HERE, "glm_parsers.py"))
+            tool = real.Tool.model_validate({"type": "function", "function": {
+                "name": "read", "parameters": {"type": "object", "properties": {"n": {"type": "integer"}}}}})
+            call = "<tool_call>read<arg_key>n</arg_key><arg_value>4</arg_value></tool_call>"
+            pair = call + call.replace(">4<", ">5<")
+            for width in (1, 7, len(pair)):
+                builder = mod.MessageBuilder("test", False, Passthrough(), real.FunctionCallParser([tool], "glm47"))
+                for i in range(0, len(pair), width):
+                    builder.feed(pair[i:i + width])
+                builder.end()
+                expect([b["input"] for b in builder.content] == [{"n": 4}, {"n": 5}], "ordered pair across chunks")
+                parser = mod.SerialToolParser(real.FunctionCallParser([tool], "glm47"))
+                try:
+                    for i in range(0, len(pair), width):
+                        expect(not parser.parse_stream_chunk(pair[i:i + width])[1], "hold unverified calls")
+                    parser.parse_stream_end()
+                    expect(False, "reject two calls under the serial contract")
+                except mod.EngineError as error:
+                    expect(error.status == 502, "invalid tool output is a model error")
     points = mod.rollback_points
     expect(points([178, 16069], 179, 16070) == [16067, 16069], "tail edit before the assistant marker")
     expect(points([178, 16069], 16069, 16070) == [16069], "no extra mark on replay")

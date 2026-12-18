@@ -1347,8 +1347,7 @@ def _a_tool_result(block, where, move_images, images):
     """A tool_result block -> (its tool message, the images moved out of it). Content: a string, or blocks whose texts
     are joined with blank lines (an image rendered as its placeholder is text); with images it stays a part list
     (rendered in the tool message), or with move_images the images leave it (for a user message after the results).
-    is_error is accepted and not rendered: the content says what failed (Claude Code writes the error there), as the
-    DeepSeek service does."""
+    The result body need not describe failure. Preserve the explicit Messages error bit in the model input."""
     tool_id = block.get("tool_use_id")
     if not isinstance(tool_id, str):
         raise _bad("%s.tool_use_id must be a string" % where)
@@ -1365,6 +1364,11 @@ def _a_tool_result(block, where, move_images, images):
         content = "\n\n".join(p["text"] for p in parts) if all(p["type"] == "text" for p in parts) else parts
     else:
         raise _bad("%s.content must be a string or a list of blocks" % where)
+    if block.get("is_error") is True:
+        if isinstance(content, list):
+            content = [{"type": "text", "text": "[ERROR] "}] + content
+        elif not content.startswith("[ERROR]"):
+            content = "[ERROR] " + content if content else "[ERROR]"
     return {"role": "tool", "tool_call_id": tool_id, "content": content}, moved
 
 
@@ -1593,10 +1597,19 @@ def anthropic_request(body, default_thinking, move_tool_images=False, count=Fals
     choice = _a_tool_choice(body.get("tool_choice"), {t["function"]["name"] for t in tools}, dropped)
     th = body.get("thinking")
     kind = th.get("type") if isinstance(th, dict) else None
-    thinking = True if kind in ("enabled", "adaptive") else False if kind == "disabled" else bool(default_thinking)
+    output = body.get("output_config") or {}
+    if not isinstance(output, dict):
+        raise _bad("output_config must be an object")
+    effort = output.get("effort")
+    thinking = kind != "disabled" and (kind in ("enabled", "adaptive") or effort is not None or bool(default_thinking))
     chat = {"messages": out, "tools": tools or None, "tool_choice": choice,
             "chat_template_kwargs": {"enable_thinking": thinking}}
+    if thinking and effort is not None:
+        chat["chat_template_kwargs"]["reasoning_effort"] = effort
+    if (body.get("tool_choice") or {}).get("disable_parallel_tool_use") is True:
+        chat["parallel_tool_calls"] = False
     opts = {"thinking": thinking, "stream": bool(body.get("stream", False)),
+            "parallel_tool_calls": chat.get("parallel_tool_calls", True),
             "tool_images": any(m["role"] == "tool" and isinstance(m["content"], list) for m in out),
             "images": images.urls}
     if count:
@@ -1670,6 +1683,61 @@ def tool_input(joined, calls, index):
     except (IndexError, AttributeError, TypeError):
         args = None
     return json.dumps(_jsonable(args if isinstance(args, dict) else {}), ensure_ascii=False, allow_nan=False)
+
+
+def parsed_tool_chunks(parser, text):
+    """GLM47 consumes one complete call per parse, even when a chunk contains several."""
+    while True:
+        content, items = parser.parse_stream_chunk(text)
+        yield content, items
+        if not items or parser.detector.current_tool_id <= items[-1].tool_index:
+            return
+        text = ""  # consume the suffix the detector retained after the completed call
+
+
+class SerialToolParser:
+    """Hold parsed calls until the whole response satisfies the client's limit."""
+
+    def __init__(self, parser):
+        self.parser = parser
+        self.detector = parser.detector
+        self.held = []
+
+    def has_tool_call(self, text):
+        return self.parser.has_tool_call(text)
+
+    def parse_non_stream(self, text):
+        content, calls = self.parser.parse_non_stream(text)
+        if len(calls) > 1:
+            raise EngineError("multiple tool calls with parallel_tool_calls=false", 502)
+        return content, calls
+
+    def _hold(self, items):
+        if any(item.tool_index != 0 for item in items):
+            raise EngineError("multiple tool calls with parallel_tool_calls=false", 502)
+        self.held.extend(items)
+
+    def parse_stream_chunk(self, text):
+        parts = []
+        for content, items in parsed_tool_chunks(self.parser, text):
+            self._hold(items)
+            if content:
+                parts.append(content)
+        return "".join(parts), []
+
+    def parse_stream_end(self):
+        content, items = self.parser.parse_stream_end()
+        self._hold(items)
+        if self.held and self.detector.current_tool_id < 1:
+            raise EngineError("incomplete serial tool response", 502)
+        return content, self.held
+
+
+def tool_parser(tools, parallel):
+    if not tools:
+        return None
+    parser = FunctionCallParser(tools, "glm47")
+    return parser if parallel else SerialToolParser(parser)
 
 
 class MessageBuilder:
@@ -1757,11 +1825,13 @@ class MessageBuilder:
             return []
         if self.tparser is None:
             return self.text(text)
-        rest, items = self.tparser.parse_stream_chunk(text)
-        evs = self.text(rest)
-        for it in items:
-            evs += self.tool(it)
-        return evs + self.finished()
+        evs = []
+        for rest, items in parsed_tool_chunks(self.tparser, text):
+            evs += self.text(rest)
+            for it in items:
+                evs += self.tool(it)
+            evs += self.finished()
+        return evs
 
     def feed(self, delta):
         reasoning, normal = self.rparser.parse_stream_chunk(delta)
@@ -1872,6 +1942,7 @@ def args_file(ap, argv, path):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
+    ap.add_argument("--chat-template", help="explicit protocol template for this release")
     ap.add_argument("--engine-port", type=int, default=18999)
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=18971)
@@ -1930,8 +2001,9 @@ def main():
     floor = int(round(a.floor_gb * 1e9)) if a.floor_gb is not None else None
 
     tok = AutoTokenizer.from_pretrained(a.model)
-    with open(a.model + "/chat_template.jinja") as fh:  # launch-node.sh --chat-template /model/chat_template.jinja
+    with open(a.chat_template or a.model + "/chat_template.jinja", encoding="utf-8") as fh:
         template = fh.read()
+    print("[front] chat template sha256=%s" % hashlib.sha256(template.encode()).hexdigest(), file=sys.stderr)
     with open(a.model + "/generation_config.json") as fh:
         gen_cfg = json.load(fh)  # also the sampling defaults (sampling_of)
     gen_eos = gen_cfg.get("eos_token_id", [])
@@ -2185,6 +2257,15 @@ def main():
             name = (tool_choice.get("function") or {}).get("name")
             tools_raw = [t for t in tools_raw if (t.get("function") or {}).get("name") == name] or None
         kwargs = dict(body.get("chat_template_kwargs") or {})
+        if not isinstance(body.get("parallel_tool_calls", True), bool):
+            raise HTTPException(status_code=400, detail="parallel_tool_calls must be a boolean")
+        if body.get("reasoning_effort") is not None:
+            kwargs["reasoning_effort"] = body["reasoning_effort"]
+        if "reasoning_effort" in kwargs:
+            if kwargs["reasoning_effort"] not in ("low", "high", "max"):
+                raise HTTPException(status_code=400, detail="GLM reasoning_effort must be low, high or max")
+            if "reasoning_effort" not in template:
+                raise HTTPException(status_code=400, detail="this GLM template does not support reasoning_effort")
         for k, v in DEFAULT_TEMPLATE_KWARGS.items():
             kwargs.setdefault(k, v)
         try:
@@ -2193,6 +2274,10 @@ def main():
         except Exception as ex:
             raise HTTPException(status_code=400, detail="chat template: %s" % ex)
         prompt = list(ids["input_ids"] if hasattr(ids, "keys") else ids)
+        # The upstream template always opens the generation turn with a think
+        # marker. Explicit opt-out starts at the assistant boundary instead.
+        if kwargs.get("enable_thinking") is False and prompt and prompt[-1] == tok.convert_tokens_to_ids("<think>"):
+            prompt.pop()
         return prompt, tools_raw, kwargs, images
 
     def prepare_images(ids, images):
@@ -2263,7 +2348,7 @@ def main():
         separate = bool(body.get("separate_reasoning", True))
         rparser = ReasoningParser(model_type="glm45", stream_reasoning=True,
                                   force_reasoning=kwargs.get("enable_thinking") is True) if separate else None
-        tparser = FunctionCallParser(tools, "glm47") if tools else None
+        tparser = tool_parser(tools, body.get("parallel_tool_calls", True))
         rid = "chatcmpl-" + uuid.uuid4().hex
         created = int(time.time())
         eos = eos_list(body)
@@ -2286,7 +2371,10 @@ def main():
             reasoning, content = rparser.parse_non_stream(full) if rparser else (None, full)
             calls = []
             if tparser and content and tparser.has_tool_call(content):
-                content, items = tparser.parse_non_stream(content)
+                try:
+                    content, items = tparser.parse_non_stream(content)
+                except EngineError as ex:
+                    raise HTTPException(status_code=ex.status, detail=str(ex))
                 for i, c in enumerate(items):
                     calls.append({"id": "call_" + uuid.uuid4().hex[:24], "type": "function", "index": i,
                                   "function": {"name": c.name, "arguments": c.parameters}})
@@ -2309,21 +2397,24 @@ def main():
         async def sse():
             n_calls = 0
 
-            def normal_text(text):
+            def normal_text(text, final=False):
                 nonlocal n_calls
-                if not text:
+                if not text and not (final and tparser):
                     return []
                 if not tparser:
                     return [chunk({"content": text})]
-                text, items = tparser.parse_stream_chunk(text)
-                out = [chunk({"content": text})] if text else []
-                for it in items:
-                    tc = {"index": it.tool_index, "function": {"arguments": it.parameters or ""}}
-                    if it.name:
-                        tc.update({"id": "call_" + uuid.uuid4().hex[:24], "type": "function"})
-                        tc["function"]["name"] = it.name
-                        n_calls = max(n_calls, it.tool_index + 1)
-                    out.append(chunk({"tool_calls": [tc]}))
+                parts = [tparser.parse_stream_end()] if final else parsed_tool_chunks(tparser, text)
+                out = []
+                for rest, items in parts:
+                    if rest:
+                        out.append(chunk({"content": rest}))
+                    for it in items:
+                        tc = {"index": it.tool_index, "function": {"arguments": it.parameters or ""}}
+                        if it.name:
+                            tc.update({"id": "call_" + uuid.uuid4().hex[:24], "type": "function"})
+                            tc["function"]["name"] = it.name
+                            n_calls = max(n_calls, it.tool_index + 1)
+                        out.append(chunk({"tool_calls": [tc]}))
                 return out
 
             try:
@@ -2336,6 +2427,8 @@ def main():
                                 yield chunk({"reasoning_content": r_end})
                             for c in normal_text(n_end):
                                 yield c
+                        for c in normal_text("", final=True):
+                            yield c
                         yield chunk({}, "tool_calls" if n_calls else x[1])
                         if include_usage:
                             yield "data: " + json.dumps({"id": rid, "object": "chat.completion.chunk", "created": created,
@@ -2562,7 +2655,7 @@ def main():
             sampling, headers = decoding(opts["sampling"], True)
             try:
                 tools = [Tool.model_validate(t) for t in tools_raw] if tools_raw else None
-                tparser = FunctionCallParser(tools, "glm47") if tools else None
+                tparser = tool_parser(tools, opts["parallel_tool_calls"])
             except Exception as ex:
                 raise _bad("tools: %s" % ex)
             rparser = ReasoningParser(model_type="glm45", stream_reasoning=True,
@@ -2644,8 +2737,9 @@ def main():
                 yield emit([opening, {"type": "ping"}])
                 async for x in gen:
                     if isinstance(x, tuple):
+                        closing = builder.end()
                         stop, usage = final(x[2])
-                        yield emit(builder.end() + [{"type": "message_delta", "delta": stop, "usage": usage},
+                        yield emit(closing + [{"type": "message_delta", "delta": stop, "usage": usage},
                                                     {"type": "message_stop"}])
                         return
                     evs = builder.feed(x) if x else []  # x None: no token for MESSAGES_IDLE_S
