@@ -114,11 +114,13 @@ class EvolutionEngine:
         if isinstance(stored, dict):
             policy.update(stored)
         if tenant_id and tenant_id != "shared" and self.tenants is not None:
+            globally_enabled = policy["enabled"] is True
             t = self.tenants.get(tenant_id)
             if t and isinstance(t.get("policy_overrides"), dict):
                 for k, v in t["policy_overrides"].items():
                     if k in DEFAULT_POLICY:
                         policy[k] = v
+            policy["enabled"] = globally_enabled and policy["enabled"] is True
         return policy
 
     def update_policy(self, patch: dict[str, Any], *, actor: str = "operator") -> dict[str, Any]:
@@ -190,6 +192,10 @@ class EvolutionEngine:
 
         now = self._clock() if ts is None else ts
         policy = self.get_policy(tenant_id=eff_tenant)
+        # The telemetry API cannot certify training input. Only the vault can
+        # do that after the corresponding redacted trace was persisted.
+        metadata = dict(metadata or {})
+        metadata.pop("training_key", None)
         existing = self.store.query_one(
             "SELECT split FROM evo_samples WHERE tenant_id = ? AND session_id = ? LIMIT 1",
             (eff_tenant, session_id),
@@ -211,7 +217,7 @@ class EvolutionEngine:
                     max(0, int(prompt_tokens)), max(0, int(generated_tokens)),
                     max(0, int(verify_steps)), max(0, int(accepted_tokens)),
                     max(0, int(rejected_positions)), float(decode_tok_s),
-                    json.dumps(metadata or {}, sort_keys=True),
+                    json.dumps(metadata, sort_keys=True),
                 ),
             )
             sid = int(cur.lastrowid)
@@ -225,6 +231,37 @@ class EvolutionEngine:
             "domain_tag": domain_tag,
         }
 
+    @staticmethod
+    def training_key(entry: dict[str, Any]) -> str | None:
+        trace = entry.get("trace")
+        if not isinstance(trace, dict):
+            return None
+        pair = [trace.get("prompt_preview"), trace.get("response_text")]
+        if not all(isinstance(value, str) and value.strip() for value in pair):
+            return None
+        return hashlib.sha256(json.dumps(pair, ensure_ascii=False).encode()).hexdigest()
+
+    def index_trace(self, entry: dict[str, Any]) -> bool:
+        """Admit one distinct prompt/answer pair per session, serialized with other writers."""
+        key = self.training_key(entry)
+        if not key:
+            return False
+        with self.store.tx() as conn:
+            changed = conn.execute(
+                """UPDATE evo_samples AS s SET metadata_json=json_set(metadata_json, '$.training_key', ?)
+                   WHERE id=? AND tenant_id=? AND model_family=? AND session_id=? AND split=?
+                   AND generated_tokens>0 AND json_extract(metadata_json, '$.has_trace')=1
+                   AND json_extract(metadata_json, '$.training_key') IS NULL
+                   AND NOT EXISTS (
+                       SELECT 1 FROM evo_samples AS p WHERE p.tenant_id=s.tenant_id
+                       AND p.session_id=s.session_id AND p.model_family=s.model_family
+                       AND json_extract(p.metadata_json, '$.training_key')=?
+                   )""",
+                (key, entry["sample_id"], entry["tenant_id"], entry["model_family"], entry["session_id"],
+                 entry["split"], key),
+            )
+            return changed.rowcount == 1
+
     def telemetry_summary(
         self,
         model_family: str,
@@ -233,36 +270,45 @@ class EvolutionEngine:
         since_ts: float = 0.0,
     ) -> dict[str, Any]:
         rows = self.store.query_all(
-            "SELECT split, domain_tag, generated_tokens, verify_steps, accepted_tokens, decode_tok_s "
-            "FROM evo_samples WHERE tenant_id = ? AND model_family = ? AND ts >= ?",
+            "SELECT split, domain_tag, COUNT(*) AS samples, SUM(generated_tokens) AS generated_tokens, "
+            "SUM(verify_steps) AS verify_steps, SUM(accepted_tokens) AS accepted_tokens, "
+            "SUM(CASE WHEN decode_tok_s>0 THEN decode_tok_s ELSE 0 END) AS speed_sum, "
+            "SUM(decode_tok_s>0) AS speed_count, json_extract(metadata_json, '$.training_key') IS NOT NULL AS eligible "
+            "FROM evo_samples WHERE tenant_id = ? AND model_family = ? AND ts >= ? "
+            "GROUP BY split, domain_tag, eligible",
             (tenant_id, model_family, since_ts),
         )
         by_split: dict[str, dict[str, Any]] = {}
         by_domain: dict[str, dict[str, Any]] = {}
-        tot_steps = tot_acc = 0
-        toks: list[float] = []
+        tot_steps = tot_acc = total = speed_count = eligible_samples = 0
+        speed_sum = 0.0
         for r in rows:
+            total += r["samples"]
+            tot_steps += r["verify_steps"]
+            tot_acc += r["accepted_tokens"]
+            speed_sum += r["speed_sum"]
+            speed_count += r["speed_count"]
+            if not r["eligible"]:
+                continue
+            eligible_samples += r["samples"]
             for bucket, key in ((by_split, r["split"]), (by_domain, r["domain_tag"])):
                 e = bucket.setdefault(key, {"samples": 0, "generated_tokens": 0, "verify_steps": 0, "accepted_tokens": 0})
-                e["samples"] += 1
+                e["samples"] += r["samples"]
                 e["generated_tokens"] += int(r["generated_tokens"])
                 e["verify_steps"] += int(r["verify_steps"])
                 e["accepted_tokens"] += int(r["accepted_tokens"])
-            tot_steps += int(r["verify_steps"])
-            tot_acc += int(r["accepted_tokens"])
-            if r["decode_tok_s"] > 0:
-                toks.append(float(r["decode_tok_s"]))
         for b in (by_split, by_domain):
             for v in b.values():
                 v["tau"] = round(v["accepted_tokens"] / v["verify_steps"], 4) if v["verify_steps"] > 0 else 0.0
         return {
             "tenant_id": tenant_id,
             "model_family": model_family,
-            "total_samples": len(rows),
+            "total_samples": total,
+            "eligible_samples": eligible_samples,
             "train_tokens": by_split.get("train_pool", {}).get("generated_tokens", 0),
             "heldout_tokens": by_split.get("recent_heldout", {}).get("generated_tokens", 0),
             "rolling_tau": round(tot_acc / tot_steps, 4) if tot_steps > 0 else 0.0,
-            "mean_decode_tok_s": round(sum(toks) / len(toks), 2) if toks else 0.0,
+            "mean_decode_tok_s": round(speed_sum / speed_count, 2) if speed_count else 0.0,
             "by_split": by_split,
             "by_domain": by_domain,
         }
@@ -280,7 +326,8 @@ class EvolutionEngine:
         rows = self.store.query_all(
             "SELECT id, tenant_id, session_id, ts, domain_tag, generated_tokens, rejected_positions, split "
             "FROM evo_samples WHERE tenant_id = ? AND model_family = ? AND split = 'train_pool' "
-            "ORDER BY ts DESC LIMIT ?",
+            "AND json_extract(metadata_json, '$.training_key') IS NOT NULL "
+            "ORDER BY ts DESC, id DESC LIMIT ?",
             (tenant_id, model_family, max_samples * 4),
         )
         if not rows:
@@ -342,6 +389,7 @@ class EvolutionEngine:
             "SELECT id, tenant_id, session_id, domain_tag, prompt_tokens, generated_tokens, "
             "verify_steps, accepted_tokens, rejected_positions, decode_tok_s "
             "FROM evo_samples WHERE tenant_id = ? AND model_family = ? AND split = 'recent_heldout' "
+            "AND json_extract(metadata_json, '$.training_key') IS NOT NULL "
             "ORDER BY ts DESC LIMIT ?",
             (tenant_id, model_family, max(1, min(limit, 500))),
         )
@@ -361,7 +409,7 @@ class EvolutionEngine:
     ) -> dict[str, Any]:
         policy = self.get_policy(tenant_id=tenant_id)
         now = self._clock() if now_ts is None else now_ts
-        if not policy["enabled"]:
+        if policy["enabled"] is not True:
             return {"should_trigger": False, "tenant_id": tenant_id, "reason": "evolution policy disabled"}
         if tenant_id != "shared" and self.tenants is not None:
             t = self.tenants.get(tenant_id)
@@ -395,6 +443,9 @@ class EvolutionEngine:
         if active_run is not None:
             return {"should_trigger": False, "tenant_id": tenant_id, "reason": f"run {active_run['run_id']} already {active_run['state']}"}
 
+        if not self.list_heldout_anchors(model_family, tenant_id=tenant_id, limit=1):
+            return {"should_trigger": False, "tenant_id": tenant_id, "reason": "no eligible heldout anchors"}
+
         # Check if there is a preempted run waiting to resume first!
         preempted_run = self.store.query_one(
             "SELECT run_id FROM evo_runs WHERE tenant_id = ? AND model_family = ? AND state = 'preempted' "
@@ -421,9 +472,10 @@ class EvolutionEngine:
         min_tokens = int(
             policy["tenant_lora_min_train_tokens"] if tenant_id != "shared" else policy["min_new_train_tokens"]
         )
+        train_tau = summary["by_split"].get("train_pool", {}).get("tau", 0.0)
         tau_drop_pct = (
-            100.0 * (baseline_tau - summary["rolling_tau"]) / baseline_tau
-            if baseline_tau > 0 and summary["rolling_tau"] > 0
+            100.0 * (baseline_tau - train_tau) / baseline_tau
+            if baseline_tau > 0 and train_tau > 0
             else 0.0
         )
 

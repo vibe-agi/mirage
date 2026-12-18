@@ -282,6 +282,8 @@ def test_s4_2_auto_idle_rsi_stale_prune_and_s4_4_warroom_apis(tmp_path: Path) ->
     tick_ro = d.evolution_tick(idle_minutes_override=15.0)
     assert "auto_rsi" not in tick_ro
     d.control_enabled = True
+    assert "auto_rsi" not in d.evolution_tick(idle_minutes_override=15.0)
+    d.evolution.update_policy({"enabled": True})
     tick1 = d.evolution_tick(idle_minutes_override=15.0)
     assert "auto_rsi" in tick1 and tick1["auto_rsi"]["tenant_id"] == "matrix"
     assert tick1["auto_rsi"]["proposals_created"] >= 1

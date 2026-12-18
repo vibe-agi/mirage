@@ -312,6 +312,8 @@ class MirageDaemon:
             if t.get("status") == "active" and t.get("learning_mode") == "isolated":
                 candidate_tids.append(str(t["tenant_id"]))
         for tid in candidate_tids:
+            if self.evolution.get_policy(tenant_id=tid)["enabled"] is not True:
+                continue
             with self._lock:
                 last_ts = self._last_auto_rsi_ts.get(tid, 0.0)
             if (now - last_ts) < interval_s:
@@ -1300,7 +1302,8 @@ class MirageDaemon:
         self.evolution.update_run_state(run_id, state="extracting", job_id=job["job_id"])
         max_samples = max(1, min(int(p.get("max_samples", 1000)), 2000))
         mix = self.evolution.select_training_mix(family, tenant_id=tenant_id, max_samples=max_samples)
-        traces = self.traces.read_split(tenant_id, family, "train_pool", limit=max_samples)
+        traces = self.traces.read_split(tenant_id, family, "train_pool", limit=max_samples,
+                                        selected_ids=mix["selected_ids"])
         heldout_ngrams = self.traces.load_heldout_ngrams(tenant_id, family)
         signals = adapter.extract_signals(
             work_dir=work_dir,
@@ -1310,14 +1313,15 @@ class MirageDaemon:
             ctx=ctx,
             heldout_ngrams=heldout_ngrams,
         )
-        ctx.update_step(0, "succeeded", {"examples": signals["manifest"]["examples_count"], "tokens": mix["total_tokens"]})
+        train_tokens = signals["manifest"]["total_tokens"]
+        ctx.update_step(0, "succeeded", {"examples": signals["manifest"]["examples_count"], "tokens": train_tokens})
         ctx.set_progress(25.0, "extracted")
 
         # Stage 1: Resumable training (flushes checkpoint cleanly if preempted by USER_SERVING / OPERATOR_SWITCH)
         resume_step = int((run.get("resume_state") or {}).get("resume_step", 0))
         total_steps = int(p.get("total_steps", 20))
         ctx.update_step(1, "running", {"resume_step": resume_step, "total_steps": total_steps})
-        self.evolution.update_run_state(run_id, state="training", train_tokens=mix["total_tokens"])
+        self.evolution.update_run_state(run_id, state="training", train_tokens=train_tokens)
         if p.get("live_cmd") is not None:
             raise PermissionError("arbitrary live_cmd in evo_cycle payload is disabled")
         train_kwargs: dict[str, Any] = {

@@ -267,6 +267,7 @@ class TraceVault:
                 pass
             with open(path, "ab") as f:
                 f.write(line_bytes)
+            res["eligible"] = self.evolution.index_trace(entry)
 
         # Update heldout n-gram contamination guard whenever a heldout answer is recorded
         if split == "recent_heldout" and isinstance(clean_trace, dict):
@@ -358,13 +359,27 @@ class TraceVault:
             self._flush_ngram_key_locked(tenant_id, model_family)
             return set(self._load_ngram_list_locked(tenant_id, model_family))
 
-    def read_split(self, tenant_id: str, model_family: str, split: str, *, limit: int = 500) -> list[dict[str, Any]]:
+    def read_split(self, tenant_id: str, model_family: str, split: str, *, limit: int = 500,
+                   selected_ids: list[int] | None = None) -> list[dict[str, Any]]:
         path = self._split_path(tenant_id, model_family, split)
         if not os.path.exists(path):
             return []
         cap = max(1, int(limit))
         ring: collections.deque[dict[str, Any]] = collections.deque(maxlen=cap)
         with self._lock:
+            # Domain balancing can select older examples from the same 4x
+            # window as select_training_mix. Keep only the requested records.
+            selected = set(selected_ids) if selected_ids is not None else None
+            rows = self.evolution.store.query_all(
+                "SELECT id, session_id, json_extract(metadata_json, '$.training_key') AS training_key "
+                "FROM evo_samples WHERE tenant_id=? AND model_family=? AND split=? "
+                "AND training_key IS NOT NULL ORDER BY ts DESC, id DESC LIMIT ?",
+                (tenant_id, model_family, split, cap * 4 if selected is not None else cap),
+            )
+            eligible = {row["id"]: (row["session_id"], row["training_key"]) for row in rows
+                        if selected is None or row["id"] in selected}
+            if not eligible:
+                return []
             with open(path, encoding="utf-8", errors="replace") as f:
                 for line in f:
                     s = line.strip()
@@ -372,8 +387,16 @@ class TraceVault:
                         continue
                     try:
                         obj = json.loads(s)
-                        if isinstance(obj, dict):
+                        if not (isinstance(obj, dict) and obj.get("tenant_id") == tenant_id
+                                and obj.get("model_family") == model_family and obj.get("split") == split):
+                            continue
+                        sid = obj.get("sample_id")
+                        if type(sid) is int and sid in eligible and eligible[sid] == (
+                                obj.get("session_id"), self.evolution.training_key(obj)):
                             ring.append(obj)
+                            del eligible[sid]
+                            if not eligible:
+                                break
                     except ValueError:
                         continue
         return list(ring)
@@ -407,7 +430,9 @@ class DrafterAdapter:
         """Compute Draft-OPD rejection-weighted training manifest strictly from `train_pool`."""
         os.makedirs(work_dir, exist_ok=True)
         selected_set = set(train_mix.get("selected_ids") or [])
-        filtered = [t for t in traces if t.get("split") == "train_pool" and (not selected_set or t.get("sample_id") in selected_set)]
+        filtered = [t for t in traces if t.get("split") == "train_pool" and t.get("sample_id") in selected_set]
+        if not filtered:
+            raise RuntimeError("no eligible training traces matched the selected samples")
         # Safety assert: physically zero heldout or foreign-tenant contamination
         for rec in filtered:
             if rec.get("split") != "train_pool":
@@ -454,7 +479,7 @@ class DrafterAdapter:
             "adapter": self.name,
             "examples_count": len(weighted_examples),
             "dropped_leakage": dropped_leakage,
-            "total_tokens": int(train_mix.get("total_tokens", 0)),
+            "total_tokens": sum(example["tokens"] for example in weighted_examples),
             "domain_counts": train_mix.get("domain_counts") or {},
             "lora_rank": self.default_lora_rank if run["adapter_scope"] == "tenant_adapter" else 0,
             "examples": weighted_examples[:2000],
@@ -1386,7 +1411,7 @@ class IdleEvolutionScheduler:
                 actions.append({"action": "watchdog_fed", "count": len(wds)})
 
         # Skip drafter self-evolution if the active recipe has no drafter (e.g. standalone EXL3 giant model)
-        if not active_recipe.get("drafter_artifact_id"):
+        if not active_recipe.get("drafter_artifact_id") or family not in ADAPTERS:
             return {"actions": actions}
 
         # 3. Check if any isolated tenant or shared pool is eligible for an idle evolution cycle

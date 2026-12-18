@@ -171,6 +171,19 @@ class JobEngine:
         self._scheduler_thread: threading.Thread | None = None
         self._recover_interrupted()
 
+    @staticmethod
+    def _close_failed_runs(conn, now: float) -> None:
+        # Only unfinished runs owned by an unsuccessful job. A checkpointed
+        # preemption or a completed gate must keep its own state.
+        conn.execute(
+            """UPDATE evo_runs SET state='failed', updated_ts=?,
+                      finished_ts=COALESCE((SELECT finished_ts FROM jobs WHERE job_id=evo_runs.job_id), ?)
+               WHERE state IN ('triggered', 'extracting', 'training', 'gating')
+               AND job_id IN (SELECT job_id FROM jobs WHERE kind='evo_cycle'
+                              AND state IN ('failed', 'interrupted', 'cancelled'))""",
+            (now, now),
+        )
+
     def _recover_interrupted(self) -> None:
         now = self._clock()
         rows = self.store.query_all("SELECT job_id FROM jobs WHERE state IN ('running', 'waiting_lease')")
@@ -182,6 +195,8 @@ class JobEngine:
                         "UPDATE jobs SET state='interrupted', error='hub restarted while job active', finished_ts=? WHERE job_id=?",
                         (now, r["job_id"]),
                     )
+        with self.store.tx() as conn:
+            self._close_failed_runs(conn, now)
         # Release any orphaned GPU lease owned by a job that was just interrupted
         # (or already in a terminal state from an earlier crash).
         active_lease = self.leases.current()
@@ -533,6 +548,8 @@ class JobEngine:
                         "UPDATE jobs SET state=?, result_json=?, error=?, progress_pct=?, finished_ts=? WHERE job_id=?",
                         (final_state, json.dumps(result, sort_keys=True), err_text, pct, end_ts, job_id),
                     )
+                    if job["kind"] == "evo_cycle" and final_state in ("failed", "cancelled"):
+                        self._close_failed_runs(conn, end_ts)
                 ctx.log(f"END state={final_state}")
                 if lease_id:
                     try:

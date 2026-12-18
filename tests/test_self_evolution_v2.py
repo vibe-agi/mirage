@@ -261,6 +261,9 @@ def test_heldout_ngram_contamination_guard(tmp_path: Path) -> None:
         )
         assert res["manifest"]["dropped_leakage"] == 1
         assert res["manifest"]["examples_count"] == 2
+        with pytest.raises(RuntimeError, match="no eligible"):
+            adapter.extract_signals(work_dir=str(tmp_path / "empty"), run=run,
+                                    train_mix={"selected_ids": []}, traces=traces, ctx=_DummyCtx())
 
         # Case 2: 2 of 3 leaked (66% > 50%) -> fail-closed RuntimeError
         traces_bad = [

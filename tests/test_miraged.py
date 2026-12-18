@@ -455,14 +455,97 @@ def test_offline_or_unproven_candidate_cannot_be_promoted(env):
 
 # ---- 6. Self-Evolving Drafter OS: 85/15 Split, Replay Buffer, Double-Exam, Watchdog & Lockout ----
 
+def test_learning_requires_distinct_persisted_examples_and_a_heldout(env):
+    d, *_ = env
+    e = d.evolution
+    e.update_policy({"enabled": True, "any_hour_when_idle": True, "min_new_train_tokens": 100})
+    def session(split):
+        return next(str(i) for i in range(100) if deterministic_split(str(i), 15) == split)
+
+    train, held = session("train_pool"), session("recent_heldout")
+    args = dict(model_family="ergo", domain_tag="code", prompt_tokens=200, generated_tokens=100,
+                verify_steps=20, accepted_tokens=90, rejected_positions=5, decode_tok_s=30.)
+    def tap(sid, prompt, answer):
+        return d.traces.tap_request(**args, session_id=sid,
+                                    trace_payload={"prompt_preview": prompt, "response_text": answer})
+
+    def decision():
+        return e.evaluate_trigger(model_family="ergo", idle_minutes=45, in_flight=0, max_board_c=60, baseline_tau=4.5)
+
+    # An API telemetry sample cannot assert that there is a trainable trace.
+    e.ingest_sample(**args, session_id=train, metadata={"training_key": "forged"})
+    tap(train, "", "")
+    tap(train, "task", "  ")
+    tap(held, "task", "")
+    assert e.telemetry_summary("ergo")["total_samples"] == 4
+    assert e.telemetry_summary("ergo")["train_tokens"] == 0
+    assert not e.select_training_mix("ergo")["selected_ids"]
+    assert not d.traces.read_split("shared", "ergo", "train_pool")
+    a = tap(train, "task", "answer")
+    b = tap(train, "new task", "answer")
+    for _ in range(5):
+        tap(train, "task", "answer")
+    assert not decision()["should_trigger"]
+    assert not e.list_heldout_anchors("ergo")
+    h = tap(held, "other", "heldout answer")
+    tap(held, "other", "heldout answer")
+    assert decision()["should_trigger"]
+    assert e.telemetry_summary("ergo")["train_tokens"] == 200
+    assert e.telemetry_summary("ergo")["heldout_tokens"] == 100
+    assert set(e.select_training_mix("ergo")["selected_ids"]) == {a["id"], b["id"]}
+    assert [x["id"] for x in e.list_heldout_anchors("ergo")] == [h["id"]]
+    assert [x["sample_id"] for x in d.traces.read_split("shared", "ergo", "train_pool", limit=1)] == [b["id"]]
+    # A second scan is idempotent. Reusing the ID alone cannot replace
+    # the originally selected text in the training manifest.
+    record = d.traces.read_split("shared", "ergo", "train_pool", limit=1)[0]
+    assert not e.index_trace(record)
+    record["trace"]["response_text"] = "other"
+    with Path(b["trace_path"]).open("a") as out:
+        print(json.dumps(record), file=out)
+    assert d.traces.read_split("shared", "ergo", "train_pool", limit=1)[0]["trace"]["response_text"] == "answer"
+
+
+def test_idle_training_does_not_fall_back_to_a_generic_adapter(env, monkeypatch):
+    d, *_ = env
+    d.evolution.update_policy({"enabled": True})
+    monkeypatch.setattr(d.evolution, "evaluate_trigger", lambda **kw: pytest.fail("unsupported family scheduled"))
+    d.evo_scheduler.tick(active_recipe={"recipe_id": "kimi-k31-v2", "model_family": "kimi_k31",
+                                       "drafter_artifact_id": "draft"},
+                         idle_minutes=45, in_flight=0, intake_connections=0, max_board_c=65)
+
+
+def test_failed_evolution_job_releases_the_run_and_recovers_legacy_state(env):
+    d, *_ = env
+    run = d.evolution.create_run(model_family="ergo", recipe_id="ergo-uncensored-308",
+                                 baseline_drafter_id="draft", trigger_reason="test")
+    rid = run["run_id"]
+    job = d.jobs.submit(kind="evo_cycle", title="failed cycle", requires_gpu=False,
+                        steps=["extract", "train", "export", "gate"], payload={"run_id": rid, "live_cmd": []})
+    d.jobs.start()
+    for _ in range(100):
+        if d.jobs.get(job["job_id"])["state"] == "failed":
+            break
+        time.sleep(0.02)
+    assert d.jobs.get(job["job_id"])["state"] == "failed"
+    assert d.evolution.get_run(rid)["state"] == "failed"
+    d.evolution.update_run_state(rid, state="training")
+    d.jobs._recover_interrupted()
+    assert d.evolution.get_run(rid)["state"] == "failed"
+    assert d.evolution.get_run(rid)["finished_ts"] is not None
+    d.evolution.update_run_state(rid, state="awaiting_approval")
+    d.jobs._recover_interrupted()
+    assert d.evolution.get_run(rid)["state"] == "awaiting_approval"
+
+
 def test_evolution_full_lifecycle_and_watchdog_rollback_lockout(env):
     daemon, _fake, clock, cluster = env
 
     # Ingest 40 sessions across 2 domains (deterministic 85/15 split, zero leakage)
     for i in range(40):
         dom = "code" if i < 30 else "docs"
-        res = daemon.evolution.ingest_sample(
+        res = daemon.traces.tap_request(
             session_id=f"sess-{i}",
+            trace_payload={"prompt_preview": f"question {i}", "response_text": f"answer {i}"},
             model_family="deepseek_v41",
             domain_tag=dom,
             prompt_tokens=1000,
@@ -796,12 +879,14 @@ def test_multi_tenant_token_isolation_and_lora_routing(env):
     for i in range(16):
         r_zs = daemon.traces.tap_request(
             session_id=f"zs-sess-{i}", model_family="deepseek_v41", domain_tag="rust_cuda",
+            trace_payload={"prompt_preview": f"code {i}", "response_text": f"answer {i}"},
             prompt_tokens=800, generated_tokens=8000, verify_steps=1600, accepted_tokens=7000,
             rejected_positions=400, decode_tok_s=86.0, bearer_token=f"Bearer {tok_zs}",
         )
         assert r_zs["dropped"] is False and r_zs["tenant_id"] == "zhangsan"
         r_ls = daemon.traces.tap_request(
             session_id=f"ls-sess-{i}", model_family="deepseek_v41", domain_tag="legal_docs",
+            trace_payload={"prompt_preview": f"contract {i}", "response_text": f"summary {i}"},
             prompt_tokens=600, generated_tokens=7000, verify_steps=1500, accepted_tokens=6200,
             rejected_positions=300, decode_tok_s=82.0, bearer_token=tok_ls,
         )
@@ -858,6 +943,7 @@ def test_full_4stage_evo_cycle_preemption_resume_and_isolated_rollback(env):
     for i in range(25):
         daemon.traces.tap_request(
             session_id=f"cycle-zs-{i}", model_family="deepseek_v41", domain_tag="code" if i % 2 == 0 else "tool",
+            trace_payload={"prompt_preview": f"task {i}", "response_text": f"result {i}"},
             prompt_tokens=500, generated_tokens=6000, verify_steps=1200, accepted_tokens=5400,
             rejected_positions=250, decode_tok_s=85.0, bearer_token=tok_zs,
         )
