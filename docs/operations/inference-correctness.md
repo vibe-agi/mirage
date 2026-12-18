@@ -149,3 +149,38 @@ python3 scripts/verify_inference.py compare reference.json candidate.json
 **离线结果。** ARM64 主机测试覆盖四路扩容失败回滚、释放后回扩、冷前缀恢复、写盘失败与共享引用。另以主机内存模拟设备表，随机验证 10,000 组碎片化分配与重用。Linux 热点行测试中，512 MiB 缓存缩容后 RSS 降低约 256 MiB，耗时约 15 ms，回扩前后保留的 891,920 行数据一致。尚需真实 GPU 和长请求的性能验收。
 
 **专家预取。** 对 Ergo 定制版 63 层共 16,128 个专家读取权重头，TP4 每节点单个专家的上下投影压缩矩阵合计 5–8 MiB。四机在队列深度 1 下对本地权重文件做连续直接读取，每个大小各 16 次，节点中位数范围 0.68–0.96 ms，最慢样本约 1.33 ms。采样开始时空闲，结束时已接到新请求。这个测量没有包括分散读取、传输或预测失误。最近 200 个路由统计窗口中，按历史基线归入冷组的专家占近期路由命中的 23.45%，混合了预填充和解码。这些数据不能证明按需预取能隐藏读取延迟，继续使用全驻留权重。
+
+## 2026-12-18 多轮反馈与输入一致性
+
+在[四模型对照](../research/2026-12-18-inference-support-comparison.md)后增加以下复测。普通请求、客户端主动要求首次调用、失败反馈三种条件分别记录。每个用例只执行内置模拟观察，模型给出的命令一律不执行。
+
+```bash
+# BASE 是不含 /v1 的服务地址。KEY 指向现有密钥文件。
+python3 scripts/verify_inference.py feedback --base "$BASE" --key-file "$KEY" \
+  --family ergo --model "$MODEL" --recipe "$RECIPE" --weights "$WEIGHTS" --template "$TEMPLATE" > baseline.json
+```
+
+- `--messages-api` 经 Messages 前端，保留返回的完整助手消息和调用 ID。默认走 Chat Completions。工具失败后应换方案，处于 pending 的任务应允许连续轮询，读数就绪后必须给出正确结果并停止。另两题固定历史长度和最后一次错误，比较重复失败与不同失败后的第一步。
+- `--initial-system` 增加中性初始系统消息。`--require-initial-tool` 仅在已知必须外查的任务第一轮要求使用工具。`--recovery-context` 单独模拟 Claude Code 传递的失败反馈。不会把这些测试设置加到正常网关请求中。
+- `compare` 区分配方、权重包、模板和客户端条件，报告每个用例最早出现差异的轮次。两个运行同样答错也判失败。常规 `record` 对 GLM 要求明确传入三个身份字段，避免两份同名配方混比。标识由操作者从服务和权重记录中核实，并非自动校验权重。
+
+### 本轮发现
+
+| 验证范围 | 实际结果 |
+|---|---|
+| 定制版 Ergo，原服务 `f7c36c2b`，贪心 | 关闭和允许缓存两组均为 2/4。首次失败能换站点并答对 42，轮询题直接答 9，六次同一失败后又选 4，等长不同失败后选 9。允许复用不代表每一轮都命中。 |
+| 同一 Ergo，客户端对照 | 加中性初始系统消息后 3/4。保持这条系统消息，分别在三次和六次相同失败后增加不含答案的失败反馈，两次都从再次选 4 变为选 9。没有初始系统消息时，加入后置系统反馈，256 token 耗尽，放宽至 768 仍选 4。要求首次外查、初始系统消息和反馈同时启用时为 4/4。结果不能外推到其他权重或真实任务成功率。 |
+| DeepSeek 1214 输入 | 新文本库对官方 14 组输入 ID 全部一致，旧版 20 组对照也一致。使用上游 dgpp 的 [1214 编码实现](https://github.com/HawkBearPig/dgpp/blob/ebb753abb3e1a4d9385ee52967fb01d7e4d9aab6/src/text/dsv41_prompt.cpp)，独立标记提示版本，保留旧接口的原始分词语义。 |
+| GLM 与 Kimi 前端 | GLM 成功与失败可区分，固定版官方模板不再附加额外角色。Kimi 请求 low 时编码为 324 个 token，对齐官方 low，max 为 323 个。串行限制在完整输出校验，产生多调用时不交付其中一部分。未改变采样分布来强行选工具。 |
+
+### 客户端与发布
+
+按会话启用 Claude Code 的[失败反馈钩子](https://code.claude.com/docs/en/hooks#posttoolusefailure)可运行下方命令。它复用网关对完整失败周期的判断，只在进入周期时提供一次说明。用户改变指令、观察结果变化和成功轮询均不提示。实际客户端配合本机模拟服务验证了第三次同样失败后出现一条系统反馈。该接口只接收实际执行失败事件，不覆盖未执行的工具或只重复文字的会话。不修改全局设置，不自动批准操作。
+
+```bash
+claude --settings "$(python3 scripts/mirage_tool_feedback.py --settings)"
+```
+
+GLM 新发布从固定版本下载并校验模板，可用 `GLM_TEMPLATE_FILE` 指向同一离线文件。发布时先运行原有 `glm_service.sh release`，再用匹配的 `create` 创建含模板参数的容器。回滚旧发布时使用 `GLM_CHECKPOINT_TEMPLATE=1` 配合同一份旧前端。保留衍生版权重和 generation_config。采用新模板前应对每种量化单独做生成验证。
+
+转译路径通过 `/v1/chat/completions/count_tokens` 使用引擎实际准备的提示，不申请 GPU 槽位。旧引擎未提供该路由时，兼容估算带 `X-Mirage-Compat: anthropic-estimate`。复测应核对实际输入与命中缓存的 token 总数，单看 HTTP 200 无法判断。

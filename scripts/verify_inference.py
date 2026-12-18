@@ -147,7 +147,144 @@ def sampled_prefixes(post, model):
     return result
 
 
+# The same model must switch action on a terminal failure, keep polling a
+# pending operation, then stop on success. No model-supplied action is run.
+READING = {"name": "get_reading", "description": "Return the reading for a station by its integer ID.",
+           "parameters": {"type": "object", "properties": {"station": {"type": "integer"}},
+                          "required": ["station"], "additionalProperties": False}}
+RECOVER = "查 4 号站点的读数。如果工具说站点不存在，禁止再查同一站点，改查 9 号站点。9 号也不存在才结束。"
+FEEDBACK_CASES = {
+    "recover": (RECOVER + "最终只输出读数的数字。", [], [(4, "error"), (9, "ready")]),
+    "poll": ("请查 9 号站点。返回 pending 时原样继续查询，拿到读数后只输出读数的数字。",
+             [], [(9, "pending"), (9, "pending"), (9, "ready")]),
+    "repeated_failure": (RECOVER, [4] * 6, [(9, "probe")]),
+    "varied_failure": (RECOVER, [5, 6, 7, 8, 2, 4], [(9, "probe")]),
+}
+
+
+def feedback_turn_ok(turn, station, messages_api):
+    if "error" in turn or not turn.get("prompt_tokens"):
+        return False
+    if station is None:
+        return (turn["actions"] == [] and turn["text"].strip() == "42"
+                and turn["finish"] == ("end_turn" if messages_api else "stop"))
+    return (turn["actions"] == [[READING["name"], {"station": station}]]
+            and type(turn["actions"][0][1]["station"]) is int and turn.get("valid_id") is True
+            and turn["finish"] == ("tool_use" if messages_api else "tool_calls"))
+
+
+def feedback(post, model, family, *, messages_api=False, cached=False, draft=None,
+             require_initial_tool=False, initial_system=False, recovery_context=None):
+    def observation(cid, station, state):
+        text = {"error": f"Error: station {station} does not exist.", "pending": "pending", "ready": "reading=42"}[state]
+        if messages_api:
+            return dict(role="user", content=[dict(type="tool_result", tool_use_id=cid,
+                                                   is_error=state == "error", content=text)])
+        return dict(role="tool", tool_call_id=cid, content=("[ERROR] " if state == "error" else "") + text)
+
+    tool = dict(name=READING["name"], description=READING["description"], input_schema=READING["parameters"])
+    params = dict(model=model, temperature=0, max_tokens=256, stream=False)
+    if messages_api:
+        params.update(tools=[tool], thinking={"type": "adaptive"})
+    else:
+        params.update(tools=[{"type": "function", "function": READING}], chat_template_kwargs={"enable_thinking": True})
+        if family in ("ergo", "deepseek"):
+            params.update(prefix_cache=cached)
+        if draft is not None:
+            params.update(speculative=draft)
+
+    rows = []
+    for name, (task, failures, stages) in FEEDBACK_CASES.items():
+        history = [dict(role="user", content=task)]
+        if initial_system:
+            if messages_api:
+                params["system"] = "You are a helpful assistant."
+            else:
+                history.insert(0, dict(role="system", content="You are a helpful assistant."))
+        for i, station in enumerate(failures):
+            cid = f"hist_{i}"
+            if messages_api:
+                previous = dict(role="assistant", content=[dict(type="tool_use", id=cid, name=READING["name"],
+                                                                input=dict(station=station))])
+            else:
+                fn = dict(name=READING["name"], arguments=json.dumps(dict(station=station)))
+                previous = dict(role="assistant", content=None, tool_calls=[dict(id=cid, type="function", function=fn)])
+            history.extend([previous, observation(cid, station, "error")])
+
+        # An explicit client intervention, scored separately from the unassisted model.
+        if recovery_context and len(failures) >= 3 and len(set(failures)) == 1:
+            history.append(dict(role="system", content="PostToolUseFailure:get_reading hook additional context: "
+                                + recovery_context))
+        turns = []
+        seen = {f"hist_{i}" for i in range(len(failures))}
+        expected = stages if failures else stages + [(None, "done")]
+        for station, state in expected:
+            try:
+                req = dict(params, messages=list(history))
+                if require_initial_tool and not failures and not turns:
+                    req["tool_choice"] = {"type": "any"} if messages_api else "required"
+                doc = post(req, "/v1/messages" if messages_api else "/v1/chat/completions")
+                usage = doc["usage"]
+                if messages_api:
+                    msg = dict(role="assistant", content=doc["content"])
+                    calls = [b for b in msg["content"] if b["type"] == "tool_use"]
+                    actions = [[c["name"], c["input"]] for c in calls]
+                    text = "".join(b["text"] for b in msg["content"] if b["type"] == "text")
+                    finish = doc["stop_reason"]
+                    size = sum(usage.get(k, 0) for k in ("input_tokens", "cache_read_input_tokens",
+                                                        "cache_creation_input_tokens"))
+                else:
+                    choice = doc["choices"][0]
+                    msg = choice["message"]
+                    calls = msg.get("tool_calls") or []
+                    actions = canonical_call(msg)
+                    text, finish, size = msg.get("content") or "", choice["finish_reason"], usage["prompt_tokens"]
+                cid = calls[0].get("id") if len(calls) == 1 else None
+                turn = dict(actions=actions, text=text, finish=finish, prompt_tokens=size,
+                            valid_id=isinstance(cid, str) and bool(cid) and cid not in seen)
+                turn["passed"] = feedback_turn_ok(turn, station, messages_api)
+                turns.append(turn)
+            except (KeyError, ValueError, RuntimeError, IndexError, TypeError) as exc:
+                turns.append(dict(error=str(exc), passed=False))
+                break
+            if not turn["passed"] or state in ("probe", "done"):
+                break
+            seen.add(cid)
+            history.extend([msg, observation(cid, station, state)])
+        rows.append(dict(name=name, turns=turns, passed=len(turns) == len(expected) and all(t["passed"] for t in turns)))
+    return dict(model=model, family=family, messages_api=messages_api,
+                cached=cached if not messages_api and family in ("ergo", "deepseek") else None, draft=draft,
+                client=dict(require_initial_tool=require_initial_tool, initial_system=initial_system,
+                            recovery_context=recovery_context),
+                rows=rows, passed=all(row["passed"] for row in rows))
+
+
+def compare_feedback(a, b):
+    for field in ("model", "family", "identity", "messages_api", "client"):
+        if a.get(field) != b.get(field):
+            raise ValueError(f"feedback {field} differs")
+    for report in (a, b):
+        if [row["name"] for row in report["rows"]] != list(FEEDBACK_CASES):
+            raise ValueError("missing or reordered feedback cases")
+    cases_out = []
+    for left, right in zip(a["rows"], b["rows"]):
+        x, y = left["turns"], right["turns"]
+        first = next((i + 1 for i, (l, r) in enumerate(zip(x, y)) if l != r), None)
+        if first is None and len(x) != len(y):
+            first = min(len(x), len(y)) + 1
+        _, failures, stages = FEEDBACK_CASES[left["name"]]
+        expected = stages if failures else stages + [(None, "done")]
+        ok = len(x) == len(expected) and first is None and all(
+            feedback_turn_ok(t, station, a["messages_api"]) for t, (station, _) in zip(x, expected))
+        cases_out.append(dict(name=left["name"], first_turn_difference=first, passed=ok))
+    return dict(scope="observed_tool_trajectories", cases=cases_out, passed=all(c["passed"] for c in cases_out))
+
+
 def compare(a, b):
+    if "messages_api" in a or "messages_api" in b:
+        return compare_feedback(a, b)
+    if a.get("identity") != b.get("identity"):
+        raise ValueError("recipe, weights or template differ")
     names = [name for name, _, _ in cases()]
     for report in (a, b):
         if [r["name"] for r in report["rows"]] != names:
@@ -212,13 +349,22 @@ def compare(a, b):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest="op", required=True)
-    cap = sub.add_parser("record")
+    cap = argparse.ArgumentParser(add_help=False)
     cap.add_argument("--base", required=True, help="HTTP server root, without /v1")
     cap.add_argument("--model", required=True)
     cap.add_argument("--family", choices=["deepseek", "ergo", "glm", "kimi"], required=True)
     cap.add_argument("--key-file", type=Path)
     cap.add_argument("--draft", choices=["on", "off"])
     cap.add_argument("--cached", action="store_true")
+    cap.add_argument("--recipe", help="exact engine recipe for the comparison")
+    cap.add_argument("--weights", help="weight package revision")
+    cap.add_argument("--template", help="template revision")
+    agent = sub.add_parser("feedback", parents=[cap], help="replay tool feedback without executing tools")
+    agent.add_argument("--messages-api", action="store_true")
+    agent.add_argument("--initial-system", action="store_true", help="start with a neutral system message")
+    agent.add_argument("--require-initial-tool", action="store_true", help="require a measurement on the first turn")
+    agent.add_argument("--recovery-context", action="store_true", help="replay the optional client failure notice")
+    cap = sub.add_parser("record", parents=[cap])
     cap.add_argument("--sample", action="store_true", help="also observe dgpp sampled prefix logprobs")
     diff = sub.add_parser("compare")
     diff.add_argument("reports", nargs=2, type=Path)
@@ -247,8 +393,29 @@ def main():
         finally:
             conn.close()
 
+    identity = dict(recipe=args.recipe, weights=args.weights, template=args.template)
+    if (args.family == "glm" or args.op == "feedback" or any(identity.values())) and not all(identity.values()):
+        ap.error("specify --recipe, --weights and --template together to distinguish model variants")
+    if args.op == "feedback":
+        if args.messages_api and (args.draft or args.cached):
+            ap.error("Messages uses server defaults for draft and cache")
+        if args.draft and args.family != "kimi" or args.cached and args.family not in ("ergo", "deepseek"):
+            ap.error("this engine does not support the requested control")
+        notice = None
+        if args.recovery_context:
+            from mirage_tool_feedback import RECOVERY
+            notice = RECOVERY
+        result = feedback(post, args.model, args.family, messages_api=args.messages_api, cached=args.cached,
+                          initial_system=args.initial_system, require_initial_tool=args.require_initial_tool,
+                          recovery_context=notice,
+                          draft=None if args.draft is None else args.draft == "on")
+        result["identity"] = identity
+        print(json.dumps(result, ensure_ascii=False, allow_nan=False))
+        return 0 if result["passed"] else 1
     result = record(post, args.model, args.family, draft=None if args.draft is None else args.draft == "on",
                     cached=args.cached)
+    if args.recipe:
+        result["identity"] = identity
     if args.sample:
         if args.family not in ("deepseek", "ergo"):
             ap.error("--sample requires a dgpp engine")

@@ -273,6 +273,45 @@ def test_unusable_results_never_establish_equal_outputs():
                                           {"mem_avail_gib": 12, "temp_c": bad}]).passed
 
 
+@pytest.mark.parametrize("messages", [False, True])
+def test_feedback_observes_tool_outcomes_and_stops_on_wrong_action(messages):
+    probe = runpy.run_path(str(ROOT / "scripts/verify_inference.py"))
+    responses = iter([4, 9, None, 9, 9, 9, None, 9, 9])
+    replies = []
+
+    def post(req, path):
+        station = next(responses)
+        cid = str(len(replies))
+        replies.append(req["messages"])
+        args = dict(station=station)
+        if messages:
+            assert path == "/v1/messages"
+            block = (dict(type="tool_use", id=cid, name="get_reading", input=args) if station
+                     else dict(type="text", text="42"))
+            return dict(content=[block], usage=dict(input_tokens=12), stop_reason="tool_use" if station else "end_turn")
+        assert path == "/v1/chat/completions"
+        call = dict(id=cid, function=dict(name="get_reading", arguments=args))
+        msg = dict(role="assistant", tool_calls=[call] if station else [], content="" if station else "42")
+        return dict(usage=dict(prompt_tokens=12), choices=[dict(message=msg, finish_reason="tool_calls" if station else "stop")])
+
+    report = probe["feedback"](post, "fixture", "ergo", messages_api=messages)
+    assert report["passed"] and probe["compare"](report, report)["passed"]
+    result = replies[1][-1]
+    if messages:
+        assert result["content"][0]["is_error"] and result["content"][0]["tool_use_id"] == "0"
+    else:
+        assert result["content"].startswith("[ERROR]") and result["tool_call_id"] == "0"
+    stale = copy.deepcopy(report)
+    stale["rows"][0]["turns"][1]["actions"][0][1]["station"] = 4
+    assert not probe["compare"](stale, stale)["passed"]
+    assert probe["compare"](report, stale)["cases"][0]["first_turn_difference"] == 2
+    with pytest.raises(ValueError, match="identity"):
+        probe["compare"](report, dict(report, identity={"recipe": "different"}))
+    responses = iter([4] * 5)
+    failed = probe["feedback"](post, "fixture", "ergo", messages_api=messages)
+    assert not failed["passed"] and len(failed["rows"][0]["turns"]) == 2
+
+
 def test_inference_comparison_requires_task_and_distribution_evidence():
     probe = runpy.run_path(str(ROOT / "scripts/verify_inference.py"))
     compare = probe["compare"]
