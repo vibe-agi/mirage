@@ -483,17 +483,25 @@ def _sse_event(ev_type: str, payload: dict[str, Any]) -> bytes:
 
 
 ToolBatch = tuple[tuple[str, str], ...]
+FailedBatches = tuple[ToolBatch, ...]
 
 
 def _tool_action(name: str, args: dict[str, Any]) -> tuple[str, str]:
+    # Claude Code's Bash description labels the UI. Preserve the command and
+    # every execution option verbatim. Other tools may consume a description.
+    if name == "Bash" and isinstance(args.get("command"), str) and args["command"].strip():
+        args = {k: v for k, v in args.items() if k != "description"}
     return name, json.dumps(args, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
 
 
 def _recent_tool_rounds(messages: list[dict[str, Any]]) -> Iterator[tuple[ToolBatch, list, bool]]:
     """Complete, ID-matched batches since the last user instruction, newest first."""
     seen_ids = set()
-    for end in range(len(messages), max(1, len(messages) - 24), -2):
-        assistant, user = messages[end - 2:end]
+    # Claude Code appends system context after a tool result (including our
+    # failure feedback). Context alone is neither success nor a new user turn.
+    turns = (m for m in reversed(messages) if not isinstance(m, dict) or m.get("role") != "system")
+    for _ in range(12):
+        user, assistant = next(turns, None), next(turns, None)
         if not (isinstance(user, dict) and user.get("role") == "user" and
                 isinstance(assistant, dict) and assistant.get("role") == "assistant"):
             return
@@ -523,8 +531,8 @@ def _recent_tool_rounds(messages: list[dict[str, Any]]) -> Iterator[tuple[ToolBa
         yield tuple(actions), observations, all(failed for failed, _ in observations)
 
 
-def tool_history(req: dict[str, Any]) -> tuple[ToolBatch, int]:
-    """Return the next failed cycle step and an advisory repetition count."""
+def tool_history(req: dict[str, Any]) -> tuple[FailedBatches, int]:
+    """Return failed operations still lacking progress and an advisory repetition count."""
     messages = req.get("messages")
     if not isinstance(messages, list):
         return (), 0
@@ -537,26 +545,30 @@ def tool_history(req: dict[str, Any]) -> tuple[ToolBatch, int]:
     repeats = sum(prev == actions and any(a == b for a, b in zip(results, observations))
                   for prev, results, _ in history)
     choice = req.get("tool_choice")
-    if not choice or (isinstance(choice, dict) and choice.get("type") == "auto"):
-        for period in range(1, len(history) // 3 + 1):
-            cycle = history[:period]
-            if not all(failed for _, _, failed in cycle):
-                break
-            if cycle == history[period:2 * period] == history[2 * period:3 * period]:
-                return cycle[-1][0], repeats  # next batch in chronological order
-    return (), repeats
+    if choice and not (isinstance(choice, dict) and choice.get("type") == "auto"):
+        return (), repeats
+    # An agent can alternate several failing actions in any order. A successful
+    # step may have changed prerequisites for all of them. A different error
+    # restarts the evidence for that operation alone.
+    attempts: dict[ToolBatch, tuple[list, int]] = {}
+    for batch, results, failed in reversed(history):
+        if not failed:
+            attempts.clear()
+            continue
+        prior, n = attempts.get(batch, ([], 0))
+        attempts[batch] = (results, n + 1 if results == prior else 1)
+    return tuple(batch for batch, (_, n) in attempts.items() if n >= 3), repeats
 
 
-def matches_failed_batch(batch: ToolBatch, calls: list[dict[str, Any]]) -> bool:
-    if not batch or len(batch) != len(calls):
+def matches_failed_batch(batches: FailedBatches, calls: list[dict[str, Any]]) -> bool:
+    if not batches or not calls or not all(isinstance(c.get("input"), dict) for c in calls):
         return False
-    return all(isinstance(c.get("input"), dict) and _tool_action(c.get("name", ""), c["input"]) == expected
-               for c, expected in zip(calls, batch))
+    return tuple(_tool_action(c.get("name", ""), c["input"]) for c in calls) in batches
 
 
 def tool_loop_error() -> dict[str, Any]:
     return {"type": "error", "error": {"type": "invalid_request_error", "message": (
-        "tool_loop: The same tool calls returned identical errors in three cycles. "
+        "tool_loop: The same operation returned identical errors three times without progress. "
         "Mirage withheld the repeated call. Provide new instructions or fix the tool before retrying."
     )}}
 
@@ -564,7 +576,7 @@ def tool_loop_error() -> dict[str, Any]:
 class OpenAIToAnthropicStreamAdapter:
     """Incrementally converts OpenAI `/v1/chat/completions` SSE chunks to Anthropic SSE events."""
 
-    def __init__(self, *, req_model: str = "", echo_model: str = "", failed_batch: ToolBatch = ()) -> None:
+    def __init__(self, *, req_model: str = "", echo_model: str = "", failed_batch: FailedBatches = ()) -> None:
         self._buf = bytearray()
         self._failed_batch = failed_batch
         self.tool_loop = False

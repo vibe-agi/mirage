@@ -282,10 +282,67 @@ def test_client_describes_only_entry_into_a_failed_cycle(tmp_path):
     assert not run(history[:-2], error="different observation")
     assert not run(history[:-2], tool_input={"city": "Osaka"})
     assert not run(history[:-2], is_interrupt=True)
-    assert not run(history, tool_use_id="3")
+    assert run(history, tool_use_id="3")["continue"] is False
+    assert not run(history, tool_use_id="3", error="new observation")
     assert not run(history[:-2] + [{"role": "user", "content": "Try again"}])
     history[2]["content"][0]["is_error"] = False
     assert not run(history)
+
+
+def _bash_failures(commands):
+    history = []
+    for i, command in enumerate(commands):
+        cid = f"call_{i}"
+        history.extend([
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": cid, "name": "Bash",
+                 "input": {"command": command, "description": f"attempt {i}", "timeout": 1000}}]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": cid, "content": "Exit code 1", "is_error": True}]},
+        ])
+    return history
+
+
+def test_execution_identity_and_progress_boundaries():
+    from miraged.anthropic_compat import matches_failed_batch, tool_history
+
+    messages = _bash_failures(["false", "exit 2", "false", "exit 3", "false"])
+    req = {"messages": messages}
+    original = json.dumps(req)
+    failed, repeats = tool_history(req)
+    call = {"name": "Bash", "input": {"command": "false", "description": "new wording", "timeout": 1000}}
+    assert repeats == 3 and matches_failed_batch(failed, [call])
+    assert json.dumps(req) == original
+    messages.append({"role": "system", "content": "Feedback from the client"})
+    assert matches_failed_batch(tool_history(req)[0], [call])
+    assert not matches_failed_batch(failed, [call, call])
+    for change in ({"command": "true"}, {"timeout": 1100}, {"run_in_background": True}):
+        assert not matches_failed_batch(failed, [dict(call, input={**call["input"], **change})])
+    messages[3]["content"][0]["is_error"] = False
+    assert not tool_history(req)[0]
+    for name in ("Bash", "mcp__example__Bash"):
+        history = _bash_failures(["false"] * 3)
+        for msg in history[::2]:
+            msg["content"][0]["name"] = name
+        failed, _ = tool_history({"messages": history})
+        assert bool(failed) == (name == "Bash")
+
+
+def test_client_stops_before_reexecuting_a_failed_command(tmp_path):
+    import runpy
+    hook = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/mirage_tool_feedback.py"))
+    history = _bash_failures(["false"] * 4)
+    path = tmp_path / "synthetic.jsonl"
+    path.write_text("".join(json.dumps(dict(type=m["role"], message=m, promptId="p")) + "\n"
+                            for m in history[:-1]))
+    event = dict(hook_event_name="PreToolUse", transcript_path=str(path), prompt_id="p",
+                 tool_use_id="call_3", tool_name="Bash", tool_input=history[-2]["content"][0]["input"])
+    stop = hook["failure_context"](event)
+    assert stop["continue"] is False and "stopReason" in stop
+    assert stop["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert "attempt" not in stop["stopReason"]
+    assert not hook["failure_context"](dict(event, prompt_id="another"))
+    assert not hook["failure_context"](dict(event, tool_input={"command": "true"}))
 
 
 def test_tool_cycles_require_matching_calls_and_explicit_failures():
@@ -296,7 +353,7 @@ def test_tool_cycles_require_matching_calls_and_explicit_failures():
 
     assert not check(_failed_history()[:-2])
     assert check(_failed_history())
-    assert check(_failed_history(("get_weather", "read_sensor")))[0][0] == "get_weather"
+    assert {b[0][0] for b in check(_failed_history(("get_weather", "read_sensor")))} == {"get_weather", "read_sensor"}
     for key, value in (("is_error", False), ("is_error", "true"), ("content", "a new error"),
                        ("tool_use_id", "unknown")):
         history = _failed_history()
