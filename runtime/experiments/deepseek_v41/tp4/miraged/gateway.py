@@ -24,7 +24,6 @@ import json
 import math
 import os
 import queue
-import select
 import socket
 import sys
 import threading
@@ -146,9 +145,9 @@ class _ClientDisconnected(Exception):
 
 
 def _client_disconnected(client: socket.socket) -> bool:
+    """Only a transport error proves abandonment. FIN permits receiving the reply."""
     try:
-        readable, _, _ = select.select([client], [], [], 0)
-        return bool(readable) and client.recv(1, socket.MSG_PEEK) == b""
+        return bool(client.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR))
     except OSError:
         return True
 
@@ -1044,12 +1043,15 @@ def make_gateway_server(
             alias_name, alias_rcp = (
                 daemon.resolve_model_alias(req_model) if hasattr(daemon, "resolve_model_alias") else (None, None)
             )
-            is_model_endpoint = method == "POST" and endpoint in (
+            # Counts use the same model and prompt, without pinning a new
+            # Playbook or creating a billable inference request.
+            counting = endpoint in ("/v1/chat/completions/count_tokens", "/v1/messages/count_tokens")
+            prompt_endpoint = endpoint.removesuffix("/count_tokens") if counting else endpoint
+            is_model_endpoint = method == "POST" and prompt_endpoint in (
                 "/v1/chat/completions",
                 "/v1/completions",
                 "/v1/responses",
                 "/v1/messages",
-                "/v1/messages/count_tokens",
             )
             # Fail fast with HTTP 404 instead of silently serving the wrong model when a client
             # requests an alias or explicit registered recipe that is NOT currently active.
@@ -1109,7 +1111,7 @@ def make_gateway_server(
                 mutated = False
                 if (
                     learning_mode != "off"
-                    and endpoint in ("/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens")
+                    and prompt_endpoint in ("/v1/chat/completions", "/v1/messages")
                     and hasattr(daemon, "expert_memory")
                     and daemon.expert_memory is not None
                 ):
@@ -1118,9 +1120,9 @@ def make_gateway_server(
                             eff_tid,
                             session_id,
                             is_mid_conversation=_is_mid_conversation(req_json),
-                            pin_if_missing=(endpoint != "/v1/messages/count_tokens"),
+                            pin_if_missing=not counting,
                         )
-                        if playbook and _inject_playbook_into_request(endpoint, req_json, playbook):
+                        if playbook and _inject_playbook_into_request(prompt_endpoint, req_json, playbook):
                             mutated = True
                             playbook_used_ids = used_ids
                     except Exception:
@@ -1131,7 +1133,7 @@ def make_gateway_server(
                         req_json["stream_options"] = {**(sopt if isinstance(sopt, dict) else {}), "include_usage": True}
                         mutated = True
                 if (
-                    endpoint in ("/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages", "/v1/messages/count_tokens")
+                    is_model_endpoint
                     and upstream_model
                     and req_json.get("model") != upstream_model
                 ):
@@ -1140,12 +1142,7 @@ def make_gateway_server(
                 if mutated:
                     body_bytes = json.dumps(req_json, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
-            is_inference = method == "POST" and endpoint in (
-                "/v1/chat/completions",
-                "/v1/completions",
-                "/v1/responses",
-                "/v1/messages",
-            )
+            is_inference = is_model_endpoint and not counting
             translate_anthropic = (
                 method == "POST" and endpoint == "/v1/messages" and req_json is not None and prefer_translate
             )
@@ -1397,10 +1394,17 @@ def make_gateway_server(
                     self.end_headers()
                     headers_sent = True
 
+                    last_write = gw._perf()
+                    next_progress = last_write + STREAM_PROGRESS_S
+
                     def _write_chunk(data: bytes) -> None:
+                        nonlocal last_write, next_progress
                         if not data:
                             return
                         self.wfile.write(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
+                        last_write = gw._perf()
+                        if adapter is not None and not data.startswith((b":", b"event: ping")):
+                            next_progress = last_write + STREAM_PROGRESS_S
 
                     # Dedicated reader thread avoids Python SocketIO permanent timeout poisoning
                     # ("cannot read from timed out object") while supporting zero-latency chunk
@@ -1436,19 +1440,31 @@ def make_gateway_server(
 
                     reader_t = threading.Thread(target=_read_upstream, name="gw-sse-reader", daemon=True)
                     reader_t.start()
-                    last_activity = gw._perf()
-                    next_progress = last_activity + STREAM_PROGRESS_S
-                    poll_s = max(0.02, min(SSE_KEEPALIVE_S, 1.0))
+                    poll_s = max(0.02, min(SSE_KEEPALIVE_S, STREAM_PROGRESS_S, 1.0))
+                    next_check = last_write + poll_s
 
                     try:
                         while True:
-                            # Upstream comments can arrive continuously. Schedule
-                            # protocol progress independently of socket activity.
-                            if adapter is not None and tracker.t_first_token is None and gw._perf() >= next_progress:
+                            # Held tool arguments may keep the upstream queue busy
+                            # for minutes without sending any bytes to the caller.
+                            now_p = gw._perf()
+                            if now_p >= next_check:
+                                if _client_disconnected(self.connection):
+                                    raise BrokenPipeError("downstream transport failed")
+                                next_check = now_p + poll_s
+                            if adapter is not None and now_p >= next_progress:
                                 for event in adapter.prefill_progress():
                                     _write_chunk(event)  # Never charge progress as model output.
                                 self.wfile.flush()
                                 next_progress = gw._perf() + STREAM_PROGRESS_S
+                            if now_p - last_write >= SSE_KEEPALIVE_S:
+                                keepalive = (
+                                    b'event: ping\ndata: {"type":"ping"}\n\n'
+                                    if (adapter is not None and adapter._started)
+                                    else b": keep-alive\n\n"
+                                )
+                                _write_chunk(keepalive)
+                                self.wfile.flush()
                             try:
                                 kind, item = chunk_q.get(timeout=poll_s)
                             except queue.Empty:
@@ -1468,17 +1484,6 @@ def make_gateway_server(
                                     except OSError:
                                         pass
                                     break
-                                if _client_disconnected(self.connection):
-                                    raise BrokenPipeError("client closed socket during prefill/wait")
-                                if now_p - last_activity >= SSE_KEEPALIVE_S:
-                                    keepalive = (
-                                        b'event: ping\ndata: {"type":"ping"}\n\n'
-                                        if (adapter is not None and adapter._started)
-                                        else b": keep-alive\n\n"
-                                    )
-                                    _write_chunk(keepalive)
-                                    self.wfile.flush()
-                                    last_activity = now_p
                                 continue
                             if kind == "eof":
                                 break
@@ -1499,7 +1504,6 @@ def make_gateway_server(
                                     pass
                                 break
                             chunk = item
-                            last_activity = gw._perf()
                             if adapter is not None:
                                 for ev in adapter.iter_feed(chunk):
                                     _write_chunk(tracker.feed(ev))
@@ -1664,10 +1668,6 @@ def make_gateway_server(
                             raw_body = json.dumps(anth_err, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                             up_ctype = "application/json; charset=utf-8"
 
-                    if is_inference and _client_disconnected(self.connection):
-                        raise _ClientDisconnected("client disconnected before response delivery")
-                    if is_inference:
-                        _record_request_once()
                     self.send_response(up_status)
                     self.send_header("Content-Type", up_ctype)
                     self.send_header("Content-Length", str(len(raw_body)))
@@ -1678,10 +1678,13 @@ def make_gateway_server(
                         self.send_header("X-Mirage-Model-Alias", f"{alias_name}->{recipe_id}")
                     if translate_anthropic:
                         self.send_header("X-Mirage-Compat", "anthropic-to-openai")
-                    self.end_headers()
-                    headers_sent = True
-                    self.wfile.write(raw_body)
-                    self.wfile.flush()
+                    try:
+                        self.end_headers()
+                        headers_sent = True
+                        self.wfile.write(raw_body)
+                        self.wfile.flush()
+                    except OSError as exc:
+                        raise _ClientDisconnected("client disconnected during response delivery") from exc
             except _ClientDisconnected as exc:
                 self.close_connection = True
                 status_str = "client_abort"

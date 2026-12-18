@@ -560,6 +560,25 @@ def tool_history(req: dict[str, Any]) -> tuple[FailedBatches, int]:
     return tuple(batch for batch, (_, n) in attempts.items() if n >= 3), repeats
 
 
+def repeated_failure_observation(messages: list[dict[str, Any]]) -> bool:
+    """Notify on the first recurrence across alternative attempts, never veto a novel action."""
+    rounds = _recent_tool_rounds(messages)
+    current = next(rounds, None)
+    if not current or not current[2]:
+        return False
+    actions, results, _ = current
+    names = [name for name, _ in actions]
+    alternatives = {actions}
+    for batch, observed, failed in rounds:
+        if not failed:
+            break
+        if observed == results and [name for name, _ in batch] == names:
+            if batch == actions:
+                return False
+            alternatives.add(batch)
+    return len(alternatives) == 3
+
+
 def matches_failed_batch(batches: FailedBatches, calls: list[dict[str, Any]]) -> bool:
     if not batches or not calls or not all(isinstance(c.get("input"), dict) for c in calls):
         return False
@@ -620,9 +639,18 @@ class OpenAIToAnthropicStreamAdapter:
         }))
 
     def prefill_progress(self) -> list[bytes]:
-        """Keep one Anthropic message alive until actual content starts."""
-        if self._finished or self._finish_reason or self._next_block_idx or self._tool_slots:
+        """Keep a prefill or a withheld tool batch alive without exposing partial arguments."""
+        if self._finished or self._finish_reason:
             return []
+        holding = self._failed_batch and self._tool_slots
+        if not holding and (self._next_block_idx or self._tool_slots):
+            return []
+        if self._active_block_type in ("text", "thinking"):
+            kind = self._active_block_type
+            return [_sse_event("content_block_delta", {
+                "type": "content_block_delta", "index": self._active_block_idx,
+                "delta": {"type": f"{kind}_delta", kind: ""},
+            })]
         out: list[bytes] = []
         if not self._started:
             self._ensure_started(out)

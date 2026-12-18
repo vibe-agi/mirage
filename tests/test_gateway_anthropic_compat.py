@@ -284,6 +284,13 @@ def test_client_describes_only_entry_into_a_failed_cycle(tmp_path):
     assert not run(history[:-2], is_interrupt=True)
     assert run(history, tool_use_id="3")["continue"] is False
     assert not run(history, tool_use_id="3", error="new observation")
+    variants = _bash_failures(["false", "exit 2", "exit 3"])
+    notice = run(variants[:-2], tool_name="Bash", tool_input=variants[-2]["content"][0]["input"],
+                 tool_use_id="call_2", error="Exit code 1")
+    assert notice and notice["hookSpecificOutput"]["additionalContext"] == hook["REPEATED_OBSERVATION"]
+    assert hook["REPEATED_OBSERVATION"] != hook["RECOVERY"]
+    assert not run(variants, hook_event_name="PreToolUse", tool_name="Bash", tool_use_id="call_3",
+                   tool_input={"command": "another action"})
     assert not run(history[:-2] + [{"role": "user", "content": "Try again"}])
     history[2]["content"][0]["is_error"] = False
     assert not run(history)
@@ -343,6 +350,30 @@ def test_client_stops_before_reexecuting_a_failed_command(tmp_path):
     assert "attempt" not in stop["stopReason"]
     assert not hook["failure_context"](dict(event, prompt_id="another"))
     assert not hook["failure_context"](dict(event, tool_input={"command": "true"}))
+
+
+def test_recurring_failures_inform_recovery_without_blocking_alternative_actions():
+    from miraged.anthropic_compat import matches_failed_batch, repeated_failure_observation, tool_history
+
+    history = _bash_failures([f"check {i}" for i in range(12)])
+    # Changing the action and a couple of successful probes used to reset
+    # the loop even though we kept getting the same error back.
+    for n, outcome in enumerate(("a", "a", "b", "c", "d", None, "c", None, "c", "c", "c", "a")):
+        history[2 * n + 1]["content"][0].update(is_error=outcome is not None, content=outcome or "ok")
+    req = dict(messages=history)
+    candidate = [{"name": "Bash", "input": {"command": "check 12", "timeout": 1000}}]
+    failed, _ = tool_history(req)
+    assert not matches_failed_batch(failed, candidate)
+    assert not repeated_failure_observation(history[:-4])
+    assert repeated_failure_observation(history[:-2])
+    assert not repeated_failure_observation(history)
+    assert not matches_failed_batch(failed, [{"name": "Read", "input": {"file_path": "help"}}])
+    assert not tool_history(dict(req, tool_choice={"type": "any"}))[0]
+    assert not tool_history(dict(messages=history + [{"role": "user", "content": "Try again"}]))[0]
+    for i, result in enumerate(history[1::2]):
+        result["content"][0]["content"] = f"new information {i}"
+    assert not tool_history(req)[0]
+    assert not repeated_failure_observation(history[:-2])
 
 
 def test_tool_cycles_require_matching_calls_and_explicit_failures():
@@ -799,6 +830,17 @@ dgpp_spec_decode_num_accepted_tokens_total 650
             for field in ("messages", "model", "tools", "chat_template_kwargs"):
                 assert counted[field] == seen[-1][1][field]
 
+            daemon.expert_memory.add_memory(tenant_id="alias-user", category="preference",
+                                            title="Short replies", content="Use one line.")
+            request = {"model": "ergo", "messages": [{"role": "user", "content": "new chat count test"}]}
+            assert _post(gw.listen_port, "/v1/chat/completions/count_tokens", request, tok)[0] == 200
+            counted = seen[-1][1]
+            assert _post(gw.listen_port, "/v1/chat/completions", request, tok)[0] == 200
+            sent = seen[-1][1]
+            assert counted["model"] == sent["model"] == "ergo-uncensored-exl3-3.08bpw"
+            assert counted["messages"] == sent["messages"]
+            assert "Use one line." in counted["messages"][0]["content"]
+
             # OpenAI client passing recipe_id also rewritten to served_model
             code2, _, _ = _post(
                 gw.listen_port,
@@ -1114,6 +1156,8 @@ def test_anthropic_parallel_interleaved_tool_calls_eof_and_multimodal():
 
 def test_gateway_inactive_model_404_echo_alias_and_sse_keepalive(tmp_path: Path, monkeypatch):
     import miraged.gateway as gw_mod
+    import socket
+    import struct
 
     seen: list[tuple[str, dict[str, Any]]] = []
     block_release = threading.Event()
@@ -1142,6 +1186,8 @@ def test_gateway_inactive_model_404_echo_alias_and_sse_keepalive(tmp_path: Path,
                 return
 
             mode = str((body.get("messages") or [{}])[-1].get("content") or "")
+            if mode == "SLOW_JSON":
+                time.sleep(0.4)
             if mode in ("WAIT_HEADERS", "WAIT_BODY"):
                 if mode == "WAIT_BODY":
                     self.send_response(200)
@@ -1164,6 +1210,25 @@ def test_gateway_inactive_model_404_echo_alias_and_sse_keepalive(tmp_path: Path,
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                 self.send_header("Connection", "close")
                 self.end_headers()
+                if mode.startswith("[ERROR] LONG_ARGS"):
+                    def fragment(text, *, first=False, last=False):
+                        fn = {"arguments": text}
+                        if first:
+                            fn["name"] = "recovery"
+                        call = {"index": 0, "function": fn}
+                        choice = {"delta": {"tool_calls": [call]}, "finish_reason": "tool_calls" if last else None}
+                        self.wfile.write(("data: " + json.dumps({"choices": [choice]}) + "\n\n").encode())
+                        self.wfile.flush()
+                    try:
+                        fragment('{"q":"', first=True)
+                        for _ in range(400 if "DROP" in mode else 32):
+                            time.sleep(0.01)
+                            fragment("x")
+                        fragment('"}', last=True)
+                        self.wfile.write(b"data: [DONE]\n\n")
+                    except OSError:
+                        upstream_closed.set()
+                    return
                 if "SLOW_KEEPALIVE" in mode:
                     time.sleep(0.22)
                 elif mode == "PING_ONLY":
@@ -1271,6 +1336,17 @@ def test_gateway_inactive_model_404_echo_alias_and_sse_keepalive(tmp_path: Path,
         assert ": keep-alive\n\n" in txt5
         assert "event: message_start" in txt5 and "event: message_stop" in txt5
 
+        # TCP FIN after a complete request leaves the response direction open.
+        for mode in ("FAST_JSON", "SLOW_JSON"):
+            conn = http.client.HTTPConnection("127.0.0.1", gw.listen_port, timeout=3)
+            body = {"model": "ergo", "messages": [{"role": "user", "content": mode}]}
+            conn.request("POST", "/v1/messages", json.dumps(body),
+                         {"Content-Type": "application/json", "x-api-key": tok})
+            conn.sock.shutdown(socket.SHUT_WR)
+            reply = conn.getresponse()
+            assert reply.status == 200 and json.load(reply)["content"][0]["text"] == "hi"
+            conn.close()
+
         # 4. Early client disconnect cancels upstream and clears in_flight promptly
         conn = http.client.HTTPConnection("127.0.0.1", gw.listen_port, timeout=5)
         payload = json.dumps({"model": "ergo", "max_tokens": 16, "stream": True, "messages": [{"role": "user", "content": "HANG_UNTIL_CLOSE"}]}).encode("utf-8")
@@ -1294,6 +1370,8 @@ def test_gateway_inactive_model_404_echo_alias_and_sse_keepalive(tmp_path: Path,
             conn.request("POST", "/v1/messages", json.dumps(body),
                          {"Content-Type": "application/json", "x-api-key": tok})
             assert waiting.wait(2) and gw.list_in_flight()
+            # A reset signals abandonment unambiguously, unlike a write FIN.
+            conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
             conn.close()
             assert upstream_closed.wait(2), (mode, stream)
             deadline = time.monotonic() + 1
@@ -1321,6 +1399,32 @@ def test_gateway_inactive_model_404_echo_alias_and_sse_keepalive(tmp_path: Path,
                        for e in deltas[:-1])
             assert deltas[-1]["usage"]["output_tokens"] == 2
             assert [e["delta"]["text"] for e in events if e["type"] == "content_block_delta"] == ["ok"]
+
+        def long_args(mode):
+            history = _failed_history()
+            for result in history[2::2]:
+                result["content"][0]["content"] = mode
+            return dict(model="ergo", stream=True, messages=history)
+
+        monkeypatch.setattr(gw_mod, "STREAM_PROGRESS_S", 0.13)
+        code, _, raw = _post(gw.listen_port, "/v1/messages", long_args("LONG_ARGS"), tok)
+        assert code == 200
+        before, marker, _ = raw.partition(b"event: content_block_start")
+        assert marker and b"event: ping" in before and b"event: message_delta" in before
+        assert b"recovery" not in before and b"partial_json" not in before
+        fragments = [json.loads(s[6:]).get("delta", {}).get("partial_json", "")
+                     for s in raw.splitlines() if s.startswith(b"data: ")]
+        assert json.loads("".join(fragments)) == {"q": "x" * 32}
+
+        upstream_closed.clear()
+        conn = http.client.HTTPConnection("127.0.0.1", gw.listen_port, timeout=4)
+        conn.request("POST", "/v1/messages", json.dumps(long_args("LONG_ARGS_DROP")),
+                     {"Content-Type": "application/json", "x-api-key": tok})
+        with conn.getresponse() as response:
+            assert response.status == 200
+            response.read(1)
+        conn.close()
+        assert upstream_closed.wait(1.5), "cancel even while upstream continuously sends held arguments"
     finally:
         block_release.set()
         gw_srv.shutdown()

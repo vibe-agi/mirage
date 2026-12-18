@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import http.client
 import runpy
 import struct
 import sys
@@ -271,6 +272,22 @@ def test_unusable_results_never_establish_equal_outputs():
         assert not verify_speed_monotonic(1, bad).passed
         assert not verify_cluster_health([{"mem_avail_gib": 12, "temp_c": 60},
                                           {"mem_avail_gib": 12, "temp_c": bad}]).passed
+
+
+@pytest.mark.parametrize("error", [TimeoutError(), ConnectionResetError(), http.client.IncompleteRead(b"")])
+def test_feedback_keeps_completed_turns_on_transport_failure(error):
+    probe = runpy.run_path(str(ROOT / "scripts/verify_inference.py"))
+    def post(req, path):
+        if len(req["messages"]) > 1:
+            raise error
+        call = {"id": "first", "function": {"name": "get_reading", "arguments": '{"station":4}'}}
+        return {"choices": [{"message": {"role": "assistant", "tool_calls": [call]}, "finish_reason": "tool_calls"}],
+                "usage": {"prompt_tokens": 20}}
+
+    report = probe["feedback"](post, "fixture", "ergo")
+    assert not report["passed"] and len(report["rows"]) == len(probe["FEEDBACK_CASES"])
+    first, second = report["rows"][0]["turns"]
+    assert first["passed"] and not second["passed"] and type(error).__name__ in second["error"]
 
 
 @pytest.mark.parametrize("messages", [False, True])

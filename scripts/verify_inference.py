@@ -244,8 +244,8 @@ def feedback(post, model, family, *, messages_api=False, cached=False, draft=Non
                             valid_id=isinstance(cid, str) and bool(cid) and cid not in seen)
                 turn["passed"] = feedback_turn_ok(turn, station, messages_api)
                 turns.append(turn)
-            except (KeyError, ValueError, RuntimeError, IndexError, TypeError) as exc:
-                turns.append(dict(error=str(exc), passed=False))
+            except (KeyError, ValueError, RuntimeError, IndexError, TypeError, OSError, http.client.HTTPException) as exc:
+                turns.append(dict(error=f"{type(exc).__name__}: {exc}", passed=False))
                 break
             if not turn["passed"] or state in ("probe", "done"):
                 break

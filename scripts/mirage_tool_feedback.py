@@ -8,17 +8,21 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "runtime/experiments/deepseek_v41/tp4"))
-from miraged.anthropic_compat import matches_failed_batch, tool_history  # noqa: E402
+from miraged.anthropic_compat import matches_failed_batch, repeated_failure_observation, tool_history  # noqa: E402
 
 RECOVERY = (
     "The same action returned the same failure repeatedly. No new information was obtained. "
     "Reassess the original task using this evidence. Change course or report the blocker."
 )
-STOP = "Mirage 已暂停本轮。同一操作已三次返回相同错误，期间没有成功步骤。请检查失败原因或更换方案。"
+REPEATED_OBSERVATION = (
+    "Tool errors are recurring without sustained progress. "
+    "Reassess the original task using this evidence. Change course or report the blocker."
+)
+STOP = "Mirage 已暂停本轮。工具反复返回相同错误，请检查失败原因或更换方案。"
 
 
 def failure_context(event):
-    """Give feedback on the third failure and stop the next unchanged action before execution."""
+    """Report stalled progress and stop further matching attempts before execution."""
     phase = event.get("hook_event_name")
     if phase not in ("PreToolUse", "PostToolUseFailure") or event.get("is_interrupt"):
         return None
@@ -69,10 +73,12 @@ def failure_context(event):
         {"role": "user", "content": [{"type": "tool_result", "tool_use_id": cid,
                                       "is_error": True, "content": error}]},
     ])
-    if matches_failed_batch(tool_history({"messages": messages})[0], [call]):
-        if prior:  # A previously started client may have only the failure hook loaded.
-            return {"continue": False, "stopReason": STOP}
-        return {"hookSpecificOutput": {"hookEventName": "PostToolUseFailure", "additionalContext": RECOVERY}}
+    repeated = matches_failed_batch(tool_history({"messages": messages})[0], [call])
+    if prior and repeated:  # Older sessions may only have the failure hook.
+        return {"continue": False, "stopReason": STOP}
+    if not prior and (repeated or repeated_failure_observation(messages)):
+        context = RECOVERY if repeated else REPEATED_OBSERVATION
+        return {"hookSpecificOutput": {"hookEventName": phase, "additionalContext": context}}
     return None
 
 
