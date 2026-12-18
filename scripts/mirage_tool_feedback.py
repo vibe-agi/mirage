@@ -8,7 +8,9 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "runtime/experiments/deepseek_v41/tp4"))
-from miraged.anthropic_compat import matches_failed_batch, repeated_failure_observation, tool_history  # noqa: E402
+from miraged.anthropic_compat import (  # noqa: E402
+    matches_failed_batch, repeated_failure_observation, tool_history, unchanged_successes,
+)
 
 RECOVERY = (
     "The same action returned the same failure repeatedly. No new information was obtained. "
@@ -19,6 +21,36 @@ REPEATED_OBSERVATION = (
     "Reassess the original task using this evidence. Change course or report the blocker."
 )
 STOP = "Mirage 已暂停本轮。工具反复返回相同错误，请检查失败原因或更换方案。"
+PROGRESS = (
+    "The same tool call produced the same result on the last three attempts. "
+    "Check whether the result already answers the task. If it does, use it and finish. "
+    "If you are waiting for a change, follow the requested polling instructions. "
+    "Otherwise take a different step or report what is missing."
+)
+STALLED = "Mirage 已暂停本轮。提醒后模型仍在重复相同的判断、工具操作和结果。如需继续轮询，请发出新指令。"
+
+
+def _progress_feedback(messages, call, decisions, notified):
+    count = unchanged_successes(messages, call)
+    if count < 3:
+        return None
+    ids = [m["content"][0]["tool_use_id"] for m in messages[-2 * count + 1::2]]
+    if notified.isdisjoint(ids):
+        return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": PROGRESS}}
+    # A stable observation is normal during polling. Require a recorded notice,
+    # two subsequent decisions and the same nonempty assistant output throughout.
+    if count >= 6 and not notified.isdisjoint(ids[:-2]):
+        last = decisions[ids[-1]]
+        if last and all(decisions[i] == last for i in ids[-6:]):
+            return _stop(STALLED)
+    return None
+
+
+def _stop(reason):
+    # Ending the turn alone still lets Claude Code run the pending command.
+    return {"continue": False, "stopReason": reason,
+            "hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                                   "permissionDecisionReason": reason}}
 
 
 def failure_context(event):
@@ -31,7 +63,7 @@ def failure_context(event):
         return None
     if phase == "PostToolUseFailure" and not error:
         return None
-    messages = []
+    messages, decisions, pending, notified = [], {}, [], set()
     # The client may still be writing the current turn. Use only complete prior
     # turns in the current prompt, then include the failure from this event.
     with Path(event["transcript_path"]).open("rb") as f:
@@ -40,15 +72,30 @@ def failure_context(event):
         if start:
             f.readline()
         for line in f:
+            if not line.endswith(b"\n"):
+                break
             row = json.loads(line)
+            attachment = row.get("attachment") or {}
+            if (attachment.get("type") == "hook_additional_context" and
+                    attachment.get("hookEvent") == "PreToolUse" and PROGRESS in (attachment.get("content") or [])):
+                notified.add(attachment.get("toolUseID"))
             msg = row.get("message")
             if row.get("type") not in ("assistant", "user") or not isinstance(msg, dict):
                 continue
             if row.get("promptId") and row.get("promptId") != event.get("prompt_id"):
                 messages.clear()
+                decisions.clear()
+                pending.clear()
+                notified.clear()
                 continue
             blocks = msg.get("content")
             if msg.get("role") == "assistant" and isinstance(blocks, list):
+                # Claude Code writes thinking, text and tool use as separate
+                # rows. Only compare the content in memory, never echo it.
+                for b in blocks:
+                    kind = b.get("type")
+                    if kind in ("thinking", "text") and b.get(kind):
+                        pending.append((kind, b[kind]))
                 calls = [b for b in blocks if b.get("type") == "tool_use"]
                 if not calls:
                     continue
@@ -56,18 +103,18 @@ def failure_context(event):
                     if len(calls) != 1:
                         return None
                     break
+                if len(calls) == 1:
+                    decisions[calls[0]["id"]] = tuple(pending)
+            pending.clear()
             messages.append(msg)
     if not messages or messages[-1].get("role") != "user":
         return None
     call = {"type": "tool_use", "id": cid, "name": event["tool_name"], "input": event["tool_input"]}
     prior = matches_failed_batch(tool_history({"messages": messages})[0], [call])
     if phase == "PreToolUse":
-        if not prior:
-            return None
-        # Ending the turn alone still lets Claude Code run the pending command.
-        return {"continue": False, "stopReason": STOP,
-                "hookSpecificOutput": {"hookEventName": phase, "permissionDecision": "deny",
-                                       "permissionDecisionReason": STOP}}
+        if prior:
+            return _stop(STOP)
+        return _progress_feedback(messages, call, decisions, notified)
     messages.extend([
         {"role": "assistant", "content": [call]},
         {"role": "user", "content": [{"type": "tool_result", "tool_use_id": cid,

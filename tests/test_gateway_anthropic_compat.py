@@ -352,6 +352,50 @@ def test_client_stops_before_reexecuting_a_failed_command(tmp_path):
     assert not hook["failure_context"](dict(event, tool_input={"command": "true"}))
 
 
+def test_client_feedback_for_successes_requires_a_stalled_action_and_observation(tmp_path):
+    import runpy
+    hook = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/mirage_tool_feedback.py"))
+    path = tmp_path / "progress.jsonl"
+    event = dict(hook_event_name="PreToolUse", transcript_path=str(path), prompt_id="p",
+                 tool_use_id="next", tool_name="Bash", tool_input={"command": "read", "timeout": 1000})
+
+    def run(count, *, reported=False, decision="recheck", change=None, **changes):
+        rows = []
+        for i, msg in enumerate(_bash_failures(["read"] * count)):
+            if msg["role"] == "assistant" and decision:
+                rows.append(dict(type="assistant", message=dict(role="assistant", content=[
+                    {"type": "thinking", "thinking": decision, "signature": str(i)}])))
+            if msg["role"] == "user":
+                msg["content"][0].update(is_error=False, content="stable")
+                if i == 7 and reported:
+                    rows.append(dict(type="attachment", attachment=dict(type="hook_additional_context",
+                        content=[hook["PROGRESS"]], hookEvent="PreToolUse", toolUseID="call_3")))
+            rows.append(dict(type=msg["role"], message=msg, promptId="p"))
+        if change:
+            change(rows)
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        return hook["failure_context"]({**event, **changes})
+
+    assert not run(2)
+    notice = run(3)
+    assert notice == {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": hook["PROGRESS"]}}
+    assert not run(3, prompt_id="new")
+    assert not run(3, tool_input=dict(event["tool_input"], timeout=2000))
+    assert not run(3, change=lambda rows: rows[-1]["message"]["content"][0].update(content="changed"))
+    assert not run(3, change=lambda rows: rows[-1]["message"]["content"][0].update(tool_use_id="missing"))
+    assert not run(3, change=lambda rows: rows[-1]["message"]["content"][0].update(is_error=True))
+    assert not run(3, change=lambda rows: rows.append(dict(type="user", message=dict(role="user", content="again"))))
+    assert not run(5, reported=True)
+    assert not run(6, reported=True, decision="")  # plain successful polling
+    assert not run(6, reported=True, change=lambda rows: rows[-3]["message"]["content"][0].update(thinking="new"))
+    assert not run(6, reported=True, change=lambda rows: rows[-1]["message"]["content"][0].update(content="changed"))
+    # A session started before feedback was installed gets a chance to recover.
+    assert run(8)["hookSpecificOutput"]["additionalContext"] == hook["PROGRESS"]
+    stop = run(6, reported=True)
+    assert stop["continue"] is False and stop["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert "错误" not in stop["stopReason"] and "recheck" not in json.dumps(stop)
+
+
 def test_recurring_failures_inform_recovery_without_blocking_alternative_actions():
     from miraged.anthropic_compat import matches_failed_batch, repeated_failure_observation, tool_history
 

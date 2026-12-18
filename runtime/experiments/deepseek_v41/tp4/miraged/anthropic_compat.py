@@ -531,6 +531,19 @@ def _recent_tool_rounds(messages: list[dict[str, Any]]) -> Iterator[tuple[ToolBa
         yield tuple(actions), observations, all(failed for failed, _ in observations)
 
 
+def unchanged_successes(messages: list[dict[str, Any]], call: dict[str, Any]) -> int:
+    """Count consecutive, identical single-call successes immediately before this action."""
+    expected = (_tool_action(call["name"], call["input"]),)
+    previous = None
+    count = 0
+    for batch, results, failed in _recent_tool_rounds(messages):
+        if failed or batch != expected or (previous is not None and results != previous):
+            break
+        previous = results
+        count += 1
+    return count
+
+
 def tool_history(req: dict[str, Any]) -> tuple[FailedBatches, int]:
     """Return failed operations still lacking progress and an advisory repetition count."""
     messages = req.get("messages")
