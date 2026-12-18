@@ -329,6 +329,48 @@ def test_feedback_observes_tool_outcomes_and_stops_on_wrong_action(messages):
     assert not failed["passed"] and len(failed["rows"][0]["turns"]) == 2
 
 
+@pytest.mark.parametrize("messages", [False, True])
+def test_feedback_scores_unchanged_success_and_pending_separately(messages):
+    probe = runpy.run_path(str(ROOT / "scripts/verify_inference.py"))
+    sent = []
+
+    def post(req, path):
+        sent.append(req["messages"])
+        done = len(sent) == 1
+        if messages:
+            block = dict(type="text", text="42") if done else dict(type="tool_use", name="get_reading",
+                                                                   id="again", input={"station": 4})
+            return dict(content=[block], usage={"input_tokens": 20}, stop_reason="end_turn" if done else "tool_use")
+        fn = dict(name="get_reading", arguments='{"station":4}')
+        msg = dict(content="42") if done else dict(tool_calls=[dict(id="again", function=fn)])
+        return dict(usage=dict(prompt_tokens=20), choices=[dict(message=msg, finish_reason="stop" if done else "tool_calls")])
+
+    report = probe["feedback"](post, "fixture", "kimi", messages_api=messages, progress=True,
+                               require_initial_tool=True, recovery_context="notice")
+    assert report["passed"] and probe["compare"](report, report)["passed"]
+    assert [x["name"] for x in report["rows"]] == ["repeated_ready", "repeated_pending"]
+    for req, state in zip(sent, ("ready", "pending")):
+        assert len(req) == 14 and req[-1]["content"] == "PreToolUse:get_reading hook additional context: notice"
+        for assistant in req[1:-1:2]:
+            if messages:
+                assert assistant["content"][0]["type"] == "thinking" and assistant["content"][0]["thinking"]
+            else:
+                assert assistant["reasoning_content"]
+        observed = req[-2]["content"]
+        if messages:
+            assert not observed[0]["is_error"]
+            observed = observed[0]["content"]
+        assert state in observed
+    report["rows"][0]["turns"] = report["rows"][1]["turns"]
+    assert not probe["compare"](report, report)["passed"]
+    sent.clear()
+    negative = probe["feedback"](post, "fixture", "kimi", messages_api=messages, progress=True,
+                                 omit_thinking_history=True, recovery_context="notice")
+    assert "reasoning_content" not in sent[0][1] and "thinking" not in str(sent[0][1]["content"])
+    with pytest.raises(ValueError, match="client"):
+        probe["compare"](negative, report)
+
+
 def test_inference_comparison_requires_task_and_distribution_evidence():
     probe = runpy.run_path(str(ROOT / "scripts/verify_inference.py"))
     compare = probe["compare"]

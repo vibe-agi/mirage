@@ -377,6 +377,9 @@ def test_client_feedback_for_successes_requires_a_stalled_action_and_observation
         return hook["failure_context"]({**event, **changes})
 
     assert not run(2)
+    assert not run(3, decision="")
+    assert not run(3, change=lambda rows: rows[-3]["message"]["content"][0].update(thinking="new"))
+    assert not run(8, decision="")
     notice = run(3)
     assert notice == {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": hook["PROGRESS"]}}
     assert not run(3, prompt_id="new")

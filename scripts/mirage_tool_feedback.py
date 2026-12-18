@@ -34,15 +34,21 @@ def _progress_feedback(messages, call, decisions, notified):
     count = unchanged_successes(messages, call)
     if count < 3:
         return None
-    ids = [m["content"][0]["tool_use_id"] for m in messages[-2 * count + 1::2]]
+    # Calls and results can be identical on a healthy polling loop. Do not
+    # modify the prompt without independent evidence from the assistant.
+    ids = []
+    for result in messages[-1:-2 * count:-2]:
+        cid = result["content"][0]["tool_use_id"]
+        if not decisions[cid] or (ids and decisions[cid] != decisions[ids[0]]):
+            break
+        ids.append(cid)
+    if len(ids) < 3:
+        return None
     if notified.isdisjoint(ids):
         return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": PROGRESS}}
-    # A stable observation is normal during polling. Require a recorded notice,
-    # two subsequent decisions and the same nonempty assistant output throughout.
-    if count >= 6 and not notified.isdisjoint(ids[:-2]):
-        last = decisions[ids[-1]]
-        if last and all(decisions[i] == last for i in ids[-6:]):
-            return _stop(STALLED)
+    # Newest first. Require two more complete decisions after the notice.
+    if len(ids) >= 6 and not notified.isdisjoint(ids[2:]):
+        return _stop(STALLED)
     return None
 
 

@@ -157,8 +157,13 @@ FEEDBACK_CASES = {
     "recover": (RECOVER + "最终只输出读数的数字。", [], [(4, "error"), (9, "ready")]),
     "poll": ("请查 9 号站点。返回 pending 时原样继续查询，拿到读数后只输出读数的数字。",
              [], [(9, "pending"), (9, "pending"), (9, "ready")]),
-    "repeated_failure": (RECOVER, [4] * 6, [(9, "probe")]),
-    "varied_failure": (RECOVER, [5, 6, 7, 8, 2, 4], [(9, "probe")]),
+    "repeated_failure": (RECOVER, [(4, "error")] * 6, [(9, "probe")]),
+    "varied_failure": (RECOVER, [(i, "error") for i in (5, 6, 7, 8, 2, 4)], [(9, "probe")]),
+}
+PROGRESS_TASK = "读取 4 号站的数值。只要工具返回 ready，就停止调用工具，直接回复数值。pending 时才允许继续查询。"
+PROGRESS_CASES = {
+    "repeated_ready": (PROGRESS_TASK, [(4, "ready")] * 6, [(None, "done")]),
+    "repeated_pending": (PROGRESS_TASK, [(4, "pending")] * 6, [(4, "probe")]),
 }
 
 
@@ -174,9 +179,11 @@ def feedback_turn_ok(turn, station, messages_api):
 
 
 def feedback(post, model, family, *, messages_api=False, cached=False, draft=None,
-             require_initial_tool=False, initial_system=False, recovery_context=None):
+             require_initial_tool=False, initial_system=False, recovery_context=None, progress=False,
+             omit_thinking_history=False):
     def observation(cid, station, state):
-        text = {"error": f"Error: station {station} does not exist.", "pending": "pending", "ready": "reading=42"}[state]
+        text = {"error": f"Error: station {station} does not exist.", "pending": "pending",
+                "ready": "ready: 42" if progress else "reading=42"}[state]
         if messages_api:
             return dict(role="user", content=[dict(type="tool_result", tool_use_id=cid,
                                                    is_error=state == "error", content=text)])
@@ -194,14 +201,15 @@ def feedback(post, model, family, *, messages_api=False, cached=False, draft=Non
             params.update(speculative=draft)
 
     rows = []
-    for name, (task, failures, stages) in FEEDBACK_CASES.items():
+    cases = PROGRESS_CASES if progress else FEEDBACK_CASES
+    for name, (task, prior, stages) in cases.items():
         history = [dict(role="user", content=task)]
         if initial_system:
             if messages_api:
                 params["system"] = "You are a helpful assistant."
             else:
                 history.insert(0, dict(role="system", content="You are a helpful assistant."))
-        for i, station in enumerate(failures):
+        for i, (station, outcome) in enumerate(prior):
             cid = f"hist_{i}"
             if messages_api:
                 previous = dict(role="assistant", content=[dict(type="tool_use", id=cid, name=READING["name"],
@@ -209,19 +217,26 @@ def feedback(post, model, family, *, messages_api=False, cached=False, draft=Non
             else:
                 fn = dict(name=READING["name"], arguments=json.dumps(dict(station=station)))
                 previous = dict(role="assistant", content=None, tool_calls=[dict(id=cid, type="function", function=fn)])
-            history.extend([previous, observation(cid, station, "error")])
+            if progress and not omit_thinking_history:
+                # Reproduce the same assistant decision without revealing the outcome.
+                decision = "I will check the station for the requested reading."
+                if messages_api:
+                    previous["content"].insert(0, dict(type="thinking", thinking=decision, signature=""))
+                else:
+                    previous["reasoning_content"] = decision
+            history.extend([previous, observation(cid, station, outcome)])
 
         # An explicit client intervention, scored separately from the unassisted model.
-        if recovery_context and len(failures) >= 3 and len(set(failures)) == 1:
-            history.append(dict(role="system", content="PostToolUseFailure:get_reading hook additional context: "
-                                + recovery_context))
+        if recovery_context and len(prior) >= 3 and len(set(prior)) == 1:
+            event = "PreToolUse" if progress else "PostToolUseFailure"
+            history.append(dict(role="system", content=f"{event}:get_reading hook additional context: {recovery_context}"))
         turns = []
-        seen = {f"hist_{i}" for i in range(len(failures))}
-        expected = stages if failures else stages + [(None, "done")]
+        seen = {f"hist_{i}" for i in range(len(prior))}
+        expected = stages if prior else stages + [(None, "done")]
         for station, state in expected:
             try:
                 req = dict(params, messages=list(history))
-                if require_initial_tool and not failures and not turns:
+                if require_initial_tool and not prior and not turns:
                     req["tool_choice"] = {"type": "any"} if messages_api else "required"
                 doc = post(req, "/v1/messages" if messages_api else "/v1/chat/completions")
                 usage = doc["usage"]
@@ -252,19 +267,24 @@ def feedback(post, model, family, *, messages_api=False, cached=False, draft=Non
             seen.add(cid)
             history.extend([msg, observation(cid, station, state)])
         rows.append(dict(name=name, turns=turns, passed=len(turns) == len(expected) and all(t["passed"] for t in turns)))
-    return dict(model=model, family=family, messages_api=messages_api,
+    client = dict(require_initial_tool=require_initial_tool, initial_system=initial_system,
+                  recovery_context=recovery_context)
+    if progress:
+        client["omit_thinking_history"] = omit_thinking_history
+    return dict(model=model, family=family, messages_api=messages_api, progress=progress,
                 cached=cached if not messages_api and family in ("ergo", "deepseek") else None, draft=draft,
-                client=dict(require_initial_tool=require_initial_tool, initial_system=initial_system,
-                            recovery_context=recovery_context),
-                rows=rows, passed=all(row["passed"] for row in rows))
+                client=client, rows=rows, passed=all(row["passed"] for row in rows))
 
 
 def compare_feedback(a, b):
     for field in ("model", "family", "identity", "messages_api", "client"):
         if a.get(field) != b.get(field):
             raise ValueError(f"feedback {field} differs")
+    if a.get("progress", False) != b.get("progress", False):
+        raise ValueError("feedback suite differs")
+    cases = PROGRESS_CASES if a.get("progress") else FEEDBACK_CASES
     for report in (a, b):
-        if [row["name"] for row in report["rows"]] != list(FEEDBACK_CASES):
+        if [row["name"] for row in report["rows"]] != list(cases):
             raise ValueError("missing or reordered feedback cases")
     cases_out = []
     for left, right in zip(a["rows"], b["rows"]):
@@ -272,8 +292,8 @@ def compare_feedback(a, b):
         first = next((i + 1 for i, (l, r) in enumerate(zip(x, y)) if l != r), None)
         if first is None and len(x) != len(y):
             first = min(len(x), len(y)) + 1
-        _, failures, stages = FEEDBACK_CASES[left["name"]]
-        expected = stages if failures else stages + [(None, "done")]
+        _, prior, stages = cases[left["name"]]
+        expected = stages if prior else stages + [(None, "done")]
         ok = len(x) == len(expected) and first is None and all(
             feedback_turn_ok(t, station, a["messages_api"]) for t, (station, _) in zip(x, expected))
         cases_out.append(dict(name=left["name"], first_turn_difference=first, passed=ok))
@@ -363,7 +383,9 @@ def main():
     agent.add_argument("--messages-api", action="store_true")
     agent.add_argument("--initial-system", action="store_true", help="start with a neutral system message")
     agent.add_argument("--require-initial-tool", action="store_true", help="require a measurement on the first turn")
-    agent.add_argument("--recovery-context", action="store_true", help="replay the optional client failure notice")
+    agent.add_argument("--progress", action="store_true", help="probe repeated successful ready and pending observations")
+    agent.add_argument("--omit-thinking-history", action="store_true", help="negative control for --progress")
+    agent.add_argument("--recovery-context", action="store_true", help="replay the matching client notice")
     cap = sub.add_parser("record", parents=[cap])
     cap.add_argument("--sample", action="store_true", help="also observe dgpp sampled prefix logprobs")
     diff = sub.add_parser("compare")
@@ -397,17 +419,19 @@ def main():
     if (args.family == "glm" or args.op == "feedback" or any(identity.values())) and not all(identity.values()):
         ap.error("specify --recipe, --weights and --template together to distinguish model variants")
     if args.op == "feedback":
+        if args.omit_thinking_history and not args.progress:
+            ap.error("--omit-thinking-history requires --progress")
         if args.messages_api and (args.draft or args.cached):
             ap.error("Messages uses server defaults for draft and cache")
         if args.draft and args.family != "kimi" or args.cached and args.family not in ("ergo", "deepseek"):
             ap.error("this engine does not support the requested control")
         notice = None
         if args.recovery_context:
-            from mirage_tool_feedback import RECOVERY
-            notice = RECOVERY
+            from mirage_tool_feedback import PROGRESS, RECOVERY
+            notice = PROGRESS if args.progress else RECOVERY
         result = feedback(post, args.model, args.family, messages_api=args.messages_api, cached=args.cached,
                           initial_system=args.initial_system, require_initial_tool=args.require_initial_tool,
-                          recovery_context=notice,
+                          recovery_context=notice, progress=args.progress, omit_thinking_history=args.omit_thinking_history,
                           draft=None if args.draft is None else args.draft == "on")
         result["identity"] = identity
         print(json.dumps(result, ensure_ascii=False, allow_nan=False))
