@@ -1140,14 +1140,6 @@ def make_gateway_server(
                 if mutated:
                     body_bytes = json.dumps(req_json, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
-            if method == "POST" and endpoint == "/v1/messages/count_tokens" and prefer_translate and req_json is not None:
-                self._send_json(
-                    200,
-                    {"input_tokens": estimate_anthropic_input_tokens(req_json)},
-                    extra_headers={"X-Mirage-Tenant": tenant["tenant_id"], "X-Mirage-Compat": "anthropic-estimate"},
-                )
-                return
-
             is_inference = method == "POST" and endpoint in (
                 "/v1/chat/completions",
                 "/v1/completions",
@@ -1164,6 +1156,8 @@ def make_gateway_server(
                 model_family == "ergo"
                 or (isinstance(active_rcp, dict) and (active_rcp.get("deploy") or {}).get("metrics_path") == "/metrics/prometheus")
             )
+            count_chat = (is_dgpp_engine and prefer_translate and method == "POST"
+                          and endpoint == "/v1/messages/count_tokens" and req_json is not None)
             client_hdr_cache_key = _sanitize_cache_key(self.headers.get("X-Prompt-Cache-Key"))
             has_valid_json_key = (
                 isinstance(req_json, dict)
@@ -1205,7 +1199,7 @@ def make_gateway_server(
                             if key in client_sampling:
                                 oai_req[key] = client_sampling[key]
                     return (
-                        "/v1/chat/completions",
+                        "/v1/chat/completions/count_tokens" if count_chat else "/v1/chat/completions",
                         json.dumps(oai_req, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
                     )
                 return self.path, body_bytes
@@ -1225,7 +1219,7 @@ def make_gateway_server(
             if up_key:
                 fwd_headers["Authorization"] = f"Bearer {up_key}"
                 fwd_headers["x-api-key"] = up_key
-            up_path, up_body = _build_upstream_payload(translate_anthropic)
+            up_path, up_body = _build_upstream_payload(translate_anthropic or count_chat)
             if method == "POST":
                 fwd_headers["Content-Length"] = str(len(up_body))
 
@@ -1344,12 +1338,20 @@ def make_gateway_server(
                     and req_json is not None
                     and up_status == 404
                 ):
-                    resp.read()
+                    # Engines predating chat counts have no such route. Never
+                    # turn an explicit model error into a successful estimate.
+                    missing = resp.read()
+                    if count_chat and b'"model_not_found"' in missing:
+                        self._send_json(404, openai_error_to_anthropic(404, missing))
+                        return
                     self._send_json(
                         200,
                         {"input_tokens": estimate_anthropic_input_tokens(req_json)},
                         extra_headers={"X-Mirage-Tenant": tenant["tenant_id"], "X-Mirage-Compat": "anthropic-estimate"},
                     )
+                    return
+                if count_chat and up_status >= 400:
+                    self._send_json(up_status, openai_error_to_anthropic(up_status, resp.read()))
                     return
 
                 up_ctype = resp.getheader("Content-Type") or "application/json"

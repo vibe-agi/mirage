@@ -47,6 +47,15 @@ def _start_openai_only_upstream() -> tuple[ThreadingHTTPServer, list[tuple[str, 
             body = json.loads(raw.decode("utf-8"))
             seen.append((self.path, body))
 
+            if self.path == "/v1/chat/completions/count_tokens":
+                out = b'{"input_tokens":101}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+                return
+
             if self.path != "/v1/chat/completions":
                 out = json.dumps({"error": {"message": "not found"}}).encode("utf-8")
                 self.send_response(404)
@@ -250,6 +259,33 @@ def _failed_history(names=("get_weather",)):
             ]},
         ]
     return history
+
+
+def test_client_describes_only_entry_into_a_failed_cycle(tmp_path):
+    import runpy
+    hook = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/mirage_tool_feedback.py"))
+    history = _failed_history()
+    path = tmp_path / "synthetic.jsonl"
+    event = dict(hook_event_name="PostToolUseFailure", transcript_path=str(path), prompt_id="p",
+                 tool_use_id="2", tool_name="get_weather", tool_input={"city": "Tokyo"}, error="station unavailable")
+
+    def run(rows, **changes):
+        with path.open("w") as f:
+            for m in rows:
+                print(json.dumps(dict(type=m["role"], message=m, promptId="p")), file=f)
+        return hook["failure_context"]({**event, **changes})
+
+    for tail in (history[:-2], history[:-1], history):
+        result = run(tail)
+        assert result["hookSpecificOutput"]["additionalContext"] == hook["RECOVERY"]
+        assert "Tokyo" not in json.dumps(result)
+    assert not run(history[:-2], error="different observation")
+    assert not run(history[:-2], tool_input={"city": "Osaka"})
+    assert not run(history[:-2], is_interrupt=True)
+    assert not run(history, tool_use_id="3")
+    assert not run(history[:-2] + [{"role": "user", "content": "Try again"}])
+    history[2]["content"][0]["is_error"] = False
+    assert not run(history)
 
 
 def test_tool_cycles_require_matching_calls_and_explicit_failures():
@@ -694,6 +730,17 @@ dgpp_spec_decode_num_accepted_tokens_total 650
             assert code == 200
             assert seen[-1][0] == "/v1/chat/completions"
             assert seen[-1][1]["model"] == "ergo-uncensored-exl3-3.08bpw"
+            history = {"model": "ergo-uncensored-308", "messages": _failed_history()[:3],
+                       "thinking": {"type": "adaptive"},
+                       "tools": [{"name": "get_weather", "input_schema": {"type": "object"}}]}
+            code, hdrs, raw = _post(gw.listen_port, "/v1/messages/count_tokens", history, tok)
+            assert code == 200 and json.loads(raw) == {"input_tokens": 101}
+            assert hdrs.get("x-mirage-compat") != "anthropic-estimate"
+            path, counted = seen[-1]
+            assert path == "/v1/chat/completions/count_tokens"
+            assert _post(gw.listen_port, "/v1/messages", history, tok)[0] == 200
+            for field in ("messages", "model", "tools", "chat_template_kwargs"):
+                assert counted[field] == seen[-1][1][field]
 
             # OpenAI client passing recipe_id also rewritten to served_model
             code2, _, _ = _post(
