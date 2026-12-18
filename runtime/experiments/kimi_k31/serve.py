@@ -228,12 +228,12 @@ class Engine:
         tail = parser.finish()
         if tail:
             send(tail, None, None)
+        if parser.call is not None and reason == "stop":
+            raise OutputError("model ended within a tool call")
         if parser.calls and reason == "stop":
             reason = "tool_calls"
-        if parser.call and reason == "stop":
-            raise OutputError("model ended within a tool call")
         if held_call is not None:
-            if reason != "tool_calls":
+            if reason != "tool_calls" or parser.tag is not None:
                 raise OutputError("incomplete serial tool response")
             send(held_call, None, None)
         if len(self.model.history) > size:

@@ -22,7 +22,7 @@ from unittest.mock import patch
 from chat import OutputError, Prompt, Reply
 from pipeline import HIDDEN, Pipeline
 from serve import Engine, Handler, ThreadingHTTPServer, anthropic_to_openai_request
-from tokenizer import CLOSE, END, OPEN, SEP, Tokenizer
+from tokenizer import CLOSE, END, EOS, OPEN, SEP, Tokenizer
 from vision import VisionError
 from worker_pipe import WorkerError, WorkerPipe
 
@@ -432,9 +432,12 @@ class Checks(unittest.TestCase):
     def test_serial_tool_dispatch_is_atomic(self):
         call = {"function": {"name": "read", "arguments": {"n": 1}}}
 
-        def run(n, serial, output):
+        def run(n, serial, output, truncate=False):
             message = {"role": "assistant", "content": "", "tool_calls": [call] * n}
             ids = Prompt(self.tok, {"messages": [message]}).ids
+            if truncate:
+                starts = [i for i, tok in enumerate(ids) if tok == OPEN and ids[i + 1:i + 6] == list(b"call ")]
+                ids = ids[:ids.index(SEP, starts[1]) + 1] + [EOS]
             start = ids.index(SEP, ids.index(SEP) + 1) + 1
             stream = iter(ids[start:])
             self.model.draft = False
@@ -448,6 +451,9 @@ class Checks(unittest.TestCase):
         out = []
         with self.assertRaises(OutputError):
             run(2, True, out)
+        self.assertEqual(out, [])
+        with self.assertRaises(OutputError):
+            run(2, True, out, truncate=True)
         self.assertEqual(out, [])
         run(1, True, out)
         self.assertEqual(len(out), 1)

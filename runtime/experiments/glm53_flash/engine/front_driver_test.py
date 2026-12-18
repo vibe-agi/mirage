@@ -1075,6 +1075,22 @@ async def driver_images():
 # ---------------------------------------------------------------------------------------------- 9. helpers
 def unit():
     mod = load(ARGS.front)
+    payload = {"row": 6, "filter": {"enabled": True}, "tags": ["汉字"]}
+    wire = json.dumps(payload)
+    def history(arguments):
+        return [{"role": "assistant", "content": None, "tool_calls": [
+            {"id": "r1", "type": "function", "function": {"name": "read", "arguments": arguments}}]},
+            {"role": "tool", "tool_call_id": "r1", "content": "ok"}]
+    original = history(wire)
+    expect(gm.convert_messages(original)[0] == history(payload), "Chat replay renders JSON arguments as objects")
+    expect(original == history(wire), "preserve the caller's wire messages")
+    expect(gm.convert_messages(history(payload))[0] == history(payload), "keep structured Messages calls")
+    for bad in ("[]", "{", "null", '{"n":NaN}'):
+        try:
+            gm.convert_messages(history(bad))
+            expect(False, "reject invalid historical tool arguments")
+        except gm.MediaError:
+            pass
     result = {"type": "tool_result", "tool_use_id": "tool1", "content": "status_a"}
     request = {"messages": [{"role": "user", "content": [result]}],
                "thinking": {"type": "adaptive"}, "output_config": {"effort": "low"},
@@ -1097,6 +1113,20 @@ def unit():
                 "name": "read", "parameters": {"type": "object", "properties": {"n": {"type": "integer"}}}}})
             call = "<tool_call>read<arg_key>n</arg_key><arg_value>4</arg_value></tool_call>"
             pair = call + call.replace(">4<", ">5<")
+            for suffix in ("<tool_call>read", "<tool_call>read<arg_key>n</arg_key><arg_value>5"):
+                raw = call + suffix
+                for width in (0, 1, len(raw)):
+                    parser = mod.SerialToolParser(real.FunctionCallParser([tool], "glm47"))
+                    try:
+                        if width:
+                            for i in range(0, len(raw), width):
+                                expect(not parser.parse_stream_chunk(raw[i:i + width])[1], "no partial dispatch")
+                            parser.parse_stream_end()
+                        else:
+                            parser.parse_non_stream(raw)
+                        expect(False, f"truncated second call must reject the entire serial batch (width {width})")
+                    except mod.EngineError as error:
+                        expect(error.status == 502, "truncated model output")
             for width in (1, 7, len(pair)):
                 builder = mod.MessageBuilder("test", False, Passthrough(), real.FunctionCallParser([tool], "glm47"))
                 for i in range(0, len(pair), width):

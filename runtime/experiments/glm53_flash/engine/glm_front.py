@@ -1631,28 +1631,6 @@ def anthropic_request(body, default_thinking, move_tool_images=False, count=Fals
     return chat, opts
 
 
-def _finite(text):
-    """json.loads' parse_float for strict JSON: a number that overflows to infinity is refused."""
-    v = float(text)
-    if v != v or v in (float("inf"), float("-inf")):
-        raise ValueError("a number out of range")
-    return v
-
-
-def _no_constant(name):
-    raise ValueError("%s is not JSON" % name)
-
-
-def strict_object(text):
-    """text as a JSON object under strict JSON, else None: no NaN / Infinity and no number that overflows to one
-    (Python's json.loads takes them; Go's and Claude Code's parsers refuse them)."""
-    try:
-        value = json.loads(text, parse_constant=_no_constant, parse_float=_finite)
-    except (ValueError, RecursionError):
-        return None
-    return value if isinstance(value, dict) else None
-
-
 def _jsonable(v):
     """A parsed tool argument as JSON can carry it (the glm47 parser's literal_eval fallback gives tuples, sets, bytes,
     non-string keys, non-finite floats): containers recursively, keys as JSON coerces them (a number, bool or None as
@@ -1676,7 +1654,7 @@ def tool_input(joined, calls, index):
     /v1/chat/completions returns without streaming). The streamed pieces pass object, array and boolean values through
     verbatim, so a Python literal (True, {'k': 1}), an empty or a bare value would make the whole input invalid JSON
     and every argument would be lost."""
-    if strict_object(joined) is not None:
+    if glm_media.strict_object(joined) is not None:
         return joined
     try:
         args = calls[index].get("arguments")
@@ -1706,8 +1684,15 @@ class SerialToolParser:
     def has_tool_call(self, text):
         return self.parser.has_tool_call(text)
 
+    def _check_complete(self, remaining):
+        # GLM47 only reports a completed call in the parsed list. An open
+        # second call can still be waiting for its name or first argument.
+        if remaining and self.parser.has_tool_call(remaining):
+            raise EngineError("incomplete serial tool response", 502)
+
     def parse_non_stream(self, text):
         content, calls = self.parser.parse_non_stream(text)
+        self._check_complete(content)
         if len(calls) > 1:
             raise EngineError("multiple tool calls with parallel_tool_calls=false", 502)
         return content, calls
@@ -1728,6 +1713,8 @@ class SerialToolParser:
     def parse_stream_end(self):
         content, items = self.parser.parse_stream_end()
         self._hold(items)
+        self._check_complete(content)
+        self._check_complete(self.detector._buffer)
         if self.held and self.detector.current_tool_id < 1:
             raise EngineError("incomplete serial tool response", 502)
         return content, self.held

@@ -28,6 +28,7 @@ digests / snapshots need nothing new.
 import base64
 import binascii
 import hashlib
+import json
 import math
 import os
 
@@ -339,13 +340,53 @@ def _part_image(part):
     return url, opt
 
 
+def _finite(text):
+    """json.loads' parse_float for strict JSON: a number that overflows to infinity is refused."""
+    v = float(text)
+    if v != v or v in (float("inf"), float("-inf")):
+        raise ValueError("a number out of range")
+    return v
+
+
+def _no_constant(name):
+    raise ValueError("%s is not JSON" % name)
+
+
+def strict_object(text):
+    """text as a JSON object under strict JSON, else None: no NaN / Infinity and no number that overflows to one
+    (Python's json.loads takes them; Go's and Claude Code's parsers refuse them)."""
+    try:
+        value = json.loads(text, parse_constant=_no_constant, parse_float=_finite)
+    except (ValueError, RecursionError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _template_call(call):
+    fn = call.get("function") if isinstance(call, dict) else None
+    if not isinstance(fn, dict):
+        raise MediaError("tool_calls must contain function objects")
+    args = fn.get("arguments", {})
+    if isinstance(args, str):
+        args = strict_object(args)
+    if not isinstance(args, dict):
+        raise MediaError("tool_calls.function.arguments must be a JSON object")
+    return dict(call, function=dict(fn, arguments=args))
+
+
 def convert_messages(messages):
     """OpenAI chat messages -> (messages for the chat template, images in order). Image parts ('image_url',
     'input_image', 'image') become {'type': 'image'} (sglang's Jinja content conversion), every other part is kept as
-    it is, video parts are refused (phase 5). A request without images gets its messages back unchanged (the same
-    object), so text-only requests render exactly as before. images: [(url, max_image_tokens or None)]."""
+    it is, video parts are refused (phase 5). Normalize assistant tool arguments before Jinja. A plain
+    text request keeps the original message list. images: [(url, max_image_tokens or None)]."""
     out, images = [], []
+    has_calls = False
     for msg in messages:
+        if isinstance(msg, dict) and msg.get("role") == "assistant" and msg.get("tool_calls"):
+            if not isinstance(msg["tool_calls"], list):
+                raise MediaError("tool_calls must be an array")
+            msg = dict(msg, tool_calls=[_template_call(call) for call in msg["tool_calls"]])
+            has_calls = True
         content = msg.get("content") if isinstance(msg, dict) else None
         if not isinstance(content, list):
             out.append(msg)
@@ -361,7 +402,7 @@ def convert_messages(messages):
             else:
                 parts.append(part)
         out.append(dict(msg, content=parts))
-    return (out if images else messages), images
+    return (out if images or has_calls else messages), images
 
 
 # ------------------------------------------------------------------------------------------------ prompt expansion
