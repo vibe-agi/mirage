@@ -70,6 +70,16 @@ def _start_openai_only_upstream() -> tuple[ThreadingHTTPServer, list[tuple[str, 
                     self.wfile.write(f"{len(b):x}\r\n".encode("ascii") + b + b"\r\n")
                     self.wfile.flush()
 
+                if body.get("messages", [{}])[-1].get("role") == "tool":
+                    emit({"choices": [{"delta": {"tool_calls": [
+                        {"index": 0, "id": "new-call", "function": {"name": "get_weather", "arguments": '{"city":'}}]}}]})
+                    emit({"choices": [{"delta": {"tool_calls": [
+                        {"index": 0, "function": {"arguments": '"Tokyo"}'}}]}, "finish_reason": "tool_calls"}],
+                        "usage": {"prompt_tokens": 100, "completion_tokens": 12}})
+                    emit("[DONE]")
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                    return
                 time.sleep(0.02)
                 emit({
                     "id": "chatcmpl-ergo-1",
@@ -227,6 +237,89 @@ def test_anthropic_translation_helpers():
     assert stripped["messages"][0] == {"role": "system", "content": "Be concise."}
 
 
+def _failed_history(names=("get_weather",)):
+    history = [{"role": "user", "content": "check the station"}]
+    for i, name in enumerate(names * 3):
+        history += [
+            {"role": "assistant", "content": [
+                {"type": "text", "text": f"Attempt {i}"},
+                {"type": "tool_use", "name": name, "id": str(i), "input": {"city": "Tokyo"}},
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": str(i), "is_error": True, "content": "station unavailable"},
+            ]},
+        ]
+    return history
+
+
+def test_tool_cycles_require_matching_calls_and_explicit_failures():
+    from miraged.anthropic_compat import tool_history
+
+    def check(history):
+        return tool_history({"messages": history})[0]
+
+    assert not check(_failed_history()[:-2])
+    assert check(_failed_history())
+    assert check(_failed_history(("get_weather", "read_sensor")))[0][0] == "get_weather"
+    for key, value in (("is_error", False), ("is_error", "true"), ("content", "a new error"),
+                       ("tool_use_id", "unknown")):
+        history = _failed_history()
+        history[-1]["content"][0][key] = value
+        assert not check(history)
+    history = _failed_history()
+    history[-1]["content"].append({"type": "text", "text": "I fixed the service, retry."})
+    assert not check(history)
+    history = _failed_history()
+    history[-2]["content"][-1]["input"] = {"city": "Osaka"}
+    assert not check(history)
+    assert not tool_history({"messages": _failed_history(), "tool_choice": {"type": "tool", "name": "get_weather"}})[0]
+
+
+def test_tool_polling_only_warns_for_unchanged_observations():
+    from miraged.anthropic_compat import tool_history
+
+    messages = _failed_history()
+    for i in range(3):
+        messages[1 + 2*i]["content"].append({
+            "type": "tool_use", "id": f"other{i}", "name": "check_progress", "input": {"job": 1},
+        })
+        results = messages[2 + 2*i]["content"]
+        results[0].update(content="ready", is_error=False)
+        results.insert(0, {"type": "tool_result", "tool_use_id": f"other{i}", "content": f"progress {i}"})
+    assert tool_history({"messages": messages}) == ((), 3)
+    for i in range(3):
+        messages[2 + 2*i]["content"][1]["content"] = f"station {i}"
+    assert tool_history({"messages": messages}) == ((), 1)
+
+
+def test_failed_tool_candidate_waits_for_complete_arguments_and_all_calls():
+    from miraged.anthropic_compat import tool_history
+    batch, _ = tool_history({"messages": _failed_history()})
+
+    def event(delta, finish=None):
+        return b"data: " + json.dumps({"choices": [{"delta": delta, "finish_reason": finish}]}).encode() + b"\n\n"
+
+    def tool(i, fragment, name=""):
+        return event({"tool_calls": [{"index": i, "function": {"name": name, "arguments": fragment}}]})
+
+    for suffix, extra, block in (("Tokyo", False, True), ("Paris", False, False), ("Tokyo", True, False)):
+        adapter = OpenAIToAnthropicStreamAdapter(failed_batch=batch)
+        start = adapter.feed(event({"content": "progress"}) + tool(0, '{"city":', "get_weather"))
+        assert b"progress" in b"".join(start) and b"tool_use" not in b"".join(start)
+        raw = tool(0, '"' + suffix + '"}')
+        if extra:
+            raw += tool(1, "{}", "other")
+        raw += event({}, "tool_calls") + b"data: [DONE]\n\n"
+        end = b"".join(ev for b in raw for ev in adapter.iter_feed(bytes([b])))
+        assert adapter.tool_loop == block
+        if block:
+            assert b"tool_loop" in end and b"tool_use" not in end and b"message_stop" not in end
+            assert b"input_json_delta" not in end
+        else:
+            assert b"message_stop" in end and suffix.encode() in end and b"tool_loop" not in end
+            assert end.count(b'"type":"tool_use"') == 1 + int(extra)
+
+
 def test_gateway_anthropic_fallback_streaming_and_non_streaming(tmp_path: Path):
     up_srv, seen, up_addr = _start_openai_only_upstream()
     cluster = load_cluster(str(CLUSTER_JSON))
@@ -323,6 +416,32 @@ def test_gateway_anthropic_fallback_streaming_and_non_streaming(tmp_path: Path):
         assert by_t["tenant_id"] == "claude-user"
         assert by_t["avg_ttft_ms"] is not None and by_t["avg_ttft_ms"] > 0
         assert by_t["avg_decode_tok_s"] is not None and by_t["avg_decode_tok_s"] > 0
+
+        rid = gw.track_start(tenant_id="claude-user", tenant_label="", recipe_id="ergo", model="ergo",
+                             endpoint="/v1/messages", stream=True, client_ip="127.0.0.1", repeated_batches=4)
+        assert any("4 轮工具调用" in a["what"] for a in daemon.overview()["alerts"])
+        gw.track_end(rid)
+        assert not any("轮工具调用" in a["what"] for a in daemon.overview()["alerts"])
+
+        # Withhold the entire repeated action in both transports, including a
+        # retry that falls back to JSON. The model still receives all results.
+        for stream in (True, False):
+            code, _, raw = _post(gw.listen_port, "/v1/messages", {
+                "model": "ergo", "messages": _failed_history(), "stream": stream,
+                "tools": [{"name": "get_weather", "input_schema": {"type": "object"}}],
+            }, tok)
+            assert code == (200 if stream else 400)
+            assert b"tool_loop" in raw and b"invalid_request_error" in raw
+            assert b"tool_use" not in raw and b"input_json_delta" not in raw and b"message_stop" not in raw
+            assert seen[-1][1]["messages"][-1]["content"] == "[ERROR] station unavailable"
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                rows = daemon.store.recent_requests(limit=1)
+                if rows and rows[0]["status"] == "loop_guard" and rows[0]["stream"] == int(stream):
+                    break
+                time.sleep(0.01)
+            assert rows[0]["status"] == "loop_guard" and rows[0]["decode_tok_s"] is None
+            assert rows[0]["generated_tokens"] == (12 if stream else 18)
     finally:
         gw_srv.shutdown()
         gw_srv.server_close()

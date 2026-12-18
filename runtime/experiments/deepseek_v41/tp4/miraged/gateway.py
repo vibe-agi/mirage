@@ -38,8 +38,11 @@ from .anthropic_compat import (
     OpenAIToAnthropicStreamAdapter,
     anthropic_to_openai_request,
     estimate_anthropic_input_tokens,
+    matches_failed_batch,
     openai_error_to_anthropic,
     openai_to_anthropic_response,
+    tool_history,
+    tool_loop_error,
 )
 from .evo_pipeline import derive_session_id
 from .expert_memory import ExpertMemoryStore
@@ -859,6 +862,7 @@ class GatewayState:
         endpoint: str,
         stream: bool,
         client_ip: str,
+        repeated_batches: int = 0,
     ) -> str:
         req_id = f"req-{uuid.uuid4().hex[:10]}"
         with self._lock:
@@ -874,6 +878,7 @@ class GatewayState:
                 "stream": stream,
                 "client_ip": client_ip,
                 "started_ts": self._wall(),
+                "repeated_batches": repeated_batches,
             }
         return req_id
 
@@ -1225,6 +1230,9 @@ def make_gateway_server(
                 fwd_headers["Content-Length"] = str(len(up_body))
 
             req_id = ""
+            failed_batch, repeated_batches = (), 0
+            if _LOOP_GUARD_ENABLED and is_inference and endpoint == "/v1/messages" and req_json:
+                failed_batch, repeated_batches = tool_history(req_json)
             if is_inference:
                 req_id = gw.track_start(
                     tenant_id=tenant["tenant_id"],
@@ -1234,6 +1242,7 @@ def make_gateway_server(
                     endpoint=endpoint,
                     stream=is_stream,
                     client_ip=self._client_ip(),
+                    repeated_batches=repeated_batches,
                 )
                 if not req_id:
                     self._send_client_error(endpoint, 503, "Model switch in progress. Please retry shortly.")
@@ -1349,6 +1358,8 @@ def make_gateway_server(
                 if up_status >= 400:
                     status_str = f"http_{up_status}"
 
+                if not translate_anthropic:
+                    failed_batch = ()
                 if is_sse_resp and up_status < 400:
                     guard_on = _LOOP_GUARD_ENABLED and (
                         translate_anthropic or endpoint in ("/v1/chat/completions", "/v1/completions")
@@ -1360,7 +1371,8 @@ def make_gateway_server(
                         enable_loop_guard=guard_on,
                     )
                     adapter = (
-                        OpenAIToAnthropicStreamAdapter(req_model=req_model, echo_model=alias_name or "")
+                        OpenAIToAnthropicStreamAdapter(req_model=req_model, echo_model=alias_name or "",
+                                                       failed_batch=failed_batch)
                         if translate_anthropic
                         else None
                     )
@@ -1535,6 +1547,9 @@ def make_gateway_server(
                             pass
                         reader_t.join(timeout=0.5)
                         tracker.finalize()
+                        if adapter is not None and adapter.tool_loop:
+                            loop_guard_reason = "tool:repeated_failure"
+                            tracker._apply_anthropic_usage(adapter._usage)
                         if status_str == "ok" and not loop_guard_reason:
                             s_err = (adapter.stream_error if adapter is not None else None) or tracker.stream_error
                             if s_err:
@@ -1631,6 +1646,13 @@ def make_gateway_server(
                                 if m_out:
                                     resp_model = m_out
                                 prompt_toks, cached_toks, gen_toks = pt, ct_cached, gt
+                                if failed_batch and matches_failed_batch(
+                                    failed_batch, [b for b in jdoc["content"] if b.get("type") == "tool_use"]
+                                ):
+                                    loop_guard_reason = "tool:repeated_failure"
+                                    status_str, err_msg = "loop_guard", f"loop_guard:{loop_guard_reason}"
+                                    up_status = 400
+                                    raw_body = json.dumps(tool_loop_error(), separators=(",", ":")).encode()
                         except ValueError:
                             pass
                     elif up_status >= 400:

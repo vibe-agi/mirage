@@ -1558,7 +1558,9 @@ class MirageDaemon:
                 "in_flight": 0,
             }
         info = self._gateway.info()
-        info["in_flight"] = len(self._gateway.list_in_flight())
+        active = self._gateway.list_in_flight()
+        info["in_flight"] = len(active)
+        info["repeated_batches"] = max((r.get("repeated_batches", 0) for r in active), default=0)
         return info
 
     # --- Logical Model Aliases & Official API Pricing ---
@@ -2120,6 +2122,10 @@ class MirageDaemon:
         active_id = active_rcp["recipe_id"] if active_rcp else None
         model_aliases = self.list_model_aliases()
         selected_alias = next((a["alias"] for a in model_aliases if a.get("is_selected")), None)
+        gateway = self.gateway_status()
+        repeats = gateway.get("repeated_batches", 0)
+        if repeats >= 3:
+            alerts.append({"severity": "warn", "what": f"最近有 {repeats} 轮工具调用参数相同，部分结果未变，请核对进度。"})
         return {
             "ts": now,
             "cluster": {"name": self.cluster["name"], "frontend": self.cluster["frontend"], "hosts": self.cluster["host_names"]},
@@ -2128,7 +2134,7 @@ class MirageDaemon:
             "active_alias": selected_alias,
             "desired_serving": self.leases.get_desired_serving(),
             "health": health,
-            "gateway": self.gateway_status(),
+            "gateway": gateway,
             "kv_cache": self.kv_cache_status(refresh=False),
             "disk_endurance": self.store.disk_endurance_status(),
             "usage_24h": usage_24h_summary,

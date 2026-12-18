@@ -482,11 +482,92 @@ def _sse_event(ev_type: str, payload: dict[str, Any]) -> bytes:
     return f"event: {ev_type}\ndata: {json.dumps(payload, separators=(',', ':'), ensure_ascii=False)}\n\n".encode("utf-8")
 
 
+ToolBatch = tuple[tuple[str, str], ...]
+
+
+def _tool_action(name: str, args: dict[str, Any]) -> tuple[str, str]:
+    return name, json.dumps(args, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def _recent_tool_rounds(messages: list[dict[str, Any]]) -> Iterator[tuple[ToolBatch, list, bool]]:
+    """Complete, ID-matched batches since the last user instruction, newest first."""
+    seen_ids = set()
+    for end in range(len(messages), max(1, len(messages) - 24), -2):
+        assistant, user = messages[end - 2:end]
+        if not (isinstance(user, dict) and user.get("role") == "user" and
+                isinstance(assistant, dict) and assistant.get("role") == "assistant"):
+            return
+        results, content = user.get("content"), assistant.get("content")
+        if not results or not isinstance(results, list) or not isinstance(content, list):
+            return
+        by_id = {}
+        for result in results:
+            if not isinstance(result, dict) or result.get("type") != "tool_result":
+                return
+            cid = result.get("tool_use_id")
+            if not isinstance(cid, str) or not cid or cid in seen_ids or not result.get("content"):
+                return
+            seen_ids.add(cid)
+            by_id[cid] = (result.get("is_error") is True, result["content"])
+        actions, observations = [], []
+        for block in content:
+            if not isinstance(block, dict) or block.get("type") != "tool_use":
+                continue
+            cid, name, args = block.get("id"), block.get("name"), block.get("input")
+            if not (isinstance(cid, str) and cid in by_id and isinstance(name, str) and name and isinstance(args, dict)):
+                return
+            actions.append(_tool_action(name, args))
+            observations.append(by_id.pop(cid))
+        if by_id or not actions:
+            return
+        yield tuple(actions), observations, all(failed for failed, _ in observations)
+
+
+def tool_history(req: dict[str, Any]) -> tuple[ToolBatch, int]:
+    """Return the next failed cycle step and an advisory repetition count."""
+    messages = req.get("messages")
+    if not isinstance(messages, list):
+        return (), 0
+    history = list(_recent_tool_rounds(messages))
+    if len(history) < 3:
+        return (), 0
+    actions, observations, _ = history[0]
+    # A repeated batch with some unchanged results can be legitimate polling.
+    # This signal is advisory only and never changes the model request.
+    repeats = sum(prev == actions and any(a == b for a, b in zip(results, observations))
+                  for prev, results, _ in history)
+    choice = req.get("tool_choice")
+    if not choice or (isinstance(choice, dict) and choice.get("type") == "auto"):
+        for period in range(1, len(history) // 3 + 1):
+            cycle = history[:period]
+            if not all(failed for _, _, failed in cycle):
+                break
+            if cycle == history[period:2 * period] == history[2 * period:3 * period]:
+                return cycle[-1][0], repeats  # next batch in chronological order
+    return (), repeats
+
+
+def matches_failed_batch(batch: ToolBatch, calls: list[dict[str, Any]]) -> bool:
+    if not batch or len(batch) != len(calls):
+        return False
+    return all(isinstance(c.get("input"), dict) and _tool_action(c.get("name", ""), c["input"]) == expected
+               for c, expected in zip(calls, batch))
+
+
+def tool_loop_error() -> dict[str, Any]:
+    return {"type": "error", "error": {"type": "invalid_request_error", "message": (
+        "tool_loop: The same tool calls returned identical errors in three cycles. "
+        "Mirage withheld the repeated call. Provide new instructions or fix the tool before retrying."
+    )}}
+
+
 class OpenAIToAnthropicStreamAdapter:
     """Incrementally converts OpenAI `/v1/chat/completions` SSE chunks to Anthropic SSE events."""
 
-    def __init__(self, *, req_model: str = "", echo_model: str = "") -> None:
+    def __init__(self, *, req_model: str = "", echo_model: str = "", failed_batch: ToolBatch = ()) -> None:
         self._buf = bytearray()
+        self._failed_batch = failed_batch
+        self.tool_loop = False
         self._model = echo_model or req_model
         self._lock_model = bool(echo_model)
         self._msg_id = f"msg_{uuid.uuid4().hex[:16]}"
@@ -670,6 +751,17 @@ class OpenAIToAnthropicStreamAdapter:
             return
         self._finished = True
         self._ensure_started(out)
+        if self._failed_batch and self._tool_slots:
+            try:
+                calls = [{"name": slot["name"], "input": json.loads("".join(slot["pending_args"]) or "{}")}
+                         for slot in self._tool_slots]
+            except ValueError:
+                calls = []  # Partial JSON cannot establish a repeated action.
+            if matches_failed_batch(self._failed_batch, calls):
+                self.tool_loop = True
+                self._close_active_block(out)
+                out.append(_sse_event("error", tool_loop_error()))
+                return
         self._flush_pending_tool_slots(out)
         out.append(_sse_event("message_delta", {
             "type": "message_delta",
@@ -833,7 +925,9 @@ class OpenAIToAnthropicStreamAdapter:
                     # but guard defensively against reopening a closed block.
                     continue
 
-                can_stream_now = (
+                # A client may act as soon as a tool block closes. Hold only
+                # suspect batches until every call and argument has arrived.
+                can_stream_now = not self._failed_batch and (
                     (slot["started"] or (bool(slot["name"]) and has_args))
                     and (
                         self._active_block_type is None
