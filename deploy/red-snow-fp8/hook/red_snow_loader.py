@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
+import json
+from pathlib import Path
 import sys
 from typing import Any
 
@@ -38,6 +40,33 @@ def normalize_fused_qkv_a_scales(
         yield name, value
 
 
+def _indexed_attention(model, weights):
+    """Older hard-linked shards may also yield obsolete FP8 attention weights."""
+    name = getattr(getattr(model, "config", None), "_name_or_path", "")
+    root = Path(name) if name and Path(name).is_dir() else Path("/model")
+    derived = root / "model-attention-bf16.safetensors"
+    if not derived.is_file():
+        yield from weights
+        return
+    from safetensors import safe_open
+
+    index = json.loads((root / "model.safetensors.index.json").read_bytes())["weight_map"]
+    selected = {key for key, shard in index.items() if shard == derived.name}
+    del index
+    with safe_open(derived, framework="pt", device="cpu") as source:
+        if set(source.keys()) != selected:
+            raise ValueError("derived attention shard differs from the weight index")
+        seen = set()
+        for key, value in weights:
+            if key not in selected:
+                yield key, value
+            elif key not in seen:
+                if source.get_slice(key).get_dtype() != "BF16":
+                    raise ValueError(f"expected BF16 in the derived shard for {key}")
+                seen.add(key)
+                yield key, source.get_tensor(key)
+
+
 def install() -> None:
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
@@ -51,7 +80,7 @@ def install() -> None:
         last: dict[str, Any] = {}
 
         def observed_weights():
-            for name, value in normalize_fused_qkv_a_scales(weights):
+            for name, value in normalize_fused_qkv_a_scales(_indexed_attention(model, weights)):
                 last.update(name=name, dtype=str(value.dtype), shape=tuple(value.shape))
                 yield name, value
 

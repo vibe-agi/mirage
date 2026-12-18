@@ -5,6 +5,8 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 from safetensors import safe_open
@@ -81,5 +83,23 @@ with tempfile.TemporaryDirectory() as tmp:
         assert sum(t.numel() * t.element_size() for t in loaded.values()) == index["metadata"]["total_size"]
     with safe_open(shard, framework="pt", device="cpu") as original:
         torch.testing.assert_close(original.get_tensor(attn_name).float(), attn_fp8.float())
+
+    # Older snapshots physically contain both copies. Check the values that
+    # actually reach the model, including when FP8 is visited last.
+    sys.path.insert(0, str(Path(__file__).parents[1] / "hook"))
+    import red_snow_loader
+
+    registry = {}
+    hooks = SimpleNamespace(HookType=SimpleNamespace(BEFORE="before", AROUND="around"),
+                            HookRegistry=SimpleNamespace(register=lambda key, fn, kind: registry.update({kind: fn})))
+    with patch.dict(sys.modules, {"sglang.srt.plugins.hook_registry": hooks}):
+        red_snow_loader.install()
+    model = SimpleNamespace(config=SimpleNamespace(_name_or_path=str(dest)))
+    for values in ([actual, attn_fp8], [attn_fp8, actual]):
+        rows = [(attn_name, v) for v in values] + [(mlp_name, mlp_fp8)]
+        received = registry["around"](lambda model, weights: list(weights), model, iter(rows))
+        assert [name for name, _ in received].count(attn_name) == 1
+        torch.testing.assert_close(dict(received)[attn_name], expected, rtol=0, atol=0)
+        assert dict(received)[mlp_name] is mlp_fp8
 
 print("PASS selective attention BF16 derivation")
