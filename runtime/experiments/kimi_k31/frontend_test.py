@@ -3,6 +3,7 @@
 import argparse
 import base64
 import hashlib
+import http.client
 import importlib.util
 import io
 import json
@@ -877,6 +878,147 @@ class V2Checks(unittest.TestCase):
         with patch.object(v2_pipeline, "V2Rank", MockV2Rank):
             self.model = v2_pipeline.V2Pipeline(["-"] * 4, ".", 1 << 20, 3, True)
         self.addCleanup(self.model.close)
+
+    def test_queued_streams_heartbeat_and_admit_in_order(self):
+        # Hold the first request at prefill. Later streams must see a
+        # keepalive and exactly one response, without entering the worker.
+        entered, release = threading.Event(), threading.Event()
+        seen = []
+        prefill = self.model.prefill
+
+        def gated(ids, *args):
+            seen.append(next(x for x in (65, 66, 67) if x in ids))
+            if len(seen) == 1:
+                entered.set()
+                if not release.wait(8):
+                    raise TimeoutError()
+            keep, _ = prefill(ids, *args)
+            return keep, [0.] * 65 + [1.]
+
+        self.model.prefill = gated
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            server.key = secrets.token_hex(12).encode()
+            server.engine = Engine(Bytes(), self.model, None)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+
+            def start(text):
+                conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+                self.addCleanup(conn.close)
+                body = dict(messages=[dict(role="user", content=text)], stream=True, max_tokens=2)
+                conn.request("POST", "/v1/messages", json.dumps(body), {"x-api-key": server.key})
+                return conn.getresponse()
+
+            try:
+                first = start("A")
+                self.assertTrue(entered.wait(2))
+                second = start("B")
+                self.assertEqual(second.readline(), b"event: ping\n")
+                abandoned = start("A")
+                self.assertEqual(abandoned.readline(), b"event: ping\n")
+                abandoned.close()
+                third = start("C")
+                self.assertEqual(third.readline(), b"event: ping\n")
+                deadline = time.monotonic() + 2
+                while b"mirage_k31_queue_cancellations_total 1\n" not in server.engine.metrics():
+                    if time.monotonic() >= deadline:
+                        self.fail("disconnected request remained queued")
+                    time.sleep(0.02)
+                self.assertEqual(seen, [65])
+                self.assertIn(b"mirage_num_queue_reqs 2\n", server.engine.metrics())
+                release.set()
+                for r in (first, second, third):
+                    body = r.read()
+                    self.assertEqual(body.count(b"event: message_start"), 1)
+                    self.assertEqual(body.count(b"event: message_stop"), 1)
+                self.assertEqual(seen, [65, 66, 67])
+                self.assertIn(b"mirage_num_queue_reqs 0\n", server.engine.metrics())
+            finally:
+                release.set()
+                server.shutdown()
+                thread.join()
+
+    def test_v2_alternating_sessions_reuse_their_own_prompt_tips(self):
+        m = self.model
+        m.prefix_key = hashlib.sha256(b"v2-fixture")
+        a = [17] * 35000 + [2]
+        b = [23] * 12000 + [3]
+        for prompt, expected in ((a, 0), (b, 0), (a + [19], 35000), (b + [29], 12000)):
+            keep, logits = m.prefill(prompt, marks=[2048])
+            self.assertEqual(keep, expected)
+            self.assertEqual(m.history, prompt)
+            self.assertEqual([s.pos for s in m.stages], [len(prompt)] * 4)
+            self.assertEqual(logits.index(max(logits)), prompt[-1] + 1)
+            m.greedy_step(7)
+            m.save()
+        self.assertEqual(m.disk_writes, 2)
+        self.assertEqual(m.disk_hits, 0)
+
+    def test_v2_mixed_rank_turn_restore_recomputes_the_whole_prompt(self):
+        m = self.model
+        m.prefix_key = hashlib.sha256(b"v2-fixture")
+        a = [17] * 5000 + [2]
+        m.prefill(a)
+        m.prefill([32] * 8000)
+        # As in the NVMe test, one rank can pass H but fail its import.
+        rank = m.stages[2]
+        rank.disk["2"] = (*rank.disk["2"][:2], False)
+        keep, _ = m.prefill(a + [3])
+        self.assertEqual(keep, 0)
+        self.assertEqual(m.history, a + [3])
+        self.assertEqual([s.pos for s in m.stages], [len(a) + 1] * 4)
+        self.assertEqual(m.turn_hits, 0)
+
+    def test_v2_same_length_edit_and_other_tenant_cannot_reuse_turn(self):
+        m = self.model
+        m.prefix_key = hashlib.sha256(b"v2-fixture")
+        a = [17] * 5000 + [2]
+        m.cache_scope = "first"
+        m.prefill(a)
+        m.prefill([29] * 6000)
+        m.cache_scope = "second"
+        self.assertEqual(m.prefill(a)[0], 0)
+        m.prefill([32] * 6000)
+        edited = a.copy()
+        edited[3977] = 21
+        self.assertEqual(m.prefill(edited)[0], 0)
+        self.assertEqual(m.turn_hits, 0)
+
+    def test_v2_live_and_saved_turns_obey_the_same_tenant_boundary(self):
+        m = self.model
+        m.prefix_key = hashlib.sha256(b"v2-fixture")
+        a = [17] * 5000 + [2]
+        m.cache_scope = "first"
+        m.prefill(a)
+        m.cache_scope = "second"
+        self.assertEqual(m.prefill(a + [9])[0], 0)
+        m.cache_scope = "first"
+        self.assertEqual(m.prefill(a + [11])[0], 5000)
+        m.cache_scope = None
+        self.assertEqual(m.prefill([21] * 9000)[0], 0)
+        before = m.turn_writes
+        m.prefill([22] * 9000)
+        self.assertEqual(m.turn_writes, before)
+
+    def test_v2_continuation_and_small_tail_edit_never_park_a_turn(self):
+        m = self.model
+        m.prefix_key = hashlib.sha256(b"v2-fixture")
+        a = [17] * 12000 + [2]
+        m.prefill(a)
+        self.assertEqual(m.prefill(a + [4])[0], len(a))
+        self.assertEqual(m.prefill(a[:-2] + [7])[0], 8192)
+        self.assertEqual(m.turn_writes, 0)
+
+    def test_v2_turn_metrics_are_distinct_from_nvme(self):
+        m = self.model
+        m.prefix_key = hashlib.sha256(b"v2-fixture")
+        m.prefill([1] * 6001)
+        m.prefill([2] * 6001)
+        m.prefill([1] * 6002)
+        metrics = Engine(Bytes(), m, None).metrics().decode()
+        self.assertIn("mirage_k31_turn_hits_total 1\n", metrics)
+        self.assertIn("mirage_k31_turn_tokens_total 6000\n", metrics)
+        self.assertIn("mirage_k31_prefix_disk_hits_total 0\n", metrics)
 
     def test_v2_handshake_and_prefill_vision_rank0_only(self):
         img = struct.pack(f"<{HIDDEN}f", *([0.25] * HIDDEN))

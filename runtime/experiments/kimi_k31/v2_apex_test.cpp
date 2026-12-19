@@ -8,6 +8,7 @@
 //   4. Exact bit-parity of P-D AttnRes Sequence Parallelism vs replicated AttnRes.
 
 #include "v2_sampling.hpp"
+#include "v2_turn_cache.hpp"
 
 #include <algorithm>
 #include <array>
@@ -905,7 +906,24 @@ void test_attnres_sp_bit_exact_parity() {
 
 }  // namespace
 
+static void test_turn_cache() {
+  TurnCache turns;
+  auto save = [](uint8_t* ptr) { ptr[0] = 19; return true; };
+  auto load = [](uint8_t* ptr) { return ptr[0] == 19; };
+  assert(turns.put(0, "turn-a", 16, TurnCache::reserve + 16, save));
+  assert(!turns.has(0, "turn-a", 17));
+  assert(!turns.has(0, "turn-b", 16));
+  assert(!turns.has(1, "turn-a", 16));
+  assert(!turns.put(1, "turn-b", 16, TurnCache::reserve + 15, save));
+  assert(!turns.put(1, "turn-b", TurnCache::budget, 2 * TurnCache::reserve, save));
+  assert(turns.take(0, "turn-a", 16, load));
+  assert(!turns.has(0, "turn-a", 16));
+  assert(!turns.put(0, "failed", 16, TurnCache::reserve + 16, [](uint8_t*) { return false; }));
+  assert(!turns.has(0, "failed", 16));
+}
+
 int main() {
+  test_turn_cache();
   test_philox();
   test_gpu_radix_exact_parity_163840();
   test_leviathan_statistical_exactness();

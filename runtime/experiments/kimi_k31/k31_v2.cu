@@ -9,6 +9,7 @@
 //   - Single CUDA Graph capture for 1-token AR decode AND full 5-token DFlash2 verify+stash+append+propose.
 //   - Fast cold prefill: W8A8/BF16 single-pass TC, 1x MMA SMEM-LUT JANGT MoE, Chunk-64 WY KDA,
 //     FlashMLA FP8, and dual-rail split-relay bulk RDMA.
+#include "v2_turn_cache.hpp"
 #include "v2_prefill.cuh"
 #include "v2_dflash.cuh"
 #include "rdma_fabric.hpp"
@@ -3352,16 +3353,84 @@ struct EngineV2 {
     return res;
   }
 
+  TurnCache turn_cache;
+
+  // The volatile images and the NVMe roots must cover precisely the same state.
+  template <typename Visit>
+  bool prefix_tensors(int n, Visit tensor) {
+    bool ok = true;
+    const int n_loc = dcp_local_count(n, rank);
+    for (auto& ly : stack) {
+      if (!ok) break;
+      if (ly.kda) {
+        ok = tensor(ly.kda->state, kKdaStateBytes);
+      } else if (n_loc > 0) {
+        auto& c = ly.dsa->cache;
+        ok = tensor(c.kv_fp8, static_cast<size_t>(n_loc) * kCdim) &&
+             tensor(c.kv_sc, static_cast<size_t>(n_loc) * 4 * sizeof(__half)) &&
+             tensor(c.k_pe, static_cast<size_t>(n_loc) * kRope * sizeof(BF)) &&
+             tensor(c.idx_fp8, static_cast<size_t>(n_loc) * kIdxDim) &&
+             tensor(c.idx_sc, static_cast<size_t>(n_loc) * sizeof(__half));
+      }
+    }
+    if (ok && draft)
+      ok = tensor(draft->ring, DFlash2V2::kRingElems * sizeof(BF));
+    return ok;
+  }
+
+  static size_t available_bytes() {
+    std::ifstream mem("/proc/meminfo");
+    std::string label, unit;
+    size_t kib = 0;
+    while (mem >> label >> kib >> unit)
+      if (label == "MemAvailable:" && unit == "kB") return kib * 1024;
+    return 0;
+  }
+
+  bool turn_cache_op(char op, int slot, int n, const std::string& header) {
+    size_t bytes = 0;
+    prefix_tensors(n, [&](void*, size_t len) { bytes += len; return true; });
+    if (op == 'H') return turn_cache.has(slot, header, bytes);
+    const bool save = op == 'W';
+    auto copy = [&](uint8_t* ptr) {
+      if (save) {
+        if (host_pos != n) return false;
+        flush_kda_pending();
+      } else {
+        reset_state();
+      }
+      // Reuse the primary stream, with no transfer overlapping a decode graph.
+      prefix_tensors(n, [&](void* device, size_t len) {
+        if (save)
+          ck(cudaMemcpyAsync(ptr, device, len, cudaMemcpyDeviceToHost, stream), "turn D2H");
+        else
+          ck(cudaMemcpyAsync(device, ptr, len, cudaMemcpyHostToDevice, stream), "turn H2D");
+        ptr += len;
+        return true;
+      });
+      if (!save) {
+        host_pos = n;
+        ck(cudaMemcpyAsync(d_pos, &host_pos, sizeof(int), cudaMemcpyHostToDevice, stream), "turn position");
+      }
+      ck(cudaStreamSynchronize(stream), "turn sync");
+      return true;
+    };
+    if (save) return turn_cache.put(slot, header, bytes, available_bytes(), copy);
+    return turn_cache.take(slot, header, bytes, copy);
+  }
+
   // Worker-local DCP=4 NVMe prefix cache (`H`/`I`/`W <slot> <n> <64-hex-sha>`).
   bool prefix_cache_op(char op, int slot, int n, const std::string& key) {
     const char* dir = std::getenv("MIRAGE_K31_PREFIX_DIR");
     if (!dir || !dir[0]) return false;
-    if (slot < 0 || slot > 1 || n < 1024 || n > 32768 || n > max_ctx || key.size() != 64 ||
+    if (slot < 0 || slot > 3 || n < 1024 || n > (slot < 2 ? 32768 : 131072) ||
+        n > max_ctx || key.size() != 64 ||
         key.find_first_not_of("0123456789abcdef") != std::string::npos)
       return false;
     const std::string file = std::string(dir) + "/prefix-" + std::to_string(slot) + ".bin";
     const std::string header = "K31-V2 " + std::to_string(rank) + " " + std::to_string(n) + " " +
                                (use_draft ? "1 " : "0 ") + key + "\n";
+    if (slot >= 2) return turn_cache_op(op, slot - 2, n, header);
     if (op == 'H') {
       std::ifstream in(file, std::ios::binary);
       std::string h(header.size(), '\0');
@@ -3408,22 +3477,7 @@ struct EngineV2 {
     std::string h = header;
     bool ok = io(reinterpret_cast<uint8_t*>(h.data()), h.size()) && h == header;
     sha.update(header.data(), header.size());
-    const int n_loc = dcp_local_count(n, rank);
-    for (auto& ly : stack) {
-      if (!ok) break;
-      if (ly.kda) {
-        ok = tensor(ly.kda->state, kKdaStateBytes);
-      } else if (n_loc > 0) {
-        auto& c = ly.dsa->cache;
-        ok = tensor(c.kv_fp8, static_cast<size_t>(n_loc) * kCdim) &&
-             tensor(c.kv_sc, static_cast<size_t>(n_loc) * 4 * sizeof(__half)) &&
-             tensor(c.k_pe, static_cast<size_t>(n_loc) * kRope * sizeof(BF)) &&
-             tensor(c.idx_fp8, static_cast<size_t>(n_loc) * kIdxDim) &&
-             tensor(c.idx_sc, static_cast<size_t>(n_loc) * sizeof(__half));
-      }
-    }
-    if (ok && draft)
-      ok = tensor(draft->ring, DFlash2V2::kRingElems * sizeof(BF));
+    if (ok) ok = prefix_tensors(n, tensor);
     auto expected = sha.finish();
     auto digest = expected;
     ok = ok && io(digest.data(), digest.size()) && digest == expected;

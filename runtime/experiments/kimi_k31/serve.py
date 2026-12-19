@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import hmac
 import json
 import math
@@ -96,11 +97,34 @@ class Sampler:
 class Engine:
     def __init__(self, tokenizer, model, vision):
         self.tok, self.model, self.vision = tokenizer, model, vision
-        self.lock = threading.Lock()
+        self.running = False
         self.prompt_tokens = self.cached = self.generated = 0
         self.ttft = self.count = self.rounds = self.proposed = self.accepted = 0
-        self.queued = 0
+        self.waiters = deque()
         self.queue_lock = threading.Lock()
+        self.queue_seconds = self.queue_admitted = self.queue_cancelled = 0
+
+    def enqueue(self):
+        ready = threading.Event()
+        with self.queue_lock:
+            if len(self.waiters) >= MAX_QUEUED:
+                return None
+            if self.running:
+                self.waiters.append(ready)
+            else:
+                self.running = True
+                ready.set()
+        return ready
+
+    def release(self, ready):
+        with self.queue_lock:
+            if not ready.is_set():
+                self.waiters.remove(ready)
+                self.queue_cancelled += 1
+            elif self.waiters:
+                self.waiters.popleft().set()
+            else:
+                self.running = False
 
     @property
     def healthy(self):
@@ -108,12 +132,19 @@ class Engine:
 
     def metrics(self):
         status = {
+            "mirage_k31_turn_hits_total": getattr(self.model, "turn_hits", 0),
+            "mirage_k31_turn_tokens_total": getattr(self.model, "turn_tokens", 0),
+            "mirage_k31_turn_writes_total": getattr(self.model, "turn_writes", 0),
+            "mirage_k31_turn_misses_total": getattr(self.model, "turn_misses", 0),
             "mirage_k31_prefix_disk_hits_total": self.model.disk_hits,
             "mirage_k31_prefix_disk_tokens_total": self.model.disk_tokens,
             "mirage_k31_prefix_disk_writes_total": self.model.disk_writes,
             "mirage_k31_prefix_disk_errors_total": self.model.disk_failures,
-            "mirage_num_running_reqs": int(self.lock.locked()),
-            "mirage_num_queue_reqs": self.queued,
+            "mirage_num_running_reqs": int(self.running),
+            "mirage_num_queue_reqs": len(self.waiters),
+            "mirage_k31_queue_wait_seconds_sum": self.queue_seconds,
+            "mirage_k31_queue_wait_seconds_count": self.queue_admitted,
+            "mirage_k31_queue_cancellations_total": self.queue_cancelled,
             "mirage_k31_vision_ready": int(
                 bool(getattr(self.vision, "ready", False))
                 if hasattr(self.vision, "ready")
@@ -140,7 +171,7 @@ class Engine:
             status[f'mirage_{what}_tokens_total{{model_name="{MODEL}"}}'] = v
         return "".join(f"{k} {v}\n" for k, v in status.items()).encode()
 
-    def generate(self, req, prompt, send, progress):
+    def prepare(self, req, prompt):
         limit = int(
             option(req, "max_completion_tokens", option(req, "max_tokens", 1024))
         )
@@ -156,7 +187,11 @@ class Engine:
             isinstance(s, str) and len(s) <= 1024 for s in stops
         ):
             raise ValueError("invalid stop sequence")
-        parser = prompt.reply(stops)
+        return limit, sampler, prompt.reply(stops)
+
+    def generate(self, req, prompt, send, progress, prepared=None):
+        limit, sampler, parser = prepared or self.prepare(req, prompt)
+        size = len(prompt.ids)
         serial = req.get("parallel_tool_calls") is False
         held_call = None
         progress("start")
@@ -346,6 +381,21 @@ class Handler(BaseHTTPRequestHandler):
         ):
             raise ConnectionAbortedError("client disconnected")
 
+    def start_stream(self):
+        if self.streaming:
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.streaming = True
+
+    def heartbeat(self, anthropic):
+        if self.streaming:
+            # Control traffic must not open a message or count as output.
+            self.wfile.write(b'event: ping\ndata: {"type":"ping"}\n\n' if anthropic else b": keep-alive\n\n")
+
     def do_POST(self):
         if not self.authorized():
             return
@@ -377,30 +427,43 @@ class Handler(BaseHTTPRequestHandler):
             if count_only:
                 self.reply(200, {"input_tokens": len(prompt.ids)})
                 return
-            with engine.queue_lock:
-                if engine.queued >= MAX_QUEUED:
-                    self.error(503, "Kimi request queue is full")
-                    return
-                engine.queued += 1
+            prepared = engine.prepare(req, prompt)
+            self.streaming = False
+            queued_at = time.monotonic()
+            ready = engine.enqueue()
+            if ready is None:
+                self.error(503, "Kimi request queue is full")
+                return
             try:
-                while not engine.lock.acquire(timeout=1):
-                    self.check_client()
-            finally:
-                with engine.queue_lock:
-                    engine.queued -= 1
-            try:
+                if not ready.is_set():
+                    if req.get("stream"):
+                        self.start_stream()
+                        self.heartbeat(anthropic)
+                    last = time.monotonic()
+                    while not ready.wait(timeout=1):
+                        self.check_client()
+                        if time.monotonic() - last >= 4:
+                            self.heartbeat(anthropic)
+                            last = time.monotonic()
                 self.check_client()
+                engine.queue_seconds += time.monotonic() - queued_at
+                engine.queue_admitted += 1
                 if not engine.healthy:
                     self.error(503, "Kimi worker unavailable")
                     return
                 try:
-                    self.chat(req, prompt, anthropic)
+                    if hasattr(engine.model, "cache_scope"):
+                        engine.model.cache_scope = (
+                            None if self.headers.get("X-Mirage-Learning-Mode") == "off"
+                            else self.headers.get("X-Mirage-Tenant", "")
+                        )
+                    self.chat(req, prompt, anthropic, prepared)
                 except FloatingPointError:
                     if engine.model.history:
                         engine.model.reset()
                     raise
             finally:
-                engine.lock.release()
+                engine.release(ready)
         except (
             ValueError,
             KeyError,
@@ -422,7 +485,7 @@ class Handler(BaseHTTPRequestHandler):
             # Worker pipes convert transport failures before they reach here.
             return
 
-    def chat(self, req, prompt, anthropic):
+    def chat(self, req, prompt, anthropic, prepared):
         cid = "chatcmpl-" + uuid.uuid4().hex
         header = {"id": cid, "created": int(time.time()), "model": MODEL}
         message = {"role": "assistant", "content": ""}
@@ -436,17 +499,13 @@ class Handler(BaseHTTPRequestHandler):
             last = time.monotonic()
 
         def progress(status):
+            nonlocal last
             if status == "start" and req.get("stream"):
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-                self.send_header("Cache-Control", "no-cache")
-                self.send_header("Connection", "close")
-                self.end_headers()
-                self.streaming = True
+                self.start_stream()
             if time.monotonic() - last > 4:
                 self.check_client()
-                if self.streaming:
-                    write(b": keep-alive\n\n")
+                self.heartbeat(anthropic)
+                last = time.monotonic()
 
         def send(delta, reason, usage):
             if self.streaming:
@@ -487,8 +546,7 @@ class Handler(BaseHTTPRequestHandler):
                     else obj,
                 )
 
-        self.streaming = False
-        self.server.engine.generate(req, prompt, send, progress)
+        self.server.engine.generate(req, prompt, send, progress, prepared)
 
 
 def main():

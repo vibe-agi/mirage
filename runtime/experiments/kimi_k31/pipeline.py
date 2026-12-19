@@ -619,6 +619,9 @@ class Pipeline:
             return point
         return keep
 
+    def _restore_prompt(self, prompt, limit):
+        return self.restore(limit)
+
     def prefill(self, prompt, marks=(), images=None, progress=None):
         if not prompt or len(prompt) > self.capacity:
             raise ValueError("invalid prompt length")
@@ -628,7 +631,7 @@ class Pipeline:
                 break
             common += 1
         end = len(prompt)
-        keep = self.restore(min(common, end - 1))
+        keep = self._restore_prompt(prompt, min(common, end - 1))
         boundaries = sorted({p for p in marks if 0 < p < end})
         self.roots = set(boundaries[: max(0, self.slots - 2)])
         keys = self._prefix_keys(prompt, boundaries)

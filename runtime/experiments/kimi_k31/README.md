@@ -54,6 +54,10 @@
 
 ### V2 Turbo 引擎（`TP4 + EP4 + DCP4` · 1M 上下文 · 100% 自研 C++/CUDA）
 
+启用 `--prefix-cache` 时，V2 在切换长文本任务时还会在各 rank 的内存中暂存最多两个提示末端。只有需要回退至少 4,096 个 token、检查点长度不超过 131,072 且全部为文本时才尝试保存。每个 rank 的暂存上限为 896 MiB，分配前检查系统可用内存，预留 8 GiB。此限制只影响复用机会，仍可使用完整上下文。暂存包含 KDA、DSA、索引和 DFlash 状态，前端保留对应的 token 用于逐项匹配。该层不写入 NVMe 前缀文件，进程退出后失效。
+
+恢复前校验租户范围和完整 token 前缀，四个 rank 必须同时命中。部分导入失败时统一重置，并从可验证的前缀重算。`mirage_k31_turn_hits_total` 和 `mirage_k31_turn_tokens_total` 单独统计内存恢复。等待中的流式请求按进入推理队列的顺序执行，Messages 发 ping，Chat 发 SSE 注释。排队耗时与取消次数见 `mirage_k31_queue_wait_seconds_sum` 和 `mirage_k31_queue_cancellations_total`。
+
 `kimi-k31-v2`（源码：`k31_v2.cu`、`v2_kernels.cuh`、`v2_prefill.cuh`、`v2_dsa.cuh`、`v2_dflash.cuh`、`v2_pipeline.py`，底层复用共享三层底座 `runtime/modules/tp2_serving/rdma_fabric.{hpp,cu}`、`runtime/modules/cuda_core/`、`runtime/modules/native_serve/`）将 93 层模型（69 层 KDA + 24 层 DSA）全面重构为四机 **TP4 + EP4 + DCP4** 架构，零第三方预编译二进制、零目标权重重量化：
 
 - **显存与 1M 上下文**：采用 **DCP=4（Distributed Context Parallel）FP8 DSA KV 缓存**（每卡仅存 1/4 历史 token，1M 上下文仅占 `4.54 GiB/rank`），叠加词表分片（`embed` / `lm_head` 四卡均分）、NVFP4 W4A16 分片 DFlash2 草稿模型（`0.55 GiB/rank`，目标验证仍 100% 精确）、零码本 SMEM 3-op 寄存器 JANGT 解包，实现 **1M 全量常驻 + 四机实测空闲 `9.36–9.61 GiB`（`Rule-H PASS` 最低余量 `11.16 GiB >= 8.00 GiB`）**。

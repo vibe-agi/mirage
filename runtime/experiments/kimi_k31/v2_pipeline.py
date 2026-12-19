@@ -19,6 +19,9 @@ from native_serve.prefix_cache import derive_prefix_namespace, run_disk_protocol
 WORLD = 4
 V2_CONTEXT = 1 << 20
 V2_PREFILL_CHUNK = 4096
+# Slots 0/1 remain the worker-local NVMe roots. 2/3 are volatile only.
+TURN_SLOTS = (2, 3)
+MAX_TURN_TOKENS = 131072
 V2_LAYOUT = "v2-tp4-dcp4-bf16-1"
 _V2_FORWARD_ENVS = (
     "MIRAGE_K31_PREFILL_W8A8",
@@ -125,6 +128,10 @@ class V2Pipeline(Pipeline):
         self.suffix_lookup = os.environ.get("MIRAGE_K31_SUFFIX_LOOKUP", "1") != "0"
         self.suffix = SuffixMatcher()
         self.disk_hits = self.disk_tokens = self.disk_writes = self.disk_failures = 0
+        self.turn_hits = self.turn_tokens = self.turn_writes = self.turn_misses = 0
+        self.turns = {}
+        self.prompt_tip = 0
+        self.cache_scope = self.tip_scope = ""
         if prefix_cache:
             self.prefix_key = derive_prefix_namespace(
                 b"K31-V2",
@@ -258,11 +265,73 @@ class V2Pipeline(Pipeline):
     def reset(self):
         super().reset()
         self.suffix.reset()
+        self.prompt_tip = 0
 
     def restore(self, limit):
         pos = super().restore(limit)
         self.suffix.truncate(pos)
         return pos
+
+    def prefill(self, prompt, marks=(), images=None, progress=None):
+        try:
+            result = super().prefill(prompt, marks, images, progress)
+        except BaseException:
+            self.prompt_tip = 0
+            raise
+        self.prompt_tip = len(prompt) - 1
+        self.tip_scope = self.cache_scope
+        return result
+
+    def _restore_prompt(self, prompt, limit):
+        tip = self.prompt_tip
+        if self.tip_scope != self.cache_scope:
+            limit = 0
+        if self.prefix_key is None or (tip and limit >= tip):
+            return self.restore(limit)
+
+        # Session IDs are routing hints only. Require the same tenant and every
+        # rendered token up to the checkpoint, leaving one token for logits.
+        match = None
+        for slot, (ids, scope, key) in self.turns.items():
+            if (scope == self.cache_scope and limit < len(ids) < len(prompt)
+                    and (match is None or len(ids) > match[0]) and ids == prompt[:len(ids)]):
+                match = (len(ids), slot, key)
+
+        # Save only on a substantial branch switch. Roll back speculative and
+        # generated rows to the last known prompt boundary before copying KV.
+        if (self.tip_scope is not None and tip in self.checkpoints
+                and tip <= MAX_TURN_TOKENS and tip - limit >= V2_PREFILL_CHUNK
+                and all(isinstance(t, int) for t in self.history[:tip])):
+            slot = next((s for s in TURN_SLOTS if s not in self.turns), None)
+            if slot is None:
+                slot = next(s for s in self.turns if not match or s != match[1])
+            self.turns.pop(slot, None)
+            self.restore(tip)
+            sha = self.prefix_key.copy()
+            sha.update(array("I", self.history))
+            key = f"{slot} {tip} {sha.hexdigest()}"
+            if self._disk("W", key):
+                self.turns[slot] = (self.history.copy(), self.tip_scope, key)
+                self.turn_writes += 1
+            else:
+                self.turn_misses += 1
+
+        if match:
+            point, slot, key = match
+            del self.turns[slot]
+            if self._disk("H", key):
+                if self._disk("I", key) and all(s.pos == point for s in self.stages):
+                    self.history = prompt[:point]
+                    self.checkpoints.clear()
+                    self.suffix.reset()
+                    self.save()
+                    self.turn_hits += 1
+                    self.turn_tokens += point
+                    return point
+                # An import can fail after some ranks have already switched.
+                self.reset()
+            self.turn_misses += 1
+        return self.restore(limit)
 
     def _resume(self, prompt, keys, keep):
         pos = super()._resume(prompt, keys, keep)
