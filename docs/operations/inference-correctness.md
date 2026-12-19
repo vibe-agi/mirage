@@ -222,3 +222,42 @@ Kimi V2 同权重贪心实测，模拟读数已经就绪时，一轮历史能回
 两组工具轨迹相同。均能处理单次失败和有效轮询，六次同样失败后都仍选 4，等长的不同失败历史下都选 9。两组都把代码预测题的 55 答为 0。贪心回答、调用、公开 token 和分数均一致。按种子配对的 16 组采样均在第 2 个 token 分叉，分叉前及分叉处共 32 次观测、18 个不同前缀，前五项分数无差异。投机验证和普通抽样的随机数消费路径不同。现有观测不能证明全分布等价，也不能归因到某个量化层。
 
 首次关闭草稿时，旧 KV 的快照布局校验未通过，引擎保留原文件并退出。参考组改用无 NVMe 的独立运行，生产组恢复原配方，四机各接回 1,158 条，读取失败为零。以后跨布局做对照应提前隔离磁盘绑定。正式网关的文件计数与实际输入均为 77 个 token，写端半关闭后也收到完整答复。
+
+## 2026-12-19 重复决策与独立参考对照
+
+**先看首次错误。** 在 Kimi 事发会话里，首次回到旧操作的请求长 275,319 token。之后 36 个完整周期各增加 10,448 个完全一致的输入 token。离线逐项核对了 189 个工具结果及其调用 ID。抽查 18 个请求，将转换后的消息分别交给 Mirage 和 [Moonshot 官方模板及分词器](https://huggingface.co/moonshotai/Kimi-K3.1-Pro)，输入 ID 全部相同。没有在 GPU 上重放用户对话或执行工具。
+
+**任务判分。** `feedback --cycles N` 生成四步、五个工具结果组成的历史，先并行查两个站，再逐次查三个站。两题只改最终观察。就绪时应仅回答 42，等待时只能请求 5 号站。每个配置独立判分，两组都答错即使输出相同也判失败。以下命令使用独立测试服务，需先确认 GPU 窗口。
+
+```bash
+python3 scripts/verify_inference.py feedback --base "$BASE" --key-file "$KEY_FILE" \
+  --model kimi-k3.1-pro-v2 --family kimi --recipe kimi-k31-v2 \
+  --weights "$WEIGHTS" --template "$TEMPLATE" --initial-system --cycles 3 --draft off
+```
+
+| 配方 | 1 个周期 | 3 个周期 | 12 个周期 |
+|---|---|---|---|
+| Kimi V2 JANGT | 2/2 | 1/2 | 1/2 |
+| GLM-5.3-Flash FP8 | 2/2 | 1/2 | 1/2 |
+| DeepSeek 1214 定制版 | 2/2 | 2/2 | 1/2 |
+| Ergo 3.08 bpw 定制版 | 1/2 | 2/2 | 1/2 |
+
+单次贪心测试，512 个输出 token 预算。Kimi、GLM、DeepSeek 指定 high，Ergo 保留原生思考模式。原题的 12 轮等待题中四个模型均重新请求 1、2 号站。将历史前四站顺序置换为 3、4、1、2，Kimi、DeepSeek 和 Ergo 在 12 轮时跟随改成 3、4，GLM 在 3 轮时也出现同样变化。Ergo 在 3 轮变体的就绪题耗尽预算。该现象支持历史示例影响决策，不能证明独立完整引擎上的同权重模型也会犯错。
+
+Kimi 的 1,546 token 等待题在普通冷读、普通热读和投机冷读中均回到 1、2。只打乱早期步骤仍答错。普通解码改用温度 1、top-p 0.95，种子 101–105 中四次选 1、2，一次未调用工具，均未完成。未改生产采样参数。用 `--cycles 1 --archive-rows N` 可以在任务前添加无关表格。8K 和 32K 分别独立测试，约 128K、256K 和 512K 使用同一逐步增长的合成会话，均能等待并在得到 42 后结束。普通和投机两组响应一致。这组长测没有连续示范错误行动，也不等同于每档重做冷预填充。
+
+**编码与中间状态。** 通过 `ef95a915` 修正 Kimi 的文本分段、JSON 字面量、响应格式、动态工具声明和部分结果编号。使用可信的本地上游 `tokenization_kimi.py`、`encoding_k3.py`，在 Kimi 实验目录运行下列检查。运行参考脚本的独立环境需要 NumPy、tiktoken 和 transformers，服务无新增依赖。前缀文件与其 token ID 仅保存在受控环境中。
+
+```bash
+HF_HUB_OFFLINE=1 PYTHONPATH="$REFERENCE_CODE" K31_REFERENCE="$TOKENIZER_DIR" \
+  python3 -m unittest reference_test
+python3 verify_prefix_state.py --worker "$K31_BINARY" --tokens "$IDS_U32_LE" \
+  --layer "$JANGT_SHARD_1" --embeddings "$JANGT_SHARD_94" --source-layer "$MOONSHOT_SHARD_1" \
+  --prefix "$RANK_0_FILE" "$RANK_1_FILE" "$RANK_2_FILE" "$RANK_3_FILE"
+```
+
+对照固定 JANGT 词嵌入，逐 token 做 FP32 KDA 递推。两个工具和系统前缀分别为 12,991 与 14,728 token。每个前缀均检查 96 个头。CPU 原版第一层与 JANGT 的状态相对 L2 误差中位数分别为 0.665% 与 0.597%。按线上 BF16 权重舍入后的 CPU 参考与 GPU 快照中位数为 0.257% 与 0.220%。另用 Transformers 的 Kimi Linear 参考递推复核。误差百分比不代表任务能力损失。
+
+**路由实验。** 在首个稀疏专家层，原 V2 会把门控投影结果舍入到 BF16 再传输和排序。[SGLang 0.5.23 的 Kimi CUDA 路径](https://github.com/sgl-project/sglang/blob/v0.5.23/python/sglang/srt/models/kimi_k3.py#L482-L486)保留 FP32 门控分数。两份前缀末行在 CPU 上只切换门控舍入精度，均出现第 16 名附近的一名专家替换。生产版与隔离候选 `e344f049` 的四个 rank 在层 0、1 保存的 KDA 状态逐字节相同，层 2 首次不同。以层 1 的保存状态为条件，CPU 重算专家路径并与层 2 末行 Q/K/V 卷积输入比较，FP32 参考的相对 L2 误差从 3.044%、4.412% 降到 0.261%、0.264%。专家 ID 来自 CPU 估计，快照未记录在线路由表。
+
+候选快照恢复后 163,840 项分数完全相同，5 行和 9 行验证分别与普通解码一致。工具题仍为 4/6。实验只确认此处数值分叉，尚未确认它引起循环，也没有测定全模型速度等价性。候选未部署，生产仍使用 `b2771267` 工作进程和 `ef95a915` 前端。新编译的工作进程会改变磁盘 KV 绑定，比较时使用独立测试目录。

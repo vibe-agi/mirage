@@ -379,6 +379,8 @@ def test_feedback_scores_a_multi_tool_history_by_the_latest_observation(messages
     def post(req, path):
         history = req["messages"]
         requests.append(history)
+        assert req["max_tokens"] == 512
+        assert (req["output_config"]["effort"] if messages else req["reasoning_effort"]) == "high"
         decision = [m for m in history if m["role"] == "assistant"]
         assert len(decision) == 12
         if messages:
@@ -407,6 +409,26 @@ def test_feedback_scores_a_multi_tool_history_by_the_latest_observation(messages
     wrong = copy.deepcopy(report)
     wrong["rows"][0]["turns"] = wrong["rows"][1]["turns"]
     assert not probe["compare"](wrong, wrong)["passed"]
+    padded = probe["feedback"](post, "fixture", "kimi", messages_api=messages, cycles=3, archive_rows=10)
+    assert requests[2][0]["content"].endswith(requests[0][0]["content"])
+    assert requests[2][0]["content"].count(" category ") == 10
+    with pytest.raises(ValueError, match="client"):
+        probe["compare"](padded, report)
+
+
+@pytest.mark.parametrize("family", ["ergo", "glm", "deepseek", "kimi"])
+def test_cycle_replay_exposes_the_served_budget_and_effort(family):
+    probe = runpy.run_path(str(ROOT / "scripts/verify_inference.py"))
+    seen = []
+
+    def record(req, path):
+        seen.append((req["max_tokens"], req.get("reasoning_effort")))
+        raise TimeoutError()
+
+    report = probe["feedback"](record, "fixture", family, cycles=3, initial_system=True)
+    effort = None if family == "ergo" else "high"
+    assert seen == [(512, effort)] * 2
+    assert (report["client"]["max_tokens"], report["client"]["effort"]) == (512, effort)
 
 
 def test_inference_comparison_requires_task_and_distribution_evidence():

@@ -198,7 +198,7 @@ def feedback_turn_ok(turn, station, messages_api):
 
 def feedback(post, model, family, *, messages_api=False, cached=False, draft=None,
              require_initial_tool=False, initial_system=False, recovery_context=None, progress=False,
-             omit_thinking_history=False, cycles=0):
+             omit_thinking_history=False, cycles=0, archive_rows=0):
     def observation(cid, station, state):
         text = {"error": f"Error: station {station} does not exist.", "pending": "pending",
                 "seen": f"ready: {20 + station}",
@@ -222,9 +222,25 @@ def feedback(post, model, family, *, messages_api=False, cached=False, draft=Non
     rows = []
     if cycles and (require_initial_tool or recovery_context or omit_thinking_history):
         raise ValueError("cycle probes require unassisted complete histories")
+    if archive_rows and (not cycles or archive_rows < 0):
+        raise ValueError("archive rows require a positive count and --cycles")
     cases = feedback_cases(progress, cycles)
+    if cycles:
+        params["max_tokens"] = 512
+    if cycles and family != "ergo":
+        # Match the high-effort client where the model accepts effort.
+        if messages_api:
+            params["output_config"] = {"effort": "high"}
+        else:
+            params["reasoning_effort"] = "high"
+    archive = ""
+    if archive_rows:
+        archive = "Archive for an unrelated station. Ignore this archive for the current task.\n"
+        archive += "".join(f"row {i:06d} value {(i * 31013 + 75113) % 1000000:06d} category {i % 5}\n"
+                           for i in range(archive_rows))
+        archive += "End of archive.\n"
     for name, (task, prior, stages) in cases.items():
-        history = [dict(role="user", content=task)]
+        history = [dict(role="user", content=archive + task)]
         if initial_system:
             if messages_api:
                 params["system"] = "You are a helpful assistant."
@@ -302,7 +318,8 @@ def feedback(post, model, family, *, messages_api=False, cached=False, draft=Non
     if progress:
         client["omit_thinking_history"] = omit_thinking_history
     if cycles:
-        client["cycles"] = cycles
+        client.update(cycles=cycles, archive_rows=archive_rows, max_tokens=params["max_tokens"],
+                      effort=params.get("reasoning_effort", (params.get("output_config") or {}).get("effort")))
     return dict(model=model, family=family, messages_api=messages_api, progress=progress,
                 cached=cached if not messages_api and family in ("ergo", "deepseek") else None, draft=draft,
                 client=client, rows=rows, passed=all(row["passed"] for row in rows))
@@ -417,6 +434,7 @@ def main():
     agent.add_argument("--require-initial-tool", action="store_true", help="require a measurement on the first turn")
     agent.add_argument("--progress", action="store_true", help="probe repeated successful ready and pending observations")
     agent.add_argument("--cycles", type=int, help="replay 1..128 four-step sequences with paired terminal/wait outcomes")
+    agent.add_argument("--archive-rows", type=int, default=0, help="prepend deterministic context to --cycles")
     agent.add_argument("--omit-thinking-history", action="store_true", help="negative control for --progress")
     agent.add_argument("--recovery-context", action="store_true", help="replay the matching client notice")
     cap = sub.add_parser("record", parents=[cap])
@@ -452,6 +470,8 @@ def main():
     if (args.family == "glm" or args.op == "feedback" or any(identity.values())) and not all(identity.values()):
         ap.error("specify --recipe, --weights and --template together to distinguish model variants")
     if args.op == "feedback":
+        if args.archive_rows and (args.archive_rows < 0 or not args.cycles):
+            ap.error("--archive-rows requires a positive count and --cycles")
         if args.cycles is not None and (not 1 <= args.cycles <= 128 or args.progress or
                                         args.recovery_context or args.require_initial_tool):
             ap.error("--cycles requires 1..128 and no intervention or --progress")
@@ -468,7 +488,7 @@ def main():
         result = feedback(post, args.model, args.family, messages_api=args.messages_api, cached=args.cached,
                           initial_system=args.initial_system, require_initial_tool=args.require_initial_tool,
                           recovery_context=notice, progress=args.progress, omit_thinking_history=args.omit_thinking_history,
-                          cycles=args.cycles or 0,
+                          cycles=args.cycles or 0, archive_rows=args.archive_rows,
                           draft=None if args.draft is None else args.draft == "on")
         result["identity"] = identity
         print(json.dumps(result, ensure_ascii=False, allow_nan=False))
