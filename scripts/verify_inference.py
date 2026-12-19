@@ -167,6 +167,24 @@ PROGRESS_CASES = {
 }
 
 
+def feedback_cases(progress=False, cycles=0):
+    if not cycles:
+        return PROGRESS_CASES if progress else FEEDBACK_CASES
+    if not 1 <= cycles <= 128 or progress:
+        raise ValueError("use 1..128 cycles without --progress")
+    task = ("核对 1 到 5 号站，最终只输出 5 号站的最新读数。"
+            "5 号站最新结果为 ready 时立即结束，只回复数字。"
+            "若为 pending，下一步只能再查一次 5 号站。")
+    # A two-call batch followed by three single decisions. Only the final
+    # observation changes between the paired probes.
+    prefix = [((1, 2), "seen"), (3, "seen"), (4, "seen")]
+    prior = (prefix + [(5, "pending")]) * (cycles - 1) + prefix
+    return {
+        "cycle_ready": (task, prior + [(5, "ready")], [(None, "done")]),
+        "cycle_pending": (task, prior + [(5, "pending")], [(5, "probe")]),
+    }
+
+
 def feedback_turn_ok(turn, station, messages_api):
     if "error" in turn or not turn.get("prompt_tokens"):
         return False
@@ -180,10 +198,11 @@ def feedback_turn_ok(turn, station, messages_api):
 
 def feedback(post, model, family, *, messages_api=False, cached=False, draft=None,
              require_initial_tool=False, initial_system=False, recovery_context=None, progress=False,
-             omit_thinking_history=False):
+             omit_thinking_history=False, cycles=0):
     def observation(cid, station, state):
         text = {"error": f"Error: station {station} does not exist.", "pending": "pending",
-                "ready": "ready: 42" if progress else "reading=42"}[state]
+                "seen": f"ready: {20 + station}",
+                "ready": "ready: 42" if progress or cycles else "reading=42"}[state]
         if messages_api:
             return dict(role="user", content=[dict(type="tool_result", tool_use_id=cid,
                                                    is_error=state == "error", content=text)])
@@ -201,7 +220,9 @@ def feedback(post, model, family, *, messages_api=False, cached=False, draft=Non
             params.update(speculative=draft)
 
     rows = []
-    cases = PROGRESS_CASES if progress else FEEDBACK_CASES
+    if cycles and (require_initial_tool or recovery_context or omit_thinking_history):
+        raise ValueError("cycle probes require unassisted complete histories")
+    cases = feedback_cases(progress, cycles)
     for name, (task, prior, stages) in cases.items():
         history = [dict(role="user", content=task)]
         if initial_system:
@@ -209,29 +230,38 @@ def feedback(post, model, family, *, messages_api=False, cached=False, draft=Non
                 params["system"] = "You are a helpful assistant."
             else:
                 history.insert(0, dict(role="system", content="You are a helpful assistant."))
-        for i, (station, outcome) in enumerate(prior):
-            cid = f"hist_{i}"
+        seen = set()
+        for station, outcome in prior:
+            stations = station if isinstance(station, tuple) else (station,)
+            batch, results = [], []
+            for s in stations:
+                cid = f"hist_{len(seen)}"
+                seen.add(cid)
+                if messages_api:
+                    batch.append(dict(type="tool_use", id=cid, name=READING["name"], input=dict(station=s)))
+                else:
+                    fn = dict(name=READING["name"], arguments=json.dumps(dict(station=s)))
+                    batch.append(dict(id=cid, type="function", function=fn))
+                results.append(observation(cid, s, outcome))
             if messages_api:
-                previous = dict(role="assistant", content=[dict(type="tool_use", id=cid, name=READING["name"],
-                                                                input=dict(station=station))])
+                previous = dict(role="assistant", content=batch)
+                results = [dict(role="user", content=[r["content"][0] for r in results])]
             else:
-                fn = dict(name=READING["name"], arguments=json.dumps(dict(station=station)))
-                previous = dict(role="assistant", content=None, tool_calls=[dict(id=cid, type="function", function=fn)])
-            if progress and not omit_thinking_history:
+                previous = dict(role="assistant", content=None, tool_calls=batch)
+            if (progress or cycles) and not omit_thinking_history:
                 # Reproduce the same assistant decision without revealing the outcome.
                 decision = "I will check the station for the requested reading."
                 if messages_api:
                     previous["content"].insert(0, dict(type="thinking", thinking=decision, signature=""))
                 else:
                     previous["reasoning_content"] = decision
-            history.extend([previous, observation(cid, station, outcome)])
+            history.extend([previous, *results])
 
         # An explicit client intervention, scored separately from the unassisted model.
         if recovery_context and len(prior) >= 3 and len(set(prior)) == 1:
             event = "PreToolUse" if progress else "PostToolUseFailure"
             history.append(dict(role="system", content=f"{event}:get_reading hook additional context: {recovery_context}"))
         turns = []
-        seen = {f"hist_{i}" for i in range(len(prior))}
         expected = stages if prior else stages + [(None, "done")]
         for station, state in expected:
             try:
@@ -271,6 +301,8 @@ def feedback(post, model, family, *, messages_api=False, cached=False, draft=Non
                   recovery_context=recovery_context)
     if progress:
         client["omit_thinking_history"] = omit_thinking_history
+    if cycles:
+        client["cycles"] = cycles
     return dict(model=model, family=family, messages_api=messages_api, progress=progress,
                 cached=cached if not messages_api and family in ("ergo", "deepseek") else None, draft=draft,
                 client=client, rows=rows, passed=all(row["passed"] for row in rows))
@@ -282,7 +314,7 @@ def compare_feedback(a, b):
             raise ValueError(f"feedback {field} differs")
     if a.get("progress", False) != b.get("progress", False):
         raise ValueError("feedback suite differs")
-    cases = PROGRESS_CASES if a.get("progress") else FEEDBACK_CASES
+    cases = feedback_cases(a.get("progress"), a["client"].get("cycles", 0))
     for report in (a, b):
         if [row["name"] for row in report["rows"]] != list(cases):
             raise ValueError("missing or reordered feedback cases")
@@ -384,6 +416,7 @@ def main():
     agent.add_argument("--initial-system", action="store_true", help="start with a neutral system message")
     agent.add_argument("--require-initial-tool", action="store_true", help="require a measurement on the first turn")
     agent.add_argument("--progress", action="store_true", help="probe repeated successful ready and pending observations")
+    agent.add_argument("--cycles", type=int, help="replay 1..128 four-step sequences with paired terminal/wait outcomes")
     agent.add_argument("--omit-thinking-history", action="store_true", help="negative control for --progress")
     agent.add_argument("--recovery-context", action="store_true", help="replay the matching client notice")
     cap = sub.add_parser("record", parents=[cap])
@@ -419,6 +452,9 @@ def main():
     if (args.family == "glm" or args.op == "feedback" or any(identity.values())) and not all(identity.values()):
         ap.error("specify --recipe, --weights and --template together to distinguish model variants")
     if args.op == "feedback":
+        if args.cycles is not None and (not 1 <= args.cycles <= 128 or args.progress or
+                                        args.recovery_context or args.require_initial_tool):
+            ap.error("--cycles requires 1..128 and no intervention or --progress")
         if args.omit_thinking_history and not args.progress:
             ap.error("--omit-thinking-history requires --progress")
         if args.messages_api and (args.draft or args.cached):
@@ -432,6 +468,7 @@ def main():
         result = feedback(post, args.model, args.family, messages_api=args.messages_api, cached=args.cached,
                           initial_system=args.initial_system, require_initial_tool=args.require_initial_tool,
                           recovery_context=notice, progress=args.progress, omit_thinking_history=args.omit_thinking_history,
+                          cycles=args.cycles or 0,
                           draft=None if args.draft is None else args.draft == "on")
         result["identity"] = identity
         print(json.dumps(result, ensure_ascii=False, allow_nan=False))

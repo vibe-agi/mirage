@@ -371,6 +371,44 @@ def test_feedback_scores_unchanged_success_and_pending_separately(messages):
         probe["compare"](negative, report)
 
 
+@pytest.mark.parametrize("messages", [False, True])
+def test_feedback_scores_a_multi_tool_history_by_the_latest_observation(messages):
+    probe = runpy.run_path(str(ROOT / "scripts/verify_inference.py"))
+    requests = []
+
+    def post(req, path):
+        history = req["messages"]
+        requests.append(history)
+        decision = [m for m in history if m["role"] == "assistant"]
+        assert len(decision) == 12
+        if messages:
+            calls = [b for m in decision for b in m["content"] if b["type"] == "tool_use"]
+            results = [b for m in history[1:] if m["role"] == "user" for b in m["content"]]
+            assert all(b["type"] == "tool_result" and not b["is_error"] for b in results)
+        else:
+            calls = [c for m in decision for c in m["tool_calls"]]
+            results = [m for m in history if m["role"] == "tool"]
+        assert len({c["id"] for c in calls}) == 15
+        assert [c["id"] for c in calls] == [r["tool_use_id" if messages else "tool_call_id"] for r in results]
+        ready = "42" in results[-1]["content"]
+        if messages:
+            b = dict(type="text", text="42") if ready else dict(
+                type="tool_use", name="get_reading", input=dict(station=5), id="next")
+            return dict(content=[b], stop_reason="end_turn" if ready else "tool_use", usage=dict(input_tokens=2048))
+        fn = dict(name="get_reading", arguments='{"station":5}')
+        msg = dict(content="42") if ready else dict(tool_calls=[dict(id="next", function=fn)])
+        return dict(choices=[dict(message=msg, finish_reason="stop" if ready else "tool_calls")],
+                    usage=dict(prompt_tokens=2048))
+
+    report = probe["feedback"](post, "fixture", "kimi", messages_api=messages, cycles=3)
+    assert report["passed"] and probe["compare"](report, report)["passed"]
+    assert len(requests) == 2 and requests[0][:-1] == requests[1][:-1]
+    assert requests[0][-1] != requests[1][-1]
+    wrong = copy.deepcopy(report)
+    wrong["rows"][0]["turns"] = wrong["rows"][1]["turns"]
+    assert not probe["compare"](wrong, wrong)["passed"]
+
+
 def test_inference_comparison_requires_task_and_distribution_evidence():
     probe = runpy.run_path(str(ROOT / "scripts/verify_inference.py"))
     compare = probe["compare"]
