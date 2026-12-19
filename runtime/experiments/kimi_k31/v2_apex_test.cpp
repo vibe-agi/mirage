@@ -9,11 +9,13 @@
 
 #include "v2_sampling.hpp"
 #include "v2_turn_cache.hpp"
+#include "v2_router_row.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cassert>
 #include <cmath>
+#include <cstring>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -906,6 +908,27 @@ void test_attnres_sp_bit_exact_parity() {
 
 }  // namespace
 
+static void test_router_precision() {
+  // The scores at the top-16 boundary both round to 1.0 in BF16. The
+  // ordering must survive exchange, including across two different ranks.
+  using Row = RouterRow<uint16_t, 896, 224>;
+  for (int rows : {1, 5, 9, 17}) {
+    std::vector<Row> sent(4 * rows), received(sent.size());
+    for (int r = 0; r < rows; ++r) {
+      sent[rows + r].latent[895] = static_cast<uint16_t>(r + 1);
+      sent[rows + r].logits[223] = 1.0001f;
+      sent[2 * rows + r].logits[0] = 1.0002f;
+    }
+    std::memcpy(received.data(), sent.data(), sent.size() * Row::words * sizeof(uint16_t));
+    for (int r = 0; r < rows; ++r) {
+      assert(received[rows + r].latent[895] == r + 1);
+      assert(received[rows + r].logits[223] == 1.0001f);
+      assert(received[2 * rows + r].logits[0] == 1.0002f);
+      assert(received[rows + r].logits[223] < received[2 * rows + r].logits[0]);
+    }
+  }
+}
+
 static void test_turn_cache() {
   TurnCache turns;
   auto save = [](uint8_t* ptr) { ptr[0] = 19; return true; };
@@ -923,6 +946,7 @@ static void test_turn_cache() {
 }
 
 int main() {
+  test_router_precision();
   test_turn_cache();
   test_philox();
   test_gpu_radix_exact_parity_163840();

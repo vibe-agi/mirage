@@ -1658,14 +1658,14 @@ struct EngineV2 {
         PM("dense_mlp");
       } else {
         const auto& m = *ly.moe;
-        constexpr int kCrWidth = kLocalLatent + kLocalExperts;
+        constexpr int kCrWidth = CrRow::words;
         // 1) Fused Compress + Router + RDMA Stage -> OVERLAP rdma_moe_cr with fused q6_gate_up_situ + fused collect+route!
         detail::MultiSeg cr[2] = {
             {m.compress.w8, m.compress.sc, kLocalLatent, dec_send, kCrWidth, 1, 0, 0},
-            {m.router.bf, nullptr, kLocalExperts, dec_send + kLocalLatent, kCrWidth, 0, 0, 0},
+            {m.router.bf, nullptr, kLocalExperts, dec_send + kLocalLatent, CrRow::float_stride, 0, 1, 0},
         };
         const size_t cr_bytes = static_cast<size_t>(R) * kCrWidth * sizeof(BF);
-        if (!gemv_multi_stage(dec_x, dec_x_f16, kHidden, R, kHidden, cr, 2, kCrWidth, ring, stream)) {
+        if (!gemv_multi_stage<true>(dec_x, dec_x_f16, kHidden, R, kHidden, cr, 2, kCrWidth, ring, stream)) {
           PM("moe_cr_gemv");
           if (!ring.gather_begin_no_own(dec_send, cr_bytes, stream))
             throw std::runtime_error("MoE cr gather_begin failed");
@@ -1941,8 +1941,8 @@ struct EngineV2 {
       if (use_attnres_sp)
         ck(cudaMemsetAsync(x + static_cast<size_t>(n) * kHidden, 0, pad_bytes, stream), "zero x pad");
     }
-    // recv_h only needed for small gathers (DSA in/iq, MoE cr -> max 1120*4 = 4480 < kHidden)!
-    BF* recv_h = ws.take<BF>(static_cast<size_t>(kWorld) * n * (kLocalLatent + kLocalExperts));
+    // recv_h only needed for small gathers (DSA in/iq, MoE cr -> max 1344*4 = 5376 < kHidden)!
+    BF* recv_h = ws.take<BF>(static_cast<size_t>(kWorld) * n * CrRow::words);
     // Capture ONLY the tail rows that actually survive in DFlash2's 1024-slot ring (<= 84 MiB)!
     const int tap_r0 = (tap_keep > 0) ? std::max(0, n - std::min(tap_keep, kDraftWindow)) : n;
     const int tap_cnt = n - tap_r0;
@@ -2806,7 +2806,7 @@ struct EngineV2 {
                           "pf_dense_dn", "pf_rdma_ffn", "pf_attn_res");
       } else {
         const auto& m = *ly.moe;
-        constexpr int kCrWidth = kLocalLatent + kLocalExperts;
+        constexpr int kCrWidth = CrRow::words;
         BF* comp_full = sub.take<BF>(static_cast<size_t>(n) * kLatent);
         float* logits_r = sub.take<float>(static_cast<size_t>(n) * kExperts);
         Route* routes = sub.take<Route>(static_cast<size_t>(n) * kTop);
@@ -2815,12 +2815,10 @@ struct EngineV2 {
         // 1) Compress + Router -> OVERLAP pf_rdma_cr (bulk_stream) with shared gate+up+SiTU (stream)!
         {
           PrefillWorkspace csub = sub;
-          BF* comp_loc = csub.take<BF>(static_cast<size_t>(n) * kLocalLatent);
-          BF* rout_loc = csub.take<BF>(static_cast<size_t>(n) * kLocalExperts);
-          m.compress.gemm(blas, csub, x, comp_loc, n, kLocalLatent, false, stream, xq, xsc);
-          m.router.gemm(blas, csub, x, rout_loc, n, kLocalExperts, false, stream);
-          k_pack_two_bf16<<<dim3((kCrWidth + 255) / 256, n), 256, 0, stream>>>(
-              comp_loc, kLocalLatent, rout_loc, kLocalExperts, send_h, n);
+          // Write directly into the two disjoint fields of each gathered row.
+          m.compress.gemm(blas, csub, x, send_h, n, kCrWidth, false, stream, xq, xsc);
+          blas.bf16_mm_f32(m.router.bf, x, reinterpret_cast<CrRow*>(send_h)->logits,
+                           n, kLocalExperts, kHidden, CrRow::float_stride);
         }
         PM("pf_moe_cr");
         if (pf_overlap) {
@@ -2839,7 +2837,7 @@ struct EngineV2 {
           }
           ck(cudaStreamWaitEvent(stream, ev_bulk, 0), "cr join");
           k_unpack_comp_router<<<dim3((kWorld * kCrWidth + 255) / 256, n), 256, 0, stream>>>(
-              recv_h, comp_full, logits_r, n);
+              reinterpret_cast<const CrRow*>(recv_h), comp_full, logits_r, n);
           k_prefill_route<<<n, 256, 0, stream>>>(logits_r, m.bias, routes, d_invalid);
         } else {
           if (!bring.gather(send_h, recv_h, static_cast<size_t>(n) * kCrWidth * sizeof(BF), stream))
@@ -2853,7 +2851,7 @@ struct EngineV2 {
                 sg, su, n * kLocalShared);
           }
           k_unpack_comp_router<<<dim3((kWorld * kCrWidth + 255) / 256, n), 256, 0, stream>>>(
-              recv_h, comp_full, logits_r, n);
+              reinterpret_cast<const CrRow*>(recv_h), comp_full, logits_r, n);
           k_prefill_route<<<n, 256, 0, stream>>>(logits_r, m.bias, routes, d_invalid);
         }
         PM("pf_sh_gu+rdma_cr");

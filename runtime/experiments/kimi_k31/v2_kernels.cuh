@@ -17,6 +17,7 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include "v2_router_row.hpp"
 #include <cfloat>
 #include <cstdint>
 #include <stdexcept>
@@ -57,6 +58,9 @@ constexpr int kInter = 3072;
 constexpr int kLocalInter = kInter / kWorld;     // 768
 constexpr int kExperts = 896;
 constexpr int kLocalExperts = kExperts / kWorld; // 224
+using CrRow = RouterRow<BF, kLocalLatent, kLocalExperts>;
+static_assert(sizeof(CrRow) == CrRow::words * sizeof(BF));
+static_assert(kWorld * kLocalExperts / 4 <= 256);
 constexpr int kTop = 16;
 constexpr int kMaxBanks = 9;
 constexpr float kEps = 1.e-5f;
@@ -3143,14 +3147,14 @@ k_q8_16lane_stage(const __half* __restrict__ x, long long ldx, int k,
 }
 
 // Wave-6L Zero-Inner-Sync 8-Warp (256-thr, 4 CTAs/SM!) Multi-1Row GEMV (MoE cr & DSA in) + Optimal RDMA Stage!
-template <int R>
+template <int R, bool Router>
 __global__ void __launch_bounds__(256, 4)
 k_gemv_multi_1row_stage(const BF* __restrict__ x_bf, const __half* __restrict__ x_f16,
                         long long ldx, int k, const __grid_constant__ Multi1RowPlan plan,
                         int row_width, RdmaFabricDevView rdma) {
   glm53_pdl::wait();
   __shared__ std::uint64_t s_seq;
-  __shared__ __align__(16) BF s_out[R][8];
+  __shared__ __align__(16) BF s_out[R][Router ? 16 : 8];
   const int tid = threadIdx.x;
   const int warp = tid >> 5, lane = tid & 31;
   const int row_base = static_cast<int>(blockIdx.x) * 8;
@@ -3265,9 +3269,14 @@ k_gemv_multi_1row_stage(const BF* __restrict__ x_bf, const __half* __restrict__ 
       for (int r = 0; r < R; ++r) {
         const float sum = warp_sum(acc[r]);
         if (lane == 0) {
-          BF v = __float2bfloat16_rn(sum);
-          static_cast<BF*>(g.y)[r * g.ldy + row] = v;
-          s_out[r][warp] = v;
+          if constexpr (Router) {
+            static_cast<float*>(g.y)[r * g.ldy + row] = sum;
+            reinterpret_cast<float*>(s_out[r])[warp] = sum;
+          } else {
+            BF v = __float2bfloat16_rn(sum);
+            static_cast<BF*>(g.y)[r * g.ldy + row] = v;
+            s_out[r][warp] = v;
+          }
         }
       }
     }
@@ -3277,7 +3286,14 @@ k_gemv_multi_1row_stage(const BF* __restrict__ x_bf, const __half* __restrict__ 
     if (tid < R) {
       const int rr = tid;
       const int tot_rows = plan.row0[plan.count];
-      if ((row_width & 7) == 0 && row_base + 7 < tot_rows && row_base + 7 < row_width) {
+      if (Router && row_base >= kLocalLatent) {
+        // Each router CTA emits eight contiguous floats.
+        auto* logits = reinterpret_cast<CrRow*>(send_dst)[rr].logits;
+        auto* dst = reinterpret_cast<uint4*>(logits + (row_base - kLocalLatent));
+        auto* src = reinterpret_cast<const uint4*>(s_out[rr]);
+        dst[0] = src[0];
+        dst[1] = src[1];
+      } else if ((row_width & 7) == 0 && row_base + 7 < tot_rows && row_base + 7 < row_width) {
         *reinterpret_cast<uint4*>(send_dst + static_cast<std::size_t>(rr) * row_width + row_base) =
             *reinterpret_cast<const uint4*>(&s_out[rr][0]);
       } else {
@@ -4123,7 +4139,7 @@ k_q6_gu_split16(const __half* __restrict__ x, long long ldx, int k,
   }
 }
 
-// Wave-6G Split-K=2 2-warp-per-row fused MoE compress(896 Q8) + router(64 BF16) (480 CTAs, 0 tail straggler!).
+// Wave-6G Split-K=2 2-warp-per-row fused MoE compress(896 Q8) + router(224 FP32).
 template <int R, int Hint>
 __global__ void __launch_bounds__(128)
 k_cr_2w(const BF* __restrict__ x_bf, const __half* __restrict__ x_f16, long long ldx,
@@ -4208,7 +4224,11 @@ k_cr_2w(const BF* __restrict__ x_bf, const __half* __restrict__ x_f16, long long
     float sc = (g_row < kLocalLatent) ? __half2float(csc[g_row]) : 1.f;
 #pragma unroll
     for (int r = 0; r < R; ++r)
-      out[r * ldy + g_row] = __float2bfloat16_rn((acc[r] + s_part[local_r][r]) * sc);
+      if (g_row < kLocalLatent)
+        out[r * ldy + g_row] = __float2bfloat16_rn((acc[r] + s_part[local_r][r]) * sc);
+      else
+        reinterpret_cast<float*>(out + r * ldy + kLocalLatent)[g_row - kLocalLatent] =
+            acc[r] + s_part[local_r][r];
   }
 }
 
@@ -4436,6 +4456,7 @@ inline bool bf16_gemv_stage(const BF* x_bf, long long ldx, int rows, int k,
   return false;
 }
 
+template <bool Router = false>
 inline bool gemv_multi_stage(const BF* x_bf, const __half* x_f16, long long ldx, int rows, int k,
                              const detail::MultiSeg* segs, int count, int row_width,
                              RdmaFabric& ring, cudaStream_t stream) {
@@ -4445,7 +4466,14 @@ inline bool gemv_multi_stage(const BF* x_bf, const __half* x_f16, long long ldx,
     total_rows += segs[i].n;
     if (segs[i].out_f32 || segs[i].add) all_bf_no_add = false;
   }
-  if ((rows == 1 || rows == 5 || rows == 9) && all_bf_no_add && total_rows >= 256 &&
+  if constexpr (Router) {
+    if (count != 2 || row_width != CrRow::words || segs[0].n != kLocalLatent ||
+        segs[1].n != kLocalExperts || !segs[0].is_q8 || segs[1].is_q8 ||
+        segs[0].out_f32 || !segs[1].out_f32 || segs[0].add || segs[1].add ||
+        segs[0].ldy != CrRow::words || segs[1].ldy != CrRow::float_stride)
+      throw std::invalid_argument("incompatible MoE gather layout");
+  }
+  if ((rows == 1 || rows == 5 || rows == 9) && (Router || all_bf_no_add) && total_rows >= 256 &&
       (k % 16 == 0) && (total_rows % 4 == 0) && (row_width % 4 == 0)) {
     detail::Multi1RowPlan p1{};
     p1.count = count;
@@ -4459,13 +4487,13 @@ inline bool gemv_multi_stage(const BF* x_bf, const __half* x_f16, long long ldx,
     if (!ring.begin_fused(stream)) throw std::runtime_error("gemv_multi_stage begin_fused failed");
     const dim3 grid((total_rows + 7) / 8);
     if (rows == 1)
-      glm53_pdl::launch(detail::k_gemv_multi_1row_stage<1>, grid, 256, 0, stream,
+      glm53_pdl::launch(detail::k_gemv_multi_1row_stage<1, Router>, grid, 256, 0, stream,
                         x_bf, x_f16, ldx, k, p1, row_width, ring.dev_view());
     else if (rows == 5)
-      glm53_pdl::launch(detail::k_gemv_multi_1row_stage<5>, grid, 256, 0, stream,
+      glm53_pdl::launch(detail::k_gemv_multi_1row_stage<5, Router>, grid, 256, 0, stream,
                         x_bf, x_f16, ldx, k, p1, row_width, ring.dev_view());
     else
-      glm53_pdl::launch(detail::k_gemv_multi_1row_stage<9>, grid, 256, 0, stream,
+      glm53_pdl::launch(detail::k_gemv_multi_1row_stage<9, Router>, grid, 256, 0, stream,
                         x_bf, x_f16, ldx, k, p1, row_width, ring.dev_view());
     return true;
   }
@@ -7507,22 +7535,22 @@ k_unpack_dsa_iq(const BF* __restrict__ gathered, BF* __restrict__ iq, int rows) 
       *reinterpret_cast<const uint2*>(gathered + (static_cast<size_t>(p) * rows + r) * kLocIq + j);
 }
 
-// Unpack gathered [4][R][kLocalLatent + kLocalExperts] BF16 -> comp [R][kLatent] BF16 & logits [R][kExperts] FP32.
+// One CrRow per rank per token. Never convert the router logits to BF16.
 __global__ void __launch_bounds__(256)
-k_unpack_comp_router(const BF* __restrict__ gathered, BF* __restrict__ comp,
+k_unpack_comp_router(const CrRow* __restrict__ gathered, BF* __restrict__ comp,
                      float* __restrict__ logits, int rows) {
   glm53_pdl::wait();
-  constexpr int kWidth = kLocalLatent + kLocalExperts;  // 896 + 224 = 1120
+  constexpr int width = kLocalLatent + kLocalExperts;
   const int r = blockIdx.y;
   const int col = blockIdx.x * 256 + threadIdx.x;
-  if (col >= kWorld * kWidth || r >= rows) return;
-  const int p = col / kWidth;
-  const int j = col % kWidth;
-  const BF v = gathered[(static_cast<size_t>(p) * rows + r) * kWidth + j];
+  if (col >= kWorld * width || r >= rows) return;
+  const int p = col / width;
+  const int j = col % width;
+  const CrRow& row = gathered[static_cast<size_t>(p) * rows + r];
   if (j < kLocalLatent)
-    comp[static_cast<size_t>(r) * kLatent + p * kLocalLatent + j] = v;
+    comp[static_cast<size_t>(r) * kLatent + p * kLocalLatent + j] = row.latent[j];
   else
-    logits[static_cast<size_t>(r) * kExperts + p * kLocalExperts + (j - kLocalLatent)] = __bfloat162float(v);
+    logits[static_cast<size_t>(r) * kExperts + p * kLocalExperts + (j - kLocalLatent)] = row.logits[j - kLocalLatent];
 }
 
 // Wave-6H Fused RDMA Collect + Unpack Comp + Top-16 Router (eliminates 92 launches & dec_logits_r roundtrip!).
@@ -7544,7 +7572,7 @@ k_v2_collect_cr_route_r1(const BF* __restrict__ own_src, RdmaFabricDevView rdma,
   __syncthreads();
 
   constexpr int kLatU4 = kLocalLatent / 8;   // 112
-  constexpr int kExpU4 = kLocalExperts / 8;  // 28
+  constexpr int kExpU4 = kLocalExperts / 4;  // 56
   const uint4* ptrs[kWorld];
 #pragma unroll
   for (std::uint32_t p = 0; p < kWorld; ++p) {
@@ -7559,17 +7587,12 @@ k_v2_collect_cr_route_r1(const BF* __restrict__ own_src, RdmaFabricDevView rdma,
     uint4 v = (p == rdma.rank) ? ptrs[p][u] : __ldcv(ptrs[p] + u);
     *reinterpret_cast<uint4*>(comp + p * kLocalLatent + u * 8) = v;
   }
-  __shared__ float s_lg[kExperts];
+  __shared__ __align__(16) float s_lg[kExperts];
   if (tid < kWorld * kExpU4) {
     const std::uint32_t p = static_cast<std::uint32_t>(tid / kExpU4);
     const int u = tid - static_cast<int>(p) * kExpU4;
     uint4 v = (p == rdma.rank) ? ptrs[p][kLatU4 + u] : __ldcv(ptrs[p] + kLatU4 + u);
-    const __nv_bfloat162* bv = reinterpret_cast<const __nv_bfloat162*>(&v);
-    float2 f0 = __bfloat1622float2(bv[0]), f1 = __bfloat1622float2(bv[1]);
-    float2 f2 = __bfloat1622float2(bv[2]), f3 = __bfloat1622float2(bv[3]);
-    float* dst = s_lg + p * kLocalExperts + u * 8;
-    dst[0] = f0.x; dst[1] = f0.y; dst[2] = f1.x; dst[3] = f1.y;
-    dst[4] = f2.x; dst[5] = f2.y; dst[6] = f3.x; dst[7] = f3.y;
+    *reinterpret_cast<uint4*>(s_lg + p * kLocalExperts + u * 4) = v;
   }
   __syncthreads();
 
@@ -7682,8 +7705,8 @@ k_v2_collect_cr_route_rows(const BF* __restrict__ own_src, RdmaFabricDevView rdm
   __syncthreads();
 
   constexpr int kLatU4 = kLocalLatent / 8;   // 112
-  constexpr int kExpU4 = kLocalExperts / 8;  // 28
-  constexpr int kTotU4 = kLatU4 + kExpU4;    // 140
+  constexpr int kExpU4 = kLocalExperts / 4;  // 56
+  constexpr int kTotU4 = kLatU4 + kExpU4;    // 168
   const std::size_t row_u4 = static_cast<std::size_t>(r) * kTotU4;
   const uint4* ptrs[kWorld];
 #pragma unroll
@@ -7699,17 +7722,12 @@ k_v2_collect_cr_route_rows(const BF* __restrict__ own_src, RdmaFabricDevView rdm
     uint4 v = (p == rdma.rank) ? ptrs[p][row_u4 + u] : __ldcv(ptrs[p] + row_u4 + u);
     *reinterpret_cast<uint4*>(comp + static_cast<std::size_t>(r) * kLatent + p * kLocalLatent + u * 8) = v;
   }
-  __shared__ float s_lg[kExperts];
+  __shared__ __align__(16) float s_lg[kExperts];
   if (tid < kWorld * kExpU4) {
     const std::uint32_t p = static_cast<std::uint32_t>(tid / kExpU4);
     const int u = tid - static_cast<int>(p) * kExpU4;
     uint4 v = (p == rdma.rank) ? ptrs[p][row_u4 + kLatU4 + u] : __ldcv(ptrs[p] + row_u4 + kLatU4 + u);
-    const __nv_bfloat162* bv = reinterpret_cast<const __nv_bfloat162*>(&v);
-    float2 f0 = __bfloat1622float2(bv[0]), f1 = __bfloat1622float2(bv[1]);
-    float2 f2 = __bfloat1622float2(bv[2]), f3 = __bfloat1622float2(bv[3]);
-    float* dst = s_lg + p * kLocalExperts + u * 8;
-    dst[0] = f0.x; dst[1] = f0.y; dst[2] = f1.x; dst[3] = f1.y;
-    dst[4] = f2.x; dst[5] = f2.y; dst[6] = f3.x; dst[7] = f3.y;
+    *reinterpret_cast<uint4*>(s_lg + p * kLocalExperts + u * 4) = v;
   }
   __syncthreads();
 
@@ -7872,7 +7890,7 @@ k_v2_collect_unpack_cr(const BF* __restrict__ own_src, RdmaFabricDevView rdma,
   __syncthreads();
 
   constexpr int kLatU4 = kLocalLatent / 8;   // 112
-  constexpr int kTotU4 = (kLocalLatent + kLocalExperts) / 8;  // 140
+  constexpr int kTotU4 = CrRow::words / 8;
   const uint4* src =
       (p == rdma.rank)
           ? reinterpret_cast<const uint4*>(own_src)
@@ -7884,12 +7902,8 @@ k_v2_collect_unpack_cr(const BF* __restrict__ own_src, RdmaFabricDevView rdma,
     if (u < kLatU4) {
       *reinterpret_cast<uint4*>(comp + static_cast<size_t>(r) * kLatent + p * kLocalLatent + u * 8) = v;
     } else {
-      const __nv_bfloat162* bv = reinterpret_cast<const __nv_bfloat162*>(&v);
-      float2 f0 = __bfloat1622float2(bv[0]), f1 = __bfloat1622float2(bv[1]);
-      float2 f2 = __bfloat1622float2(bv[2]), f3 = __bfloat1622float2(bv[3]);
-      float* lp = logits + static_cast<size_t>(r) * kExperts + p * kLocalExperts + (u - kLatU4) * 8;
-      *reinterpret_cast<float4*>(lp) = make_float4(f0.x, f0.y, f1.x, f1.y);
-      *reinterpret_cast<float4*>(lp + 4) = make_float4(f2.x, f2.y, f3.x, f3.y);
+      float* lp = logits + static_cast<size_t>(r) * kExperts + p * kLocalExperts + (u - kLatU4) * 4;
+      *reinterpret_cast<uint4*>(lp) = v;
     }
   }
 }
