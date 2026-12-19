@@ -1159,3 +1159,30 @@ def test_single_selected_active_alias_across_shared_recipe(env):
     daemon.delete_model_alias("z-nvfp4", actor="studio")
     assert daemon.overview()["active_alias"] == "a-nvfp4"
 
+
+
+def test_named_thermal_zones_distinguish_warning_emergency_and_expired_readings():
+    drv = HostDeriver("node-0", 0)
+    governor = {"ts": 1000, "age_s": 0, "board_c": 85.4, "cpu_c": 85.4, "soc_c": 85.4,
+                "gpu_hotspot_c": 76.1, "hottest": ["TS1P", "TSOC"], "zones_complete": True,
+                "emerg_board": 88, "cap_mhz": 1700, "ceil_mhz": 2418}
+    sample = {"ts": 1000, "host": "node-0", "governor": governor, "temps": {"zone1": 85.4}}
+    metrics = drv.ingest(sample)
+    for field in ("cpu_c", "soc_c", "gpu_hotspot_c"):
+        assert metrics[f"node-0/governor/{field}"] == governor[field]
+
+    def thermal_alerts(now):
+        return evaluate_alerts([drv.snapshot(now)], {"status": "ok"}, None, now=now)
+
+    alerts = thermal_alerts(1001)
+    peak = next(x for x in alerts if "85.4" in x["what"])
+    assert "TS1P" in peak["what"] and peak["severity"] == "warn"
+    assert any("1700 MHz" in x["what"] for x in alerts)
+    drv.ingest(dict(sample, ts=1002, governor=dict(governor, board_c=88.2)))
+    assert any("88.2" in x["what"] and x["severity"] == "crit" for x in thermal_alerts(1002))
+    drv.ingest(dict(sample, ts=1003, governor=dict(governor, lock_ok=False)))
+    assert any("clock lock failed" in x["what"] for x in thermal_alerts(1003))
+    drv.ingest(dict(sample, ts=1004, governor=dict(governor, dry_run=True)))
+    assert not any("1700 MHz" in x["what"] for x in thermal_alerts(1004))
+    drv.ingest(dict(sample, ts=1005, governor=None))
+    assert not drv.snapshot(1005)["governor"]

@@ -3,8 +3,12 @@
 idle ~70 C board at ~15 W; a sustained 1M-token prefill at 2418 MHz -> ~75 W and ~94 C board (GPU ~8 C lower), time
 constant ~5 min. Run: python3 test_governor.py"""
 import importlib.util
+import json
 import os
+from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("gov", os.path.join(HERE, "mirage-thermal-governor.py"))
@@ -58,6 +62,154 @@ class Model(unittest.TestCase):
 
 
 class Governor(unittest.TestCase):
+    def test_failed_clock_write_is_visible_and_retried(self):
+        reading = dict(board_c=75.0, cpu_c=75.0, gpu_hotspot_c=72.0, zones_complete=True)
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "sample.json"
+            states = []
+
+            def observe(_):
+                states.append(json.loads(path.read_text()))
+                if len(states) == 2:
+                    raise StopIteration
+
+            with patch.object(gov.signal, "signal"), patch.object(gov, "thermal_reading", return_value=reading), \
+                    patch.object(gov, "gpu_reading", return_value=(70, 2000, 25)), \
+                    patch.object(gov, "lock_clock", side_effect=[False, True]), \
+                    patch.object(gov.time, "sleep", side_effect=observe), self.assertRaises(StopIteration):
+                gov.main(["--state-file", str(path)])
+            self.assertEqual([s["lock_ok"] for s in states], [False, True])
+            self.assertFalse(states[-1]["trial_active"])
+
+    def test_partial_telemetry_prevents_recovery_and_fails_safe(self):
+        ctl = gov.Controller()
+        for t in range(65):
+            self.cpu_sample(ctl, t, 65, 63, complete=False)
+        self.assertEqual(ctl.cap, 2000)
+        self.assertIn("EMERGENCY", self.cpu_sample(ctl, 65, 88, 78, complete=False)[1])
+
+    def cpu_sample(self, ctl, t, temp, hotspot=75, complete=True):
+        reading = dict(cpu_c=temp, gpu_hotspot_c=hotspot, zones_complete=complete)
+        return ctl.update(t, max(temp, hotspot), 70, reading=reading)
+
+    def test_cpu_hotspot_waits_for_confirmed_heat_and_observes_gpu_response(self):
+        ctl = gov.Controller()
+        ctl.cap = 1900
+        for t in range(20):
+            self.cpu_sample(ctl, t, 86.1 if t % 4 == 1 else 84.7)
+        self.assertEqual(ctl.cap, 1900, "isolated CPU spikes should not ratchet the GPU down")
+        for t in range(20, 23):
+            self.cpu_sample(ctl, t, 86.1, 77)
+        self.assertEqual(ctl.cap, 1850)
+        for t in range(23, 101):
+            self.cpu_sample(ctl, t, 86.1, 75)
+        self.assertEqual(ctl.cap, 1850, "GPU cooled while the CPU plateaued")
+        self.cpu_sample(ctl, 101, 87.1)
+        self.assertLess(ctl.cap, 1850)
+        self.assertIn("EMERGENCY", self.cpu_sample(ctl, 102, 83, 88)[1])
+
+    def test_long_cpu_plateau_does_not_repeat_an_ineffective_cut(self):
+        ctl = gov.Controller()
+        ctl.cap = 1900
+        for t in range(400):
+            self.cpu_sample(ctl, t, (85.9, 86, 86.1, 86)[t % 4])
+        self.assertEqual(ctl.cap, 1850)
+        self.cpu_sample(ctl, 400, 86.6)
+        self.assertEqual(ctl.cap, 1800)
+
+    def test_probe_one_step_when_stable_and_back_off_if_it_reheats(self):
+        ctl = gov.Controller()
+        ctl.cap = 1600
+        for t in range(31):
+            self.cpu_sample(ctl, t, 84.9)
+        self.assertEqual(ctl.cap, 1650)
+        self.cpu_sample(ctl, 31, 86.2)
+        self.cpu_sample(ctl, 32, 86.2)
+        self.assertEqual(ctl.cap, 1600)
+        for t in range(33, 78):
+            self.cpu_sample(ctl, t, 84.7)
+        self.assertEqual(ctl.cap, 1600, "wait after an unsuccessful trial")
+
+    def test_do_not_retry_a_failed_step_until_the_load_cools(self):
+        ctl = gov.Controller()
+        ctl.cap = 2000
+        for t in range(98):
+            self.cpu_sample(ctl, t, 84.7 if t <= 30 else min(85.7, 84.7 + (t - 30) / 55))
+        self.assertEqual(ctl.cap, 2000)
+        for t in range(98, 301):
+            self.cpu_sample(ctl, t, 84.7)
+        self.assertEqual(ctl.cap, 2000)
+        for t in range(301, 381):
+            self.cpu_sample(ctl, t, 75)
+        self.assertEqual(ctl.cap, ctl.ceil)
+
+    def test_approaching_emergency_is_sampled_twice_per_second(self):
+        ctl = gov.Controller()
+        ctl.update(0, 85.5, 71)
+        self.assertEqual(ctl.prepare_sample(5, 87.2, 72), 0.5)
+        self.assertEqual(ctl.prepare_sample(5, 81, 89.1), 0.5)
+
+    def test_never_probe_on_a_hot_gpu_missing_zone_or_rising_temperature(self):
+        for why in ("gpu", "missing", "warming", "late jump", "gap"):
+            with self.subTest(why=why):
+                ctl = gov.Controller()
+                ctl.cap = 1600
+                for t in range(31):
+                    if why == "gap" and 10 <= t <= 20:
+                        continue
+                    b = 84.8
+                    if why == "warming":
+                        b = 83.4 + t / 20
+                    if why == "late jump":
+                        b = 82 if t < 30 else 85.7
+                    self.cpu_sample(ctl, t, b, 84.6 if why == "gpu" else 75, why != "missing")
+                self.assertLessEqual(ctl.cap, 1600)
+
+    def test_labelled_zones_and_unknown_hotspots(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for i, (name, value) in enumerate([("TGPU", 75100), ("TSOC", 85900), ("TS1P", 85900),
+                                                ("TS0E", 70000), ("TS1E", 70700), ("TS0P", 81000),
+                                                ("TUNC", 77000), ("AUX", 88900)]):
+                zone = root / f"thermal_zone{i}"
+                (zone / "device").mkdir(parents=True)
+                (zone / "temp").write_text(str(value))
+                (zone / "device/path").write_text("\\_TZ_." + name + "\n")
+            reading = gov.thermal_reading(root)
+            self.assertEqual(reading["cpu_c"], 85.9)
+            self.assertEqual(reading["soc_c"], 85.9)
+            self.assertEqual(reading["gpu_hotspot_c"], 75.1)
+            self.assertEqual(reading["board_c"], 88.9)
+            self.assertEqual(reading["hottest"], ["AUX"])
+            self.assertTrue(reading["zones_complete"])
+            (zone / "device/path").unlink()
+            self.assertEqual(gov.thermal_reading(root)["board_c"], 88.9)
+            (zone / "temp").write_text("unavailable")
+            reading = gov.thermal_reading(root)
+            self.assertEqual(reading["hottest"], ["TS1P", "TSOC"])
+            self.assertFalse(reading["zones_complete"])
+
+    def test_fast_sampling_does_not_mean_cutting_every_second(self):
+        ctl = gov.Controller()
+        changes = []
+        for t, temp in enumerate([85.2, 85.6, 85.7, 85.8, 85.9, 86.0, 86.1]):
+            self.assertEqual(ctl.prepare_sample(5, temp, 74), 1)
+            if ctl.update(t, temp, 74):
+                changes.append(t)
+        self.assertEqual(changes, [1, 6])
+        # A fast rise near the limit must not wait for the next ordinary cut.
+        self.assertEqual(ctl.update(7, 87.4, 75)[0], 2118)
+        self.assertEqual(ctl.update(8, 88, 75)[0], 1918)
+
+    def test_small_oscillations_do_not_ratchet_frequency_to_the_floor(self):
+        ctl = gov.Controller()
+        ctl.cap = 1900
+        for t in range(25):
+            b = (85.9, 86.0, 86.1, 86.0)[t % 4]
+            ctl.prepare_sample(5, b, 70)
+            ctl.update(t, b, 70)
+        self.assertGreaterEqual(ctl.cap, 1850)
+
     def test_adaptive_sampling(self):
         ctl = gov.Controller()
         ctl.update(0, 71, 61)

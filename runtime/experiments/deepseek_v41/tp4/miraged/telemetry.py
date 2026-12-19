@@ -184,10 +184,12 @@ class HostDeriver:
             put(dst, g.get(src))
 
         gov = sample.get("governor")
+        self.governor = gov if isinstance(gov, dict) else None
         if isinstance(gov, dict):
-            self.governor = gov
-            put("governor/cap_mhz", gov.get("cap_mhz"))
-            put("governor/board_c", gov.get("board_c"))
+            if not gov.get("dry_run") and gov.get("lock_ok") is not False:
+                put("governor/cap_mhz", gov.get("cap_mhz"))
+            for field in ("board_c", "cpu_c", "soc_c", "gpu_hotspot_c"):
+                put(f"governor/{field}", gov.get(field))
 
         temps = sample.get("temps") or {}
         zones = [float(v) for k, v in temps.items() if k.startswith("zone")]
@@ -701,13 +703,25 @@ def evaluate_alerts(
         live_board_c = (h.get("temps") or {}).get("board_max_c")
         gov_board_c = None if gov_stale else gov.get("board_c")
         board_c = gov_board_c if gov_board_c is not None else live_board_c
-        if board_c is not None and float(board_c) >= 85.0:
-            alerts.append({"severity": "crit", "what": f"{name} board temp {float(board_c):.1f}C >= 85C", "host": name})
-        elif board_c is not None and float(board_c) >= 80.0:
-            alerts.append({"severity": "warn", "what": f"{name} board temp {float(board_c):.1f}C", "host": name})
-        cap = None if gov_stale else gov.get("cap_mhz")
-        if cap is not None and int(cap) < 2000:
-            alerts.append({"severity": "warn", "what": f"{name} thermal governor throttling ({cap} MHz)", "host": name})
+        # Keep the conservative legacy alarm when the governor cannot confirm
+        # the zone set, thresholds or successful clock lock.
+        lock_failed = not gov_stale and gov.get("lock_ok") is False
+        effective = not gov_stale and not lock_failed and not gov.get("dry_run")
+        labelled = effective and gov.get("zones_complete") and gov_board_c is not None
+        limit = min(88.0, float(gov.get("emerg_board") or 85)) if labelled else 85.0
+        if board_c is not None and float(board_c) >= min(80.0, limit):
+            critical = float(board_c) >= limit
+            label = "热区峰值 " + "/".join(gov.get("hottest") or []) if labelled else "board temp"
+            what = f"{name} {label} {float(board_c):.1f}C"
+            if critical:
+                what += f" >= {limit:g}C"
+            alerts.append({"severity": "crit" if critical else "warn", "what": what, "host": name})
+        if lock_failed:
+            alerts.append({"severity": "crit", "what": f"{name} clock lock failed", "host": name})
+        cap = gov.get("cap_mhz") if effective else None
+        if cap is not None and int(cap) < min(2000, int(gov.get("ceil_mhz") or 2418)):
+            message = "温控上限" if labelled else "thermal governor throttling"
+            alerts.append({"severity": "warn", "what": f"{name} {message} ({cap} MHz)", "host": name})
         avail = (h.get("mem") or {}).get("available_gib")
         if avail is not None and float(avail) < mem_crit_gib:
             alerts.append({"severity": "crit", "what": f"{name} low MemAvailable {float(avail):.1f} GiB", "host": name})

@@ -482,7 +482,8 @@
 
     const hostCards = (ov.hosts || []).map((node) => {
       const gpu = node.gpu || {};
-      const gov = node.governor || {};
+      const staleGov = Number(node.governor?.age_s || 0) + Number(node.age_s || 0) > 120;
+      const gov = staleGov || !node.online ? {} : node.governor || {};
       const cpu = node.cpu || {};
       const mem = node.mem || {};
       const disk = node.disk || {};
@@ -497,10 +498,27 @@
       if (node.gpu_lock && node.gpu_lock.locked) {
         alertChips.push(`<span class="pill warn">gpu.lock 已锁定</span>`);
       }
-      const isThrottling = (gov.reason && !["nominal", "ok", "none"].includes(String(gov.reason).toLowerCase())) ||
-        (gov.cap_mhz && gov.ceil_mhz && Number(gov.cap_mhz) < Number(gov.ceil_mhz));
-      if (isThrottling) {
-        alertChips.push(`<span class="pill warn">限频: ${esc(gov.reason || `${gov.cap_mhz} MHz`)}</span>`);
+      const zones = gov.hottest || [];
+      const zoneLabels = { TS0E: "CPU", TS1E: "CPU", TS0P: "CPU", TS1P: "CPU", TSOC: "SoC", TGPU: "GPU", TUNC: "Uncore" };
+      const sources = [...new Set(zones.map(z => zoneLabels[z] || "其他"))];
+      if (zones.length) {
+        const label = sources.length <= 2 ? sources.join(" / ") : `${zones.length} 个热区`;
+        alertChips.push(`<span class="pill" title="${esc(zones.join(" / "))}">最高温 · ${esc(label)}</span>`);
+      }
+      const peak = gov.board_c ?? temps.board_max_c;
+      if (staleGov && node.online) {
+        alertChips.push('<span class="pill warn">温控数据过期</span>');
+      } else if (gov.dry_run) {
+        alertChips.push('<span class="pill">温控模拟</span>');
+      } else if (gov.lock_ok === false) {
+        alertChips.push('<span class="pill err">锁频失败</span>');
+      } else if (gov.cap_mhz > 0 && Number(gov.cap_mhz) < Number(gov.ceil_mhz)) {
+        const label = gov.hold_s > 0 ? "保护中" : gov.trial_active ? "试升" : "温控上限";
+        const tip = gov.reason ? `上次调整 · ${gov.reason}` : "";
+        alertChips.push(`<span class="pill warn" title="${esc(tip)}">${label} ${fmtNum(gov.cap_mhz, 0)} MHz</span>`);
+      }
+      if (gov.zones_complete === false) {
+        alertChips.push('<span class="pill warn">热区读数不全</span>');
       }
       return `
         <div class="card">
@@ -509,7 +527,9 @@
             <span class="pill ${node.online ? "ok" : "err"}">${node.online ? "在线" : "离线"}</span>
           </div>
           <div class="node-metrics">
-            <div class="node-metric"><div class="nm-label">GPU / 主板</div><div class="nm-val">${fmtNum(gpu.temp_c, 0)}° / ${fmtNum(gov.board_c ?? temps.board_max_c, 0)}°C</div></div>
+            <div class="node-metric"><div class="nm-label">CPU 峰值 / SoC</div><div class="nm-val">${fmtNum(gov.cpu_c)}° / ${fmtNum(gov.soc_c)}°C</div></div>
+            <div class="node-metric"><div class="nm-label">GPU / GPU 热点</div><div class="nm-val">${fmtNum(gpu.temp_c, 0)}° / ${fmtNum(gov.gpu_hotspot_c)}°C</div></div>
+            <div class="node-metric"><div class="nm-label">最高热区</div><div class="nm-val">${fmtNum(peak)}°C</div></div>
             <div class="node-metric"><div class="nm-label">SM 频率</div><div class="nm-val">${fmtNum(gpu.sm_mhz, 0)} MHz</div></div>
             <div class="node-metric"><div class="nm-label">GPU 功耗</div><div class="nm-val">${fmtNum(gpu.power_w, 0)} W</div></div>
             <div class="node-metric"><div class="nm-label">CPU 负载</div><div class="nm-val">${fmtNum(cpu.util_pct, 0)}% · ${fmtNum(cpu.load1, 2)}</div></div>
@@ -534,7 +554,7 @@
 
     const chartCards = [
       { id: "chart-temp", title: "GPU 温度 (°C)" },
-      { id: "chart-board", title: "主板温度 (°C)" },
+      { id: "chart-board", title: "最高热区温度 (°C)" },
       { id: "chart-mem", title: "可用内存 (GiB)" },
       { id: "chart-power", title: "GPU 功耗 (W)" },
       ...(state.showAllCharts ? [

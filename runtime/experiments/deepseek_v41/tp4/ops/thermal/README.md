@@ -1,19 +1,24 @@
 # Mirage thermal governor
 
-Each DGX Spark runs the same `mirage-thermal-governor.service`. Each host sets its GPU
-clock from local sensor readings. There is no model or process list. The clock limit
-can affect sustained prefill speed. The board temperature goal is 89°C or lower.
-Brief spikes between samples remain possible.
+Each Spark uses local sensors to control GPU clocks. The operating goal is to keep
+the hottest ACPI zone at or below 89°C. Brief spikes between samples remain possible.
+The legacy `board_c` and `--target-board` refer to the maximum of **all** ACPI zones.
+The [NVIDIA zone names](https://docs.nvidia.com/dgx/dgx-spark/hardware.html#thermal-management)
+come from `device/path`. CPU peak is the maximum of TS0E, TS0P, TS1E and TS1P.
+TSOC is the SoC package, TGPU is the GPU hotspot and TUNC covers the uncore.
+A CPU peak can coincide with TSOC. The hottest sensor alone cannot identify the heat source.
 
 | Setting | Default behavior |
 |---|---|
 | Ceiling / floor | 2418 / 1400 MHz |
-| Sampling | Every 5 s when cool. Every second while capped, at 80°C on either sensor, after a board rise of 2°C per reading, or on a missed board reading. |
-| Early response | Trim 100 MHz per hot sample down to 2000 MHz at 85.5°C and rising, or at 86°C. At or below 2000 MHz trim another 50 MHz if still rising at or above 86°C. |
-| 30 s averages | Targets of 86°C board and 85°C GPU. Trim 50 MHz at the target or 100 MHz at 2°C above it. Raise by 50 MHz when cool by 3°C. |
-| Sustained cooling | When both sensors stay at least 6°C below target, raise by 50, 100, 150 then 200 MHz per 10 s. A rebound or a missing sample resets the step. Emergency holds take priority. |
-| Emergency | At 88°C board or 90°C GPU, cut at least 200 MHz down to the floor and cap at 2000 MHz. Hold off on raises for 60 s. |
-| Sensor failure | After 30 s without either temperature, cap at 2000 MHz. Service exit restores the ceiling. |
+| Sampling | 5 s when cool, 1 s when warm or capped, 0.5 s within 1°C of emergency. Ordinary cuts have a separate 4.5 s cooldown. |
+| Early cuts | Above 2000 MHz, trim up to 100 MHz at 85.5°C and rising, or at 86°C. Below that clock, cut 50 MHz at 86°C and require a further 0.3°C rise for repeated early cuts. Rapid warming near the limit bypasses the cooldown. |
+| CPU peaks | Confirm a brief CPU peak on a second sample when both GPU sensors have at least 3°C headroom. If peak and GPU hotspot stay within 0.3°C of the last cut or cool, avoid repeated cuts below 86.5°C. |
+| 30 s averages | ACPI target 86°C, GPU target 85°C. Lower the limit for sustained heat, raise 50 MHz if both averages and current readings are cool by 3°C. |
+| Trial recovery | In a complete CPU-led window with GPU headroom, peak at most 85°C and no rise over 0.2°C between the first and last thirds, try 50 MHz. If heat forces a cut, wait 60 s and remember the lower ceiling until normal cooling. |
+| Sustained cooling | When both readings stay 6°C below target, raise by 50, 100, 150 then 200 MHz per 10 s. |
+| Emergency | At 88°C on any ACPI zone or 90°C on the GPU, immediately cut at least 200 MHz down to the floor and cap at 2000 MHz. Hold off on raises for 60 s. |
+| Sensor failure | Incomplete readings block recovery. After 30 s cap at 2000 MHz. Failed clock writes are reported and retried. |
 
 ## Operate
 
@@ -21,10 +26,10 @@ Brief spikes between samples remain possible.
     journalctl -u mirage-thermal-governor -f        # every cap change, with the temperatures that caused it
     sudo cat /run/mirage-thermal-governor.json      # current cap / temperatures (for the monitor)
 
-Settings: `/etc/default/mirage-thermal-governor`, one line `GOVERNOR_ARGS="..."`, then `systemctl restart`.
-`--dry-run` decides and logs without touching the clock; `--ceil 2000` holds a fixed lower clock (use this, not a
-manual `nvidia-smi -lgc`, for timing comparisons: the journal then shows whether the clock stayed constant).
-Remove: `systemctl disable --now mirage-thermal-governor` (the 2418 MHz lock is restored), delete the unit,
+Settings are read from `/etc/default/mirage-thermal-governor`, with `GOVERNOR_ARGS="..."`. Restart only when idle and cool because the unit restores the ceiling on exit.
+Use `--dry-run` to log decisions without controlling the GPU. A simulation writes no state unless given a separate `--state-file`.
+Use `--ceil 2000` during fixed-clock comparisons so the journal records any further throttling.
+To remove the service, run `systemctl disable --now mirage-thermal-governor` (the 2418 MHz lock is restored), delete the unit,
 `/usr/local/sbin/mirage-thermal-governor.py` and the settings file.
 
 ## Earlier measurements with the original governor (2026-11-20)
