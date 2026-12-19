@@ -106,3 +106,82 @@ def test_cli_preserves_each_result_on_transport_failure(monkeypatch, capsys):
     assert report["identity"]["weights"] == "fixture"
     assert report["context_arm"] == "resume"
     assert all(not row["passed"] and "TimeoutError" in row["turns"][0]["error"] for row in report["rows"].values())
+
+
+def test_read_plan_act_are_separate_scores_with_the_exact_same_history():
+    base = study.job_cases(3)
+    probes = study.decision_cases(3)
+    for state, target in [("finished 73", "done"), ("queued", "delta"),
+                          ("missing", "backup"), ("split", "east,west")]:
+        act = study.request("test", "plain", base[state])
+        for phase, answer in (("read", state), ("plan", target)):
+            task = probes[f"{phase}/{state}"]
+            req = study.request("test", "plain", task)
+            assert req["messages"][2:] == act["messages"][2:]
+            assert req["tools"] == act["tools"]
+            assert not task.required
+            assert study.replay(lambda _: response(text=answer), "test", "plain", task)["passed"]
+            assert not study.replay(lambda _: response(("fresh", "inspect_job", {"job": "delta"})),
+                                    "test", "plain", task)["passed"]
+    for phase in ("read", "plan"):
+        assert len({probes[f"{phase}/{state}"].goal for state in base}) == 1
+
+
+def test_late_diagnostic_preserves_the_whole_original_workflow_as_a_prefix():
+    original = study.job_cases(3)
+    for probe, case in study.decision_cases(3, late=True).items():
+        phase, state = probe.split("/")
+        before = study.request("test", "plain", original[state])
+        after = study.request("test", "plain", case)
+        assert after["messages"][:-1] == before["messages"]
+        question = after["messages"][-1]
+        assert question == {"role": "user", "content": study.decision_cases(3)[probe].goal}
+        assert before["tools"] == after["tools"]
+
+
+def test_cross_model_cli_runs_only_requested_controls(monkeypatch, capsys):
+    import sys
+    from scripts import verify_inference as vi
+
+    transmitted = []
+
+    class Reply:
+        status = 200
+
+        def read(self):
+            return json.dumps(response(text="queued")).encode()
+
+    monkeypatch.setattr(vi.http.client.HTTPConnection, "getresponse", lambda *_: Reply())
+    monkeypatch.setattr(vi.http.client.HTTPConnection, "request",
+                        lambda self, verb, path, body, headers: transmitted.append(json.loads(body)))
+    for family in ("kimi", "ergo", "deepseek", "glm"):
+        flags = {"kimi": ["--draft", "off"], "deepseek": ["--no-prefix-cache"]}.get(family, [])
+        monkeypatch.setattr(sys, "argv", [
+            "verify_inference.py", "history", "--base", "http://127.0.0.1", "--model", "fixture",
+            "--family", family, "--recipe", "test", "--weights", "fixture", "--template", "reference",
+            "--context-arm", "plain", "--suite", "late", *flags])
+        assert vi.main() == 1
+        report = json.loads(capsys.readouterr().out)
+        assert report["family"] == family and report["rows"]["read/queued"]["passed"]
+        assert len(transmitted) == 8
+        for q in transmitted:
+            assert ("reasoning_effort" in q) == (family != "ergo")
+            assert q.get("speculative") is (False if family == "kimi" else None)
+            assert q.get("prefix_cache") is (False if family == "deepseek" else None)
+        transmitted.clear()
+
+
+def test_freshness_changes_only_old_or_current_numbers_and_keeps_identical_plan():
+    import dataclasses
+
+    cases = study.freshness_cases()
+    original = study.transfer_cases()["joined"]
+    assert cases["baseline"] == original
+    assert cases["older"].answer == "62"
+    assert cases["newer"].answer == cases["both"].answer == "77"
+    assert cases["older"].past[-2:] == original.past[-2:]
+    assert cases["newer"].past[:-2] == original.past[:-2]
+    assert cases["both"].past == cases["older"].past[:-2] + cases["newer"].past[-2:]
+    assert cases["only-current"].past == original.past[-2:]
+    for case in cases.values():
+        assert dataclasses.replace(case, past=original.past, answer="62") == original

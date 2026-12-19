@@ -4,7 +4,7 @@ from __future__ import annotations
 import http.client
 import json
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 if __package__:
     from . import verify_inference as vi
@@ -22,6 +22,7 @@ class Case:
     required: list[list[tuple[str, str, str]]]
     answer: str
     id_prefix: str = "job_"
+    follow_up: str = ""
 
 
 def job_cases(cycles):
@@ -49,6 +50,22 @@ def job_cases(cycles):
 
 JOB = {"inspect_job": ("job", "Return build status or final test count for a job.")}
 JOB_DECISION = "I will look up the requested build job."
+
+
+def decision_cases(cycles, *, late=False):
+    """Vary the requested report, keeping the tool declaration and all prior events fixed."""
+    read = ("Read the existing observations. Return exactly the most recent tool result for delta, "
+            "including any number. Do not make any tool calls.")
+    plan = ("Report the next action without executing it. If delta is queued, the next job is delta. "
+            "If missing, use backup. If split, use east and west together. If finished, the task is done. "
+            "Only output the next job name(s) separated by commas without spaces, or done. Do not call tools.")
+    probes = {}
+    for state, case in job_cases(cycles).items():
+        next_jobs = ",".join(job for _, job, _ in case.required[0]) if case.required else "done"
+        for phase, question, answer in (("read", read, state), ("plan", plan, next_jobs)):
+            probes[phase + "/" + state] = replace(case, goal=case.goal if late else question,
+                                                 follow_up=question if late else "", required=[], answer=answer)
+    return probes
 
 
 def order_cases():
@@ -115,6 +132,20 @@ def transfer_cases():
     }
 
 
+def freshness_cases():
+    """Independently vary old and current readings without changing paths or instructions."""
+    base = transfer_cases()["joined"]
+    old = {"summary/a": "passed=16", "summary/b": "passed=25"}
+    new = {"summary/c": "passed=23", "summary/d": "passed=54"}
+
+    def variant(values, answer):
+        past = [[(tool, path, values.get(path, result)) for tool, path, result in step] for step in base.past]
+        return replace(base, past=past, answer=answer)
+
+    return {"baseline": base, "older": variant(old, "62"), "newer": variant(new, "77"),
+            "both": variant({**old, **new}, "77"), "only-current": replace(base, past=base.past[-2:])}
+
+
 def request(model, arm, case):
     tools = []
     for name, (key, description) in case.tools.items():
@@ -145,6 +176,8 @@ def request(model, arm, case):
             history[2:last] = vi.synthetic_batch(history[2:last], False)
     elif arm != "plain":
         raise ValueError("unknown history control")
+    if case.follow_up:
+        history.append(dict(role="user", content=case.follow_up))
     return dict(model=model, temperature=0, max_tokens=512, stream=False, reasoning_effort="high",
                 chat_template_kwargs=dict(enable_thinking=True), tools=tools, messages=history)
 

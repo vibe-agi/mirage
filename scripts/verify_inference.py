@@ -559,8 +559,10 @@ def main():
     agent.add_argument("--swap-stations", action="store_true", help="swap the old station pairs in --cycles, keeping station 5 fixed")
     agent.add_argument("--omit-thinking-history", action="store_true", help="negative control for --progress")
     agent.add_argument("--recovery-context", action="store_true", help="replay the matching client notice")
-    history = sub.add_parser("history", parents=[cap], help="score synthetic Kimi Chat histories, without executing calls")
-    history.add_argument("--suite", required=True, choices=("jobs3", "jobs8", "order", "transfer"))
+    history = sub.add_parser("history", parents=[cap], help="score synthetic Chat histories without executing calls")
+    history.add_argument("--suite", required=True, choices=("jobs1", "jobs3", "jobs8", "order", "transfer",
+                                                          "audit", "late", "freshness"))
+    history.add_argument("--no-prefix-cache", action="store_true", help="explicit dgpp cold control")
     history.add_argument("--context-arm", required=True, choices=("plain", "batch", "resume", "handoff", "journal"))
     cap = sub.add_parser("record", parents=[cap])
     cap.add_argument("--sample", action="store_true", help="also observe dgpp sampled prefix logprobs")
@@ -595,18 +597,41 @@ def main():
     if (args.family == "glm" or args.op in ("feedback", "history") or any(identity.values())) and not all(identity.values()):
         ap.error("specify --recipe, --weights and --template together to distinguish model variants")
     if args.op == "history":
-        if args.family != "kimi" or args.draft or args.cached:
-            ap.error("history uses Kimi Chat with server draft and cache defaults")
+        if args.family != "kimi" and args.context_arm != "plain":
+            ap.error("only use the original history outside Kimi")
+        if args.suite in ("audit", "late") and args.context_arm != "plain":
+            ap.error("the decision probes require the original history")
+        if args.draft and args.family != "kimi":
+            ap.error("per-request draft control requires Kimi")
+        if args.cached and args.no_prefix_cache:
+            ap.error("choose one cache setting")
+        if (args.cached or args.no_prefix_cache) and args.family not in ("ergo", "deepseek"):
+            ap.error("per-request prefix cache control requires dgpp")
         if __package__:
             from . import verify_tool_history as study
         else:
             import verify_tool_history as study
-        fixtures = {"jobs3": lambda: study.job_cases(3), "jobs8": lambda: study.job_cases(8),
-                    "order": study.order_cases, "transfer": study.transfer_cases}
-        rows = {name: study.replay(post, args.model, args.context_arm, case)
+        fixtures = {"jobs1": lambda: study.job_cases(1), "jobs3": lambda: study.job_cases(3),
+                    "jobs8": lambda: study.job_cases(8), "audit": lambda: study.decision_cases(3),
+                    "late": lambda: study.decision_cases(3, late=True),
+                    "order": study.order_cases, "transfer": study.transfer_cases, "freshness": study.freshness_cases}
+        controls = {}
+        if args.draft:
+            controls["speculative"] = args.draft == "on"
+        if args.cached or args.no_prefix_cache:
+            controls["prefix_cache"] = args.cached
+
+        def submit(req):
+            body = dict(req, **controls)
+            if args.family == "ergo":
+                body.pop("reasoning_effort", None)
+            return post(body)
+
+        rows = {name: study.replay(submit, args.model, args.context_arm, case)
                 for name, case in fixtures[args.suite]().items()}
         passed = all(row["passed"] for row in rows.values())
-        print(json.dumps(dict(identity=identity, model=args.model, suite=args.suite, context_arm=args.context_arm,
+        print(json.dumps(dict(identity=identity, model=args.model, family=args.family, controls=controls,
+                              suite=args.suite, context_arm=args.context_arm,
                               rows=rows, passed=passed), ensure_ascii=False, allow_nan=False))
         return 0 if passed else 1
     if args.op == "feedback":
