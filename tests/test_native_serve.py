@@ -431,6 +431,19 @@ def test_cycle_replay_exposes_the_served_budget_and_effort(family):
     assert (report["client"]["max_tokens"], report["client"]["effort"]) == (512, effort)
 
 
+def test_cycle_control_changes_the_demonstration_but_not_the_goal_or_last_result():
+    probe = runpy.run_path(str(ROOT / "scripts/verify_inference.py"))
+    first = probe["feedback_cases"](cycles=3)
+    other = probe["feedback_cases"](cycles=3, swap_stations=True)
+    for key, (task, prior, expected) in first.items():
+        instruction, swapped, answer = other[key]
+        assert (instruction, swapped[-1], answer) == (task, prior[-1], expected)
+        assert [station for station, _ in swapped[:4]] == [(3, 4), 1, 2, 5]
+        assert [station for station, _ in prior[:4]] == [(1, 2), 3, 4, 5]
+    with pytest.raises(ValueError):
+        probe["feedback_cases"](swap_stations=True)
+
+
 def test_inference_comparison_requires_task_and_distribution_evidence():
     probe = runpy.run_path(str(ROOT / "scripts/verify_inference.py"))
     compare = probe["compare"]

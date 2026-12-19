@@ -167,8 +167,10 @@ PROGRESS_CASES = {
 }
 
 
-def feedback_cases(progress=False, cycles=0):
+def feedback_cases(progress=False, cycles=0, swap_stations=False):
     if not cycles:
+        if swap_stations:
+            raise ValueError("swapping stations requires --cycles")
         return PROGRESS_CASES if progress else FEEDBACK_CASES
     if not 1 <= cycles <= 128 or progress:
         raise ValueError("use 1..128 cycles without --progress")
@@ -177,7 +179,8 @@ def feedback_cases(progress=False, cycles=0):
             "若为 pending，下一步只能再查一次 5 号站。")
     # A two-call batch followed by three single decisions. Only the final
     # observation changes between the paired probes.
-    prefix = [((1, 2), "seen"), (3, "seen"), (4, "seen")]
+    a, b, c, d = (3, 4, 1, 2) if swap_stations else (1, 2, 3, 4)
+    prefix = [((a, b), "seen"), (c, "seen"), (d, "seen")]
     prior = (prefix + [(5, "pending")]) * (cycles - 1) + prefix
     return {
         "cycle_ready": (task, prior + [(5, "ready")], [(None, "done")]),
@@ -198,7 +201,7 @@ def feedback_turn_ok(turn, station, messages_api):
 
 def feedback(post, model, family, *, messages_api=False, cached=False, draft=None,
              require_initial_tool=False, initial_system=False, recovery_context=None, progress=False,
-             omit_thinking_history=False, cycles=0, archive_rows=0):
+             omit_thinking_history=False, cycles=0, archive_rows=0, swap_stations=False):
     def observation(cid, station, state):
         text = {"error": f"Error: station {station} does not exist.", "pending": "pending",
                 "seen": f"ready: {20 + station}",
@@ -224,7 +227,7 @@ def feedback(post, model, family, *, messages_api=False, cached=False, draft=Non
         raise ValueError("cycle probes require unassisted complete histories")
     if archive_rows and (not cycles or archive_rows < 0):
         raise ValueError("archive rows require a positive count and --cycles")
-    cases = feedback_cases(progress, cycles)
+    cases = feedback_cases(progress, cycles, swap_stations)
     if cycles:
         params["max_tokens"] = 512
     if cycles and family != "ergo":
@@ -318,7 +321,7 @@ def feedback(post, model, family, *, messages_api=False, cached=False, draft=Non
     if progress:
         client["omit_thinking_history"] = omit_thinking_history
     if cycles:
-        client.update(cycles=cycles, archive_rows=archive_rows, max_tokens=params["max_tokens"],
+        client.update(cycles=cycles, archive_rows=archive_rows, swap_stations=swap_stations, max_tokens=params["max_tokens"],
                       effort=params.get("reasoning_effort", (params.get("output_config") or {}).get("effort")))
     return dict(model=model, family=family, messages_api=messages_api, progress=progress,
                 cached=cached if not messages_api and family in ("ergo", "deepseek") else None, draft=draft,
@@ -331,7 +334,7 @@ def compare_feedback(a, b):
             raise ValueError(f"feedback {field} differs")
     if a.get("progress", False) != b.get("progress", False):
         raise ValueError("feedback suite differs")
-    cases = feedback_cases(a.get("progress"), a["client"].get("cycles", 0))
+    cases = feedback_cases(a.get("progress"), a["client"].get("cycles", 0), a["client"].get("swap_stations", False))
     for report in (a, b):
         if [row["name"] for row in report["rows"]] != list(cases):
             raise ValueError("missing or reordered feedback cases")
@@ -435,6 +438,7 @@ def main():
     agent.add_argument("--progress", action="store_true", help="probe repeated successful ready and pending observations")
     agent.add_argument("--cycles", type=int, help="replay 1..128 four-step sequences with paired terminal/wait outcomes")
     agent.add_argument("--archive-rows", type=int, default=0, help="prepend deterministic context to --cycles")
+    agent.add_argument("--swap-stations", action="store_true", help="swap the old station pairs in --cycles, keeping station 5 fixed")
     agent.add_argument("--omit-thinking-history", action="store_true", help="negative control for --progress")
     agent.add_argument("--recovery-context", action="store_true", help="replay the matching client notice")
     cap = sub.add_parser("record", parents=[cap])
@@ -470,6 +474,8 @@ def main():
     if (args.family == "glm" or args.op == "feedback" or any(identity.values())) and not all(identity.values()):
         ap.error("specify --recipe, --weights and --template together to distinguish model variants")
     if args.op == "feedback":
+        if args.swap_stations and not args.cycles:
+            ap.error("--swap-stations requires --cycles")
         if args.archive_rows and (args.archive_rows < 0 or not args.cycles):
             ap.error("--archive-rows requires a positive count and --cycles")
         if args.cycles is not None and (not 1 <= args.cycles <= 128 or args.progress or
@@ -488,7 +494,7 @@ def main():
         result = feedback(post, args.model, args.family, messages_api=args.messages_api, cached=args.cached,
                           initial_system=args.initial_system, require_initial_tool=args.require_initial_tool,
                           recovery_context=notice, progress=args.progress, omit_thinking_history=args.omit_thinking_history,
-                          cycles=args.cycles or 0, archive_rows=args.archive_rows,
+                          cycles=args.cycles or 0, archive_rows=args.archive_rows, swap_stations=args.swap_stations,
                           draft=None if args.draft is None else args.draft == "on")
         result["identity"] = identity
         print(json.dumps(result, ensure_ascii=False, allow_nan=False))

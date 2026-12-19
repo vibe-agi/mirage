@@ -235,6 +235,8 @@ python3 scripts/verify_inference.py feedback --base "$BASE" --key-file "$KEY_FIL
   --weights "$WEIGHTS" --template "$TEMPLATE" --initial-system --cycles 3 --draft off
 ```
 
+在同一命令上增加 `--swap-stations`，复测保持任务和最终观察不变、只交换前四个站点的对照组。
+
 | 配方 | 1 个周期 | 3 个周期 | 12 个周期 |
 |---|---|---|---|
 | Kimi V2 JANGT | 2/2 | 1/2 | 1/2 |
