@@ -561,9 +561,10 @@ def main():
     agent.add_argument("--recovery-context", action="store_true", help="replay the matching client notice")
     history = sub.add_parser("history", parents=[cap], help="score synthetic Chat histories without executing calls")
     history.add_argument("--suite", required=True, choices=("jobs1", "jobs3", "jobs8", "order", "transfer",
-                                                          "audit", "late", "freshness"))
+                                                          "audit", "late", "freshness", "revisit"))
     history.add_argument("--no-prefix-cache", action="store_true", help="explicit dgpp cold control")
-    history.add_argument("--context-arm", required=True, choices=("plain", "batch", "resume", "handoff", "journal"))
+    history.add_argument("--context-arm", required=True, choices=("plain", "batch", "resume", "handoff", "journal",
+                                                                 "feedback", "neutral"))
     cap = sub.add_parser("record", parents=[cap])
     cap.add_argument("--sample", action="store_true", help="also observe dgpp sampled prefix logprobs")
     diff = sub.add_parser("compare")
@@ -597,6 +598,11 @@ def main():
     if (args.family == "glm" or args.op in ("feedback", "history") or any(identity.values())) and not all(identity.values()):
         ap.error("specify --recipe, --weights and --template together to distinguish model variants")
     if args.op == "history":
+        if args.suite == "revisit":
+            if args.family != "kimi" or args.context_arm not in ("plain", "feedback", "neutral"):
+                ap.error("revisit uses Kimi with plain, feedback or neutral history")
+        elif args.context_arm in ("feedback", "neutral"):
+            ap.error("use the revisit suite for feedback or neutral controls")
         if args.family != "kimi" and args.context_arm != "plain":
             ap.error("only use the original history outside Kimi")
         if args.suite in ("audit", "late") and args.context_arm != "plain":
@@ -614,7 +620,8 @@ def main():
         fixtures = {"jobs1": lambda: study.job_cases(1), "jobs3": lambda: study.job_cases(3),
                     "jobs8": lambda: study.job_cases(8), "audit": lambda: study.decision_cases(3),
                     "late": lambda: study.decision_cases(3, late=True),
-                    "order": study.order_cases, "transfer": study.transfer_cases, "freshness": study.freshness_cases}
+                    "order": study.order_cases, "transfer": study.transfer_cases,
+                    "freshness": study.freshness_cases, "revisit": study.freshness_cases}
         controls = {}
         if args.draft:
             controls["speculative"] = args.draft == "on"
@@ -627,7 +634,8 @@ def main():
                 body.pop("reasoning_effort", None)
             return post(body)
 
-        rows = {name: study.replay(submit, args.model, args.context_arm, case)
+        replay = study.replay_reads if args.suite == "revisit" else study.replay
+        rows = {name: replay(submit, args.model, args.context_arm, case)
                 for name, case in fixtures[args.suite]().items()}
         passed = all(row["passed"] for row in rows.values())
         print(json.dumps(dict(identity=identity, model=args.model, family=args.family, controls=controls,

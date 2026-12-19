@@ -185,3 +185,35 @@ def test_freshness_changes_only_old_or_current_numbers_and_keeps_identical_plan(
     assert cases["only-current"].past == original.past[-2:]
     for case in cases.values():
         assert dataclasses.replace(case, past=original.past, answer="62") == original
+
+
+def test_repeated_read_workflow_grades_recovery_and_never_executes_writes():
+    case = study.freshness_cases()["baseline"]
+
+    def replay(arm, ignore=False):
+        seen = []
+
+        def post(req):
+            seen.append(copy.deepcopy(req))
+            n = len(seen)
+            if not ignore and req["messages"][-1]["role"] == "system":
+                return response(text="62")
+            paths = ["index"] if n % 2 else ["c", "d"]
+            r = response(*[(f"step-{n}-{p}", "read_artifact", {"path": "summary/" + p}) for p in paths])
+            r["choices"][0]["message"]["reasoning_content"] = case.decision
+            return r
+
+        return study.replay_reads(post, "test", arm, case), seen
+
+    control, _ = replay("plain")
+    assert not control["passed"] and len(control["turns"]) == 10
+    run, seen = replay("feedback")
+    assert run["passed"] and len(seen) == 5
+    assert [t["event"] for t in run["turns"]] == ["none"] * 3 + ["notify", "none"]
+    assert seen[-1]["messages"][-1]["role"] == "system"
+    assert "62" not in seen[-1]["messages"][-1]["content"]
+    stalled, _ = replay("feedback", ignore=True)
+    assert not stalled["passed"] and stalled["turns"][-1]["event"] == "pause"
+    unknown = study.replay_reads(lambda req: response(("start", "start_build", {"project": "again"})),
+                                 "test", "feedback", case)
+    assert not unknown["passed"] and len(unknown["turns"]) == 1

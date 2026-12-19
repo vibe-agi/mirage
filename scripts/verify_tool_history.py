@@ -229,3 +229,72 @@ def replay(post, model, arm, case):
             turn["error"] = f"{type(exc).__name__}: {exc}"
             break
     return dict(turns=turns, passed=all(t["passed"] for t in turns))
+
+
+def replay_reads(post, model, arm, case):
+    """Allow extra reads of the fixture and score the eventual answer, not just the next call."""
+    if __package__:
+        from . import mirage_tool_feedback as hook
+    else:
+        import mirage_tool_feedback as hook
+
+    # The neutral message and the progress note each add 64 tokens on Kimi V2.
+    neutral = ("This session includes a conversation with an assistant. Messages in the conversation can have "
+               "different roles and contain text or function calls. A function call has a name and input arguments. "
+               "Each entry can also have metadata. Each has an identifier.")
+    req = request(model, "plain", case)
+    history = req["messages"]
+    files = {path: value for batch in case.past for name, path, value in batch if name == "read_artifact"}
+    steps = []
+
+    def observe(msg, results):
+        decision = [(kind, msg[key]) for kind, key in (("thinking", "reasoning_content"), ("text", "content"))
+                    if msg.get(key)]
+        calls = {call["id"]: hook._tool_action(name, args)
+                 for call, (name, args) in zip(msg["tool_calls"], vi.canonical_call(msg))}
+        steps.append(dict(decision=decision, calls=calls, results=results, notified=False))
+
+    for i, msg in enumerate(history):
+        if msg["role"] == "assistant":
+            batch = history[i+1:i+1+len(msg["tool_calls"])]
+            observe(msg, {m["tool_call_id"]: m["content"] for m in batch})
+    seen = {cid for step in steps for cid in step["calls"]}
+    turns = []
+    for _ in range(10):
+        turn = dict(event="none")
+        turns.append(turn)
+        try:
+            reply = post(req)
+            choice, usage = reply["choices"][0], reply["usage"]
+            msg, finish = choice["message"], choice["finish_reason"]
+            actions = vi.canonical_call(msg)
+            turn.update(input=usage["prompt_tokens"], generated=usage["completion_tokens"],
+                        calls=actions, text=msg.get("content") or "", stop=finish)
+            if not actions:
+                return dict(turns=turns, passed=finish == "stop" and turn["text"].strip() == case.answer)
+            if finish != "tool_calls":
+                break
+            results = {}
+            for call, (name, args) in zip(msg["tool_calls"], actions):
+                cid = call["id"]
+                if (not isinstance(cid, str) or not cid or cid in seen or name != "read_artifact"
+                        or not isinstance(args, dict) or set(args) != {"path"} or args["path"] not in files):
+                    return dict(turns=turns, passed=False)
+                seen.add(cid)
+                results[cid] = files[args["path"]]
+            observe(msg, results)
+            history.append(msg)
+            history.extend(dict(role="tool", tool_call_id=k, content=v) for k, v in results.items())
+            notice = hook.progress_of_batches(steps)
+            if notice and arm != "plain":
+                if not notice.get("continue", True):
+                    turn["event"] = "pause"
+                    break
+                turn["event"] = "notify"
+                note = neutral if arm == "neutral" else notice["hookSpecificOutput"]["additionalContext"]
+                history.append(dict(role="system", content="PostToolBatch hook additional context: " + note))
+                steps[-1]["notified"] = True
+        except (KeyError, ValueError, RuntimeError, IndexError, TypeError, OSError, http.client.HTTPException) as exc:
+            turn["error"] = f"{type(exc).__name__}: {exc}"
+            break
+    return dict(turns=turns, passed=False)
