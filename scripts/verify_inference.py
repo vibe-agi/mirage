@@ -171,10 +171,40 @@ CONTEXT_ANCHOR = ("Previous tool calls record past attempts. Decide what remains
                   "result and the user's current request.")
 CONTEXT_NEUTRAL = ("This session records earlier tool calls. Each entry includes a tool name, "
                    "arguments and the associated result.")
-CONTEXT_ARMS = ("plain", "anchor", "neutral", "head", "old-status", "no-thought", "archive", "batch")
+CONTEXT_ARMS = ("plain", "anchor", "neutral", "head", "old-status", "no-thought", "archive", "batch",
+                "resume", "journal")
 
 
-def _synthetic_batch(events, messages_api):
+def resume_note(task):
+    """Synthetic client handoff. Only the fixture author supplies the active request."""
+    return ("Use the results above to continue the existing task from its current state.\n"
+            "Original request:\n" + task)
+
+
+def synthetic_journal(events):
+    """Simulate a read of the closed Chat fixture. Never use this on a live conversation."""
+    steps, thoughts = [], []
+    for event in events:
+        if event["role"] == "assistant":
+            action = dict(event)
+            thoughts.append(action.pop("reasoning_content"))
+            steps.append([action])
+        else:
+            steps[-1].append(event)
+    for action, *results in steps:
+        if [c["id"] for c in action["tool_calls"]] != [r["tool_call_id"] for r in results]:
+            raise ValueError("expected closed synthetic tool steps")
+
+    def pack(data):
+        return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+
+    read = dict(type="function", id="history", function=dict(name="read_history", arguments="{}"))
+    content = "Completed steps in chronological order. Calls within a step ran together.\n" + pack(steps)
+    return [dict(role="assistant", content=None, reasoning_content=pack(thoughts), tool_calls=[read]),
+            dict(role="tool", tool_call_id=read["id"], content=content)]
+
+
+def synthetic_batch(events, messages_api):
     """Group only the closed, generated fixture turns. Keep the original events for scoring."""
     if messages_api:
         blocks = [b for m in events for b in m["content"]]
@@ -272,8 +302,8 @@ def feedback(post, model, family, *, messages_api=False, cached=False, draft=Non
     rows = []
     if cycles and (require_initial_tool or recovery_context or omit_thinking_history):
         raise ValueError("cycle probes require unassisted complete histories")
-    if context_arm == "archive" and (messages_api or family != "kimi"):
-        raise ValueError("the synthetic execution_log is a Kimi Chat input control")
+    if context_arm in ("archive", "journal") and (messages_api or family != "kimi"):
+        raise ValueError("the synthetic history log is a Kimi Chat input control")
     if archive_rows and (not cycles or archive_rows < 0):
         raise ValueError("archive rows require a positive count and --cycles")
     cases = feedback_cases(progress, cycles, swap_stations, context_arm)
@@ -331,7 +361,10 @@ def feedback(post, model, family, *, messages_api=False, cached=False, draft=Non
             history.extend([previous, *results])
 
         if context_arm == "batch" and last_batch > begin:
-            history[begin:last_batch] = _synthetic_batch(history[begin:last_batch], messages_api)
+            history[begin:last_batch] = synthetic_batch(history[begin:last_batch], messages_api)
+        elif context_arm == "journal":
+            history[begin:] = synthetic_journal(history[begin:])
+            seen.add(history[-1]["tool_call_id"])
         elif context_arm == "archive" and last_batch > begin:
             # Synthetic experiment only. The record is untrusted tool data.
             # Freeze it before generation so follow-ups retain a stable prefix.
@@ -343,6 +376,12 @@ def feedback(post, model, family, *, messages_api=False, cached=False, draft=Non
         elif context_arm in ("neutral", "anchor"):
             content = CONTEXT_ANCHOR if context_arm == "anchor" else CONTEXT_NEUTRAL
             history.append(dict(role="system", content=content))
+        elif context_arm == "resume":
+            # Once at handoff. Preserve every original block and append subsequent turns normally.
+            if messages_api:
+                history[-1]["content"].append(dict(type="text", text=resume_note(task)))
+            else:
+                history.append(dict(role="user", content=resume_note(task)))
 
         # An explicit client intervention, scored separately from the unassisted model.
         if recovery_context and len(prior) >= 3 and len(set(prior)) == 1:
@@ -520,6 +559,9 @@ def main():
     agent.add_argument("--swap-stations", action="store_true", help="swap the old station pairs in --cycles, keeping station 5 fixed")
     agent.add_argument("--omit-thinking-history", action="store_true", help="negative control for --progress")
     agent.add_argument("--recovery-context", action="store_true", help="replay the matching client notice")
+    history = sub.add_parser("history", parents=[cap], help="score synthetic Kimi Chat histories, without executing calls")
+    history.add_argument("--suite", required=True, choices=("jobs3", "jobs8", "order", "transfer"))
+    history.add_argument("--context-arm", required=True, choices=("plain", "batch", "resume", "handoff", "journal"))
     cap = sub.add_parser("record", parents=[cap])
     cap.add_argument("--sample", action="store_true", help="also observe dgpp sampled prefix logprobs")
     diff = sub.add_parser("compare")
@@ -550,13 +592,28 @@ def main():
             conn.close()
 
     identity = dict(recipe=args.recipe, weights=args.weights, template=args.template)
-    if (args.family == "glm" or args.op == "feedback" or any(identity.values())) and not all(identity.values()):
+    if (args.family == "glm" or args.op in ("feedback", "history") or any(identity.values())) and not all(identity.values()):
         ap.error("specify --recipe, --weights and --template together to distinguish model variants")
+    if args.op == "history":
+        if args.family != "kimi" or args.draft or args.cached:
+            ap.error("history uses Kimi Chat with server draft and cache defaults")
+        if __package__:
+            from . import verify_tool_history as study
+        else:
+            import verify_tool_history as study
+        fixtures = {"jobs3": lambda: study.job_cases(3), "jobs8": lambda: study.job_cases(8),
+                    "order": study.order_cases, "transfer": study.transfer_cases}
+        rows = {name: study.replay(post, args.model, args.context_arm, case)
+                for name, case in fixtures[args.suite]().items()}
+        passed = all(row["passed"] for row in rows.values())
+        print(json.dumps(dict(identity=identity, model=args.model, suite=args.suite, context_arm=args.context_arm,
+                              rows=rows, passed=passed), ensure_ascii=False, allow_nan=False))
+        return 0 if passed else 1
     if args.op == "feedback":
         if args.context_arm and not args.cycles:
             ap.error("--context-arm requires --cycles")
-        if args.context_arm == "archive" and (args.messages_api or args.family != "kimi"):
-            ap.error("--context-arm archive requires Kimi Chat")
+        if args.context_arm in ("archive", "journal") and (args.messages_api or args.family != "kimi"):
+            ap.error("history log controls require Kimi Chat")
         if args.swap_stations and not args.cycles:
             ap.error("--swap-stations requires --cycles")
         if args.archive_rows and (args.archive_rows < 0 or not args.cycles):

@@ -506,6 +506,45 @@ def test_context_controls_preserve_task_and_check_parallel_results(messages):
     assert original[1] != changed[1]
 
 
+@pytest.mark.parametrize("messages_api", [False, True])
+def test_resume_keeps_each_tool_turn_and_only_quotes_the_live_request_once(messages_api):
+    probe = runpy.run_path(str(ROOT / "scripts/verify_inference.py"))
+
+    def capture(arm):
+        requests = []
+
+        def post(req, path):
+            requests.append(copy.deepcopy(req))
+            if messages_api:
+                call = dict(type="tool_use", id="fresh", name="get_reading", input={"station": 5})
+                return dict(content=[call], stop_reason="tool_use", usage=dict(input_tokens=1))
+            call = dict(id="fresh", function=dict(name="get_reading", arguments='{"station":5}'))
+            message = dict(role="assistant", content=None, tool_calls=[call])
+            return dict(choices=[dict(message=message, finish_reason="tool_calls")], usage=dict(prompt_tokens=1))
+
+        probe["feedback"](post, "fixture", "kimi", cycles=3, messages_api=messages_api,
+                          initial_system=True, archive_rows=2, context_arm=arm)
+        return requests
+
+    original, resumed = capture("plain"), capture("resume")
+    assert len(original) == len(resumed) == 7
+    goal = probe["feedback_cases"](cycles=3)["cycle_pending"][0]
+    for i, (before, after) in enumerate(zip(original, resumed)):
+        history = after["messages"]
+        if messages_api:
+            notes = [m["content"].pop() for m in history if m["role"] == "user"
+                     and isinstance(m["content"], list) and m["content"][-1]["type"] == "text"]
+        else:
+            notes = [m for m in history if m["role"] == "user"][1:]
+            history.remove(notes[0])
+        assert len(notes) == 1
+        note = notes[0]["content" if not messages_api else "text"]
+        assert "Archive" not in note and "ready: 42" not in note
+        assert after == before
+        if i in (1, 2):
+            assert note.endswith(goal)
+
+
 def test_context_record_round_trips_every_old_event_and_freezes_the_live_pair():
     import json
     probe = runpy.run_path(str(ROOT / "scripts/verify_inference.py"))
@@ -660,3 +699,41 @@ def test_inference_comparison_requires_task_and_distribution_evidence():
     assert not compare(base, base)["passed"]  # identical wrong answers
     with pytest.raises(ValueError):
         compare(base, {**base, "rows": []})
+
+
+def test_chronological_history_can_restore_each_step_without_showing_thoughts_to_tools():
+    import json
+
+    probe = runpy.run_path(str(ROOT / "scripts/verify_inference.py"))
+
+    def capture(arm):
+        out = []
+
+        def post(req, path):
+            out.append(copy.deepcopy(req["messages"]))
+            raise TimeoutError()
+
+        probe["feedback"](post, "fixture", "kimi", cycles=3, initial_system=True, context_arm=arm)
+        return out
+
+    original, candidate = capture("plain"), capture("journal")
+    assert len(original) == len(candidate) == 5
+    for source, snapshot in zip(original, candidate):
+        assert source[:2] == snapshot[:2]
+        decision, result = snapshot[2:]
+        read = decision["tool_calls"][0]
+        assert read["function"]["name"] == "read_history"
+        assert read["id"] == result["tool_call_id"]
+        assert result["role"] == "tool"
+        assert "reasoning_content" not in result["content"]
+        steps = json.loads(result["content"].split("\n", 1)[1])
+        thoughts = json.loads(decision["reasoning_content"])
+        restored = []
+        assert len(steps) == len(thoughts)
+        for group, thought in zip(steps, thoughts):
+            action, *responses = group
+            assert action["role"] == "assistant"
+            assert [c["id"] for c in action["tool_calls"]] == [r["tool_call_id"] for r in responses]
+            assert thought not in result["content"]
+            restored.extend([dict(action, reasoning_content=thought), *responses])
+        assert source[2:] == restored
