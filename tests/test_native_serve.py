@@ -444,6 +444,136 @@ def test_cycle_control_changes_the_demonstration_but_not_the_goal_or_last_result
         probe["feedback_cases"](swap_stations=True)
 
 
+@pytest.mark.parametrize("messages", [False, True])
+def test_context_controls_preserve_task_and_check_parallel_results(messages):
+    probe = runpy.run_path(str(ROOT / "scripts/verify_inference.py"))
+
+    def trial(arm, duplicate=False, wrong_answer=False):
+        inputs = []
+        first_actions = iter([(), (5,), (9,), (8, 7), (5,)])
+
+        def post(req, path):
+            inputs.append(copy.deepcopy(req))
+            last = req["messages"][-1]
+            if messages and last["role"] == "user":
+                followup = last["content"][0]["tool_use_id"].startswith("next")
+            else:
+                followup = last.get("tool_call_id", "").startswith("next")
+            stations = () if followup else next(first_actions)
+            answer = "0" if wrong_answer and followup else "42"
+            ids = ["next" if duplicate else f"next{i}" for i in range(len(stations))]
+            if messages:
+                content = [dict(type="tool_use", name="get_reading", input=dict(station=v), id=cid)
+                           for cid, v in zip(ids, stations)]
+                return dict(content=content or [dict(type="text", text=answer)], usage=dict(input_tokens=22),
+                            stop_reason="tool_use" if stations else "end_turn")
+            calls = [dict(id=cid, function=dict(name="get_reading", arguments='{"station":%d}' % v))
+                     for cid, v in zip(ids, stations)]
+            return dict(choices=[dict(message=dict(role="assistant", content="" if stations else answer, tool_calls=calls),
+                                      finish_reason="tool_calls" if stations else "stop")],
+                        usage=dict(prompt_tokens=22))
+
+        report = probe["feedback"](post, "fixture", "kimi", cycles=3, messages_api=messages,
+                                   initial_system=True, context_arm=arm)
+        return report, inputs
+
+    baseline, original = trial("plain")
+    assert len(original) == 9 and baseline["passed"]
+    parallel_results = original[6]["messages"]
+    batch = parallel_results[-1]["content"] if messages else parallel_results[-2:]
+    assert [(b.get("tool_use_id", b.get("tool_call_id")), b["content"]) for b in batch] == [
+        ("next0", "ready: 25"), ("next1", "ready: 17")]
+    assert not trial("plain", wrong_answer=True)[0]["passed"]
+    assert probe["compare"](baseline, baseline)["passed"]
+    for arm in ("anchor", "neutral"):
+        report, variant = trial(arm)
+        assert report["passed"]
+        for before, after in zip(original, variant):
+            offset = next(i for i, m in enumerate(after["messages"]) if i and m["role"] == "system")
+            extra = after["messages"].pop(offset)
+            assert extra["role"] == "system" and "42" not in extra["content"]
+            assert before == after
+        with pytest.raises(ValueError, match="client"):
+            probe["compare"](baseline, report)
+    assert not trial("plain", duplicate=True)[0]["passed"]
+    _, no_thought = trial("no-thought")
+    assert all("reasoning_content" not in m and "'thinking'" not in str(m["content"])
+               for m in no_thought[1]["messages"])
+    _, changed = trial("old-status")
+    for before, after in zip(original, changed):
+        assert before["messages"][-1] == after["messages"][-1]
+        assert before["messages"][0] == after["messages"][0]
+    assert original[1] != changed[1]
+
+
+def test_context_record_round_trips_every_old_event_and_freezes_the_live_pair():
+    import json
+    probe = runpy.run_path(str(ROOT / "scripts/verify_inference.py"))
+
+    def capture(arm):
+        requests = []
+
+        def post(req, path):
+            requests.append(copy.deepcopy(req["messages"]))
+            raise TimeoutError()
+
+        probe["feedback"](post, "fixture", "kimi", initial_system=True, cycles=3, context_arm=arm)
+        return requests
+
+    for original, variant in zip(capture("plain"), capture("archive")):
+        assert variant[:2] == original[:2]
+        assert variant[-2:] == original[-2:]
+        assert len(variant) == 5
+        log = variant[2]
+        assert log["role"] == "tool" and log["name"] == "execution_log"
+        assert json.loads(log["content"].split("\n", 1)[1]) == original[2:-2]
+    for family, messages in [("ergo", False), ("kimi", True)]:
+        with pytest.raises(ValueError):
+            probe["feedback"](None, "fixture", family, cycles=3, messages_api=messages, context_arm="archive")
+
+
+@pytest.mark.parametrize("messages", [False, True])
+def test_context_batch_retains_calls_results_and_private_thinking_in_order(messages):
+    probe = runpy.run_path(str(ROOT / "scripts/verify_inference.py"))
+
+    def inputs(arm):
+        captured = []
+
+        def post(req, path):
+            captured.append(req["messages"])
+            raise TimeoutError()
+
+        probe["feedback"](post, "fixture", "kimi", cycles=3, initial_system=True,
+                          context_arm=arm, messages_api=messages)
+        return captured
+
+    def trace(items):
+        calls, results, thoughts = [], [], []
+        for m in items:
+            if messages:
+                for b in m["content"]:
+                    if b["type"] == "thinking":
+                        thoughts.append(b["thinking"])
+                    elif b["type"] == "tool_use":
+                        calls.append(b)
+                    else:
+                        results.append(b)
+            elif m["role"] == "assistant":
+                calls.extend(m["tool_calls"])
+                thoughts.append(m["reasoning_content"])
+            else:
+                results.append(m)
+        return calls, results, "\n".join(thoughts)
+
+    first = 1 if messages else 2
+    plain, batched = inputs("plain"), inputs("batch")
+    assert len(batched) == len(plain) == 5
+    for a, b in zip(plain, batched):
+        assert a[:first] == b[:first] and a[-2:] == b[-2:]
+        assert trace(a[first:-2]) == trace(b[first:-2])
+        assert sum(m["role"] == "assistant" for m in b) == 2
+
+
 def test_inference_comparison_requires_task_and_distribution_evidence():
     probe = runpy.run_path(str(ROOT / "scripts/verify_inference.py"))
     compare = probe["compare"]

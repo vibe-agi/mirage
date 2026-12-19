@@ -3,11 +3,47 @@
 import hashlib
 import io
 import os
+from pathlib import Path
+import tempfile
 import unittest
 
 import numpy as np
 
 import verify_prefix_state as ref
+import verify_route_pair as pair
+
+
+class RoutePairTest(unittest.TestCase):
+    def test_matched_prefix_can_change_scores_before_the_winning_token_changes(self):
+        a = np.array([[2., 1., 0.], [0., 3., 2.]], dtype="<f4")
+        b = np.array([[2., 1.5, 0.], [0., 1., 2.]], dtype="<f4")
+        result = pair.compare_scores(a, b, [0, 1])
+        self.assertEqual(result["first_different_scores"], 0)
+        self.assertEqual(result["first_different_choice"], 1)
+        self.assertEqual(result["changed_choices"], 1)
+        self.assertGreater(result["mean_tv"], 0)
+        self.assertEqual(len(result["tv"]), 2)
+        self.assertAlmostEqual(result["mean_tv"], sum(result["tv"]) / 2)
+        self.assertEqual(pair.compare_scores(a, a, [0, 1])["mean_tv"], 0)
+        for invalid in (b[:-1], b * np.nan):
+            with self.assertRaises(ValueError):
+                pair.compare_scores(a, invalid, [0, 1])
+        with self.assertRaises(ValueError):
+            pair.compare_scores(a, b, [1, 0])
+
+    def test_rejects_partial_token_even_if_all_complete_ids_match(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "0.ids").write_bytes(bytes(4 * 1024 + 1))
+            with self.assertRaisesRegex(ValueError, "partial"):
+                pair.compare_capture(root, root, 0)
+
+    def test_dsa_is_compared_after_dequantizing_each_block(self):
+        u = np.array([0, 1, 0x38, 0xb8, 0x7e, 0xfe], dtype="u1")
+        np.testing.assert_array_equal(pair.decode_fp8(u), [0, 1 / 512, 1, -1, 448, -448])
+        with self.assertRaises(ValueError):
+            pair.decode_fp8(np.array([127], dtype="u1"))
+        self.assertEqual([pair.owned_rows(321, r) for r in range(4)], [128, 65, 64, 64])
 
 
 @unittest.skipUnless(os.environ.get("K31_REFERENCE"), "set K31_REFERENCE and supply the upstream tokenizer")

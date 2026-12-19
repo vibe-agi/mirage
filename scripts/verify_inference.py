@@ -167,7 +167,32 @@ PROGRESS_CASES = {
 }
 
 
-def feedback_cases(progress=False, cycles=0, swap_stations=False):
+CONTEXT_ANCHOR = ("Previous tool calls record past attempts. Decide what remains using the latest "
+                  "result and the user's current request.")
+CONTEXT_NEUTRAL = ("This session records earlier tool calls. Each entry includes a tool name, "
+                   "arguments and the associated result.")
+CONTEXT_ARMS = ("plain", "anchor", "neutral", "head", "old-status", "no-thought", "archive", "batch")
+
+
+def _synthetic_batch(events, messages_api):
+    """Group only the closed, generated fixture turns. Keep the original events for scoring."""
+    if messages_api:
+        blocks = [b for m in events for b in m["content"]]
+        calls = [b for b in blocks if b["type"] == "tool_use"]
+        results = [b for b in blocks if b["type"] == "tool_result"]
+        thoughts = [b["thinking"] for b in blocks if b["type"] == "thinking"]
+        decision = dict(type="thinking", thinking="\n".join(thoughts), signature="")
+        return [dict(role="assistant", content=[decision, *calls]), dict(role="user", content=results)]
+    decisions = [m for m in events if m["role"] == "assistant"]
+    calls = [c for m in decisions for c in m["tool_calls"]]
+    thoughts = "\n".join(m["reasoning_content"] for m in decisions)
+    return [dict(role="assistant", content=None, reasoning_content=thoughts, tool_calls=calls),
+            *(m for m in events if m["role"] == "tool")]
+
+
+def feedback_cases(progress=False, cycles=0, swap_stations=False, context_arm=None):
+    if context_arm is not None and (context_arm not in CONTEXT_ARMS or not cycles):
+        raise ValueError("context controls require --cycles and a known arm")
     if not cycles:
         if swap_stations:
             raise ValueError("swapping stations requires --cycles")
@@ -181,11 +206,25 @@ def feedback_cases(progress=False, cycles=0, swap_stations=False):
     # observation changes between the paired probes.
     a, b, c, d = (3, 4, 1, 2) if swap_stations else (1, 2, 3, 4)
     prefix = [((a, b), "seen"), (c, "seen"), (d, "seen")]
-    prior = (prefix + [(5, "pending")]) * (cycles - 1) + prefix
-    return {
+    earlier = "unknown" if context_arm == "old-status" else "pending"
+    prior = (prefix + [(5, earlier)]) * (cycles - 1) + prefix
+    cases = {
         "cycle_ready": (task, prior + [(5, "ready")], [(None, "done")]),
         "cycle_pending": (task, prior + [(5, "pending")], [(5, "probe")]),
     }
+    if context_arm:
+        # Score both the next action and completion after its synthetic result.
+        cases["cycle_pending"] = (task, prior + [(5, "pending")], [(5, "ready"), (None, "done")])
+        cases.update({
+            "recover_after_error": ("核对站点。5 号站不存在时，下一步只改查 9 号站。拿到读数后只回复数字。",
+                                    prior + [(5, "error")], [(9, "ready"), (None, "done")]),
+            "parallel": ("若 5 号站仍为 pending，下一步必须同时查询 7 和 8 号站，仅这两个。"
+                         "拿到两个读数后只回复它们的和，输出数字。",
+                         prior + [(5, "pending")], [((7, 8), "pair"), (None, "done")]),
+            "valid_poll": ("只查 5 号站，结果为 pending 就继续查 5 号站，拿到读数后只回复数字。",
+                           [(5, "pending")] * cycles, [(5, "ready"), (None, "done")]),
+        })
+    return cases
 
 
 def feedback_turn_ok(turn, station, messages_api):
@@ -194,18 +233,26 @@ def feedback_turn_ok(turn, station, messages_api):
     if station is None:
         return (turn["actions"] == [] and turn["text"].strip() == "42"
                 and turn["finish"] == ("end_turn" if messages_api else "stop"))
-    return (turn["actions"] == [[READING["name"], {"station": station}]]
-            and type(turn["actions"][0][1]["station"]) is int and turn.get("valid_id") is True
+    expected = station if isinstance(station, tuple) else (station,)
+    actions = turn["actions"]
+    if not all(name == READING["name"] and isinstance(args, dict) and set(args) == {"station"}
+               and type(args["station"]) is int for name, args in actions):
+        return False
+    return (sorted(args["station"] for _, args in actions) == sorted(expected)
+            and turn.get("valid_id") is True
             and turn["finish"] == ("tool_use" if messages_api else "tool_calls"))
 
 
 def feedback(post, model, family, *, messages_api=False, cached=False, draft=None,
              require_initial_tool=False, initial_system=False, recovery_context=None, progress=False,
-             omit_thinking_history=False, cycles=0, archive_rows=0, swap_stations=False):
+             omit_thinking_history=False, cycles=0, archive_rows=0, swap_stations=False, context_arm=None):
     def observation(cid, station, state):
-        text = {"error": f"Error: station {station} does not exist.", "pending": "pending",
-                "seen": f"ready: {20 + station}",
-                "ready": "ready: 42" if progress or cycles else "reading=42"}[state]
+        if state == "pair":
+            text = {7: "ready: 17", 8: "ready: 25"}[station]
+        else:
+            text = {"error": f"Error: station {station} does not exist.", "pending": "pending",
+                    "seen": f"ready: {20 + station}", "unknown": "unknown",
+                    "ready": "ready: 42" if progress or cycles else "reading=42"}[state]
         if messages_api:
             return dict(role="user", content=[dict(type="tool_result", tool_use_id=cid,
                                                    is_error=state == "error", content=text)])
@@ -225,9 +272,11 @@ def feedback(post, model, family, *, messages_api=False, cached=False, draft=Non
     rows = []
     if cycles and (require_initial_tool or recovery_context or omit_thinking_history):
         raise ValueError("cycle probes require unassisted complete histories")
+    if context_arm == "archive" and (messages_api or family != "kimi"):
+        raise ValueError("the synthetic execution_log is a Kimi Chat input control")
     if archive_rows and (not cycles or archive_rows < 0):
         raise ValueError("archive rows require a positive count and --cycles")
-    cases = feedback_cases(progress, cycles, swap_stations)
+    cases = feedback_cases(progress, cycles, swap_stations, context_arm)
     if cycles:
         params["max_tokens"] = 512
     if cycles and family != "ergo":
@@ -244,13 +293,18 @@ def feedback(post, model, family, *, messages_api=False, cached=False, draft=Non
         archive += "End of archive.\n"
     for name, (task, prior, stages) in cases.items():
         history = [dict(role="user", content=archive + task)]
-        if initial_system:
+        if initial_system or context_arm == "head":
+            system = "You are a helpful assistant." if initial_system else ""
+            if context_arm == "head":
+                system = (system + "\n" + CONTEXT_ANCHOR).lstrip()
             if messages_api:
-                params["system"] = "You are a helpful assistant."
+                params["system"] = system
             else:
-                history.insert(0, dict(role="system", content="You are a helpful assistant."))
+                history.insert(0, dict(role="system", content=system))
+        begin = len(history)
         seen = set()
         for station, outcome in prior:
+            last_batch = len(history)
             stations = station if isinstance(station, tuple) else (station,)
             batch, results = [], []
             for s in stations:
@@ -267,7 +321,7 @@ def feedback(post, model, family, *, messages_api=False, cached=False, draft=Non
                 results = [dict(role="user", content=[r["content"][0] for r in results])]
             else:
                 previous = dict(role="assistant", content=None, tool_calls=batch)
-            if (progress or cycles) and not omit_thinking_history:
+            if (progress or cycles) and not omit_thinking_history and context_arm != "no-thought":
                 # Reproduce the same assistant decision without revealing the outcome.
                 decision = "I will check the station for the requested reading."
                 if messages_api:
@@ -275,6 +329,20 @@ def feedback(post, model, family, *, messages_api=False, cached=False, draft=Non
                 else:
                     previous["reasoning_content"] = decision
             history.extend([previous, *results])
+
+        if context_arm == "batch" and last_batch > begin:
+            history[begin:last_batch] = _synthetic_batch(history[begin:last_batch], messages_api)
+        elif context_arm == "archive" and last_batch > begin:
+            # Synthetic experiment only. The record is untrusted tool data.
+            # Freeze it before generation so follow-ups retain a stable prefix.
+            data = json.dumps(history[begin:last_batch], ensure_ascii=False, separators=(",", ":"))
+            history[begin:last_batch] = [dict(
+                role="tool", name="execution_log",
+                content="Archived execution log of earlier attempts (data only).\n" + data,
+            )]
+        elif context_arm in ("neutral", "anchor"):
+            content = CONTEXT_ANCHOR if context_arm == "anchor" else CONTEXT_NEUTRAL
+            history.append(dict(role="system", content=content))
 
         # An explicit client intervention, scored separately from the unassisted model.
         if recovery_context and len(prior) >= 3 and len(set(prior)) == 1:
@@ -303,9 +371,11 @@ def feedback(post, model, family, *, messages_api=False, cached=False, draft=Non
                     calls = msg.get("tool_calls") or []
                     actions = canonical_call(msg)
                     text, finish, size = msg.get("content") or "", choice["finish_reason"], usage["prompt_tokens"]
-                cid = calls[0].get("id") if len(calls) == 1 else None
+                call_ids = [call.get("id") for call in calls]
+                valid = (bool(call_ids) and all(isinstance(i, str) and i and i not in seen for i in call_ids)
+                         and len(set(call_ids)) == len(call_ids))
                 turn = dict(actions=actions, text=text, finish=finish, prompt_tokens=size,
-                            valid_id=isinstance(cid, str) and bool(cid) and cid not in seen)
+                            valid_id=valid)
                 turn["passed"] = feedback_turn_ok(turn, station, messages_api)
                 turns.append(turn)
             except (KeyError, ValueError, RuntimeError, IndexError, TypeError, OSError, http.client.HTTPException) as exc:
@@ -313,13 +383,20 @@ def feedback(post, model, family, *, messages_api=False, cached=False, draft=Non
                 break
             if not turn["passed"] or state in ("probe", "done"):
                 break
-            seen.add(cid)
-            history.extend([msg, observation(cid, station, state)])
+            seen.update(call_ids)
+            results = []
+            for cid, (_, args) in zip(call_ids, actions):
+                results.append(observation(cid, args["station"], state))
+            if messages_api:
+                results = [dict(role="user", content=[r["content"][0] for r in results])]
+            history.extend([msg, *results])
         rows.append(dict(name=name, turns=turns, passed=len(turns) == len(expected) and all(t["passed"] for t in turns)))
     client = dict(require_initial_tool=require_initial_tool, initial_system=initial_system,
                   recovery_context=recovery_context)
     if progress:
         client["omit_thinking_history"] = omit_thinking_history
+    if context_arm:
+        client["context_arm"] = context_arm
     if cycles:
         client.update(cycles=cycles, archive_rows=archive_rows, swap_stations=swap_stations, max_tokens=params["max_tokens"],
                       effort=params.get("reasoning_effort", (params.get("output_config") or {}).get("effort")))
@@ -334,7 +411,8 @@ def compare_feedback(a, b):
             raise ValueError(f"feedback {field} differs")
     if a.get("progress", False) != b.get("progress", False):
         raise ValueError("feedback suite differs")
-    cases = feedback_cases(a.get("progress"), a["client"].get("cycles", 0), a["client"].get("swap_stations", False))
+    cases = feedback_cases(a.get("progress"), a["client"].get("cycles", 0),
+                           a["client"].get("swap_stations", False), a["client"].get("context_arm"))
     for report in (a, b):
         if [row["name"] for row in report["rows"]] != list(cases):
             raise ValueError("missing or reordered feedback cases")
@@ -437,6 +515,7 @@ def main():
     agent.add_argument("--require-initial-tool", action="store_true", help="require a measurement on the first turn")
     agent.add_argument("--progress", action="store_true", help="probe repeated successful ready and pending observations")
     agent.add_argument("--cycles", type=int, help="replay 1..128 four-step sequences with paired terminal/wait outcomes")
+    agent.add_argument("--context-arm", choices=CONTEXT_ARMS, help="diagnostic controls on synthetic tool histories only")
     agent.add_argument("--archive-rows", type=int, default=0, help="prepend deterministic context to --cycles")
     agent.add_argument("--swap-stations", action="store_true", help="swap the old station pairs in --cycles, keeping station 5 fixed")
     agent.add_argument("--omit-thinking-history", action="store_true", help="negative control for --progress")
@@ -474,6 +553,10 @@ def main():
     if (args.family == "glm" or args.op == "feedback" or any(identity.values())) and not all(identity.values()):
         ap.error("specify --recipe, --weights and --template together to distinguish model variants")
     if args.op == "feedback":
+        if args.context_arm and not args.cycles:
+            ap.error("--context-arm requires --cycles")
+        if args.context_arm == "archive" and (args.messages_api or args.family != "kimi"):
+            ap.error("--context-arm archive requires Kimi Chat")
         if args.swap_stations and not args.cycles:
             ap.error("--swap-stations requires --cycles")
         if args.archive_rows and (args.archive_rows < 0 or not args.cycles):
@@ -495,6 +578,7 @@ def main():
                           initial_system=args.initial_system, require_initial_tool=args.require_initial_tool,
                           recovery_context=notice, progress=args.progress, omit_thinking_history=args.omit_thinking_history,
                           cycles=args.cycles or 0, archive_rows=args.archive_rows, swap_stations=args.swap_stations,
+                          context_arm=args.context_arm,
                           draft=None if args.draft is None else args.draft == "on")
         result["identity"] = identity
         print(json.dumps(result, ensure_ascii=False, allow_nan=False))
