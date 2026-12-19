@@ -590,6 +590,26 @@ class Checks(unittest.TestCase):
                     r.push(tok)
             self.assertEqual(r.calls, 0)
 
+    def test_historical_result_name_and_index_are_independent(self):
+        calls = [
+            {"id": key, "function": {"name": key, "arguments": '{"ids":[1,2],"n":1e2}'}}
+            for key in ("first", "second")
+        ]
+        messages = [
+            {"role": "assistant", "content": "", "tool_calls": calls},
+            {"role": "tool", "tool_call_id": "second", "content": "ok"},
+        ]
+        prompt = Prompt(self.tok, {"messages": messages})
+        rendered = bytes(i for i in prompt.ids if i < 256)
+        self.assertIn(b'role="tool" tool="second" index="1"', rendered)
+        self.assertIn(b"[1,2]", rendered)
+        self.assertIn(b"1e2", rendered)
+        self.assertNotIn("tool", messages[1])
+        for invalid in ('{"a": 2}junk', '{"a": 2,}', '{"a": NaN}', '[]', []):
+            calls[0]["function"]["arguments"] = invalid
+            with self.subTest(invalid=invalid), self.assertRaises((ValueError, TypeError)):
+                Prompt(self.tok, {"messages": messages})
+
     def test_developer_and_tool_prefix(self):
         tools = [
             {"type": "function", "function": {"name": v}} for v in ("first", "other")

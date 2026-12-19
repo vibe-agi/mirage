@@ -31,7 +31,7 @@ class Shard:
             self.start = n + 8
             self.header = json.loads(f.read(n))
 
-    def tensor(self, key):
+    def tensor(self, key, rows=None):
         item = self.header[self.prefix + key]
         typ = {
             "F32": "<f4",
@@ -45,6 +45,8 @@ class Shard:
         a = np.memmap(
             self.path, dtype=typ, mode="r", offset=off, shape=tuple(item["shape"])
         )
+        if rows is not None:
+            a = a[rows]
         if typ == "<u2":
             return (a.astype("<u4") << 16).view("<f4")
         return a

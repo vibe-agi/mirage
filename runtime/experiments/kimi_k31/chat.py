@@ -21,15 +21,21 @@ def reject_constant(value):
 
 
 def tool_results(group, previous):
-    by_id = {c["id"]: i for i, c in enumerate(previous) if c.get("id")}
+    by_id = {}
+    for i, call in enumerate(previous):
+        if call.get("id") is not None:
+            by_id.setdefault(str(call["id"]), i)
     rows = list(group)
-    indices = [by_id.get(msg.get("tool_call_id")) for msg in rows]
+    ids = (msg.get("tool_call_id", msg.get("id")) for msg in rows)
+    indices = [by_id.get(str(cid)) if cid is not None else None for cid in ids]
     used = {i for i in indices if i is not None}
     if len(used) != sum(i is not None for i in indices):
         raise ValueError("duplicate tool result")
-    unused = (i for i in range(len(rows) + len(previous)) if i not in used)
-    pairs = [(next(unused) if i is None else i, msg) for i, msg in zip(indices, rows)]
-    return sorted(pairs, key=lambda x: x[0])
+    if None in indices:
+        return rows
+    # Call IDs determine the name and order. XTML numbers the results that
+    # actually exist, even when only a subset of parallel calls has returned.
+    return [dict(msg, tool=previous[i]["function"]["name"]) for i, msg in sorted(zip(indices, rows))]
 
 
 def compact(obj):
@@ -48,6 +54,40 @@ def arg_type(x):
         dict: "object",
         type(None): "null",
     }[type(x)]
+
+
+def arguments(obj):
+    """Preserve the literal spelling of non-string values in OpenAI history."""
+    if obj is None or obj == "":
+        return
+    if isinstance(obj, dict):
+        for name, value in obj.items():
+            text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, allow_nan=False)
+            yield name, arg_type(value), text
+        return
+    if not isinstance(obj, str):
+        raise TypeError("expected object for tool arguments")
+    decoder = json.JSONDecoder(parse_constant=reject_constant)
+    whitespace = re.compile(r"[ \t\r\n]*")
+    pos = whitespace.match(obj).end()
+    if not obj.startswith("{", pos):
+        raise ValueError("expected JSON object for tool arguments")
+    pos = whitespace.match(obj, pos + 1).end()
+    if not obj.startswith("}", pos):
+        while True:
+            name, end = decoder.raw_decode(obj, pos)
+            pos = whitespace.match(obj, end).end()
+            if not isinstance(name, str) or not obj.startswith(":", pos):
+                raise ValueError("invalid tool argument key")
+            start = whitespace.match(obj, pos + 1).end()
+            value, end = decoder.raw_decode(obj, start)
+            yield name, arg_type(value), value if isinstance(value, str) else obj[start:end]
+            pos = whitespace.match(obj, end).end()
+            if not obj.startswith(",", pos):
+                break
+            pos = whitespace.match(obj, pos + 1).end()
+    if not obj.startswith("}", pos) or whitespace.match(obj, pos + 1).end() != len(obj):
+        raise ValueError("invalid tool argument object")
 
 
 def escape(value):
@@ -96,23 +136,34 @@ class Prompt:
         if not isinstance(messages, list) or not messages:
             raise ValueError("messages must be a nonempty list")
         prev = []
+        result_index = 0
         leading = True
         for role, group in itertools.groupby(messages, key=lambda msg: msg["role"]):
             if role == "developer":
                 role = "system"
             if role == "tool":
-                indexed = tool_results(group, prev)
-            else:
-                indexed = enumerate(group)
-            for index, msg in indexed:
+                group = tool_results(group, prev)
+            for msg in group:
+                if role == "system" and msg.get("tools"):
+                    self.system(
+                        "tool-declare",
+                        "## New Tools Available\n"
+                        "The system dynamically extends the toolset via lazy-loading.\n"
+                        "You have access to all existing and extended tools.\n"
+                        "Here are the specs for the extended tools.\n\n"
+                        "```json\n" + compact(msg["tools"]) + "\n```",
+                        mark=False,
+                    )
+                    continue
                 attrs = {"role": role}
                 if role == "tool":
                     name = msg.get("tool") or msg.get("name")
-                    if index < len(prev):
-                        name = prev[index]["function"]["name"]
+                    if not name and result_index < len(prev):
+                        name = prev[result_index]["function"]["name"]
                     if not name:
                         raise ValueError("tool result without a matching function")
-                    attrs.update(tool=name, index=index + 1)
+                    result_index += 1
+                    attrs.update(tool=name, index=result_index)
                 elif role not in ("assistant", "system", "user"):
                     raise ValueError("invalid message role")
                 elif msg.get("name"):
@@ -120,6 +171,7 @@ class Prompt:
                 self.open("message", **attrs)
                 if role == "assistant":
                     prev = msg.get("tool_calls") or []
+                    result_index = 0
                     if self.thinking:
                         self.open("think")
                         self.text(
@@ -149,12 +201,12 @@ class Prompt:
         if fmt.get("type") in ("json_object", "json_schema"):
             kind = fmt["type"]
             body = f"The system is invoked with `response_format={kind}`.\nYour response must be raw JSON data without markdown code blocks ("
-            body += "````json`) or any additional formatting."
+            body += "```json) or any additional formatting."
             if kind == "json_schema":
                 schema = fmt["json_schema"]
                 body += (
                     "\nThe JSON data must match the following schema:\n```json\n"
-                    + compact(schema.get("schema", schema))
+                    + compact(schema.get("schema", schema.get("json_schema", schema)))
                     + "\n```"
                 )
             self.system("response-format", body)
@@ -212,42 +264,39 @@ class Prompt:
         self.close("message")
         self.ids.append(END)
 
-    def system(self, kind, body):
+    def system(self, kind, body, *, mark=True):
         self.open("message", role="system", type=kind)
         self.text(body)
         self.end()
-        if kind in ("tool-declare", "thinking-effort"):
+        if mark and kind in ("tool-declare", "thinking-effort"):
             self.marks.append(len(self.ids))
 
     def content(self, value):
         if isinstance(value, str):
             self.text(value)
         elif value is not None:
+            run = []
             for part in value:
                 if part["type"] in ("image", "image_url"):
+                    if run:
+                        self.text("".join(run))
+                        run.clear()
                     self.ids.extend(self.images.add(part, self.tokenizer))
                 elif part["type"] in ("text", "input_text"):
-                    self.text(part["text"])
+                    run.append(part["text"])
                 else:
                     raise ValueError("unsupported content block")
+            if run:
+                self.text("".join(run))
 
     def calls(self, calls):
         self.open("tools")
         for j, call in enumerate(calls, 1):
             fn = call["function"]
             self.open("call", tool=fn["name"], index=j)
-            args = fn.get("arguments") or {}
-            if isinstance(args, str):
-                args = json.loads(args, parse_constant=reject_constant)
-            if not isinstance(args, dict):
-                raise TypeError("expected object for tool arguments")
-            for name, value in args.items():
-                self.open("argument", key=name, type=arg_type(value))
-                self.text(
-                    value
-                    if isinstance(value, str)
-                    else json.dumps(value, ensure_ascii=False, allow_nan=False)
-                )
+            for name, kind, value in arguments(fn.get("arguments")):
+                self.open("argument", key=name, type=kind)
+                self.text(value)
                 self.close("argument")
             self.close("call")
         self.close("tools")
