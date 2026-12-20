@@ -62,6 +62,26 @@ class Model(unittest.TestCase):
 
 
 class Governor(unittest.TestCase):
+    def test_half_second_jitter_near_emergency_does_not_bypass_cooldown(self):
+        ctl = gov.Controller()
+        ctl.cap = 2000
+        for i, b in enumerate((86.4, 87.3, 87.4, 87.5, 87.2, 87.3, 87.2, 87.4, 87.3, 87.5)):
+            ctl.prepare_sample(5, b, 74)
+            self.cpu_sample(ctl, i / 2, b, 79)
+        self.assertEqual(ctl.cap, 1900)
+        # A real further climb and an emergency must still act without waiting.
+        self.assertEqual(self.cpu_sample(ctl, 5, 87.7, 79)[0], 1850)
+        self.assertEqual(self.cpu_sample(ctl, 5.5, 88, 79)[0], 1650)
+        self.assertEqual(ctl.hold_until, 65.5)
+
+    def test_rapid_rebound_to_same_temperature_is_not_a_new_rise(self):
+        ctl = gov.Controller()
+        ctl.cap = 2000
+        for i, b in enumerate((85.2, 86.8, 86.2, 86.8, 86.2, 86.8)):
+            self.cpu_sample(ctl, i, b, 77)
+        self.assertEqual(ctl.cap, 1950)
+        self.assertEqual(ctl.update(6, 86.8, 90)[0], 1750)
+
     def test_failed_clock_write_is_visible_and_retried(self):
         reading = dict(board_c=75.0, cpu_c=75.0, gpu_hotspot_c=72.0, zones_complete=True)
         with tempfile.TemporaryDirectory() as root:

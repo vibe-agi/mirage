@@ -51,6 +51,8 @@ UPSTREAM_TIMEOUT_S = 1800.0            # 30 min (supports deep 1M-context prefil
 SSE_KEEPALIVE_S = 15.0                 # Emit keepalive & check client disconnect every 15s during silence
 STREAM_PROGRESS_S = 60.0              # Parsed Anthropic events during long translated prefills
 _LOOP_GUARD_ENABLED = os.environ.get("MIRAGE_LOOP_GUARD", "1").strip().lower() not in ("0", "false", "off", "no")
+_LOOP_ERROR = ("reasoning_loop: Mirage interrupted repetitive model reasoning. "
+               "Discard this partial response and retry from a clean turn.")
 
 _HOP_BY_HOP = frozenset({
     "accept-encoding",
@@ -276,6 +278,8 @@ class _StreamMetricsTracker:
         self.hit_length_limit = False
         self.timings: dict[str, Any] | None = None
         self.loop_guard_reason: str | None = None
+        self._response_part: tuple | None = None
+        self.response_sequence = 0
         self.saw_done: bool = False
         self._ended_with_blank: bool = True
         self.stream_error: str | None = None
@@ -403,6 +407,19 @@ class _StreamMetricsTracker:
             return
 
         # --- OpenAI /v1/responses SSE ---
+        if self.endpoint == "/v1/responses" and self._guard is not None:
+            if type(obj.get("sequence_number")) is int:
+                self.response_sequence = obj["sequence_number"] + 1
+            # Don't join separate items, summary parts or reasoning blocks
+            # into a false cycle, even if they arrive in one network read.
+            if ev_type in ("response.reasoning_summary_text.delta", "response.reasoning_text.delta"):
+                part = (ev_type, obj.get("item_id"), obj.get("output_index"),
+                        obj.get("content_index"), obj.get("summary_index"))
+                if part != self._response_part:
+                    self._guard.reset_block()
+                    self._response_part = part
+            elif ev_type and self._response_part is not None:
+                self._response_part = None
         if ev_type in (
             "response.output_text.delta",
             "response.reasoning_summary_text.delta",
@@ -814,6 +831,32 @@ class GatewayState:
         self._wall = wall_clock
         self._lock = threading.Lock()
         self._in_flight: dict[str, dict[str, Any]] = {}
+        self._loop_fallbacks: dict[bytes, float] = {}
+
+    def loop_fallback(self, tenant_id: str, recipe_id: str, session: str, body: dict[str, Any] | None,
+                      *, record: bool = False) -> bool:
+        """Recognize immediate non-streaming retries of a failed Claude Code stream."""
+        if not session or not body:
+            return False
+        if not record:
+            with self._lock:
+                if not self._loop_fallbacks or max(self._loop_fallbacks.values()) <= self._perf():
+                    return False
+        # Retain only a digest. Preserve tool and nested argument order and all
+        # sampling parameters. No work for ordinary successful streams.
+        digest = hashlib.sha256()
+        payload = [tenant_id, recipe_id, session, {k: body[k] for k in sorted(body) if k != "stream"}]
+        for part in json.JSONEncoder(separators=(",", ":")).iterencode(payload):
+            digest.update(part.encode())
+        key = digest.digest()
+        with self._lock:
+            now = self._perf()
+            if not record:
+                return self._loop_fallbacks.get(key, now) > now
+            if len(self._loop_fallbacks) >= 64:
+                del self._loop_fallbacks[next(iter(self._loop_fallbacks))]
+            self._loop_fallbacks[key] = now + 15
+            return False
 
     def upstream_key(self) -> str:
         if self._static_key:
@@ -1143,6 +1186,11 @@ def make_gateway_server(
                     body_bytes = json.dumps(req_json, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
             is_inference = is_model_endpoint and not counting
+            claude_session = self.headers.get("X-Claude-Code-Session-Id") if endpoint == "/v1/messages" else None
+            if (_LOOP_GUARD_ENABLED and is_inference and not is_stream and claude_session
+                    and gw.loop_fallback(tenant["tenant_id"], recipe_id, claude_session, req_json)):
+                self._send_client_error(endpoint, 400, _LOOP_ERROR)
+                return
             translate_anthropic = (
                 method == "POST" and endpoint == "/v1/messages" and req_json is not None and prefer_translate
             )
@@ -1360,14 +1408,11 @@ def make_gateway_server(
                 if not translate_anthropic:
                     failed_batch = ()
                 if is_sse_resp and up_status < 400:
-                    guard_on = _LOOP_GUARD_ENABLED and (
-                        translate_anthropic or endpoint in ("/v1/chat/completions", "/v1/completions")
-                    )
                     tracker = _StreamMetricsTracker(
                         endpoint,
                         clock=gw._perf,
                         capture_text=(learning_mode != "off"),
-                        enable_loop_guard=guard_on,
+                        enable_loop_guard=_LOOP_GUARD_ENABLED and is_inference,
                     )
                     adapter = (
                         OpenAIToAnthropicStreamAdapter(req_model=req_model, echo_model=alias_name or "",
@@ -1515,14 +1560,22 @@ def make_gateway_server(
                                 # A guard trip is not a token limit. A normal finish can cause
                                 # clients to replay or continue the interrupted reasoning.
                                 loop_guard_reason = tracker.loop_guard_reason
-                                msg = ("reasoning_loop: Mirage interrupted repetitive model reasoning. "
-                                       "Discard this partial response and retry from a clean turn.")
-                                if adapter is not None:
+                                msg = _LOOP_ERROR
+                                if is_stream and claude_session:
+                                    gw.loop_fallback(tenant["tenant_id"], recipe_id, claude_session,
+                                                     req_json, record=True)
+                                # The caller's protocol determines the error, regardless
+                                # of whether the upstream handled the request natively.
+                                if not tracker._ended_with_blank:
+                                    _write_chunk(b"\n")
+                                if endpoint == "/v1/messages":
                                     envelope = {"type": "error", "error": {"type": "api_error", "message": msg}}
                                     _write_chunk(b"event: error\n")
+                                elif endpoint == "/v1/responses":
+                                    envelope = {"type": "error", "code": "reasoning_loop", "message": msg,
+                                                "param": None, "sequence_number": tracker.response_sequence}
+                                    _write_chunk(b"event: error\n")
                                 else:
-                                    if not tracker._ended_with_blank:
-                                        _write_chunk(b"\n")
                                     envelope = {"error": {"message": msg, "type": "server_error", "code": "reasoning_loop"}}
                                 _write_chunk(b"data: " + json.dumps(envelope, separators=(",", ":")).encode() + b"\n\n")
                                 self.wfile.write(b"0\r\n\r\n")

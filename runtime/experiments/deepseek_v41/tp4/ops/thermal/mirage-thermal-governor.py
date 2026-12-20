@@ -117,14 +117,18 @@ class Controller:
         plateau = (cpu_peak and self.cut_hotspot is not None and hotspot < self.cut_hotspot + 0.3
                    and board < min(self.tb + 0.5, self.last_trim_c + 0.3, self.eb - 1))
         rising = board is not None and (previous is None or board > previous)
-        urgent = (rising and previous is not None and board >= self.tb
+        # A warmer sample near the limit may only be a rebound. A second
+        # early cut requires net heating since the last one, even at 2 Hz.
+        # The hard emergency checks above remain unconditional.
+        net_rise = board is not None and (self.last_trim_c is None or board >= self.last_trim_c + 0.3)
+        urgent = (rising and net_rise and previous is not None and board >= self.tb
                   and (board >= self.eb - 1 or board - previous >= 0.5))
         if board is not None and not confirm and not plateau and (t >= self.next_trim or urgent):
             new = self.cap
             if self.cap > self.emerg_cap and (board >= self.tb or (rising and board >= threshold)):
                 new = max(self.emerg_cap, self.cap - self.big_step)
             elif (self.cap <= self.emerg_cap and board >= self.tb
-                  and (urgent or self.last_trim_c is None or (rising and board >= self.last_trim_c + 0.3))):
+                  and (self.last_trim_c is None or (rising and net_rise))):
                 new = max(self.floor, self.cap - self.step)
             if new < self.cap:
                 return self._cut(t, new, board, hotspot if cpu_peak else None,

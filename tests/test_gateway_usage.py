@@ -227,6 +227,11 @@ def test_distinct_thinking_blocks_do_not_form_a_loop():
         for delta in (reasoning, separator, reasoning):
             tracker.feed(b"data: " + json.dumps({"choices": [{"delta": delta}]}).encode() + b"\n\n")
         assert tracker.loop_guard_reason is None
+    for key in ("item_id", "output_index", "content_index", "summary_index"):
+        tracker = _StreamMetricsTracker("/v1/responses", enable_loop_guard=True)
+        for index in (1, 2):
+            tracker._observe_event({"type": "response.reasoning_text.delta", key: index, "delta": "abc " * 180})
+        assert tracker.loop_guard_reason is None
     tracker = _StreamMetricsTracker("/v1/messages", enable_loop_guard=True)
     for index in range(2):
         tracker._observe_event({"type": "content_block_start", "index": index, "content_block": {"type": "thinking"}})

@@ -153,7 +153,8 @@ def _start_openai_only_upstream() -> tuple[ThreadingHTTPServer, list[tuple[str, 
     return srv, seen, f"127.0.0.1:{srv.server_address[1]}"
 
 
-def _post(port: int, path: str, body: dict[str, Any], token: str) -> tuple[int, dict[str, str], bytes]:
+def _post(port: int, path: str, body: dict[str, Any], token: str, *,
+          session: str = "") -> tuple[int, dict[str, str], bytes]:
     raw = json.dumps(body).encode("utf-8")
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
     conn.request(
@@ -164,6 +165,7 @@ def _post(port: int, path: str, body: dict[str, Any], token: str) -> tuple[int, 
             "Content-Type": "application/json",
             "Content-Length": str(len(raw)),
             "x-api-key": token,
+            **({"X-Claude-Code-Session-Id": session} if session else {}),
         },
     )
     resp = conn.getresponse()
@@ -1997,7 +1999,29 @@ def test_dsv41_generation_config_and_repetition_guard(tmp_path: Path):
                     self.wfile.write(f"{len(line):x}\r\n".encode("ascii") + line + b"\r\n")
                     self.wfile.flush()
 
-                if prompt_txt == "BATCHED":
+                path = self.path.split("?", 1)[0]
+                if path in ("/v1/messages", "/v1/responses"):
+                    repeat = "0123456789abcdef" * 96
+                    if path == "/v1/messages":
+                        delta = {"type": "thinking_delta", "thinking": repeat}
+                        if prompt_txt == "VISIBLE":
+                            delta = {"type": "text_delta", "text": repeat}
+                        obj = {"type": "content_block_delta", "index": 0, "delta": delta}
+                        end = b'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+                    else:
+                        obj = {"type": "response.reasoning_text.delta", "sequence_number": 8, "delta": repeat}
+                        end = b'event: response.completed\ndata: {"type":"response.completed","sequence_number":9}\n\n'
+                    event = b"event: " + obj["type"].encode() + b"\ndata: " + json.dumps(obj).encode() + b"\n"
+                    if prompt_txt == "SPLIT":
+                        emit(event)  # Blank line arrives in the next transport chunk.
+                        time.sleep(0.03)
+                        try:
+                            emit(b"\n" + end)
+                        except OSError:
+                            return
+                    else:
+                        emit(event + b"\n" + end)
+                elif prompt_txt == "BATCHED":
                     payload = {"choices": [{"delta": {"reasoning_content": "一二三" * 600}}]}
                     emit(b"data: " + json.dumps(payload, ensure_ascii=False).encode() + b"\n\ndata: [DONE]\n\n")
                 elif prompt_txt == "ONLY_REASONING":
@@ -2210,6 +2234,45 @@ def test_dsv41_generation_config_and_repetition_guard(tmp_path: Path):
         c, _, _ = _post(gw_srv.server_address[1], "/v1/chat/completions", {"model": "ergo-uncensored-exl3-3.08bpw", "messages": [{"role": "user", "content": "hi"}]}, tok)
         assert c == 200
         assert "presence_penalty" not in seen_bodies[-1][1]
+
+        active_state["recipe"] = {"recipe_id": "kimi-k31-v2", "model_family": "kimi_k31",
+                                  "served_model": "kimi", "runtime_profile": {"anthropic_compat": "native"}}
+        for endpoint, prompt in (("/v1/messages", "VISIBLE"), ("/v1/messages", "SPLIT"),
+                                 ("/v1/messages", "LOOP"), ("/v1/responses", "LOOP")):
+            c, headers, raw = _post(gw_srv.server_address[1], endpoint, {
+                "model": "kimi", "stream": True, "messages": [{"role": "user", "content": prompt}],
+            }, tok)
+            assert c == 200 and "x-mirage-compat" not in headers
+            assert seen_bodies[-1][0] == endpoint
+            if prompt == "VISIBLE":
+                assert b"message_stop" in raw and b"reasoning_loop" not in raw
+                continue
+            assert raw.count(b"\n\nevent: error\ndata: ") == 1
+            assert b"message_stop" not in raw and b"response.completed" not in raw
+            last = json.loads(raw.strip().splitlines()[-1].removeprefix(b"data: "))
+            assert last["type"] == "error" and b"reasoning_loop" in raw
+            if endpoint == "/v1/messages":
+                assert last["error"]["type"] == "api_error"
+            else:
+                assert last["sequence_number"] == 9 and last["code"] == "reasoning_loop"
+
+        # Claude Code can repeat the same stream=false fallback more than once.
+        def messages(session, **params):
+            return _post(gw_srv.server_address[1], "/v1/messages?beta=true", {
+                "model": "kimi", "messages": [{"role": "user", "content": "LOOP"}], **params,
+            }, tok, session=session)
+
+        _, _, raw = messages("one", stream=True)
+        assert b"reasoning_loop" in raw
+        assert messages("other", stream=False)[0] == 200
+        assert messages("one", stream=False, temperature=0.8)[0] == 200
+        before = len(seen_bodies)
+        for _ in range(2):
+            status, _, body = messages("one", stream=False)
+            assert status == 400 and b"reasoning_loop" in body and len(seen_bodies) == before
+        previous = _gw._perf
+        _gw._perf = lambda: previous() + 16
+        assert messages("one", stream=False)[0] == 200
     finally:
         gw_srv.shutdown()
         gw_srv.server_close()
