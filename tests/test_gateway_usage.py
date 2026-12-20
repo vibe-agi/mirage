@@ -220,6 +220,46 @@ def test_short_numbered_quotes_survive_any_stream_framing():
             assert tracker.saw_done and not tracker.loop_guard_reason
 
 
+@pytest.mark.parametrize("period", [161, 200, 256, 257, 509, 1025, 4097])
+def test_reasoning_repeats_across_different_scales(period):
+    # A frequent short suffix is a distraction. Only the complete unit repeats.
+    unit = "行" + "-" * (period - 1)
+    text = "preface" + unit * 22 + "end"
+    for stride in (17, 271, len(text)):
+        guard = _RepetitionGuard()
+        for i in range(0, len(text), stride):
+            hit = guard.observe("thinking", text[i:i+stride])
+            if hit:
+                break
+        assert hit == f"thinking:p={period}:r=20"
+
+
+def test_long_repeated_thinking_still_needs_exact_evidence_within_one_block():
+    unit = "a" + "内容" * 99 + "b"
+    for part in (unit * 19, "----" * 2000, "".join(unit + str(i) for i in range(120))):
+        assert _RepetitionGuard().observe("thinking", part) is None
+    g = _RepetitionGuard()
+    assert g.observe("thinking", unit * 12) is None
+    assert g.observe("content", unit * 30) is None
+    assert g.observe("thinking", unit * 12) is None
+
+
+def test_native_messages_long_cycle_after_the_window_rolls_over():
+    tracker = _StreamMetricsTracker("/v1/messages", enable_loop_guard=True)
+
+    def send(part):
+        delta = {"type": "thinking_delta", "thinking": part}
+        event = {"type": "content_block_delta", "index": 0, "delta": delta}
+        tracker.feed(b"data: " + json.dumps(event).encode() + b"\n\n")
+
+    preface = "".join(f"step {i} " for i in range(30000))
+    assert len(preface) > _RepetitionGuard.WINDOW_CHARS
+    send(preface)
+    assert tracker.loop_guard_reason is None
+    send(("A" + "b" * 199) * 22)
+    assert tracker.loop_guard_reason == "thinking:p=200:r=20"
+
+
 def test_distinct_thinking_blocks_do_not_form_a_loop():
     reasoning = {"reasoning_content": "abc " * 180}
     for separator in ({"content": "answer"}, {"tool_calls": [{"index": 0}]}):

@@ -197,9 +197,8 @@ class _RepetitionGuard:
 
     MIN_SPAN = 1024
     MIN_REPEATS = 20
-    MAX_PERIOD = 160
     CHECK_STRIDE_CHARS = 256
-    WINDOW_CHARS = max(MIN_SPAN + MAX_PERIOD, MIN_REPEATS * MAX_PERIOD)
+    WINDOW_CHARS = 1 << 18  # At most 1 MiB of retained Unicode data per stream.
 
     def __init__(self) -> None:
         self.triggered_reason: str | None = None
@@ -207,6 +206,7 @@ class _RepetitionGuard:
 
     def reset_block(self) -> None:
         self._tail = ""
+        self._pending: list[str] = []
         self._until_check = self.CHECK_STRIDE_CHARS
 
     def observe(self, channel: str, text: Any) -> str | None:
@@ -220,10 +220,13 @@ class _RepetitionGuard:
         pos = 0
         while pos < len(text):
             size = min(self._until_check, len(text) - pos)
-            self._tail = (self._tail + text[pos:pos + size])[-self.WINDOW_CHARS:]
+            self._pending.append(text[pos:pos + size])
             pos += size
             self._until_check -= size
             if not self._until_check:
+                # Copy the window once per check, not once per token.
+                self._tail = (self._tail + "".join(self._pending))[-self.WINDOW_CHARS:]
+                self._pending.clear()
                 self._until_check = self.CHECK_STRIDE_CHARS
                 self.triggered_reason = self._cycle()
                 if self.triggered_reason:
@@ -234,14 +237,26 @@ class _RepetitionGuard:
         tail = self._tail
         if len(tail) < self.MIN_SPAN:
             return None
-        for period in range(1, min(self.MAX_PERIOD, len(tail) // self.MIN_REPEATS) + 1):
-            if tail[-period - 1] != tail[-1]:
-                continue
-            unit = tail[-period:]
-            repeats = max(self.MIN_REPEATS, (self.MIN_SPAN + period - 1) // period)
-            if tail.endswith(unit * repeats) and any(ch.isalnum() for ch in unit):
-                return f"thinking:p={period}:r={repeats}"
-        return None
+        limit = len(tail) // self.MIN_REPEATS
+        # Once the suffix spans a full primitive unit, its nearest previous
+        # occurrence is exactly one period back. Doubling covers all periods
+        # with enough evidence, including overlapping matches.
+        # Search forward on the reversed suffix. Python's forward find
+        # avoids repeatedly scanning near-identical long runs backwards.
+        suffix = tail[-2 * limit:][::-1]
+        width = min(self.CHECK_STRIDE_CHARS, limit)
+        previous = -1
+        while True:
+            period = suffix.find(suffix[:width], 1, 2 * width)
+            if period > 0 and period != previous:
+                previous = period
+                unit = tail[-period:]
+                repeats = max(self.MIN_REPEATS, (self.MIN_SPAN + period - 1) // period)
+                if tail.endswith(unit * repeats) and any(ch.isalnum() for ch in unit):
+                    return f"thinking:p={period}:r={repeats}"
+            if width >= limit:
+                return None
+            width = min(width * 2, limit)
 
 
 class _StreamMetricsTracker:
