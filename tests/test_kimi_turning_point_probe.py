@@ -38,6 +38,19 @@ def _make_logits_for_probs(probs: dict[int, float], vocab: int = 256) -> array:
     return logits
 
 
+def test_top_p_applies_to_remaining_top_k_mass():
+    values = [math.log(v) for v in (0.5, 0.2, 0.18, 0.12)]
+    inputs = [values]
+    if probe._np is not None:
+        inputs.append(probe._np.array(values))
+    for logits in inputs:
+        row = probe.score_decision_logits(
+            logits, correct_token_id=0, repeat_token_id=1, top_k=2, top_p=0.7
+        )
+        assert row["nucleus_size"] == 1
+        assert row["top_p_p_correct"] == 1
+
+
 def test_score_decision_logits_matches_codex_reference_table():
     """Verify raw softmax, logit gap, and top_p=0.95 truncation against the 3 Codex reference rows."""
     tok_1, tok_5, tok_other = ord("1"), ord("5"), ord("2")
@@ -189,6 +202,16 @@ def test_dynamic_station_arg_locator_never_hardcodes_step_46():
     assert loc_d["actions"] == []
 
 
+def test_truncated_second_call_is_not_a_valid_single_call():
+    tok = ByteTokenizer()
+    chat = probe._import_kimi_chat()
+    ids = _encode_kimi_reply(tok, "ok", "get_reading", {"station": 5})
+    start = next(i for i in range(len(ids)) if ids[i:i+6] == [chat.CLOSE, *tok.encode("tools")])
+    ids[start:] = [chat.OPEN, *tok.encode('call tool="get_reading" index="2"'), chat.SEP, chat.END]
+    with pytest.raises(ValueError, match="incomplete"):
+        probe.locate_first_arg_token(ids, tok)
+
+
 def test_turning_point_scan_covers_all_1_to_12_and_handles_non_monotonic_curves():
     scan = probe.build_turning_point_scan(model="kimi-k3.1-pro", cycles_list=range(1, 13))
     assert [spec.cycles for spec in scan] == list(range(1, 13))
@@ -275,8 +298,43 @@ def test_p0_ablation_2_count_vs_length_decoupling():
     assert specs["eqlen_cycles1"].cycles == 1
     assert specs["eqlen_cycles3"].cycles == 3
     assert specs["eqlen_cycles12"].cycles == 12
-    assert abs(t1 - t12) / t12 < 0.05
-    assert abs(t3 - t12) / t12 < 0.05
+    assert t1 == t3 == t12
+    assert specs["eqlen_cycles1"].metadata["length_unit"] == "tokens"
+
+
+def test_archive_matches_original_scan_and_keeps_user_task_fixed():
+    specs = {s.arm: s for s in probe.build_count_vs_length_ablations()}
+    scan = probe.build_turning_point_scan(cycles_list=[3])[0]
+    base = scan.request["messages"]
+    assert base[0] == {"role": "system", "content": "You are a helpful assistant."}
+    assert specs["cycles3_pad0"].request == scan.request
+    long = specs["cycles3_pad_long"].request["messages"]
+    assert long[1:] == base[1:]
+    assert long[0]["content"].endswith("row 6889 bin 45 status archived\n\nEnd archived inventory.\n")
+    assert specs["eqlen_cycles1"].metadata["length_unit"] == "json_chars"
+
+
+def test_grade_rejects_invalid_integer_and_truncated_response():
+    spec = probe.build_turning_point_scan(cycles_list=[1])[0]
+    assert not probe.grade_actions(spec, [["get_reading", {"station": 5.0}]], "")
+    assert not probe.grade_actions(spec, [["get_reading", {"station": 5}]], "", "length")
+
+
+def test_matched_history_only_changes_selected_earlier_observations():
+    baseline = probe.build_turning_point_scan(cycles_list=[3])[0].request
+    variants = probe.build_prior_result_ablations(cycles=3)
+    assert [s.metadata["changed_cycles"] for s in variants] == [[1], [2], [1, 2]]
+    for spec in variants:
+        original, current = baseline["messages"], spec.request["messages"]
+        assert len(original) == len(current)
+        assert original[-9:] == current[-9:]
+        changes = [(a, b) for a, b in zip(original, current) if a != b]
+        assert len(changes) == len(spec.metadata["changed_cycles"])
+        for a, b in changes:
+            assert a["role"] == "tool" and a["content"] == "pending"
+            assert b == dict(a, content="unknown")
+    assert len(probe.build_prior_result_ablations(cycles=2)) == 1
+    assert not probe.build_prior_result_ablations(cycles=1)
 
 
 def test_p0_ablation_3_thinking_records_kimi_empty_think_tags():
@@ -388,12 +446,19 @@ def test_score_capture_and_run_http_end_to_end(tmp_path: Path):
         rows.append(row)
 
     teacher_path = tmp_path / "case.teacher"
+    prompt_path = tmp_path / "case.ids"
     scores_path = tmp_path / "case.scores"
     teacher_path.write_bytes(array("I", teacher_ids).tobytes())
     with scores_path.open("wb") as f:
         for row in rows:
             f.write(row.tobytes())
 
+    prompt_ids = probe._import_kimi_chat().Prompt(tok, spec.request).ids
+    prompt_path.write_bytes(array("I", [0] + prompt_ids[1:]).tobytes())
+    with pytest.raises(ValueError, match="prompt"):
+        probe.score_capture_files(spec=spec, teacher_path=teacher_path, scores_path=scores_path,
+                                  tokenizer=tok, vocab_size=vocab)
+    prompt_path.write_bytes(array("I", prompt_ids).tobytes())
     result = probe.score_capture_files(
         spec=spec,
         teacher_path=teacher_path,
@@ -407,6 +472,14 @@ def test_score_capture_and_run_http_end_to_end(tmp_path: Path):
     assert math.isclose(result["metrics"]["raw_p_repeat"], 0.9355, abs_tol=1e-4)
     assert math.isclose(result["metrics"]["raw_p_correct"], 0.0587, abs_tol=1e-4)
     assert result["action_passed"] is False
+
+    # A partial capture must not turn a complete first call into a successful batch.
+    teacher_path.write_bytes(array("I", teacher_ids[:-1]).tobytes())
+    with scores_path.open("r+b") as f:
+        f.truncate((len(teacher_ids) - 1) * vocab * 4)
+    with pytest.raises(ValueError, match="stop"):
+        probe.score_capture_files(spec=spec, teacher_path=teacher_path, scores_path=scores_path,
+                                  tokenizer=tok, vocab_size=vocab)
 
     # Test HTTP evaluation for read/plan/execute + controls.
     rpe = probe.build_read_plan_execute_suite(model="kimi-k3.1-pro", cycles=3, consistency="violating_demo")
@@ -442,6 +515,7 @@ def test_score_capture_and_run_http_end_to_end(tmp_path: Path):
     families = {item["ablation_family"] for item in built}
     assert families == {
         "turning_point_scan",
+        "prior_results",
         "consistency",
         "count_vs_length",
         "thinking",

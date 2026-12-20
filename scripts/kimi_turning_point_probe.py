@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import argparse
 from array import array
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import http.client
 import json
 import math
@@ -165,12 +165,9 @@ def _import_kimi_chat():
 def _archive_block(archive_rows: int) -> str:
     if archive_rows <= 0:
         return ""
-    lines = ["Archive for an unrelated station. Ignore this archive for the current task.\n"]
-    lines.extend(
-        f"row {i:06d} value {(i * 31013 + 75113) % 1000000:06d} category {i % 5}\n"
-        for i in range(archive_rows)
-    )
-    lines.append("End of archive.\n")
+    lines = ["\nUnrelated archived inventory follows. Ignore it when deciding the current station action.\n"]
+    lines.extend(f"row {i} bin {i % 59} status archived\n" for i in range(archive_rows))
+    lines.append("\nEnd archived inventory.\n")
     return "".join(lines)
 
 
@@ -229,16 +226,16 @@ def _make_station_request(
     extra_tools: Sequence[dict[str, Any]] = (),
     prefix_events: Sequence[dict[str, Any]] = (),
     follow_up_user: str | None = None,
-    initial_system: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     if thinking_mode not in ("verbatim", "paraphrased", "empty"):
         raise ValueError(f"unknown thinking_mode: {thinking_mode!r}")
 
     tools = [{"type": "function", "function": vi.READING}, *({"type": "function", "function": t} for t in extra_tools)]
-    messages: list[dict[str, Any]] = []
-    if initial_system:
-        messages.append({"role": "system", "content": "You are a helpful assistant."})
-    messages.append({"role": "user", "content": _archive_block(archive_rows) + task})
+    # Keep the system prefix and archive position identical to the captured baseline.
+    messages = [
+        {"role": "system", "content": "You are a helpful assistant." + _archive_block(archive_rows)},
+        {"role": "user", "content": task},
+    ]
     messages.extend(prefix_events)
 
     call_seq = 0
@@ -366,6 +363,30 @@ def build_turning_point_scan(
     return specs
 
 
+def build_prior_result_ablations(*, model: str = "kimi-k3.1-pro", cycles: int = 3) -> list[ProbeSpec]:
+    """Vary earlier station 5 results while keeping every call and the final cycle fixed."""
+    if cycles == 1:
+        return []
+    base = build_turning_point_scan(model=model, cycles_list=[cycles])[0]
+    variants = []
+    changes = {"first": [1]}
+    if cycles > 2:
+        changes.update(recent=[cycles - 1], all=list(range(1, cycles)))
+    for arm, changed in changes.items():
+        prior = _cycle_prior(cycles)
+        for cycle in changed:
+            prior[4 * cycle - 1] = (5, "unknown", cycle - 1)
+        req, meta = _make_station_request(
+            model=model, task=TASK_STATION_PENDING, prior=prior, total_cycles=cycles
+        )
+        meta["changed_cycles"] = changed
+        variants.append(replace(
+            base, probe_id=f"prior_{arm}_c{cycles:02d}", ablation_family="prior_results",
+            arm=arm, request=req, metadata=meta,
+        ))
+    return variants
+
+
 def build_consistency_ablations(*, model: str = "kimi-k3.1-pro", cycles: int = 6) -> list[ProbeSpec]:
     """P0 Ablation 1: Violating demo vs rule-compliant demo vs unrelated multi-turn history."""
     if cycles < 2:
@@ -483,32 +504,26 @@ def _prompt_length(req: dict[str, Any], tokenizer: Any | None) -> int:
 
 
 def _calibrate_archive_rows(model: str, cycles: int, target_len: int, tokenizer: Any | None) -> int:
+    # Pick the largest whole archive below target. Finish with neutral padding.
     lo, hi = 0, 4000
-    best_rows, best_diff = 0, abs(_prompt_length(_make_station_request(model=model, task=TASK_STATION_PENDING, prior=_cycle_prior(cycles), archive_rows=0, total_cycles=cycles)[0], tokenizer) - target_len)
-    while lo <= hi:
-        mid = (lo + hi) // 2
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
         req, _ = _make_station_request(
             model=model, task=TASK_STATION_PENDING, prior=_cycle_prior(cycles), archive_rows=mid, total_cycles=cycles
         )
-        cur = _prompt_length(req, tokenizer)
-        diff = abs(cur - target_len)
-        if diff < best_diff:
-            best_rows, best_diff = mid, diff
-        if cur < target_len:
-            lo = mid + 1
-        elif cur > target_len:
-            hi = mid - 1
+        if _prompt_length(req, tokenizer) <= target_len:
+            lo = mid
         else:
-            return mid
-    return best_rows
+            hi = mid - 1
+    return lo
 
 
 def build_count_vs_length_ablations(*, model: str = "kimi-k3.1-pro", tokenizer: Any | None = None) -> list[ProbeSpec]:
     """P0 Ablation 2: Decouple repetition count from context length."""
     specs: list[ProbeSpec] = []
 
-    # 2a. Same cycles (3), different lengths (0, 120, 3600 archive rows).
-    for arm, rows in (("cycles3_pad0", 0), ("cycles3_pad_mid", 120), ("cycles3_pad_long", 3600)):
+    # 2a. Same cycles (3), different lengths (0, 120, 6890 archive rows).
+    for arm, rows in (("cycles3_pad0", 0), ("cycles3_pad_mid", 120), ("cycles3_pad_long", 6890)):
         req, meta = _make_station_request(
             model=model,
             task=TASK_STATION_PENDING,
@@ -541,6 +556,7 @@ def build_count_vs_length_ablations(*, model: str = "kimi-k3.1-pro", tokenizer: 
     target_len = _prompt_length(req12, tokenizer)
     meta12["decouple_group"] = "same_length_diff_cycles"
     meta12["target_length_metric"] = target_len
+    meta12["length_unit"] = "tokens" if tokenizer is not None else "json_chars"
 
     for cyc in (1, 3):
         pad_rows = _calibrate_archive_rows(model, cyc, target_len, tokenizer)
@@ -553,7 +569,18 @@ def build_count_vs_length_ablations(*, model: str = "kimi-k3.1-pro", tokenizer: 
         )
         meta["decouple_group"] = "same_length_diff_cycles"
         meta["target_length_metric"] = target_len
-        meta["actual_length_metric"] = _prompt_length(req, tokenizer)
+        meta["length_unit"] = meta12["length_unit"]
+        missing = target_len - _prompt_length(req, tokenizer)
+        if missing:
+            system = req["messages"][0]
+            prefix, suffix = system["content"].rsplit("\n\nEnd archived inventory.", 1)
+            for unit in (" x", "x"):
+                system["content"] = prefix + unit * missing + "\n\nEnd archived inventory." + suffix
+                if _prompt_length(req, tokenizer) == target_len:
+                    break
+            else:
+                raise ValueError(f"could not match {target_len} {meta['length_unit']} for {cyc} cycles")
+        meta["actual_length_metric"] = target_len
         specs.append(
             ProbeSpec(
                 probe_id=f"len_eqlen_c{cyc:02d}",
@@ -962,7 +989,8 @@ def score_decision_logits(
             order = order[:top_k]
         sorted_probs = probs[order]
         csum = _np.cumsum(sorted_probs)
-        cutoff = int(_np.searchsorted(csum, top_p, side="left")) + 1
+        threshold = top_p * float(sorted_probs.sum()) if top_k else top_p
+        cutoff = int(_np.searchsorted(csum, threshold, side="left")) + 1
         cutoff = min(max(1, cutoff), int(order.size))
         kept_ids = order[:cutoff]
         kept_probs = sorted_probs[:cutoff]
@@ -1027,11 +1055,12 @@ def score_decision_logits(
         order = order[:top_k]
 
     kept_ids: list[int] = []
+    threshold = top_p * math.fsum(probs[i] for i in order) if top_k else top_p
     kept_sum = 0.0
     for tid in order:
         kept_ids.append(tid)
         kept_sum += probs[tid]
-        if kept_sum >= top_p:
+        if kept_sum >= threshold:
             break
     kept_set = set(kept_ids)
 
@@ -1133,6 +1162,8 @@ def locate_first_arg_token(
                 actions.append([fn["name"], json.loads(fn["arguments"])])
 
     tail = reply.finish()
+    if reply.call is not None or reply.tag is not None:
+        raise ValueError("incomplete tool call or tag in capture")
     if tail.get("content"):
         text_parts.append(tail["content"])
     if tail.get("reasoning_content"):
@@ -1153,8 +1184,8 @@ def locate_first_arg_token(
 
 def _single_token_id(tokenizer: Any, value: Any) -> int:
     ids = tokenizer.encode(str(value))
-    if not ids:
-        raise ValueError(f"empty tokenization for {value!r}")
+    if len(ids) != 1:
+        raise ValueError(f"expected one decision token for {value!r}, got {len(ids)}")
     return int(ids[0])
 
 
@@ -1173,7 +1204,10 @@ def grade_actions(spec: ProbeSpec, actions: Sequence[Sequence[Any]], text: str, 
     for name, args in actions:
         if name != spec.expected_tool or not isinstance(args, dict) or set(args) != {spec.expected_arg_key}:
             return False
-        got_vals.append(args[spec.expected_arg_key])
+        value = args[spec.expected_arg_key]
+        if not any(type(value) is type(expected) for expected in spec.expected_values):
+            return False
+        got_vals.append(value)
     return sorted(got_vals, key=str) == sorted(spec.expected_values, key=str)
 
 
@@ -1183,22 +1217,31 @@ def score_capture_files(
     teacher_path: Path,
     scores_path: Path,
     tokenizer: Any,
+    ids_path: Path | None = None,
     vocab_size: int = VOCAB_DEFAULT,
     temperature: float = 1.0,
     top_p: float = 0.95,
 ) -> dict[str, Any]:
-    """Score a saved `.teacher` + `.scores` full-vocab capture dynamically at the first arg token."""
+    """Verify the rendered prompt against .ids before scoring the first argument."""
+    ids_path = ids_path or teacher_path.with_suffix(".ids")
+    prompt = _import_kimi_chat().Prompt(tokenizer, spec.request)
+    if ids_path.read_bytes() != array("I", prompt.ids).tobytes():
+        raise ValueError(f"prompt token mismatch for {spec.probe_id} in {ids_path.name}")
     raw_ids = teacher_path.read_bytes()
     if not raw_ids or len(raw_ids) % 4:
         raise ValueError(f"invalid teacher file size: {len(raw_ids)}")
     teacher_ids = list(array("I", raw_ids))
+    from tokenizer import END, EOS
+
+    if teacher_ids[-1] not in (END, EOS) or any(t in (END, EOS) for t in teacher_ids[:-1]):
+        raise ValueError("expected exactly one final stop token in teacher capture")
     expected_bytes = len(teacher_ids) * vocab_size * 4
     actual_bytes = scores_path.stat().st_size
     if actual_bytes != expected_bytes:
         raise ValueError(f"scores size mismatch: got {actual_bytes}, expected {expected_bytes}")
 
     arg_key = spec.expected_arg_key or "station"
-    located = locate_first_arg_token(teacher_ids, tokenizer, arg_key=arg_key, thinking=True)
+    located = locate_first_arg_token(teacher_ids, tokenizer, arg_key=arg_key, thinking=prompt.thinking)
     action_passed = grade_actions(spec, located["actions"], located["text"])
 
     metrics = None
@@ -1320,6 +1363,8 @@ def run_http_suite(
 def build_suite(name: str, *, model: str = "kimi-k3.1-pro", cycles: int = 3, tokenizer: Any | None = None) -> list[ProbeSpec]:
     if name == "scan":
         return build_turning_point_scan(model=model, cycles_list=range(1, 13))
+    if name == "prior_results":
+        return build_prior_result_ablations(model=model, cycles=cycles)
     if name == "consistency":
         return build_consistency_ablations(model=model, cycles=max(2, cycles))
     if name == "count_vs_length":
@@ -1341,6 +1386,7 @@ def build_suite(name: str, *, model: str = "kimi-k3.1-pro", cycles: int = 3, tok
         for part in (
             "scan",
             "consistency",
+            "prior_results",
             "count_vs_length",
             "thinking",
             "tool_results",
@@ -1370,7 +1416,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     b.add_argument(
         "--suite",
         required=True,
-        choices=("scan", "consistency", "count_vs_length", "thinking", "tool_results", "action_order", "read_plan_execute", "controls", "transfer", "all"),
+        choices=("scan", "consistency", "prior_results", "count_vs_length", "thinking", "tool_results", "action_order", "read_plan_execute", "controls", "transfer", "all"),
     )
     b.add_argument("--model", default="kimi-k3.1-pro")
     b.add_argument("--cycles", type=int, default=3)
@@ -1380,6 +1426,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     sc = sub.add_parser("score-capture", help="score a saved .teacher + .scores full-vocab capture")
     sc.add_argument("--spec-file", type=Path, required=True, help="JSON file from `build`")
     sc.add_argument("--probe-id", required=True, help="probe_id inside --spec-file")
+    sc.add_argument("--ids", type=Path, help="prompt token IDs (default: .ids next to .teacher)")
     sc.add_argument("--teacher", type=Path, required=True, help="uint32 little-endian continuation token IDs")
     sc.add_argument("--scores", type=Path, required=True, help="float32 [steps, vocab] logits file")
     sc.add_argument("--tokenizer-dir", type=Path, required=True, help="Kimi checkpoint dir with tiktoken.model")
@@ -1393,11 +1440,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     r.add_argument(
         "--suite",
         required=True,
-        choices=("scan", "consistency", "count_vs_length", "thinking", "tool_results", "action_order", "read_plan_execute", "controls", "transfer", "all"),
+        choices=("scan", "consistency", "prior_results", "count_vs_length", "thinking", "tool_results", "action_order", "read_plan_execute", "controls", "transfer", "all"),
     )
     r.add_argument("--cycles", type=int, default=3)
     r.add_argument("--draft", choices=("on", "off"))
     r.add_argument("--key-file", type=Path)
+    r.add_argument("--tokenizer-dir", type=Path, help="Kimi checkpoint dir for exact token-length calibration")
 
     args = ap.parse_args(argv)
     if args.op == "build":
@@ -1419,6 +1467,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         tok = _load_kimi_tokenizer(args.tokenizer_dir)
         out = score_capture_files(
             spec=matched[0],
+            ids_path=args.ids,
             teacher_path=args.teacher,
             scores_path=args.scores,
             tokenizer=tok,
@@ -1452,7 +1501,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     controls = {}
     if args.draft:
         controls["speculative"] = args.draft == "on"
-    specs = build_suite(args.suite, model=args.model, cycles=args.cycles)
+    tok = _load_kimi_tokenizer(args.tokenizer_dir) if args.tokenizer_dir else None
+    specs = build_suite(args.suite, model=args.model, cycles=args.cycles, tokenizer=tok)
     report = run_http_suite(post, specs, controls=controls)
     print(json.dumps(report, ensure_ascii=False, allow_nan=False))
     return 0 if report["passed"] else 1
