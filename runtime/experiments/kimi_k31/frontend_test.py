@@ -114,8 +114,32 @@ class Checks(unittest.TestCase):
         disabled = serve.messages_request({"messages": messages, "thinking": {"type": "disabled"},
                                            "output_config": {"effort": "max"}})
         self.assertFalse(Prompt(Bytes(), disabled).thinking)
+        for anthropic_effort, expected in (
+            ("minimal", "low"),
+            ("low", "low"),
+            ("medium", "high"),
+            ("high", "high"),
+            ("xhigh", "max"),
+            ("max", "max"),
+        ):
+            mapped = serve.messages_request({
+                "messages": messages,
+                "thinking": {"type": "adaptive"},
+                "output_config": {"effort": anthropic_effort},
+            })
+            self.assertEqual(mapped.get("reasoning_effort"), expected)
+            self.assertEqual(
+                Prompt(Bytes(), mapped).ids,
+                Prompt(Bytes(), {"messages": messages, "reasoning_effort": expected}).ids,
+            )
         with self.assertRaises(ValueError):
             Prompt(Bytes(), {"messages": messages, "reasoning_effort": "invalid"})
+        with self.assertRaises(ValueError):
+            Prompt(Bytes(), serve.messages_request({
+                "messages": messages,
+                "thinking": {"type": "adaptive"},
+                "output_config": {"effort": "invalid"},
+            }))
 
     def setUp(self):
         with patch("pipeline.Stage", Worker):

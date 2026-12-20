@@ -1099,6 +1099,29 @@ def unit():
     expect(chat["messages"][0]["content"] == "status_a", "leave successful observations unchanged")
     expect(chat["chat_template_kwargs"].get("reasoning_effort") == "low", "keep requested effort")
     expect(chat.get("parallel_tool_calls") is False, "keep serial tool choice")
+    for anthropic_effort, expected in (
+        ("minimal", "low"),
+        ("low", "low"),
+        ("medium", "high"),
+        ("high", "high"),
+        ("xhigh", "max"),
+        ("max", "max"),
+    ):
+        mapped_chat, _ = mod.anthropic_request({
+            "messages": [{"role": "user", "content": "hi"}],
+            "thinking": {"type": "adaptive"},
+            "output_config": {"effort": anthropic_effort},
+        }, False)
+        expect(
+            mapped_chat["chat_template_kwargs"].get("reasoning_effort") == expected,
+            f"map Anthropic effort {anthropic_effort} -> {expected}",
+        )
+    bad_chat, _ = mod.anthropic_request({
+        "messages": [{"role": "user", "content": "hi"}],
+        "thinking": {"type": "adaptive"},
+        "output_config": {"effort": "invalid"},
+    }, False)
+    expect(bad_chat["chat_template_kwargs"].get("reasoning_effort") == "invalid", "preserve invalid effort for 400 validation")
     result["is_error"] = True
     failed, _ = mod.anthropic_request(request, False)
     expect(failed["messages"][0]["content"] == "[ERROR] status_a", "feedback preserves failure state")

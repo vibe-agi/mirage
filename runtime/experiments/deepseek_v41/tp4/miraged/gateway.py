@@ -1251,7 +1251,7 @@ def make_gateway_server(
                     if is_dgpp_engine and model_family == "deepseek_v41":
                         output_config = req_json.get("output_config")
                         effort = output_config.get("effort") if isinstance(output_config, dict) else None
-                        if effort in ("low", "medium", "high", "xhigh", "max") and (
+                        if effort in ("minimal", "low", "medium", "high", "xhigh", "max") and (
                             oai_req.get("chat_template_kwargs", {}).get("enable_thinking") is not False
                         ):
                             oai_req["reasoning_effort"] = effort

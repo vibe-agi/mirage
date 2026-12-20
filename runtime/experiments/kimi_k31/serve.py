@@ -53,12 +53,22 @@ def option(request, name, default):
     return default if request.get(name) is None else request[name]
 
 
+_ANTHROPIC_EFFORT_MAP = {
+    "minimal": "low",
+    "low": "low",
+    "medium": "high",
+    "high": "high",
+    "xhigh": "max",
+    "max": "max",
+}
+
+
 def messages_request(body):
     """Use one K3 request for token counts and actual generation."""
     req = anthropic_to_openai_request(body, override_model=MODEL, preserve_images=True)
     effort = (body.get("output_config") or {}).get("effort")
     if effort is not None and req.get("chat_template_kwargs", {}).get("enable_thinking") is not False:
-        req["reasoning_effort"] = effort
+        req["reasoning_effort"] = _ANTHROPIC_EFFORT_MAP.get(effort, effort)
     return req
 
 

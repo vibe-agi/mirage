@@ -2139,6 +2139,11 @@ def test_dsv41_generation_config_and_repetition_guard(tmp_path: Path):
         sent = seen_bodies[-1][1]
         assert c == 200 and sent["presence_penalty"] == 0.25
         assert sent["reasoning_effort"] == "medium" and sent["max_tokens"] == 8192
+        c, _, _ = _post(gw_srv.server_address[1], "/v1/messages", {
+            "model": "deepseek-v41-flash-1214-uncensored", "messages": [{"role": "user", "content": "hi"}],
+            "thinking": {"type": "adaptive"}, "output_config": {"effort": "minimal"},
+        }, tok)
+        assert c == 200 and seen_bodies[-1][1].get("reasoning_effort") == "minimal"
 
         # 4. Normal streaming records sampling & reasoning_chars.
         c, _, raw_ok = _post(gw_srv.server_address[1], "/v1/messages", {"model": "deepseek-v41-flash-1214-uncensored", "temperature": 0.8, "stream": True, "messages": [{"role": "user", "content": "ok-trace-check"}]}, tok)
