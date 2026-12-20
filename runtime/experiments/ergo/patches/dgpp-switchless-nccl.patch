@@ -32295,7 +32295,7 @@ index 3b3aac12..f8295766 100644
      if (!space.empty()) {
        std::string description = std::string(space) + "." + name;
 diff --git a/src/text/dsv41_prompt.cpp b/src/text/dsv41_prompt.cpp
-index 69f5381c..b7d2bd80 100644
+index 69f5381c..133f2c1d 100644
 --- a/src/text/dsv41_prompt.cpp
 +++ b/src/text/dsv41_prompt.cpp
 @@ -1,11 +1,14 @@
@@ -32504,27 +32504,26 @@ index 69f5381c..b7d2bd80 100644
  }
  
  int find_last_user_index(const std::vector<Msg>& msgs) {
-@@ -309,9 +364,53 @@ bool Dsv41Prompt::reads(std::string_view name) {
+@@ -309,9 +364,51 @@ bool Dsv41Prompt::reads(std::string_view name) {
           name == "reasoning_effort";
  }
  
 -uint64_t Dsv41Prompt::source_hash() { return 0x64737634312d3031ull; }  // "dsv41-01": the renderer's first revision
 +namespace {
-+
+ 
+-std::string Dsv41Prompt::render(const minijson::Value& globals) {
 +bool is_1214_model_id(std::string_view model_id) {
++  const size_t slash = model_id.rfind('/');
++  const std::string_view repo = (slash == std::string_view::npos) ? model_id : model_id.substr(slash + 1);
 +  std::string lower;
-+  lower.reserve(model_id.size());
-+  for (unsigned char ch : model_id)
++  lower.reserve(repo.size());
++  for (unsigned char ch : repo)
 +    lower.push_back((ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : static_cast<char>(ch));
-+  for (std::string_view needle : {"deepseek-v4.1-flash-1214", "dsv41-1214"}) {
-+    size_t pos = lower.find(needle);
-+    while (pos != std::string::npos) {
-+      const size_t end = pos + needle.size();
-+      const bool left_ok = (pos == 0 || lower[pos - 1] == '/' || lower[pos - 1] == '_' || lower[pos - 1] == '-');
-+      const bool right_ok = (end == lower.size() || lower[end] < '0' || lower[end] > '9');
-+      if (left_ok && right_ok) return true;
-+      pos = lower.find(needle, pos + 1);
-+    }
++  for (std::string_view prefix : {"deepseek-v4.1-flash-1214", "deepseek-v41-flash-1214", "dsv41-1214"}) {
++    if (!lower.starts_with(prefix)) continue;
++    if (lower.size() == prefix.size()) return true;
++    const char sep = lower[prefix.size()];
++    if (sep == '-' || sep == '_' || sep == '.') return true;
 +  }
 +  return false;
 +}
@@ -32551,8 +32550,7 @@ index 69f5381c..b7d2bd80 100644
 +uint64_t Dsv41Prompt::source_hash(Encoding encoding) {
 +  return encoding == Encoding::kLiteral ? 0x64737634312d3032ull : 0x64737634312d3031ull;  // "dsv41-02" / "dsv41-01"
 +}
- 
--std::string Dsv41Prompt::render(const minijson::Value& globals) {
++
 +namespace {
 +
 +void build_prompt(Prompt& out, const minijson::Value& globals, Dsv41Prompt::Encoding encoding) {
@@ -32560,7 +32558,7 @@ index 69f5381c..b7d2bd80 100644
    if (!globals.is_object()) refuse("globals must be an object");
    const minijson::Value* messages = globals.find("messages");
    if (!messages || !messages->is_array() || messages->items().empty()) refuse("messages is required and must be a non-empty array");
-@@ -334,32 +433,32 @@ std::string Dsv41Prompt::render(const minijson::Value& globals) {
+@@ -334,32 +431,32 @@ std::string Dsv41Prompt::render(const minijson::Value& globals) {
      if (!role || !role->is_string()) refuse(where + ".role must be a string");
      Msg msg;
      msg.role = std::string(role->as_string());
@@ -32608,7 +32606,7 @@ index 69f5381c..b7d2bd80 100644
        refuse(where + ": unknown role '" + msg.role + "' (system, user, assistant, tool)");
      }
      raw.push_back(std::move(msg));
-@@ -451,43 +550,45 @@ std::string Dsv41Prompt::render(const minijson::Value& globals) {
+@@ -451,43 +548,45 @@ std::string Dsv41Prompt::render(const minijson::Value& globals) {
  
    // ---- render ---------------------------------------------------------------------
    const int last_user = find_last_user_index(msgs);
@@ -32678,7 +32676,7 @@ index 69f5381c..b7d2bd80 100644
      } else {
        refuse("unknown role after preprocessing: " + m.role);
      }
-@@ -496,14 +597,28 @@ std::string Dsv41Prompt::render(const minijson::Value& globals) {
+@@ -496,14 +595,28 @@ std::string Dsv41Prompt::render(const minijson::Value& globals) {
      const bool followed_by_other =
          index + 1 < msgs.size() && msgs[index + 1].role != "assistant";
      if (!followed_by_other && (m.role == "user" || (m.role == "system" && index > 0))) {
@@ -34224,7 +34222,7 @@ index 00000000..7888efb4
 +  DGPP_CUDA_OK(cudaStreamDestroy(stream));
 +}
 diff --git a/tests/host/dsv41_prompt_test.cpp b/tests/host/dsv41_prompt_test.cpp
-index 17685bae..2da93450 100644
+index 17685bae..ac7d1cdb 100644
 --- a/tests/host/dsv41_prompt_test.cpp
 +++ b/tests/host/dsv41_prompt_test.cpp
 @@ -5,6 +5,7 @@
@@ -34235,7 +34233,7 @@ index 17685bae..2da93450 100644
  #include <cstdio>
  #include <cstdlib>
  #include <filesystem>
-@@ -56,6 +57,97 @@ std::string escaped(const std::string& s, size_t limit = 400) {
+@@ -56,6 +57,109 @@ std::string escaped(const std::string& s, size_t limit = 400) {
  
  }  // namespace
  
@@ -34253,12 +34251,24 @@ index 17685bae..2da93450 100644
 +          "derived 1214 ID selects literal encoding without encoding.py");
 +  require(P::encoding_for_checkpoint("", "Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8") == literal,
 +          "mixed-case derived 1214 ID selects literal encoding");
++  require(P::encoding_for_checkpoint("", "org/DeepSeek-V4.1-Flash-1214_fp8") == literal,
++          "underscore-separated 1214 ID selects literal encoding");
++  require(P::encoding_for_checkpoint("", "org/DeepSeek-V4.1-Flash-1214.v2") == literal,
++          "dot-separated 1214 ID selects literal encoding");
++  require(P::encoding_for_checkpoint("", "dsv41-1214-uncensored") == literal,
++          "bare dsv41-1214 repo ID selects literal encoding");
 +  require(P::encoding_for_checkpoint("", "deepseek-ai/DeepSeek-V4.1-Flash") == legacy,
 +          "base V4.1-Flash ID stays legacy");
 +  require(P::encoding_for_checkpoint("", "deepseek-ai/DeepSeek-V4.1-Flash-1017") == legacy,
 +          "1017 ID stays legacy");
 +  require(P::encoding_for_checkpoint("", "deepseek-ai/DeepSeek-V4.1-Flash-12140") == legacy,
 +          "non-boundary 12140 ID must not false-match 1214");
++  require(P::encoding_for_checkpoint("", "DeepSeek-V4.1-Flash-1214/DeepSeek-V4.1-Flash-1017") == legacy,
++          "org prefix containing 1214 must not override repo name");
++  require(P::encoding_for_checkpoint("", "dsv41-1214/legacy") == legacy,
++          "org prefix dsv41-1214 must not match legacy repo");
++  require(P::encoding_for_checkpoint("", "org/DeepSeek-V4.1-Flash-1214a") == legacy,
++          "non-separator suffix 1214a must not false-match 1214");
 +
 +  // Checkpoint directory inspection fallback via encoding/encoding.py.
 +  const auto base = std::filesystem::temp_directory_path() / "dgpp_dsv41_enc_test";
@@ -34333,7 +34343,7 @@ index 17685bae..2da93450 100644
  DGPP_TEST(dsv41_prompt_differential_goldens) {
    const std::string kGoldenPath = golden_path(g_argc, g_argv);
    const std::vector<std::string> lines = [&] {
-@@ -80,6 +172,26 @@ DGPP_TEST(dsv41_prompt_differential_goldens) {
+@@ -80,6 +184,26 @@ DGPP_TEST(dsv41_prompt_differential_goldens) {
    const dgpp::text::Tokenizer tok =
        dgpp::text::Tokenizer::load((std::filesystem::path(snap) / "tokenizer.json").string());
    const dgpp::serve::Dsv41Frontend frontend(&tok);
