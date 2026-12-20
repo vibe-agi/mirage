@@ -81,7 +81,7 @@ index 67ed7cbd..3499527f 100644
  add_test(NAME ergo_kernels_test COMMAND ergo_kernels_test)
  set_tests_properties(ergo_kernels_test PROPERTIES SKIP_RETURN_CODE 2)
 diff --git a/apps/dgpp_serve.cpp b/apps/dgpp_serve.cpp
-index 91c43a91..c186fb56 100644
+index 91c43a91..eeb40bde 100644
 --- a/apps/dgpp_serve.cpp
 +++ b/apps/dgpp_serve.cpp
 @@ -69,6 +69,7 @@
@@ -161,7 +161,7 @@ index 91c43a91..c186fb56 100644
 +  }
    void set_prefill_group(bool on) override { eng.set_prefill_group(on); }
  };
-
+ 
 @@ -806,7 +829,8 @@ struct Dsv41Family final : ServeFamily {
    std::string ckpt;
    std::vector<int64_t> eos;
@@ -221,7 +221,7 @@ index 91c43a91..c186fb56 100644
    // configurable selection, so a key that names one is a misconfiguration.
    if (index_topk > 0 || candidate_topk_blocks > 0 || candidate_block_size > 0)
 @@ -1767,7 +1805,7 @@ int prefix_arena_slots(size_t bytes, double gib) {
-
+ 
  int serve_openai(dgpp::sched::SchedulerEngine* engine, int64_t vocab_size,
                   const std::vector<int64_t>& eos_ids, const std::string& ckpt,
 -                 const std::string& model_display, const ServeKnobs& k,
@@ -229,20 +229,24 @@ index 91c43a91..c186fb56 100644
                   bool no_eos, double boot_s,
                   dgpp::serve::JournalWriter* journal,
                   dgpp::serve::OpStreamObserver* oplog, const std::string& family_name,
-@@ -1784,8 +1822,9 @@ int serve_openai(dgpp::sched::SchedulerEngine* engine, int64_t vocab_size,
+@@ -1784,10 +1822,11 @@ int serve_openai(dgpp::sched::SchedulerEngine* engine, int64_t vocab_size,
    std::unique_ptr<dgpp::serve::ModelFrontend> frontend;
    uint64_t template_hash = 0;
    if (family_name == "deepseek_v41") {
 -    frontend = std::make_unique<dgpp::serve::Dsv41Frontend>(&tok);
 -    template_hash = dgpp::text::Dsv41Prompt::source_hash();
+-    DGPP_LOG_INFO("serve: tokenizer {:#x}, the DeepSeek-V4.1 prompt renderer {:#x}", tok.revision_hash(),
+-                  template_hash);
 +    const auto encoding = dgpp::text::Dsv41Prompt::encoding_for_checkpoint(ckpt, model_id);
 +    frontend = std::make_unique<dgpp::serve::Dsv41Frontend>(&tok, encoding);
 +    template_hash = dgpp::text::Dsv41Prompt::source_hash(encoding);
-     DGPP_LOG_INFO("serve: tokenizer {:#x}, the DeepSeek-V4.1 prompt renderer {:#x}", tok.revision_hash(),
-                   template_hash);
++    DGPP_LOG_INFO("serve: tokenizer {:#x}, the DeepSeek-V4.1 prompt renderer {:#x} ({})", tok.revision_hash(),
++                  template_hash, dgpp::text::Dsv41Prompt::encoding_name(encoding));
    } else if (family_name == "deepseek_v4") {
+     frontend = std::make_unique<dgpp::serve::Dsv4Frontend>(&tok);
+     template_hash = dgpp::text::Dsv4Prompt::source_hash();
 @@ -1844,6 +1883,9 @@ int serve_openai(dgpp::sched::SchedulerEngine* engine, int64_t vocab_size,
-
+ 
    dgpp::serve::ServiceConfig scfg;
    scfg.file_inputs = k.file_inputs;
 +  const std::string model_display = model_alias.empty()
@@ -307,7 +311,7 @@ index 91c43a91..c186fb56 100644
 @@ -2231,12 +2289,12 @@ int main(int argc, char** argv) {
        "    per-token, per-window and per-cache-decision lines sit at DEBUG\n"
        "    (DGPP_LOG_LEVEL=debug)\n";
-
+ 
 -  std::string ckpt, model_id, peer, dflash_model;
 +  std::string ckpt, model_id, peer, journal_peer, dflash_model;
    bool dflash_verify_graph = true, dflash_draft_batch = true;
@@ -1112,7 +1116,7 @@ index 91c43a91..c186fb56 100644
 @@ -4699,7 +5066,7 @@ int main(int argc, char** argv) {
            }
          }
-
+ 
 -        if (rank != 0 && !rank0_config.empty() && rank0_config != config_digest) {
 +        if (rank != 0 && !rank0_config.empty() && rank0_config != warm_config_digest) {
            // The configuration check: this rank would run a
@@ -30767,7 +30771,7 @@ index d99175fa..4c7a90e5 100644
  // after the journal star forms and before either side builds a model.
  // Returns false when the stream ended or a stop arrived first; throws when
 diff --git a/src/serve/frontend.hpp b/src/serve/frontend.hpp
-index a9ad9ca6..9142f663 100644
+index a9ad9ca6..e2d65bf1 100644
 --- a/src/serve/frontend.hpp
 +++ b/src/serve/frontend.hpp
 @@ -46,6 +46,9 @@ class TextFrontend : public ModelFrontend {
@@ -30777,7 +30781,7 @@ index a9ad9ca6..9142f663 100644
 +  std::vector<int64_t> encode_raw(std::string_view text, bool add_special_tokens) const override {
 +    return add_special_tokens ? tok_->encode(text) : tok_->encode_content(text);
 +  }
-
+ 
    std::string decode_ids(const std::vector<int64_t>& ids) const override {
      // skip_special_tokens=true — the SSE content contract (EOS and the
 @@ -116,17 +119,25 @@ class TextFrontend : public ModelFrontend {
@@ -30793,7 +30797,7 @@ index a9ad9ca6..9142f663 100644
    }
    std::vector<int64_t> encode_text(std::string_view text) const override { return tok_->encode(text); }
 +  std::vector<int64_t> encode_raw(std::string_view text, bool add_special_tokens) const override {
-+    return add_special_tokens ? tok_->encode(text) : tok_->encode_content(text);
++    return add_special_tokens ? tok_->encode(text) : tok_->encode_literal(text);
 +  }
    std::string decode_ids(const std::vector<int64_t>& ids) const override {
      return tok_->decode(ids, /*skip_special_tokens=*/true);
@@ -30809,19 +30813,19 @@ index a9ad9ca6..9142f663 100644
    dgpp::text::ChatMarkers markers() const override { return markers_; }
    std::vector<int64_t> boundary_token_ids() const override {
 @@ -137,6 +148,7 @@ class Dsv41Frontend : public ModelFrontend {
-
+ 
   private:
    const dgpp::text::Tokenizer* tok_;
 +  Encoding encoding_;
    dgpp::text::ChatMarkers markers_;
  };
-
+ 
 @@ -159,6 +171,9 @@ class Dsv4Frontend : public ModelFrontend {
      markers_.dsml_dialect = kDsmlDialect;
    }
    std::vector<int64_t> encode_text(std::string_view text) const override { return tok_->encode(text); }
 +  std::vector<int64_t> encode_raw(std::string_view text, bool add_special_tokens) const override {
-+    return add_special_tokens ? tok_->encode(text) : tok_->encode_content(text);
++    return add_special_tokens ? tok_->encode(text) : tok_->encode_literal(text);
 +  }
    std::string decode_ids(const std::vector<int64_t>& ids) const override {
      return tok_->decode(ids, /*skip_special_tokens=*/true);
@@ -32291,28 +32295,28 @@ index 3b3aac12..f8295766 100644
      if (!space.empty()) {
        std::string description = std::string(space) + "." + name;
 diff --git a/src/text/dsv41_prompt.cpp b/src/text/dsv41_prompt.cpp
-index 69f5381c..0f368264 100644
+index 69f5381c..b7d2bd80 100644
 --- a/src/text/dsv41_prompt.cpp
 +++ b/src/text/dsv41_prompt.cpp
 @@ -1,11 +1,14 @@
  #include "text/dsv41_prompt.hpp"
-
+ 
  #include <algorithm>
 +#include <filesystem>
 +#include <fstream>
  #include <stdexcept>
  #include <utility>
  #include <vector>
-
+ 
  #include "text/chat_template.hpp"
 +#include "text/tokenizer.hpp"
-
+ 
  namespace dgpp::text {
  namespace {
 @@ -14,6 +17,61 @@ using dgpp::minijson::Member;
-
+ 
  [[noreturn]] void refuse(const std::string& what) { throw std::runtime_error("dsv41 prompt: " + what); }
-
+ 
 +// Emit the same prompt as text for inspection or as Flash-1214 tokens.
 +// Keep adjacent literal fragments together until a control token: BPE
 +// merges can cross the boundary between a template literal and a field.
@@ -32395,7 +32399,7 @@ index 69f5381c..0f368264 100644
    }
    return out;
  }
-
+ 
 -// A tool result's content: a string, or a list of parts reduced to its
 -// text parts "\n\n"-joined (the reference's process_image_messages runs
 -// before the merge, so a tool message's list content becomes that text;
@@ -32410,7 +32414,7 @@ index 69f5381c..0f368264 100644
 @@ -166,38 +217,37 @@ std::string render_tool_schema(const minijson::Value& tool) {
    return Value::map_value(std::move(members)).to_json(false);
  }
-
+ 
 -std::string render_tools(const minijson::Value& tools) {
 -  std::string schemas;
 +void render_tools(Prompt& out, const minijson::Value& tools) {
@@ -32470,12 +32474,12 @@ index 69f5381c..0f368264 100644
 -  return out;
 +  out.text += "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n";
  }
-
+ 
  // An assistant tool call off the OpenAI form: the qualified name and the
 @@ -265,15 +315,20 @@ ToolCall parse_tool_call(const minijson::Value& tc, const std::string& where) {
    return call;
  }
-
+ 
 -std::string render_call(const ToolCall& c) {
 -  const std::string D = Dsv41Prompt::kDsml;
 -  std::string lines;
@@ -32498,37 +32502,65 @@ index 69f5381c..0f368264 100644
 +  out.text += "\n";
 +  out.dsml("invoke>", true);
  }
-
+ 
  int find_last_user_index(const std::vector<Msg>& msgs) {
-@@ -309,9 +364,25 @@ bool Dsv41Prompt::reads(std::string_view name) {
+@@ -309,9 +364,53 @@ bool Dsv41Prompt::reads(std::string_view name) {
           name == "reasoning_effort";
  }
-
+ 
 -uint64_t Dsv41Prompt::source_hash() { return 0x64737634312d3031ull; }  // "dsv41-01": the renderer's first revision
++namespace {
++
++bool is_1214_model_id(std::string_view model_id) {
++  std::string lower;
++  lower.reserve(model_id.size());
++  for (unsigned char ch : model_id)
++    lower.push_back((ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : static_cast<char>(ch));
++  for (std::string_view needle : {"deepseek-v4.1-flash-1214", "dsv41-1214"}) {
++    size_t pos = lower.find(needle);
++    while (pos != std::string::npos) {
++      const size_t end = pos + needle.size();
++      const bool left_ok = (pos == 0 || lower[pos - 1] == '/' || lower[pos - 1] == '_' || lower[pos - 1] == '-');
++      const bool right_ok = (end == lower.size() || lower[end] < '0' || lower[end] > '9');
++      if (left_ok && right_ok) return true;
++      pos = lower.find(needle, pos + 1);
++    }
++  }
++  return false;
++}
++
++}  // namespace
++
 +Dsv41Prompt::Encoding Dsv41Prompt::encoding_for_checkpoint(const std::string& checkpoint, std::string_view model_id) {
-+  if (model_id == "deepseek-ai/DeepSeek-V4.1-Flash-1214") return Encoding::kLiteral;
++  if (is_1214_model_id(model_id)) return Encoding::kLiteral;
 +  // A local copy may have no repository ID. The tokenizer and model
 +  // config are identical across releases, and some 1017 packs ship Jinja
 +  // too. Check for the reference encoder's new entry point without running it.
-+  std::ifstream source(std::filesystem::path(checkpoint) / "encoding" / "encoding.py");
-+  for (std::string line; std::getline(source, line);)
-+    if (line.starts_with("def tokenize_prompt(")) return Encoding::kLiteral;
++  if (!checkpoint.empty()) {
++    std::ifstream source(std::filesystem::path(checkpoint) / "encoding" / "encoding.py");
++    for (std::string line; std::getline(source, line);)
++      if (line.starts_with("def tokenize_prompt(")) return Encoding::kLiteral;
++  }
 +  return Encoding::kLegacy;
++}
++
++const char* Dsv41Prompt::encoding_name(Encoding encoding) {
++  return encoding == Encoding::kLiteral ? "literal" : "legacy";
 +}
 +
 +uint64_t Dsv41Prompt::source_hash(Encoding encoding) {
 +  return encoding == Encoding::kLiteral ? 0x64737634312d3032ull : 0x64737634312d3031ull;  // "dsv41-02" / "dsv41-01"
 +}
-+
-+namespace {
-
+ 
 -std::string Dsv41Prompt::render(const minijson::Value& globals) {
++namespace {
++
 +void build_prompt(Prompt& out, const minijson::Value& globals, Dsv41Prompt::Encoding encoding) {
 +  const bool literal = encoding == Dsv41Prompt::Encoding::kLiteral;
    if (!globals.is_object()) refuse("globals must be an object");
    const minijson::Value* messages = globals.find("messages");
    if (!messages || !messages->is_array() || messages->items().empty()) refuse("messages is required and must be a non-empty array");
-@@ -334,32 +405,32 @@ std::string Dsv41Prompt::render(const minijson::Value& globals) {
+@@ -334,32 +433,32 @@ std::string Dsv41Prompt::render(const minijson::Value& globals) {
      if (!role || !role->is_string()) refuse(where + ".role must be a string");
      Msg msg;
      msg.role = std::string(role->as_string());
@@ -32576,8 +32608,8 @@ index 69f5381c..0f368264 100644
        refuse(where + ": unknown role '" + msg.role + "' (system, user, assistant, tool)");
      }
      raw.push_back(std::move(msg));
-@@ -451,43 +522,45 @@ std::string Dsv41Prompt::render(const minijson::Value& globals) {
-
+@@ -451,43 +550,45 @@ std::string Dsv41Prompt::render(const minijson::Value& globals) {
+ 
    // ---- render ---------------------------------------------------------------------
    const int last_user = find_last_user_index(msgs);
 -  const std::string D = kDsml;
@@ -32646,7 +32678,7 @@ index 69f5381c..0f368264 100644
      } else {
        refuse("unknown role after preprocessing: " + m.role);
      }
-@@ -496,14 +569,28 @@ std::string Dsv41Prompt::render(const minijson::Value& globals) {
+@@ -496,14 +597,28 @@ std::string Dsv41Prompt::render(const minijson::Value& globals) {
      const bool followed_by_other =
          index + 1 < msgs.size() && msgs[index + 1].role != "assistant";
      if (!followed_by_other && (m.role == "user" || (m.role == "system" && index > 0))) {
@@ -32679,10 +32711,10 @@ index 69f5381c..0f368264 100644
 +  out.flush();
 +  return std::move(out.ids);
  }
-
+ 
  std::string Dsv41Prompt::qualified_tool_name(const minijson::Value& tool) { return qualified_tool_name_of(tool); }
 diff --git a/src/text/dsv41_prompt.hpp b/src/text/dsv41_prompt.hpp
-index a8c43718..8583f18e 100644
+index a8c43718..d589c4a5 100644
 --- a/src/text/dsv41_prompt.hpp
 +++ b/src/text/dsv41_prompt.hpp
 @@ -1,8 +1,7 @@
@@ -32696,22 +32728,23 @@ index a8c43718..8583f18e 100644
  // (encoding/README.md):
  //   <｜begin▁of▁sentence｜>[<｜System｜>[effort prefix]{system}]
  //   <｜User｜>{user}<｜Assistant｜><think>{reasoning}</think>{content}[\n\n<｜DSML｜ calls>...]<｜end▁of▁sentence｜>
-@@ -30,20 +29,30 @@
+@@ -30,20 +29,31 @@
  #include <cstdint>
  #include <string>
  #include <string_view>
 +#include <vector>
-
+ 
  #include "loaders/minijson.hpp"
-
+ 
  namespace dgpp::text {
-
+ 
 +class Tokenizer;
 +
  class Dsv41Prompt {
   public:
 +  enum class Encoding { kLegacy, kLiteral };
 +  static Encoding encoding_for_checkpoint(const std::string& checkpoint, std::string_view model_id);
++  static const char* encoding_name(Encoding encoding);
 +
    // The service's globals: "messages" (the normalized OpenAI array; roles
    // system / user / assistant / tool), optional "tools" (the OpenAI
@@ -32728,13 +32761,13 @@ index a8c43718..8583f18e 100644
    // One OpenAI tool entry's name as the schema lists it and the model
    // writes it in a DSML invoke: "namespace::name" when a namespace is
    // present (the entry's or the function's; a "ns::name" in the name
-@@ -54,7 +63,7 @@ class Dsv41Prompt {
+@@ -54,7 +64,7 @@ class Dsv41Prompt {
    static bool reads(std::string_view name);
    // The renderer's revision (the prefix cache's key stands on it, as on a
    // Jinja template's source hash): bumped whenever the render changes.
 -  static uint64_t source_hash();
 +  static uint64_t source_hash(Encoding encoding = Encoding::kLegacy);
-
+ 
    static constexpr const char* kBos = "<｜begin▁of▁sentence｜>";
    static constexpr const char* kEos = "<｜end▁of▁sentence｜>";
 diff --git a/src/text/json_grammar.cpp b/src/text/json_grammar.cpp
@@ -34191,7 +34224,7 @@ index 00000000..7888efb4
 +  DGPP_CUDA_OK(cudaStreamDestroy(stream));
 +}
 diff --git a/tests/host/dsv41_prompt_test.cpp b/tests/host/dsv41_prompt_test.cpp
-index 17685bae..1c171025 100644
+index 17685bae..2da93450 100644
 --- a/tests/host/dsv41_prompt_test.cpp
 +++ b/tests/host/dsv41_prompt_test.cpp
 @@ -5,6 +5,7 @@
@@ -34202,7 +34235,105 @@ index 17685bae..1c171025 100644
  #include <cstdio>
  #include <cstdlib>
  #include <filesystem>
-@@ -80,6 +81,26 @@ DGPP_TEST(dsv41_prompt_differential_goldens) {
+@@ -56,6 +57,97 @@ std::string escaped(const std::string& s, size_t limit = 400) {
+ 
+ }  // namespace
+ 
++DGPP_TEST(dsv41_prompt_checkpoint_encoding_and_encode_raw) {
++  using P = dgpp::text::Dsv41Prompt;
++  const auto literal = P::Encoding::kLiteral;
++  const auto legacy = P::Encoding::kLegacy;
++  require(std::string_view(P::encoding_name(literal)) == "literal", "literal encoding name");
++  require(std::string_view(P::encoding_name(legacy)) == "legacy", "legacy encoding name");
++
++  // Derived 1214 model IDs must select kLiteral even if encoding/encoding.py is absent.
++  require(P::encoding_for_checkpoint("", "deepseek-ai/DeepSeek-V4.1-Flash-1214") == literal,
++          "official 1214 ID selects literal encoding");
++  require(P::encoding_for_checkpoint("", "OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored") == literal,
++          "derived 1214 ID selects literal encoding without encoding.py");
++  require(P::encoding_for_checkpoint("", "Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8") == literal,
++          "mixed-case derived 1214 ID selects literal encoding");
++  require(P::encoding_for_checkpoint("", "deepseek-ai/DeepSeek-V4.1-Flash") == legacy,
++          "base V4.1-Flash ID stays legacy");
++  require(P::encoding_for_checkpoint("", "deepseek-ai/DeepSeek-V4.1-Flash-1017") == legacy,
++          "1017 ID stays legacy");
++  require(P::encoding_for_checkpoint("", "deepseek-ai/DeepSeek-V4.1-Flash-12140") == legacy,
++          "non-boundary 12140 ID must not false-match 1214");
++
++  // Checkpoint directory inspection fallback via encoding/encoding.py.
++  const auto base = std::filesystem::temp_directory_path() / "dgpp_dsv41_enc_test";
++  std::filesystem::remove_all(base);
++  std::filesystem::create_directories(base / "with_lit" / "encoding");
++  std::filesystem::create_directories(base / "without_lit" / "encoding");
++  {
++    std::ofstream f(base / "with_lit" / "encoding" / "encoding.py");
++    f << "# comment\ndef tokenize_prompt(prompt, tokenizer):\n    return []\n";
++  }
++  {
++    std::ofstream f(base / "without_lit" / "encoding" / "encoding.py");
++    f << "def encode_messages(messages):\n    return ''\n";
++  }
++  require(P::encoding_for_checkpoint((base / "with_lit").string(), "custom/local-model") == literal,
++          "encoding.py with tokenize_prompt selects literal encoding");
++  require(P::encoding_for_checkpoint((base / "without_lit").string(), "custom/local-model") == legacy,
++          "encoding.py without tokenize_prompt stays legacy");
++
++  // Synthetic ByteLevel BPE tokenizer with <think> as an added special token:
++  // encode_raw(text, false) must NOT match added special tokens.
++  const auto tok_path = base / "tokenizer.json";
++  {
++    std::ofstream f(tok_path);
++    f << R"({
++  "added_tokens": [
++    {"id": 10, "content": "<think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
++    {"id": 11, "content": "</think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
++  ],
++  "normalizer": null,
++  "pre_tokenizer": {
++    "type": "Sequence",
++    "pretokenizers": [
++      {
++        "type": "Split",
++        "pattern": {
++          "Regex": "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
++        },
++        "behavior": "Isolated",
++        "invert": false
++      },
++      {"type": "ByteLevel", "add_prefix_space": false, "use_regex": false}
++    ]
++  },
++  "decoder": {"type": "ByteLevel"},
++  "model": {
++    "type": "BPE",
++    "ignore_merges": true,
++    "byte_fallback": false,
++    "unk_token": null,
++    "vocab": {
++      "a": 0, "<": 1, "t": 2, "h": 3, "i": 4, "n": 5, "k": 6, ">": 7, "Ġ": 8, "/": 9
++    },
++    "merges": []
++  }
++})";
++  }
++  const dgpp::text::Tokenizer tok = dgpp::text::Tokenizer::load(tok_path.string());
++  const dgpp::serve::Dsv41Frontend frontend(&tok, literal);
++  const std::string sample = "a <think> a";
++  const auto with_sp = frontend.encode_raw(sample, /*add_special_tokens=*/true);
++  const auto without_sp = frontend.encode_raw(sample, /*add_special_tokens=*/false);
++  require(std::find(with_sp.begin(), with_sp.end(), 10) != with_sp.end(),
++          "encode_raw(..., true) matches special token <think>");
++  require(std::find(without_sp.begin(), without_sp.end(), 10) == without_sp.end(),
++          "encode_raw(..., false) must not match special token <think>");
++  require(without_sp == tok.encode_literal(sample),
++          "encode_raw(..., false) matches Tokenizer::encode_literal");
++  std::filesystem::remove_all(base);
++}
++
+ DGPP_TEST(dsv41_prompt_differential_goldens) {
+   const std::string kGoldenPath = golden_path(g_argc, g_argv);
+   const std::vector<std::string> lines = [&] {
+@@ -80,6 +172,26 @@ DGPP_TEST(dsv41_prompt_differential_goldens) {
    const dgpp::text::Tokenizer tok =
        dgpp::text::Tokenizer::load((std::filesystem::path(snap) / "tokenizer.json").string());
    const dgpp::serve::Dsv41Frontend frontend(&tok);
