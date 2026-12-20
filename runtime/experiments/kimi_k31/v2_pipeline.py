@@ -282,6 +282,11 @@ class V2Pipeline(Pipeline):
         self.tip_scope = self.cache_scope
         return result
 
+    def _drop_turn(self, slot):
+        self.turns.pop(slot, None)
+        answers = self._exec_all(lambda _i, stage: stage.call(f"D {slot}", count=1))
+        return all(ans == struct.pack("<i", 1) for ans in answers)
+
     def _restore_prompt(self, prompt, limit):
         tip = self.prompt_tip
         if self.tip_scope != self.cache_scope:
@@ -297,6 +302,13 @@ class V2Pipeline(Pipeline):
                     and (match is None or len(ids) > match[0]) and ids == prompt[:len(ids)]):
                 match = (len(ids), slot, key)
 
+        # Verify match presence on all ranks before writing the outgoing turn so
+        # a >half-budget swap can safely count on reclaiming the incoming slot.
+        if match and not self._disk("H", match[2]):
+            self._drop_turn(match[1])
+            match = None
+            self.turn_misses += 1
+
         # Save only on a substantial branch switch. Roll back speculative and
         # generated rows to the last known prompt boundary before copying KV.
         if (self.tip_scope is not None and tip in self.checkpoints
@@ -305,12 +317,25 @@ class V2Pipeline(Pipeline):
             slot = next((s for s in TURN_SLOTS if s not in self.turns), None)
             if slot is None:
                 slot = next(s for s in self.turns if not match or s != match[1])
+            other = next(s for s in TURN_SLOTS if s != slot)
             self.turns.pop(slot, None)
             self.restore(tip)
             sha = self.prefix_key.copy()
             sha.update(array("I", self.history))
             key = f"{slot} {tip} {sha.hexdigest()}"
-            if self._disk("W", key):
+            reclaim = match[1] if match and match[1] == other else None
+            write_arg = f"{key} {reclaim}" if reclaim is not None else key
+            ok = self._disk("W", write_arg)
+            if not ok:
+                # Clear any partial writes on ranks that succeeded before retrying
+                # or giving up, preventing asymmetric cross-rank budget leaks.
+                self._drop_turn(slot)
+                if reclaim is None and other in self.turns:
+                    self._drop_turn(other)
+                    ok = self._disk("W", key)
+                    if not ok:
+                        self._drop_turn(slot)
+            if ok:
                 self.turns[slot] = (self.history.copy(), self.tip_scope, key)
                 self.turn_writes += 1
             else:
@@ -318,18 +343,19 @@ class V2Pipeline(Pipeline):
 
         if match:
             point, slot, key = match
-            del self.turns[slot]
-            if self._disk("H", key):
-                if self._disk("I", key) and all(s.pos == point for s in self.stages):
-                    self.history = prompt[:point]
-                    self.checkpoints.clear()
-                    self.suffix.reset()
-                    self.save()
-                    self.turn_hits += 1
-                    self.turn_tokens += point
-                    return point
-                # An import can fail after some ranks have already switched.
-                self.reset()
+            self.turns.pop(slot, None)
+            if self._disk("I", key) and all(s.pos == point for s in self.stages):
+                self.history = prompt[:point]
+                self.checkpoints.clear()
+                self.suffix.reset()
+                self.save()
+                self.turn_hits += 1
+                self.turn_tokens += point
+                return point
+            # An import can fail after some ranks have already switched or left
+            # the slot resident; drop on all ranks so total bytes stay in budget.
+            self._drop_turn(slot)
+            self.reset()
             self.turn_misses += 1
         return self.restore(limit)
 

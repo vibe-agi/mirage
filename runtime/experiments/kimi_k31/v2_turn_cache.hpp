@@ -29,12 +29,20 @@ class TurnCache {
     return e.data && e.bytes == bytes && e.key == key;
   }
 
+  void drop(size_t slot) { entries.at(slot) = {}; }
+
+  size_t total_bytes() const { return entries[0].bytes + entries[1].bytes; }
+
   template <typename Copy>
-  bool put(size_t slot, const std::string& key, size_t bytes, size_t available, Copy copy) {
+  bool put(size_t slot, const std::string& key, size_t bytes, size_t available, Copy copy,
+           int reclaim_slot = -1) {
     auto& e = entries.at(slot);
     const size_t old = e.bytes;
     e = {};
-    if (!bytes || bytes > budget - entries[1 - slot].bytes ||
+    const size_t other = 1 - slot;
+    const size_t kept_other =
+        (reclaim_slot == static_cast<int>(other)) ? 0 : entries[other].bytes;
+    if (!bytes || bytes > budget - kept_other ||
         available < reserve || bytes > available - reserve + old) return false;
     std::unique_ptr<uint8_t[]> data(new (std::nothrow) uint8_t[bytes]);
     if (!data || !copy(data.get())) return false;

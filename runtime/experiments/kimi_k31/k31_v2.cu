@@ -3385,7 +3385,7 @@ struct EngineV2 {
     return 0;
   }
 
-  bool turn_cache_op(char op, int slot, int n, const std::string& header) {
+  bool turn_cache_op(char op, int slot, int n, const std::string& header, int reclaim_slot = -1) {
     size_t bytes = 0;
     prefix_tensors(n, [&](void*, size_t len) { bytes += len; return true; });
     if (op == 'H') return turn_cache.has(slot, header, bytes);
@@ -3413,12 +3413,12 @@ struct EngineV2 {
       ck(cudaStreamSynchronize(stream), "turn sync");
       return true;
     };
-    if (save) return turn_cache.put(slot, header, bytes, available_bytes(), copy);
+    if (save) return turn_cache.put(slot, header, bytes, available_bytes(), copy, reclaim_slot);
     return turn_cache.take(slot, header, bytes, copy);
   }
 
-  // Worker-local DCP=4 NVMe prefix cache (`H`/`I`/`W <slot> <n> <64-hex-sha>`).
-  bool prefix_cache_op(char op, int slot, int n, const std::string& key) {
+  // Worker-local DCP=4 NVMe prefix cache (`H`/`I`/`W <slot> <n> <64-hex-sha> [reclaim_slot]`).
+  bool prefix_cache_op(char op, int slot, int n, const std::string& key, int reclaim_slot = -1) {
     const char* dir = std::getenv("MIRAGE_K31_PREFIX_DIR");
     if (!dir || !dir[0]) return false;
     if (slot < 0 || slot > 3 || n < 1024 || n > (slot < 2 ? 32768 : 131072) ||
@@ -3428,7 +3428,10 @@ struct EngineV2 {
     const std::string file = std::string(dir) + "/prefix-" + std::to_string(slot) + ".bin";
     const std::string header = "K31-V2 " + std::to_string(rank) + " " + std::to_string(n) + " " +
                                (use_draft ? "1 " : "0 ") + key + "\n";
-    if (slot >= 2) return turn_cache_op(op, slot - 2, n, header);
+    if (slot >= 2) {
+      const int rel_reclaim = (reclaim_slot == 2 || reclaim_slot == 3) ? (reclaim_slot - 2) : -1;
+      return turn_cache_op(op, slot - 2, n, header, rel_reclaim);
+    }
     if (op == 'H') {
       std::ifstream in(file, std::ios::binary);
       std::string h(header.size(), '\0');
@@ -3952,11 +3955,21 @@ int main(int argc, char** argv) try {
       int slot = 0, n = 0;
       std::string key;
       if (!(in >> slot >> n >> key)) throw std::invalid_argument("bad H/I/W args");
+      int reclaim_slot = -1;
+      if (op == "W") {
+        int raw_reclaim = -1;
+        if (in >> raw_reclaim) reclaim_slot = raw_reclaim;
+      }
       auto t0 = std::chrono::steady_clock::now();
-      bool ok = eng.prefix_cache_op(op[0], slot, n, key);
+      bool ok = eng.prefix_cache_op(op[0], slot, n, key, reclaim_slot);
       auto t1 = std::chrono::steady_clock::now();
       double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
       reply(eng.host_pos, {ok ? 1 : 0}, ms);
+    } else if (op == "D") {
+      int slot = 0;
+      if (!(in >> slot) || slot < 2 || slot > 3) throw std::invalid_argument("bad D args");
+      eng.turn_cache.drop(static_cast<size_t>(slot - 2));
+      reply(eng.host_pos, {1}, 0.0);
     } else if (op == "T") {
       int mode = 0, pos = 0;
       if (!(in >> mode >> pos)) throw std::invalid_argument("bad T args");

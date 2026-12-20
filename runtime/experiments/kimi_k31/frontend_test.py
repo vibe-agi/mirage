@@ -797,6 +797,8 @@ class MockV2Rank:
         self.last_meta = (0, 0, 0)
         self.snaps = {}
         self.disk = {}
+        self.turn_budget = None
+        self.fail_w = False
         self.seen_vision_bytes = 0
         self.commands = []
         self.p = SimpleNamespace(poll=lambda: None)
@@ -838,13 +840,28 @@ class MockV2Rank:
         if op == "L":
             self.pos = self.snaps[parts[1]]
             return b""
+        if op == "D":
+            slot = parts[1]
+            self.disk.pop(slot, None)
+            return struct.pack("<i", 1)
         if op in ("H", "I", "W"):
             slot, n, key = parts[1], parts[2], parts[3]
             if op == "W":
+                if self.fail_w:
+                    return struct.pack("<i", 0)
+                reclaim = parts[4] if len(parts) > 4 else None
+                if self.turn_budget is not None and slot in ("2", "3"):
+                    other = "3" if slot == "2" else "2"
+                    other_n = 0 if reclaim == other else int(self.disk.get(other, ("0",))[0])
+                    if int(n) > self.turn_budget or int(n) + other_n > self.turn_budget:
+                        self.disk.pop(slot, None)
+                        return struct.pack("<i", 0)
                 self.disk[slot] = (n, key, True)
             match = self.disk.get(slot, ())[:2] == (n, key)
             if op == "I":
                 match = match and self.disk[slot][-1]
+                if match and slot in ("2", "3"):
+                    self.disk.pop(slot, None)
                 self.pos = int(n) if match else 0
                 self.snaps.clear()
             return struct.pack("<i", int(match))
@@ -1039,6 +1056,79 @@ class V2Checks(unittest.TestCase):
         self.assertIn("mirage_k31_turn_hits_total 1\n", metrics)
         self.assertIn("mirage_k31_turn_tokens_total 6000\n", metrics)
         self.assertIn("mirage_k31_prefix_disk_hits_total 0\n", metrics)
+
+    def test_v2_large_turn_swap_does_not_starve_against_budget(self):
+        # Each session uses 9000 tokens (> half of 14000 budget, <= full 14000 budget).
+        # Alternating A <-> B must succeed on every swap instead of rejecting W while
+        # the incoming slot is still waiting to be taken.
+        m = self.model
+        m.prefix_key = hashlib.sha256(b"v2-fixture")
+        for s in m.stages:
+            s.turn_budget = 14000
+        a = [17] * 9000 + [2]
+        b = [23] * 9000 + [3]
+        self.assertEqual(m.prefill(a)[0], 0)
+        self.assertEqual(m.prefill(b)[0], 0)
+        self.assertEqual(m.prefill(a + [5])[0], 9000)
+        self.assertEqual(m.prefill(b + [7])[0], 9000)
+        self.assertEqual(m.turn_hits, 2)
+        for s in m.stages:
+            resident = sum(int(s.disk[sl][0]) for sl in ("2", "3") if sl in s.disk)
+            self.assertLessEqual(resident, s.turn_budget)
+
+    def test_v2_partial_rank_write_failure_cleans_orphaned_slots(self):
+        # Rank 3 fails W while ranks 0..2 succeed; the failed slot must be dropped
+        # on all ranks so orphaned entries cannot deadlock future TurnCache writes.
+        m = self.model
+        m.prefix_key = hashlib.sha256(b"v2-fixture")
+        for s in m.stages:
+            s.turn_budget = 14000
+        a = [11] * 9000 + [1]
+        b = [22] * 9000 + [2]
+        c = [33] * 9000 + [3]
+        m.prefill(a)
+        m.stages[3].fail_w = True
+        m.prefill(b)
+        m.stages[3].fail_w = False
+        for s in m.stages:
+            self.assertEqual([sl for sl in ("2", "3") if sl in s.disk], [])
+        # Next switch must cleanly park B without being blocked by an orphan on ranks 0..2.
+        m.prefill(c)
+        self.assertEqual(m.prefill(b + [9])[0], 9000)
+        self.assertEqual(m.turn_hits, 1)
+
+    def test_v2_unmatched_large_session_evicts_older_turn_instead_of_dropping_recent(self):
+        m = self.model
+        m.prefix_key = hashlib.sha256(b"v2-fixture")
+        for s in m.stages:
+            s.turn_budget = 14000
+        a = [11] * 9000 + [1]
+        b = [22] * 9000 + [2]
+        c = [33] * 9000 + [3]
+        m.prefill(a)
+        m.prefill(b)  # parks A in slot 2
+        m.prefill(c)  # A + B > 14000 -> evict A and park B
+        self.assertEqual(m.prefill(b + [4])[0], 9000)
+        self.assertEqual(m.turn_hits, 1)
+
+    def test_v2_mixed_rank_import_failure_drops_failed_match_slot(self):
+        m = self.model
+        m.prefix_key = hashlib.sha256(b"v2-fixture")
+        for s in m.stages:
+            s.turn_budget = 14000
+        a = [17] * 9000 + [2]
+        b = [23] * 9000 + [3]
+        m.prefill(a)
+        m.prefill(b)
+        m.stages[2].disk["2"] = (*m.stages[2].disk["2"][:2], False)
+        keep, _ = m.prefill(a + [3])
+        self.assertEqual(keep, 0)
+        self.assertEqual(m.turn_hits, 0)
+        # Slot 2 (failed import) must have been dropped on all ranks so budget <= 14000.
+        for s in m.stages:
+            self.assertNotIn("2", s.disk)
+            resident = sum(int(s.disk[sl][0]) for sl in ("2", "3") if sl in s.disk)
+            self.assertLessEqual(resident, s.turn_budget)
 
     def test_v2_handshake_and_prefill_vision_rank0_only(self):
         img = struct.pack(f"<{HIDDEN}f", *([0.25] * HIDDEN))

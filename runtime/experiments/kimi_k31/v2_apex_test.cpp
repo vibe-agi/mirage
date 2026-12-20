@@ -943,6 +943,20 @@ static void test_turn_cache() {
   assert(!turns.has(0, "turn-a", 16));
   assert(!turns.put(0, "failed", 16, TurnCache::reserve + 16, [](uint8_t*) { return false; }));
   assert(!turns.has(0, "failed", 16));
+
+  // Large swap (> half budget each) succeeds when reclaiming the other slot,
+  // still enforces the reserve headroom, and drop() frees orphaned slots.
+  constexpr size_t half_plus = (TurnCache::budget / 2) + (64ull << 20);
+  auto noop = [](uint8_t*) { return true; };
+  assert(turns.put(0, "big-a", half_plus, TurnCache::reserve + half_plus, noop));
+  assert(!turns.put(1, "big-b", half_plus, 2 * TurnCache::reserve, noop));
+  assert(!turns.put(1, "big-b", half_plus, TurnCache::reserve + half_plus - 1, noop, /*reclaim_slot=*/0));
+  assert(turns.put(1, "big-b", half_plus, TurnCache::reserve + half_plus, noop, /*reclaim_slot=*/0));
+  assert(turns.take(0, "big-a", half_plus, noop));
+  assert(turns.total_bytes() == half_plus && turns.total_bytes() <= TurnCache::budget);
+  turns.drop(1);
+  assert(turns.total_bytes() == 0);
+  assert(!turns.has(1, "big-b", half_plus));
 }
 
 int main() {
