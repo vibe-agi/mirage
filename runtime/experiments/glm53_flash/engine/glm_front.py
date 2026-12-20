@@ -1605,7 +1605,10 @@ def anthropic_request(body, default_thinking, move_tool_images=False, count=Fals
     chat = {"messages": out, "tools": tools or None, "tool_choice": choice,
             "chat_template_kwargs": {"enable_thinking": thinking}}
     if thinking and effort is not None:
-        chat["chat_template_kwargs"]["reasoning_effort"] = effort
+        _effort_map = {"minimal": "low", "low": "low", "medium": "high", "high": "high", "xhigh": "max", "max": "max"}
+        chat["chat_template_kwargs"]["reasoning_effort"] = (
+            _effort_map.get(effort, effort) if isinstance(effort, str) else effort
+        )
     if (body.get("tool_choice") or {}).get("disable_parallel_tool_use") is True:
         chat["parallel_tool_calls"] = False
     opts = {"thinking": thinking, "stream": bool(body.get("stream", False)),

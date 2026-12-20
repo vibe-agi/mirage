@@ -847,6 +847,8 @@ class GatewayState:
         self._lock = threading.Lock()
         self._in_flight: dict[str, dict[str, Any]] = {}
         self._loop_fallbacks: dict[bytes, float] = {}
+        self.loop_fallback_blocked: int = 0
+        self.loop_stream_retries: int = 0
 
     def loop_fallback(self, tenant_id: str, recipe_id: str, session: str, body: dict[str, Any] | None,
                       *, record: bool = False) -> bool:
@@ -1202,10 +1204,44 @@ def make_gateway_server(
 
             is_inference = is_model_endpoint and not counting
             claude_session = self.headers.get("X-Claude-Code-Session-Id") if endpoint == "/v1/messages" else None
-            if (_LOOP_GUARD_ENABLED and is_inference and not is_stream and claude_session
-                    and gw.loop_fallback(tenant["tenant_id"], recipe_id, claude_session, req_json)):
+            matched_loop_retry = bool(
+                _LOOP_GUARD_ENABLED and is_inference and claude_session
+                and gw.loop_fallback(tenant["tenant_id"], recipe_id, claude_session, req_json)
+            )
+            if matched_loop_retry and not is_stream:
+                with gw._lock:
+                    gw.loop_fallback_blocked += 1
+                try:
+                    daemon.store.add_request(
+                        ts=wall_ts,
+                        tenant_id=tenant["tenant_id"],
+                        recipe_id=recipe_id,
+                        model=served_model or req_model or recipe_id,
+                        endpoint=endpoint,
+                        stream=False,
+                        status="loop_fallback",
+                        total_s=round(max(1e-6, gw._perf() - t_start), 4),
+                        client_ip=self._client_ip(),
+                        error_msg="loop_fallback:blocked_non_stream_retry",
+                    )
+                except Exception:
+                    pass
+                sys.stderr.write(
+                    f"[miraged.gateway] loop_fallback blocked recipe={recipe_id} "
+                    f"endpoint={endpoint} stream=false\n"
+                )
+                sys.stderr.flush()
                 self._send_client_error(endpoint, 400, _LOOP_ERROR)
                 return
+            is_loop_stream_retry = matched_loop_retry and is_stream
+            if is_loop_stream_retry:
+                with gw._lock:
+                    gw.loop_stream_retries += 1
+                sys.stderr.write(
+                    f"[miraged.gateway] loop_retry observed recipe={recipe_id} "
+                    f"endpoint={endpoint} stream=true\n"
+                )
+                sys.stderr.flush()
             translate_anthropic = (
                 method == "POST" and endpoint == "/v1/messages" and req_json is not None and prefer_translate
             )
@@ -1251,7 +1287,7 @@ def make_gateway_server(
                     if is_dgpp_engine and model_family == "deepseek_v41":
                         output_config = req_json.get("output_config")
                         effort = output_config.get("effort") if isinstance(output_config, dict) else None
-                        if effort in ("low", "medium", "high", "xhigh", "max") and (
+                        if effort in ("minimal", "low", "medium", "high", "xhigh", "max") and (
                             oai_req.get("chat_template_kwargs", {}).get("enable_thinking") is not False
                         ):
                             oai_req["reasoning_effort"] = effort
@@ -1344,6 +1380,11 @@ def make_gateway_server(
                 if status_str != "ok":
                     decode_tok_s = tpot_ms = prefill_tok_s = None
                 recorded_decode_tok_s = decode_tok_s
+                recorded_err_msg = err_msg
+                if is_loop_stream_retry:
+                    recorded_err_msg = (
+                        f"{recorded_err_msg} stream_retry" if recorded_err_msg else "loop_retry:stream_retry"
+                    )
                 try:
                     daemon.store.add_request(
                         ts=wall_ts,
@@ -1362,7 +1403,7 @@ def make_gateway_server(
                         tpot_ms=tpot_ms,
                         total_s=total_s,
                         client_ip=self._client_ip(),
-                        error_msg=err_msg,
+                        error_msg=recorded_err_msg,
                     )
                 except Exception:
                     pass

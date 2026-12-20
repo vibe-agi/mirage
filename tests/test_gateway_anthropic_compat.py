@@ -2139,6 +2139,11 @@ def test_dsv41_generation_config_and_repetition_guard(tmp_path: Path):
         sent = seen_bodies[-1][1]
         assert c == 200 and sent["presence_penalty"] == 0.25
         assert sent["reasoning_effort"] == "medium" and sent["max_tokens"] == 8192
+        c, _, _ = _post(gw_srv.server_address[1], "/v1/messages", {
+            "model": "deepseek-v41-flash-1214-uncensored", "messages": [{"role": "user", "content": "hi"}],
+            "thinking": {"type": "adaptive"}, "output_config": {"effort": "minimal"},
+        }, tok)
+        assert c == 200 and seen_bodies[-1][1].get("reasoning_effort") == "minimal"
 
         # 4. Normal streaming records sampling & reasoning_chars.
         c, _, raw_ok = _post(gw_srv.server_address[1], "/v1/messages", {"model": "deepseek-v41-flash-1214-uncensored", "temperature": 0.8, "stream": True, "messages": [{"role": "user", "content": "ok-trace-check"}]}, tok)
@@ -2270,6 +2275,37 @@ def test_dsv41_generation_config_and_repetition_guard(tmp_path: Path):
         for _ in range(2):
             status, _, body = messages("one", stream=False)
             assert status == 400 and b"reasoning_loop" in body and len(seen_bodies) == before
+        # Blocked non-stream fallbacks must be recorded in the request ledger.
+        recent_fb = daemon.store.recent_requests(limit=2)
+        assert len(recent_fb) == 2
+        assert all(
+            r["status"] == "loop_fallback"
+            and r["error_msg"] == "loop_fallback:blocked_non_stream_retry"
+            and r["decode_tok_s"] is None
+            for r in recent_fb
+        )
+        assert _gw.loop_fallback_blocked == 2
+
+        # Immediate identical stream=true retries are observed & logged, NOT blocked.
+        before_stream = len(seen_bodies)
+        c_retry, _, raw_retry = messages("one", stream=True)
+        assert c_retry == 200 and b"reasoning_loop" in raw_retry
+        assert len(seen_bodies) == before_stream + 1
+        assert _gw.loop_stream_retries == 1
+        deadline = time.monotonic() + 2.0
+        retry_row: dict[str, Any] | None = None
+        while time.monotonic() < deadline:
+            rows = daemon.store.recent_requests(limit=1)
+            if rows and rows[0]["status"] == "loop_guard" and "stream_retry" in (rows[0].get("error_msg") or ""):
+                retry_row = rows[0]
+                break
+            time.sleep(0.01)
+        assert retry_row is not None
+
+        # Unrelated session / sampling stream must not be flagged as a loop stream retry.
+        c_other, _, _ = messages("other", stream=True)
+        assert c_other == 200 and _gw.loop_stream_retries == 1
+
         previous = _gw._perf
         _gw._perf = lambda: previous() + 16
         assert messages("one", stream=False)[0] == 200

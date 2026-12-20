@@ -943,6 +943,142 @@ static void test_turn_cache() {
   assert(!turns.has(0, "turn-a", 16));
   assert(!turns.put(0, "failed", 16, TurnCache::reserve + 16, [](uint8_t*) { return false; }));
   assert(!turns.has(0, "failed", 16));
+
+  // Large swap (> half budget each) must keep TRUE physical peak <= TurnCache::budget
+  // at every chunk step (testing both 96K-class 552 MiB and 128K-class 700 MiB).
+  {
+    TurnCache big;
+    constexpr size_t b96 = 552ull << 20;
+    constexpr size_t b128 = 698ull << 20;
+    auto noop_put = [](uint8_t*, size_t, size_t) { return true; };
+    assert(big.put_chunked(0, "big-96k-a", b96, TurnCache::reserve + b96, noop_put));
+    // Non-swap put into the other slot must still fail when total > budget.
+    assert(!big.put_chunked(1, "big-96k-b", b96, 2 * TurnCache::reserve, noop_put));
+
+    // Bounded-chunk swap 96K <-> 96K with only 8.1 GiB available (100 MiB over reserve).
+    size_t observed_peak = 0;
+    std::vector<std::pair<size_t, size_t>> shapes = {
+        {108ull << 20, 108ull << 20},
+        {444ull << 20, 444ull << 20},
+    };
+    auto check_step = [&](size_t, size_t, uint8_t* stage, size_t s_len,
+                          const uint8_t* in, size_t l_len) {
+      if (s_len) stage[0] = 0x5A;
+      if (l_len) assert(in != nullptr);
+      observed_peak = std::max(observed_peak, big.live_bytes());
+      assert(big.live_bytes() <= TurnCache::budget);
+      return true;
+    };
+    assert(big.swap(1, "big-96k-b", b96, 0, "big-96k-a", b96,
+                    TurnCache::reserve + (100ull << 20), shapes, check_step));
+    assert(observed_peak <= TurnCache::budget);
+    assert(big.peak_bytes() <= TurnCache::budget);
+    assert(big.total_bytes() == b96 && big.has(1, "big-96k-b", b96) && !big.has(0, "big-96k-a", b96));
+
+    // Asymmetric 96K -> 128K swap (growing) must also stay strictly <= budget at peak,
+    // and fail cleanly when available < reserve + net_extra.
+    std::vector<std::pair<size_t, size_t>> grow_shapes = {
+        {108ull << 20, 108ull << 20},
+        {590ull << 20, 444ull << 20},
+    };
+    assert(!big.swap(0, "big-128k-c", b128, 1, "big-96k-b", b96,
+                     TurnCache::reserve + (64ull << 20), grow_shapes, check_step));
+    // Failed pre-check must leave slot 1 untouched.
+    assert(big.has(1, "big-96k-b", b96));
+    assert(big.swap(0, "big-128k-c", b128, 1, "big-96k-b", b96,
+                    TurnCache::reserve + (200ull << 20), grow_shapes, check_step));
+    assert(big.peak_bytes() <= TurnCache::budget);
+    assert(big.has(0, "big-128k-c", b128) && !big.has(1, "big-96k-b", b96));
+
+    // Data integrity check on small multi-tensor asymmetric swap (byte-exact round-trip).
+    TurnCache exact;
+    std::vector<uint8_t> gpu_t0(5 * 1024 * 1024 + 17);
+    std::vector<uint8_t> gpu_t1(9 * 1024 * 1024 + 31);
+    for (size_t i = 0; i < gpu_t0.size(); ++i) gpu_t0[i] = static_cast<uint8_t>((i * 7 + 3) & 0xFF);
+    for (size_t i = 0; i < gpu_t1.size(); ++i) gpu_t1[i] = static_cast<uint8_t>((i * 13 + 5) & 0xFF);
+    const std::vector<uint8_t> orig_a0 = gpu_t0, orig_a1 = gpu_t1;
+    const size_t a_bytes = gpu_t0.size() + gpu_t1.size();
+    assert(exact.put_chunked(0, "a", a_bytes, TurnCache::reserve + a_bytes + (8ull << 20),
+                             [&](uint8_t* dst, size_t off, size_t len) {
+                               size_t done = 0;
+                               while (done < len) {
+                                 size_t pos = off + done;
+                                 if (pos < gpu_t0.size()) {
+                                   size_t n = std::min(len - done, gpu_t0.size() - pos);
+                                   std::memcpy(dst + done, gpu_t0.data() + pos, n);
+                                   done += n;
+                                 } else {
+                                   size_t p1 = pos - gpu_t0.size();
+                                   size_t n = std::min(len - done, gpu_t1.size() - p1);
+                                   std::memcpy(dst + done, gpu_t1.data() + p1, n);
+                                   done += n;
+                                 }
+                               }
+                               return true;
+                             }));
+    // Replace GPU tensors with B (different size on t1: 11 MiB + 9 bytes).
+    std::vector<uint8_t> b_t0(gpu_t0.size()), b_t1(11 * 1024 * 1024 + 9);
+    for (size_t i = 0; i < b_t0.size(); ++i) b_t0[i] = static_cast<uint8_t>((i * 11 + 1) & 0xFF);
+    for (size_t i = 0; i < b_t1.size(); ++i) b_t1[i] = static_cast<uint8_t>((i * 17 + 9) & 0xFF);
+    const std::vector<uint8_t> orig_b0 = b_t0, orig_b1 = b_t1;
+    gpu_t0 = b_t0;
+    gpu_t1 = b_t1;
+    const size_t b_bytes = orig_b0.size() + orig_b1.size();
+    std::vector<std::pair<size_t, size_t>> ab_shapes = {
+        {orig_b0.size(), orig_a0.size()},
+        {orig_b1.size(), orig_a1.size()},
+    };
+    assert(exact.swap(1, "b", b_bytes, 0, "a", a_bytes, TurnCache::reserve + (64ull << 20), ab_shapes,
+                      [&](size_t tid, size_t off, uint8_t* stage, size_t s_len,
+                          const uint8_t* in, size_t l_len) {
+                        auto& g = (tid == 0) ? gpu_t0 : gpu_t1;
+                        if (s_len) std::memcpy(stage, g.data() + off, s_len);
+                        if (l_len) std::memcpy(g.data() + off, in, l_len);
+                        return true;
+                      }));
+    // GPU now holds A (prefix of gpu_t1 equals orig_a1), slot 1 holds B byte-exact!
+    assert(std::memcmp(gpu_t0.data(), orig_a0.data(), orig_a0.size()) == 0);
+    assert(std::memcmp(gpu_t1.data(), orig_a1.data(), orig_a1.size()) == 0);
+    std::vector<uint8_t> back_b(b_bytes);
+    assert(exact.take_chunked(1, "b", b_bytes, [&](const uint8_t* src, size_t off, size_t len) {
+      std::memcpy(back_b.data() + off, src, len);
+      return true;
+    }));
+    assert(std::memcmp(back_b.data(), orig_b0.data(), orig_b0.size()) == 0);
+    assert(std::memcmp(back_b.data() + orig_b0.size(), orig_b1.data(), orig_b1.size()) == 0);
+    exact.drop(0);
+    assert(exact.live_bytes() == 0);
+
+    // Non-monotonic tensor shapes near the budget ceiling: admission must reject
+    // when transient max_net + 4*stage_cap > budget, and accept safely when <= budget.
+    TurnCache tight;
+    constexpr size_t t_load = 500ull << 20;
+    assert(tight.put_chunked(0, "nm-load", t_load, TurnCache::reserve + t_load, noop_put));
+    // Tensor 0 saves 400 MiB while loading 0; tensor 1 saves 0 while loading 500 MiB
+    // -> transient net reaches 900 MiB > 896 MiB budget -> must reject without mutating slot 0.
+    std::vector<std::pair<size_t, size_t>> over_shapes = {
+        {400ull << 20, 0},
+        {0, 500ull << 20},
+    };
+    assert(!tight.swap(1, "nm-over", 400ull << 20, 0, "nm-load", t_load,
+                       2 * TurnCache::reserve, over_shapes,
+                       [](size_t, size_t, uint8_t*, size_t, const uint8_t*, size_t) { return true; }));
+    assert(tight.has(0, "nm-load", t_load));
+    // Tensor 0 saves 370 MiB + 17 bytes while loading 0 -> transient peak <= 886 MiB <= 896 MiB.
+    constexpr size_t s_ok = (370ull << 20) + 17;
+    std::vector<std::pair<size_t, size_t>> ok_shapes = {
+        {s_ok, 0},
+        {0, t_load},
+    };
+    assert(tight.swap(1, "nm-ok", s_ok, 0, "nm-load", t_load, 2 * TurnCache::reserve, ok_shapes,
+                      [&](size_t, size_t, uint8_t*, size_t, const uint8_t*, size_t) {
+                        assert(tight.live_bytes() <= TurnCache::budget);
+                        return true;
+                      }));
+    assert(tight.peak_bytes() <= TurnCache::budget);
+    tight.drop(1);
+    assert(tight.live_bytes() == 0);
+  }
 }
 
 int main() {

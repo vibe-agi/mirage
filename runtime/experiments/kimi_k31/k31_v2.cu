@@ -3386,35 +3386,138 @@ struct EngineV2 {
   }
 
   bool turn_cache_op(char op, int slot, int n, const std::string& header) {
+    std::vector<std::pair<uint8_t*, size_t>> tensors;
     size_t bytes = 0;
-    prefix_tensors(n, [&](void*, size_t len) { bytes += len; return true; });
+    prefix_tensors(n, [&](void* device, size_t len) {
+      tensors.emplace_back(static_cast<uint8_t*>(device), len);
+      bytes += len;
+      return true;
+    });
     if (op == 'H') return turn_cache.has(slot, header, bytes);
     const bool save = op == 'W';
-    auto copy = [&](uint8_t* ptr) {
-      if (save) {
-        if (host_pos != n) return false;
-        flush_kda_pending();
-      } else {
-        reset_state();
-      }
-      // Reuse the primary stream, with no transfer overlapping a decode graph.
-      prefix_tensors(n, [&](void* device, size_t len) {
+    auto copy_range = [&](uint8_t* host, size_t off, size_t len) -> bool {
+      size_t cursor = 0, done = 0;
+      for (const auto& [dev, tlen] : tensors) {
+        if (done == len) break;
+        if (cursor + tlen <= off + done) {
+          cursor += tlen;
+          continue;
+        }
+        const size_t t_off = (off + done) - cursor;
+        const size_t nbytes = std::min(len - done, tlen - t_off);
         if (save)
-          ck(cudaMemcpyAsync(ptr, device, len, cudaMemcpyDeviceToHost, stream), "turn D2H");
+          ck(cudaMemcpyAsync(host + done, dev + t_off, nbytes, cudaMemcpyDeviceToHost, stream), "turn D2H");
         else
-          ck(cudaMemcpyAsync(device, ptr, len, cudaMemcpyHostToDevice, stream), "turn H2D");
-        ptr += len;
-        return true;
-      });
-      if (!save) {
-        host_pos = n;
-        ck(cudaMemcpyAsync(d_pos, &host_pos, sizeof(int), cudaMemcpyHostToDevice, stream), "turn position");
+          ck(cudaMemcpyAsync(dev + t_off, host + done, nbytes, cudaMemcpyHostToDevice, stream), "turn H2D");
+        done += nbytes;
+        cursor += tlen;
       }
-      ck(cudaStreamSynchronize(stream), "turn sync");
-      return true;
+      ck(cudaStreamSynchronize(stream), "turn chunk sync");
+      return done == len;
     };
-    if (save) return turn_cache.put(slot, header, bytes, available_bytes(), copy);
-    return turn_cache.take(slot, header, bytes, copy);
+    if (save) {
+      if (host_pos != n) return false;
+      flush_kda_pending();
+      return turn_cache.put_chunked(slot, header, bytes, available_bytes(), copy_range);
+    }
+    bool started = false;
+    const bool ok = turn_cache.take_chunked(slot, header, bytes, [&](const uint8_t* src, size_t off, size_t len) {
+      if (!started) {
+        reset_state();
+        started = true;
+      }
+      return copy_range(const_cast<uint8_t*>(src), off, len);
+    });
+    if (ok) {
+      host_pos = n;
+      ck(cudaMemcpyAsync(d_pos, &host_pos, sizeof(int), cudaMemcpyHostToDevice, stream), "turn position");
+      ck(cudaStreamSynchronize(stream), "turn sync");
+    } else if (started) {
+      reset_state();
+    }
+    return ok;
+  }
+
+  bool turn_cache_swap(int save_slot, int save_n, const std::string& save_key,
+                       int load_slot, int load_n, const std::string& load_key) {
+    const char* dir = std::getenv("MIRAGE_K31_PREFIX_DIR");
+    if (!dir || !dir[0]) return false;
+    auto valid_key = [](const std::string& k) {
+      return k.size() == 64 && k.find_first_not_of("0123456789abcdef") == std::string::npos;
+    };
+    if ((save_slot != 2 && save_slot != 3) || (load_slot != 2 && load_slot != 3) || save_slot == load_slot ||
+        save_n < 1024 || save_n > 131072 || save_n > max_ctx ||
+        load_n < 1024 || load_n > 131072 || load_n > max_ctx ||
+        !valid_key(save_key) || !valid_key(load_key) || host_pos != save_n)
+      return false;
+
+    const std::string save_header = "K31-V2 " + std::to_string(rank) + " " + std::to_string(save_n) + " " +
+                                    (use_draft ? "1 " : "0 ") + save_key + "\n";
+    const std::string load_header = "K31-V2 " + std::to_string(rank) + " " + std::to_string(load_n) + " " +
+                                    (use_draft ? "1 " : "0 ") + load_key + "\n";
+
+    std::vector<uint8_t*> ptrs;
+    std::vector<std::pair<size_t, size_t>> shapes;
+    size_t save_bytes = 0, load_bytes = 0;
+    const int s_loc = dcp_local_count(save_n, rank);
+    const int l_loc = dcp_local_count(load_n, rank);
+    auto add = [&](void* dev, size_t sb, size_t lb) {
+      ptrs.push_back(static_cast<uint8_t*>(dev));
+      shapes.emplace_back(sb, lb);
+      save_bytes += sb;
+      load_bytes += lb;
+    };
+    for (auto& ly : stack) {
+      if (ly.kda) {
+        add(ly.kda->state, kKdaStateBytes, kKdaStateBytes);
+      } else {
+        auto& c = ly.dsa->cache;
+        add(c.kv_fp8, static_cast<size_t>(s_loc) * kCdim, static_cast<size_t>(l_loc) * kCdim);
+        add(c.kv_sc, static_cast<size_t>(s_loc) * 4 * sizeof(__half), static_cast<size_t>(l_loc) * 4 * sizeof(__half));
+        add(c.k_pe, static_cast<size_t>(s_loc) * kRope * sizeof(BF), static_cast<size_t>(l_loc) * kRope * sizeof(BF));
+        add(c.idx_fp8, static_cast<size_t>(s_loc) * kIdxDim, static_cast<size_t>(l_loc) * kIdxDim);
+        add(c.idx_sc, static_cast<size_t>(s_loc) * sizeof(__half), static_cast<size_t>(l_loc) * sizeof(__half));
+      }
+    }
+    if (draft) add(draft->ring, DFlash2V2::kRingElems * sizeof(BF), DFlash2V2::kRingElems * sizeof(BF));
+
+    flush_kda_pending();
+    bool started = false;
+    const bool ok = turn_cache.swap(
+        static_cast<size_t>(save_slot - 2), save_header, save_bytes,
+        static_cast<size_t>(load_slot - 2), load_header, load_bytes,
+        available_bytes(), shapes,
+        [&](size_t tid, size_t off, uint8_t* stage_save, size_t s_len,
+            const uint8_t* stage_load, size_t l_len) -> bool {
+          if (!started) {
+            std::fill(ckpt_pos.begin(), ckpt_pos.end(), -1);
+            spec_primed = false;
+            spec_primed_sampled = false;
+            spec_primed_anchor = -1;
+            spec_primed_pos = -1;
+            ck(cudaMemsetAsync(d_n_pend, 0, sizeof(int), stream), "swap npend zero");
+            ck(cudaMemsetAsync(d_vstats, 0, 4 * sizeof(int), stream), "swap vstats zero");
+            ck(cudaMemsetAsync(d_invalid, 0, sizeof(int), stream), "swap invalid zero");
+            started = true;
+          }
+          if (s_len > 0) {
+            ck(cudaMemcpyAsync(stage_save, ptrs[tid] + off, s_len, cudaMemcpyDeviceToHost, stream), "swap D2H");
+            ck(cudaStreamSynchronize(stream), "swap D2H sync");
+          }
+          if (l_len > 0) {
+            ck(cudaMemcpyAsync(ptrs[tid] + off, stage_load, l_len, cudaMemcpyHostToDevice, stream), "swap H2D");
+            ck(cudaStreamSynchronize(stream), "swap H2D sync");
+          }
+          return true;
+        });
+    if (ok) {
+      host_pos = load_n;
+      ck(cudaMemcpyAsync(d_pos, &host_pos, sizeof(int), cudaMemcpyHostToDevice, stream), "swap position");
+      ck(cudaStreamSynchronize(stream), "swap finish sync");
+    } else if (started) {
+      reset_state();
+    }
+    return ok;
   }
 
   // Worker-local DCP=4 NVMe prefix cache (`H`/`I`/`W <slot> <n> <64-hex-sha>`).
@@ -3957,6 +4060,21 @@ int main(int argc, char** argv) try {
       auto t1 = std::chrono::steady_clock::now();
       double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
       reply(eng.host_pos, {ok ? 1 : 0}, ms);
+    } else if (op == "X") {
+      int save_slot = 0, save_n = 0, load_slot = 0, load_n = 0;
+      std::string save_key, load_key;
+      if (!(in >> save_slot >> save_n >> save_key >> load_slot >> load_n >> load_key))
+        throw std::invalid_argument("bad X args");
+      auto t0 = std::chrono::steady_clock::now();
+      bool ok = eng.turn_cache_swap(save_slot, save_n, save_key, load_slot, load_n, load_key);
+      auto t1 = std::chrono::steady_clock::now();
+      double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+      reply(eng.host_pos, {ok ? 1 : 0}, ms);
+    } else if (op == "D") {
+      int slot = 0;
+      if (!(in >> slot) || slot < 2 || slot > 3) throw std::invalid_argument("bad D args");
+      eng.turn_cache.drop(static_cast<size_t>(slot - 2));
+      reply(eng.host_pos, {1}, 0.0);
     } else if (op == "T") {
       int mode = 0, pos = 0;
       if (!(in >> mode >> pos)) throw std::invalid_argument("bad T args");
