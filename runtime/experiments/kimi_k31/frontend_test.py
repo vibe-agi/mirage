@@ -822,7 +822,9 @@ class MockV2Rank:
         self.snaps = {}
         self.disk = {}
         self.turn_budget = None
+        self.turn_peak = 0
         self.fail_w = False
+        self.fail_x = False
         self.seen_vision_bytes = 0
         self.commands = []
         self.p = SimpleNamespace(poll=lambda: None)
@@ -868,19 +870,37 @@ class MockV2Rank:
             slot = parts[1]
             self.disk.pop(slot, None)
             return struct.pack("<i", 1)
+        if op == "X":
+            s_slot, s_n, s_key, l_slot, l_n, l_key = parts[1:7]
+            if self.fail_x:
+                return struct.pack("<i", 0)
+            cur = self.disk.get(l_slot)
+            if not cur or cur[:2] != (l_n, l_key) or not cur[-1]:
+                return struct.pack("<i", 0)
+            peak = max(int(s_n), int(l_n))
+            if self.turn_budget is not None and peak > self.turn_budget:
+                return struct.pack("<i", 0)
+            self.turn_peak = max(self.turn_peak, peak)
+            self.disk.pop(l_slot, None)
+            self.disk[s_slot] = (s_n, s_key, True)
+            self.pos = int(l_n)
+            self.snaps.clear()
+            return struct.pack("<i", 1)
         if op in ("H", "I", "W"):
             slot, n, key = parts[1], parts[2], parts[3]
             if op == "W":
                 if self.fail_w:
                     return struct.pack("<i", 0)
-                reclaim = parts[4] if len(parts) > 4 else None
                 if self.turn_budget is not None and slot in ("2", "3"):
                     other = "3" if slot == "2" else "2"
-                    other_n = 0 if reclaim == other else int(self.disk.get(other, ("0",))[0])
+                    other_n = int(self.disk.get(other, ("0",))[0])
                     if int(n) > self.turn_budget or int(n) + other_n > self.turn_budget:
                         self.disk.pop(slot, None)
                         return struct.pack("<i", 0)
                 self.disk[slot] = (n, key, True)
+                if slot in ("2", "3"):
+                    res = sum(int(self.disk[sl][0]) for sl in ("2", "3") if sl in self.disk)
+                    self.turn_peak = max(self.turn_peak, res)
             match = self.disk.get(slot, ())[:2] == (n, key)
             if op == "I":
                 match = match and self.disk[slot][-1]
@@ -1099,6 +1119,46 @@ class V2Checks(unittest.TestCase):
         for s in m.stages:
             resident = sum(int(s.disk[sl][0]) for sl in ("2", "3") if sl in s.disk)
             self.assertLessEqual(resident, s.turn_budget)
+            self.assertLessEqual(s.turn_peak, s.turn_budget)
+
+    def test_v2_swap_rejection_falls_back_to_import_without_saving_outgoing(self):
+        # If all ranks reject X (e.g. tight RAM), gracefully abandon outgoing save
+        # while still hitting the intact incoming match slot via I.
+        m = self.model
+        m.prefix_key = hashlib.sha256(b"v2-fixture")
+        for s in m.stages:
+            s.turn_budget = 14000
+        a = [17] * 9000 + [2]
+        b = [23] * 9000 + [3]
+        m.prefill(a)
+        m.prefill(b)
+        for s in m.stages:
+            s.fail_x = True
+        keep, _ = m.prefill(a + [5])
+        self.assertEqual(keep, 9000)
+        self.assertEqual(m.turn_hits, 1)
+        for s in m.stages:
+            self.assertEqual([sl for sl in ("2", "3") if sl in s.disk], [])
+
+    def test_v2_partial_rank_swap_failure_resets_and_cleans_all_ranks(self):
+        # Ranks 0..2 execute X while rank 3 rejects X: both save_slot and match_slot
+        # must be dropped across all 4 ranks and GPU state reset cleanly without divergence.
+        m = self.model
+        m.prefix_key = hashlib.sha256(b"v2-fixture")
+        for s in m.stages:
+            s.turn_budget = 14000
+        a = [17] * 9000 + [2]
+        b = [23] * 9000 + [3]
+        m.prefill(a)
+        m.prefill(b)
+        m.stages[3].fail_x = True
+        keep, _ = m.prefill(a + [5])
+        m.stages[3].fail_x = False
+        self.assertEqual(keep, 0)
+        for s in m.stages:
+            self.assertEqual([sl for sl in ("2", "3") if sl in s.disk], [])
+            self.assertLessEqual(s.turn_peak, s.turn_budget)
+            self.assertEqual(s.pos, len(a) + 1)
 
     def test_v2_partial_rank_write_failure_cleans_orphaned_slots(self):
         # Rank 3 fails W while ranks 0..2 succeed; the failed slot must be dropped

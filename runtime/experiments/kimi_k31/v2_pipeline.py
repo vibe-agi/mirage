@@ -287,6 +287,10 @@ class V2Pipeline(Pipeline):
         answers = self._exec_all(lambda _i, stage: stage.call(f"D {slot}", count=1))
         return all(ans == struct.pack("<i", 1) for ans in answers)
 
+    def _swap_turn(self, save_key, load_key):
+        answers = self._exec_all(lambda _i, stage: stage.call(f"X {save_key} {load_key}", count=1))
+        return all(ans == struct.pack("<i", 1) for ans in answers)
+
     def _restore_prompt(self, prompt, limit):
         tip = self.prompt_tip
         if self.tip_scope != self.cache_scope:
@@ -302,18 +306,55 @@ class V2Pipeline(Pipeline):
                     and (match is None or len(ids) > match[0]) and ids == prompt[:len(ids)]):
                 match = (len(ids), slot, key)
 
-        # Verify match presence on all ranks before writing the outgoing turn so
-        # a >half-budget swap can safely count on reclaiming the incoming slot.
+        # Verify match presence on all ranks before saving or swapping.
         if match and not self._disk("H", match[2]):
             self._drop_turn(match[1])
             match = None
             self.turn_misses += 1
 
+        need_save = (
+            self.tip_scope is not None and tip in self.checkpoints
+            and tip <= MAX_TURN_TOKENS and tip - limit >= V2_PREFILL_CHUNK
+            and all(isinstance(t, int) for t in self.history[:tip])
+        )
+
+        # When both saving outgoing state and loading a verified match, perform
+        # an atomic bounded-chunk swap (`X`) so physical peak stays <= budget.
+        if need_save and match:
+            point, match_slot, match_key = match
+            slot = next(s for s in TURN_SLOTS if s != match_slot)
+            self.turns.pop(slot, None)
+            self.restore(tip)
+            outgoing = self.history.copy()
+            sha = self.prefix_key.copy()
+            sha.update(array("I", outgoing))
+            save_key = f"{slot} {tip} {sha.hexdigest()}"
+            if self._swap_turn(save_key, match_key) and all(s.pos == point for s in self.stages):
+                self.turns.pop(match_slot, None)
+                self.turns[slot] = (outgoing, self.tip_scope, save_key)
+                self.history = prompt[:point]
+                self.checkpoints.clear()
+                self.suffix.reset()
+                self.save()
+                self.turn_writes += 1
+                self.turn_hits += 1
+                self.turn_tokens += point
+                return point
+            # Swap rejected or failed on at least one rank: drop any partial
+            # save_slot, and if match_slot is still intact fall back to loading
+            # match_slot (abandoning the outgoing save); otherwise reset cleanly.
+            self._drop_turn(slot)
+            self.turn_misses += 1
+            if not self._disk("H", match_key):
+                self._drop_turn(match_slot)
+                self.reset()
+                self.turn_misses += 1
+                return self.restore(limit)
+            need_save = False
+
         # Save only on a substantial branch switch. Roll back speculative and
         # generated rows to the last known prompt boundary before copying KV.
-        if (self.tip_scope is not None and tip in self.checkpoints
-                and tip <= MAX_TURN_TOKENS and tip - limit >= V2_PREFILL_CHUNK
-                and all(isinstance(t, int) for t in self.history[:tip])):
+        if need_save:
             slot = next((s for s in TURN_SLOTS if s not in self.turns), None)
             if slot is None:
                 slot = next(s for s in self.turns if not match or s != match[1])
@@ -323,14 +364,12 @@ class V2Pipeline(Pipeline):
             sha = self.prefix_key.copy()
             sha.update(array("I", self.history))
             key = f"{slot} {tip} {sha.hexdigest()}"
-            reclaim = match[1] if match and match[1] == other else None
-            write_arg = f"{key} {reclaim}" if reclaim is not None else key
-            ok = self._disk("W", write_arg)
+            ok = self._disk("W", key)
             if not ok:
                 # Clear any partial writes on ranks that succeeded before retrying
                 # or giving up, preventing asymmetric cross-rank budget leaks.
                 self._drop_turn(slot)
-                if reclaim is None and other in self.turns:
+                if other in self.turns and (not match or match[1] != other):
                     self._drop_turn(other)
                     ok = self._disk("W", key)
                     if not ok:
