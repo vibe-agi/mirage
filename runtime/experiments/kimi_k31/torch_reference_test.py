@@ -84,6 +84,45 @@ class TestTeacherPath(unittest.TestCase):
 
 
 class TestExpertWeights(unittest.TestCase):
+    def test_mxfp4_group_scales_and_low_nibble_first(self):
+        # Exercise every E2M1 code and a different exponent for the second group.
+        packed = torch.tensor([0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe] * 4,
+                              dtype=torch.uint8).reshape(1, 1, 32)
+        scale = torch.tensor([[[126, 129]]], dtype=torch.uint8)
+        decoded = ref.unpack_mxfp4(packed, scale)
+        values = [0., .5, 1., 1.5, 2., 3., 4., 6.]
+        group = torch.tensor((values + [-x for x in values]) * 2)
+        expected = torch.cat((group / 2, group * 4)).reshape(1, 1, 64).bfloat16()
+        torch.testing.assert_close(decoded, expected, rtol=0, atol=0)
+        with self.assertRaisesRegex(ValueError, "shape"):
+            ref.unpack_mxfp4(packed, scale[..., :1])
+        scale[..., 1] = 255
+        with self.assertRaisesRegex(ValueError, "255"):
+            ref.unpack_mxfp4(packed, scale)
+
+    def test_public_checkpoint_uses_six_digit_total_and_expert_ids(self):
+        import json
+        from pathlib import Path
+        import tempfile
+        import struct
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "model-00002-of-000096.safetensors"
+            header, data = {}, bytearray()
+            for expert, byte in [(4, 0x22), (9, 0x44)]:
+                prefix = f"language_model.model.layers.1.block_sparse_moe.experts.{expert}.w1."
+                for k, values in [("weight_packed", [byte] * 16), ("weight_scale", [127])]:
+                    start = len(data)
+                    data.extend(values)
+                    header[prefix+k] = dict(dtype="U8", shape=[1, len(values)], data_offsets=[start, len(data)])
+            raw = json.dumps(header).encode()
+            path.write_bytes(struct.pack("<Q", len(raw)) + raw + data)
+            with self.assertRaises(FileNotFoundError):
+                ref.Weights(path.parent, 1, "cpu")
+            w = ref.Weights(path.parent, 1, "cpu", mxfp4=True)
+            dense = w.mxfp4_projection([9, 4], "w1")
+            self.assertEqual(dense.shape, (2, 1, 32))
+            self.assertEqual(dense[:, 0, 0].tolist(), [2., 1.])
+
     def test_all_five_storage_widths_against_independent_bit_planes(self):
         from verify import decode_rows, table
         rng = np.random.default_rng(47)

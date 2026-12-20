@@ -1,8 +1,9 @@
-"""Offline Kimi K3.1 short-prefix reference on the original JANGT files.
+"""Offline Kimi K3.1 short-prefix reference on JANGT or public MXFP4 files.
 
 Process consecutive layers on any host that has the matching raw shards. No
 service binary, repack, draft, cache, request parser or distributed collectives.
-The 8K limit keeps the explicit attention matrices bounded. See torch_reference_test.py.
+Both weight formats use BF16 projections here. This isolates weight changes
+without emulating MXFP8 activations. The explicit attention path is limited to 8K.
 """
 from __future__ import annotations
 
@@ -92,6 +93,22 @@ def unpack(packed, offsets, bits, book, rows, cols):
     return book[codes].flatten(-2).bfloat16()
 
 
+def unpack_mxfp4(packed, scales):
+    """OCP E2M1 pairs with a shared E8M0 exponent per 32 columns."""
+    if packed.dtype != torch.uint8 or scales.dtype != torch.uint8:
+        raise ValueError("expected uint8 MXFP4 weights and scales")
+    if packed.shape[:-1] != scales.shape[:-1] or packed.size(-1) != scales.size(-1) * 16:
+        raise ValueError("invalid MXFP4 group shape")
+    if (scales == 255).any():
+        raise ValueError("invalid E8M0 scale 255")
+    values = [0., .5, 1., 1.5, 2., 3., 4., 6.]
+    table = torch.tensor(values + [-v for v in values], device=packed.device, dtype=torch.bfloat16)
+    codes = torch.stack((packed & 15, packed >> 4), -1)
+    dense = table.index_select(0, codes.flatten().int()).view(*scales.shape, 32)
+    scale = torch.exp2(scales.float() - 127).bfloat16()
+    return dense.mul_(scale[..., None]).flatten(-2)
+
+
 def rms(x):
     x = x.float()
     return x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-5)
@@ -106,8 +123,10 @@ class Weights:
     types = {"F32": torch.float32, "BF16": torch.bfloat16, "F16": torch.float16,
              "I8": torch.int8, "U8": torch.uint8, "I32": torch.int32}
 
-    def __init__(self, root, layer, device):
-        path = root / f"model-{layer + 1:05d}-of-00096.safetensors"
+    def __init__(self, root, layer, device, *, mxfp4=False):
+        self.mxfp4 = mxfp4
+        total = "000096" if mxfp4 else "00096"
+        path = root / f"model-{layer + 1:05d}-of-{total}.safetensors"
         with path.open("rb") as stream:
             size, = struct.unpack("<Q", stream.read(8))
             header = json.loads(stream.read(size))
@@ -184,6 +203,12 @@ class Weights:
             y = causal(q, k, expanded[:, :, 128:], mask)
         return project(y.reshape(len(x), -1) * project(x, "g_proj").sigmoid(), "o_proj")
 
+    def mxfp4_projection(self, group, name):
+        names = [f"block_sparse_moe.experts.{i}.{name}." for i in group]
+        packed = torch.stack([self(n + "weight_packed") for n in names])
+        scales = torch.stack([self(n + "weight_scale") for n in names])
+        return unpack_mxfp4(packed, scales)
+
     def experts(self, x, book, rotation):
         root = "block_sparse_moe."
         gate = root + "gate"
@@ -201,18 +226,25 @@ class Weights:
                 by_expert.setdefault(expert, []).append((row, slot))
         used = sorted(by_expert, key=lambda i: -len(by_expert[i]))
         prefix = root + "experts."
-        bits = self(prefix + "jt_kbits")
-        words = self.data.view(torch.int32)
-        for first in range(0, len(used), 48):
-            group = used[first:first+48]
+        if not self.mxfp4:
+            bits = self(prefix + "jt_kbits")
+            words = self.data.view(torch.int32)
+        # Unpacking E2M1 materializes one temporary index per weight.
+        batch = 8 if self.mxfp4 else 48
+        for first in range(0, len(used), batch):
+            group = used[first:first+batch]
             count = len(by_expert[group[0]])
             grid = np.full((len(group), count, 2), -1, dtype=np.int64)
             for row, expert in enumerate(group):
                 grid[row, :len(by_expert[expert])] = by_expert[expert]
             rows, slots = torch.as_tensor(grid, device=x.device).unbind(-1)
-            rates = bits[group]
+            if not self.mxfp4:
+                rates = bits[group]
 
             def proj(inputs, name, out_dim):
+                if self.mxfp4:
+                    dense = self.mxfp4_projection(group, name)
+                    return torch.bmm(inputs.bfloat16(), dense.transpose(1, 2)).float()
                 width = inputs.size(-1)
                 names = [prefix + str(i) + "." + name + ".jt_" for i in group]
                 signs = self(prefix + ("jt_su_dn" if name == "w2" else "jt_su_gu"))
@@ -261,8 +293,6 @@ def rotation_matrix(device):
 
 @torch.inference_mode()
 def run(args):
-    from verify import table
-
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.set_num_threads(2)
     root, work = args.raw, args.work
@@ -272,7 +302,7 @@ def run(args):
     device = torch.device("cuda")
     started = time.monotonic()
     if args.embed:
-        vocab = Weights(root, 93, device)
+        vocab = Weights(root, 93, device, mxfp4=args.mxfp4)
         x = vocab("model.embed_tokens.weight")[inputs.to(device)].float()
         np.save(work / "frame-0.npy", x[:, None].cpu().numpy())
         return
@@ -283,14 +313,18 @@ def run(args):
     if data.shape != (len(inputs), 1 + (begin + 11) // 12, 7168) or data.dtype != np.float32:
         raise ValueError("frame does not match layer interval")
     bank = torch.as_tensor(data, device=device)
-    book = torch.tensor(table(), device=device)
-    rotation = rotation_matrix(device)
+    book = rotation = None
+    if not args.mxfp4:
+        from verify import table
+
+        book = torch.tensor(table(), device=device)
+        rotation = rotation_matrix(device)
     trajectories = {}
     for layer in range(begin, end):
         def observe(name, x):
             trajectories[f"{layer}_{name}"] = x[len(prompt)-4:len(prompt)].cpu().numpy()
 
-        w = Weights(root, layer, device)
+        w = Weights(root, layer, device, mxfp4=args.mxfp4)
         bank, routes = w.forward(layer, bank, book, rotation, observe)
         del w
         if routes is not None:
@@ -304,7 +338,7 @@ def run(args):
     if end < 93:
         np.save(work / f"frame-{end}.npy", bank.cpu().numpy())
     else:
-        vocab = Weights(root, 93, device)
+        vocab = Weights(root, 93, device, mxfp4=args.mxfp4)
         h = vocab.residual(bank[selected], "model.output_attn_res", "model.norm")
         logits = F.linear(h, vocab("lm_head.weight").float())
         if logits.shape != (len(labels), 163840) or not logits.isfinite().all().item():
@@ -340,6 +374,7 @@ def compare(capture, work, slot=0):
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--raw", type=Path)
+    p.add_argument("--mxfp4", action="store_true", help="use public MXFP4 shards with BF16 projections")
     p.add_argument("--work", type=Path, required=True)
     action = p.add_mutually_exclusive_group(required=True)
     action.add_argument("--embed", action="store_true")
