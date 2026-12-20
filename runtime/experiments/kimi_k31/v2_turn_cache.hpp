@@ -159,14 +159,11 @@ class TurnCache {
     return ok;
   }
 
-  // Atomic bounded-chunk swap: saves outgoing tensors into save_slot while
-  // streaming load_slot out to the caller and recycling finished chunks.
-  // True physical peak residency (including staging buffers) is strictly <= budget.
-  template <typename StepFn>
-  bool swap(size_t save_slot, const std::string& save_key, size_t save_bytes,
-            size_t load_slot, const std::string& load_key, size_t load_bytes,
-            size_t available, const std::vector<std::pair<size_t, size_t>>& tensor_shapes,
-            StepFn step) {
+  // Probe all ranks before any of them consumes its only copy of load_slot.
+  // Repeat this check at execution time since MemAvailable can change.
+  bool can_swap(size_t save_slot, size_t save_bytes, size_t load_slot,
+                const std::string& load_key, size_t load_bytes, size_t available,
+                const std::vector<std::pair<size_t, size_t>>& tensor_shapes) const {
     if (save_slot == load_slot || save_slot >= 2 || load_slot >= 2) return false;
     if (!save_bytes || !has(load_slot, load_key, load_bytes)) return false;
     size_t sum_save = 0, sum_load = 0;
@@ -188,16 +185,22 @@ class TurnCache {
         if (load_bytes - cur_r + cur_w > max_net) max_net = load_bytes - cur_r + cur_w;
       }
     }
-    // Mathematically proven upper bound on live_bytes() at every chunk boundary:
-    //   src_live < (load_bytes - cur_r) + stage_cap
-    //   dst_live < cur_w + stage_cap
-    //   stage_save + stage_load == 2 * stage_cap
+    // Two partial chunks plus the two staging buffers. alloc_chunk also
+    // checks the page-rounded allocation directly against the cache budget.
     const size_t peak_need = max_net + 4 * stage_cap;
     const size_t old_save = entries[save_slot].bytes;
     const size_t extra_over_load = (peak_need > load_bytes) ? (peak_need - load_bytes) : 0;
-    if (peak_need > budget || available < reserve || extra_over_load > available - reserve + old_save)
-      return false;
+    return peak_need <= budget && available >= reserve && extra_over_load <= available - reserve + old_save;
+  }
 
+  template <typename StepFn>
+  bool swap(size_t save_slot, const std::string& save_key, size_t save_bytes,
+            size_t load_slot, const std::string& load_key, size_t load_bytes,
+            size_t available, const std::vector<std::pair<size_t, size_t>>& tensor_shapes,
+            StepFn step) {
+    if (!can_swap(save_slot, save_bytes, load_slot, load_key, load_bytes, available, tensor_shapes))
+      return false;
+    const size_t stage_cap = std::min(kChunkBytes, std::max(save_bytes, load_bytes));
     clear_entry(entries[save_slot]);
     Chunk stage_save = alloc_chunk(stage_cap);
     Chunk stage_load = alloc_chunk(stage_cap);

@@ -876,9 +876,9 @@ class MockV2Rank:
             slot = parts[1]
             self.disk.pop(slot, None)
             return struct.pack("<i", 1)
-        if op == "X":
+        if op in ("X?", "X"):
             s_slot, s_n, s_key, l_slot, l_n, l_key = parts[1:7]
-            if self.fail_x:
+            if op == "X" and self.fail_x:
                 return struct.pack("<i", 0)
             cur = self.disk.get(l_slot)
             if not cur or cur[:2] != (l_n, l_key) or not cur[-1]:
@@ -886,6 +886,8 @@ class MockV2Rank:
             peak = max(int(s_n), int(l_n))
             if self.turn_budget is not None and peak > self.turn_budget:
                 return struct.pack("<i", 0)
+            if op == "X?":
+                return struct.pack("<i", 1)
             self.turn_peak = max(self.turn_peak, peak)
             self.disk.pop(l_slot, None)
             self.disk[s_slot] = (s_n, s_key, True)
@@ -1145,6 +1147,26 @@ class V2Checks(unittest.TestCase):
         self.assertEqual(m.turn_hits, 1)
         for s in m.stages:
             self.assertEqual([sl for sl in ("2", "3") if sl in s.disk], [])
+
+    def test_v2_one_rank_short_of_memory_keeps_the_parked_turn(self):
+        m = self.model
+        m.prefix_key = hashlib.sha256(b"v2-fixture")
+        a = [17] * 8192 + [2]
+        b = [23] * 12288 + [3]
+        m.prefill(a)
+        m.prefill(b)
+        # Only one rank cannot park the larger outgoing image. All ranks
+        # should still import A, without overwriting three copies of it.
+        m.stages[1].turn_budget = 9000
+        keep, logits = m.prefill(a)
+        self.assertEqual(keep, 8192)
+        self.assertEqual(logits.index(max(logits)), 3)
+        self.assertEqual(m.turns, {})
+        for stage in m.stages:
+            self.assertEqual(stage.pos, len(a))
+            self.assertFalse(any(cmd.startswith("X ") for cmd in stage.commands))
+            self.assertNotIn("2", stage.disk)
+            self.assertNotIn("3", stage.disk)
 
     def test_v2_partial_rank_swap_failure_resets_and_cleans_all_ranks(self):
         # Ranks 0..2 execute X while rank 3 rejects X: both save_slot and match_slot

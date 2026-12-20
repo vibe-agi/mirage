@@ -983,6 +983,11 @@ static void test_turn_cache() {
         {108ull << 20, 108ull << 20},
         {590ull << 20, 444ull << 20},
     };
+    const size_t before_probe = big.live_bytes();
+    const size_t minimum = TurnCache::reserve + b128 - b96 + 4 * TurnCache::kChunkBytes;
+    assert(!big.can_swap(0, b128, 1, "big-96k-b", b96, minimum - 1, grow_shapes));
+    assert(big.can_swap(0, b128, 1, "big-96k-b", b96, minimum, grow_shapes));
+    assert(big.has(1, "big-96k-b", b96) && big.live_bytes() == before_probe);
     assert(!big.swap(0, "big-128k-c", b128, 1, "big-96k-b", b96,
                      TurnCache::reserve + (64ull << 20), grow_shapes, check_step));
     // Failed pre-check must leave slot 1 untouched.

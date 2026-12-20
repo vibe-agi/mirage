@@ -288,8 +288,14 @@ class V2Pipeline(Pipeline):
         return all(ans == struct.pack("<i", 1) for ans in answers)
 
     def _swap_turn(self, save_key, load_key):
-        answers = self._exec_all(lambda _i, stage: stage.call(f"X {save_key} {load_key}", count=1))
-        return all(ans == struct.pack("<i", 1) for ans in answers)
+        # One rank can be short of RAM while all four still hold a valid
+        # incoming turn. In that case leave it intact for the import path.
+        for op in ("X?", "X"):
+            command = f"{op} {save_key} {load_key}"
+            answers = self._exec_all(lambda _i, stage: stage.call(command, count=1))
+            if not all(ans == struct.pack("<i", 1) for ans in answers):
+                return False
+        return True
 
     def _restore_prompt(self, prompt, limit):
         tip = self.prompt_tip

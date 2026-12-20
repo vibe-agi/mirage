@@ -3439,7 +3439,7 @@ struct EngineV2 {
   }
 
   bool turn_cache_swap(int save_slot, int save_n, const std::string& save_key,
-                       int load_slot, int load_n, const std::string& load_key) {
+                       int load_slot, int load_n, const std::string& load_key, bool probe) {
     const char* dir = std::getenv("MIRAGE_K31_PREFIX_DIR");
     if (!dir || !dir[0]) return false;
     auto valid_key = [](const std::string& k) {
@@ -3481,6 +3481,9 @@ struct EngineV2 {
     }
     if (draft) add(draft->ring, DFlash2V2::kRingElems * sizeof(BF), DFlash2V2::kRingElems * sizeof(BF));
 
+    if (probe)
+      return turn_cache.can_swap(save_slot - 2, save_bytes, load_slot - 2, load_header, load_bytes,
+                                 available_bytes(), shapes);
     flush_kda_pending();
     bool started = false;
     const bool ok = turn_cache.swap(
@@ -4060,13 +4063,13 @@ int main(int argc, char** argv) try {
       auto t1 = std::chrono::steady_clock::now();
       double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
       reply(eng.host_pos, {ok ? 1 : 0}, ms);
-    } else if (op == "X") {
+    } else if (op == "X" || op == "X?") {
       int save_slot = 0, save_n = 0, load_slot = 0, load_n = 0;
       std::string save_key, load_key;
       if (!(in >> save_slot >> save_n >> save_key >> load_slot >> load_n >> load_key))
         throw std::invalid_argument("bad X args");
       auto t0 = std::chrono::steady_clock::now();
-      bool ok = eng.turn_cache_swap(save_slot, save_n, save_key, load_slot, load_n, load_key);
+      bool ok = eng.turn_cache_swap(save_slot, save_n, save_key, load_slot, load_n, load_key, op == "X?");
       auto t1 = std::chrono::steady_clock::now();
       double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
       reply(eng.host_pos, {ok ? 1 : 0}, ms);
