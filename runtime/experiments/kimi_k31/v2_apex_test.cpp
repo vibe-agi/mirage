@@ -24,6 +24,10 @@
 #include <numeric>
 #include <random>
 #include <vector>
+#ifdef __linux__
+#include <fstream>
+#include <unistd.h>
+#endif
 
 using namespace mirage::k31::v2;
 
@@ -62,10 +66,8 @@ std::vector<double> ref_filtered_probs(const std::vector<float>& logits,
   int lim = (top_k > 0 && top_k < V) ? top_k : V;
   const double inv_t = 1.0 / static_cast<double>(temp);
   std::vector<double> w(lim);
-  double sum_w = 0.0;
   for (int j = 0; j < lim; ++j) {
     w[j] = std::exp(static_cast<double>(logits[ord[j]] - best_v) * inv_t);
-    sum_w += w[j];
   }
   int m = lim;
   if (top_p < 1.0f && lim > 1) {
@@ -1081,7 +1083,47 @@ static void test_turn_cache() {
   }
 }
 
+#ifdef __linux__
+// The worker admits the next turn using system MemAvailable. A logical
+// eviction that leaves the span resident can prevent the next admission.
+static void test_turn_cache_release() {
+  auto resident = [] {
+    size_t pages = 0, rss = 0;
+    std::ifstream stats("/proc/self/statm");
+    stats >> pages >> rss;
+    assert(stats && rss);
+    return rss * static_cast<size_t>(::sysconf(_SC_PAGESIZE));
+  };
+  TurnCache cache;
+  constexpr auto chunk = TurnCache::kChunkBytes;
+  constexpr auto available = TurnCache::reserve + 32 * chunk;
+  auto touch = [](uint8_t* data, size_t, size_t n) {
+    std::memset(data, 17, n);
+    return true;
+  };
+  assert(cache.put_chunked(0, "warm", chunk, available, touch));
+  cache.drop(0);
+  const auto baseline = resident();
+  assert(cache.put_chunked(0, "large", 16 * chunk, available, touch));
+  assert(cache.put_chunked(1, "keep", chunk, available, touch));
+  cache.drop(0);
+  assert(cache.has(1, "keep", chunk));
+  // Only the kept image plus one chunk of process accounting slack.
+  assert(resident() <= baseline + 2 * chunk);
+  // The first source block has already been read when this callback fails.
+  // Both staging mappings and the detached block must be released.
+  assert(!cache.swap(0, "next", chunk, 1, "keep", chunk, available, {{chunk, chunk}},
+                     [](size_t, size_t, uint8_t*, size_t, const uint8_t*, size_t) {
+                       return false;
+                     }));
+  assert(cache.total_bytes() == 0 && cache.live_bytes() == 0);
+}
+#endif
+
 int main() {
+#ifdef __linux__
+  test_turn_cache_release();
+#endif
   test_router_precision();
   test_turn_cache();
   test_philox();

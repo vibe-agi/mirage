@@ -6,20 +6,27 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
-#include <new>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include <sys/mman.h>
+#include <unistd.h>
+
 namespace mirage::k31::v2 {
 
 // Worker-local transient images, separate from graph and NVMe storage.
-// Stored in bounded 4 MiB chunks so large swaps recycle freed chunks in place
-// and never exceed TurnCache::budget at peak physical residency.
+// Own at most 896 MiB of page-rounded mappings, including swap staging.
+// A step can reuse one fully consumed source chunk. All other pages return to the OS.
 // Rejected admissions are misses and never shorten a prompt.
 class TurnCache {
+  // A general-purpose heap may keep freed chunks after take() or drop().
+  struct Unmap {
+    size_t bytes;
+    void operator()(uint8_t* p) const noexcept { ::munmap(p, bytes); }
+  };
   struct Chunk {
-    std::unique_ptr<uint8_t[]> data;
+    std::unique_ptr<uint8_t[], Unmap> data{nullptr, Unmap{0}};
     size_t size = 0;
   };
   struct Entry {
@@ -32,16 +39,20 @@ class TurnCache {
   size_t peak_bytes_ = 0;
 
   Chunk alloc_chunk(size_t sz) {
-    std::unique_ptr<uint8_t[]> data(new (std::nothrow) uint8_t[sz]);
-    if (!data) return {};
-    live_bytes_ += sz;
-    if (live_bytes_ > peak_bytes_) peak_bytes_ = live_bytes_;
-    return {std::move(data), sz};
+    static const size_t page = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
+    if (!sz || sz > budget || page == 0 || page > kChunkBytes) return {};
+    const size_t mapped = (sz + page - 1) / page * page;
+    if (mapped > budget - live_bytes_) return {};
+    void* p = ::mmap(nullptr, mapped, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+    if (p == MAP_FAILED) return {};
+    live_bytes_ += mapped;
+    peak_bytes_ = std::max(peak_bytes_, live_bytes_);
+    return {{static_cast<uint8_t*>(p), Unmap{mapped}}, sz};
   }
 
   void free_chunk(Chunk& c) {
     if (c.data) {
-      live_bytes_ -= c.size;
+      live_bytes_ -= c.data.get_deleter().bytes;
       c.data.reset();
       c.size = 0;
     }
@@ -205,7 +216,11 @@ class TurnCache {
     size_t dst_rem = save_bytes;
     size_t dst_tail_fill = 0;
 
+    // Hand a finished mapping directly to the next outgoing chunk. It
+    // remains charged while we own it, including on every error path.
+    Chunk reusable;
     auto cleanup = [&]() {
+      free_chunk(reusable);
       free_chunk(stage_save);
       free_chunk(stage_load);
       clear_entry(dst);
@@ -222,7 +237,10 @@ class TurnCache {
         done += take_n;
         src_off += take_n;
         if (src_off == ch.size) {
-          free_chunk(ch);
+          if (!reusable.data && ch.size == kChunkBytes)
+            reusable = std::move(ch);
+          else
+            free_chunk(ch);
           ++src_idx;
           src_off = 0;
         }
@@ -235,7 +253,8 @@ class TurnCache {
       while (done < len) {
         if (dst.chunks.empty() || dst_tail_fill == dst.chunks.back().size) {
           const size_t need = std::min(kChunkBytes, dst_rem);
-          Chunk ch = alloc_chunk(need);
+          if (reusable.data && reusable.size != need) free_chunk(reusable);
+          Chunk ch = reusable.data ? std::move(reusable) : alloc_chunk(need);
           if (!ch.data) return false;
           dst.chunks.push_back(std::move(ch));
           dst_tail_fill = 0;
@@ -270,6 +289,7 @@ class TurnCache {
           cleanup();
           return false;
         }
+        free_chunk(reusable);
       }
     }
 
