@@ -54,7 +54,9 @@
 
 ### V2 Turbo 引擎（`TP4 + EP4 + DCP4` · 1M 上下文 · 100% 自研 C++/CUDA）
 
-启用 `--prefix-cache` 时，V2 在切换长文本任务时还会在各 rank 的内存中暂存最多两个提示末端。只有需要回退至少 4,096 个 token、检查点长度不超过 131,072 且全部为文本时才尝试保存。每个 rank 的暂存上限为 896 MiB，分配前检查系统可用内存，预留 8 GiB。此限制只影响复用机会，仍可使用完整上下文。暂存包含 KDA、DSA、索引和 DFlash 状态，前端保留对应的 token 用于逐项匹配。该层不写入 NVMe 前缀文件，进程退出后失效。
+启用 `--prefix-cache` 且租户允许暂存时，V2 在切换长文本任务时会在各 rank 的内存中暂存最多两个提示末端。`learning_mode=off` 仍禁止保存这类快照。只有需要回退至少 4,096 个 token、检查点长度不超过 131,072 且全部为文本时才尝试保存。每个 rank 的缓存映射和交换缓冲区合计上限为 896 MiB，分配前检查系统可用内存，预留 8 GiB。此限制只影响复用机会，仍可使用完整上下文。暂存包含 KDA、DSA、索引和 DFlash 状态，前端保留对应的 token 用于逐项匹配。该层不写入 NVMe 前缀文件，进程退出后失效。
+
+升级与回滚时同时切换 `v2_pipeline.py` 和全部四个 `k31_v2` worker。旧 worker 收到未知命令会退出。命中时若还需要保存当前会话，先向全部 rank 发送只读检查 `X?`。全部同意后才通过 `X` 分块交换，每块最多 4 MiB。预检被拒时优先用 `I` 恢复原有快照。实际执行仍需检查可用内存，部分交换后失败时通过 `D` 清除两个槽并重置四个 rank。
 
 恢复前校验租户范围和完整 token 前缀，四个 rank 必须同时命中。部分导入失败时统一重置，并从可验证的前缀重算。`mirage_k31_turn_hits_total` 和 `mirage_k31_turn_tokens_total` 单独统计内存恢复。等待中的流式请求按进入推理队列的顺序执行，Messages 发 ping，Chat 发 SSE 注释。排队耗时与取消次数见 `mirage_k31_queue_wait_seconds_sum` 和 `mirage_k31_queue_cancellations_total`。
 
