@@ -1116,12 +1116,17 @@ def unit():
             mapped_chat["chat_template_kwargs"].get("reasoning_effort") == expected,
             f"map Anthropic effort {anthropic_effort} -> {expected}",
         )
-    bad_chat, _ = mod.anthropic_request({
-        "messages": [{"role": "user", "content": "hi"}],
-        "thinking": {"type": "adaptive"},
-        "output_config": {"effort": "invalid"},
-    }, False)
-    expect(bad_chat["chat_template_kwargs"].get("reasoning_effort") == "invalid", "preserve invalid effort for 400 validation")
+    for bad_effort in ("invalid", {}, ["medium"], 123):
+        for is_count in (False, True):
+            bad_chat, _ = mod.anthropic_request({
+                "messages": [{"role": "user", "content": "hi"}],
+                "thinking": {"type": "adaptive"},
+                "output_config": {"effort": bad_effort},
+            }, False, count=is_count)
+            expect(
+                bad_chat["chat_template_kwargs"].get("reasoning_effort") == bad_effort,
+                f"preserve invalid effort {bad_effort!r} (count={is_count}) for 400 validation",
+            )
     result["is_error"] = True
     failed, _ = mod.anthropic_request(request, False)
     expect(failed["messages"][0]["content"] == "[ERROR] status_a", "feedback preserves failure state")

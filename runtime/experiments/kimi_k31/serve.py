@@ -66,9 +66,12 @@ _ANTHROPIC_EFFORT_MAP = {
 def messages_request(body):
     """Use one K3 request for token counts and actual generation."""
     req = anthropic_to_openai_request(body, override_model=MODEL, preserve_images=True)
-    effort = (body.get("output_config") or {}).get("effort")
+    output_config = body.get("output_config")
+    if output_config is not None and not isinstance(output_config, dict):
+        raise ValueError("output_config must be an object")
+    effort = output_config.get("effort") if isinstance(output_config, dict) else None
     if effort is not None and req.get("chat_template_kwargs", {}).get("enable_thinking") is not False:
-        req["reasoning_effort"] = _ANTHROPIC_EFFORT_MAP.get(effort, effort)
+        req["reasoning_effort"] = _ANTHROPIC_EFFORT_MAP.get(effort, effort) if isinstance(effort, str) else effort
     return req
 
 

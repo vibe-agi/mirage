@@ -134,12 +134,18 @@ class Checks(unittest.TestCase):
             )
         with self.assertRaises(ValueError):
             Prompt(Bytes(), {"messages": messages, "reasoning_effort": "invalid"})
+        for bad_effort in ("invalid", {}, ["medium"], 123):
+            with self.assertRaises(ValueError):
+                Prompt(Bytes(), serve.messages_request({
+                    "messages": messages,
+                    "thinking": {"type": "adaptive"},
+                    "output_config": {"effort": bad_effort},
+                }))
         with self.assertRaises(ValueError):
-            Prompt(Bytes(), serve.messages_request({
+            serve.messages_request({
                 "messages": messages,
-                "thinking": {"type": "adaptive"},
-                "output_config": {"effort": "invalid"},
-            }))
+                "output_config": ["medium"],
+            })
 
     def setUp(self):
         with patch("pipeline.Stage", Worker):
