@@ -1130,7 +1130,7 @@
 
         const reqRows = recent.map((r) => {
           const hitPct = r.prompt_tokens > 0 ? (100.0 * (r.cached_tokens || 0) / r.prompt_tokens) : 0;
-          const status = r.status === "loop_guard" ? "重复已中止" : r.status === "reasoning_limit" ? "思考耗尽额度" : r.status;
+          const status = r.status === "loop_guard" ? "重复已中止" : r.status === "loop_fallback" ? "重复回退已拒" : r.status === "reasoning_limit" ? "思考耗尽额度" : r.status;
           const estimated = r.status === "loop_guard" && r.error_msg?.includes("estimated_tokens");
           return `
             <tr>
