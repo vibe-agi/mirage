@@ -15421,7 +15421,7 @@ index 00000000..99d109d3
 +
 +}  // namespace dgpp
 diff --git a/src/models/dsv41/engram_layer.cpp b/src/models/dsv41/engram_layer.cpp
-index 905d8891..9a9d350e 100644
+index 905d8891..49a06fd9 100644
 --- a/src/models/dsv41/engram_layer.cpp
 +++ b/src/models/dsv41/engram_layer.cpp
 @@ -24,6 +24,9 @@ struct Dsv41EngramLayer::StageArgs {
@@ -15472,7 +15472,7 @@ index 905d8891..9a9d350e 100644
 @@ -160,6 +182,20 @@ Dsv41EngramLayer::Dsv41EngramLayer(const Dsv41TextConfig& cfg, const Dsv41Engram
    pre_args_ = std::make_unique<StageArgs>();
  }
-
+ 
 +void Dsv41EngramLayer::rebalance_idle(cudaStream_t stream) {
 +  const auto& cache = tables_.payload_cache;
 +  if (!cache) return;
@@ -15491,7 +15491,7 @@ index 905d8891..9a9d350e 100644
    cudaFree(exl3_ws_);
    if (side_) cudaStreamSynchronize(side_);
 @@ -201,7 +237,7 @@ void Dsv41EngramLayer::check_staged() const {
-
+ 
  void Dsv41EngramLayer::stage(const int64_t* tokens, int rows, const int32_t* req_ids, const int64_t* pos,
                               const int32_t* req_spans, int num_requests, const int32_t* ctx, cudaStream_t stream,
 -                             const int64_t* host_ids, int64_t pos0, int req) {
@@ -15561,7 +15561,7 @@ index 905d8891..9a9d350e 100644
    DGPP_CUDA_OK(cudaLaunchHostFunc(side_, &Dsv41EngramLayer::stage_callback, a));
    DGPP_CUDA_OK(cudaEventRecord(join_, side_));
    staged_rows_ = rows;
-@@ -254,7 +307,9 @@ void Dsv41EngramLayer::stage(const int64_t* tokens, int rows, const int32_t* req
+@@ -254,18 +307,25 @@ void Dsv41EngramLayer::stage(const int64_t* tokens, int rows, const int32_t* req
  void Dsv41EngramLayer::prestage(const int64_t* host_ids, int rows, int64_t pos0, int req, const int64_t* prefix,
                                  int n_prefix, cudaStream_t stream) {
    if (!prestage_enabled() || host_ids == nullptr || rows <= 0 || rows > max_tokens_ || req < 0) return;
@@ -15572,21 +15572,29 @@ index 905d8891..9a9d350e 100644
    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
    DGPP_CUDA_OK(cudaStreamIsCapturing(stream, &cs));
    if (cs != cudaStreamCaptureStatusNone) return;  // the decode graphs stage on the main channel only
-@@ -264,8 +319,12 @@ void Dsv41EngramLayer::prestage(const int64_t* host_ids, int rows, int64_t pos0,
-   // reads) wait for it before reusing the channel's buffers.
+-  check_staged();
+-  // The previous prestage, claimed or dropped: its gather ran or runs to
+-  // completion on the side stream; the hash below (and the host copies it
+-  // reads) wait for it before reusing the channel's buffers.
++  // The previous prestage, claimed or dropped: its gather runs on side_
++  // reading pre_args_ and pre_ids_ (and its GPU copies read h_pre_*).
++  // Synchronize on the host before reusing the single prestage buffers and
++  // StageArgs; pre_join_ transitively fences pre_fork_ and the prior H2D/hash.
    pre_pending_ = false;
-   DGPP_CUDA_OK(cudaStreamWaitEvent(stream, pre_join_, 0));
+-  DGPP_CUDA_OK(cudaStreamWaitEvent(stream, pre_join_, 0));
++  DGPP_CUDA_OK(cudaEventSynchronize(pre_join_));
 +  if (pre_used_by_stage_) {
-+    DGPP_CUDA_OK(cudaStreamWaitEvent(stream, join_, 0));
++    DGPP_CUDA_OK(cudaEventSynchronize(join_));
 +    pre_used_by_stage_ = false;
 +  }
++  check_staged();
    const int n = n_prefix + rows;
 -  std::memcpy(h_pre_tokens_, prefix, static_cast<size_t>(n_prefix) * sizeof(int64_t));
 +  if (n_prefix > 0) std::memcpy(h_pre_tokens_, prefix, static_cast<size_t>(n_prefix) * sizeof(int64_t));
    std::memcpy(h_pre_tokens_ + n_prefix, host_ids, static_cast<size_t>(rows) * sizeof(int64_t));
    for (int i = 0; i < n; ++i) h_pre_pos_[i] = pos0 - n_prefix + i;
    h_pre_meta_[0] = 0;
-@@ -276,14 +335,18 @@ void Dsv41EngramLayer::prestage(const int64_t* host_ids, int rows, int64_t pos0,
+@@ -276,14 +336,18 @@ void Dsv41EngramLayer::prestage(const int64_t* host_ids, int rows, int64_t pos0,
    int32_t* d_ids = nullptr;
    DGPP_CUDA_OK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&d_ids), pre_ids_, 0));
    // One span of n rows on the private slot 0 whose context is pad_class:
@@ -15607,10 +15615,10 @@ index 905d8891..9a9d350e 100644
    a->layer_bytes = staged_layer_bytes_;
    a->n = rows;
    a->entries = entries_;
-@@ -301,6 +364,63 @@ void Dsv41EngramLayer::prestage(const int64_t* host_ids, int rows, int64_t pos0,
+@@ -301,6 +365,63 @@ void Dsv41EngramLayer::prestage(const int64_t* host_ids, int rows, int64_t pos0,
    ++pre_publishes_;
  }
-
+ 
 +void Dsv41EngramLayer::prefetch_decode_tokens(const Dsv41EngramSidecar& sidecar, const int32_t* prefix,
 +                                              int n_prefix, const int32_t* tokens, int n_tokens) const {
 +  if (!tables_.runtime || !tables_.payload_cache || !tables_.payload_cache->enabled()) return;
@@ -33499,6 +33507,70 @@ index d41948b3..4d249c2c 100644
  DGPP_TEST(inkling2_draft_graph_reducer_tp) { check_graph<dgpp::Inkling2Model>(inkling_factory(), 29980); }
  DGPP_TEST(inkling2_draft_sampled_graph_tp) { check_graph<dgpp::Inkling2Model>(inkling_factory(), 29980, true); }
  DGPP_TEST(inkling2_draft_four_slot_graph_tp) {
+diff --git a/tests/cuda/dsv41_engram_layer_test.cpp b/tests/cuda/dsv41_engram_layer_test.cpp
+index efbff5ef..68ee44e4 100644
+--- a/tests/cuda/dsv41_engram_layer_test.cpp
++++ b/tests/cuda/dsv41_engram_layer_test.cpp
+@@ -221,4 +221,59 @@ DGPP_TEST(dsv41_engram_layer_stages_rows_from_the_mmap_bitwise_the_host_lookup)
+                                dgpp::kda_test::compare_bf16(summed, kv_world1, 8), 0.01, 0.05);
+ }
+ 
++DGPP_TEST(dsv41_engram_layer_back_to_back_prestage_overwrites_safely) {
++  const Fixture fx = make_fixture();
++  const dgpp::Dsv41TextConfig& cfg = fx.cfg;
++  const int L = cfg.engram_index(cfg.engram_layer_ids.back()) + 1, G = cfg.engram_max_ngram_size - 1, Hh = cfg.engram_n_heads;
++  const int hd = cfg.engram_head_dim, entries = G * Hh;
++  dgpp::Dsv41LayerStream s(cfg, fx.dir, 0, 1, dgpp::Dsv41Residency::Streaming, dgpp::Dsv41HeadSharding::Full);
++  const dgpp::Dsv41EngramTables& tables = s.load_engram_tables();
++  dgpp::Dsv41EngramLayer layer(cfg, tables, fx.sidecar, 16, 2);
++
++  // Back-to-back prestage without host sync: abandoned continuation chunk (n_prefix=3)
++  // immediately overwritten by a new request's chunk-0 prestage (n_prefix=0).
++  const std::vector<int64_t> stale_prefix = {11, 22, 33};
++  const std::vector<int64_t> stale_chunk = {44, 55, 66, 77};
++  const std::vector<int64_t> fresh_chunk = {5, 17, 300, 511, 42};
++  for (int iter = 0; iter < 8; ++iter) {
++    layer.prestage(stale_chunk.data(), int(stale_chunk.size()), 10, 1, stale_prefix.data(), int(stale_prefix.size()), 0);
++    layer.prestage(fresh_chunk.data(), int(fresh_chunk.size()), 0, 0, nullptr, 0, 0);
++    const std::vector<int32_t> req_ids(fresh_chunk.size(), 0);
++    const std::vector<int64_t> pos = {0, 1, 2, 3, 4};
++    const std::vector<int32_t> spans = {0, int(fresh_chunk.size())};
++    const std::vector<int32_t> ctx(8, fx.sidecar.pad_class);
++    DevBuf dtok = upload(fresh_chunk), dri = upload(req_ids), dpos = upload(pos), dsp = upload(spans), dctx = upload(ctx);
++    layer.stage(static_cast<const int64_t*>(dtok.p), int(fresh_chunk.size()), static_cast<const int32_t*>(dri.p),
++                static_cast<const int64_t*>(dpos.p), static_cast<const int32_t*>(dsp.p), 1, static_cast<const int32_t*>(dctx.p),
++                0, fresh_chunk.data(), 0, 0);
++    for (int li = 0; li < L; ++li) {
++      layer.embed(li, int(fresh_chunk.size()), 0);
++      DGPP_CUDA_OK(cudaDeviceSynchronize());
++      layer.check_staged();
++      const auto e = download<uint16_t>(layer.embedded(), fresh_chunk.size() * layer.width_local());
++      const std::string p = dgpp::dsv41_layer_prefix(cfg, cfg.engram_layer_ids[size_t(li)]) + "engram.embed.";
++      const std::vector<uint8_t> payload = fx.bytes(p + "weight"), scales = fx.bytes(p + "scale");
++      std::vector<int32_t> hist(4, fx.sidecar.pad_class);
++      for (size_t t = 0; t < fresh_chunk.size(); ++t) {
++        const int32_t c = fx.sidecar.token_map[size_t(fresh_chunk[t])];
++        const auto ids = hash_row(fx.sidecar, {c, hist[0], hist[1], hist[2]});
++        hist = {c, hist[0], hist[1], hist[2]};
++        for (int n = 0; n < G; ++n)
++          for (int hl = 0; hl < tables.heads_local; ++hl) {
++            const int col = n * Hh + tables.head_begin + hl;
++            const int32_t id = ids[size_t(li * entries + col)];
++            const int j = n * tables.heads_local + hl;
++            for (int d = 0; d < hd; ++d) {
++              const float v = dgpp::fp8_e4m3_bits_to_float(payload[size_t(id) * hd + d]) *
++                              dgpp::e8m0_byte_to_float(scales[size_t(id) * (hd / 32) + d / 32]);
++              require(e[(t * tables.rows_local() + j) * hd + d] == float_to_bf16_bits(v),
++                      "back-to-back prestage mismatch at row " + std::to_string(t) + " layer " + std::to_string(li));
++            }
++          }
++      }
++    }
++  }
++  require(layer.debug_prestage_claims() == 8, "every overwritten fresh prestage should be claimed cleanly");
++}
++
+ int main() { return dgpp::test::run_all(); }
 diff --git a/tests/cuda/ergo_kernels_test.cu b/tests/cuda/ergo_kernels_test.cu
 index 48c86c84..90c99e36 100644
 --- a/tests/cuda/ergo_kernels_test.cu
