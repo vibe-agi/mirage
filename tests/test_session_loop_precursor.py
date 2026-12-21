@@ -186,3 +186,39 @@ def test_edge_cases_markdown_dividers_parallel_distinct_calls_and_claude_usage(t
     assert sc["precursor"]["prompt_tokens_at_onset"] == 254600
     assert sc["precursor"]["recent_turns"][1]["prompt_tokens"] == 254050
 
+
+def test_long_cycle_with_common_four_grams_and_nested_cycle():
+    import random
+    gen = random.Random(99)
+    for unit in ("".join(gen.choice("ab") for _ in range(512)), "Z" + "abcd"*20 + "tail"):
+        hit = slp.find_earliest_stream_cycle("intro:" + unit*6)
+        assert hit and (hit["cycle_start_char"], hit["unit_len"], hit["repeat_count"]) == (6, len(unit), 6)
+    assert slp.find_earliest_stream_cycle("=" * 65536) is None
+
+
+def test_task_boundaries_prevent_cross_request_attribution():
+    def call(cid):
+        return {"role":"assistant", "tool_calls":[{"id":cid, "function":{"name":"read", "arguments":"{}"}}]}
+    def result(cid, value):
+        return {"role":"tool", "tool_call_id":cid, "content":value}
+    first = [{"role":"user","content":"a"}, call("x"), result("x","first")]
+    next_job = [{"role":"user","content":"b"}, call("y"), result("y","second"),
+                {"role":"assistant","reasoning_content":"repeated thought. " * 15}]
+    rep = slp.analyze_turns(slp._parse_chat_messages(first + next_job))
+    assert not rep["first_tool_repetition"]["found"]
+    assert not rep["first_stream_cycle"]["prior_tool_calls_repeated"]
+    rep = slp.analyze_turns(slp._parse_chat_messages(first + [call("z"),result("z","first")] +
+                                                     next_job + [call("x"),result("x","error: later")]))
+    assert rep["first_tool_repetition"]["same_result_as_previous"]
+    assert not rep["first_tool_repetition"]["previous_result_was_error"]
+    assert not rep["first_stream_cycle"]["prior_tool_calls_repeated"]
+
+
+def test_later_stream_part_updates_usage_without_losing_cache_counts():
+    turns = slp._parse_claude_code_rows([
+        {"type":"assistant","message":{"id":"a", "usage":{"cache_read_input_tokens":90}, "content":[]}},
+        {"type":"assistant","message":{"id":"a", "usage":{"input_tokens":10},
+                                      "content":[{"type":"thinking","thinking":"check again "*20}]}},
+    ])
+    report = slp.analyze_turns(turns)
+    assert report["first_stream_cycle"]["precursor"]["prompt_tokens_at_onset"] == 100

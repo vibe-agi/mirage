@@ -13,7 +13,7 @@ logs or sends session data to any model.
 from __future__ import annotations
 
 import argparse
-from collections import Counter, deque
+from collections import Counter
 import hashlib
 import json
 from pathlib import Path
@@ -89,6 +89,7 @@ def _parse_claude_code_rows(rows: Sequence[dict[str, Any]]) -> list[dict[str, An
             mid = msg.get("id")
             if mid and mid in assistant_by_id:
                 turn = assistant_by_id[mid]
+                turn["usage"] = {**turn["usage"], **usage}
             else:
                 turn = {
                     "role": "assistant",
@@ -306,14 +307,6 @@ def _redacted_turn_summary(idx: int, turn: dict[str, Any], cum_chars: int) -> di
     }
 
 
-def _primitive_unit_len(unit: str) -> int:
-    n = len(unit)
-    for d in range(1, n // 2 + 1):
-        if n % d == 0 and unit[:d] * (n // d) == unit:
-            return d
-    return n
-
-
 def find_earliest_stream_cycle(
     text: str,
     *,
@@ -323,57 +316,62 @@ def find_earliest_stream_cycle(
     min_total_chars: int = 80,
 ) -> dict[str, Any] | None:
     """Find the earliest consecutive exact repetition cycle in a text/thinking stream."""
+    if min_unit < 1 or min_repeats < 2 or min_total_chars < 1:
+        raise ValueError("invalid cycle thresholds")
     n = len(text)
-    if n < max(min_total_chars, min_unit * min_repeats):
+    if n < min_total_chars:
         return None
-
-    gram_len = 4
-    seen: dict[str, deque[int]] = {}
-
-    for i in range(0, n - gram_len + 1):
-        gram = text[i : i + gram_len]
-        prevs = seen.get(gram)
-        if prevs is not None:
-            # Check smallest candidate distances first for earliest primitive cycle.
-            for p in reversed(prevs):
-                d = i - p
-                if d < min_unit or d > max_unit:
-                    continue
-                if i + d > n:
-                    continue
-                if text[p:i] != text[i : i + d]:
-                    continue
-                # Backtrack to the exact start of the repetition.
-                start = p
-                while start > 0 and text[start - 1] == text[start - 1 + d]:
+    limit = min(max_unit, n // min_repeats)
+    best = None
+    lo = min_unit
+    while lo <= limit:
+        # For a period p in [lo, hi] there is an aligned anchor in the
+        # first stride of its run. Compare a substring with its copy p
+        # places later, then verify the full run. Common short substrings
+        # cannot evict the correct occurrence as in a fixed-size queue.
+        hi = min(2 * lo - 1, limit)
+        stride = max(1, lo // 2) if min_repeats == 2 else lo
+        size = min(hi, (min_repeats - 1) * lo - stride + 1)
+        for pos in range(0, n - lo - size + 1, stride):
+            earliest = max(0, pos - stride + 1)
+            if best and earliest >= best[0]:
+                break
+            if not _HAS_ALNUM_RE.search(text, pos, pos + hi):
+                continue
+            key = text[pos:pos + size]
+            after = pos + lo
+            while after <= pos + hi:
+                match = text.find(key, after, pos + hi + size)
+                if match < 0:
+                    break
+                after = match + 1
+                period = match - pos
+                start = pos
+                while start > earliest and text[start - 1] == text[start - 1 + period]:
                     start -= 1
-                unit = text[start : start + d]
-                prim = _primitive_unit_len(unit)
-                if prim >= min_unit and prim < d:
-                    d = prim
-                    unit = text[start : start + d]
-                if not _HAS_ALNUM_RE.search(unit):
+                needed = max(min_repeats, (min_total_chars + period - 1) // period)
+                stop = start + period * needed
+                if stop > n or (best and (start, period) >= best):
                     continue
-                # Extend forward to count consecutive repeats.
-                end = start + d
-                while end + d <= n and text[end : end + d] == unit:
-                    end += d
-                repeats = (end - start) // d
-                covered = repeats * d
-                if repeats >= min_repeats and covered >= min_total_chars:
-                    return {
-                        "cycle_start_char": start,
-                        "unit_len": d,
-                        "repeat_count": repeats,
-                        "covered_chars": covered,
-                        "unit": unit,
-                        "unit_sha256": _sha256_short(unit),
-                    }
-        else:
-            prevs = deque(maxlen=4)
-            seen[gram] = prevs
-        prevs.append(i)
-    return None
+                unit = text[start:start + period]
+                if _HAS_ALNUM_RE.search(unit) and text.startswith(unit * needed, start):
+                    best = start, period
+                    if start == earliest:
+                        break
+        lo *= 2
+
+    if best is None:
+        return None
+    start, period = best
+    unit = text[start:start + period]
+    end = start + period
+    while text.startswith(unit, end):
+        end += period
+    return {
+        "cycle_start_char": start, "unit_len": period,
+        "repeat_count": (end - start) // period, "covered_chars": end - start,
+        "unit": unit, "unit_sha256": _sha256_short(unit),
+    }
 
 
 def _precursor_text_metrics(text: str, cycle_start: int, window_chars: int = 2000) -> dict[str, Any]:
@@ -416,33 +414,45 @@ def analyze_turns(
         cum_chars += _turn_char_size(t)
         cum_list.append(cum_chars)
 
-    # Index tool results by tool_call_id so we know each call's observed outcome.
-    result_by_cid: dict[str, dict[str, Any]] = {}
+    # A fresh user request starts a new observation history. Anthropic
+    # tool results also use role=user and must stay in their current task.
+    task_starts = []
+    task_start = 0
+    pending = {}
+    results = {}
     for idx, t in enumerate(turns):
-        for r in t["tool_results"]:
-            if r["tool_call_id"]:
-                result_by_cid[r["tool_call_id"]] = {
-                    "turn_index": idx,
-                    "is_error": r["is_error"],
-                    "result_chars": len(r["content"]),
-                    "result_hash": _sha256_short(r["content"]),
-                }
+        if t["role"] == "user" and t["text"].strip() and not t["tool_results"]:
+            task_start = idx
+            pending.clear()
+        task_starts.append(task_start)
+        for call in t["tool_calls"]:
+            if call["id"]:
+                pending[call["id"]] = idx
+        for result in t["tool_results"]:
+            cid = result["tool_call_id"]
+            if cid in pending:
+                results[pending.pop(cid), cid] = result
 
     # 1. Detect first repeated identical tool call.
     seen_calls: dict[tuple[str, str], dict[str, Any]] = {}
     first_tool_rep: dict[str, Any] = {"found": False}
-    first_tool_rep_turn: int | None = None
+    first_repeat_by_task: dict[int, int] = {}
 
     for idx, t in enumerate(turns):
-        if t["role"] != "assistant" or not t["tool_calls"]:
+        task = task_starts[idx]
+        if idx == task:
+            seen_calls.clear()
+        if t["role"] != "assistant" or not t["tool_calls"] or task in first_repeat_by_task:
             continue
         for c in t["tool_calls"]:
             sig = (c["name"], c["args"])
-            if sig in seen_calls and first_tool_rep_turn is None:
+            if sig in seen_calls:
                 prev = seen_calls[sig]
-                first_tool_rep_turn = idx
+                first_repeat_by_task[task] = idx
+                if first_tool_rep["found"]:
+                    break
                 # Compute precursor window stats over turns [max(0, idx - window) : idx].
-                lo = max(0, idx - window)
+                lo = max(task_starts[idx], idx - window)
                 pre_turns = turns[lo:idx]
                 prior_errors = sum(sum(1 for r in pt["tool_results"] if r["is_error"]) for pt in pre_turns)
                 # Count trailing consecutive tool-result errors immediately before this turn.
@@ -456,15 +466,15 @@ def analyze_turns(
                 seen_res_hashes: set[str] = set()
                 total_obs = 0
                 novel_obs = 0
-                for pt in turns[:idx]:
+                for pt in turns[task:idx]:
                     for r in pt["tool_results"]:
                         total_obs += 1
                         h = _sha256_short(r["content"])
                         if h not in seen_res_hashes:
                             novel_obs += 1
                             seen_res_hashes.add(h)
-                prev_res = result_by_cid.get(prev["call_id"])
-                cur_res = result_by_cid.get(c["id"])
+                prev_res = results.get((prev["turn_index"], prev["call_id"]))
+                cur_res = results.get((idx, c["id"]))
                 first_tool_rep = {
                     "found": True,
                     "turn_index": idx,
@@ -474,7 +484,8 @@ def analyze_turns(
                     "turns_since_previous_same_call": idx - prev["turn_index"],
                     "previous_result_was_error": bool(prev_res and prev_res["is_error"]),
                     "same_result_as_previous": bool(
-                        prev_res and cur_res and prev_res["result_hash"] == cur_res["result_hash"]
+                        prev_res and cur_res and prev_res["content"] == cur_res["content"]
+                        and prev_res["is_error"] == cur_res["is_error"]
                     ),
                     "cumulative_context_chars": cum_list[idx - 1] if idx > 0 else 0,
                     "prompt_tokens_at_onset": _usage_prompt_tokens(t.get("usage") or {}),
@@ -504,10 +515,10 @@ def analyze_turns(
                 continue
             hit = find_earliest_stream_cycle(body)
             if hit is not None:
-                lo = max(0, idx - window)
+                lo = max(task_starts[idx], idx - window)
                 pre_turns = turns[lo:idx]
                 prior_errors = sum(sum(1 for r in pt["tool_results"] if r["is_error"]) for pt in pre_turns)
-                prior_tool_repeated = first_tool_rep_turn is not None and first_tool_rep_turn < idx
+                prior_tool_repeated = first_repeat_by_task.get(task_starts[idx], idx) < idx
                 pre_metrics = _precursor_text_metrics(body, hit["cycle_start_char"])
                 pre_metrics.update(
                     {
