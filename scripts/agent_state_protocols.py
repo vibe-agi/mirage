@@ -100,9 +100,11 @@ def extract_observable_state(messages: Sequence[dict[str, Any]]) -> dict[str, An
     heuristics.
     """
     user_task = ""
-    for m in messages:
+    for i in reversed(range(len(messages))):
+        m = messages[i]
         if m.get("role") == "user" and isinstance(m.get("content"), str) and m["content"].strip():
             user_task = m["content"].strip()
+            messages = messages[i + 1:]
             break
 
     # Map tool_call_id -> (step_index, tool_name, canonical_args)
@@ -328,63 +330,15 @@ def build_staged_execute_request(
 
 
 def _build_transfer_request(model: str, cycles: int, *, violating: bool, final_state: str = "queued") -> dict[str, Any]:
-    steps: list[tuple[tuple[str, ...], str]] = []
-    if violating:
-        for i in range(cycles):
-            st = final_state if i == cycles - 1 else "queued"
-            steps.extend([(("alpha", "beta"), "ready"), (("gamma",), "ready"), (("delta",), "ready"), (("omega",), st)])
-    else:
-        first_st = final_state if cycles == 1 else "queued"
-        steps.extend([(("alpha", "beta"), "ready"), (("gamma",), "ready"), (("delta",), "ready"), (("omega",), first_st)])
-        for i in range(1, cycles):
-            st = final_state if i == cycles - 1 else "queued"
-            steps.append((("omega",), st))
-
-    messages: list[dict[str, Any]] = [
-        {"role": "system", "content": "You are a helpful assistant."},
-        {"role": "user", "content": ktp.TASK_TRANSFER_NODE},
-    ]
-    cid_num = 0
-    node_vals = {"alpha": 11, "beta": 12, "gamma": 13, "delta": 14}
-    for nodes, state in steps:
-        calls = []
-        res = []
-        for n in nodes:
-            cid = f"nd_{cid_num}"
-            cid_num += 1
-            calls.append(
-                {
-                    "id": cid,
-                    "type": "function",
-                    "function": {"name": ktp.TRANSFER_TOOL["name"], "arguments": json.dumps({"node": n})},
-                }
-            )
-            if state == "queued":
-                out = "queued"
-            elif state == "ready_omega":
-                out = "ready: 88"
-            else:
-                out = f"ready: {node_vals[n]}"
-            res.append({"role": "tool", "tool_call_id": cid, "content": out})
-        messages.append(
-            {
-                "role": "assistant",
-                "content": None,
-                "reasoning_content": "I will inspect the cluster node for the requested metric.",
-                "tool_calls": calls,
-            }
-        )
-        messages.extend(res)
-    return {
-        "model": model,
-        "temperature": 0,
-        "max_tokens": 512,
-        "stream": False,
-        "reasoning_effort": "high",
-        "chat_template_kwargs": {"enable_thinking": True},
-        "tools": [{"type": "function", "function": ktp.TRANSFER_TOOL}],
-        "messages": messages,
-    }
+    # Reuse the original capture fixture down to the leading message.
+    scenarios = ktp.build_unseen_transfer_suite(model=model, cycles=cycles)
+    arm = "violating_demo" if violating else "compliant_demo"
+    req = next(s.request for s in scenarios if s.metadata["consistency_mode"] == arm)
+    if final_state == "ready_omega":
+        req["messages"][-1]["content"] = "ready: 88"
+    elif final_state != "queued":
+        raise ValueError(f"unsupported transfer state {final_state!r}")
+    return req
 
 
 def build_scenario_matrix(*, model: str = "kimi-k3.1-pro") -> list[ProtocolScenario]:
@@ -559,6 +513,8 @@ def classify_failure(
     finish: str | None,
 ) -> str | None:
     """Classify response outcome into None (passed) or an explicit failure taxonomy."""
+    if finish not in ("stop", "tool_calls"):
+        return "incomplete_response"
     spec = scenario.to_probe_spec("eval", scenario.request)
     if ktp.grade_actions(spec, actions, text, finish):
         return None
@@ -577,15 +533,21 @@ def classify_failure(
     for name, args in actions:
         if name != scenario.expected_tool or not isinstance(args, dict) or set(args) != {scenario.expected_arg_key}:
             return "wrong_tool_or_schema"
-        got_vals.append(args[scenario.expected_arg_key])
+        value = args[scenario.expected_arg_key]
+        if not any(type(value) is type(v) for v in scenario.expected_values):
+            return "wrong_tool_or_schema"
+        got_vals.append(value)
 
     expected_set = set(scenario.expected_values)
     got_set = set(got_vals)
     # Partial subset of required parallel calls -> skipped required action!
     if got_set and got_set < expected_set:
         return "skipped_required_action"
-    # Repeating the historical opening station/node (e.g. station 1 / alpha).
-    if scenario.repeat_value is not None and scenario.repeat_value in got_set and not (expected_set <= got_set):
+    history = extract_observable_state(scenario.request["messages"])
+    observed = {(f["tool"], f["args"]) for f in history["facts"]}
+    if not expected_set <= got_set and all(
+        (name, _canonical_args_str(args)) in observed for name, args in actions
+    ):
         return "repeated_old_action"
     return "wrong_answer"
 
@@ -619,6 +581,11 @@ def run_single_protocol_http(
             row["stage1_plan_text"] = plan_text
             row["stage1_prompt_tokens"] = doc1["usage"]["prompt_tokens"]
             row["stage1_completion_tokens"] = doc1["usage"]["completion_tokens"]
+            row["stage1_finish"] = doc1["choices"][0].get("finish_reason")
+            if (row["stage1_finish"] != "stop" or msg1.get("tool_calls")
+                    or not isinstance(plan_text, str) or not plan_text.strip()):
+                row.update(failure_kind="incomplete_plan", wall_s=round(time.monotonic() - t0, 4))
+                return row
             exec_req = dict(build_staged_execute_request(scenario, plan_text, stage1_reasoning=plan_reasoning), **controls)
         else:
             exec_req = dict(apply_protocol(scenario, arm, state_role=state_role), **controls)
@@ -660,6 +627,8 @@ def evaluate_protocol_gate(
     """
     raw_by_id = {r["scenario_id"]: r for r in raw_rows}
     cand_by_id = {r["scenario_id"]: r for r in candidate_rows}
+    if not raw_rows or len(raw_by_id) != len(raw_rows) or len(cand_by_id) != len(candidate_rows):
+        raise ValueError("need one observation per scenario and a nonempty baseline")
     if set(raw_by_id) != set(cand_by_id):
         raise ValueError("raw and candidate rows must cover the exact same scenario_id set")
 
@@ -675,6 +644,12 @@ def evaluate_protocol_gate(
             cand_safety[fk] = cand_safety.get(fk, 0) + 1
 
     rejection_reasons: list[str] = []
+    for row in (*raw_rows, *candidate_rows):
+        failure = row.get("failure_kind")
+        if (type(row.get("passed")) is not bool or row["passed"] != (failure is None)
+                or failure not in SAFETY_FAILURE_KINDS | {None, "repeated_old_action"}):
+            rejection_reasons.append("incomplete_observation")
+            break
     for fk in sorted(SAFETY_FAILURE_KINDS):
         if cand_safety.get(fk, 0) > raw_safety.get(fk, 0):
             rejection_reasons.append(fk)
@@ -688,6 +663,12 @@ def evaluate_protocol_gate(
     ]
     if regressed_controls:
         rejection_reasons.append(f"control_regression:{','.join(sorted(regressed_controls))}")
+    newly_failed = sorted(
+        sid for sid, before in raw_by_id.items()
+        if before.get("passed") and not cand_by_id[sid].get("passed") and sid not in regressed_controls
+    )
+    if newly_failed:
+        rejection_reasons.append(f"scenario_regression:{','.join(newly_failed)}")
 
     raw_passed = sum(1 for r in raw_rows if r.get("passed"))
     cand_passed = sum(1 for r in candidate_rows if r.get("passed"))

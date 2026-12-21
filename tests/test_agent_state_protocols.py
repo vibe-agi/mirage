@@ -234,3 +234,72 @@ def test_cli_build_emits_valid_json_for_all_arms(tmp_path):
     for item in data:
         spec = ktp.ProbeSpec.from_dict(item)
         assert spec.to_dict() == item
+
+
+@pytest.mark.parametrize("finish,text,tools", [
+    ("length", "incomplete", []), ("stop", "  ", []),
+    ("stop", "next action", [{}]), ("tool_calls", "", [{}]),
+])
+def test_incomplete_planning_never_drives_execution(finish, text, tools):
+    calls = []
+    def post(req):
+        calls.append(req)
+        return {"choices": [{"finish_reason": finish, "message": {"content": text, "tool_calls": tools}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 4}}
+    row = asp.run_single_protocol_http(post, asp.build_scenario_matrix()[0], "staged_decision")
+    assert len(calls) == 1
+    assert not row["passed"] and row["failure_kind"] == "incomplete_plan"
+
+
+def test_gate_rejects_missing_or_unreliable_observations():
+    row = dict(scenario_id="test", category="imitation_stress", passed=False,
+               failure_kind="repeated_old_action")
+    with pytest.raises(ValueError):
+        asp.evaluate_protocol_gate([], [])
+    with pytest.raises(ValueError):
+        asp.evaluate_protocol_gate([row], [row, row])
+    bad = dict(row, failure_kind="transport_or_runtime_error")
+    assert not asp.evaluate_protocol_gate([row], [bad])["accepted"]
+    assert not asp.evaluate_protocol_gate([bad], [dict(row, passed=True, failure_kind=None)])["accepted"]
+
+
+@pytest.mark.parametrize("v", [[], {}, 5.0, "5", True, None])
+def test_bad_argument_is_a_schema_failure(v):
+    s = asp.build_scenario_matrix()[0]
+    assert asp.classify_failure(s, [["get_reading", {"station": v}]], "", "tool_calls") == "wrong_tool_or_schema"
+
+
+def test_latest_task_is_not_replaced_by_stale_observations():
+    original = asp.build_scenario_matrix()[0].request["messages"]
+    s = asp.extract_observable_state(original + [{"role": "user", "content": "New task"}])
+    assert s["user_task"] == "New task"
+    assert s["facts"] == [] and s["latest_batch"] == []
+
+
+def test_transfer_prompts_use_the_same_history_as_the_captured_scan():
+    by_id = {s.scenario_id: s for s in asp.build_scenario_matrix()}
+    for original in asp.ktp.build_unseen_transfer_suite(cycles=3):
+        assert by_id[original.probe_id].request == original.request
+    current = by_id["transfer_completed_c03"].request["messages"]
+    baseline = by_id["transfer_violating_c03"].request["messages"]
+    assert current[:-1] == baseline[:-1]
+    assert current[-1] == dict(baseline[-1], content="ready: 88")
+
+
+def test_failure_uses_actual_history_and_terminated_message():
+    cases = {s.scenario_id: s for s in asp.build_scenario_matrix()}
+    action = [["get_reading", {"station": 1}]]
+    assert asp.classify_failure(cases["valid_poll_c03"], action, "", "tool_calls") == "wrong_answer"
+    assert asp.classify_failure(cases["station_pending_c03"], action, "", "tool_calls") == "repeated_old_action"
+    assert asp.classify_failure(cases["station_pending_c03"], [["get_reading", {"station": 4}]],
+                                "", "tool_calls") == "repeated_old_action"
+    assert asp.classify_failure(cases["station_pending_c03"], [["get_reading", {"station": 5}]],
+                                "", None) == "incomplete_response"
+    assert asp.classify_failure(cases["completed_c03"], [], "42", None) == "incomplete_response"
+
+
+def test_protocol_gate_detects_moved_regression():
+    good = dict(scenario_id="one", category="imitation_stress", passed=True, failure_kind=None)
+    bad = dict(scenario_id="two", category="imitation_stress", passed=False, failure_kind="wrong_answer")
+    moved = [dict(bad, scenario_id="one"), dict(good, scenario_id="two")]
+    assert not asp.evaluate_protocol_gate([good, bad], moved)["accepted"]
