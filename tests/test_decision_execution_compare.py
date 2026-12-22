@@ -621,3 +621,28 @@ def test_neutral_matched_len_control_and_ephemeral_plan_workflow_suite():
         req = vth.request("kimi-k3.1-pro", "plain", c)
         p = kimi_chat.Prompt(ByteTok(), dec.build_stage1_decision_request(req))
         assert p.ids and p.thinking is True
+
+
+def test_neutral_control_cannot_hint_that_a_tool_has_completed():
+    prose = dec.build_neutral_matched_reasoning("x" * 1200)
+    assert not any(w in prose.lower().split() for w in ("tool", "completed", "invocation", "action_required"))
+    assert prose[:100] not in prose[100:]
+
+
+def test_neutral_summary_distinguishes_character_match_from_token_match():
+    arm = "C_neutral_matched_len"
+    rows = {f"q{i}": {"turn1_strictly_paired": True, "arms": {arm: {
+        "passed": True, "turn2_decision_ok": True, "turn2_completion_tokens": 4,
+        "prompt_token_delta_vs_c_stage1": delta, "turn2_prompt_tokens": 80,
+    }}} for i, delta in enumerate([0, -8, None])}
+    summary = dec.summarize_thinking_backfill(rows)["paired_summary"][arm]
+    assert summary["total"] == summary["passed"] == 1
+    assert summary["unmatched_or_unverified"] == 2
+
+
+def test_neutral_text_does_not_substitute_a_near_match():
+    # Only the source has the odd target count under this test tokenizer.
+    def count(x):
+        return 3 if x == "source" else 2 * len(x.split())
+    with pytest.raises(ValueError, match="exact"):
+        dec.build_neutral_matched_reasoning("source", token_len=count)

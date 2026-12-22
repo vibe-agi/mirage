@@ -456,6 +456,13 @@ def compare_layer_taps(
     right_meta = [json.loads(line) for line in right_meta_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     if len(left_meta) != len(right_meta):
         raise ValueError(f"tap row count mismatch: {len(left_meta)} vs {len(right_meta)}")
+    if not left_meta or hidden_size <= 0 or not math.isfinite(sig_rel_l2) or sig_rel_l2 <= 0:
+        raise ValueError("expected nonempty taps and positive hidden size and threshold")
+    pos = left_meta[0].get("pos")
+    if type(pos) is not int or pos < 0 or any(row.get("pos") != pos for row in left_meta + right_meta):
+        raise ValueError("compare one matching token position at a time")
+    if len({(m["layer"], m["stage"]) for m in left_meta}) != len(left_meta):
+        raise ValueError("multiple captures appended to a tap file")
 
     row_bytes = hidden_size * 2
     left_raw = left_bin.read_bytes()

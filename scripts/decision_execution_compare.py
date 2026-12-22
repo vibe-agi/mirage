@@ -978,8 +978,23 @@ def build_reasoning_continuity_cases() -> dict[str, vth.Case]:
     }
 
 
-_NEUTRAL_FILLER_SENTENCE = (
-    "The completed tool invocation from this turn has been recorded in the transcript along with its observation. "
+# Unrelated descriptive prose. Avoid cues about success or tool use, and avoid
+# short repeated phrases in a measurement of history imitation.
+_NEUTRAL_PROSE = (
+    "The upper slopes of the valley are covered with pale green grass. "
+    "A few silver birches lean over the stream, their leaves bright against the dark water. "
+    "On the far bank a gravel path curves behind a belt of pines and rises towards a low ridge. "
+    "A narrow band of sunlight lies across the fields below. The air smells of damp earth and moss. "
+    "At the edge of the forest a wren moves among the branches of an old hazel tree. "
+    "Thin clouds stretch over the hills in long uneven lines. Their shadows drift over the meadow "
+    "and the small stone bridge near the bend in the river. A blue door faces the lane beside a "
+    "red brick house. In the garden there are lavender bushes, a pear tree and a shallow pool. "
+    "Yellow petals float on its surface. Beyond the garden wall wild mint grows between flat stones. "
+    "A breeze from the west carries the sound of bells across the water. Swallows fly low over the "
+    "reeds. The roofs of the village are a mixture of dark slate and clay tiles. From the hilltop "
+    "the distant coastline looks like a narrow ribbon of sand under the grey evening sky. "
+    "Small waves break around the rocks in the bay. The tide leaves delicate patterns in the sand "
+    "and a few strands of brown seaweed along the shore. "
 )
 
 
@@ -988,39 +1003,36 @@ def build_neutral_matched_reasoning(
     *,
     token_len: Callable[[str], int] | None = None,
 ) -> str:
-    """Build neutral non-planning prose matching target length to separate semantic content from length/position."""
+    """Calibrate a neutral passage. Only full prompt counts can confirm the match."""
     if not target:
         return ""
-    if token_len is None:
-        n = len(target)
-        reps = (n // len(_NEUTRAL_FILLER_SENTENCE)) + 2
-        buf = (_NEUTRAL_FILLER_SENTENCE * reps)[:n]
-        return buf
-
-    want = token_len(target)
+    measure = token_len or len
+    want = measure(target)
     if want <= 0:
         return ""
-    words = _NEUTRAL_FILLER_SENTENCE.split()
-    lo, hi = 1, max(2, want * 2)
-    while token_len(" ".join(words[i % len(words)] for i in range(hi))) < want:
-        hi *= 2
-    best_text = words[0]
-    best_gap = abs(token_len(best_text) - want)
+    text = _NEUTRAL_PROSE
+    while measure(text) < want:
+        if len(text) > 64 * max(len(target), len(_NEUTRAL_PROSE)):
+            raise ValueError("cannot calibrate exact neutral length")
+        text += _NEUTRAL_PROSE
+    if token_len is None:
+        return text[:want]
+    # A word may span several BPE tokens. Search character boundaries and
+    # verify rather than accepting the closest shorter or longer passage.
+    lo, hi = 0, len(text)
     while lo <= hi:
         mid = (lo + hi) // 2
-        cand = " ".join(words[i % len(words)] for i in range(mid))
-        got = token_len(cand)
-        gap = abs(got - want)
-        if gap < best_gap:
-            best_gap = gap
-            best_text = cand
-        if got == want:
-            return cand
-        if got < want:
+        size = measure(text[:mid])
+        if size == want:
+            return text[:mid]
+        if size < want:
             lo = mid + 1
         else:
             hi = mid - 1
-    return best_text
+    for end in range(max(1, lo - 32), min(len(text), lo + 32) + 1):
+        if measure(text[:end]) == want:
+            return text[:end]
+    raise ValueError("cannot calibrate exact neutral length")
 
 
 def _tool_results_for_step(
@@ -1211,12 +1223,18 @@ def summarize_thinking_backfill(results: dict[str, dict[str, Any]]) -> dict[str,
         out = {}
         for arm in arms_list:
             rows = [results[n]["arms"][arm] for n in names if arm in results[n]["arms"] and "skipped_reason" not in results[n]["arms"][arm]]
+            if arm == "C_neutral_matched_len":
+                before = len(rows)
+                rows = [r for r in rows if r.get("prompt_token_delta_vs_c_stage1") == 0
+                        and (r.get("turn2_prompt_tokens") or 0) > 0]
             out[arm] = {
                 "passed": sum(1 for r in rows if r.get("passed")),
                 "total": len(rows),
                 "turn2_repeated_turn1_count": sum(1 for r in rows if r.get("turn2_repeated_turn1_action")),
                 "total_turn2_completion_tokens": sum(int(r.get("turn2_completion_tokens") or 0) for r in rows),
             }
+            if arm == "C_neutral_matched_len":
+                out[arm]["unmatched_or_unverified"] = before - len(rows)
         return out
 
     return {
@@ -1298,6 +1316,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     tb.add_argument("--include-split", action="store_true", help="also run unpaired jobs3/split separately")
     tb.add_argument("--draft", choices=("on", "off"))
     tb.add_argument("--no-response-format", action="store_true")
+    tb.add_argument("--tokenizer-dir", type=Path, help="Kimi checkpoint directory for neutral token calibration")
     tb.add_argument("--key-file", type=Path)
     tb.add_argument("--out", type=Path)
 
@@ -1345,12 +1364,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             "results": abc_rows,
         }
     elif args.op == "run-thinking-backfill":
+        token_len = None
+        if args.tokenizer_dir:
+            tok = asp.ktp._load_kimi_tokenizer(args.tokenizer_dir)
+            def count_tokens(text):
+                return len(tok.encode(text))
+            token_len = count_tokens
         cases = build_paired_thinking_backfill_cases()
         if args.include_split:
             cases.update(build_split_separate_case())
         per_case = {
             cname: run_thinking_backfill_crossover(
-                post, args.model, case, use_response_format=use_rf, controls=controls
+                post, args.model, case, use_response_format=use_rf, controls=controls, token_len=token_len
             )
             for cname, case in cases.items()
         }

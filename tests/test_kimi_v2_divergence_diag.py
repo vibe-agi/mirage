@@ -297,3 +297,14 @@ def test_kda_four_mode_switch_and_layer_tap_static_contracts():
     assert "MIRAGE_K31_LAYER_TAP_OUT" in v2
     assert "MIRAGE_K31_LAYER_TAP_POS" in v2
     assert (root / "v2_kda_chunk_invariance_test.cu").is_file()
+
+
+@pytest.mark.parametrize("positions", [([], []), ([1174], [1175]), ([1175, 1175], [1175, 1175])])
+def test_layer_taps_reject_empty_misaligned_or_appended_samples(tmp_path, positions):
+    paths = [tmp_path / name for name in ("a.bin", "b.bin")]
+    for file, points in zip(paths, positions):
+        file.write_bytes(bytes(2 * len(points)))
+        Path(f"{file}.jsonl").write_text("".join(
+            json.dumps(dict(pos=p, layer=0, stage="post_attn", kind="kda")) + "\n" for p in points))
+    with pytest.raises(ValueError):
+        diag.compare_layer_taps(*paths, hidden_size=1)
