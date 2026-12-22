@@ -1,0 +1,917 @@
+"""Shared-decision execution comparison: Groups A, B, and C.
+
+Separates decision planning (Stage 1, reading 100% intact conversation history) from
+tool-call execution (Stage 2) across three arms sharing the EXACT same Stage-1 output:
+
+  - A_full_history_plan       : Full intact history + lightweight Stage-1 plan -> LLM emits tool calls.
+  - B_isolated_context        : Isolated minimal context (plan + tool schemas ONLY) -> LLM emits tool calls.
+  - C_deterministic_serialize : Program validates Stage-1 JSON against tool schemas and deterministically
+                                serializes OpenAI tool_calls (ZERO Stage-2 LLM call).
+
+Tracks decision accuracy, execution consistency (fidelity to Stage-1 plan), parallel
+completeness, closing output-token cost vs raw, and end-to-end latency/tokens without
+modifying production sampling, history, or circuit breakers.
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+from dataclasses import dataclass, field
+import http.client
+import json
+import math
+from pathlib import Path
+import sys
+import time
+from typing import Any, Callable, Sequence
+from urllib.parse import urlsplit
+
+if __package__:
+    from . import agent_state_protocols as asp
+    from . import verify_inference as vi
+    from . import verify_tool_history as vth
+else:
+    import agent_state_protocols as asp
+    import verify_inference as vi
+    import verify_tool_history as vth
+
+EXECUTION_ARMS = (
+    "A_full_history_plan",
+    "B_isolated_context",
+    "C_deterministic_serialize",
+)
+
+DECISION_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["status", "answer", "calls"],
+    "properties": {
+        "status": {"type": "string", "enum": ["completed", "action_required"]},
+        "answer": {"type": ["string", "null"]},
+        "calls": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["name", "arguments"],
+                "properties": {
+                    "name": {"type": "string"},
+                    "arguments": {"type": "object"},
+                },
+            },
+        },
+    },
+}
+
+STAGE1_DECISION_PROMPT = (
+    "[Structured Decision — Do NOT invoke tools in this message]\n"
+    "Inspect the latest tool observations and the active user request. "
+    "Output ONLY one compact raw JSON object matching the schema:\n"
+    '{"status":"completed"|"action_required","answer":string|null,"calls":[{"name":string,"arguments":{...}}]}\n'
+    "Rules:\n"
+    '- If the task is already satisfied by existing evidence: set status="completed", put ONLY the exact final answer in answer, and set calls=[].\n'
+    '- Otherwise: set status="action_required", answer=null, and list EVERY required next tool call in calls (include all parallel calls together when required).\n'
+    "Be concise."
+)
+
+ISOLATED_EXECUTOR_SYSTEM = (
+    "You are a tool-call execution serializer. Emit ONLY the exact tool call(s) "
+    "specified in the user's structured plan using the declared tools. "
+    "Do not add, omit, reorder, or alter any tool name or argument value."
+)
+
+
+@dataclass(frozen=True)
+class ValidatedDecision:
+    """Strictly schema-checked Stage-1 decision shared by Groups A, B, and C."""
+
+    ok: bool
+    status: str | None = None
+    answer: str | None = None
+    calls: list[list[Any]] = field(default_factory=list)
+    error_kind: str | None = None
+    error_detail: str | None = None
+    canonical_json: str = ""
+
+
+def _reject_constant(value: str) -> None:
+    raise ValueError(f"non-finite JSON constant: {value}")
+
+
+def _matches_json_type(value: Any, expected: str | Sequence[str]) -> bool:
+    if isinstance(expected, list):
+        return any(_matches_json_type(value, t) for t in expected)
+    if expected == "null":
+        return value is None
+    if expected == "boolean":
+        return type(value) is bool
+    if expected == "integer":
+        return type(value) is int
+    if expected == "number":
+        return type(value) in (int, float) and math.isfinite(value)
+    if expected == "string":
+        return type(value) is str
+    if expected == "array":
+        return type(value) is list
+    if expected == "object":
+        return type(value) is dict
+    return False
+
+
+def _validate_tool_arguments(arguments: Any, schema: dict[str, Any]) -> str | None:
+    if not isinstance(arguments, dict):
+        return "arguments must be a JSON object"
+    props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+    required = schema.get("required") if isinstance(schema.get("required"), list) else []
+    for req_key in required:
+        if req_key not in arguments:
+            return f"missing required argument {req_key!r}"
+    if schema.get("additionalProperties") is False:
+        extra = set(arguments) - set(props)
+        if extra:
+            return f"unexpected argument(s): {sorted(extra)}"
+    for key, val in arguments.items():
+        spec = props.get(key)
+        if not isinstance(spec, dict):
+            continue
+        if "type" in spec and not _matches_json_type(val, spec["type"]):
+            return f"argument {key!r} has wrong type {type(val).__name__} (expected {spec['type']!r})"
+        if "enum" in spec and val not in spec["enum"]:
+            return f"argument {key!r} value {val!r} not in enum"
+    return None
+
+
+def validate_structured_decision(
+    raw_text: Any,
+    *,
+    finish_reason: str | None,
+    tools: Sequence[dict[str, Any]],
+    tool_calls_emitted: Sequence[Any] = (),
+) -> ValidatedDecision:
+    """Strictly parse and validate Stage-1 structured JSON decision against declared tool schemas."""
+    if finish_reason != "stop" or tool_calls_emitted:
+        return ValidatedDecision(
+            ok=False,
+            error_kind="incomplete_plan",
+            error_detail=f"finish_reason={finish_reason!r}, tool_calls={len(tool_calls_emitted)}",
+        )
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        return ValidatedDecision(ok=False, error_kind="incomplete_plan", error_detail="empty decision content")
+
+    try:
+        parsed = json.loads(raw_text.strip(), parse_constant=_reject_constant)
+    except (ValueError, TypeError) as exc:
+        return ValidatedDecision(ok=False, error_kind="invalid_decision_json", error_detail=str(exc))
+
+    if not isinstance(parsed, dict) or set(parsed) != {"status", "answer", "calls"}:
+        return ValidatedDecision(
+            ok=False,
+            error_kind="invalid_decision_schema",
+            error_detail="decision must have exact keys {status, answer, calls}",
+        )
+
+    status = parsed["status"]
+    answer = parsed["answer"]
+    raw_calls = parsed["calls"]
+    if status not in ("completed", "action_required") or not isinstance(raw_calls, list):
+        return ValidatedDecision(ok=False, error_kind="invalid_decision_schema", error_detail="bad status or calls")
+
+    if status == "completed":
+        if raw_calls or not isinstance(answer, str) or not answer.strip():
+            return ValidatedDecision(
+                ok=False,
+                error_kind="invalid_decision_schema",
+                error_detail="completed requires nonempty string answer and empty calls",
+            )
+        clean = {"status": "completed", "answer": answer.strip(), "calls": []}
+        return ValidatedDecision(
+            ok=True,
+            status="completed",
+            answer=answer.strip(),
+            calls=[],
+            canonical_json=json.dumps(clean, ensure_ascii=False, separators=(",", ":"), allow_nan=False),
+        )
+
+    # action_required
+    if answer is not None or not raw_calls:
+        return ValidatedDecision(
+            ok=False,
+            error_kind="invalid_decision_schema",
+            error_detail="action_required requires answer=null and nonempty calls",
+        )
+
+    tool_schemas: dict[str, dict[str, Any]] = {}
+    for t in tools:
+        fn = t.get("function") if isinstance(t, dict) else None
+        if isinstance(fn, dict) and isinstance(fn.get("name"), str):
+            tool_schemas[fn["name"]] = fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {}
+
+    validated_calls: list[list[Any]] = []
+    norm_calls = []
+    for item in raw_calls:
+        if not isinstance(item, dict) or set(item) != {"name", "arguments"}:
+            return ValidatedDecision(
+                ok=False,
+                error_kind="invalid_tool_call",
+                error_detail="each call must have exact keys {name, arguments}",
+            )
+        name = item["name"]
+        args = item["arguments"]
+        if not isinstance(name, str) or name not in tool_schemas:
+            return ValidatedDecision(ok=False, error_kind="invalid_tool_call", error_detail=f"unknown tool {name!r}")
+        arg_err = _validate_tool_arguments(args, tool_schemas[name])
+        if arg_err is not None:
+            return ValidatedDecision(ok=False, error_kind="invalid_tool_call", error_detail=f"{name}: {arg_err}")
+        validated_calls.append([name, args])
+        norm_calls.append({"name": name, "arguments": args})
+
+    clean = {"status": "action_required", "answer": None, "calls": norm_calls}
+    return ValidatedDecision(
+        ok=True,
+        status="action_required",
+        answer=None,
+        calls=validated_calls,
+        canonical_json=json.dumps(clean, ensure_ascii=False, separators=(",", ":"), allow_nan=False),
+    )
+
+
+def serialize_decision_to_message(
+    decision: ValidatedDecision,
+    *,
+    seen_ids: set[str] | frozenset[str] | None = None,
+    reasoning_content: str | None = None,
+) -> tuple[dict[str, Any], str]:
+    """Group C executor: deterministically convert a validated decision into an OpenAI assistant message."""
+    if not decision.ok:
+        raise ValueError(f"cannot serialize invalid decision: {decision.error_kind}")
+    if decision.status == "completed":
+        msg: dict[str, Any] = {"role": "assistant", "content": decision.answer, "tool_calls": []}
+        if reasoning_content:
+            msg["reasoning_content"] = reasoning_content
+        return msg, "stop"
+
+    used = set(seen_ids) if seen_ids is not None else set()
+    serialized = []
+    counter = 0
+    for name, args in decision.calls:
+        while f"det_call_{counter}" in used:
+            counter += 1
+        cid = f"det_call_{counter}"
+        used.add(cid)
+        counter += 1
+        serialized.append(
+            {
+                "id": cid,
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "arguments": json.dumps(args, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False),
+                },
+            }
+        )
+    msg = {"role": "assistant", "content": None, "tool_calls": serialized}
+    if reasoning_content:
+        msg["reasoning_content"] = reasoning_content
+    return msg, "tool_calls"
+
+
+def build_stage1_decision_request(
+    base_request: dict[str, Any],
+    *,
+    use_response_format: bool = True,
+) -> dict[str, Any]:
+    """Build Stage-1 structured decision request preserving 100% intact history and sampling."""
+    req = copy.deepcopy(base_request)
+    req["messages"].append({"role": "user", "content": STAGE1_DECISION_PROMPT})
+    req["tool_choice"] = "none"
+    if use_response_format:
+        req["response_format"] = {
+            "type": "json_schema",
+            "json_schema": {"name": "agent_decision", "strict": True, "schema": DECISION_SCHEMA},
+        }
+    return req
+
+
+def build_group_a_execute_request(base_request: dict[str, Any], decision: ValidatedDecision) -> dict[str, Any]:
+    """Group A Stage 2: intact full history + lightweight Stage-1 plan (no verbose thinking replay)."""
+    req = copy.deepcopy(base_request)
+    req.pop("response_format", None)
+    req.pop("tool_choice", None)
+    req["messages"].extend([
+        {"role": "user", "content": STAGE1_DECISION_PROMPT},
+        {"role": "assistant", "content": decision.canonical_json},
+        {
+            "role": "user",
+            "content": (
+                "[Stage 2: Execute Plan]\n"
+                "Emit ONLY the exact tool call(s) planned in your JSON decision above."
+            ),
+        },
+    ])
+    return req
+
+
+def build_group_b_execute_request(base_request: dict[str, Any], decision: ValidatedDecision) -> dict[str, Any]:
+    """Group B Stage 2: isolated execution context with ONLY structured plan + tool schemas."""
+    req = copy.deepcopy(base_request)
+    req.pop("response_format", None)
+    req.pop("tool_choice", None)
+    req["messages"] = [
+        {"role": "system", "content": ISOLATED_EXECUTOR_SYSTEM},
+        {"role": "user", "content": f"Execute this exact tool-call plan:\n{decision.canonical_json}"},
+    ]
+    return req
+
+
+def _canonical_call_multiset(calls: Sequence[Sequence[Any]]) -> list[tuple[str, str]]:
+    return sorted(
+        (str(name), json.dumps(args, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+        for name, args in calls
+    )
+
+
+def execution_matches_decision(
+    decision: ValidatedDecision,
+    actions: Sequence[Sequence[Any]],
+    text: str,
+    finish: str | None,
+) -> bool:
+    if not decision.ok:
+        return False
+    if decision.status == "completed":
+        return not actions and finish == "stop" and text.strip() == (decision.answer or "").strip()
+    return finish == "tool_calls" and _canonical_call_multiset(actions) == _canonical_call_multiset(decision.calls)
+
+
+def _run_stage1(
+    post: Callable[[dict[str, Any]], dict[str, Any]],
+    base_request: dict[str, Any],
+    *,
+    use_response_format: bool = True,
+    controls: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    controls = controls or {}
+    req = dict(build_stage1_decision_request(base_request, use_response_format=use_response_format), **controls)
+    t0 = time.monotonic()
+    try:
+        doc = post(req)
+        wall = round(time.monotonic() - t0, 4)
+        choice = doc["choices"][0]
+        usage = doc["usage"]
+        msg = choice["message"]
+        raw_text = msg.get("content")
+        reasoning = msg.get("reasoning_content")
+        finish = choice.get("finish_reason")
+        emitted_calls = msg.get("tool_calls") or []
+        validated = validate_structured_decision(
+            raw_text,
+            finish_reason=finish,
+            tools=base_request.get("tools") or [],
+            tool_calls_emitted=emitted_calls,
+        )
+        return {
+            "validated": validated,
+            "raw_text": raw_text,
+            "reasoning_content": reasoning,
+            "finish_reason": finish,
+            "prompt_tokens": usage["prompt_tokens"],
+            "cached_tokens": usage.get("prompt_tokens_details", {}).get("cached_tokens"),
+            "completion_tokens": usage["completion_tokens"],
+            "wall_s": wall,
+            "error": None,
+        }
+    except (KeyError, ValueError, RuntimeError, IndexError, TypeError, OSError, http.client.HTTPException) as exc:
+        wall = round(time.monotonic() - t0, 4)
+        return {
+            "validated": ValidatedDecision(ok=False, error_kind="transport_or_runtime_error", error_detail=str(exc)),
+            "raw_text": None,
+            "reasoning_content": None,
+            "finish_reason": None,
+            "prompt_tokens": 0,
+            "cached_tokens": None,
+            "completion_tokens": 0,
+            "wall_s": wall,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+
+
+def run_scenario_abc(
+    post: Callable[[dict[str, Any]], dict[str, Any]],
+    scenario: asp.ProtocolScenario,
+    *,
+    use_response_format: bool = True,
+    controls: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run Stage 1 ONCE and execute Groups A, B, and C from the exact same decision."""
+    controls = controls or {}
+    s1 = _run_stage1(post, scenario.request, use_response_format=use_response_format, controls=controls)
+    decision: ValidatedDecision = s1["validated"]
+
+    # Grade Stage-1 decision itself directly against scenario ground truth.
+    if decision.ok:
+        d_finish = "stop" if decision.status == "completed" else "tool_calls"
+        d_failure = asp.classify_failure(scenario, decision.calls, decision.answer or "", d_finish)
+        decision_passed = d_failure is None
+    else:
+        d_failure = decision.error_kind
+        decision_passed = False
+
+    decision_info = {
+        "ok": decision.ok,
+        "status": decision.status,
+        "answer": decision.answer,
+        "calls": decision.calls,
+        "passed": decision_passed,
+        "failure_kind": d_failure,
+        "error_detail": decision.error_detail,
+        "prompt_tokens": s1["prompt_tokens"],
+        "completion_tokens": s1["completion_tokens"],
+        "wall_s": s1["wall_s"],
+    }
+
+    arms_out: dict[str, dict[str, Any]] = {}
+    seen_ids = {
+        c["id"]
+        for m in scenario.request["messages"]
+        for c in (m.get("tool_calls") or [])
+        if isinstance(c, dict) and isinstance(c.get("id"), str)
+    }
+
+    for arm in EXECUTION_ARMS:
+        base_row: dict[str, Any] = {
+            "scenario_id": scenario.scenario_id,
+            "category": scenario.category,
+            "cycles": scenario.cycles,
+            "arm": arm,
+            "stage1_completion_tokens": s1["completion_tokens"],
+            "stage1_wall_s": s1["wall_s"],
+            "stage2_completion_tokens": 0,
+            "stage2_wall_s": 0.0,
+            "stage2_calls": 0,
+            "total_completion_tokens": s1["completion_tokens"],
+            "total_wall_s": s1["wall_s"],
+            "execution_matches_decision": False,
+            "passed": False,
+            "failure_kind": d_failure,
+        }
+        if not decision.ok:
+            arms_out[arm] = base_row
+            continue
+
+        # Completed decisions short-circuit Stage 2 for all three arms (zero extra execution call!).
+        if decision.status == "completed" or arm == "C_deterministic_serialize":
+            t2 = time.monotonic()
+            msg, finish = serialize_decision_to_message(decision, seen_ids=set(seen_ids))
+            s2_wall = round(time.monotonic() - t2, 6)
+            actions = vi.canonical_call(msg)
+            text = msg.get("content") or ""
+            failure = asp.classify_failure(scenario, actions, text, finish)
+            base_row.update(
+                actions=actions,
+                text=text,
+                finish=finish,
+                stage2_wall_s=s2_wall,
+                total_wall_s=round(s1["wall_s"] + s2_wall, 4),
+                execution_matches_decision=execution_matches_decision(decision, actions, text, finish),
+                failure_kind=failure,
+                passed=failure is None,
+            )
+            arms_out[arm] = base_row
+            continue
+
+        # Group A or Group B Stage-2 LLM execution (only reached when decision.status == "action_required").
+        s2_req_raw = (
+            build_group_a_execute_request(scenario.request, decision)
+            if arm == "A_full_history_plan"
+            else build_group_b_execute_request(scenario.request, decision)
+        )
+        s2_req = dict(s2_req_raw, **controls)
+        t2 = time.monotonic()
+        try:
+            doc2 = post(s2_req)
+            s2_wall = round(time.monotonic() - t2, 4)
+            choice2 = doc2["choices"][0]
+            usage2 = doc2["usage"]
+            msg2 = choice2["message"]
+            actions2 = vi.canonical_call(msg2)
+            text2 = msg2.get("content") or ""
+            finish2 = choice2.get("finish_reason")
+            failure2 = asp.classify_failure(scenario, actions2, text2, finish2)
+            base_row.update(
+                actions=actions2,
+                text=text2,
+                finish=finish2,
+                stage2_prompt_tokens=usage2["prompt_tokens"],
+                stage2_completion_tokens=usage2["completion_tokens"],
+                stage2_wall_s=s2_wall,
+                stage2_calls=1,
+                total_completion_tokens=s1["completion_tokens"] + usage2["completion_tokens"],
+                total_wall_s=round(s1["wall_s"] + s2_wall, 4),
+                execution_matches_decision=execution_matches_decision(decision, actions2, text2, finish2),
+                failure_kind=failure2,
+                passed=failure2 is None,
+            )
+        except (KeyError, ValueError, RuntimeError, IndexError, TypeError, OSError, http.client.HTTPException) as exc:
+            s2_wall = round(time.monotonic() - t2, 4)
+            base_row.update(
+                error=f"{type(exc).__name__}: {exc}",
+                stage2_wall_s=s2_wall,
+                stage2_calls=1,
+                total_wall_s=round(s1["wall_s"] + s2_wall, 4),
+                failure_kind="transport_or_runtime_error",
+            )
+        arms_out[arm] = base_row
+
+    return {
+        "scenario_id": scenario.scenario_id,
+        "category": scenario.category,
+        "cycles": scenario.cycles,
+        "decision": decision_info,
+        "arms": arms_out,
+    }
+
+
+def _history_cache_key(messages: Sequence[dict[str, Any]]) -> str:
+    """Canonical key ignoring random call IDs so identical logical histories share Stage-1 calls."""
+    id_map: dict[str, str] = {}
+    normalized = []
+    for m in messages:
+        role = m.get("role")
+        entry: dict[str, Any] = {"role": role, "content": m.get("content")}
+        if m.get("tool_calls"):
+            calls = []
+            for c in m["tool_calls"]:
+                cid = str(c.get("id") or "")
+                alias = id_map.setdefault(cid, f"id_{len(id_map)}")
+                fn = c.get("function") or {}
+                calls.append({"id": alias, "name": fn.get("name"), "arguments": asp._canonical_args_str(fn.get("arguments"))})
+            entry["tool_calls"] = calls
+        if role == "tool":
+            cid = str(m.get("tool_call_id") or "")
+            entry["tool_call_id"] = id_map.get(cid, cid)
+        normalized.append(entry)
+    return json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def replay_workflow_abc(
+    post: Callable[[dict[str, Any]], dict[str, Any]],
+    model: str,
+    case: vth.Case,
+    *,
+    use_response_format: bool = True,
+    controls: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Multi-step workflow replay across Groups A, B, and C sharing Stage-1 decisions on identical histories."""
+    controls = controls or {}
+    base_req = vth.request(model, "plain", case)
+    if isinstance(case, asp.CrossTaskCase) and case.prior_conversation:
+        base_req["messages"] = [base_req["messages"][0], *copy.deepcopy(case.prior_conversation), *base_req["messages"][1:]]
+
+    stage1_cache: dict[str, dict[str, Any]] = {}
+    arms_out: dict[str, dict[str, Any]] = {}
+
+    for arm in EXECUTION_ARMS:
+        req = copy.deepcopy(base_req)
+        history = req["messages"]
+        seen = {c["id"] for m in history for c in m.get("tool_calls", [])}
+        seen.update(case.id_prefix + str(i) for i in range(sum(map(len, case.past))))
+        turns = []
+        stage1_toks = 0
+        stage2_toks = 0
+        stage1_wall = 0.0
+        stage2_wall = 0.0
+        stage2_calls = 0
+
+        for step in [*case.required, []]:
+            cur_req = dict(req, messages=list(history))
+            key = _history_cache_key(history)
+            if key not in stage1_cache:
+                stage1_cache[key] = _run_stage1(
+                    post, cur_req, use_response_format=use_response_format, controls=controls
+                )
+            s1 = stage1_cache[key]
+            decision: ValidatedDecision = s1["validated"]
+            stage1_toks += s1["completion_tokens"]
+            stage1_wall += s1["wall_s"]
+
+            turn: dict[str, Any] = {
+                "passed": False,
+                "decision_ok": decision.ok,
+                "decision_status": decision.status,
+                "stage1_tokens": s1["completion_tokens"],
+                "stage2_tokens": 0,
+                "execution_matches_decision": False,
+            }
+            turns.append(turn)
+
+            if not decision.ok:
+                turn["error"] = f"{decision.error_kind}: {decision.error_detail}"
+                break
+
+            if decision.status == "completed" or arm == "C_deterministic_serialize":
+                msg, finish = serialize_decision_to_message(
+                    decision, seen_ids=seen, reasoning_content=s1["reasoning_content"]
+                )
+                actions = vi.canonical_call(msg)
+                text = msg.get("content") or ""
+            else:
+                s2_req = dict(
+                    build_group_a_execute_request(cur_req, decision)
+                    if arm == "A_full_history_plan"
+                    else build_group_b_execute_request(cur_req, decision),
+                    **controls,
+                )
+                t2 = time.monotonic()
+                try:
+                    doc2 = post(s2_req)
+                except (KeyError, ValueError, RuntimeError, IndexError, TypeError, OSError, http.client.HTTPException) as exc:
+                    stage2_wall += round(time.monotonic() - t2, 4)
+                    stage2_calls += 1
+                    turn["error"] = f"{type(exc).__name__}: {exc}"
+                    break
+                w2 = round(time.monotonic() - t2, 4)
+                stage2_wall += w2
+                stage2_calls += 1
+                choice2 = doc2["choices"][0]
+                usage2 = doc2["usage"]
+                stage2_toks += usage2["completion_tokens"]
+                turn["stage2_tokens"] = usage2["completion_tokens"]
+                msg = choice2["message"]
+                finish = choice2.get("finish_reason")
+                actions = vi.canonical_call(msg)
+                text = msg.get("content") or ""
+
+            turn["calls"] = actions
+            turn["text"] = text
+            turn["stop"] = finish
+            turn["execution_matches_decision"] = execution_matches_decision(decision, actions, text, finish)
+
+            if not step:
+                turn["passed"] = (
+                    not actions
+                    and finish == "stop"
+                    and isinstance(text, str)
+                    and text.strip() == case.answer
+                )
+                break
+
+            if finish != "tool_calls" or len(actions) != len(step):
+                break
+
+            pending = {(name, val): output for name, val, output in step}
+            results = []
+            for call, (name, args) in zip(msg.get("tool_calls") or [], actions):
+                cid = call.get("id")
+                if not isinstance(cid, str) or not cid or cid in seen or name not in case.tools:
+                    break
+                arg_key = case.tools[name][0]
+                if not isinstance(args, dict) or set(args) != {arg_key} or not isinstance(args[arg_key], str):
+                    break
+                if (name, args[arg_key]) not in pending:
+                    break
+                seen.add(cid)
+                results.append({"role": "tool", "tool_call_id": cid, "content": pending.pop((name, args[arg_key]))})
+            if pending or len(results) != len(step):
+                break
+            turn["passed"] = True
+            history.extend([msg, *results])
+
+        arms_out[arm] = {
+            "arm": arm,
+            "passed": all(t["passed"] for t in turns) and len(turns) == len(case.required) + 1,
+            "turns": turns,
+            "stage1_completion_tokens": stage1_toks,
+            "stage2_completion_tokens": stage2_toks,
+            "total_completion_tokens": stage1_toks + stage2_toks,
+            "stage1_wall_s": round(stage1_wall, 4),
+            "stage2_wall_s": round(stage2_wall, 4),
+            "total_wall_s": round(stage1_wall + stage2_wall, 4),
+            "stage2_calls": stage2_calls,
+        }
+
+    return {"arms": arms_out, "unique_stage1_calls": len(stage1_cache)}
+
+
+def summarize_abc_comparison(
+    abc_results: Sequence[dict[str, Any]],
+    *,
+    raw_rows: Sequence[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Compute decision accuracy, execution consistency, parallel rate, closing cost & e2e cost."""
+    total = len(abc_results)
+    if total == 0:
+        raise ValueError("abc_results must be nonempty")
+
+    dec_passed = sum(1 for r in abc_results if r["decision"]["passed"])
+    dec_valid_action = [r for r in abc_results if r["decision"]["ok"] and r["decision"]["status"] == "action_required"]
+    dec_valid_all = [r for r in abc_results if r["decision"]["ok"]]
+    parallel_items = [r for r in abc_results if r["category"] == "parallel"]
+    completed_items = [r for r in abc_results if r["category"] == "task_completed"]
+
+    raw_completed_tokens = None
+    if raw_rows:
+        raw_comp = [r for r in raw_rows if r.get("category") == "task_completed"]
+        if raw_comp:
+            raw_completed_tokens = sum(int(r.get("completion_tokens") or 0) for r in raw_comp)
+
+    arms_summary: dict[str, Any] = {}
+    for arm in EXECUTION_ARMS:
+        rows = [r["arms"][arm] for r in abc_results]
+        action_matches = sum(1 for r in dec_valid_action if r["arms"][arm]["execution_matches_decision"])
+        all_matches = sum(1 for r in dec_valid_all if r["arms"][arm]["execution_matches_decision"])
+        par_passed = sum(1 for r in parallel_items if r["arms"][arm]["passed"])
+        closing_tokens = sum(int(r["arms"][arm]["total_completion_tokens"]) for r in completed_items)
+        closing_ratio = (
+            round(closing_tokens / raw_completed_tokens, 4)
+            if raw_completed_tokens and raw_completed_tokens > 0
+            else None
+        )
+        gate = asp.evaluate_protocol_gate(raw_rows, rows) if raw_rows is not None else None
+        arms_summary[arm] = {
+            "passed": sum(1 for r in rows if r["passed"]),
+            "total": total,
+            "execution_consistency": round(action_matches / len(dec_valid_action), 4) if dec_valid_action else None,
+            "overall_execution_consistency": round(all_matches / len(dec_valid_all), 4) if dec_valid_all else None,
+            "parallel_complete_rate": round(par_passed / len(parallel_items), 4) if parallel_items else None,
+            "closing_output_tokens": closing_tokens,
+            "closing_token_ratio_vs_raw": closing_ratio,
+            "stage1_completion_tokens": sum(int(r["stage1_completion_tokens"]) for r in rows),
+            "stage2_completion_tokens": sum(int(r["stage2_completion_tokens"]) for r in rows),
+            "total_completion_tokens": sum(int(r["total_completion_tokens"]) for r in rows),
+            "stage1_wall_s": round(sum(float(r["stage1_wall_s"]) for r in rows), 4),
+            "stage2_wall_s": round(sum(float(r["stage2_wall_s"]) for r in rows), 4),
+            "total_wall_s": round(sum(float(r["total_wall_s"]) for r in rows), 4),
+            "stage2_calls": sum(int(r["stage2_calls"]) for r in rows),
+            "gate": gate,
+        }
+
+    return {
+        "total": total,
+        "decision_passed": dec_passed,
+        "decision_accuracy": round(dec_passed / total, 4),
+        "raw_closing_output_tokens": raw_completed_tokens,
+        "arms": arms_summary,
+    }
+
+
+def _make_http_post(base_url: str, key_file: Path | None, ap: argparse.ArgumentParser) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    url = urlsplit(base_url)
+    if url.scheme not in ("http", "https") or not url.hostname or url.path.strip("/"):
+        ap.error("expected a server root")
+    headers = {"Content-Type": "application/json"}
+    if key_file:
+        headers["Authorization"] = "Bearer " + key_file.read_text(encoding="utf-8").strip()
+
+    def post(req: dict[str, Any]) -> dict[str, Any]:
+        cls = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
+        conn = cls(url.hostname, url.port, timeout=300)
+        try:
+            conn.request("POST", "/v1/chat/completions", json.dumps(req), headers)
+            res = conn.getresponse()
+            doc = json.load(res)
+            if res.status != 200:
+                raise RuntimeError(f"HTTP {res.status} {doc.get('error')}")
+            return doc
+        finally:
+            conn.close()
+
+    return post
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    sub = ap.add_subparsers(dest="op", required=True)
+
+    b = sub.add_parser("build-stage1", help="emit Stage-1 structured decision requests for all 15 matrix scenarios")
+    b.add_argument("--model", default="kimi-k3.1-pro")
+    b.add_argument("--no-response-format", action="store_true")
+    b.add_argument("--out", type=Path)
+
+    m = sub.add_parser("run-matrix", help="run raw + shared-decision A/B/C comparison across all 15 scenarios")
+    m.add_argument("--base", required=True, help="HTTP server root without /v1")
+    m.add_argument("--model", required=True)
+    m.add_argument("--draft", choices=("on", "off"))
+    m.add_argument("--no-response-format", action="store_true")
+    m.add_argument("--skip-raw", action="store_true")
+    m.add_argument("--key-file", type=Path)
+    m.add_argument("--out", type=Path)
+
+    w = sub.add_parser("run-workflows", help="run multi-step A/B/C workflow comparison")
+    w.add_argument("--base", required=True, help="HTTP server root without /v1")
+    w.add_argument("--model", required=True)
+    w.add_argument(
+        "--suite",
+        required=True,
+        choices=("unseen", "jobs1", "jobs3", "jobs8", "order", "transfer", "freshness", "parallel_history"),
+    )
+    w.add_argument("--draft", choices=("on", "off"))
+    w.add_argument("--no-response-format", action="store_true")
+    w.add_argument("--key-file", type=Path)
+    w.add_argument("--out", type=Path)
+
+    args = ap.parse_args(argv)
+    use_rf = not getattr(args, "no_response_format", False)
+
+    if args.op == "build-stage1":
+        scenarios = asp.build_scenario_matrix(model=args.model)
+        items = [
+            {
+                "scenario_id": sc.scenario_id,
+                "category": sc.category,
+                "cycles": sc.cycles,
+                "request": build_stage1_decision_request(sc.request, use_response_format=use_rf),
+            }
+            for sc in scenarios
+        ]
+        payload = json.dumps(items, ensure_ascii=False, indent=2, allow_nan=False)
+        if args.out:
+            args.out.write_text(payload + "\n", encoding="utf-8")
+        else:
+            print(payload)
+        return 0
+
+    post = _make_http_post(args.base, args.key_file, ap)
+    controls = {"speculative": args.draft == "on"} if args.draft else {}
+
+    if args.op == "run-matrix":
+        scenarios = asp.build_scenario_matrix(model=args.model)
+        raw_rows = (
+            None
+            if args.skip_raw
+            else [asp.run_single_protocol_http(post, sc, "raw", controls=controls) for sc in scenarios]
+        )
+        abc_rows = [
+            run_scenario_abc(post, sc, use_response_format=use_rf, controls=controls)
+            for sc in scenarios
+        ]
+        report = {
+            "model": args.model,
+            "controls": controls,
+            "use_response_format": use_rf,
+            "summary": summarize_abc_comparison(abc_rows, raw_rows=raw_rows),
+            "raw_rows": raw_rows,
+            "results": abc_rows,
+        }
+    else:
+        suite_map = {
+            "unseen": asp.build_unseen_workflow_cases,
+            "jobs1": lambda: vth.job_cases(1),
+            "jobs3": lambda: vth.job_cases(3),
+            "jobs8": lambda: vth.job_cases(8),
+            "order": vth.order_cases,
+            "transfer": vth.transfer_cases,
+            "freshness": vth.freshness_cases,
+            "parallel_history": asp.build_parallel_history_cases,
+        }
+        cases = suite_map[args.suite]()
+        per_case = {
+            cname: replay_workflow_abc(post, args.model, case, use_response_format=use_rf, controls=controls)
+            for cname, case in cases.items()
+        }
+        arm_totals = {}
+        for arm in EXECUTION_ARMS:
+            action_turns = [
+                t
+                for r in per_case.values()
+                for t in r["arms"][arm]["turns"]
+                if t.get("decision_ok") and t.get("decision_status") == "action_required"
+            ]
+            closing_toks = sum(
+                r["arms"][arm]["total_completion_tokens"]
+                for cname, r in per_case.items()
+                if not cases[cname].required
+            )
+            arm_totals[arm] = {
+                "passed": sum(1 for r in per_case.values() if r["arms"][arm]["passed"]),
+                "total": len(per_case),
+                "execution_consistency": (
+                    round(sum(1 for t in action_turns if t.get("execution_matches_decision")) / len(action_turns), 4)
+                    if action_turns
+                    else None
+                ),
+                "closing_output_tokens": closing_toks,
+                "stage1_completion_tokens": sum(r["arms"][arm]["stage1_completion_tokens"] for r in per_case.values()),
+                "stage2_completion_tokens": sum(r["arms"][arm]["stage2_completion_tokens"] for r in per_case.values()),
+                "total_completion_tokens": sum(r["arms"][arm]["total_completion_tokens"] for r in per_case.values()),
+                "total_wall_s": round(sum(r["arms"][arm]["total_wall_s"] for r in per_case.values()), 4),
+                "stage2_calls": sum(r["arms"][arm]["stage2_calls"] for r in per_case.values()),
+            }
+        report = {
+            "model": args.model,
+            "suite": args.suite,
+            "controls": controls,
+            "use_response_format": use_rf,
+            "summary": arm_totals,
+            "cases": per_case,
+        }
+
+    payload = json.dumps(report, ensure_ascii=False, allow_nan=False)
+    if args.out:
+        args.out.write_text(payload + "\n", encoding="utf-8")
+    else:
+        print(payload)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

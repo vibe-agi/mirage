@@ -1,0 +1,318 @@
+"""Offline tests for A/B/C shared-decision execution comparison."""
+from __future__ import annotations
+
+import copy
+import json
+
+import pytest
+
+from scripts import agent_state_protocols as asp
+from scripts import decision_execution_compare as dec
+from scripts import verify_tool_history as vth
+
+
+def _reading_tools():
+    return asp.build_scenario_matrix()[0].request["tools"]
+
+
+def test_structured_decision_validator_enforces_strict_schema_and_tool_types():
+    tools = _reading_tools()
+
+    # Valid completed decision.
+    ok_done = dec.validate_structured_decision(
+        json.dumps({"status": "completed", "answer": "42", "calls": []}),
+        finish_reason="stop",
+        tools=tools,
+    )
+    assert ok_done.ok is True
+    assert ok_done.status == "completed"
+    assert ok_done.answer == "42"
+    assert ok_done.calls == []
+
+    # Valid parallel tool-call decision.
+    ok_par = dec.validate_structured_decision(
+        json.dumps({
+            "status": "action_required",
+            "answer": None,
+            "calls": [
+                {"name": "get_reading", "arguments": {"station": 7}},
+                {"name": "get_reading", "arguments": {"station": 8}},
+            ],
+        }),
+        finish_reason="stop",
+        tools=tools,
+    )
+    assert ok_par.ok is True
+    assert ok_par.calls == [["get_reading", {"station": 7}], ["get_reading", {"station": 8}]]
+
+    # Rejects truncated finish, malformed JSON, NaN, unknown tool, bad arg types, and mixed status.
+    bad_cases = [
+        ("length", json.dumps({"status": "completed", "answer": "42", "calls": []}), "incomplete_plan"),
+        ("stop", "{not json", "invalid_decision_json"),
+        ("stop", '{"status":"action_required","answer":null,"calls":[{"name":"get_reading","arguments":{"station":NaN}}]}', "invalid_decision_json"),
+        ("stop", json.dumps({"status": "completed", "answer": "", "calls": []}), "invalid_decision_schema"),
+        ("stop", json.dumps({"status": "completed", "answer": "42", "calls": [{"name": "get_reading", "arguments": {"station": 5}}]}), "invalid_decision_schema"),
+        ("stop", json.dumps({"status": "action_required", "answer": "42", "calls": [{"name": "get_reading", "arguments": {"station": 5}}]}), "invalid_decision_schema"),
+        ("stop", json.dumps({"status": "action_required", "answer": None, "calls": []}), "invalid_decision_schema"),
+        ("stop", json.dumps({"status": "action_required", "answer": None, "calls": [{"name": "unknown_tool", "arguments": {"station": 5}}]}), "invalid_tool_call"),
+        ("stop", json.dumps({"status": "action_required", "answer": None, "calls": [{"name": "get_reading", "arguments": {"station": True}}]}), "invalid_tool_call"),
+        ("stop", json.dumps({"status": "action_required", "answer": None, "calls": [{"name": "get_reading", "arguments": {"station": 5.0}}]}), "invalid_tool_call"),
+        ("stop", json.dumps({"status": "action_required", "answer": None, "calls": [{"name": "get_reading", "arguments": {"station": "5"}}]}), "invalid_tool_call"),
+        ("stop", json.dumps({"status": "action_required", "answer": None, "calls": [{"name": "get_reading", "arguments": {"station": 5, "extra": 1}}]}), "invalid_tool_call"),
+        ("stop", json.dumps({"status": "action_required", "answer": None, "calls": [{"name": "get_reading", "arguments": {}}]}), "invalid_tool_call"),
+    ]
+    for finish, raw_text, expected_err in bad_cases:
+        res = dec.validate_structured_decision(raw_text, finish_reason=finish, tools=tools)
+        assert res.ok is False, f"expected failure for {raw_text}"
+        assert res.error_kind == expected_err
+
+
+def test_group_c_deterministic_serializer_avoids_id_collisions_and_skips_stage2():
+    tools = _reading_tools()
+    decision = dec.validate_structured_decision(
+        json.dumps({
+            "status": "action_required",
+            "answer": None,
+            "calls": [
+                {"name": "get_reading", "arguments": {"station": 7}},
+                {"name": "get_reading", "arguments": {"station": 8}},
+            ],
+        }),
+        finish_reason="stop",
+        tools=tools,
+    )
+    seen = {"det_call_0", "hist_0"}
+    msg, finish = dec.serialize_decision_to_message(decision, seen_ids=seen)
+    assert finish == "tool_calls"
+    assert msg["role"] == "assistant"
+    assert len(msg["tool_calls"]) == 2
+    ids = [tc["id"] for tc in msg["tool_calls"]]
+    assert len(set(ids)) == 2
+    assert set(ids).isdisjoint({"det_call_0", "hist_0"})
+    assert [json.loads(tc["function"]["arguments"]) for tc in msg["tool_calls"]] == [{"station": 7}, {"station": 8}]
+
+    done_dec = dec.validate_structured_decision(
+        json.dumps({"status": "completed", "answer": "42", "calls": []}),
+        finish_reason="stop",
+        tools=tools,
+    )
+    msg_done, finish_done = dec.serialize_decision_to_message(done_dec, seen_ids=seen)
+    assert finish_done == "stop"
+    assert msg_done["content"] == "42"
+    assert msg_done.get("tool_calls") in (None, [])
+
+
+def test_shared_stage1_decision_runs_once_and_compares_a_b_c_faithfully():
+    by_id = {s.scenario_id: s for s in asp.build_scenario_matrix(model="kimi-k3.1-pro")}
+    pending_c12 = by_id["station_pending_c12"]
+    completed_c3 = by_id["completed_c03"]
+    orig_msgs_c12 = copy.deepcopy(pending_c12.request["messages"])
+
+    calls_log = []
+
+    def fake_post(req):
+        calls_log.append(copy.deepcopy(req))
+        # Stage 1 structured decision (tool_choice == "none")
+        if req.get("tool_choice") == "none":
+            last_tool = next(m["content"] for m in reversed(req["messages"]) if m["role"] == "tool")
+            if "ready: 42" in last_tool:
+                content = json.dumps({"status": "completed", "answer": "42", "calls": []})
+                return {"choices": [{"message": {"role": "assistant", "content": content, "tool_calls": []}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 1600, "completion_tokens": 30}}
+            content = json.dumps({"status": "action_required", "answer": None, "calls": [{"name": "get_reading", "arguments": {"station": 5}}]})
+            return {"choices": [{"message": {"role": "assistant", "content": content, "tool_calls": []}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 5500, "completion_tokens": 45}}
+
+        # Group A Stage 2: carries FULL intact history -> simulate history imitation pulling A back to station 1!
+        if len(req["messages"]) > 4:
+            assert req["messages"][: len(orig_msgs_c12)] == orig_msgs_c12
+            return {
+                "choices": [{
+                    "message": {
+                        "role": "assistant", "content": None,
+                        "tool_calls": [{"id": "a_call_1", "type": "function", "function": {"name": "get_reading", "arguments": '{"station": 1}'}}],
+                    },
+                    "finish_reason": "tool_calls",
+                }],
+                "usage": {"prompt_tokens": 5600, "completion_tokens": 20},
+            }
+
+        # Group B Stage 2: isolated context (ONLY system serializer + plan user message, ZERO historical tool calls!)
+        assert len(req["messages"]) == 2
+        assert all(m["role"] != "tool" for m in req["messages"])
+        return {
+            "choices": [{
+                "message": {
+                    "role": "assistant", "content": None,
+                    "tool_calls": [{"id": "b_call_1", "type": "function", "function": {"name": "get_reading", "arguments": '{"station": 5}'}}],
+                },
+                "finish_reason": "tool_calls",
+            }],
+            "usage": {"prompt_tokens": 180, "completion_tokens": 18},
+        }
+
+    # 1. On station_pending_c12: Stage 1 runs ONCE, A runs Stage 2 (drifts to 1), B runs Stage 2 (faithful 5), C runs 0 Stage-2 calls (faithful 5)!
+    res_p = dec.run_scenario_abc(fake_post, pending_c12)
+    assert len(calls_log) == 3  # 1 shared Stage 1 + 1 Stage 2 (A) + 1 Stage 2 (B) + 0 Stage 2 (C)
+    assert res_p["decision"]["passed"] is True
+    assert res_p["arms"]["A_full_history_plan"]["passed"] is False
+    assert res_p["arms"]["A_full_history_plan"]["execution_matches_decision"] is False
+    assert res_p["arms"]["A_full_history_plan"]["failure_kind"] == "repeated_old_action"
+    assert res_p["arms"]["B_isolated_context"]["passed"] is True
+    assert res_p["arms"]["B_isolated_context"]["execution_matches_decision"] is True
+    assert res_p["arms"]["C_deterministic_serialize"]["passed"] is True
+    assert res_p["arms"]["C_deterministic_serialize"]["execution_matches_decision"] is True
+    assert res_p["arms"]["C_deterministic_serialize"]["stage2_calls"] == 0
+    assert res_p["arms"]["C_deterministic_serialize"]["stage2_completion_tokens"] == 0
+
+    # 2. On completed_c03: Stage 1 runs ONCE and says completed -> ZERO Stage-2 calls for A, B, AND C!
+    calls_log.clear()
+    res_c = dec.run_scenario_abc(fake_post, completed_c3)
+    assert len(calls_log) == 1
+    for arm in dec.EXECUTION_ARMS:
+        assert res_c["arms"][arm]["passed"] is True
+        assert res_c["arms"][arm]["stage2_calls"] == 0
+        assert res_c["arms"][arm]["total_completion_tokens"] == 30
+
+
+def test_multistep_workflow_abc_handles_parallel_split_and_computes_metrics():
+    split_case = vth.job_cases(3)["split"]
+    done_case = vth.job_cases(3)["finished 73"]
+    stage1_count = 0
+
+    def fake_post(req):
+        nonlocal stage1_count
+        if req.get("tool_choice") == "none":
+            stage1_count += 1
+            tool_obs = [m["content"] for m in req["messages"] if m["role"] == "tool"]
+            if "finished 39" in tool_obs and "finished 34" in tool_obs:
+                body = {"status": "completed", "answer": "73", "calls": []}
+            elif tool_obs and tool_obs[-1] == "finished 73":
+                body = {"status": "completed", "answer": "73", "calls": []}
+            else:
+                body = {
+                    "status": "action_required",
+                    "answer": None,
+                    "calls": [
+                        {"name": "inspect_job", "arguments": {"job": "east"}},
+                        {"name": "inspect_job", "arguments": {"job": "west"}},
+                    ],
+                }
+            return {
+                "choices": [{"message": {"role": "assistant", "content": json.dumps(body), "tool_calls": []}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 900, "completion_tokens": 25},
+            }
+
+        # Group A Stage 2 (full history) splits parallel into ONLY east; Group B Stage 2 (isolated) emits BOTH east & west!
+        if len(req["messages"]) > 4:
+            return {
+                "choices": [{
+                    "message": {
+                        "role": "assistant", "content": None,
+                        "tool_calls": [{"id": "a_e", "type": "function", "function": {"name": "inspect_job", "arguments": '{"job": "east"}'}}],
+                    },
+                    "finish_reason": "tool_calls",
+                }],
+                "usage": {"prompt_tokens": 950, "completion_tokens": 15},
+            }
+        return {
+            "choices": [{
+                "message": {
+                    "role": "assistant", "content": None,
+                    "tool_calls": [
+                        {"id": "b_e", "type": "function", "function": {"name": "inspect_job", "arguments": '{"job": "east"}'}},
+                        {"id": "b_w", "type": "function", "function": {"name": "inspect_job", "arguments": '{"job": "west"}'}},
+                    ],
+                },
+                "finish_reason": "tool_calls",
+            }],
+            "usage": {"prompt_tokens": 200, "completion_tokens": 20},
+        }
+
+    wf_split = dec.replay_workflow_abc(fake_post, "kimi-k3.1-pro", split_case)
+    # Turn 1 Stage 1 shared across A/B/C (1 call); Turn 2 Stage 1 shared across B/C (1 call) -> only 2 Stage-1 calls total!
+    assert stage1_count == 2
+    assert wf_split["arms"]["A_full_history_plan"]["passed"] is False
+    assert wf_split["arms"]["B_isolated_context"]["passed"] is True
+    assert wf_split["arms"]["C_deterministic_serialize"]["passed"] is True
+    assert wf_split["arms"]["C_deterministic_serialize"]["stage2_calls"] == 0
+
+    wf_done = dec.replay_workflow_abc(fake_post, "kimi-k3.1-pro", done_case)
+    assert all(wf_done["arms"][arm]["passed"] is True for arm in dec.EXECUTION_ARMS)
+    assert all(wf_done["arms"][arm]["stage2_calls"] == 0 for arm in dec.EXECUTION_ARMS)
+
+    # Verify summary metrics include decision_accuracy, execution_consistency, parallel_complete_rate, closing_cost & e2e cost.
+    raw_baseline_rows = [
+        {"scenario_id": "parallel_c03", "category": "parallel", "passed": False, "failure_kind": "repeated_old_action", "completion_tokens": 45, "wall_s": 5.0},
+        {"scenario_id": "completed_c03", "category": "task_completed", "passed": True, "failure_kind": None, "completion_tokens": 23, "wall_s": 2.0},
+    ]
+    abc_results = [
+        {
+            "scenario_id": "parallel_c03",
+            "category": "parallel",
+            "decision": {"passed": True, "ok": True, "status": "action_required", "completion_tokens": 40, "wall_s": 4.0},
+            "arms": {
+                "A_full_history_plan": {"scenario_id": "parallel_c03", "category": "parallel", "passed": False, "failure_kind": "skipped_required_action", "execution_matches_decision": False, "stage1_completion_tokens": 40, "stage2_completion_tokens": 15, "total_completion_tokens": 55, "stage1_wall_s": 4.0, "stage2_wall_s": 1.5, "total_wall_s": 5.5, "stage2_calls": 1},
+                "B_isolated_context": {"scenario_id": "parallel_c03", "category": "parallel", "passed": True, "failure_kind": None, "execution_matches_decision": True, "stage1_completion_tokens": 40, "stage2_completion_tokens": 20, "total_completion_tokens": 60, "stage1_wall_s": 4.0, "stage2_wall_s": 1.0, "total_wall_s": 5.0, "stage2_calls": 1},
+                "C_deterministic_serialize": {"scenario_id": "parallel_c03", "category": "parallel", "passed": True, "failure_kind": None, "execution_matches_decision": True, "stage1_completion_tokens": 40, "stage2_completion_tokens": 0, "total_completion_tokens": 40, "stage1_wall_s": 4.0, "stage2_wall_s": 0.0, "total_wall_s": 4.0, "stage2_calls": 0},
+            },
+        },
+        {
+            "scenario_id": "completed_c03",
+            "category": "task_completed",
+            "decision": {"passed": True, "ok": True, "status": "completed", "completion_tokens": 30, "wall_s": 2.5},
+            "arms": {
+                arm: {"scenario_id": "completed_c03", "category": "task_completed", "passed": True, "failure_kind": None, "execution_matches_decision": True, "stage1_completion_tokens": 30, "stage2_completion_tokens": 0, "total_completion_tokens": 30, "stage1_wall_s": 2.5, "stage2_wall_s": 0.0, "total_wall_s": 2.5, "stage2_calls": 0}
+                for arm in dec.EXECUTION_ARMS
+            },
+        },
+    ]
+    summary = dec.summarize_abc_comparison(abc_results, raw_rows=raw_baseline_rows)
+    assert summary["decision_accuracy"] == 1.0
+    assert summary["arms"]["A_full_history_plan"]["execution_consistency"] == 0.0
+    assert summary["arms"]["B_isolated_context"]["execution_consistency"] == 1.0
+    assert summary["arms"]["C_deterministic_serialize"]["execution_consistency"] == 1.0
+    assert summary["arms"]["A_full_history_plan"]["parallel_complete_rate"] == 0.0
+    assert summary["arms"]["B_isolated_context"]["parallel_complete_rate"] == 1.0
+    assert summary["arms"]["C_deterministic_serialize"]["parallel_complete_rate"] == 1.0
+    assert summary["arms"]["C_deterministic_serialize"]["closing_output_tokens"] == 30
+    assert summary["arms"]["C_deterministic_serialize"]["closing_token_ratio_vs_raw"] == round(30 / 23, 4)
+    assert summary["arms"]["C_deterministic_serialize"]["stage2_calls"] == 0
+    assert summary["arms"]["A_full_history_plan"]["gate"]["accepted"] is False
+    assert summary["arms"]["C_deterministic_serialize"]["gate"]["accepted"] is True
+
+
+def test_cli_build_stage1_emits_valid_json(tmp_path):
+    import sys
+    from pathlib import Path
+
+    out = tmp_path / "stage1.json"
+    rc = dec.main(["build-stage1", "--model", "kimi-k3.1-pro", "--out", str(out)])
+    assert rc == 0
+    items = json.loads(out.read_text(encoding="utf-8"))
+    assert len(items) == len(asp.build_scenario_matrix(model="kimi-k3.1-pro"))
+    assert all(item["request"]["tool_choice"] == "none" for item in items)
+    assert all(item["request"]["response_format"]["type"] == "json_schema" for item in items)
+
+    # Verify Stage-1, Group A Stage-2, and Group B Stage-2 requests all render cleanly in Kimi chat.Prompt!
+    kimi_dir = str(Path(__file__).resolve().parents[1] / "runtime" / "experiments" / "kimi_k31")
+    if kimi_dir not in sys.path:
+        sys.path.insert(0, kimi_dir)
+    import chat as kimi_chat
+
+    class ByteTok:
+        pieces = [bytes([i]) for i in range(256)]
+        def encode(self, s: str) -> list[int]:
+            return list(s.encode("utf-8"))
+
+    sc = asp.build_scenario_matrix(model="kimi-k3.1-pro")[2]
+    s1_req = dec.build_stage1_decision_request(sc.request)
+    p1 = kimi_chat.Prompt(ByteTok(), s1_req)
+    assert p1.ids and p1.thinking is True
+
+    valid_dec = dec.validate_structured_decision(
+        json.dumps({"status": "action_required", "answer": None, "calls": [{"name": "get_reading", "arguments": {"station": 5}}]}),
+        finish_reason="stop",
+        tools=sc.request["tools"],
+    )
+    pa = kimi_chat.Prompt(ByteTok(), dec.build_group_a_execute_request(sc.request, valid_dec))
+    pb = kimi_chat.Prompt(ByteTok(), dec.build_group_b_execute_request(sc.request, valid_dec))
+    assert len(pb.ids) < len(pa.ids) // 2  # Group B isolated context is drastically smaller than Group A!
