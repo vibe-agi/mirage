@@ -303,3 +303,232 @@ def test_protocol_gate_detects_moved_regression():
     bad = dict(scenario_id="two", category="imitation_stress", passed=False, failure_kind="wrong_answer")
     moved = [dict(bad, scenario_id="one"), dict(good, scenario_id="two")]
     assert not asp.evaluate_protocol_gate([good, bad], moved)["accepted"]
+
+
+def test_factor_isolation_arms_cleanly_separate_directive_task_facts_and_latest_obs():
+    by_id = {c.scenario_id: c for c in asp.build_scenario_matrix(model="kimi-k3.1-pro")}
+    case = by_id["station_pending_c03"]
+    orig_msgs = copy.deepcopy(case.request["messages"])
+    orig_task = orig_msgs[1]["content"]
+
+    assert asp.FACTOR_ARMS == (
+        "raw",
+        "directive_only",
+        "task_only",
+        "facts_only",
+        "latest_obs_only",
+        "facts_plus_task",
+    )
+
+    # 1. directive_only: isolates appending a new message + generic directive (no facts, no task text).
+    d_req = asp.apply_protocol(case, "directive_only")
+    assert d_req["messages"][:-1] == orig_msgs
+    d_txt = d_req["messages"][-1]["content"]
+    assert orig_task not in d_txt
+    assert "ready: 21" not in d_txt
+    assert "Observed tool facts" not in d_txt
+
+    # 2. task_only: restates active task ONLY, zero tool facts.
+    t_req = asp.apply_protocol(case, "task_only")
+    assert t_req["messages"][:-1] == orig_msgs
+    t_txt = t_req["messages"][-1]["content"]
+    assert orig_task in t_txt
+    assert "ready: 21" not in t_txt
+    assert "Observed tool facts" not in t_txt
+
+    # 3. facts_only: lists observed facts + latest observation, NO task restatement.
+    f_req = asp.apply_protocol(case, "facts_only")
+    assert f_req["messages"][:-1] == orig_msgs
+    f_txt = f_req["messages"][-1]["content"]
+    assert "Observed tool facts" in f_txt
+    assert "ready: 21" in f_txt and "pending" in f_txt
+    assert orig_task not in f_txt
+
+    # 4. latest_obs_only: ONLY the single most recent step observation, NO earlier facts, NO task restatement.
+    l_req = asp.apply_protocol(case, "latest_obs_only")
+    assert l_req["messages"][:-1] == orig_msgs
+    l_txt = l_req["messages"][-1]["content"]
+    assert "Most recent observation" in l_txt and "pending" in l_txt
+    assert "ready: 21" not in l_txt
+    assert "Observed tool facts" not in l_txt
+    assert orig_task not in l_txt
+
+    # 5. facts_plus_task: combines facts + latest observation + active task restatement.
+    ft_req = asp.apply_protocol(case, "facts_plus_task")
+    assert ft_req["messages"][:-1] == orig_msgs
+    ft_txt = ft_req["messages"][-1]["content"]
+    assert "Observed tool facts" in ft_txt
+    assert "ready: 21" in ft_txt and "pending" in ft_txt
+    assert orig_task in ft_txt
+
+
+def test_claude_hook_wire_format_and_multi_turn_state_extraction_hygiene():
+    by_id = {c.scenario_id: c for c in asp.build_scenario_matrix(model="kimi-k3.1-pro")}
+    case = by_id["station_pending_c03"]
+    orig_msgs = copy.deepcopy(case.request["messages"])
+
+    hook_req = asp.apply_protocol(case, "facts_only", wire_format="claude_hook")
+    assert hook_req["messages"][:-1] == orig_msgs
+    injected = hook_req["messages"][-1]
+    assert injected["role"] == "system"
+    assert injected["content"].startswith(asp.CLAUDE_HOOK_PREFIX)
+    assert "[Observed Tool Facts]" in injected["content"]
+
+    # Subsequent turn extraction must ignore prior injected system hook messages without polluting facts or task.
+    next_msgs = hook_req["messages"] + [
+        {
+            "role": "assistant",
+            "content": None,
+            "reasoning_content": "Check station 5.",
+            "tool_calls": [{"id": "new_5", "type": "function", "function": {"name": "get_reading", "arguments": '{"station": 5}'}}],
+        },
+        {"role": "tool", "tool_call_id": "new_5", "content": "ready: 42"},
+    ]
+    st = asp.extract_observable_state(next_msgs)
+    assert st["user_task"] == orig_msgs[1]["content"]
+    assert st["latest_batch"][0]["result"] == "ready: 42"
+
+
+def test_bounded_summary_controls_overhead_on_many_targets_and_giant_outputs():
+    def make_req(pairs):
+        msgs = [
+            {"role": "system", "content": "You are a helpful assistant."},
+            {"role": "user", "content": "Inspect targets and report final status."},
+        ]
+        for idx, (target, result) in enumerate(pairs):
+            cid = f"c_{idx}"
+            msgs.append({
+                "role": "assistant",
+                "content": None,
+                "reasoning_content": "Check.",
+                "tool_calls": [{"id": cid, "type": "function", "function": {"name": "read_item", "arguments": json.dumps({"id": target})}}],
+            })
+            msgs.append({"role": "tool", "tool_call_id": cid, "content": result})
+        return {"model": "kimi-k3.1-pro", "temperature": 0, "messages": msgs, "tools": []}
+
+    # 1. 100 distinct targets -> bounded to max_facts=16 + omission line, latest target always kept!
+    many_sc = asp.ProtocolScenario("many", "test", 1, make_req([(f"item_{i:03d}", f"val={i}") for i in range(100)]), "text", expected_text="99")
+    bounded_many = asp.apply_protocol(many_sc, "facts_only", max_facts=16, max_value_chars=160)["messages"][-1]["content"]
+    assert "84 earlier observed targets omitted" in bounded_many
+    assert "item_099" in bounded_many
+    assert "item_000" not in bounded_many
+    assert len(bounded_many) < 3000
+
+    # 2. Single giant 32 KiB output -> truncated cleanly well under 800 chars instead of 8,353 tokens!
+    giant = ("LOG LINE " * 3600) + "FINAL_CODE=42"
+    assert len(giant) > 32000
+    giant_sc = asp.ProtocolScenario("giant", "test", 1, make_req([("big_log", giant)]), "text", expected_text="42")
+    bounded_giant = asp.apply_protocol(giant_sc, "facts_plus_task", max_facts=16, max_value_chars=160)["messages"][-1]["content"]
+    assert "truncated" in bounded_giant
+    assert "FINAL_CODE=42" in bounded_giant  # head+tail preserves tail answer!
+    assert len(bounded_giant) < 1000
+
+
+def test_unseen_multistep_workflows_and_verify_tool_history_regression_replay():
+    from scripts import verify_tool_history as vth
+
+    unseen = asp.build_unseen_workflow_cases()
+    assert set(unseen) == {
+        "deploy_rollout_wait",
+        "edit_then_retest_legitimate",
+        "missing_field_fallback",
+        "parallel_shard_aggregate",
+        "large_payload_extract",
+        "cross_task_topic_switch",
+    }
+    # Zero domain/tool leakage from previous synthetic experiments.
+    for name, case in unseen.items():
+        dump = json.dumps(vth.request("test", "plain", case), ensure_ascii=False)
+        for forbidden in ("get_reading", "probe_node", "inspect_job", "read_artifact", "start_build"):
+            assert forbidden not in dump, f"{name} unexpectedly reused {forbidden}"
+
+    # 1. Multi-step replay of deploy_rollout_wait under claude_hook wire format (2 polls + final answer).
+    deploy_reqs = []
+    deploy_replies = iter([
+        {"choices": [{"message": {"role": "assistant", "content": None, "tool_calls": [{"id": "d1", "type": "function", "function": {"name": "fetch_canary", "arguments": '{"region":"canary-eu"}'}}]}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 500, "completion_tokens": 12}},
+        {"choices": [{"message": {"role": "assistant", "content": None, "tool_calls": [{"id": "d2", "type": "function", "function": {"name": "fetch_canary", "arguments": '{"region":"canary-eu"}'}}]}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 560, "completion_tokens": 12}},
+        {"choices": [{"message": {"role": "assistant", "content": "142", "tool_calls": []}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 620, "completion_tokens": 4}},
+    ])
+
+    def post_deploy(req):
+        deploy_reqs.append(copy.deepcopy(req))
+        return next(deploy_replies)
+
+    res_deploy = asp.replay_workflow_case(
+        post_deploy, "kimi-k3.1-pro", "facts_only", unseen["deploy_rollout_wait"],
+        wire_format="claude_hook", max_facts=16, max_value_chars=160,
+    )
+    assert res_deploy["passed"] is True
+    assert len(deploy_reqs) == 3
+    assert all(r["messages"][-1]["role"] == "system" and r["messages"][-1]["content"].startswith(asp.CLAUDE_HOOK_PREFIX) for r in deploy_reqs)
+    # Every turn preserves the prior turns cleanly without deleting history.
+    assert deploy_reqs[1]["messages"][: len(deploy_reqs[0]["messages"])] == deploy_reqs[0]["messages"]
+
+    # 2. edit_then_retest_legitimate MUST allow re-running run_pytest("auth_test.py") after patch!
+    retest_replies = iter([
+        {"choices": [{"message": {"role": "assistant", "content": None, "tool_calls": [{"id": "rt1", "type": "function", "function": {"name": "run_pytest", "arguments": '{"target":"auth_test.py"}'}}]}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 300, "completion_tokens": 10}},
+        {"choices": [{"message": {"role": "assistant", "content": "12", "tool_calls": []}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 350, "completion_tokens": 4}},
+    ])
+    res_retest = asp.replay_workflow_case(
+        lambda _r: next(retest_replies), "kimi-k3.1-pro", "facts_plus_task", unseen["edit_then_retest_legitimate"],
+        wire_format="claude_hook", max_facts=16, max_value_chars=160,
+    )
+    assert res_retest["passed"] is True
+
+    # 3. large_payload_extract has a >24 KiB historical tool output, yet bounded summary stays < 1000 chars!
+    seen_large = []
+    res_large = asp.replay_workflow_case(
+        lambda r: (seen_large.append(copy.deepcopy(r)) or {"choices": [{"message": {"role": "assistant", "content": "0", "tool_calls": []}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 6000, "completion_tokens": 2}}),
+        "kimi-k3.1-pro", "facts_plus_task", unseen["large_payload_extract"],
+        wire_format="claude_hook", max_facts=16, max_value_chars=160,
+    )
+    assert res_large["passed"] is True
+    assert len(seen_large[0]["messages"][-1]["content"]) < 1200
+
+    # 4. cross_task_topic_switch scopes state ONLY to Task B (queue_beta), never leaking Task A (queue_alpha=19)!
+    seen_cross = []
+    cross_replies = iter([
+        {"choices": [{"message": {"role": "assistant", "content": None, "tool_calls": [{"id": "cb1", "type": "function", "function": {"name": "check_queue", "arguments": '{"queue":"queue_beta"}'}}]}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 400, "completion_tokens": 10}},
+        {"choices": [{"message": {"role": "assistant", "content": "64", "tool_calls": []}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 450, "completion_tokens": 4}},
+    ])
+    res_cross = asp.replay_workflow_case(
+        lambda r: (seen_cross.append(copy.deepcopy(r)) or next(cross_replies)),
+        "kimi-k3.1-pro", "facts_plus_task", unseen["cross_task_topic_switch"],
+        wire_format="claude_hook", max_facts=16, max_value_chars=160,
+    )
+    assert res_cross["passed"] is True
+    first_summary = seen_cross[0]["messages"][-1]["content"]
+    assert "queue_beta" in first_summary
+    assert "queue_alpha" not in first_summary
+
+    # 5. Regression bridge runs existing verify_tool_history suites (e.g. jobs3["split"]) cleanly!
+    split_replies = iter([
+        {"choices": [{"message": {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "s_e", "type": "function", "function": {"name": "inspect_job", "arguments": '{"job":"east"}'}},
+            {"id": "s_w", "type": "function", "function": {"name": "inspect_job", "arguments": '{"job":"west"}'}},
+        ]}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 700, "completion_tokens": 20}},
+        {"choices": [{"message": {"role": "assistant", "content": "73", "tool_calls": []}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 760, "completion_tokens": 4}},
+    ])
+    res_split = asp.replay_workflow_case(
+        lambda _r: next(split_replies), "kimi-k3.1-pro", "facts_only", vth.job_cases(3)["split"],
+        wire_format="claude_hook", max_facts=16, max_value_chars=160,
+    )
+    assert res_split["passed"] is True
+
+    # 6. Multi-turn replay under wire_format="user" must NOT mistake Turn 1's summary for a new user task!
+    user_reqs = []
+    user_replies = iter([
+        {"choices": [{"message": {"role": "assistant", "content": None, "tool_calls": [{"id": "u1", "type": "function", "function": {"name": "fetch_canary", "arguments": '{"region":"canary-eu"}'}}]}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 500, "completion_tokens": 12}},
+        {"choices": [{"message": {"role": "assistant", "content": None, "tool_calls": [{"id": "u2", "type": "function", "function": {"name": "fetch_canary", "arguments": '{"region":"canary-eu"}'}}]}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 560, "completion_tokens": 12}},
+        {"choices": [{"message": {"role": "assistant", "content": "142", "tool_calls": []}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 620, "completion_tokens": 4}},
+    ])
+    res_user = asp.replay_workflow_case(
+        lambda r: (user_reqs.append(copy.deepcopy(r)) or next(user_replies)),
+        "kimi-k3.1-pro", "facts_plus_task", unseen["deploy_rollout_wait"],
+        wire_format="user", max_facts=16, max_value_chars=160,
+    )
+    assert res_user["passed"] is True
+    turn2_summary = user_reqs[1]["messages"][-1]["content"]
+    assert "Active task: Verify core services auth" in turn2_summary
+    assert "check_service" in turn2_summary  # earlier facts preserved across user-role summaries!
+

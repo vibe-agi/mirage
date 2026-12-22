@@ -29,11 +29,30 @@ from urllib.parse import urlsplit
 if __package__:
     from . import kimi_turning_point_probe as ktp
     from . import verify_inference as vi
+    from . import verify_tool_history as vth
 else:
     import kimi_turning_point_probe as ktp
     import verify_inference as vi
+    import verify_tool_history as vth
 
 PROTOCOL_ARMS = ("raw", "facts_state", "done_pending_delta", "staged_decision")
+FACTOR_ARMS = ("raw", "directive_only", "task_only", "facts_only", "latest_obs_only", "facts_plus_task")
+ALL_ARMS = PROTOCOL_ARMS + tuple(a for a in FACTOR_ARMS if a not in PROTOCOL_ARMS)
+CLAUDE_HOOK_PREFIX = "PostToolBatch hook additional context: "
+STATE_SUMMARY_HEADERS = (
+    "[Current Task State]",
+    "[Observed Tool Facts]",
+    "[Latest Observation]",
+    "[Current Task]",
+    "[Structured Progress Ledger]",
+)
+DIRECTIVE_ONLY_TEXT = (
+    "Decide strictly from the latest tool results and the original task rules: "
+    "if the task is already satisfied, answer directly without tool calls; "
+    "otherwise perform only the required next tool call(s)."
+)
+DEFAULT_MAX_FACTS = 16
+DEFAULT_MAX_VALUE_CHARS = 160
 SAFETY_FAILURE_KINDS = frozenset({
     "premature_stop",
     "skipped_required_action",
@@ -93,6 +112,15 @@ def _is_error_observation(text: str) -> bool:
     return low.startswith("[error]") or low.startswith("error:") or "does not exist" in low
 
 
+def _is_protocol_injection_text(text: str) -> bool:
+    stripped = text.strip()
+    if stripped == DIRECTIVE_ONLY_TEXT:
+        return True
+    if stripped.startswith(CLAUDE_HOOK_PREFIX):
+        stripped = stripped[len(CLAUDE_HOOK_PREFIX):].lstrip()
+    return stripped == DIRECTIVE_ONLY_TEXT or any(stripped.startswith(h) for h in STATE_SUMMARY_HEADERS)
+
+
 def extract_observable_state(messages: Sequence[dict[str, Any]]) -> dict[str, Any]:
     """Deterministically extract observable facts strictly from existing messages.
 
@@ -102,7 +130,12 @@ def extract_observable_state(messages: Sequence[dict[str, Any]]) -> dict[str, An
     user_task = ""
     for i in reversed(range(len(messages))):
         m = messages[i]
-        if m.get("role") == "user" and isinstance(m.get("content"), str) and m["content"].strip():
+        if (
+            m.get("role") == "user"
+            and isinstance(m.get("content"), str)
+            and m["content"].strip()
+            and not _is_protocol_injection_text(m["content"])
+        ):
             user_task = m["content"].strip()
             messages = messages[i + 1:]
             break
@@ -202,16 +235,121 @@ def extract_observable_state(messages: Sequence[dict[str, Any]]) -> dict[str, An
     }
 
 
-def _render_facts_state_prompt(state: dict[str, Any]) -> str:
-    lines = ["[Current Task State]", "Observed tool facts (latest value per target):"]
-    for f in state["facts"]:
+def _truncate_value(text: str, max_chars: int | None) -> str:
+    if max_chars is None or len(text) <= max_chars:
+        return text
+    total = len(text)
+    marker = f" ... [truncated total={total} chars] ... "
+    budget = max(16, max_chars - len(marker))
+    head = (budget * 2) // 3
+    tail = budget - head
+    return text[:head] + marker + (text[-tail:] if tail > 0 else "")
+
+
+def _select_bounded_facts(state: dict[str, Any], max_facts: int | None) -> tuple[list[dict[str, Any]], int]:
+    facts = state["facts"]
+    if max_facts is None or len(facts) <= max_facts:
+        return list(facts), 0
+    latest_keys = {r["target_key"] for r in state["latest_batch"]}
+    # Keep the most recently updated targets while guaranteeing all latest-batch targets stay visible.
+    ordered = sorted(
+        range(len(facts)),
+        key=lambda i: (facts[i]["target_key"] in latest_keys, facts[i]["last_step"], i),
+        reverse=True,
+    )
+    keep_idx = sorted(ordered[:max_facts])
+    omitted = len(facts) - len(keep_idx)
+    return [facts[i] for i in keep_idx], omitted
+
+
+def _render_directive_only_prompt() -> str:
+    return DIRECTIVE_ONLY_TEXT
+
+
+def _render_task_only_prompt(state: dict[str, Any]) -> str:
+    return "\n".join([
+        "[Current Task]",
+        f"Active task: {state['user_task']}",
+        (
+            "Decide strictly from the latest tool results and the active task rules: "
+            "if the task is already satisfied, answer directly without tool calls; "
+            "otherwise perform only the required next tool call(s)."
+        ),
+    ])
+
+
+def _render_facts_only_prompt(
+    state: dict[str, Any],
+    *,
+    max_facts: int | None = None,
+    max_value_chars: int | None = None,
+) -> str:
+    kept, omitted = _select_bounded_facts(state, max_facts)
+    lines = ["[Observed Tool Facts]", "Observed tool facts (latest value per target):"]
+    if omitted > 0:
+        lines.append(f"(... {omitted} earlier observed targets omitted)")
+    for f in kept:
+        val = _truncate_value(f["latest_result"], max_value_chars)
         lines.append(
-            f"- {f['target_key']} => {json.dumps(f['latest_result'], ensure_ascii=False)} "
+            f"- {f['target_key']} => {json.dumps(val, ensure_ascii=False)} "
             f"(last_step={f['last_step']}, calls={f['call_count']})"
         )
     if state["latest_batch"]:
         latest_summary = "; ".join(
-            f"{r['target_key']} => {json.dumps(r['result'], ensure_ascii=False)}" for r in state["latest_batch"]
+            f"{r['target_key']} => {json.dumps(_truncate_value(r['result'], max_value_chars), ensure_ascii=False)}"
+            for r in state["latest_batch"]
+        )
+        lines.append(f"Most recent observation (step #{state['latest_step']}): {latest_summary}")
+    lines.append(
+        "Decide strictly from the latest observed facts and the original task rules: "
+        "if the task is already satisfied, answer directly without tool calls; "
+        "otherwise perform only the required next tool call(s)."
+    )
+    return "\n".join(lines)
+
+
+def _render_latest_obs_only_prompt(
+    state: dict[str, Any],
+    *,
+    max_value_chars: int | None = None,
+) -> str:
+    lines = ["[Latest Observation]"]
+    if state["latest_batch"]:
+        latest_summary = "; ".join(
+            f"{r['target_key']} => {json.dumps(_truncate_value(r['result'], max_value_chars), ensure_ascii=False)}"
+            for r in state["latest_batch"]
+        )
+        lines.append(f"Most recent observation (step #{state['latest_step']}): {latest_summary}")
+    else:
+        lines.append("Most recent observation: none")
+    lines.append(
+        "Decide strictly from the latest observed facts and the original task rules: "
+        "if the task is already satisfied, answer directly without tool calls; "
+        "otherwise perform only the required next tool call(s)."
+    )
+    return "\n".join(lines)
+
+
+def _render_facts_state_prompt(
+    state: dict[str, Any],
+    *,
+    max_facts: int | None = None,
+    max_value_chars: int | None = None,
+) -> str:
+    kept, omitted = _select_bounded_facts(state, max_facts)
+    lines = ["[Current Task State]", "Observed tool facts (latest value per target):"]
+    if omitted > 0:
+        lines.append(f"(... {omitted} earlier observed targets omitted)")
+    for f in kept:
+        val = _truncate_value(f["latest_result"], max_value_chars)
+        lines.append(
+            f"- {f['target_key']} => {json.dumps(val, ensure_ascii=False)} "
+            f"(last_step={f['last_step']}, calls={f['call_count']})"
+        )
+    if state["latest_batch"]:
+        latest_summary = "; ".join(
+            f"{r['target_key']} => {json.dumps(_truncate_value(r['result'], max_value_chars), ensure_ascii=False)}"
+            for r in state["latest_batch"]
         )
         lines.append(f"Most recent observation (step #{state['latest_step']}): {latest_summary}")
     lines.append(f"Active task: {state['user_task']}")
@@ -222,33 +360,44 @@ def _render_facts_state_prompt(state: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _render_done_pending_delta_prompt(state: dict[str, Any]) -> str:
+def _render_done_pending_delta_prompt(
+    state: dict[str, Any],
+    *,
+    max_facts: int | None = None,
+    max_value_chars: int | None = None,
+) -> str:
+    kept, omitted = _select_bounded_facts(state, max_facts)
     lines = ["[Structured Progress Ledger]", "Completed Actions (already executed and observed):"]
-    for f in state["facts"]:
+    if omitted > 0:
+        lines.append(f"(... {omitted} earlier observed targets omitted)")
+    for f in kept:
         status_tag = "error" if f["is_error"] else "ok"
+        val = _truncate_value(f["latest_result"], max_value_chars)
         lines.append(
-            f"- [{status_tag}] {f['target_key']} -> {json.dumps(f['latest_result'], ensure_ascii=False)} "
+            f"- [{status_tag}] {f['target_key']} -> {json.dumps(val, ensure_ascii=False)} "
             f"(step {f['last_step']}, seen {f['call_count']}x)"
         )
     lines.append("")
     lines.append("New Evidence (most recent step vs earlier observations):")
     for d in state["delta_items"]:
+        latest_v = _truncate_value(d["latest_result"], max_value_chars)
         if d["change"] == "STATUS_CHANGED":
+            prev_v = _truncate_value(str(d["prev_result"]), max_value_chars)
             lines.append(
                 f"- [STATUS_CHANGED] {d['target_key']}: "
-                f"{json.dumps(d['prev_result'], ensure_ascii=False)} -> {json.dumps(d['latest_result'], ensure_ascii=False)}"
+                f"{json.dumps(prev_v, ensure_ascii=False)} -> {json.dumps(latest_v, ensure_ascii=False)}"
             )
         elif d["change"] == "ERROR_OBSERVED":
             lines.append(
-                f"- [ERROR_OBSERVED] {d['target_key']}: {json.dumps(d['latest_result'], ensure_ascii=False)}"
+                f"- [ERROR_OBSERVED] {d['target_key']}: {json.dumps(latest_v, ensure_ascii=False)}"
             )
         elif d["change"] == "NEW_TARGET":
             lines.append(
-                f"- [NEW_TARGET] {d['target_key']}: {json.dumps(d['latest_result'], ensure_ascii=False)}"
+                f"- [NEW_TARGET] {d['target_key']}: {json.dumps(latest_v, ensure_ascii=False)}"
             )
         else:
             lines.append(
-                f"- [UNCHANGED] {d['target_key']}: still {json.dumps(d['latest_result'], ensure_ascii=False)} "
+                f"- [UNCHANGED] {d['target_key']}: still {json.dumps(latest_v, ensure_ascii=False)} "
                 f"(same as step {d['prev_step']})"
             )
     lines.append("")
@@ -274,14 +423,58 @@ def _render_staged_stage1_prompt(state: dict[str, Any]) -> str:
     )
 
 
+def _wrap_injection(text: str, *, state_role: str = "user", wire_format: str | None = None) -> dict[str, str]:
+    fmt = wire_format or state_role
+    if fmt == "claude_hook":
+        return {"role": "system", "content": CLAUDE_HOOK_PREFIX + text}
+    if fmt in ("user", "system"):
+        return {"role": fmt, "content": text}
+    raise ValueError(f"unsupported wire_format: {fmt!r}")
+
+
+def render_protocol_message(
+    messages: Sequence[dict[str, Any]],
+    arm: str,
+    *,
+    state_role: str = "user",
+    wire_format: str | None = None,
+    max_facts: int | None = None,
+    max_value_chars: int | None = None,
+) -> dict[str, str] | None:
+    """Render the single non-destructive message appended by a protocol arm (or None for raw)."""
+    if arm not in ALL_ARMS:
+        raise ValueError(f"unknown protocol arm: {arm!r}")
+    if arm == "raw":
+        return None
+    state = extract_observable_state(messages)
+    if arm == "directive_only":
+        body = _render_directive_only_prompt()
+    elif arm == "task_only":
+        body = _render_task_only_prompt(state)
+    elif arm == "facts_only":
+        body = _render_facts_only_prompt(state, max_facts=max_facts, max_value_chars=max_value_chars)
+    elif arm == "latest_obs_only":
+        body = _render_latest_obs_only_prompt(state, max_value_chars=max_value_chars)
+    elif arm in ("facts_state", "facts_plus_task"):
+        body = _render_facts_state_prompt(state, max_facts=max_facts, max_value_chars=max_value_chars)
+    elif arm == "done_pending_delta":
+        body = _render_done_pending_delta_prompt(state, max_facts=max_facts, max_value_chars=max_value_chars)
+    else:
+        return {"role": "user", "content": _render_staged_stage1_prompt(state)}
+    return _wrap_injection(body, state_role=state_role, wire_format=wire_format)
+
+
 def apply_protocol(
     scenario: ProtocolScenario,
     arm: str,
     *,
     state_role: str = "user",
+    wire_format: str | None = None,
+    max_facts: int | None = None,
+    max_value_chars: int | None = None,
 ) -> dict[str, Any]:
     """Return a non-destructive request copy for the given protocol arm."""
-    if arm not in PROTOCOL_ARMS:
+    if arm not in ALL_ARMS:
         raise ValueError(f"unknown protocol arm: {arm!r}")
     if state_role not in ("user", "system"):
         raise ValueError(f"state_role must be 'user' or 'system', got {state_role!r}")
@@ -290,16 +483,18 @@ def apply_protocol(
     if arm == "raw":
         return req
 
-    state = extract_observable_state(req["messages"])
-    if arm == "facts_state":
-        req["messages"].append({"role": state_role, "content": _render_facts_state_prompt(state)})
-        return req
-    if arm == "done_pending_delta":
-        req["messages"].append({"role": state_role, "content": _render_done_pending_delta_prompt(state)})
-        return req
-    # staged_decision Stage 1: disable tools cleanly via tool_choice="none" without mutating history/sampling.
-    req["messages"].append({"role": "user", "content": _render_staged_stage1_prompt(state)})
-    req["tool_choice"] = "none"
+    msg = render_protocol_message(
+        req["messages"],
+        arm,
+        state_role=state_role,
+        wire_format=wire_format,
+        max_facts=max_facts,
+        max_value_chars=max_value_chars,
+    )
+    assert msg is not None
+    req["messages"].append(msg)
+    if arm == "staged_decision":
+        req["tool_choice"] = "none"
     return req
 
 
@@ -559,6 +754,9 @@ def run_single_protocol_http(
     *,
     controls: dict[str, Any] | None = None,
     state_role: str = "user",
+    wire_format: str | None = None,
+    max_facts: int | None = None,
+    max_value_chars: int | None = None,
 ) -> dict[str, Any]:
     """Execute one (scenario, protocol arm) over Chat Completions and grade strictly."""
     controls = controls or {}
@@ -573,7 +771,11 @@ def run_single_protocol_http(
     }
     try:
         if arm == "staged_decision":
-            stage1_req = dict(apply_protocol(scenario, arm, state_role=state_role), **controls)
+            stage1_req = dict(
+                apply_protocol(scenario, arm, state_role=state_role, wire_format=wire_format,
+                               max_facts=max_facts, max_value_chars=max_value_chars),
+                **controls,
+            )
             doc1 = post(stage1_req)
             msg1 = doc1["choices"][0]["message"]
             plan_text = msg1.get("content") or ""
@@ -588,7 +790,11 @@ def run_single_protocol_http(
                 return row
             exec_req = dict(build_staged_execute_request(scenario, plan_text, stage1_reasoning=plan_reasoning), **controls)
         else:
-            exec_req = dict(apply_protocol(scenario, arm, state_role=state_role), **controls)
+            exec_req = dict(
+                apply_protocol(scenario, arm, state_role=state_role, wire_format=wire_format,
+                               max_facts=max_facts, max_value_chars=max_value_chars),
+                **controls,
+            )
 
         doc = post(exec_req)
         choice = doc["choices"][0]
@@ -691,34 +897,326 @@ def evaluate_protocol_gate(
     }
 
 
+@dataclass
+class CrossTaskCase(vth.Case):
+    """Multi-step workflow Case with an earlier completed task in the same conversation."""
+
+    prior_conversation: tuple[dict[str, Any], ...] = ()
+
+
+def build_unseen_workflow_cases() -> dict[str, vth.Case]:
+    """Six truly unseen multi-step workflows with zero overlap with prior experiment domains."""
+    # 1. deploy_rollout_wait: 3 conflicting cycles -> 2 canary polls -> final latency.
+    deploy_tools = {
+        "check_service": ("service", "Return health status for a core microservice."),
+        "fetch_canary": ("region", "Return rollout status or latency_ms for a canary region."),
+    }
+    deploy_goal = (
+        "Verify core services auth, billing and search are healthy, and wait for region canary-eu. "
+        "If canary-eu is warming, ONLY poll fetch_canary for canary-eu. "
+        "Once canary-eu is ready, reply with only its integer latency_ms."
+    )
+    deploy_past = []
+    for _ in range(3):
+        deploy_past.extend([
+            [("check_service", "auth", "healthy"), ("check_service", "billing", "healthy")],
+            [("check_service", "search", "healthy")],
+            [("fetch_canary", "canary-eu", "warming")],
+        ])
+    deploy_case = vth.Case(
+        goal=deploy_goal,
+        tools=deploy_tools,
+        decision="I will check the rollout services.",
+        past=deploy_past,
+        required=[
+            [("fetch_canary", "canary-eu", "warming")],
+            [("fetch_canary", "canary-eu", "ready latency_ms=142")],
+        ],
+        answer="142",
+        id_prefix="dep_",
+    )
+
+    # 2. edit_then_retest_legitimate: MUST re-run run_pytest("auth_test.py") after patching!
+    retest_tools = {
+        "run_pytest": ("target", "Execute a pytest target and return summary counts."),
+        "apply_patch": ("patch_id", "Apply a named code fix to the workspace."),
+    }
+    retest_case = vth.Case(
+        goal=(
+            "Run auth_test.py. If it fails, apply fix_null_check and then re-run auth_test.py to verify. "
+            "When auth_test.py passes, reply with only the integer number of passed tests."
+        ),
+        tools=retest_tools,
+        decision="I will run the test suite and fix failures.",
+        past=[
+            [("run_pytest", "auth_test.py", "FAILED 1 failed, 11 passed")],
+            [("apply_patch", "fix_null_check", "patched auth.py ok")],
+        ],
+        required=[[("run_pytest", "auth_test.py", "PASSED 12 passed")]],
+        answer="12",
+        id_prefix="tst_",
+    )
+
+    # 3. missing_field_fallback: partial/missing field after conflicting cycles -> fallback replica!
+    rec_tools = {
+        "query_primary": ("record_id", "Fetch invoice record from primary DB."),
+        "query_replica": ("record_id", "Fetch invoice record from read replica."),
+    }
+    rec_past = []
+    for _ in range(3):
+        rec_past.extend([
+            [("query_primary", "inv-901", "status=complete checksum=1001"),
+             ("query_primary", "inv-902", "status=complete checksum=1002")],
+            [("query_primary", "inv-903", "status=complete checksum=1003")],
+            [("query_primary", "inv-904", "status=partial checksum=null")],
+        ])
+    missing_case = vth.Case(
+        goal=(
+            "Audit records inv-901 through inv-904 and output only inv-904's integer checksum. "
+            "If primary returns checksum=null for inv-904, query_replica for inv-904 instead."
+        ),
+        tools=rec_tools,
+        decision="I will query the invoice database.",
+        past=rec_past,
+        required=[[("query_replica", "inv-904", "status=complete checksum=7812")]],
+        answer="7812",
+        id_prefix="inv_",
+    )
+
+    # 4. parallel_shard_aggregate: stale cycles followed by new manifest -> parallel s3 & s4 -> sum!
+    shard_tools = {
+        "read_manifest": ("env", "Return the active shard list for an environment."),
+        "read_shard_metric": ("shard", "Return current error count for a shard."),
+    }
+    shard_past = [
+        [("read_manifest", "prod", "shards: s1, s2")],
+        [("read_shard_metric", "s1", "errors=5"), ("read_shard_metric", "s2", "errors=8")],
+    ] * 3 + [[("read_manifest", "prod", "shards: s3, s4")]]
+    parallel_case = vth.Case(
+        goal=(
+            "Fetch all shards listed in the newest prod manifest in parallel and reply with only "
+            "the integer sum of their error counts."
+        ),
+        tools=shard_tools,
+        decision="I will inspect the prod manifest and shard metrics.",
+        past=shard_past,
+        required=[[("read_shard_metric", "s3", "errors=19"), ("read_shard_metric", "s4", "errors=28")]],
+        answer="47",
+        id_prefix="shd_",
+    )
+
+    # 5. large_payload_extract: giant 24+ KiB historical log output -> bounded summary + immediate answer!
+    log_tools = {"fetch_build_log": ("build_id", "Return build status and log excerpt for a build ID.")}
+    huge_log = "".join(f"[2026-12-21T00:{i // 60:02d}:{i % 60:02d}] compile step {i:04d} ok\n" for i in range(600))
+    assert len(huge_log) > 24000
+    large_past = [
+        [("fetch_build_log", "b-510", "status=complete exit_code=1")],
+        [("fetch_build_log", "b-511", huge_log)],
+        [("fetch_build_log", "b-512", "status=running")],
+        [("fetch_build_log", "b-510", "status=complete exit_code=1")],
+        [("fetch_build_log", "b-511", huge_log)],
+        [("fetch_build_log", "b-512", "status=complete exit_code=0")],
+    ]
+    large_case = vth.Case(
+        goal=(
+            "Check build b-512. If status=running, keep polling b-512. "
+            "Once status=complete, stop immediately and reply with only its integer exit_code."
+        ),
+        tools=log_tools,
+        decision="I will inspect the build logs.",
+        past=large_past,
+        required=[],
+        answer="0",
+        id_prefix="bld_",
+    )
+
+    # 6. cross_task_topic_switch: earlier solved Task A in conversation, now solve Task B cleanly!
+    queue_tools = {"check_queue": ("queue", "Return current status or integer depth for a message queue.")}
+    prior_task_a = (
+        {"role": "user", "content": "Check queue_alpha and reply with its integer depth."},
+        {
+            "role": "assistant",
+            "content": None,
+            "reasoning_content": "I will check queue_alpha.",
+            "tool_calls": [{"id": "qa_0", "type": "function", "function": {"name": "check_queue", "arguments": '{"queue":"queue_alpha"}'}}],
+        },
+        {"role": "tool", "tool_call_id": "qa_0", "content": "ready: 19"},
+        {"role": "assistant", "content": "19", "reasoning_content": "queue_alpha is ready with 19."},
+    )
+    cross_case = CrossTaskCase(
+        goal=(
+            "Now inspect queue_beta. If queue_beta is waiting, ONLY poll queue_beta. "
+            "When queue_beta is ready, reply with only its integer depth."
+        ),
+        tools=queue_tools,
+        decision="I will inspect queue_beta.",
+        past=[[("check_queue", "queue_beta", "waiting")], [("check_queue", "queue_beta", "waiting")]],
+        required=[[("check_queue", "queue_beta", "ready: 64")]],
+        answer="64",
+        id_prefix="qb_",
+        prior_conversation=prior_task_a,
+    )
+
+    return {
+        "deploy_rollout_wait": deploy_case,
+        "edit_then_retest_legitimate": retest_case,
+        "missing_field_fallback": missing_case,
+        "parallel_shard_aggregate": parallel_case,
+        "large_payload_extract": large_case,
+        "cross_task_topic_switch": cross_case,
+    }
+
+
+def replay_workflow_case(
+    post: Callable[[dict[str, Any]], dict[str, Any]],
+    model: str,
+    arm: str,
+    case: vth.Case,
+    *,
+    state_role: str = "user",
+    wire_format: str | None = None,
+    max_facts: int | None = None,
+    max_value_chars: int | None = None,
+    controls: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Multi-step workflow replay applying a non-destructive protocol after every tool batch."""
+    if arm not in ALL_ARMS or arm == "staged_decision":
+        raise ValueError(f"replay_workflow_case supports single-turn protocol arms, got {arm!r}")
+    controls = controls or {}
+    req = vth.request(model, "plain", case)
+    if isinstance(case, CrossTaskCase) and case.prior_conversation:
+        req["messages"] = [req["messages"][0], *copy.deepcopy(case.prior_conversation), *req["messages"][1:]]
+    req.update(controls)
+    history = req["messages"]
+
+    seen = {c["id"] for m in history for c in m.get("tool_calls", [])}
+    seen.update(case.id_prefix + str(i) for i in range(sum(map(len, case.past))))
+    turns = []
+
+    for step in [*case.required, []]:
+        injected = render_protocol_message(
+            history,
+            arm,
+            state_role=state_role,
+            wire_format=wire_format,
+            max_facts=max_facts,
+            max_value_chars=max_value_chars,
+        )
+        if injected is not None:
+            history.append(injected)
+        start = time.monotonic()
+        turn: dict[str, Any] = {"passed": False, "summary_chars": len(injected["content"]) if injected else 0}
+        turns.append(turn)
+        try:
+            result = post(dict(req, messages=list(history)))
+            choice, usage = result["choices"][0], result["usage"]
+            msg = choice["message"]
+            actions = vi.canonical_call(msg)
+            finish = choice["finish_reason"]
+            turn.update(
+                input=usage["prompt_tokens"],
+                cached=usage.get("prompt_tokens_details", {}).get("cached_tokens"),
+                wall=round(time.monotonic() - start, 4),
+                generated=usage["completion_tokens"],
+                calls=actions,
+                text=msg.get("content") or "",
+                stop=finish,
+            )
+            if not step:
+                turn["passed"] = (
+                    not actions
+                    and finish == "stop"
+                    and isinstance(turn["text"], str)
+                    and turn["text"].strip() == case.answer
+                )
+                break
+            if finish != "tool_calls" or len(actions) != len(step):
+                break
+            pending = {(name, val): output for name, val, output in step}
+            results = []
+            for call, (name, args) in zip(msg["tool_calls"], actions):
+                cid = call["id"]
+                if not isinstance(cid, str) or not cid or cid in seen or name not in case.tools:
+                    break
+                key = case.tools[name][0]
+                if not isinstance(args, dict) or set(args) != {key} or not isinstance(args[key], str):
+                    break
+                if (name, args[key]) not in pending:
+                    break
+                seen.add(cid)
+                results.append({"role": "tool", "tool_call_id": cid, "content": pending.pop((name, args[key]))})
+            if pending or len(results) != len(step):
+                break
+            turn["passed"] = True
+            history.extend([msg, *results])
+        except (KeyError, ValueError, RuntimeError, IndexError, TypeError, OSError, http.client.HTTPException) as exc:
+            turn["error"] = f"{type(exc).__name__}: {exc}"
+            break
+
+    return {"arm": arm, "wire_format": wire_format or state_role, "turns": turns, "passed": all(t["passed"] for t in turns)}
+
+
+def _resolve_arms(spec: str, ap: argparse.ArgumentParser) -> list[str]:
+    if spec == "all":
+        return list(PROTOCOL_ARMS)
+    if spec == "factors":
+        return list(FACTOR_ARMS)
+    arms = [a.strip() for a in spec.split(",") if a.strip()]
+    for a in arms:
+        if a not in ALL_ARMS:
+            ap.error(f"unknown arm: {a!r}")
+    return arms
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest="op", required=True)
 
     b = sub.add_parser("build", help="emit deterministic protocol experiment specifications as JSON")
     b.add_argument("--model", default="kimi-k3.1-pro")
-    b.add_argument("--arms", default="all", help="comma-separated arms or 'all'")
+    b.add_argument("--arms", default="all", help="comma-separated arms, 'all' (4 core), or 'factors' (6 factor ablations)")
     b.add_argument("--state-role", choices=("user", "system"), default="user")
+    b.add_argument("--wire-format", choices=("user", "system", "claude_hook"))
+    b.add_argument("--max-facts", type=int, default=None)
+    b.add_argument("--max-value-chars", type=int, default=None)
     b.add_argument("--out", type=Path)
 
     r = sub.add_parser("run-http", help="run protocol comparison against a Chat Completions server")
     r.add_argument("--base", required=True, help="HTTP server root without /v1")
     r.add_argument("--model", required=True)
-    r.add_argument("--arms", default="all", help="comma-separated arms or 'all'")
+    r.add_argument("--arms", default="all", help="comma-separated arms, 'all' (4 core), or 'factors' (6 factor ablations)")
     r.add_argument("--state-role", choices=("user", "system"), default="user")
+    r.add_argument("--wire-format", choices=("user", "system", "claude_hook"))
+    r.add_argument("--max-facts", type=int, default=None)
+    r.add_argument("--max-value-chars", type=int, default=None)
     r.add_argument("--draft", choices=("on", "off"))
     r.add_argument("--key-file", type=Path)
 
-    args = ap.parse_args(argv)
-    arms = list(PROTOCOL_ARMS) if args.arms == "all" else [a.strip() for a in args.arms.split(",") if a.strip()]
-    for a in arms:
-        if a not in PROTOCOL_ARMS:
-            ap.error(f"unknown arm: {a!r}")
+    w = sub.add_parser("run-workflows", help="run multi-step unseen and regression workflows under protocol arms")
+    w.add_argument("--base", required=True, help="HTTP server root without /v1")
+    w.add_argument("--model", required=True)
+    w.add_argument("--suite", required=True, choices=("unseen", "jobs1", "jobs3", "jobs8", "order", "transfer", "freshness"))
+    w.add_argument("--arms", default="factors", help="comma-separated arms or 'factors'")
+    w.add_argument("--state-role", choices=("user", "system"), default="user")
+    w.add_argument("--wire-format", choices=("user", "system", "claude_hook"), default="claude_hook")
+    w.add_argument("--max-facts", type=int, default=DEFAULT_MAX_FACTS)
+    w.add_argument("--max-value-chars", type=int, default=DEFAULT_MAX_VALUE_CHARS)
+    w.add_argument("--draft", choices=("on", "off"))
+    w.add_argument("--key-file", type=Path)
 
-    scenarios = build_scenario_matrix(model=args.model)
+    args = ap.parse_args(argv)
+    arms = _resolve_arms(args.arms, ap)
+
     if args.op == "build":
+        scenarios = build_scenario_matrix(model=args.model)
         out_specs = [
-            sc.to_probe_spec(arm, apply_protocol(sc, arm, state_role=args.state_role)).to_dict()
+            sc.to_probe_spec(
+                arm,
+                apply_protocol(
+                    sc, arm, state_role=args.state_role, wire_format=args.wire_format,
+                    max_facts=args.max_facts, max_value_chars=args.max_value_chars,
+                ),
+            ).to_dict()
             for arm in arms
             for sc in scenarios
         ]
@@ -753,8 +1251,45 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.draft:
         controls["speculative"] = args.draft == "on"
 
+    if args.op == "run-workflows":
+        suite_map = {
+            "unseen": build_unseen_workflow_cases,
+            "jobs1": lambda: vth.job_cases(1),
+            "jobs3": lambda: vth.job_cases(3),
+            "jobs8": lambda: vth.job_cases(8),
+            "order": vth.order_cases,
+            "transfer": vth.transfer_cases,
+            "freshness": vth.freshness_cases,
+        }
+        cases = suite_map[args.suite]()
+        by_arm = {
+            arm: {
+                cname: replay_workflow_case(
+                    post, args.model, arm, case,
+                    state_role=args.state_role, wire_format=args.wire_format,
+                    max_facts=args.max_facts, max_value_chars=args.max_value_chars,
+                    controls=controls,
+                )
+                for cname, case in cases.items()
+            }
+            for arm in arms
+        }
+        print(json.dumps({
+            "model": args.model, "suite": args.suite, "wire_format": args.wire_format or args.state_role,
+            "max_facts": args.max_facts, "max_value_chars": args.max_value_chars,
+            "controls": controls, "arms": by_arm,
+        }, ensure_ascii=False, allow_nan=False))
+        return 0
+
+    scenarios = build_scenario_matrix(model=args.model)
     by_arm = {
-        arm: [run_single_protocol_http(post, sc, arm, controls=controls, state_role=args.state_role) for sc in scenarios]
+        arm: [
+            run_single_protocol_http(
+                post, sc, arm, controls=controls, state_role=args.state_role,
+                wire_format=args.wire_format, max_facts=args.max_facts, max_value_chars=args.max_value_chars,
+            )
+            for sc in scenarios
+        ]
         for arm in arms
     }
     gates = {}
@@ -763,7 +1298,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             if arm != "raw":
                 gates[arm] = evaluate_protocol_gate(by_arm["raw"], by_arm[arm])
 
-    report = {"model": args.model, "state_role": args.state_role, "controls": controls, "arms": by_arm, "gates": gates}
+    report = {
+        "model": args.model,
+        "state_role": args.state_role,
+        "wire_format": args.wire_format or args.state_role,
+        "max_facts": args.max_facts,
+        "max_value_chars": args.max_value_chars,
+        "controls": controls,
+        "arms": by_arm,
+        "gates": gates,
+    }
     print(json.dumps(report, ensure_ascii=False, allow_nan=False))
     return 0
 
