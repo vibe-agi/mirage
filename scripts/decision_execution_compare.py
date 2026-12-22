@@ -563,11 +563,13 @@ def _history_cache_key(messages: Sequence[dict[str, Any]]) -> str:
                 except ValueError:
                     continue
                 if isinstance(obj, dict) and all(isinstance(v, str) for v in obj.values()):
-                    fn["arguments"] = obj
+                    args = obj
+            if isinstance(args, dict):
+                fn["arguments"] = json.dumps(args, ensure_ascii=False, separators=(",", ":"))
         if m.get("role") == "tool":
             cid = str(m.get("tool_call_id") or "")
             m["tool_call_id"] = id_map.get(cid, cid)
-    return json.dumps(normalized, ensure_ascii=False, separators=(",", ":"))
+    return json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
 def _decision_passes_step(decision, case, step):

@@ -352,6 +352,16 @@ def test_history_key_preserves_the_order_of_tool_arguments():
         return dec._history_cache_key([dict(role="assistant", tool_calls=[
             dict(id="x", function=dict(name="pair", arguments=args))])])
     assert key('{"x":1,"y":2}') != key('{"y":2,"x":1}')
+    assert key({"x": 1, "y": 2}) != key({"y": 2, "x": 1})
+
+
+def test_history_key_shares_kimi_http_and_local_serializer_envelopes():
+    fn = dict(name="inspect_job", arguments='{"job":"west"}')
+    http = [dict(role="assistant", content="", tool_calls=[dict(type="function", id="a", function=fn)]),
+            dict(role="tool", tool_call_id="a", content="done")]
+    local = [dict(role="assistant", content=None, tool_calls=[dict(id="b", type="function", function=fn)]),
+             dict(role="tool", tool_call_id="b", content="done")]
+    assert dec._history_cache_key(http) == dec._history_cache_key(local)
 
 
 def test_plan_fidelity_preserves_order_even_if_parallel_task_accepts_a_permutation():
