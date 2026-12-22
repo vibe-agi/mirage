@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import argparse
 import copy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import http.client
 import json
 from pathlib import Path
@@ -37,7 +37,9 @@ else:
 
 PROTOCOL_ARMS = ("raw", "facts_state", "done_pending_delta", "staged_decision")
 FACTOR_ARMS = ("raw", "directive_only", "task_only", "facts_only", "latest_obs_only", "facts_plus_task")
-ALL_ARMS = PROTOCOL_ARMS + tuple(a for a in FACTOR_ARMS if a not in PROTOCOL_ARMS)
+ALL_ARMS = PROTOCOL_ARMS + tuple(a for a in FACTOR_ARMS if a not in PROTOCOL_ARMS) + (
+    "observation_note", "unchanged_only",
+)
 CLAUDE_HOOK_PREFIX = "PostToolBatch hook additional context: "
 FACTOR_HEADER = "[Current Task State]"
 DIRECTIVE_ONLY_TEXT = (
@@ -131,15 +133,18 @@ def extract_observable_state(messages: Sequence[dict[str, Any]]) -> dict[str, An
     pending_calls: dict[str, tuple[int, str, str]] = {}
     records: list[dict[str, Any]] = []
     step_idx = 0
+    latest_ids = []
     for m in messages:
         role = m.get("role")
         if role == "assistant":
             calls = m.get("tool_calls") or []
             if calls:
                 step_idx += 1
+                latest_ids = []
                 for c in calls:
                     fn = c.get("function") or {}
                     cid = str(c.get("id") or "")
+                    latest_ids.append(cid)
                     name = str(fn.get("name") or "")
                     cargs = _canonical_args_str(fn.get("arguments", "{}"))
                     pending_calls[cid] = (step_idx, name, cargs)
@@ -157,7 +162,7 @@ def extract_observable_state(messages: Sequence[dict[str, Any]]) -> dict[str, An
                     "args": cargs,
                     "target_key": f"{name}({cargs})",
                     "result": content,
-                    "is_error": _is_error_observation(content),
+                    "is_error": bool(m.get("is_error")) or _is_error_observation(content),
                 }
             )
 
@@ -182,12 +187,13 @@ def extract_observable_state(messages: Sequence[dict[str, Any]]) -> dict[str, An
         else:
             entry["prev_result"] = entry["latest_result"]
             entry["prev_step"] = entry["last_step"]
+            entry["prev_error"] = entry["is_error"]
             entry["latest_result"] = rec["result"]
             entry["last_step"] = rec["step"]
             entry["call_count"] += 1
             entry["is_error"] = rec["is_error"]
 
-    latest_step = records[-1]["step"] if records else 0
+    latest_step = step_idx
     latest_batch = [r for r in records if r["step"] == latest_step] if latest_step else []
     delta_items = []
     for rec in latest_batch:
@@ -196,7 +202,7 @@ def extract_observable_state(messages: Sequence[dict[str, Any]]) -> dict[str, An
             change = "ERROR_OBSERVED"
         elif info["prev_result"] is None:
             change = "NEW_TARGET"
-        elif info["prev_result"] != rec["result"]:
+        elif info["prev_error"] or info["prev_result"] != rec["result"]:
             change = "STATUS_CHANGED"
         else:
             change = "UNCHANGED"
@@ -218,8 +224,28 @@ def extract_observable_state(messages: Sequence[dict[str, Any]]) -> dict[str, An
         "facts": list(by_target.values()),
         "latest_step": latest_step,
         "latest_batch": latest_batch,
+        "latest_complete": (
+            bool(latest_ids) and "" not in latest_ids
+            and len(set(latest_ids)) == len(latest_ids)
+            and sorted(latest_ids) == sorted(r["call_id"] for r in latest_batch)
+        ),
         "delta_items": delta_items,
     }
+
+
+def _unchanged_batch(state: dict[str, Any]) -> bool:
+    """Use only evidence available before the decision, including all parallel results."""
+    return state["latest_complete"] and all(
+        d["change"] == "UNCHANGED" and d["prev_step"] < d["step"] and d["latest_result"].strip()
+        for d in state["delta_items"]
+    )
+
+
+def _skipped(arm, messages, attached):
+    # Deliberately passing a changed batch through is a measured control.
+    if arm == "raw" or attached:
+        return False
+    return arm != "unchanged_only" or _unchanged_batch(extract_observable_state(messages))
 
 
 def _truncate_value(text: str, max_chars: int | None) -> str:
@@ -256,7 +282,7 @@ def _select_bounded_facts(state: dict[str, Any], max_facts: int | None) -> tuple
 def _render_factor(state, arm, max_facts, max_value_chars):
     """Keep the previous complete view verbatim, varying only the selected sections."""
     lines = [FACTOR_HEADER]
-    table = arm in ("facts_only", "facts_plus_task", "facts_state")
+    table = arm in ("facts_only", "facts_plus_task", "facts_state", "observation_note")
     if table:
         kept, omitted = _select_bounded_facts(state, max_facts)
         lines.append("Observed tool facts (latest value per target):")
@@ -276,7 +302,8 @@ def _render_factor(state, arm, max_facts, max_value_chars):
         lines.append(f"Most recent observation (step #{state['latest_step']}): {summary}")
     if arm in ("task_only", "facts_plus_task", "facts_state"):
         lines.append(f"Active task: {state['user_task']}")
-    lines.append(DIRECTIVE_ONLY_TEXT)
+    if arm != "observation_note":
+        lines.append(DIRECTIVE_ONLY_TEXT)
     return "\n".join(lines)
 
 
@@ -375,6 +402,10 @@ def render_protocol_message(
     if max_value_chars is not None and max_value_chars <= 0:
         raise ValueError("max-value-chars must be positive")
     state = extract_observable_state(messages)
+    if arm == "unchanged_only":
+        if not _unchanged_batch(state):
+            return None
+        arm = "facts_plus_task"
     if arm == "staged_decision":
         return {"role": "user", "content": _render_staged_stage1_prompt(state)}
 
@@ -742,7 +773,8 @@ def run_single_protocol_http(
                 **controls,
             )
 
-        row["summary_skipped"] = arm != "raw" and len(exec_req["messages"]) == len(scenario.request["messages"])
+        original = scenario.request["messages"]
+        row["summary_skipped"] = _skipped(arm, original, len(exec_req["messages"]) > len(original))
         doc = post(exec_req)
         choice = doc["choices"][0]
         usage = doc["usage"]
@@ -1016,6 +1048,19 @@ def build_unseen_workflow_cases() -> dict[str, vth.Case]:
     }
 
 
+def build_parallel_history_cases() -> dict[str, vth.Case]:
+    """Keep the ordered observations fixed and vary where a parallel example occurs."""
+    case = vth.job_cases(3)["split"]
+    variants = {"single": case}
+    for name, grouped in (("first", (0,)), ("middle", (1,)), ("last", (2,)), ("all", (0, 1, 2))):
+        past = []
+        for i in range(3):
+            alpha, beta, delta = case.past[3 * i:3 * i + 3]
+            past.extend([alpha + beta, delta] if i in grouped else [alpha, beta, delta])
+        variants[name] = replace(case, past=past)
+    return variants
+
+
 def replay_workflow_case(
     post: Callable[[dict[str, Any]], dict[str, Any]],
     model: str,
@@ -1027,8 +1072,9 @@ def replay_workflow_case(
     max_facts: int | None = None,
     max_value_chars: int | None = None,
     controls: dict[str, Any] | None = None,
+    diagnose_partial: bool = False,
 ) -> dict[str, Any]:
-    """Multi-step workflow replay applying a non-destructive protocol after every tool batch."""
+    """Grade every required batch strictly. Optionally trace valid subsets using fixture results."""
     if arm not in ALL_ARMS or arm == "staged_decision":
         raise ValueError(f"replay_workflow_case supports single-turn protocol arms, got {arm!r}")
     controls = controls or {}
@@ -1045,7 +1091,10 @@ def replay_workflow_case(
     seen.update(case.id_prefix + str(i) for i in range(sum(map(len, case.past))))
     turns = []
 
-    for step in [*case.required, []]:
+    steps = [*case.required, []]
+    diagnostic = None
+    while steps:
+        step = steps.pop(0)
         injected = render_protocol_message(
             observations,
             arm,
@@ -1060,7 +1109,7 @@ def replay_workflow_case(
         turn: dict[str, Any] = {
             "passed": False,
             "summary_chars": len(injected["content"]) if injected else 0,
-            "summary_skipped": arm != "raw" and injected is None,
+            "summary_skipped": _skipped(arm, observations, injected is not None),
         }
         turns.append(turn)
         try:
@@ -1085,10 +1134,16 @@ def replay_workflow_case(
                     and isinstance(turn["text"], str)
                     and turn["text"].strip() == case.answer
                 )
+                if diagnostic:
+                    diagnostic = "serial_complete" if turn["passed"] else "serial_wrong_answer"
                 break
-            if finish != "tool_calls" or len(actions) != len(step):
+            if finish != "tool_calls" or not actions or len(actions) > len(step):
+                break
+            if len(actions) < len(step) and not diagnose_partial:
                 break
             pending = {(name, val): output for name, val, output in step}
+            if len(pending) != len(step):
+                raise ValueError("ambiguous duplicate in expected tool batch")
             results = []
             for call, (name, args) in zip(msg["tool_calls"], actions):
                 cid = call["id"]
@@ -1101,16 +1156,24 @@ def replay_workflow_case(
                     break
                 seen.add(cid)
                 results.append({"role": "tool", "tool_call_id": cid, "content": pending.pop((name, args[key]))})
-            if pending or len(results) != len(step):
+            if len(results) != len(actions):
                 break
-            turn["passed"] = True
+            if pending:
+                # Only a valid, nonempty subset can reach here. The remaining
+                # queries stay private to the scorer. No new hints are added.
+                diagnostic = "serial_incomplete"
+                turn["partial_batch"] = True
+                steps.insert(0, [(name, value, result) for (name, value), result in pending.items()])
+            else:
+                turn["passed"] = True
             history.extend([msg, *results])
             observations.extend([msg, *results])
         except (KeyError, ValueError, RuntimeError, IndexError, TypeError, OSError, http.client.HTTPException) as exc:
             turn["error"] = f"{type(exc).__name__}: {exc}"
             break
 
-    return {"arm": arm, "wire_format": wire_format or state_role, "turns": turns, "passed": all(t["passed"] for t in turns)}
+    return {"arm": arm, "wire_format": wire_format or state_role, "turns": turns,
+            "passed": all(t["passed"] for t in turns), "diagnostic": diagnostic}
 
 
 def evaluate_workflow_gate(
@@ -1182,7 +1245,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     w = sub.add_parser("run-workflows", help="run multi-step unseen and regression workflows under protocol arms")
     w.add_argument("--base", required=True, help="HTTP server root without /v1")
     w.add_argument("--model", required=True)
-    w.add_argument("--suite", required=True, choices=("unseen", "jobs1", "jobs3", "jobs8", "order", "transfer", "freshness"))
+    w.add_argument("--suite", required=True, choices=(
+        "unseen", "jobs1", "jobs3", "jobs8", "parallel_history", "order", "transfer", "freshness",
+    ))
     w.add_argument("--arms", default="factors", help="comma-separated arms or 'factors'")
     w.add_argument("--state-role", choices=("user", "system"), default="user")
     w.add_argument("--wire-format", choices=("user", "system", "claude_hook"), default="claude_hook")
@@ -1190,6 +1255,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     w.add_argument("--max-value-chars", type=int, default=DEFAULT_MAX_VALUE_CHARS)
     w.add_argument("--draft", choices=("on", "off"))
     w.add_argument("--key-file", type=Path)
+    w.add_argument("--diagnose-partial", action="store_true",
+                   help="continue valid partial tool batches with synthetic observations, retaining the strict failure")
 
     args = ap.parse_args(argv)
     arms = _resolve_arms(args.arms, ap)
@@ -1248,6 +1315,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "jobs1": lambda: vth.job_cases(1),
             "jobs3": lambda: vth.job_cases(3),
             "jobs8": lambda: vth.job_cases(8),
+            "parallel_history": build_parallel_history_cases,
             "order": vth.order_cases,
             "transfer": vth.transfer_cases,
             "freshness": vth.freshness_cases,
@@ -1259,7 +1327,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     post, args.model, arm, case,
                     state_role=args.state_role, wire_format=args.wire_format,
                     max_facts=args.max_facts, max_value_chars=args.max_value_chars,
-                    controls=controls,
+                    controls=controls, diagnose_partial=args.diagnose_partial,
                 )
                 for cname, case in cases.items()
             }

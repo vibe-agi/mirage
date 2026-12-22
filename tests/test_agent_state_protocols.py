@@ -629,3 +629,120 @@ def test_workflow_gate_uses_whole_task_and_rejects_moved_errors():
         assert not gate["accepted"] and gate["incomplete"] == ["wait"]
     with pytest.raises(ValueError):
         asp.evaluate_workflow_gate(raw, {"retry": success})
+
+
+def _jobs_reply(*jobs, text="", reason=None):
+    calls = [dict(id=cid, type="function", function=dict(name="inspect_job", arguments=json.dumps({"job": j})))
+             for cid, j in jobs]
+    return dict(choices=[dict(message=dict(role="assistant", content=text, tool_calls=calls),
+                              finish_reason=reason or ("tool_calls" if jobs else "stop"))],
+                usage=dict(prompt_tokens=50, completion_tokens=12))
+
+
+def test_incomplete_parallel_batch_is_replayed_only_as_a_diagnostic():
+    case = asp.vth.job_cases(3)["split"]
+    seen = []
+    responses = iter([_jobs_reply(("a", "east")), _jobs_reply(("b", "west")), _jobs_reply(text="73")])
+
+    def post(req):
+        seen.append(copy.deepcopy(req))
+        return next(responses)
+
+    strict = asp.replay_workflow_case(post, "m", "raw", case)
+    assert len(seen) == 1 and not strict["passed"]
+    responses = iter([_jobs_reply(("a", "east")), _jobs_reply(("b", "west")), _jobs_reply(text="73")])
+    seen.clear()
+    diag = asp.replay_workflow_case(post, "m", "raw", case, diagnose_partial=True)
+    assert not diag["passed"] and diag["turns"][0]["passed"] is False
+    assert diag["diagnostic"] == "serial_complete" and len(seen) == 3
+    assert seen[1]["messages"][-1] == dict(role="tool", tool_call_id="a", content="finished 39")
+    assert seen[2]["messages"][-1] == dict(role="tool", tool_call_id="b", content="finished 34")
+    assert seen[1]["messages"][:-2] == seen[0]["messages"]
+
+
+@pytest.mark.parametrize("next_reply", [
+    _jobs_reply(("a", "west")), _jobs_reply(("b", "east")), _jobs_reply(("b", "unlisted")),
+    _jobs_reply(text="73"), _jobs_reply(("b", "west"), reason="length"),
+])
+def test_diagnosis_never_supplies_unrequested_results_or_credits_guessing(next_reply):
+    replies = iter([_jobs_reply(("a", "east")), next_reply])
+    result = asp.replay_workflow_case(lambda req: next(replies), "m", "raw", asp.vth.job_cases(1)["split"],
+                                      diagnose_partial=True)
+    assert len(result["turns"]) == 2
+    assert not result["passed"] and result["diagnostic"] == "serial_incomplete"
+
+
+def test_diagnosis_keeps_a_correct_parallel_batch_and_wrong_sum_distinct():
+    def run(replies):
+        return asp.replay_workflow_case(lambda _: next(replies), "m", "raw", asp.vth.job_cases(1)["split"],
+                                        diagnose_partial=True)
+
+    parallel = run(iter([_jobs_reply(("w", "west"), ("e", "east")), _jobs_reply(text="73")]))
+    assert parallel["passed"] and parallel.get("diagnostic") is None
+    wrong = run(iter([_jobs_reply(("w", "west")), _jobs_reply(("e", "east")), _jobs_reply(text="71")]))
+    assert not wrong["passed"] and wrong["diagnostic"] == "serial_wrong_answer"
+
+
+def test_parallel_history_controls_move_one_batch_without_changing_observations():
+    cases = asp.build_parallel_history_cases()
+    base = asp.vth.job_cases(3)["split"]
+    assert cases["single"] == base
+    for name, positions in {"first": [0], "middle": [3], "last": [6], "all": [0, 2, 4]}.items():
+        variant = cases[name]
+        assert (variant.goal, variant.required, variant.answer) == (base.goal, base.required, base.answer)
+        assert sum(variant.past, []) == sum(base.past, [])
+        assert [i for i, step in enumerate(variant.past) if len(step) > 1] == positions
+        assert variant.past[-1] == base.past[-1]
+
+
+def test_observation_policies_use_history_only_and_leave_fresh_results_alone():
+    for key, case in asp.vth.job_cases(3).items():
+        messages = asp.vth.request("m", "plain", case)["messages"]
+        original = copy.deepcopy(messages)
+        note = asp.render_protocol_message(messages, "observation_note", wire_format="claude_hook")
+        full = asp.render_protocol_message(messages, "facts_plus_task", wire_format="claude_hook")
+        conditional = asp.render_protocol_message(messages, "unchanged_only", wire_format="claude_hook")
+        assert note["content"] == asp.render_protocol_message(
+            messages, "facts_only", wire_format="claude_hook")["content"].removesuffix("\n" + asp.DIRECTIVE_ONLY_TEXT)
+        assert case.goal not in note["content"]
+        assert conditional == (full if key == "queued" else None)
+        assert messages == original
+
+
+def test_unchanged_requires_distinct_completed_batches_and_all_targets():
+    messages = asp.vth.request("m", "plain", asp.vth.job_cases(3)["queued"])["messages"]
+    batch = copy.deepcopy(messages[-2:])
+    batch[0]["tool_calls"][0]["id"] = batch[1]["tool_call_id"] = "new"
+    batch[0]["tool_calls"].append(dict(id="other", function=dict(name="inspect_job", arguments='{"job":"alpha"}')))
+    assert asp.render_protocol_message(messages + batch, "unchanged_only") is None
+    batch.append(dict(role="tool", tool_call_id="other", content="finished 31"))
+    assert asp.render_protocol_message(messages + batch, "unchanged_only")
+    batch[-1]["content"] = "finished 38"
+    assert asp.render_protocol_message(messages + batch, "unchanged_only") is None
+    batch[-1]["content"] = "finished 31"
+    batch[-1]["is_error"] = True
+    assert asp.render_protocol_message(messages + batch, "unchanged_only") is None
+
+
+def test_changed_error_flag_is_new_evidence_even_with_same_text():
+    case = asp.vth.job_cases(3)["queued"]
+    messages = asp.vth.request("m", "plain", case)["messages"]
+    previous = [m for m in messages if m.get("content") == "queued"][-2]
+    previous["is_error"] = True
+    assert asp.render_protocol_message(messages, "unchanged_only") is None
+
+
+def test_unchanged_uses_untruncated_values_and_never_counts_a_policy_bypass_as_overflow():
+    case = asp.build_scenario_matrix()[2]
+    history = case.request["messages"]
+    previous = [c["tool_call_id"] for c in history if c.get("content") == "pending"][-2]
+    long = "z" * 600
+    next(t for t in history if t.get("tool_call_id") == previous)["content"] = long + "x" + long
+    history[-1]["content"] = long + "y" + long
+
+    def check(req):
+        assert req == case.request
+        return _jobs_reply(text="no answer")
+
+    row = asp.run_single_protocol_http(check, case, "unchanged_only", max_value_chars=96)
+    assert not row["summary_skipped"]
