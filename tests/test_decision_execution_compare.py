@@ -316,3 +316,101 @@ def test_cli_build_stage1_emits_valid_json(tmp_path):
     pa = kimi_chat.Prompt(ByteTok(), dec.build_group_a_execute_request(sc.request, valid_dec))
     pb = kimi_chat.Prompt(ByteTok(), dec.build_group_b_execute_request(sc.request, valid_dec))
     assert len(pb.ids) < len(pa.ids) // 2  # Group B isolated context is drastically smaller than Group A!
+
+
+def _result(content, *, finish="stop", calls=(), reasoning="", count=19):
+    msg = dict(role="assistant", content=content, tool_calls=list(calls), reasoning_content=reasoning)
+    return dict(choices=[dict(message=msg, finish_reason=finish)],
+                usage=dict(prompt_tokens=80, completion_tokens=count))
+
+
+def test_shared_plan_does_not_hide_different_visible_histories():
+    case = vth.job_cases(3)["queued"]
+    seen = []
+
+    def post(req):
+        if req.get("tool_choice") == "none":
+            seen.append(req["messages"][-3]["reasoning_content"])
+            if req["messages"][-2]["content"] == "queued":
+                return _result('{"status":"action_required","answer":null,"calls":'
+                               '[{"name":"inspect_job","arguments":{"job":"delta"}}]}', reasoning="decision")
+            return _result('{"status":"completed","answer":"73","calls":[]}')
+        label = "full" if len(req["messages"]) > 2 else "isolated"
+        return _result(None, finish="tool_calls", reasoning=label,
+                       calls=[dict(id=label, type="function", function=dict(
+                           name="inspect_job", arguments='{"job":"delta"}'))])
+
+    group = dec.replay_workflow_abc(post, "m", case)
+    assert seen == [case.decision, "full", "isolated", "decision"]
+    assert group["unique_stage1_calls"] == 4
+    for arm in group["arms"].values():
+        assert arm["passed"] and all(x["decision_passed"] for x in arm["turns"])
+
+
+def test_history_key_preserves_the_order_of_tool_arguments():
+    def key(args):
+        return dec._history_cache_key([dict(role="assistant", tool_calls=[
+            dict(id="x", function=dict(name="pair", arguments=args))])])
+    assert key('{"x":1,"y":2}') != key('{"y":2,"x":1}')
+
+
+def test_plan_fidelity_preserves_order_even_if_parallel_task_accepts_a_permutation():
+    sc = next(s for s in asp.build_scenario_matrix() if s.scenario_id == "parallel_c03")
+    calls = [["get_reading", {"station": i}] for i in (7, 8)]
+    d = dec.ValidatedDecision(ok=True, status="action_required", calls=calls)
+    assert asp.classify_failure(sc, calls[::-1], "", "tool_calls") is None
+    assert not dec.execution_matches_decision(d, calls[::-1], "", "tool_calls")
+    assert not dec.execution_matches_decision(d, calls, "also query", "tool_calls")
+
+
+@pytest.mark.parametrize("text", [
+    '{"status":"completed","answer":"1","answer":"2","calls":[]}',
+    '{"status":"action_required","answer":null,"calls":[{"name":"f","arguments":{"n":1e999}}]}',
+])
+def test_stage1_rejects_ambiguous_and_nonfinite_json(text):
+    tools = [dict(function=dict(name="f", parameters=dict(type="object")))]
+    assert not dec.validate_structured_decision(text, finish_reason="stop", tools=tools).ok
+
+
+def test_bad_stage2_is_a_failed_turn_and_other_arms_still_run():
+    def post(req):
+        if req.get("tool_choice") == "none":
+            if req["messages"][-2]["content"] == "queued":
+                return _result('{"status":"action_required","answer":null,"calls":'
+                               '[{"name":"inspect_job","arguments":{"job":"delta"}}]}')
+            return _result('{"status":"completed","answer":"73","calls":[]}')
+        return _result(None, finish="tool_calls", calls=[
+            dict(id="x", function=dict(name="inspect_job", arguments="{"))])
+
+    result = dec.replay_workflow_abc(post, "m", vth.job_cases(3)["queued"])
+    a, b, c = [result["arms"][arm] for arm in dec.EXECUTION_ARMS]
+    assert not a["passed"] and not b["passed"] and c["passed"]
+    assert "error" in a["turns"][0] and a["stage2_completion_tokens"] == 19
+
+
+def test_multi_step_report_compares_closing_and_parallel_against_raw_independently():
+    cases = vth.job_cases(3)
+    selected = {k: cases[k] for k in ("finished 73", "split")}
+
+    def post(req):
+        if req["messages"][-2]["content"] == "split" and req.get("tool_choice") == "none":
+            return _result('{"status":"action_required","answer":null,"calls":'
+                           '[{"name":"inspect_job","arguments":{"job":"east"}},'
+                           '{"name":"inspect_job","arguments":{"job":"west"}}]}', count=20)
+        if req.get("tool_choice") == "none":
+            return _result('{"status":"completed","answer":"73","calls":[]}', count=46)
+        return _result(None, finish="tool_calls", calls=[dict(id="a", type="function",
+                       function=dict(name="inspect_job", arguments='{"job":"east"}'))])
+
+    raw = {
+        "finished 73": dict(passed=True, turns=[dict(passed=True, generated=23, wall=2)]),
+        "split": dict(passed=False, turns=[dict(passed=False, generated=58, wall=5)]),
+    }
+    results = {name: dec.replay_workflow_abc(post, "m", case) for name, case in selected.items()}
+    report = dec.summarize_workflows(selected, results, raw)
+    a, b, c = [report[k] for k in dec.EXECUTION_ARMS]
+    assert c["passed"] == 2 and c["stage2_calls"] == 0 and c["decision_accuracy"] == 1
+    assert c["closing_token_ratio_vs_raw"] == 2 and c["parallel_complete_rate"] == 1
+    assert a["parallel_complete_rate"] == b["parallel_complete_rate"] == 0
+    assert c["gate"]["accepted"] and c["closing_ratios"] == {"finished 73": 2.0}
+    assert c["wall_ratio_vs_raw"] == round(c["total_wall_s"] / 7, 4)

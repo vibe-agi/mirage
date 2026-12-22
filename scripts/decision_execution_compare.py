@@ -98,6 +98,20 @@ def _reject_constant(value: str) -> None:
     raise ValueError(f"non-finite JSON constant: {value}")
 
 
+def _finite_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        _reject_constant(value)
+    return number
+
+
+def _unique_keys(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return obj
+
+
 def _matches_json_type(value: Any, expected: str | Sequence[str]) -> bool:
     if isinstance(expected, list):
         return any(_matches_json_type(value, t) for t in expected)
@@ -108,7 +122,7 @@ def _matches_json_type(value: Any, expected: str | Sequence[str]) -> bool:
     if expected == "integer":
         return type(value) is int
     if expected == "number":
-        return type(value) in (int, float) and math.isfinite(value)
+        return type(value) is int or (type(value) is float and math.isfinite(value))
     if expected == "string":
         return type(value) is str
     if expected == "array":
@@ -159,8 +173,9 @@ def validate_structured_decision(
         return ValidatedDecision(ok=False, error_kind="incomplete_plan", error_detail="empty decision content")
 
     try:
-        parsed = json.loads(raw_text.strip(), parse_constant=_reject_constant)
-    except (ValueError, TypeError) as exc:
+        parsed = json.loads(raw_text, parse_constant=_reject_constant, parse_float=_finite_float,
+                            object_pairs_hook=_unique_keys)
+    except (ValueError, TypeError, RecursionError) as exc:
         return ValidatedDecision(ok=False, error_kind="invalid_decision_json", error_detail=str(exc))
 
     if not isinstance(parsed, dict) or set(parsed) != {"status", "answer", "calls"}:
@@ -323,13 +338,6 @@ def build_group_b_execute_request(base_request: dict[str, Any], decision: Valida
     return req
 
 
-def _canonical_call_multiset(calls: Sequence[Sequence[Any]]) -> list[tuple[str, str]]:
-    return sorted(
-        (str(name), json.dumps(args, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
-        for name, args in calls
-    )
-
-
 def execution_matches_decision(
     decision: ValidatedDecision,
     actions: Sequence[Sequence[Any]],
@@ -340,7 +348,12 @@ def execution_matches_decision(
         return False
     if decision.status == "completed":
         return not actions and finish == "stop" and text.strip() == (decision.answer or "").strip()
-    return finish == "tool_calls" and _canonical_call_multiset(actions) == _canonical_call_multiset(decision.calls)
+    # Task grading may allow reordered parallel calls. A faithful serializer
+    # must also preserve the order of the plan, argument types, and no prose.
+    return (
+        finish == "tool_calls" and not text.strip()
+        and json.dumps(actions, sort_keys=True) == json.dumps(decision.calls, sort_keys=True)
+    )
 
 
 def _run_stage1(
@@ -355,7 +368,6 @@ def _run_stage1(
     t0 = time.monotonic()
     try:
         doc = post(req)
-        wall = round(time.monotonic() - t0, 4)
         choice = doc["choices"][0]
         usage = doc["usage"]
         msg = choice["message"]
@@ -377,7 +389,7 @@ def _run_stage1(
             "prompt_tokens": usage["prompt_tokens"],
             "cached_tokens": usage.get("prompt_tokens_details", {}).get("cached_tokens"),
             "completion_tokens": usage["completion_tokens"],
-            "wall_s": wall,
+            "wall_s": round(time.monotonic() - t0, 4),
             "error": None,
         }
     except (KeyError, ValueError, RuntimeError, IndexError, TypeError, OSError, http.client.HTTPException) as exc:
@@ -532,25 +544,40 @@ def run_scenario_abc(
 
 
 def _history_cache_key(messages: Sequence[dict[str, Any]]) -> str:
-    """Canonical key ignoring random call IDs so identical logical histories share Stage-1 calls."""
+    """Normalize random IDs without merging distinct model-visible histories."""
     id_map: dict[str, str] = {}
-    normalized = []
-    for m in messages:
-        role = m.get("role")
-        entry: dict[str, Any] = {"role": role, "content": m.get("content")}
-        if m.get("tool_calls"):
-            calls = []
-            for c in m["tool_calls"]:
-                cid = str(c.get("id") or "")
-                alias = id_map.setdefault(cid, f"id_{len(id_map)}")
-                fn = c.get("function") or {}
-                calls.append({"id": alias, "name": fn.get("name"), "arguments": asp._canonical_args_str(fn.get("arguments"))})
-            entry["tool_calls"] = calls
-        if role == "tool":
+    normalized = copy.deepcopy(messages)
+    for m in normalized:
+        if m.get("role") == "assistant" and not m.get("content"):
+            m["content"] = ""
+        for c in m.get("tool_calls") or []:
+            cid = c["id"]
+            c["id"] = id_map.setdefault(cid, f"id_{len(id_map)}")
+            # Kimi renders arguments in input order, retaining number spelling.
+            # Whitespace around the single string in a fixture is immaterial.
+            fn = c["function"]
+            args = fn.get("arguments")
+            if isinstance(args, str):
+                try:
+                    obj = json.loads(args, object_pairs_hook=_unique_keys)
+                except ValueError:
+                    continue
+                if isinstance(obj, dict) and all(isinstance(v, str) for v in obj.values()):
+                    fn["arguments"] = obj
+        if m.get("role") == "tool":
             cid = str(m.get("tool_call_id") or "")
-            entry["tool_call_id"] = id_map.get(cid, cid)
-        normalized.append(entry)
-    return json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            m["tool_call_id"] = id_map.get(cid, cid)
+    return json.dumps(normalized, ensure_ascii=False, separators=(",", ":"))
+
+
+def _decision_passes_step(decision, case, step):
+    if not decision.ok:
+        return False
+    if not step:
+        return decision.status == "completed" and decision.answer == case.answer
+    expected = [[name, {case.tools[name][0]: value}] for name, value, _ in step]
+    return (decision.status == "action_required"
+            and sorted(map(json.dumps, decision.calls)) == sorted(map(json.dumps, expected)))
 
 
 def replay_workflow_abc(
@@ -589,6 +616,7 @@ def replay_workflow_abc(
                 stage1_cache[key] = _run_stage1(
                     post, cur_req, use_response_format=use_response_format, controls=controls
                 )
+                stage1_cache[key]["index"] = len(stage1_cache)
             s1 = stage1_cache[key]
             decision: ValidatedDecision = s1["validated"]
             stage1_toks += s1["completion_tokens"]
@@ -598,6 +626,11 @@ def replay_workflow_abc(
                 "passed": False,
                 "decision_ok": decision.ok,
                 "decision_status": decision.status,
+                "decision_passed": _decision_passes_step(decision, case, step),
+                "decision_calls": decision.calls,
+                "decision_answer": decision.answer,
+                "parallel_required": len(step) > 1,
+                "stage1_index": s1["index"],
                 "stage1_tokens": s1["completion_tokens"],
                 "stage2_tokens": 0,
                 "execution_matches_decision": False,
@@ -609,11 +642,13 @@ def replay_workflow_abc(
                 break
 
             if decision.status == "completed" or arm == "C_deterministic_serialize":
+                t2 = time.monotonic()
                 msg, finish = serialize_decision_to_message(
                     decision, seen_ids=seen, reasoning_content=s1["reasoning_content"]
                 )
                 actions = vi.canonical_call(msg)
                 text = msg.get("content") or ""
+                stage2_wall += time.monotonic() - t2
             else:
                 s2_req = dict(
                     build_group_a_execute_request(cur_req, decision)
@@ -622,24 +657,22 @@ def replay_workflow_abc(
                     **controls,
                 )
                 t2 = time.monotonic()
+                stage2_calls += 1
                 try:
                     doc2 = post(s2_req)
+                    choice2 = doc2["choices"][0]
+                    usage2 = doc2["usage"]
+                    stage2_toks += usage2["completion_tokens"]
+                    turn["stage2_tokens"] = usage2["completion_tokens"]
+                    msg = choice2["message"]
+                    finish = choice2.get("finish_reason")
+                    actions = vi.canonical_call(msg)
+                    text = msg.get("content") or ""
                 except (KeyError, ValueError, RuntimeError, IndexError, TypeError, OSError, http.client.HTTPException) as exc:
-                    stage2_wall += round(time.monotonic() - t2, 4)
-                    stage2_calls += 1
                     turn["error"] = f"{type(exc).__name__}: {exc}"
                     break
-                w2 = round(time.monotonic() - t2, 4)
-                stage2_wall += w2
-                stage2_calls += 1
-                choice2 = doc2["choices"][0]
-                usage2 = doc2["usage"]
-                stage2_toks += usage2["completion_tokens"]
-                turn["stage2_tokens"] = usage2["completion_tokens"]
-                msg = choice2["message"]
-                finish = choice2.get("finish_reason")
-                actions = vi.canonical_call(msg)
-                text = msg.get("content") or ""
+                finally:
+                    stage2_wall += time.monotonic() - t2
 
             turn["calls"] = actions
             turn["text"] = text
@@ -708,6 +741,7 @@ def summarize_abc_comparison(
     parallel_items = [r for r in abc_results if r["category"] == "parallel"]
     completed_items = [r for r in abc_results if r["category"] == "task_completed"]
 
+    raw_wall = sum(float(r.get("wall_s") or 0) for r in raw_rows or [])
     raw_completed_tokens = None
     if raw_rows:
         raw_comp = [r for r in raw_rows if r.get("category") == "task_completed"]
@@ -735,6 +769,8 @@ def summarize_abc_comparison(
             "parallel_complete_rate": round(par_passed / len(parallel_items), 4) if parallel_items else None,
             "closing_output_tokens": closing_tokens,
             "closing_token_ratio_vs_raw": closing_ratio,
+            "wall_ratio_vs_raw": (round(sum(r["total_wall_s"] for r in rows) / raw_wall, 4)
+                                  if raw_wall else None),
             "stage1_completion_tokens": sum(int(r["stage1_completion_tokens"]) for r in rows),
             "stage2_completion_tokens": sum(int(r["stage2_completion_tokens"]) for r in rows),
             "total_completion_tokens": sum(int(r["total_completion_tokens"]) for r in rows),
@@ -752,6 +788,44 @@ def summarize_abc_comparison(
         "raw_closing_output_tokens": raw_completed_tokens,
         "arms": arms_summary,
     }
+
+
+def summarize_workflows(cases, results, raw):
+    """Charge each arm its own decision cost, including plans shared with another arm."""
+    if not cases or set(cases) != set(results) or set(cases) != set(raw):
+        raise ValueError("expected paired raw and A/B/C results for every workflow")
+    raw_wall = sum(t.get("wall", 0) for r in raw.values() for t in r["turns"])
+    terminal = [name for name, case in cases.items() if not case.required]
+    baseline = {name: sum(t.get("generated", 0) for t in raw[name]["turns"]) for name in terminal}
+    parallel = [(n, i) for n, case in cases.items() for i, step in enumerate(case.required) if len(step) > 1]
+    summary = {}
+    for arm in EXECUTION_ARMS:
+        group = {name: r["arms"][arm] for name, r in results.items()}
+        turns = [t for r in group.values() for t in r["turns"]]
+        actions = [t for t in turns if t["decision_ok"] and t["decision_status"] == "action_required"]
+        closing = {name: group[name]["total_completion_tokens"] for name in terminal}
+        wall = sum(r["total_wall_s"] for r in group.values())
+        # A missed prerequisite cannot shrink the denominator of the parallel measure.
+        together = sum(i < len(group[n]["turns"]) and group[n]["turns"][i]["passed"] for n, i in parallel)
+        summary[arm] = {
+            "passed": sum(r["passed"] for r in group.values()),
+            "total": len(group),
+            "decision_accuracy": round(sum(t["decision_passed"] for t in turns) / len(turns), 4),
+            "execution_consistency": (round(sum(t["execution_matches_decision"] for t in actions) / len(actions), 4)
+                                      if actions else None),
+            "parallel_complete_rate": round(together / len(parallel), 4) if parallel else None,
+            "closing_output_tokens": sum(closing.values()),
+            "closing_ratios": {n: round(v / baseline[n], 4) if baseline[n] else None for n, v in closing.items()},
+            "closing_token_ratio_vs_raw": (round(sum(closing.values()) / sum(baseline.values()), 4)
+                                           if baseline and all(baseline.values()) else None),
+            "wall_ratio_vs_raw": round(wall / raw_wall, 4) if raw_wall else None,
+            "gate": asp.evaluate_workflow_gate(raw, group),
+            **{metric: sum(r[metric] for r in group.values()) for metric in (
+                "stage1_completion_tokens", "stage2_completion_tokens", "total_completion_tokens",
+                "stage1_wall_s", "stage2_wall_s", "total_wall_s", "stage2_calls",
+            )},
+        }
+    return summary
 
 
 def _make_http_post(base_url: str, key_file: Path | None, ap: argparse.ArgumentParser) -> Callable[[dict[str, Any]], dict[str, Any]]:
@@ -864,38 +938,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             "parallel_history": asp.build_parallel_history_cases,
         }
         cases = suite_map[args.suite]()
+        raw = {name: asp.replay_workflow_case(post, args.model, "raw", case, controls=controls)
+               for name, case in cases.items()}
         per_case = {
             cname: replay_workflow_abc(post, args.model, case, use_response_format=use_rf, controls=controls)
             for cname, case in cases.items()
         }
-        arm_totals = {}
-        for arm in EXECUTION_ARMS:
-            action_turns = [
-                t
-                for r in per_case.values()
-                for t in r["arms"][arm]["turns"]
-                if t.get("decision_ok") and t.get("decision_status") == "action_required"
-            ]
-            closing_toks = sum(
-                r["arms"][arm]["total_completion_tokens"]
-                for cname, r in per_case.items()
-                if not cases[cname].required
-            )
-            arm_totals[arm] = {
-                "passed": sum(1 for r in per_case.values() if r["arms"][arm]["passed"]),
-                "total": len(per_case),
-                "execution_consistency": (
-                    round(sum(1 for t in action_turns if t.get("execution_matches_decision")) / len(action_turns), 4)
-                    if action_turns
-                    else None
-                ),
-                "closing_output_tokens": closing_toks,
-                "stage1_completion_tokens": sum(r["arms"][arm]["stage1_completion_tokens"] for r in per_case.values()),
-                "stage2_completion_tokens": sum(r["arms"][arm]["stage2_completion_tokens"] for r in per_case.values()),
-                "total_completion_tokens": sum(r["arms"][arm]["total_completion_tokens"] for r in per_case.values()),
-                "total_wall_s": round(sum(r["arms"][arm]["total_wall_s"] for r in per_case.values()), 4),
-                "stage2_calls": sum(r["arms"][arm]["stage2_calls"] for r in per_case.values()),
-            }
+        arm_totals = summarize_workflows(cases, per_case, raw)
         report = {
             "model": args.model,
             "suite": args.suite,
@@ -903,6 +952,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "use_response_format": use_rf,
             "summary": arm_totals,
             "cases": per_case,
+            "raw": raw,
         }
 
     payload = json.dumps(report, ensure_ascii=False, allow_nan=False)
