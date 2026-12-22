@@ -34,6 +34,22 @@ REVISIT = (
     "Use the latest results to continue the current task. If complete, answer now. "
     "Otherwise address the missing part or report the blocker. Keep polling if the task requires it."
 )
+STATE_SUMMARY_HEADERS = (
+    "[Current Task State]",
+    "[Observed Tool Facts]",
+    "[Latest Observation]",
+    "[Current Task]",
+    "[Structured Progress Ledger]",
+)
+
+
+def _is_passive_state_summary(content):
+    if not isinstance(content, list) or not content:
+        return False
+    return all(
+        isinstance(item, str) and item.lstrip().startswith(STATE_SUMMARY_HEADERS)
+        for item in content
+    )
 
 
 def _tail(path):
@@ -55,8 +71,11 @@ def _steps(rows, prompt):
         if row.get("type") == "attachment":
             a = row.get("attachment") or {}
             if a.get("type") == "hook_additional_context":
-                if groups and a.get("hookEvent") == "PostToolBatch" and REVISIT in (a.get("content") or []):
+                content = a.get("content") or []
+                if groups and a.get("hookEvent") == "PostToolBatch" and REVISIT in content:
                     groups[-1]["notified"] = True
+                elif a.get("hookEvent") == "PostToolBatch" and _is_passive_state_summary(content):
+                    pass
                 else:
                     groups.clear()
             continue

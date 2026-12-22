@@ -165,3 +165,55 @@ def test_changing_polls_and_silent_batches_are_not_stalls(tmp_path):
             calls = step(rows, ("a", "b"), decision="" if why == "silent" else str(i) if why == "decision" else "read",
                          result=f"running {i}" if why == "poll" else "ok")
             assert not feedback(tmp_path / "log", rows, calls)
+
+
+@pytest.mark.parametrize("header", [
+    "[Current Task State]",
+    "[Observed Tool Facts]",
+    "[Latest Observation]",
+    "[Current Task]",
+    "[Structured Progress Ledger]",
+])
+def test_passive_state_summary_on_every_batch_preserves_revisit_and_pause(tmp_path, header):
+    # Reproduces Codex's compatibility hazard: a passive PostToolBatch state summary
+    # delivered after every batch must NOT wipe `_steps()` history or blind REVISIT/STALLED.
+    rows = []
+    plan = [("a", "b"), ("c",)]
+    for tools in (plan * 3)[:-1]:
+        calls = step(rows, tools)
+        assert not feedback(tmp_path / "log", rows, calls)
+        delivered(rows, f"{header}\nMost recent observation: ok")
+    calls = step(rows, plan[-1])
+    notice = feedback(tmp_path / "log", rows, calls)
+    assert notice and notice["hookSpecificOutput"]["additionalContext"] == hook["REVISIT"]
+    delivered(rows, notice["hookSpecificOutput"]["additionalContext"])
+    for tools in (plan * 2)[:-1]:
+        calls = step(rows, tools)
+        assert not feedback(tmp_path / "log", rows, calls)
+        delivered(rows, f"{header}\nMost recent observation: ok")
+    calls = step(rows, plan[-1])
+    paused = feedback(tmp_path / "log", rows, calls)
+    assert paused and paused["continue"] is False
+
+
+def test_unknown_hook_context_and_non_batch_events_still_clear_groups(tmp_path):
+    # Preserve existing conservative clearing for arbitrary/untagged hook attachments.
+    rows = []
+    plan = [("a", "b"), ("c",)]
+    for tools in plan * 2:
+        step(rows, tools)
+    delivered(rows, "Custom third-party intervention notice")
+    calls = step(rows, plan[0])
+    assert not feedback(tmp_path / "log", rows, calls)
+
+    # A PreToolUse attachment carrying a state-summary header must still clear groups.
+    rows2 = []
+    for tools in plan * 2:
+        step(rows2, tools)
+    rows2.append(dict(type="attachment", attachment=dict(
+        type="hook_additional_context", hookEvent="PreToolUse",
+        content=["[Observed Tool Facts]\nnot a batch summary"], toolUseID="pre-1",
+    )))
+    step(rows2, plan[0])
+    calls2 = step(rows2, plan[1])
+    assert not feedback(tmp_path / "log", rows2, calls2)
