@@ -372,7 +372,7 @@ def test_claude_hook_wire_format_and_multi_turn_state_extraction_hygiene():
     injected = hook_req["messages"][-1]
     assert injected["role"] == "system"
     assert injected["content"].startswith(asp.CLAUDE_HOOK_PREFIX)
-    assert "[Observed Tool Facts]" in injected["content"]
+    assert injected["content"].startswith(asp.CLAUDE_HOOK_PREFIX + asp.FACTOR_HEADER + "\n")
 
     # Subsequent turn extraction must ignore prior injected system hook messages without polluting facts or task.
     next_msgs = hook_req["messages"] + [
@@ -532,3 +532,100 @@ def test_unseen_multistep_workflows_and_verify_tool_history_regression_replay():
     assert "Active task: Verify core services auth" in turn2_summary
     assert "check_service" in turn2_summary  # earlier facts preserved across user-role summaries!
 
+
+def test_factor_views_share_instructions_and_full_reference():
+    case = asp.build_scenario_matrix()[2]
+    bodies = {a: asp.apply_protocol(case, a)["messages"][-1]["content"].splitlines()
+              for a in asp.FACTOR_ARMS[1:]}
+    assert len({b[0] for b in bodies.values()}) == 1
+    assert len({b[-1] for b in bodies.values()}) == 1
+    full = bodies["facts_plus_task"]
+    assert bodies["directive_only"] == [full[0], full[-1]]
+    assert bodies["task_only"] == [full[0], *full[-2:]]
+    assert bodies["facts_only"] == full[:-2] + [full[-1]]
+    assert bodies["latest_obs_only"] == [full[0], full[-3], full[-1]]
+    assert asp.apply_protocol(case, "facts_plus_task") == asp.apply_protocol(case, "facts_state")
+
+
+def test_user_text_takes_precedence_even_with_a_summary_header():
+    messages = asp.build_scenario_matrix()[2].request["messages"]
+    for content in ("[Current Task] new project", asp.DIRECTIVE_ONLY_TEXT):
+        state = asp.extract_observable_state([*messages, dict(role="user", content=content)])
+        assert state["user_task"] == content and not state["facts"]
+
+
+@pytest.mark.parametrize("limit", [1, 8, 32, 40, 64, 160])
+def test_value_limit_includes_the_omission_marker(limit):
+    assert len(asp._truncate_value("a" * 900, limit)) <= limit
+
+
+@pytest.mark.parametrize("kind", ["parallel", "long_args", "long_task"])
+def test_large_summary_skips_whole_optional_message_without_losing_history(kind):
+    scenario = asp.build_scenario_matrix()[0]
+    history = scenario.request["messages"]
+    if kind == "long_task":
+        history[1]["content"] += "x" * 10000
+    else:
+        new_calls = [dict(id=str(i), type="function", function=dict(name="read",
+                     arguments=json.dumps({"path": str(i) + ("a"*10000 if kind=="long_args" else "")})))
+                     for i in range(100 if kind=="parallel" else 1)]
+        history.append(dict(role="assistant", tool_calls=new_calls, content=None))
+        history.extend(dict(role="tool", tool_call_id=c["id"], content="observed") for c in new_calls)
+    original = copy.deepcopy(scenario.request)
+    req = asp.apply_protocol(scenario, "facts_plus_task", wire_format="claude_hook",
+                             max_facts=16, max_value_chars=160)
+    assert req == original
+    assert scenario.request == original
+    if kind != "long_task":
+        assert asp.apply_protocol(scenario,"latest_obs_only", max_facts=16, max_value_chars=160) == original
+
+    def answer(req):
+        assert req == original
+        return {"choices": [{"message": {"tool_calls": [{"function": {
+            "name": "get_reading", "arguments": '{"station": 5}'}}]},
+            "finish_reason": "tool_calls"}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 12}}
+
+    raw = asp.run_single_protocol_http(answer, scenario, "raw")
+    candidate = asp.run_single_protocol_http(
+        answer, scenario, "facts_plus_task", wire_format="claude_hook", max_facts=16, max_value_chars=160
+    )
+    assert candidate["passed"] and candidate["summary_skipped"]
+    gate = asp.evaluate_protocol_gate([raw], [candidate])
+    assert not gate["accepted"] and "summary_skipped" in gate["rejection_reasons"]
+
+
+def test_budget_keeps_complete_latest_batch_before_older_table_entries():
+    h = [dict(role="user", content="Check the latest jobs.")]
+    for i in range(24):
+        key = str(i)
+        call = dict(id=key, function=dict(name="query",
+                    arguments=json.dumps({"target": f"job-{i}" + ("z"*200)})))
+        h.extend([dict(role="assistant", tool_calls=[call]),
+                  dict(role="tool", tool_call_id=key, content="x"*160)])
+    msg = asp.render_protocol_message(h, "facts_plus_task", wire_format="claude_hook",
+                                      max_facts=16, max_value_chars=160)
+    assert msg is not None
+    assert len(msg["content"]) <= asp.MAX_VIEW_CHARS
+    assert "earlier observed targets omitted" in msg["content"]
+    assert "job-23" in msg["content"] and "job-0z" not in msg["content"]
+
+
+def test_workflow_gate_uses_whole_task_and_rejects_moved_errors():
+    success = {"passed": True, "turns": [{"passed": True}, {"passed": True}]}
+    failure = {"passed": False, "turns": [{"passed": True}, {"passed": False}]}
+    raw = {"retry": success, "wait": failure}
+    fixed = {"retry": success, "wait": success}
+    assert asp.evaluate_workflow_gate(raw, fixed)["accepted"]
+    moved = asp.evaluate_workflow_gate(raw, {"retry": failure, "wait": success})
+    assert not moved["accepted"] and moved["regressions"] == ["retry"]
+    for incomplete in (
+        {"passed": False, "turns": [{"passed": False, "error": "timeout"}]},
+        {"passed": True, "turns": [{"passed": True, "summary_skipped": True}]},
+        {"passed": True, "turns": [{"passed": False}]},
+        {"passed": True, "turns": []},
+    ):
+        gate = asp.evaluate_workflow_gate(raw, dict(fixed, wait=incomplete))
+        assert not gate["accepted"] and gate["incomplete"] == ["wait"]
+    with pytest.raises(ValueError):
+        asp.evaluate_workflow_gate(raw, {"retry": success})
