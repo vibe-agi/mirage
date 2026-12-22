@@ -220,8 +220,9 @@ int main(int argc, char** argv) {
     return 2;
   }
 
-  // Verify env parser contract.
-  if (mirage::k31::v2::parse_kda_wy_mode(nullptr) != KdaWyMode::kBf16 ||
+  // Only an explicit test argument may run the unsynchronized negative control.
+  if (mirage::k31::v2::kda_wy_mode() == KdaWyMode::kBf16 ||
+      mirage::k31::v2::parse_kda_wy_mode(nullptr) != KdaWyMode::kBf16 ||
       mirage::k31::v2::parse_kda_wy_mode("bf16") != KdaWyMode::kBf16 ||
       mirage::k31::v2::parse_kda_wy_mode("bf16_sync") != KdaWyMode::kBf16Sync ||
       mirage::k31::v2::parse_kda_wy_mode("tf32") != KdaWyMode::kTf32 ||

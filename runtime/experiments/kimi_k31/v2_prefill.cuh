@@ -939,7 +939,7 @@ k_wy_kda_prep_v6(const BF* __restrict__ cq, const BF* __restrict__ ck, const BF*
   }
 }
 
-template <bool FixSync = false>
+template <bool FixSync>
 __global__ void __launch_bounds__(128)
 k_wy_kda_scan_v6_bf16(const BF* __restrict__ W_all, const BF* __restrict__ U_all,
                       const BF* __restrict__ Q_all, const BF* __restrict__ K_all,
@@ -1627,8 +1627,8 @@ k_prefill_kda_seq_fp32(const BF* __restrict__ cq, const BF* __restrict__ ck, con
 }
 
 enum class KdaWyMode : int {
-  kBf16 = 0,      // Current production default (unchanged)
-  kBf16Sync = 1,  // BF16 scan with the 2 missing s_A __syncthreads() barriers added
+  kBf16 = 0,      // Unsynchronized negative control for the standalone CUDA test only
+  kBf16Sync = 1,  // Serving BF16 scan, with barriers before reusing s_A
   kTf32 = 2,      // FP32 matrices/state + TF32 Tensor Core WY-32 scan
   kFp32 = 3,      // Sequential exact FP32 recurrence (zero WY chunking)
 };
@@ -1643,7 +1643,9 @@ inline KdaWyMode parse_kda_wy_mode(const char* env) {
 
 inline KdaWyMode kda_wy_mode() {
   static const KdaWyMode mode = parse_kda_wy_mode(std::getenv("MIRAGE_K31_KDA_WY_PREC"));
-  return mode;
+  // The worker must synchronize both W -> Q and M -> K, including when
+  // an existing deployment explicitly requests the "bf16" precision.
+  return mode == KdaWyMode::kBf16 ? KdaWyMode::kBf16Sync : mode;
 }
 
 inline void ensure_wy_smem_attr() {}

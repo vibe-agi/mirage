@@ -286,10 +286,13 @@ def test_kda_four_mode_switch_and_layer_tap_static_contracts():
     prefill = (root / "v2_prefill.cuh").read_text(encoding="utf-8")
     v2 = (root / "k31_v2.cu").read_text(encoding="utf-8")
 
-    # 4 modes present and default remains unchanged production bf16.
+    # The test parser keeps the negative control. Serving must resolve BF16
+    # to the synchronized implementation even when explicitly configured.
     for tok in ("kBf16", "kBf16Sync", "kTf32", "kFp32", "MIRAGE_K31_KDA_WY_PREC", "k_prefill_kda_seq_fp32"):
         assert tok in prefill
     assert 'if (!env || !env[0] || std::strcmp(env, "bf16") == 0) return KdaWyMode::kBf16;' in prefill
+    assert "return mode == KdaWyMode::kBf16 ? KdaWyMode::kBf16Sync : mode;" in prefill
+    assert "KdaWyMode mode = kda_wy_mode()" in prefill
     # Both missing s_A __syncthreads() barriers isolated behind FixSync template parameter.
     assert "if constexpr (FixSync) __syncthreads();\n    load_mat32x128_h(Q);" in prefill
     assert "if constexpr (FixSync) __syncthreads();\n    load_mat32x128_h(K);" in prefill
