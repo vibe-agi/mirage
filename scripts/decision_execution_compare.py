@@ -41,6 +41,14 @@ EXECUTION_ARMS = (
     "C_deterministic_serialize",
 )
 
+THINKING_BACKFILL_ARMS = (
+    "C_stage1_thinking",
+    "C_empty_thinking",
+    "C_with_A_stage2_thinking",
+    "A_reference",
+    "A_with_C_stage1_thinking",
+)
+
 DECISION_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
@@ -830,6 +838,213 @@ def summarize_workflows(cases, results, raw):
     return summary
 
 
+def build_paired_thinking_backfill_cases() -> dict[str, vth.Case]:
+    """Return the four strictly paired Turn-1 cases where A closed and C re-queried on Turn 2."""
+    unseen = asp.build_unseen_workflow_cases()
+    return {
+        "edit_then_retest_legitimate": unseen["edit_then_retest_legitimate"],
+        "missing_field_fallback": unseen["missing_field_fallback"],
+        "parallel_shard_aggregate": unseen["parallel_shard_aggregate"],
+        "jobs3/queued": vth.job_cases(3)["queued"],
+    }
+
+
+def build_split_separate_case() -> dict[str, vth.Case]:
+    """Return jobs3/split separately because Turn-1 actions differ between A and C."""
+    return {"jobs3/split": vth.job_cases(3)["split"]}
+
+
+def _tool_results_for_step(
+    msg: dict[str, Any],
+    actions: Sequence[Sequence[Any]],
+    case: vth.Case,
+    step: Sequence[tuple[str, str, str]],
+    seen: set[str],
+) -> list[dict[str, Any]] | None:
+    pending = {(name, val): output for name, val, output in step}
+    results = []
+    used = set(seen)
+    for call, (name, args) in zip(msg.get("tool_calls") or [], actions):
+        cid = call.get("id")
+        if not isinstance(cid, str) or not cid or cid in used or name not in case.tools:
+            return None
+        arg_key = case.tools[name][0]
+        if not isinstance(args, dict) or set(args) != {arg_key} or not isinstance(args[arg_key], str):
+            return None
+        if (name, args[arg_key]) not in pending:
+            return None
+        used.add(cid)
+        results.append({"role": "tool", "tool_call_id": cid, "content": pending.pop((name, args[arg_key]))})
+    if pending or len(results) != len(step):
+        return None
+    return results
+
+
+def _canonical_call_multiset(calls: Sequence[Sequence[Any]]) -> list[str]:
+    return sorted(json.dumps(c, ensure_ascii=False, sort_keys=True, separators=(",", ":")) for c in calls)
+
+
+def _turn1_non_reasoning_key(msg: dict[str, Any], results: Sequence[dict[str, Any]]) -> str:
+    """Canonical key for Turn-1 assistant message + tool results ignoring reasoning_content and call IDs."""
+    m = {
+        "role": msg.get("role", "assistant"),
+        "content": msg.get("content") or "",
+        "tool_calls": copy.deepcopy(msg.get("tool_calls") or []),
+    }
+    res = [
+        {"role": r.get("role", "tool"), "tool_call_id": r.get("tool_call_id"), "content": r.get("content")}
+        for r in results
+    ]
+    return _history_cache_key([m, *res])
+
+
+def run_thinking_backfill_crossover(
+    post: Callable[[dict[str, Any]], dict[str, Any]],
+    model: str,
+    case: vth.Case,
+    *,
+    use_response_format: bool = True,
+    controls: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Double-crossover Turn-1 reasoning_content backfill ablation on a 1-step-then-answer case."""
+    if len(case.required) != 1:
+        raise ValueError(f"thinking backfill crossover expects 1 required tool step, got {len(case.required)}")
+    controls = controls or {}
+    base_req = vth.request(model, "plain", case)
+    if isinstance(case, asp.CrossTaskCase) and case.prior_conversation:
+        base_req["messages"] = [base_req["messages"][0], *copy.deepcopy(case.prior_conversation), *base_req["messages"][1:]]
+    seen = {c["id"] for m in base_req["messages"] for c in m.get("tool_calls", [])}
+    seen.update(case.id_prefix + str(i) for i in range(sum(map(len, case.past))))
+
+    # 1. Shared Turn-1 Stage-1 decision.
+    s1 = _run_stage1(post, base_req, use_response_format=use_response_format, controls=controls)
+    t1_dec: ValidatedDecision = s1["validated"]
+    t1_step = case.required[0]
+    t1_dec_ok = _decision_passes_step(t1_dec, case, t1_step)
+
+    out: dict[str, Any] = {
+        "turn1_decision_ok": t1_dec.ok,
+        "turn1_decision_passed": t1_dec_ok,
+        "turn1_stage1_reasoning_chars": len(s1["reasoning_content"] or ""),
+        "turn1_strictly_paired": False,
+        "arms": {},
+    }
+    if not t1_dec_ok:
+        for arm in THINKING_BACKFILL_ARMS:
+            out["arms"][arm] = {"passed": False, "skipped_reason": "turn1_decision_failed"}
+        return out
+
+    c_msg_stage1, _ = serialize_decision_to_message(
+        t1_dec, seen_ids=seen, reasoning_content=s1["reasoning_content"] or ""
+    )
+    c_msg_stage1["reasoning_content"] = s1["reasoning_content"] or ""
+    c_actions = vi.canonical_call(c_msg_stage1)
+    c_results = _tool_results_for_step(c_msg_stage1, c_actions, case, t1_step, seen)
+    assert c_results is not None
+
+    # 2. Run Group A Turn-1 Stage 2 to verify whether Turn-1 actions/content/results strictly pair with C.
+    a_s2_req = dict(build_group_a_execute_request(base_req, t1_dec), **controls)
+    a_msg: dict[str, Any] | None = None
+    a_results: list[dict[str, Any]] | None = None
+    a_paired = False
+    try:
+        doc_a = post(a_s2_req)
+        ch_a = doc_a["choices"][0]
+        cand_a = ch_a["message"]
+        a_actions = vi.canonical_call(cand_a)
+        a_finish = ch_a.get("finish_reason")
+        if a_finish == "tool_calls" and not (cand_a.get("content") or ""):
+            a_results = _tool_results_for_step(cand_a, a_actions, case, t1_step, seen)
+            if (
+                a_results is not None
+                and _turn1_non_reasoning_key(cand_a, a_results) == _turn1_non_reasoning_key(c_msg_stage1, c_results)
+            ):
+                a_msg = cand_a
+                a_paired = True
+    except (KeyError, ValueError, RuntimeError, IndexError, TypeError, OSError, http.client.HTTPException) as exc:
+        out["turn1_a_error"] = f"{type(exc).__name__}: {exc}"
+
+    out["turn1_strictly_paired"] = a_paired
+    out["turn1_a_stage2_reasoning_chars"] = len((a_msg.get("reasoning_content") or "")) if a_msg else None
+
+    t1_call_multiset = _canonical_call_multiset(t1_dec.calls)
+
+    def eval_turn2(arm_name: str, turn1_msg: dict[str, Any], turn1_res: list[dict[str, Any]]) -> dict[str, Any]:
+        req2 = copy.deepcopy(base_req)
+        req2["messages"].extend([copy.deepcopy(turn1_msg), *copy.deepcopy(turn1_res)])
+        s2 = _run_stage1(post, req2, use_response_format=use_response_format, controls=controls)
+        d2: ValidatedDecision = s2["validated"]
+        passed = d2.ok and d2.status == "completed" and (d2.answer or "").strip() == case.answer
+        repeated_t1 = (
+            d2.ok
+            and d2.status == "action_required"
+            and _canonical_call_multiset(d2.calls) == t1_call_multiset
+        )
+        return {
+            "arm": arm_name,
+            "passed": passed,
+            "turn2_decision_ok": d2.ok,
+            "turn2_status": d2.status,
+            "turn2_answer": d2.answer,
+            "turn2_calls": d2.calls,
+            "turn2_repeated_turn1_action": repeated_t1,
+            "turn1_reasoning_chars": len(turn1_msg.get("reasoning_content") or ""),
+            "turn2_prompt_tokens": s2["prompt_tokens"],
+            "turn2_completion_tokens": s2["completion_tokens"],
+            "turn2_wall_s": s2["wall_s"],
+            "error": s2["error"] or (d2.error_detail if not d2.ok else None),
+        }
+
+    # Always run C_stage1_thinking and C_empty_thinking (works even on unpaired jobs3/split!).
+    c_msg_empty = copy.deepcopy(c_msg_stage1)
+    c_msg_empty.pop("reasoning", None)
+    c_msg_empty["reasoning_content"] = ""
+    out["arms"]["C_stage1_thinking"] = eval_turn2("C_stage1_thinking", c_msg_stage1, c_results)
+    out["arms"]["C_empty_thinking"] = eval_turn2("C_empty_thinking", c_msg_empty, c_results)
+
+    if a_paired and a_msg is not None and a_results is not None:
+        a_rc = a_msg.get("reasoning_content") or a_msg.get("reasoning") or ""
+        c_msg_a_rc = copy.deepcopy(c_msg_stage1)
+        c_msg_a_rc.pop("reasoning", None)
+        c_msg_a_rc["reasoning_content"] = a_rc
+        a_msg_c_rc = copy.deepcopy(a_msg)
+        a_msg_c_rc.pop("reasoning", None)
+        a_msg_c_rc["reasoning_content"] = s1["reasoning_content"] or ""
+        out["arms"]["C_with_A_stage2_thinking"] = eval_turn2("C_with_A_stage2_thinking", c_msg_a_rc, c_results)
+        out["arms"]["A_reference"] = eval_turn2("A_reference", a_msg, a_results)
+        out["arms"]["A_with_C_stage1_thinking"] = eval_turn2("A_with_C_stage1_thinking", a_msg_c_rc, a_results)
+    else:
+        for arm in ("C_with_A_stage2_thinking", "A_reference", "A_with_C_stage1_thinking"):
+            out["arms"][arm] = {"arm": arm, "passed": False, "skipped_reason": "turn1_not_paired"}
+
+    return out
+
+
+def summarize_thinking_backfill(results: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Summarize strictly paired cases separately from unpaired cases (such as jobs3/split)."""
+    paired_names = [name for name, r in results.items() if r.get("turn1_strictly_paired")]
+    unpaired_names = [name for name, r in results.items() if not r.get("turn1_strictly_paired")]
+
+    def agg(names: Sequence[str], arms_list: Sequence[str]) -> dict[str, Any]:
+        out = {}
+        for arm in arms_list:
+            rows = [results[n]["arms"][arm] for n in names if arm in results[n]["arms"] and "skipped_reason" not in results[n]["arms"][arm]]
+            out[arm] = {
+                "passed": sum(1 for r in rows if r.get("passed")),
+                "total": len(rows),
+                "turn2_repeated_turn1_count": sum(1 for r in rows if r.get("turn2_repeated_turn1_action")),
+                "total_turn2_completion_tokens": sum(int(r.get("turn2_completion_tokens") or 0) for r in rows),
+            }
+        return out
+
+    return {
+        "paired_cases": paired_names,
+        "unpaired_cases": unpaired_names,
+        "paired_summary": agg(paired_names, THINKING_BACKFILL_ARMS),
+        "unpaired_c_summary": agg(unpaired_names, ("C_stage1_thinking", "C_empty_thinking")),
+    }
+
+
 def _make_http_post(base_url: str, key_file: Path | None, ap: argparse.ArgumentParser) -> Callable[[dict[str, Any]], dict[str, Any]]:
     url = urlsplit(base_url)
     if url.scheme not in ("http", "https") or not url.hostname or url.path.strip("/"):
@@ -885,6 +1100,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     w.add_argument("--key-file", type=Path)
     w.add_argument("--out", type=Path)
 
+    tb = sub.add_parser("run-thinking-backfill", help="run paired Turn-1 thinking-backfill double-crossover experiment")
+    tb.add_argument("--base", required=True, help="HTTP server root without /v1")
+    tb.add_argument("--model", required=True)
+    tb.add_argument("--include-split", action="store_true", help="also run unpaired jobs3/split separately")
+    tb.add_argument("--draft", choices=("on", "off"))
+    tb.add_argument("--no-response-format", action="store_true")
+    tb.add_argument("--key-file", type=Path)
+    tb.add_argument("--out", type=Path)
+
     args = ap.parse_args(argv)
     use_rf = not getattr(args, "no_response_format", False)
 
@@ -927,6 +1151,23 @@ def main(argv: Sequence[str] | None = None) -> int:
             "summary": summarize_abc_comparison(abc_rows, raw_rows=raw_rows),
             "raw_rows": raw_rows,
             "results": abc_rows,
+        }
+    elif args.op == "run-thinking-backfill":
+        cases = build_paired_thinking_backfill_cases()
+        if args.include_split:
+            cases.update(build_split_separate_case())
+        per_case = {
+            cname: run_thinking_backfill_crossover(
+                post, args.model, case, use_response_format=use_rf, controls=controls
+            )
+            for cname, case in cases.items()
+        }
+        report = {
+            "model": args.model,
+            "controls": controls,
+            "use_response_format": use_rf,
+            "summary": summarize_thinking_backfill(per_case),
+            "cases": per_case,
         }
     else:
         suite_map = {

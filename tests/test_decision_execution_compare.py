@@ -424,3 +424,97 @@ def test_multi_step_report_compares_closing_and_parallel_against_raw_independent
     assert a["parallel_complete_rate"] == b["parallel_complete_rate"] == 0
     assert c["gate"]["accepted"] and c["closing_ratios"] == {"finished 73": 2.0}
     assert c["wall_ratio_vs_raw"] == round(c["total_wall_s"] / 7, 4)
+
+
+def test_paired_thinking_backfill_cases_and_double_crossover_causality():
+    paired = dec.build_paired_thinking_backfill_cases()
+    assert list(paired) == [
+        "edit_then_retest_legitimate",
+        "missing_field_fallback",
+        "parallel_shard_aggregate",
+        "jobs3/queued",
+    ]
+    sep_split = dec.build_split_separate_case()
+    assert list(sep_split) == ["jobs3/split"]
+
+    # Simulate the exact causal hypothesis on jobs3/queued:
+    # - Turn 1 Stage 1 emits delta call with reasoning="STAGE1_JSON_PLAN_THOUGHT"
+    # - Group A Stage 2 emits delta call with reasoning="STAGE2_EXEC_THOUGHT"
+    # - On Turn 2 (after delta returns "finished 73"), whenever Turn 1 carries
+    #   "STAGE1_JSON_PLAN_THOUGHT", the model re-queries delta; whenever Turn 1
+    #   carries "" or "STAGE2_EXEC_THOUGHT", the model closes cleanly with "73"!
+    turn2_seen_reasonings = {}
+
+    def post(req):
+        if req.get("tool_choice") == "none":
+            last_tool = next(m["content"] for m in reversed(req["messages"]) if m["role"] == "tool")
+            if last_tool == "queued":
+                return _result(
+                    '{"status":"action_required","answer":null,"calls":[{"name":"inspect_job","arguments":{"job":"delta"}}]}',
+                    reasoning="STAGE1_JSON_PLAN_THOUGHT",
+                )
+            # Turn 2 after "finished 73": inspect Turn 1 assistant's reasoning_content!
+            t1_assistant = [m for m in req["messages"] if m["role"] == "assistant"][-1]
+            rc = t1_assistant.get("reasoning_content") or ""
+            turn2_seen_reasonings[rc] = turn2_seen_reasonings.get(rc, 0) + 1
+            if "STAGE1_JSON_PLAN_THOUGHT" in rc:
+                return _result(
+                    '{"status":"action_required","answer":null,"calls":[{"name":"inspect_job","arguments":{"job":"delta"}}]}',
+                    reasoning="repeat plan",
+                )
+            return _result('{"status":"completed","answer":"73","calls":[]}', reasoning="done")
+        # Group A Turn-1 Stage 2 emits matching delta call with execution thinking.
+        return _result(
+            None,
+            finish="tool_calls",
+            reasoning="STAGE2_EXEC_THOUGHT",
+            calls=[dict(id="a_exec_1", type="function", function=dict(name="inspect_job", arguments='{"job":"delta"}'))],
+        )
+
+    res_q = dec.run_thinking_backfill_crossover(post, "kimi-k3.1-pro", paired["jobs3/queued"])
+    assert res_q["turn1_strictly_paired"] is True
+    arms = res_q["arms"]
+    assert arms["C_stage1_thinking"]["passed"] is False
+    assert arms["C_stage1_thinking"]["turn2_repeated_turn1_action"] is True
+    assert arms["C_empty_thinking"]["passed"] is True
+    assert arms["C_with_A_stage2_thinking"]["passed"] is True
+    assert arms["A_reference"]["passed"] is True
+    assert arms["A_with_C_stage1_thinking"]["passed"] is False
+    assert arms["A_with_C_stage1_thinking"]["turn2_repeated_turn1_action"] is True
+
+    # Verify unpaired Turn-1 case (jobs3/split where A calls only east while C calls east+west)
+    # is flagged turn1_strictly_paired=False and kept OUT of paired summary metrics!
+    def post_split(req):
+        if req.get("tool_choice") == "none":
+            tool_obs = [m["content"] for m in req["messages"] if m["role"] == "tool"]
+            if "finished 39" in tool_obs and "finished 34" in tool_obs:
+                t1_rc = [m for m in req["messages"] if m["role"] == "assistant"][-1].get("reasoning_content") or ""
+                if "STAGE1_SPLIT" in t1_rc:
+                    return _result('{"status":"action_required","answer":null,"calls":[{"name":"inspect_job","arguments":{"job":"east"}},{"name":"inspect_job","arguments":{"job":"west"}}]}')
+                return _result('{"status":"completed","answer":"73","calls":[]}')
+            return _result(
+                '{"status":"action_required","answer":null,"calls":[{"name":"inspect_job","arguments":{"job":"east"}},{"name":"inspect_job","arguments":{"job":"west"}}]}',
+                reasoning="STAGE1_SPLIT",
+            )
+        return _result(
+            None,
+            finish="tool_calls",
+            reasoning="STAGE2_PARTIAL",
+            calls=[dict(id="a_e", type="function", function=dict(name="inspect_job", arguments='{"job":"east"}'))],
+        )
+
+    res_sp = dec.run_thinking_backfill_crossover(post_split, "kimi-k3.1-pro", sep_split["jobs3/split"])
+    assert res_sp["turn1_strictly_paired"] is False
+    assert res_sp["arms"]["C_stage1_thinking"]["passed"] is False
+    assert res_sp["arms"]["C_empty_thinking"]["passed"] is True
+    assert res_sp["arms"]["C_with_A_stage2_thinking"]["skipped_reason"] == "turn1_not_paired"
+
+    summary = dec.summarize_thinking_backfill({"jobs3/queued": res_q, "jobs3/split": res_sp})
+    assert summary["paired_cases"] == ["jobs3/queued"]
+    assert summary["unpaired_cases"] == ["jobs3/split"]
+    assert summary["paired_summary"]["C_stage1_thinking"]["passed"] == 0
+    assert summary["paired_summary"]["C_empty_thinking"]["passed"] == 1
+    assert summary["paired_summary"]["C_with_A_stage2_thinking"]["passed"] == 1
+    assert summary["paired_summary"]["A_reference"]["passed"] == 1
+    assert summary["paired_summary"]["A_with_C_stage1_thinking"]["passed"] == 0
+
