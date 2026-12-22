@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import copy
 import json
+from pathlib import Path
+import sys
 
 import pytest
 
@@ -477,6 +479,9 @@ def test_paired_thinking_backfill_cases_and_double_crossover_causality():
     assert arms["C_stage1_thinking"]["passed"] is False
     assert arms["C_stage1_thinking"]["turn2_repeated_turn1_action"] is True
     assert arms["C_empty_thinking"]["passed"] is True
+    assert arms["C_neutral_matched_len"]["passed"] is True
+    assert arms["C_neutral_matched_len"]["turn1_reasoning_chars"] == len("STAGE1_JSON_PLAN_THOUGHT")
+    assert arms["C_neutral_matched_len"]["prompt_token_delta_vs_c_stage1"] == 0
     assert arms["C_with_A_stage2_thinking"]["passed"] is True
     assert arms["A_reference"]["passed"] is True
     assert arms["A_with_C_stage1_thinking"]["passed"] is False
@@ -537,3 +542,82 @@ def test_backfill_requires_two_distinct_actual_thoughts_and_supports_alias(first
     result = dec.run_thinking_backfill_crossover(post, "m", vth.job_cases(3)["queued"])
     assert result["turn1_stage1_reasoning_chars"] == len(first)
     assert result["turn1_strictly_paired"] is expected
+
+
+def test_neutral_matched_len_control_and_ephemeral_plan_workflow_suite():
+    # 1. Neutral equal-length control matches exact char length and exact token_len callback, with zero planning leakage.
+    plan_thought = (
+        '{"status":"action_required","calls":[{"name":"inspect_job","arguments":{"job":"delta"}}]} '
+        "Let us check delta again because the JSON schema requires action_required."
+    )
+    neutral_char = dec.build_neutral_matched_reasoning(plan_thought)
+    assert len(neutral_char) == len(plan_thought)
+    for forbidden in ("action_required", "inspect_job", "delta", "JSON", "{"):
+        assert forbidden not in neutral_char
+
+    word_tok = lambda s: len(s.split())
+    neutral_tok = dec.build_neutral_matched_reasoning(plan_thought, token_len=word_tok)
+    assert word_tok(neutral_tok) == word_tok(plan_thought)
+
+    # 2. C_ephemeral_plan keeps planning out of main history while retaining 100% of real tool actions & results.
+    case = vth.job_cases(3)["queued"]
+
+    def post_ephemeral(req):
+        if req.get("tool_choice") == "none":
+            last_tool = next(m["content"] for m in reversed(req["messages"]) if m["role"] == "tool")
+            if last_tool == "queued":
+                return _result(
+                    '{"status":"action_required","answer":null,"calls":[{"name":"inspect_job","arguments":{"job":"delta"}}]}',
+                    reasoning="STAGE1_PLAN_LEAK",
+                )
+            t1_rc = [m for m in req["messages"] if m["role"] == "assistant"][-1].get("reasoning_content") or ""
+            if "STAGE1_PLAN_LEAK" in t1_rc:
+                return _result(
+                    '{"status":"action_required","answer":null,"calls":[{"name":"inspect_job","arguments":{"job":"delta"}}]}',
+                    reasoning="repeat",
+                )
+            return _result('{"status":"completed","answer":"73","calls":[]}', reasoning="clean close")
+        return _result(
+            None,
+            finish="tool_calls",
+            reasoning="EXEC_OK",
+            calls=[dict(id="a1", type="function", function=dict(name="inspect_job", arguments='{"job":"delta"}'))],
+        )
+
+    wf = dec.replay_workflow_abc(post_ephemeral, "kimi-k3.1-pro", case, arms=dec.WORKFLOW_ARMS_WITH_EPHEMERAL)
+    assert wf["arms"]["C_deterministic_serialize"]["passed"] is False
+    assert wf["arms"]["C_ephemeral_plan"]["passed"] is True
+    assert wf["arms"]["C_ephemeral_plan"]["stage2_calls"] == 0
+    assert wf["arms"]["A_full_history_plan"]["passed"] is True
+
+    raw = {"queued": {"passed": False, "turns": [{"wall": 1.0, "generated": 20}]}}
+    summary = dec.summarize_workflows({"queued": case}, {"queued": wf}, raw, arms=dec.WORKFLOW_ARMS_WITH_EPHEMERAL)
+    assert summary["C_ephemeral_plan"]["passed"] == 1
+    assert summary["C_deterministic_serialize"]["passed"] == 0
+    assert summary["C_ephemeral_plan"]["stage2_calls"] == 0
+
+    # 3. Reasoning-continuity suite has 4 genuinely unseen 2-3 step multi-hop workflows that render cleanly in Kimi chat.
+    cont = dec.build_reasoning_continuity_cases()
+    assert set(cont) == {
+        "multihop_config_drift",
+        "multihop_sequential_sum",
+        "multihop_failover_with_distractor_history",
+        "multihop_patch_poll_verify",
+    }
+    assert all(len(c.required) >= 2 for c in cont.values())
+    assert len(cont["multihop_patch_poll_verify"].required) == 3
+
+    kimi_dir = str(Path(__file__).resolve().parents[1] / "runtime" / "experiments" / "kimi_k31")
+    if kimi_dir not in sys.path:
+        sys.path.insert(0, kimi_dir)
+    import chat as kimi_chat
+
+    class ByteTok:
+        pieces = [bytes([i]) for i in range(256)]
+        def encode(self, s: str) -> list[int]:
+            return list(s.encode("utf-8"))
+
+    for c in cont.values():
+        req = vth.request("kimi-k3.1-pro", "plain", c)
+        p = kimi_chat.Prompt(ByteTok(), dec.build_stage1_decision_request(req))
+        assert p.ids and p.thinking is True

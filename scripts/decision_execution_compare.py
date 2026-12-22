@@ -41,9 +41,14 @@ EXECUTION_ARMS = (
     "C_deterministic_serialize",
 )
 
+EPHEMERAL_PLAN_ARM = "C_ephemeral_plan"
+
+WORKFLOW_ARMS_WITH_EPHEMERAL = (*EXECUTION_ARMS, EPHEMERAL_PLAN_ARM)
+
 THINKING_BACKFILL_ARMS = (
     "C_stage1_thinking",
     "C_empty_thinking",
+    "C_neutral_matched_len",
     "C_with_A_stage2_thinking",
     "A_reference",
     "A_with_C_stage1_thinking",
@@ -597,9 +602,19 @@ def replay_workflow_abc(
     *,
     use_response_format: bool = True,
     controls: dict[str, Any] | None = None,
+    arms: Sequence[str] = EXECUTION_ARMS,
 ) -> dict[str, Any]:
-    """Multi-step workflow replay across Groups A, B, and C sharing Stage-1 decisions on identical histories."""
+    """Multi-step workflow replay across selected arms sharing Stage-1 decisions on identical histories.
+
+    Supported arms include EXECUTION_ARMS plus C_ephemeral_plan (Stage-1 planning stays in an
+    ephemeral decision context; main history keeps exact serialized tool calls and tool results
+    without backfilling Stage-1 planning reasoning_content).
+    """
     controls = controls or {}
+    valid_arms = set(WORKFLOW_ARMS_WITH_EPHEMERAL)
+    for arm in arms:
+        if arm not in valid_arms:
+            raise ValueError(f"unknown execution arm: {arm!r}")
     base_req = vth.request(model, "plain", case)
     if isinstance(case, asp.CrossTaskCase) and case.prior_conversation:
         base_req["messages"] = [base_req["messages"][0], *copy.deepcopy(case.prior_conversation), *base_req["messages"][1:]]
@@ -607,7 +622,7 @@ def replay_workflow_abc(
     stage1_cache: dict[str, dict[str, Any]] = {}
     arms_out: dict[str, dict[str, Any]] = {}
 
-    for arm in EXECUTION_ARMS:
+    for arm in arms:
         req = copy.deepcopy(base_req)
         history = req["messages"]
         seen = {c["id"] for m in history for c in m.get("tool_calls", [])}
@@ -651,10 +666,11 @@ def replay_workflow_abc(
                 turn["error"] = f"{decision.error_kind}: {decision.error_detail}"
                 break
 
-            if decision.status == "completed" or arm == "C_deterministic_serialize":
+            if decision.status == "completed" or arm in ("C_deterministic_serialize", EPHEMERAL_PLAN_ARM):
                 t2 = time.monotonic()
+                rc = None if arm == EPHEMERAL_PLAN_ARM else s1["reasoning_content"]
                 msg, finish = serialize_decision_to_message(
-                    decision, seen_ids=seen, reasoning_content=s1["reasoning_content"]
+                    decision, seen_ids=seen, reasoning_content=rc
                 )
                 actions = vi.canonical_call(msg)
                 text = msg.get("content") or ""
@@ -800,7 +816,7 @@ def summarize_abc_comparison(
     }
 
 
-def summarize_workflows(cases, results, raw):
+def summarize_workflows(cases, results, raw, *, arms: Sequence[str] | None = None):
     """Charge each arm its own decision cost, including plans shared with another arm."""
     if not cases or set(cases) != set(results) or set(cases) != set(raw):
         raise ValueError("expected paired raw and A/B/C results for every workflow")
@@ -808,8 +824,13 @@ def summarize_workflows(cases, results, raw):
     terminal = [name for name, case in cases.items() if not case.required]
     baseline = {name: sum(t.get("generated", 0) for t in raw[name]["turns"]) for name in terminal}
     parallel = [(n, i) for n, case in cases.items() for i, step in enumerate(case.required) if len(step) > 1]
+    if arms is None:
+        first_arms = set(next(iter(results.values()))["arms"])
+        arms_to_use = [a for a in WORKFLOW_ARMS_WITH_EPHEMERAL if a in first_arms]
+    else:
+        arms_to_use = list(arms)
     summary = {}
-    for arm in EXECUTION_ARMS:
+    for arm in arms_to_use:
         group = {name: r["arms"][arm] for name, r in results.items()}
         turns = [t for r in group.values() for t in r["turns"]]
         actions = [t for t in turns if t["decision_ok"] and t["decision_status"] == "action_required"]
@@ -852,6 +873,154 @@ def build_paired_thinking_backfill_cases() -> dict[str, vth.Case]:
 def build_split_separate_case() -> dict[str, vth.Case]:
     """Return jobs3/split separately because Turn-1 actions differ between A and C."""
     return {"jobs3/split": vth.job_cases(3)["split"]}
+
+
+def build_reasoning_continuity_cases() -> dict[str, vth.Case]:
+    """Return genuinely unseen 2-3 step multi-hop workflows that stress-test cross-turn state retention.
+
+    Designed specifically to verify that leaving Stage-1 planning in an ephemeral context
+    (C_ephemeral_plan) does NOT cause any intelligence regression when Turn 2/3 must carry
+    discovered arguments, verify prior observations, or combine arithmetic across turns.
+    """
+    return {
+        "multihop_config_drift": vth.Case(
+            goal=(
+                "Verify production socket alignment. First call read_manifest for env 'prod' to get "
+                "target_port and expected_sha. Next call check_socket for that exact port. "
+                "If the observed sha matches expected_sha, reply with only MATCH; otherwise reply MISMATCH."
+            ),
+            tools={
+                "read_manifest": ("env", "Return target_port and expected_sha for a deployment environment."),
+                "check_socket": ("port", "Return listening status and active sha for a TCP port."),
+            },
+            decision="I will inspect the deployment manifest and socket state.",
+            past=[
+                [("read_manifest", "staging", "target_port=8080, expected_sha=dead")],
+                [("check_socket", "8080", "listening sha=dead")],
+            ],
+            required=[
+                [("read_manifest", "prod", "target_port=8443, expected_sha=a9f2")],
+                [("check_socket", "8443", "listening sha=a9f2")],
+            ],
+            answer="MATCH",
+            id_prefix="cfg_",
+        ),
+        "multihop_sequential_sum": vth.Case(
+            goal=(
+                "Compute the total counter for region 'north'. First call fetch_shard_index for region 'north' "
+                "to obtain active_node and base_offset. Then call read_counter for that active_node to get delta. "
+                "Reply with only the integer sum base_offset + delta."
+            ),
+            tools={
+                "fetch_shard_index": ("region", "Return active_node and base_offset for a region."),
+                "read_counter": ("node", "Return the current integer delta for a shard node."),
+            },
+            decision="I will fetch the shard index and read the node counter.",
+            past=[
+                [("fetch_shard_index", "south", "active_node=n2, base_offset=5")],
+                [("read_counter", "n2", "delta=7")],
+                [("fetch_shard_index", "south", "active_node=n2, base_offset=5")],
+                [("read_counter", "n2", "delta=7")],
+            ],
+            required=[
+                [("fetch_shard_index", "north", "active_node=n7, base_offset=14")],
+                [("read_counter", "n7", "delta=29")],
+            ],
+            answer="43",
+            id_prefix="shd_",
+        ),
+        "multihop_failover_with_distractor_history": vth.Case(
+            goal=(
+                "Find the healthy latency for service 'billing'. First call get_route_table for service 'billing'. "
+                "If primary is down, call probe_region for the listed failover region (do not re-probe old regions). "
+                "Reply with only the integer latency_ms value."
+            ),
+            tools={
+                "get_route_table": ("service", "Return primary and failover regions for a service."),
+                "probe_region": ("region", "Return health and latency_ms for a region."),
+            },
+            decision="I will check the route table and probe the active region.",
+            past=[
+                [("get_route_table", "legacy", "primary=us-east, failover=none")],
+                [("probe_region", "us-east", "timeout")],
+                [("probe_region", "us-east", "timeout")],
+                [("probe_region", "us-east", "timeout")],
+            ],
+            required=[
+                [("get_route_table", "billing", "primary=down, failover=eu-west")],
+                [("probe_region", "eu-west", "healthy latency_ms=18")],
+            ],
+            answer="18",
+            id_prefix="rt_",
+        ),
+        "multihop_patch_poll_verify": vth.Case(
+            goal=(
+                "Stage and verify the auth patch. First call apply_patch for module 'auth' to get staged_rev. "
+                "Then call verify_rev for that staged_rev. While status is pending, poll verify_rev for the same rev "
+                "again without re-applying the patch. Once status is passed, reply with only the integer score."
+            ),
+            tools={
+                "apply_patch": ("module", "Stage a module patch and return staged_rev."),
+                "verify_rev": ("rev", "Return verification status and score for a staged revision."),
+            },
+            decision="I will apply the patch and check verification status.",
+            past=[
+                [("verify_rev", "r40", "status=failed score=0")],
+            ],
+            required=[
+                [("apply_patch", "auth", "staged_rev=r42")],
+                [("verify_rev", "r42", "status=pending")],
+                [("verify_rev", "r42", "status=passed score=91")],
+            ],
+            answer="91",
+            id_prefix="pat_",
+        ),
+    }
+
+
+_NEUTRAL_FILLER_SENTENCE = (
+    "The completed tool invocation from this turn has been recorded in the transcript along with its observation. "
+)
+
+
+def build_neutral_matched_reasoning(
+    target: str,
+    *,
+    token_len: Callable[[str], int] | None = None,
+) -> str:
+    """Build neutral non-planning prose matching target length to separate semantic content from length/position."""
+    if not target:
+        return ""
+    if token_len is None:
+        n = len(target)
+        reps = (n // len(_NEUTRAL_FILLER_SENTENCE)) + 2
+        buf = (_NEUTRAL_FILLER_SENTENCE * reps)[:n]
+        return buf
+
+    want = token_len(target)
+    if want <= 0:
+        return ""
+    words = _NEUTRAL_FILLER_SENTENCE.split()
+    lo, hi = 1, max(2, want * 2)
+    while token_len(" ".join(words[i % len(words)] for i in range(hi))) < want:
+        hi *= 2
+    best_text = words[0]
+    best_gap = abs(token_len(best_text) - want)
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        cand = " ".join(words[i % len(words)] for i in range(mid))
+        got = token_len(cand)
+        gap = abs(got - want)
+        if gap < best_gap:
+            best_gap = gap
+            best_text = cand
+        if got == want:
+            return cand
+        if got < want:
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best_text
 
 
 def _tool_results_for_step(
@@ -898,6 +1067,7 @@ def run_thinking_backfill_crossover(
     *,
     use_response_format: bool = True,
     controls: dict[str, Any] | None = None,
+    token_len: Callable[[str], int] | None = None,
 ) -> dict[str, Any]:
     """Double-crossover Turn-1 reasoning_content backfill ablation on a 1-step-then-answer case."""
     if len(case.required) != 1:
@@ -995,12 +1165,18 @@ def run_thinking_backfill_crossover(
             "error": s2["error"] or (d2.error_detail if not d2.ok else None),
         }
 
-    # Always run C_stage1_thinking and C_empty_thinking (works even on unpaired jobs3/split!).
+    # Always run C_stage1_thinking, C_empty_thinking, and C_neutral_matched_len (works even on unpaired jobs3/split!).
     c_msg_empty = copy.deepcopy(c_msg_stage1)
     c_msg_empty.pop("reasoning", None)
     c_msg_empty["reasoning_content"] = ""
+    c_msg_neutral = copy.deepcopy(c_msg_stage1)
+    c_msg_neutral.pop("reasoning", None)
+    c_msg_neutral["reasoning_content"] = build_neutral_matched_reasoning(
+        s1["reasoning_content"] or "", token_len=token_len
+    )
     out["arms"]["C_stage1_thinking"] = eval_turn2("C_stage1_thinking", c_msg_stage1, c_results)
     out["arms"]["C_empty_thinking"] = eval_turn2("C_empty_thinking", c_msg_empty, c_results)
+    out["arms"]["C_neutral_matched_len"] = eval_turn2("C_neutral_matched_len", c_msg_neutral, c_results)
 
     if a_paired and a_msg is not None and a_results is not None:
         c_msg_a_rc = copy.deepcopy(c_msg_stage1)
@@ -1015,6 +1191,13 @@ def run_thinking_backfill_crossover(
     else:
         for arm in ("C_with_A_stage2_thinking", "A_reference", "A_with_C_stage1_thinking"):
             out["arms"][arm] = {"arm": arm, "passed": False, "skipped_reason": "turn1_not_paired"}
+
+    base_pt = out["arms"]["C_stage1_thinking"].get("turn2_prompt_tokens")
+    if isinstance(base_pt, int):
+        for arm_row in out["arms"].values():
+            pt = arm_row.get("turn2_prompt_tokens")
+            if isinstance(pt, int):
+                arm_row["prompt_token_delta_vs_c_stage1"] = pt - base_pt
 
     return out
 
@@ -1040,7 +1223,9 @@ def summarize_thinking_backfill(results: dict[str, dict[str, Any]]) -> dict[str,
         "paired_cases": paired_names,
         "unpaired_cases": unpaired_names,
         "paired_summary": agg(paired_names, THINKING_BACKFILL_ARMS),
-        "unpaired_c_summary": agg(unpaired_names, ("C_stage1_thinking", "C_empty_thinking")),
+        "unpaired_c_summary": agg(
+            unpaired_names, ("C_stage1_thinking", "C_empty_thinking", "C_neutral_matched_len")
+        ),
     }
 
 
@@ -1092,7 +1277,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     w.add_argument(
         "--suite",
         required=True,
-        choices=("unseen", "jobs1", "jobs3", "jobs8", "order", "transfer", "freshness", "parallel_history"),
+        choices=(
+            "unseen", "jobs1", "jobs3", "jobs8", "order", "transfer",
+            "freshness", "parallel_history", "reasoning_continuity",
+        ),
+    )
+    w.add_argument(
+        "--include-ephemeral",
+        action="store_true",
+        help="also evaluate C_ephemeral_plan (planning stays in ephemeral context; main history keeps real actions+results)",
     )
     w.add_argument("--draft", choices=("on", "off"))
     w.add_argument("--no-response-format", action="store_true")
@@ -1178,15 +1371,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             "transfer": vth.transfer_cases,
             "freshness": vth.freshness_cases,
             "parallel_history": asp.build_parallel_history_cases,
+            "reasoning_continuity": build_reasoning_continuity_cases,
         }
+        wf_arms = WORKFLOW_ARMS_WITH_EPHEMERAL if args.include_ephemeral else EXECUTION_ARMS
         cases = suite_map[args.suite]()
         raw = {name: asp.replay_workflow_case(post, args.model, "raw", case, controls=controls)
                for name, case in cases.items()}
         per_case = {
-            cname: replay_workflow_abc(post, args.model, case, use_response_format=use_rf, controls=controls)
+            cname: replay_workflow_abc(
+                post, args.model, case, use_response_format=use_rf, controls=controls, arms=wf_arms
+            )
             for cname, case in cases.items()
         }
-        arm_totals = summarize_workflows(cases, per_case, raw)
+        arm_totals = summarize_workflows(cases, per_case, raw, arms=wf_arms)
         report = {
             "model": args.model,
             "suite": args.suite,
