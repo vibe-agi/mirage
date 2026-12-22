@@ -518,3 +518,22 @@ def test_paired_thinking_backfill_cases_and_double_crossover_causality():
     assert summary["paired_summary"]["A_reference"]["passed"] == 1
     assert summary["paired_summary"]["A_with_C_stage1_thinking"]["passed"] == 0
 
+
+@pytest.mark.parametrize(("first", "second", "expected"), [
+    ("", "execute", False), ("plan", "plan", False), ("plan", "execute", True),
+])
+def test_backfill_requires_two_distinct_actual_thoughts_and_supports_alias(first, second, expected):
+    def post(req):
+        if req.get("tool_choice") != "none":
+            return _result(None, finish="tool_calls", calls=[dict(id="d", type="function", function=dict(
+                name="inspect_job", arguments='{"job":"delta"}'))], reasoning=second)
+        if req["messages"][-2]["content"] == "queued":
+            doc = _result('{"status":"action_required","answer":null,"calls":'
+                          '[{"name":"inspect_job","arguments":{"job":"delta"}}]}')
+            doc["choices"][0]["message"]["reasoning"] = first
+            return doc
+        return _result('{"status":"completed","answer":"73","calls":[]}')
+
+    result = dec.run_thinking_backfill_crossover(post, "m", vth.job_cases(3)["queued"])
+    assert result["turn1_stage1_reasoning_chars"] == len(first)
+    assert result["turn1_strictly_paired"] is expected

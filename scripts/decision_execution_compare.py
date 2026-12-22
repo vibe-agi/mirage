@@ -380,7 +380,7 @@ def _run_stage1(
         usage = doc["usage"]
         msg = choice["message"]
         raw_text = msg.get("content")
-        reasoning = msg.get("reasoning_content")
+        reasoning = msg.get("reasoning_content") or msg.get("reasoning")
         finish = choice.get("finish_reason")
         emitted_calls = msg.get("tool_calls") or []
         validated = validate_structured_decision(
@@ -886,16 +886,9 @@ def _canonical_call_multiset(calls: Sequence[Sequence[Any]]) -> list[str]:
 
 def _turn1_non_reasoning_key(msg: dict[str, Any], results: Sequence[dict[str, Any]]) -> str:
     """Canonical key for Turn-1 assistant message + tool results ignoring reasoning_content and call IDs."""
-    m = {
-        "role": msg.get("role", "assistant"),
-        "content": msg.get("content") or "",
-        "tool_calls": copy.deepcopy(msg.get("tool_calls") or []),
-    }
-    res = [
-        {"role": r.get("role", "tool"), "tool_call_id": r.get("tool_call_id"), "content": r.get("content")}
-        for r in results
-    ]
-    return _history_cache_key([m, *res])
+    m = {k: v for k, v in msg.items() if k not in ("reasoning_content", "reasoning")}
+    m.setdefault("role", "assistant")
+    return _history_cache_key([m, *results])
 
 
 def run_thinking_backfill_crossover(
@@ -947,12 +940,15 @@ def run_thinking_backfill_crossover(
     a_msg: dict[str, Any] | None = None
     a_results: list[dict[str, Any]] | None = None
     a_paired = False
+    a_thought = ""
     try:
         doc_a = post(a_s2_req)
         ch_a = doc_a["choices"][0]
         cand_a = ch_a["message"]
         a_actions = vi.canonical_call(cand_a)
         a_finish = ch_a.get("finish_reason")
+        out["turn1_a_calls"] = a_actions
+        out["turn1_a_finish"] = a_finish
         if a_finish == "tool_calls" and not (cand_a.get("content") or ""):
             a_results = _tool_results_for_step(cand_a, a_actions, case, t1_step, seen)
             if (
@@ -960,12 +956,16 @@ def run_thinking_backfill_crossover(
                 and _turn1_non_reasoning_key(cand_a, a_results) == _turn1_non_reasoning_key(c_msg_stage1, c_results)
             ):
                 a_msg = cand_a
-                a_paired = True
+                a_thought = a_msg.get("reasoning_content") or a_msg.get("reasoning") or ""
+                c_thought = c_msg_stage1["reasoning_content"]
+                a_paired = bool(a_thought.strip() and c_thought.strip() and a_thought != c_thought)
+                if not a_paired:
+                    out["turn1_a_error"] = "missing or identical reasoning"
     except (KeyError, ValueError, RuntimeError, IndexError, TypeError, OSError, http.client.HTTPException) as exc:
         out["turn1_a_error"] = f"{type(exc).__name__}: {exc}"
 
     out["turn1_strictly_paired"] = a_paired
-    out["turn1_a_stage2_reasoning_chars"] = len((a_msg.get("reasoning_content") or "")) if a_msg else None
+    out["turn1_a_stage2_reasoning_chars"] = len(a_thought) if a_msg else None
 
     t1_call_multiset = _canonical_call_multiset(t1_dec.calls)
 
@@ -1003,10 +1003,9 @@ def run_thinking_backfill_crossover(
     out["arms"]["C_empty_thinking"] = eval_turn2("C_empty_thinking", c_msg_empty, c_results)
 
     if a_paired and a_msg is not None and a_results is not None:
-        a_rc = a_msg.get("reasoning_content") or a_msg.get("reasoning") or ""
         c_msg_a_rc = copy.deepcopy(c_msg_stage1)
         c_msg_a_rc.pop("reasoning", None)
-        c_msg_a_rc["reasoning_content"] = a_rc
+        c_msg_a_rc["reasoning_content"] = a_thought
         a_msg_c_rc = copy.deepcopy(a_msg)
         a_msg_c_rc.pop("reasoning", None)
         a_msg_c_rc["reasoning_content"] = s1["reasoning_content"] or ""

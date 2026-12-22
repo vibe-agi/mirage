@@ -9,7 +9,7 @@ six controlled paths on the SAME `V2Pipeline` worker instance:
   3. cold_split_1120        - Cold prefill cut at (87, 172, 1120), giving tail n=56 (<64 MoE
                               ep_col_rs threshold & <256 AttnRes SP threshold & WY-32 boundary).
   4. cold_split_1112_n64    - Cold prefill cut at (87, 172, 1112), giving tail n=64 (>=64 MoE
-                              ep_col_rs=true) to isolate the MoE n>=64 algorithm boundary.
+                              ep_col_rs=true). Moving this cut also changes WY alignment.
   5. resident_decode_reuse  - Turn-1 prefill up to 1,032 + 88 single-token AR decode steps
                               (1,032..1,119 -> pos=1,120) + in-memory continuation P 1120 56
                               + F 1176 1 (ZERO snapshot restore).
@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 from array import array
 import copy
+from dataclasses import replace
 import hashlib
 import json
 import math
@@ -74,26 +75,36 @@ def build_turn1_request(*, model: str = "kimi-k3.1-pro") -> dict[str, Any]:
     return vth.request(model, "plain", case)
 
 
+def build_turn2_fixture(*, model: str = "kimi-k3.1-pro") -> dict[str, Any]:
+    """Recreate the archived reply and its two results using the fixture's own wording."""
+    case = asp.build_parallel_history_cases()["first"]
+    return vth.request(model, "plain", replace(case, past=case.past + case.required, required=[]))
+
+
 def build_turn2_request(
     turn1_request: dict[str, Any],
     turn1_assistant_msg: dict[str, Any],
 ) -> dict[str, Any]:
     """Append Turn-1 parallel east/west assistant call + synthetic fixture results for Turn 2."""
     calls = turn1_assistant_msg.get("tool_calls") or []
-    results_map = {"east": "finished 39", "west": "finished 34"}
+    step = asp.build_parallel_history_cases()["first"].required[0]
+    if len(calls) != len(step):
+        raise ValueError("expected the complete parallel batch")
+    seen = {c["id"] for m in turn1_request["messages"] for c in m.get("tool_calls") or []}
     tool_msgs = []
-    for c in calls:
+    for c, (tool, job, result) in zip(calls, step):
+        cid = c.get("id")
+        if not isinstance(cid, str) or not cid or cid in seen:
+            raise ValueError("invalid or repeated tool call ID")
+        seen.add(cid)
         fn = c.get("function") or {}
-        if fn.get("name") != "inspect_job":
+        if fn.get("name") != tool:
             raise ValueError(f"unexpected tool in Turn 1: {fn.get('name')!r}")
         raw_args = fn.get("arguments")
         args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-        job = args.get("job") if isinstance(args, dict) else None
-        if job not in results_map:
-            raise ValueError(f"unexpected job in Turn 1: {job!r}")
-        tool_msgs.append({"role": "tool", "tool_call_id": c["id"], "content": results_map[job]})
-    if len(tool_msgs) != 2:
-        raise ValueError(f"expected 2 parallel Turn-1 calls (east & west), got {len(tool_msgs)}")
+        if args != {"job": job}:
+            raise ValueError(f"expected {job!r} in Turn 1")
+        tool_msgs.append({"role": "tool", "tool_call_id": cid, "content": result})
     req = copy.deepcopy(turn1_request)
     req["messages"].append(copy.deepcopy(turn1_assistant_msg))
     req["messages"].extend(tool_msgs)
@@ -147,28 +158,52 @@ def _decode_from_first_logits(
     cur_logits = first_logits
     for step in range(max_decode_steps):
         row = _copy_logits_f32(cur_logits)
+        if len(row) != len(first_logits) or not all(map(math.isfinite, row)):
+            raise ValueError(f"invalid vocabulary size or non-finite logits at step {step}")
         rows.append(row)
         nxt = _argmax_token(cur_logits)
         toks.append(nxt)
         if nxt in eos_ids or step + 1 >= max_decode_steps:
             break
-        cur_logits = pipe.forward([nxt], logits=True)[0]
+        cur_logits = pipe.forward([nxt], logits=True)
     return toks, rows
 
 
 def run_controlled_arms(
     pipe: Any,
+    tok: Any = None,
     *,
-    prompt_ids: Sequence[int],
+    prompt_ids: Sequence[int] | None = None,
     template_marks: Sequence[int] = (87, 172),
     turn1_prompt_len: int = 1033,
     reuse_pos: int = 1120,
     max_decode_steps: int = 64,
+    max_tokens: int | None = None,
     eos_ids: frozenset[int] = frozenset(),
     vocab_size: int = VOCAB_DEFAULT,
     dummy_tokens: Sequence[int] = (1, 2, 3, 4),
 ) -> dict[str, dict[str, Any]]:
     """Run all six controlled arms on the SAME V2Pipeline worker and capture per-step logits."""
+    if tok is not None:
+        if prompt_ids is not None:
+            raise ValueError("provide the fixture tokenizer or explicit prompt IDs")
+        chat = asp.ktp._import_kimi_chat()
+        first = chat.Prompt(tok, build_turn1_request())
+        second = chat.Prompt(tok, build_turn2_fixture())
+        prompt_ids = second.ids
+        template_marks = second.marks
+        if (not prompt_ids_sha256(prompt_ids).startswith(EXPECTED_SHA256_PREFIX)
+                or first.ids != prompt_ids[:turn1_prompt_len] or list(template_marks) != [87, 172]):
+            raise ValueError("tokenized input does not match the archived Kimi fixture")
+        if not eos_ids:
+            from tokenizer import END, EOS
+            eos_ids = frozenset((END, EOS))
+    if prompt_ids is None:
+        raise ValueError("prompt IDs are required")
+    if max_tokens is not None:
+        max_decode_steps = max_tokens
+    if max_decode_steps < 1 or not dummy_tokens:
+        raise ValueError("need a positive decode limit and a nonempty restore probe")
     n_total = len(prompt_ids)
     if not (0 < turn1_prompt_len <= reuse_pos < n_total):
         raise ValueError(f"invalid positions: turn1={turn1_prompt_len}, reuse={reuse_pos}, total={n_total}")
@@ -188,9 +223,9 @@ def run_controlled_arms(
             ops_start = None
         pipe.reset()
         run_prefix_fn()
-        if len(pipe.history) != last_idx:
+        if list(pipe.history) != list(prompt_ids[:last_idx]):
             raise RuntimeError(f"arm {name}: expected pos {last_idx} before final F, got {len(pipe.history)}")
-        first_logits = pipe.forward([prompt_ids[last_idx]], logits=True)[0]
+        first_logits = pipe.forward([prompt_ids[last_idx]], logits=True)
         if len(first_logits) != vocab_size:
             raise ValueError(f"arm {name}: expected vocab {vocab_size}, got {len(first_logits)}")
         gen_toks, logit_rows = _decode_from_first_logits(
@@ -200,6 +235,7 @@ def run_controlled_arms(
         entry: dict[str, Any] = {
             "arm": name,
             "prompt_len": n_total,
+            "prompt_ids": prompt_ids,
             "generated_tokens": gen_toks,
             "logits": logit_rows,
             "wall_s": wall,
@@ -224,12 +260,16 @@ def run_controlled_arms(
 
     # 5. resident_decode_reuse: Turn-1 prefill up to turn1_prompt_len-1, then single-token F
     #    stepping through [turn1_prompt_len-1 .. reuse_pos-1] (exact AR path), then in-memory P [reuse_pos..last_idx).
-    def run_resident() -> None:
+    def resident_prefix() -> None:
         t1_last = turn1_prompt_len - 1
         t1_marks = tuple(m for m in clean_marks if m < t1_last)
         _prefill_cuts(pipe, prompt_ids, (*t1_marks, t1_last))
         for pos in range(t1_last, reuse_pos):
             pipe.forward([prompt_ids[pos]], logits=True)
+        pipe.save()
+
+    def run_resident() -> None:
+        resident_prefix()
         _prefill_cuts(pipe, prompt_ids, (last_idx,))
 
     record_arm("resident_decode_reuse", run_resident)
@@ -237,12 +277,7 @@ def run_controlled_arms(
     # 6. forced_snapshot_restore: same as resident_decode_reuse up to reuse_pos, then save(),
     #    mutate state via dummy tokens, force restore(reuse_pos), then continue P [reuse_pos..last_idx).
     def run_forced_snapshot() -> None:
-        t1_last = turn1_prompt_len - 1
-        t1_marks = tuple(m for m in clean_marks if m < t1_last)
-        _prefill_cuts(pipe, prompt_ids, (*t1_marks, t1_last))
-        for pos in range(t1_last, reuse_pos):
-            pipe.forward([prompt_ids[pos]], logits=True)
-        pipe.save()
+        resident_prefix()
         pipe.forward(list(dummy_tokens), logits=False)
         restored = pipe.restore(reuse_pos)
         if restored != reuse_pos:
@@ -328,7 +363,7 @@ def _compare_pair(left: dict[str, Any], right: dict[str, Any]) -> dict[str, Any]
 
 
 def compare_arm_runs(arms: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    """Compare surgical arm pairs to isolate snapshot, AR-decode, MoE n>=64, and chunk-cut effects."""
+    """Compare paths. A changed batch shape can affect multiple kernels at once."""
     pair_specs = [
         ("forced_snapshot_restore", "resident_decode_reuse"),
         ("resident_decode_reuse", "cold_split_1120"),
@@ -343,7 +378,10 @@ def compare_arm_runs(arms: dict[str, dict[str, Any]]) -> dict[str, Any]:
             pairs[f"{left}_vs_{right}"] = _compare_pair(arms[left], arms[right])
 
     hints: list[str] = []
-    if not pairs.get("forced_snapshot_restore_vs_resident_decode_reuse", {}).get("same_greedy_sequence", True):
+    snapshot = pairs.get("forced_snapshot_restore_vs_resident_decode_reuse", {})
+    if snapshot.get("first_logit_diff_step") is not None:
+        hints.append("snapshot_logits_changed")
+    if not snapshot.get("same_greedy_sequence", True):
         hints.append("snapshot_save_restore_mismatch")
     if not pairs.get("resident_decode_reuse_vs_cold_split_1120", {}).get("same_greedy_sequence", True):
         hints.append("turn1_ar_decode_vs_prefill_shift")
@@ -375,10 +413,22 @@ def save_arm_artifacts(out_dir: Path, prompt_ids: Sequence[int], arms: dict[str,
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "prompt.ids").write_bytes(array("I", prompt_ids).tobytes())
     for name, data in arms.items():
+        if list(data["prompt_ids"]) != list(prompt_ids):
+            raise ValueError("capture prompt mismatch")
         (out_dir / f"{name}.teacher").write_bytes(array("I", data["generated_tokens"]).tobytes())
         with (out_dir / f"{name}.scores").open("wb") as f:
             for row in data["logits"]:
                 f.write(row.tobytes())
+        # torch_reference.py --work <arm> --compare <arm> uses numeric slots.
+        work = out_dir / name
+        work.mkdir(exist_ok=True)
+        for alias, src in (("prompt.ids", "prompt.ids"), ("target.ids", f"{name}.teacher"),
+                           ("0.ids", "prompt.ids"), ("0.teacher", f"{name}.teacher"),
+                           ("0.scores", f"{name}.scores")):
+            dst = work / alias
+            if dst.is_symlink():
+                dst.unlink()
+            dst.symlink_to(Path("..") / src)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -397,6 +447,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "audit_constants": KIMI_V2_AUDIT_CONSTANTS,
                 "arms": list(DIAG_ARMS),
                 "turn1_request": build_turn1_request(model=args.model),
+            "turn2_request": build_turn2_fixture(model=args.model),
             },
             ensure_ascii=False,
             indent=2,

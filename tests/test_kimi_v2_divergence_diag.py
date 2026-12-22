@@ -57,7 +57,7 @@ class FakeV2Pipeline:
             self.used_single_decode_during_prefix = True
         self.history.extend(ids)
         if not logits:
-            return [array("f")]
+            return array("f")
 
         # Build deterministic logits for next token; perturb based on exact execution path if configured.
         row = array("f", [-10.0] * self.vocab)
@@ -74,7 +74,7 @@ class FakeV2Pipeline:
         elif self.tail_prefill_chunk_len == 56 and "cold_split_1120" in self.perturbation:
             tid, delta = self.perturbation["cold_split_1120"]
             row[tid] += delta
-        return [row]
+        return row
 
 
 def test_reconstruct_fixture_matches_parallel_history_first_and_builds_turn2_request():
@@ -207,3 +207,39 @@ def test_save_arm_artifacts_and_cli_inspect_fixture(tmp_path: Path):
     assert doc["expected_turn2_sha256_prefix"] == "32edbb887ab9f193"
     assert doc["audit_constants"]["kda_wy_chunk"] == 32
     assert doc["audit_constants"]["moe_ep_col_rs_min_n"] == 64
+
+
+def test_forward_matches_native_pipeline_and_all_steps_are_validated():
+    class Invalid(FakeV2Pipeline):
+        def forward(self, ids, logits=True):
+            row = super().forward(ids, logits)
+            if logits and len(self.history) == 1178:
+                row[0] = math.nan
+            return row
+
+    with pytest.raises(ValueError, match="non-finite"):
+        diag.run_controlled_arms(Invalid(), prompt_ids=[8] * 1177, max_decode_steps=2, vocab_size=256)
+
+
+def test_fixture_is_a_complete_ordered_pair_with_unique_ids():
+    req = diag.build_turn1_request()
+    msg = diag.build_turn2_fixture()["messages"][-3]
+    assert diag.build_turn2_request(req, msg) == diag.build_turn2_fixture()
+    for duplicate in ("id", "function"):
+        bad = json.loads(json.dumps(msg))
+        bad["tool_calls"][1][duplicate] = bad["tool_calls"][0][duplicate]
+        with pytest.raises(ValueError):
+            diag.build_turn2_request(req, bad)
+
+
+def test_snapshot_float_difference_without_changed_winner_is_visible(tmp_path):
+    pipe = FakeV2Pipeline(logit_perturbation_by_mode={"forced_snapshot_restore": (ord("a"), 0.1)})
+    arms = diag.run_controlled_arms(pipe, prompt_ids=[8]*1177, max_decode_steps=2, vocab_size=256)
+    report = diag.compare_arm_runs(arms)
+    assert "snapshot_logits_changed" in report["attribution_hints"]
+    assert arms["resident_decode_reuse"]["ops"].count(("S", 1120)) == 1
+    diag.save_arm_artifacts(tmp_path, [8]*1177, arms)
+    for arm in arms:
+        for ext, work in [("ids", "prompt.ids"), ("teacher", "target.ids")]:
+            assert (tmp_path/arm/("0."+ext)).read_bytes() == (tmp_path/arm/work).read_bytes()
+        assert (tmp_path/arm/"0.scores").read_bytes() == (tmp_path/(arm+".scores")).read_bytes()
