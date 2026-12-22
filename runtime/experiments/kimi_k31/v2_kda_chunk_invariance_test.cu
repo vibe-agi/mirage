@@ -1,0 +1,335 @@
+// Standalone CUDA test for Kimi V2 KDA 4-mode precision & chunk-invariance ablation:
+//   1. bf16      - current production BF16 WY-32 scan
+//   2. bf16_sync - BF16 WY-32 scan with the 2 missing s_A __syncthreads() barriers added
+//   3. tf32      - FP32 matrices/state + TF32 Tensor Core WY-32 scan
+//   4. fp32      - sequential exact FP32 recurrence (bit-identical across arbitrary P splits)
+//
+// Usage:
+//   ./v2_kda_chunk_invariance_test [--mode=all|bf16|bf16_sync|tf32|fp32] [--n=1176]
+// Also suitable for `compute-sanitizer --tool racecheck ./v2_kda_chunk_invariance_test --mode=bf16_sync`.
+#include "v2_prefill.cuh"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace {
+
+using mirage::k31::v2::BF;
+using mirage::k31::v2::KdaWyMode;
+using mirage::k31::v2::PrefillWorkspace;
+using mirage::k31::v2::kDim;
+using mirage::k31::v2::kLocalHeads;
+using mirage::k31::v2::kLocalWide;
+using mirage::k31::v2::prefill_kda_wy;
+
+struct ErrStats {
+  double max_abs = 0.0;
+  double rel_l2 = 0.0;
+  size_t bit_diffs = 0;
+};
+
+static inline float bf16_to_f32(uint16_t bits) {
+  uint32_t u = static_cast<uint32_t>(bits) << 16;
+  float f = 0.f;
+  std::memcpy(&f, &u, sizeof(float));
+  return f;
+}
+
+static inline BF f32_to_bf16(float x) { return __float2bfloat16_rn(x); }
+
+ErrStats compare_bf16(const std::vector<BF>& a, const std::vector<BF>& b) {
+  ErrStats st;
+  double diff_sq = 0.0, ref_sq = 0.0;
+  for (size_t i = 0; i < a.size(); ++i) {
+    uint16_t ba = 0, bb = 0;
+    std::memcpy(&ba, &a[i], 2);
+    std::memcpy(&bb, &b[i], 2);
+    if (ba != bb) ++st.bit_diffs;
+    double va = bf16_to_f32(ba);
+    double vb = bf16_to_f32(bb);
+    double d = std::fabs(va - vb);
+    if (d > st.max_abs) st.max_abs = d;
+    diff_sq += d * d;
+    ref_sq += vb * vb;
+  }
+  st.rel_l2 = (ref_sq > 0.0) ? std::sqrt(diff_sq / ref_sq) : std::sqrt(diff_sq);
+  return st;
+}
+
+ErrStats compare_f32(const std::vector<float>& a, const std::vector<float>& b) {
+  ErrStats st;
+  double diff_sq = 0.0, ref_sq = 0.0;
+  for (size_t i = 0; i < a.size(); ++i) {
+    uint32_t ua = 0, ub = 0;
+    std::memcpy(&ua, &a[i], 4);
+    std::memcpy(&ub, &b[i], 4);
+    if (ua != ub) ++st.bit_diffs;
+    double d = std::fabs(static_cast<double>(a[i]) - static_cast<double>(b[i]));
+    if (d > st.max_abs) st.max_abs = d;
+    diff_sq += d * d;
+    ref_sq += static_cast<double>(b[i]) * static_cast<double>(b[i]);
+  }
+  st.rel_l2 = (ref_sq > 0.0) ? std::sqrt(diff_sq / ref_sq) : std::sqrt(diff_sq);
+  return st;
+}
+
+static uint32_t xorshift32(uint32_t& state) {
+  uint32_t x = state;
+  x ^= x << 13;
+  x ^= x >> 17;
+  x ^= x << 5;
+  state = x;
+  return x;
+}
+
+static float rand_uniform(uint32_t& rng, float lo, float hi) {
+  double u = static_cast<double>(xorshift32(rng)) / 4294967296.0;
+  return static_cast<float>(lo + (hi - lo) * u);
+}
+
+struct RunOut {
+  std::vector<BF> out;
+  std::vector<float> state;
+};
+
+struct DevBuffers {
+  BF* cq = nullptr;
+  BF* ck = nullptr;
+  BF* cv = nullptr;
+  BF* f_in = nullptr;
+  BF* b_in = nullptr;
+  BF* gate = nullptr;
+  float* dt_bias = nullptr;
+  float* a_log = nullptr;
+  float* o_norm = nullptr;
+  float* state = nullptr;
+  BF* out = nullptr;
+  uint8_t* ws = nullptr;
+  size_t ws_bytes = 0;
+
+  void alloc(int n) {
+    const size_t wide_n = static_cast<size_t>(n) * kLocalWide;
+    const size_t head_n = static_cast<size_t>(n) * kLocalHeads;
+    const size_t state_n = static_cast<size_t>(kLocalHeads) * kDim * kDim;
+    ws_bytes = 256ull << 20;  // 256 MiB ample for all 4 modes at n <= 2048
+    auto ck_alloc = [](auto** p, size_t elems) {
+      cudaError_t e = cudaMalloc(p, elems * sizeof(**p));
+      if (e != cudaSuccess) {
+        std::fprintf(stderr, "cudaMalloc failed: %s\n", cudaGetErrorString(e));
+        std::exit(2);
+      }
+    };
+    ck_alloc(&cq, wide_n);
+    ck_alloc(&ck, wide_n);
+    ck_alloc(&cv, wide_n);
+    ck_alloc(&f_in, wide_n);
+    ck_alloc(&b_in, head_n);
+    ck_alloc(&gate, wide_n);
+    ck_alloc(&dt_bias, kLocalWide);
+    ck_alloc(&a_log, kLocalHeads);
+    ck_alloc(&o_norm, kDim);
+    ck_alloc(&state, state_n);
+    ck_alloc(&out, wide_n);
+    ck_alloc(&ws, ws_bytes);
+  }
+
+  void free_all() {
+    cudaFree(cq);
+    cudaFree(ck);
+    cudaFree(cv);
+    cudaFree(f_in);
+    cudaFree(b_in);
+    cudaFree(gate);
+    cudaFree(dt_bias);
+    cudaFree(a_log);
+    cudaFree(o_norm);
+    cudaFree(state);
+    cudaFree(out);
+    cudaFree(ws);
+  }
+};
+
+RunOut run_chunks(const DevBuffers& d, int n, const std::vector<int>& chunks, KdaWyMode mode, cudaStream_t stream) {
+  const size_t state_n = static_cast<size_t>(kLocalHeads) * kDim * kDim;
+  const size_t wide_n = static_cast<size_t>(n) * kLocalWide;
+  cudaMemsetAsync(d.state, 0, state_n * sizeof(float), stream);
+  cudaMemsetAsync(d.out, 0, wide_n * sizeof(BF), stream);
+
+  int pos = 0;
+  for (int cn : chunks) {
+    PrefillWorkspace ar{d.ws, d.ws_bytes};
+    prefill_kda_wy(ar,
+                   d.cq + static_cast<size_t>(pos) * kLocalWide,
+                   d.ck + static_cast<size_t>(pos) * kLocalWide,
+                   d.cv + static_cast<size_t>(pos) * kLocalWide,
+                   d.f_in + static_cast<size_t>(pos) * kLocalWide,
+                   d.b_in + static_cast<size_t>(pos) * kLocalHeads,
+                   d.gate + static_cast<size_t>(pos) * kLocalWide,
+                   d.dt_bias, d.a_log, d.o_norm,
+                   d.state,
+                   d.out + static_cast<size_t>(pos) * kLocalWide,
+                   cn, stream, mode);
+    pos += cn;
+  }
+  if (pos != n) {
+    std::fprintf(stderr, "chunk sum %d != n %d\n", pos, n);
+    std::exit(2);
+  }
+  cudaError_t err = cudaStreamSynchronize(stream);
+  if (err != cudaSuccess) {
+    std::fprintf(stderr, "CUDA error in run_chunks: %s\n", cudaGetErrorString(err));
+    std::exit(2);
+  }
+  RunOut res;
+  res.out.resize(wide_n);
+  res.state.resize(state_n);
+  cudaMemcpy(res.out.data(), d.out, wide_n * sizeof(BF), cudaMemcpyDeviceToHost);
+  cudaMemcpy(res.state.data(), d.state, state_n * sizeof(float), cudaMemcpyDeviceToHost);
+  return res;
+}
+
+const char* mode_name(KdaWyMode m) {
+  switch (m) {
+    case KdaWyMode::kBf16: return "bf16";
+    case KdaWyMode::kBf16Sync: return "bf16_sync";
+    case KdaWyMode::kTf32: return "tf32";
+    case KdaWyMode::kFp32: return "fp32";
+  }
+  return "?";
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  std::string mode_arg = "all";
+  int n = 1176;
+  for (int i = 1; i < argc; ++i) {
+    if (std::strncmp(argv[i], "--mode=", 7) == 0) {
+      mode_arg = argv[i] + 7;
+    } else if (std::strncmp(argv[i], "--n=", 4) == 0) {
+      n = std::atoi(argv[i] + 4);
+    }
+  }
+  if (n < 260) {
+    std::fprintf(stderr, "--n must be >= 260\n");
+    return 2;
+  }
+
+  // Verify env parser contract.
+  if (mirage::k31::v2::parse_kda_wy_mode(nullptr) != KdaWyMode::kBf16 ||
+      mirage::k31::v2::parse_kda_wy_mode("bf16") != KdaWyMode::kBf16 ||
+      mirage::k31::v2::parse_kda_wy_mode("bf16_sync") != KdaWyMode::kBf16Sync ||
+      mirage::k31::v2::parse_kda_wy_mode("tf32") != KdaWyMode::kTf32 ||
+      mirage::k31::v2::parse_kda_wy_mode("fp32") != KdaWyMode::kFp32) {
+    std::fprintf(stderr, "parse_kda_wy_mode self-check failed\n");
+    return 1;
+  }
+
+  const size_t wide_n = static_cast<size_t>(n) * kLocalWide;
+  const size_t head_n = static_cast<size_t>(n) * kLocalHeads;
+  std::vector<BF> h_cq(wide_n), h_ck(wide_n), h_cv(wide_n), h_f(wide_n), h_b(head_n), h_gate(wide_n);
+  std::vector<float> h_dt(kLocalWide), h_alog(kLocalHeads), h_norm(kDim);
+
+  uint32_t rng = 0x12345678u;
+  for (size_t i = 0; i < wide_n; ++i) {
+    h_cq[i] = f32_to_bf16(rand_uniform(rng, -1.0f, 1.0f));
+    h_ck[i] = f32_to_bf16(rand_uniform(rng, -1.0f, 1.0f));
+    h_cv[i] = f32_to_bf16(rand_uniform(rng, -1.0f, 1.0f));
+    h_f[i] = f32_to_bf16(rand_uniform(rng, -3.0f, 1.0f));
+    h_gate[i] = f32_to_bf16(rand_uniform(rng, -2.0f, 2.0f));
+  }
+  for (size_t i = 0; i < head_n; ++i) h_b[i] = f32_to_bf16(rand_uniform(rng, -1.5f, 1.5f));
+  for (int i = 0; i < kLocalWide; ++i) h_dt[i] = rand_uniform(rng, -3.5f, -0.5f);
+  // Mix slow-decay heads (a_log near -3.5) and faster-decay heads (a_log near 0.2).
+  for (int h = 0; h < kLocalHeads; ++h) h_alog[h] = -3.5f + 3.7f * (static_cast<float>(h) / static_cast<float>(kLocalHeads - 1));
+  for (int d = 0; d < kDim; ++d) h_norm[d] = 0.8f + 0.4f * (static_cast<float>(d) / static_cast<float>(kDim));
+
+  DevBuffers dev;
+  dev.alloc(n);
+  cudaStream_t stream = nullptr;
+  cudaStreamCreate(&stream);
+  cudaMemcpyAsync(dev.cq, h_cq.data(), wide_n * sizeof(BF), cudaMemcpyHostToDevice, stream);
+  cudaMemcpyAsync(dev.ck, h_ck.data(), wide_n * sizeof(BF), cudaMemcpyHostToDevice, stream);
+  cudaMemcpyAsync(dev.cv, h_cv.data(), wide_n * sizeof(BF), cudaMemcpyHostToDevice, stream);
+  cudaMemcpyAsync(dev.f_in, h_f.data(), wide_n * sizeof(BF), cudaMemcpyHostToDevice, stream);
+  cudaMemcpyAsync(dev.b_in, h_b.data(), head_n * sizeof(BF), cudaMemcpyHostToDevice, stream);
+  cudaMemcpyAsync(dev.gate, h_gate.data(), wide_n * sizeof(BF), cudaMemcpyHostToDevice, stream);
+  cudaMemcpyAsync(dev.dt_bias, h_dt.data(), kLocalWide * sizeof(float), cudaMemcpyHostToDevice, stream);
+  cudaMemcpyAsync(dev.a_log, h_alog.data(), kLocalHeads * sizeof(float), cudaMemcpyHostToDevice, stream);
+  cudaMemcpyAsync(dev.o_norm, h_norm.data(), kDim * sizeof(float), cudaMemcpyHostToDevice, stream);
+
+  const std::vector<int> c_unsplit = {n};
+  const std::vector<int> c_marked = {87, 85, n - 172};
+  const std::vector<int> c_split_tail = {87, 85, n - 172 - 56, 56};
+
+  std::vector<KdaWyMode> modes;
+  if (mode_arg == "all") {
+    modes = {KdaWyMode::kFp32, KdaWyMode::kTf32, KdaWyMode::kBf16Sync, KdaWyMode::kBf16};
+  } else {
+    modes = {mirage::k31::v2::parse_kda_wy_mode(mode_arg.c_str())};
+  }
+
+  RunOut ref_fp32;
+  bool have_ref = false;
+  if (mode_arg == "all") {
+    ref_fp32 = run_chunks(dev, n, c_unsplit, KdaWyMode::kFp32, stream);
+    have_ref = true;
+  }
+
+  int failures = 0;
+  for (KdaWyMode m : modes) {
+    RunOut r_un = (m == KdaWyMode::kFp32 && have_ref) ? ref_fp32 : run_chunks(dev, n, c_unsplit, m, stream);
+    RunOut r_mk = run_chunks(dev, n, c_marked, m, stream);
+    RunOut r_sp = run_chunks(dev, n, c_split_tail, m, stream);
+    RunOut r_rep = run_chunks(dev, n, c_marked, m, stream);
+
+    ErrStats mk_out = compare_bf16(r_mk.out, r_un.out);
+    ErrStats mk_st = compare_f32(r_mk.state, r_un.state);
+    ErrStats sp_out = compare_bf16(r_sp.out, r_un.out);
+    ErrStats sp_st = compare_f32(r_sp.state, r_un.state);
+    ErrStats rep_out = compare_bf16(r_rep.out, r_mk.out);
+    ErrStats rep_st = compare_f32(r_rep.state, r_mk.state);
+
+    std::printf(
+        "mode=%-9s | marked_vs_unsplit: out_rel=%.6f state_rel=%.6f | "
+        "split56_vs_unsplit: out_rel=%.6f state_rel=%.6f | repeat_diffs: out=%zu state=%zu",
+        mode_name(m), mk_out.rel_l2, mk_st.rel_l2, sp_out.rel_l2, sp_st.rel_l2,
+        rep_out.bit_diffs, rep_st.bit_diffs);
+    if (have_ref) {
+      ErrStats ref_un_out = compare_bf16(r_un.out, ref_fp32.out);
+      ErrStats ref_un_st = compare_f32(r_un.state, ref_fp32.state);
+      ErrStats ref_mk_st = compare_f32(r_mk.state, ref_fp32.state);
+      std::printf(" | vs_fp32: unsplit_out=%.6f unsplit_st=%.6f marked_st=%.6f",
+                  ref_un_out.rel_l2, ref_un_st.rel_l2, ref_mk_st.rel_l2);
+    }
+    std::printf("\n");
+
+    if (m == KdaWyMode::kFp32) {
+      if (mk_out.bit_diffs != 0 || mk_st.bit_diffs != 0 || sp_out.bit_diffs != 0 || sp_st.bit_diffs != 0) {
+        std::fprintf(stderr, "FAIL: fp32 sequential reference must be bit-identical across chunk splits!\n");
+        ++failures;
+      }
+    }
+    if (m == KdaWyMode::kTf32) {
+      if (mk_st.rel_l2 > 5e-3 || sp_st.rel_l2 > 5e-3 || rep_out.bit_diffs != 0 || rep_st.bit_diffs != 0) {
+        std::fprintf(stderr, "FAIL: tf32 chunk invariance or repeatability exceeded threshold!\n");
+        ++failures;
+      }
+    }
+    if (m == KdaWyMode::kBf16Sync) {
+      if (rep_out.bit_diffs != 0 || rep_st.bit_diffs != 0) {
+        std::fprintf(stderr, "FAIL: bf16_sync was not repeatable!\n");
+        ++failures;
+      }
+    }
+  }
+
+  cudaStreamDestroy(stream);
+  dev.free_all();
+  return failures == 0 ? 0 : 1;
+}

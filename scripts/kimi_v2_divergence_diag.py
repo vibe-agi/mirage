@@ -431,6 +431,92 @@ def save_arm_artifacts(out_dir: Path, prompt_ids: Sequence[int], arms: dict[str,
             dst.symlink_to(Path("..") / src)
 
 
+def _bf16_bytes_to_floats(raw: bytes) -> array:
+    if len(raw) % 2 != 0:
+        raise ValueError(f"odd BF16 byte length: {len(raw)}")
+    u16 = array("H")
+    u16.frombytes(raw)
+    u32 = array("I", (v << 16 for v in u16))
+    f32 = array("f")
+    f32.frombytes(u32.tobytes())
+    return f32
+
+
+def compare_layer_taps(
+    left_bin: Path,
+    right_bin: Path,
+    *,
+    hidden_size: int = 7168,
+    sig_rel_l2: float = 1e-3,
+) -> dict[str, Any]:
+    """Diff two MIRAGE_K31_LAYER_TAP_OUT binary + .jsonl dumps to locate the first diverging layer/sublayer."""
+    left_meta_path = Path(f"{left_bin}.jsonl")
+    right_meta_path = Path(f"{right_bin}.jsonl")
+    left_meta = [json.loads(line) for line in left_meta_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    right_meta = [json.loads(line) for line in right_meta_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    if len(left_meta) != len(right_meta):
+        raise ValueError(f"tap row count mismatch: {len(left_meta)} vs {len(right_meta)}")
+
+    row_bytes = hidden_size * 2
+    left_raw = left_bin.read_bytes()
+    right_raw = right_bin.read_bytes()
+    if len(left_raw) != len(left_meta) * row_bytes or len(right_raw) != len(right_meta) * row_bytes:
+        raise ValueError("tap binary size does not match metadata row count")
+
+    rows: list[dict[str, Any]] = []
+    first_nonzero: dict[str, Any] | None = None
+    first_significant: dict[str, Any] | None = None
+    for idx, (lm, rm) in enumerate(zip(left_meta, right_meta)):
+        if (lm.get("layer"), lm.get("stage"), lm.get("kind")) != (rm.get("layer"), rm.get("stage"), rm.get("kind")):
+            raise ValueError(f"tap metadata mismatch at row {idx}: {lm} vs {rm}")
+        lb = left_raw[idx * row_bytes : (idx + 1) * row_bytes]
+        rb = right_raw[idx * row_bytes : (idx + 1) * row_bytes]
+        lu = array("H")
+        ru = array("H")
+        lu.frombytes(lb)
+        ru.frombytes(rb)
+        bit_diffs = sum(1 for a, b in zip(lu, ru) if a != b)
+        lf = _bf16_bytes_to_floats(lb)
+        rf = _bf16_bytes_to_floats(rb)
+        max_abs = 0.0
+        diff_sq = 0.0
+        ref_sq = 0.0
+        for a, b in zip(lf, rf):
+            if not (math.isfinite(a) and math.isfinite(b)):
+                raise ValueError(f"non-finite tap value at row {idx}")
+            d = abs(a - b)
+            if d > max_abs:
+                max_abs = d
+            diff_sq += d * d
+            ref_sq += b * b
+        rel_l2 = math.sqrt(diff_sq / ref_sq) if ref_sq > 0.0 else math.sqrt(diff_sq)
+        entry = {
+            "row": idx,
+            "pos": lm.get("pos"),
+            "layer": lm["layer"],
+            "stage": lm["stage"],
+            "kind": lm["kind"],
+            "bit_diffs": bit_diffs,
+            "max_abs_diff": round(max_abs, 8),
+            "rel_l2_diff": round(rel_l2, 8),
+            "left_fnv1a64": lm.get("fnv1a64"),
+            "right_fnv1a64": rm.get("fnv1a64"),
+        }
+        rows.append(entry)
+        if first_nonzero is None and bit_diffs > 0:
+            first_nonzero = entry
+        if first_significant is None and rel_l2 >= sig_rel_l2:
+            first_significant = entry
+
+    return {
+        "rows_compared": len(rows),
+        "sig_rel_l2_threshold": sig_rel_l2,
+        "first_nonzero_diff": first_nonzero,
+        "first_significant_diff": first_significant,
+        "rows": rows,
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest="op", required=True)
@@ -438,6 +524,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     insp = sub.add_parser("inspect-fixture", help="emit Turn-1 fixture JSON and code-audited Kimi V2 thresholds")
     insp.add_argument("--model", default="kimi-k3.1-pro")
     insp.add_argument("--out", type=Path)
+
+    ct = sub.add_parser("compare-taps", help="diff two MIRAGE_K31_LAYER_TAP_OUT binary+.jsonl dumps")
+    ct.add_argument("--left", type=Path, required=True)
+    ct.add_argument("--right", type=Path, required=True)
+    ct.add_argument("--hidden-size", type=int, default=7168)
+    ct.add_argument("--sig-rel-l2", type=float, default=1e-3)
+    ct.add_argument("--out", type=Path)
 
     args = ap.parse_args(argv)
     if args.op == "inspect-fixture":
@@ -447,12 +540,22 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "audit_constants": KIMI_V2_AUDIT_CONSTANTS,
                 "arms": list(DIAG_ARMS),
                 "turn1_request": build_turn1_request(model=args.model),
-            "turn2_request": build_turn2_fixture(model=args.model),
+                "turn2_request": build_turn2_fixture(model=args.model),
             },
             ensure_ascii=False,
             indent=2,
             allow_nan=False,
         )
+        if args.out:
+            args.out.write_text(payload + "\n", encoding="utf-8")
+        else:
+            print(payload)
+        return 0
+    if args.op == "compare-taps":
+        report = compare_layer_taps(
+            args.left, args.right, hidden_size=args.hidden_size, sig_rel_l2=args.sig_rel_l2
+        )
+        payload = json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False)
         if args.out:
             args.out.write_text(payload + "\n", encoding="utf-8")
         else:

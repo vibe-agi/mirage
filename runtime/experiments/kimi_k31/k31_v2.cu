@@ -7,7 +7,7 @@
 //   - Split-K streaming Tensor Core GEMV (Q8, BF16, Q6) + 16 KB SMEM-LUT JANGT experts.
 //   - Zero-copy speculative KDA (kda_conv_span + kda_recurrent_span + kda_stash -> 0 MB KDA state copies).
 //   - Single CUDA Graph capture for 1-token AR decode AND full 5-token DFlash2 verify+stash+append+propose.
-//   - Fast cold prefill: W8A8/BF16 single-pass TC, 1x MMA SMEM-LUT JANGT MoE, Chunk-64 WY KDA,
+//   - Fast cold prefill: W8A8/BF16 single-pass TC, 1x MMA SMEM-LUT JANGT MoE, Chunk-32 WY KDA,
 //     FlashMLA FP8, and dual-rail split-relay bulk RDMA.
 #include "v2_turn_cache.hpp"
 #include "v2_prefill.cuh"
@@ -1966,6 +1966,56 @@ struct EngineV2 {
     const char* env_h0lo = std::getenv("MIRAGE_K31_PF_H0_LO_PCT");
     const int h0_pct_lo = env_h0lo ? std::clamp(std::atoi(env_h0lo), 10, 60) : 25;
 
+    // Optional default-OFF rank-0 per-layer hidden-state diagnostic tap for numerical bisection.
+    struct PrefillLayerTap {
+      int local_row = -1;
+      int global_pos = -1;
+      std::ofstream bin;
+      std::ofstream meta;
+      std::vector<uint16_t> hbuf;
+      bool active() const { return local_row >= 0 && bin.is_open() && meta.is_open(); }
+      void init(int r, int hpos, int n_tok) {
+        if (r != 0) return;
+        const char* out_path = std::getenv("MIRAGE_K31_LAYER_TAP_OUT");
+        const char* pos_env = std::getenv("MIRAGE_K31_LAYER_TAP_POS");
+        if (!out_path || !out_path[0] || !pos_env || !pos_env[0]) return;
+        const int target = std::atoi(pos_env);
+        if (target < hpos || target >= hpos + n_tok) return;
+        local_row = target - hpos;
+        global_pos = target;
+        bin.open(out_path, std::ios::binary | std::ios::app);
+        meta.open(std::string(out_path) + ".jsonl", std::ios::app);
+        hbuf.resize(kHidden);
+      }
+      void record(const BF* dev_row, int layer, const char* stage, const char* kind, cudaStream_t s) {
+        if (!active()) return;
+        ck(cudaMemcpyAsync(hbuf.data(), dev_row, kHidden * sizeof(BF), cudaMemcpyDeviceToHost, s), "layer_tap D2H");
+        ck(cudaStreamSynchronize(s), "layer_tap sync");
+        bin.write(reinterpret_cast<const char*>(hbuf.data()), static_cast<std::streamsize>(kHidden * sizeof(BF)));
+        bin.flush();
+        double sq = 0.0, mx = 0.0;
+        uint64_t h = 14695981039346656037ull;
+        const uint8_t* bytes = reinterpret_cast<const uint8_t*>(hbuf.data());
+        for (size_t i = 0; i < kHidden * sizeof(BF); ++i) h = (h ^ bytes[i]) * 1099511628211ull;
+        for (int i = 0; i < kHidden; ++i) {
+          uint32_t u = static_cast<uint32_t>(hbuf[i]) << 16;
+          float fv = 0.f;
+          std::memcpy(&fv, &u, sizeof(float));
+          double a = std::fabs(static_cast<double>(fv));
+          sq += a * a;
+          if (a > mx) mx = a;
+        }
+        char line[256];
+        std::snprintf(
+            line, sizeof(line),
+            "{\"pos\":%d,\"layer\":%d,\"stage\":\"%s\",\"kind\":\"%s\",\"l2\":%.8f,\"max_abs\":%.8f,\"fnv1a64\":\"%016llx\"}\n",
+            global_pos, layer, stage, kind, std::sqrt(sq), mx, static_cast<unsigned long long>(h));
+        meta << line;
+        meta.flush();
+      }
+    } layer_tap;
+    layer_tap.init(rank, host_pos, n);
+
     // Helper: AttnRes SP (75% less AttnRes DRAM, 2-split RS+AG overlapped!) OR Legacy Replicated RS+AG!
     auto run_proj_rdma_res = [&](const V2Linear& proj, PrefillWorkspace psub,
                                  const BF* x_in, int x_cols, BF* out_buf, bool proj_add,
@@ -2287,6 +2337,9 @@ struct EngineV2 {
           x, static_cast<BF*>(nullptr), 0, n);
     }
     PM("pf_embed");
+    if (layer_tap.active()) {
+      layer_tap.record(x + static_cast<size_t>(layer_tap.local_row) * kHidden, -1, "embed", "embed", stream);
+    }
 
     for (int li = 0; li < kLayers; ++li) {
       const auto& ly = stack[li];
@@ -2780,6 +2833,10 @@ struct EngineV2 {
                           bank, (li % 12) == 0, bank + 1, &ly.before_mlp, nullptr,
                           "pf_dsa_out", "pf_rdma_attn", "pf_mlp_res");
       }
+      if (layer_tap.active()) {
+        layer_tap.record(x + static_cast<size_t>(layer_tap.local_row) * kHidden, li,
+                         "post_attn", ly.kda ? "kda" : "dsa", stream);
+      }
 
       sub = ws;
       xq = nullptr; xsc = nullptr;
@@ -2915,6 +2972,10 @@ struct EngineV2 {
                           bank, false, bank + 1, next_rw, tap_dst,
                           "pf_moe_expand", "pf_rdma_ffn", "pf_attn_res");
       }
+      if (layer_tap.active() && li + 1 < kLayers) {
+        layer_tap.record(x + static_cast<size_t>(layer_tap.local_row) * kHidden, li,
+                         "post_mlp", ly.dense ? "dense" : "moe", stream);
+      }
     }
 
     // Append ONLY the surviving tail taps (<= 1024 rows) to DFlash2's circular ring!
@@ -2952,6 +3013,9 @@ struct EngineV2 {
             frame_active + static_cast<size_t>(n - 1) * kHidden,
             blocks_for(kLayers) + 1,
             out_res.proj, out_res.norm, out_res.gamma, dec_x);
+      }
+      if (layer_tap.active() && layer_tap.local_row == n - 1) {
+        layer_tap.record(dec_x, kLayers - 1, "final_dec_x", "out", stream);
       }
       bf16_gemv(dec_x, kHidden, 1, kHidden, lm_head_shard, kLocalVocab,
                 dec_vocab_logits, kLocalVocab, true, false, stream);

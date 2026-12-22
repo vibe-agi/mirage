@@ -243,3 +243,57 @@ def test_snapshot_float_difference_without_changed_winner_is_visible(tmp_path):
         for ext, work in [("ids", "prompt.ids"), ("teacher", "target.ids")]:
             assert (tmp_path/arm/("0."+ext)).read_bytes() == (tmp_path/arm/work).read_bytes()
         assert (tmp_path/arm/"0.scores").read_bytes() == (tmp_path/(arm+".scores")).read_bytes()
+
+
+def test_compare_layer_taps_locates_first_nonzero_and_significant_layer(tmp_path: Path):
+    import struct
+
+    def f32_to_bf16_u16(vals):
+        out = array("H")
+        for v in vals:
+            u = struct.unpack("<I", struct.pack("<f", float(v)))[0]
+            out.append(u >> 16)
+        return out.tobytes()
+
+    left = tmp_path / "left.bin"
+    right = tmp_path / "right.bin"
+    meta_rows = [
+        {"pos": 1175, "layer": -1, "stage": "embed", "kind": "embed", "l2": 2.0, "max_abs": 1.0, "fnv1a64": "aaa"},
+        {"pos": 1175, "layer": 0, "stage": "post_attn", "kind": "kda", "l2": 2.0, "max_abs": 1.0, "fnv1a64": "bbb"},
+        {"pos": 1175, "layer": 0, "stage": "post_mlp", "kind": "dense", "l2": 2.0, "max_abs": 1.0, "fnv1a64": "ccc"},
+    ]
+    Path(f"{left}.jsonl").write_text("\n".join(json.dumps(r) for r in meta_rows) + "\n", encoding="utf-8")
+    Path(f"{right}.jsonl").write_text("\n".join(json.dumps(r) for r in meta_rows) + "\n", encoding="utf-8")
+
+    base = [1.0, -1.0, 0.5, -0.5]
+    shifted = [1.25, -1.0, 0.5, -0.5]
+    left.write_bytes(f32_to_bf16_u16(base) + f32_to_bf16_u16(shifted) + f32_to_bf16_u16(shifted))
+    right.write_bytes(f32_to_bf16_u16(base) + f32_to_bf16_u16(base) + f32_to_bf16_u16(base))
+
+    out_json = tmp_path / "diff.json"
+    assert diag.main(["compare-taps", "--left", str(left), "--right", str(right), "--hidden-size", "4", "--out", str(out_json)]) == 0
+    rep = json.loads(out_json.read_text(encoding="utf-8"))
+    assert rep["rows_compared"] == 3
+    assert rep["first_nonzero_diff"]["layer"] == 0
+    assert rep["first_nonzero_diff"]["stage"] == "post_attn"
+    assert rep["first_nonzero_diff"]["kind"] == "kda"
+    assert rep["first_significant_diff"]["layer"] == 0
+    assert rep["rows"][0]["bit_diffs"] == 0
+
+
+def test_kda_four_mode_switch_and_layer_tap_static_contracts():
+    root = Path(__file__).resolve().parents[1] / "runtime" / "experiments" / "kimi_k31"
+    prefill = (root / "v2_prefill.cuh").read_text(encoding="utf-8")
+    v2 = (root / "k31_v2.cu").read_text(encoding="utf-8")
+
+    # 4 modes present and default remains unchanged production bf16.
+    for tok in ("kBf16", "kBf16Sync", "kTf32", "kFp32", "MIRAGE_K31_KDA_WY_PREC", "k_prefill_kda_seq_fp32"):
+        assert tok in prefill
+    assert 'if (!env || !env[0] || std::strcmp(env, "bf16") == 0) return KdaWyMode::kBf16;' in prefill
+    # Both missing s_A __syncthreads() barriers isolated behind FixSync template parameter.
+    assert "if constexpr (FixSync) __syncthreads();\n    load_mat32x128_h(Q);" in prefill
+    assert "if constexpr (FixSync) __syncthreads();\n    load_mat32x128_h(K);" in prefill
+    # Layer tap is strictly opt-in via env vars and default OFF.
+    assert "MIRAGE_K31_LAYER_TAP_OUT" in v2
+    assert "MIRAGE_K31_LAYER_TAP_POS" in v2
+    assert (root / "v2_kda_chunk_invariance_test.cu").is_file()

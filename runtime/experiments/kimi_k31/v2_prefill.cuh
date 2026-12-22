@@ -16,6 +16,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
+#include <stdexcept>
 
 namespace mirage::k31::v2 {
 
@@ -437,6 +439,7 @@ k_wy_kda_prep_all(const BF* __restrict__ cq, const BF* __restrict__ ck, const BF
                   float* __restrict__ K_all,       // [num_chunks][24][32][128]
                   float* __restrict__ M_all,       // [num_chunks][24][32][32]
                   float* __restrict__ dec_all) {   // [num_chunks][24][128]
+  (void)num_chunks;
   const int h = blockIdx.x;
   const int ch_id = blockIdx.y;
   const int t0 = ch_id * kWyChunk;
@@ -936,6 +939,7 @@ k_wy_kda_prep_v6(const BF* __restrict__ cq, const BF* __restrict__ ck, const BF*
   }
 }
 
+template <bool FixSync = false>
 __global__ void __launch_bounds__(128)
 k_wy_kda_scan_v6_bf16(const BF* __restrict__ W_all, const BF* __restrict__ U_all,
                       const BF* __restrict__ Q_all, const BF* __restrict__ K_all,
@@ -1004,6 +1008,7 @@ k_wy_kda_scan_v6_bf16(const BF* __restrict__ W_all, const BF* __restrict__ U_all
       s_B[r0][c1 + 1] = __float2bfloat16_rn(__bfloat162float(U[r0 * 128 + v0 + c1 + 1]) - d1[1]);
       s_B[r1][c1]     = __float2bfloat16_rn(__bfloat162float(U[r1 * 128 + v0 + c1])     - d1[2]);
       s_B[r1][c1 + 1] = __float2bfloat16_rn(__bfloat162float(U[r1 * 128 + v0 + c1 + 1]) - d1[3]); }
+    if constexpr (FixSync) __syncthreads();
     load_mat32x128_h(Q);
     __syncthreads();
 
@@ -1038,6 +1043,7 @@ k_wy_kda_scan_v6_bf16(const BF* __restrict__ W_all, const BF* __restrict__ U_all
       st(r0, c0, o0[0]); st(r0, c0 + 1, o0[1]); st(r1, c0, o0[2]); st(r1, c0 + 1, o0[3]);
       st(r0, c1, o1[0]); st(r0, c1 + 1, o1[1]); st(r1, c1, o1[2]); st(r1, c1 + 1, o1[3]); }
 
+    if constexpr (FixSync) __syncthreads();
     load_mat32x128_h(K);
     __syncthreads();
 #pragma unroll
@@ -1534,15 +1540,147 @@ k_wy_kda_prep_tf32(const BF* __restrict__ cq, const BF* __restrict__ ck, const B
   }
 }
 
+// Exact sequential FP32 KDA prefill reference (matches decode kda.cu recurrent_step math,
+// zero WY chunking, zero BF16/TF32 matrix rounding; bit-identical across arbitrary P splits).
+__global__ void __launch_bounds__(128)
+k_prefill_kda_seq_fp32(const BF* __restrict__ cq, const BF* __restrict__ ck, const BF* __restrict__ cv,
+                       const BF* __restrict__ f_in, const BF* __restrict__ b_in,
+                       const float* __restrict__ dt_bias, const float* __restrict__ a_log,
+                       float* __restrict__ state, float* __restrict__ o_all, int n) {
+  const int h = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int v = static_cast<int>(blockIdx.y) * 32 + lane;
+  const float rate = expf(a_log[h]);
+  const float qscale = rsqrtf(float(kDim));
+  const float dt_d = dt_bias[h * kDim + tid];
+
+  __shared__ float qs[kDim], ks[kDim], decay[kDim];
+  __shared__ float red[4][32];
+  __shared__ float norms[2];
+
+  float* S = state + static_cast<size_t>(h) * kDim * kDim;
+  float s[32];
+#pragma unroll
+  for (int j = 0; j < 32; ++j) {
+    const int kr = warp * 32 + j;
+    s[j] = S[kr * kDim + v];
+  }
+
+  for (int t = 0; t < n; ++t) {
+    const size_t row = static_cast<size_t>(t) * kLocalWide + h * kDim;
+    if (warp < 2) {
+      const BF* src = (warp == 0) ? (cq + row) : (ck + row);
+      float ss = 0.f;
+      for (int i = lane; i < kDim; i += 32) {
+        const float val = __bfloat162float(src[i]);
+        ss = fmaf(val, val, ss);
+      }
+      ss = warp_sum(ss);
+      if (lane == 0) norms[warp] = sqrtf(ss + 1.e-6f);
+    }
+    const float g = -5.f / (1.f + expf(-(rate * (__bfloat162float(f_in[row + tid]) + dt_d))));
+    decay[tid] = expf(g);
+    __syncthreads();
+
+    qs[tid] = (__bfloat162float(cq[row + tid]) / norms[0]) * qscale;
+    ks[tid] = __bfloat162float(ck[row + tid]) / norms[1];
+    __syncthreads();
+
+    const float beta = __bfloat162float(__float2bfloat16_rn(
+        1.f / (1.f + expf(-__bfloat162float(b_in[static_cast<size_t>(t) * kLocalHeads + h])))));
+    float m = 0.f;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+      const int kr = warp * 32 + j;
+      s[j] *= decay[kr];
+      m = fmaf(s[j], ks[kr], m);
+    }
+    red[warp][lane] = m;
+    __syncthreads();
+    m = ((red[0][lane] + red[1][lane]) + red[2][lane]) + red[3][lane];
+    __syncthreads();
+
+    const float delta = (__bfloat162float(cv[row + v]) - m) * beta;
+    float o = 0.f;
+#pragma unroll
+    for (int j = 0; j < 32; ++j) {
+      const int kr = warp * 32 + j;
+      s[j] = fmaf(ks[kr], delta, s[j]);
+      o = fmaf(s[j], qs[kr], o);
+    }
+    red[warp][lane] = o;
+    __syncthreads();
+    if (warp == 0) {
+      const float ot = ((red[0][lane] + red[1][lane]) + red[2][lane]) + red[3][lane];
+      o_all[(static_cast<size_t>(t) * kLocalHeads + h) * kDim + v] = ot;
+    }
+    __syncthreads();
+  }
+
+#pragma unroll
+  for (int j = 0; j < 32; ++j) {
+    const int kr = warp * 32 + j;
+    S[kr * kDim + v] = s[j];
+  }
+}
+
+enum class KdaWyMode : int {
+  kBf16 = 0,      // Current production default (unchanged)
+  kBf16Sync = 1,  // BF16 scan with the 2 missing s_A __syncthreads() barriers added
+  kTf32 = 2,      // FP32 matrices/state + TF32 Tensor Core WY-32 scan
+  kFp32 = 3,      // Sequential exact FP32 recurrence (zero WY chunking)
+};
+
+inline KdaWyMode parse_kda_wy_mode(const char* env) {
+  if (!env || !env[0] || std::strcmp(env, "bf16") == 0) return KdaWyMode::kBf16;
+  if (std::strcmp(env, "bf16_sync") == 0) return KdaWyMode::kBf16Sync;
+  if (std::strcmp(env, "tf32") == 0) return KdaWyMode::kTf32;
+  if (std::strcmp(env, "fp32") == 0) return KdaWyMode::kFp32;
+  throw std::invalid_argument(std::string("unknown MIRAGE_K31_KDA_WY_PREC: ") + env);
+}
+
+inline KdaWyMode kda_wy_mode() {
+  static const KdaWyMode mode = parse_kda_wy_mode(std::getenv("MIRAGE_K31_KDA_WY_PREC"));
+  return mode;
+}
+
 inline void ensure_wy_smem_attr() {}
 
 inline void prefill_kda_wy(PrefillWorkspace ar,
                            const BF* cq, const BF* ck, const BF* cv,
                            const BF* f_in, const BF* b_in, const BF* gate,
                            const float* dt_bias, const float* a_log, const float* o_norm,
-                           float* state, BF* out, int n, cudaStream_t s) {
+                           float* state, BF* out, int n, cudaStream_t s,
+                           KdaWyMode mode = kda_wy_mode()) {
+  if (mode == KdaWyMode::kFp32) {
+    float* O_all = ar.take<float>(static_cast<size_t>(n) * kLocalHeads * kDim);
+    k_prefill_kda_seq_fp32<<<dim3(kLocalHeads, 4), 128, 0, s>>>(
+        cq, ck, cv, f_in, b_in, dt_bias, a_log, state, O_all, n);
+    k_wy_kda_gate_out_all<<<dim3(kLocalHeads / 8, n), 256, 0, s>>>(
+        O_all, gate, o_norm, out, n);
+    return;
+  }
   const int num_chunks = (n + kWyChunk - 1) / kWyChunk;
   const size_t mat_elems = static_cast<size_t>(num_chunks) * kLocalHeads * kWyChunk * kDim;
+  if (mode == KdaWyMode::kTf32) {
+    float* W_all = ar.take<float>(mat_elems);
+    float* U_all = ar.take<float>(mat_elems);
+    float* Q_all = ar.take<float>(mat_elems);
+    float* K_all = ar.take<float>(mat_elems);
+    float* M_all = ar.take<float>(static_cast<size_t>(num_chunks) * kLocalHeads * kWyChunk * kWyChunk);
+    float* dec_all = ar.take<float>(static_cast<size_t>(num_chunks) * kLocalHeads * kDim);
+    float* O_all = ar.take<float>(static_cast<size_t>(n) * kLocalHeads * kDim);
+    k_wy_kda_prep_all<<<dim3(kLocalHeads, num_chunks), 128, 0, s>>>(
+        cq, ck, cv, f_in, b_in, dt_bias, a_log, n, num_chunks,
+        W_all, U_all, Q_all, K_all, M_all, dec_all);
+    k_wy_kda_scan_tf32<<<dim3(kLocalHeads, 4), 128, 0, s>>>(
+        W_all, U_all, Q_all, K_all, M_all, dec_all, state, O_all, n, num_chunks);
+    k_wy_kda_gate_out_all<<<dim3(kLocalHeads / 8, n), 256, 0, s>>>(
+        O_all, gate, o_norm, out, n);
+    return;
+  }
   BF* W_all = ar.take<BF>(mat_elems);
   BF* U_all = ar.take<BF>(mat_elems);
   BF* Q_all = ar.take<BF>(mat_elems);
@@ -1554,8 +1692,13 @@ inline void prefill_kda_wy(PrefillWorkspace ar,
   k_wy_kda_prep_tf32<<<dim3(kLocalHeads, num_chunks), 128, 0, s>>>(
       cq, ck, cv, f_in, b_in, dt_bias, a_log, n, num_chunks,
       W_all, U_all, Q_all, K_all, M_all, dec_all);
-  k_wy_kda_scan_v6_bf16<<<dim3(kLocalHeads, 4), 128, 0, s>>>(
-      W_all, U_all, Q_all, K_all, M_all, dec_all, state, O_all, n, num_chunks);
+  if (mode == KdaWyMode::kBf16Sync) {
+    k_wy_kda_scan_v6_bf16<true><<<dim3(kLocalHeads, 4), 128, 0, s>>>(
+        W_all, U_all, Q_all, K_all, M_all, dec_all, state, O_all, n, num_chunks);
+  } else {
+    k_wy_kda_scan_v6_bf16<false><<<dim3(kLocalHeads, 4), 128, 0, s>>>(
+        W_all, U_all, Q_all, K_all, M_all, dec_all, state, O_all, n, num_chunks);
+  }
   k_wy_kda_gate_out_bf16<<<dim3(kLocalHeads / 8, n), 256, 0, s>>>(
       O_all, gate, o_norm, out, n);
 }
