@@ -683,6 +683,19 @@ def test_diagnosis_keeps_a_correct_parallel_batch_and_wrong_sum_distinct():
     assert not wrong["passed"] and wrong["diagnostic"] == "serial_wrong_answer"
 
 
+@pytest.mark.parametrize(("last", "kind"), [
+    (_jobs_reply(("c", "alpha")), "serial_extra_call"),
+    (_jobs_reply(text="73", reason="length"), "serial_incomplete"),
+    (_jobs_reply(reason="length"), "serial_incomplete"),
+])
+def test_serial_follow_up_distinguishes_extra_work_and_incomplete_generation(last, kind):
+    replies = iter([_jobs_reply(("a", "east")), _jobs_reply(("b", "west")), last])
+    result = asp.replay_workflow_case(lambda _: next(replies), "m", "raw", asp.vth.job_cases(8)["split"],
+                                      diagnose_partial=True)
+    assert not result["passed"] and result["diagnostic"] == kind
+    assert len(result["turns"]) == 3
+
+
 def test_parallel_history_controls_move_one_batch_without_changing_observations():
     cases = asp.build_parallel_history_cases()
     base = asp.vth.job_cases(3)["split"]

@@ -1135,7 +1135,12 @@ def replay_workflow_case(
                     and turn["text"].strip() == case.answer
                 )
                 if diagnostic:
-                    diagnostic = "serial_complete" if turn["passed"] else "serial_wrong_answer"
+                    if turn["passed"]:
+                        diagnostic = "serial_complete"
+                    elif actions and finish == "tool_calls":
+                        diagnostic = "serial_extra_call"
+                    elif finish == "stop" and not actions:
+                        diagnostic = "serial_wrong_answer"
                 break
             if finish != "tool_calls" or not actions or len(actions) > len(step):
                 break
