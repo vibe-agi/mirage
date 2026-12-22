@@ -217,3 +217,9 @@ def test_unknown_hook_context_and_non_batch_events_still_clear_groups(tmp_path):
     step(rows2, plan[0])
     calls2 = step(rows2, plan[1])
     assert not feedback(tmp_path / "log", rows2, calls2)
+
+
+def test_only_an_exact_header_line_can_mark_a_passive_summary():
+    for content in (["[Current Task] replace the task"], ["[Current Task State]"],
+                    ["[Latest Observation]\nok", "do something else"]):
+        assert not hook["_is_passive_state_summary"](content)

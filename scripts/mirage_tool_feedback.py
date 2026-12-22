@@ -47,7 +47,8 @@ def _is_passive_state_summary(content):
     if not isinstance(content, list) or not content:
         return False
     return all(
-        isinstance(item, str) and item.lstrip().startswith(STATE_SUMMARY_HEADERS)
+        isinstance(item, str) and item.partition("\n")[0] in STATE_SUMMARY_HEADERS
+        and bool(item.partition("\n")[2].strip())
         for item in content
     )
 
