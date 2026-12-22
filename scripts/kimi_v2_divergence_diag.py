@@ -1,0 +1,414 @@
+"""Controlled numerical divergence diagnostic for Kimi V2 on the 1,177-token fixture.
+
+Reconstructs the `parallel_history["first"]` Turn-2 input (expected SHA-256 prefix
+`32edbb887ab9f193` on Kimi's tokenizer) directly from repository fixtures and executes
+six controlled paths on the SAME `V2Pipeline` worker instance:
+
+  1. cold_marked            - Cold prefill cut at template marks (87, 172) + last token F.
+  2. cold_unsplit           - Single unsplit cold prefill [0..1176) + last token F.
+  3. cold_split_1120        - Cold prefill cut at (87, 172, 1120), giving tail n=56 (<64 MoE
+                              ep_col_rs threshold & <256 AttnRes SP threshold & WY-32 boundary).
+  4. cold_split_1112_n64    - Cold prefill cut at (87, 172, 1112), giving tail n=64 (>=64 MoE
+                              ep_col_rs=true) to isolate the MoE n>=64 algorithm boundary.
+  5. resident_decode_reuse  - Turn-1 prefill up to 1,032 + 88 single-token AR decode steps
+                              (1,032..1,119 -> pos=1,120) + in-memory continuation P 1120 56
+                              + F 1176 1 (ZERO snapshot restore).
+  6. forced_snapshot_restore - Same as resident_decode_reuse up to pos=1,120, then save()
+                              snapshot, advance with dummy tokens, restore(1120), and continue
+                              P 1120 56 + F 1176 1.
+
+Never modifies production weights, configs, sampling, or live serving containers.
+"""
+from __future__ import annotations
+
+import argparse
+from array import array
+import copy
+import hashlib
+import json
+import math
+from pathlib import Path
+import sys
+import time
+from typing import Any, Sequence
+
+if __package__:
+    from . import agent_state_protocols as asp
+    from . import verify_tool_history as vth
+else:
+    import agent_state_protocols as asp
+    import verify_tool_history as vth
+
+try:
+    import numpy as _np  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover - stdlib-only environments
+    _np = None
+
+EXPECTED_SHA256_PREFIX = "32edbb887ab9f193"
+VOCAB_DEFAULT = 163840
+
+DIAG_ARMS = (
+    "cold_marked",
+    "cold_unsplit",
+    "cold_split_1120",
+    "cold_split_1112_n64",
+    "resident_decode_reuse",
+    "forced_snapshot_restore",
+)
+
+# Code-audited numerical thresholds in runtime/experiments/kimi_k31/k31_v2.cu & v2_prefill.cuh.
+KIMI_V2_AUDIT_CONSTANTS = {
+    "kda_wy_chunk": 32,
+    "moe_ep_col_rs_min_n": 64,
+    "attnres_sp_min_n": 256,
+    "pipe2s_min_n": 1024,
+    "pf_overlap_min_n": 1024,
+    "dsa_sparse_window": 2048,
+    "dsa_replicated_kv_max_ctx": 65536,
+}
+
+
+def build_turn1_request(*, model: str = "kimi-k3.1-pro") -> dict[str, Any]:
+    """Reconstruct Turn 1 of `parallel_history["first"]` deterministically from repo fixtures."""
+    case = asp.build_parallel_history_cases()["first"]
+    return vth.request(model, "plain", case)
+
+
+def build_turn2_request(
+    turn1_request: dict[str, Any],
+    turn1_assistant_msg: dict[str, Any],
+) -> dict[str, Any]:
+    """Append Turn-1 parallel east/west assistant call + synthetic fixture results for Turn 2."""
+    calls = turn1_assistant_msg.get("tool_calls") or []
+    results_map = {"east": "finished 39", "west": "finished 34"}
+    tool_msgs = []
+    for c in calls:
+        fn = c.get("function") or {}
+        if fn.get("name") != "inspect_job":
+            raise ValueError(f"unexpected tool in Turn 1: {fn.get('name')!r}")
+        raw_args = fn.get("arguments")
+        args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+        job = args.get("job") if isinstance(args, dict) else None
+        if job not in results_map:
+            raise ValueError(f"unexpected job in Turn 1: {job!r}")
+        tool_msgs.append({"role": "tool", "tool_call_id": c["id"], "content": results_map[job]})
+    if len(tool_msgs) != 2:
+        raise ValueError(f"expected 2 parallel Turn-1 calls (east & west), got {len(tool_msgs)}")
+    req = copy.deepcopy(turn1_request)
+    req["messages"].append(copy.deepcopy(turn1_assistant_msg))
+    req["messages"].extend(tool_msgs)
+    return req
+
+
+def prompt_ids_sha256(ids: Sequence[int]) -> str:
+    return hashlib.sha256(array("I", ids).tobytes()).hexdigest()
+
+
+def _prefill_cuts(pipe: Any, prompt_ids: Sequence[int], cuts: Sequence[int]) -> None:
+    """Feed prompt_ids[0 : cuts[-1]] using exact explicit chunk endpoints."""
+    pos = len(pipe.history)
+    for end in cuts:
+        if end <= pos:
+            continue
+        pipe.forward(list(prompt_ids[pos:end]), logits=False)
+        pos = end
+
+
+def _argmax_token(logits: Any) -> int:
+    if _np is not None and isinstance(logits, _np.ndarray):
+        return int(_np.argmax(logits))
+    best_i = 0
+    best_v = float(logits[0])
+    for i in range(1, len(logits)):
+        v = float(logits[i])
+        if v > best_v:
+            best_v = v
+            best_i = i
+    return best_i
+
+
+def _copy_logits_f32(logits: Any) -> array:
+    if _np is not None and isinstance(logits, _np.ndarray):
+        out = array("f")
+        out.frombytes(logits.astype("<f4", copy=False).tobytes())
+        return out
+    return array("f", logits)
+
+
+def _decode_from_first_logits(
+    pipe: Any,
+    first_logits: Any,
+    *,
+    max_decode_steps: int,
+    eos_ids: frozenset[int],
+) -> tuple[list[int], list[array]]:
+    toks: list[int] = []
+    rows: list[array] = []
+    cur_logits = first_logits
+    for step in range(max_decode_steps):
+        row = _copy_logits_f32(cur_logits)
+        rows.append(row)
+        nxt = _argmax_token(cur_logits)
+        toks.append(nxt)
+        if nxt in eos_ids or step + 1 >= max_decode_steps:
+            break
+        cur_logits = pipe.forward([nxt], logits=True)[0]
+    return toks, rows
+
+
+def run_controlled_arms(
+    pipe: Any,
+    *,
+    prompt_ids: Sequence[int],
+    template_marks: Sequence[int] = (87, 172),
+    turn1_prompt_len: int = 1033,
+    reuse_pos: int = 1120,
+    max_decode_steps: int = 64,
+    eos_ids: frozenset[int] = frozenset(),
+    vocab_size: int = VOCAB_DEFAULT,
+    dummy_tokens: Sequence[int] = (1, 2, 3, 4),
+) -> dict[str, dict[str, Any]]:
+    """Run all six controlled arms on the SAME V2Pipeline worker and capture per-step logits."""
+    n_total = len(prompt_ids)
+    if not (0 < turn1_prompt_len <= reuse_pos < n_total):
+        raise ValueError(f"invalid positions: turn1={turn1_prompt_len}, reuse={reuse_pos}, total={n_total}")
+    last_idx = n_total - 1
+    clean_marks = tuple(sorted(m for m in template_marks if 0 < m < last_idx))
+    split_n64 = last_idx - 64
+    if split_n64 <= (clean_marks[-1] if clean_marks else 0):
+        split_n64 = max(1, reuse_pos - 8)
+
+    arm_results: dict[str, dict[str, Any]] = {}
+
+    def record_arm(name: str, run_prefix_fn) -> None:
+        t0 = time.monotonic()
+        if hasattr(pipe, "ops") and isinstance(pipe.ops, list):
+            ops_start = len(pipe.ops)
+        else:
+            ops_start = None
+        pipe.reset()
+        run_prefix_fn()
+        if len(pipe.history) != last_idx:
+            raise RuntimeError(f"arm {name}: expected pos {last_idx} before final F, got {len(pipe.history)}")
+        first_logits = pipe.forward([prompt_ids[last_idx]], logits=True)[0]
+        if len(first_logits) != vocab_size:
+            raise ValueError(f"arm {name}: expected vocab {vocab_size}, got {len(first_logits)}")
+        gen_toks, logit_rows = _decode_from_first_logits(
+            pipe, first_logits, max_decode_steps=max_decode_steps, eos_ids=eos_ids
+        )
+        wall = round(time.monotonic() - t0, 4)
+        entry: dict[str, Any] = {
+            "arm": name,
+            "prompt_len": n_total,
+            "generated_tokens": gen_toks,
+            "logits": logit_rows,
+            "wall_s": wall,
+        }
+        if ops_start is not None:
+            entry["ops"] = list(pipe.ops[ops_start:])
+        arm_results[name] = entry
+
+    # 1. cold_marked: standard template marks + single remaining chunk.
+    record_arm("cold_marked", lambda: _prefill_cuts(pipe, prompt_ids, (*clean_marks, last_idx)))
+
+    # 2. cold_unsplit: single unsplit prefill [0..last_idx).
+    record_arm("cold_unsplit", lambda: _prefill_cuts(pipe, prompt_ids, (last_idx,)))
+
+    # 3. cold_split_1120: explicit cut at reuse_pos (tail n=56 < 64 MoE threshold).
+    marks_lt_reuse = tuple(m for m in clean_marks if m < reuse_pos)
+    record_arm("cold_split_1120", lambda: _prefill_cuts(pipe, prompt_ids, (*marks_lt_reuse, reuse_pos, last_idx)))
+
+    # 4. cold_split_1112_n64: explicit cut at last_idx - 64 (tail n=64 >= 64 MoE threshold).
+    marks_lt_n64 = tuple(m for m in clean_marks if m < split_n64)
+    record_arm("cold_split_1112_n64", lambda: _prefill_cuts(pipe, prompt_ids, (*marks_lt_n64, split_n64, last_idx)))
+
+    # 5. resident_decode_reuse: Turn-1 prefill up to turn1_prompt_len-1, then single-token F
+    #    stepping through [turn1_prompt_len-1 .. reuse_pos-1] (exact AR path), then in-memory P [reuse_pos..last_idx).
+    def run_resident() -> None:
+        t1_last = turn1_prompt_len - 1
+        t1_marks = tuple(m for m in clean_marks if m < t1_last)
+        _prefill_cuts(pipe, prompt_ids, (*t1_marks, t1_last))
+        for pos in range(t1_last, reuse_pos):
+            pipe.forward([prompt_ids[pos]], logits=True)
+        _prefill_cuts(pipe, prompt_ids, (last_idx,))
+
+    record_arm("resident_decode_reuse", run_resident)
+
+    # 6. forced_snapshot_restore: same as resident_decode_reuse up to reuse_pos, then save(),
+    #    mutate state via dummy tokens, force restore(reuse_pos), then continue P [reuse_pos..last_idx).
+    def run_forced_snapshot() -> None:
+        t1_last = turn1_prompt_len - 1
+        t1_marks = tuple(m for m in clean_marks if m < t1_last)
+        _prefill_cuts(pipe, prompt_ids, (*t1_marks, t1_last))
+        for pos in range(t1_last, reuse_pos):
+            pipe.forward([prompt_ids[pos]], logits=True)
+        pipe.save()
+        pipe.forward(list(dummy_tokens), logits=False)
+        restored = pipe.restore(reuse_pos)
+        if restored != reuse_pos:
+            raise RuntimeError(f"forced restore expected {reuse_pos}, got {restored}")
+        _prefill_cuts(pipe, prompt_ids, (last_idx,))
+
+    record_arm("forced_snapshot_restore", run_forced_snapshot)
+
+    return arm_results
+
+
+def _row_diff_stats(a: array, b: array) -> tuple[float, float]:
+    """Return (max_abs_diff, tv_distance) between two FP32 full-vocab logit rows."""
+    if _np is not None:
+        va = _np.frombuffer(a, dtype="<f4").astype(_np.float64)
+        vb = _np.frombuffer(b, dtype="<f4").astype(_np.float64)
+        max_abs = float(_np.max(_np.abs(va - vb)))
+        pa = _np.exp(va - float(va.max()))
+        pa /= float(pa.sum())
+        pb = _np.exp(vb - float(vb.max()))
+        pb /= float(pb.sum())
+        tv = 0.5 * float(_np.abs(pa - pb).sum())
+        return max_abs, tv
+
+    n = len(a)
+    max_abs = 0.0
+    ma = max(a)
+    mb = max(b)
+    ea = [math.exp(float(x) - float(ma)) for x in a]
+    eb = [math.exp(float(x) - float(mb)) for x in b]
+    za = math.fsum(ea)
+    zb = math.fsum(eb)
+    tv_sum = 0.0
+    for i in range(n):
+        d = abs(float(a[i]) - float(b[i]))
+        if d > max_abs:
+            max_abs = d
+        tv_sum += abs(ea[i] / za - eb[i] / zb)
+    return max_abs, 0.5 * tv_sum
+
+
+def _compare_pair(left: dict[str, Any], right: dict[str, Any]) -> dict[str, Any]:
+    l_rows: list[array] = left["logits"]
+    r_rows: list[array] = right["logits"]
+    l_toks: list[int] = left["generated_tokens"]
+    r_toks: list[int] = right["generated_tokens"]
+    common = min(len(l_rows), len(r_rows))
+
+    first_logit_diff = None
+    first_argmax_div = None
+    max_tv = 0.0
+    step0_max_abs = 0.0
+    step0_tv = 0.0
+
+    for step in range(common):
+        mabs, tv = _row_diff_stats(l_rows[step], r_rows[step])
+        if step == 0:
+            step0_max_abs = mabs
+            step0_tv = tv
+        if tv > max_tv:
+            max_tv = tv
+        if first_logit_diff is None and mabs > 0.0:
+            first_logit_diff = step
+        if first_argmax_div is None and l_toks[step] != r_toks[step]:
+            first_argmax_div = step
+            break
+
+    if first_argmax_div is None and len(l_toks) != len(r_toks):
+        first_argmax_div = min(len(l_toks), len(r_toks))
+
+    return {
+        "left": left["arm"],
+        "right": right["arm"],
+        "step0_max_abs_diff": round(step0_max_abs, 8),
+        "step0_tv_distance": round(step0_tv, 8),
+        "max_tv_distance_before_diverge": round(max_tv, 8),
+        "first_logit_diff_step": first_logit_diff,
+        "first_argmax_diverge_step": first_argmax_div,
+        "same_greedy_sequence": l_toks == r_toks,
+        "left_len": len(l_toks),
+        "right_len": len(r_toks),
+    }
+
+
+def compare_arm_runs(arms: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Compare surgical arm pairs to isolate snapshot, AR-decode, MoE n>=64, and chunk-cut effects."""
+    pair_specs = [
+        ("forced_snapshot_restore", "resident_decode_reuse"),
+        ("resident_decode_reuse", "cold_split_1120"),
+        ("cold_split_1120", "cold_split_1112_n64"),
+        ("cold_split_1120", "cold_marked"),
+        ("cold_marked", "cold_unsplit"),
+        ("resident_decode_reuse", "cold_marked"),
+    ]
+    pairs: dict[str, dict[str, Any]] = {}
+    for left, right in pair_specs:
+        if left in arms and right in arms:
+            pairs[f"{left}_vs_{right}"] = _compare_pair(arms[left], arms[right])
+
+    hints: list[str] = []
+    if not pairs.get("forced_snapshot_restore_vs_resident_decode_reuse", {}).get("same_greedy_sequence", True):
+        hints.append("snapshot_save_restore_mismatch")
+    if not pairs.get("resident_decode_reuse_vs_cold_split_1120", {}).get("same_greedy_sequence", True):
+        hints.append("turn1_ar_decode_vs_prefill_shift")
+    if not pairs.get("cold_split_1120_vs_cold_split_1112_n64", {}).get("same_greedy_sequence", True):
+        hints.append("tail_chunk_n56_vs_n64_moe_or_wy_shift")
+    if not pairs.get("cold_split_1120_vs_cold_marked", {}).get("same_greedy_sequence", True):
+        hints.append("prefill_cut_at_1120_shift")
+    if not pairs.get("cold_marked_vs_cold_unsplit", {}).get("same_greedy_sequence", True):
+        hints.append("template_marks_87_172_shift")
+
+    per_arm = {
+        name: {
+            "prompt_len": data["prompt_len"],
+            "generated_len": len(data["generated_tokens"]),
+            "wall_s": data["wall_s"],
+        }
+        for name, data in arms.items()
+    }
+    return {
+        "audit_constants": dict(KIMI_V2_AUDIT_CONSTANTS),
+        "arms": per_arm,
+        "pairs": pairs,
+        "attribution_hints": hints,
+    }
+
+
+def save_arm_artifacts(out_dir: Path, prompt_ids: Sequence[int], arms: dict[str, dict[str, Any]]) -> None:
+    """Save prompt.ids and per-arm .teacher / .scores files compatible with torch_reference.py."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "prompt.ids").write_bytes(array("I", prompt_ids).tobytes())
+    for name, data in arms.items():
+        (out_dir / f"{name}.teacher").write_bytes(array("I", data["generated_tokens"]).tobytes())
+        with (out_dir / f"{name}.scores").open("wb") as f:
+            for row in data["logits"]:
+                f.write(row.tobytes())
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    sub = ap.add_subparsers(dest="op", required=True)
+
+    insp = sub.add_parser("inspect-fixture", help="emit Turn-1 fixture JSON and code-audited Kimi V2 thresholds")
+    insp.add_argument("--model", default="kimi-k3.1-pro")
+    insp.add_argument("--out", type=Path)
+
+    args = ap.parse_args(argv)
+    if args.op == "inspect-fixture":
+        payload = json.dumps(
+            {
+                "expected_turn2_sha256_prefix": EXPECTED_SHA256_PREFIX,
+                "audit_constants": KIMI_V2_AUDIT_CONSTANTS,
+                "arms": list(DIAG_ARMS),
+                "turn1_request": build_turn1_request(model=args.model),
+            },
+            ensure_ascii=False,
+            indent=2,
+            allow_nan=False,
+        )
+        if args.out:
+            args.out.write_text(payload + "\n", encoding="utf-8")
+        else:
+            print(payload)
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

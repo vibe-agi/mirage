@@ -1,0 +1,209 @@
+"""Offline tests for the Kimi V2 1,177-token numerical divergence diagnostic."""
+from __future__ import annotations
+
+from array import array
+import hashlib
+import json
+import math
+from pathlib import Path
+import sys
+
+import pytest
+
+from scripts import kimi_v2_divergence_diag as diag
+
+
+class FakeV2Pipeline:
+    """Deterministic in-memory mock of V2Pipeline recording exact prefill/decode/snapshot sequences."""
+
+    def __init__(self, *, vocab: int = 256, logit_perturbation_by_mode: dict[str, tuple[int, float]] | None = None):
+        self.vocab = vocab
+        self.history: list[int] = []
+        self.checkpoints: dict[int, list[int]] = {}
+        self.ops: list[tuple] = []
+        self.used_snapshot_restore = False
+        self.used_single_decode_during_prefix = False
+        self.tail_prefill_chunk_len: int | None = None
+        self.perturbation = logit_perturbation_by_mode or {}
+
+    def reset(self):
+        self.history.clear()
+        self.checkpoints.clear()
+        self.ops.append(("R",))
+        self.used_snapshot_restore = False
+        self.used_single_decode_during_prefix = False
+        self.tail_prefill_chunk_len = None
+
+    def save(self):
+        pos = len(self.history)
+        self.checkpoints[pos] = list(self.history)
+        self.ops.append(("S", pos))
+
+    def restore(self, target: int) -> int:
+        if target not in self.checkpoints:
+            raise KeyError(f"missing checkpoint at {target}")
+        self.history = list(self.checkpoints[target])
+        self.used_snapshot_restore = True
+        self.ops.append(("L", target))
+        return target
+
+    def forward(self, ids: list[int], logits: bool = True):
+        pos = len(self.history)
+        n = len(ids)
+        self.ops.append(("F" if logits else "P", pos, n))
+        if not logits:
+            self.tail_prefill_chunk_len = n
+        elif pos > 0 and n == 1 and pos < 1120:
+            self.used_single_decode_during_prefix = True
+        self.history.extend(ids)
+        if not logits:
+            return [array("f")]
+
+        # Build deterministic logits for next token; perturb based on exact execution path if configured.
+        row = array("f", [-10.0] * self.vocab)
+        step_tok = ord("7") if len(self.history) % 2 == 1 else ord("3")
+        row[step_tok] = 5.0
+        row[ord("a")] = 4.5
+
+        if self.used_snapshot_restore and "forced_snapshot_restore" in self.perturbation:
+            tid, delta = self.perturbation["forced_snapshot_restore"]
+            row[tid] += delta
+        elif self.used_single_decode_during_prefix and "resident_decode_reuse" in self.perturbation:
+            tid, delta = self.perturbation["resident_decode_reuse"]
+            row[tid] += delta
+        elif self.tail_prefill_chunk_len == 56 and "cold_split_1120" in self.perturbation:
+            tid, delta = self.perturbation["cold_split_1120"]
+            row[tid] += delta
+        return [row]
+
+
+def test_reconstruct_fixture_matches_parallel_history_first_and_builds_turn2_request():
+    turn1_req = diag.build_turn1_request(model="kimi-k3.1-pro")
+    assert turn1_req["messages"][0]["role"] == "system"
+    assert turn1_req["messages"][1]["role"] == "user"
+    # Cycle 1 groups alpha + beta into a 2-call batch; cycles 2 & 3 stay serial.
+    assistants = [m for m in turn1_req["messages"] if m["role"] == "assistant"]
+    assert len(assistants[0]["tool_calls"]) == 2
+    assert len(assistants[1]["tool_calls"]) == 1
+
+    # Turn-2 request appends the parallel east+west assistant turn + both tool results cleanly.
+    turn1_assistant = {
+        "role": "assistant",
+        "content": None,
+        "reasoning_content": "Check east and west in parallel.",
+        "tool_calls": [
+            {"id": "call_e", "type": "function", "function": {"name": "inspect_job", "arguments": '{"job":"east"}'}},
+            {"id": "call_w", "type": "function", "function": {"name": "inspect_job", "arguments": '{"job":"west"}'}},
+        ],
+    }
+    turn2_req = diag.build_turn2_request(turn1_req, turn1_assistant)
+    assert turn2_req["messages"][:-3] == turn1_req["messages"]
+    assert turn2_req["messages"][-2] == {"role": "tool", "tool_call_id": "call_e", "content": "finished 39"}
+    assert turn2_req["messages"][-1] == {"role": "tool", "tool_call_id": "call_w", "content": "finished 34"}
+
+
+def test_six_controlled_arms_execute_exact_chunk_and_restore_sequences():
+    # Synthetic 1,177-token prompt with Turn 1 ending at 1,033, 87 decoded tokens to 1,120,
+    # template marks at 87 and 172, and 56 tail prefill tokens + 1 final logits token = 1,177.
+    prompt_ids = [(i * 13 + 7) % 200 for i in range(1177)]
+    pipe = FakeV2Pipeline(vocab=256)
+
+    arms = diag.run_controlled_arms(
+        pipe,
+        prompt_ids=prompt_ids,
+        template_marks=(87, 172),
+        turn1_prompt_len=1033,
+        reuse_pos=1120,
+        max_decode_steps=4,
+        eos_ids=frozenset(),
+        vocab_size=256,
+    )
+    assert list(arms) == list(diag.DIAG_ARMS)
+
+    # Verify exact prefill/decode/snapshot op sequence for every arm!
+    assert arms["cold_marked"]["ops"][:5] == [("R",), ("P", 0, 87), ("P", 87, 85), ("P", 172, 1004), ("F", 1176, 1)]
+    assert arms["cold_unsplit"]["ops"][:3] == [("R",), ("P", 0, 1176), ("F", 1176, 1)]
+    assert arms["cold_split_1120"]["ops"][:6] == [
+        ("R",), ("P", 0, 87), ("P", 87, 85), ("P", 172, 948), ("P", 1120, 56), ("F", 1176, 1),
+    ]
+    assert arms["cold_split_1112_n64"]["ops"][:6] == [
+        ("R",), ("P", 0, 87), ("P", 87, 85), ("P", 172, 940), ("P", 1112, 64), ("F", 1176, 1),
+    ]
+    # Resident decode reuse: Turn-1 prefill up to 1032, then 88 single-token F steps (1032..1119 -> pos 1120),
+    # then P 1120 56 + F 1176 1 with ZERO snapshot restore ("L")!
+    res_ops = arms["resident_decode_reuse"]["ops"]
+    assert res_ops[:4] == [("R",), ("P", 0, 87), ("P", 87, 85), ("P", 172, 860)]
+    assert not any(op[0] == "L" for op in res_ops)
+    assert ("P", 1120, 56) in res_ops
+    assert ("F", 1176, 1) in res_ops
+
+    # Forced snapshot restore: saves at 1120, advances with dummy tokens, restores 1120 via ("L", 1120), then P 1120 56!
+    snap_ops = arms["forced_snapshot_restore"]["ops"]
+    assert ("S", 1120) in snap_ops
+    assert ("L", 1120) in snap_ops
+    assert snap_ops.index(("S", 1120)) < snap_ops.index(("L", 1120)) < snap_ops.index(("P", 1120, 56))
+
+    # SHA-256 of prompt IDs matches raw uint32 little-endian bytes.
+    expected_sha = hashlib.sha256(array("I", prompt_ids).tobytes()).hexdigest()
+    assert diag.prompt_ids_sha256(prompt_ids) == expected_sha
+
+
+def test_pairwise_comparison_attributes_snapshot_vs_decode_vs_moe_n64_divergence():
+    prompt_ids = [(i * 13 + 7) % 200 for i in range(1177)]
+
+    # Case 1: Perturb ONLY forced_snapshot_restore -> must pinpoint snapshot_restore_bug!
+    pipe1 = FakeV2Pipeline(vocab=256, logit_perturbation_by_mode={"forced_snapshot_restore": (ord("a"), 2.0)})
+    arms1 = diag.run_controlled_arms(
+        pipe1, prompt_ids=prompt_ids, template_marks=(87, 172), turn1_prompt_len=1033,
+        reuse_pos=1120, max_decode_steps=3, eos_ids=frozenset(), vocab_size=256,
+    )
+    cmp1 = diag.compare_arm_runs(arms1)
+    assert cmp1["pairs"]["forced_snapshot_restore_vs_resident_decode_reuse"]["same_greedy_sequence"] is False
+    assert cmp1["pairs"]["forced_snapshot_restore_vs_resident_decode_reuse"]["first_argmax_diverge_step"] == 0
+    assert "snapshot_save_restore_mismatch" in cmp1["attribution_hints"]
+
+    # Case 2: Perturb ONLY n=56 tail prefill (cold_split_1120) -> must pinpoint moe_ep_col_rs_or_tail_chunk!
+    pipe2 = FakeV2Pipeline(vocab=256, logit_perturbation_by_mode={"cold_split_1120": (ord("a"), 2.0)})
+    arms2 = diag.run_controlled_arms(
+        pipe2, prompt_ids=prompt_ids, template_marks=(87, 172), turn1_prompt_len=1033,
+        reuse_pos=1120, max_decode_steps=3, eos_ids=frozenset(), vocab_size=256,
+    )
+    cmp2 = diag.compare_arm_runs(arms2)
+    assert cmp2["pairs"]["cold_split_1120_vs_cold_split_1112_n64"]["same_greedy_sequence"] is False
+    assert cmp2["pairs"]["cold_split_1120_vs_cold_marked"]["same_greedy_sequence"] is False
+    assert "tail_chunk_n56_vs_n64_moe_or_wy_shift" in cmp2["attribution_hints"]
+
+    # Case 3: Perturb ONLY resident_decode_reuse -> must pinpoint ar_decode_vs_prefill_on_turn1!
+    pipe3 = FakeV2Pipeline(vocab=256, logit_perturbation_by_mode={"resident_decode_reuse": (ord("a"), 2.0)})
+    arms3 = diag.run_controlled_arms(
+        pipe3, prompt_ids=prompt_ids, template_marks=(87, 172), turn1_prompt_len=1033,
+        reuse_pos=1120, max_decode_steps=3, eos_ids=frozenset(), vocab_size=256,
+    )
+    cmp3 = diag.compare_arm_runs(arms3)
+    assert cmp3["pairs"]["resident_decode_reuse_vs_cold_split_1120"]["same_greedy_sequence"] is False
+    assert "turn1_ar_decode_vs_prefill_shift" in cmp3["attribution_hints"]
+
+    # Ensure strict JSON serialization (allow_nan=False).
+    json.dumps(cmp3, ensure_ascii=False, allow_nan=False)
+
+
+def test_save_arm_artifacts_and_cli_inspect_fixture(tmp_path: Path):
+    prompt_ids = [(i * 7 + 3) % 200 for i in range(1177)]
+    pipe = FakeV2Pipeline(vocab=256)
+    arms = diag.run_controlled_arms(
+        pipe, prompt_ids=prompt_ids, template_marks=(87, 172), turn1_prompt_len=1033,
+        reuse_pos=1120, max_decode_steps=3, eos_ids=frozenset(), vocab_size=256,
+    )
+    art_dir = tmp_path / "artifacts"
+    diag.save_arm_artifacts(art_dir, prompt_ids, arms)
+    assert (art_dir / "prompt.ids").stat().st_size == 1177 * 4
+    for name in diag.DIAG_ARMS:
+        assert (art_dir / f"{name}.teacher").stat().st_size == 3 * 4
+        assert (art_dir / f"{name}.scores").stat().st_size == 3 * 256 * 4
+
+    out_json = tmp_path / "fixture.json"
+    assert diag.main(["inspect-fixture", "--out", str(out_json)]) == 0
+    doc = json.loads(out_json.read_text(encoding="utf-8"))
+    assert doc["expected_turn2_sha256_prefix"] == "32edbb887ab9f193"
+    assert doc["audit_constants"]["kda_wy_chunk"] == 32
+    assert doc["audit_constants"]["moe_ep_col_rs_min_n"] == 64
