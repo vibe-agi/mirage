@@ -197,10 +197,34 @@ const char* mode_name(KdaWyMode m) {
   switch (m) {
     case KdaWyMode::kBf16: return "bf16";
     case KdaWyMode::kBf16Sync: return "bf16_sync";
+    case KdaWyMode::kBf16Dbuf: return "bf16_dbuf";
     case KdaWyMode::kTf32: return "tf32";
     case KdaWyMode::kFp32: return "fp32";
   }
   return "?";
+}
+
+float bench_mode_ms(const DevBuffers& d, int n, KdaWyMode mode, int warmup, int iters, cudaStream_t stream) {
+  const size_t state_n = static_cast<size_t>(kLocalHeads) * kDim * kDim;
+  auto step = [&]() {
+    cudaMemsetAsync(d.state, 0, state_n * sizeof(float), stream);
+    PrefillWorkspace ar{d.ws, d.ws_bytes};
+    prefill_kda_wy(ar, d.cq, d.ck, d.cv, d.f_in, d.b_in, d.gate,
+                   d.dt_bias, d.a_log, d.o_norm, d.state, d.out, n, stream, mode);
+  };
+  for (int i = 0; i < warmup; ++i) step();
+  cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+  cudaEventCreate(&ev0);
+  cudaEventCreate(&ev1);
+  cudaEventRecord(ev0, stream);
+  for (int i = 0; i < iters; ++i) step();
+  cudaEventRecord(ev1, stream);
+  cudaEventSynchronize(ev1);
+  float ms = 0.f;
+  cudaEventElapsedTime(&ms, ev0, ev1);
+  cudaEventDestroy(ev0);
+  cudaEventDestroy(ev1);
+  return ms / static_cast<float>(iters);
 }
 
 }  // namespace
@@ -208,11 +232,14 @@ const char* mode_name(KdaWyMode m) {
 int main(int argc, char** argv) {
   std::string mode_arg = "all";
   int n = 1176;
+  bool do_bench = false;
   for (int i = 1; i < argc; ++i) {
     if (std::strncmp(argv[i], "--mode=", 7) == 0) {
       mode_arg = argv[i] + 7;
     } else if (std::strncmp(argv[i], "--n=", 4) == 0) {
       n = std::atoi(argv[i] + 4);
+    } else if (std::strcmp(argv[i], "--bench") == 0) {
+      do_bench = true;
     }
   }
   if (n < 260) {
@@ -225,6 +252,7 @@ int main(int argc, char** argv) {
       mirage::k31::v2::parse_kda_wy_mode(nullptr) != KdaWyMode::kBf16 ||
       mirage::k31::v2::parse_kda_wy_mode("bf16") != KdaWyMode::kBf16 ||
       mirage::k31::v2::parse_kda_wy_mode("bf16_sync") != KdaWyMode::kBf16Sync ||
+      mirage::k31::v2::parse_kda_wy_mode("bf16_dbuf") != KdaWyMode::kBf16Dbuf ||
       mirage::k31::v2::parse_kda_wy_mode("tf32") != KdaWyMode::kTf32 ||
       mirage::k31::v2::parse_kda_wy_mode("fp32") != KdaWyMode::kFp32) {
     std::fprintf(stderr, "parse_kda_wy_mode self-check failed\n");
@@ -270,13 +298,14 @@ int main(int argc, char** argv) {
 
   std::vector<KdaWyMode> modes;
   if (mode_arg == "all") {
-    modes = {KdaWyMode::kFp32, KdaWyMode::kTf32, KdaWyMode::kBf16Sync, KdaWyMode::kBf16};
+    modes = {KdaWyMode::kFp32, KdaWyMode::kTf32, KdaWyMode::kBf16Sync, KdaWyMode::kBf16Dbuf, KdaWyMode::kBf16};
   } else {
     modes = {mirage::k31::v2::parse_kda_wy_mode(mode_arg.c_str())};
   }
 
-  RunOut ref_fp32;
+  RunOut ref_fp32, ref_bf16_sync_un, ref_bf16_sync_mk;
   bool have_ref = false;
+  bool have_sync_ref = false;
   if (mode_arg == "all") {
     ref_fp32 = run_chunks(dev, n, c_unsplit, KdaWyMode::kFp32, stream);
     have_ref = true;
@@ -288,6 +317,12 @@ int main(int argc, char** argv) {
     RunOut r_mk = run_chunks(dev, n, c_marked, m, stream);
     RunOut r_sp = run_chunks(dev, n, c_split_tail, m, stream);
     RunOut r_rep = run_chunks(dev, n, c_marked, m, stream);
+
+    if (m == KdaWyMode::kBf16Sync) {
+      ref_bf16_sync_un = r_un;
+      ref_bf16_sync_mk = r_mk;
+      have_sync_ref = true;
+    }
 
     ErrStats mk_out = compare_bf16(r_mk.out, r_un.out);
     ErrStats mk_st = compare_f32(r_mk.state, r_un.state);
@@ -322,11 +357,30 @@ int main(int argc, char** argv) {
         ++failures;
       }
     }
-    if (m == KdaWyMode::kBf16Sync) {
+    if (m == KdaWyMode::kBf16Sync || m == KdaWyMode::kBf16Dbuf) {
       if (rep_out.bit_diffs != 0 || rep_st.bit_diffs != 0) {
-        std::fprintf(stderr, "FAIL: bf16_sync was not repeatable!\n");
+        std::fprintf(stderr, "FAIL: %s was not repeatable!\n", mode_name(m));
         ++failures;
       }
+    }
+    if (m == KdaWyMode::kBf16Dbuf && have_sync_ref) {
+      ErrStats eq_un_out = compare_bf16(r_un.out, ref_bf16_sync_un.out);
+      ErrStats eq_un_st = compare_f32(r_un.state, ref_bf16_sync_un.state);
+      ErrStats eq_mk_out = compare_bf16(r_mk.out, ref_bf16_sync_mk.out);
+      ErrStats eq_mk_st = compare_f32(r_mk.state, ref_bf16_sync_mk.state);
+      if (eq_un_out.bit_diffs != 0 || eq_un_st.bit_diffs != 0 || eq_mk_out.bit_diffs != 0 || eq_mk_st.bit_diffs != 0) {
+        std::fprintf(stderr,
+                     "FAIL: bf16_dbuf must be bit-identical to bf16_sync! diffs=(%zu,%zu,%zu,%zu)\n",
+                     eq_un_out.bit_diffs, eq_un_st.bit_diffs, eq_mk_out.bit_diffs, eq_mk_st.bit_diffs);
+        ++failures;
+      }
+    }
+  }
+
+  if (do_bench) {
+    for (KdaWyMode m : modes) {
+      float ms = bench_mode_ms(dev, n, m, 5, 25, stream);
+      std::printf("bench mode=%-9s n=%d avg_ms=%.4f\n", mode_name(m), n, ms);
     }
   }
 

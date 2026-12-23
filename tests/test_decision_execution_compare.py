@@ -646,3 +646,86 @@ def test_neutral_text_does_not_substitute_a_near_match():
         return 3 if x == "source" else 2 * len(x.split())
     with pytest.raises(ValueError, match="exact"):
         dec.build_neutral_matched_reasoning("source", token_len=count)
+
+
+def test_stage1_effort_override_empty_decision_diagnostics_and_unseen_hard_suite():
+    kimi_dir = str(Path(__file__).resolve().parents[1] / "runtime" / "experiments" / "kimi_k31")
+    if kimi_dir not in sys.path:
+        sys.path.insert(0, kimi_dir)
+    import chat as kimi_chat
+
+    class ByteTok:
+        pieces = [bytes([i]) for i in range(256)]
+        def encode(self, s: str) -> list[int]:
+            return list(s.encode("utf-8"))
+
+    # 1. Stage-1 effort sweep preserves high baseline by default and renders high/low/off/max cleanly in Kimi chat.
+    base_req = vth.request("kimi-k3.1-pro", "plain", vth.job_cases(3)["queued"])
+    assert base_req["reasoning_effort"] == "high"
+    default_s1 = dec.build_stage1_decision_request(base_req)
+    assert default_s1["reasoning_effort"] == "high"
+    assert kimi_chat.Prompt(ByteTok(), default_s1).thinking is True
+
+    for eff in ("high", "low", "max"):
+        req_e = dec.build_stage1_decision_request(base_req, stage1_effort=eff)
+        assert req_e["reasoning_effort"] == eff
+        assert req_e["chat_template_kwargs"] == {"enable_thinking": True, "thinking_effort": eff}
+        p = kimi_chat.Prompt(ByteTok(), req_e)
+        assert p.ids and p.thinking is True
+
+    req_off = dec.build_stage1_decision_request(base_req, stage1_effort="off")
+    assert "reasoning_effort" not in req_off
+    assert req_off["chat_template_kwargs"] == {"enable_thinking": False}
+    p_off = kimi_chat.Prompt(ByteTok(), req_off)
+    assert p_off.ids and p_off.thinking is False
+
+    with pytest.raises(ValueError, match="stage1_effort"):
+        dec.build_stage1_decision_request(base_req, stage1_effort="medium")
+
+    # 2. Empty-decision failure (HTTP 200, finish_reason=stop, 159 tokens, empty content) preserves full diagnostics.
+    deploy_case = asp.build_unseen_workflow_cases()["deploy_rollout_wait"]
+    seen_efforts = []
+
+    def post_empty(req):
+        seen_efforts.append((req.get("reasoning_effort"), req.get("chat_template_kwargs")))
+        return _result("", finish="stop", reasoning="Model reasoned for 159 tokens and stopped before emitting JSON.", count=159)
+
+    wf_empty = dec.replay_workflow_abc(
+        post_empty,
+        "kimi-k3.1-pro",
+        deploy_case,
+        arms=(dec.EPHEMERAL_PLAN_ARM,),
+        stage1_effort="low",
+    )
+    assert seen_efforts == [("low", {"enable_thinking": True, "thinking_effort": "low"})]
+    arm_row = wf_empty["arms"][dec.EPHEMERAL_PLAN_ARM]
+    assert arm_row["passed"] is False
+    t0 = arm_row["turns"][0]
+    assert t0["decision_ok"] is False
+    assert t0["stage1_tokens"] == 159
+    diag_info = t0["stage1_diagnostics"]
+    assert diag_info["finish_reason"] == "stop"
+    assert diag_info["raw_text"] == ""
+    assert diag_info["reasoning_chars"] > 0
+    assert "159 tokens" in diag_info["reasoning_tail"]
+    assert diag_info["emitted_tool_calls"] == []
+
+    # 3. Extended unseen_hard suite has 6 diverse multi-hop/deduction tasks rendering cleanly across efforts.
+    hard = dec.build_extended_unseen_cases()
+    assert set(hard) == {
+        "unseen_conditional_parallel_sum",
+        "unseen_error_recovery_fallback",
+        "unseen_stale_cache_invalidation",
+        "unseen_four_step_pipeline",
+        "unseen_deduction_weighted_threshold",
+        "unseen_deduction_state_transform",
+    }
+    assert all(len(c.required) >= 2 for c in hard.values())
+    assert len(hard["unseen_four_step_pipeline"].required) == 4
+    assert len(hard["unseen_conditional_parallel_sum"].required[1]) == 2
+    assert len(hard["unseen_deduction_weighted_threshold"].required[0]) == 2
+    for c in hard.values():
+        req = vth.request("kimi-k3.1-pro", "plain", c)
+        for eff in ("high", "low", "off"):
+            p = kimi_chat.Prompt(ByteTok(), dec.build_stage1_decision_request(req, stage1_effort=eff))
+            assert p.ids and p.thinking is (eff != "off")

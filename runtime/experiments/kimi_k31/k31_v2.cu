@@ -1972,8 +1972,11 @@ struct EngineV2 {
       int global_pos = -1;
       std::ofstream bin;
       std::ofstream meta;
+      std::ofstream sub_bin;
+      std::ofstream sub_meta;
       std::vector<uint16_t> hbuf;
       bool active() const { return local_row >= 0 && bin.is_open() && meta.is_open(); }
+      bool sub_active() const { return active() && sub_bin.is_open() && sub_meta.is_open(); }
       void init(int r, int hpos, int n_tok) {
         if (r != 0) return;
         const char* out_path = std::getenv("MIRAGE_K31_LAYER_TAP_OUT");
@@ -1985,19 +1988,29 @@ struct EngineV2 {
         global_pos = target;
         bin.open(out_path, std::ios::binary | std::ios::app);
         meta.open(std::string(out_path) + ".jsonl", std::ios::app);
+        const char* sub_env = std::getenv("MIRAGE_K31_LAYER0_SUBTAP");
+        if (sub_env && sub_env[0] == '1') {
+          const std::string sub_path = std::string(out_path) + ".l0sub.bin";
+          sub_bin.open(sub_path, std::ios::binary | std::ios::app);
+          sub_meta.open(sub_path + ".jsonl", std::ios::app);
+        }
         hbuf.resize(kHidden);
       }
-      void record(const BF* dev_row, int layer, const char* stage, const char* kind, cudaStream_t s) {
-        if (!active()) return;
-        ck(cudaMemcpyAsync(hbuf.data(), dev_row, kHidden * sizeof(BF), cudaMemcpyDeviceToHost, s), "layer_tap D2H");
+      void write_row(std::ofstream& bstream, std::ofstream& mstream,
+                     const BF* dev_row, int elems, int layer, const char* stage, const char* kind, cudaStream_t s) {
+        if (static_cast<int>(hbuf.size()) < elems) hbuf.resize(elems);
+        ck(cudaMemcpyAsync(hbuf.data(), dev_row, static_cast<size_t>(elems) * sizeof(BF), cudaMemcpyDeviceToHost, s),
+           "layer_tap D2H");
         ck(cudaStreamSynchronize(s), "layer_tap sync");
-        bin.write(reinterpret_cast<const char*>(hbuf.data()), static_cast<std::streamsize>(kHidden * sizeof(BF)));
-        bin.flush();
+        bstream.write(reinterpret_cast<const char*>(hbuf.data()),
+                      static_cast<std::streamsize>(static_cast<size_t>(elems) * sizeof(BF)));
+        bstream.flush();
         double sq = 0.0, mx = 0.0;
         uint64_t h = 14695981039346656037ull;
         const uint8_t* bytes = reinterpret_cast<const uint8_t*>(hbuf.data());
-        for (size_t i = 0; i < kHidden * sizeof(BF); ++i) h = (h ^ bytes[i]) * 1099511628211ull;
-        for (int i = 0; i < kHidden; ++i) {
+        for (size_t i = 0; i < static_cast<size_t>(elems) * sizeof(BF); ++i)
+          h = (h ^ bytes[i]) * 1099511628211ull;
+        for (int i = 0; i < elems; ++i) {
           uint32_t u = static_cast<uint32_t>(hbuf[i]) << 16;
           float fv = 0.f;
           std::memcpy(&fv, &u, sizeof(float));
@@ -2005,13 +2018,21 @@ struct EngineV2 {
           sq += a * a;
           if (a > mx) mx = a;
         }
-        char line[256];
+        char line[320];
         std::snprintf(
             line, sizeof(line),
-            "{\"pos\":%d,\"layer\":%d,\"stage\":\"%s\",\"kind\":\"%s\",\"l2\":%.8f,\"max_abs\":%.8f,\"fnv1a64\":\"%016llx\"}\n",
-            global_pos, layer, stage, kind, std::sqrt(sq), mx, static_cast<unsigned long long>(h));
-        meta << line;
-        meta.flush();
+            "{\"pos\":%d,\"layer\":%d,\"stage\":\"%s\",\"kind\":\"%s\",\"elems\":%d,\"l2\":%.8f,\"max_abs\":%.8f,\"fnv1a64\":\"%016llx\"}\n",
+            global_pos, layer, stage, kind, elems, std::sqrt(sq), mx, static_cast<unsigned long long>(h));
+        mstream << line;
+        mstream.flush();
+      }
+      void record(const BF* dev_row, int layer, const char* stage, const char* kind, cudaStream_t s) {
+        if (!active()) return;
+        write_row(bin, meta, dev_row, kHidden, layer, stage, kind, s);
+      }
+      void record_sub(const BF* dev_row, int elems, int layer, const char* stage, const char* kind, cudaStream_t s) {
+        if (!sub_active()) return;
+        write_row(sub_bin, sub_meta, dev_row, elems, layer, stage, kind, s);
       }
     } layer_tap;
     layer_tap.init(rank, host_pos, n);
@@ -2385,6 +2406,17 @@ struct EngineV2 {
         k.fa.gemm(blas, sub, x, fa_buf, n, kDim, false, stream);
         k.fb.gemm(blas, sub, fa_buf, f_buf, n, kLocalWide, false, stream);
         PM("pf_kda_in");
+        if (li == 0 && layer_tap.sub_active()) {
+          const size_t lr = static_cast<size_t>(layer_tap.local_row);
+          layer_tap.record_sub(x + lr * kHidden, kHidden, 0, "l0_x_in", "kda_in", stream);
+          layer_tap.record_sub(raw_q + lr * kLocalWide, kLocalWide, 0, "l0_raw_q", "kda_in", stream);
+          layer_tap.record_sub(raw_k + lr * kLocalWide, kLocalWide, 0, "l0_raw_k", "kda_in", stream);
+          layer_tap.record_sub(raw_v + lr * kLocalWide, kLocalWide, 0, "l0_raw_v", "kda_in", stream);
+          layer_tap.record_sub(gate + lr * kLocalWide, kLocalWide, 0, "l0_gate", "kda_in", stream);
+          layer_tap.record_sub(b_buf + lr * kLocalHeads, kLocalHeads, 0, "l0_b_buf", "kda_in", stream);
+          layer_tap.record_sub(fa_buf + lr * kDim, kDim, 0, "l0_fa_buf", "kda_in", stream);
+          layer_tap.record_sub(f_buf + lr * kLocalWide, kLocalWide, 0, "l0_f_buf", "kda_in", stream);
+        }
 
         k_prefill_kda_conv_split<<<dim3(3 * kLocalWide / 256, (n + 15) / 16), 256, 0, stream>>>(
             raw_q, raw_k, raw_v, k.conv_state, k.conv_q, k.conv_k, k.conv_v,
@@ -2392,13 +2424,27 @@ struct EngineV2 {
         k_prefill_kda_save_hist_split<<<3 * kLocalWide / 256, 256, 0, stream>>>(
             raw_q, raw_k, raw_v, k.conv_state, n);
         PM("pf_kda_conv");
+        if (li == 0 && layer_tap.sub_active()) {
+          const size_t lr = static_cast<size_t>(layer_tap.local_row);
+          layer_tap.record_sub(conv_q + lr * kLocalWide, kLocalWide, 0, "l0_conv_q", "kda_conv", stream);
+          layer_tap.record_sub(conv_k + lr * kLocalWide, kLocalWide, 0, "l0_conv_k", "kda_conv", stream);
+          layer_tap.record_sub(conv_v + lr * kLocalWide, kLocalWide, 0, "l0_conv_v", "kda_conv", stream);
+        }
 
         prefill_kda_wy(sub, conv_q, conv_k, conv_v, f_buf, b_buf, gate, k.dt, k.alog, k.o_norm,
                        k.state, att_out, n, stream);
         PM("pf_kda_wy");
+        if (li == 0 && layer_tap.sub_active()) {
+          const size_t lr = static_cast<size_t>(layer_tap.local_row);
+          layer_tap.record_sub(att_out + lr * kLocalWide, kLocalWide, 0, "l0_att_out", "kda_wy", stream);
+        }
         run_proj_rdma_res(k.o, sub, att_out, kLocalWide, send_h, false,
                           bank, (li % 12) == 0, bank + 1, &ly.before_mlp, nullptr,
                           "pf_kda_oproj", "pf_rdma_attn", "pf_mlp_res");
+        if (li == 0 && layer_tap.sub_active()) {
+          const size_t lr = static_cast<size_t>(layer_tap.local_row);
+          layer_tap.record_sub(x + lr * kHidden, kHidden, 0, "l0_post_attn", "kda_post", stream);
+        }
       } else {
         const auto& d = *ly.dsa;
         const bool need_idx = (host_pos + n > kWindow);
