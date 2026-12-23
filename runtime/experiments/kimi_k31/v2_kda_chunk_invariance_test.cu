@@ -1,11 +1,13 @@
-// Standalone CUDA test for Kimi V2 KDA 4-mode precision & chunk-invariance ablation:
+// Standalone CUDA test for Kimi V2 KDA precision & chunk-invariance ablation:
 //   1. bf16      - current production BF16 WY-32 scan
 //   2. bf16_sync - BF16 WY-32 scan with the 2 missing s_A __syncthreads() barriers added
 //   3. tf32      - FP32 matrices/state + TF32 Tensor Core WY-32 scan
 //   4. fp32      - sequential exact FP32 recurrence (bit-identical across arbitrary P splits)
+//   5. bf16_dbuf - double-buffered scan
+//   6. bf16_pipe - double-buffered scan with asynchronous prefetch
 //
 // Usage:
-//   ./v2_kda_chunk_invariance_test [--mode=all|bf16|bf16_sync|tf32|fp32] [--n=1176]
+//   ./v2_kda_chunk_invariance_test [--mode=all|bf16|bf16_sync|bf16_dbuf|bf16_pipe|tf32|fp32] [--n=1176]
 // Also suitable for `compute-sanitizer --tool racecheck ./v2_kda_chunk_invariance_test --mode=bf16_sync`.
 #include "v2_prefill.cuh"
 
@@ -15,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -116,7 +119,7 @@ struct DevBuffers {
     const size_t wide_n = static_cast<size_t>(n) * kLocalWide;
     const size_t head_n = static_cast<size_t>(n) * kLocalHeads;
     const size_t state_n = static_cast<size_t>(kLocalHeads) * kDim * kDim;
-    ws_bytes = 256ull << 20;  // 256 MiB ample for all 4 modes at n <= 2048
+    ws_bytes = 256ull << 20;  // Includes the TF32 workspace for a 4096-token prefill.
     auto ck_alloc = [](auto** p, size_t elems) {
       cudaError_t e = cudaMalloc(p, elems * sizeof(**p));
       if (e != cudaSuccess) {
@@ -289,8 +292,9 @@ int main(int argc, char** argv) {
       do_bench = true;
     }
   }
-  if (n < 260) {
-    std::fprintf(stderr, "--n must be >= 260\n");
+  // The edge suite reuses the same input buffers for up to 87 rows.
+  if (n < 87 || n > 4096) {
+    std::fprintf(stderr, "--n must be in [87, 4096]\n");
     return 2;
   }
 
@@ -341,8 +345,11 @@ int main(int argc, char** argv) {
   cudaMemcpyAsync(dev.o_norm, h_norm.data(), kDim * sizeof(float), cudaMemcpyHostToDevice, stream);
 
   const std::vector<int> c_unsplit = {n};
-  const std::vector<int> c_marked = {87, 85, n - 172};
-  const std::vector<int> c_split_tail = {87, 85, n - 172 - 56, 56};
+  // Short racecheck runs need a positive prefix even with a 56-row tail.
+  const std::vector<int> c_marked = n > 228 ? std::vector<int>{87, 85, n - 172}
+                                             : std::vector<int>{1, 32, n - 33};
+  const std::vector<int> c_split_tail = n > 228 ? std::vector<int>{87, 85, n - 228, 56}
+                                                 : std::vector<int>{n - 56, 56};
 
   std::vector<KdaWyMode> modes;
   if (mode_arg == "all") {
@@ -351,7 +358,7 @@ int main(int argc, char** argv) {
     modes = {mirage::k31::v2::parse_kda_wy_mode(mode_arg.c_str())};
   }
 
-  RunOut ref_fp32, ref_bf16_sync_un, ref_bf16_sync_mk;
+  RunOut ref_fp32, ref_bf16_sync_un, ref_bf16_sync_mk, ref_bf16_sync_sp;
   bool have_ref = false;
   bool have_sync_ref = false;
   if (mode_arg == "all") {
@@ -365,12 +372,6 @@ int main(int argc, char** argv) {
     RunOut r_mk = run_chunks(dev, n, c_marked, m, stream);
     RunOut r_sp = run_chunks(dev, n, c_split_tail, m, stream);
     RunOut r_rep = run_chunks(dev, n, c_marked, m, stream);
-
-    if (m == KdaWyMode::kBf16Sync) {
-      ref_bf16_sync_un = r_un;
-      ref_bf16_sync_mk = r_mk;
-      have_sync_ref = true;
-    }
 
     ErrStats mk_out = compare_bf16(r_mk.out, r_un.out);
     ErrStats mk_st = compare_f32(r_mk.state, r_un.state);
@@ -411,15 +412,31 @@ int main(int argc, char** argv) {
         ++failures;
       }
     }
-    if ((m == KdaWyMode::kBf16Dbuf || m == KdaWyMode::kBf16Pipe) && have_sync_ref) {
+    if (m == KdaWyMode::kBf16Sync) {
+      ref_bf16_sync_un = std::move(r_un);
+      ref_bf16_sync_mk = std::move(r_mk);
+      ref_bf16_sync_sp = std::move(r_sp);
+      have_sync_ref = true;
+    }
+    if (m == KdaWyMode::kBf16Dbuf || m == KdaWyMode::kBf16Pipe) {
+      if (!have_sync_ref) {
+        ref_bf16_sync_un = run_chunks(dev, n, c_unsplit, KdaWyMode::kBf16Sync, stream);
+        ref_bf16_sync_mk = run_chunks(dev, n, c_marked, KdaWyMode::kBf16Sync, stream);
+        ref_bf16_sync_sp = run_chunks(dev, n, c_split_tail, KdaWyMode::kBf16Sync, stream);
+        have_sync_ref = true;
+      }
       ErrStats eq_un_out = compare_bf16(r_un.out, ref_bf16_sync_un.out);
       ErrStats eq_un_st = compare_f32(r_un.state, ref_bf16_sync_un.state);
       ErrStats eq_mk_out = compare_bf16(r_mk.out, ref_bf16_sync_mk.out);
       ErrStats eq_mk_st = compare_f32(r_mk.state, ref_bf16_sync_mk.state);
-      if (eq_un_out.bit_diffs != 0 || eq_un_st.bit_diffs != 0 || eq_mk_out.bit_diffs != 0 || eq_mk_st.bit_diffs != 0) {
-        std::fprintf(stderr,
-                     "FAIL: %s must be bit-identical to bf16_sync! diffs=(%zu,%zu,%zu,%zu)\n",
-                     mode_name(m), eq_un_out.bit_diffs, eq_un_st.bit_diffs, eq_mk_out.bit_diffs, eq_mk_st.bit_diffs);
+      ErrStats eq_sp_out = compare_bf16(r_sp.out, ref_bf16_sync_sp.out);
+      ErrStats eq_sp_st = compare_f32(r_sp.state, ref_bf16_sync_sp.state);
+      std::printf("mode=%s vs bf16_sync n=%d unsplit/marked/split56 output,state diffs=(%zu,%zu,%zu,%zu,%zu,%zu)\n",
+                  mode_name(m), n, eq_un_out.bit_diffs, eq_un_st.bit_diffs, eq_mk_out.bit_diffs,
+                  eq_mk_st.bit_diffs, eq_sp_out.bit_diffs, eq_sp_st.bit_diffs);
+      if (eq_un_out.bit_diffs || eq_un_st.bit_diffs || eq_mk_out.bit_diffs ||
+          eq_mk_st.bit_diffs || eq_sp_out.bit_diffs || eq_sp_st.bit_diffs) {
+        std::fprintf(stderr, "FAIL: %s must be bit-identical to bf16_sync!\n", mode_name(m));
         ++failures;
       }
     }
