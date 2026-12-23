@@ -358,3 +358,38 @@ def test_kda_dbuf_five_barrier_and_q8_notile_static_contracts():
     assert "<= 49152" in body
     loop_body = body[body.index("for (int ch_id = 0;") :]
     assert loop_body.count("__syncthreads();") == 5
+
+
+def test_blas_no_reduced_red_startup_log_and_cache_isolation_contracts():
+    root = Path(__file__).resolve().parents[1] / "runtime" / "experiments" / "kimi_k31"
+    prefill = (root / "v2_prefill.cuh").read_text(encoding="utf-8")
+    v2 = (root / "k31_v2.cu").read_text(encoding="utf-8")
+    pipe = (root / "v2_pipeline.py").read_text(encoding="utf-8")
+    dep = (root / "deploy.py").read_text(encoding="utf-8")
+    mk = (root / "Makefile").read_text(encoding="utf-8")
+
+    # 1. Default OFF switch + cuBLAS flag + runtime cublasGetMathMode verification.
+    assert "MIRAGE_K31_BLAS_NO_REDUCED_RED" in prefill
+    assert "CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION" in prefill
+    assert "cublasGetMathMode(handle, &math_mode)" in prefill
+    assert "bool disallow_reduced_precision_reduction = false;" in prefill
+
+    # 2. Worker READY stderr startup log exposes active precision config.
+    assert '<< ", kda_wy=" << kda_wy_mode_name(kda_wy_mode())' in v2
+    assert '<< ", blas_no_reduced_red=" << blas.disallow_reduced_precision_reduction' in v2
+    assert '<< ", blas_math=0x"' in v2
+
+    # 3. Worker-side prefix cache header + disk filename isolation (unchanged when default).
+    assert "precision_cache_tag()" in v2
+    assert "prefix_cache_header(" in v2
+    assert "prefix_cache_file(" in v2
+
+    # 4. Frontend & deploy env forwarding + namespace isolation.
+    for key in ("MIRAGE_K31_KDA_WY_PREC", "MIRAGE_K31_BLAS_NO_REDUCED_RED", "MIRAGE_K31_Q8_NO_TILE"):
+        assert f'"{key}"' in pipe
+    assert "V2_LAYOUT + v2_precision_cache_suffix()" in pipe
+    assert "_V2_FORWARD_ENVS" in dep
+
+    # 5. Standalone single-GPU cuBLAS test and Makefile target exist.
+    assert (root / "v2_blas_chunk_invariance_test.cu").is_file()
+    assert "v2_blas_chunk_invariance_test:" in mk

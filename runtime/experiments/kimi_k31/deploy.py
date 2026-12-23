@@ -116,6 +116,18 @@ def worker(root, rank, image, tensor=False, roce=False, tp4=False, v2=False):
     elif tp4:
         mounts.append((f"{root}/tp4/rank{rank}", "/shard", "ro"))
     weights_path = "/shard /col /exp" if v2 else "/shard /raw" if tp4 else "/raw"
+    worker_env = {
+        "MIRAGE_K31_PREFIX_DIR": "/prefix",
+        "LD_LIBRARY_PATH": "/cuda",
+        "CUDA_CACHE_DISABLE": "1",
+    }
+    if v2:
+        from v2_pipeline import _V2_FORWARD_ENVS
+
+        for key in _V2_FORWARD_ENVS:
+            val = os.environ.get(key)
+            if val is not None and "\n" not in val and "\r" not in val:
+                worker_env[key] = val
     cmd = build_readonly_worker_cmd(
         name=name,
         image=image,
@@ -125,11 +137,7 @@ def worker(root, rank, image, tensor=False, roce=False, tp4=False, v2=False):
             f'IFS= read -r init; test "$init" = "{geometry}"; exec /worker/{stage_name(tensor, roce, tp4, v2)} {weights_path} {geometry}',
         ],
         mounts=mounts,
-        env={
-            "MIRAGE_K31_PREFIX_DIR": "/prefix",
-            "LD_LIBRARY_PATH": "/cuda",
-            "CUDA_CACHE_DISABLE": "1",
-        },
+        env=worker_env,
         roce=bool(roce or tp4 or v2),
         action="create",
     )
@@ -178,12 +186,23 @@ def unit(root, hosts, listen, key, tensor=False, roce=False, tp4=False, v2=False
         "--prefix-cache",
         *(["--v2"] if v2 else ["--tp4"] if tp4 else []),
     ]
+    extra_env_lines = ""
+    if v2:
+        from v2_pipeline import _V2_FORWARD_ENVS, v2_precision_cache_suffix
+
+        # Validate any active precision knobs before writing the systemd unit.
+        v2_precision_cache_suffix()
+        for key in _V2_FORWARD_ENVS:
+            val = os.environ.get(key)
+            if val is not None and "\n" not in val and "\r" not in val:
+                extra_env_lines += f"Environment={key}={val}\n"
     text = (
         "[Unit]\nDescription=Mirage Kimi K3.1 pipeline\nAfter=network-online.target\n"
         "[Service]\nType=simple\nKillMode=mixed\nTimeoutStopSec=60\n"
         "Environment=PYTHONDONTWRITEBYTECODE=1\n"
         f"Environment=MIRAGE_K31_TENSOR={int(tensor)}\n"
         f"Environment=MIRAGE_K31_ROCE={int(roce)}\n"
+        f"{extra_env_lines}"
         "ExecStart=" + systemd_args(cmd) + "\n"
         "ExecStopPost="
         + systemd_args(

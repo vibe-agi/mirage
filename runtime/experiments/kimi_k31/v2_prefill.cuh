@@ -217,12 +217,27 @@ k_pack_two_bf16(const BF* __restrict__ a, int m0, const BF* __restrict__ b, int 
                : b[static_cast<size_t>(r) * m1 + (c - m0)];
 }
 
+inline bool parse_env_flag(const char* name, const char* env, bool default_val = false) {
+  if (!env || !env[0]) return default_val;
+  if (std::strcmp(env, "0") == 0) return false;
+  if (std::strcmp(env, "1") == 0) return true;
+  throw std::invalid_argument(std::string("invalid ") + name + ": " + env + " (expected 0 or 1)");
+}
+
+inline bool parse_blas_no_reduced_red(const char* env) {
+  return parse_env_flag("MIRAGE_K31_BLAS_NO_REDUCED_RED", env, false);
+}
+
 struct PrefillBlas {
   cublasHandle_t handle = nullptr;
-  bool use_w8a8 = false;         // Lossless BF16 by default (per-row INT8 degraded 21K NiH; MIRAGE_K31_PREFILL_W8A8=1 overrides)
-  bool disable_q8_tile = false;  // Default OFF; MIRAGE_K31_Q8_NO_TILE=1 disables n>=256 row-tiling for numerical attribution
+  bool use_w8a8 = false;                          // Lossless BF16 by default (MIRAGE_K31_PREFILL_W8A8=1 overrides)
+  bool disable_q8_tile = false;                   // Default OFF; MIRAGE_K31_Q8_NO_TILE=1 disables n>=256 row-tiling
+  bool disallow_reduced_precision_reduction = false;  // Default OFF; MIRAGE_K31_BLAS_NO_REDUCED_RED=1 sets cuBLAS flag
+  cublasMath_t math_mode = CUBLAS_DEFAULT_MATH;
 
-  void init(cudaStream_t stream) {
+  // Note: this handle is shared by all 93-layer prefill GEMMs AND DFlash2::append_rows_bulk
+  // (W4Linear::gemm_bulk: CUDA_R_16BF / CUBLAS_COMPUTE_32F).
+  void init(cudaStream_t stream, int override_no_reduced_red = -1) {
     ck_blas(cublasCreate(&handle), "cublasCreate");
     ck_blas(cublasSetStream(handle, stream), "cublasSetStream");
     const char* env = std::getenv("MIRAGE_K31_PREFILL_W8A8");
@@ -230,6 +245,19 @@ struct PrefillBlas {
     else if (env && env[0] == '1') use_w8a8 = true;
     const char* env_nt = std::getenv("MIRAGE_K31_Q8_NO_TILE");
     if (env_nt && env_nt[0] == '1') disable_q8_tile = true;
+    disallow_reduced_precision_reduction =
+        (override_no_reduced_red >= 0)
+            ? (override_no_reduced_red != 0)
+            : parse_blas_no_reduced_red(std::getenv("MIRAGE_K31_BLAS_NO_REDUCED_RED"));
+    if (disallow_reduced_precision_reduction) {
+      ck_blas(cublasSetMathMode(handle, CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION),
+              "cublasSetMathMode(DISALLOW_REDUCED_PRECISION_REDUCTION)");
+    }
+    ck_blas(cublasGetMathMode(handle, &math_mode), "cublasGetMathMode");
+    if (disallow_reduced_precision_reduction &&
+        (static_cast<int>(math_mode) & static_cast<int>(CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION)) == 0) {
+      throw std::runtime_error("cuBLAS did not enable CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION");
+    }
   }
   void destroy() {
     if (handle) { cublasDestroy(handle); handle = nullptr; }
@@ -1799,6 +1827,17 @@ inline KdaWyMode kda_wy_mode() {
   // The worker must synchronize both W -> Q and M -> K, including when
   // an existing deployment explicitly requests the "bf16" precision.
   return mode == KdaWyMode::kBf16 ? KdaWyMode::kBf16Sync : mode;
+}
+
+inline const char* kda_wy_mode_name(KdaWyMode m) {
+  switch (m) {
+    case KdaWyMode::kBf16: return "bf16";
+    case KdaWyMode::kBf16Sync: return "bf16_sync";
+    case KdaWyMode::kBf16Dbuf: return "bf16_dbuf";
+    case KdaWyMode::kTf32: return "tf32";
+    case KdaWyMode::kFp32: return "fp32";
+  }
+  return "?";
 }
 
 inline void ensure_wy_smem_attr() {}

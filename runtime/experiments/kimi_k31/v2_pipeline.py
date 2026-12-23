@@ -32,7 +32,38 @@ _V2_FORWARD_ENVS = (
     "MIRAGE_K31_PF_OVERLAP",
     "MIRAGE_K31_PF_STREAM_RES",
     "MIRAGE_K31_ATTNRES_FUSED",
+    "MIRAGE_K31_KDA_WY_PREC",
+    "MIRAGE_K31_BLAS_NO_REDUCED_RED",
+    "MIRAGE_K31_Q8_NO_TILE",
+    "MIRAGE_K31_LAYER_TAP_OUT",
+    "MIRAGE_K31_LAYER_TAP_POS",
+    "MIRAGE_K31_LAYER0_SUBTAP",
 )
+
+_VALID_KDA_WY_MODES = frozenset({"", "bf16", "bf16_sync", "bf16_dbuf", "tf32", "fp32"})
+
+
+def v2_precision_cache_suffix(env=None) -> str:
+    """Return empty string for default serving precision, or a canonical suffix isolating non-default configs."""
+    src = os.environ if env is None else env
+    parts = []
+    if (src.get("MIRAGE_K31_ATTNRES_SP") or "")[:1] == "0":
+        parts.append("attnres_sp=0")
+    no_red = src.get("MIRAGE_K31_BLAS_NO_REDUCED_RED") or ""
+    if no_red not in ("", "0", "1"):
+        raise ValueError(f"invalid MIRAGE_K31_BLAS_NO_REDUCED_RED: {no_red!r} (expected 0 or 1)")
+    if no_red == "1":
+        parts.append("blas_no_reduced_red=1")
+    kda_wy = src.get("MIRAGE_K31_KDA_WY_PREC") or ""
+    if kda_wy not in _VALID_KDA_WY_MODES:
+        raise ValueError(f"unknown MIRAGE_K31_KDA_WY_PREC: {kda_wy!r}")
+    if kda_wy not in ("", "bf16", "bf16_sync"):
+        parts.append(f"kda_wy={kda_wy}")
+    if (src.get("MIRAGE_K31_Q8_NO_TILE") or "")[:1] == "1":
+        parts.append("q8_no_tile=1")
+    if (src.get("MIRAGE_K31_PREFILL_W8A8") or "")[:1] == "1":
+        parts.append("w8a8=1")
+    return (":" + ":".join(parts)) if parts else ""
 
 
 class V2Rank(Stage):
@@ -136,7 +167,7 @@ class V2Pipeline(Pipeline):
             self.prefix_key = derive_prefix_namespace(
                 b"K31-V2",
                 root / "experiments/kimi_k31/k31_v2",
-                V2_LAYOUT,
+                V2_LAYOUT + v2_precision_cache_suffix(),
                 MANIFEST_SHA256,
                 draft,
             )

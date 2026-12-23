@@ -439,12 +439,84 @@ class V2ApexProtocolTests(unittest.TestCase):
 
         with patch.dict(
             os.environ,
-            {"MIRAGE_K31_GU8_SMEM": "0", "MIRAGE_K31_ATTNRES_SP": "0"},
+            {
+                "MIRAGE_K31_GU8_SMEM": "0",
+                "MIRAGE_K31_ATTNRES_SP": "0",
+                "MIRAGE_K31_KDA_WY_PREC": "tf32",
+                "MIRAGE_K31_BLAS_NO_REDUCED_RED": "1",
+                "MIRAGE_K31_Q8_NO_TILE": "1",
+            },
             clear=False,
         ), patch.object(v2_pipeline, "WorkerPipe", FakeWorkerPipe):
             v2_pipeline.V2Rank("-", Path("."), 0, 4096, 2, True, None, False)
         self.assertIn("MIRAGE_K31_GU8_SMEM=0", captured[0])
         self.assertIn("MIRAGE_K31_ATTNRES_SP=0", captured[0])
+        self.assertIn("MIRAGE_K31_KDA_WY_PREC=tf32", captured[0])
+        self.assertIn("MIRAGE_K31_BLAS_NO_REDUCED_RED=1", captured[0])
+        self.assertIn("MIRAGE_K31_Q8_NO_TILE=1", captured[0])
+
+    def test_precision_prefix_cache_isolation_and_default_compatibility(self):
+        # Default serving configs must produce empty suffix (byte-identical to production NVMe keys).
+        self.assertEqual(v2_pipeline.v2_precision_cache_suffix({}), "")
+        self.assertEqual(
+            v2_pipeline.v2_precision_cache_suffix(
+                {
+                    "MIRAGE_K31_KDA_WY_PREC": "bf16",
+                    "MIRAGE_K31_BLAS_NO_REDUCED_RED": "0",
+                    "MIRAGE_K31_Q8_NO_TILE": "0",
+                    "MIRAGE_K31_PREFILL_W8A8": "0",
+                    "MIRAGE_K31_ATTNRES_SP": "1",
+                }
+            ),
+            "",
+        )
+        self.assertEqual(
+            v2_pipeline.v2_precision_cache_suffix({"MIRAGE_K31_KDA_WY_PREC": "bf16_sync"}),
+            "",
+        )
+
+        # Every cell of the 2x2 {bf16_dbuf, tf32} x {0, 1} matrix + default must get a distinct namespace!
+        configs = [
+            {},
+            {"MIRAGE_K31_BLAS_NO_REDUCED_RED": "1"},
+            {"MIRAGE_K31_KDA_WY_PREC": "bf16_dbuf"},
+            {"MIRAGE_K31_KDA_WY_PREC": "bf16_dbuf", "MIRAGE_K31_BLAS_NO_REDUCED_RED": "1"},
+            {"MIRAGE_K31_KDA_WY_PREC": "tf32"},
+            {"MIRAGE_K31_KDA_WY_PREC": "tf32", "MIRAGE_K31_BLAS_NO_REDUCED_RED": "1"},
+            {"MIRAGE_K31_KDA_WY_PREC": "fp32"},
+        ]
+        suffixes = [v2_pipeline.v2_precision_cache_suffix(cfg) for cfg in configs]
+        self.assertEqual(len(set(suffixes)), len(configs))
+        self.assertEqual(suffixes[0], "")
+        self.assertEqual(suffixes[1], ":blas_no_reduced_red=1")
+        self.assertEqual(suffixes[5], ":blas_no_reduced_red=1:kda_wy=tf32")
+
+        # Invalid precision env values must fail fast rather than colliding with production keys.
+        with self.assertRaises(ValueError):
+            v2_pipeline.v2_precision_cache_suffix({"MIRAGE_K31_BLAS_NO_REDUCED_RED": "true"})
+        with self.assertRaises(ValueError):
+            v2_pipeline.v2_precision_cache_suffix({"MIRAGE_K31_KDA_WY_PREC": "fp16"})
+
+        # Verify derive_prefix_namespace produces identical keys for default and distinct keys for non-default.
+        import tempfile
+        from native_serve.prefix_cache import compute_prefix_key, derive_prefix_namespace
+
+        with tempfile.TemporaryDirectory() as td:
+            bin_path = Path(td) / "k31_v2"
+            bin_path.write_bytes(b"fake-k31-v2-binary")
+            ns_default = derive_prefix_namespace(b"K31-V2", bin_path, v2_pipeline.V2_LAYOUT, "abc", True)
+            ns_empty = derive_prefix_namespace(
+                b"K31-V2", bin_path, v2_pipeline.V2_LAYOUT + v2_pipeline.v2_precision_cache_suffix({}), "abc", True
+            )
+            ns_nored = derive_prefix_namespace(
+                b"K31-V2",
+                bin_path,
+                v2_pipeline.V2_LAYOUT + v2_pipeline.v2_precision_cache_suffix({"MIRAGE_K31_BLAS_NO_REDUCED_RED": "1"}),
+                "abc",
+                True,
+            )
+            self.assertEqual(compute_prefix_key(ns_default, [1, 2, 3]), compute_prefix_key(ns_empty, [1, 2, 3]))
+            self.assertNotEqual(compute_prefix_key(ns_default, [1, 2, 3]), compute_prefix_key(ns_nored, [1, 2, 3]))
 
 
 if __name__ == "__main__":

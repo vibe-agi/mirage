@@ -1202,6 +1202,10 @@ struct EngineV2 {
     ck(cudaMemGetInfo(&free_b, &total_b), "meminfo");
     std::cerr << "[v2 r" << rank << "] READY (tp4-exp, max_ctx=" << max_ctx
               << ", w8a8=" << blas.use_w8a8
+              << ", kda_wy=" << kda_wy_mode_name(kda_wy_mode())
+              << ", blas_no_reduced_red=" << blas.disallow_reduced_precision_reduction
+              << ", blas_math=0x" << std::hex << static_cast<unsigned>(blas.math_mode) << std::dec
+              << ", q8_no_tile=" << blas.disable_q8_tile
               << ", draft=" << use_draft
               << ", cudaFree=" << std::fixed << std::setprecision(2)
               << (free_b / double(1ull << 30)) << " GiB)\n";
@@ -3548,6 +3552,43 @@ struct EngineV2 {
     return ok;
   }
 
+  std::string precision_cache_tag() const {
+    std::string tag;
+    auto append = [&](const std::string& item) {
+      if (!tag.empty()) tag += ':';
+      tag += item;
+    };
+    const char* env_ar_sp = std::getenv("MIRAGE_K31_ATTNRES_SP");
+    if (env_ar_sp && env_ar_sp[0] == '0') append("attnres_sp=0");
+    if (blas.disallow_reduced_precision_reduction) append("blas_no_reduced_red=1");
+    const KdaWyMode wm = kda_wy_mode();
+    if (wm != KdaWyMode::kBf16Sync) append(std::string("kda_wy=") + kda_wy_mode_name(wm));
+    if (blas.disable_q8_tile) append("q8_no_tile=1");
+    if (blas.use_w8a8) append("w8a8=1");
+    return tag;
+  }
+
+  std::string prefix_cache_header(int n, const std::string& key) const {
+    const std::string prec = precision_cache_tag();
+    std::string hdr = "K31-V2 " + std::to_string(rank) + " " + std::to_string(n) + " " +
+                      (use_draft ? "1 " : "0 ") + key;
+    if (!prec.empty()) hdr += " " + prec;
+    hdr += "\n";
+    return hdr;
+  }
+
+  std::string prefix_cache_file(const char* dir, int slot) const {
+    const std::string prec = precision_cache_tag();
+    if (prec.empty()) {
+      return std::string(dir) + "/prefix-" + std::to_string(slot) + ".bin";
+    }
+    uint64_t h = 14695981039346656037ull;
+    for (unsigned char c : prec) h = (h ^ static_cast<uint64_t>(c)) * 1099511628211ull;
+    char hex[17];
+    std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(h));
+    return std::string(dir) + "/prefix-" + std::to_string(slot) + "-" + hex + ".bin";
+  }
+
   bool turn_cache_swap(int save_slot, int save_n, const std::string& save_key,
                        int load_slot, int load_n, const std::string& load_key, bool probe) {
     const char* dir = std::getenv("MIRAGE_K31_PREFIX_DIR");
@@ -3561,10 +3602,8 @@ struct EngineV2 {
         !valid_key(save_key) || !valid_key(load_key) || host_pos != save_n)
       return false;
 
-    const std::string save_header = "K31-V2 " + std::to_string(rank) + " " + std::to_string(save_n) + " " +
-                                    (use_draft ? "1 " : "0 ") + save_key + "\n";
-    const std::string load_header = "K31-V2 " + std::to_string(rank) + " " + std::to_string(load_n) + " " +
-                                    (use_draft ? "1 " : "0 ") + load_key + "\n";
+    const std::string save_header = prefix_cache_header(save_n, save_key);
+    const std::string load_header = prefix_cache_header(load_n, load_key);
 
     std::vector<uint8_t*> ptrs;
     std::vector<std::pair<size_t, size_t>> shapes;
@@ -3641,9 +3680,8 @@ struct EngineV2 {
         n > max_ctx || key.size() != 64 ||
         key.find_first_not_of("0123456789abcdef") != std::string::npos)
       return false;
-    const std::string file = std::string(dir) + "/prefix-" + std::to_string(slot) + ".bin";
-    const std::string header = "K31-V2 " + std::to_string(rank) + " " + std::to_string(n) + " " +
-                               (use_draft ? "1 " : "0 ") + key + "\n";
+    const std::string file = prefix_cache_file(dir, slot);
+    const std::string header = prefix_cache_header(n, key);
     if (slot >= 2) return turn_cache_op(op, slot - 2, n, header);
     if (op == 'H') {
       std::ifstream in(file, std::ios::binary);

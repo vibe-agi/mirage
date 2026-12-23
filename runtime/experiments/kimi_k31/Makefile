@@ -74,7 +74,9 @@ k31_v2_repack: k31_v2_repack.cu $(HEADERS) $(wildcard $(RDMA)/rdma_*.hpp) tp_gat
 	$(NVCC) $(V2_FLAGS) $< tp_gather.o -libverbs -lpthread -o $@
 v2_kda_chunk_invariance_test: v2_kda_chunk_invariance_test.cu v2_prefill.cuh v2_dsa.cuh v2_kernels.cuh $(RDMA)/rdma_fabric.hpp $(wildcard $(CUDA_CORE)/*.cuh) $(HEADERS) $(GLM)/include/mirage/backends/glm53_flash/pdl.cuh
 	$(NVCC) $(V2_FLAGS) $< -lcublas -o $@
+v2_blas_chunk_invariance_test: v2_blas_chunk_invariance_test.cu v2_prefill.cuh v2_dsa.cuh v2_kernels.cuh $(RDMA)/rdma_fabric.hpp $(wildcard $(CUDA_CORE)/*.cuh) $(HEADERS) $(GLM)/include/mirage/backends/glm53_flash/pdl.cuh
+	$(NVCC) $(V2_FLAGS) $< -lcublas -o $@
 
 clean:
-	rm -f k31_tp k31_v2 k31_v2_repack v2_kda_chunk_invariance_test tp_kda.o tp_span.o tp_gather.o v2_gemv4.o rdma_fabric.o
+	rm -f k31_tp k31_v2 k31_v2_repack v2_kda_chunk_invariance_test v2_blas_chunk_invariance_test tp_kda.o tp_span.o tp_gather.o v2_gemv4.o rdma_fabric.o
 	rm -f k31_probe k31_probe_cuda k31_probe_ring k31_test kda.o span.o bulk_link.o prefix_sha.o k31_stage_roce k31_attention k31_stage k31_stage_tensor k31_vision
