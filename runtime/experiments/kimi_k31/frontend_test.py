@@ -147,6 +147,87 @@ class Checks(unittest.TestCase):
                 "output_config": ["medium"],
             })
 
+    def test_preserve_history_thinking_isolates_history_from_current_turn(self):
+        hist_thought = "checking historical station state"
+        messages = [
+            {"role": "user", "content": "status?"},
+            {
+                "role": "assistant",
+                "reasoning_content": hist_thought,
+                "content": "checked",
+            },
+            {"role": "user", "content": "next?"},
+        ]
+        tok = Bytes()
+
+        def decode_bytes(ids):
+            return b"".join(tok.pieces[i] if i < len(tok.pieces) else b"|" for i in ids)
+
+        high_vis = Prompt(tok, {"messages": messages, "reasoning_effort": "high"})
+        high_hid = Prompt(
+            tok,
+            {
+                "messages": messages,
+                "reasoning_effort": "high",
+                "chat_template_kwargs": {"enable_thinking": True, "thinking_effort": "high", "preserve_history_thinking": False},
+            },
+        )
+        off_hid = Prompt(
+            tok,
+            {"messages": messages, "chat_template_kwargs": {"enable_thinking": False}},
+        )
+        off_vis = Prompt(
+            tok,
+            {
+                "messages": messages,
+                "chat_template_kwargs": {"enable_thinking": False, "preserve_history_thinking": True},
+            },
+        )
+
+        # Current-turn reasoning mode stays strictly decoupled from historical <think> visibility.
+        self.assertTrue(high_vis.thinking and high_vis.history_thinking)
+        self.assertTrue(high_hid.thinking and not high_hid.history_thinking)
+        self.assertFalse(off_hid.thinking or off_hid.history_thinking)
+        self.assertTrue(not off_vis.thinking and off_vis.history_thinking)
+
+        # Historical thought text is rendered iff history_thinking is True.
+        needle = hist_thought.encode()
+        self.assertIn(needle, decode_bytes(high_vis.ids))
+        self.assertNotIn(needle, decode_bytes(high_hid.ids))
+        self.assertNotIn(needle, decode_bytes(off_hid.ids))
+        self.assertIn(needle, decode_bytes(off_vis.ids))
+
+        # Current-turn opening token tag matches self.thinking, never history_thinking.
+        self.assertTrue(decode_bytes(high_hid.ids).endswith(b"|think|"))
+        self.assertTrue(decode_bytes(off_vis.ids).endswith(b"|response|"))
+
+        # Exact symmetric token delta for historical <think>...</think> across high and off.
+        delta_high = len(high_vis.ids) - len(high_hid.ids)
+        delta_off = len(off_vis.ids) - len(off_hid.ids)
+        self.assertGreater(delta_high, len(needle))
+        self.assertEqual(delta_high, delta_off)
+
+        # Default omitted matches explicit None.
+        off_none = Prompt(
+            tok,
+            {
+                "messages": messages,
+                "chat_template_kwargs": {"enable_thinking": False, "preserve_history_thinking": None},
+            },
+        )
+        self.assertEqual(off_none.ids, off_hid.ids)
+
+        # Non-boolean values are rejected with ValueError (-> HTTP 400).
+        for bad in ("true", 1, 0, [], {}):
+            with self.assertRaises(ValueError):
+                Prompt(
+                    tok,
+                    {
+                        "messages": messages,
+                        "chat_template_kwargs": {"enable_thinking": False, "preserve_history_thinking": bad},
+                    },
+                )
+
     def setUp(self):
         with patch("pipeline.Stage", Worker):
             self.model = Pipeline(["-"] * 4, ".", 1024, 3, True)

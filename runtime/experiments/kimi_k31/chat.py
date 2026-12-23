@@ -103,6 +103,10 @@ class Prompt:
         kwargs = request.get("chat_template_kwargs") or {}
         effort = kwargs.get("thinking_effort", request.get("reasoning_effort"))
         self.thinking = bool(kwargs.get("enable_thinking", effort is not None))
+        preserve_history = kwargs.get("preserve_history_thinking")
+        if preserve_history is not None and not isinstance(preserve_history, bool):
+            raise ValueError("preserve_history_thinking must be a boolean")
+        self.history_thinking = self.thinking if preserve_history is None else preserve_history
         if not isinstance(request.get("parallel_tool_calls", True), bool):
             raise ValueError("parallel_tool_calls must be a boolean")
         tools = request.get("tools") or []
@@ -172,7 +176,7 @@ class Prompt:
                 if role == "assistant":
                     prev = msg.get("tool_calls") or []
                     result_index = 0
-                    if self.thinking:
+                    if self.history_thinking:
                         self.open("think")
                         self.text(
                             msg.get("reasoning_content") or msg.get("reasoning") or ""

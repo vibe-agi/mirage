@@ -729,3 +729,224 @@ def test_stage1_effort_override_empty_decision_diagnostics_and_unseen_hard_suite
         for eff in ("high", "low", "off"):
             p = kimi_chat.Prompt(ByteTok(), dec.build_stage1_decision_request(req, stage1_effort=eff))
             assert p.ids and p.thinking is (eff != "off")
+
+
+def test_stage1_evidence_schemas_validation_and_prompt_hygiene():
+    tools = _reading_tools()
+
+    # Keep short-evidence instructions domain-neutral (no fixture-keyword leakage).
+    low_prompt = dec.STAGE1_SHORT_EVIDENCE_PROMPT.lower()
+    for leaked in ("delta", "backup", "prod", "alpha", "beta", "station"):
+        assert leaked not in low_prompt
+
+    # short_evidence requires exact key "e" and omits it from canonical_json.
+    short_ok = dec.validate_structured_decision(
+        json.dumps({"e": "s5 pending", "status": "action_required", "answer": None, "calls": [{"name": "get_reading", "arguments": {"station": 5}}]}),
+        finish_reason="stop",
+        tools=tools,
+        stage1_schema="short_evidence",
+    )
+    assert short_ok.ok is True
+    assert short_ok.evidence == "s5 pending"
+    assert '"e"' not in short_ok.canonical_json
+    assert short_ok.calls == [["get_reading", {"station": 5}]]
+
+    # evidence requires exact key "evidence" and omits it from canonical_json.
+    long_ok = dec.validate_structured_decision(
+        json.dumps({"evidence": "latest reading confirms ready value 42", "status": "completed", "answer": "42", "calls": []}),
+        finish_reason="stop",
+        tools=tools,
+        stage1_schema="evidence",
+    )
+    assert long_ok.ok is True
+    assert long_ok.evidence == "latest reading confirms ready value 42"
+    assert '"evidence"' not in long_ok.canonical_json
+    assert long_ok.answer == "42"
+
+    # Rejects missing/empty/wrong evidence key and unsupported schema names.
+    for schema_name, raw_obj in (
+        ("short_evidence", {"status": "completed", "answer": "42", "calls": []}),
+        ("short_evidence", {"e": "   ", "status": "completed", "answer": "42", "calls": []}),
+        ("short_evidence", {"evidence": "wrong key", "status": "completed", "answer": "42", "calls": []}),
+        ("evidence", {"e": "wrong key", "status": "completed", "answer": "42", "calls": []}),
+        ("evidence", {"evidence": "", "status": "completed", "answer": "42", "calls": []}),
+        ("standard", {"e": "extra", "status": "completed", "answer": "42", "calls": []}),
+    ):
+        bad = dec.validate_structured_decision(
+            json.dumps(raw_obj), finish_reason="stop", tools=tools, stage1_schema=schema_name
+        )
+        assert bad.ok is False and bad.error_kind == "invalid_decision_schema"
+
+    with pytest.raises(ValueError, match="stage1_schema"):
+        dec.build_stage1_decision_request(asp.build_scenario_matrix()[0].request, stage1_schema="bogus")
+
+
+def test_history_mode_isolation_2x2_and_server_support_verification():
+    kimi_dir = str(Path(__file__).resolve().parents[1] / "runtime" / "experiments" / "kimi_k31")
+    if kimi_dir not in sys.path:
+        sys.path.insert(0, kimi_dir)
+    import chat as kimi_chat
+
+    class ByteTok:
+        pieces = [bytes([i]) for i in range(256)]
+        def encode(self, s: str) -> list[int]:
+            return list(s.encode("utf-8"))
+
+    tok = ByteTok()
+    off_missed = dec.build_off_missed_cases()
+    assert list(off_missed) == ["multihop_config_drift", "jobs3/missing", "order/next"]
+    all_discordant = dec.build_off_missed_cases(include_high_missed=True)
+    assert list(all_discordant) == [
+        "multihop_config_drift",
+        "jobs3/missing",
+        "order/next",
+        "deploy_rollout_wait",
+        "unseen_stale_cache_invalidation",
+    ]
+
+    # Simulate a server honoring chat.Prompt (with preserve_history_thinking) where:
+    # - multihop_config_drift passes iff current turn thinks (high_*), regardless of history visibility;
+    # - jobs3/missing passes iff historical <think> is visible (*_history_visible), regardless of mode;
+    # - order/next passes iff both high AND visible history.
+    def make_post(*, honor_preserve_flag: bool):
+        def fake_post(req):
+            req_eff = copy.deepcopy(req)
+            if not honor_preserve_flag:
+                kwargs = dict(req_eff.get("chat_template_kwargs") or {})
+                kwargs.pop("preserve_history_thinking", None)
+                if kwargs:
+                    req_eff["chat_template_kwargs"] = kwargs
+            prompt = kimi_chat.Prompt(tok, req_eff)
+            goal = req_eff["messages"][1]["content"]
+            if "Verify production socket alignment" in goal:
+                ok = prompt.thinking
+                body = (
+                    {"status": "action_required", "answer": None, "calls": [{"name": "read_manifest", "arguments": {"env": "prod"}}]}
+                    if ok else {"status": "completed", "answer": "MATCH", "calls": []}
+                )
+            elif "If it is missing, check backup instead" in goal:
+                ok = prompt.history_thinking
+                body = (
+                    {"status": "action_required", "answer": None, "calls": [{"name": "inspect_job", "arguments": {"job": "backup"}}]}
+                    if ok else None
+                )
+            else:
+                ok = prompt.thinking and prompt.history_thinking
+                body = {"status": "completed", "answer": "91" if ok else "37", "calls": []}
+            content = json.dumps(body) if body is not None else "not json"
+            return {
+                "choices": [{"message": {"role": "assistant", "content": content, "tool_calls": [], "reasoning_content": ""}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": len(prompt.ids), "completion_tokens": 18 if not prompt.thinking else 90},
+            }
+        return fake_post
+
+    # 1. Server honoring preserve_history_thinking -> exact symmetric token deltas & verified=True.
+    res_ok = {
+        cname: dec.run_history_mode_isolation(make_post(honor_preserve_flag=True), "kimi-k3.1-pro", case)
+        for cname, case in off_missed.items()
+    }
+    for cname, row in res_ok.items():
+        assert row["history_visibility_verified"] is True, cname
+        assert row["history_tokens_removed_in_high"] == row["history_tokens_added_in_off"]
+        assert row["history_tokens_removed_in_high"] > 0
+
+    summary_ok = dec.summarize_history_mode_isolation(res_ok)
+    assert summary_ok["all_cases_visibility_verified"] is True
+    assert summary_ok["unverified_cases"] == []
+    assert summary_ok["arms"]["high_history_visible"]["passed"] == 3
+    assert summary_ok["arms"]["high_history_hidden"]["passed"] == 1
+    assert summary_ok["arms"]["off_history_visible"]["passed"] == 1
+    assert summary_ok["arms"]["off_history_hidden"]["passed"] == 0
+    assert summary_ok["factorial_deltas"] == {
+        "mode_effect_with_visible_history": 2,
+        "mode_effect_with_hidden_history": 1,
+        "history_effect_in_high": 2,
+        "history_effect_in_off": 1,
+    }
+    # Non-JSON failure on jobs3/missing preserves stage1_diagnostics.
+    assert res_ok["jobs3/missing"]["arms"]["off_history_hidden"]["stage1_diagnostics"]["raw_text"] == "not json"
+
+    # 2. Legacy server ignoring preserve_history_thinking -> cleanly flagged as unverified!
+    res_legacy = {
+        cname: dec.run_history_mode_isolation(make_post(honor_preserve_flag=False), "kimi-k3.1-pro", case)
+        for cname, case in off_missed.items()
+    }
+    summary_legacy = dec.summarize_history_mode_isolation(res_legacy)
+    assert summary_legacy["all_cases_visibility_verified"] is False
+    assert summary_legacy["unverified_cases"] == list(off_missed)
+
+
+def test_workflow_common_pass_cost_and_cli_schema_flags(tmp_path):
+    cases = vth.job_cases(3)
+    selected = {k: cases[k] for k in ("finished 73", "missing")}
+
+    def post(req):
+        schema_props = req["response_format"]["json_schema"]["schema"]["properties"]
+        assert "e" in schema_props
+        last_tool = next(m["content"] for m in reversed(req["messages"]) if m["role"] == "tool")
+        if last_tool == "missing":
+            body = {"e": "delta missing->backup", "status": "action_required", "answer": None,
+                    "calls": [{"name": "inspect_job", "arguments": {"job": "backup"}}]}
+            return _result(json.dumps(body), count=22)
+        body = {"e": "final=73", "status": "completed", "answer": "73", "calls": []}
+        return _result(json.dumps(body), count=16)
+
+    raw = {
+        "finished 73": {"passed": True, "turns": [{"passed": True, "generated": 20, "wall": 2.0}]},
+        "missing": {"passed": False, "turns": [{"passed": False, "generated": 50, "wall": 5.0}]},
+    }
+    results = {
+        name: dec.replay_workflow_abc(
+            post,
+            "kimi-k3.1-pro",
+            case,
+            arms=(dec.EPHEMERAL_PLAN_ARM,),
+            stage1_effort="off",
+            stage1_schema="short_evidence",
+        )
+        for name, case in selected.items()
+    }
+    summary = dec.summarize_workflows(selected, results, raw, arms=(dec.EPHEMERAL_PLAN_ARM,))
+    ep = summary[dec.EPHEMERAL_PLAN_ARM]
+    assert ep["passed"] == 2
+    assert ep["raw_total_completion_tokens"] == 70
+    assert ep["total_completion_tokens"] == 16 + 22 + 16
+    assert ep["total_token_ratio_vs_raw"] == round(54 / 70, 4)
+    # Only "finished 73" passed in BOTH raw and arm -> common_passed_vs_raw isolates that 1 task!
+    assert ep["common_passed_vs_raw"]["count"] == 1
+    assert ep["common_passed_vs_raw"]["cases"] == ["finished 73"]
+    assert ep["common_passed_vs_raw"]["arm_completion_tokens"] == 16
+    assert ep["common_passed_vs_raw"]["raw_completion_tokens"] == 20
+    assert ep["common_passed_vs_raw"]["token_ratio_vs_raw"] == 0.8
+    assert results["missing"]["arms"][dec.EPHEMERAL_PLAN_ARM]["turns"][0]["decision_evidence"] == "delta missing->backup"
+
+    # Cross-run common-pass aggregation across raw + two candidate runs.
+    cross = dec.summarize_common_passed_runs({
+        "raw": raw,
+        "high": {
+            "finished 73": {"passed": True, "total_completion_tokens": 160, "total_wall_s": 12.0},
+            "missing": {"passed": True, "total_completion_tokens": 240, "total_wall_s": 18.0},
+        },
+        "off_short_evidence": {name: r["arms"][dec.EPHEMERAL_PLAN_ARM] for name, r in results.items()},
+    })
+    assert cross["common_count"] == 1
+    assert cross["common_cases"] == ["finished 73"]
+    assert cross["runs"]["raw"]["common_completion_tokens"] == 20
+    assert cross["runs"]["high"]["common_completion_tokens"] == 160
+    assert cross["runs"]["off_short_evidence"]["common_completion_tokens"] == 16
+
+    # CLI build-stage1 passes --stage1-schema and --history-thinking cleanly.
+    out = tmp_path / "stage1_short.json"
+    rc = dec.main([
+        "build-stage1",
+        "--model", "kimi-k3.1-pro",
+        "--stage1-effort", "off",
+        "--stage1-schema", "short_evidence",
+        "--history-thinking", "preserve",
+        "--out", str(out),
+    ])
+    assert rc == 0
+    items = json.loads(out.read_text(encoding="utf-8"))
+    req0 = items[0]["request"]
+    assert req0["chat_template_kwargs"] == {"enable_thinking": False, "preserve_history_thinking": True}
+    assert "e" in req0["response_format"]["json_schema"]["schema"]["properties"]

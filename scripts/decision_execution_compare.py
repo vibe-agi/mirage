@@ -54,6 +54,15 @@ THINKING_BACKFILL_ARMS = (
     "A_with_C_stage1_thinking",
 )
 
+STAGE1_SCHEMAS = ("standard", "short_evidence", "evidence")
+
+HISTORY_MODE_ISOLATION_ARMS = (
+    "high_history_visible",
+    "high_history_hidden",
+    "off_history_hidden",
+    "off_history_visible",
+)
+
 DECISION_SCHEMA: dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
@@ -76,6 +85,30 @@ DECISION_SCHEMA: dict[str, Any] = {
     },
 }
 
+SHORT_EVIDENCE_DECISION_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["e", "status", "answer", "calls"],
+    "properties": {
+        "e": {"type": "string", "minLength": 1, "maxLength": 64},
+        "status": DECISION_SCHEMA["properties"]["status"],
+        "answer": DECISION_SCHEMA["properties"]["answer"],
+        "calls": DECISION_SCHEMA["properties"]["calls"],
+    },
+}
+
+EVIDENCE_DECISION_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["evidence", "status", "answer", "calls"],
+    "properties": {
+        "evidence": {"type": "string", "minLength": 1, "maxLength": 256},
+        "status": DECISION_SCHEMA["properties"]["status"],
+        "answer": DECISION_SCHEMA["properties"]["answer"],
+        "calls": DECISION_SCHEMA["properties"]["calls"],
+    },
+}
+
 STAGE1_DECISION_PROMPT = (
     "[Structured Decision — Do NOT invoke tools in this message]\n"
     "Inspect the latest tool observations and the active user request. "
@@ -84,6 +117,30 @@ STAGE1_DECISION_PROMPT = (
     "Rules:\n"
     '- If the task is already satisfied by existing evidence: set status="completed", put ONLY the exact final answer in answer, and set calls=[].\n'
     '- Otherwise: set status="action_required", answer=null, and list EVERY required next tool call in calls (include all parallel calls together when required).\n'
+    "Be concise."
+)
+
+STAGE1_SHORT_EVIDENCE_PROMPT = (
+    "[Structured Decision — Do NOT invoke tools in this message]\n"
+    "Inspect the latest tool observations and the active user request. "
+    "Output ONLY one compact raw JSON object matching the schema:\n"
+    '{"e":string,"status":"completed"|"action_required","answer":string|null,"calls":[{"name":string,"arguments":{...}}]}\n'
+    "Rules:\n"
+    '- First put a 4-8 token factual check of the newest observation or remaining required check in "e" (e.g. "k1=ok; k2 pending").\n'
+    '- Only set status="completed" if the required observation is ALREADY present; put ONLY the exact final answer in answer and calls=[].\n'
+    '- Otherwise set status="action_required", answer=null, and list EVERY required next tool call in calls (include all parallel calls together when required).\n'
+    "Be ultra-concise."
+)
+
+STAGE1_EVIDENCE_PROMPT = (
+    "[Structured Decision — Do NOT invoke tools in this message]\n"
+    "Inspect the latest tool observations and the active user request. "
+    "Output ONLY one compact raw JSON object matching the schema:\n"
+    '{"evidence":string,"status":"completed"|"action_required","answer":string|null,"calls":[{"name":string,"arguments":{...}}]}\n'
+    "Rules:\n"
+    '- First put a concise 15-30 token factual verification in "evidence" checking the newest observation, any unverified prerequisite, and any required calculation.\n'
+    '- Only set status="completed" if every required check is ALREADY observed; put ONLY the exact final answer in answer and calls=[].\n'
+    '- Otherwise set status="action_required", answer=null, and list EVERY required next tool call in calls (include all parallel calls together when required).\n'
     "Be concise."
 )
 
@@ -105,6 +162,7 @@ class ValidatedDecision:
     error_kind: str | None = None
     error_detail: str | None = None
     canonical_json: str = ""
+    evidence: str | None = None
 
 
 def _reject_constant(value: str) -> None:
@@ -168,14 +226,26 @@ def _validate_tool_arguments(arguments: Any, schema: dict[str, Any]) -> str | No
     return None
 
 
+def _stage1_schema_spec(stage1_schema: str) -> tuple[dict[str, Any], str, str | None]:
+    if stage1_schema == "standard":
+        return DECISION_SCHEMA, STAGE1_DECISION_PROMPT, None
+    if stage1_schema == "short_evidence":
+        return SHORT_EVIDENCE_DECISION_SCHEMA, STAGE1_SHORT_EVIDENCE_PROMPT, "e"
+    if stage1_schema == "evidence":
+        return EVIDENCE_DECISION_SCHEMA, STAGE1_EVIDENCE_PROMPT, "evidence"
+    raise ValueError(f"unsupported stage1_schema {stage1_schema!r}; expected one of {STAGE1_SCHEMAS}")
+
+
 def validate_structured_decision(
     raw_text: Any,
     *,
     finish_reason: str | None,
     tools: Sequence[dict[str, Any]],
     tool_calls_emitted: Sequence[Any] = (),
+    stage1_schema: str = "standard",
 ) -> ValidatedDecision:
     """Strictly parse and validate Stage-1 structured JSON decision against declared tool schemas."""
+    _, _, ev_key = _stage1_schema_spec(stage1_schema)
     if finish_reason != "stop" or tool_calls_emitted:
         return ValidatedDecision(
             ok=False,
@@ -191,12 +261,24 @@ def validate_structured_decision(
     except (ValueError, TypeError, RecursionError) as exc:
         return ValidatedDecision(ok=False, error_kind="invalid_decision_json", error_detail=str(exc))
 
-    if not isinstance(parsed, dict) or set(parsed) != {"status", "answer", "calls"}:
+    expected_keys = {"status", "answer", "calls"} if ev_key is None else {ev_key, "status", "answer", "calls"}
+    if not isinstance(parsed, dict) or set(parsed) != expected_keys:
         return ValidatedDecision(
             ok=False,
             error_kind="invalid_decision_schema",
-            error_detail="decision must have exact keys {status, answer, calls}",
+            error_detail=f"decision must have exact keys {sorted(expected_keys)}",
         )
+
+    evidence_text: str | None = None
+    if ev_key is not None:
+        raw_ev = parsed[ev_key]
+        if not isinstance(raw_ev, str) or not raw_ev.strip():
+            return ValidatedDecision(
+                ok=False,
+                error_kind="invalid_decision_schema",
+                error_detail=f"{ev_key!r} must be a nonempty string",
+            )
+        evidence_text = raw_ev.strip()
 
     status = parsed["status"]
     answer = parsed["answer"]
@@ -218,6 +300,7 @@ def validate_structured_decision(
             answer=answer.strip(),
             calls=[],
             canonical_json=json.dumps(clean, ensure_ascii=False, separators=(",", ":"), allow_nan=False),
+            evidence=evidence_text,
         )
 
     # action_required
@@ -260,6 +343,7 @@ def validate_structured_decision(
         answer=None,
         calls=validated_calls,
         canonical_json=json.dumps(clean, ensure_ascii=False, separators=(",", ":"), allow_nan=False),
+        evidence=evidence_text,
     )
 
 
@@ -311,28 +395,36 @@ def build_stage1_decision_request(
     *,
     use_response_format: bool = True,
     stage1_effort: str | None = None,
+    stage1_schema: str = "standard",
+    preserve_history_thinking: bool | None = None,
 ) -> dict[str, Any]:
     """Build Stage-1 structured decision request preserving 100% intact history and sampling."""
+    schema_obj, prompt_text, _ = _stage1_schema_spec(stage1_schema)
     req = copy.deepcopy(base_request)
-    req["messages"].append({"role": "user", "content": STAGE1_DECISION_PROMPT})
+    req["messages"].append({"role": "user", "content": prompt_text})
     req["tool_choice"] = "none"
-    if stage1_effort is not None:
-        if stage1_effort not in STAGE1_EFFORTS:
-            raise ValueError(f"unsupported stage1_effort {stage1_effort!r}; expected one of {STAGE1_EFFORTS}")
+    if preserve_history_thinking is not None and not isinstance(preserve_history_thinking, bool):
+        raise ValueError("preserve_history_thinking must be a boolean or None")
+    if stage1_effort is not None or preserve_history_thinking is not None:
         kwargs = dict(req.get("chat_template_kwargs") or {})
-        if stage1_effort == "off":
-            req.pop("reasoning_effort", None)
-            kwargs.pop("thinking_effort", None)
-            kwargs["enable_thinking"] = False
-        else:
-            req["reasoning_effort"] = stage1_effort
-            kwargs["enable_thinking"] = True
-            kwargs["thinking_effort"] = stage1_effort
+        if stage1_effort is not None:
+            if stage1_effort not in STAGE1_EFFORTS:
+                raise ValueError(f"unsupported stage1_effort {stage1_effort!r}; expected one of {STAGE1_EFFORTS}")
+            if stage1_effort == "off":
+                req.pop("reasoning_effort", None)
+                kwargs.pop("thinking_effort", None)
+                kwargs["enable_thinking"] = False
+            else:
+                req["reasoning_effort"] = stage1_effort
+                kwargs["enable_thinking"] = True
+                kwargs["thinking_effort"] = stage1_effort
+        if preserve_history_thinking is not None:
+            kwargs["preserve_history_thinking"] = preserve_history_thinking
         req["chat_template_kwargs"] = kwargs
     if use_response_format:
         req["response_format"] = {
             "type": "json_schema",
-            "json_schema": {"name": "agent_decision", "strict": True, "schema": DECISION_SCHEMA},
+            "json_schema": {"name": "agent_decision", "strict": True, "schema": schema_obj},
         }
     return req
 
@@ -393,11 +485,17 @@ def _run_stage1(
     use_response_format: bool = True,
     controls: dict[str, Any] | None = None,
     stage1_effort: str | None = None,
+    stage1_schema: str = "standard",
+    preserve_history_thinking: bool | None = None,
 ) -> dict[str, Any]:
     controls = controls or {}
     req = dict(
         build_stage1_decision_request(
-            base_request, use_response_format=use_response_format, stage1_effort=stage1_effort
+            base_request,
+            use_response_format=use_response_format,
+            stage1_effort=stage1_effort,
+            stage1_schema=stage1_schema,
+            preserve_history_thinking=preserve_history_thinking,
         ),
         **controls,
     )
@@ -416,6 +514,7 @@ def _run_stage1(
             finish_reason=finish,
             tools=base_request.get("tools") or [],
             tool_calls_emitted=emitted_calls,
+            stage1_schema=stage1_schema,
         )
         return {
             "validated": validated,
@@ -452,6 +551,8 @@ def run_scenario_abc(
     use_response_format: bool = True,
     controls: dict[str, Any] | None = None,
     stage1_effort: str | None = None,
+    stage1_schema: str = "standard",
+    preserve_history_thinking: bool | None = None,
 ) -> dict[str, Any]:
     """Run Stage 1 ONCE and execute Groups A, B, and C from the exact same decision."""
     controls = controls or {}
@@ -461,6 +562,8 @@ def run_scenario_abc(
         use_response_format=use_response_format,
         controls=controls,
         stage1_effort=stage1_effort,
+        stage1_schema=stage1_schema,
+        preserve_history_thinking=preserve_history_thinking,
     )
     decision: ValidatedDecision = s1["validated"]
 
@@ -478,6 +581,7 @@ def run_scenario_abc(
         "status": decision.status,
         "answer": decision.answer,
         "calls": decision.calls,
+        "evidence": decision.evidence,
         "passed": decision_passed,
         "failure_kind": d_failure,
         "error_detail": decision.error_detail,
@@ -636,6 +740,8 @@ def replay_workflow_abc(
     controls: dict[str, Any] | None = None,
     arms: Sequence[str] = EXECUTION_ARMS,
     stage1_effort: str | None = None,
+    stage1_schema: str = "standard",
+    preserve_history_thinking: bool | None = None,
 ) -> dict[str, Any]:
     """Multi-step workflow replay across selected arms sharing Stage-1 decisions on identical histories.
 
@@ -677,6 +783,8 @@ def replay_workflow_abc(
                     use_response_format=use_response_format,
                     controls=controls,
                     stage1_effort=stage1_effort,
+                    stage1_schema=stage1_schema,
+                    preserve_history_thinking=preserve_history_thinking,
                 )
                 stage1_cache[key]["index"] = len(stage1_cache)
             s1 = stage1_cache[key]
@@ -691,6 +799,7 @@ def replay_workflow_abc(
                 "decision_passed": _decision_passes_step(decision, case, step),
                 "decision_calls": decision.calls,
                 "decision_answer": decision.answer,
+                "decision_evidence": decision.evidence,
                 "parallel_required": len(step) > 1,
                 "stage1_index": s1["index"],
                 "stage1_tokens": s1["completion_tokens"],
@@ -865,9 +974,12 @@ def summarize_workflows(cases, results, raw, *, arms: Sequence[str] | None = Non
     """Charge each arm its own decision cost, including plans shared with another arm."""
     if not cases or set(cases) != set(results) or set(cases) != set(raw):
         raise ValueError("expected paired raw and A/B/C results for every workflow")
-    raw_wall = sum(t.get("wall", 0) for r in raw.values() for t in r["turns"])
+    raw_case_tokens = {name: sum(t.get("generated", 0) for t in raw[name]["turns"]) for name in cases}
+    raw_case_wall = {name: sum(t.get("wall", 0) for t in raw[name]["turns"]) for name in cases}
+    raw_wall = sum(raw_case_wall.values())
+    raw_total_tokens = sum(raw_case_tokens.values())
     terminal = [name for name, case in cases.items() if not case.required]
-    baseline = {name: sum(t.get("generated", 0) for t in raw[name]["turns"]) for name in terminal}
+    baseline = {name: raw_case_tokens[name] for name in terminal}
     parallel = [(n, i) for n, case in cases.items() for i, step in enumerate(case.required) if len(step) > 1]
     if arms is None:
         first_arms = set(next(iter(results.values()))["arms"])
@@ -881,6 +993,12 @@ def summarize_workflows(cases, results, raw, *, arms: Sequence[str] | None = Non
         actions = [t for t in turns if t["decision_ok"] and t["decision_status"] == "action_required"]
         closing = {name: group[name]["total_completion_tokens"] for name in terminal}
         wall = sum(r["total_wall_s"] for r in group.values())
+        total_tokens = sum(r["total_completion_tokens"] for r in group.values())
+        common = [name for name in cases if raw[name].get("passed") and group[name].get("passed")]
+        common_arm_tokens = sum(group[name]["total_completion_tokens"] for name in common)
+        common_raw_tokens = sum(raw_case_tokens[name] for name in common)
+        common_arm_wall = sum(group[name]["total_wall_s"] for name in common)
+        common_raw_wall = sum(raw_case_wall[name] for name in common)
         # A missed prerequisite cannot shrink the denominator of the parallel measure.
         together = sum(i < len(group[n]["turns"]) and group[n]["turns"][i]["passed"] for n, i in parallel)
         summary[arm] = {
@@ -894,7 +1012,24 @@ def summarize_workflows(cases, results, raw, *, arms: Sequence[str] | None = Non
             "closing_ratios": {n: round(v / baseline[n], 4) if baseline[n] else None for n, v in closing.items()},
             "closing_token_ratio_vs_raw": (round(sum(closing.values()) / sum(baseline.values()), 4)
                                            if baseline and all(baseline.values()) else None),
+            "raw_total_completion_tokens": raw_total_tokens,
+            "raw_total_wall_s": round(raw_wall, 4),
+            "total_token_ratio_vs_raw": round(total_tokens / raw_total_tokens, 4) if raw_total_tokens else None,
             "wall_ratio_vs_raw": round(wall / raw_wall, 4) if raw_wall else None,
+            "common_passed_vs_raw": {
+                "count": len(common),
+                "cases": common,
+                "arm_completion_tokens": common_arm_tokens,
+                "raw_completion_tokens": common_raw_tokens,
+                "token_ratio_vs_raw": (
+                    round(common_arm_tokens / common_raw_tokens, 4) if common_raw_tokens else None
+                ),
+                "arm_wall_s": round(common_arm_wall, 4),
+                "raw_wall_s": round(common_raw_wall, 4),
+                "wall_ratio_vs_raw": (
+                    round(common_arm_wall / common_raw_wall, 4) if common_raw_wall else None
+                ),
+            },
             "gate": asp.evaluate_workflow_gate(raw, group),
             **{metric: sum(r[metric] for r in group.values()) for metric in (
                 "stage1_completion_tokens", "stage2_completion_tokens", "total_completion_tokens",
@@ -902,6 +1037,46 @@ def summarize_workflows(cases, results, raw, *, arms: Sequence[str] | None = Non
             )},
         }
     return summary
+
+
+def summarize_common_passed_runs(
+    named_runs: dict[str, dict[str, dict[str, Any]]],
+) -> dict[str, Any]:
+    """Compare completion tokens and wall time on the exact intersection of tasks passed by ALL runs."""
+    if not named_runs:
+        raise ValueError("named_runs must be nonempty")
+    first_keys = set(next(iter(named_runs.values())))
+    if not first_keys or any(set(rows) != first_keys for rows in named_runs.values()):
+        raise ValueError("all runs must cover the exact same nonempty case set")
+
+    def row_tokens(row: dict[str, Any]) -> int:
+        if "total_completion_tokens" in row:
+            return int(row["total_completion_tokens"])
+        return sum(int(t.get("generated", 0)) for t in row.get("turns", []))
+
+    def row_wall(row: dict[str, Any]) -> float:
+        if "total_wall_s" in row:
+            return float(row["total_wall_s"])
+        return sum(float(t.get("wall", 0.0)) for t in row.get("turns", []))
+
+    ordered = sorted(first_keys)
+    common = [name for name in ordered if all(rows[name].get("passed") for rows in named_runs.values())]
+    runs_out: dict[str, Any] = {}
+    for label, rows in named_runs.items():
+        runs_out[label] = {
+            "passed": sum(1 for name in ordered if rows[name].get("passed")),
+            "total": len(ordered),
+            "all_completion_tokens": sum(row_tokens(rows[name]) for name in ordered),
+            "all_wall_s": round(sum(row_wall(rows[name]) for name in ordered), 4),
+            "common_completion_tokens": sum(row_tokens(rows[name]) for name in common),
+            "common_wall_s": round(sum(row_wall(rows[name]) for name in common), 4),
+        }
+    return {
+        "common_count": len(common),
+        "total_cases": len(ordered),
+        "common_cases": common,
+        "runs": runs_out,
+    }
 
 
 def build_paired_thinking_backfill_cases() -> dict[str, vth.Case]:
@@ -1435,6 +1610,157 @@ def summarize_thinking_backfill(results: dict[str, dict[str, Any]]) -> dict[str,
     }
 
 
+def build_off_missed_cases(*, include_high_missed: bool = False) -> dict[str, vth.Case]:
+    """Return the 3 Turn-1 cases where Stage-1 effort='off' regressed vs 'high' (optionally +2 high-missed)."""
+    cases: dict[str, vth.Case] = {
+        "multihop_config_drift": build_reasoning_continuity_cases()["multihop_config_drift"],
+        "jobs3/missing": vth.job_cases(3)["missing"],
+        "order/next": vth.order_cases()["next"],
+    }
+    if include_high_missed:
+        cases["deploy_rollout_wait"] = asp.build_unseen_workflow_cases()["deploy_rollout_wait"]
+        cases["unseen_stale_cache_invalidation"] = build_extended_unseen_cases()["unseen_stale_cache_invalidation"]
+    return cases
+
+
+_HISTORY_ISOLATION_SPECS: tuple[tuple[str, str, bool | None], ...] = (
+    ("high_history_visible", "high", None),
+    ("high_history_hidden", "high", False),
+    ("off_history_hidden", "off", None),
+    ("off_history_visible", "off", True),
+)
+
+
+def run_history_mode_isolation(
+    post: Callable[[dict[str, Any]], dict[str, Any]],
+    model: str,
+    case: vth.Case,
+    *,
+    use_response_format: bool = True,
+    controls: dict[str, Any] | None = None,
+    stage1_schema: str = "standard",
+) -> dict[str, Any]:
+    """2x2 Turn-1 factorial separating historical <think> visibility from current-turn reasoning mode.
+
+    Uses Kimi chat_template_kwargs['preserve_history_thinking'] without mutating messages so
+    high_history_hidden and off_history_hidden render identical history tokens (no empty <think> tags),
+    while high_history_visible and off_history_visible render identical historical <think> blocks.
+    """
+    controls = controls or {}
+    base_req = vth.request(model, "plain", case)
+    if isinstance(case, asp.CrossTaskCase) and case.prior_conversation:
+        base_req["messages"] = [
+            base_req["messages"][0],
+            *copy.deepcopy(case.prior_conversation),
+            *base_req["messages"][1:],
+        ]
+    step0 = case.required[0] if case.required else []
+    has_history_assistant = any(m.get("role") == "assistant" for m in base_req["messages"])
+    arms_out: dict[str, dict[str, Any]] = {}
+
+    for arm_name, effort, preserve_hist in _HISTORY_ISOLATION_SPECS:
+        s1 = _run_stage1(
+            post,
+            base_req,
+            use_response_format=use_response_format,
+            controls=controls,
+            stage1_effort=effort,
+            stage1_schema=stage1_schema,
+            preserve_history_thinking=preserve_hist,
+        )
+        decision: ValidatedDecision = s1["validated"]
+        passed = _decision_passes_step(decision, case, step0)
+        row: dict[str, Any] = {
+            "arm": arm_name,
+            "stage1_effort": effort,
+            "history_thinking_visible": (effort != "off") if preserve_hist is None else preserve_hist,
+            "passed": passed,
+            "decision_ok": decision.ok,
+            "decision_status": decision.status,
+            "decision_calls": decision.calls,
+            "decision_answer": decision.answer,
+            "decision_evidence": decision.evidence,
+            "prompt_tokens": s1["prompt_tokens"],
+            "completion_tokens": s1["completion_tokens"],
+            "wall_s": s1["wall_s"],
+            "error": s1["error"] or (f"{decision.error_kind}: {decision.error_detail}" if not decision.ok else None),
+        }
+        if not decision.ok:
+            rc_str = s1.get("reasoning_content") or ""
+            row["stage1_diagnostics"] = {
+                "finish_reason": s1.get("finish_reason"),
+                "raw_text": s1.get("raw_text"),
+                "reasoning_chars": len(rc_str),
+                "reasoning_tail": rc_str[-400:],
+                "emitted_tool_calls": s1.get("emitted_tool_calls") or [],
+            }
+        arms_out[arm_name] = row
+
+    pt_hv = arms_out["high_history_visible"]["prompt_tokens"]
+    pt_hh = arms_out["high_history_hidden"]["prompt_tokens"]
+    pt_oh = arms_out["off_history_hidden"]["prompt_tokens"]
+    pt_ov = arms_out["off_history_visible"]["prompt_tokens"]
+    delta_high = (pt_hv - pt_hh) if isinstance(pt_hv, int) and isinstance(pt_hh, int) else None
+    delta_off = (pt_ov - pt_oh) if isinstance(pt_ov, int) and isinstance(pt_oh, int) else None
+    visibility_verified = (
+        isinstance(delta_high, int)
+        and isinstance(delta_off, int)
+        and delta_high > 0
+        and delta_off > 0
+        and delta_high == delta_off
+    ) if has_history_assistant else True
+
+    return {
+        "turn1_required_calls": [[name, {case.tools[name][0]: val}] for name, val, _ in step0],
+        "turn1_expected_answer": None if step0 else case.answer,
+        "has_history_assistant": has_history_assistant,
+        "history_tokens_removed_in_high": delta_high,
+        "history_tokens_added_in_off": delta_off,
+        "history_visibility_verified": visibility_verified,
+        "arms": arms_out,
+    }
+
+
+def summarize_history_mode_isolation(results: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Summarize 2x2 Turn-1 history-thinking-visibility vs current-turn reasoning mode isolation."""
+    if not results:
+        raise ValueError("results must be nonempty")
+    names = list(results)
+    arms_summary: dict[str, Any] = {}
+    for arm in HISTORY_MODE_ISOLATION_ARMS:
+        rows = [results[n]["arms"][arm] for n in names]
+        arms_summary[arm] = {
+            "passed": sum(1 for r in rows if r.get("passed")),
+            "total": len(rows),
+            "decision_ok": sum(1 for r in rows if r.get("decision_ok")),
+            "total_completion_tokens": sum(int(r.get("completion_tokens") or 0) for r in rows),
+            "total_wall_s": round(sum(float(r.get("wall_s") or 0.0) for r in rows), 4),
+            "failed_cases": [n for n in names if not results[n]["arms"][arm].get("passed")],
+        }
+    unverified = [n for n in names if not results[n].get("history_visibility_verified")]
+    return {
+        "total_cases": len(names),
+        "cases": names,
+        "all_cases_visibility_verified": not unverified,
+        "unverified_cases": unverified,
+        "arms": arms_summary,
+        "factorial_deltas": {
+            "mode_effect_with_visible_history": (
+                arms_summary["high_history_visible"]["passed"] - arms_summary["off_history_visible"]["passed"]
+            ),
+            "mode_effect_with_hidden_history": (
+                arms_summary["high_history_hidden"]["passed"] - arms_summary["off_history_hidden"]["passed"]
+            ),
+            "history_effect_in_high": (
+                arms_summary["high_history_visible"]["passed"] - arms_summary["high_history_hidden"]["passed"]
+            ),
+            "history_effect_in_off": (
+                arms_summary["off_history_visible"]["passed"] - arms_summary["off_history_hidden"]["passed"]
+            ),
+        },
+    }
+
+
 def _make_http_post(base_url: str, key_file: Path | None, ap: argparse.ArgumentParser) -> Callable[[dict[str, Any]], dict[str, Any]]:
     url = urlsplit(base_url)
     if url.scheme not in ("http", "https") or not url.hostname or url.path.strip("/"):
@@ -1466,6 +1792,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     b = sub.add_parser("build-stage1", help="emit Stage-1 structured decision requests for all 15 matrix scenarios")
     b.add_argument("--model", default="kimi-k3.1-pro")
     b.add_argument("--stage1-effort", choices=STAGE1_EFFORTS)
+    b.add_argument("--stage1-schema", choices=STAGE1_SCHEMAS, default="standard")
+    b.add_argument("--history-thinking", choices=("preserve", "hide"))
     b.add_argument("--no-response-format", action="store_true")
     b.add_argument("--out", type=Path)
 
@@ -1473,6 +1801,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     m.add_argument("--base", required=True, help="HTTP server root without /v1")
     m.add_argument("--model", required=True)
     m.add_argument("--stage1-effort", choices=STAGE1_EFFORTS)
+    m.add_argument("--stage1-schema", choices=STAGE1_SCHEMAS, default="standard")
+    m.add_argument("--history-thinking", choices=("preserve", "hide"))
     m.add_argument("--draft", choices=("on", "off"))
     m.add_argument("--no-response-format", action="store_true")
     m.add_argument("--skip-raw", action="store_true")
@@ -1487,7 +1817,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         required=True,
         choices=(
             "unseen", "jobs1", "jobs3", "jobs8", "order", "transfer",
-            "freshness", "parallel_history", "reasoning_continuity", "unseen_hard",
+            "freshness", "parallel_history", "reasoning_continuity", "unseen_hard", "off_missed",
         ),
     )
     w.add_argument(
@@ -1505,6 +1835,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         choices=STAGE1_EFFORTS,
         help="override reasoning_effort/thinking strictly on Stage-1 decision calls (baseline is high)",
     )
+    w.add_argument(
+        "--stage1-schema",
+        choices=STAGE1_SCHEMAS,
+        default="standard",
+        help="Stage-1 JSON decision schema: standard, short_evidence (4-8 tok 'e'), or evidence (15-30 tok 'evidence')",
+    )
+    w.add_argument(
+        "--history-thinking",
+        choices=("preserve", "hide"),
+        help="explicitly override historical <think> visibility via chat_template_kwargs['preserve_history_thinking']",
+    )
     w.add_argument("--draft", choices=("on", "off"))
     w.add_argument("--no-response-format", action="store_true")
     w.add_argument("--key-file", type=Path)
@@ -1520,8 +1861,29 @@ def main(argv: Sequence[str] | None = None) -> int:
     tb.add_argument("--key-file", type=Path)
     tb.add_argument("--out", type=Path)
 
+    hi = sub.add_parser(
+        "run-history-isolation",
+        help="run 2x2 Turn-1 isolation of historical <think> visibility vs current-turn reasoning mode on off-missed cases",
+    )
+    hi.add_argument("--base", required=True, help="HTTP server root without /v1")
+    hi.add_argument("--model", required=True)
+    hi.add_argument("--stage1-schema", choices=STAGE1_SCHEMAS, default="standard")
+    hi.add_argument(
+        "--include-high-missed",
+        action="store_true",
+        help="also include the 2 cases where high failed and off passed",
+    )
+    hi.add_argument("--draft", choices=("on", "off"))
+    hi.add_argument("--no-response-format", action="store_true")
+    hi.add_argument("--key-file", type=Path)
+    hi.add_argument("--out", type=Path)
+
     args = ap.parse_args(argv)
     use_rf = not getattr(args, "no_response_format", False)
+    hist_flag_raw = getattr(args, "history_thinking", None)
+    preserve_hist: bool | None = (
+        True if hist_flag_raw == "preserve" else False if hist_flag_raw == "hide" else None
+    )
 
     if args.op == "build-stage1":
         scenarios = asp.build_scenario_matrix(model=args.model)
@@ -1531,7 +1893,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "category": sc.category,
                 "cycles": sc.cycles,
                 "request": build_stage1_decision_request(
-                    sc.request, use_response_format=use_rf, stage1_effort=args.stage1_effort
+                    sc.request,
+                    use_response_format=use_rf,
+                    stage1_effort=args.stage1_effort,
+                    stage1_schema=args.stage1_schema,
+                    preserve_history_thinking=preserve_hist,
                 ),
             }
             for sc in scenarios
@@ -1555,7 +1921,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         abc_rows = [
             run_scenario_abc(
-                post, sc, use_response_format=use_rf, controls=controls, stage1_effort=args.stage1_effort
+                post,
+                sc,
+                use_response_format=use_rf,
+                controls=controls,
+                stage1_effort=args.stage1_effort,
+                stage1_schema=args.stage1_schema,
+                preserve_history_thinking=preserve_hist,
             )
             for sc in scenarios
         ]
@@ -1563,10 +1935,34 @@ def main(argv: Sequence[str] | None = None) -> int:
             "model": args.model,
             "controls": controls,
             "stage1_effort": args.stage1_effort,
+            "stage1_schema": args.stage1_schema,
+            "history_thinking": hist_flag_raw,
             "use_response_format": use_rf,
             "summary": summarize_abc_comparison(abc_rows, raw_rows=raw_rows),
             "raw_rows": raw_rows,
             "results": abc_rows,
+        }
+    elif args.op == "run-history-isolation":
+        cases = build_off_missed_cases(include_high_missed=args.include_high_missed)
+        per_case = {
+            cname: run_history_mode_isolation(
+                post,
+                args.model,
+                case,
+                use_response_format=use_rf,
+                controls=controls,
+                stage1_schema=args.stage1_schema,
+            )
+            for cname, case in cases.items()
+        }
+        report = {
+            "model": args.model,
+            "controls": controls,
+            "stage1_schema": args.stage1_schema,
+            "include_high_missed": args.include_high_missed,
+            "use_response_format": use_rf,
+            "summary": summarize_history_mode_isolation(per_case),
+            "cases": per_case,
         }
     elif args.op == "run-thinking-backfill":
         token_len = None
@@ -1603,6 +1999,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "parallel_history": asp.build_parallel_history_cases,
             "reasoning_continuity": build_reasoning_continuity_cases,
             "unseen_hard": build_extended_unseen_cases,
+            "off_missed": build_off_missed_cases,
         }
         if args.arms == "ephemeral_only":
             wf_arms: Sequence[str] = (EPHEMERAL_PLAN_ARM,)
@@ -1622,6 +2019,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 controls=controls,
                 arms=wf_arms,
                 stage1_effort=args.stage1_effort,
+                stage1_schema=args.stage1_schema,
+                preserve_history_thinking=preserve_hist,
             )
             for cname, case in cases.items()
         }
@@ -1631,6 +2030,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "suite": args.suite,
             "arms": list(wf_arms),
             "stage1_effort": args.stage1_effort,
+            "stage1_schema": args.stage1_schema,
+            "history_thinking": hist_flag_raw,
             "controls": controls,
             "use_response_format": use_rf,
             "summary": arm_totals,
