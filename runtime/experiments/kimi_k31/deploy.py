@@ -82,6 +82,14 @@ def weights(root, rank):
     return receipts
 
 
+def _v2_environment():
+    from v2_pipeline import _V2_FORWARD_ENVS, v2_precision_cache_suffix
+
+    env = {k: os.environ[k] for k in _V2_FORWARD_ENVS if k in os.environ}
+    v2_precision_cache_suffix(env)
+    return env
+
+
 def worker(root, rank, image, tensor=False, roce=False, tp4=False, v2=False):
     # The parent opens stdin after Docker starts the followers. Check the
     # geometry before sending binary frames over this log-free private pipe.
@@ -98,6 +106,7 @@ def worker(root, rank, image, tensor=False, roce=False, tp4=False, v2=False):
         prefix = root / "prefix-cache-v2"
     elif tp4:
         prefix = root / "prefix-cache-tp4"
+    extra_env = _v2_environment() if v2 else {}
     prefix.mkdir(mode=0o700, exist_ok=True)
     mounts = [
         (f"{root}/raw", "/raw", "ro"),
@@ -120,14 +129,8 @@ def worker(root, rank, image, tensor=False, roce=False, tp4=False, v2=False):
         "MIRAGE_K31_PREFIX_DIR": "/prefix",
         "LD_LIBRARY_PATH": "/cuda",
         "CUDA_CACHE_DISABLE": "1",
+        **extra_env,
     }
-    if v2:
-        from v2_pipeline import _V2_FORWARD_ENVS
-
-        for key in _V2_FORWARD_ENVS:
-            val = os.environ.get(key)
-            if val is not None and "\n" not in val and "\r" not in val:
-                worker_env[key] = val
     cmd = build_readonly_worker_cmd(
         name=name,
         image=image,
@@ -188,14 +191,10 @@ def unit(root, hosts, listen, key, tensor=False, roce=False, tp4=False, v2=False
     ]
     extra_env_lines = ""
     if v2:
-        from v2_pipeline import _V2_FORWARD_ENVS, v2_precision_cache_suffix
-
-        # Validate any active precision knobs before writing the systemd unit.
-        v2_precision_cache_suffix()
-        for key in _V2_FORWARD_ENVS:
-            val = os.environ.get(key)
-            if val is not None and "\n" not in val and "\r" not in val:
-                extra_env_lines += f"Environment={key}={val}\n"
+        for name, value in _v2_environment().items():
+            # Environment= splits on spaces and expands percent specifiers.
+            assignment = json.dumps(f"{name}={value}", ensure_ascii=False).replace("%", "%%")
+            extra_env_lines += f"Environment={assignment}\n"
     text = (
         "[Unit]\nDescription=Mirage Kimi K3.1 pipeline\nAfter=network-online.target\n"
         "[Service]\nType=simple\nKillMode=mixed\nTimeoutStopSec=60\n"

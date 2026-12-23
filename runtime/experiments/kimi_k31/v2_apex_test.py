@@ -339,6 +339,36 @@ class ApexMockV2Rank(MockV2Rank):
 
 
 class V2ApexProtocolTests(unittest.TestCase):
+    def test_precision_flags_validate_before_creating_container(self):
+        import deploy
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+            os.environ, {"MIRAGE_K31_BLAS_NO_REDUCED_RED": "on"}, clear=True
+        ), patch.object(deploy, "build_readonly_worker_cmd") as build, patch.object(deploy.subprocess, "run"):
+            with self.assertRaises(ValueError):
+                deploy.worker(Path(tmp), 0, "dummy", v2=True)
+            build.assert_not_called()
+
+    def test_worker_and_unit_share_precision_and_literal_tap_path(self):
+        import deploy
+        import tempfile
+
+        opts = {"MIRAGE_K31_BLAS_NO_REDUCED_RED": "1", "MIRAGE_K31_KDA_WY_PREC": "bf16_dbuf",
+                "MIRAGE_K31_LAYER_TAP_OUT": "/prefix/probe %x FINAL=1.bin"}
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, opts, clear=True), patch.object(
+            deploy, "build_readonly_worker_cmd"
+        ) as build, patch.object(deploy.subprocess, "run"), patch.object(Path, "home", return_value=Path(tmp)):
+            root = Path(tmp)
+            key = root / "fixture"
+            key.write_text("local")
+            deploy.worker(root, 0, "dummy", v2=True)
+            deploy.unit(root, ["-"] * 4, "127.0.0.1:1234", key, v2=True)
+            unit = (root / ".config/systemd/user/mirage-k31-v2.service").read_text()
+            for k, v in opts.items():
+                self.assertEqual(build.call_args.kwargs["env"][k], v)
+                self.assertIn('Environment="' + k + '=' + v.replace("%", "%%") + '"\n', unit)
+
     def _make_model(self, env_overrides: dict[str, str] | None = None, draft: bool = True):
         env = env_overrides or {}
         with patch.dict(os.environ, env, clear=False), patch.object(
@@ -456,7 +486,7 @@ class V2ApexProtocolTests(unittest.TestCase):
         self.assertIn("MIRAGE_K31_Q8_NO_TILE=1", captured[0])
 
     def test_precision_prefix_cache_isolation_and_default_compatibility(self):
-        # Default serving configs must produce empty suffix (byte-identical to production NVMe keys).
+        # An empty suffix preserves the previous namespace for the same binary and weights.
         self.assertEqual(v2_pipeline.v2_precision_cache_suffix({}), "")
         self.assertEqual(
             v2_pipeline.v2_precision_cache_suffix(

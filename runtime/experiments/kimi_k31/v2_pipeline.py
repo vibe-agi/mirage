@@ -46,6 +46,9 @@ _VALID_KDA_WY_MODES = frozenset({"", "bf16", "bf16_sync", "bf16_dbuf", "tf32", "
 def v2_precision_cache_suffix(env=None) -> str:
     """Return empty string for default serving precision, or a canonical suffix isolating non-default configs."""
     src = os.environ if env is None else env
+    for name in _V2_FORWARD_ENVS:
+        if any(ord(c) < 32 or ord(c) == 127 for c in src.get(name) or ""):
+            raise ValueError(f"invalid control character in {name}")
     parts = []
     if (src.get("MIRAGE_K31_ATTNRES_SP") or "")[:1] == "0":
         parts.append("attnres_sp=0")
@@ -83,11 +86,12 @@ class V2Rank(Stage):
             )
         else:
             args = ["env", "CUDA_CACHE_DISABLE=1"]
+            v2_precision_cache_suffix()
             if prefix_cache:
                 args.append(f"MIRAGE_K31_PREFIX_DIR={root}/prefix-cache-v2")
             for key in _V2_FORWARD_ENVS:
                 val = os.environ.get(key)
-                if val is not None and "\n" not in val and "\r" not in val:
+                if val is not None:
                     args.append(f"{key}={val}")
             args += [
                 "./experiments/kimi_k31/k31_v2",
