@@ -308,3 +308,50 @@ def test_layer_taps_reject_empty_misaligned_or_appended_samples(tmp_path, positi
             json.dumps(dict(pos=p, layer=0, stage="post_attn", kind="kda")) + "\n" for p in points))
     with pytest.raises(ValueError):
         diag.compare_layer_taps(*paths, hidden_size=1)
+
+
+def test_compare_layer_taps_handles_variable_width_layer0_subtaps(tmp_path: Path):
+    import struct
+
+    def pack_bf16(vals):
+        out = array("H")
+        for v in vals:
+            out.append(struct.unpack("<I", struct.pack("<f", float(v)))[0] >> 16)
+        return out.tobytes()
+
+    left = tmp_path / "l0_a.bin"
+    right = tmp_path / "l0_b.bin"
+    meta = [
+        {"pos": 1175, "layer": 0, "stage": "l0_x_in", "kind": "kda_in", "elems": 6, "fnv1a64": "1"},
+        {"pos": 1175, "layer": 0, "stage": "l0_raw_q", "kind": "kda_in", "elems": 4, "fnv1a64": "2"},
+        {"pos": 1175, "layer": 0, "stage": "l0_b_buf", "kind": "kda_in", "elems": 2, "fnv1a64": "3"},
+    ]
+    Path(f"{left}.jsonl").write_text("\n".join(json.dumps(r) for r in meta) + "\n", encoding="utf-8")
+    Path(f"{right}.jsonl").write_text("\n".join(json.dumps(r) for r in meta) + "\n", encoding="utf-8")
+
+    left.write_bytes(pack_bf16([1, 2, 3, 4, 5, 6]) + pack_bf16([1.0, 2.0, 3.0, 4.0]) + pack_bf16([0.5, -0.5]))
+    right.write_bytes(pack_bf16([1, 2, 3, 4, 5, 6]) + pack_bf16([1.0, 2.25, 3.0, 4.0]) + pack_bf16([0.5, -0.5]))
+
+    rep = diag.compare_layer_taps(left, right)
+    assert rep["rows_compared"] == 3
+    assert [r["elems"] for r in rep["rows"]] == [6, 4, 2]
+    assert rep["first_nonzero_diff"]["stage"] == "l0_raw_q"
+    assert rep["rows"][0]["bit_diffs"] == 0
+    assert rep["rows"][2]["bit_diffs"] == 0
+
+
+def test_kda_dbuf_five_barrier_and_q8_notile_static_contracts():
+    root = Path(__file__).resolve().parents[1] / "runtime" / "experiments" / "kimi_k31"
+    prefill = (root / "v2_prefill.cuh").read_text(encoding="utf-8")
+    v2 = (root / "k31_v2.cu").read_text(encoding="utf-8")
+
+    assert "MIRAGE_K31_Q8_NO_TILE" in prefill
+    assert "MIRAGE_K31_LAYER0_SUBTAP" in v2
+    assert 'if (std::strcmp(env, "bf16_dbuf") == 0) return KdaWyMode::kBf16Dbuf;' in prefill
+    start = prefill.index("k_wy_kda_scan_v6_bf16_dbuf(")
+    end = prefill.index("k_wy_kda_gate_out_bf16(", start)
+    body = prefill[start:end]
+    assert "BF s_A[2][32][136];" in body
+    assert "<= 49152" in body
+    loop_body = body[body.index("for (int ch_id = 0;") :]
+    assert loop_body.count("__syncthreads();") == 5

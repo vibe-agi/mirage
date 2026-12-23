@@ -464,20 +464,31 @@ def compare_layer_taps(
     if len({(m["layer"], m["stage"]) for m in left_meta}) != len(left_meta):
         raise ValueError("multiple captures appended to a tap file")
 
-    row_bytes = hidden_size * 2
+    row_widths: list[int] = []
+    for idx, (lm, rm) in enumerate(zip(left_meta, right_meta)):
+        if (lm.get("layer"), lm.get("stage"), lm.get("kind")) != (rm.get("layer"), rm.get("stage"), rm.get("kind")):
+            raise ValueError(f"tap metadata mismatch at row {idx}: {lm} vs {rm}")
+        le = lm.get("elems", hidden_size)
+        re_ = rm.get("elems", hidden_size)
+        if type(le) is not int or le <= 0 or le != re_:
+            raise ValueError(f"tap width mismatch at row {idx}: {le!r} vs {re_!r}")
+        row_widths.append(le)
+
+    expected_bytes = sum(w * 2 for w in row_widths)
     left_raw = left_bin.read_bytes()
     right_raw = right_bin.read_bytes()
-    if len(left_raw) != len(left_meta) * row_bytes or len(right_raw) != len(right_meta) * row_bytes:
-        raise ValueError("tap binary size does not match metadata row count")
+    if len(left_raw) != expected_bytes or len(right_raw) != expected_bytes:
+        raise ValueError("tap binary size does not match metadata row widths")
 
     rows: list[dict[str, Any]] = []
     first_nonzero: dict[str, Any] | None = None
     first_significant: dict[str, Any] | None = None
-    for idx, (lm, rm) in enumerate(zip(left_meta, right_meta)):
-        if (lm.get("layer"), lm.get("stage"), lm.get("kind")) != (rm.get("layer"), rm.get("stage"), rm.get("kind")):
-            raise ValueError(f"tap metadata mismatch at row {idx}: {lm} vs {rm}")
-        lb = left_raw[idx * row_bytes : (idx + 1) * row_bytes]
-        rb = right_raw[idx * row_bytes : (idx + 1) * row_bytes]
+    byte_off = 0
+    for idx, (lm, rm, width) in enumerate(zip(left_meta, right_meta, row_widths)):
+        row_bytes = width * 2
+        lb = left_raw[byte_off : byte_off + row_bytes]
+        rb = right_raw[byte_off : byte_off + row_bytes]
+        byte_off += row_bytes
         lu = array("H")
         ru = array("H")
         lu.frombytes(lb)
@@ -503,6 +514,7 @@ def compare_layer_taps(
             "layer": lm["layer"],
             "stage": lm["stage"],
             "kind": lm["kind"],
+            "elems": width,
             "bit_diffs": bit_diffs,
             "max_abs_diff": round(max_abs, 8),
             "rel_l2_diff": round(rel_l2, 8),

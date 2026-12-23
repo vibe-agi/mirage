@@ -219,7 +219,8 @@ k_pack_two_bf16(const BF* __restrict__ a, int m0, const BF* __restrict__ b, int 
 
 struct PrefillBlas {
   cublasHandle_t handle = nullptr;
-  bool use_w8a8 = false;  // Lossless BF16 by default (per-row INT8 degraded 21K NiH; MIRAGE_K31_PREFILL_W8A8=1 overrides)
+  bool use_w8a8 = false;         // Lossless BF16 by default (per-row INT8 degraded 21K NiH; MIRAGE_K31_PREFILL_W8A8=1 overrides)
+  bool disable_q8_tile = false;  // Default OFF; MIRAGE_K31_Q8_NO_TILE=1 disables n>=256 row-tiling for numerical attribution
 
   void init(cudaStream_t stream) {
     ck_blas(cublasCreate(&handle), "cublasCreate");
@@ -227,6 +228,8 @@ struct PrefillBlas {
     const char* env = std::getenv("MIRAGE_K31_PREFILL_W8A8");
     if (env && env[0] == '0') use_w8a8 = false;
     else if (env && env[0] == '1') use_w8a8 = true;
+    const char* env_nt = std::getenv("MIRAGE_K31_Q8_NO_TILE");
+    if (env_nt && env_nt[0] == '1') disable_q8_tile = true;
   }
   void destroy() {
     if (handle) { cublasDestroy(handle); handle = nullptr; }
@@ -278,7 +281,7 @@ struct PrefillBlas {
     } else {
       // Wave-6D/6F L2-Resident Row-Tiled Q8->BF16 Dequant+GEMM (0 diffs!)
       int mt = 0;
-      if (n >= 256) {
+      if (!disable_q8_tile && n >= 256) {
         if (m == 3072 && k == 7168) mt = 1536;      // 22.0 MB -> KDA q/k/v/g + DSA g (-54.0 ms vs untiled, -38 ms vs 768!)
         else if (m == 7168 && k == 3072) mt = 896;  //  5.5 MB -> KDA/DSA o_proj (-4.9 ms!)
         else if (m == 4608 && k == 1536) mt = 1536; //  4.7 MB -> DSA qb (-0.5 ms!)
@@ -1079,6 +1082,154 @@ k_wy_kda_scan_v6_bf16(const BF* __restrict__ W_all, const BF* __restrict__ U_all
   }
 }
 
+// Double-buffered race-free BF16 WY-32 KDA scan:
+//   - Double-buffers s_A[2][32][136] (46.5 KB static SMEM < 48 KB -> full 2 CTAs/SM occupancy).
+//   - Eliminates both W->Q and M->K shared-memory hazards AND removes the pre-M barrier:
+//     5 __syncthreads()/chunk (vs 6 in unsynced original, 8 in bf16_sync) with 0 bit diffs vs bf16_sync.
+__global__ void __launch_bounds__(128)
+k_wy_kda_scan_v6_bf16_dbuf(const BF* __restrict__ W_all, const BF* __restrict__ U_all,
+                           const BF* __restrict__ Q_all, const BF* __restrict__ K_all,
+                           const float* __restrict__ M_all, const float* __restrict__ dec_all,
+                           float* __restrict__ state, BF* __restrict__ raw_out, int n, int num_chunks) {
+  const int h = blockIdx.x, vtile = blockIdx.y;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int gr = lane >> 2, qd = lane & 3;
+  const int v0 = vtile * 32;
+  const int wm = warp >> 1, wn = warp & 1;
+
+  __shared__ __align__(16) float s_S[128][33];
+  __shared__ __align__(16) BF s_Sh[128][40];
+  __shared__ __align__(16) BF s_A[2][32][136];
+  __shared__ __align__(16) BF s_B[32][40];
+  __shared__ float s_dec[128];
+  static_assert((sizeof(s_A[0]) % 16) == 0, "s_A bank must stay 16-byte aligned");
+  static_assert(sizeof(s_S) + sizeof(s_Sh) + sizeof(s_A) + sizeof(s_B) + sizeof(s_dec) <= 49152,
+                "k_wy_kda_scan_v6_bf16_dbuf static SMEM must stay <= 48 KiB");
+
+  float* sh_head = state + static_cast<size_t>(h) * kDim * kDim;
+  for (int idx = tid; idx < 128 * 32; idx += 128) {
+    int kd = idx >> 5, lv = idx & 31;
+    s_S[kd][lv] = sh_head[kd * kDim + v0 + lv];
+  }
+  __syncthreads();
+
+  auto load_mat32x128_h = [&](int buf, const BF* src) {
+    for (int idx = tid; idx < 32 * 16; idx += 128) {
+      int r = idx >> 4, c8 = (idx & 15) * 8;
+      *reinterpret_cast<uint4*>(&s_A[buf][r][c8]) = *reinterpret_cast<const uint4*>(src + r * 128 + c8);
+    }
+  };
+
+  for (int ch_id = 0; ch_id < num_chunks; ++ch_id) {
+    const int t0 = ch_id * kWyChunk, C = min(kWyChunk, n - t0);
+    const size_t ch_head = static_cast<size_t>(ch_id) * kLocalHeads + h;
+    const BF* W = W_all + ch_head * kWyChunk * kDim;
+    const BF* U = U_all + ch_head * kWyChunk * kDim;
+    const BF* Q = Q_all + ch_head * kWyChunk * kDim;
+    const BF* K = K_all + ch_head * kWyChunk * kDim;
+    const float* M = M_all + ch_head * kWyChunk * kWyChunk;
+
+    // Stage 0: load s_dec, s_Sh, W -> s_A[0] (both s_A[0] and s_A[1] dead after prev Barrier #5).
+    s_dec[tid] = dec_all[ch_head * kDim + tid];
+    for (int idx = tid; idx < 128 * 32; idx += 128) {
+      int kd = idx >> 5, lv = idx & 31;
+      s_Sh[kd][lv] = __float2bfloat16_rn(s_S[kd][lv]);
+    }
+    load_mat32x128_h(0, W);
+    __syncthreads();  // Barrier #1
+
+    // Stage 1: W (s_A[0]) @ s_Sh -> s_B, while staging Q -> s_A[1] (s_A[1] dead since Barrier #5!).
+    float d0[4] = {0.f, 0.f, 0.f, 0.f}, d1[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int kt = 0; kt < 8; ++kt) {
+      int k0 = kt * 16;
+      unsigned a0, a1, a2, a3, b0, b1, b2, b3;
+      { unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(&s_A[0][wm * 16 + (lane & 15)][k0 + ((lane >> 4) * 8)]));
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(a0),"=r"(a1),"=r"(a2),"=r"(a3) : "r"(addr)); }
+      ldmatrix_x4_trans(b0, b1, b2, b3, &s_Sh[k0 + (lane & 15)][wn * 16 + ((lane >> 4) * 8)]);
+      mma_bf16(d0, a0, a1, a2, a3, b0, b1);
+      mma_bf16(d1, a0, a1, a2, a3, b2, b3);
+    }
+    { int r0 = wm * 16 + gr, r1 = r0 + 8, c0 = wn * 16 + qd * 2, c1 = c0 + 8;
+      s_B[r0][c0]     = __float2bfloat16_rn(__bfloat162float(U[r0 * 128 + v0 + c0])     - d0[0]);
+      s_B[r0][c0 + 1] = __float2bfloat16_rn(__bfloat162float(U[r0 * 128 + v0 + c0 + 1]) - d0[1]);
+      s_B[r1][c0]     = __float2bfloat16_rn(__bfloat162float(U[r1 * 128 + v0 + c0])     - d0[2]);
+      s_B[r1][c0 + 1] = __float2bfloat16_rn(__bfloat162float(U[r1 * 128 + v0 + c0 + 1]) - d0[3]);
+      s_B[r0][c1]     = __float2bfloat16_rn(__bfloat162float(U[r0 * 128 + v0 + c1])     - d1[0]);
+      s_B[r0][c1 + 1] = __float2bfloat16_rn(__bfloat162float(U[r0 * 128 + v0 + c1 + 1]) - d1[1]);
+      s_B[r1][c1]     = __float2bfloat16_rn(__bfloat162float(U[r1 * 128 + v0 + c1])     - d1[2]);
+      s_B[r1][c1 + 1] = __float2bfloat16_rn(__bfloat162float(U[r1 * 128 + v0 + c1 + 1]) - d1[3]); }
+    load_mat32x128_h(1, Q);
+    __syncthreads();  // Barrier #2
+
+    // Stage 2: Q (s_A[1]) @ s_Sh -> o0/o1, while staging M -> s_A[0] (s_A[0] dead since Barrier #2!).
+    float o0[4] = {0.f, 0.f, 0.f, 0.f}, o1[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int kt = 0; kt < 8; ++kt) {
+      int k0 = kt * 16;
+      unsigned a0, a1, a2, a3, b0, b1, b2, b3;
+      { unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(&s_A[1][wm * 16 + (lane & 15)][k0 + ((lane >> 4) * 8)]));
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(a0),"=r"(a1),"=r"(a2),"=r"(a3) : "r"(addr)); }
+      ldmatrix_x4_trans(b0, b1, b2, b3, &s_Sh[k0 + (lane & 15)][wn * 16 + ((lane >> 4) * 8)]);
+      mma_bf16(o0, a0, a1, a2, a3, b0, b1);
+      mma_bf16(o1, a0, a1, a2, a3, b2, b3);
+    }
+    for (int idx = tid; idx < 32 * 32; idx += 128) s_A[0][idx >> 5][idx & 31] = __float2bfloat16_rn(M[idx]);
+    __syncthreads();  // Barrier #3
+
+    // Stage 3: M (s_A[0]) @ s_B -> raw_out, while staging K -> s_A[1] (s_A[1] dead since Barrier #3!).
+#pragma unroll
+    for (int kt = 0; kt < 2; ++kt) {
+      int k0 = kt * 16;
+      unsigned a0, a1, a2, a3, b0, b1, b2, b3;
+      { unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(&s_A[0][wm * 16 + (lane & 15)][k0 + ((lane >> 4) * 8)]));
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(a0),"=r"(a1),"=r"(a2),"=r"(a3) : "r"(addr)); }
+      ldmatrix_x4_trans(b0, b1, b2, b3, &s_B[k0 + (lane & 15)][wn * 16 + ((lane >> 4) * 8)]);
+      mma_bf16(o0, a0, a1, a2, a3, b0, b1);
+      mma_bf16(o1, a0, a1, a2, a3, b2, b3);
+    }
+    { int r0 = wm * 16 + gr, r1 = r0 + 8, c0 = wn * 16 + qd * 2, c1 = c0 + 8;
+      auto st = [&](int r, int c, float val) {
+        if (r < C) raw_out[static_cast<size_t>(t0 + r) * kLocalWide + h * kDim + v0 + c] = __float2bfloat16_rn(val);
+      };
+      st(r0, c0, o0[0]); st(r0, c0 + 1, o0[1]); st(r1, c0, o0[2]); st(r1, c0 + 1, o0[3]);
+      st(r0, c1, o1[0]); st(r0, c1 + 1, o1[1]); st(r1, c1, o1[2]); st(r1, c1 + 1, o1[3]); }
+    load_mat32x128_h(1, K);
+    __syncthreads();  // Barrier #4
+
+    // Stage 4: K^T (s_A[1]) @ s_B + diag(s_dec) * s_S -> s_S.
+#pragma unroll
+    for (int kg = 0; kg < 4; ++kg) {
+      int k_base = kg * 32 + wm * 16;
+      float s0[4] = {0.f, 0.f, 0.f, 0.f}, s1[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+      for (int kt = 0; kt < 2; ++kt) {
+        int t_base = kt * 16;
+        unsigned a0, a1, a2, a3, b0, b1, b2, b3;
+        ldmatrix_x4_trans(a0, a1, a2, a3, &s_A[1][t_base + (lane & 15)][k_base + ((lane >> 4) * 8)]);
+        ldmatrix_x4_trans(b0, b1, b2, b3, &s_B[t_base + (lane & 15)][wn * 16 + ((lane >> 4) * 8)]);
+        mma_bf16(s0, a0, a2, a1, a3, b0, b1);
+        mma_bf16(s1, a0, a2, a1, a3, b2, b3);
+      }
+      int r0 = k_base + gr, r1 = r0 + 8, c0 = wn * 16 + qd * 2, c1 = c0 + 8;
+      float dr0 = s_dec[r0], dr1 = s_dec[r1];
+      s_S[r0][c0]     = fmaf(dr0, s_S[r0][c0],     s0[0]);
+      s_S[r0][c0 + 1] = fmaf(dr0, s_S[r0][c0 + 1], s0[1]);
+      s_S[r1][c0]     = fmaf(dr1, s_S[r1][c0],     s0[2]);
+      s_S[r1][c0 + 1] = fmaf(dr1, s_S[r1][c0 + 1], s0[3]);
+      s_S[r0][c1]     = fmaf(dr0, s_S[r0][c1],     s1[0]);
+      s_S[r0][c1 + 1] = fmaf(dr0, s_S[r0][c1 + 1], s1[1]);
+      s_S[r1][c1]     = fmaf(dr1, s_S[r1][c1],     s1[2]);
+      s_S[r1][c1 + 1] = fmaf(dr1, s_S[r1][c1 + 1], s1[3]);
+    }
+    __syncthreads();  // Barrier #5
+  }
+  for (int idx = tid; idx < 128 * 32; idx += 128) {
+    int kd = idx >> 5, lv = idx & 31;
+    sh_head[kd * kDim + v0 + lv] = s_S[kd][lv];
+  }
+}
+
 __global__ void __launch_bounds__(256)
 k_wy_kda_gate_out_bf16(const BF* __restrict__ o_all, const BF* __restrict__ gate,
                        const float* __restrict__ gain, BF* __restrict__ out, int n) {
@@ -1631,11 +1782,13 @@ enum class KdaWyMode : int {
   kBf16Sync = 1,  // BF16 scan with the 2 missing s_A __syncthreads() barriers added
   kTf32 = 2,      // FP32 matrices/state + TF32 Tensor Core WY-32 scan
   kFp32 = 3,      // Sequential exact FP32 recurrence (zero WY chunking)
+  kBf16Dbuf = 4,  // Double-buffered s_A[2] race-free BF16 scan (5 barriers/chunk vs 6/8)
 };
 
 inline KdaWyMode parse_kda_wy_mode(const char* env) {
   if (!env || !env[0] || std::strcmp(env, "bf16") == 0) return KdaWyMode::kBf16;
   if (std::strcmp(env, "bf16_sync") == 0) return KdaWyMode::kBf16Sync;
+  if (std::strcmp(env, "bf16_dbuf") == 0) return KdaWyMode::kBf16Dbuf;
   if (std::strcmp(env, "tf32") == 0) return KdaWyMode::kTf32;
   if (std::strcmp(env, "fp32") == 0) return KdaWyMode::kFp32;
   throw std::invalid_argument(std::string("unknown MIRAGE_K31_KDA_WY_PREC: ") + env);
@@ -1692,7 +1845,10 @@ inline void prefill_kda_wy(PrefillWorkspace ar,
   k_wy_kda_prep_tf32<<<dim3(kLocalHeads, num_chunks), 128, 0, s>>>(
       cq, ck, cv, f_in, b_in, dt_bias, a_log, n, num_chunks,
       W_all, U_all, Q_all, K_all, M_all, dec_all);
-  if (mode == KdaWyMode::kBf16Sync) {
+  if (mode == KdaWyMode::kBf16Dbuf) {
+    k_wy_kda_scan_v6_bf16_dbuf<<<dim3(kLocalHeads, 4), 128, 0, s>>>(
+        W_all, U_all, Q_all, K_all, M_all, dec_all, state, O_all, n, num_chunks);
+  } else if (mode == KdaWyMode::kBf16Sync) {
     k_wy_kda_scan_v6_bf16<true><<<dim3(kLocalHeads, 4), 128, 0, s>>>(
         W_all, U_all, Q_all, K_all, M_all, dec_all, state, O_all, n, num_chunks);
   } else {
