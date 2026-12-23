@@ -352,12 +352,36 @@ def test_kda_dbuf_five_barrier_and_q8_notile_static_contracts():
     assert "MIRAGE_K31_LAYER0_SUBTAP" in v2
     assert 'if (std::strcmp(env, "bf16_dbuf") == 0) return KdaWyMode::kBf16Dbuf;' in prefill
     start = prefill.index("k_wy_kda_scan_v6_bf16_dbuf(")
-    end = prefill.index("k_wy_kda_gate_out_bf16(", start)
+    end = prefill.index("k_wy_kda_scan_v6_bf16_pipe(", start)
     body = prefill[start:end]
     assert "BF s_A[2][32][136];" in body
     assert "<= 49152" in body
     loop_body = body[body.index("for (int ch_id = 0;") :]
     assert loop_body.count("__syncthreads();") == 5
+
+    # Verify 4-barrier cp.async software-pipelined bf16_pipe scan contracts.
+    assert 'if (std::strcmp(env, "bf16_pipe") == 0) return KdaWyMode::kBf16Pipe;' in prefill
+    p_start = prefill.index("k_wy_kda_scan_v6_bf16_pipe(")
+    p_end = prefill.index("k_wy_kda_gate_out_bf16(", p_start)
+    p_body = prefill[p_start:p_end]
+    assert "BF s_A[2][32][136];" in p_body
+    assert "<= 49152" in p_body
+    assert "cp.async.cg.shared.global" in p_body
+    assert "cp.async.commit_group;" in p_body
+    assert p_body.count("cp.async.wait_group 0;") == 4  # prologue + Stage 1 + Stage 3 + Stage 4 (has_next)
+    assert "if (num_chunks <= 0) return;" in p_body
+    assert "if (has_next)" in p_body
+    p_loop = p_body[p_body.index("for (int ch_id = 0;") :]
+    assert p_loop.count("__syncthreads();") == 4
+    # Ensure s_dec is loaded in Stage 3 (before Barrier #3) and NOT touched in Stage 4 prefetch.
+    stage3_to_4 = p_loop[p_loop.index("// Stage 3:") : p_loop.index("// Stage 4:")]
+    stage4 = p_loop[p_loop.index("// Stage 4:") :]
+    assert "s_dec[tid] = dec_all[" in stage3_to_4
+    assert "s_dec[tid] =" not in stage4
+    # Ensure FP32 M -> BF16 conversion semantics are preserved.
+    assert "__float2bfloat16_rn(M[idx])" in p_loop
+    # Ensure serving default remains kBf16Sync (bf16_pipe is opt-in OFF by default).
+    assert "return mode == KdaWyMode::kBf16 ? KdaWyMode::kBf16Sync : mode;" in prefill
 
 
 def test_blas_no_reduced_red_startup_log_and_cache_isolation_contracts():

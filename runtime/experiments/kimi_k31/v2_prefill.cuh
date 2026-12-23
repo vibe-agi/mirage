@@ -1258,6 +1258,176 @@ k_wy_kda_scan_v6_bf16_dbuf(const BF* __restrict__ W_all, const BF* __restrict__ 
   }
 }
 
+// 4-barrier cp.async software-pipelined double-buffered BF16 WY-32 KDA scan:
+//   - Same 46.5 KiB static SMEM (<= 48 KiB, 2 CTAs/SM) as bf16_dbuf.
+//   - Overlaps Q, K, and next-chunk W global->SMEM cp.async.cg transfers with Tensor Core MMA loops.
+//   - Eliminates the per-chunk s_S -> s_Sh copy loop by writing s_Sh directly during Stage 4's s_S update.
+//   - Stages s_dec in Stage 3 (dead throughout Stages 1-3, read-only in Stage 4) so next-chunk prefetch
+//     cannot overwrite s_dec.
+//   - Only 4 __syncthreads()/chunk (vs 6 unsynced original, 8 bf16_sync, 5 bf16_dbuf), 0 bit diffs vs bf16_sync.
+__global__ void __launch_bounds__(128)
+k_wy_kda_scan_v6_bf16_pipe(const BF* __restrict__ W_all, const BF* __restrict__ U_all,
+                           const BF* __restrict__ Q_all, const BF* __restrict__ K_all,
+                           const float* __restrict__ M_all, const float* __restrict__ dec_all,
+                           float* __restrict__ state, BF* __restrict__ raw_out, int n, int num_chunks) {
+  if (num_chunks <= 0) return;
+  const int h = blockIdx.x, vtile = blockIdx.y;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int gr = lane >> 2, qd = lane & 3;
+  const int v0 = vtile * 32;
+  const int wm = warp >> 1, wn = warp & 1;
+
+  __shared__ __align__(16) float s_S[128][33];
+  __shared__ __align__(16) BF s_Sh[128][40];
+  __shared__ __align__(16) BF s_A[2][32][136];
+  __shared__ __align__(16) BF s_B[32][40];
+  __shared__ float s_dec[128];
+  static_assert((sizeof(s_A[0]) % 16) == 0, "s_A bank must stay 16-byte aligned");
+  static_assert(sizeof(s_S) + sizeof(s_Sh) + sizeof(s_A) + sizeof(s_B) + sizeof(s_dec) <= 49152,
+                "k_wy_kda_scan_v6_bf16_pipe static SMEM must stay <= 48 KiB");
+
+  auto cp_async_mat32x128_h = [&](int buf, const BF* src) {
+#pragma unroll
+    for (int idx = tid; idx < 32 * 16; idx += 128) {
+      int r = idx >> 4, c8 = (idx & 15) * 8;
+      unsigned dst_addr = static_cast<unsigned>(__cvta_generic_to_shared(&s_A[buf][r][c8]));
+      const void* src_ptr = static_cast<const void*>(src + r * 128 + c8);
+      asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(dst_addr), "l"(src_ptr) : "memory");
+    }
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+  };
+
+  // Prologue: start chunk-0 W cp.async into s_A[0] while loading s_S and initializing s_Sh.
+  cp_async_mat32x128_h(0, W_all + static_cast<size_t>(h) * kWyChunk * kDim);
+  float* sh_head = state + static_cast<size_t>(h) * kDim * kDim;
+  for (int idx = tid; idx < 128 * 32; idx += 128) {
+    int kd = idx >> 5, lv = idx & 31;
+    float sv = sh_head[kd * kDim + v0 + lv];
+    s_S[kd][lv] = sv;
+    s_Sh[kd][lv] = __float2bfloat16_rn(sv);
+  }
+  asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+  __syncthreads();  // Prologue barrier: s_S, s_Sh, and W[0] in s_A[0] visible to all warps.
+
+  for (int ch_id = 0; ch_id < num_chunks; ++ch_id) {
+    const int t0 = ch_id * kWyChunk, C = min(kWyChunk, n - t0);
+    const size_t ch_head = static_cast<size_t>(ch_id) * kLocalHeads + h;
+    const BF* U = U_all + ch_head * kWyChunk * kDim;
+    const BF* Q = Q_all + ch_head * kWyChunk * kDim;
+    const BF* K = K_all + ch_head * kWyChunk * kDim;
+    const float* M = M_all + ch_head * kWyChunk * kWyChunk;
+
+    // Stage 1: async-stage Q -> s_A[1] (dead since prologue / prev Barrier #4) while computing W (s_A[0]) @ s_Sh -> s_B.
+    cp_async_mat32x128_h(1, Q);
+    float d0[4] = {0.f, 0.f, 0.f, 0.f}, d1[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int kt = 0; kt < 8; ++kt) {
+      int k0 = kt * 16;
+      unsigned a0, a1, a2, a3, b0, b1, b2, b3;
+      { unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(&s_A[0][wm * 16 + (lane & 15)][k0 + ((lane >> 4) * 8)]));
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(a0),"=r"(a1),"=r"(a2),"=r"(a3) : "r"(addr)); }
+      ldmatrix_x4_trans(b0, b1, b2, b3, &s_Sh[k0 + (lane & 15)][wn * 16 + ((lane >> 4) * 8)]);
+      mma_bf16(d0, a0, a1, a2, a3, b0, b1);
+      mma_bf16(d1, a0, a1, a2, a3, b2, b3);
+    }
+    { int r0 = wm * 16 + gr, r1 = r0 + 8, c0 = wn * 16 + qd * 2, c1 = c0 + 8;
+      s_B[r0][c0]     = __float2bfloat16_rn(__bfloat162float(U[r0 * 128 + v0 + c0])     - d0[0]);
+      s_B[r0][c0 + 1] = __float2bfloat16_rn(__bfloat162float(U[r0 * 128 + v0 + c0 + 1]) - d0[1]);
+      s_B[r1][c0]     = __float2bfloat16_rn(__bfloat162float(U[r1 * 128 + v0 + c0])     - d0[2]);
+      s_B[r1][c0 + 1] = __float2bfloat16_rn(__bfloat162float(U[r1 * 128 + v0 + c0 + 1]) - d0[3]);
+      s_B[r0][c1]     = __float2bfloat16_rn(__bfloat162float(U[r0 * 128 + v0 + c1])     - d1[0]);
+      s_B[r0][c1 + 1] = __float2bfloat16_rn(__bfloat162float(U[r0 * 128 + v0 + c1 + 1]) - d1[1]);
+      s_B[r1][c1]     = __float2bfloat16_rn(__bfloat162float(U[r1 * 128 + v0 + c1])     - d1[2]);
+      s_B[r1][c1 + 1] = __float2bfloat16_rn(__bfloat162float(U[r1 * 128 + v0 + c1 + 1]) - d1[3]); }
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+    __syncthreads();  // Barrier #1: s_B and Q (s_A[1]) ready; s_A[0] dead.
+
+    // Stage 2: convert FP32 M -> BF16 into s_A[0] (dead since Barrier #1), and compute Q (s_A[1]) @ s_Sh -> o0/o1.
+    for (int idx = tid; idx < 32 * 32; idx += 128) s_A[0][idx >> 5][idx & 31] = __float2bfloat16_rn(M[idx]);
+    float o0[4] = {0.f, 0.f, 0.f, 0.f}, o1[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int kt = 0; kt < 8; ++kt) {
+      int k0 = kt * 16;
+      unsigned a0, a1, a2, a3, b0, b1, b2, b3;
+      { unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(&s_A[1][wm * 16 + (lane & 15)][k0 + ((lane >> 4) * 8)]));
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(a0),"=r"(a1),"=r"(a2),"=r"(a3) : "r"(addr)); }
+      ldmatrix_x4_trans(b0, b1, b2, b3, &s_Sh[k0 + (lane & 15)][wn * 16 + ((lane >> 4) * 8)]);
+      mma_bf16(o0, a0, a1, a2, a3, b0, b1);
+      mma_bf16(o1, a0, a1, a2, a3, b2, b3);
+    }
+    __syncthreads();  // Barrier #2: M (s_A[0]) ready; s_A[1] and s_Sh both dead.
+
+    // Stage 3: async-stage K -> s_A[1] (dead since Barrier #2) & load s_dec (dead since prev Barrier #4),
+    // while computing M (s_A[0]) @ s_B -> raw_out.
+    cp_async_mat32x128_h(1, K);
+    s_dec[tid] = dec_all[ch_head * kDim + tid];
+#pragma unroll
+    for (int kt = 0; kt < 2; ++kt) {
+      int k0 = kt * 16;
+      unsigned a0, a1, a2, a3, b0, b1, b2, b3;
+      { unsigned addr = static_cast<unsigned>(__cvta_generic_to_shared(&s_A[0][wm * 16 + (lane & 15)][k0 + ((lane >> 4) * 8)]));
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(a0),"=r"(a1),"=r"(a2),"=r"(a3) : "r"(addr)); }
+      ldmatrix_x4_trans(b0, b1, b2, b3, &s_B[k0 + (lane & 15)][wn * 16 + ((lane >> 4) * 8)]);
+      mma_bf16(o0, a0, a1, a2, a3, b0, b1);
+      mma_bf16(o1, a0, a1, a2, a3, b2, b3);
+    }
+    { int r0 = wm * 16 + gr, r1 = r0 + 8, c0 = wn * 16 + qd * 2, c1 = c0 + 8;
+      auto st = [&](int r, int c, float val) {
+        if (r < C) raw_out[static_cast<size_t>(t0 + r) * kLocalWide + h * kDim + v0 + c] = __float2bfloat16_rn(val);
+      };
+      st(r0, c0, o0[0]); st(r0, c0 + 1, o0[1]); st(r1, c0, o0[2]); st(r1, c0 + 1, o0[3]);
+      st(r0, c1, o1[0]); st(r0, c1 + 1, o1[1]); st(r1, c1, o1[2]); st(r1, c1 + 1, o1[3]); }
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+    __syncthreads();  // Barrier #3: K (s_A[1]) and s_dec ready; s_A[0] dead (s_Sh dead since Barrier #2).
+
+    // Stage 4: async-prefetch next chunk W -> s_A[0] while computing K^T (s_A[1]) @ s_B + diag(s_dec)*s_S
+    // and updating both s_S and s_Sh in thread-disjoint registers (s_dec is read-only throughout Stage 4).
+    const bool has_next = (ch_id + 1 < num_chunks);
+    if (has_next) {
+      const size_t next_ch_head = static_cast<size_t>(ch_id + 1) * kLocalHeads + h;
+      cp_async_mat32x128_h(0, W_all + next_ch_head * kWyChunk * kDim);
+    }
+#pragma unroll
+    for (int kg = 0; kg < 4; ++kg) {
+      int k_base = kg * 32 + wm * 16;
+      float s0[4] = {0.f, 0.f, 0.f, 0.f}, s1[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+      for (int kt = 0; kt < 2; ++kt) {
+        int t_base = kt * 16;
+        unsigned a0, a1, a2, a3, b0, b1, b2, b3;
+        ldmatrix_x4_trans(a0, a1, a2, a3, &s_A[1][t_base + (lane & 15)][k_base + ((lane >> 4) * 8)]);
+        ldmatrix_x4_trans(b0, b1, b2, b3, &s_B[t_base + (lane & 15)][wn * 16 + ((lane >> 4) * 8)]);
+        mma_bf16(s0, a0, a2, a1, a3, b0, b1);
+        mma_bf16(s1, a0, a2, a1, a3, b2, b3);
+      }
+      int r0 = k_base + gr, r1 = r0 + 8, c0 = wn * 16 + qd * 2, c1 = c0 + 8;
+      float dr0 = s_dec[r0], dr1 = s_dec[r1];
+      auto upd = [&](int r, int c, float dr, float add) {
+        float nv = fmaf(dr, s_S[r][c], add);
+        s_S[r][c] = nv;
+        if (has_next) s_Sh[r][c] = __float2bfloat16_rn(nv);
+      };
+      upd(r0, c0,     dr0, s0[0]);
+      upd(r0, c0 + 1, dr0, s0[1]);
+      upd(r1, c0,     dr1, s0[2]);
+      upd(r1, c0 + 1, dr1, s0[3]);
+      upd(r0, c1,     dr0, s1[0]);
+      upd(r0, c1 + 1, dr0, s1[1]);
+      upd(r1, c1,     dr1, s1[2]);
+      upd(r1, c1 + 1, dr1, s1[3]);
+    }
+    if (has_next) {
+      asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+    }
+    __syncthreads();  // Barrier #4: s_S, s_Sh, and W[ch+1] (s_A[0]) ready; s_A[1], s_B, s_dec dead.
+  }
+
+  for (int idx = tid; idx < 128 * 32; idx += 128) {
+    int kd = idx >> 5, lv = idx & 31;
+    sh_head[kd * kDim + v0 + lv] = s_S[kd][lv];
+  }
+}
+
 __global__ void __launch_bounds__(256)
 k_wy_kda_gate_out_bf16(const BF* __restrict__ o_all, const BF* __restrict__ gate,
                        const float* __restrict__ gain, BF* __restrict__ out, int n) {
@@ -1811,12 +1981,14 @@ enum class KdaWyMode : int {
   kTf32 = 2,      // FP32 matrices/state + TF32 Tensor Core WY-32 scan
   kFp32 = 3,      // Sequential exact FP32 recurrence (zero WY chunking)
   kBf16Dbuf = 4,  // Double-buffered s_A[2] race-free BF16 scan (5 barriers/chunk vs 6/8)
+  kBf16Pipe = 5,  // 4-barrier cp.async software-pipelined double-buffered BF16 scan
 };
 
 inline KdaWyMode parse_kda_wy_mode(const char* env) {
   if (!env || !env[0] || std::strcmp(env, "bf16") == 0) return KdaWyMode::kBf16;
   if (std::strcmp(env, "bf16_sync") == 0) return KdaWyMode::kBf16Sync;
   if (std::strcmp(env, "bf16_dbuf") == 0) return KdaWyMode::kBf16Dbuf;
+  if (std::strcmp(env, "bf16_pipe") == 0) return KdaWyMode::kBf16Pipe;
   if (std::strcmp(env, "tf32") == 0) return KdaWyMode::kTf32;
   if (std::strcmp(env, "fp32") == 0) return KdaWyMode::kFp32;
   throw std::invalid_argument(std::string("unknown MIRAGE_K31_KDA_WY_PREC: ") + env);
@@ -1834,6 +2006,7 @@ inline const char* kda_wy_mode_name(KdaWyMode m) {
     case KdaWyMode::kBf16: return "bf16";
     case KdaWyMode::kBf16Sync: return "bf16_sync";
     case KdaWyMode::kBf16Dbuf: return "bf16_dbuf";
+    case KdaWyMode::kBf16Pipe: return "bf16_pipe";
     case KdaWyMode::kTf32: return "tf32";
     case KdaWyMode::kFp32: return "fp32";
   }
@@ -1886,7 +2059,10 @@ inline void prefill_kda_wy(PrefillWorkspace ar,
   k_wy_kda_prep_tf32<<<dim3(kLocalHeads, num_chunks), 128, 0, s>>>(
       cq, ck, cv, f_in, b_in, dt_bias, a_log, n, num_chunks,
       W_all, U_all, Q_all, K_all, M_all, dec_all);
-  if (mode == KdaWyMode::kBf16Dbuf) {
+  if (mode == KdaWyMode::kBf16Pipe) {
+    k_wy_kda_scan_v6_bf16_pipe<<<dim3(kLocalHeads, 4), 128, 0, s>>>(
+        W_all, U_all, Q_all, K_all, M_all, dec_all, state, O_all, n, num_chunks);
+  } else if (mode == KdaWyMode::kBf16Dbuf) {
     k_wy_kda_scan_v6_bf16_dbuf<<<dim3(kLocalHeads, 4), 128, 0, s>>>(
         W_all, U_all, Q_all, K_all, M_all, dec_all, state, O_all, n, num_chunks);
   } else if (mode == KdaWyMode::kBf16Sync) {

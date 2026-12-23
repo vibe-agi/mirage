@@ -511,6 +511,8 @@ class V2ApexProtocolTests(unittest.TestCase):
             {"MIRAGE_K31_BLAS_NO_REDUCED_RED": "1"},
             {"MIRAGE_K31_KDA_WY_PREC": "bf16_dbuf"},
             {"MIRAGE_K31_KDA_WY_PREC": "bf16_dbuf", "MIRAGE_K31_BLAS_NO_REDUCED_RED": "1"},
+            {"MIRAGE_K31_KDA_WY_PREC": "bf16_pipe"},
+            {"MIRAGE_K31_KDA_WY_PREC": "bf16_pipe", "MIRAGE_K31_BLAS_NO_REDUCED_RED": "1"},
             {"MIRAGE_K31_KDA_WY_PREC": "tf32"},
             {"MIRAGE_K31_KDA_WY_PREC": "tf32", "MIRAGE_K31_BLAS_NO_REDUCED_RED": "1"},
             {"MIRAGE_K31_KDA_WY_PREC": "fp32"},
@@ -519,7 +521,8 @@ class V2ApexProtocolTests(unittest.TestCase):
         self.assertEqual(len(set(suffixes)), len(configs))
         self.assertEqual(suffixes[0], "")
         self.assertEqual(suffixes[1], ":blas_no_reduced_red=1")
-        self.assertEqual(suffixes[5], ":blas_no_reduced_red=1:kda_wy=tf32")
+        self.assertEqual(suffixes[4], ":kda_wy=bf16_pipe")
+        self.assertEqual(suffixes[7], ":blas_no_reduced_red=1:kda_wy=tf32")
 
         # Invalid precision env values must fail fast rather than colliding with production keys.
         with self.assertRaises(ValueError):

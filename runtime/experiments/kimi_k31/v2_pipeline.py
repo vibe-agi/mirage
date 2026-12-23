@@ -40,7 +40,7 @@ _V2_FORWARD_ENVS = (
     "MIRAGE_K31_LAYER0_SUBTAP",
 )
 
-_VALID_KDA_WY_MODES = frozenset({"", "bf16", "bf16_sync", "bf16_dbuf", "tf32", "fp32"})
+_VALID_KDA_WY_MODES = frozenset({"", "bf16", "bf16_sync", "bf16_dbuf", "bf16_pipe", "tf32", "fp32"})
 
 
 def v2_precision_cache_suffix(env=None) -> str:
