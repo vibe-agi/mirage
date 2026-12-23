@@ -303,15 +303,32 @@ def serialize_decision_to_message(
     return msg, "tool_calls"
 
 
+STAGE1_EFFORTS = ("high", "low", "off", "max")
+
+
 def build_stage1_decision_request(
     base_request: dict[str, Any],
     *,
     use_response_format: bool = True,
+    stage1_effort: str | None = None,
 ) -> dict[str, Any]:
     """Build Stage-1 structured decision request preserving 100% intact history and sampling."""
     req = copy.deepcopy(base_request)
     req["messages"].append({"role": "user", "content": STAGE1_DECISION_PROMPT})
     req["tool_choice"] = "none"
+    if stage1_effort is not None:
+        if stage1_effort not in STAGE1_EFFORTS:
+            raise ValueError(f"unsupported stage1_effort {stage1_effort!r}; expected one of {STAGE1_EFFORTS}")
+        kwargs = dict(req.get("chat_template_kwargs") or {})
+        if stage1_effort == "off":
+            req.pop("reasoning_effort", None)
+            kwargs.pop("thinking_effort", None)
+            kwargs["enable_thinking"] = False
+        else:
+            req["reasoning_effort"] = stage1_effort
+            kwargs["enable_thinking"] = True
+            kwargs["thinking_effort"] = stage1_effort
+        req["chat_template_kwargs"] = kwargs
     if use_response_format:
         req["response_format"] = {
             "type": "json_schema",
@@ -375,9 +392,15 @@ def _run_stage1(
     *,
     use_response_format: bool = True,
     controls: dict[str, Any] | None = None,
+    stage1_effort: str | None = None,
 ) -> dict[str, Any]:
     controls = controls or {}
-    req = dict(build_stage1_decision_request(base_request, use_response_format=use_response_format), **controls)
+    req = dict(
+        build_stage1_decision_request(
+            base_request, use_response_format=use_response_format, stage1_effort=stage1_effort
+        ),
+        **controls,
+    )
     t0 = time.monotonic()
     try:
         doc = post(req)
@@ -399,6 +422,7 @@ def _run_stage1(
             "raw_text": raw_text,
             "reasoning_content": reasoning,
             "finish_reason": finish,
+            "emitted_tool_calls": emitted_calls,
             "prompt_tokens": usage["prompt_tokens"],
             "cached_tokens": usage.get("prompt_tokens_details", {}).get("cached_tokens"),
             "completion_tokens": usage["completion_tokens"],
@@ -412,6 +436,7 @@ def _run_stage1(
             "raw_text": None,
             "reasoning_content": None,
             "finish_reason": None,
+            "emitted_tool_calls": [],
             "prompt_tokens": 0,
             "cached_tokens": None,
             "completion_tokens": 0,
@@ -426,10 +451,17 @@ def run_scenario_abc(
     *,
     use_response_format: bool = True,
     controls: dict[str, Any] | None = None,
+    stage1_effort: str | None = None,
 ) -> dict[str, Any]:
     """Run Stage 1 ONCE and execute Groups A, B, and C from the exact same decision."""
     controls = controls or {}
-    s1 = _run_stage1(post, scenario.request, use_response_format=use_response_format, controls=controls)
+    s1 = _run_stage1(
+        post,
+        scenario.request,
+        use_response_format=use_response_format,
+        controls=controls,
+        stage1_effort=stage1_effort,
+    )
     decision: ValidatedDecision = s1["validated"]
 
     # Grade Stage-1 decision itself directly against scenario ground truth.
@@ -603,6 +635,7 @@ def replay_workflow_abc(
     use_response_format: bool = True,
     controls: dict[str, Any] | None = None,
     arms: Sequence[str] = EXECUTION_ARMS,
+    stage1_effort: str | None = None,
 ) -> dict[str, Any]:
     """Multi-step workflow replay across selected arms sharing Stage-1 decisions on identical histories.
 
@@ -639,7 +672,11 @@ def replay_workflow_abc(
             key = _history_cache_key(history)
             if key not in stage1_cache:
                 stage1_cache[key] = _run_stage1(
-                    post, cur_req, use_response_format=use_response_format, controls=controls
+                    post,
+                    cur_req,
+                    use_response_format=use_response_format,
+                    controls=controls,
+                    stage1_effort=stage1_effort,
                 )
                 stage1_cache[key]["index"] = len(stage1_cache)
             s1 = stage1_cache[key]
@@ -664,6 +701,14 @@ def replay_workflow_abc(
 
             if not decision.ok:
                 turn["error"] = f"{decision.error_kind}: {decision.error_detail}"
+                rc_str = s1.get("reasoning_content") or ""
+                turn["stage1_diagnostics"] = {
+                    "finish_reason": s1.get("finish_reason"),
+                    "raw_text": s1.get("raw_text"),
+                    "reasoning_chars": len(rc_str),
+                    "reasoning_tail": rc_str[-400:],
+                    "emitted_tool_calls": s1.get("emitted_tool_calls") or [],
+                }
                 break
 
             if decision.status == "completed" or arm in ("C_deterministic_serialize", EPHEMERAL_PLAN_ARM):
@@ -978,6 +1023,149 @@ def build_reasoning_continuity_cases() -> dict[str, vth.Case]:
     }
 
 
+def build_extended_unseen_cases() -> dict[str, vth.Case]:
+    """Return 6 harder unseen workflows covering conditional parallel fan-out, error recovery,
+    stale cache invalidation, 4-step chains, arithmetic branching, and cross-turn state transforms."""
+    return {
+        "unseen_conditional_parallel_sum": vth.Case(
+            goal=(
+                "Compute the total canary shard load. First call get_cluster_mode for env 'canary'. "
+                "When mode is dual, query EVERY listed shard in parallel using read_shard and reply "
+                "with only the integer sum of their loads."
+            ),
+            tools={
+                "get_cluster_mode": ("env", "Return mode and comma-separated shard names for an environment."),
+                "read_shard": ("shard", "Return the integer load for a named shard."),
+            },
+            decision="I will check the cluster mode and read the required shards.",
+            past=[
+                [("get_cluster_mode", "dev", "mode=single shards=gray")],
+                [("read_shard", "gray", "load=11")],
+            ],
+            required=[
+                [("get_cluster_mode", "canary", "mode=dual shards=blue,green")],
+                [("read_shard", "blue", "load=22"), ("read_shard", "green", "load=35")],
+            ],
+            answer="57",
+            id_prefix="cpar_",
+        ),
+        "unseen_error_recovery_fallback": vth.Case(
+            goal=(
+                "Retrieve a valid database checksum. First call query_mirror for node 'db1'. "
+                "If it reports an error with a fallback_node, immediately query_mirror for that fallback_node "
+                "instead of retrying the failed node. Reply with only the integer checksum."
+            ),
+            tools={
+                "query_mirror": ("node", "Return ok checksum or error with fallback_node for a mirror node."),
+            },
+            decision="I will query the mirror node and follow fallback instructions on error.",
+            past=[
+                [("query_mirror", "db0", "ok checksum=101")],
+                [("query_mirror", "db0", "ok checksum=101")],
+            ],
+            required=[
+                [("query_mirror", "db1", "error=corrupt fallback_node=db3")],
+                [("query_mirror", "db3", "ok checksum=409")],
+            ],
+            answer="409",
+            id_prefix="errf_",
+        ),
+        "unseen_stale_cache_invalidation": vth.Case(
+            goal=(
+                "Report a fresh metric for service 'search'. If the latest observation is stale=true, "
+                "first call purge_cache for that service, then call read_metric again to obtain a fresh "
+                "value (stale=false). Reply with only the fresh integer value."
+            ),
+            tools={
+                "read_metric": ("svc", "Return stale flag, epoch, and integer value for a service."),
+                "purge_cache": ("svc", "Purge cached metrics for a service and return the new epoch."),
+            },
+            decision="I will purge the stale cache and re-read the fresh metric.",
+            past=[
+                [("read_metric", "search", "stale=true epoch=8 value=120")],
+            ],
+            required=[
+                [("purge_cache", "search", "purged epoch=9")],
+                [("read_metric", "search", "stale=false epoch=9 value=88")],
+            ],
+            answer="88",
+            id_prefix="inv_",
+        ),
+        "unseen_four_step_pipeline": vth.Case(
+            goal=(
+                "Resolve ticket 'T7'. Step 1: call fetch_ticket for id 'T7' to get host. "
+                "Step 2: call check_host for that host. If disk=full, call expand_volume for the listed volume, "
+                "then call check_host on the same host again to confirm disk=ok. "
+                "Reply with only the final integer free_gb."
+            ),
+            tools={
+                "fetch_ticket": ("id", "Return owner and host for a ticket id."),
+                "check_host": ("host", "Return disk status and volume or free_gb for a host."),
+                "expand_volume": ("volume", "Expand a storage volume and return expanded_gb."),
+            },
+            decision="I will follow the ticket remediation workflow step by step.",
+            past=[
+                [("fetch_ticket", "T1", "owner=ops, host=h1")],
+                [("check_host", "h1", "disk=ok, free_gb=32")],
+            ],
+            required=[
+                [("fetch_ticket", "T7", "owner=ops, host=h9")],
+                [("check_host", "h9", "disk=full, volume=vol4")],
+                [("expand_volume", "vol4", "expanded_gb=64")],
+                [("check_host", "h9", "disk=ok, free_gb=64")],
+            ],
+            answer="64",
+            id_prefix="pipe4_",
+        ),
+        "unseen_deduction_weighted_threshold": vth.Case(
+            goal=(
+                "Select the better node between 'n1' and 'n2' and fetch its access token. "
+                "First call get_metrics for both 'n1' and 'n2' in parallel. "
+                "Compute score = 3 * cpu_free - 2 * io_wait for each node. "
+                "Call get_token ONLY for the node with the strictly higher score, then reply with only the token string."
+            ),
+            tools={
+                "get_metrics": ("node", "Return cpu_free and io_wait integers for a node."),
+                "get_token": ("node", "Return the access token string for a node."),
+            },
+            decision="I will measure both nodes in parallel, compute their scores, and fetch the winner's token.",
+            past=[
+                [("get_metrics", "n0", "cpu_free=5, io_wait=1")],
+            ],
+            required=[
+                [("get_metrics", "n1", "cpu_free=10, io_wait=9"), ("get_metrics", "n2", "cpu_free=8, io_wait=2")],
+                [("get_token", "n2", "token=K81")],
+            ],
+            answer="K81",
+            id_prefix="dedw_",
+        ),
+        "unseen_deduction_state_transform": vth.Case(
+            goal=(
+                "Compute the transformed vault value for zone 'z1'. "
+                "Step 1: call get_seed for zone 'z1' to get integer seed and mode. "
+                "Step 2: compute target_slot = 20 - seed if mode is invert, else seed + 5; "
+                "call read_slot with target_slot as a decimal string. "
+                "Step 3: reply with only the integer result val - seed."
+            ),
+            tools={
+                "get_seed": ("zone", "Return seed integer and transform mode for a zone."),
+                "read_slot": ("slot", "Return integer val stored in a slot."),
+            },
+            decision="I will fetch the seed, compute the target slot, and evaluate val - seed.",
+            past=[
+                [("get_seed", "z0", "seed=4, mode=shift")],
+                [("read_slot", "9", "val=30")],
+            ],
+            required=[
+                [("get_seed", "z1", "seed=7, mode=invert")],
+                [("read_slot", "13", "val=55")],
+            ],
+            answer="48",
+            id_prefix="deds_",
+        ),
+    }
+
+
 # Unrelated descriptive prose. Avoid cues about success or tool use, and avoid
 # short repeated phrases in a measurement of history imitation.
 _NEUTRAL_PROSE = (
@@ -1277,12 +1465,14 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     b = sub.add_parser("build-stage1", help="emit Stage-1 structured decision requests for all 15 matrix scenarios")
     b.add_argument("--model", default="kimi-k3.1-pro")
+    b.add_argument("--stage1-effort", choices=STAGE1_EFFORTS)
     b.add_argument("--no-response-format", action="store_true")
     b.add_argument("--out", type=Path)
 
     m = sub.add_parser("run-matrix", help="run raw + shared-decision A/B/C comparison across all 15 scenarios")
     m.add_argument("--base", required=True, help="HTTP server root without /v1")
     m.add_argument("--model", required=True)
+    m.add_argument("--stage1-effort", choices=STAGE1_EFFORTS)
     m.add_argument("--draft", choices=("on", "off"))
     m.add_argument("--no-response-format", action="store_true")
     m.add_argument("--skip-raw", action="store_true")
@@ -1297,13 +1487,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         required=True,
         choices=(
             "unseen", "jobs1", "jobs3", "jobs8", "order", "transfer",
-            "freshness", "parallel_history", "reasoning_continuity",
+            "freshness", "parallel_history", "reasoning_continuity", "unseen_hard",
         ),
     )
     w.add_argument(
         "--include-ephemeral",
         action="store_true",
         help="also evaluate C_ephemeral_plan (planning stays in ephemeral context; main history keeps real actions+results)",
+    )
+    w.add_argument(
+        "--arms",
+        choices=("abc", "abc_ephemeral", "ephemeral_only"),
+        help="explicit arm selection (overrides --include-ephemeral; ephemeral_only runs C_ephemeral_plan alone)",
+    )
+    w.add_argument(
+        "--stage1-effort",
+        choices=STAGE1_EFFORTS,
+        help="override reasoning_effort/thinking strictly on Stage-1 decision calls (baseline is high)",
     )
     w.add_argument("--draft", choices=("on", "off"))
     w.add_argument("--no-response-format", action="store_true")
@@ -1330,7 +1530,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "scenario_id": sc.scenario_id,
                 "category": sc.category,
                 "cycles": sc.cycles,
-                "request": build_stage1_decision_request(sc.request, use_response_format=use_rf),
+                "request": build_stage1_decision_request(
+                    sc.request, use_response_format=use_rf, stage1_effort=args.stage1_effort
+                ),
             }
             for sc in scenarios
         ]
@@ -1352,12 +1554,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             else [asp.run_single_protocol_http(post, sc, "raw", controls=controls) for sc in scenarios]
         )
         abc_rows = [
-            run_scenario_abc(post, sc, use_response_format=use_rf, controls=controls)
+            run_scenario_abc(
+                post, sc, use_response_format=use_rf, controls=controls, stage1_effort=args.stage1_effort
+            )
             for sc in scenarios
         ]
         report = {
             "model": args.model,
             "controls": controls,
+            "stage1_effort": args.stage1_effort,
             "use_response_format": use_rf,
             "summary": summarize_abc_comparison(abc_rows, raw_rows=raw_rows),
             "raw_rows": raw_rows,
@@ -1397,14 +1602,26 @@ def main(argv: Sequence[str] | None = None) -> int:
             "freshness": vth.freshness_cases,
             "parallel_history": asp.build_parallel_history_cases,
             "reasoning_continuity": build_reasoning_continuity_cases,
+            "unseen_hard": build_extended_unseen_cases,
         }
-        wf_arms = WORKFLOW_ARMS_WITH_EPHEMERAL if args.include_ephemeral else EXECUTION_ARMS
+        if args.arms == "ephemeral_only":
+            wf_arms: Sequence[str] = (EPHEMERAL_PLAN_ARM,)
+        elif args.arms == "abc_ephemeral" or (args.arms is None and args.include_ephemeral):
+            wf_arms = WORKFLOW_ARMS_WITH_EPHEMERAL
+        else:
+            wf_arms = EXECUTION_ARMS
         cases = suite_map[args.suite]()
         raw = {name: asp.replay_workflow_case(post, args.model, "raw", case, controls=controls)
                for name, case in cases.items()}
         per_case = {
             cname: replay_workflow_abc(
-                post, args.model, case, use_response_format=use_rf, controls=controls, arms=wf_arms
+                post,
+                args.model,
+                case,
+                use_response_format=use_rf,
+                controls=controls,
+                arms=wf_arms,
+                stage1_effort=args.stage1_effort,
             )
             for cname, case in cases.items()
         }
@@ -1412,6 +1629,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         report = {
             "model": args.model,
             "suite": args.suite,
+            "arms": list(wf_arms),
+            "stage1_effort": args.stage1_effort,
             "controls": controls,
             "use_response_format": use_rf,
             "summary": arm_totals,
