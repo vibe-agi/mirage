@@ -109,40 +109,30 @@ EVIDENCE_DECISION_SCHEMA: dict[str, Any] = {
     },
 }
 
-STAGE1_DECISION_PROMPT = (
-    "[Structured Decision — Do NOT invoke tools in this message]\n"
-    "Inspect the latest tool observations and the active user request. "
-    "Output ONLY one compact raw JSON object matching the schema:\n"
-    '{"status":"completed"|"action_required","answer":string|null,"calls":[{"name":string,"arguments":{...}}]}\n'
-    "Rules:\n"
-    '- If the task is already satisfied by existing evidence: set status="completed", put ONLY the exact final answer in answer, and set calls=[].\n'
-    '- Otherwise: set status="action_required", answer=null, and list EVERY required next tool call in calls (include all parallel calls together when required).\n'
-    "Be concise."
-)
 
-STAGE1_SHORT_EVIDENCE_PROMPT = (
-    "[Structured Decision — Do NOT invoke tools in this message]\n"
-    "Inspect the latest tool observations and the active user request. "
-    "Output ONLY one compact raw JSON object matching the schema:\n"
-    '{"e":string,"status":"completed"|"action_required","answer":string|null,"calls":[{"name":string,"arguments":{...}}]}\n'
-    "Rules:\n"
-    '- First put a 4-8 token factual check of the newest observation or remaining required check in "e" (e.g. "k1=ok; k2 pending").\n'
-    '- Only set status="completed" if the required observation is ALREADY present; put ONLY the exact final answer in answer and calls=[].\n'
-    '- Otherwise set status="action_required", answer=null, and list EVERY required next tool call in calls (include all parallel calls together when required).\n'
-    "Be ultra-concise."
-)
+def _decision_prompt(key: str = "", length: str = "") -> str:
+    # Vary only the evidence field and its request. Keep the original success criteria verbatim.
+    field = f'"{key}":string,' if key else ""
+    instruction = (
+        f'- First put a {length} token factual check of the latest observation or remaining prerequisite in "{key}".\n'
+        if key else ""
+    )
+    return (
+        "[Structured Decision — Do NOT invoke tools in this message]\n"
+        "Inspect the latest tool observations and the active user request. "
+        "Output ONLY one compact raw JSON object matching the schema:\n"
+        f'{{{field}'
+        '"status":"completed"|"action_required","answer":string|null,"calls":[{"name":string,"arguments":{...}}]}\n'
+        f"Rules:\n{instruction}"
+        '- If the task is already satisfied by existing evidence: set status="completed", put ONLY the exact final answer in answer, and set calls=[].\n'
+        '- Otherwise: set status="action_required", answer=null, and list EVERY required next tool call in calls (include all parallel calls together when required).\n'
+        "Be concise."
+    )
 
-STAGE1_EVIDENCE_PROMPT = (
-    "[Structured Decision — Do NOT invoke tools in this message]\n"
-    "Inspect the latest tool observations and the active user request. "
-    "Output ONLY one compact raw JSON object matching the schema:\n"
-    '{"evidence":string,"status":"completed"|"action_required","answer":string|null,"calls":[{"name":string,"arguments":{...}}]}\n'
-    "Rules:\n"
-    '- First put a concise 15-30 token factual verification in "evidence" checking the newest observation, any unverified prerequisite, and any required calculation.\n'
-    '- Only set status="completed" if every required check is ALREADY observed; put ONLY the exact final answer in answer and calls=[].\n'
-    '- Otherwise set status="action_required", answer=null, and list EVERY required next tool call in calls (include all parallel calls together when required).\n'
-    "Be concise."
-)
+
+STAGE1_DECISION_PROMPT = _decision_prompt()
+STAGE1_SHORT_EVIDENCE_PROMPT = _decision_prompt("e", "4-8")
+STAGE1_EVIDENCE_PROMPT = _decision_prompt("evidence", "15-30")
 
 ISOLATED_EXECUTOR_SYSTEM = (
     "You are a tool-call execution serializer. Emit ONLY the exact tool call(s) "
@@ -245,7 +235,7 @@ def validate_structured_decision(
     stage1_schema: str = "standard",
 ) -> ValidatedDecision:
     """Strictly parse and validate Stage-1 structured JSON decision against declared tool schemas."""
-    _, _, ev_key = _stage1_schema_spec(stage1_schema)
+    schema, _, ev_key = _stage1_schema_spec(stage1_schema)
     if finish_reason != "stop" or tool_calls_emitted:
         return ValidatedDecision(
             ok=False,
@@ -272,11 +262,12 @@ def validate_structured_decision(
     evidence_text: str | None = None
     if ev_key is not None:
         raw_ev = parsed[ev_key]
-        if not isinstance(raw_ev, str) or not raw_ev.strip():
+        limit = schema["properties"][ev_key]["maxLength"]
+        if not isinstance(raw_ev, str) or not raw_ev.strip() or len(raw_ev) > limit:
             return ValidatedDecision(
                 ok=False,
                 error_kind="invalid_decision_schema",
-                error_detail=f"{ev_key!r} must be a nonempty string",
+                error_detail=f"{ev_key!r} must be a nonempty string of at most {limit} characters",
             )
         evidence_text = raw_ev.strip()
 
@@ -1703,7 +1694,8 @@ def run_history_mode_isolation(
     delta_high = (pt_hv - pt_hh) if isinstance(pt_hv, int) and isinstance(pt_hh, int) else None
     delta_off = (pt_ov - pt_oh) if isinstance(pt_ov, int) and isinstance(pt_oh, int) else None
     visibility_verified = (
-        isinstance(delta_high, int)
+        all(type(n) is int and n > 0 for n in (pt_hv, pt_hh, pt_oh, pt_ov))
+        and isinstance(delta_high, int)
         and isinstance(delta_off, int)
         and delta_high > 0
         and delta_off > 0

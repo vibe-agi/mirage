@@ -781,6 +781,34 @@ def test_stage1_evidence_schemas_validation_and_prompt_hygiene():
         dec.build_stage1_decision_request(asp.build_scenario_matrix()[0].request, stage1_schema="bogus")
 
 
+@pytest.mark.parametrize("variant,key,limit", [("short_evidence", "e", 64), ("evidence", "evidence", 256)])
+def test_evidence_has_declared_character_bound_and_keeps_decision_rules(variant, key, limit):
+    def validate(s):
+        obj = {key: s, "status": "completed", "answer": "42", "calls": []}
+        return dec.validate_structured_decision(
+            json.dumps(obj), finish_reason="stop", tools=_reading_tools(), stage1_schema=variant
+        )
+
+    assert validate("字" * limit).ok
+    assert not validate("字" * limit + " ").ok
+    base = asp.build_scenario_matrix()[0].request
+    standard = dec.build_stage1_decision_request(base)["messages"][-1]["content"]
+    trial = dec.build_stage1_decision_request(base, stage1_schema=variant)["messages"][-1]["content"]
+    assert trial.endswith(standard.split("Rules:\n")[1])
+
+
+def test_history_isolation_rejects_symmetric_missing_usage():
+    case = dec.build_off_missed_cases()["order/next"]
+    counts = iter([10, 0, 0, 10])
+
+    def reported(_req):
+        resp = _result('{"status":"completed","answer":"42","calls":[]}')
+        resp["usage"]["prompt_tokens"] = next(counts)
+        return resp
+
+    assert not dec.run_history_mode_isolation(reported, "kimi-k3.1-pro", case)["history_visibility_verified"]
+
+
 def test_history_mode_isolation_2x2_and_server_support_verification():
     kimi_dir = str(Path(__file__).resolve().parents[1] / "runtime" / "experiments" / "kimi_k31")
     if kimi_dir not in sys.path:
