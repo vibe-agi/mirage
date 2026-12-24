@@ -384,6 +384,115 @@ class Governor(unittest.TestCase):
         with self.assertRaises(ValueError):
             gov.Controller(floor=2100, emerg_cap=2000)
 
+    def test_high_power_draw_accelerates_polling_without_losing_board_delta(self):
+        ctl = gov.Controller()
+        ctl.update(0.0, 72.6, 65.0)
+        # Idle baseline (18.39 W) stays on 5 s full-sample cadence.
+        self.assertEqual(ctl.prepare_sample(5.0, 72.6, 65.0, power_w=18.39), 5.0)
+        # Sustained active prefill power (74.5 W) locks full-sample polling to <= 1 s even while still < 80 C.
+        self.assertEqual(ctl.prepare_sample(5.0, 76.0, 70.0, power_w=74.5), 1.0)
+        # Calling prepare_sample BEFORE update preserves the +2 C rise detection even without power_w.
+        self.assertEqual(ctl.prepare_sample(5.0, 74.7, 68.0, power_w=None), 1.0)
+        self.assertEqual(ctl.prepare_sample(5.0, 74.5, 68.0, power_w=20.0), 5.0)
+
+    def test_watch_sleep_breaks_5s_idle_blind_spot_on_cold_start_ramp(self):
+        """Replays the 72.6 C / 18.39 W cold-idle start followed by a +3.6 C/s prefill ramp."""
+        ctl = gov.Controller()
+        ctl.update(0.0, 72.6, 65.0)
+        interval = ctl.prepare_sample(5.0, 72.6, 65.0, power_w=18.39)
+        self.assertEqual(interval, 5.0)
+
+        now = [0.0]
+        peeks = []
+
+        def fake_sleep(dt):
+            now[0] += dt
+
+        def fake_thermal():
+            # Ramp +3.6 C/s from 72.6 C (reproduces 72.6 C -> ~89.2 C over 4.6 s).
+            b = round(72.6 + 3.6 * now[0], 1)
+            peeks.append((round(now[0], 2), b))
+            return {"board_c": b}
+
+        woke = gov.watch_sleep(ctl, interval, 0.0, watch_s=0.5, read_thermal=fake_thermal,
+                               sleep_fn=fake_sleep, mono_fn=lambda: now[0])
+        self.assertTrue(woke)
+        # Must wake within <= 1.0 s (around 76.2 C), long before the old 5.0 s blind-spot wakeup!
+        self.assertLessEqual(now[0], 1.05)
+        self.assertLess(peeks[-1][1], 80.0)
+
+        # Verify steady idle completes the full 5.0 s without early wakeup and takes 9 intermediate sysfs peeks.
+        now_idle = [0.0]
+        idle_peeks = []
+
+        def idle_thermal():
+            idle_peeks.append(round(now_idle[0], 2))
+            return {"board_c": 72.7}
+
+        woke_idle = gov.watch_sleep(ctl, 5.0, 0.0, watch_s=0.5, read_thermal=idle_thermal,
+                                    sleep_fn=lambda dt: now_idle.__setitem__(0, now_idle[0] + dt),
+                                    mono_fn=lambda: now_idle[0])
+        self.assertFalse(woke_idle)
+        self.assertAlmostEqual(now_idle[0], 5.0, places=3)
+        self.assertEqual(len(idle_peeks), 9)
+
+        # Steady warm polling (interval=1.0 at 82.0 C) must NOT spuriously wake at 0.5 s unless ramping or >= 87 C.
+        ctl_warm = gov.Controller()
+        ctl_warm.update(0.0, 82.0, 74.0)
+        self.assertFalse(ctl_warm.needs_early_wakeup(82.4, interval=1.0))
+        self.assertTrue(ctl_warm.needs_early_wakeup(84.2, interval=1.0))
+        self.assertTrue(ctl_warm.needs_early_wakeup(87.0, interval=1.0))
+        self.assertTrue(ctl_warm.needs_early_wakeup(80.5, interval=5.0))
+
+    def test_cold_start_step_ramp_triggers_control_before_89c_hard_ceiling(self):
+        """Offline controller decision replay (not hardware temperature prediction): verifies early cuts before 89 C."""
+        ctl = gov.Controller()
+        now = [0.0]
+        ctl.update(0.0, 72.6, 65.0)
+        interval = ctl.prepare_sample(5.0, 72.6, 65.0, power_w=18.39)
+        self.assertEqual(interval, 5.0)
+
+        def ramp_board(t):
+            # Linearized ramp matching 18:10:29.773 (72.6 C) -> 18:10:34.370 (89.0 C in 4.6 s).
+            return round(72.6 + (89.0 - 72.6) * (t / 4.6), 1)
+
+        decisions = []
+        while now[0] < 4.55:
+            gov.watch_sleep(
+                ctl, interval, now[0], watch_s=0.5,
+                read_thermal=lambda: {"board_c": ramp_board(now[0])},
+                sleep_fn=lambda dt: now.__setitem__(0, now[0] + dt),
+                mono_fn=lambda: now[0],
+            )
+            b = ramp_board(now[0])
+            g = round(b - 7.3, 1)
+            interval = ctl.prepare_sample(5.0, b, g, power_w=74.5)
+            r = ctl.update(now[0], b, g)
+            if ctl.cap < ctl.ceil:
+                interval = min(interval, 1.0)
+            if r:
+                decisions.append((round(now[0], 2), b, r[0], r[1]))
+
+        self.assertTrue(decisions, "governor must act before 4.6 s / 89.0 C on a cold-start ramp")
+        first_t, first_b, first_cap, _ = decisions[0]
+        self.assertLess(first_t, 4.2)
+        self.assertLess(first_b, 88.0)
+        self.assertLess(first_cap, ctl.ceil)
+        self.assertLessEqual(ctl.cap, 2000)
+
+    def test_hard_ceiling_emergency_drops_directly_to_floor(self):
+        ctl = gov.Controller()
+        # 88.0 C (< eb + 1.0) retains the standard emerg_cap cut (2000 MHz).
+        self.assertEqual(ctl.update(0.0, 88.0, 75.0)[0], 2000)
+        # 89.0 C (>= eb + 1.0) drops straight to floor (1400 MHz) without 1.5 s step-down delay.
+        ctl2 = gov.Controller()
+        r = ctl2.update(0.0, 89.0, 78.0)
+        self.assertEqual(r[0], ctl2.floor)
+        self.assertIn("EMERGENCY", r[1])
+        # GPU >= eg + 2.0 (92.0 C) also drops straight to floor.
+        ctl3 = gov.Controller()
+        self.assertEqual(ctl3.update(0.0, 80.0, 92.0)[0], ctl3.floor)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

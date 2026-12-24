@@ -25,7 +25,8 @@ class Controller:
 
     def __init__(self, ceil=2418, floor=1400, target_board=86.0, target_gpu=85.0, hyst=3.0, emerg_board=88.0,
                  emerg_gpu=90.0, period_s=30.0, step=50, big_step=100, emerg_step=200, emerg_cap=2000,
-                 emerg_hold_s=60.0, sensor_fail_s=30.0, failsafe_cap=2000, trim_cooldown_s=4.5):
+                 emerg_hold_s=60.0, sensor_fail_s=30.0, failsafe_cap=2000, trim_cooldown_s=4.5,
+                 high_power_w=45.0):
         if not floor <= emerg_cap <= ceil or not floor <= failsafe_cap <= ceil:
             raise ValueError("need floor <= emerg_cap, failsafe_cap <= ceil")
         self.ceil, self.floor = int(ceil), int(floor)
@@ -35,6 +36,7 @@ class Controller:
         self.emerg_step, self.emerg_cap, self.emerg_hold_s = int(emerg_step), int(emerg_cap), float(emerg_hold_s)
         self.sensor_fail_s, self.failsafe_cap = float(sensor_fail_s), int(failsafe_cap)
         self.trim_cooldown_s = max(0.0, float(trim_cooldown_s))
+        self.high_power_w = float(high_power_w)
         self.cap = self.ceil
         self.samples: list = []
         self.period_start = None
@@ -56,16 +58,30 @@ class Controller:
         self.cap = new
         return new, reason
 
-    def prepare_sample(self, seconds, board, gpu):
+    def prepare_sample(self, seconds, board, gpu, power_w=None):
         if (board is not None and board >= self.eb - 1) or (gpu is not None and gpu >= self.eg - 1):
             return min(seconds, 0.5)
         # Accelerate before the next five-second interval could cross the
-        # early trim threshold. A transient sensor miss gets a quick retry.
+        # early trim threshold. A transient sensor miss or sustained GPU power
+        # draw also keeps polling at <= 1.0 s.
         if (self.cap < self.ceil or board is None or board >= self.tb - 6
                 or (gpu is not None and gpu >= self.tg - 5)
+                or (power_w is not None and power_w >= self.high_power_w)
                 or (self.last_board is not None and board - self.last_board >= 2)):
             seconds = min(seconds, 1.0)
         return seconds
+
+    def needs_early_wakeup(self, board, interval=5.0):
+        """Return True if a lightweight sysfs peek during sleep warrants waking earlier than `interval`."""
+        if board is None:
+            return True
+        if board >= self.eb - 1:
+            return True
+        if self.last_board is not None and board - self.last_board >= 2.0:
+            return True
+        if interval > 1.0 and board >= self.tb - 6:
+            return True
+        return False
 
     def _cut(self, t, new, board, hotspot, reason):
         if self.trial_active:
@@ -101,7 +117,10 @@ class Controller:
         # Raw emergency checks always precede filtering, including on partial reads.
         if (board is not None and board >= self.eb) or (gpu is not None and gpu >= self.eg):
             self.hold_until = t + self.emerg_hold_s
-            return self._cut(t, min(self.cap - self.emerg_step, self.emerg_cap), None, None,
+            severe = ((board is not None and board >= self.eb + 1.0)
+                      or (gpu is not None and gpu >= self.eg + 2.0))
+            target_cap = self.floor if severe else min(self.cap - self.emerg_step, self.emerg_cap)
+            return self._cut(t, target_cap, None, None,
                              "EMERGENCY board %s C / GPU %s C (limits %g / %g)" % (board, gpu, self.eb, self.eg))
         if not complete and t - self.last_good >= self.sensor_fail_s and self.cap > self.failsafe_cap:
             return self._set(self.failsafe_cap, "incomplete readings for %.0f s: fail-safe cap" % (t - self.last_good))
@@ -227,6 +246,33 @@ def log(msg):
     print("%s %s" % (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), msg), flush=True)
 
 
+def watch_sleep(ctl, interval, mono_start, *, watch_s=0.5, read_thermal=thermal_reading,
+                sleep_fn=time.sleep, mono_fn=time.monotonic):
+    """Sleep up to `interval`, waking early via cheap sysfs peeks on sudden thermal ramps."""
+    deadline = mono_start + max(0.5, float(interval))
+    if watch_s is None or watch_s <= 0 or interval <= watch_s:
+        sleep_fn(max(0.05, deadline - mono_fn()))
+        return False
+    slept_once = False
+    while True:
+        now = mono_fn()
+        remaining = deadline - now
+        if slept_once and remaining <= 0.05:
+            return False
+        chunk = max(0.05, min(remaining, float(watch_s)))
+        sleep_fn(chunk)
+        slept_once = True
+        after = mono_fn()
+        # Preserve single-sleep loop semantics if time.sleep is mocked without advancing monotonic time.
+        if after - now < chunk * 0.1:
+            return False
+        if deadline - after <= 0.05:
+            return False
+        peek = read_thermal()
+        if ctl.needs_early_wakeup(peek.get("board_c") if isinstance(peek, dict) else None, interval=interval):
+            return True
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--ceil", type=int, default=2418)
@@ -236,6 +282,8 @@ def main(argv=None) -> int:
     ap.add_argument("--emerg-board", type=float, default=88.0)
     ap.add_argument("--emerg-gpu", type=float, default=90.0)
     ap.add_argument("--sample-s", type=float, default=5.0)
+    ap.add_argument("--watch-s", type=float, default=0.5)
+    ap.add_argument("--high-power-w", type=float, default=45.0)
     ap.add_argument("--period-s", type=float, default=30.0)
     ap.add_argument("--state-file")
     ap.add_argument("--dry-run", action="store_true", help="decide and log, never touch the clock")
@@ -245,7 +293,7 @@ def main(argv=None) -> int:
         a.state_file = "/run/mirage-thermal-governor.json"
     ctl = Controller(ceil=a.ceil, floor=a.floor, target_board=a.target_board, target_gpu=a.target_gpu,
                      emerg_board=a.emerg_board, emerg_gpu=a.emerg_gpu, period_s=a.period_s,
-                     trim_cooldown_s=max(4.5, a.sample_s - 0.5))
+                     trim_cooldown_s=max(4.5, a.sample_s - 0.5), high_power_w=a.high_power_w)
     if a.once:
         g, c, p = gpu_reading()
         print(json.dumps({**thermal_reading(), "gpu_c": g, "sm_mhz": c, "power_w": p}))
@@ -263,6 +311,7 @@ def main(argv=None) -> int:
         a.ceil, a.floor, a.target_board, a.target_gpu, a.emerg_board, a.emerg_gpu,
         "DRY RUN" if a.dry_run else "active"))
     last_change, reason = None, "start"
+    woke_early = False
     next_log = time.monotonic() + 300
     while True:
         mono = time.monotonic()
@@ -270,8 +319,10 @@ def main(argv=None) -> int:
         reading = thermal_reading()
         b = reading["board_c"]
         g, c, p = gpu_reading()
-        interval = ctl.prepare_sample(a.sample_s, b, g)
+        interval = ctl.prepare_sample(a.sample_s, b, g, power_w=p)
         r = ctl.update(mono, b, g, reading=reading)
+        if ctl.cap < ctl.ceil:
+            interval = min(interval, 1.0)
         if r or not ok:
             if r:
                 reason = r[1]
@@ -288,13 +339,15 @@ def main(argv=None) -> int:
                 with open(tmp, "w") as f:
                     json.dump({**reading, "ts": now, "cap_mhz": ctl.cap, "ceil_mhz": a.ceil, "gpu_c": g, "sm_mhz": c,
                                "target_board": ctl.tb, "emerg_board": ctl.eb, "sample_s": interval,
+                               "watch_s": a.watch_s, "early_wakeup": woke_early,
                                "hold_s": max(0, ctl.hold_until - mono), "trial_active": ctl.trial_active,
                                "lock_ok": ok, "power_w": p, "last_change": last_change,
                                "reason": reason, "dry_run": a.dry_run}, f)
                 os.replace(tmp, a.state_file)
         except OSError:
             pass
-        time.sleep(max(0.05, max(0.5, interval) - (time.monotonic() - mono)))
+        woke_early = watch_sleep(ctl, interval, mono, watch_s=a.watch_s,
+                                 read_thermal=thermal_reading, sleep_fn=time.sleep, mono_fn=time.monotonic)
 
 
 if __name__ == "__main__":
