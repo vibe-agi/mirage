@@ -391,6 +391,7 @@ def build_stage1_decision_request(
     stage1_schema: str = "standard",
     preserve_history_thinking: bool | None = None,
     constrained_json: bool = False,
+    ephemeral_tail: bool = False,
 ) -> dict[str, Any]:
     """Build Stage-1 structured decision request preserving 100% intact history and sampling."""
     if constrained_json and not use_response_format:
@@ -401,7 +402,7 @@ def build_stage1_decision_request(
     req["tool_choice"] = "none"
     if preserve_history_thinking is not None and not isinstance(preserve_history_thinking, bool):
         raise ValueError("preserve_history_thinking must be a boolean or None")
-    if stage1_effort is not None or preserve_history_thinking is not None or constrained_json:
+    if stage1_effort is not None or preserve_history_thinking is not None or constrained_json or ephemeral_tail:
         kwargs = dict(req.get("chat_template_kwargs") or {})
         if stage1_effort is not None:
             if stage1_effort not in STAGE1_EFFORTS:
@@ -418,6 +419,8 @@ def build_stage1_decision_request(
             kwargs["preserve_history_thinking"] = preserve_history_thinking
         if constrained_json:
             kwargs["constrained_json"] = True
+        if ephemeral_tail:
+            kwargs["ephemeral_tail"] = True
         req["chat_template_kwargs"] = kwargs
     if use_response_format:
         req["response_format"] = {
@@ -486,6 +489,7 @@ def _run_stage1(
     stage1_schema: str = "standard",
     preserve_history_thinking: bool | None = None,
     constrained_json: bool = False,
+    ephemeral_tail: bool = False,
 ) -> dict[str, Any]:
     controls = controls or {}
     req = dict(
@@ -496,6 +500,7 @@ def _run_stage1(
             stage1_schema=stage1_schema,
             preserve_history_thinking=preserve_history_thinking,
             constrained_json=constrained_json,
+            ephemeral_tail=ephemeral_tail,
         ),
         **controls,
     )
@@ -920,6 +925,7 @@ def replay_workflow_abc(
     stage1_schema: str = "standard",
     preserve_history_thinking: bool | None = None,
     constrained_json: bool = False,
+    ephemeral_tail: bool = False,
 ) -> dict[str, Any]:
     """Multi-step workflow replay across selected arms sharing Stage-1 decisions on identical histories.
 
@@ -962,6 +968,7 @@ def replay_workflow_abc(
                     stage1_schema=stage1_schema,
                     preserve_history_thinking=preserve_history_thinking,
                     constrained_json=constrained_json,
+                    ephemeral_tail=ephemeral_tail,
                 )
                 stage1_cache[key]["index"] = len(stage1_cache)
             s1 = stage1_cache[key]
@@ -1972,6 +1979,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     b.add_argument("--stage1-schema", choices=STAGE1_SCHEMAS, default="standard")
     b.add_argument("--history-thinking", choices=("preserve", "hide"))
     b.add_argument("--constrained-json", action="store_true")
+    b.add_argument("--ephemeral-tail", action="store_true")
     b.add_argument("--no-response-format", action="store_true")
     b.add_argument("--out", type=Path)
 
@@ -2032,6 +2040,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="enable opt-in token-level JSON Schema constrained decoding on Stage-1 calls",
     )
     w.add_argument(
+        "--ephemeral-tail",
+        action="store_true",
+        help="enable opt-in Kimi ephemeral_tail snapshot protection for the history boundary before Stage-1 prompt",
+    )
+    w.add_argument(
         "--cache-mode",
         choices=("cold", "warm"),
         default="cold",
@@ -2081,6 +2094,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = ap.parse_args(argv)
     use_rf = not getattr(args, "no_response_format", False)
     constrained_json = bool(getattr(args, "constrained_json", False))
+    ephemeral_tail = bool(getattr(args, "ephemeral_tail", False))
     if constrained_json and not use_rf:
         ap.error("--constrained-json cannot be combined with --no-response-format")
     hist_flag_raw = getattr(args, "history_thinking", None)
@@ -2134,6 +2148,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     stage1_schema=args.stage1_schema,
                     preserve_history_thinking=preserve_hist,
                     constrained_json=constrained_json,
+                    ephemeral_tail=ephemeral_tail,
                 ),
             }
             for sc in scenarios
@@ -2264,6 +2279,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 stage1_schema=args.stage1_schema,
                 preserve_history_thinking=preserve_hist,
                 constrained_json=constrained_json,
+                ephemeral_tail=ephemeral_tail,
             )
             for cname, case in cases.items()
         }
@@ -2277,6 +2293,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "stage1_schema": args.stage1_schema,
             "history_thinking": hist_flag_raw,
             "constrained_json": constrained_json,
+            "ephemeral_tail": ephemeral_tail,
             "controls": controls,
             "use_response_format": use_rf,
             "summary": arm_totals,

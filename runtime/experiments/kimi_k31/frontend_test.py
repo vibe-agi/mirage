@@ -236,7 +236,7 @@ class Checks(unittest.TestCase):
                     },
                 )
 
-        # constrained_json does not alter rendered prompt tokens.
+        # constrained_json and ephemeral_tail do not alter rendered prompt tokens.
         off_const = Prompt(
             tok,
             {
@@ -245,6 +245,43 @@ class Checks(unittest.TestCase):
             },
         )
         self.assertEqual(off_const.ids, off_hid.ids)
+        self.assertIsNone(off_const.ephemeral_mark)
+
+        off_eph = Prompt(
+            tok,
+            {
+                "messages": messages,
+                "chat_template_kwargs": {"enable_thinking": False, "ephemeral_tail": True},
+            },
+        )
+        self.assertEqual(off_eph.ids, off_hid.ids)
+        # ephemeral_mark points strictly before the final user message ("next?").
+        self.assertIsNotNone(off_eph.ephemeral_mark)
+        prefix_bytes = decode_bytes(off_eph.ids[: off_eph.ephemeral_mark])
+        tail_bytes = decode_bytes(off_eph.ids[off_eph.ephemeral_mark :])
+        self.assertIn(b"checked", prefix_bytes)
+        self.assertNotIn(b"next?", prefix_bytes)
+        self.assertIn(b"next?", tail_bytes)
+
+        # Single-message prompt has no prior history -> ephemeral_mark remains None.
+        single_eph = Prompt(
+            tok,
+            {
+                "messages": [{"role": "user", "content": "only"}],
+                "chat_template_kwargs": {"enable_thinking": False, "ephemeral_tail": True},
+            },
+        )
+        self.assertIsNone(single_eph.ephemeral_mark)
+
+        for bad in ("true", 1, 0, [], {}):
+            with self.assertRaises(ValueError):
+                Prompt(
+                    tok,
+                    {
+                        "messages": messages,
+                        "chat_template_kwargs": {"enable_thinking": False, "ephemeral_tail": bad},
+                    },
+                )
 
     def setUp(self):
         with patch("pipeline.Stage", Worker):
@@ -1395,6 +1432,87 @@ class V2Checks(unittest.TestCase):
         m.save()
         self.assertEqual(set(m.checkpoints), {2048, 16383, 16385})
         self.assertEqual(sum(c.startswith("S ") for c in m.stages[0].commands), 3)
+
+    def test_v2_ephemeral_tail_preserves_history_boundary_in_3_slots_with_zero_disk_writes(self):
+        m = self.model
+        m.prefix_key = hashlib.sha256(b"v2-eph-fixture")
+        # Production V2 uses 3 snapshot slots. Simulate a 3-turn 10K ephemeral-planning workflow:
+        # root0=147, root1=172, Turn-1 shared history=10862, ephemeral Stage-1 suffix=360 tokens.
+        root_prefix = [5] * 147 + [6] * 25
+        hist_t1 = root_prefix + [11] * (10862 - len(root_prefix))
+        eph_suffix = [90] * 360
+        p1 = hist_t1 + eph_suffix
+        keep1, _ = m.prefill(p1, marks=[147, 172], ephemeral_mark=len(hist_t1))
+        self.assertEqual(keep1, 0)
+        # Zero NVMe disk writes because root marks < 1024 and ephemeral_mark must NEVER be written to disk!
+        self.assertEqual(m.disk_writes, 0)
+        # Both root0 (147) and the 10,862 history boundary stay protected inside the 3 slots!
+        self.assertIn(147, m.checkpoints)
+        self.assertIn(10862, m.checkpoints)
+        self.assertEqual(m.prompt_tip, 10862)
+        self.assertLessEqual(len(m.checkpoints), 3)
+
+        # Turn 2 replaces the ephemeral suffix with Turn-1 tool call + tool result (180 tokens) + ephemeral suffix.
+        hist_t2 = hist_t1 + [22] * 180
+        p2 = hist_t2 + eph_suffix
+        keep2, _ = m.prefill(p2, marks=[147, 172], ephemeral_mark=len(hist_t2))
+        self.assertEqual(keep2, 10862)
+        self.assertEqual(m.disk_writes, 0)
+        self.assertIn(147, m.checkpoints)
+        self.assertIn(len(hist_t2), m.checkpoints)
+        self.assertEqual(m.prompt_tip, len(hist_t2))
+
+        # Turn 3 replaces ephemeral suffix again -> hits Turn 2's history boundary (11,042)!
+        hist_t3 = hist_t2 + [33] * 140
+        p3 = hist_t3 + eph_suffix
+        keep3, _ = m.prefill(p3, marks=[147, 172], ephemeral_mark=len(hist_t3))
+        self.assertEqual(keep3, len(hist_t2))
+
+        # Switching to a DIFFERENT task with the same tool root (147) still hits 147 AND parks hist_t3 in TurnCache!
+        other_task = [5] * 147 + [77] * 5000
+        keep_other, _ = m.prefill(other_task, marks=[147])
+        self.assertEqual(keep_other, 147)
+        self.assertEqual(m.turn_writes, 1)
+
+        # Returning to Task 1 Turn 4 recovers hist_t3 directly from TurnCache!
+        p4 = hist_t3 + [44] * 120 + eph_suffix
+        keep4, _ = m.prefill(p4, marks=[147, 172], ephemeral_mark=len(hist_t3) + 120)
+        self.assertEqual(keep4, len(hist_t3))
+        self.assertEqual(m.turn_hits, 1)
+
+    def test_v2_ephemeral_tail_works_on_short_prompts_and_two_slot_config(self):
+        m = self.model
+        m.slots = 2
+        hist1 = [5] * 147 + [12] * 600
+        eph = [88] * 120
+        keep1, _ = m.prefill(hist1 + eph, marks=[147, 172], ephemeral_mark=len(hist1))
+        self.assertEqual(keep1, 0)
+        self.assertIn(len(hist1), m.checkpoints)
+        hist2 = hist1 + [13] * 90
+        keep2, _ = m.prefill(hist2 + eph, marks=[147, 172], ephemeral_mark=len(hist2))
+        self.assertEqual(keep2, len(hist1))
+        self.assertIn(len(hist2), m.checkpoints)
+
+        # Verify Engine.generate passes ephemeral_mark and skips throwaway reply_end save().
+        save_calls = []
+        orig_save = m.save
+        m.save = lambda: (save_calls.append(len(m.history)), orig_save())
+        eng = Engine(Bytes(), m, SimpleNamespace(ready=False))
+        req = {
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "goal"},
+                {"role": "user", "content": "ephemeral"},
+            ],
+            "max_tokens": 2,
+            "chat_template_kwargs": {"enable_thinking": False, "ephemeral_tail": True},
+        }
+        p = Prompt(Bytes(), req)
+        self.assertIsNotNone(p.ephemeral_mark)
+        eng.generate(req, p, lambda *_: None, lambda *_: None)
+        # No save() call occurred at len(p.ids) + generated (> len(p.ids) - 1).
+        self.assertTrue(all(pos < len(p.ids) for pos in save_calls))
+        self.assertIn(p.ephemeral_mark, m.checkpoints)
 
     def test_v2_prefix_cache_disk_hit_and_recovery(self):
         self.model.prefix_key = hashlib.sha256(b"v2-fixture")

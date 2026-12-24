@@ -218,8 +218,14 @@ class Engine:
         held_call = None
         progress("start")
         start = time.monotonic()
+        ephemeral_mark = getattr(prompt, "ephemeral_mark", None)
+        prefill_kwargs = {"ephemeral_mark": ephemeral_mark} if ephemeral_mark is not None else {}
         cached, logits = self.model.prefill(
-            prompt.ids, prompt.marks, prompt.images, lambda *_: progress("prefill")
+            prompt.ids,
+            prompt.marks,
+            prompt.images,
+            lambda *_: progress("prefill"),
+            **prefill_kwargs,
         )
         usage = {
             "prompt_tokens": size,
@@ -305,7 +311,7 @@ class Engine:
             if reason != "tool_calls" or parser.tag is not None:
                 raise OutputError("incomplete serial tool response")
             send(held_call, None, None)
-        if len(self.model.history) > size:
+        if len(self.model.history) > size and ephemeral_mark is None:
             self.model.save()
         send({}, reason, usage)
 

@@ -109,6 +109,11 @@ class Prompt:
         constrained_json = kwargs.get("constrained_json")
         if constrained_json is not None and not isinstance(constrained_json, bool):
             raise ValueError("constrained_json must be a boolean")
+        ephemeral_tail = kwargs.get("ephemeral_tail")
+        if ephemeral_tail is not None and not isinstance(ephemeral_tail, bool):
+            raise ValueError("ephemeral_tail must be a boolean")
+        self.ephemeral_tail = bool(ephemeral_tail)
+        self.ephemeral_mark = None
         self.history_thinking = self.thinking if preserve_history is None else preserve_history
         if not isinstance(request.get("parallel_tool_calls", True), bool):
             raise ValueError("parallel_tool_calls must be a boolean")
@@ -145,12 +150,17 @@ class Prompt:
         prev = []
         result_index = 0
         leading = True
+        total_messages = len(messages)
+        msg_idx = 0
         for role, group in itertools.groupby(messages, key=lambda msg: msg["role"]):
             if role == "developer":
                 role = "system"
             if role == "tool":
                 group = tool_results(group, prev)
             for msg in group:
+                if self.ephemeral_tail and msg_idx == total_messages - 1 and msg_idx > 0:
+                    self.ephemeral_mark = len(self.ids)
+                msg_idx += 1
                 if role == "system" and msg.get("tools"):
                     self.system(
                         "tool-declare",

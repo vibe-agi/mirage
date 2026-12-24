@@ -307,13 +307,19 @@ class V2Pipeline(Pipeline):
         self.suffix.truncate(pos)
         return pos
 
-    def prefill(self, prompt, marks=(), images=None, progress=None):
+    def prefill(self, prompt, marks=(), images=None, progress=None, *, ephemeral_mark=None):
         try:
-            result = super().prefill(prompt, marks, images, progress)
+            result = super().prefill(
+                prompt, marks, images, progress, ephemeral_mark=ephemeral_mark
+            )
         except BaseException:
             self.prompt_tip = 0
             raise
-        self.prompt_tip = len(prompt) - 1
+        self.prompt_tip = (
+            ephemeral_mark
+            if (ephemeral_mark is not None and ephemeral_mark in self.checkpoints)
+            else len(prompt) - 1
+        )
         self.tip_scope = self.cache_scope
         return result
 
