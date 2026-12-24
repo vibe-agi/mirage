@@ -246,3 +246,30 @@ def test_warm_cache_replay_and_summary_metrics_on_typed_holdout_cases(tmp_path):
     assert doc["count"] == 12
     assert sum(1 for row in doc["cases"] if row["has_parallel_step"]) == 2
     assert max(row["max_tool_params"] for row in doc["cases"]) == 5
+
+
+@pytest.mark.parametrize("invalid", [None, -1, 101, True])
+def test_impossible_cached_token_counts_are_unknown(invalid):
+    totals = dec._aggregate_cache_metrics([[
+        {"input": 100, "cached": 0}, {"prompt_tokens": 100, "cached_tokens": invalid},
+    ]])
+    assert totals["total_prompt_tokens"] == 200
+    assert totals["total_cached_tokens"] is None
+    assert totals["total_uncached_prompt_tokens"] is None
+    assert totals["prefix_cache_hit_rate"] is None
+    assert totals["turn2plus_cache_hit_rate"] is None
+
+
+def test_incomplete_turns_do_not_disappear_from_cache_denominators():
+    good = {"input": 100, "cached": 80}
+    lost = {"error": "timed out"}
+    totals = dec._aggregate_cache_metrics([[good, good, lost]])
+    assert totals["turn2plus_turns"] == 2
+    assert totals["total_prompt_tokens"] is None
+    assert totals["turn2plus_prompt_tokens"] is None
+    assert totals["prefix_cache_hit_rate"] is None
+    assert totals["turn2plus_cache_hit_rate"] is None
+    # A separate failed first request should not erase the other workflow's valid follow-up.
+    partial = dec._aggregate_cache_metrics([[lost], [good, good]])
+    assert partial["prefix_cache_hit_rate"] is None
+    assert partial["turn2plus_cache_hit_rate"] == 0.8

@@ -804,53 +804,43 @@ def _match_step_results(
     return results
 
 
+def _valid_cached_tokens(prompt: Any, cached: Any) -> int | None:
+    if type(prompt) is int and type(cached) is int and 0 <= cached <= prompt and prompt > 0:
+        return cached
+    return None
+
+
 def _aggregate_cache_metrics(turns_by_case: Sequence[Sequence[dict[str, Any]]]) -> dict[str, Any]:
-    """Aggregate prompt and KV prefix-cache hit metrics overall and specifically on Turn 2+."""
-    total_prompt = 0
-    total_cached = 0
-    have_all_cached = True
-    have_any_prompt = False
-
-    t2_prompt = 0
-    t2_cached = 0
-    t2_have_all_cached = True
-    t2_turns = 0
-
-    for case_turns in turns_by_case:
-        for idx, t in enumerate(case_turns):
-            pt = t.get("prompt_tokens") if "prompt_tokens" in t else t.get("input")
-            ct = t.get("cached_tokens") if "cached_tokens" in t else t.get("cached")
-            if type(pt) is not int or pt <= 0:
-                continue
-            have_any_prompt = True
-            total_prompt += pt
-            if type(ct) is int and ct >= 0:
-                total_cached += ct
+    """Report token-weighted hits only when the entire measured subset has valid usage."""
+    def aggregate(start: int):
+        turns = [t for group in turns_by_case for t in group[start:]]
+        prompt_sum = cached_sum = 0
+        complete = bool(turns)
+        for turn in turns:
+            prompt = turn.get("prompt_tokens", turn.get("input"))
+            if type(prompt) is not int or prompt <= 0:
+                return len(turns), None, None, None
+            prompt_sum += prompt
+            cached = _valid_cached_tokens(prompt, turn.get("cached_tokens", turn.get("cached")))
+            if cached is None:
+                complete = False
             else:
-                have_all_cached = False
-            if idx >= 1:
-                t2_turns += 1
-                t2_prompt += pt
-                if type(ct) is int and ct >= 0:
-                    t2_cached += ct
-                else:
-                    t2_have_all_cached = False
+                cached_sum += cached
+        if not complete:
+            return len(turns), prompt_sum, None, None
+        return len(turns), prompt_sum, cached_sum, round(cached_sum / prompt_sum, 4)
 
-    cached_out = total_cached if (have_any_prompt and have_all_cached) else None
-    t2_cached_out = t2_cached if (t2_turns > 0 and t2_have_all_cached) else None
+    _, prompt, cached, rate = aggregate(0)
+    n2, prompt2, cached2, rate2 = aggregate(1)
     return {
-        "total_prompt_tokens": total_prompt,
-        "total_cached_tokens": cached_out,
-        "total_uncached_prompt_tokens": (total_prompt - cached_out) if cached_out is not None else None,
-        "prefix_cache_hit_rate": (
-            round(cached_out / total_prompt, 4) if (cached_out is not None and total_prompt > 0) else None
-        ),
-        "turn2plus_turns": t2_turns,
-        "turn2plus_prompt_tokens": t2_prompt,
-        "turn2plus_cached_tokens": t2_cached_out,
-        "turn2plus_cache_hit_rate": (
-            round(t2_cached_out / t2_prompt, 4) if (t2_cached_out is not None and t2_prompt > 0) else None
-        ),
+        "total_prompt_tokens": prompt,
+        "total_cached_tokens": cached,
+        "total_uncached_prompt_tokens": prompt - cached if cached is not None else None,
+        "prefix_cache_hit_rate": rate,
+        "turn2plus_turns": n2,
+        "turn2plus_prompt_tokens": prompt2,
+        "turn2plus_cached_tokens": cached2,
+        "turn2plus_cache_hit_rate": rate2,
     }
 
 
@@ -979,7 +969,7 @@ def replay_workflow_abc(
             stage1_toks += s1["completion_tokens"]
             stage1_wall += s1["wall_s"]
             s1_pt = s1.get("prompt_tokens")
-            s1_ct = s1.get("cached_tokens")
+            s1_ct = _valid_cached_tokens(s1_pt, s1.get("cached_tokens"))
 
             turn: dict[str, Any] = {
                 "passed": False,
@@ -993,9 +983,7 @@ def replay_workflow_abc(
                 "stage1_index": s1["index"],
                 "prompt_tokens": s1_pt,
                 "cached_tokens": s1_ct,
-                "uncached_prompt_tokens": (
-                    (s1_pt - s1_ct) if (type(s1_pt) is int and type(s1_ct) is int) else None
-                ),
+                "uncached_prompt_tokens": s1_pt - s1_ct if s1_ct is not None else None,
                 "stage1_tokens": s1["completion_tokens"],
                 "stage2_tokens": 0,
                 "execution_matches_decision": False,
