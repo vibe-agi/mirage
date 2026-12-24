@@ -4104,7 +4104,9 @@ int main(int argc, char** argv) try {
   }
   EngineV2 eng(tp4_dir, col_dir, exp_dir, std::stoi(argv[3 + aoff]), std::stoi(argv[4 + aoff]),
                std::stoi(argv[5 + aoff]), std::stoi(argv[6 + aoff]) != 0);
-  reply(0);
+  // Older frontends read the first seven fields. Older workers ignore
+  // trailing P arguments, so advertise SNAP support before accepting work.
+  std::cout << "ok 0 0 0.000 0 0 0 SNAP1\n" << std::flush;
 
   std::string line;
   while (true) {

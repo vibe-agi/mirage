@@ -77,6 +77,7 @@ class V2Rank(Stage):
         self.first = self.end = rank
         self.rank = rank
         self.pos = 0
+        self.supports_inchunk_snap = None
         self.last_meta = (0, 0, 0)
         geometry = f"{rank} {capacity} {slots} {int(draft)}"
         if container:
@@ -125,6 +126,8 @@ class V2Rank(Stage):
             raise WorkerError(
                 f"unexpected V2 rank {self.rank} payload count: {count} != {expect_count}"
             )
+        if getattr(self, "supports_inchunk_snap", None) is None:
+            self.supports_inchunk_snap = b"SNAP1" in parts[7:]
         if len(parts) >= 7:
             self.last_meta = (int(parts[4]), int(parts[5]), int(parts[6]))
         else:
@@ -293,7 +296,10 @@ class V2Pipeline(Pipeline):
                 if start < aligned < end:
                     snap_slot = self._reserve_slot()
                     snap_pos = aligned
-                elif aligned == start and start in self.checkpoints:
+                elif aligned == start and start > 0:
+                    # Only protect the start of the actual crossing block. Two
+                    # adjacent template marks can both be within 31 rows.
+                    self.save()
                     self.roots.add(start)
                     self._saved_ephemeral = start
         out = self._run(ids, logits, images, snap_slot=snap_slot, snap_pos=snap_pos)
@@ -302,11 +308,6 @@ class V2Pipeline(Pipeline):
             self.checkpoints[snap_pos] = snap_slot
             self.roots.add(snap_pos)
             self._saved_ephemeral = snap_pos
-        elif eph is not None and not logits and end <= eph < end + V2_WY_CHUNK:
-            self.save()
-            if end in self.checkpoints:
-                self.roots.add(end)
-                self._saved_ephemeral = end
         return out[-1]
 
     def _stream_text(self, prompt, point, progress, finish, marks=(), keys=None):
@@ -349,6 +350,8 @@ class V2Pipeline(Pipeline):
             else None
         )
         use_inchunk = valid_eph is not None and os.environ.get("MIRAGE_K31_INCHUNK_SNAP", "1") != "0"
+        if use_inchunk and not all(s.supports_inchunk_snap for s in self.stages):
+            raise ValueError("in-chunk snapshots require SNAP1 support on all four V2 workers")
         self._active_ephemeral = valid_eph if use_inchunk else None
         self._saved_ephemeral = None
         try:

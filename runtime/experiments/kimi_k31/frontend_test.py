@@ -956,6 +956,8 @@ class Checks(unittest.TestCase):
 
 
 class MockV2Rank:
+    supports_inchunk_snap = True
+
     def __init__(
         self, host, root, rank, capacity, slots, draft, container, prefix_cache
     ):
@@ -1110,6 +1112,35 @@ class V2Checks(unittest.TestCase):
         with patch.object(v2_pipeline, "V2Rank", MockV2Rank):
             self.model = v2_pipeline.V2Pipeline(["-"] * 4, ".", 1 << 20, 3, True)
         self.addCleanup(self.model.close)
+
+    def test_inchunk_near_multiple_marks_protects_only_the_last_in_two_slots(self):
+        m = self.model
+        m.slots = 2
+        prompt = [5] * 164 + [9] * 360
+        m.prefill(prompt, [147, 164], ephemeral_mark=164)
+        self.assertEqual(m.roots, {164})
+        self.assertEqual(set(m.checkpoints), {164, len(prompt) - 1})
+        self.assertEqual(m.prefill(prompt[:164] + [7] * 400, [147, 164], ephemeral_mark=192)[0], 164)
+
+    def test_inchunk_requires_worker_support_before_mutating_any_rank(self):
+        m = self.model
+        m.stages[-1].supports_inchunk_snap = False
+        with self.assertRaisesRegex(ValueError, "SNAP"):
+            m.prefill([1] * 773, [193, 210], ephemeral_mark=405)
+        self.assertFalse(m.checkpoints)
+        self.assertFalse(any(s.commands for s in m.stages))
+        self.assertEqual(m.prefill([1] * 773, [193, 210])[0], 0)
+
+    def test_v2_rank_accepts_legacy_and_feature_announcing_startup(self):
+        from v2_pipeline import V2Rank
+
+        for extra in (b"", b" SNAP1"):
+            rank = object.__new__(V2Rank)
+            rank.pipe = SimpleNamespace(
+                line=lambda deadline: b"ok 0 0 0.000 0 0 0" + extra
+            )
+            rank.response()
+            self.assertEqual(rank.supports_inchunk_snap, bool(extra))
 
     def test_queued_streams_heartbeat_and_admit_in_order(self):
         # Hold the first request at prefill. Later streams must see a
