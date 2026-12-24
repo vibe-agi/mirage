@@ -457,6 +457,27 @@ k_prefill_kda_save_hist_split(const BF* __restrict__ raw_q, const BF* __restrict
     hist[static_cast<size_t>(c) * 4 + j] = win[j];
 }
 
+// Save the 4-row conv history as of interior position `snap_n` (0 < snap_n <= n)
+// into `dst_hist` WITHOUT mutating `old_hist` (zero-split in-chunk snapshots).
+__global__ void __launch_bounds__(256)
+k_prefill_kda_save_hist_to_dst(const BF* __restrict__ raw_q, const BF* __restrict__ raw_k,
+                               const BF* __restrict__ raw_v, const BF* __restrict__ old_hist,
+                               BF* __restrict__ dst_hist, int snap_n) {
+  constexpr int ch = kLocalWide;
+  const int c = blockIdx.x * 256 + threadIdx.x;
+  if (c >= 3 * ch) return;
+  const int kind = c / ch;
+  const int wc = c - kind * ch;
+  const BF* raw = (kind == 0) ? raw_q : ((kind == 1) ? raw_k : raw_v);
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    int idx = snap_n - 4 + j;
+    dst_hist[static_cast<size_t>(c) * 4 + j] =
+        (idx < 0) ? old_hist[static_cast<size_t>(c) * 4 + (4 + idx)]
+                  : raw[static_cast<size_t>(idx) * ch + wc];
+  }
+}
+
 // Step 1: Prepare ALL `num_chunks` Chunk-32 WY blocks for ALL 24 heads in ONE launch!
 // Grid: (kLocalHeads, num_chunks) = up to 768 CTAs, 128 threads/CTA -> 100% GPU utilization!
 __global__ void __launch_bounds__(128)
@@ -613,7 +634,8 @@ k_wy_kda_scan_tf32(const float* __restrict__ W_all, const float* __restrict__ U_
                    const float* __restrict__ Q_all, const float* __restrict__ K_all,
                    const float* __restrict__ M_all, const float* __restrict__ dec_all,
                    float* __restrict__ state, float* __restrict__ O_all,
-                   int n, int num_chunks) {
+                   int n, int num_chunks,
+                   float* __restrict__ snap_state = nullptr, int snap_chunk = -1) {
   const int h = blockIdx.x;          // 0..23
   const int v_blk = blockIdx.y;      // 0..3 -> v cols [v0 .. v0+31]
   const int v0 = v_blk * 32;
@@ -802,6 +824,15 @@ k_wy_kda_scan_tf32(const float* __restrict__ W_all, const float* __restrict__ U_
       }
     }
     __syncthreads();
+    if (snap_state && ch == snap_chunk) {
+      float* snap_head = snap_state + static_cast<size_t>(h) * kDim * kDim;
+      for (int i = tid; i < 128 * 8; i += 128) {
+        int kr = i >> 3;
+        int vc = (i & 7) << 2;
+        *reinterpret_cast<float4*>(&snap_head[kr * kDim + v0 + vc]) =
+            make_float4(s_S[kr][vc + 0], s_S[kr][vc + 1], s_S[kr][vc + 2], s_S[kr][vc + 3]);
+      }
+    }
   }
 
   // Store final S[128, 32] back to global `state` ONCE!
@@ -975,7 +1006,8 @@ __global__ void __launch_bounds__(128)
 k_wy_kda_scan_v6_bf16(const BF* __restrict__ W_all, const BF* __restrict__ U_all,
                       const BF* __restrict__ Q_all, const BF* __restrict__ K_all,
                       const float* __restrict__ M_all, const float* __restrict__ dec_all,
-                      float* __restrict__ state, BF* __restrict__ raw_out, int n, int num_chunks) {
+                      float* __restrict__ state, BF* __restrict__ raw_out, int n, int num_chunks,
+                      float* __restrict__ snap_state = nullptr, int snap_chunk = -1) {
   const int h = blockIdx.x, vtile = blockIdx.y;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int gr = lane >> 2, qd = lane & 3;
@@ -1103,6 +1135,13 @@ k_wy_kda_scan_v6_bf16(const BF* __restrict__ W_all, const BF* __restrict__ U_all
       s_S[r1][c1 + 1] = fmaf(dr1, s_S[r1][c1 + 1], s1[3]);
     }
     __syncthreads();
+    if (snap_state && ch_id == snap_chunk) {
+      float* snap_head = snap_state + static_cast<size_t>(h) * kDim * kDim;
+      for (int idx = tid; idx < 128 * 32; idx += 128) {
+        int kd = idx >> 5, lv = idx & 31;
+        snap_head[kd * kDim + v0 + lv] = s_S[kd][lv];
+      }
+    }
   }
   for (int idx = tid; idx < 128 * 32; idx += 128) {
     int kd = idx >> 5, lv = idx & 31;
@@ -1118,7 +1157,8 @@ __global__ void __launch_bounds__(128)
 k_wy_kda_scan_v6_bf16_dbuf(const BF* __restrict__ W_all, const BF* __restrict__ U_all,
                            const BF* __restrict__ Q_all, const BF* __restrict__ K_all,
                            const float* __restrict__ M_all, const float* __restrict__ dec_all,
-                           float* __restrict__ state, BF* __restrict__ raw_out, int n, int num_chunks) {
+                           float* __restrict__ state, BF* __restrict__ raw_out, int n, int num_chunks,
+                           float* __restrict__ snap_state = nullptr, int snap_chunk = -1) {
   const int h = blockIdx.x, vtile = blockIdx.y;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int gr = lane >> 2, qd = lane & 3;
@@ -1251,6 +1291,13 @@ k_wy_kda_scan_v6_bf16_dbuf(const BF* __restrict__ W_all, const BF* __restrict__ 
       s_S[r1][c1 + 1] = fmaf(dr1, s_S[r1][c1 + 1], s1[3]);
     }
     __syncthreads();  // Barrier #5
+    if (snap_state && ch_id == snap_chunk) {
+      float* snap_head = snap_state + static_cast<size_t>(h) * kDim * kDim;
+      for (int idx = tid; idx < 128 * 32; idx += 128) {
+        int kd = idx >> 5, lv = idx & 31;
+        snap_head[kd * kDim + v0 + lv] = s_S[kd][lv];
+      }
+    }
   }
   for (int idx = tid; idx < 128 * 32; idx += 128) {
     int kd = idx >> 5, lv = idx & 31;
@@ -1269,7 +1316,8 @@ __global__ void __launch_bounds__(128)
 k_wy_kda_scan_v6_bf16_pipe(const BF* __restrict__ W_all, const BF* __restrict__ U_all,
                            const BF* __restrict__ Q_all, const BF* __restrict__ K_all,
                            const float* __restrict__ M_all, const float* __restrict__ dec_all,
-                           float* __restrict__ state, BF* __restrict__ raw_out, int n, int num_chunks) {
+                           float* __restrict__ state, BF* __restrict__ raw_out, int n, int num_chunks,
+                           float* __restrict__ snap_state = nullptr, int snap_chunk = -1) {
   if (num_chunks <= 0) return;
   const int h = blockIdx.x, vtile = blockIdx.y;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -1420,6 +1468,13 @@ k_wy_kda_scan_v6_bf16_pipe(const BF* __restrict__ W_all, const BF* __restrict__ 
       asm volatile("cp.async.wait_group 0;\n" ::: "memory");
     }
     __syncthreads();  // Barrier #4: s_S, s_Sh, and W[ch+1] (s_A[0]) ready; s_A[1], s_B, s_dec dead.
+    if (snap_state && ch_id == snap_chunk) {
+      float* snap_head = snap_state + static_cast<size_t>(h) * kDim * kDim;
+      for (int idx = tid; idx < 128 * 32; idx += 128) {
+        int kd = idx >> 5, lv = idx & 31;
+        snap_head[kd * kDim + v0 + lv] = s_S[kd][lv];
+      }
+    }
   }
 
   for (int idx = tid; idx < 128 * 32; idx += 128) {
@@ -1895,7 +1950,8 @@ __global__ void __launch_bounds__(128)
 k_prefill_kda_seq_fp32(const BF* __restrict__ cq, const BF* __restrict__ ck, const BF* __restrict__ cv,
                        const BF* __restrict__ f_in, const BF* __restrict__ b_in,
                        const float* __restrict__ dt_bias, const float* __restrict__ a_log,
-                       float* __restrict__ state, float* __restrict__ o_all, int n) {
+                       float* __restrict__ state, float* __restrict__ o_all, int n,
+                       float* __restrict__ snap_state = nullptr, int snap_len = -1) {
   const int h = blockIdx.x;
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
@@ -1966,6 +2022,14 @@ k_prefill_kda_seq_fp32(const BF* __restrict__ cq, const BF* __restrict__ ck, con
       o_all[(static_cast<size_t>(t) * kLocalHeads + h) * kDim + v] = ot;
     }
     __syncthreads();
+    if (snap_state && t + 1 == snap_len) {
+      float* snap_S = snap_state + static_cast<size_t>(h) * kDim * kDim;
+#pragma unroll
+      for (int j = 0; j < 32; ++j) {
+        const int kr = warp * 32 + j;
+        snap_S[kr * kDim + v] = s[j];
+      }
+    }
   }
 
 #pragma unroll
@@ -2020,11 +2084,19 @@ inline void prefill_kda_wy(PrefillWorkspace ar,
                            const BF* f_in, const BF* b_in, const BF* gate,
                            const float* dt_bias, const float* a_log, const float* o_norm,
                            float* state, BF* out, int n, cudaStream_t s,
-                           KdaWyMode mode = kda_wy_mode()) {
+                           KdaWyMode mode = kda_wy_mode(),
+                           float* snap_state = nullptr, int snap_len = -1) {
+  if (snap_state) {
+    if (snap_len <= 0 || snap_len >= n)
+      throw std::invalid_argument("invalid KDA in-chunk snap_len");
+    if (mode != KdaWyMode::kFp32 && (snap_len % kWyChunk) != 0)
+      throw std::invalid_argument("WY KDA in-chunk snap_len must be a multiple of 32");
+  }
+  const int snap_chunk = (snap_state && snap_len > 0) ? (snap_len / kWyChunk - 1) : -1;
   if (mode == KdaWyMode::kFp32) {
     float* O_all = ar.take<float>(static_cast<size_t>(n) * kLocalHeads * kDim);
     k_prefill_kda_seq_fp32<<<dim3(kLocalHeads, 4), 128, 0, s>>>(
-        cq, ck, cv, f_in, b_in, dt_bias, a_log, state, O_all, n);
+        cq, ck, cv, f_in, b_in, dt_bias, a_log, state, O_all, n, snap_state, snap_len);
     k_wy_kda_gate_out_all<<<dim3(kLocalHeads / 8, n), 256, 0, s>>>(
         O_all, gate, o_norm, out, n);
     return;
@@ -2043,7 +2115,7 @@ inline void prefill_kda_wy(PrefillWorkspace ar,
         cq, ck, cv, f_in, b_in, dt_bias, a_log, n, num_chunks,
         W_all, U_all, Q_all, K_all, M_all, dec_all);
     k_wy_kda_scan_tf32<<<dim3(kLocalHeads, 4), 128, 0, s>>>(
-        W_all, U_all, Q_all, K_all, M_all, dec_all, state, O_all, n, num_chunks);
+        W_all, U_all, Q_all, K_all, M_all, dec_all, state, O_all, n, num_chunks, snap_state, snap_chunk);
     k_wy_kda_gate_out_all<<<dim3(kLocalHeads / 8, n), 256, 0, s>>>(
         O_all, gate, o_norm, out, n);
     return;
@@ -2061,16 +2133,16 @@ inline void prefill_kda_wy(PrefillWorkspace ar,
       W_all, U_all, Q_all, K_all, M_all, dec_all);
   if (mode == KdaWyMode::kBf16Pipe) {
     k_wy_kda_scan_v6_bf16_pipe<<<dim3(kLocalHeads, 4), 128, 0, s>>>(
-        W_all, U_all, Q_all, K_all, M_all, dec_all, state, O_all, n, num_chunks);
+        W_all, U_all, Q_all, K_all, M_all, dec_all, state, O_all, n, num_chunks, snap_state, snap_chunk);
   } else if (mode == KdaWyMode::kBf16Dbuf) {
     k_wy_kda_scan_v6_bf16_dbuf<<<dim3(kLocalHeads, 4), 128, 0, s>>>(
-        W_all, U_all, Q_all, K_all, M_all, dec_all, state, O_all, n, num_chunks);
+        W_all, U_all, Q_all, K_all, M_all, dec_all, state, O_all, n, num_chunks, snap_state, snap_chunk);
   } else if (mode == KdaWyMode::kBf16Sync) {
     k_wy_kda_scan_v6_bf16<true><<<dim3(kLocalHeads, 4), 128, 0, s>>>(
-        W_all, U_all, Q_all, K_all, M_all, dec_all, state, O_all, n, num_chunks);
+        W_all, U_all, Q_all, K_all, M_all, dec_all, state, O_all, n, num_chunks, snap_state, snap_chunk);
   } else {
     k_wy_kda_scan_v6_bf16<false><<<dim3(kLocalHeads, 4), 128, 0, s>>>(
-        W_all, U_all, Q_all, K_all, M_all, dec_all, state, O_all, n, num_chunks);
+        W_all, U_all, Q_all, K_all, M_all, dec_all, state, O_all, n, num_chunks, snap_state, snap_chunk);
   }
   k_wy_kda_gate_out_bf16<<<dim3(kLocalHeads / 8, n), 256, 0, s>>>(
       O_all, gate, o_norm, out, n);

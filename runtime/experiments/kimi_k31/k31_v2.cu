@@ -1890,10 +1890,18 @@ struct EngineV2 {
   // High-Throughput Wave-5 Cold Prefill (Chunk up to 4096 tokens, 2-half RDMA overlap!)
   // -------------------------------------------------------------------------
   void prefill_chunk(const int* ids, int n, bool need_logits, int tap_keep, int* out_next_tok,
-                     EventProf* prof = nullptr, const float* vis_rows = nullptr, int n_vis = 0) {
+                     EventProf* prof = nullptr, const float* vis_rows = nullptr, int n_vis = 0,
+                     int snap_slot = -1, int snap_local = -1) {
     auto PM = [&](const char* lbl) { if (prof) prof->mark(lbl); };
     if (n <= 0 || n > kPrefillMaxChunk || host_pos + n > max_ctx)
       throw std::invalid_argument("invalid v2 prefill chunk size or position");
+    const bool do_snap = (snap_slot >= 0);
+    if (do_snap) {
+      if (snap_slot >= slots || snap_local <= 0 || snap_local >= n)
+        throw std::invalid_argument("invalid in-chunk snap_slot or snap_local");
+      if (kda_wy_mode() != KdaWyMode::kFp32 && (snap_local % kWyChunk) != 0)
+        throw std::invalid_argument("in-chunk SNAP requires 32-token WY alignment");
+    }
     spec_primed = false;
     spec_primed_sampled = false;
     spec_primed_anchor = -1;
@@ -1947,8 +1955,11 @@ struct EngineV2 {
     }
     // recv_h only needed for small gathers (DSA in/iq, MoE cr -> max 1344*4 = 5376 < kHidden)!
     BF* recv_h = ws.take<BF>(static_cast<size_t>(kWorld) * n * CrRow::words);
-    // Capture ONLY the tail rows that actually survive in DFlash2's 1024-slot ring (<= 84 MiB)!
-    const int tap_r0 = (tap_keep > 0) ? std::max(0, n - std::min(tap_keep, kDraftWindow)) : n;
+    // Capture ONLY the tail rows that actually survive in DFlash2's 1024-slot ring
+    // (plus up to 1024 rows ending at snap_local when an in-chunk draft snapshot is requested).
+    const int end_tap_r0 = (tap_keep > 0) ? std::max(0, n - std::min(tap_keep, kDraftWindow)) : n;
+    const int snap_tap_r0 = (do_snap && draft) ? std::max(0, snap_local - kDraftWindow) : n;
+    const int tap_r0 = std::min(end_tap_r0, snap_tap_r0);
     const int tap_cnt = n - tap_r0;
     BF* taps = (tap_cnt > 0) ? ws.take<BF>(static_cast<size_t>(tap_cnt) * kTapWidth) : nullptr;
 
@@ -2366,6 +2377,7 @@ struct EngineV2 {
       layer_tap.record(x + static_cast<size_t>(layer_tap.local_row) * kHidden, -1, "embed", "embed", stream);
     }
 
+    int kda_idx = 0;
     for (int li = 0; li < kLayers; ++li) {
       const auto& ly = stack[li];
       const int bank = blocks_for(li + 1);
@@ -2422,9 +2434,18 @@ struct EngineV2 {
           layer_tap.record_sub(f_buf + lr * kLocalWide, kLocalWide, 0, "l0_f_buf", "kda_in", stream);
         }
 
+        uint8_t* snap_kda_base =
+            do_snap ? (kda_ckpts[snap_slot] + static_cast<size_t>(kda_idx) * kKdaStateBytes) : nullptr;
+        ++kda_idx;
+
         k_prefill_kda_conv_split<<<dim3(3 * kLocalWide / 256, (n + 15) / 16), 256, 0, stream>>>(
             raw_q, raw_k, raw_v, k.conv_state, k.conv_q, k.conv_k, k.conv_v,
             conv_q, conv_k, conv_v, n);
+        if (snap_kda_base) {
+          BF* snap_conv = reinterpret_cast<BF*>(snap_kda_base + kKdaRecElems * sizeof(float));
+          k_prefill_kda_save_hist_to_dst<<<3 * kLocalWide / 256, 256, 0, stream>>>(
+              raw_q, raw_k, raw_v, k.conv_state, snap_conv, snap_local);
+        }
         k_prefill_kda_save_hist_split<<<3 * kLocalWide / 256, 256, 0, stream>>>(
             raw_q, raw_k, raw_v, k.conv_state, n);
         PM("pf_kda_conv");
@@ -2435,8 +2456,9 @@ struct EngineV2 {
           layer_tap.record_sub(conv_v + lr * kLocalWide, kLocalWide, 0, "l0_conv_v", "kda_conv", stream);
         }
 
+        float* snap_state = snap_kda_base ? reinterpret_cast<float*>(snap_kda_base) : nullptr;
         prefill_kda_wy(sub, conv_q, conv_k, conv_v, f_buf, b_buf, gate, k.dt, k.alog, k.o_norm,
-                       k.state, att_out, n, stream);
+                       k.state, att_out, n, stream, kda_wy_mode(), snap_state, do_snap ? snap_local : -1);
         PM("pf_kda_wy");
         if (li == 0 && layer_tap.sub_active()) {
           const size_t lr = static_cast<size_t>(layer_tap.local_row);
@@ -3029,13 +3051,31 @@ struct EngineV2 {
     }
 
     // Append ONLY the surviving tail taps (<= 1024 rows) to DFlash2's circular ring!
-    if (draft && taps && tap_cnt > 0) {
-      if (tap_cnt > kMaxDecR) {
-        draft->append_rows_bulk(ws, blas, taps, tap_cnt, host_pos + tap_r0, bring, stream);
-      } else {
-        draft->append_rows(taps, tap_cnt, nullptr, host_pos + tap_r0, dring, stream);
+    // When an in-chunk snapshot is active, first commit up to `snap_local`, checkpoint `snap_slot`,
+    // then commit any surviving tail rows after `snap_local` (zero effect on target logits).
+    if (draft) {
+      auto append_taps = [&](int row_start, int row_end) {
+        const int cnt = row_end - row_start;
+        if (cnt <= 0 || !taps) return;
+        const BF* src = taps + static_cast<size_t>(row_start - tap_r0) * kTapWidth;
+        if (cnt > kMaxDecR) {
+          draft->append_rows_bulk(ws, blas, src, cnt, host_pos + row_start, bring, stream);
+        } else {
+          draft->append_rows(src, cnt, nullptr, host_pos + row_start, dring, stream);
+        }
+      };
+      if (do_snap) {
+        append_taps(snap_tap_r0, snap_local);
+        draft->checkpoint(snap_slot, true, stream);
+        if (tap_keep > 0) {
+          const int tail_r0 = std::max(snap_local, end_tap_r0);
+          append_taps(tail_r0, n);
+        }
+        PM("pf_draft_taps");
+      } else if (taps && tap_cnt > 0) {
+        append_taps(tap_r0, n);
+        PM("pf_draft_taps");
       }
-      PM("pf_draft_taps");
     }
 
     // Optional last-token logits & greedy argmax!
@@ -3079,12 +3119,14 @@ struct EngineV2 {
       if (out_next_tok) *out_next_tok = tok;
     }
 
+    const int snap_saved_pos = do_snap ? (host_pos + snap_local) : -1;
     host_pos += n;
     ck(cudaMemcpyAsync(d_pos, &host_pos, sizeof(int), cudaMemcpyHostToDevice, stream), "pf pos update");
     int bad = 0;
     ck(cudaMemcpyAsync(&bad, d_invalid, sizeof(int), cudaMemcpyDeviceToHost, stream), "check route");
     ck(cudaStreamSynchronize(stream), "pf end sync");
     if (bad) throw std::runtime_error("non-finite router score during prefill");
+    if (do_snap) ckpt_pos[snap_slot] = snap_saved_pos;
   }
 
   // Gather full-vocab 163,840 FP32 logits from dec_vocab_logits (40,960 floats/rank) onto rank 0 host buffer.
@@ -4090,7 +4132,16 @@ int main(int argc, char** argv) try {
     } else if (op == "P" || op == "G" || op == "F") {
       int pos = 0, n = 0, chunk_sz = 1024;
       if (!(in >> pos >> n)) throw std::invalid_argument("bad P/G/F args");
-      in >> chunk_sz;
+      int snap_slot = -1, snap_pos = -1;
+      if (in >> chunk_sz) {
+        std::string opt_kw;
+        if (in >> opt_kw) {
+          if (opt_kw != "SNAP" || !(in >> snap_slot >> snap_pos))
+            throw std::invalid_argument("bad P/G/F SNAP args");
+          if (snap_slot < 0 || snap_slot >= eng.slots || snap_pos <= pos || snap_pos >= pos + n)
+            throw std::invalid_argument("bad P/G/F SNAP slot or pos");
+        }
+      }
       chunk_sz = std::clamp(chunk_sz, 64, kPrefillMaxChunk);
       std::vector<int> tokens(n);
       if (!std::cin.read(reinterpret_cast<char*>(tokens.data()), static_cast<std::streamsize>(n * sizeof(int))))
@@ -4128,6 +4179,20 @@ int main(int argc, char** argv) try {
           int rem_after = n - (off + c);
           bool is_last = (rem_after == 0);
           int tap_keep = eng.use_draft ? std::max(0, kDraftWindow - rem_after) : 0;
+          if (eng.use_draft && snap_slot >= 0 && eng.host_pos + c <= snap_pos) {
+            int snap_rem = snap_pos - (eng.host_pos + c);
+            tap_keep = std::max(tap_keep, std::max(0, kDraftWindow - snap_rem));
+          }
+          int c_snap_slot = -1, c_snap_local = -1;
+          bool snap_at_end = false;
+          if (snap_slot >= 0 && snap_pos > eng.host_pos && snap_pos <= eng.host_pos + c) {
+            if (snap_pos == eng.host_pos + c) {
+              snap_at_end = true;
+            } else {
+              c_snap_slot = snap_slot;
+              c_snap_local = snap_pos - eng.host_pos;
+            }
+          }
           int c_vis = 0;
           for (int j = 0; j < c; ++j)
             if (tokens[off + j] == -1) ++c_vis;
@@ -4135,7 +4200,11 @@ int main(int argc, char** argv) try {
                                   ? (vis_rows.data() + static_cast<size_t>(vis_off) * kHidden)
                                   : nullptr;
           eng.prefill_chunk(tokens.data() + off, c, (op == "G" || op == "F") && is_last, tap_keep,
-                            &next_tok, nullptr, vptr, c_vis);
+                            &next_tok, nullptr, vptr, c_vis, c_snap_slot, c_snap_local);
+          if (snap_at_end) {
+            eng.snapshot(snap_slot, true);
+            ck(cudaStreamSynchronize(eng.stream), "in-chunk boundary snap sync");
+          }
           vis_off += c_vis;
           off += c;
         }

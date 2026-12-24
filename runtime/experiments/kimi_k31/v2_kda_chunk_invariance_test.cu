@@ -11,6 +11,7 @@
 // Also suitable for `compute-sanitizer --tool racecheck ./v2_kda_chunk_invariance_test --mode=bf16_sync`.
 #include "v2_prefill.cuh"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -111,6 +112,7 @@ struct DevBuffers {
   float* a_log = nullptr;
   float* o_norm = nullptr;
   float* state = nullptr;
+  float* snap_state = nullptr;
   BF* out = nullptr;
   uint8_t* ws = nullptr;
   size_t ws_bytes = 0;
@@ -137,6 +139,7 @@ struct DevBuffers {
     ck_alloc(&a_log, kLocalHeads);
     ck_alloc(&o_norm, kDim);
     ck_alloc(&state, state_n);
+    ck_alloc(&snap_state, state_n);
     ck_alloc(&out, wide_n);
     ck_alloc(&ws, ws_bytes);
   }
@@ -152,6 +155,7 @@ struct DevBuffers {
     cudaFree(a_log);
     cudaFree(o_norm);
     cudaFree(state);
+    cudaFree(snap_state);
     cudaFree(out);
     cudaFree(ws);
   }
@@ -194,6 +198,114 @@ RunOut run_chunks(const DevBuffers& d, int n, const std::vector<int>& chunks, Kd
   cudaMemcpy(res.out.data(), d.out, wide_n * sizeof(BF), cudaMemcpyDeviceToHost);
   cudaMemcpy(res.state.data(), d.state, state_n * sizeof(float), cudaMemcpyDeviceToHost);
   return res;
+}
+
+struct InChunkSnapOut {
+  RunOut full;
+  std::vector<float> mid_state;
+  RunOut resumed_tail;
+};
+
+InChunkSnapOut run_inchunk_snap(const DevBuffers& d, int n, int snap_len, KdaWyMode mode, cudaStream_t stream) {
+  const size_t state_n = static_cast<size_t>(kLocalHeads) * kDim * kDim;
+  const size_t wide_n = static_cast<size_t>(n) * kLocalWide;
+  const int tail_n = n - snap_len;
+  const size_t tail_wide = static_cast<size_t>(tail_n) * kLocalWide;
+
+  cudaMemsetAsync(d.state, 0, state_n * sizeof(float), stream);
+  cudaMemsetAsync(d.snap_state, 0, state_n * sizeof(float), stream);
+  cudaMemsetAsync(d.out, 0, wide_n * sizeof(BF), stream);
+  {
+    PrefillWorkspace ar{d.ws, d.ws_bytes};
+    prefill_kda_wy(ar, d.cq, d.ck, d.cv, d.f_in, d.b_in, d.gate,
+                   d.dt_bias, d.a_log, d.o_norm, d.state, d.out, n, stream, mode,
+                   d.snap_state, snap_len);
+  }
+  cudaError_t err = cudaStreamSynchronize(stream);
+  if (err != cudaSuccess) {
+    std::fprintf(stderr, "CUDA error in run_inchunk_snap full: %s\n", cudaGetErrorString(err));
+    std::exit(2);
+  }
+
+  InChunkSnapOut res;
+  res.full.out.resize(wide_n);
+  res.full.state.resize(state_n);
+  res.mid_state.resize(state_n);
+  cudaMemcpy(res.full.out.data(), d.out, wide_n * sizeof(BF), cudaMemcpyDeviceToHost);
+  cudaMemcpy(res.full.state.data(), d.state, state_n * sizeof(float), cudaMemcpyDeviceToHost);
+  cudaMemcpy(res.mid_state.data(), d.snap_state, state_n * sizeof(float), cudaMemcpyDeviceToHost);
+
+  // Restore captured mid_state into d.state and execute ONLY the remaining tail [snap_len..n).
+  cudaMemcpyAsync(d.state, d.snap_state, state_n * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+  cudaMemsetAsync(d.out, 0, tail_wide * sizeof(BF), stream);
+  {
+    PrefillWorkspace ar{d.ws, d.ws_bytes};
+    prefill_kda_wy(ar,
+                   d.cq + static_cast<size_t>(snap_len) * kLocalWide,
+                   d.ck + static_cast<size_t>(snap_len) * kLocalWide,
+                   d.cv + static_cast<size_t>(snap_len) * kLocalWide,
+                   d.f_in + static_cast<size_t>(snap_len) * kLocalWide,
+                   d.b_in + static_cast<size_t>(snap_len) * kLocalHeads,
+                   d.gate + static_cast<size_t>(snap_len) * kLocalWide,
+                   d.dt_bias, d.a_log, d.o_norm,
+                   d.state, d.out, tail_n, stream, mode);
+  }
+  err = cudaStreamSynchronize(stream);
+  if (err != cudaSuccess) {
+    std::fprintf(stderr, "CUDA error in run_inchunk_snap resume: %s\n", cudaGetErrorString(err));
+    std::exit(2);
+  }
+  res.resumed_tail.out.resize(tail_wide);
+  res.resumed_tail.state.resize(state_n);
+  cudaMemcpy(res.resumed_tail.out.data(), d.out, tail_wide * sizeof(BF), cudaMemcpyDeviceToHost);
+  cudaMemcpy(res.resumed_tail.state.data(), d.state, state_n * sizeof(float), cudaMemcpyDeviceToHost);
+  return res;
+}
+
+int verify_conv_hist_inchunk(const DevBuffers& d, int n, cudaStream_t stream) {
+  const size_t hist_elems = static_cast<size_t>(3) * kLocalWide * 4;
+  BF* d_init = nullptr;
+  BF* d_work = nullptr;
+  BF* d_dst = nullptr;
+  BF* d_ref = nullptr;
+  cudaMalloc(&d_init, hist_elems * sizeof(BF));
+  cudaMalloc(&d_work, hist_elems * sizeof(BF));
+  cudaMalloc(&d_dst, hist_elems * sizeof(BF));
+  cudaMalloc(&d_ref, hist_elems * sizeof(BF));
+
+  std::vector<BF> h_init(hist_elems);
+  uint32_t rng = 0x55aa3311u;
+  for (size_t i = 0; i < hist_elems; ++i) h_init[i] = f32_to_bf16(rand_uniform(rng, -2.0f, 2.0f));
+  cudaMemcpyAsync(d_init, h_init.data(), hist_elems * sizeof(BF), cudaMemcpyHostToDevice, stream);
+
+  int errs = 0;
+  for (int snap_n : {1, 2, 3, 4, 32, std::min(192, n - 1)}) {
+    if (snap_n <= 0 || snap_n >= n) continue;
+    cudaMemcpyAsync(d_work, d_init, hist_elems * sizeof(BF), cudaMemcpyDeviceToDevice, stream);
+    cudaMemcpyAsync(d_ref, d_init, hist_elems * sizeof(BF), cudaMemcpyDeviceToDevice, stream);
+    cudaMemsetAsync(d_dst, 0, hist_elems * sizeof(BF), stream);
+
+    mirage::k31::v2::k_prefill_kda_save_hist_to_dst<<<3 * kLocalWide / 256, 256, 0, stream>>>(
+        d.cq, d.ck, d.cv, d_work, d_dst, snap_n);
+    mirage::k31::v2::k_prefill_kda_save_hist_split<<<3 * kLocalWide / 256, 256, 0, stream>>>(
+        d.cq, d.ck, d.cv, d_ref, snap_n);
+    cudaStreamSynchronize(stream);
+
+    std::vector<BF> h_work(hist_elems), h_dst(hist_elems), h_ref(hist_elems);
+    cudaMemcpy(h_work.data(), d_work, hist_elems * sizeof(BF), cudaMemcpyDeviceToHost);
+    cudaMemcpy(h_dst.data(), d_dst, hist_elems * sizeof(BF), cudaMemcpyDeviceToHost);
+    cudaMemcpy(h_ref.data(), d_ref, hist_elems * sizeof(BF), cudaMemcpyDeviceToHost);
+
+    if (compare_bf16(h_dst, h_ref).bit_diffs != 0 || compare_bf16(h_work, h_init).bit_diffs != 0) {
+      std::fprintf(stderr, "FAIL: conv hist in-chunk snapshot mismatch at snap_n=%d\n", snap_n);
+      ++errs;
+    }
+  }
+  cudaFree(d_init);
+  cudaFree(d_work);
+  cudaFree(d_dst);
+  cudaFree(d_ref);
+  return errs;
 }
 
 const char* mode_name(KdaWyMode m) {
@@ -412,6 +524,30 @@ int main(int argc, char** argv) {
         ++failures;
       }
     }
+
+    // Zero-split in-chunk WY-32 snapshot parity: capturing mid-chunk state MUST leave Turn-1 output
+    // and final state 100% bit-identical to unsplit, match prefix-only state bit-for-bit, and resume
+    // bit-identically across the aligned tail [snap_len..n).
+    const int snap_len = (n > 192) ? 192 : 32;
+    if (snap_len < n) {
+      InChunkSnapOut sc = run_inchunk_snap(dev, n, snap_len, m, stream);
+      RunOut pref_only = run_chunks(dev, snap_len, {snap_len}, m, stream);
+      std::vector<BF> ref_tail(r_un.out.begin() + static_cast<size_t>(snap_len) * kLocalWide, r_un.out.end());
+      ErrStats f_out = compare_bf16(sc.full.out, r_un.out);
+      ErrStats f_st = compare_f32(sc.full.state, r_un.state);
+      ErrStats mid_st = compare_f32(sc.mid_state, pref_only.state);
+      ErrStats res_out = compare_bf16(sc.resumed_tail.out, ref_tail);
+      ErrStats res_st = compare_f32(sc.resumed_tail.state, r_un.state);
+      std::printf(
+          "mode=%-9s inchunk_snap(snap_len=%d/%d) diffs: full=(%zu,%zu) mid_vs_prefix=%zu resume=(%zu,%zu)\n",
+          mode_name(m), snap_len, n, f_out.bit_diffs, f_st.bit_diffs, mid_st.bit_diffs,
+          res_out.bit_diffs, res_st.bit_diffs);
+      if (m != KdaWyMode::kBf16 &&
+          (f_out.bit_diffs || f_st.bit_diffs || mid_st.bit_diffs || res_out.bit_diffs || res_st.bit_diffs)) {
+        std::fprintf(stderr, "FAIL: %s in-chunk snapshot was not bit-identical!\n", mode_name(m));
+        ++failures;
+      }
+    }
     if (m == KdaWyMode::kBf16Sync) {
       ref_bf16_sync_un = std::move(r_un);
       ref_bf16_sync_mk = std::move(r_mk);
@@ -466,6 +602,8 @@ int main(int argc, char** argv) {
       ++failures;
     }
   }
+
+  failures += verify_conv_hist_inchunk(dev, n, stream);
 
   if (do_bench) {
     for (KdaWyMode m : modes) {

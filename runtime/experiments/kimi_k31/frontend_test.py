@@ -7,6 +7,7 @@ import http.client
 import importlib.util
 import io
 import json
+import os
 import secrets
 import struct
 import sys
@@ -1056,6 +1057,12 @@ class MockV2Rank:
         if op in ("P", "F"):
             pos, n = int(parts[1]), int(parts[2])
             assert self.pos == pos
+            if len(parts) > 4:
+                assert len(parts) == 7 and parts[4] == "SNAP", f"bad SNAP syntax: {command!r}"
+                snap_slot, snap_pos = parts[5], int(parts[6])
+                assert pos < snap_pos < pos + n
+                assert (snap_pos - pos) % 32 == 0
+                self.snaps[snap_slot] = snap_pos
             toks = struct.unpack(f"<{n}i", payload[: n * 4])
             extra = payload[n * 4 :]
             n_vis = sum(1 for t in toks if t < 0)
@@ -1442,43 +1449,129 @@ class V2Checks(unittest.TestCase):
         hist_t1 = root_prefix + [11] * (10862 - len(root_prefix))
         eph_suffix = [90] * 360
         p1 = hist_t1 + eph_suffix
+
+        # Baseline Turn-1 P chunk sequence with ephemeral_mark=None.
+        m.prefill(p1, marks=[147, 172], ephemeral_mark=None)
+        baseline_p_chunks = [
+            (int(c.split()[1]), int(c.split()[2]))
+            for c in m.stages[0].commands
+            if c.startswith("P ")
+        ]
+        m.reset()
+        m.stages[0].commands.clear()
+
+        # Zero-split in-chunk ephemeral_tail MUST issue the EXACT SAME Turn-1 P chunk shapes!
         keep1, _ = m.prefill(p1, marks=[147, 172], ephemeral_mark=len(hist_t1))
         self.assertEqual(keep1, 0)
-        # Zero NVMe disk writes because root marks < 1024 and ephemeral_mark must NEVER be written to disk!
+        eph_p_chunks = [
+            (int(c.split()[1]), int(c.split()[2]))
+            for c in m.stages[0].commands
+            if c.startswith("P ")
+        ]
+        self.assertEqual(eph_p_chunks, baseline_p_chunks)
+        snap_cmds = [c for c in m.stages[0].commands if " SNAP " in c]
+        self.assertEqual(len(snap_cmds), 1)
+        # Chunk [8364..11221): 8364 + ((10862 - 8364) // 32) * 32 = 10860 (2 tokens before 10862).
+        expected_snap1 = 8364 + ((len(hist_t1) - 8364) // 32) * 32
+        self.assertEqual(expected_snap1, 10860)
         self.assertEqual(m.disk_writes, 0)
-        # Both root0 (147) and the 10,862 history boundary stay protected inside the 3 slots!
         self.assertIn(147, m.checkpoints)
-        self.assertIn(10862, m.checkpoints)
-        self.assertEqual(m.prompt_tip, 10862)
+        self.assertIn(expected_snap1, m.checkpoints)
+        self.assertEqual(m.prompt_tip, expected_snap1)
         self.assertLessEqual(len(m.checkpoints), 3)
 
         # Turn 2 replaces the ephemeral suffix with Turn-1 tool call + tool result (180 tokens) + ephemeral suffix.
         hist_t2 = hist_t1 + [22] * 180
         p2 = hist_t2 + eph_suffix
         keep2, _ = m.prefill(p2, marks=[147, 172], ephemeral_mark=len(hist_t2))
-        self.assertEqual(keep2, 10862)
+        self.assertEqual(keep2, expected_snap1)
+        expected_snap2 = expected_snap1 + ((len(hist_t2) - expected_snap1) // 32) * 32
         self.assertEqual(m.disk_writes, 0)
         self.assertIn(147, m.checkpoints)
-        self.assertIn(len(hist_t2), m.checkpoints)
-        self.assertEqual(m.prompt_tip, len(hist_t2))
+        self.assertIn(expected_snap2, m.checkpoints)
+        self.assertEqual(m.prompt_tip, expected_snap2)
 
-        # Turn 3 replaces ephemeral suffix again -> hits Turn 2's history boundary (11,042)!
+        # Turn 3 replaces ephemeral suffix again -> hits Turn 2's aligned history boundary!
         hist_t3 = hist_t2 + [33] * 140
         p3 = hist_t3 + eph_suffix
         keep3, _ = m.prefill(p3, marks=[147, 172], ephemeral_mark=len(hist_t3))
-        self.assertEqual(keep3, len(hist_t2))
+        self.assertEqual(keep3, expected_snap2)
+        expected_snap3 = expected_snap2 + ((len(hist_t3) - expected_snap2) // 32) * 32
 
-        # Switching to a DIFFERENT task with the same tool root (147) still hits 147 AND parks hist_t3 in TurnCache!
+        # Identical full-prompt retry hits prompt_tip (11541) while STILL preserving expected_snap3 in checkpoints & prompt_tip!
+        keep3_full_retry, _ = m.prefill(p3, marks=[147, 172], ephemeral_mark=len(hist_t3))
+        self.assertEqual(keep3_full_retry, len(p3) - 1)
+        self.assertIn(expected_snap3, m.checkpoints)
+        self.assertEqual(m.prompt_tip, expected_snap3)
+
+        # Changed ephemeral suffix on identical history (eph == keep) restores expected_snap3 and keeps it protected.
+        p3_alt = hist_t3 + [91] * 360
+        keep3_alt, _ = m.prefill(p3_alt, marks=[147, 172], ephemeral_mark=expected_snap3)
+        self.assertEqual(keep3_alt, expected_snap3)
+        self.assertIn(expected_snap3, m.checkpoints)
+        self.assertEqual(m.prompt_tip, expected_snap3)
+
+        # Switching to a DIFFERENT task with the same tool root (147) still hits 147 AND parks expected_snap3 in TurnCache!
         other_task = [5] * 147 + [77] * 5000
         keep_other, _ = m.prefill(other_task, marks=[147])
         self.assertEqual(keep_other, 147)
         self.assertEqual(m.turn_writes, 1)
 
-        # Returning to Task 1 Turn 4 recovers hist_t3 directly from TurnCache!
+        # Returning to Task 1 Turn 4 recovers expected_snap3 directly from TurnCache!
         p4 = hist_t3 + [44] * 120 + eph_suffix
         keep4, _ = m.prefill(p4, marks=[147, 172], ephemeral_mark=len(hist_t3) + 120)
-        self.assertEqual(keep4, len(hist_t3))
+        self.assertEqual(keep4, expected_snap3)
         self.assertEqual(m.turn_hits, 1)
+
+    def test_v2_inchunk_snap_preserves_exact_chunks_on_short_cases_and_boundary_edges(self):
+        m = self.model
+        # Reproduce the exact 3 short Turn-1 shapes that regressed under split-chunk snapshots:
+        #   773 tok (root=210, eph=405 -> 562 rows), 904 tok (root=153, eph=536 -> 750 rows),
+        #   1204 tok (root=104, eph=836 -> 1099 rows).
+        for total_len, root_pos, eph_pos in ((773, 210, 405), (904, 153, 536), (1204, 104, 836)):
+            p = [5] * root_pos + [9] * (eph_pos - root_pos) + [88] * (total_len - eph_pos)
+            m.reset()
+            m.stages[0].commands.clear()
+            m.prefill(p, marks=[root_pos], ephemeral_mark=None)
+            base_chunks = [(int(c.split()[1]), int(c.split()[2])) for c in m.stages[0].commands if c.startswith("P ")]
+
+            m.reset()
+            m.stages[0].commands.clear()
+            m.prefill(p, marks=[root_pos], ephemeral_mark=eph_pos)
+            eph_chunks = [(int(c.split()[1]), int(c.split()[2])) for c in m.stages[0].commands if c.startswith("P ")]
+            self.assertEqual(eph_chunks, base_chunks, f"split changed on len={total_len}")
+            expected_aligned = root_pos + ((eph_pos - root_pos) // 32) * 32
+            self.assertIn(expected_aligned, m.checkpoints)
+            self.assertEqual(m.prompt_tip, expected_aligned)
+            # Follow-up turn immediately hits the aligned boundary (within <= 31 tokens of eph_pos).
+            p_next = p[:eph_pos] + [17] * 80 + [88] * (total_len - eph_pos)
+            keep_next, _ = m.prefill(p_next, marks=[root_pos], ephemeral_mark=eph_pos + 80)
+            self.assertEqual(keep_next, expected_aligned)
+            self.assertLessEqual(eph_pos - keep_next, 31)
+
+        # Edge case: ephemeral_mark lands 16 tokens past a natural 4096-chunk boundary (8364 -> 8380).
+        m.reset()
+        m.stages[0].commands.clear()
+        p_edge = [5] * 172 + [11] * (8380 - 172) + [90] * 300
+        m.prefill(p_edge, marks=[147, 172], ephemeral_mark=8380)
+        self.assertIn(8364, m.checkpoints)
+        self.assertEqual(m.prompt_tip, 8364)
+        self.assertEqual(
+            [(int(c.split()[1]), int(c.split()[2])) for c in m.stages[0].commands if c.startswith("P ")],
+            [(0, 147), (147, 25), (172, 4096), (4268, 4096), (8364, 315)],
+        )
+
+        # Fallback toggle MIRAGE_K31_INCHUNK_SNAP=0 restores legacy exact-boundary split for A/B comparison.
+        m.reset()
+        m.stages[0].commands.clear()
+        with patch.dict(os.environ, {"MIRAGE_K31_INCHUNK_SNAP": "0"}):
+            p_fb = [5] * 210 + [9] * (405 - 210) + [88] * (773 - 405)
+            m.prefill(p_fb, marks=[210], ephemeral_mark=405)
+            self.assertIn(405, m.checkpoints)
+            self.assertEqual(
+                [(int(c.split()[1]), int(c.split()[2])) for c in m.stages[0].commands if c.startswith("P ")],
+                [(0, 210), (210, 195), (405, 367)],
+            )
 
     def test_v2_ephemeral_tail_works_on_short_prompts_and_two_slot_config(self):
         m = self.model
@@ -1487,13 +1580,15 @@ class V2Checks(unittest.TestCase):
         eph = [88] * 120
         keep1, _ = m.prefill(hist1 + eph, marks=[147, 172], ephemeral_mark=len(hist1))
         self.assertEqual(keep1, 0)
-        self.assertIn(len(hist1), m.checkpoints)
+        snap1 = 172 + ((len(hist1) - 172) // 32) * 32
+        self.assertIn(snap1, m.checkpoints)
         hist2 = hist1 + [13] * 90
         keep2, _ = m.prefill(hist2 + eph, marks=[147, 172], ephemeral_mark=len(hist2))
-        self.assertEqual(keep2, len(hist1))
-        self.assertIn(len(hist2), m.checkpoints)
+        self.assertEqual(keep2, snap1)
+        snap2 = snap1 + ((len(hist2) - snap1) // 32) * 32
+        self.assertIn(snap2, m.checkpoints)
 
-        # Verify Engine.generate passes ephemeral_mark and skips throwaway reply_end save().
+        # Verify Engine.generate passes ephemeral_mark, preserves unsplit chunks, and skips throwaway reply_end save().
         save_calls = []
         orig_save = m.save
         m.save = lambda: (save_calls.append(len(m.history)), orig_save())
@@ -1501,7 +1596,7 @@ class V2Checks(unittest.TestCase):
         req = {
             "messages": [
                 {"role": "system", "content": "sys"},
-                {"role": "user", "content": "goal"},
+                {"role": "user", "content": "goal " * 12},
                 {"role": "user", "content": "ephemeral"},
             ],
             "max_tokens": 2,
@@ -1512,7 +1607,8 @@ class V2Checks(unittest.TestCase):
         eng.generate(req, p, lambda *_: None, lambda *_: None)
         # No save() call occurred at len(p.ids) + generated (> len(p.ids) - 1).
         self.assertTrue(all(pos < len(p.ids) for pos in save_calls))
-        self.assertIn(p.ephemeral_mark, m.checkpoints)
+        self.assertLessEqual(p.ephemeral_mark - m.prompt_tip, 31)
+        self.assertIn(m.prompt_tip, m.checkpoints)
 
     def test_v2_prefix_cache_disk_hit_and_recovery(self):
         self.model.prefix_key = hashlib.sha256(b"v2-fixture")

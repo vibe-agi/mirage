@@ -19,6 +19,7 @@ from native_serve.prefix_cache import derive_prefix_namespace, run_disk_protocol
 WORLD = 4
 V2_CONTEXT = 1 << 20
 V2_PREFILL_CHUNK = 4096
+V2_WY_CHUNK = 32
 # Slots 0/1 remain the worker-local NVMe roots. 2/3 are volatile only.
 TURN_SLOTS = (2, 3)
 MAX_TURN_TOKENS = 131072
@@ -167,6 +168,8 @@ class V2Pipeline(Pipeline):
         self.turns = {}
         self.prompt_tip = 0
         self.cache_scope = self.tip_scope = ""
+        self._active_ephemeral = None
+        self._saved_ephemeral = None
         if prefix_cache:
             self.prefix_key = derive_prefix_namespace(
                 b"K31-V2",
@@ -239,7 +242,7 @@ class V2Pipeline(Pipeline):
     def _disk(self, op, key):
         return run_disk_protocol(self._exec_all, op, key)
 
-    def _run(self, ids, logits=True, images=None, verify=False):
+    def _run(self, ids, logits=True, images=None, verify=False, *, snap_slot=None, snap_pos=None):
         if verify:
             raise ValueError("V2Pipeline uses native U/A decode commands")
         pos = len(self.history)
@@ -262,10 +265,15 @@ class V2Pipeline(Pipeline):
                 tokens.append(-1)
                 rows.extend(row)
         mode = "F" if logits else "P"
+        cmd = f"{mode} {pos} {n} {V2_PREFILL_CHUNK}"
+        if snap_slot is not None:
+            if snap_pos is None or not (pos < snap_pos < pos + n):
+                raise ValueError("invalid in-chunk snapshot position")
+            cmd += f" SNAP {snap_slot} {snap_pos}"
         payload = struct.pack(f"<{n}i", *tokens)
         answers = self._exec_all(
             lambda i, stage: stage.call(
-                f"{mode} {pos} {n} {V2_PREFILL_CHUNK}",
+                cmd,
                 payload + rows if rows and i == 0 else payload,
                 count=VOCAB if logits and i == 0 else 0,
             )
@@ -273,6 +281,33 @@ class V2Pipeline(Pipeline):
         if any(stage.pos != pos + n for stage in self.stages):
             raise WorkerError("V2 ranks diverged")
         return [array("f", answers[0])] if logits else [array("f")]
+
+    def forward(self, ids, logits=True, images=None):
+        eph = getattr(self, "_active_ephemeral", None)
+        start = len(self.history)
+        end = start + len(ids)
+        snap_slot = snap_pos = None
+        if eph is not None and not logits:
+            if start <= eph < end:
+                aligned = start + ((eph - start) // V2_WY_CHUNK) * V2_WY_CHUNK
+                if start < aligned < end:
+                    snap_slot = self._reserve_slot()
+                    snap_pos = aligned
+                elif aligned == start and start in self.checkpoints:
+                    self.roots.add(start)
+                    self._saved_ephemeral = start
+        out = self._run(ids, logits, images, snap_slot=snap_slot, snap_pos=snap_pos)
+        self.history.extend(ids)
+        if snap_slot is not None:
+            self.checkpoints[snap_pos] = snap_slot
+            self.roots.add(snap_pos)
+            self._saved_ephemeral = snap_pos
+        elif eph is not None and not logits and end <= eph < end + V2_WY_CHUNK:
+            self.save()
+            if end in self.checkpoints:
+                self.roots.add(end)
+                self._saved_ephemeral = end
+        return out[-1]
 
     def _stream_text(self, prompt, point, progress, finish, marks=(), keys=None):
         for target in sorted({point, *marks}):
@@ -308,16 +343,39 @@ class V2Pipeline(Pipeline):
         return pos
 
     def prefill(self, prompt, marks=(), images=None, progress=None, *, ephemeral_mark=None):
+        valid_eph = (
+            ephemeral_mark
+            if (isinstance(ephemeral_mark, int) and not isinstance(ephemeral_mark, bool) and 0 < ephemeral_mark < len(prompt) - 1)
+            else None
+        )
+        use_inchunk = valid_eph is not None and os.environ.get("MIRAGE_K31_INCHUNK_SNAP", "1") != "0"
+        self._active_ephemeral = valid_eph if use_inchunk else None
+        self._saved_ephemeral = None
         try:
             result = super().prefill(
-                prompt, marks, images, progress, ephemeral_mark=ephemeral_mark
+                prompt,
+                marks,
+                images,
+                progress,
+                ephemeral_mark=None if use_inchunk else ephemeral_mark,
             )
         except BaseException:
             self.prompt_tip = 0
             raise
+        finally:
+            self._active_ephemeral = None
+        if use_inchunk and self._saved_ephemeral is None:
+            near = max(
+                (p for p in self.checkpoints if valid_eph - V2_WY_CHUNK < p <= valid_eph),
+                default=None,
+            )
+            if near is not None:
+                self.roots.add(near)
+                self._saved_ephemeral = near
+        saved_eph = self._saved_ephemeral if use_inchunk else valid_eph
         self.prompt_tip = (
-            ephemeral_mark
-            if (ephemeral_mark is not None and ephemeral_mark in self.checkpoints)
+            saved_eph
+            if (saved_eph is not None and saved_eph in self.checkpoints)
             else len(prompt) - 1
         )
         self.tip_scope = self.cache_scope
