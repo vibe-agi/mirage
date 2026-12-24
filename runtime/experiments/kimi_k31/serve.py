@@ -21,6 +21,7 @@ from pathlib import Path
 
 from chat import OutputError, Prompt, reject_constant
 from pipeline import TENSOR_PREFILL, Pipeline, greedy
+from structured_json import build_json_constraint
 from tokenizer import END, EOS, Tokenizer
 from vision import Vision, VisionError
 from worker_pipe import WorkerError
@@ -116,6 +117,7 @@ class Engine:
         self.waiters = deque()
         self.queue_lock = threading.Lock()
         self.queue_seconds = self.queue_admitted = self.queue_cancelled = 0
+        self.constrained_requests = 0
 
     def enqueue(self):
         ready = threading.Event()
@@ -174,6 +176,7 @@ class Engine:
             ),
             "mirage_k31_draft_tokens_total": self.proposed,
             "mirage_k31_accepted_tokens_total": self.accepted,
+            "mirage_k31_constrained_json_requests_total": self.constrained_requests,
         }
         status[f'mirage_num_requests_total{{model_name="{MODEL}"}}'] = self.count
         for what, v in (
@@ -200,10 +203,16 @@ class Engine:
             isinstance(s, str) and len(s) <= 1024 for s in stops
         ):
             raise ValueError("invalid stop sequence")
-        return limit, sampler, prompt.reply(stops)
+        constraint = build_json_constraint(self.tok, req, prompt)
+        return limit, sampler, prompt.reply(stops), constraint
 
     def generate(self, req, prompt, send, progress, prepared=None):
-        limit, sampler, parser = prepared or self.prepare(req, prompt)
+        prep = prepared or self.prepare(req, prompt)
+        if len(prep) == 4:
+            limit, sampler, parser, constraint = prep
+        else:
+            limit, sampler, parser = prep
+            constraint = None
         size = len(prompt.ids)
         serial = req.get("parallel_tool_calls") is False
         held_call = None
@@ -221,20 +230,32 @@ class Engine:
         send({"role": "assistant"}, None, dict(usage))
         self.prompt_tokens += size
         self.cached += cached
-        pending = [sampler(logits)]
+        if constraint is not None:
+            self.constrained_requests += 1
+            first = constraint.choose(logits, sampler, on_dead_end=OutputError)
+            constraint.advance(first, len(logits))
+            pending = [first]
+        else:
+            pending = [sampler(logits)]
         tok = pending[0]
         self.ttft += time.monotonic() - start
         self.count += 1
         supports_sampled_spec = getattr(self.model, "supports_sampled_spec", False)
         speculative = (
-            self.model.draft
+            constraint is None
+            and self.model.draft
             and (not sampler.temp or supports_sampled_spec)
             and req.get("speculative", True)
         )
         reason = "length"
         for i in range(limit):
             if not pending:
-                if speculative:
+                if constraint is not None:
+                    next_logits = self.model.forward([tok])
+                    nxt = constraint.choose(next_logits, sampler, on_dead_end=OutputError)
+                    constraint.advance(nxt, len(next_logits))
+                    pending = [nxt]
+                elif speculative:
                     if sampler.temp:
                         pending, accepted, proposed = self.model.verify_sampled(
                             tok, limit - i, STOPS, sampler

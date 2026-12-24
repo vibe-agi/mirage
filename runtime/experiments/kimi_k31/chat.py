@@ -106,6 +106,9 @@ class Prompt:
         preserve_history = kwargs.get("preserve_history_thinking")
         if preserve_history is not None and not isinstance(preserve_history, bool):
             raise ValueError("preserve_history_thinking must be a boolean")
+        constrained_json = kwargs.get("constrained_json")
+        if constrained_json is not None and not isinstance(constrained_json, bool):
+            raise ValueError("constrained_json must be a boolean")
         self.history_thinking = self.thinking if preserve_history is None else preserve_history
         if not isinstance(request.get("parallel_tool_calls", True), bool):
             raise ValueError("parallel_tool_calls must be a boolean")

@@ -388,15 +388,18 @@ def build_stage1_decision_request(
     stage1_effort: str | None = None,
     stage1_schema: str = "standard",
     preserve_history_thinking: bool | None = None,
+    constrained_json: bool = False,
 ) -> dict[str, Any]:
     """Build Stage-1 structured decision request preserving 100% intact history and sampling."""
+    if constrained_json and not use_response_format:
+        raise ValueError("constrained_json requires use_response_format=True")
     schema_obj, prompt_text, _ = _stage1_schema_spec(stage1_schema)
     req = copy.deepcopy(base_request)
     req["messages"].append({"role": "user", "content": prompt_text})
     req["tool_choice"] = "none"
     if preserve_history_thinking is not None and not isinstance(preserve_history_thinking, bool):
         raise ValueError("preserve_history_thinking must be a boolean or None")
-    if stage1_effort is not None or preserve_history_thinking is not None:
+    if stage1_effort is not None or preserve_history_thinking is not None or constrained_json:
         kwargs = dict(req.get("chat_template_kwargs") or {})
         if stage1_effort is not None:
             if stage1_effort not in STAGE1_EFFORTS:
@@ -411,6 +414,8 @@ def build_stage1_decision_request(
                 kwargs["thinking_effort"] = stage1_effort
         if preserve_history_thinking is not None:
             kwargs["preserve_history_thinking"] = preserve_history_thinking
+        if constrained_json:
+            kwargs["constrained_json"] = True
         req["chat_template_kwargs"] = kwargs
     if use_response_format:
         req["response_format"] = {
@@ -478,6 +483,7 @@ def _run_stage1(
     stage1_effort: str | None = None,
     stage1_schema: str = "standard",
     preserve_history_thinking: bool | None = None,
+    constrained_json: bool = False,
 ) -> dict[str, Any]:
     controls = controls or {}
     req = dict(
@@ -487,6 +493,7 @@ def _run_stage1(
             stage1_effort=stage1_effort,
             stage1_schema=stage1_schema,
             preserve_history_thinking=preserve_history_thinking,
+            constrained_json=constrained_json,
         ),
         **controls,
     )
@@ -544,6 +551,7 @@ def run_scenario_abc(
     stage1_effort: str | None = None,
     stage1_schema: str = "standard",
     preserve_history_thinking: bool | None = None,
+    constrained_json: bool = False,
 ) -> dict[str, Any]:
     """Run Stage 1 ONCE and execute Groups A, B, and C from the exact same decision."""
     controls = controls or {}
@@ -555,6 +563,7 @@ def run_scenario_abc(
         stage1_effort=stage1_effort,
         stage1_schema=stage1_schema,
         preserve_history_thinking=preserve_history_thinking,
+        constrained_json=constrained_json,
     )
     decision: ValidatedDecision = s1["validated"]
 
@@ -733,6 +742,7 @@ def replay_workflow_abc(
     stage1_effort: str | None = None,
     stage1_schema: str = "standard",
     preserve_history_thinking: bool | None = None,
+    constrained_json: bool = False,
 ) -> dict[str, Any]:
     """Multi-step workflow replay across selected arms sharing Stage-1 decisions on identical histories.
 
@@ -776,6 +786,7 @@ def replay_workflow_abc(
                     stage1_effort=stage1_effort,
                     stage1_schema=stage1_schema,
                     preserve_history_thinking=preserve_history_thinking,
+                    constrained_json=constrained_json,
                 )
                 stage1_cache[key]["index"] = len(stage1_cache)
             s1 = stage1_cache[key]
@@ -1630,6 +1641,7 @@ def run_history_mode_isolation(
     use_response_format: bool = True,
     controls: dict[str, Any] | None = None,
     stage1_schema: str = "standard",
+    constrained_json: bool = False,
 ) -> dict[str, Any]:
     """2x2 Turn-1 factorial separating historical <think> visibility from current-turn reasoning mode.
 
@@ -1658,6 +1670,7 @@ def run_history_mode_isolation(
             stage1_effort=effort,
             stage1_schema=stage1_schema,
             preserve_history_thinking=preserve_hist,
+            constrained_json=constrained_json,
         )
         decision: ValidatedDecision = s1["validated"]
         passed = _decision_passes_step(decision, case, step0)
@@ -1786,6 +1799,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     b.add_argument("--stage1-effort", choices=STAGE1_EFFORTS)
     b.add_argument("--stage1-schema", choices=STAGE1_SCHEMAS, default="standard")
     b.add_argument("--history-thinking", choices=("preserve", "hide"))
+    b.add_argument("--constrained-json", action="store_true")
     b.add_argument("--no-response-format", action="store_true")
     b.add_argument("--out", type=Path)
 
@@ -1795,6 +1809,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     m.add_argument("--stage1-effort", choices=STAGE1_EFFORTS)
     m.add_argument("--stage1-schema", choices=STAGE1_SCHEMAS, default="standard")
     m.add_argument("--history-thinking", choices=("preserve", "hide"))
+    m.add_argument("--constrained-json", action="store_true")
     m.add_argument("--draft", choices=("on", "off"))
     m.add_argument("--no-response-format", action="store_true")
     m.add_argument("--skip-raw", action="store_true")
@@ -1838,6 +1853,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         choices=("preserve", "hide"),
         help="explicitly override historical <think> visibility via chat_template_kwargs['preserve_history_thinking']",
     )
+    w.add_argument(
+        "--constrained-json",
+        action="store_true",
+        help="enable opt-in token-level JSON Schema constrained decoding on Stage-1 calls",
+    )
     w.add_argument("--draft", choices=("on", "off"))
     w.add_argument("--no-response-format", action="store_true")
     w.add_argument("--key-file", type=Path)
@@ -1860,6 +1880,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     hi.add_argument("--base", required=True, help="HTTP server root without /v1")
     hi.add_argument("--model", required=True)
     hi.add_argument("--stage1-schema", choices=STAGE1_SCHEMAS, default="standard")
+    hi.add_argument("--constrained-json", action="store_true")
     hi.add_argument(
         "--include-high-missed",
         action="store_true",
@@ -1872,6 +1893,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     args = ap.parse_args(argv)
     use_rf = not getattr(args, "no_response_format", False)
+    constrained_json = bool(getattr(args, "constrained_json", False))
+    if constrained_json and not use_rf:
+        ap.error("--constrained-json cannot be combined with --no-response-format")
     hist_flag_raw = getattr(args, "history_thinking", None)
     preserve_hist: bool | None = (
         True if hist_flag_raw == "preserve" else False if hist_flag_raw == "hide" else None
@@ -1890,6 +1914,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     stage1_effort=args.stage1_effort,
                     stage1_schema=args.stage1_schema,
                     preserve_history_thinking=preserve_hist,
+                    constrained_json=constrained_json,
                 ),
             }
             for sc in scenarios
@@ -1920,6 +1945,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 stage1_effort=args.stage1_effort,
                 stage1_schema=args.stage1_schema,
                 preserve_history_thinking=preserve_hist,
+                constrained_json=constrained_json,
             )
             for sc in scenarios
         ]
@@ -1929,6 +1955,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "stage1_effort": args.stage1_effort,
             "stage1_schema": args.stage1_schema,
             "history_thinking": hist_flag_raw,
+            "constrained_json": constrained_json,
             "use_response_format": use_rf,
             "summary": summarize_abc_comparison(abc_rows, raw_rows=raw_rows),
             "raw_rows": raw_rows,
@@ -1944,6 +1971,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 use_response_format=use_rf,
                 controls=controls,
                 stage1_schema=args.stage1_schema,
+                constrained_json=constrained_json,
             )
             for cname, case in cases.items()
         }
@@ -1951,6 +1979,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "model": args.model,
             "controls": controls,
             "stage1_schema": args.stage1_schema,
+            "constrained_json": constrained_json,
             "include_high_missed": args.include_high_missed,
             "use_response_format": use_rf,
             "summary": summarize_history_mode_isolation(per_case),
@@ -2013,6 +2042,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 stage1_effort=args.stage1_effort,
                 stage1_schema=args.stage1_schema,
                 preserve_history_thinking=preserve_hist,
+                constrained_json=constrained_json,
             )
             for cname, case in cases.items()
         }
@@ -2024,6 +2054,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "stage1_effort": args.stage1_effort,
             "stage1_schema": args.stage1_schema,
             "history_thinking": hist_flag_raw,
+            "constrained_json": constrained_json,
             "controls": controls,
             "use_response_format": use_rf,
             "summary": arm_totals,

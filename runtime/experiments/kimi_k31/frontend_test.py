@@ -227,6 +227,24 @@ class Checks(unittest.TestCase):
                         "chat_template_kwargs": {"enable_thinking": False, "preserve_history_thinking": bad},
                     },
                 )
+            with self.assertRaises(ValueError):
+                Prompt(
+                    tok,
+                    {
+                        "messages": messages,
+                        "chat_template_kwargs": {"enable_thinking": False, "constrained_json": bad},
+                    },
+                )
+
+        # constrained_json does not alter rendered prompt tokens.
+        off_const = Prompt(
+            tok,
+            {
+                "messages": messages,
+                "chat_template_kwargs": {"enable_thinking": False, "constrained_json": True},
+            },
+        )
+        self.assertEqual(off_const.ids, off_hid.ids)
 
     def setUp(self):
         with patch("pipeline.Stage", Worker):

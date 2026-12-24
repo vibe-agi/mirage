@@ -963,7 +963,7 @@ def test_workflow_common_pass_cost_and_cli_schema_flags(tmp_path):
     assert cross["runs"]["high"]["common_completion_tokens"] == 160
     assert cross["runs"]["off_short_evidence"]["common_completion_tokens"] == 16
 
-    # CLI build-stage1 passes --stage1-schema and --history-thinking cleanly.
+    # CLI build-stage1 passes --stage1-schema, --history-thinking, and --constrained-json cleanly.
     out = tmp_path / "stage1_short.json"
     rc = dec.main([
         "build-stage1",
@@ -971,10 +971,21 @@ def test_workflow_common_pass_cost_and_cli_schema_flags(tmp_path):
         "--stage1-effort", "off",
         "--stage1-schema", "short_evidence",
         "--history-thinking", "preserve",
+        "--constrained-json",
         "--out", str(out),
     ])
     assert rc == 0
     items = json.loads(out.read_text(encoding="utf-8"))
     req0 = items[0]["request"]
-    assert req0["chat_template_kwargs"] == {"enable_thinking": False, "preserve_history_thinking": True}
+    assert req0["chat_template_kwargs"] == {
+        "enable_thinking": False,
+        "preserve_history_thinking": True,
+        "constrained_json": True,
+    }
     assert "e" in req0["response_format"]["json_schema"]["schema"]["properties"]
+    with pytest.raises(ValueError, match="constrained_json"):
+        dec.build_stage1_decision_request(
+            asp.build_scenario_matrix()[0].request,
+            use_response_format=False,
+            constrained_json=True,
+        )
