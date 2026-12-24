@@ -24,7 +24,8 @@ _HEX_BYTES = frozenset((*range(0x30, 0x3A), *range(0x41, 0x47), *range(0x61, 0x6
 _SIMPLE_ESC_BYTES = frozenset(b'"\\/bfnrt')
 _ANNOTATION_KEYS = frozenset(("title", "description", "default", "examples", "$schema", "$comment", "$id"))
 _MAX_JSON_DEPTH = 16
-_MAX_TRAILING_WS = 1
+_SCALAR_TYPES = ("null", "boolean", "number", "string")
+_JSON_TYPES = (*_SCALAR_TYPES, "array", "object")
 
 # Valid RFC 3629 UTF-8 lead bytes -> (remaining continuation bytes, first-cont lo, first-cont hi).
 _UTF8_LEADS: dict[int, tuple[int, int, int]] = {}
@@ -59,7 +60,91 @@ class _BoolNode:
 @dataclass(frozen=True)
 class _NumberNode:
     integer: bool = False
-    enum_literals: tuple[bytes, ...] | None = None
+    # Numeric enum values in decimal form, independent of JSON spelling.
+    values: tuple[tuple[bool, bytes, int], ...] = ()
+
+    def matches(self, raw: bytes, *, final: bool) -> bool:
+        if not self.values and not self.integer:
+            return True
+        mantissa, exponent_mark, exponent = raw.lower().partition(b"e")
+        negative, digits, scale = _mantissa(mantissa)
+        exp_digits = exponent.lstrip(b"+-").lstrip(b"0")
+        exp_negative = exponent.startswith(b"-")
+        if self.integer:
+            if not digits or (not final and (not exponent_mark or not exp_negative)):
+                return True
+            if exp_negative:
+                # Appending digits can only increase a negative exponent's magnitude.
+                return scale >= 0 and not _at_least(exp_digits, scale + 1)
+            return _at_least(exp_digits, -scale)
+
+        for neg, target, power in self.values:
+            if target and neg != negative:
+                continue
+            if not final and not exponent_mark:
+                # The significand may grow, including more trailing zeroes.
+                if target.startswith(mantissa.lstrip(b"-").replace(b".", b"").lstrip(b"0")) or digits == target:
+                    return True
+                continue
+            if digits != target:
+                continue
+            if not digits:
+                return True
+            needed = power - scale
+            if needed and (exponent or final) and (needed < 0) != exp_negative:
+                continue
+            want = str(abs(needed)).encode()
+            if final:
+                if (exp_digits or b"0") == want:
+                    return True
+            elif want.startswith(exp_digits):
+                return True
+        return False
+
+
+def _at_least(digits: bytes, bound: int) -> bool:
+    if bound <= 0:
+        return True
+    want = str(bound).encode()
+    return (len(digits), digits) >= (len(want), want)
+
+
+def _mantissa(raw: bytes) -> tuple[bool, bytes, int]:
+    whole, _, frac = raw.lstrip(b"-").partition(b".")
+    body = (whole + frac).lstrip(b"0")
+    digits = body.rstrip(b"0")
+    return raw.startswith(b"-"), digits, len(body) - len(digits) - len(frac)
+
+
+# Sign, integer, fraction and exponent transitions for a JSON number.
+# A decimal can still become integral through an exponent.
+_NUM_END = (2, 3, 5, 8)
+_NUM_NEXT = (
+    {ord("-"): 1, ord("0"): 2, **dict.fromkeys(_NZ_DIGIT_BYTES, 3)},
+    {ord("0"): 2, **dict.fromkeys(_NZ_DIGIT_BYTES, 3)},
+    {ord("."): 4, **dict.fromkeys(b"Ee", 6)},
+    {ord("."): 4, **dict.fromkeys(b"Ee", 6), **dict.fromkeys(_DIGIT_BYTES, 3)},
+    dict.fromkeys(_DIGIT_BYTES, 5),
+    {**dict.fromkeys(b"Ee", 6), **dict.fromkeys(_DIGIT_BYTES, 5)},
+    {**dict.fromkeys(b"+-", 7), **dict.fromkeys(_DIGIT_BYTES, 8)},
+    dict.fromkeys(_DIGIT_BYTES, 8),
+    dict.fromkeys(_DIGIT_BYTES, 8),
+)
+
+
+def _num_step(node: _NumberNode, state: int, raw: bytes, b: int) -> tuple | None:
+    nxt = _NUM_NEXT[state].get(b)
+    if nxt is None:
+        return None
+    if node.integer or node.values:
+        raw += bytes((b,))
+        if not node.matches(raw, final=False):
+            return None
+    return ("num", node, nxt, raw)
+
+
+def _num_complete(leaf: tuple) -> bool:
+    return leaf[2] in _NUM_END and leaf[1].matches(leaf[3], final=True)
 
 
 @dataclass(frozen=True)
@@ -84,6 +169,13 @@ class _ObjectNode:
     additional: bool | int  # False, True (any), or schema_id
     min_props: int = 0
     max_props: int | None = None
+
+    def key_choices(self, seen: frozenset[str]):
+        if self.max_props is not None and len(self.required | seen) == self.max_props:
+            return self.required - seen
+        if self.additional is False:
+            return self.prop_map.keys() - seen
+        return None
 
 
 @dataclass(frozen=True)
@@ -111,6 +203,7 @@ class CompiledSchema:
             raise ValueError("json_schema must be a JSON object")
         self.nodes: list[Any] = []
         self.any_id = self._add(_AnyNode())
+        self.number_id = self._add(_NumberNode())
         self.open_obj_id = self._add(
             _ObjectNode(properties=(), prop_map={}, required=frozenset(), additional=True)
         )
@@ -154,6 +247,10 @@ class CompiledSchema:
             ids = tuple(self._compile(sub, depth=depth + 1) for sub in branches)
             return self._add(_UnionNode(ids, exclusive=(comb_key == "oneOf")))
 
+        if "type" in schema:
+            types = schema["type"] if isinstance(schema["type"], list) else [schema["type"]]
+            if not types or any(t not in (*_JSON_TYPES, "integer") for t in types) or len(set(types)) != len(types):
+                raise ValueError("invalid json_schema type")
         if "const" in schema:
             if keys - {"const", "type"}:
                 raise ValueError(f"unsupported keywords alongside const: {sorted(keys - {'const', 'type'})}")
@@ -173,7 +270,8 @@ class CompiledSchema:
                 max_len=schema.get("maxLength"),
             )
 
-        typ = schema.get("type")
+        # Without type, validation keywords restrict only their applicable types.
+        typ = schema.get("type", list(_JSON_TYPES))
         if isinstance(typ, list):
             if not typ or not all(isinstance(t, str) for t in typ):
                 raise ValueError("type array must contain type strings")
@@ -183,18 +281,6 @@ class CompiledSchema:
                 sub_ids.append(self._compile_single_type(sub_schema, t, depth=depth))
             return sub_ids[0] if len(sub_ids) == 1 else self._add(_UnionNode(tuple(sub_ids)))
 
-        if typ is None:
-            if "properties" in schema or "required" in schema or "additionalProperties" in schema:
-                typ = "object"
-            elif "items" in schema or "minItems" in schema or "maxItems" in schema:
-                typ = "array"
-            elif "minLength" in schema or "maxLength" in schema:
-                typ = "string"
-            else:
-                return self.any_id
-
-        if not isinstance(typ, str):
-            raise ValueError(f"invalid json_schema type: {typ!r}")
         return self._compile_single_type(schema, typ, depth=depth)
 
     def _compile_enum(
@@ -219,7 +305,7 @@ class CompiledSchema:
         strs: list[str] = []
         bools: list[bool] = []
         has_null = False
-        num_lits: list[bytes] = []
+        numbers = []
         for v in values:
             if v is None:
                 if allowed_types is None or "null" in allowed_types:
@@ -237,12 +323,12 @@ class CompiledSchema:
                 if isinstance(v, float) and not math.isfinite(v):
                     raise ValueError("enum number must be finite")
                 if allowed_types is None or (
-                    ("integer" in allowed_types and isinstance(v, int))
+                    ("integer" in allowed_types and (isinstance(v, int) or v.is_integer()))
                     or "number" in allowed_types
                 ):
-                    lit = json.dumps(v, allow_nan=False).encode("ascii")
-                    if lit not in num_lits:
-                        num_lits.append(lit)
+                    mantissa, _, power = json.dumps(v, allow_nan=False).encode("ascii").partition(b"e")
+                    negative, digits, scale = _mantissa(mantissa)
+                    numbers.append((negative, digits, scale + int(power or b"0")))
             else:
                 raise ValueError(f"unsupported non-scalar enum/const value: {type(v).__name__}")
 
@@ -253,8 +339,8 @@ class CompiledSchema:
             branch_ids.append(self._add(_BoolNode(tuple(bools))))
         if strs:
             branch_ids.append(self._add(_StringNode(min_len=min_l, max_len=max_l, enum_values=tuple(strs))))
-        if num_lits:
-            branch_ids.append(self._add(_NumberNode(integer=False, enum_literals=tuple(num_lits))))
+        if numbers:
+            branch_ids.append(self._add(_NumberNode(values=tuple(numbers))))
         if not branch_ids:
             raise ValueError("unsatisfiable enum/const constraint")
         return branch_ids[0] if len(branch_ids) == 1 else self._add(_UnionNode(tuple(branch_ids)))
@@ -363,39 +449,14 @@ class _JsonMachine:
     def initial_states(self) -> frozenset[Any]:
         return self._expand_value((), self.schema.root_id)
 
-    def _collect_accepting_stacks(self, states: frozenset[Any]) -> list[tuple[Any, ...]]:
-        """Return stacks of branches currently at a valid top-level accepting position."""
-        out: list[tuple[Any, ...]] = []
+    def is_accepting(self, states: frozenset[Any]) -> bool:
+        exits = set()
         for stack, leaf in states:
             if leaf[0] == "done":
-                out.append(stack)
-            elif leaf[0] == "num" and leaf[2] in (2, 3, 5, 8):
-                # Only top-level numbers (possibly wrapped only in oneOf frames) can end at EOF.
-                if all(f[0] == "oneof" for f in stack):
-                    out.append(stack)
-        return out
-
-    def is_accepting(self, states: frozenset[Any]) -> bool:
-        acc_stacks = self._collect_accepting_stacks(states)
-        if not acc_stacks:
-            return False
-        # Resolve any pending top-level oneOf guards (must match exactly 1 branch).
-        cur = set(acc_stacks)
-        while cur:
-            if () in cur:
                 return True
-            grouped: dict[tuple[tuple[Any, ...], int], set[int]] = {}
-            for st in cur:
-                if st[-1][0] != "oneof":
-                    continue
-                _, uid, bidx = st[-1]
-                grouped.setdefault((st[:-1], uid), set()).add(bidx)
-            nxt: set[tuple[Any, ...]] = set()
-            for (parent_st, _uid), matched in grouped.items():
-                if len(matched) == 1:
-                    nxt.add(parent_st)
-            cur = nxt
-        return False
+            if leaf[0] == "num" and _num_complete(leaf):
+                exits.update(self._finish_value_raw(stack))
+        return any(leaf[0] == "done" for _, leaf in self._resolve_oneof_exits(exits))
 
     def _expand_value(self, stack: tuple[Any, ...], node_id: int) -> frozenset[Any]:
         if len(stack) > _MAX_JSON_DEPTH * 2:
@@ -433,11 +494,18 @@ class _JsonMachine:
                 pending.append((stack, leaf[1], leaf[2]))
             else:
                 out.add((stack, leaf))
+        # Deeper guards can still add a match to an outer guard. Resolve
+        # all siblings together, including direct and nested alternatives.
         while pending:
+            depth = max(len(stack) for stack, _, _ in pending)
             grouped: dict[tuple[tuple[Any, ...], int], set[int]] = {}
+            waiting = []
             for pstack, uid, bidx in pending:
-                grouped.setdefault((pstack, uid), set()).add(bidx)
-            pending = []
+                if len(pstack) == depth:
+                    grouped.setdefault((pstack, uid), set()).add(bidx)
+                else:
+                    waiting.append((pstack, uid, bidx))
+            pending = waiting
             for (pstack, _uid), matched in grouped.items():
                 if len(matched) != 1:
                     continue
@@ -463,13 +531,7 @@ class _JsonMachine:
                 return {(stack, ("lit", b"false", 1))}
             if b == ord("n"):
                 return {(stack, ("lit", b"null", 1))}
-            if b == ord("-"):
-                return {(stack, ("num", False, 1))}
-            if b == ord("0"):
-                return {(stack, ("num", False, 2))}
-            if b in _NZ_DIGIT_BYTES:
-                return {(stack, ("num", False, 3))}
-            return set()
+            node = self.nodes[self.schema.number_id]
         if isinstance(node, _NullNode):
             return {(stack, ("lit", b"null", 1))} if b == ord("n") else set()
         if isinstance(node, _BoolNode):
@@ -480,22 +542,8 @@ class _JsonMachine:
                 out.add((stack, ("lit", b"false", 1)))
             return out
         if isinstance(node, _NumberNode):
-            if node.enum_literals is not None:
-                out = {
-                    (stack, ("lit", lit, 1))
-                    for lit in node.enum_literals
-                    if lit[0] == b and len(lit) > 1
-                }
-                if any(lit[0] == b and len(lit) == 1 for lit in node.enum_literals):
-                    out.update(self._finish_value_raw(stack))
-                return out
-            if b == ord("-"):
-                return {(stack, ("num", node.integer, 1))}
-            if b == ord("0"):
-                return {(stack, ("num", node.integer, 2))}
-            if b in _NZ_DIGIT_BYTES:
-                return {(stack, ("num", node.integer, 3))}
-            return set()
+            first = _num_step(node, 0, b"", b)
+            return {(stack, first)} if first else set()
         if isinstance(node, _StringNode):
             if b != ord('"'):
                 return set()
@@ -521,13 +569,9 @@ class _JsonMachine:
                 return {s[len(buf)] for s in mode[1] if len(s) > len(buf)}
             if mkind == "key":
                 obj: _ObjectNode = self.nodes[mode[1]]
-                if obj.additional is False:
-                    seen = mode[2]
-                    return {
-                        k[len(buf)]
-                        for k in obj.prop_map
-                        if k not in seen and len(k) > len(buf) and k.startswith(buf)
-                    }
+                keys = obj.key_choices(mode[2])
+                if keys is not None:
+                    return {k[len(buf)] for k in keys if len(k) > len(buf) and k.startswith(buf)}
             return None
 
         def char_utf16_first_hex(ch: str) -> str:
@@ -549,10 +593,9 @@ class _JsonMachine:
                     return set()
                 return {(stack, ("str", ("enum", kept), new_count, 0, 0, new_buf))}
             obj: _ObjectNode = self.nodes[mode[1]]
-            if obj.additional is False:
-                seen = mode[2]
-                if not any(k not in seen and k.startswith(new_buf) for k in obj.prop_map):
-                    return set()
+            keys = obj.key_choices(mode[2])
+            if keys is not None and not any(k.startswith(new_buf) for k in keys):
+                return set()
             return {(stack, ("str", mode, new_count, 0, 0, new_buf))}
 
         def can_start_char() -> bool:
@@ -595,6 +638,12 @@ class _JsonMachine:
                 hi_surr = esc_st[2]
                 rc = restricted_next_chars()
                 if len(hx) < 4:
+                    # Low surrogate prefixes require an outstanding high surrogate.
+                    low_prefix = hx_low[:2] in ("dc", "dd", "de", "df")
+                    if hi_surr is None and low_prefix:
+                        return set()
+                    if hi_surr is not None and (hx_low[0] != "d" or (len(hx) >= 2 and not low_prefix)):
+                        return set()
                     if rc is not None:
                         if hi_surr is None:
                             if not any(char_utf16_first_hex(ch).startswith(hx_low) for ch in rc):
@@ -641,7 +690,8 @@ class _JsonMachine:
                 return set(self._finish_value_raw(stack))
             obj_id, seen = mode[1], mode[2]
             obj = self.nodes[obj_id]
-            if buf in seen:
+            keys = obj.key_choices(seen)
+            if buf in seen or (keys is not None and buf not in keys):
                 return set()
             if buf in obj.prop_map:
                 val_id = obj.prop_map[buf]
@@ -694,50 +744,11 @@ class _JsonMachine:
                     else:
                         nxt.add((stack, ("lit", target, idx + 1)))
             elif tag == "num":
-                integer_only, sub = leaf[1], leaf[2]
-                if sub == 1:
-                    if b == ord("0"):
-                        nxt.add((stack, ("num", integer_only, 2)))
-                    elif b in _NZ_DIGIT_BYTES:
-                        nxt.add((stack, ("num", integer_only, 3)))
-                elif sub == 2:
-                    if not integer_only and b == ord("."):
-                        nxt.add((stack, ("num", integer_only, 4)))
-                    elif not integer_only and b in (ord("e"), ord("E")):
-                        nxt.add((stack, ("num", integer_only, 6)))
-                    else:
-                        num_finished_raw.update(self._finish_value_raw(stack))
-                elif sub == 3:
-                    if b in _DIGIT_BYTES:
-                        nxt.add((stack, ("num", integer_only, 3)))
-                    elif not integer_only and b == ord("."):
-                        nxt.add((stack, ("num", integer_only, 4)))
-                    elif not integer_only and b in (ord("e"), ord("E")):
-                        nxt.add((stack, ("num", integer_only, 6)))
-                    else:
-                        num_finished_raw.update(self._finish_value_raw(stack))
-                elif sub == 4:
-                    if b in _DIGIT_BYTES:
-                        nxt.add((stack, ("num", integer_only, 5)))
-                elif sub == 5:
-                    if b in _DIGIT_BYTES:
-                        nxt.add((stack, ("num", integer_only, 5)))
-                    elif b in (ord("e"), ord("E")):
-                        nxt.add((stack, ("num", integer_only, 6)))
-                    else:
-                        num_finished_raw.update(self._finish_value_raw(stack))
-                elif sub == 6:
-                    if b in (ord("+"), ord("-")):
-                        nxt.add((stack, ("num", integer_only, 7)))
-                    elif b in _DIGIT_BYTES:
-                        nxt.add((stack, ("num", integer_only, 8)))
-                elif sub == 7:
-                    if b in _DIGIT_BYTES:
-                        nxt.add((stack, ("num", integer_only, 8)))
-                elif sub == 8:
-                    if b in _DIGIT_BYTES:
-                        nxt.add((stack, ("num", integer_only, 8)))
-                    else:
+                more = _num_step(leaf[1], leaf[2], leaf[3], b)
+                if more:
+                    nxt.add((stack, more))
+                elif b in _WS_BYTES or b in b",]}":
+                    if _num_complete(leaf):
                         num_finished_raw.update(self._finish_value_raw(stack))
             elif tag == "ws_obj_first":
                 obj_id = leaf[1]
@@ -802,9 +813,8 @@ class _JsonMachine:
                     if arr.max_items is None or count < arr.max_items:
                         nxt.update(self._expand_value(stack + (("arr", arr_id, count + 1),), arr.item_id))
             elif tag == "done":
-                ws_used = leaf[1]
-                if b in _WS_BYTES and ws_used < _MAX_TRAILING_WS:
-                    nxt.add((stack, ("done", ws_used + 1)))
+                if b in _WS_BYTES:
+                    nxt.add((stack, leaf))
 
         resolved = self._resolve_oneof_exits(nxt)
         if num_finished_raw:
@@ -835,8 +845,6 @@ class _JsonMachine:
                 out.add(ord("f"))
             return out
         if isinstance(node, _NumberNode):
-            if node.enum_literals is not None:
-                return {lit[0] for lit in node.enum_literals}
             return {ord("-"), *_DIGIT_BYTES}
         if isinstance(node, _StringNode):
             return {ord('"')}
@@ -864,7 +872,7 @@ class _JsonMachine:
                     return ("plain_str", (mode[1], mode[2], count))
                 if mode[0] == "key":
                     obj: _ObjectNode = self.nodes[mode[1]]
-                    if obj.additional is not False:
+                    if obj.key_choices(mode[2]) is None:
                         return ("plain_str", (0, None, 0))
 
         ws_allowed = False
@@ -915,31 +923,14 @@ class _JsonMachine:
                 if arr.max_items is None or leaf[2] < arr.max_items:
                     non_ws_bytes.add(ord(","))
             elif tag == "done":
-                if leaf[1] < _MAX_TRAILING_WS:
-                    ws_allowed = True
+                ws_allowed = True
             elif tag == "lit":
                 exact_bytes.add(leaf[1][leaf[2]])
             elif tag == "num":
-                integer_only, sub = leaf[1], leaf[2]
-                if sub in (1, 4, 7):
-                    exact_bytes.update(_DIGIT_BYTES)
-                elif sub == 6:
-                    exact_bytes.update((*_DIGIT_BYTES, ord("+"), ord("-")))
-                else:
-                    if sub in (3, 5, 8):
-                        exact_bytes.update(_DIGIT_BYTES)
-                    if not integer_only and sub in (2, 3):
-                        exact_bytes.add(ord("."))
-                    if not integer_only and sub in (2, 3, 5):
-                        exact_bytes.update((ord("e"), ord("E")))
+                exact_bytes.update(_NUM_NEXT[leaf[2]])
+                if _num_complete(leaf):
                     ws_allowed = True
-                    parent = self._resolve_oneof_exits(set(self._finish_value_raw(stack)))
-                    if parent:
-                        pk, pv = self.hint_for_candidates(parent)
-                        if pk == "non_ws_bytes":
-                            non_ws_bytes.update(pv[1])
-                        elif pk == "exact_bytes":
-                            exact_bytes.update(pv)
+                    non_ws_bytes.update(b",]}")
             elif tag == "str":
                 _, mode, count, utf8_st, esc_st, buf = leaf
                 if utf8_st != 0:
@@ -961,10 +952,10 @@ class _JsonMachine:
                             exact_bytes.add(ord("\\"))
                 elif mode[0] == "key":
                     obj = self.nodes[mode[1]]
-                    if obj.additional is False:
-                        seen = mode[2]
-                        for k in obj.prop_map:
-                            if k not in seen and k.startswith(buf):
+                    keys = obj.key_choices(mode[2])
+                    if keys is not None:
+                        for k in keys:
+                            if k.startswith(buf):
                                 if len(k) == len(buf):
                                     exact_bytes.add(ord('"'))
                                 else:
@@ -1095,7 +1086,7 @@ class XTMLJsonConstraint:
       - "open_resp_1": expecting "response" + SEP.
       - "json":        inside <response>...</response>; exact JSON Schema NFA active.
       - "close_resp":  after JSON completed & CLOSE seen; expecting "response" + SEP.
-      - "close_msg_0": expecting CLOSE (or END/EOS).
+      - "close_msg_0": expecting CLOSE.
       - "close_msg_1": expecting "message" + SEP.
       - "close_end":   expecting END or EOS.
     """
@@ -1144,8 +1135,6 @@ class XTMLJsonConstraint:
             if self.machine.is_accepting(self.json_states):
                 if tok == CLOSE and CLOSE < vocab_len:
                     return ("close_resp", 0, self.json_states)
-                if tok in (END, EOS) and tok < vocab_len:
-                    return ("finished", 0, self.json_states)
             if 0 <= tok < self.vocab.num_text:
                 piece = self.vocab.pieces[tok]
                 if not piece:
@@ -1167,8 +1156,6 @@ class XTMLJsonConstraint:
         if phase == "close_msg_0":
             if tok == CLOSE and CLOSE < vocab_len:
                 return ("close_msg_1", 0, self.json_states)
-            if tok in (END, EOS) and tok < vocab_len:
-                return ("finished", 0, self.json_states)
             return None
 
         if phase == "close_msg_1":
@@ -1235,7 +1222,7 @@ class XTMLJsonConstraint:
         if phase == "close_resp":
             return ("allow", self._tag_candidates(b"response", self.tag_pos, SEP, vocab_len))
         if phase == "close_msg_0":
-            return ("allow", tuple(t for t in (CLOSE, END, EOS) if t < vocab_len))
+            return ("allow", (CLOSE,) if CLOSE < vocab_len else ())
         if phase == "close_msg_1":
             return ("allow", self._tag_candidates(b"message", self.tag_pos, SEP, vocab_len))
         if phase == "close_end":
@@ -1245,9 +1232,8 @@ class XTMLJsonConstraint:
 
         special_allowed: list[int] = []
         if self.machine.is_accepting(self.json_states):
-            for t in (CLOSE, END, EOS):
-                if t < vocab_len:
-                    special_allowed.append(t)
+            if CLOSE < vocab_len:
+                special_allowed.append(CLOSE)
 
         hint_kind, hint_val = self.machine.hint_for_candidates(self.json_states)
         if hint_kind == "plain_str":
@@ -1346,6 +1332,8 @@ class XTMLJsonConstraint:
             if not spec:
                 msg = f"constrained json_schema reached dead end in phase={self.phase!r}"
                 raise (on_dead_end(msg) if on_dead_end else RuntimeError(msg))
+            # Sampler breaks ties by token ID, not by prefix-index traversal.
+            spec = sorted(spec)
             if not sampler.temp:
                 return max(spec, key=logits.__getitem__)
             ranks = sorted(spec, key=logits.__getitem__, reverse=True)
@@ -1431,6 +1419,8 @@ def build_json_constraint(tokenizer: Any, request: dict[str, Any], prompt: Any) 
     choice = request.get("tool_choice")
     if choice == "required" or isinstance(choice, dict):
         raise ValueError("constrained json_schema cannot be combined with tool_choice=required")
+    if request.get("stop"):
+        raise ValueError("stop sequences can truncate constrained JSON")
     js = fmt.get("json_schema")
     if not isinstance(js, dict):
         raise ValueError("response_format.json_schema must be an object")

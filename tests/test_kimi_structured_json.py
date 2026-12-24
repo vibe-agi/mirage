@@ -671,3 +671,68 @@ def test_serve_engine_end_to_end_thinking_channel_prevents_empty_response_bug():
     assert "".join(reasoning_parts) == "delta missing->backup"
     validated = dec.validate_structured_decision("".join(content_parts), finish_reason=final_reason, tools=[])
     assert validated.ok is True and validated.status == "completed" and validated.answer == "73"
+
+
+@pytest.mark.parametrize(("schema", "doc", "valid"), [
+    ({"oneOf": [{"const": 1}, {"type": "integer"}]}, "1", False),
+    ({"oneOf": [{"const": 1}, {"type": "number"}]}, "1.0", False),
+    ({"oneOf": [{"type": "string"}, {"oneOf": [{"type": "string"}, {"type": "integer"}]}]}, '"a"', False),
+    ({"oneOf": [{"type": "number"}, {"oneOf": [{"type": "integer"}, {"type": "string"}]}]}, "1", False),
+    ({"type": "array", "items": {"oneOf": [{"type": "integer"}, {"enum": [2, 3]}]}}, "[2,4]", False),
+    ({"type": "integer"}, "100e-2", True),
+    ({"type": "integer"}, "1.50e1", True),
+    ({"type": "integer"}, "10.01", False),
+    ({"enum": [0, 1]}, "-0.0", True),
+    ({"type": "integer", "const": 2.0}, "2", True),
+    ({"type": "array", "items": {"enum": [0.2]}}, "[20e-2, 0.20]", True),
+    ({"type": "object"}, "{} \n\t", True),
+    ({"minProperties": 1}, "{}", False),
+    ({"minProperties": 1}, "null", True),
+    ({"minLength": 1}, "true", True),
+])
+def test_schema_value_semantics(schema, doc, valid):
+    machine = sj._JsonMachine(sj.CompiledSchema(schema))
+    states = machine.step_bytes(machine.initial_states(), doc.encode())
+    assert machine.is_accepting(states) is valid
+
+
+def test_mask_reserves_required_slots_and_rejects_impossible_prefixes():
+    for schema, good, bad in [
+        ({"type": "object", "maxProperties": 1, "required": ["x"]}, b'{"x":1}', b'{"z'),
+        ({"type": "object", "properties": {"x": {}, "z": {}}, "additionalProperties": False,
+          "maxProperties": 1, "required": ["x"]}, b'{"x":2}', b'{"z'),
+        ({"const": 42}, b"420e-1", b"421"),
+        ({"type": "integer"}, b"1.2e2", b"1.2e-"),
+        ({"type": "string"}, b'"\\uD800\\uDC00"', b'"\\udc'),
+        ({"type": "string"}, b'"\\uD83D\\uDE00"', b'"\\uD83D\\u3'),
+    ]:
+        machine = sj._JsonMachine(sj.CompiledSchema(schema))
+        assert not machine.step_bytes(machine.initial_states(), bad)
+        assert machine.is_accepting(machine.step_bytes(machine.initial_states(), good))
+
+
+def test_json_stop_does_not_hide_incomplete_output_or_skip_xtml_closing_tags():
+    tok = RichBpeTokenizer()
+    req = dict(chat_template_kwargs={"constrained_json": True}, stop=['"'],
+               response_format={"type": "json_schema", "json_schema": {"schema": {"type": "object"}}})
+    with pytest.raises(ValueError, match="stop"):
+        sj.build_json_constraint(tok, req, SimpleNamespace(thinking=False))
+    req.pop("stop")
+    c = sj.build_json_constraint(tok, req, SimpleNamespace(thinking=False))
+    size = _vocab_len_with_specials()
+    for seq in (tok.encode("{}"), [CLOSE, tok.tid(b"response"), SEP]):
+        for tid in seq:
+            c.advance(tid, size)
+        allowed = _assert_allowed_matches_bruteforce(c, tok, size)
+        assert CLOSE in allowed and not allowed.intersection((END, EOS))
+    for tid in [CLOSE, tok.tid(b"message"), SEP]:
+        c.advance(tid, size)
+    assert c.accepts(END, size)
+
+
+def test_masked_ties_use_native_token_id_order():
+    vocab = sj.VocabIndex([b"!", b"{", b" ", b"["])
+    c = sj.XTMLJsonConstraint(vocab, sj.CompiledSchema({}), thinking=False)
+    logits = array("f", [100, 2, 2, 2])
+    for req in ({"temperature": 0}, {"temperature": 1, "top_k": 1}):
+        assert c.choose(logits, kimi_serve.Sampler(req)) == 1
