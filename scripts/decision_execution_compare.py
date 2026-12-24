@@ -57,6 +57,8 @@ THINKING_BACKFILL_ARMS = (
 )
 
 STAGE1_SCHEMAS = ("standard", "short_evidence", "evidence")
+BATCH_SEMANTICS = ("default", "immediate", "staged_plan")
+_DEFERRED_PLAN_MAX_CHARS = 48
 
 HISTORY_MODE_ISOLATION_ARMS = (
     "high_history_visible",
@@ -112,22 +114,42 @@ EVIDENCE_DECISION_SCHEMA: dict[str, Any] = {
 }
 
 
-def _decision_prompt(key: str = "", length: str = "") -> str:
-    # Vary only the evidence field and its request. Keep the original success criteria verbatim.
+def _decision_prompt(key: str = "", length: str = "", batch_semantics: str = "default") -> str:
+    # Vary only the evidence field and batch-dependency wording. Keep completed criteria verbatim.
+    if batch_semantics not in BATCH_SEMANTICS:
+        raise ValueError(f"unsupported batch_semantics {batch_semantics!r}; expected one of {BATCH_SEMANTICS}")
     field = f'"{key}":string,' if key else ""
     instruction = (
         f'- First put a {length} token factual check of the latest observation or remaining prerequisite in "{key}".\n'
         if key else ""
     )
+    if batch_semantics == "default":
+        tail_schema = '"calls":[{"name":string,"arguments":{...}}]'
+        done_rule = '- If the task is already satisfied by existing evidence: set status="completed", put ONLY the exact final answer in answer, and set calls=[].\n'
+        act_rule = '- Otherwise: set status="action_required", answer=null, and list EVERY required next tool call in calls (include all parallel calls together when required).\n'
+    elif batch_semantics == "immediate":
+        tail_schema = '"calls":[{"name":string,"arguments":{...}}]'
+        done_rule = '- If the task is already satisfied by existing evidence: set status="completed", put ONLY the exact final answer in answer, and set calls=[].\n'
+        act_rule = (
+            '- Otherwise: set status="action_required", answer=null, and put ONLY the immediate next executable batch in calls: '
+            "include all independent calls that can run in parallel right now, and omit any later step that depends on a call's output or side effect.\n"
+        )
+    else:
+        tail_schema = '"calls":[{"name":string,"arguments":{...}}],"then":string|null'
+        done_rule = '- If the task is already satisfied by existing evidence: set status="completed", put ONLY the exact final answer in answer, set calls=[], and set then=null.\n'
+        act_rule = (
+            '- Otherwise: set status="action_required", answer=null, put ONLY the immediate next executable batch in calls '
+            '(include all independent parallel calls ready right now), and put any later step that depends on a call\'s output or side effect '
+            'in "then" (or null if none).\n'
+        )
     return (
         "[Structured Decision — Do NOT invoke tools in this message]\n"
         "Inspect the latest tool observations and the active user request. "
         "Output ONLY one compact raw JSON object matching the schema:\n"
-        f'{{{field}'
-        '"status":"completed"|"action_required","answer":string|null,"calls":[{"name":string,"arguments":{...}}]}\n'
+        f'{{{field}"status":"completed"|"action_required","answer":string|null,{tail_schema}}}\n'
         f"Rules:\n{instruction}"
-        '- If the task is already satisfied by existing evidence: set status="completed", put ONLY the exact final answer in answer, and set calls=[].\n'
-        '- Otherwise: set status="action_required", answer=null, and list EVERY required next tool call in calls (include all parallel calls together when required).\n'
+        f"{done_rule}"
+        f"{act_rule}"
         "Be concise."
     )
 
@@ -155,6 +177,7 @@ class ValidatedDecision:
     error_detail: str | None = None
     canonical_json: str = ""
     evidence: str | None = None
+    deferred_plan: str | None = None
 
 
 def _reject_constant(value: str) -> None:
@@ -218,14 +241,34 @@ def _validate_tool_arguments(arguments: Any, schema: dict[str, Any]) -> str | No
     return None
 
 
-def _stage1_schema_spec(stage1_schema: str) -> tuple[dict[str, Any], str, str | None]:
+def _stage1_schema_spec(
+    stage1_schema: str,
+    batch_semantics: str = "default",
+) -> tuple[dict[str, Any], str, str | None, str | None]:
+    if batch_semantics not in BATCH_SEMANTICS:
+        raise ValueError(f"unsupported batch_semantics {batch_semantics!r}; expected one of {BATCH_SEMANTICS}")
     if stage1_schema == "standard":
-        return DECISION_SCHEMA, STAGE1_DECISION_PROMPT, None
-    if stage1_schema == "short_evidence":
-        return SHORT_EVIDENCE_DECISION_SCHEMA, STAGE1_SHORT_EVIDENCE_PROMPT, "e"
-    if stage1_schema == "evidence":
-        return EVIDENCE_DECISION_SCHEMA, STAGE1_EVIDENCE_PROMPT, "evidence"
-    raise ValueError(f"unsupported stage1_schema {stage1_schema!r}; expected one of {STAGE1_SCHEMAS}")
+        base_schema, ev_key, ev_len = DECISION_SCHEMA, None, ""
+    elif stage1_schema == "short_evidence":
+        base_schema, ev_key, ev_len = SHORT_EVIDENCE_DECISION_SCHEMA, "e", "4-8"
+    elif stage1_schema == "evidence":
+        base_schema, ev_key, ev_len = EVIDENCE_DECISION_SCHEMA, "evidence", "15-30"
+    else:
+        raise ValueError(f"unsupported stage1_schema {stage1_schema!r}; expected one of {STAGE1_SCHEMAS}")
+
+    prompt = _decision_prompt(ev_key or "", ev_len, batch_semantics=batch_semantics)
+    if batch_semantics != "staged_plan":
+        return base_schema, prompt, ev_key, None
+
+    schema = copy.deepcopy(base_schema)
+    schema["required"] = [*schema["required"], "then"]
+    schema["properties"]["then"] = {
+        "anyOf": [
+            {"type": "string", "minLength": 1, "maxLength": _DEFERRED_PLAN_MAX_CHARS},
+            {"type": "null"},
+        ]
+    }
+    return schema, prompt, ev_key, "then"
 
 
 def validate_structured_decision(
@@ -235,9 +278,10 @@ def validate_structured_decision(
     tools: Sequence[dict[str, Any]],
     tool_calls_emitted: Sequence[Any] = (),
     stage1_schema: str = "standard",
+    batch_semantics: str = "default",
 ) -> ValidatedDecision:
     """Strictly parse and validate Stage-1 structured JSON decision against declared tool schemas."""
-    schema, _, ev_key = _stage1_schema_spec(stage1_schema)
+    schema, _, ev_key, defer_key = _stage1_schema_spec(stage1_schema, batch_semantics=batch_semantics)
     if finish_reason != "stop" or tool_calls_emitted:
         return ValidatedDecision(
             ok=False,
@@ -253,7 +297,11 @@ def validate_structured_decision(
     except (ValueError, TypeError, RecursionError) as exc:
         return ValidatedDecision(ok=False, error_kind="invalid_decision_json", error_detail=str(exc))
 
-    expected_keys = {"status", "answer", "calls"} if ev_key is None else {ev_key, "status", "answer", "calls"}
+    expected_keys = {"status", "answer", "calls"}
+    if ev_key is not None:
+        expected_keys.add(ev_key)
+    if defer_key is not None:
+        expected_keys.add(defer_key)
     if not isinstance(parsed, dict) or set(parsed) != expected_keys:
         return ValidatedDecision(
             ok=False,
@@ -273,6 +321,18 @@ def validate_structured_decision(
             )
         evidence_text = raw_ev.strip()
 
+    deferred_text: str | None = None
+    if defer_key is not None:
+        raw_def = parsed[defer_key]
+        if raw_def is not None:
+            if not isinstance(raw_def, str) or not raw_def.strip() or len(raw_def) > _DEFERRED_PLAN_MAX_CHARS:
+                return ValidatedDecision(
+                    ok=False,
+                    error_kind="invalid_decision_schema",
+                    error_detail=f"{defer_key!r} must be null or a nonempty string of at most {_DEFERRED_PLAN_MAX_CHARS} characters",
+                )
+            deferred_text = raw_def.strip()
+
     status = parsed["status"]
     answer = parsed["answer"]
     raw_calls = parsed["calls"]
@@ -280,11 +340,11 @@ def validate_structured_decision(
         return ValidatedDecision(ok=False, error_kind="invalid_decision_schema", error_detail="bad status or calls")
 
     if status == "completed":
-        if raw_calls or not isinstance(answer, str) or not answer.strip():
+        if raw_calls or not isinstance(answer, str) or not answer.strip() or deferred_text is not None:
             return ValidatedDecision(
                 ok=False,
                 error_kind="invalid_decision_schema",
-                error_detail="completed requires nonempty string answer and empty calls",
+                error_detail="completed requires nonempty string answer, empty calls, and null then",
             )
         clean = {"status": "completed", "answer": answer.strip(), "calls": []}
         return ValidatedDecision(
@@ -294,6 +354,7 @@ def validate_structured_decision(
             calls=[],
             canonical_json=json.dumps(clean, ensure_ascii=False, separators=(",", ":"), allow_nan=False),
             evidence=evidence_text,
+            deferred_plan=None,
         )
 
     # action_required
@@ -337,6 +398,7 @@ def validate_structured_decision(
         calls=validated_calls,
         canonical_json=json.dumps(clean, ensure_ascii=False, separators=(",", ":"), allow_nan=False),
         evidence=evidence_text,
+        deferred_plan=deferred_text,
     )
 
 
@@ -389,6 +451,7 @@ def build_stage1_decision_request(
     use_response_format: bool = True,
     stage1_effort: str | None = None,
     stage1_schema: str = "standard",
+    batch_semantics: str = "default",
     preserve_history_thinking: bool | None = None,
     constrained_json: bool = False,
     ephemeral_tail: bool = False,
@@ -396,7 +459,7 @@ def build_stage1_decision_request(
     """Build Stage-1 structured decision request preserving 100% intact history and sampling."""
     if constrained_json and not use_response_format:
         raise ValueError("constrained_json requires use_response_format=True")
-    schema_obj, prompt_text, _ = _stage1_schema_spec(stage1_schema)
+    schema_obj, prompt_text, _, _ = _stage1_schema_spec(stage1_schema, batch_semantics=batch_semantics)
     req = copy.deepcopy(base_request)
     req["messages"].append({"role": "user", "content": prompt_text})
     req["tool_choice"] = "none"
@@ -487,6 +550,7 @@ def _run_stage1(
     controls: dict[str, Any] | None = None,
     stage1_effort: str | None = None,
     stage1_schema: str = "standard",
+    batch_semantics: str = "default",
     preserve_history_thinking: bool | None = None,
     constrained_json: bool = False,
     ephemeral_tail: bool = False,
@@ -498,6 +562,7 @@ def _run_stage1(
             use_response_format=use_response_format,
             stage1_effort=stage1_effort,
             stage1_schema=stage1_schema,
+            batch_semantics=batch_semantics,
             preserve_history_thinking=preserve_history_thinking,
             constrained_json=constrained_json,
             ephemeral_tail=ephemeral_tail,
@@ -520,6 +585,7 @@ def _run_stage1(
             tools=base_request.get("tools") or [],
             tool_calls_emitted=emitted_calls,
             stage1_schema=stage1_schema,
+            batch_semantics=batch_semantics,
         )
         return {
             "validated": validated,
@@ -557,8 +623,10 @@ def run_scenario_abc(
     controls: dict[str, Any] | None = None,
     stage1_effort: str | None = None,
     stage1_schema: str = "standard",
+    batch_semantics: str = "default",
     preserve_history_thinking: bool | None = None,
     constrained_json: bool = False,
+    ephemeral_tail: bool = False,
 ) -> dict[str, Any]:
     """Run Stage 1 ONCE and execute Groups A, B, and C from the exact same decision."""
     controls = controls or {}
@@ -569,8 +637,10 @@ def run_scenario_abc(
         controls=controls,
         stage1_effort=stage1_effort,
         stage1_schema=stage1_schema,
+        batch_semantics=batch_semantics,
         preserve_history_thinking=preserve_history_thinking,
         constrained_json=constrained_json,
+        ephemeral_tail=ephemeral_tail,
     )
     decision: ValidatedDecision = s1["validated"]
 
@@ -589,6 +659,7 @@ def run_scenario_abc(
         "answer": decision.answer,
         "calls": decision.calls,
         "evidence": decision.evidence,
+        "deferred_plan": decision.deferred_plan,
         "passed": decision_passed,
         "failure_kind": d_failure,
         "error_detail": decision.error_detail,
@@ -923,6 +994,7 @@ def replay_workflow_abc(
     arms: Sequence[str] = EXECUTION_ARMS,
     stage1_effort: str | None = None,
     stage1_schema: str = "standard",
+    batch_semantics: str = "default",
     preserve_history_thinking: bool | None = None,
     constrained_json: bool = False,
     ephemeral_tail: bool = False,
@@ -966,6 +1038,7 @@ def replay_workflow_abc(
                     controls=controls,
                     stage1_effort=stage1_effort,
                     stage1_schema=stage1_schema,
+                    batch_semantics=batch_semantics,
                     preserve_history_thinking=preserve_history_thinking,
                     constrained_json=constrained_json,
                     ephemeral_tail=ephemeral_tail,
@@ -986,6 +1059,7 @@ def replay_workflow_abc(
                 "decision_calls": decision.calls,
                 "decision_answer": decision.answer,
                 "decision_evidence": decision.evidence,
+                "decision_deferred_plan": decision.deferred_plan,
                 "parallel_required": len(step) > 1,
                 "stage1_index": s1["index"],
                 "prompt_tokens": s1_pt,
@@ -1977,6 +2051,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     b.add_argument("--model", default="kimi-k3.1-pro")
     b.add_argument("--stage1-effort", choices=STAGE1_EFFORTS)
     b.add_argument("--stage1-schema", choices=STAGE1_SCHEMAS, default="standard")
+    b.add_argument("--batch-semantics", choices=BATCH_SEMANTICS, default="default")
     b.add_argument("--history-thinking", choices=("preserve", "hide"))
     b.add_argument("--constrained-json", action="store_true")
     b.add_argument("--ephemeral-tail", action="store_true")
@@ -1988,8 +2063,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     m.add_argument("--model", required=True)
     m.add_argument("--stage1-effort", choices=STAGE1_EFFORTS)
     m.add_argument("--stage1-schema", choices=STAGE1_SCHEMAS, default="standard")
+    m.add_argument("--batch-semantics", choices=BATCH_SEMANTICS, default="default")
     m.add_argument("--history-thinking", choices=("preserve", "hide"))
     m.add_argument("--constrained-json", action="store_true")
+    m.add_argument("--ephemeral-tail", action="store_true")
     m.add_argument("--draft", choices=("on", "off"))
     m.add_argument("--no-response-format", action="store_true")
     m.add_argument("--skip-raw", action="store_true")
@@ -2005,7 +2082,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         choices=(
             "unseen", "jobs1", "jobs3", "jobs8", "order", "transfer",
             "freshness", "parallel_history", "reasoning_continuity", "unseen_hard", "off_missed",
-            "holdout_realistic", "holdout_longctx",
+            "holdout_realistic", "holdout_longctx", "dep_discrimination",
         ),
     )
     w.add_argument(
@@ -2028,6 +2105,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         choices=STAGE1_SCHEMAS,
         default="standard",
         help="Stage-1 JSON decision schema: standard, short_evidence (4-8 tok 'e'), or evidence (15-30 tok 'evidence')",
+    )
+    w.add_argument(
+        "--batch-semantics",
+        choices=BATCH_SEMANTICS,
+        default="default",
+        help="tool batching rule: default (baseline), immediate (immediate independent batch only), or staged_plan (+ 'then' field)",
     )
     w.add_argument(
         "--history-thinking",
@@ -2088,7 +2171,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="emit offline summary of the 12 unseen realistic holdout workflows (categories, tool args, prompt sizes)",
     )
     ih.add_argument("--model", default="kimi-k3.1-pro-v2")
-    ih.add_argument("--suite", choices=("holdout_realistic", "holdout_longctx"), default="holdout_realistic")
+    ih.add_argument("--suite", choices=("holdout_realistic", "holdout_longctx", "dep_discrimination"), default="holdout_realistic")
     ih.add_argument("--out", type=Path)
 
     args = ap.parse_args(argv)
@@ -2106,6 +2189,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         cases = (
             hw.build_holdout_longctx_cases()
             if args.suite == "holdout_longctx"
+            else hw.build_dep_discrimination_cases()
+            if args.suite == "dep_discrimination"
             else hw.build_holdout_realistic_cases()
         )
         rows = []
@@ -2146,6 +2231,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     use_response_format=use_rf,
                     stage1_effort=args.stage1_effort,
                     stage1_schema=args.stage1_schema,
+                    batch_semantics=args.batch_semantics,
                     preserve_history_thinking=preserve_hist,
                     constrained_json=constrained_json,
                     ephemeral_tail=ephemeral_tail,
@@ -2178,8 +2264,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 controls=controls,
                 stage1_effort=args.stage1_effort,
                 stage1_schema=args.stage1_schema,
+                batch_semantics=args.batch_semantics,
                 preserve_history_thinking=preserve_hist,
                 constrained_json=constrained_json,
+                ephemeral_tail=ephemeral_tail,
             )
             for sc in scenarios
         ]
@@ -2188,8 +2276,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             "controls": controls,
             "stage1_effort": args.stage1_effort,
             "stage1_schema": args.stage1_schema,
+            "batch_semantics": args.batch_semantics,
             "history_thinking": hist_flag_raw,
             "constrained_json": constrained_json,
+            "ephemeral_tail": ephemeral_tail,
             "use_response_format": use_rf,
             "summary": summarize_abc_comparison(abc_rows, raw_rows=raw_rows),
             "raw_rows": raw_rows,
@@ -2257,6 +2347,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "off_missed": build_off_missed_cases,
             "holdout_realistic": hw.build_holdout_realistic_cases,
             "holdout_longctx": hw.build_holdout_longctx_cases,
+            "dep_discrimination": hw.build_dep_discrimination_cases,
         }
         if args.arms == "ephemeral_only":
             wf_arms: Sequence[str] = (EPHEMERAL_PLAN_ARM,)
@@ -2277,6 +2368,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 arms=wf_arms,
                 stage1_effort=args.stage1_effort,
                 stage1_schema=args.stage1_schema,
+                batch_semantics=args.batch_semantics,
                 preserve_history_thinking=preserve_hist,
                 constrained_json=constrained_json,
                 ephemeral_tail=ephemeral_tail,
@@ -2291,6 +2383,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "cache_mode": args.cache_mode,
             "stage1_effort": args.stage1_effort,
             "stage1_schema": args.stage1_schema,
+            "batch_semantics": args.batch_semantics,
             "history_thinking": hist_flag_raw,
             "constrained_json": constrained_json,
             "ephemeral_tail": ephemeral_tail,

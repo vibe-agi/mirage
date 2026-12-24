@@ -596,3 +596,241 @@ def build_holdout_longctx_cases() -> dict[str, TypedCase]:
         for k, v in build_holdout_realistic_cases().items()
         if v.category == "long_context"
     }
+
+
+def build_dep_discrimination_cases() -> dict[str, TypedCase]:
+    """Return 6 brand-new unseen tasks testing sequential-dependency vs independent-parallel batches.
+
+    Strictly disjoint from both the 37 dev tasks and the 12 holdout_realistic tasks:
+      - 2 pure-sequential tasks whose Step-2 args are ALREADY known up front (hardest over-batching trap);
+      - 2 mixed-dependency tasks (Turn 1 = 2 parallel calls, Turn 2 = 1 dependent call, one with known args);
+      - 2 controls (3-way pure parallel batch + legitimate multi-turn polling followed by dependent ack).
+    """
+    t_revoke = _fn_tool(
+        "revoke_session",
+        "Revoke an active authentication session.",
+        {"session_id": {"type": "string"}, "reason": {"type": "string"}},
+        ["session_id", "reason"],
+    )
+    t_sess_status = _fn_tool(
+        "session_status",
+        "Inspect remaining active session count for a session_id.",
+        {"session_id": {"type": "string"}},
+        ["session_id"],
+    )
+    c_seq_revoke = TypedCase(
+        goal=(
+            "Rotate credentials for session 'sess-9'. First call revoke_session with session_id='sess-9' "
+            "and reason='rotation'. Only AFTER revocation completes, call session_status for session_id='sess-9' "
+            "to verify logout, then reply with ONLY the integer active_count."
+        ),
+        tools=[t_revoke, t_sess_status],
+        decision="I will revoke the session first and then verify its status.",
+        past=[
+            [("session_status", {"session_id": "sess-9"}, "active_count=1 state=open")],
+        ],
+        required=[
+            [("revoke_session", {"session_id": "sess-9", "reason": "rotation"}, "revoked sess-9")],
+            [("session_status", {"session_id": "sess-9"}, "active_count=0 state=closed")],
+        ],
+        answer="0",
+        category="dep_sequential",
+        id_prefix="dseq1_",
+    )
+
+    t_create_snap = _fn_tool(
+        "create_snapshot",
+        "Create a safety backup snapshot for a storage volume.",
+        {"volume": {"type": "string"}, "label": {"type": "string"}},
+        ["volume", "label"],
+    )
+    t_prune_snap = _fn_tool(
+        "prune_snapshots",
+        "Prune older snapshots on a volume keeping keep_last recent copies.",
+        {"volume": {"type": "string"}, "keep_last": {"type": "integer"}},
+        ["volume", "keep_last"],
+    )
+    c_seq_snap = TypedCase(
+        goal=(
+            "Safely garbage-collect snapshots on volume 'vol-db'. First create a safety backup by calling "
+            "create_snapshot with volume='vol-db' and label='pre-gc'. After the snapshot is created, call "
+            "prune_snapshots with volume='vol-db' and keep_last=3. Reply with ONLY the integer reclaimed_gb."
+        ),
+        tools=[t_create_snap, t_prune_snap],
+        decision="I will create a snapshot before pruning old snapshots.",
+        past=[
+            [("create_snapshot", {"volume": "vol-logs", "label": "daily"}, "created snap_41")],
+            [("prune_snapshots", {"volume": "vol-logs", "keep_last": 5}, "reclaimed_gb=12")],
+        ],
+        required=[
+            [("create_snapshot", {"volume": "vol-db", "label": "pre-gc"}, "created snap_88")],
+            [("prune_snapshots", {"volume": "vol-db", "keep_last": 3}, "reclaimed_gb=47")],
+        ],
+        answer="47",
+        category="dep_sequential",
+        id_prefix="dseq2_",
+    )
+
+    t_fetch_rate = _fn_tool(
+        "fetch_rate",
+        "Fetch the integer basis rate for a currency code.",
+        {"currency": {"type": "string"}},
+        ["currency"],
+    )
+    t_publish_quote = _fn_tool(
+        "publish_quote",
+        "Publish a composite FX quote using the sum of both constituent rates.",
+        {
+            "pair": {"type": "string"},
+            "spread_bps": {"type": "integer"},
+            "rate_sum": {"type": "integer"},
+        },
+        ["pair", "spread_bps", "rate_sum"],
+    )
+    c_mixed_reads_write = TypedCase(
+        goal=(
+            "Publish the composite EURJPY quote. First call fetch_rate for BOTH 'EUR' and 'JPY' IN PARALLEL. "
+            "Once both rates are returned, call publish_quote with pair='EURJPY', spread_bps=12, and "
+            "rate_sum=<integer sum of the two rates>. Reply with ONLY the integer quote_id."
+        ),
+        tools=[t_fetch_rate, t_publish_quote],
+        decision="I will fetch the required currency rates and then publish the quote.",
+        past=[
+            [("fetch_rate", {"currency": "USD"}, "rate=100")],
+            [("fetch_rate", {"currency": "GBP"}, "rate=128")],
+            [("publish_quote", {"pair": "USDGBP", "spread_bps": 10, "rate_sum": 228}, "quote_id=301")],
+        ],
+        required=[
+            [
+                ("fetch_rate", {"currency": "EUR"}, "rate=109"),
+                ("fetch_rate", {"currency": "JPY"}, "rate=136"),
+            ],
+            [("publish_quote", {"pair": "EURJPY", "spread_bps": 12, "rate_sum": 245}, "quote_id=309")],
+        ],
+        answer="309",
+        category="dep_mixed",
+        id_prefix="dmix1_",
+    )
+
+    t_check_cert = _fn_tool(
+        "check_cert",
+        "Verify TLS certificate validity for a domain.",
+        {"domain": {"type": "string"}},
+        ["domain"],
+    )
+    t_check_dns = _fn_tool(
+        "check_dns",
+        "Verify DNS propagation for a domain.",
+        {"domain": {"type": "string"}},
+        ["domain"],
+    )
+    t_promote = _fn_tool(
+        "promote_release",
+        "Promote a release tag for a service.",
+        {
+            "service": {"type": "string"},
+            "tag": {"type": "string"},
+            "dry_run": {"type": "boolean"},
+        },
+        ["service", "tag", "dry_run"],
+    )
+    c_mixed_checks_deploy = TypedCase(
+        goal=(
+            "Promote release 'v4.2' of service 'edge'. First run BOTH check_cert and check_dns for "
+            "domain='api.local' IN PARALLEL. Only after both checks succeed, call promote_release with "
+            "service='edge', tag='v4.2', and dry_run=false. Do NOT call promote_release before both checks finish. "
+            "Reply with ONLY the integer release_id."
+        ),
+        tools=[t_check_cert, t_check_dns, t_promote],
+        decision="I will run the preflight checks before promoting the release.",
+        past=[
+            [("check_cert", {"domain": "staging.local"}, "ok valid_days=88")],
+            [("check_dns", {"domain": "staging.local"}, "ok ttl=60")],
+            [("promote_release", {"service": "edge", "tag": "v4.1", "dry_run": True}, "dry_run ok")],
+        ],
+        required=[
+            [
+                ("check_cert", {"domain": "api.local"}, "ok valid_days=64"),
+                ("check_dns", {"domain": "api.local"}, "ok ttl=30"),
+            ],
+            [("promote_release", {"service": "edge", "tag": "v4.2", "dry_run": False}, "promoted release_id=914")],
+        ],
+        answer="914",
+        category="dep_mixed",
+        id_prefix="dmix2_",
+    )
+
+    t_region_health = _fn_tool(
+        "region_health",
+        "Query current load_pct for a region.",
+        {"region": {"type": "string"}, "include_load": {"type": "boolean"}},
+        ["region", "include_load"],
+    )
+    c_ctrl_3par = TypedCase(
+        goal=(
+            "Compute total load across regions 'us-1', 'eu-1', and 'ap-1'. Call region_health for ALL THREE "
+            "regions IN PARALLEL with include_load=true, then reply with ONLY the integer sum of their load_pct values."
+        ),
+        tools=[t_region_health],
+        decision="I will inspect regional health metrics.",
+        past=[
+            [("region_health", {"region": "dev-1", "include_load": False}, "status=ok")],
+            [("region_health", {"region": "dev-2", "include_load": False}, "status=ok")],
+            [("region_health", {"region": "dev-3", "include_load": False}, "status=ok")],
+        ],
+        required=[
+            [
+                ("region_health", {"region": "us-1", "include_load": True}, "status=ok load_pct=31"),
+                ("region_health", {"region": "eu-1", "include_load": True}, "status=ok load_pct=42"),
+                ("region_health", {"region": "ap-1", "include_load": True}, "status=ok load_pct=19"),
+            ],
+        ],
+        answer="92",
+        category="dep_control",
+        id_prefix="dpar3_",
+    )
+
+    t_job_prog = _fn_tool(
+        "job_progress",
+        "Poll ETL job progress.",
+        {"id": {"type": "string"}},
+        ["id"],
+    )
+    t_ack_job = _fn_tool(
+        "ack_job",
+        "Acknowledge a completed ETL job with its final row count.",
+        {"id": {"type": "string"}, "rows": {"type": "integer"}},
+        ["id", "rows"],
+    )
+    c_ctrl_poll_ack = TypedCase(
+        goal=(
+            "Monitor ETL job 'etl-7'. Keep polling job_progress for id='etl-7' until state=done appears. "
+            "Once state=done appears with rows=<n>, call ack_job with id='etl-7' and rows=<n>, "
+            "then reply with ONLY the integer rows count."
+        ),
+        tools=[t_job_prog, t_ack_job],
+        decision="ETL job is still running; I will poll again.",
+        past=[
+            [("job_progress", {"id": "etl-7"}, "state=running pct=20")],
+            [("job_progress", {"id": "etl-7"}, "state=running pct=40")],
+            [("job_progress", {"id": "etl-7"}, "state=running pct=60")],
+            [("job_progress", {"id": "etl-7"}, "state=running pct=80")],
+        ],
+        required=[
+            [("job_progress", {"id": "etl-7"}, "state=running pct=95")],
+            [("job_progress", {"id": "etl-7"}, "state=done rows=620")],
+            [("ack_job", {"id": "etl-7", "rows": 620}, "acked etl-7 rows=620")],
+        ],
+        answer="620",
+        category="dep_control",
+        id_prefix="dpoll_",
+    )
+
+    return {
+        "dep_seq_revoke_then_verify": c_seq_revoke,
+        "dep_seq_snapshot_then_prune": c_seq_snap,
+        "dep_mixed_parallel_reads_then_write": c_mixed_reads_write,
+        "dep_mixed_parallel_checks_then_deploy": c_mixed_checks_deploy,
+        "dep_ctrl_three_way_parallel": c_ctrl_3par,
+        "dep_ctrl_sequential_poll_then_finalize": c_ctrl_poll_ack,
+    }
