@@ -28,10 +28,12 @@ from urllib.parse import urlsplit
 
 if __package__:
     from . import agent_state_protocols as asp
+    from . import holdout_workflows as hw
     from . import verify_inference as vi
     from . import verify_tool_history as vth
 else:
     import agent_state_protocols as asp
+    import holdout_workflows as hw
     import verify_inference as vi
     import verify_tool_history as vth
 
@@ -721,20 +723,205 @@ def _history_cache_key(messages: Sequence[dict[str, Any]]) -> str:
     return json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
+def _build_case_request(model: str, case: vth.Case | hw.TypedCase) -> dict[str, Any]:
+    if isinstance(case, hw.TypedCase):
+        return hw.build_typed_request(model, case)
+    base_req = vth.request(model, "plain", case)
+    if isinstance(case, asp.CrossTaskCase) and case.prior_conversation:
+        base_req["messages"] = [
+            base_req["messages"][0],
+            *copy.deepcopy(case.prior_conversation),
+            *base_req["messages"][1:],
+        ]
+    return base_req
+
+
 def _decision_passes_step(decision, case, step):
     if not decision.ok:
         return False
     if not step:
         return decision.status == "completed" and decision.answer == case.answer
+    if isinstance(case, hw.TypedCase):
+        expected = sorted(hw.canonical_typed_call_key(name, args) for name, args, _ in step)
+        got = sorted(hw.canonical_typed_call_key(name, args) for name, args in decision.calls)
+        return decision.status == "action_required" and got == expected
     expected = [[name, {case.tools[name][0]: value}] for name, value, _ in step]
     return (decision.status == "action_required"
             and sorted(map(json.dumps, decision.calls)) == sorted(map(json.dumps, expected)))
 
 
+def _match_step_results(
+    msg: dict[str, Any],
+    actions: Sequence[Sequence[Any]],
+    case: vth.Case | hw.TypedCase,
+    step: Sequence[Any],
+    seen: set[str],
+) -> list[dict[str, Any]] | None:
+    """Validate emitted tool calls against a step and return synthetic tool results on exact match."""
+    if isinstance(case, hw.TypedCase):
+        tool_schemas = {
+            t["function"]["name"]: t["function"].get("parameters", {})
+            for t in case.tools
+        }
+        pending_typed = {hw.canonical_typed_call_key(name, args): output for name, args, output in step}
+        if len(pending_typed) != len(step):
+            raise ValueError("ambiguous duplicate in expected typed tool batch")
+        results: list[dict[str, Any]] = []
+        used = set(seen)
+        for call, (name, args) in zip(msg.get("tool_calls") or [], actions):
+            cid = call.get("id")
+            if not isinstance(cid, str) or not cid or cid in used or name not in tool_schemas:
+                return None
+            if not isinstance(args, dict) or _validate_tool_arguments(args, tool_schemas[name]) is not None:
+                return None
+            key = hw.canonical_typed_call_key(name, args)
+            if key not in pending_typed:
+                return None
+            used.add(cid)
+            results.append({"role": "tool", "tool_call_id": cid, "content": pending_typed.pop(key)})
+        if pending_typed or len(results) != len(step):
+            return None
+        seen.update(used)
+        return results
+
+    pending = {(name, val): output for name, val, output in step}
+    results = []
+    used = set(seen)
+    for call, (name, args) in zip(msg.get("tool_calls") or [], actions):
+        cid = call.get("id")
+        if not isinstance(cid, str) or not cid or cid in used or name not in case.tools:
+            return None
+        arg_key = case.tools[name][0]
+        if not isinstance(args, dict) or set(args) != {arg_key} or not isinstance(args[arg_key], str):
+            return None
+        if (name, args[arg_key]) not in pending:
+            return None
+        used.add(cid)
+        results.append({"role": "tool", "tool_call_id": cid, "content": pending.pop((name, args[arg_key]))})
+    if pending or len(results) != len(step):
+        return None
+    seen.update(used)
+    return results
+
+
+def _aggregate_cache_metrics(turns_by_case: Sequence[Sequence[dict[str, Any]]]) -> dict[str, Any]:
+    """Aggregate prompt and KV prefix-cache hit metrics overall and specifically on Turn 2+."""
+    total_prompt = 0
+    total_cached = 0
+    have_all_cached = True
+    have_any_prompt = False
+
+    t2_prompt = 0
+    t2_cached = 0
+    t2_have_all_cached = True
+    t2_turns = 0
+
+    for case_turns in turns_by_case:
+        for idx, t in enumerate(case_turns):
+            pt = t.get("prompt_tokens") if "prompt_tokens" in t else t.get("input")
+            ct = t.get("cached_tokens") if "cached_tokens" in t else t.get("cached")
+            if type(pt) is not int or pt <= 0:
+                continue
+            have_any_prompt = True
+            total_prompt += pt
+            if type(ct) is int and ct >= 0:
+                total_cached += ct
+            else:
+                have_all_cached = False
+            if idx >= 1:
+                t2_turns += 1
+                t2_prompt += pt
+                if type(ct) is int and ct >= 0:
+                    t2_cached += ct
+                else:
+                    t2_have_all_cached = False
+
+    cached_out = total_cached if (have_any_prompt and have_all_cached) else None
+    t2_cached_out = t2_cached if (t2_turns > 0 and t2_have_all_cached) else None
+    return {
+        "total_prompt_tokens": total_prompt,
+        "total_cached_tokens": cached_out,
+        "total_uncached_prompt_tokens": (total_prompt - cached_out) if cached_out is not None else None,
+        "prefix_cache_hit_rate": (
+            round(cached_out / total_prompt, 4) if (cached_out is not None and total_prompt > 0) else None
+        ),
+        "turn2plus_turns": t2_turns,
+        "turn2plus_prompt_tokens": t2_prompt,
+        "turn2plus_cached_tokens": t2_cached_out,
+        "turn2plus_cache_hit_rate": (
+            round(t2_cached_out / t2_prompt, 4) if (t2_cached_out is not None and t2_prompt > 0) else None
+        ),
+    }
+
+
+def replay_raw_workflow_case(
+    post: Callable[[dict[str, Any]], dict[str, Any]],
+    model: str,
+    case: vth.Case | hw.TypedCase,
+    *,
+    controls: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run raw baseline multi-step replay for either a vth.Case or a multi-arg TypedCase."""
+    if not isinstance(case, hw.TypedCase):
+        return asp.replay_workflow_case(post, model, "raw", case, controls=controls)
+    controls = controls or {}
+    req = dict(hw.build_typed_request(model, case), **controls)
+    history = req["messages"]
+    seen = {c["id"] for m in history for c in m.get("tool_calls", [])}
+    seen.update(case.id_prefix + str(i) for i in range(sum(map(len, case.past))))
+    turns: list[dict[str, Any]] = []
+    for step in [*case.required, []]:
+        start = time.monotonic()
+        turn: dict[str, Any] = {"passed": False, "summary_chars": 0, "summary_skipped": False}
+        turns.append(turn)
+        try:
+            result = post(dict(req, messages=list(history)))
+            choice, usage = result["choices"][0], result["usage"]
+            msg = choice["message"]
+            actions = vi.canonical_call(msg)
+            finish = choice["finish_reason"]
+            turn.update(
+                input=usage["prompt_tokens"],
+                cached=usage.get("prompt_tokens_details", {}).get("cached_tokens"),
+                wall=round(time.monotonic() - start, 4),
+                generated=usage["completion_tokens"],
+                calls=actions,
+                text=msg.get("content") or "",
+                stop=finish,
+            )
+            if not step:
+                turn["passed"] = (
+                    not actions
+                    and finish == "stop"
+                    and isinstance(turn["text"], str)
+                    and turn["text"].strip() == case.answer
+                )
+                break
+            if finish != "tool_calls" or len(actions) != len(step):
+                break
+            results = _match_step_results(msg, actions, case, step, seen)
+            if results is None:
+                break
+            turn["passed"] = True
+            history.extend([msg, *results])
+        except (KeyError, ValueError, RuntimeError, IndexError, TypeError, OSError, http.client.HTTPException) as exc:
+            turn["error"] = f"{type(exc).__name__}: {exc}"
+            break
+    passed = all(t["passed"] for t in turns) and len(turns) == len(case.required) + 1
+    return {
+        "arm": "raw",
+        "wire_format": "user",
+        "turns": turns,
+        "passed": passed,
+        "diagnostic": None,
+        "cache": _aggregate_cache_metrics([turns]),
+    }
+
+
 def replay_workflow_abc(
     post: Callable[[dict[str, Any]], dict[str, Any]],
     model: str,
-    case: vth.Case,
+    case: vth.Case | hw.TypedCase,
     *,
     use_response_format: bool = True,
     controls: dict[str, Any] | None = None,
@@ -755,9 +942,7 @@ def replay_workflow_abc(
     for arm in arms:
         if arm not in valid_arms:
             raise ValueError(f"unknown execution arm: {arm!r}")
-    base_req = vth.request(model, "plain", case)
-    if isinstance(case, asp.CrossTaskCase) and case.prior_conversation:
-        base_req["messages"] = [base_req["messages"][0], *copy.deepcopy(case.prior_conversation), *base_req["messages"][1:]]
+    base_req = _build_case_request(model, case)
 
     stage1_cache: dict[str, dict[str, Any]] = {}
     arms_out: dict[str, dict[str, Any]] = {}
@@ -793,6 +978,8 @@ def replay_workflow_abc(
             decision: ValidatedDecision = s1["validated"]
             stage1_toks += s1["completion_tokens"]
             stage1_wall += s1["wall_s"]
+            s1_pt = s1.get("prompt_tokens")
+            s1_ct = s1.get("cached_tokens")
 
             turn: dict[str, Any] = {
                 "passed": False,
@@ -804,6 +991,11 @@ def replay_workflow_abc(
                 "decision_evidence": decision.evidence,
                 "parallel_required": len(step) > 1,
                 "stage1_index": s1["index"],
+                "prompt_tokens": s1_pt,
+                "cached_tokens": s1_ct,
+                "uncached_prompt_tokens": (
+                    (s1_pt - s1_ct) if (type(s1_pt) is int and type(s1_ct) is int) else None
+                ),
                 "stage1_tokens": s1["completion_tokens"],
                 "stage2_tokens": 0,
                 "execution_matches_decision": False,
@@ -873,20 +1065,8 @@ def replay_workflow_abc(
             if finish != "tool_calls" or len(actions) != len(step):
                 break
 
-            pending = {(name, val): output for name, val, output in step}
-            results = []
-            for call, (name, args) in zip(msg.get("tool_calls") or [], actions):
-                cid = call.get("id")
-                if not isinstance(cid, str) or not cid or cid in seen or name not in case.tools:
-                    break
-                arg_key = case.tools[name][0]
-                if not isinstance(args, dict) or set(args) != {arg_key} or not isinstance(args[arg_key], str):
-                    break
-                if (name, args[arg_key]) not in pending:
-                    break
-                seen.add(cid)
-                results.append({"role": "tool", "tool_call_id": cid, "content": pending.pop((name, args[arg_key]))})
-            if pending or len(results) != len(step):
+            results = _match_step_results(msg, actions, case, step, seen)
+            if results is None:
                 break
             turn["passed"] = True
             history.extend([msg, *results])
@@ -902,6 +1082,7 @@ def replay_workflow_abc(
             "stage2_wall_s": round(stage2_wall, 4),
             "total_wall_s": round(stage1_wall + stage2_wall, 4),
             "stage2_calls": stage2_calls,
+            "cache": _aggregate_cache_metrics([turns]),
         }
 
     return {"arms": arms_out, "unique_stage1_calls": len(stage1_cache)}
@@ -980,6 +1161,7 @@ def summarize_workflows(cases, results, raw, *, arms: Sequence[str] | None = Non
     raw_case_wall = {name: sum(t.get("wall", 0) for t in raw[name]["turns"]) for name in cases}
     raw_wall = sum(raw_case_wall.values())
     raw_total_tokens = sum(raw_case_tokens.values())
+    raw_cache = _aggregate_cache_metrics([raw[name]["turns"] for name in cases])
     terminal = [name for name, case in cases.items() if not case.required]
     baseline = {name: raw_case_tokens[name] for name in terminal}
     parallel = [(n, i) for n, case in cases.items() for i, step in enumerate(case.required) if len(step) > 1]
@@ -1033,6 +1215,8 @@ def summarize_workflows(cases, results, raw, *, arms: Sequence[str] | None = Non
                 ),
             },
             "gate": asp.evaluate_workflow_gate(raw, group),
+            "cache": _aggregate_cache_metrics([group[name]["turns"] for name in cases]),
+            "raw_cache": raw_cache,
             **{metric: sum(r[metric] for r in group.values()) for metric in (
                 "stage1_completion_tokens", "stage2_completion_tokens", "total_completion_tokens",
                 "stage1_wall_s", "stage2_wall_s", "total_wall_s", "stage2_calls",
@@ -1825,6 +2009,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         choices=(
             "unseen", "jobs1", "jobs3", "jobs8", "order", "transfer",
             "freshness", "parallel_history", "reasoning_continuity", "unseen_hard", "off_missed",
+            "holdout_realistic", "holdout_longctx",
         ),
     )
     w.add_argument(
@@ -1857,6 +2042,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--constrained-json",
         action="store_true",
         help="enable opt-in token-level JSON Schema constrained decoding on Stage-1 calls",
+    )
+    w.add_argument(
+        "--cache-mode",
+        choices=("cold", "warm"),
+        default="cold",
+        help="metadata tag distinguishing cold-reset runs vs warm multi-turn prefix-reuse runs",
     )
     w.add_argument("--draft", choices=("on", "off"))
     w.add_argument("--no-response-format", action="store_true")
@@ -1891,6 +2082,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     hi.add_argument("--key-file", type=Path)
     hi.add_argument("--out", type=Path)
 
+    ih = sub.add_parser(
+        "inspect-holdout",
+        help="emit offline summary of the 12 unseen realistic holdout workflows (categories, tool args, prompt sizes)",
+    )
+    ih.add_argument("--model", default="kimi-k3.1-pro-v2")
+    ih.add_argument("--suite", choices=("holdout_realistic", "holdout_longctx"), default="holdout_realistic")
+    ih.add_argument("--out", type=Path)
+
     args = ap.parse_args(argv)
     use_rf = not getattr(args, "no_response_format", False)
     constrained_json = bool(getattr(args, "constrained_json", False))
@@ -1900,6 +2099,38 @@ def main(argv: Sequence[str] | None = None) -> int:
     preserve_hist: bool | None = (
         True if hist_flag_raw == "preserve" else False if hist_flag_raw == "hide" else None
     )
+
+    if args.op == "inspect-holdout":
+        cases = (
+            hw.build_holdout_longctx_cases()
+            if args.suite == "holdout_longctx"
+            else hw.build_holdout_realistic_cases()
+        )
+        rows = []
+        for cname, case in cases.items():
+            req = hw.build_typed_request(args.model, case)
+            req_bytes = len(json.dumps(req["messages"], ensure_ascii=False).encode("utf-8"))
+            max_args = max(
+                len(t["function"]["parameters"].get("properties", {})) for t in case.tools
+            )
+            rows.append(
+                {
+                    "case_id": cname,
+                    "category": case.category,
+                    "past_turns": len(case.past),
+                    "required_steps": len(case.required),
+                    "has_parallel_step": any(len(s) > 1 for s in case.required),
+                    "num_tools": len(case.tools),
+                    "max_tool_params": max_args,
+                    "messages_utf8_bytes": req_bytes,
+                }
+            )
+        payload = json.dumps({"suite": args.suite, "count": len(rows), "cases": rows}, ensure_ascii=False, indent=2)
+        if args.out:
+            args.out.write_text(payload + "\n", encoding="utf-8")
+        else:
+            print(payload)
+        return 0
 
     if args.op == "build-stage1":
         scenarios = asp.build_scenario_matrix(model=args.model)
@@ -2021,6 +2252,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "reasoning_continuity": build_reasoning_continuity_cases,
             "unseen_hard": build_extended_unseen_cases,
             "off_missed": build_off_missed_cases,
+            "holdout_realistic": hw.build_holdout_realistic_cases,
+            "holdout_longctx": hw.build_holdout_longctx_cases,
         }
         if args.arms == "ephemeral_only":
             wf_arms: Sequence[str] = (EPHEMERAL_PLAN_ARM,)
@@ -2029,7 +2262,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             wf_arms = EXECUTION_ARMS
         cases = suite_map[args.suite]()
-        raw = {name: asp.replay_workflow_case(post, args.model, "raw", case, controls=controls)
+        raw = {name: replay_raw_workflow_case(post, args.model, case, controls=controls)
                for name, case in cases.items()}
         per_case = {
             cname: replay_workflow_abc(
@@ -2051,6 +2284,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "model": args.model,
             "suite": args.suite,
             "arms": list(wf_arms),
+            "cache_mode": args.cache_mode,
             "stage1_effort": args.stage1_effort,
             "stage1_schema": args.stage1_schema,
             "history_thinking": hist_flag_raw,
