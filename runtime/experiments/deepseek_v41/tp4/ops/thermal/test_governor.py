@@ -395,6 +395,21 @@ class Governor(unittest.TestCase):
         self.assertEqual(ctl.prepare_sample(5.0, 74.7, 68.0, power_w=None), 1.0)
         self.assertEqual(ctl.prepare_sample(5.0, 74.5, 68.0, power_w=20.0), 5.0)
 
+    def test_missing_gpu_temperature_shortens_the_full_sample_period(self):
+        ctl = gov.Controller()
+        self.assertEqual(ctl.prepare_sample(5.0, 72, None), 1.0)
+
+    def test_partial_sysfs_peek_wakes_even_if_remaining_zones_are_cool(self):
+        ctl = gov.Controller()
+        ctl.update(0.0, 72, 65)
+        now = [0.0]
+        woke = gov.watch_sleep(
+            ctl, 5.0, 0.0, read_thermal=lambda: {"board_c": 70, "zones_complete": False},
+            sleep_fn=lambda dt: now.__setitem__(0, now[0] + dt), mono_fn=lambda: now[0],
+        )
+        self.assertTrue(woke)
+        self.assertEqual(now[0], 0.5)
+
     def test_watch_sleep_breaks_5s_idle_blind_spot_on_cold_start_ramp(self):
         """Replays the 72.6 C / 18.39 W cold-idle start followed by a +3.6 C/s prefill ramp."""
         ctl = gov.Controller()

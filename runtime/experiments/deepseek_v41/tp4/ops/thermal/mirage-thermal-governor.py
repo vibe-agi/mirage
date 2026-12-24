@@ -65,7 +65,7 @@ class Controller:
         # early trim threshold. A transient sensor miss or sustained GPU power
         # draw also keeps polling at <= 1.0 s.
         if (self.cap < self.ceil or board is None or board >= self.tb - 6
-                or (gpu is not None and gpu >= self.tg - 5)
+                or gpu is None or gpu >= self.tg - 5
                 or (power_w is not None and power_w >= self.high_power_w)
                 or (self.last_board is not None and board - self.last_board >= 2)):
             seconds = min(seconds, 1.0)
@@ -269,7 +269,9 @@ def watch_sleep(ctl, interval, mono_start, *, watch_s=0.5, read_thermal=thermal_
         if deadline - after <= 0.05:
             return False
         peek = read_thermal()
-        if ctl.needs_early_wakeup(peek.get("board_c") if isinstance(peek, dict) else None, interval=interval):
+        if not isinstance(peek, dict) or peek.get("zones_complete") is False:
+            return True
+        if ctl.needs_early_wakeup(peek.get("board_c"), interval=interval):
             return True
 
 
