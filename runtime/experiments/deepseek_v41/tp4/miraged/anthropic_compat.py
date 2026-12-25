@@ -625,7 +625,7 @@ class OpenAIToAnthropicStreamAdapter:
         self._tool_slots: list[dict[str, Any]] = []
         self._tool_index_map: dict[int, int] = {}
         self._saw_tool_use = False
-        self._saw_done = False
+        self.incomplete_stream = False
         self._finish_reason: str | None = None
         self._usage: dict[str, int] = _openai_usage_to_anthropic(None)
         self.timings: dict[str, Any] | None = None
@@ -777,7 +777,6 @@ class OpenAIToAnthropicStreamAdapter:
             return out
         self._buf.clear()
         self._finish_reason = finish_reason
-        self._saw_done = True
         self._emit_finish(out)
         return out
 
@@ -787,17 +786,20 @@ class OpenAIToAnthropicStreamAdapter:
             self._handle_line(bytes(self._buf), out)
             self._buf.clear()
         if not self._finished:
-            if self._saw_done or self._finish_reason is not None:
-                self._emit_finish(out)
-            else:
-                # Upstream closed TCP mid-stream without [DONE] or finish_reason — surface an error
-                # instead of fabricating a false `end_turn` completion.
-                self._finished = True
-                self.stream_error = "upstream stream terminated unexpectedly"
-                self._close_active_block(out)
-                err_env = openai_error_to_anthropic(502, json.dumps({"error": {"message": self.stream_error}}))
-                out.append(_sse_event("error", err_env))
+            # A choice's finish_reason can precede the final usage chunk and [DONE].
+            self.incomplete_stream = True
+            self._emit_error(out, {"message": "upstream stream terminated unexpectedly: missing [DONE]"})
         return out
+
+    def _emit_error(self, out: list[bytes], error: Any) -> None:
+        err_env = openai_error_to_anthropic(502, json.dumps({"error": error}))
+        self.stream_error = str((err_env.get("error") or {}).get("message") or "upstream stream error")
+        self._finished = True
+        # Claude Code can execute a tool on content_block_stop, even before message_stop.
+        # An error must never commit the currently open call.
+        if not (self._active_block_type or "").startswith("tool:"):
+            self._close_active_block(out)
+        out.append(_sse_event("error", err_env))
 
     def _emit_finish(self, out: list[bytes]) -> None:
         if self._finished:
@@ -893,7 +895,6 @@ class OpenAIToAnthropicStreamAdapter:
         if not payload:
             return
         if payload == b"[DONE]":
-            self._saw_done = True
             self._emit_finish(out)
             return
         try:
@@ -903,12 +904,8 @@ class OpenAIToAnthropicStreamAdapter:
         if not isinstance(obj, dict):
             return
 
-        if obj.get("error"):
-            err_env = openai_error_to_anthropic(502, json.dumps(obj))
-            self.stream_error = str((err_env.get("error") or {}).get("message") or "upstream stream error")
-            self._finished = True
-            self._close_active_block(out)
-            out.append(_sse_event("error", err_env))
+        if obj.get("error") or obj.get("type") == "error":
+            self._emit_error(out, obj.get("error") or obj)
             return
 
         if obj.get("model") and not self._lock_model:

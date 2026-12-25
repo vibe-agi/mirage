@@ -2395,6 +2395,21 @@ def test_gateway_incomplete_sse_surfaces_error_and_records_upstream_error(tmp_pa
                 emit(
                     b'data: {"id":"c-2","model":"kimi-k3.1-pro-v2","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\n'
                 )
+            elif mode == "OAI_ERROR_TAIL":
+                emit(b'data: {"error":{"message":"explicit tail"}}')
+            elif mode == "ANTH_ERROR_BROKEN_HTTP":
+                emit(b'event: error\ndata: {"type":"error","error":{"message":"explicit before disconnect"}}\n\n')
+                self.close_connection = True  # No terminating HTTP chunk.
+                return
+            elif mode == "ANTH_NAMED_ERROR":
+                emit(msg_start + b'event: error\ndata: {"message":"local interruption"}\n\n')
+            elif mode in ("RESP_CANCELLED", "RESP_INCOMPLETE"):
+                status = mode[5:].lower()
+                emit(b'data: {"type":"response.output_text.delta","delta":"partial"}\n\n')
+                emit(b"data: " + json.dumps({
+                    "type": "response." + status,
+                    "response": {"status": status, "usage": {"input_tokens": 5, "output_tokens": 3}},
+                }).encode() + b"\n\n")
             elif mode == "RESP_MISSING_TERMINAL":
                 emit(
                     b'event: response.output_text.delta\n'
@@ -2547,6 +2562,7 @@ def test_gateway_incomplete_sse_surfaces_error_and_records_upstream_error(tmp_pa
         assert code == 200
         frames = _parse_sse_frames(raw)
         assert any(obj.get("type") == "message_stop" for _, obj in frames)
+        assert raw.endswith(b"\n\n")  # End the SSE frame even when the last data line lacks LF.
         assert not any(obj.get("type") == "error" for _, obj in frames)
         row = wait_latest(last_id)
         last_id = row["id"]
@@ -2623,6 +2639,33 @@ def test_gateway_incomplete_sse_surfaces_error_and_records_upstream_error(tmp_pa
         assert row["error_msg"] == "flat responses error"
         assert gw.incomplete_streams == 8
 
+        # Terminal cancellation/truncation is valid SSE, but not a learning example.
+        for mode, status in (("RESP_CANCELLED", "response_cancelled"), ("RESP_INCOMPLETE", "response_incomplete")):
+            _, _, raw = _post(
+                gw.listen_port, "/v1/responses",
+                {"model": "kimi-k3.1-pro-v2", "stream": True, "messages": [{"role": "user", "content": mode}]}, tok,
+            )
+            assert b"event: error" not in raw
+            row = wait_latest(last_id)
+            last_id = row["id"]
+            assert row["status"] == status and row["generated_tokens"] == 3
+            assert row["decode_tok_s"] is None and gw.incomplete_streams == 8
+
+        for mode, reason in (
+            ("ANTH_NAMED_ERROR", "local interruption"),
+            ("ANTH_ERROR_BROKEN_HTTP", "explicit before disconnect"),
+        ):
+            _, _, raw = _post(
+                gw.listen_port, "/v1/messages",
+                {"model": "kimi-k3.1-pro-v2", "stream": True, "max_tokens": 128,
+                 "messages": [{"role": "user", "content": mode}]}, tok,
+            )
+            assert raw.count(b"event: error") == 1
+            row = wait_latest(last_id)
+            last_id = row["id"]
+            assert row["error_msg"] == reason and row["status"] == "upstream_error"
+            assert gw.incomplete_streams == 8
+
         # 6. Translated /v1/messages (OpenAI upstream -> Anthropic SSE) premature EOF must also emit a single
         # error frame, record upstream_error, and increment incomplete_streams without duplicating error frames.
         daemon.models.save_recipe(
@@ -2651,6 +2694,19 @@ def test_gateway_incomplete_sse_surfaces_error_and_records_upstream_error(tmp_pa
         assert "terminated unexpectedly" in (row["error_msg"] or "")
         assert row["decode_tok_s"] is None
         assert gw.incomplete_streams == 9
+        last_id = row["id"]
+        for mode, reason, count in (("OAI_FINISH_MISSING_DONE", "missing [DONE]", 10),
+                                    ("OAI_ERROR_TAIL", "explicit tail", 10)):
+            _, _, raw = _post(
+                gw.listen_port, "/v1/messages",
+                {"model": "kimi-k3.1-pro-v2", "stream": True, "max_tokens": 128,
+                 "messages": [{"role": "user", "content": mode}]}, tok,
+            )
+            assert raw.count(b"event: error") == 1 and b"event: message_stop" not in raw
+            row = wait_latest(last_id)
+            last_id = row["id"]
+            assert row["status"] == "upstream_error" and reason in row["error_msg"]
+            assert gw.incomplete_streams == count
         assert len(completed_callbacks) == 1
     finally:
         gw_srv.shutdown()
@@ -2658,3 +2714,21 @@ def test_gateway_incomplete_sse_surfaces_error_and_records_upstream_error(tmp_pa
         up_srv.shutdown()
         up_srv.server_close()
         daemon.close()
+
+
+def test_translated_error_does_not_commit_an_open_tool():
+    # A parseable argument fragment is not an instruction to execute yet.
+    call = {"index": 0, "id": "call_1", "function": {"name": "read_file", "arguments": '{"path":"one.txt"}'}}
+    delta = b"data: " + json.dumps({"choices": [{"delta": {"tool_calls": [call]}}]}).encode() + b"\n\n"
+    finish = b'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}\n\n'
+    for ending in (b"", finish, b'data: {"error":{"message":"aborted"}}\n\n', finish + b"data: [DONE]\n\n"):
+        adapter = OpenAIToAnthropicStreamAdapter(req_model="ergo")
+        events = b"".join(adapter.feed(delta + ending) + adapter.finalize())
+        assert events.count(b"event: content_block_start") == 1
+        if b"[DONE]" in ending:
+            assert events.count(b"event: content_block_stop") == events.count(b"event: message_stop") == 1
+            assert b"event: error" not in events
+        else:
+            assert b"event: content_block_stop" not in events
+            assert b"event: message_stop" not in events
+            assert events.count(b"event: error") == 1

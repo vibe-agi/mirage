@@ -297,9 +297,9 @@ class _StreamMetricsTracker:
         self.response_sequence = 0
         self.saw_done: bool = False
         self.saw_message_stop: bool = False
-        self.saw_response_terminal: bool = False
+        self.response_terminal: str | None = None
         self._ended_with_blank: bool = True
-        self._ended_without_newline: bool = False
+        self._error_event = False
         self.stream_error: str | None = None
 
     def _append_text(self, text: Any) -> None:
@@ -338,20 +338,17 @@ class _StreamMetricsTracker:
             raw_line = bytes(self._buf[:idx + 1])
             del self._buf[: idx + 1]
             self._ended_with_blank = not raw_line.strip()
-            self._ended_without_newline = False
             out.extend(self._handle_line(raw_line))
             if self.loop_guard_reason and self._ended_with_blank:
                 self._buf.clear()
                 return bytes(out)
 
     def finalize(self) -> bytes:
-        tail = bytes(self._buf)
-        self._buf.clear()
-        if not tail:
-            return b""
-        self._ended_with_blank = not tail.strip()
-        self._ended_without_newline = not tail.endswith(b"\n")
-        return self._handle_line(tail)
+        # Dispatch the last event to downstream SSE readers even when EOF
+        # replaced the final line ending or the blank frame separator.
+        if self._buf:
+            return self.feed(b"\n\n")
+        return b"" if self._ended_with_blank else self.feed(b"\n")
 
     def incomplete_reason(self) -> str | None:
         """Return an error reason if an inference SSE stream reached EOF without its protocol terminator."""
@@ -360,7 +357,7 @@ class _StreamMetricsTracker:
         if self.endpoint == "/v1/messages":
             return None if self.saw_message_stop else "upstream stream incomplete: missing message_stop"
         if self.endpoint == "/v1/responses":
-            return None if self.saw_response_terminal else "upstream stream incomplete: missing response terminal event"
+            return None if self.response_terminal else "upstream stream incomplete: missing response terminal event"
         if self.endpoint in ("/v1/chat/completions", "/v1/completions"):
             return None if self.saw_done else "upstream stream incomplete: missing [DONE]"
         return None
@@ -372,7 +369,11 @@ class _StreamMetricsTracker:
 
     def _handle_line(self, raw_line: bytes) -> bytes:
         line = raw_line.strip()
-        if not line or not line.startswith(b"data:"):
+        if not line:
+            self._error_event = False
+        elif line.startswith(b"event:"):
+            self._error_event = line[6:].strip() == b"error"
+        if not line.startswith(b"data:"):
             return raw_line
         payload = line[5:].strip()
         if not payload or payload == b"[DONE]":
@@ -398,7 +399,7 @@ class _StreamMetricsTracker:
             self.model = str(obj["model"])
 
         # Detect in-stream upstream errors (OpenAI or Anthropic SSE).
-        if obj.get("type") == "error" or (isinstance(obj.get("error"), dict) and not obj.get("choices")):
+        if self._error_event or obj.get("type") == "error" or (isinstance(obj.get("error"), dict) and not obj.get("choices")):
             err_obj = obj.get("error")
             if isinstance(err_obj, dict):
                 self.stream_error = str(err_obj.get("message") or err_obj.get("type") or "stream error")[:200]
@@ -480,7 +481,7 @@ class _StreamMetricsTracker:
             "response.failed",
             "response.cancelled",
         ):
-            self.saw_response_terminal = True
+            self.response_terminal = ev_type
             resp = obj.get("response") or {}
             if isinstance(resp, dict):
                 if resp.get("model"):
@@ -1548,10 +1549,13 @@ def make_gateway_server(
                             next_progress = last_write + STREAM_PROGRESS_S
 
                     def _emit_sse_error(http_code: int, message: str, *, oai_type: str, resp_code: str) -> None:
-                        prefix = b""
-                        if not tracker._ended_with_blank:
-                            prefix = b"\n\n" if tracker._ended_without_newline else b"\n"
-                        if translate_anthropic or endpoint.startswith("/v1/messages"):
+                        nonlocal err_msg
+                        prefix = b"" if tracker._ended_with_blank else b"\n"
+                        # A broken HTTP trailer cannot revoke an SSE terminal event.
+                        if tracker.stream_error or (is_inference and tracker.incomplete_reason() is None):
+                            err_msg = tracker.stream_error or err_msg
+                            ev = prefix
+                        elif translate_anthropic or endpoint.startswith("/v1/messages"):
                             env = openai_error_to_anthropic(http_code, json.dumps({"error": {"message": message}}))
                             ev = prefix + b"event: error\ndata: " + json.dumps(env, separators=(",", ":")).encode("utf-8") + b"\n\n"
                         elif endpoint == "/v1/responses":
@@ -1685,13 +1689,12 @@ def make_gateway_server(
                                 break
                             self.wfile.flush()
                         if status_str == "ok" and not loop_guard_reason:
-                            had_adapter_err = bool(adapter.stream_error) if adapter is not None else False
                             if adapter is not None:
                                 for ev in adapter.finalize():
                                     _write_chunk(tracker.feed(ev))
                                 self.wfile.flush()
                             _write_chunk(tracker.finalize())
-                            if adapter is not None and not had_adapter_err and adapter.stream_error:
+                            if adapter is not None and adapter.incomplete_stream:
                                 with gw._lock:
                                     gw.incomplete_streams += 1
                                 sys.stderr.write(
@@ -1743,6 +1746,9 @@ def make_gateway_server(
                             if s_err:
                                 status_str = "upstream_error"
                                 err_msg = s_err[:200]
+                        if status_str == "ok" and tracker.response_terminal in ("response.incomplete", "response.cancelled"):
+                            # Valid terminal events, but neither is a completed answer for learning.
+                            status_str = tracker.response_terminal.replace(".", "_")
                         if loop_guard_reason:
                             status_str = "loop_guard"
                             err_msg = (f"loop_guard:{loop_guard_reason} chunks={tracker._delta_chunks} "
