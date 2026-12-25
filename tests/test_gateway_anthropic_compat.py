@@ -1396,11 +1396,17 @@ def test_gateway_inactive_model_404_echo_alias_and_sse_keepalive(tmp_path: Path,
         assert "event: message_start" in txt5 and "event: message_stop" in txt5
 
         # TCP FIN after a complete request leaves the response direction open.
-        for mode in ("FAST_JSON", "SLOW_JSON"):
+        for mode, headers in (
+            ("FAST_JSON", {}),
+            ("SLOW_JSON", {}),
+            ("SLOW_JSON", {"X-Mirage-Cancel-On-Fin": "0"}),
+            ("SLOW_JSON", {"X-Mirage-Cancel-On-Fin": "1", "x-mirage-cancel-on-fin": "1"}),
+            ("SLOW_JSON", {"X-Mirage-Cancel-On-Fin": "1\xa0"}),  # NBSP is not HTTP whitespace.
+        ):
             conn = http.client.HTTPConnection("127.0.0.1", gw.listen_port, timeout=3)
             body = {"model": "ergo", "messages": [{"role": "user", "content": mode}]}
             conn.request("POST", "/v1/messages", json.dumps(body),
-                         {"Content-Type": "application/json", "x-api-key": tok})
+                         {"Content-Type": "application/json", "x-api-key": tok, **headers})
             conn.sock.shutdown(socket.SHUT_WR)
             reply = conn.getresponse()
             assert reply.status == 200 and json.load(reply)["content"][0]["text"] == "hi"
@@ -1444,14 +1450,18 @@ def test_gateway_inactive_model_404_echo_alias_and_sse_keepalive(tmp_path: Path,
 
         # A client can explicitly relinquish half-close response delivery.
         # Keep the read end open so no reset or failed keepalive masks a lost FIN.
-        for mode, stream in (("WAIT_HEADERS", False), ("WAIT_BODY", False),
-                             ("WAIT_HEADERS", True), ("WAIT_SSE", True)):
+        for mode, stream, value in (
+            ("WAIT_HEADERS", False, " 1 "),
+            ("WAIT_BODY", False, "\t1\t"),
+            ("WAIT_HEADERS", True, "1"),
+            ("WAIT_SSE", True, "1"),
+        ):
             waiting.clear()
             upstream_closed.clear()
             body = {"model": "ergo", "stream": stream, "messages": [{"role": "user", "content": mode}]}
             with closing(http.client.HTTPConnection("127.0.0.1", gw.listen_port, timeout=5)) as conn:
                 conn.request("POST", "/v1/messages", json.dumps(body),
-                             {"Content-Type": "application/json", "x-api-key": tok, "X-Mirage-Cancel-On-Fin": "1"})
+                             {"Content-Type": "application/json", "x-api-key": tok, "X-Mirage-Cancel-On-Fin": value})
                 assert waiting.wait(2) and gw.list_in_flight()
                 conn.sock.shutdown(socket.SHUT_WR)
                 assert upstream_closed.wait(2), mode

@@ -1249,7 +1249,8 @@ def make_gateway_server(
                     body_bytes = json.dumps(req_json, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
             is_inference = is_model_endpoint and not counting
-            cancel_on_fin = is_inference and self.headers.get_all("X-Mirage-Cancel-On-Fin") == ["1"]
+            fin_values = self.headers.get_all("X-Mirage-Cancel-On-Fin", ())
+            cancel_on_fin = is_inference and len(fin_values) == 1 and fin_values[0].strip(" \t") == "1"
             claude_session = self.headers.get("X-Claude-Code-Session-Id") if endpoint == "/v1/messages" else None
             matched_loop_retry = bool(
                 _LOOP_GUARD_ENABLED and is_inference and claude_session
