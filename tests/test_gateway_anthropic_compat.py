@@ -2315,3 +2315,346 @@ def test_dsv41_generation_config_and_repetition_guard(tmp_path: Path):
         up_srv.shutdown()
         up_srv.server_close()
         daemon.close()
+
+
+def test_gateway_incomplete_sse_surfaces_error_and_records_upstream_error(tmp_path: Path):
+    """Incomplete HTTP 200 SSE streams reaching EOF without protocol terminators must NOT be recorded as ok."""
+    completed_callbacks: list[dict[str, Any]] = []
+
+    class IncompleteSSEUpstream(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            body = json.loads((self.rfile.read(length) if length else b"{}").decode("utf-8"))
+            mode = str((body.get("messages") or [{}])[-1].get("content") or "")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+            def emit(raw: bytes) -> None:
+                if not raw:
+                    return
+                self.wfile.write(f"{len(raw):x}\r\n".encode("ascii") + raw + b"\r\n")
+                self.wfile.flush()
+
+            msg_start = (
+                b'event: message_start\n'
+                b'data: {"type":"message_start","message":{"id":"msg_inc","type":"message","role":"assistant",'
+                b'"model":"kimi-k3.1-pro-v2","content":[],"stop_reason":null,"stop_sequence":null,'
+                b'"usage":{"input_tokens":55,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0}}}\n\n'
+            )
+            block_start = (
+                b'event: content_block_start\n'
+                b'data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}\n\n'
+            )
+            block_delta = (
+                b'event: content_block_delta\n'
+                b'data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Synthetic start. "}}\n\n'
+            )
+
+            if mode == "ANTH_CLOSED_MID_THINKING":
+                # Reproduces exact Claude 2.1.348 console_closed-01.body: clean chunked EOF with no message_stop.
+                emit(msg_start + block_start + block_delta)
+            elif mode == "ANTH_DELTA_NO_STOP":
+                # Even message_delta(stop_reason=max_tokens) without message_stop is incomplete!
+                emit(
+                    msg_start + block_start + block_delta
+                    + b'event: message_delta\n'
+                    b'data: {"type":"message_delta","delta":{"stop_reason":"max_tokens","stop_sequence":null},"usage":{"output_tokens":12}}\n\n'
+                )
+            elif mode == "ANTH_PING_ONLY":
+                emit(b'event: ping\ndata: {"type":"ping"}\n\n')
+            elif mode == "ANTH_EMPTY":
+                pass
+            elif mode == "ANTH_MID_LINE_TRUNC":
+                emit(msg_start + b'event: content_block_delta\ndata: {"type":"content_block_delta","index":0')
+            elif mode == "ANTH_STOP_NO_TRAIL_NL":
+                emit(
+                    msg_start + block_start + block_delta
+                    + b'event: message_delta\n'
+                    b'data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":7}}\n\n'
+                    + b'event: message_stop\ndata: {"type":"message_stop"}'
+                )
+            elif mode == "ANTH_UPSTREAM_ERROR":
+                # Explicit upstream SSE error must stay single error event (no duplicate error emitted by gateway).
+                emit(
+                    msg_start + block_start + block_delta
+                    + b'event: error\ndata: {"type":"error","error":{"type":"api_error","message":"Local fixture interruption."}}\n\n'
+                )
+            elif mode == "OAI_MISSING_DONE":
+                emit(
+                    b'data: {"id":"c-1","model":"kimi-k3.1-pro-v2","choices":[{"index":0,"delta":{"content":"partial"},"finish_reason":null}]}\n\n'
+                )
+            elif mode == "OAI_FINISH_MISSING_DONE":
+                emit(
+                    b'data: {"id":"c-2","model":"kimi-k3.1-pro-v2","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\n'
+                )
+            elif mode == "RESP_MISSING_TERMINAL":
+                emit(
+                    b'event: response.output_text.delta\n'
+                    b'data: {"type":"response.output_text.delta","sequence_number":3,"delta":"partial"}\n\n'
+                )
+            elif mode == "RESP_FAILED":
+                emit(
+                    b'event: response.failed\n'
+                    b'data: {"type":"response.failed","sequence_number":4,"response":{"id":"r1","error":{"code":"server_error","message":"upstream failed"}}}\n\n'
+                )
+            elif mode == "RESP_FLAT_ERROR":
+                emit(
+                    b'event: error\n'
+                    b'data: {"type":"error","code":"server_error","message":"flat responses error","param":null,"sequence_number":5}\n\n'
+                )
+
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+
+    up_srv = ThreadingHTTPServer(("127.0.0.1", 0), IncompleteSSEUpstream)
+    threading.Thread(target=up_srv.serve_forever, daemon=True).start()
+    up_addr = f"127.0.0.1:{up_srv.server_address[1]}"
+
+    cluster = load_cluster(str(CLUSTER_JSON))
+    daemon = MirageDaemon(
+        cluster=cluster,
+        db_path=str(tmp_path / "miraged.db"),
+        log_dir=str(tmp_path / "logs"),
+        collect=False,
+        control_enabled=True,
+        start_background=False,
+    )
+    orig_complete = daemon.on_gateway_request_complete
+
+    def _spy_complete(**kwargs: Any) -> None:
+        completed_callbacks.append(kwargs)
+        orig_complete(**kwargs)
+
+    daemon.on_gateway_request_complete = _spy_complete  # type: ignore[method-assign]
+    gw_srv, gw = make_gateway_server(daemon, "127.0.0.1", 0, upstream=up_addr, upstream_key=UPSTREAM_KEY)
+    threading.Thread(target=gw_srv.serve_forever, daemon=True).start()
+    try:
+        daemon.models.register_artifact(
+            artifact_id="art-kimi-sse",
+            kind="base_weights",
+            name="Kimi V2",
+            source_uri="local:///data/models/kimi",
+            revision="test",
+            sha256="d" * 64,
+            size_bytes=100_000_000_000,
+        )
+        daemon.models.save_recipe(
+            recipe_id="kimi-k31-v2",
+            label="Kimi V2",
+            model_family="kimi_k31",
+            served_model="kimi-k3.1-pro-v2",
+            base_artifact_id="art-kimi-sse",
+            status="active",
+            deploy={"kind": "containers", "hosts": cluster["host_names"], "containers": [f"mirage-k31-v2-r{i}" for i in range(4)]},
+            runtime_profile={"anthropic_compat": "native"},
+        )
+        daemon._active_recipe_override = "kimi-k31-v2"
+        tok = "sk-mirage-sse-integrity"
+        daemon.tenants.register_tenant(tenant_id="sse-user", label="SSE", raw_token=tok, learning_mode="isolated")
+
+        def wait_latest(prev_id: int) -> dict[str, Any]:
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                rows = daemon.store.recent_requests(limit=1, tenant_id="sse-user")
+                if rows and rows[0]["id"] != prev_id:
+                    return rows[0]
+                time.sleep(0.01)
+            raise AssertionError("timed out waiting for ledger record")
+
+        def _parse_sse_frames(raw: bytes) -> list[tuple[str | None, dict[str, Any]]]:
+            frames: list[tuple[str | None, dict[str, Any]]] = []
+            for block in raw.decode("utf-8", errors="replace").split("\n\n"):
+                if not block.strip():
+                    continue
+                ev_name: str | None = None
+                data_lines: list[str] = []
+                for ln in block.splitlines():
+                    if ln.startswith("event:"):
+                        ev_name = ln[6:].strip()
+                    elif ln.startswith("data:"):
+                        data_lines.append(ln[5:].strip())
+                if data_lines:
+                    try:
+                        frames.append((ev_name, json.loads("\n".join(data_lines))))
+                    except ValueError:
+                        pass
+            return frames
+
+        last_id = 0
+        # 1. Native Anthropic incomplete EOF cases (including exact console_closed, delta-without-stop, ping-only, empty, mid-line).
+        for mode in (
+            "ANTH_CLOSED_MID_THINKING",
+            "ANTH_DELTA_NO_STOP",
+            "ANTH_PING_ONLY",
+            "ANTH_EMPTY",
+            "ANTH_MID_LINE_TRUNC",
+        ):
+            code, _, raw = _post(
+                gw.listen_port,
+                "/v1/messages",
+                {"model": "kimi-k3.1-pro-v2", "stream": True, "max_tokens": 32000, "messages": [{"role": "user", "content": mode}]},
+                tok,
+            )
+            assert code == 200
+            frames = _parse_sse_frames(raw)
+            err_frames = [(ev, obj) for ev, obj in frames if obj.get("type") == "error"]
+            assert len(err_frames) == 1, f"{mode}: expected 1 SSE error frame, got {frames!r}"
+            assert err_frames[0][0] == "error"
+            assert err_frames[0][1]["error"]["type"] == "api_error"
+            assert "missing message_stop" in err_frames[0][1]["error"]["message"]
+            assert not any(obj.get("type") == "message_stop" for _, obj in frames)
+            row = wait_latest(last_id)
+            last_id = row["id"]
+            assert row["status"] == "upstream_error", f"{mode}: got {row!r}"
+            assert "missing message_stop" in (row["error_msg"] or "")
+            assert row["decode_tok_s"] is None and row["tpot_ms"] is None and row["prefill_tok_s"] is None
+
+        assert gw.incomplete_streams == 5
+        assert completed_callbacks == []
+
+        # 2. Explicit upstream SSE error must remain single error event (no duplicate error synthesized).
+        code, _, raw = _post(
+            gw.listen_port,
+            "/v1/messages",
+            {"model": "kimi-k3.1-pro-v2", "stream": True, "max_tokens": 32000, "messages": [{"role": "user", "content": "ANTH_UPSTREAM_ERROR"}]},
+            tok,
+        )
+        assert code == 200
+        err_frames = [obj for _, obj in _parse_sse_frames(raw) if obj.get("type") == "error"]
+        assert len(err_frames) == 1
+        assert err_frames[0]["error"]["message"] == "Local fixture interruption."
+        row = wait_latest(last_id)
+        last_id = row["id"]
+        assert row["status"] == "upstream_error"
+        assert row["error_msg"] == "Local fixture interruption."
+        assert gw.incomplete_streams == 5  # explicit upstream error, not silent EOF truncation
+
+        # 3. Trailing message_stop without final newline still counts as complete ok!
+        code, _, raw = _post(
+            gw.listen_port,
+            "/v1/messages",
+            {"model": "kimi-k3.1-pro-v2", "stream": True, "max_tokens": 32000, "messages": [{"role": "user", "content": "ANTH_STOP_NO_TRAIL_NL"}]},
+            tok,
+        )
+        assert code == 200
+        frames = _parse_sse_frames(raw)
+        assert any(obj.get("type") == "message_stop" for _, obj in frames)
+        assert not any(obj.get("type") == "error" for _, obj in frames)
+        row = wait_latest(last_id)
+        last_id = row["id"]
+        assert row["status"] == "ok" and row["error_msg"] is None
+        deadline = time.monotonic() + 2.0
+        while not completed_callbacks and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert len(completed_callbacks) == 1
+
+        # 4. Native OpenAI /v1/chat/completions missing [DONE] (both mid-stream and post-finish_reason).
+        for mode in ("OAI_MISSING_DONE", "OAI_FINISH_MISSING_DONE"):
+            code, _, raw = _post(
+                gw.listen_port,
+                "/v1/chat/completions",
+                {"model": "kimi-k3.1-pro-v2", "stream": True, "messages": [{"role": "user", "content": mode}]},
+                tok,
+            )
+            assert code == 200
+            err_frames = [obj for _, obj in _parse_sse_frames(raw) if isinstance(obj.get("error"), dict)]
+            assert len(err_frames) == 1
+            assert "missing [DONE]" in err_frames[0]["error"]["message"]
+            row = wait_latest(last_id)
+            last_id = row["id"]
+            assert row["status"] == "upstream_error"
+            assert "missing [DONE]" in (row["error_msg"] or "")
+            assert row["decode_tok_s"] is None
+
+        # 5. Native /v1/responses missing terminal event vs explicit response.failed.
+        code, _, raw = _post(
+            gw.listen_port,
+            "/v1/responses",
+            {"model": "kimi-k3.1-pro-v2", "stream": True, "messages": [{"role": "user", "content": "RESP_MISSING_TERMINAL"}]},
+            tok,
+        )
+        assert code == 200
+        err_frames = [(ev, obj) for ev, obj in _parse_sse_frames(raw) if obj.get("type") == "error"]
+        assert len(err_frames) == 1 and err_frames[0][0] == "error"
+        assert err_frames[0][1]["code"] == "upstream_incomplete"
+        assert err_frames[0][1]["sequence_number"] == 4
+        row = wait_latest(last_id)
+        last_id = row["id"]
+        assert row["status"] == "upstream_error"
+        assert "missing response terminal event" in (row["error_msg"] or "")
+        assert gw.incomplete_streams == 8
+
+        code, _, raw = _post(
+            gw.listen_port,
+            "/v1/responses",
+            {"model": "kimi-k3.1-pro-v2", "stream": True, "messages": [{"role": "user", "content": "RESP_FAILED"}]},
+            tok,
+        )
+        assert code == 200
+        frames = _parse_sse_frames(raw)
+        assert not any(obj.get("type") == "error" for _, obj in frames)
+        row = wait_latest(last_id)
+        last_id = row["id"]
+        assert row["status"] == "upstream_error"
+        assert row["error_msg"] == "upstream failed"
+        assert gw.incomplete_streams == 8
+
+        code, _, raw = _post(
+            gw.listen_port,
+            "/v1/responses",
+            {"model": "kimi-k3.1-pro-v2", "stream": True, "messages": [{"role": "user", "content": "RESP_FLAT_ERROR"}]},
+            tok,
+        )
+        assert code == 200
+        err_frames = [obj for _, obj in _parse_sse_frames(raw) if obj.get("type") == "error"]
+        assert len(err_frames) == 1
+        assert err_frames[0]["message"] == "flat responses error"
+        row = wait_latest(last_id)
+        last_id = row["id"]
+        assert row["status"] == "upstream_error"
+        assert row["error_msg"] == "flat responses error"
+        assert gw.incomplete_streams == 8
+
+        # 6. Translated /v1/messages (OpenAI upstream -> Anthropic SSE) premature EOF must also emit a single
+        # error frame, record upstream_error, and increment incomplete_streams without duplicating error frames.
+        daemon.models.save_recipe(
+            recipe_id="kimi-k31-v2",
+            label="Kimi V2",
+            model_family="kimi_k31",
+            served_model="kimi-k3.1-pro-v2",
+            base_artifact_id="art-kimi-sse",
+            status="active",
+            deploy={"kind": "containers", "hosts": cluster["host_names"], "containers": [f"mirage-k31-v2-r{i}" for i in range(4)]},
+            runtime_profile={"anthropic_compat": "translate"},
+        )
+        code, _, raw = _post(
+            gw.listen_port,
+            "/v1/messages",
+            {"model": "kimi-k3.1-pro-v2", "stream": True, "max_tokens": 128, "messages": [{"role": "user", "content": "OAI_MISSING_DONE"}]},
+            tok,
+        )
+        assert code == 200
+        err_frames = [(ev, obj) for ev, obj in _parse_sse_frames(raw) if obj.get("type") == "error"]
+        assert len(err_frames) == 1 and err_frames[0][0] == "error"
+        assert "terminated unexpectedly" in err_frames[0][1]["error"]["message"]
+        row = wait_latest(last_id)
+        last_id = row["id"]
+        assert row["status"] == "upstream_error"
+        assert "terminated unexpectedly" in (row["error_msg"] or "")
+        assert row["decode_tok_s"] is None
+        assert gw.incomplete_streams == 9
+        assert len(completed_callbacks) == 1
+    finally:
+        gw_srv.shutdown()
+        gw_srv.server_close()
+        up_srv.shutdown()
+        up_srv.server_close()
+        daemon.close()

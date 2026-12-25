@@ -296,7 +296,10 @@ class _StreamMetricsTracker:
         self._response_part: tuple | None = None
         self.response_sequence = 0
         self.saw_done: bool = False
+        self.saw_message_stop: bool = False
+        self.saw_response_terminal: bool = False
         self._ended_with_blank: bool = True
+        self._ended_without_newline: bool = False
         self.stream_error: str | None = None
 
     def _append_text(self, text: Any) -> None:
@@ -335,6 +338,7 @@ class _StreamMetricsTracker:
             raw_line = bytes(self._buf[:idx + 1])
             del self._buf[: idx + 1]
             self._ended_with_blank = not raw_line.strip()
+            self._ended_without_newline = False
             out.extend(self._handle_line(raw_line))
             if self.loop_guard_reason and self._ended_with_blank:
                 self._buf.clear()
@@ -343,7 +347,23 @@ class _StreamMetricsTracker:
     def finalize(self) -> bytes:
         tail = bytes(self._buf)
         self._buf.clear()
+        if not tail:
+            return b""
+        self._ended_with_blank = not tail.strip()
+        self._ended_without_newline = not tail.endswith(b"\n")
         return self._handle_line(tail)
+
+    def incomplete_reason(self) -> str | None:
+        """Return an error reason if an inference SSE stream reached EOF without its protocol terminator."""
+        if self.stream_error or self.loop_guard_reason:
+            return None
+        if self.endpoint == "/v1/messages":
+            return None if self.saw_message_stop else "upstream stream incomplete: missing message_stop"
+        if self.endpoint == "/v1/responses":
+            return None if self.saw_response_terminal else "upstream stream incomplete: missing response terminal event"
+        if self.endpoint in ("/v1/chat/completions", "/v1/completions"):
+            return None if self.saw_done else "upstream stream incomplete: missing [DONE]"
+        return None
 
     def _mark_first_token(self) -> None:
         self.t_last_token = self._clock()
@@ -383,7 +403,7 @@ class _StreamMetricsTracker:
             if isinstance(err_obj, dict):
                 self.stream_error = str(err_obj.get("message") or err_obj.get("type") or "stream error")[:200]
             else:
-                self.stream_error = str(err_obj or "stream error")[:200]
+                self.stream_error = str(err_obj or obj.get("message") or obj.get("code") or "stream error")[:200]
             return
 
         # --- Anthropic /v1/messages SSE ---
@@ -420,21 +440,25 @@ class _StreamMetricsTracker:
                 self.hit_length_limit = True
             self._apply_anthropic_usage(obj.get("usage"))
             return
+        if ev_type == "message_stop":
+            self.saw_message_stop = True
+            return
 
         # --- OpenAI /v1/responses SSE ---
-        if self.endpoint == "/v1/responses" and self._guard is not None:
+        if self.endpoint == "/v1/responses":
             if type(obj.get("sequence_number")) is int:
                 self.response_sequence = obj["sequence_number"] + 1
-            # Don't join separate items, summary parts or reasoning blocks
-            # into a false cycle, even if they arrive in one network read.
-            if ev_type in ("response.reasoning_summary_text.delta", "response.reasoning_text.delta"):
-                part = (ev_type, obj.get("item_id"), obj.get("output_index"),
-                        obj.get("content_index"), obj.get("summary_index"))
-                if part != self._response_part:
-                    self._guard.reset_block()
-                    self._response_part = part
-            elif ev_type and self._response_part is not None:
-                self._response_part = None
+            if self._guard is not None:
+                # Don't join separate items, summary parts or reasoning blocks
+                # into a false cycle, even if they arrive in one network read.
+                if ev_type in ("response.reasoning_summary_text.delta", "response.reasoning_text.delta"):
+                    part = (ev_type, obj.get("item_id"), obj.get("output_index"),
+                            obj.get("content_index"), obj.get("summary_index"))
+                    if part != self._response_part:
+                        self._guard.reset_block()
+                        self._response_part = part
+                elif ev_type and self._response_part is not None:
+                    self._response_part = None
         if ev_type in (
             "response.output_text.delta",
             "response.reasoning_summary_text.delta",
@@ -449,12 +473,27 @@ class _StreamMetricsTracker:
                 elif ev_type in ("response.reasoning_summary_text.delta", "response.reasoning_text.delta"):
                     self._observe_reasoning(obj.get("delta"))
             return
-        if ev_type in ("response.completed", "response.incomplete", "response.done"):
+        if ev_type in (
+            "response.completed",
+            "response.incomplete",
+            "response.done",
+            "response.failed",
+            "response.cancelled",
+        ):
+            self.saw_response_terminal = True
             resp = obj.get("response") or {}
             if isinstance(resp, dict):
                 if resp.get("model"):
                     self.model = str(resp["model"])
                 self._apply_openai_usage(resp.get("usage"))
+                if ev_type == "response.failed" and not self.stream_error:
+                    r_err = resp.get("error")
+                    if isinstance(r_err, dict):
+                        self.stream_error = str(r_err.get("message") or r_err.get("code") or "response.failed")[:200]
+                    else:
+                        self.stream_error = str(r_err or "response.failed")[:200]
+            elif ev_type == "response.failed" and not self.stream_error:
+                self.stream_error = "response.failed"
             return
 
         # --- OpenAI /v1/chat/completions & /v1/completions SSE ---
@@ -849,6 +888,7 @@ class GatewayState:
         self._loop_fallbacks: dict[bytes, float] = {}
         self.loop_fallback_blocked: int = 0
         self.loop_stream_retries: int = 0
+        self.incomplete_streams: int = 0
 
     def loop_fallback(self, tenant_id: str, recipe_id: str, session: str, body: dict[str, Any] | None,
                       *, record: bool = False) -> bool:
@@ -1507,6 +1547,32 @@ def make_gateway_server(
                         if adapter is not None and not data.startswith((b":", b"event: ping")):
                             next_progress = last_write + STREAM_PROGRESS_S
 
+                    def _emit_sse_error(http_code: int, message: str, *, oai_type: str, resp_code: str) -> None:
+                        prefix = b""
+                        if not tracker._ended_with_blank:
+                            prefix = b"\n\n" if tracker._ended_without_newline else b"\n"
+                        if translate_anthropic or endpoint.startswith("/v1/messages"):
+                            env = openai_error_to_anthropic(http_code, json.dumps({"error": {"message": message}}))
+                            ev = prefix + b"event: error\ndata: " + json.dumps(env, separators=(",", ":")).encode("utf-8") + b"\n\n"
+                        elif endpoint == "/v1/responses":
+                            env = {
+                                "type": "error",
+                                "code": resp_code,
+                                "message": message,
+                                "param": None,
+                                "sequence_number": tracker.response_sequence,
+                            }
+                            ev = prefix + b"event: error\ndata: " + json.dumps(env, separators=(",", ":")).encode("utf-8") + b"\n\n"
+                        else:
+                            env = {"error": {"message": message, "type": oai_type}}
+                            ev = prefix + b"data: " + json.dumps(env, separators=(",", ":")).encode("utf-8") + b"\n\n"
+                        try:
+                            _write_chunk(ev)
+                            self.wfile.write(b"0\r\n\r\n")
+                            self.wfile.flush()
+                        except OSError:
+                            pass
+
                     # Dedicated reader thread avoids Python SocketIO permanent timeout poisoning
                     # ("cannot read from timed out object") while supporting zero-latency chunk
                     # forwarding, periodic SSE keepalives, and <=1s client-disconnect cancellation.
@@ -1573,17 +1639,7 @@ def make_gateway_server(
                                 if now_p - t_start >= UPSTREAM_TIMEOUT_S:
                                     status_str = "upstream_error"
                                     err_msg = f"upstream stream timed out after {int(UPSTREAM_TIMEOUT_S)}s"
-                                    err_ev = (
-                                        f"event: error\ndata: {json.dumps(openai_error_to_anthropic(504, json.dumps({'error': {'message': err_msg}})), separators=(',', ':'))}\n\n".encode("utf-8")
-                                        if translate_anthropic or endpoint.startswith("/v1/messages")
-                                        else f"data: {json.dumps({'error': {'message': err_msg, 'type': 'upstream_timeout'}}, separators=(',', ':'))}\n\n".encode("utf-8")
-                                    )
-                                    try:
-                                        _write_chunk(err_ev)
-                                        self.wfile.write(b"0\r\n\r\n")
-                                        self.wfile.flush()
-                                    except OSError:
-                                        pass
+                                    _emit_sse_error(504, err_msg, oai_type="upstream_timeout", resp_code="upstream_timeout")
                                     break
                                 continue
                             if kind == "eof":
@@ -1592,17 +1648,7 @@ def make_gateway_server(
                                 up_exc = item
                                 status_str = "upstream_error"
                                 err_msg = f"upstream stream broken: {str(up_exc)[:180]}"
-                                err_ev = (
-                                    f"event: error\ndata: {json.dumps(openai_error_to_anthropic(502, json.dumps({'error': {'message': err_msg}})), separators=(',', ':'))}\n\n".encode("utf-8")
-                                    if translate_anthropic or endpoint.startswith("/v1/messages")
-                                    else f"data: {json.dumps({'error': {'message': err_msg, 'type': 'upstream_error'}}, separators=(',', ':'))}\n\n".encode("utf-8")
-                                )
-                                try:
-                                    _write_chunk(err_ev)
-                                    self.wfile.write(b"0\r\n\r\n")
-                                    self.wfile.flush()
-                                except OSError:
-                                    pass
+                                _emit_sse_error(502, err_msg, oai_type="upstream_error", resp_code="upstream_error")
                                 break
                             chunk = item
                             if adapter is not None:
@@ -1639,13 +1685,40 @@ def make_gateway_server(
                                 break
                             self.wfile.flush()
                         if status_str == "ok" and not loop_guard_reason:
+                            had_adapter_err = bool(adapter.stream_error) if adapter is not None else False
                             if adapter is not None:
                                 for ev in adapter.finalize():
                                     _write_chunk(tracker.feed(ev))
                                 self.wfile.flush()
                             _write_chunk(tracker.finalize())
-                            self.wfile.write(b"0\r\n\r\n")
-                            self.wfile.flush()
+                            if adapter is not None and not had_adapter_err and adapter.stream_error:
+                                with gw._lock:
+                                    gw.incomplete_streams += 1
+                                sys.stderr.write(
+                                    f"[miraged.gateway] incomplete_stream recipe={recipe_id} "
+                                    f"endpoint={endpoint} reason={adapter.stream_error}\n"
+                                )
+                                sys.stderr.flush()
+                            s_err_eof = (adapter.stream_error if adapter is not None else None) or tracker.stream_error
+                            inc_reason = (
+                                tracker.incomplete_reason()
+                                if (is_inference and not s_err_eof and not (adapter is not None and adapter.tool_loop))
+                                else None
+                            )
+                            if inc_reason:
+                                status_str = "upstream_error"
+                                err_msg = inc_reason
+                                with gw._lock:
+                                    gw.incomplete_streams += 1
+                                sys.stderr.write(
+                                    f"[miraged.gateway] incomplete_stream recipe={recipe_id} "
+                                    f"endpoint={endpoint} reason={inc_reason}\n"
+                                )
+                                sys.stderr.flush()
+                                _emit_sse_error(502, inc_reason, oai_type="upstream_error", resp_code="upstream_incomplete")
+                            else:
+                                self.wfile.write(b"0\r\n\r\n")
+                                self.wfile.flush()
                     except (BrokenPipeError, ConnectionResetError, OSError):
                         status_str = "client_abort"
                         err_msg = "client disconnected mid-stream"
