@@ -1205,6 +1205,7 @@ def test_anthropic_parallel_interleaved_tool_calls_eof_and_multimodal():
 
 def test_gateway_inactive_model_404_echo_alias_and_sse_keepalive(tmp_path: Path, monkeypatch):
     import miraged.gateway as gw_mod
+    from contextlib import closing
     import socket
     import struct
 
@@ -1212,6 +1213,8 @@ def test_gateway_inactive_model_404_echo_alias_and_sse_keepalive(tmp_path: Path,
     block_release = threading.Event()
     waiting = threading.Event()
     upstream_closed = threading.Event()
+
+    cancel_headers: list[str | None] = []
 
     class SlowUpstreamHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -1237,7 +1240,14 @@ def test_gateway_inactive_model_404_echo_alias_and_sse_keepalive(tmp_path: Path,
             mode = str((body.get("messages") or [{}])[-1].get("content") or "")
             if mode == "SLOW_JSON":
                 time.sleep(0.4)
-            if mode in ("WAIT_HEADERS", "WAIT_BODY"):
+            if mode in ("WAIT_HEADERS", "WAIT_BODY", "WAIT_SSE"):
+                cancel_headers.append(self.headers.get("X-Mirage-Cancel-On-Fin"))
+                if mode == "WAIT_SSE":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.flush()
                 if mode == "WAIT_BODY":
                     self.send_response(200)
                     self.send_header("Content-Length", "100")
@@ -1431,6 +1441,25 @@ def test_gateway_inactive_model_404_echo_alias_and_sse_keepalive(tmp_path: Path,
                 time.sleep(0.01)
             assert not gw.list_in_flight()
             assert row["status"] == "client_abort" and row["decode_tok_s"] is None
+
+        # A client can explicitly relinquish half-close response delivery.
+        # Keep the read end open so no reset or failed keepalive masks a lost FIN.
+        for mode, stream in (("WAIT_HEADERS", False), ("WAIT_BODY", False),
+                             ("WAIT_HEADERS", True), ("WAIT_SSE", True)):
+            waiting.clear()
+            upstream_closed.clear()
+            body = {"model": "ergo", "stream": stream, "messages": [{"role": "user", "content": mode}]}
+            with closing(http.client.HTTPConnection("127.0.0.1", gw.listen_port, timeout=5)) as conn:
+                conn.request("POST", "/v1/messages", json.dumps(body),
+                             {"Content-Type": "application/json", "x-api-key": tok, "X-Mirage-Cancel-On-Fin": "1"})
+                assert waiting.wait(2) and gw.list_in_flight()
+                conn.sock.shutdown(socket.SHUT_WR)
+                assert upstream_closed.wait(2), mode
+                assert cancel_headers[-1] is None
+                deadline = time.monotonic() + 1
+                while gw.list_in_flight() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                assert not gw.list_in_flight()
 
         # Upstream comments must not postpone protocol-level progress indefinitely.
         monkeypatch.setattr(gw_mod, "STREAM_PROGRESS_S", 0.06)

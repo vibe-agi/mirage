@@ -60,6 +60,7 @@ _HOP_BY_HOP = frozenset({
     "keep-alive",
     "proxy-authenticate",
     "proxy-authorization",
+    "x-mirage-cancel-on-fin",
     "te",
     "trailers",
     "transfer-encoding",
@@ -146,15 +147,19 @@ class _ClientDisconnected(Exception):
     """Downstream has gone away while the inference server is still working."""
 
 
-def _client_disconnected(client: socket.socket) -> bool:
-    """Only a transport error proves abandonment. FIN permits receiving the reply."""
+def _client_disconnected(client: socket.socket, *, cancel_on_fin: bool = False) -> bool:
+    """After the request body, only opted-in clients use a write FIN to cancel."""
     try:
-        return bool(client.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR))
+        if client.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR):
+            return True
+        return cancel_on_fin and client.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
+    except (BlockingIOError, InterruptedError):
+        return False
     except OSError:
         return True
 
 
-def _inference_response(conn: http.client.HTTPConnection, client: socket.socket):
+def _inference_response(conn: http.client.HTTPConnection, client: socket.socket, *, cancel_on_fin: bool = False):
     """Cancel an upstream blocked in getresponse() or a buffered body read.
 
     Keep the original socket since HTTPConnection detaches it for Connection:
@@ -166,7 +171,7 @@ def _inference_response(conn: http.client.HTTPConnection, client: socket.socket)
 
     def watch() -> None:
         while not done.wait(0.25):
-            if _client_disconnected(client):
+            if _client_disconnected(client, cancel_on_fin=cancel_on_fin):
                 aborted.set()
                 if upstream is not None:
                     try:
@@ -1244,6 +1249,7 @@ def make_gateway_server(
                     body_bytes = json.dumps(req_json, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
             is_inference = is_model_endpoint and not counting
+            cancel_on_fin = is_inference and self.headers.get_all("X-Mirage-Cancel-On-Fin") == ["1"]
             claude_session = self.headers.get("X-Claude-Code-Session-Id") if endpoint == "/v1/messages" else None
             matched_loop_retry = bool(
                 _LOOP_GUARD_ENABLED and is_inference and claude_session
@@ -1453,7 +1459,7 @@ def make_gateway_server(
                 conn = http.client.HTTPConnection(gw.upstream_host, gw.upstream_port, timeout=UPSTREAM_TIMEOUT_S)
                 conn.request(method, up_path, body=up_body if method == "POST" else None, headers=fwd_headers)
                 if is_inference:
-                    resp, buffered_body = _inference_response(conn, self.connection)
+                    resp, buffered_body = _inference_response(conn, self.connection, cancel_on_fin=cancel_on_fin)
                 else:
                     resp, buffered_body = conn.getresponse(), None
                 up_status = resp.status
@@ -1472,7 +1478,7 @@ def make_gateway_server(
                     fwd_headers["Content-Length"] = str(len(up_body))
                     conn = http.client.HTTPConnection(gw.upstream_host, gw.upstream_port, timeout=UPSTREAM_TIMEOUT_S)
                     conn.request("POST", up_path, body=up_body, headers=fwd_headers)
-                    resp, buffered_body = _inference_response(conn, self.connection)
+                    resp, buffered_body = _inference_response(conn, self.connection, cancel_on_fin=cancel_on_fin)
                     up_status = resp.status
                 elif (
                     method == "POST"
@@ -1620,7 +1626,7 @@ def make_gateway_server(
                             # for minutes without sending any bytes to the caller.
                             now_p = gw._perf()
                             if now_p >= next_check:
-                                if _client_disconnected(self.connection):
+                                if _client_disconnected(self.connection, cancel_on_fin=cancel_on_fin):
                                     raise BrokenPipeError("downstream transport failed")
                                 next_check = now_p + poll_s
                             if adapter is not None and now_p >= next_progress:
