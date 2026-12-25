@@ -381,7 +381,6 @@ class V2Pipeline(Pipeline):
             if (saved_eph is not None and saved_eph in self.checkpoints)
             else len(prompt) - 1
         )
-        self.tip_scope = self.cache_scope
         return result
 
     def _drop_turn(self, slot):
@@ -400,6 +399,13 @@ class V2Pipeline(Pipeline):
         return True
 
     def _restore_prompt(self, prompt, limit):
+        # Saving the outgoing turn still needs its old scope. Once selected,
+        # the incoming prefix belongs to the new scope even if prefill is cancelled.
+        keep = self._select_prefix(prompt, limit)
+        self.tip_scope = self.cache_scope
+        return keep
+
+    def _select_prefix(self, prompt, limit):
         tip = self.prompt_tip
         if self.tip_scope != self.cache_scope:
             limit = 0

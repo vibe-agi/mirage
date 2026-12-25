@@ -1263,6 +1263,30 @@ class V2Checks(unittest.TestCase):
         m.prefill([22] * 9000)
         self.assertEqual(m.turn_writes, before)
 
+    def test_cancelled_prefill_keeps_only_the_incoming_scope(self):
+        m = self.model
+        m.prefix_key = hashlib.sha256(b"v2-fixture")
+        original = [17] * 5001
+        other = [23] * 9200
+
+        def cancel(*_):
+            raise ConnectionAbortedError("interrupted at the first chunk")
+
+        for incoming in ("second", None):
+            m.cache_scope = "first"
+            m.prefill(original)
+            m.cache_scope = incoming
+            with self.assertRaises(ConnectionAbortedError):
+                m.prefill(other, progress=cancel)
+            self.assertEqual(len(m.history), 4096)
+            m.cache_scope = "first"
+            self.assertEqual(m.prefill(other)[0], 0)
+            m.cache_scope = incoming
+            with self.assertRaises(ConnectionAbortedError):
+                m.prefill([31] * 9200, progress=cancel)
+            self.assertEqual(m.prefill([31] * 9200)[0], 4096)
+            self.assertEqual([r.pos for r in m.stages], [9200] * 4)
+
     def test_v2_continuation_and_small_tail_edit_never_park_a_turn(self):
         m = self.model
         m.prefix_key = hashlib.sha256(b"v2-fixture")
