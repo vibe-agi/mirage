@@ -61,7 +61,7 @@ def v2_precision_cache_suffix(env=None) -> str:
     kda_wy = src.get("MIRAGE_K31_KDA_WY_PREC") or ""
     if kda_wy not in _VALID_KDA_WY_MODES:
         raise ValueError(f"unknown MIRAGE_K31_KDA_WY_PREC: {kda_wy!r}")
-    if kda_wy not in ("", "bf16", "bf16_sync"):
+    if kda_wy not in ("", "bf16", "bf16_pipe"):
         parts.append(f"kda_wy={kda_wy}")
     if (src.get("MIRAGE_K31_Q8_NO_TILE") or "")[:1] == "1":
         parts.append("q8_no_tile=1")

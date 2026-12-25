@@ -3604,7 +3604,7 @@ struct EngineV2 {
     if (env_ar_sp && env_ar_sp[0] == '0') append("attnres_sp=0");
     if (blas.disallow_reduced_precision_reduction) append("blas_no_reduced_red=1");
     const KdaWyMode wm = kda_wy_mode();
-    if (wm != KdaWyMode::kBf16Sync) append(std::string("kda_wy=") + kda_wy_mode_name(wm));
+    if (wm != KdaWyMode::kBf16Pipe) append(std::string("kda_wy=") + kda_wy_mode_name(wm));
     if (blas.disable_q8_tile) append("q8_no_tile=1");
     if (blas.use_w8a8) append("w8a8=1");
     return tag;

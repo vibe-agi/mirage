@@ -2041,11 +2041,11 @@ k_prefill_kda_seq_fp32(const BF* __restrict__ cq, const BF* __restrict__ ck, con
 
 enum class KdaWyMode : int {
   kBf16 = 0,      // Unsynchronized negative control for the standalone CUDA test only
-  kBf16Sync = 1,  // Serving BF16 scan, with barriers before reusing s_A
+  kBf16Sync = 1,  // Explicit fallback BF16 scan, with 8 barriers/chunk before reusing s_A
   kTf32 = 2,      // FP32 matrices/state + TF32 Tensor Core WY-32 scan
   kFp32 = 3,      // Sequential exact FP32 recurrence (zero WY chunking)
   kBf16Dbuf = 4,  // Double-buffered s_A[2] race-free BF16 scan (5 barriers/chunk vs 6/8)
-  kBf16Pipe = 5,  // 4-barrier cp.async software-pipelined double-buffered BF16 scan
+  kBf16Pipe = 5,  // Default serving BF16 scan: 4-barrier cp.async software-pipelined double-buffered
 };
 
 inline KdaWyMode parse_kda_wy_mode(const char* env) {
@@ -2060,9 +2060,9 @@ inline KdaWyMode parse_kda_wy_mode(const char* env) {
 
 inline KdaWyMode kda_wy_mode() {
   static const KdaWyMode mode = parse_kda_wy_mode(std::getenv("MIRAGE_K31_KDA_WY_PREC"));
-  // The worker must synchronize both W -> Q and M -> K, including when
-  // an existing deployment explicitly requests the "bf16" precision.
-  return mode == KdaWyMode::kBf16 ? KdaWyMode::kBf16Sync : mode;
+  // Default and explicit "bf16" serving requests use the race-free 4-barrier
+  // pipelined scan; the unsynchronized kBf16 kernel remains test-only.
+  return mode == KdaWyMode::kBf16 ? KdaWyMode::kBf16Pipe : mode;
 }
 
 inline const char* kda_wy_mode_name(KdaWyMode m) {

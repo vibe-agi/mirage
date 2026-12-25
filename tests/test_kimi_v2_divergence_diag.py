@@ -287,11 +287,11 @@ def test_kda_four_mode_switch_and_layer_tap_static_contracts():
     v2 = (root / "k31_v2.cu").read_text(encoding="utf-8")
 
     # The test parser keeps the negative control. Serving must resolve BF16
-    # to the synchronized implementation even when explicitly configured.
-    for tok in ("kBf16", "kBf16Sync", "kTf32", "kFp32", "MIRAGE_K31_KDA_WY_PREC", "k_prefill_kda_seq_fp32"):
+    # to the race-free 4-barrier pipelined implementation even when explicitly configured.
+    for tok in ("kBf16", "kBf16Sync", "kBf16Pipe", "kTf32", "kFp32", "MIRAGE_K31_KDA_WY_PREC", "k_prefill_kda_seq_fp32"):
         assert tok in prefill
     assert 'if (!env || !env[0] || std::strcmp(env, "bf16") == 0) return KdaWyMode::kBf16;' in prefill
-    assert "return mode == KdaWyMode::kBf16 ? KdaWyMode::kBf16Sync : mode;" in prefill
+    assert "return mode == KdaWyMode::kBf16 ? KdaWyMode::kBf16Pipe : mode;" in prefill
     assert "KdaWyMode mode = kda_wy_mode()" in prefill
     # Both missing s_A __syncthreads() barriers isolated behind FixSync template parameter.
     assert "if constexpr (FixSync) __syncthreads();\n    load_mat32x128_h(Q);" in prefill
@@ -380,8 +380,8 @@ def test_kda_dbuf_five_barrier_and_q8_notile_static_contracts():
     assert "s_dec[tid] =" not in stage4
     # Ensure FP32 M -> BF16 conversion semantics are preserved.
     assert "__float2bfloat16_rn(M[idx])" in p_loop
-    # Ensure serving default remains kBf16Sync (bf16_pipe is opt-in OFF by default).
-    assert "return mode == KdaWyMode::kBf16 ? KdaWyMode::kBf16Sync : mode;" in prefill
+    # Ensure serving default resolves unset/"bf16" to kBf16Pipe (never unsynced kBf16).
+    assert "return mode == KdaWyMode::kBf16 ? KdaWyMode::kBf16Pipe : mode;" in prefill
 
 
 def test_blas_no_reduced_red_startup_log_and_cache_isolation_contracts():
@@ -403,14 +403,16 @@ def test_blas_no_reduced_red_startup_log_and_cache_isolation_contracts():
     assert '<< ", blas_no_reduced_red=" << blas.disallow_reduced_precision_reduction' in v2
     assert '<< ", blas_math=0x"' in v2
 
-    # 3. Worker-side prefix cache header + disk filename isolation (unchanged when default).
+    # 3. Worker-side prefix cache header + disk filename isolation (unchanged when default/bf16_pipe).
     assert "precision_cache_tag()" in v2
+    assert 'if (wm != KdaWyMode::kBf16Pipe) append(std::string("kda_wy=") + kda_wy_mode_name(wm));' in v2
     assert "prefix_cache_header(" in v2
     assert "prefix_cache_file(" in v2
 
-    # 4. Frontend & deploy env forwarding + namespace isolation.
+    # 4. Frontend & deploy env forwarding + namespace isolation (aligned with C++ kBf16Pipe default).
     for key in ("MIRAGE_K31_KDA_WY_PREC", "MIRAGE_K31_BLAS_NO_REDUCED_RED", "MIRAGE_K31_Q8_NO_TILE"):
         assert f'"{key}"' in pipe
+    assert 'if kda_wy not in ("", "bf16", "bf16_pipe"):' in pipe
     assert "V2_LAYOUT + v2_precision_cache_suffix()" in pipe
     assert "_V2_FORWARD_ENVS" in dep
 

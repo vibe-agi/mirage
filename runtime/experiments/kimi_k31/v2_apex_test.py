@@ -486,8 +486,9 @@ class V2ApexProtocolTests(unittest.TestCase):
         self.assertIn("MIRAGE_K31_Q8_NO_TILE=1", captured[0])
 
     def test_precision_prefix_cache_isolation_and_default_compatibility(self):
-        # An empty suffix preserves the previous namespace for the same binary and weights.
+        # An empty suffix preserves the default namespace for unset, "", bf16, and bf16_pipe.
         self.assertEqual(v2_pipeline.v2_precision_cache_suffix({}), "")
+        self.assertEqual(v2_pipeline.v2_precision_cache_suffix({"MIRAGE_K31_KDA_WY_PREC": ""}), "")
         self.assertEqual(
             v2_pipeline.v2_precision_cache_suffix(
                 {
@@ -501,18 +502,18 @@ class V2ApexProtocolTests(unittest.TestCase):
             "",
         )
         self.assertEqual(
-            v2_pipeline.v2_precision_cache_suffix({"MIRAGE_K31_KDA_WY_PREC": "bf16_sync"}),
+            v2_pipeline.v2_precision_cache_suffix({"MIRAGE_K31_KDA_WY_PREC": "bf16_pipe"}),
             "",
         )
 
-        # Every cell of the 2x2 {bf16_dbuf, tf32} x {0, 1} matrix + default must get a distinct namespace!
+        # Explicit non-default precision modes (including bf16_sync fallback) must each get a distinct namespace.
         configs = [
             {},
             {"MIRAGE_K31_BLAS_NO_REDUCED_RED": "1"},
+            {"MIRAGE_K31_KDA_WY_PREC": "bf16_sync"},
+            {"MIRAGE_K31_KDA_WY_PREC": "bf16_sync", "MIRAGE_K31_BLAS_NO_REDUCED_RED": "1"},
             {"MIRAGE_K31_KDA_WY_PREC": "bf16_dbuf"},
             {"MIRAGE_K31_KDA_WY_PREC": "bf16_dbuf", "MIRAGE_K31_BLAS_NO_REDUCED_RED": "1"},
-            {"MIRAGE_K31_KDA_WY_PREC": "bf16_pipe"},
-            {"MIRAGE_K31_KDA_WY_PREC": "bf16_pipe", "MIRAGE_K31_BLAS_NO_REDUCED_RED": "1"},
             {"MIRAGE_K31_KDA_WY_PREC": "tf32"},
             {"MIRAGE_K31_KDA_WY_PREC": "tf32", "MIRAGE_K31_BLAS_NO_REDUCED_RED": "1"},
             {"MIRAGE_K31_KDA_WY_PREC": "fp32"},
@@ -521,7 +522,9 @@ class V2ApexProtocolTests(unittest.TestCase):
         self.assertEqual(len(set(suffixes)), len(configs))
         self.assertEqual(suffixes[0], "")
         self.assertEqual(suffixes[1], ":blas_no_reduced_red=1")
-        self.assertEqual(suffixes[4], ":kda_wy=bf16_pipe")
+        self.assertEqual(suffixes[2], ":kda_wy=bf16_sync")
+        self.assertEqual(suffixes[3], ":blas_no_reduced_red=1:kda_wy=bf16_sync")
+        self.assertEqual(suffixes[4], ":kda_wy=bf16_dbuf")
         self.assertEqual(suffixes[7], ":blas_no_reduced_red=1:kda_wy=tf32")
 
         # Invalid precision env values must fail fast rather than colliding with production keys.
@@ -530,7 +533,7 @@ class V2ApexProtocolTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             v2_pipeline.v2_precision_cache_suffix({"MIRAGE_K31_KDA_WY_PREC": "fp16"})
 
-        # Verify derive_prefix_namespace produces identical keys for default and distinct keys for non-default.
+        # Verify derive_prefix_namespace produces identical keys for default/bf16_pipe and distinct keys for bf16_sync/non-default.
         import tempfile
         from native_serve.prefix_cache import compute_prefix_key, derive_prefix_namespace
 
@@ -541,6 +544,20 @@ class V2ApexProtocolTests(unittest.TestCase):
             ns_empty = derive_prefix_namespace(
                 b"K31-V2", bin_path, v2_pipeline.V2_LAYOUT + v2_pipeline.v2_precision_cache_suffix({}), "abc", True
             )
+            ns_pipe = derive_prefix_namespace(
+                b"K31-V2",
+                bin_path,
+                v2_pipeline.V2_LAYOUT + v2_pipeline.v2_precision_cache_suffix({"MIRAGE_K31_KDA_WY_PREC": "bf16_pipe"}),
+                "abc",
+                True,
+            )
+            ns_sync = derive_prefix_namespace(
+                b"K31-V2",
+                bin_path,
+                v2_pipeline.V2_LAYOUT + v2_pipeline.v2_precision_cache_suffix({"MIRAGE_K31_KDA_WY_PREC": "bf16_sync"}),
+                "abc",
+                True,
+            )
             ns_nored = derive_prefix_namespace(
                 b"K31-V2",
                 bin_path,
@@ -549,6 +566,8 @@ class V2ApexProtocolTests(unittest.TestCase):
                 True,
             )
             self.assertEqual(compute_prefix_key(ns_default, [1, 2, 3]), compute_prefix_key(ns_empty, [1, 2, 3]))
+            self.assertEqual(compute_prefix_key(ns_default, [1, 2, 3]), compute_prefix_key(ns_pipe, [1, 2, 3]))
+            self.assertNotEqual(compute_prefix_key(ns_default, [1, 2, 3]), compute_prefix_key(ns_sync, [1, 2, 3]))
             self.assertNotEqual(compute_prefix_key(ns_default, [1, 2, 3]), compute_prefix_key(ns_nored, [1, 2, 3]))
 
 
