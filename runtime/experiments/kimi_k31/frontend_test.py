@@ -9,6 +9,7 @@ import io
 import json
 import os
 import secrets
+import socket
 import struct
 import sys
 import tempfile
@@ -1141,6 +1142,23 @@ class V2Checks(unittest.TestCase):
             )
             rank.response()
             self.assertEqual(rank.supports_inchunk_snap, bool(extra))
+
+    def test_non_streaming_disconnect_before_next_worker_step(self):
+        for stage in ("prefill", "decode"):
+            client, upstream = socket.socketpair()
+            with self.subTest(stage=stage), client, upstream:
+                def generate(req, prompt, send, progress, prepared):
+                    progress("start")
+                    client.close()
+                    progress(stage)
+                    self.fail("continued past a safe boundary after disconnect")
+
+                handler = object.__new__(Handler)
+                handler.connection = upstream
+                handler.streaming = False
+                handler.server = SimpleNamespace(engine=SimpleNamespace(generate=generate))
+                with self.assertRaises(ConnectionAbortedError):
+                    handler.chat({"stream": False}, None, True, None)
 
     def test_queued_streams_heartbeat_and_admit_in_order(self):
         # Hold the first request at prefill. Later streams must see a

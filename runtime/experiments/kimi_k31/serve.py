@@ -542,8 +542,12 @@ class Handler(BaseHTTPRequestHandler):
             nonlocal last
             if status == "start" and req.get("stream"):
                 self.start_stream()
-            if time.monotonic() - last > 4:
+            heartbeat_due = time.monotonic() - last > 4
+            # Only check between completed worker operations. A buffered reply
+            # cannot discover cancellation from downstream writes.
+            if heartbeat_due or status == "prefill" or (status == "decode" and not self.streaming):
                 self.check_client()
+            if heartbeat_due:
                 self.heartbeat(anthropic)
                 last = time.monotonic()
 
