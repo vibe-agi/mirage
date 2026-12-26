@@ -45,15 +45,16 @@ from .anthropic_compat import (
 )
 from .evo_pipeline import derive_session_id
 from .expert_memory import ExpertMemoryStore
+from .reasoning_guard import (
+    ENABLED as _LOOP_GUARD_ENABLED,
+    LOOP_ERROR as _LOOP_ERROR,
+    RepetitionGuard as _RepetitionGuard,
+)
 
 MAX_REQ_BODY_BYTES = 64 * 1024 * 1024  # 64 MiB (supports base64 images & 1M-context payloads)
-UPSTREAM_TIMEOUT_S = 1800.0            # 30 min (supports deep 1M-context prefills)
+UPSTREAM_TIMEOUT_S = 1800.0            # Socket inactivity, independent of request lifetime
 SSE_KEEPALIVE_S = 15.0                 # Emit keepalive & check client disconnect every 15s during silence
 STREAM_PROGRESS_S = 60.0              # Parsed Anthropic events during long translated prefills
-_LOOP_GUARD_ENABLED = os.environ.get("MIRAGE_LOOP_GUARD", "1").strip().lower() not in ("0", "false", "off", "no")
-_LOOP_ERROR = ("reasoning_loop: Mirage interrupted repetitive model reasoning. "
-               "Discard this partial response and retry from a clean turn.")
-
 _HOP_BY_HOP = frozenset({
     "accept-encoding",
     "connection",
@@ -61,6 +62,7 @@ _HOP_BY_HOP = frozenset({
     "proxy-authenticate",
     "proxy-authorization",
     "x-mirage-cancel-on-fin",
+    "x-mirage-loop-guard",
     "te",
     "trailers",
     "transfer-encoding",
@@ -197,73 +199,6 @@ def _inference_response(conn: http.client.HTTPConnection, client: socket.socket,
             raise _ClientDisconnected("client disconnected while waiting for inference")
 
 
-class _RepetitionGuard:
-    """Stop only a sustained exact cycle within one contiguous reasoning block."""
-
-    MIN_SPAN = 1024
-    MIN_REPEATS = 20
-    CHECK_STRIDE_CHARS = 256
-    WINDOW_CHARS = 1 << 18  # At most 1 MiB of retained Unicode data per stream.
-
-    def __init__(self) -> None:
-        self.triggered_reason: str | None = None
-        self.reset_block()
-
-    def reset_block(self) -> None:
-        self._tail = ""
-        self._pending: list[str] = []
-        self._until_check = self.CHECK_STRIDE_CHARS
-
-    def observe(self, channel: str, text: Any) -> str | None:
-        if channel != "thinking":
-            self.reset_block()
-            return None
-        if self.triggered_reason or not isinstance(text, str) or not text:
-            return self.triggered_reason
-        # Anchor checks to character offsets. A single large delta may contain
-        # both a whole loop and a nonrepeating suffix.
-        pos = 0
-        while pos < len(text):
-            size = min(self._until_check, len(text) - pos)
-            self._pending.append(text[pos:pos + size])
-            pos += size
-            self._until_check -= size
-            if not self._until_check:
-                # Copy the window once per check, not once per token.
-                self._tail = (self._tail + "".join(self._pending))[-self.WINDOW_CHARS:]
-                self._pending.clear()
-                self._until_check = self.CHECK_STRIDE_CHARS
-                self.triggered_reason = self._cycle()
-                if self.triggered_reason:
-                    break
-        return self.triggered_reason
-
-    def _cycle(self) -> str | None:
-        tail = self._tail
-        if len(tail) < self.MIN_SPAN:
-            return None
-        limit = len(tail) // self.MIN_REPEATS
-        # Once the suffix spans a full primitive unit, its nearest previous
-        # occurrence is exactly one period back. Doubling covers all periods
-        # with enough evidence, including overlapping matches.
-        # Search forward on the reversed suffix. Python's forward find
-        # avoids repeatedly scanning near-identical long runs backwards.
-        suffix = tail[-2 * limit:][::-1]
-        width = min(self.CHECK_STRIDE_CHARS, limit)
-        previous = -1
-        while True:
-            period = suffix.find(suffix[:width], 1, 2 * width)
-            if period > 0 and period != previous:
-                previous = period
-                unit = tail[-period:]
-                repeats = max(self.MIN_REPEATS, (self.MIN_SPAN + period - 1) // period)
-                if tail.endswith(unit * repeats) and any(ch.isalnum() for ch in unit):
-                    return f"thinking:p={period}:r={repeats}"
-            if width >= limit:
-                return None
-            width = min(width * 2, limit)
-
-
 class _StreamMetricsTracker:
     """Incrementally parses OpenAI & Anthropic SSE chunks to extract exact usage, TTFT, and spec metrics."""
 
@@ -276,11 +211,13 @@ class _StreamMetricsTracker:
         *,
         capture_text: bool = False,
         enable_loop_guard: bool = False,
+        producer_guard: bool = False,
     ) -> None:
         self.endpoint = endpoint
         self._clock = clock
         self._capture_text = bool(capture_text)
-        self._guard: _RepetitionGuard | None = _RepetitionGuard() if enable_loop_guard else None
+        self._producer_guard = producer_guard
+        self._guard = _RepetitionGuard() if enable_loop_guard and not producer_guard else None
         self._buf = bytearray()
         self.model: str = ""
         self.t_first_token: float | None = None
@@ -327,6 +264,55 @@ class _StreamMetricsTracker:
             hit = self._guard.observe("thinking", text)
             if hit:
                 self.loop_guard_reason = hit
+
+    def observe_loop_error(self, obj: dict[str, Any]) -> None:
+        """Accept private counters only from a producer that acknowledged the guard."""
+        stats = obj.get("mirage_loop")
+        err = obj.get("error")
+        if not (self._producer_guard and isinstance(stats, dict) and isinstance(err, dict)
+                and err.get("code") == "reasoning_loop"):
+            return
+        reason = stats.get("reason")
+        if not isinstance(reason, str) or not reason.startswith("thinking:"):
+            return
+        if any(type(stats.get(k)) is not int or not 0 <= stats[k] < 2**63
+               for k in ("prompt_tokens", "cached_tokens", "generated_tokens", "reasoning_chars")):
+            return
+        self.prompt_tokens = stats["prompt_tokens"]
+        self.cached_tokens = min(self.prompt_tokens, stats["cached_tokens"])
+        self.generated_tokens = stats["generated_tokens"]
+        self.reasoning_chars = stats["reasoning_chars"]
+        self.has_exact_usage = True
+        self.loop_guard_reason = reason
+
+    def observe_buffered(self, doc: dict[str, Any]) -> None:
+        """Apply the same block boundaries and completion rules to a JSON reply."""
+        if self.endpoint == "/v1/messages":
+            self.hit_length_limit = doc.get("stop_reason") == "max_tokens"
+            for block in doc.get("content") or []:
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") == "thinking":
+                    if self._guard:
+                        self._guard.reset_block()
+                    self._observe_reasoning(block.get("thinking"))
+                elif block.get("type") == "tool_use" or (
+                    block.get("type") == "text" and str(block.get("text") or "").strip()
+                ):
+                    self.has_answer = True
+        elif self.endpoint == "/v1/chat/completions":
+            for choice in doc.get("choices") or []:
+                if not isinstance(choice, dict):
+                    continue
+                self.hit_length_limit |= choice.get("finish_reason") == "length"
+                msg = choice.get("message")
+                if not isinstance(msg, dict):
+                    continue
+                if self._guard:
+                    self._guard.reset_block()
+                self._observe_reasoning(msg.get("reasoning_content") or msg.get("reasoning"))
+                if msg.get("tool_calls") or str(msg.get("content") or "").strip():
+                    self.has_answer = True
 
     @property
     def response_text(self) -> str:
@@ -392,7 +378,8 @@ class _StreamMetricsTracker:
         if not isinstance(obj, dict):
             return raw_line
         self._observe_event(obj)
-        if _strip_spec(obj):
+        private_loop = obj.pop("mirage_loop", None)
+        if _strip_spec(obj) or private_loop is not None:
             ending = raw_line[len(raw_line.rstrip(b"\r\n")):]
             return b"data: " + json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode() + ending
         return raw_line
@@ -405,6 +392,7 @@ class _StreamMetricsTracker:
 
         # Detect in-stream upstream errors (OpenAI or Anthropic SSE).
         if self._error_event or obj.get("type") == "error" or (isinstance(obj.get("error"), dict) and not obj.get("choices")):
+            self.observe_loop_error(obj)
             err_obj = obj.get("error")
             if isinstance(err_obj, dict):
                 self.stream_error = str(err_obj.get("message") or err_obj.get("type") or "stream error")[:200]
@@ -898,7 +886,7 @@ class GatewayState:
 
     def loop_fallback(self, tenant_id: str, recipe_id: str, session: str, body: dict[str, Any] | None,
                       *, record: bool = False) -> bool:
-        """Recognize immediate non-streaming retries of a failed Claude Code stream."""
+        """Match a confirmed reasoning loop independently of the delivery mode."""
         if not session or not body:
             return False
         if not record:
@@ -1256,9 +1244,12 @@ def make_gateway_server(
                 _LOOP_GUARD_ENABLED and is_inference and claude_session
                 and gw.loop_fallback(tenant["tenant_id"], recipe_id, claude_session, req_json)
             )
-            if matched_loop_retry and not is_stream:
+            if matched_loop_retry:
+                kind = "stream_retry" if is_stream else "non_stream_retry"
                 with gw._lock:
                     gw.loop_fallback_blocked += 1
+                    if is_stream:
+                        gw.loop_stream_retries += 1
                 try:
                     daemon.store.add_request(
                         ts=wall_ts,
@@ -1266,30 +1257,21 @@ def make_gateway_server(
                         recipe_id=recipe_id,
                         model=served_model or req_model or recipe_id,
                         endpoint=endpoint,
-                        stream=False,
+                        stream=is_stream,
                         status="loop_fallback",
                         total_s=round(max(1e-6, gw._perf() - t_start), 4),
                         client_ip=self._client_ip(),
-                        error_msg="loop_fallback:blocked_non_stream_retry",
+                        error_msg=f"loop_fallback:blocked_{kind}",
                     )
                 except Exception:
                     pass
                 sys.stderr.write(
                     f"[miraged.gateway] loop_fallback blocked recipe={recipe_id} "
-                    f"endpoint={endpoint} stream=false\n"
+                    f"endpoint={endpoint} stream={is_stream}\n"
                 )
                 sys.stderr.flush()
                 self._send_client_error(endpoint, 400, _LOOP_ERROR)
                 return
-            is_loop_stream_retry = matched_loop_retry and is_stream
-            if is_loop_stream_retry:
-                with gw._lock:
-                    gw.loop_stream_retries += 1
-                sys.stderr.write(
-                    f"[miraged.gateway] loop_retry observed recipe={recipe_id} "
-                    f"endpoint={endpoint} stream=true\n"
-                )
-                sys.stderr.flush()
             translate_anthropic = (
                 method == "POST" and endpoint == "/v1/messages" and req_json is not None and prefer_translate
             )
@@ -1355,6 +1337,9 @@ def make_gateway_server(
                     continue
                 fwd_headers[k] = v
             fwd_headers["X-Mirage-Learning-Mode"] = learning_mode
+            native_kimi = is_inference and model_family == "kimi_k31" and not translate_anthropic
+            if native_kimi:
+                fwd_headers["X-Mirage-Loop-Guard"] = "1" if _LOOP_GUARD_ENABLED else "0"
             if learning_mode != "off":
                 fwd_headers["X-Mirage-Tenant"] = eff_tid
             if auto_cache_key:
@@ -1428,11 +1413,6 @@ def make_gateway_server(
                 if status_str != "ok":
                     decode_tok_s = tpot_ms = prefill_tok_s = None
                 recorded_decode_tok_s = decode_tok_s
-                recorded_err_msg = err_msg
-                if is_loop_stream_retry:
-                    recorded_err_msg = (
-                        f"{recorded_err_msg} stream_retry" if recorded_err_msg else "loop_retry:stream_retry"
-                    )
                 try:
                     daemon.store.add_request(
                         ts=wall_ts,
@@ -1451,7 +1431,7 @@ def make_gateway_server(
                         tpot_ms=tpot_ms,
                         total_s=total_s,
                         client_ip=self._client_ip(),
-                        error_msg=recorded_err_msg,
+                        error_msg=err_msg,
                     )
                 except Exception:
                     pass
@@ -1505,6 +1485,8 @@ def make_gateway_server(
 
                 up_ctype = resp.getheader("Content-Type") or "application/json"
                 is_sse_resp = "text/event-stream" in up_ctype.lower()
+                producer_guard = (native_kimi and not translate_anthropic and _LOOP_GUARD_ENABLED
+                                  and resp.getheader("X-Mirage-Loop-Guard") == "1")
 
                 if up_status >= 400:
                     status_str = f"http_{up_status}"
@@ -1517,6 +1499,7 @@ def make_gateway_server(
                         clock=gw._perf,
                         capture_text=(learning_mode != "off"),
                         enable_loop_guard=_LOOP_GUARD_ENABLED and is_inference,
+                        producer_guard=producer_guard,
                     )
                     adapter = (
                         OpenAIToAnthropicStreamAdapter(req_model=req_model, echo_model=alias_name or "",
@@ -1646,20 +1629,20 @@ def make_gateway_server(
                             try:
                                 kind, item = chunk_q.get(timeout=poll_s)
                             except queue.Empty:
-                                now_p = gw._perf()
-                                if now_p - t_start >= UPSTREAM_TIMEOUT_S:
-                                    status_str = "upstream_error"
-                                    err_msg = f"upstream stream timed out after {int(UPSTREAM_TIMEOUT_S)}s"
-                                    _emit_sse_error(504, err_msg, oai_type="upstream_timeout", resp_code="upstream_timeout")
-                                    break
+                                # The reader's socket owns the idle deadline. This
+                                # poll only schedules keepalives and cancellation.
                                 continue
                             if kind == "eof":
                                 break
                             if kind == "err":
                                 up_exc = item
                                 status_str = "upstream_error"
-                                err_msg = f"upstream stream broken: {str(up_exc)[:180]}"
-                                _emit_sse_error(502, err_msg, oai_type="upstream_error", resp_code="upstream_error")
+                                if isinstance(up_exc, (socket.timeout, TimeoutError)):
+                                    err_msg = f"upstream stream timed out after {UPSTREAM_TIMEOUT_S:g}s of inactivity"
+                                    _emit_sse_error(504, err_msg, oai_type="upstream_timeout", resp_code="upstream_timeout")
+                                else:
+                                    err_msg = f"upstream stream broken: {str(up_exc)[:180]}"
+                                    _emit_sse_error(502, err_msg, oai_type="upstream_error", resp_code="upstream_error")
                                 break
                             chunk = item
                             if adapter is not None:
@@ -1681,6 +1664,11 @@ def make_gateway_server(
                                 # of whether the upstream handled the request natively.
                                 if not tracker._ended_with_blank:
                                     _write_chunk(b"\n")
+                                if tracker.stream_error:
+                                    # The producer already emitted the sole terminal error.
+                                    self.wfile.write(b"0\r\n\r\n")
+                                    self.wfile.flush()
+                                    break
                                 if endpoint == "/v1/messages":
                                     envelope = {"type": "error", "error": {"type": "api_error", "message": msg}}
                                     _write_chunk(b"event: error\n")
@@ -1847,7 +1835,16 @@ def make_gateway_server(
                                 if m_out:
                                     resp_model = m_out
                                 prompt_toks, cached_toks, gen_toks = pt, ct_cached, gt
-                                if failed_batch and matches_failed_batch(
+                                tracker = _StreamMetricsTracker(endpoint, enable_loop_guard=_LOOP_GUARD_ENABLED,
+                                                                producer_guard=producer_guard)
+                                tracker.observe_buffered(jdoc)
+                                reasoning_chars = tracker.reasoning_chars
+                                if tracker.loop_guard_reason:
+                                    loop_guard_reason = tracker.loop_guard_reason
+                                elif tracker.hit_length_limit and reasoning_chars and not tracker.has_answer:
+                                    status_str = "reasoning_limit"
+                                    err_msg = f"reasoning reached output limit without text or tools ({reasoning_chars} chars)"
+                                elif failed_batch and matches_failed_batch(
                                     failed_batch, [b for b in jdoc["content"] if b.get("type") == "tool_use"]
                                 ):
                                     loop_guard_reason = "tool:repeated_failure"
@@ -1858,10 +1855,29 @@ def make_gateway_server(
                             pass
                     elif up_status >= 400:
                         err_msg = raw_body.decode("utf-8", errors="replace")[:200]
+                        if producer_guard and up_status == 400:
+                            err_doc = json.loads(raw_body)
+                            if isinstance(err_doc, dict) and "mirage_loop" in err_doc:
+                                tracker = _StreamMetricsTracker(endpoint, producer_guard=True)
+                                tracker.observe_loop_error(err_doc)
+                                loop_guard_reason = tracker.loop_guard_reason
+                                reasoning_chars = tracker.reasoning_chars
+                                prompt_toks, cached_toks = tracker.prompt_tokens, tracker.cached_tokens
+                                gen_toks = tracker.generated_tokens
+                                del err_doc["mirage_loop"]
+                                raw_body = json.dumps(err_doc, separators=(",", ":")).encode()
                         if endpoint.startswith("/v1/messages"):
                             anth_err = openai_error_to_anthropic(up_status, raw_body)
                             raw_body = json.dumps(anth_err, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                             up_ctype = "application/json; charset=utf-8"
+
+                    if loop_guard_reason and loop_guard_reason.startswith("thinking:"):
+                        if claude_session:
+                            gw.loop_fallback(tenant["tenant_id"], recipe_id, claude_session, req_json, record=True)
+                        status_str = "loop_guard"
+                        err_msg = f"loop_guard:{loop_guard_reason} reasoning_chars={reasoning_chars}"
+                        self._send_client_error(endpoint, 400, _LOOP_ERROR)
+                        return
 
                     self.send_response(up_status)
                     self.send_header("Content-Type", up_ctype)

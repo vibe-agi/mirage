@@ -1288,7 +1288,12 @@ def test_gateway_inactive_model_404_echo_alias_and_sse_keepalive(tmp_path: Path,
                     except OSError:
                         upstream_closed.set()
                     return
-                if "SLOW_KEEPALIVE" in mode:
+                if mode == "ACTIVE_LONGER_THAN_TIMEOUT":
+                    for _ in range(8):
+                        self.wfile.write(b'data: {"choices":[{"delta":{"content":"part"}}]}\n\n')
+                        self.wfile.flush()
+                        time.sleep(0.09)
+                elif "SLOW_KEEPALIVE" in mode:
                     time.sleep(0.22)
                 elif mode == "PING_ONLY":
                     for _ in range(12):
@@ -1513,6 +1518,21 @@ def test_gateway_inactive_model_404_echo_alias_and_sse_keepalive(tmp_path: Path,
             response.read(1)
         conn.close()
         assert upstream_closed.wait(1.5), "cancel even while upstream continuously sends held arguments"
+
+        # An active stream can outlive the transport timeout. Local downstream
+        # keepalives must never hide an actual upstream stall.
+        monkeypatch.setattr(gw_mod, "UPSTREAM_TIMEOUT_S", 0.4)
+        for mode in ("ACTIVE_LONGER_THAN_TIMEOUT", "HANG_UNTIL_CLOSE"):
+            status, _, data = _post(gw.listen_port, "/v1/messages", {
+                "model": "ergo", "stream": True, "messages": [{"role": "user", "content": mode}],
+            }, tok)
+            assert status == 200
+            if mode == "HANG_UNTIL_CLOSE":
+                assert data.count(b"event: error") == 1 and b"message_stop" not in data
+                assert b"timed out" in data
+            else:
+                assert b"event: message_stop" in data and data.count(b'"text":"part"') == 8
+                assert b"event: error" not in data
     finally:
         block_release.set()
         gw_srv.shutdown()
@@ -2092,12 +2112,19 @@ def test_dsv41_generation_config_and_repetition_guard(tmp_path: Path):
                 self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
                 return
-            out = json.dumps({
-                "id": "c-ns",
-                "model": body.get("model", "m"),
-                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
-                "usage": {"prompt_tokens": 5, "completion_tokens": 1},
-            }).encode("utf-8")
+            if prompt_txt == "LEGACY_BUFFERED_LOOP":
+                out = json.dumps({
+                    "content": [{"type": "thinking", "thinking": "0123456789abcdef" * 96}],
+                    "usage": {"input_tokens": 33, "output_tokens": 404},
+                    "stop_reason": "max_tokens",
+                }).encode()
+            else:
+                out = json.dumps({
+                    "id": "c-ns",
+                    "model": body.get("model", "m"),
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 1},
+                }).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(out)))
@@ -2325,21 +2352,15 @@ def test_dsv41_generation_config_and_repetition_guard(tmp_path: Path):
         )
         assert _gw.loop_fallback_blocked == 2
 
-        # Immediate identical stream=true retries are observed & logged, NOT blocked.
+        # Switching transport does not turn a rejected generation into new work.
         before_stream = len(seen_bodies)
         c_retry, _, raw_retry = messages("one", stream=True)
-        assert c_retry == 200 and b"reasoning_loop" in raw_retry
-        assert len(seen_bodies) == before_stream + 1
+        assert c_retry == 400 and b"reasoning_loop" in raw_retry
+        assert len(seen_bodies) == before_stream
         assert _gw.loop_stream_retries == 1
-        deadline = time.monotonic() + 2.0
-        retry_row: dict[str, Any] | None = None
-        while time.monotonic() < deadline:
-            rows = daemon.store.recent_requests(limit=1)
-            if rows and rows[0]["status"] == "loop_guard" and "stream_retry" in (rows[0].get("error_msg") or ""):
-                retry_row = rows[0]
-                break
-            time.sleep(0.01)
-        assert retry_row is not None
+        retry_row = daemon.store.recent_requests(limit=1)[0]
+        assert retry_row["status"] == "loop_fallback" and retry_row["stream"] == 1
+        assert retry_row["generated_tokens"] == 0 and "stream_retry" in retry_row["error_msg"]
 
         # Unrelated session / sampling stream must not be flagged as a loop stream retry.
         c_other, _, _ = messages("other", stream=True)
@@ -2348,11 +2369,127 @@ def test_dsv41_generation_config_and_repetition_guard(tmp_path: Path):
         previous = _gw._perf
         _gw._perf = lambda: previous() + 16
         assert messages("one", stream=False)[0] == 200
+        c, _, raw = _post(gw_srv.server_address[1], "/v1/messages", {
+            "model": "kimi", "messages": [{"role": "user", "content": "LEGACY_BUFFERED_LOOP"}],
+        }, tok)
+        assert c == 400 and b"reasoning_loop" in raw and b"0123456789" not in raw
     finally:
         gw_srv.shutdown()
         gw_srv.server_close()
         up_srv.shutdown()
         up_srv.server_close()
+        daemon.close()
+
+
+def test_kimi_reasoning_stops_before_buffered_reply_and_releases_slot(tmp_path: Path, monkeypatch):
+    """Real Kimi parser, front and gateway. Only the token source is synthetic."""
+    import secrets
+    import miraged.gateway as gateway
+
+    monkeypatch.syspath_prepend(str(TP4_DIR.parents[1] / "kimi_k31"))
+    import serve as kimi
+
+    class Tokens:
+        pieces = tuple(bytes([i]) for i in range(256))
+
+        def encode(self, text):
+            return list(text.encode())
+
+    class Worker:
+        healthy = True
+        draft = False
+        stages = ()
+        history = ()
+        capacity = 1 << 20
+        starts = 0
+
+        def prefill(self, ids, marks, images, report):
+            self.starts += 1
+            report(3, len(ids), len(ids))
+            return 3, [0.] * 65 + [1.]
+
+        def greedy_step(self, tok):
+            return tok
+
+    worker = Worker()
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), kimi.Handler)
+    upstream.engine = kimi.Engine(Tokens(), worker, None)
+    upstream.key = UPSTREAM_KEY.encode()
+    daemon = MirageDaemon(cluster=load_cluster(str(CLUSTER_JSON)), db_path=str(tmp_path / "db"),
+                          log_dir=str(tmp_path / "logs"), collect=False, control_enabled=False,
+                          start_background=False)
+    daemon.detect_active_recipe = lambda: dict(recipe_id="kimi-k31-v2", model_family="kimi_k31",
+                                               served_model="kimi", runtime_profile={"anthropic_compat": "native"})
+    daemon.resolve_model_alias = lambda name: (None, None)
+    learned = []
+    daemon.on_gateway_request_complete = lambda **kw: learned.append(kw)
+    token = secrets.token_hex(20)
+    daemon.tenants.register_tenant(tenant_id="local", label="local", raw_token=token, learning_mode="shared")
+    server, state = make_gateway_server(daemon, "127.0.0.1", 0,
+                                        upstream=f"127.0.0.1:{upstream.server_port}", upstream_key=UPSTREAM_KEY)
+    for srv in (upstream, server):
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": .02}, daemon=True).start()
+
+    def call(path="/v1/messages", session="original", **options):
+        body = dict(model="kimi", max_tokens=2048, messages=[dict(role="user", content="question")],
+                    thinking={"type": "adaptive"})
+        body.update(options)
+        if path == "/v1/chat/completions":
+            body["chat_template_kwargs"] = {"enable_thinking": True}
+        return _post(server.server_port, path, body, token, session=session)
+
+    def row(count):
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            rows = daemon.store.recent_requests(limit=count)
+            if len(rows) == count and not state.list_in_flight():
+                return rows[0]
+            time.sleep(.01)
+        raise AssertionError("missing request ledger row")
+
+    try:
+        code, _, raw = call()
+        assert code == 400 and b"reasoning_loop" in raw and b"A" * 32 not in raw
+        assert not upstream.engine.running and upstream.engine.healthy
+        assert upstream.engine.generated == 1024
+        first = row(1)
+        assert first["status"] == "loop_guard" and "thinking:p=1:r=1024" in first["error_msg"]
+        assert first["generated_tokens"] == 1024 and first["cached_tokens"] == 3
+        assert first["decode_tok_s"] is None and first["prompt_tokens"] > 3
+        assert call(stream=True)[0] == 400
+        assert row(2)["status"] == "loop_fallback" and worker.starts == 1
+        assert call("/v1/chat/completions")[0] == 400
+        assert row(3)["status"] == "loop_guard" and worker.starts == 2
+        # An exhausted budget with only reasoning must not become a positive example.
+        assert call(max_tokens=19)[0] == 200
+        assert row(4)["status"] == "reasoning_limit"
+        assert not learned
+        code, _, raw = call(thinking={"type": "disabled"})
+        assert code == 200 and b"A" * 2048 in raw and row(5)["status"] == "ok"
+        assert worker.starts == 4
+        # A stream may contain XTML delimiters which consume tokens but never
+        # become visible deltas. Only the producer knows the actual count.
+        from tokenizer import CLOSE, OPEN, SEP
+        generated = upstream.engine.generated
+        script = iter([CLOSE, *b"think", SEP, OPEN, *b"think", SEP] + [65] * 2048)
+        worker.greedy_step = lambda tok: next(script)
+        c, headers, raw = call(stream=True, session="fresh")
+        assert c == 200 and raw.count(b"event: error") == 1 and b"reasoning_loop" in raw
+        assert b"message_stop" not in raw and b"mirage_loop" not in raw
+        assert "x-mirage-loop-guard" not in headers
+        stopped = row(6)
+        assert stopped["status"] == "loop_guard" and "estimated" not in stopped["error_msg"]
+        assert stopped["generated_tokens"] == upstream.engine.generated - generated == 1039
+        assert stopped["cached_tokens"] == 3 and stopped["decode_tok_s"] is None
+        assert call(session="fresh")[0] == 400 and worker.starts == 5
+        worker.greedy_step = lambda tok: tok
+        monkeypatch.setattr(gateway, "_LOOP_GUARD_ENABLED", False)
+        assert call()[0] == 200 and row(8)["status"] == "reasoning_limit"
+        assert worker.starts == 6
+    finally:
+        for srv in (server, upstream):
+            srv.shutdown()
+            srv.server_close()
         daemon.close()
 
 

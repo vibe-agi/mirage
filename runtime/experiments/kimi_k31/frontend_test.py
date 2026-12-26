@@ -1147,7 +1147,7 @@ class V2Checks(unittest.TestCase):
         for stage in ("prefill", "decode"):
             client, upstream = socket.socketpair()
             with self.subTest(stage=stage), client, upstream:
-                def generate(req, prompt, send, progress, prepared):
+                def generate(req, prompt, send, progress, prepared, **options):
                     progress("start")
                     client.close()
                     progress(stage)
@@ -1159,6 +1159,103 @@ class V2Checks(unittest.TestCase):
                 handler.server = SimpleNamespace(engine=SimpleNamespace(generate=generate))
                 with self.assertRaises(ConnectionAbortedError):
                     handler.chat({"stream": False}, None, True, None)
+
+    def test_long_native_prefill_sends_parsed_progress_before_first_token(self):
+        req = dict(messages=[dict(role="user", content="A")], stream=True, max_tokens=1)
+        prompt = Prompt(Bytes(), req)
+        engine = Engine(Bytes(), self.model, None)
+        handler = object.__new__(Handler)
+        handler.server = SimpleNamespace(engine=engine)
+        handler.wfile = io.BytesIO()
+        handler.streaming = True
+        handler.check_client = lambda: None
+        now = 0
+
+        def events():
+            return [json.loads(line[6:]) for line in handler.wfile.getvalue().splitlines()
+                    if line.startswith(b"data: ")]
+
+        def slow_prefill(ids, marks, images, progress):
+            nonlocal now
+            for now in range(5, 126, 5):
+                progress(3, 3 + now // 5, len(ids))
+                if now == 55:
+                    self.assertEqual({e["type"] for e in events()}, {"ping"})
+            parsed = [e for e in events() if e["type"] != "ping"]
+            self.assertEqual([e["type"] for e in parsed], ["message_start", "message_delta"])
+            usage = parsed[0]["message"]["usage"]
+            self.assertEqual(usage["cache_read_input_tokens"], 3)
+            self.assertEqual(usage["input_tokens"], len(ids) - 3)
+            self.assertEqual(parsed[1]["usage"]["output_tokens"], 0)
+            self.assertIsNone(parsed[1]["delta"]["stop_reason"])
+            self.assertEqual((engine.count, engine.generated), (0, 0))
+            return 3, [0.] * 65 + [1.]
+
+        self.model.prefill = slow_prefill
+        with patch("serve.time", SimpleNamespace(monotonic=lambda: now, time=time.time)):
+            handler.chat(req, prompt, True, engine.prepare(req, prompt))
+        types = [e["type"] for e in events()]
+        self.assertEqual(types.count("message_start"), 1)
+        self.assertEqual(types.count("message_stop"), 1)
+        self.assertEqual(events()[-2]["usage"]["output_tokens"], 1)
+        self.assertEqual((engine.count, engine.generated, engine.ttft), (1, 1, 125))
+
+    def test_prefill_keeps_single_argument_progress_callback(self):
+        req = dict(messages=[dict(role="user", content="A")], max_tokens=1)
+        events = []
+
+        def prefill(ids, marks, images, report):
+            report(0, len(ids), len(ids))
+            return 0, [0.] * 65 + [1.]
+
+        self.model.prefill = prefill
+        Engine(Bytes(), self.model, None).generate(
+            req, Prompt(Bytes(), req), lambda *_: None, events.append,
+        )
+        self.assertEqual(events[:2], ["start", "prefill"])
+
+    def test_long_queue_and_prefill_share_one_native_message(self):
+        req = dict(messages=[dict(role="user", content="Q")], max_tokens=1, stream=True)
+        engine = Engine(Bytes(), self.model, None)
+        clock = SimpleNamespace(now=0, monotonic=lambda: clock.now, time=time.time)
+        handler = object.__new__(Handler)
+        handler.path = "/v1/messages"
+        handler.authorized = lambda: True
+        handler.check_client = lambda: None
+        handler.server = SimpleNamespace(engine=engine)
+        body = json.dumps(req).encode()
+        handler.headers = {"Content-Length": str(len(body))}
+        handler.rfile = io.BytesIO(body)
+        handler.wfile = io.BytesIO()
+        handler.start_stream = lambda: setattr(handler, "streaming", True)
+
+        def wait(timeout):
+            clock.now += 60
+            return clock.now >= 180
+
+        ready = SimpleNamespace(is_set=lambda: False, wait=wait)
+        engine.enqueue = lambda: ready
+        engine.release = lambda slot: self.assertIs(slot, ready)
+
+        def prefill(ids, marks, images, report):
+            queued = handler.wfile.getvalue()
+            self.assertEqual(queued.count(b"event: message_start"), 1)
+            self.assertIn(b"event: message_delta", queued)
+            self.assertNotIn(b"content_block", queued)
+            clock.now += 64
+            report(4, len(ids), len(ids))
+            return 4, [0.] * 65 + [1.]
+
+        self.model.prefill = prefill
+        with patch("serve.time", clock):
+            handler.do_POST()
+        data = handler.wfile.getvalue()
+        events = [json.loads(s[6:]) for s in data.splitlines() if s.startswith(b"data: ")]
+        self.assertEqual(data.count(b"event: message_start"), 1)
+        self.assertEqual(events[-1]["type"], "message_stop")
+        self.assertEqual(events[-2]["usage"]["cache_read_input_tokens"], 4)
+        self.assertEqual(events[-2]["usage"]["output_tokens"], 1)
+        self.assertEqual((engine.queue_seconds, engine.ttft), (180, 64))
 
     def test_queued_streams_heartbeat_and_admit_in_order(self):
         # Hold the first request at prefill. Later streams must see a

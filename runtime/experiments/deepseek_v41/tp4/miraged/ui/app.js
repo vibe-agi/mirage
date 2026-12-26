@@ -1130,16 +1130,22 @@
 
         const reqRows = recent.map((r) => {
           const hitPct = r.prompt_tokens > 0 ? (100.0 * (r.cached_tokens || 0) / r.prompt_tokens) : 0;
-          const status = r.status === "loop_guard" ? "重复已中止" : r.status === "loop_fallback" ? "重复回退已拒" : r.status === "reasoning_limit" ? "思考耗尽额度" : r.status;
+          const status = ({
+            loop_guard: "重复已中止", loop_fallback: "重试已拒绝", reasoning_limit: "思考耗尽额度",
+            client_abort: "客户端断开", upstream_error: "上游错误",
+          })[r.status] || r.status;
           const estimated = r.status === "loop_guard" && r.error_msg?.includes("estimated_tokens");
+          const interrupted = r.status === "client_abort" || r.status === "upstream_error";
+          const noInput = r.status === "loop_fallback" ? "未进入推理" : interrupted && !r.prompt_tokens ? "未回报" : "";
+          const output = interrupted && !r.generated_tokens ? "未回报" : (estimated ? "约 " : "") + fmtTokens(r.generated_tokens);
           return `
             <tr>
               <td class="mono muted">${fmtTs(r.ts)}</td>
               <td><strong>${esc(r.tenant_label || r.tenant_id)}</strong><div class="mono sub-text">${esc(r.recipe_id)} · ${r.stream ? "SSE" : "JSON"}</div></td>
               <td><span class="pill ${r.status === "ok" ? "ok" : "err"}">${r.status === "ok" ? "成功" : esc(status)}</span></td>
-              <td class="num">${fmtTokens(r.prompt_tokens)}<div class="sub-text">命中 ${fmtTokens(r.cached_tokens)} (${hitPct.toFixed(1)}%) · 重算 ${fmtTokens(r.prompt_tokens - r.cached_tokens)}</div></td>
-              <td class="num"><strong>${estimated ? "约 " : ""}${fmtTokens(r.generated_tokens)}</strong></td>
-              <td class="num val-ok"><strong>${fmtUsd(r.saved_usd)}</strong></td>
+              <td class="num">${noInput || `${fmtTokens(r.prompt_tokens)}<div class="sub-text">命中 ${fmtTokens(r.cached_tokens)} (${hitPct.toFixed(1)}%) · 重算 ${fmtTokens(r.prompt_tokens - r.cached_tokens)}</div>`}</td>
+              <td class="num"><strong>${output}</strong></td>
+              <td class="num val-ok"><strong>${interrupted && !r.generated_tokens ? "—" : fmtUsd(r.saved_usd)}</strong></td>
               <td class="num">${r.decode_tok_s != null ? `<strong>${fmtNum(r.decode_tok_s, 1)}</strong> t/s` : "—"}<div class="sub-text">TTFT ${r.ttft_s != null ? fmtMs(r.ttft_s * 1000) : "—"} · ${r.total_s != null ? fmtNum(r.total_s, 2) + "s" : "—"}</div></td>
             </tr>`;
         }).join("");

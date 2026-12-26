@@ -261,7 +261,8 @@ Studio 从 GLM FP8 切换到 Kimi 用时 115.4 秒。四个进程共加载 69 �
 - 通过网关提交截断 JPEG 得到 HTTP 400，随后的红图和蓝图都得到正确的单词回答。单独停止视觉容器后，文本工具往返成功，下一次图片请求可重新启动视觉容器。
 - 对同一组五个视觉输入比较编码向量，使用共享内存分块后与旧版逐字节相同。单个 1080p 网格（10,764 个图块）编码从 11.46 秒降至 8.65 秒，不含语言模型处理 2,691 个视觉向量的耗时。
 - 将流水线一次提交的预填充上限从 48 增至 128，并让草稿模型按四行投影 KV。Claude Code 2.1.283 精简模式同一条 474 token 请求，本轮冷请求用时 33.71 秒，第二次命中 473 个输入 token，用时 2.90 秒。两轮各测一次，未测完整工具集的长会话或持续并发负载。
-- 网关的上游超时配置为 1,800 秒。流式请求在等不到下一个块时也会检查总耗时。按首次验收的冷预填充速率估算，约两万 token 就可能接近超时。可分配的上下文长度不代表单次冷请求的可用长度。
+- 网关按上游套接字连续静默 1,800 秒超时。下游保活不会延长上游超时。原生 Messages 流在排队和预填充时共享一次消息开始事件，每 60 秒在安全边界发送一次进度。进度不计为生成，也不提前计算首字延迟。非流式客户端要等整个响应结束才能收到结果。
+- `miraged` 和 Kimi 需要同时带上 `reasoning_guard.py`，先更新 Hub 再更新前端。Kimi 在 XTML 解析后按思考块检测重复，命中时丢弃未完成回复，返回 `reasoning_loop`。同一 Claude Code 会话在 15 秒内原样切换 SSE 或 JSON 重试会在网关被拒绝。可从最近一次已确认的结论和当前目标另起会话，保留原会话供查阅。长历史跨模型复用时，默认仍按请求保留思考。
 
 ### 构建和下载
 
@@ -272,7 +273,7 @@ export ROOT=/data/models/k31-runtime
 mkdir -p "$ROOT"
 rsync -aR --exclude 'k31_*' --exclude '__pycache__' --exclude '*.o' \
   runtime/./experiments/kimi_k31 runtime/./experiments/ergo/ergo_safetensors.hpp \
-  runtime/./experiments/deepseek_v41/tp4/miraged/anthropic_compat.py \
+  runtime/./experiments/deepseek_v41/tp4/miraged/{anthropic_compat,reasoning_guard}.py \
   runtime/./modules/tp2_serving/rdma_gather_plan.hpp runtime/./backends/glm53_flash "$ROOT/"
 cd "$ROOT"
 # 在 rank 0 编译后分发同一份引擎。四台的目录须提前建好。

@@ -22,7 +22,7 @@ from pathlib import Path
 from chat import OutputError, Prompt, reject_constant
 from pipeline import TENSOR_PREFILL, Pipeline, greedy
 from structured_json import build_json_constraint
-from tokenizer import END, EOS, Tokenizer
+from tokenizer import END, EOS, SEP, Tokenizer
 from vision import Vision, VisionError
 from worker_pipe import WorkerError
 
@@ -30,6 +30,7 @@ sys.path.insert(
     0, str(Path(__file__).resolve().parents[1] / "deepseek_v41/tp4/miraged")
 )
 try:
+    from reasoning_guard import ENABLED, LOOP_ERROR, RepetitionGuard
     from anthropic_compat import (
         OpenAIToAnthropicStreamAdapter,
         anthropic_to_openai_request,
@@ -42,6 +43,7 @@ finally:
 
 MODEL = "kimi-k3.1-pro-jangt" + ("-tensor" if TENSOR_PREFILL else "")
 STOPS = (END, EOS)
+PREFILL_PROGRESS_S = 60.0
 
 
 def dump(value):
@@ -206,7 +208,7 @@ class Engine:
         constraint = build_json_constraint(self.tok, req, prompt)
         return limit, sampler, prompt.reply(stops), constraint
 
-    def generate(self, req, prompt, send, progress, prepared=None):
+    def generate(self, req, prompt, send, progress, prepared=None, *, prefill_progress=None, guard_enabled=False):
         prep = prepared or self.prepare(req, prompt)
         if len(prep) == 4:
             limit, sampler, parser, constraint = prep
@@ -224,7 +226,7 @@ class Engine:
             prompt.ids,
             prompt.marks,
             prompt.images,
-            lambda *_: progress("prefill"),
+            prefill_progress or (lambda *_: progress("prefill")),
             **prefill_kwargs,
         )
         usage = {
@@ -233,6 +235,18 @@ class Engine:
             "completion_tokens": 0,
             "total_tokens": size,
         }
+        guard = RepetitionGuard() if guard_enabled else None
+        reasoning_chars = 0
+
+        def check_reasoning(delta):
+            nonlocal reasoning_chars
+            text = delta.get("reasoning_content")
+            if text:
+                reasoning_chars += len(text)
+                hit = guard.observe("thinking", text)
+                if hit:
+                    raise ReasoningLoop(hit, reasoning_chars, usage)
+
         send({"role": "assistant"}, None, dict(usage))
         self.prompt_tokens += size
         self.cached += cached
@@ -288,6 +302,13 @@ class Engine:
                 reason = "stop"
                 break
             delta = parser.push(tok)
+            if guard is not None:
+                # Two adjacent thinking blocks can have no intervening wire
+                # delta. Only the XTML parser sees the actual tag boundary.
+                if tok == SEP:
+                    guard.reset_block()
+                elif delta:
+                    check_reasoning(delta)
             if serial and delta.get("tool_calls"):
                 # K3 emits one complete call per delta. Don't dispatch a prefix
                 # of a batch that would violate the client's single-call limit.
@@ -302,6 +323,8 @@ class Engine:
                 break
         tail = parser.finish()
         if tail:
+            if guard is not None:
+                check_reasoning(tail)
             send(tail, None, None)
         if parser.call is not None and reason == "stop":
             raise OutputError("model ended within a tool call")
@@ -319,6 +342,19 @@ class Engine:
 MAX_QUEUED = 8
 
 
+class ReasoningLoop(Exception):
+    """Stop generation between worker operations, without finalizing a partial reply."""
+
+    def __init__(self, reason, chars, usage):
+        super().__init__(reason)
+        self.stats = {
+            "reason": reason, "reasoning_chars": chars,
+            "prompt_tokens": usage["prompt_tokens"],
+            "cached_tokens": usage["prompt_tokens_details"]["cached_tokens"],
+            "generated_tokens": usage["completion_tokens"],
+        }
+
+
 class ServingServer(ThreadingHTTPServer):
     daemon_threads = True
 
@@ -332,6 +368,8 @@ class ServingServer(ThreadingHTTPServer):
 class Handler(BaseHTTPRequestHandler):
     server_version = "MirageK31"
     timeout = 30
+    guard_requested = False
+    guard_enabled = ENABLED
 
     def log_message(self, *_):
         pass
@@ -344,6 +382,8 @@ class Handler(BaseHTTPRequestHandler):
             "Content-Type", "text/plain; charset=utf-8" if text else "application/json"
         )
         self.send_header("Content-Length", str(len(body)))
+        if self.guard_requested:
+            self.send_header("X-Mirage-Loop-Guard", "1")
         self.end_headers()
         self.wfile.write(body)
 
@@ -427,6 +467,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
+        if self.guard_requested:
+            self.send_header("X-Mirage-Loop-Guard", "1")
         self.send_header("Connection", "close")
         self.end_headers()
         self.streaming = True
@@ -469,7 +511,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             prepared = engine.prepare(req, prompt)
             self.streaming = False
+            policy = self.headers.get("X-Mirage-Loop-Guard")
+            self.guard_requested = policy == "1"
+            self.guard_enabled = self.guard_requested or (policy != "0" and ENABLED)
             queued_at = time.monotonic()
+            adapter = OpenAIToAnthropicStreamAdapter(req_model=MODEL) if anthropic and req.get("stream") else None
+            next_progress = queued_at + PREFILL_PROGRESS_S
             ready = engine.enqueue()
             if ready is None:
                 self.error(503, "Kimi request queue is full")
@@ -482,9 +529,17 @@ class Handler(BaseHTTPRequestHandler):
                     last = time.monotonic()
                     while not ready.wait(timeout=1):
                         self.check_client()
-                        if time.monotonic() - last >= 4:
+                        now = time.monotonic()
+                        if adapter and now >= next_progress:
+                            # Cache admission hasn't happened yet. Usage is
+                            # unknown until prefill and finalized on completion.
+                            for frame in adapter.prefill_progress():
+                                self.wfile.write(frame)
+                            next_progress = now + PREFILL_PROGRESS_S
+                            last = now
+                        elif now - last >= 4:
                             self.heartbeat(anthropic)
-                            last = time.monotonic()
+                            last = now
                 self.check_client()
                 engine.queue_seconds += time.monotonic() - queued_at
                 engine.queue_admitted += 1
@@ -497,7 +552,7 @@ class Handler(BaseHTTPRequestHandler):
                             None if self.headers.get("X-Mirage-Learning-Mode") == "off"
                             else self.headers.get("X-Mirage-Tenant", "")
                         )
-                    self.chat(req, prompt, anthropic, prepared)
+                    self.chat(req, prompt, anthropic, prepared, adapter=adapter, next_progress=next_progress)
                 except FloatingPointError:
                     if engine.model.history:
                         engine.model.reset()
@@ -525,12 +580,17 @@ class Handler(BaseHTTPRequestHandler):
             # Worker pipes convert transport failures before they reach here.
             return
 
-    def chat(self, req, prompt, anthropic, prepared):
+    def chat(self, req, prompt, anthropic, prepared, *, adapter=None, next_progress=None):
         cid = "chatcmpl-" + uuid.uuid4().hex
         header = {"id": cid, "created": int(time.time()), "model": MODEL}
         message = {"role": "assistant", "content": ""}
-        adapter = OpenAIToAnthropicStreamAdapter(req_model=MODEL) if anthropic else None
+        parts = {"content": [], "reasoning_content": []}
+        engine = self.server.engine
+        if adapter is None and anthropic and req.get("stream"):
+            adapter = OpenAIToAnthropicStreamAdapter(req_model=MODEL)
         last = time.monotonic()
+        if next_progress is None:
+            next_progress = last + PREFILL_PROGRESS_S
 
         def write(data):
             nonlocal last
@@ -538,16 +598,30 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(wire)
             last = time.monotonic()
 
-        def progress(status):
-            nonlocal last
+        def progress(status, cached=None):
+            nonlocal last, next_progress
             if status == "start" and req.get("stream"):
                 self.start_stream()
-            heartbeat_due = time.monotonic() - last > 4
+            now = time.monotonic()
+            heartbeat_due = now - last > 4
             # Only check between completed worker operations. A buffered reply
             # cannot discover cancellation from downstream writes.
             if heartbeat_due or status == "prefill" or (status == "decode" and not self.streaming):
                 self.check_client()
-            if heartbeat_due:
+            # Claude Code eventually ignores transport pings. Once cache reuse
+            # is known, open the native message with accurate input usage.
+            if status == "prefill" and self.streaming and adapter and now >= next_progress:
+                if not adapter._started:
+                    send({"role": "assistant"}, None, {
+                        "prompt_tokens": len(prompt.ids),
+                        "prompt_tokens_details": {"cached_tokens": cached},
+                    })
+                else:
+                    for wire in adapter.prefill_progress():
+                        self.wfile.write(wire)
+                last = now
+                next_progress = now + PREFILL_PROGRESS_S
+            elif heartbeat_due:
                 self.heartbeat(anthropic)
                 last = time.monotonic()
 
@@ -572,9 +646,10 @@ class Handler(BaseHTTPRequestHandler):
                     message.setdefault(key, []).extend(
                         [{k: v for k, v in tc.items() if k != "index"} for tc in val]
                     )
-                elif key != "role":
-                    message[key] = message.get(key, "") + val
+                elif key in parts:
+                    parts[key].append(val)
             if reason:
+                message.update({k: "".join(v) for k, v in parts.items() if v})
                 obj = {
                     **header,
                     "object": "chat.completion",
@@ -590,7 +665,24 @@ class Handler(BaseHTTPRequestHandler):
                     else obj,
                 )
 
-        self.server.engine.generate(req, prompt, send, progress, prepared)
+        # Engine clients with a simple progress(status) callback keep the
+        # original contract. Only native streams need the cache hit count.
+        report = (lambda keep, *_: progress("prefill", keep)) if adapter else None
+        try:
+            engine.generate(req, prompt, send, progress, prepared,
+                            prefill_progress=report, guard_enabled=self.guard_enabled)
+        except ReasoningLoop as exc:
+            error = {"error": {"type": "api_error" if self.streaming else "invalid_request_error",
+                               "code": "reasoning_loop", "message": LOOP_ERROR}}
+            if anthropic:
+                error["type"] = "error"
+            if self.guard_requested:
+                error["mirage_loop"] = exc.stats
+            if self.streaming:
+                prefix = b"event: error\n" if anthropic else b""
+                self.wfile.write(prefix + b"data: " + dump(error) + b"\n\n")
+            else:
+                self.reply(400, error)
 
 
 def main():
